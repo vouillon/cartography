@@ -34,6 +34,23 @@
 //      from an edge exceeds max_far (when given).
 //  { "kind": "tiers", "map": ..., "full": 3, "views": [[name, lon, lat, zoom, tier], ...] }
 //      A coarse tier against the full data at the same view (measured, no threshold).
+//  { "kind": "dashes", "map": ..., "view": [lon, lat, zoom], "path": [[lon, lat], ...], "colour": [r, g, b],
+//    "dash_px": 6, "gap_px": 3, "dprs": [1, 2.625] }
+//      A known dashed line (a track) along a path of lon/lat points following it: drawn
+//      solid (dash=0), the line's colour must be found within 4 pixels of the path at
+//      90% of its samples (else the data moved: update the path); dashed, the samples
+//      must alternate between dash and gap: the dashes' share of the line within 0.15 of
+//      dash / (dash + gap), the mean distance between dash starts within 25% of the
+//      period (in device pixels: dpr times the pattern, at an integer zoom), no dash or
+//      gap longer than twice its nominal length.
+//  { "kind": "order", "map": ..., "view": [lon, lat, zoom], "size": [w, h], "params": ["", "chunkbudget=1"],
+//    "max_early": 2, "min_labels": 8 }
+//      The map of the view before its labels (chunk_loader.mli, "Fetching"), with the
+//      offline store (store=1, whatever OSM_NG_STORE says) and a budget: loads the view,
+//      waits until settled, empties the cache (benchmark mode, cold: the index pages stay)
+//      and loads the view again from the store. At most max_early of its label chunks
+//      (at least min_labels) may be read while some of its geometry is not loaded
+//      (earlyLabels); all are read, and labels are shown.
 // "equivalence" also takes "points": [[lon, lat, [r, g, b], what, min_zoom], ...]: known
 // colours that both renderers must show there (e.g. sea and land).
 // Prints a report; exit 1 on failure, 2 without a browser.
@@ -107,7 +124,8 @@ async function equivalence(cdp, su) {
     const a = await canvas(cdp, p1.sessionId);
     const e1 = await errorsOf(cdp, p1);
     await p1.detach();
-    const p2 = await open(cdp, plan.base, `map=${su.map}&routing=0&layering=0&labels=0&${view}`);
+    // dash=0: the M6a renderer has no dashes (nor ornaments).
+    const p2 = await open(cdp, plan.base, `map=${su.map}&routing=0&layering=0&labels=0&dash=0&${view}`);
     const settled = await evaluate(cdp, p2.sessionId, '__map.settled(60000)');
     await evaluate(cdp, p2.sessionId, '__map.pixelStats() && 0');
     const st = await evaluate(cdp, p2.sessionId, '__map.stats()');
@@ -265,6 +283,74 @@ async function compareAny(cdp, su) {
   }
 }
 
+// A dashed line along a known path: its colour sampled every half pixel within 4 pixels
+// of the path (the nearest pixel to the path of the line's colour, RGB distance at most
+// 40), solid (dash=0) and dashed.
+async function dashes(cdp, su) {
+  const [lon, lat, zoom] = su.view;
+  report.push(`dashes: ${su.map} at ${lon}, ${lat}, z ${zoom}, pattern ${su.dash_px} + ${su.gap_px} px`);
+  for (const dpr of su.dprs || [1]) {
+    const profiles = [];
+    for (const params of ['dash=0', '']) {
+      const page = await openPage(cdp, `${plan.base}?map=${su.map}&routing=0&labels=0&hud=0&${params}&view=${lon},${lat},${zoom}`,
+        { width: 400, height: 300, dpr, timeout_ms: 120000 });
+      if (page.state !== 'ready') { fail(`dashes dpr ${dpr} ${params}: page not ready: ${page.state}`); return; }
+      const s = page.sessionId;
+      if (!(await evaluate(cdp, s, '__map.settled(60000)'))) fail(`dashes dpr ${dpr} ${params}: not settled`);
+      const img = await canvas(cdp, s);
+      const pts = [];
+      for (const [x, y] of su.path) pts.push((await evaluate(cdp, s, `__map.project(${x}, ${y})`)).map((v) => v * dpr));
+      const errs = await errorsOf(cdp, page);
+      if (errs.length) fail(`dashes dpr ${dpr} ${params}: errors ${JSON.stringify(errs).slice(0, 300)}`);
+      await page.detach();
+      const on = (x, y) => {
+        x = Math.round(x); y = Math.round(y);
+        if (x < 0 || y < 0 || x >= img.w || y >= img.h) return false;
+        const i = 4 * ((img.h - 1 - y) * img.w + x);
+        return Math.abs(img.px[i] - su.colour[0]) + Math.abs(img.px[i + 1] - su.colour[1]) + Math.abs(img.px[i + 2] - su.colour[2]) <= 40;
+      };
+      const profile = [];
+      for (let k = 0; k + 1 < pts.length; k++) {
+        const [x0, y0] = pts[k], [x1, y1] = pts[k + 1];
+        const len = Math.hypot(x1 - x0, y1 - y0), nx = -(y1 - y0) / len, ny = (x1 - x0) / len;
+        for (let d = 0; d < len; d += 0.5) {
+          const x = x0 + (d / len) * (x1 - x0), y = y0 + (d / len) * (y1 - y0);
+          let hit = false;
+          for (let o = 0; o <= 4 * dpr && !hit; o += 0.5) hit = on(x + o * nx, y + o * ny) || on(x - o * nx, y - o * ny);
+          profile.push(hit);
+        }
+      }
+      profiles.push(profile);
+    }
+    const [solid, dashed] = profiles;
+    const share = (p) => p.filter((b) => b).length / p.length;
+    // Runs of the dashed profile (in device pixels: two samples a pixel), the first and
+    // last dropped (cut by the path's ends).
+    const runs = [];
+    for (let i = 0; i < dashed.length;) {
+      let j = i;
+      while (j < dashed.length && dashed[j] === dashed[i]) j++;
+      runs.push([dashed[i], (j - i) / 2]);
+      i = j;
+    }
+    const inner = runs.slice(1, -1);
+    const dashLen = inner.filter(([b]) => b).map(([, n]) => n), gapLen = inner.filter(([b]) => !b).map(([, n]) => n);
+    const period = dpr * (su.dash_px + su.gap_px), fraction = su.dash_px / (su.dash_px + su.gap_px);
+    const starts = []; let pos = runs.length ? runs[0][1] : 0;
+    for (const [b, n] of runs.slice(1)) { if (b) starts.push(pos); pos += n; }
+    const meanPeriod = starts.length > 1 ? (starts[starts.length - 1] - starts[0]) / (starts.length - 1) : NaN;
+    const shareOn = share(dashed) / Math.max(1e-9, share(solid));
+    note(`dpr ${dpr}: ${solid.length / 2} px of path; line found at ${(100 * share(solid)).toFixed(0)}% (solid), ${(100 * share(dashed)).toFixed(0)}% (dashed): ` +
+      `dashes ${(100 * shareOn).toFixed(0)}% of the line (pattern ${(100 * fraction).toFixed(0)}%); ${dashLen.length} dashes, ` +
+      `mean period ${meanPeriod.toFixed(2)} px (pattern ${period.toFixed(2)}); longest dash ${Math.max(...dashLen)} px, gap ${Math.max(...gapLen)} px`);
+    if (share(solid) < 0.9) { fail(`dashes dpr ${dpr}: the line is not along the path (found at ${(100 * share(solid)).toFixed(0)}%): update the path`); continue; }
+    if (Math.abs(shareOn - fraction) > 0.15) fail(`dashes dpr ${dpr}: dashes ${(100 * shareOn).toFixed(0)}% of the line, expected ${(100 * fraction).toFixed(0)}%`);
+    if (!(Math.abs(meanPeriod - period) <= 0.25 * period)) fail(`dashes dpr ${dpr}: period ${meanPeriod.toFixed(2)} px, expected ${period.toFixed(2)}`);
+    if (Math.max(...dashLen) > 2 * dpr * su.dash_px || Math.max(...gapLen) > 2 * dpr * su.gap_px)
+      fail(`dashes dpr ${dpr}: a dash or gap too long (${Math.max(...dashLen)}, ${Math.max(...gapLen)} px)`);
+  }
+}
+
 // Simplification artefacts, measured: a coarse tier against the full data (the last
 // tier) at the same view, near the coarse tier's most detailed zoom.
 async function tiers(cdp, su) {
@@ -280,6 +366,44 @@ async function tiers(cdp, su) {
     }
     const c = compare(imgs[1], imgs[0]);
     note(`${name} (z ${zoom}): tier ${tier} against tier ${su.full}: pixels differing ${(100 * c.differ).toFixed(2)}%, far from an edge ${(100 * c.far).toFixed(2)}%`);
+  }
+}
+
+// The map of the view before its label chunks: on a reload from the store, the label
+// chunks (hundreds at a dense view since points of interest) went first and only tier 0
+// was drawn meanwhile. The cold reload is the benchmark's (the index pages stay loaded,
+// so the view's geometry is known from the start, as when the pages come before the
+// chunks; a map whose label chunks are in the manifest and geometry in pages, as this
+// test map, reads its label chunks first on a fresh page, while the pages load).
+async function order(cdp, su) {
+  const [lon, lat, zoom] = su.view;
+  const [w, h] = su.size || [800, 600];
+  report.push(`order: ${su.map} at ${lon}, ${lat}, z ${zoom} (${w}x${h}), the map of the view before its labels`);
+  for (const params of su.params || ['']) {
+    const page = await open(cdp, plan.base, `map=${su.map}&routing=0&store=1${params ? '&' + params : ''}&view=${lon},${lat},${zoom}`, w, h);
+    const s = page.sessionId;
+    if (!(await evaluate(cdp, s, '__map.settled(120000)'))) fail(`order ${params}: first load not settled`);
+    // The store writes what it received in the background.
+    await sleep(500);
+    const a = await evaluate(cdp, s, '__map.stats()');
+    await evaluate(cdp, s, `__map.bench({ name: 'order', path: [[${lon}, ${lat}, ${zoom}]], frames: 30, mode: 'cold' })`);
+    if (!(await evaluate(cdp, s, '__map.settled(60000)'))) fail(`order ${params}: not settled`);
+    const b = await evaluate(cdp, s, '__map.stats()');
+    const ls = await evaluate(cdp, s, '__map.labelStats()');
+    const reads = b.labelReads - a.labelReads, early = b.earlyLabels - a.earlyLabels;
+    note(`${params || 'default budget'}: ${b.visible} chunks visible, ${b.labelChunks} label chunks; reloaded from the store ` +
+      `(${b.requests - a.requests} HTTP requests): ${reads} label chunks read, ${early} of them before the view's geometry was loaded ` +
+      `(first load: ${a.earlyLabels} of ${a.labelReads}); ${ls.placed} labels placed`);
+    // A chunk not yet written to the store would come from the server, in another order.
+    if (b.requests > a.requests) fail(`order ${params}: ${b.requests - a.requests} HTTP requests on the reload: not all from the store (a precondition, not the order)`);
+    if (b.labelChunks < su.min_labels) fail(`order ${params}: ${b.labelChunks} label chunks in the view: the view does not exercise the order`);
+    if (reads < b.labelChunks) fail(`order ${params}: ${reads} label chunks read of ${b.labelChunks}`);
+    if (early > su.max_early) fail(`order ${params}: ${early} label chunks read before the view's geometry was loaded (at most ${su.max_early})`);
+    if (!(ls.placed > 0)) fail(`order ${params}: no label shown`);
+    if (!b.complete) fail(`order ${params}: not complete`);
+    const errs = await errorsOf(cdp, page);
+    if (errs.length) fail(`order ${params}: errors ${JSON.stringify(errs).slice(0, 400)}`);
+    await page.detach();
   }
 }
 
@@ -311,6 +435,8 @@ try {
     else if (su.kind === 'views') results[su.name || su.map + (su.params ? ':' + su.params : '')] = await views(browser.cdp, su);
     else if (su.kind === 'compare') await compareAny(browser.cdp, su);
     else if (su.kind === 'tiers') await tiers(browser.cdp, su);
+    else if (su.kind === 'dashes') await dashes(browser.cdp, su);
+    else if (su.kind === 'order') await order(browser.cdp, su);
   }
 } finally {
   await stop(browser);

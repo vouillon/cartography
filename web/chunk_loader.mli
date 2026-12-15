@@ -18,13 +18,19 @@
     {b Fetching.} Missing chunks are requested by HTTP range on the data file,
     adjacent ones coalesced into one request
     ({!Map_format.Chunk_policy.coalesce}, gaps up to [max_gap] bytes, requests
-    up to 1 MB), tier 0 first, then label chunks, then the rest, nearest to the
-    view centre first, at most [max_in_flight] at a time. A request none of
-    whose chunks is still wanted is aborted ([AbortController]). An answer of
-    200 (a server ignoring ranges) is handled too (the chunks are then found at
-    their offset in the whole file). A request that fails (offline, an HTTP
-    error) leaves its chunks waiting 1 s, then 2, 4... up to 30 s before they
-    are asked again.
+    up to 1 MB), at most [max_in_flight] at a time, in this order: tier 0, the
+    geometry meeting the view (no margin), the label chunks meeting it, the
+    geometry of the margin, its label chunks; nearest to the view centre first
+    within each (a request takes the first place of its chunks; label chunks
+    follow every geometry chunk in the data file, so a request hardly ever holds
+    both). The map of the view is drawn before its labels are read: since points
+    of interest and house numbers, a dense view has hundreds of label chunks
+    (445 at zoom 14 over Paris), which took the first 550 ms of a reload while
+    only tier 0 was drawn. A request none of whose chunks is still wanted is
+    aborted ([AbortController]). An answer of 200 (a server ignoring ranges) is
+    handled too (the chunks are then found at their offset in the whole file). A
+    request that fails (offline, an HTTP error) leaves its chunks waiting 1 s,
+    then 2, 4... up to 30 s before they are asked again.
 
     {b Offline store} (M8, with [?store]): a missing chunk whose key
     ({!Store.map_key} of its hash) is in the store is read from it (up to 16 at
@@ -46,9 +52,11 @@
     to a queue (they stay loading), worked on while the chunks handled since the
     last {!update} (a frame) took less than the budget, at least one chunk per
     frame: in the task that receives an answer, then in a task of their own
-    after each {!update} while the queue is not empty. A chunk no longer wanted
-    when its turn comes is dropped (asked for again if wanted again). Queued
-    chunks count as in flight; {!settled} waits for them.
+    after each {!update} while the queue is not empty; in the order of the
+    requests above (as received within each class), chunks no longer wanted
+    first. A chunk no longer wanted when its turn comes is dropped (asked for
+    again if wanted again). Queued chunks count as in flight; {!settled} waits
+    for them.
 
     {b Cache.} Uploaded chunks are kept in an LRU bounded by [limit] bytes (GPU
     bytes, {!Chunk_renderer.bytes}); evicted chunks have their GPU resources
@@ -64,7 +72,9 @@
     the margin) are wanted too, read and checked on arrival
     ({!Map_format.Map_labels.read}) and kept, decoded, in the same cache
     (counted at twice their size); {!labels} gives them only as a complete set,
-    so that the placement does not depend on the order they arrive in. *)
+    so that the placement does not depend on the order they arrive in. Until
+    then a label chunk arriving changes nothing drawn and asks for no frame
+    ([on_change]). *)
 
 open Js_of_ocaml
 
@@ -147,6 +157,10 @@ type stats = {
       (** HTTP requests for pages (not counted in [requests]). *)
   page_bytes : float;
       (** Bytes they received (not counted in [fetched_bytes]). *)
+  label_reads : int;  (** Label chunks read (their reading started). *)
+  early_labels : int;
+      (** Of which while the visible chunks of the tier were not all loaded (or
+          its pages there): the map of the view comes first, so few. *)
 }
 
 val create :
@@ -168,12 +182,12 @@ val create :
 (** [limit] in bytes (default 96 MB), [max_in_flight] 6, [max_gap] 32 kB,
     [max_length] (of a request) 1 MB, [margin] 0.1 (of the view's size, on each
     side), [hysteresis] 0.3 zoom levels. [on_change] is called when chunks
-    arrive (to redraw). [budget] (ms, default none): see Budget above. [check]
-    (default [false]): [getError] after each chunk uploaded, to tell which
-    upload made a WebGL error. Off, errors are found by the renderer's periodic
-    check and by {!Gl.errors}: [getError] is a round trip to the GPU process
-    that waits for every command sent before it, 2 ms per chunk on a Pixel 8a, 8
-    to 9 ms right after a frame. *)
+    arrive that change the drawing or the label set (to redraw). [budget] (ms,
+    default none): see Budget above. [check] (default [false]): [getError] after
+    each chunk uploaded, to tell which upload made a WebGL error. Off, errors
+    are found by the renderer's periodic check and by {!Gl.errors}: [getError]
+    is a round trip to the GPU process that waits for every command sent before
+    it, 2 ms per chunk on a Pixel 8a, 8 to 9 ms right after a frame. *)
 
 val update : t -> Camera.t -> unit
 (** Selects, cancels, requests and evicts for the camera's view. *)

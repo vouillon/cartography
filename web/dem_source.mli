@@ -12,6 +12,7 @@ type decoded = {
   step : float;
   samples : Typed_array.uint16Array Js.t;
   labels : Typed_array.float32Array Js.t;
+  payload : Typed_array.arrayBuffer Js.t option;
 }
 
 type t
@@ -46,7 +47,20 @@ val window :
     distinct blobs in a half-open rectangle, or [None] while loading. Call
     [request] on indices from the selected window. *)
 
-val request : t -> wanted:(int -> bool) -> int list -> unit
+val blended_labels :
+  t ->
+  detail:Typed_array.arrayBuffer Js.t ->
+  parent:Typed_array.arrayBuffer Js.t ->
+  x:float ->
+  y:float ->
+  scale:float ->
+  mask:int ->
+  width:float ->
+  Typed_array.float32Array Js.t Promise.t
+(** Evaluate contour candidates using two compressed tiles and the same
+    normalized parent UV transform as the renderer. *)
+
+val request : t -> retain:bool -> wanted:(int -> bool) -> int list -> unit
 (** One completion per requested blob. Obsolete replies are dropped before
     decoding and reported through [on_failure] to release the request. *)
 

@@ -12,12 +12,18 @@
 #   QUICK=1);
 # - Luxembourg: tiers 1 and 2 against the full data near their most detailed zoom
 #   (simplification artefacts, measured only);
+# - Luxembourg, the city at zoom 14 (1600x1200), reloaded from the offline store: the
+#   map of the view before its label chunks (at most 2 of its 14 read before its
+#   geometry is loaded), with the default budget and with 1 ms;
 # - the coded triangles (M6c) decoded by the Rust wasm decoder and by the OCaml one
 #   (decoder=ocaml), on Monaco and Liechtenstein: pixel for pixel identical (the same
-#   indices).
+#   indices);
+# - Luxembourg: a dashed track (in the Gruenewald, across a shattering cell border) at
+#   dpr 1 and 2.625: dashes and gaps alternating with the pattern's period and share.
 # GL: OSM_NG_GL if set, else the GPU when the browser starts with it, else SwiftShader.
 #
-#   web/test/chunks.sh       (SHOTS=1 also writes the screenshots of web/screenshots/, or of SHOTS_DIR)
+#   web/test/chunks.sh       (SHOTS=1 also writes the screenshots of web/screenshots/, or of SHOTS_DIR;
+#                             ONLY=order,path runs only the suites of those kinds)
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
@@ -77,6 +83,13 @@ if has('luxembourg.map'):
                    'views': views, 'exact': True})
     suites.append({'kind': 'tiers', 'map': 'data/luxembourg.map', 'full': 3,
                    'views': [['tier1', 6.13, 49.70, 10.9, 1], ['tier2', 6.1300, 49.6116, 13.9, 2]]})
+    # A track (dashes 6 + 3 px) crossing the tier-3 cell border at 6.15234375 E.
+    suites.append({'kind': 'dashes', 'map': 'data/luxembourg.map', 'view': [6.1525, 49.66915, 17], 'colour': [153, 102, 0],
+                   'dash_px': 6, 'gap_px': 3, 'dprs': [1, 2.625],
+                   'path': [[6.151857, 49.669102], [6.152099, 49.669102], [6.152340, 49.669126], [6.152662, 49.669149],
+                            [6.152876, 49.669184], [6.153145, 49.669218]]})
+    suites.append({'kind': 'order', 'map': 'data/luxembourg.map', 'view': [6.1300, 49.6116, 14.0], 'size': [1600, 1200],
+                   'params': ['', 'chunkbudget=1'], 'max_early': 2, 'min_labels': 8})
 # The Rust decoder against the OCaml one: the same indices, so the same pixels.
 li_views = [['country', 9.53, 47.17, 11.0], ['city', 9.5209, 47.1410, 14.5], ['street', 9.5215, 47.1395, 17.0]]
 mc_views = [['whole', 7.4200, 43.7380, 14.3], ['harbour', 7.4245, 43.7350, 16.2], ['street', 7.4275, 43.7395, 18.2]]
@@ -84,6 +97,9 @@ for name, views in [('monaco', mc_views), ('liechtenstein', li_views)]:
     if has(f'{name}.map'):
         suites.append({'kind': 'compare', 'a': [f'data/{name}.map', ''], 'b': [f'data/{name}.map', 'decoder=ocaml'],
                        'views': views, 'exact': True})
+only = os.environ.get('ONLY')
+if only:
+    suites = [su for su in suites if su['kind'] in only.split(',')]
 plan = {'base': f'http://127.0.0.1:{port}/', 'slow_base': f'http://127.0.0.1:{slow}/', 'tmp': work,
         'out': os.environ.get('SHOTS_DIR', 'web/screenshots') if shots else None, 'gl': [gl] if gl else ['gpu', 'swiftshader'], 'suites': suites,
         'results': f'{work}/results.json'}

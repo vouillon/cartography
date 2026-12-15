@@ -34,6 +34,22 @@ val zoom_at : t -> float * float -> float -> unit
 (** [zoom_at c p dz] changes the zoom by [dz], keeping the point under the
     screen position [p] in place. *)
 
+val clamp_zoom : float -> float
+(** Within [[min_zoom, max_zoom]]. *)
+
+val zoom_to :
+  t ->
+  centre:float * float ->
+  anchor:float * float ->
+  float * float ->
+  float ->
+  unit
+(** [zoom_to c ~centre ~anchor p z]: from the view centre [centre], zoom [z]
+    (clamped) with the frame point [anchor] under the screen position [p]. With
+    [centre] and [anchor] taken before a change of zoom, the result does not
+    depend on the camera in between, and is exactly that of {!zoom_at} for the
+    same change (the wheel's easing lands where a direct zoom would). *)
+
 val fit : t -> min_x:float -> min_y:float -> max_x:float -> max_y:float -> unit
 (** Centres on a box and zooms so that it fills the canvas (with a small
     margin). *)

@@ -42,20 +42,58 @@ also take `decoder=ocaml` (the coded triangles decoded by `Map_format.Tri_codec`
 instead of the Rust decoder) or `decoder=bytes` (the same, through OCaml bytes), `tier=K`
 (draw tier K at every zoom), `cache=MB` (the cache limit, default 96), `layering=0`
 (ignore the bridge layers: the M6a drawing order), `casing=0` (no road casings: to
-measure their cost), `labels=0` (no labels: none fetched
+measure their cost), `dash=0` (dashed layers drawn solid, their ornaments left out, no
+distances computed: the drawing of a map pack), `dashfit=0` (no whole number of dash
+periods per line: the pattern starts at each line's first point; below, "Dashed
+strokes"), `labels=0` (no labels: none fetched
 nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full),
 `chunkbudget=MS` (ms of chunk reading and uploading per frame, the rest queued for the
-next frames, those in the view first; default 16; 0: none, every chunk of an answer at once;
+next frames in the order of the requests, the geometry in the view first; default 16;
+0: none, every chunk of an answer at once;
 `chunk_loader.mli`, "Budget"), `uploadcheck=1` (`getError` after each chunk uploaded, to
 tell which upload made a WebGL error; off by default: each call waits for the GPU
 process, about 2 ms per chunk on a phone and 8 to 9 ms right after a frame, and errors
 are found anyway by the renderer's periodic check and `__map.errors()`),
 `rangemax=BYTES` (the longest request of coalesced chunks, default 1048576), and `bench=PATH` with `benchmode=warm|cold`, `frames=N` and
-`benchdetail=1` (the benchmark mode, below).
+`benchdetail=1` (the benchmark mode, below). Inertia (below): `inertia=0` (none: a
+release stops the map dead and a wheel notch zooms at once, as before),
+`flingdecay=MS` (the time constant of a pan fling, default 300), `pinchdecay=MS` (of a
+pinch's, default 200), `wheelease=MS` (a wheel notch's ease, default 150; 0: none).
 
 Controls: drag to pan, wheel or pinch to zoom around the cursor, double-click to zoom
 in. The overlay shows the zoom, draw calls, triangles and segments drawn, the mean CPU
 time to issue a frame (last 60 frames), and the load timings.
+
+**Inertia** (December 15, 2026; `web/inertia/inertia.mli`, the physics, pure and tested
+natively by `test/inertia/`; `web/motion.mli`, applied to the camera). On release, a
+drag keeps going at the pointer's velocity (a least-squares slope over the last 100 ms
+of events, coalesced events included, with their timestamps) and slows down: the speed
+decays exponentially (time constant 300 ms) towards -50 px/s and the fling ends when
+it reaches 0, so that a release at v px/ms travels v·300 - 15·ln(1 + v/0.05) px: 254 px
+in 0.9 s at 1 px/ms, 1134 px in 1.3 s at the cap of 4 px/ms. No fling under 0.15 px/ms,
+after the pointer stood still for 50 ms before the release, after a click (press and
+release within 4 pixels: it places a routing point as before), a marker drag, or a
+`pointercancel`. A pinch flings the same way, its pan and its zoom rate (from 0.8 to 6
+levels per second), with a 200 ms time constant, the zoom about the pinch's last centre;
+two fingers lifted within 100 ms of each other count as the pinch's end, and when one
+finger stays the samples restart (no jump, no fling at the pinch's velocity). A wheel
+notch eases the zoom to its target in 150 ms (ease-out cubic), the point under the
+cursor fixed; notches during the ease add to the target, which is exactly the zoom a
+direct step would reach (and the view too, for one notch). A wheel event is a notch when
+it is a line or page delta, or a pixel delta of at least 50 px or a multiple of
+4.000244140625 px (Chrome on macOS's wheel, from memory; the deltas of real wheels were
+not measured here, only CDP's synthetic events: a high-resolution wheel with smaller
+deltas stays direct); it is
+applied at once (as before) when ctrlKey is set (a trackpad pinch), when it has a
+horizontal delta, when it is a smaller pixel delta (a trackpad's stream), or within 200
+ms of such an event (a trackpad's momentum). The motion is integrated in closed form
+from the frames' timestamps (the same distance and end at any frame rate), each step
+capped at 50 ms (a stall slows it rather than teleports it). A press stops it at once
+(and is then no click); so do a wheel event (a fling), a window resize, a hidden tab and
+every scripted move (`__map.setView`, `bench`, the benchmark mode), which therefore stay
+exact. A fling stops on an axis where the view centre would leave the map's extent, and
+its zoom at the zoom limits. Frames are requested only while something moves: the page
+is idle again once the motion ends.
 
 ## Shaded relief and contours (regional prototype)
 
@@ -486,6 +524,7 @@ one-tile constant overlay.
 
 ```sh
 PYTHONPATH=dem-rs python3 dem-rs/tests/stack.py web/data
+dem-rs/build-wasm.sh
 dune build --build-dir _build-web @web/site
 web/serve.sh
 ```
@@ -500,17 +539,28 @@ Where detail ends over a continuous coarser layer, the shader blends
 elevations over the outer 24 detail texels (about 620 m at z12 near
 Steg). A cubic smoothstep reaches the base with zero weight derivative.
 Hillshade and contour widths use the derivative of the blended surface,
-including the slope introduced by the changing weight. Contour numbers
-whose original anchors fall in the transition are omitted. The shader
+including the slope introduced by the changing weight. The shader
 samples the base only inside the transition. Equal-resolution neighbours
 from separate packs keep their original detail, as do boundaries without
 an underlying surface. Each cell blends with at most one coarser level.
 This assumes compatible elevations and aligned grids across packs.
 
+For contour numbers the worker repeats the crossing search on boundary
+tiles once both surfaces arrive. Projection, tangents and straight spans
+use the same blended spline and derivatives as the shader. Placement and
+collision checks are unchanged. With contour labels enabled, stacks with
+different maximum zooms retain the compressed bytes of resident tiles so
+the worker can reconstruct both grids without extra network requests.
+The viewer caches the results by detail payload, parent payload, parent
+coordinates, scale and edge mask. Panning or overzooming the same tile
+reuses these candidates. Rebuild `dem.wasm` for the new label exports.
+
 The viewer checks all eight neighbours, including those outside the
 viewport, so the transition stays fixed while panning. A diagonal contact
 rounds an inside corner. `__map.demStats().blended` counts cells drawn with
 a transition mask, even when its feathered strip is off screen.
+`blendedLabels` counts displayed numbers inside the strip and `blendJobs`
+counts cumulative worker requests for blended candidates.
 
 Each pack opens its own directory and worker. The GPU cache, upload
 budget and request limit are shared. Blob indices are local to a pack,
@@ -518,12 +568,75 @@ so equal numbers in different directories cannot overwrite each other.
 On a zoom-in, a resident parent from another pack can cover a cell
 while its detail loads.
 
+Run `node dem-rs/tests/blended.mjs web/data` to check anchor positions,
+gradients and tangents against an independent double-precision spline.
+Append the scalar Wasm path to compare both builds.
 Run `node web/test/terrain_stack.mjs _build-web/default/web` with these
 fixtures and the paged `swiss-region.dempack`. At Steg the western and
 eastern extracts share one visible z12 tile. In either URL order the
 two extracts together reproduce the original pack's pixels. The
 offline download needs eight distinct terrain payloads across the
 three packs, including the six coarser levels.
+
+### Steg LiDAR overlay
+
+The [2026 swissALTI3D release](https://www.swisstopo.admin.ch/en/height-model-swissalti3d-update-20260928)
+includes Liechtenstein. This fixture uses the [2 m bare-earth model](https://www.swisstopo.admin.ch/en/height-model-swissalti3d)
+from the Federal Office of Topography swisstopo (©swisstopo), with the
+Copernicus credits above. Keep the [source attribution](https://www.swisstopo.admin.ch/en/terms-of-use-free-geodata-and-geoservices)
+with the derived pack and any published maps.
+
+Start with the Liechtenstein map, the Swiss z6–12 pack above and the
+release encoder. The first command needs Python 3.11+, NumPy, GDAL with
+PROJ and curl. It caches 40 GeoTIFFs from the federal STAC catalogue
+and two [PROJ grids](https://cdn.proj.org/) under the build directory.
+The source checksums come from STAC and the grid checksums are pinned.
+The script converts LV95/LN02 heights to EGM2008 on the original 2 m
+grid. The measured correction was −0.434 to −0.108 m. The resulting
+GeoTIFF carries the horizontal CRS only so the warp in `build.py` leaves
+the corrected heights alone.
+
+```sh
+python3 dem-rs/tests/steg.py _build-relief/lidar
+python3 dem-rs/build.py --min-zoom 13 --max-zoom 15 \
+  --bbox 9.537 47.101 9.579 47.159 --out web/data/steg-lidar.dempack \
+  _build-relief/lidar/steg-egm2008.tif
+dem-rs/build-wasm.sh
+dune build --build-dir _build-web @web/site
+node dem-rs/tests/pack.mjs web/data/steg-lidar.dempack
+node dem-rs/tests/lidar.mjs web/data
+node web/test/lidar.mjs _build-web/default/web _build-relief/lidar
+```
+
+Open [the interior](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/steg-lidar.dempack&dem=data/swiss-wide.dempack&view=9.55810546875,47.123,16.3&routing=0)
+or [the eastern boundary](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/steg-lidar.dempack&dem=data/swiss-wide.dempack&view=9.580078125,47.119,16.3&routing=0).
+The two z13 tiles, eight z14 tiles and 32 z15 tiles cover the same
+rectangle, about 3.3 × 6.7 km. The pack occupies 1,077,174 bytes. All
+63 shared edges matched exactly, including 22 with different precision.
+The 960 × 640 browser check reproduced the base overview and detail
+interior pixel for pixel. Pinning the boundary view took 12 terrain
+payloads and reproduced the same pixels with the server stopped.
+At the eastern boundary the mean absolute RGB difference from the base
+on the final detail column fell from 15.50 to 0.23 on a 0–255 scale
+with feathering enabled. This comparison uses zoom 16.3 with labels off.
+
+The spatial feather does not remove changes when switching sources at
+z13. The following differences use 131,072 fixed positions at z13 texel
+centres, evaluating each decoded cubic spline and its 24-texel transition
+at the same ground positions. Each change is the finer surface minus the
+coarser one. These are differences between rendered surfaces, not errors
+against surveyed elevations.
+
+| Level change | Mean signed (m) | Median absolute (m) | 95th percentile absolute (m) |
+| --- | ---: | ---: | ---: |
+| z12 → z13 | −7.25 | 4.98 | 23.16 |
+| z13 → z14 | −0.74 | 0.55 | 6.17 |
+| z14 → z15 | −0.36 | 0.26 | 3.35 |
+
+The largest change occurs where Copernicus surface heights give way
+to bare ground. At z15 the 24-texel strip is about 78 m wide here,
+compared with 312 m at z13. The test deliberately preserves the
+existing renderer settings to expose both effects.
 
 ### Building adjoining regions
 
@@ -1101,8 +1214,11 @@ OSM id, and one range per draw group (class, layering bucket).
 `osm/render/format/chunk_policy.mli`, shared with the native tests): the tier from the
 zoom with 0.3 levels of hysteresis; the chunks of the view (plus 10% on each side) by a
 walk of the manifest's tree, and those of tier 0; missing ones fetched by HTTP range,
-adjacent ones coalesced (gaps up to 32 kB, up to 1 MB per request), tier 0 first then
-nearest first, 6 requests at a time, aborted when none of their chunks is wanted any
+adjacent ones coalesced (gaps up to 32 kB, up to 1 MB per request), tier 0 first, then
+the geometry in the view, its label chunks, the geometry of the margin and its label
+chunks, nearest first within each (the map of the view before its labels: at zoom 14 over
+Paris, 445 label chunks delayed the map of a reload by 0.6 s), 6 requests at a
+time, aborted when none of their chunks is wanted any
 more; each chunk read in place from the response and uploaded (points texture, element
 buffer), then the response dropped; an LRU of uploaded chunks bounded in GPU bytes
 (default 96 MB, `cache=MB`), never evicting what is wanted or drawn. Until all the
@@ -1127,8 +1243,8 @@ merge: no casing line across a crossing). Bridges (`osm/render/layering.mli`): l
 1 and 2 are drawn above level 0, with a darker casing (0.55 of the colour) and square
 ends, so a bridge reads as a deck over what it crosses. Tunnels of vehicle roads have
 classes of their own (`tunnel_major`, `tunnel_minor`, and `tunnel_rail`): pale casing
-and inline under the buildings, i.e. faded rather than dashed (dashes need the distance
-along the line, which a segment's quad does not have). Casings are 2.5 pixels wider than
+and inline under the buildings, the casing (and the railway) dashed since December 15
+(below, "Dashed strokes"). Casings are 2.5 pixels wider than
 the inline. Why two passes: a single pass drawing each road once with its border in the
 fragment shader halves the segments, but the border of one road then covers the inline
 of the road it meets, unless a depth or stencil test orders them; the cost of the second
@@ -1150,6 +1266,50 @@ chunk, as one call when they are adjacent (no bridge group between).
 from its `min_zoom` to its `fade_zoom`, the client scaling the colour's alpha from the
 camera's zoom (no geometry, no work per feature). Buildings: fill from 14 to 14.5,
 outline from 16 to 16.5.
+
+### Dashed strokes (December 15, 2026)
+
+A stroke layer may carry a dash pattern (`Map_pack.dash`: dash and gap lengths in CSS
+pixels at an integer zoom, square or round ends, and an "ornament" flag), stored in the
+manifest (version 10: the paint's slots 10 and 11 and the layer's flags,
+`map_manifest.mli`); the chunks are unchanged. Format-2 maps and map packs have no
+dashes: their style table is the style's without them (`Style.undashed`: dashed layers
+solid, ornaments left out), so they are byte-identical to before.
+
+**Distance along the line** (`osm/render/format/dash.mli`): computed by the client when
+it uploads a chunk, only for the groups (class, bucket) with a dashed layer: per point,
+the distance from its polyline's first point and the polyline's length, summed in
+float64 from the points drawn, in a small RG32F texture (8 bytes a point, as wide as
+the least power of 2 whose square holds them, so a row of padding at most) read by the
+line shader at each segment's first point (`Line_program`, mode 2), as the points are.
+The fragment shader then places the pattern along the segment's quad from the segment's
+start distance, clamped to the segment (the round joins and caps of the capsules stay
+covered by the dash or gap of the end they belong to).
+
+**Scale while zooming**: the pattern is drawn `2^(zoom - round zoom)` times its size
+(0.71 to 1.41), so its length on the ground is fixed within each zoom step: dashes stay
+put while zooming and split in two (or merge) at the half levels instead of sliding
+along the lines.
+
+**Fitting** (default; `dashfit=0` off): each polyline gets a whole number of periods,
+the period stretched or shrunk to its length (`n = max 1 (round (L / P))`), with dashes
+centred on the multiples of the period: every polyline starts and ends with half a
+dash. Lines are drawn in pieces (cut on the shattering cells of their tier, and in the
+full tier into runs at way junctions), so a dash spans each cut whole, with no phase
+jump; a line's ends at junctions are drawn. Without fitting the pattern starts at each
+piece and is cut at its end (a half dash or odd gap at each cut). The price: periods
+vary from piece to piece (at most a factor 1.5 for a piece of 1.5 periods, a few
+percent for long pieces), and a boundary between two areas (two communes) is stroked
+twice, once per ring: in phase where both rings' pieces run between the same cuts, out of
+phase where they do not (not seen in the views examined: commune and national
+boundaries at zooms 13 to 16 show a single regular pattern).
+
+**The style** (December 15): tracks long dashes (6 + 3 px), footways, paths,
+bridleways and corridors short dashes (3 + 2), steps short heavy dashes (2 + 1.5, their
+width unchanged), ferries 6 + 4, national and regional boundaries 8 + 3, local
+boundaries 4 + 3, tunnels: the casing of roads and the railway 4 + 3. Ornaments,
+drawn only dashed: railway ties (light dashes 6 + 6 inside the grey line from zoom
+17) and aerialway ticks (dashes 1 px long, 6 px wide, every 16 px, from zoom 14).
 
 ## Labels (M9)
 
@@ -1339,10 +1499,23 @@ before unnamed, then the area's size; then the OSM id. One label class per categ
 sets** of the last tier, label chunks of their own after the tiers' label chunks: groups
 1 and 2 (loaded with the tier, as its labels) and group 3 (loaded from zoom 16.5, kept
 down to 16.2). A label set is a label tier with a tier and a least zoom (`label_sets`);
-the tier's own label chunks are byte for byte those of the map without points of
-interest. Each label class has an icon or none and a pass (`label_icons`: the points of
-interest are the second pass, only in label sets); a label of a class with an icon may
-have an empty text (`Map_labels.check`).
+the tiers' own label chunks are byte for byte those of the map without points of
+interest, but the last tier's, which lack the house numbers (below). Each label class has
+an icon or none and a pass (`label_icons`: the points of interest and the house numbers
+are the second pass, only in label sets); a label of a class with an icon may have an
+empty text (`Map_labels.check`).
+
+**House numbers** (December 15, 2026): with points of interest, the house numbers (class
+`housenumber`, from zoom 17, priority 100,000, below every point of interest's) are in
+the label set of zoom 16.5 with group 3, out of the last tier's own label chunks, and are
+placed in the second pass, after every point of interest: a house number never takes the
+room of a point of interest. Their class is the one class of the second pass without an
+icon (manifest version 9 unchanged; a client from before this date refuses such a map:
+"label class 18: second pass without an icon"). Without points of interest (format 2,
+`--no-pois`) they stay in the tier's own label chunks, in the first pass, byte for byte as
+before. Luxembourg: the last tier's own label chunks 2.54 → 1.15 MB, and the set of zoom 16.5
+grows from 80 to 1,276 chunks; a view at zoom 14.5 or 15.5 fetches 35 to 51% fewer label
+bytes (Luxembourg-Ville and Châtelet, 1280×800 and 411×788).
 
 **Icons**: SVG path data in the manifest (`icon_names`, `icon_paths`, `icon_boxes`: the
 view box, the side on the map, 15 CSS pixels, and a halo of 1.5), 48 icons, 21 kB: no
@@ -1365,11 +1538,39 @@ when a label takes its room. Texts are measured when the chain first tries them 
 the candidates eligible up to the step placed), the same placement as measuring first.
 The chain of the labels is kept when only the label sets change (group 3 arriving at
 16.5). A point of interest whose icon alone does not fit is not measured (its box holds
-the icon's).
+the icon's). The house numbers of the second chain come after the points of interest
+(lower priority), with the chain's hysteresis within their band only (December 15, 2026,
+`Label_place.step_order`): at each step the chain tries the labels with an icon, those
+of the step below first, then the labels without, those of the step below first. Before,
+the hysteresis covered the whole chain: a house number placed at a step where a point of
+interest at its place was refused (a label of the first chain in its way at that step
+only) was tried first at the next, and kept the room at every step above (the Carrefour
+Market of 37 rue de Lyon, Paris, hidden by its "37" from zoom 17.25 up). Now a house
+number can disappear while zooming in, at the step where a point of interest takes its
+room; the first chain, without icons, is one band, placed exactly as before (checked on
+Paris and Luxembourg, every step of 29 views). Among the points of interest, a label of
+the step below keeps its privilege only against those of its class (one class a
+category, `poi_<name>` in the manifest; December 15, 2026): the band is tried by
+priority, but a kept label just before the best label of its class not kept when that
+one outranks it. A kept café is still tried before the other cafés, no longer before a
+museum or a pharmacy that outranks it (before, zooming in at the Louvre, the kept
+supermarket "Carrousel du Louvre" hid the "Musée du Louvre" at zooms 16 to 16.5). A point
+of interest can then disappear
+while zooming in for one of another category of higher priority (in 24 views of Paris
+and Luxembourg, 2,022 such drops over their steps, for 5,552 by labels of the first
+chain). The categories have bands of priority of their own (1,000 each); were two to
+interleave, a kept label goes ahead of a better one of another class only when a label of
+its own class not kept outranks that one. Tested by `test_labels` (the cases above,
+synthetic) and `test_label_kept` (on maps with points of interest given as arguments: at
+every step of views at zooms 16.5 to 19, no point of interest refused with only house
+numbers in its way, nor with only points of interest kept of another class and lower
+priority; the default run has none and prints SKIP); the latter property also by
+`test_chunks` on Monaco and Liechtenstein.
 
 **Tests and benchmarks**: `__map.labelStats()` and the benchmark's results add
-`poiCandidates` and `pois` (points of interest eligible and placed; `placed` and
-`candidates` count the labels only); the benchmark adds `textsMeasureMs`. `offline.sh`
+`poiCandidates` and `pois` (points of interest eligible and placed, those with an icon;
+`placed` and `candidates` count the labels only, the house numbers of the second pass
+included); the benchmark adds `textsMeasureMs`. `offline.sh`
 takes `OFFLINE_POIS=Z` (check f: after the region download nothing of the region is left
 to store, and every offline view at zoom Z or more places points of interest, with as
 many eligible as online, so their label chunks, the set of zoom 16.5 included, came from
@@ -1864,6 +2065,13 @@ dune exec --build-dir _build-web ./test/render/shared_edges.exe -- DB [WORK_DB]
                                                  # boundaries shared between area features, per tier
 ```
 
+`test/inertia/test_inertia` (native, `dune test ./test/inertia`): flings travel the same
+distance and stop at the same time at 120 Hz, 60 Hz, 30 fps and irregular frames; the
+distances and times of the closed form; the speed cap; no fling under the thresholds,
+after a still pointer or when disabled; velocity from irregular, dense and noisy
+samples, the window, a sample out of order; wheel easing monotonic and exact, notches
+adding to the target, and the notch and trackpad rule.
+
 `test/render/test_codec` (native): fixed cases (holes, pinches, apart components, rings
 stored backwards, skipped points; refusals: a vertex inside, overlapping or repeated
 vertices), QCheck polygons triangulated by `Spatial_geom.Triangulate` (stars with holes,
@@ -1965,7 +2173,15 @@ December 10 data the pan needed a single request); four views on fresh pages
 (bytes, requests, time to the settled frame, GPU time by timer queries, CPU time) for
 each fill path and at two canvas sizes; the two fill paths compared pixel by pixel;
 the four views with `chunkbudget=1` (chunks spread over frames) against `chunkbudget=0`, pixel
-for pixel once settled; tiers 1 and 2 against the full data (measured only).
+for pixel once settled; tiers 1 and 2 against the full data (measured only); the map of
+the view before its labels: the city at zoom 14 reloaded from the offline store (the
+benchmark's cold mode, with the default budget and with 1 ms), at most 2 of its 14 label
+chunks read before its geometry is loaded (`earlyLabels` in `__map.stats()`; 14 with the
+order of before), and labels shown (`ONLY=order` runs this suite alone); a dashed
+track crossing a shattering cell border, sampled along its path at dpr 1 and 2.625:
+found solid with `dash=0` at 90% of the samples, then dashes and gaps alternating with
+the pattern's share and period (within 0.15 and 25%), none twice its length. The
+equivalence with M6a runs with `dash=0`.
 
 Labels (M9): `test/render/test_labels.ml` (placement independent of the order of the
 candidates, no overlap, priorities, upright and repeated line labels, bent and short
@@ -1997,7 +2213,14 @@ software GL), and fails on a console or WebGL error, a blank canvas, copied sect
 a drag or wheel zoom (real input events) that does not keep the point under the cursor
 in place, or, at device pixel ratio 2, a drawing buffer that does not double or does not
 follow a window resize. It also loads the js_of_ocaml build. It prints `SKIP` when no
-headless browser starts. Pinch zoom is not tested.
+headless browser starts. It then runs `web/test/inertia.mjs` on Monaco's chunked map
+(with routing when `monaco.routing` is there): flings through real mouse and touch events
+(exact event times; distances against the closed form; at rest in time), no fling after
+a pause, a press stopping a fling, clicks and taps placing points without moving the
+map, wheel notches eased to exactly the zoom and view of `inertia=0`, trackpad deltas
+and ctrl+wheel applied at once, scripted moves stopping a fling, pinch flings anchored at
+their centre, two fingers then one without a jump or a fling, `inertia=0` as before,
+and no frame drawn for a second once everything is still.
 
 `web/test/reference.sh DB` (DB: the Monaco database the pack was built from) takes
 three `hud=0` screenshots of Monaco (whole, harbour, street level) and runs
@@ -2022,15 +2245,17 @@ error otherwise):
 | `project(lon, lat)` | CSS pixel `[x, y]` (from the top left) of a point, with the camera used by the shaders |
 | `unproject(x, y)` | `[lon, lat]` |
 | `setView(lon, lat, zoom)` | moves and draws now |
-| `stats()` | zoom, draw calls, triangles, segments, mean frame time, frames drawn, buffer sizes, device pixel ratio, drawing buffer size; chunked maps: tier, chunks visible, loaded, in flight and drawn, cache and fetched bytes, requests, aborted, uploads and their time (and decoding), complete, fallback tier |
+| `stats()` | zoom, draw calls, triangles, segments, mean frame time, frames drawn, buffer sizes, device pixel ratio, drawing buffer size; chunked maps: tier, chunks visible, loaded, in flight and drawn, cache and fetched bytes, requests, aborted, uploads and their time (and decoding), complete, fallback tier, label chunks of the view (`labelChunks`, `labelsComplete`), label chunks read (`labelReads`) and of them before the view's geometry was loaded (`earlyLabels`) |
 | `pixelStats()` | draws, reads the canvas back in the same task, returns the share of non-background pixels and the number of distinct colours |
 | `bench(n)` | draws `n` frames, each forced to completion by reading a pixel back; mean milliseconds |
 | `bench(name \| { name, path, frames, mode })` | the benchmark mode (above): a promise of the result, also left in `benchResult` |
+| `dashStats()` | chunked map: `{ ms, points, bytes }`: the time computing distances along dashed lines at upload, their points and the bytes of their textures, since the page opened |
 | `chunkTimings()` | chunked map: per chunk received, `[index, bytes, triangles, read ms, decode ms, upload ms]` |
 | `only("fill" \| "line" \| "none" \| "all")` | draws only some batches (profiling) |
 | `errors()` | WebGL errors and failures recorded |
 | `zeroCopy` | the vertex Bigarray is a view of the fetched `ArrayBuffer` (chunked map: a function, for the last chunk read) |
 | `renderer` | the GPU (`WEBGL_debug_renderer_info`) |
+| `moving()` | a fling or a wheel ease is in progress |
 | `readCanvas()` | draws, returns `{ width, height, rgba }` (base64, bottom row first) |
 | `gpuBench(n)` | a promise of `{ ms: [...] }`: GPU time of `n` frames (`EXT_disjoint_timer_query_webgl2`), or `null` |
 | `settled(timeout)` | chunked map: a promise, true once the view's chunks (label chunks included) are loaded, nothing is in flight, the labels of the current zoom's step are shown (laid out by a drawn frame: the hook advances the placement itself, and asks for a frame) and no label is fading |
@@ -2060,7 +2285,9 @@ error otherwise):
   (`map_format`) also holds the chunk (`map_chunk.mli`), the manifest
   (`map_manifest.mli`) and the client's policies (`chunk_policy.mli`).
 - `web/`: `gl` (WebGL2 helpers), `pack_source` (typed-array views of the fetched
-  file), `camera` (view and projection), `line_program` (the stroke program),
+  file), `camera` (view and projection), `inertia/` and `motion` (flings and wheel
+  easing: the physics, a library tested natively, and its application to the camera),
+  `line_program` (the stroke program),
   `overlay` (route and markers), `renderer` (M6a: programs, buffers, draw calls),
   `chunk_renderer` and `chunk_loader` (M6b), `tri_wasm` (the Rust triangle decoder) and
   `bench` (the benchmark mode, M6c), `serve.py` (static server with ranges), `hud`, `routing` (the wasm routing runtime: instantiation, export calls,

@@ -1,7 +1,7 @@
 open Js_of_ocaml
 module Int_tbl = Hashtbl.Make (Int)
 
-type blend = { parent : int; zoom : int; mask : int }
+type blend = { parent : int; mask : int; u : float; v : float; scale : float }
 (** Coarser payload under a detail tile. Mask bits in order from low to high are
     W, E, N, S, NW, NE, SW, SE, in the detail tile's native grid. *)
 
@@ -21,7 +21,7 @@ type pack = {
   previous : Dem_source.tile list array;
 }
 
-type t = { packs : pack list; lo : int; hi : int; count : int }
+type t = { retain : bool; packs : pack list; lo : int; hi : int; count : int }
 
 let levels t = (t.lo, t.hi)
 let count t = t.count
@@ -80,7 +80,11 @@ let open_packs ~labels ~store ~urls ~on_ready ~on_tile ~on_failure ~on_error =
           p
         in
         let packs = List.map mount (List.filter_map Fun.id results) in
-        on_ready { packs; lo = !lo; hi = !hi; count = !next })
+        let retain =
+          labels
+          && List.exists (fun p -> snd (Dem_source.levels p.source) < !hi) packs
+        in
+        on_ready { retain; packs; lo = !lo; hi = !hi; count = !next })
     |> Promise.catch (fun _ ->
         on_error "could not mount terrain";
         Promise.resolve ()))
@@ -134,7 +138,12 @@ let transition candidates level x y =
           lor bit 16 (-1) (-1) lor bit 32 1 (-1) lor bit 64 (-1) 1
           lor bit 128 1 1
         in
-        if mask = 0 then None else Some { parent; zoom; mask }
+        if mask = 0 then None
+        else
+          let n = 1 lsl (level - zoom) in
+          let offset i = float (i mod n) /. float n in
+          Some
+            { parent; mask; u = offset x; v = offset y; scale = 1. /. float n }
     | _ -> None
 
 type window = Pending | Too_many | Ready of tile list
@@ -216,8 +225,19 @@ let request t ~wanted indices =
           indices
       in
       if not (List.is_empty ids) then
-        Dem_source.request p.source ~wanted:(fun i -> wanted (i + p.base)) ids)
+        Dem_source.request p.source ~retain:t.retain
+          ~wanted:(fun i -> wanted (i + p.base))
+          ids)
     t.packs
+
+let blended_labels t index b ~detail ~parent ~width =
+  let p =
+    List.find
+      (fun p -> index >= p.base && index - p.base < Dem_source.count p.source)
+      t.packs
+  in
+  Dem_source.blended_labels p.source ~detail ~parent ~width ~x:b.u ~y:b.v
+    ~scale:b.scale ~mask:b.mask
 
 let region t frame bounds =
   let halo =

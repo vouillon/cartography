@@ -1344,15 +1344,33 @@ let reach (tr : Tiers.tier) ~cls ~min_zoom ~text =
 
 let tier_path index = Printf.sprintf "render/labels%d" index
 
-let build ?path ?where db labels ~index (tr : Tiers.tier) =
+let build ?path ?where ?(also = []) db labels ~index (tr : Tiers.tier) =
   let path = Option.value path ~default:(tier_path index) in
   let hi = tr.max_zoom +. margin in
   let lo = tr.min_zoom -. margin in
+  let in_tier q =
+    q |> Q.filter E.(Label.min_zoom < float hi && Label.max_zoom > float lo)
+  in
+  let q = in_tier (Q.scan labels) in
   let q =
-    Q.scan labels
-    |> Q.filter E.(Label.min_zoom < float hi && Label.max_zoom > float lo)
+    match also with
+    | [] -> q
+    | _ ->
+        Q.union
+          (q
+          :: List.map
+               (fun (t, keep) -> Q.scan t |> Q.filter keep |> in_tier)
+               also)
+        |> Q.bind Label.def
   in
   let q = match where with Some w -> Q.filter w q | None -> q in
+  (* With rows of other tables, the class too: a point of interest and a house number of
+     one element (an unnamed one: Labels.fixed_point_labels) are in one order. *)
+  let order : Exprs.t =
+    match also with
+    | [] -> [ Tier.hilbert; Tier.osm_type; Tier.osm_id; Tier.piece ]
+    | _ -> [ Tier.hilbert; Tier.osm_type; Tier.osm_id; Tier.piece; Tier.cls ]
+  in
   Db.materialize db path
     (q
     |> Q.flat_map_batch ~ordinal:"piece" "label_pieces" Tier_label.def
@@ -1400,6 +1418,5 @@ let build ?path ?where db labels ~index (tr : Tiers.tier) =
            Tier_label.lats;
            Tier_label.hilbert;
          ]
-    |> Q.bind Tier.def
-    |> Q.order_by [ Tier.hilbert; Tier.osm_type; Tier.osm_id; Tier.piece ]);
+    |> Q.bind Tier.def |> Q.order_by order);
   Db.table db path ~def:Tier.def

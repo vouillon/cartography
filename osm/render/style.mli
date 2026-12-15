@@ -55,6 +55,14 @@ val has_stroke : int -> bool
 (** The class has a stroke layer: for an area class, its rings are also stored
     as lines. *)
 
+val ornament : layer -> bool
+(** The layer is an ornament: dashes only ([Map_pack.dash.ornament]). *)
+
+val undashed : layer list -> layer list
+(** The layers of a class as drawn without dashes (map packs, format-2 chunked
+    maps: their files have no dashes): the ornaments ([Map_pack.dash.ornament])
+    left out, the other layers solid. *)
+
 val background : Map_pack.colour
 (** The colour of land where nothing is drawn: neutral. The sea is drawn by the
     class ["sea"] (the pieces of geometry/sea), when the database was assembled

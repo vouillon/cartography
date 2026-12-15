@@ -846,8 +846,9 @@ let attempt r i =
     built_geom
   end
 
-(* Fast path for point labels kept from step [k - 1] when [under = None]: anchors only
-   move apart as zoom grows while boxes and [repeat] stay constant, so they always fit. *)
+(* Fast path for the first labels of a step's order when all are point labels kept from
+   step [k - 1] (and [under = None]): anchors only move apart as zoom grows while boxes
+   and [repeat] stay constant, so they fit again together. *)
 let place_kept_point r i =
   let c = r.cands.(i) and ppu = r.ppu in
   let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
@@ -1191,6 +1192,13 @@ type chain = {
   before_buf : bool array;
   order_buf : int array;
   rest_buf : int array;
+  class_of : int array;
+      (** The candidates with an icon: their class, numbered from 0 in the chain
+          (-1: no icon); [[||]] without icons. *)
+  class_head : int array;
+      (** By class: the first label kept not yet tried ([step_order]), -1
+          between steps. *)
+  kept_next : int array;  (** The next label kept of the same class. *)
 }
 
 let step_zoom ~base k = base +. (float k *. step)
@@ -1227,6 +1235,26 @@ let chain ?under ?measure ?min_size ?order ~base cands zooms =
   let has_lines =
     Array.exists (fun (c : candidate) -> c.line && Array.length c.xs >= 2) cands
   in
+  let class_of, classes =
+    if Array.exists (fun (c : candidate) -> c.icon >. 0.) cands then begin
+      let ids = Int_tbl.create 64 in
+      let class_of =
+        Array.map
+          (fun (c : candidate) ->
+            if c.icon >. 0. then (
+              match Int_tbl.find_opt ids c.cls with
+              | Some k -> k
+              | None ->
+                  let k = Int_tbl.length ids in
+                  Int_tbl.add ids c.cls k;
+                  k)
+            else -1)
+          cands
+      in
+      (class_of, Int_tbl.length ids)
+    end
+    else ([||], 0)
+  in
   {
     base;
     all = cands;
@@ -1247,6 +1275,9 @@ let chain ?under ?measure ?min_size ?order ~base cands zooms =
     before_buf = Array.make n false;
     order_buf = Array.make n 0;
     rest_buf = Array.make n 0;
+    class_of;
+    class_head = Array.make classes (-1);
+    kept_next = (if classes > 0 then Array.make n (-1) else [||]);
   }
 
 let candidates c = c.all
@@ -1287,14 +1318,50 @@ let cache_grid c d g =
   c.last_grid_step <- d;
   c.last_grid <- Some g
 
-(* Step [k]'s candidates, in the order they are tried: the point labels placed at step
-   [k - 1] (by priority), then all the others by priority. Kept points first, because
-   they surely fit again (their anchors only move apart). Kept line labels are not
-   ahead of the rest: a place becoming eligible must not lose to a road name placed
-   before it was (a village at its latest zoom hidden by a street at every step
-   above). A line label tries first the places it had (their arc lengths in metres),
-   then the usual ones: zooming in, it stays where it was unless a label of higher
-   priority now needs the room. *)
+(* Step [k]'s candidates, in the order they are tried, by band: the labels with an icon
+   (points of interest), then those without.
+
+   Without an icon (the first chain, the house numbers of the second): the point labels
+   placed at step [k - 1] (by priority), then all the others by priority. Kept points
+   first, because they surely fit again (their anchors only move apart). Kept line
+   labels are not ahead of the rest: a place becoming eligible must not lose to a road
+   name placed before it was (a village at its latest zoom hidden by a street at every
+   step above). A line label tries first the places it had (their arc lengths in
+   metres), then the usual ones: zooming in, it stays where it was unless a label of
+   higher priority now needs the room.
+
+   With an icon (December 15, 2026, second rule): by priority, but a point label kept
+   from step [k - 1] is tried ahead of the labels of its class not kept (one class a
+   category of points of interest): at the place of the best of them when it outranks
+   it, just before it (the kept labels of the class there by priority), else at its own
+   place. A kept café is tried before the other cafés, no longer before a museum or a
+   pharmacy that outranks it. The categories have bands of priority of their own (1,000
+   a category): there the kept labels of a class come first in its band, and none is
+   ahead of a label of another class of higher priority. Were two classes to
+   interleave, a kept label goes up only as far as the label of its class it must
+   precede: past one of another class of higher priority only when a label of its own
+   class not kept outranks that one (no order keeps both kept-first in the class and
+   priority across classes then), and the labels not kept keep their order. A total
+   order, from the ranks and the set kept only. Rather than at the place of the best of
+   its class kept or not: a kept café alone of its class (all the others kept too) would
+   otherwise go ahead of a museum because a café far away outranks it, for nothing;
+   rather than the classes ordered by their best candidate, each whole: with interleaved
+   classes a whole class, unkept labels included, would go ahead of better labels of
+   another.
+
+   The bands (December 15, 2026, first rule): the privilege of the labels kept never
+   holds against a band before. A house number (no icon, after every point of interest
+   in priority) placed while a point of interest was refused (a label of the first chain
+   in its way at that step only) otherwise held the room at every step above, tried
+   before it (the Carrefour Market of 37 rue de Lyon, Paris, hidden by "37" from zoom
+   17.25 up). By icon rather than by a threshold of priority: what makes a point of
+   interest is its class (its icon, in the manifest), and the first chain, without
+   icons, is one band: its order is as before.
+
+   The labels kept are placed without a test only as the first labels of the order
+   (all kept points): placed together at step [k - 1], they fit again together. One
+   tried after a label not kept may not fit (that one took its room). In the first
+   chain, every kept point label is in that prefix, as before. *)
 let step_order c k =
   let n = Array.length c.all in
   let z = step_zoom ~base:c.base k in
@@ -1317,34 +1384,97 @@ let step_order c k =
     | Some pr -> Int_tbl.iter (fun _ r -> r := List.rev !r) pr
     | None -> ()
   end;
+  (* One pass: the labels with an icon, kept or not, by priority from the start of
+     [order_buf]; the others from the end of the buffers (in reverse order), the kept
+     points in [order_buf], the rest in [rest_buf]. *)
   let order_buf = c.order_buf and rest_buf = c.rest_buf in
   let by_rank = c.by_rank and zooms = c.zooms and all = c.all in
-  let np = ref 0 and nr = ref 0 in
+  let kept_point i = before.(i) && not all.(i).line in
+  let ni = ref 0 and nk = ref 0 and kp = ref n and kr = ref n in
   for idx = 0 to n - 1 do
     let i = by_rank.(idx) in
     let lo, hi = zooms.(i) in
     if lo <. z_hi && hi >. z then
-      if before.(i) && not all.(i).line then begin
-        order_buf.(!np) <- i;
-        incr np
+      begin if all.(i).icon >. 0. then begin
+        order_buf.(!ni) <- i;
+        incr ni;
+        if kept_point i then incr nk
+      end
+      else if kept_point i then begin
+        decr kp;
+        order_buf.(!kp) <- i
       end
       else begin
-        rest_buf.(!nr) <- i;
-        incr nr
+        decr kr;
+        rest_buf.(!kr) <- i
+      end
       end
   done;
-  if k > 0 then Array.iter (fun (p : placed) -> before.(p.cand) <- false) prev;
-  let total = !np + !nr in
+  let ni = !ni and mp = n - !kp and mr = n - !kr in
+  let total = ni + mp + mr in
   let order =
     if total = 0 then [||]
     else begin
       let a = Array.make total 0 in
-      if !np > 0 then Array.blit order_buf 0 a 0 !np;
-      if !nr > 0 then Array.blit rest_buf 0 a !np !nr;
+      if !nk = 0 then Array.blit order_buf 0 a 0 ni
+      else begin
+        (* The kept labels of each class not yet tried, by priority (a list linked
+           through [kept_next] from [class_head]): one is tried at its place, or, all
+           those left of its class, at the first label of its class not kept (then
+           none is left). Every kept label is taken off at the latest at its place:
+           the heads are -1 again at the end. *)
+        let head = c.class_head
+        and next = c.kept_next
+        and class_of = c.class_of in
+        for j = ni - 1 downto 0 do
+          let i = order_buf.(j) in
+          if kept_point i then begin
+            let cl = class_of.(i) in
+            next.(i) <- head.(cl);
+            head.(cl) <- i
+          end
+        done;
+        let o = ref 0 in
+        for j = 0 to ni - 1 do
+          let i = order_buf.(j) in
+          let cl = class_of.(i) in
+          if kept_point i then
+            begin if head.(cl) = i then begin
+              a.(!o) <- i;
+              incr o;
+              head.(cl) <- next.(i)
+            end
+            end
+          else begin
+            let h = ref head.(cl) in
+            while !h >= 0 do
+              a.(!o) <- !h;
+              incr o;
+              h := next.(!h)
+            done;
+            head.(cl) <- -1;
+            a.(!o) <- i;
+            incr o
+          end
+        done
+      end;
+      for j = 0 to mp - 1 do
+        a.(ni + j) <- order_buf.(n - 1 - j)
+      done;
+      let o = ni + mp in
+      for j = 0 to mr - 1 do
+        a.(o + j) <- rest_buf.(n - 1 - j)
+      done;
       a
     end
   in
-  (order, !np, prior)
+  (* The prefix of kept points: placed at step [k - 1] together, they fit again. *)
+  let n_kept = ref 0 in
+  while !n_kept < total && kept_point order.(!n_kept) do
+    incr n_kept
+  done;
+  if k > 0 then Array.iter (fun (p : placed) -> before.(p.cand) <- false) prev;
+  (order, !n_kept, prior)
 
 let rec advance c k ~continue =
   (* [continue] is also asked before a step is begun once another was finished by this

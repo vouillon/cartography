@@ -72,12 +72,39 @@ let fill ?(min_zoom = 0.) ?(fade = 0.) ~z colour =
     pass = Fill;
     z;
     paint =
-      { colour; width = no_width; extra_px = 0.; min_zoom; fade_zoom = fade };
+      {
+        colour;
+        width = no_width;
+        extra_px = 0.;
+        min_zoom;
+        fade_zoom = fade;
+        dash = None;
+      };
   }
 
-let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ~z
-    colour width =
-  { pass; z; paint = { colour; width; extra_px; min_zoom; fade_zoom = fade } }
+(* [dash]: a dash pattern ({!dashes}). *)
+let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ?dash
+    ~z colour width =
+  {
+    pass;
+    z;
+    paint = { colour; width; extra_px; min_zoom; fade_zoom = fade; dash };
+  }
+
+(* Dash patterns, CSS pixels at an integer zoom (Map_format.Dash); [ornament]: the
+   layer is drawn only where dashes are (Map_pack.dash). *)
+let dashes ?(round = false) ?(ornament = false) dash_px gap_px =
+  { dash_px; gap_px; round; ornament }
+
+let ornament l =
+  match l.paint.dash with Some { ornament; _ } -> ornament | None -> false
+
+let undashed layers =
+  List.filter_map
+    (fun l ->
+      if ornament l then None
+      else Some { l with paint = { l.paint with dash = None } })
+    layers
 
 let metres ?(max_px = 64.) m ~min_px = { metres = m; min_px; max_px }
 let pixels px = { metres = 0.; min_px = px; max_px = px }
@@ -88,15 +115,21 @@ let area name pred layers =
 let line name pred layers =
   (pred, { name; geometry = Line; select = eval_pred pred; layers })
 
-(* A road: a casing (darker, 2.5 px wider) under an inline. Every casing (z 60..67) is
+(* Road widths follow the ground (metres) up to a cap in pixels, about the widths of
+   the standard OpenStreetMap style at zoom 19 (27 px for tertiary and above, 17 for
+   minor roads, 11 for service roads). The widths in metres, about two thirds of real
+   carriageways, are such that the caps are reached at zoom 18 (at 49 degrees north):
+   a road at zoom 17 is half as wide as at zoom 18, and constant above 18, where widths
+   to scale (30 to 60 px at zoom 19) left little room for the rest.
+   A road: a casing (darker, 2.5 px wider) under an inline. Every casing (z 60..67) is
    drawn before every inline (z 70..77), so that crossing roads merge; within each, the
    more important roads come later. One-way roads (a layering bucket of their own,
    {!Layering}) also get arrows along them from zoom 16, over their inline (same [z],
    after it), except motorways (one-way by definition: arrows would only clutter). The
    arrows' width is the road's: the client sizes them from it. *)
-let road name ~rank ~values ~m ~min_px ?(casing_zoom = 12.) ?(min_zoom = 0.)
-    ?(arrows = true) ~colour ~casing () =
-  let width = metres m ~min_px in
+let road name ~rank ~values ~m ~min_px ~max_px ?(casing_zoom = 12.)
+    ?(min_zoom = 0.) ?(arrows = true) ~colour ~casing () =
+  let width = metres m ~min_px ~max_px in
   line name
     (all [ is "highway" values; not_ in_tunnel ])
     ([
@@ -173,7 +206,7 @@ let class_defs =
       [ fill ~min_zoom:10. ~z:21 (hex 0xc8e4d8) ];
     area "pier"
       (is "man_made" [ "pier"; "breakwater"; "quay"; "groyne" ])
-      [ fill ~z:22 (hex 0xe6e1da) ];
+      [ fill ~z:23 (hex 0xe6e1da) ];
     area "bridge_deck"
       (is "man_made" [ "bridge" ])
       [
@@ -267,62 +300,74 @@ let class_defs =
            is "boundary" [ "administrative" ];
            int_tag "admin_level" ~low:2 ~high:4;
          ])
-      [ stroke ~pass:Outline ~z:141 (hex 0xa77ca9) (pixels 2.) ];
+      [
+        stroke ~pass:Outline ~z:141 ~dash:(dashes 8. 3.) (hex 0xa77ca9)
+          (pixels 2.);
+      ];
     area "admin_local"
       (all
          [
            is "boundary" [ "administrative" ];
            int_tag "admin_level" ~low:5 ~high:8;
          ])
-      [ stroke ~pass:Outline ~min_zoom:12. ~z:140 (hex 0xc3a6c4) (pixels 1.) ];
-    (* Lines. Vehicle roads in tunnels are drawn faded (a light casing and a pale
-       inline), major and minor roads apart, under buildings (z 26 to 29); railways in
-       tunnels muted; other tunnels (footways, culverts) are not drawn. *)
+      [
+        stroke ~pass:Outline ~min_zoom:12. ~z:140 ~dash:(dashes 4. 3.)
+          (hex 0xc3a6c4) (pixels 1.);
+      ];
+    (* Lines. Vehicle roads in tunnels are drawn faded (a light dashed casing and a
+       pale inline), major and minor roads apart, under buildings (z 26 to 29);
+       railways in tunnels muted and dashed; other tunnels (footways, culverts) are not
+       drawn. *)
     line "tunnel_major"
       (all [ in_tunnel; is "highway" major_roads ])
       [
-        stroke ~pass:Casing ~min_zoom:12. ~extra_px:2. ~z:26 (hex 0xc9b8ad)
-          (metres 16. ~min_px:1.2);
-        stroke ~min_zoom:12. ~z:28 (hex 0xf7ebe1) (metres 16. ~min_px:1.2);
+        stroke ~pass:Casing ~min_zoom:12. ~extra_px:2. ~z:26
+          ~dash:(dashes 4. 3.) (hex 0xc9b8ad)
+          (metres 10.5 ~min_px:1.2 ~max_px:27.);
+        stroke ~min_zoom:12. ~z:28 (hex 0xf7ebe1)
+          (metres 10.5 ~min_px:1.2 ~max_px:27.);
       ];
     line "tunnel_minor"
       (all [ in_tunnel; is "highway" vehicle_roads ])
       [
-        stroke ~pass:Casing ~min_zoom:14. ~extra_px:2. ~z:26 (hex 0xc6c3c0)
-          (metres 8. ~min_px:0.8);
-        stroke ~min_zoom:14. ~z:27 (hex 0xf6f5f3) (metres 8. ~min_px:0.8);
+        stroke ~pass:Casing ~min_zoom:14. ~extra_px:2. ~z:26
+          ~dash:(dashes 4. 3.) (hex 0xc6c3c0)
+          (metres 6.5 ~min_px:0.8 ~max_px:17.);
+        stroke ~min_zoom:14. ~z:27 (hex 0xf6f5f3)
+          (metres 6.5 ~min_px:0.8 ~max_px:17.);
       ];
     line "tunnel_rail"
       (all [ in_tunnel; is "railway" rails ])
       [
-        stroke ~min_zoom:13. ~z:29 (hex 0xd2cfcc)
+        stroke ~min_zoom:13. ~z:29 ~dash:(dashes 4. 3.) (hex 0xd2cfcc)
           (metres 2.5 ~min_px:0.8 ~max_px:5.);
       ];
-    road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:20. ~min_px:1.6
-      ~arrows:false ~colour:(hex 0xe892a2) ~casing:(hex 0xdc2a67) ();
-    road "trunk" ~rank:6 ~values:(links [ "trunk" ]) ~m:18. ~min_px:1.5
-      ~colour:(hex 0xf9b29c) ~casing:(hex 0xc84e2f) ();
-    road "primary" ~rank:5 ~values:(links [ "primary" ]) ~m:16. ~min_px:1.4
-      ~min_zoom:7. ~colour:(hex 0xfcd6a4) ~casing:(hex 0xa06b00) ();
-    road "secondary" ~rank:4 ~values:(links [ "secondary" ]) ~m:14. ~min_px:1.2
-      ~min_zoom:8. ~colour:(hex 0xf7fabf) ~casing:(hex 0x707d05) ();
-    road "tertiary" ~rank:3 ~values:(links [ "tertiary" ]) ~m:12. ~min_px:1.0
-      ~min_zoom:10. ~colour:(hex 0xffffff) ~casing:(hex 0x8f8f8f) ();
+    road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:13. ~min_px:1.6
+      ~max_px:27. ~arrows:false ~colour:(hex 0xe892a2) ~casing:(hex 0xdc2a67) ();
+    road "trunk" ~rank:6 ~values:(links [ "trunk" ]) ~m:12. ~min_px:1.5
+      ~max_px:27. ~colour:(hex 0xf9b29c) ~casing:(hex 0xc84e2f) ();
+    road "primary" ~rank:5 ~values:(links [ "primary" ]) ~m:10.5 ~min_px:1.4
+      ~max_px:27. ~min_zoom:7. ~colour:(hex 0xfcd6a4) ~casing:(hex 0xa06b00) ();
+    road "secondary" ~rank:4 ~values:(links [ "secondary" ]) ~m:9.5 ~min_px:1.2
+      ~max_px:27. ~min_zoom:8. ~colour:(hex 0xf7fabf) ~casing:(hex 0x707d05) ();
+    road "tertiary" ~rank:3 ~values:(links [ "tertiary" ]) ~m:8.5 ~min_px:1.0
+      ~max_px:27. ~min_zoom:10. ~colour:(hex 0xffffff) ~casing:(hex 0x8f8f8f) ();
     road "minor" ~rank:2
       ~values:[ "residential"; "unclassified"; "living_street"; "road" ]
-      ~m:9. ~min_px:0.8 ~casing_zoom:13. ~min_zoom:11. ~colour:(hex 0xffffff)
-      ~casing:(hex 0xa8a8a8) ();
-    road "pedestrian" ~rank:1 ~values:[ "pedestrian" ] ~m:6. ~min_px:0.8
-      ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xdddde8)
+      ~m:6.5 ~min_px:0.8 ~max_px:17. ~casing_zoom:13. ~min_zoom:11.
+      ~colour:(hex 0xffffff) ~casing:(hex 0xa8a8a8) ();
+    road "pedestrian" ~rank:1 ~values:[ "pedestrian" ] ~m:5. ~min_px:0.8
+      ~max_px:17. ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xdddde8)
       ~casing:(hex 0xa5a5a5) ();
     line "service_minor"
       (all [ is "highway" [ "service" ]; minor_service; not_ in_tunnel ])
       [
         stroke ~pass:Casing ~min_zoom:15. ~extra_px:2. ~z:60 (hex 0xb5b5b5)
-          (metres 3.5 ~min_px:0.6);
-        stroke ~min_zoom:15. ~z:70 (hex 0xffffff) (metres 3.5 ~min_px:0.6);
+          (metres 2.75 ~min_px:0.6 ~max_px:7.);
+        stroke ~min_zoom:15. ~z:70 (hex 0xffffff)
+          (metres 2.75 ~min_px:0.6 ~max_px:7.);
       ];
-    road "service" ~rank:0 ~values:[ "service" ] ~m:5. ~min_px:0.6
+    road "service" ~rank:0 ~values:[ "service" ] ~m:4. ~min_px:0.6 ~max_px:11.
       ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xffffff)
       ~casing:(hex 0xb5b5b5) ();
     line "footway"
@@ -332,7 +377,7 @@ let class_defs =
            not_ in_tunnel;
          ])
       [
-        stroke ~min_zoom:14. ~z:50 (hex 0xfa8072)
+        stroke ~min_zoom:14. ~z:50 ~dash:(dashes 3. 2.) (hex 0xfa8072)
           (metres 1.5 ~min_px:0.8 ~max_px:4.);
       ];
     line "cycleway"
@@ -344,13 +389,13 @@ let class_defs =
     line "track"
       (all [ is "highway" [ "track" ]; not_ in_tunnel ])
       [
-        stroke ~min_zoom:13. ~z:52 (hex 0x996600)
+        stroke ~min_zoom:13. ~z:52 ~dash:(dashes 6. 3.) (hex 0x996600)
           (metres 2.5 ~min_px:0.8 ~max_px:5.);
       ];
     line "steps"
       (all [ is "highway" [ "steps" ]; not_ in_tunnel ])
       [
-        stroke ~min_zoom:15. ~z:53 (hex 0xe0604f)
+        stroke ~min_zoom:15. ~z:53 ~dash:(dashes 2. 1.5) (hex 0xe0604f)
           (metres 2. ~min_px:1.5 ~max_px:6.);
       ];
     line "rail"
@@ -358,14 +403,21 @@ let class_defs =
       [
         stroke ~min_zoom:8. ~z:80 (hex 0x707070)
           (metres 2.5 ~min_px:1.2 ~max_px:5.);
+        (* Ties: light dashes inside the grey line, once it is 3 pixels wide. *)
+        stroke ~min_zoom:17. ~z:80 ~extra_px:(-1.6)
+          ~dash:(dashes ~ornament:true 6. 6.)
+          (hex 0xeeeeee)
+          (metres 2.5 ~min_px:1.2 ~max_px:5.);
       ];
+    (* Rivers and streams (one colour, one z) under what crosses or stands in water:
+       piers (areas and lines), ferries, dams, aerialways. *)
     line "river"
       (all [ is "waterway" [ "river"; "canal" ]; not_ in_tunnel ])
-      [ stroke ~z:24 (hex 0xaad3df) (metres 12. ~min_px:1.2 ~max_px:40.) ];
+      [ stroke ~z:22 (hex 0xaad3df) (metres 12. ~min_px:1.2 ~max_px:40.) ];
     line "stream"
       (all [ is "waterway" [ "stream"; "ditch"; "drain" ]; not_ in_tunnel ])
       [
-        stroke ~min_zoom:12. ~z:25 (hex 0xaad3df)
+        stroke ~min_zoom:12. ~z:22 (hex 0xaad3df)
           (metres 2. ~min_px:0.7 ~max_px:6.);
       ];
     line "dam"
@@ -389,15 +441,27 @@ let class_defs =
     line "aerialway"
       (is "aerialway"
          [ "cable_car"; "gondola"; "chair_lift"; "mixed_lift"; "drag_lift" ])
-      [ stroke ~min_zoom:12. ~z:82 (hex 0x555555) (pixels 1.2) ];
+      (* Over everything on the ground and on bridges: layered classes (roads, rail)
+         are drawn at their z + 50 on the ground and up to + 150 on bridges
+         ({!Layering}), so up to 227. *)
+      [
+        stroke ~min_zoom:12. ~z:240 (hex 0x555555) (pixels 1.2);
+        (* Ticks across the cable (the pylons' rhythm), with it. *)
+        stroke ~min_zoom:14. ~z:240
+          ~dash:(dashes ~ornament:true 1. 15.)
+          (hex 0x555555) (pixels 6.);
+      ];
     line "pier_line"
       (is "man_made" [ "pier"; "breakwater"; "groyne" ])
       [
-        stroke ~min_zoom:13. ~z:23 (hex 0xe6e1da)
+        stroke ~min_zoom:13. ~z:24 (hex 0xe6e1da)
           (metres 3. ~min_px:1. ~max_px:8.);
       ];
     line "ferry" (is "route" [ "ferry" ])
-      [ stroke ~min_zoom:10. ~z:23 (hex 0x6666aa) (pixels 1.2) ];
+      [
+        stroke ~min_zoom:10. ~z:25 ~dash:(dashes 6. 4.) (hex 0x6666aa)
+          (pixels 1.2);
+      ];
     line "cliff" (is "natural" [ "cliff" ])
       [ stroke ~min_zoom:13. ~z:54 (hex 0x888888) (pixels 1.5) ];
     line "coastline"

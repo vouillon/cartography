@@ -271,24 +271,41 @@ function directory(buffer, includeFlat = false) {
   return {min, max, tiles, blobs, whole};
 }
 
-function decode(bytes, wasm) {
+function unpack(bytes, wasm) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
   const input = wasm.dem_input();
   new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);
   const output = wasm.dem_decode(bytes.length);
   check(output !== 0);
+  return {base: view.getFloat32(8, true), step: view.getFloat32(12, true), output};
+}
+
+function decode(bytes, wasm) {
+  const {base, step, output} = unpack(bytes, wasm);
   const samples = new Uint16Array(wasm.memory.buffer, output, 260 * 260).slice();
-  return {base: view.getFloat32(8, true), step: view.getFloat32(12, true), samples};
+  return {base, step, samples};
 }
 
 // Seven floats per candidate, including the straight half-span in texels. Copy before the
 // next decode reuses the worker's fixed-size Wasm arena.
 function anchors(tile, wasm) {
-  const count = wasm.dem_labels(tile.base, tile.step);
+  return copyAnchors(wasm, wasm.dem_labels(tile.base, tile.step));
+}
+
+function blendedAnchors({detail, parent, x, y, scale, mask, width}, wasm) {
+  const coarse = unpack(new Uint8Array(parent), wasm);
+  wasm.dem_save_parent();
+  const fine = unpack(new Uint8Array(detail), wasm);
+  const count = wasm.dem_blended_labels(fine.base, fine.step, coarse.base, coarse.step,
+                                       scale, 256*x, 256*y, mask, width);
+  return copyAnchors(wasm, count);
+}
+
+function copyAnchors(wasm, count) {
   return new Float32Array(wasm.memory.buffer, wasm.dem_anchors(), count * 7).slice();
 }
 
-if (typeof module !== 'undefined') module.exports = {directory, decode, anchors, pagedRoot, readLeaf, pager, xyz};
+if (typeof module !== 'undefined') module.exports = {directory, decode, anchors, blendedAnchors, pagedRoot, readLeaf, pager, xyz};
 else {
   let wasm, pack, file, label, query;
   const waiting = new Map();
@@ -322,6 +339,9 @@ else {
         waiting.delete(data.page);
         if (data.buffer) job.resolve(data.buffer);
         else job.reject(Error('DEM directory page unavailable'));
+      } else if (data.detail) {
+        const labels = blendedAnchors(data, wasm);
+        self.postMessage({query:data.query, labels}, [labels.buffer]);
       } else if (data.query) {
         self.postMessage({query:data.query,...await query(data.boxes,data.region,data.halo)});
       } else {
@@ -331,7 +351,12 @@ else {
         check(bytes.length === len);
         const tile = decode(bytes, wasm);
         const labels = label ? anchors(tile, wasm) : new Float32Array();
-        self.postMessage({index, ...tile, labels}, [tile.samples.buffer, labels.buffer]);
+        // Keep compressed inputs only for stacks needing cross-pack labels.
+        // Never transfer the worker's entire archive for a whole-file read.
+        const payload = data.retain ? (file ? bytes.slice().buffer : buffer) : null;
+        const transfers = [tile.samples.buffer, labels.buffer];
+        if (payload) transfers.push(payload);
+        self.postMessage({index, ...tile, labels, payload}, transfers);
       }
     } catch (e) {
       self.postMessage({error: String(e), index: data.index, query:data.query});

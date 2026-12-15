@@ -561,7 +561,8 @@ let render_chunks_cmd =
           geometry, with the tables render/labels, render/labels<k>, \
           render/label_ways and render/label_chains. With --format-v3, points \
           of interest (an icon and a name) in two label sets of the last tier, \
-          with the tables render/pois and render/poi_labels<k>.")
+          with the tables render/pois and render/poi_labels<k>; the house \
+          numbers in the second, placed after the points of interest.")
     Term.(
       const render_chunks
       $ Arg.(
