@@ -8269,9 +8269,10 @@ It has 5.2 points per edge, against 3.5 in Île-de-France.
     its smaller chunks).
 - **Check of the method.** The same per-unit method from Île-de-France's format 5 gives
   1,760 MB for France: 20.5 bytes per edge, 8 per point, 4 per segment. The measured
-  figure is 1,856 MB (1.89 GB with 33.8 MB of copies), so the method is 5% low.
-- **Range.** Format 6 geometry, stored once, would then be about 0.44 to 0.49 GB,
-  against 1.86 GB: about −1.4 GB (−74 to −76%). The document projected 0.45 to 0.55 GB
+  figure is 1.89 GB stored once (`cch cells`; the 33.8 MB of copies come on top), so
+  the method is 7% low.
+- **Range.** Format 6 geometry, stored once, would then be about 0.44 to 0.50 GB,
+  against 1.89 GB: about −1.4 GB (−73 to −77%). The document projected 0.45 to 0.55 GB
   and −1.35 GB.
 - **Copies.** They will grow: `SHARE_MIN` is still 16 kB on chunks about 4 times
   smaller. They add 6% on Île-de-France and 22% on Luxembourg, against 1.7% and 3% in
@@ -8317,6 +8318,12 @@ It has 5.2 points per edge, against 3.5 in Île-de-France.
   - A fixture of 57 BP32 and delta-varint cases is written by an independent Python
     encoder (`test/routing/bp32_fixture.txt`). Rust and OCaml both give its bytes and
     values.
+- **Polyline growth.** No route here exceeds the arena's first 16,384 points (the
+  longest has 3,920). With `POLY_MIN` set to 64 in a build not committed, the arena
+  grows and moves on most routes. The cell and route tests pass, and so do 3,000
+  queries per metric on disk for Monaco, Liechtenstein and Luxembourg. `route.sh` (2,000
+  random queries per region) passes too. In a Luxembourg page, `viewsMade` reached 360
+  over four routes (141 after the first), with no error.
 - **Coordinates past 2^20 m.** 200,000 grid values up to ±5.4 × 10^7 m come back bit
   for bit. A synthetic pack 3,000 km wide decodes bit for bit and routes as its
   monolithic pack.
