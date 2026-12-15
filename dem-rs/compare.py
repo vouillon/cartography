@@ -6,8 +6,50 @@ import struct
 
 import numpy as np
 
-from build import (HYBRIDS, POLICIES, RULES, common_edges, encode_tile, gradient_squared, hybrid_steps,
-                   region_args, source_tiles, steps_from_gradient, vertical_step)
+from build import (HYBRIDS, POLICIES, RULES, block_roughness, common_edges, core_cuts,
+                   encode_tile, gradient_squared, hybrid_steps, region_args, rough_steps,
+                   source_tiles, steps_from_gradient, vertical_step)
+
+
+def spline(grid):
+    """Cubic B-spline at the 257 x 257 core vertices."""
+    a = grid[1:, 1:]
+    a = a[:-2] + 4*a[1:-1] + a[2:]
+    return (a[:, :-2] + 4*a[:, 1:-1] + a[:, 2:])/36
+
+
+def contour_bands(grid):
+    """10 m elevation bands, excluding duplicate south and east vertices."""
+    return np.floor(spline(grid)[:-1, :-1]/10)
+
+
+def lowland_steps(z, grid, gradient2, base, *, experiments=True):
+    """Try coarser z12 floors on top of hybrid2 with valley protection."""
+    rough = block_roughness(z, grid, gradient2)
+    default = rough_steps(base, rough)
+    if not experiments:
+        return {"rough": default}
+    sensitive = np.zeros((4, 4), dtype=int)
+    if z == 12:
+        height = spline(grid)
+        risk = (np.abs(height - 10*np.rint(height/10)) <= 0.4) & (gradient2 < 0.75**2)
+        # Include the far boundary in both adjacent blocks for the guard.
+        cuts = core_cuts(4)
+        for y, (top, bottom) in enumerate(zip(cuts, cuts[1:])):
+            for x, (left, right) in enumerate(zip(cuts, cuts[1:])):
+                sensitive[y, x] = np.count_nonzero(risk[top:bottom+1, left:right+1])
+
+    def floor(mask, step=0.5):
+        return np.maximum(base, np.where(mask, step, 0.25)) if z == 12 else base
+
+    return {
+        "rough": default,
+        "rough-strict": floor(rough >= 0.5),
+        "rough-1m": np.maximum(default, floor(rough >= 0.625, 1.)),
+        "floor-0.5": floor(True),
+        "rough+guard16": np.where(sensitive < 16, default, base),
+        **{f"guard{n}": floor(sensitive < n) for n in (1, 4, 16, 64)},
+    }
 
 
 def shape(source, step):
@@ -40,11 +82,7 @@ class Metrics:
         error = grid - source
         self.square += np.sum(error**2)
         self.peak = max(self.peak, np.abs(error).max())
-        # Cubic B-spline at the 257 x 257 core vertices. Filtering the
-        # difference is equivalent to subtracting the two filtered surfaces.
-        e = error[1:, 1:]
-        e = e[:-2] + 4*e[1:-1] + e[2:]
-        e = (e[:, :-2] + 4*e[:, 1:-1] + e[:, 2:]) / 36
+        e = spline(error)
         self.filtered += np.sum(e**2)
         self.gentle += np.sum(e[gentle]**2)
         self.gentle_count += np.count_nonzero(gentle)
@@ -79,6 +117,8 @@ def main():
                         help="additional shared grid spacing to measure in metres")
     parser.add_argument("--shape", action="store_true", help="test alternate-sample error feedback")
     parser.add_argument("--sweep", action="store_true", help="compare additional block thresholds")
+    parser.add_argument("--lowlands", action="store_true",
+                        help="compare z12 roughness and contour guards against hybrid2+valleys")
     parser.add_argument("--adaptive-only", action="store_true", help="skip the standard fixed steps")
     args, encoder = region_args(parser)
     rules = RULES.copy()
@@ -93,19 +133,25 @@ def main():
                for mode, target in HYBRIDS.items() for policy in POLICIES}
     plans.update({name: {} for name in hybrids})
     for xyz, grid in source_tiles(args):
-        gradient2 = gradient_squared(grid)[:-1, :-1]
+        gradient2 = gradient_squared(grid)
         for name, options in rules.items():
-            plans[name][xyz] = steps_from_gradient(gradient2, *options)
+            plans[name][xyz] = steps_from_gradient(gradient2[:-1, :-1], *options)
         whole = plans["adaptive"][xyz].item()
         for name, (target, policy) in hybrids.items():
             plans[name][xyz] = hybrid_steps(whole, plans[target][xyz], policy)
+        base = plans["hybrid2+valleys"][xyz]
+        variants = lowland_steps(xyz[0], grid, gradient2, base, experiments=args.lowlands)
+        for name, steps in variants.items():
+            plans.setdefault(name, {})[xyz] = steps
 
     results = {}
     groups = {}
+    band_errors = {}
     for xyz, grid in source_tiles(args):
         source = grid.astype(np.float64)
         gentle = gradient_squared(source) < 2**2
         decoded_tiles = {}
+        bands = contour_bands(source) if args.lowlands and xyz[0] == 12 else None
 
         def measure(name, mode, adjusted, steps):
             # Candidate plans often agree. Reuse an encode only when both
@@ -117,9 +163,13 @@ def main():
                 assert actual == steps.min()
                 size = len(data) - 260*260*2
                 q = np.frombuffer(data, "<u2", offset=size).reshape(260, 260)
-                decoded_tiles[key] = size, base + actual*q.astype(np.float64)
-            size, decoded = decoded_tiles[key]
+                decoded = base + actual*q.astype(np.float64)
+                changed = np.count_nonzero(contour_bands(decoded) != bands) if bands is not None else 0
+                decoded_tiles[key] = size, decoded, changed
+            size, decoded, changed = decoded_tiles[key]
             results.setdefault((name, mode), Metrics()).add(xyz, size, decoded, source, gentle)
+            if bands is not None and mode == "D1":
+                band_errors[name] = band_errors.get(name, 0) + changed
             return size
 
         for step in sorted(fixed):
@@ -133,6 +183,10 @@ def main():
     print("          step_m mode       tiles mean_bytes    bpp    rms_m    max_m spline_m gentle_m gradient     edges  gap_m")
     for (name, mode), metrics in results.items():
         metrics.report(name, mode)
+    if band_errors:
+        count = sum(z == 12 for z, _, _ in plans["adaptive"])*256**2
+        print(f"Vertices in a different 10 m band from source (of {count} at z12)")
+        print(" ".join(f"{name}={errors}" for name, errors in band_errors.items()))
     print("Split tiles:", " ".join(
         f"{name}={sum(s.min() != s.max() for s in plan.values())}" for name, plan in plans.items()))
     print("Mean bytes grouped by original tile step")

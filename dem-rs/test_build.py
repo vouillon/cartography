@@ -8,8 +8,9 @@ from unittest.mock import patch
 import numpy as np
 from osgeo import gdal
 
-from build import WORLD, archive, common_edges, hybrid_steps, plan_steps, tile_id, tiles, vertical_step
-from compare import shape
+from build import (WORLD, archive, common_edges, gradient_squared, hybrid_steps,
+                   plan_steps, planned_tiles, tile_id, tiles, vertical_step)
+from compare import contour_bands, lowland_steps, shape, spline
 
 
 class Builder(unittest.TestCase):
@@ -32,6 +33,77 @@ class Builder(unittest.TestCase):
         self.assertEqual(plan_steps(3*x + 3*y, "adaptive").item(), 1.)
         # A steep ridge sharing a tile with a broad, flat valley.
         self.assertEqual(plan_steps(np.maximum(0, 12*(x-90)), "adaptive").item(), 0.25)
+
+    def test_lowland_roughness(self):
+        y, x = np.indices((260, 260))
+        # Alternating samples have zero spline gradient at each vertex.
+        grid = ((x + y) % 2).astype(np.float32)
+        grid *= np.repeat([0., 0.375, 0.5, 0.625], 65)
+        base = np.full((4, 4), 0.25)
+        base[0, 0] = 2.
+        original = base.copy()
+        grad = gradient_squared(grid)
+        plans = lowland_steps(12, grid, grad, base)
+        np.testing.assert_array_equal(plans["rough"][1], [0.25, 0.5, 0.5, 0.5])
+        np.testing.assert_array_equal(plans["rough-strict"][1], [0.25, 0.25, 0.5, 0.5])
+        np.testing.assert_array_equal(plans["rough-1m"][1], [0.25, 0.5, 0.5, 1.])
+        for steps in plans.values():
+            self.assertEqual(steps[0, 0], 2.)
+        for steps in lowland_steps(11, grid, grad, base).values():
+            np.testing.assert_array_equal(steps, original)
+        np.testing.assert_array_equal(base, original)
+
+    def test_rough_profile(self):
+        y, x = np.indices((260, 260), dtype=np.float32)
+        grid = 5*x
+        grid[:65, :65] = 0.
+        # A single smooth valley in a uniform 1 m tile needs valley protection.
+        np.testing.assert_array_equal(plan_steps(grid, "hybrid2"), 1.)
+        expected = np.ones((4, 4))
+        expected[0, 0] = 0.25
+        np.testing.assert_array_equal(plan_steps(grid, "rough"), expected)
+        np.testing.assert_array_equal(plan_steps(9*x, "rough"), 2.)
+
+        # Roughness alone can split a tile, and only at z12. The adjacent
+        # smooth tile must see that decision when snapping the shared strip.
+        smooth = np.full_like(grid, 0.2)
+        noisy = smooth.copy()
+        noisy[65:130, :65] += ((x+y) % 2)[65:130, :65]
+        noisy[:, :4] = smooth[:, -4:]
+        sources = [((11, 0, 0), noisy), ((12, 0, 0), smooth), ((12, 1, 0), noisy)]
+        args = argparse.Namespace(hybrid_policy="balanced")
+        with patch("build.source_tiles", return_value=sources):
+            parent, west, east = planned_tiles(args, "rough")
+        np.testing.assert_array_equal(parent[2], 0.25)
+        np.testing.assert_array_equal(west[2], 0.25)
+        expected.fill(0.25)
+        expected[1, 0] = 0.5
+        np.testing.assert_array_equal(east[2], expected)
+        np.testing.assert_array_equal(west[1][65:130, -4:], 0.)
+        np.testing.assert_array_equal(west[1][:65, -4:], smooth[:65, -4:])
+
+    def test_contour_bands(self):
+        y, x = np.indices((260, 260), dtype=np.float64)
+        grid = x - y
+        np.testing.assert_array_equal(spline(grid), grid[2:259, 2:259])
+        np.testing.assert_array_equal(contour_bands(grid), grid[2:258, 2:258] // 10)
+
+    def test_lowland_contour_guard(self):
+        base = np.full((4, 4), 0.25)
+        grid = np.full((260, 260), -10., dtype=np.float32)
+        grad = gradient_squared(grid)
+        np.testing.assert_array_equal(lowland_steps(12, grid, grad, base)["guard64"], base)
+        grid.fill(-15.)
+        np.testing.assert_array_equal(lowland_steps(12, grid, grad, base)["guard1"], 0.5)
+        # One qualifying vertex on a four-way cut protects all four blocks.
+        grid.fill(10.)
+        grad.fill(1.)
+        grad[63, 128] = 0.
+        plans = lowland_steps(12, grid, grad, base)
+        expected = np.full_like(base, 0.5)
+        expected[:2, 1:3] = 0.25
+        np.testing.assert_array_equal(plans["guard1"], expected)
+        np.testing.assert_array_equal(plans["guard4"], 0.5)
 
     def test_hybrid_selection(self):
         blocks = np.full((4, 4), 0.25)

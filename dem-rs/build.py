@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a regional, lossless DEMPACK1 from local, datum-matched DEMs in metres."""
+"""Build a regional DEMPACK1 from local, datum-matched DEMs in metres."""
 
 import argparse
 from collections import Counter
@@ -149,14 +149,18 @@ def gradient_squared(grid):
     return partial(grid)**2 + partial(grid.T).T**2
 
 
+def core_cuts(divisions):
+    # Core vertices occupy indices 2..257. Clip the outside 65-sample
+    # blocks accordingly, keeping the interior cuts at 65, 130 and 195.
+    return [0] + [i*260//divisions - 2 for i in range(1, divisions)] + [256]
+
+
 def steps_from_gradient(gradient2, divisions, coverage, maximum):
     """Select the coarsest grid with four steps of rise per texel at
     the requested fraction of core vertices, falling back to 0.25 m.
     Each unique core vertex belongs to the block containing its sample.
     """
-    # Core vertices occupy indices 2..257. Clip the outside 65-sample
-    # blocks accordingly, keeping the interior cuts at 65, 130 and 195.
-    cuts = [0] + [i*260//divisions - 2 for i in range(1, divisions)] + [256]
+    cuts = core_cuts(divisions)
     result = np.full((divisions, divisions), 0.25)
     for y in range(divisions):
         for x in range(divisions):
@@ -166,6 +170,29 @@ def steps_from_gradient(gradient2, divisions, coverage, maximum):
                     result[y, x] = step
                     break
     return result
+
+
+def block_roughness(z, grid, gradient2):
+    """Median absolute deviation from the four neighbours' mean on gentle terrain."""
+    rough = np.zeros((4, 4))
+    if z != 12:
+        return rough
+    neighbours = (grid[1:-3, 2:-2] + grid[3:-1, 2:-2]
+                  + grid[2:-2, 1:-3] + grid[2:-2, 3:-1])
+    residual = np.abs(grid[2:-2, 2:-2] - neighbours/4)
+    cuts = core_cuts(4)
+    for y, (top, bottom) in enumerate(zip(cuts, cuts[1:])):
+        for x, (left, right) in enumerate(zip(cuts, cuts[1:])):
+            area = np.s_[top:bottom, left:right]
+            gentle = gradient2[area] < 2**2
+            if gentle.mean() >= 0.4:
+                rough[y, x] = np.median(residual[area][gentle])
+    return rough
+
+
+def rough_steps(base, rough):
+    """Allow a rough block to split a previously uniform hybrid plan."""
+    return np.maximum(base, np.where(rough >= 0.375, 0.5, 0.25))
 
 
 def common_edges(grid, xyz, steps):
@@ -206,6 +233,7 @@ def source_tiles(args):
 RULES = {"adaptive": (1, 80, 1.), "blocks": (4, 85, 1.), "blocks2": (4, 90, 2.)}
 HYBRIDS = {"hybrid": "blocks", "hybrid2": "blocks2"}
 POLICIES = ("balanced", "size", "valleys")
+PROFILES = (*RULES, *HYBRIDS, "rough")
 
 
 def hybrid_steps(whole, blocks, policy):
@@ -225,19 +253,24 @@ def hybrid_steps(whole, blocks, policy):
     return blocks if split else np.full_like(blocks, whole)
 
 
-def plan_steps(grid, mode, policy="balanced"):
+def plan_steps(grid, mode, policy="balanced", *, z=12):
     gradient2 = gradient_squared(grid)[:-1, :-1]
-    target = steps_from_gradient(gradient2, *RULES[HYBRIDS.get(mode, mode)])
-    if mode not in HYBRIDS:
-        return target
+    if mode in RULES:
+        return steps_from_gradient(gradient2, *RULES[mode])
+    use_roughness = mode == "rough"
+    if use_roughness:
+        mode, policy = "hybrid2", "valleys"
+    target = steps_from_gradient(gradient2, *RULES[HYBRIDS[mode]])
     whole = steps_from_gradient(gradient2, *RULES["adaptive"]).item()
-    return hybrid_steps(whole, target, policy)
+    base = hybrid_steps(whole, target, policy)
+    return rough_steps(base, block_roughness(z, grid, gradient2)) if use_roughness else base
 
 
 def planned_tiles(args, step):
     """Plan all steps before cutting overlaps across GDAL window boundaries."""
-    if step in RULES or step in HYBRIDS:
-        steps = {xyz: plan_steps(grid, step, args.hybrid_policy) for xyz, grid in source_tiles(args)}
+    if step in PROFILES:
+        steps = {xyz: plan_steps(grid, step, args.hybrid_policy, z=xyz[0])
+                 for xyz, grid in source_tiles(args)}
         for xyz, grid in source_tiles(args):
             yield xyz, common_edges(grid, xyz, steps), steps[xyz]
     else:
@@ -283,12 +316,13 @@ def vertical_step(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--step", default="adaptive",
-                        type=lambda s: s if s in RULES or s in HYBRIDS else vertical_step(s),
-                        help="adaptive (default), blocks or hybrid (up to 1 m), blocks2 or "
+    parser.add_argument("--step", default="rough",
+                        type=lambda s: s if s in PROFILES else vertical_step(s),
+                        help="rough (default, hybrid2 with valley protection and z12 roughness), "
+                             "adaptive, blocks or hybrid (up to 1 m), blocks2 or "
                              "hybrid2 (up to 2 m), or fixed metres in multiples of 1/64")
     parser.add_argument("--hybrid-policy", choices=POLICIES,
-                        help="hybrid selection policy (default: balanced)")
+                        help="selection policy for hybrid and hybrid2 only (default: balanced)")
     args, encoder = region_args(parser)
     if args.hybrid_policy and args.step not in HYBRIDS:
         parser.error("--hybrid-policy requires --step hybrid or hybrid2")
@@ -305,7 +339,7 @@ def main():
     print(f"{args.out}: {len(blobs)} tiles, {len(pack):,} bytes")
     label = "Block steps:" if sum(counts.values()) > len(blobs) else "Tile steps:"
     print(label, ", ".join(f"{n} × {s:g} m" for s, n in sorted(counts.items())))
-    if args.step in HYBRIDS:
+    if args.step in HYBRIDS or args.step == "rough":
         print("Split tiles:", sum(blob[1] == 0x44 for _, blob in blobs))
 
 

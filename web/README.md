@@ -104,7 +104,7 @@ DEM="$HOME/mountains/data"
 cargo build --offline --release --manifest-path dem-rs/Cargo.toml
 dem-rs/build-wasm.sh
 python3 dem-rs/build.py --bbox 9.40 47.035 9.68 47.29 \
-  --step 0.25 --out web/data/liechtenstein.dempack \
+  --out web/data/liechtenstein.dempack \
   "$DEM/Copernicus_DSM_COG_10_N46_00_E009_00_DEM.tif" \
   "$DEM/Copernicus_DSM_COG_10_N47_00_E009_00_DEM.tif"
 web/serve.sh
@@ -112,11 +112,13 @@ web/serve.sh
 
 Open [the Rhine valley](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein.dempack&view=9.553,47.135,12.5&routing=0)
 or [the slopes near Steg](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein.dempack&view=9.568,47.119,14.4&routing=0).
-This example produced 48 tiles across z10–12 and 2,280,742 bytes. On a
-cold load at Steg (800×600 CSS pixels), the header, directory and two
+The default profile (`--step rough`) produced 48 tiles across z10–12
+and 1,711,140 bytes. It split 45 tiles and preserved all 73 shared edges.
+For comparison, `--step 0.25` produced 2,280,742 bytes. With that fixed
+spacing, on a cold load at Steg (800×600 CSS pixels), the header, directory and two
 adjacent tiles took three requests and 92,258 bytes in total.
 
-To try the adaptive default, omit `--step 0.25` and set
+To reproduce the previous whole-tile default, use `--step adaptive` and set
 `--out web/data/liechtenstein-adaptive.dempack`. The [adaptive Steg view](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein-adaptive.dempack&view=9.568,47.119,14.4&routing=0)
 took 76,659 bytes on a cold load. The pack used 1,785,025 bytes, with
 14 tiles at 0.25 m, five at 0.5 m and 29 at 1 m. All 73 shared edges
@@ -137,7 +139,10 @@ rights reserved.
   with core vertices at 2..258. It rejects missing samples. Water masking
   uses the map's vector fills. Source datum conversion and water flattening
   are left to data preparation.
-- By default, `--step adaptive` measures the gradient of the cubic spline
+- The default `--step rough` uses hybrid selection with a 2 m cap and
+  valley protection. At z12 it also raises the minimum spacing to 0.5 m
+  in rough blocks. The maximum rounding error is 1 m.
+- `--step adaptive` measures the gradient of the cubic spline
   at 256×256 core vertices per tile at each zoom. It chooses 1 m spacing
   if at least 80% of these vertices have a gradient magnitude of at least
   4 m per texel. Otherwise it chooses 0.5 m if at least 80% reach 2 m
@@ -182,7 +187,7 @@ For `--step blocks2`, the threshold rises to 90% and the choices include
 blocks, including diagonal neighbours at tile corners. Half a step
 bounds the rounding error using that shared spacing.
 
-For example, replace the step and output arguments in the Liechtenstein
+For example, replace the output argument in the Liechtenstein
 build with `--step blocks --out web/data/liechtenstein-blocks.dempack`
 and open [Steg with block precision](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein-blocks.dempack&view=9.568,47.119,14.4&routing=0).
 Rebuild `dem.wasm` before using these modes. The updated decoder also
@@ -222,8 +227,13 @@ the following table. One doubling means one block moving from 0.25 to
 The first pass records 16 effective steps for every tile, repeating the
 whole-tile spacing when necessary. The second pass rounds each shared
 65×4 strip and each 4×4 corner using all incident steps, then encodes
-once. This uses the existing D1 formats. The builder still defaults to
-`--step adaptive`.
+once. This uses the existing D1 formats.
+
+`--step rough` starts with `--step hybrid2 --hybrid-policy valleys`.
+Before rounding overlaps, it applies the [lowland roughness rule](#lowland-precision-and-contour-changes)
+to each z12 block, even in a tile initially assigned a single step.
+Other zooms keep the hybrid plan. To change the selection policy, use
+`--step hybrid` or `--step hybrid2` explicitly. Neither applies roughness.
 
 To preview the four-doubling rule, use `--step hybrid2` and
 `--out web/data/liechtenstein-hybrid2.dempack` in the example above.
@@ -288,6 +298,7 @@ python3 dem-rs/compare.py --bbox 9.40 47.035 9.68 47.29 \
 | hybrid2 | 35,175 | 4.163 | 0.351 | 1.000 | 0.175 | 0.058 |
 | hybrid2 + size | 34,800 | 4.118 | 0.332 | 1.000 | 0.166 | 0.077 |
 | hybrid2 + valleys | 35,680 | 4.222 | 0.350 | 1.000 | 0.175 | 0.049 |
+| rough (default) | 35,615 | 4.215 | 0.350 | 1.000 | 0.175 | 0.050 |
 
 All 73 edges matched. On the 14 tiles where whole-tile adaptive selected
 0.25 m, `blocks` reduced mean payload from 41,730 to 36,922 bytes. On the
@@ -316,6 +327,7 @@ The following sizes include the directory and hashes.
 | hybrid2 | 39,334,327 | 0.348 | 1.000 | 0.0582 |
 | hybrid2 + size | 39,107,346 | 0.343 | 1.000 | 0.0666 |
 | hybrid2 + valleys | 39,801,636 | 0.347 | 1.000 | 0.0523 |
+| rough (default) | 39,735,619 | 0.348 | 1.000 | 0.0535 |
 
 In a local Node run on the first three packs, median SIMD decode times
 including JS copies were 0.643, 0.665 and 0.674 ms per tile respectively.
@@ -328,7 +340,8 @@ checked 608 boundaries between split and whole tiles.
 ### Plains, woodland and foothills
 
 These are z12-only samples. Run `dem-rs/compare.py --min-zoom 12` with
-the indicated `--bbox` and GLO-30 raster. Every hybrid policy used a
+the indicated `--bbox` and GLO-30 raster. Before roughness adjustment,
+every hybrid policy used a
 single 0.25 m grid on all 61 tiles. All 96 shared edges agreed. Mean
 bytes below exclude the directory. The fixed 0.5 m column shows the
 size tradeoff of allowing twice the rounding error.
@@ -350,6 +363,74 @@ Across 115 mixed plain and foothill tiles at z10–12 (bounds
 `9.16 45.45 9.86 45.93`, N45–46 E009–010), adaptive averaged 34,237
 bytes and balanced hybrid2 averaged 33,331 bytes. The latter split 38
 tiles and preserved all 196 overlaps.
+
+### Lowland precision and contour changes
+
+The standard comparison includes `rough`. Add `--lowlands` to compare
+experimental thresholds and contour guards at z12. Other zooms keep
+`hybrid2+valleys`. For example, to repeat the Po plain run, use
+
+```sh
+python3 dem-rs/compare.py --lowlands --adaptive-only --min-zoom 12 \
+  --bbox 9.18 45.11 9.87 45.36 \
+  "$DEM/Copernicus_DSM_COG_10_N45_00_E009_00_DEM.tif"
+```
+
+`rough` evaluates all 16 blocks independently, even when the initial
+hybrid plan chose a single step. Each 65×65 block uses its share of the
+256×256 unique core vertices. The metric measures how far each raw
+sample lies from the mean of its four immediate neighbours.
+In blocks with at least 40% gentle vertices,
+it raises the minimum spacing to 0.5 m if the median absolute difference
+on those gentle vertices reaches 0.375 m. `rough-strict` uses 0.5 m as
+the threshold. `rough-1m` adds a second threshold at 0.625 m for 1 m
+spacing. No samples are smoothed before encoding.
+
+| Sample | Baseline bytes/tile | Rough bytes/tile | Saved | Gentle RMS, baseline → rough |
+| --- | ---: | ---: | ---: | ---: |
+| Po plain | 28,558 | 28,447 | 0.4% | 3.59 → 3.68 cm |
+| Fontainebleau | 37,817 | 33,500 | 11.4% | 3.61 → 5.86 cm |
+| Chaux | 38,689 | 35,336 | 8.7% | 3.61 → 5.58 cm |
+
+The decoded `rough` packs mixed steps on 8/45 Po tiles, 8/8 Fontainebleau
+tiles and 7/8 Chaux tiles. Intersecting the 976 block footprints with
+CORINE after encoding showed that 730 of 732 blocks with over 50%
+agricultural cover kept 0.25 m. Of 171 blocks with over 50% forest cover,
+130 used 0.5 m. In 10 tiles a fine agricultural block shared a side with
+a coarse forest block. In the 730 fine agricultural blocks, 20 of
+2,989,708 vertices changed 10 m band relative to uniform 0.25 m, all
+within three vertices of a block edge. The spline samples neighbouring
+blocks and the four-sample tile overlap can use coarser spacing.
+
+The benchmark counts unique z12 vertices where the decoded spline and
+the unrounded spline fall in different 10 m elevation bands. This can
+detect shifts across a vertex but misses changes between vertices.
+For `guard16`, a block keeps its baseline spacing if at least 16 vertices
+lie within 0.4 m of a 10 m contour and have a gradient below 0.75 m per
+texel. Other blocks get a 0.5 m minimum. The number in each guard name
+gives the threshold. `rough+guard16` requires both rules to allow the
+increase and saved no bytes on these three samples.
+
+| Po plain | Bytes/tile | Saved | Vertices in a different band out of 2,949,120 |
+| --- | ---: | ---: | ---: |
+| hybrid2+valleys | 28,558 | — | 9,917 |
+| guard1 | 28,246 | 1.1% | 9,938 |
+| guard16 | 27,051 | 5.3% | 10,184 |
+| guard64 | 26,053 | 8.8% | 10,644 |
+| floor-0.5 | 22,288 | 22.0% | 21,173 |
+
+All variants preserved the 96 shared edges. In two 960×540 WebGL views
+centred on Po tiles 12/2160/1469 and 12/2155/1471 at z15, raising the
+floor to 0.5 m changed hillshade by at most 2/255 per RGB channel.
+With contours enabled, a small loop detached from a line in the first
+view. The centre of that tile stayed pixel-identical under `guard16`.
+
+On the 1,174-tile Alpine sample all variants preserved all 2,242 overlaps.
+Switching from `hybrid` to `hybrid2` with valley protection raised the
+count of z12 vertices in a different band from 498,844 to 610,554 out
+of 57,016,320 (0.87% to 1.07%). In two z17 views of tiles 12/2145/1450
+and 12/2145/1452 the strokes shifted without obvious kinks. All visual
+checks used a neutral background without labels or vector features.
 
 ### Cost of splitting a tile
 
