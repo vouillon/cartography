@@ -391,7 +391,10 @@ let class_defs =
     line "aerialway"
       (is "aerialway"
          [ "cable_car"; "gondola"; "chair_lift"; "mixed_lift"; "drag_lift" ])
-      [ stroke ~min_zoom:12. ~z:82 (hex 0x555555) (pixels 1.2) ];
+      (* Over everything on the ground and on bridges: layered classes (roads, rail)
+         are drawn at their z + 50 on the ground and up to + 150 on bridges
+         ({!Layering}), so up to 227. *)
+      [ stroke ~min_zoom:12. ~z:240 (hex 0x555555) (pixels 1.2) ];
     line "pier_line"
       (is "man_made" [ "pier"; "breakwater"; "groyne" ])
       [
