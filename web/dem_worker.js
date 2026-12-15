@@ -273,7 +273,7 @@ function anchors(tile, wasm) {
   return new Float32Array(wasm.memory.buffer, wasm.dem_anchors(), count * 7).slice();
 }
 
-if (typeof module !== 'undefined') module.exports = {directory, decode, anchors, pagedRoot, readLeaf, pager};
+if (typeof module !== 'undefined') module.exports = {directory, decode, anchors, pagedRoot, readLeaf, pager, xyz};
 else {
   let wasm, pack, file, label, query;
   const waiting = new Map();

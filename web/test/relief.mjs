@@ -8,12 +8,14 @@ import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Cdp, evaluate, openPage, sleep, start, stop} from './cdp.mjs';
-import {directory, pagedRoot, pager} from '../dem_worker.js';
+import {inspect} from '../../dem-rs/tests/pack-file.mjs';
+import {directory, pagedRoot, pager, readLeaf, xyz} from '../dem_worker.js';
 
 const port = process.env.PORT || '8953';
 const site = process.argv[2];
 const file = process.argv[3] || 'data/liechtenstein.dempack';
-const bytes = Uint8Array.from(readFileSync(join(site, file)));
+// Inspect the prefix only. The server supplies the real payloads to Chrome.
+const {size,bytes} = inspect(join(site, file));
 const {tiles, blobs} = directory(bytes.buffer);
 const root = bytes[13] === 6 ? pagedRoot(bytes.buffer) : null;
 const work = mkdtempSync(join(tmpdir(), 'osm-ng-dem-'));
@@ -63,6 +65,7 @@ try {
       assert.equal(stats.visible, 2);
       assert.equal(stats.resident, 2);
       const initial = requests();
+      const home = new Set();
       if (bytes[13] & 2) {
         const first = tiles.filter(t => t.z === 12 && (t.x === 2156 || t.x === 2157) && t.y === 1438);
         const ranges = initial.map(line => {
@@ -81,13 +84,14 @@ try {
         if (root) {
           const get = pager(root, async p => bytes.buffer.slice(p.offset, p.offset + p.len));
           const {pages} = await get([{z:12, left:2156, right:2158, top:1438, bottom:1439}]);
+          for (const p of pages) home.add(p.key);
           assert.equal(stats.pageRequests, pages.length);
           assert.equal(stats.directoryPages, pages.length);
           metadata = root.pages[0].offset + pages.reduce((sum,p) => sum + p.len, 0);
           assert(metadata < prefix);
         }
         assert.equal(total, 64 + metadata + expected.reduce((sum,b) => sum + b.len, 0));
-        console.log('Initial DEM bytes:', total, 'of', bytes.length, 'in', initial.length, 'ranges');
+        console.log('Initial DEM bytes:', total, 'of', size, 'in', initial.length, 'ranges');
       }
       const move = async (lon, lat) => {
         await ev(`__map.setView(${lon},${lat},14.4)`);
@@ -98,8 +102,44 @@ try {
       await move(9.47, 47.216);
       await move(9.60, 47.216);
       assert((await ev('__map.demStats().evictions')) > 0);
+      // On a large, fully populated region, force the initial directory
+      // page out of the worker cache as well as evicting the GPU slices.
+      const tour = [];
+      for (const p of root?.pages ?? []) {
+        if (home.has(p.key)) continue;
+        const rows = readLeaf(root, p, bytes.buffer.slice(p.offset, p.offset + p.len));
+        const hit = rows.find(r => r.blob && r.first >= (4**12-1)/3 && r.first < (4**13-1)/3);
+        if (!hit) continue;
+        const {x,y} = xyz(hit.first,12);
+        const lon = (x+0.5)*360/4096 - 180;
+        const lat = Math.atan(Math.sinh(Math.PI*(1-2*(y+0.5)/4096)))*180/Math.PI;
+        tour.push([lon,lat]);
+        if (tour.length === 36) break;
+      }
+      if (tour.length === 36) {
+        const times = [];
+        for (const [lon,lat] of tour) {
+          const result = await ev(`(async () => {
+            const start = performance.now();
+            __map.setView(${lon},${lat},14.4);
+            const ok = await __map.settled(15000);
+            return {ok, ms:performance.now()-start, ...__map.demStats()};
+          })()`);
+          assert(result.ok && result.visible === 1 && result.resident <= 4 && result.directoryPages <= 32);
+          times.push(result.ms);
+        }
+        await ev('__map.storeIdle()');
+        const end = await ev('__map.demStats()');
+        assert.equal(end.directoryPages, 32);
+        times.sort((a,b) => a-b);
+        console.log('36 different z12 pages, setView to settled (ms)', {
+          median:(times[17]+times[18])/2, p95:times[34], ...end
+        });
+      }
+      const loads = await ev('__map.demStats().pageRequests');
       const before = requests().length;
       await move(9.568, 47.119);
+      if (tour.length === 36) assert((await ev('__map.demStats().pageRequests')) > loads);
       assert.equal(await pixels(), hash);
       assert.equal(requests().length, before, 'evicted tiles should come from OPFS');
       if (bytes[13] & 2) {
@@ -115,7 +155,7 @@ try {
         if (root) assert.equal(root.pages.filter(p => keys.has(p.key)).length, plan.demPages);
         assert.equal(blobs.filter(b => keys.has(b.key)).length, 4);
         assert.equal((await ev('__map.regionPlan()')).missingBytes, 0);
-        console.log('Region kept all four DEM blobs under a zero cache budget.');
+        console.log('Zero cache budget kept', plan.demChunks, 'DEM blobs and', plan.demPages, 'pages.');
       }
     }
     if (pan) {

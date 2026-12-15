@@ -6,14 +6,14 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from osgeo import gdal
 
 import shards
 from build import (WORLD, archive, build_region, common_edges, gradient_squared, hybrid_steps,
-                   plan_steps, planned_tiles, region_bounds, tile_id, tiles, vertical_step,
+                   plan_steps, planned_tiles, read_window, region_bounds, tile_id, tiles, vertical_step,
                    write_archive)
 from compare import contour_bands, lowland_steps, shape, spline
 
@@ -192,6 +192,35 @@ class Builder(unittest.TestCase):
             result = snap(grid, block.repeat(65, 0).repeat(65, 1))
             np.testing.assert_array_equal(result, expected[area])
 
+    def test_warp_block_alignment(self):
+        # Both views must read the block containing the rounding tie
+        # with identical bounds. Also exercise clipped outer blocks.
+        data = np.arange(11*17, dtype=np.float32).reshape(11, 17)
+        data[5, 8] = 119.125
+        calls = []
+
+        class Band:
+            XSize, YSize = 17, 11
+
+            def GetBlockSize(self):
+                return 8, 4
+
+            def ReadAsArray(self, x, y, width, height):
+                calls.append((x, y, width, height))
+                return data[y:y+height, x:x+width]
+
+        warped = Mock()
+        warped.GetRasterBand.return_value = Band()
+        left = read_window(warped, 3, 2, 9, 8)
+        right = read_window(warped, 7, 3, 10, 8)
+        np.testing.assert_array_equal(left, data[2:10, 3:12])
+        np.testing.assert_array_equal(right, data[3:, 7:])
+        np.testing.assert_array_equal(left[1:, 4:], right[:-1, :5])
+        self.assertEqual(calls.count((8, 4, 8, 4)), 2)
+        for x, y, width, height in calls:
+            self.assertEqual((x % 8, y % 4), (0, 0))
+            self.assertEqual((width, height), (min(8, 17-x), min(4, 11-y)))
+
     def test_vertex_alignment(self):
         # A plane sampled exactly at z10 vertices around the world centre.
         # The small box straddles both axes and touches four z9 parent tiles.
@@ -212,7 +241,7 @@ class Builder(unittest.TestCase):
                 windows = read()
             self.assertEqual(grids.keys(), windows.keys())
             for key, grid in grids.items():
-                np.testing.assert_array_equal(np.rint(grid*4), np.rint(windows[key]*4))
+                np.testing.assert_array_equal(grid, windows[key])
         finally:
             gdal.Unlink(path)
         self.assertEqual(len(grids), 8)

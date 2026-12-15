@@ -232,6 +232,83 @@ process memory fell from 1,622 MiB to 86 MiB. Both outputs matched their
 previous versions byte for byte. These measurements exclude terrain
 generation, which still needs memory for the GDAL windows.
 
+### Switzerland and neighbouring regions
+
+This benchmark covers 3.6–13.1° E and 43.6–50.6° N at z10–12. All 88
+Copernicus GLO-30 rasters (N43–50, E003–013) are real inputs, including
+the margins for planning and filtering. The rectangular pack includes
+parts of several countries.
+
+The [Copernicus COG documentation](https://copernicus-dem-30m.s3.amazonaws.com/readme.html)
+explains the sample spacing and removal of the shared south and east
+edges. N50 has 2,400 columns per degree, while N43–49 have 3,600.
+All tiles have 3,600 rows per degree of latitude. Building a single VRT with
+GDAL's default average resolution would change the east-west sampling
+throughout this region. Resample just N50 as a virtual strip, keeping
+the westernmost and northernmost sample centres at 3° E and 51° N.
+The extra columns interpolate the coarser source.
+
+With all 88 GeoTIFFs in `$DEM`, run the following in Bash after building
+the release encoder and Wasm decoder. Keep roughly 6 GB free for the
+temporary samples, staged payloads and archive, in addition to the inputs
+and the copy served by Dune.
+
+```bash
+work=_build-relief/swiss
+mkdir -p "$work"
+gdalbuildvrt -strict "$work/n50.vrt" "$DEM"/Copernicus_DSM_COG_10_N50_00_E0{03..13}_00_DEM.tif
+gdalwarp -of VRT -r lanczos -et 0 -ovr NONE -ts 39600 3600 \
+  -te 2.999861111111111 50.00013888888889 13.99986111111111 51.00013888888889 \
+  "$work/n50.vrt" "$work/n50-aligned.vrt"
+TMPDIR="$PWD/$work" GDAL_CACHEMAX=512 python3 dem-rs/build.py \
+  --bbox 3.6 43.6 13.1 50.6 --step rough --jobs 4 --out web/data/swiss-region.dempack \
+  "$DEM"/Copernicus_DSM_COG_10_N{43..49}_00_E0{03..13}_00_DEM.tif "$work/n50-aligned.vrt"
+node dem-rs/tests/regional.mjs web/data/swiss-region.dempack
+node dem-rs/tests/paging.mjs web/data/swiss-region.dempack
+dune build --build-dir _build-web @web/site
+node web/test/relief.mjs _build-web/default/web data/swiss-region.dempack
+```
+
+The regional check verifies page and payload hashes, decodes every
+non-flat run with the viewer's Wasm module and compares all 4×260
+samples across each join, including inline constant heights. Only
+unpaired strips need to stay in memory. The first run exposed one
+mismatch on the z11 boundary between columns 1071 and 1072 in row 703.
+GDAL returned 119.12501 and 119.12499 m for the same position in two
+large windows. The builder now reads each virtual warp block with
+fixed bounds so both windows see the same value before rounding.
+
+With GDAL 3.13, the corrected build took 239 s with four encoder workers.
+Peak summed resident memory of the builder and its workers was 1,765 MiB,
+sampled every 100 ms. This includes shared pages counted in each process.
+Both measurements exclude fetching the sources and creating the N50 VRT.
+All eight payloads from an independent build at
+`--bbox 8.42 48.97 8.46 48.99` matched the larger pack.
+
+| Zoom | Tiles | Inline constants | Split tiles | Exact joins | Across pages |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | 840 | 21 | 346 | 1,622 | 104 |
+| 11 | 3,245 | 100 | 1,062 | 6,376 | 443 |
+| 12 | 12,980 | 462 | 5,615 | 25,732 | 2,018 |
+| Total | 17,065 | 583 | 7,023 | 33,730 | 2,565 |
+
+The archive used 561,031,143 bytes, including a 597,764-byte directory
+with 65 leaves. This is 3.89 bits per 260×260 grid sample or 4.11×
+smaller than raw uint16 grids. A tighter rectangle around Switzerland
+(`5.9 45.8 10.5 47.9`) repacked the same 2,561 tiles into 88,638,119
+bytes. Neither rectangle clips to national boundaries.
+
+The Steg view at 800×600 fetched 75,625 bytes in four requests (64-byte
+header, 2,144-byte prefix, one 9,216-byte leaf and 64,201 bytes for two
+adjacent tiles). With a local server and headless Chrome using SwiftShader,
+36 jumps to different z12 pages took 107 ms median and 162 ms p95 from
+`setView` to `settled`. This measures view changes with terrain and the
+Liechtenstein vector fixture, including time waiting for the worker.
+It does not measure continuous frame rate or a full regional vector map.
+With four GPU slots and 32 cached leaves, returning to Steg needed no
+network request. Pinning three pages and four blobs preserved the same
+pixels after reducing the cache budget to zero and stopping the server.
+
 ### Building adjoining regions
 
 Use the same ordered source mosaic, maximum zoom, encoder settings and

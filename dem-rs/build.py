@@ -87,6 +87,25 @@ def warp(paths, hi):
     return warped
 
 
+def read_window(warped, x0, y0, width, height):
+    """Read each virtual warp block with the same bounds in every window.
+
+    GDAL may combine blocks in a large RasterIO request. The resulting
+    Lanczos values can differ by a few float32 ULPs between windows,
+    enough to round shared heights to opposite sides of a half step.
+    """
+    band = warped.GetRasterBand(1)
+    bw, bh = band.GetBlockSize()
+    grid = np.empty((height, width), dtype=np.float32)
+    for y in range(y0//bh*bh, y0+height, bh):
+        top, bottom = max(y, y0), min(y+bh, y0+height)
+        for x in range(x0//bw*bw, x0+width, bw):
+            left, right = max(x, x0), min(x+bw, x0+width)
+            block = band.ReadAsArray(x, y, min(bw, band.XSize-x), min(bh, band.YSize-y))
+            grid[top-y0:bottom-y0, left-x0:right-x0] = block[top-y:bottom-y, left-x:right-x]
+    return grid
+
+
 def tiles(paths, bbox, lo, hi, *, planning=False, bounds=None):
     requested = region_bounds(bbox, lo, hi) if bounds is None else bounds
     # Each overlap depends on at most the eight immediate neighbours at
@@ -109,8 +128,8 @@ def tiles(paths, bbox, lo, hi, *, planning=False, bounds=None):
         for left in range(l, r, block):
             width, height = min(block, r-left), min(block, b-top)
             x0, y0 = left*pitch-margin, top*pitch-margin
-            grid = warped.ReadAsArray(x0+WARP_PAD, y0+WARP_PAD,
-                                      width*pitch+2*margin+1, height*pitch+2*margin+1)
+            grid = read_window(warped, x0+WARP_PAD, y0+WARP_PAD,
+                               width*pitch+2*margin+1, height*pitch+2*margin+1)
             yield from pyramid(grid, x0, y0, bounds, lo, requested)
 
 

@@ -1,9 +1,9 @@
 // Compare the range reader with a complete scan of a large pack.
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {inspect} from './pack-file.mjs';
 import {directory, pagedRoot, pager, readLeaf} from '../../web/dem_worker.js';
 
-const file = Uint8Array.from(readFileSync(process.argv[2])).buffer;
+const file = inspect(process.argv[2]).bytes.buffer;
 const prefix = new DataView(file).getUint32(24, true);
 const root = pagedRoot(file.slice(0, prefix));
 const {tiles, blobs} = directory(file);
