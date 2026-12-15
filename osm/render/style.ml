@@ -359,13 +359,15 @@ let class_defs =
         stroke ~min_zoom:8. ~z:80 (hex 0x707070)
           (metres 2.5 ~min_px:1.2 ~max_px:5.);
       ];
+    (* Rivers and streams (one colour, one z) under what crosses or stands in water:
+       pier lines, ferries, dams, aerialways. *)
     line "river"
       (all [ is "waterway" [ "river"; "canal" ]; not_ in_tunnel ])
-      [ stroke ~z:24 (hex 0xaad3df) (metres 12. ~min_px:1.2 ~max_px:40.) ];
+      [ stroke ~z:23 (hex 0xaad3df) (metres 12. ~min_px:1.2 ~max_px:40.) ];
     line "stream"
       (all [ is "waterway" [ "stream"; "ditch"; "drain" ]; not_ in_tunnel ])
       [
-        stroke ~min_zoom:12. ~z:25 (hex 0xaad3df)
+        stroke ~min_zoom:12. ~z:23 (hex 0xaad3df)
           (metres 2. ~min_px:0.7 ~max_px:6.);
       ];
     line "dam"
@@ -393,11 +395,11 @@ let class_defs =
     line "pier_line"
       (is "man_made" [ "pier"; "breakwater"; "groyne" ])
       [
-        stroke ~min_zoom:13. ~z:23 (hex 0xe6e1da)
+        stroke ~min_zoom:13. ~z:24 (hex 0xe6e1da)
           (metres 3. ~min_px:1. ~max_px:8.);
       ];
     line "ferry" (is "route" [ "ferry" ])
-      [ stroke ~min_zoom:10. ~z:23 (hex 0x6666aa) (pixels 1.2) ];
+      [ stroke ~min_zoom:10. ~z:25 (hex 0x6666aa) (pixels 1.2) ];
     line "cliff" (is "natural" [ "cliff" ])
       [ stroke ~min_zoom:13. ~z:54 (hex 0x888888) (pixels 1.5) ];
     line "coastline"
