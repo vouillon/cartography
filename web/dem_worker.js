@@ -28,6 +28,15 @@ function storeKey(buffer, pos) {
   return 's' + Array.from(new Uint8Array(buffer, pos, 16), b => b.toString(16).padStart(2, '0')).join('');
 }
 
+// Sparse overlays already fade to the base inside their original rectangle.
+// Store its half-open bounds at maximum zoom in the last eight header bytes.
+function footprint(view, max) {
+  if (view.getBigUint64(56,true) === 0n) return null;
+  const [left,top,right,bottom] = [56,58,60,62].map(p => view.getUint16(p,true));
+  check(view.getUint8(13) !== 0 && left<right && top<bottom && right<=2**max && bottom<=2**max);
+  return {left,top,right,bottom};
+}
+
 function pagedRoot(buffer) {
   const v = new DataView(buffer);
   check(buffer.byteLength >= 96 && new TextDecoder().decode(new Uint8Array(buffer, 0, 8)) === 'DEMPACK1');
@@ -36,7 +45,7 @@ function pagedRoot(buffer) {
   const leaves = u64(24), data = u64(32), size = data + u64(40);
   const count = v.getUint32(48, true), unique = v.getUint32(52, true);
   check(min <= max && max <= 15 && v.getUint16(10,true) === 256 && v.getUint8(12) === 2);
-  check(v.getUint8(13) === 6 && n > 0 && u64(16) === 64 && leaves === 64 + n*32 && u64(56) === 0);
+  check(v.getUint8(13) === 6 && n > 0 && u64(16) === 64 && leaves === 64 + n*32);
   check(count > 0 && count <= 65535*256 && unique <= count && leaves <= buffer.byteLength);
   check(buffer.byteLength === leaves || buffer.byteLength === size || buffer.byteLength === data);
   check(data <= leaves + count*36 && size >= data + 20*unique && size <= data + 524287*unique);
@@ -51,7 +60,7 @@ function pagedRoot(buffer) {
     offset += len;
   }
   check(offset === data);
-  return {min,max,data,size,count,unique,pages,whole:buffer.byteLength === size};
+  return {min,max,data,size,count,unique,pages,footprint:footprint(v,max),whole:buffer.byteLength === size};
 }
 
 function readLeaf(root, page, buffer) {
@@ -198,7 +207,7 @@ function fullPaged(buffer, includeFlat) {
     }
   }
   check(total === root.count && blobs.length === root.unique && next === root.size);
-  return {min:root.min,max:root.max,whole:root.whole,tiles,blobs};
+  return {min:root.min,max:root.max,footprint:root.footprint,whole:root.whole,tiles,blobs};
 }
 
 function directory(buffer, includeFlat = false) {
@@ -217,7 +226,7 @@ function directory(buffer, includeFlat = false) {
   check((flags === 0 || hashed) && (whole || (hashed && data === buffer.byteLength)));
   check(min <= max && max <= 15 && u16(10) === 256 && view.getUint8(12) === 2);
   check(count > 0 && count <= 16384 && unique <= count && pages > 0 && pages <= 64);
-  check(u64(16) === 64 && leaves === 64 + 16 * pages && u64(56) === 0);
+  check(u64(16) === 64 && leaves === 64 + 16 * pages);
   const hashes = data - (hashed ? 16 * unique : 0);
   let cursor = leaves;
   for (let r = 64; r < leaves; r += 16) {
@@ -268,7 +277,7 @@ function directory(buffer, includeFlat = false) {
     }
   }
   check(total === count && blobs.length === unique && next === size);
-  return {min, max, tiles, blobs, whole};
+  return {min, max, tiles, blobs, whole, footprint:footprint(view,max)};
 }
 
 function unpack(bytes, wasm) {
@@ -325,7 +334,7 @@ else {
         if (new Uint8Array(data.open)[13] === 6) {
           const root = pagedRoot(data.open);
           query = pager(root,load,data.includeFlat);
-          pack = {min:root.min,max:root.max,whole:root.whole,unique:root.unique,
+          pack = {min:root.min,max:root.max,footprint:root.footprint,whole:root.whole,unique:root.unique,
                   paged:true,tiles:[],blobs:[]};
         } else pack = directory(data.open,data.includeFlat);
         if (pack.whole) file = data.open;

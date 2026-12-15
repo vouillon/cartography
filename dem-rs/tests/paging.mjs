@@ -7,6 +7,17 @@ const file = inspect(process.argv[2]).bytes.buffer;
 const prefix = new DataView(file).getUint32(24, true);
 const root = pagedRoot(file.slice(0, prefix));
 const {tiles, blobs} = directory(file);
+// The worker only receives the root on open. It must see the same sparse
+// footprint as the full-file inspector before requesting any tiles.
+const sparse = file.slice(0);
+const header = new DataView(sparse);
+const n = 2**root.max;
+[0,1,n,n].forEach((v,i) => header.setUint16(56+2*i,v,true));
+const footprint = {left:0,top:1,right:n,bottom:n};
+assert.deepEqual(pagedRoot(sparse.slice(0,prefix)).footprint,footprint);
+assert.deepEqual(directory(sparse).footprint,footprint);
+header.setUint16(60,n+1,true);
+assert.throws(() => pagedRoot(sparse.slice(0,prefix)));
 assert(root.pages.length > 32 && !root.whole && tiles.length);
 const load = async p => file.slice(p.offset, p.offset + p.len);
 const get = pager(root, load);

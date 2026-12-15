@@ -9,7 +9,7 @@ import struct
 import tempfile
 
 from dempack import (HEADER, LIMIT, PAGE, RESIDENT_LIMIT, Layout, directory_layout,
-                     region_bounds, tile_id, write_indexed)
+                     footprint_field, region_bounds, tile_id, write_indexed)
 
 
 def check(ok):
@@ -31,9 +31,13 @@ class Directory:
     def __init__(self, f):
         self.f = f
         (magic, self.minimum, self.maximum, pitch, gutter, self.flags, pages, root, self.leaves,
-         self.data, self.length, self.count, self.unique, reserved) = HEADER.unpack(read(f, 0, HEADER.size))
+         self.data, self.length, self.count, self.unique, rect) = HEADER.unpack(read(f, 0, HEADER.size))
         check(magic == b"DEMPACK1" and pitch == 256 and gutter == 2 and self.flags in (2, 6))
-        check(self.minimum <= self.maximum <= 15 and root == HEADER.size and reserved == 0)
+        check(self.minimum <= self.maximum <= 15 and root == HEADER.size)
+        self.footprint = None
+        if rect:
+            self.footprint = tuple((rect >> bit) & 65535 for bit in (0, 16, 32, 48))
+            footprint_field(self.footprint, self.maximum)
         check(0 < self.count <= LIMIT and self.unique <= self.count and 0 < pages <= self.count)
         check(self.data+self.length == f.seek(0, 2))
         check(20*self.unique <= self.length <= ((1 << 19)-1)*self.unique)
@@ -102,13 +106,28 @@ class Directory:
             check(end == stop)
         check(self.leaves+cursor == self.data)
 
-    def select(self, bbox, lo, hi):
+    def crop_footprint(self, bbox, hi):
+        if self.footprint is None:
+            return None
+        a, b, c, d = self.footprint
+        scale = 1 << (self.maximum-hi)
+        l, t, r, bottom = region_bounds(bbox, hi, hi)[hi]
+        left, top = max(l, a//scale), max(t, b//scale)
+        right, end = min(r, (c+scale-1)//scale), min(bottom, (d+scale-1)//scale)
+        if left >= right or top >= end:
+            raise ValueError("requested region is outside the sparse overlay footprint")
+        return left, top, right, end
+
+    def select(self, bbox, lo, hi, *, allow_sparse=False):
         lo = self.minimum if lo is None else lo
         hi = self.maximum if hi is None else hi
         if not self.minimum <= lo <= hi <= self.maximum:
             raise ValueError(f"requested zooms must be within z{self.minimum}–{self.maximum}")
         bounds = region_bounds(bbox, lo, hi)
-        if sum((r-l)*(b-t) for l, t, r, b in bounds.values()) > self.count:
+        sparse = allow_sparse and self.footprint is not None
+        if sparse:
+            self.crop_footprint(bbox, hi)
+        elif sum((r-l)*(b-t) for l, t, r, b in bounds.values()) > self.count:
             raise ValueError("source pack does not cover the requested region")
         wanted = sorted(tile_id(z, x, y) for z, (l, t, r, b) in bounds.items()
                         for y in range(t, b) for x in range(l, r))
@@ -130,7 +149,9 @@ class Directory:
             while i < len(wanted) and wanted[i] < low:
                 index[wanted[i]] = entry
                 i += 1
-        if len(index) != len(wanted):
+        if not index:
+            raise ValueError("source pack has no tiles in the requested region")
+        if not sparse and len(index) != len(wanted):
             raise ValueError(f"source pack is missing {len(wanted)-len(index)} requested tiles")
         return index, lo, hi
 
@@ -138,7 +159,7 @@ class Directory:
 def sizes(source, bbox, lo=None, hi=None):
     """Exact cumulative pack sizes through each zoom, using only the directory."""
     with source.open("rb", buffering=0) as f:
-        index, lo, hi = Directory(f).select(bbox, lo, hi)
+        index, lo, hi = Directory(f).select(bbox, lo, hi, allow_sparse=True)
     # Each zoom occupies a consecutive Hilbert ID range. Keep a single
     # layout so shared payloads and merged runs can span zoom boundaries.
     layout = Layout()
@@ -149,6 +170,8 @@ def sizes(source, bbox, lo=None, hi=None):
         while key is not None and key < stop:
             layout.add(key, index[key])
             key = next(keys, None)
+        if not layout.count:
+            continue
         unique = len(layout.offsets)
         _, _, directory = directory_layout(layout.count, len(layout.entries), unique)
         yield lo, z, layout.count, unique, directory, layout.length
@@ -158,11 +181,13 @@ def extract(source, target, bbox, lo=None, hi=None):
     if target.exists() and source.samefile(target):
         raise ValueError("output must differ from the source pack")
     with source.open("rb") as f:
-        index, lo, hi = Directory(f).select(bbox, lo, hi)
+        directory = Directory(f)
+        index, lo, hi = directory.select(bbox, lo, hi, allow_sparse=True)
         with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
             tmp = Path(scratch) / target.name
             with tmp.open("wb") as out:
-                write_indexed(out, f, index, lo, hi, verify=True)
+                write_indexed(out, f, index, lo, hi, verify=True,
+                              footprint=directory.crop_footprint(bbox, hi))
                 size = out.tell()
             tmp.replace(target)
     return len(index), size

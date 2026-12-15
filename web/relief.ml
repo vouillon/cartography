@@ -15,7 +15,9 @@ void main() {
 }
 |}
 
-let blend_width = 24.
+(* Twelve base texels cover the same ground as detail levels change.
+   The shader uses the nearest side on each axis, so ramps must not overlap. *)
+let blend_width (b : Dem_stack.blend) = Float.min 128. (12. /. b.scale)
 
 let fragment =
   {|#version 300 es
@@ -71,19 +73,26 @@ vec3 surface(vec2 p, int slot, float stepM, out float h0) {
 // Detail weight and its derivatives in native texels. Only the nearest
 // corner can contribute. Two exposed sides multiply their smoothsteps,
 // while a diagonal-only contact must match each adjoining side's ramp.
-vec3 detailWeight(vec2 pos) {
+vec3 edgeWeight(vec2 pos, int mask, float width) {
   int east = int(pos.x > 128.), south = int(pos.y > 128.);
-  vec2 t = clamp(min(pos, 256.-pos) / u_blendWidth, 0., 1.);
+  vec2 t = clamp(min(pos, 256.-pos) / width, 0., 1.);
   vec2 s = t*t*(3.-2.*t);
-  vec2 ds = 6.*t*(1.-t)*sign(128.-pos) / u_blendWidth;
-  bool x = (u_edges & (1 << east)) != 0;
-  bool y = (u_edges & (4 << south)) != 0;
+  vec2 ds = 6.*t*(1.-t)*sign(128.-pos) / width;
+  bool x = (mask & (1 << east)) != 0;
+  bool y = (mask & (4 << south)) != 0;
   if (x && y) return vec3(s.x*s.y, ds*s.yx);
   if (x) return vec3(s.x, ds.x, 0.);
   if (y) return vec3(s.y, 0., ds.y);
-  if ((u_edges & (16 << (east + 2*south))) != 0)
+  if ((mask & (16 << (east + 2*south))) != 0)
     return vec3(1.-(1.-s.x)*(1.-s.y), ds*(1.-s.yx));
   return vec3(1., 0., 0.);
+}
+
+vec3 detailWeight(vec2 pos) {
+  vec3 outer = edgeWeight(pos, u_edges & 255, u_blendWidth);
+  if (u_edges < 256) return outer;
+  vec3 gap = edgeWeight(pos, u_edges >> 8, 2.);
+  return vec3(outer.x*gap.x, outer.yz*gap.x + gap.yz*outer.x);
 }
 
 vec4 shade(vec3 n) {
@@ -231,6 +240,7 @@ type layer = {
   edges : int WebGL.uniformLocation Js.t;
   parent_slot : int WebGL.uniformLocation Js.t;
   parent_uv : [ `vec3 ] WebGL.uniformLocation Js.t;
+  width : Js.number_t WebGL.uniformLocation Js.t;
   parent_height : [ `vec2 ] WebGL.uniformLocation Js.t;
   mutable blended : int;
   variants : job Blend_tbl.t;
@@ -281,7 +291,6 @@ let make_layer (gl : Gl.ctx) source capacity =
   let program = Gl.program gl ~name:"relief" ~vertex ~fragment in
   let uniform name = Gl.uniform gl program name in
   gl##useProgram program;
-  gl##uniform1f (uniform "u_blendWidth") (Js.float blend_width);
   gl##uniform1i (uniform "u_grid") 0;
   gl##uniform1i (uniform "u_gaps") 1;
   let mask = gl##createTexture in
@@ -323,6 +332,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     edges = uniform "u_edges";
     parent_slot = uniform "u_parentSlot";
     parent_uv = uniform "u_parentUV";
+    width = uniform "u_blendWidth";
     parent_height = uniform "u_parentHeight";
     blended = 0;
     variants = Blend_tbl.create 16;
@@ -501,7 +511,7 @@ let prepare_labels t l =
           in
           ignore
             (Dem_stack.blended_labels l.source index b ~detail ~parent
-               ~width:blend_width
+               ~width:(blend_width b)
             |> Promise.map (fun anchors -> finish (Computed anchors))
             |> Promise.catch (fun _ ->
                 Gl.report "DEM transition labels unavailable";
@@ -598,13 +608,16 @@ let same_view (a : Camera.t) (b : Camera.t) =
 (* Match the support of detailWeight, also used to suppress stale anchors
    if the worker cannot produce a corrected set. *)
 let in_transition (b : Dem_stack.blend) x y =
-  let near a = Float.min a (256. -. a) <. blend_width in
   let east = if x >. 128. then 1 else 0
   and south = if y >. 128. then 1 else 0 in
-  let has bit = b.mask land bit <> 0 in
-  (near x && has (1 lsl east))
-  || (near y && has (4 lsl south))
-  || (near x && near y && has (16 lsl (east + (2 * south))))
+  let inside mask width =
+    let near a = Float.min a (256. -. a) <. width in
+    let has bit = mask land bit <> 0 in
+    (near x && has (1 lsl east))
+    || (near y && has (4 lsl south))
+    || (near x && near y && has (16 lsl (east + (2 * south))))
+  in
+  inside b.mask (blend_width b) || inside (b.mask lsr 8) 2.
 
 (* A coarse base tile can fill several cells beside an overlay. Assign
    anchors to their owning cell and omit temporary fallback labels. *)
@@ -838,6 +851,7 @@ let draw t frame (cam : Camera.t) =
                 | Some b when z = tile.level -> (
                     match status l b.parent with
                     | Resident parent ->
+                        gl##uniform1f l.width (Js.float (blend_width b));
                         gl##uniform3f l.parent_uv (Js.float b.u) (Js.float b.v)
                           (Js.float b.scale);
                         gl##uniform1i l.parent_slot parent.slot;

@@ -30,6 +30,10 @@ val open_pack :
 
 val tiles : t -> tile array
 val levels : t -> int * int
+
+val inside_footprint : t -> int -> int -> int -> bool
+(** Whether a native cell lies inside a sparse overlay's original rectangle. *)
+
 val count : t -> int
 val paged : t -> bool
 val stats : t -> int * int

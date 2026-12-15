@@ -53,7 +53,7 @@ pub struct Blend<'a> {
     pub step: f32,
     pub scale: f32,
     pub offset: [f32; 2], // parent texels
-    pub mask: u8,
+    pub mask: u16,
     pub width: f32,
 }
 
@@ -61,22 +61,31 @@ impl Blend<'_> {
     // Match detailWeight in web/relief.ml. Partial derivatives are wrt
     // detail texels, including at a diagonal-only contact.
     fn weight(&self, x: f32, y: f32) -> (f32, f32, f32) {
+        let (w, dx, dy) = Self::edge_weight(self.mask as u8, self.width, x, y);
+        if self.mask < 256 {
+            return (w, dx, dy);
+        }
+        let (v, vx, vy) = Self::edge_weight((self.mask >> 8) as u8, 2., x, y);
+        (w * v, dx * v + w * vx, dy * v + w * vy)
+    }
+
+    fn edge_weight(mask: u8, width: f32, x: f32, y: f32) -> (f32, f32, f32) {
         let east = u8::from(x > 128.);
         let south = u8::from(y > 128.);
         let ramp = |v: f32| {
-            let t = (v.min(256. - v) / self.width).clamp(0., 1.);
+            let t = (v.min(256. - v) / width).clamp(0., 1.);
             (
                 t * t * (3. - 2. * t),
-                6. * t * (1. - t) * (128. - v).signum() / self.width,
+                6. * t * (1. - t) * (128. - v).signum() / width,
             )
         };
         let (u, du) = ramp(x);
         let (v, dv) = ramp(y);
-        match (self.mask & (1 << east) != 0, self.mask & (4 << south) != 0) {
+        match (mask & (1 << east) != 0, mask & (4 << south) != 0) {
             (true, true) => (u * v, du * v, u * dv),
             (true, false) => (u, du, 0.),
             (false, true) => (v, 0., dv),
-            _ if self.mask & (16 << (east + 2 * south)) != 0 => {
+            _ if mask & (16 << (east + 2 * south)) != 0 => {
                 (1. - (1. - u) * (1. - v), du * (1. - v), (1. - u) * dv)
             }
             _ => (1., 0., 0.),
@@ -340,6 +349,31 @@ mod tests {
             assert!(tx.abs() < 0.001 && (ty.abs() - 1.).abs() < 0.001);
             assert!((g - 1.25).abs() < 0.001 && span > 0.);
         }
+    }
+
+    #[test]
+    fn sparse_seam_meets_outer_ramp() {
+        let q = [0; SIZE];
+        let blend = Blend {
+            parent: &q,
+            base: 0.,
+            step: 1.,
+            scale: 0.125,
+            offset: [0., 0.],
+            mask: (1 << 8) | 4,
+            width: 96.,
+        };
+        // West is an internal hole, north the outer perimeter.
+        assert_eq!(blend.weight(0., 48.), (0., 0., 0.));
+        assert_eq!(blend.weight(1., 48.), (0.25, 0.375, 0.75 / 96.));
+        assert_eq!(blend.weight(2., 48.), (0.5, 0., 1.5 / 96.));
+        assert_eq!(blend.weight(2., 96.), (1., 0., 0.));
+        let corner = Blend {
+            mask: 16 << 8,
+            ..blend
+        };
+        assert_eq!(corner.weight(0., 0.), (0., 0., 0.));
+        assert_eq!(corner.weight(1., 1.), (0.75, 0.375, 0.375));
     }
 
     #[test]

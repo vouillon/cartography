@@ -39,12 +39,24 @@ type t = {
   whole : bool;
   tiles : tile array;
   levels : int * int;
+  footprint : (int * int * int * int) option;
   blobs : blob array;
   on_failure : int -> unit;
 }
 
 let tiles t = t.tiles
 let levels t = t.levels
+
+let inside_footprint t z x y =
+  match t.footprint with
+  | None -> false
+  | Some (left, top, right, bottom) ->
+      let n = 1 lsl (snd t.levels - z) in
+      x * n >= left
+      && y * n >= top
+      && (x + 1) * n <= right
+      && (y + 1) * n <= bottom
+
 let count t = t.unique
 let paged t = t.paged
 let stats t = (t.cached, t.requests)
@@ -322,6 +334,11 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
                 whole;
                 tiles;
                 levels = (int msg "min", int msg "max");
+                footprint =
+                  Option.map
+                    (fun v ->
+                      (int v "left", int v "top", int v "right", int v "bottom"))
+                    (Js.Opt.to_option (field msg "footprint"));
                 blobs;
                 on_failure;
               }

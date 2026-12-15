@@ -6,6 +6,14 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     let mut input = io::stdin().lock();
     let mut out = io::BufWriter::new(io::stdout().lock());
+    if args.next_if(|s| s == "--decode").is_some() {
+        if args.next().is_some() {
+            return Err(io::Error::other("unexpected arguments after --decode"));
+        }
+        let mut blob = Vec::new();
+        input.take(1 << 19).read_to_end(&mut blob)?;
+        return decode_heights(&blob, &mut out);
+    }
     if args.next_if(|s| s == "--stream").is_some() {
         if args.next().is_some() {
             return Err(io::Error::other("unexpected arguments after --stream"));
@@ -30,6 +38,19 @@ fn main() -> io::Result<()> {
     input.read_exact(&mut data)?;
     let blob = tile(&data, step, shifts, roundtrip)?;
     out.write_all(&blob)?;
+    out.flush()
+}
+
+// Read a single D1 payload and return the decoded grid in metres for
+// compositing lower-zoom overrides against the exact archived surface.
+fn decode_heights(blob: &[u8], out: &mut impl Write) -> io::Result<()> {
+    let mut q = [0; SIZE];
+    decode(blob, &mut [0; SIZE], &mut q).ok_or_else(|| io::Error::other("invalid D1 tile"))?;
+    let base = f32::from_le_bytes(blob[8..12].try_into().unwrap());
+    let step = f32::from_le_bytes(blob[12..16].try_into().unwrap());
+    for v in q {
+        out.write_all(&(base + step * f32::from(v)).to_le_bytes())?;
+    }
     out.flush()
 }
 
@@ -102,6 +123,18 @@ fn tile(data: &[u8], step: f32, shifts: u32, roundtrip: bool) -> io::Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_heights_preserves_base_and_step() {
+        let data: Vec<_> = (0..SIZE)
+            .flat_map(|i| (0.25 * (i % 317) as f32 - 51.5).to_le_bytes())
+            .collect();
+        let blob = tile(&data, 0.25, 0, false).unwrap();
+        let mut out = Vec::new();
+        decode_heights(&blob, &mut out).unwrap();
+        assert_eq!(out, data);
+        assert!(decode_heights(&blob[..19], &mut out).is_err());
+    }
 
     #[test]
     fn stream_switches_steps_and_transforms() {
