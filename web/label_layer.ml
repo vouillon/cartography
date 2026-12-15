@@ -686,13 +686,21 @@ let apply t (cam : Camera.t) j k (own_placed : P.placed array)
   t.n_placed <- n0 + n1;
   t.n_pois <- m0 + m1;
   let z = P.step_zoom ~base:j.base k in
+  (* Labels and points of interest (with an icon) eligible, as [count]: the second pass
+     also has labels (house numbers, December 15, 2026). *)
   let eligible (pass : pass) =
-    Array.fold_left
-      (fun n (lo, hi) -> if lo <. z +. P.step && hi >. z then n + 1 else n)
-      0 pass.zooms
+    let cands = P.ranking_cands pass.ranking in
+    let n = ref 0 and m = ref 0 in
+    Array.iteri
+      (fun i (lo, hi) ->
+        if lo <. z +. P.step && hi >. z then
+          if (cands.(i) : P.candidate).icon >. 0. then incr m else incr n)
+      pass.zooms;
+    (!n, !m)
   in
-  t.n_candidates <- eligible j.own;
-  t.n_poi_candidates <- eligible j.pois;
+  let e0, f0 = eligible j.own and e1, f1 = eligible j.pois in
+  t.n_candidates <- e0 + e1;
+  t.n_poi_candidates <- f0 + f1;
   rasterise t cam ~moved:true ~force:true;
   t.dirty <- true
 

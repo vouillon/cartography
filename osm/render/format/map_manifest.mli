@@ -187,8 +187,8 @@ type label_set = {
       (** The client loads it from this zoom (0: with the tier). *)
 }
 (** A label set (version 9): label chunks of a tier besides its own (label tier
-    [k] of a tier [k]), loaded with the tier from a zoom: the points of
-    interest. *)
+    [k] of a tier [k]), loaded with the tier from a zoom: the points of interest
+    (and the house numbers, in the set of zoom 16.5, December 15, 2026). *)
 
 type icon = {
   icon_name : string;
@@ -206,8 +206,11 @@ type label_extras = {
   class_icon : int array;  (** Per label class: its icon, or [-1]. *)
   class_pass : int array;
       (** Per label class: 0, placed in the first pass; 1, in the second, in the
-          room the first left ({!Label_place}). A class of the second pass has
-          an icon. *)
+          room the first left ({!Label_place}). The classes of the second pass
+          are the points of interest (each with an icon) and, since December 15,
+          2026, the house numbers (no icon; maps written before have only
+          classes with an icon there, which readers before that date required).
+      *)
 }
 (** Version 9 (December 12, 2026): the points of interest. [no_extras] in
     versions 5 to 8. *)

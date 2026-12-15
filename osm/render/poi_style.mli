@@ -35,7 +35,7 @@
     {b Order} (the second pass of the placement, {!Map_format.Label_place}): by
     group, then the category's rank in its group (its order in {!categories}),
     then named before unnamed, then the larger areas first (nodes last), then
-    type and id: {!priority}. *)
+    type and id: {!priority}; then the house numbers (below). *)
 
 type category = {
   name : string;  (** The label class is ["poi_" ^ name]. *)
@@ -86,9 +86,14 @@ val priority : cat:int -> group:int -> named:bool -> area_m2:float -> int
 (** {1 Sets of label chunks}
 
     The points of interest are stored in label chunks of their own, apart from
-    the other labels (whose chunks are those of a map without points of
-    interest), in two {e label sets} of the last tier: groups 1 and 2, loaded
-    with the tier; group 3, loaded from zoom 16.5. *)
+    the other labels, in two {e label sets} of the last tier: groups 1 and 2,
+    loaded with the tier; group 3, loaded from zoom 16.5. The house numbers
+    ({!Label_style}, zoom 17) are in the second set too (December 15, 2026):
+    placed in the second pass after every point of interest (their priority,
+    100,000, is below every point of interest's), so a house number never takes
+    the room of a point of interest. The other label chunks are those of a map
+    without points of interest, but the last tier's, which lack the house
+    numbers. *)
 
 val set_count : int
 

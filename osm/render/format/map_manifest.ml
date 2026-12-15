@@ -642,9 +642,7 @@ let check_extras t =
     (fun k i ->
       if i < -1 || i >= ni then fail "label class %d: icon %d of %d" k i ni;
       let p = e.class_pass.(k) in
-      if p <> 0 && p <> 1 then fail "label class %d: pass %d" k p;
-      if p = 1 && i < 0 then
-        fail "label class %d: second pass without an icon" k)
+      if p <> 0 && p <> 1 then fail "label class %d: pass %d" k p)
     e.class_icon;
   let names = String_tbl.create 64 in
   Array.iteri

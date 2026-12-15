@@ -2694,7 +2694,17 @@ let build ?(options = default_options) db tables ~manifest ~data =
   (* The labels: their sources once, then per tier its label chunks, after every
      geometry chunk. *)
   let c0 = Sys.time () in
-  let label_sources, label_tables =
+  (* The points of interest (format 3): their own label sets, of the last tier. *)
+  if options.pois && not options.format_v3 then
+    invalid_arg "Chunk_build: points of interest need format v3";
+  (* Points of interest are labels: none without labels. *)
+  let options = { options with pois = options.pois && options.labels } in
+  let last = Array.length options.tiers - 1 in
+  (* With points of interest, the house numbers are in the second pass (December 15,
+     2026): in the label set of their zoom, not in the last tier's own label chunks. *)
+  let housenumber_cls = Label_style.index "housenumber" in
+  let hn = E.(Labels.Label.cls = int housenumber_cls) in
+  let label_sources, label_tables, labels_table =
     if options.labels then (
       let table, s = Labels.materialize db tables in
       drop_if "render/label_ways";
@@ -2702,37 +2712,43 @@ let build ?(options = default_options) db tables ~manifest ~data =
       let tbls =
         Array.mapi
           (fun index tr ->
-            ( Some (Labels.build db table ~index tr),
+            ( Some
+                (if options.pois && index = last then
+                   Labels.build ~where:E.(not hn) db table ~index tr
+                 else Labels.build db table ~index tr),
               Printf.sprintf "render/labels%d" index ))
           options.tiers
       in
-      drop_if "render/labels";
-      (Some s, tbls))
-    else (None, Array.map (fun _ -> (None, "")) options.tiers)
+      if not options.pois then drop_if "render/labels";
+      (Some s, tbls, Some table))
+    else (None, Array.map (fun _ -> (None, "")) options.tiers, None)
   in
-  (* The points of interest (format 3): their own label sets, of the last tier. *)
-  if options.pois && not options.format_v3 then
-    invalid_arg "Chunk_build: points of interest need format v3";
-  (* Points of interest are labels: none without labels. *)
-  let options = { options with pois = options.pois && options.labels } in
-  let last = Array.length options.tiers - 1 in
   let poi_sources, poi_tables =
     if options.labels && options.pois then begin
       let table, s = Pois.materialize db tables in
+      let hn_set =
+        Poi_style.set_of_zoom Label_style.classes.(housenumber_cls).min_zoom
+      in
       let tbls =
         Array.init Poi_style.set_count (fun set ->
             let lo, hi = Poi_style.set_bounds set in
             let path = Printf.sprintf "render/poi_labels%d" set in
+            let also =
+              match labels_table with
+              | Some t when set = hn_set -> [ (t, hn) ]
+              | _ -> []
+            in
             ( Some
                 (Labels.build ~path
                    ~where:
                      E.(
                        Labels.Label.min_zoom >= float lo
                        && Labels.Label.min_zoom < float hi)
-                   db table ~index:last options.tiers.(last)),
+                   ~also db table ~index:last options.tiers.(last)),
               path ))
       in
       drop_if "render/pois";
+      drop_if "render/labels";
       (Some s, tbls)
     end
     else (None, [||])
@@ -2775,7 +2791,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
             (Poi_style.class_icons ());
         class_pass =
           Array.append
-            (Array.make Label_style.count 0)
+            (Array.init Label_style.count (fun c ->
+                 if c = housenumber_cls then 1 else 0))
             (Array.make Poi_style.count 1);
       }
   in

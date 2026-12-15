@@ -24,7 +24,10 @@ module Geom = Spatial_geom.Geom
 module Measure = Spatial_geom.Measure
 module Tri_codec = Map_format.Tri_codec
 module Map_digest = Osm_render.Map_digest
+module Label_style = Osm_render.Label_style
+module Poi_style = Osm_render.Poi_style
 
+let housenumber_cls = Label_style.index "housenumber"
 let failures = ref 0
 
 let check name ok detail =
@@ -825,8 +828,15 @@ let test_manifest () =
     (with_extras (fun e -> { e with icons = Array.append e.icons e.icons }));
   bad "version 9: a class's icon out of range"
     (with_extras (fun e -> { e with class_icon = [| -1; 1 |] }));
-  bad "version 9: second pass without an icon"
-    (with_extras (fun e -> { e with class_icon = [| -1; -1 |] }));
+  (* A class of the second pass without an icon: the house numbers (December 15,
+     2026). *)
+  check "version 9: a class of the second pass without an icon read back"
+    (let m = with_extras (fun e -> { e with class_icon = [| -1; -1 |] }) in
+     let r = Map_manifest.read (src_of (Map_manifest.to_bytes m)) in
+     r.extras = m.extras
+     && Map_manifest.class_pass r 1 = 1
+     && Map_manifest.class_icon r 1 = -1)
+    "";
   bad "version 9: pass 2"
     (with_extras (fun e -> { e with class_pass = [| 0; 2 |] }));
   bad "version 9: icons of fewer classes"
@@ -1590,7 +1600,9 @@ let check_labels name (m : Map_manifest.t) src =
         (fun (l : Map_labels.t) ->
           Array.iter
             (fun (b : Map_labels.label) ->
-              let key = (b.osm_type, b.id, b.piece) in
+              (* An unnamed point of interest with a house number has both labels, in
+                 the label set of zoom 16.5 (December 15, 2026). *)
+              let key = (b.osm_type, b.id, b.piece, b.cls = housenumber_cls) in
               if Hashtbl.mem ids key then incr dup_ids;
               Hashtbl.replace ids key ();
               if
@@ -3168,13 +3180,25 @@ let check_shared name ~v2 ~v3 (m : Map_manifest.t) =
 
 (* Points of interest (December 12, 2026): a format v3 map built with them (manifest
    version 9) has the same geometry and label chunks as without (the data file's prefix,
-   the chunk records), and its label sets after them; read back, checked (classes of the
-   second pass with icons, empty texts only with an icon). And the exit criterion of the
-   milestone, as the client places them: for views (laptop, 1280 by 800 CSS pixels, the
-   loader's margin of 0.1) at zooms 14.5 to 18, the candidates of the label chunks the
-   loader asks for (the tier's own, and the label sets from their zoom), the labels of
-   the first chain at every step up to zoom 19 exactly as without points of interest;
-   no point of interest's box over a label's nor another's. *)
+   the chunk records), and its label sets after them; read back, checked (empty texts
+   only with an icon). And the exit criterion of the milestone, as the client places
+   them: for views (laptop, 1280 by 800 CSS pixels, the loader's margin of 0.1) at zooms
+   14.5 to 18, the candidates of the label chunks the loader asks for (the tier's own,
+   and the label sets from their zoom), the labels of the first chain at every step up to
+   zoom 19 exactly as without the second; no box of the second chain over a label's nor
+   another's.
+
+   House numbers below points of interest (December 15, 2026): with points of interest,
+   the house numbers are in the second pass, in the label set of zoom 16.5, out of the
+   last tier's own label chunks; the other label chunks are as without points of
+   interest, and the last tier's own rows with the set's house numbers are the rows of
+   the map without points of interest. In the order of the second pass every point of
+   interest comes before every house number. Placement, at the views above and every
+   step, from the chunks of the view: "before" (the house numbers in the first chain, as
+   before this change) against "after" (in the second, after the points of interest):
+   the first chain's other labels and the points of interest placed are compared (the
+   house numbers' set taken at every view, whatever its zoom, so that both have the same
+   candidates), no house number over a point of interest. *)
 let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
   let dir = Filename.concat work "out-pois" in
   if not (Sys.file_exists dir) then Sys.mkdir dir 0o755;
@@ -3194,16 +3218,22 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
     (m.data_length /. 1048576.)
     ps.rows;
   let file = read_file data in
-  let n0 = Array.length m3.chunks in
+  let last = Array.length m.tiers - 1 in
+  (* The map without points of interest up to the last tier's label chunks. *)
+  let n0 = m3.label_tiers.(last).label_first in
+  let prefix =
+    if n0 < Array.length m3.chunks then int_of_float m3.chunks.(n0).offset
+    else String.length data3
+  in
   check
     (name
    ^ ": with points of interest, the data file and the chunk records of the \
-      map without them first")
-    (String.length file >= String.length data3
-    && String.sub file 0 (String.length data3) = data3
-    && Array.sub m.chunks 0 n0 = m3.chunks
-    && Array.sub m.label_tiers 0 (Array.length m3.label_tiers) = m3.label_tiers
-    )
+      map without them first, but the last tier's label chunks")
+    (String.length file >= prefix
+    && String.sub file 0 prefix = String.sub data3 0 prefix
+    && Array.sub m.chunks 0 n0 = Array.sub m3.chunks 0 n0
+    && Array.sub m.label_tiers 0 last = Array.sub m3.label_tiers 0 last
+    && m.label_tiers.(last).label_first = n0)
     "";
   let src = Container.source_of_string file in
   let m' =
@@ -3240,14 +3270,91 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
         Hashtbl.replace chunks i l;
         l
   in
-  let cands_of ~pass is =
+  (* The last tier's own rows and the house numbers of the label sets: the rows of the
+     last tier of the map without points of interest (as multisets). *)
+  let rows_of (mm : Map_manifest.t) src keep is =
+    List.concat_map
+      (fun i ->
+        let c = mm.chunks.(i) in
+        let l : Map_labels.t =
+          Map_labels.read_any
+            ?icons:(Map_manifest.icons_of_classes mm)
+            ~inflate:Osm_render.Deflate.inflate_raw
+            (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length)
+        in
+        List.filter_map
+          (fun (b : Map_labels.label) ->
+            if keep b.cls then
+              Some
+                ( (b.cls, b.priority, b.min_zoom, b.max_zoom, b.text),
+                  (b.osm_type, b.id, b.piece),
+                  (* Decimetres: the points are on the tier's grid (0.1 m), stored as
+                     float32 offsets from their chunk's origin (to about 1e-3 m). *)
+                  List.init b.point_count (fun q ->
+                      let dm v = Float.round (v *. 10.) in
+                      ( dm (l.origin_x +. l.points.{2 * (b.point_first + q)}),
+                        dm
+                          (l.origin_y
+                          +. l.points.{(2 * (b.point_first + q)) + 1}) )) )
+            else None)
+          (Array.to_list l.labels))
+      is
+  in
+  let range (lt : Map_manifest.label_tier) =
+    List.init lt.label_count (fun q -> lt.label_first + q)
+  in
+  let sets = List.init (Array.length m.extras.sets) (fun s -> last + 1 + s) in
+  let hn_tier =
+    List.find
+      (fun j ->
+        Map_manifest.label_tier_min_zoom m j
+        = Poi_style.set_load_zoom
+            (Poi_style.set_of_zoom
+               Label_style.classes.(housenumber_cls).min_zoom))
+      sets
+  in
+  let is_hn c = c = housenumber_cls in
+  let before_rows =
+    rows_of m3
+      (Container.source_of_string data3)
+      (fun _ -> true)
+      (range m3.label_tiers.(last))
+  and own_rows = rows_of m src (fun _ -> true) (range m.label_tiers.(last))
+  and set_hn =
+    List.map (fun j -> rows_of m src is_hn (range m.label_tiers.(j))) sets
+  in
+  let hn_rows = List.concat set_hn in
+  check
+    (Printf.sprintf
+       "%s: house numbers in the label set of zoom 16.5 only (%d), the last \
+        tier's own rows with them the rows without points of interest (%d)"
+       name (List.length hn_rows) (List.length before_rows))
+    (List.for_all (fun ((c, _, _, _, _), _, _) -> not (is_hn c)) own_rows
+    && List.for_all2 (fun j l -> j = hn_tier || l = []) sets set_hn
+    && List.sort compare (own_rows @ hn_rows) = List.sort compare before_rows
+    && (hn_rows <> []
+       || not (List.exists (fun ((c, _, _, _, _), _, _) -> is_hn c) before_rows)
+       ))
+    "rows differ";
+  (* The priority of the house numbers is below that of every point of interest. *)
+  check
+    (name ^ ": house numbers below every point of interest in priority")
+    (let hn_p = Label_style.classes.(housenumber_cls).base in
+     Array.for_all Fun.id
+       (Array.init Poi_style.count (fun cat ->
+            hn_p
+            < Poi_style.priority ~cat ~group:Poi_style.categories.(cat).group
+                ~named:false ~area_m2:0.))
+     && List.for_all (fun ((_, p, _, _, _), _, _) -> p = hn_p) hn_rows)
+    "";
+  let cands_of keep is =
     let out = ref [] in
     List.iter
       (fun i ->
         let l : Map_labels.t = get i in
         Array.iter
           (fun (b : Map_labels.label) ->
-            if Map_manifest.class_pass m b.cls = pass then begin
+            if keep b.cls then begin
               let st = m.label_classes.(b.cls) in
               let line = st.placement = Line && b.point_count >= 2 in
               let n = if line then b.point_count else 1 in
@@ -3290,10 +3397,6 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
   in
   (* Views: the frame's centre, Luxembourg-Ville for Luxembourg, and the centres of the
      two densest label chunks of each label set. *)
-  let last = Array.length m.tiers - 1 in
-  let sets =
-    List.filter (fun j -> j <> last) (Map_manifest.label_tiers_of m ~tier:last)
-  in
   let f = m.frame in
   let dense =
     List.concat_map
@@ -3323,8 +3426,48 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
   and steps = ref 0
   and differ = ref 0
   and overlaps = ref 0
+  and hn_over_poi = ref 0
   and pois = ref 0
-  and first = ref 0 in
+  and first = ref 0
+  and order_bad = ref 0 in
+  (* Before and after: the steps whose first chain differs (but for the house numbers),
+     the labels of the first chain lost and gained, the points of interest lost and
+     gained, the house numbers placed, and the least zoom of a step that differs. *)
+  let first_differ = ref 0
+  and first_lost = ref 0
+  and first_gained = ref 0
+  and poi_lost = ref 0
+  and poi_gained = ref 0
+  and poi_steps_lost = ref 0
+  and hn_before = ref 0
+  and hn_after = ref 0
+  and pois_before = ref 0
+  and least_differ = ref infinity
+  and least_poi_lost = ref infinity
+  and unexplained = ref 0
+  and displaced = ref 0
+  and moved = ref 0
+  and not_kept = ref 0
+  and unexplained_cases = ref [] in
+  let key (cs : Label_place.candidate array) (q : Label_place.placed) =
+    let c = cs.(q.cand) in
+    ((c.osm_type, c.id, c.piece, c.cls), (q.x, q.y, q.s, q.reversed))
+  in
+  let placed cs a = List.sort compare (List.map (key cs) (Array.to_list a)) in
+  let minus a b =
+    (* The elements of the sorted list [a] not in the sorted list [b]. *)
+    let rec go a b n =
+      match (a, b) with
+      | [], _ -> n
+      | _ :: a', [] -> go a' [] (n + 1)
+      | x :: a', y :: b' ->
+          let c = compare x y in
+          if c = 0 then go a' b' n
+          else if c < 0 then go a' b (n + 1)
+          else go a b' n
+    in
+    go a b 0
+  in
   List.iter
     (fun (cx, cy) ->
       List.iter
@@ -3342,9 +3485,6 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
             }
           in
           let own = Map_manifest.search_labels m ~tier:last box in
-          (* The same chunks as the map without points of interest. *)
-          if own <> Map_manifest.search_labels m3 ~tier:last box then
-            incr differ;
           let set_chunks =
             List.concat_map
               (fun j ->
@@ -3354,27 +3494,54 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
               sets
           in
           let base = m.tiers.(last).min_zoom -. 0.5 in
-          let cands, zooms = cands_of ~pass:0 own
-          and pcands, pzooms = cands_of ~pass:1 set_chunks in
+          let cands, zooms =
+            cands_of (fun c -> Map_manifest.class_pass m c = 0) own
+          and pcands, pzooms =
+            cands_of (fun c -> Map_manifest.class_pass m c = 1) set_chunks
+          in
+          (* The candidates of the second pass in the order of the chain: the points of
+             interest first. *)
+          let ord = Label_place.sorted pcands in
+          let seen_hn = ref false in
+          Array.iter
+            (fun i ->
+              if is_hn pcands.(i).cls then seen_hn := true
+              else if !seen_hn then incr order_bad)
+            ord;
           let alone = Label_place.chain ~base cands zooms in
           let c = Label_place.chain ~base cands zooms in
           let pc = Label_place.chain ~under:c ~base pcands pzooms in
+          (* After and before, with the same candidates: the points of interest of the
+             sets loaded (o, p) and the house numbers of their set (h) at any zoom. *)
+          let p, pz =
+            cands_of
+              (fun c -> Map_manifest.class_pass m c = 1 && not (is_hn c))
+              set_chunks
+          and h, hz =
+            cands_of is_hn (Map_manifest.search_labels m ~tier:hn_tier box)
+          in
+          let ca = Label_place.chain ~base cands zooms in
+          let pa =
+            Label_place.chain ~under:ca ~base (Array.append p h)
+              (Array.append pz hz)
+          in
+          let cb_cands = Array.append cands h in
+          let cb = Label_place.chain ~base cb_cands (Array.append zooms hz) in
+          let pb = Label_place.chain ~under:cb ~base p pz in
+          let pa_cands = Array.append p h in
           let top = Label_place.level ~base 19. in
+          let go ch k =
+            Option.get (Label_place.advance ch k ~continue:(fun () -> true))
+          in
+          let prev_before = ref (Hashtbl.create 1)
+          and prev_after = ref (Hashtbl.create 1) in
           for k = 0 to top do
             incr steps;
-            let p =
-              Option.get (Label_place.advance pc k ~continue:(fun () -> true))
-            in
-            let b =
-              Option.get (Label_place.advance c k ~continue:(fun () -> true))
-            in
+            let p2 = go pc k in
+            let b = go c k in
             first := !first + Array.length b;
-            pois := !pois + Array.length p;
-            if
-              b
-              <> Option.get
-                   (Label_place.advance alone k ~continue:(fun () -> true))
-            then incr differ;
+            pois := !pois + Array.length p2;
+            if b <> go alone k then incr differ;
             let boxes a =
               List.concat_map
                 (fun (q : Label_place.placed) -> q.boxes)
@@ -3383,21 +3550,138 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
             let overlap (a0, b0, a1, b1) (x0, y0, x1, y1) =
               a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1
             in
-            let bb = boxes b and pb = Array.of_list (boxes p) in
+            let bb = boxes b and pb' = Array.of_list (boxes p2) in
             Array.iteri
               (fun i x ->
                 if List.exists (overlap x) bb then incr overlaps;
-                for j = i + 1 to Array.length pb - 1 do
-                  if overlap x pb.(j) then incr overlaps
+                for j = i + 1 to Array.length pb' - 1 do
+                  if overlap x pb'.(j) then incr overlaps
                 done)
-              pb
+              pb';
+            (* No house number over a point of interest. *)
+            let hn_boxes, poi_boxes =
+              List.partition
+                (fun ((q : Label_place.placed), _) -> is_hn pcands.(q.cand).cls)
+                (List.concat_map
+                   (fun (q : Label_place.placed) ->
+                     List.map (fun bx -> (q, bx)) q.boxes)
+                   (Array.to_list p2))
+            in
+            List.iter
+              (fun (_, x) ->
+                if List.exists (fun (_, y) -> overlap x y) poi_boxes then
+                  incr hn_over_poi)
+              hn_boxes;
+            (* Before and after. *)
+            let fa = placed cands (go ca k)
+            and fb =
+              List.filter
+                (fun ((_, _, _, cls), _) -> not (is_hn cls))
+                (placed cb_cands (go cb k))
+            in
+            let hb = Array.length (go cb k) - List.length fb in
+            hn_before := !hn_before + hb;
+            let sa = placed pa_cands (go pa k) in
+            let poi_a =
+              List.filter (fun ((_, _, _, cls), _) -> not (is_hn cls)) sa
+            in
+            hn_after := !hn_after + (List.length sa - List.length poi_a);
+            let poi_b = placed p (go pb k) in
+            pois_before := !pois_before + List.length poi_b;
+            if fa <> fb then begin
+              incr first_differ;
+              least_differ :=
+                Float.min !least_differ (Label_place.step_zoom ~base k)
+            end;
+            first_lost := !first_lost + minus fb fa;
+            first_gained := !first_gained + minus fa fb;
+            let lost = minus poi_b poi_a in
+            if lost > 0 then begin
+              incr poi_steps_lost;
+              least_poi_lost :=
+                Float.min !least_poi_lost (Label_place.step_zoom ~base k)
+            end;
+            poi_lost := !poi_lost + lost;
+            poi_gained := !poi_gained + minus poi_a poi_b;
+            (* Each label or point of interest placed before and not after (not at that
+               place) is: displaced, after, by one placed that was not before (their
+               boxes meet, or, a label with a repeat distance, that one has its class and
+               text within it); or moved (a line label: placed after at another
+               place); or not kept (placed there at the step below before, not after:
+               the chain tries the labels kept from the step below first). *)
+            let ppu =
+              Mercator.pixels_per_unit ~zoom:(Label_place.step_zoom ~base k)
+            in
+            let with_boxes cs a =
+              List.map
+                (fun (q : Label_place.placed) -> (key cs q, cs.(q.cand), q))
+                (Array.to_list a)
+            in
+            let before_all =
+              with_boxes cb_cands (go cb k) @ with_boxes p (go pb k)
+            and after_all =
+              with_boxes cands (go ca k) @ with_boxes pa_cands (go pa k)
+            in
+            let tbl l =
+              let t = Hashtbl.create 64 in
+              List.iter (fun (q, _, _) -> Hashtbl.replace t q ()) l;
+              t
+            in
+            let tb = tbl before_all and ta = tbl after_all in
+            let ida = Hashtbl.create 64 in
+            List.iter (fun ((i, _), _, _) -> Hashtbl.replace ida i ()) after_all;
+            let fresh =
+              List.filter (fun (q, _, _) -> not (Hashtbl.mem tb q)) after_all
+            in
+            let fresh_boxes =
+              List.concat_map
+                (fun (_, _, (q : Label_place.placed)) -> q.boxes)
+                fresh
+            in
+            List.iter
+              (fun ( ((((_, _, _, cls) as i), _) as q),
+                     (c : Label_place.candidate),
+                     (pl : Label_place.placed) ) ->
+                if (not (is_hn cls)) && not (Hashtbl.mem ta q) then
+                  if
+                    List.exists
+                      (fun b -> List.exists (overlap b) fresh_boxes)
+                      pl.boxes
+                    || c.repeat > 0.
+                       && List.exists
+                            (fun ( _,
+                                   (c' : Label_place.candidate),
+                                   (pl' : Label_place.placed) ) ->
+                              c'.cls = c.cls && c'.text = c.text
+                              && Float.hypot (pl'.x -. pl.x) (pl'.y -. pl.y)
+                                 *. ppu
+                                 < c.repeat)
+                            fresh
+                  then incr displaced
+                  else if c.line && Hashtbl.mem ida i then incr moved
+                  else if
+                    Hashtbl.mem !prev_before q
+                    && not (Hashtbl.mem !prev_after q)
+                  then incr not_kept
+                  else begin
+                    incr unexplained;
+                    if !unexplained <= 5 then
+                      unexplained_cases :=
+                        Printf.sprintf "%S (class %d, %s) at zoom %g" c.text cls
+                          (if c.line then "line" else "point")
+                          (Label_place.step_zoom ~base k)
+                        :: !unexplained_cases
+                  end)
+              before_all;
+            prev_before := tb;
+            prev_after := ta
           done)
         [ 14.5; 15.5; 16.5; 17.; 18. ])
     centres;
   check
     (Printf.sprintf
-       "%s: labels placed exactly as without points of interest (%d views, %d \
-        steps: %d labels, %d points of interest placed)"
+       "%s: labels placed exactly as without the second chain (%d views, %d \
+        steps: %d labels, %d points of interest and house numbers placed)"
        name !views !steps !first !pois)
     (!differ = 0 && !pois > 0)
     (Printf.sprintf "%d steps differ" !differ);
@@ -3405,6 +3689,58 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
     (Printf.sprintf "%s: no point of interest over a label or another" name)
     (!overlaps = 0)
     (Printf.sprintf "%d overlaps" !overlaps);
+  check
+    (Printf.sprintf
+       "%s: in the second pass, every point of interest before every house \
+        number"
+       name)
+    (!order_bad = 0)
+    (Printf.sprintf "%d out of order" !order_bad);
+  check
+    (Printf.sprintf "%s: no house number over a point of interest" name)
+    (!hn_over_poi = 0)
+    (Printf.sprintf "%d overlaps" !hn_over_poi);
+  Printf.printf
+    "     house numbers below points of interest, before -> after (%d steps): \
+     first chain differs at %d steps (from zoom %g), %d labels lost, %d \
+     gained; points of interest %d -> %d placed, %d lost at %d steps (from \
+     zoom %g), %d gained; house numbers %d -> %d placed\n"
+    !steps !first_differ !least_differ !first_lost !first_gained !pois_before
+    (!pois_before - !poi_lost + !poi_gained)
+    !poi_lost !poi_steps_lost !least_poi_lost !poi_gained !hn_before !hn_after;
+  check
+    (Printf.sprintf
+       "%s: each label or point of interest placed before and not after \
+        displaced (%d), moved (%d) or not kept from the step below (%d)"
+       name !displaced !moved !not_kept)
+    (!unexplained = 0)
+    (Printf.sprintf "%d not: %s" !unexplained
+       (String.concat ", " (List.rev !unexplained_cases)));
+  (* What does not hold strictly: the placement is greedy with hysteresis. Before, a
+     house number placed at a step is tried first at the next one, before the labels of
+     higher priority not placed at the step below (a line label kept tries its old place
+     after it): from the step after zoom 17, labels of the first chain gain room and
+     move, and take the room of others. And a point of interest that gains room takes
+     that of one of lower priority, from zoom 17. Checked: the first chain as before at
+     every step up to zoom 17, every loss displaced by a gain (above), more points of
+     interest placed in all. *)
+  let hn_zoom = Label_style.classes.(housenumber_cls).min_zoom in
+  check
+    (Printf.sprintf
+       "%s: the first chain's labels as before but the house numbers at every \
+        step to zoom %g (above it %d of %d steps differ: %d lost, %d gained)"
+       name hn_zoom !first_differ !steps !first_lost !first_gained)
+    (!least_differ > hn_zoom)
+    (Printf.sprintf "a step of zoom %g differs" !least_differ);
+  check
+    (Printf.sprintf
+       "%s: more points of interest placed (%d -> %d: %d lost at %d steps from \
+        zoom %g, %d gained)"
+       name !pois_before
+       (!pois_before - !poi_lost + !poi_gained)
+       !poi_lost !poi_steps_lost !least_poi_lost !poi_gained)
+    (!least_poi_lost >= hn_zoom && !poi_gained > !poi_lost)
+    "";
   (m, file, read_file manifest)
 
 let test_db name db ~work =

@@ -91,6 +91,7 @@ val materialize : Db.t -> Build.tables -> Table.t * stats
 val build :
   ?path:string ->
   ?where:bool Engine.E.t ->
+  ?also:(Table.t * bool Engine.E.t) list ->
   Db.t ->
   Table.t ->
   index:int ->
@@ -99,7 +100,9 @@ val build :
 (** [render/labels<index>] (or [path]) from [render/labels] (or another table of
     {!Label}: [render/pois]), for a tier, the rows of [where] only, sorted by
     {!Tier.hilbert} (then type, id, piece): the label chunks are runs of it, cut
-    by size. *)
+    by size. [also]: tables of {!Label} whose rows (those of its filter) are
+    added (the house numbers of [render/labels] in a label set of [render/pois],
+    December 15, 2026); then the order is also by class. *)
 
 val is_poi : int -> bool
 (** A label class of a point of interest: [Label_style.count] and above

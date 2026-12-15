@@ -71,7 +71,9 @@ type options = {
           format v3 still drops the zero-area triangles. *)
   pois : bool;
       (** Points of interest ({!Pois}, {!Poi_style}; default [false]; format v3
-          only): two label sets of the last tier, a manifest of version 9. *)
+          only): two label sets of the last tier, a manifest of version 9. The
+          house numbers then go to the second set (placed after the points of
+          interest), out of the last tier's own label chunks. *)
   poi_label_bytes : int;
       (** Their label chunk size to aim for (default 8 kB, in format 1's bytes
           as [label_bytes]: about 2 kB stored; smaller than the labels', so that

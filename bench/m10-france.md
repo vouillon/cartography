@@ -8023,3 +8023,205 @@ column sums `labelCpuMs`, every label update and draw over the walk.
 
 Not verified: no phone (the phone was not connected); the phone viewport was emulated in
 desktop Chrome. The load on the machine was not controlled.
+
+## House numbers below points of interest
+
+December 15, 2026. HEAD a2beee8 plus this patch.
+
+**The change.** In a map with points of interest (format 3, without `--no-pois`), the
+house numbers (class `housenumber`, from zoom 17, priority 100,000) leave the last
+tier's own label chunks. They go into the label set loaded from zoom 16.5, the set of
+group 3. Their class is in the second pass, without an icon (`label_icons`: pass 1,
+icon −1). Their priority is unchanged: 100,000 is already below every point of
+interest, whose least priority is about 582,000. In the second chain they come after
+every point of interest; among themselves the order is as before. The first chain no
+longer holds them. Maps without points of interest (format 2, `--no-pois`) are unchanged.
+
+- Build (`osm/render/chunk_build.ml`, `osm/render/labels.ml`): the last tier's table is
+  built from `render/labels` without the house numbers. `Labels.build` takes
+  `?also`, extra tables with their own filter, here the house numbers of
+  `render/labels` for the set of zoom 16.5. With `also`, the rows are also ordered by
+  class, so a point of interest and a house number of the same object have a fixed
+  order. The labels' rule for house numbers (`has_hn && not has_name`) is unchanged.
+- Manifest (`osm/render/format/map_manifest.ml`): the reader no longer refuses a class
+  of the second pass without an icon. The version stays 9. Maps built before load in
+  the new client with the same labels drawn (Luxembourg-Ville at zoom 16 and 18: the
+  same texts, classes and positions, and the same counts). The HEAD client refuses a map
+  built after: "invalid pack: label class 18: second pass without an icon", not the
+  message of an unknown manifest version.
+- Client (`web/label_layer.ml`): placement needed no change; a candidate without an icon
+  is placed by its text box in either pass. Only the counts changed: `candidates` and
+  `poiCandidates` (`labelStats`, the HUD, the benchmark) are now split by icon, not by
+  pass, so the house numbers of the second pass count as labels, as `placed` and `pois`
+  already did.
+
+**Sizes.** Rows of the last tier (tier 3). "Own" is the tier's own label chunks; "set
+16.5" is the label set loaded from zoom 16.5. The set of zoom 0 (groups 1 and 2), the
+geometry chunks and the label chunks of tiers 0 to 2 are byte for byte the same.
+
+| map | | own label chunks | set 16.5 | label chunks in all | `.chunks` | `.map` |
+| :-- | :-- | :-- | :-- | --: | --: | --: |
+| Luxembourg | before | 407 chunks, 2,539,412 B, 194,013 rows (165,480 house numbers) | 80 chunks, 172,976 B, 8,043 rows | 3,003,765 B | 30,661,120 B | 94,408 B |
+| | after | 113 chunks, 1,147,291 B, 28,533 rows | 1,276 chunks, 1,586,585 B, 173,523 rows | 3,025,253 B | 30,711,934 B | 98,184 B |
+| Île-de-France | before | 2,695 chunks, 16,656,760 B, 1,334,396 rows (1,107,108 house numbers) | 802 chunks, 1,791,034 B, 89,282 rows | 20,191,608 B | 142,049,258 B | 69,896 B |
+| | after | 737 chunks, 7,330,468 B, 227,288 rows | 8,719 chunks, 11,153,033 B, 1,196,390 rows | 20,227,315 B | 142,273,887 B | 71,752 B |
+
+- Moved: 165,480 rows on Luxembourg, 1.39 MB of own label chunks becoming 1.41 MB in
+  the set; 1,107,108 rows on Île-de-France, 9.33 MB becoming 9.36 MB. Label chunks in
+  all grow by 0.7% and 0.2%.
+- The set's chunks aim at 8 kB before compression (`--poi-label-kb`, default 8): 1,243
+  bytes stored on average on Luxembourg, 1,279 on Île-de-France (2,162 and 2,233 before,
+  with points of interest only). The own chunks keep the labels' 32 kB target and hold
+  fewer rows: 10,153 and 9,946 bytes on average (6,239 and 6,181 before).
+- The chunk index (`.mapidx`) grows with the chunk count: 98,880 → 192,128 bytes on
+  Luxembourg, 829,664 → 1,470,176 on Île-de-France.
+- Build: Luxembourg 7.3 → 8.0 s wall; Île-de-France 33.2 → 32.4 s wall, peak RSS 2.05
+  and 2.03 GB.
+
+**Per view.** Label bytes fetched for a view: the own label chunks and the label sets
+meeting the view, at the view's zoom (the set of zoom 16.5 from 16.5). Luxembourg-Ville
+(6.130 E, 49.611 N) and Châtelet (2.347 E, 48.859 N), at 1280×800 and 411×788 (CSS
+pixels).
+
+| view | zoom | 1280×800 before | after | 411×788 before | after |
+| :-- | --: | --: | --: | --: | --: |
+| Luxembourg-Ville | 14.5 | 320,789 | 157,944 (−51%) | 199,195 | 110,081 (−45%) |
+| | 15.5 | 197,890 | 128,773 (−35%) | 118,405 | 76,142 (−36%) |
+| | 17 | 99,725 | 95,746 (−4%) | 77,990 | 88,513 (+13%) |
+| | 18 | 72,353 | 77,854 (+8%) | 62,941 | 70,620 (+12%) |
+| Châtelet | 14.5 | 955,651 | 490,044 (−49%) | 490,090 | 286,406 (−42%) |
+| | 15.5 | 405,111 | 227,748 (−44%) | 236,964 | 151,840 (−36%) |
+| | 17 | 147,053 | 137,574 (−6%) | 106,486 | 92,937 (−13%) |
+| | 18 | 101,619 | 86,223 (−15%) | 88,458 | 75,504 (−15%) |
+
+Below 16.5 the house numbers are no longer fetched. From 16.5 the view fetches the set
+of zoom 16.5 with its house numbers, in more and smaller chunks. At Luxembourg-Ville the
+own chunks of the phone view at zoom 17 and 18 shrink less than the set grows, as the
+remaining own chunks cover more ground.
+
+**Candidates of the second pass.** Decoded from the chunks fetched by the 1280×800 view
+(so including labels outside it), eligible at the view's step:
+
+| view | zoom | before: first pass (house numbers) | second pass | after: first pass | second pass (points of interest + house numbers) |
+| :-- | --: | --: | --: | --: | --: |
+| Châtelet | 17 | 6,130 (5,576) | 3,634 | 1,024 | 6,299 (2,951 + 3,348) |
+| | 18 | 4,642 (4,112) | 2,245 | 922 | 3,296 (1,887 + 1,409) |
+| | 19 | 4,196 (3,680) | 1,346 | 1,061 | 1,951 (1,119 + 832) |
+| Luxembourg-Ville | 17 | 4,694 (4,169) | 1,570 | 1,068 | 2,614 (1,332 + 1,282) |
+| | 18 | 2,719 (2,253) | 1,346 | 999 | 2,093 (1,176 + 917) |
+| | 19 | 2,374 (1,859) | 1,232 | 1,239 | 1,441 (935 + 506) |
+
+The second pass has 1.2 to 1.8 times the candidates it had; the two passes together
+have fewer (the house numbers come from smaller chunks).
+
+**Client cost.** Headless Chrome on the laptop (GPU, release builds, no
+instrumentation), the Île-de-France maps above, benchmark mode warm, `store=0`, 480
+frames: `pan17` (2.335 → 2.365 E at zoom 17) and `pan19` (2.342 → 2.352 E at zoom 19),
+at 1280×800 and 411×788 ×2.625. Two rounds, before and after interleaved, load average
+about 1. Each cell is the range over the rounds. "Label CPU" is `labelCpuMs` (every
+label update and draw); "label ms in all" is its sum over the walk. Counts are those of
+the last step (`placed` counts the instances placed, `eligible` the candidates, so a
+line label repeated along its way counts once as eligible and several times as placed.
+On the before page `candidates` counts the first pass and `poiCandidates` the second,
+which on a map built before is the same split as by icon).
+
+| pan | viewport | build | frame CPU p95 / max, ms | label CPU per frame p95 / max, ms | label ms in all | dropped | labels placed / eligible | points of interest placed / eligible |
+| :-- | :-- | :-- | :-- | :-- | --: | --: | :-- | :-- |
+| pan17 | 1280×800 | before | 5.1 / 7.6–8.0 | 4.5–4.7 / 7.3–7.4 | 821–825 | 0 | 2,373 / 9,818 | 638 / 4,004 |
+| | | after | 5.2–5.5 / 8.1–10.2 | 4.8–5.1 / 7.6–9.6 | 966–972 | 0 | 1,180 / 5,431 | 742 / 3,452 |
+| pan17 | 411×788 | before | 4.8–5.2 / 10.3–12.0 | 4.3–4.8 / 10.0–11.8 | 678–690 | 0 | 1,605 / 6,137 | 658 / 2,730 |
+| | | after | 5.2–5.6 / 12.8–13.8 | 4.8–5.1 / 12.4–13.3 | 801–837 | 0 | 817 / 3,424 | 763 / 2,610 |
+| pan19 | 1280×800 | before | 4.4–4.7 / 7.5–23.1 | 4.1–4.2 / 7.1–22.6 | 327–448 | 0 | 4,244 / 4,738 | 760 / 1,570 |
+| | | after | 5.0 / 21.8–22.4 | 4.4–4.5 / 21.3–21.8 | 433–444 | 0 | 2,376 / 2,139 | 760 / 1,373 |
+| pan19 | 411×788 | before | 4.3 / 7.2–7.8 | 4.0 / 6.7–7.4 | 321–326 | 0 | 3,875 / 4,213 | 705 / 1,334 |
+| | | after | 4.9 / 18.4–23.6 | 4.4 / 18.1–23.2 | 480–484 | 0 | 2,135 / 1,787 | 729 / 1,196 |
+
+- Frame CPU p95 grows by 0.1 to 0.6 ms; no frame was dropped.
+- The labels' time over the walk grows by 15 to 25% at zoom 17 and by up to 50% on
+  the phone at zoom 19. Fewer labels are placed overall, but more points of interest
+  and more house numbers are measured and tried in the second chain.
+- At zoom 19 every after run has one frame of 18 to 24 ms, against 7 to 8 ms in three
+  of four before runs (23 ms in the fourth). The longest placement step (`placeMs` max)
+  is 15 to 17 ms in all four after runs, against 5 to 6 ms in three before runs. That
+  step was not traced; the earlier measurements of this file put such frames in the
+  first frames of the walk, where a 12 ms budget applies.
+
+**Screenshots** (1280×800, release builds, `store=0`): Châtelet at zoom 17.5 and 18.5,
+rue de la Roquette (2.379 E, 48.856 N) at 18.5, Luxembourg-Ville at 18. In
+`/home/jerome/tmp/osm-ng-scratch/v3/hn/logs/shots/`.
+
+| view | points of interest drawn | house numbers drawn | other labels: in both, before only, after only |
+| :-- | :-- | :-- | :-- |
+| Châtelet 17.5 | 52 → 127 (38 in both) | 530 → 304 | 68, 5, 32 |
+| Châtelet 18.5 | 53 → 80 (43 in both) | 441 → 313 | 43, 2, 31 |
+| rue de la Roquette 18.5 | 46 → 76 (40 in both) | 295 → 188 | 18, 0, 22 |
+| Luxembourg-Ville 18 | 67 → 96 (56 in both) | 272 → 212 | 60, 8, 17 |
+
+- At Châtelet 17.5 the house numbers filled the blocks; after, restaurants, cafés,
+  shops and hotels are drawn between them, and more street names (rue des Déchargeurs,
+  rue Saint-Germain l'Auxerrois, boulevard de Sébastopol twice).
+- At Châtelet 18.5 and rue de la Roquette, house numbers remain along every street;
+  points of interest are added in the blocks (Grill Burger, Café Oz, Yuna, Pharmacie
+  164, École élémentaire Godefroy Cavaignac), and rue de la Roquette and passage Basfroi
+  get their names.
+- Some points of interest drawn before are not drawn after: 14 at Châtelet 17.5, 10 at
+  18.5, 6 at rue de la Roquette, 11 at Luxembourg-Ville (for example Édicule Guimard,
+  Nicolas, Knuedler). Their room is taken by a point of interest of higher priority or by
+  a street name that now fits, as the native test below finds.
+
+**Correctness.**
+- `dune test --force`: passed (exit 0), with this patch on a2beee8 and again on
+  4e65f82 (later commits on terrain, none on labels). Its `test_chunks` builds Monaco and
+  Liechtenstein with and without points of interest and checks:
+  - the prefix of the data file up to the last tier's label chunks, the chunk records
+    and the label tiers before the last are the same;
+  - the last tier's own rows plus the house numbers of the sets are exactly the rows of
+    the map without points of interest, and house numbers are only in the set of zoom
+    16.5;
+  - the house numbers' priority is below every point of interest's;
+  - at every view and step, the first chain is placed as alone, no point of interest
+    comes after a house number in the second chain, and no house number placed overlaps
+    a point of interest placed;
+  - against a "before" placement built from the same candidates (house numbers in the
+    first chain), every label or point of interest placed before and not after is
+    displaced (its box meets a label placed only after, or a label of its class and
+    text placed only after is within its repeat distance), moved (a line label placed
+    elsewhere), or not kept from the step below;
+  - the first chain is as before but the house numbers at every step up to zoom 17;
+  - more points of interest are placed.
+- `test_chunks` on Luxembourg: under `capped 3G` alone it is killed for memory (rc
+  137, the kernel's OOM killer) after the format v3 label chunk checks, about 10
+  minutes in, before any check of this change; so is HEAD a2beee8's `test_chunks` on the
+  same database, at the same point. It completes with `OCAMLRUNPARAM=o=40,M=60
+  OSM_NG_TEST_DB=…/luxembourg.db capped 3G test_chunks.exe` (23 minutes, 2.94 GB peak;
+  the before/after comparison of this change takes it from about 2.3 to 2.9 GB). Every
+  check above passes at 690 steps of 30 views. Before → after: the first chain differs
+  at 213 steps from zoom 17.25 (3,217 labels lost, 5,764 gained); points of interest
+  placed 123,685 → 127,276 (577 lost at 81 steps from zoom 17, 4,168 gained); house
+  numbers placed 404,689 → 393,764. The losses: 3,707 displaced, 87 moved. One check
+  fails, as on HEAD a2beee8 with the same database (run up to that check): "luxembourg
+  (format v3): tier 1: 48 fill rows not covered exactly of 26486 (at most 40)", a
+  geometry check that this change does not touch.
+- `web/test/chunks.sh`, `web/test/smoke.sh` and `web/test/offline.sh` (`REGIONS=luxembourg`,
+  the offline data of the label budget work) pass. Their maps were built before this
+  change, so they check the new client on such maps; the after maps were checked in the
+  browser by the screenshots and pans above.
+- Byte identity with HEAD, by `cmp`: format 2 Monaco, Liechtenstein and Luxembourg
+  (`.map`, `.chunks`, `.mapidx`), and format 3 `--no-pois` of the same three, identical.
+  Format 3 with points of interest: the geometry chunks and the label chunks of tiers 0
+  to 2 identical on all four maps.
+- Rebuilding with points of interest is byte-identical (2 domains, 16 MB budget).
+
+**What does not hold strictly.** The first chain is not placed exactly as before minus
+the house numbers above zoom 17, and the points of interest placed at a step are not a
+superset of those placed before. Placement is greedy with hysteresis: a label placed at
+a step is tried first at the next. Without the house numbers, labels of the first chain
+fit at steps where they did not, and keep that room at the next steps; a higher-priority
+point of interest that now fits takes the room of another. On Monaco the first chain
+differs at 196 of 575 steps from zoom 17.25 (910 labels lost, 2,021 gained), and 791
+points of interest are lost at 220 steps from zoom 17 for 1,442 gained; on
+Liechtenstein 1,555 lost for 2,169 gained, and 73 points of interest lost for 1,071
+gained. Every loss is explained as above.
+
+**Not verified.** No phone (it was not connected); the phone viewport was emulated in
+desktop Chrome. The load on the machine was not controlled. France was not rebuilt.

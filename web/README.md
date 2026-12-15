@@ -1339,10 +1339,23 @@ before unnamed, then the area's size; then the OSM id. One label class per categ
 sets** of the last tier, label chunks of their own after the tiers' label chunks: groups
 1 and 2 (loaded with the tier, as its labels) and group 3 (loaded from zoom 16.5, kept
 down to 16.2). A label set is a label tier with a tier and a least zoom (`label_sets`);
-the tier's own label chunks are byte for byte those of the map without points of
-interest. Each label class has an icon or none and a pass (`label_icons`: the points of
-interest are the second pass, only in label sets); a label of a class with an icon may
-have an empty text (`Map_labels.check`).
+the tiers' own label chunks are byte for byte those of the map without points of
+interest, but the last tier's, which lack the house numbers (below). Each label class has
+an icon or none and a pass (`label_icons`: the points of interest and the house numbers
+are the second pass, only in label sets); a label of a class with an icon may have an
+empty text (`Map_labels.check`).
+
+**House numbers** (December 15, 2026): with points of interest, the house numbers (class
+`housenumber`, from zoom 17, priority 100,000, below every point of interest's) are in
+the label set of zoom 16.5 with group 3, out of the last tier's own label chunks, and are
+placed in the second pass, after every point of interest: a house number never takes the
+room of a point of interest. Their class is the one class of the second pass without an
+icon (manifest version 9 unchanged; a client from before this date refuses such a map:
+"label class 18: second pass without an icon"). Without points of interest (format 2,
+`--no-pois`) they stay in the tier's own label chunks, in the first pass, byte for byte as
+before. Luxembourg: the last tier's own label chunks 2.54 → 1.15 MB, and the set of zoom 16.5
+grows from 80 to 1,276 chunks; a view at zoom 14.5 or 15.5 fetches 35 to 51% fewer label
+bytes (Luxembourg-Ville and Châtelet, 1280×800 and 411×788).
 
 **Icons**: SVG path data in the manifest (`icon_names`, `icon_paths`, `icon_boxes`: the
 view box, the side on the map, 15 CSS pixels, and a halo of 1.5), 48 icons, 21 kB: no
@@ -1365,11 +1378,14 @@ when a label takes its room. Texts are measured when the chain first tries them 
 the candidates eligible up to the step placed), the same placement as measuring first.
 The chain of the labels is kept when only the label sets change (group 3 arriving at
 16.5). A point of interest whose icon alone does not fit is not measured (its box holds
-the icon's).
+the icon's). The house numbers of the second chain come after the points of interest
+(lower priority), but with the chain's hysteresis: one placed at a step is tried first at
+the next, before the points of interest not placed at the step below.
 
 **Tests and benchmarks**: `__map.labelStats()` and the benchmark's results add
-`poiCandidates` and `pois` (points of interest eligible and placed; `placed` and
-`candidates` count the labels only); the benchmark adds `textsMeasureMs`. `offline.sh`
+`poiCandidates` and `pois` (points of interest eligible and placed, those with an icon;
+`placed` and `candidates` count the labels only, the house numbers of the second pass
+included); the benchmark adds `textsMeasureMs`. `offline.sh`
 takes `OFFLINE_POIS=Z` (check f: after the region download nothing of the region is left
 to store, and every offline view at zoom Z or more places points of interest, with as
 many eligible as online, so their label chunks, the set of zoom 16.5 included, came from
