@@ -156,3 +156,16 @@
  (name bench_hash)
  (modules bench_hash)
  (libraries map_format osm_render engine_kernels unix))
+
+; The order of the client's label candidates kept from one set of label chunks to the
+; next (Label_place.rank): random chunks, and the label chunks of the maps of web/data
+; present (missing: SKIP) along a scripted zoom and pans.
+
+(test
+ (name test_label_order)
+ (modules test_label_order)
+ (libraries osm_render map_format)
+ (deps
+  (glob_files %{project_root}/web/data/luxembourg.*))
+ (action
+  (run %{test} %{project_root}/web/data/luxembourg.map)))

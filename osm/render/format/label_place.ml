@@ -982,6 +982,186 @@ let place ~ppu cands =
   ignore (resume r ~continue:(fun () -> true) : bool);
   finish_run r
 
+(* ---- The order of the candidates of a list of chunks ---- *)
+
+(* [sorted] of a concatenation of chunks is the concatenation's indices by
+   [compare_candidates], then by index: by chunk (its position in the list), then by row.
+   It is kept from one list to the next: the previous order, restricted to the chunks
+   kept (in the same relative order, their candidates shifted by their new offsets), is
+   still in that order; the chunks arriving, each in its own order ([sorted] of its
+   candidates, computed once), are merged into it. A merge is a step: two runs, the two
+   shortest. *)
+
+type ranked_chunk = { chunk : int; cands : candidate array; order : int array }
+
+type ranking = {
+  rk_chunks : ranked_chunk array;
+  rk_offsets : int array;  (** Of each chunk in [rk_all]; and the total. *)
+  rk_all : candidate array;
+  rk_order : int array;
+  rk_slot : int array;  (** Of each candidate: its chunk's position. *)
+}
+
+type ranking_work = {
+  w_chunks : ranked_chunk array;
+  w_offsets : int array;
+  w_all : candidate array;
+  w_kept : int;  (** Candidates of the chunks kept from the previous list. *)
+  mutable w_runs : int array list;  (** By increasing length. *)
+}
+
+(* [a] and [b] (disjoint, each in order) merged: each element of the shorter found in the
+   longer by an exponential then binary search from where the previous one went, the
+   elements between copied by blocks. *)
+let merge_runs all a b =
+  let cmp g h =
+    let c = compare_candidates all.(g) all.(h) in
+    if c <> 0 then c else Int.compare g h
+  in
+  let a, b = if Array.length a >= Array.length b then (a, b) else (b, a) in
+  let la = Array.length a and lb = Array.length b in
+  let out = Array.make (la + lb) 0 in
+  let i = ref 0 and o = ref 0 in
+  for j = 0 to lb - 1 do
+    let x = b.(j) in
+    (* The first [p >= !i] with [a.(p)] after [x] (or [la]). *)
+    let p =
+      if !i >= la || cmp a.(!i) x > 0 then !i
+      else begin
+        (* [a.(lo)] before [x], [a.(hi)] after it (or [hi = la]). *)
+        let lo = ref !i and step = ref 1 in
+        let hi = ref (!i + 1) in
+        while !hi < la && cmp a.(!hi) x < 0 do
+          lo := !hi;
+          step := 2 * !step;
+          hi := !lo + !step
+        done;
+        let hi = ref (min !hi la) in
+        while !hi - !lo > 1 do
+          let mid = (!lo + !hi) / 2 in
+          if cmp a.(mid) x < 0 then lo := mid else hi := mid
+        done;
+        !hi
+      end
+    in
+    Array.blit a !i out !o (p - !i);
+    o := !o + (p - !i);
+    i := p;
+    out.(!o) <- x;
+    incr o
+  done;
+  Array.blit a !i out !o (la - !i);
+  out
+
+let insert_run r runs =
+  let rec go = function
+    | [] -> [ r ]
+    | x :: rest as l ->
+        if Array.length r <= Array.length x then r :: l else x :: go rest
+  in
+  go runs
+
+let rank ?prev chunks =
+  let chunks = Array.of_list chunks in
+  let k = Array.length chunks in
+  let offsets = Array.make (k + 1) 0 in
+  Array.iteri
+    (fun s c ->
+      if Array.length c.order <> Array.length c.cands then
+        invalid_arg "Label_place.rank: order";
+      offsets.(s + 1) <- offsets.(s) + Array.length c.cands)
+    chunks;
+  let all =
+    Array.concat (Array.to_list (Array.map (fun c -> c.cands) chunks))
+  in
+  (* The chunks kept: the same chunk with the same candidates (physically), in the same
+     relative order as in [prev] (else none is). *)
+  let kept = Array.make k false in
+  let kept_run =
+    match prev with
+    | None -> [||]
+    | Some p ->
+        let pk = Array.length p.rk_chunks in
+        let where = Int_tbl.create (2 * pk) in
+        Array.iteri (fun ps c -> Int_tbl.replace where c.chunk ps) p.rk_chunks;
+        let shift = Array.make pk min_int in
+        let last = ref (-1) and ordered = ref true and n = ref 0 in
+        Array.iteri
+          (fun s c ->
+            match Int_tbl.find_opt where c.chunk with
+            | Some ps when p.rk_chunks.(ps).cands == c.cands ->
+                if ps <= !last then ordered := false;
+                last := ps;
+                kept.(s) <- true;
+                n := !n + Array.length c.cands;
+                shift.(ps) <- offsets.(s) - p.rk_offsets.(ps)
+            | _ -> ())
+          chunks;
+        if not !ordered then begin
+          Array.fill kept 0 k false;
+          [||]
+        end
+        else begin
+          let r = Array.make !n 0 and o = ref 0 in
+          Array.iter
+            (fun g ->
+              let d = shift.(p.rk_slot.(g)) in
+              if d <> min_int then begin
+                r.(!o) <- g + d;
+                incr o
+              end)
+            p.rk_order;
+          r
+        end
+  in
+  let runs = ref [] in
+  Array.iteri
+    (fun s c ->
+      if (not kept.(s)) && Array.length c.order > 0 then
+        let off = offsets.(s) in
+        runs := Array.map (fun row -> off + row) c.order :: !runs)
+    chunks;
+  if Array.length kept_run > 0 then runs := kept_run :: !runs;
+  {
+    w_chunks = chunks;
+    w_offsets = offsets;
+    w_all = all;
+    w_kept = Array.length kept_run;
+    w_runs =
+      List.stable_sort
+        (fun a b -> Int.compare (Array.length a) (Array.length b))
+        (List.rev !runs);
+  }
+
+let rank_step w =
+  match w.w_runs with
+  | a :: b :: rest ->
+      w.w_runs <- insert_run (merge_runs w.w_all a b) rest;
+      List.length w.w_runs <= 1
+  | _ -> true
+
+let rank_done w = List.length w.w_runs <= 1
+let rank_kept w = w.w_kept
+
+let ranked w =
+  while not (rank_step w) do () done;
+  let n = Array.length w.w_all in
+  let slot = Array.make n 0 in
+  Array.iteri
+    (fun s c -> Array.fill slot w.w_offsets.(s) (Array.length c.cands) s)
+    w.w_chunks;
+  {
+    rk_chunks = w.w_chunks;
+    rk_offsets = w.w_offsets;
+    rk_all = w.w_all;
+    rk_order = (match w.w_runs with [ r ] -> r | _ -> [||]);
+    rk_slot = slot;
+  }
+
+let rank_all ?prev chunks = ranked (rank ?prev chunks)
+let ranking_cands r = r.rk_all
+let ranking_order r = r.rk_order
+
 (* ---- The chain ---- *)
 
 let step = 0.25
@@ -1031,9 +1211,13 @@ let compute_min_step ~base zooms =
   done;
   !best
 
-let chain ?under ?measure ?min_size ~base cands zooms =
+let chain ?under ?measure ?min_size ?order ~base cands zooms =
   if Array.length zooms <> Array.length cands then
     invalid_arg "Label_place.chain";
+  (match order with
+  | Some o when Array.length o <> Array.length cands ->
+      invalid_arg "Label_place.chain: order"
+  | _ -> ());
   (match under with
   | Some u when u.base <>. base ->
       invalid_arg "Label_place.chain: under a chain of another base"
@@ -1047,7 +1231,7 @@ let chain ?under ?measure ?min_size ~base cands zooms =
     base;
     all = cands;
     zooms;
-    by_rank = sorted cands;
+    by_rank = (match order with Some o -> o | None -> sorted cands);
     shared = (if has_lines then Array.make n None else [||]);
     steps = Int_tbl.create 16;
     current = None;

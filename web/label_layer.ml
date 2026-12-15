@@ -72,11 +72,28 @@ void main() {
 }
 |}
 
+module Int_tbl = Hashtbl.Make (Int)
+
 type cand = {
-  mutable c : P.candidate;  (** Its size measured by the job. *)
+  c : P.candidate;  (** Its size measured by the job. *)
   total_m : float;  (** Path length. *)
-  min_zoom : float;
-  max_zoom : float;
+}
+
+(* The candidates of a label chunk (those of its pass), decoded once and kept while the
+   chunk is in the set (or in the set being prepared); never measured (a chain measures
+   copies). *)
+type chunk = {
+  labels : Map_labels.t;  (** The chunk decoded from (physically). *)
+  ranked : P.ranked_chunk;  (** Its candidates and their order. *)
+  chunk_zooms : (float * float) array;
+  chunk_total : float array;  (** Path lengths. *)
+}
+
+(* The candidates of one pass of a set, its chunks' in the set's order. *)
+type pass = {
+  ranking : P.ranking;
+  zooms : (float * float) array;
+  total : float array;
 }
 
 (* The candidates of one set of label chunks, placed by the chain of steps
@@ -86,16 +103,34 @@ type cand = {
 type job = {
   key : int list;  (** The set's label chunks. *)
   base_key : int list;  (** Those of the tier's own label chunks. *)
-  cands : cand array;  (** Of the tier's own label chunks. *)
-  pois : cand array;  (** Of the label sets' chunks (the second pass). *)
+  own : pass;  (** Of the tier's own label chunks. *)
+  pois : pass;  (** Of the label sets' chunks (the second pass). *)
   base : float;  (** The least zoom of the set's tier, less 0.5. *)
   chain : P.chain;
   poi_chain : P.chain option;
       (** Under [chain]; none without points of interest. *)
-  created : float;  (** [now ()] at its creation. *)
+  created : float;  (** [now ()] when its set was taken. *)
   mutable frames : int;  (** Frames that worked on it. *)
   mutable work_ms : float;
   mutable applied : bool;  (** One of its steps was shown. *)
+}
+
+(* A new set being prepared, within the frame budget: its chunks not decoded yet
+   decoded, one at a time, then the orders of its two passes merged, a merge at a time,
+   then its job made. *)
+type prep = {
+  set_key : int list;
+  own_chunks : (int * Map_labels.t) list;
+  set_chunks : (int * Map_labels.t) list;
+  prep_base : float;
+  kept : (pass * P.chain) option;
+      (** The current job's labels and chain, kept (the same own chunks). *)
+  mutable todo : (int * int * Map_labels.t) list;  (** Pass, chunk, labels. *)
+  mutable own_work : P.ranking_work option;
+  mutable poi_work : P.ranking_work option;
+  taken : float;  (** [now ()] when the set was taken. *)
+  mutable prep_ms : float;
+  mutable prep_frames : int;
 }
 
 type item = {
@@ -129,6 +164,14 @@ type stats = {
   job_frames : int;
   job_work_ms : float;
   job_max_work_ms : float;
+  new_jobs : int;
+  new_job_ms : float;
+  new_job_max_ms : float;
+  new_job_total_ms : float;
+  chains : int;
+  candidates_ms : float;
+  order_ms : float;
+  chain_ms : float;
 }
 
 type t = {
@@ -147,6 +190,10 @@ type t = {
   mutable base : float;
   mutable enabled : bool;
   mutable job : job option;
+  mutable prep : prep option;
+  chunks : chunk Int_tbl.t;  (** Decoded, by number. *)
+  mutable last_own : P.ranking option;  (** Of the last job made. *)
+  mutable last_pois : P.ranking option;
   mutable shown : (int list * int) option;  (** The job and step of [items]. *)
   mutable items : item list;
   mutable previous_contours : Relief.contour list;
@@ -183,6 +230,14 @@ type t = {
   mutable job_frames : int;
   mutable job_work_ms : float;
   mutable job_max_work_ms : float;
+  mutable new_jobs : int;
+  mutable new_job_ms : float;
+  mutable new_job_max_ms : float;
+  mutable new_job_total_ms : float;
+  mutable chains : int;
+  mutable candidates_ms : float;
+  mutable order_ms : float;
+  mutable chain_ms : float;
   mutable verts :
     (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t;
   mutable idx : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t;
@@ -279,6 +334,10 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     base = now ();
     enabled = true;
     job = None;
+    prep = None;
+    chunks = Int_tbl.create 512;
+    last_own = None;
+    last_pois = None;
     shown = None;
     items = [];
     drawn = [];
@@ -312,6 +371,14 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     job_frames = 0;
     job_work_ms = 0.;
     job_max_work_ms = 0.;
+    new_jobs = 0;
+    new_job_ms = 0.;
+    new_job_max_ms = 0.;
+    new_job_total_ms = 0.;
+    chains = 0;
+    candidates_ms = 0.;
+    order_ms = 0.;
+    chain_ms = 0.;
     verts =
       Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (floats * 4096);
     idx = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 8192;
@@ -331,65 +398,71 @@ let path_length xs ys =
   done;
   !l
 
-(* The candidates of the classes of a pass (the second: points of interest), each with
-   its icon's size if it has one. *)
-let candidates t ~pass (set : (int * Map_labels.t) list) =
+(* The candidates of a chunk of the classes of a pass (the second: points of interest),
+   each with its icon's size if it has one, in the chunk's order; then their order
+   ({!Label_place.sorted}). Kept while the chunk is in the set: a set taken decodes only
+   the chunks that arrived. The candidates of a set are its chunks', in the set's
+   order. *)
+let decode t ~pass i (ch : Map_labels.t) =
   let m = t.manifest in
   let out = ref [] in
-  List.iter
-    (fun (_, (ch : Map_labels.t)) ->
-      Array.iter
-        (fun (l : Map_labels.label) ->
-          if
-            l.cls >= 0
-            && l.cls < Array.length t.styles
-            && Map_manifest.class_pass m l.cls = pass
-          then begin
-            let s = t.styles.(l.cls) in
-            let line = s.placement == Line && l.point_count >= 2 in
-            let n = if line then l.point_count else 1 in
-            let xs =
-              Array.init n (fun k ->
-                  ch.origin_x +. ch.points.{2 * (l.point_first + k)})
-            in
-            let ys =
-              Array.init n (fun k ->
-                  ch.origin_y +. ch.points.{(2 * (l.point_first + k)) + 1})
-            in
-            let c =
-              {
-                P.priority = l.priority;
-                osm_type = l.osm_type;
-                id = l.id;
-                piece = l.piece;
-                cls = l.cls;
-                text = l.text;
-                line;
-                width = 0.;
-                height = 0.;
-                padding = s.padding_px;
-                repeat = s.repeat_px;
-                max_angle = s.max_angle;
-                icon =
-                  (match Map_manifest.class_icon m l.cls with
-                  | -1 -> 0.
-                  | i -> m.extras.icons.(i).icon_px);
-                xs;
-                ys;
-              }
-            in
-            out :=
-              {
-                c;
-                total_m = (if line then path_length xs ys else 0.);
-                min_zoom = l.min_zoom;
-                max_zoom = l.max_zoom;
-              }
-              :: !out
-          end)
-        ch.labels)
-    set;
-  Array.of_list (List.rev !out)
+  Array.iter
+    (fun (l : Map_labels.label) ->
+      if
+        l.cls >= 0
+        && l.cls < Array.length t.styles
+        && Map_manifest.class_pass m l.cls = pass
+      then begin
+        let s = t.styles.(l.cls) in
+        let line = s.placement == Line && l.point_count >= 2 in
+        let n = if line then l.point_count else 1 in
+        let xs =
+          Array.init n (fun k ->
+              ch.origin_x +. ch.points.{2 * (l.point_first + k)})
+        in
+        let ys =
+          Array.init n (fun k ->
+              ch.origin_y +. ch.points.{(2 * (l.point_first + k)) + 1})
+        in
+        let c =
+          {
+            P.priority = l.priority;
+            osm_type = l.osm_type;
+            id = l.id;
+            piece = l.piece;
+            cls = l.cls;
+            text = l.text;
+            line;
+            width = 0.;
+            height = 0.;
+            padding = s.padding_px;
+            repeat = s.repeat_px;
+            max_angle = s.max_angle;
+            icon =
+              (match Map_manifest.class_icon m l.cls with
+              | -1 -> 0.
+              | i -> m.extras.icons.(i).icon_px);
+            xs;
+            ys;
+          }
+        in
+        out :=
+          (c, (l.min_zoom, l.max_zoom), if line then path_length xs ys else 0.)
+          :: !out
+      end)
+    ch.labels;
+  let a = Array.of_list (List.rev !out) in
+  let cands = Array.map (fun (c, _, _) -> c) a in
+  let t0 = now () in
+  let order = P.sorted cands in
+  let sort_ms = now () -. t0 in
+  ( {
+      labels = ch;
+      ranked = { P.chunk = i; cands; order };
+      chunk_zooms = Array.map (fun (_, z, _) -> z) a;
+      chunk_total = Array.map (fun (_, _, l) -> l) a;
+    },
+    sort_ms )
 
 (* ---- Placement ---- *)
 
@@ -515,13 +588,11 @@ let apply t (cam : Camera.t) j k (placed : P.placed array)
     (fun it -> if it.dir >. 0. then Key_tbl.replace old it.key it)
     t.items;
   (* The candidates as the chains measured them. *)
-  let of_chain cands chain (p : P.placed) =
-    let cand = cands.(p.cand) in
-    cand.c <- (P.candidates chain).(p.cand);
-    (cand, p)
+  let of_chain (pass : pass) chain (p : P.placed) =
+    ({ c = (P.candidates chain).(p.cand); total_m = pass.total.(p.cand) }, p)
   in
   let placed =
-    Array.to_list (Array.map (of_chain j.cands j.chain) placed)
+    Array.to_list (Array.map (of_chain j.own j.chain) placed)
     @
     match j.poi_chain with
     | Some pc -> Array.to_list (Array.map (of_chain j.pois pc) pois)
@@ -550,13 +621,12 @@ let apply t (cam : Camera.t) j k (placed : P.placed array)
   t.items <- fresh @ dying;
   t.shown <- Some (j.key, k);
   let z = P.step_zoom ~base:j.base k in
-  let eligible a =
+  let eligible (pass : pass) =
     Array.fold_left
-      (fun n (c : cand) ->
-        if c.min_zoom <. z +. P.step && c.max_zoom >. z then n + 1 else n)
-      0 a
+      (fun n (lo, hi) -> if lo <. z +. P.step && hi >. z then n + 1 else n)
+      0 pass.zooms
   in
-  t.n_candidates <- eligible j.cands;
+  t.n_candidates <- eligible j.own;
   t.n_poi_candidates <- eligible j.pois;
   rasterise t cam ~force:true;
   t.dirty <- true
@@ -568,11 +638,8 @@ let apply t (cam : Camera.t) j k (placed : P.placed array)
 let budget_ms = 4.
 let first_budget_ms = 12.
 
-let work t (cam : Camera.t) (j : job) =
+let work t (cam : Camera.t) (j : job) ~deadline =
   let t0 = now () in
-  let deadline =
-    t0 +. if List.is_empty t.items then first_budget_ms else budget_ms
-  in
   let continue () = now () <. deadline in
   let k = P.level ~base:j.base cam.zoom in
   begin match t.shown with
@@ -628,15 +695,26 @@ let min_size t _ (c : P.candidate) =
     Text_atlas.min_size t.atlas ~cls:c.cls c.text
   else (0., 0.)
 
-let make_chain ?under t ~base cands =
-  P.chain ?under ~measure:(measure t) ~min_size:(min_size t) ~base
-    (Array.map (fun (c : cand) -> c.c) cands)
-    (Array.map (fun (c : cand) -> (c.min_zoom, c.max_zoom)) cands)
+(* A chain over the candidates of a pass, in their order (merged, not sorted again). *)
+let make_chain ?under t ~base (pass : pass) =
+  t.chains <- t.chains + 1;
+  P.chain ?under ~measure:(measure t) ~min_size:(min_size t)
+    ~order:(P.ranking_order pass.ranking)
+    ~base
+    (P.ranking_cands pass.ranking)
+    pass.zooms
+
+(* A chunk decoded, if it is the same one. *)
+let lookup t i (l : Map_labels.t) =
+  match Int_tbl.find_opt t.chunks i with
+  | Some c when c.labels == l -> Some c
+  | _ -> None
 
 (* The chain of the tier's own labels is kept when only the label sets change (those of
    the points of interest of zoom 17 arriving or leaving): its steps are not computed
-   again. *)
-let new_job t (s : (int * Map_labels.t) list) (prev : job option) =
+   again. The chunks decoded are kept for those of the current set and of the new
+   one. *)
+let start_prep t (s : (int * Map_labels.t) list) key =
   let m = t.manifest in
   let base =
     match s with
@@ -647,58 +725,195 @@ let new_job t (s : (int * Map_labels.t) list) (prev : job option) =
     | [] -> 0.
   in
   let ntiers = Array.length m.tiers in
-  let sets, own =
+  let set_chunks, own_chunks =
     List.partition
       (fun (i, _) -> Map_manifest.label_tier_of_chunk m i >= ntiers)
       s
   in
-  let base_key = List.map fst own in
-  let cands, chain =
-    match prev with
-    | Some p when List.equal Int.equal p.base_key base_key && p.base =. base ->
-        (p.cands, p.chain)
-    | _ ->
-        let c = candidates t ~pass:0 own in
-        (c, make_chain t ~base c)
+  let base_key = List.map fst own_chunks in
+  let kept =
+    match t.job with
+    | Some j when List.equal Int.equal j.base_key base_key && j.base =. base ->
+        Some (j.own, j.chain)
+    | _ -> None
   in
-  let pois = candidates t ~pass:1 sets in
+  let wanted = Int_tbl.create 512 in
+  List.iter (fun i -> Int_tbl.replace wanted i ()) key;
+  Option.iter
+    (fun (j : job) -> List.iter (fun i -> Int_tbl.replace wanted i ()) j.key)
+    t.job;
+  Int_tbl.filter_map_inplace
+    (fun i c -> if Int_tbl.mem wanted i then Some c else None)
+    t.chunks;
+  let todo pass l = List.map (fun (i, ch) -> (pass, i, ch)) l in
+  {
+    set_key = key;
+    own_chunks;
+    set_chunks;
+    prep_base = base;
+    kept;
+    todo =
+      (if Option.is_some kept then [] else todo 0 own_chunks)
+      @ todo 1 set_chunks;
+    own_work = None;
+    poi_work = None;
+    taken = now ();
+    prep_ms = 0.;
+    prep_frames = 0;
+  }
+
+let make_job t (p : prep) =
+  let pass_of w chunks =
+    let ranking = P.ranked w in
+    let cs = List.map (fun (i, l) -> Option.get (lookup t i l)) chunks in
+    {
+      ranking;
+      zooms = Array.concat (List.map (fun c -> c.chunk_zooms) cs);
+      total = Array.concat (List.map (fun c -> c.chunk_total) cs);
+    }
+  in
+  let base = p.prep_base in
+  let own, chain =
+    match p.kept with
+    | Some k -> k
+    | None ->
+        let own = pass_of (Option.get p.own_work) p.own_chunks in
+        (own, make_chain t ~base own)
+  in
+  let pois = pass_of (Option.get p.poi_work) p.set_chunks in
   let poi_chain =
-    if Array.length pois = 0 then None
+    if Array.length pois.zooms = 0 then None
     else Some (make_chain ~under:chain t ~base pois)
   in
+  t.last_own <- Some own.ranking;
+  t.last_pois <- Some pois.ranking;
+  let wanted = Int_tbl.create 512 in
+  List.iter (fun i -> Int_tbl.replace wanted i ()) p.set_key;
+  Int_tbl.filter_map_inplace
+    (fun i c -> if Int_tbl.mem wanted i then Some c else None)
+    t.chunks;
   {
-    key = List.map fst s;
-    base_key;
-    cands;
+    key = p.set_key;
+    base_key = List.map fst p.own_chunks;
+    own;
     pois;
     base;
     chain;
     poi_chain;
-    created = now ();
+    created = p.taken;
     frames = 0;
     work_ms = 0.;
     applied = false;
   }
 
+(* Some work on the set being prepared until [deadline] (at least a chunk decoded or a
+   merge); its job once made. *)
+let prepare t (p : prep) ~deadline =
+  let t0 = now () in
+  let units = ref 0 in
+  let go () = !units = 0 || now () <. deadline in
+  let rec decode_next () =
+    match p.todo with
+    | (pass, i, l) :: rest when go () ->
+        p.todo <- rest;
+        if Option.is_none (lookup t i l) then begin
+          let td = now () in
+          let c, sort_ms = decode t ~pass i l in
+          Int_tbl.replace t.chunks i c;
+          t.candidates_ms <- t.candidates_ms +. (now () -. td -. sort_ms);
+          t.order_ms <- t.order_ms +. sort_ms;
+          incr units
+        end;
+        decode_next ()
+    | _ -> ()
+  in
+  decode_next ();
+  if List.is_empty p.todo then begin
+    let tr = now () in
+    let ranked l =
+      List.map (fun (i, ch) -> (Option.get (lookup t i ch)).ranked) l
+    in
+    if Option.is_none p.kept && Option.is_none p.own_work && go () then begin
+      p.own_work <- Some (P.rank ?prev:t.last_own (ranked p.own_chunks));
+      incr units
+    end;
+    if Option.is_none p.poi_work && go () then begin
+      p.poi_work <- Some (P.rank ?prev:t.last_pois (ranked p.set_chunks));
+      incr units
+    end;
+    let merge = function
+      | Some w ->
+          while (not (P.rank_done w)) && go () do
+            ignore (P.rank_step w : bool);
+            incr units
+          done
+      | None -> ()
+    in
+    merge p.own_work;
+    merge p.poi_work;
+    t.order_ms <- t.order_ms +. (now () -. tr)
+  end;
+  let finished = function Some w -> P.rank_done w | None -> false in
+  let ready =
+    List.is_empty p.todo
+    && (Option.is_some p.kept || finished p.own_work)
+    && finished p.poi_work
+  in
+  let job =
+    if ready && go () then begin
+      let tc = now () in
+      let j = make_job t p in
+      t.chain_ms <- t.chain_ms +. (now () -. tc);
+      Some j
+    end
+    else None
+  in
+  p.prep_ms <- p.prep_ms +. (now () -. t0);
+  p.prep_frames <- p.prep_frames + 1;
+  job
+
 let update t (cam : Camera.t) set =
   let t_start = now () in
   if Text_atlas.set_dpr t.atlas cam.dpr then begin
     t.job <- None;
+    t.prep <- None;
     t.shown <- None;
     t.items <- []
   end;
+  let deadline =
+    t_start +. if List.is_empty t.items then first_budget_ms else budget_ms
+  in
+  (* A new set: prepared (the current job stays meanwhile), unless it is the current
+     job's again. *)
   (match set with
   | Some s ->
       let key = List.map fst s in
-      if
-        match t.job with
-        | Some j -> not (List.equal Int.equal j.key key)
-        | None -> true
-      then t.job <- Some (new_job t s t.job)
+      let same (k : int list) = List.equal Int.equal k key in
+      if Option.fold ~none:false ~some:(fun (j : job) -> same j.key) t.job then
+        t.prep <- None
+      else if
+        not (Option.fold ~none:false ~some:(fun p -> same p.set_key) t.prep)
+      then t.prep <- Some (start_prep t s key)
   | None -> ());
-  (match t.job with Some j -> work t cam j | None -> ());
+  (match t.prep with
+  | Some p -> (
+      match prepare t p ~deadline with
+      | Some j ->
+          t.prep <- None;
+          t.job <- Some j;
+          t.new_jobs <- t.new_jobs + 1;
+          t.new_job_ms <- p.prep_ms;
+          t.new_job_max_ms <- Float.max t.new_job_max_ms p.prep_ms;
+          t.new_job_total_ms <- t.new_job_total_ms +. p.prep_ms
+      | None -> ())
+  | None -> ());
+  (match t.job with
+  | Some j when Option.is_none t.prep -> work t cam j ~deadline
+  | _ -> ());
   t.pending <-
-    (match t.job with
+    (Option.is_some t.prep
+    ||
+    match t.job with
     | Some j -> (
         match t.shown with
         | Some (key, k) ->
@@ -1054,13 +1269,13 @@ let animating t =
 
 let settled t (cam : Camera.t) =
   match t.job with
-  | Some j ->
+  | Some j when Option.is_none t.prep ->
       (match t.shown with
         | Some (key, k) ->
             List.equal Int.equal key j.key && k = P.level ~base:j.base cam.zoom
         | None -> false)
       && not (animating t)
-  | None -> false
+  | _ -> false
 
 let stats t =
   {
@@ -1090,6 +1305,14 @@ let stats t =
     job_frames = t.job_frames;
     job_work_ms = t.job_work_ms;
     job_max_work_ms = t.job_max_work_ms;
+    new_jobs = t.new_jobs;
+    new_job_ms = t.new_job_ms;
+    new_job_max_ms = t.new_job_max_ms;
+    new_job_total_ms = t.new_job_total_ms;
+    chains = t.chains;
+    candidates_ms = t.candidates_ms;
+    order_ms = t.order_ms;
+    chain_ms = t.chain_ms;
   }
 
 let placed t (cam : Camera.t) =

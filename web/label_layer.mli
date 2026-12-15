@@ -6,6 +6,16 @@
     Until a complete set is there, the previous placement stays (its labels are
     anchored in the world).
 
+    {b A new set} (December 15, 2026) is taken in the same slices of work as the
+    placement (below), the previous labels staying meanwhile: the candidates of
+    each label chunk are decoded and sorted once, and kept while the chunk stays
+    in the set; the order of the set's candidates is the previous set's, without
+    the chunks that left, with those that arrived merged in
+    ({!Map_format.Label_place.rank}): exactly the order a full sort gives
+    ([test/render/test_label_order.ml]). A pan, which changes the set every few
+    frames at zoom 14 in Paris (about 130,000 candidates), thus no longer
+    decodes and sorts them all at each change.
+
     {b Placement} ({!Map_format.Label_place.chain}, in world pixels): not at the
     camera's zoom but at steps of a quarter zoom from the tier's least zoom less
     0.5 (the loader keeps a tier until 0.3 zoom below it), each step from the
@@ -121,6 +131,20 @@ type stats = {
   job_work_ms : float;
       (** The last set: main-thread time measuring and placing until shown. *)
   job_max_work_ms : float;
+  new_jobs : int;
+      (** Sets of label chunks taken (their job made; not those replaced while
+          being prepared). *)
+  new_job_ms : float;
+      (** The last such: main-thread time preparing it, over its frames. *)
+  new_job_max_ms : float;
+  new_job_total_ms : float;
+  chains : int;  (** Chains begun (the labels', the points of interest's). *)
+  candidates_ms : float;
+      (** In all: decoding the label chunks arriving into candidates (sets
+          replaced while prepared included). *)
+  order_ms : float;
+      (** In all: sorting the chunks arriving, merging the orders (likewise). *)
+  chain_ms : float;  (** In all: making the jobs (their chains). *)
 }
 
 val stats : t -> stats

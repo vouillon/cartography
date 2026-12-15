@@ -400,7 +400,8 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
       let places = ref []
       and layouts = ref []
       and last_label = ref label0
-      and label_cpu = ref [] in
+      and label_cpu = ref []
+      and new_jobs = ref [] in
       (* Sets of label chunks placed during the walk: latency and work until shown. *)
       let jobs = ref [] and job_work = ref [] and job_frames = ref [] in
       let t_start = ref 0. in
@@ -426,6 +427,8 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
               job_work := a.job_work_ms :: !job_work;
               job_frames := float a.job_frames :: !job_frames
             end;
+            if a.new_jobs > b.new_jobs then
+              new_jobs := a.new_job_ms :: !new_jobs;
             label_cpu := (a.update_ms +. a.draw_ms) :: !label_cpu;
             last_label := Some a
         | _ -> ());
@@ -510,6 +513,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
         let place_s, place_q = summary !places
         and layout_s, layout_q = summary !layouts in
         let lcpu_s, lcpu_q = summary !label_cpu in
+        let newjob_s, newjob_q = summary !new_jobs in
         let job_s, job_q = summary !jobs
         and jobw_s, _ = summary !job_work
         and jobf_s, _ = summary !job_frames in
@@ -528,6 +532,8 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
                   ("labelLayouts", num (float (List.length !layouts)));
                   ("labelLayoutMs", layout_s);
                   ("labelCpuMs", lcpu_s);
+                  ("labelNewJobs", num (float (List.length !new_jobs)));
+                  ("labelNewJobMs", newjob_s);
                   ("labelJobs", num (float (List.length !jobs)));
                   ("labelJobMs", job_s);
                   ("labelJobWorkMs", jobw_s);
@@ -556,6 +562,11 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
                     (List.length !jobs)
                     (fmt (job_q 0.5))
                     (fmt (job_q 1.));
+                  Printf.sprintf
+                    "labels: %d new sets taken, p50 %s max %s ms each"
+                    (List.length !new_jobs)
+                    (fmt (newjob_q 0.5))
+                    (fmt (newjob_q 1.));
                   Printf.sprintf
                     "labels: %d drawn, %d placed of %d (%d dropped) · %d \
                      placements p50 %s max %s ms · %d layouts p50 %s p95 %s \

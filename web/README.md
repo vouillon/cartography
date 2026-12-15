@@ -1041,8 +1041,15 @@ label chunks, depends on whether the view came from above, the loader's hysteres
 directly and after a detour. The work (texts measured, then steps) runs on the main
 thread in slices of 4 ms per frame (12 ms while no label is shown), only once all the
 label chunks of the view are loaded, never while panning: a pan only changes uniforms,
-so labels do not move nor flicker. Steps computed are kept, so zooming back costs
-nothing. Labels fade in (200 ms) and out (150 ms). Everything is one draw call.
+so labels do not move nor flicker. A new set of label chunks is taken in the same
+slices (December 15, 2026), the labels shown staying meanwhile: each chunk's candidates
+are decoded and sorted once and kept while the chunk stays in the set, and the set's
+order is the previous one without the chunks that left, with those that arrived merged
+in (`Label_place.rank`): exactly a full sort (`test_label_order`). Before, the whole set
+was decoded and sorted in the frame that took it: 50 to 280 ms at zoom 14 over Paris
+(130,000 candidates), and a pan there takes a new set every two frames or so
+(`bench/m10-france.md`, "Label order on a change of chunks"). Steps computed are kept,
+so zooming back costs nothing. Labels fade in (200 ms) and out (150 ms). Everything is one draw call.
 
 **Density** (`osm/render/label_style.mli`, `labels.mli`): each place has a floor zoom
 by class (city 4, capitals 3, town 7, village 9, suburb 10, hamlet 12, ...) and is shown
@@ -1766,6 +1773,11 @@ roads in the expected tiers, placement of real labels independent of order, byte
 rebuild; every row of the label tables in exactly one chunk, fields and texts exact, in
 format 3 points on the grid within half a quantum, no jump inside a chunk, and the largest
 chunk's truncations and corruptions failing cleanly).
+`test/render/test_label_order.ml`: the order of the candidates kept from one set of label
+chunks to the next (`Label_place.rank`) equal to a full sort, on random chunks with
+many equal keys and lists growing, shrinking and reordered, and on the label chunks of
+`web/data/luxembourg.map` (or the maps given) in the sets the loader would pass along a
+zoom and two pans, where a chain given the merged order places as one that sorts.
 `web/test/smoke.sh` checks expected texts drawn (`__map.labels()`) in both builds:
 Luxembourg's capital at country zoom and a street at street zoom, Monaco, and the
 synthetic map of many scripts built from `web/test/scripts_map.py` (its docstring gives

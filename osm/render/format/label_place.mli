@@ -83,12 +83,63 @@ val place : ppu:float -> candidate array -> placed array
 
 val compare_candidates : candidate -> candidate -> int
 
+val sorted : candidate array -> int array
+(** The indices of the candidates in the order they are taken: by
+    {!compare_candidates}, ties (equal candidates) by index. *)
+
 val icon_gap : float
 (** 1: CSS pixels between an icon and its text. *)
 
 val icon_box : candidate -> float -> float -> float * float * float * float
 (** [icon_box c x y]: the box of a label with an icon at the world pixel
     [(x, y)]. *)
+
+(** {1 The order of the candidates of a list of chunks}
+
+    The client's candidates are the concatenation of those of its label chunks
+    (December 15, 2026). Their order, {!sorted} of the concatenation (by
+    {!compare_candidates}, then by chunk in the list, then by row), is kept from
+    one list of chunks to the next: the previous order restricted to the chunks
+    kept, and the chunks arriving, each sorted once on its own, merged into it.
+    The result is exactly {!sorted} of the concatenation. *)
+
+type ranked_chunk = {
+  chunk : int;  (** Its number (the same chunk in another list). *)
+  cands : candidate array;
+  order : int array;  (** [sorted cands]. *)
+}
+
+type ranking
+(** The order of a list of chunks. *)
+
+type ranking_work
+(** A ranking in progress (the merges left). *)
+
+val rank : ?prev:ranking -> ranked_chunk list -> ranking_work
+(** [rank ~prev chunks]: the concatenation of the chunks' candidates and, from
+    [prev], the order of those kept: a chunk of [prev] of the same number with
+    the same candidates (physically), all such chunks in the same relative order
+    as in [prev] (else none is kept). Linear in the candidates. *)
+
+val rank_step : ranking_work -> bool
+(** Merges the two shortest runs left (the kept chunks' order, each arriving
+    chunk's); [true] when one is left. *)
+
+val rank_done : ranking_work -> bool
+
+val rank_kept : ranking_work -> int
+(** Candidates whose order was kept from [prev]. *)
+
+val ranked : ranking_work -> ranking
+(** The merges left, then the result. *)
+
+val rank_all : ?prev:ranking -> ranked_chunk list -> ranking
+
+val ranking_cands : ranking -> candidate array
+(** The concatenation of the chunks' candidates (to give to {!chain}). *)
+
+val ranking_order : ranking -> int array
+(** [sorted (ranking_cands r)] (to give to {!chain} as [order]). *)
 
 (** {1 The placement chain}
 
@@ -113,6 +164,7 @@ val chain :
   ?under:chain ->
   ?measure:(int -> candidate -> candidate) ->
   ?min_size:(int -> candidate -> float * float) ->
+  ?order:int array ->
   base:float ->
   candidate array ->
   (float * float) array ->
@@ -132,6 +184,9 @@ val chain :
     [min_size i c]: optional lower bound [(min_w, min_h)] on the measured
     [(width, height)] of [c], used to reject candidates that cannot fit before
     calling [measure]. Must never exceed the size returned by [measure].
+
+    [order]: [sorted cands], computed by the caller (e.g. merged from orders
+    kept per chunk); not checked, and kept by the chain (not copied).
 
     [under] (a second pass, the points of interest, December 12, 2026): another
     chain of the same base, placed first. Step [k] of this chain begins with the

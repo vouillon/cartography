@@ -7789,3 +7789,115 @@ The screenshots are in the scratch directory (`out/shots/*.png`, `out/phone/*.pn
 - France was not rebuilt.
 - The research's categories that map onto one of this table's were compared in total,
   not one by one.
+
+## Label order on a change of chunks
+
+December 15, 2026. HEAD b00f999 plus this patch. The patch's label code was measured on
+b84a471 to e36461e; the commits since touch only the DEM tools and the README. Profiling at
+zoom 14 over Paris showed time in `make_chain` (`web/label_layer.ml`).
+
+**What it was.** The loader passes a set of label chunks only once all of them are
+loaded, so a view load takes one set, not one per chunk arriving. At zoom 14 over Paris
+(1280×800) that set has 230 label chunks of the tier and 106 of the point-of-interest
+sets, 122,774 + 11,109 candidates. Taking it decoded every row into a candidate and
+sorted them all, in one frame: 80 to 222 ms (about 40% decoding, 45% the sort, 15% the
+rest). A pan at zoom 14 changes the set every 1.7 frames (288 sets in 480 frames, 251 of
+them rebuilding the labels' chain, not only the points of interest's), each at 78 to
+117 ms at the median.
+
+**The change.** Each chunk's candidates are decoded and sorted once, and kept while the
+chunk stays in the set. The set's order (`Label_place.rank`) is the previous order with
+the chunks that left removed and the others shifted to their new offsets, with the
+runs of the chunks that arrived merged in, the two shortest first, each element found
+by an exponential search. Ties go by chunk position, then row, as in the stable sort.
+If the kept chunks changed their relative order, every chunk is merged again from its
+own run. The chain takes that order (`Label_place.chain ~order`). Taking a set runs in
+the 4 ms slices of the placement (12 ms while nothing is shown): a chunk decoded, a
+merge, or the job made, at least one per frame; the labels shown stay meanwhile.
+
+**Exact.**
+- `test_label_order` (native) checks that the merged order equals `sorted`:
+  - 37,500 lists of random chunks with many equal candidates, growing, shrinking,
+    reordered, and re-decoded;
+  - the label chunks of three maps (`web/data`'s Luxembourg, and HEAD-built Luxembourg
+    and Île-de-France), in the sets the loader's functions give along a zoom and two
+    pans: 45, 84 and 148 sets. There, a chain given the merged order places as one that
+    sorts.
+- In the page, a check build compared every order with a full sort on the z14 pan,
+  paris-zoom, lux-zoom and a phone view: 776 orders, none different.
+- Labels drawn before and after are identical, positions and order included, at Paris
+  (Châtelet) and Luxembourg-Ville at zooms 14, 15.5 and 17, and at Paris 17 at 411×788,
+  dpr 2.625.
+- At the end of every path, the numbers of labels and points of interest placed are
+  equal (pan: 142 and 85; paris-zoom: 1,705 and 551). The labels drawn in both pages
+  are at the same positions; which ones are drawn (their images rasterised) varies from
+  run to run on both pages.
+
+**Before and after.** Headless Chrome on the laptop (GPU, release build), maps built at
+HEAD. Each cell is the range over three rounds, before and after interleaved. Both pages
+carried the same timing instrumentation.
+- Views: Paris at zoom 14 (2.3488 E, 48.8534 N), a fresh page, with the offline store
+  emptied (cold) or filled by the cold run (warm).
+- `pan14`: 480 frames from 2.30 to 2.40 E at zoom 14, in benchmark mode, warm or cold.
+- `paris-zoom`: the benchmark path.
+
+Decode, order and rest are main-thread times taking sets, summed over the run. The
+worst label update is the slowest `Label_layer.update` in one frame.
+
+| run | page | sets taken | largest set (candidates) | decode / order / rest, ms | worst label update, ms | frame CPU p95 / max, ms |
+| :-- | :-- | --: | :-- | :-- | --: | :-- |
+| Paris z14, 1280×800, cold | before | 1 | 122,774 + 11,109 | 44–85 / 52–92 / 27–54 | 151–280 | |
+| | after | 1 | | 46–49 / 76–101 / 6–9 | 20–29 | |
+| Paris z14, 1280×800, warm | before | 1 | | 29–43 / 40–63 / 9–59 | 93–177 | |
+| | after | 1 | | 24–27 / 60–64 / 5–7 | 20–24 | |
+| Paris z14, 411×788 ×2.625, cold | before | 1 | 55,699 + 7,473 | 17–34 / 23–30 / 7–28 | 69–107 | |
+| | after | 1 | | 22–27 / 32–42 / 4–5 | 19–21 | |
+| Paris z14, 411×788 ×2.625, warm | before | 1 | | 16–21 / 16–18 / 4–10 | 49–63 | |
+| | after | 1 | | 13–18 / 21–26 / 2–3 | 16–24 | |
+| pan14, warm | before | 288 | 129,176 + 11,420 | 8,314–11,032 / 9,465–12,804 / 2,281–2,690 | 134–175 | 99–135 / 131–180 |
+| | after | 230–264 | | 11–17 / 402–542 / 725–1,043 | 18–21 | 12–20 / 15–45 |
+| pan14, cold | before | 114–115 | 128,709 + 11,420 | 3,392–5,012 / 4,035–6,261 / 945–1,249 | 123–188 | 93–143 / 129–200 |
+| | after | 102–108 | | 30–43 / 234–324 / 330–474 | 23–24 | 13–19 / 27–43 |
+| paris-zoom | before | 137 | 92,492 + 8,404 | 957–1,146 / 1,101–1,510 / 276–331 | 72–93 | 42–55 / 76–97 |
+| | after | 71–94 | 42,076 + 5,286 | 1–3 / 21–29 / 23–33 | 20–23 | 8–12 / 15–21 |
+
+**Reading the table.**
+- After the patch, fewer sets are taken: a set replaced while it is still being prepared
+  is dropped (40 to 64 on the warm pan). The "after" decode, order and rest sums count
+  only the sets taken: the work on dropped sets, and the chunks they decoded (then found
+  decoded), are not in them. Part of paris-zoom's gain is that its largest set (92,000
+  candidates) is no longer taken at all.
+- An inclusive figure is all the labels' main-thread time over the walk (updates,
+  placement, rasterising, drawing; the sum of `labelCpuMs`):
+  - warm pan: 18.9–25.1 s before, 2.5–3.3 s after;
+  - cold pan: 9.7–14.4 s before, 1.8–2.3 s after;
+  - paris-zoom: 3.5–4.3 s before, 1.2–1.6 s after.
+- A second series compared the final build, without instrumentation, with the page
+  before, two rounds interleaved, at a load average of 3 to 5. The warm pan's frame CPU
+  p95 went from 187–199 to 20–21 ms and its maximum from 276–567 to 44–45; paris-zoom's
+  p95 went from 53–64 to 9–11 ms.
+- **View loads:** taking the set costs as much as before; sorting each chunk and then
+  merging costs a little more than one sort. That work now spreads over 4 to 12 frames
+  instead of one, and the time to settled is unchanged (0.74 to 1.9 s, both pages).
+- **Pans:** each set costs 5 to 10 ms at the median instead of 78 to 117 ms. Over the warm
+  pan, the time spent taking sets goes from 20 to 27 s to 1.1 to 1.6 s, and the dropped
+  frames from 861–1,253 to 0–27.
+- **What remains per change** is linear in the set (about 130,000 candidates): the
+  concatenation and the kept order shifted (2.5 to 7 ms), the chains' arrays (about
+  2 ms), and the merges. A unit begun before the deadline runs past it, so one update
+  still reaches 17 to 29 ms.
+- **Labels of a new set appear later.** On the pans, the time from a set taken to its
+  labels shown went from 17–47 ms to 36–90 ms at the median (all runs of both series).
+  Before, that clock started only after the 80 to 117 ms frame that took the set.
+  During a pan, 18 to 72 sets reach the screen instead of 55 to 87. While a new set is
+  being prepared, the current one is not placed further. The set is dropped if another
+  replaces it first.
+- **paris-zoom, slowest set:** 254–256 ms before in 5 runs of 6 (60 in the other).
+  After, 56–77 ms in 5 runs of 8, and 468–543 ms in the other 3, all under a load
+  average of 4 to 5. Twelve more runs at a lower load (six on the final build, six on
+  the instrumented one) gave 57–107 ms; the instrumented ones show that set prepared in
+  at most 2 frames, then placed in 5 to 6 frames (24 to 28 ms of work). The slow cases
+  were not caught with the instrumentation on: **not explained**.
+
+Not verified: no phone (the phone was not connected); the phone viewport was emulated in
+desktop Chrome. The load on the machine was not controlled.
