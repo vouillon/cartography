@@ -10,7 +10,7 @@
 // monotonically, to exactly the zoom (and the view) of a page with inertia=0, the point
 // under the cursor fixed; a second notch during the ease adds to the target; small
 // pixel deltas (a trackpad) and ctrl+wheel (a trackpad pinch) zoom at once; a scripted
-// move (setView, bench(n)) stops a fling; with inertia=0 nothing moves after a
+// move (setView, bench(n)) stops a fling; a fling stops at the map's extent; with inertia=0 nothing moves after a
 // release; once everything is still, no frame is drawn for a second.
 // Touch (412 x 915, touch emulation): a flick flings; a fast pinch released keeps
 // zooming about its last centre; two fingers then one: no jump and no fling from the
@@ -44,6 +44,18 @@ const TRACKER = `window.__track = (lon, lat) => { const out = []; let on = true;
     out.push([performance.now(), p[0], p[1], __map.stats().zoom, __map.moving()]); requestAnimationFrame(f); })();
   return { out, stop() { on = false; return out; } }; }; 0`;
 
+// Animation time over tracked frames from t0 to the first record satisfying done: the
+// sum of the frame intervals, each capped at 50 ms as the viewer caps its steps.
+const animTime = (out, t0, done) => {
+  let t = t0, sum = 0;
+  for (const r of out) {
+    if (r[0] < t0) continue;
+    sum += Math.min(r[0] - t, 50);
+    t = r[0];
+    if (done(r)) return sum;
+  }
+  return NaN;
+};
 const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1] : 0; };
 const intervals = (out) => out.slice(1).map((r, i) => r[0] - out[i][0]);
 
@@ -122,17 +134,18 @@ async function mouseTests(cdp) {
     const extra = end[0] - released[0];
     const v = 25 / 16, expected = flingDistance(v);
     const frame = median(intervals(after.filter((r) => r[4])));
-    // Rest in animation time: about flingTime(v); in wall time, stretched when frames
-    // exceed the 50 ms step cap.
+    // At rest after flingTime(v) of animation time (frame intervals capped at 50 ms:
+    // in wall time, longer when frames are); within two frames.
     const restMs = (after.find((r) => !r[4]) || [still])[0] - tRelease;
-    const allowed = Math.max(1500, (flingTime(v) * frame) / Math.min(frame, 50) + 3 * frame);
+    const anim = animTime(after, tRelease, (r) => !r[4]);
+    const slack = 2 * Math.min(Math.max(frame, 16.7), 50) + 30;
     note(`fast drag at ${v} px/ms: ${extra.toFixed(1)} px more after the release (closed form ${expected.toFixed(1)}), ` +
-      `still after ${restMs.toFixed(0)} ms (closed form ${flingTime(v).toFixed(0)} ms in animation time), frames ${frame.toFixed(1)} ms`);
+      `still after ${restMs.toFixed(0)} ms, ${anim.toFixed(0)} ms of animation time (closed form ${flingTime(v).toFixed(0)}), frames ${frame.toFixed(1)} ms`);
     if (Math.abs(released[0] - 700) > 0.01 || Math.abs(released[1] - 300) > 0.01) fail(`drag: the point is at ${released} at the release, not under the pointer`);
     if (!(Math.abs(extra - expected) < 0.03 * expected)) fail(`fling: ${extra} px after the release, expected ${expected}`);
     if (Math.abs(end[1] - released[1]) > 0.01) fail(`fling: moved across (${end[1] - released[1]} px)`);
     if (!monotone) fail('fling: not monotonic');
-    if (still === null || !(restMs <= allowed)) fail(`fling: not at rest after ${restMs} ms (allowed ${allowed})`);
+    if (still === null || !(Math.abs(anim - flingTime(v)) <= slack)) fail(`fling: at rest after ${anim} ms of animation time, expected ${flingTime(v)} ± ${slack}`);
   }
   // A drag, a pause of 200 ms, a release: nothing moves.
   {
@@ -165,6 +178,25 @@ async function mouseTests(cdp) {
     if (!flinging) fail('press during a fling: no fling to stop');
     if (moving || a[1] !== b[1] || b[1] !== c[1]) fail('press during a fling: the map kept moving');
     if (after !== before) fail('the press that stopped a fling placed a point');
+  }
+  // The map's extent: east of Monaco, a fling further east stops at once (the view
+  // centre stays where the drag left it); one back towards the map goes on.
+  {
+    await ev('__map.setView(7.60, 43.7342, 15)');
+    const E = await ev('__map.unproject(400, 300)');
+    const atE = () => ev(`__map.project(${E[0]}, ${E[1]})`);
+    await drag(pg, [650, 300], [-25, 0], 12);
+    const a = await atE();
+    await waitStill(ev, 5000);
+    const b = await atE();
+    await drag(pg, [150, 300], [25, 0], 12);
+    const c = await atE();
+    await waitStill(ev, 5000);
+    const d = await atE();
+    note(`extent: a fling outwards east of the map moved ${(b[0] - a[0]).toFixed(3)} px; back towards it ${(d[0] - c[0]).toFixed(1)} px`);
+    if (Math.abs(b[0] - a[0]) > 0.01) fail('a fling left the map\'s extent');
+    if (!(d[0] - c[0] > 100)) fail('no fling back towards the map');
+    await ev(`__map.setView(${view})`);
   }
   // A scripted move stops a fling: setView, then bench(n).
   for (const how of [`__map.setView(${view.replace(/,[^,]*$/, '')}, 16.5)`, '__map.bench(2)']) {
@@ -206,9 +238,10 @@ async function mouseTests(cdp) {
     const zs = out.filter((r) => r[0] >= t0).map((r) => r[3]);
     const monotone = zs.every((z, i) => i === 0 || (dys[0] < 0 ? z >= zs[i - 1] : z <= zs[i - 1]));
     const reached = (out.find((r) => r[0] >= t0 && r[3] === z1) || [still])[0] - t0;
+    const anim = animTime(out, t0, (r) => r[3] === z1);
     const frame = median(intervals(out));
     const between = zs.filter((z) => (z - z0) * (z1 - z) > 0).length;
-    return { z0, zNow, z1, centre, under, monotone, reached, frame, frames: zs.length, between };
+    return { z0, zNow, z1, centre, under, monotone, reached, anim, frame, frames: zs.length, between };
   };
   const clampZ = (z) => Math.min(22, Math.max(3, z));
   const eased = await notch(pg, [-100]);
@@ -272,7 +305,7 @@ async function mouseTests(cdp) {
   for (const e of pg0.p.errors) fail(`console: ${e}`);
   await pg0.p.detach();
   note(`wheel notch: zoom ${eased.z0} -> ${eased.z1} (inertia=0: ${direct.z1}), ${eased.between} frames between, ` +
-    `reached after ${eased.reached.toFixed(0)} ms (frames ${eased.frame.toFixed(1)} ms), monotonic ${eased.monotone}, ` +
+    `reached after ${eased.reached.toFixed(0)} ms, ${eased.anim.toFixed(0)} ms of animation time (frames ${eased.frame.toFixed(1)} ms), monotonic ${eased.monotone}, ` +
     `point under the cursor at ${eased.under.map((v) => v.toFixed(6))}`);
   note(`two notches 50 ms apart: zoom ${eased2.z1} (inertia=0: ${direct2.z1}), monotonic ${eased2.monotone}`);
   if (eased.z1 !== clampZ(eased.z0 + 0.25) || eased.z1 !== direct.z1) fail(`wheel: final zoom ${eased.z1}, direct ${direct.z1}`);
@@ -283,10 +316,9 @@ async function mouseTests(cdp) {
   if (eased.between === 0) fail('wheel: the notch zoomed at once (no frame between)');
   if (direct.between !== 0) fail('inertia=0: frames between the zooms');
   if (direct.zNow !== direct.z1) fail('inertia=0: the notch did not zoom at once');
-  // 150 ms of animation time: steps of at most 50 ms (frames longer than that stretch
-  // it), plus the frames around the event.
-  const frameMs = Math.max(eased.frame, 16.7);
-  if (!(eased.reached <= (150 / Math.min(frameMs, 50) + 3) * frameMs)) fail(`wheel: target reached after ${eased.reached} ms`);
+  // 150 ms of animation time (steps of at most 50 ms), within two frames.
+  const wslack = 2 * Math.min(Math.max(eased.frame, 16.7), 50) + 30;
+  if (!(eased.anim <= 150 + wslack)) fail(`wheel: target reached after ${eased.anim} ms of animation time`);
   if (eased2.z1 !== clampZ(clampZ(eased2.z0 + 0.25) + 0.25) || eased2.z1 !== direct2.z1) fail(`two notches: zoom ${eased2.z1}, direct ${direct2.z1}`);
 }
 

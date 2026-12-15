@@ -76,8 +76,10 @@ finger stays the samples restart (no jump, no fling at the pinch's velocity). A 
 notch eases the zoom to its target in 150 ms (ease-out cubic), the point under the
 cursor fixed; notches during the ease add to the target, which is exactly the zoom a
 direct step would reach (and the view too, for one notch). A wheel event is a notch when
-it is a line or page delta, or a pixel delta of at least 50 px (Chrome: 100 per notch on
-Windows, 53 or 120 on Linux) or a multiple of 4.000244140625 px (Chrome on macOS); it is
+it is a line or page delta, or a pixel delta of at least 50 px or a multiple of
+4.000244140625 px (Chrome on macOS's wheel, from memory; the deltas of real wheels were
+not measured here, only CDP's synthetic events: a high-resolution wheel with smaller
+deltas stays direct); it is
 applied at once (as before) when ctrlKey is set (a trackpad pinch), when it has a
 horizontal delta, when it is a smaller pixel delta (a trackpad's stream), or within 200
 ms of such an event (a trackpad's momentum). The motion is integrated in closed form

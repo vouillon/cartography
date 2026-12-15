@@ -6,28 +6,29 @@
      v0 = 0.15 px/ms (the least that flings):   24 px in 0.42 s
      v0 = 1 px/ms (a brisk mouse drag):         254 px in 0.91 s
      v0 = 4 px/ms (the cap, a fast flick):     1134 px in 1.32 s
-   Values tried (by the numbers against other map viewers, not yet by hand on a
-   phone): tau 500 ms (iOS's scroll views, a deceleration of 0.998 per ms) glides
-   1.5 to 2.5 s, longer than map apps; MapLibre (linear deceleration, 0.3
-   linearity) moves about 200 px for a 1000 px/s release, Leaflet (3400 px/s²,
-   0.2 linearity) about 700 px; 300 ms sits between them and comes to rest in
-   about a second, under 1.5 s at the cap. The offset [stop_speed] (50 px/s, under
-   a pixel per frame) ends the fling smoothly at speed 0 instead of cutting a
-   pure exponential's tail. A pinch's fling decays faster ([pinch_decay], 200
-   ms): the fingers mostly zoom, and a long pan glide after a pinch feels like
-   drift.
+   Chosen by the numbers only, not yet tried by hand (try others with the URL's
+   flingdecay=, pinchdecay= and wheelease=, no rebuild): 300 ms comes to rest in
+   about a second (under 1.5 s at the cap), and glides a few hundred pixels for a
+   brisk release. Compared from memory, not checked against their sources: a time
+   constant of 500 ms (iOS scroll views' normal deceleration, 0.998 per ms) would
+   glide twice as far and for 1.5 to 2.5 s; MapLibre's and Leaflet's linear
+   decelerations glide less and more, respectively, for the same release. The
+   offset [stop_speed] (50 px/s, under a pixel per frame) ends the fling smoothly
+   at speed 0 instead of cutting a pure exponential's tail. A pinch's fling decays
+   faster ([pinch_decay], 200 ms): the fingers mostly zoom, and a long pan glide
+   after a pinch would read as drift.
 
    Velocity: a least-squares slope over the samples of the last 100 ms ([window]:
    enough samples at 60 Hz to smooth irregular event timing, short enough to be
    the speed at the release), none when the pointer has not moved for 50 ms
-   before the release ([stale]: Android's VelocityTracker uses 40 ms; 50 leaves
-   room for a 30 Hz digitiser and the frame-aligned delivery of pointer events,
-   whose timestamps are those of the hardware), and none from samples spanning
+   before the release ([stale]: Android's VelocityTracker uses 40 ms, from memory;
+   50 leaves room for a 30 Hz digitiser; event timestamps are those of the input,
+   not of the frame-aligned delivery), and none from samples spanning
    under 10 ms ([min_span]: two events a millisecond apart give no usable speed).
 
    Wheel: a notch's ease lasts 150 ms ([wheel_ease], ease-out cubic: quick to
-   start, smooth to land; 100 ms looked like a jump, 250 ms lagged behind a
-   fast spin of the wheel). *)
+   start, smooth to land; short enough to keep up with a fast spin of the wheel,
+   whose notches add to the target). *)
 
 let pan_decay = 300.
 let pinch_decay = 200.
@@ -51,9 +52,11 @@ let pinch_grace = 100.
    advances the motion by 50 ms only; 30 fps frames are integrated in full. *)
 let max_step = 50.
 
-(* Mouse wheels send 100 px per notch (Chrome on Windows), 53 or 120 (Chrome on
-   Linux, depending on the version), 3 lines (Firefox, which reports lines when
-   deltaMode is read first); trackpads stream deltas of a few pixels. *)
+(* Mouse wheels send, from memory (unverified here: only CDP's synthetic events were
+   tried), about 100 px per notch (Chrome), 3 lines (Firefox, which reports lines when
+   deltaMode is read first) and multiples of 4.000244140625 px (Chrome on macOS);
+   trackpads stream deltas of a few pixels. A high-resolution wheel sending deltas
+   under 50 px stays direct, as before. *)
 let wheel_notch_px = 50.
 let wheel_burst = 200.
 
