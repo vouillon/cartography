@@ -22,11 +22,16 @@ val use : t -> ppu:float -> w:float -> h:float -> unit
 
 val bind_points : t -> texture:WebGL.texture Js.t -> width:int -> unit
 
-val bind_distances : t -> WebGL.texture Js.t -> unit
-(** The texture of distances along the lines (RG32F, as wide as the points
-    texture: per point, the distance from its polyline's first point and the
-    polyline's length, {!Map_format.Dash.arc_lengths}) for dashed draws, on
-    texture unit 1 ({!use} binds an empty one there). *)
+val bind_distances : t -> texture:WebGL.texture Js.t -> width:int -> unit
+(** The texture of distances along the lines (RG32F, [width] texels wide,
+    {!distances_width}: per point, the distance from its polyline's first point
+    and the polyline's length, {!Map_format.Dash.arc_lengths}) for dashed draws,
+    on texture unit 1 ({!use} binds an empty one there). *)
+
+val distances_width : int -> int
+(** The width of a texture of distances for [n] points: the least power of 2
+    whose square holds them (its last row wastes less than [2 sqrt n] texels,
+    where the points' width of 1024 wasted up to 1023 per chunk). *)
 
 val set_centre : t -> float -> float -> unit
 (** The view centre in the coordinates of the bound points (float32 on the GPU:

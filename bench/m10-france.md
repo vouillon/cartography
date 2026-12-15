@@ -8366,6 +8366,15 @@ view, 67,797 points need 542 kB and take 770 kB.
 
 Computing the distances takes 0.08 to 0.26 µs a point, 0.06 to 0.36 ms a chunk.
 
+After the merge with main (20fdddd), each distance texture is as wide as the least
+power of 2 whose square holds its points (`Line_program.distances_width`) instead of
+1,024 texels, so its last row wastes less than twice the square root of its points.
+The distance textures then take, by view: country 56,544 bytes (188,416 before),
+region 555,776 (770,048), city 276,992 (385,024), street 156,160 (212,992), forest
+228,864 (270,336); the region's 67,797 points need 542,376. Its GPU bytes are then
+8,539,908, +7.0% on 8f40e1c's 7,984,132 (+9.6% with rows of 1,024). These are the
+same views, on a dev build.
+
 **Frames.** The benchmark mode (`web/test/phone.mjs` attached to a headless Chrome on
 the laptop's GPU, Intel Iris Xe, ANGLE on OpenGL ES), warm. Before is the 8f40e1c
 release site with maps built by the 8f40e1c `osmq`. After is this change's site and

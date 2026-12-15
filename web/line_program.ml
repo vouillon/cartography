@@ -20,6 +20,8 @@ uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsu
 uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel)
 uniform highp sampler2D u_dist; // mode 2: (distance along the polyline, its length) per point
 uniform int u_dist_shift;      // mode 2: the texel of point i is i + u_dist_shift
+uniform int u_dist_mask;       // mode 2: the distances texture's width - 1
+uniform int u_dist_wshift;     // mode 2: and its log2
 uniform vec4 u_dash;           // mode 2: (period in device pixels, dash fraction, round, fit)
 out vec2 v_pos;                // position in the segment frame: along, across (pixels)
 flat out float v_len;          // segment length (mode 0) or arrow period (mode 1)
@@ -82,7 +84,7 @@ void main() {
     // The pattern's phase at a, reduced modulo the period here (small numbers for the
     // fragments); with fitting, a whole number of periods along the polyline.
     int j = seg + u_dist_shift;
-    vec2 sl = texelFetch(u_dist, ivec2(j & u_width_mask, j >> u_width_shift), 0).xy;
+    vec2 sl = texelFetch(u_dist, ivec2(j & u_dist_mask, j >> u_dist_wshift), 0).xy;
     float period = u_dash.x;
     float lpx = sl.y * u_ppu;
     if (u_dash.w > 0.5 && lpx > 1e-3) period = lpx / max(1.0, floor(lpx / period + 0.5));
@@ -210,11 +212,14 @@ type t = {
   arrow : [ `vec2 ] WebGL.uniformLocation Js.t;
   colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   dist_shift : int WebGL.uniformLocation Js.t;
+  dist_mask : int WebGL.uniformLocation Js.t;
+  dist_wshift : int WebGL.uniformLocation Js.t;
   dash : [ `vec4 ] WebGL.uniformLocation Js.t;
   empty : WebGL.texture Js.t;
       (** RG32F, 1 x 1: on texture unit 1 when no distances are bound. *)
   vao : WebGL2.vertexArrayObject Js.t;
   mutable last_width : int;
+  mutable last_dist_width : int;
   mutable last_ppu : float;
   mutable last_w : float;
   mutable last_h : float;
@@ -258,10 +263,13 @@ let create (gl : Gl.ctx) =
     arrow = Gl.uniform gl p "u_arrow";
     colour = Gl.uniform gl p "u_colour";
     dist_shift = Gl.uniform gl p "u_dist_shift";
+    dist_mask = Gl.uniform gl p "u_dist_mask";
+    dist_wshift = Gl.uniform gl p "u_dist_wshift";
     dash = Gl.uniform gl p "u_dash";
     empty;
     vao = gl##createVertexArray;
     last_width = 0;
+    last_dist_width = 0;
     last_ppu = nan;
     last_w = nan;
     last_h = nan;
@@ -309,11 +317,22 @@ let bind_points t ~texture ~width =
     t.last_width <- width
   end
 
-let bind_distances t texture =
+let bind_distances t ~texture ~width =
   let gl = t.gl in
   gl##activeTexture gl##._TEXTURE1;
   gl##bindTexture gl##._TEXTURE_2D_ texture;
-  gl##activeTexture gl##._TEXTURE0
+  gl##activeTexture gl##._TEXTURE0;
+  if width <> t.last_dist_width then begin
+    gl##uniform1i t.dist_mask (width - 1);
+    gl##uniform1i t.dist_wshift (width_shift width);
+    t.last_dist_width <- width
+  end
+
+(* The least power of 2 whose square holds [n] texels: a texture of [n] texels wastes
+   less than a row of that width. *)
+let distances_width n =
+  let rec go w = if w * w >= n then w else go (2 * w) in
+  go 1
 
 let set_centre t x y = t.gl##uniform2f t.centre (Js.float x) (Js.float y)
 

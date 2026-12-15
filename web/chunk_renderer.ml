@@ -44,9 +44,10 @@ type chunk = {
   elements : (WebGL.buffer Js.t * WebGL.dataType * int) option;
       (** Buffer, type, bytes per index. *)
   groups : Map_chunk.group option array;  (** By [cls * buckets + bucket]. *)
-  distances : WebGL.texture Js.t option;
+  distances : (WebGL.texture Js.t * int) option;
       (** The distances along the lines of the groups with a dashed layer
-          (Dash.arc_lengths), packed group after group. *)
+          (Dash.arc_lengths), packed group after group, and the texture's width
+          (Line_program.distances_width). *)
   dist_shift : int array;
       (** By key, for those groups: the texel of point [i] is [i + shift]. *)
   bytes : int;
@@ -226,11 +227,12 @@ let distances t (xy : Map_pack.float32s) (groups : Map_chunk.group array) =
           pos := !pos + g.point_count
         end)
       groups;
+    let width = Line_program.distances_width n in
     let tex = Line_program.texture t.gl ~width out in
     t.dash_ms <- t.dash_ms +. (now () -. t0);
     t.dash_points <- t.dash_points + n;
     t.dash_bytes <- t.dash_bytes + Line_program.texture_bytes ~width ~points:n;
-    (Some tex, shift, n)
+    (Some (tex, width), shift, n)
   end
 
 let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
@@ -255,9 +257,10 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     dist_shift;
     bytes =
       (Line_program.texture_bytes ~width ~points
-      + (if dist_points > 0 then
-           Line_program.texture_bytes ~width ~points:dist_points
-         else 0)
+      + (match distances with
+        | Some (_, width) ->
+            Line_program.texture_bytes ~width ~points:dist_points
+        | None -> 0)
       + match elements with Some (_, _, s) -> s * indices | None -> 0);
   }
 
@@ -335,7 +338,7 @@ let upload_v3 t w ~index (h : Map_chunk_v3.head) buf ~pos ~len =
 let free t c =
   let gl = t.gl in
   gl##deleteTexture c.texture;
-  Option.iter (fun d -> gl##deleteTexture d) c.distances;
+  Option.iter (fun (d, _) -> gl##deleteTexture d) c.distances;
   Option.iter (fun (b, _, _) -> gl##deleteBuffer b) c.elements
 
 (* ---- Drawing ---- *)
@@ -496,7 +499,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     let cx, cy = centre c in
                     Line_program.set_centre t.line cx cy;
                     (match (dash, c.distances) with
-                    | Some _, Some d -> Line_program.bind_distances t.line d
+                    | Some _, Some (texture, width) ->
+                        Line_program.bind_distances t.line ~texture ~width
                     | _ -> ());
                     List.iter
                       (fun (first, count, key) ->

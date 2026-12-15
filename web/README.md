@@ -1204,7 +1204,8 @@ solid, ornaments left out), so they are byte-identical to before.
 **Distance along the line** (`osm/render/format/dash.mli`): computed by the client when
 it uploads a chunk, only for the groups (class, bucket) with a dashed layer: per point,
 the distance from its polyline's first point and the polyline's length, summed in
-float64 from the points drawn, in a small RG32F texture (8 bytes a point) read by the
+float64 from the points drawn, in a small RG32F texture (8 bytes a point, as wide as
+the least power of 2 whose square holds them, so a row of padding at most) read by the
 line shader at each segment's first point (`Line_program`, mode 2), as the points are.
 The fragment shader then places the pattern along the segment's quad from the segment's
 start distance, clamped to the segment (the round joins and caps of the capsules stay
