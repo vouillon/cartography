@@ -4,7 +4,7 @@
 import argparse
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import io
 import math
@@ -14,6 +14,7 @@ from queue import SimpleQueue
 import struct
 import subprocess
 import tempfile
+from threading import local
 
 import numpy as np
 from osgeo import gdal
@@ -146,8 +147,8 @@ def warp(paths, hi):
     return warped
 
 
-def read_window(warped, x0, y0, width, height):
-    """Read each virtual warp block with the same bounds in every window.
+def read_blocks(warped, x0, y0, grid, stripe=0, stripes=1):
+    """Fill a disjoint stripe of complete GDAL block rows in a window.
 
     GDAL may combine blocks in a large RasterIO request. The resulting
     Lanczos values can differ by a few float32 ULPs between windows,
@@ -155,17 +156,44 @@ def read_window(warped, x0, y0, width, height):
     """
     band = warped.GetRasterBand(1)
     bw, bh = band.GetBlockSize()
-    grid = np.empty((height, width), dtype=np.float32)
-    for y in range(y0//bh*bh, y0+height, bh):
+    height, width = grid.shape
+    first = y0//bh
+    rows = (y0+height+bh-1)//bh - first
+    start = first + rows*stripe//stripes
+    stop = first + rows*(stripe+1)//stripes
+    for y in range(start*bh, stop*bh, bh):
         top, bottom = max(y, y0), min(y+bh, y0+height)
         for x in range(x0//bw*bw, x0+width, bw):
             left, right = max(x, x0), min(x+bw, x0+width)
             block = band.ReadAsArray(x, y, min(bw, band.XSize-x), min(bh, band.YSize-y))
             grid[top-y0:bottom-y0, left-x0:right-x0] = block[top-y:bottom-y, left-x:right-x]
-    return grid
 
 
-def tiles(paths, bbox, lo, hi, *, planning=False, bounds=None):
+@contextmanager
+def window_reader(paths, hi, jobs):
+    """One private GDAL warp per reader, one shared output grid per window."""
+    state = local()
+
+    def fill(x, y, grid, i):
+        if not hasattr(state, "warped"):
+            state.warped = warp(paths, hi)
+        read_blocks(state.warped, x, y, grid, i, jobs)
+
+    def read(x, y, width, height):
+        grid = np.empty((height, width), dtype=np.float32)
+        if jobs == 1:
+            fill(x, y, grid, 0)
+        else:
+            pending = [pool.submit(fill, x, y, grid, i) for i in range(jobs)]
+            for task in pending:
+                task.result()
+        return grid
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        yield read
+
+
+def tiles(paths, bbox, lo, hi, *, planning=False, bounds=None, warp_jobs=1):
     requested = region_bounds(bbox, lo, hi) if bounds is None else bounds
     # Each overlap depends on at most the eight immediate neighbours at
     # its own zoom. Include diagonals for the four-way corner decisions.
@@ -182,14 +210,14 @@ def tiles(paths, bbox, lo, hi, *, planning=False, bounds=None):
     block = (math.isqrt(MAX_SAMPLES) - 2*margin - 1) // pitch
     if block < 1:
         raise ValueError("zoom span too large, raise --min-zoom")
-    warped = warp(paths, hi)
-    for top in range(t, b, block):
-        for left in range(l, r, block):
-            width, height = min(block, r-left), min(block, b-top)
-            x0, y0 = left*pitch-margin, top*pitch-margin
-            grid = read_window(warped, x0+WARP_PAD, y0+WARP_PAD,
-                               width*pitch+2*margin+1, height*pitch+2*margin+1)
-            yield from pyramid(grid, x0, y0, bounds, lo, requested)
+    with window_reader(paths, hi, warp_jobs) as read:
+        for top in range(t, b, block):
+            for left in range(l, r, block):
+                width, height = min(block, r-left), min(block, b-top)
+                x0, y0 = left*pitch-margin, top*pitch-margin
+                grid = read(x0+WARP_PAD, y0+WARP_PAD,
+                            width*pitch+2*margin+1, height*pitch+2*margin+1)
+                yield from pyramid(grid, x0, y0, bounds, lo, requested)
 
 
 def pyramid(grid, x0, y0, bounds, lo, requested):
@@ -409,7 +437,7 @@ def common_edges(grid, xyz, steps):
 
 def source_tiles(args, *, planning=False, bounds=None):
     return tiles(args.sources, args.bbox, args.min_zoom, args.max_zoom,
-                 planning=planning, bounds=bounds)
+                 planning=planning, bounds=bounds, warp_jobs=getattr(args, "warp_jobs", 1))
 
 
 def planned_sources(args, plan, bounds=None):
@@ -497,7 +525,7 @@ def encode_tile(encoder, grid, steps, roundtrip=False):
 
 
 def encoded_tiles(encoder, jobs, tiles):
-    """Keep GDAL on the caller thread and bound the queue of detached rasters."""
+    """Bound the queue of detached rasters passed to the Rust encoders."""
     workers = SimpleQueue()
 
     def encode(xyz, data, steps):
@@ -600,6 +628,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--jobs", "-j", type=int, default=min(4, os.cpu_count() or 1),
                         help="persistent encoder workers (default: %(default)s)")
+    parser.add_argument("--warp-jobs", type=int, default=1,
+                        help="independent GDAL readers sharing each output window (default: 1)")
     parser.add_argument("--shard-dir", type=Path,
                         help="checkpoint completed regional shards here and reuse them on the next run")
     parser.add_argument("--step", default="rough",
@@ -612,6 +642,8 @@ def main():
     args, encoder = region_args(parser)
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.warp_jobs < 1:
+        parser.error("--warp-jobs must be positive")
     if args.hybrid_policy and args.step not in HYBRIDS:
         parser.error("--hybrid-policy requires --step hybrid or hybrid2")
     args.hybrid_policy = args.hybrid_policy or "balanced"

@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 import struct
 import tempfile
+from threading import Barrier, get_ident
 import unittest
 from unittest.mock import Mock, patch
 
@@ -13,8 +14,8 @@ from osgeo import gdal
 
 import shards
 from build import (WORLD, archive, build_region, common_edges, glo30_grid, gradient_squared,
-                   hybrid_steps, mosaic, plan_steps, planned_tiles, read_window, region_bounds,
-                   tile_id, tiles, vertical_step, write_archive)
+                   hybrid_steps, mosaic, plan_steps, planned_tiles, read_blocks, region_bounds,
+                   tile_id, tiles, vertical_step, window_reader, write_archive)
 from compare import contour_bands, lowland_steps, shape, spline
 
 
@@ -269,8 +270,10 @@ class Builder(unittest.TestCase):
 
         warped = Mock()
         warped.GetRasterBand.return_value = Band()
-        left = read_window(warped, 3, 2, 9, 8)
-        right = read_window(warped, 7, 3, 10, 8)
+        left, right = np.empty((8, 9), np.float32), np.empty((8, 10), np.float32)
+        read_blocks(warped, 3, 2, left)
+        for i in range(4):
+            read_blocks(warped, 7, 3, right, i, 4)
         np.testing.assert_array_equal(left, data[2:10, 3:12])
         np.testing.assert_array_equal(right, data[3:, 7:])
         np.testing.assert_array_equal(left[1:, 4:], right[:-1, :5])
@@ -278,6 +281,31 @@ class Builder(unittest.TestCase):
         for x, y, width, height in calls:
             self.assertEqual((x % 8, y % 4), (0, 0))
             self.assertEqual((width, height), (min(8, 17-x), min(4, 11-y)))
+
+    def test_parallel_window_ownership(self):
+        # Force two concurrent tasks, even on a single-core runner.
+        # Neither the GDAL handle nor its lifetime can span threads.
+        ready = Barrier(2, timeout=5)
+
+        def fill(owner, x, y, grid, stripe, stripes):
+            ready.wait()
+            self.assertEqual(owner, get_ident())
+            grid[stripe::stripes] = x + stripe
+
+        with patch("build.warp", side_effect=lambda *_: get_ident()) as create, \
+                patch("build.read_blocks", side_effect=fill):
+            with window_reader([], 12, 2) as read:
+                for x in (2, 4):
+                    grid = read(x, 0, 3, 5)
+                    np.testing.assert_array_equal(grid[0::2], x)
+                    np.testing.assert_array_equal(grid[1::2], x+1)
+            self.assertEqual(create.call_count, 2)
+
+    def test_parallel_window_failure(self):
+        with patch("build.warp", side_effect=RuntimeError("source unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "source unavailable"):
+                with window_reader([], 12, 2) as read:
+                    read(0, 0, 512, 512)
 
     def test_vertex_alignment(self):
         # A plane sampled exactly at z10 vertices around the world centre.
@@ -292,14 +320,15 @@ class Builder(unittest.TestCase):
         raster.GetRasterBand(1).WriteArray(x-550 + 2*(y-550))
         raster = None
         try:
-            def read():
-                return dict(tiles([path], (-0.01, -0.01, 0.01, 0.01), 9, 10))
-            grids = read()
+            def read(jobs):
+                return dict(tiles([path], (-0.01, -0.01, 0.01, 0.01), 9, 10, warp_jobs=jobs))
+            grids = read(1)
             with patch("build.MAX_SAMPLES", 600**2):
-                windows = read()
-            self.assertEqual(grids.keys(), windows.keys())
-            for key, grid in grids.items():
-                np.testing.assert_array_equal(grid, windows[key])
+                for jobs in (1, 2, 3):
+                    windows = read(jobs)
+                    self.assertEqual(grids.keys(), windows.keys())
+                    for key, grid in grids.items():
+                        np.testing.assert_array_equal(grid, windows[key])
         finally:
             gdal.Unlink(path)
         self.assertEqual(len(grids), 8)

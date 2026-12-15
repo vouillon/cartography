@@ -182,9 +182,17 @@ rights reserved.
 
 Rebuild the release encoder before using the updated builder. By default
 it runs up to four persistent Rust processes. Set `--jobs N` to choose
-the number of workers, including `--jobs 1` for serial encoding. The
-builder keeps GDAL on the main thread, queues at most two tiles per
-worker, and writes the final archive in Hilbert order.
+the number of encoders, including `--jobs 1` for serial encoding. The
+builder queues at most two tiles per encoder and writes the final
+archive in Hilbert order.
+
+GDAL reads run on the main thread by default. Try `--warp-jobs 2` for
+a large region on a multicore machine. Each reader owns a private warp
+and fills a separate group of block rows in the same float32 window.
+The builder waits for every group before filtering or choosing precision.
+Extra readers require more memory for GDAL datasets and caches. Small
+regions may spend more time opening the sources than they save on reads.
+Use `--warp-jobs 1 --jobs 1` for serial reads and encoding.
 
 For resumable builds add `--shard-dir` to the build command. For example,
 with the same inputs as above, run
@@ -198,10 +206,10 @@ python3 dem-rs/build.py --bbox 9.40 47.035 9.68 47.29 \
 ```
 
 Rerun the command after an interruption. Completed shards are reused
-after a checksum check. Changing the job count or output file preserves
-reuse. The cache key includes each shard's tile bounds, precision profile,
-ordered local inputs and their GDAL sidecars, builder and encoder contents,
-and GDAL and NumPy versions. Input files are hashed on every run. Only
+after a checksum check. Changing either worker count or the output file
+preserves reuse. The cache key includes each shard's tile bounds,
+precision profile, ordered local inputs and their GDAL sidecars, builder
+and encoder contents, and GDAL and NumPy versions. Input files are hashed on every run. Only
 the final `.dempack` is needed by the viewer.
 
 The builder checkpoints regions of up to 16×16 tiles at the finest zoom
@@ -289,14 +297,25 @@ manual alignment, automatic alignment, checkpointing and checkpoint replay.
 
 | Full regional build | Elapsed | Peak summed RSS |
 | --- | ---: | ---: |
-| Original GeoTIFFs, automatic alignment | 301 s | 1,792 MiB |
-| Manually prepared N50 strip | 239 s | 1,765 MiB |
+| Original GeoTIFFs, one reader | 301 s | 1,792 MiB |
+| Original GeoTIFFs, two readers | 272 s | 2,161 MiB |
+| Manually prepared N50 strip, one reader | 239 s | 1,765 MiB |
 
 These are single runs with GDAL 3.13 and four encoder workers. They
 exclude downloading inputs and, for the manual case, preparing the strip.
 The timing difference does not isolate the cost of alignment. Memory
 was sampled every 100 ms across the builder and its workers, counting
 shared pages once per process.
+
+The two-reader archive also matched byte for byte. To check the timing
+gap, a smaller 69-tile build crossing 50° N (`--bbox 7.89 49.85 8.35 50.2`)
+ran in the order prepared, automatic, automatic with two readers, then
+in reverse. All six archives matched. Mean elapsed times were 8.90 s,
+8.13 s and 7.94 s respectively. The two automatic runs with one reader
+spent 7.45 s on average opening the warp and reading its window, including
+0.10 s to set up the warp. The earlier slowdown with automatic alignment
+did not repeat here. A second reader raised mean CPU time from 9.13 s
+to 13.29 s for little elapsed time benefit on this small region.
 
 All eight payloads from an independent build at
 `--bbox 8.42 48.97 8.46 48.99` matched the larger pack.
