@@ -55,7 +55,9 @@ use crate::cells::{
 };
 use crate::customize::{EDGE, How, NO_HOW, Pair, Up, is_mid, relax};
 use crate::route::{Kind, Route, RouteError, part};
-use crate::snap::{Segments, Snap, SnapTree, box_d2, may_hold};
+use crate::snap::{
+    EMPTY, FANOUT, Snap, SnapTree, better, box_d2, grow, may_hold, point_segment, tie,
+};
 use crate::{Error, INF, INVALID};
 use alloc::boxed::Box;
 use alloc::vec;
@@ -179,8 +181,8 @@ struct GeomPart {
     /// Extent of its points, union of its edges' snapping masks.
     bbox: [f32; 4],
     mask: u32,
-    /// The tree and the edge of each segment, once built.
-    tree: Option<(SnapTree, Vec<u32>)>,
+    /// The tree, once built.
+    tree: Option<SnapTree>,
     bytes: usize,
 }
 
@@ -257,32 +259,72 @@ impl Part {
     }
 }
 
-/// A geometry chunk's segments as the snapping tree sees them.
-struct GeomSegs<'p> {
-    g: &'p Geom<'static>,
-    seg_edge: &'p [u32],
+/// The snapping tree of a geometry chunk: a leaf per [`FANOUT`] edges, in
+/// the chunk's order (Hilbert order of the edges' midpoints), its box the
+/// extent of their points, its mask the union of their masks. Checks that
+/// the points lie in the chunk's box (`bbox`).
+fn build_tree(g: &Geom, bbox: &[f32; 4], pts: &mut Vec<[f32; 2]>) -> Result<SnapTree, Error> {
+    let ne = g.count();
+    let nl = ne.div_ceil(FANOUT);
+    let (mut boxes, mut masks) = (Vec::with_capacity(nl), Vec::with_capacity(nl));
+    for j in 0..nl {
+        let (e0, e1) = (j * FANOUT, ((j + 1) * FANOUT).min(ne));
+        pts.clear();
+        g.edges_xy(e0 as u32, e1 as u32, pts)?;
+        let b = pts.iter().fold(EMPTY, |b, p| grow(b, p[0], p[1]));
+        if b[0] < bbox[0] || b[1] < bbox[1] || b[2] > bbox[2] || b[3] > bbox[3] {
+            return Err(Error::Invalid("a point outside its geometry chunk's box"));
+        }
+        boxes.push(b);
+        masks.push((e0..e1).fold(0, |m, e| m | g.edge_mask(e as u32)));
+    }
+    Ok(SnapTree::from_leaves(boxes, masks))
 }
 
-impl Segments for GeomSegs<'_> {
-    fn count(&self) -> usize {
-        self.g.snap_seg.len()
+/// Tests the segments of the edges of leaf `leaf` of a geometry chunk's
+/// tree open to metric bit `mask` against `best` (ties: [`tie`] of the
+/// monolithic edge id and the segment's index in its edge).
+#[allow(clippy::too_many_arguments)]
+fn snap_leaf(
+    g: &Geom,
+    leaf: usize,
+    mask: u32,
+    px: f64,
+    py: f64,
+    max_d2: f64,
+    pts: &mut Vec<[f32; 2]>,
+    best: &mut Option<Snap>,
+) -> Result<(), Error> {
+    let (e0, e1) = (leaf * FANOUT, ((leaf + 1) * FANOUT).min(g.count()));
+    pts.clear();
+    g.edges_xy(e0 as u32, e1 as u32, pts)?;
+    let mut at = 0usize;
+    for e in e0 as u32..e1 as u32 {
+        let n = g.point_count(e) as usize;
+        let ps = &pts[at..at + n];
+        at += n;
+        if g.edge_mask(e) & mask == 0 {
+            continue;
+        }
+        let id = g.edge_id[e as usize];
+        for k in 0..n - 1 {
+            let ([ax, ay], [bx, by]) = (ps[k], ps[k + 1]);
+            let (d2, t, x, y) = point_segment(px, py, ax as f64, ay as f64, bx as f64, by as f64);
+            let key = tie(id, k as u32);
+            if d2 <= max_d2 && better(d2, key, best) {
+                *best = Some(Snap {
+                    seg: k as u32,
+                    tie: key,
+                    edge: e,
+                    t,
+                    x,
+                    y,
+                    d2,
+                });
+            }
+        }
     }
-    fn first_point(&self, i: usize) -> u32 {
-        self.g.snap_seg[i]
-    }
-    fn xy(&self, p: u32) -> (f64, f64) {
-        self.g.point_xy(p)
-    }
-    fn edge(&self, i: usize) -> u32 {
-        self.seg_edge[i]
-    }
-    fn mask(&self, i: usize) -> u32 {
-        self.g.mask[self.seg_edge[i] as usize]
-    }
-    fn tie(&self, i: usize) -> u32 {
-        let e = self.seg_edge[i] as usize;
-        self.g.point[e] + (self.g.snap_seg[i] - self.g.shape_first[e])
-    }
+    Ok(())
 }
 
 /// Builds the derived topology of a part. `boundary` maps boundary handles
@@ -508,6 +550,8 @@ pub struct CellRouter {
     polyline: Vec<f32>,
     /// Scratch of [`CellRouter::snap`]: the geometry chunks to search.
     snap_cand: Vec<(f64, u32)>,
+    /// Scratch: the points of the edges being snapped to or written.
+    pts: Vec<[f32; 2]>,
     /// Tree nodes visited by the last query.
     pub visited: u32,
     /// Snapping trees built so far (one per geometry chunk a snap reached).
@@ -563,6 +607,7 @@ impl CellRouter {
             path: Vec::new(),
             polyline: Vec::new(),
             snap_cand: Vec::new(),
+            pts: Vec::new(),
             visited: 0,
             trees_built: 0,
             mf,
@@ -672,6 +717,17 @@ impl CellRouter {
             + 12 * self.path.capacity()
             + 4 * self.polyline.capacity()
             + 16 * self.snap_cand.capacity()
+            + 8 * self.pts.capacity()
+    }
+
+    /// Drops the snapping trees built so far (benchmarks: the next snaps
+    /// build them again).
+    pub fn drop_snap_trees(&mut self) {
+        for gp in self.geoms.iter_mut().flatten() {
+            if let Some(t) = gp.tree.take() {
+                gp.bytes -= t.bytes();
+            }
+        }
     }
 
     /// Selects the hybrid mode (default contributions of unloaded cells),
@@ -1854,12 +1910,13 @@ impl CellRouter {
         (self.geom(part.geom[i]), local)
     }
 
-    fn fraction(g: &Geom, edge: u32, seg: u32, t: f64) -> f64 {
+    /// Fraction of an edge (its points `ps`) at `t` on its segment `seg`,
+    /// as the monolithic router computes it.
+    fn fraction(ps: &[[f32; 2]], seg: u32, t: f64) -> f64 {
         let (mut before, mut at, mut total) = (0.0, 0.0, 0.0);
-        let r = g.points(edge);
-        for k in r.start..r.end - 1 {
-            let (ax, ay) = g.point_xy(k);
-            let (bx, by) = g.point_xy(k + 1);
+        for k in 0..ps.len() as u32 - 1 {
+            let (ax, ay) = (ps[k as usize][0] as f64, ps[k as usize][1] as f64);
+            let (bx, by) = (ps[k as usize + 1][0] as f64, ps[k as usize + 1][1] as f64);
             let l = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt();
             if k < seg {
                 before += l;
@@ -1931,22 +1988,22 @@ impl CellRouter {
                 break;
             }
             let gp = self.geoms[q as usize].as_mut().expect("loaded geometry");
+            let pts = &mut self.pts;
+            let inconsistent = |_| CellError::Route(RouteError::Inconsistent);
             if gp.tree.is_none() {
-                let seg_edge =
-                    gp.g.segment_edges()
-                        .map_err(|_| CellError::Route(RouteError::Inconsistent))?;
-                let tree = SnapTree::new(&GeomSegs {
-                    g: &gp.g,
-                    seg_edge: &seg_edge,
-                });
-                gp.bytes += tree.bytes() + 4 * seg_edge.len();
-                gp.tree = Some((tree, seg_edge));
+                let tree = build_tree(&gp.g, &gp.bbox, pts).map_err(inconsistent)?;
+                gp.bytes += tree.bytes();
+                gp.tree = Some(tree);
                 self.trees_built += 1;
             }
-            let (tree, seg_edge) = gp.tree.as_mut().expect("built");
-            let segs = GeomSegs { g: &gp.g, seg_edge };
+            let tree = gp.tree.as_mut().expect("built");
+            let g: &Geom = &gp.g;
             let before = best.map(|s| (s.d2.to_bits(), s.tie));
-            best = tree.nearest_from(&segs, k, x, y, max_d2, best);
+            best = tree
+                .search(k, x, y, max_d2, best, |leaf, best| {
+                    snap_leaf(g, leaf, 1 << k, x, y, max_d2, pts, best)
+                })
+                .map_err(inconsistent)?;
             if best.map(|s| (s.d2.to_bits(), s.tie)) != before {
                 best_geom = q;
             }
@@ -1997,7 +2054,14 @@ impl CellRouter {
             .binary_search(&best_geom)
             .expect("geometry of the part");
         let edge = part.geom_first[i] + snap.edge;
-        let frac = Self::fraction(self.geom(best_geom), snap.edge, snap.seg, snap.t);
+        let mut pts = core::mem::take(&mut self.pts);
+        pts.clear();
+        let r = self
+            .geom(best_geom)
+            .edges_xy(snap.edge, snap.edge + 1, &mut pts);
+        let frac = Self::fraction(&pts, snap.seg, snap.t);
+        self.pts = pts;
+        r.map_err(|_| CellError::Route(RouteError::Inconsistent))?;
         self.endpoints[slot] = Some(CEndpoint {
             qx: x,
             qy: y,
@@ -2011,7 +2075,8 @@ impl CellRouter {
         Ok(SnapResult::Found)
     }
 
-    /// The global edge id, segment id and end ranks of a snapped endpoint.
+    /// The global edge id, the segment's index in its edge and the end ranks
+    /// of a snapped endpoint.
     pub fn endpoint_ids(&self, e: &CEndpoint) -> (u32, u32, u32, u32) {
         let part = self.part(e.part);
         let edges = part.edges();
@@ -2022,7 +2087,7 @@ impl CellRouter {
         );
         (
             part.edge_id[i],
-            e.snap.tie,
+            e.snap.seg,
             self.rank_of(s),
             self.rank_of(t),
         )
@@ -2138,12 +2203,14 @@ impl CellRouter {
             route.arcs = self.unpack(k)? as u32;
         }
         let mut buf = core::mem::take(&mut self.polyline);
+        let mut pts = core::mem::take(&mut self.pts);
         let mut out = Poly {
             buf: &mut buf,
             n: 0,
         };
         let r = self.write_polyline(
             &mut out,
+            &mut pts,
             &s,
             &t,
             route.kind,
@@ -2153,15 +2220,18 @@ impl CellRouter {
         );
         route.points = out.n as u32;
         self.polyline = buf;
+        self.pts = pts;
         route.length_dm = r?.min(u64::from(INF - 1)) as u32;
         Ok(route)
     }
 
-    /// Writes the polyline of a route and returns its length (dm).
+    /// Writes the polyline of a route and returns its length (dm): the
+    /// points of the edges on the route only (each decoded into `pts`).
     #[allow(clippy::too_many_arguments)]
     fn write_polyline(
         &self,
         out: &mut Poly,
+        pts: &mut Vec<[f32; 2]>,
         s: &CEndpoint,
         t: &CEndpoint,
         kind: Kind,
@@ -2169,69 +2239,74 @@ impl CellRouter {
         entry: usize,
         arcs: usize,
     ) -> Result<u64, CellError> {
+        let inconsistent = |_| CellError::Route(RouteError::Inconsistent);
         let (gs, gt) = (self.geom(s.geom), self.geom(t.geom));
         let (es, et) = (s.snap.edge, t.snap.edge);
         let len = |g: &Geom, i: u32, x: f64| u64::from(part(g.len[i as usize], x));
         let mut length;
         out.push(s.snap.x, s.snap.y)?;
+        pts.clear();
+        gs.edges_xy(es, es + 1, pts).map_err(inconsistent)?;
         if kind == Kind::Direct {
             length = len(gs, es, (t.frac - s.frac).abs());
             if exit == 0 {
                 for p in s.snap.seg + 1..=t.snap.seg {
-                    out.point(gs, p)?;
+                    out.point(pts, p)?;
                 }
             } else {
                 let mut p = s.snap.seg;
                 while p > t.snap.seg {
-                    out.point(gs, p)?;
+                    out.point(pts, p)?;
                     p -= 1;
                 }
             }
             out.push(t.snap.x, t.snap.y)?;
             return Ok(length);
         }
-        let rs = gs.points(es);
         if exit == 0 {
             length = len(gs, es, 1.0 - s.frac);
-            for p in s.snap.seg + 1..rs.end {
-                out.point(gs, p)?;
+            for p in s.snap.seg + 1..pts.len() as u32 {
+                out.point(pts, p)?;
             }
         } else {
             length = len(gs, es, s.frac);
             let mut p = s.snap.seg + 1;
-            while p > rs.start {
+            while p > 0 {
                 p -= 1;
-                out.point(gs, p)?;
+                out.point(pts, p)?;
             }
         }
         for pe in &self.path[..arcs] {
             let (g, e) = self.edge_geom(pe.part, pe.edge);
             length += u64::from(g.len[e as usize]);
-            let r = g.points(e);
+            pts.clear();
+            g.edges_xy(e, e + 1, pts).map_err(inconsistent)?;
+            let n = pts.len() as u32;
             if pe.along {
-                for p in r.start + 1..r.end {
-                    out.point(g, p)?;
+                for p in 1..n {
+                    out.point(pts, p)?;
                 }
             } else {
-                let mut p = r.end - 1;
-                while p > r.start {
+                let mut p = n - 1;
+                while p > 0 {
                     p -= 1;
-                    out.point(g, p)?;
+                    out.point(pts, p)?;
                 }
             }
         }
-        let rt = gt.points(et);
+        pts.clear();
+        gt.edges_xy(et, et + 1, pts).map_err(inconsistent)?;
         if entry == 0 {
             length += len(gt, et, t.frac);
-            for p in rt.start + 1..=t.snap.seg {
-                out.point(gt, p)?;
+            for p in 1..=t.snap.seg {
+                out.point(pts, p)?;
             }
         } else {
             length += len(gt, et, 1.0 - t.frac);
-            let mut p = rt.end - 1;
+            let mut p = pts.len() as u32 - 1;
             while p > t.snap.seg + 1 {
                 p -= 1;
-                out.point(gt, p)?;
+                out.point(pts, p)?;
             }
         }
         out.push(t.snap.x, t.snap.y)?;
@@ -2337,9 +2412,9 @@ impl Poly<'_> {
     }
 
     #[inline]
-    fn point(&mut self, g: &Geom, p: u32) -> Result<(), CellError> {
-        let (x, y) = g.point_xy(p);
-        self.push(x, y)
+    fn point(&mut self, pts: &[[f32; 2]], p: u32) -> Result<(), CellError> {
+        let [x, y] = pts[p as usize];
+        self.push(x as f64, y as f64)
     }
 }
 

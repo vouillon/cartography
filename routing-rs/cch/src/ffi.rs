@@ -92,9 +92,9 @@ use crate::route::{Kind, Route, RouteError, Router};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI32, Ordering};
 
-/// Version of this interface, in `out[OUT_VERSION]`. 3: on a cell handle
-/// `rt_snap` and `rt_route` may allocate, and `rt_route` may move the
-/// polyline arena.
+/// Version of this interface, in `out[OUT_VERSION]`. 3 (cell pack format 6):
+/// on a cell handle `rt_snap` and `rt_route` may allocate and `rt_route` may
+/// move the polyline arena; `SNAP_SEG` is the segment's index in its edge.
 pub const ABI_VERSION: u32 = 3;
 
 /// Status: success.
@@ -172,7 +172,8 @@ pub const SNAP_QX: usize = 2;
 pub const SNAP_QY: usize = 3;
 /// Edge.
 pub const SNAP_EDGE: usize = 4;
-/// Segment (its first point).
+/// Segment: its index in its edge (ABI 3; the index of its first point in
+/// the monolithic pack's `shape_xy` in ABI 2).
 pub const SNAP_SEG: usize = 5;
 /// Position on the segment.
 pub const SNAP_T: usize = 6;
@@ -719,13 +720,17 @@ pub unsafe extern "C" fn rt_snap(
             Ok(true) => {
                 let e = r.endpoints[slot as usize].unwrap_or_default();
                 let [u, v] = r.pack.edge_ends[e.snap.edge as usize];
+                // The segment's index in its edge (ABI 3; its first point's
+                // index in the pack before): the cell pack has no global
+                // point numbering.
+                let seg = e.snap.seg - r.pack.shape_first[e.snap.edge as usize];
                 Ok(Some([
                     1.0,
                     e.qx,
                     e.qy,
                     e.metric as f64,
                     e.snap.edge as f64,
-                    e.snap.seg as f64,
+                    seg as f64,
                     e.snap.t,
                     e.snap.x,
                     e.snap.y,

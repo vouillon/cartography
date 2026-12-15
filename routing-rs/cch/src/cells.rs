@@ -24,8 +24,8 @@
 //! # Geometry
 //!
 //! The *key* of an edge is its part in each group it belongs to (none for
-//! the others); a *geometry chunk* (shape, snapping segments, length, id of
-//! the edges of one key) is needed by exactly one part of each group of its
+//! the others); a *geometry chunk* (shape, length, id and snapping mask of
+//! the edges of one key, in Hilbert order of their midpoints) is needed by exactly one part of each group of its
 //! key, and a part needs exactly the geometry chunks whose key names it: a
 //! client routing with one group never fetches another group's structure,
 //! nor the geometry of edges outside its group. A geometry chunk is stored
@@ -132,8 +132,11 @@
 //! | `e_flags`     | u8   | E      | bit 0: the source is the lower end of the arc; bit 1: open forward to some profile of the group; bit 2: backward |
 //! | `e_w:<prof>`  | u32  | 2 E    | per profile of the group: travel time forward, backward (`0xFFFFFFFF`: closed) |
 //!
-//! **Geometry** (magic `OSMRGEOM`), `E` edges, `P` shape points, `S`
-//! segments:
+//! **Geometry** (magic `OSMRGEOM`), `E` edges (in Hilbert order of the
+//! centres of their extents: the snapping tree of a chunk, built by the
+//! runtime on the first snap that reaches it, has a leaf per 16 edges in
+//! this order), `P` shape points; every segment of every edge can be
+//! snapped to:
 //!
 //! | name          | type | count  | content |
 //! | :------------ | :--- | :----- | :------ |
@@ -141,10 +144,8 @@
 //! | `e_len`       | u32  | E      | length, decimetres |
 //! | `e_mask`      | u32  | E      | metrics that may snap to it (bit k: metric k; as the monolithic pack derives it) |
 //! | `e_id`        | u32  | E      | the edge's id in the monolithic pack |
-//! | `e_point`     | u32  | E      | the index of its first shape point in the monolithic pack |
 //! | `shape_first` | u32  | E + 1  | offsets of the edges' points |
 //! | `shape_xy`    | f32  | 2 P    | shapes, frame coordinates |
-//! | `snap_seg`    | u32  | S      | snappable segments (index of their first point), Hilbert order |
 //!
 //! Metrics are the profiles, then the length metric (`e_len` where an arc
 //! exists in that direction, on the arcs of its group), as in the
@@ -716,14 +717,10 @@ pub struct Geom<'a> {
     pub mask: Cow<'a, [u32]>,
     /// Monolithic edge ids.
     pub edge_id: Cow<'a, [u32]>,
-    /// Monolithic first point of each edge.
-    pub point: Cow<'a, [u32]>,
     /// Shape offsets.
     pub shape_first: Cow<'a, [u32]>,
     /// Shapes.
     pub shape_xy: Cow<'a, [f32]>,
-    /// Snappable segments.
-    pub snap_seg: Cow<'a, [u32]>,
 }
 
 impl<'a> Geom<'a> {
@@ -740,10 +737,8 @@ impl<'a> Geom<'a> {
             len: c.u32s("e_len", Some(ne))?,
             mask: c.u32s("e_mask", Some(ne))?,
             edge_id: c.u32s("e_id", Some(ne))?,
-            point: c.u32s("e_point", Some(ne))?,
             shape_first: c.u32s("shape_first", Some(ne + 1))?,
             shape_xy: c.f32s("shape_xy", None)?,
-            snap_seg: c.u32s("snap_seg", None)?,
         };
         if !g.shape_xy.len().is_multiple_of(2) {
             return Err(Error::BadSection("shape_xy"));
@@ -756,7 +751,7 @@ impl<'a> Geom<'a> {
         if g.shape_xy.iter().any(|v| !v.is_finite()) {
             return Err(Error::Invalid("shape coordinate not finite"));
         }
-        if g.point.iter().any(|&p| p >= INVALID / 2) || np >= (INVALID / 2) as usize {
+        if np >= (INVALID / 2) as usize {
             return Err(Error::Invalid("points"));
         }
         Ok(g)
@@ -767,33 +762,27 @@ impl<'a> Geom<'a> {
         self.len.len()
     }
 
-    /// Point range of edge `e`.
+    /// Number of points of edge `e`.
     #[inline]
-    pub fn points(&self, e: u32) -> core::ops::Range<u32> {
-        self.shape_first[e as usize]..self.shape_first[e as usize + 1]
+    pub fn point_count(&self, e: u32) -> u32 {
+        self.shape_first[e as usize + 1] - self.shape_first[e as usize]
     }
 
-    /// Point `i`.
+    /// The metrics that may snap to edge `e`.
     #[inline]
-    pub fn point_xy(&self, i: u32) -> (f64, f64) {
-        (
-            self.shape_xy[2 * i as usize] as f64,
-            self.shape_xy[2 * i as usize + 1] as f64,
-        )
+    pub fn edge_mask(&self, e: u32) -> u32 {
+        self.mask[e as usize]
     }
 
-    /// Edge of each snappable segment (checks them).
-    pub fn segment_edges(&self) -> Result<Vec<u32>, Error> {
-        let ne = self.count();
-        let mut out = Vec::with_capacity(self.snap_seg.len());
-        for &s in self.snap_seg.iter() {
-            let e = self.shape_first.partition_point(|&f| f <= s);
-            if e == 0 || e > ne || s + 1 >= self.shape_first[e] {
-                return Err(Error::Invalid("snap_seg: not a segment of an edge"));
-            }
-            out.push((e - 1) as u32);
-        }
-        Ok(out)
+    /// Appends the points of edges `e0..e1` (in order, each edge's in
+    /// order) to `out`.
+    pub fn edges_xy(&self, e0: u32, e1: u32, out: &mut Vec<[f32; 2]>) -> Result<(), Error> {
+        let (a, b) = (
+            self.shape_first[e0 as usize] as usize,
+            self.shape_first[e1 as usize] as usize,
+        );
+        out.extend_from_slice(&self.shape_xy.as_chunks::<2>().0[a..b]);
+        Ok(())
     }
 }
 

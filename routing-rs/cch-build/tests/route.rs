@@ -150,8 +150,9 @@ fn check_snap(
             assert_eq!(st, OK, "snap ({x}, {y}) metric {k}");
             assert_eq!(rec[SNAP_FOUND], 1.0);
             assert_eq!(
-                rec[SNAP_SEG], s.seg as f64,
-                "snap ({x}, {y}) metric {k}: segment"
+                rec[SNAP_SEG],
+                (s.seg - pack.shape_first[s.edge as usize]) as f64,
+                "snap ({x}, {y}) metric {k}: segment in its edge"
             );
             assert_eq!(rec[SNAP_EDGE], s.edge as f64);
             assert_eq!((rec[SNAP_T], rec[SNAP_X], rec[SNAP_Y]), (s.t, s.x, s.y));
