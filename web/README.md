@@ -826,6 +826,44 @@ a standalone base draw by 0.073 on average per RGBA channel on a
 0–255 scale. With labels enabled, the overview, perimeter, rim and
 hole all reproduced their online pixels with the server stopped.
 
+#### Full Steg source coverage
+
+The following build uses all 40 km² of the original 2 m raster. Its
+edges fall inside a 3 × 4 rectangle of z13 tiles, so this test exercises
+the source boundary without cutting any artificial holes. Both output
+packs use the same rectangle and inputs.
+
+```sh
+cargo build --offline --release --manifest-path dem-rs/Cargo.toml
+dir=_build-relief/lidar
+python3 dem-rs/masked.py web/data/swiss-wide.dempack "$dir/steg-egm2008.tif" \
+  --bbox 9.52 47.09 9.60 47.17 --warp-jobs 2 --jobs 4 --out "$dir/region-dense.dempack"
+python3 dem-rs/masked.py web/data/swiss-wide.dempack "$dir/steg-egm2008.tif" \
+  --bbox 9.52 47.09 9.60 47.17 --warp-jobs 2 --jobs 4 --sparse --out "$dir/region-sparse.dempack"
+node dem-rs/tests/pack.mjs "$dir/region-sparse.dempack" "$dir/region-dense.dempack"
+```
+
+| Output | Tiles | Pack bytes | Exact shared edges |
+| --- | ---: | ---: | ---: |
+| Dense | 261 | 5,487,412 | 463/463 |
+| Sparse | 115 | 3,037,223 | 186/186 |
+
+Omitting 24 z14 and 122 z15 tiles saved 44.7% on this extent. All
+retained payloads matched the dense build byte for byte. The saving
+depends on how much of the tile rectangle the source covers.
+
+The masked builder uses the same persistent encoders and optional
+parallel GDAL readers as `build.py`. For radii above four finest-grid
+texels the native encoder computes exact squared Euclidean distances
+in two linear passes. The builder still applies the same smoothstep.
+Rebuild the release binary before using this path.
+
+On the local test machine, three alternating sparse builds took a
+median 8.84 s with the previous builder and 5.35 s with two readers
+and four encoders. Peak resident memory across the runs rose from
+291 to 310 MiB. The default uses one reader to limit memory use.
+One, two and four readers produced identical archives.
+
 ### Building adjoining regions
 
 Use the same ordered source mosaic, maximum zoom, encoder settings and

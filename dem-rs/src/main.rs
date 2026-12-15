@@ -1,4 +1,5 @@
 //! Native tile filter for build.py. Quantize before rebasing to keep gutters exact.
+mod distance;
 use dem::{BLOCK, N, SIZE, decode, encode, encode_blocks};
 use std::io::{self, BufRead, Read, Write};
 
@@ -6,6 +7,9 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     let mut input = io::stdin().lock();
     let mut out = io::BufWriter::new(io::stdout().lock());
+    if args.next_if(|s| s == "--distance").is_some() {
+        return distance::run(args, input, out);
+    }
     if args.next_if(|s| s == "--decode").is_some() {
         if args.next().is_some() {
             return Err(io::Error::other("unexpected arguments after --decode"));

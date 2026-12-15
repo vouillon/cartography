@@ -11,28 +11,35 @@ import tempfile
 import numpy as np
 from osgeo import gdal
 
-from build import WARP_PAD, common_edges, encode_tile, plan_steps, reduce_axis, window_reader
+from build import WARP_PAD, common_edges, encoded_tiles, plan_steps, reduce_axis, window_reader
 from dempack import region_bounds, tile_id, write_archive
 from extract import Directory
 from overlay import grid, payload, reduced, weights
 
 
-def feather(valid, radius):
+def feather(valid, radius, encoder=None):
     """Smoothstep of exact Euclidean distance to the nearest missing vertex.
 
-    The capped horizontal pass and bounded vertical search make independent
-    windows with a radius-sized halo agree, including at diagonal seams.
+    Compute squared distances before taking square roots so both paths
+    agree exactly, even at diagonal seams between independent windows.
     """
     if valid.all() or not valid.any():
         return valid.astype(np.float32)
-    x = np.arange(valid.shape[1], dtype=np.int32)
-    west = np.maximum.accumulate(np.where(valid, -radius, x), axis=1)
-    east = np.minimum.accumulate(np.where(valid, len(x)+radius, x)[:, ::-1], axis=1)[:, ::-1]
-    across = np.minimum(np.minimum(x-west, east-x), radius)**2
-    best = across.copy()
-    for dy in range(1, min(radius, len(valid))):
-        np.minimum(best[dy:], across[:-dy]+dy*dy, out=best[dy:])
-        np.minimum(best[:-dy], across[dy:]+dy*dy, out=best[:-dy])
+    if encoder is not None and radius > 4:
+        h, w = valid.shape
+        data = subprocess.check_output([encoder, "--distance", str(w), str(h), str(radius)],
+                                       input=valid.tobytes())
+        best = np.frombuffer(data, "<u2").reshape(valid.shape)
+    else:
+        # For small radii a few NumPy passes avoid a process launch.
+        x = np.arange(valid.shape[1], dtype=np.int32)
+        west = np.maximum.accumulate(np.where(valid, -radius, x), axis=1)
+        east = np.minimum.accumulate(np.where(valid, len(x)+radius, x)[:, ::-1], axis=1)[:, ::-1]
+        across = np.minimum(np.minimum(x-west, east-x), radius)**2
+        best = across.copy()
+        for dy in range(1, min(radius, len(valid))):
+            np.minimum(best[dy:], across[:-dy]+dy*dy, out=best[dy:])
+            np.minimum(best[:-dy], across[dy:]+dy*dy, out=best[:-dy])
     t = np.sqrt(best.astype(np.float32))/radius
     return t*t*(3-2*t)
 
@@ -70,7 +77,7 @@ def masked_steps(a, weight, z):
     return steps
 
 
-def patch(read, first, hi, x, y, width):
+def patch(read, first, hi, x, y, width, encoder=None):
     """One first-detail tile, descendants and filter support in world coordinates."""
     scale = 1 << (hi-first)
     radius = width*scale
@@ -80,7 +87,7 @@ def patch(read, first, hi, x, y, width):
     source = read(x*256*scale+start, y*256*scale+start, size, size)
     valid = np.isfinite(source)
     crop = np.s_[radius:-radius, radius:-radius]
-    weight = feather(valid, radius)[crop]
+    weight = feather(valid, radius, encoder)[crop]
     mass = valid[crop].astype(np.float32)
     numerator = np.where(valid[crop], source[crop], 0.)
     for z in range(hi, first-1, -1):
@@ -98,9 +105,12 @@ def patch(read, first, hi, x, y, width):
             scale //= 2
 
 
-def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False):
+def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False,
+          jobs=1, warp_jobs=1):
     if out.exists() and any(out.samefile(path) for path in [base, *sources] if Path(path).exists()):
         raise ValueError("output must differ from the input files")
+    if jobs < 1 or warp_jobs < 1:
+        raise ValueError("worker counts must be positive")
     if not 1 <= levels <= 3 or not 1 <= width <= 32:
         raise ValueError("expected 1–3 override levels and a feather width of 1–32")
     with base.open("rb") as coarse, tempfile.TemporaryDirectory(dir=out.parent) as scratch:
@@ -122,10 +132,10 @@ def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False)
             steps = {}
             covered = False
             left, top, right, bottom = footprint
-            with window_reader(sources, hi, 1) as read:
+            with window_reader(sources, hi, warp_jobs) as read:
                 for y in range(top, bottom):
                     for x in range(left, right):
-                        for xyz, num, mass, w in patch(read, first, hi, x, y, width):
+                        for xyz, num, mass, w in patch(read, first, hi, x, y, width, encoder):
                             z = xyz[0]
                             if z == first:
                                 # Fixed records in row-major order for the lower zooms.
@@ -170,17 +180,19 @@ def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False)
                         a = merge(parent, field(0), field(1), w)
                         if sparse and np.all(np.abs(a-parent) < 0.125):
                             continue
-                        yield tile_id(z, x, y), encode_tile(encoder, a, np.array([[0.25]]))
+                        yield (z, x, y), a, np.array([[0.25]])
             samples.seek(0)
             for xyz, plan in steps.items():
                 a = np.frombuffer(samples.read(260*260*4), np.float32).reshape(260, 260)
-                yield tile_id(*xyz), encode_tile(encoder, common_edges(a, xyz, steps), plan)
+                yield xyz, common_edges(a, xyz, steps), plan
 
         tmp = Path(scratch)/out.name
         with tmp.open("wb") as target, tempfile.TemporaryFile(dir=scratch) as samples, \
                 tempfile.TemporaryFile(dir=scratch) as components:
             outer = tuple(v << (hi-first) for v in footprint) if sparse else None
-            write_archive(target, records(samples, components), first-levels, hi,
+            encoded = encoded_tiles(encoder, jobs, records(samples, components))
+            blobs = ((tile_id(*xyz), blob) for xyz, blob, _ in encoded)
+            write_archive(target, blobs, first-levels, hi,
                           scratch=scratch, footprint=outer)
         tmp.replace(out)
 
@@ -191,6 +203,9 @@ def main():
     parser.add_argument("sources", nargs="+")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("WEST","SOUTH","EAST","NORTH"))
+    parser.add_argument("--jobs", "-j", type=int, default=min(4, os.cpu_count() or 1),
+                        help="persistent encoder workers (default: %(default)s)")
+    parser.add_argument("--warp-jobs", type=int, default=1, help="parallel GDAL readers per window")
     parser.add_argument("--levels", type=int, default=3, help="lower overrides (1–3)")
     parser.add_argument("--max-zoom", type=int, default=15)
     parser.add_argument("--sparse", action="store_true", help="omit empty detail and unchanged overrides")
@@ -200,7 +215,8 @@ def main():
     target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).parent/"target"))
     try:
         build(args.base, args.sources, args.out, args.bbox, args.levels, args.max_zoom,
-              args.feather, target/"release"/"dem", sparse=args.sparse)
+              args.feather, target/"release"/"dem", sparse=args.sparse,
+              jobs=args.jobs, warp_jobs=args.warp_jobs)
     except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     print(f"{args.out}: {args.out.stat().st_size:,} bytes")

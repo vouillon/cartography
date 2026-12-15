@@ -1,6 +1,7 @@
 """Coverage, subdivision and edge checks independent of the Steg downloads."""
 
 from contextlib import nullcontext
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -14,6 +15,13 @@ from dempack import archive, tile_id
 from extract import Directory
 from masked import build, feather, masked_steps, merge, patch, refine
 from overlay import payload, reduced
+
+ENCODER = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).parent/"target"))/"release"/"dem"
+
+
+def flat_tiles(encoder, jobs, records):
+    for xyz, _, steps in records:
+        yield xyz, payload(None, 1 << 63), steps
 
 
 class Masked(unittest.TestCase):
@@ -29,7 +37,8 @@ class Masked(unittest.TestCase):
             ds.GetRasterBand(1).SetNoDataValue(-9999)
             ds.GetRasterBand(1).Fill(-9999)
             ds = None
-            with mock_patch("masked.grid", return_value=np.zeros((260, 260))):
+            with mock_patch("masked.grid", return_value=np.zeros((260, 260))), \
+                    mock_patch("masked.encoded_tiles", flat_tiles):
                 with self.assertRaisesRegex(ValueError, "no valid detail"):
                     build(base, [str(src)], out, (-99, 38, -92, 45), 1, 1, 24, None)
             self.assertEqual(out.read_bytes(), b"keep")
@@ -48,9 +57,8 @@ class Masked(unittest.TestCase):
             bbox = (-179, -84, 179, 84)
             with mock_patch("masked.window_reader", return_value=nullcontext(read)), \
                     mock_patch("masked.grid", return_value=np.zeros((260, 260))), \
-                    mock_patch("masked.encode_tile", return_value=flat) as encode:
+                    mock_patch("masked.encoded_tiles", flat_tiles):
                 build(base, [], out, bbox, 1, 1, 24, None, sparse=True)
-                self.assertEqual(encode.call_count, 1)
             with out.open("rb") as f:
                 directory = Directory(f)
                 index, _, _ = directory.select(bbox, 0, 1, allow_sparse=True)
@@ -66,6 +74,16 @@ class Masked(unittest.TestCase):
             t = distance/7
             np.testing.assert_allclose(feather(distance>0, 7), t*t*(3-2*t), atol=1e-6)
         np.testing.assert_array_equal(feather(x<0, 7), 0.)
+
+    @unittest.skipUnless(ENCODER.is_file(), "build the native release encoder for parity checks")
+    def test_native_feather_matches_numpy(self):
+        rng = np.random.default_rng(42)
+        y, x = np.indices((321, 275))
+        for valid in (rng.random(x.shape) > 0.02, (x-106)**2 + (y-142)**2 > 33**2,
+                      y > x//3, x == 0):
+            for radius in (5, 24, 96, 128):
+                np.testing.assert_array_equal(feather(valid, radius, ENCODER),
+                                              feather(valid, radius))
 
     def test_subdivision(self):
         def sample(a, x, y):

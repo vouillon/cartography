@@ -1,4 +1,5 @@
 // Exercise the same directory reader and wasm module as the viewer.
+// Pass a matching dense build as the second file to check sparse payloads.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
@@ -58,6 +59,29 @@ function edgeStep(t, block) {
   return tile.step * (1 << shift(tile, block));
 }
 const {tiles, slices} = read(bytes);
+if (process.argv[3]) {
+  const dense = Uint8Array.from(readFileSync(process.argv[3]));
+  const full = directory(dense.buffer);
+  const sparse = directory(bytes.buffer);
+  assert(sparse.footprint && !full.footprint);
+  assert.equal(sparse.min, full.min);
+  assert.equal(sparse.max, full.max);
+  const key = t => [t.z,t.x,t.y].join('/');
+  const payload = (data, {offset,len}) => data.subarray(offset,offset+len);
+  const remaining = new Map(full.tiles.map(t => [key(t),full.blobs[t.index]]));
+  for (const tile of tiles) {
+    const ref = remaining.get(key(tile));
+    assert(ref, 'missing dense counterpart for '+key(tile));
+    assert.deepEqual(payload(bytes,sparse.blobs[tile.index]),payload(dense,ref),key(tile));
+    remaining.delete(key(tile));
+  }
+  const omitted = {};
+  for (const k of remaining.keys()) {
+    const z = k.split('/')[0];
+    omitted[z] = (omitted[z] || 0)+1;
+  }
+  console.log(tiles.length,'identical non-flat payloads, omitted by zoom',omitted);
+}
 function height(tile, x, y) {
   const {base, step, samples} = slices[tile.index];
   return base + step * samples[260*y+x];
