@@ -1,0 +1,8 @@
+; The physics of map motion after input (web/inertia/): frame-rate independence,
+; thresholds, stopping times, wheel easing and classification.
+
+(test
+ (name test_inertia)
+ (libraries inertia)
+ (flags
+  (:standard -open Prelude -alert ++poly)))

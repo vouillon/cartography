@@ -1,0 +1,114 @@
+module I = Inertia
+
+type ease = {
+  e : I.Wheel.ease;
+  mutable centre : float * float;
+  mutable anchor : float * float;  (** The frame point kept under [screen]. *)
+  mutable screen : float * float;
+}
+
+type t = {
+  cam : Camera.t;
+  extent : float * float * float * float;
+  config : I.config;
+  mutable fling : (I.Fling.t * (float * float)) option;
+  mutable ease : ease option;
+  mutable last : float;  (** The time of the last step. *)
+}
+
+let create cam ~extent config =
+  { cam; extent; config; fling = None; ease = None; last = 0. }
+
+let config m = m.config
+let active m = Option.is_some m.fling || Option.is_some m.ease
+let flinging m = Option.is_some m.fling
+
+let apply_ease m e z =
+  Camera.zoom_to m.cam ~centre:e.centre ~anchor:e.anchor e.screen z
+
+let end_ease m =
+  Option.iter (fun e -> apply_ease m e (I.Wheel.target e.e)) m.ease;
+  m.ease <- None
+
+let stop m =
+  m.fling <- None;
+  m.ease <- None
+
+let finish m =
+  m.fling <- None;
+  end_ease m
+
+let start_clock m time = if not (active m) then m.last <- time
+
+let fling m ~time f ~anchor =
+  end_ease m;
+  m.last <- time;
+  m.fling <- Some (f, anchor)
+
+let wheel_notch m ~time p dz =
+  m.fling <- None;
+  start_clock m time;
+  let c = m.cam in
+  let centre = (c.cx, c.cy) and anchor = Camera.of_screen c p in
+  match m.ease with
+  | Some e ->
+      e.centre <- centre;
+      e.anchor <- anchor;
+      e.screen <- p;
+      I.Wheel.retarget e.e (Camera.clamp_zoom (I.Wheel.target e.e +. dz))
+  | None ->
+      m.ease <-
+        Some
+          {
+            e =
+              I.Wheel.ease m.config ~from:c.zoom
+                ~target:(Camera.clamp_zoom (c.zoom +. dz));
+            centre;
+            anchor;
+            screen = p;
+          }
+
+(* A fling's pan, then its zoom about its anchor. The view centre does not leave
+   the map's extent: an axis that would take it further out stops. *)
+let step_fling m f anchor dt =
+  let c = m.cam in
+  let dx, dy, dz = I.Fling.step f dt in
+  let ox = c.cx and oy = c.cy in
+  Camera.pan c ~dx ~dy;
+  let x0, y0, x1, y1 = m.extent in
+  if c.cx >. x1 && c.cx >. ox then begin
+    c.cx <- Float.max ox x1;
+    I.Fling.stop_x f
+  end
+  else if c.cx <. x0 && c.cx <. ox then begin
+    c.cx <- Float.min ox x0;
+    I.Fling.stop_x f
+  end;
+  if c.cy >. y1 && c.cy >. oy then begin
+    c.cy <- Float.max oy y1;
+    I.Fling.stop_y f
+  end
+  else if c.cy <. y0 && c.cy <. oy then begin
+    c.cy <- Float.min oy y0;
+    I.Fling.stop_y f
+  end;
+  if dz <>. 0. then begin
+    let z = c.zoom +. dz in
+    if z >=. Camera.max_zoom || z <=. Camera.min_zoom then I.Fling.stop_zoom f;
+    Camera.zoom_at c anchor dz
+  end
+
+let step m ts =
+  let dt = Float.min I.max_step (Float.max 0. (ts -. m.last)) in
+  m.last <- Float.max m.last ts;
+  (match m.fling with
+  | Some (f, anchor) ->
+      step_fling m f anchor dt;
+      if not (I.Fling.moving f) then m.fling <- None
+  | None -> ());
+  (match m.ease with
+  | Some e ->
+      apply_ease m e (I.Wheel.step e.e dt);
+      if I.Wheel.finished e.e then m.ease <- None
+  | None -> ());
+  active m

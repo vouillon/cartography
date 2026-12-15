@@ -8,7 +8,7 @@
  (modes js wasm)
  (flags
   (:standard -open Prelude -alert ++poly))
- (libraries js_of_ocaml map_format)
+ (libraries js_of_ocaml map_format inertia)
  (wasm_of_ocaml
   (flags --pretty))
  (preprocess

@@ -43,6 +43,14 @@
 //      dash / (dash + gap), the mean distance between dash starts within 25% of the
 //      period (in device pixels: dpr times the pattern, at an integer zoom), no dash or
 //      gap longer than twice its nominal length.
+//  { "kind": "order", "map": ..., "view": [lon, lat, zoom], "size": [w, h], "params": ["", "chunkbudget=1"],
+//    "max_early": 2, "min_labels": 8 }
+//      The map of the view before its labels (chunk_loader.mli, "Fetching"), with the
+//      offline store (store=1, whatever OSM_NG_STORE says) and a budget: loads the view,
+//      waits until settled, empties the cache (benchmark mode, cold: the index pages stay)
+//      and loads the view again from the store. At most max_early of its label chunks
+//      (at least min_labels) may be read while some of its geometry is not loaded
+//      (earlyLabels); all are read, and labels are shown.
 // "equivalence" also takes "points": [[lon, lat, [r, g, b], what, min_zoom], ...]: known
 // colours that both renderers must show there (e.g. sea and land).
 // Prints a report; exit 1 on failure, 2 without a browser.
@@ -361,6 +369,44 @@ async function tiers(cdp, su) {
   }
 }
 
+// The map of the view before its label chunks: on a reload from the store, the label
+// chunks (hundreds at a dense view since points of interest) went first and only tier 0
+// was drawn meanwhile. The cold reload is the benchmark's (the index pages stay loaded,
+// so the view's geometry is known from the start, as when the pages come before the
+// chunks; a map whose label chunks are in the manifest and geometry in pages, as this
+// test map, reads its label chunks first on a fresh page, while the pages load).
+async function order(cdp, su) {
+  const [lon, lat, zoom] = su.view;
+  const [w, h] = su.size || [800, 600];
+  report.push(`order: ${su.map} at ${lon}, ${lat}, z ${zoom} (${w}x${h}), the map of the view before its labels`);
+  for (const params of su.params || ['']) {
+    const page = await open(cdp, plan.base, `map=${su.map}&routing=0&store=1${params ? '&' + params : ''}&view=${lon},${lat},${zoom}`, w, h);
+    const s = page.sessionId;
+    if (!(await evaluate(cdp, s, '__map.settled(120000)'))) fail(`order ${params}: first load not settled`);
+    // The store writes what it received in the background.
+    await sleep(500);
+    const a = await evaluate(cdp, s, '__map.stats()');
+    await evaluate(cdp, s, `__map.bench({ name: 'order', path: [[${lon}, ${lat}, ${zoom}]], frames: 30, mode: 'cold' })`);
+    if (!(await evaluate(cdp, s, '__map.settled(60000)'))) fail(`order ${params}: not settled`);
+    const b = await evaluate(cdp, s, '__map.stats()');
+    const ls = await evaluate(cdp, s, '__map.labelStats()');
+    const reads = b.labelReads - a.labelReads, early = b.earlyLabels - a.earlyLabels;
+    note(`${params || 'default budget'}: ${b.visible} chunks visible, ${b.labelChunks} label chunks; reloaded from the store ` +
+      `(${b.requests - a.requests} HTTP requests): ${reads} label chunks read, ${early} of them before the view's geometry was loaded ` +
+      `(first load: ${a.earlyLabels} of ${a.labelReads}); ${ls.placed} labels placed`);
+    // A chunk not yet written to the store would come from the server, in another order.
+    if (b.requests > a.requests) fail(`order ${params}: ${b.requests - a.requests} HTTP requests on the reload: not all from the store (a precondition, not the order)`);
+    if (b.labelChunks < su.min_labels) fail(`order ${params}: ${b.labelChunks} label chunks in the view: the view does not exercise the order`);
+    if (reads < b.labelChunks) fail(`order ${params}: ${reads} label chunks read of ${b.labelChunks}`);
+    if (early > su.max_early) fail(`order ${params}: ${early} label chunks read before the view's geometry was loaded (at most ${su.max_early})`);
+    if (!(ls.placed > 0)) fail(`order ${params}: no label shown`);
+    if (!b.complete) fail(`order ${params}: not complete`);
+    const errs = await errorsOf(cdp, page);
+    if (errs.length) fail(`order ${params}: errors ${JSON.stringify(errs).slice(0, 400)}`);
+    await page.detach();
+  }
+}
+
 // ---- Main ----
 
 let browser = null;
@@ -390,6 +436,7 @@ try {
     else if (su.kind === 'compare') await compareAny(browser.cdp, su);
     else if (su.kind === 'tiers') await tiers(browser.cdp, su);
     else if (su.kind === 'dashes') await dashes(browser.cdp, su);
+    else if (su.kind === 'order') await order(browser.cdp, su);
   }
 } finally {
   await stop(browser);

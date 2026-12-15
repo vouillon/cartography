@@ -48,17 +48,52 @@ periods per line: the pattern starts at each line's first point; below, "Dashed
 strokes"), `labels=0` (no labels: none fetched
 nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full),
 `chunkbudget=MS` (ms of chunk reading and uploading per frame, the rest queued for the
-next frames, those in the view first; default 16; 0: none, every chunk of an answer at once;
+next frames in the order of the requests, the geometry in the view first; default 16;
+0: none, every chunk of an answer at once;
 `chunk_loader.mli`, "Budget"), `uploadcheck=1` (`getError` after each chunk uploaded, to
 tell which upload made a WebGL error; off by default: each call waits for the GPU
 process, about 2 ms per chunk on a phone and 8 to 9 ms right after a frame, and errors
 are found anyway by the renderer's periodic check and `__map.errors()`),
 `rangemax=BYTES` (the longest request of coalesced chunks, default 1048576), and `bench=PATH` with `benchmode=warm|cold`, `frames=N` and
-`benchdetail=1` (the benchmark mode, below).
+`benchdetail=1` (the benchmark mode, below). Inertia (below): `inertia=0` (none: a
+release stops the map dead and a wheel notch zooms at once, as before),
+`flingdecay=MS` (the time constant of a pan fling, default 300), `pinchdecay=MS` (of a
+pinch's, default 200), `wheelease=MS` (a wheel notch's ease, default 150; 0: none).
 
 Controls: drag to pan, wheel or pinch to zoom around the cursor, double-click to zoom
 in. The overlay shows the zoom, draw calls, triangles and segments drawn, the mean CPU
 time to issue a frame (last 60 frames), and the load timings.
+
+**Inertia** (December 15, 2026; `web/inertia/inertia.mli`, the physics, pure and tested
+natively by `test/inertia/`; `web/motion.mli`, applied to the camera). On release, a
+drag keeps going at the pointer's velocity (a least-squares slope over the last 100 ms
+of events, coalesced events included, with their timestamps) and slows down: the speed
+decays exponentially (time constant 300 ms) towards -50 px/s and the fling ends when
+it reaches 0, so that a release at v px/ms travels v·300 - 15·ln(1 + v/0.05) px: 254 px
+in 0.9 s at 1 px/ms, 1134 px in 1.3 s at the cap of 4 px/ms. No fling under 0.15 px/ms,
+after the pointer stood still for 50 ms before the release, after a click (press and
+release within 4 pixels: it places a routing point as before), a marker drag, or a
+`pointercancel`. A pinch flings the same way, its pan and its zoom rate (from 0.8 to 6
+levels per second), with a 200 ms time constant, the zoom about the pinch's last centre;
+two fingers lifted within 100 ms of each other count as the pinch's end, and when one
+finger stays the samples restart (no jump, no fling at the pinch's velocity). A wheel
+notch eases the zoom to its target in 150 ms (ease-out cubic), the point under the
+cursor fixed; notches during the ease add to the target, which is exactly the zoom a
+direct step would reach (and the view too, for one notch). A wheel event is a notch when
+it is a line or page delta, or a pixel delta of at least 50 px or a multiple of
+4.000244140625 px (Chrome on macOS's wheel, from memory; the deltas of real wheels were
+not measured here, only CDP's synthetic events: a high-resolution wheel with smaller
+deltas stays direct); it is
+applied at once (as before) when ctrlKey is set (a trackpad pinch), when it has a
+horizontal delta, when it is a smaller pixel delta (a trackpad's stream), or within 200
+ms of such an event (a trackpad's momentum). The motion is integrated in closed form
+from the frames' timestamps (the same distance and end at any frame rate), each step
+capped at 50 ms (a stall slows it rather than teleports it). A press stops it at once
+(and is then no click); so do a wheel event (a fling), a window resize, a hidden tab and
+every scripted move (`__map.setView`, `bench`, the benchmark mode), which therefore stay
+exact. A fling stops on an axis where the view centre would leave the map's extent, and
+its zoom at the zoom limits. Frames are requested only while something moves: the page
+is idle again once the motion ends.
 
 ## Shaded relief and contours (regional prototype)
 
@@ -1104,8 +1139,11 @@ OSM id, and one range per draw group (class, layering bucket).
 `osm/render/format/chunk_policy.mli`, shared with the native tests): the tier from the
 zoom with 0.3 levels of hysteresis; the chunks of the view (plus 10% on each side) by a
 walk of the manifest's tree, and those of tier 0; missing ones fetched by HTTP range,
-adjacent ones coalesced (gaps up to 32 kB, up to 1 MB per request), tier 0 first then
-nearest first, 6 requests at a time, aborted when none of their chunks is wanted any
+adjacent ones coalesced (gaps up to 32 kB, up to 1 MB per request), tier 0 first, then
+the geometry in the view, its label chunks, the geometry of the margin and its label
+chunks, nearest first within each (the map of the view before its labels: at zoom 14 over
+Paris, 445 label chunks delayed the map of a reload by 0.6 s), 6 requests at a
+time, aborted when none of their chunks is wanted any
 more; each chunk read in place from the response and uploaded (points texture, element
 buffer), then the response dropped; an LRU of uploaded chunks bounded in GPU bytes
 (default 96 MB, `cache=MB`), never evicting what is wanted or drawn. Until all the
@@ -1908,6 +1946,13 @@ dune exec --build-dir _build-web ./test/render/shared_edges.exe -- DB [WORK_DB]
                                                  # boundaries shared between area features, per tier
 ```
 
+`test/inertia/test_inertia` (native, `dune test ./test/inertia`): flings travel the same
+distance and stop at the same time at 120 Hz, 60 Hz, 30 fps and irregular frames; the
+distances and times of the closed form; the speed cap; no fling under the thresholds,
+after a still pointer or when disabled; velocity from irregular, dense and noisy
+samples, the window, a sample out of order; wheel easing monotonic and exact, notches
+adding to the target, and the notch and trackpad rule.
+
 `test/render/test_codec` (native): fixed cases (holes, pinches, apart components, rings
 stored backwards, skipped points; refusals: a vertex inside, overlapping or repeated
 vertices), QCheck polygons triangulated by `Spatial_geom.Triangulate` (stars with holes,
@@ -2009,7 +2054,11 @@ December 10 data the pan needed a single request); four views on fresh pages
 (bytes, requests, time to the settled frame, GPU time by timer queries, CPU time) for
 each fill path and at two canvas sizes; the two fill paths compared pixel by pixel;
 the four views with `chunkbudget=1` (chunks spread over frames) against `chunkbudget=0`, pixel
-for pixel once settled; tiers 1 and 2 against the full data (measured only); a dashed
+for pixel once settled; tiers 1 and 2 against the full data (measured only); the map of
+the view before its labels: the city at zoom 14 reloaded from the offline store (the
+benchmark's cold mode, with the default budget and with 1 ms), at most 2 of its 14 label
+chunks read before its geometry is loaded (`earlyLabels` in `__map.stats()`; 14 with the
+order of before), and labels shown (`ONLY=order` runs this suite alone); a dashed
 track crossing a shattering cell border, sampled along its path at dpr 1 and 2.625:
 found solid with `dash=0` at 90% of the samples, then dashes and gaps alternating with
 the pattern's share and period (within 0.15 and 25%), none twice its length. The
@@ -2045,7 +2094,14 @@ software GL), and fails on a console or WebGL error, a blank canvas, copied sect
 a drag or wheel zoom (real input events) that does not keep the point under the cursor
 in place, or, at device pixel ratio 2, a drawing buffer that does not double or does not
 follow a window resize. It also loads the js_of_ocaml build. It prints `SKIP` when no
-headless browser starts. Pinch zoom is not tested.
+headless browser starts. It then runs `web/test/inertia.mjs` on Monaco's chunked map
+(with routing when `monaco.routing` is there): flings through real mouse and touch events
+(exact event times; distances against the closed form; at rest in time), no fling after
+a pause, a press stopping a fling, clicks and taps placing points without moving the
+map, wheel notches eased to exactly the zoom and view of `inertia=0`, trackpad deltas
+and ctrl+wheel applied at once, scripted moves stopping a fling, pinch flings anchored at
+their centre, two fingers then one without a jump or a fling, `inertia=0` as before,
+and no frame drawn for a second once everything is still.
 
 `web/test/reference.sh DB` (DB: the Monaco database the pack was built from) takes
 three `hud=0` screenshots of Monaco (whole, harbour, street level) and runs
@@ -2070,7 +2126,7 @@ error otherwise):
 | `project(lon, lat)` | CSS pixel `[x, y]` (from the top left) of a point, with the camera used by the shaders |
 | `unproject(x, y)` | `[lon, lat]` |
 | `setView(lon, lat, zoom)` | moves and draws now |
-| `stats()` | zoom, draw calls, triangles, segments, mean frame time, frames drawn, buffer sizes, device pixel ratio, drawing buffer size; chunked maps: tier, chunks visible, loaded, in flight and drawn, cache and fetched bytes, requests, aborted, uploads and their time (and decoding), complete, fallback tier |
+| `stats()` | zoom, draw calls, triangles, segments, mean frame time, frames drawn, buffer sizes, device pixel ratio, drawing buffer size; chunked maps: tier, chunks visible, loaded, in flight and drawn, cache and fetched bytes, requests, aborted, uploads and their time (and decoding), complete, fallback tier, label chunks of the view (`labelChunks`, `labelsComplete`), label chunks read (`labelReads`) and of them before the view's geometry was loaded (`earlyLabels`) |
 | `pixelStats()` | draws, reads the canvas back in the same task, returns the share of non-background pixels and the number of distinct colours |
 | `bench(n)` | draws `n` frames, each forced to completion by reading a pixel back; mean milliseconds |
 | `bench(name \| { name, path, frames, mode })` | the benchmark mode (above): a promise of the result, also left in `benchResult` |
@@ -2080,6 +2136,7 @@ error otherwise):
 | `errors()` | WebGL errors and failures recorded |
 | `zeroCopy` | the vertex Bigarray is a view of the fetched `ArrayBuffer` (chunked map: a function, for the last chunk read) |
 | `renderer` | the GPU (`WEBGL_debug_renderer_info`) |
+| `moving()` | a fling or a wheel ease is in progress |
 | `readCanvas()` | draws, returns `{ width, height, rgba }` (base64, bottom row first) |
 | `gpuBench(n)` | a promise of `{ ms: [...] }`: GPU time of `n` frames (`EXT_disjoint_timer_query_webgl2`), or `null` |
 | `settled(timeout)` | chunked map: a promise, true once the view's chunks (label chunks included) are loaded, nothing is in flight, the labels of the current zoom's step are shown (laid out by a drawn frame: the hook advances the placement itself, and asks for a frame) and no label is fading |
@@ -2109,7 +2166,9 @@ error otherwise):
   (`map_format`) also holds the chunk (`map_chunk.mli`), the manifest
   (`map_manifest.mli`) and the client's policies (`chunk_policy.mli`).
 - `web/`: `gl` (WebGL2 helpers), `pack_source` (typed-array views of the fetched
-  file), `camera` (view and projection), `line_program` (the stroke program),
+  file), `camera` (view and projection), `inertia/` and `motion` (flings and wheel
+  easing: the physics, a library tested natively, and its application to the camera),
+  `line_program` (the stroke program),
   `overlay` (route and markers), `renderer` (M6a: programs, buffers, draw calls),
   `chunk_renderer` and `chunk_loader` (M6b), `tri_wasm` (the Rust triangle decoder) and
   `bench` (the benchmark mode, M6c), `serve.py` (static server with ranges), `hud`, `routing` (the wasm routing runtime: instantiation, export calls,
