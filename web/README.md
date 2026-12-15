@@ -1185,8 +1185,10 @@ full tier into runs at way junctions), so a dash spans each cut whole, with no p
 jump; a line's ends at junctions are drawn. Without fitting the pattern starts at each
 piece and is cut at its end (a half dash or odd gap at each cut). The price: periods
 vary from piece to piece (at most a factor 1.5 for a piece of 1.5 periods, a few
-percent for long pieces), and a ring stroked by two areas (a boundary between two
-communes) is drawn twice with two periods: out of phase where they differ.
+percent for long pieces), and a boundary between two areas (two communes) is stroked
+twice, once per ring: in phase where both rings' pieces run between the same cuts, out of
+phase where they do not (not seen in the views examined: commune and national
+boundaries at zooms 13 to 16 show a single regular pattern).
 
 **The style** (December 15): tracks long dashes (6 + 3 px), footways, paths,
 bridleways and corridors short dashes (3 + 2), steps short heavy dashes (2 + 1.5, their
