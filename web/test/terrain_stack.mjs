@@ -26,7 +26,7 @@ try {
   const cdp = new Cdp(browser.ws);
   await cdp.open();
   async function frame(names, {zoom = false, pin = false, offline = false, js = false, bare = false,
-                               view = '9.568,47.119', slots = 4, blended = 0} = {}) {
+                               view = '9.568,47.119', slots = 4, blended = 0, pan = false} = {}) {
     const query = names.map(name => '&dem=' + path(name)).join('') +
       (pin || offline ? '' : '&store=0') + (js ? '&target=js' : '') + (bare ? '&labels=0' : '');
     const page = await openPage(cdp, url + slots + '&view=' + view + ',' + (zoom ? 11.5 : 14.4) + query,
@@ -42,6 +42,9 @@ try {
     const stats = await ev('__map.demStats()');
     assert.equal(stats.fallbacks,0);
     assert.equal(stats.blended,blended,JSON.stringify(stats));
+    assert.equal(stats.blendJobs,bare ? 0 : blended,JSON.stringify(stats));
+    if (bare || !blended) assert.equal(stats.blendedLabels,0);
+    if (pin === 7 || (offline && blended)) assert(stats.blendedLabels>0,JSON.stringify(stats));
     assert(stats.visible && stats.resident <= slots && stats.gaps === stats.labels);
     if (names[0] === 'flat') assert.equal(stats.visible,1,'inline tile did not mask the base');
     if (pin) {
@@ -56,6 +59,17 @@ try {
       assert.equal((await ev('__map.regionPlan()')).missingBytes,0);
     }
     const rgba = Buffer.from(await ev('__map.readCanvas().rgba'),'base64');
+    if (pan) {
+      // Pan to the middle of the feathered strip at high zoom. Every
+      // visible label now needs a corrected anchor. No new tiles are needed.
+      await ev('__map.setView(9.57596,47.119,17.5)');
+      assert(await ev('__map.settled(20000)'));
+      const strip = await ev('__map.demStats()');
+      assert.equal(strip.blendJobs,stats.blendJobs);
+      assert(strip.labels>0 && strip.labels===strip.blendedLabels && strip.gaps===strip.labels,
+             JSON.stringify(strip));
+      console.log('Labels inside the transition after zooming:',strip.labels);
+    }
     if (!offline) assert.deepEqual(page.errors,[]);
     assert.deepEqual(await ev('__map.errors()'),[]);
     await page.detach();
@@ -118,6 +132,7 @@ try {
   exact(await frame(['west','base'],{bare:true,blended:1,js:true}),edge);
   exact(await frame(stack,{js:true}), await frame(['wide'],{js:true}));
   const boundary = await frame(['west','base'],{pin:7,blended:1});
+  exact(await frame(['west','base'],{js:true,blended:1,pan:true}),boundary);
   exact(await frame(stack,{pin:8}),reference);
   const exited = once(server,'exit');
   server.kill();

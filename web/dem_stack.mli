@@ -3,7 +3,7 @@ open Js_of_ocaml
 
 type t
 
-type blend = { parent : int; zoom : int; mask : int }
+type blend = { parent : int; mask : int; u : float; v : float; scale : float }
 (** Coarser payload under a detail tile. Mask bits in order from low to high are
     W, E, N, S, NW, NE, SW, SE, in the detail tile's native grid. *)
 
@@ -50,6 +50,15 @@ val find : t -> int -> int -> int -> int option
 (** Native lookup for resident ancestor fallback. *)
 
 val request : t -> wanted:(int -> bool) -> int list -> unit
+
+val blended_labels :
+  t ->
+  int ->
+  blend ->
+  detail:Typed_array.arrayBuffer Js.t ->
+  parent:Typed_array.arrayBuffer Js.t ->
+  width:float ->
+  Typed_array.float32Array Js.t Promise.t
 
 val region :
   t ->

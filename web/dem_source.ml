@@ -9,6 +9,7 @@ type decoded = {
   step : float;
   samples : Typed_array.uint16Array Js.t;
   labels : Typed_array.float32Array Js.t;
+  payload : Typed_array.arrayBuffer Js.t option;
 }
 
 type blob = { offset : float; len : int; key : string }
@@ -165,46 +166,61 @@ let box z left top right bottom =
       ("bottom", n bottom);
     |]
 
-let query t ~region ?(halo = false) boxes =
+let ask t fields =
   let id = t.next in
   t.next <- id + 1;
   let p, resolve, _ = Promise.with_resolvers () in
   Int_tbl.add t.waiting id resolve;
   post t.worker
-    [|
-      ("query", inj (Js.number_of_float (float id)));
-      ("region", inj (Js.bool region));
-      ("halo", inj (Js.bool halo));
-      ("boxes", inj (Js.array boxes));
-    |]
+    (Array.append [| ("query", inj (Js.number_of_float (float id))) |] fields)
     [||];
   p
   |> Promise.then_ (fun msg ->
       if not (Js.Unsafe.equals (field msg "error") Js.null) then
         Promise.reject
           (Promise.error_of_exn (Failure (Js.to_string (field msg "error"))))
-      else (
-        t.cached <- int msg "cached";
-        t.requests <- int msg "requests";
-        let blobs =
-          Array.map
-            (fun v -> (int v "index", blob v))
-            (Js.to_array (field msg "blobs"))
-        in
-        let pages = Array.map blob (Js.to_array (field msg "pages")) in
-        if not t.whole then
-          Option.iter
-            (fun s ->
-              let keys =
-                Array.fold_left (fun l (_, b) -> b.key :: l) [] blobs
-              in
-              let keys = Array.fold_left (fun l b -> b.key :: l) keys pages in
-              ignore (Store.dataset s ~url:t.url ~identity:t.identity keys))
-            t.store;
-        Promise.resolve
-          ( List.map tile (Js.to_array (field msg "tiles") |> Array.to_list),
-            blobs,
-            pages )))
+      else Promise.resolve msg)
+
+let blended_labels t ~detail ~parent ~x ~y ~scale ~mask ~width =
+  let n f = inj (Js.number_of_float f) in
+  ask t
+    [|
+      ("detail", inj detail);
+      ("parent", inj parent);
+      ("x", n x);
+      ("y", n y);
+      ("scale", n scale);
+      ("mask", n (float mask));
+      ("width", n width);
+    |]
+  |> Promise.map (fun msg -> field msg "labels")
+
+let query t ~region ?(halo = false) boxes =
+  ask t
+    [|
+      ("region", inj (Js.bool region));
+      ("halo", inj (Js.bool halo));
+      ("boxes", inj (Js.array boxes));
+    |]
+  |> Promise.map (fun msg ->
+      t.cached <- int msg "cached";
+      t.requests <- int msg "requests";
+      let blobs =
+        Array.map
+          (fun v -> (int v "index", blob v))
+          (Js.to_array (field msg "blobs"))
+      in
+      let pages = Array.map blob (Js.to_array (field msg "pages")) in
+      if not t.whole then
+        Option.iter
+          (fun s ->
+            let keys = Array.fold_left (fun l (_, b) -> b.key :: l) [] blobs in
+            let keys = Array.fold_left (fun l b -> b.key :: l) keys pages in
+            ignore (Store.dataset s ~url:t.url ~identity:t.identity keys))
+          t.store;
+      ( List.map tile (Js.to_array (field msg "tiles") |> Array.to_list),
+        blobs,
+        pages ))
 
 (* Only one viewport query at a time. If the camera moved while waiting,
    the next frame asks for the latest rectangle. Region downloads use a
@@ -272,6 +288,7 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
                 step = number msg "step";
                 samples = field msg "samples";
                 labels = field msg "labels";
+                payload = Js.Opt.to_option (field msg "payload");
               }
           else begin
             let tiles = Array.map tile (Js.to_array (field msg "tiles")) in
@@ -324,7 +341,7 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
         on_error ("could not load " ^ url);
         Promise.resolve ()))
 
-let request t ~wanted indices =
+let request t ~retain ~wanted indices =
   let descriptors = t.descriptors in
   let lookup i = if t.paged then Int_tbl.find descriptors i else t.blobs.(i) in
   let deliver i buf =
@@ -334,6 +351,7 @@ let request t ~wanted indices =
       let info =
         [|
           index;
+          ("retain", inj (Js.bool retain));
           ("offset", inj (Js.number_of_float b.offset));
           ("len", inj (Js.number_of_float (float b.len)));
         |]

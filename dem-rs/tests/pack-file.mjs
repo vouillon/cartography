@@ -27,3 +27,13 @@ export function inspect(path) {
     closeSync(fd);
   }
 }
+
+// Independent double-precision shader reference, in core texels.
+export function spline({samples,base,step},x,y) {
+  const weights = t => [(1-t)**3, 4-6*t*t+3*t**3, 4-6*(1-t)**2+3*(1-t)**3, t**3];
+  const wx = weights(x%1), wy = weights(y%1);
+  let h = base;
+  for (let j=0;j<4;j++) for (let i=0;i<4;i++)
+    h += step*samples[(Math.floor(y)+1+j)*260+Math.floor(x)+1+i]*wx[i]*wy[j]/36;
+  return h;
+}

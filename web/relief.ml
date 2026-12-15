@@ -175,6 +175,7 @@ type resident = {
   base : float;
   step : float;
   anchors : Typed_array.float32Array Js.t;
+  payload : Typed_array.arrayBuffer Js.t option;
 }
 
 type status =
@@ -184,6 +185,22 @@ type status =
   | Resident of resident
   | Failed
 
+(* Shared payloads can appear in several quadrants with different masks.
+   Include the parent transform and mask in the key, independent of GPU slots. *)
+module Blend_tbl = Hashtbl.Make (struct
+  type t = int * Dem_stack.blend
+
+  let equal a b = Poly.(a = b)
+  let hash = Poly.Hashtbl.hash
+end)
+
+type result =
+  | Computing
+  | Unavailable
+  | Computed of Typed_array.float32Array Js.t
+
+type job = { mutable seen : int; mutable result : result }
+
 type contour = {
   x : float;
   y : float;
@@ -192,6 +209,7 @@ type contour = {
   metres : int;
   span : float;  (** Straight half-span in CSS pixels. *)
   priority : int;
+  blended : bool;
 }
 
 type layer = {
@@ -215,6 +233,10 @@ type layer = {
   parent_uv : [ `vec3 ] WebGL.uniformLocation Js.t;
   parent_height : [ `vec2 ] WebGL.uniformLocation Js.t;
   mutable blended : int;
+  variants : job Blend_tbl.t;
+  mutable generation : int;
+  mutable computing : int;
+  mutable computations : int;
   capacity : int;
   lru : int Lru.t;
   states : status Int_tbl.t;
@@ -303,6 +325,10 @@ let make_layer (gl : Gl.ctx) source capacity =
     parent_uv = uniform "u_parentUV";
     parent_height = uniform "u_parentHeight";
     blended = 0;
+    variants = Blend_tbl.create 16;
+    generation = 0;
+    computing = 0;
+    computations = 0;
     capacity;
     states = Int_tbl.create capacity;
     wanted = Int_tbl.create capacity;
@@ -434,7 +460,14 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
   l.cached <- None;
   Lru.add l.lru d.index ~bytes:1;
   Int_tbl.replace l.states d.index
-    (Resident { slot; base = d.base; step = d.step; anchors = d.labels })
+    (Resident
+       {
+         slot;
+         base = d.base;
+         step = d.step;
+         anchors = d.labels;
+         payload = d.payload;
+       })
 
 let iter_indices f tiles =
   List.iter
@@ -442,6 +475,53 @@ let iter_indices f tiles =
       Option.iter (fun (b : Dem_stack.blend) -> f b.parent) v.blend;
       if v.index >= 0 then f v.index)
     tiles
+
+(* Reuse the compressed inputs held by resident tiles. Limit outstanding
+   worker jobs during fast pans and never block rendering the surface. *)
+let prepare_labels t l =
+  l.generation <- l.generation + 1;
+  let schedule index b detail parent =
+    let key = (index, b) in
+    match Blend_tbl.find_opt l.variants key with
+    | Some job -> (
+        job.seen <- l.generation;
+        match job.result with Computing -> t.settled <- false | _ -> ())
+    | None ->
+        t.settled <- false;
+        if l.computing < 4 then (
+          let job = { seen = l.generation; result = Computing } in
+          Blend_tbl.add l.variants key job;
+          l.computing <- l.computing + 1;
+          l.computations <- l.computations + 1;
+          let finish result =
+            job.result <- result;
+            l.computing <- l.computing - 1;
+            l.cached <- None;
+            t.on_change ()
+          in
+          ignore
+            (Dem_stack.blended_labels l.source index b ~detail ~parent
+               ~width:blend_width
+            |> Promise.map (fun anchors -> finish (Computed anchors))
+            |> Promise.catch (fun _ ->
+                Gl.report "DEM transition labels unavailable";
+                finish Unavailable;
+                Promise.resolve ())))
+  in
+  List.iter
+    (fun (v : Dem_stack.tile) ->
+      match (v.blend, status l v.index) with
+      | Some b, Resident { payload = Some detail; _ } -> (
+          match status l b.parent with
+          | Resident { payload = Some parent; _ } ->
+              schedule v.index b detail parent
+          | _ -> ())
+      | _ -> ())
+    l.visible;
+  if Blend_tbl.length l.variants > l.capacity then
+    Blend_tbl.filter_map_inplace
+      (fun _ job -> if job.seen = l.generation then Some job else None)
+      l.variants
 
 (* A frame first protects its entire target set, then uploads, then resolves
    fallbacks. No asynchronous callback changes texture contents during drawing. *)
@@ -483,7 +563,8 @@ let update t frame cam =
             | Resident _ | Failed -> ())
           l.visible;
       if not (List.is_empty !missing) then
-        Dem_stack.request l.source ~wanted:(wanted l) !missing
+        Dem_stack.request l.source ~wanted:(wanted l) !missing;
+      if ready && cam.zoom >=. 9. then prepare_labels t l
 
 let resolve l (tile : Dem_stack.tile) =
   let lo, _ = Dem_stack.levels l.source in
@@ -514,8 +595,8 @@ let same_view (a : Camera.t) (b : Camera.t) =
   a.cx =. b.cx && a.cy =. b.cy && a.zoom =. b.zoom && a.dpr =. b.dpr
   && a.width =. b.width && a.height =. b.height
 
-(* Worker anchors follow the unblended spline. Do not cut gaps for them
-   where a transition can move their contour. *)
+(* Match the support of detailWeight, also used to suppress stale anchors
+   if the worker cannot produce a corrected set. *)
 let in_transition (b : Dem_stack.blend) x y =
   let near a = Float.min a (256. -. a) <. blend_width in
   let east = if x >. 128. then 1 else 0
@@ -549,25 +630,38 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
                 dz = 0
                 || (a lsl dz) + int_of_float (p *. float (1 lsl dz) /. 256.) = i
               in
-              let get i =
-                Js.float_of_number (Typed_array.unsafe_get r.anchors i)
+              let anchors, corrected =
+                match v.blend with
+                | Some b -> (
+                    match
+                      ( status l b.parent,
+                        Blend_tbl.find_opt l.variants (v.index, b) )
+                    with
+                    | Resident _, Some { result = Computed a; _ } -> (a, true)
+                    | _ -> (r.anchors, false))
+                | None -> (r.anchors, false)
               in
-              for k = 0 to (r.anchors##.length / 7) - 1 do
+              let get i =
+                Js.float_of_number (Typed_array.unsafe_get anchors i)
+              in
+              for k = 0 to (anchors##.length / 7) - 1 do
                 let i = k * 7 in
                 let metres = int_of_float (get (i + 4)) in
                 let grad_per_texel = get (i + 5) in
                 let density =
                   grad_per_texel /. (cell *. ppu *. float interval)
                 in
+                let blended =
+                  match v.blend with
+                  | None -> false
+                  | Some b -> in_transition b (get i) (get (i + 1))
+                in
                 if
                   metres mod interval = 0
                   && density <. 0.075
                   && owns ax v.x (get i)
                   && owns ay v.y (get (i + 1))
-                  && not
-                       (Option.fold ~none:false
-                          ~some:(fun b -> in_transition b (get i) (get (i + 1)))
-                          v.blend)
+                  && (corrected || not blended)
                 then
                   let y = y0 -. (cell *. get (i + 1)) in
                   let merc_y = (y +. frame.origin_y) /. Mercator.radius in
@@ -597,6 +691,7 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
                           metres;
                           span = get (i + 6) *. cell *. ppu;
                           priority;
+                          blended;
                         }
                         :: !labels
               done
@@ -743,10 +838,8 @@ let draw t frame (cam : Camera.t) =
                 | Some b when z = tile.level -> (
                     match status l b.parent with
                     | Resident parent ->
-                        let n = 1 lsl (z - b.zoom) in
-                        let offset i = Js.float (float (i mod n) /. float n) in
-                        gl##uniform3f l.parent_uv (offset ax) (offset ay)
-                          (Js.float (1. /. float n));
+                        gl##uniform3f l.parent_uv (Js.float b.u) (Js.float b.v)
+                          (Js.float b.scale);
                         gl##uniform1i l.parent_slot parent.slot;
                         gl##uniform2f l.parent_height
                           (Js.float (parent.base -. r.base))
@@ -784,6 +877,16 @@ let stats t ~labels =
       ("directoryPages", n pages);
       ("pageRequests", n requests);
       ("labels", n labels);
+      ( "blendedLabels",
+        n
+          (match t.state with
+          | Loaded l ->
+              List.fold_left
+                (fun count ((a : contour), _) ->
+                  if a.blended then count + 1 else count)
+                0 l.gaps
+          | _ -> 0) );
+      ("blendJobs", n (match t.state with Loaded l -> l.computations | _ -> 0));
       ("gaps", n (match t.state with Loaded l -> List.length l.gaps | _ -> 0));
       ("evictions", n evictions);
       ("visible", n visible);
