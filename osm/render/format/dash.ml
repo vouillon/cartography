@@ -38,12 +38,19 @@ let arc_lengths (xy : Map_pack.float32s) ~first ~count (out : Map_pack.float32s)
   done;
   close count
 
-let scale ~zoom = Float.pow 2. (zoom -. Float.round zoom)
+let step_zoom zoom = Float.round zoom
+let scale ~zoom = Float.pow 2. (zoom -. step_zoom zoom)
 
-let period (d : Map_pack.dash) ~dpr ~zoom =
-  (d.dash_px +. d.gap_px) *. dpr *. scale ~zoom
+let lengths (d : Map_pack.dash) ~width =
+  ( Float.max d.dash_px (d.dash_w *. width),
+    Float.max d.gap_px (d.gap_w *. width) )
 
-let fraction (d : Map_pack.dash) = d.dash_px /. (d.dash_px +. d.gap_px)
+let pattern (d : Map_pack.dash) ~width ~dpr ~zoom =
+  let dash, gap =
+    if d.dash_w =. 0. && d.gap_w =. 0. then (d.dash_px, d.gap_px)
+    else lengths d ~width:(width (step_zoom zoom))
+  in
+  ((dash +. gap) *. dpr *. scale ~zoom, dash /. (dash +. gap))
 
 (* As the shader: floor (x + 0.5) for the rounding. *)
 let fitted ~period ~length =

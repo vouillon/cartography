@@ -578,7 +578,9 @@ let as_format3 ?(content_hash = Map_manifest.Blake2b_128) (m : Map_manifest.t) =
 let round32 x = Int32.float_of_bits (Int32.bits_of_float x)
 
 (* Version 10: dashed strokes, with and without the label sets and icons of version 9;
-   older versions read without dashes (their spare slots were written 0). *)
+   older versions read without dashes (their spare slots were written 0). Version 11:
+   dashes with least lengths in widths of their stroke; version 10 read with dashes in
+   pixels alone. *)
 let test_dashes ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
     (m9 : Map_manifest.t) =
   let with_dash ?(layer = 1) d (m : Map_manifest.t) =
@@ -593,43 +595,95 @@ let test_dashes ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
     }
   in
   let dash =
-    Some { Map_pack.dash_px = 6.; gap_px = 3.; round = false; ornament = false }
+    Some
+      {
+        Map_pack.dash_px = 6.;
+        gap_px = 3.;
+        dash_w = 0.;
+        gap_w = 0.;
+        round = false;
+        ornament = false;
+      }
   in
   let dots =
-    Some { Map_pack.dash_px = 0.; gap_px = 2.5; round = true; ornament = false }
+    Some
+      {
+        Map_pack.dash_px = 0.;
+        gap_px = 2.5;
+        dash_w = 0.;
+        gap_w = 0.;
+        round = true;
+        ornament = false;
+      }
   in
   let ties =
-    Some { Map_pack.dash_px = 6.; gap_px = 6.; round = false; ornament = true }
+    Some
+      {
+        Map_pack.dash_px = 6.;
+        gap_px = 6.;
+        dash_w = 0.;
+        gap_w = 0.;
+        round = false;
+        ornament = true;
+      }
+  in
+  let scaled =
+    Some
+      {
+        Map_pack.dash_px = 3.;
+        gap_px = 2.;
+        dash_w = 3.5;
+        gap_w = 1.75;
+        round = false;
+        ornament = false;
+      }
   in
   let round_trip (m : Map_manifest.t) =
     let b = Map_manifest.to_bytes m in
     let r = Map_manifest.read (src_of b) in
     (b, r)
   in
+  let same_dash (x : Map_pack.dash) (y : Map_pack.dash) =
+    x.dash_px = y.dash_px && x.gap_px = y.gap_px && x.dash_w = y.dash_w
+    && x.gap_w = y.gap_w && Bool.equal x.round y.round
+    && Bool.equal x.ornament y.ornament
+  in
   List.iter
-    (fun (name, base, d) ->
+    (fun (name, version, base, d) ->
       let m10 = with_dash d base in
       let b, r = round_trip m10 in
       check
-        ("manifest of version 10 " ^ name ^ ": read back, rewrite identical")
-        (Bytes.get_int32_le b 8 = 10l
-        && Option.equal
-             (fun (x : Map_pack.dash) y ->
-               x.dash_px = y.dash_px && x.gap_px = y.gap_px
-               && Bool.equal x.round y.round
-               && Bool.equal x.ornament y.ornament)
-             r.layers.(1).paint.dash d
+        (Printf.sprintf
+           "manifest of version %ld %s: read back, rewrite identical" version
+           name)
+        (Bytes.get_int32_le b 8 = version
+        && Option.equal same_dash r.layers.(1).paint.dash d
         && Option.is_none r.layers.(0).paint.dash
         && r.extras = base.extras && r.chunks = m10.chunks
         && Map_manifest.has_dashes r
+        && Bool.equal (Map_manifest.has_dash_widths r) (version = 11l)
         && Bytes.equal b (Map_manifest.to_bytes r))
         "differs")
     [
-      ("(dashes, no label sets)", m8, dash);
-      ("(dots, no label sets)", m8, dots);
-      ("(an ornament, no label sets)", m8, ties);
-      ("(dashes and label sets)", m9, dash);
+      ("(dashes, no label sets)", 10l, m8, dash);
+      ("(dots, no label sets)", 10l, m8, dots);
+      ("(an ornament, no label sets)", 10l, m8, ties);
+      ("(dashes and label sets)", 10l, m9, dash);
+      ("(dashes in widths, no label sets)", 11l, m8, scaled);
+      ("(dashes in widths and label sets)", 11l, m9, scaled);
     ];
+  (* A version 11 map's bytes called version 10: the same dashes, in pixels alone. *)
+  (let b, _ = round_trip (with_dash scaled m9) in
+   let b' = Bytes.copy b in
+   Bytes.set_int32_le b' 8 10l;
+   let r = Map_manifest.read (src_of b') in
+   check "version 11 bytes read as version 10: dashes in pixels"
+     (match r.layers.(1).paint.dash with
+     | Some d ->
+         d.dash_px = 3. && d.gap_px = 2. && d.dash_w = 0. && d.gap_w = 0.
+         && not (Map_manifest.has_dash_widths r)
+     | None -> false)
+     "");
   (* Versions 8 and 9 are unchanged, and do not read the slots of the dashes. *)
   let b8 = Map_manifest.to_bytes m8 and b9 = Map_manifest.to_bytes m9 in
   check "manifest without dashes: version 8 or 9, as before"
@@ -639,7 +693,10 @@ let test_dashes ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
     && Map_manifest.version_of ~chunk_format:3 ~content_hash:Sha256_128 () = 8
     && Map_manifest.version_of ~dashes:true ~chunk_format:3
          ~content_hash:Sha256_128 ()
-       = 10)
+       = 10
+    && Map_manifest.version_of ~dashes:true ~dash_widths:true ~chunk_format:3
+         ~content_hash:Sha256_128 ()
+       = 11)
     "";
   (* A version 10 map's bytes called version 9: the dashes are not read (and the label
      sets of a map without them are missing). *)
@@ -657,15 +714,75 @@ let test_dashes ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
   (* Strict validation of the dashes. *)
   let bad_dash name d = bad ("version 10: " ^ name) (with_dash (Some d) m8) in
   bad_dash "gap 0"
-    { dash_px = 6.; gap_px = 0.; round = false; ornament = false };
+    {
+      dash_px = 6.;
+      gap_px = 0.;
+      dash_w = 0.;
+      gap_w = 0.;
+      round = false;
+      ornament = false;
+    };
   bad_dash "dash 0 without round ends"
-    { dash_px = 0.; gap_px = 3.; round = false; ornament = false };
+    {
+      dash_px = 0.;
+      gap_px = 3.;
+      dash_w = 0.;
+      gap_w = 0.;
+      round = false;
+      ornament = false;
+    };
   bad_dash "negative dash"
-    { dash_px = -1.; gap_px = 3.; round = false; ornament = false };
+    {
+      dash_px = -1.;
+      gap_px = 3.;
+      dash_w = 0.;
+      gap_w = 0.;
+      round = false;
+      ornament = false;
+    };
   bad_dash "period over 1024"
-    { dash_px = 1000.; gap_px = 100.; round = false; ornament = false };
-  bad_dash "nan" { dash_px = nan; gap_px = 3.; round = false; ornament = false };
+    {
+      dash_px = 1000.;
+      gap_px = 100.;
+      dash_w = 0.;
+      gap_w = 0.;
+      round = false;
+      ornament = false;
+    };
+  bad_dash "nan"
+    {
+      dash_px = nan;
+      gap_px = 3.;
+      dash_w = 0.;
+      gap_w = 0.;
+      round = false;
+      ornament = false;
+    };
   bad "version 10: a dash on a fill" (with_dash ~layer:0 dash m8);
+  let bad_widths name dash_w gap_w =
+    bad ("version 11: " ^ name)
+      (with_dash
+         (Option.map
+            (fun (d : Map_pack.dash) -> { d with dash_w; gap_w })
+            scaled)
+         m8)
+  in
+  bad_widths "negative dash widths" (-1.) 2.;
+  bad_widths "gap widths over 64" 3. 65.;
+  check "version 11: nan widths refused (check, to_bytes)"
+    (let m =
+       with_dash
+         (Option.map
+            (fun (d : Map_pack.dash) -> { d with dash_w = nan })
+            scaled)
+         m8
+     in
+     raises (fun () -> Map_manifest.check m)
+     &&
+     match Map_manifest.to_bytes m with
+     | _ -> false
+     | exception Invalid_argument _ -> true)
+    "accepted";
   (* Flags other than bits 0 and 1 (slot 5 of [layers], the first layer's at byte offset of
      the section + 20). *)
   (let b, _ = round_trip (with_dash dash m8) in
@@ -678,6 +795,16 @@ let test_dashes ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
        (* Flags 1 alone, with no dash: refused too. *)
        Bytes.set_int32_le b' (e.offset + 20) 1l;
        bad_bytes "version 10: round flag without a dash" b'
+   | None -> check "layers section" false "missing");
+  (* Widths (slots 6 and 7, byte offsets 24 and 28) on the first layer, which has no
+     dash: refused in version 11. *)
+  (let b, _ = round_trip (with_dash scaled m8) in
+   let c = Container.read ~magic:Map_manifest.magic ~version:11 (src_of b) in
+   match Container.find c "layers" with
+   | Some e ->
+       let b' = Bytes.copy b in
+       Bytes.set_int32_le b' (e.offset + 28) 256l;
+       bad_bytes "version 11: gap widths without a dash" b'
    | None -> check "layers section" false "missing");
   check "dashes refused in format 2 and with BLAKE2b-128"
     (raises (fun () -> Map_manifest.check (with_dash dash m))
@@ -820,9 +947,9 @@ let test_manifest () =
     && raises (fun () ->
         Map_manifest.check { m with content_hash = Sha256_128 }))
     "accepted";
-  (let b11 = Bytes.copy b8 in
-   Bytes.set_int32_le b11 8 11l;
-   bad_bytes "manifest version 11" b11;
+  (let b12 = Bytes.copy b8 in
+   Bytes.set_int32_le b12 8 12l;
+   bad_bytes "manifest version 12" b12;
    (* Version 8 bytes called version 9: no label sets nor icons. *)
    let b9 = Bytes.copy b8 in
    Bytes.set_int32_le b9 8 9l;
@@ -2460,9 +2587,11 @@ let check_map ?(v3 = false) name db ~tables ~dir =
        (Map_manifest.content_hash_name kind)
        (String.get_int32_le (read_file manifest) 8))
     (m.content_hash = kind && m'.content_hash = kind
-    (* The style's dashes: version 10 in format 3, none in format 2. *)
+    (* The style's dashes (some in widths): version 11 in format 3, none in format
+       2. *)
     && Bool.equal (Map_manifest.has_dashes m') v3
-    && String.get_int32_le (read_file manifest) 8 = if v3 then 10l else 6l)
+    && Bool.equal (Map_manifest.has_dash_widths m') v3
+    && String.get_int32_le (read_file manifest) 8 = if v3 then 11l else 6l)
     "";
   check
     (name ^ ": the hashes are those of the chunks' prefixes and tails")
@@ -4106,9 +4235,19 @@ let test_dash () =
   (* The pattern's size on the ground is that of the nearest integer zoom: constant
      within a step, halved across a half level. *)
   let d =
-    { Map_pack.dash_px = 6.; gap_px = 3.; round = false; ornament = false }
+    {
+      Map_pack.dash_px = 6.;
+      gap_px = 3.;
+      dash_w = 0.;
+      gap_w = 0.;
+      round = false;
+      ornament = false;
+    }
   in
-  let ground z = Dash.period d ~dpr:2. ~zoom:z /. Float.pow 2. z in
+  (* A pattern in pixels alone never asks for the width. *)
+  let no_width _ = failwith "width asked" in
+  let period d ~dpr ~zoom = fst (Dash.pattern d ~width:no_width ~dpr ~zoom) in
+  let ground z = period d ~dpr:2. ~zoom:z /. Float.pow 2. z in
   let close a b = Float.abs (a -. b) <= 1e-9 *. Float.abs b in
   check
     "dash: period fixed on the ground within a zoom step, halved at the next"
@@ -4117,8 +4256,89 @@ let test_dash () =
        [ 13.5; 13.75; 14.; 14.25; 14.49 ]
     && close (ground 14.5) (ground 14. /. 2.)
     && close (ground 15.25) (ground 15.)
-    && close (Dash.period d ~dpr:2. ~zoom:14.) 18.
-    && Dash.fraction d = 6. /. 9.)
+    && close (period d ~dpr:2. ~zoom:14.) 18.
+    && snd (Dash.pattern d ~width:no_width ~dpr:1. ~zoom:14.) = 6. /. 9.)
+    "";
+  (* The pattern in pixels alone is the one of version 10, bit for bit: (dash + gap)
+     times dpr times the scale, dash / (dash + gap). *)
+  check "dash: a pattern in pixels as before"
+    (List.for_all
+       (fun (z, dpr) ->
+         let p, f = Dash.pattern d ~width:no_width ~dpr ~zoom:z in
+         p = (6. +. 3.) *. dpr *. Float.pow 2. (z -. Float.round z)
+         && f = 6. /. (6. +. 3.))
+       [ (14., 1.); (14.3, 2.625); (16.7, 1.); (18.49, 2.625); (19.5, 1.5) ])
+    "";
+  (* A pattern with least lengths in widths, on a stroke of 1.5 m between 0.8 and 2.2
+     pixels (at 49 degrees north: 0.8 px to zoom 16, 1.9 px at 17, capped from 17.2). *)
+  let scaled =
+    {
+      Map_pack.dash_px = 3.;
+      gap_px = 2.;
+      dash_w = 3.5;
+      gap_w = 2.;
+      round = false;
+      ornament = false;
+    }
+  in
+  let metres_width ~max_px z =
+    Float.min max_px
+      (Float.max 0.8 (1.5 *. 1.52 *. 256. *. Float.pow 2. z /. 40075016.686))
+  in
+  let width = metres_width ~max_px:2.2 in
+  let sground z =
+    fst (Dash.pattern scaled ~width ~dpr:2.625 ~zoom:z) /. Float.pow 2. z
+  in
+  let dash_in_widths ~width ~dpr z =
+    let p, f = Dash.pattern scaled ~width ~dpr ~zoom:z in
+    p *. f /. (dpr *. width z)
+  in
+  let zooms = List.init 81 (fun i -> 14. +. (float i *. 0.0625)) in
+  check "dash: a pattern in widths, fixed on the ground within a zoom step"
+    (List.for_all
+       (fun z0 ->
+         List.for_all
+           (fun dz -> close (sground (z0 +. dz)) (sground z0))
+           [ -0.5; -0.25; 0.25; 0.49 ])
+       [ 15.; 16.; 17.; 18.; 19. ])
+    "";
+  check "dash: a pattern in widths, its pixel lengths on thin strokes"
+    (Dash.lengths scaled ~width:0.8 = (3., 2.)
+    && Dash.lengths scaled ~width:2. = (7., 4.)
+    && close (fst (Dash.pattern scaled ~width ~dpr:1. ~zoom:15.)) 5.)
+    "";
+  (* A dash is at least 0.7 times dash_w widths long at every zoom (once the width term
+     wins), exactly dash_w at the integer zooms, and at most 1.42 times. *)
+  check "dash: a dash in widths at least 0.7 dash_w widths long"
+    (List.for_all
+       (fun dpr ->
+         List.for_all
+           (fun z ->
+             let k = dash_in_widths ~width ~dpr z in
+             (width (Float.round z) *. 3.5 < 3.
+             || (k >= 0.7 *. 3.5 && k <= 1.42 *. 3.5))
+             && (Float.round z <> z || z < 17. || close k 3.5))
+           zooms)
+       [ 1.; 2.625 ])
+    (String.concat " "
+       (List.map
+          (fun z ->
+            Printf.sprintf "%g:%.2f" z (dash_in_widths ~width ~dpr:1. z))
+          zooms));
+  (* Where the width follows the ground (no cap), the pattern in widths does too, across
+     the half levels: no split, the period a constant number of widths. *)
+  let free = metres_width ~max_px:1000. in
+  check
+    "dash: a pattern in widths on a stroke in metres, no split at half levels"
+    (List.for_all
+       (fun z ->
+         close (dash_in_widths ~width:free ~dpr:1. z) 3.5
+         && close
+              (fst (Dash.pattern scaled ~width:free ~dpr:1. ~zoom:z)
+              /. Float.pow 2. z)
+              (fst (Dash.pattern scaled ~width:free ~dpr:1. ~zoom:17.)
+              /. Float.pow 2. 17.))
+       [ 17.; 17.4; 17.5; 17.6; 18.5; 19.25 ])
     "";
   check "dash: fitted periods"
     (close (Dash.fitted ~period:12. ~length:100.) 12.5
@@ -4129,7 +4349,7 @@ let test_dash () =
     "";
   (* Along a fitted polyline: dashes and gaps alternate at its period, the drawn
      share is the dash's, and both ends are in a dash (half a dash each). *)
-  let fraction = Dash.fraction d in
+  let fraction = 6. /. 9. in
   let profile ~length =
     let period = Dash.fitted ~period:18. ~length in
     let n = int_of_float (length *. 8.) in
@@ -4175,11 +4395,19 @@ let test_dash () =
     "";
   (* Dots: discs of the stroke's half width centred on the multiples of the period. *)
   let dots =
-    { Map_pack.dash_px = 0.; gap_px = 8.; round = true; ornament = false }
+    {
+      Map_pack.dash_px = 0.;
+      gap_px = 8.;
+      dash_w = 0.;
+      gap_w = 0.;
+      round = true;
+      ornament = false;
+    }
   in
   let c u =
-    Dash.coverage ~period:8. ~fraction:(Dash.fraction dots) ~round:true
-      ~half_width:1.5 u
+    Dash.coverage ~period:8.
+      ~fraction:(snd (Dash.pattern dots ~width:no_width ~dpr:1. ~zoom:14.))
+      ~round:true ~half_width:1.5 u
   in
   check "dash: dots"
     (c 0. = 1. && c 16. = 1. && c 1. = 1. && c 4. = 0. && c 2. = 0.)

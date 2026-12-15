@@ -97,6 +97,8 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
   | Some x, Some y ->
       Float.equal x.dash_px y.dash_px
       && Float.equal x.gap_px y.gap_px
+      && Float.equal x.dash_w y.dash_w
+      && Float.equal x.gap_w y.gap_w
       && Bool.equal x.round y.round
       && Bool.equal x.ornament y.ornament
   | _ -> false
@@ -456,17 +458,23 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                 Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
                 *. cam.dpr /. 2.
               in
-              (* A dashed layer (Dash): its pattern at this zoom. *)
+              (* A dashed layer (Dash): its pattern at this zoom, from the
+                 stroke's width at the zoom step's integer zoom. *)
               let dash =
                 match l.paint.dash with
                 | Some d
                   when l.pass != Arrows
                        && t.dashed.((l.cls * m.buckets) + l.bucket) ->
+                    let period, fraction =
+                      Dash.pattern d
+                        ~width:(fun zoom ->
+                          Map_pack.width_px m.frame l.paint ~zoom)
+                        ~dpr:cam.dpr ~zoom:cam.zoom
+                    in
                     Some
                       {
-                        Line_program.period =
-                          Dash.period d ~dpr:cam.dpr ~zoom:cam.zoom;
-                        fraction = Dash.fraction d;
+                        Line_program.period;
+                        fraction;
                         round = d.round;
                         fit = t.dash_fit;
                       }

@@ -34,15 +34,19 @@
 //      from an edge exceeds max_far (when given).
 //  { "kind": "tiers", "map": ..., "full": 3, "views": [[name, lon, lat, zoom, tier], ...] }
 //      A coarse tier against the full data at the same view (measured, no threshold).
-//  { "kind": "dashes", "map": ..., "view": [lon, lat, zoom], "path": [[lon, lat], ...], "colour": [r, g, b],
-//    "dash_px": 6, "gap_px": 3, "dprs": [1, 2.625] }
-//      A known dashed line (a track) along a path of lon/lat points following it: drawn
-//      solid (dash=0), the line's colour must be found within 4 pixels of the path at
-//      90% of its samples (else the data moved: update the path); dashed, the samples
-//      must alternate between dash and gap: the dashes' share of the line within 0.15 of
-//      dash / (dash + gap), the mean distance between dash starts within 25% of the
-//      period (in device pixels: dpr times the pattern, at an integer zoom), no dash or
-//      gap longer than twice its nominal length.
+//  { "kind": "dashes", "map": ..., "view": [lon, lat], "path": [[lon, lat], ...], "colour": [r, g, b],
+//    "cases": [{ "zoom": 17, "period_px": 16.2, "fraction": 0.7, "width_px": 3.2 }, ...],
+//    "min_widths": 2.5, "dprs": [1, 2.625] }
+//      A known dashed line (a track) along a path of lon/lat points following it, at each
+//      zoom of the cases: drawn solid (dash=0), the line's colour must be found within 4
+//      pixels of the path at 90% of its samples (else the data moved: update the path);
+//      dashed, the samples must alternate between dash and gap: the dashes' share of
+//      the line within 0.15 of the case's fraction, the mean distance between dash starts
+//      within 25% of the period (in device pixels: dpr times the case's period_px, CSS
+//      pixels at the zoom's integer zoom, times 2^(zoom - round zoom)), no dash or gap
+//      longer than twice its nominal length; with min_widths, every dash (but the two
+//      cut by the path's ends) at least min_widths times the stroke's width_px (CSS
+//      pixels at the zoom) long, less a pixel of antialiasing.
 //  { "kind": "order", "map": ..., "view": [lon, lat, zoom], "size": [w, h], "params": ["", "chunkbudget=1"],
 //    "max_early": 2, "min_labels": 8 }
 //      The map of the view before its labels (chunk_loader.mli, "Fetching"), with the
@@ -287,21 +291,27 @@ async function compareAny(cdp, su) {
 // of the path (the nearest pixel to the path of the line's colour, RGB distance at most
 // 40), solid (dash=0) and dashed.
 async function dashes(cdp, su) {
-  const [lon, lat, zoom] = su.view;
-  report.push(`dashes: ${su.map} at ${lon}, ${lat}, z ${zoom}, pattern ${su.dash_px} + ${su.gap_px} px`);
+  const [lon, lat] = su.view;
+  for (const cs of su.cases) await dashesAt(cdp, su, lon, lat, cs);
+}
+
+async function dashesAt(cdp, su, lon, lat, cs) {
+  const zoom = cs.zoom;
+  report.push(`dashes: ${su.map} at ${lon}, ${lat}, z ${zoom}, pattern ${cs.period_px} px, ${(100 * cs.fraction).toFixed(0)}% dash` +
+    (su.min_widths ? `, dashes at least ${su.min_widths} widths of ${cs.width_px} px` : ''));
   for (const dpr of su.dprs || [1]) {
     const profiles = [];
     for (const params of ['dash=0', '']) {
       const page = await openPage(cdp, `${plan.base}?map=${su.map}&routing=0&labels=0&hud=0&${params}&view=${lon},${lat},${zoom}`,
         { width: 400, height: 300, dpr, timeout_ms: 120000 });
-      if (page.state !== 'ready') { fail(`dashes dpr ${dpr} ${params}: page not ready: ${page.state}`); return; }
+      if (page.state !== 'ready') { fail(`dashes z ${zoom} dpr ${dpr} ${params}: page not ready: ${page.state}`); return; }
       const s = page.sessionId;
-      if (!(await evaluate(cdp, s, '__map.settled(60000)'))) fail(`dashes dpr ${dpr} ${params}: not settled`);
+      if (!(await evaluate(cdp, s, '__map.settled(60000)'))) fail(`dashes z ${zoom} dpr ${dpr} ${params}: not settled`);
       const img = await canvas(cdp, s);
       const pts = [];
       for (const [x, y] of su.path) pts.push((await evaluate(cdp, s, `__map.project(${x}, ${y})`)).map((v) => v * dpr));
       const errs = await errorsOf(cdp, page);
-      if (errs.length) fail(`dashes dpr ${dpr} ${params}: errors ${JSON.stringify(errs).slice(0, 300)}`);
+      if (errs.length) fail(`dashes z ${zoom} dpr ${dpr} ${params}: errors ${JSON.stringify(errs).slice(0, 300)}`);
       await page.detach();
       const on = (x, y) => {
         x = Math.round(x); y = Math.round(y);
@@ -335,19 +345,23 @@ async function dashes(cdp, su) {
     }
     const inner = runs.slice(1, -1);
     const dashLen = inner.filter(([b]) => b).map(([, n]) => n), gapLen = inner.filter(([b]) => !b).map(([, n]) => n);
-    const period = dpr * (su.dash_px + su.gap_px), fraction = su.dash_px / (su.dash_px + su.gap_px);
+    const period = dpr * cs.period_px * Math.pow(2, zoom - Math.round(zoom)), fraction = cs.fraction;
     const starts = []; let pos = runs.length ? runs[0][1] : 0;
     for (const [b, n] of runs.slice(1)) { if (b) starts.push(pos); pos += n; }
     const meanPeriod = starts.length > 1 ? (starts[starts.length - 1] - starts[0]) / (starts.length - 1) : NaN;
     const shareOn = share(dashed) / Math.max(1e-9, share(solid));
-    note(`dpr ${dpr}: ${solid.length / 2} px of path; line found at ${(100 * share(solid)).toFixed(0)}% (solid), ${(100 * share(dashed)).toFixed(0)}% (dashed): ` +
+    const widthDev = dpr * cs.width_px;
+    note(`z ${zoom} dpr ${dpr}: ${solid.length / 2} px of path; line found at ${(100 * share(solid)).toFixed(0)}% (solid), ${(100 * share(dashed)).toFixed(0)}% (dashed): ` +
       `dashes ${(100 * shareOn).toFixed(0)}% of the line (pattern ${(100 * fraction).toFixed(0)}%); ${dashLen.length} dashes, ` +
-      `mean period ${meanPeriod.toFixed(2)} px (pattern ${period.toFixed(2)}); longest dash ${Math.max(...dashLen)} px, gap ${Math.max(...gapLen)} px`);
-    if (share(solid) < 0.9) { fail(`dashes dpr ${dpr}: the line is not along the path (found at ${(100 * share(solid)).toFixed(0)}%): update the path`); continue; }
-    if (Math.abs(shareOn - fraction) > 0.15) fail(`dashes dpr ${dpr}: dashes ${(100 * shareOn).toFixed(0)}% of the line, expected ${(100 * fraction).toFixed(0)}%`);
-    if (!(Math.abs(meanPeriod - period) <= 0.25 * period)) fail(`dashes dpr ${dpr}: period ${meanPeriod.toFixed(2)} px, expected ${period.toFixed(2)}`);
-    if (Math.max(...dashLen) > 2 * dpr * su.dash_px || Math.max(...gapLen) > 2 * dpr * su.gap_px)
-      fail(`dashes dpr ${dpr}: a dash or gap too long (${Math.max(...dashLen)}, ${Math.max(...gapLen)} px)`);
+      `mean period ${meanPeriod.toFixed(2)} px (pattern ${period.toFixed(2)}); longest dash ${Math.max(...dashLen)} px, gap ${Math.max(...gapLen)} px; ` +
+      `shortest dash ${Math.min(...dashLen)} px = ${(Math.min(...dashLen) / widthDev).toFixed(2)} widths of ${widthDev.toFixed(2)} px`);
+    if (share(solid) < 0.9) { fail(`dashes z ${zoom} dpr ${dpr}: the line is not along the path (found at ${(100 * share(solid)).toFixed(0)}%): update the path`); continue; }
+    if (Math.abs(shareOn - fraction) > 0.15) fail(`dashes z ${zoom} dpr ${dpr}: dashes ${(100 * shareOn).toFixed(0)}% of the line, expected ${(100 * fraction).toFixed(0)}%`);
+    if (!(Math.abs(meanPeriod - period) <= 0.25 * period)) fail(`dashes z ${zoom} dpr ${dpr}: period ${meanPeriod.toFixed(2)} px, expected ${period.toFixed(2)}`);
+    if (Math.max(...dashLen) > 2 * fraction * period || Math.max(...gapLen) > 2 * (1 - fraction) * period)
+      fail(`dashes z ${zoom} dpr ${dpr}: a dash or gap too long (${Math.max(...dashLen)}, ${Math.max(...gapLen)} px)`);
+    if (su.min_widths && !(dashLen.length >= 2 && Math.min(...dashLen) >= su.min_widths * widthDev - 1))
+      fail(`dashes z ${zoom} dpr ${dpr}: a dash of ${Math.min(...dashLen)} px, under ${su.min_widths} widths of ${widthDev.toFixed(2)} px`);
   }
 }
 

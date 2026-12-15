@@ -1270,9 +1270,11 @@ outline from 16 to 16.5.
 ### Dashed strokes (December 15, 2026)
 
 A stroke layer may carry a dash pattern (`Map_pack.dash`: dash and gap lengths in CSS
-pixels at an integer zoom, square or round ends, and an "ornament" flag), stored in the
-manifest (version 10: the paint's slots 10 and 11 and the layer's flags,
-`map_manifest.mli`); the chunks are unchanged. Format-2 maps and map packs have no
+pixels at an integer zoom, each with an optional least length in widths of the stroke,
+square or round ends, and an "ornament" flag), stored in the manifest (version 10: the
+paint's slots 10 and 11 and the layer's flags; version 11, December 15: the least lengths
+in widths in the layer's slots 6 and 7, `map_manifest.mli`); the chunks are unchanged.
+A version 10 manifest is still read, its dashes in pixels alone. Format-2 maps and map packs have no
 dashes: their style table is the style's without them (`Style.undashed`: dashed layers
 solid, ornaments left out), so they are byte-identical to before.
 
@@ -1286,10 +1288,27 @@ The fragment shader then places the pattern along the segment's quad from the se
 start distance, clamped to the segment (the round joins and caps of the capsules stay
 covered by the dash or gap of the end they belong to).
 
-**Scale while zooming**: the pattern is drawn `2^(zoom - round zoom)` times its size
-(0.71 to 1.41), so its length on the ground is fixed within each zoom step: dashes stay
-put while zooming and split in two (or merge) at the half levels instead of sliding
-along the lines.
+**Dashes in widths** (December 15, later): a pattern fixed in pixels turns into squares
+or dots on a wide stroke (footways of 4 pixels at zoom 18 drew rows of salmon dots along
+every pavement of Paris). So a dash and a gap may each have a least length in widths of
+the stroke (`dash_w`, `gap_w`): the dash is `max dash_px (dash_w × width)`, the gap
+likewise (`Dash.lengths`), the width being the stroke's drawn width (`Map_pack.width_px`,
+extra pixels included). The pixel lengths stay the pattern of thin strokes; with
+`dash_w = gap_w = 0` the pattern and its arithmetic are those of before, bit for bit
+(tunnel casings, boundaries, ferries, steps, railway ties and aerialway ticks are in
+pixels alone). Rather than a ratio applied to a pixel pattern (one number), two least
+lengths let the gap follow the width at its own rate (a gap of 2 widths, a dash of 3.5)
+while the thin pattern keeps its own proportions.
+
+**Scale while zooming**: the pattern's lengths are those of the nearest integer zoom
+(the width included: `width (round zoom)`, `Dash.pattern`), drawn `2^(zoom - round zoom)`
+times their size (0.71 to 1.41), so its length on the ground is fixed within each zoom
+step: dashes stay put while zooming and split in two (or merge) at the half levels
+instead of sliding along the lines. Where the width follows the ground (metres, between
+its least and greatest pixels) a pattern in widths is the same on both sides of a half
+level, so nothing pops there; where the width is capped in pixels, a dash in widths is
+between 0.71 and 1.41 times `dash_w` widths long (exactly `dash_w` at integer zooms),
+and pops at the half levels as a pattern in pixels does.
 
 **Fitting** (default; `dashfit=0` off): each polyline gets a whole number of periods,
 the period stretched or shrunk to its length (`n = max 1 (round (L / P))`), with dashes
@@ -1304,12 +1323,19 @@ twice, once per ring: in phase where both rings' pieces run between the same cut
 phase where they do not (not seen in the views examined: commune and national
 boundaries at zooms 13 to 16 show a single regular pattern).
 
-**The style** (December 15): tracks long dashes (6 + 3 px), footways, paths,
-bridleways and corridors short dashes (3 + 2), steps short heavy dashes (2 + 1.5, their
-width unchanged), ferries 6 + 4, national and regional boundaries 8 + 3, local
-boundaries 4 + 3, tunnels: the casing of roads and the railway 4 + 3. Ornaments,
-drawn only dashed: railway ties (light dashes 6 + 6 inside the grey line from zoom
-17) and aerialway ticks (dashes 1 px long, 6 px wide, every 16 px, from zoom 14).
+**The style** (December 15): tracks long dashes (6 + 3 px, at least 3.5 + 1.5 widths;
+the track 2.5 m wide up to 4 px), footways, paths, bridleways and corridors short dashes
+(3 + 2 px, at least 3.5 + 2 widths; 1.5 m wide up to 2.2 px, reached at zoom 17.2),
+cycleways solid (1.5 m up to 2.2 px), steps short heavy dashes (2 + 1.5, rungs across
+the stroke, their width unchanged), ferries 6 + 4, national and regional boundaries
+8 + 3, local boundaries 4 + 3, tunnels: the casing of roads and the railway 4 + 3.
+Ornaments, drawn only dashed: railway ties (light dashes 6 + 6 inside the grey line
+from zoom 17) and aerialway ticks (dashes 1 px long, 6 px wide, every 16 px, from zoom
+14). The footways and cycleways were 4 px at zoom 18 and 19 (and tracks 5), tuned
+against roads to scale; with the roads capped (minor roads 17 px, service roads 11 px
+from zoom 18) they are capped at 2.2 px, a little above the standard OpenStreetMap
+style's 1.3 to 1.6 px (whose footways are dotted, over a light casing), so that a dash
+pattern stays readable without a casing.
 
 ## Labels (M9)
 
@@ -2160,10 +2186,12 @@ the view before its labels: the city at zoom 14 reloaded from the offline store 
 benchmark's cold mode, with the default budget and with 1 ms), at most 2 of its 14 label
 chunks read before its geometry is loaded (`earlyLabels` in `__map.stats()`; 14 with the
 order of before), and labels shown (`ONLY=order` runs this suite alone); a dashed
-track crossing a shattering cell border, sampled along its path at dpr 1 and 2.625:
-found solid with `dash=0` at 90% of the samples, then dashes and gaps alternating with
-the pattern's share and period (within 0.15 and 25%), none twice its length. The
-equivalence with M6a runs with `dash=0`.
+track crossing a shattering cell border, sampled along its path at zooms 17, 18 and
+17.55 (just past a half level: the pattern at 0.73 times its size) and at dpr 1 and
+2.625: found solid with `dash=0` at 90% of the samples, then dashes and gaps
+alternating with the pattern's share and period (within 0.15 and 25%), none twice its
+length, and every dash at least 2.25 times the track's width long (its pattern has
+dashes of at least 3.5 widths, 2.47 just past a half level, a little less once fitted). The equivalence with M6a runs with `dash=0`.
 
 Labels (M9): `test/render/test_labels.ml` (placement independent of the order of the
 candidates, no overlap, priorities, upright and repeated line labels, bent and short
