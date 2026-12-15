@@ -42,7 +42,10 @@ also take `decoder=ocaml` (the coded triangles decoded by `Map_format.Tri_codec`
 instead of the Rust decoder) or `decoder=bytes` (the same, through OCaml bytes), `tier=K`
 (draw tier K at every zoom), `cache=MB` (the cache limit, default 96), `layering=0`
 (ignore the bridge layers: the M6a drawing order), `casing=0` (no road casings: to
-measure their cost), `labels=0` (no labels: none fetched
+measure their cost), `dash=0` (dashed layers drawn solid, their ornaments left out, no
+distances computed: the drawing of a map pack), `dashfit=0` (no whole number of dash
+periods per line: the pattern starts at each line's first point; below, "Dashed
+strokes"), `labels=0` (no labels: none fetched
 nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full),
 `chunkbudget=MS` (ms of chunk reading and uploading per frame, the rest queued for the
 next frames, those in the view first; default 16; 0: none, every chunk of an answer at once;
@@ -1127,8 +1130,8 @@ merge: no casing line across a crossing). Bridges (`osm/render/layering.mli`): l
 1 and 2 are drawn above level 0, with a darker casing (0.55 of the colour) and square
 ends, so a bridge reads as a deck over what it crosses. Tunnels of vehicle roads have
 classes of their own (`tunnel_major`, `tunnel_minor`, and `tunnel_rail`): pale casing
-and inline under the buildings, i.e. faded rather than dashed (dashes need the distance
-along the line, which a segment's quad does not have). Casings are 2.5 pixels wider than
+and inline under the buildings, the casing (and the railway) dashed since December 15
+(below, "Dashed strokes"). Casings are 2.5 pixels wider than
 the inline. Why two passes: a single pass drawing each road once with its border in the
 fragment shader halves the segments, but the border of one road then covers the inline
 of the road it meets, unless a depth or stencil test orders them; the cost of the second
@@ -1150,6 +1153,47 @@ chunk, as one call when they are adjacent (no bridge group between).
 from its `min_zoom` to its `fade_zoom`, the client scaling the colour's alpha from the
 camera's zoom (no geometry, no work per feature). Buildings: fill from 14 to 14.5,
 outline from 16 to 16.5.
+
+### Dashed strokes (December 15, 2026)
+
+A stroke layer may carry a dash pattern (`Map_pack.dash`: dash and gap lengths in CSS
+pixels at an integer zoom, square or round ends, and an "ornament" flag), stored in the
+manifest (version 10: the paint's slots 10 and 11 and the layer's flags,
+`map_manifest.mli`); the chunks are unchanged. Format-2 maps and map packs have no
+dashes: their style table is the style's without them (`Style.undashed`: dashed layers
+solid, ornaments left out), so they are byte-identical to before.
+
+**Distance along the line** (`osm/render/format/dash.mli`): computed by the client when
+it uploads a chunk, only for the groups (class, bucket) with a dashed layer: per point,
+the distance from its polyline's first point and the polyline's length, summed in
+float64 from the points drawn, in a small RG32F texture (8 bytes a point) read by the
+line shader at each segment's first point (`Line_program`, mode 2), as the points are.
+The fragment shader then places the pattern along the segment's quad from the segment's
+start distance, clamped to the segment (the round joins and caps of the capsules stay
+covered by the dash or gap of the end they belong to).
+
+**Scale while zooming**: the pattern is drawn `2^(zoom - round zoom)` times its size
+(0.71 to 1.41), so its length on the ground is fixed within each zoom step: dashes stay
+put while zooming and split in two (or merge) at the half levels instead of sliding
+along the lines.
+
+**Fitting** (default; `dashfit=0` off): each polyline gets a whole number of periods,
+the period stretched or shrunk to its length (`n = max 1 (round (L / P))`), with dashes
+centred on the multiples of the period: every polyline starts and ends with half a
+dash. Lines are drawn in pieces (cut on the shattering cells of their tier, and in the
+full tier into runs at way junctions), so a dash spans each cut whole, with no phase
+jump; a line's ends at junctions are drawn. Without fitting the pattern starts at each
+piece and is cut at its end (a half dash or odd gap at each cut). The price: periods
+vary from piece to piece (at most a factor 1.5 for a piece of 1.5 periods, a few
+percent for long pieces), and a ring stroked by two areas (a boundary between two
+communes) is drawn twice with two periods: out of phase where they differ.
+
+**The style** (December 15): tracks long dashes (6 + 3 px), footways, paths,
+bridleways and corridors short dashes (3 + 2), steps short heavy dashes (2 + 1.5, their
+width unchanged), ferries 6 + 4, national and regional boundaries 8 + 3, local
+boundaries 4 + 3, tunnels: the casing of roads and the railway 4 + 3. Ornaments,
+drawn only dashed: railway ties (light dashes 6 + 6 inside the grey line from zoom
+17) and aerialway ticks (dashes 1 px long, 6 px wide, every 16 px, from zoom 14).
 
 ## Labels (M9)
 
@@ -1963,7 +2007,11 @@ December 10 data the pan needed a single request); four views on fresh pages
 (bytes, requests, time to the settled frame, GPU time by timer queries, CPU time) for
 each fill path and at two canvas sizes; the two fill paths compared pixel by pixel;
 the four views with `chunkbudget=1` (chunks spread over frames) against `chunkbudget=0`, pixel
-for pixel once settled; tiers 1 and 2 against the full data (measured only).
+for pixel once settled; tiers 1 and 2 against the full data (measured only); a dashed
+track crossing a shattering cell border, sampled along its path at dpr 1 and 2.625:
+found solid with `dash=0` at 90% of the samples, then dashes and gaps alternating with
+the pattern's share and period (within 0.15 and 25%), none twice its length. The
+equivalence with M6a runs with `dash=0`.
 
 Labels (M9): `test/render/test_labels.ml` (placement independent of the order of the
 candidates, no overlap, priorities, upright and repeated line labels, bent and short
@@ -2024,6 +2072,7 @@ error otherwise):
 | `pixelStats()` | draws, reads the canvas back in the same task, returns the share of non-background pixels and the number of distinct colours |
 | `bench(n)` | draws `n` frames, each forced to completion by reading a pixel back; mean milliseconds |
 | `bench(name \| { name, path, frames, mode })` | the benchmark mode (above): a promise of the result, also left in `benchResult` |
+| `dashStats()` | chunked map: `{ ms, points, bytes }`: the time computing distances along dashed lines at upload, their points and the bytes of their textures, since the page opened |
 | `chunkTimings()` | chunked map: per chunk received, `[index, bytes, triangles, read ms, decode ms, upload ms]` |
 | `only("fill" \| "line" \| "none" \| "all")` | draws only some batches (profiling) |
 | `errors()` | WebGL errors and failures recorded |

@@ -1071,8 +1071,8 @@ let index_cmd =
     (Cmd.info "map-index"
        ~doc:
          "Rewrites a chunked map's manifest as version 6 (chunk format 2), 7 \
-          (format 3, BLAKE2b-128 hashes) or 8 (format 3, SHA-256/128 hashes; \
-          the map keeps its hash): a small manifest and an index file of pages \
-          (NAME.mapidx) holding the chunk records of the large tiers. The data \
-          file is not rewritten.")
+          (format 3, BLAKE2b-128 hashes) or 8 (format 3, SHA-256/128 hashes; 9 \
+          with label sets, 10 with dashes; the map keeps its hash): a small \
+          manifest and an index file of pages (NAME.mapidx) holding the chunk \
+          records of the large tiers. The data file is not rewritten.")
     Term.(const map_index $ manifest $ out $ name $ page_chunks)
