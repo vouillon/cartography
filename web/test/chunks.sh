@@ -19,7 +19,8 @@
 #   (decoder=ocaml), on Monaco and Liechtenstein: pixel for pixel identical (the same
 #   indices);
 # - Luxembourg: a dashed track (in the Gruenewald, across a shattering cell border) at
-#   dpr 1 and 2.625: dashes and gaps alternating with the pattern's period and share.
+#   zooms 17, 18 and 17.55 and dpr 1 and 2.625: dashes and gaps alternating with the
+#   pattern's period and share, every dash at least 2.25 widths of the track long.
 # GL: OSM_NG_GL if set, else the GPU when the browser starts with it, else SwiftShader.
 #
 #   web/test/chunks.sh       (SHOTS=1 also writes the screenshots of web/screenshots/, or of SHOTS_DIR;
@@ -83,9 +84,17 @@ if has('luxembourg.map'):
                    'views': views, 'exact': True})
     suites.append({'kind': 'tiers', 'map': 'data/luxembourg.map', 'full': 3,
                    'views': [['tier1', 6.13, 49.70, 10.9, 1], ['tier2', 6.1300, 49.6116, 13.9, 2]]})
-    # A track (dashes 6 + 3 px) crossing the tier-3 cell border at 6.15234375 E.
-    suites.append({'kind': 'dashes', 'map': 'data/luxembourg.map', 'view': [6.1525, 49.66915, 17], 'colour': [153, 102, 0],
-                   'dash_px': 6, 'gap_px': 3, 'dprs': [1, 2.625],
+    # A track crossing the tier-3 cell border at 6.15234375 E. Its pattern (Style): dashes
+    # of max(6 px, 3.5 widths), gaps of max(3 px, 1.5 widths); its width 2.5 m (3.24 px at
+    # zoom 17 here, 1.55 Mercator metres a metre) up to 4 px (from zoom 17.3). So 70% dash,
+    # a period of 5 widths: 16.2 px at zoom 17, 20 px at 18; at 17.55 that of 18 drawn
+    # 2^-0.45 times (14.6 px, a dash of 2.56 widths of 4 px, measured 2.25 to 2.5: the
+    # fitting and the antialiased ends); every dash must be at least 2.25 widths long.
+    suites.append({'kind': 'dashes', 'map': 'data/luxembourg.map', 'view': [6.1525, 49.66915], 'colour': [153, 102, 0],
+                   'cases': [{'zoom': 17, 'period_px': 16.2, 'fraction': 0.7, 'width_px': 3.24},
+                             {'zoom': 18, 'period_px': 20, 'fraction': 0.7, 'width_px': 4},
+                             {'zoom': 17.55, 'period_px': 20, 'fraction': 0.7, 'width_px': 4}],
+                   'min_widths': 2.25, 'dprs': [1, 2.625],
                    'path': [[6.151857, 49.669102], [6.152099, 49.669102], [6.152340, 49.669126], [6.152662, 49.669149],
                             [6.152876, 49.669184], [6.153145, 49.669218]]})
     suites.append({'kind': 'order', 'map': 'data/luxembourg.map', 'view': [6.1300, 49.6116, 14.0], 'size': [1600, 1200],

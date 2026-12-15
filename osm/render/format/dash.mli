@@ -9,12 +9,20 @@
     points) gets, at each of its points, the distance from its first point [s]
     and its whole length [l], in the points' units (Mercator metres).
 
-    {b The pattern} is given in CSS pixels at an integer zoom. Its length on the
-    ground is fixed within each zoom step (the zooms within half a level of an
-    integer): it is drawn [2{^ (zoom - round zoom)}] times its size ({!scale}),
-    between 0.71 and 1.41 times, so that dashes stay put on the ground while
-    zooming, and split in two (or merge) at the half levels, instead of sliding
-    along the lines.
+    {b The pattern} is given in CSS pixels at an integer zoom, each of the dash
+    and the gap with a least length in widths of the stroke ([dash_w], [gap_w]:
+    {!lengths}), so that a dash on a wide stroke is still longer than wide
+    rather than a square or a dot. Its length on the ground is fixed within each
+    zoom step (the zooms within half a level of an integer, {!step_zoom}): the
+    lengths are those of the stroke's width at the step's integer zoom, drawn
+    [2{^ (zoom - round zoom)}] times their size ({!scale}), between 0.71 and
+    1.41 times, so that dashes stay put on the ground while zooming, and split
+    in two (or merge) at the half levels, instead of sliding along the lines.
+    Where the width follows the ground (metres, between its least and greatest
+    pixels) a pattern in widths is the same on both sides of a half level: no
+    split there, the dashes grow with the line. Where the width is fixed in
+    pixels, a dash is between 0.71 and 1.41 times [dash_w] widths long (before
+    fitting).
 
     {b Fitting} ([fit]): each polyline is given a whole number of periods,
     [n = max 1 (round (l / period))], the period stretched or shrunk to [l / n];
@@ -46,12 +54,25 @@ val scale : zoom:float -> float
     to its nominal size, so that its size on the ground is that of the nearest
     integer zoom. *)
 
-val period : Map_pack.dash -> dpr:float -> zoom:float -> float
-(** The nominal period ([dash_px + gap_px]) in device pixels at a zoom: times
-    [dpr] and {!scale}. *)
+val step_zoom : float -> float
+(** The integer zoom of a zoom's step: [round zoom]. *)
 
-val fraction : Map_pack.dash -> float
-(** [dash_px / (dash_px + gap_px)]. *)
+val lengths : Map_pack.dash -> width:float -> float * float
+(** The dash and the gap, CSS pixels, on a stroke [width] CSS pixels wide (its
+    drawn width, [Map_pack.width_px], extra pixels included):
+    [(max dash_px (dash_w * width), max gap_px (gap_w * width))]. *)
+
+val pattern :
+  Map_pack.dash ->
+  width:(float -> float) ->
+  dpr:float ->
+  zoom:float ->
+  float * float
+(** [pattern d ~width ~dpr ~zoom]: the nominal period in device pixels at
+    [zoom], and the dash's share of it. The {!lengths} at
+    [width (step_zoom zoom)] (the stroke's width in CSS pixels at a zoom; not
+    called for a pattern in pixels alone, [dash_w = gap_w = 0]), their sum times
+    [dpr] and {!scale}. *)
 
 val fitted : period:float -> length:float -> float
 (** The period of a polyline of [length] (both in device pixels) with fitting:

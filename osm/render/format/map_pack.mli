@@ -69,14 +69,20 @@ type dash = {
       (** The length of a dash, CSS pixels at an integer zoom ({!Dash}); 0 with
           [round]: dots. *)
   gap_px : float;  (** The gap between two dashes, [> 0]. *)
+  dash_w : float;
+      (** The least length of a dash, in widths of the stroke ({!Dash.lengths}):
+          the dash is [max dash_px (dash_w * width)], so that it stays a dash on
+          a wide stroke; 0: [dash_px] alone (a pattern in pixels). *)
+  gap_w : float;  (** The least gap, likewise, in widths; 0: [gap_px] alone. *)
   round : bool;  (** Dashes end in half discs (dots), else square. *)
   ornament : bool;
       (** The layer exists only as dashes over another stroke of its class (the
           ties of a railway, the ticks of an aerialway): a client that draws no
           dashes leaves it out, instead of drawing it solid. *)
 }
-(** A dash pattern along a stroke (chunked maps of manifest version 10,
-    {!Map_manifest}; drawn by the client, {!Dash}). *)
+(** A dash pattern along a stroke (chunked maps of manifest version 10, with
+    [dash_w] and [gap_w] version 11, {!Map_manifest}; drawn by the client,
+    {!Dash}). *)
 
 type paint = {
   colour : colour;

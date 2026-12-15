@@ -111,7 +111,7 @@ type t = {
 }
 
 let magic = "OSMMAP\000\000"
-let version = 10
+let version = 11
 let chunk_formats = [ 2; 3 ]
 let page_magic = "OSMMPAGE"
 let page_version = 2
@@ -120,16 +120,18 @@ let page_version = 2
    version 2): their chunk records hold the geometry prefix and the tail's hash; format 3
    with SHA-256/128 hashes as version 8 (pages version 2, as version 7's); with label
    sets or icons (points of interest) as version 9; with dashed strokes as version 10
-   (the extras then optional). *)
-let version_of ?(extras = false) ?(dashes = false) ~chunk_format ~content_hash
-    () =
+   (the extras then optional); with dashes scaled to the width of their stroke as
+   version 11. *)
+let version_of ?(extras = false) ?(dashes = false) ?(dash_widths = false)
+    ~chunk_format ~content_hash () =
   match (chunk_format, content_hash) with
-  | 3, Sha256_128 -> if dashes then 10 else if extras then 9 else 8
+  | 3, Sha256_128 ->
+      if dash_widths then 11 else if dashes then 10 else if extras then 9 else 8
   | _ when extras ->
       invalid_arg
         "Map_manifest: label sets and icons need chunk format 3 with \
          SHA-256/128 hashes"
-  | _ when dashes ->
+  | _ when dashes || dash_widths ->
       invalid_arg
         "Map_manifest: dashed strokes need chunk format 3 with SHA-256/128 \
          hashes"
@@ -147,6 +149,21 @@ let page_version_of_format f = if f = 3 then 2 else 1
    that knows the version number of dashes. *)
 let dashes_in v = v >= 10
 let has_dashes t = Array.exists (fun l -> Option.is_some l.paint.dash) t.layers
+
+(* The versions whose dashes have least lengths in widths of their stroke (slots 6 and
+   7 of [layers], in 1/256ths of a width); before, written 0 and not read: the dashes of
+   a version 10 map are in pixels alone. *)
+let dash_widths_in v = v >= 11
+let width_unit = 256.
+
+let has_dash_widths t =
+  Array.exists
+    (fun l ->
+      match l.paint.dash with
+      | Some d -> d.dash_w <>. 0. || d.gap_w <>. 0.
+      | None -> false)
+    t.layers
+
 let record_len f = if f = 3 then 9 else 8
 
 (* SHA-256 of "", its first 16 bytes (checked against the Rust SHA-256 by the tests). *)
@@ -281,10 +298,20 @@ let to_bytes t =
   let p = t.layers in
   let v9 = has_extras t.extras in
   let file_version =
-    version_of ~extras:v9 ~dashes:(has_dashes t) ~chunk_format:t.chunk_format
+    version_of ~extras:v9 ~dashes:(has_dashes t)
+      ~dash_widths:(has_dash_widths t) ~chunk_format:t.chunk_format
       ~content_hash:t.content_hash ()
   in
   let dash l = if dashes_in file_version then l.paint.dash else None in
+  let widths f l =
+    match dash l with
+    | Some d when dash_widths_in file_version ->
+        let w = Float.round (f d *. width_unit) in
+        if not (Float.is_finite w && Float.abs w <. 1e9) then
+          invalid_arg "Map_manifest.to_bytes: dash widths";
+        Float.to_int w
+    | _ -> 0
+  in
   let layer_ints =
     i32
       (List.concat_map
@@ -299,8 +326,8 @@ let to_bytes t =
              | Some d ->
                  (if d.round then 1 else 0) lor if d.ornament then 2 else 0
              | None -> 0);
-             0;
-             0;
+             widths (fun d -> d.dash_w) l;
+             widths (fun d -> d.gap_w) l;
            ])
          (Array.to_list p))
   in
@@ -722,7 +749,12 @@ let check t =
              && d.dash_px >=. 0. && d.gap_px >. 0.
               && d.dash_px +. d.gap_px <=. 1024.
               && (d.dash_px >. 0. || d.round))
-          then fail "layer %d: dash %g, gap %g" i d.dash_px d.gap_px)
+          then fail "layer %d: dash %g, gap %g" i d.dash_px d.gap_px;
+          if
+            not
+              (d.dash_w >=. 0. && d.dash_w <=. 64. && d.gap_w >=. 0.
+             && d.gap_w <=. 64.)
+          then fail "layer %d: dash %g widths, gap %g widths" i d.dash_w d.gap_w)
     t.layers;
   let next = ref 0 in
   let pages = t.paging.pages in
@@ -955,15 +987,23 @@ let read src =
     | p -> fail "layer pass %d" p
   in
   let dash int fl =
+    let w j =
+      if dash_widths_in file_version then float (int j) /. width_unit else 0.
+    in
     if not (dashes_in file_version) then None
     else
       match (fl 10, fl 11, int 5) with
-      | 0., 0., 0 -> None
+      | 0., 0., 0 ->
+          if w 6 <>. 0. || w 7 <>. 0. then
+            fail "dash widths %d, %d without a dash" (int 6) (int 7);
+          None
       | dash_px, gap_px, flags when flags land lnot 3 = 0 ->
           Some
             {
               Map_pack.dash_px;
               gap_px;
+              dash_w = w 6;
+              gap_w = w 7;
               round = flags land 1 <> 0;
               ornament = flags land 2 <> 0;
             }
