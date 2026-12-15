@@ -144,6 +144,16 @@ def window_reader(paths, hi, jobs):
 
     def read(x, y, width, height):
         grid = np.empty((height, width), dtype=np.float32)
+        # Deep pyramids can extend past the padded world. Treat missing
+        # support exactly like any other gap in the input mosaic.
+        end = 256*(1 << hi)+2*WARP_PAD
+        if x < 0 or y < 0 or x+width > end or y+height > end:
+            grid.fill(np.nan)
+            l, t = max(x, 0), max(y, 0)
+            r, b = min(x+width, end), min(y+height, end)
+            if l < r and t < b:
+                grid[t-y:b-y, l-x:r-x] = read(l, t, r-l, b-t)
+            return grid
         if jobs == 1:
             fill(x, y, grid, 0)
         else:
@@ -223,28 +233,31 @@ def tiles(paths, bbox, lo, hi, *, planning=False, bounds=None, warp_jobs=1, cach
     margin = 4 * scale - 2
     pitch = 256*scale
     block = (math.isqrt(MAX_SAMPLES) - 2*margin - 1) // pitch
-    if block < 1:
-        raise ValueError("zoom span too large, raise --min-zoom")
     reader = nullcontext(cache.read) if cache else window_reader(paths, hi, warp_jobs)
     with reader as read:
-        for top in range(t, b, block):
-            for left in range(l, r, block):
+        for top in range(t, b, max(1, block)):
+            for left in range(l, r, max(1, block)):
+                if block < 1:
+                    yield from staged_tile(read, lo, hi, left, top, bounds, requested)
+                    continue
                 width, height = min(block, r-left), min(block, b-top)
                 x0, y0 = left*pitch-margin, top*pitch-margin
                 grid = read(x0+WARP_PAD, y0+WARP_PAD,
                             width*pitch+2*margin+1, height*pitch+2*margin+1)
-                yield from pyramid(grid, x0, y0, bounds, lo, requested)
+                yield from pyramid(grid, x0, y0, bounds, lo, requested,
+                                   (left, top, left+width, top+height))
 
 
-def pyramid(grid, x0, y0, bounds, lo, requested):
+def pyramid(grid, x0, y0, bounds, lo, requested, core):
+    """Emit the owned tiles, returning the unquantized grid for the parent."""
     if grid.ndim != 2:
         raise ValueError("expected single-band height rasters")
+    left, top, right, bottom = core
     for z in reversed(bounds):
         l, t, r, b = bounds[z]
-        # Only the cores assigned to this block, clipped to the requested ROI.
-        margin = 4 * (2**(z-lo)) - 2
-        for y in range(max(t, (y0+margin)//256), min(b, (y0+grid.shape[0]-margin)//256)):
-            for x in range(max(l, (x0+margin)//256), min(r, (x0+grid.shape[1]-margin)//256)):
+        scale = 1 << (z-lo)
+        for y in range(max(t, top*scale), min(b, bottom*scale)):
+            for x in range(max(l, left*scale), min(r, right*scale)):
                 i, j = x*256-x0-2, y*256-y0-2
                 tile = grid[j:j+260, i:i+260]
                 if tile.shape != (260, 260) or not np.isfinite(tile).all():
@@ -257,6 +270,83 @@ def pyramid(grid, x0, y0, bounds, lo, requested):
         if z > lo:
             grid = reduce_axis(reduce_axis(grid).T).T
             x0, y0 = (x0+2)//2, (y0+2)//2
+    return grid
+
+
+def staged_tile(read, z, hi, x, y, bounds, requested):
+    """Check coarse coverage before reading a potentially large subtree."""
+    l, t, r, b = bounds[z]
+    needed = l <= x < r and t <= y < b
+    if needed:
+        # A missing extreme sample propagates through the binomial filter.
+        # A complete set of corners still requires checking the interior.
+        scale = 1 << (hi-z)
+        pad = 2*(scale-1)
+
+        def ends(k):
+            return (k*256-2)*scale-pad, (k*256+257)*scale+pad
+
+        if all(np.isfinite(read(i+WARP_PAD, j+WARP_PAD, 1, 1)[0, 0])
+               for i in ends(x) for j in ends(y)):
+            support = (256*x-2, 256*y-2, 256*x+258, 256*y+258)
+            yield from stage_grid(read, z, hi, x, y, bounds, requested, support)
+            return
+        l, t, r, b = requested[z]
+        if l <= x < r and t <= y < b:
+            raise ValueError(f"missing heights in {z}/{x}/{y}, supply neighbouring DEMs")
+
+    # A missing or already planned neighbour can contain finer tiles
+    # still needed for a shared edge.
+    for k in range(z+1, hi+1):
+        l, t, r, b = bounds[k]
+        factor = 1 << (k-z)
+        if x*factor < r and (x+1)*factor > l and y*factor < b and (y+1)*factor > t:
+            for cy in (2*y, 2*y+1):
+                for cx in (2*x, 2*x+1):
+                    yield from staged_tile(read, z+1, hi, cx, cy, bounds, requested)
+            break
+
+
+def child_spans(k, start, end):
+    """Split inclusive filter support at child tile boundaries, retaining gutters."""
+    # The two outer strips can extend beyond a full tile in very deep
+    # pyramids. Split those too, without giving them any output tiles.
+    first = min(2*k, (start+2)//256+1)
+    last = max(2*k+1, (end-2)//256-1)
+    for i in range(first, last+1):
+        yield i, start if i == first else 256*i-2, end if i == last else 256*i+258
+
+
+def stage_grid(read, z, hi, x, y, bounds, requested, support, *, emit=True):
+    """Reduce depth first, assembling only one level of unrounded children.
+
+    Support bounds are inclusive sample coordinates at z, independent of
+    ownership. Each reduction needs two more fine samples on either side.
+    """
+    left, top, right, bottom = support
+    core = (x, y, x+1, y+1) if emit else (0, 0, 0, 0)
+    scale = 1 << (hi-z)
+    pad = 2*(scale-1)
+    w, h = (right-left)*scale+2*pad+1, (bottom-top)*scale+2*pad+1
+    if w*h <= MAX_SAMPLES:
+        x0, y0 = left*scale-pad, top*scale-pad
+        grid = read(x0+WARP_PAD, y0+WARP_PAD, w, h)
+        levels = {k: bounds[k] for k in range(z, hi+1)}
+        return (yield from pyramid(grid, x0, y0, levels, z, requested, core))
+    if z == hi:
+        raise ValueError("sample budget too small for a terrain tile and filter margins")
+
+    x0, y0 = 2*left-2, 2*top-2
+    x1, y1 = 2*right+2, 2*bottom+2
+    joined = np.empty((y1-y0+1, x1-x0+1), np.float32)
+    for cy, b, d in child_spans(y, y0, y1):
+        for cx, a, c in child_spans(x, x0, x1):
+            owned = emit and cx//2 == x and cy//2 == y
+            child = yield from stage_grid(read, z+1, hi, cx, cy, bounds, requested,
+                                          (a, b, c, d), emit=owned)
+            joined[b-y0:d-y0+1, a-x0:c-x0+1] = child
+    grid = reduce_axis(reduce_axis(joined).T).T
+    return (yield from pyramid(grid, left, top, {z: bounds[z]}, z, requested, core))
 
 
 def gradient_squared(grid):
@@ -355,8 +445,8 @@ def planned_sources(args, plan, bounds=None, *, cache=None):
     if bounds is None:
         bounds = region_bounds(args.bbox, args.min_zoom, args.max_zoom)
     keys = []
-    # A complete checkpoint shard fits in RAM. Larger builds spill to a
-    # temporary file, retaining no references to the original GDAL windows.
+    # Wide zoom spans can exceed the memory budget even in a single
+    # checkpoint. Spill without retaining the original GDAL windows.
     with tempfile.SpooledTemporaryFile(max_size=4*MAX_SAMPLES) as samples:
         for xyz, grid in source_tiles(args, planning=True, bounds=bounds, cache=cache):
             plan(xyz, grid)

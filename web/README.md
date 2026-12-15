@@ -162,10 +162,19 @@ rights reserved.
   coding of detail blocks. The last byte is zero-padded. The builder writes
   uncompressed DEMPACK1 leaves in Hilbert order, deduplicates identical
   blobs and stores constant elevations inline.
-- The builder reads a virtual GDAL warp in windows of up to 32
-  million samples, including the filter margins. The maximum zoom span
-  is four levels above the minimum.
-  The viewer opens one pack at a time. Up to 16,384 tiles, it loads the
+- Choose any contiguous range within z0–15 using `--min-zoom` and
+  `--max-zoom`. The defaults remain z10–12. The builder reads a virtual
+  GDAL warp in windows of up to 32 million samples, including filter
+  margins. When one coarse tile exceeds that budget, it processes its
+  children in turn, joins their unrounded float32 grids and applies the
+  same low-pass filter to produce the parent. Each child includes the
+  extra samples needed by the parent filter. Only the requested tiles
+  are encoded. A lower minimum zoom can require more source files,
+  even for a small bounding box. The warp extends 256 samples past
+  the world edges at the finest zoom. Builds spanning more than six
+  zoom steps can exceed that margin near an edge. Missing heights
+  remain an error.
+- The viewer opens one pack at a time. Up to 16,384 tiles, it loads the
   full directory (at most 525,376 bytes). Larger packs use a paged
   directory with up to 65,535 leaves of 256 runs. The builder caps the
   region at 16,776,960 tiles across all zooms, even when runs compress
@@ -212,8 +221,10 @@ precision profile, ordered local inputs and their GDAL sidecars, builder
 and encoder contents, and GDAL and NumPy versions. Input files are hashed
 on every run. Only the final `.dempack` is needed by the viewer.
 
-The builder checkpoints regions of up to 16×16 tiles at the finest zoom
-with all their coarser levels. Missing shards share the GDAL readers
+The builder targets 16×16 tiles at the finest zoom per checkpoint.
+Each checkpoint includes at least one complete coarsest tile and all
+its requested descendants. For example, a z6–12 checkpoint can cover up
+to 64×64 z12 tiles. Missing shards share the GDAL readers
 for the duration of a build. As the builder moves east and then south,
 it keeps the precision choices along the next shard boundaries. It can
 skip a strip of neighbouring tiles once it knows the entire strip,
@@ -221,9 +232,9 @@ including the corners. A reused checkpoint supplies encoded tiles only.
 If a plan is missing after a restart, the builder reads the required
 neighbours again. Every requested tile still needs complete height data.
 
-The saved float32 samples fit in memory for one shard. Without
-checkpoints the sample buffer spills to a temporary file above 128 MB,
-using 270,400 bytes per requested tile.
+The float32 sample buffer spills to a temporary file above 128 MB,
+using 270,400 bytes per requested tile. With checkpoints this buffer
+only needs to hold one shard at a time.
 
 The 1,174-tile Alpine example above used six shards, one GDAL reader,
 four encoders, a 512 MiB GDAL cache and the default `rough` profile.
@@ -365,6 +376,47 @@ It does not measure continuous frame rate or a full regional vector map.
 With four GPU slots and 32 cached leaves, returning to Steg needed no
 network request. Pinning three pages and four blobs preserved the same
 pixels after reducing the cache budget to zero and stopping the server.
+
+### Swiss overview at z6–12
+
+The tighter Swiss rectangle fits in a single z6 tile. That tile covers
+5.625–11.25° E and approximately 45.09–48.92° N before filter margins.
+At z12 resolution the full window would be 16,893×16,893 samples,
+over 1 GiB for the float32 grid alone. The builder splits this tile
+twice, generating the z8–12 levels in 16 smaller windows and reducing
+them to z7 and z6. Planning neighbours can require additional windows.
+
+With the same 88 input files as above, run
+
+```bash
+GDAL_CACHEMAX=512 python3 dem-rs/build.py \
+  --bbox 5.9 45.8 10.5 47.9 --min-zoom 6 --max-zoom 12 \
+  --jobs 4 --warp-jobs 2 --out web/data/swiss-wide.dempack \
+  "$DEM"/Copernicus_DSM_COG_10_N{43..50}_00_E0{03..13}_00_DEM.tif
+python3 dem-rs/extract.py web/data/swiss-wide.dempack \
+  --bbox 5.9 45.8 10.5 47.9 --sizes
+dune build --build-dir _build-web @web/site
+node web/test/relief.mjs _build-web/default/web data/swiss-wide.dempack
+```
+
+| Stored zooms | Tiles | Pack bytes |
+| --- | ---: | ---: |
+| z10–12 | 2,561 | 88,638,119 |
+| z6–12 | 2,613 | 91,184,749 |
+
+The four overview levels added 2,546,630 bytes (2.87%). Extracting
+z10–12 reproduced the original Swiss pack byte for byte. All 5,042
+tile joins matched, including those with inline heights. The wider
+build took 269 s in one run with a peak builder RSS of 1,526 MiB,
+excluding encoder processes. The adaptive sample buffer used about
+707 MB of temporary disk space.
+
+At 800×600 centred on 8.2° E, 46.84° N with the default GPU cache,
+the z10–12 pack hid relief at z6, z7 and z8. The wider pack showed
+one, four and twelve terrain tiles respectively. At z6 the terrain
+covers only the single tile in the pack. The browser test uses the
+Liechtenstein vector fixture and checks terrain while zooming in and
+back out. The Steg offline download pinned eight DEM payloads.
 
 ### Extracting a smaller offline pack
 

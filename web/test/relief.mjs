@@ -16,7 +16,7 @@ const site = process.argv[2];
 const file = process.argv[3] || 'data/liechtenstein.dempack';
 // Inspect the prefix only. The server supplies the real payloads to Chrome.
 const {size,bytes} = inspect(join(site, file));
-const {tiles, blobs} = directory(bytes.buffer);
+const {tiles, blobs, min} = directory(bytes.buffer);
 const root = bytes[13] === 6 ? pagedRoot(bytes.buffer) : null;
 const work = mkdtempSync(join(tmpdir(), 'osm-ng-dem-'));
 const log = join(work, 'http.log');
@@ -144,8 +144,8 @@ try {
       assert.equal(requests().length, before, 'evicted tiles should come from OPFS');
       if (bytes[13] & 2) {
         const plan = await ev('__map.regionPlan()');
-        // Two z12 blobs and their z11 and z10 parents.
-        assert.equal(plan.demChunks, 4);
+        // Two adjacent Steg tiles at z12 share one parent at each lower zoom.
+        assert.equal(plan.demChunks, 2 + 12 - min);
         if (root) assert(plan.demPages > 0 && plan.demPages < root.pages.length);
         const result = await ev('__map.downloadRegion("Steg")');
         assert(result.ok, result.error);
@@ -153,7 +153,7 @@ try {
         const stored = await ev('__map.store(true)');
         const keys = new Set(stored.keys);
         if (root) assert.equal(root.pages.filter(p => keys.has(p.key)).length, plan.demPages);
-        assert.equal(blobs.filter(b => keys.has(b.key)).length, 4);
+        assert.equal(blobs.filter(b => keys.has(b.key)).length, plan.demChunks);
         assert.equal((await ev('__map.regionPlan()')).missingBytes, 0);
         console.log('Zero cache budget kept', plan.demChunks, 'DEM blobs and', plan.demPages, 'pages.');
       }
@@ -183,6 +183,26 @@ try {
   assert.equal(await frame(noLabels, true), withoutLabels);
   assert.equal(await frame(noLabels, true, {zoom: true}), withoutLabels);
   assert.notEqual(await frame(query + '&target=js', true), await frame('&target=js', true));
+  if (min <= 6) {
+    // The Swiss overview fits in one z6 tile. Follow it through the
+    // hillshade-only levels into the contour levels and back out again.
+    const url = base.replace('9.568,47.119,14.4', '8.2,46.84,6');
+    const page = await openPage(cdp, url + '&dem=' + file + '&store=0',
+                                {width: 800, height: 600, timeout_ms: 15000});
+    assert.equal(page.state, 'ready', JSON.stringify(page.errors));
+    const ev = expr => evaluate(cdp, page.sessionId, expr);
+    for (const z of [6, 7, 8, 9, 10, 11, 12, 8, 6]) {
+      await ev(`__map.setView(8.2,46.84,${z})`);
+      assert(await ev('__map.settled(15000)'));
+      const {visible, fallbacks, labels} = await ev('__map.demStats()');
+      assert(visible > 0, 'missing Swiss relief at z' + z);
+      assert.equal(fallbacks, 0);
+      if (z < 9) assert.equal(labels, 0);
+    }
+    assert.deepEqual(await ev('__map.errors()'), []);
+    assert.deepEqual(page.errors, []);
+    await page.detach();
+  }
   const exited = once(server, 'exit');
   server.kill();
   await exited;

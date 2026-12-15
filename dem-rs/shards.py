@@ -33,7 +33,7 @@ def build_key(args, encoder, builder):
 
 
 def partitions(bounds):
-    """Cut on coarsest tile boundaries, up to 16 x 16 finest tiles per shard."""
+    """Aim for 16 x 16 finest tiles, keeping each coarsest tile intact."""
     lo, hi = min(bounds), max(bounds)
     size = max(1, 16 >> (hi-lo))
     west, north, east, south = bounds[lo]

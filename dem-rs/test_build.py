@@ -15,7 +15,7 @@ from osgeo import gdal
 import shards
 from build import (WORLD, WARP_PAD, ShardCache, archive, build_region, common_edges,
                    glo30_grid, gradient_squared, hybrid_steps, mosaic, plan_steps, planned_tiles,
-                   read_blocks, region_bounds, tile_id, tiles, vertical_step, window_reader,
+                   read_blocks, region_bounds, stage_grid, tile_id, tiles, vertical_step, window_reader,
                    write_archive)
 from compare import contour_bands, lowland_steps, shape, spline
 
@@ -308,6 +308,22 @@ class Builder(unittest.TestCase):
                 with window_reader([], 12, 2) as read:
                     read(0, 0, 512, 512)
 
+    def test_world_filter_support(self):
+        def fill(warped, x, y, grid, stripe, stripes):
+            self.assertEqual((x, y, grid.shape), (0, 0, (3, 4)))
+            grid.fill(1.)
+
+        with patch("build.warp"), patch("build.read_blocks", side_effect=fill):
+            with window_reader([], 12, 1) as read:
+                grid = read(-1, -2, 5, 5)
+                self.assertTrue(np.isnan(grid[:2]).all() and np.isnan(grid[:, 0]).all())
+                np.testing.assert_array_equal(grid[2:, 1:], 1.)
+            # At z5 the edge of a z12 warp cannot supply the outer
+            # filter samples. Fail before reading the rest of the world.
+            bounds = {z: (0, 0, 1, 1) for z in range(5, 13)}
+            with self.assertRaisesRegex(ValueError, "5/0/0"):
+                list(tiles([], None, 5, 12, bounds=bounds))
+
     def test_vertex_alignment(self):
         # A plane sampled exactly at z10 vertices around the world centre.
         # The small box straddles both axes and touches four z9 parent tiles.
@@ -342,6 +358,69 @@ class Builder(unittest.TestCase):
                     expected = ((x-2+256*dx) + 2*(y-2+256*dy)) * 2**(10-z)
                     # Compare on the stored grid. GDAL approximates the Lanczos kernel.
                     np.testing.assert_array_equal(np.rint(tile * 4), expected * 4)
+
+    def test_staged_pyramid(self):
+        # Force two stages on a small pyramid and compare every float32
+        # sample with a single reduction of the entire region. Missing
+        # coarse neighbours still contain complete finer planning tiles.
+        bounds = {8: (1, 1, 2, 2), 9: (2, 2, 4, 4), 10: (4, 4, 8, 8)}
+
+        def collect(limit, planning, cropped):
+            def read(x, y, w, h):
+                self.assertLessEqual(w*h, limit)
+                xx = np.arange(x, x+w, dtype=np.float32)-WARP_PAD
+                yy = np.arange(y, y+h, dtype=np.float32)-WARP_PAD
+                grid = 1100*np.sin(xx[None, :]/37)*np.cos(yy[:, None]/63)
+                if cropped:
+                    grid[:, xx < 1024-14] = np.nan
+                    grid[yy > 2048+10, :] = np.nan
+                return grid
+
+            with patch("build.MAX_SAMPLES", limit):
+                rows = tiles([], None, 8, 10, planning=planning, bounds=bounds,
+                             cache=ShardCache(read))
+                return sorted((xyz, hashlib.sha256(grid.tobytes()).digest()) for xyz, grid in rows)
+
+        for planning, cropped in [(False, False), (True, False), (True, True)]:
+            with self.subTest(planning=planning, cropped=cropped):
+                reference = collect(4096**2, planning, cropped)
+                self.assertEqual(len(reference), len({key for key, _ in reference}))
+                self.assertEqual(collect(600**2, planning, cropped), reference)
+                self.assertEqual(collect(300**2, planning, cropped), reference)
+
+    def test_staged_missing_coarse_support(self):
+        # The requested fine tile has data. A gap outside it but within
+        # its required parent's footprint must still stop the build.
+        bounds = {8: (1, 1, 2, 2), 9: (2, 2, 3, 3), 10: (4, 4, 5, 5)}
+
+        def read(x, y, w, h):
+            grid = np.zeros((h, w), np.float32)
+            grid[:, np.arange(x, x+w) == WARP_PAD+1900] = np.nan
+            return grid
+
+        with patch("build.MAX_SAMPLES", 300**2), self.assertRaisesRegex(ValueError, "8/1/1"):
+            list(tiles([], None, 8, 10, bounds=bounds, cache=ShardCache(read)))
+
+    def test_filter_support_beyond_child_cores(self):
+        # A deep ancestor may need more than a tile of additional samples.
+        # Pieces read solely for its filter must not emit neighbouring tiles.
+        bounds = {8: (0, 0, 4, 4), 9: (0, 0, 8, 8)}
+        support = (512-300, 512-300, 768+300, 768+300)
+
+        def collect(limit):
+            def read(x, y, w, h):
+                self.assertLessEqual(w*h, limit)
+                xx = np.arange(x, x+w, dtype=np.float32)
+                yy = np.arange(y, y+h, dtype=np.float32)
+                return np.sin(xx)*np.cos(yy[:, None])
+
+            with patch("build.MAX_SAMPLES", limit):
+                gen = stage_grid(read, 8, 9, 2, 2, bounds, bounds, support)
+                tiles = [(xyz, grid.tobytes()) for xyz, grid in gen]
+                self.assertEqual(len(tiles), 5)
+                return sorted(tiles)
+
+        self.assertEqual(collect(600**2), collect(1800**2))
 
     def test_independent_regions(self):
         # A steep slope starts in the SE region. Its precision affects
