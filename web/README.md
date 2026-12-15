@@ -383,6 +383,29 @@ at each zoom, just as in `build.py`. The extractor preserves inline
 heights and copies each distinct compressed payload once, including its
 original overlap samples. It needs no GeoTIFFs, GDAL or encoder.
 
+To compare storage requirements before extracting, replace `--out FILE`
+with `--sizes`. For example, run
+
+```sh
+python3 dem-rs/extract.py web/data/swiss-region.dempack \
+  --bbox 5.9 45.8 10.5 47.9 --sizes
+```
+
+Each row gives the exact size of a complete pack from the selected
+minimum zoom through the indicated maximum. For this rectangle, all
+three totals matched the files written by the extractor.
+
+| Zooms | Tiles | Unique payloads | Directory bytes | Terrain bytes | Pack bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| z10 | 140 | 140 | 4,560 | 5,733,764 | 5,738,324 |
+| z10–11 | 653 | 653 | 21,008 | 24,163,883 | 24,184,891 |
+| z10–12 | 2,561 | 2,556 | 82,080 | 88,556,039 | 88,638,119 |
+
+The preview uses the same layout calculation as the writer, including
+inline heights, shared payloads, and the change to a paged directory
+above 16,384 tiles. It reads only directory data and creates no files.
+Payload checksums are verified when writing the extract.
+
 Both current directory formats are supported. The extractor reads the
 full directory of a small pack. For a paged pack it reads the root and
 only the leaves intersecting the requested tile IDs. It verifies those

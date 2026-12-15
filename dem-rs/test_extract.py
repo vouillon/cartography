@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from dempack import archive
-from extract import extract
+from extract import extract, sizes
 
 
 WORLD = (-180, -85, 180, 85)
@@ -33,6 +33,34 @@ class Extraction(unittest.TestCase):
             result = extract(self.source, self.target, NORTH, lo=1)
             self.assertEqual(result, (2, len(expected)))
             self.assertEqual(self.target.read_bytes(), expected)
+
+    def test_sizes_match_each_zoom_cutoff(self):
+        # A run crosses the z0/z1 boundary, then recurs after a flat
+        # tile. The final zoom pushes the output into the paged format.
+        records = list(enumerate([A, A, FLAT, B, A] + [A, FLAT]*8))
+        with patch("dempack.RESIDENT_LIMIT", 5):
+            self.source.write_bytes(archive(records, 0, 2))
+            rows = list(sizes(self.source, WORLD))
+            self.assertEqual([row[:4] for row in rows], [(0, 0, 1, 1), (0, 1, 5, 2), (0, 2, 21, 2)])
+            for lo, hi, count, _, directory, terrain in rows:
+                self.assertEqual(extract(self.source, self.target, WORLD, lo, hi),
+                                 (count, directory+terrain))
+                pack = self.target.read_bytes()
+                self.assertEqual(pack[13], 6 if hi == 2 else 2)
+                self.assertEqual(struct.unpack_from("<QQ", pack, 32), (directory, terrain))
+
+    def test_sizes_use_only_directory(self):
+        pack = archive([(0, A), (1, FLAT), (2, B), (3, B), (4, FLAT)], 0, 1)
+        # Two nonadjacent flat tiles need separate entries and no payload bytes.
+        self.source.write_bytes(pack)
+        self.assertEqual(list(sizes(self.source, NORTH, lo=1)), [(1, 1, 2, 0, 112, 0)])
+        self.assertFalse(self.target.exists())
+        # A damaged selected payload is detected on extraction only.
+        self.source.write_bytes(pack[:-1] + b"x")
+        self.assertEqual(list(sizes(self.source, WORLD, lo=1)),
+                         [(1, 1, 4, 1, 144, len(B))])
+        with self.assertRaisesRegex(ValueError, "payload checksum"):
+            extract(self.source, self.target, WORLD, lo=1)
 
     def test_first_reference_outside_crop(self):
         records = [(0, A), (1, B), (2, FLAT), (3, B), (4, A)]

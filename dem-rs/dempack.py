@@ -80,12 +80,19 @@ def stage_tiles(data, blobs):
     return index
 
 
+def directory_layout(count, runs, unique):
+    """Return the number of pages and the starts of the leaves and payloads."""
+    pages = (runs+PAGE-1)//PAGE
+    paged = count > RESIDENT_LIMIT
+    leaves = HEADER.size + pages * (32 if paged else 16)
+    start = leaves + (runs*36 if paged else (runs+unique)*16)
+    return pages, leaves, start
+
+
 def write_directory(out, lo, hi, count, entries, hashes, length):
     """Keep small packs compatible. Larger packs have independently verifiable leaves."""
-    pages = (len(entries)+PAGE-1)//PAGE
+    pages, leaves, start = directory_layout(count, len(entries), len(hashes)//16)
     paged = count > RESIDENT_LIMIT
-    leaves = 64 + pages * (32 if paged else 16)
-    start = leaves + (len(entries)*36 if paged else len(entries)*16 + len(hashes))
     out.write(HEADER.pack(b"DEMPACK1", lo, hi, 256, 2, 6 if paged else 2,
                           pages, 64, leaves, start, length, count, len(hashes)//16, 0))
     if not paged:
@@ -123,37 +130,52 @@ def write_archive(out, blobs, lo, hi, *, scratch=None):
         write_indexed(out, data, index, lo, hi)
 
 
-def write_indexed(out, data, index, lo, hi, *, verify=False):
-    """Copy unique payloads from a staging file or an existing pack."""
-    entries, offsets = [], {}
-    hashes = bytearray()
-    length = 0
-    for key in sorted(index):
-        ref = index[key]
+class Layout:
+    """Assign output offsets and merge runs as tiles arrive in Hilbert order."""
+
+    def __init__(self):
+        self.entries = []
+        self.offsets = {}
+        self.hashes = bytearray()
+        self.length = 0
+        self.count = 0
+
+    def add(self, key, ref):
         ordinal = None
         if isinstance(ref, tuple):
             pos, size, digest = ref
             # First occurrence in sorted order determines both the
             # payload offset and the position in the store key table.
-            if pos not in offsets:
-                offsets[pos] = (length | size << 44, len(offsets))
-                hashes.extend(digest)
-                length += size
-            ref, ordinal = offsets[pos]
-            if verify and (ref >> 44 != size or hashes[ordinal*16:ordinal*16+16] != digest):
-                raise ValueError("inconsistent DEM payload reference")
+            if pos in self.offsets:
+                ref, ordinal = self.offsets[pos]
+                if ref >> 44 != size or self.hashes[ordinal*16:ordinal*16+16] != digest:
+                    raise ValueError("inconsistent DEM payload reference")
+            else:
+                ref, ordinal = self.length | size << 44, len(self.offsets)
+                self.offsets[pos] = ref, ordinal
+                self.hashes.extend(digest)
+                self.length += size
+        entries = self.entries
         if entries and entries[-1][0]+entries[-1][1] == key and entries[-1][2] == ref:
             entries[-1][1] += 1
         else:
             entries.append([key, 1, ref, ordinal])
-    write_directory(out, lo, hi, len(index), entries, hashes, length)
-    for pos, (ref, ordinal) in offsets.items():
+        self.count += 1
+
+
+def write_indexed(out, data, index, lo, hi, *, verify=False):
+    """Copy unique payloads from a staging file or an existing pack."""
+    layout = Layout()
+    for key in sorted(index):
+        layout.add(key, index[key])
+    write_directory(out, lo, hi, layout.count, layout.entries, layout.hashes, layout.length)
+    for pos, (ref, ordinal) in layout.offsets.items():
         data.seek(pos)
         size = ref >> 44
         blob = data.read(size)
         if len(blob) != size:
             raise OSError("truncated staged D1 tile")
-        if verify and hashlib.sha256(blob).digest()[:16] != hashes[ordinal*16:ordinal*16+16]:
+        if verify and hashlib.sha256(blob).digest()[:16] != layout.hashes[ordinal*16:ordinal*16+16]:
             raise ValueError("DEM payload checksum mismatch")
         out.write(blob)
 

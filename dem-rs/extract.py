@@ -8,7 +8,8 @@ from pathlib import Path
 import struct
 import tempfile
 
-from dempack import HEADER, LIMIT, PAGE, RESIDENT_LIMIT, region_bounds, tile_id, write_indexed
+from dempack import (HEADER, LIMIT, PAGE, RESIDENT_LIMIT, Layout, directory_layout,
+                     region_bounds, tile_id, write_indexed)
 
 
 def check(ok):
@@ -134,6 +135,25 @@ class Directory:
         return index, lo, hi
 
 
+def sizes(source, bbox, lo=None, hi=None):
+    """Exact cumulative pack sizes through each zoom, using only the directory."""
+    with source.open("rb", buffering=0) as f:
+        index, lo, hi = Directory(f).select(bbox, lo, hi)
+    # Each zoom occupies a consecutive Hilbert ID range. Keep a single
+    # layout so shared payloads and merged runs can span zoom boundaries.
+    layout = Layout()
+    keys = iter(sorted(index))
+    key = next(keys, None)
+    for z in range(lo, hi+1):
+        stop = (4**(z+1)-1)//3
+        while key is not None and key < stop:
+            layout.add(key, index[key])
+            key = next(keys, None)
+        unique = len(layout.offsets)
+        _, _, directory = directory_layout(layout.count, len(layout.entries), unique)
+        yield lo, z, layout.count, unique, directory, layout.length
+
+
 def extract(source, target, bbox, lo=None, hi=None):
     if target.exists() and source.samefile(target):
         raise ValueError("output must differ from the source pack")
@@ -151,13 +171,24 @@ def extract(source, target, bbox, lo=None, hi=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("--out", type=Path, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--out", type=Path, help="write the selected tiles here")
+    action.add_argument("--sizes", action="store_true",
+                        help="report exact pack sizes through each zoom without writing a file")
     parser.add_argument("--bbox", nargs=4, type=float, required=True,
                         metavar=("WEST", "SOUTH", "EAST", "NORTH"))
     parser.add_argument("--min-zoom", type=int, help="default to the source minimum")
     parser.add_argument("--max-zoom", type=int, help="default to the source maximum")
     args = parser.parse_args()
     try:
+        if args.sizes:
+            rows = list(sizes(args.source, args.bbox, args.min_zoom, args.max_zoom))
+            print("Zooms        Tiles   Payloads   Directory (B)     Terrain (B)        Pack (B)")
+            for lo, hi, count, unique, directory, length in rows:
+                zoom = f"z{lo}" if hi == lo else f"z{lo}–{hi}"
+                print(f"{zoom:<7} {count:>10,} {unique:>10,} {directory:>15,} "
+                      f"{length:>15,} {directory+length:>15,}")
+            return
         count, size = extract(args.source, args.out, args.bbox, args.min_zoom, args.max_zoom)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
