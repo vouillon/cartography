@@ -4,7 +4,15 @@ type colour = { r : float; g : float; b : float; a : float }
 type width = { metres : float; min_px : float; max_px : float }
 type kind = Triangles | Segments
 type pass = Fill | Outline | Casing | Inline | Arrows
-type dash = { dash_px : float; gap_px : float; round : bool; ornament : bool }
+
+type dash = {
+  dash_px : float;
+  gap_px : float;
+  dash_w : float;
+  gap_w : float;
+  round : bool;
+  ornament : bool;
+}
 
 type paint = {
   colour : colour;

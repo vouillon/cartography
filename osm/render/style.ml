@@ -91,10 +91,12 @@ let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ?dash
     paint = { colour; width; extra_px; min_zoom; fade_zoom = fade; dash };
   }
 
-(* Dash patterns, CSS pixels at an integer zoom (Map_format.Dash); [ornament]: the
-   layer is drawn only where dashes are (Map_pack.dash). *)
-let dashes ?(round = false) ?(ornament = false) dash_px gap_px =
-  { dash_px; gap_px; round; ornament }
+(* Dash patterns, CSS pixels at an integer zoom (Map_format.Dash); [widths]: the least
+   dash and gap in widths of the stroke at that zoom (a dash then stays a dash on a
+   wide stroke); [ornament]: the layer is drawn only where dashes are (Map_pack.dash). *)
+let dashes ?(round = false) ?(ornament = false) ?widths dash_px gap_px =
+  let dash_w, gap_w = Option.value widths ~default:(0., 0.) in
+  { dash_px; gap_px; dash_w; gap_w; round; ornament }
 
 let ornament l =
   match l.paint.dash with Some { ornament; _ } -> ornament | None -> false
@@ -370,6 +372,11 @@ let class_defs =
     road "service" ~rank:0 ~values:[ "service" ] ~m:4. ~min_px:0.6 ~max_px:11.
       ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xffffff)
       ~casing:(hex 0xb5b5b5) ();
+    (* Paths: to scale (metres) up to a few pixels, capped from zoom 17.2 to 18 next to
+       the capped roads (the standard style's paths are 1.3 to 1.6 px there). Their
+       dashes keep their pixel lengths on thin lines and are at least 3.5 widths long
+       (with gaps of 2 or 1.5 widths) on wider ones, so that they read as dashes rather
+       than squares or dots (Map_format.Dash). *)
     line "footway"
       (all
          [
@@ -377,20 +384,24 @@ let class_defs =
            not_ in_tunnel;
          ])
       [
-        stroke ~min_zoom:14. ~z:50 ~dash:(dashes 3. 2.) (hex 0xfa8072)
-          (metres 1.5 ~min_px:0.8 ~max_px:4.);
+        stroke ~min_zoom:14. ~z:50
+          ~dash:(dashes ~widths:(3.5, 2.) 3. 2.)
+          (hex 0xfa8072)
+          (metres 1.5 ~min_px:0.8 ~max_px:2.2);
       ];
     line "cycleway"
       (all [ is "highway" [ "cycleway" ]; not_ in_tunnel ])
       [
         stroke ~min_zoom:13. ~z:51 (hex 0x3355ff)
-          (metres 1.5 ~min_px:0.8 ~max_px:4.);
+          (metres 1.5 ~min_px:0.8 ~max_px:2.2);
       ];
     line "track"
       (all [ is "highway" [ "track" ]; not_ in_tunnel ])
       [
-        stroke ~min_zoom:13. ~z:52 ~dash:(dashes 6. 3.) (hex 0x996600)
-          (metres 2.5 ~min_px:0.8 ~max_px:5.);
+        stroke ~min_zoom:13. ~z:52
+          ~dash:(dashes ~widths:(3.5, 1.5) 6. 3.)
+          (hex 0x996600)
+          (metres 2.5 ~min_px:0.8 ~max_px:4.);
       ];
     line "steps"
       (all [ is "highway" [ "steps" ]; not_ in_tunnel ])
