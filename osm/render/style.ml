@@ -90,8 +90,10 @@ let line name pred layers =
 
 (* Road widths follow the ground (metres) up to a cap in pixels, about the widths of
    the standard OpenStreetMap style at zoom 19 (27 px for tertiary and above, 17 for
-   minor roads, 11 for service roads): reached near zoom 18, constant above, where
-   widths to scale (30 to 60 px at zoom 19) left little room for the rest.
+   minor roads, 11 for service roads). The widths in metres, about two thirds of real
+   carriageways, are such that the caps are reached at zoom 18 (at 49 degrees north):
+   a road at zoom 17 is half as wide as at zoom 18, and constant above 18, where widths
+   to scale (30 to 60 px at zoom 19) left little room for the rest.
    A road: a casing (darker, 2.5 px wider) under an inline. Every casing (z 60..67) is
    drawn before every inline (z 70..77), so that crossing roads merge; within each, the
    more important roads come later. One-way roads (a layering bucket of their own,
@@ -286,17 +288,17 @@ let class_defs =
       (all [ in_tunnel; is "highway" major_roads ])
       [
         stroke ~pass:Casing ~min_zoom:12. ~extra_px:2. ~z:26 (hex 0xc9b8ad)
-          (metres 16. ~min_px:1.2 ~max_px:27.);
+          (metres 10.5 ~min_px:1.2 ~max_px:27.);
         stroke ~min_zoom:12. ~z:28 (hex 0xf7ebe1)
-          (metres 16. ~min_px:1.2 ~max_px:27.);
+          (metres 10.5 ~min_px:1.2 ~max_px:27.);
       ];
     line "tunnel_minor"
       (all [ in_tunnel; is "highway" vehicle_roads ])
       [
         stroke ~pass:Casing ~min_zoom:14. ~extra_px:2. ~z:26 (hex 0xc6c3c0)
-          (metres 8. ~min_px:0.8 ~max_px:17.);
+          (metres 6.5 ~min_px:0.8 ~max_px:17.);
         stroke ~min_zoom:14. ~z:27 (hex 0xf6f5f3)
-          (metres 8. ~min_px:0.8 ~max_px:17.);
+          (metres 6.5 ~min_px:0.8 ~max_px:17.);
       ];
     line "tunnel_rail"
       (all [ in_tunnel; is "railway" rails ])
@@ -304,32 +306,32 @@ let class_defs =
         stroke ~min_zoom:13. ~z:29 (hex 0xd2cfcc)
           (metres 2.5 ~min_px:0.8 ~max_px:5.);
       ];
-    road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:20. ~min_px:1.6
+    road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:13. ~min_px:1.6
       ~max_px:27. ~arrows:false ~colour:(hex 0xe892a2) ~casing:(hex 0xdc2a67) ();
-    road "trunk" ~rank:6 ~values:(links [ "trunk" ]) ~m:18. ~min_px:1.5
+    road "trunk" ~rank:6 ~values:(links [ "trunk" ]) ~m:12. ~min_px:1.5
       ~max_px:27. ~colour:(hex 0xf9b29c) ~casing:(hex 0xc84e2f) ();
-    road "primary" ~rank:5 ~values:(links [ "primary" ]) ~m:16. ~min_px:1.4
+    road "primary" ~rank:5 ~values:(links [ "primary" ]) ~m:10.5 ~min_px:1.4
       ~max_px:27. ~min_zoom:7. ~colour:(hex 0xfcd6a4) ~casing:(hex 0xa06b00) ();
-    road "secondary" ~rank:4 ~values:(links [ "secondary" ]) ~m:14. ~min_px:1.2
+    road "secondary" ~rank:4 ~values:(links [ "secondary" ]) ~m:9.5 ~min_px:1.2
       ~max_px:27. ~min_zoom:8. ~colour:(hex 0xf7fabf) ~casing:(hex 0x707d05) ();
-    road "tertiary" ~rank:3 ~values:(links [ "tertiary" ]) ~m:12. ~min_px:1.0
+    road "tertiary" ~rank:3 ~values:(links [ "tertiary" ]) ~m:8.5 ~min_px:1.0
       ~max_px:27. ~min_zoom:10. ~colour:(hex 0xffffff) ~casing:(hex 0x8f8f8f) ();
     road "minor" ~rank:2
       ~values:[ "residential"; "unclassified"; "living_street"; "road" ]
-      ~m:9. ~min_px:0.8 ~max_px:17. ~casing_zoom:13. ~min_zoom:11.
+      ~m:6.5 ~min_px:0.8 ~max_px:17. ~casing_zoom:13. ~min_zoom:11.
       ~colour:(hex 0xffffff) ~casing:(hex 0xa8a8a8) ();
-    road "pedestrian" ~rank:1 ~values:[ "pedestrian" ] ~m:6. ~min_px:0.8
+    road "pedestrian" ~rank:1 ~values:[ "pedestrian" ] ~m:5. ~min_px:0.8
       ~max_px:17. ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xdddde8)
       ~casing:(hex 0xa5a5a5) ();
     line "service_minor"
       (all [ is "highway" [ "service" ]; minor_service; not_ in_tunnel ])
       [
         stroke ~pass:Casing ~min_zoom:15. ~extra_px:2. ~z:60 (hex 0xb5b5b5)
-          (metres 3.5 ~min_px:0.6 ~max_px:7.);
+          (metres 2.75 ~min_px:0.6 ~max_px:7.);
         stroke ~min_zoom:15. ~z:70 (hex 0xffffff)
-          (metres 3.5 ~min_px:0.6 ~max_px:7.);
+          (metres 2.75 ~min_px:0.6 ~max_px:7.);
       ];
-    road "service" ~rank:0 ~values:[ "service" ] ~m:5. ~min_px:0.6 ~max_px:11.
+    road "service" ~rank:0 ~values:[ "service" ] ~m:4. ~min_px:0.6 ~max_px:11.
       ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xffffff)
       ~casing:(hex 0xb5b5b5) ();
     line "footway"
