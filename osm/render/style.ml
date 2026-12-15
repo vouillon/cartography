@@ -139,7 +139,7 @@ let rails =
    Colours mostly follow OSM Carto, some from the old Cairo renderer (osm_display.ml).
    z: landuse 10..18, water 20..26, tunnels 26..29, pedestrian areas 30, buildings 40,
    paths/aeroways/cliffs 50..55, road casings 60, road inlines and arrows 70, rail/aerialway
-   80..82, boundaries 139..141, coastline 145. Buildings fade in over half a zoom level
+   80..82, boundaries 140..141, coastline 145. Buildings fade in over half a zoom level
    (fill from 14, outline from 16) instead of popping. *)
 
 let class_defs =
@@ -260,14 +260,7 @@ let class_defs =
     area "military"
       (is "landuse" [ "military" ])
       [ fill ~min_zoom:10. ~z:11 (hex 0xf5d7d7) ];
-    (* Boundaries and protected areas are drawn by their rings only: never filled. *)
-    area "protected_area"
-      (any
-         [
-           is "boundary" [ "national_park"; "protected_area" ];
-           is "leisure" [ "nature_reserve" ];
-         ])
-      [ stroke ~pass:Outline ~min_zoom:10. ~z:139 (hex 0x4ca64c) (pixels 1.5) ];
+    (* Boundaries are areas (relations) drawn by their rings only: never filled. *)
     area "admin_boundary"
       (all
          [
