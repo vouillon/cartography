@@ -312,7 +312,9 @@ let layers ?(dashes = true) () =
                 in
                 let z = l.z + z_offset in
                 match l.pass with
-                | Inline when is_bridge && (not has_casing) && not l.ornament ->
+                | Inline
+                  when is_bridge && (not has_casing) && not (Style.ornament l)
+                  ->
                     let min_zoom = Float.max 13. l.paint.min_zoom in
                     let casing =
                       {

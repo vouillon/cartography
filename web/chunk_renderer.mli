@@ -54,8 +54,9 @@ val create :
   Map_format.Map_manifest.t ->
   t
 (** [decoder]: default [Direct]. [dashes] (default [true]): the dashed layers
-    dashed, else solid (no distances computed). [dash_fit] (default [true]): a
-    whole number of periods per polyline ({!Map_format.Dash}). *)
+    dashed, else solid and the ornaments left out (no distances computed).
+    [dash_fit] (default [true]): a whole number of periods per polyline
+    ({!Map_format.Dash}). *)
 
 val dash_stats : t -> float * int * int
 (** Since creation: milliseconds computing distances along lines at upload,

@@ -70,6 +70,10 @@ type dash = {
           [round]: dots. *)
   gap_px : float;  (** The gap between two dashes, [> 0]. *)
   round : bool;  (** Dashes end in half discs (dots), else square. *)
+  ornament : bool;
+      (** The layer exists only as dashes over another stroke of its class (the
+          ties of a railway, the ticks of an aerialway): a client that draws no
+          dashes leaves it out, instead of drawing it solid. *)
 }
 (** A dash pattern along a stroke (chunked maps of manifest version 10,
     {!Map_manifest}; drawn by the client, {!Dash}). *)

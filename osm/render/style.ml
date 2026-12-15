@@ -3,13 +3,7 @@ open Map_pack
 
 type tags = (string * string) list
 type geometry = Area | Line
-
-type layer = {
-  pass : Map_pack.pass;
-  z : int;
-  paint : Map_pack.paint;
-  ornament : bool;
-}
+type layer = { pass : Map_pack.pass; z : int; paint : Map_pack.paint }
 
 type style_class = {
   name : string;
@@ -86,27 +80,29 @@ let fill ?(min_zoom = 0.) ?(fade = 0.) ~z colour =
         fade_zoom = fade;
         dash = None;
       };
-    ornament = false;
   }
 
-(* [dash]: a dash pattern; [ornament]: drawn only by clients that draw dashes (see the
-   mli). *)
+(* [dash]: a dash pattern ({!dashes}). *)
 let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ?dash
-    ?(ornament = false) ~z colour width =
+    ~z colour width =
   {
     pass;
     z;
     paint = { colour; width; extra_px; min_zoom; fade_zoom = fade; dash };
-    ornament;
   }
 
-(* Dash patterns, CSS pixels at an integer zoom (Map_format.Dash). *)
-let dashes ?(round = false) dash_px gap_px = { dash_px; gap_px; round }
+(* Dash patterns, CSS pixels at an integer zoom (Map_format.Dash); [ornament]: the
+   layer is drawn only where dashes are (Map_pack.dash). *)
+let dashes ?(round = false) ?(ornament = false) dash_px gap_px =
+  { dash_px; gap_px; round; ornament }
+
+let ornament l =
+  match l.paint.dash with Some { ornament; _ } -> ornament | None -> false
 
 let undashed layers =
   List.filter_map
     (fun l ->
-      if l.ornament then None
+      if ornament l then None
       else Some { l with paint = { l.paint with dash = None } })
     layers
 
@@ -298,35 +294,42 @@ let class_defs =
            is "boundary" [ "administrative" ];
            int_tag "admin_level" ~low:2 ~high:4;
          ])
-      [ stroke ~pass:Outline ~z:141 (hex 0xa77ca9) (pixels 2.) ];
+      [
+        stroke ~pass:Outline ~z:141 ~dash:(dashes 8. 3.) (hex 0xa77ca9)
+          (pixels 2.);
+      ];
     area "admin_local"
       (all
          [
            is "boundary" [ "administrative" ];
            int_tag "admin_level" ~low:5 ~high:8;
          ])
-      [ stroke ~pass:Outline ~min_zoom:12. ~z:140 (hex 0xc3a6c4) (pixels 1.) ];
-    (* Lines. Vehicle roads in tunnels are drawn faded (a light casing and a pale
-       inline), major and minor roads apart, under buildings (z 26 to 29); railways in
-       tunnels muted; other tunnels (footways, culverts) are not drawn. *)
+      [
+        stroke ~pass:Outline ~min_zoom:12. ~z:140 ~dash:(dashes 4. 3.)
+          (hex 0xc3a6c4) (pixels 1.);
+      ];
+    (* Lines. Vehicle roads in tunnels are drawn faded (a light dashed casing and a
+       pale inline), major and minor roads apart, under buildings (z 26 to 29);
+       railways in tunnels muted and dashed; other tunnels (footways, culverts) are not
+       drawn. *)
     line "tunnel_major"
       (all [ in_tunnel; is "highway" major_roads ])
       [
-        stroke ~pass:Casing ~min_zoom:12. ~extra_px:2. ~z:26 (hex 0xc9b8ad)
-          (metres 16. ~min_px:1.2);
+        stroke ~pass:Casing ~min_zoom:12. ~extra_px:2. ~z:26
+          ~dash:(dashes 4. 3.) (hex 0xc9b8ad) (metres 16. ~min_px:1.2);
         stroke ~min_zoom:12. ~z:28 (hex 0xf7ebe1) (metres 16. ~min_px:1.2);
       ];
     line "tunnel_minor"
       (all [ in_tunnel; is "highway" vehicle_roads ])
       [
-        stroke ~pass:Casing ~min_zoom:14. ~extra_px:2. ~z:26 (hex 0xc6c3c0)
-          (metres 8. ~min_px:0.8);
+        stroke ~pass:Casing ~min_zoom:14. ~extra_px:2. ~z:26
+          ~dash:(dashes 4. 3.) (hex 0xc6c3c0) (metres 8. ~min_px:0.8);
         stroke ~min_zoom:14. ~z:27 (hex 0xf6f5f3) (metres 8. ~min_px:0.8);
       ];
     line "tunnel_rail"
       (all [ in_tunnel; is "railway" rails ])
       [
-        stroke ~min_zoom:13. ~z:29 (hex 0xd2cfcc)
+        stroke ~min_zoom:13. ~z:29 ~dash:(dashes 4. 3.) (hex 0xd2cfcc)
           (metres 2.5 ~min_px:0.8 ~max_px:5.);
       ];
     road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:20. ~min_px:1.6
@@ -363,7 +366,7 @@ let class_defs =
            not_ in_tunnel;
          ])
       [
-        stroke ~min_zoom:14. ~z:50 (hex 0xfa8072)
+        stroke ~min_zoom:14. ~z:50 ~dash:(dashes 3. 2.) (hex 0xfa8072)
           (metres 1.5 ~min_px:0.8 ~max_px:4.);
       ];
     line "cycleway"
@@ -381,13 +384,18 @@ let class_defs =
     line "steps"
       (all [ is "highway" [ "steps" ]; not_ in_tunnel ])
       [
-        stroke ~min_zoom:15. ~z:53 (hex 0xe0604f)
+        stroke ~min_zoom:15. ~z:53 ~dash:(dashes 2. 1.5) (hex 0xe0604f)
           (metres 2. ~min_px:1.5 ~max_px:6.);
       ];
     line "rail"
       (all [ is "railway" rails; not_ in_tunnel ])
       [
         stroke ~min_zoom:8. ~z:80 (hex 0x707070)
+          (metres 2.5 ~min_px:1.2 ~max_px:5.);
+        (* Ties: light dashes inside the grey line, once it is 3 pixels wide. *)
+        stroke ~min_zoom:17. ~z:80 ~extra_px:(-1.6)
+          ~dash:(dashes ~ornament:true 6. 6.)
+          (hex 0xeeeeee)
           (metres 2.5 ~min_px:1.2 ~max_px:5.);
       ];
     (* Rivers and streams (one colour, one z) under what crosses or stands in water:
@@ -422,7 +430,13 @@ let class_defs =
     line "aerialway"
       (is "aerialway"
          [ "cable_car"; "gondola"; "chair_lift"; "mixed_lift"; "drag_lift" ])
-      [ stroke ~min_zoom:12. ~z:82 (hex 0x555555) (pixels 1.2) ];
+      [
+        stroke ~min_zoom:12. ~z:82 (hex 0x555555) (pixels 1.2);
+        (* Ticks across the cable (the pylons' rhythm). *)
+        stroke ~min_zoom:14. ~z:82
+          ~dash:(dashes ~ornament:true 1. 15.)
+          (hex 0x555555) (pixels 6.);
+      ];
     line "pier_line"
       (is "man_made" [ "pier"; "breakwater"; "groyne" ])
       [
@@ -430,7 +444,10 @@ let class_defs =
           (metres 3. ~min_px:1. ~max_px:8.);
       ];
     line "ferry" (is "route" [ "ferry" ])
-      [ stroke ~min_zoom:10. ~z:25 (hex 0x6666aa) (pixels 1.2) ];
+      [
+        stroke ~min_zoom:10. ~z:25 ~dash:(dashes 6. 4.) (hex 0x6666aa)
+          (pixels 1.2);
+      ];
     line "cliff" (is "natural" [ "cliff" ])
       [ stroke ~min_zoom:13. ~z:54 (hex 0x888888) (pixels 1.5) ];
     line "coastline"

@@ -592,8 +592,15 @@ let test_dashes ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
           m.layers;
     }
   in
-  let dash = Some { Map_pack.dash_px = 6.; gap_px = 3.; round = false } in
-  let dots = Some { Map_pack.dash_px = 0.; gap_px = 2.5; round = true } in
+  let dash =
+    Some { Map_pack.dash_px = 6.; gap_px = 3.; round = false; ornament = false }
+  in
+  let dots =
+    Some { Map_pack.dash_px = 0.; gap_px = 2.5; round = true; ornament = false }
+  in
+  let ties =
+    Some { Map_pack.dash_px = 6.; gap_px = 6.; round = false; ornament = true }
+  in
   let round_trip (m : Map_manifest.t) =
     let b = Map_manifest.to_bytes m in
     let r = Map_manifest.read (src_of b) in
@@ -609,7 +616,8 @@ let test_dashes ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
         && Option.equal
              (fun (x : Map_pack.dash) y ->
                x.dash_px = y.dash_px && x.gap_px = y.gap_px
-               && Bool.equal x.round y.round)
+               && Bool.equal x.round y.round
+               && Bool.equal x.ornament y.ornament)
              r.layers.(1).paint.dash d
         && Option.is_none r.layers.(0).paint.dash
         && r.extras = base.extras && r.chunks = m10.chunks
@@ -619,6 +627,7 @@ let test_dashes ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
     [
       ("(dashes, no label sets)", m8, dash);
       ("(dots, no label sets)", m8, dots);
+      ("(an ornament, no label sets)", m8, ties);
       ("(dashes and label sets)", m9, dash);
     ];
   (* Versions 8 and 9 are unchanged, and do not read the slots of the dashes. *)
@@ -647,22 +656,25 @@ let test_dashes ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
    bad_bytes "version 10 without label sets called version 9" b');
   (* Strict validation of the dashes. *)
   let bad_dash name d = bad ("version 10: " ^ name) (with_dash (Some d) m8) in
-  bad_dash "gap 0" { dash_px = 6.; gap_px = 0.; round = false };
+  bad_dash "gap 0"
+    { dash_px = 6.; gap_px = 0.; round = false; ornament = false };
   bad_dash "dash 0 without round ends"
-    { dash_px = 0.; gap_px = 3.; round = false };
-  bad_dash "negative dash" { dash_px = -1.; gap_px = 3.; round = false };
-  bad_dash "period over 1024" { dash_px = 1000.; gap_px = 100.; round = false };
-  bad_dash "nan" { dash_px = nan; gap_px = 3.; round = false };
+    { dash_px = 0.; gap_px = 3.; round = false; ornament = false };
+  bad_dash "negative dash"
+    { dash_px = -1.; gap_px = 3.; round = false; ornament = false };
+  bad_dash "period over 1024"
+    { dash_px = 1000.; gap_px = 100.; round = false; ornament = false };
+  bad_dash "nan" { dash_px = nan; gap_px = 3.; round = false; ornament = false };
   bad "version 10: a dash on a fill" (with_dash ~layer:0 dash m8);
-  (* Flags other than 0 and 1 (slot 5 of [layers], the first layer's at byte offset of
+  (* Flags other than bits 0 and 1 (slot 5 of [layers], the first layer's at byte offset of
      the section + 20). *)
   (let b, _ = round_trip (with_dash dash m8) in
    let c = Container.read ~magic:Map_manifest.magic ~version:10 (src_of b) in
    match Container.find c "layers" with
    | Some e ->
        let b' = Bytes.copy b in
-       Bytes.set_int32_le b' (e.offset + 20) 2l;
-       bad_bytes "version 10: layer flags 2" b';
+       Bytes.set_int32_le b' (e.offset + 20) 4l;
+       bad_bytes "version 10: layer flags 4" b';
        (* Flags 1 alone, with no dash: refused too. *)
        Bytes.set_int32_le b' (e.offset + 20) 1l;
        bad_bytes "version 10: round flag without a dash" b'
@@ -2448,7 +2460,9 @@ let check_map ?(v3 = false) name db ~tables ~dir =
        (Map_manifest.content_hash_name kind)
        (String.get_int32_le (read_file manifest) 8))
     (m.content_hash = kind && m'.content_hash = kind
-    && String.get_int32_le (read_file manifest) 8 = if v3 then 8l else 6l)
+    (* The style's dashes: version 10 in format 3, none in format 2. *)
+    && Bool.equal (Map_manifest.has_dashes m') v3
+    && String.get_int32_le (read_file manifest) 8 = if v3 then 10l else 6l)
     "";
   check
     (name ^ ": the hashes are those of the chunks' prefixes and tails")
@@ -4029,7 +4043,9 @@ let test_dash () =
     "accepted";
   (* The pattern's size on the ground is that of the nearest integer zoom: constant
      within a step, halved across a half level. *)
-  let d = { Map_pack.dash_px = 6.; gap_px = 3.; round = false } in
+  let d =
+    { Map_pack.dash_px = 6.; gap_px = 3.; round = false; ornament = false }
+  in
   let ground z = Dash.period d ~dpr:2. ~zoom:z /. Float.pow 2. z in
   let close a b = Float.abs (a -. b) <= 1e-9 *. Float.abs b in
   check
@@ -4096,7 +4112,9 @@ let test_dash () =
     && Float.abs (half_dash a +. half_dash b -. (fraction *. 18.)) < 1.)
     "";
   (* Dots: discs of the stroke's half width centred on the multiples of the period. *)
-  let dots = { Map_pack.dash_px = 0.; gap_px = 8.; round = true } in
+  let dots =
+    { Map_pack.dash_px = 0.; gap_px = 8.; round = true; ornament = false }
+  in
   let c u =
     Dash.coverage ~period:8. ~fraction:(Dash.fraction dots) ~round:true
       ~half_width:1.5 u

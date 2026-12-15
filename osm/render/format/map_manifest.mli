@@ -51,7 +51,8 @@
     background   f32   4              as Map_pack
     class_names  u8    bytes          as Map_pack
     layers       i32   8 per layer    cls, kind, pass, z, bucket, flags, 0, 0 (drawing
-                                      order; flags, version 10: 1 for round dashes)
+                                      order; flags, version 10: bit 0 round
+                                      dashes, bit 1 an ornament)
     paints       f32   12 per layer   as Map_pack (with fade_zoom); version 10: slots
                                       10 and 11 dash_px and gap_px (0, 0: solid)
     meta         f64   8              fanout, index length, chunk format (2 or 3), data

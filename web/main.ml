@@ -991,7 +991,7 @@ let start_map hud url buf ~fetch_ms ~routing =
     | Some "ocaml", _ | _, None -> Direct
     | _, Some w -> Wasm w
   in
-  (* dash=0: dashed layers drawn solid; dashfit=0: no whole number of periods per
+  (* dash=0: dashed layers drawn solid, ornaments left out; dashfit=0: no whole number of periods per
      polyline (the pattern starts at each polyline's first point). *)
   let renderer =
     Chunk_renderer.create ~decoder

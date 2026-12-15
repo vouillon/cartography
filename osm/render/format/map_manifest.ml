@@ -295,7 +295,10 @@ let to_bytes t =
              Map_pack.pass_code l.pass;
              l.z;
              l.bucket;
-             (match dash l with Some { round = true; _ } -> 1 | _ -> 0);
+             (match dash l with
+             | Some d ->
+                 (if d.round then 1 else 0) lor if d.ornament then 2 else 0
+             | None -> 0);
              0;
              0;
            ])
@@ -956,8 +959,14 @@ let read src =
     else
       match (fl 10, fl 11, int 5) with
       | 0., 0., 0 -> None
-      | dash_px, gap_px, ((0 | 1) as flags) ->
-          Some { Map_pack.dash_px; gap_px; round = flags = 1 }
+      | dash_px, gap_px, flags when flags land lnot 3 = 0 ->
+          Some
+            {
+              Map_pack.dash_px;
+              gap_px;
+              round = flags land 1 <> 0;
+              ornament = flags land 2 <> 0;
+            }
       | _, _, flags -> fail "layer flags %d" flags
   in
   let layers =

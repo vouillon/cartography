@@ -18,16 +18,7 @@ open Map_format
 
 type tags = (string * string) list
 type geometry = Area | Line
-
-type layer = {
-  pass : Map_pack.pass;
-  z : int;
-  paint : Map_pack.paint;
-  ornament : bool;
-      (** A dashed layer drawn over another stroke of its class (the ties of a
-          railway, the ticks of an aerialway): left out where dashes are not
-          drawn ({!undashed}). *)
-}
+type layer = { pass : Map_pack.pass; z : int; paint : Map_pack.paint }
 
 type style_class = {
   name : string;
@@ -64,10 +55,13 @@ val has_stroke : int -> bool
 (** The class has a stroke layer: for an area class, its rings are also stored
     as lines. *)
 
+val ornament : layer -> bool
+(** The layer is an ornament: dashes only ([Map_pack.dash.ornament]). *)
+
 val undashed : layer list -> layer list
 (** The layers of a class as drawn without dashes (map packs, format-2 chunked
-    maps: their files have no dashes): the ornaments left out, the other layers
-    solid. *)
+    maps: their files have no dashes): the ornaments ([Map_pack.dash.ornament])
+    left out, the other layers solid. *)
 
 val background : Map_pack.colour
 (** The colour of land where nothing is drawn: neutral. The sea is drawn by the

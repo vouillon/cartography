@@ -97,6 +97,7 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
       Float.equal x.dash_px y.dash_px
       && Float.equal x.gap_px y.gap_px
       && Bool.equal x.round y.round
+      && Bool.equal x.ornament y.ornament
   | _ -> false
 
 let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true) (gl : Gl.ctx)
@@ -411,6 +412,12 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           && cam.zoom >=. l.paint.min_zoom
           && List.memq l.kind t.kinds
           && (t.casing || l.pass != Casing)
+          (* An ornament is drawn dashed or not at all (dash=0). *)
+          &&
+          match l.paint.dash with
+          | Some { ornament = true; _ } ->
+              t.dashed.((l.cls * m.buckets) + l.bucket)
+          | _ -> true
         then begin
           let key = (l.cls * m.buckets) + l.bucket in
           (* A fade from min_zoom (buildings): the colour's alpha. *)
