@@ -165,7 +165,7 @@ let box z left top right bottom =
       ("bottom", n bottom);
     |]
 
-let query t ~region boxes =
+let query t ~region ?(halo = false) boxes =
   let id = t.next in
   t.next <- id + 1;
   let p, resolve, _ = Promise.with_resolvers () in
@@ -174,6 +174,7 @@ let query t ~region boxes =
     [|
       ("query", inj (Js.number_of_float (float id)));
       ("region", inj (Js.bool region));
+      ("halo", inj (Js.bool halo));
       ("boxes", inj (Js.array boxes));
     |]
     [||];
@@ -232,7 +233,8 @@ let window t z left top right bottom ~on_change =
             Promise.resolve ()));
       None
 
-let open_pack ~labels ~store ~url ~on_ready ~on_tile ~on_failure ~on_error =
+let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
+    ~on_error =
   ignore
     (Store.fetch_manifest ~load store url
     |> Promise.map (fun (m : Store.manifest) ->
@@ -312,7 +314,11 @@ let open_pack ~labels ~store ~url ~on_ready ~on_tile ~on_failure ~on_error =
         Js.Unsafe.set worker "onerror"
           (Js.wrap_callback (fun _ -> fail "worker failed"));
         post worker
-          [| ("open", inj m.buf); ("labels", inj (Js.bool labels)) |]
+          [|
+            ("open", inj m.buf);
+            ("labels", inj (Js.bool labels));
+            ("includeFlat", inj (Js.bool include_flat));
+          |]
           [| m.buf |])
     |> Promise.catch (fun _ ->
         on_error ("could not load " ^ url);
@@ -407,7 +413,7 @@ let request t ~wanted indices =
                 | buf -> deliver i buf)))
           local
 
-let region t (frame : Map_pack.frame) (bounds : Map_chunk.box) =
+let region t ~halo (frame : Map_pack.frame) (bounds : Map_chunk.box) =
   if t.whole then Promise.resolve (t.url, [], [])
   else
     let world = 2. *. Float.pi *. Mercator.radius in
@@ -428,7 +434,7 @@ let region t (frame : Map_pack.frame) (bounds : Map_chunk.box) =
               (at ceil bottom))
       in
       let item b = (b.key, b.offset, b.len) in
-      query t ~region:true boxes
+      query t ~region:true ~halo boxes
       |> Promise.map (fun (_, blobs, pages) ->
           ( t.url,
             Array.to_list (Array.map (fun (_, b) -> item b) blobs),
@@ -439,7 +445,8 @@ let region t (frame : Map_pack.frame) (bounds : Map_chunk.box) =
         (fun (v : tile) ->
           let n = float (1 lsl v.z) in
           if
-            float v.x <. right *. n
+            v.index >= 0
+            && float v.x <. right *. n
             && float (v.x + 1) >. left *. n
             && float v.y <. bottom *. n
             && float (v.y + 1) >. top *. n

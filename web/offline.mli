@@ -75,7 +75,7 @@ val install_regions :
   data_url:string ->
   Map_pages.t ->
   routing:(unit -> Routing.t option) ->
-  dem:Dem_source.t option Promise.t option ->
+  dem:Dem_stack.t option Promise.t option ->
   unit
 (** The region panel and the hooks [__map.regionPlan()] (a promise of what a
     download of the view would fetch:

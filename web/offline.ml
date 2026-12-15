@@ -303,7 +303,7 @@ type plan = {
   page_items : item list;  (** Pages of the index file (M10). *)
   map_items : item list;
   routing_items : item list;
-  dem_url : string;
+  dem_sources : (string * item list) list;
   dem_items : item list;
   dem_pages : item list;
   box : float array;  (** lon0, lat0, lon1, lat1 *)
@@ -336,13 +336,13 @@ let rec plan store (cam : Camera.t) pages (routing : Routing.t option) dem =
   |> Promise.then_ (fun () ->
       match dem with None -> Promise.resolve None | Some p -> p)
   |> Promise.then_ (function
-    | None -> Promise.resolve ("", [], [])
-    | Some d -> Dem_source.region d m.frame box)
+    | None -> Promise.resolve []
+    | Some d -> Dem_stack.region d m.frame box)
   |> Promise.map (fun terrain ->
       plan_loaded store m ps (x0, y0, x1, y1) box routing terrain)
 
 and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing
-    (dem_url, blobs, leaves) =
+    terrain =
   let page_items =
     List.map
       (fun p ->
@@ -398,8 +398,28 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing
                 { key = c.keys.(ch); offset = off; length = len }))
     | None -> []
   in
-  let items = List.map (fun (key, offset, length) -> { key; offset; length }) in
-  let dem_items = items blobs and dem_pages = items leaves in
+  (* Content keys are shared across packs, offsets belong to one URL.
+     Pin each key once and fetch it from the first archive that has it. *)
+  let seen = String_tbl.create 32 in
+  let items =
+    List.filter_map (fun (key, offset, length) ->
+        if String_tbl.mem seen key then None
+        else (
+          String_tbl.add seen key ();
+          Some { key; offset; length }))
+  in
+  let parts =
+    List.map
+      (fun (url, blobs, leaves) ->
+        let payloads = items blobs in
+        (url, payloads, items leaves))
+      terrain
+  in
+  let dem_sources =
+    List.map (fun (url, payloads, pages) -> (url, pages @ payloads)) parts
+  in
+  let dem_items = List.concat_map (fun (_, b, _) -> b) parts in
+  let dem_pages = List.concat_map (fun (_, _, p) -> p) parts in
   let all = page_items @ map_items @ routing_items @ dem_items @ dem_pages in
   let sum l = List.fold_left (fun a it -> a +. float it.length) 0. l in
   let f = m.frame in
@@ -409,7 +429,7 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing
     page_items;
     map_items;
     routing_items;
-    dem_url;
+    dem_sources;
     dem_items;
     dem_pages;
     box =
@@ -456,7 +476,9 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
     (* The pages were loaded for the plan, through the store: normally there already. *)
     (requests store ~url:index_url ~gap:4096 p.page_items
     @ requests store ~url:data_url ~gap:(32 * 1024) p.map_items
-    @ requests store ~url:p.dem_url ~gap:0 (p.dem_pages @ p.dem_items)
+    @ List.concat_map
+        (fun (url, items) -> requests store ~url ~gap:0 items)
+        p.dem_sources
     @
     match Option.bind routing Routing.cells with
     | Some c -> requests store ~url:c.chunks_url ~gap:16384 p.routing_items

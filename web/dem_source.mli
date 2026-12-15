@@ -1,5 +1,6 @@
 (** Regional DEMPACK1 directory, range I/O and worker decoding. Tiles with
-    identical content share a blob index. Flat tiles are omitted. *)
+    identical content share a blob index. With [include_flat], index -1 denotes
+    constant coverage, which masks lower priority terrain. *)
 
 open Js_of_ocaml
 
@@ -17,6 +18,7 @@ type t
 
 val open_pack :
   labels:bool ->
+  include_flat:bool ->
   store:Store.t option ->
   url:string ->
   on_ready:(t -> unit) ->
@@ -40,7 +42,7 @@ val window :
   int ->
   on_change:(unit -> unit) ->
   (tile list * int) option
-(** [window t z left top right bottom] returns the non-flat tiles and number of
+(** [window t z left top right bottom] returns the covered tiles and number of
     distinct blobs in a half-open rectangle, or [None] while loading. Call
     [request] on indices from the selected window. *)
 
@@ -50,10 +52,11 @@ val request : t -> wanted:(int -> bool) -> int list -> unit
 
 val region :
   t ->
+  halo:bool ->
   Map_format.Map_pack.frame ->
   Map_format.Map_chunk.box ->
   (string * (string * float * int) list * (string * float * int) list) Promise.t
 (** The URL and distinct (store key, offset, length) triples for payloads and
-    pages at all zoom levels intersecting a map-relative region. A whole-file
-    download is already held as the manifest and has no separate blobs to pin.
-*)
+    pages at all zoom levels intersecting a map-relative region. [halo] includes
+    one extra cell of directory pages only. A whole-file download is already
+    held as the manifest and has no separate blobs to pin. *)

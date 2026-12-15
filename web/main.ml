@@ -780,14 +780,14 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
 
 (* ---- Start ---- *)
 
-let param name =
+let params name =
   let search = Js.to_string window##.location##.search in
   let search =
     if String.length search > 0 then
       String.sub search 1 (String.length search - 1)
     else ""
   in
-  List.find_map
+  List.filter_map
     (fun kv ->
       match String.index_opt kv '=' with
       | Some i when String.equal (String.sub kv 0 i) name ->
@@ -797,6 +797,8 @@ let param name =
                   (Js.string (String.sub kv (i + 1) (String.length kv - i - 1)))))
       | _ -> None)
     (String.split_on_char '&' search)
+
+let param name = List.nth_opt (params name) 0
 
 let fail hud msg =
   Gl.report msg;
@@ -1044,8 +1046,9 @@ let start_map hud url buf ~fetch_ms ~routing =
            Js.bool (Chunk_loader.stats loader).zero_copy))
   in
   let relief =
-    Option.map
-      (fun url ->
+    match params "dem" with
+    | [] -> None
+    | urls ->
         let capacity =
           Option.bind (param "demslots") int_of_string_opt
           |> Option.value ~default:128 |> max 1 |> min 256
@@ -1054,8 +1057,9 @@ let start_map hud url buf ~fetch_ms ~routing =
           Option.is_some labels
           && match param "contourlabels" with Some "0" -> false | _ -> true
         in
-        Relief.create gl ~labels ~store:!Offline.store ~url ~capacity ~on_change)
-      (param "dem")
+        Some
+          (Relief.create gl ~labels ~store:!Offline.store ~urls ~capacity
+             ~on_change)
   in
   let a =
     start ?labels ?relief hud ~url

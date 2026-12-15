@@ -102,7 +102,7 @@ function intervals(boxes) {
   return ranges;
 }
 
-function pager(root, load) {
+function pager(root, load, includeFlat = false) {
   const cache = new Map();
   let requests = 0;
   function get(page) {
@@ -123,10 +123,14 @@ function pager(root, load) {
     if (cache.size > 32) cache.delete(cache.keys().next().value);
     return promise;
   }
-  return async (boxes, region) => {
+  return async (boxes, region, halo = false) => {
     const ranges = intervals(boxes), pages = [];
+    // Pin the neighbour directory pages needed to reconstruct blend masks
+    // offline, but keep the payload filter on the original region.
+    const pageRanges = halo ? intervals(boxes.map(({z,left,top,right,bottom}) =>
+      ({z,left:left-1,top:top-1,right:right+1,bottom:bottom+1}))) : ranges;
     let cursor = 0;
-    for (const r of ranges) {
+    for (const r of pageRanges) {
       // Binary search past gaps, even on near-world archives.
       let hi = root.pages.length;
       while (cursor < hi) {
@@ -142,15 +146,15 @@ function pager(root, load) {
     for (let i=0; i<pages.length; i+=6) {
       const batch = await Promise.all(pages.slice(i,i+6).map(get));
       for (const rows of batch) for (const {first,end,blob} of rows) {
-        if (!blob) continue;
+        if (!blob && (region || !includeFlat)) continue;
         while (j < ranges.length && ranges[j].end <= first) j++;
         for (let k=j; k<ranges.length && ranges[k].first<end; k++) {
           const r = ranges[k];
-          blobs.set(blob.index,blob);
+          if (blob) blobs.set(blob.index,blob);
           if (region) break;
           for (let id=Math.max(first,r.first); id<Math.min(end,r.end); id++) {
             while (id >= (4**(z+1)-1)/3) z++;
-            tiles.push({...xyz(id,z),index:blob.index});
+            tiles.push({...xyz(id,z),index:blob ? blob.index : -1});
           }
         }
       }
@@ -160,7 +164,7 @@ function pager(root, load) {
 }
 
 // Full-file inspection for command-line checks. The browser uses pager().
-function fullPaged(buffer) {
+function fullPaged(buffer, includeFlat) {
   const root = pagedRoot(buffer);
   check(buffer.byteLength === root.size || buffer.byteLength === root.data);
   const tiles = [], blobs = [];
@@ -172,7 +176,13 @@ function fullPaged(buffer) {
     for (const {first,end,blob} of readLeaf(root,page,bytes)) {
       total += end-first;
       check(total <= root.count);
-      if (!blob) continue;
+      if (!blob) {
+        if (includeFlat) for (let id=first; id<end; id++) {
+          while (id >= (4**(z+1)-1)/3) z++;
+          tiles.push({...xyz(id,z),index:-1});
+        }
+        continue;
+      }
       const {index,offset,len,key} = blob;
       if (index === blobs.length) {
         check(offset === next);
@@ -191,8 +201,8 @@ function fullPaged(buffer) {
   return {min:root.min,max:root.max,whole:root.whole,tiles,blobs};
 }
 
-function directory(buffer) {
-  if (buffer.byteLength >= 64 && new DataView(buffer).getUint8(13) === 6) return fullPaged(buffer);
+function directory(buffer, includeFlat = false) {
+  if (buffer.byteLength >= 64 && new DataView(buffer).getUint8(13) === 6) return fullPaged(buffer, includeFlat);
   const view = new DataView(buffer);
   const u16 = i => view.getUint16(i, true);
   const u32 = i => view.getUint32(i, true);
@@ -229,6 +239,11 @@ function directory(buffer) {
     check(total <= count && end <= (4 ** (max + 1) - 1) / 3);
     if (hi >>> 31) {
       check(hi === 0x80000000 && Number.isFinite(f32(p + 8)));
+      // In an overlay a constant tile masks lower-priority relief.
+      if (includeFlat) for (let id=first; id<end; id++) {
+        while (id >= (4 ** (z + 1) - 1) / 3) z++;
+        tiles.push({...xyz(id, z), index:-1});
+      }
       continue;
     }
     const offset = data + u32(p + 8) + (hi & 4095) * 2 ** 32, len = hi >>> 12;
@@ -292,10 +307,10 @@ else {
         label = data.labels;
         if (new Uint8Array(data.open)[13] === 6) {
           const root = pagedRoot(data.open);
-          query = pager(root,load);
+          query = pager(root,load,data.includeFlat);
           pack = {min:root.min,max:root.max,whole:root.whole,unique:root.unique,
                   paged:true,tiles:[],blobs:[]};
-        } else pack = directory(data.open);
+        } else pack = directory(data.open,data.includeFlat);
         if (pack.whole) file = data.open;
         const response = await fetch('data/dem.wasm');
         if (!response.ok) throw Error('dem.wasm HTTP ' + response.status);
@@ -308,7 +323,7 @@ else {
         if (data.buffer) job.resolve(data.buffer);
         else job.reject(Error('DEM directory page unavailable'));
       } else if (data.query) {
-        self.postMessage({query:data.query,...await query(data.boxes,data.region)});
+        self.postMessage({query:data.query,...await query(data.boxes,data.region,data.halo)});
       } else {
         const {index, buffer} = data;
         const {offset, len} = query ? data : pack.blobs[index];

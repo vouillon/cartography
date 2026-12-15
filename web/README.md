@@ -59,7 +59,8 @@ time to issue a frame (last 60 frames), and the load timings.
 
 ## Shaded relief and contours (regional prototype)
 
-Add `&dem=data/liechtenstein.dempack` to a chunked map URL. The layer is
+Add `&dem=data/liechtenstein.dempack` to a chunked map URL. Repeat
+[`dem=` for multiple packs](#combining-terrain-packs). The layer is
 optional. Without it, the viewer makes no terrain requests. With it, the
 viewer streams visible tiles, draws hillshade and contours between landcover
 and water, and reuses the highest available grid at closer zooms. Minor
@@ -174,7 +175,7 @@ rights reserved.
   the world edges at the finest zoom. Builds spanning more than six
   zoom steps can exceed that margin near an edge. Missing heights
   remain an error.
-- The viewer opens one pack at a time. Up to 16,384 tiles, it loads the
+- For each pack with up to 16,384 tiles, the viewer loads the
   full directory (at most 525,376 bytes). Larger packs use a paged
   directory with up to 65,535 leaves of 256 runs. The builder caps the
   region at 16,776,960 tiles across all zooms, even when runs compress
@@ -469,6 +470,60 @@ beside the output while it is being written.
 Extracting the entire 17,065-tile region reproduced the original file
 byte for byte. An eight-tile extract at `8.42 48.97 8.46 48.99` also
 matched the independent build from the original GeoTIFFs.
+
+### Combining terrain packs
+
+Repeat `dem=` in the viewer URL to combine a coarse base with local
+detail. At the selected zoom each pack contributes at its finest level
+up to that zoom. Packs starting above it are skipped. The finest tile
+covering each cell wins, with ties going to the first URL. An inline
+constant height masks lower layers without using a texture slot.
+
+For example, the following fixture splits `swiss-wide.dempack` into
+a z6–11 base and two overlapping z12 extracts around Liechtenstein.
+It also writes a northern extract for an inside corner test and a
+one-tile constant overlay.
+
+```sh
+PYTHONPATH=dem-rs python3 dem-rs/tests/stack.py web/data
+dune build --build-dir _build-web @web/site
+web/serve.sh
+```
+
+Open [Steg with both extracts](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/swiss-west.dempack&dem=data/swiss-east.dempack&dem=data/swiss-base.dempack&view=9.568,47.119,14.4&routing=0)
+or [the edge of the western extract](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/swiss-west.dempack&dem=data/swiss-base.dempack&view=9.568,47.119,14.4&routing=0).
+The second view draws z12 terrain on the west and a quadrant of a
+z11 tile on the east. Each cell draws once. Contour numbers are drawn
+only in the cell containing their anchor.
+
+Where detail ends over a continuous coarser layer, the shader blends
+elevations over the outer 24 detail texels (about 620 m at z12 near
+Steg). A cubic smoothstep reaches the base with zero weight derivative.
+Hillshade and contour widths use the derivative of the blended surface,
+including the slope introduced by the changing weight. Contour numbers
+whose original anchors fall in the transition are omitted. The shader
+samples the base only inside the transition. Equal-resolution neighbours
+from separate packs keep their original detail, as do boundaries without
+an underlying surface. Each cell blends with at most one coarser level.
+This assumes compatible elevations and aligned grids across packs.
+
+The viewer checks all eight neighbours, including those outside the
+viewport, so the transition stays fixed while panning. A diagonal contact
+rounds an inside corner. `__map.demStats().blended` counts cells drawn with
+a transition mask, even when its feathered strip is off screen.
+
+Each pack opens its own directory and worker. The GPU cache, upload
+budget and request limit are shared. Blob indices are local to a pack,
+so equal numbers in different directories cannot overwrite each other.
+On a zoom-in, a resident parent from another pack can cover a cell
+while its detail loads.
+
+Run `node web/test/terrain_stack.mjs _build-web/default/web` with these
+fixtures and the paged `swiss-region.dempack`. At Steg the western and
+eastern extracts share one visible z12 tile. In either URL order the
+two extracts together reproduce the original pack's pixels. The
+offline download needs eight distinct terrain payloads across the
+three packs, including the six coarser levels.
 
 ### Building adjoining regions
 
@@ -798,9 +853,14 @@ Adjacent visible blobs share ranges up to 1 MiB. On localhost or HTTPS
 the default offline store checks blob hashes and caches the resident
 prefix by URL, with pages and blobs stored by content. Visited tiles
 share the map's eviction budget. **Offline region downloads** pin the
-required leaves and terrain at every stored zoom. Reopen with the same
-`dem=` URL. With `store=0`, terrain loads directly from the network
-without persistence or payload hash checks. Older packs without keys
+required leaves and terrain at every stored zoom of each mounted pack.
+Stacks with different maximum zooms also pin directory pages for one
+extra cell around the region to reconstruct the boundary offline. This
+adds no neighbouring terrain payloads. Identical content keys are
+counted and pinned once across packs. Distinct versions of the same
+tile are both included. Reopen with the same `dem=` URLs in the same
+order. With `store=0`, terrain loads directly from the network without
+persistence or payload hash checks. Older packs without keys
 and servers that ignore HTTP Range require a whole-file download.
 Use a Range-capable server for large packs.
 
@@ -809,12 +869,13 @@ slices before drawing, keeping visible tiles in a GPU LRU. A resident
 ancestor can fill a quad until the finer tile arrives. `demslots=N`
 sets the capacity (1–256, default 128 or 17.3 MB, capped by the number of
 unique blobs). The viewer steps down to a coarser level if needed to fit
-the view. A paged viewport also steps down if it spans over 1,024 cells
-to bound work when zoomed far out. If even the lowest level exceeds
-capacity the layer is hidden.
+the visible tiles and their blend partners. Paged and multi-pack views
+also step down above 1,024 cells to bound work when zoomed far out.
+If even the lowest level exceeds capacity the layer is hidden.
 `__map.demStats()` reports visible tiles, resident slices, cumulative
 evictions, contour numbers in the label buffer, gaps in the contour lines
-and quads drawn from ancestors in the last frame. `directoryPages` counts
+and quads drawn with transitions or fallback ancestors in the last
+frame. `directoryPages` counts
 cached leaves and `pageRequests` counts cumulative leaf loads, including
 loads from the offline store. `__map.regionPlan()` reports `demPages` and
 `demChunks` separately.

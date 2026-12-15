@@ -15,6 +15,8 @@ void main() {
 }
 |}
 
+let blend_width = 24.
+
 let fragment =
   {|#version 300 es
 precision highp float;
@@ -22,6 +24,11 @@ precision highp int;
 uniform highp usampler2DArray u_grid;
 uniform highp sampler2D u_gaps; // one label per 32 CSS pixel cell
 uniform int u_slot;
+uniform int u_edges;            // W E N S NW NE SW SE
+uniform float u_blendWidth;     // native detail texels
+uniform int u_parentSlot;
+uniform vec3 u_parentUV;
+uniform vec2 u_parentHeight;    // base relative to detail base, step
 uniform vec2 u_height;          // base, step in metres
 uniform vec3 u_scale;           // top Mercator ordinate (radians), span, texels/equatorial metre
 uniform vec3 u_style;           // exaggeration, minor interval, device pixel ratio
@@ -41,24 +48,42 @@ void weights(float t, out vec4 w, out vec4 dw) {
 // Evaluate the cubic B-spline relative to a local anchor h0 (in raw texels)
 // to prevent catastrophic cancellation in the derivatives.
 // At p=258 the last cell has t=1, so even the zero-weight tap stays in bounds.
-vec3 surface(vec2 p, out float h0) {
+vec3 surface(vec2 p, int slot, float stepM, out float h0) {
   ivec2 i = clamp(ivec2(floor(p)), ivec2(2), ivec2(257));
   vec2 f = p - vec2(i);
   vec4 wx, dx, wy, dy, rows, slopes;
   weights(f.x, wx, dx);
   weights(f.y, wy, dy);
-  h0 = float(texelFetch(u_grid, ivec3(i + ivec2(-1, -1), u_slot), 0).r);
+  h0 = float(texelFetch(u_grid, ivec3(i + ivec2(-1, -1), slot), 0).r);
   for (int j = 0; j < 4; j++) {
     vec4 h;
     for (int k = 0; k < 4; k++) {
       h[k] = (j == 0 && k == 0)
         ? 0.
-        : float(texelFetch(u_grid, ivec3(i + ivec2(k-1, j-1), u_slot), 0).r) - h0;
+        : float(texelFetch(u_grid, ivec3(i + ivec2(k-1, j-1), slot), 0).r) - h0;
     }
     rows[j] = dot(h, wx);
     slopes[j] = dot(h, dx);
   }
-  return u_height.y * vec3(dot(rows, wy), dot(slopes, wy), dot(rows, dy));
+  return stepM * vec3(dot(rows, wy), dot(slopes, wy), dot(rows, dy));
+}
+
+// Detail weight and its derivatives in native texels. Only the nearest
+// corner can contribute. Two exposed sides multiply their smoothsteps,
+// while a diagonal-only contact must match each adjoining side's ramp.
+vec3 detailWeight(vec2 pos) {
+  int east = int(pos.x > 128.), south = int(pos.y > 128.);
+  vec2 t = clamp(min(pos, 256.-pos) / u_blendWidth, 0., 1.);
+  vec2 s = t*t*(3.-2.*t);
+  vec2 ds = 6.*t*(1.-t)*sign(128.-pos) / u_blendWidth;
+  bool x = (u_edges & (1 << east)) != 0;
+  bool y = (u_edges & (4 << south)) != 0;
+  if (x && y) return vec3(s.x*s.y, ds*s.yx);
+  if (x) return vec3(s.x, ds.x, 0.);
+  if (y) return vec3(s.y, 0., ds.y);
+  if ((u_edges & (16 << (east + 2*south))) != 0)
+    return vec3(1.-(1.-s.x)*(1.-s.y), ds*(1.-s.yx));
+  return vec3(1., 0., 0.);
 }
 
 vec4 shade(vec3 n) {
@@ -109,7 +134,21 @@ float inkMask() {
 void main() {
   vec2 p = 2. + 256.*uv;
   float h0;
-  vec3 h = surface(p, h0);
+  vec3 h = surface(p, u_slot, u_height.y, h0);
+  if (u_edges != 0) {
+    vec3 w = detailWeight(256.*uv);
+    if (w.x < 1.) {
+      float anchor;
+      vec2 parent = u_parentUV.xy + u_parentUV.z * uv;
+      vec3 coarse = surface(2. + 256.*parent, u_parentSlot, u_parentHeight.y, anchor);
+      float delta = u_parentHeight.x + (anchor*u_parentHeight.y - h0*u_height.y)
+                    + (coarse.x - h.x);
+      // Differentiate the blended elevation, including the changing weight.
+      // Retain the fine anchor for phase-reduced contour calculations.
+      h.x += (1.-w.x)*delta;
+      h.yz = mix(coarse.yz*u_parentUV.z, h.yz, w.x) - delta*w.yz;
+    }
+  }
   float invMetres = u_scale.z * cosh(u_scale.x - u_scale.y * uv.y);
   vec2 rawSlope = h.yz * invMetres;
   vec2 slope = rawSlope * u_style.x;
@@ -156,7 +195,7 @@ type contour = {
 }
 
 type layer = {
-  source : Dem_source.t;
+  source : Dem_stack.t;
   program : WebGL.program Js.t;
   texture : WebGL.texture Js.t;
   mask : WebGL.texture Js.t;
@@ -171,13 +210,17 @@ type layer = {
   phase : [ `vec2 ] WebGL.uniformLocation Js.t;
   step_split : [ `vec4 ] WebGL.uniformLocation Js.t;
   slot : int WebGL.uniformLocation Js.t;
+  edges : int WebGL.uniformLocation Js.t;
+  parent_slot : int WebGL.uniformLocation Js.t;
+  parent_uv : [ `vec3 ] WebGL.uniformLocation Js.t;
+  parent_height : [ `vec2 ] WebGL.uniformLocation Js.t;
+  mutable blended : int;
   capacity : int;
   lru : int Lru.t;
   states : status Int_tbl.t;
   wanted : unit Int_tbl.t;
-  lookup : int Int_tbl.t array;
   mutable pending : int;
-  mutable visible : Dem_source.tile list;
+  mutable visible : Dem_stack.tile list;
   mutable evictions : int;
   mutable fallbacks : int;
   mutable cached : (Camera.t * contour list) option;
@@ -192,7 +235,7 @@ type state = Loading | Loaded of layer | Empty
 type t = {
   gl : Gl.ctx;
   mutable state : state;
-  directory : Dem_source.t option Promise.t;
+  directory : Dem_stack.t option Promise.t;
   on_change : unit -> unit;
   mutable settled : bool;
 }
@@ -203,8 +246,6 @@ let settled t = t.settled
 let ready t =
   match t.state with Loaded l -> not (List.is_empty l.visible) | _ -> false
 
-(* z <= 15: the packed x,y pair fits a 31-bit OCaml int. *)
-let key x y = (y lsl 15) lor x
 let fract x = x -. Float.floor x
 
 let split_step step interval =
@@ -213,16 +254,12 @@ let split_step step interval =
   (hi, s -. hi)
 
 let make_layer (gl : Gl.ctx) source capacity =
-  let count = Dem_source.count source in
+  let count = Dem_stack.count source in
   let capacity = min count capacity in
-  let lookup = Array.init 16 (fun _ -> Int_tbl.create 16) in
-  Array.iter
-    (fun (t : Dem_source.tile) ->
-      Int_tbl.add lookup.(t.z) (key t.x t.y) t.index)
-    (Dem_source.tiles source);
   let program = Gl.program gl ~name:"relief" ~vertex ~fragment in
   let uniform name = Gl.uniform gl program name in
   gl##useProgram program;
+  gl##uniform1f (uniform "u_blendWidth") (Js.float blend_width);
   gl##uniform1i (uniform "u_grid") 0;
   gl##uniform1i (uniform "u_gaps") 1;
   let mask = gl##createTexture in
@@ -261,8 +298,12 @@ let make_layer (gl : Gl.ctx) source capacity =
     phase = uniform "u_phase";
     step_split = uniform "u_stepSplit";
     slot = uniform "u_slot";
+    edges = uniform "u_edges";
+    parent_slot = uniform "u_parentSlot";
+    parent_uv = uniform "u_parentUV";
+    parent_height = uniform "u_parentHeight";
+    blended = 0;
     capacity;
-    lookup;
     states = Int_tbl.create capacity;
     wanted = Int_tbl.create capacity;
     lru = Lru.create ();
@@ -282,7 +323,7 @@ let status l i =
 
 let wanted l i = Int_tbl.mem l.wanted i
 
-let create gl ~labels ~store ~url ~capacity ~on_change =
+let create gl ~labels ~store ~urls ~capacity ~on_change =
   let directory, resolve, _ = Promise.with_resolvers () in
   let t = { gl; state = Loading; on_change; settled = false; directory } in
   let empty () =
@@ -297,7 +338,7 @@ let create gl ~labels ~store ~url ~capacity ~on_change =
   in
   let on_ready source =
     resolve (Some source);
-    if Dem_source.count source = 0 then empty ()
+    if Dem_stack.count source = 0 then empty ()
     else
       try
         t.state <- Loaded (make_layer gl source capacity);
@@ -313,7 +354,7 @@ let create gl ~labels ~store ~url ~capacity ~on_change =
         on_change ()
     | _ -> ()
   in
-  Dem_source.open_pack ~labels ~store ~url ~on_ready ~on_error
+  Dem_stack.open_packs ~labels ~store ~urls ~on_ready ~on_error
     ~on_tile:(fun d -> finish d.index (Queued d))
     ~on_failure:(fun i -> finish i Failed);
   t
@@ -338,73 +379,32 @@ let geometry (frame : Map_pack.frame) (cam : Camera.t) z =
 (* Choose a uniform zoom that fits the cache, even on a large display.
    A pack with no sufficiently coarse overview stays hidden at that scale. *)
 let visible l frame (cam : Camera.t) ~on_change =
-  let lo, hi = Dem_source.levels l.source in
+  let lo, hi = Dem_stack.levels l.source in
   let rec select z =
     if z < lo then ([], true)
     else
       let _, _, (left, right), (top, bottom) = geometry frame cam z in
-      let level = l.lookup.(z) in
-      if Dem_source.paged l.source then (
-        (* Bound directory queries even far below the lowest stored zoom.
-           Keep the last viewport per level for resident ancestor fallback. *)
-        let cells = float (right - left) *. float (bottom - top) in
-        if left >= right || top >= bottom then ([], true)
-          (* Flat and duplicate cells cost no extra slots. Bound work for a
-           far zoom-out independently of the number of GPU slots. *)
-        else if cells >. 1024. then select (z - 1)
-        else
-          match
-            Dem_source.window l.source z left top right bottom ~on_change
-          with
-          | Some (_, count) when count > l.capacity -> select (z - 1)
-          | Some (tiles, _) ->
-              if tiles != l.visible then (
-                l.cached <- None;
-                Int_tbl.clear level;
-                List.iter
-                  (fun (v : Dem_source.tile) ->
-                    Int_tbl.replace level (key v.x v.y) v.index)
-                  tiles);
-              (tiles, true)
-          | None ->
-              let pending = ref [] in
-              for y = top to bottom - 1 do
-                for x = left to right - 1 do
-                  let index =
-                    Option.value ~default:(-1)
-                      (Int_tbl.find_opt level (key x y))
-                  in
-                  pending := { Dem_source.z; x; y; index } :: !pending
-                done
-              done;
-              (!pending, false))
+      if left >= right || top >= bottom then ([], true)
       else
-        let found = ref [] in
-        let add x y index = found := { Dem_source.z; x; y; index } :: !found in
-        (* Probe only the viewport, unless it spans more cells than the
-         entire level (e.g. zoomed far out of a small regional pack). *)
-        if
-          float (right - left) *. float (bottom - top)
-          >. float (Int_tbl.length level)
-        then
-          Int_tbl.iter
-            (fun k i ->
-              let x = k land 32767 and y = k lsr 15 in
-              if left <= x && x < right && top <= y && y < bottom then add x y i)
-            level
-        else
-          for y = top to bottom - 1 do
-            for x = left to right - 1 do
-              Option.iter (add x y) (Int_tbl.find_opt level (key x y))
-            done
-          done;
-        let tiles = !found in
-        let distinct =
-          List.map (fun (t : Dem_source.tile) -> t.index) tiles
-          |> List.sort_uniq compare
-        in
-        if List.length distinct <= l.capacity then (tiles, true)
-        else select (z - 1)
+        match
+          Dem_stack.window l.source z left top right bottom ~capacity:l.capacity
+            ~on_change
+        with
+        | Too_many -> select (z - 1)
+        | Ready hits -> (hits, true)
+        | Pending ->
+            let pending = ref [] in
+            for y = top to bottom - 1 do
+              for x = left to right - 1 do
+                let index =
+                  Option.value ~default:(-1) (Dem_stack.find l.source z x y)
+                in
+                pending :=
+                  { Dem_stack.z; x; y; level = z; index; blend = None }
+                  :: !pending
+              done
+            done;
+            (!pending, false)
   in
   select (max lo (min hi (int_of_float cam.zoom)))
 
@@ -436,6 +436,13 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
   Int_tbl.replace l.states d.index
     (Resident { slot; base = d.base; step = d.step; anchors = d.labels })
 
+let iter_indices f tiles =
+  List.iter
+    (fun (v : Dem_stack.tile) ->
+      Option.iter (fun (b : Dem_stack.blend) -> f b.parent) v.blend;
+      if v.index >= 0 then f v.index)
+    tiles
+
 (* A frame first protects its entire target set, then uploads, then resolves
    fallbacks. No asynchronous callback changes texture contents during drawing. *)
 let update t frame cam =
@@ -446,23 +453,19 @@ let update t frame cam =
       let tiles, ready = visible l frame cam ~on_change:t.on_change in
       l.visible <- tiles;
       Int_tbl.clear l.wanted;
-      List.iter
-        (fun (v : Dem_source.tile) ->
-          if v.index >= 0 then Int_tbl.replace l.wanted v.index ())
-        tiles;
-      List.iter
-        (fun (v : Dem_source.tile) ->
-          if not (wanted l v.index) then
-            match status l v.index with
-            | Queued _ | Failed -> Int_tbl.remove l.states v.index
+      iter_indices (fun i -> Int_tbl.replace l.wanted i ()) tiles;
+      iter_indices
+        (fun i ->
+          if not (wanted l i) then
+            match status l i with
+            | Queued _ | Failed -> Int_tbl.remove l.states i
             | _ -> ())
         previous;
       let budget = ref 4 and missing = ref [] in
       t.settled <- ready;
       if ready then
-        List.iter
-          (fun (v : Dem_source.tile) ->
-            let i = v.index in
+        iter_indices
+          (fun i ->
             match status l i with
             | Queued d when !budget > 0 ->
                 decr budget;
@@ -480,22 +483,24 @@ let update t frame cam =
             | Resident _ | Failed -> ())
           l.visible;
       if not (List.is_empty !missing) then
-        Dem_source.request l.source ~wanted:(wanted l) !missing
+        Dem_stack.request l.source ~wanted:(wanted l) !missing
 
-let resolve l (tile : Dem_source.tile) =
-  let lo, _ = Dem_source.levels l.source in
-  let rec find z x y =
-    if z < lo then None
-    else
-      match Int_tbl.find_opt l.lookup.(z) (key x y) with
-      | Some i when Lru.mem l.lru i -> (
-          Lru.touch l.lru i;
-          match status l i with
-          | Resident r -> Some (r, z, x, y)
-          | _ -> assert false)
-      | _ -> find (z - 1) (x lsr 1) (y lsr 1)
+let resolve l (tile : Dem_stack.tile) =
+  let lo, _ = Dem_stack.levels l.source in
+  let rec find z x y i =
+    match status l i with
+    | Resident r ->
+        Lru.touch l.lru i;
+        Some (r, z, x, y)
+    | _ when z <= lo -> None
+    | _ -> (
+        let x = x lsr 1 and y = y lsr 1 in
+        match Dem_stack.find l.source (z - 1) x y with
+        | Some -1 -> None
+        | index -> find (z - 1) x y (Option.value ~default:(-1) index))
   in
-  find tile.z tile.x tile.y
+  let dz = tile.z - tile.level in
+  find tile.level (tile.x lsr dz) (tile.y lsr dz) tile.index
 
 let style (cam : Camera.t) =
   match int_of_float cam.zoom with
@@ -509,24 +514,41 @@ let same_view (a : Camera.t) (b : Camera.t) =
   a.cx =. b.cx && a.cy =. b.cy && a.zoom =. b.zoom && a.dpr =. b.dpr
   && a.width =. b.width && a.height =. b.height
 
-(* Keep numbers on the target grid only. An ancestor can cover several
-   disjoint quads and is temporary. Do not duplicate its labels. *)
+(* Worker anchors follow the unblended spline. Do not cut gaps for them
+   where a transition can move their contour. *)
+let in_transition (b : Dem_stack.blend) x y =
+  let near a = Float.min a (256. -. a) <. blend_width in
+  let east = if x >. 128. then 1 else 0
+  and south = if y >. 128. then 1 else 0 in
+  let has bit = b.mask land bit <> 0 in
+  (near x && has (1 lsl east))
+  || (near y && has (4 lsl south))
+  || (near x && near y && has (16 lsl (east + (2 * south))))
+
+(* A coarse base tile can fill several cells beside an overlay. Assign
+   anchors to their owning cell and omit temporary fallback labels. *)
 let contours t (frame : Map_pack.frame) (cam : Camera.t) =
   let interval = int_of_float (5. *. snd (style cam)) in
   match t.state with
   | Loaded { cached = Some (c, items); _ } when same_view c cam -> items
-  | Loaded ({ visible = first :: _; _ } as l) when interval > 0 ->
+  | Loaded ({ visible = _ :: _; _ } as l) when interval > 0 ->
       let world = Mercator.radius *. 2. *. Float.pi in
-      let size = world /. float (1 lsl first.z) in
-      let cell = size /. 256. in
       let ppu = Camera.pixels_per_unit cam in
       let labels = ref [] in
       List.iter
-        (fun (v : Dem_source.tile) ->
+        (fun (v : Dem_stack.tile) ->
           match status l v.index with
           | Resident r ->
-              let x0 = (float v.x *. size) -. (world /. 2.) -. frame.origin_x
-              and y0 = (world /. 2.) -. (float v.y *. size) -. frame.origin_y in
+              let size = world /. float (1 lsl v.level) in
+              let cell = size /. 256. in
+              let dz = v.z - v.level in
+              let ax = v.x lsr dz and ay = v.y lsr dz in
+              let x0 = (float ax *. size) -. (world /. 2.) -. frame.origin_x
+              and y0 = (world /. 2.) -. (float ay *. size) -. frame.origin_y in
+              let owns a i p =
+                dz = 0
+                || (a lsl dz) + int_of_float (p *. float (1 lsl dz) /. 256.) = i
+              in
               let get i =
                 Js.float_of_number (Typed_array.unsafe_get r.anchors i)
               in
@@ -537,7 +559,16 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
                 let density =
                   grad_per_texel /. (cell *. ppu *. float interval)
                 in
-                if metres mod interval = 0 && density <. 0.075 then
+                if
+                  metres mod interval = 0
+                  && density <. 0.075
+                  && owns ax v.x (get i)
+                  && owns ay v.y (get (i + 1))
+                  && not
+                       (Option.fold ~none:false
+                          ~some:(fun b -> in_transition b (get i) (get (i + 1)))
+                          v.blend)
+                then
                   let y = y0 -. (cell *. get (i + 1)) in
                   let merc_y = (y +. frame.origin_y) /. Mercator.radius in
                   let world_slope =
@@ -554,7 +585,7 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
                     then
                       (* A stable order independent of the worker and the pan direction. *)
                       let priority =
-                        v.x * 73856093 lxor (v.y * 19349663) lxor (k * 83492791)
+                        ax * 73856093 lxor (ay * 19349663) lxor (k * 83492791)
                         land 0xffffff
                       in
                       labels :=
@@ -664,15 +695,16 @@ let draw t frame (cam : Camera.t) =
       gl##bindTexture gl##._TEXTURE_2D_ARRAY_ l.texture;
       gl##uniform3f l.style (Js.float ex) (Js.float interval) (Js.float cam.dpr);
       l.fallbacks <- 0;
+      l.blended <- 0;
       let calls = ref 0 in
       List.iter
-        (fun (tile : Dem_source.tile) ->
+        (fun (tile : Dem_stack.tile) ->
           match resolve l tile with
           | None -> ()
           | Some (r, z, ax, ay) ->
               let span = 2. *. Float.pi /. float (1 lsl z) in
               let dz = tile.z - z in
-              if dz > 0 then l.fallbacks <- l.fallbacks + 1;
+              if z < tile.level then l.fallbacks <- l.fallbacks + 1;
               let scale = 1. /. float (1 lsl dz) in
               let offset v a = Js.float (float (v - (a lsl dz)) *. scale) in
               let texels_per_m = 256. /. (Mercator.radius *. span) in
@@ -706,6 +738,26 @@ let draw t frame (cam : Camera.t) =
               gl##uniform4f l.step_split (Js.float min_hi) (Js.float min_lo)
                 (Js.float maj_hi) (Js.float maj_lo);
               gl##uniform1i l.slot r.slot;
+              let edges =
+                match tile.blend with
+                | Some b when z = tile.level -> (
+                    match status l b.parent with
+                    | Resident parent ->
+                        let n = 1 lsl (z - b.zoom) in
+                        let offset i = Js.float (float (i mod n) /. float n) in
+                        gl##uniform3f l.parent_uv (offset ax) (offset ay)
+                          (Js.float (1. /. float n));
+                        gl##uniform1i l.parent_slot parent.slot;
+                        gl##uniform2f l.parent_height
+                          (Js.float (parent.base -. r.base))
+                          (Js.float parent.step);
+                        Lru.touch l.lru b.parent;
+                        l.blended <- l.blended + 1;
+                        b.mask
+                    | _ -> 0)
+                | _ -> 0
+              in
+              gl##uniform1i l.edges edges;
               gl##drawArrays gl##._TRIANGLE_STRIP_ 0 4;
               incr calls)
         l.visible;
@@ -723,7 +775,7 @@ let stats t ~labels =
     | _ -> (0, 0, 0, 0)
   in
   let pages, requests =
-    match t.state with Loaded l -> Dem_source.stats l.source | _ -> (0, 0)
+    match t.state with Loaded l -> Dem_stack.stats l.source | _ -> (0, 0)
   in
   let n i = Js.Unsafe.inject (Js.number_of_float (float i)) in
   Js.Unsafe.obj
@@ -736,4 +788,7 @@ let stats t ~labels =
       ("evictions", n evictions);
       ("visible", n visible);
       ("fallbacks", n fallbacks);
+      ( "blended",
+        n (match t.state with Loaded l when visible > 0 -> l.blended | _ -> 0)
+      );
     |]

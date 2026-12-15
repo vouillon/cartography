@@ -1,6 +1,6 @@
-(** On-demand terrain for a regional pack. The frame update protects visible
-    tiles in the GPU LRU, uploads up to four decoded slices and requests missing
-    tiles. The draw pass can sample resident ancestors meanwhile. *)
+(** On-demand terrain for one or more regional packs. The frame update protects
+    visible tiles in the GPU LRU, uploads up to four decoded slices and requests
+    missing tiles. The draw pass can sample resident ancestors meanwhile. *)
 
 type t
 
@@ -8,12 +8,12 @@ val create :
   Gl.ctx ->
   labels:bool ->
   store:Store.t option ->
-  url:string ->
+  urls:string list ->
   capacity:int ->
   on_change:(unit -> unit) ->
   t
 
-val directory : t -> Dem_source.t option Js_of_ocaml.Promise.t
+val directory : t -> Dem_stack.t option Js_of_ocaml.Promise.t
 val settled : t -> bool
 val ready : t -> bool
 val update : t -> Map_format.Map_pack.frame -> Camera.t -> unit
