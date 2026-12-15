@@ -1,9 +1,11 @@
-(* A house number kept against a point of interest (December 15, 2026), on built maps,
-   as the client places their labels: the label chunks the loader asks for at a view
-   (its tier, the label tiers on from their zoom, the view grown by 10% on each side),
-   the two chains of Label_place (the second, the points of interest and the house
-   numbers, under the first); texts measured approximately (0.55 of the font size per
-   byte, plus the halo and a pixel of margin, as Text_atlas's images).
+(* Labels kept from a step to the next among the points of interest (December 15,
+   2026: a house number kept against a point of interest, then a point of interest kept
+   against one of another class), on built maps, as the client places their labels: the
+   label chunks the loader asks for at a view (its tier, the label tiers on from their
+   zoom, the view grown by 10% on each side), the two chains of Label_place (the second,
+   the points of interest and the house numbers, under the first); texts measured
+   approximately (0.55 of the font size per byte, plus the halo and a pixel of margin,
+   as Text_atlas's images).
 
      test_label_kept.exe [MAP.map ...]
        The test, on maps with points of interest (others: SKIP), laptop views (1280 by
@@ -11,17 +13,19 @@
        Luxembourg-Ville on Luxembourg), at every step from the chain's base: no point of
        interest eligible and not placed whose box meets neither a label of the first
        chain nor a point of interest placed (only house numbers in its way: it would fit
-       in their stead); the first chain as without the second, none of its candidates
-       with an icon (so one band: its order is as before December 15); and points of
-       interest placed, house numbers placed, some house numbers dropped at a step where
-       a point of interest takes their room.
+       in their stead); none whose box meets no label of the first chain and only points
+       of interest kept from the step below, of lower priority and of another class
+       (those are tried after it); the first chain as without the second, none of its
+       candidates with an icon (so one band: its order is as before December 15); and
+       points of interest placed, house numbers placed, some house numbers dropped at a
+       step where a point of interest takes their room.
 
      test_label_kept.exe trace MAP.map LON LAT WIDTH HEIGHT ZOOMS FROM IDS
        For each view zoom of ZOOMS (comma-separated): the rows of the elements IDS
-       (comma-separated OSM node ids; w123: a way) in its label chunks, then, for each
-       step from zoom FROM, whether each is eligible, kept from the step below, placed,
-       and if not, the labels placed whose boxes meet its box (tried before it, or
-       placed after it).
+       (comma-separated OSM node ids; w123: a way; =TEXT: the labels of that text) in
+       its label chunks, then, for each step from zoom FROM, whether each is eligible,
+       kept from the step below, placed, and if not, the labels placed whose boxes meet
+       its box (tried before it, or placed after it).
 
      test_label_kept.exe dump MAP.map WIDTH HEIGHT VIEWS
        VIEWS: LON:LAT:ZOOM,...; for each view and step, digests of the labels placed by
@@ -30,18 +34,22 @@
 
      test_label_kept.exe count MAP.map WIDTH HEIGHT VIEWS
        For each step zoom, over the views: the labels eligible and placed, and those not
-       placed whose box meets only boxes of labels kept from the step below of strictly
-       lower priority (points of interest in the second chain, against points of interest
-       kept; point labels in the first chain, against point labels kept): they would fit
-       if tried before the labels kept.
+       placed whose box meets only boxes of labels tried before them and kept from the
+       step below of strictly lower priority (points of interest in the second chain,
+       against points of interest kept, by the strongest of them: of the same class, of
+       the same group, of another group; point labels in the first chain, against point
+       labels kept): they would fit if tried before the labels kept.
+
+     test_label_kept.exe zoomin MAP.map WIDTH HEIGHT VIEWS
+       For each view and step: the points of interest placed, and those placed at the
+       step below, still eligible and not placed (dropped while zooming in), with a
+       label of the first chain in their way or only points of interest.
 
      test_label_kept.exe time MAP.map WIDTH HEIGHT VIEWS REPEAT
        The CPU time of the two chains up to each view's step (the best of REPEAT).
 
-   With LABEL_TRACE_OLD_ORDER set, trace and count read the order of the chains as it
-   was before December 15 (one band) to tell which labels were tried before which: it
-   changes only that reading, not the chains, so it gives true answers only in this
-   program built with the Label_place of before (as for the counts of that date). *)
+   LABEL_ORDER=band (or one) makes trace and count read the order of the chains of an
+   earlier date (below) to tell which labels were tried before which. *)
 
 open Map_format
 module P = Label_place
@@ -221,20 +229,66 @@ let point_box ppu (c : P.candidate) =
     and hh = (c.height /. 2.) +. c.padding in
     (x -. hw, y -. hh, x +. hw, y +. hh)
 
-(* The order a chain tries its candidates at a step (Label_place's [step_order]): by band
-   (labels with an icon, then the others), then the point labels kept from the step
-   below first, then by priority. [rank.(i)]: the position of [i] in [P.sorted]. *)
-let old_order = Option.is_some (Sys.getenv_opt "LABEL_TRACE_OLD_ORDER")
+(* The order a chain tries its candidates at a step (Label_place's [step_order]), by
+   another way than it (a sort by key): by band (labels with an icon, then the others);
+   in the band with an icon, by priority, but a point label kept from the step below
+   just before the best label of its class not kept when that one outranks it (else at
+   its own place); in the other band
+   (and in the first chain), the point labels kept first, then by priority. LABEL_ORDER
+   reads the order of an earlier date: [band] (December 15, 2026: in each band, the
+   labels kept first), [one] (before: one band, the labels kept first). It changes only
+   that reading, not the chains: true answers only in this program built with the
+   Label_place of that date. [rank.(i)]: the position of [i] in [P.sorted]; the result:
+   the position of each candidate in the order of the step at zoom [z], -1 for those
+   not eligible. *)
+type rule = One | Band | Class
 
-let tried_before (cs : P.candidate array) rank kept q i =
-  (* LABEL_TRACE_OLD_ORDER set: the order before December 15, 2026 (one band). *)
-  let band (c : P.candidate) = if old_order || c.icon > 0. then 0 else 1 in
-  let first j = if kept.(j) && not cs.(j).line then 0 else 1 in
-  let c = Int.compare (band cs.(q)) (band cs.(i)) in
-  if c <> 0 then c < 0
-  else
-    let c = Int.compare (first q) (first i) in
-    if c <> 0 then c < 0 else rank.(q) < rank.(i)
+let rule =
+  match Sys.getenv_opt "LABEL_ORDER" with
+  | Some "one" -> One
+  | Some "band" -> Band
+  | None | Some "" | Some "class" -> Class
+  | Some s -> failwith ("LABEL_ORDER: " ^ s)
+
+let positions (cs : P.candidate array) zooms rank kept z =
+  let n = Array.length cs in
+  let eligible i =
+    let lo, hi = zooms.(i) in
+    lo < z +. P.step && hi > z
+  in
+  let kept_point i = kept.(i) && not cs.(i).line in
+  let band i = if rule = One || cs.(i).icon <= 0. then 1 else 0 in
+  (* The best rank of an eligible candidate with an icon not kept, by class. *)
+  let best = Hashtbl.create 64 in
+  for i = 0 to n - 1 do
+    if eligible i && band i = 0 && not (kept_point i) then
+      match Hashtbl.find_opt best cs.(i).cls with
+      | Some r when r <= rank.(i) -> ()
+      | _ -> Hashtbl.replace best cs.(i).cls rank.(i)
+  done;
+  let key i =
+    if band i = 0 && rule = Class then
+      if kept_point i then
+        match Hashtbl.find_opt best cs.(i).cls with
+        | Some r when r < rank.(i) -> (0, r, 0, rank.(i))
+        | _ -> (0, rank.(i), 0, rank.(i))
+      else (0, rank.(i), 1, rank.(i))
+    else (band i, (if kept_point i then 0 else 1), 0, rank.(i))
+  in
+  let l = List.filter eligible (List.init n Fun.id) in
+  let l = List.map (fun i -> (key i, i)) l in
+  let l = List.sort (fun (a, _) (b, _) -> compare a b) l in
+  let pos = Array.make n (-1) in
+  List.iteri (fun p (_, i) -> pos.(i) <- p) l;
+  pos
+
+let tried_before pos q i = pos.(q) >= 0 && pos.(q) < pos.(i)
+
+(* The group of a point of interest, from its priority (Poi_style.priority: 900,000 less
+   100,000 a group, less 1,000 a rank, plus 500 named and the size). *)
+let group p =
+  let q = 900_000 - p in
+  (q + 999) / 1000 / 100
 
 let ranks cs =
   let order = P.sorted cs in
@@ -253,7 +307,11 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
   let m = t.m in
   let cname c = m.label_classes.(c).Map_labels.name in
   let tracked (c : P.candidate) =
-    List.exists (fun (ty, id) -> ty = c.osm_type && Float.equal id c.id) ids
+    List.exists
+      (function
+        | `Id (ty, id) -> ty = c.osm_type && Float.equal id c.id
+        | `Text s -> String.equal s c.text)
+      ids
   in
   List.iter
     (fun zoom ->
@@ -287,6 +345,7 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
         let z = P.step_zoom ~base:v.base k in
         let p0 = go ch0 k and p1 = go ch1 k in
         let kept = kept_of (Array.length c1) !prev1 in
+        let pos1 = positions c1 z1 rank1 kept z in
         if z >= from -. 1e-9 then begin
           Printf.printf
             "-- step %d, zoom %g: first chain %d placed, second %d\n" k z
@@ -327,8 +386,7 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
                         Printf.printf
                           "      %s (second chain) %s %S (%s %.0f, priority \
                            %d%s)\n"
-                          (if tried_before c1 rank1 kept q.cand i then
-                             "refused by"
+                          (if tried_before pos1 q.cand i then "refused by"
                            else "meets (placed after it)")
                           (cname d.cls) d.text
                           (if d.osm_type = 0 then "node" else "way")
@@ -384,14 +442,30 @@ let dump t ~width ~height views =
 
 (* ---- count ---- *)
 
-(* Per step zoom: eligible, placed, blocked only by labels kept of lower priority. *)
+(* Per step zoom: eligible, placed, blocked only by labels kept of lower priority; the
+   points of interest so blocked by the strongest of their blockers: of their class
+   (category), of another class of their group, of another group. *)
 type tally = {
   mutable eligible : int;
   mutable placed : int;
   mutable blocked : int;
+  mutable same_class : int;
+  mutable same_group : int;
+  mutable other_group : int;
   mutable hn_blocked : int;
       (** Points of interest refused only by house numbers kept. *)
 }
+
+let tally0 () =
+  {
+    eligible = 0;
+    placed = 0;
+    blocked = 0;
+    same_class = 0;
+    same_group = 0;
+    other_group = 0;
+    hn_blocked = 0;
+  }
 
 let count t ~width ~height views =
   let first = Hashtbl.create 64 and second = Hashtbl.create 64 in
@@ -399,7 +473,7 @@ let count t ~width ~height views =
     match Hashtbl.find_opt tbl z with
     | Some x -> x
     | None ->
-        let x = { eligible = 0; placed = 0; blocked = 0; hn_blocked = 0 } in
+        let x = tally0 () in
         Hashtbl.replace tbl z x;
         x
   in
@@ -417,6 +491,8 @@ let count t ~width ~height views =
         let p0 = go ch0 k and p1 = go ch1 k in
         let kept0 = kept_of (Array.length c0) !prev0
         and kept1 = kept_of (Array.length c1) !prev1 in
+        let pos0 = positions c0 z0 rank0 kept0 z
+        and pos1 = positions c1 z1 rank1 kept1 z in
         let on0 = kept_of (Array.length c0) p0
         and on1 = kept_of (Array.length c1) p1 in
         (* First chain: point labels. *)
@@ -432,7 +508,7 @@ let count t ~width ~height views =
                 let blockers =
                   List.filter
                     (fun (q : P.placed) ->
-                      tried_before c0 rank0 kept0 q.cand i
+                      tried_before pos0 q.cand i
                       && List.exists (overlap b) q.boxes)
                     (Array.to_list p0)
                 in
@@ -465,7 +541,7 @@ let count t ~width ~height views =
                 let blockers =
                   List.filter
                     (fun (q : P.placed) ->
-                      tried_before c1 rank1 kept1 q.cand i
+                      tried_before pos1 q.cand i
                       && List.exists (overlap b) q.boxes)
                     (Array.to_list p1)
                 in
@@ -478,7 +554,21 @@ let count t ~width ~height views =
                       (fun (q : P.placed) ->
                         kept_lower q && c1.(q.cand).icon > 0.)
                       blockers
-                  then t1.blocked <- t1.blocked + 1
+                  then begin
+                    t1.blocked <- t1.blocked + 1;
+                    let s =
+                      List.fold_left
+                        (fun (s : P.candidate) (q : P.placed) ->
+                          let d = c1.(q.cand) in
+                          if d.priority > s.priority then d else s)
+                        c1.((List.hd blockers).cand)
+                        blockers
+                    in
+                    if s.cls = c.cls then t1.same_class <- t1.same_class + 1
+                    else if group s.priority = group c.priority then
+                      t1.same_group <- t1.same_group + 1
+                    else t1.other_group <- t1.other_group + 1
+                  end
                   else if
                     List.for_all kept_lower blockers
                     && List.exists
@@ -497,30 +587,98 @@ let count t ~width ~height views =
     let zs =
       List.sort Float.compare (Hashtbl.fold (fun z _ l -> z :: l) tbl [])
     in
-    let sum = { eligible = 0; placed = 0; blocked = 0; hn_blocked = 0 } in
+    let sum = tally0 () in
+    let gaps x =
+      if x.same_class + x.same_group + x.other_group > 0 then
+        Printf.sprintf
+          " (strongest blocker of its class %d, of its group %d, of another \
+           group %d)"
+          x.same_class x.same_group x.other_group
+      else ""
+    in
     List.iter
       (fun z ->
         let x = Hashtbl.find tbl z in
         if x.eligible > 0 then
           Printf.printf
             "%s zoom %5.2f: %6d eligible, %6d placed, %4d blocked only by kept \
-             labels of lower priority%s\n"
-            name z x.eligible x.placed x.blocked
+             labels of lower priority%s%s\n"
+            name z x.eligible x.placed x.blocked (gaps x)
             (if x.hn_blocked > 0 then
                Printf.sprintf " (and %d by kept house numbers)" x.hn_blocked
              else "");
         sum.eligible <- sum.eligible + x.eligible;
         sum.placed <- sum.placed + x.placed;
         sum.blocked <- sum.blocked + x.blocked;
+        sum.same_class <- sum.same_class + x.same_class;
+        sum.same_group <- sum.same_group + x.same_group;
+        sum.other_group <- sum.other_group + x.other_group;
         sum.hn_blocked <- sum.hn_blocked + x.hn_blocked)
       zs;
     Printf.printf
       "%s in all: %d eligible, %d placed, %d blocked only by kept labels of \
-       lower priority, %d by kept house numbers\n"
-      name sum.eligible sum.placed sum.blocked sum.hn_blocked
+       lower priority%s, %d by kept house numbers\n"
+      name sum.eligible sum.placed sum.blocked (gaps sum) sum.hn_blocked
   in
   print "first chain, point labels:" first;
   print "second chain, points of interest:" second
+
+(* ---- zoomin ---- *)
+
+(* For each view and step: the points of interest placed, and those placed at the step
+   below, eligible and not placed (dropped while zooming in): a label of the first
+   chain in their way, or else only points of interest. *)
+let zoomin t ~width ~height views =
+  let by_zoom = Hashtbl.create 64 in
+  List.iteri
+    (fun n (lon, lat, zoom) ->
+      let v = view t ~lon ~lat ~zoom ~width ~height in
+      let c0, z0 = v.first and c1, z1 = v.second in
+      let ch0 = P.chain ~base:v.base c0 z0 in
+      let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
+      let prev = ref [||] in
+      for k = 0 to P.level ~base:v.base zoom do
+        let z = P.step_zoom ~base:v.base k in
+        let ppu = Mercator.pixels_per_unit ~zoom:z in
+        let p0 = go ch0 k and p1 = go ch1 k in
+        let on = kept_of (Array.length c1) p1
+        and before = kept_of (Array.length c1) !prev in
+        let placed = ref 0 and by_first = ref 0 and by_poi = ref 0 in
+        Array.iteri
+          (fun i (c : P.candidate) ->
+            if c.icon > 0. then begin
+              if on.(i) then incr placed;
+              let lo, hi = z1.(i) in
+              if before.(i) && (not on.(i)) && lo < z +. P.step && hi > z then
+                let b = point_box ppu c in
+                if
+                  Array.exists
+                    (fun (q : P.placed) -> List.exists (overlap b) q.boxes)
+                    p0
+                then incr by_first
+                else incr by_poi
+            end)
+          c1;
+        Printf.printf
+          "zoomin view %d %g %g %g step %d zoom %g placed %d dropped %d first \
+           %d poi %d\n"
+          n lon lat zoom k z !placed (!by_first + !by_poi) !by_first !by_poi;
+        let a, b, c, d =
+          Option.value ~default:(0, 0, 0, 0) (Hashtbl.find_opt by_zoom z)
+        in
+        Hashtbl.replace by_zoom z
+          (a + !placed, b + !by_first + !by_poi, c + !by_first, d + !by_poi);
+        prev := p1
+      done)
+    views;
+  List.iter
+    (fun z ->
+      let a, b, c, d = Hashtbl.find by_zoom z in
+      Printf.printf
+        "zoomin zoom %5.2f: placed %d, dropped %d (first chain %d, points of \
+         interest %d)\n"
+        z a b c d)
+    (List.sort Float.compare (Hashtbl.fold (fun z _ l -> z :: l) by_zoom []))
 
 (* ---- time ---- *)
 
@@ -617,7 +775,10 @@ let test_map file =
       and in_stead = ref 0
       and first_differ = ref 0
       and first_icons = ref 0
-      and cases = ref [] in
+      and cases = ref []
+      and other_class = ref 0
+      and own_class = ref 0
+      and other_cases = ref [] in
       List.iter
         (fun (lon, lat) ->
           List.iter
@@ -672,6 +833,42 @@ let test_map file =
                             Printf.sprintf "%S at zoom %g (view %g, %g, %g)"
                               c.text z lon lat zoom
                             :: !cases
+                      end;
+                      (* Only points of interest kept from the step below, of lower
+                         priority, in its way (whatever the order: those of its class,
+                         tried before it, may hold their room; those of another class
+                         are tried after it). *)
+                      if not (List.exists (overlap b) first_boxes) then begin
+                        let meet =
+                          List.filter
+                            (fun (q : P.placed) ->
+                              is_poi q.cand && List.exists (overlap b) q.boxes)
+                            (Array.to_list p1)
+                        in
+                        let kept_lower (q : P.placed) =
+                          before.(q.cand) && c1.(q.cand).priority < c.priority
+                        in
+                        if
+                          (not (List.is_empty meet))
+                          && List.for_all kept_lower meet
+                        then
+                          if
+                            List.for_all
+                              (fun (q : P.placed) -> c1.(q.cand).cls = c.cls)
+                              meet
+                          then incr own_class
+                          else if
+                            List.for_all
+                              (fun (q : P.placed) -> c1.(q.cand).cls <> c.cls)
+                              meet
+                          then begin
+                            incr other_class;
+                            if List.length !other_cases < 5 then
+                              other_cases :=
+                                Printf.sprintf "%S at zoom %g (view %g, %g, %g)"
+                                  c.text z lon lat zoom
+                                :: !other_cases
+                          end
                       end
                     end)
                   c1;
@@ -704,6 +901,15 @@ let test_map file =
         (!in_stead = 0 && !pois > 0 && !hns > 0)
         (Printf.sprintf "%d refused: %s" !in_stead
            (String.concat ", " (List.rev !cases)));
+      check
+        (Printf.sprintf
+           "%s: no point of interest refused with only points of interest kept \
+            from the step below, of lower priority and of another class, in \
+            its way (%d with only kept ones of its class)"
+           name !own_class)
+        (!other_class = 0)
+        (Printf.sprintf "%d refused: %s" !other_class
+           (String.concat ", " (List.rev !other_cases)));
       check
         (Printf.sprintf
            "%s: house numbers dropped at a step where a point of interest \
@@ -743,9 +949,12 @@ let () =
         ~ids:
           (List.map
              (fun s ->
-               if String.length s > 0 && Char.equal s.[0] 'w' then
-                 (1, float_of_string (String.sub s 1 (String.length s - 1)))
-               else (0, float_of_string s))
+               let rest () = String.sub s 1 (String.length s - 1) in
+               if String.length s > 0 && Char.equal s.[0] '=' then
+                 `Text (rest ())
+               else if String.length s > 0 && Char.equal s.[0] 'w' then
+                 `Id (1, float_of_string (rest ()))
+               else `Id (0, float_of_string s))
              (String.split_on_char ',' a.(9)))
   | "dump" ->
       let t = load a.(2) in
@@ -756,6 +965,12 @@ let () =
   | "count" ->
       let t = load a.(2) in
       count t
+        ~width:(float_of_string a.(3))
+        ~height:(float_of_string a.(4))
+        (views a.(5))
+  | "zoomin" ->
+      let t = load a.(2) in
+      zoomin t
         ~width:(float_of_string a.(3))
         ~height:(float_of_string a.(4))
         (views a.(5))

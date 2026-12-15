@@ -1548,10 +1548,24 @@ only) was tried first at the next, and kept the room at every step above (the Ca
 Market of 37 rue de Lyon, Paris, hidden by its "37" from zoom 17.25 up). Now a house
 number can disappear while zooming in, at the step where a point of interest takes its
 room; the first chain, without icons, is one band, placed exactly as before (checked on
-Paris and Luxembourg, every step of 29 views). Tested by `test_labels` (the case above,
+Paris and Luxembourg, every step of 29 views). Among the points of interest, a label of
+the step below keeps its privilege only against those of its class (one class a
+category, `poi_<name>` in the manifest; December 15, 2026): the band is tried by
+priority, but a kept label just before the best label of its class not kept when that
+one outranks it. A kept café is still tried before the other cafés, no longer before a
+museum or a pharmacy that outranks it (before, zooming in at the Louvre, the kept
+supermarket "Carrousel du Louvre" hid the "Musée du Louvre" at zooms 16 to 16.5). A point
+of interest can then disappear
+while zooming in for one of another category of higher priority (in 24 views of Paris
+and Luxembourg, 2,022 such drops over their steps, for 5,552 by labels of the first
+chain). The categories have bands of priority of their own (1,000 each); were two to
+interleave, a kept label goes ahead of a better one of another class only when a label of
+its own class not kept outranks that one. Tested by `test_labels` (the cases above,
 synthetic) and `test_label_kept` (on maps with points of interest given as arguments: at
 every step of views at zooms 16.5 to 19, no point of interest refused with only house
-numbers in its way; the default run has none and prints SKIP).
+numbers in its way, nor with only points of interest kept of another class and lower
+priority; the default run has none and prints SKIP); the latter property also by
+`test_chunks` on Monaco and Liechtenstein.
 
 **Tests and benchmarks**: `__map.labelStats()` and the benchmark's results add
 `poiCandidates` and `pois` (points of interest eligible and placed, those with an icon;

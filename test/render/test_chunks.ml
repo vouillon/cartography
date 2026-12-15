@@ -3544,7 +3544,9 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
   and hn_over_poi = ref 0
   and pois = ref 0
   and first = ref 0
-  and order_bad = ref 0 in
+  and order_bad = ref 0
+  and kept_own = ref 0
+  and kept_other = ref 0 in
   (* Before and after: the steps whose first chain differs (but for the house numbers),
      the labels of the first chain lost and gained, the points of interest lost and
      gained, the house numbers placed, and the least zoom of a step that differs. *)
@@ -3649,7 +3651,8 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
             Option.get (Label_place.advance ch k ~continue:(fun () -> true))
           in
           let prev_before = ref (Hashtbl.create 1)
-          and prev_after = ref (Hashtbl.create 1) in
+          and prev_after = ref (Hashtbl.create 1)
+          and prev_pc = ref (Array.make (Array.length pcands) false) in
           for k = 0 to top do
             incr steps;
             let p2 = go pc k in
@@ -3687,6 +3690,57 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                 if List.exists (fun (_, y) -> overlap x y) poi_boxes then
                   incr hn_over_poi)
               hn_boxes;
+            (* No point of interest refused with only points of interest kept from the
+               step below, of lower priority and of another class (category), in its
+               way: whatever the order, those are tried after it. *)
+            let z = Label_place.step_zoom ~base k in
+            let ppu = Mercator.pixels_per_unit ~zoom:z in
+            let on = Array.make (Array.length pcands) false in
+            Array.iter (fun (q : Label_place.placed) -> on.(q.cand) <- true) p2;
+            Array.iteri
+              (fun i (c : Label_place.candidate) ->
+                let lo, hi = pzooms.(i) in
+                if
+                  c.icon > 0.
+                  && (not on.(i))
+                  && lo < z +. Label_place.step
+                  && hi > z
+                then begin
+                  let bx =
+                    Label_place.icon_box c (c.xs.(0) *. ppu) (-.c.ys.(0) *. ppu)
+                  in
+                  if not (List.exists (overlap bx) bb) then begin
+                    let meet =
+                      List.filter
+                        (fun (q : Label_place.placed) ->
+                          pcands.(q.cand).icon > 0.
+                          && List.exists (overlap bx) q.boxes)
+                        (Array.to_list p2)
+                    in
+                    if
+                      (not (List.is_empty meet))
+                      && List.for_all
+                           (fun (q : Label_place.placed) ->
+                             !prev_pc.(q.cand)
+                             && pcands.(q.cand).priority < c.priority)
+                           meet
+                    then
+                      if
+                        List.for_all
+                          (fun (q : Label_place.placed) ->
+                            pcands.(q.cand).cls = c.cls)
+                          meet
+                      then incr kept_own
+                      else if
+                        List.for_all
+                          (fun (q : Label_place.placed) ->
+                            pcands.(q.cand).cls <> c.cls)
+                          meet
+                      then incr kept_other
+                  end
+                end)
+              pcands;
+            prev_pc := on;
             (* Before and after. *)
             let fa = placed cands (go ca k)
             and fb =
@@ -3815,6 +3869,14 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
     (Printf.sprintf "%s: no house number over a point of interest" name)
     (!hn_over_poi = 0)
     (Printf.sprintf "%d overlaps" !hn_over_poi);
+  check
+    (Printf.sprintf
+       "%s: no point of interest refused with only points of interest kept \
+        from the step below, of lower priority and of another class, in its \
+        way (%d with only kept ones of its class)"
+       name !kept_own)
+    (!kept_other = 0)
+    (Printf.sprintf "%d refused" !kept_other);
   Printf.printf
     "     house numbers below points of interest, before -> after (%d steps): \
      first chain differs at %d steps (from zoom %g), %d labels lost, %d \

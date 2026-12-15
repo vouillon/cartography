@@ -8541,3 +8541,216 @@ node's case. `test_chunks` on the Luxembourg database (`OSM_NG_TEST_DB`, 23 minu
 Liechtenstein (`dune test`). The rewritten single-chain case of `test_labels` was not
 run against HEAD (the two-chain case and the first single-chain version failed there).
 The load on the machine was not controlled.
+
+## A kept point of interest against one of another category
+
+December 15, 2026, decided by the user after the counts above: among points of interest,
+a label kept from the step below keeps its privilege only against labels of its own
+category. HEAD 89b4fbc (the dashed strokes merged meanwhile; no label code) plus this
+patch. Maps rebuilt with its `osmq` (manifest 10; chunks and indexes byte-identical to
+the maps of the section above). "Before" is HEAD (the bands of the section above),
+built from a `git archive` of HEAD with the same uncommitted files (tests, the user's
+edits) but `label_place.ml(i)`; "after" the working tree. Release builds; headless
+Chrome on the laptop's GPU for times, software GL for screenshots and labels.
+
+**The rule** (`Label_place.step_order`). A category of points of interest is one label
+class: the build gives each its class `poi_<name>` (`Chunk_build`: the label classes are
+`Label_style`'s then one per `Poi_style` category; `Pois`: class = `Label_style.count`
+plus the category), and the client copies the class of each row into its candidate
+(`Label_layer.decode`), its icon looked up by class (two categories may share an icon:
+the class, not the icon, is the category). In the band with an icon the candidates are
+tried by priority, but a point label kept from the step below is tried just before the
+best label of its class not kept, when that one outranks it (else at its own place);
+several kept of a class there by priority. Without an icon (the first chain, the house
+numbers) the labels kept are tried first, as before. The order is total and depends on
+the ranks and the set kept only. On today's priorities (900,000 − 100,000 a group −
+1,000 a rank in the group + 500 named + the size, under 500: one band of 1,000 for
+each category) it is: the categories by rank, in each the kept labels by priority, then
+the others. Were two classes to interleave, no order keeps both kept-first in a class
+and priority across classes; this one moves a kept label up only as far as the label of
+its own class it must precede (past a better label of another class only when a label
+of its class not kept outranks that one) and keeps the labels not kept in their order
+of priority. Rejected: at the place of the best label of its class kept or not (a
+kept café alone among kept cafés would go ahead of a museum because a café far away
+outranks it, for nothing); the classes ordered by their best candidate, each whole
+(with interleaved classes a whole class, its unkept labels included, ahead of better
+labels of another). One pass over the candidates as before, then one over those with an
+icon when some are kept: the kept labels of each class linked through an array of the
+chain (no table or list per step; a first version with a table per step cost about 7%
+more on the second chain).
+
+**The test without collision.** Kept points are placed without a test only as the
+first labels of the order, all kept (placed together at the step below, they fit again
+together); one tried after a label not kept is tested. That path is taken only in a
+chain without `under`: the client's chain of points of interest always has one (the
+first chain under it, `Label_layer.make_job`), so its labels were already all tested and
+nothing changes there. In the first chain (no icons) every kept point label is in the
+prefix, as before. In a chain alone with icons (the tests), the prefix is now the kept
+labels before the first label not kept.
+
+**Correctness.**
+
+- First chain: digests of its placements at every step of 29 views (507 steps: the 5
+  views of the node of the section above, 12 of Paris, 12 of Luxembourg), before and
+  after: identical, alone and with the house numbers in it. The second chain differs at
+  410 steps.
+- Blocked only by kept labels of lower priority (`test_label_kept.exe count`, the 24
+  views; by the strongest blocker):
+
+  | | before | after |
+  | :-- | --: | --: |
+  | Paris, points of interest (175,822 eligible) | 4,204: of its category 319, its group 2,987, another group 898 | 234: of its category 234, 0, 0 |
+  | Luxembourg (67,507 eligible) | 1,045: 124, 697, 224 | 153: 153, 0, 0 |
+  | Paris, first chain, point labels (12,468) | 128 of 8,475 placed | the same |
+  | Luxembourg, first chain (16,275) | 80 of 13,612 placed | the same |
+
+  The first chain keeps kept-first (about 1% of its point labels placed, unchanged).
+  Points of interest placed over all steps: 41,598 → 41,334 (−0.6%) and 33,202 →
+  33,136 (−0.2%).
+- `test_label_kept` (new check, not depending on the order: no point of interest not
+  placed whose box meets no first-chain label and only points of interest kept, of
+  lower priority and of another class): before 687 (Luxembourg) and 1,551
+  (Île-de-France) such, after 0 and 0; with only kept ones of its class, 185 and 143.
+  The house-number checks of the section above still pass (house numbers dropped for a
+  point of interest 312 and 506).
+- `test_chunks` (`check_pois`, the same check on the maps built in `dune test`):
+  Monaco 2,814 → 0, Liechtenstein 434 → 0 (63 and 125 with only kept ones of its class
+  remain); its other checks pass on both.
+- `test_labels`: a kept café against a museum of higher priority eligible at its place
+  from the next step (the museum placed, the café dropped), two of a category (the kept
+  one stays), interleaved classes (a kept 300,000 behind a 500,000 of another class
+  unless a label of its class not kept, 850,000, outranks it, whether a kept 800,000 of
+  its class is eligible or not), random sets of 120 points of interest in five classes
+  (banded or interleaved), every step to 7, two chains and one: the same placements in
+  six shuffles of the input, no overlaps, and banded none refused with only kept
+  labels of another class and lower priority in its way. Before: three of these fail.
+
+**Dropped while zooming in** (`test_label_kept.exe zoomin`: placed at a step, still
+eligible and not placed at the next; the 12 Paris views at zooms 15.5 to 19.5 and the
+12 Luxembourg views at 14.5 to 19, every step, summed over the views). Before, no point
+of interest ever went for another point of interest (only for a label of the first
+chain that moved or appeared); that is the cost accepted:
+
+| | Paris before | after | Luxembourg before | after |
+| :-- | --: | --: | --: | --: |
+| dropped, first chain in the way | 4,047 | 4,153 | 1,395 | 1,399 |
+| dropped, only points of interest | 0 | 1,609 | 0 | 413 |
+| placed | 41,598 | 41,334 | 33,202 | 33,136 |
+
+Per view (Paris; summed over its steps), dropped for points of interest only: Châtelet
+z15.5 10, z17 119, z17.5 146, z18.5 190, z19.5 150; (2.342, 48.86) z19 114; (2.352,
+48.859) z19 159; (2.335, 48.858) z17 77; (2.35, 48.857) z17 136; (2.365, 48.856) z17
+186; (2.36, 48.853) z18 203; (2.33, 48.87) z18 119; at most 40 at one step (z16.5, of
+387 placed). Luxembourg: 1 to 80 a view (Luxembourg-Ville z19: 80). Per zoom, Paris:
+
+| zoom | placed | dropped, first chain in the way | dropped, only points of interest |
+| :-- | --: | --: | --: |
+| 14.25 | 161 → 160 | 43 → 43 | 0 → 11 |
+| 14.5 | 221 → 216 | 28 → 28 | 0 → 9 |
+| 14.75 | 260 → 244 | 61 → 58 | 0 → 23 |
+| 15 | 251 → 241 | 106 → 109 | 0 → 11 |
+| 15.25 | 282 → 283 | 70 → 63 | 0 → 3 |
+| 15.5 | 1,353 → 1,355 | 84 → 84 | 0 → 3 |
+| 15.75 | 1,211 → 1,183 | 259 → 259 | 0 → 174 |
+| 16 | 1,574 → 1,564 | 269 → 258 | 0 → 140 |
+| 16.25 | 2,104 → 2,077 | 269 → 302 | 0 → 151 |
+| 16.5 | 2,453 → 2,437 | 396 → 399 | 0 → 242 |
+| 16.75 | 2,966 → 2,919 | 498 → 535 | 0 → 172 |
+| 17 | 4,363 → 4,364 | 454 → 465 | 0 → 132 |
+| 17.25 | 2,600 → 2,603 | 310 → 323 | 0 → 102 |
+| 17.5 | 3,066 → 3,036 | 333 → 351 | 0 → 109 |
+| 17.75 | 2,951 → 2,919 | 192 → 191 | 0 → 87 |
+| 18 | 3,551 → 3,526 | 208 → 214 | 0 → 84 |
+| 18.25 | 2,539 → 2,529 | 144 → 148 | 0 → 49 |
+| 18.5 | 2,881 → 2,880 | 141 → 138 | 0 → 57 |
+| 18.75 | 2,257 → 2,247 | 50 → 52 | 0 → 25 |
+| 19 | 2,427 → 2,425 | 82 → 82 | 0 → 22 |
+| 19.25 | 954 → 953 | 26 → 26 | 0 → 1 |
+| 19.5 | 1,016 → 1,016 | 24 → 25 | 0 → 2 |
+
+Luxembourg, dropped for points of interest only, after: 4, 6, 3, 8, 0, 0 at 14.25 to
+15.5; 47, 85, 48, 51, 22 at 15.75 to 16.75; 2 at 17; 34, 40, 17, 26 at 17.25 to 18; 4,
+7, 5, 4 at 18.25 to 19.
+
+**The five examples** (native traces from zoom 16 in the Paris views that hold them,
+and in a view centred on each, texts measured approximately: the zooms are those of the
+traces; the zoom from which each is placed, and what refuses it below):
+
+| | before | after |
+| :-- | :-- | :-- |
+| Musée du Louvre (museum, 796,770) | 16 to 17.75: the kept "Carrousel du Louvre" (supermarket), then the kept "Hommage à Arago" (memorial); 18 to 19: the first chain's "Cour Marly" (a building's name); placed from 19.25 | 16 and 16.25: the first chain's "Rue de Rivoli"; placed 16.5 to 17; 17.25 to 19: "Cour Marly"; placed from 19.25 |
+| SciencesPo Campus 1 (university, 797,730) | in five of the Paris views, the kept "Polignac Chazournes" (gallery) to 17.25 (placed from 17.5 in the four that go that far); centred: from 16.25 | from 16.25 (16: the first chain's "Rue des Saints-Pères"; one step at 16.75 a first-chain label) |
+| Palais de Justice de Paris (attraction, 794,754) | 16, 16.25: "Boulevard du Palais", "Pont au Change" (first chain); 16.5: the kept "Cour d'assise" (civic); placed from 16.75 (17.25: the first chain's "Galerie Duo"; centred, 17.5 and 17.75: the kept "L'Equité", artwork) | placed from 16.5 (17.25: "Galerie Duo") |
+| Mairie de Paris Centre (townhall, 790,693) | 16: the first chain; 16.25 to 17: the kept "Paris Boutik" (library); 17.25 to 18.25: the first chain's "Rue Caffarelli"; placed from 18.5 (centred: kept restaurant and gallery to 18.75, from 19) | 16, 16.25: the first chain; placed 16.5 to 17; 17.25 to 18.25: "Rue Caffarelli", "Rue du Forez" (first chain); placed from 18.5 |
+| Colonne de Juillet (monument, 789,647) | Châtelet z17 view: 16 to 16.75 the kept subway entrance "Place de la Bastille (Place des Vosges)", then the kept station "Bastille"; placed at 17; other views: from 16 | from 16 in every view; 17.25 to 18 and 18.5, 18.75: the first chain's "Rue du Faubourg Saint-Antoine", "Place de la Bastille" (in both) |
+
+In the browser (the slow zoom below, one page at the Louvre), the museum is drawn at
+16.75 and 17 before, at 16 to 17 after, and at neither from 17.25; the Palais de Justice
+from 16.75 before, 16.5 after (in the margin of the view); SciencesPo the same before
+and after there; the Mairie and the Colonne are outside that view. What still refuses
+them below is the first chain, as expected. The Louvre and the
+Mairie now show at 16.5 to 17, then go at 17.25 for a first-chain label and come back at
+19.25 and 18.5: flicker of the first chain's making, which the old rule hid by not
+placing them below (the Colonne de Juillet did the same before, in the views where it
+was placed at 16).
+
+**In the browser** (1280×800, fresh page per view; points of interest drawn, other
+labels identical in every view, none moved):
+
+| view | points of interest drawn | only before / only after (all labels, view and margin) | in the viewport |
+| :-- | --: | :-- | :-- |
+| Louvre z16 | 123 → 125 | 16 / 18 | "Carrousel du Louvre", "Gérard de Nerval" (memorial), "Normal" (supermarket) → "Musée du Louvre", "Tour Saint-Jacques" (attraction) |
+| Louvre z16.5 | 102 → 100 | 17 / 15 | "Carrousel du Louvre" → "Musée du Louvre"; "Rue Saint-Denis" (subway entrance) at the edge |
+| Louvre z17 | 176 → 176 | 2 / 2 | none |
+| Châtelet z17 | 211 → 213 | 5 / 7 | none |
+| Châtelet z18 | 132 → 130 | 20 / 18 | "Théâtre du Châtelet", "Casa Loca", "Tanat", "Thym-Thym", "Grand Bay Café", "L'amphi", "Yuna", … → "Hôtel Victoria Châtelet", "Hôtel Britannique", "Pharmacie Lafayette des Halles", "Café Arena", "Café Vigouroux", "Yahmi", "Hong Yuan" |
+
+The screenshots agree. At Châtelet z18 the rule follows the order of the categories in
+`Poi_style`: in group 2 hotels come before theatres, so "Théâtre du Châtelet", kept, now
+gives way to "Hôtel Victoria Châtelet"; and the station "Hôtel de Ville" goes in the
+margin. Whether that order of categories is right is for the style.
+
+**Slow zoom** (one page at the Louvre, 2.3376 E 48.8606 N, 1280×800, zoom 16 to 18 by
+quarters, settled at each; a point of interest counted when its anchor is in the
+viewport at both zooms, its position scaled about the centre, and it is no longer
+drawn): before 9, 10, 10, 3, 4, 4, 1, 0 at the eight steps (41; under the old rule a
+point of interest goes only for a label of the first chain, not observed here label by
+label), after 10, 10, 10, 3, 11, 8, 5, 1 (58). Most of the extra ones go at 17.25
+to 17.75: at 17.25 "Musée du Louvre" (for "Cour Marly", first chain, both before and
+after), "G20", "La Vie Claire" (supermarkets), "Hakuba" (restaurant), "L'officine du
+Louvre" (bar), "Le Bonheur" (food shop), "Sweet Inn" (holiday rental), "Louis XIV"
+(artwork); at 17.5 "Pharmacie Saint-Honoré", "Come Prima", "Irasshai", "La Boulangerie
+Di Louvre"; at 17.75 "Temple de l'Oratoire du Louvre", "Le Petit Café Cojean",
+"Oratoire", "BRED". Small categories (bars, cafés, food shops, artworks) giving way to
+higher ones as their room shrinks, as intended; the number shown stays the same
+(182, 162, 144, 124 after against 183, 161, 144, 126 before, in the label set).
+
+**Cost.** The second chain, native, central Paris (1280×800, 7 views along each pan, the
+best of 5 per view; both release builds, 4 rounds alternating): z17 pan 35.9, 36.7,
+40.0, 44.8 ms before, 37.3, 36.2, 38.6, 38.1 after; z19 pan 72.0, 73.2, 73.6, 76.7
+before, 74.1, 75.3, 78.5, 74.4 after. The best against the best, +1% and +3%; against
+the first chain of the same run (the same code on both sides: 62 to 88 ms and 153 to
+166 ms), the second chain's share is about 4% higher at z17 and 2% at z19: a millisecond
+or two a pan of 7 views. (A first version with a table per step cost about 7% more,
+measured between a release and a dev build: not like for like.) In the browser (pans of
+480 frames, warm, laptop, GPU; 4 rounds, the first two on a loaded machine): label CPU
+per frame p95 at z17 7.9, 6.6, 5.0, 4.9 ms before, 6.2, 5.0, 4.9, 4.9 after; at z19 5.3,
+4.7, 4.4, 4.4 before, 8.1, 4.5, 4.4, 4.4 after; in all, the quiet rounds 1,041 and 968
+→ 1,009 and 1,025 ms (z17), 418 and 424 → 461 and 428 ms (z19). No difference beyond
+the spread; 888 points of interest placed at the end of the z19 pan instead of 889.
+
+**Checked.** `dune build` and `dune test --force` pass (the new checks of `test_labels`
+and `test_chunks` among them; `test_label_kept`'s default run on the Luxembourg map of
+`web/data`, without points of interest, prints SKIP). `web/test/smoke.sh` passes.
+`web/test/chunks.sh` fails on one suite only, the dashed track merged with 89b4fbc
+(dashes 100% of the line, expected 67%): it reads `web/data/luxembourg.map`, a map of
+manifest version 6, built before dashes, so its track is presumably drawn solid
+(inferred: not run on HEAD without this patch, which changes no drawing); every other
+suite passes, the pixel comparisons included.
+
+**Not verified.** No phone. The native counts, traces and times measure texts
+approximately; the browser views and the slow zoom measure them. The views centred on
+the five examples are of 1280×800 and depend on the chunks loaded there (the blocks of
+the counts were found in the 12 Paris views: the table gives both). The interleaved
+case exists only on synthetic data (no two categories interleave today). The load on
+the machine was not controlled (other jobs ran between rounds).
