@@ -8286,7 +8286,10 @@ differences between rounds. On this GPU the dash pattern's cost in the line shad
 is below what the benchmark resolves: one texture fetch per segment in the vertex
 shader, and a few operations per fragment. The number of draw calls is the same: a dashed
 layer takes the calls it took solid. The distance textures add 0.2 to 2.9 MB
-of GPU memory (3 to 10%) on these paths.
+of GPU memory (3 to 11%) on these paths. That column is noisy: with `dash=0`, which
+computes no distances, two cells differ from before (6.7 and 6.4 MB against 6.4 and
+6.0), from the chunks loaded by the warm-up. The per-view table above is the exact
+figure.
 
 **Not measured.** The phone was not connected, so no phone runs; the phone viewport
 was emulated on the laptop. The load on the machine was not controlled: another agent
