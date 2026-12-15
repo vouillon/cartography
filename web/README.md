@@ -242,11 +242,19 @@ parts of several countries.
 The [Copernicus COG documentation](https://copernicus-dem-30m.s3.amazonaws.com/readme.html)
 explains the sample spacing and removal of the shared south and east
 edges. N50 has 2,400 columns per degree, while N43–49 have 3,600.
-All tiles have 3,600 rows per degree of latitude. Building a single VRT with
-GDAL's default average resolution would change the east-west sampling
-throughout this region. Resample just N50 as a virtual strip, keeping
-the westernmost and northernmost sample centres at 3° E and 51° N.
-The extra columns interpolate the coarser source.
+Every input has 3,600 rows. GDAL's default mosaic would average the
+pixel widths and change the sampling throughout the region.
+
+Pass the original GeoTIFFs together. The builder recognises one-degree
+EPSG:4326 point grids by the GLO-30 dimensions for their latitude,
+pixel spacing and position of the north-west sample centre. If the
+entire set matches and has several spacings, the finest grids stay
+unchanged. For each coarser latitude row the builder first joins the
+files across longitude boundaries, then uses a virtual Lanczos warp to
+align that row to the finest input spacing. In this example only N50
+needs interpolation. Gaps remain missing and the builder still rejects
+missing heights in requested tiles. Single-spacing sets and other source
+formats continue through the ordinary GDAL mosaic path.
 
 With all 88 GeoTIFFs in `$DEM`, run the following in Bash after building
 the release encoder and Wasm decoder. Keep roughly 6 GB free for the
@@ -256,13 +264,9 @@ and the copy served by Dune.
 ```bash
 work=_build-relief/swiss
 mkdir -p "$work"
-gdalbuildvrt -strict "$work/n50.vrt" "$DEM"/Copernicus_DSM_COG_10_N50_00_E0{03..13}_00_DEM.tif
-gdalwarp -of VRT -r lanczos -et 0 -ovr NONE -ts 39600 3600 \
-  -te 2.999861111111111 50.00013888888889 13.99986111111111 51.00013888888889 \
-  "$work/n50.vrt" "$work/n50-aligned.vrt"
 TMPDIR="$PWD/$work" GDAL_CACHEMAX=512 python3 dem-rs/build.py \
   --bbox 3.6 43.6 13.1 50.6 --step rough --jobs 4 --out web/data/swiss-region.dempack \
-  "$DEM"/Copernicus_DSM_COG_10_N{43..49}_00_E0{03..13}_00_DEM.tif "$work/n50-aligned.vrt"
+  "$DEM"/Copernicus_DSM_COG_10_N{43..50}_00_E0{03..13}_00_DEM.tif
 node dem-rs/tests/regional.mjs web/data/swiss-region.dempack
 node dem-rs/tests/paging.mjs web/data/swiss-region.dempack
 dune build --build-dir _build-web @web/site
@@ -278,10 +282,22 @@ GDAL returned 119.12501 and 119.12499 m for the same position in two
 large windows. The builder now reads each virtual warp block with
 fixed bounds so both windows see the same value before rounding.
 
-With GDAL 3.13, the corrected build took 239 s with four encoder workers.
-Peak summed resident memory of the builder and its workers was 1,765 MiB,
-sampled every 100 ms. This includes shared pages counted in each process.
-Both measurements exclude fetching the sources and creating the N50 VRT.
+Using the 88 original files produced a byte-for-byte match with the
+archive built using a manually aligned N50 strip. A six-tile test across
+50° N (`--bbox 7.98 49.98 8.02 50.02`) also gave identical bytes with
+manual alignment, automatic alignment, checkpointing and checkpoint replay.
+
+| Full regional build | Elapsed | Peak summed RSS |
+| --- | ---: | ---: |
+| Original GeoTIFFs, automatic alignment | 301 s | 1,792 MiB |
+| Manually prepared N50 strip | 239 s | 1,765 MiB |
+
+These are single runs with GDAL 3.13 and four encoder workers. They
+exclude downloading inputs and, for the manual case, preparing the strip.
+The timing difference does not isolate the cost of alignment. Memory
+was sampled every 100 ms across the builder and its workers, counting
+shared pages once per process.
+
 All eight payloads from an independent build at
 `--bbox 8.42 48.97 8.46 48.99` matched the larger pack.
 

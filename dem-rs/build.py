@@ -68,6 +68,65 @@ def region_bounds(bbox, lo, hi):
 WARP_PAD = 256
 
 
+def glo30_grid(path):
+    """Recognize the one-degree point grids in the public GLO-30 COGs."""
+    ds = gdal.Open(str(path))
+    if ds.RasterYSize != 3600 or ds.RasterCount != 1 or ds.GetMetadataItem("AREA_OR_POINT") != "Point":
+        return None
+    srs = ds.GetSpatialRef()
+    if srs is None or srs.GetAuthorityCode(None) != "4326":
+        return None
+    x, dx, rx, y, ry, dy = ds.GetGeoTransform()
+    west, north = round(x+dx/2), round(y+dy/2)
+    # Use the middle of the latitude band in either hemisphere. The
+    # last row and column of the original shared grid are absent.
+    lat = abs(north-0.5)
+    width = next((w for limit, w in ((50, 3600), (60, 2400), (70, 1800),
+                                     (80, 1200), (85, 720), (90, 360)) if lat < limit), None)
+    if (ds.RasterXSize != width or rx or ry or abs(dx*width-1) > 1e-9
+            or abs(dy*3600+1) > 1e-9 or abs(x+dx/2-west) > 1e-9 or abs(y+dy/2-north) > 1e-9):
+        return None
+    return width, west, north
+
+
+def mosaic(paths):
+    """Avoid GDAL's average pixel width across GLO-30 latitude bands."""
+    def vrt(inputs):
+        return gdal.BuildVRT("", inputs, strict=True, VRTNodata="nan")
+
+    grids = []
+    for path in paths:
+        grid = glo30_grid(path)
+        if grid is None:
+            return vrt(paths)
+        grids.append(grid)
+    widths = {width for width, _, _ in grids}
+    if len(widths) <= 1:
+        return vrt(paths)
+
+    # Keep the finest inputs untouched. Assemble each coarser row before
+    # interpolating so Lanczos can read across longitude boundaries.
+    finest = max(widths)
+    fine, rows = [], {}
+    for path, (width, west, north) in zip(paths, grids):
+        if width == finest:
+            fine.append(path)
+        else:
+            rows.setdefault(north, []).append((west, path))
+    sources = [vrt(fine)]
+    for north, row in rows.items():
+        left = min(x for x, _ in row)
+        right = max(x for x, _ in row) + 1
+        # The NW sample centre is on the integer meridian and parallel.
+        x0, y0 = left-0.5/finest, north+0.5/3600
+        sources.append(gdal.Warp(
+            "", vrt([p for _, p in row]), format="VRT",
+            outputBounds=(x0, y0-1, right-0.5/finest, y0),
+            width=(right-left)*finest, height=3600, errorThreshold=0,
+            resampleAlg="lanczos", overviewLevel="NONE", dstNodata=float("nan")))
+    return vrt(sources)
+
+
 def warp(paths, hi):
     # Anchor the virtual warp AND its GDAL blocks to the world grid.
     # Changing the requested bounds must not change Lanczos sampling.
@@ -78,7 +137,7 @@ def warp(paths, hi):
     pad = WARP_PAD
     start = -WORLD/2 - (pad+0.5)*step
     end = WORLD/2 + (pad-0.5)*step
-    src = gdal.BuildVRT("", paths, strict=True, VRTNodata="nan")
+    src = mosaic(paths)
     warped = gdal.Warp("", src, format="VRT", dstSRS="EPSG:3857",
                        outputBounds=(start, -end, end, -start),
                        width=n+2*pad, height=n+2*pad, errorThreshold=0,

@@ -12,9 +12,9 @@ import numpy as np
 from osgeo import gdal
 
 import shards
-from build import (WORLD, archive, build_region, common_edges, gradient_squared, hybrid_steps,
-                   plan_steps, planned_tiles, read_window, region_bounds, tile_id, tiles, vertical_step,
-                   write_archive)
+from build import (WORLD, archive, build_region, common_edges, glo30_grid, gradient_squared,
+                   hybrid_steps, mosaic, plan_steps, planned_tiles, read_window, region_bounds,
+                   tile_id, tiles, vertical_step, write_archive)
 from compare import contour_bands, lowland_steps, shape, spline
 
 
@@ -191,6 +191,64 @@ class Builder(unittest.TestCase):
             grid = common_edges(source[area], xyz, steps)
             result = snap(grid, block.repeat(65, 0).repeat(65, 1))
             np.testing.assert_array_equal(result, expected[area])
+
+    def glo30_tile(self, west, south, width, *, point=True, offset=0):
+        gdal.UseExceptions()
+        path = f"/vsimem/glo30_{west}_{south}_{width}.tif"
+        raster = gdal.GetDriverByName("GTiff").Create(
+            path, width, 3600, 1, gdal.GDT_Float32, options=["TILED=YES", "SPARSE_OK=YES"])
+        self.addCleanup(gdal.Unlink, path)
+        raster.SetProjection("EPSG:4326")
+        if point:
+            raster.SetMetadataItem("AREA_OR_POINT", "Point")
+        raster.SetGeoTransform((west+offset-0.5/width, 1/width, 0, south+1+0.5/3600, 0, -1/3600))
+        # A continuous ramp across adjacent tiles at the native spacing.
+        ramp = np.arange(width, dtype=np.float32) + west*width
+        raster.GetRasterBand(1).WriteArray(np.tile(ramp, (8, 1)), 0, 1800)
+        return path
+
+    def test_glo30_registration(self):
+        for south, width in [(-50, 3600), (-51, 2400), (60, 1800),
+                             (70, 1200), (80, 720), (85, 360)]:
+            path = self.glo30_tile(-1, south, width)
+            self.assertEqual(glo30_grid(path), (width, -1, south+1))
+        self.assertIsNone(glo30_grid(self.glo30_tile(4, 50, 2400, point=False)))
+        self.assertIsNone(glo30_grid(self.glo30_tile(5, 50, 2400, offset=0.5/2400)))
+        self.assertIsNone(glo30_grid(self.glo30_tile(6, 50, 3600)))
+
+    def test_glo30_mixed_spacing(self):
+        fine = self.glo30_tile(7, 49, 3600)
+        coarse = self.glo30_tile(7, 50, 2400)
+        east = self.glo30_tile(8, 50, 2400)
+        extra = self.glo30_tile(10, 50, 2400)
+        # A single spacing stays native. In a mixed set the coarse
+        # tiles must be joined before resampling across the 8° meridian.
+        native = mosaic([east, coarse])
+        self.assertEqual(native.RasterXSize, 4800)
+        np.testing.assert_array_equal(native.ReadAsArray(2390, 1802, 20, 1)[0], np.arange(19190, 19210))
+        merged = mosaic([east, fine, coarse, extra])
+        self.assertEqual((merged.RasterXSize, merged.RasterYSize), (14400, 7200))
+        x, dx, _, y, _, dy = merged.GetGeoTransform()
+        self.assertAlmostEqual(x+dx/2, 7.)
+        self.assertAlmostEqual(y+dy/2, 51.)
+        np.testing.assert_array_equal(merged.ReadAsArray(0, 5402, 3600, 1)[0], np.arange(25200, 28800))
+        np.testing.assert_allclose(merged.ReadAsArray(3585, 1802, 30, 1)[0],
+                                   19200+np.arange(-15, 15)*2/3, rtol=0, atol=0.1)
+        # No terrain is invented for the missing 9–10° tile.
+        self.assertTrue(np.isnan(merged.ReadAsArray(9000, 1802, 10, 1)).all())
+
+    def test_glo30_southern_bands(self):
+        # Crossing 60° S with no equatorial data should only upsample
+        # longitude to the local finest grid, 2,400 samples per degree.
+        fine = self.glo30_tile(-3, -60, 2400)
+        south = self.glo30_tile(-3, -61, 1800)
+        last = self.glo30_tile(-3, -62, 1800)
+        merged = mosaic([last, south, fine])
+        self.assertEqual((merged.RasterXSize, merged.RasterYSize), (2400, 10800))
+        np.testing.assert_array_equal(merged.ReadAsArray(0, 1802, 2400, 1)[0], np.arange(-7200, -4800))
+        for row in (5402, 9002):
+            np.testing.assert_allclose(merged.ReadAsArray(1200, row, 12, 1)[0],
+                                       -4500+np.arange(12)*0.75, rtol=0, atol=0.1)
 
     def test_warp_block_alignment(self):
         # Both views must read the block containing the rounding tie
