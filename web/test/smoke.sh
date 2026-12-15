@@ -24,7 +24,9 @@
 # the box without a new set of label chunks, then zooms; at the last pan stop the labels
 # in and around the view are those of a page opened there. LABELS_REF=DIR (a site
 # directory holding the same maps, e.g. a build of the commit before) also runs the stops
-# on DIR and requires the same labels (text, class, position) at every stop.
+# on DIR and requires the same labels (text, class, position) at every stop. Then
+# web/test/inertia.mjs (flings and wheel easing through real mouse and touch events,
+# on Monaco's chunked map).
 # Prints SKIP and exits 0 when no headless browser starts.
 #
 #   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
@@ -160,6 +162,7 @@ node web/test/shoot.mjs "$WORK/plan.json" > "$WORK/out.json"
 code=$?
 set -e
 if [ $code -eq 2 ]; then echo "SKIP: no headless browser"; cat "$WORK/out.json"; exit 0; fi
+set +e
 python3 - "$WORK/out.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -263,3 +266,11 @@ for r in d['results']:
     failed += bool(problems)
 sys.exit(1 if failed else 0)
 PY
+code=$?
+# Inertia (flings, wheel easing) through real mouse and touch events, on Monaco.
+if [ -f "$SITE/data/monaco.map" ]; then
+  node web/test/inertia.mjs "http://127.0.0.1:$PORT/"
+  icode=$?
+  if [ $icode -eq 1 ]; then code=1; fi
+fi
+exit $code

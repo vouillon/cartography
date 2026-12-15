@@ -7,7 +7,9 @@
    routing runtime, default data/routing.wasm), [profile] (car, bicycle, foot),
    [route=lon,lat;lon,lat]; chunked maps: [decoder=ocaml|bytes] (the coded triangles
    decoded by OCaml instead of the Rust wasm module), [tier=K] (force a tier),
-   [cache=MB], [layering=0], [casing=0] (no road casings: to measure their cost). [window.__map] is a debug and test hook (see
+   [cache=MB], [layering=0], [casing=0] (no road casings: to measure their cost);
+   [inertia=0] (no fling nor wheel easing), [flingdecay=MS], [pinchdecay=MS],
+   [wheelease=MS] (web/inertia/inertia.mli). [window.__map] is a debug and test hook (see
    web/README.md). *)
 
 open Js_of_ocaml
@@ -39,6 +41,7 @@ type app = {
   mutable route : Route_ui.t option;
   relief : Relief.t option;
   labels : Label_layer.t option;  (** Chunked maps (M9). *)
+  motion : Motion.t;  (** Flings and wheel easing. *)
 }
 
 (* ---- Drawing ---- *)
@@ -157,15 +160,21 @@ let rec render app =
   | Some ll when Label_layer.animating ll -> request app
   | _ -> ()
 
-(* Redraws at the next animation frame, once, only when something changed. *)
+(* Redraws at the next animation frame, once, only when something changed; while
+   the camera is in motion (a fling, a wheel ease), it is advanced to the frame's
+   time first and the next frame requested, until the motion ends. *)
 and request app =
   if not (app.scheduled || app.held) then begin
     app.scheduled <- true;
     ignore
       (window##requestAnimationFrame
-         (Js.wrap_callback (fun _ ->
+         (Js.wrap_callback (fun ts ->
               app.scheduled <- false;
-              render app)))
+              let moving =
+                (not app.held) && Motion.step app.motion (Js.to_float ts)
+              in
+              render app;
+              if moving then request app)))
   end
 
 (* ---- Interaction: drag to pan, wheel or pinch to zoom ---- *)
@@ -179,24 +188,59 @@ module Int_tbl = Hashtbl.Make (Int)
 
 (* With routing: a click (press and release within 4 pixels, not the second click of
    a double click) sets the origin, then the destination; pressing a marker drags it,
-   rerouting at every move. Anything else pans and zooms as before. *)
+   rerouting at every move. Anything else pans and zooms as before.
+
+   Inertia (web/inertia/inertia.mli, web/motion.mli): on release, a pan or a pinch
+   keeps going at the velocity of the last 100 ms of the gesture and slows down; a
+   wheel notch eases the zoom. The velocity comes from the samples of the gesture
+   since the number of pointers last changed (the pointer's position, with the
+   coalesced events of a move and their timestamps; or a pinch's accumulated pan and
+   zoom), so that going from two fingers to one never flings at the pinch's pan
+   velocity nor jumps. Two fingers lifted within [Inertia.pinch_grace] fling with the
+   pinch's velocity, measured at the first lift. Never after a click, a marker drag
+   or a pointercancel. A press stops any motion at once (and is then not a click). *)
 let install_input app =
   let pointers = Int_tbl.create 4 in
   let canvas = app.canvas in
+  let motion = app.motion in
+  let config = Motion.config motion in
   let dragging = ref None
   and on_marker = ref false
   and down_at = ref (0., 0.)
-  and moved = ref 0. in
+  and moved = ref 0.
+  and stopped = ref false in
+  let samples = Inertia.Velocity.create ()
+  and pinch_pan = ref (0., 0., 0.)
+  and pinch_centre = ref (0., 0.)
+  and pinch_end = ref None
+  and wheel = Inertia.Wheel.classifier () in
+  let time (e : #Dom_html.event Js.t) = Js.to_float e##.timeStamp in
   let on typ f =
     ignore (Dom_html.addEventListener canvas typ (Dom_html.handler f) Js._false)
   in
   let frame_point p = Camera.of_screen app.cam p in
+  (* The samples restart whenever the number of pointers changes. *)
+  let restart t =
+    Inertia.Velocity.clear samples;
+    match Int_tbl.fold (fun _ p acc -> p :: acc) pointers [] with
+    | [ (x, y) ] -> Inertia.Velocity.add samples ~time:t x y 0.
+    | [ (x0, y0); (x1, y1) ] ->
+        pinch_pan := (0., 0., 0.);
+        pinch_centre := ((x0 +. x1) /. 2., (y0 +. y1) /. 2.);
+        Inertia.Velocity.add samples ~time:t 0. 0. 0.
+    | _ -> ()
+  in
   on Dom_html.Event.pointerdown (fun e ->
+      (* A press stops a fling or an ease where it is. *)
+      let was_moving = Motion.flinging motion in
+      Motion.stop motion;
       canvas##setPointerCapture e##.pointerId;
       let p = position app e in
       if Int_tbl.length pointers = 0 then begin
         down_at := p;
-        moved := 0.
+        moved := 0.;
+        stopped := was_moving;
+        pinch_end := None
       end;
       (match app.route with
       | Some r when Int_tbl.length pointers = 0 ->
@@ -204,6 +248,7 @@ let install_input app =
       | _ -> dragging := None);
       on_marker := Option.is_some !dragging;
       Int_tbl.replace pointers e##.pointerId p;
+      restart (time e);
       Js._false);
   on Dom_html.Event.pointermove (fun e ->
       let id = e##.pointerId in
@@ -224,59 +269,159 @@ let install_input app =
                   (fun k p acc -> if k = id then acc else p :: acc)
                   pointers []
               with
-              | [] -> Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0)
-              | (ox, oy) :: _ ->
+              | [] ->
+                  Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
+                  (* Every position the pointer went through since the last
+                     event, with its time. *)
+                  let r = app.canvas##getBoundingClientRect in
+                  let left = Js.to_float r##.left
+                  and top = Js.to_float r##.top in
+                  let all =
+                    if Js.Optdef.test (Js.Unsafe.coerce e)##.getCoalescedEvents
+                    then e##getCoalescedEvents
+                    else new%js Js.array_empty
+                  in
+                  if all##.length = 0 then
+                    Inertia.Velocity.add samples ~time:(time e) x1 y1 0.
+                  else
+                    for i = 0 to all##.length - 1 do
+                      Js.Optdef.iter (Js.array_get all i) (fun c ->
+                          Inertia.Velocity.add samples ~time:(time c)
+                            (Js.to_float c##.clientX -. left)
+                            (Js.to_float c##.clientY -. top)
+                            0.)
+                    done
+              | (ox, oy) :: others -> (
                   (* Pinch: the midpoint pans, the distance zooms. *)
-                  let mx0 = (x0 +. ox) /. 2. and my0 = (y0 +. oy) /. 2. in
+                  let mx0 = (x0 +. ox) /. 2.
+                  and my0 = (y0 +. oy) /. 2. in
                   let mx1 = (x1 +. ox) /. 2. and my1 = (y1 +. oy) /. 2. in
                   Camera.pan app.cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
                   let d0 = Float.hypot (x0 -. ox) (y0 -. oy)
                   and d1 = Float.hypot (x1 -. ox) (y1 -. oy) in
-                  if d0 >. 1. && d1 >. 1. then
-                    Camera.zoom_at app.cam (mx1, my1) (Float.log2 (d1 /. d0))));
+                  let dz =
+                    if d0 >. 1. && d1 >. 1. then Float.log2 (d1 /. d0) else 0.
+                  in
+                  if dz <>. 0. then Camera.zoom_at app.cam (mx1, my1) dz;
+                  (* Two fingers: the pinch's samples (three or more: none). *)
+                  match others with
+                  | [] ->
+                      let px, py, pz = !pinch_pan in
+                      let px = px +. (mx1 -. mx0)
+                      and py = py +. (my1 -. my0)
+                      and pz = pz +. dz in
+                      pinch_pan := (px, py, pz);
+                      pinch_centre := (mx1, my1);
+                      Inertia.Velocity.add samples ~time:(time e) px py pz
+                  | _ -> ())));
           Int_tbl.replace pointers id p1;
           request app);
       Js._false);
-  let up e =
-    Int_tbl.remove pointers e##.pointerId;
-    if Int_tbl.length pointers = 0 then dragging := None;
+  let release ~cancel e =
+    let id = e##.pointerId in
+    if Int_tbl.mem pointers id then begin
+      let before = Int_tbl.length pointers in
+      Int_tbl.remove pointers id;
+      let t = time e in
+      if before = 2 && Int_tbl.length pointers = 1 then
+        pinch_end :=
+          if cancel then None
+          else
+            Some (Inertia.Velocity.estimate samples ~release:t, t, !pinch_centre);
+      if Int_tbl.length pointers > 0 then restart t
+      else begin
+        (if
+           (not cancel) && Option.is_none !dragging && (not !on_marker)
+           && !moved >. 4.
+         then
+           let fling =
+             match !pinch_end with
+             | Some (v, t1, centre) when t -. t1 <=. Inertia.pinch_grace ->
+                 Option.bind v (Inertia.Fling.pinch config)
+                 |> Option.map (fun f -> (f, centre, t))
+             | _ ->
+                 Option.bind (Inertia.Velocity.estimate samples ~release:t)
+                   (fun (vx, vy, _) -> Inertia.Fling.pan config (vx, vy))
+                 |> Option.map (fun f ->
+                     (* From the last move: the first frame moves on from
+                        where the pointer last was. *)
+                     ( f,
+                       (0., 0.),
+                       Option.value ~default:t
+                         (Inertia.Velocity.last_time samples) ))
+           in
+           match fling with
+           | Some (f, anchor, start) ->
+               Motion.fling motion ~time:start f ~anchor;
+               request app
+           | None -> ());
+        Inertia.Velocity.clear samples;
+        dragging := None
+      end
+    end;
     Js._false
   in
-  on Dom_html.Event.pointerup up;
-  on Dom_html.Event.pointercancel up;
+  on Dom_html.Event.pointerup (release ~cancel:false);
+  on Dom_html.Event.pointercancel (release ~cancel:true);
   on Dom_html.Event.click (fun e ->
       (match app.route with
       | Some r
         when !moved <=. 4.
              && (Js.Unsafe.coerce e)##.detail <= 1
-             && not !on_marker ->
+             && (not !on_marker) && not !stopped ->
           let x, y = frame_point (position app e) in
           Route_ui.click r x y;
           request app
       | _ -> ());
       Js._false);
   on Dom_html.Event.dblclick (fun e ->
+      Motion.finish motion;
       Camera.zoom_at app.cam (position app e) 1.;
       request app;
       Js._false);
+  (* Wheel: a notch eases (from the target of the ease in progress), a trackpad's
+     stream of small deltas and a trackpad pinch (ctrlKey) zoom at once
+     (Inertia.Wheel.classify). deltaMode is read first: Firefox then reports a
+     mouse wheel in lines. *)
   ignore
     (Dom_html.addEventListenerWithOptions canvas Dom_html.Event.wheel
        ~passive:Js._false
        (Dom_html.handler (fun (e : Dom_html.wheelEvent Js.t) ->
-            let dy = Js.to_float e##.deltaY in
-            let dy =
+            let mode : Inertia.Wheel.mode =
               match e##.deltaMode with
-              | Delta_pixel -> dy
-              | Delta_line -> dy *. 33.
-              | Delta_page -> dy *. 800.
+              | Delta_pixel -> Pixel
+              | Delta_line -> Line
+              | Delta_page -> Page
             in
-            Camera.zoom_at app.cam (position app e) (-.dy /. 400.);
+            let dy = Js.to_float e##.deltaY and dx = Js.to_float e##.deltaX in
+            let p = position app e and dz = Inertia.Wheel.zoom_delta mode dy in
+            (match
+               Inertia.Wheel.classify wheel ~time:(time e) mode ~dx ~dy
+                 ~ctrl:(Js.to_bool e##.ctrlKey)
+             with
+            | Notch when config.enabled && config.ease_ms >. 0. ->
+                Motion.wheel_notch motion ~time:(time e) p dz
+            | Notch | Direct ->
+                Motion.finish motion;
+                Camera.zoom_at app.cam p dz);
             request app;
             Js._false)));
   ignore
     (Dom_html.addEventListener window Dom_html.Event.resize
        (Dom_html.handler (fun _ ->
+            Motion.finish motion;
             request app;
+            Js._true))
+       Js._false);
+  (* A hidden tab draws no frame: the motion ends rather than resumes later. *)
+  ignore
+    (Dom_html.addEventListener document
+       (Dom_html.Event.make "visibilitychange")
+       (Dom_html.handler (fun _ ->
+            if Js.to_bool document##.hidden then begin
+              Motion.finish motion;
+              request app
+            end;
             Js._true))
        Js._false)
 
@@ -316,7 +461,9 @@ let install_panel app r =
 
 (* ---- The debug and test hook: window.__map ---- *)
 
+(* A scripted move: any motion in progress stops, the view is exactly the one set. *)
 let set_view app ~lon ~lat ~zoom =
+  Motion.stop app.motion;
   let f = app.frame in
   app.cam.cx <- Mercator.x_of_lon lon -. f.origin_x;
   app.cam.cy <- Mercator.y_of_lat lat -. f.origin_y;
@@ -408,6 +555,7 @@ let read_canvas app =
 
 (* n frames, each forced to completion by reading one pixel back. *)
 let bench app n =
+  Motion.stop app.motion;
   let gl = app.gl in
   let px = new%js Typed_array.uint8Array 4 in
   let t0 = now () in
@@ -438,6 +586,8 @@ let bench_env app =
     resize = (fun () -> resize app);
     hold =
       (fun b ->
+        (* The benchmark moves the camera itself: no fling nor ease on top. *)
+        if b then Motion.stop app.motion;
         app.held <- b;
         if not b then request app);
     decoder = scene_decoder app;
@@ -550,6 +700,8 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             | Pack (r, _) -> Renderer.set_kinds r k
             | Chunked (r, _) -> Chunk_renderer.set_kinds r k)));
   set "renderer" (f (Js.string (Gl.renderer_name app.gl)));
+  set "moving"
+    (f (Js.wrap_callback (fun () -> Js.bool (Motion.active app.motion))));
   (match app.scene with
   | Pack _ -> ()
   | Chunked (r, l) ->
@@ -800,6 +952,22 @@ let params name =
 
 let param name = List.nth_opt (params name) 0
 
+(* inertia=0: none; flingdecay=MS, pinchdecay=MS, wheelease=MS (0: no easing): the
+   time constants of flings and the wheel's ease, to try others without a rebuild. *)
+let inertia_config () : Inertia.config =
+  let ms name default =
+    match Option.bind (param name) float_of_string_opt with
+    | Some v when v >=. 0. -> v
+    | _ -> default
+  in
+  let d = Inertia.default in
+  {
+    enabled = (match param "inertia" with Some "0" -> false | _ -> true);
+    pan_tau = ms "flingdecay" d.pan_tau;
+    pinch_tau = ms "pinchdecay" d.pinch_tau;
+    ease_ms = ms "wheelease" d.ease_ms;
+  }
+
 let fail hud msg =
   Gl.report msg;
   Hud.show_errors hud;
@@ -810,10 +978,11 @@ let fail hud msg =
 
 let start ?labels ?relief hud ~url ~scene ~gl ~canvas ~frame ~background ~info
     ~overlays ~zero_copy ~routing =
+  let cam = Camera.create () in
   let app =
     {
       canvas;
-      cam = Camera.create ();
+      cam;
       scene;
       gl;
       frame;
@@ -830,6 +999,10 @@ let start ?labels ?relief hud ~url ~scene ~gl ~canvas ~frame ~background ~info
       route = None;
       relief;
       labels;
+      motion =
+        Motion.create cam
+          ~extent:(frame.min_x, frame.min_y, frame.max_x, frame.max_y)
+          (inertia_config ());
     }
   in
   (match routing with
