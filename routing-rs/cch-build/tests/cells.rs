@@ -576,16 +576,44 @@ fn ffi_lazy(
     hybrid: bool,
     seed: u64,
 ) -> (usize, usize) {
+    let pack = Pack::from_bytes(bytes).unwrap();
+    let cp = split(&pack, max, true);
+    ffi_lazy_with(
+        name,
+        bytes,
+        &cp.manifest,
+        &cp.chunks,
+        queries,
+        hybrid,
+        seed,
+        false,
+    )
+}
+
+/// [`ffi_lazy`] on a given cell pack (`manifest`, `chunks`) of the
+/// monolithic pack `bytes`. With `near`, half the query points are near a
+/// road (within 2 frame units of a random segment) and every other query
+/// has a snapping radius of 30 frame units (some find nothing).
+#[allow(clippy::too_many_arguments)]
+fn ffi_lazy_with(
+    name: &str,
+    bytes: &[u8],
+    manifest: &[u8],
+    chunks: &[u8],
+    queries: usize,
+    hybrid: bool,
+    seed: u64,
+    near: bool,
+) -> (usize, usize) {
     use cch_build::cch::ffi::*;
     use cch_build::runtime::Runtime;
     let pack = Pack::from_bytes(bytes).unwrap();
-    let cp = split(&pack, max, true);
-    let mf = cch_build::cch::cells::Manifest::from_bytes(&cp.manifest).unwrap();
+    let mf = cch_build::cch::cells::Manifest::from_bytes(manifest).unwrap();
     let mut mono = Runtime::open(bytes).unwrap();
-    let mut cells = Runtime::open_cells(&cp.manifest).unwrap();
+    let mut cells = Runtime::open_cells(manifest).unwrap();
     let chunk = |c: usize| {
         let (b, e) = mf.range(c);
-        &cp.chunks[b as usize..e as usize]
+        &chunks[b as usize..e as usize]
     };
     let mut loaded = vec![false; mf.chunks()];
     // Loads part `p` and the geometry it needs.
@@ -643,8 +671,18 @@ fn ffi_lazy(
     let mut rng = Rng::new(seed);
     let mut loads = 0;
     let mut routes = 0;
+    let mut snapped = 0;
     let pt = |rng: &mut Rng| {
         let u = |r: &mut Rng| r.below_u32(1 << 20) as f64 / (1 << 20) as f64;
+        if near && rng.below_u32(2) == 0 {
+            let s = pack.snap_seg[rng.below_u32(pack.snap_seg.len() as u32) as usize];
+            let ((ax, ay), (bx, by)) = (pack.point(s), pack.point(s + 1));
+            let t = u(rng);
+            return (
+                ax + t * (bx - ax) + 4.0 * u(rng) - 2.0,
+                ay + t * (by - ay) + 4.0 * u(rng) - 2.0,
+            );
+        }
         (
             ext[0] + u(rng) * (ext[2] - ext[0]),
             ext[1] + u(rng) * (ext[3] - ext[1]),
@@ -653,8 +691,13 @@ fn ffi_lazy(
     for q in 0..queries {
         let k = (q % metrics as usize) as u32;
         let (a, b) = (pt(&mut rng), pt(&mut rng));
-        let s0 = mono.snap(0, k, a.0, a.1, f64::INFINITY);
-        let s1 = mono.snap(1, k, b.0, b.1, f64::INFINITY);
+        let radius = if near && q % 2 == 1 {
+            30.0
+        } else {
+            f64::INFINITY
+        };
+        let s0 = mono.snap(0, k, a.0, a.1, radius);
+        let s1 = mono.snap(1, k, b.0, b.1, radius);
         let r = if s0 == OK && s1 == OK {
             mono.route(k)
         } else {
@@ -693,12 +736,12 @@ fn ffi_lazy(
         assert_eq!(cells.customize(k), OK);
         let (mut c0, mut c1, mut cr);
         loop {
-            c0 = cells.snap(0, k, a.0, a.1, f64::INFINITY);
+            c0 = cells.snap(0, k, a.0, a.1, radius);
             if c0 == NEEDS_CELL {
                 fetch(&mut cells, &mut loaded, k);
                 continue;
             }
-            c1 = cells.snap(1, k, b.0, b.1, f64::INFINITY);
+            c1 = cells.snap(1, k, b.0, b.1, radius);
             if c1 == NEEDS_CELL {
                 fetch(&mut cells, &mut loaded, k);
                 continue;
@@ -717,6 +760,7 @@ fn ffi_lazy(
         }
         assert_eq!((c0, c1, cr), (s0, s1, r), "{name}: statuses, query {q}");
         let got = cells.out().to_vec();
+        snapped += (c0 == OK) as usize + (c1 == OK) as usize;
         for slot in 0..2 {
             for f in [
                 SNAP_FOUND, SNAP_EDGE, SNAP_SEG, SNAP_T, SNAP_X, SNAP_Y, SNAP_DIST, SNAP_FRAC,
@@ -737,7 +781,52 @@ fn ffi_lazy(
             );
         }
     }
+    if near {
+        let _ = writeln!(
+            std::io::stderr(),
+            "{name} hybrid {hybrid}: {queries} queries ({} per metric), {snapped} snaps found, {routes} routes, every field equal; {loads} lazy loads",
+            queries / metrics as usize
+        );
+    }
     (loads, routes)
+}
+
+/// Cell packs on disk against their monolithic packs, as the browser uses
+/// them (`ffi_lazy_with`, hybrid, near-road points and short radii half the
+/// time): `$OSM_NG_CELLS_CHECK` names `DIR:NAME,NAME...`, each
+/// `DIR/NAME.routing` with the cell pack `DIR/NAME.rcells`, `.rchunks`
+/// (`cch cells`); `$OSM_NG_CELLS_QUERIES` queries per metric (default
+/// 10,000). Every snap and route field and every polyline equal. Heavy on
+/// Île-de-France: through the memory-capped wrapper, alone.
+///
+/// ```text
+/// OSM_NG_CELLS_CHECK=DIR:monaco,luxembourg cargo test --release -p cch-build \
+///   --test cells cell_packs_on_disk -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn cell_packs_on_disk_equal_monolithic() {
+    let spec = std::env::var("OSM_NG_CELLS_CHECK").expect("OSM_NG_CELLS_CHECK=DIR:NAME,...");
+    let (dir, names) = spec.split_once(':').expect("DIR:NAME,...");
+    let per_metric: usize = std::env::var("OSM_NG_CELLS_QUERIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
+    for name in names.split(',') {
+        let f = |ext: &str| std::fs::read(format!("{dir}/{name}.{ext}")).unwrap();
+        let (bytes, manifest, chunks) = (f("routing"), f("rcells"), f("rchunks"));
+        let metrics = Pack::from_bytes(&bytes).unwrap().metric_count();
+        ffi_lazy_with(
+            name,
+            &bytes,
+            &manifest,
+            &chunks,
+            per_metric * metrics,
+            true,
+            17,
+            true,
+        );
+    }
 }
 
 #[test]
