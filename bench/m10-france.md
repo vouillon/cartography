@@ -8582,7 +8582,15 @@ for pixel.
 **Bytes.** Monaco, Liechtenstein, Luxembourg and Île-de-France built with the `osmq` of
 89b4fbc and of this change (`--format-v3`): the `.chunks` and `.mapidx` are
 byte-identical; the manifests keep their sizes (57,416, 72,648, 98,632 and 72,200
-bytes), version 10 → 11.
+bytes), version 10 → 11. Map packs and format-2 manifests (no dashes) hold the paint
+widths too, so they change with the new caps (not compared: the Monaco pack in use was
+older than 89b4fbc's road widths and was rebuilt for the tests).
+
+**Version 10.** This change's release site on the maps of 89b4fbc (manifest version
+10): Paris at zoom 18 (dpr 1 and 2.625), Bois de Vincennes at 17 and the Luxembourg
+tracks at 16 are identical, pixel for pixel, to 89b4fbc's site on the same maps.
+On the version 11 maps, `dash=0` draws the footways solid and `dashfit=0` a pattern
+that differs from the fitted one, without error.
 
 **Screenshots** (headless Chrome on the laptop's GPU, 1000×700 at dpr 1, 420×320 at dpr
 2.625; before: the 89b4fbc release site and maps). Paris Châtelet at zoom 18 and 19: the
@@ -8591,8 +8599,9 @@ lighter beside the roads; at dpr 2.625 the same. At 17 the footways keep their w
 (1.9 px) with longer dashes; at 16 barely a change (dashes of 3.3 px instead of 3).
 Bois de Vincennes at 16 and 17: footways and tracks as dashes, tracks longer (11 + 5 px
 at 17); at 15 identical. Luxembourg tracks at 16: identical tracks (the pixel lengths
-win there), footways slightly changed. Luxembourg-Ville at 17 and 18: dashed pavements,
-steps unchanged as rungs.
+win there), footways slightly changed. Luxembourg-Ville at 18: dashed pavements, steps
+unchanged as rungs; at 17 (dpr 1 and 2.625) the view has few footways, a few dashes
+longer.
 
 **Zoom sweep.** A footway of Rue Saint-Denis (Paris), zooms 16 to 19 by 0.25 on a fresh
 page each, its dashes located along the path (as fractions of its length, so in ground
@@ -8601,6 +8610,14 @@ pixel): e.g. 0.055, 0.126, 0.193, 0.267, 0.335 at 17.75 and 0.057, 0.126, 0.195,
 0.336 at 18.25, the last dash before a junction at 0.462 from 17.5 to 18.25. The pattern
 changes at 17.5 and 18.5 (the width is capped from 17.2, so a pop as for a pattern in
 pixels). Below 17 the line is 1 to 1.5 px wide and the sampling is too noisy to say.
+
+**Shortest dashes.** Just past a half level where the width is capped, a dash of 3.5
+widths is drawn 0.71 times: 2.47 widths nominally. Measured: the track at zoom 17.55
+(`chunks.sh`), shortest dash 2.25 widths at dpr 1 and 2.48 at 2.625 (fitting and the
+antialiased ends); the footway of the sweep at 18.5, dashes of 4 to 5.25 px on a 2.2 px
+line (1.8 to 2.4 widths). They still read as dashes in the sweep's screenshot at 18.5,
+shorter than at 18.25. The `chunks.sh` check requires 2.25 widths less a pixel (2 widths
+for a 4 px track at dpr 1).
 
 **Frames.** GPU time per frame (timer queries, 60 frames, release builds, laptop GPU),
 p50 in ms over three rounds, the order alternating:
@@ -8611,8 +8628,10 @@ p50 in ms over three rounds, the order alternating:
 | Bois de Vincennes z16 | 0.633, 0.667, 0.673 | 0.647, 0.678, 0.673 |
 | Luxembourg-Ville z17 | 1.224, 1.180, 1.203 | 1.137, 1.175, 1.141 |
 
-No difference beyond the spread between rounds (the shaders are the same; the CPU
-computes two numbers per dashed layer and frame instead of one).
+Paris z18 after is about 4% above before in the mean (0.825 against 0.791 ms), inside
+the after runs' own spread (0.773 to 0.862); the other views are level or lower. The
+shaders are the same; the CPU computes the pattern from the width once per dashed layer
+and frame.
 
 **Not measured.** The phone; France. The load on the machine was not controlled
 (other agents shared it).
