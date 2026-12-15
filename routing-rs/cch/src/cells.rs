@@ -1,4 +1,4 @@
-//! The routing pack in cells (the cell pack format 5, PLAN.md M8, M10): for
+//! The routing pack in cells (the cell pack format 6, PLAN.md M8, M10): for
 //! each profile group, its CCH cut along its separator tree into independent
 //! cell chunks and the separator skeleton T above them; the edge geometry
 //! in chunks of its own, shared by the groups. Each chunk is loadable on its
@@ -24,8 +24,8 @@
 //! # Geometry
 //!
 //! The *key* of an edge is its part in each group it belongs to (none for
-//! the others); a *geometry chunk* (shape, snapping segments, length, id of
-//! the edges of one key) is needed by exactly one part of each group of its
+//! the others); a *geometry chunk* (shape, length, id and snapping mask of
+//! the edges of one key, in Hilbert order of their midpoints) is needed by exactly one part of each group of its
 //! key, and a part needs exactly the geometry chunks whose key names it: a
 //! client routing with one group never fetches another group's structure,
 //! nor the geometry of edges outside its group. A geometry chunk is stored
@@ -52,7 +52,13 @@
 //!
 //! Two files: the manifest `NAME.rcells` (small, fetched whole) and the
 //! chunks `NAME.rchunks` (each chunk a byte range given by the manifest).
-//! Every file and chunk is a [`crate::flat`] container, version 5.
+//! Every file and chunk is a [`crate::flat`] container: the manifest and the
+//! geometry chunks version 6, the other chunks version 5 (their layout has
+//! not changed since format 5). The manifest's `sizes` give the versions of
+//! the chunks it names ([`SIZE_GEOM_VERSION`], [`SIZE_PART_VERSION`],
+//! [`SIZE_MANIFEST_REVISION`]): a reader refuses a later format from the
+//! manifest, before fetching any chunk. Format 5 (float32 shapes, a segment
+//! index per geometry chunk) is refused: rebuild with `cch cells`.
 //!
 //! **Layout of the chunks file**: per group, its T's geometry chunks not
 //! stored yet (all of them for a later group's T, and the small ones:
@@ -68,7 +74,7 @@
 //! | :---------------- | :--- | :---- | :------ |
 //! | `frame`           | f64  | 8     | the map frame, as in the monolithic pack |
 //! | `profiles`        | u8   | bytes | profile names, each followed by `\n` |
-//! | `sizes`           | u32  | 16    | see [`SIZE_EDGES`] and the following constants |
+//! | `sizes`           | u32  | 16    | see [`SIZE_EDGES`] and the following constants (13 to 15: 0) |
 //! | `metric_group`    | u32  | K     | the group of each metric (profiles, then length) |
 //! | `group`           | u32  | 6 G   | per group: ranks, T vertices, T arcs, first cell, cells, first part |
 //! | `cell_rank`       | u32  | 2 M   | per cell (groups in order): first and one-past-last rank in its group |
@@ -132,24 +138,37 @@
 //! | `e_flags`     | u8   | E      | bit 0: the source is the lower end of the arc; bit 1: open forward to some profile of the group; bit 2: backward |
 //! | `e_w:<prof>`  | u32  | 2 E    | per profile of the group: travel time forward, backward (`0xFFFFFFFF`: closed) |
 //!
-//! **Geometry** (magic `OSMRGEOM`), `E` edges, `P` shape points, `S`
-//! segments:
+//! **Geometry** (magic `OSMRGEOM`, version 6), `E` edges (in Hilbert order
+//! of the centres of their extents: the snapping tree of a chunk, built by
+//! the runtime on the first snap that reaches it, has a leaf per 16 edges in
+//! this order; every segment of every edge can be snapped to), `P` shape
+//! points. Coordinates are integers on the grid of 0.1 frame unit (the
+//! frame coordinate of `n` is the float32 nearest to `n / 10`, the
+//! monolithic pack's value bit for bit), from the origin `(min x, min y)` of
+//! the chunk's box. BP32 is the block bit-packing of the map chunks
+//! ([`crate::bp32`]); zigzag maps signed values to unsigned.
 //!
-//! | name          | type | count  | content |
-//! | :------------ | :--- | :----- | :------ |
-//! | `head`        | u32  | 2      | geometry id, `E` |
-//! | `e_len`       | u32  | E      | length, decimetres |
-//! | `e_mask`      | u32  | E      | metrics that may snap to it (bit k: metric k; as the monolithic pack derives it) |
-//! | `e_id`        | u32  | E      | the edge's id in the monolithic pack |
-//! | `e_point`     | u32  | E      | the index of its first shape point in the monolithic pack |
-//! | `shape_first` | u32  | E + 1  | offsets of the edges' points |
-//! | `shape_xy`    | f32  | 2 P    | shapes, frame coordinates |
-//! | `snap_seg`    | u32  | S      | snappable segments (index of their first point), Hilbert order |
+//! | name           | type | count  | content |
+//! | :------------- | :--- | :----- | :------ |
+//! | `head`         | u32  | 8      | geometry id, `E`, `P`, the grid in thousandths of a frame unit (100), the box of the points on the grid (min x, min y, max x, max y, as i32) |
+//! | `e_mask`       | u8   | W E    | metrics that may snap to each edge (bit k: metric k; as the monolithic pack derives it), `W` = ⌈metrics / 8⌉ bytes each, little-endian |
+//! | `e_len`        | u8   | bytes  | BP32 of the lengths (decimetres) |
+//! | `e_id`         | u8   | bytes  | the edges' ids in the monolithic pack: zigzag LEB128 deltas, the first from 0 |
+//! | `shape_counts` | u8   | bytes  | BP32 of each edge's points minus 2 |
+//! | `pt_anchors`   | u8   | bytes  | BP32 of the zigzag deltas of each edge's first point (x, y) from the previous edge's (the first from the origin) |
+//! | `pt_deltas`    | u8   | bytes  | BP32 of the zigzag deltas (x, y) of each other point from the previous one, edge after edge: 2 (P − E) values |
+//!
+//! The runtime decodes the lengths, ids, shape offsets and first points at
+//! load (21 bytes per edge) and walks the block headers of `pt_deltas` (the
+//! byte offset of each block of 32 values: an edge's points are decoded
+//! from its block); the points are decoded per edge when a snap or a route
+//! needs them.
 //!
 //! Metrics are the profiles, then the length metric (`e_len` where an arc
 //! exists in that direction, on the arcs of its group), as in the
 //! monolithic pack.
 
+use crate::bp32;
 use crate::flat::Container;
 use crate::{Error, INF, INVALID, check_first_out};
 use alloc::borrow::Cow;
@@ -165,8 +184,21 @@ pub const DEFAULTS_MAGIC: &[u8; 8] = b"OSMRDFLT";
 pub const CELL_MAGIC: &[u8; 8] = b"OSMRCELL";
 /// Geometry magic.
 pub const GEOM_MAGIC: &[u8; 8] = b"OSMRGEOM";
-/// Format version of the five.
+/// Format version of the cells, skeletons and defaults (their layout is
+/// that of format 5).
 pub const VERSION: u32 = 5;
+/// Format version of the manifest (format 6).
+pub const MANIFEST_VERSION: u32 = 6;
+/// Format version of the geometry chunks (format 6: BP32 shapes on the 0.1
+/// grid, edges in Hilbert order).
+pub const GEOM_VERSION: u32 = 6;
+/// The manifest's revision within its version ([`SIZE_MANIFEST_REVISION`]).
+pub const MANIFEST_REVISION: u32 = 1;
+/// The grid of the geometry chunks' coordinates, in thousandths of a frame
+/// unit (0.1).
+pub const QUANTUM_MM: u32 = 100;
+/// Length of a geometry chunk's `head`.
+pub const GEOM_HEAD: usize = 8;
 
 /// `sizes[SIZE_EDGES]`: edges of the whole pack.
 pub const SIZE_EDGES: usize = 0;
@@ -188,6 +220,13 @@ pub const SIZE_CELLS: usize = 7;
 pub const SIZE_GEOMS: usize = 8;
 /// Chunks.
 pub const SIZE_CHUNKS: usize = 9;
+/// The version of the geometry chunks ([`GEOM_VERSION`]); a reader refuses
+/// a manifest naming another (a later format) before fetching any chunk.
+pub const SIZE_GEOM_VERSION: usize = 10;
+/// The version of the cell, skeleton and defaults chunks ([`VERSION`]).
+pub const SIZE_PART_VERSION: usize = 11;
+/// The manifest's revision ([`MANIFEST_REVISION`]).
+pub const SIZE_MANIFEST_REVISION: usize = 12;
 /// Length of `sizes`.
 pub const SIZES: usize = 16;
 
@@ -318,13 +357,21 @@ fn profile_names<'a>(c: &Container<'a>) -> Result<Vec<&'a str>, Error> {
 impl<'a> Manifest<'a> {
     /// Reads and checks a manifest.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
-        let c = Container::parse(bytes, MANIFEST_MAGIC, VERSION)?;
+        let c = Container::parse(bytes, MANIFEST_MAGIC, MANIFEST_VERSION)?;
         let frame = c.f64s("frame", None)?;
         if frame.len() < 7 {
             return Err(Error::BadSection("frame"));
         }
         let profiles = profile_names(&c)?;
         let sizes = c.u32s("sizes", Some(SIZES))?;
+        if sizes[SIZE_GEOM_VERSION] != GEOM_VERSION
+            || sizes[SIZE_PART_VERSION] != VERSION
+            || sizes[SIZE_MANIFEST_REVISION] != MANIFEST_REVISION
+        {
+            return Err(Error::Invalid(
+                "the manifest names chunk versions this reader does not know (a later format)",
+            ));
+        }
         let metrics = profiles.len() + 1;
         let (ng, m, nq, nc) = (
             sizes[SIZE_GROUPS] as usize,
@@ -705,61 +752,131 @@ impl<'a> Edges<'a> {
     }
 }
 
-/// A geometry chunk.
+/// A geometry chunk (format 6): the edges' lengths, ids and shape offsets
+/// and the first point of each edge decoded at load (21 bytes per edge);
+/// the other points stay BP32 deltas, decoded per edge
+/// ([`Geom::edges_xy`]) from the offset of their block (4 bytes per 32
+/// values).
 #[derive(Debug)]
 pub struct Geom<'a> {
     /// Geometry id.
     pub id: u32,
+    /// Extent of its points on the grid (min x, min y, max x, max y, units
+    /// of 0.1): the origin of `anchor`.
+    pub grid_box: [i32; 4],
     /// Length, dm.
-    pub len: Cow<'a, [u32]>,
-    /// Snapping masks.
-    pub mask: Cow<'a, [u32]>,
+    pub len: Vec<u32>,
+    /// Snapping masks, `mask_bytes` bytes per edge (little-endian;
+    /// [`mask_bytes`]).
+    mask: &'a [u8],
+    mask_bytes: usize,
     /// Monolithic edge ids.
-    pub edge_id: Cow<'a, [u32]>,
-    /// Monolithic first point of each edge.
-    pub point: Cow<'a, [u32]>,
+    pub edge_id: Vec<u32>,
     /// Shape offsets.
-    pub shape_first: Cow<'a, [u32]>,
-    /// Shapes.
-    pub shape_xy: Cow<'a, [f32]>,
-    /// Snappable segments.
-    pub snap_seg: Cow<'a, [u32]>,
+    pub shape_first: Vec<u32>,
+    /// First point of each edge, grid units from the origin.
+    anchor: Vec<[u32; 2]>,
+    /// The other points: per edge, the zigzag deltas `dx, dy` of each point
+    /// from the previous one (BP32), and the byte offset of each block.
+    deltas: &'a [u8],
+    blocks: Vec<u32>,
+}
+
+/// A frame coordinate of the grid: `n` tenths.
+#[inline]
+pub fn grid_f32(n: i64) -> f32 {
+    (n as f64 / 10.0) as f32
+}
+
+/// The grid value of a frame coordinate on the grid ([`grid_f32`] gives it
+/// back bit for bit); `None` for a value off the grid, and for -0 (it
+/// would come back as 0).
+pub fn grid_of(v: f32) -> Option<i32> {
+    if !v.is_finite() || v.abs() > 1.0e8 {
+        return None;
+    }
+    let n = (v as f64 * 10.0).round() as i64;
+    // f32 rounding moves a value by up to half an ulp: the nearest tenth is
+    // one of a few.
+    (n - 3..=n + 3)
+        .find(|&m| grid_f32(m).to_bits() == v.to_bits())
+        .map(|m| m as i32)
 }
 
 impl<'a> Geom<'a> {
-    /// Reads and checks geometry chunk `id`.
+    /// Reads and checks geometry chunk `id`: the sections' sizes and
+    /// structure, the edge ids, the shape offsets and the first points (in
+    /// the chunk's box); the other points are checked when decoded.
     pub fn from_bytes(bytes: &'a [u8], id: usize, mf: &Manifest) -> Result<Self, Error> {
-        let c = Container::parse(bytes, GEOM_MAGIC, VERSION)?;
-        let head = c.u32s("head", Some(2))?;
+        let c = Container::parse(bytes, GEOM_MAGIC, GEOM_VERSION)?;
+        let head = c.u32s("head", Some(GEOM_HEAD))?;
         let ne = mf.geom_edges[id] as usize;
-        if head[0] as usize != id || head[1] as usize != ne {
+        let np = head[2] as usize;
+        let grid_box = [
+            head[4] as i32,
+            head[5] as i32,
+            head[6] as i32,
+            head[7] as i32,
+        ];
+        if head[0] as usize != id
+            || head[1] as usize != ne
+            || head[3] != QUANTUM_MM
+            || np < 2 * ne
+            || np >= (INVALID / 2) as usize
+            || (ne > 0 && (grid_box[0] > grid_box[2] || grid_box[1] > grid_box[3]))
+        {
             return Err(Error::Invalid("geometry header"));
         }
-        let g = Geom {
+        let bp = |name: &'static str| move |_| Error::BadSection(name);
+        let mask_bytes = mask_bytes(mf.sizes[SIZE_METRICS] as usize);
+        let mask = c.u8s("e_mask", Some(ne * mask_bytes))?;
+        let len = bp32::decode(c.u8s("e_len", None)?, ne).map_err(bp("e_len"))?;
+        let edge_id = bp32::decode_deltas(c.u8s("e_id", None)?, ne, mf.sizes[SIZE_EDGES])
+            .map_err(bp("e_id"))?;
+        let counts = bp32::decode(c.u8s("shape_counts", None)?, ne).map_err(bp("shape_counts"))?;
+        let mut shape_first = Vec::with_capacity(ne + 1);
+        let mut at = 0u64;
+        shape_first.push(0);
+        for &n in &counts {
+            at += n as u64 + 2;
+            if at > np as u64 {
+                return Err(Error::BadSection("shape_counts"));
+            }
+            shape_first.push(at as u32);
+        }
+        drop(counts);
+        if at != np as u64 {
+            return Err(Error::BadSection("shape_counts"));
+        }
+        let raw = bp32::decode(c.u8s("pt_anchors", None)?, 2 * ne).map_err(bp("pt_anchors"))?;
+        let (w, h) = (
+            grid_box[2] as i64 - grid_box[0] as i64,
+            grid_box[3] as i64 - grid_box[1] as i64,
+        );
+        let (mut x, mut y) = (0i64, 0i64);
+        let mut anchor = Vec::with_capacity(ne);
+        for d in raw.as_chunks::<2>().0 {
+            x += bp32::unzigzag32(d[0]) as i64;
+            y += bp32::unzigzag32(d[1]) as i64;
+            if !(0..=w).contains(&x) || !(0..=h).contains(&y) {
+                return Err(Error::Invalid("geometry point outside its chunk's box"));
+            }
+            anchor.push([x as u32, y as u32]);
+        }
+        let deltas = c.u8s("pt_deltas", None)?;
+        let blocks = bp32::blocks(deltas, 2 * (np - ne)).map_err(bp("pt_deltas"))?;
+        Ok(Geom {
             id: id as u32,
-            len: c.u32s("e_len", Some(ne))?,
-            mask: c.u32s("e_mask", Some(ne))?,
-            edge_id: c.u32s("e_id", Some(ne))?,
-            point: c.u32s("e_point", Some(ne))?,
-            shape_first: c.u32s("shape_first", Some(ne + 1))?,
-            shape_xy: c.f32s("shape_xy", None)?,
-            snap_seg: c.u32s("snap_seg", None)?,
-        };
-        if !g.shape_xy.len().is_multiple_of(2) {
-            return Err(Error::BadSection("shape_xy"));
-        }
-        let np = g.shape_xy.len() / 2;
-        check_first_out(&g.shape_first, ne, np, "shape_first")?;
-        if g.shape_first.windows(2).any(|w| w[1] - w[0] < 2) {
-            return Err(Error::Invalid("edge with fewer than 2 points"));
-        }
-        if g.shape_xy.iter().any(|v| !v.is_finite()) {
-            return Err(Error::Invalid("shape coordinate not finite"));
-        }
-        if g.point.iter().any(|&p| p >= INVALID / 2) || np >= (INVALID / 2) as usize {
-            return Err(Error::Invalid("points"));
-        }
-        Ok(g)
+            grid_box,
+            len,
+            mask,
+            mask_bytes,
+            edge_id,
+            shape_first,
+            anchor,
+            deltas,
+            blocks,
+        })
     }
 
     /// Number of edges.
@@ -767,34 +884,72 @@ impl<'a> Geom<'a> {
         self.len.len()
     }
 
-    /// Point range of edge `e`.
-    #[inline]
-    pub fn points(&self, e: u32) -> core::ops::Range<u32> {
-        self.shape_first[e as usize]..self.shape_first[e as usize + 1]
+    /// Bytes held besides the chunk's.
+    pub fn heap_bytes(&self) -> usize {
+        4 * (self.len.capacity()
+            + self.edge_id.capacity()
+            + self.shape_first.capacity()
+            + 2 * self.anchor.capacity()
+            + self.blocks.capacity())
     }
 
-    /// Point `i`.
+    /// Number of points of edge `e`.
     #[inline]
-    pub fn point_xy(&self, i: u32) -> (f64, f64) {
-        (
-            self.shape_xy[2 * i as usize] as f64,
-            self.shape_xy[2 * i as usize + 1] as f64,
-        )
+    pub fn point_count(&self, e: u32) -> u32 {
+        self.shape_first[e as usize + 1] - self.shape_first[e as usize]
     }
 
-    /// Edge of each snappable segment (checks them).
-    pub fn segment_edges(&self) -> Result<Vec<u32>, Error> {
-        let ne = self.count();
-        let mut out = Vec::with_capacity(self.snap_seg.len());
-        for &s in self.snap_seg.iter() {
-            let e = self.shape_first.partition_point(|&f| f <= s);
-            if e == 0 || e > ne || s + 1 >= self.shape_first[e] {
-                return Err(Error::Invalid("snap_seg: not a segment of an edge"));
-            }
-            out.push((e - 1) as u32);
+    /// The metrics that may snap to edge `e`.
+    #[inline]
+    pub fn edge_mask(&self, e: u32) -> u32 {
+        let b = &self.mask[e as usize * self.mask_bytes..][..self.mask_bytes];
+        b.iter().rev().fold(0, |m, &x| m << 8 | x as u32)
+    }
+
+    /// The extent of the points, frame coordinates (each point's
+    /// coordinates are within it).
+    pub fn bbox(&self) -> [f32; 4] {
+        if self.count() == 0 {
+            return crate::snap::EMPTY;
         }
-        Ok(out)
+        self.grid_box.map(|v| grid_f32(v as i64))
     }
+
+    /// Appends the points of edges `e0..e1` (in order, each edge's in
+    /// order, frame coordinates) to `out`. Fails on a corrupt stream or a
+    /// point outside the chunk's box.
+    pub fn edges_xy(&self, e0: u32, e1: u32, out: &mut Vec<[f32; 2]>) -> Result<(), Error> {
+        if e0 >= e1 {
+            return Ok(());
+        }
+        let bad = |_| Error::BadSection("pt_deltas");
+        let ne = self.count();
+        let total = 2 * (*self.shape_first.last().unwrap_or(&0) as usize - ne);
+        let first = 2 * (self.shape_first[e0 as usize] as usize - e0 as usize);
+        let mut cur = bp32::Cursor::at(self.deltas, &self.blocks, total, first).map_err(bad)?;
+        let [ox, oy] = [self.grid_box[0] as i64, self.grid_box[1] as i64];
+        let (w, h) = (self.grid_box[2] as i64 - ox, self.grid_box[3] as i64 - oy);
+        out.reserve((self.shape_first[e1 as usize] - self.shape_first[e0 as usize]) as usize);
+        for e in e0..e1 {
+            let [ax, ay] = self.anchor[e as usize];
+            let (mut x, mut y) = (ax as i64, ay as i64);
+            out.push([grid_f32(ox + x), grid_f32(oy + y)]);
+            for _ in 1..self.point_count(e) {
+                x += bp32::unzigzag32(cur.next_value().map_err(bad)?) as i64;
+                y += bp32::unzigzag32(cur.next_value().map_err(bad)?) as i64;
+                if !(0..=w).contains(&x) || !(0..=h).contains(&y) {
+                    return Err(Error::Invalid("geometry point outside its chunk's box"));
+                }
+                out.push([grid_f32(ox + x), grid_f32(oy + y)]);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Bytes of an edge's snapping mask for `metrics` metrics (1 up to 8).
+pub fn mask_bytes(metrics: usize) -> usize {
+    metrics.div_ceil(8).max(1)
 }
 
 /// Checks an upward CSR over `nodes` vertices whose heads are handles below

@@ -263,7 +263,7 @@ fn cut_options(o: &[(String, String)]) -> cch_build::cells::CutOptions {
     }
 }
 
-/// Cuts a routing pack into cells (format 4): writes OUT.rcells (manifest)
+/// Cuts a routing pack into cells (format 6): writes OUT.rcells (manifest)
 /// and OUT.rchunks; see [`cut_options`].
 fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
     let bytes = map(pack_path);
@@ -850,19 +850,31 @@ fn cmd_bench_cells(prefix: &str, o: &[(String, String)]) {
             }
             best = best.min(t.elapsed());
         }
+        // The same snaps alone (the snapping trees are built by now).
+        let mut best_snaps = Duration::MAX;
+        for _ in 0..runs {
+            let t = Instant::now();
+            for i in 0..queries {
+                let (a, b) = (pts[2 * i], pts[2 * i + 1]);
+                let _ = r.snap(0, k, a.0, a.1, f64::INFINITY);
+                let _ = r.snap(1, k, b.0, b.1, f64::INFINITY);
+            }
+            best_snaps = best_snaps.min(t.elapsed());
+        }
         let big_arcs = r
             .manifest()
             .part_cell(big)
             .map_or(0, |c| r.manifest().cell_stats[4 * c + 2]);
         println!(
-            "metric {:<9} customise: first {} (allocates), all cells + T {}, largest cell ({} arcs) + T {}, T only {} (T in full); snap+snap+route {:.1} µs ({found} routes of {queries})",
+            "metric {:<9} customise: first {} (allocates), all cells + T {}, largest cell ({} arcs) + T {}, T only {} (T in full); snap+snap+route {:.1} µs ({found} routes of {queries}), of which snap+snap {:.1} µs",
             names[k],
             ms(first),
             ms(min(&mut full)),
             big_arcs,
             ms(min(&mut one)),
             ms(min(&mut tonly)),
-            best.as_secs_f64() * 1e6 / queries as f64
+            best.as_secs_f64() * 1e6 / queries as f64,
+            best_snaps.as_secs_f64() * 1e6 / queries as f64
         );
     }
     println!(
@@ -1685,6 +1697,7 @@ fn cmd_bench_pack(pack_path: &str, o: &[(String, String)]) {
 /// One line `R ...` per case gives the route (cost, length, points, arcs)
 /// to compare with `cch route`.
 fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
+    use cch_build::cch::cellrt::SnapResult;
     use cch_build::fetchsim::{Cause, Sim, project};
     let manifest = read(&format!("{prefix}.rcells"));
     let chunks = map(&format!("{prefix}.rchunks"));
@@ -1802,6 +1815,46 @@ fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
                     println!("R {name} {what}: cost {c} length_dm {l} points {p} arcs {n}")
                 }
                 _ => println!("R {name} {what}: no route"),
+            }
+            // With what the route needed loaded: the snaps again after
+            // dropping the snapping trees (they build the trees they reach),
+            // then warm (best of 5), and the route with and without its
+            // unpacking (polyline included).
+            if path.is_some() {
+                let built = s.r.trees_built;
+                let with_trees = s.r.bytes();
+                s.r.drop_snap_trees();
+                let t = Instant::now();
+                let found = |r: Result<_, _>| assert_eq!(r, Ok(SnapResult::Found));
+                found(s.r.snap(0, k, a.0, a.1, f64::INFINITY));
+                found(s.r.snap(1, k, b.0, b.1, f64::INFINITY));
+                let cold = t.elapsed();
+                let rebuilt = s.r.trees_built - built;
+                let best = |f: &mut dyn FnMut()| {
+                    (0..5)
+                        .map(|_| {
+                            let t = Instant::now();
+                            f();
+                            t.elapsed()
+                        })
+                        .min()
+                        .unwrap()
+                };
+                let snaps = best(&mut || {
+                    found(s.r.snap(0, k, a.0, a.1, f64::INFINITY));
+                    found(s.r.snap(1, k, b.0, b.1, f64::INFINITY));
+                });
+                let route = best(&mut || assert!(s.r.route(k, true).is_ok()));
+                let cost_only = best(&mut || assert!(s.r.route(k, false).is_ok()));
+                let us = |d: Duration| d.as_secs_f64() * 1e6;
+                println!(
+                    "T {name} {what}: {built} snapping trees built ({:.1} MB of runtime with them); first snaps {:.0} µs ({rebuilt} trees built); warm snap+snap {:.0} µs; route {:.0} µs, of which unpacking {:.0} µs",
+                    with_trees as f64 / 1e6,
+                    us(cold),
+                    us(snaps),
+                    us(route),
+                    us(route.saturating_sub(cost_only))
+                );
             }
         }
     }

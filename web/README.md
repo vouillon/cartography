@@ -1793,8 +1793,8 @@ with the extension `.routing`, when it exists; `routing=0` gives the plain viewe
 `wasm=` (default `data/routing.wasm`), `profile=car|bicycle|foot`,
 `route=lon,lat;lon,lat` (sets both points at load).
 
-**Cell packs** (`routing=data/NAME.rcells`; M8, format 5 since M10; `cch cells
-PACK.routing NAME`, documented in `routing-rs/cch/src/cells.rs` and
+**Cell packs** (`routing=data/NAME.rcells`; M8, format 6 since December 15; `cch
+cells PACK.routing NAME`, documented in `routing-rs/cch/src/cells.rs` and
 `osm/render/format/route_pack.mli`). The topology of each profile group is cut into
 cells, with the skeleton T above them. The page fetches by range what a route needs:
 
@@ -1807,9 +1807,20 @@ cells, with the skeleton T above them. The page fetches by range what a route ne
 
 A geometry chunk shared by two groups is stored once, next to the first part that needs
 it. A later group reads it from there, but gets its own copy of the chunks of its T (so
-that T stays one range) and of chunks under 16 kB. France at 1 MB cells: `.rchunks`
-3.52 GB, `.rcells` 3.17 MB. A short car route fetches about 20 MB, Lille–Marseille
-63 MB (`bench/m10-france.md`, "Country-scale web loading").
+that T stays one range) and of chunks under 16 kB. France at 1 MB cells (format 5):
+`.rchunks` 3.52 GB, `.rcells` 3.17 MB. A short car route fetches about 20 MB,
+Lille–Marseille 63 MB (`bench/m10-france.md`, "Country-scale web loading").
+
+Format 6 (`bench/m10-france.md`, "Routing format 6, phase 1") stores a geometry chunk's
+shapes as BP32 deltas on a 0.1 grid (the map chunks' codec, `tricodec-rs/src/bp32.rs`,
+compiled into the routing module), its edges in Hilbert order, and no segment index:
+the runtime builds a chunk's snapping tree (a leaf per 16 edges) when a snap first
+reaches it, never for the chunks loaded only to unpack a route, and decodes an edge's
+points when a snap or a polyline needs them. The monolithic pack's coordinates are on the
+same grid (`osmq routing-pack` rounds them), so the cell pack gives back its float32
+values bit for bit and its routes equal `cch route`'s. A format 5 cell pack is refused
+(rebuild it with `cch cells`, from a monolithic pack written by `osmq routing-pack`
+since).
 
 Controls: a click sets the origin, the next the destination, later ones move the
 destination; drag a marker to move it, the route follows at every pointer move; the
@@ -1824,7 +1835,8 @@ The routing pack (`osm/render/format/route_pack.mli`, one file): the routing gra
 topology (`OSMCCH`) per profile group (`osmq routing-pack --groups`, default
 `car;bicycle,foot,length`: the car network alone, the bicycle and foot networks
 together with the length metric) as nested files, the arc -> edge map, the edge shapes in the map's
-frame (`float32`, as `line_xy`), and the snappable segments in Hilbert order. The runtime
+frame (`float32`, as `line_xy`, rounded to 0.1), and the snappable segments in Hilbert
+order. The runtime
 (`routing-rs/cch/src/ffi.rs`, which documents the export table and the memory protocol)
 loads it in place, builds a packed R-tree over the segments (fanout 16, a profile mask per
 node), customises on demand, snaps to the nearest segment of a road open to the profile
@@ -1833,13 +1845,18 @@ points have a route), and routes between mid-edge positions: up to four CCH quer
 (two exits of the origin's edge, two entries of the destination's) plus the direct route
 along a shared edge, then unpacks the best one and writes the polyline.
 
-Memory: only `rt_alloc` and `rt_open` allocate in the Rust module, so only they can grow
-its memory (which detaches typed-array views); everything later calls need (metrics,
-query and unpacking stacks, snapping stack, path and polyline buffers) is allocated by
-`rt_open`, sized from the pack. `routing.ml` makes its views (the result record as a
+Memory: only `rt_alloc` and `rt_open` allocate in the Rust module for a monolithic pack,
+so only they can grow its memory (which detaches typed-array views); everything later
+calls need (metrics, query and unpacking stacks, snapping stack, path and polyline
+buffers) is allocated by `rt_open`, sized from the pack. On a cell pack (ABI 3) loads and
+customisations allocate, a snap allocates the snapping tree of a geometry chunk it
+reaches first, and a route grows its unpacking buffers and the polyline arena when it
+needs more (doubling, from 16,384 points): the arena then moves, and its capacity in the
+result record changes. `routing.ml` makes its views (the result record as a
 `Float64Array`, the polyline as a `Float32Array`, both wrapped as Bigarrays) right after
 `rt_open`, and after each call compares `memory.buffer` with the views' buffer (rebuilding
-them if it changed: `routeState().viewsMade` stays 1). The route overlay is uploaded
+them if it changed, or on a cell pack if the polyline arena's capacity changed:
+`routeState().viewsMade` stays 1 on a monolithic pack). The route overlay is uploaded
 to its texture straight from the view of the wasm memory.
 
 Main thread: routing runs synchronously in the event handlers. Measured in headless
@@ -2022,7 +2039,7 @@ profiles (which now hold the store and the service worker's cache) go to
 `/tmp` (`web/test/cdp.mjs`); `offline.sh` keeps its own under its `WORK`.
 
 The data of `offline.sh` (not in `web/data`; the page refuses map manifests older than
-version 5 and cell packs older than format 5, and the test then fails at its first page
+version 5 and cell packs older than format 6, and the test then fails at its first page
 with the page's message):
 - `OFFLINE_DATA/maps/{luxembourg,idf/paris}` (`osmq render-chunks DB --out DIR --name
   NAME`, or links to the same maps in `web/data`; a map of format 4 is converted by `osmq
@@ -2031,7 +2048,8 @@ with the page's message):
   each manifest cut into pages of 16 chunks (`osmq map-index --page-chunks 16`) so that
   the store's handling of pages is exercised, and `cch cells monaco.routing OUT
   --max-bytes 65536 --cells 0` and `32768`;
-- `PACKS/NAME.{rcells,rchunks,routing}` (cell packs of format 5: `cch cells`).
+- `PACKS/NAME.{rcells,rchunks,routing}` (cell packs of format 6: `cch cells`, from a
+  monolithic pack written by `osmq routing-pack` since format 6).
 
 `route.sh` and `offline.sh` compare the browser's routes with `cch route` through
 `web/test/native_relay.sh`, a small shell loop that the script starts next to the

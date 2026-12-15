@@ -8848,3 +8848,323 @@ and frame.
 
 **Not measured.** The phone; France. The load on the machine was not controlled
 (other agents shared it).
+
+## Routing format 6, phase 1
+
+December 15, 2026. Base 364854b; branch `worktree-agent-a9187225095cfc93d`. This is phase
+1 of the user's document "Routing Cell Pack Format v6" (§9): the runtime's buffers, lazy
+snapping trees over edges, and compact geometry chunks. Phases 2 to 4 (pruning and
+`u16` weights, separator pieces and the paged manifest, the country layout) are not
+started. France was not built: its
+figures below are extrapolations from Île-de-France.
+
+### What changed
+
+- **Buffers.** In the cell runtime, the path, the search stacks and the polyline arena
+  grow with the routes, doubling from 16,384 points. Before, `resize_buffers` sized them
+  at every load from what was loaded:
+  - the polyline: 8 bytes per shape point of every loaded geometry chunk;
+  - the path: 12 bytes per loaded edge;
+  - the stacks: 20 bytes per loaded vertex, twice.
+
+  Only `rt_route` can now move the polyline arena (`OUT_POLY_CAPACITY` changes). This is
+  ABI 3: `web/routing.ml` makes its views again when the capacity changes.
+- **Snapping trees.** A geometry chunk's tree is built by the first snap that reaches
+  it. A snap visits the loaded chunks of the metric's group nearest first, by the extent
+  of their points, and stops at the first chunk that cannot hold a nearer road. A chunk
+  loaded only to unpack a route never gets a tree. The leaves hold 16 edges each, not
+  segments, and a leaf's box is the union of its edges' points. Ties are broken by
+  (edge id, segment in the edge). This is the order the monolithic pack's key (the
+  index of the segment's first point) already gave, so the monolithic pack keeps its
+  segment tree and its results.
+- **Geometry chunks (`OSMRGEOM` 6).** The edges of a chunk are sorted by the Hilbert key
+  of the centre of their extent (order 16, over the chunk's extent; ties by id). Every
+  coordinate is an integer number of decimetres from the chunk's box:
+
+  | section | content |
+  | :-- | :-- |
+  | `head` | id, edges E, points P, quantum (100 mm), the box (min x, min y, max x, max y) |
+  | `e_mask` | the metrics that may snap, ⌈metrics / 8⌉ bytes per edge (1 here) |
+  | `e_len` | BP32 lengths (dm) |
+  | `e_id` | zigzag LEB128 deltas of the monolithic edge ids |
+  | `shape_counts` | BP32 points per edge, minus 2 |
+  | `pt_anchors` | BP32 zigzag (Δx, Δy) of each edge's first point from the previous edge's first point |
+  | `pt_deltas` | BP32 zigzag (Δx, Δy) of the other points, from the point before |
+
+  `snap_seg`, `e_point` and `shape_first` are gone. BP32 is the map chunks' codec: the
+  routing crate compiles `tricodec-rs/src/bp32.rs` by path, without a dependency on
+  tricodec.
+- **Load.** A loaded chunk decodes the ids, lengths, point offsets and the absolute first
+  point of every edge (21 bytes per edge), plus 4 bytes per 32 values of `pt_deltas`,
+  where a decoder can start. This walk also checks the whole stream. A snap or a
+  polyline decodes an edge's points when it needs them. A point outside the chunk's box
+  is an error (`Inconsistent` in the runtime), never a panic.
+- **The grid.** `osmq routing-pack` rounds the shape coordinates to the nearest
+  multiple of 0.1 frame metres before storing them as float32 (`Routing_pack.quantise`;
+  0, not −0). The cell pack stores the integer and gives back the float32 bit for bit,
+  also past 2^20 m, where a float32 step exceeds 0.1. So the monolithic pack stays the
+  reference, and cell routes equal `cch route` field for field. Its format number is
+  unchanged. `cch cells` refuses a pack whose coordinates are off the grid: it must be
+  rebuilt with `osmq routing-pack`, not only cut again. The graph, the CCHs and the
+  lengths are unchanged. `snap_seg` changes, as its Hilbert order is of the rounded
+  midpoints. The largest coordinate change is 0.0547 frame units (Île-de-France). Routes
+  differ from format 5 by at most 1 in cost or length on the routes below (Luxembourg
+  bicycle long 187,202 → 187,201, Île-de-France foot short 12,279 → 12,278), through
+  the snapped fractions.
+- **Versions.**
+  - The manifest is version 6. Its `sizes` 10 to 12 give the geometry chunks' version
+    (6), the other chunks' version (5) and the manifest's revision (1).
+  - Rust and OCaml readers refuse other values. A format 5 pack is refused with a
+    message saying to rebuild it.
+  - The cut is unchanged: its byte estimate still counts geometry at format 5 sizes, so
+    the cells are those of format 5.
+
+### Sizes
+
+Geometry stored once (each chunk counted once; `.rchunks` holds copies besides), MB =
+10^6 bytes:
+
+| section | Luxembourg f5 | Luxembourg f6 | Île-de-France f5 | Île-de-France f6 |
+| :-- | --: | --: | --: | --: |
+| `e_id` | 0.910 | 0.263 | 7.278 | 2.104 |
+| `e_len` | 0.910 | 0.355 | 7.278 | 2.641 |
+| `e_mask` | 0.910 | 0.228 | 7.278 | 1.819 |
+| `e_point` | 0.910 | – | 7.278 | – |
+| `shape_first` / `shape_counts` | 0.912 | 0.129 | 7.283 | 0.837 |
+| `shape_xy` / `pt_anchors` + `pt_deltas` | 9.266 | 0.793 + 2.672 | 50.489 | 5.912 + 12.816 |
+| `snap_seg` | 3.723 | – | 17.967 | – |
+| heads and container | 0.289 | 0.262 | 0.909 | 0.827 |
+| **geometry** | **17.832** | **4.702 (26.4%)** | **105.760** | **26.956 (25.5%)** |
+| bytes per edge | 78.4 | 20.7 | 58.1 | 14.8 |
+| bytes per point | 15.4 | 4.06 | 16.8 | 4.27 |
+
+Luxembourg: 227,562 edges, 1,158,296 points. Île-de-France: 1,819,492 edges, 6,311,130
+points.
+
+Per unit, format 6, Île-de-France (Luxembourg): `e_id` 1.16 (1.16) bytes per edge,
+`e_len` 1.45 (1.56), `e_mask` 1.00, `shape_counts` 0.46 (0.57), `pt_anchors` 3.25
+(3.48). `pt_deltas` costs 2.85 (2.87) bytes per point after an edge's first, 11.4 bits
+per coordinate.
+
+Whole files:
+
+| | Luxembourg f5 | Luxembourg f6 | Île-de-France f5 | Île-de-France f6 |
+| :-- | --: | --: | --: | --: |
+| `.rchunks` | 32.68 MB | 20.04 MB (−38.7%) | 235.69 MB | 156.73 MB (−33.5%) |
+| of which `OSMRGEOM`, copies included | 18.38 MB, 604 chunks | 5.74 MB, 679 chunks | 107.53 MB, 1,944 chunks | 28.58 MB, 2,031 chunks |
+| `.rcells` | 56,408 B | 57,584 B | 156,248 B | 157,648 B |
+
+The cells, skeletons and defaults are byte for byte the same sizes.
+
+### Build
+
+The same databases, base and branch back to back (the routing tables already in each
+database; Île-de-France with `--reuse`), wall time and peak RSS:
+
+| | Luxembourg f5 | Luxembourg f6 | Île-de-France f5 | Île-de-France f6 |
+| :-- | --: | --: | --: | --: |
+| `osmq routing-pack` | 3.07 s, 205 MB | 3.20 s, 206 MB | 35.7 s, 403 MB | 36.3 s, 403 MB |
+| `cch cells` | 0.61 s, 92 MB | 0.72 s, 90 MB | 5.25 s, 698 MB | 5.68 s, 684 MB |
+
+Both builds give the same bytes when run again.
+
+### Native runtime: bytes fetched and memory per route
+
+`cch cell-fetch` (the simulation of the browser's fetches, chunks merged when at most 16
+kB apart) on the same routes. Bytes are beyond the start (manifest and the group's T);
+*peak* is the runtime's peak. Île-de-France short: 2.3364,48.8606 → 2.3499,48.8530;
+long: 1.7090,48.5310 → 2.8870,49.0420. Luxembourg: the tool's default routes.
+
+| route | Luxembourg f5 | Luxembourg f6 | Île-de-France f5 | Île-de-France f6 |
+| :-- | --: | --: | --: | --: |
+| start, car / bicycle | 86 / 260 kB | 86 / 256 kB | 677 / 2,369 kB | 663 / 2,352 kB |
+| car short, strict | +1,280 kB, 4.8 MB | +714 kB, 2.5 MB | +4,000 kB, 21.3 MB | +2,304 kB, 15.1 MB |
+| car short, hybrid | +624 kB, 2.3 MB | +358 kB, 1.5 MB | +2,328 kB, 15.8 MB | +1,577 kB, 13.1 MB |
+| car long, strict | +9,596 kB, 32.9 MB | +4,913 kB, 15.3 MB | +81,826 kB, 283.4 MB | +43,344 kB, 152.0 MB |
+| car long, hybrid | +3,659 kB, 11.8 MB | +1,890 kB, 6.2 MB | +8,914 kB, 37.6 MB | +4,957 kB, 23.9 MB |
+| bicycle short, strict | +1,980 kB, 9.8 MB | +1,167 kB, 7.0 MB | +9,959 kB, 72.5 MB | +6,226 kB, 59.8 MB |
+| bicycle short, hybrid | +1,140 kB, 6.5 MB | +814 kB, 5.4 MB | +7,999 kB, 62.4 MB | +6,416 kB, 56.9 MB |
+| bicycle long, strict | +27,320 kB, 88.3 MB | +14,365 kB, 46.3 MB | +189,022 kB, 661.5 MB | +110,790 kB, 419.7 MB |
+| bicycle long, hybrid | +6,805 kB, 24.0 MB | +3,712 kB, 13.7 MB | +35,864 kB, 154.7 MB | +22,976 kB, 115.3 MB |
+
+Every route equals `cch route` on its own monolithic pack (cost, length, points, arcs).
+
+Snapping trees, branch only (`cell-fetch` now prints them): a route builds the trees of
+the chunks its snaps reach, 4 to 14 here. Île-de-France car long strict loads 149 of 150
+cells and builds 5 trees. On a fresh router with the route's chunks loaded, the first
+two snaps take 160 µs (car short, 8 trees) to 1.0 ms (bicycle long strict, 10 trees) in
+Île-de-France, and 70 to 660 µs in Luxembourg. Warm, two snaps take 7 to 67 µs.
+
+### Native timings
+
+`cch bench-cells` (every cell loaded; 2,000 pairs of random points in the cells' extent,
+snapped without a radius, then routed with the polyline; best of 3), base and branch
+interleaved, two rounds, load average 2.5 to 3.4. µs per query, the two rounds:
+
+| metric | Luxembourg f5 | Luxembourg f6 | Île-de-France f5 | Île-de-France f6 |
+| :-- | --: | --: | --: | --: |
+| car: snap+snap+route | 90.0, 90.9 | 131.7, 133.9 | 320.3, 314.5 | 400.3, 396.1 |
+| car: of which snap+snap | 19.8, 22.8 | 28.5, 28.2 | 46.1, 45.1 | 82.1, 86.2 |
+| bicycle: snap+snap+route | 214.6, 214.8 | 278.6, 287.1 | 836.9, 830.4 | 970.0, 963.6 |
+| bicycle: of which snap+snap | 27.3, 26.9 | 47.5, 55.9 | 56.1, 54.3 | 101.5, 99.8 |
+| foot: snap+snap+route | 217.8, 215.0 | 297.0, 285.0 | 829.7, 838.0 | 947.6, 959.1 |
+| length: snap+snap+route | 216.2, 214.4 | 282.2, 280.3 | 838.6, 823.5 | 953.2, 937.9 |
+| runtime, every cell loaded and customised | 134.5 MB | 83.1 MB | 1,109.2 MB | 794.3 MB |
+| peak RSS | 142.7 MB | 104.4 MB | 1,136.8 MB | 916.1 MB |
+| loading every cell, car group | 25.9, 30.6 ms | 14.2, 15.2 ms | 237.7, 238.5 ms | 137.4, 136.8 ms |
+| loading every cell, bicycle group | 61.9, 62.1 ms | 37.7, 38.1 ms | 536.4, 523.1 ms | 431.7, 419.5 ms |
+
+Snapping is 1.3 to 1.9 times slower. These are random points, often far from any road.
+A snap now decodes the points of every edge in the leaves it visits, and an edge's leaf
+box is looser than a segment's. The rest of a query (the CCH search and the unpacking
+with the polyline) is 11% to 51% slower, from decoding each path edge's points. Each
+edge decoded alone starts at its BP32 block, up to 31 values before its own. Loading is faster: no trees, no segment
+index. The customisation times are unchanged (within 10%).
+
+### In the browser
+
+**Wasm.** A page in headless Chrome 158 loads the cell pack's chunks into `routing.wasm`
+as the client does in hybrid mode:
+- the group's T and the metric's defaults;
+- then the cells that the snaps and the unpacking ask for (`NEEDS_CELL`).
+
+It then routes. It runs the same chunks on base and branch (`routing.wasm` 176,105
+bytes, 74,343 gzipped, against 189,751 and 79,632). Then, on fresh instances with the
+same chunks loaded and customised:
+- the first two snaps, which build the trees on the branch (the best of 4 instances);
+- warm snaps (blocks of 200, best of 5);
+- the route, with and without its polyline (blocks of 50, best of 5).
+
+`performance.now` has a 0.1 ms resolution in this page. Bytes are the chunks loaded,
+T included. Load average about 3.
+
+| route | chunks loaded f5 / f6 | wasm memory f5 / f6 | snap+snap f5 / f6 | route f5 / f6 (of which polyline) | first snaps f6 |
+| :-- | --: | --: | --: | --: | --: |
+| Luxembourg car short | 653 / 386 kB | 3.7 / 3.0 MB | 7.0 / 17.5 µs | 26 (14) / 28 (14) µs | 0.4 ms |
+| Luxembourg car long | 3,688 / 1,919 kB | 13.6 / 7.9 MB | 9.0 / 18.5 µs | 82 (46) / 232 (192) µs | 0.4 ms |
+| Île-de-France car short | 2,849 / 2,082 kB | 17.8 / 14.7 MB | 16.0 / 28.5 µs | 116 (42) / 128 (48) µs | 0.4 ms |
+| Île-de-France car long | 9,435 / 5,462 kB | 43.2 / 25.7 MB | 16.5 / 32.0 µs | 270 (78) / 338 (132) µs | 0.4 ms |
+| Île-de-France bicycle short | 10,211 / 8,610 kB | 68.2 / 60.8 MB | 16.5 / 31.5 µs | 1,436 (294) / 1,560 (336) µs | 2.5 ms |
+| Île-de-France bicycle long | 38,075 / 25,136 kB | 157.2 / 112.9 MB | 19.0 / 42.0 µs | 1,058 (354) / 1,350 (522) µs | 1.5 ms |
+
+Luxembourg: 6.1265,49.6095 → 6.1345,49.6130 and 5.98,49.495 → 6.16,50.11, the routes of
+`web/test/route.sh`. On the base, the first snaps cost nothing beyond the warm ones,
+because every tree was built at load. Every route has the same cost, length, points and
+arcs on both formats, except Luxembourg car short: 20,770 → 20,771 dm.
+
+**`web/test/route.sh`** (branch, Monaco, Liechtenstein, Luxembourg, both builds, the
+cell packs cut by the script) passes:
+- every click, drag and profile change equals native;
+- 10,000 random queries per region equal native, on the monolithic and the cell packs;
+- the views on the wasm memory are made once on the monolithic packs.
+
+Liechtenstein's and Luxembourg's monolithic packs were built with `--map`
+on the maps of `web/data`, whose frames differ by a few metres from the databases' own
+(`routing disabled` otherwise). In-page timings, cell packs, every cell loaded:
+
+| region | snap | CCH queries | unpack + polyline |
+| :-- | --: | --: | --: |
+| Monaco, wasm | 16.6 µs | 16.9 µs | 22.4 µs |
+| Liechtenstein, wasm | 17.1 µs | 24.0 µs | 41.9 µs |
+| Luxembourg, wasm | 25.3 µs | 95.5 µs | 90.4 µs |
+
+The base was not run in the browser.
+
+Browser bytes for Luxembourg (`BYTES_ONLY=1`, branch, each phase on a fresh page):
+
+| | start | short (strict) | long (hybrid) |
+| :-- | --: | --: | --: |
+| car | 86 kB, 1 request | 2.08 km: +714 kB, 4 requests | 91.8 km: +1,478 kB, 8 requests |
+| bicycle | 256 kB, 1 request | 1.67 km: +1,112 kB, 4 requests | 90.4 km: +3,471 kB, 15 requests |
+
+The car short route is the one `cch cell-fetch` simulates above. It gives the same
++714 kB in 4 requests, against +1,280 kB on format 5.
+
+### France, extrapolated
+
+France was not built. These figures are extrapolated from the per-unit costs above.
+France has 22.4 M edges and 115.9 M points, so 93.5 M points after each edge's first.
+It has 5.2 points per edge, against 3.5 in Île-de-France.
+
+- **Format 6, stored once.**
+  - Île-de-France's per-edge sections (7.32 bytes) plus its heads and container (0.45
+    bytes per edge), times 22.4 M: 174 MB.
+  - `pt_deltas` at 2.85 bytes per inner point, times 93.5 M: 267 MB.
+  - Total about 441 MB. Luxembourg's figures give 468 MB (more container per edge in
+    its smaller chunks).
+- **Check of the method.** The same per-unit method from Île-de-France's format 5 gives
+  1,760 MB for France: 20.5 bytes per edge, 8 per point, 4 per segment. The measured
+  figure is 1.89 GB stored once (`cch cells`; the 33.8 MB of copies come on top), so
+  the method is 7% low.
+- **Range.** Format 6 geometry, stored once, would then be about 0.44 to 0.50 GB,
+  against 1.89 GB: about −1.4 GB (−73 to −77%). The document projected 0.45 to 0.55 GB
+  and −1.35 GB.
+- **Copies.** They will grow: `SHARE_MIN` is still 16 kB on chunks about 4 times
+  smaller. They add 6% on Île-de-France and 22% on Luxembourg, against 1.7% and 3% in
+  format 5. They are not extrapolated; retuning `SHARE_MIN` and the cut's byte estimate
+  is left to a later phase.
+- **Per section, France.**
+  - `e_mask` about 22 MB (projected 22).
+  - `e_len` about 33 to 35 MB (projected 30).
+  - `e_id` about 26 MB (projected 45).
+  - `shape_counts` about 10 to 13 MB (projected 15).
+  - `pt_anchors` + `pt_deltas` about 340 MB (projected 300). Anchors cost 3.25 to 3.48
+    bytes per edge, more than a point's delta.
+- **Uncertainty.** France's longer rural segments may cost more bits per delta than
+  Île-de-France's.
+
+### Correctness
+
+- **Cell packs on disk against their monolithic packs** (`cell_packs_on_disk_equal_monolithic`,
+  `OSM_NG_CELLS_QUERIES=16000`):
+  - Monaco, Liechtenstein, Luxembourg and Île-de-France, each metric (car, bicycle,
+    foot, length), 16,000 queries per metric, hybrid mode;
+  - half the points within 2 m of a random segment, every other query with a 30 m
+    radius;
+  - every snap field compared (found, edge, segment, t, x, y, distance, fraction), and
+    for routes the cost, length, points, arc count, kind and the polyline, bit for bit;
+  - 100,153 snaps found and 42,131 routes on Île-de-France; about 42,000 routes per
+    region, over 10,000 per metric;
+  - every field equal. The default 10,000 per metric gives 26,000 routes per region,
+    also equal.
+- **Strict mode.** 1,000 routes per region on Monaco, Liechtenstein and Luxembourg
+  (`ffi_routes_equal_monolithic`). On Île-de-France, `idf_cells_route_by_route`: random
+  subsets of cells, hybrid, everything loaded.
+- **The monolithic pack's runtime** on the rounded coordinates (`route.rs`): Monaco,
+  Liechtenstein, Luxembourg, Île-de-France (4,000 queries, no allocation, length error
+  under 0.001).
+- **Codec.**
+  - Round trips and random access from every block.
+  - Truncated or corrupted streams give errors, never panics.
+  - 200 mutations per geometry chunk (truncated, extended, bits flipped), over 1,000
+    cases per seed, over a quarter refused at load or decode; never a panic or an
+    access out of bounds; the intact chunks decode to the monolithic points bit for
+    bit.
+  - A fixture of 57 BP32 and delta-varint cases is written by an independent Python
+    encoder (`test/routing/bp32_fixture.txt`). Rust and OCaml both give its bytes and
+    values.
+- **Polyline growth.** No route here exceeds the arena's first 16,384 points (the
+  longest has 3,920). With `POLY_MIN` set to 64 in a build not committed, the arena
+  grows and moves on most routes. The cell and route tests pass, and so do 3,000
+  queries per metric on disk for Monaco, Liechtenstein and Luxembourg. `route.sh` (2,000
+  random queries per region) passes too. In a Luxembourg page, `viewsMade` reached 360
+  over four routes (141 after the first), with no error.
+- **Coordinates past 2^20 m.** 200,000 grid values up to ±5.4 × 10^7 m come back bit
+  for bit. A synthetic pack 3,000 km wide decodes bit for bit and routes as its
+  monolithic pack.
+- **Suites.**
+  - `cargo test` in `routing-rs`, with the format 6 packs;
+  - `dune test test/routing`;
+  - `web/test/route.sh`;
+  - `cch cell-fetch`, every route equal to `cch route`.
+
+### Not done
+
+- France: not built; its figures are extrapolations.
+- The phone was not connected.
+- The base viewer was not run in the browser: its bytes are `cch cell-fetch`'s, and
+  its wasm timings come from the page above.
+- Not tuned:
+  - the snap and polyline decode costs. Each path edge decodes its whole BP32 block;
+    a block cache or a decode of the needed values only is possible.
+  - `SHARE_MIN` and the cut's byte estimate.

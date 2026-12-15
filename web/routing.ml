@@ -4,7 +4,7 @@ module Route_pack = Map_format.Route_pack
 type exports = Js.Unsafe.any
 
 (* Indices of the result record: mirrors of routing-rs/cch/src/ffi.rs. *)
-let abi_version = 2
+let abi_version = 3
 let out_len = 64
 let out_version = 0
 let out_poly_capacity = 2
@@ -94,8 +94,13 @@ let make_views t =
   t.poly_xy <- Bigarray.array1_of_genarray (Typed_array.to_genarray t.poly);
   t.views <- t.views + 1
 
+(* Also when the polyline arena moved: rt_route grows it on a cell handle (ABI 3), and
+   then its capacity in the record changes. *)
 let check_views t =
-  if not (Js.strict_equals (memory t.exports) t.buffer) then make_views t
+  if
+    (not (Js.strict_equals (memory t.exports) t.buffer))
+    || t.poly##.length <> 2 * int_of_float t.out.{out_poly_capacity}
+  then make_views t
 
 let now () = Js.to_float Performance.performance##now
 
@@ -244,7 +249,8 @@ let cells_exn t =
   | Some c -> c
   | None -> invalid_arg "Routing: not a cell pack"
 
-(* A load moves the polyline arena (and may grow the memory): views again. *)
+(* A load may grow the memory: views again (the polyline arena moves only in rt_route,
+   ABI 3). *)
 let load_chunk t chunk (buf : Typed_array.arrayBuffer Js.t) =
   let c = cells_exn t in
   let ptr, len = copy_in t.exports buf in

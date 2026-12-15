@@ -576,16 +576,44 @@ fn ffi_lazy(
     hybrid: bool,
     seed: u64,
 ) -> (usize, usize) {
+    let pack = Pack::from_bytes(bytes).unwrap();
+    let cp = split(&pack, max, true);
+    ffi_lazy_with(
+        name,
+        bytes,
+        &cp.manifest,
+        &cp.chunks,
+        queries,
+        hybrid,
+        seed,
+        false,
+    )
+}
+
+/// [`ffi_lazy`] on a given cell pack (`manifest`, `chunks`) of the
+/// monolithic pack `bytes`. With `near`, half the query points are near a
+/// road (within 2 frame units of a random segment) and every other query
+/// has a snapping radius of 30 frame units (some find nothing).
+#[allow(clippy::too_many_arguments)]
+fn ffi_lazy_with(
+    name: &str,
+    bytes: &[u8],
+    manifest: &[u8],
+    chunks: &[u8],
+    queries: usize,
+    hybrid: bool,
+    seed: u64,
+    near: bool,
+) -> (usize, usize) {
     use cch_build::cch::ffi::*;
     use cch_build::runtime::Runtime;
     let pack = Pack::from_bytes(bytes).unwrap();
-    let cp = split(&pack, max, true);
-    let mf = cch_build::cch::cells::Manifest::from_bytes(&cp.manifest).unwrap();
+    let mf = cch_build::cch::cells::Manifest::from_bytes(manifest).unwrap();
     let mut mono = Runtime::open(bytes).unwrap();
-    let mut cells = Runtime::open_cells(&cp.manifest).unwrap();
+    let mut cells = Runtime::open_cells(manifest).unwrap();
     let chunk = |c: usize| {
         let (b, e) = mf.range(c);
-        &cp.chunks[b as usize..e as usize]
+        &chunks[b as usize..e as usize]
     };
     let mut loaded = vec![false; mf.chunks()];
     // Loads part `p` and the geometry it needs.
@@ -643,8 +671,18 @@ fn ffi_lazy(
     let mut rng = Rng::new(seed);
     let mut loads = 0;
     let mut routes = 0;
+    let mut snapped = 0;
     let pt = |rng: &mut Rng| {
         let u = |r: &mut Rng| r.below_u32(1 << 20) as f64 / (1 << 20) as f64;
+        if near && rng.below_u32(2) == 0 {
+            let s = pack.snap_seg[rng.below_u32(pack.snap_seg.len() as u32) as usize];
+            let ((ax, ay), (bx, by)) = (pack.point(s), pack.point(s + 1));
+            let t = u(rng);
+            return (
+                ax + t * (bx - ax) + 4.0 * u(rng) - 2.0,
+                ay + t * (by - ay) + 4.0 * u(rng) - 2.0,
+            );
+        }
         (
             ext[0] + u(rng) * (ext[2] - ext[0]),
             ext[1] + u(rng) * (ext[3] - ext[1]),
@@ -653,8 +691,13 @@ fn ffi_lazy(
     for q in 0..queries {
         let k = (q % metrics as usize) as u32;
         let (a, b) = (pt(&mut rng), pt(&mut rng));
-        let s0 = mono.snap(0, k, a.0, a.1, f64::INFINITY);
-        let s1 = mono.snap(1, k, b.0, b.1, f64::INFINITY);
+        let radius = if near && q % 2 == 1 {
+            30.0
+        } else {
+            f64::INFINITY
+        };
+        let s0 = mono.snap(0, k, a.0, a.1, radius);
+        let s1 = mono.snap(1, k, b.0, b.1, radius);
         let r = if s0 == OK && s1 == OK {
             mono.route(k)
         } else {
@@ -693,12 +736,12 @@ fn ffi_lazy(
         assert_eq!(cells.customize(k), OK);
         let (mut c0, mut c1, mut cr);
         loop {
-            c0 = cells.snap(0, k, a.0, a.1, f64::INFINITY);
+            c0 = cells.snap(0, k, a.0, a.1, radius);
             if c0 == NEEDS_CELL {
                 fetch(&mut cells, &mut loaded, k);
                 continue;
             }
-            c1 = cells.snap(1, k, b.0, b.1, f64::INFINITY);
+            c1 = cells.snap(1, k, b.0, b.1, radius);
             if c1 == NEEDS_CELL {
                 fetch(&mut cells, &mut loaded, k);
                 continue;
@@ -717,6 +760,7 @@ fn ffi_lazy(
         }
         assert_eq!((c0, c1, cr), (s0, s1, r), "{name}: statuses, query {q}");
         let got = cells.out().to_vec();
+        snapped += (c0 == OK) as usize + (c1 == OK) as usize;
         for slot in 0..2 {
             for f in [
                 SNAP_FOUND, SNAP_EDGE, SNAP_SEG, SNAP_T, SNAP_X, SNAP_Y, SNAP_DIST, SNAP_FRAC,
@@ -737,7 +781,52 @@ fn ffi_lazy(
             );
         }
     }
+    if near {
+        let _ = writeln!(
+            std::io::stderr(),
+            "{name} hybrid {hybrid}: {queries} queries ({} per metric), {snapped} snaps found, {routes} routes, every field equal; {loads} lazy loads",
+            queries / metrics as usize
+        );
+    }
     (loads, routes)
+}
+
+/// Cell packs on disk against their monolithic packs, as the browser uses
+/// them (`ffi_lazy_with`, hybrid, near-road points and short radii half the
+/// time): `$OSM_NG_CELLS_CHECK` names `DIR:NAME,NAME...`, each
+/// `DIR/NAME.routing` with the cell pack `DIR/NAME.rcells`, `.rchunks`
+/// (`cch cells`); `$OSM_NG_CELLS_QUERIES` queries per metric (default
+/// 10,000). Every snap and route field and every polyline equal. Heavy on
+/// Île-de-France: through the memory-capped wrapper, alone.
+///
+/// ```text
+/// OSM_NG_CELLS_CHECK=DIR:monaco,luxembourg cargo test --release -p cch-build \
+///   --test cells cell_packs_on_disk -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn cell_packs_on_disk_equal_monolithic() {
+    let spec = std::env::var("OSM_NG_CELLS_CHECK").expect("OSM_NG_CELLS_CHECK=DIR:NAME,...");
+    let (dir, names) = spec.split_once(':').expect("DIR:NAME,...");
+    let per_metric: usize = std::env::var("OSM_NG_CELLS_QUERIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
+    for name in names.split(',') {
+        let f = |ext: &str| std::fs::read(format!("{dir}/{name}.{ext}")).unwrap();
+        let (bytes, manifest, chunks) = (f("routing"), f("rcells"), f("rchunks"));
+        let metrics = Pack::from_bytes(&bytes).unwrap().metric_count();
+        ffi_lazy_with(
+            name,
+            &bytes,
+            &manifest,
+            &chunks,
+            per_metric * metrics,
+            true,
+            17,
+            true,
+        );
+    }
 }
 
 #[test]
@@ -906,8 +995,8 @@ fn incremental_skeleton_equals_full() {
 
 /// The geometry chunks: one per set of parts needing it, stored once (the
 /// same chunk for every group), next to the first part needing it; a part
-/// and the geometry it stores are one byte range; formats 3 and 4 are
-/// refused.
+/// and the geometry it stores are one byte range; formats 3 to 5 are
+/// refused, and so is a manifest naming chunk versions of a later format.
 #[test]
 fn layout_and_version() {
     use cch_build::cch::cells::{GROUP_CELLS, Manifest};
@@ -978,14 +1067,158 @@ fn layout_and_version() {
                 );
             }
         }
-        // Versions 3 and 4: refused.
-        for v in [3u32, 4] {
+        // Versions 3 to 5: refused.
+        for v in [3u32, 4, 5] {
             let mut old = cp.manifest.clone();
             old[8..12].copy_from_slice(&v.to_le_bytes());
             assert!(
                 matches!(Manifest::from_bytes(&old), Err(cch_build::cch::Error::BadVersion(x)) if x == v)
             );
         }
+        // A later geometry, cell or manifest revision named in `sizes`:
+        // refused from the manifest.
+        use cch_build::cch::cells::{SIZE_GEOM_VERSION, SIZE_MANIFEST_REVISION, SIZE_PART_VERSION};
+        let at = cp
+            .manifest
+            .windows(8)
+            .position(|w| w == b"sizes\0\0\0")
+            .unwrap();
+        let off = u64::from_le_bytes(cp.manifest[at + 32..at + 40].try_into().unwrap()) as usize;
+        for slot in [SIZE_GEOM_VERSION, SIZE_PART_VERSION, SIZE_MANIFEST_REVISION] {
+            let mut later = cp.manifest.clone();
+            later[off + 4 * slot] += 1;
+            assert!(
+                Manifest::from_bytes(&later).is_err(),
+                "sizes[{slot}] + 1 accepted"
+            );
+        }
+    }
+}
+
+/// Geometry chunks (format 6) truncated, extended or with bits flipped:
+/// read and decoded (every edge's points) with an error or some values,
+/// never a panic or an access out of bounds; the intact chunks decode to the
+/// monolithic pack's points, bit for bit.
+#[test]
+fn corrupt_geometry_chunks() {
+    use cch_build::cch::cells::{Chunk, Geom, Manifest};
+    for seed in 0..3u64 {
+        let mut rng = Rng::new(seed + 1700);
+        let sy = synth::pack_grouped(&mut rng, 600, 1000.0, false, &synth::groups_of_seed(seed));
+        let pack = Pack::from_bytes(&sy.bytes).unwrap();
+        let cp = split(&pack, 100, true);
+        let mf = Manifest::from_bytes(&cp.manifest).unwrap();
+        let mut pts = Vec::new();
+        let decode = |b: &[u8], q: usize, pts: &mut Vec<[f32; 2]>| -> Result<(), ()> {
+            let (buf, len) = boxed(b);
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+            let g = Geom::from_bytes(bytes, q, &mf).map_err(|_| ())?;
+            pts.clear();
+            for e in 0..g.count() as u32 {
+                let _ = g.edge_mask(e);
+                g.edges_xy(e, e + 1, pts).map_err(|_| ())?;
+            }
+            Ok(())
+        };
+        let (mut cases, mut refused) = (0, 0);
+        for ch in 0..mf.chunks() {
+            let Chunk::Geom(q) = mf.chunk_kind[ch] else {
+                continue;
+            };
+            let q = q as usize;
+            let (b, e) = mf.range(ch);
+            let good = &cp.chunks[b as usize..e as usize];
+            // Intact: the monolithic pack's points, bit for bit.
+            let (buf, len) = boxed(good);
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+            let g = Geom::from_bytes(bytes, q, &mf).unwrap();
+            pts.clear();
+            g.edges_xy(0, g.count() as u32, &mut pts).unwrap();
+            let mut at = 0;
+            for (i, &id) in g.edge_id.iter().enumerate() {
+                for p in pack.points(id) {
+                    let (x, y) = pack.point(p);
+                    assert_eq!(pts[at], [x as f32, y as f32], "chunk {q} edge {i}");
+                    at += 1;
+                }
+            }
+            assert_eq!(at, pts.len());
+            for round in 0..200 {
+                let mut bad = good.to_vec();
+                match round % 5 {
+                    0 => bad.truncate(rng.below_u32(bad.len() as u32) as usize),
+                    1 => bad.push(rng.below_u32(256) as u8),
+                    _ => {
+                        // Past the header and section table, mostly: the
+                        // payloads.
+                        for _ in 0..1 + rng.below_u32(3) {
+                            let i = rng.below_u32(bad.len() as u32) as usize;
+                            bad[i] ^= 1 << rng.below_u32(8);
+                        }
+                    }
+                }
+                cases += 1;
+                refused += decode(&bad, q, &mut pts).is_err() as usize;
+            }
+        }
+        assert!(
+            cases > 1000 && refused > cases / 4,
+            "{refused} of {cases} refused"
+        );
+    }
+}
+
+/// Frame coordinates past 2^20 metres (France's extent), where a float32
+/// step exceeds 0.1 and several tenths round to the same float: the grid
+/// value found gives back the float bit for bit, and a synthetic pack
+/// 3,000 km wide decodes bit for bit and routes as its monolithic pack.
+#[test]
+fn coordinates_past_2_20_metres() {
+    use cch_build::cch::cells::{Geom, Manifest, grid_f32, grid_of};
+    let mut rng = Rng::new(1800);
+    for _ in 0..200_000 {
+        let n = rng.below_u32(1 << 30) as i64 - (1 << 29);
+        let n = if rng.below_u32(2) == 0 { n } else { n / 64 };
+        let v = grid_f32(n);
+        let m = grid_of(v).unwrap_or_else(|| panic!("{n}: {v} off the grid"));
+        assert_eq!(grid_f32(m as i64).to_bits(), v.to_bits(), "{n}");
+    }
+    assert_eq!(grid_of(-0.0), None);
+    assert_eq!(grid_of(0.05), None);
+    for seed in 0..2u64 {
+        let mut rng = Rng::new(seed + 1810);
+        let sy = synth::pack_grouped(&mut rng, 400, 3.0e6, false, &synth::groups_of_seed(seed));
+        let pack = Pack::from_bytes(&sy.bytes).unwrap();
+        let cp = split(&pack, 60, true);
+        let mf = Manifest::from_bytes(&cp.manifest).unwrap();
+        let mut pts = Vec::new();
+        for ch in 0..mf.chunks() {
+            let Chunk::Geom(q) = mf.chunk_kind[ch] else {
+                continue;
+            };
+            let (b, e) = mf.range(ch);
+            let (buf, len) = boxed(&cp.chunks[b as usize..e as usize]);
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+            let g = Geom::from_bytes(bytes, q as usize, &mf).unwrap();
+            pts.clear();
+            g.edges_xy(0, g.count() as u32, &mut pts).unwrap();
+            let want: Vec<[f32; 2]> = g
+                .edge_id
+                .iter()
+                .flat_map(|&id| pack.points(id))
+                .map(|p| {
+                    let (x, y) = pack.point(p);
+                    [x as f32, y as f32]
+                })
+                .collect();
+            assert_eq!(pts, want, "chunk {q}");
+        }
+        run_all(
+            &format!("synthetic 3000 km {seed}"),
+            &sy.bytes,
+            &[30, u32::MAX],
+            100,
+        );
     }
 }
 

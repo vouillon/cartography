@@ -10,12 +10,18 @@
 //! bounds check per value (the byte index is masked to the window). Full blocks are
 //! monomorphised per width (the shifts constant). On wasm32 with `simd128`, blocks up to
 //! 25 bits wide are unpacked four values at a time (`simd`, its patterns made at compile
-//! time). The remainders of [`crate::rice`] are blocks of this layout.
+//! time). The remainders of the split-stream Rice streams (`rice.rs`) are blocks of
+//! this layout.
 //!
 //! Every check is kept: width, truncated header or payload, non-zero padding bits,
 //! exact stream end.
+//!
+//! This file is also compiled into the routing runtime (`routing-rs/cch/src/bp32.rs`
+//! includes it by path: one source, no dependency between the two crates), whose
+//! parent module defines an `Error` with the variants used here: keep it free of
+//! other `crate::` items.
 
-use crate::Error;
+use super::Error;
 
 /// The bytes a block's values are read from: its payload (at most `4 * 32`) and 8
 /// more, so that a 64-bit load at any value's first byte stays inside.

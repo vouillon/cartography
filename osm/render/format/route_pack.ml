@@ -186,13 +186,18 @@ let parse_groups spec profiles =
 (* ---- The pack in cells ---- *)
 
 let cells_magic = "OSMRCMAN"
-let cells_version = 5
+let cells_version = 6
 
 let cells_older =
   "an older routing pack in cells (format 2: one topology for every profile; \
    3: geometry shared between groups, no cell boxes; 4: a copy of each \
-   geometry chunk per group); rebuild it with cch cells or osmq routing-pack \
-   --cells (format 5)"
+   geometry chunk per group; 5: float32 shapes and a segment index in each \
+   geometry chunk); rebuild it with osmq routing-pack --cells, or osmq \
+   routing-pack then cch cells (format 6)"
+
+(* The versions of the chunks a format 6 manifest names (its [sizes] 10 to 12):
+   geometry chunks 6, cells, skeletons and defaults 5, manifest revision 1. *)
+let cells_chunk_versions = [| 6; 5; 1 |]
 
 type cells_manifest = {
   c_frame : Map_pack.frame;
@@ -235,6 +240,16 @@ let read_cells_manifest (src : Container.source) =
     Array.init (Array1.dim a) (fun i -> Container.to_u32 a.{i})
   in
   let sizes = get_u32 "sizes" 16 in
+  Array.iteri
+    (fun i v ->
+      if sizes.(10 + i) <> v then
+        fail
+          "sizes: %s version %d, expected %d (a newer cell pack: update the \
+           viewer)"
+          [| "geometry chunk"; "cell chunk"; "manifest revision" |].(i)
+          sizes.(10 + i)
+          v)
+    cells_chunk_versions;
   let ng = sizes.(6) and m = sizes.(7) and nq = sizes.(8) and nc = sizes.(9) in
   let metrics = Array.length profiles + 1 in
   if sizes.(3) <> metrics then fail "sizes: metric count";

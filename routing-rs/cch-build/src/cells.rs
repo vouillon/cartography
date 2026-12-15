@@ -1,14 +1,17 @@
-//! Writer of the cell pack ([`cch::cells`], format 4) from a monolithic
+//! Writer of the cell pack ([`cch::cells`], format 6) from a monolithic
 //! routing pack: per profile group, the cut of its separator tree into
 //! cells (at most so many vertices and bytes each: the depth of the cut is
 //! chosen per group), the skeleton T and the hybrid defaults (optional); the
-//! geometry chunks, a copy per group next to the part needing it; the
-//! manifest.
+//! geometry chunks (each stored once, its edges in Hilbert order, its
+//! shapes as BP32 deltas on the 0.1 grid); the manifest.
 
+use cch::bp32::{self, zigzag32};
 use cch::cells::{
-    CELL_MAGIC, DEFAULTS_MAGIC, E_BWD, E_FWD, E_SOURCE_LOW, GEOM_MAGIC, MANIFEST_MAGIC, SIZE_CELLS,
-    SIZE_CHUNKS, SIZE_EDGES, SIZE_GEOMS, SIZE_GROUPS, SIZE_HYBRID, SIZE_MAX_EDGE_POINTS,
-    SIZE_METRICS, SIZE_POINTS, SIZE_SEGMENTS, SIZES, SKELETON_MAGIC, VERSION, hash64,
+    CELL_MAGIC, DEFAULTS_MAGIC, E_BWD, E_FWD, E_SOURCE_LOW, GEOM_MAGIC, GEOM_VERSION,
+    MANIFEST_MAGIC, MANIFEST_REVISION, MANIFEST_VERSION, QUANTUM_MM, SIZE_CELLS, SIZE_CHUNKS,
+    SIZE_EDGES, SIZE_GEOM_VERSION, SIZE_GEOMS, SIZE_GROUPS, SIZE_HYBRID, SIZE_MANIFEST_REVISION,
+    SIZE_MAX_EDGE_POINTS, SIZE_METRICS, SIZE_PART_VERSION, SIZE_POINTS, SIZE_SEGMENTS, SIZES,
+    SKELETON_MAGIC, VERSION, grid_of, hash64,
 };
 use cch::flat::Writer;
 use cch::pack::Pack;
@@ -151,18 +154,6 @@ impl EdgeData {
             w.u32s(&format!("e_w:{name}"), &self.w[p]);
         }
     }
-}
-
-/// The geometry of the edges of one chunk, being collected.
-#[derive(Default)]
-struct GeomData {
-    len: Vec<u32>,
-    mask: Vec<u32>,
-    id: Vec<u32>,
-    point: Vec<u32>,
-    shape_first: Vec<u32>,
-    shape_xy: Vec<f32>,
-    snap_seg: Vec<u32>,
 }
 
 /// Geometry chunks shared between groups are stored once from this size up
@@ -425,6 +416,78 @@ fn kd_boxes(segs: &mut [[f32; 4]], depth: u32, out: &mut Vec<[f32; 4]>) {
     kd_boxes(hi, depth - 1, out);
 }
 
+/// The Hilbert key (order 16) of `(x, y)`, each in `0..65536`.
+pub fn hilbert_key(mut x: u32, mut y: u32) -> u32 {
+    const N: u32 = 1 << 16;
+    let mut d = 0u32;
+    let mut s = N / 2;
+    while s > 0 {
+        let rx = (x & s != 0) as u32;
+        let ry = (y & s != 0) as u32;
+        d += s * s * ((3 * rx) ^ ry);
+        if ry == 0 {
+            if rx == 1 {
+                x = N - 1 - x;
+                y = N - 1 - y;
+            }
+            core::mem::swap(&mut x, &mut y);
+        }
+        s /= 2;
+    }
+    d
+}
+
+/// Sorts edges by the Hilbert key of the centre of their points' extent,
+/// over the extent of all their points (ties: by id).
+fn hilbert_sort(pack: &Pack, es: &mut [u32]) {
+    let ext = |e: u32| {
+        pack.points(e).fold(
+            [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            |b, p| {
+                let (x, y) = pack.point(p);
+                [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
+            },
+        )
+    };
+    let mids: Vec<(f64, f64)> = es
+        .iter()
+        .map(|&e| {
+            let b = ext(e);
+            ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0)
+        })
+        .collect();
+    let (mut x0, mut y0, mut x1, mut y1) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &(x, y) in &mids {
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    let q = |v: f64, lo: f64, hi: f64| {
+        if hi > lo {
+            ((v - lo) / (hi - lo) * 65535.0) as u32
+        } else {
+            0
+        }
+    };
+    let mut keyed: Vec<(u32, u32)> = es
+        .iter()
+        .zip(&mids)
+        .map(|(&e, &(x, y))| (hilbert_key(q(x, x0, x1), q(y, y0, y1)), e))
+        .collect();
+    keyed.sort_unstable();
+    for (slot, (_, e)) in es.iter_mut().zip(keyed) {
+        *slot = e;
+    }
+}
+
 /// Splits a monolithic pack into cells (see [`CutOptions`]).
 pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
     let mut chunks = Vec::new();
@@ -495,12 +558,44 @@ pub fn split_into<W: Write>(
                 .iter()
                 .any(|&k| pack.weights(k)[a as usize] != INF)
     };
-    // Bytes of each rank of each group (its arcs; the routing data and the
-    // geometry of the edges whose lower end it is), for the cut.
+    // Format 6 stores the coordinates on the 0.1 grid: so must the
+    // monolithic pack (osmq routing-pack rounds them), for the cell pack to
+    // give back its float32 values bit for bit.
+    if let Some(v) = pack.shape_xy.iter().find(|&&v| grid_of(v).is_none()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "shape coordinate {v} is not on the 0.1 grid: a monolithic pack from before \
+                 cell pack format 6; rebuild it with osmq routing-pack"
+            ),
+        ));
+    }
     let mut segs_of = vec![0u32; ne];
     for &e in pack.seg_edge.iter() {
         segs_of[e as usize] += 1;
     }
+    // The cell pack snaps to every segment of every edge (its snapping trees
+    // are over edges): so must the monolithic pack, the oracle. Its
+    // `snap_seg` names each segment once (as `osmq routing-pack` writes it).
+    {
+        let mut seen = vec![0u64; (pack.shape_xy.len() / 2).div_ceil(64)];
+        for &p in pack.snap_seg.iter() {
+            assert!(
+                seen[p as usize / 64] & 1 << (p % 64) == 0,
+                "snap_seg names a segment twice"
+            );
+            seen[p as usize / 64] |= 1 << (p % 64);
+        }
+        assert!(
+            (0..ne).all(|e| segs_of[e] as usize + 1 == pack.points(e as u32).len()),
+            "snap_seg leaves out segments: the cell pack snaps to every segment"
+        );
+    }
+    // Bytes of each rank of each group (its arcs; the routing data and the
+    // geometry of the edges whose lower end it is), for the cut. The
+    // geometry is counted as format 5 stored it (8 bytes per point, 4 per
+    // segment, 20 per edge), so that the cells are those of format 5: format
+    // 6 stores it in about a quarter of that.
     let cuts: Vec<GroupCut> = pack
         .cchs
         .iter()
@@ -580,14 +675,14 @@ pub fn split_into<W: Write>(
         let first = key.iter().copied().filter(|&p| p != INVALID).min().unwrap();
         by_key.entry((first, key)).or_default().push(e as u32);
     }
-    let (geom_keys, geom_edges): (Vec<&[u32]>, Vec<Vec<u32>>) =
+    let (geom_keys, mut geom_edges): (Vec<&[u32]>, Vec<Vec<u32>>) =
         by_key.into_iter().map(|(k, es)| (k.1, es)).unzip();
     let nq = geom_edges.len();
-    let mut edge_geom = vec![(0u32, 0u32); ne];
-    for (q, es) in geom_edges.iter().enumerate() {
-        for (i, &e) in es.iter().enumerate() {
-            edge_geom[e as usize] = (q as u32, i as u32);
-        }
+    // The edges of each chunk in Hilbert order of their midpoints (the
+    // snapping tree's leaves are runs of 16 edges in this order; and the
+    // anchors' deltas are short).
+    for es in geom_edges.iter_mut() {
+        hilbert_sort(pack, es);
     }
     crate::memtrace("geom_edges");
     // Geometry of each part, and the local index of each edge in it.
@@ -621,44 +716,79 @@ pub fn split_into<W: Write>(
         .map(|e| pack.points(e).len() as u32)
         .max()
         .unwrap_or(0);
-    // The bytes of geometry chunk `q`: its edges' geometry, its snapping
-    // segments in the pack's (Hilbert) order.
+    // The bytes of geometry chunk `q` (format 6): its edges' geometry (in the
+    // chunk's order), the points on the 0.1 grid (checked above).
+    let mask_bytes = cch::cells::mask_bytes(nk);
     let geom_bytes = |q: usize| -> Vec<u8> {
-        let mut gd = GeomData {
-            shape_first: vec![0],
-            ..Default::default()
-        };
-        let mut snap: Vec<(u32, u32)> = Vec::new();
-        for (le, &e) in geom_edges[q].iter().enumerate() {
-            gd.len.push(pack.edge_length[e as usize]);
-            gd.mask.push(pack.edge_mask[e as usize]);
-            gd.id.push(e);
-            let pr = pack.points(e);
-            gd.point.push(pr.start);
-            let base = gd.shape_first[le];
-            for &i in segs_of_edge(e) {
-                snap.push((
-                    i,
-                    base + (pack.snap_seg[i as usize] - pack.shape_first[e as usize]),
-                ));
-            }
-            for p in pr {
+        let es = &geom_edges[q];
+        let grid = |v: f64| grid_of(v as f32).expect("checked");
+        let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+        let mut np = 0usize;
+        for &e in es {
+            for p in pack.points(e) {
                 let (x, y) = pack.point(p);
-                gd.shape_xy.extend_from_slice(&[x as f32, y as f32]);
+                let (x, y) = (grid(x), grid(y));
+                b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+                np += 1;
             }
-            gd.shape_first.push((gd.shape_xy.len() / 2) as u32);
         }
-        snap.sort_unstable();
-        gd.snap_seg = snap.into_iter().map(|(_, s)| s).collect();
-        let mut w = Writer::new(GEOM_MAGIC, VERSION);
-        w.u32s("head", &[q as u32, gd.len.len() as u32])
-            .u32s("e_len", &gd.len)
-            .u32s("e_mask", &gd.mask)
-            .u32s("e_id", &gd.id)
-            .u32s("e_point", &gd.point)
-            .u32s("shape_first", &gd.shape_first)
-            .f32s("shape_xy", &gd.shape_xy)
-            .u32s("snap_seg", &gd.snap_seg);
+        if es.is_empty() {
+            b = [0; 4];
+        }
+        let (mut len, mut id, mut counts) = (Vec::new(), Vec::new(), Vec::new());
+        let mut mask = Vec::with_capacity(es.len() * mask_bytes);
+        let (mut anchors, mut deltas) = (Vec::new(), Vec::new());
+        let (mut px, mut py) = (b[0], b[1]);
+        for &e in es {
+            len.push(pack.edge_length[e as usize]);
+            mask.extend_from_slice(&pack.edge_mask[e as usize].to_le_bytes()[..mask_bytes]);
+            id.push(e);
+            let r = pack.points(e);
+            counts.push(r.len() as u32 - 2);
+            let mut first = true;
+            for p in r {
+                let (x, y) = pack.point(p);
+                let (x, y) = (grid(x), grid(y));
+                let d = [zigzag32(x - px), zigzag32(y - py)];
+                if first {
+                    anchors.extend_from_slice(&d);
+                    first = false;
+                } else {
+                    deltas.extend_from_slice(&d);
+                }
+                (px, py) = (x, y);
+            }
+            // The next anchor is from this edge's first point.
+            let (x, y) = pack.point(pack.points(e).start);
+            (px, py) = (grid(x), grid(y));
+        }
+        let enc = |v: &[u32]| {
+            let mut s = Vec::new();
+            bp32::encode(v, &mut s);
+            s
+        };
+        let mut ids = Vec::new();
+        bp32::encode_deltas(&id, &mut ids);
+        let mut w = Writer::new(GEOM_MAGIC, GEOM_VERSION);
+        w.u32s(
+            "head",
+            &[
+                q as u32,
+                es.len() as u32,
+                np as u32,
+                QUANTUM_MM,
+                b[0] as u32,
+                b[1] as u32,
+                b[2] as u32,
+                b[3] as u32,
+            ],
+        )
+        .u8s("e_mask", &mask)
+        .u8s("e_len", &enc(&len))
+        .u8s("e_id", &ids)
+        .u8s("shape_counts", &enc(&counts))
+        .u8s("pt_anchors", &enc(&anchors))
+        .u8s("pt_deltas", &enc(&deltas));
         w.finish()
     };
     // Boxes and masks of cells, from their segments (those of the edges of
@@ -965,6 +1095,9 @@ pub fn split_into<W: Write>(
     offsets.push(len as f64);
     // Manifest.
     let mut sizes = vec![0u32; SIZES];
+    sizes[SIZE_GEOM_VERSION] = GEOM_VERSION;
+    sizes[SIZE_PART_VERSION] = VERSION;
+    sizes[SIZE_MANIFEST_REVISION] = MANIFEST_REVISION;
     sizes[SIZE_EDGES] = ne as u32;
     sizes[SIZE_POINTS] = (pack.shape_xy.len() / 2) as u32;
     sizes[SIZE_SEGMENTS] = pack.snap_seg.len() as u32;
@@ -1006,7 +1139,7 @@ pub fn split_into<W: Write>(
         pg_first.push(pg.len() as u32);
     }
     let geom_n: Vec<u32> = geom_edges.iter().map(|e| e.len() as u32).collect();
-    let mut w = Writer::new(MANIFEST_MAGIC, VERSION);
+    let mut w = Writer::new(MANIFEST_MAGIC, MANIFEST_VERSION);
     w.f64s("frame", &pack.frame)
         .u8s("profiles", &names)
         .u32s("sizes", &sizes)

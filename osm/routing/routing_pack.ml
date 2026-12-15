@@ -32,9 +32,17 @@ let hilbert_order xs ys =
   Array.stable_sort (fun i j -> compare keys.(i) keys.(j)) order;
   order
 
-(* The shapes of the kept rows ([edge_rows], increasing), projected: [shape_first] (one
-   offset per edge, then the total) and [shape_xy]. Two scans of the edges, the first
-   to count the points, so that the coordinates go straight into float32 arrays. *)
+(* A frame coordinate on the 0.1 grid ([Route_pack]: the cell pack stores the
+   coordinates as integers on this grid, and must give back the monolithic pack's
+   float32 values bit for bit). *)
+(* [+. 0.] turns -0 (from a coordinate within 0.05 below the origin) into 0: the
+   cell pack stores the integer, which gives back 0. *)
+let quantise v = (Float.round (v *. 10.) /. 10.) +. 0.
+
+(* The shapes of the kept rows ([edge_rows], increasing), projected and quantised:
+   [shape_first] (one offset per edge, then the total) and [shape_xy]. Two scans of
+   the edges, the first to count the points, so that the coordinates go straight into
+   float32 arrays. *)
 let shapes ~frame ~edges ~(edge_rows : Graph_file.int32s) =
   let ne = Array1.dim edge_rows in
   let first = Array1.create int32 c_layout (ne + 1) in
@@ -88,8 +96,8 @@ let shapes ~frame ~edges ~(edge_rows : Graph_file.int32s) =
             let lon = Slice.Int_list.elem lons_v (x0 + p) in
             let lat = Slice.Int_list.elem lats_v (y0 + p) in
             let kk = !k in
-            xy.{2 * kk} <- Map_pack.x_of_lon frame lon;
-            xy.{(2 * kk) + 1} <- Map_pack.y_of_lat frame lat;
+            xy.{2 * kk} <- quantise (Map_pack.x_of_lon frame lon);
+            xy.{(2 * kk) + 1} <- quantise (Map_pack.y_of_lat frame lat);
             k := kk + 1
           done;
           incr e
