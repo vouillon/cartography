@@ -922,28 +922,52 @@ impl<'a> Geom<'a> {
         if e0 >= e1 {
             return Ok(());
         }
-        let bad = |_| Error::BadSection("pt_deltas");
         let ne = self.count();
+        if e1 as usize > ne {
+            return Err(Error::Invalid("no such edge"));
+        }
         let total = 2 * (*self.shape_first.last().unwrap_or(&0) as usize - ne);
-        let first = 2 * (self.shape_first[e0 as usize] as usize - e0 as usize);
-        let mut cur = bp32::Cursor::at(self.deltas, &self.blocks, total, first).map_err(bad)?;
+        let inner = |e: u32| 2 * (self.shape_first[e as usize] as usize - e as usize);
+        let (first, last) = (inner(e0), inner(e1));
         let [ox, oy] = [self.grid_box[0] as i64, self.grid_box[1] as i64];
         let (w, h) = (self.grid_box[2] as i64 - ox, self.grid_box[3] as i64 - oy);
         out.reserve((self.shape_first[e1 as usize] - self.shape_first[e0 as usize]) as usize);
-        for e in e0..e1 {
+        // Every edge has at least two points: one delta (two values) or
+        // more after its anchor. The values of edges e0..e1 are read alone
+        // (bp32::for_range), each delta added as it comes.
+        let anchor = |e: u32, out: &mut Vec<[f32; 2]>| {
             let [ax, ay] = self.anchor[e as usize];
-            let (mut x, mut y) = (ax as i64, ay as i64);
-            out.push([grid_f32(ox + x), grid_f32(oy + y)]);
-            for _ in 1..self.point_count(e) {
-                x += bp32::unzigzag32(cur.next_value().map_err(bad)?) as i64;
-                y += bp32::unzigzag32(cur.next_value().map_err(bad)?) as i64;
-                if !(0..=w).contains(&x) || !(0..=h).contains(&y) {
-                    return Err(Error::Invalid("geometry point outside its chunk's box"));
-                }
-                out.push([grid_f32(ox + x), grid_f32(oy + y)]);
+            out.push([grid_f32(ox + ax as i64), grid_f32(oy + ay as i64)]);
+            (ax as i64, ay as i64, self.point_count(e) - 1)
+        };
+        let mut e = e0;
+        let (mut x, mut y, mut left) = anchor(e, out);
+        let mut dx: Option<i64> = None;
+        bp32::for_range(self.deltas, &self.blocks, total, first, last - first, |v| {
+            let d = bp32::unzigzag32(v) as i64;
+            let Some(ddx) = dx.take() else {
+                dx = Some(d);
+                return Ok(());
+            };
+            x += ddx;
+            y += d;
+            if !(0..=w).contains(&x) || !(0..=h).contains(&y) {
+                return Err(Error::Invalid("geometry point outside its chunk's box"));
             }
-        }
-        Ok(())
+            out.push([grid_f32(ox + x), grid_f32(oy + y)]);
+            left -= 1;
+            if left == 0 {
+                e += 1;
+                if e < e1 {
+                    (x, y, left) = anchor(e, out);
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| match e {
+            Error::BadSection(_) => Error::BadSection("pt_deltas"),
+            e => e,
+        })
     }
 }
 
