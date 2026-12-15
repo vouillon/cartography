@@ -1080,7 +1080,7 @@ let pack t =
             | Fill -> batch Map_pack.Triangles fill_ranges.(c)
             | Outline | Casing | Inline -> batch Segments line_ranges.(c)
             | Arrows -> None)
-          cls.layers)
+          (Style.undashed cls.layers))
     |> List.concat
     |> List.stable_sort (fun (a : Map_pack.batch) b -> compare a.z b.z)
     |> Array.of_list

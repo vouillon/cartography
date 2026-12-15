@@ -50,8 +50,10 @@
     frame        f64   8              as Map_pack
     background   f32   4              as Map_pack
     class_names  u8    bytes          as Map_pack
-    layers       i32   8 per layer    cls, kind, pass, z, bucket, 0, 0, 0 (drawing order)
-    paints       f32   12 per layer   as Map_pack (with fade_zoom)
+    layers       i32   8 per layer    cls, kind, pass, z, bucket, flags, 0, 0 (drawing
+                                      order; flags, version 10: 1 for round dashes)
+    paints       f32   12 per layer   as Map_pack (with fade_zoom); version 10: slots
+                                      10 and 11 dash_px and gap_px (0, 0: solid)
     meta         f64   8              fanout, index length, chunk format (2 or 3), data
                                       length, buckets, layer_step, 0, 0
     data_file    u8    bytes          name of the data file, relative to the manifest
@@ -106,11 +108,17 @@
     version 8 (December 11, 2026) is version 7 with SHA-256/128 content hashes
     instead of BLAKE2b-128, the same sections: osmq writes format-3 maps as
     version 8, format-2 maps as version 6 (unchanged), and [osmq map-index]
-    keeps a map's hash (version 7 stays 7). {!read} reads version 5 as version 6
-    with chunk format 2, and rejects versions 1 to 4 with a message saying to
-    rebuild (or convert) the map, a version 6 map of format 3 (its chunks have
-    the older layout) with a message saying to rebuild it, and a chunk format
-    other than 2 and 3 (version 6) or 3 (versions 7 and 8).
+    keeps a map's hash (version 7 stays 7). Version 10 (December 15, 2026) is
+    version 9 with dashed strokes ({!Map_pack.dash}: the paint's slots 10 and 11
+    and the layer's flags, written 0 and not read before) and with the label
+    sets and icons optional (their sections present when the map has them): a
+    format-3 map with a dashed layer is written as version 10. Format-2 maps
+    have no dashes (their style table is the style's without them, so they stay
+    version 6, byte for byte). {!read} reads version 5 as version 6 with chunk
+    format 2, and rejects versions 1 to 4 with a message saying to rebuild (or
+    convert) the map, a version 6 map of format 3 (its chunks have the older
+    layout) with a message saying to rebuild it, and a chunk format other than 2
+    and 3 (version 6) or 3 (versions 7 and 8).
 
     {b Buckets.} A layer's [bucket] (and a chunk group's) is a layering level in
     bits 0 and 1 (0: ground, 1 and up: bridges and higher layers, drawn
@@ -277,15 +285,23 @@ type t = {
 val magic : string
 
 val version : int
-(** The latest: 9. *)
+(** The latest: 10. *)
 
 val version_of :
-  ?extras:bool -> chunk_format:int -> content_hash:content_hash -> unit -> int
+  ?extras:bool ->
+  ?dashes:bool ->
+  chunk_format:int ->
+  content_hash:content_hash ->
+  unit ->
+  int
 (** The version a map is written as: 6 (format 2), 7 (format 3, BLAKE2b-128), 8
-    (format 3, SHA-256/128) or, with label sets or icons ([extras]), 9 (format
-    3, SHA-256/128).
-    @raise Invalid_argument for format 2 with SHA-256/128, or extras otherwise.
-*)
+    (format 3, SHA-256/128), with label sets or icons ([extras]) 9 (format 3,
+    SHA-256/128), and with a dashed layer ([dashes]) 10 (format 3, SHA-256/128).
+    @raise Invalid_argument
+      for format 2 with SHA-256/128, or extras or dashes otherwise. *)
+
+val has_dashes : t -> bool
+(** A layer has a dash. *)
 
 val empty_hash : content_hash -> string
 (** The hash of [""]: the tail hash of a chunk without tail. *)
@@ -373,7 +389,10 @@ val check : t -> unit
     non-overlapping 64-aligned ranges within [data_length], hashes of 16 bytes,
     a geometry prefix shorter than the chunk (format 3's geometry chunks) or the
     chunk, node levels of the sizes {!levels} gives (their boxes are not
-    recomputed: see {!check_tree}), SHA-256/128 hashes only with chunk format 3.
+    recomputed: see {!check_tree}), SHA-256/128 hashes only with chunk format 3,
+    dashes only on the strokes (outline, casing, inline) of a map of format 3
+    with SHA-256/128 hashes, finite, [gap_px > 0], [dash_px >= 0] ([> 0] unless
+    round), a period of at most 1024 pixels.
     @raise Container.Format_error otherwise. *)
 
 val check_tree : t -> unit

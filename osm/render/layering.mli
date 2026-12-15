@@ -98,7 +98,9 @@ val tier_bucket : max_zoom:float -> int -> int
       2, 1280 x 813) drew 3,701 calls against 2,795 in the first, mostly for the
       one-way buckets; levels above 1 were another 136 calls of a view there. *)
 
-val layers : unit -> Map_format.Map_manifest.layer array
+val layers : ?dashes:bool -> unit -> Map_format.Map_manifest.layer array
 (** Every layer of the style, for every bucket its class can have (arrows for
     the one-way buckets only), sorted by the drawing order (stable: style order
-    among equal [z]). *)
+    among equal [z]). With [~dashes:false] (format-2 maps), the layers of
+    {!Style.undashed}. The bridge edge and deck synthesized under a path or a
+    railway are solid, and only under its first inline (not its ornaments). *)

@@ -3009,7 +3009,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
       Map_manifest.frame;
       background = Style.background;
       classes = Array.map (fun (c : Style.style_class) -> c.name) Style.classes;
-      layers = Layering.layers ();
+      layers = Layering.layers ~dashes:options.format_v3 ();
       buckets = Layering.buckets;
       layer_step = Layering.step;
       fanout = options.fanout;

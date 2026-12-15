@@ -4,6 +4,7 @@ type colour = { r : float; g : float; b : float; a : float }
 type width = { metres : float; min_px : float; max_px : float }
 type kind = Triangles | Segments
 type pass = Fill | Outline | Casing | Inline | Arrows
+type dash = { dash_px : float; gap_px : float; round : bool }
 
 type paint = {
   colour : colour;
@@ -11,6 +12,7 @@ type paint = {
   extra_px : float;
   min_zoom : float;
   fade_zoom : float;
+  dash : dash option;
 }
 
 type batch = {
@@ -129,6 +131,8 @@ let batch_ints = 8
 let paint_floats = 12
 
 let to_bytes t =
+  if Array.exists (fun b -> Option.is_some b.paint.dash) t.batches then
+    invalid_arg "Map_pack.to_bytes: a pack has no dashes";
   let f = t.frame in
   let frame = Array1.of_array float64 c_layout (frame_floats f) in
   let n = Array.length t.batches in
@@ -271,6 +275,7 @@ let read ?indices src =
               extra_px = float 7;
               min_zoom = float 8;
               fade_zoom = float 9;
+              dash = None;
             };
         })
   in

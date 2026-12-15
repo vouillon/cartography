@@ -611,6 +611,16 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                 Chunk_renderer.set_layering r (Js.to_bool b);
                 render app)));
       set "requestLog" (f (Js.wrap_callback (fun () -> Chunk_loader.log l)));
+      set "dashStats"
+        (f
+           (Js.wrap_callback (fun () ->
+                let ms, points, bytes = Chunk_renderer.dash_stats r in
+                Js.Unsafe.obj
+                  [|
+                    ("ms", f (Js.float ms));
+                    ("points", f points);
+                    ("bytes", f bytes);
+                  |])));
       Option.iter
         (fun ll ->
           set "labels"
@@ -981,7 +991,14 @@ let start_map hud url buf ~fetch_ms ~routing =
     | Some "ocaml", _ | _, None -> Direct
     | _, Some w -> Wasm w
   in
-  let renderer = Chunk_renderer.create ~decoder gl m in
+  (* dash=0: dashed layers drawn solid; dashfit=0: no whole number of periods per
+     polyline (the pattern starts at each polyline's first point). *)
+  let renderer =
+    Chunk_renderer.create ~decoder
+      ~dashes:(match param "dash" with Some "0" -> false | _ -> true)
+      ~dash_fit:(match param "dashfit" with Some "0" -> false | _ -> true)
+      gl m
+  in
   (* M9: [casing=0] leaves road casings out (to measure their cost). *)
   (match param "casing" with
   | Some "0" -> Chunk_renderer.set_casing renderer false

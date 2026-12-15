@@ -64,6 +64,16 @@ type width = {
 type kind = Triangles | Segments
 type pass = Fill | Outline | Casing | Inline | Arrows
 
+type dash = {
+  dash_px : float;
+      (** The length of a dash, CSS pixels at an integer zoom ({!Dash}); 0 with
+          [round]: dots. *)
+  gap_px : float;  (** The gap between two dashes, [> 0]. *)
+  round : bool;  (** Dashes end in half discs (dots), else square. *)
+}
+(** A dash pattern along a stroke (chunked maps of manifest version 10,
+    {!Map_manifest}; drawn by the client, {!Dash}). *)
+
 type paint = {
   colour : colour;
   width : width;  (** Unused by fills. *)
@@ -73,6 +83,9 @@ type paint = {
       (** The zoom at which the layer is fully opaque: its opacity ramps from 0
           at [min_zoom] (buildings fade in instead of popping); at or below
           [min_zoom], none. *)
+  dash : dash option;
+      (** [None]: a solid stroke. Never in a pack ({!to_bytes} refuses it, and
+          {!read} gives [None]): packs are drawn solid. *)
 }
 
 type batch = {
@@ -146,6 +159,7 @@ val opacity : paint -> zoom:float -> float
 (** The fade factor at a zoom (at or above [min_zoom]): 1 without a fade. *)
 
 val to_bytes : t -> bytes
+(** @raise Invalid_argument if a batch has a dash. *)
 
 val read : ?indices:bool -> Container.source -> t
 (** Reads and {!check}s a pack (with [?indices] as for {!check}). The arrays are

@@ -3,7 +3,13 @@ open Map_pack
 
 type tags = (string * string) list
 type geometry = Area | Line
-type layer = { pass : Map_pack.pass; z : int; paint : Map_pack.paint }
+
+type layer = {
+  pass : Map_pack.pass;
+  z : int;
+  paint : Map_pack.paint;
+  ornament : bool;
+}
 
 type style_class = {
   name : string;
@@ -72,12 +78,37 @@ let fill ?(min_zoom = 0.) ?(fade = 0.) ~z colour =
     pass = Fill;
     z;
     paint =
-      { colour; width = no_width; extra_px = 0.; min_zoom; fade_zoom = fade };
+      {
+        colour;
+        width = no_width;
+        extra_px = 0.;
+        min_zoom;
+        fade_zoom = fade;
+        dash = None;
+      };
+    ornament = false;
   }
 
-let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ~z
-    colour width =
-  { pass; z; paint = { colour; width; extra_px; min_zoom; fade_zoom = fade } }
+(* [dash]: a dash pattern; [ornament]: drawn only by clients that draw dashes (see the
+   mli). *)
+let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ?dash
+    ?(ornament = false) ~z colour width =
+  {
+    pass;
+    z;
+    paint = { colour; width; extra_px; min_zoom; fade_zoom = fade; dash };
+    ornament;
+  }
+
+(* Dash patterns, CSS pixels at an integer zoom (Map_format.Dash). *)
+let dashes ?(round = false) dash_px gap_px = { dash_px; gap_px; round }
+
+let undashed layers =
+  List.filter_map
+    (fun l ->
+      if l.ornament then None
+      else Some { l with paint = { l.paint with dash = None } })
+    layers
 
 let metres ?(max_px = 64.) m ~min_px = { metres = m; min_px; max_px }
 let pixels px = { metres = 0.; min_px = px; max_px = px }
@@ -344,7 +375,7 @@ let class_defs =
     line "track"
       (all [ is "highway" [ "track" ]; not_ in_tunnel ])
       [
-        stroke ~min_zoom:13. ~z:52 (hex 0x996600)
+        stroke ~min_zoom:13. ~z:52 ~dash:(dashes 6. 3.) (hex 0x996600)
           (metres 2.5 ~min_px:0.8 ~max_px:5.);
       ];
     line "steps"

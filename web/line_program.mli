@@ -22,13 +22,28 @@ val use : t -> ppu:float -> w:float -> h:float -> unit
 
 val bind_points : t -> texture:WebGL.texture Js.t -> width:int -> unit
 
+val bind_distances : t -> WebGL.texture Js.t -> unit
+(** The texture of distances along the lines (RG32F, as wide as the points
+    texture: per point, the distance from its polyline's first point and the
+    polyline's length, {!Map_format.Dash.arc_lengths}) for dashed draws, on
+    texture unit 1 ({!use} binds an empty one there). *)
+
 val set_centre : t -> float -> float -> unit
 (** The view centre in the coordinates of the bound points (float32 on the GPU:
     pass small differences). *)
 
+type dash = {
+  period : float;
+      (** Device pixels at the current zoom ({!Map_format.Dash.period}). *)
+  fraction : float;  (** {!Map_format.Dash.fraction}. *)
+  round : bool;
+  fit : bool;  (** A whole number of periods per polyline. *)
+}
+
 val draw :
   ?butt:bool ->
   ?arrows:float * float ->
+  ?dash:dash * int ->
   t ->
   first:int ->
   count:int ->
@@ -43,7 +58,11 @@ val draw :
     direction of the points, 8 to 12 CSS pixels long, about one per [spacing]
     pixels of each segment at least 0.4 [spacing] long (none on shorter
     segments: arrows are placed per segment, in the fragment shader, so the cost
-    is that of a stroke). *)
+    is that of a stroke). With [~dash:(d, shift)] (and no arrows), the stroke
+    dashed ({!Map_format.Dash}): the distances of point [i] are texel
+    [i + shift] of the bound distances ({!bind_distances}); the pattern is
+    evaluated at the along coordinate clamped to the segment, so the round join
+    at a vertex is drawn when the vertex is in a dash, not otherwise. *)
 
 val premultiplied : Map_format.Map_pack.colour -> float * float * float * float
 

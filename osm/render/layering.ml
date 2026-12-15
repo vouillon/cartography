@@ -267,14 +267,17 @@ let bridge_casing : Map_format.Map_pack.colour =
 let bridge_deck : Map_format.Map_pack.colour =
   { r = 0.94; g = 0.94; b = 0.94; a = 1. }
 
-let layers () =
+let layers ?(dashes = true) () =
   Style.classes |> Array.to_list
   |> List.mapi (fun c (cls : Style.style_class) ->
+      let cls_layers =
+        if dashes then cls.layers else Style.undashed cls.layers
+      in
       let has_casing =
         List.exists
           (fun (l : Style.layer) ->
             match l.pass with Casing -> true | _ -> false)
-          cls.layers
+          cls_layers
       in
       let bs =
         if not (layered c) then [ 0 ]
@@ -309,7 +312,7 @@ let layers () =
                 in
                 let z = l.z + z_offset in
                 match l.pass with
-                | Inline when is_bridge && not has_casing ->
+                | Inline when is_bridge && (not has_casing) && not l.ornament ->
                     let min_zoom = Float.max 13. l.paint.min_zoom in
                     let casing =
                       {
@@ -317,6 +320,7 @@ let layers () =
                         colour = bridge_casing;
                         extra_px = l.paint.extra_px +. 3.5;
                         min_zoom;
+                        dash = None;
                       }
                     in
                     let deck =
@@ -325,6 +329,7 @@ let layers () =
                         colour = bridge_deck;
                         extra_px = l.paint.extra_px +. 1.5;
                         min_zoom;
+                        dash = None;
                       }
                     in
                     let edge_z = l.z - (l.z mod 10) - 2 + z_offset in
@@ -339,7 +344,7 @@ let layers () =
                     in
                     [ make ~pass:Casing ~z ~paint ]
                 | pass -> [ make ~pass ~z ~paint:l.paint ])
-            cls.layers)
+            cls_layers)
         bs)
   |> List.concat
   |> List.stable_sort (fun (a : Map_format.Map_manifest.layer) b ->

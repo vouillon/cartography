@@ -44,6 +44,11 @@ type chunk = {
   elements : (WebGL.buffer Js.t * WebGL.dataType * int) option;
       (** Buffer, type, bytes per index. *)
   groups : Map_chunk.group option array;  (** By [cls * buckets + bucket]. *)
+  distances : WebGL.texture Js.t option;
+      (** The distances along the lines of the groups with a dashed layer
+          (Dash.arc_lengths), packed group after group. *)
+  dist_shift : int array;
+      (** By key, for those groups: the texel of point [i] is [i + shift]. *)
   bytes : int;
 }
 
@@ -64,6 +69,12 @@ type t = {
   mutable draws : int;
   flat_layers : Map_manifest.layer array;
       (** Sorted by style z: layering off. *)
+  dashed : bool array;
+      (** By key: the group has a dashed layer (none with dashes off). *)
+  dash_fit : bool;
+  mutable dash_ms : float;
+  mutable dash_points : int;
+  mutable dash_bytes : int;
 }
 
 let now () = Js.to_float Performance.performance##now
@@ -79,8 +90,17 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
   && Float.equal a.extra_px b.extra_px
   && Float.equal a.min_zoom b.min_zoom
   && Float.equal a.fade_zoom b.fade_zoom
+  &&
+  match (a.dash, b.dash) with
+  | None, None -> true
+  | Some x, Some y ->
+      Float.equal x.dash_px y.dash_px
+      && Float.equal x.gap_px y.gap_px
+      && Bool.equal x.round y.round
+  | _ -> false
 
-let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
+let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true) (gl : Gl.ctx)
+    (m : Map_manifest.t) =
   let p =
     Gl.program gl ~name:"chunk fill" ~vertex:fill_vertex ~fragment:fill_fragment
   in
@@ -125,9 +145,23 @@ let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
     last_check_ms = 0.;
     draws = 0;
     flat_layers;
+    dashed =
+      (let d = Array.make (Array.length m.classes * m.buckets) false in
+       if dashes then
+         Array.iter
+           (fun (l : Map_manifest.layer) ->
+             if Option.is_some l.paint.dash then
+               d.((l.cls * m.buckets) + l.bucket) <- true)
+           m.layers;
+       d);
+    dash_fit;
+    dash_ms = 0.;
+    dash_points = 0;
+    dash_bytes = 0;
   }
 
 let last_decode_ms t = t.last_decode_ms
+let dash_stats t = (t.dash_ms, t.dash_points, t.dash_bytes)
 let last_check_ms t = t.last_check_ms
 let set_check_uploads t b = t.check_uploads <- b
 
@@ -161,8 +195,46 @@ let element_buffer t (a, wide) =
   gl##bindVertexArray_ Js.null;
   if wide then (b, gl##._UNSIGNED_INT_, 4) else (b, gl##._UNSIGNED_SHORT_, 2)
 
+let no_shift = [||]
+
+(* The distances along the lines of the groups with a dashed layer, from the chunk's
+   points: a texture (as wide as the points'), the shift of each group, the points. *)
+let distances t (xy : Map_pack.float32s) (groups : Map_chunk.group array) =
+  let m = t.manifest in
+  let dashed (g : Map_chunk.group) =
+    g.point_count > 0 && t.dashed.((g.cls * m.buckets) + g.bucket)
+  in
+  let n =
+    Array.fold_left
+      (fun n g -> if dashed g then n + g.point_count else n)
+      0 groups
+  in
+  if n = 0 then (None, no_shift, 0)
+  else begin
+    let t0 = now () in
+    let out =
+      Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (2 * n)
+    in
+    let shift = Array.make (Array.length t.dashed) 0 and pos = ref 0 in
+    Array.iter
+      (fun (g : Map_chunk.group) ->
+        if dashed g then begin
+          Dash.arc_lengths xy ~first:g.point_first ~count:g.point_count out
+            ~pos:!pos;
+          shift.((g.cls * m.buckets) + g.bucket) <- !pos - g.point_first;
+          pos := !pos + g.point_count
+        end)
+      groups;
+    let tex = Line_program.texture t.gl ~width out in
+    t.dash_ms <- t.dash_ms +. (now () -. t0);
+    t.dash_points <- t.dash_points + n;
+    t.dash_bytes <- t.dash_bytes + Line_program.texture_bytes ~width ~points:n;
+    (Some tex, shift, n)
+  end
+
 let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
-    groups =
+    ~xy groups =
+  let distances, dist_shift, dist_points = distances t xy groups in
   if t.check_uploads then begin
     let t0 = now () in
     Gl.check t.gl "uploading a chunk";
@@ -178,8 +250,13 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     width;
     elements;
     groups = groups_by_key t groups;
+    distances;
+    dist_shift;
     bytes =
       (Line_program.texture_bytes ~width ~points
+      + (if dist_points > 0 then
+           Line_program.texture_bytes ~width ~points:dist_points
+         else 0)
       + match elements with Some (_, _, s) -> s * indices | None -> 0);
   }
 
@@ -228,7 +305,7 @@ let upload ?raw t ~index (c : Map_chunk.t) =
   make t ~index ~tier:c.tier ~origin_x:c.origin_x ~origin_y:c.origin_y ~texture
     ~points:n ~elements
     ~indices:(3 * Map_chunk.triangle_count c)
-    c.groups
+    ~xy:c.points c.groups
 
 let wasm t =
   match t.decoder with Wasm w -> Some w | Direct | Via_bytes -> None
@@ -249,12 +326,15 @@ let upload_v3 t w ~index (h : Map_chunk_v3.head) buf ~pos ~len =
     if d.index_count = 0 then None
     else Some (element_buffer t (d.indices, d.wide))
   in
+  (* The distances from the same memory, before the next call of the decoder. *)
+  let xy = Bigarray.array1_of_genarray (Typed_array.to_genarray d.points) in
   make t ~index ~tier:h.tier ~origin_x:h.origin_x ~origin_y:h.origin_y ~texture
-    ~points:d.point_count ~elements ~indices (Map_chunk_v3.v2_groups h)
+    ~points:d.point_count ~elements ~indices ~xy (Map_chunk_v3.v2_groups h)
 
 let free t c =
   let gl = t.gl in
   gl##deleteTexture c.texture;
+  Option.iter (fun d -> gl##deleteTexture d) c.distances;
   Option.iter (fun (b, _, _) -> gl##deleteBuffer b) c.elements
 
 (* ---- Drawing ---- *)
@@ -366,6 +446,22 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                 Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
                 *. cam.dpr /. 2.
               in
+              (* A dashed layer (Dash): its pattern at this zoom. *)
+              let dash =
+                match l.paint.dash with
+                | Some d
+                  when l.pass != Arrows
+                       && t.dashed.((l.cls * m.buckets) + l.bucket) ->
+                    Some
+                      {
+                        Line_program.period =
+                          Dash.period d ~dpr:cam.dpr ~zoom:cam.zoom;
+                        fraction = Dash.fraction d;
+                        round = d.round;
+                        fit = t.dash_fit;
+                      }
+                | _ -> None
+              in
               List.iter
                 (fun c ->
                   (* The ranges of points to draw: the run's groups present, adjacent
@@ -373,13 +469,17 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   let ranges = ref [] in
                   for j = first_layer to last do
                     let lj = layers.(j) in
-                    match c.groups.((lj.cls * m.buckets) + lj.bucket) with
+                    let key = (lj.cls * m.buckets) + lj.bucket in
+                    match c.groups.(key) with
                     | Some gr when gr.point_count > 1 -> (
+                        (* Adjacent groups of a dashed run are adjacent in the
+                           distances too (packed in group order). *)
                         match !ranges with
-                        | (f, n) :: rest when f + n = gr.point_first ->
-                            ranges := (f, n + gr.point_count) :: rest
-                        | rs -> ranges := (gr.point_first, gr.point_count) :: rs
-                        )
+                        | (f, n, k) :: rest when f + n = gr.point_first ->
+                            ranges := (f, n + gr.point_count, k) :: rest
+                        | rs ->
+                            ranges :=
+                              (gr.point_first, gr.point_count, key) :: rs)
                     | _ -> ()
                   done;
                   if not (List.is_empty !ranges) then begin
@@ -388,12 +488,20 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                       ~width:c.width;
                     let cx, cy = centre c in
                     Line_program.set_centre t.line cx cy;
+                    (match (dash, c.distances) with
+                    | Some _, Some d -> Line_program.bind_distances t.line d
+                    | _ -> ());
                     List.iter
-                      (fun (first, count) ->
+                      (fun (first, count, key) ->
+                        let dash =
+                          match (dash, c.distances) with
+                          | Some d, Some _ -> Some (d, c.dist_shift.(key))
+                          | _ -> None
+                        in
                         (* Bridges end square, so that their casing does not cut
                              across the road they continue. *)
                         Line_program.draw t.line ~butt:(butt l)
-                          ?arrows:(arrows l) ~first ~count ~colour
+                          ?arrows:(arrows l) ?dash ~first ~count ~colour
                           ~half_width:half;
                         incr calls;
                         segments := !segments + count - 1)
