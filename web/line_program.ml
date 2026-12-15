@@ -16,12 +16,18 @@ uniform float u_ppu;           // device pixels per Mercator metre
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
 uniform float u_half_width;    // device pixels
 uniform int u_butt;            // 1: butt caps at the ends of polylines (not at joins)
-uniform highp int u_mode;      // 0: capsule, 1: one-way arrows
+uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule
 uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel)
+uniform highp sampler2D u_dist; // mode 2: (distance along the polyline, its length) per point
+uniform int u_dist_shift;      // mode 2: the texel of point i is i + u_dist_shift
+uniform int u_dist_mask;       // mode 2: the distances texture's width - 1
+uniform int u_dist_wshift;     // mode 2: and its log2
+uniform vec4 u_dash;           // mode 2: (period in device pixels, dash fraction, round, fit)
 out vec2 v_pos;                // position in the segment frame: along, across (pixels)
 flat out float v_len;          // segment length (mode 0) or arrow period (mode 1)
 flat out vec2 v_butt;          // butt flags (mode 0) or (tip, shaft half-width) (mode 1)
 flat out vec4 v_arrow;         // join bisectors (mode 0) or (u0, hh, hl, 1 / hypot(hh, hl)) (mode 1)
+flat out vec2 v_dash;          // mode 2: (pattern phase at the segment's start, period), pixels
 const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
 vec2 point(int i) { return texelFetch(u_points, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy; }
 void main() {
@@ -35,8 +41,10 @@ void main() {
     v_len = 0.0;
     v_butt = vec2(0.0);
     v_arrow = vec4(0.0);
+    v_dash = vec2(0.0, 1.0);
     return;
   }
+  v_dash = vec2(0.0, 1.0);
   vec2 pa = (a - u_centre) * u_ppu;
   vec2 pb = (b - u_centre) * u_ppu;
   vec2 d = pb - pa;
@@ -55,6 +63,7 @@ void main() {
       v_len = 0.0;
       v_butt = vec2(0.0);
       v_arrow = vec4(0.0);
+      v_dash = vec2(0.0, 1.0);
       return;
     }
     float hh = min(0.8 * hw, 0.38 * L);
@@ -70,6 +79,17 @@ void main() {
     v_arrow = vec4(0.5 * L - hl, hh, hl, 1.0 / length(vec2(hh, hl)));
     gl_Position = vec4(p / u_half_viewport, 0.0, 1.0);
     return;
+  }
+  if (u_mode == 2) {
+    // The pattern's phase at a, reduced modulo the period here (small numbers for the
+    // fragments); with fitting, a whole number of periods along the polyline.
+    int j = seg + u_dist_shift;
+    vec2 sl = texelFetch(u_dist, ivec2(j & u_dist_mask, j >> u_dist_wshift), 0).xy;
+    float period = u_dash.x;
+    float lpx = sl.y * u_ppu;
+    if (u_dash.w > 0.5 && lpx > 1e-3) period = lpx / max(1.0, floor(lpx / period + 0.5));
+    float ph = sl.x * u_ppu / period;
+    v_dash = vec2((ph - floor(ph)) * period, period);
   }
   bool has_prev = u_butt == 1 && seg > u_first;
   vec2 prev_pt = has_prev ? point(seg - 1) : vec2(1e30);
@@ -133,9 +153,11 @@ in vec2 v_pos;
 flat in float v_len;
 flat in vec2 v_butt;
 flat in vec4 v_arrow;
+flat in vec2 v_dash;
 uniform vec4 u_colour;  // premultiplied
 uniform float u_half_width;
 uniform highp int u_mode;
+uniform vec4 u_dash;
 out vec4 o_colour;
 void main() {
   if (u_mode == 1) {
@@ -157,8 +179,18 @@ void main() {
   if (v_butt.x < 0.5 && v_pos.x < 0.0) ax = v_pos.x;
   else if (v_butt.y < 0.5 && v_pos.x > v_len) ax = v_pos.x - v_len;
   float d = length(vec2(ax, v_pos.y));
-  float alpha = clamp(u_half_width + 0.5 - d, 0.0, 1.0)
-              - clamp(0.5 - u_half_width - d, 0.0, 1.0);
+  float cover = 1.0;
+  if (u_mode == 2) {
+    // The pattern at the along coordinate clamped to the segment: in the caps (joins)
+    // that of the end point, so both capsules at a vertex agree.
+    float u = v_dash.x + clamp(v_pos.x, 0.0, v_len);
+    float k = abs(u - v_dash.y * floor(u / v_dash.y + 0.5));
+    float hd = 0.5 * u_dash.y * v_dash.y;
+    if (u_dash.z > 0.5) d = length(vec2(max(k - hd, 0.0), d));
+    else cover = clamp(hd - k + 0.5, 0.0, 1.0);
+  }
+  float alpha = (clamp(u_half_width + 0.5 - d, 0.0, 1.0)
+              - clamp(0.5 - u_half_width - d, 0.0, 1.0)) * cover;
   if (alpha <= 0.0) discard;
   o_colour = u_colour * alpha;
 }
@@ -179,18 +211,42 @@ type t = {
   mode : int WebGL.uniformLocation Js.t;
   arrow : [ `vec2 ] WebGL.uniformLocation Js.t;
   colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+  dist_shift : int WebGL.uniformLocation Js.t;
+  dist_mask : int WebGL.uniformLocation Js.t;
+  dist_wshift : int WebGL.uniformLocation Js.t;
+  dash : [ `vec4 ] WebGL.uniformLocation Js.t;
+  empty : WebGL.texture Js.t;
+      (** RG32F, 1 x 1: on texture unit 1 when no distances are bound. *)
   vao : WebGL2.vertexArrayObject Js.t;
   mutable last_width : int;
+  mutable last_dist_width : int;
   mutable last_ppu : float;
   mutable last_w : float;
   mutable last_h : float;
 }
+
+let storage (gl : Gl.ctx) ~width ~capacity =
+  let rows = max 1 ((capacity + width - 1) / width) in
+  let tex = gl##createTexture in
+  gl##bindTexture gl##._TEXTURE_2D_ tex;
+  gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RG32F_ width rows;
+  List.iter
+    (fun (p, v) -> gl##texParameteri gl##._TEXTURE_2D_ p v)
+    [
+      (gl##._TEXTURE_MIN_FILTER_, gl##._NEAREST);
+      (gl##._TEXTURE_MAG_FILTER_, gl##._NEAREST);
+    ];
+  tex
 
 let create (gl : Gl.ctx) =
   let p = Gl.program gl ~name:"line" ~vertex ~fragment in
   let points = Gl.uniform gl p "u_points" in
   gl##useProgram p;
   gl##uniform1i points 0;
+  gl##uniform1i (Gl.uniform gl p "u_dist") 1;
+  gl##activeTexture gl##._TEXTURE1;
+  let empty = storage gl ~width:1 ~capacity:1 in
+  gl##activeTexture gl##._TEXTURE0;
   {
     gl;
     program = p;
@@ -206,8 +262,14 @@ let create (gl : Gl.ctx) =
     mode = Gl.uniform gl p "u_mode";
     arrow = Gl.uniform gl p "u_arrow";
     colour = Gl.uniform gl p "u_colour";
+    dist_shift = Gl.uniform gl p "u_dist_shift";
+    dist_mask = Gl.uniform gl p "u_dist_mask";
+    dist_wshift = Gl.uniform gl p "u_dist_wshift";
+    dash = Gl.uniform gl p "u_dash";
+    empty;
     vao = gl##createVertexArray;
     last_width = 0;
+    last_dist_width = 0;
     last_ppu = nan;
     last_w = nan;
     last_h = nan;
@@ -232,6 +294,9 @@ let use t ~ppu ~w ~h =
   let gl = t.gl in
   gl##useProgram t.program;
   gl##bindVertexArray t.vao;
+  (* A texture on unit 1 whatever is drawn (the sampler is part of the program). *)
+  gl##activeTexture gl##._TEXTURE1;
+  gl##bindTexture gl##._TEXTURE_2D_ t.empty;
   gl##activeTexture gl##._TEXTURE0;
   if ppu <>. t.last_ppu then begin
     gl##uniform1f t.ppu (Js.float ppu);
@@ -252,17 +317,42 @@ let bind_points t ~texture ~width =
     t.last_width <- width
   end
 
+let bind_distances t ~texture ~width =
+  let gl = t.gl in
+  gl##activeTexture gl##._TEXTURE1;
+  gl##bindTexture gl##._TEXTURE_2D_ texture;
+  gl##activeTexture gl##._TEXTURE0;
+  if width <> t.last_dist_width then begin
+    gl##uniform1i t.dist_mask (width - 1);
+    gl##uniform1i t.dist_wshift (width_shift width);
+    t.last_dist_width <- width
+  end
+
+(* The least power of 2 whose square holds [n] texels: a texture of [n] texels wastes
+   less than a row of that width. *)
+let distances_width n =
+  let rec go w = if w * w >= n then w else go (2 * w) in
+  go 1
+
 let set_centre t x y = t.gl##uniform2f t.centre (Js.float x) (Js.float y)
 
-let draw ?(butt = false) ?arrows t ~first ~count ~colour ~half_width =
+type dash = { period : float; fraction : float; round : bool; fit : bool }
+
+let draw ?(butt = false) ?arrows ?dash t ~first ~count ~colour ~half_width =
   let gl = t.gl in
   set_colour gl t.colour colour;
   gl##uniform1i t.butt (if butt then 1 else 0);
-  (match arrows with
-  | Some (spacing, dpr) ->
+  (match (arrows, dash) with
+  | Some (spacing, dpr), _ ->
       gl##uniform1i t.mode 1;
       gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr)
-  | None -> gl##uniform1i t.mode 0);
+  | None, Some (d, shift) ->
+      gl##uniform1i t.mode 2;
+      gl##uniform1i t.dist_shift shift;
+      gl##uniform4f t.dash (Js.float d.period) (Js.float d.fraction)
+        (Js.float (if d.round then 1. else 0.))
+        (Js.float (if d.fit then 1. else 0.))
+  | None, None -> gl##uniform1i t.mode 0);
   gl##uniform1f t.half_width (Js.float half_width);
   gl##uniform1i t.first first;
   gl##uniform1i t.last (first + count - 1);
@@ -274,19 +364,6 @@ let max_width (gl : Gl.ctx) =
   let limit = min 4096 (gl##getParameter gl##._MAX_TEXTURE_SIZE_) in
   let rec pow2 p = if p * 2 <= limit then pow2 (p * 2) else p in
   pow2 1
-
-let storage (gl : Gl.ctx) ~width ~capacity =
-  let rows = max 1 ((capacity + width - 1) / width) in
-  let tex = gl##createTexture in
-  gl##bindTexture gl##._TEXTURE_2D_ tex;
-  gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RG32F_ width rows;
-  List.iter
-    (fun (p, v) -> gl##texParameteri gl##._TEXTURE_2D_ p v)
-    [
-      (gl##._TEXTURE_MIN_FILTER_, gl##._NEAREST);
-      (gl##._TEXTURE_MAG_FILTER_, gl##._NEAREST);
-    ];
-  tex
 
 let upload (gl : Gl.ctx) ~width view n =
   (* FLOAT as a texel type: missing from the binding's pixelType constants. *)

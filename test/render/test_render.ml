@@ -40,6 +40,7 @@ let synthetic () : Map_pack.t =
       extra_px = 2.;
       min_zoom = 12.;
       fade_zoom = 12.5;
+      dash = None;
     }
   in
   {
@@ -117,6 +118,7 @@ let batch32 (b : Map_pack.batch) =
         extra_px = round32 p.extra_px;
         min_zoom = round32 p.min_zoom;
         fade_zoom = round32 p.fade_zoom;
+        dash = p.dash;
       };
   }
 
@@ -256,7 +258,7 @@ let test_extract pbf =
   let expected =
     Array.to_list Style.classes
     |> List.mapi (fun c (cls : Style.style_class) ->
-        List.map (fun (l : Style.layer) -> (c, l)) cls.layers)
+        List.map (fun (l : Style.layer) -> (c, l)) (Style.undashed cls.layers))
     |> List.concat
     |> List.filter (fun (_, (l : Style.layer)) -> l.pass <> Arrows)
   in

@@ -17,7 +17,9 @@
 #   geometry is loaded), with the default budget and with 1 ms;
 # - the coded triangles (M6c) decoded by the Rust wasm decoder and by the OCaml one
 #   (decoder=ocaml), on Monaco and Liechtenstein: pixel for pixel identical (the same
-#   indices).
+#   indices);
+# - Luxembourg: a dashed track (in the Gruenewald, across a shattering cell border) at
+#   dpr 1 and 2.625: dashes and gaps alternating with the pattern's period and share.
 # GL: OSM_NG_GL if set, else the GPU when the browser starts with it, else SwiftShader.
 #
 #   web/test/chunks.sh       (SHOTS=1 also writes the screenshots of web/screenshots/, or of SHOTS_DIR;
@@ -81,6 +83,11 @@ if has('luxembourg.map'):
                    'views': views, 'exact': True})
     suites.append({'kind': 'tiers', 'map': 'data/luxembourg.map', 'full': 3,
                    'views': [['tier1', 6.13, 49.70, 10.9, 1], ['tier2', 6.1300, 49.6116, 13.9, 2]]})
+    # A track (dashes 6 + 3 px) crossing the tier-3 cell border at 6.15234375 E.
+    suites.append({'kind': 'dashes', 'map': 'data/luxembourg.map', 'view': [6.1525, 49.66915, 17], 'colour': [153, 102, 0],
+                   'dash_px': 6, 'gap_px': 3, 'dprs': [1, 2.625],
+                   'path': [[6.151857, 49.669102], [6.152099, 49.669102], [6.152340, 49.669126], [6.152662, 49.669149],
+                            [6.152876, 49.669184], [6.153145, 49.669218]]})
     suites.append({'kind': 'order', 'map': 'data/luxembourg.map', 'view': [6.1300, 49.6116, 14.0], 'size': [1600, 1200],
                    'params': ['', 'chunkbudget=1'], 'max_early': 2, 'min_labels': 8})
 # The Rust decoder against the OCaml one: the same indices, so the same pixels.

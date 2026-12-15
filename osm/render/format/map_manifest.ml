@@ -111,22 +111,28 @@ type t = {
 }
 
 let magic = "OSMMAP\000\000"
-let version = 9
+let version = 10
 let chunk_formats = [ 2; 3 ]
 let page_magic = "OSMMPAGE"
 let page_version = 2
 
 (* Format 2 is written as version 6 (its pages version 1), format 3 as version 7 (pages
    version 2): their chunk records hold the geometry prefix and the tail's hash; format 3
-   with SHA-256/128 hashes as version 8 (pages version 2, as version 7's); and with label
-   sets or icons (points of interest) as version 9. *)
-let version_of ?(extras = false) ~chunk_format ~content_hash () =
+   with SHA-256/128 hashes as version 8 (pages version 2, as version 7's); with label
+   sets or icons (points of interest) as version 9; with dashed strokes as version 10
+   (the extras then optional). *)
+let version_of ?(extras = false) ?(dashes = false) ~chunk_format ~content_hash
+    () =
   match (chunk_format, content_hash) with
-  | 3, Sha256_128 -> if extras then 9 else 8
+  | 3, Sha256_128 -> if dashes then 10 else if extras then 9 else 8
   | _ when extras ->
       invalid_arg
         "Map_manifest: label sets and icons need chunk format 3 with \
          SHA-256/128 hashes"
+  | _ when dashes ->
+      invalid_arg
+        "Map_manifest: dashed strokes need chunk format 3 with SHA-256/128 \
+         hashes"
   | 3, Blake2b_128 -> 7
   | _, Blake2b_128 -> 6
   | f, Sha256_128 ->
@@ -135,6 +141,12 @@ let version_of ?(extras = false) ~chunk_format ~content_hash () =
            f)
 
 let page_version_of_format f = if f = 3 then 2 else 1
+
+(* The versions whose paints hold dashes (slots 10 and 11 of [paints], the flags in slot
+   5 of [layers]); before, those slots were written 0 and are not read. The one place
+   that knows the version number of dashes. *)
+let dashes_in v = v >= 10
+let has_dashes t = Array.exists (fun l -> Option.is_some l.paint.dash) t.layers
 let record_len f = if f = 3 then 9 else 8
 
 (* SHA-256 of "", its first 16 bytes (checked against the Rust SHA-256 by the tests). *)
@@ -267,6 +279,12 @@ let extras_sections e =
 
 let to_bytes t =
   let p = t.layers in
+  let v9 = has_extras t.extras in
+  let file_version =
+    version_of ~extras:v9 ~dashes:(has_dashes t) ~chunk_format:t.chunk_format
+      ~content_hash:t.content_hash ()
+  in
+  let dash l = if dashes_in file_version then l.paint.dash else None in
   let layer_ints =
     i32
       (List.concat_map
@@ -277,7 +295,10 @@ let to_bytes t =
              Map_pack.pass_code l.pass;
              l.z;
              l.bucket;
-             0;
+             (match dash l with
+             | Some d ->
+                 (if d.round then 1 else 0) lor if d.ornament then 2 else 0
+             | None -> 0);
              0;
              0;
            ])
@@ -300,8 +321,8 @@ let to_bytes t =
                 q.extra_px;
                 q.min_zoom;
                 q.fade_zoom;
-                0.;
-                0.;
+                (match dash l with Some d -> d.dash_px | None -> 0.);
+                (match dash l with Some d -> d.gap_px | None -> 0.);
               |])
             (Array.to_list p)))
   in
@@ -396,11 +417,7 @@ let to_bytes t =
       if String.length pg.hash <> hash_len then
         invalid_arg "Map_manifest.to_bytes: page hash")
     pages;
-  let v9 = has_extras t.extras in
-  Container.to_bytes ~magic
-    ~version:
-      (version_of ~extras:v9 ~chunk_format:t.chunk_format
-         ~content_hash:t.content_hash ())
+  Container.to_bytes ~magic ~version:file_version
     ([
        ("frame", Container.F64 (f64 (Map_pack.frame_floats t.frame)));
        ( "background",
@@ -685,11 +702,27 @@ let check t =
         fail "layer %d: bucket %d" i l.bucket;
       if i > 0 && t.layers.(i - 1).z > l.z then
         fail "layer %d: z %d after %d (not sorted)" i l.z t.layers.(i - 1).z;
-      match (l.kind, l.pass) with
+      (match (l.kind, l.pass) with
       | Triangles, Fill | Segments, (Outline | Casing | Inline | Arrows) -> ()
       | _ ->
           fail "layer %d: pass %s does not match its kind" i
-            (Map_pack.pass_name l.pass))
+            (Map_pack.pass_name l.pass));
+      match l.paint.dash with
+      | None -> ()
+      | Some d ->
+          if not (t.chunk_format = 3 && is_sha256 t.content_hash) then
+            fail "layer %d: dashes with chunks of format %d" i t.chunk_format;
+          (match (l.kind, l.pass) with
+          | Segments, (Outline | Casing | Inline) -> ()
+          | _ ->
+              fail "layer %d: a dash on a %s pass" i (Map_pack.pass_name l.pass));
+          if
+            not
+              (Float.is_finite d.dash_px && Float.is_finite d.gap_px
+             && d.dash_px >=. 0. && d.gap_px >. 0.
+              && d.dash_px +. d.gap_px <=. 1024.
+              && (d.dash_px >. 0. || d.round))
+          then fail "layer %d: dash %g, gap %g" i d.dash_px d.gap_px)
     t.layers;
   let next = ref 0 in
   let pages = t.paging.pages in
@@ -883,7 +916,7 @@ let read src =
   let c =
     Container.read ~older ~magic
       ~version:
-        (if file_version >= 5 && file_version <= 8 then file_version
+        (if file_version >= 5 && file_version <= version then file_version
          else version)
       src
   in
@@ -921,6 +954,21 @@ let read src =
     | 4 -> Arrows
     | p -> fail "layer pass %d" p
   in
+  let dash int fl =
+    if not (dashes_in file_version) then None
+    else
+      match (fl 10, fl 11, int 5) with
+      | 0., 0., 0 -> None
+      | dash_px, gap_px, flags when flags land lnot 3 = 0 ->
+          Some
+            {
+              Map_pack.dash_px;
+              gap_px;
+              round = flags land 1 <> 0;
+              ornament = flags land 2 <> 0;
+            }
+      | _, _, flags -> fail "layer flags %d" flags
+  in
   let layers =
     Array.init n (fun i ->
         let int j = Int32.to_int li.{(i * 8) + j}
@@ -938,6 +986,7 @@ let read src =
               extra_px = fl 7;
               min_zoom = fl 8;
               fade_zoom = fl 9;
+              dash = dash int fl;
             };
         })
   in
@@ -1061,7 +1110,11 @@ let read src =
                ~inl:(v 7) )))
   in
   let extras =
-    if file_version < 9 then no_extras
+    if
+      file_version < 9
+      || dashes_in file_version
+         && Option.is_none (Container.find c "label_sets")
+    then no_extras
     else begin
       let ls = Container.f64s c "label_sets"
       and li = Container.i32s c "label_icons" in

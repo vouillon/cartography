@@ -23,6 +23,12 @@
       ({!Line_program.draw}).
     - One-way arrows (pass [Arrows], one-way buckets): {!Line_program.draw}
       [~arrows], over the road's inline, about one per 90 CSS pixels of segment.
+    - Dashed layers ({!Map_format.Map_pack.dash}, {!Map_format.Dash}): when a
+      chunk is uploaded, the distances along its polylines are computed for the
+      groups of the classes with a dashed layer, from the points decoded (the
+      same with both decoders), into a second RG32F texture (8 bytes per point
+      of those groups, counted in {!bytes}); the stroke shader reads them
+      ({!Line_program.draw} [~dash]).
     - A layer with a fade ({!Map_format.Map_pack.opacity}: buildings from zoom
       14) is drawn with its colour's alpha scaled: a uniform, no cost per
       feature. Each chunk's points are relative to its origin: the view centre
@@ -40,8 +46,21 @@ type decoder =
 
 type t
 
-val create : ?decoder:decoder -> Gl.ctx -> Map_format.Map_manifest.t -> t
-(** [decoder]: default [Direct]. *)
+val create :
+  ?decoder:decoder ->
+  ?dashes:bool ->
+  ?dash_fit:bool ->
+  Gl.ctx ->
+  Map_format.Map_manifest.t ->
+  t
+(** [decoder]: default [Direct]. [dashes] (default [true]): the dashed layers
+    dashed, else solid and the ornaments left out (no distances computed).
+    [dash_fit] (default [true]): a whole number of periods per polyline
+    ({!Map_format.Dash}). *)
+
+val dash_stats : t -> float * int * int
+(** Since creation: milliseconds computing distances along lines at upload,
+    their points, and the bytes of their textures. *)
 
 val decoder_name : t -> string
 (** ["wasm"], ["ocaml"] ([Direct]) or ["bytes"]. *)

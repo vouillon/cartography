@@ -8328,6 +8328,84 @@ not redrawn while they load. `dune test`, `chunks.sh`, `smoke.sh` and `offline.s
 **Not verified.** No phone (it was not connected); the phone viewport was emulated in
 desktop Chrome. The load on the machine was not controlled.
 
+## Dashed strokes
+
+December 15, 2026. HEAD 8f40e1c plus this change (`web/README.md`, "Dashed strokes").
+
+**The change.** A stroke layer may carry a dash pattern: dash and gap lengths in CSS
+pixels, round or square ends, and an ornament flag. The pattern is stored in the
+manifest, version 10; the chunks are unchanged. The client computes the distance along
+each line when it uploads a chunk, only for the groups with a dashed layer: per point,
+the distance from the line's first point and the line's length, in an RG32F texture of
+8 bytes a point. The line shader places the pattern from them. The pattern keeps its
+length on the ground within a zoom step, and each line piece gets a whole number of
+periods, so a dash spans each cut between pieces. Restyled: tracks (6 + 3 px),
+footways and paths (3 + 2), steps (2 + 1.5), ferries (6 + 4), boundaries (8 + 3 and
+4 + 3), the casings of road tunnels and railway tunnels (4 + 3); railway ties from zoom
+17 and aerialway ticks from zoom 14 are ornaments, drawn only dashed.
+
+**Bytes.** Luxembourg, Liechtenstein and Monaco, format 3: the `.chunks` and the
+`.mapidx` are byte-identical to before. The manifests grow by 448 bytes each, from the
+ornament layers: Luxembourg 98,184 → 98,632, Liechtenstein 72,200 → 72,648, Monaco
+56,968 → 57,416. Format-2 Monaco (`.map`, `.chunks`) and the map packs of Monaco and
+Liechtenstein are byte-identical.
+
+**Per view.** Luxembourg, 1280×800 at dpr 1, a fresh page per view, one run each,
+release build. "GPU bytes" is the renderer's cache once the view is settled. The
+difference equals the distance textures' bytes in every row. Those textures are as
+wide as the points' (1,024 texels), so each chunk's last row is padded: at the region
+view, 67,797 points need 542 kB and take 770 kB.
+
+| view | zoom | uploads | GPU bytes before | after | distances: points, bytes, ms | upload ms in all, before → after |
+| :-- | --: | --: | --: | --: | :-- | :-- |
+| country | 9.3 | 29 | 4,842,330 | 5,030,746 (+3.9%) | 6,835, 188,416, 1.8 | 12.0 → 14.8 |
+| region | 11.8 | 50 | 7,984,132 | 8,754,180 (+9.6%) | 67,797, 770,048, 7.6 | 17.5 → 26.1 |
+| city | 13.0 | 25 | 3,940,534 | 4,325,558 (+9.8%) | 33,808, 385,024, 2.6 | 12.6 → 12.8 |
+| street | 16.5 | 11 | 1,827,150 | 2,040,142 (+11.7%) | 19,209, 212,992, 3.5 | 7.1 → 11.2 |
+| forest (Grünewald) | 15 | 11 | 1,621,720 | 1,892,056 (+16.7%) | 28,310, 270,336, 4.0 | 6.1 → 9.4 |
+
+Computing the distances takes 0.08 to 0.26 µs a point, 0.06 to 0.36 ms a chunk.
+
+After the merge with main (20fdddd), each distance texture is as wide as the least
+power of 2 whose square holds its points (`Line_program.distances_width`) instead of
+1,024 texels, so its last row wastes less than twice the square root of its points.
+The distance textures then take, by view: country 56,544 bytes (188,416 before),
+region 555,776 (770,048), city 276,992 (385,024), street 156,160 (212,992), forest
+228,864 (270,336); the region's 67,797 points need 542,376. Its GPU bytes are then
+8,539,908, +7.0% on 8f40e1c's 7,984,132 (+9.6% with rows of 1,024). These are the
+same views, on a dev build.
+
+**Frames.** The benchmark mode (`web/test/phone.mjs` attached to a headless Chrome on
+the laptop's GPU, Intel Iris Xe, ANGLE on OpenGL ES), warm. Before is the 8f40e1c
+release site with maps built by the 8f40e1c `osmq`. After is this change's site and
+maps, with dashes and with `dash=0` (solid, no distances). There were 3 rounds, the
+order alternating between rounds. Values are medians of the 3 runs, in ms; GPU is the
+timer-query time per frame. Every run held 60 frames a second (frame p95 16.7 to
+16.8 ms, none dropped), with no error.
+
+| viewport | path | before GPU p50 | after | after `dash=0` | CPU p95 before / after | GPU MB before / after |
+| :-- | :-- | --: | --: | --: | :-- | :-- |
+| 1280×813, dpr 1 | lux-pan | 5.47 | 5.46 | 5.50 | 4.9 / 5.0 | 8.1 / 8.5 |
+| | lux-street | 7.06 | 7.12 | 6.98 | 3.9 / 3.9 | 6.2 / 6.4 |
+| | lux-zoom | 5.82 | 5.83 | 5.81 | 5.1 / 5.2 | 30.2 / 33.1 |
+| 412×915, dpr 2.625 | lux-pan | 5.06 | 4.96 | 5.03 | 4.8 / 4.9 | 6.4 / 7.1 |
+| | lux-street | 7.26 | 7.22 | 7.19 | 3.2 / 3.4 | 6.0 / 6.3 |
+| | lux-zoom | 5.96 | 6.02 | 6.02 | 4.8 / 4.8 | 20.2 / 22.0 |
+
+The differences in GPU time are within 2%, of either sign, and so are the
+differences between rounds. On this GPU the dash pattern's cost in the line shader
+is below what the benchmark resolves: one texture fetch per segment in the vertex
+shader, and a few operations per fragment. The number of draw calls is the same: a dashed
+layer takes the calls it took solid. The distance textures add 0.2 to 2.9 MB
+of GPU memory (3 to 11%) on these paths. That column is noisy: with `dash=0`, which
+computes no distances, two cells differ from before (6.7 and 6.4 MB against 6.4 and
+6.0), from the chunks loaded by the warm-up. The per-view table above is the exact
+figure.
+
+**Not measured.** The phone was not connected, so no phone runs; the phone viewport
+was emulated on the laptop. The load on the machine was not controlled: another agent
+shared it, with a load average of 1 to 4. France was not rebuilt.
+
 ## A kept house number against a point of interest
 
 December 15, 2026. HEAD 9bc2033 plus this patch (HEAD became 5cbdd3f meanwhile, the

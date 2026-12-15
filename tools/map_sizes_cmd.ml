@@ -696,8 +696,8 @@ let map_sizes manifest every dump limit variants values triangles label_variants
     Printf.printf
       "content hashes %s (manifest version %d): the %d chunks read%s %s\n"
       (M.content_hash_name m.content_hash)
-      (M.version_of ~extras:(M.has_extras m.extras) ~chunk_format:m.chunk_format
-         ~content_hash:m.content_hash ())
+      (M.version_of ~extras:(M.has_extras m.extras) ~dashes:(M.has_dashes m)
+         ~chunk_format:m.chunk_format ~content_hash:m.content_hash ())
       !hashed
       (if m.paging.index = "" then ""
        else
@@ -1010,8 +1010,8 @@ let map_index manifest out_dir name page_chunks =
       "wrote %s (%d bytes, version %d, %s) and %s; data file %s (not \
        rewritten: it must be next to the manifest)\n"
       target (Bytes.length root)
-      (M.version_of ~extras:(M.has_extras m.extras) ~chunk_format:m.chunk_format
-         ~content_hash:m.content_hash ())
+      (M.version_of ~extras:(M.has_extras m.extras) ~dashes:(M.has_dashes m)
+         ~chunk_format:m.chunk_format ~content_hash:m.content_hash ())
       (M.content_hash_name m.content_hash)
       (if m.paging.index = "" then "no index file (no tier has pages)"
        else
@@ -1071,8 +1071,8 @@ let index_cmd =
     (Cmd.info "map-index"
        ~doc:
          "Rewrites a chunked map's manifest as version 6 (chunk format 2), 7 \
-          (format 3, BLAKE2b-128 hashes) or 8 (format 3, SHA-256/128 hashes; \
-          the map keeps its hash): a small manifest and an index file of pages \
-          (NAME.mapidx) holding the chunk records of the large tiers. The data \
-          file is not rewritten.")
+          (format 3, BLAKE2b-128 hashes) or 8 (format 3, SHA-256/128 hashes; 9 \
+          with label sets, 10 with dashes; the map keeps its hash): a small \
+          manifest and an index file of pages (NAME.mapidx) holding the chunk \
+          records of the large tiers. The data file is not rewritten.")
     Term.(const map_index $ manifest $ out $ name $ page_chunks)
