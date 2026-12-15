@@ -5,8 +5,6 @@ import argparse
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
-import hashlib
-import io
 import math
 import os
 from pathlib import Path
@@ -18,38 +16,13 @@ from threading import local
 
 import numpy as np
 from osgeo import gdal
+
+from dempack import archive, region_bounds, tile_id, write_archive
 import shards
 
 WORLD = 2 * math.pi * 6378137
-PAGE = 256
-RESIDENT_LIMIT = 16384
-LIMIT = 65535 * PAGE  # u16 root count, at most one run per tile
 MAX_SAMPLES = 32_000_000
-
-
-def tile_id(z, x, y):
-    """XYZ (north at y=0), Hilbert order starting NW, SW, SE, NE at z1."""
-    d = (4**z - 1) // 3
-    for bit in reversed(range(z)):
-        s = 1 << bit
-        rx, ry = int(bool(x & s)), int(bool(y & s))
-        d += s * s * ((3 * rx) ^ ry)
-        if not ry:
-            if rx:
-                x, y = s - 1 - x, s - 1 - y
-            x, y = y, x
-    return d
-
-
-def extent(bbox, z):
-    west, south, east, north = bbox
-    n = 2**z
-
-    def row(lat):
-        return n * (1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2
-
-    return (math.floor(n * (west + 180) / 360), math.floor(row(north)),
-            math.ceil(n * (east + 180) / 360), math.ceil(row(south)))
+WARP_PAD = 256
 
 
 def reduce_axis(grid):
@@ -57,16 +30,6 @@ def reduce_axis(grid):
     # either end so the caller can track the exact world-grid origin.
     return (grid[:-4:2] + 4 * grid[1:-3:2] + 6 * grid[2:-2:2] +
             4 * grid[3:-1:2] + grid[4::2]) * (1 / 16)
-
-
-def region_bounds(bbox, lo, hi):
-    requested = {z: extent(bbox, z) for z in range(lo, hi + 1)}
-    if sum((r-l)*(b-t) for l, t, r, b in requested.values()) > LIMIT:
-        raise ValueError(f"region exceeds {LIMIT} tiles, reduce bounds or zoom")
-    return requested
-
-
-WARP_PAD = 256
 
 
 def glo30_grid(path):
@@ -296,112 +259,6 @@ def pyramid(grid, x0, y0, bounds, lo, requested):
             x0, y0 = (x0+2)//2, (y0+2)//2
 
 
-def stage_tiles(data, blobs):
-    """Write unique D1 payloads once in arrival order, retaining only metadata."""
-    index = {}
-    candidates = {}
-    for key, blob in blobs:
-        if key in index:
-            raise ValueError(f"duplicate DEM tile ID {key}")
-        if len(index) >= LIMIT:
-            raise ValueError(f"region exceeds {LIMIT} tiles")
-        if blob[1] & 1:
-            index[key] = (1 << 63) | int.from_bytes(blob[8:12], "little")
-            continue
-        size = len(blob)
-        if size >= 1 << 19:
-            raise ValueError("D1 blob exceeds 19-bit length")
-        digest = hashlib.sha256(blob).digest()[:16]
-        # Never merge unequal payloads solely because their store keys match.
-        positions = candidates.setdefault((digest, size), [])
-        for pos in positions:
-            data.seek(pos)
-            if data.read(size) == blob:
-                break
-        else:
-            pos = data.seek(0, os.SEEK_END)
-            data.write(blob)
-            positions.append(pos)
-        index[key] = (pos, size, digest)
-    return index
-
-
-def write_directory(out, lo, hi, count, entries, hashes, length):
-    """Keep small packs compatible. Larger packs have independently verifiable leaves."""
-    pages = (len(entries)+PAGE-1)//PAGE
-    paged = count > RESIDENT_LIMIT
-    leaves = 64 + pages * (32 if paged else 16)
-    start = leaves + (len(entries)*36 if paged else len(entries)*16 + len(hashes))
-    out.write(struct.pack("<8sBBHBBHQQQQIIQ", b"DEMPACK1", lo, hi, 256, 2, 6 if paged else 2,
-                          pages, 64, leaves, start, length, count, len(hashes)//16, 0))
-    if not paged:
-        for i in range(0, len(entries), PAGE):
-            n = min(PAGE, len(entries)-i)
-            out.write(struct.pack("<IIII", entries[i][0], i*16, n*16, n))
-        for key, run, ref, _ in entries:
-            out.write(struct.pack("<IIQ", key, run, ref))
-        out.write(hashes)
-        return
-
-    # Each leaf carries the global blob index and content key, including
-    # references to payloads first encountered in a different leaf.
-    def leaf(rows):
-        buf = bytearray()
-        for key, run, ref, index in rows:
-            digest = hashes[index*16:index*16+16] if index is not None else bytes(16)
-            buf.extend(struct.pack("<IIQI16s", key, run, ref, index or 0, digest))
-        return buf
-
-    for i in range(0, len(entries), PAGE):
-        rows = entries[i:i+PAGE]
-        buf = leaf(rows)
-        end = rows[-1][0] + rows[-1][1]
-        out.write(struct.pack("<IIII16s", rows[0][0], end, i*36, len(buf),
-                              hashlib.sha256(buf).digest()[:16]))
-    for i in range(0, len(entries), PAGE):
-        out.write(leaf(entries[i:i+PAGE]))
-
-
-def write_archive(out, blobs, lo, hi, *, scratch=None):
-    """Assemble DEMPACK1 in Hilbert order from a single pass over arbitrary input."""
-    with tempfile.TemporaryFile(dir=scratch) as data:
-        index = stage_tiles(data, blobs)
-        entries, offsets = [], {}
-        hashes = bytearray()
-        length = 0
-        for key in sorted(index):
-            ref = index[key]
-            ordinal = None
-            if isinstance(ref, tuple):
-                pos, size, digest = ref
-                # First occurrence in sorted order determines both the
-                # payload offset and the position in the store key table.
-                if pos not in offsets:
-                    offsets[pos] = (length | size << 44, len(offsets))
-                    hashes.extend(digest)
-                    length += size
-                ref, ordinal = offsets[pos]
-            if entries and entries[-1][0]+entries[-1][1] == key and entries[-1][2] == ref:
-                entries[-1][1] += 1
-            else:
-                entries.append([key, 1, ref, ordinal])
-        write_directory(out, lo, hi, len(index), entries, hashes, length)
-        for pos, (ref, _) in offsets.items():
-            data.seek(pos)
-            size = ref >> 44
-            blob = data.read(size)
-            if len(blob) != size:
-                raise OSError("truncated staged D1 tile")
-            out.write(blob)
-
-
-def archive(blobs, lo, hi):
-    """Convenience wrapper for small in-memory packs."""
-    out = io.BytesIO()
-    write_archive(out, blobs, lo, hi)
-    return out.getvalue()
-
-
 def gradient_squared(grid):
     """Squared slope in metres per texel at the 257 x 257 core vertices."""
     def partial(a):
@@ -626,12 +483,10 @@ def region_args(parser):
     parser.add_argument("--max-zoom", type=int, default=12)
     parser.add_argument("sources", nargs="+")
     args = parser.parse_args()
-    w, s, e, n = args.bbox
-    if not (-180 <= w < e <= 180 and -85.05112878 < s < n < 85.05112878):
-        parser.error("invalid Web Mercator bounds")
-    lo, hi = args.min_zoom, args.max_zoom
-    if not 0 <= lo <= hi <= 15:
-        parser.error("expected 0 <= min-zoom <= max-zoom <= 15")
+    try:
+        region_bounds(args.bbox, args.min_zoom, args.max_zoom)
+    except ValueError as exc:
+        parser.error(str(exc))
     gdal.UseExceptions()
     target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).parent / "target"))
     encoder = target / "release" / "dem"

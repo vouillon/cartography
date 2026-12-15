@@ -9,6 +9,8 @@ import tempfile
 import numpy as np
 from osgeo import gdal
 
+import dempack
+
 
 def build_key(args, encoder, builder):
     """Include input order, GDAL sidecars, planner and codec, independent of job count."""
@@ -16,7 +18,7 @@ def build_key(args, encoder, builder):
     settings = [args.step, args.hybrid_policy, gdal.VersionInfo(), np.__version__,
                 list(map(str, args.sources))]
     digest.update(json.dumps(settings).encode())
-    paths = [builder, Path(__file__), encoder]
+    paths = [builder, Path(__file__), Path(dempack.__file__), encoder]
     for source in args.sources:
         dataset = gdal.Open(str(source))
         paths.extend(Path(p) for p in (dataset.GetFileList() or [source]))

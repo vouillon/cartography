@@ -368,7 +368,7 @@ class Builder(unittest.TestCase):
             self.assertEqual(whole[12, 2048, 2048][1][0, 0], 2.)
             self.assertEqual(whole[12, 2047, 2047][0][-2, -2], 0.)
             spans = [(-0.15, 0.), (0., 0.15)]
-            with patch("build.MAX_SAMPLES", 600**2), patch("build.LIMIT", 5):
+            with patch("build.MAX_SAMPLES", 600**2), patch("dempack.LIMIT", 5):
                 for west, east in spans:
                     for south, north in spans:
                         part = build((west, south, east, north))
@@ -563,7 +563,7 @@ class Builder(unittest.TestCase):
         self.assertEqual(pack[144:192], b"".join(hashlib.sha256(v).digest()[:16] for v in (a, b, c)))
         self.assertEqual(pack[192:], a+b+c)
         # Even equal store keys cannot merge distinct bytes.
-        with patch("build.hashlib.sha256") as digest:
+        with patch("dempack.hashlib.sha256") as digest:
             digest.return_value.digest.return_value = bytes(32)
             self.assertEqual(archive(records, 1, 2)[192:], a+b+c)
         with self.assertRaisesRegex(ValueError, "duplicate DEM tile"):

@@ -366,6 +366,35 @@ With four GPU slots and 32 cached leaves, returning to Steg needed no
 network request. Pinning three pages and four blobs preserved the same
 pixels after reducing the cache budget to zero and stopping the server.
 
+### Extracting a smaller offline pack
+
+Once you have a regional pack, use Python 3 alone to copy the tiles
+covering a smaller rectangle. For example, to reproduce the Swiss
+rectangle above, run
+
+```sh
+python3 dem-rs/extract.py web/data/swiss-region.dempack \
+  --bbox 5.9 45.8 10.5 47.9 --out web/data/swiss-core.dempack
+```
+
+By default the extract keeps every zoom in the source. Use `--min-zoom`
+and `--max-zoom` to narrow that range. The bounds select whole tiles
+at each zoom, just as in `build.py`. The extractor preserves inline
+heights and copies each distinct compressed payload once, including its
+original overlap samples. It needs no GeoTIFFs, GDAL or encoder.
+
+Both current directory formats are supported. The extractor reads the
+full directory of a small pack. For a paged pack it reads the root and
+only the leaves intersecting the requested tile IDs. It verifies those
+leaves and the copied payloads against their stored hashes. Legacy packs
+without hashes are unsupported. Missing tiles, failed checks and write
+errors leave any previous output in place. Allow space for the new pack
+beside the output while it is being written.
+
+Extracting the entire 17,065-tile region reproduced the original file
+byte for byte. An eight-tile extract at `8.42 48.97 8.46 48.99` also
+matched the independent build from the original GeoTIFFs.
+
 ### Building adjoining regions
 
 Use the same ordered source mosaic, maximum zoom, encoder settings and
@@ -726,6 +755,7 @@ The full directory would have been 971,104 bytes before any payload.
 ```sh
 cargo test --offline --manifest-path dem-rs/Cargo.toml
 python3 dem-rs/test_build.py
+python3 dem-rs/test_extract.py
 node dem-rs/tests/pack.mjs web/data/liechtenstein.dempack
 PYTHONPATH=dem-rs python3 dem-rs/tests/paged.py web/data/liechtenstein.dempack web/data/liechtenstein-large.dempack
 node dem-rs/tests/pack.mjs web/data/liechtenstein-large.dempack
