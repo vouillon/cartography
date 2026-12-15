@@ -1168,6 +1168,60 @@ fn corrupt_geometry_chunks() {
     }
 }
 
+/// Frame coordinates past 2^20 metres (France's extent), where a float32
+/// step exceeds 0.1 and several tenths round to the same float: the grid
+/// value found gives back the float bit for bit, and a synthetic pack
+/// 3,000 km wide decodes bit for bit and routes as its monolithic pack.
+#[test]
+fn coordinates_past_2_20_metres() {
+    use cch_build::cch::cells::{Geom, Manifest, grid_f32, grid_of};
+    let mut rng = Rng::new(1800);
+    for _ in 0..200_000 {
+        let n = rng.below_u32(1 << 30) as i64 - (1 << 29);
+        let n = if rng.below_u32(2) == 0 { n } else { n / 64 };
+        let v = grid_f32(n);
+        let m = grid_of(v).unwrap_or_else(|| panic!("{n}: {v} off the grid"));
+        assert_eq!(grid_f32(m as i64).to_bits(), v.to_bits(), "{n}");
+    }
+    assert_eq!(grid_of(-0.0), None);
+    assert_eq!(grid_of(0.05), None);
+    for seed in 0..2u64 {
+        let mut rng = Rng::new(seed + 1810);
+        let sy = synth::pack_grouped(&mut rng, 400, 3.0e6, false, &synth::groups_of_seed(seed));
+        let pack = Pack::from_bytes(&sy.bytes).unwrap();
+        let cp = split(&pack, 60, true);
+        let mf = Manifest::from_bytes(&cp.manifest).unwrap();
+        let mut pts = Vec::new();
+        for ch in 0..mf.chunks() {
+            let Chunk::Geom(q) = mf.chunk_kind[ch] else {
+                continue;
+            };
+            let (b, e) = mf.range(ch);
+            let (buf, len) = boxed(&cp.chunks[b as usize..e as usize]);
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+            let g = Geom::from_bytes(bytes, q as usize, &mf).unwrap();
+            pts.clear();
+            g.edges_xy(0, g.count() as u32, &mut pts).unwrap();
+            let want: Vec<[f32; 2]> = g
+                .edge_id
+                .iter()
+                .flat_map(|&id| pack.points(id))
+                .map(|p| {
+                    let (x, y) = pack.point(p);
+                    [x as f32, y as f32]
+                })
+                .collect();
+            assert_eq!(pts, want, "chunk {q}");
+        }
+        run_all(
+            &format!("synthetic 3000 km {seed}"),
+            &sy.bytes,
+            &[30, u32::MAX],
+            100,
+        );
+    }
+}
+
 /// The Île-de-France cell pack on disk (`$OSM_NG_ROUTING_DATA/idf.rcells`
 /// and `.rchunks`, as `cch cells` wrote them) against its monolithic pack
 /// (`idf.routing`), route by route: strict mode on random subsets of cells

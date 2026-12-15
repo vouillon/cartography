@@ -850,19 +850,31 @@ fn cmd_bench_cells(prefix: &str, o: &[(String, String)]) {
             }
             best = best.min(t.elapsed());
         }
+        // The same snaps alone (the snapping trees are built by now).
+        let mut best_snaps = Duration::MAX;
+        for _ in 0..runs {
+            let t = Instant::now();
+            for i in 0..queries {
+                let (a, b) = (pts[2 * i], pts[2 * i + 1]);
+                let _ = r.snap(0, k, a.0, a.1, f64::INFINITY);
+                let _ = r.snap(1, k, b.0, b.1, f64::INFINITY);
+            }
+            best_snaps = best_snaps.min(t.elapsed());
+        }
         let big_arcs = r
             .manifest()
             .part_cell(big)
             .map_or(0, |c| r.manifest().cell_stats[4 * c + 2]);
         println!(
-            "metric {:<9} customise: first {} (allocates), all cells + T {}, largest cell ({} arcs) + T {}, T only {} (T in full); snap+snap+route {:.1} µs ({found} routes of {queries})",
+            "metric {:<9} customise: first {} (allocates), all cells + T {}, largest cell ({} arcs) + T {}, T only {} (T in full); snap+snap+route {:.1} µs ({found} routes of {queries}), of which snap+snap {:.1} µs",
             names[k],
             ms(first),
             ms(min(&mut full)),
             big_arcs,
             ms(min(&mut one)),
             ms(min(&mut tonly)),
-            best.as_secs_f64() * 1e6 / queries as f64
+            best.as_secs_f64() * 1e6 / queries as f64,
+            best_snaps.as_secs_f64() * 1e6 / queries as f64
         );
     }
     println!(
