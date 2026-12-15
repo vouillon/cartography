@@ -249,7 +249,8 @@ let cells_exn t =
   | Some c -> c
   | None -> invalid_arg "Routing: not a cell pack"
 
-(* A load moves the polyline arena (and may grow the memory): views again. *)
+(* A load may grow the memory: views again (the polyline arena moves only in rt_route,
+   ABI 3). *)
 let load_chunk t chunk (buf : Typed_array.arrayBuffer Js.t) =
   let c = cells_exn t in
   let ptr, len = copy_in t.exports buf in

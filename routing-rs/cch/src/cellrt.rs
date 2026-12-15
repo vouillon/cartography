@@ -834,27 +834,17 @@ impl CellRouter {
                 }
                 let mf: &Manifest = &self.mf;
                 let g = Owned::new(buf, len, |b| Geom::from_bytes(b, q, mf))?;
-                let mut bbox = [
-                    f32::INFINITY,
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                    f32::NEG_INFINITY,
-                ];
-                for p in g.shape_xy.as_chunks::<2>().0 {
-                    bbox = [
-                        bbox[0].min(p[0]),
-                        bbox[1].min(p[1]),
-                        bbox[2].max(p[0]),
-                        bbox[3].max(p[1]),
-                    ];
-                }
-                let mask = g.mask.iter().fold(0, |m, &x| m | x);
+                // The box from the header (the points are checked against
+                // it when decoded).
+                let bbox = g.bbox();
+                let mask = (0..g.count() as u32).fold(0, |m, e| m | g.edge_mask(e));
+                let bytes = len + g.heap_bytes();
                 self.geoms[q] = Some(GeomPart {
                     g,
                     bbox,
                     mask,
                     tree: None,
-                    bytes: len,
+                    bytes,
                 });
                 return Ok(());
             }

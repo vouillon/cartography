@@ -995,8 +995,8 @@ fn incremental_skeleton_equals_full() {
 
 /// The geometry chunks: one per set of parts needing it, stored once (the
 /// same chunk for every group), next to the first part needing it; a part
-/// and the geometry it stores are one byte range; formats 3 and 4 are
-/// refused.
+/// and the geometry it stores are one byte range; formats 3 to 5 are
+/// refused, and so is a manifest naming chunk versions of a later format.
 #[test]
 fn layout_and_version() {
     use cch_build::cch::cells::{GROUP_CELLS, Manifest};
@@ -1067,14 +1067,104 @@ fn layout_and_version() {
                 );
             }
         }
-        // Versions 3 and 4: refused.
-        for v in [3u32, 4] {
+        // Versions 3 to 5: refused.
+        for v in [3u32, 4, 5] {
             let mut old = cp.manifest.clone();
             old[8..12].copy_from_slice(&v.to_le_bytes());
             assert!(
                 matches!(Manifest::from_bytes(&old), Err(cch_build::cch::Error::BadVersion(x)) if x == v)
             );
         }
+        // A later geometry, cell or manifest revision named in `sizes`:
+        // refused from the manifest.
+        use cch_build::cch::cells::{SIZE_GEOM_VERSION, SIZE_MANIFEST_REVISION, SIZE_PART_VERSION};
+        let at = cp
+            .manifest
+            .windows(8)
+            .position(|w| w == b"sizes\0\0\0")
+            .unwrap();
+        let off = u64::from_le_bytes(cp.manifest[at + 32..at + 40].try_into().unwrap()) as usize;
+        for slot in [SIZE_GEOM_VERSION, SIZE_PART_VERSION, SIZE_MANIFEST_REVISION] {
+            let mut later = cp.manifest.clone();
+            later[off + 4 * slot] += 1;
+            assert!(
+                Manifest::from_bytes(&later).is_err(),
+                "sizes[{slot}] + 1 accepted"
+            );
+        }
+    }
+}
+
+/// Geometry chunks (format 6) truncated, extended or with bits flipped:
+/// read and decoded (every edge's points) with an error or some values,
+/// never a panic or an access out of bounds; the intact chunks decode to the
+/// monolithic pack's points, bit for bit.
+#[test]
+fn corrupt_geometry_chunks() {
+    use cch_build::cch::cells::{Chunk, Geom, Manifest};
+    for seed in 0..3u64 {
+        let mut rng = Rng::new(seed + 1700);
+        let sy = synth::pack_grouped(&mut rng, 600, 1000.0, false, &synth::groups_of_seed(seed));
+        let pack = Pack::from_bytes(&sy.bytes).unwrap();
+        let cp = split(&pack, 100, true);
+        let mf = Manifest::from_bytes(&cp.manifest).unwrap();
+        let mut pts = Vec::new();
+        let decode = |b: &[u8], q: usize, pts: &mut Vec<[f32; 2]>| -> Result<(), ()> {
+            let (buf, len) = boxed(b);
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+            let g = Geom::from_bytes(bytes, q, &mf).map_err(|_| ())?;
+            pts.clear();
+            for e in 0..g.count() as u32 {
+                let _ = g.edge_mask(e);
+                g.edges_xy(e, e + 1, pts).map_err(|_| ())?;
+            }
+            Ok(())
+        };
+        let (mut cases, mut refused) = (0, 0);
+        for ch in 0..mf.chunks() {
+            let Chunk::Geom(q) = mf.chunk_kind[ch] else {
+                continue;
+            };
+            let q = q as usize;
+            let (b, e) = mf.range(ch);
+            let good = &cp.chunks[b as usize..e as usize];
+            // Intact: the monolithic pack's points, bit for bit.
+            let (buf, len) = boxed(good);
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+            let g = Geom::from_bytes(bytes, q, &mf).unwrap();
+            pts.clear();
+            g.edges_xy(0, g.count() as u32, &mut pts).unwrap();
+            let mut at = 0;
+            for (i, &id) in g.edge_id.iter().enumerate() {
+                for p in pack.points(id) {
+                    let (x, y) = pack.point(p);
+                    assert_eq!(pts[at], [x as f32, y as f32], "chunk {q} edge {i}");
+                    at += 1;
+                }
+            }
+            assert_eq!(at, pts.len());
+            for round in 0..200 {
+                let mut bad = good.to_vec();
+                match round % 5 {
+                    0 => bad.truncate(rng.below_u32(bad.len() as u32) as usize),
+                    1 => bad.push(rng.below_u32(256) as u8),
+                    _ => {
+                        // Past the header and section table, mostly: the
+                        // payloads.
+                        for _ in 0..1 + rng.below_u32(3) {
+                            let i = rng.below_u32(bad.len() as u32) as usize;
+                            bad[i] ^= 1 << rng.below_u32(8);
+                        }
+                    }
+                }
+                cases += 1;
+                refused += decode(&bad, q, &mut pts).is_err() as usize;
+            }
+        }
+        assert!(
+            cases > 1000 && refused > cases / 4,
+            "{refused} of {cases} refused"
+        );
     }
 }
 

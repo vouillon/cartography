@@ -22,3 +22,14 @@
    %{test}
    %{project_root}/data/monaco-latest.osm.pbf
    %{project_root}/data/liechtenstein-latest.osm.pbf)))
+
+; The cell pack's geometry codec (routing-rs/cch/src/bp32.rs) and the OCaml BP32 write
+; and read the same bytes: the shared fixture.
+
+(test
+ (name test_bp32_fixture)
+ (modules test_bp32_fixture)
+ (libraries map_format)
+ (deps bp32_fixture.txt)
+ (action
+  (run %{test} bp32_fixture.txt)))

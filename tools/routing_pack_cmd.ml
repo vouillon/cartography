@@ -81,7 +81,7 @@ let frame_of db map =
           Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
       | None -> failwith "no filled area to frame the pack: pass --map PACK")
 
-(* The cell pack (format 4) of the pack, by the Rust tool; [kib]: the cells' target
+(* The cell pack (format 6) of the pack, by the Rust tool; [kib]: the cells' target
    size (0: the tool's default). *)
 let run_cells binary pack ~kib =
   let prefix = Filename.remove_extension pack in
@@ -176,7 +176,7 @@ let routing_pack_cmd =
       & opt ~vopt:(Some 0) (some int) None
       & info [ "cells" ] ~docv:"KIB"
           ~doc:
-            "Also write the pack in cells (format 4, M8): FILE.rcells \
+            "Also write the pack in cells (format 6, M8): FILE.rcells \
              (manifest) and FILE.rchunks, next to FILE.routing. Cells of at \
              most about $(docv) KiB each (routing data and geometry); without \
              a value, the tool's default (512 KiB, or a hundredth of the group \

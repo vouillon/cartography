@@ -55,6 +55,11 @@ val build :
 (** {!write} to a temporary file, read back: for tests and small extracts.
     [cch graph ~open_] takes and returns the files' contents. *)
 
+val quantise : float -> float
+(** [quantise v]: the multiple of 0.1 nearest to the frame coordinate [v] (as a
+    float, before its float32 rounding; 0, never -0): the shapes are on this
+    grid, which the cell pack (format 6) stores as integers. *)
+
 val hilbert_order : float array -> float array -> int array
 (** [hilbert_order xs ys]: the indices of the points sorted by the key of an
     order-16 Hilbert curve over their bounding box (ties: by index). *)

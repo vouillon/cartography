@@ -263,7 +263,7 @@ fn cut_options(o: &[(String, String)]) -> cch_build::cells::CutOptions {
     }
 }
 
-/// Cuts a routing pack into cells (format 4): writes OUT.rcells (manifest)
+/// Cuts a routing pack into cells (format 6): writes OUT.rcells (manifest)
 /// and OUT.rchunks; see [`cut_options`].
 fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
     let bytes = map(pack_path);

@@ -392,6 +392,15 @@ let detail_tests () =
   let check name cond = if not cond then failwith name in
   let edges nodes ways = (extract_elements ~nodes ~ways).edges in
   let times ((_, _, _, _, t, _) : edge) = t in
+  (* Shape coordinates on the 0.1 grid; 0, not -0, which the cell pack (format 6)
+     would give back as 0. *)
+  List.iter
+    (fun (v, q) ->
+      let r = Routing_pack.quantise v in
+      check
+        (Printf.sprintf "quantise %g" v)
+        (Int64.equal (Int64.bits_of_float r) (Int64.bits_of_float q)))
+    [ (-0.04, 0.); (0.04, 0.); (-0.06, -0.1); (1234.56, 1234.6); (-7.25, -7.3) ];
   (match
      edges
        [ node 1; node 2; node 3 ]
@@ -553,11 +562,14 @@ let check_routing_pack ~name ~vertices ~edges =
       if (if r = 0 then (s, t) else (t, s)) <> (tails.(a), h) then
         raise (Failure (Printf.sprintf "arc %d: not the edge's ends" a))
     done;
-    (* Shapes: the projected shape of the row, its ends at the vertices. *)
+    (* Shapes: the projected shape of the row on the 0.1 grid, its ends at the
+       vertices. *)
+    let xf lon = f32 (Routing_pack.quantise (Map_pack.x_of_lon frame lon))
+    and yf lat = f32 (Routing_pack.quantise (Map_pack.y_of_lat frame lat)) in
     let vx = Array.make n_nodes 0. and vy = Array.make n_nodes 0. in
     for v = 0 to n_nodes - 1 do
-      vx.(v) <- f32 (Map_pack.x_of_lon frame (Int32.to_int g.lon.{v}));
-      vy.(v) <- f32 (Map_pack.y_of_lat frame (Int32.to_int g.lat.{v}))
+      vx.(v) <- xf (Int32.to_int g.lon.{v});
+      vy.(v) <- yf (Int32.to_int g.lat.{v})
     done;
     for e = 0 to ne - 1 do
       let s, t, lons, lats = rows.(u32 g.edge_rows e) in
@@ -570,9 +582,8 @@ let check_routing_pack ~name ~vertices ~edges =
       List.iteri
         (fun i (lon, lat) ->
           if
-            back.shape_xy.{2 * (first + i)} <> f32 (Map_pack.x_of_lon frame lon)
-            || back.shape_xy.{(2 * (first + i)) + 1}
-               <> f32 (Map_pack.y_of_lat frame lat)
+            back.shape_xy.{2 * (first + i)} <> xf lon
+            || back.shape_xy.{(2 * (first + i)) + 1} <> yf lat
           then raise (Failure "shape point"))
         (List.combine lons lats);
       if

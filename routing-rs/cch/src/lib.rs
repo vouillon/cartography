@@ -53,6 +53,7 @@ extern crate alloc;
 // give the same results). No host API is used: no files, threads or clocks.
 extern crate std;
 
+pub mod bp32;
 pub mod cellrt;
 pub mod cells;
 pub mod customize;

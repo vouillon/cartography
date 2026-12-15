@@ -28,8 +28,11 @@
                                    when the arc runs along e's shape, 1 against it
     shape_first  u32   edges + 1   offsets of each edge's points in shape_xy
     shape_xy     f32   2 per pt    edge shapes (x, y), frame coordinates (Mercator metres
-                                   from the origin, as the map pack's line_xy); the first
-                                   point is the edge's source vertex, the last its target
+                                   from the origin, as the map pack's line_xy) rounded to
+                                   the nearest multiple of 0.1 (the float32 nearest to
+                                   n / 10 for an integer n: the cell pack, format 6,
+                                   stores n); the first point is the edge's source
+                                   vertex, the last its target
     snap_seg     u32   per seg     the segments that can be snapped to, in Hilbert order
                                    of their midpoints: a segment is named by the index in
                                    shape_xy of its first point (its second point is the
@@ -104,24 +107,30 @@ val parse_groups : string -> string array -> int array
     Every profile in exactly one group, every group with a profile.
     @raise Failure otherwise. *)
 
-(** {1 The routing pack in cells (format 5, M8, M10)}
+(** {1 The routing pack in cells (format 6, M8, M10)}
 
     Per profile group, its topology cut along its separator tree into cells
     (contiguous rank ranges of whole subtrees, sized by bytes) and the skeleton
     T above them; the edge geometry in chunks of its own, one per set of parts
     that need it (an edge's part in each group it belongs to), stored once
-    (format 5; format 4 had a copy per group) next to the first part needing it:
-    what the first group fetches together is contiguous, a later group fetches
-    the chunks it shares from there (routing-rs/cch/src/cells.rs documents every
-    section). Two files: the manifest [NAME.rcells], read here, and the chunks
-    [NAME.rchunks], each a byte range given by the manifest, loaded by the
-    runtime ([rt_cells_load]) after a hash check: a part after its geometry
-    chunks, a cell after its group's T. Written by [cch cells PACK.routing NAME]
-    (or [osmq routing-pack --cells]) from a monolithic pack, which stays the
+    (format 5; format 4 had a copy per group) next to the first part needing it,
+    its edges in Hilbert order and its shapes on the 0.1 grid as BP32 deltas
+    (format 6; format 5 had float32 shapes and a segment index): what the first
+    group fetches together is contiguous, a later group fetches the chunks it
+    shares from there (routing-rs/cch/src/cells.rs documents every section). Two
+    files: the manifest [NAME.rcells], read here, and the chunks [NAME.rchunks],
+    each a byte range given by the manifest, loaded by the runtime
+    ([rt_cells_load]) after a hash check: a part after its geometry chunks, a
+    cell after its group's T. Written by [cch cells PACK.routing NAME] (or
+    [osmq routing-pack --cells]) from a monolithic pack, which stays the
     reference. *)
 
 val cells_magic : string
+
 val cells_version : int
+(** 6. The manifest's [sizes] 10 to 12 give the versions of the geometry chunks
+    (6), of the other chunks (5) and the manifest's revision (1); another value
+    is refused (a later format). *)
 
 type cells_manifest = {
   c_frame : Map_pack.frame;

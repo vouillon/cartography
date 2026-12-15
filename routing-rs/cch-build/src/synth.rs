@@ -57,11 +57,14 @@ pub fn pack_grouped(
     shuffle_segments: bool,
     groups: &[u32; 4],
 ) -> Synth {
+    // Coordinates on the 0.1 grid, as osmq routing-pack writes them (cell
+    // pack format 6), before the lengths are measured.
+    let grid = |v: f64| ((v * 10.0).round() / 10.0 + 0.0) as f32;
     let pts: Vec<(f32, f32)> = (0..n)
         .map(|_| {
             (
-                (rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size) as f32,
-                (rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size) as f32,
+                grid(rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size),
+                grid(rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size),
             )
         })
         .collect();
@@ -115,8 +118,8 @@ pub fn pack_grouped(
             let j =
                 |r: &mut Rng| (r.below_u32(2001) as f32 - 1000.0) / 1000.0 * (size as f32 / 200.0);
             let p = (
-                a.0 + (b.0 - a.0) * f + j(rng),
-                a.1 + (b.1 - a.1) * f + j(rng),
+                grid((a.0 + (b.0 - a.0) * f + j(rng)) as f64),
+                grid((a.1 + (b.1 - a.1) * f + j(rng)) as f64),
             );
             s.push(p);
             if rng.below_u32(8) == 0 {
