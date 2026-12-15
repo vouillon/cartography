@@ -45,10 +45,10 @@
 //! # Memory
 //!
 //! Loading a chunk allocates its derived arrays (down index, contribution
-//! arcs, query scratch, snapping tree) and grows the path, polyline and
-//! unpacking buffers to cover every loaded chunk; the first customisation of
-//! a metric on a part allocates its weights (16 bytes per arc). Snapping and
-//! routing allocate nothing.
+//! arcs, query scratch, snapping tree); the first customisation of a metric
+//! on a part allocates its weights (16 bytes per arc). The path, polyline and
+//! unpacking buffers grow with the routes (doubling), not with the loaded
+//! chunks: a route may allocate, and may move the polyline.
 
 use crate::cells::{
     Cell, Chunk, E_SOURCE_LOW, Edges, Geom, Manifest, Skeleton, defaults_from_bytes, hash64,
@@ -530,7 +530,7 @@ impl CellRouter {
                 }
             })
             .collect();
-        let mut r = CellRouter {
+        let r = CellRouter {
             parts: (0..mf.parts()).map(|_| None).collect(),
             geoms: (0..mf.geom_edges.len()).map(|_| None).collect(),
             needed: Vec::with_capacity(mf.cells()),
@@ -557,7 +557,6 @@ impl CellRouter {
             visited: 0,
             mf,
         };
-        r.resize_buffers();
         Ok(r)
     }
 
@@ -780,7 +779,6 @@ impl CellRouter {
                     seg_edge,
                     bytes,
                 });
-                self.resize_buffers();
                 return Ok(());
             }
             Chunk::Defaults(k) => {
@@ -893,7 +891,6 @@ impl CellRouter {
         self.parts[p] = Some(part);
         self.drop_endpoints(p);
         self.invalidate_t(g);
-        self.resize_buffers();
         Ok(())
     }
 
@@ -928,36 +925,9 @@ impl CellRouter {
         Ok(())
     }
 
-    /// Grows the path, polyline and unpacking buffers to cover the loaded
-    /// chunks (never shrinks them).
-    fn resize_buffers(&mut self) {
-        let (mut nodes, mut edges, mut points) = (0usize, 0usize, 0usize);
-        for p in self.parts.iter().flatten() {
-            nodes += p.fwd.len();
-            edges += p.edges().count();
-        }
-        for g in self.geoms.iter().flatten() {
-            points += g.g.shape_xy.len() / 2;
-        }
-        let max_points = self.mf.sizes[crate::cells::SIZE_MAX_EDGE_POINTS] as usize;
-        let grow = |v: &mut Vec<Step>, cap: usize| {
-            if v.capacity() < cap {
-                v.reserve_exact(cap - v.len());
-            }
-        };
-        grow(&mut self.stack, nodes + 2);
-        grow(&mut self.top, 2 * nodes + 2);
-        if self.path.len() < edges + 1 {
-            self.path.resize(edges + 1, PathEdge::default());
-        }
-        let poly = 2 * (points + 2 * max_points + 4);
-        if self.polyline.len() < poly {
-            self.polyline.resize(poly, 0.0);
-        }
-    }
-
-    /// The polyline buffer (`x, y`). Its address changes only when a chunk
-    /// is loaded.
+    /// The polyline buffer (`x, y`; the last route's points first). It grows
+    /// (and moves) only in [`CellRouter::route`], when a route does not fit:
+    /// to twice its size, at least [`POLY_MIN`] points.
     pub fn polyline(&self) -> &[f32] {
         &self.polyline
     }
@@ -1658,11 +1628,9 @@ impl CellRouter {
             return Err(CellError::Route(RouteError::Inconsistent));
         }
         let inconsistent = CellError::Route(RouteError::Inconsistent);
-        let overflow = CellError::Route(RouteError::Overflow);
+        // The stacks and the path grow as needed (doubling): they were sized
+        // to every loaded vertex and edge before.
         fn push(v: &mut Vec<Step>, s: Step) -> Result<(), CellError> {
-            if v.len() == v.capacity() {
-                return Err(CellError::Route(RouteError::Overflow));
-            }
             v.push(s);
             Ok(())
         }
@@ -1714,10 +1682,10 @@ impl CellRouter {
                 top[first..].reverse();
             }
         }
-        let mut n = 0usize;
         let mut stack = core::mem::take(&mut self.stack);
         let mut result = Ok(());
         self.needed.clear();
+        self.path.clear();
         'top: for i in 0..top.len() {
             stack.clear();
             if let Err(e) = push(&mut stack, top[i]) {
@@ -1737,16 +1705,11 @@ impl CellRouter {
                     // Travelling lo → hi when up: along the shape when the
                     // source is the lower end.
                     let along = (src == st.lo) == st.up;
-                    if n == self.path.len() {
-                        result = Err(overflow);
-                        break 'top;
-                    }
-                    self.path[n] = PathEdge {
+                    self.path.push(PathEdge {
                         part: st.part,
                         edge: e,
                         along,
-                    };
-                    n += 1;
+                    });
                     continue;
                 }
                 // The middle vertex, its part, and the two arcs from it.
@@ -1847,7 +1810,7 @@ impl CellRouter {
         {
             return Err(CellError::NeedCell(c));
         }
-        result.map(|_| n)
+        result.map(|_| self.path.len())
     }
 
     /// The cells the last route's unpacking needs, after
@@ -2305,9 +2268,13 @@ impl From<RouteError> for CellError {
     }
 }
 
-/// The polyline being written, bounded by its buffer.
+/// The polyline buffer's least size, in points (once a route was written).
+pub const POLY_MIN: usize = 16384;
+
+/// The polyline being written, growing its buffer (to twice its size, at
+/// least [`POLY_MIN`] points) when it is full.
 struct Poly<'b> {
-    buf: &'b mut [f32],
+    buf: &'b mut Vec<f32>,
     n: usize,
 }
 
@@ -2315,7 +2282,8 @@ impl Poly<'_> {
     #[inline]
     fn push(&mut self, x: f64, y: f64) -> Result<(), CellError> {
         if 2 * self.n + 2 > self.buf.len() {
-            return Err(CellError::Route(RouteError::Overflow));
+            let len = (2 * self.buf.len()).max(2 * POLY_MIN);
+            self.buf.resize(len, 0.0);
         }
         self.buf[2 * self.n] = x as f32;
         self.buf[2 * self.n + 1] = y as f32;
