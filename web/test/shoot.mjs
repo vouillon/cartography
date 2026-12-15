@@ -7,7 +7,7 @@
 //   "shots": [ { "name": "monaco-whole", "query": "pack=data/monaco.pack&hud=0",
 //                "width": 1024, "height": 768, "points": [[7.42, 43.73], ...],
 //                "bench": 20, "evals": ["js expression", ...], "interact": true,
-//                "dpr": 2, "resize": [640, 480] } ] }
+//                "dpr": 2, "resize": [640, 480], "base": "another server (else plan.base)" } ] }
 // For each shot: loads base?query, waits for window.__map.ready, records stats, pixel
 // statistics, project() of the points, console errors, optionally bench(n) frame times,
 // and saves out/name.png. Prints one JSON document. Exit code 2 when no browser works.
@@ -38,7 +38,7 @@ async function interact(cdp, session) {
 }
 
 async function shoot(cdp, shot) {
-  const page = await openPage(cdp, `${plan.base}?${shot.query}`,
+  const page = await openPage(cdp, `${shot.base || plan.base}?${shot.query}`,
     { width: shot.width, height: shot.height, dpr: shot.dpr || 1, timeout_ms: plan.timeout_ms || 120000 });
   const { sessionId, state, errors } = page;
   const result = { name: shot.name, query: shot.query, load_ms: page.load_ms, state, errors };

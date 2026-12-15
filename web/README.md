@@ -1051,6 +1051,27 @@ was decoded and sorted in the frame that took it: 50 to 280 ms at zoom 14 over P
 (`bench/m10-france.md`, "Label order on a change of chunks"). Steps computed are kept,
 so zooming back costs nothing. Labels fade in (200 ms) and out (150 ms). Everything is one draw call.
 
+**Labels near the view** (December 15, 2026). Only the labels of the step shown that are
+near the view have an item (what a drawn label needs: its fade, its image, its place in
+the vertex buffer): those centred within twice their half width of the box the images
+are rasterised for (the view grown by a quarter on each side). Showing a step makes the
+items for a new box around the view; when the view leaves the box, they are made again
+from the step kept (its labels tested against the box without allocating), the labels
+still near keeping their fades. What is drawn in and around the view is what the list
+of every label placed drew (`smoke.sh`, and Paris compared with the build before). At
+zoom 19 over Paris a set of label chunks places about 4,500 labels (a street's name
+repeats along it) for about 120 in the view; showing a step took 70 to 290 ms in one
+frame, mostly a table of every label whose hash (from `Int64.bits_of_float` of the OSM
+id) put most of them in one bucket, and now about 2 ms (at most 7). A label keeps its fade by
+its instance (`Label_place.instance`: the same object, piece and class at the same arc
+length along its path, to the centimetre); before, the arc length was rounded to 32
+slots of the path, and from zoom 20 instances of a long street shared one (52 and 461
+labels at Châtelet at zooms 20.5 and 21.75). `labelStats().placed` and `pois` still
+count the labels placed in the set; `near` counts those with an item; `drawn`,
+`vertices` and `labels()` cover the labels near the view only (before, every repeat of
+a name whose image was in the atlas: thousands off-screen at zoom 19). Measured in
+`bench/m10-france.md`, "Label items limited to the view".
+
 **Density** (`osm/render/label_style.mli`, `labels.mli`): each place has a floor zoom
 by class (city 4, capitals 3, town 7, village 9, suburb 10, hamlet 12, ...) and is shown
 from the least zoom at or above it where no place of higher priority shown then is
@@ -1781,7 +1802,11 @@ zoom and two pans, where a chain given the merged order places as one that sorts
 `web/test/smoke.sh` checks expected texts drawn (`__map.labels()`) in both builds:
 Luxembourg's capital at country zoom and a street at street zoom, Monaco, and the
 synthetic map of many scripts built from `web/test/scripts_map.py` (its docstring gives
-the commands; `web/data/scripts.map`).
+the commands; `web/data/scripts.map`). It also pans Luxembourg at zoom 19 (laptop and
+phone viewports) across the box of the label items without a new set of label chunks,
+then zooms, and checks the labels in and around the view at the last pan stop against a
+page opened there; with `LABELS_REF=DIR` (a site directory of another build, with the
+same maps) it requires the same labels, text, class and position, at every stop.
 
 `web/test/smoke.sh` loads each pack and chunked map of `web/data/` in headless Chrome (SwiftShader
 software GL), and fails on a console or WebGL error, a blank canvas, copied sections,
@@ -1825,8 +1850,8 @@ error otherwise):
 | `readCanvas()` | draws, returns `{ width, height, rgba }` (base64, bottom row first) |
 | `gpuBench(n)` | a promise of `{ ms: [...] }`: GPU time of `n` frames (`EXT_disjoint_timer_query_webgl2`), or `null` |
 | `settled(timeout)` | chunked map: a promise, true once the view's chunks (label chunks included) are loaded, nothing is in flight, the labels of the current zoom's step are shown (laid out by a drawn frame: the hook advances the placement itself, and asks for a frame) and no label is fading |
-| `labels()` | chunked map: the labels drawn, `[text, class, x, y, line]` (CSS pixel of the text's centre, possibly outside the view) |
-| `labelStats()` | chunked map: candidates, placed, drawn, dropped (atlas full), placements (slices of placement work) and their time, layouts, atlas entries, bytes, use, resets and shelves evicted, texts rasterised and measured, and their time; sets of label chunks placed (`jobs`) and, for the last, the time from loaded to shown, its frames and work |
+| `labels()` | chunked map: the labels drawn (those near the view), `[text, class, x, y, line]` (CSS pixel of the text's centre, possibly outside the view) |
+| `labelStats()` | chunked map: candidates, placed (in the set), near (placed near the view: with an item), drawn (near the view), dropped (atlas full), placements (slices of placement work) and their time, layouts, atlas entries, bytes, use, resets and shelves evicted, texts rasterised and measured, and their time; sets of label chunks placed (`jobs`) and, for the last, the time from loaded to shown, its frames and work |
 | `setLabels(b)` | chunked map: labels on or off |
 | `setTier(k)`, `setCacheLimit(mb)`, `setLayering(b)`, `requestLog()`, `decoder` | chunked map: force a tier (-1: by zoom), the cache limit, layering on or off, the requests made (`[first, last, chunks, status, started]`, started in ms of `performance.now()`), the triangle decoder (`wasm`, `ocaml`, `bytes`) |
 | `classes` | style class names |

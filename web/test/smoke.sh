@@ -18,7 +18,13 @@
 # the view are drawn (their visible part; a regression check: the build grows label
 # chunk boxes by their labels' reach for the rarer case of a chunk beyond the margin); one-way arrows drawn at z17.3, none at z15.5;
 # buildings fade in (none of their full colour at z14.02, plenty at 14.6); a small label
-# atlas evicts shelves rather than being emptied.
+# atlas evicts shelves rather than being emptied. Labels near the view (December 15,
+# 2026: only the labels placed near the view have an item, made again when the view
+# leaves their box), on Luxembourg at zoom 19, laptop and phone viewports: pans that leave
+# the box without a new set of label chunks, then zooms; at the last pan stop the labels
+# in and around the view are those of a page opened there. LABELS_REF=DIR (a site
+# directory holding the same maps, e.g. a build of the commit before) also runs the stops
+# on DIR and requires the same labels (text, class, position) at every stop.
 # Prints SKIP and exits 0 when no headless browser starts.
 #
 #   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
@@ -31,11 +37,16 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-smoke-XXXXXX")
 PORT=${PORT:-8765}
 python3 web/serve.py "$SITE" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
-trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
+REF_SERVER=
+if [ -n "${LABELS_REF:-}" ]; then
+  python3 web/serve.py "$LABELS_REF" --port $((PORT + 1)) > "$WORK/http-ref.log" 2>&1 &
+  REF_SERVER=$!
+fi
+trap 'kill $SERVER $REF_SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1
-python3 - "$WORK" "$PORT" "$SITE" <<'PY'
+python3 - "$WORK" "$PORT" "$SITE" "${LABELS_REF:+$((PORT + 1))}" <<'PY'
 import json, os, sys
-work, port, site = sys.argv[1:4]
+work, port, site, ref_port = sys.argv[1:5]
 shots = []
 for name in ['monaco', 'liechtenstein']:
     if os.path.exists(f'{site}/data/{name}.pack'):
@@ -115,6 +126,29 @@ if os.path.exists(f'{site}/data/monaco.routing') and os.path.exists(f'{site}/dat
     # Pan and zoom unchanged with routing on (a drag is not a click).
     shots.append({'name': 'monaco-routing', 'query': 'pack=data/monaco.pack&routing=data/monaco.routing', 'width': 800,
                   'height': 600, 'interact': True, 'evals': ['__map.routing', '__map.routeState().logged']})
+# Labels near the view: the labels drawn in and around the view (a fifth of it on each
+# side, well within the box of the items) after settling at each stop, with the sets of
+# label chunks placed (labelStats().jobs: unchanged over a pan, the items were made again
+# from the step shown).
+near_stops = [[6.1300, 49.6110, 19], [6.1312, 49.6110, 19], [6.1324, 49.6112, 19], [6.1336, 49.6112, 19],
+              [6.1336, 49.6112, 18.6], [6.1310, 49.6110, 17.3], [6.1310, 49.6110, 19.4]]
+near_key = ("(() => { const mx = innerWidth / 5, my = innerHeight / 5; return __map.labels().filter(l => l[2] > -mx && "
+            "l[3] > -my && l[2] < innerWidth + mx && l[3] < innerHeight + my).map(l => l[0] + '|' + l[1] + '|' + "
+            "Math.round(10 * l[2]) / 10 + '|' + Math.round(10 * l[3]) / 10).sort(); })")
+near_walk = (f"(async () => {{ const k = {near_key}; const out = []; for (const v of {json.dumps(near_stops)}) {{ "
+             "__map.setView(...v); await __map.settled(60000); out.push([v, __map.labelStats().jobs, k()]); } return out; })()")
+near_here = f"(async () => {{ await __map.settled(60000); return {near_key}(); }})()"
+if os.path.exists(f'{site}/data/luxembourg.map'):
+    for dev, w, h, dpr in [('laptop', 1280, 800, 1), ('phone', 411, 788, 2.625)]:
+        for ref, base in [('', None)] + ([('-ref', f'http://127.0.0.1:{ref_port}/')] if ref_port else []):
+            v = ','.join(map(str, near_stops[0]))
+            shot = {'name': f'luxembourg-near-{dev}{ref}', 'query': f'map=data/luxembourg.map&routing=0&view={v}',
+                    'width': w, 'height': h, 'dpr': dpr, 'evals': [near_walk]}
+            if base: shot['base'] = base
+            shots.append(shot)
+        v = ','.join(map(str, near_stops[3]))
+        shots.append({'name': f'luxembourg-near-{dev}-direct', 'query': f'map=data/luxembourg.map&routing=0&view={v}',
+                      'width': w, 'height': h, 'dpr': dpr, 'evals': [near_here]})
 json.dump({'base': f'http://127.0.0.1:{port}/', 'out': work, 'tmp': work, 'timeout_ms': 120000, 'shots': shots},
           open(f'{work}/plan.json', 'w'))
 if not shots:
@@ -198,6 +232,24 @@ for r in d['results']:
             if n.endswith('buildings-14.02') and (v or 0) > 50: problems.append(f'buildings at z14.02: {v} pixels')
             if n.endswith('buildings-14.6') and not (v or 0) > 5000: problems.append(f'buildings at z14.6: {v} pixels')
             print(f'     {v} pixels of the colour')
+    if '-near-' in r['name'] and not r['name'].endswith(('-direct', '-ref')):
+        walk = list((r.get('evals') or {}).values())[0] or []
+        res = {x['name']: x for x in d['results']}
+        direct = list((res.get(r['name'] + '-direct', {}).get('evals') or {}).values())
+        ref = list((res.get(r['name'] + '-ref', {}).get('evals') or {}).values())
+        if len(walk) != 7 or not all(len(x[2]) > 0 for x in walk): problems.append(f'stops without labels: {[(x[0], len(x[2])) for x in walk]}')
+        else:
+            kept = sum(1 for i in range(1, 4) if walk[i][1] == walk[i - 1][1])
+            if kept == 0: problems.append(f'every pan stop placed a new set (jobs {[x[1] for x in walk]}): the items never made again')
+            if not direct or direct[0] != walk[3][2]:
+                a, b = set(walk[3][2]), set(direct[0] if direct else [])
+                problems.append(f'last pan stop differs from a page opened there: {sorted(a - b)[:5]} / {sorted(b - a)[:5]}')
+            if ref:
+                for (v, _, la), (_, _, lb) in zip(walk, ref[0] or []):
+                    if la != lb:
+                        problems.append(f'{v}: labels differ from LABELS_REF: {sorted(set(la) - set(lb))[:5]} / {sorted(set(lb) - set(la))[:5]}')
+            print(f"     labels in and around the view at the stops: {[len(x[2]) for x in walk]}; {kept} of 3 pans without a new set"
+                  + (f"; the same as LABELS_REF at {len(walk)} stops" if ref and not any('LABELS_REF' in p for p in problems) else ''))
     if r['name'] == 'monaco-routing':
         e = r.get('evals') or {}
         if e.get('__map.routing') is not True: problems.append('routing not enabled')

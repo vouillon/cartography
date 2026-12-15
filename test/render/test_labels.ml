@@ -1284,9 +1284,121 @@ let test_two_pass () =
     && P.icon_box { c with text = "" } 0. 0. = (-8.5, -8.5, 8.5, 8.5))
     ""
 
+(* Instances (December 15, 2026): a long street's name repeated along it, from zoom 18.5
+   to 21.75 (the client keeps fades by instance). At every step its instances have
+   distinct values; one kept in place from a step to the next keeps its value, as does
+   the same candidate in another set. The client's former key (the position rounded to
+   32 slots of the path) gave one to several instances. *)
+let test_instances () =
+  let street =
+    cand ~id:1_234_567_890 ~osm_type:1 ~piece:2 ~cls:3 ~line:true ~width:120.
+      ~height:14. ~repeat:300. ~text:"Rue de Rivoli" [ 0.; 2000.; 4000. ]
+      [ 0.; 0.; 0. ]
+  in
+  let other =
+    cand ~id:7 ~line:true ~width:60. ~text:"other" [ 0.; 0. ] [ 300.; 900. ]
+  in
+  let base = 18.5 in
+  let steps c =
+    Array.init 14 (fun k ->
+        Option.get (P.advance c k ~continue:(fun () -> true)))
+  in
+  let alone = steps (P.chain ~base [| street |] [| (0., infinity) |]) in
+  let in_set =
+    steps
+      (P.chain ~base [| other; street |] [| (0., infinity); (0., infinity) |])
+  in
+  let distinct = ref true and shared_slots = ref 0 and most = ref 0 in
+  Array.iter
+    (fun (placed : P.placed array) ->
+      let v = Array.map P.instance placed in
+      Array.sort Int.compare v;
+      for i = 1 to Array.length v - 1 do
+        if v.(i) = v.(i - 1) then distinct := false
+      done;
+      let slots =
+        Array.map
+          (fun (p : P.placed) ->
+            int_of_float (Float.round (p.s /. 4000. *. 32.)))
+          placed
+      in
+      Array.sort Int.compare slots;
+      for i = 1 to Array.length slots - 1 do
+        if slots.(i) = slots.(i - 1) then incr shared_slots
+      done;
+      most := max !most (Array.length placed))
+    alone;
+  check
+    (Printf.sprintf
+       "instances: distinct at every step (up to %d of one street; the former \
+        32 slots shared by %d)"
+       !most !shared_slots)
+    (!distinct && !most > 32 && !shared_slots > 0)
+    "";
+  let kept = ref 0 and same = ref true in
+  for k = 1 to Array.length alone - 1 do
+    Array.iter
+      (fun (q : P.placed) ->
+        Array.iter
+          (fun (p : P.placed) ->
+            if Float.abs (p.s -. q.s) < 1e-6 then begin
+              incr kept;
+              if P.instance p <> P.instance q then same := false
+            end)
+          alone.(k - 1))
+      alone.(k)
+  done;
+  check
+    (Printf.sprintf "instances: kept from a step to the next, the same (%d)"
+       !kept)
+    (!same && !kept >= 13)
+    "";
+  let set_same = ref true in
+  Array.iteri
+    (fun k (placed : P.placed array) ->
+      let mine =
+        Array.of_list
+          (List.filter_map
+             (fun (p : P.placed) ->
+               if p.cand = 1 then Some (P.instance p) else None)
+             (Array.to_list in_set.(k)))
+      and alone = Array.map P.instance placed in
+      Array.sort Int.compare mine;
+      Array.sort Int.compare alone;
+      if
+        not
+          (Array.length mine = Array.length alone
+          && Array.for_all2 Int.equal mine alone)
+      then set_same := false)
+    alone;
+  check "instances: the same street in another set, the same" !set_same "";
+  let renamed = { street with priority = 9; text = "x"; xs = [| 1. |] } in
+  let ids = List.init 5000 (fun i -> { street with id = 1.2e10 +. float i }) in
+  let buckets = Array.make 4096 0 in
+  List.iter
+    (fun c ->
+      let h = P.label_hash c in
+      buckets.(h land 4095) <- buckets.(h land 4095) + 1)
+    ids;
+  let fullest = Array.fold_left max 0 buckets in
+  check
+    (Printf.sprintf
+       "same label: by object, piece and class; hash spread (5,000 ids from \
+        1.2e10: at most %d in one of 4,096 buckets)"
+       fullest)
+    (P.same_label street renamed
+    && P.label_hash street = P.label_hash renamed
+    && (not (P.same_label street { street with piece = 1 }))
+    && (not (P.same_label street { street with cls = 4 }))
+    && (not (P.same_label street { street with id = street.id +. 1. }))
+    && List.for_all (fun c -> P.label_hash c >= 0) ids
+    && fullest <= 8)
+    ""
+
 let () =
   test_placement ();
   test_chain ();
+  test_instances ();
   test_two_pass ();
   test_format ();
   test_format_v2 ();

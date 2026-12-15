@@ -627,6 +627,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                            ("placed", float s.placed);
                            ("poiCandidates", float s.poi_candidates);
                            ("pois", float s.pois);
+                           ("near", float s.near);
                            ("drawn", float s.drawn);
                            ("dropped", float s.dropped);
                            ("placements", float s.placements);

@@ -1251,6 +1251,24 @@ let chain ?under ?measure ?min_size ?order ~base cands zooms =
 
 let candidates c = c.all
 
+(* Centimetres: instances of a candidate are [repeat] pixels apart, metres at any zoom;
+   one kept from a step to the next has the arc length [(s * ppu) / ppu], equal up to
+   rounding errors far below a centimetre. *)
+let instance (p : placed) = int_of_float (Float.round (p.s *. 100.))
+
+let same_label a b =
+  a.osm_type = b.osm_type && Float.equal a.id b.id && a.piece = b.piece
+  && a.cls = b.cls
+
+(* Integer arithmetic only (no [Int64], no boxed float), within 31 bits (wasm): the id
+   (an integer below 2^53) by its low 30 bits and the rest. *)
+let label_hash c =
+  let lo = int_of_float (Float.rem c.id 1073741824.)
+  and hi = int_of_float (c.id /. 1073741824.) in
+  let mix h x = h * 16777619 lxor x in
+  mix (mix (mix (mix (mix 2166136 c.osm_type) lo) hi) c.piece) c.cls
+  land max_int
+
 let level ~base zoom =
   max 0 (int_of_float (Float.floor (((zoom -. base) /. step) +. 1e-9)))
 

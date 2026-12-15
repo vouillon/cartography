@@ -7901,3 +7901,125 @@ worst label update is the slowest `Label_layer.update` in one frame.
 
 Not verified: no phone (the phone was not connected); the phone viewport was emulated in
 desktop Chrome. The load on the machine was not controlled.
+
+## Label items limited to the view
+
+December 15, 2026. HEAD eb5bbcc plus this patch. Profiling a pan at about zoom 19 over
+Paris showed time in `fresh`, in `Label_layer.apply` (`web/label_layer.ml`).
+
+**What it was.** `apply` runs in one frame, outside the 4 ms budget, each time a step of
+a set of label chunks is shown. It made an item (fade state) for every label placed in
+the set. At zoom 19 the label chunks are much larger than the view and a street's name
+repeats along it: about 4,500 labels placed for about 120 in the view (1280×800).
+`apply` built a hash table of the previous items, then looked up each new label in it.
+The hash mixed the OSM id through `Int64.bits_of_float`, truncated to 31 bits in
+WebAssembly. Ids are integer-valued floats, so those bits carried almost nothing. On the
+z19 pan, a table of one step's 5,004 keys had 3,544 in its fullest bucket, and the
+table of previous items had 441, so the lookups were nearly quadratic. That table and
+`fresh` took 85% to 96% of an `apply` (the table below). The other walks over every item
+(layout with a ribbon for each line label, stats, rasterise, contour test) cost 1.5 to
+3 ms per frame at p95.
+
+The fade key also rounded a line label's arc length to 32 slots of its path. With more
+than 32 repeats, instances shared a key and their fades were mixed. Not seen at zoom 19
+on these paths; at Châtelet, 52 of 4,418 labels placed shared a key at zoom 20.5 and 461
+of 6,147 at 21.75.
+
+**The change.**
+- Only the labels near the view have an item. "Near" means centred within twice their
+  half width of the raster box, which is the view grown by a quarter on each side. The
+  step shown is kept: the labels placed and the chains' candidates.
+- Showing a step makes items for a new box around the view. When the view leaves the
+  box, items are made again from the kept step. The step's labels are tested against
+  the box without allocation; labels still near keep their item. On the pans this took
+  at most 0.6 ms. On a pan at zoom 21.75 at Châtelet, with 7,000 labels placed for 16
+  to 31 near the view, it took at most 0.7 ms.
+- A label keeps its fade by its instance (`Label_place.instance`, `same_label`,
+  `label_hash`): the same object, piece and class at the same arc length, in
+  centimetres. When the zoom step changes, a kept instance has the same arc length up to
+  float rounding. A new instance is at a new place and fades in. The hash uses integers
+  only, and on the z19 pan its fullest bucket holds 4 or 5 items.
+- When the view crosses the box, labels of the kept step that enter it show as before:
+  faded in from the time the step was shown, or from the time their image is drawn.
+- `placed` and `pois` (`labelStats`, the HUD, the benchmark) still count the labels
+  placed in the set, computed once per step. A new `near` counts the items. `drawn`,
+  `vertices` and `labels()` now count only labels near the view.
+- Layout no longer marks the atlas images of labels far from the view as used. When the
+  atlas is full, those images can now be evicted. A label coming back is then
+  rasterised again and fades in, as one whose image was never drawn.
+
+**Same labels.**
+- At 13 stops on idf-v3 (the map the user runs), both builds give the same list of
+  labels drawn in and around the view, as text, class and position to 0.1 px. The stops
+  are a z19 pan at Châtelet, zooms 18.6 to 21.75, 14.2 and 16.6, at 1280×800 and at
+  411×788 ×2.625. The before page is eb5bbcc in a release build. `placed` is equal at
+  every stop.
+- `web/test/smoke.sh` now pans Luxembourg at zoom 19 across the box without a new set,
+  then zooms. With `LABELS_REF` set to the eb5bbcc site, the 7 stops are identical on
+  both viewports. A build that skips the remaking of the items fails that check at 6
+  stops.
+- `test_labels` checks the instances. Along one 4 km street from zoom 18.5 to 21.75 (up
+  to 232 instances at one step), values are distinct. They stay equal when an instance
+  is kept across a step (1,038 times), or when the street sits in another set. The old
+  32 slots were shared 819 times.
+
+**Before and after.** Headless Chrome on the laptop (GPU, release builds), idf-v3. Runs
+used benchmark mode, warm (the path walked and loaded once, then measured), with
+`store=0`. Paths, 480 frames:
+- `pan19`: 2.3420 → 2.3520 E at zoom 19, around 48.86 N;
+- `pan17`: 2.335 → 2.365 E at zoom 17;
+- `pan14`: 2.30 → 2.40 E at zoom 14;
+- `paris-zoom`: the benchmark path.
+
+Each cell is the range over three rounds, before and after interleaved, at a load
+average of 1.1 to 3.9. Both pages carried the same timing instrumentation. Apply times
+cover `apply` including the `rasterise` it calls. The "old table" column covers the
+previous labels near the new box in the new code. "Other label work per frame" is the
+label layer outside placement: `update` minus the chain's work, plus the contour test,
+layout, `animating` and `stats`. At zoom 14 it is mostly preparing new sets. The last
+column sums `labelCpuMs`, every label update and draw over the walk.
+
+| run | page | placed | items made | steps shown per s | apply ms p50 / max | old table / fresh / dying / rasterise, ms p50 | other label work per frame, ms p95 / max | frame CPU p95 / max, ms | label main-thread ms in all |
+| :-- | :-- | --: | --: | --: | :-- | :-- | :-- | :-- | --: |
+| pan19, 1280×800 | before | 4,492 | 4,492 | 1.8 | 87.1–91.1 / 113.7–127.5 | 30.0–31.4 / 53.8–58.5 / 0.2–0.3 / 1.3–1.4 | 2.3 / 8.6–11.1 | 6.8–7.3 / 117.8–132.9 | 1,800–1,920 |
+| | after | 4,492 | 334–336 | 2.0 | 1.7–1.9 / 5.9–7.1 | 0.3 / 0.3 / 0.0 / 1.0–1.2 | 0.4 / 5.4–6.4 | 4.8–4.9 / 17.2–20.7 | 465–479 |
+| pan19, 411×788 ×2.625 | before | 4,138 | 4,138 | 1.7–1.8 | 70.5–77.1 / 97.4–105.3 | 24.6–26.2 / 43.9–49.7 / 0.2 / 1.5–1.6 | 3.0 / 12.2–13.2 | 6.3–6.7 / 102.7–112.0 | 1,601–1,612 |
+| | after | 4,138 | 128 | 1.9–2.0 | 1.5–1.7 / 4.4–4.7 | 0.2 / 0.2–0.3 / 0.0 / 1.0–1.1 | 1.2 / 5.9–6.2 | 4.6–4.8 / 20.1–22.9 | 411–463 |
+| pan17, 1280×800 | before | 2,459–2,497 | 2,459–2,497 | 6.2–6.5 | 26.6–27.3 / 41.4–51.6 | 8.9–9.3 / 16.2–16.7 / 0.1–0.2 / 0.9 | 1.9–2.3 / 8.4–11.0 | 32.1–32.5 / 47.4–61.1 | 2,381–2,497 |
+| | after | 2,459–2,516 | 723–724 | 6.9–7.0 | 1.2–1.4 / 2.4–5.8 | 0.3 / 0.3 / 0.0 / 0.5–0.7 | 0.8–0.9 / 7.5–10.4 | 5.2–6.0 / 11.2–14.7 | 843–959 |
+| pan17, 411×788 ×2.625 | before | 1,999–2,002 | 1,999–2,002 | 7.0–7.1 | 15.1–15.5 / 20.2–21.9 | 4.8–5.0 / 8.1–8.7 / 0.1 / 1.2–1.6 | 1.5–1.6 / 6.5–8.6 | 19.2–20.4 / 25.2–29.5 | 1,615–1,701 |
+| | after | 1,999–2,002 | 265 | 7.0–7.3 | 1.4–1.5 / 5.1–5.7 | 0.2 / 0.2 / 0.0 / 1.0 | 0.5–0.6 / 6.6–7.8 | 5.0–5.5 / 11.1–14.1 | 715–750 |
+| pan14, 1280×800 | before | 246–249 | 246–249 | 6.6–8.0 | 1.3–1.6 / 3.4–5.6 | 0.1 / 0.1 / 0.0 / 0.4–0.5 | 7.2–7.4 / 10.1–10.9 | 12.9–13.8 / 16.2–25.9 | 2,597–2,643 |
+| | after | 244–247 | 240–243 | 6.0–7.6 | 1.4–1.5 / 5.0–5.5 | 0.1 / 0.1 / 0.0 / 0.4–0.5 | 6.1–7.1 / 12.0–14.8 | 13.1–15.6 / 18.7–40.5 | 2,558–2,673 |
+| pan14, 411×788 ×2.625 | before | 134 | 134 | 18.5–19.6 | 1.1 / 5.6–6.6 | 0.0 / 0.0 / 0.0 / 0.7 | 4.1–4.2 / 7.0–8.4 | 7.4–7.6 / 14.2–15.8 | 1,590–1,678 |
+| | after | 134 | 121–122 | 19.0–21.0 | 0.9–1.1 / 5.3–5.4 | 0.1 / 0.0 / 0.0 / 0.5–0.6 | 4.1–4.3 / 7.4–11.7 | 7.5–7.6 / 13.1–19.5 | 1,534–1,646 |
+| paris-zoom, 1280×800 | before | 444–445 | 444–445 | 7.4–7.7 | 1.3–1.7 / 4.9–5.2 | 0.1 / 0.2 / 0.0 / 0.9–1.6 | 5.0–5.3 / 7.0–9.0 | 7.5–8.0 / 15.1–15.9 | 1,170–1,193 |
+| | after | 445 | 207 | 7.1–7.7 | 1.3–1.7 / 4.8–5.5 | 0.1 / 0.1 / 0.0 / 0.9–1.7 | 4.6–4.7 / 5.6–8.7 | 6.8–7.5 / 13.1–14.0 | 1,054–1,078 |
+| paris-zoom, 411×788 ×2.625 | before | 166–197 | 166–197 | 10.7–11.7 | 0.7–0.8 / 6.0–7.1 | 0.0–0.1 / 0.1 / 0.0 / 0.5–0.6 | 4.5–4.6 / 7.3–8.5 | 7.6–8.4 / 14.5–18.7 | 820–896 |
+| | after | 166–177 | 96–97 | 11.6–12.1 | 0.6 / 5.5–6.5 | 0.1 / 0.0 / 0.0 / 0.4–0.5 | 4.2 / 6.0–7.2 | 7.2–7.7 / 14.5–15.3 | 750–803 |
+
+**Reading the table.**
+- At zoom 19 the cost of showing a step falls from 70–91 ms at the median (98–128 ms at
+  worst, one frame) to under 2 ms. The worst frame of the pan falls from 103–133 to
+  17–23 ms. What remains in that frame is the chain's own work: 12 to 16 ms in the first
+  frames of the walk, where the 12 ms budget applies on both pages. The labels'
+  main-thread time over the walk falls by about three quarters.
+- At zoom 17 a step is shown 6 to 7 times a second. The apply drops from 15–27 ms to
+  1.2–1.5 ms at the median, and frame CPU p95 from 19–33 to 5–6 ms.
+- Zoom 14 and paris-zoom place few more labels than are near the view. They stay
+  unchanged within run-to-run variation. A trial run once measured the z19 apply at
+  200 ms at the median, under a higher load.
+- Without instrumentation (the final build against eb5bbcc, two interleaved rounds),
+  frame CPU p95 / max in ms:
+  - pan19 1280×800: 6.5–6.7 / 132–149 before, 4.6–7.9 / 15–19 after; dropped frames
+    66–71 before, 0 after.
+  - pan19 phone: 6.6–7.0 / 111 before, 4.6–4.7 / 14–22 after; dropped frames 51–54
+    before, 0 after.
+  - paris-zoom: 7.4–8.1 / 14.5–15.4 before, 6.9–9.1 / 13.0–16.3 after.
+  - pan14 phone: 6.9–7.5 / 15.5–15.9 before, 7.3–7.4 / 14.5–16.8 after.
+  - pan14 1280×800: 13.4 / 22–28 before, 14.6–16.3 / 32–34 after. Two more pairs gave
+    a p95 of 13.6 and 18.8 after, against 19.6 and 18.4 before. Within the noise at that
+    zoom; no regression shown.
+
+Not verified: no phone (the phone was not connected); the phone viewport was emulated in
+desktop Chrome. The load on the machine was not controlled.

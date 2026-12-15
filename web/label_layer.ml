@@ -2,18 +2,6 @@ open Js_of_ocaml
 open Map_format
 module P = Label_place
 
-module Key_tbl = Hashtbl.Make (struct
-  type t = int * float * int * int * int
-
-  let equal (a, b, c, d, e) (a', b', c', d', e') =
-    a = a' && Float.equal b b' && c = c' && d = d' && e = e'
-
-  let hash (a, b, c, d, e) =
-    a
-    lxor (Int64.to_int (Int64.bits_of_float b) * 31)
-    lxor (c * 997) lxor (d * 31_051) lxor (e * 961_651)
-end)
-
 let vertex =
   {|#version 300 es
 uniform vec2 u_centre;     // view centre - reference point, frame metres
@@ -74,11 +62,6 @@ void main() {
 
 module Int_tbl = Hashtbl.Make (Int)
 
-type cand = {
-  c : P.candidate;  (** Its size measured by the job. *)
-  total_m : float;  (** Path length. *)
-}
-
 (* The candidates of a label chunk (those of its pass), decoded once and kept while the
    chunk is in the set (or in the set being prepared); never measured (a chain measures
    copies). *)
@@ -86,15 +69,10 @@ type chunk = {
   labels : Map_labels.t;  (** The chunk decoded from (physically). *)
   ranked : P.ranked_chunk;  (** Its candidates and their order. *)
   chunk_zooms : (float * float) array;
-  chunk_total : float array;  (** Path lengths. *)
 }
 
 (* The candidates of one pass of a set, its chunks' in the set's order. *)
-type pass = {
-  ranking : P.ranking;
-  zooms : (float * float) array;
-  total : float array;
-}
+type pass = { ranking : P.ranking; zooms : (float * float) array }
 
 (* The candidates of one set of label chunks, placed by the chain of steps
    ({!Label_place.chain}), a few candidates at a time, each measured when first tried;
@@ -133,19 +111,42 @@ type prep = {
   mutable prep_frames : int;
 }
 
+(* The labels of the step shown: all those placed in the set of chunks. Only those near
+   the view have an item ([items]); kept to make them again when the view leaves the
+   box they were made for. *)
+type step = {
+  of_job : job;  (** Its chains' candidates, as measured. *)
+  own_placed : P.placed array;
+  poi_placed : P.placed array;
+  mutable at : float;  (** When it was shown (ms since [base]). *)
+}
+
+(* A label placed near the view. *)
 type item = {
-  cand : cand;
+  c : P.candidate;  (** As the chain measured it. *)
   p : P.placed;
-  key : int * float * int * int * int;
+  rank : int;
+      (** Its index in the labels of the step shown ([own_placed], then
+          [poi_placed]); -1 fading out. *)
+  instance : int;  (** {!Label_place.instance}. *)
   mutable t0 : float;  (** Start of the fade (ms since [base]). *)
   dir : float;  (** 1 fading in or shown, -1 fading out. *)
 }
+
+(* Items by label instance (the fades kept from one step to the next). *)
+module Item_tbl = Hashtbl.Make (struct
+  type t = item
+
+  let equal a b = a.instance = b.instance && P.same_label a.c b.c
+  let hash a = ((P.label_hash a.c * 31) + a.instance) land max_int
+end)
 
 type stats = {
   candidates : int;
   placed : int;
   poi_candidates : int;
   pois : int;
+  near : int;
   drawn : int;
   dropped : int;
   placements : int;
@@ -195,14 +196,19 @@ type t = {
   mutable last_own : P.ranking option;  (** Of the last job made. *)
   mutable last_pois : P.ranking option;
   mutable shown : (int list * int) option;  (** The job and step of [items]. *)
+  mutable step : step option;  (** Its labels. *)
+  mutable n_placed : int;  (** In [step], points of interest apart. *)
+  mutable n_pois : int;
   mutable items : item list;
+      (** The labels of [step] near the view (in [raster_box]), in its order,
+          then those fading out. *)
   mutable previous_contours : Relief.contour list;
   mutable contours : Relief.contour list;
   mutable gaps : (Relief.contour * float) list;
   mutable drawn : item list;  (** Of the last layout. *)
   mutable raster_box : float * float * float * float;
       (** Every item in it (by its centre) is in the atlas, unless the atlas is
-          full. *)
+          full; [items] are the labels near it. *)
   mutable dropped : int;
   mutable raster_pending : bool;
   mutable reset_in_box : bool;
@@ -339,6 +345,9 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     last_own = None;
     last_pois = None;
     shown = None;
+    step = None;
+    n_placed = 0;
+    n_pois = 0;
     items = [];
     drawn = [];
     previous_contours = [];
@@ -390,14 +399,6 @@ let set_enabled t b =
 
 (* ---- Candidates ---- *)
 
-let path_length xs ys =
-  let l = ref 0. in
-  for i = 1 to Array.length xs - 1 do
-    let dx = xs.(i) -. xs.(i - 1) and dy = ys.(i) -. ys.(i - 1) in
-    l := !l +. Float.sqrt ((dx *. dx) +. (dy *. dy))
-  done;
-  !l
-
 (* The candidates of a chunk of the classes of a pass (the second: points of interest),
    each with its icon's size if it has one, in the chunk's order; then their order
    ({!Label_place.sorted}). Kept while the chunk is in the set: a set taken decodes only
@@ -446,33 +447,22 @@ let decode t ~pass i (ch : Map_labels.t) =
             ys;
           }
         in
-        out :=
-          (c, (l.min_zoom, l.max_zoom), if line then path_length xs ys else 0.)
-          :: !out
+        out := (c, (l.min_zoom, l.max_zoom)) :: !out
       end)
     ch.labels;
   let a = Array.of_list (List.rev !out) in
-  let cands = Array.map (fun (c, _, _) -> c) a in
+  let cands = Array.map fst a in
   let t0 = now () in
   let order = P.sorted cands in
   let sort_ms = now () -. t0 in
   ( {
       labels = ch;
       ranked = { P.chunk = i; cands; order };
-      chunk_zooms = Array.map (fun (_, z, _) -> z) a;
-      chunk_total = Array.map (fun (_, _, l) -> l) a;
+      chunk_zooms = Array.map snd a;
     },
     sort_ms )
 
 (* ---- Placement ---- *)
-
-let key_of (c : cand) (p : P.placed) =
-  let q =
-    if c.c.line && c.total_m >. 0. then
-      int_of_float (Float.round (p.s /. c.total_m *. 32.))
-    else 0
-  in
-  (c.c.osm_type, c.c.id, c.c.piece, c.c.cls, q)
 
 (* The view box widened by [margin] of its size on each side, frame coordinates. *)
 let view_box (cam : Camera.t) margin =
@@ -481,20 +471,36 @@ let view_box (cam : Camera.t) margin =
   and hh = cam.height /. 2. /. s *. (1. +. (2. *. margin)) in
   (cam.cx -. hw, cam.cy -. hh, cam.cx +. hw, cam.cy +. hh)
 
-(* The item's centre is in the box grown by half its text's width (with an icon: its
-   width and the icon's): a label centred outside the view but reaching into it is
-   rasterised too. *)
+(* Half its text's width (with an icon: its width and the icon's), CSS pixels. *)
+let reach (c : P.candidate) =
+  if c.icon >. 0. then c.width +. c.icon else c.width /. 2.
+
+(* The item's centre is in the box grown by its [reach]: a label centred outside the view
+   but reaching into it is rasterised too. *)
 let within ~ppu (x0, y0, x1, y1) it =
-  let c = it.cand.c in
-  let r = (if c.icon >. 0. then c.width +. c.icon else c.width /. 2.) /. ppu in
+  let r = reach it.c /. ppu in
   it.p.x >=. x0 -. r
   && it.p.x <=. x1 +. r
   && it.p.y >=. y0 -. r
   && it.p.y <=. y1 +. r
 
+(* A label near the box (its centre in the box grown by twice its [reach]) has an item:
+   every label [within] the box, or reaching into a view in it, has one as long as the
+   view stays in the box (a zoom out of more than 1.5 leaves it), and what is drawn there
+   is what all the labels placed would draw. No allocation: the step's labels are tested
+   at every change of box. *)
+let near ~ppu (x0, y0, x1, y1) (c : P.candidate) (p : P.placed) =
+  let r = 2. *. reach c /. ppu in
+  p.x >=. x0 -. r && p.x <=. x1 +. r && p.y >=. y0 -. r && p.y <=. y1 +. r
+
+(* The view leaves the box. *)
+let leaves t (cam : Camera.t) =
+  let x0, y0, x1, y1 = view_box cam 0. and a0, b0, a1, b1 = t.raster_box in
+  x0 <. a0 || y0 <. b0 || x1 >. a1 || y1 >. b1
+
 (* The images of the items near the view (a quarter of the view around it), when the view
-   leaves the box last rasterised for (or [force]): a placement rasterises only what may
-   be seen, and a full atlas is emptied and filled again with that only. *)
+   leaves the box last rasterised for ([moved]): a placement rasterises only what may be
+   seen, and a full atlas is emptied and filled again with that only. *)
 (* At most [raster_budget_ms] of rasterising per frame (measured: a zoom on Paris at a
    pixel ratio of 2.625 drew 300 ms of new texts, up to 100 ms in one placement); the
    rest at the next frames, by priority (the order of [items]), each label fading in once
@@ -506,20 +512,16 @@ let icon_of t (c : P.candidate) = Map_manifest.class_icon t.manifest c.cls
 
 (* The images of an item are in the atlas: its text's (unless empty) and its icon's. *)
 let ready t it =
-  let c = it.cand.c in
+  let c = it.c in
   (String.equal c.text ""
   || Option.is_some (Text_atlas.find t.atlas ~cls:c.cls c.text))
   && (c.icon <=. 0.
      || Option.is_some (Text_atlas.find_icon t.atlas (icon_of t c)))
 
-let rasterise t (cam : Camera.t) ~force =
-  let x0, y0, x1, y1 = view_box cam 0. and a0, b0, a1, b1 = t.raster_box in
-  let moved = force || x0 <. a0 || y0 <. b0 || x1 >. a1 || y1 >. b1 in
+(* [moved]: the box was just set ([force]: by a placement, whose new labels fade in from
+   its time). *)
+let rasterise t (cam : Camera.t) ~moved ~force =
   if moved || t.raster_pending then begin
-    if moved then begin
-      t.raster_box <- view_box cam 0.25;
-      t.reset_in_box <- false
-    end;
     let box = t.raster_box in
     let start = now () in
     let time = start -. t.base in
@@ -539,7 +541,7 @@ let rasterise t (cam : Camera.t) ~force =
       in
       List.iter
         (fun it ->
-          let c = it.cand.c in
+          let c = it.c in
           (* Two labels of one text (or icon): the second finds the first's image. *)
           if not (ready t it) then
             if now () -. start >. raster_budget_ms then pending := true
@@ -578,48 +580,111 @@ let rasterise t (cam : Camera.t) ~force =
     if moved || added then t.dirty <- true
   end
 
-(* The labels of step [k] of the job replace those shown: kept ones keep their fade,
-   new ones fade in, the others fade out. *)
-let apply t (cam : Camera.t) j k (placed : P.placed array)
-    (pois : P.placed array) =
-  let time = now () -. t.base in
-  let old = Key_tbl.create 256 in
+(* ---- Items: the labels of the step shown near the view (December 15, 2026) ---- *)
+
+(* [f rank c p] for each label of the step near [box], in the step's order. *)
+let iter_near ~ppu box (s : step) f =
+  let go base cands (placed : P.placed array) =
+    for i = 0 to Array.length placed - 1 do
+      let p = placed.(i) in
+      let c = cands.(p.cand) in
+      if near ~ppu box c p then f (base + i) c p
+    done
+  in
+  go 0 (P.candidates s.of_job.chain) s.own_placed;
+  Option.iter
+    (fun pc -> go (Array.length s.own_placed) (P.candidates pc) s.poi_placed)
+    s.of_job.poi_chain
+
+(* The items of the labels of [s] near [box]: those of [items] (of [s]) kept, with their
+   fade; the others shown from [s.at] (they were placed all along, outside the box:
+   off-screen). *)
+let near_items ~ppu box (s : step) items =
+  let old = Int_tbl.create 64 in
   List.iter
-    (fun it -> if it.dir >. 0. then Key_tbl.replace old it.key it)
-    t.items;
-  (* The candidates as the chains measured them. *)
-  let of_chain (pass : pass) chain (p : P.placed) =
-    ({ c = (P.candidates chain).(p.cand); total_m = pass.total.(p.cand) }, p)
+    (fun it -> if it.dir >. 0. then Int_tbl.replace old it.rank it)
+    items;
+  let out = ref [] in
+  iter_near ~ppu box s (fun rank c p ->
+      out :=
+        (match Int_tbl.find_opt old rank with
+        | Some it -> it
+        | None -> { c; p; rank; instance = P.instance p; t0 = s.at; dir = 1. })
+        :: !out);
+  List.rev !out
+
+(* The view left the box: a new box around it, and the items of the step shown near
+   it (those fading out stay until done). Measured: under a millisecond. *)
+let rebuild t (cam : Camera.t) =
+  t.raster_box <- view_box cam 0.25;
+  t.reset_in_box <- false;
+  match t.step with
+  | Some s ->
+      let ppu = Camera.pixels_per_unit cam in
+      t.items <-
+        near_items ~ppu t.raster_box s t.items
+        @ List.filter (fun it -> it.dir <. 0.) t.items
+  | None -> ()
+
+(* The labels of step [k] of the job replace those shown: kept ones keep their fade,
+   new ones fade in, the others fade out; near a new box around the view (as the
+   unrestricted list of all the labels placed, there). *)
+let apply t (cam : Camera.t) j k (own_placed : P.placed array)
+    (poi_placed : P.placed array) =
+  let time = now () -. t.base in
+  let ppu = Camera.pixels_per_unit cam in
+  let box = view_box cam 0.25 in
+  (* The labels shown near the new box, with their fades: the items, and those of the
+     step shown that were outside the old box. *)
+  let prev =
+    match t.step with
+    | Some s -> Array.of_list (near_items ~ppu box s t.items)
+    | None -> [||]
   in
-  let placed =
-    Array.to_list (Array.map (of_chain j.own j.chain) placed)
-    @
-    match j.poi_chain with
-    | Some pc -> Array.to_list (Array.map (of_chain j.pois pc) pois)
-    | None -> []
+  let old = Item_tbl.create (2 * Array.length prev) in
+  Array.iteri (fun i it -> Item_tbl.add old it i) prev;
+  let kept = Array.make (Array.length prev) false in
+  let s = { of_job = j; own_placed; poi_placed; at = time } in
+  let fresh = ref [] in
+  iter_near ~ppu box s (fun rank c p ->
+      let it = { c; p; rank; instance = P.instance p; t0 = time; dir = 1. } in
+      (match Item_tbl.find_opt old it with
+      | Some i ->
+          Item_tbl.remove old it;
+          kept.(i) <- true;
+          it.t0 <- prev.(i).t0
+      | None -> ());
+      fresh := it :: !fresh);
+  let dying = ref [] in
+  Array.iteri
+    (fun i it ->
+      if not kept.(i) then
+        dying := { it with rank = -1; t0 = time; dir = -1. } :: !dying)
+    prev;
+  let fading =
+    List.filter (fun it -> it.dir <. 0. && time -. it.t0 <. fade_out_ms) t.items
   in
-  let fresh =
-    placed
-    |> List.map (fun (cand, (p : P.placed)) ->
-        let key = key_of cand p in
-        match Key_tbl.find_opt old key with
-        | Some it ->
-            Key_tbl.remove old key;
-            { it with cand; p }
-        | None -> { cand; p; key; t0 = time; dir = 1. })
-  in
-  let dying =
-    List.filter_map
-      (fun it ->
-        if it.dir >. 0. then
-          if Key_tbl.mem old it.key then Some { it with t0 = time; dir = -1. }
-          else None
-        else if time -. it.t0 <. fade_out_ms then Some it
-        else None)
-      t.items
-  in
-  t.items <- fresh @ dying;
+  t.items <- List.rev_append !fresh (List.rev_append !dying fading);
+  t.step <- Some s;
+  t.raster_box <- box;
+  t.reset_in_box <- false;
   t.shown <- Some (j.key, k);
+  let count (placed : P.placed array) cands =
+    let n = ref 0 and m = ref 0 in
+    Array.iter
+      (fun (p : P.placed) ->
+        if (cands.(p.cand) : P.candidate).icon >. 0. then incr m else incr n)
+      placed;
+    (!n, !m)
+  in
+  let n0, m0 = count own_placed (P.candidates j.chain) in
+  let n1, m1 =
+    match j.poi_chain with
+    | Some pc -> count poi_placed (P.candidates pc)
+    | None -> (0, 0)
+  in
+  t.n_placed <- n0 + n1;
+  t.n_pois <- m0 + m1;
   let z = P.step_zoom ~base:j.base k in
   let eligible (pass : pass) =
     Array.fold_left
@@ -628,7 +693,7 @@ let apply t (cam : Camera.t) j k (placed : P.placed array)
   in
   t.n_candidates <- eligible j.own;
   t.n_poi_candidates <- eligible j.pois;
-  rasterise t cam ~force:true;
+  rasterise t cam ~moved:true ~force:true;
   t.dirty <- true
 
 (* At most [budget_ms] of measuring and placing per frame (measured before: a single
@@ -766,11 +831,7 @@ let make_job t (p : prep) =
   let pass_of w chunks =
     let ranking = P.ranked w in
     let cs = List.map (fun (i, l) -> Option.get (lookup t i l)) chunks in
-    {
-      ranking;
-      zooms = Array.concat (List.map (fun c -> c.chunk_zooms) cs);
-      total = Array.concat (List.map (fun c -> c.chunk_total) cs);
-    }
+    { ranking; zooms = Array.concat (List.map (fun c -> c.chunk_zooms) cs) }
   in
   let base = p.prep_base in
   let own, chain =
@@ -878,10 +939,16 @@ let update t (cam : Camera.t) set =
     t.job <- None;
     t.prep <- None;
     t.shown <- None;
+    t.step <- None;
+    t.n_placed <- 0;
+    t.n_pois <- 0;
     t.items <- []
   end;
   let deadline =
-    t_start +. if List.is_empty t.items then first_budget_ms else budget_ms
+    t_start
+    +.
+    if List.is_empty t.items && t.n_placed + t.n_pois = 0 then first_budget_ms
+    else budget_ms
   in
   (* A new set: prepared (the current job stays meanwhile), unless it is the current
      job's again. *)
@@ -922,7 +989,9 @@ let update t (cam : Camera.t) set =
               && k = P.level ~base:j.base cam.zoom)
         | None -> true)
     | None -> false);
-  rasterise t cam ~force:false;
+  let moved = leaves t cam in
+  if moved then rebuild t cam;
+  rasterise t cam ~moved ~force:false;
   (* Drop finished fade-outs. *)
   let time = now () -. t.base in
   if
@@ -960,7 +1029,7 @@ let set_contours t cam candidates =
         (dx *. dx) +. (dy *. dy) <. d *. d
       in
       let overlaps it =
-        let c = it.cand.c in
+        let c = it.c in
         let dx = (a.x -. it.p.x) *. ppu and dy = (a.y -. it.p.y) *. ppu in
         let radius = 21. +. c.padding in
         let w = c.width /. 2. and h = c.height /. 2. in
@@ -1018,7 +1087,10 @@ let layout t (cam : Camera.t) =
         it.t0 <-
           (if it.dir >. 0. && shifted <. -.fade_in_ms then -.fade_in_ms
            else shifted))
-      t.items
+      t.items;
+    Option.iter
+      (fun s -> s.at <- Float.max (-.fade_in_ms) (s.at -. elapsed))
+      t.step
   end;
   let ppu = Camera.pixels_per_unit cam and dpr = cam.dpr in
   t.ref_x <- cam.cx;
@@ -1028,7 +1100,7 @@ let layout t (cam : Camera.t) =
   let entries =
     List.filter_map
       (fun it ->
-        let c = it.cand.c in
+        let c = it.c in
         let text =
           if String.equal c.text "" then None
           else Text_atlas.find t.atlas ~cls:c.cls c.text
@@ -1136,7 +1208,7 @@ let layout t (cam : Camera.t) =
     numbers;
   List.iter
     (fun (it, text, icon, strips) ->
-      let c = it.cand.c in
+      let c = it.c in
       let cls = c.cls and t0 = it.t0 and dir = it.dir in
       (* A quad of an image, its top left corner at the offset (device pixels) from the
          anchor. *)
@@ -1280,13 +1352,11 @@ let settled t (cam : Camera.t) =
 let stats t =
   {
     candidates = t.n_candidates;
-    placed =
-      List.length
-        (List.filter (fun it -> it.dir >. 0. && it.cand.c.icon <=. 0.) t.items);
+    placed = t.n_placed;
     poi_candidates = t.n_poi_candidates;
-    pois =
-      List.length
-        (List.filter (fun it -> it.dir >. 0. && it.cand.c.icon >. 0.) t.items);
+    pois = t.n_pois;
+    near =
+      List.fold_left (fun n it -> if it.dir >. 0. then n + 1 else n) 0 t.items;
     drawn = List.length t.drawn;
     dropped = t.dropped;
     placements = t.placements;
@@ -1326,10 +1396,10 @@ let placed t (cam : Camera.t) =
                Js.Unsafe.inject
                  (Js.array
                     [|
-                      Js.Unsafe.inject (Js.string it.cand.c.text);
-                      Js.Unsafe.inject (Js.string t.styles.(it.cand.c.cls).name);
+                      Js.Unsafe.inject (Js.string it.c.text);
+                      Js.Unsafe.inject (Js.string t.styles.(it.c.cls).name);
                       Js.Unsafe.inject (Js.number_of_float x);
                       Js.Unsafe.inject (Js.number_of_float y);
-                      Js.Unsafe.inject (Js.bool it.cand.c.line);
+                      Js.Unsafe.inject (Js.bool it.c.line);
                     |]))
              items)))

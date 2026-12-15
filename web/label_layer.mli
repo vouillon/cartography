@@ -63,7 +63,28 @@
     most 4 ms of rasterising per frame, the rest at the next frames (by
     priority), each label fading in once its image is there. A full atlas evicts
     its least recently used shelves; it is emptied only when that is not enough.
-*)
+
+    {b Labels near the view} (December 15, 2026). Of the labels of the step
+    shown (at zoom 19 in Paris, about 4,500 placed in the set of chunks, for 120
+    in the view: a street's name repeats along it), only those near the box of
+    the images (the centre within twice the half width of the box) have an item:
+    the state of a label drawn (its fade), laid out, rasterised, tested against
+    contour numbers. When a step is shown, the items are made for a new box
+    around the view; when the view leaves the box, again from the step kept (the
+    step's labels tested against the box without allocating, the items of the
+    labels still near kept with their fades; under a millisecond). What is drawn
+    in the view is what the list of all the labels placed drew, and the cost of
+    a step shown follows the labels near the view, not those placed (before: 70
+    to 290 ms in one frame at zoom 19 in Paris, a table of 5,000 labels whose
+    hash put most in one bucket).
+
+    {b Fades.} A label kept from a step to the next keeps its fade; the same
+    label is the same object, piece and class at the same arc length along its
+    path ({!Map_format.Label_place.instance}: each instance of a repeated name
+    has its own; before, the position was rounded to 32 slots of the path, and
+    instances of a long street shared one, mixing their fades). A label placed
+    all along that enters the box by a pan shows as it would have: faded in from
+    the time its step was shown (its image drawn then: from then). *)
 
 type t
 
@@ -105,10 +126,19 @@ type stats = {
   candidates : int;
       (** Labels of the set eligible at the step shown (points of interest
           apart). *)
-  placed : int;  (** Points of interest apart. *)
+  placed : int;
+      (** Labels placed in the set at the step shown (points of interest apart),
+          near the view or not. *)
   poi_candidates : int;  (** Points of interest eligible at the step shown. *)
-  pois : int;  (** Points of interest placed. *)
-  drawn : int;  (** Placed and in the vertex buffer (an image in the atlas). *)
+  pois : int;  (** Points of interest placed (in the set). *)
+  near : int;
+      (** Of [placed] and [pois], those near the view (December 15, 2026): those
+          with an item, which may be drawn. *)
+  drawn : int;
+      (** Near the view and in the vertex buffer (an image in the atlas). Before
+          December 15, 2026, all the labels placed were in the vertex buffer
+          when their image was in the atlas (repeats of a street's name far off
+          the view included). *)
   dropped : int;  (** Placed near the view but left out: the atlas was full. *)
   placements : int;
       (** Frames that measured or placed (slices of placement work). *)
@@ -151,6 +181,6 @@ val stats : t -> stats
 
 val placed : t -> Camera.t -> Js_of_ocaml.Js.Unsafe.any
 (** The labels drawn (placed, not fading out, in the vertex buffer of the last
-    layout): [[text, class name, x, y, line]] with [x, y] the CSS pixel of the
-    text's centre in the current view (possibly outside it); for a point of
-    interest, of its icon's centre (its text may be empty). *)
+    layout: near the view): [[text, class name, x, y, line]] with [x, y] the CSS
+    pixel of the text's centre in the current view (possibly outside it); for a
+    point of interest, of its icon's centre (its text may be empty). *)

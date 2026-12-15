@@ -217,6 +217,30 @@ val advance : chain -> int -> continue:(unit -> bool) -> placed array option
 val computed : chain -> int
 (** Steps computed. *)
 
+(** {1 Instances}
+
+    A line label may be placed several times along its path, [repeat] pixels
+    apart: each placement is an instance. The client keeps a label's fade from
+    one placement to the next by its instance (December 15, 2026): the same
+    label ({!same_label}) and the same {!instance}. *)
+
+val instance : placed -> int
+(** The arc length of the label's centre along its path ([s]) in centimetres,
+    rounded (0 for a point label). The instances of a candidate at one step are
+    at least [repeat] pixels apart (metres at any zoom): distinct. An instance
+    kept from a step to the next keeps its arc length (in metres, up to rounding
+    errors far below a centimetre), so its value; so does the same candidate
+    placed at the same arc length from another set of candidates (its path is
+    its chunk's). A new instance (the zoom changed the spacing) has another
+    value. *)
+
+val same_label : candidate -> candidate -> bool
+(** The same OSM object, piece and class. *)
+
+val label_hash : candidate -> int
+(** A hash of what {!same_label} compares, non-negative, computed without
+    allocation in integers of 31 bits (the client's, in WebAssembly). *)
+
 (** {1 Laying a line label out} *)
 
 type strip = {
