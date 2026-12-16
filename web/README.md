@@ -1807,11 +1807,12 @@ cells, with the skeleton T above them. The page fetches by range what a route ne
 
 A geometry chunk shared by two groups is stored once, next to the first part that needs
 it. A later group reads it from there, but gets its own copy of the chunks of its T (so
-that T stays one range) and of chunks under 32 kB (16 kB before format 6's phase 2: the
+that T stays one range) and of chunks under 32 kB (16 kB before the retuning that followed format 6's phase 1: the
 copies cost file size, not route bytes, and save requests). The cut aims at cells of
-at most 256 KiB with their geometry (or a hundredth of the group, when larger), counted
-at the sizes of format 6's chunks (`cch_build::cells::Estimate`; the 512 KiB of format
-5 counted geometry at 4 times its format 6 size, which gave about the same cells).
+at most 128 KiB with their geometry (or a hundredth of the group, when larger), counted
+at the sizes of format 6's chunks since its phase 2 (`cch_build::cells::Estimate`;
+format 5's 512 KiB counted the geometry at 4 times and the routing data at about 2.5
+times these sizes, which gave about the same cells).
 France at 1 MB cells (format 5):
 `.rchunks` 3.52 GB, `.rcells` 3.17 MB. A short car route fetches about 20 MB,
 Lille–Marseille 63 MB (`bench/m10-france.md`, "Country-scale web loading").
@@ -1826,6 +1827,18 @@ same grid (`osmq routing-pack` rounds them), so the cell pack gives back its flo
 values bit for bit and its routes equal `cch route`'s. A format 5 cell pack is refused
 (rebuild it with `cch cells`, from a monolithic pack written by `osmq routing-pack`
 since).
+
+Since phase 2 of format 6 (`bench/m10-france.md`, "Routing format 6, phase 2"), the
+skeletons, cells and defaults (chunk version 6, the manifest's `sizes` 11) are compact:
+upward heads as 0-1-2-4 StreamVByte deltas (`cch::svb`), degrees, ranks, boundaries,
+arcs and flags in BP32, no edge ends (an edge's ends are its arc's), the edge weights
+and the defaults' weights in BP32 (the edge weights read one value at a time for a
+route's end edges), the
+defaults' middle vertices as BP32 of their rank below the arc's tail. The runtime
+decodes a part at load into the arrays it used before and drops the chunk, keeping only
+the weights compressed. The units are unchanged (0.1 s, 0.1 m), so routes still equal
+`cch route`'s on the same monolithic pack. A cell pack cut before phase 2 is refused
+with a message saying to cut it again (`cch cells`); the monolithic pack is unchanged.
 
 Controls: a click sets the origin, the next the destination, later ones move the
 destination; drag a marker to move it, the route follows at every pointer move; the

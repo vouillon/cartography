@@ -31,7 +31,7 @@ RELAY=
 trap 'kill $SERVER $RELAY 2>/dev/null; rm -rf "$WORK" $COPIED' EXIT INT TERM
 for r in monaco liechtenstein luxembourg; do
   # Small packs: small cells (several per group, so that they are fetched lazily);
-  # Luxembourg: the tool's default (256 KiB cells).
+  # Luxembourg: the tool's default (128 KiB cells).
   case $r in monaco) size="--max-bytes 65536 --cells 0";; liechtenstein) size="--max-bytes 131072 --cells 0";; *) size=;; esac
   pack=web/data/$r.routing
   if [ ! -f $pack ] && [ -n "${ROUTING_DATA:-}" ] && [ -f "$ROUTING_DATA/$r.routing" ]; then

@@ -179,7 +179,7 @@ let routing_pack_cmd =
             "Also write the pack in cells (format 6, M8): FILE.rcells \
              (manifest) and FILE.rchunks, next to FILE.routing. Cells of at \
              most about $(docv) KiB each (routing data and geometry); without \
-             a value, the tool's default (256 KiB, or a hundredth of the group \
+             a value, the tool's default (128 KiB, or a hundredth of the group \
              when larger).")
   in
   let groups =

@@ -17,7 +17,7 @@
 //!     profiles, `length` naming the group of the length metric (default
 //!     `car;bicycle,foot,length`)
 //! cch cells PACK.routing OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]
-//!         [--share-min B] [--estimate format5] [--est-* X]
+//!         [--share-min B] [--estimate format5|phase1] [--est-* X]
 //!     the pack in cells (OUT.rcells, OUT.rchunks), cells of at most N vertices
 //! cch cell-curve PACK.routing --max-bytes B1,B2,... [--max N]
 //!     figures of the cut for several cell sizes (bytes, gzip, boundaries)
@@ -59,7 +59,7 @@ fn die(msg: &str) -> ! {
 
 fn usage() -> ! {
     die(
-        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5] [--est-* X]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
+        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
     )
 }
 
@@ -261,14 +261,16 @@ fn cmd_filter(graph_path: &str, profiles: &str, out: &str) {
 /// an earlier group copied below B bytes), the byte estimate's coefficients
 /// (`--est-vertex`, `--est-arc`, `--est-edge`, `--est-profile`,
 /// `--est-geom-edge`, `--est-geom-point`, `--est-geom-seg`: bytes per unit;
-/// `--estimate format5`: format 5's).
+/// `--estimate format5` or `phase1`: format 5's, format 6's before its
+/// phase 2).
 fn cut_options(o: &[(String, String)]) -> cch_build::cells::CutOptions {
     use cch_build::cells::Estimate;
     let d = cch_build::cells::CutOptions::default();
     let e = match o.iter().rev().find(|(k, _)| k == "estimate") {
         None => d.estimate,
         Some((_, v)) if v == "format5" => Estimate::FORMAT5,
-        Some(_) => die("bad --estimate (format5)"),
+        Some((_, v)) if v == "phase1" => Estimate::PHASE1,
+        Some(_) => die("bad --estimate (format5, phase1)"),
     };
     cch_build::cells::CutOptions {
         max_vertices: num(o, "max", d.max_vertices),
@@ -1532,7 +1534,13 @@ fn cmd_part_sizes(prefix: &str, o: &[(String, String)]) {
         let arcs: Vec<u32> = e.arc.iter().map(|&x| x.wrapping_add(1)).collect();
         a.arc_bp += bp(&arcs);
         a.loops += e.arc.iter().filter(|&&x| x == INVALID).count();
-        for w in &e.w {
+        for pw in &e.w {
+            let mut w = Vec::new();
+            pw.decode_into(&mut w).unwrap();
+            // Stored as w + 1 (0: closed).
+            for x in &mut w {
+                *x = x.wrapping_sub(1);
+            }
             a.w4 += 4 * w.len();
             a.w16 += 2 * w.len();
             a.w_ovf += w.iter().filter(|&&x| x != INF && x >= 0xFFFE).count();
@@ -1630,7 +1638,7 @@ fn cmd_part_sizes(prefix: &str, o: &[(String, String)]) {
         // Defaults of the group's metrics.
         for k in (0..mf.metrics()).filter(|&k| mf.metric_group[k] as usize == g) {
             let Some(c) = mf.defaults_of(k) else { continue };
-            let ext = defaults_from_bytes(chunk(c), k, &mf).unwrap();
+            let ext = defaults_from_bytes(chunk(c), k, &mf, &t).unwrap();
             let (mut n, mut ovf) = (0usize, 0usize);
             let (mut w, mut mid, mut mid_cell) = (Vec::new(), Vec::new(), Vec::new());
             for x in 0..t.node_count() {

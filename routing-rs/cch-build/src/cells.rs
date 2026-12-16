@@ -11,7 +11,7 @@ use cch::cells::{
     MANIFEST_MAGIC, MANIFEST_REVISION, MANIFEST_VERSION, QUANTUM_MM, SIZE_CELLS, SIZE_CHUNKS,
     SIZE_EDGES, SIZE_GEOM_VERSION, SIZE_GEOMS, SIZE_GROUPS, SIZE_HYBRID, SIZE_MANIFEST_REVISION,
     SIZE_MAX_EDGE_POINTS, SIZE_METRICS, SIZE_PART_VERSION, SIZE_POINTS, SIZE_SEGMENTS, SIZES,
-    SKELETON_MAGIC, VERSION, grid_of, hash64,
+    SKELETON_MAGIC, VERSION, gaps, grid_of, hash64, up_deltas,
 };
 use cch::flat::Writer;
 use cch::pack::Pack;
@@ -145,15 +145,55 @@ struct EdgeData {
     w: Vec<Vec<u32>>,
 }
 
+/// The BP32 stream of `v`.
+fn bp(v: &[u32]) -> Vec<u8> {
+    let mut s = Vec::new();
+    bp32::encode(v, &mut s);
+    s
+}
+
 impl EdgeData {
-    fn write(&self, w: &mut Writer, profiles: &[&str]) {
-        w.u32s("e_end", &self.end)
-            .u32s("e_arc", &self.arc)
-            .u8s("e_flags", &self.flags);
+    /// The edge sections (format 6 of the parts): the arcs (BP32 of `arc +
+    /// 1`, 0 for a loop) and the loops' vertices (the ends of the other
+    /// edges are their arc's), the flags, the weights.
+    /// `first_out`, `head`: the part's upward CSR, against which the ends
+    /// derived at load are checked here.
+    fn write(&self, w: &mut Writer, profiles: &[&str], first_out: &[u32], head: &[u32]) {
+        for (i, &a) in self.arc.iter().enumerate() {
+            let (s, t) = (self.end[2 * i], self.end[2 * i + 1]);
+            if a == INVALID {
+                assert_eq!(s, t, "edge {i} without an arc is not a loop");
+            } else {
+                let tail = (first_out.partition_point(|&o| o <= a) - 1) as u32;
+                let ends = if self.flags[i] & E_SOURCE_LOW != 0 {
+                    (tail, head[a as usize])
+                } else {
+                    (head[a as usize], tail)
+                };
+                assert_eq!((s, t), ends, "edge {i}: its ends are not its arc's");
+            }
+        }
+        let arcs: Vec<u32> = self.arc.iter().map(|&a| a.wrapping_add(1)).collect();
+        let loops: Vec<u32> = (0..self.arc.len())
+            .filter(|&i| self.arc[i] == INVALID)
+            .map(|i| self.end[2 * i])
+            .collect();
+        w.u8s("e_arc", &bp(&arcs)).u8s("e_loop", &bp(&loops)).u8s(
+            "e_flags",
+            &bp(&self.flags.iter().map(|&f| f as u32).collect::<Vec<_>>()),
+        );
         for (p, name) in profiles.iter().enumerate() {
-            w.u32s(&format!("e_w:{name}"), &self.w[p]);
+            let ws: Vec<u32> = self.w[p].iter().map(|&x| x.wrapping_add(1)).collect();
+            w.u8s(&format!("e_w:{name}"), &bp(&ws));
         }
     }
+}
+
+/// The 0-1-2-4 StreamVByte of `v`.
+fn svb_bytes(v: &[u32]) -> Vec<u8> {
+    let mut s = Vec::new();
+    cch::svb::encode(v, &mut s);
+    s
 }
 
 /// Geometry chunks shared between groups are stored once from this size up
@@ -379,16 +419,32 @@ impl Estimate {
     };
 }
 
+impl Estimate {
+    /// Format 6 before its phase 2: geometry about 7.8 bytes per edge and
+    /// 2.85 per point after its first (Île-de-France: 7.3 in the edges'
+    /// sections, 0.45 of chunk headers; Luxembourg 8.9), the routing data
+    /// as format 5's `u32` arrays.
+    pub const PHASE1: Estimate = Estimate {
+        geom_edge: 5.0,
+        geom_point: 2.85,
+        geom_seg: 0.0,
+        ..Estimate::FORMAT5
+    };
+}
+
 impl Default for Estimate {
-    /// The chunks of format 6: geometry about 7.8 bytes per edge and 2.85
-    /// per point after its first (Île-de-France: 7.3 in the edges'
-    /// sections, 0.45 of chunk headers; Luxembourg 8.9).
+    /// The chunks of format 6 since its phase 2: the geometry as
+    /// [`Estimate::PHASE1`]; the routing data compact (`cch part-sizes` on
+    /// Luxembourg, Île-de-France and France: degrees 0.37 to 0.51 bytes per
+    /// vertex, StreamVByte heads 0.77 to 0.90 per arc, arcs and flags about
+    /// 2 per edge, BP32 weights 1.7 to 2.2 per edge and profile).
     fn default() -> Self {
         Estimate {
-            geom_edge: 5.0,
-            geom_point: 2.85,
-            geom_seg: 0.0,
-            ..Estimate::FORMAT5
+            vertex: 0.45,
+            arc: 0.85,
+            edge: 2.0,
+            profile: 2.0,
+            ..Estimate::PHASE1
         }
     }
 }
@@ -423,7 +479,7 @@ impl Default for CutOptions {
     fn default() -> Self {
         CutOptions {
             max_vertices: u32::MAX,
-            max_bytes: 256 << 10,
+            max_bytes: 128 << 10,
             cells: 100,
             hybrid: true,
             boxes: 16,
@@ -1045,19 +1101,18 @@ pub fn split_into<W: Write>(
             let ne_p = ed.arc.len() as u32;
             let bytes = if lp == 0 {
                 let mut w = Writer::new(SKELETON_MAGIC, VERSION);
-                let mut bfirst = vec![0u32];
-                let mut bound = Vec::new();
-                for b in &cutg.boundary {
-                    bound.extend_from_slice(b);
-                    bfirst.push(bound.len() as u32);
-                }
+                let (deg, d) = up_deltas(&cutg.t_first, &cutg.t_head);
+                let (counts, bgaps): (Vec<u32>, Vec<u32>) = (
+                    cutg.boundary.iter().map(|b| b.len() as u32).collect(),
+                    cutg.boundary.iter().flat_map(|b| gaps(b)).collect(),
+                );
                 w.u32s("head", &[g as u32, ne_p])
-                    .u32s("rank", &cutg.t_ranks)
-                    .u32s("up_first_out", &cutg.t_first)
-                    .u32s("up_head", &cutg.t_head)
-                    .u32s("boundary_first", &bfirst)
-                    .u32s("boundary", &bound);
-                ed.write(&mut w, &gprof);
+                    .u8s("rank", &bp(&gaps(&cutg.t_ranks)))
+                    .u8s("up_degree", &bp(&deg))
+                    .u8s("up_head", &svb_bytes(&d))
+                    .u8s("boundary_count", &bp(&counts))
+                    .u8s("boundary", &bp(&bgaps));
+                ed.write(&mut w, &gprof, &cutg.t_first, &cutg.t_head);
                 let b = w.finish();
                 gs.t_bytes = b.len();
                 gs.t_geom_bytes = geom_all;
@@ -1079,9 +1134,9 @@ pub fn split_into<W: Write>(
                         ne_p,
                     ],
                 )
-                .u32s("up_first_out", first)
-                .u32s("up_head", head);
-                ed.write(&mut w, &gprof);
+                .u8s("up_degree", &bp(&up_deltas(first, head).0))
+                .u8s("up_head", &svb_bytes(&up_deltas(first, head).1));
+                ed.write(&mut w, &gprof, first, head);
                 let bytes = w.finish();
                 // Contribution pairs (as the runtime derives them), for the report.
                 let mut pairs: Vec<(u32, u32)> = Vec::new();
@@ -1126,19 +1181,28 @@ pub fn split_into<W: Write>(
                     gs.ext_all += x.len() / 2;
                     // Sparse: a bit per arc direction, then the weights and
                     // middle vertices of the directions set.
+                    // (format 6: the weights in BP32, the middle vertices
+                    // as BP32 of their rank below the arc's tail).
                     let mut set = vec![0u32; (x.len() / 2).div_ceil(32)];
                     let (mut dw, mut dm) = (Vec::new(), Vec::new());
-                    for (i, e) in x.chunks_exact(4).enumerate() {
-                        for d in 0..2 {
-                            if e[2 + d] != INVALID {
-                                set[(2 * i + d) / 32] |= 1 << ((2 * i + d) % 32);
-                                dw.push(e[d]);
-                                dm.push(e[2 + d]);
+                    for (u, &ru) in cutg.t_ranks.iter().enumerate() {
+                        let arcs = cutg.t_first[u] as usize..cutg.t_first[u + 1] as usize;
+                        for (i, e) in arcs
+                            .clone()
+                            .zip(x[4 * arcs.start..4 * arcs.end].as_chunks::<4>().0)
+                        {
+                            for d in 0..2 {
+                                if e[2 + d] != INVALID {
+                                    assert!(e[2 + d] < ru && e[d] < INF, "default of T arc {i}");
+                                    set[(2 * i + d) / 32] |= 1 << ((2 * i + d) % 32);
+                                    dw.push(e[d]);
+                                    dm.push(ru - 1 - e[2 + d]);
+                                }
                             }
                         }
                     }
                     let mut w = Writer::new(DEFAULTS_MAGIC, VERSION);
-                    w.u32s("set", &set).u32s("w", &dw).u32s("mid", &dm);
+                    w.u32s("set", &set).u8s("w", &bp(&dw)).u8s("mid", &bp(&dm));
                     let b = w.finish();
                     gs.ext_bytes += b.len();
                     defaults_chunk[k] = chunks.push(&b)?;
