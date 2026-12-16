@@ -9474,6 +9474,10 @@ worker, handling its result and showing it (`handleMs` + `placeTotalMs`).
 | Luxembourg-Ville z17 | main | 233, 234 | 178, 158 | 80, 82 | 10.7 MB | |
 | | worker | 273, 319 | 101, 142 | 16, 21 | 2.9 MB | 9.9 MB |
 
+- Labels complete: the same moment as the first labels in every run here (main, worker,
+  wasm, js, network, store, throttled): each view's labels came in one placement (main)
+  or one result (worker). In js: first labels 796, 524, 361, 315 ms (main) against 560,
+  411, 437, 381 (worker).
 - Requests and bytes are the same in total: the page plus the worker make the requests
   the page made alone (20, 7, 5 and 8; the worker's 3 to 5 range requests, 123 to 877 kB).
 - The worker starts in 55 to 83 ms (from `new Worker` to its first message, wasm; 24 to
@@ -9527,13 +9531,15 @@ for the bench alone (both walks of the warm mode), read before and after it.
   bench, decoding 55, 4 or 8, and 16 chunks (the main path: 55, 8 and 16).
 - The default path's figures are those of the milestone above on the same map: label
   CPU 1.39 and 1.28 ms a frame at z17 (1.42 and 1.37 there), 0.37 at z19 (0.38 and 0.41).
-- Placements at the end of each path, settled: the labels on screen are identical
-  between main and worker (257, 74 and 237 labels, both rounds), and so are the numbers
-  of labels and points of interest placed and eligible. The labels drawn in the margin
-  around the view (the raster box, the view and a quarter around it) differ by 5 to 10:
-  main's lie ahead of the pan, the worker's behind it, the box having been made at a
-  different moment (when a step was shown or the view left the box); main differs from
-  itself there between rounds (4 labels at z17).
+- Placements at the end of each path, settled: the labels anchored in the view are
+  identical between main and worker (257, 74 and 237 labels, both rounds), and so are the
+  numbers of labels and points of interest placed and eligible. Off screen, in the
+  margin drawn around the view, the drawn labels differ at the pans (15 to 17 at z17, 11
+  at z19, the same 11 in both rounds; none at the zoom); the nearest differing anchor is
+  85 px outside the view (a house number). At z19 main's lie on the side the pan went
+  to, the worker's on the side it came from: inferred, not traced in the code, the box
+  of drawn labels being made at a different moment. Main differs from itself there
+  between rounds (4 labels at z17), the worker does not.
 
 ### With the page throttled 4×
 
@@ -9556,8 +9562,8 @@ these runs flatter the worker.
   main path, throttled, showed 6 placements in the walk; with the worker the page showed
   58 or 59 of 81 or 82 results and rasterised their labels, which keeps its frames as
   loaded.
-- At the end of each path, settled: the labels on screen identical (as unthrottled; the
-  margin differs by 3 to 39 labels, for the reason above).
+- At the end of each path, settled: the labels anchored in the view identical (as
+  unthrottled; off screen 11 to 77 labels differ, the nearest 85 px outside the view).
 
 ### Builds
 
@@ -9574,14 +9580,17 @@ these runs flatter the worker.
 
 - With the parameter off, the default path's placements are those of the milestone
   above (label lists identical in order at the four views).
+- `dune test`, `smoke.sh` and `chunks.sh` below ran on the prototype's commit (7c7302d);
+  the hook added after it is only built (last item).
 - On the prototype's commit: `dune test --root . --force` exits 0 (848 checks ok, 410 s,
   837 MB); `web/test/smoke.sh` exits 0; `web/test/chunks.sh` fails only the 18 dashes
   checks on `web/data`'s version 6 Luxembourg map, as before this change (section
   above). These suites run the default path only; the worker is exercised by the runs
   here, with no page, worker or GL error in any of them.
 - After the hook `labelWorkerResetMax` (for the pans' figures above): `dune build --root .`
-  (all targets, dev) and the release site build exit 0; the pans and the throttled runs
-  above ran on that build.
+  (all targets, dev) and the release site build exit 0. The pans' table, the pans'
+  end comparisons and the second and third throttled rounds of the pans and the zoom ran
+  on that build; the views, the reloads, js and the first throttled round on 7c7302d.
 
 ### Gaps
 
@@ -9606,4 +9615,7 @@ these runs flatter the worker.
   none, so they are answered as before; the store runs above use it). `offline.sh` was not
   run.
 - Contour labels stay on the page (not in label chunks).
-- One or two rounds per figure, on a laptop shared with other agents.
+- Off screen, the labels drawn at the end of a pan are not the same as the main path's
+  (above): the anchors in the view are.
+- The js build was measured on the four views only, not on pans.
+- One to three rounds per figure, on a laptop shared with other agents.
