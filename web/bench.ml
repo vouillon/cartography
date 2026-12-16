@@ -388,7 +388,8 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
       let ts = Array.make frames 0.
       and cpu = Array.make frames 0.
       and entry = Array.make frames 0.
-      and lcpu = Array.make frames 0. in
+      and lcpu = Array.make frames 0.
+      and lparts = Array.make frames [||] in
       let measure_start = now () in
       let long_frames =
         if detail then Some (observe_long_frames ()) else None
@@ -432,6 +433,21 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
               new_jobs := a.new_job_ms :: !new_jobs;
             label_cpu := (a.update_ms +. a.draw_ms) :: !label_cpu;
             lcpu.(i) <- a.update_ms +. a.draw_ms;
+            (let f = a.frame in
+             lparts.(i) <-
+               [|
+                 f.f_place;
+                 f.f_apply;
+                 f.f_read;
+                 f.f_raster;
+                 f.f_atlas;
+                 f.f_layout;
+                 f.f_upload;
+                 f.f_reset;
+                 f.f_readback;
+                 float f.f_texts;
+                 float f.f_uploads;
+               |]);
             last_label := Some a
         | _ -> ());
         (match env.loader with
@@ -656,7 +672,9 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
               ( "frameLog",
                 arr
                   (List.init frames (fun i ->
-                       nums [ ts.(i); entry.(i); cpu.(i); lcpu.(i) ])) );
+                       nums
+                         ([ ts.(i); entry.(i); cpu.(i); lcpu.(i) ]
+                         @ Array.to_list lparts.(i)))) );
               ( "deliveryLog",
                 arr
                   (List.map

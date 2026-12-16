@@ -26,11 +26,14 @@
     both). The map of the view is drawn before its labels are read: since points
     of interest and house numbers, a dense view has hundreds of label chunks
     (445 at zoom 14 over Paris), which took the first 550 ms of a reload while
-    only tier 0 was drawn. A request none of whose chunks is still wanted is
-    aborted ([AbortController]). An answer of 200 (a server ignoring ranges) is
-    handled too (the chunks are then found at their offset in the whole file). A
-    request that fails (offline, an HTTP error) leaves its chunks waiting 1 s,
-    then 2, 4... up to 30 s before they are asked again.
+    only tier 0 was drawn. No label chunk is requested before the pages of the
+    view's geometry are loaded (else, on a fresh page, a label set whose chunks'
+    records are in the manifest went first: 36 of the 86 label chunks of Paris
+    at zoom 14 read before its geometry). A request none of whose chunks is
+    still wanted is aborted ([AbortController]). An answer of 200 (a server
+    ignoring ranges) is handled too (the chunks are then found at their offset
+    in the whole file). A request that fails (offline, an HTTP error) leaves its
+    chunks waiting 1 s, then 2, 4... up to 30 s before they are asked again.
 
     {b Offline store} (M8, with [?store]): a missing chunk whose key
     ({!Store.map_key} of its hash) is in the store is read from it (up to 16 at
@@ -209,11 +212,25 @@ val set_remote_labels : t -> bool -> unit
     worker fetches them ({!Label_remote}). {!labels} then gives none, and
     {!settled} does not wait for them. *)
 
-val label_request : t -> int list * bool
-(** The label chunks of the current tier meeting the view (with the margin), in
-    the order {!labels} would give them, and whether their pages are all loaded
-    (else some may be missing). *)
+type label_request = {
+  key : int list;
+      (** The label chunks of the current tier meeting the view (with the
+          margin), in the order {!labels} would give them. *)
+  pages_ok : bool;
+      (** Their pages are all loaded (else some may be missing). *)
+  geometry_pages_ok : bool;
+      (** The pages of the view's geometry are loaded (of its tier and of tier
+          0, without the margin): its label chunks may be fetched. Until then
+          the loader fetches none (the map of the view before its labels: a set
+          whose records are in the manifest would otherwise be read before the
+          geometry, whose records wait for their pages, on a fresh page). *)
+  view_requested : bool;
+      (** And the view's geometry is all requested (being read or loaded): the
+          view's label chunks come next in the loader's order. *)
+  map_ok : bool;  (** The view's geometry is loaded (its pages and chunks). *)
+}
 
+val label_request : t -> label_request
 val stats : t -> stats
 
 val settled : t -> bool

@@ -48,13 +48,26 @@
 //      cut by the path's ends) at least min_widths times the stroke's width_px (CSS
 //      pixels at the zoom) long, less a pixel of antialiasing.
 //  { "kind": "order", "map": ..., "view": [lon, lat, zoom], "size": [w, h], "params": ["", "chunkbudget=1"],
-//    "max_early": 2, "min_labels": 8 }
+//    "max_early": 2, "min_labels": 8, "max_early_fresh": 2 }
 //      The map of the view before its labels (chunk_loader.mli, "Fetching"), with the
-//      offline store (store=1, whatever OSM_NG_STORE says) and a budget: loads the view,
-//      waits until settled, empties the cache (benchmark mode, cold: the index pages stay)
-//      and loads the view again from the store. At most max_early of its label chunks
-//      (at least min_labels) may be read while some of its geometry is not loaded
-//      (earlyLabels); all are read, and labels are shown.
+//      offline store (store=1, whatever OSM_NG_STORE says) and a budget: loads the view
+//      on a fresh page from the network (the store emptied), then on another fresh page
+//      from the store (the index pages not loaded yet: at most max_early_fresh of its
+//      label chunks read while some of its geometry is not loaded, each time); on that
+//      page, empties the cache (benchmark mode, cold: the index pages stay) and loads
+//      the view again from the store. At most max_early of its label chunks (at least min_labels)
+//      may be read while some of its geometry is not loaded (earlyLabels); all are read,
+//      and labels are shown. With labelworker=1 in the params, the worker reads the label
+//      chunks: its count (earlyReads, the chunks it read while the page did not have
+//      the view's geometry) on the fresh page; the reload is the page's alone (the
+//      worker keeps what it read), so only the fresh page is checked.
+//  { "kind": "fallback", "map": ..., "views": [[lon, lat, zoom], [lon, lat, zoom]], "modes": ["start", ...] }
+//      The label worker failing (labelworker=1&labelworkerfail=MODE; "kill": the hook
+//      __map.labelWorkerKill() after the first view): the page places the labels itself.
+//      At the first view for start and init (the worker never places), at the second
+//      for crash, silent and kill (the worker placed the first): labels drawn, the same
+//      on screen as a page without the worker at that view, the fallback reported, no
+//      error but the worker's own.
 // "equivalence" also takes "points": [[lon, lat, [r, g, b], what, min_zoom], ...]: known
 // colours that both renderers must show there (e.g. sea and land).
 // Prints a report; exit 1 on failure, 2 without a browser.
@@ -394,29 +407,98 @@ async function order(cdp, su) {
   const [w, h] = su.size || [800, 600];
   report.push(`order: ${su.map} at ${lon}, ${lat}, z ${zoom} (${w}x${h}), the map of the view before its labels`);
   for (const params of su.params || ['']) {
-    const page = await open(cdp, plan.base, `map=${su.map}&routing=0&store=1${params ? '&' + params : ''}&view=${lon},${lat},${zoom}`, w, h);
+    const query = `map=${su.map}&routing=0&store=1${params ? '&' + params : ''}&view=${lon},${lat},${zoom}`;
+    const worker = /labelworker=1/.test(params);
+    // Fresh pages (their index pages load with the view; since the label sets' chunks
+    // were merged, manifest 12, a set of fewer than 256 chunks has its records in the
+    // manifest, known before the geometry's pages): from the network (the store emptied
+    // first), then from the store (a new page).
+    for (const from of ['network', 'store']) {
+      const page = await open(cdp, plan.base, from === 'network' ? `${query}&storeclear=1` : query, w, h);
+      const s = page.sessionId;
+      if (!(await evaluate(cdp, s, '__map.settled(120000)'))) fail(`order ${params}: fresh page (${from}) not settled`);
+      const a = await evaluate(cdp, s, '__map.stats()');
+      const lw = worker ? await evaluate(cdp, s, '__map.labelWorker()') : null;
+      const fresh = worker ? [lw.worker ? lw.worker.earlyReads : -1, lw.worker ? lw.worker.reads : -1] : [a.earlyLabels, a.labelReads];
+      const max = su.max_early_fresh ?? su.max_early;
+      note(`${params || 'default budget'}: fresh page from the ${from}: ${fresh[0]} of ${fresh[1]} label chunks read before the view's geometry was loaded` +
+        (worker ? ` (by the worker; fallback ${lw.fallback})` : '') + (from === 'store' ? ` (${a.requests} HTTP requests)` : ''));
+      if (worker && lw.fallback) fail(`order ${params}: the worker failed: ${lw.fallback}`);
+      if (!(fresh[1] >= su.min_labels)) fail(`order ${params}: fresh page (${from}): ${fresh[1]} label chunks read (at least ${su.min_labels})`);
+      if (fresh[0] > max) fail(`order ${params}: fresh page (${from}): ${fresh[0]} label chunks read before the view's geometry was loaded (at most ${max})`);
+      const errs = await errorsOf(cdp, page);
+      if (errs.length) fail(`order ${params}: fresh page (${from}): errors ${JSON.stringify(errs).slice(0, 400)}`);
+      // The store writes what it received in the background.
+      await evaluate(cdp, s, '__map.storeIdle ? __map.storeIdle() : null').catch(() => null);
+      await sleep(500);
+      if (from === 'network' || worker) { await page.detach(); continue; }
+      // The cold reload in the same page (the page's own: the worker keeps what it read).
+      await sleep(500);
+      const a2 = await evaluate(cdp, s, '__map.stats()');
+      await evaluate(cdp, s, `__map.bench({ name: 'order', path: [[${lon}, ${lat}, ${zoom}]], frames: 30, mode: 'cold' })`);
+      if (!(await evaluate(cdp, s, '__map.settled(60000)'))) fail(`order ${params}: not settled`);
+      const b = await evaluate(cdp, s, '__map.stats()');
+      const ls = await evaluate(cdp, s, '__map.labelStats()');
+      const reads = b.labelReads - a2.labelReads, early = b.earlyLabels - a2.earlyLabels;
+      note(`${params || 'default budget'}: ${b.visible} chunks visible, ${b.labelChunks} label chunks; reloaded from the store in the same page ` +
+        `(${b.requests - a2.requests} HTTP requests): ${reads} label chunks read, ${early} of them before the view's geometry was loaded; ${ls.placed} labels placed`);
+      // A chunk not yet written to the store would come from the server, in another order.
+      if (b.requests > a2.requests) fail(`order ${params}: ${b.requests - a2.requests} HTTP requests on the reload: not all from the store (a precondition, not the order)`);
+      if (b.labelChunks < su.min_labels) fail(`order ${params}: ${b.labelChunks} label chunks in the view: the view does not exercise the order`);
+      if (reads < b.labelChunks) fail(`order ${params}: ${reads} label chunks read of ${b.labelChunks}`);
+      if (early > su.max_early) fail(`order ${params}: ${early} label chunks read before the view's geometry was loaded (at most ${su.max_early})`);
+      if (!(ls.placed > 0)) fail(`order ${params}: no label shown`);
+      if (!b.complete) fail(`order ${params}: not complete`);
+      const errs2 = await errorsOf(cdp, page);
+      if (errs2.length) fail(`order ${params}: errors ${JSON.stringify(errs2).slice(0, 400)}`);
+      await page.detach();
+    }
+  }
+}
+
+// The label worker failing: the page takes over (label_layer.mli, set_remote).
+async function fallback(cdp, su) {
+  const [v1, v2] = su.views;
+  const at = (v) => `view=${v.join(',')}`;
+  report.push(`fallback: ${su.map}, the label worker failing (${su.modes.join(', ')}): the page places the labels`);
+  const onScreen = `__map.labels().filter(l => l[2] >= 0 && l[3] >= 0 && l[2] < innerWidth && l[3] < innerHeight).map(l => l[0] + '|' + l[1] + '|' + Math.round(10 * l[2]) / 10 + '|' + Math.round(10 * l[3]) / 10).sort()`;
+  const reference = {};
+  for (const v of [v1, v2]) {
+    const page = await open(cdp, plan.base, `map=${su.map}&routing=0&${at(v)}`);
+    await evaluate(cdp, page.sessionId, '__map.settled(60000)');
+    reference[v.join(',')] = await evaluate(cdp, page.sessionId, onScreen);
+    await page.detach();
+  }
+  for (const mode of su.modes) {
+    const late = mode !== 'start' && mode !== 'init';
+    const page = await open(cdp, plan.base, `map=${su.map}&routing=0&${at(v1)}&labelworker=1${mode === 'kill' ? '' : '&labelworkerfail=' + mode}`);
     const s = page.sessionId;
-    if (!(await evaluate(cdp, s, '__map.settled(120000)'))) fail(`order ${params}: first load not settled`);
-    // The store writes what it received in the background.
-    await sleep(500);
-    const a = await evaluate(cdp, s, '__map.stats()');
-    await evaluate(cdp, s, `__map.bench({ name: 'order', path: [[${lon}, ${lat}, ${zoom}]], frames: 30, mode: 'cold' })`);
-    if (!(await evaluate(cdp, s, '__map.settled(60000)'))) fail(`order ${params}: not settled`);
-    const b = await evaluate(cdp, s, '__map.stats()');
-    const ls = await evaluate(cdp, s, '__map.labelStats()');
-    const reads = b.labelReads - a.labelReads, early = b.earlyLabels - a.earlyLabels;
-    note(`${params || 'default budget'}: ${b.visible} chunks visible, ${b.labelChunks} label chunks; reloaded from the store ` +
-      `(${b.requests - a.requests} HTTP requests): ${reads} label chunks read, ${early} of them before the view's geometry was loaded ` +
-      `(first load: ${a.earlyLabels} of ${a.labelReads}); ${ls.placed} labels placed`);
-    // A chunk not yet written to the store would come from the server, in another order.
-    if (b.requests > a.requests) fail(`order ${params}: ${b.requests - a.requests} HTTP requests on the reload: not all from the store (a precondition, not the order)`);
-    if (b.labelChunks < su.min_labels) fail(`order ${params}: ${b.labelChunks} label chunks in the view: the view does not exercise the order`);
-    if (reads < b.labelChunks) fail(`order ${params}: ${reads} label chunks read of ${b.labelChunks}`);
-    if (early > su.max_early) fail(`order ${params}: ${early} label chunks read before the view's geometry was loaded (at most ${su.max_early})`);
-    if (!(ls.placed > 0)) fail(`order ${params}: no label shown`);
-    if (!b.complete) fail(`order ${params}: not complete`);
-    const errs = await errorsOf(cdp, page);
-    if (errs.length) fail(`order ${params}: errors ${JSON.stringify(errs).slice(0, 400)}`);
+    const t0 = Date.now();
+    const settled1 = await evaluate(cdp, s, '__map.settled(60000)');
+    const first = await evaluate(cdp, s, onScreen);
+    const lw1 = await evaluate(cdp, s, '__map.labelWorker()');
+    let v = v1, lw = lw1, settled = settled1;
+    if (late) {
+      if (lw1.fallback) fail(`fallback ${mode}: the worker failed before placing: ${lw1.fallback}`);
+      if (!lw1.results) fail(`fallback ${mode}: no result from the worker at the first view`);
+      if (mode === 'kill') await evaluate(cdp, s, '__map.labelWorkerKill()');
+      await evaluate(cdp, s, `__map.setView(${v2.join(',')})`);
+      v = v2;
+      settled = await evaluate(cdp, s, '__map.settled(60000)');
+      lw = await evaluate(cdp, s, '__map.labelWorker()');
+    }
+    const got = await evaluate(cdp, s, onScreen);
+    const ref = reference[v.join(',')];
+    const same = got.length === ref.length && got.every((x, i) => x === ref[i]);
+    const errs = (await errorsOf(cdp, page)).filter((e) => !/label worker|label_worker\.missing|labelworkerfail|404/.test(e));
+    note(`${mode}: fallback "${lw.fallback}" after ${((Date.now() - t0) / 1000).toFixed(1)} s; ${late ? `the worker's labels at the first view: ${first.length} on screen; ` : ''}` +
+      `then ${got.length} on screen (${ref.length} without the worker), identical: ${same}`);
+    if (!settled) fail(`fallback ${mode}: not settled`);
+    if (!lw.fallback) fail(`fallback ${mode}: no fallback reported`);
+    if (!got.length) fail(`fallback ${mode}: no label drawn`);
+    if (late && !first.length) fail(`fallback ${mode}: no label drawn by the worker before it failed`);
+    if (!same) fail(`fallback ${mode}: labels on screen differ from a page without the worker: ${got.filter((x) => !ref.includes(x)).slice(0, 3)} / ${ref.filter((x) => !got.includes(x)).slice(0, 3)}`);
+    if (errs.length) fail(`fallback ${mode}: errors ${JSON.stringify(errs).slice(0, 400)}`);
     await page.detach();
   }
 }
@@ -451,6 +533,7 @@ try {
     else if (su.kind === 'tiers') await tiers(browser.cdp, su);
     else if (su.kind === 'dashes') await dashes(browser.cdp, su);
     else if (su.kind === 'order') await order(browser.cdp, su);
+    else if (su.kind === 'fallback') await fallback(browser.cdp, su);
   }
 } finally {
   await stop(browser);

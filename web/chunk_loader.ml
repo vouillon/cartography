@@ -81,6 +81,14 @@ type stats = {
   early_labels : int;
 }
 
+type label_request = {
+  key : int list;
+  pages_ok : bool;
+  geometry_pages_ok : bool;
+  view_requested : bool;
+  map_ok : bool;
+}
+
 (* A chunk received, waiting for its turn to be read and uploaded ([budget]). *)
 type pending = {
   p_chunk : int;
@@ -142,6 +150,13 @@ type t = {
       (** And those of its label chunks (with the margin). *)
   mutable wide_pages_ok : bool;
       (** Every page the view wants (the margin, tier 0, labels) is loaded. *)
+  mutable geometry_pages_ok : bool;
+      (** The pages of the view's geometry (of its tier and tier 0, without the
+          margin) are loaded: its geometry chunks are known, so its label chunks
+          may be requested (they come after it). *)
+  mutable view_requested : bool;
+      (** The view's geometry (tier 0's and its tier's, without the margin) is
+          all requested or loaded: label chunks of the view come next. *)
   retry_at : float array;
       (** A chunk whose fetch failed waits until then (ms, [now ()]). *)
   failures : int array;  (** Consecutive failed fetches of a chunk. *)
@@ -213,6 +228,8 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     pages_ok = false;
     label_pages_ok = false;
     wide_pages_ok = false;
+    geometry_pages_ok = false;
+    view_requested = false;
     retry_at = Array.make n 0.;
     failures = Array.make n 0;
     store_hits = 0;
@@ -789,9 +806,20 @@ and refill t =
   let missing = ref [] in
   Array.iteri
     (fun i w ->
-      if w && t.states.(i) == Absent && t.retry_at.(i) <=. time then
-        missing := i :: !missing)
+      if
+        w
+        && t.states.(i) == Absent
+        && t.retry_at.(i) <=. time
+        && (t.geometry_pages_ok || not (Map_manifest.is_label_chunk t.m i))
+      then missing := i :: !missing)
     t.wanted;
+  t.view_requested <-
+    t.geometry_pages_ok
+    && not
+         (List.exists
+            (fun i ->
+              (not (Map_manifest.is_label_chunk t.m i)) && rank t i <= 1)
+            !missing);
   if not (List.is_empty !missing) then begin
     let cx = (t.view.min_x +. t.view.max_x) /. 2.
     and cy = (t.view.min_y +. t.view.max_y) /. 2. in
@@ -871,7 +899,8 @@ let request_pages t k ~view ~wide =
       List.concat_map (fun j -> missing true j wide) t.label_tiers_on
     else []
   in
-  let all = geometry @ missing false 0 view @ labels in
+  let tier0 = missing false 0 view in
+  let all = geometry @ tier0 @ labels in
   t.wide_pages_ok <- List.is_empty all;
   Map_pages.request t.pages all ~on_error:(fun msg ->
       Gl.report msg;
@@ -880,6 +909,9 @@ let request_pages t k ~view ~wide =
            (Js.wrap_callback (fun () -> t.on_change ()))
            (Js.float (Map_pages.retry_delay t.pages +. 10.))));
   t.pages_ok <- List.is_empty (missing false k view);
+  (* The view's own (not the margin's: offline, at the edge of a region downloaded, a
+     page of the margin may never come). *)
+  t.geometry_pages_ok <- t.pages_ok && List.is_empty tier0;
   t.label_pages_ok <- List.is_empty labels
 
 (* The queue, after a frame: a task of its own (so that the frame is not delayed). *)
@@ -1045,7 +1077,16 @@ let settled t =
   && (t.remote_labels || List.for_all (loaded t) t.label_view)
 
 let set_remote_labels t b = t.remote_labels <- b
-let label_request t = (t.label_view, t.label_pages_ok)
+
+let label_request t =
+  {
+    key = t.label_view;
+    pages_ok = t.label_pages_ok;
+    geometry_pages_ok = t.geometry_pages_ok;
+    view_requested = t.view_requested;
+    map_ok = t.pages_ok && List.for_all (loaded t) t.visible;
+  }
+
 let timings t = List.rev t.timings
 let deliveries t = List.rev t.deliveries
 

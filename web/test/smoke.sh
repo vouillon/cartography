@@ -144,9 +144,14 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     evict = ("(async () => { await __map.settled(60000); for (const [lon, lat] of [[6.1100, 49.6000], [6.1500, 49.6200], "
              "[6.0900, 49.6250], [6.1290, 49.6105]]) { __map.setView(lon, lat, 16.6); await __map.settled(60000); } "
              "const s = __map.labelStats(); const k = __map.labels().filter(l => l[2] > 0 && l[3] > 0 && l[2] < innerWidth && "
-             "l[3] < innerHeight).map(l => l[0]); return [s.atlasEvictions, s.atlasResets, s.dropped, k.includes('Boulevard Royal')]; })()")
+             "l[3] < innerHeight).map(l => l[0]); const w = __map.labelWorker ? __map.labelWorker() : null; "
+             "return [s.atlasEvictions, s.atlasResets, s.dropped, k.includes('Boulevard Royal'), w ? [w.drawn, w.fallback] : null]; })()")
     shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=200', 'width': 800,
                   'height': 600, 'evals': [evict]})
+    # The same with the label worker, which draws the atlas's images (the page packs
+    # and evicts): its images drawn, no fallback.
+    shots.append({'name': 'luxembourg-m9-evict-worker', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=200&labelworker=1',
+                  'width': 800, 'height': 600, 'evals': [evict]})
     for z in ['14.02', '14.6']:
         shots.append({'name': f'luxembourg-m9-buildings-{z}', 'query': f'{lux}&view=6.1300,49.6116,{z}', 'width': 800,
                       'height': 600, 'evals': [colour_count(0xd9d0c9, 1)]})
@@ -272,10 +277,12 @@ for r in d['results']:
             if not (isinstance(v, list) and v[0] > 0 and v[0] == v[1] and not v[2] and not v[3]):
                 problems.append(f'labels differ after a detour: {v}')
             print(f'     {v[0] if v else 0} labels, the same after a detour')
-        elif n.endswith('-evict'):
+        elif n.endswith(('-evict', '-evict-worker')):
             if not (isinstance(v, list) and v[0] > 0 and v[1] == 0 and v[2] == 0 and v[3]):
                 problems.append(f'atlas eviction: [evictions, resets, dropped, expected label drawn] = {v}')
-            print(f'     atlas of 200 rows: [evictions, resets, dropped, expected label drawn] = {v}')
+            if n.endswith('-worker') and not (isinstance(v, list) and v[4] and v[4][0] > 0 and v[4][1] is None):
+                problems.append(f'atlas eviction with the worker: [images it drew, fallback] = {v[4] if isinstance(v, list) else v}')
+            print(f'     atlas of 200 rows: [evictions, resets, dropped, expected label drawn, worker] = {v}')
         elif n.endswith('-edge'):
             if not v: problems.append('no label centred just outside the view')
             print(f'     labels centred just outside the view: {v}')

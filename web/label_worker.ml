@@ -7,9 +7,13 @@
    and sends back the labels placed at the step asked for. The page keeps the text
    atlas, the items and the drawing. See web/README.md, "Label placement in a worker".
 
-   Protocol (page -> worker): init {manifest, url, dpr, ah, port}; view {key?, recs?,
-   keys?, stored?, pagesOk, zoom, dpr, ah}. Worker -> page: ready; result {gen, key,
-   base, k, placed, own, meta, texts, xy, dropped, counts, stats}. *)
+   Protocol (page -> worker): init {manifest, url, dpr, ah, port, fail}; view {key?,
+   recs?, keys?, stored?, pagesOk, mapOk, zoom, dpr, ah}; ping. Worker -> page: ready
+   {urls}; inited; result {gen, key, base, k, placed, own, meta, texts, xy, dropped,
+   counts, stats}; pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
+   page's fallback): "init" fails the init; once it has sent a result (labelworkerfail=
+   MODE:N, N results), "crash" throws at the next view message with a new set of
+   chunks (uncaught: an error event on the page), "silent" answers nothing more. *)
 open Js_of_ocaml
 open Map_format
 module P = Label_place
@@ -263,6 +267,9 @@ type st = {
   mutable shown : (int list * int) option;
   mutable scheduled : bool;
   mutable gen : int;
+  mutable map_ok : bool;
+      (** The page has the geometry of the view (for [early]: the loader's
+          order). *)
   (* Statistics. *)
   mutable busy_ms : float;
   mutable fetch_ms : float;
@@ -280,6 +287,14 @@ type st = {
   mutable result_ms : float;
   mutable advance_ms : float;
   mutable stale : int;
+  mutable reads : int;  (** Label chunks received. *)
+  mutable early : int;
+      (** Of which while the page did not have the view's geometry yet. *)
+  mutable hold_until : float;
+      (** While the page does not have the view's geometry, no read before
+          ([hold_ms] after it lost it: a map that does not complete, e.g. a
+          chunk that fails, or a long pan, does not keep the labels away). *)
+  mutable hold_timer : bool;
 }
 
 let max_in_flight = 6
@@ -361,6 +376,8 @@ and receive st i (u8 : Typed_array.uint8Array Js.t) =
       ]
   in
   let keep (l : Map_labels.t) =
+    st.reads <- st.reads + 1;
+    if not st.map_ok then st.early <- st.early + 1;
     Int_tbl.remove st.loading i;
     Int_tbl.replace st.labels i l;
     st.clock <- st.clock + 1;
@@ -601,51 +618,69 @@ and read_stored st pt i =
    particular: in the order of the set. *)
 and refill st =
   let time = now () in
-  let missing =
-    List.filter
-      (fun i ->
-        (not (Int_tbl.mem st.labels i))
-        && (not (Int_tbl.mem st.loading i))
-        && Int_tbl.mem st.records i
-        &&
-        match Int_tbl.find_opt st.retry i with
-        | Some (at, _) -> at <=. time
-        | None -> true)
-      st.want
-  in
-  if not (List.is_empty missing) then begin
-    let from_store, from_net =
-      match st.port with
-      | Some _ ->
-          List.partition (fun i -> (Int_tbl.find st.records i).stored) missing
-      | None -> ([], missing)
+  if (not st.map_ok) && time <. st.hold_until then
+    begin if not st.hold_timer then begin
+      st.hold_timer <- true;
+      ignore
+        (Js.Unsafe.meth_call Js.Unsafe.global "setTimeout"
+           [|
+             inj
+               (Js.wrap_callback (fun () ->
+                    st.hold_timer <- false;
+                    schedule st));
+             num (st.hold_until -. time +. 5.);
+           |]
+          : Js.Unsafe.any)
+    end
+    end
+  else
+    let missing =
+      List.filter
+        (fun i ->
+          (not (Int_tbl.mem st.labels i))
+          && (not (Int_tbl.mem st.loading i))
+          && Int_tbl.mem st.records i
+          &&
+          match Int_tbl.find_opt st.retry i with
+          | Some (at, _) -> at <=. time
+          | None -> true)
+        st.want
     in
-    (match st.port with
-    | Some pt ->
-        let n = ref (List.length (List.filter (fun r -> not r.net) st.live)) in
+    if not (List.is_empty missing) then begin
+      let from_store, from_net =
+        match st.port with
+        | Some _ ->
+            List.partition (fun i -> (Int_tbl.find st.records i).stored) missing
+        | None -> ([], missing)
+      in
+      (match st.port with
+      | Some pt ->
+          let n =
+            ref (List.length (List.filter (fun r -> not r.net) st.live))
+          in
+          List.iter
+            (fun i ->
+              if !n < store_reads then begin
+                incr n;
+                read_stored st pt i
+              end)
+            from_store
+      | None -> ());
+      let net = ref (List.length (List.filter (fun r -> r.net) st.live)) in
+      if !net < max_in_flight && not (List.is_empty from_net) then
         List.iter
-          (fun i ->
-            if !n < store_reads then begin
-              incr n;
-              read_stored st pt i
+          (fun r ->
+            if !net < max_in_flight then begin
+              incr net;
+              fetch_net st r
             end)
-          from_store
-    | None -> ());
-    let net = ref (List.length (List.filter (fun r -> r.net) st.live)) in
-    if !net < max_in_flight && not (List.is_empty from_net) then
-      List.iter
-        (fun r ->
-          if !net < max_in_flight then begin
-            incr net;
-            fetch_net st r
-          end)
-        (Chunk_policy.coalesce ~max_length:(1024 * 1024) ~max_gap:(32 * 1024)
-           (List.map
-              (fun i ->
-                let r = Int_tbl.find st.records i in
-                (r.offset, r.length, i))
-              from_net))
-  end
+          (Chunk_policy.coalesce ~max_length:(1024 * 1024) ~max_gap:(32 * 1024)
+             (List.map
+                (fun i ->
+                  let r = Int_tbl.find st.records i in
+                  (r.offset, r.length, i))
+                from_net))
+    end
 
 (* ---- Candidates and jobs (as Label_layer) ---- *)
 
@@ -1031,6 +1066,8 @@ and send st (j : job) k own_placed poi_placed =
              float (Array.length (P.ranking_cands j.pois.ranking)) );
            ("jobAgeMs", now () -. j.created);
            ("stale", float st.stale);
+           ("reads", float st.reads);
+           ("earlyReads", float st.early);
          |])
   in
   post
@@ -1136,6 +1173,14 @@ and tick st =
 
 (* ---- Messages ---- *)
 
+(* The loader's order (chunk_loader.mli, "Fetching"): the view's geometry, then its
+   labels. The page sends the view's label chunks once its geometry is requested; their
+   reads wait until it is loaded too, at most [hold_ms] (labelworkerhold=MS). Measured
+   on fresh pages (Paris z14, z17, z19, Luxembourg z17, network and store, 2 rounds):
+   without the wait, up to 86 of 86 label chunks read before the view's geometry, the
+   first labels no sooner; with 500 or 5000 ms, none. *)
+let hold_ms = ref 500.
+
 let on_view st (d : Js.Unsafe.any) =
   st.gen <- st.gen + 1;
   let dpr = to_float (field d "dpr") and ah = to_int (field d "ah") in
@@ -1183,6 +1228,7 @@ let on_view st (d : Js.Unsafe.any) =
     st.want <-
       List.init key##.length (fun q ->
           int_of_float (Js.float_of_number (Typed_array.unsafe_get key q)));
+
     (* Requests none of whose chunks is wanted any more are aborted. *)
     let w = wanted_tbl st in
     List.iter
@@ -1195,13 +1241,79 @@ let on_view st (d : Js.Unsafe.any) =
       st.live
   end;
   st.pages_ok <- to_bool (field d "pagesOk");
+  let map_ok = to_bool (field d "mapOk") in
+  if st.map_ok && not map_ok then st.hold_until <- now () +. !hold_ms;
+  st.map_ok <- map_ok;
   st.zoom <- to_float (field d "zoom");
   schedule st
 
 let state = ref None
 
+(* The page's atlas: its images drawn here (Text_atlas.set_drawer), on a canvas of
+   their size, read and sent back (their buffers transferred). The icons are the
+   manifest's (none before init). *)
+let pen =
+  lazy
+    (let canvas =
+       Js.Unsafe.new_obj
+         Js.Unsafe.global##._OffscreenCanvas
+         [| inj 256; inj 64 |]
+     in
+     let ctx =
+       Js.Unsafe.meth_call canvas "getContext"
+         [|
+           str "2d";
+           inj
+             (Js.Unsafe.obj
+                [|
+                  ("alpha", inj Js._false); ("willReadFrequently", inj Js._true);
+                |]);
+         |]
+     in
+     (canvas, ctx))
+
+let pen_paths = ref [||]
+
+let on_draw st (d : Js.Unsafe.any) =
+  let t0 = now () in
+  let canvas, ctx = Lazy.force pen in
+  let icons = match st with Some st -> st.m.extras.icons | None -> [||] in
+  if Array.length !pen_paths <> Array.length icons then
+    pen_paths := Array.make (Array.length icons) None;
+  let msg, transfer =
+    Text_atlas.draw_batch ~canvas ~ctx ~paths:!pen_paths ~icons d
+  in
+  let n =
+    (Js.Unsafe.coerce (Js.Unsafe.get msg (Js.string "bufs"))
+      : Js.Unsafe.any Js.js_array Js.t)##.length
+  in
+  Js.Unsafe.set msg (Js.string "op") (str "drawn");
+  Js.Unsafe.set msg (Js.string "n") (inj n);
+  Js.Unsafe.set msg (Js.string "ms") (num (now () -. t0));
+  ignore
+    (Js.Unsafe.meth_call Js.Unsafe.global "postMessage"
+       [| msg; inj (Js.array transfer) |]
+      : Js.Unsafe.any)
+
+(* labelworkerfail (tests): the mode and the view message it starts at. *)
+let fail_mode = ref None
+let fail_at = ref 1
+
 let on_init (d : Js.Unsafe.any) =
   let t0 = now () in
+  (let h = field d "hold" in
+   if present h then hold_ms := to_float h);
+  let f = field d "fail" in
+  if present f then begin
+    (match String.split_on_char ':' (to_string f) with
+    | [ m; n ] ->
+        fail_mode := Some m;
+        fail_at := Option.value ~default:1 (int_of_string_opt n)
+    | m :: _ -> fail_mode := Some m
+    | [] -> ());
+    if Option.equal String.equal !fail_mode (Some "init") then
+      failwith "labelworkerfail=init"
+  end;
   let buf : Typed_array.arrayBuffer Js.t =
     Js.Unsafe.coerce (field d "manifest")
   in
@@ -1240,6 +1352,7 @@ let on_init (d : Js.Unsafe.any) =
       shown = None;
       scheduled = false;
       gen = 0;
+      map_ok = true (* until the first view: its wait starts then *);
       busy_ms = 0.;
       fetch_ms = 0.;
       requests = 0;
@@ -1255,24 +1368,55 @@ let on_init (d : Js.Unsafe.any) =
       result_ms = 0.;
       advance_ms = 0.;
       stale = 0;
+      reads = 0;
+      early = 0;
+      hold_until = 0.;
+      hold_timer = false;
     }
   in
   state := Some st;
   post [ ("op", str "inited"); ("ms", num (now () -. t0)) ]
 
+(* The scripts and code this worker loaded (for the page's service worker: offline, a
+   cold start needs them). *)
+let urls () =
+  Js.Unsafe.fun_call
+    (Js.Unsafe.pure_js_expr
+       {|(function () {
+           var urls = [self.location.href];
+           (self.performance.getEntriesByType ? self.performance.getEntriesByType('resource') : []).forEach(function (e) {
+             var u = new URL(e.name);
+             if (u.origin === self.location.origin && !/\.(map|mapidx|chunks)(\?|$)/.test(u.pathname) && !/\.wasm\.map$/.test(u.pathname)) urls.push(u.href);
+           });
+           return urls.filter(function (u, i) { return urls.indexOf(u) === i; });
+         })|})
+    [||]
+
 let () =
   Js.Unsafe.set Js.Unsafe.global (Js.string "onmessage")
     (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
          let d = field ev "data" in
-         match (to_string (field d "op"), !state) with
-         | "init", _ -> (
+         let op = to_string (field d "op") in
+         let failing =
+           match !state with Some st -> st.results >= !fail_at | None -> false
+         in
+         match (op, !state, !fail_mode) with
+         | _, _, Some "silent" when failing -> ()
+         | "view", Some _, Some "crash" when failing && present (field d "key")
+           ->
+             (* Uncaught: an error event on the page. *)
+             failwith "labelworkerfail=crash"
+         | "init", _, _ -> (
              try on_init d
              with e ->
                post
                  [
                    ("op", str "error");
                    ("msg", str ("init: " ^ Printexc.to_string e));
+                   ("fatal", inj Js._true);
                  ])
-         | "view", Some st -> on_view st d
+         | "view", Some st, _ -> on_view st d
+         | "draw", st, _ -> on_draw st d
+         | "ping", _, _ -> post [ ("op", str "pong") ]
          | _ -> ()));
-  post [ ("op", str "ready"); ("at", num (now ())) ]
+  post [ ("op", str "ready"); ("at", num (now ())); ("urls", urls ()) ]

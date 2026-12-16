@@ -14,7 +14,10 @@
 #   (simplification artefacts, measured only);
 # - Luxembourg, the city at zoom 14 (1600x1200), reloaded from the offline store: the
 #   map of the view before its label chunks (at most 2 of its 14 read before its
-#   geometry is loaded), with the default budget and with 1 ms;
+#   geometry is loaded), with the default budget and with 1 ms; on a fresh page too
+#   (index pages loading), and with the label worker (labelworker=1, its own reads);
+# - Luxembourg: the label worker failing (labelworkerfail=start, init, crash, silent,
+#   and killed): the page places the labels, the same as without the worker;
 # - the coded triangles (M6c) decoded by the Rust wasm decoder and by the OCaml one
 #   (decoder=ocaml), on Monaco and Liechtenstein: pixel for pixel identical (the same
 #   indices);
@@ -107,8 +110,12 @@ if has('luxembourg.map'):
                    'min_widths': 2.25, 'dprs': [1, 2.625],
                    'path': [[6.151857, 49.669102], [6.152099, 49.669102], [6.152340, 49.669126], [6.152662, 49.669149],
                             [6.152876, 49.669184], [6.153145, 49.669218]]})
+    # Also on a fresh page (its index pages loading with the view), for both paths.
     suites.append({'kind': 'order', 'map': 'data/luxembourg.map', 'view': [6.1300, 49.6116, 14.0], 'size': [1600, 1200],
-                   'params': ['', 'chunkbudget=1'], 'max_early': 2, 'min_labels': 8})
+                   'params': ['', 'chunkbudget=1', 'labelworker=1'], 'max_early': 2, 'max_early_fresh': 2, 'min_labels': 8})
+    # The label worker failing at its start and later: the page places the labels.
+    suites.append({'kind': 'fallback', 'map': 'data/luxembourg.map', 'views': [[6.1300, 49.6110, 17], [6.1400, 49.6080, 17]],
+                   'modes': ['start', 'init', 'crash', 'silent', 'kill']})
 # The Rust decoder against the OCaml one: the same indices, so the same pixels.
 li_views = [['country', 9.53, 47.17, 11.0], ['city', 9.5209, 47.1410, 14.5], ['street', 9.5215, 47.1395, 17.0]]
 mc_views = [['whole', 7.4200, 43.7380, 14.3], ['harbour', 7.4245, 43.7350, 16.2], ['street', 7.4275, 43.7395, 18.2]]
