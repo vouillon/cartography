@@ -9378,14 +9378,26 @@ sets" and "chunks decoded" cover both walks.
   - the 1 kB build's data file and records equal the 8 kB build's up to the sets;
   - manifest version 12 written, read back and rewritten identical, paged too; version 12
     bytes labelled 11 refused; a negative size refused; version 13 refused.
-- `dune test --force`: every test passes but the four 8-kB-against-1-kB checks of the
-  first run, which asked for the same floats (above); the check now asks for the grid
-  step and passes (`dune test test/render`, rerun).
-- `web/test/smoke.sh`: passes. `web/test/chunks.sh`: 18 failures, all in the dashes
-  suite, on `web/data/luxembourg.map`, a map of manifest version 6 (format 2, no dashes):
-  not caused by this change (not run before it). Both suites read maps of version 5 and
-  6 only, so they do not exercise version 12; the browser runs above do (no page or GL
-  error).
+- `dune test --force`: the first run failed only the four 8-kB-against-1-kB checks,
+  which asked for the same floats (above); the check now asks for the grid step. On
+  the commit, `dune test --root . --force` exits 0 (848 checks ok, 446 s, 836 MB).
+- `web/test/smoke.sh`: exits 0. `web/test/chunks.sh`: 18 failures, all in the dashes
+  suite, on `web/data/luxembourg.map`, a map of manifest version 6 (format 2, no
+  dashes). Run with `web/data/luxembourg.*` pointed at the Luxembourg maps built here
+  (`ONLY=dashes,order`), the dashes suite passes on both (version 11 and 12), and so does
+  the order suite: so the 18 failures come from that old map, not from this change.
+- Loader order (the order suite, Luxembourg-Ville z14, 1600×1200, a cold reload in the
+  same page): 0 label chunks of 33 (before) and of 25 (after) read before the view's
+  geometry was loaded, at the default budget and at 1 ms. On the first load of a fresh
+  page, all of them are read early, before and after: the label chunks' records are in
+  the manifest while the geometry waits for its index pages (the case the suite's
+  comment describes).
+- On a fresh page reloaded from the store (the "store" runs above), the merge moves more
+  sets into that case: a set of fewer than 256 chunks keeps its records in the manifest
+  (Paris's set 0, 481 → 159 chunks; both of Luxembourg's). Label chunks read before the
+  view's geometry: Paris z14 0 → 36 of 86, z17 0 → 6 of 24, z19 0 → 4 of 11,
+  Luxembourg-Ville 13 of 26 → 15 of 15 (one round). Times to labels from the store: as
+  in the table above (Paris z19 21 to 37 ms later, the other views the same or sooner).
 - A first browser run found a bug the native tests could not: the reader bounded the set
   size by `1 lsl 30`, which overflows the 31-bit ints of wasm_of_ocaml, so the wasm
   client refused every map with label sets ("label set 0: chunk bytes 0"). The bound is
@@ -9399,10 +9411,11 @@ sets" and "chunks decoded" cover both walks.
   `--poi-label-kb` option.
 - The second pass is identical only as measured (16 comparisons at 8 kB, 4 at 4 kB), not
   by construction: points move by up to 0.8 mm in frame coordinates.
-- The web suites (`chunks.sh`, `smoke.sh`) read `web/data`'s maps of version 5 and 6;
-  version 12 maps were exercised only by the browser runs here. The 18 dashes failures
-  of `chunks.sh` on `web/data/luxembourg.map` (version 6, no dashes) are inferred to be
-  from that old map, not from this change; they were not run at HEAD.
+- The web suites read `web/data`'s maps (version 5 and 6); version 12 maps went through
+  the dashes and order suites only by pointing `web/data` at them by hand, and through
+  the browser runs here.
+- On a fresh page, more label chunks are read before the view's geometry (above); the
+  time until the map is complete was not measured separately.
 - One or two rounds per figure, on a laptop shared with other agents (load not
   controlled). The machine was suspended for 9.5 hours during the session; no
   measurement spanned it.
