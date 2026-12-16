@@ -1495,7 +1495,9 @@ than 96) and at crossings of bridges (levels dropped below zoom 11, clamped to 1
 Maps built with `osmq render-chunks --format-v3` (not format 2, unchanged) carry points of
 interest: an icon and the name on its right, or the icon alone for a few unnamed kinds.
 `--no-pois` builds the map as before (manifest version 8, byte-identical);
-`--poi-label-kb 8` is the size of their label chunks (before compression, as `--label-kb`; about 2 kB stored).
+`--poi-label-kb 8` is the size of their label chunks: stored (compressed) bytes since
+manifest version 12 (December 16, 2026, "Label sets merged" below); before, the size
+before compression, as `--label-kb`, about 1.2 to 2.4 kB stored.
 
 **What** (`osm/render/poi_style.mli`, 58 categories in three groups): group 1, landmarks
 and major transport (stations, airports, hospitals, universities, museums, castles,
@@ -1542,6 +1544,25 @@ icon (manifest version 9 unchanged; a client from before this date refuses such 
 before. Luxembourg: the last tier's own label chunks 2.54 → 1.15 MB, and the set of zoom 16.5
 grows from 80 to 1,276 chunks; a view at zoom 14.5 or 15.5 fetches 35 to 51% fewer label
 bytes (Luxembourg-Ville and Châtelet, 1280×800 and 411×788).
+
+**Label sets merged** (manifest version 12, December 16, 2026): the chunks of the label
+sets were far below `--poi-label-kb`: the builder cut them at 8 kB of its format-1
+estimate (48 bytes a row plus text and points, about 58 bytes for a house number: 141
+rows), while a row stores in about 9 bytes (format 2, deflated): Luxembourg's set of zoom
+16.5 had 1,276 chunks of 1.2 kB on average. The rows of a set are still cut into the same
+pieces (same estimate, same cuts at jumps in the chunk-id order), then consecutive pieces
+are merged, in that order, while the sum of their stored lengths stays within
+`--poi-label-kb` (8 kB) and the next piece does not start with a jump; the merged rows are
+encoded again (never longer than the target so far; else the pieces would be written
+alone). Luxembourg: set 0 50 → 19 chunks, set 1 1,276 → 217 (6.4 kB on average), the
+index file 192 → 55 kB; Île-de-France: 481 → 159 and 8,719 → 1,517, index 1.47 → 0.64 MB.
+The geometry chunks and the tiers' own label chunks are byte for byte the same (the data
+file is identical up to the first chunk of a set). The manifest's `label_sets` gains a
+third value per set, its `set_chunk_bytes` (8192; information only): version 12. A client
+reads versions 11 and 12 alike (records and chunks unchanged; a version 11 map reads with
+0). Labels are found, loaded, decoded and cached per chunk as before; a view now loads
+more label bytes of the sets (a merged chunk reaches further outside it), fewer chunks
+(measured: `bench/m10-france.md`, "Label sets merged up to a stored size").
 
 **Icons**: SVG path data in the manifest (`icon_names`, `icon_paths`, `icon_boxes`: the
 view box, the side on the map, 15 CSS pixels, and a halo of 1.5), 48 icons, 21 kB: no

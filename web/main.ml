@@ -820,6 +820,17 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                            ("jobFrames", float s.job_frames);
                            ("jobWorkMs", s.job_work_ms);
                            ("jobMaxWorkMs", s.job_max_work_ms);
+                           ("newJobs", float s.new_jobs);
+                           ("newJobMs", s.new_job_ms);
+                           ("newJobMaxMs", s.new_job_max_ms);
+                           ("newJobTotalMs", s.new_job_total_ms);
+                           ("chains", float s.chains);
+                           ("candidatesMs", s.candidates_ms);
+                           ("orderMs", s.order_ms);
+                           ("chainMs", s.chain_ms);
+                           ("decoded", float s.decoded);
+                           ("jobCandidates", float (fst s.job_candidates));
+                           ("jobPoiCandidates", float (snd s.job_candidates));
                          |]))));
           set "setLabels"
             (f

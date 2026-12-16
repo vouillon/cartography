@@ -79,6 +79,14 @@ type tier_stats = {
   fills : fill_stats;
 }
 
+type label_cut = {
+  pieces : int;
+  piece_bytes : int;
+  next_piece_bytes : int;
+  barrier : bool;
+  fallback : bool;
+}
+
 type label_stats = {
   labels : int;
   label_points : int;
@@ -86,6 +94,11 @@ type label_stats = {
   label_chunk_bytes : int;
   text_bytes : int;
   label_jump_cuts : int;
+  label_target : int;
+  label_pieces : int;
+  label_merge_jumps : int;
+  label_fallbacks : int;
+  label_cuts : label_cut array;
 }
 
 type stats = {
@@ -2767,6 +2780,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
               {
                 Map_manifest.set_tier = last;
                 set_min_zoom = Poi_style.set_load_zoom set;
+                set_chunk_bytes = options.poi_label_bytes;
               });
         icons =
           Array.map
@@ -2802,10 +2816,12 @@ let build ?(options = default_options) db tables ~manifest ~data =
     ~finally:(fun () -> close_out_noerr oc)
     (fun () ->
       Array.iter
-        (fun (tier_index, table, target, path) ->
+        (fun (tier_index, table, target, merge, path) ->
           let first = Grow.length entries in
           let pending = ref [] and pending_bytes = ref 0 in
           let pending_box = ref (0., 0., 0., 0.) and label_jump_cuts = ref 0 in
+          (* The box of the first row of the piece being filled (the merge's jump test). *)
+          let pending_first = ref (0., 0., 0., 0.) in
           (* Format v3: cuts at jumps too, as the geometry chunks (the labels' rows are in
              frame metres in both formats, the boxes those of the manifest; bench/m10-france.md,
              "Label chunks in format 2"). *)
@@ -2818,8 +2834,10 @@ let build ?(options = default_options) db tables ~manifest ~data =
           and n_points = ref 0
           and n_bytes = ref 0
           and n_text = ref 0 in
+          let n_pieces = ref 0 and merge_jumps = ref 0 and fallbacks = ref 0 in
+          let cuts = ref [] in
           let label_in_flight = Queue.create () in
-          let write_label (chunk, bytes, bx0, by0, bx1, by1, hash) =
+          let write_label (chunk, bytes, (bx0, by0, bx1, by1), hash) =
             let len = Bytes.length bytes in
             let pad = ((!offset + 63) / 64 * 64) - !offset in
             output_string oc (String.make pad '\000');
@@ -2856,40 +2874,130 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 n_text := !n_text + String.length l.text)
               chunk.labels
           in
+          let encode items =
+            let chunk, bytes =
+              if options.format_v3 then
+                let chunk, s =
+                  encode_labels_v2 ?icons ~tier:tier_index
+                    ~quantum:(v3_quantum tier_index) items
+                in
+                (chunk, Bytes.unsafe_of_string s)
+              else
+                let chunk = encode_labels ~tier:tier_index items in
+                (chunk, Map_labels.to_bytes_with ~blit:fast_blit_payload chunk)
+            in
+            Map_labels.check ~classes:(Array.length label_classes) ?icons chunk;
+            let hash =
+              Map_digest.digest content_hash (Bytes.unsafe_to_string bytes)
+            in
+            (chunk, bytes, hash)
+          in
+          let union (x0, y0, x1, y1) (a0, b0, a1, b1) =
+            (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1)
+          in
+          (* Label sets (December 16, 2026): the pieces cut as above (by format 1's
+             bytes and at jumps) are merged, in their order, while the sum of their
+             stored lengths stays within [merge] and the next piece's first row is no
+             jump from the box of those merged ({!jump}); the merged rows are encoded
+             again (a chunk of the same rows in the same order). Should that chunk be
+             longer than [merge] (deflate of the whole longer than the sum of its
+             parts', not seen), its pieces are written as they were. The decisions
+             depend on the pieces' bytes only: the same on any number of domains. *)
+          let out_q = Queue.create () in
+          let drain_out k =
+            while Queue.length out_q > k do
+              List.iter
+                (fun (w, cut) ->
+                  write_label w;
+                  if cut.fallback then incr fallbacks;
+                  cuts := cut :: !cuts)
+                (Engine_pool.Pool.await (Queue.pop out_q))
+            done
+          in
+          let group = ref [] and group_bytes = ref 0 in
+          let group_box = ref (0., 0., 0., 0.) in
+          let flush_group ~next ~barrier =
+            match List.rev !group with
+            | [] -> ()
+            | ps ->
+                let sum = !group_bytes and box = !group_box in
+                group := [];
+                group_bytes := 0;
+                let cut =
+                  {
+                    pieces = List.length ps;
+                    piece_bytes = sum;
+                    next_piece_bytes = next;
+                    barrier;
+                    fallback = false;
+                  }
+                in
+                let alone () =
+                  List.map
+                    (fun (_, ((_, b, _, _) as w), _) ->
+                      ( w,
+                        {
+                          pieces = 1;
+                          piece_bytes = Bytes.length b;
+                          next_piece_bytes = 0;
+                          barrier = false;
+                          fallback = true;
+                        } ))
+                    ps
+                in
+                Queue.push
+                  (Engine_pool.Pool.async (fun () ->
+                       match ps with
+                       | [ (_, w, _) ] -> [ (w, cut) ]
+                       | _ ->
+                           let items =
+                             List.concat_map (fun (items, _, _) -> items) ps
+                           in
+                           let chunk, bytes, hash = encode items in
+                           if Bytes.length bytes <= Option.get merge then
+                             [ ((chunk, bytes, box, hash), cut) ]
+                           else alone ()))
+                  out_q;
+                drain_out (2 * Engine_pool.Pool.domains ())
+          in
+          let take ((_, ((_, bytes, pbox, _) as w), first_box) as piece) =
+            incr n_pieces;
+            match merge with
+            | None -> write_label w
+            | Some limit ->
+                let size = Bytes.length bytes in
+                (match !group with
+                | [] -> ()
+                | _ ->
+                    let barrier =
+                      label_jumps && jump ~margin !group_box first_box
+                    in
+                    if barrier || !group_bytes + size > limit then begin
+                      if barrier then incr merge_jumps;
+                      flush_group ~next:size ~barrier
+                    end);
+                (group_box :=
+                   match !group with [] -> pbox | _ -> union !group_box pbox);
+                group := piece :: !group;
+                group_bytes := !group_bytes + size
+          in
           let drain_labels k =
             while Queue.length label_in_flight > k do
-              write_label (Engine_pool.Pool.await (Queue.pop label_in_flight))
+              take (Engine_pool.Pool.await (Queue.pop label_in_flight))
             done
           in
           let emit () =
             if match !pending with [] -> false | _ -> true then begin
               let items = List.rev !pending in
-              let bx0, by0, bx1, by1 = !pending_box in
+              let pbox = !pending_box and first_box = !pending_first in
               pending := [];
               pending_bytes := 0;
               Queue.push
                 (Engine_pool.Pool.async (fun () ->
-                     let chunk, bytes =
-                       if options.format_v3 then
-                         let chunk, s =
-                           encode_labels_v2 ?icons ~tier:tier_index
-                             ~quantum:(v3_quantum tier_index) items
-                         in
-                         (chunk, Bytes.unsafe_of_string s)
-                       else
-                         let chunk = encode_labels ~tier:tier_index items in
-                         ( chunk,
-                           Map_labels.to_bytes_with ~blit:fast_blit_payload
-                             chunk )
-                     in
-                     Map_labels.check
-                       ~classes:(Array.length label_classes)
-                       ?icons chunk;
-                     let hash =
-                       Map_digest.digest content_hash
-                         (Bytes.unsafe_to_string bytes)
-                     in
-                     (chunk, bytes, bx0, by0, bx1, by1, hash)))
+                     let chunk, bytes, hash = encode items in
+                     ( (match merge with Some _ -> items | None -> []),
+                       (chunk, bytes, pbox, hash),
+                       first_box )))
                 label_in_flight;
               drain_labels (2 * Engine_pool.Pool.domains ())
             end
@@ -2900,6 +3008,10 @@ let build ?(options = default_options) db tables ~manifest ~data =
             ~finally:(fun () ->
               while not (Queue.is_empty label_in_flight) do
                 try ignore (Engine_pool.Pool.await (Queue.pop label_in_flight))
+                with _ -> ()
+              done;
+              while not (Queue.is_empty out_q) do
+                try ignore (Engine_pool.Pool.await (Queue.pop out_q))
                 with _ -> ()
               done)
             (fun () ->
@@ -2959,6 +3071,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
                             emit ()
                           end
                           end;
+                        if match !pending with [] -> true | _ -> false then
+                          pending_first := box;
                         (pending_box :=
                            match !pending with
                            | [] -> box
@@ -2971,7 +3085,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
                       done))
                 table;
               emit ();
-              drain_labels 0);
+              drain_labels 0;
+              flush_group ~next:0 ~barrier:false;
+              drain_out 0);
           if not (String.equal path "") then drop_if path;
           let count = Grow.length entries - first in
           let all = Grow.to_array entries in
@@ -2992,16 +3108,25 @@ let build ?(options = default_options) db tables ~manifest ~data =
               label_chunk_bytes = !n_bytes;
               text_bytes = !n_text;
               label_jump_cuts = !label_jump_cuts;
+              label_target = Option.value merge ~default:0;
+              label_pieces = !n_pieces;
+              label_merge_jumps = !merge_jumps;
+              label_fallbacks = !fallbacks;
+              label_cuts = Array.of_list (List.rev !cuts);
             }
             :: !label_stats)
         (Array.append
            (Array.mapi
               (fun index (table, path) ->
-                (index, table, options.label_bytes, path))
+                (index, table, options.label_bytes, None, path))
               label_tables)
            (Array.map
               (fun (table, path) ->
-                (last, table, options.poi_label_bytes, path))
+                ( last,
+                  table,
+                  options.poi_label_bytes,
+                  Some options.poi_label_bytes,
+                  path ))
               poi_tables)));
   let label_seconds = Sys.time () -. c0 in
   let m =

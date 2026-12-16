@@ -348,7 +348,27 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain
                  Printf.sprintf " (format 2, %d cut at a jump)"
                    s.label_jump_cuts
                else "")
-              (mb s.label_chunk_bytes) (kb s.text_bytes))
+              (mb s.label_chunk_bytes) (kb s.text_bytes);
+          if s.label_target > 0 then begin
+            let sizes =
+              Array.map
+                (fun (c : Chunk_build.label_cut) -> c.piece_bytes)
+                s.label_cuts
+            in
+            Array.sort compare sizes;
+            let n = Array.length sizes in
+            let q f = if n = 0 then 0 else sizes.(min (n - 1) (f * n / 100)) in
+            Printf.printf
+              "  merged from %d pieces up to %d bytes stored: %d stopped at a \
+               jump, %d written alone (merged too long); pieces per chunk \
+               %.1f; their pieces' bytes per chunk (the chunk, encoded again, \
+               is smaller) p10 %d, p50 %d, p90 %d, max %d\n"
+              s.label_pieces s.label_target s.label_merge_jumps
+              s.label_fallbacks
+              (float s.label_pieces /. float (max 1 s.label_chunks))
+              (q 10) (q 50) (q 90)
+              (if n = 0 then 0 else sizes.(n - 1))
+          end)
         stats.label_tiers;
       Option.iter
         (fun (s : Osm_render.Pois.stats) ->
@@ -535,8 +555,11 @@ let render_chunks_cmd =
       value & opt int 8
       & info [ "poi-label-kb" ] ~docv:"KB"
           ~doc:
-            "Target size of a label chunk of points of interest (as \
-             --label-kb: before compression).")
+            "Stored size of a label chunk of the label sets (points of \
+             interest, house numbers): their rows are cut into pieces of about \
+             as many bytes before compression (as --label-kb), then \
+             neighbouring pieces are merged while their stored bytes stay \
+             within it (manifest version 12).")
   in
   let drop_intermediate =
     Arg.(

@@ -173,6 +173,8 @@ type stats = {
   candidates_ms : float;
   order_ms : float;
   chain_ms : float;
+  decoded : int;
+  job_candidates : int * int;
 }
 
 type t = {
@@ -244,6 +246,7 @@ type t = {
   mutable candidates_ms : float;
   mutable order_ms : float;
   mutable chain_ms : float;
+  mutable decoded : int;
   mutable verts :
     (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t;
   mutable idx : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t;
@@ -388,6 +391,7 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     candidates_ms = 0.;
     order_ms = 0.;
     chain_ms = 0.;
+    decoded = 0;
     verts =
       Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (floats * 4096);
     idx = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 8192;
@@ -889,6 +893,7 @@ let prepare t (p : prep) ~deadline =
           let td = now () in
           let c, sort_ms = decode t ~pass i l in
           Int_tbl.replace t.chunks i c;
+          t.decoded <- t.decoded + 1;
           t.candidates_ms <- t.candidates_ms +. (now () -. td -. sort_ms);
           t.order_ms <- t.order_ms +. sort_ms;
           incr units
@@ -1391,6 +1396,13 @@ let stats t =
     candidates_ms = t.candidates_ms;
     order_ms = t.order_ms;
     chain_ms = t.chain_ms;
+    decoded = t.decoded;
+    job_candidates =
+      (match t.job with
+      | Some j ->
+          ( Array.length (P.ranking_cands j.own.ranking),
+            Array.length (P.ranking_cands j.pois.ranking) )
+      | None -> (0, 0));
   }
 
 let placed t (cam : Camera.t) =

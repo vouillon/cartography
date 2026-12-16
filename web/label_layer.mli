@@ -175,6 +175,12 @@ type stats = {
   order_ms : float;
       (** In all: sorting the chunks arriving, merging the orders (likewise). *)
   chain_ms : float;  (** In all: making the jobs (their chains). *)
+  decoded : int;
+      (** In all: label chunks decoded into candidates (a chunk kept from a set
+          to the next is not decoded again). *)
+  job_candidates : int * int;
+      (** The current job's candidates, of every chunk of its set (not only
+          those eligible): the labels', the second pass's. *)
 }
 
 val stats : t -> stats
