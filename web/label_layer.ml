@@ -609,7 +609,9 @@ let leaves t (cam : Camera.t) =
    came all at once in the final upload (35 to 45 ms after a pan's placement). *)
 let raster_budget_ms = 4.
 
-(* Images drawn by the worker uploaded per frame, at most (about): measured, ... *)
+(* Images drawn by the worker uploaded per frame, at most (about; the rest at the next
+   frames): with it, at most 2 ms of uploads in a frame of the Paris and Luxembourg
+   zooms at a pixel ratio of 2.625 (bench/m10-france.md). *)
 let upload_max_bytes = 1 lsl 20
 let icon_of t (c : P.candidate) = Map_manifest.class_icon t.manifest c.cls
 
@@ -1179,7 +1181,8 @@ let update_remote t rm (cam : Camera.t) =
       t.place_total_ms <- t.place_total_ms +. dt
   | _ -> ());
   t.pending <- not (remote_shown t cam);
-  Label_remote.check r ~waiting:t.pending;
+  (* Waiting for the worker: for the view's labels, or for images it was asked to draw. *)
+  Label_remote.check r ~waiting:(t.pending || Text_atlas.waiting t.atlas > 0);
   tidy t cam t_start;
   Text_atlas.send t.atlas;
   t.f_read <- Label_remote.frame_read_ms r;

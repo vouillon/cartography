@@ -13,7 +13,8 @@
    counts, stats}; pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
    page's fallback): "init" fails the init; once it has sent a result (labelworkerfail=
    MODE:N, N results), "crash" throws at the next view message with a new set of
-   chunks (uncaught: an error event on the page), "silent" answers nothing more. *)
+   chunks (uncaught: an error event on the page), "silent" answers nothing more (but
+   still draws the images the page asks for, those of the results it sent). *)
 open Js_of_ocaml
 open Map_format
 module P = Label_place
@@ -1401,7 +1402,8 @@ let () =
            match !state with Some st -> st.results >= !fail_at | None -> false
          in
          match (op, !state, !fail_mode) with
-         | _, _, Some "silent" when failing -> ()
+         | op, _, Some "silent" when failing && not (String.equal op "draw") ->
+             ()
          | "view", Some _, Some "crash" when failing && present (field d "key")
            ->
              (* Uncaught: an error event on the page. *)
