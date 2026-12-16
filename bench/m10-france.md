@@ -10021,11 +10021,13 @@ of pixels away from edges). Built again from the maps' databases, both pass.
 ### Recommendation
 
 The wasm worker can become the default. It takes the label work off the page (its label
-CPU per frame a half to a sixth of the main path's, its worst a quarter to a third on
-the phone viewport throttled 4×), the page drops fewer frames on zooms and pans, labels
+CPU per frame a half to a sixth of the main path's, its worst a quarter to two fifths
+on the phone viewport throttled 4×), the page drops fewer frames on the phone
+viewport's zooms and on the laptop's pans (the laptop's zoom: no difference), labels
 are never missing (fallback tested at start, init, crash, silence and kill), it works
 offline, and the main path stays as it was. The js worker brings nothing more on the
-page's side and starts 100 to 200 ms later: keep it for the js build only.
+page's side and shows its first labels 60 to 190 ms later: keep it for the js build
+only.
 
 What remains: first labels 25 to 60 ms later from the network and 100 to 140 ms from the
 store (a round trip for the atlas's images; the worker could draw a result's images
