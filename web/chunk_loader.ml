@@ -820,6 +820,11 @@ and refill t =
             (fun i ->
               (not (Map_manifest.is_label_chunk t.m i)) && rank t i <= 1)
             !missing);
+  (* The view's label chunks once its geometry is all requested (a label chunk in the
+     store is not read while a geometry chunk of the view waits for the network). *)
+  if not t.view_requested then
+    missing :=
+      List.filter (fun i -> not (Map_manifest.is_label_chunk t.m i)) !missing;
   if not (List.is_empty !missing) then begin
     let cx = (t.view.min_x +. t.view.max_x) /. 2.
     and cy = (t.view.min_y +. t.view.max_y) /. 2. in
