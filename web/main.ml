@@ -688,7 +688,16 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             else
               match Bench.of_spec arg with
               | Ok (path, mode, frames) ->
-                  Promise.to_any (Bench.run (bench_env app) ?mode ?frames path)
+                  (* benchdetail=1 in the page's URL: the frame log too. *)
+                  let detail =
+                    Js.to_bool
+                      (Js.Unsafe.js_expr
+                         "new \
+                          URLSearchParams(location.search).get('benchdetail') \
+                          === '1'")
+                  in
+                  Promise.to_any
+                    (Bench.run (bench_env app) ?mode ?frames ~detail path)
               | Error e ->
                   Promise.to_any
                     (Promise.reject (Promise.error_of_exn (Failure e))))));
