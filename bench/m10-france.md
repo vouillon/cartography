@@ -9168,3 +9168,454 @@ It has 5.2 points per edge, against 3.5 in Île-de-France.
   - the snap and polyline decode costs. Each path edge decodes its whole BP32 block;
     a block cache or a decode of the needed values only is possible.
   - `SHARE_MIN` and the cut's byte estimate.
+
+## Label sets merged up to a stored size
+
+December 16, 2026. Manifest version 12: the chunks of the label sets (points of interest
+and house numbers) are merged up to `--poi-label-kb` stored bytes. The maps were built
+with `osmq render-chunks --format-v3` from the same databases, before (HEAD 7429fca) and
+after.
+
+### Why the chunks were small
+
+The builder cut a label set's rows, in the order of the chunk ids, when the next row would
+take the chunk over `--poi-label-kb` (8 kB) of its format-1 size estimate: 48 bytes a row,
+plus its text and 8 bytes a point. A house number counts about 58 bytes, so a chunk held
+about 141 rows. Stored (format 2, deflated columns), a row takes about 9 bytes.
+Luxembourg's set of zoom 16.5 had 173,523 rows in 1,276 chunks: 136 rows and 1,243 bytes
+a chunk on average. Only 47 of the cuts were jumps.
+
+So the builder did reach its target, but the target was counted before compression. It
+was not one chunk per cell.
+
+### What changed
+
+- The rows of a set are cut into the same pieces as before: the same estimate, the same
+  cuts at jumps.
+- Consecutive pieces are then merged, in that order, while the sum of their stored lengths
+  stays within `--poi-label-kb` and the next piece does not start with a jump (the jump
+  test of the cut).
+- The merged rows are encoded again. If the result were over the target, the pieces would
+  be written alone; that never happened in any build here.
+- A merged chunk, encoded as one, is smaller than the sum of its pieces: the sets'
+  bytes fall by 7 to 12% (table below). So the chunks end near 6.5 kB, not 8 kB. Merging on the encoded size would need a trial
+  encoding per step; not done.
+- Only the label sets change. The geometry chunks and the tiers' own label chunks are byte
+  for byte the same: the data file and the chunk records are identical up to the first
+  chunk of a set, checked on both maps below.
+- Manifest version 12: `label_sets` holds a third value per set, the size its chunks were
+  merged up to (8192, information only). Records and chunks are unchanged, so a client
+  reads versions 11 and 12 alike; a version 11 map reads with 0. No client change was
+  needed to find, load, decode or place the chunks.
+
+### Sizes
+
+| Luxembourg | before | after |
+| :-- | --: | --: |
+| manifest | 98,632 B (v11) | 117,960 B (v12) |
+| index file (`.mapidx`) | 192,128 B, 7 pages | 54,912 B, 2 pages |
+| data file | 30,711,934 B | 30,473,912 B |
+| set 0 (groups 1 and 2) | 50 chunks, 120,310 B, mean 2,406 | 19 chunks, 111,582 B, mean 5,873 |
+| set 1 (group 3, house numbers) | 1,276 chunks, 1,586,585 B, mean 1,243 | 217 chunks, 1,392,227 B, mean 6,416 (p10 6,127, p50 6,628, max 7,263) |
+| all label chunks | 3,025,253 B | 2,822,167 B |
+
+| Île-de-France | before | after |
+| :-- | --: | --: |
+| manifest | 72,200 B (v11) | 86,472 B (v12) |
+| index file | 1,470,176 B, 56 pages | 643,744 B, 25 pages |
+| data file | 142,273,887 B | 140,581,540 B |
+| set 0 | 481 chunks, 1,163,573 B, mean 2,419 | 159 chunks, 1,046,935 B, mean 6,584 |
+| set 1 | 8,719 chunks, 11,153,033 B, mean 1,279 | 1,517 chunks, 9,814,231 B, mean 6,469 |
+| all label chunks | 20,227,315 B | 18,771,875 B |
+
+- The common prefix of the data files: Luxembourg 28,962,816 B and 864 chunks,
+  Île-de-France 129,667,840 B and 4,577 chunks.
+- Merging: Luxembourg set 1 has 1,276 pieces in 217 chunks, 12 merges stopped at a jump,
+  0 written alone; set 0 has 50 pieces in 19 chunks. Île-de-France: 8,719 pieces in
+  1,517 chunks (40 stopped at a jump) and 481 in 159 (9).
+- Builds: Luxembourg 22.0 s and 378 MB; Île-de-France 54.5 s and 2.08 GB after, 63.6 s
+  and 2.02 GB before (one run each; the difference is noise or cache).
+
+### What a view fetches
+
+Label-set bytes per view, from the manifests (1280×800, the loader's 10% margin, a grid
+of 64 views, `scripts` not committed):
+
+| Luxembourg-Ville grid (6.10–6.16 E, 49.59–49.63 N) | before | 2 kB | 4 kB | 8 kB |
+| :-- | --: | --: | --: | --: |
+| zoom 14.5 | 28.7k | 24.5k | 30.0k | 36.2k |
+| zoom 16.5 | 40.4k | 35.9k | 46.9k | 69.6k |
+| zoom 17 | 29.7k | 24.6k | 34.8k | 57.2k |
+| zoom 19 | 12.8k | 9.3k | 15.9k | 31.5k |
+
+- Paris grid (2.32–2.38 E, 48.845–48.875 N), before → 4 kB → 8 kB: 186.7k → 186.3k →
+  211.1k at zoom 14.5, 146.4k → 156.3k → 191.8k at 16.5, 95.1k → 103.0k → 136.0k at 17,
+  37.1k → 41.9k → 68.2k at 19. Set chunks per view: 72.6 → 67.4 → 30.2 at 14.5, 16.9 →
+  14.3 → 10.1 at 19.
+- Label requests per view (coalesced ranges) fall a little: Paris 6.4 → 5.5 at 14.5,
+  4.8 → 4.7 at 19; Luxembourg 4.0 → 4.0 and 3.5 → 3.5. A set's chunks are contiguous
+  in the data file, so the loader already coalesced them.
+- So the cost of tiny chunks was the index, the store's entries and the per-chunk work
+  of the client, not requests. Merging to 8 kB raises the set bytes a view loads by 13
+  to 145% (a merged chunk reaches further outside the view). 4 kB costs −0.2 to +13%
+  at Paris and +5 to +24% at Luxembourg, with half the chunks of before or fewer. The
+  default stays 8 kB, as asked; 4 kB is the compromise if bytes matter more than chunk
+  counts.
+
+The standard views, from the manifests (label chunks of all tiers, the tiers' own and
+the sets'; requests are the coalesced label ranges):
+
+| view | before | 4 kB | 8 kB |
+| :-- | :-- | :-- | :-- |
+| Paris z14 | 149 chunks, 731,954 B, 5 req | 142, 732,047 B, 5 | 86, 746,538 B, 4 |
+| Paris z17 | 54, 137,574 B, 4 | 41, 152,258 B, 4 | 24, 172,484 B, 4 |
+| Paris z19 | 19, 63,228 B, 3 | 16, 67,846 B, 3 | 11, 83,914 B, 3 |
+| Luxembourg-Ville z17 | 26, 95,746 B, 5 | 19, 93,152 B, 5 | 15, 121,238 B, 5 |
+
+### In the browser
+
+Headless Chrome 158 on the laptop's GPU, release build, 1280×800, dpr 1,
+the client after the change reading both maps, local server without latency. Each view
+on a fresh page: `store=0` (network), then "reload" (the page loaded once, then reloaded
+from the offline store, 0 HTTP requests). Two rounds; times are milliseconds from the
+navigation to the labels of the complete set shown.
+
+| view | map | requests | bytes | label chunks | labels at (network) | labels at (store) | set candidates (second pass) | heap |
+| :-- | :-- | --: | --: | --: | --: | --: | --: | --: |
+| Paris z14 | before | 21 | 6.90 MB | 149 | 682, 555 | 616, 632 | 10,803 | 13.1 MB |
+| | after | 20 | 6.90 MB | 86 | 529, 512 | 551, 580 | 12,556 | 13.4 MB |
+| Paris z17 | before | 7 | 590 kB | 54 | 327, 268 | 215, 211 | 6,299 | 8.5 MB |
+| | after | 7 | 579 kB | 24 | 275, 250 | 219, 202 | 9,767 | 9.8 MB |
+| Paris z19 | before | 5 | 256 kB | 19 | 303, 275 | 220, 212 | 1,951 | 16.4 MB |
+| | after | 5 | 264 kB | 11 | 274, 313 | 241, 249 | 3,547 | 18.7 MB |
+| Luxembourg-Ville z17 | before | 8 | 420 kB | 26 | 233, 223 | 206, 186 | 2,614 | 8.8 MB |
+| | after | 8 | 434 kB | 15 | 276, 213 | 218, 190 | 4,952 | 10.7 MB |
+
+- Paris is 2.3470 E, 48.8590 N; Luxembourg-Ville 6.1300 E, 49.6110 N. The first pass's
+  candidates are the same before and after (Paris z14 16,708, z17 1,486, z19 1,113,
+  Luxembourg 1,696).
+- Time to labels: the gain is clear only at Paris z14 (149 → 86 chunks to read and
+  decode: 43 to 153 ms sooner from the network, 52 to 65 ms from the store); elsewhere the differences are within the spread of two
+  rounds. Without network latency these times are mostly main-thread work; see the
+  slow-server run below.
+- Main-thread time preparing the set (decoding the chunks into candidates, sorting,
+  merging the orders) on load: Paris z14 23 to 29 ms before, 24 after; z17 12 to 19 →
+  12; z19 4 → 4 to 5; Luxembourg 5 to 6 → 6 to 10. Placing until shown (`jobWorkMs`):
+  Paris z19 86 to 90 → 103 to 106 ms, Luxembourg 65 to 69 → 79 to 80: more candidates of
+  the second pass to place (the set is a superset). The heap grows by 0.3 to 2.3 MB,
+  the decoded candidates of the larger chunks.
+
+**Over a slow server** (`serve.py --latency 40`: 40 ms before each response; one round,
+network, the 4 kB map too), labels complete at, in ms:
+
+| view | before | 4 kB | 8 kB |
+| :-- | --: | --: | --: |
+| Paris z14 | 1,001 | 959 | 954 |
+| Paris z17 | 622 | 511 | 537 |
+| Paris z19 | 543 | 549 | 568 |
+| Luxembourg-Ville z17 | 471 | 486 | 478 |
+
+The same requests as above (21, 20 or 21; 7; 5; 8). Merged chunks help at Paris z14 and
+z17 (fewer chunks to read and decode: 47 and 85 ms sooner) and are within noise at z19
+and Luxembourg (one round; between the two rounds above, a view varied by up to 63 ms). The 4 kB map's placements were compared too:
+identical on screen, both passes, at all four views.
+
+**The labels placed are the same.** In all 16 comparisons (4 views, 2 rounds, network and
+store), the labels drawn on screen (text, class, position to 0.1 px) are identical before
+and after: 111, 258, 135 and 193 labels, both passes, none only on one side. The whole set
+places more points of interest after (for example Paris z17: 548 → 861 placed), all of
+them outside the view: the set reaches further. This is measured, not guaranteed:
+
+- The first chain's candidates are byte for byte the same (the tiers' own chunks), so its
+  placement is the same.
+- The second chain places a strict superset of rows (the merged chunks around the view).
+  Its candidates near the view are the same rows, but their points are not the same
+  floats: a point is the chunk's origin plus its offset, and the origin changes with the
+  chunking. `test_chunks` measures it on Monaco and Liechtenstein (8 kB against 1 kB, the
+  same rows in the same order): nearly every point differs, by at most 0.8 mm, under the
+  0.1 m grid. A collision exactly at such an edge could flip; none was seen.
+
+### Pans
+
+The benchmark's warm mode (the path walked once, then measured, 480 frames), Paris,
+1280×800, two rounds. "Label CPU" is the label layer's update and draw per frame; "new
+sets" and "chunks decoded" cover both walks.
+
+| pan | map | label CPU per frame, mean (p95, max) | sets prepared | chunks decoded | decoding, ms | sorting and merging, ms | per set, mean ms |
+| :-- | :-- | :-- | --: | --: | --: | --: | --: |
+| z17, 2.335 → 2.365 E | before | 2.14 (5.2, 17.7); 1.94 (4.9, 6.2) | 99 | 158 | 3.5; 2.6 | 15.0; 13.9 | 0.45; 0.40 |
+| | after | 1.42 (4.5, 6.3); 1.37 (4.2, 7.3) | 43 | 55 | 3.8; 3.0 | 10.8; 11.9 | 0.61; 0.57 |
+| | 4 kB | 1.66 (5.0, 7.4) | 68 | 99 | 3.5 | 15.6 | 0.52 |
+| z19, 2.342 → 2.352 E | before | 0.67 (4.1, 6.7); 0.66 (4.2, 5.7) | 22 | 29 | 0.8; 1.0 | 2.3; 1.8 | 0.19; 0.20 |
+| | after | 0.38 (4.0, 6.1); 0.41 (4.0, 6.7) | 9 | 8 | 0.5; 1.0 | 2.2; 2.1 | 0.34; 0.40 |
+| | 4 kB | 0.58 (4.1, 6.7) | 14 | 18 | 0.4 | 2.1 | 0.29 |
+
+- No frame dropped in any pan (frame interval p99 16.8 ms).
+- The 4 kB rows come from a third run, where the 8 kB map measured 1.70 (z17) and 0.44
+  (z19): about ±0.3 ms between runs.
+- Cache behaviour: panning, the layer decodes only the chunks arriving (a chunk kept from
+  one set to the next is not decoded again, and its sorted run is merged as is). With
+  merged chunks, fewer sets change on the way (99 → 43 at z17, 22 → 9 at z19), and each
+  decodes fewer, larger chunks: 0.022 ms of decoding per chunk before, 0.069 after, at
+  z17. In all, the main thread spends less on labels during the pan: about 0.6 ms less
+  per frame at z17 and 0.3 ms at z19 (mean).
+- The candidates of a set are all placed, not only those in view: after, the second
+  pass holds 9,750 candidates at the end of the z17 pan (7,186 before) and 3,916 at
+  z19 (2,450). Placement is spread over frames (4 ms a frame); `placeMs` stays at 4 ms
+  a frame.
+
+### Tests
+
+- `test_chunks` (in the default `dune test`), on Monaco and Liechtenstein, for both label
+  sets, at 8 kB and at 1 kB:
+  - every row of a set's table is in exactly one chunk, in order (fields, zooms, text,
+    type, id, piece, points on the grid);
+  - no merged chunk over the target; no chunk that could have taken the next piece
+    (unless at a jump or the end); the chunks under half the size counted
+    (Liechtenstein set 0: 5, 4 before a jump and 1 at the end; set 1: 1, at the end);
+  - each chunk is in its set's range, of the set's tier, and found by a search on its
+    box (the index consistent);
+  - the 1 kB build's data file and records equal the 8 kB build's up to the sets;
+  - manifest version 12 written, read back and rewritten identical, paged too; version 12
+    bytes labelled 11 refused; a negative size refused; version 13 refused.
+- `dune test --force`: the first run failed only the four 8-kB-against-1-kB checks,
+  which asked for the same floats (above); the check now asks for the grid step. On
+  the commit, `dune test --root . --force` exits 0 (848 checks ok, 446 s, 836 MB).
+- `web/test/smoke.sh`: exits 0. `web/test/chunks.sh`: 18 failures, all in the dashes
+  suite, on `web/data/luxembourg.map`, a map of manifest version 6 (format 2, no
+  dashes). Run with `web/data/luxembourg.*` pointed at the Luxembourg maps built here
+  (`ONLY=dashes,order`), the dashes suite passes on both (version 11 and 12), and so does
+  the order suite: so the 18 failures come from that old map, not from this change.
+- Loader order (the order suite, Luxembourg-Ville z14, 1600×1200, a cold reload in the
+  same page): 0 label chunks of 33 (before) and of 25 (after) read before the view's
+  geometry was loaded, at the default budget and at 1 ms. On the first load of a fresh
+  page, all of them are read early, before and after: the label chunks' records are in
+  the manifest while the geometry waits for its index pages (the case the suite's
+  comment describes).
+- On a fresh page reloaded from the store (the "store" runs above), the merge moves more
+  sets into that case: a set of fewer than 256 chunks keeps its records in the manifest
+  (Paris's set 0, 481 → 159 chunks; both of Luxembourg's). Label chunks read before the
+  view's geometry: Paris z14 0 → 36 of 86, z17 0 → 6 of 24, z19 0 → 4 of 11,
+  Luxembourg-Ville 13 of 26 → 15 of 15 (one round). Times to labels from the store: as
+  in the table above (Paris z19 21 to 37 ms later, the other views the same or sooner).
+- A first browser run found a bug the native tests could not: the reader bounded the set
+  size by `1 lsl 30`, which overflows the 31-bit ints of wasm_of_ocaml, so the wasm
+  client refused every map with label sets ("label set 0: chunk bytes 0"). The bound is
+  now 16 MB.
+
+### Gaps
+
+- The chunks end near 6.5 kB, not 8 kB: the merge sums the pieces' stored lengths, and a
+  merged chunk compresses better. Not tuned.
+- The bytes a view loads grow (above); nothing in this change limits that but the
+  `--poi-label-kb` option.
+- The second pass is identical only as measured (16 comparisons at 8 kB, 4 at 4 kB), not
+  by construction: points move by up to 0.8 mm in frame coordinates.
+- The web suites read `web/data`'s maps (version 5 and 6); version 12 maps went through
+  the dashes and order suites only by pointing `web/data` at them by hand, and through
+  the browser runs here.
+- On a fresh page, more label chunks are read before the view's geometry (above). The
+  map is not complete later for it: from the store, two more rounds, the map complete at
+  Paris z14 401 and 455 ms before, 381 and 422 after; z17 147, 157 → 149, 140; z19 135,
+  147 → 143, 147; Luxembourg-Ville 134, 150 → 182, 144 (placements again identical).
+- One or two rounds per figure, on a laptop shared with other agents (load not
+  controlled). The machine was suspended for 9.5 hours during the session; no
+  measurement spanned it.
+
+## Label placement in a worker (prototype)
+
+December 16, 2026. `labelworker=1` (off by default): a dedicated worker fetches the label
+chunks of the view, decodes them, ranks their candidates, runs both placement chains and
+measures the texts; the page keeps the atlas, the items and the drawing. See
+`web/README.md`, "Label placement in a worker". Maps: the version 12 maps of the section
+above. Headless Chrome 158 on the laptop's GPU, release build, 1280×800, dpr 1, local
+server without latency. "main" is the default path, "worker" the same page with
+`labelworker=1`; each view on a fresh page.
+
+**In short.** The labels placed are identical to the main thread's at the four views, in
+wasm and in js, from the network and from the store. The main thread's label work on a
+load falls from 66–132 ms to 9–21 ms, and during pans its label CPU per frame from
+0.4–1.4 ms to 0.07–0.18 ms (mean). The worker costs 55–83 ms of start-up (wasm), so the
+first labels come later at the smaller views (40–90 ms); the map's geometry completes
+sooner. At normal speed no frame interval was over 16.7 ms on either path (one frame of
+more than 16 ms of CPU on the main path, none with the worker). Under a 4×
+throttle of the page (the worker cannot be throttled), label CPU per frame falls by about
+3.3 ms at z17, but the zoom drops as many frames with the worker as without (three rounds,
+within their spread).
+
+### Placements
+
+- The labels drawn (text, class, position to 0.1 px, all of them, in order) are identical
+  between the default path and the worker at Paris z14, z17, z19 and Luxembourg-Ville z17:
+  wasm (two rounds from the network, two from the store, one 4×-throttled) and js
+  (`target=js`, one round). On screen: 111, 258, 135 and 193 labels, none on one side
+  only, in both passes.
+- The default path on this build places what the milestone above placed (the same label
+  lists, in order, at the four views).
+- Widths: with `labelworkercheck=1` the page measured again every width the worker sent
+  (312, 1,798, 3,166 and 2,495 texts at the four views, wasm and js): 0 differences. The
+  worker's `OffscreenCanvas` takes the font string of `Text_atlas`; the page loads no web
+  font.
+
+### Loading a view
+
+Two rounds each; times in ms from the navigation. "Label work" is the main thread's: for
+the default path, preparing the set and placing (`newJobTotalMs` + `jobWorkMs`); with the
+worker, handling its result and showing it (`handleMs` + `placeTotalMs`).
+
+| view | | first labels | map complete | label work (page) | page heap | worker heap |
+| :-- | :-- | :-- | :-- | :-- | --: | --: |
+| Paris z14 | main | 607, 286 | 454, 487 | 83, 66 | 13.4 MB | |
+| | worker | 382, 445 | 448, 481 | 9, 14 | 3.1 MB | 12.1 MB |
+| Paris z17 | main | 352, 282 | 270, 216 | 132, 99 | 9.8 MB | |
+| | worker | 300, 299 | 120, 118 | 14, 13 | 2.9 MB | 8.8 MB |
+| Paris z19 | main | 281, 287 | 145, 142 | 112, 113 | 18.7 MB | |
+| | worker | 329, 346 | 99, 102 | 19, 19 | 3.5 MB | 17.5 MB |
+| Luxembourg-Ville z17 | main | 233, 234 | 178, 158 | 80, 82 | 10.7 MB | |
+| | worker | 273, 319 | 101, 142 | 16, 21 | 2.9 MB | 9.9 MB |
+
+- Labels complete: the same moment as the first labels in every run here (main, worker,
+  wasm, js, network, store, throttled): each view's labels came in one placement (main)
+  or one result (worker). In js: first labels 796, 524, 361, 315 ms (main) against 560,
+  411, 437, 381 (worker).
+- Requests and bytes are the same in total: the page plus the worker make the requests
+  the page made alone (20, 7, 5 and 8; the worker's 3 to 5 range requests, 123 to 877 kB).
+- The worker starts in 55 to 83 ms (from `new Worker` to its first message, wasm; 24 to
+  36 ms in js) and reads the manifest in 7 to 15 ms (13 to 25 in js). It then works 59 to
+  116 ms per view (wasm; 128 to 186 in js), 27 to 74 ms of it measuring texts. That
+  start-up is why the first labels come later at z19 and Luxembourg; at z14 and z17 the
+  page's own work, no longer competing, makes up for it. The geometry completes sooner
+  (the main thread no longer places labels meanwhile), but at z14 (6.9 MB of geometry).
+- A result is one message: 72 kB (z14) to 657 kB (z19), mostly the new candidates (312
+  to 3,203 at a time: 16 floats, their text and points each); typed arrays transferred.
+  Handling it takes the page 2.5 to 12.4 ms in one task.
+- Memory: the page's JS heap falls by 7 to 15 MB, the worker's holds 9 to 18 MB (the
+  read chunks, their candidates and the chains); in all about the same as before plus
+  the worker's runtime.
+
+From the offline store (reloaded, 0 HTTP requests; the worker reads its 86, 24, 11 and 15
+chunks through its port to the store worker), two rounds:
+
+| view | first labels, main | worker | map complete, main | worker |
+| :-- | :-- | :-- | :-- | :-- |
+| Paris z14 | 551, 497 | 406, 415 | 398, 368 | 438, 477 |
+| Paris z17 | 216, 219 | 272, 277 | 148, 150 | 138, 141 |
+| Paris z19 | 242, 234 | 280, 287 | 139, 135 | 141, 136 |
+| Luxembourg-Ville z17 | 188, 216 | 261, 268 | 149, 181 | 142, 133 |
+
+From the store the worker's start-up shows plainly: first labels 38 to 73 ms later but
+at z14.
+
+### Pans and a zoom
+
+The benchmark's warm mode, 480 frames, Paris: the z17 and z19 pans of the section above
+and a zoom from 14 to 18 at 2.3470 E, 48.8590 N. Two rounds (a second run of two rounds
+gave the same figures within 0.15 ms). Per frame, main thread. The worker's figures are
+for the bench alone (both walks of the warm mode), read before and after it.
+
+| path | | label CPU, mean (p95, max) | frame CPU, mean (p95) | frames over 16 ms (interval; CPU) | worker results; page handling them, total (largest) |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| z17 pan | main | 1.39 (4.6, 19.7); 1.28 (4.3, 7.0) | 1.96 (5.2); 1.74 (4.8) | 0; 1 and 0 | |
+| | worker | 0.18 (1.2, 4.7); 0.17 (1.1, 4.8) | 0.68 (1.7); 0.63 (1.6) | 0; 0 | 41, 42; 31 ms (2.7), 31 ms (2.6) |
+| z19 pan | main | 0.37 (4.0, 6.0); 0.37 (4.0, 6.0) | 0.78 (4.3); 0.76 (4.3) | 0; 0 | |
+| | worker | 0.08 (0.1, 3.6); 0.08 (0.1, 3.3) | 0.47 (0.7); 0.46 (0.6) | 0; 0 | 6, 6; 8 ms (2.3), 7 ms (1.7) |
+| zoom 14 → 18 | main | 2.04 (4.9, 13.4); 2.13 (5.1, 13.2) | 3.13 (7.3); 3.24 (7.5) | 0; 0 | |
+| | worker | 1.02 (2.3, 10.0); 1.04 (2.9, 10.1) | 2.12 (5.1); 2.24 (5.7) | 0; 0 | 82, 82; 26 ms (1.4), 27 ms (1.6) |
+
+- Every run held 60 frames a second (interval p99 16.8 ms, none dropped).
+- "Label CPU" is the label layer's update and draw in each frame; with the worker, the
+  page handles its results in message tasks between frames, not counted there: spread
+  over the 480 frames, 0.01 to 0.07 ms a frame more. What remains on the main thread:
+  that, and rasterising the new labels' images (the atlas), the items and their fades.
+- The worker worked 0.75 s (z17 pan), 0.17 to 0.19 s (z19) and 0.71 to 0.75 s (zoom) per
+  bench, decoding 55, 4 or 8, and 16 chunks (the main path: 55, 8 and 16).
+- The default path's figures are those of the milestone above on the same map: label
+  CPU 1.39 and 1.28 ms a frame at z17 (1.42 and 1.37 there), 0.37 at z19 (0.38 and 0.41).
+- Placements at the end of each path, settled: the labels anchored in the view are
+  identical between main and worker (257, 74 and 237 labels, both rounds), and so are the
+  numbers of labels and points of interest placed and eligible. Off screen, in the
+  margin drawn around the view, the drawn labels differ at the pans (15 to 17 at z17, 11
+  at z19, the same 11 in both rounds; none at the zoom); the nearest differing anchor is
+  85 px outside the view (a house number). At z19 main's lie on the side the pan went
+  to, the worker's on the side it came from: inferred, not traced in the code, the box
+  of drawn labels being made at a different moment. Main differs from itself there
+  between rounds (4 labels at z17), the worker does not.
+
+### With the page throttled 4×
+
+Chrome's CPU throttling (`Emulation.setCPUThrottlingRate`, rate 4) as a rough stand-in
+for a phone: it slows the page only. Chrome refuses it on a worker target ("Operation is
+only supported for pages, not workers"), so the worker ran at the laptop's full speed:
+these runs flatter the worker.
+
+- Views (one round): first labels 2,115 → 560 ms (Paris z14), 827 → 509 (z17), 895 → 540
+  (z19), 746 → 458 (Luxembourg); the page's label work 204 → 26 ms, 327 → 44, 424 → 66,
+  296 → 48; placements identical. Handling the view's one result took the page up to 39
+  ms (z19): a long task.
+- Pans (three rounds): label CPU per frame 4.42, 4.31, 4.51 → 1.23, 1.09, 1.14 ms (z17) and
+  2.05, 2.03, 2.07 → 0.53, 0.51, 0.53 (z19); frames over 16 ms of CPU 8, 8, 10 → 6, 4, 2
+  (z17) and 4, 1, 1 → 1, 0, 1 (z19); none dropped. Handling one result during a pan: up to
+  14 ms (z17), 8 ms (z19).
+- The zoom from 14 to 18 (three rounds): label CPU 7.42, 7.28, 7.50 → 5.15, 5.08, 5.27 ms a
+  frame; frames dropped 14, 16, 21 (main) against 23, 7, 25 (worker), frames over 16 ms of
+  CPU 70, 53, 75 against 76, 55, 76: no difference beyond the spread of the rounds. The
+  main path, throttled, showed 6 placements in the walk; with the worker the page showed
+  58 or 59 of 81 or 82 results and rasterised their labels, which keeps its frames as
+  loaded.
+- At the end of each path, settled: the labels anchored in the view identical (as
+  unthrottled; off screen 11 to 77 labels differ, the nearest 85 px outside the view).
+
+### Builds
+
+- `web/dune`: `(executables (names main label_worker) (modes js wasm))`, the site rule
+  listing `label_worker.bc.js`, `label_worker.bc.wasm.js` and
+  `label_worker.bc.wasm.assets/`. Release sizes: the worker's js 178 kB (61 kB gzipped);
+  its wasm loader 40 kB and code 240 kB (83 kB gzipped), against the page's 622 kB.
+- In a worker, the wasm loader finds its assets relative to the worker script (there is no
+  `document.currentScript`; `fetch` resolves against the worker's URL).
+- Both builds were measured: wasm everywhere, js at the four views (placements and widths
+  identical; the worker slower to work, 128 to 186 ms a view, but quicker to start).
+
+### Tests
+
+- With the parameter off, the default path's placements are those of the milestone
+  above (label lists identical in order at the four views).
+- `dune test`, `smoke.sh` and `chunks.sh` below ran on the prototype's commit (7c7302d);
+  the hook added after it is only built (last item).
+- On the prototype's commit: `dune test --root . --force` exits 0 (848 checks ok, 410 s,
+  837 MB); `web/test/smoke.sh` exits 0; `web/test/chunks.sh` fails only the 18 dashes
+  checks on `web/data`'s version 6 Luxembourg map, as before this change (section
+  above). These suites run the default path only; the worker is exercised by the runs
+  here, with no page, worker or GL error in any of them.
+- After the hook `labelWorkerResetMax` (for the pans' figures above): `dune build --root .`
+  (all targets, dev) and the release site build exit 0. The pans' table, the pans'
+  end comparisons and the second and third throttled rounds of the pans and the zoom ran
+  on that build; the views, the reloads, js and the first throttled round on 7c7302d.
+
+### Gaps
+
+- The throttled runs do not slow the worker (Chrome does not allow it); a phone would
+  slow both. Not run on a phone.
+- The page handles a result in one task: up to 12 ms at full speed for a view's first
+  result (z19, 3,203 new candidates), 39 ms throttled; during pans up to 2.7 ms (14 ms
+  throttled). Splitting it (the candidates over frames) is not done.
+- Offline: the worker reads and writes the store's chunks, but the service worker's
+  shell list holds what the page loaded, not the worker's own scripts and wasm code
+  (fetched by the worker): offline from a cold start, a page with `labelworker=1` would
+  lack its worker. Not tested offline.
+- The generation sent with each view comes back with each result, but the page does not
+  use it: a result is shown if its step is the view's (whatever its set, as the main
+  thread keeps the previous set's labels until the new one is placed).
+- No fallback: if the worker cannot start (its script missing, an error at its start),
+  the page fetches no label chunks and shows no labels (it reports the error; the view
+  never settles). Read from the code, not tested.
+- The default path's behaviour is unchanged (measured above), but its sources are not
+  untouched: `Label_layer.update` dispatches, `apply` is split, `Chunk_loader` and `Store`
+  gained the worker's hooks, and `store_worker.js` answers on a port (page messages carry
+  none, so they are answered as before; the store runs above use it). `offline.sh` was not
+  run.
+- Contour labels stay on the page (not in label chunks).
+- Off screen, the labels drawn at the end of a pan are not the same as the main path's
+  (above): the anchors in the view are.
+- The js build was measured on the four views only, not on pans.
+- One to three rounds per figure, on a laptop shared with other agents.

@@ -947,9 +947,9 @@ let test_manifest () =
     && raises (fun () ->
         Map_manifest.check { m with content_hash = Sha256_128 }))
     "accepted";
-  (let b12 = Bytes.copy b8 in
-   Bytes.set_int32_le b12 8 12l;
-   bad_bytes "manifest version 12" b12;
+  (let b13 = Bytes.copy b8 in
+   Bytes.set_int32_le b13 8 13l;
+   bad_bytes "manifest version 13" b13;
    (* Version 8 bytes called version 9: no label sets nor icons. *)
    let b9 = Bytes.copy b8 in
    Bytes.set_int32_le b9 8 9l;
@@ -982,7 +982,10 @@ let test_manifest () =
           |];
       extras =
         {
-          sets = [| { set_tier = nt - 1; set_min_zoom = 16.5 } |];
+          sets =
+            [|
+              { set_tier = nt - 1; set_min_zoom = 16.5; set_chunk_bytes = 0 };
+            |];
           icons =
             [|
               {
@@ -1084,19 +1087,83 @@ let test_manifest () =
          { e with class_icon = [| -1 |]; class_pass = [| 0 |] }));
   bad "version 9: a label set of a tier out of range"
     (with_extras (fun e ->
-         { e with sets = [| { set_tier = nt; set_min_zoom = 16.5 } |] }));
+         {
+           e with
+           sets =
+             [| { set_tier = nt; set_min_zoom = 16.5; set_chunk_bytes = 0 } |];
+         }));
   bad "version 9: a label set of zoom nan"
     (with_extras (fun e ->
-         { e with sets = [| { set_tier = 0; set_min_zoom = nan } |] }));
+         {
+           e with
+           sets =
+             [| { set_tier = 0; set_min_zoom = nan; set_chunk_bytes = 0 } |];
+         }));
+  bad "version 12: a label set of negative chunk bytes"
+    (with_extras (fun e ->
+         {
+           e with
+           sets =
+             Array.map
+               (fun (s : Map_manifest.label_set) ->
+                 { s with set_chunk_bytes = -1 })
+               e.sets;
+         }));
+  (* Version 12 (December 16, 2026): the label sets' chunks merged up to a stored size,
+     a third value per set; the records unchanged, so version 11 and before read as
+     before, with 0. *)
+  (let m12 =
+     with_extras (fun e ->
+         {
+           e with
+           sets =
+             Array.map
+               (fun (s : Map_manifest.label_set) ->
+                 { s with set_chunk_bytes = 8192 })
+               e.sets;
+         })
+   in
+   let b12 = Map_manifest.to_bytes m12 in
+   let r12 = Map_manifest.read (src_of b12) in
+   check
+     "version 12: merged label sets written as 12, read back, rewrite identical"
+     (Bytes.get_int32_le b12 8 = 12l
+     && r12.extras = m12.extras && r12.chunks = m12.chunks
+     && Bytes.equal b12 (Map_manifest.to_bytes r12)
+     && (Map_manifest.read (src_of b9)).extras.sets.(0).set_chunk_bytes = 0
+     && Map_manifest.has_merged_sets m12.extras
+     && not (Map_manifest.has_merged_sets m9.extras))
+     "differs";
+   check "version 12: paged, read back with its index"
+     (let p, idx =
+        Map_manifest.paginate ~page_chunks:1 ~digest:Map_digest.digest m12
+          ~index:"x.mapidx"
+      in
+      let rp = Map_manifest.read (src_of (Map_manifest.to_bytes p)) in
+      Map_manifest.load_index ~digest:Map_digest.digest rp
+        (Container.source_of_string idx);
+      Map_manifest.complete rp && rp.extras = m12.extras
+      && rp.chunks = m12.chunks)
+     "";
+   (* Version 12 bytes called version 11: two values per set expected, three there. *)
+   let b11 = Bytes.copy b12 in
+   Bytes.set_int32_le b11 8 11l;
+   bad_bytes "version 12 bytes called version 11" b11);
   bad "version 9: label tiers for no label set"
     (with_extras (fun e -> { e with sets = [||] }));
   check "version 9: label sets and icons on a map of format 2 refused"
     (raises (fun () ->
          Map_manifest.check
            { m9 with chunk_format = 2; content_hash = Blake2b_128 })
+    && (match
+          Map_manifest.version_of ~extras:true ~chunk_format:3
+            ~content_hash:Blake2b_128 ()
+        with
+      | _ -> false
+      | exception Invalid_argument _ -> true)
     &&
     match
-      Map_manifest.version_of ~extras:true ~chunk_format:3
+      Map_manifest.version_of ~merged_sets:true ~chunk_format:3
         ~content_hash:Blake2b_128 ()
     with
     | _ -> false
@@ -3443,6 +3510,163 @@ let check_shared name ~v2 ~v3 (m : Map_manifest.t) =
    the first chain's other labels and the points of interest placed are compared (the
    house numbers' set taken at every view, whatever its zoom, so that both have the same
    candidates), no house number over a point of interest. *)
+(* The label sets merged up to a stored size (December 16, 2026; manifest version 12):
+   each set's chunks hold the rows of its table (render/poi_labels<k>) exactly once and
+   in their order, fields, texts and points on the grid; a chunk merged from several
+   pieces is within the set's stored size, and none ends where the next piece would
+   have fitted but for a jump (the builder's account of its cuts, Chunk_build.label_cut,
+   against the manifest's lengths); the chunks under the set in the manifest, found by
+   a search on their boxes. Leftovers (chunks under half the size) are counted. *)
+(* The rows of the chunks of label set [s] in order, with their points in frame
+   coordinates as the client computes them (the chunk's origin plus the point,
+   floats). *)
+let set_rows_exact (m : Map_manifest.t) src s =
+  let lt = m.label_tiers.(Array.length m.tiers + s) in
+  let rows = ref [] in
+  for i = lt.label_first to lt.label_first + lt.label_count - 1 do
+    let c = m.chunks.(i) in
+    let ch =
+      Map_labels.read_any
+        ?icons:(Map_manifest.icons_of_classes m)
+        ~inflate:Osm_render.Deflate.inflate_raw
+        (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length)
+    in
+    Array.iter
+      (fun (l : Map_labels.label) ->
+        rows :=
+          ( (l.cls, l.priority, l.min_zoom, l.max_zoom, l.text),
+            (l.osm_type, l.id, l.piece),
+            List.init l.point_count (fun k ->
+                let p = l.point_first + k in
+                ( ch.origin_x +. ch.points.{2 * p},
+                  ch.origin_y +. ch.points.{(2 * p) + 1} )) )
+          :: !rows)
+      ch.labels
+  done;
+  List.rev !rows
+
+let check_set_merge name db (m : Map_manifest.t) src (stats : Chunk_build.stats)
+    =
+  let module T = Osm_render.Labels.Tier in
+  let nt = Array.length m.tiers in
+  let zoom z = if z = infinity then z else Float.round (z *. 100.) /. 100. in
+  Array.iteri
+    (fun s (set : Map_manifest.label_set) ->
+      let j = nt + s in
+      let lt = m.label_tiers.(j) in
+      let st = stats.label_tiers.(j) in
+      let target = set.set_chunk_bytes in
+      let q = Chunk_build.v3_quantum set.set_tier in
+      let chunk_rows = ref [] in
+      for i = lt.label_first to lt.label_first + lt.label_count - 1 do
+        let c = m.chunks.(i) in
+        let ch =
+          Map_labels.read_any
+            ?icons:(Map_manifest.icons_of_classes m)
+            ~inflate:Osm_render.Deflate.inflate_raw
+            (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length)
+        in
+        Array.iter
+          (fun (l : Map_labels.label) ->
+            chunk_rows :=
+              ( (l.cls, l.priority, l.min_zoom, l.max_zoom, l.text),
+                (l.osm_type, l.id, l.piece),
+                List.init l.point_count (fun k ->
+                    let p = l.point_first + k in
+                    ( Float.round ((ch.origin_x +. ch.points.{2 * p}) /. q),
+                      Float.round ((ch.origin_y +. ch.points.{(2 * p) + 1}) /. q)
+                    )) )
+              :: !chunk_rows)
+          ch.labels
+      done;
+      let table_rows = ref [] in
+      Q.scan (Db.table db (Printf.sprintf "render/poi_labels%d" s) ~def:T.def)
+      |> Q.iter_rows (fun r ->
+          table_rows :=
+            ( ( Row.get r T.cls,
+                Row.get r T.priority,
+                zoom (Row.get r T.min_zoom),
+                zoom (Row.get r T.max_zoom),
+                Row.get r T.text ),
+              ( Row.get r T.osm_type,
+                float (Row.get r T.osm_id),
+                Row.get r T.piece ),
+              List.map2
+                (fun lon lat ->
+                  ( Float.round (Map_pack.x_of_lon m.frame lon /. q),
+                    Float.round (Map_pack.y_of_lat m.frame lat /. q) ))
+                (Row.get r T.lons) (Row.get r T.lats) )
+            :: !table_rows);
+      let n_rows = List.length !table_rows in
+      check
+        (Printf.sprintf
+           "%s: label set %d: every row of its table in exactly one chunk, in \
+            order (%d rows, %d chunks)"
+           name s n_rows lt.label_count)
+        (n_rows > 0 && !chunk_rows = !table_rows)
+        (Printf.sprintf "%d rows in the chunks" (List.length !chunk_rows));
+      let cuts = st.label_cuts in
+      let len i = m.chunks.(lt.label_first + i).length in
+      let over = ref 0
+      and single_over = ref 0
+      and not_maximal = ref 0
+      and longer_than_sum = ref 0
+      and leftovers = ref 0
+      and leftover_end = ref 0
+      and leftover_jump = ref 0 in
+      Array.iteri
+        (fun i (c : Chunk_build.label_cut) ->
+          if c.pieces > 1 && len i > target then incr over;
+          if c.pieces = 1 && len i > target then incr single_over;
+          if c.pieces > 1 && len i > c.piece_bytes then incr longer_than_sum;
+          if
+            (not c.barrier) && (not c.fallback) && c.next_piece_bytes > 0
+            && c.piece_bytes + c.next_piece_bytes <= target
+          then incr not_maximal;
+          if 2 * len i < target then begin
+            incr leftovers;
+            if c.next_piece_bytes = 0 then incr leftover_end;
+            if c.barrier then incr leftover_jump
+          end)
+        cuts;
+      check
+        (Printf.sprintf
+           "%s: label set %d merged up to %d bytes stored: %d pieces in %d \
+            chunks (%d merges stopped at a jump, %d written alone), none \
+            merged over the size (%d single pieces over it), none short but at \
+            a jump or the end; %d under half the size (%d at the end, %d \
+            before a jump); merged longer than the sum of its pieces: %d"
+           name s target st.label_pieces lt.label_count st.label_merge_jumps
+           st.label_fallbacks !single_over !leftovers !leftover_end
+           !leftover_jump !longer_than_sum)
+        (target > 0 && st.label_target = target
+        && Array.length cuts = lt.label_count
+        && Array.fold_left
+             (fun a (c : Chunk_build.label_cut) -> a + c.pieces)
+             0 cuts
+           = st.label_pieces
+        && !over = 0 && !not_maximal = 0
+        && st.label_pieces >= lt.label_count)
+        (Printf.sprintf "%d over, %d not maximal" !over !not_maximal);
+      let misplaced = ref 0 in
+      for i = lt.label_first to lt.label_first + lt.label_count - 1 do
+        if
+          Map_manifest.label_tier_of_chunk m i <> j
+          || Map_manifest.tier_of_chunk m i <> set.set_tier
+          || not
+               (List.mem i
+                  (Map_manifest.search_labels m ~tier:j m.chunks.(i).box))
+        then incr misplaced
+      done;
+      check
+        (Printf.sprintf
+           "%s: label set %d: its chunks under it in the manifest, each found \
+            by a search on its box"
+           name s)
+        (!misplaced = 0)
+        (Printf.sprintf "%d not" !misplaced))
+    m.extras.sets
+
 let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
   let dir = Filename.concat work "out-pois" in
   if not (Sys.file_exists dir) then Sys.mkdir dir 0o755;
@@ -3488,13 +3712,87 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
       (Container.source_of_string
          (read_file (Filename.concat dir m'.paging.index)));
   check
-    (name ^ ": with points of interest, manifest version 9 read back")
+    (name
+   ^ ": with points of interest, manifest version 12 (label sets merged) read \
+      back")
     (Map_manifest.complete m' && m'.chunks = m.chunks && m'.extras = m.extras
     && Map_manifest.has_extras m'.extras
-    && Map_manifest.version_of ~extras:true ~chunk_format:m'.chunk_format
-         ~content_hash:m'.content_hash ()
-       = 9)
+    && Map_manifest.has_merged_sets m'.extras
+    && Array.for_all
+         (fun (s : Map_manifest.label_set) ->
+           s.set_chunk_bytes = options.poi_label_bytes)
+         m'.extras.sets
+    && String.get_int32_le (read_file manifest) 8 = 12l)
     "";
+  check_set_merge name db m' src stats;
+  (* A small size (1 kB stored): more chunks, merged from smaller pieces; the data file
+     up to the label sets and the records before them unchanged. *)
+  (let dir1 = Filename.concat work "out-pois-1k" in
+   if not (Sys.file_exists dir1) then Sys.mkdir dir1 0o755;
+   let manifest1 = Filename.concat dir1 (name ^ ".map")
+   and data1 = Filename.concat dir1 (name ^ ".chunks") in
+   let m1, stats1 =
+     Chunk_build.build
+       ~options:{ options with poi_label_bytes = 1024 }
+       db tables ~manifest:manifest1 ~data:data1
+   in
+   let file1 = read_file data1 in
+   let n1 = m1.label_tiers.(Array.length m1.tiers).label_first in
+   let p1 = int_of_float m1.chunks.(n1).offset in
+   check
+     (name
+    ^ ": label sets of 1 kB: the data file and the records before them as with \
+       8 kB")
+     (n1 = m.label_tiers.(Array.length m.tiers).label_first
+     && p1 = int_of_float m.chunks.(n1).offset
+     && String.sub file1 0 p1 = String.sub file 0 p1
+     && Array.sub m1.chunks 0 n1 = Array.sub m.chunks 0 n1)
+     "";
+   let r1 =
+     Map_manifest.read (Container.source_of_string (read_file manifest1))
+   in
+   if r1.paging.index <> "" then
+     Map_manifest.load_index ~digest:Map_digest.digest r1
+       (Container.source_of_string
+          (read_file (Filename.concat dir1 r1.paging.index)));
+   let src1 = Container.source_of_string file1 in
+   check_set_merge (name ^ " (1 kB)") db r1 src1 stats1;
+   (* Merged otherwise, the same candidates: the same rows in the same order; their
+      points in frame coordinates (the chunk's origin plus the point, as the client
+      adds them) depend on the chunk's origin below the grid's step: counted, and
+      within that step. *)
+   Array.iteri
+     (fun s (set : Map_manifest.label_set) ->
+       let q = Chunk_build.v3_quantum set.set_tier in
+       let a = set_rows_exact m' src s and b = set_rows_exact r1 src1 s in
+       let points = ref 0 and differ = ref 0 and worst = ref 0. in
+       let rows_same = ref (List.length a = List.length b) in
+       if !rows_same then
+         List.iter2
+           (fun (f, i, pa) (g, j, pb) ->
+             if f <> g || i <> j || List.length pa <> List.length pb then
+               rows_same := false
+             else
+               List.iter2
+                 (fun (x, y) (x', y') ->
+                   incr points;
+                   let d =
+                     Float.max (Float.abs (x -. x')) (Float.abs (y -. y'))
+                   in
+                   if d > 0. then incr differ;
+                   worst := Float.max !worst d)
+                 pa pb)
+           a b;
+       check
+         (Printf.sprintf
+            "%s: label set %d of 8 kB and of 1 kB: the same rows in the same \
+             order (%d rows), their points within the grid step (%g m) in \
+             frame coordinates (%d points, %d not the same float, at most %.2g \
+             m apart)"
+            name s (List.length a) q !points !differ !worst)
+         (!rows_same && !worst <= q)
+         "")
+     m'.extras.sets);
   check_labels (name ^ " (points of interest)") m' src;
   ignore manifest3;
   (* The label chunks, read once. *)

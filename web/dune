@@ -3,8 +3,8 @@
 ; routing runtime is Rust (routing-rs/build-wasm.sh writes data/routing.wasm). See
 ; README.md.
 
-(executable
- (name main)
+(executables
+ (names main label_worker)
  (modes js wasm)
  (flags
   (:standard -open Prelude -alert ++poly))
@@ -36,6 +36,10 @@
   main.bc.js
   main.bc.wasm.js
   (glob_files_rec main.bc.wasm.assets/**)
+  ; The label worker (prototype, labelworker=1)
+  label_worker.bc.js
+  label_worker.bc.wasm.js
+  (glob_files_rec label_worker.bc.wasm.assets/**)
   (glob_files data/*.pack)
   (glob_files data/*.dempack)
   dem_worker.js

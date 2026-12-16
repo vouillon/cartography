@@ -75,9 +75,14 @@ type options = {
           house numbers then go to the second set (placed after the points of
           interest), out of the last tier's own label chunks. *)
   poi_label_bytes : int;
-      (** Their label chunk size to aim for (default 8 kB, in format 1's bytes
-          as [label_bytes]: about 2 kB stored; smaller than the labels', so that
-          a view fetches fewer points of interest it does not show). *)
+      (** The stored size of the label sets' chunks (default 8 kB; December 16,
+          2026). Their rows are first cut into pieces of about as many of format
+          1's bytes (as [label_bytes]) and at jumps, then consecutive pieces are
+          merged while the sum of their stored lengths stays within it and the
+          next piece is no jump away ({!label_cut}); the manifest gives it per
+          set ([Map_manifest.label_set.set_chunk_bytes], version 12). Before,
+          the pieces were the chunks: 8 kB of format 1's bytes, about 2 kB
+          stored for points of interest and 1.2 kB with house numbers. *)
   drop_intermediate : bool;
       (** Drop intermediate [render/*] tables as soon as their last consumer
           finishes (default [false]). *)
@@ -148,13 +153,38 @@ type tier_stats = {
       *)
 }
 
+type label_cut = {
+  pieces : int;  (** The pieces merged into the chunk (1: one alone). *)
+  piece_bytes : int;  (** The sum of their stored lengths. *)
+  next_piece_bytes : int;
+      (** The stored length of the piece after the chunk (0 at the end of the
+          set, or after a chunk written alone, [fallback]). *)
+  barrier : bool;  (** That piece's first row is a jump away ({!jump}). *)
+  fallback : bool;
+      (** A piece written alone because the chunk merged from it and its
+          neighbours was longer than the target. *)
+}
+(** Why a label set's chunk ends where it does: the next piece did not fit
+    ([piece_bytes + next_piece_bytes] over the target), or was a jump away
+    ([barrier]), or the set ended. *)
+
 type label_stats = {
   labels : int;  (** Labels (pieces) of the tier. *)
   label_points : int;
   label_chunks : int;
   label_chunk_bytes : int;
   text_bytes : int;
-  label_jump_cuts : int;  (** Format v3: label chunks cut at a jump ({!jump}). *)
+  label_jump_cuts : int;
+      (** Format v3: pieces cut at a jump ({!jump}); the label chunks of a tier
+          are its pieces. *)
+  label_target : int;
+      (** Label sets: the stored size the pieces are merged up to
+          ([poi_label_bytes]); 0 for a tier's own label chunks (not merged). *)
+  label_pieces : int;  (** The pieces cut (before merging). *)
+  label_merge_jumps : int;  (** Merges stopped by a jump. *)
+  label_fallbacks : int;  (** Chunks written alone ({!label_cut.fallback}). *)
+  label_cuts : label_cut array;
+      (** Label sets: per chunk, in order (empty for a tier's own). *)
 }
 
 type stats = {

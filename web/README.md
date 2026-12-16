@@ -1787,7 +1787,9 @@ than 96) and at crossings of bridges (levels dropped below zoom 11, clamped to 1
 Maps built with `osmq render-chunks --format-v3` (not format 2, unchanged) carry points of
 interest: an icon and the name on its right, or the icon alone for a few unnamed kinds.
 `--no-pois` builds the map as before (manifest version 8, byte-identical);
-`--poi-label-kb 8` is the size of their label chunks (before compression, as `--label-kb`; about 2 kB stored).
+`--poi-label-kb 8` is the size of their label chunks: stored (compressed) bytes since
+manifest version 12 (December 16, 2026, "Label sets merged" below); before, the size
+before compression, as `--label-kb`, about 1.2 to 2.4 kB stored.
 
 **What** (`osm/render/poi_style.mli`, 58 categories in three groups): group 1, landmarks
 and major transport (stations, airports, hospitals, universities, museums, castles,
@@ -1834,6 +1836,25 @@ icon (manifest version 9 unchanged; a client from before this date refuses such 
 before. Luxembourg: the last tier's own label chunks 2.54 → 1.15 MB, and the set of zoom 16.5
 grows from 80 to 1,276 chunks; a view at zoom 14.5 or 15.5 fetches 35 to 51% fewer label
 bytes (Luxembourg-Ville and Châtelet, 1280×800 and 411×788).
+
+**Label sets merged** (manifest version 12, December 16, 2026): the chunks of the label
+sets were far below `--poi-label-kb`: the builder cut them at 8 kB of its format-1
+estimate (48 bytes a row plus text and points, about 58 bytes for a house number: 141
+rows), while a row stores in about 9 bytes (format 2, deflated): Luxembourg's set of zoom
+16.5 had 1,276 chunks of 1.2 kB on average. The rows of a set are still cut into the same
+pieces (same estimate, same cuts at jumps in the chunk-id order), then consecutive pieces
+are merged, in that order, while the sum of their stored lengths stays within
+`--poi-label-kb` (8 kB) and the next piece does not start with a jump; the merged rows are
+encoded again (never longer than the target so far; else the pieces would be written
+alone). Luxembourg: set 0 50 → 19 chunks, set 1 1,276 → 217 (6.4 kB on average), the
+index file 192 → 55 kB; Île-de-France: 481 → 159 and 8,719 → 1,517, index 1.47 → 0.64 MB.
+The geometry chunks and the tiers' own label chunks are byte for byte the same (the data
+file is identical up to the first chunk of a set). The manifest's `label_sets` gains a
+third value per set, its `set_chunk_bytes` (8192; information only): version 12. A client
+reads versions 11 and 12 alike (records and chunks unchanged; a version 11 map reads with
+0). Labels are found, loaded, decoded and cached per chunk as before; a view now loads
+more label bytes of the sets (a merged chunk reaches further outside it), fewer chunks
+(measured: `bench/m10-france.md`, "Label sets merged up to a stored size").
 
 **Icons**: SVG path data in the manifest (`icon_names`, `icon_paths`, `icon_boxes`: the
 view box, the side on the map, 15 CSS pixels, and a halo of 1.5), 48 icons, 21 kB: no
@@ -1902,6 +1923,83 @@ label chunks +55.5% (+21.8% with groups 1 and 2 only), data file +2.36%, build 5
 +20% (Luxembourg) and +29 to 31% (Île-de-France); from 16.5 (group 3 loaded) +37 to 49%.
 At the desktop, the labels' work per new set of chunks grows from about 50 to 60–90 ms
 (Paris, a street at 16.5), spread over 2 to 3 more frames of at most 4 ms.
+
+## Label placement in a worker (prototype, December 16, 2026)
+
+`labelworker=1` moves the label chunks' fetching, decoding, ranking and both placement
+chains to a dedicated worker (`label_worker.ml`, built by `web/dune` as a second
+executable, `label_worker.bc.js` and `label_worker.bc.wasm.js` with its
+`label_worker.bc.wasm.assets/`, the same build as the page's: `target=js` starts the js
+one). Off by default; without the parameter the page runs exactly as before
+(`Label_layer.update` takes the same path; placements identical, checked).
+
+**Split.** The page's loader still chooses the view's label chunks (`label_view`: the
+tier, with its hysteresis, and the index pages), but does not fetch them
+(`Chunk_loader.set_remote_labels`; `label_request` gives the set and whether its pages
+are in). `Label_remote` (page side) sends the set when it changes, with the records of
+chunks the worker does not know yet (offset, length, store key, whether stored), the zoom,
+the device pixel ratio and the atlas height. The worker reads each chunk once (by HTTP
+range, coalesced with gaps up to 32 kB into ranges up to 1 MB, at most 6 requests in
+flight; or from the offline
+store, below), keeps up to 32 MB of read chunks (least recently used out), decodes and
+ranks them as `Label_layer` does (the same code, kept chunk by chunk with its sorted run),
+runs `Label_place.chain` then `chain ~under`, and posts the labels placed at the step of
+the current zoom. The page keeps the text atlas, the items, their fades and the drawing.
+
+**Measuring.** The worker measures texts with an `OffscreenCanvas` 2D context, the font
+string `Text_atlas` uses (the page loads no web font: system fonts, which a worker sees
+too). Its widths are those of the page: `labelworkercheck=1` measures every width the
+worker sends again on the page and counts the differences (0 in every run). The worker
+tells whether a label fits the atlas by its size alone (at most 2,048 pixels wide and a
+quarter of the atlas high, as `Text_atlas.fits`); the atlas's room is the page's affair:
+the page seeds its width table with the worker's widths and rasterises as for its own
+placements.
+
+**Messages.** A result is one message: the labels placed (6 floats each: chunk, row, x,
+y, scale, reversed), in a `Float64Array`, and for the candidates the page does not hold
+yet, 16 floats each (their fields and measured width) with their texts and points; the
+typed arrays are transferred, not copied. The worker forgets a chunk's rows when it drops
+the chunk and tells the page (`dropped`). A view message is sent only when the set, the
+zoom, the pages, the ratio or the atlas height change.
+
+**Staleness.** Each view message bumps a generation (sent back with each result, not used
+by the page yet); the worker works in slices of 8 ms,
+yielding with a `MessageChannel` message to itself so the page's messages are read
+between slices. A result is for a set and a step: the page shows it if its step is the
+view's (and its ratio), whatever its set, as the main thread keeps showing the old set's
+labels until the new set's are placed; it counts as settled only once the view's set is
+shown at the view's step. The worker starts a new set once all its chunks are read, and
+places the step of the latest zoom. Requests none of whose chunks the set still wants are
+aborted.
+
+**Offline.** The worker gets a `MessagePort` to the store worker (`Store.port`, the
+store worker's `port` operation): it reads stored chunks there (16 at a time) and fetches
+the others through it (`store: true`), so they are written to the store as the page's
+loader would. Without the store (`store=0`), plain range requests.
+
+**Hysteresis.** The chains live in the worker, so does their state: kept from one step
+to the next as on the main thread, and the first chain kept when only the sets change.
+A change of ratio or atlas height drops everything there (as `Text_atlas.set_dpr` does on
+the page).
+
+**Measured** (`bench/m10-france.md`, "Label placement in a worker"): the same labels
+placed as the main thread at four views (wasm and js, network and store) and on screen at
+the end of pans and a zoom, the widths identical; the main thread's label work on a load
+66–132 ms → 9–21 ms, its label CPU per frame while panning 0.4–1.4 → 0.07–0.18 ms; the
+worker's start-up 55–83 ms (wasm), so the first labels come up to 90 ms later on small
+views. Its code: 178 kB of js or 240 kB of wasm (release). `__map.labelWorker()` gives
+the worker's start-up, its messages, the page's time handling them and the worker's own
+counters (`labelWorkerResetMax()` restarts the largest handling time); the benchmark
+result counts `framesOver` (frame intervals over 1.05 refresh periods) and `cpuOver16`
+(frames of more than 16 ms of CPU).
+
+**Not done.** No fallback: if the worker cannot start, the page shows no labels. The
+service worker's shell list holds what the page loaded, not the worker's own scripts and
+wasm code (fetched by the worker): offline from a cold start, a page with `labelworker=1`
+would lack its worker (not tested). Chrome's CPU throttling does not apply to workers, so
+the throttled runs slowed the page only. The page handles a result in one task (the new
+candidates, then the step's items and their images): up to 12 ms at full speed, 39 ms
+with the page throttled 4×; not split. Contour labels stay on the page.
 
 ## Coded triangles (M6c)
 

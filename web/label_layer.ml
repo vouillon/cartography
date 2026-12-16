@@ -115,7 +115,9 @@ type prep = {
    the view have an item ([items]); kept to make them again when the view leaves the
    box they were made for. *)
 type step = {
-  of_job : job;  (** Its chains' candidates, as measured. *)
+  own_cands : P.candidate array;
+      (** The first chain's candidates, as measured (the chain's array). *)
+  poi_cands : P.candidate array;  (** The second chain's ([||]: none). *)
   own_placed : P.placed array;
   poi_placed : P.placed array;
   mutable at : float;  (** When it was shown (ms since [base]). *)
@@ -173,6 +175,8 @@ type stats = {
   candidates_ms : float;
   order_ms : float;
   chain_ms : float;
+  decoded : int;
+  job_candidates : int * int;
 }
 
 type t = {
@@ -244,6 +248,16 @@ type t = {
   mutable candidates_ms : float;
   mutable order_ms : float;
   mutable chain_ms : float;
+  mutable decoded : int;
+  mutable remote : (Label_remote.t * (unit -> int list * bool)) option;
+      (** [labelworker=1]: the placements of a worker, and the loader's label
+          chunks of the view and whether their pages are loaded. *)
+  mutable remote_key : int list;  (** The last such. *)
+  mutable remote_pages_ok : bool;
+  mutable check_widths : bool;
+  mutable width_checks : int;
+  mutable width_mismatches : int;
+  mutable width_max_diff : float;
   mutable verts :
     (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t;
   mutable idx : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t;
@@ -388,6 +402,14 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     candidates_ms = 0.;
     order_ms = 0.;
     chain_ms = 0.;
+    decoded = 0;
+    remote = None;
+    remote_key = [];
+    remote_pages_ok = false;
+    check_widths = false;
+    width_checks = 0;
+    width_mismatches = 0;
+    width_max_diff = 0.;
     verts =
       Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (floats * 4096);
     idx = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 8192;
@@ -591,10 +613,8 @@ let iter_near ~ppu box (s : step) f =
       if near ~ppu box c p then f (base + i) c p
     done
   in
-  go 0 (P.candidates s.of_job.chain) s.own_placed;
-  Option.iter
-    (fun pc -> go (Array.length s.own_placed) (P.candidates pc) s.poi_placed)
-    s.of_job.poi_chain
+  go 0 s.own_cands s.own_placed;
+  go (Array.length s.own_placed) s.poi_cands s.poi_placed
 
 (* The items of the labels of [s] near [box]: those of [items] (of [s]) kept, with their
    fade; the others shown from [s.at] (they were placed all along, outside the box:
@@ -629,8 +649,8 @@ let rebuild t (cam : Camera.t) =
 (* The labels of step [k] of the job replace those shown: kept ones keep their fade,
    new ones fade in, the others fade out; near a new box around the view (as the
    unrestricted list of all the labels placed, there). *)
-let apply t (cam : Camera.t) j k (own_placed : P.placed array)
-    (poi_placed : P.placed array) =
+let apply_step t (cam : Camera.t) ~key ~k ~own_cands ~poi_cands
+    (own_placed : P.placed array) (poi_placed : P.placed array) =
   let time = now () -. t.base in
   let ppu = Camera.pixels_per_unit cam in
   let box = view_box cam 0.25 in
@@ -644,7 +664,7 @@ let apply t (cam : Camera.t) j k (own_placed : P.placed array)
   let old = Item_tbl.create (2 * Array.length prev) in
   Array.iteri (fun i it -> Item_tbl.add old it i) prev;
   let kept = Array.make (Array.length prev) false in
-  let s = { of_job = j; own_placed; poi_placed; at = time } in
+  let s = { own_cands; poi_cands; own_placed; poi_placed; at = time } in
   let fresh = ref [] in
   iter_near ~ppu box s (fun rank c p ->
       let it = { c; p; rank; instance = P.instance p; t0 = time; dir = 1. } in
@@ -668,7 +688,14 @@ let apply t (cam : Camera.t) j k (own_placed : P.placed array)
   t.step <- Some s;
   t.raster_box <- box;
   t.reset_in_box <- false;
-  t.shown <- Some (j.key, k);
+  t.shown <- Some (key, k)
+
+let apply t (cam : Camera.t) j k (own_placed : P.placed array)
+    (poi_placed : P.placed array) =
+  apply_step t cam ~key:j.key ~k ~own_cands:(P.candidates j.chain)
+    ~poi_cands:
+      (match j.poi_chain with Some pc -> P.candidates pc | None -> [||])
+    own_placed poi_placed;
   let count (placed : P.placed array) cands =
     let n = ref 0 and m = ref 0 in
     Array.iter
@@ -889,6 +916,7 @@ let prepare t (p : prep) ~deadline =
           let td = now () in
           let c, sort_ms = decode t ~pass i l in
           Int_tbl.replace t.chunks i c;
+          t.decoded <- t.decoded + 1;
           t.candidates_ms <- t.candidates_ms +. (now () -. td -. sort_ms);
           t.order_ms <- t.order_ms +. sort_ms;
           incr units
@@ -941,7 +969,82 @@ let prepare t (p : prep) ~deadline =
   p.prep_frames <- p.prep_frames + 1;
   job
 
-let update t (cam : Camera.t) set =
+(* After a placement step (either kind): the box, the images, the fades. *)
+let tidy t (cam : Camera.t) t_start =
+  let moved = leaves t cam in
+  if moved then rebuild t cam;
+  rasterise t cam ~moved ~force:false;
+  (* Drop finished fade-outs. *)
+  let time = now () -. t.base in
+  if
+    List.exists
+      (fun it -> it.dir <. 0. && time -. it.t0 >=. fade_out_ms)
+      t.items
+  then begin
+    t.items <-
+      List.filter
+        (fun it -> it.dir >. 0. || time -. it.t0 <. fade_out_ms)
+        t.items;
+    t.dirty <- true
+  end;
+  t.update_ms <- now () -. t_start
+
+(* The base zoom of the chains of a set (as {!start_prep}). *)
+let base_of t key =
+  let m = t.manifest in
+  match key with
+  | i :: _ -> m.tiers.(Map_manifest.tier_of_chunk m i).min_zoom -. 0.5
+  | [] -> 0.
+
+(* The step of the view's set shown (with the worker). *)
+let remote_shown t (cam : Camera.t) =
+  t.remote_pages_ok
+  &&
+  match t.shown with
+  | Some (key, k) ->
+      List.equal Int.equal key t.remote_key
+      && k = P.level ~base:(base_of t key) cam.zoom
+  | None -> false
+
+(* With the worker (labelworker=1): the view's label chunks and zoom sent; a result of
+   the view's step shown as a placement of its own would be. *)
+let update_remote t r source (cam : Camera.t) =
+  let t_start = now () in
+  if Text_atlas.set_dpr t.atlas cam.dpr then begin
+    t.shown <- None;
+    t.step <- None;
+    t.n_placed <- 0;
+    t.n_pois <- 0;
+    t.items <- []
+  end;
+  let key, pages_ok = source () in
+  t.remote_key <- key;
+  t.remote_pages_ok <- pages_ok;
+  Label_remote.view r ~key ~pages_ok ~zoom:cam.zoom ~dpr:cam.dpr
+    ~ah:(Text_atlas.height t.atlas);
+  (match Label_remote.take r with
+  | Some (res : Label_remote.result)
+    when res.dpr =. cam.dpr && res.k = P.level ~base:res.base cam.zoom ->
+      let t0 = now () in
+      apply_step t cam ~key:res.key ~k:res.k ~own_cands:res.own_cands
+        ~poi_cands:res.poi_cands res.own_placed res.poi_placed;
+      t.n_placed <- res.placed;
+      t.n_pois <- res.pois;
+      t.n_candidates <- res.candidates;
+      t.n_poi_candidates <- res.poi_candidates;
+      rasterise t cam ~moved:true ~force:true;
+      t.dirty <- true;
+      if List.equal Int.equal res.key key then t.jobs <- t.jobs + 1;
+      let dt = now () -. t0 in
+      t.placements <- t.placements + 1;
+      t.place_ms <- dt;
+      t.place_max_ms <- Float.max t.place_max_ms dt;
+      t.place_total_ms <- t.place_total_ms +. dt
+  | _ -> ());
+  t.pending <- not (remote_shown t cam);
+  tidy t cam t_start
+
+let update_local t (cam : Camera.t) set =
   let t_start = now () in
   if Text_atlas.set_dpr t.atlas cam.dpr then begin
     t.job <- None;
@@ -997,23 +1100,12 @@ let update t (cam : Camera.t) set =
               && k = P.level ~base:j.base cam.zoom)
         | None -> true)
     | None -> false);
-  let moved = leaves t cam in
-  if moved then rebuild t cam;
-  rasterise t cam ~moved ~force:false;
-  (* Drop finished fade-outs. *)
-  let time = now () -. t.base in
-  if
-    List.exists
-      (fun it -> it.dir <. 0. && time -. it.t0 >=. fade_out_ms)
-      t.items
-  then begin
-    t.items <-
-      List.filter
-        (fun it -> it.dir >. 0. || time -. it.t0 <. fade_out_ms)
-        t.items;
-    t.dirty <- true
-  end;
-  t.update_ms <- now () -. t_start
+  tidy t cam t_start
+
+let update t (cam : Camera.t) set =
+  match t.remote with
+  | Some (r, source) -> update_remote t r source cam
+  | None -> update_local t cam set
 
 (* Contour numbers have the lowest priority. Test against the placed vector
    labels before touching the atlas. A line label fits inside its half-length
@@ -1348,14 +1440,17 @@ let animating t =
        t.items
 
 let settled t (cam : Camera.t) =
-  match t.job with
-  | Some j when Option.is_none t.prep ->
-      (match t.shown with
-        | Some (key, k) ->
-            List.equal Int.equal key j.key && k = P.level ~base:j.base cam.zoom
-        | None -> false)
-      && not (animating t)
-  | _ -> false
+  if Option.is_some t.remote then remote_shown t cam && not (animating t)
+  else
+    match t.job with
+    | Some j when Option.is_none t.prep ->
+        (match t.shown with
+          | Some (key, k) ->
+              List.equal Int.equal key j.key
+              && k = P.level ~base:j.base cam.zoom
+          | None -> false)
+        && not (animating t)
+    | _ -> false
 
 let stats t =
   {
@@ -1391,6 +1486,13 @@ let stats t =
     candidates_ms = t.candidates_ms;
     order_ms = t.order_ms;
     chain_ms = t.chain_ms;
+    decoded = t.decoded;
+    job_candidates =
+      (match t.job with
+      | Some j ->
+          ( Array.length (P.ranking_cands j.own.ranking),
+            Array.length (P.ranking_cands j.pois.ranking) )
+      | None -> (0, 0));
   }
 
 let placed t (cam : Camera.t) =
@@ -1411,3 +1513,36 @@ let placed t (cam : Camera.t) =
                       Js.Unsafe.inject (Js.bool it.c.line);
                     |]))
              items)))
+
+let set_remote t r ~source = t.remote <- Some (r, source)
+let set_check_widths t b = t.check_widths <- b
+
+(* A width the worker measured (device pixels): the atlas's, unless checking (then the
+   page measures it too, and counts the differences). *)
+let seed_width t ~cls text w =
+  if t.check_widths then begin
+    let mine = Text_atlas.text_width t.atlas ~cls text in
+    t.width_checks <- t.width_checks + 1;
+    if mine <>. w then begin
+      t.width_mismatches <- t.width_mismatches + 1;
+      t.width_max_diff <- Float.max t.width_max_diff (Float.abs (mine -. w))
+    end
+  end
+  else Text_atlas.set_width t.atlas ~cls text w
+
+let remote_stats t =
+  Option.map
+    (fun (r, _) ->
+      let o = Label_remote.stats r in
+      List.iter
+        (fun (k, v) -> Js.Unsafe.set o (Js.string k) (Js.number_of_float v))
+        [
+          ("widthChecks", float t.width_checks);
+          ("widthMismatches", float t.width_mismatches);
+          ("widthMaxDiff", t.width_max_diff);
+        ];
+      o)
+    t.remote
+
+let remote_reset_max t =
+  Option.iter (fun (r, _) -> Label_remote.reset_max r) t.remote

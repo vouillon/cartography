@@ -42,7 +42,7 @@ type chunk = {
 }
 
 type label_tier = { label_first : int; label_count : int }
-type label_set = { set_tier : int; set_min_zoom : float }
+type label_set = { set_tier : int; set_min_zoom : float; set_chunk_bytes : int }
 
 type icon = {
   icon_name : string;
@@ -111,7 +111,7 @@ type t = {
 }
 
 let magic = "OSMMAP\000\000"
-let version = 11
+let version = 12
 let chunk_formats = [ 2; 3 ]
 let page_magic = "OSMMPAGE"
 let page_version = 2
@@ -121,13 +121,18 @@ let page_version = 2
    with SHA-256/128 hashes as version 8 (pages version 2, as version 7's); with label
    sets or icons (points of interest) as version 9; with dashed strokes as version 10
    (the extras then optional); with dashes scaled to the width of their stroke as
-   version 11. *)
+   version 11; with label sets whose chunks were merged up to a stored size (their
+   [set_chunk_bytes], a third value per set in [label_sets]) as version 12. *)
 let version_of ?(extras = false) ?(dashes = false) ?(dash_widths = false)
-    ~chunk_format ~content_hash () =
+    ?(merged_sets = false) ~chunk_format ~content_hash () =
   match (chunk_format, content_hash) with
   | 3, Sha256_128 ->
-      if dash_widths then 11 else if dashes then 10 else if extras then 9 else 8
-  | _ when extras ->
+      if merged_sets then 12
+      else if dash_widths then 11
+      else if dashes then 10
+      else if extras then 9
+      else 8
+  | _ when extras || merged_sets ->
       invalid_arg
         "Map_manifest: label sets and icons need chunk format 3 with \
          SHA-256/128 hashes"
@@ -155,6 +160,11 @@ let has_dashes t = Array.exists (fun l -> Option.is_some l.paint.dash) t.layers
    a version 10 map are in pixels alone. *)
 let dash_widths_in v = v >= 11
 let width_unit = 256.
+
+(* The versions whose label sets give the stored size their chunks were merged up to
+   (a third value per set in [label_sets]); before, two values, and 0. *)
+let set_bytes_in v = v >= 12
+let has_merged_sets e = Array.exists (fun s -> s.set_chunk_bytes <> 0) e.sets
 
 let has_dash_widths t =
   Array.exists
@@ -254,8 +264,9 @@ let tail_hashes format cs =
   end
   else []
 
-(* Version 9: the label sets, the icon and pass of each label class, the icons. *)
-let extras_sections e =
+(* Version 9: the label sets, the icon and pass of each label class, the icons; version
+   12: a third value per label set, its chunks' stored size. *)
+let extras_sections ~file_version e =
   let lines l =
     String.concat "" (List.map (fun s -> s ^ "\n") (Array.to_list l))
   in
@@ -265,7 +276,12 @@ let extras_sections e =
         (f64
            (Array.concat
               (List.map
-                 (fun s -> [| float s.set_tier; s.set_min_zoom |])
+                 (fun s ->
+                   if set_bytes_in file_version then
+                     [|
+                       float s.set_tier; s.set_min_zoom; float s.set_chunk_bytes;
+                     |]
+                   else [| float s.set_tier; s.set_min_zoom |])
                  (Array.to_list e.sets)))) );
     ( "label_icons",
       I32
@@ -299,8 +315,8 @@ let to_bytes t =
   let v9 = has_extras t.extras in
   let file_version =
     version_of ~extras:v9 ~dashes:(has_dashes t)
-      ~dash_widths:(has_dash_widths t) ~chunk_format:t.chunk_format
-      ~content_hash:t.content_hash ()
+      ~dash_widths:(has_dash_widths t) ~merged_sets:(has_merged_sets t.extras)
+      ~chunk_format:t.chunk_format ~content_hash:t.content_hash ()
   in
   let dash l = if dashes_in file_version then l.paint.dash else None in
   let widths f l =
@@ -514,7 +530,7 @@ let to_bytes t =
         ("levels", I32 (i32 (List.rev !level_list)));
         ("nodes", F64 (f64 (Array.of_list (List.rev !node_list))));
       ]
-    @ if not v9 then [] else extras_sections t.extras)
+    @ if not v9 then [] else extras_sections ~file_version t.extras)
 
 (* ---- Checking ---- *)
 
@@ -671,7 +687,10 @@ let check_extras t =
       if s.set_tier < 0 || s.set_tier >= Array.length t.tiers then
         fail "label set %d: tier %d" j s.set_tier;
       if not (Float.is_finite s.set_min_zoom && s.set_min_zoom >=. 0.) then
-        fail "label set %d: zoom %g" j s.set_min_zoom)
+        fail "label set %d: zoom %g" j s.set_min_zoom;
+      (* At most 16 MB (not 1 lsl 30: ints have 31 bits with wasm_of_ocaml). *)
+      if s.set_chunk_bytes < 0 || s.set_chunk_bytes > 16 * 1024 * 1024 then
+        fail "label set %d: chunk bytes %d" j s.set_chunk_bytes)
     e.sets;
   let ni = Array.length e.icons and nc = Array.length t.label_classes in
   if
@@ -1161,7 +1180,8 @@ let read src =
       let nb = Container.f32s c "icon_boxes" in
       let inames = names_of (Container.bytes c "icon_names")
       and paths = names_of (Container.bytes c "icon_paths") in
-      if Array1.dim ls mod 2 <> 0 then
+      let per_set = if set_bytes_in file_version then 3 else 2 in
+      if Array1.dim ls mod per_set <> 0 then
         fail "label_sets: %d values" (Array1.dim ls);
       if Array1.dim li <> 2 * Array.length label_classes then
         fail "label_icons: %d values for %d classes" (Array1.dim li)
@@ -1173,9 +1193,14 @@ let read src =
       {
         sets =
           Array.init
-            (Array1.dim ls / 2)
+            (Array1.dim ls / per_set)
             (fun j ->
-              { set_tier = int_of ls.{2 * j}; set_min_zoom = ls.{(2 * j) + 1} });
+              {
+                set_tier = int_of ls.{per_set * j};
+                set_min_zoom = ls.{(per_set * j) + 1};
+                set_chunk_bytes =
+                  (if per_set = 3 then int_of ls.{(per_set * j) + 2} else 0);
+              });
         icons =
           Array.init ni (fun j ->
               let b k = nb.{(6 * j) + k} in

@@ -485,6 +485,13 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
         in
         let frame_s, frame_q = summary intervals in
         let cpu_s, cpu_q = summary (Array.to_list cpu) in
+        (* Frames over 16 ms: intervals longer than 16.7 ms by more than a twentieth
+           of a frame (the timestamps' jitter), and main-thread CPU over 16 ms. *)
+        let frames_over =
+          List.length (List.filter (fun iv -> iv >. period *. 1.05) intervals)
+        and cpu_over_16 =
+          Array.fold_left (fun a c -> if c >. 16. then a + 1 else a) 0 cpu
+        in
         let gpu_ms, gpu_state =
           match gpu with
           | None ->
@@ -712,6 +719,8 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
                ("refreshMs", num (round3 period));
                ("frameMs", frame_s);
                ("dropped", num (float dropped));
+               ("framesOver", num (float frames_over));
+               ("cpuOver16", num (float cpu_over_16));
                ("cpuMs", cpu_s);
                ("gpuMs", gpu_s);
                ("gpu", str gpu_state);
