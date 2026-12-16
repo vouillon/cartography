@@ -2061,7 +2061,7 @@ read/decode/upload times, bytes fetched, GPU bytes cached, time to settled, canv
 pixel ratio, GPU, decoder, build and profile, visibility) is shown at the bottom of the
 page and left in `window.__map.benchResult`. With `benchdetail=1` the result also holds
 the run's timeline (`web/bench.mli`): every frame (`frameLog`: rAF stamp, callback entry,
-CPU ms), every main-thread task that handled chunks (`deliveryLog`: start, chunks, bytes,
+CPU ms, labels CPU ms), every main-thread task that handled chunks (`deliveryLog`: start, chunks, bytes,
 source, receive/evict/refill/total ms), every chunk read (`chunkLog`: start, chunk,
 position in its task, bytes, triangles, read/decode/upload ms and the `getError` part of
 the upload), the HTTP requests of the run (`requestLog`) and

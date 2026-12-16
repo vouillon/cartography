@@ -87,7 +87,8 @@ val run :
     is the cache limit during the run; the previous one is restored after.
     [detail] (default [false]; [benchdetail=1] in the URL) adds the run's
     timeline to the result, times in ms of [performance.now ()]: [runStart] (the
-    first frame); [frameLog], per frame [[rAF stamp, callback entry, CPU ms]];
+    first frame); [frameLog], per frame [[rAF stamp, callback entry, CPU ms,
+    labels CPU ms]];
     [deliveryLog], per answer handled ({!Chunk_loader.deliveries})
     [[start, chunks, bytes, source (0 HTTP, 1 store, 2 queue), receive ms, evict
      ms, refill ms, total ms]]; [chunkLog], per chunk read
