@@ -3,9 +3,10 @@
 # clicks, drags, profile changes and 10,000 random queries per region, every result
 # compared with `cch route` on the same inputs; pixels of the route along the native
 # polyline; no console or WebGL error; the wasm memory views made once. See route.mjs.
-# Needs web/data/{monaco,liechtenstein}.{map,chunks,routing} (or .pack with MAP=pack) and web/data/routing.wasm
-# (missing regions are skipped), and builds routing-rs's cch tool. GL: OSM_NG_GL if
-# set, else the GPU when the browser starts with it, else SwiftShader.
+# Needs web/data/{monaco,liechtenstein}.{map,chunks,routing} (or .pack with MAP=pack) and
+# web/data/routing.wasm (missing regions are skipped: the last line names them; exit
+# code 3 when none ran), and builds routing-rs's cch tool. GL: OSM_NG_GL if set, else the
+# GPU when the browser starts with it, else SwiftShader.
 #
 #   web/test/route.sh            (SHOTS=1 also writes the route screenshots of web/screenshots/;
 #                                 MAP=pack runs on the M6a packs instead of the chunked maps;
@@ -88,6 +89,12 @@ cell_cases = {
 if 'luxembourg' in wanted and os.path.exists(f'{site}/data/luxembourg.routing'):
     regions.append({'name': 'luxembourg', 'view': [6.1300, 49.6110, 15], 'width': 800, 'height': 600,
                     'box': [5.75, 49.45, 6.50, 50.17], 'cases': []})
+# The regions asked for and not run, with why (the script's last line).
+ran = {r['name'] for r in regions}
+with open(f'{work}/skipped', 'w') as f:
+    for name in wanted:
+        if name not in ran:
+            f.write(f"{name} (no web/data/{name}.routing{' nor ROUTING_DATA/' + name + '.routing' if extra else ''})\n")
 for r in regions:
     # The monolithic pack the native reference reads.
     if extra and not os.path.exists(f"web/data/{r['name']}.routing"):
@@ -99,16 +106,21 @@ plan = {'base': f'http://127.0.0.1:{port}/', 'tmp': work, 'relay': f'{work}/rela
         'gl': [gl] if gl else ['gpu', 'swiftshader'], 'random': int(random), 'regions': regions, 'timeout_ms': 120000,
         'map': map_kind, 'bytesOnly': os.environ.get('BYTES_ONLY') == '1'}
 json.dump(plan, open(f'{work}/plan.json', 'w'))
-if not regions:
-    print('SKIP: no routing pack in web/data/ (osmq routing-pack DB --map web/data/monaco.pack --out web/data/monaco.routing)')
 PY
-grep -q '"regions": \[\]' "$WORK/plan.json" && exit 0
+# The last line says what did not run: a region without its routing pack, or everything
+# (no region: exit code 3; no browser: 0, as the other suites).
+skipped=$(tr '\n' ' ' < "$WORK/skipped")
+if grep -q '"regions": \[\]' "$WORK/plan.json"; then
+  echo "route.sh: SKIP: no region run: ${skipped}(osmq routing-pack DB --map web/data/NAME.map --out web/data/NAME.routing)"
+  exit 3
+fi
 set +e
 node web/test/route.mjs "$WORK/plan.json"
 code=$?
 set -e
-if [ $code -eq 2 ]; then exit 0; fi
+if [ $code -eq 2 ]; then echo "route.sh: SKIP: no headless browser"; exit 0; fi
 if [ -n "${SHOTS:-}" ] && command -v pngquant > /dev/null; then
   for f in web/screenshots/*-route*.png; do pngquant --force --skip-if-larger --output "$f" 64 "$f" || true; done
 fi
+if [ -n "$skipped" ]; then echo "route.sh: exit $code; SKIPPED regions: $skipped"; else echo "route.sh: exit $code; no region skipped"; fi
 exit $code
