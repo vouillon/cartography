@@ -176,6 +176,8 @@ let line_class cls =
   | "minor" -> Some (index "road_minor")
   | "track" | "cycleway" -> Some (index "road_track")
   | "pedestrian" | "footway" | "steps" | "service" -> Some (index "road_path")
+  (* Pavements ("sidewalk") are drawn from zoom 18 only, beside a street carrying the
+     name: no label. *)
   | "river" -> Some (index "river")
   | "stream" -> Some (index "stream")
   | _ -> None

@@ -1646,7 +1646,9 @@ let test_layering () =
   (* Bridges of paths: the synthesized edges and decks of all the path classes of a
      level come before every inline of those classes of that level, so that bridges of
      different paths meeting merge. *)
-  let paths = List.map cls [ "footway"; "cycleway"; "track"; "steps" ] in
+  let paths =
+    List.map cls [ "sidewalk"; "footway"; "cycleway"; "track"; "steps" ]
+  in
   let bridge_ok =
     List.for_all
       (fun b ->

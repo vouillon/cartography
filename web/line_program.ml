@@ -56,8 +56,9 @@ void main() {
   if (u_mode == 1) {
     float hw = u_half_width;
     float k = u_arrow.y;
-    float L = clamp(1.6 * hw, 8.0 * k, 12.0 * k);
-    if (len < max(L + 4.0 * k, 0.4 * u_arrow.x)) {
+    float L = clamp(10.0 + 0.25 * (2.0 * hw / k - 4.0), 10.0, 15.0) * k;
+    float spacing = max(u_arrow.x, 8.0 * L);
+    if (len < max(L + 4.0 * k, 0.4 * spacing)) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       v_pos = vec2(0.0);
       v_len = 0.0;
@@ -66,10 +67,10 @@ void main() {
       v_dash = vec2(0.0, 1.0);
       return;
     }
-    float hh = min(0.8 * hw, 0.38 * L);
-    float hl = 0.45 * L;
-    float sh = min(0.45 * hh, max(0.6 * k, 0.082 * L));
-    float n_arrows = max(1.0, floor(len / u_arrow.x));
+    float hh = min(0.32 * L, hw + 0.75 * k);
+    float hl = 0.42 * L;
+    float sh = clamp(0.08 * L, 0.8 * k, 1.1 * k);
+    float n_arrows = max(1.0, floor(len / spacing));
     float period = len / n_arrows;
     float ry = hh + 1.5;
     vec2 p = (at_b ? pb : pa) + n * (side * ry);
@@ -141,11 +142,17 @@ void main() {
    Butt ends are cut by the quad's geometry (ea/eb = 0) with no fragment alpha ramp or
    discard: MSAA antialiases the cut, and a bridge inline's 1.0 alpha overwrites its
    casing cleanly without a half-alpha casing seam across the road. Mode 1: one-way
-   arrows inside the segment's quad (the road's half width), pointing from its first point
-   to its second: a shaft and a head, antialiased by their distance, 8 to 12 CSS pixels
-   long whatever the road's width (wide roads with big arrows looked clumsy). Short
-   segments are culled and arrow dimensions precomputed in the vertex shader. [u_arrow] is
-   (spacing, device pixels per CSS pixel). *)
+   arrows along the segment, pointing from its first point to its second: a shaft and a
+   head, antialiased by their distance. In CSS pixels, for a road [w] wide: 10 to 15 long
+   (10 + (w - 4) / 4: they grow slowly with the road, wide roads with big arrows looked
+   clumsy), a head 0.42 of that long and 0.64 of it wide but at most 1.5 wider than the
+   road (on the narrowest roads drawn, 3.5 to 5 pixels, it overflows them by 0.75 on each
+   side), a shaft of 1.6 to 2.2 (0.16 of the length: thick enough for its core to be
+   drawn in full colour at dpr 1, where a thinner one faded to a pale line and the arrow
+   read as a dot of 3 or 4 pixels). Spaced at least [u_arrow.x] apart and 8 lengths. The
+   quad is the arrow's height, not the road's. Short segments are culled and arrow
+   dimensions precomputed in the vertex shader. [u_arrow] is (spacing, device pixels per
+   CSS pixel). *)
 let fragment =
   {|#version 300 es
 precision highp float;

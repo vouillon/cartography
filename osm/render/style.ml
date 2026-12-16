@@ -55,6 +55,10 @@ let int_tag key ~low ~high = Int_tag (key, low, high)
 let in_tunnel = is "tunnel" [ "yes"; "culvert"; "building_passage" ]
 let minor_service = is "service" [ "parking_aisle"; "driveway" ]
 
+(* Pavements mapped as ways of their own along streets, the crossings joining them and
+   the bits of crossings on traffic islands. *)
+let pavement = is "footway" [ "sidewalk"; "crossing"; "traffic_island" ]
+
 (* ---- Paints ---- *)
 
 let hex ?(a = 1.) c =
@@ -377,6 +381,20 @@ let class_defs =
        dashes keep their pixel lengths on thin lines and are at least 3.5 widths long
        (with gaps of 2 or 1.5 widths) on wider ones, so that they read as dashes rather
        than squares or dots (Map_format.Dash). *)
+    (* Pavements and crossings (footway=sidewalk, crossing, traffic_island): in dense
+       cities every street has two, so at zoom 17 they covered central Paris with
+       dashes along every street. Drawn as footways, but from zoom 18; no label
+       (Label_style). Not faded in (from 17.5 to 18, as buildings): a dashed stroke at
+       partial opacity draws a darker bead at every bend, where the round joins of
+       consecutive segments overlap. *)
+    line "sidewalk"
+      (all [ is "highway" [ "footway"; "path" ]; pavement; not_ in_tunnel ])
+      [
+        stroke ~min_zoom:18. ~z:50
+          ~dash:(dashes ~widths:(3.5, 2.) 3. 2.)
+          (hex 0xfa8072)
+          (metres 1.5 ~min_px:0.8 ~max_px:2.2);
+      ];
     line "footway"
       (all
          [
@@ -574,11 +592,15 @@ let build_line_classifier kc vc =
   let k_nat = C.find_code kc "natural" in
   let k_tun = C.find_code kc "tunnel" in
   let k_svc = C.find_code kc "service" in
+  let k_fw = C.find_code kc "footway" in
   let v_yes = C.find_code vc "yes" in
   let v_culvert = C.find_code vc "culvert" in
   let v_bldg_pass = C.find_code vc "building_passage" in
   let v_parking_aisle = C.find_code vc "parking_aisle" in
   let v_driveway = C.find_code vc "driveway" in
+  let v_sidewalk = C.find_code vc "sidewalk" in
+  let v_crossing = C.find_code vc "crossing" in
+  let v_island = C.find_code vc "traffic_island" in
   let make_val_map key extra =
     let vals = collect_values Line key in
     let pairs =
@@ -598,6 +620,11 @@ let build_line_classifier kc vc =
     make_val_map "highway" [ ("service", "parking_aisle") ]
   in
   let hw_tunnel = make_val_map "highway" [ ("tunnel", "yes") ] in
+  let hw_pavement = make_val_map "highway" [ ("footway", "sidewalk") ] in
+  let hw_pavement_service_minor =
+    make_val_map "highway"
+      [ ("footway", "sidewalk"); ("service", "parking_aisle") ]
+  in
   let rw_normal = make_val_map "railway" [] in
   let rw_tunnel = make_val_map "railway" [ ("tunnel", "yes") ] in
   let ww_normal = make_val_map "waterway" [] in
@@ -611,12 +638,13 @@ let build_line_classifier kc vc =
     let v_hw = ref (-1) and v_rw = ref (-1) and v_ww = ref (-1) in
     let v_aero = ref (-1) and v_aerial = ref (-1) and v_mm = ref (-1) in
     let v_route = ref (-1) and v_nat = ref (-1) and v_tun = ref (-1) in
-    let v_svc = ref (-1) in
+    let v_svc = ref (-1) and v_fw = ref (-1) in
     for j = 0 to len - 1 do
       let k = C.code kc (k0 + j) in
       if k = k_hw then (if !v_hw < 0 then v_hw := C.code vc (v0 + j))
       else if k = k_tun then (if !v_tun < 0 then v_tun := C.code vc (v0 + j))
       else if k = k_svc then (if !v_svc < 0 then v_svc := C.code vc (v0 + j))
+      else if k = k_fw then (if !v_fw < 0 then v_fw := C.code vc (v0 + j))
       else if k = k_rw then (if !v_rw < 0 then v_rw := C.code vc (v0 + j))
       else if k = k_ww then (if !v_ww < 0 then v_ww := C.code vc (v0 + j))
       else if k = k_aero then (if !v_aero < 0 then v_aero := C.code vc (v0 + j))
@@ -635,10 +663,17 @@ let build_line_classifier kc vc =
       if !v_hw >= 0 then
         let tbl =
           if tun then hw_tunnel
-          else if
-            !v_svc >= 0 && (!v_svc = v_parking_aisle || !v_svc = v_driveway)
-          then hw_service_minor
-          else hw_normal
+          else
+            let svc_minor =
+              !v_svc >= 0 && (!v_svc = v_parking_aisle || !v_svc = v_driveway)
+            and pavement =
+              !v_fw >= 0
+              && (!v_fw = v_sidewalk || !v_fw = v_crossing || !v_fw = v_island)
+            in
+            if svc_minor && pavement then hw_pavement_service_minor
+            else if svc_minor then hw_service_minor
+            else if pavement then hw_pavement
+            else hw_normal
         in
         map_find tbl !v_hw
       else -1
