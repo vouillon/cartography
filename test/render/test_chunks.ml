@@ -2113,15 +2113,25 @@ let check_labels name (m : Map_manifest.t) src =
      on a side belongs to both cells);
    - coverage, as the chunk builder triangulates (the row's fallback triangles, else
      earcut on its points): the fill rows not covered exactly (a clockwise triangle, or
-     the triangles' signed area not the polygons'), at most as many as known for the maps
-     of the tests (the cells, the triangulator or the repair made worse otherwise), and
+     the triangles' signed area not the polygons'), and those of them whose area is
+     wrong, at most as many as known for the maps of the tests (the cells, the
+     triangulator or the repair made worse otherwise), and
      none in the wood of the Grünewald (Luxembourg, relation 17875238), which square cells
      once painted over its clearings. *)
 let known_inexact =
   [
-    ("monaco", [| 0; 0; 0; 0 |]);
-    ("liechtenstein", [| 0; 3; 0; 1 |]);
-    ("luxembourg", [| 0; 40; 23; 10 |]);
+    ("monaco", ([| 0; 0; 0; 0 |], [| 0; 0; 0; 0 |]));
+    ("liechtenstein", ([| 0; 3; 0; 1 |], [| 0; 0; 0; 0 |]));
+    (* Tier 1, 40 -> 48 with the style updates of 281e182 to 2398c78 (fill classes
+       wetland, bridge_deck, aerodrome, military added, protected_area removed: 50 more
+       fill rows). 19 rows left the list and 27 entered it, one of a new class (a
+       wetland), the others woods, grass, residential and industrial areas already
+       filled before. The frame, from the extent of the filled areas' centres, moved by
+       (2, 1) units, which moves the tier's grid: the likely reason the set of polygons
+       degenerate on it changed. All 48 have their triangles' area exact: polygons that
+       self-touch once snapped, their fallback triangles holding a clockwise sliver.
+       One row of tier 3 has a wrong area. *)
+    ("luxembourg", ([| 0; 48; 23; 10 |], [| 0; 0; 0; 1 |]));
   ]
 
 let check_v3_rows name ~base db (m : Map_manifest.t) =
@@ -2135,7 +2145,8 @@ let check_v3_rows name ~base db (m : Map_manifest.t) =
       let pieces = ref 0
       and outside = ref 0
       and fills = ref 0
-      and inexact = ref 0 in
+      and inexact = ref 0
+      and wrong_area = ref 0 in
       let open Tiers.Feature in
       Q.scan (Db.table db (Printf.sprintf "render/tier%d" k) ~def)
       |> Q.iter_rows (fun r ->
@@ -2190,6 +2201,7 @@ let check_v3_rows name ~base db (m : Map_manifest.t) =
             done;
             let bad = !cw || !got <> !want in
             if bad then incr inexact;
+            if !got <> !want then incr wrong_area;
             if Row.get r osm_type = "relation" && Row.get r osm_id = 17875238
             then begin
               incr grunewald;
@@ -2204,17 +2216,19 @@ let check_v3_rows name ~base db (m : Map_manifest.t) =
         (!outside = 0)
         (Printf.sprintf "%d pieces over two cells" !outside);
       match List.assoc_opt base known_inexact with
-      | Some max ->
+      | Some (max, max_area) ->
           check
             (Printf.sprintf
                "%s: tier %d: %d fill rows not covered exactly of %d (at most \
-                %d)"
-               name k !inexact !fills max.(k))
-            (!inexact <= max.(k))
+                %d), %d of them of a wrong area (at most %d)"
+               name k !inexact !fills max.(k) !wrong_area max_area.(k))
+            (!inexact <= max.(k) && !wrong_area <= max_area.(k))
             ""
       | None ->
-          Printf.printf "     tier %d: %d fill rows not covered exactly of %d\n"
-            k !inexact !fills)
+          Printf.printf
+            "     tier %d: %d fill rows not covered exactly of %d, %d of a \
+             wrong area\n"
+            k !inexact !fills !wrong_area)
     m.tiers;
   if !grunewald > 0 then
     check
@@ -4049,95 +4063,156 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
     "";
   (m, file, read_file manifest)
 
-let test_db name db ~work =
-  check_transform name (Build.tables_of_db db);
-  let dir = Filename.concat work "out" in
+(* The checks of a database run in phases, each reading what the phases before wrote to
+   [work] (maps, tier tables): a phase's memory is its own when it runs in a process of
+   its own (OSM_NG_TEST_DB: on Luxembourg the whole run in one process went beyond 3 GB,
+   each phase stays below). *)
+let phases = [ "v3"; "v2"; "pois"; "shared"; "lines"; "runs"; "rebuild" ]
+
+let subdir work d =
+  let dir = Filename.concat work d in
   if not (Sys.file_exists dir) then Sys.mkdir dir 0o755;
-  let dir3 = Filename.concat work "out-v3" in
-  if not (Sys.file_exists dir3) then Sys.mkdir dir3 0o755;
-  (* Format v3 writes its tier tables to a database of its own: the checks below read
-     format 2's. *)
-  let db3 = Db.create (Filename.concat work "v3db") in
-  let m3, _, data3, manifest3 =
-    check_map ~v3:true name db3 ~tables:(Build.tables_of_db db) ~dir:dir3
-  in
-  let _, _, data, manifest =
-    check_map name db ~tables:(Build.tables_of_db db) ~dir
-  in
-  let db3p = Db.create (Filename.concat work "v3db-pois") in
-  let _, data3p, manifest3p =
-    check_pois name db3p ~tables:(Build.tables_of_db db) ~work ~m3 ~data3
-      ~manifest3
-  in
-  check_shared name ~v2:db ~v3:db3 m3;
-  check_lines name db (Build.tables_of_db db);
-  check_runs name db (Build.tables_of_db db) ~work;
-  if Sys.getenv_opt "OSM_NG_TEST_REBUILD" <> Some "0" then begin
-    (* Hash stability: a second build, with two domains (small parallel chunks) and a small
-       memory budget. *)
-    let lines = lines_digest db in
-    let dir2 = Filename.concat work "again" in
-    if not (Sys.file_exists dir2) then Sys.mkdir dir2 0o755;
-    Config.set_domains 2;
-    Config.set_parallel_chunk_rows 1024;
-    Config.set_memory_budget (Some (16 * 1024 * 1024));
-    let _ =
-      Chunk_build.build db (Build.tables_of_db db)
-        ~manifest:(Filename.concat dir2 (name ^ ".map"))
-        ~data:(Filename.concat dir2 (name ^ ".chunks"))
-    in
-    let dir3' = Filename.concat work "again-v3" in
-    if not (Sys.file_exists dir3') then Sys.mkdir dir3' 0o755;
-    let _ =
-      Chunk_build.build
-        ~options:{ Chunk_build.default_options with format_v3 = true }
-        (Db.create (Filename.concat work "v3db-again"))
-        (Build.tables_of_db db)
-        ~manifest:(Filename.concat dir3' (name ^ ".map"))
-        ~data:(Filename.concat dir3' (name ^ ".chunks"))
-    in
-    let dir3p = Filename.concat work "again-pois" in
-    if not (Sys.file_exists dir3p) then Sys.mkdir dir3p 0o755;
-    let _ =
-      Chunk_build.build
-        ~options:
-          { Chunk_build.default_options with format_v3 = true; pois = true }
-        (Db.create (Filename.concat work "v3db-pois-again"))
-        (Build.tables_of_db db)
-        ~manifest:(Filename.concat dir3p (name ^ ".map"))
-        ~data:(Filename.concat dir3p (name ^ ".chunks"))
-    in
-    Config.set_domains 1;
-    Config.set_parallel_chunk_rows 65536;
-    Config.set_memory_budget None;
-    check
-      (name
-     ^ ": with points of interest, rebuild byte-identical (2 domains, 16 MB \
-        budget)")
-      (read_file (Filename.concat dir3p (name ^ ".chunks")) = data3p
-      && read_file (Filename.concat dir3p (name ^ ".map")) = manifest3p)
-      "files differ";
-    check
-      (name ^ ": rebuild byte-identical (2 domains, 16 MB budget)")
-      (read_file (Filename.concat dir2 (name ^ ".chunks")) = data
-      && read_file (Filename.concat dir2 (name ^ ".map")) = manifest
-      &&
-      let idx d =
-        let f = Filename.concat d (name ^ ".mapidx") in
-        if Sys.file_exists f then Some (read_file f) else None
+  dir
+
+(* A map written by an earlier phase: its manifest (with its pages), data and manifest
+   files. *)
+let read_map dir name =
+  let manifest = read_file (Filename.concat dir (name ^ ".map")) in
+  let m = Map_manifest.read (Container.source_of_string manifest) in
+  if m.paging.index <> "" then
+    Map_manifest.load_index ~digest:Map_digest.digest m
+      (Container.source_of_string
+         (read_file (Filename.concat dir m.paging.index)));
+  (m, read_file (Filename.concat dir (name ^ ".chunks")), manifest)
+
+let test_phase name db ~work phase =
+  let tables () = Build.tables_of_db db in
+  (* Format v3 writes its tier tables to a database of its own: the checks of format 2
+     read those of [db]. *)
+  let v3db = Filename.concat work "v3db" in
+  match phase with
+  | "v3" ->
+      check_transform name (tables ());
+      ignore
+        (check_map ~v3:true name (Db.create v3db) ~tables:(tables ())
+           ~dir:(subdir work "out-v3"))
+  | "v2" ->
+      ignore (check_map name db ~tables:(tables ()) ~dir:(subdir work "out"))
+  | "pois" ->
+      let m3, data3, manifest3 = read_map (subdir work "out-v3") name in
+      ignore
+        (check_pois name
+           (Db.create (Filename.concat work "v3db-pois"))
+           ~tables:(tables ()) ~work ~m3 ~data3 ~manifest3)
+  | "shared" ->
+      let m3, _, _ = read_map (subdir work "out-v3") name in
+      check_shared name ~v2:db ~v3:(Db.open_ v3db) m3
+  | "lines" -> check_lines name db (tables ())
+  | "runs" -> check_runs name db (tables ()) ~work
+  | "rebuild" when Sys.getenv_opt "OSM_NG_TEST_REBUILD" <> Some "0" ->
+      (* Hash stability: a second build, with two domains (small parallel chunks) and a
+         small memory budget. *)
+      let _, data, manifest = read_map (Filename.concat work "out") name
+      and _, data3, manifest3 = read_map (Filename.concat work "out-v3") name
+      and _, data3p, manifest3p =
+        read_map (Filename.concat work "out-pois") name
       in
-      idx dir2 = idx dir)
-      "files differ";
-    check
-      (name ^ ": render/lines identical on 2 domains, 16 MB budget")
-      (lines_digest db = lines)
-      "";
-    check
-      (name ^ ": format v3 rebuild byte-identical (2 domains, 16 MB budget)")
-      (read_file (Filename.concat dir3' (name ^ ".chunks")) = data3
-      && read_file (Filename.concat dir3' (name ^ ".map")) = manifest3)
-      "files differ"
-  end
+      let dir = Filename.concat work "out" in
+      let lines = lines_digest db in
+      let dir2 = subdir work "again" in
+      Config.set_domains 2;
+      Config.set_parallel_chunk_rows 1024;
+      Config.set_memory_budget (Some (16 * 1024 * 1024));
+      let _ =
+        Chunk_build.build db (tables ())
+          ~manifest:(Filename.concat dir2 (name ^ ".map"))
+          ~data:(Filename.concat dir2 (name ^ ".chunks"))
+      in
+      let dir3' = subdir work "again-v3" in
+      let _ =
+        Chunk_build.build
+          ~options:{ Chunk_build.default_options with format_v3 = true }
+          (Db.create (Filename.concat work "v3db-again"))
+          (tables ())
+          ~manifest:(Filename.concat dir3' (name ^ ".map"))
+          ~data:(Filename.concat dir3' (name ^ ".chunks"))
+      in
+      let dir3p = subdir work "again-pois" in
+      let _ =
+        Chunk_build.build
+          ~options:
+            { Chunk_build.default_options with format_v3 = true; pois = true }
+          (Db.create (Filename.concat work "v3db-pois-again"))
+          (tables ())
+          ~manifest:(Filename.concat dir3p (name ^ ".map"))
+          ~data:(Filename.concat dir3p (name ^ ".chunks"))
+      in
+      Config.set_domains 1;
+      Config.set_parallel_chunk_rows 65536;
+      Config.set_memory_budget None;
+      check
+        (name
+       ^ ": with points of interest, rebuild byte-identical (2 domains, 16 MB \
+          budget)")
+        (read_file (Filename.concat dir3p (name ^ ".chunks")) = data3p
+        && read_file (Filename.concat dir3p (name ^ ".map")) = manifest3p)
+        "files differ";
+      check
+        (name ^ ": rebuild byte-identical (2 domains, 16 MB budget)")
+        (read_file (Filename.concat dir2 (name ^ ".chunks")) = data
+        && read_file (Filename.concat dir2 (name ^ ".map")) = manifest
+        &&
+        let idx d =
+          let f = Filename.concat d (name ^ ".mapidx") in
+          if Sys.file_exists f then Some (read_file f) else None
+        in
+        idx dir2 = idx dir)
+        "files differ";
+      check
+        (name ^ ": render/lines identical on 2 domains, 16 MB budget")
+        (lines_digest db = lines)
+        "";
+      check
+        (name ^ ": format v3 rebuild byte-identical (2 domains, 16 MB budget)")
+        (read_file (Filename.concat dir3' (name ^ ".chunks")) = data3
+        && read_file (Filename.concat dir3' (name ^ ".map")) = manifest3)
+        "files differ"
+  | "rebuild" -> ()
+  | p -> invalid_arg ("test_chunks: unknown phase " ^ p)
+
+let test_db name db ~work = List.iter (test_phase name db ~work) phases
+
+(* Each phase in a process of its own (this executable with OSM_NG_TEST_PHASE and
+   OSM_NG_TEST_WORK set), one after the other: its failures are its exit code. *)
+let test_db_processes dir ~work =
+  List.iter
+    (fun phase ->
+      let env =
+        Array.append
+          [|
+            "OSM_NG_TEST_PHASE=" ^ phase;
+            "OSM_NG_TEST_WORK=" ^ work;
+            "OSM_NG_TEST_DB=" ^ dir;
+          |]
+          (Unix.environment ())
+      in
+      let t0 = Unix.gettimeofday () in
+      let pid =
+        Unix.create_process_env Sys.executable_name [| Sys.executable_name |]
+          env Unix.stdin Unix.stdout Unix.stderr
+      in
+      let status = snd (Unix.waitpid [] pid) in
+      Printf.printf "     phase %s: %.0f s\n%!" phase
+        (Unix.gettimeofday () -. t0);
+      match status with
+      | WEXITED 0 -> ()
+      | WEXITED n -> failures := !failures + n
+      | WSIGNALED n | WSTOPPED n ->
+          check
+            (Printf.sprintf "%s: phase %s completed" dir phase)
+            false
+            (Printf.sprintf "killed by signal %d" n))
+    phases
 
 let test_extract pbf =
   let name =
@@ -4413,7 +4488,47 @@ let test_dash () =
     (c 0. = 1. && c 16. = 1. && c 1. = 1. && c 4. = 0. && c 2. = 0.)
     ""
 
+(* This process's peak resident memory (Linux), printed after [label]. *)
+let print_peak label =
+  try
+    In_channel.with_open_text "/proc/self/status" (fun ic ->
+        Seq.iter
+          (fun l ->
+            if String.starts_with ~prefix:"VmHWM:" l then
+              Printf.printf "     %s: peak resident %s\n%!" label
+                (String.trim (String.sub l 6 (String.length l - 6))))
+          (Seq.of_dispenser (fun () -> In_channel.input_line ic)))
+  with Sys_error _ -> ()
+
 let () =
+  (* A phase of OSM_NG_TEST_DB's checks, in a process of its own (test_db_processes). *)
+  match
+    ( Sys.getenv_opt "OSM_NG_TEST_PHASE",
+      Sys.getenv_opt "OSM_NG_TEST_WORK",
+      Sys.getenv_opt "OSM_NG_TEST_DB" )
+  with
+  | Some phase, Some work, Some dir ->
+      test_phase
+        (Filename.basename dir |> Filename.remove_extension)
+        (Db.open_ dir) ~work phase;
+      print_peak ("phase " ^ phase);
+      exit (min !failures 100)
+  | _ -> ()
+
+let () =
+  (* The database's phases first, from a parent still small: it waits for each,
+     and its own heap (the tests below: 550 MB) would add to theirs. *)
+  (match Sys.getenv_opt "OSM_NG_TEST_DB" with
+  | Some dir ->
+      let work = Filename.temp_dir "osm-ng-chunks-test-" "" in
+      Fun.protect ~finally:(fun () ->
+          ignore
+            (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote work))))
+      @@ fun () ->
+      Printf.printf "\n=== %s\n%!" dir;
+      test_db_processes dir ~work;
+      print_peak "phases' parent"
+  | None -> ());
   test_dash ();
   test_chunk_format ();
   test_manifest ();
@@ -4429,18 +4544,6 @@ let () =
         if Sys.file_exists pbf then test_extract pbf
         else Printf.printf "SKIP %s: missing\n" pbf)
     Sys.argv;
-  (match Sys.getenv_opt "OSM_NG_TEST_DB" with
-  | Some dir ->
-      let work = Filename.temp_dir "osm-ng-chunks-test-" "" in
-      Fun.protect ~finally:(fun () ->
-          ignore
-            (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote work))))
-      @@ fun () ->
-      Printf.printf "\n=== %s\n%!" dir;
-      test_db
-        (Filename.basename dir |> Filename.remove_extension)
-        (Db.open_ dir) ~work
-  | None -> ());
   if !failures > 0 then begin
     Printf.printf "%d failures\n" !failures;
     exit 1

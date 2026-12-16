@@ -2019,13 +2019,13 @@ downloaded in 1.6 s locally. `navigator.storage.persist()` is asked; headless Ch
 answers false (no site engagement), so the store is "best effort" there.
 
 Tests: `web/test/offline.sh` (driver `offline.mjs`) runs its own server and browser
-profile under `../osm-ng-scratch/offline/run` (OPFS lives in the profile; never `/tmp`),
+profile under `_build-offline/run` (OPFS lives in the profile; never `/tmp`),
 and checks: (a) a second load of a view and a route makes no range request (server
 log); (b) server killed: reload and browser restart give the same pixels and route;
 (c) a map and a cell pack regenerated under the same name: the new identities, old
 files removed, the drawing and route equal the new version without the store, and a page
-holding the old manifest when the server switches refuses the new bytes; (d) a 4 MB
-cap: evictions, the store under the cap, the first view and route unchanged after;
+holding the old manifest when the server switches refuses the new bytes; (d) a 2 MB
+cap (the path of views and routes stores 3.5 MB): evictions, the store under the cap, the first view and route unchanged after;
 (f) region download, then offline: views and pans inside the region complete, random
 routes equal the native full-graph routes (hybrid) and the online strict routes
 (strict); (bench) a cold benchmark path with chunks from the network and from the
@@ -2038,18 +2038,29 @@ profiles (which now hold the store and the service worker's cache) go to
 `OSM_NG_CHROME_DIR`, by default `_build-chrome/` at the root (ignored by git), never
 `/tmp` (`web/test/cdp.mjs`); `offline.sh` keeps its own under its `WORK`.
 
-The data of `offline.sh` (not in `web/data`; the page refuses map manifests older than
-version 5 and cell packs older than format 6, and the test then fails at its first page
-with the page's message):
-- `OFFLINE_DATA/maps/{luxembourg,idf/paris}` (`osmq render-chunks DB --out DIR --name
-  NAME`, or links to the same maps in `web/data`; a map of format 4 is converted by `osmq
-  map-index NAME.map --out DIR`, the chunks file kept);
-- `OFFLINE_DATA/regen/v{1,2}/regen.*`: Monaco rendered twice, `--chunk-kb 16` and `8`,
-  each manifest cut into pages of 16 chunks (`osmq map-index --page-chunks 16`) so that
-  the store's handling of pages is exercised, and `cch cells monaco.routing OUT
-  --max-bytes 65536 --cells 0` and `32768`;
-- `PACKS/NAME.{rcells,rchunks,routing}` (cell packs of format 6: `cch cells`, from a
-  monolithic pack written by `osmq routing-pack` since format 6).
+The data of `offline.sh` (not in `web/data`) is under `OFFLINE_DATA`, by default
+`_build-offline/data` (ignored by git), and `web/test/offline_data.sh` builds it with
+this tree's `osmq` and `cch` from the databases of `OFFLINE_DBS` (a directory of
+`NAME.db`: `monaco`, `luxembourg`, `idf`); `OFFLINE_DBS=DIR web/test/offline.sh` first
+builds what is missing or not of the current formats (`offline_data.sh --check` lists
+it). Île-de-France needs about 6 GB: build it beforehand, under that cap, with
+`OFFLINE_DBS=DIR web/test/offline_data.sh paris`. The files:
+- `maps/{luxembourg,idf/paris}.{map,mapidx,chunks}` (`osmq render-chunks DB
+  --format-v3`: manifest version 11);
+- `regen/v{1,2}/regen.*`: Monaco rendered twice, `--chunk-kb 16` and `8`, each manifest
+  cut into pages of 16 chunks (`osmq map-index --page-chunks 16`) so that the store's
+  handling of pages is exercised, and `cch cells monaco.routing OUT --max-bytes 65536
+  --cells 0` and `32768`;
+- `PACKS/NAME.{rcells,rchunks,routing}` (`PACKS` by default `OFFLINE_DATA/packs`; NAME
+  `luxembourg`, `idf`, `monaco`): `osmq routing-pack` framed as the map (`--map`; on a
+  copy of the database, into which it writes the routing graph, and which needs its
+  base tables: a database trimmed to its render tables has none), then `cch cells`
+  (format 6).
+
+Data missing or of older versions (map manifests, routing packs, cell pack manifests:
+the versions written by the sources) is never used: the checks that need it are
+skipped, the last line names them and the data sets, and the exit code is 3 (1 when a
+check that ran failed).
 
 `route.sh` and `offline.sh` compare the browser's routes with `cch route` through
 `web/test/native_relay.sh`, a small shell loop that the script starts next to the
@@ -2176,7 +2187,15 @@ to the cut-point rounding (outlines cut as lines), every row of every tier table
 exactly one chunk, chunk boxes containing their points, manifest hashes equal to the
 chunks' BLAKE2b-128 (format 2) or SHA-256/128 (format 3, also against `sha256sum` on a
 few chunks; the Rust SHA-256 on FIPS 180-4's examples), triangle area equal to ring area, tree search equal to brute force,
-and a rebuild with 2 domains and a 16 MB budget byte-identical.
+and a rebuild with 2 domains and a 16 MB budget byte-identical. The checks of a database
+run in phases (format 3, format 2, points of interest, shared points, joined lines,
+runs, rebuilds), each reading what the ones before wrote to the work directory; with
+`OSM_NG_TEST_DB`, each in a process of its own (the executable again, with
+`OSM_NG_TEST_PHASE` and `OSM_NG_TEST_WORK`), so that the run's peak is its largest
+phase's, not the sum (Luxembourg: 2.6 GB for the format 3 and format 2 builds, at most
+2.1 GB for the others, 22 minutes in all; in one process it went beyond 3 GB):
+`OSM_NG_TEST_DB=DB capped 3G _build-web/default/test/render/test_chunks.exe` on a copy
+of the Luxembourg database (the test writes its tier tables there).
 
 `test/render/test_topology` (native, QCheck): merging of holes that share edges (fixed
 cases, and random unions of grid cells: area exact, the outer ring counter-clockwise and
@@ -2231,14 +2250,19 @@ zoom and two pans, where a chain given the merged order places as one that sorts
 Luxembourg's capital at country zoom and a street at street zoom, Monaco, and the
 synthetic map of many scripts built from `web/test/scripts_map.py` (its docstring gives
 the commands; `web/data/scripts.map`). It also pans Luxembourg at zoom 19 (laptop and
-phone viewports) across the box of the label items without a new set of label chunks,
-then zooms, and checks the labels in and around the view at the last pan stop against a
-page opened there; with `LABELS_REF=DIR` (a site directory of another build, with the
-same maps) it requires the same labels, text, class and position, at every stop.
+phone viewports; five pans of 0.3 of the view's shorter side, each leaving the box of
+the label items), requires at least one pan without a new set of label chunks (since
+the house numbers moved to the label set of the points of interest, its small chunks
+change at most pans), then zooms, and checks the labels in and around the view at the
+last pan stop against a page opened there; with `LABELS_REF=DIR` (a site directory of
+another build, with the same maps) it requires the same labels, text, class and
+position, at every stop.
 
 `web/test/smoke.sh` loads each pack and chunked map of `web/data/` in headless Chrome (SwiftShader
-software GL), and fails on a console or WebGL error, a blank canvas, copied sections,
-a drag or wheel zoom (real input events) that does not keep the point under the cursor
+software GL), and fails on a console or WebGL error, a blank canvas, copied sections
+(but for a format 3 map decoded by the OCaml decoder, which converts it to format 2),
+fewer than 30 one-way arrows in a street view of Luxembourg at zoom 17.3 (counted as
+shapes of their colour: their size follows the road's width), any at 15.5, a drag or wheel zoom (real input events) that does not keep the point under the cursor
 in place, or, at device pixel ratio 2, a drawing buffer that does not double or does not
 follow a window resize. It also loads the js_of_ocaml build. It prints `SKIP` when no
 headless browser starts. It then runs `web/test/inertia.mjs` on Monaco's chunked map
