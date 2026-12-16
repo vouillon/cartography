@@ -14,6 +14,7 @@ from osgeo import gdal
 from build import WARP_PAD, common_edges, encoded_tiles, plan_steps, reduce_axis, window_reader
 from dempack import region_bounds, tile_id, write_archive
 from extract import Directory
+from masked_cache import Cache
 from overlay import grid, payload, reduced, weights
 
 
@@ -106,7 +107,7 @@ def patch(read, first, hi, x, y, width, encoder=None):
 
 
 def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False,
-          jobs=1, warp_jobs=1):
+          jobs=1, warp_jobs=1, shard_dir=None):
     if out.exists() and any(out.samefile(path) for path in [base, *sources] if Path(path).exists()):
         raise ValueError("output must differ from the input files")
     if jobs < 1 or warp_jobs < 1:
@@ -122,11 +123,32 @@ def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False,
         footprint = bounds[first]
         entries, _, _ = directory.select(bbox, first-levels, first-1)
 
+        cache = (Cache(shard_dir, sources, first, hi, width, sparse, footprint, encoder, __file__)
+                 if shard_dir else None)
+
         @lru_cache(maxsize=32)
         def background(z, x, y):
             if z < first:
                 return grid(encoder, payload(coarse, entries[tile_id(z, x, y)]))
             return refine(background(z-1, x//2, y//2), x%2, y%2)
+
+        def plan_patch(read, x, y):
+            tiles = []
+            covered = False
+            for xyz, num, mass, w in patch(read, first, hi, x, y, width, encoder):
+                if xyz[0] == first:
+                    # Even an empty tile can supply a parent's filter margins.
+                    fields = np.stack((num, mass, w))
+                if w[2:258, 2:258].any():
+                    covered = True
+                elif sparse:
+                    continue
+                if np.all(w == 1) and np.all(mass == 1):
+                    a = num
+                else:
+                    a = merge(background(*xyz), num, mass, w)
+                tiles.append((xyz, a, masked_steps(a, w, xyz[0])))
+            return covered, fields, tiles
 
         def records(samples, components):
             steps = {}
@@ -135,22 +157,16 @@ def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False,
             with window_reader(sources, hi, warp_jobs) as read:
                 for y in range(top, bottom):
                     for x in range(left, right):
-                        for xyz, num, mass, w in patch(read, first, hi, x, y, width, encoder):
-                            z = xyz[0]
-                            if z == first:
-                                # Fixed records in row-major order for the lower zooms.
-                                components.write(np.stack((num, mass, w)).tobytes())
-                            # Keep the filter inputs above even for an empty tile.
-                            # Adjacent parents may need them for their margins.
-                            if w[2:258, 2:258].any():
-                                covered = True
-                            elif sparse:
-                                continue
-                            if np.all(w == 1) and np.all(mass == 1):
-                                a = num
-                            else:
-                                a = merge(background(*xyz), num, mass, w)
-                            steps[xyz] = masked_steps(a, w, z)
+                        if cache:
+                            entry = entries[tile_id(first-1, x//2, y//2)]
+                            result = cache.plan(x, y, payload(coarse, entry), lambda: plan_patch(read, x, y))
+                        else:
+                            result = plan_patch(read, x, y)
+                        present, inputs, tiles = result
+                        covered |= present
+                        components.write(inputs.tobytes())
+                        for xyz, a, step in tiles:
+                            steps[xyz] = step
                             samples.write(a.tobytes())
             if not covered:
                 raise ValueError("no valid detail in the requested region")
@@ -161,26 +177,36 @@ def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False,
                 components.seek(((j-top)*(right-left)+i-left)*size)
                 return np.frombuffer(components.read(size), np.float32).reshape(3, 260, 260)
 
-            for z in range(first-levels, first):
+            def override(z, x, y):
                 scale = 1 << (first-z)
                 strength = 1-((first-z-1)/levels)**2
+
+                def field(k, *, sample_only=False):
+                    return reduced(lambda i, j: fields(i, j)[k], footprint,
+                                   x, y, scale, sample_only=sample_only)
+
+                w = strength*weights(footprint, x, y, scale)*field(2, sample_only=True)
+                if sparse and not w.any():
+                    return None
+                parent = background(z, x, y)
+                if not np.all(parent*4 == np.rint(parent*4)):
+                    raise ValueError("overrides require base heights on the quarter-metre grid")
+                a = merge(parent, field(0), field(1), w)
+                if sparse and np.all(np.abs(a-parent) < 0.125):
+                    return None
+                return a
+
+            for z in range(first-levels, first):
                 l, t, r, b = bounds[z]
                 for y in range(t, b):
                     for x in range(l, r):
-                        def field(k, *, sample_only=False):
-                            return reduced(lambda i, j: fields(i, j)[k], footprint,
-                                           x, y, scale, sample_only=sample_only)
-
-                        w = strength*weights(footprint, x, y, scale)*field(2, sample_only=True)
-                        if sparse and not w.any():
-                            continue
-                        parent = background(z, x, y)
-                        if not np.all(parent*4 == np.rint(parent*4)):
-                            raise ValueError("overrides require base heights on the quarter-metre grid")
-                        a = merge(parent, field(0), field(1), w)
-                        if sparse and np.all(np.abs(a-parent) < 0.125):
-                            continue
-                        yield (z, x, y), a, np.array([[0.25]])
+                        if cache:
+                            entry = entries[tile_id(z, x, y)]
+                            a = cache.parent(z, x, y, levels, payload(coarse, entry), override)
+                        else:
+                            a = override(z, x, y)
+                        if a is not None:
+                            yield (z, x, y), a, np.array([[0.25]])
             samples.seek(0)
             for xyz, plan in steps.items():
                 a = np.frombuffer(samples.read(260*260*4), np.float32).reshape(260, 260)
@@ -190,11 +216,14 @@ def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False,
         with tmp.open("wb") as target, tempfile.TemporaryFile(dir=scratch) as samples, \
                 tempfile.TemporaryFile(dir=scratch) as components:
             outer = tuple(v << (hi-first) for v in footprint) if sparse else None
-            encoded = encoded_tiles(encoder, jobs, records(samples, components))
+            encoded = encoded_tiles(encoder, jobs, records(samples, components), cache=cache)
             blobs = ((tile_id(*xyz), blob) for xyz, blob, _ in encoded)
             write_archive(target, blobs, first-levels, hi,
                           scratch=scratch, footprint=outer)
         tmp.replace(out)
+        if cache:
+            print(dict(cache.stats))
+            return cache.stats
 
 
 def main():
@@ -206,6 +235,7 @@ def main():
     parser.add_argument("--jobs", "-j", type=int, default=min(4, os.cpu_count() or 1),
                         help="persistent encoder workers (default: %(default)s)")
     parser.add_argument("--warp-jobs", type=int, default=1, help="parallel GDAL readers per window")
+    parser.add_argument("--shard-dir", type=Path, help="resume from local patch and tile checkpoints")
     parser.add_argument("--levels", type=int, default=3, help="lower overrides (1–3)")
     parser.add_argument("--max-zoom", type=int, default=15)
     parser.add_argument("--sparse", action="store_true", help="omit empty detail and unchanged overrides")
@@ -216,7 +246,7 @@ def main():
     try:
         build(args.base, args.sources, args.out, args.bbox, args.levels, args.max_zoom,
               args.feather, target/"release"/"dem", sparse=args.sparse,
-              jobs=args.jobs, warp_jobs=args.warp_jobs)
+              jobs=args.jobs, warp_jobs=args.warp_jobs, shard_dir=args.shard_dir)
     except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     print(f"{args.out}: {args.out.stat().st_size:,} bytes")

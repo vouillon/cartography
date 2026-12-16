@@ -864,6 +864,72 @@ and four encoders. Peak resident memory across the runs rose from
 291 to 310 MiB. The default uses one reader to limit memory use.
 One, two and four readers produced identical archives.
 
+#### Resuming a regional LiDAR overlay
+
+Pass `--shard-dir` to `masked.py` and rerun the same command after an
+interruption or a source update. Worker counts can change between runs.
+The builder replaces the output only after the new archive is complete.
+Both dense and sparse builds support checkpoints.
+
+This example uses 183 km² of 2 m swissALTI3D 2026 data ©swisstopo in the
+Rhine Valley. The preparation step needs Python 3.11+ and the same GDAL
+and PROJ setup as the Steg example. It verifies the downloads, converts
+LN02 to EGM2008 and writes one corrected GeoTIFF per square kilometre.
+
+```sh
+cargo build --offline --release --manifest-path dem-rs/Cargo.toml
+dir=_build-relief/lidar
+python3 dem-rs/tests/steg.py "$dir" --rhine
+python3 dem-rs/masked.py web/data/swiss-wide.dempack "$dir"/rhine/*.tif \
+  --bbox 9.40 47.06 9.62 47.20 --sparse --warp-jobs 2 --jobs 4 \
+  --shard-dir "$dir/rhine-cache" --out "$dir/rhine-resume.dempack"
+node dem-rs/tests/pack.mjs "$dir/rhine-resume.dempack"
+python3 dem-rs/tests/rhine.py web/data/swiss-wide.dempack "$dir"
+```
+
+The last command checks interruption and incremental updates in a
+temporary directory. It raises the valid heights of a copy of source
+2756-1221 by 2 m and compares the result with a fresh build of that
+modified dataset. Local timings from one run exclude source preparation.
+
+| Build | Elapsed | z13 patches reused | Encoded tiles reused |
+| --- | ---: | ---: | ---: |
+| Clean | 13.60 s | 0 | 0 |
+| Resume after eight patches, time remaining | 13.22 s | 8 | 0 |
+| Unchanged | 1.51 s | 36 | 424 |
+| One source updated | 4.80 s | 32 | 410 |
+| Clean after update | 14.75 s | 0 | 0 |
+
+Both resumed and unchanged outputs matched the original 9,932,115-byte
+pack byte for byte. All 767 shared edges were exact. The incremental
+output matched the 9,933,599-byte clean rebuild of the changed inputs.
+Building the eastern and western halves separately at longitude
+9.4921875° and then requesting the full bounds reused all 36 patches
+and 409 encoded tiles. The assembled archive also matched the clean build.
+Separate command-line runs peaked at 553 MiB resident memory for a clean
+build and 119 MiB for an unchanged build.
+
+Use a dedicated local directory per dataset. This run used 154 MB of
+checkpoints in addition to temporary build space. Only the `.dempack`
+is needed by the viewer. Old coordinates are retained until you remove
+the cache. Each record is replaced atomically and checked on read.
+Missing or damaged records are rebuilt.
+
+* Each first-detail patch stores the unrounded grids, precision plans
+  and filter inputs for that patch and its descendants. To prepare a
+  region in pieces, keep the same ordered sources and cache, then run
+  once with the full bounds. The builder recomputes shared-edge rounding
+  across the assembled region.
+* Lower zoom overrides depend on the base payload, bounds and nearby
+  filter inputs. Encoded tiles are reused only when the rounded samples
+  and precision settings still match.
+* Every run hashes the input files, including sidecars reported by GDAL.
+  Aligned north-up GeoTIFFs in EPSG:2056, 3857 or 4326 support local
+  invalidation with a margin for filtering and feathering. Other layouts
+  use the entire ordered source list as a dependency. A change to the
+  mosaic geometry, builder or encoder can invalidate every patch.
+  Splitting the source into files limits the cost of a local edit.
+
 ### Building adjoining regions
 
 Use the same ordered source mosaic, maximum zoom, encoder settings and

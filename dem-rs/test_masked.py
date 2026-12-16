@@ -19,7 +19,7 @@ from overlay import payload, reduced
 ENCODER = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).parent/"target"))/"release"/"dem"
 
 
-def flat_tiles(encoder, jobs, records):
+def flat_tiles(encoder, jobs, records, *, cache=None):
     for xyz, _, steps in records:
         yield xyz, payload(None, 1 << 63), steps
 
