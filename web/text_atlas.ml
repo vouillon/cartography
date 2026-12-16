@@ -18,6 +18,9 @@ type stats = {
   entries : int;
   rasterised : int;
   raster_ms : float;
+  upload_ms : float;
+  readback_ms : float;
+  reset_ms : float;
   measured : int;
   measure_ms : float;
   resets : int;
@@ -27,6 +30,8 @@ type stats = {
   bytes : int;
   used : float;
 }
+
+module Int_tbl = Hashtbl.Make (Int)
 
 module Pair_tbl = Hashtbl.Make (struct
   type t = int * string
@@ -56,6 +61,9 @@ type t = {
       (** Of the canvas context, to set it only when it changes. *)
   mutable rasterised : int;
   mutable raster_ms : float;
+  mutable upload_ms : float;
+  mutable readback_ms : float;
+  mutable reset_ms : float;
   mutable measured : int;
   mutable measure_ms : float;
   mutable resets : int;
@@ -63,6 +71,28 @@ type t = {
   mutable pass : int;
   mutable uploads : int;
   mutable upload_bytes : int;
+  (* Drawing elsewhere (the label worker): [None], drawn here. *)
+  mutable drawer : (Js.Unsafe.any -> Js.Unsafe.any array -> unit) option;
+  mutable requests : request list;  (** Not sent yet, last first. *)
+  waiting : int Pair_tbl.t;  (** Images asked and not uploaded: their [seq]. *)
+  sent : ((int * string) * int * int) Int_tbl.t;
+      (** By [seq]: the key and place of each image asked. *)
+  arrived : (int * int * int * Js.Unsafe.any) Queue.t;
+      (** Images drawn, not uploaded yet: [seq], width, height, pixels. *)
+  mutable seq : int;
+  mutable remote_drawn : int;
+}
+
+and request = {
+  r_seq : int;
+  r_icon : int;  (** -1: a text. *)
+  r_text : string;
+  r_font : string;
+  r_halo : float;
+  r_w : int;
+  r_h : int;
+  r_cw : int;
+  r_ch : int;
 }
 
 let now () = Js.to_float Performance.performance##now
@@ -138,6 +168,9 @@ let create ?rows ?(icons = [||]) gl styles =
     bottom = 0;
     rasterised = 0;
     raster_ms = 0.;
+    upload_ms = 0.;
+    readback_ms = 0.;
+    reset_ms = 0.;
     measured = 0;
     measure_ms = 0.;
     resets = 0;
@@ -145,6 +178,13 @@ let create ?rows ?(icons = [||]) gl styles =
     pass = 0;
     uploads = 0;
     upload_bytes = 0;
+    drawer = None;
+    requests = [];
+    waiting = Pair_tbl.create 64;
+    sent = Int_tbl.create 64;
+    arrived = Queue.create ();
+    seq = 0;
+    remote_drawn = 0;
   }
 
 let clear_canvas t =
@@ -159,13 +199,19 @@ let clear_canvas t =
   call "restore" [||]
 
 let reset t =
+  let t0 = now () in
   Pair_tbl.reset t.entries;
+  Pair_tbl.reset t.waiting;
+  Int_tbl.reset t.sent;
+  Queue.clear t.arrived;
+  t.requests <- [];
   t.shelves <- [];
   t.bottom <- 0;
   clear_canvas t;
   t.gl##deleteTexture t.texture;
   t.texture <- make_texture t.gl t.aw t.ah;
-  t.resets <- t.resets + 1
+  t.resets <- t.resets + 1;
+  t.reset_ms <- t.reset_ms +. (now () -. t0)
 
 let set_dpr t dpr =
   if dpr =. t.dpr then false
@@ -292,6 +338,7 @@ let alloc t w h =
           | None -> None
           | Some s ->
               List.iter (Pair_tbl.remove t.entries) s.keys;
+              List.iter (Pair_tbl.remove t.waiting) s.keys;
               s.keys <- [];
               s.sx <- 0;
               t.evictions <- t.evictions + 1;
@@ -300,14 +347,12 @@ let alloc t w h =
 (* Into the canvas at [(x0, y0)], clipped to the entry's rectangle. Also clears the 1 px
    right gutter and any shelf height below [h] so bilinear sampling on evicted shelves
    never bleeds stale pixels. *)
-let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
-  let s = t.styles.(cls) in
-  let c = t.ctx in
+(* Drawing a text into a 2D context (the atlas's canvas, or the worker's): its rectangle
+   [(x0, y0, w, h)] cleared, with the gutter and the shelf's height ([cw], [ch]). *)
+let draw_text (c : Js.Unsafe.any) ~font ~halo text ~x0 ~y0 ~w ~h ~cw ~ch =
   let call name args =
     ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any)
   in
-  let halo = s.halo_px *. t.dpr in
-  let clear_w = min (w + 1) (t.aw - x0) and clear_h = min sh (t.ah - y0) in
   let rect =
     [| num (float x0); num (float y0); num (float w); num (float h) |]
   in
@@ -315,14 +360,11 @@ let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
   set c "globalCompositeOperation" (str "source-over");
   set c "fillStyle" (str "#000");
   call "fillRect"
-    [|
-      num (float x0); num (float y0); num (float clear_w); num (float clear_h);
-    |];
+    [| num (float x0); num (float y0); num (float cw); num (float ch) |];
   call "beginPath" [||];
   call "rect" rect;
   call "clip" [||];
-  t.font <- "";
-  set_font t cls;
+  set c "font" (str font);
   set c "textBaseline" (str "middle");
   set c "textAlign" (str "left");
   set c "direction" (str "inherit");
@@ -339,7 +381,18 @@ let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
   set c "globalCompositeOperation" (str "lighter");
   set c "fillStyle" (str "#f00");
   call "fillText" [| str text; x; y |];
-  call "restore" [||];
+  call "restore" [||]
+
+(* Into the canvas at [(x0, y0)], clipped to the entry's rectangle. Also clears the 1 px
+   right gutter and any shelf height below [h] so bilinear sampling on evicted shelves
+   never bleeds stale pixels. *)
+let clear_size t ~x0 ~y0 ~sh w = (min (w + 1) (t.aw - x0), min sh (t.ah - y0))
+
+let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
+  let s = t.styles.(cls) in
+  let cw, ch = clear_size t ~x0 ~y0 ~sh w in
+  draw_text t.ctx ~font:(font t cls) ~halo:(s.halo_px *. t.dpr) text ~x0 ~y0 ~w
+    ~h ~cw ~ch;
   (* restore () resets the font. *)
   t.font <- ""
 
@@ -358,34 +411,30 @@ let icon_pixel_size t i =
   in
   (s, s)
 
-let rasterise_icon t i ~x0 ~y0 ~sh (w, h) =
-  let ic = t.icons.(i) in
-  let c = t.ctx in
+let icon_path paths (icons : Map_manifest.icon array) i =
+  match paths.(i) with
+  | Some p -> p
+  | None ->
+      let p =
+        Js.Unsafe.new_obj Js.Unsafe.global##._Path2D [| str icons.(i).path |]
+      in
+      paths.(i) <- Some p;
+      p
+
+let draw_icon (c : Js.Unsafe.any) ~path (ic : Map_manifest.icon) ~dpr ~x0 ~y0 ~w
+    ~h ~cw ~ch =
   let call name args =
     ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any)
   in
-  let path =
-    match t.paths.(i) with
-    | Some p -> p
-    | None ->
-        let p =
-          Js.Unsafe.new_obj Js.Unsafe.global##._Path2D [| str ic.path |]
-        in
-        t.paths.(i) <- Some p;
-        p
-  in
   let v = ic.view in
   let vw = v.max_x -. v.min_x and vh = v.max_y -. v.min_y in
-  let scale = ic.icon_px *. t.dpr /. Float.max vw vh in
-  let halo = ic.icon_halo_px *. t.dpr in
-  let clear_w = min (w + 1) (t.aw - x0) and clear_h = min sh (t.ah - y0) in
+  let scale = ic.icon_px *. dpr /. Float.max vw vh in
+  let halo = ic.icon_halo_px *. dpr in
   call "save" [||];
   set c "globalCompositeOperation" (str "source-over");
   set c "fillStyle" (str "#000");
   call "fillRect"
-    [|
-      num (float x0); num (float y0); num (float clear_w); num (float clear_h);
-    |];
+    [| num (float x0); num (float y0); num (float cw); num (float ch) |];
   call "beginPath" [||];
   call "rect" [| num (float x0); num (float y0); num (float w); num (float h) |];
   call "clip" [||];
@@ -407,23 +456,225 @@ let rasterise_icon t i ~x0 ~y0 ~sh (w, h) =
   set c "globalCompositeOperation" (str "lighter");
   set c "fillStyle" (str "#f00");
   call "fill" [| path |];
-  call "restore" [||];
+  call "restore" [||]
+
+let rasterise_icon t i ~x0 ~y0 ~sh (w, h) =
+  let cw, ch = clear_size t ~x0 ~y0 ~sh w in
+  draw_icon t.ctx
+    ~path:(icon_path t.paths t.icons i)
+    t.icons.(i) ~dpr:t.dpr ~x0 ~y0 ~w ~h ~cw ~ch;
   t.font <- ""
 
+(* ---- Drawing elsewhere (the label worker) ---- *)
+
+(* An image asked of the drawer: its place kept, uploaded when it comes back. *)
+let ask t key (s : shelf) ~x ~y ~w ~h ~icon ~text ~font ~halo =
+  let cw, ch = clear_size t ~x0:x ~y0:y ~sh:s.sh w in
+  t.seq <- t.seq + 1;
+  Pair_tbl.replace t.waiting key t.seq;
+  Int_tbl.replace t.sent t.seq (key, x, y);
+  t.requests <-
+    {
+      r_seq = t.seq;
+      r_icon = icon;
+      r_text = text;
+      r_font = font;
+      r_halo = halo;
+      r_w = w;
+      r_h = h;
+      r_cw = cw;
+      r_ch = ch;
+    }
+    :: t.requests
+
+let set_drawer t d =
+  t.drawer <- d;
+  reset t
+
+let waiting t = Pair_tbl.length t.waiting
+let is_waiting t ~cls text = Pair_tbl.mem t.waiting (cls, text)
+
+let send t =
+  match (t.drawer, t.requests) with
+  | Some f, (_ :: _ as l) ->
+      let l = Array.of_list (List.rev l) in
+      t.requests <- [];
+      let reqs = new%js Typed_array.float64Array (7 * Array.length l) in
+      Array.iteri
+        (fun i r ->
+          List.iteri
+            (fun j v -> Typed_array.set reqs ((7 * i) + j) (Js.float v))
+            [
+              float r.r_seq;
+              float r.r_icon;
+              r.r_halo;
+              float r.r_w;
+              float r.r_h;
+              float r.r_cw;
+              float r.r_ch;
+            ])
+        l;
+      let strings a =
+        Js.Unsafe.inject (Js.array (Array.map (fun x -> Js.string x) a))
+      in
+      f
+        (Js.Unsafe.obj
+           [|
+             ("reqs", Js.Unsafe.inject reqs);
+             ("texts", strings (Array.map (fun r -> r.r_text) l));
+             ("fonts", strings (Array.map (fun r -> r.r_font) l));
+             ("dpr", num t.dpr);
+           |])
+        [| Js.Unsafe.inject reqs##.buffer |]
+  | _ -> ()
+
+(* The drawer's side: each image drawn on [canvas] (grown as needed) and read; the
+   answer, and the buffers to transfer. *)
+let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
+    (d : Js.Unsafe.any) =
+  let reqs : Typed_array.float64Array Js.t =
+    Js.Unsafe.get d (Js.string "reqs")
+  in
+  let texts : Js.js_string Js.t Js.js_array Js.t =
+    Js.Unsafe.get d (Js.string "texts")
+  and fonts : Js.js_string Js.t Js.js_array Js.t =
+    Js.Unsafe.get d (Js.string "fonts")
+  in
+  let dpr = Js.float_of_number (Js.Unsafe.get d (Js.string "dpr")) in
+  let n = reqs##.length / 7 in
+  let g i j = Js.float_of_number (Typed_array.unsafe_get reqs ((7 * i) + j)) in
+  let gi i j = int_of_float (g i j) in
+  let get_s a i =
+    Js.to_string (Js.Optdef.get (Js.array_get a i) (fun () -> Js.string ""))
+  in
+  let out = new%js Typed_array.float64Array (3 * n) in
+  let bufs =
+    Array.init n (fun i ->
+        let seq = g i 0 and icon = gi i 1 and halo = g i 2 in
+        let w = gi i 3 and h = gi i 4 and cw = gi i 5 and ch = gi i 6 in
+        if cw > Js.Unsafe.get canvas (Js.string "width") then
+          Js.Unsafe.set canvas (Js.string "width") (num (float cw));
+        if ch > Js.Unsafe.get canvas (Js.string "height") then
+          Js.Unsafe.set canvas (Js.string "height") (num (float ch));
+        (try
+           if icon >= 0 then
+             draw_icon ctx
+               ~path:(icon_path paths icons icon)
+               icons.(icon) ~dpr ~x0:0 ~y0:0 ~w ~h ~cw ~ch
+           else
+             draw_text ctx ~font:(get_s fonts i) ~halo (get_s texts i) ~x0:0
+               ~y0:0 ~w ~h ~cw ~ch
+         with _ -> ());
+        let img =
+          Js.Unsafe.meth_call ctx "getImageData"
+            [| num 0.; num 0.; num (float cw); num (float ch) |]
+        in
+        List.iteri
+          (fun j v -> Typed_array.set out ((3 * i) + j) (Js.float v))
+          [ seq; float cw; float ch ];
+        Js.Unsafe.get
+          (Js.Unsafe.get img (Js.string "data"))
+          (Js.string "buffer"))
+  in
+  ( Js.Unsafe.obj
+      [|
+        ("rects", Js.Unsafe.inject out);
+        ("bufs", Js.Unsafe.inject (Js.array bufs));
+      |],
+    Array.append [| Js.Unsafe.inject out##.buffer |] bufs )
+
+let receive t (d : Js.Unsafe.any) =
+  let rects : Typed_array.float64Array Js.t =
+    Js.Unsafe.get d (Js.string "rects")
+  and bufs : Js.Unsafe.any Js.js_array Js.t =
+    Js.Unsafe.get d (Js.string "bufs")
+  in
+  for i = 0 to (rects##.length / 3) - 1 do
+    let g j =
+      int_of_float
+        (Js.float_of_number (Typed_array.unsafe_get rects ((3 * i) + j)))
+    in
+    Queue.add
+      ( g 0,
+        g 1,
+        g 2,
+        Js.Optdef.get (Js.array_get bufs i) (fun () -> Js.Unsafe.inject Js.null)
+      )
+      t.arrived
+  done
+
+(* The images arrived, uploaded up to [max_bytes] (the rest at the next call); those
+   still wanted (not evicted since, nor the atlas reset). The number uploaded. *)
+let upload_arrived t ~max_bytes =
+  let gl = t.gl in
+  let bytes = ref 0 and n = ref 0 in
+  let t0 = now () in
+  while (not (Queue.is_empty t.arrived)) && !bytes < max_bytes do
+    let seq, cw, ch, buf = Queue.pop t.arrived in
+    match Int_tbl.find_opt t.sent seq with
+    | None -> ()
+    | Some (key, x, y) -> (
+        Int_tbl.remove t.sent seq;
+        match Pair_tbl.find_opt t.waiting key with
+        | Some s when s = seq ->
+            Pair_tbl.remove t.waiting key;
+            if cw > 0 && ch > 0 then begin
+              if !n = 0 then gl##bindTexture gl##._TEXTURE_2D_ t.texture;
+              let px =
+                new%js Typed_array.uint8Array_fromBuffer (Js.Unsafe.coerce buf)
+              in
+              ignore
+                (Js.Unsafe.meth_call gl "texSubImage2D"
+                   [|
+                     Js.Unsafe.inject gl##._TEXTURE_2D_;
+                     num 0.;
+                     num (float x);
+                     num (float y);
+                     num (float cw);
+                     num (float ch);
+                     Js.Unsafe.inject gl##._RGBA;
+                     Js.Unsafe.inject gl##._UNSIGNED_BYTE_;
+                     Js.Unsafe.inject px;
+                   |]
+                  : Js.Unsafe.any);
+              bytes := !bytes + (4 * cw * ch);
+              t.uploads <- t.uploads + 1;
+              t.upload_bytes <- t.upload_bytes + (4 * cw * ch)
+            end;
+            t.remote_drawn <- t.remote_drawn + 1;
+            incr n
+        | _ -> ())
+  done;
+  let dt = now () -. t0 in
+  t.raster_ms <- t.raster_ms +. dt;
+  t.upload_ms <- t.upload_ms +. dt;
+  !n
+
 let find_icon t i =
-  match Pair_tbl.find_opt t.entries (icon_key i) with
+  let k = icon_key i in
+  match Pair_tbl.find_opt t.entries k with
   | Some (e, s) ->
       s.stamp <- t.pass;
-      Some e
+      if Pair_tbl.mem t.waiting k then None else Some e
   | None -> None
+
+let is_waiting_icon t i = Pair_tbl.mem t.waiting (icon_key i)
 
 let get_icon t i =
   match find_icon t i with
   | Some e -> Some e
+  | None when is_waiting_icon t i -> None
   | None -> (
       let w, h = icon_pixel_size t i in
       match alloc t w h with
       | None -> None
+      | Some (s, x, y) when Option.is_some t.drawer ->
+          let k = icon_key i in
+          Pair_tbl.replace t.entries k ({ x; y; w; h }, s);
+          s.keys <- k :: s.keys;
+          s.stamp <- t.pass;
+          ask t k s ~x ~y ~w ~h ~icon:i ~text:"" ~font:"" ~halo:0.;
+          None
       | Some (s, x, y) ->
           let t0 = now () in
           rasterise_icon t i ~x0:x ~y0:y ~sh:s.sh (w, h);
@@ -446,16 +697,25 @@ let find t ~cls text =
   match Pair_tbl.find_opt t.entries (cls, text) with
   | Some (e, s) ->
       s.stamp <- t.pass;
-      Some e
+      if Pair_tbl.mem t.waiting (cls, text) then None else Some e
   | None -> None
 
 let get t ~cls text =
   match find t ~cls text with
   | Some e -> Some e
+  | None when is_waiting t ~cls text -> None
   | None -> (
       let w, h = pixel_size t ~cls (text_width t ~cls text) in
       match alloc t w h with
       | None -> None
+      | Some (s, x, y) when Option.is_some t.drawer ->
+          let k = (cls, text) in
+          Pair_tbl.replace t.entries k ({ x; y; w; h }, s);
+          s.keys <- k :: s.keys;
+          s.stamp <- t.pass;
+          ask t k s ~x ~y ~w ~h ~icon:(-1) ~text ~font:(font t cls)
+            ~halo:(t.styles.(cls).halo_px *. t.dpr);
+          None
       | Some (s, x, y) ->
           let t0 = now () in
           rasterise t ~cls text ~x0:x ~y0:y ~sh:s.sh (w, h);
@@ -486,6 +746,7 @@ let flush t =
             [| num (float x0); num (float s.sy); num (float w); num (float h) |]
         in
         let data = Js.Unsafe.get img (Js.string "data") in
+        t.readback_ms <- t.readback_ms +. (now () -. t0);
         if not !bound then begin
           gl##bindTexture gl##._TEXTURE_2D_ t.texture;
           bound := true
@@ -508,7 +769,8 @@ let flush t =
         s.dx1 <- 0;
         t.uploads <- t.uploads + 1;
         t.upload_bytes <- t.upload_bytes + (4 * w * h);
-        t.raster_ms <- t.raster_ms +. (now () -. t0)
+        t.raster_ms <- t.raster_ms +. (now () -. t0);
+        t.upload_ms <- t.upload_ms +. (now () -. t0)
       end)
     t.shelves
 
@@ -521,6 +783,9 @@ let stats t =
     entries = Pair_tbl.length t.entries;
     rasterised = t.rasterised;
     raster_ms = t.raster_ms;
+    upload_ms = t.upload_ms;
+    readback_ms = t.readback_ms;
+    reset_ms = t.reset_ms;
     measured = t.measured;
     measure_ms = t.measure_ms;
     resets = t.resets;

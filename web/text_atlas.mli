@@ -100,6 +100,53 @@ val begin_pass : t -> unit
     next pass (eviction takes shelves of no image of the current pass). *)
 
 val reset : t -> unit
+
+(** {1 Drawing elsewhere (the label worker)}
+
+    The texts and icons can be drawn by another thread (a worker's
+    [OffscreenCanvas], same fonts, same calls): the packing, the passes and the
+    eviction stay here; {!get} then asks for the image (its place in the atlas
+    taken) and gives [None] until it has come back and been uploaded ({!find}
+    likewise; {!is_waiting} tells it from a full atlas). Measured on the label
+    worker's path (December 16, 2026): the canvas draws a text when read, about
+    2 ms a text at a pixel ratio of 2.625 on the laptop, up to 8 ms for one,
+    while the upload of its pixels takes a few hundredths of that. *)
+
+val set_drawer :
+  t ->
+  (Js_of_ocaml.Js.Unsafe.any -> Js_of_ocaml.Js.Unsafe.any array -> unit) option ->
+  unit
+(** [Some post]: images are asked of [post message transfer] (one message per
+    {!send}); [None]: drawn here. Resets the atlas. *)
+
+val is_waiting : t -> cls:int -> string -> bool
+val is_waiting_icon : t -> int -> bool
+
+val waiting : t -> int
+(** Images asked and not uploaded yet. *)
+
+val send : t -> unit
+(** Posts the images asked since the last send (none: nothing). *)
+
+val draw_batch :
+  canvas:Js_of_ocaml.Js.Unsafe.any ->
+  ctx:Js_of_ocaml.Js.Unsafe.any ->
+  paths:Js_of_ocaml.Js.Unsafe.any option array ->
+  icons:Map_format.Map_manifest.icon array ->
+  Js_of_ocaml.Js.Unsafe.any ->
+  Js_of_ocaml.Js.Unsafe.any * Js_of_ocaml.Js.Unsafe.any array
+(** The drawer's side: the images of a message of {!send} drawn on [canvas] (its
+    2D context [ctx], grown as needed) and read; the answer for {!receive} and
+    the buffers to transfer. *)
+
+val receive : t -> Js_of_ocaml.Js.Unsafe.any -> unit
+(** The answer of the drawer: its images queued for {!upload_arrived}. *)
+
+val upload_arrived : t -> max_bytes:int -> int
+(** Uploads the images arrived, those still wanted (an image evicted, or the
+    atlas reset, since it was asked is dropped), up to about [max_bytes] (the
+    rest at the next call); how many became ready. *)
+
 val texture : t -> Js_of_ocaml.WebGL.texture Js_of_ocaml.Js.t
 val width : t -> int
 val height : t -> int
@@ -109,6 +156,10 @@ type stats = {
   rasterised : int;  (** Since the start. *)
   raster_ms : float;
       (** Main-thread time drawing texts and uploading, since the start. *)
+  upload_ms : float;  (** Of which uploading ({!flush}). *)
+  readback_ms : float;
+      (** Of which reading the canvas ([getImageData]: where it draws). *)
+  reset_ms : float;  (** Emptying it ({!reset}), since the start. *)
   measured : int;
   measure_ms : float;
   resets : int;
