@@ -9421,3 +9421,161 @@ sets" and "chunks decoded" cover both walks.
 - One or two rounds per figure, on a laptop shared with other agents (load not
   controlled). The machine was suspended for 9.5 hours during the session; no
   measurement spanned it.
+
+## Label placement in a worker (prototype)
+
+December 16, 2026. `labelworker=1` (off by default): a dedicated worker fetches the label
+chunks of the view, decodes them, ranks their candidates, runs both placement chains and
+measures the texts; the page keeps the atlas, the items and the drawing. See
+`web/README.md`, "Label placement in a worker". Maps: the version 12 maps of the section
+above. Headless Chrome 158 on the laptop's GPU, release build, 1280×800, dpr 1, local
+server without latency. "main" is the default path, "worker" the same page with
+`labelworker=1`; each view on a fresh page.
+
+**In short.** The labels placed are identical to the main thread's at the four views, in
+wasm and in js, from the network and from the store. The main thread's label work on a
+load falls from 66–132 ms to 9–21 ms, and during pans its label CPU per frame from
+0.4–1.4 ms to 0.07–0.18 ms (mean). The worker costs 55–83 ms of start-up (wasm), so the
+first labels come later at the smaller views (40–90 ms); the map's geometry completes
+sooner. No frame over 16 ms at normal speed, with or without the worker. Under a 4×
+throttle of the page (the worker cannot be throttled), the zoom drops more frames with the
+worker (23 against 14).
+
+### Placements
+
+- The labels drawn (text, class, position to 0.1 px, all of them, in order) are identical
+  between the default path and the worker at Paris z14, z17, z19 and Luxembourg-Ville z17:
+  wasm (two rounds from the network, two from the store, one 4×-throttled) and js
+  (`target=js`, one round). On screen: 111, 258, 135 and 193 labels, none on one side
+  only, in both passes.
+- The default path on this build places what the milestone above placed (the same label
+  lists, in order, at the four views).
+- Widths: with `labelworkercheck=1` the page measured again every width the worker sent
+  (312, 1,798, 3,166 and 2,495 texts at the four views, wasm and js): 0 differences. The
+  worker's `OffscreenCanvas` takes the font string of `Text_atlas`; the page loads no web
+  font.
+
+### Loading a view
+
+Two rounds each; times in ms from the navigation. "Label work" is the main thread's: for
+the default path, preparing the set and placing (`newJobTotalMs` + `jobWorkMs`); with the
+worker, handling its result and showing it (`handleMs` + `placeTotalMs`).
+
+| view | | first labels | map complete | label work (page) | page heap | worker heap |
+| :-- | :-- | :-- | :-- | :-- | --: | --: |
+| Paris z14 | main | 607, 286 | 454, 487 | 83, 66 | 13.4 MB | |
+| | worker | 382, 445 | 448, 481 | 9, 14 | 3.1 MB | 12.1 MB |
+| Paris z17 | main | 352, 282 | 270, 216 | 132, 99 | 9.8 MB | |
+| | worker | 300, 299 | 120, 118 | 14, 13 | 2.9 MB | 8.8 MB |
+| Paris z19 | main | 281, 287 | 145, 142 | 112, 113 | 18.7 MB | |
+| | worker | 329, 346 | 99, 102 | 19, 19 | 3.5 MB | 17.5 MB |
+| Luxembourg-Ville z17 | main | 233, 234 | 178, 158 | 80, 82 | 10.7 MB | |
+| | worker | 273, 319 | 101, 142 | 16, 21 | 2.9 MB | 9.9 MB |
+
+- Requests and bytes are the same in total: the page plus the worker make the requests
+  the page made alone (20, 7, 5 and 8; the worker's 3 to 5 range requests, 123 to 877 kB).
+- The worker starts in 55 to 83 ms (from `new Worker` to its first message, wasm; 24 to
+  36 ms in js) and reads the manifest in 7 to 15 ms (13 to 25 in js). It then works 59 to
+  116 ms per view (wasm; 128 to 186 in js), 27 to 74 ms of it measuring texts. That
+  start-up is why the first labels come later at z19 and Luxembourg; at z14 and z17 the
+  page's own work, no longer competing, makes up for it. The geometry completes sooner
+  (the main thread no longer places labels meanwhile), but at z14 (6.9 MB of geometry).
+- A result is one message: 72 kB (z14) to 657 kB (z19), mostly the new candidates (312
+  to 3,203 at a time: 16 floats, their text and points each); typed arrays transferred.
+  Handling it takes the page 2.5 to 12.4 ms in one task.
+- Memory: the page's JS heap falls by 7 to 15 MB, the worker's holds 9 to 18 MB (the
+  read chunks, their candidates and the chains); in all about the same as before plus
+  the worker's runtime.
+
+From the offline store (reloaded, 0 HTTP requests; the worker reads its 86, 24, 11 and 15
+chunks through its port to the store worker), two rounds:
+
+| view | first labels, main | worker | map complete, main | worker |
+| :-- | :-- | :-- | :-- | :-- |
+| Paris z14 | 551, 497 | 406, 415 | 398, 368 | 438, 477 |
+| Paris z17 | 216, 219 | 272, 277 | 148, 150 | 138, 141 |
+| Paris z19 | 242, 234 | 280, 287 | 139, 135 | 141, 136 |
+| Luxembourg-Ville z17 | 188, 216 | 261, 268 | 149, 181 | 142, 133 |
+
+From the store the worker's start-up shows plainly: first labels 38 to 73 ms later but
+at z14.
+
+### Pans and a zoom
+
+The benchmark's warm mode, 480 frames, Paris: the z17 and z19 pans of the section above
+and a zoom from 14 to 18 at 2.3470 E, 48.8590 N. Two rounds. Per frame, main thread.
+
+| path | | label CPU, mean (p95, max) | frame CPU, mean (p95) | frames over 16 ms (interval; CPU) | worker results; page handling them, total (max) |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| z17 pan | main | 1.42 (4.6, 19.2); 1.27 (4.3, 7.2) | 1.99 (5.3); 1.74 (4.8) | 0; 1 and 0 | |
+| | worker | 0.17 (1.2, 4.7); 0.18 (1.2, 4.8) | 0.63 (1.7); 0.66 (1.7) | 0; 0 | 42; 36, 33 ms (6.5, 5.3) |
+| z19 pan | main | 0.38 (4.0, 6.1); 0.38 (4.0, 5.8) | 0.78 (4.3); 0.78 (4.3) | 0; 0 | |
+| | worker | 0.07 (0.1, 3.3); 0.08 (0.1, 3.5) | 0.45 (0.7); 0.46 (0.6) | 0; 0 | 7; 18, 19 ms (9.3, 9.7) |
+| zoom 14 → 18 | main | 2.02 (5.2, 13.0); 2.05 (5.1, 13.6) | 3.06 (7.1); 3.08 (7.1) | 0; 0 | |
+| | worker | 1.00 (2.5, 9.8); 1.02 (3.1, 10.0) | 2.16 (5.5); 2.16 (5.8) | 0; 0 | 83; 29, 29 ms (1.5, 1.8) |
+
+- Every run held 60 frames a second (interval p99 16.8 ms, none dropped).
+- What remains on the main thread with the worker: handling its results (above) and
+  rasterising the new labels' images (the atlas), the items and their fades. At the zoom
+  that remains 1 ms a frame.
+- The worker worked 0.8 s (z17 pan), 0.26 s (z19) and 0.8 s (zoom) per run (both walks of
+  the warm mode and the first view), decoding 77, 14 and 102 chunks (the main path: 55, 8
+  and 16 in the walks; the worker's count includes the first view, and it decodes again
+  the chunks of a set it dropped).
+
+### With the page throttled 4×
+
+Chrome's CPU throttling (`Emulation.setCPUThrottlingRate`, rate 4) as a rough stand-in
+for a phone: it slows the page only. Chrome refuses it on a worker target ("Operation is
+only supported for pages, not workers"), so the worker ran at the laptop's full speed:
+these runs flatter the worker. One round.
+
+- Views: first labels 2,115 → 560 ms (Paris z14), 827 → 509 (z17), 895 → 540 (z19), 746 →
+  458 (Luxembourg); the page's label work 204 → 26 ms, 327 → 44, 424 → 66, 296 → 48;
+  placements identical. Handling one result took the page up to 39 ms (z19).
+- Pans: label CPU per frame 4.42 → 1.23 ms (z17), 2.05 → 0.53 (z19); frames over 16 ms of
+  CPU 8 → 6 and 4 → 1; none dropped. One result's handling took up to 26 ms (z17) and 36
+  ms (z19): long tasks of their own.
+- The zoom from 14 to 18: label CPU 7.42 → 5.15 ms a frame, but 23 frames dropped with the
+  worker against 14, and 76 frames over 16 ms of CPU against 70. The main path, throttled,
+  showed 6 placements of the 68 sets it took; with the worker the page showed 59 of 83
+  results, and rasterised their labels. Inferred, not measured apart: the page's
+  remaining work per result (images, items) is what drops frames there.
+
+### Builds
+
+- `web/dune`: `(executables (names main label_worker) (modes js wasm))`, the site rule
+  listing `label_worker.bc.js`, `label_worker.bc.wasm.js` and
+  `label_worker.bc.wasm.assets/`. Release sizes: the worker's js 178 kB (61 kB gzipped);
+  its wasm loader 40 kB and code 240 kB (83 kB gzipped), against the page's 622 kB.
+- In a worker, the wasm loader finds its assets relative to the worker script (there is no
+  `document.currentScript`; `fetch` resolves against the worker's URL).
+- Both builds were measured: wasm everywhere, js at the four views (placements and widths
+  identical; the worker slower to work, 128 to 186 ms a view, but quicker to start).
+
+### Tests
+
+- With the parameter off, the default path's placements are those of the milestone
+  above (label lists identical in order at the four views).
+- On the prototype's commit: `dune test --root . --force` exits 0 (848 checks ok, 410 s,
+  837 MB); `web/test/smoke.sh` exits 0; `web/test/chunks.sh` fails only the 18 dashes
+  checks on `web/data`'s version 6 Luxembourg map, as before this change (section
+  above). These suites run the default path only; the worker is exercised by the runs
+  here, with no page, worker or GL error in any of them.
+
+### Gaps
+
+- The throttled runs do not slow the worker (Chrome does not allow it); a phone would
+  slow both. Not run on a phone.
+- The page handles a result in one task: up to 12 ms at full speed (z19, 3,203 new
+  candidates), up to 39 ms throttled. Splitting it (the candidates over frames) is not
+  done.
+- Offline: the worker reads and writes the store's chunks, but the service worker's
+  shell list holds what the page loaded, not the worker's own scripts and wasm code
+  (fetched by the worker): offline from a cold start, a page with `labelworker=1` would
+  lack its worker. Not tested offline.
+- The generation sent with each view comes back with each result, but the page does not
+  use it: a result is shown if its step is the view's (whatever its set, as the main
+  thread keeps the previous set's labels until the new one is placed).
+- Contour labels stay on the page (not in label chunks).
+- One or two rounds per figure, on a laptop shared with other agents.

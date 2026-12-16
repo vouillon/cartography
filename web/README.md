@@ -1632,6 +1632,79 @@ label chunks +55.5% (+21.8% with groups 1 and 2 only), data file +2.36%, build 5
 At the desktop, the labels' work per new set of chunks grows from about 50 to 60–90 ms
 (Paris, a street at 16.5), spread over 2 to 3 more frames of at most 4 ms.
 
+## Label placement in a worker (prototype, December 16, 2026)
+
+`labelworker=1` moves the label chunks' fetching, decoding, ranking and both placement
+chains to a dedicated worker (`label_worker.ml`, built by `web/dune` as a second
+executable, `label_worker.bc.js` and `label_worker.bc.wasm.js` with its
+`label_worker.bc.wasm.assets/`, the same build as the page's: `target=js` starts the js
+one). Off by default; without the parameter the page runs exactly as before
+(`Label_layer.update` takes the same path; placements identical, checked).
+
+**Split.** The page's loader still chooses the view's label chunks (`label_view`: the
+tier, with its hysteresis, and the index pages), but does not fetch them
+(`Chunk_loader.set_remote_labels`; `label_request` gives the set and whether its pages
+are in). `Label_remote` (page side) sends the set when it changes, with the records of
+chunks the worker does not know yet (offset, length, store key, whether stored), the zoom,
+the device pixel ratio and the atlas height. The worker reads each chunk once (by HTTP
+range, coalesced with gaps up to 32 kB into ranges up to 1 MB, at most 6 requests in
+flight; or from the offline
+store, below), keeps up to 32 MB of read chunks (least recently used out), decodes and
+ranks them as `Label_layer` does (the same code, kept chunk by chunk with its sorted run),
+runs `Label_place.chain` then `chain ~under`, and posts the labels placed at the step of
+the current zoom. The page keeps the text atlas, the items, their fades and the drawing.
+
+**Measuring.** The worker measures texts with an `OffscreenCanvas` 2D context, the font
+string `Text_atlas` uses (the page loads no web font: system fonts, which a worker sees
+too). Its widths are those of the page: `labelworkercheck=1` measures every width the
+worker sends again on the page and counts the differences (0 in every run). The worker
+tells whether a label fits the atlas by its size alone (at most 2,048 pixels wide and a
+quarter of the atlas high, as `Text_atlas.fits`); the atlas's room is the page's affair:
+the page seeds its width table with the worker's widths and rasterises as for its own
+placements.
+
+**Messages.** A result is one message: the labels placed (6 floats each: chunk, row, x,
+y, scale, reversed), in a `Float64Array`, and for the candidates the page does not hold
+yet, 16 floats each (their fields and measured width) with their texts and points; the
+typed arrays are transferred, not copied. The worker forgets a chunk's rows when it drops
+the chunk and tells the page (`dropped`). A view message is sent only when the set, the
+zoom, the pages, the ratio or the atlas height change.
+
+**Staleness.** Each view message bumps a generation (sent back with each result, not used
+by the page yet); the worker works in slices of 8 ms,
+yielding with a `MessageChannel` message to itself so the page's messages are read
+between slices. A result is for a set and a step: the page shows it if its step is the
+view's (and its ratio), whatever its set, as the main thread keeps showing the old set's
+labels until the new set's are placed; it counts as settled only once the view's set is
+shown at the view's step. The worker starts a new set once all its chunks are read, and
+places the step of the latest zoom. Requests none of whose chunks the set still wants are
+aborted.
+
+**Offline.** The worker gets a `MessagePort` to the store worker (`Store.port`, the
+store worker's `port` operation): it reads stored chunks there (16 at a time) and fetches
+the others through it (`store: true`), so they are written to the store as the page's
+loader would. Without the store (`store=0`), plain range requests.
+
+**Hysteresis.** The chains live in the worker, so does their state: kept from one step
+to the next as on the main thread, and the first chain kept when only the sets change.
+A change of ratio or atlas height drops everything there (as `Text_atlas.set_dpr` does on
+the page).
+
+**Measured** (`bench/m10-france.md`, "Label placement in a worker"): the same labels
+placed as the main thread at four views (wasm and js, network and store), the widths
+identical; the main thread's label work on a load 66–132 ms → 9–21 ms, its label CPU per
+frame while panning 0.4–1.4 → 0.07–0.18 ms; the worker's start-up 55–83 ms (wasm), so
+the first labels come up to 90 ms later on small views. Its code: 178 kB of js or 240 kB
+of wasm (release).
+
+**Not done.** The service worker's shell list holds what the page loaded, not the
+worker's own scripts and wasm code (fetched by the worker): offline from a cold start, a
+page with `labelworker=1` would lack its worker (not tested). Chrome's CPU throttling does
+not apply to workers, so the throttled runs slowed the page only. The page handles a
+result in one task (the new candidates, then the step's items and their images): up to
+12 ms at full speed, 39 ms with the page throttled 4×; not split. Contour labels stay on
+the page.
+
 ## Coded triangles (M6c)
 
 `osmq render-chunks` stores the triangles of the filled areas
