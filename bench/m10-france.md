@@ -9414,8 +9414,10 @@ sets" and "chunks decoded" cover both walks.
 - The web suites read `web/data`'s maps (version 5 and 6); version 12 maps went through
   the dashes and order suites only by pointing `web/data` at them by hand, and through
   the browser runs here.
-- On a fresh page, more label chunks are read before the view's geometry (above); the
-  time until the map is complete was not measured separately.
+- On a fresh page, more label chunks are read before the view's geometry (above). The
+  map is not complete later for it: from the store, two more rounds, the map complete at
+  Paris z14 401 and 455 ms before, 381 and 422 after; z17 147, 157 → 149, 140; z19 135,
+  147 → 143, 147; Luxembourg-Ville 134, 150 → 182, 144 (placements again identical).
 - One or two rounds per figure, on a laptop shared with other agents (load not
   controlled). The machine was suspended for 9.5 hours during the session; no
   measurement spanned it.
