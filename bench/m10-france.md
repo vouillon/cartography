@@ -9619,3 +9619,24 @@ these runs flatter the worker.
   (above): the anchors in the view are.
 - The js build was measured on the four views only, not on pans.
 - One to three rounds per figure, on a laptop shared with other agents.
+
+## test_chunks on Luxembourg in phases (December 16, 2026)
+
+`OSM_NG_TEST_DB` (Luxembourg, a copy of the review database) was killed by the 3 GB cap
+when all its checks ran in one process. They now run as seven phases, each a process of
+its own, one after the other, under `capped 3G` with the other agents' jobs alongside
+(load average about 1 to 2):
+
+| phase | peak resident | time |
+|---|---|---|
+| v3 (format 3 build and checks) | 2.59 GB | 594 s |
+| v2 (format 2 build and checks) | 2.52 GB | 594 s |
+| pois | 2.05 GB | 80 s |
+| shared | 0.96 GB | 16 s |
+| lines | 0.46 GB | 4 s |
+| runs | 1.21 GB | 5 s |
+| rebuild | 1.17 GB | 22 s |
+
+22 minutes in all, 253 checks, none failing (`/usr/bin/time -v`: maximum resident
+2,594,120 kB). The parent held 550 MB meanwhile (the unit tests, run before the phases
+then); they now run after them.

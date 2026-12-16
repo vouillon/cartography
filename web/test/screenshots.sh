@@ -5,7 +5,7 @@
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-dune build --build-dir "$BUILD" @web/site
+dune build --root . --build-dir "$BUILD" @web/site
 OUT=web/screenshots
 mkdir -p "$OUT"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-shots-XXXXXX")

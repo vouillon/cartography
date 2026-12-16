@@ -7,14 +7,18 @@
 # equal to native full-graph routes; bench: frame times of a cold benchmark path with
 # the chunks from the network and from the store).
 #
-# Data (not regenerated here, not in web/data): OFFLINE_DATA (default
-# ../osm-ng-scratch/offline/data) holds maps/NAME.{map,mapidx,chunks} (luxembourg, idf/paris)
-# and regen/{v1,v2}/regen.{map,mapidx,chunks,rcells,rchunks} (two versions of Monaco: map
-# chunks of 16 and 8 kB with manifests in pages of 16 chunks, cells of 64 and 32 kB; see
-# web/README.md "Offline" for the commands);
-# PACKS (default ../osm-ng-scratch/m8r/packs3) the cell packs NAME.{rcells,rchunks} and
-# the monolithic packs NAME.routing of the native reference. Scratch (WORK, default
-# ../osm-ng-scratch/offline/run): the server log, the browser profiles (OPFS lives
+# Data (not in web/data): OFFLINE_DATA (default _build-offline/data at the root, ignored
+# by git) holds maps/NAME.{map,mapidx,chunks} (luxembourg, idf/paris) and
+# regen/{v1,v2}/regen.{map,mapidx,chunks,rcells,rchunks} (two versions of Monaco: map
+# chunks of 16 and 8 kB with manifests in pages of 16 chunks, cells of 64 and 32 kB);
+# PACKS (default OFFLINE_DATA/packs) the cell packs NAME.{rcells,rchunks} and the
+# monolithic packs NAME.routing of the native reference. web/test/offline_data.sh builds
+# them with this tree's osmq and cch: with OFFLINE_DBS=DIR (a directory of NAME.db:
+# monaco, luxembourg, idf), this script first builds what is missing or not of the
+# current formats (Île-de-France needs about 6 GB: build it beforehand under that cap).
+# Data still missing or outdated is never used: the checks needing it are skipped, the
+# last line says which and why, and the exit code is 3 (1 when a check failed). Scratch
+# (WORK, default _build-offline/run): the server log, the browser profiles (OPFS lives
 # there, hence not under /tmp), deleted at the end.
 #
 #   web/test/offline.sh                 (CHECKS="a b c d f bench" by default;
@@ -27,11 +31,44 @@ set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-DATA=${OFFLINE_DATA:-$ROOT/../osm-ng-scratch/offline/data}
-PACKS=${PACKS:-$ROOT/../osm-ng-scratch/m8r/packs3}
-WORK=${WORK:-$ROOT/../osm-ng-scratch/offline/run}
-dune build --build-dir "$BUILD" @web/site
+DATA=${OFFLINE_DATA:-$ROOT/_build-offline/data}
+PACKS=${PACKS:-$DATA/packs}
+WORK=${WORK:-$ROOT/_build-offline/run}
+export OFFLINE_DATA="$DATA" PACKS
+CHECKS=${CHECKS:-a b c d f bench}
+REGIONS=${REGIONS:-luxembourg paris}
+dune build --root . --build-dir "$BUILD" @web/site
 (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
+# The data sets the checks need: a and b each region, c the two versions of Monaco, d, f
+# and bench Luxembourg.
+sets=
+has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+for c in $CHECKS; do
+  case $c in
+    a|b) for r in $REGIONS; do has "$sets" "$r" || sets="$sets $r"; done ;;
+    c) has "$sets" regen || sets="$sets regen" ;;
+    d|f|bench) has "$sets" luxembourg || sets="$sets luxembourg" ;;
+    *) echo "offline.sh: unknown check $c" >&2; exit 2 ;;
+  esac
+done
+# Each set built on its own: one that cannot be (a database missing, or without the
+# tables it needs) is skipped below, not the end of the run.
+if [ -n "${OFFLINE_DBS:-}" ]; then
+  for w in $sets; do
+    OSM_NG_BUILD_DIR=$BUILD web/test/offline_data.sh "$w" || echo "offline.sh: data set $w not built (offline_data.sh failed, above)"
+  done
+fi
+# Each set present and current, or skipped.
+ready=
+skipped=
+for w in $sets; do
+  if why=$(OSM_NG_BUILD_DIR=$BUILD web/test/offline_data.sh --check "$w"); then ready="$ready $w"
+  else
+    skipped="$skipped $w"
+    echo "offline.sh: data set $w not used:"
+    echo "$why" | sed 's/^/  /'
+  fi
+done
 rm -rf "$WORK"
 mkdir -p "$WORK/site/data/idf"
 trap 'rm -rf "$WORK"' EXIT INT TERM
@@ -43,16 +80,22 @@ for f in "$ROOT/$BUILD/default/web/data"/*; do
   [ -f "$f" ] && ln -s "$f" "$WORK/site/data/"
 done
 link() { [ -f "$1" ] && ln -sfn "$1" "$WORK/site/data/$2"; return 0; }
-for r in luxembourg; do
-  link "$DATA/maps/$r.map" $r.map; link "$DATA/maps/$r.mapidx" $r.mapidx; link "$DATA/maps/$r.chunks" $r.chunks
-  link "$PACKS/$r.rcells" $r.rcells; link "$PACKS/$r.rchunks" $r.rchunks
-done
-link "$DATA/maps/idf/paris.map" idf/paris.map; link "$DATA/maps/idf/paris.mapidx" idf/paris.mapidx; link "$DATA/maps/idf/paris.chunks" idf/paris.chunks
-link "$PACKS/idf.rcells" idf/paris.rcells; link "$PACKS/idf.rchunks" idf/paris.rchunks
+# The site's data/ may hold maps of these names (web/data): only the test's are used.
+rm -f "$WORK/site/data/luxembourg".* "$WORK/site/data/regen".*
+if has "$ready" luxembourg; then
+  link "$DATA/maps/luxembourg.map" luxembourg.map; link "$DATA/maps/luxembourg.mapidx" luxembourg.mapidx; link "$DATA/maps/luxembourg.chunks" luxembourg.chunks
+  link "$PACKS/luxembourg.rcells" luxembourg.rcells; link "$PACKS/luxembourg.rchunks" luxembourg.rchunks
+fi
+if has "$ready" paris; then
+  link "$DATA/maps/idf/paris.map" idf/paris.map; link "$DATA/maps/idf/paris.mapidx" idf/paris.mapidx; link "$DATA/maps/idf/paris.chunks" idf/paris.chunks
+  link "$PACKS/idf.rcells" idf/paris.rcells; link "$PACKS/idf.rchunks" idf/paris.rchunks
+fi
+REGEN=
+has "$ready" regen && REGEN=$DATA/regen
 PORT=${PORT:-8843}
-python3 - "$WORK" "$PORT" "$ROOT" "$DATA" "$PACKS" "${OSM_NG_GL:-swiftshader}" "${CHECKS:-a b c d f bench}" "${REGIONS:-luxembourg paris}" <<'PY'
+python3 - "$WORK" "$PORT" "$ROOT" "$REGEN" "$PACKS" "${OSM_NG_GL:-swiftshader}" "$CHECKS" "$REGIONS" <<'PY'
 import json, os, sys
-work, port, root, data, packs, gl, checks, regions = sys.argv[1:9]
+work, port, root, regen, packs, gl, checks, regions = sys.argv[1:9]
 site = f'{work}/site'
 plan = {'base': f'http://127.0.0.1:{port}/', 'port': int(port), 'site': site, 'serve': f'{root}/web/serve.py',
         'log': f'{work}/http.log', 'work': work, 'gl': gl, 'relay': f'{work}/relay',
@@ -67,12 +110,16 @@ if 'paris' in regions.split() and os.path.exists(f'{site}/data/idf/paris.rcells'
     # No native reference: the IdF pack takes more memory than the test's budget.
     plan['regions'].append({'name': 'paris', 'map': 'data/idf/paris.map', 'routing': 'data/idf/paris.rcells',
                             'view': [2.3475, 48.8550, 15], 'route': [[2.3380, 48.8530], [2.3560, 48.8580]], 'profile': 'car'})
-if os.path.exists(f'{data}/regen/v2/regen.rcells'):
-    plan['regen'] = {'dir': f'{data}/regen', 'view': [7.4225, 43.7342, 16], 'route': [[7.4206, 43.7312], [7.4235, 43.7355]],
+if regen:
+    plan['regen'] = {'dir': regen, 'view': [7.4225, 43.7342, 16], 'route': [[7.4206, 43.7312], [7.4235, 43.7355]],
                      'midView': [7.4180, 43.7320, 17], 'panTo': [[7.4330, 43.7470, 17], [7.4250, 43.7400, 13], [7.4250, 43.7400, 11]],
                      'midRoute': [[7.4130, 43.7280], [7.4380, 43.7480]], 'native': f'{packs}/monaco.routing'}
 if os.path.exists(f'{site}/data/luxembourg.rcells'):
-    plan['cap'] = {'name': 'luxembourg', 'capMb': 4, 'map': 'data/luxembourg.map', 'routing': 'data/luxembourg.rcells',
+    # d: a cap between the first view and route (1.25 MB stored) and the whole path (3.46
+    # MB on December 16, under the 4 MB cap of before, which evicted 40 files with cell
+    # packs of format 5: likely the routing chunks of format 6, 7429fca, whose Luxembourg
+    # pack is 39% smaller and a short car route's bytes about half, bench/m10-france.md).
+    plan['cap'] = {'name': 'luxembourg', 'capMb': 2, 'map': 'data/luxembourg.map', 'routing': 'data/luxembourg.rcells',
                    'view': [6.1300, 49.6110, 15], 'route': [[6.1265, 49.6095], [6.1345, 49.6130]], 'profile': 'car',
                    'path': [[6.1100, 49.6000, 15], [6.1500, 49.6200, 15], [6.0900, 49.6150, 15], [6.1700, 49.5900, 15], [5.9800, 49.5000, 14]],
                    'route2': [[5.9700, 49.4950], [5.9900, 49.5050]]}
@@ -98,4 +145,22 @@ RELAY=$!
 trap 'kill $RELAY 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 # offline.mjs bounds its own waits and stops after OFFLINE_TIMEOUT s (default 5400);
 # this timeout is only the last resort (it would leave browsers behind).
+set +e
 timeout $((${OFFLINE_TIMEOUT:-5400} + 300)) node web/test/offline.mjs "$WORK/plan.json"
+code=$?
+set -e
+if [ $code -eq 2 ]; then echo "offline.sh: SKIP: no headless browser"; exit 2; fi
+# The checks that did not run for want of data: a skip is never a pass.
+if [ -n "$skipped" ]; then
+  missed=
+  for c in $CHECKS; do
+    case $c in
+      a|b) for r in $REGIONS; do has "$skipped" "$r" && missed="$missed $c($r)"; done ;;
+      c) has "$skipped" regen && missed="$missed c" ;;
+      *) has "$skipped" luxembourg && missed="$missed $c" ;;
+    esac
+  done
+  echo "offline.sh: SKIPPED:$missed (data sets not used:$skipped; see above; OFFLINE_DBS=DIR builds them)"
+  [ $code -ne 0 ] || code=3
+fi
+exit $code
