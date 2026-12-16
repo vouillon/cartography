@@ -933,10 +933,30 @@ impl<'a> Geom<'a> {
         let (w, h) = (self.grid_box[2] as i64 - ox, self.grid_box[3] as i64 - oy);
         out.reserve((self.shape_first[e1 as usize] - self.shape_first[e0 as usize]) as usize);
         // Every edge has at least two points: one delta (two values) or
-        // more after its anchor. Up to a block's worth of values (a path
-        // edge of a polyline), they are read alone (bp32::for_range);
-        // more (the edges of a snapping leaf), through a cursor unpacking
-        // whole blocks. Each delta is added as it comes.
+        // more after its anchor. More than a block's worth of values (the
+        // edges of a snapping leaf) go through a cursor unpacking whole
+        // blocks, edge by edge; fewer (a path edge of a polyline) are read
+        // alone (bp32::for_range), each delta added as it comes (a closure
+        // that made the leaves' loop slower in wasm).
+        let n = last - first;
+        if n > 32 {
+            let bad = |_| Error::BadSection("pt_deltas");
+            let mut cur = bp32::Cursor::at(self.deltas, &self.blocks, total, first).map_err(bad)?;
+            for e in e0..e1 {
+                let [ax, ay] = self.anchor[e as usize];
+                let (mut x, mut y) = (ax as i64, ay as i64);
+                out.push([grid_f32(ox + x), grid_f32(oy + y)]);
+                for _ in 1..self.point_count(e) {
+                    x += bp32::unzigzag32(cur.next_value().map_err(bad)?) as i64;
+                    y += bp32::unzigzag32(cur.next_value().map_err(bad)?) as i64;
+                    if !(0..=w).contains(&x) || !(0..=h).contains(&y) {
+                        return Err(Error::Invalid("geometry point outside its chunk's box"));
+                    }
+                    out.push([grid_f32(ox + x), grid_f32(oy + y)]);
+                }
+            }
+            return Ok(());
+        }
         let anchor = |e: u32, out: &mut Vec<[f32; 2]>| {
             let [ax, ay] = self.anchor[e as usize];
             out.push([grid_f32(ox + ax as i64), grid_f32(oy + ay as i64)]);
@@ -945,7 +965,7 @@ impl<'a> Geom<'a> {
         let mut e = e0;
         let (mut x, mut y, mut left) = anchor(e, out);
         let mut dx: Option<i64> = None;
-        let mut f = |v: u32| {
+        let f = |v: u32| {
             let d = bp32::unzigzag32(v) as i64;
             let Some(ddx) = dx.take() else {
                 dx = Some(d);
@@ -966,18 +986,7 @@ impl<'a> Geom<'a> {
             }
             Ok(())
         };
-        let n = last - first;
-        if n <= 32 {
-            bp32::for_range(self.deltas, &self.blocks, total, first, n, f)
-        } else {
-            let bad = |_| Error::BadSection("pt_deltas");
-            let mut cur = bp32::Cursor::at(self.deltas, &self.blocks, total, first).map_err(bad)?;
-            for _ in 0..n {
-                f(cur.next_value().map_err(bad)?)?;
-            }
-            Ok(())
-        }
-        .map_err(|e| match e {
+        bp32::for_range(self.deltas, &self.blocks, total, first, n, f).map_err(|e| match e {
             Error::BadSection(_) => Error::BadSection("pt_deltas"),
             e => e,
         })
