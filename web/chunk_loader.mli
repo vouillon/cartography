@@ -30,7 +30,7 @@
     view's geometry are loaded (else, on a fresh page, a label set whose chunks'
     records are in the manifest went first: 36 of the 86 label chunks of Paris
     at zoom 14 read before its geometry), nor before the view's geometry is
-    loaded, or 500 ms after it was all requested (requested with it, the label
+    loaded, or 500 ms after it stopped being (requested with it, the label
     chunks' answers could come first). A request none of whose chunks is still
     wanted is aborted ([AbortController]). An answer of 200 (a server ignoring
     ranges) is handled too (the chunks are then found at their offset in the

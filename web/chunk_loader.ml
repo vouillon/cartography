@@ -157,7 +157,10 @@ type t = {
   mutable view_requested : bool;
       (** The view's geometry (tier 0's and its tier's, without the margin) is
           all requested or loaded: label chunks of the view come next. *)
-  mutable view_since : float;  (** Since when [view_requested] (nan: not). *)
+  mutable view_loaded : bool;
+      (** The view's geometry was loaded at the last {!refill}. *)
+  mutable unloaded_at : float;
+      (** When it last stopped being (see {!refill}). *)
   retry_at : float array;
       (** A chunk whose fetch failed waits until then (ms, [now ()]). *)
   failures : int array;  (** Consecutive failed fetches of a chunk. *)
@@ -231,7 +234,8 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     wide_pages_ok = false;
     geometry_pages_ok = false;
     view_requested = false;
-    view_since = nan;
+    view_loaded = true;
+    unloaded_at = 0.;
     retry_at = Array.make n 0.;
     failures = Array.make n 0;
     store_hits = 0;
@@ -826,23 +830,24 @@ and refill t =
               (not (Map_manifest.is_label_chunk t.m i)) && rank t i <= 1)
             !missing);
   (* The view's label chunks once its geometry is loaded (as the label worker reads
-     them: [map_ok]), or [label_hold_ms] after it was all requested (a chunk slow to
-     come, or failing, does not keep the labels away). Requested as soon as the
-     geometry was (only), they were read before it: 10 of 25 label chunks on a fresh
-     page of Luxembourg at zoom 14 (web/test/chunks.sh, the machine loaded). *)
-  if not t.view_requested then t.view_since <- nan
-  else if Float.is_nan t.view_since then begin
-    t.view_since <- time;
+     them: [map_ok]), or [label_hold_ms] after it stopped being (a chunk slow to come
+     or failing, a long pan, do not keep the labels away; the first view starts the
+     wait). Requested as soon as the geometry was requested, they were read before it:
+     10 of 25 label chunks on a fresh page of Luxembourg at zoom 14 (web/test/chunks.sh,
+     the machine loaded). *)
+  let loaded_now = t.pages_ok && List.for_all (loaded t) t.visible in
+  if t.view_loaded && not loaded_now then begin
+    t.unloaded_at <- time;
     ignore
       (Dom_html.window##setTimeout
          (Js.wrap_callback (fun () -> t.on_change ()))
          (Js.float (label_hold_ms +. 10.)))
   end;
+  t.view_loaded <- loaded_now;
   if
     not
       (t.view_requested
-      && (List.for_all (loaded t) t.visible
-         || time -. t.view_since >=. label_hold_ms))
+      && (loaded_now || time -. t.unloaded_at >=. label_hold_ms))
   then
     missing :=
       List.filter (fun i -> not (Map_manifest.is_label_chunk t.m i)) !missing;
