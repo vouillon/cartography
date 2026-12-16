@@ -1546,10 +1546,29 @@ pass is measured below (`casing=0`).
 (`oneway=yes`, `-1`, implied by `junction=roundabout` and by motorways) get a bucket of
 their own, the line runs in the direction of travel, and the class's `Arrows` layer is
 drawn on those buckets from zoom 16 (not on motorways, as on the standard map): the
-line shader in arrow mode draws, inside each segment's quad, arrows 8 to 12 CSS pixels
-long about every 90 pixels (none on segments shorter than 36 pixels: a segment knows
-nothing of its neighbours, so a curve of short segments, a roundabout in particular,
-gets few or none). No geometry is added; the price is one more draw group per road class
+line shader in arrow mode draws arrows along each segment, sized from the road's drawn
+width `w` (CSS pixels): 10 + (w − 4) / 4 long, from 10 to 15 (about the standard style's
+10 to 12 on most streets), a head 0.42 of the length long and 0.64 of it wide but at most
+1.5 pixels wider than the road, a shaft of 0.16 of the length (1.6 to 2.2 pixels); at
+least 100 pixels and 8 lengths apart (none on segments shorter than 0.4 of that or than
+the arrow and 4 pixels: a segment knows nothing of its neighbours, so a curve of short
+segments, a roundabout in particular, gets few or none). No arrows on roads drawn
+narrower than 3.5 pixels (`Chunk_renderer.arrow_min_px`: service and pedestrian roads at
+zoom 16), where the head would be a blob wider than the road. Until December 16 the
+arrows were 8 to 12 pixels long every 90 pixels with a head at most 0.8 of the road's
+half width wide and a shaft of 1.3 pixels: at dpr 1 the shaft faded to a pale line and
+an arrow read as a dot of 3 or 4 pixels (its head) on the narrower roads of d55c831.
+Sizes in CSS pixels (length × head width), at 48.86° N (roads 4.1 to 7.6 pixels wide at
+zoom 16, 5.1 to 15.3 at 17, 10.2 to 27 at 18):
+
+| class | z16 | z17 | z18 | z19 |
+| :-- | :-- | :-- | :-- | :-- |
+| trunk, primary, secondary, tertiary | 10.4–10.9 × 6.6–7 | 11.7–12.8 × 7.5–8.2 | 14.4–15 × 9.2–9.6 | 15 × 9.6 |
+| minor (residential...) | 10 × 5.6 | 11.1 × 7.1 | 13.1 × 8.4 | 13.2 × 8.5 |
+| pedestrian | none (3.2 px) | 10.6 × 6.8 | 12.2 × 7.8 | 13.2 × 8.5 |
+| service | none (2.5 px) | 10.3 × 6.6 | 11.5 × 7.4 | 11.8 × 7.5 |
+
+No geometry is added; the price is one more draw group per road class
 in the full tier's chunks that have both kinds, and slightly fewer joins there (above).
 The renderer draws a class's one-way and two-way groups of a level (same paint) chunk by
 chunk, as one call when they are adjacent (no bridge group between).
