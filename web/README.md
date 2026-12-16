@@ -1807,7 +1807,12 @@ cells, with the skeleton T above them. The page fetches by range what a route ne
 
 A geometry chunk shared by two groups is stored once, next to the first part that needs
 it. A later group reads it from there, but gets its own copy of the chunks of its T (so
-that T stays one range) and of chunks under 16 kB. France at 1 MB cells (format 5):
+that T stays one range) and of chunks under 32 kB (16 kB before format 6's phase 2: the
+copies cost file size, not route bytes, and save requests). The cut aims at cells of
+at most 256 KiB with their geometry (or a hundredth of the group, when larger), counted
+at the sizes of format 6's chunks (`cch_build::cells::Estimate`; the 512 KiB of format
+5 counted geometry at 4 times its format 6 size, which gave about the same cells).
+France at 1 MB cells (format 5):
 `.rchunks` 3.52 GB, `.rcells` 3.17 MB. A short car route fetches about 20 MB,
 Lille–Marseille 63 MB (`bench/m10-france.md`, "Country-scale web loading").
 

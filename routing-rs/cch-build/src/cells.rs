@@ -157,8 +157,12 @@ impl EdgeData {
 }
 
 /// Geometry chunks shared between groups are stored once from this size up
-/// (format 5); smaller ones get a copy next to each part needing them.
-pub const SHARE_MIN: usize = 16384;
+/// (format 5); smaller ones get a copy next to each part needing them. 32
+/// kB since format 6's geometry (16 kB before, on chunks about 4 times
+/// larger): the copies cost file size, not route bytes, and save requests
+/// (Île-de-France bicycle long, hybrid: 51 requests at 16 kB, 39 at 32 kB,
+/// 85 with no copy; +1.5% of the file).
+pub const SHARE_MIN: usize = 32768;
 
 /// The cut of one group's topology.
 struct GroupCut<'c> {
@@ -337,6 +341,58 @@ impl GroupCut<'_> {
     }
 }
 
+/// The byte estimate of the cut: the bytes of a cell with its geometry
+/// chunks, from its vertices, arcs and edges (an edge counts in the cell of
+/// its lower end), in bytes per unit. The defaults are measured on the
+/// chunks of the current format (Luxembourg and Île-de-France: see
+/// `bench/m10-france.md`); [`Estimate::FORMAT5`] counted format 5's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Estimate {
+    /// Per vertex (`up_first_out`).
+    pub vertex: f64,
+    /// Per upward arc (`up_head`).
+    pub arc: f64,
+    /// Per edge, its routing data (`e_end`, `e_arc`, `e_flags`)...
+    pub edge: f64,
+    /// ... and per profile of the group (`e_w:<profile>`).
+    pub profile: f64,
+    /// Per edge, its geometry (lengths, ids, masks, point counts, anchors,
+    /// the chunk's header shared out)...
+    pub geom_edge: f64,
+    /// ... per shape point...
+    pub geom_point: f64,
+    /// ... and per snapping segment.
+    pub geom_seg: f64,
+}
+
+impl Estimate {
+    /// Format 5's sizes (the estimate of format 5 and of format 6's first
+    /// phase): geometry at 20 bytes per edge, 8 per point and 4 per segment.
+    pub const FORMAT5: Estimate = Estimate {
+        vertex: 4.0,
+        arc: 4.0,
+        edge: 13.0,
+        profile: 8.0,
+        geom_edge: 20.0,
+        geom_point: 8.0,
+        geom_seg: 4.0,
+    };
+}
+
+impl Default for Estimate {
+    /// The chunks of format 6: geometry about 7.8 bytes per edge and 2.85
+    /// per point after its first (Île-de-France: 7.3 in the edges'
+    /// sections, 0.45 of chunk headers; Luxembourg 8.9).
+    fn default() -> Self {
+        Estimate {
+            geom_edge: 5.0,
+            geom_point: 2.85,
+            geom_seg: 0.0,
+            ..Estimate::FORMAT5
+        }
+    }
+}
+
 /// Options of [`split_with`].
 #[derive(Clone, Copy, Debug)]
 pub struct CutOptions {
@@ -355,16 +411,24 @@ pub struct CutOptions {
     /// Most boxes per cell covering its segments (rounded down to a power of
     /// two: the leaves of a k-d split).
     pub boxes: u32,
+    /// A geometry chunk shared with a part of an earlier group is stored
+    /// once from this size up; smaller ones get a copy next to each part
+    /// needing them (default [`SHARE_MIN`]).
+    pub share_min: usize,
+    /// The byte estimate of the cut.
+    pub estimate: Estimate,
 }
 
 impl Default for CutOptions {
     fn default() -> Self {
         CutOptions {
             max_vertices: u32::MAX,
-            max_bytes: 512 << 10,
+            max_bytes: 256 << 10,
             cells: 100,
             hybrid: true,
             boxes: 16,
+            share_min: SHARE_MIN,
+            estimate: Estimate::default(),
         }
     }
 }
@@ -592,18 +656,17 @@ pub fn split_into<W: Write>(
         );
     }
     // Bytes of each rank of each group (its arcs; the routing data and the
-    // geometry of the edges whose lower end it is), for the cut. The
-    // geometry is counted as format 5 stored it (8 bytes per point, 4 per
-    // segment, 20 per edge), so that the cells are those of format 5: format
-    // 6 stores it in about a quarter of that.
+    // geometry of the edges whose lower end it is), for the cut
+    // ([`Estimate`]).
+    let est = &opt.estimate;
     let cuts: Vec<GroupCut> = pack
         .cchs
         .iter()
         .enumerate()
         .map(|(g, cch)| {
             let n = cch.node_count();
-            let mut w: Vec<u64> = (0..n as u32)
-                .map(|r| 4 + 4 * cch.up_arcs(r).len() as u64)
+            let mut w: Vec<f64> = (0..n as u32)
+                .map(|r| est.vertex + est.arc * cch.up_arcs(r).len() as f64)
                 .collect();
             for e in 0..ne {
                 let [fa, ba] = pack.edge_arcs[e];
@@ -613,16 +676,18 @@ pub fn split_into<W: Write>(
                 let [u, v] = pack.edge_ends[e];
                 let r = cch.rank[u as usize].min(cch.rank[v as usize]);
                 let pts = pack.points(e as u32);
-                w[r as usize] += 13
-                    + 8 * group_profiles[g].len() as u64
-                    + 20
-                    + 8 * (pts.end - pts.start) as u64
-                    + 4 * segs_of[e] as u64;
+                w[r as usize] += est.edge
+                    + est.profile * group_profiles[g].len() as f64
+                    + est.geom_edge
+                    + est.geom_point * (pts.end - pts.start) as f64
+                    + est.geom_seg * segs_of[e] as f64;
             }
             let mut prefix = Vec::with_capacity(n + 1);
             prefix.push(0u64);
+            let mut acc = 0.0f64;
             for x in w {
-                prefix.push(prefix.last().unwrap() + x);
+                acc += x;
+                prefix.push(acc.round() as u64);
             }
             let total = *prefix.last().unwrap();
             let max_bytes = if opt.cells == 0 {
@@ -958,14 +1023,14 @@ pub fn split_into<W: Write>(
                     stats.geom_bytes += b.len();
                     geom_written[q] = chunks.push(&b)?;
                     geom_chunk[q * ng + g] = geom_written[q];
-                } else if lp == 0 || geom_size[q] < SHARE_MIN {
+                } else if lp == 0 || geom_size[q] < opt.share_min {
                     // A later group's T: a copy of its own, so that T and its
                     // geometry stay one range (the first fetch of any route;
                     // shared with the cells of an earlier group, it would be
                     // hundreds of requests: 984 for France's bicycle T). And
-                    // small chunks: a request each saves little (France, 1 MB
-                    // cells: half of the shared chunks are under 4 kB, 60%
-                    // under 16 kB, 33 MB in all).
+                    // small chunks: a request each saves little (format 5,
+                    // France, 1 MB cells: half of the shared chunks were
+                    // under 4 kB, 60% under 16 kB, 33 MB in all).
                     let b = geom_bytes(q);
                     stats.geom_copy_bytes += b.len();
                     geom_chunk[q * ng + g] = chunks.push(&b)?;

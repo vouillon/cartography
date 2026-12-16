@@ -17,6 +17,7 @@
 //!     profiles, `length` naming the group of the length metric (default
 //!     `car;bicycle,foot,length`)
 //! cch cells PACK.routing OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]
+//!         [--share-min B] [--estimate format5] [--est-* X]
 //!     the pack in cells (OUT.rcells, OUT.rchunks), cells of at most N vertices
 //! cch cell-curve PACK.routing --max-bytes B1,B2,... [--max N]
 //!     figures of the cut for several cell sizes (bytes, gzip, boundaries)
@@ -58,7 +59,7 @@ fn die(msg: &str) -> ! {
 
 fn usage() -> ! {
     die(
-        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
+        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5] [--est-* X]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
     )
 }
 
@@ -256,15 +257,35 @@ fn cmd_filter(graph_path: &str, profiles: &str, out: &str) {
 /// limit), `--max-bytes B` (most bytes of a cell with its geometry) or
 /// `--cells N` (a group's bytes over N, when larger; defaults:
 /// [`cch_build::cells::CutOptions`]'s), `--boxes N` (boxes per cell for
-/// snapping), `--hybrid 0|1`.
+/// snapping), `--hybrid 0|1`, `--share-min B` (geometry chunks shared with
+/// an earlier group copied below B bytes), the byte estimate's coefficients
+/// (`--est-vertex`, `--est-arc`, `--est-edge`, `--est-profile`,
+/// `--est-geom-edge`, `--est-geom-point`, `--est-geom-seg`: bytes per unit;
+/// `--estimate format5`: format 5's).
 fn cut_options(o: &[(String, String)]) -> cch_build::cells::CutOptions {
+    use cch_build::cells::Estimate;
     let d = cch_build::cells::CutOptions::default();
+    let e = match o.iter().rev().find(|(k, _)| k == "estimate") {
+        None => d.estimate,
+        Some((_, v)) if v == "format5" => Estimate::FORMAT5,
+        Some(_) => die("bad --estimate (format5)"),
+    };
     cch_build::cells::CutOptions {
         max_vertices: num(o, "max", d.max_vertices),
         max_bytes: num(o, "max-bytes", d.max_bytes),
         cells: num(o, "cells", d.cells),
         hybrid: num(o, "hybrid", 1u32) == 1,
         boxes: num(o, "boxes", d.boxes),
+        share_min: num(o, "share-min", d.share_min),
+        estimate: Estimate {
+            vertex: num(o, "est-vertex", e.vertex),
+            arc: num(o, "est-arc", e.arc),
+            edge: num(o, "est-edge", e.edge),
+            profile: num(o, "est-profile", e.profile),
+            geom_edge: num(o, "est-geom-edge", e.geom_edge),
+            geom_point: num(o, "est-geom-point", e.geom_point),
+            geom_seg: num(o, "est-geom-seg", e.geom_seg),
+        },
     }
 }
 
