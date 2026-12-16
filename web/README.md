@@ -1559,7 +1559,8 @@ arrows were 8 to 12 pixels long every 90 pixels with a head at most 0.8 of the r
 half width wide and a shaft of 1.3 pixels: at dpr 1 the shaft faded to a pale line and
 an arrow read as a dot of 3 or 4 pixels (its head) on the narrower roads of d55c831.
 Sizes in CSS pixels (length × head width), at 48.86° N (roads 4.1 to 7.6 pixels wide at
-zoom 16, 5.1 to 15.3 at 17, 10.2 to 27 at 18):
+zoom 16, 5.1 to 15.3 at 17, 10.2 to 27 at 18), computed from the formulas above and the
+road widths of the style:
 
 | class | z16 | z17 | z18 | z19 |
 | :-- | :-- | :-- | :-- | :-- |
@@ -1662,9 +1663,8 @@ at 17 a faint pink texture along the streets, at 17.5 most of the clutter back; 
 faded in from 17.5 to 18 (as buildings, so that they do not pop in): a dashed stroke at
 partial opacity draws a darker bead at every bend (the round joins of consecutive
 segments overlap and blend twice: 0.87 of the colour there against 0.54 along the dash
-at 17.75). The class is
-read by the compiled line classifier (`Style.compile_classifier`, the `footway` key) and
-has bridge levels (`Layering`). The tiers do not change (footways were already only in
+at 17.75). The class is read by the compiled line classifier
+(`Style.compile_classifier`, the `footway` key) and has bridge levels (`Layering`). The tiers do not change (footways were already only in
 the last, from zoom 14); the chunks change a little (pavements are a draw group and a
 line-joining key of their own, and their labels are gone): Île-de-France 140,580,964 →
 140,666,916 bytes of chunks, Luxembourg 30,473,848 → 30,479,672 (`bench/m10-france.md`,
