@@ -115,6 +115,14 @@ let to_float (o : Js.Unsafe.any) = Js.float_of_number (Js.Unsafe.coerce o)
 let to_int o = int_of_float (to_float o)
 let to_string (o : Js.Unsafe.any) = Js.to_string (Js.Unsafe.coerce o)
 
+(* An error event's message, if it has one (a script that fails to load gives an event
+   without: not a string, which [to_string] cannot take, under wasm a trap rather than
+   an exception). *)
+let message (ev : Js.Unsafe.any) =
+  let m = field ev "message" in
+  if String.equal (Js.to_string (Js.typeof m)) "string" then to_string m
+  else "failed to start"
+
 let f64 (a : Typed_array.float64Array Js.t) i =
   Js.float_of_number (Typed_array.unsafe_get a i)
 
@@ -456,10 +464,7 @@ let prestart ~js ~fail =
              end));
       Js.Unsafe.set w (Js.string "onerror")
         (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
-             p.early_error <-
-               Some
-                 (try to_string (field ev "message")
-                  with _ -> "failed to start")));
+             p.early_error <- Some (message ev)));
       Some p
 
 let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
@@ -596,9 +601,7 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
                  | _ -> ()));
           Js.Unsafe.set t.worker (Js.string "onerror")
             (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
-                 give_up t
-                   (try to_string (field ev "message")
-                    with _ -> "failed to start")));
+                 give_up t (message ev)));
           (* Ready before {!create}: started at once. *)
           if not (Float.is_nan p.ready_at) then init ()));
   t
