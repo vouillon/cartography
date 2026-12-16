@@ -1648,6 +1648,26 @@ from zoom 18) they are capped at 2.2 px, a little above the standard OpenStreetM
 style's 1.3 to 1.6 px (whose footways are dotted, over a light casing), so that a dash
 pattern stays readable without a casing.
 
+**Pavements** (December 16): in dense cities every pavement is mapped as a way of its
+own (`highway=footway` or `path` with `footway=sidewalk`, the crossings between them
+`footway=crossing`, their bits on traffic islands `footway=traffic_island`): 108,000,
+69,000 and 4,000 ways in Île-de-France against 155,000 other footways (Luxembourg:
+3,400 and 2,900 against 16,000), so at zoom 17 central Paris was covered with dashes
+along both sides of every street. They have a class of their own, `sidewalk` (before
+`footway`; same stroke and dashes), drawn from zoom 17.5 and fading in to full colour at
+18 (as buildings fade in: no pop while zooming), and without a label (a named pavement
+or crossing repeats its street's name). Other footways and paths (parks, pedestrian
+links, hiking paths) are drawn from 14 as before. Tried and not kept: the pavements
+faded in from 16.5 to 18 (a third of their colour at 17, two thirds at 17.5): at 17 a
+faint pink texture along the streets, at 17.5 most of the clutter back. The class is
+read by the compiled line classifier (`Style.compile_classifier`, the `footway` key) and
+has bridge levels (`Layering`). The tiers do not change (footways were already only in
+the last, from zoom 14); the chunks change a little (pavements are a draw group and a
+line-joining key of their own, and their labels are gone): Île-de-France 140,580,964 →
+140,666,980 bytes of chunks, Luxembourg 30,473,848 → 30,479,672 (`bench/m10-france.md`,
+"Pavements and one-way arrows"). Routing reads its own tables (`osm/routing`, no use of
+`Style`): unchanged.
+
 ## Labels (M9)
 
 Place names, road names along the roads, water and park names, stored at build time in

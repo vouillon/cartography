@@ -532,7 +532,65 @@ let test_queries () =
     (rows_of utable_fresh = urows_reused && ustats_fresh = ustats_reused)
     ""
 
+(* The compiled line classifier (Style.compile_classifier, which reads only the keys
+   the line classes test) agrees with Style.classify, pavements (footway=sidewalk,
+   crossing) included. *)
+let test_classifier () =
+  let cases =
+    [
+      [ ("highway", "footway") ];
+      [ ("footway", "sidewalk"); ("highway", "footway") ];
+      [ ("footway", "crossing"); ("highway", "footway") ];
+      [ ("footway", "sidewalk"); ("highway", "path") ];
+      [ ("footway", "link"); ("highway", "footway") ];
+      [ ("footway", "traffic_island"); ("highway", "footway") ];
+      [ ("footway", "sidewalk"); ("highway", "cycleway") ];
+      [ ("footway", "crossing"); ("highway", "residential") ];
+      [ ("footway", "sidewalk"); ("highway", "footway"); ("tunnel", "yes") ];
+      [ ("bridge", "yes"); ("footway", "sidewalk"); ("highway", "footway") ];
+      [
+        ("footway", "sidewalk"); ("highway", "service"); ("service", "driveway");
+      ];
+      [ ("highway", "service"); ("service", "parking_aisle") ];
+      [ ("highway", "primary"); ("tunnel", "yes") ];
+      [ ("highway", "path") ];
+      [ ("railway", "rail") ];
+    ]
+  in
+  let ways =
+    List.mapi
+      (fun i tags ->
+        road ~tags (i + 1) [ n (1000 + i) 0 i; n (2000 + i) 100 i ])
+      cases
+  in
+  let lines = lines_table F.Lines.def (module F.Lines) ways
+  and coastlines = lines_table F.Coastlines.def (module F.Coastlines) [] in
+  let tables =
+    {
+      Osm_render.Build.polygons = lines;
+      lines;
+      coastlines;
+      sea = lines;
+      points = lines;
+    }
+  in
+  (* The compiled classifier, as the build runs it (Line_merge.classified: the
+     classified lines). *)
+  let got = Array.make (List.length cases) (-1) in
+  LM.classified tables
+  |> Q.iter_rows (fun r ->
+      got.(Row.get r LM.Line.osm_id - 1) <- Row.get r LM.Line.cls);
+  let got = Array.to_list got and want = List.map (Style.classify Line) cases in
+  let name c = if c < 0 then "-" else Style.name c in
+  check "compiled line classifier = Style.classify" (got = want)
+    (String.concat ", " (List.map2 (fun g w -> name g ^ "/" ^ name w) got want));
+  check "pavements: a class of their own, plain footways not"
+    (List.map name (List.filteri (fun i _ -> i < 6) want)
+    = [ "footway"; "sidewalk"; "sidewalk"; "sidewalk"; "footway"; "sidewalk" ])
+    ""
+
 let () =
+  test_classifier ();
   test_pair ();
   test_chains ();
   test_concat ();

@@ -16,6 +16,7 @@ let layered_names =
     "pedestrian";
     "service";
     "service_minor";
+    "sidewalk";
     "footway";
     "cycleway";
     "track";
