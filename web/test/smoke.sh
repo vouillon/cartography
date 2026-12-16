@@ -3,8 +3,9 @@
 # and each chunked map (monaco, liechtenstein, luxembourg: the chunks of the view loaded),
 # loads the page in headless Chrome (software GL), waits for the first frame, and checks:
 # no console or WebGL error, a non-blank canvas (pixel statistics), zero-copy section
-# views, and that dragging and wheel-zooming (real input events) keep the point under the
-# cursor in place; at device pixel ratio 2, that the drawing buffer doubles and follows
+# views (but format 3 chunks decoded by OCaml, converted by design), and that dragging
+# and wheel-zooming (real input events) keep the point under the cursor in place; at
+# device pixel ratio 2, that the drawing buffer doubles and follows
 # a window resize; prints the HUD statistics and frame times. Also loads Monaco with the
 # js_of_ocaml build (?target=js), and Monaco with routing on (drag and zoom unchanged, no
 # point placed by a drag). The chunked maps' triangles are decoded by the Rust wasm
@@ -16,12 +17,14 @@
 # of a street view are the same reached directly and after three detours (other zooms and
 # places: the settled placement depends on the view only); labels centred just outside
 # the view are drawn (their visible part; a regression check: the build grows label
-# chunk boxes by their labels' reach for the rarer case of a chunk beyond the margin); one-way arrows drawn at z17.3, none at z15.5;
+# chunk boxes by their labels' reach for the rarer case of a chunk beyond the margin);
+# one-way arrows drawn at z17.3 (at least 30, counted as shapes), none at z15.5;
 # buildings fade in (none of their full colour at z14.02, plenty at 14.6); a small label
-# atlas evicts shelves rather than being emptied. Labels near the view (December 15,
-# 2026: only the labels placed near the view have an item, made again when the view
-# leaves their box), on Luxembourg at zoom 19, laptop and phone viewports: pans that leave
-# the box without a new set of label chunks, then zooms; at the last pan stop the labels
+# atlas (200 rows: each view fits, four do not) evicts shelves rather than being emptied.
+# Labels near the view (December 15, 2026: only the labels placed near the view have an
+# item, made again when the view leaves their box), on Luxembourg at zoom 19, laptop and
+# phone viewports: five pans of 0.3 of the view's shorter side, each leaving the box, at least
+# one without a new set of label chunks, then zooms; at the last pan stop the labels
 # in and around the view are those of a page opened there. LABELS_REF=DIR (a site
 # directory holding the same maps, e.g. a build of the commit before) also runs the stops
 # on DIR and requires the same labels (text, class, position) at every stop. Then
@@ -47,7 +50,7 @@ fi
 trap 'kill $SERVER $REF_SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1
 python3 - "$WORK" "$PORT" "$SITE" "${LABELS_REF:+$((PORT + 1))}" <<'PY'
-import json, os, sys
+import json, math, os, sys
 work, port, site, ref_port = sys.argv[1:5]
 shots = []
 for name in ['monaco', 'liechtenstein']:
@@ -103,6 +106,17 @@ def colour_count(h, tol):
             f"for (let i = 0; i < s.length; i += 4) if (Math.abs(s.charCodeAt(i) - {h >> 16}) <= {tol} && "
             f"Math.abs(s.charCodeAt(i + 1) - {(h >> 8) & 255}) <= {tol} && Math.abs(s.charCodeAt(i + 2) - {h & 255}) <= {tol}) n++; "
             f"return n; }})()")
+# [pixels, shapes]: the pixels of a colour and their connected shapes (8-neighbours) of at
+# least 3 pixels: one per arrow drawn (the arrows' antialiased cores).
+def colour_shapes(h, tol):
+    return (f"(() => {{ const c = __map.readCanvas(), s = atob(c.rgba), w = c.width, n = w * c.height, m = new Uint8Array(n); "
+            f"let px = 0; for (let i = 0; i < n; i++) if (Math.abs(s.charCodeAt(4 * i) - {h >> 16}) <= {tol} && "
+            f"Math.abs(s.charCodeAt(4 * i + 1) - {(h >> 8) & 255}) <= {tol} && Math.abs(s.charCodeAt(4 * i + 2) - {h & 255}) <= {tol}) {{ m[i] = 1; px++; }} "
+            "let shapes = 0; for (let i = 0; i < n; i++) if (m[i]) { let k = 0; const st = [i]; m[i] = 0; "
+            "while (st.length) { const j = st.pop(); k++; const x = j % w; "
+            "for (const d of [-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1]) { const q = j + d, qx = q % w; "
+            "if (q >= 0 && q < n && Math.abs(qx - x) <= 1 && m[q]) { m[q] = 0; st.push(q); } } } if (k >= 3) shapes++; } "
+            "return [px, shapes]; })()")
 if os.path.exists(f'{site}/data/luxembourg.map'):
     lux = 'map=data/luxembourg.map&routing=0'
     for i, d in enumerate(detours):
@@ -110,16 +124,28 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
                       'height': 600, 'evals': [detour(d)]})
     shots.append({'name': 'luxembourg-m9-edge', 'query': f'{lux}&view=6.1300,49.6116,13', 'width': 800, 'height': 600,
                   'evals': [edge]})
+    # One-way arrows: counted as shapes, not pixels. Arrows are sized from their road's
+    # width (Line_program: head half height min(0.8 half width, 0.38 length)); with the
+    # narrower roads of d55c831 the arrows of this view cover 267 pixels instead of 357
+    # (the check was more than 300), as many of them drawn (in screenshots of the maps
+    # before and after, the same 23 shapes). 38 shapes on the maps of 2026-12-16.
     for z in ['17.3', '15.5']:
         shots.append({'name': f'luxembourg-m9-arrows-{z}', 'query': f'{lux}&view=6.1290,49.6105,{z}', 'width': 800,
-                      'height': 600, 'evals': [colour_count(0x6c70d5, 10)]})
-    # A label atlas of 112 rows: four street views in turn fill it, so shelves are
+                      'height': 600, 'evals': [colour_shapes(0x6c70d5, 10)]})
+    # A label atlas of 200 rows: four street views in turn fill it, so shelves are
     # evicted, never the whole atlas emptied, nothing dropped, the last view complete.
+    # The size is the label content's: each view alone must fit with room for the
+    # shelves' fragmentation, the four together not. With the house numbers, buildings
+    # and land use labels of the style of 2026-12-15 (281e182) and the points of interest
+    # of format 3, the views alone take 25 to 125 rows, together 300 (atlasUsed on fresh
+    # pages); 112 rows (chosen for 75 and 200 before) then could not hold the last view
+    # and emptied the atlas. 200 is 1.6 times the largest view (112 was 1.5 times), and
+    # two thirds of the four: 160 still empties it once.
     evict = ("(async () => { await __map.settled(60000); for (const [lon, lat] of [[6.1100, 49.6000], [6.1500, 49.6200], "
              "[6.0900, 49.6250], [6.1290, 49.6105]]) { __map.setView(lon, lat, 16.6); await __map.settled(60000); } "
              "const s = __map.labelStats(); const k = __map.labels().filter(l => l[2] > 0 && l[3] > 0 && l[2] < innerWidth && "
              "l[3] < innerHeight).map(l => l[0]); return [s.atlasEvictions, s.atlasResets, s.dropped, k.includes('Boulevard Royal')]; })()")
-    shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=112', 'width': 800,
+    shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=200', 'width': 800,
                   'height': 600, 'evals': [evict]})
     for z in ['14.02', '14.6']:
         shots.append({'name': f'luxembourg-m9-buildings-{z}', 'query': f'{lux}&view=6.1300,49.6116,{z}', 'width': 800,
@@ -131,24 +157,39 @@ if os.path.exists(f'{site}/data/monaco.routing') and os.path.exists(f'{site}/dat
 # Labels near the view: the labels drawn in and around the view (a fifth of it on each
 # side, well within the box of the items) after settling at each stop, with the sets of
 # label chunks placed (labelStats().jobs: unchanged over a pan, the items were made again
-# from the step shown).
-near_stops = [[6.1300, 49.6110, 19], [6.1312, 49.6110, 19], [6.1324, 49.6112, 19], [6.1336, 49.6112, 19],
-              [6.1336, 49.6112, 18.6], [6.1310, 49.6110, 17.3], [6.1310, 49.6110, 19.4]]
+# from the step shown). The pans, at zoom 19 along the view's shorter side (north on
+# the laptop, east on the phone), are 0.3 of it: each leaves the box of the items (the
+# view grown by a quarter on each side), and they are as short as that allows, so that
+# the set of label chunks changes as rarely as it can (since the house numbers moved to
+# the label set of the points of interest, 16c8d70, its small chunks changed at each of
+# the three pans of 0.0012 degrees east: 35% of the laptop's width, more than the
+# phone's). Five pans, then zooms out and in.
+NEAR_PANS = 5
+def near_stops(width, height):
+    lon, lat = 6.1300, 49.6110
+    deg = 0.3 * min(width, height) / 256 / 2 ** 19 * 360  # of longitude
+    if height < width:
+        pans = [[lon, round(lat + i * deg * math.cos(math.radians(lat)), 6), 19] for i in range(NEAR_PANS + 1)]
+    else:
+        pans = [[round(lon + i * deg, 6), lat, 19] for i in range(NEAR_PANS + 1)]
+    return pans + [pans[-1][:2] + [18.6], [6.1310, 49.6110, 17.3], [6.1310, 49.6110, 19.4]]
 near_key = ("(() => { const mx = innerWidth / 5, my = innerHeight / 5; return __map.labels().filter(l => l[2] > -mx && "
             "l[3] > -my && l[2] < innerWidth + mx && l[3] < innerHeight + my).map(l => l[0] + '|' + l[1] + '|' + "
             "Math.round(10 * l[2]) / 10 + '|' + Math.round(10 * l[3]) / 10).sort(); })")
-near_walk = (f"(async () => {{ const k = {near_key}; const out = []; for (const v of {json.dumps(near_stops)}) {{ "
-             "__map.setView(...v); await __map.settled(60000); out.push([v, __map.labelStats().jobs, k()]); } return out; })()")
+def near_walk(stops):
+    return (f"(async () => {{ const k = {near_key}; const out = []; for (const v of {json.dumps(stops)}) {{ "
+            "__map.setView(...v); await __map.settled(60000); out.push([v, __map.labelStats().jobs, k()]); } return out; })()")
 near_here = f"(async () => {{ await __map.settled(60000); return {near_key}(); }})()"
 if os.path.exists(f'{site}/data/luxembourg.map'):
     for dev, w, h, dpr in [('laptop', 1280, 800, 1), ('phone', 411, 788, 2.625)]:
+        stops = near_stops(w, h)
         for ref, base in [('', None)] + ([('-ref', f'http://127.0.0.1:{ref_port}/')] if ref_port else []):
-            v = ','.join(map(str, near_stops[0]))
+            v = ','.join(map(str, stops[0]))
             shot = {'name': f'luxembourg-near-{dev}{ref}', 'query': f'map=data/luxembourg.map&routing=0&view={v}',
-                    'width': w, 'height': h, 'dpr': dpr, 'evals': [near_walk]}
+                    'width': w, 'height': h, 'dpr': dpr, 'evals': [near_walk(stops)]}
             if base: shot['base'] = base
             shots.append(shot)
-        v = ','.join(map(str, near_stops[3]))
+        v = ','.join(map(str, stops[NEAR_PANS]))
         shots.append({'name': f'luxembourg-near-{dev}-direct', 'query': f'map=data/luxembourg.map&routing=0&view={v}',
                       'width': w, 'height': h, 'dpr': dpr, 'evals': [near_here]})
 json.dump({'base': f'http://127.0.0.1:{port}/', 'out': work, 'tmp': work, 'timeout_ms': 120000, 'shots': shots},
@@ -163,9 +204,14 @@ code=$?
 set -e
 if [ $code -eq 2 ]; then echo "SKIP: no headless browser"; cat "$WORK/out.json"; exit 0; fi
 set +e
-python3 - "$WORK/out.json" <<'PY'
+python3 - "$WORK/out.json" "$SITE" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
+site = sys.argv[2]
+def chunk_format(name):
+    # The chunk format of data/NAME.map: 3 from manifest version 7 (Map_manifest).
+    with open(f'{site}/data/{name}.map', 'rb') as f:
+        return 3 if int.from_bytes(f.read(12)[8:12], 'little') >= 7 else 2
 drawn = "__map.labels().filter(l => l[2] >= 0 && l[3] >= 0 && l[2] < innerWidth && l[3] < innerHeight).map(l => l[0])"
 print('browser:', d['browser'])
 failed = 0
@@ -177,7 +223,11 @@ for r in d['results']:
     p = r.get('pixels') or {}
     if p.get('nonBackground', 0) < 0.02: problems.append(f"canvas nearly blank: {p}")
     if p.get('colours', 0) < 20: problems.append(f"too few colours: {p}")
-    if r.get('zero_copy') is not True: problems.append('sections copied (zero_copy false)')
+    # The OCaml decoder (decoder=ocaml, the fallback and the oracle) converts a format 3
+    # chunk to format 2 arrays (Chunk_loader): no view of the fetched bytes there.
+    copies = r['name'] == 'monaco-decoder-ocaml' and chunk_format('monaco') == 3
+    if r.get('zero_copy') is not True and not copies: problems.append('sections copied (zero_copy false)')
+    if copies: print(f"     format 3 decoded by OCaml: zero_copy {r.get('zero_copy')} (a copy, by design; not checked)")
     i = r.get('interaction')
     if i:
         close = lambda p, q: abs(p[0] - q[0]) < 0.5 and abs(p[1] - q[1]) < 0.5
@@ -225,13 +275,16 @@ for r in d['results']:
         elif n.endswith('-evict'):
             if not (isinstance(v, list) and v[0] > 0 and v[1] == 0 and v[2] == 0 and v[3]):
                 problems.append(f'atlas eviction: [evictions, resets, dropped, expected label drawn] = {v}')
-            print(f'     atlas of 112 rows: [evictions, resets, dropped, expected label drawn] = {v}')
+            print(f'     atlas of 200 rows: [evictions, resets, dropped, expected label drawn] = {v}')
         elif n.endswith('-edge'):
             if not v: problems.append('no label centred just outside the view')
             print(f'     labels centred just outside the view: {v}')
+        elif '-arrows-' in n:
+            px, shapes = v if isinstance(v, list) else (0, 0)
+            if n.endswith('arrows-17.3') and not shapes >= 30: problems.append(f'arrows: {shapes} drawn ({px} pixels of their colour)')
+            if n.endswith('arrows-15.5') and (shapes > 0 or px > 30): problems.append(f'arrows at z15.5: {shapes} drawn ({px} pixels of their colour)')
+            print(f'     {shapes} arrows, {px} pixels of their colour')
         else:
-            if n.endswith('arrows-17.3') and not (v or 0) > 300: problems.append(f'arrows: {v} pixels of their colour')
-            if n.endswith('arrows-15.5') and (v or 0) > 30: problems.append(f'arrows at z15.5: {v} pixels of their colour')
             if n.endswith('buildings-14.02') and (v or 0) > 50: problems.append(f'buildings at z14.02: {v} pixels')
             if n.endswith('buildings-14.6') and not (v or 0) > 5000: problems.append(f'buildings at z14.6: {v} pixels')
             print(f'     {v} pixels of the colour')
@@ -240,18 +293,20 @@ for r in d['results']:
         res = {x['name']: x for x in d['results']}
         direct = list((res.get(r['name'] + '-direct', {}).get('evals') or {}).values())
         ref = list((res.get(r['name'] + '-ref', {}).get('evals') or {}).values())
-        if len(walk) != 7 or not all(len(x[2]) > 0 for x in walk): problems.append(f'stops without labels: {[(x[0], len(x[2])) for x in walk]}')
+        # The pans: the stops but the last three (zooms out and in).
+        pans = len(walk) - 4
+        if pans < 1 or not all(len(x[2]) > 0 for x in walk): problems.append(f'stops without labels: {[(x[0], len(x[2])) for x in walk]}')
         else:
-            kept = sum(1 for i in range(1, 4) if walk[i][1] == walk[i - 1][1])
+            kept = sum(1 for i in range(1, pans + 1) if walk[i][1] == walk[i - 1][1])
             if kept == 0: problems.append(f'every pan stop placed a new set (jobs {[x[1] for x in walk]}): the items never made again')
-            if not direct or direct[0] != walk[3][2]:
-                a, b = set(walk[3][2]), set(direct[0] if direct else [])
+            if not direct or direct[0] != walk[pans][2]:
+                a, b = set(walk[pans][2]), set(direct[0] if direct else [])
                 problems.append(f'last pan stop differs from a page opened there: {sorted(a - b)[:5]} / {sorted(b - a)[:5]}')
             if ref:
                 for (v, _, la), (_, _, lb) in zip(walk, ref[0] or []):
                     if la != lb:
                         problems.append(f'{v}: labels differ from LABELS_REF: {sorted(set(la) - set(lb))[:5]} / {sorted(set(lb) - set(la))[:5]}')
-            print(f"     labels in and around the view at the stops: {[len(x[2]) for x in walk]}; {kept} of 3 pans without a new set"
+            print(f"     labels in and around the view at the stops: {[len(x[2]) for x in walk]}; jobs {[x[1] for x in walk]}; {kept} of {pans} pans without a new set"
                   + (f"; the same as LABELS_REF at {len(walk)} stops" if ref and not any('LABELS_REF' in p for p in problems) else ''))
     if r['name'] == 'monaco-routing':
         e = r.get('evals') or {}
