@@ -123,7 +123,7 @@ plan = {'base': f'http://127.0.0.1:{port}/', 'slow_base': f'http://127.0.0.1:{sl
         'out': os.environ.get('SHOTS_DIR', 'web/screenshots') if shots else None, 'gl': [gl] if gl else ['gpu', 'swiftshader'], 'suites': suites,
         'results': f'{work}/results.json'}
 json.dump(plan, open(f'{work}/plan.json', 'w'))
-if not suites:
+if not suites and not os.path.exists(f'{work}/outdated'):
     print('SKIP: no chunked map in web/data/ (osmq render-chunks DB --out web/data)')
 PY
 # Suites skipped for an outdated map: said so, and a skip is not a pass (exit code 3 if
