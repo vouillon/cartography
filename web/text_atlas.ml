@@ -198,7 +198,8 @@ let clear_canvas t =
   call "fillRect" [| num 0.; num 0.; num (float t.aw); num (float t.ah) |];
   call "restore" [||]
 
-let reset t =
+(* Emptied (not counted as a reset: {!set_drawer}). *)
+let clear t =
   let t0 = now () in
   Pair_tbl.reset t.entries;
   Pair_tbl.reset t.waiting;
@@ -210,8 +211,11 @@ let reset t =
   clear_canvas t;
   t.gl##deleteTexture t.texture;
   t.texture <- make_texture t.gl t.aw t.ah;
-  t.resets <- t.resets + 1;
   t.reset_ms <- t.reset_ms +. (now () -. t0)
+
+let reset t =
+  clear t;
+  t.resets <- t.resets + 1
 
 let set_dpr t dpr =
   if dpr =. t.dpr then false
@@ -489,7 +493,7 @@ let ask t key (s : shelf) ~x ~y ~w ~h ~icon ~text ~font ~halo =
 
 let set_drawer t d =
   t.drawer <- d;
-  reset t
+  clear t
 
 let waiting t = Pair_tbl.length t.waiting
 let is_waiting t ~cls text = Pair_tbl.mem t.waiting (cls, text)

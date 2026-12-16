@@ -117,7 +117,8 @@ val set_drawer :
   (Js_of_ocaml.Js.Unsafe.any -> Js_of_ocaml.Js.Unsafe.any array -> unit) option ->
   unit
 (** [Some post]: images are asked of [post message transfer] (one message per
-    {!send}); [None]: drawn here. Resets the atlas. *)
+    {!send}); [None]: drawn here. Empties the atlas (not counted in [resets]:
+    those are the atlas found full). *)
 
 val is_waiting : t -> cls:int -> string -> bool
 val is_waiting_icon : t -> int -> bool
