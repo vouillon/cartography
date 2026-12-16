@@ -527,7 +527,7 @@ def encode_tile(encoder, grid, steps, roundtrip=False):
     return subprocess.check_output(cmd, input=grid.astype("<f4", copy=False).tobytes())
 
 
-def encoded_tiles(encoder, jobs, tiles):
+def encoded_tiles(encoder, jobs, tiles, *, cache=None):
     """Bound the queue of detached rasters passed to the Rust encoders."""
     workers = SimpleQueue()
 
@@ -559,7 +559,10 @@ def encoded_tiles(encoder, jobs, tiles):
             for xyz, grid, steps in tiles:
                 # Never retain views into complete GDAL windows in queued work.
                 data = grid.astype("<f4", copy=False).tobytes()
-                pending.append(pool.submit(encode, xyz, data, steps))
+                if cache is None:
+                    pending.append(pool.submit(encode, xyz, data, steps))
+                else:
+                    pending.append(pool.submit(cache.encode, xyz, data, steps, encode))
                 if len(pending) >= 2*jobs:
                     yield pending.popleft().result()
             for future in pending:

@@ -82,6 +82,9 @@ let ready = null;
 
 const now = () => Date.now();
 const post = (msg, transfer) => postMessage(msg, transfer || []);
+// The answer to a request: on its port when it came from another worker (the label
+// worker's, see store.mli "port"), else to the page.
+const reply = (m, msg, transfer) => (m.port || self).postMessage(msg, transfer || []);
 
 // Whether bytes hash to their key, by the function its first letter names: a boolean,
 // or a promise of one for SHA-256/128.
@@ -318,9 +321,9 @@ async function fetchRange(m) {
         if (m.store) store(key, bytes);
       });
     }));
-    post({ id: m.id, status: resp.status, bytes: buf.byteLength, chunks }, transfer);
+    reply(m, { id: m.id, status: resp.status, bytes: buf.byteLength, chunks }, transfer);
   } catch (e) {
-    post({ id: m.id, error: String(e && e.message ? e.message : e), aborted: e && e.name === 'AbortError' });
+    reply(m, { id: m.id, error: String(e && e.message ? e.message : e), aborted: e && e.name === 'AbortError' });
   } finally {
     aborts.delete(m.id);
   }
@@ -330,7 +333,7 @@ async function get(m) {
   const e = entries.get(m.key);
   if (!e || (m.length >= 0 && e.size !== m.length)) {
     counters.misses++;
-    post({ id: m.id, miss: true });
+    reply(m, { id: m.id, miss: true });
     return;
   }
   const t0 = performance.now();
@@ -344,7 +347,7 @@ async function get(m) {
     counters.readBytes += buf.byteLength;
     counters.readMs += performance.now() - t0;
     schedulePersist();
-    post({ id: m.id, buf }, [buf]);
+    reply(m, { id: m.id, buf }, [buf]);
   } catch (err) {
     // Gone (another tab evicted it) or damaged: a miss; the page fetches it again.
     if (String(err && err.message) !== 'size' && String(err && err.message) !== 'hash') {
@@ -358,7 +361,7 @@ async function get(m) {
       remove([m.key]);
     }
     counters.misses++;
-    post({ id: m.id, miss: true });
+    reply(m, { id: m.id, miss: true });
   }
 }
 
@@ -506,6 +509,18 @@ onmessage = (ev) => {
       },
       (e) => post({ id: m.id, error: String(e && e.message ? e.message : e) }),
     );
+    return;
+  }
+  // A port of another worker (the label worker's): its requests are handled as the
+  // page's, answered on the port.
+  if (m.op === 'port') {
+    const port = m.port;
+    port.onmessage = (e) => {
+      const r = e.data;
+      if (r.op !== 'get' && r.op !== 'fetch' && r.op !== 'abort') return;
+      r.port = port;
+      onmessage({ data: r });
+    };
     return;
   }
   ready.then(() => {

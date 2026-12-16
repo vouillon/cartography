@@ -91,6 +91,12 @@ val fetch :
     aborts the request (the promise is then rejected). Rejected on a network
     error or an HTTP status other than 206 and 200. *)
 
+val port : t -> Js.Unsafe.any option
+(** A [MessagePort] to the store's worker, for another worker (the label worker,
+    prototype): its [get], [fetch] and [abort] requests are answered on the port
+    (ids from 1,000,000,000: the worker keys fetches by id); the events
+    ([stored], [removed]) still come to the page, whose mirror stays right. *)
+
 val put : t -> string -> Typed_array.arrayBuffer Js.t -> unit
 (** Stores bytes under a key (checked by the worker first; refused if they do
     not hash to it). The buffer is transferred: it is unusable afterwards. *)

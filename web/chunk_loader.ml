@@ -154,6 +154,8 @@ type t = {
   mutable touched : int;
       (** Geometry chunks handled and chunks refused: what may change the
           drawing (label chunks change it only once their set is complete). *)
+  mutable remote_labels : bool;
+      (** [labelworker=1]: label chunks chosen, not fetched (a worker does). *)
   mutable label_reads : int;  (** Label chunks whose reading started. *)
   mutable early_labels : int;
       (** Of which while the view's geometry was not all loaded. *)
@@ -219,6 +221,7 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     inflating = 0;
     generation = 0;
     touched = 0;
+    remote_labels = false;
     label_reads = 0;
     early_labels = 0;
   }
@@ -235,7 +238,10 @@ let chunk t i = match t.states.(i) with Loaded c -> Some c | _ -> None
 
 (* The label chunks of the view (with the margin) are all loaded, their pages too: the
    next {!update} takes them as the set to show. *)
-let labels_ready t = t.label_pages_ok && List.for_all (loaded t) t.label_view
+let labels_ready t =
+  (not t.remote_labels) && t.label_pages_ok
+  && List.for_all (loaded t) t.label_view
+
 let current_tier t = Option.value t.tier ~default:0
 let key t i = Store.map_key t.m.content_hash t.m.chunks.(i).hash
 
@@ -923,7 +929,7 @@ let update t (cam : Camera.t) =
         t.label_tiers_on
     else []
   in
-  List.iter (fun i -> wanted.(i) <- true) label_view;
+  if not t.remote_labels then List.iter (fun i -> wanted.(i) <- true) label_view;
   t.wanted <- wanted;
   t.visible <- tier_chunks t k view;
   t.label_view <- label_view;
@@ -1018,7 +1024,9 @@ let stats t =
     drawn_chunks = List.fold_left (fun n l -> n + List.length l) 0 t.drawn;
     zero_copy = t.zero_copy;
     label_chunks = List.length t.label_view;
-    labels_complete = t.label_pages_ok && List.for_all (loaded t) t.label_view;
+    labels_complete =
+      t.label_pages_ok
+      && (t.remote_labels || List.for_all (loaded t) t.label_view);
     store_hits = t.store_hits;
     store_bytes = t.store_bytes;
     stale = t.stale;
@@ -1034,8 +1042,10 @@ let settled t =
   List.is_empty t.live && List.is_empty t.queue && t.inflating = 0
   && t.wide_pages_ok
   && List.for_all (loaded t) t.visible
-  && List.for_all (loaded t) t.label_view
+  && (t.remote_labels || List.for_all (loaded t) t.label_view)
 
+let set_remote_labels t b = t.remote_labels <- b
+let label_request t = (t.label_view, t.label_pages_ok)
 let timings t = List.rev t.timings
 let deliveries t = List.rev t.deliveries
 

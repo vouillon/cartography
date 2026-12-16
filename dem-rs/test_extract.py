@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from dempack import archive
-from extract import extract, sizes
+from extract import Directory, extract, sizes
 
 
 WORLD = (-180, -85, 180, 85)
@@ -87,6 +87,37 @@ class Extraction(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "page checksum"):
             extract(self.source, self.target, WORLD)
         self.assertEqual(self.target.read_bytes(), expected)
+
+    def test_sparse_footprint_and_extraction(self):
+        for limit in (1, 16384):
+            with self.subTest(limit=limit), patch("dempack.RESIDENT_LIMIT", limit):
+                records = [(0, A), (1, B), (3, FLAT)]
+                self.source.write_bytes(archive(records, 0, 1, footprint=(0, 0, 2, 2)))
+                with self.source.open("rb") as f:
+                    directory = Directory(f)
+                    self.assertEqual(directory.footprint, (0, 0, 2, 2))
+                    with self.assertRaises(ValueError):
+                        directory.select(WORLD, 0, 1)  # base grids must be complete
+                self.assertEqual(list(sizes(self.source, WORLD))[-1][2], 3)
+                extract(self.source, self.target, WORLD)
+                self.assertEqual(self.target.read_bytes(), self.source.read_bytes())
+                extract(self.source, self.target, NORTH, lo=1)
+                self.assertEqual(self.target.read_bytes(),
+                                 archive([(1, B)], 1, 1, footprint=(0, 0, 2, 1)))
+                extract(self.source, self.target, WORLD, hi=0)
+                expected = archive([(0, A)], 0, 0, footprint=(0, 0, 1, 1))
+                self.assertEqual(self.target.read_bytes(), expected)
+                with self.assertRaisesRegex(ValueError, "no tiles"):
+                    extract(self.source, self.target, (1, 1, 40, 45), lo=1)
+                self.assertEqual(self.target.read_bytes(), expected)
+
+    def test_invalid_sparse_footprint(self):
+        for rect in [(0, 0, 3, 2), (1, 0, 1, 2), (0, 2, 2, 1)]:
+            data = bytearray(archive([(1, A)], 1, 1))
+            struct.pack_into("<4H", data, 56, *rect)
+            self.source.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "footprint"):
+                extract(self.source, self.target, WORLD)
 
     def test_incomplete_coverage_and_invalid_requests(self):
         pack = archive([(1, A), (2, B), (3, FLAT)], 1, 1)

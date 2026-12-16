@@ -3,7 +3,8 @@ module Int_tbl = Hashtbl.Make (Int)
 
 type blend = { parent : int; mask : int; u : float; v : float; scale : float }
 (** Coarser payload under a detail tile. Mask bits in order from low to high are
-    W, E, N, S, NW, NE, SW, SE, in the detail tile's native grid. *)
+    W, E, N, S, NW, NE, SW, SE, in the detail tile's native grid. The high byte
+    uses the same order for short transitions at sparse holes. *)
 
 type tile = {
   z : int;
@@ -112,25 +113,29 @@ let lookup candidates z x y =
       if dz < 0 then None
       else
         Option.map
-          (fun index -> (level, index))
+          (fun index -> (level, index, p.source))
           (Int_tbl.find_opt p.lookup.(level) (key (x lsr dz) (y lsr dz))))
     candidates
 
 (* Use native neighbours, even if the tile is drawn as several subquads.
    A diagonal-only contact rounds the inside corner of an L-shaped extract.
    Missing coverage and inline constants are not surfaces to blend with. *)
-let transition candidates level x y =
+let transition candidates source level x y =
   if level = 0 then None
   else
     match lookup candidates (level - 1) (x lsr 1) (y lsr 1) with
-    | Some (zoom, parent) when parent >= 0 ->
+    | Some (zoom, parent, _) when parent >= 0 ->
         let n = 1 lsl level in
         let bit flag dx dy =
           let x = x + dx and y = y + dy in
           if x < 0 || y < 0 || x >= n || y >= n then 0
           else
             match lookup candidates level x y with
-            | Some (z, i) when z = zoom && i >= 0 -> flag
+            | Some (z, i, _) when z = zoom && i >= 0 ->
+                (* The source-distance fade is already in the heights around
+                   sparse holes. Match only the last two texels to the base. *)
+                if Dem_source.inside_footprint source level x y then flag lsl 8
+                else flag
             | _ -> 0
         in
         let mask =
@@ -202,10 +207,11 @@ let window t z left top right bottom ~capacity ~on_change =
         for y = top to bottom - 1 do
           for x = left to right - 1 do
             match lookup candidates z x y with
-            | Some (level, index) when index >= 0 ->
+            | Some (level, index, source) when index >= 0 ->
                 let dz = z - level in
                 let blend =
-                  if mixed then transition candidates level (x lsr dz) (y lsr dz)
+                  if mixed then
+                    transition candidates source level (x lsr dz) (y lsr dz)
                   else None
                 in
                 add_hit level x y index blend

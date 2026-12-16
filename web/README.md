@@ -536,8 +536,11 @@ z11 tile on the east. Each cell draws once. Contour numbers are drawn
 only in the cell containing their anchor.
 
 Where detail ends over a continuous coarser layer, the shader blends
-elevations over the outer 24 detail texels (about 620 m at z12 near
-Steg). A cubic smoothstep reaches the base with zero weight derivative.
+elevations over 12 base texels (24, 48 or 96 detail texels for zoom
+gaps of one, two or three). This is about 620 m for a z11 base near
+Steg. The width is capped at 128 detail texels for larger gaps so
+opposite ramps cannot overlap. A cubic smoothstep reaches the base
+with zero weight derivative.
 Hillshade and contour widths use the derivative of the blended surface,
 including the slope introduced by the changing weight. The shader
 samples the base only inside the transition. Equal-resolution neighbours
@@ -597,46 +600,335 @@ GeoTIFF carries the horizontal CRS only so the warp in `build.py` leaves
 the corrected heights alone.
 
 ```sh
+cargo build --offline --release --manifest-path dem-rs/Cargo.toml
 python3 dem-rs/tests/steg.py _build-relief/lidar
 python3 dem-rs/build.py --min-zoom 13 --max-zoom 15 \
   --bbox 9.537 47.101 9.579 47.159 --out web/data/steg-lidar.dempack \
   _build-relief/lidar/steg-egm2008.tif
+python3 dem-rs/overlay.py web/data/swiss-wide.dempack web/data/steg-lidar.dempack \
+  --bbox 9.537 47.101 9.579 47.159 --out web/data/steg-overlay.dempack
 dem-rs/build-wasm.sh
 dune build --build-dir _build-web @web/site
-node dem-rs/tests/pack.mjs web/data/steg-lidar.dempack
+node dem-rs/tests/pack.mjs web/data/steg-overlay.dempack
 node dem-rs/tests/lidar.mjs web/data
-node web/test/lidar.mjs _build-web/default/web _build-relief/lidar
+node web/test/lidar.mjs _build-web/default/web _build-relief/lidar/overrides
 ```
 
-Open [the interior](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/steg-lidar.dempack&dem=data/swiss-wide.dempack&view=9.55810546875,47.123,16.3&routing=0)
-or [the eastern boundary](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/steg-lidar.dempack&dem=data/swiss-wide.dempack&view=9.580078125,47.119,16.3&routing=0).
+Open [the interior](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/steg-overlay.dempack&dem=data/swiss-wide.dempack&view=9.55810546875,47.123,16.3&routing=0)
+or [the eastern boundary](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/steg-overlay.dempack&dem=data/swiss-wide.dempack&view=9.580078125,47.119,16.3&routing=0).
 The two z13 tiles, eight z14 tiles and 32 z15 tiles cover the same
-rectangle, about 3.3 × 6.7 km. The pack occupies 1,077,174 bytes. All
-63 shared edges matched exactly, including 22 with different precision.
-The 960 × 640 browser check reproduced the base overview and detail
-interior pixel for pixel. Pinning the boundary view took 12 terrain
+rectangle, about 3.3 × 6.7 km. All 63 shared edges matched exactly,
+including 22 with different precision. The original detail pack
+occupies 1,077,174 bytes. Adding three overrides increased it to
+1,230,204 bytes (+14.2%). All 42 detail payloads remain byte-identical.
+
+**Lower-zoom overrides.** `overlay.py` reads the exact base heights
+from the archive and reduces the lowest detail grid with the builder's
+binomial filter. The new pack holds both the original detail and one to
+three lower zooms (`--levels`, default 3). The detail share increases
+quadratically towards full strength, with weights 5/9, 8/9 and 1 at
+z10, z11 and z12 in this example. The spatial transition is applied
+inside the detail rectangle. Beyond it and along each outer four-sample
+overlap the base samples remain exact, including the uncovered western
+half of Steg's z12 parent. The converter requires a common rectangular
+footprint at all detail levels, a base ending immediately below them,
+and base heights representable on the 0.25 m grid.
+
+Mount the extended pack **first** to win equal-zoom ties. Regenerate it
+if the underlying base changes. The z13–15 shader and label worker
+both use 12 base texels, about 312 m at Steg, so the strip stays in the
+same place as detail increases. Only one detail tile on each side of the
+rectangle is needed. Opening the detail pack alone omits this runtime
+blend.
+
+The 960 × 640 browser check verified URL priority at z12 and pixel-exact
+detail inside the z15 overlay. Pinning the boundary view took 15 terrain
 payloads and reproduced the same pixels with the server stopped.
 At the eastern boundary the mean absolute RGB difference from the base
-on the final detail column fell from 15.50 to 0.23 on a 0–255 scale
+on the final detail column fell from 15.50 to 0.13 on a 0–255 scale
 with feathering enabled. This comparison uses zoom 16.3 with labels off.
 
-The spatial feather does not remove changes when switching sources at
-z13. The following differences use 131,072 fixed positions at z13 texel
-centres, evaluating each decoded cubic spline and its 24-texel transition
-at the same ground positions. Each change is the finer surface minus the
-coarser one. These are differences between rendered surfaces, not errors
-against surveyed elevations.
+**Changes between zooms.** The test compares decoded cubic surfaces
+at 131,072 fixed z13 texel centres. The baseline uses the detail-only
+pack over Copernicus and the original 24-detail-texel ramp. The updated
+stack uses the three overrides and a fixed ground width. These values
+measure changes in the rendered elevation at the same ground positions.
+They do not measure error against surveyed elevations.
 
-| Level change | Mean signed (m) | Median absolute (m) | 95th percentile absolute (m) |
+| Level change | Median absolute, before → after (m) | 95th percentile absolute, before → after (m) |
+| --- | ---: | ---: |
+| z9 → z10 | 10.83 → 11.92 | 37.22 → 35.54 |
+| z10 → z11 | 4.80 → 5.68 | 18.69 → 19.47 |
+| z11 → z12 | 2.47 → 2.44 | 9.33 → 10.18 |
+| z12 → z13 | 4.98 → 0.79 | 23.16 → 4.53 |
+| z13 → z14 | 0.55 → 0.37 | 6.17 → 2.45 |
+| z14 → z15 | 0.26 → 0.18 | 3.35 → 1.35 |
+
+The median change increases at the two lowest transitions. Using full
+strength from z10 raised the z9 → z10 median to 13.65 m. A linear ramp
+kept that median at 11.35 m but raised the z11 → z12 median to 3.27 m.
+The current curve favours continuity at the higher zooms.
+
+**Blending before reduction.** The Steg experiment below changes only
+the three overrides. It starts with either the same decoded z13 samples
+as `overlay.py` or the unquantized z15 warp of the 2 m source. Both use
+the centred binomial filter and the same 312 m spatial ramp. The viewer
+still blends the original 42 detail tiles once at z13–15.
+
+The height variant filters the blended heights. Full uses the same
+heights without the quadratic zoom ramp. Residual filters the weighted
+difference from the z12 Copernicus spline and adds it to each archived
+parent. Weighted filters the coverage and the coverage times LiDAR
+height separately, filling the remaining share with the parent.
+
+These are p95 absolute changes in metres. The last column isolates the
+34,560 positions inside the spatial ramp at the z12 → z13 transition.
+
+| Method and input | Pack bytes | 9 → 10 | 10 → 11 | 11 → 12 | 12 → 13 | 12 → 13 edge |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current, z13 | 1,230,204 | 35.54 | 19.47 | 10.18 | 4.53 | 3.44 |
+| Height, z13 | 1,229,905 | 35.52 | 19.41 | 9.96 | 4.71 | 4.35 |
+| Height, z15 | 1,229,883 | 35.51 | 19.39 | 9.94 | 4.73 | 4.45 |
+| Full, z13 | 1,229,914 | 36.71 | 19.51 | 9.69 | 4.71 | 4.35 |
+| Full, z15 | 1,229,893 | 36.70 | 19.50 | 9.66 | 4.73 | 4.45 |
+| Residual, z13 | 1,232,731 | 35.93 | 20.42 | 11.24 | 3.66 | 2.72 |
+| Residual, z15 | 1,232,862 | 35.96 | 20.52 | 11.37 | 3.73 | 2.80 |
+| Weighted, z13 | 1,230,203 | 35.51 | 19.49 | 10.20 | 4.54 | 3.47 |
+| Weighted, z15 | 1,230,189 | 35.51 | 19.49 | 10.19 | 4.54 | 3.51 |
+
+With the same z13 input, filtering blended heights changes the edge
+p95 by +0.91 m and leaves the interior p95 at 4.83 m. The residual
+improves both zones but increases the p95 at all three earlier zoom
+changes. Keep the existing overrides for this rectangular fixture.
+This experiment does not cover irregular masks or holes.
+
+```sh
+bench=_build-relief/lidar/first
+python3 dem-rs/tests/blend_first.py web/data _build-relief/lidar/steg-egm2008.tif "$bench"
+for pack in web/data/steg-overlay.dempack "$bench"/*.dempack; do
+  echo "$pack"
+  node dem-rs/tests/lidar.mjs web/data "$pack"
+  node dem-rs/tests/pack.mjs "$pack"
+done
+cp "$bench/steg-height-15.dempack" "$bench/steg-residual-13.dempack" web/data/
+dune build --build-dir _build-web @web/site
+for pack in steg-height-15 steg-residual-13; do
+  node web/test/lidar.mjs _build-web/default/web "$bench/$pack" "$pack"
+done
+```
+
+### LiDAR coverage with holes
+
+Use `dem-rs/masked.py` when the original elevation rasters have irregular
+coverage. Supply single-band DEMs in metres with the base's height datum
+and mark missing elevations as NoData. Zero is a valid height. The mask
+comes from finite samples after the finest GDAL warp, so gaps smaller
+than that sampling grid can disappear. The ordinary `build.py` still
+rejects missing data.
+
+The archive covers whole tiles at the first zoom above the base and
+all their descendants through `--max-zoom` (one to three detail levels,
+up to z15). It includes one to three lower overrides (`--levels`).
+Mount it first, alongside the exact base used to build it. By default,
+fully uncovered detail tiles inside the rectangle store a fallback
+surface. Use `--sparse` to leave those cells to the base pack.
+
+The builder computes Euclidean distance to missing vertices with a halo
+around each processing window. The smoothstep fade uses `--feather` in
+first-detail texels (1–32, default 24, about 312 m at Steg). Every zoom
+samples this same distance field. The low-pass filter averages only
+valid heights. At a missing vertex the lower overrides keep the archived
+parent coefficient. Higher zooms use cubic subdivision of the base
+coefficients to reproduce its spline before quantization. The internal
+fade is baked into the heights used by both shading and labels. The
+viewer still handles the outer rectangle. No extra mask downloads are
+needed.
+
+Reproduce the test by cutting a circular hole and an irregular western
+notch in a copy of the Steg source prepared above.
+
+```sh
+python3 dem-rs/tests/steg_gaps.py _build-relief/lidar/steg-egm2008.tif _build-relief/lidar/steg-gaps.tif
+python3 dem-rs/masked.py web/data/swiss-wide.dempack _build-relief/lidar/steg-gaps.tif \
+  --bbox 9.537 47.101 9.579 47.159 --max-zoom 15 --feather 24 --out web/data/steg-masked.dempack
+node dem-rs/tests/pack.mjs web/data/steg-masked.dempack
+node dem-rs/tests/lidar.mjs web/data steg-masked --gaps
+dune build --build-dir _build-web @web/site
+node web/test/lidar.mjs _build-web/default/web _build-relief/lidar/masked steg-masked
+```
+
+The [hole](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/steg-masked.dempack&dem=data/swiss-wide.dempack&view=9.55810546875,47.12995075666305,16.3&routing=0)
+crosses four tiles at z14 and z15. At 5,148 positions safely inside
+the two gaps, the decoded detail splines differed from the archived
+z12 spline by 1.80–1.88 cm RMS across z13–15, with a maximum of
+4.73 cm. These are fallback reproduction errors. The test makes no
+claim about survey accuracy. All 63 shared edges matched exactly,
+including 26 between different steps. The pinned hole, overview and
+outer boundary reproduced their online pixels with the server stopped.
+
+Using 0.125 m precision throughout every tile touched by the fade took
+1,325,888 bytes. Applying that precision to 65 × 65 blocks containing
+missing vertices and 0.25 m to other blocks in the ramp reduced the
+same fixture to 1,223,323 bytes. With the intact source all 42 detail
+payloads matched the original pack. The overrides can differ slightly
+because this builder reduces the unquantized source.
+
+#### Sparse overlays
+
+`masked.py --sparse` omits detail tiles whose 256 × 256 core contains
+no covered vertex. It also skips lower overrides with no contribution
+or changes smaller than half a 0.25 m step everywhere. The test applies
+independently at each zoom. An empty child still contributes its filter
+margins to nearby parents. A wholly empty build fails without replacing
+the previous output.
+
+The viewer fills omitted cells directly from the mounted base. Along
+their edges the shader and contour worker use a two-detail-texel
+smoothstep to match the base height and slope after quantization. This
+keeps the existing wide distance fade in the terrain. The outer pack
+perimeter still gets the usual 12-base-texel transition.
+
+Sparse DEMPACK1 archives use bytes 56–63 of the header for four
+little-endian unsigned 16-bit integers. They give the original left,
+top, exclusive right and exclusive bottom tile coordinates at the
+maximum zoom. All zeros retain the previous behaviour. Both resident
+and paged directories carry this field. `extract.py` clips the rectangle
+to the requested area and adjusts it for a lower maximum zoom. Older
+readers reject nonzero values here, so rebuild the viewer and Wasm
+before enabling sparse output. The default dense format is unchanged.
+
+To compare identical terrain with and without omitted tiles, enlarge
+the synthetic gaps in the Steg fixture.
+
+```sh
+python3 dem-rs/tests/steg_gaps.py --large _build-relief/lidar/steg-egm2008.tif _build-relief/lidar/large.tif
+python3 dem-rs/masked.py web/data/swiss-wide.dempack _build-relief/lidar/large.tif \
+  --bbox 9.537 47.101 9.579 47.159 --out web/data/steg-dense.dempack
+python3 dem-rs/masked.py web/data/swiss-wide.dempack _build-relief/lidar/large.tif \
+  --bbox 9.537 47.101 9.579 47.159 --sparse --out web/data/steg-sparse.dempack
+dem-rs/build-wasm.sh
+node dem-rs/tests/pack.mjs web/data/steg-sparse.dempack
+node dem-rs/tests/lidar.mjs web/data steg-sparse --sparse
+dune build --build-dir _build-web @web/site
+node web/test/lidar.mjs _build-web/default/web _build-relief/lidar/sparse steg-sparse
+```
+
+The sparse fixture omitted one z14 and eight z15 cells. It took
+983,643 bytes versus 1,149,706 bytes for the dense version (14.4% less).
+All 36 retained payloads were byte-identical and all 41 shared edges
+matched exactly. Across the 14 new contacts with the base the maximum
+height difference before the short transition was 5.31 cm.
+
+At the [north rim](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/steg-sparse.dempack&dem=data/swiss-wide.dempack&view=9.55810546875,47.137424646293844,16.3&routing=0)
+the retained side outside the transition matched the dense render
+pixel for pixel with labels disabled. The omitted side differed from
+a standalone base draw by 0.073 on average per RGBA channel on a
+0–255 scale. With labels enabled, the overview, perimeter, rim and
+hole all reproduced their online pixels with the server stopped.
+
+#### Full Steg source coverage
+
+The following build uses all 40 km² of the original 2 m raster. Its
+edges fall inside a 3 × 4 rectangle of z13 tiles, so this test exercises
+the source boundary without cutting any artificial holes. Both output
+packs use the same rectangle and inputs.
+
+```sh
+cargo build --offline --release --manifest-path dem-rs/Cargo.toml
+dir=_build-relief/lidar
+python3 dem-rs/masked.py web/data/swiss-wide.dempack "$dir/steg-egm2008.tif" \
+  --bbox 9.52 47.09 9.60 47.17 --warp-jobs 2 --jobs 4 --out "$dir/region-dense.dempack"
+python3 dem-rs/masked.py web/data/swiss-wide.dempack "$dir/steg-egm2008.tif" \
+  --bbox 9.52 47.09 9.60 47.17 --warp-jobs 2 --jobs 4 --sparse --out "$dir/region-sparse.dempack"
+node dem-rs/tests/pack.mjs "$dir/region-sparse.dempack" "$dir/region-dense.dempack"
+```
+
+| Output | Tiles | Pack bytes | Exact shared edges |
 | --- | ---: | ---: | ---: |
-| z12 → z13 | −7.25 | 4.98 | 23.16 |
-| z13 → z14 | −0.74 | 0.55 | 6.17 |
-| z14 → z15 | −0.36 | 0.26 | 3.35 |
+| Dense | 261 | 5,487,412 | 463/463 |
+| Sparse | 115 | 3,037,223 | 186/186 |
 
-The largest change occurs where Copernicus surface heights give way
-to bare ground. At z15 the 24-texel strip is about 78 m wide here,
-compared with 312 m at z13. The test deliberately preserves the
-existing renderer settings to expose both effects.
+Omitting 24 z14 and 122 z15 tiles saved 44.7% on this extent. All
+retained payloads matched the dense build byte for byte. The saving
+depends on how much of the tile rectangle the source covers.
+
+The masked builder uses the same persistent encoders and optional
+parallel GDAL readers as `build.py`. For radii above four finest-grid
+texels the native encoder computes exact squared Euclidean distances
+in two linear passes. The builder still applies the same smoothstep.
+Rebuild the release binary before using this path.
+
+On the local test machine, three alternating sparse builds took a
+median 8.84 s with the previous builder and 5.35 s with two readers
+and four encoders. Peak resident memory across the runs rose from
+291 to 310 MiB. The default uses one reader to limit memory use.
+One, two and four readers produced identical archives.
+
+#### Resuming a regional LiDAR overlay
+
+Pass `--shard-dir` to `masked.py` and rerun the same command after an
+interruption or a source update. Worker counts can change between runs.
+The builder replaces the output only after the new archive is complete.
+Both dense and sparse builds support checkpoints.
+
+This example uses 183 km² of 2 m swissALTI3D 2026 data ©swisstopo in the
+Rhine Valley. The preparation step needs Python 3.11+ and the same GDAL
+and PROJ setup as the Steg example. It verifies the downloads, converts
+LN02 to EGM2008 and writes one corrected GeoTIFF per square kilometre.
+
+```sh
+cargo build --offline --release --manifest-path dem-rs/Cargo.toml
+dir=_build-relief/lidar
+python3 dem-rs/tests/steg.py "$dir" --rhine
+python3 dem-rs/masked.py web/data/swiss-wide.dempack "$dir"/rhine/*.tif \
+  --bbox 9.40 47.06 9.62 47.20 --sparse --warp-jobs 2 --jobs 4 \
+  --shard-dir "$dir/rhine-cache" --out "$dir/rhine-resume.dempack"
+node dem-rs/tests/pack.mjs "$dir/rhine-resume.dempack"
+python3 dem-rs/tests/rhine.py web/data/swiss-wide.dempack "$dir"
+```
+
+The last command checks interruption and incremental updates in a
+temporary directory. It raises the valid heights of a copy of source
+2756-1221 by 2 m and compares the result with a fresh build of that
+modified dataset. Local timings from one run exclude source preparation.
+
+| Build | Elapsed | z13 patches reused | Encoded tiles reused |
+| --- | ---: | ---: | ---: |
+| Clean | 13.60 s | 0 | 0 |
+| Resume after eight patches, time remaining | 13.22 s | 8 | 0 |
+| Unchanged | 1.51 s | 36 | 424 |
+| One source updated | 4.80 s | 32 | 410 |
+| Clean after update | 14.75 s | 0 | 0 |
+
+Both resumed and unchanged outputs matched the original 9,932,115-byte
+pack byte for byte. All 767 shared edges were exact. The incremental
+output matched the 9,933,599-byte clean rebuild of the changed inputs.
+Building the eastern and western halves separately at longitude
+9.4921875° and then requesting the full bounds reused all 36 patches
+and 409 encoded tiles. The assembled archive also matched the clean build.
+Separate command-line runs peaked at 553 MiB resident memory for a clean
+build and 119 MiB for an unchanged build.
+
+Use a dedicated local directory per dataset. This run used 154 MB of
+checkpoints in addition to temporary build space. Only the `.dempack`
+is needed by the viewer. Old coordinates are retained until you remove
+the cache. Each record is replaced atomically and checked on read.
+Missing or damaged records are rebuilt.
+
+* Each first-detail patch stores the unrounded grids, precision plans
+  and filter inputs for that patch and its descendants. To prepare a
+  region in pieces, keep the same ordered sources and cache, then run
+  once with the full bounds. The builder recomputes shared-edge rounding
+  across the assembled region.
+* Lower zoom overrides depend on the base payload, bounds and nearby
+  filter inputs. Encoded tiles are reused only when the rounded samples
+  and precision settings still match.
+* Every run hashes the input files, including sidecars reported by GDAL.
+  Aligned north-up GeoTIFFs in EPSG:2056, 3857 or 4326 support local
+  invalidation with a margin for filtering and feathering. Other layouts
+  use the entire ordered source list as a dependency. A change to the
+  mosaic geometry, builder or encoder can invalidate every patch.
+  Splitting the source into files limits the cost of a local edit.
 
 ### Building adjoining regions
 
@@ -1495,7 +1787,9 @@ than 96) and at crossings of bridges (levels dropped below zoom 11, clamped to 1
 Maps built with `osmq render-chunks --format-v3` (not format 2, unchanged) carry points of
 interest: an icon and the name on its right, or the icon alone for a few unnamed kinds.
 `--no-pois` builds the map as before (manifest version 8, byte-identical);
-`--poi-label-kb 8` is the size of their label chunks (before compression, as `--label-kb`; about 2 kB stored).
+`--poi-label-kb 8` is the size of their label chunks: stored (compressed) bytes since
+manifest version 12 (December 16, 2026, "Label sets merged" below); before, the size
+before compression, as `--label-kb`, about 1.2 to 2.4 kB stored.
 
 **What** (`osm/render/poi_style.mli`, 58 categories in three groups): group 1, landmarks
 and major transport (stations, airports, hospitals, universities, museums, castles,
@@ -1542,6 +1836,25 @@ icon (manifest version 9 unchanged; a client from before this date refuses such 
 before. Luxembourg: the last tier's own label chunks 2.54 → 1.15 MB, and the set of zoom 16.5
 grows from 80 to 1,276 chunks; a view at zoom 14.5 or 15.5 fetches 35 to 51% fewer label
 bytes (Luxembourg-Ville and Châtelet, 1280×800 and 411×788).
+
+**Label sets merged** (manifest version 12, December 16, 2026): the chunks of the label
+sets were far below `--poi-label-kb`: the builder cut them at 8 kB of its format-1
+estimate (48 bytes a row plus text and points, about 58 bytes for a house number: 141
+rows), while a row stores in about 9 bytes (format 2, deflated): Luxembourg's set of zoom
+16.5 had 1,276 chunks of 1.2 kB on average. The rows of a set are still cut into the same
+pieces (same estimate, same cuts at jumps in the chunk-id order), then consecutive pieces
+are merged, in that order, while the sum of their stored lengths stays within
+`--poi-label-kb` (8 kB) and the next piece does not start with a jump; the merged rows are
+encoded again (never longer than the target so far; else the pieces would be written
+alone). Luxembourg: set 0 50 → 19 chunks, set 1 1,276 → 217 (6.4 kB on average), the
+index file 192 → 55 kB; Île-de-France: 481 → 159 and 8,719 → 1,517, index 1.47 → 0.64 MB.
+The geometry chunks and the tiers' own label chunks are byte for byte the same (the data
+file is identical up to the first chunk of a set). The manifest's `label_sets` gains a
+third value per set, its `set_chunk_bytes` (8192; information only): version 12. A client
+reads versions 11 and 12 alike (records and chunks unchanged; a version 11 map reads with
+0). Labels are found, loaded, decoded and cached per chunk as before; a view now loads
+more label bytes of the sets (a merged chunk reaches further outside it), fewer chunks
+(measured: `bench/m10-france.md`, "Label sets merged up to a stored size").
 
 **Icons**: SVG path data in the manifest (`icon_names`, `icon_paths`, `icon_boxes`: the
 view box, the side on the map, 15 CSS pixels, and a halo of 1.5), 48 icons, 21 kB: no
@@ -1610,6 +1923,83 @@ label chunks +55.5% (+21.8% with groups 1 and 2 only), data file +2.36%, build 5
 +20% (Luxembourg) and +29 to 31% (Île-de-France); from 16.5 (group 3 loaded) +37 to 49%.
 At the desktop, the labels' work per new set of chunks grows from about 50 to 60–90 ms
 (Paris, a street at 16.5), spread over 2 to 3 more frames of at most 4 ms.
+
+## Label placement in a worker (prototype, December 16, 2026)
+
+`labelworker=1` moves the label chunks' fetching, decoding, ranking and both placement
+chains to a dedicated worker (`label_worker.ml`, built by `web/dune` as a second
+executable, `label_worker.bc.js` and `label_worker.bc.wasm.js` with its
+`label_worker.bc.wasm.assets/`, the same build as the page's: `target=js` starts the js
+one). Off by default; without the parameter the page runs exactly as before
+(`Label_layer.update` takes the same path; placements identical, checked).
+
+**Split.** The page's loader still chooses the view's label chunks (`label_view`: the
+tier, with its hysteresis, and the index pages), but does not fetch them
+(`Chunk_loader.set_remote_labels`; `label_request` gives the set and whether its pages
+are in). `Label_remote` (page side) sends the set when it changes, with the records of
+chunks the worker does not know yet (offset, length, store key, whether stored), the zoom,
+the device pixel ratio and the atlas height. The worker reads each chunk once (by HTTP
+range, coalesced with gaps up to 32 kB into ranges up to 1 MB, at most 6 requests in
+flight; or from the offline
+store, below), keeps up to 32 MB of read chunks (least recently used out), decodes and
+ranks them as `Label_layer` does (the same code, kept chunk by chunk with its sorted run),
+runs `Label_place.chain` then `chain ~under`, and posts the labels placed at the step of
+the current zoom. The page keeps the text atlas, the items, their fades and the drawing.
+
+**Measuring.** The worker measures texts with an `OffscreenCanvas` 2D context, the font
+string `Text_atlas` uses (the page loads no web font: system fonts, which a worker sees
+too). Its widths are those of the page: `labelworkercheck=1` measures every width the
+worker sends again on the page and counts the differences (0 in every run). The worker
+tells whether a label fits the atlas by its size alone (at most 2,048 pixels wide and a
+quarter of the atlas high, as `Text_atlas.fits`); the atlas's room is the page's affair:
+the page seeds its width table with the worker's widths and rasterises as for its own
+placements.
+
+**Messages.** A result is one message: the labels placed (6 floats each: chunk, row, x,
+y, scale, reversed), in a `Float64Array`, and for the candidates the page does not hold
+yet, 16 floats each (their fields and measured width) with their texts and points; the
+typed arrays are transferred, not copied. The worker forgets a chunk's rows when it drops
+the chunk and tells the page (`dropped`). A view message is sent only when the set, the
+zoom, the pages, the ratio or the atlas height change.
+
+**Staleness.** Each view message bumps a generation (sent back with each result, not used
+by the page yet); the worker works in slices of 8 ms,
+yielding with a `MessageChannel` message to itself so the page's messages are read
+between slices. A result is for a set and a step: the page shows it if its step is the
+view's (and its ratio), whatever its set, as the main thread keeps showing the old set's
+labels until the new set's are placed; it counts as settled only once the view's set is
+shown at the view's step. The worker starts a new set once all its chunks are read, and
+places the step of the latest zoom. Requests none of whose chunks the set still wants are
+aborted.
+
+**Offline.** The worker gets a `MessagePort` to the store worker (`Store.port`, the
+store worker's `port` operation): it reads stored chunks there (16 at a time) and fetches
+the others through it (`store: true`), so they are written to the store as the page's
+loader would. Without the store (`store=0`), plain range requests.
+
+**Hysteresis.** The chains live in the worker, so does their state: kept from one step
+to the next as on the main thread, and the first chain kept when only the sets change.
+A change of ratio or atlas height drops everything there (as `Text_atlas.set_dpr` does on
+the page).
+
+**Measured** (`bench/m10-france.md`, "Label placement in a worker"): the same labels
+placed as the main thread at four views (wasm and js, network and store) and on screen at
+the end of pans and a zoom, the widths identical; the main thread's label work on a load
+66–132 ms → 9–21 ms, its label CPU per frame while panning 0.4–1.4 → 0.07–0.18 ms; the
+worker's start-up 55–83 ms (wasm), so the first labels come up to 90 ms later on small
+views. Its code: 178 kB of js or 240 kB of wasm (release). `__map.labelWorker()` gives
+the worker's start-up, its messages, the page's time handling them and the worker's own
+counters (`labelWorkerResetMax()` restarts the largest handling time); the benchmark
+result counts `framesOver` (frame intervals over 1.05 refresh periods) and `cpuOver16`
+(frames of more than 16 ms of CPU).
+
+**Not done.** No fallback: if the worker cannot start, the page shows no labels. The
+service worker's shell list holds what the page loaded, not the worker's own scripts and
+wasm code (fetched by the worker): offline from a cold start, a page with `labelworker=1`
+would lack its worker (not tested). Chrome's CPU throttling does not apply to workers, so
+the throttled runs slowed the page only. The page handles a result in one task (the new
+candidates, then the step's items and their images): up to 12 ms at full speed, 39 ms
+with the page throttled 4×; not split. Contour labels stay on the page.
 
 ## Coded triangles (M6c)
 

@@ -5,7 +5,8 @@ type t
 
 type blend = { parent : int; mask : int; u : float; v : float; scale : float }
 (** Coarser payload under a detail tile. Mask bits in order from low to high are
-    W, E, N, S, NW, NE, SW, SE, in the detail tile's native grid. *)
+    W, E, N, S, NW, NE, SW, SE, in the detail tile's native grid. The high byte
+    uses the same order for short transitions at sparse holes. *)
 
 type tile = {
   z : int;

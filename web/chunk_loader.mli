@@ -203,6 +203,17 @@ val labels : t -> (int * Map_format.Map_labels.t) list option
 val set_labels : t -> bool -> unit
 (** Whether to fetch label chunks (default [true]). *)
 
+val set_remote_labels : t -> bool -> unit
+(** [labelworker=1] (prototype): the label chunks of the view are still chosen
+    ({!label_request}) and their index pages loaded, but not fetched: the label
+    worker fetches them ({!Label_remote}). {!labels} then gives none, and
+    {!settled} does not wait for them. *)
+
+val label_request : t -> int list * bool
+(** The label chunks of the current tier meeting the view (with the margin), in
+    the order {!labels} would give them, and whether their pages are all loaded
+    (else some may be missing). *)
+
 val stats : t -> stats
 
 val settled : t -> bool

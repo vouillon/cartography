@@ -120,7 +120,12 @@
     and gaps in widths of their stroke ([Map_pack.dash.dash_w], [gap_w]: the
     layer's slots 6 and 7, in 1/256ths of a width, written 0 and not read
     before): a map with such a dash is written as version 11, and a version 10
-    map is read with its dashes in pixels alone ([dash_w = gap_w = 0]). Format-2
+    map is read with its dashes in pixels alone ([dash_w = gap_w = 0]). Version
+    12 (December 16, 2026) is version 11 with a third value per label set in
+    [label_sets], the stored size its chunks were merged up to
+    ([label_set.set_chunk_bytes]): a map whose label sets were merged is written
+    as version 12; the chunk records and the chunks are as in version 11, so a
+    version 11 map is read as before (its sets' [set_chunk_bytes] 0). Format-2
     maps have no dashes (their style table is the style's without them, so they
     stay version 6, byte for byte). {!read} reads version 5 as version 6 with
     chunk format 2, and rejects versions 1 to 4 with a message saying to rebuild
@@ -201,6 +206,12 @@ type label_set = {
   set_tier : int;  (** The tier it belongs to. *)
   set_min_zoom : float;
       (** The client loads it from this zoom (0: with the tier). *)
+  set_chunk_bytes : int;
+      (** Version 12: the stored size its chunks were merged up to (pieces of
+          consecutive rows, cut by size and at jumps, then merged in their order
+          while the sum of their stored lengths stays within it); 0: not merged
+          (a map of version 9 to 11). Information only: a client reads the
+          chunks the same way. *)
 }
 (** A label set (version 9): label chunks of a tier besides its own (label tier
     [k] of a tier [k]), loaded with the tier from a zoom: the points of interest
@@ -293,12 +304,13 @@ type t = {
 val magic : string
 
 val version : int
-(** The latest: 11. *)
+(** The latest: 12. *)
 
 val version_of :
   ?extras:bool ->
   ?dashes:bool ->
   ?dash_widths:bool ->
+  ?merged_sets:bool ->
   chunk_format:int ->
   content_hash:content_hash ->
   unit ->
@@ -307,12 +319,16 @@ val version_of :
     (format 3, SHA-256/128), with label sets or icons ([extras]) 9 (format 3,
     SHA-256/128), with a dashed layer ([dashes]) 10 (format 3, SHA-256/128), and
     with a dash with lengths in widths ([dash_widths]) 11 (format 3,
-    SHA-256/128).
+    SHA-256/128), with label sets merged up to a stored size ([merged_sets]: a
+    set's [set_chunk_bytes] not 0) 12 (format 3, SHA-256/128).
     @raise Invalid_argument
       for format 2 with SHA-256/128, or extras or dashes otherwise. *)
 
 val has_dashes : t -> bool
 (** A layer has a dash. *)
+
+val has_merged_sets : label_extras -> bool
+(** A label set has a [set_chunk_bytes] (written as version 12). *)
 
 val has_dash_widths : t -> bool
 (** A layer has a dash with a least length in widths ([dash_w] or [gap_w] not

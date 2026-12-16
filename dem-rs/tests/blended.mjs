@@ -21,31 +21,34 @@ function open(name) {
 }
 const west = open('west'), base = open('base');
 
-const width = 24;
-function ramp(d) {
-  const t = Math.min(d/width,1);
-  return (3-2*t)*t*t;
+function masks(width) {
+  function ramp(d,w=width) {
+    const t = Math.min(d/w,1);
+    return (3-2*t)*t*t;
+  }
+  return [
+    [1, (x,y) => ramp(x)],
+    [2, (x,y) => ramp(256-x)],
+    [4, (x,y) => ramp(y)],
+    [8, (x,y) => ramp(256-y)],
+    [10, (x,y) => ramp(256-x)*ramp(256-y)],
+    [4 | (1 << 8), (x,y) => ramp(x,2)*ramp(y)],
+    [16, (x,y) => 1-(1-ramp(x))*(1-ramp(y))],
+    [32, (x,y) => 1-(1-ramp(256-x))*(1-ramp(y))],
+    [64, (x,y) => 1-(1-ramp(x))*(1-ramp(256-y))],
+    [128, (x,y) => 1-(1-ramp(256-x))*(1-ramp(256-y))],
+  ];
 }
-const tests = [
-  [1, (x,y) => ramp(x)],
-  [2, (x,y) => ramp(256-x)],
-  [4, (x,y) => ramp(y)],
-  [8, (x,y) => ramp(256-y)],
-  [10, (x,y) => ramp(256-x)*ramp(256-y)],
-  [16, (x,y) => 1-(1-ramp(x))*(1-ramp(y))],
-  [32, (x,y) => 1-(1-ramp(256-x))*(1-ramp(y))],
-  [64, (x,y) => 1-(1-ramp(x))*(1-ramp(256-y))],
-  [128, (x,y) => 1-(1-ramp(256-x))*(1-ramp(256-y))],
-];
 let checked=0, moved=0, worst=0;
-for (const [mask,weight] of tests) {
-  let count=0;
-  for (const [i,j,n] of [[2156,1438,2],[2155,1437,2],[2155,1438,4]]) {
-    const detail = west(12,i,j);
-    const parent = base(12-Math.log2(n),Math.floor(i/n),Math.floor(j/n));
+const covered = new Set();
+for (const [i,j,n] of [[2156,1438,2],[2155,1437,2],[2155,1438,4],[2156,1438,8],[2155,1437,16]]) {
+  const detail = west(12,i,j);
+  const parent = base(12-Math.log2(n),Math.floor(i/n),Math.floor(j/n));
+  const width = Math.min(128,12*n);
+  const fine = decode(new Uint8Array(detail),wasm);
+  const coarse = decode(new Uint8Array(parent),wasm);
+  for (const [mask,weight] of masks(width)) {
     const args = {detail,parent,x:i%n/n,y:j%n/n,scale:1/n,mask,width};
-    const fine = decode(new Uint8Array(detail),wasm);
-    const coarse = decode(new Uint8Array(parent),wasm);
     function height(x,y) {
       const w = weight(x,y);
       return w*spline(fine,x,y) + (1-w)*spline(coarse,(256*(i%n)+x)/n,(256*(j%n)+y)/n);
@@ -64,11 +67,11 @@ for (const [mask,weight] of tests) {
       assert(Math.abs(gx*tx+gy*ty)<0.003 && tx>=0 && span>0 && span<=20);
       if (Math.abs(spline(fine,x,y)-z)/g>0.1) moved++;
       worst = Math.max(worst,error);
-      count++;
+      covered.add(mask);
+      checked++;
     }
   }
-  assert(count>0,'no anchors for mask '+mask);
-  checked += count;
 }
+assert.equal(covered.size,masks(24).length);
 assert(moved>0);
 console.log({checked,moved,maxErrorTexels:worst});

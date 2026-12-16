@@ -89,12 +89,23 @@ def directory_layout(count, runs, unique):
     return pages, leaves, start
 
 
-def write_directory(out, lo, hi, count, entries, hashes, length):
+def footprint_field(bounds, hi):
+    """Optional sparse overlay rectangle, half-open XYZ at the maximum zoom."""
+    if bounds is None:
+        return 0
+    l, t, r, b = bounds
+    if not (0 <= l < r <= 1 << hi and 0 <= t < b <= 1 << hi):
+        raise ValueError("invalid sparse overlay footprint")
+    return l | t << 16 | r << 32 | b << 48
+
+
+def write_directory(out, lo, hi, count, entries, hashes, length, footprint=None):
     """Keep small packs compatible. Larger packs have independently verifiable leaves."""
     pages, leaves, start = directory_layout(count, len(entries), len(hashes)//16)
     paged = count > RESIDENT_LIMIT
     out.write(HEADER.pack(b"DEMPACK1", lo, hi, 256, 2, 6 if paged else 2,
-                          pages, 64, leaves, start, length, count, len(hashes)//16, 0))
+                          pages, 64, leaves, start, length, count, len(hashes)//16,
+                          footprint_field(footprint, hi)))
     if not paged:
         for i in range(0, len(entries), PAGE):
             n = min(PAGE, len(entries)-i)
@@ -123,11 +134,11 @@ def write_directory(out, lo, hi, count, entries, hashes, length):
         out.write(leaf(entries[i:i+PAGE]))
 
 
-def write_archive(out, blobs, lo, hi, *, scratch=None):
+def write_archive(out, blobs, lo, hi, *, scratch=None, footprint=None):
     """Assemble DEMPACK1 in Hilbert order from a single pass over arbitrary input."""
     with tempfile.TemporaryFile(dir=scratch) as data:
         index = stage_tiles(data, blobs)
-        write_indexed(out, data, index, lo, hi)
+        write_indexed(out, data, index, lo, hi, footprint=footprint)
 
 
 class Layout:
@@ -163,12 +174,12 @@ class Layout:
         self.count += 1
 
 
-def write_indexed(out, data, index, lo, hi, *, verify=False):
+def write_indexed(out, data, index, lo, hi, *, verify=False, footprint=None):
     """Copy unique payloads from a staging file or an existing pack."""
     layout = Layout()
     for key in sorted(index):
         layout.add(key, index[key])
-    write_directory(out, lo, hi, layout.count, layout.entries, layout.hashes, layout.length)
+    write_directory(out, lo, hi, layout.count, layout.entries, layout.hashes, layout.length, footprint)
     for pos, (ref, ordinal) in layout.offsets.items():
         data.seek(pos)
         size = ref >> 44
@@ -180,8 +191,8 @@ def write_indexed(out, data, index, lo, hi, *, verify=False):
         out.write(blob)
 
 
-def archive(blobs, lo, hi):
+def archive(blobs, lo, hi, *, footprint=None):
     """Convenience wrapper for small in-memory packs."""
     out = io.BytesIO()
-    write_archive(out, blobs, lo, hi)
+    write_archive(out, blobs, lo, hi, footprint=footprint)
     return out.getvalue()

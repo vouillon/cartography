@@ -63,7 +63,7 @@ pub extern "C" fn dem_blended_labels(
     scale: f32,
     x: f32,
     y: f32,
-    mask: u8,
+    mask: u16,
     width: f32,
 ) -> usize {
     ARENA.with_borrow_mut(|a| {

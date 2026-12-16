@@ -245,6 +245,20 @@ let fetch t ~url ~first ~last ?(store = true) items =
   in
   (p, abort)
 
+let port t =
+  let ch = Js.Unsafe.new_obj Js.Unsafe.global##._MessageChannel [||] in
+  let p1 = get_field ch "port1" and p2 = get_field ch "port2" in
+  ignore
+    (Js.Unsafe.meth_call t.worker "postMessage"
+       [|
+         inj
+           (Js.Unsafe.obj
+              [| ("op", str "port"); ("id", inj (-1)); ("port", p1) |]);
+         inj (Js.array [| p1 |]);
+       |]
+      : Js.Unsafe.any);
+  Some p2
+
 let put t key (buf : Typed_array.arrayBuffer Js.t) =
   ignore
     (request t

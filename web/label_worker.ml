@@ -1,0 +1,1278 @@
+(* The label worker (prototype, page parameter labelworker=1, December 16, 2026). The
+   page's loader still chooses the label chunks of the view (its tier, with hysteresis;
+   the index pages); this worker fetches those chunks itself (HTTP ranges, or the
+   offline store through a port of its own), decodes them, ranks their candidates and
+   runs both placement chains as Label_layer does on the main thread (the same code,
+   copied: decode, prepare, make_job, work), measuring texts with an OffscreenCanvas,
+   and sends back the labels placed at the step asked for. The page keeps the text
+   atlas, the items and the drawing. See web/README.md, "Label placement in a worker".
+
+   Protocol (page -> worker): init {manifest, url, dpr, ah, port}; view {key?, recs?,
+   keys?, stored?, pagesOk, zoom, dpr, ah}. Worker -> page: ready; result {gen, key,
+   base, k, placed, own, meta, texts, xy, dropped, counts, stats}. *)
+open Js_of_ocaml
+open Map_format
+module P = Label_place
+module Int_tbl = Hashtbl.Make (Int)
+
+module Pair_tbl = Hashtbl.Make (struct
+  type t = int * string
+
+  let equal (a, b) (c, d) = a = c && String.equal b d
+  let hash (a, b) = a * 31 lxor String.hash b
+end)
+
+let now () = Js.to_float Performance.performance##now
+let inj = Js.Unsafe.inject
+
+let field (o : Js.Unsafe.any) name : Js.Unsafe.any =
+  Js.Unsafe.get o (Js.string name)
+
+let present (x : Js.Unsafe.any) = not (Js.Unsafe.equals x Js.null)
+let to_float (o : Js.Unsafe.any) = Js.float_of_number (Js.Unsafe.coerce o)
+let to_int o = int_of_float (to_float o)
+let to_bool (o : Js.Unsafe.any) = Js.to_bool (Js.Unsafe.coerce o)
+let to_string (o : Js.Unsafe.any) = Js.to_string (Js.Unsafe.coerce o)
+let str s = inj (Js.string s)
+let num f = inj (Js.number_of_float f)
+
+let post ?(transfer = [||]) fields =
+  ignore
+    (Js.Unsafe.meth_call Js.Unsafe.global "postMessage"
+       [| inj (Js.Unsafe.obj (Array.of_list fields)); inj (Js.array transfer) |]
+      : Js.Unsafe.any)
+
+let error_text e =
+  try
+    Js.to_string (Js.Unsafe.meth_call (Promise.error_to_any e) "toString" [||])
+  with _ -> "error"
+
+(* ---- Measuring (as Text_atlas: the same font strings, the same sizes) ---- *)
+
+let fonts =
+  {|"Noto Sans", "DejaVu Sans", Roboto, "Helvetica Neue", Arial, sans-serif|}
+
+type measurer = {
+  ctx : Js.Unsafe.any;
+  mutable font : string;
+  widths : float Pair_tbl.t;  (** Text width, device pixels. *)
+  mutable dpr : float;
+  mutable ah : int;
+      (** The page's atlas height (texts over a quarter never fit). *)
+  mutable measured : int;
+  mutable measure_ms : float;
+}
+
+let atlas_w = 2048
+
+let make_measurer () =
+  let canvas =
+    Js.Unsafe.new_obj Js.Unsafe.global##._OffscreenCanvas [| inj 1; inj 1 |]
+  in
+  {
+    ctx = Js.Unsafe.meth_call canvas "getContext" [| str "2d" |];
+    font = "";
+    widths = Pair_tbl.create 4096;
+    dpr = 1.;
+    ah = 1024;
+    measured = 0;
+    measure_ms = 0.;
+  }
+
+let font (styles : Map_labels.style array) dpr cls =
+  let s = styles.(cls) in
+  Printf.sprintf "%s%s%.2fpx %s"
+    (if s.italic then "italic " else "")
+    (if s.bold then "bold " else "")
+    (s.size_px *. dpr) fonts
+
+let text_width ms styles ~cls text =
+  match Pair_tbl.find_opt ms.widths (cls, text) with
+  | Some w -> w
+  | None ->
+      let t0 = now () in
+      let f = font styles ms.dpr cls in
+      if not (String.equal f ms.font) then begin
+        Js.Unsafe.set ms.ctx (Js.string "font") (str f);
+        ms.font <- f
+      end;
+      let m = Js.Unsafe.meth_call ms.ctx "measureText" [| str text |] in
+      let w = Js.float_of_number (Js.Unsafe.get m (Js.string "width")) in
+      Pair_tbl.replace ms.widths (cls, text) w;
+      ms.measured <- ms.measured + 1;
+      ms.measure_ms <- ms.measure_ms +. (now () -. t0);
+      w
+
+let pixel_size (styles : Map_labels.style array) dpr ~cls text_w =
+  let s = styles.(cls) in
+  let halo = s.halo_px *. dpr in
+  let w = int_of_float (Float.ceil (text_w +. (2. *. halo) +. 2.)) in
+  let h =
+    int_of_float (Float.ceil ((s.size_px *. dpr *. 1.5) +. (2. *. halo) +. 2.))
+  in
+  (w, h)
+
+let measure ms styles _ (c : P.candidate) =
+  if String.equal c.text "" then c
+  else
+    let w, h =
+      pixel_size styles ms.dpr ~cls:c.cls
+        (text_width ms styles ~cls:c.cls c.text)
+    in
+    if w <= atlas_w && h <= ms.ah / 4 then
+      { c with width = float w /. ms.dpr; height = float h /. ms.dpr }
+    else c
+
+let min_size ms (styles : Map_labels.style array) _ (c : P.candidate) =
+  if String.equal c.text "" then (0., 0.)
+  else
+    let cls = c.cls and text = c.text in
+    let tw =
+      match Pair_tbl.find_opt ms.widths (cls, text) with
+      | Some tw -> tw
+      | None ->
+          let s = styles.(cls) in
+          let n = ref 0 in
+          for i = 0 to String.length text - 1 do
+            let c = Char.code (String.unsafe_get text i) in
+            if
+              (c >= 48 && c <= 57)
+              || (c >= 65 && c <= 90)
+              || (c >= 97 && c <= 122)
+            then incr n
+          done;
+          float !n *. s.size_px *. ms.dpr *. 0.18
+    in
+    let w, h = pixel_size styles ms.dpr ~cls tw in
+    (float w /. ms.dpr, float h /. ms.dpr)
+
+(* ---- The offline store, through a port to its worker ---- *)
+
+type port = {
+  p : Js.Unsafe.any;
+  waiting : (Js.Unsafe.any -> unit) Int_tbl.t;
+  mutable next : int;
+}
+
+let port_request ?(transfer = [||]) pt fields : Js.Unsafe.any Promise.t =
+  let id = pt.next in
+  pt.next <- id + 1;
+  let p, resolve, _ = Promise.with_resolvers () in
+  Int_tbl.replace pt.waiting id resolve;
+  ignore
+    (Js.Unsafe.meth_call pt.p "postMessage"
+       [|
+         inj (Js.Unsafe.obj (Array.of_list (("id", inj id) :: fields)));
+         inj (Js.array transfer);
+       |]
+      : Js.Unsafe.any);
+  p
+
+let make_port p =
+  (* Ids of their own range: the store worker keys its fetches by id. *)
+  let pt = { p; waiting = Int_tbl.create 16; next = 1_000_000_000 } in
+  Js.Unsafe.set p (Js.string "onmessage")
+    (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+         let d = field ev "data" in
+         let id = to_int (field d "id") in
+         match Int_tbl.find_opt pt.waiting id with
+         | Some k ->
+             Int_tbl.remove pt.waiting id;
+             k d
+         | None -> ()));
+  pt
+
+(* ---- State ---- *)
+
+type record = {
+  offset : float;
+  length : int;
+  key : string;
+  mutable stored : bool;
+}
+
+type live = {
+  items : int list;
+  abort : unit -> unit;
+  net : bool;
+  mutable over : bool;
+}
+
+(* As Label_layer.chunk, with the rows whose candidate the page holds. *)
+type chunk = {
+  labels : Map_labels.t;
+  ranked : P.ranked_chunk;
+  chunk_zooms : (float * float) array;
+  sent : bool array;
+}
+
+type pass = {
+  ranking : P.ranking;
+  zooms : (float * float) array;
+  origin : (int * int) array;  (** Per candidate: its chunk and row. *)
+}
+
+type job = {
+  key : int list;
+  base_key : int list;
+  own : pass;
+  pois : pass;
+  base : float;
+  chain : P.chain;
+  poi_chain : P.chain option;
+  created : float;
+  mutable work_ms : float;
+}
+
+type prep = {
+  set_key : int list;
+  own_chunks : (int * Map_labels.t) list;
+  set_chunks : (int * Map_labels.t) list;
+  prep_base : float;
+  kept : (pass * P.chain) option;
+  mutable todo : (int * int * Map_labels.t) list;
+  mutable own_work : P.ranking_work option;
+  mutable poi_work : P.ranking_work option;
+  taken : float;
+  mutable prep_ms : float;
+}
+
+type st = {
+  m : Map_manifest.t;
+  styles : Map_labels.style array;
+  data_url : string;
+  port : port option;
+  ms : measurer;
+  records : record Int_tbl.t;
+  labels : Map_labels.t Int_tbl.t;  (** Read, by chunk. *)
+  stamps : int Int_tbl.t;
+  mutable clock : int;
+  mutable label_bytes : int;
+  loading : unit Int_tbl.t;
+  retry : (float * int) Int_tbl.t;
+  mutable live : live list;
+  chunks : chunk Int_tbl.t;  (** Ranked, by chunk. *)
+  mutable dropped : int list;
+  mutable want : int list;
+  mutable pages_ok : bool;
+  mutable zoom : float;
+  mutable job : job option;
+  mutable prep : prep option;
+  mutable last_own : P.ranking option;
+  mutable last_pois : P.ranking option;
+  mutable shown : (int list * int) option;
+  mutable scheduled : bool;
+  mutable gen : int;
+  (* Statistics. *)
+  mutable busy_ms : float;
+  mutable fetch_ms : float;
+      (** Reading the chunks arriving (inflation apart). *)
+  mutable requests : int;
+  mutable store_reads : int;
+  mutable fetched_bytes : float;
+  mutable decoded : int;
+  mutable candidates_ms : float;
+  mutable order_ms : float;
+  mutable chain_ms : float;
+  mutable new_jobs : int;
+  mutable new_job_ms : float;
+  mutable results : int;
+  mutable result_ms : float;
+  mutable advance_ms : float;
+  mutable stale : int;
+}
+
+let max_in_flight = 6
+let store_reads = 16
+
+(* Read label chunks beyond those of the sets in use: at most this many bytes (twice
+   their stored size, as the page's loader counts them). *)
+let label_cache_bytes = 32 * 1024 * 1024
+
+(* ---- Reading the chunks ---- *)
+
+let wanted_tbl st =
+  let w = Int_tbl.create 512 in
+  List.iter (fun i -> Int_tbl.replace w i ()) st.want;
+  Option.iter
+    (fun (j : job) -> List.iter (fun i -> Int_tbl.replace w i ()) j.key)
+    st.job;
+  Option.iter
+    (fun p -> List.iter (fun i -> Int_tbl.replace w i ()) p.set_key)
+    st.prep;
+  w
+
+let evict st =
+  if st.label_bytes > label_cache_bytes then begin
+    let keep = wanted_tbl st in
+    let l =
+      Int_tbl.fold
+        (fun i _ acc ->
+          if Int_tbl.mem keep i then acc
+          else
+            (Option.value ~default:0 (Int_tbl.find_opt st.stamps i), i) :: acc)
+        st.labels []
+    in
+    let l = List.sort (fun (a, _) (b, _) -> Int.compare a b) l in
+    List.iter
+      (fun (_, i) ->
+        if st.label_bytes > label_cache_bytes then begin
+          Int_tbl.remove st.labels i;
+          Int_tbl.remove st.stamps i;
+          st.label_bytes <-
+            st.label_bytes - (2 * (Int_tbl.find st.records i).length)
+        end)
+      l
+  end
+
+let rec schedule st =
+  if not st.scheduled then begin
+    st.scheduled <- true;
+    (* A message to itself (not setTimeout, clamped to 4 ms when nested): messages from
+       the page queued meanwhile come first. *)
+    ignore
+      (Js.Unsafe.fun_call
+         (Js.Unsafe.js_expr
+            {|(function (f) { var c = new MessageChannel(); c.port1.onmessage = function () { c.port1.close(); f(); }; c.port2.postMessage(0); })|})
+         [| inj (Js.wrap_callback (fun () -> tick st)) |]
+        : Js.Unsafe.any)
+  end
+
+(* A chunk that failed waits 1 s, then 2, 4... up to 30 s; then a tick asks again. *)
+and back_off st i =
+  let _, n = Option.value ~default:(0., 0) (Int_tbl.find_opt st.retry i) in
+  let d = Float.min 30000. (1000. *. (2. ** float n)) in
+  Int_tbl.replace st.retry i (now () +. d, n + 1);
+  ignore
+    (Js.Unsafe.meth_call Js.Unsafe.global "setTimeout"
+       [| inj (Js.wrap_callback (fun () -> schedule st)); num (d +. 10.) |]
+      : Js.Unsafe.any)
+
+(* A chunk's bytes (its own buffer): read, checked, kept. *)
+and receive st i (u8 : Typed_array.uint8Array Js.t) =
+  let t0 = now () in
+  let failed msg =
+    Int_tbl.remove st.loading i;
+    back_off st i;
+    post
+      [
+        ("op", str "error");
+        ("msg", str (Printf.sprintf "label chunk %d: %s" i msg));
+      ]
+  in
+  let keep (l : Map_labels.t) =
+    Int_tbl.remove st.loading i;
+    Int_tbl.replace st.labels i l;
+    st.clock <- st.clock + 1;
+    Int_tbl.replace st.stamps i st.clock;
+    st.label_bytes <- st.label_bytes + (2 * (Int_tbl.find st.records i).length);
+    evict st;
+    schedule st
+  in
+  let s = Typed_array.String.of_uint8Array u8 in
+  let src = Container.source_of_string s in
+  (match Map_labels.stored_version src with
+  | exception Container.Format_error msg -> failed msg
+  | v when v = Map_labels.version_2 -> (
+      match Map_labels.deflated_v2 src with
+      | exception Container.Format_error msg -> failed msg
+      | n, p ->
+          let z = u8##subarray p u8##.length in
+          ignore
+            (Inflate.raw z ~length:n
+            |> Promise.map (fun body ->
+                let t1 = now () in
+                (match
+                   let l =
+                     Map_labels.read_body_v2
+                       ?icons:(Map_manifest.icons_of_classes st.m)
+                       body
+                   in
+                   Map_manifest.check_labels st.m i l;
+                   l
+                 with
+                | l -> keep l
+                | exception Container.Format_error msg -> failed msg);
+                st.fetch_ms <- st.fetch_ms +. (now () -. t1))
+            |> Promise.catch (fun e ->
+                failed ("inflating: " ^ error_text e);
+                Promise.resolve ())))
+  | _ -> (
+      match
+        let l = Map_labels.read src in
+        Map_manifest.check_labels st.m i l;
+        l
+      with
+      | l -> keep l
+      | exception Container.Format_error msg -> failed msg));
+  st.fetch_ms <- st.fetch_ms +. (now () -. t0)
+
+and finish_live st r =
+  r.over <- true;
+  st.live <- List.filter (fun x -> x != r) st.live
+
+and fetch_net st (range : int Chunk_policy.range) =
+  st.requests <- st.requests + 1;
+  List.iter (fun i -> Int_tbl.replace st.loading i ()) range.items;
+  let fail r msg =
+    if not r.over then begin
+      finish_live st r;
+      List.iter
+        (fun i ->
+          Int_tbl.remove st.loading i;
+          back_off st i)
+        range.items;
+      post [ ("op", str "error"); ("msg", str msg) ];
+      schedule st
+    end
+  in
+  match st.port with
+  | Some pt ->
+      let items =
+        Js.array
+          (Array.of_list
+             (List.map
+                (fun i ->
+                  let r = Int_tbl.find st.records i in
+                  inj
+                    (Js.array
+                       [| str r.key; num r.offset; num (float r.length) |]))
+                range.items))
+      in
+      let id = pt.next in
+      let p =
+        port_request pt
+          [
+            ("op", str "fetch");
+            ("url", str st.data_url);
+            ("first", num range.first);
+            ("last", num range.last);
+            ("items", inj items);
+            ("store", inj Js._true);
+          ]
+      in
+      let r =
+        {
+          items = range.items;
+          abort =
+            (fun () ->
+              ignore
+                (Js.Unsafe.meth_call pt.p "postMessage"
+                   [|
+                     inj
+                       (Js.Unsafe.obj
+                          [|
+                            ("op", str "abort");
+                            ("fetch", inj id);
+                            ("id", inj (-1));
+                          |]);
+                   |]
+                  : Js.Unsafe.any));
+          net = true;
+          over = false;
+        }
+      in
+      st.live <- r :: st.live;
+      ignore
+        (p
+        |> Promise.map (fun d ->
+            if not r.over then
+              if present (field d "error") then
+                fail r ("fetching label chunks: " ^ to_string (field d "error"))
+              else begin
+                finish_live st r;
+                st.fetched_bytes <-
+                  st.fetched_bytes +. to_float (field d "bytes");
+                let chunks : Js.Unsafe.any Js.js_array Js.t =
+                  Js.Unsafe.coerce (field d "chunks")
+                in
+                List.iteri
+                  (fun k i ->
+                    let c : Js.Unsafe.any Js.js_array Js.t =
+                      Js.Unsafe.coerce
+                        (Js.Optdef.get (Js.array_get chunks k) (fun () ->
+                             assert false))
+                    in
+                    let b =
+                      Js.Optdef.get (Js.array_get c 1) (fun () -> inj Js.null)
+                    in
+                    if present b then begin
+                      (Int_tbl.find st.records i).stored <- true;
+                      receive st i
+                        (new%js Typed_array.uint8Array_fromBuffer
+                           (Js.Unsafe.coerce b))
+                    end
+                    else begin
+                      Int_tbl.remove st.loading i;
+                      st.stale <- st.stale + 1;
+                      (* Never asked again: the server's file is not the manifest's. *)
+                      Int_tbl.replace st.retry i (infinity, 0);
+                      post
+                        [
+                          ("op", str "error");
+                          ( "msg",
+                            str
+                              (Printf.sprintf
+                                 "label chunk %d: the bytes on the server \
+                                  differ from the manifest"
+                                 i) );
+                        ]
+                    end)
+                  range.items;
+                schedule st
+              end))
+  | None ->
+      let controller = new%js Abort.controller in
+      let r =
+        {
+          items = range.items;
+          abort = (fun () -> controller##abort);
+          net = true;
+          over = false;
+        }
+      in
+      st.live <- r :: st.live;
+      let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
+      init##.headers :=
+        Fetch.headers_of_list
+          [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" range.first range.last) ];
+      init##.signal := controller##.signal;
+      ignore
+        (Fetch.fetch_with_init (Js.string st.data_url) init
+        |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
+            let status = resp##.status in
+            if status <> 206 && status <> 200 then
+              Promise.reject
+                (Promise.error_of_exn
+                   (Failure (Printf.sprintf "%s: HTTP %d" st.data_url status)))
+            else Promise.map (fun b -> (b, status = 200)) resp##arrayBuffer)
+        |> Promise.map (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
+            if not r.over then begin
+              finish_live st r;
+              st.fetched_bytes <- st.fetched_bytes +. float buf##.byteLength;
+              let base = if whole then 0. else range.first in
+              List.iter
+                (fun i ->
+                  let rc = Int_tbl.find st.records i in
+                  receive st i
+                    (new%js Typed_array.uint8Array_inBuffer
+                       buf
+                       (int_of_float (rc.offset -. base))
+                       rc.length))
+                range.items;
+              schedule st
+            end)
+        |> Promise.catch (fun e ->
+            if not r.over then fail r ("fetching label chunks: " ^ error_text e);
+            Promise.resolve ()))
+
+and read_stored st pt i =
+  let rc = Int_tbl.find st.records i in
+  Int_tbl.replace st.loading i ();
+  let r = { items = [ i ]; abort = ignore; net = false; over = false } in
+  st.live <- r :: st.live;
+  ignore
+    (port_request pt
+       [
+         ("op", str "get");
+         ("key", str rc.key);
+         ("length", num (float rc.length));
+       ]
+    |> Promise.map (fun d ->
+        if not r.over then begin
+          finish_live st r;
+          let b = field d "buf" in
+          if present b then begin
+            st.store_reads <- st.store_reads + 1;
+            st.fetched_bytes <- st.fetched_bytes +. float rc.length;
+            receive st i
+              (new%js Typed_array.uint8Array_fromBuffer (Js.Unsafe.coerce b))
+          end
+          else begin
+            (* Gone from the store: from the network. *)
+            rc.stored <- false;
+            Int_tbl.remove st.loading i
+          end;
+          schedule st
+        end))
+
+(* Requests the chunks wanted, neither read nor being read: from the store if there,
+   else by range (coalesced as the page's loader does); nearest to nothing in
+   particular: in the order of the set. *)
+and refill st =
+  let time = now () in
+  let missing =
+    List.filter
+      (fun i ->
+        (not (Int_tbl.mem st.labels i))
+        && (not (Int_tbl.mem st.loading i))
+        && Int_tbl.mem st.records i
+        &&
+        match Int_tbl.find_opt st.retry i with
+        | Some (at, _) -> at <=. time
+        | None -> true)
+      st.want
+  in
+  if not (List.is_empty missing) then begin
+    let from_store, from_net =
+      match st.port with
+      | Some _ ->
+          List.partition (fun i -> (Int_tbl.find st.records i).stored) missing
+      | None -> ([], missing)
+    in
+    (match st.port with
+    | Some pt ->
+        let n = ref (List.length (List.filter (fun r -> not r.net) st.live)) in
+        List.iter
+          (fun i ->
+            if !n < store_reads then begin
+              incr n;
+              read_stored st pt i
+            end)
+          from_store
+    | None -> ());
+    let net = ref (List.length (List.filter (fun r -> r.net) st.live)) in
+    if !net < max_in_flight && not (List.is_empty from_net) then
+      List.iter
+        (fun r ->
+          if !net < max_in_flight then begin
+            incr net;
+            fetch_net st r
+          end)
+        (Chunk_policy.coalesce ~max_length:(1024 * 1024) ~max_gap:(32 * 1024)
+           (List.map
+              (fun i ->
+                let r = Int_tbl.find st.records i in
+                (r.offset, r.length, i))
+              from_net))
+  end
+
+(* ---- Candidates and jobs (as Label_layer) ---- *)
+
+and decode st ~pass i (ch : Map_labels.t) =
+  let m = st.m in
+  let out = ref [] in
+  Array.iter
+    (fun (l : Map_labels.label) ->
+      if
+        l.cls >= 0
+        && l.cls < Array.length st.styles
+        && Map_manifest.class_pass m l.cls = pass
+      then begin
+        let s = st.styles.(l.cls) in
+        let line = s.placement == Line && l.point_count >= 2 in
+        let n = if line then l.point_count else 1 in
+        let xs =
+          Array.init n (fun k ->
+              ch.origin_x +. ch.points.{2 * (l.point_first + k)})
+        in
+        let ys =
+          Array.init n (fun k ->
+              ch.origin_y +. ch.points.{(2 * (l.point_first + k)) + 1})
+        in
+        let c =
+          {
+            P.priority = l.priority;
+            osm_type = l.osm_type;
+            id = l.id;
+            piece = l.piece;
+            cls = l.cls;
+            text = l.text;
+            line;
+            width = 0.;
+            height = 0.;
+            padding = s.padding_px;
+            repeat = s.repeat_px;
+            max_angle = s.max_angle;
+            icon =
+              (match Map_manifest.class_icon m l.cls with
+              | -1 -> 0.
+              | i -> m.extras.icons.(i).icon_px);
+            xs;
+            ys;
+          }
+        in
+        out := (c, (l.min_zoom, l.max_zoom)) :: !out
+      end)
+    ch.labels;
+  let a = Array.of_list (List.rev !out) in
+  let cands = Array.map fst a in
+  let t0 = now () in
+  let order = P.sorted cands in
+  let sort_ms = now () -. t0 in
+  ( {
+      labels = ch;
+      ranked = { P.chunk = i; cands; order };
+      chunk_zooms = Array.map snd a;
+      sent = Array.make (Array.length cands) false;
+    },
+    sort_ms )
+
+and lookup st i (l : Map_labels.t) =
+  match Int_tbl.find_opt st.chunks i with
+  | Some c when c.labels == l -> Some c
+  | _ -> None
+
+and drop_chunks st keep =
+  Int_tbl.filter_map_inplace
+    (fun i c ->
+      if Int_tbl.mem keep i then Some c
+      else begin
+        st.dropped <- i :: st.dropped;
+        None
+      end)
+    st.chunks
+
+and start_prep st key =
+  let m = st.m in
+  let s = List.map (fun i -> (i, Int_tbl.find st.labels i)) key in
+  let base =
+    match s with
+    | (i, _) :: _ -> m.tiers.(Map_manifest.tier_of_chunk m i).min_zoom -. 0.5
+    | [] -> 0.
+  in
+  let ntiers = Array.length m.tiers in
+  let set_chunks, own_chunks =
+    List.partition
+      (fun (i, _) -> Map_manifest.label_tier_of_chunk m i >= ntiers)
+      s
+  in
+  let base_key = List.map fst own_chunks in
+  let kept =
+    match st.job with
+    | Some j when List.equal Int.equal j.base_key base_key && j.base =. base ->
+        Some (j.own, j.chain)
+    | _ -> None
+  in
+  let wanted = Int_tbl.create 512 in
+  List.iter (fun i -> Int_tbl.replace wanted i ()) key;
+  Option.iter
+    (fun (j : job) -> List.iter (fun i -> Int_tbl.replace wanted i ()) j.key)
+    st.job;
+  drop_chunks st wanted;
+  let todo pass l = List.map (fun (i, ch) -> (pass, i, ch)) l in
+  {
+    set_key = key;
+    own_chunks;
+    set_chunks;
+    prep_base = base;
+    kept;
+    todo =
+      (if Option.is_some kept then [] else todo 0 own_chunks)
+      @ todo 1 set_chunks;
+    own_work = None;
+    poi_work = None;
+    taken = now ();
+    prep_ms = 0.;
+  }
+
+and make_chain ?under st ~base (pass : pass) =
+  P.chain ?under ~measure:(measure st.ms st.styles)
+    ~min_size:(min_size st.ms st.styles)
+    ~order:(P.ranking_order pass.ranking)
+    ~base
+    (P.ranking_cands pass.ranking)
+    pass.zooms
+
+and make_job st (p : prep) =
+  let pass_of w chunks =
+    let ranking = P.ranked w in
+    let cs = List.map (fun (i, l) -> (i, Option.get (lookup st i l))) chunks in
+    {
+      ranking;
+      zooms = Array.concat (List.map (fun (_, c) -> c.chunk_zooms) cs);
+      origin =
+        Array.concat
+          (List.map
+             (fun (i, c) ->
+               Array.init (Array.length c.ranked.cands) (fun r -> (i, r)))
+             cs);
+    }
+  in
+  let base = p.prep_base in
+  let own, chain =
+    match p.kept with
+    | Some k -> k
+    | None ->
+        let own = pass_of (Option.get p.own_work) p.own_chunks in
+        (own, make_chain st ~base own)
+  in
+  let pois = pass_of (Option.get p.poi_work) p.set_chunks in
+  let poi_chain =
+    if Array.length pois.zooms = 0 then None
+    else Some (make_chain ~under:chain st ~base pois)
+  in
+  st.last_own <- Some own.ranking;
+  st.last_pois <- Some pois.ranking;
+  let wanted = Int_tbl.create 512 in
+  List.iter (fun i -> Int_tbl.replace wanted i ()) p.set_key;
+  drop_chunks st wanted;
+  {
+    key = p.set_key;
+    base_key = List.map fst p.own_chunks;
+    own;
+    pois;
+    base;
+    chain;
+    poi_chain;
+    created = p.taken;
+    work_ms = 0.;
+  }
+
+and prepare st (p : prep) ~deadline =
+  let t0 = now () in
+  let units = ref 0 in
+  let go () = !units = 0 || now () <. deadline in
+  let rec decode_next () =
+    match p.todo with
+    | (pass, i, l) :: rest when go () ->
+        p.todo <- rest;
+        if Option.is_none (lookup st i l) then begin
+          let td = now () in
+          let c, sort_ms = decode st ~pass i l in
+          Int_tbl.replace st.chunks i c;
+          st.decoded <- st.decoded + 1;
+          st.candidates_ms <- st.candidates_ms +. (now () -. td -. sort_ms);
+          st.order_ms <- st.order_ms +. sort_ms;
+          incr units
+        end;
+        decode_next ()
+    | _ -> ()
+  in
+  decode_next ();
+  if List.is_empty p.todo then begin
+    let tr = now () in
+    let ranked l =
+      List.map (fun (i, ch) -> (Option.get (lookup st i ch)).ranked) l
+    in
+    if Option.is_none p.kept && Option.is_none p.own_work && go () then begin
+      p.own_work <- Some (P.rank ?prev:st.last_own (ranked p.own_chunks));
+      incr units
+    end;
+    if Option.is_none p.poi_work && go () then begin
+      p.poi_work <- Some (P.rank ?prev:st.last_pois (ranked p.set_chunks));
+      incr units
+    end;
+    let merge = function
+      | Some w ->
+          while (not (P.rank_done w)) && go () do
+            ignore (P.rank_step w : bool);
+            incr units
+          done
+      | None -> ()
+    in
+    merge p.own_work;
+    merge p.poi_work;
+    st.order_ms <- st.order_ms +. (now () -. tr)
+  end;
+  let finished = function Some w -> P.rank_done w | None -> false in
+  let ready =
+    List.is_empty p.todo
+    && (Option.is_some p.kept || finished p.own_work)
+    && finished p.poi_work
+  in
+  let job =
+    if ready && go () then begin
+      let tc = now () in
+      let j = make_job st p in
+      st.chain_ms <- st.chain_ms +. (now () -. tc);
+      Some j
+    end
+    else None
+  in
+  p.prep_ms <- p.prep_ms +. (now () -. t0);
+  job
+
+(* ---- Results ---- *)
+
+(* The labels of step [k]: per label placed, its chunk and row, x, y, s and reversed;
+   the candidates the page does not hold yet (measured), their texts and paths. *)
+and send st (j : job) k own_placed poi_placed =
+  let t0 = now () in
+  let n0 = Array.length own_placed and n1 = Array.length poi_placed in
+  let placed = new%js Typed_array.float64Array (6 * (n0 + n1)) in
+  let meta = ref [] and texts = ref [] and xy = ref [] and n_new = ref 0 in
+  let n_xy = ref 0 in
+  let put o v = Typed_array.set placed o (Js.number_of_float v) in
+  let go off (pass : pass) cands (pl : P.placed array) =
+    Array.iteri
+      (fun q (p : P.placed) ->
+        let ci, row = pass.origin.(p.cand) in
+        let o = 6 * (off + q) in
+        put o (float ci);
+        put (o + 1) (float row);
+        put (o + 2) p.x;
+        put (o + 3) p.y;
+        put (o + 4) p.s;
+        put (o + 5) (if p.reversed then 1. else 0.);
+        let ch = Int_tbl.find st.chunks ci in
+        if not ch.sent.(row) then begin
+          ch.sent.(row) <- true;
+          let c : P.candidate = cands.(p.cand) in
+          incr n_new;
+          let np = Array.length c.xs in
+          meta :=
+            [|
+              float ci;
+              float row;
+              float c.priority;
+              float c.osm_type;
+              c.id;
+              float c.piece;
+              float c.cls;
+              (if c.line then 1. else 0.);
+              c.width;
+              c.height;
+              c.padding;
+              c.repeat;
+              c.max_angle;
+              c.icon;
+              (match Pair_tbl.find_opt st.ms.widths (c.cls, c.text) with
+              | Some w -> w
+              | None -> -1.);
+              float np;
+            |]
+            :: !meta;
+          texts := c.text :: !texts;
+          xy := (c.xs, c.ys) :: !xy;
+          n_xy := !n_xy + (2 * np)
+        end)
+      pl
+  in
+  go 0 j.own (P.candidates j.chain) own_placed;
+  Option.iter (fun pc -> go n0 j.pois (P.candidates pc) poi_placed) j.poi_chain;
+  let fields = 16 in
+  let meta_a = new%js Typed_array.float64Array (fields * !n_new) in
+  List.iteri
+    (fun q a ->
+      let o = fields * (!n_new - 1 - q) in
+      Array.iteri
+        (fun f v -> Typed_array.set meta_a (o + f) (Js.number_of_float v))
+        a)
+    !meta;
+  let xy_a = new%js Typed_array.float64Array !n_xy in
+  let o = ref !n_xy in
+  List.iter
+    (fun (xs, ys) ->
+      let np = Array.length xs in
+      o := !o - (2 * np);
+      Array.iteri
+        (fun q x ->
+          Typed_array.set xy_a (!o + (2 * q)) (Js.number_of_float x);
+          Typed_array.set xy_a (!o + (2 * q) + 1) (Js.number_of_float ys.(q)))
+        xs)
+    !xy;
+  let texts_a = Js.array (Array.of_list (List.rev_map Js.string !texts)) in
+  let key_a = new%js Typed_array.int32Array (List.length j.key) in
+  List.iteri
+    (fun q i -> Typed_array.set key_a q (Js.number_of_float (float i)))
+    j.key;
+  let dropped = new%js Typed_array.int32Array (List.length st.dropped) in
+  List.iteri
+    (fun q i -> Typed_array.set dropped q (Js.number_of_float (float i)))
+    st.dropped;
+  st.dropped <- [];
+  (* Eligible labels and points of interest (as Label_layer.apply counts them). *)
+  let z = P.step_zoom ~base:j.base k in
+  let eligible (pass : pass) =
+    let cands = P.ranking_cands pass.ranking in
+    let n = ref 0 and m = ref 0 in
+    Array.iteri
+      (fun i (lo, hi) ->
+        if lo <. z +. P.step && hi >. z then
+          if (cands.(i) : P.candidate).icon >. 0. then incr m else incr n)
+      pass.zooms;
+    (!n, !m)
+  in
+  let e0, f0 = eligible j.own and e1, f1 = eligible j.pois in
+  let count (pl : P.placed array) cands =
+    let n = ref 0 and m = ref 0 in
+    Array.iter
+      (fun (p : P.placed) ->
+        if (cands.(p.cand) : P.candidate).icon >. 0. then incr m else incr n)
+      pl;
+    (!n, !m)
+  in
+  let a0, b0 = count own_placed (P.candidates j.chain) in
+  let a1, b1 =
+    match j.poi_chain with
+    | Some pc -> count poi_placed (P.candidates pc)
+    | None -> (0, 0)
+  in
+  st.results <- st.results + 1;
+  st.result_ms <- st.result_ms +. (now () -. t0);
+  let stats =
+    Js.Unsafe.obj
+      (Array.map
+         (fun (k, v) -> (k, num v))
+         [|
+           ("busyMs", st.busy_ms);
+           ("readMs", st.fetch_ms);
+           ("requests", float st.requests);
+           ("storeReads", float st.store_reads);
+           ("fetchedBytes", st.fetched_bytes);
+           ("decoded", float st.decoded);
+           ("candidatesMs", st.candidates_ms);
+           ("orderMs", st.order_ms);
+           ("chainMs", st.chain_ms);
+           ("newJobs", float st.new_jobs);
+           ("newJobMs", st.new_job_ms);
+           ("results", float st.results);
+           ("resultMs", st.result_ms);
+           ("advanceMs", st.advance_ms);
+           ("measured", float st.ms.measured);
+           ("measureMs", st.ms.measure_ms);
+           ("labelChunks", float (Int_tbl.length st.labels));
+           ("labelBytes", float st.label_bytes);
+           ("rankedChunks", float (Int_tbl.length st.chunks));
+           ( "jobCandidates",
+             float (Array.length (P.ranking_cands j.own.ranking)) );
+           ( "jobPoiCandidates",
+             float (Array.length (P.ranking_cands j.pois.ranking)) );
+           ("jobAgeMs", now () -. j.created);
+           ("stale", float st.stale);
+         |])
+  in
+  post
+    ~transfer:
+      [|
+        inj placed##.buffer;
+        inj meta_a##.buffer;
+        inj xy_a##.buffer;
+        inj key_a##.buffer;
+        inj dropped##.buffer;
+      |]
+    [
+      ("op", str "result");
+      ("gen", inj st.gen);
+      ("key", inj key_a);
+      ("base", num j.base);
+      ("dpr", num st.ms.dpr);
+      ("k", inj k);
+      ("own", inj n0);
+      ("placed", inj placed);
+      ("meta", inj meta_a);
+      ("texts", inj texts_a);
+      ("xy", inj xy_a);
+      ("dropped", inj dropped);
+      ( "counts",
+        inj
+          (Js.array
+             (Array.map
+                (fun v -> num (float v))
+                [| a0 + a1; b0 + b1; e0 + e1; f0 + f1 |])) );
+      ("stats", inj stats);
+    ]
+
+and work st (j : job) ~deadline =
+  let t0 = now () in
+  let continue () = now () <. deadline in
+  let k = P.level ~base:j.base st.zoom in
+  match st.shown with
+  | Some (key, k') when List.equal Int.equal key j.key && k' = k -> ()
+  | _ -> (
+      let r =
+        match j.poi_chain with
+        | None ->
+            Option.map (fun b -> (b, [||])) (P.advance j.chain k ~continue)
+        | Some pc -> (
+            match P.advance pc k ~continue with
+            | None -> None
+            | Some pp ->
+                Option.map
+                  (fun b -> (b, pp))
+                  (P.advance j.chain k ~continue:(fun () -> true)))
+      in
+      let dt = now () -. t0 in
+      j.work_ms <- j.work_ms +. dt;
+      st.advance_ms <- st.advance_ms +. dt;
+      match r with
+      | Some (b, pp) ->
+          st.shown <- Some (j.key, k);
+          send st j k b pp
+      | None -> ())
+
+and pending st =
+  Option.is_some st.prep
+  ||
+  match st.job with
+  | Some j -> (
+      match st.shown with
+      | Some (key, k) ->
+          not
+            (List.equal Int.equal key j.key && k = P.level ~base:j.base st.zoom)
+      | None -> true)
+  | None -> false
+
+and tick st =
+  st.scheduled <- false;
+  let t0 = now () in
+  let deadline = t0 +. 8. in
+  refill st;
+  (* A new set once all its chunks are read (until then the current job goes on). *)
+  if st.pages_ok && List.for_all (fun i -> Int_tbl.mem st.labels i) st.want then begin
+    let same (k : int list) = List.equal Int.equal k st.want in
+    if Option.fold ~none:false ~some:(fun (j : job) -> same j.key) st.job then
+      st.prep <- None
+    else if
+      not (Option.fold ~none:false ~some:(fun p -> same p.set_key) st.prep)
+    then st.prep <- Some (start_prep st st.want)
+  end;
+  (match st.prep with
+  | Some p -> (
+      match prepare st p ~deadline with
+      | Some j ->
+          st.prep <- None;
+          st.job <- Some j;
+          st.new_jobs <- st.new_jobs + 1;
+          st.new_job_ms <- st.new_job_ms +. p.prep_ms
+      | None -> ())
+  | None -> ());
+  (match st.job with
+  | Some j when Option.is_none st.prep -> work st j ~deadline
+  | _ -> ());
+  st.busy_ms <- st.busy_ms +. (now () -. t0);
+  if pending st then schedule st
+
+(* ---- Messages ---- *)
+
+let on_view st (d : Js.Unsafe.any) =
+  st.gen <- st.gen + 1;
+  let dpr = to_float (field d "dpr") and ah = to_int (field d "ah") in
+  if dpr <>. st.ms.dpr || ah <> st.ms.ah then begin
+    (* Every width changes: everything placed is dropped. *)
+    st.ms.dpr <- dpr;
+    st.ms.ah <- ah;
+    st.ms.font <- "";
+    Pair_tbl.reset st.ms.widths;
+    st.job <- None;
+    st.prep <- None;
+    st.shown <- None;
+    st.last_own <- None;
+    st.last_pois <- None;
+    drop_chunks st (Int_tbl.create 1)
+  end;
+  if present (field d "recs") then begin
+    let recs : Typed_array.float64Array Js.t =
+      Js.Unsafe.coerce (field d "recs")
+    in
+    let keys : Js.js_string Js.t Js.js_array Js.t =
+      Js.Unsafe.coerce (field d "keys")
+    in
+    let stored : Typed_array.uint8Array Js.t =
+      Js.Unsafe.coerce (field d "stored")
+    in
+    for q = 0 to keys##.length - 1 do
+      let g o =
+        Js.float_of_number (Typed_array.unsafe_get recs ((3 * q) + o))
+      in
+      Int_tbl.replace st.records
+        (int_of_float (g 0))
+        {
+          offset = g 1;
+          length = int_of_float (g 2);
+          key =
+            Js.to_string
+              (Js.Optdef.get (Js.array_get keys q) (fun () -> Js.string ""));
+          stored = Typed_array.unsafe_get stored q <> 0;
+        }
+    done
+  end;
+  if present (field d "key") then begin
+    let key : Typed_array.int32Array Js.t = Js.Unsafe.coerce (field d "key") in
+    st.want <-
+      List.init key##.length (fun q ->
+          int_of_float (Js.float_of_number (Typed_array.unsafe_get key q)));
+    (* Requests none of whose chunks is wanted any more are aborted. *)
+    let w = wanted_tbl st in
+    List.iter
+      (fun r ->
+        if not (List.exists (fun i -> Int_tbl.mem w i) r.items) then begin
+          finish_live st r;
+          List.iter (fun i -> Int_tbl.remove st.loading i) r.items;
+          r.abort ()
+        end)
+      st.live
+  end;
+  st.pages_ok <- to_bool (field d "pagesOk");
+  st.zoom <- to_float (field d "zoom");
+  schedule st
+
+let state = ref None
+
+let on_init (d : Js.Unsafe.any) =
+  let t0 = now () in
+  let buf : Typed_array.arrayBuffer Js.t =
+    Js.Unsafe.coerce (field d "manifest")
+  in
+  let m =
+    Map_manifest.read
+      (Container.source_of_string (Typed_array.String.of_arrayBuffer buf))
+  in
+  let port_v = field d "port" in
+  let ms = make_measurer () in
+  ms.dpr <- to_float (field d "dpr");
+  ms.ah <- to_int (field d "ah");
+  let st =
+    {
+      m;
+      styles = m.label_classes;
+      data_url = to_string (field d "url");
+      port = (if present port_v then Some (make_port port_v) else None);
+      ms;
+      records = Int_tbl.create 4096;
+      labels = Int_tbl.create 1024;
+      stamps = Int_tbl.create 1024;
+      clock = 0;
+      label_bytes = 0;
+      loading = Int_tbl.create 256;
+      retry = Int_tbl.create 16;
+      live = [];
+      chunks = Int_tbl.create 1024;
+      dropped = [];
+      want = [];
+      pages_ok = false;
+      zoom = 0.;
+      job = None;
+      prep = None;
+      last_own = None;
+      last_pois = None;
+      shown = None;
+      scheduled = false;
+      gen = 0;
+      busy_ms = 0.;
+      fetch_ms = 0.;
+      requests = 0;
+      store_reads = 0;
+      fetched_bytes = 0.;
+      decoded = 0;
+      candidates_ms = 0.;
+      order_ms = 0.;
+      chain_ms = 0.;
+      new_jobs = 0;
+      new_job_ms = 0.;
+      results = 0;
+      result_ms = 0.;
+      advance_ms = 0.;
+      stale = 0;
+    }
+  in
+  state := Some st;
+  post [ ("op", str "inited"); ("ms", num (now () -. t0)) ]
+
+let () =
+  Js.Unsafe.set Js.Unsafe.global (Js.string "onmessage")
+    (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+         let d = field ev "data" in
+         match (to_string (field d "op"), !state) with
+         | "init", _ -> (
+             try on_init d
+             with e ->
+               post
+                 [
+                   ("op", str "error");
+                   ("msg", str ("init: " ^ Printexc.to_string e));
+                 ])
+         | "view", Some st -> on_view st d
+         | _ -> ()));
+  post [ ("op", str "ready"); ("at", num (now ())) ]
