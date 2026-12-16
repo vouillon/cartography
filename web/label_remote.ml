@@ -356,6 +356,8 @@ let take t =
   t.result <- None;
   r
 
+let reset_max t = t.handle_max_ms <- 0.
+
 let stats t =
   Js.Unsafe.obj
     [|

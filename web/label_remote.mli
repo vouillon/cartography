@@ -60,3 +60,6 @@ val take : t -> result option
 val stats : t -> Js.Unsafe.any
 (** For the [__map.labelWorker()] hook: start-up, messages, main-thread time
     handling them, and the worker's own counters (its last result's). *)
+
+val reset_max : t -> unit
+(** Restarts the largest handling time of [stats] (a benchmark's run). *)

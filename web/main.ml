@@ -838,6 +838,8 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                     match Label_layer.remote_stats ll with
                     | Some o -> o
                     | None -> Js.Unsafe.inject Js.null)));
+          set "labelWorkerResetMax"
+            (f (Js.wrap_callback (fun () -> Label_layer.remote_reset_max ll)));
           set "setLabels"
             (f
                (Js.wrap_callback (fun b ->

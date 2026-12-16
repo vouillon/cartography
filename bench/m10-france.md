@@ -9437,9 +9437,11 @@ wasm and in js, from the network and from the store. The main thread's label wor
 load falls from 66–132 ms to 9–21 ms, and during pans its label CPU per frame from
 0.4–1.4 ms to 0.07–0.18 ms (mean). The worker costs 55–83 ms of start-up (wasm), so the
 first labels come later at the smaller views (40–90 ms); the map's geometry completes
-sooner. No frame over 16 ms at normal speed, with or without the worker. Under a 4×
-throttle of the page (the worker cannot be throttled), the zoom drops more frames with the
-worker (23 against 14).
+sooner. At normal speed no frame interval was over 16.7 ms on either path (one frame of
+more than 16 ms of CPU on the main path, none with the worker). Under a 4×
+throttle of the page (the worker cannot be throttled), label CPU per frame falls by about
+3.3 ms at z17, but the zoom drops as many frames with the worker as without (three rounds,
+within their spread).
 
 ### Placements
 
@@ -9503,44 +9505,59 @@ at z14.
 ### Pans and a zoom
 
 The benchmark's warm mode, 480 frames, Paris: the z17 and z19 pans of the section above
-and a zoom from 14 to 18 at 2.3470 E, 48.8590 N. Two rounds. Per frame, main thread.
+and a zoom from 14 to 18 at 2.3470 E, 48.8590 N. Two rounds (a second run of two rounds
+gave the same figures within 0.15 ms). Per frame, main thread. The worker's figures are
+for the bench alone (both walks of the warm mode), read before and after it.
 
-| path | | label CPU, mean (p95, max) | frame CPU, mean (p95) | frames over 16 ms (interval; CPU) | worker results; page handling them, total (max) |
+| path | | label CPU, mean (p95, max) | frame CPU, mean (p95) | frames over 16 ms (interval; CPU) | worker results; page handling them, total (largest) |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| z17 pan | main | 1.42 (4.6, 19.2); 1.27 (4.3, 7.2) | 1.99 (5.3); 1.74 (4.8) | 0; 1 and 0 | |
-| | worker | 0.17 (1.2, 4.7); 0.18 (1.2, 4.8) | 0.63 (1.7); 0.66 (1.7) | 0; 0 | 42; 36, 33 ms (6.5, 5.3) |
-| z19 pan | main | 0.38 (4.0, 6.1); 0.38 (4.0, 5.8) | 0.78 (4.3); 0.78 (4.3) | 0; 0 | |
-| | worker | 0.07 (0.1, 3.3); 0.08 (0.1, 3.5) | 0.45 (0.7); 0.46 (0.6) | 0; 0 | 7; 18, 19 ms (9.3, 9.7) |
-| zoom 14 → 18 | main | 2.02 (5.2, 13.0); 2.05 (5.1, 13.6) | 3.06 (7.1); 3.08 (7.1) | 0; 0 | |
-| | worker | 1.00 (2.5, 9.8); 1.02 (3.1, 10.0) | 2.16 (5.5); 2.16 (5.8) | 0; 0 | 83; 29, 29 ms (1.5, 1.8) |
+| z17 pan | main | 1.39 (4.6, 19.7); 1.28 (4.3, 7.0) | 1.96 (5.2); 1.74 (4.8) | 0; 1 and 0 | |
+| | worker | 0.18 (1.2, 4.7); 0.17 (1.1, 4.8) | 0.68 (1.7); 0.63 (1.6) | 0; 0 | 41, 42; 31 ms (2.7), 31 ms (2.6) |
+| z19 pan | main | 0.37 (4.0, 6.0); 0.37 (4.0, 6.0) | 0.78 (4.3); 0.76 (4.3) | 0; 0 | |
+| | worker | 0.08 (0.1, 3.6); 0.08 (0.1, 3.3) | 0.47 (0.7); 0.46 (0.6) | 0; 0 | 6, 6; 8 ms (2.3), 7 ms (1.7) |
+| zoom 14 → 18 | main | 2.04 (4.9, 13.4); 2.13 (5.1, 13.2) | 3.13 (7.3); 3.24 (7.5) | 0; 0 | |
+| | worker | 1.02 (2.3, 10.0); 1.04 (2.9, 10.1) | 2.12 (5.1); 2.24 (5.7) | 0; 0 | 82, 82; 26 ms (1.4), 27 ms (1.6) |
 
 - Every run held 60 frames a second (interval p99 16.8 ms, none dropped).
-- What remains on the main thread with the worker: handling its results (above) and
-  rasterising the new labels' images (the atlas), the items and their fades. At the zoom
-  that remains 1 ms a frame.
-- The worker worked 0.8 s (z17 pan), 0.26 s (z19) and 0.8 s (zoom) per run (both walks of
-  the warm mode and the first view), decoding 77, 14 and 102 chunks (the main path: 55, 8
-  and 16 in the walks; the worker's count includes the first view, and it decodes again
-  the chunks of a set it dropped).
+- "Label CPU" is the label layer's update and draw in each frame; with the worker, the
+  page handles its results in message tasks between frames, not counted there: spread
+  over the 480 frames, 0.01 to 0.07 ms a frame more. What remains on the main thread:
+  that, and rasterising the new labels' images (the atlas), the items and their fades.
+- The worker worked 0.75 s (z17 pan), 0.17 to 0.19 s (z19) and 0.71 to 0.75 s (zoom) per
+  bench, decoding 55, 4 or 8, and 16 chunks (the main path: 55, 8 and 16).
+- The default path's figures are those of the milestone above on the same map: label
+  CPU 1.39 and 1.28 ms a frame at z17 (1.42 and 1.37 there), 0.37 at z19 (0.38 and 0.41).
+- Placements at the end of each path, settled: the labels on screen are identical
+  between main and worker (257, 74 and 237 labels, both rounds), and so are the numbers
+  of labels and points of interest placed and eligible. The labels drawn in the margin
+  around the view (the raster box, the view and a quarter around it) differ by 5 to 10:
+  main's lie ahead of the pan, the worker's behind it, the box having been made at a
+  different moment (when a step was shown or the view left the box); main differs from
+  itself there between rounds (4 labels at z17).
 
 ### With the page throttled 4×
 
 Chrome's CPU throttling (`Emulation.setCPUThrottlingRate`, rate 4) as a rough stand-in
 for a phone: it slows the page only. Chrome refuses it on a worker target ("Operation is
 only supported for pages, not workers"), so the worker ran at the laptop's full speed:
-these runs flatter the worker. One round.
+these runs flatter the worker.
 
-- Views: first labels 2,115 → 560 ms (Paris z14), 827 → 509 (z17), 895 → 540 (z19), 746 →
-  458 (Luxembourg); the page's label work 204 → 26 ms, 327 → 44, 424 → 66, 296 → 48;
-  placements identical. Handling one result took the page up to 39 ms (z19).
-- Pans: label CPU per frame 4.42 → 1.23 ms (z17), 2.05 → 0.53 (z19); frames over 16 ms of
-  CPU 8 → 6 and 4 → 1; none dropped. One result's handling took up to 26 ms (z17) and 36
-  ms (z19): long tasks of their own.
-- The zoom from 14 to 18: label CPU 7.42 → 5.15 ms a frame, but 23 frames dropped with the
-  worker against 14, and 76 frames over 16 ms of CPU against 70. The main path, throttled,
-  showed 6 placements of the 68 sets it took; with the worker the page showed 59 of 83
-  results, and rasterised their labels. Inferred, not measured apart: the page's
-  remaining work per result (images, items) is what drops frames there.
+- Views (one round): first labels 2,115 → 560 ms (Paris z14), 827 → 509 (z17), 895 → 540
+  (z19), 746 → 458 (Luxembourg); the page's label work 204 → 26 ms, 327 → 44, 424 → 66,
+  296 → 48; placements identical. Handling the view's one result took the page up to 39
+  ms (z19): a long task.
+- Pans (three rounds): label CPU per frame 4.42, 4.31, 4.51 → 1.23, 1.09, 1.14 ms (z17) and
+  2.05, 2.03, 2.07 → 0.53, 0.51, 0.53 (z19); frames over 16 ms of CPU 8, 8, 10 → 6, 4, 2
+  (z17) and 4, 1, 1 → 1, 0, 1 (z19); none dropped. Handling one result during a pan: up to
+  14 ms (z17), 8 ms (z19).
+- The zoom from 14 to 18 (three rounds): label CPU 7.42, 7.28, 7.50 → 5.15, 5.08, 5.27 ms a
+  frame; frames dropped 14, 16, 21 (main) against 23, 7, 25 (worker), frames over 16 ms of
+  CPU 70, 53, 75 against 76, 55, 76: no difference beyond the spread of the rounds. The
+  main path, throttled, showed 6 placements in the walk; with the worker the page showed
+  58 or 59 of 81 or 82 results and rasterised their labels, which keeps its frames as
+  loaded.
+- At the end of each path, settled: the labels on screen identical (as unthrottled; the
+  margin differs by 3 to 39 labels, for the reason above).
 
 ### Builds
 
@@ -9562,14 +9579,17 @@ these runs flatter the worker. One round.
   checks on `web/data`'s version 6 Luxembourg map, as before this change (section
   above). These suites run the default path only; the worker is exercised by the runs
   here, with no page, worker or GL error in any of them.
+- After the hook `labelWorkerResetMax` (for the pans' figures above): `dune build --root .`
+  (all targets, dev) and the release site build exit 0; the pans and the throttled runs
+  above ran on that build.
 
 ### Gaps
 
 - The throttled runs do not slow the worker (Chrome does not allow it); a phone would
   slow both. Not run on a phone.
-- The page handles a result in one task: up to 12 ms at full speed (z19, 3,203 new
-  candidates), up to 39 ms throttled. Splitting it (the candidates over frames) is not
-  done.
+- The page handles a result in one task: up to 12 ms at full speed for a view's first
+  result (z19, 3,203 new candidates), 39 ms throttled; during pans up to 2.7 ms (14 ms
+  throttled). Splitting it (the candidates over frames) is not done.
 - Offline: the worker reads and writes the store's chunks, but the service worker's
   shell list holds what the page loaded, not the worker's own scripts and wasm code
   (fetched by the worker): offline from a cold start, a page with `labelworker=1` would
@@ -9577,5 +9597,13 @@ these runs flatter the worker. One round.
 - The generation sent with each view comes back with each result, but the page does not
   use it: a result is shown if its step is the view's (whatever its set, as the main
   thread keeps the previous set's labels until the new one is placed).
+- No fallback: if the worker cannot start (its script missing, an error at its start),
+  the page fetches no label chunks and shows no labels (it reports the error; the view
+  never settles). Read from the code, not tested.
+- The default path's behaviour is unchanged (measured above), but its sources are not
+  untouched: `Label_layer.update` dispatches, `apply` is split, `Chunk_loader` and `Store`
+  gained the worker's hooks, and `store_worker.js` answers on a port (page messages carry
+  none, so they are answered as before; the store runs above use it). `offline.sh` was not
+  run.
 - Contour labels stay on the page (not in label chunks).
 - One or two rounds per figure, on a laptop shared with other agents.

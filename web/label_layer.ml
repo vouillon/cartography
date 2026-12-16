@@ -1543,3 +1543,6 @@ let remote_stats t =
         ];
       o)
     t.remote
+
+let remote_reset_max t =
+  Option.iter (fun (r, _) -> Label_remote.reset_max r) t.remote

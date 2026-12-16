@@ -203,6 +203,9 @@ val seed_width : t -> cls:int -> string -> float -> unit
 
 val remote_stats : t -> Js_of_ocaml.Js.Unsafe.any option
 
+val remote_reset_max : t -> unit
+(** {!Label_remote.reset_max}, with the worker. *)
+
 val placed : t -> Camera.t -> Js_of_ocaml.Js.Unsafe.any
 (** The labels drawn (placed, not fading out, in the vertex buffer of the last
     layout: near the view): [[text, class name, x, y, line]] with [x, y] the CSS

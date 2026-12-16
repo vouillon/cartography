@@ -1691,19 +1691,23 @@ A change of ratio or atlas height drops everything there (as `Text_atlas.set_dpr
 the page).
 
 **Measured** (`bench/m10-france.md`, "Label placement in a worker"): the same labels
-placed as the main thread at four views (wasm and js, network and store), the widths
-identical; the main thread's label work on a load 66–132 ms → 9–21 ms, its label CPU per
-frame while panning 0.4–1.4 → 0.07–0.18 ms; the worker's start-up 55–83 ms (wasm), so
-the first labels come up to 90 ms later on small views. Its code: 178 kB of js or 240 kB
-of wasm (release).
+placed as the main thread at four views (wasm and js, network and store) and on screen at
+the end of pans and a zoom, the widths identical; the main thread's label work on a load
+66–132 ms → 9–21 ms, its label CPU per frame while panning 0.4–1.4 → 0.07–0.18 ms; the
+worker's start-up 55–83 ms (wasm), so the first labels come up to 90 ms later on small
+views. Its code: 178 kB of js or 240 kB of wasm (release). `__map.labelWorker()` gives
+the worker's start-up, its messages, the page's time handling them and the worker's own
+counters (`labelWorkerResetMax()` restarts the largest handling time); the benchmark
+result counts `framesOver` (frame intervals over 1.05 refresh periods) and `cpuOver16`
+(frames of more than 16 ms of CPU).
 
-**Not done.** The service worker's shell list holds what the page loaded, not the
-worker's own scripts and wasm code (fetched by the worker): offline from a cold start, a
-page with `labelworker=1` would lack its worker (not tested). Chrome's CPU throttling does
-not apply to workers, so the throttled runs slowed the page only. The page handles a
-result in one task (the new candidates, then the step's items and their images): up to
-12 ms at full speed, 39 ms with the page throttled 4×; not split. Contour labels stay on
-the page.
+**Not done.** No fallback: if the worker cannot start, the page shows no labels. The
+service worker's shell list holds what the page loaded, not the worker's own scripts and
+wasm code (fetched by the worker): offline from a cold start, a page with `labelworker=1`
+would lack its worker (not tested). Chrome's CPU throttling does not apply to workers, so
+the throttled runs slowed the page only. The page handles a result in one task (the new
+candidates, then the step's items and their images): up to 12 ms at full speed, 39 ms
+with the page throttled 4×; not split. Contour labels stay on the page.
 
 ## Coded triangles (M6c)
 
