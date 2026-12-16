@@ -1193,6 +1193,11 @@ let js_build =
   | Other s -> String.equal s "js_of_ocaml"
   | _ -> false
 
+(* The label worker compiled to JavaScript (labelworkerjs=1; the page's own target
+   otherwise; compared in bench/m10-france.md). *)
+let worker_js =
+  js_build || Option.equal String.equal (param "labelworkerjs") (Some "1")
+
 (* labelworker=1: the worker started with the page, before the manifest is known
    (labelworkerearly=0: when the map starts, as before). *)
 let label_worker : Label_remote.pre option ref = ref None
@@ -1273,7 +1278,7 @@ let start_map hud url buf ~fetch_ms ~routing =
       Chunk_loader.set_remote_labels loader true;
       let r =
         Label_remote.create ?pre:!label_worker ~manifest:buf m ~data_url
-          ?store:!Offline.store ~js:js_build ~fail:(param "labelworkerfail")
+          ?store:!Offline.store ~js:worker_js ~fail:(param "labelworkerfail")
           ?hold:(Option.bind (param "labelworkerhold") float_of_string_opt)
           ~on_change
           ~on_width:(Label_layer.seed_width ll)
@@ -1425,7 +1430,7 @@ let () =
     && not (is "labelworkerearly" "0")
   then
     label_worker :=
-      Label_remote.prestart ~js:js_build ~fail:(param "labelworkerfail");
+      Label_remote.prestart ~js:worker_js ~fail:(param "labelworkerfail");
   let t0 = now () in
   let guard f x =
     try f x with
