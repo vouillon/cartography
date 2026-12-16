@@ -51,8 +51,12 @@ for c in $CHECKS; do
     *) echo "offline.sh: unknown check $c" >&2; exit 2 ;;
   esac
 done
+# Each set built on its own: one that cannot be (a database missing, or without the
+# tables it needs) is skipped below, not the end of the run.
 if [ -n "${OFFLINE_DBS:-}" ]; then
-  OSM_NG_BUILD_DIR=$BUILD web/test/offline_data.sh $sets
+  for w in $sets; do
+    OSM_NG_BUILD_DIR=$BUILD web/test/offline_data.sh "$w" || echo "offline.sh: data set $w not built (offline_data.sh failed, above)"
+  done
 fi
 # Each set present and current, or skipped.
 ready=
@@ -112,9 +116,10 @@ if regen:
                      'midRoute': [[7.4130, 43.7280], [7.4380, 43.7480]], 'native': f'{packs}/monaco.routing'}
 if os.path.exists(f'{site}/data/luxembourg.rcells'):
     # d: a cap between the first view and route (1.25 MB stored) and the whole path (3.46
-    # MB with format 3 maps and cell packs of format 6, December 16; 4 MB evicted 40
-    # files with the cell packs of format 5, none since).
-    plan['cap'] = {'name': 'luxembourg', 'capMb': 2,'map': 'data/luxembourg.map', 'routing': 'data/luxembourg.rcells',
+    # MB on December 16, under the 4 MB cap of before, which evicted 40 files with cell
+    # packs of format 5: likely the routing chunks of format 6, 7429fca, whose Luxembourg
+    # pack is 39% smaller and a short car route's bytes about half, bench/m10-france.md).
+    plan['cap'] = {'name': 'luxembourg', 'capMb': 2, 'map': 'data/luxembourg.map', 'routing': 'data/luxembourg.rcells',
                    'view': [6.1300, 49.6110, 15], 'route': [[6.1265, 49.6095], [6.1345, 49.6130]], 'profile': 'car',
                    'path': [[6.1100, 49.6000, 15], [6.1500, 49.6200, 15], [6.0900, 49.6150, 15], [6.1700, 49.5900, 15], [5.9800, 49.5000, 14]],
                    'route2': [[5.9700, 49.4950], [5.9900, 49.5050]]}

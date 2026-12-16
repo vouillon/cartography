@@ -129,21 +129,23 @@ routing() {
 for w in $WHAT; do
   problems=
   if [ -z "${OFFLINE_REBUILD:-}" ] && present "$w"; then echo "offline_data.sh: $w current"; continue; fi
+  # The set's database (the assignment ends the script when it is missing).
+  case $w in luxembourg) src=$(db luxembourg) ;; paris) src=$(db idf) ;; regen) src=$(db monaco) ;; esac
   case $w in
     luxembourg)
-      map "$(db luxembourg)" "$DATA/maps" luxembourg
-      routing "$(db luxembourg)" "$DATA/maps/luxembourg.map" "$PACKS/luxembourg" ;;
+      map "$src" "$DATA/maps" luxembourg
+      routing "$src" "$DATA/maps/luxembourg.map" "$PACKS/luxembourg" ;;
     paris)
-      map "$(db idf)" "$DATA/maps/idf" paris
-      routing "$(db idf)" "$DATA/maps/idf/paris.map" "$PACKS/idf" ;;
+      map "$src" "$DATA/maps/idf" paris
+      routing "$src" "$DATA/maps/idf/paris.map" "$PACKS/idf" ;;
     regen)
       for v in 1 2; do
         if [ $v = 1 ]; then kb=16; cell=65536; else kb=8; cell=32768; fi
-        map "$(db monaco)" "$TMP" regen --chunk-kb $kb
+        map "$src" "$TMP" regen --chunk-kb $kb
         "$OSMQ" map-index "$TMP/regen.map" --out "$DATA/regen/v$v" --page-chunks 16 > /dev/null
         mv "$TMP/regen.chunks" "$DATA/regen/v$v/regen.chunks"
         rm -f "$TMP/regen.map" "$TMP/regen.mapidx"
-        [ $v = 1 ] && routing "$(db monaco)" "$DATA/regen/v1/regen.map" "$PACKS/monaco" --max-bytes 65536 --cells 0
+        [ $v = 1 ] && routing "$src" "$DATA/regen/v1/regen.map" "$PACKS/monaco" --max-bytes 65536 --cells 0
         "$CCH" cells "$PACKS/monaco.routing" "$DATA/regen/v$v/regen" --max-bytes $cell --cells 0 > /dev/null
       done ;;
   esac
