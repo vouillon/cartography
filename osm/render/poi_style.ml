@@ -23,7 +23,8 @@ let water = 0x1f5f8b
 let c ?(unnamed = false) group name colour icon =
   { name; group; colour; icon; unnamed }
 
-(* In each group, the rank of a category is its order here. *)
+(* In each group, the rank of a category is its order here. In group 2: transport, then
+   culture and landmarks, then services and lodging; a station before its entrances. *)
 let categories =
   [|
     c 1 "rail_station" transport "rail";
@@ -38,33 +39,33 @@ let categories =
     c 1 "viewpoint" brown "attraction";
     c 1 "townhall" brown "town-hall";
     c 1 "monument" brown "monument";
-    c 2 "subway_entrance" transport "rail-metro";
     c 2 "subway_station" transport "rail-metro";
     c 2 "tram_stop" transport "rail-light";
     c 2 "bus_station" transport "bus";
     c 2 "ferry" transport "ferry";
+    c 2 "theatre" brown "theatre";
+    c 2 "cinema" brown "cinema";
+    c 2 "library" brown "library";
+    c 2 "place_of_worship" grey "place-of-worship";
+    c 2 "gallery" brown "art-gallery";
+    c 2 "manor" brown "castle";
+    c 2 "tower" grey "tower";
     c 2 "school" brown "school";
+    c 2 "pharmacy" health "pharmacy";
+    c 2 "clinic" health "doctor";
     c 2 "police" brown "police";
     c 2 "fire_station" brown "fire-station";
     c 2 "post_office" brown "post";
-    c 2 "pharmacy" health "pharmacy";
-    c 2 "clinic" health "doctor";
     c 2 "supermarket" shop "grocery";
     c 2 "hotel" transport "lodging";
-    c 2 "library" brown "library";
-    c 2 "theatre" brown "theatre";
-    c 2 "cinema" brown "cinema";
-    c 2 "place_of_worship" grey "place-of-worship";
-    c 2 "fuel" brown "fuel";
-    c 2 "civic" brown "town-hall";
-    c 2 "camp_site" transport "campsite";
     c 2 "sports_centre" leisure "pitch";
+    c 2 "civic" brown "town-hall";
+    c 2 "subway_entrance" transport "rail-metro";
+    c 2 "memorial" brown "monument";
+    c 2 "fuel" brown "fuel";
+    c 2 "camp_site" transport "campsite";
     c 2 "parking" ~unnamed:true transport "parking";
     c 2 "information" brown "information";
-    c 2 "gallery" brown "art-gallery";
-    c 2 "manor" brown "castle";
-    c 2 "memorial" brown "monument";
-    c 2 "tower" grey "tower";
     c 2 "saddle" landform "saddle";
     c 2 "waterfall" water "waterfall";
     c 2 "spring" water "water";
