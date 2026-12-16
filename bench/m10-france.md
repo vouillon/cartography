@@ -9640,3 +9640,279 @@ its own, one after the other, under `capped 3G` with the other agents' jobs alon
 22 minutes in all, 253 checks, none failing (`/usr/bin/time -v`: maximum resident
 2,594,120 kB). The parent held 550 MB meanwhile (the unit tests, run before the phases
 then); they now run after them.
+
+## Label worker: towards the default (December 16, 2026)
+
+`labelworker=1` (still off by default) with a fallback, the worker's files offline, the
+loader's order on a fresh page, results handled within the frame and the text atlas's
+images drawn by the worker. Release build, Chrome headless on the laptop (shared with
+other agents: load average 2 to 40 during the runs, noted where it mattered); maps of
+format 3, Paris from `idf-1215` (the database of December 15), Luxembourg from the review
+database. "Main" is the page placing its labels (the default), "worker" the wasm worker,
+"worker-js" the js worker under the wasm page (`labelworkerjs=1`).
+
+In short: the long frames of zooms were the text atlas's drawing (2 to 8 ms a text at a
+ratio of 2.625), on both paths; with the worker drawing the images, the page's label
+time per frame is at most 2.6 to 5 ms unthrottled (phone viewport) and the page,
+throttled 4×, drops fewer frames than the main path. The price: first labels 25 to 60
+ms later from the network, 100 to 140 ms from the store (an image round trip), and
+glyph edges a few pixels different. The default path draws exactly as before (0 pixels
+differ from 80dbde4 at eight views); its loader now reads the view's label chunks after
+its geometry, as the worker does.
+
+### Where the long frames of a zoom came from
+
+The phone (Pixel 8a) dropped more frames with the worker than without during zooms. On
+the laptop, phone viewport (412×915, ratio 2.625), unthrottled, `bench=paris-zoom` and
+`lux-zoom` warm, one round each, the page's label time per frame split by
+`benchdetail=1` (frameLog: placement, applying a result, reading candidates, atlas,
+layout, upload, reset, readback, texts, uploads):
+
+| bench | path | label CPU per frame, mean / p95 / max (ms) | dropped | atlas in the worst frame |
+| :-- | :-- | :-- | --: | :-- |
+| lux-zoom | main | 2.01 / 8.3 / 19.3 | 0 | 13.1 ms (16 texts; readback 11.9) |
+| | worker | 2.09 / 11.7 / 24.0 | 6 | 19.3 ms (12 texts; readback 16.5) |
+| paris-zoom | main | 3.73 / 14.4 / 35.3 | 5 | 16.4 ms (8 texts; readback 14.6), placement 16.4 |
+| | worker | 3.03 / 13.6 / 23.8 | 9 | 19.7 ms (8 texts; readback 15.2) |
+
+The long frames were the text atlas, on both paths: a 2D canvas draws its texts when it
+is read (`getImageData`, before `texSubImage2D`), 2 ms a text at this ratio, up to 8 ms
+for one. The raster budget (4 ms) was checked between texts but the canvas read every
+four, and rasterising ran twice in a frame (after applying, then in `tidy`): 15 to 22 ms
+of atlas in a frame. The upload itself, the worker's results (applying them: at most
+1.7 ms, reading candidates: at most 1 ms) and the layout (usually under 1 ms, up to 11
+ms once) were not the cause. With the worker the page had no placement to do, so it
+rasterised more images per frame, sooner: more long frames than the main path.
+
+### First fixes (results and budget)
+
+- A result replaced before a frame takes it costs only its candidates' registration
+  (`superseded`); a result of before a change of ratio or atlas height is dropped.
+- The worker path's raster budget is the frame's (4 ms less what the frame already
+  rasterised) and the canvas is read after each image.
+
+Same runs: lux-zoom worker 1.90 / 6.7 / 8.9 ms, none dropped; paris-zoom worker 2.72 /
+7.3 / 12.2 ms, 7 dropped. Better, still above the main path's drops on Paris: a single
+text costs up to 8 ms, so no budget between texts keeps a frame short.
+
+### The worker draws the atlas's images
+
+The page keeps the atlas's packing, its passes and evictions; for each new image it
+sends the worker the text, font, halo and size (`Text_atlas.set_drawer`), the worker
+draws it on its `OffscreenCanvas` (the same drawing code, `Text_atlas.draw_text` and
+`draw_icon`), reads it and transfers the pixels; the page uploads them where it packed
+them (at most 1 MB a frame) and the label fades in then. Eviction and reset work as
+before (a reply for a place since evicted is dropped by its sequence number); smoke.sh's
+`luxembourg-m9-evict-worker` runs the 200-row atlas with the worker drawing. Fades stay
+on the page (they follow the items, which the page makes). Same runs:
+
+| bench | path | label CPU per frame, mean / p95 / max (ms) | dropped | worst frame's parts (ms) |
+| :-- | :-- | :-- | --: | :-- |
+| lux-zoom | main | 1.40 / 6.1 / 17.0 | 0 | atlas 15.4 |
+| | worker | 0.46 / 1.3 / 2.6 | 0 | apply 0.7, upload 0.3, layout 1.3 |
+| | worker, page draws | 3.05 / 10.2 / 17.0 | 26 | |
+| paris-zoom | main | 3.18 / 12.7 / 19.9 | 2 | atlas 16.4, placement 11.1 |
+| | worker | 0.73 / 2.2 / 5.1 | 4 | upload 2.0, layout 4.7 |
+| | worker, page draws | 2.52 / 6.9 / 9.5 | 7 | |
+
+The page's label time per frame: at most 2.6 and 5.1 ms (the target: about 5). The
+atlas's evictions on Paris 39 against 30 (images wait for the worker while the view
+moves on), its resets as many (4 and 1; the worker's runs counted one more, emptying
+the atlas when the worker took over the drawing, no longer counted).
+
+The images differ from the page's by a few pixels: at eight views (laptop and phone
+viewports) 14 to 174 pixels of the screenshot differ, by at most 34 of 255, in short
+runs along glyph edges; the labels and their places are identical, and with
+`labelworkerdraw=0` (the page draws) the screenshots are identical. The default path's
+screenshots are identical to those of the commit before (80dbde4) at the eight views.
+
+### Zooms with the page throttled 4×, phone viewport
+
+`bench=paris-zoom` and `lux-zoom`, warm and cold, 3 rounds; the worker unthrottled
+(Chrome refuses CPU throttling on a worker: "Operation is only supported for pages, not
+workers"), so these runs flatter the worker. Load average 4 to 12.
+
+| bench | path | dropped (each round) | max frame (median, ms) | label CPU mean / p95 / max (median, ms) |
+| :-- | :-- | :-- | --: | :-- |
+| lux-zoom warm | main | 4, 2, 13 | 33.4 | 3.77 / 15.0 / 32.5 |
+| | worker | 0, 0, 0 | 16.8 | 1.13 / 2.6 / 6.7 |
+| lux-zoom cold | main | 12, 10, 9 | 50.1 | 3.56 / 13.9 / 30.1 |
+| | worker | 4, 4, 3 | 33.4 | 1.09 / 2.6 / 7.4 |
+| paris-zoom warm | main | 71, 4, 3 | 50.0 | 4.87 / 14.1 / 43.0 |
+| | worker | 32, 0, 0 | 16.8 | 1.52 / 3.8 / 8.3 |
+| paris-zoom cold | main | 22, 28, 376 | 83.4 | 5.41 / 14.9 / 39.9 |
+| | worker | 10, 11, 13 | 33.4 | 1.59 / 4.4 / 8.2 |
+
+With the worker, fewer frames dropped and shorter worst frames than the main path in
+every bench (the first warm Paris round's 32 against 71). No result was superseded or
+stale in these runs.
+
+The same on the final commit, with the js worker too, but with other agents' builds
+running (load average 10 at the start, 35 at the end):
+
+| bench | path | dropped (each round) | max frame (median, ms) | label CPU mean / p95 / max (median, ms) |
+| :-- | :-- | :-- | --: | :-- |
+| lux-zoom warm | main | 19, 11, 7 | 50.0 | 4.51 / 17.1 / 50.3 |
+| | worker | 0, 0, 0 | 16.8 | 1.41 / 3.5 / 10.3 |
+| | worker-js | 316, 0, 0 | 16.8 | 1.19 / 2.8 / 7.8 |
+| lux-zoom cold | main | 550, 6, 1087 | 133.4 | 8.02 / 21.7 / 96.1 |
+| | worker | 326, 4, 959 | 150.0 | 4.56 / 13.5 / 39.6 |
+| | worker-js | 64, 4, 1017 | 83.3 | 2.64 / 7.1 / 19.1 |
+| paris-zoom warm | main | 11, 14, 4 | 66.7 | 5.47 / 14.0 / 52.6 |
+| | worker | 3, 178, 204 | 83.3 | 3.82 / 10.1 / 24.4 |
+| | worker-js | 3, 23, 381 | 66.7 | 2.51 / 6.1 / 14.4 |
+| paris-zoom cold | main | 36, 53, 425 | 83.3 | 5.77 / 16.0 / 61.3 |
+| | worker | 20, 20, 124 | 33.4 | 2.00 / 5.2 / 10.0 |
+| | worker-js | 69, 19, 18 | 33.4 | 2.02 / 5.3 / 16.9 |
+
+The rounds with hundreds of drops come and go with the load (no path has them in every
+round, and every path has some). The worker's two bad warm Paris rounds have
+single operations of 36 to 39 ms (one upload, one layout) that take under 3 ms in the
+other rounds: stalls of the machine, not label work; its label CPU stays below the main
+path's in every bench. Not a clean acceptance run: the clean one is the table above.
+
+### Off screen at the end of pans
+
+At the end of the pans of the earlier section (Paris z17 and z19, the zoom 14 → 18;
+laptop, 2 rounds), then, after the pans, five steps at the same zoom (two further east,
+then three back west past the pan's end), each settled: the labels on screen are
+identical between the paths at every stop, and so is the step placed (2,545, 3,995 and 2,861 labels, in the same order). Off screen the
+drawn labels differ (4 to 28, the nearest 85 px outside the view), as before. Their
+cause, in `Label_layer`: only the labels near a box (the view grown by a quarter on each
+side, made by `rebuild` and `apply_step`) have an item (`near`: within twice their reach
+of the box), and only those within their reach of it are rasterised (`within`); the box
+is made when a step is applied or the view leaves it.
+
+- At the end of the pans the two paths' boxes differ (the last step was applied at a
+  different moment of the pan), and each path's own labels lie nearer its own box
+  (all 127 differing labels of both pans and rounds: a label drawn by main only is
+  nearer main's box than the worker's, and the other way round; the transform from the
+  frame to the screen fitted on the labels both draw).
+- At the end of the zoom the boxes are identical and the steps too, yet 1 to 8 labels
+  differ, 42 to 336 px outside the box: inferred, not traced, labels between their reach
+  and twice their reach of the box, which have an item but are drawn only if their image
+  is already in the atlas from an earlier box (which differs with the history).
+
+Never visible: the view is inside the box (else it is made again), and a label whose text
+reaches into the view is within its reach of the box, so it has an item and an image;
+what is drawn in the view is the step's, the same on both paths.
+
+### Pans of 0.3 of the view without a new label set
+
+Five pans of 0.3 of the view's shorter side from three starts each in Luxembourg-Ville
+and Paris, zooms 16 to 19, laptop (1280×800) and, on Luxembourg, phone (412×915) viewports,
+one round: pans that kept the set of label chunks (of 5):
+
+| | z16 | z17 | z18 | z19 |
+| :-- | :-- | :-- | :-- | :-- |
+| Luxembourg, laptop | 1, 2, 0 | 1, 2, 2 | 1, 2, 3 | 3, 3, 4 |
+| Paris, laptop | 0, 0, 0 | 0, 1, 0 | 0, 0, 2 | 2, 3, 3 |
+| Luxembourg, phone | 2, 3 | 3, 3 | 5 | 5 |
+
+The same on both paths at every start. Below z19, and on Paris at every zoom, most pans
+change the set (the label chunks are small where the data is dense), so the strict check
+(every pan without a new set) does not hold. A hysteresis on the set (keep it while it
+covers the view) would make the labels at a stop depend on the way there: smoke.sh's
+check that the last stop shows the labels of a page opened there would no longer hold.
+Not done; smoke.sh keeps "at least one pan without a new set" at z19 on Luxembourg.
+
+### Start-up
+
+Fresh pages (laptop, 1280×800), from the network (the store emptied) and from the store
+(the store filled, a new page), 3 rounds, the final build (load average 3 to 9). First
+labels: the first frame with a label drawn, ms after navigation start (median, then the
+rounds). "worker-late" starts the worker when the map starts (`labelworkerearly=0`)
+rather than with the page.
+
+| network | main | worker | worker-late | worker-js |
+| :-- | :-- | :-- | :-- | :-- |
+| Paris z14 | 646 (710, 646, 550) | 706 (709, 706, 623) | 657 (657, 771, 640) | 825 (785, 1012, 825) |
+| Paris z17 | 503 (503, 538, 377) | 527 (465, 527, 652) | 561 (507, 561, 721) | 659 (520, 659, 772) |
+| Paris z19 | 406 (405, 406, 526) | 456 (511, 454, 456) | 519 (551, 519, 503) | 643 (643, 685, 560) |
+| Luxembourg-Ville z17 | 381 (386, 381, 374) | 436 (489, 407, 436) | 476 (526, 475, 476) | 567 (666, 567, 503) |
+
+| store | main | worker | worker-late | worker-js |
+| :-- | :-- | :-- | :-- | :-- |
+| Paris z14 | 551 (551, 558, 524) | 663 (777, 663, 594) | 653 (818, 653, 610) | 855 (986, 855, 773) |
+| Paris z17 | 226 (281, 226, 215) | 367 (455, 360, 367) | 398 (398, 399, 370) | 428 (419, 431, 428) |
+| Paris z19 | 261 (270, 261, 242) | 365 (435, 352, 365) | 372 (390, 370, 372) | 434 (499, 434, 424) |
+| Luxembourg-Ville z17 | 211 (226, 206, 211) | 350 (354, 350, 338) | 338 (345, 338, 311) | 409 (409, 434, 297) |
+
+- No label chunk was read before the view's geometry on any path (0 of 25 to 86, every
+  run); the same labels placed on every path at the four views.
+- The worker's first labels come 25 to 60 ms after the main path's from the network,
+  100 to 140 ms from the store. Most of it is the images: the first label is drawn 50
+  ms (store) to 100 ms (network) after the worker's first result is applied (median),
+  the time to ask the worker for the images and upload them, against 3 to 4 ms on the
+  main path, which draws them in the frame that applies the step. The worker is ready
+  62 ms after the page starts (22 ms from the store, its code cached), its `init` 16
+  ms.
+- Starting the worker with the page (the default of `labelworker=1`) rather than with
+  the map: 34 to 63 ms sooner at three views from the network, 49 ms later at Paris z14
+  (within the rounds' spread there); from the store within 31 ms either way.
+- The js worker under the wasm page: ready as soon, its `init` twice as long (33 ms),
+  its first labels 60 to 190 ms after the wasm worker's. Not worth it.
+- The page's label work on a load: 71 to 144 ms (main) against 5 to 9 ms (worker) from
+  the network, 25 to 104 against 2 to 4 from the store.
+
+### The main path's loader order on a slow link
+
+The main path now requests the view's label chunks once its geometry is loaded, or 500
+ms after it stopped being loaded (as the worker reads them). On a slow link (Chrome's
+network emulation: 150 ms latency, 250 kB/s), cold pans of 8 s (Paris z17, Luxembourg
+z16; laptop; 2 rounds), against the commit before this work (80dbde4, "base"):
+
+| pan | path | frames with the view's labels complete during the pan | labels complete after the pan's end | label chunks read |
+| :-- | :-- | :-- | :-- | :-- |
+| Paris z17 | main | 46.8%, 46.8% | 457, 461 ms | 64 |
+| | base | 49.1%, 49.3% | 455, 460 ms | 64 |
+| Luxembourg z16 | main | 57.2%, 56.6% | before the end | 26 |
+| | base | 59.9%, 59.5% | before the end | 26 |
+
+Two to three points fewer frames with the view's labels complete during the pan, the
+same time to complete them after it, the same chunks read, the same labels drawn on
+average (595 against 600, 156 against 156).
+
+### Contour labels
+
+They stay on the page on both paths (`dem=`; `labelStats()`: `contourMs`,
+`contourMaxMs`, `contourTotalMs`, `contourFrames`). Liechtenstein, a pan at z14.4 and a
+zoom from 12.5 to 15, 480 frames, 2 rounds; load average 35 to 42 (other agents'
+builds), so absolute figures are high:
+
+| | path | contour labels per frame, mean (ms) | largest (ms) | other label CPU per frame, mean (ms) |
+| :-- | :-- | :-- | :-- | :-- |
+| laptop, pan | main | 1.71, 1.72 | 17, 20 | 0.11, 0.17 |
+| | worker | 1.66, 1.05 | 12, 8 | 0.07, 0.10 |
+| laptop, zoom | main | 3.42, 2.57 | 34, 22 | 0.68, 0.54 |
+| | worker | 4.20, 2.62 | 30, 24 | 0.41, 0.46 |
+| phone, 4× throttled, pan | main | 5.18, 4.48 | 40, 50 | 1.18, 0.91 |
+| | worker | 5.15, 3.74 | 65, 33 | 0.67, 0.60 |
+| phone, 4× throttled, zoom | main | 10.3, 9.5 | 61, 79 | 2.27, 3.06 |
+| | worker | 10.2, 9.3 | 53, 48 | 3.19, 2.52 |
+
+(The largest is the page's since it started, so it may include the load.) Where there is
+relief, the contour labels cost the page more than the other labels do with the worker,
+several times more during a zoom: the next thing to move, if relief is to be on by
+default.
+
+### Tests
+
+On the final code (860a1cd), each under `capped 3G`, load average 16 to 50:
+`dune build` 0, `dune test --force` 0, `web/test/smoke.sh` 0 (with
+`luxembourg-m9-evict-worker`: 6 evictions, no reset, 290 images drawn by the worker),
+`web/test/chunks.sh` 0 (`order`: 0 label chunks read before the view's geometry on
+fresh pages, every path; `fallback`: start, init, crash, silent and kill, each followed
+by the page's own labels, identical to a page without the worker), `web/test/route.sh`
+0 (Luxembourg skipped: no routing pack in `web/data`), `web/test/offline.sh` 0, run as
+`CHECKS="a b c d f"` then `CHECKS=bench` (the benchmark under SwiftShader: 12 minutes
+at a load of 17, not finished after 45 at a load of 40 to 53, an earlier run), with Paris built from `idf-1215` (`OFFLINE_DBS`): a cold offline
+start and a browser restart with `labelworker=1` show the page's own labels (38 on
+Luxembourg, 44 on Paris), the worker reading 15 and 32 label chunks from the store.
+
+Two failures on the way were data, not code: the Monaco and Liechtenstein packs and
+routing packs in the worktree's `web/data` had been copied from another checkout,
+built from other extracts than the maps (Liechtenstein's routing pack framed at
+(1063793, 5968125), the map at (1063834, 5968158): routing disabled, and `route.sh`
+failed; `chunks.sh`'s equivalence of the Monaco pack and map differed by 0.3 and 1.3%
+of pixels away from edges). Built again from the maps' databases, both pass.
