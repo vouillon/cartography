@@ -214,6 +214,10 @@ let text_width t ~cls text =
       t.measure_ms <- t.measure_ms +. (now () -. t0);
       w
 
+let set_width t ~cls text w =
+  if not (Pair_tbl.mem t.widths (cls, text)) then
+    Pair_tbl.replace t.widths (cls, text) w
+
 let size t ~cls text =
   let w, h = pixel_size t ~cls (text_width t ~cls text) in
   (float w /. t.dpr, float h /. t.dpr)

@@ -52,6 +52,13 @@ val set_dpr : t -> float -> bool
 (** The device pixel ratio to rasterise at; [true] if it changed (the atlas and
     the measures are then reset). *)
 
+val text_width : t -> cls:int -> string -> float
+(** The width of a text as the canvas measures it, device pixels (cached). *)
+
+val set_width : t -> cls:int -> string -> float -> unit
+(** A width measured elsewhere (the label worker), cached as if measured here
+    (unless it already is). *)
+
 val size : t -> cls:int -> string -> float * float
 (** The size of a label's image (text, halo and a margin), CSS pixels: the text
     measured by the canvas (cached), not rasterised. Equal to the entry's [w],

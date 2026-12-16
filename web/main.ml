@@ -832,6 +832,12 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                            ("jobCandidates", float (fst s.job_candidates));
                            ("jobPoiCandidates", float (snd s.job_candidates));
                          |]))));
+          set "labelWorker"
+            (f
+               (Js.wrap_callback (fun () ->
+                    match Label_layer.remote_stats ll with
+                    | Some o -> o
+                    | None -> Js.Unsafe.inject Js.null)));
           set "setLabels"
             (f
                (Js.wrap_callback (fun b ->
@@ -1235,6 +1241,28 @@ let start_map hud url buf ~fetch_ms ~routing =
              gl m)
   in
   if Option.is_none labels then Chunk_loader.set_labels loader false;
+  (* labelworker=1 (prototype, December 16, 2026): the label chunks fetched, decoded and
+     placed by a worker (label_worker.ml), the page drawing what it sends back;
+     labelworkercheck=1: the widths it measured measured again here and compared. *)
+  (match (param "labelworker", labels) with
+  | Some "1", Some ll ->
+      Chunk_loader.set_remote_labels loader true;
+      let js =
+        match Sys.backend_type with
+        | Other s -> String.equal s "js_of_ocaml"
+        | _ -> false
+      in
+      let r =
+        Label_remote.create ~manifest:buf m ~data_url ?store:!Offline.store ~js
+          ~on_change
+          ~on_width:(Label_layer.seed_width ll)
+          ()
+      in
+      Label_layer.set_check_widths ll
+        (match param "labelworkercheck" with Some "1" -> true | _ -> false);
+      Label_layer.set_remote ll r ~source:(fun () ->
+          Chunk_loader.label_request loader)
+  | _ -> ());
   let info =
     Printf.sprintf
       "%s: %.0f kB manifest, %d chunks (%.1f MB) · fetch %.0f ms · read %.1f ms\n\

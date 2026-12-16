@@ -185,6 +185,24 @@ type stats = {
 
 val stats : t -> stats
 
+(** {1 The label worker (prototype, [labelworker=1])} *)
+
+val set_remote : t -> Label_remote.t -> source:(unit -> int list * bool) -> unit
+(** From now on the placements come from the worker: [source ()] gives the
+    loader's label chunks of the view and whether their pages are loaded
+    ({!Chunk_loader.label_request}); {!update} sends them with the zoom and
+    shows each result of the view's step as it shows its own placements (the
+    items, the atlas, the fades and the drawing are the same). *)
+
+val set_check_widths : t -> bool -> unit
+(** The widths the worker sends are measured again by the page and compared
+    (counted in {!remote_stats}), not used. *)
+
+val seed_width : t -> cls:int -> string -> float -> unit
+(** A text width the worker measured (device pixels), given to the atlas. *)
+
+val remote_stats : t -> Js_of_ocaml.Js.Unsafe.any option
+
 val placed : t -> Camera.t -> Js_of_ocaml.Js.Unsafe.any
 (** The labels drawn (placed, not fading out, in the vertex buffer of the last
     layout: near the view): [[text, class name, x, y, line]] with [x, y] the CSS
