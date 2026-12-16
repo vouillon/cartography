@@ -84,6 +84,34 @@ type dash = {
     [dash_w] and [gap_w] version 11, {!Map_manifest}; drawn by the client,
     {!Dash}). *)
 
+type pattern_kind =
+  | Hatch
+      (** Parallel lines [size_px] thick, [spacing_px] apart, at [angle]. *)
+  | Dots  (** Discs [size_px] across, on a grid. *)
+  | Bars
+      (** Short bars along [angle], [size_px] long and [thickness_px] thick, on
+          a grid (wetland tufts). *)
+  | Crosses
+      (** Latin crosses [size_px] tall, [thickness_px] thick, on a grid. *)
+
+type pattern = {
+  kind : pattern_kind;
+  spacing_px : float;
+      (** CSS pixels at an integer zoom ({!Pattern}): between the lines of a
+          hatch (across them), between the columns of a grid. *)
+  row_px : float;  (** Between the rows of a grid; unused by a hatch. *)
+  size_px : float;
+  thickness_px : float;  (** Of bars and crosses; unused otherwise. *)
+  angle : float;
+      (** Degrees, counter-clockwise from east: the direction of the lines of a
+          hatch, of bars. *)
+  stagger : bool;
+      (** A grid's odd rows shifted by half a column (a quincunx). *)
+}
+(** An area pattern (chunked maps of manifest version 13, {!Map_manifest}; drawn
+    by the client, {!Pattern}): marks of the paint's colour drawn over a fill,
+    anchored on the ground. *)
+
 type paint = {
   colour : colour;
   width : width;  (** Unused by fills. *)
@@ -96,6 +124,10 @@ type paint = {
   dash : dash option;
       (** [None]: a solid stroke. Never in a pack ({!to_bytes} refuses it, and
           {!read} gives [None]): packs are drawn solid. *)
+  pattern : pattern option;
+      (** A fill layer that draws only this pattern over the fills below it (the
+          base fill of its class, a layer before it at the same [z]); [None]: a
+          plain fill. Never in a pack, as [dash]. *)
 }
 
 type batch = {
@@ -169,7 +201,7 @@ val opacity : paint -> zoom:float -> float
 (** The fade factor at a zoom (at or above [min_zoom]): 1 without a fade. *)
 
 val to_bytes : t -> bytes
-(** @raise Invalid_argument if a batch has a dash. *)
+(** @raise Invalid_argument if a batch has a dash or a pattern. *)
 
 val read : ?indices:bool -> Container.source -> t
 (** Reads and {!check}s a pack (with [?indices] as for {!check}). The arrays are

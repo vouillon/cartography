@@ -56,12 +56,13 @@ val has_stroke : int -> bool
     as lines. *)
 
 val ornament : layer -> bool
-(** The layer is an ornament: dashes only ([Map_pack.dash.ornament]). *)
+(** The layer is an ornament: dashes only ([Map_pack.dash.ornament]) or an area
+    pattern ([Map_pack.paint.pattern]). *)
 
 val undashed : layer list -> layer list
-(** The layers of a class as drawn without dashes (map packs, format-2 chunked
-    maps: their files have no dashes): the ornaments ([Map_pack.dash.ornament])
-    left out, the other layers solid. *)
+(** The layers of a class as drawn without dashes nor patterns (map packs,
+    format-2 chunked maps: their files have neither): the ornaments left out,
+    the other layers solid. *)
 
 val background : Map_pack.colour
 (** The colour of land where nothing is drawn: neutral. The sea is drawn by the

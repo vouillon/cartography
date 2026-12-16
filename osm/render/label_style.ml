@@ -159,11 +159,13 @@ let area_class cls =
   match Style.name cls with
   | "water" -> Some (index "water")
   | "glacier" -> Some (index "glacier")
-  | "park" | "wood" | "grass" -> Some (index "park")
+  | "park" | "wood" | "grass" | "cemetery" -> Some (index "park")
   | "pedestrian_area" -> Some (index "pedestrian_area")
   | "sand" -> Some (index "beach")
   | "pier" -> Some (index "pier")
-  | "commercial" | "industrial" | "farmland" | "rock" -> Some (index "landuse")
+  | "commercial" | "industrial" | "farmland" | "rock" | "orchard" | "vineyard"
+    ->
+      Some (index "landuse")
   | "building" -> Some (index "building")
   | _ -> None
 

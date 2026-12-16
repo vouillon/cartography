@@ -29,6 +29,13 @@
       same with both decoders), into a second RG32F texture (8 bytes per point
       of those groups, counted in {!bytes}); the stroke shader reads them
       ({!Line_program.draw} [~dash]).
+    - Area patterns ({!Map_format.Map_pack.pattern}, {!Map_format.Pattern}): a
+      pattern layer draws its class's triangles again with a program of its own,
+      whose fragment shader covers each pixel by the pattern's marks at its
+      position on the Mercator plane (from [gl_FragCoord] and the view centre's
+      position in the pattern, computed in float64 per layer): no data per
+      chunk, continuous across chunks and polygons; plain fills keep their
+      shader.
     - A layer with a fade ({!Map_format.Map_pack.opacity}: buildings from zoom
       14) is drawn with its colour's alpha scaled: a uniform, no cost per
       feature. Each chunk's points are relative to its origin: the view centre
@@ -50,13 +57,18 @@ val create :
   ?decoder:decoder ->
   ?dashes:bool ->
   ?dash_fit:bool ->
+  ?patterns:bool ->
+  ?pattern_band:float ->
   Gl.ctx ->
   Map_format.Map_manifest.t ->
   t
 (** [decoder]: default [Direct]. [dashes] (default [true]): the dashed layers
     dashed, else solid and the ornaments left out (no distances computed).
     [dash_fit] (default [true]): a whole number of periods per polyline
-    ({!Map_format.Dash}). *)
+    ({!Map_format.Dash}). [patterns] (default [true]): the pattern layers drawn,
+    else left out; [pattern_band]: the crossfade band of
+    {!Map_format.Pattern.steps} (default its [default_band]; 0: a jump at the
+    half levels). *)
 
 val dash_stats : t -> float * int * int
 (** Since creation: milliseconds computing distances along lines at upload,

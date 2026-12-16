@@ -14,6 +14,18 @@ type dash = {
   ornament : bool;
 }
 
+type pattern_kind = Hatch | Dots | Bars | Crosses
+
+type pattern = {
+  kind : pattern_kind;
+  spacing_px : float;
+  row_px : float;
+  size_px : float;
+  thickness_px : float;
+  angle : float;
+  stagger : bool;
+}
+
 type paint = {
   colour : colour;
   width : width;
@@ -21,6 +33,7 @@ type paint = {
   min_zoom : float;
   fade_zoom : float;
   dash : dash option;
+  pattern : pattern option;
 }
 
 type batch = {
@@ -141,6 +154,8 @@ let paint_floats = 12
 let to_bytes t =
   if Array.exists (fun b -> Option.is_some b.paint.dash) t.batches then
     invalid_arg "Map_pack.to_bytes: a pack has no dashes";
+  if Array.exists (fun b -> Option.is_some b.paint.pattern) t.batches then
+    invalid_arg "Map_pack.to_bytes: a pack has no patterns";
   let f = t.frame in
   let frame = Array1.of_array float64 c_layout (frame_floats f) in
   let n = Array.length t.batches in
@@ -284,6 +299,7 @@ let read ?indices src =
               min_zoom = float 8;
               fade_zoom = float 9;
               dash = None;
+              pattern = None;
             };
         })
   in

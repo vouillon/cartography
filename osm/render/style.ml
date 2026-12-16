@@ -79,6 +79,7 @@ let fill ?(min_zoom = 0.) ?(fade = 0.) ~z colour =
         min_zoom;
         fade_zoom = fade;
         dash = None;
+        pattern = None;
       };
   }
 
@@ -88,7 +89,16 @@ let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ?dash
   {
     pass;
     z;
-    paint = { colour; width; extra_px; min_zoom; fade_zoom = fade; dash };
+    paint =
+      {
+        colour;
+        width;
+        extra_px;
+        min_zoom;
+        fade_zoom = fade;
+        dash;
+        pattern = None;
+      };
   }
 
 (* Dash patterns, CSS pixels at an integer zoom (Map_format.Dash); [widths]: the least
@@ -98,8 +108,55 @@ let dashes ?(round = false) ?(ornament = false) ?widths dash_px gap_px =
   let dash_w, gap_w = Option.value widths ~default:(0., 0.) in
   { dash_px; gap_px; dash_w; gap_w; round; ornament }
 
+(* Area patterns (Map_format.Pattern), CSS pixels at an integer zoom: a fill layer of
+   their own, marks of [colour] over the fill of their class (the layer before, at the
+   same [z]), fading in over half a level from [min_zoom] (below it the areas are
+   small, and marks on them noise). *)
+let pattern ~min_zoom ~z colour pattern =
+  {
+    pass = Fill;
+    z;
+    paint =
+      {
+        colour;
+        width = no_width;
+        extra_px = 0.;
+        min_zoom;
+        fade_zoom = min_zoom +. 0.5;
+        dash = None;
+        pattern = Some pattern;
+      };
+  }
+
+(* Lines [size] thick, [spacing] apart (across them), along [angle] degrees. *)
+let hatch ~angle ~spacing size =
+  {
+    kind = Hatch;
+    spacing_px = spacing;
+    row_px = 0.;
+    size_px = size;
+    thickness_px = 0.;
+    angle;
+    stagger = false;
+  }
+
+(* Marks on a grid of [spacing] by [row], odd rows shifted half a column with
+   [stagger]. *)
+let grid kind ?(stagger = false) ?(angle = 0.) ?(thickness = 0.) ~spacing ~row
+    size =
+  {
+    kind;
+    spacing_px = spacing;
+    row_px = row;
+    size_px = size;
+    thickness_px = thickness;
+    angle;
+    stagger;
+  }
+
 let ornament l =
-  match l.paint.dash with Some { ornament; _ } -> ornament | None -> false
+  Option.is_some l.paint.pattern
+  || match l.paint.dash with Some { ornament; _ } -> ornament | None -> false
 
 let undashed layers =
   List.filter_map
@@ -205,7 +262,12 @@ let class_defs =
       [ fill ~z:20 (hex 0xaad3df) ];
     area "wetland"
       (is "natural" [ "wetland"; "mud"; "shoal" ])
-      [ fill ~min_zoom:10. ~z:21 (hex 0xc8e4d8) ];
+      [
+        fill ~min_zoom:10. ~z:21 (hex 0xc8e4d8);
+        (* Marsh: rows of short blue bars, staggered. *)
+        pattern ~min_zoom:12. ~z:21 (hex ~a:0.7 0x4d8fb8)
+          (grid Bars ~stagger:true ~thickness:1. ~spacing:12. ~row:6. 6.);
+      ];
     area "pier"
       (is "man_made" [ "pier"; "breakwater"; "quay"; "groyne" ])
       [ fill ~z:23 (hex 0xe6e1da) ];
@@ -240,8 +302,7 @@ let class_defs =
          [
            is "leisure"
              [ "park"; "garden"; "playground"; "dog_park"; "golf_course" ];
-           is "landuse" [ "recreation_ground"; "cemetery"; "village_green" ];
-           is "amenity" [ "grave_yard" ];
+           is "landuse" [ "recreation_ground"; "village_green" ];
          ])
       [ fill ~min_zoom:10. ~z:12 (hex 0xc8facc) ];
     area "grass"
@@ -256,10 +317,21 @@ let class_defs =
       [ fill ~min_zoom:10. ~z:14 (hex 0xe4dcd3) ];
     area "sand"
       (is "natural" [ "beach"; "sand" ])
-      [ fill ~min_zoom:10. ~z:14 (hex 0xfff1ba) ];
+      [
+        fill ~min_zoom:10. ~z:14 (hex 0xfff1ba);
+        (* Stipple: fine dots. *)
+        pattern ~min_zoom:14. ~z:14 (hex ~a:0.6 0xc2a25c)
+          (grid Dots ~stagger:true ~spacing:6. ~row:5. 1.2);
+      ];
     area "glacier"
       (is "natural" [ "glacier" ])
-      [ fill ~min_zoom:10. ~z:14 (hex 0xddecec) ];
+      [
+        fill ~min_zoom:10. ~z:14 (hex 0xddecec);
+        (* Light blue lines along the slope's contours, as on topographic maps:
+           horizontal, untied to the ice's flow. *)
+        pattern ~min_zoom:12. ~z:14 (hex ~a:0.5 0x7fb2d4)
+          (hatch ~angle:0. ~spacing:7. 1.);
+      ];
     area "aerodrome"
       (is "aeroway" [ "aerodrome"; "apron"; "helipad" ])
       [ fill ~min_zoom:10. ~z:11 (hex 0xe9e7e2) ];
@@ -268,8 +340,6 @@ let class_defs =
          [
            "farmland";
            "farmyard";
-           "orchard";
-           "vineyard";
            "allotments";
            "greenhouse_horticulture";
            "plant_nursery";
@@ -294,7 +364,13 @@ let class_defs =
       [ fill ~min_zoom:10. ~z:10 (hex 0xebdbe8) ];
     area "military"
       (is "landuse" [ "military" ])
-      [ fill ~min_zoom:10. ~z:11 (hex 0xf5d7d7) ];
+      [
+        fill ~min_zoom:10. ~z:11 (hex 0xf5d7d7);
+        (* Red diagonal hatching, as OSM Carto's: over the landcover inside the area
+           (wood, grass, fields: z 19, under water at 20). *)
+        pattern ~min_zoom:12. ~z:19 (hex ~a:0.45 0xd23c3c)
+          (hatch ~angle:45. ~spacing:8. 1.);
+      ];
     (* Boundaries are areas (relations) drawn by their rings only: never filled. *)
     area "admin_boundary"
       (all
@@ -480,6 +556,35 @@ let class_defs =
       [ stroke ~z:145 (hex 0x4a7fae) (pixels 1.5) ];
     (* The sea pieces of geometry/sea (tagged natural=sea), under everything. *)
     area "sea" (is "natural" [ "sea" ]) [ fill ~z:5 (hex 0xaad3df) ];
+    (* Areas with a pattern of their own, once parts of "park" and "farmland" (December
+       16, 2026): at the end of the table, so that the class ids before them, hence the
+       chunks of the areas they do not hold, do not change, and so that at an equal z
+       they are drawn over the classes they came from (a cemetery in a park, an orchard
+       in farmland). Colours of OSM Carto. *)
+    area "cemetery"
+      (any [ is "landuse" [ "cemetery" ]; is "amenity" [ "grave_yard" ] ])
+      [
+        fill ~min_zoom:10. ~z:12 (hex 0xaacbaf);
+        (* Small crosses, staggered. *)
+        pattern ~min_zoom:15. ~z:12 (hex ~a:0.55 0x52705a)
+          (grid Crosses ~stagger:true ~thickness:1.2 ~spacing:16. ~row:14. 7.);
+      ];
+    area "orchard"
+      (is "landuse" [ "orchard" ])
+      [
+        fill ~min_zoom:10. ~z:10 (hex 0xaedfa3);
+        (* Trees in a quincunx. *)
+        pattern ~min_zoom:14. ~z:10 (hex ~a:0.6 0x5e9a52)
+          (grid Dots ~stagger:true ~spacing:12. ~row:10. 3.5);
+      ];
+    area "vineyard"
+      (is "landuse" [ "vineyard" ])
+      [
+        fill ~min_zoom:10. ~z:10 (hex 0xaedfa3);
+        (* Vines: small dots in close rows. *)
+        pattern ~min_zoom:14. ~z:10 (hex ~a:0.6 0x5e9a52)
+          (grid Dots ~spacing:5. ~row:8. 2.);
+      ];
   |]
 
 let classes = Array.map snd class_defs

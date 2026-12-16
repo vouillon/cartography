@@ -9957,3 +9957,98 @@ document's format 5 figures count the start with the route):
   bicycle on France. That is T's customisation state, for phase 3.
 - France in the browser: not run; its figures are `cch cell-fetch`'s.
 - The phone was not connected.
+
+## Area patterns (December 16, 2026)
+
+Hatching and stippling of areas (section 1 of the style roadmap, "Area hatching and
+stippling"); branch `worktree-agent-af8b600f198a12be6`, base f2d5101. Design and style
+in `web/README.md` ("Area patterns"). Manifest version 13 (an optional section
+`patterns`); versions 11 and 12 read as "no pattern". Another branch may also take 13: the
+number is to be settled at the merge.
+
+**Bytes.** Patterns themselves are in the manifest only: a first build with patterns on
+the existing classes only (wetland, sand, glacier, military) gave `.chunks` and `.mapidx`
+byte-identical to f2d5101's for Monaco, Liechtenstein, Luxembourg and Île-de-France, the
+manifests 568 bytes larger, map packs and format-2 maps identical (but for the data file's
+name in the format-2 `.map`). The three classes split out to carry a pattern (cemetery
+from park, orchard and vineyard from farmland) do change the chunks, as any new class
+does (their polygons are no longer merged with their old class's, and they get a draw
+range of their own); the brief's "bytes unchanged" does not hold for them:
+
+| file | f2d5101 | patterns | change |
+| :-- | --: | --: | --: |
+| monaco.chunks | 201,786 | 201,850 | +64 |
+| liechtenstein.chunks | 2,001,332 | 2,001,844 | +512 |
+| luxembourg.chunks | 30,473,848 | 30,482,872 | +9,024 (0.03%) |
+| idf.chunks | 140,580,964 | 140,591,908 | +10,944 (0.008%) |
+| manifests (each) | 56,904 to 117,960 | | +1,240 |
+| luxembourg.mapidx, idf.mapidx | | | same size, contents differ |
+| monaco.pack (map pack) | 740,408 | 740,664 | +256 |
+| liechtenstein.pack | 7,661,720 | 7,661,976 | +256 |
+| monaco format 2 `.chunks` / `.map` | 681,876 / 25,728 | 681,940 / 26,112 | +64 / +384 |
+
+The last build (the military hatch's z and the orchard and vineyard fills' z changed)
+has the same chunks and indexes as the one before it, byte for byte, in all four
+regions: z is in the manifest only. Peak memory is unchanged (Luxembourg 373 MB before,
+375 MB after; Île-de-France 2.01 GB both). Build times were not measured reliably: runs
+of the same source differ twofold on this shared machine (Île-de-France 38 to 93 s, 81 s
+before; Luxembourg 17.5 s before, 25.6 and 37.3 s after).
+
+Precedence: the classes are first match, the new ones last. Of Luxembourg's 846 and
+Île-de-France's 3,186 cemeteries none carries a tag of a class between park and the end
+(they are all now `cemetery`); of 7,233 and 1,305 orchards and vineyards, the ones with
+another class's tag (scrub, garden, heath, park) keep that class, as before.
+
+**GPU time** (`__map.gpuBench(60)`: GPU timer queries, median of 60 frames, then the
+median of 3 rounds in alternating order; 1280 × 800 at dpr 1, Chrome on the laptop's
+Intel Iris Xe through ANGLE, the real GPU), f2d5101's site, this one, this one with
+`pattern=0`:
+
+| view | f2d5101 | patterns | `pattern=0` |
+| :-- | --: | --: | --: |
+| Père-Lachaise z16 (crosses over most of the view) | 4.98 ms | 4.99 | 4.97 |
+| vineyards near Remich z15 (dots) | 2.33 | 1.90 | 1.72 |
+| Paris z14 | 24.3 | 20.8 | 20.5 |
+| Luxembourg z12 | 8.48 | 8.61 | 9.44 |
+| Villacoublay z14 (an air base: little hatch, below) | 9.63 | 7.75 | 8.25 |
+
+Rounds of one site differ by up to 2.8 ms (Luxembourg z12: 7.7 to 10.5). With and
+without patterns on the same site, the medians are within that spread everywhere: no cost
+of the patterns is measurable. Against f2d5101, Paris z14 is 3.5 ms faster (24.3 against
+20.8 and 20.5; its rounds 23.5 to 25.0 ms, those since 20.1 to 24.2): not a cost, and not from
+the patterns (`pattern=0` is as fast); unexplained. The plain fills' shader is
+unchanged: a pattern is a second draw of its class's triangles with its own program.
+
+**Checks.**
+- `test_map_chunk_v3`, `test_label_order` and `test_label_kept`, which `dune test`
+  skipped (`web/data` was empty then), run on this build's maps: status 0 each.
+- `dune build` and `dune test` (status 0; `test_chunks`: manifest round trips with and
+  without patterns, version 12 read with none, 19 bad manifests refused (values and bytes), the
+  reference arithmetic of `Pattern`: steps, anchoring, nesting across a step, hatch
+  period and share at k 1 and 2.625, horizontal and diagonal).
+- Screenshots of 13 places (vineyards near Remich, orchards, cemeteries of Merl and
+  Notre-Dame and Père-Lachaise, the Waldhof depot, Villacoublay, wetlands, sand) at dpr 1
+  and 2.625, before and after; zoom sweeps in 0.25 steps with 0.49/0.50/0.51 around the
+  half levels; pans across chunk edges at Père-Lachaise. Fixed after the first look: the
+  military hatch was drawn under the woods and grass inside the area (z 11), now over
+  them (z 19, under water).
+- `web/test/chunks.sh`: a suite `patterns` (the Waldhof, Sanem and Diekirch military
+  areas, zooms 16 and 17.4, dpr 1 and 2.625; status 0 with the whole script): on the
+  view's plain pixels (84% of the window at zoom 16, 98% at 17.4: forest tracks cross the
+  others), the hatch's share 12.5 to 12.6% (pattern 12.5%), its period 8.50 px at zoom
+  16 dpr 1 (8.00), 21.25 (21.00) at dpr 2.625, 11.25 (10.56) and 28.25 (27.71) at 17.4,
+  and the same coverage, shifted, after a pan of 40 px (mean difference 0.000). A first
+  version of the suite, which required a window plain at 95% and averaged the spacing,
+  failed on the data (no such window at zoom 16; a missed line at 17.4).
+- `web/test/smoke.sh`: status 0 (with `routing.wasm` and Monaco's and Liechtenstein's
+  routing packs built for it: without them its pack pages fail on the 404s).
+
+**Defect: military airfields.** The air base of Villacoublay is one polygon tagged
+`aeroway=aerodrome` and `landuse=military`: the class `aerodrome`, before `military`,
+takes it (first match), so it gets neither the military fill nor the hatch (it had no
+military fill before either). Only its small neighbours tagged `landuse=military` alone
+are hatched. A class for military aerodromes (the aerodrome's fill and the hatch) before
+`aerodrome` would fix it, at the cost of every later class id; not done.
+
+**Not done.** Extras beyond sand (scree, quarries, allotments and the like): not
+patterned; patterns on lines; marks other than the four kinds (a texture per pattern).

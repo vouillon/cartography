@@ -508,6 +508,7 @@ let synthetic_manifest ~fanout ~counts =
       min_zoom = 3.;
       fade_zoom = 3.25;
       dash = None;
+      pattern = None;
     }
   in
   {
@@ -576,6 +577,173 @@ let as_format3 ?(content_hash = Map_manifest.Blake2b_128) (m : Map_manifest.t) =
   }
 
 let round32 x = Int32.float_of_bits (Int32.bits_of_float x)
+
+(* Version 13: area patterns, on fills, with and without dashes and label sets; older
+   versions read without them; strict validation. *)
+let test_patterns ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
+    (m9 : Map_manifest.t) =
+  let with_pattern ?(layer = 0) q (m : Map_manifest.t) =
+    {
+      m with
+      layers =
+        Array.mapi
+          (fun i (l : Map_manifest.layer) ->
+            if i = layer then { l with paint = { l.paint with pattern = q } }
+            else l)
+          m.layers;
+    }
+  in
+  let hatch =
+    {
+      Map_pack.kind = Hatch;
+      spacing_px = 8.;
+      row_px = 0.;
+      size_px = 1.;
+      thickness_px = 0.;
+      angle = 45.;
+      stagger = false;
+    }
+  in
+  let crosses =
+    {
+      Map_pack.kind = Crosses;
+      spacing_px = 14.;
+      row_px = 14.;
+      size_px = 6.;
+      thickness_px = 1.25;
+      angle = 0.;
+      stagger = true;
+    }
+  in
+  let dash =
+    Some
+      {
+        Map_pack.dash_px = 3.;
+        gap_px = 2.;
+        dash_w = 3.5;
+        gap_w = 2.;
+        round = false;
+        ornament = false;
+      }
+  in
+  let with_dash (m : Map_manifest.t) =
+    {
+      m with
+      layers =
+        Array.mapi
+          (fun i (l : Map_manifest.layer) ->
+            if i = 1 then { l with paint = { l.paint with dash } } else l)
+          m.layers;
+    }
+  in
+  List.iter
+    (fun (name, base, q) ->
+      let m13 = with_pattern (Some q) base in
+      let b = Map_manifest.to_bytes m13 in
+      let r = Map_manifest.read (src_of b) in
+      check
+        ("manifest of version 13 " ^ name ^ ": read back, rewrite identical")
+        (Bytes.get_int32_le b 8 = 13l
+        && r.layers.(0).paint.pattern = Some q
+        && Option.is_none r.layers.(1).paint.pattern
+        && r.layers.(1).paint.dash = base.layers.(1).paint.dash
+        && r.extras = base.extras && r.chunks = m13.chunks
+        && Map_manifest.has_patterns r
+        && Bytes.equal b (Map_manifest.to_bytes r))
+        "differs";
+      (* Its bytes called version 12: read without patterns (the section is not read). *)
+      let b' = Bytes.copy b in
+      Bytes.set_int32_le b' 8 12l;
+      check
+        ("manifest of version 13 " ^ name ^ " called version 12: no pattern")
+        (match Map_manifest.read (src_of b') with
+        | r12 ->
+            (not (Map_manifest.has_patterns r12))
+            && r12.layers.(1).paint.dash = base.layers.(1).paint.dash
+        | exception Container.Format_error _ ->
+            (* Without label sets, version 12 needs... nothing more: it reads. *)
+            false)
+        "")
+    [
+      ("(a hatch, no label sets)", m8, hatch);
+      ("(crosses, label sets)", m9, crosses);
+      ("(a hatch, dashes, label sets)", with_dash m9, hatch);
+    ];
+  check "manifest without patterns: as before (version 8, 9 or 11)"
+    (Bytes.get_int32_le (Map_manifest.to_bytes m8) 8 = 8l
+    && Bytes.get_int32_le (Map_manifest.to_bytes (with_dash m9)) 8 = 11l
+    && Map_manifest.version_of ~patterns:true ~chunk_format:3
+         ~content_hash:Sha256_128 ()
+       = 13
+    && (match
+          Map_manifest.version_of ~patterns:true ~chunk_format:2
+            ~content_hash:Blake2b_128 ()
+        with
+      | _ -> false
+      | exception Invalid_argument _ -> true)
+    && raises (fun () -> Map_manifest.check (with_pattern (Some hatch) m)))
+    "";
+  check "map pack: no pattern written"
+    (match
+       Map_pack.to_bytes
+         {
+           frame = m.frame;
+           background = m.background;
+           classes = m.classes;
+           batches =
+             [|
+               {
+                 cls = 0;
+                 kind = Triangles;
+                 pass = Fill;
+                 z = 1;
+                 first = 0;
+                 count = 0;
+                 paint = { (m.layers.(0).paint) with pattern = Some hatch };
+               };
+             |];
+           fill_xy = f32 [||];
+           fill_idx = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 0;
+           line_xy = f32 [||];
+         }
+     with
+    | _ -> false
+    | exception Invalid_argument _ -> true)
+    "written";
+  let bad_pattern name q =
+    bad ("version 13: " ^ name) (with_pattern (Some q) m8)
+  in
+  bad_pattern "spacing 1" { hatch with spacing_px = 1. };
+  bad_pattern "spacing 300" { hatch with spacing_px = 300. };
+  bad_pattern "size over the spacing" { hatch with size_px = 9. };
+  bad_pattern "size 0" { hatch with size_px = 0. };
+  bad_pattern "nan angle" { hatch with angle = nan };
+  bad_pattern "angle 400" { hatch with angle = 400. };
+  bad_pattern "infinite spacing" { hatch with spacing_px = infinity };
+  bad_pattern "a grid's row 0" { crosses with row_px = 0. };
+  bad_pattern "crosses without thickness" { crosses with thickness_px = 0. };
+  bad_pattern "negative thickness" { hatch with thickness_px = -1. };
+  bad "version 13: a pattern on a stroke"
+    (with_pattern ~layer:1 (Some hatch) m8);
+  (* The section's values, byte by byte: kind, stagger, layer index and order. *)
+  let b = Map_manifest.to_bytes (with_pattern (Some crosses) m8) in
+  let c = Container.read ~magic:Map_manifest.magic ~version:13 (src_of b) in
+  match Container.find c "patterns" with
+  | None -> check "patterns section" false "missing"
+  | Some e ->
+      let set j v =
+        let b' = Bytes.copy b in
+        Bytes.set_int32_le b' (e.offset + (4 * j)) (Int32.bits_of_float v);
+        b'
+      in
+      bad_bytes "version 13: pattern kind 5" (set 1 5.);
+      bad_bytes "version 13: pattern kind 0" (set 1 0.);
+      bad_bytes "version 13: pattern stagger 2" (set 7 2.);
+      bad_bytes "version 13: pattern of layer 2 (of 2)" (set 0 2.);
+      bad_bytes "version 13: pattern of layer -1" (set 0 (-1.));
+      bad_bytes "version 13: pattern of layer 0.5" (set 0 0.5);
+      bad_bytes "version 13: a pattern on the stroke layer 1" (set 0 1.);
+      bad_bytes "version 13: pattern spacing 0" (set 2 0.)
 
 (* Version 10: dashed strokes, with and without the label sets and icons of version 9;
    older versions read without dashes (their spare slots were written 0). Version 11:
@@ -947,9 +1115,9 @@ let test_manifest () =
     && raises (fun () ->
         Map_manifest.check { m with content_hash = Sha256_128 }))
     "accepted";
-  (let b13 = Bytes.copy b8 in
-   Bytes.set_int32_le b13 8 13l;
-   bad_bytes "manifest version 13" b13;
+  (let b14 = Bytes.copy b8 in
+   Bytes.set_int32_le b14 8 14l;
+   bad_bytes "manifest version 14" b14;
    (* Version 8 bytes called version 9: no label sets nor icons. *)
    let b9 = Bytes.copy b8 in
    Bytes.set_int32_le b9 8 9l;
@@ -1045,6 +1213,7 @@ let test_manifest () =
      && Array.length rp.label_tiers = nt + 1)
     "";
   test_dashes ~bad ~bad_bytes m m8 m9;
+  test_patterns ~bad ~bad_bytes m m8 m9;
   let with_extras f = { m9 with extras = f m9.extras } in
   let with_icon f =
     with_extras (fun e -> { e with icons = Array.map f e.icons })
@@ -2668,11 +2837,12 @@ let check_map ?(v3 = false) name db ~tables ~dir =
        (Map_manifest.content_hash_name kind)
        (String.get_int32_le (read_file manifest) 8))
     (m.content_hash = kind && m'.content_hash = kind
-    (* The style's dashes (some in widths): version 11 in format 3, none in format
-       2. *)
+    (* The style's dashes (some in widths) and area patterns: version 13 in format
+       3, neither in format 2. *)
     && Bool.equal (Map_manifest.has_dashes m') v3
     && Bool.equal (Map_manifest.has_dash_widths m') v3
-    && String.get_int32_le (read_file manifest) 8 = if v3 then 11l else 6l)
+    && Bool.equal (Map_manifest.has_patterns m') v3
+    && String.get_int32_le (read_file manifest) 8 = if v3 then 13l else 6l)
     "";
   check
     (name ^ ": the hashes are those of the chunks' prefixes and tails")
@@ -3727,8 +3897,8 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
          (read_file (Filename.concat dir m'.paging.index)));
   check
     (name
-   ^ ": with points of interest, manifest version 12 (label sets merged) read \
-      back")
+   ^ ": with points of interest, manifest version 13 (label sets merged, area \
+      patterns) read back")
     (Map_manifest.complete m' && m'.chunks = m.chunks && m'.extras = m.extras
     && Map_manifest.has_extras m'.extras
     && Map_manifest.has_merged_sets m'.extras
@@ -3736,7 +3906,8 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
          (fun (s : Map_manifest.label_set) ->
            s.set_chunk_bytes = options.poi_label_bytes)
          m'.extras.sets
-    && String.get_int32_le (read_file manifest) 8 = 12l)
+    && Map_manifest.has_patterns m'
+    && String.get_int32_le (read_file manifest) 8 = 13l)
     "";
   check_set_merge name db m' src stats;
   (* A small size (1 kB stored): more chunks, merged from smaller pieces; the data file
@@ -4786,6 +4957,181 @@ let test_dash () =
     (c 0. = 1. && c 16. = 1. && c 1. = 1. && c 4. = 0. && c 2. = 0.)
     ""
 
+(* Area patterns (Pattern): zoom steps and their crossfade, anchoring on the plane
+   (the same coverage of a ground point whatever the view centre, at any zoom), the
+   marks of a step among those of the next, periods and shares, pixel ratios. *)
+let test_pattern () =
+  let close ?(eps = 1e-9) a b = Float.abs (a -. b) <= eps in
+  let hatch =
+    {
+      Map_pack.kind = Hatch;
+      spacing_px = 8.;
+      row_px = 0.;
+      size_px = 1.;
+      thickness_px = 0.;
+      angle = 45.;
+      stagger = false;
+    }
+  in
+  let dots =
+    {
+      hatch with
+      kind = Dots;
+      spacing_px = 10.;
+      row_px = 8.;
+      size_px = 3.;
+      stagger = true;
+      angle = 0.;
+    }
+  in
+  let bars = { dots with kind = Bars; size_px = 6.; thickness_px = 1. } in
+  let crosses =
+    { dots with kind = Crosses; size_px = 6.; thickness_px = 1.2; row_px = 12. }
+  in
+  let steps z = Pattern.steps z in
+  let sum l = List.fold_left (fun a (_, w) -> a +. w) 0. l in
+  check "pattern: zoom steps and crossfade"
+    (steps 15.2 = [ (15., 1.) ]
+    && steps 15.7 = [ (16., 1.) ]
+    && (match steps 15.5 with
+      | [ (15., a); (16., b) ] -> close a 0.5 && close b 0.5
+      | _ -> false)
+    && (match steps 15.45 with
+      | [ (15., a); (16., b) ] -> a > b && close (a +. b) 1.
+      | _ -> false)
+    && List.for_all (fun z -> close (sum (steps z)) 1.) [ 3.; 14.41; 17.59 ]
+    && Pattern.steps ~band:0. 15.5 = [ (16., 1.) ]
+    && Pattern.steps ~band:0. 15.49 = [ (15., 1.) ])
+    "";
+  (* A ground point seen from two view centres far apart (Paris, 2,600 km of pan), at
+     fractional zooms and two pixel ratios: the same coverage at its pixel. *)
+  let x0 = 261_500.123 and y0 = 6_250_300.456 in
+  let anchored p =
+    List.for_all
+      (fun (zoom, dpr) ->
+        let ppu = Mercator.pixels_per_unit ~zoom *. dpr in
+        List.for_all
+          (fun (gx, gy) ->
+            let px = x0 +. gx and py = y0 +. gy in
+            let cov (cx, cy) =
+              Pattern.at p ~dpr ~zoom ~x:cx ~y:cy
+                ((px -. cx) *. ppu, (py -. cy) *. ppu)
+            in
+            close ~eps:1e-4
+              (cov (x0, y0))
+              (cov (x0 -. 1234.567, y0 +. 2_600_000.)))
+          [ (0., 0.); (3.21, -7.7); (101.5, 55.25); (-0.33, 0.71) ])
+      [ (15., 1.); (16.37, 2.625); (17.5, 1.); (18.52, 2.) ]
+  in
+  check "pattern: anchored on the plane (hatch, dots, bars, crosses)"
+    (anchored hatch && anchored dots && anchored bars && anchored crosses)
+    "";
+  (* The marks of a step are among those of the next: at the centre of a line (dot) of
+     step 15, the pattern of step 16 is covered too. *)
+  let nested p (qx, qy) =
+    (* (qx, qy): a mark's centre at step 15 (pattern pixels from the plane's origin);
+       the same ground point at step 16 is at twice those. *)
+    close (Pattern.coverage p ~k:1. (qx, qy)) 1.
+    && close (Pattern.coverage p ~k:1. (2. *. qx, 2. *. qy)) 1.
+  in
+  let s2 = 8. /. Float.sqrt 2. in
+  check "pattern: the marks of a step among those of the next"
+    (nested hatch (3. *. s2 *. -1., 3. *. s2)
+    && nested dots (30., 16.)
+    && nested dots (35., 8.)
+    && nested bars (35., 24.)
+    && nested crosses (25., 12.))
+    "";
+  (* Measured: the hatch's lines crossed along its normal, sampled every 1/16 pixel at
+     k = 1 and k = 2.625: a line every spacing * k device pixels, its share size /
+     spacing. *)
+  let along p ~k =
+    let nx, ny =
+      let a = p.Map_pack.angle *. Float.pi /. 180. in
+      (-.Float.sin a, Float.cos a)
+    in
+    let n = 16 * 400 in
+    let cov =
+      Array.init n (fun i ->
+          let t = float i /. 16. /. k in
+          Pattern.coverage p ~k (13.7 +. (t *. nx), -4.2 +. (t *. ny)))
+    in
+    let starts = ref [] in
+    for i = 1 to n - 1 do
+      if cov.(i) >= 0.5 && cov.(i - 1) < 0.5 then
+        starts := (float i /. 16.) :: !starts
+    done;
+    let starts = List.rev !starts in
+    let period =
+      match (starts, List.rev starts) with
+      | a :: _, b :: _ when List.length starts > 1 ->
+          (b -. a) /. float (List.length starts - 1)
+      | _ -> nan
+    in
+    (period, Array.fold_left ( +. ) 0. cov /. float n)
+  in
+  let ok_hatch ?(hatch = hatch) k =
+    let period, share = along hatch ~k in
+    close ~eps:0.05 period (hatch.spacing_px *. k)
+    && close ~eps:0.01 share (hatch.size_px /. hatch.spacing_px)
+  in
+  (* Also horizontal lines (the glacier's: angle 0, 7 px). *)
+  let level = { hatch with angle = 0.; spacing_px = 7. } in
+  check "pattern: hatch period and share at two pixel ratios"
+    (ok_hatch 1. && ok_hatch 2.625 && ok_hatch ~hatch:level 1.
+    && ok_hatch ~hatch:level 2.625
+    && anchored level)
+    (let p1, s1 = along hatch ~k:1. and p2, s2 = along hatch ~k:2.625 in
+     Printf.sprintf "k 1: period %g share %g; k 2.625: period %g share %g" p1 s1
+       p2 s2);
+  (* Shares of the grids over a whole period (2 rows when staggered), sampled finely:
+     dots pi d^2 / 4 per cell, bars their box, crosses their two boxes less the overlap. *)
+  let share p ~k =
+    let n = 200 in
+    let acc = ref 0. in
+    for i = 0 to n - 1 do
+      for j = 0 to n - 1 do
+        let qx = (float i +. 0.5) /. float n *. p.Map_pack.spacing_px
+        and qy = (float j +. 0.5) /. float n *. 2. *. p.row_px in
+        acc := !acc +. Pattern.coverage p ~k (qx, qy)
+      done
+    done;
+    !acc /. float (n * n)
+  in
+  let cell p = p.Map_pack.spacing_px *. p.row_px in
+  let expect_dots = Float.pi *. 9. /. 4. /. cell dots
+  and expect_bars = 6. /. cell bars
+  and expect_cross =
+    ((6. *. 1.2) +. (4. *. 1.2) -. (1.2 *. 1.2)) /. cell crosses
+  in
+  let near a b = Float.abs (a -. b) <= 0.08 *. b in
+  check "pattern: shares of dots, bars and crosses at k 4 and 2.625"
+    (near (share dots ~k:4.) expect_dots
+    && near (share bars ~k:4.) expect_bars
+    && near (share crosses ~k:4.) expect_cross
+    && near (share dots ~k:2.625) expect_dots
+    && near (share bars ~k:2.625) expect_bars)
+    (Printf.sprintf "dots %g (%g), bars %g (%g), crosses %g (%g)"
+       (share dots ~k:4.) expect_dots (share bars ~k:4.) expect_bars
+       (share crosses ~k:4.) expect_cross);
+  (* Staggered: the odd rows' marks halfway between the even rows' columns. *)
+  check "pattern: staggered rows"
+    (close (Pattern.coverage dots ~k:4. (0., 0.)) 1.
+    && close (Pattern.coverage dots ~k:4. (5., 8.)) 1.
+    && Pattern.coverage dots ~k:4. (0., 8.) = 0.
+    && close (Pattern.coverage { dots with stagger = false } ~k:4. (0., 8.)) 1.
+    )
+    "";
+  (* The phase is small (float32 in the shader) wherever the view is. *)
+  check "pattern: phases reduced by a period"
+    (List.for_all
+       (fun (x, y) ->
+         let hx, hy = Pattern.phase hatch ~ppu:3.7 ~x ~y
+         and gx, gy = Pattern.phase dots ~ppu:3.7 ~x ~y in
+         Float.hypot hx hy < 8. && gx >= 0. && gx < 10. && gy >= 0. && gy < 16.)
+       [ (0., 0.); (-2e7, 2e7); (261_500.7, 6_250_300.1); (-1.5, -1e6) ])
+    ""
+
 (* This process's peak resident memory (Linux), printed after [label]. *)
 let print_peak label =
   try
@@ -4828,6 +5174,7 @@ let () =
       print_peak "phases' parent"
   | None -> ());
   test_dash ();
+  test_pattern ();
   test_chunk_format ();
   test_manifest ();
   test_sha256 ();

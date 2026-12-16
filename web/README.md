@@ -1629,6 +1629,67 @@ from zoom 18) they are capped at 2.2 px, a little above the standard OpenStreetM
 style's 1.3 to 1.6 px (whose footways are dotted, over a light casing), so that a dash
 pattern stays readable without a casing.
 
+### Area patterns (December 16, 2026)
+
+A fill layer may carry a pattern instead of a flat colour (`Map_pack.pattern`): marks of
+the layer's colour (its alpha the pattern's opacity, its `min_zoom` and fade those of
+the pattern) drawn over the fill of its class, a layer just before it at the same z. Four
+kinds, procedural, in CSS pixels at an integer zoom: a hatch (lines `size_px` thick,
+`spacing_px` apart across them, at `angle` degrees), and on a grid of `spacing_px` by
+`row_px` (odd rows shifted half a column when staggered) dots (`size_px` across), bars
+(`size_px` by `thickness_px`, along `angle`: wetland tufts) and Latin crosses. Stored in
+the manifest (version 13: an optional section `patterns`, 8 values per layer with a
+pattern, `map_manifest.mli`), 568 bytes for the four patterns of existing classes, whose
+chunks are unchanged byte for byte. A pattern layer is an ornament (`Style.ornament`):
+map packs and format-2 maps leave it out. The three classes split out to carry one
+(below) change the chunks as any new class does: Luxembourg +9 kB (0.03%),
+Île-de-France +11 kB (0.008%), the manifests +1.2 kB (`bench/m10-france.md`, "Area
+patterns").
+
+**Drawing** (`web/chunk_renderer.ml`, reference `osm/render/format/pattern.mli`): a
+pattern layer draws its class's triangles again with a program of its own (the fill's
+vertex shader, a fragment shader of about 30 lines); plain fills keep their one-line
+shader, so a map without patterns draws exactly as before. The fragment shader takes the
+pixel's offset from the viewport's centre (`gl_FragCoord`), divides it by k (device pixels
+per pattern pixel: dpr × 2^(zoom − step)) and adds the view centre's position in the
+pattern, computed on the CPU in float64 from its Mercator position and reduced by a
+period of the pattern: the marks are anchored on the Mercator plane itself (lines where
+`n·q` is a multiple of the spacing, grid marks at the multiples of the spacing and the
+row), with no data per chunk, so a pattern is continuous across chunks, cells and
+separate polygons, and stays put while panning.
+
+**Zoom.** As dashes: within a zoom step (half a level around an integer) the pattern is
+fixed on the ground, drawn 0.71 to 1.41 times its size; from one step to the next it keeps
+its size on the screen, and since its lattice is anchored at the plane's origin the marks
+of a step are among those of the next (the period on the ground halves): at a half level
+half of them stay put, the others appear between them. Within 0.1 level of a half level
+both steps are drawn, mixed (a crossfade over 0.2 level, `patband=B` to change it, 0 for
+a jump); there the shader evaluates the pattern twice. GPU time: no difference measurable
+with and without patterns (`pattern=0`) nor against the site before them, rounds of one
+site varying more (Père-Lachaise at zoom 16, crosses over most of the view, 4.99 ms
+against 4.97 ms).
+
+**Antialiasing**: each line, bar or disc is covered by a pixel's box filter across it, in
+device pixels (`band(h, d) = clamp(h + 0.5 − d) − clamp(0.5 − h − d)`, the line shader's
+rule): a mark thinner than a pixel is fainter rather than dropped or aliased, and a
+pattern draws alike at dpr 1 and 2.625 (the same share of the area). `pattern=0` leaves
+the pattern layers out (to measure their cost).
+
+**The style** (`osm/render/style.ml`): military areas red diagonal hatching (45°, 8 px,
+1 px, 45% opacity, from zoom 12; drawn over the woods, grass and fields inside the area,
+under water), wetland (and mud, shoals) rows of blue bars (6 × 1 px
+every 12 px, rows 6 px apart, staggered, 70%, from 12), glaciers light blue horizontal
+lines (7 px apart, 1 px, 50%, from 12), sand and beaches a stipple of fine dots (1.2 px,
+6 × 5 px staggered, 60%, from 14). Three classes split out of others to get a pattern
+(and OSM Carto's colours): `cemetery` (`landuse=cemetery`, `amenity=grave_yard`, from
+`park`; #aacbaf, small crosses 7 px tall every 16 × 14 px, staggered, from 15), `orchard`
+and `vineyard` (from `farmland`; #aedfa3; orchards dots of 3.5 px in a quincunx of 12 ×
+10 px, vineyards dots of 2 px in rows 8 px apart, 5 px along them, from 14). The new
+classes are at the end of the style table, so the class ids before them do not change,
+and at an equal z they are drawn over the classes they came from (a cemetery in a park).
+Their labels are those of before (`Label_style.area_class`). Each pattern fades in over
+half a level from its least zoom, below which the areas are small and their marks noise.
+
 ## Labels (M9)
 
 Place names, road names along the roads, water and park names, stored at build time in
@@ -2639,7 +2700,15 @@ track crossing a shattering cell border, sampled along its path at zooms 17, 18 
 2.625: found solid with `dash=0` at 90% of the samples, then dashes and gaps
 alternating with the pattern's share and period (within 0.15 and 25%), none twice its
 length, and every dash at least 2.25 times the track's width long (its pattern has
-dashes of at least 3.5 widths, 2.47 just past a half level, a little less once fitted). The equivalence with M6a runs with `dash=0`.
+dashes of at least 3.5 widths, 2.47 just past a half level, a little less once fitted); a
+hatched military area (`ONLY=patterns`; of eleven points in three areas, the one whose
+100 × 100 window is the most plain with `pattern=0`, its most common colour the fill under
+the hatch, at least 50% of its pixels, measured on those pixels only: the tracks across
+the forest left out), at zooms 16 and 17.4 and dpr 1 and 2.625: the hatch's share
+(within 30%) and period along its normal (within 10% of dpr × 8 × 2^(zoom − step)), and a
+page panned 40 px east showing the same marks 40 px further west on the screen (mean
+coverage difference under 0.04: anchored on the ground). The equivalence with M6a runs with
+`dash=0` and `pattern=0`.
 
 Labels (M9): `test/render/test_labels.ml` (placement independent of the order of the
 candidates, no overlap, priorities, upright and repeated line labels, bent and short
