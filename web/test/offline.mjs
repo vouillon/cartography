@@ -13,7 +13,10 @@
 //      request for map chunks nor routing chunks (server log), and gives the same route.
 //      Measured: cold and warm load times, requests, bytes, store read times.
 //   b  offline: then the server is stopped; the same page, reloaded (and again after a
-//      browser restart on the same profile), gives the same pixels and the same route.
+//      browser restart on the same profile), gives the same pixels and the same route;
+//      and with the label worker (labelworker=1, its script and code cached by the
+//      service worker after an online visit with it): labels from the worker (no
+//      fallback), the same on screen as the page's own.
 //      Control: on a fresh profile with sw=0, the reload with the server stopped fails
 //      (so b's success is the service worker's, not the HTTP cache's).
 //   c  regenerated data: a map and a cell pack in two versions under one name; after the
@@ -357,10 +360,22 @@ async function warmAndOffline(r) {
     else note(`  route = native (${r.native.split('/').pop()}): yes`);
   }
   const warmPixels = await canvas(warm);
+  const onScreen = `__map.labels().filter(l => l[2] >= 0 && l[3] >= 0 && l[2] < innerWidth && l[3] < innerHeight).map(l => l[0] + '|' + l[1] + '|' + Math.round(10 * l[2]) / 10 + '|' + Math.round(10 * l[3]) / 10).sort()`;
   const rb = await warm.ev('__map.storeReadBench(200)');
   note(`  store read latency (page round trip, ${rb.reads} sequential reads of ${kB(rb.meanBytes)} on average): mean ${rb.meanMs.toFixed(2)} ms, ` +
     `p50 ${rb.p50.toFixed(2)}, p90 ${rb.p90.toFixed(2)}, max ${rb.max.toFixed(2)} ms`);
   await warm.detach();
+  // Online with the label worker once: the service worker caches its script and code.
+  const lwq = q + '&labelworker=1';
+  const lwOn = await load(b, lwq, { route: true });
+  if (lwOn.state !== 'ready') fail(`${r.name} a: page with the label worker not ready: ${lwOn.state}`);
+  else {
+    for (let i = 0; i < 100 && !(await lwOn.ev('__map.shellCached')); i++) await sleep(100);
+    const lw = await lwOn.ev('__map.labelWorker()');
+    if (lw.fallback) fail(`${r.name} a: the label worker failed online: ${lw.fallback}`);
+    note(`with the label worker online: ${lw.results} results, shell cached ${await lwOn.ev('__map.shellCached')}`);
+    await lwOn.detach();
+  }
   if (!plan.checks.includes('b')) { await close(b); await stopServer(); return; }
   // b: the server stopped.
   await stopServer();
@@ -381,7 +396,24 @@ async function warmAndOffline(r) {
     if (err.length) fail(`${r.name} b (${round}): errors ${JSON.stringify(err).slice(0, 400)}`);
     note(`offline (${round}): ready ${off.readyMs} ms, settled ${off.settleMs} ms, route ${off.routeMs} ms; manifests from ${origins.join(', ')}; ` +
       `pixels equal to online: ${px.differ === 0} (${px.differ} differ); same route: ${sameRoute(off.route, warm.route)} (${routeText(off.route)}); shell cached ${await off.ev('__map.shellCached')}`);
+    const own = await off.ev(onScreen);
     await off.detach();
+    // The label worker, offline from a cold start (after a browser restart: nothing in
+    // memory, the worker's script and code from the service worker's cache).
+    const lwOff = await load(b, lwq, { route: true });
+    if (lwOff.state !== 'ready') { fail(`${r.name} b (${round}): offline page with the label worker not ready: ${lwOff.state}`); await lwOff.detach(); continue; }
+    const lw = await lwOff.ev('__map.labelWorker()');
+    const got = await lwOff.ev(onScreen);
+    const same = got.length === own.length && got.every((x, i) => x === own[i]);
+    if (!lwOff.settled) fail(`${r.name} b (${round}): offline page with the label worker not settled`);
+    if (lw.fallback || !(lw.results > 0)) fail(`${r.name} b (${round}): the label worker offline: fallback ${lw.fallback}, ${lw.results} results`);
+    if (!got.length) fail(`${r.name} b (${round}): no label from the worker offline`);
+    if (!same) fail(`${r.name} b (${round}): the worker's labels offline differ from the page's: ${got.filter((x) => !own.includes(x)).slice(0, 3)} / ${own.filter((x) => !got.includes(x)).slice(0, 3)}`);
+    const lwErr = await realErrors(lwOff, true);
+    if (lwErr.length) fail(`${r.name} b (${round}): label worker page errors ${JSON.stringify(lwErr).slice(0, 400)}`);
+    note(`  with the label worker (${round}): ready ${lwOff.readyMs} ms, settled ${lwOff.settleMs} ms; worker started in ${lw.readyMs?.toFixed(0)} ms, ` +
+      `${lw.results} results, ${lw.worker ? lw.worker.storeReads : '?'} label chunks from the store; ${got.length} labels on screen, the same as the page's own: ${same}`);
+    await lwOff.detach();
   }
   await close(b);
   rmSync(profile, { recursive: true, force: true });
