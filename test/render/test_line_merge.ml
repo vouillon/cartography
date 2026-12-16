@@ -551,6 +551,9 @@ let test_classifier () =
       [
         ("footway", "sidewalk"); ("highway", "service"); ("service", "driveway");
       ];
+      [
+        ("footway", "sidewalk"); ("highway", "footway"); ("service", "driveway");
+      ];
       [ ("highway", "service"); ("service", "parking_aisle") ];
       [ ("highway", "primary"); ("tunnel", "yes") ];
       [ ("highway", "path") ];

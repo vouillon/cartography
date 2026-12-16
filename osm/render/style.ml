@@ -383,12 +383,14 @@ let class_defs =
        than squares or dots (Map_format.Dash). *)
     (* Pavements and crossings (footway=sidewalk, crossing, traffic_island): in dense
        cities every street has two, so at zoom 17 they covered central Paris with
-       dashes along every street. Drawn as footways, but from zoom 17.5, fading in to
-       full colour at 18 (no pop while zooming); no label (Label_style). *)
+       dashes along every street. Drawn as footways, but from zoom 18; no label
+       (Label_style). Not faded in (from 17.5 to 18, as buildings): a dashed stroke at
+       partial opacity draws a darker bead at every bend, where the round joins of
+       consecutive segments overlap. *)
     line "sidewalk"
       (all [ is "highway" [ "footway"; "path" ]; pavement; not_ in_tunnel ])
       [
-        stroke ~min_zoom:17.5 ~fade:18. ~z:50
+        stroke ~min_zoom:18. ~z:50
           ~dash:(dashes ~widths:(3.5, 2.) 3. 2.)
           (hex 0xfa8072)
           (metres 1.5 ~min_px:0.8 ~max_px:2.2);
@@ -619,6 +621,10 @@ let build_line_classifier kc vc =
   in
   let hw_tunnel = make_val_map "highway" [ ("tunnel", "yes") ] in
   let hw_pavement = make_val_map "highway" [ ("footway", "sidewalk") ] in
+  let hw_pavement_service_minor =
+    make_val_map "highway"
+      [ ("footway", "sidewalk"); ("service", "parking_aisle") ]
+  in
   let rw_normal = make_val_map "railway" [] in
   let rw_tunnel = make_val_map "railway" [ ("tunnel", "yes") ] in
   let ww_normal = make_val_map "waterway" [] in
@@ -657,14 +663,17 @@ let build_line_classifier kc vc =
       if !v_hw >= 0 then
         let tbl =
           if tun then hw_tunnel
-          else if
-            !v_svc >= 0 && (!v_svc = v_parking_aisle || !v_svc = v_driveway)
-          then hw_service_minor
-          else if
-            !v_fw >= 0
-            && (!v_fw = v_sidewalk || !v_fw = v_crossing || !v_fw = v_island)
-          then hw_pavement
-          else hw_normal
+          else
+            let svc_minor =
+              !v_svc >= 0 && (!v_svc = v_parking_aisle || !v_svc = v_driveway)
+            and pavement =
+              !v_fw >= 0
+              && (!v_fw = v_sidewalk || !v_fw = v_crossing || !v_fw = v_island)
+            in
+            if svc_minor && pavement then hw_pavement_service_minor
+            else if svc_minor then hw_service_minor
+            else if pavement then hw_pavement
+            else hw_normal
         in
         map_find tbl !v_hw
       else -1
