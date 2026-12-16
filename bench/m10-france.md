@@ -9770,6 +9770,33 @@ round, and every path has some). The worker's two bad warm Paris rounds have
 single operations of 36 to 39 ms (one upload, one layout) that take under 3 ms in the
 other rounds: stalls of the machine, not label work; its label CPU stays below the main
 path's in every bench. Not a clean acceptance run: the clean one is the table above.
+Once more at a load of 40 to 44 (every path dropping hundreds of frames): the worker
+dropped fewer frames than the main path in 11 of the 12 rounds of the four benches, its
+median worst frame shorter in all four (100 to 167 ms against 117 to 233), its label CPU
+per frame lower (mean 5.2 to 7.4 ms against 8.4 to 9.8). And at a load of 7 to 14:
+
+| bench | path | dropped (each round) | max frame (median, ms) | label CPU mean / p95 / max (median, ms) |
+| :-- | :-- | :-- | --: | :-- |
+| lux-zoom warm | main | 44, 302, 26 | 66.6 | 5.42 / 19.3 / 60.5 |
+| | worker | 114, 227, 0 | 83.3 | 3.07 / 10.0 / 25.0 |
+| | worker-js | 21, 301, 0 | 50.0 | 2.54 / 7.4 / 13.2 |
+| lux-zoom cold | main | 45, 485, 13 | 66.7 | 5.21 / 19.9 / 42.3 |
+| | worker | 39, 183, 6 | 66.7 | 2.23 / 6.2 / 13.9 |
+| | worker-js | 87, 127, 5 | 66.6 | 3.09 / 10.1 / 23.7 |
+| paris-zoom warm | main | 108, 122, 45 | 100.0 | 7.02 / 17.8 / 70.8 |
+| | worker | 55, 8, 22 | 33.5 | 2.94 / 8.0 / 16.8 |
+| | worker-js | 11, 353, 257 | 100.0 | 4.33 / 10.7 / 25.0 |
+| paris-zoom cold | main | 63, 277, 124 | 100.0 | 7.28 / 21.1 / 69.6 |
+| | worker | 79, 49, 30 | 66.7 | 2.82 / 7.8 / 16.0 |
+| | worker-js | 25, 453, 56 | 50.1 | 3.08 / 9.0 / 21.8 |
+
+The wasm worker dropped fewer frames than the main path in 10 of the 12 rounds (in all,
+812 against 1,654), more in two (114 against 44 on the first warm Luxembourg round, 79
+against 63 on the first cold Paris one), and its median worst frame is longer once
+(warm Luxembourg, 83 against 67 ms). Its label CPU per frame is about half the main
+path's, its maximum a quarter to a third, in every bench. So the acceptance holds on
+the clean run of the earlier table and on the totals here, not round by round on a
+loaded machine.
 
 ### Off screen at the end of pans
 
@@ -9815,6 +9842,64 @@ change the set (the label chunks are small where the data is dense), so the stri
 covers the view) would make the labels at a stop depend on the way there: smoke.sh's
 check that the last stop shows the labels of a page opened there would no longer hold.
 Not done; smoke.sh keeps "at least one pan without a new set" at z19 on Luxembourg.
+
+### Pans and a zoom, laptop, unthrottled and throttled
+
+The earlier section's benchmarks (1280×800, Paris: a pan at z17, one at z19, the zoom
+from 14 to 18; warm) on the final code, with the js worker, the page unthrottled (3
+rounds, load average 40), throttled 4× (2 rounds, load 39 to 20) and 6× (2 rounds, load
+20 to 14). Chrome does not throttle workers (it refuses: "Operation is only supported
+for pages, not workers"), so the worker runs at full speed in the throttled runs.
+Label CPU per frame mean / p95 / max (median of the rounds, ms), frame CPU mean, frames
+dropped and frames over 16 ms of CPU (each round):
+
+| | path | label CPU | frame CPU | dropped | over 16 ms |
+| :-- | :-- | :-- | --: | :-- | :-- |
+| z17 pan, 1× | main | 5.94 / 11.8 / 31.4 | 8.25 | 21, 9, 5 | 34, 22, 22 |
+| | worker | 1.17 / 9.6 / 19.2 | 3.72 | 7, 0, 0 | 21, 6, 18 |
+| | worker-js | 0.97 / 7.9 / 22.1 | 3.35 | 6, 1, 2 | 16, 10, 15 |
+| z19 pan, 1× | main | 2.73 / 9.9 / 24.6 | 4.77 | 3, 0, 0 | 14, 6, 9 |
+| | worker | 0.46 / 2.0 / 20.5 | 2.53 | 0, 0, 1 | 4, 3, 4 |
+| | worker-js | 0.46 / 1.7 / 23.0 | 2.43 | 0, 0, 0 | 6, 4, 6 |
+| zoom, 1× | main | 8.69 / 13.6 / 29.9 | 15.35 | 205, 199, 144 | 146, 136, 89 |
+| | worker | 4.76 / 9.8 / 21.2 | 12.23 | 238, 205, 140 | 124, 107, 69 |
+| | worker-js | 4.61 / 9.7 / 17.4 | 11.82 | 218, 195, 147 | 115, 96, 72 |
+| z17 pan, 4× | main | 8.11 / 24.2 / 44.2 | 18.65 | 316, 190 | 280, 198 |
+| | worker | 4.20 / 30.0 / 70.1 | 14.95 | 199, 183 | 142, 144 |
+| | worker-js | 3.09 / 21.4 / 70.6 | 13.27 | 134, 146 | 114, 134 |
+| z19 pan, 4× | main | 5.89 / 19.7 / 36.8 | 13.82 | 170, 106 | 178, 127 |
+| | worker | 1.42 / 6.7 / 56.1 | 9.92 | 58, 73 | 61, 79 |
+| | worker-js | 1.48 / 6.8 / 67.2 | 10.05 | 52, 71 | 52, 83 |
+| zoom, 4× | main | 13.87 / 23.0 / 47.9 | 37.00 | 851, 703 | 462, 455 |
+| | worker | 11.71 / 22.6 / 49.4 | 35.74 | 964, 504 | 445, 361 |
+| | worker-js | 10.90 / 22.0 / 43.7 | 33.60 | 816, 531 | 429, 360 |
+| z17 pan, 6× | main | 9.15 / 27.9 / 58.1 | 21.44 | 377, 339 | 278, 275 |
+| | worker | 5.12 / 36.3 / 69.6 | 17.00 | 265, 251 | 171, 166 |
+| | worker-js | 4.38 / 34.0 / 60.5 | 14.02 | 244, 89 | 165, 91 |
+| z19 pan, 6× | main | 6.10 / 19.9 / 39.1 | 13.43 | 92, 112 | 114, 135 |
+| | worker | 1.20 / 6.8 / 51.1 | 7.16 | 3, 46 | 9, 53 |
+| | worker-js | 1.09 / 5.9 / 46.6 | 6.43 | 3, 29 | 6, 32 |
+| zoom, 6× | main | 12.61 / 21.5 / 37.8 | 30.41 | 275, 791 | 254, 472 |
+| | worker | 8.39 / 16.6 / 29.1 | 21.34 | 168, 353 | 237, 309 |
+| | worker-js | 12.85 / 26.5 / 55.8 | 36.07 | 1134, 372 | 456, 351 |
+
+With the machine this loaded the drops are mostly the load's (the zoom drops a hundred
+frames unthrottled on every path, none in the earlier section). What holds across the
+table: the worker cuts the page's mean label CPU per frame by 44 to 83% on the pans, 16
+to 45% on the zoom, and the page drops fewer frames on the pans. Not
+better: the worst frame of the throttled z17 pan (label CPU p95 30 to 36 and max 70 ms
+against 24 to 28 and 44 to 58 on the main path; see below), and the zoom throttled 4×
+(no difference beyond the rounds' spread). The js worker is as good as the wasm one on
+the page's side (the page's work is the same), slower to start (above).
+
+The worst frames of the z17 pan throttled 4×, with the breakdown (`benchdetail=1`, one
+more round each, load 10 to 14; that round: main 223 frames dropped, worker 24): with
+the worker, the five longest label frames (31 to 38 ms) are a result applied (7 to 14
+ms, the frame budget cannot split one result), the layout of the labels and fades (7 to
+15 ms, the same work as on the main path) and the contour labels (6 to 10 ms); on the
+main path (36 to 55 ms) the atlas's drawing and readback (8 to 18 ms), the layout (15 to
+21 ms) and the placement. Throttled 4×, the 14 ms of a result's application are about
+3.5 ms unthrottled, the brief's bound of about 4 ms.
 
 ### Start-up
 
@@ -9873,6 +9958,22 @@ Two to three points fewer frames with the view's labels complete during the pan,
 same time to complete them after it, the same chunks read, the same labels drawn on
 average (595 against 600, 156 against 156).
 
+Fresh pages, main against base, 3 rounds, with the machine loaded (load average 38 to
+42: the times are three to four times those above; only the comparison holds): first
+labels (median)
+
+| | Paris z14 | Paris z17 | Paris z19 | Luxembourg-Ville z17 |
+| :-- | :-- | :-- | :-- | :-- |
+| network, main | 2,458 | 1,637 | 1,628 | 1,349 |
+| network, base | 2,690 | 1,523 | 1,360 | 1,276 |
+| store, main | 2,216 | 874 | 1,074 | 875 |
+| store, base | 2,000 | 920 | 1,052 | 916 |
+
+Base read 4 to 40 label chunks before the view's geometry from the network (18 to 31 at
+Paris z14 from the store), main none. From the network the main path's first labels
+came 70 to 270 ms later at three views (230 ms sooner at Paris z14), when the geometry
+is slow to come: the cost of the order; from the store, within the rounds' spread.
+
 ### Contour labels
 
 They stay on the page on both paths (`dem=`; `labelStats()`: `contourMs`,
@@ -9916,3 +10017,21 @@ built from other extracts than the maps (Liechtenstein's routing pack framed at
 (1063793, 5968125), the map at (1063834, 5968158): routing disabled, and `route.sh`
 failed; `chunks.sh`'s equivalence of the Monaco pack and map differed by 0.3 and 1.3%
 of pixels away from edges). Built again from the maps' databases, both pass.
+
+### Recommendation
+
+The wasm worker can become the default. It takes the label work off the page (its label
+CPU per frame a half to a sixth of the main path's, its worst a quarter to a third on
+the phone viewport throttled 4×), the page drops fewer frames on zooms and pans, labels
+are never missing (fallback tested at start, init, crash, silence and kill), it works
+offline, and the main path stays as it was. The js worker brings nothing more on the
+page's side and starts 100 to 200 ms later: keep it for the js build only.
+
+What remains: first labels 25 to 60 ms later from the network and 100 to 140 ms from the
+store (a round trip for the atlas's images; the worker could draw a result's images
+before sending it); glyph edges differ by a few pixels from the page's drawing (the
+worker's OffscreenCanvas); the contour labels, the layout and fades stay on the page
+(the largest remaining part of a throttled frame, with a result's application, up to
+14 ms at 4×); Chrome does not throttle workers, so these benchmarks overstate a slow
+phone's worker; and no measurement on a phone in this round (OffscreenCanvas text and
+uploads there unmeasured since the worker draws).
