@@ -34,6 +34,9 @@ pub struct Sim<'a> {
     pub requests: u64,
     /// Bytes fetched (the manifest included, and the gaps).
     pub bytes: u64,
+    /// Bytes fetched by kind: geometry, skeletons, cells, defaults (the
+    /// chunks' own bytes), the gaps between merged ranges.
+    pub by_kind: [u64; 5],
     /// Per cell (over all groups): why it was fetched, if it was.
     pub cause: Vec<Option<Cause>>,
     /// The last route found: cost, length (dm), polyline points, path arcs.
@@ -78,6 +81,7 @@ impl<'a> Sim<'a> {
             gap,
             requests: 0,
             bytes: manifest.len() as u64,
+            by_kind: [0; 5],
             cause: vec![None; cells],
             last: None,
             custom_s: 0.0,
@@ -107,9 +111,17 @@ impl<'a> Sim<'a> {
         let mut end = None::<u64>;
         for &c in &todo {
             let (b, e) = self.r.manifest().range(c as usize);
+            let kind = match self.r.manifest().chunk_kind[c as usize] {
+                Chunk::Geom(_) => 0,
+                Chunk::Part(p) if self.r.manifest().part_cell(p as usize).is_none() => 1,
+                Chunk::Part(_) => 2,
+                Chunk::Defaults(_) => 3,
+            };
+            self.by_kind[kind] += e - b;
             match end {
                 Some(x) if b <= x + self.gap => {
                     self.bytes += e.saturating_sub(x);
+                    self.by_kind[4] += b.saturating_sub(x);
                     end = Some(x.max(e));
                 }
                 _ => {

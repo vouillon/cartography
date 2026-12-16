@@ -1088,6 +1088,14 @@ fn layout_and_version() {
                 "sizes[{slot}] + 1 accepted"
             );
         }
+        // Parts of version 5 (format 6 before its phase 2): refused, with a
+        // message saying to cut the pack again.
+        let mut older = cp.manifest.clone();
+        older[off + 4 * SIZE_PART_VERSION] -= 1;
+        match Manifest::from_bytes(&older) {
+            Err(cch_build::cch::Error::Invalid(m)) => assert!(m.contains("cch cells"), "{m}"),
+            r => panic!("parts of version 5: {:?}", r.map(|_| ())),
+        }
     }
 }
 
@@ -1271,4 +1279,107 @@ fn idf_cells_route_by_route() {
         "{name}: all loaded, every arc and {pairs} pairs per metric: ok, {:.0} s",
         t0.elapsed().as_secs_f64()
     );
+}
+
+/// Skeleton, cell and defaults chunks (format 6 of the parts) truncated,
+/// extended or with bits flipped, each loaded in place of the intact one in
+/// a runtime holding everything else (hybrid, then strict): the load is
+/// refused or accepted, then every metric customised and queries snapped
+/// and routed, with errors or results, never a panic or an access out of
+/// bounds.
+#[test]
+fn corrupt_part_chunks() {
+    use cch_build::cch::cells::Manifest;
+    use cch_build::cch::ffi::OK;
+    use cch_build::runtime::Runtime;
+    for seed in 0..2u64 {
+        let mut rng = Rng::new(seed + 1900);
+        let sy = synth::pack_grouped(&mut rng, 400, 1000.0, false, &synth::groups_of_seed(seed));
+        let pack = Pack::from_bytes(&sy.bytes).unwrap();
+        let cp = split(&pack, 80, true);
+        let mf = Manifest::from_bytes(&cp.manifest).unwrap();
+        let chunk = |c: usize| {
+            let (b, e) = mf.range(c);
+            &cp.chunks[b as usize..e as usize]
+        };
+        let metrics = pack.metric_count() as u32;
+        // The runtime checks each chunk's hash against the manifest's: the
+        // manifest given to it names the hash of the corrupt chunk, so that
+        // the chunk reaches the decoders.
+        let at = cp
+            .manifest
+            .windows(10)
+            .position(|w| w == b"chunk_hash")
+            .unwrap();
+        let hashes = u64::from_le_bytes(cp.manifest[at + 32..at + 40].try_into().unwrap()) as usize;
+        let (mut cases, mut refused) = (0usize, 0usize);
+        for ch in 0..mf.chunks() {
+            if matches!(mf.chunk_kind[ch], Chunk::Geom(_)) {
+                continue;
+            }
+            for round in 0..60 {
+                let mut bad = chunk(ch).to_vec();
+                match round % 4 {
+                    0 => bad.truncate(rng.below_u32(bad.len() as u32) as usize),
+                    1 => bad.push(rng.below_u32(256) as u8),
+                    _ => {
+                        for _ in 0..1 + rng.below_u32(3) {
+                            let i = rng.below_u32(bad.len() as u32) as usize;
+                            bad[i] ^= 1 << rng.below_u32(8);
+                        }
+                    }
+                }
+                let hybrid = round % 2 == 0;
+                let mut manifest = cp.manifest.clone();
+                let h = cch_build::cch::cells::hash64(&bad);
+                manifest[hashes + 8 * ch..hashes + 8 * ch + 4]
+                    .copy_from_slice(&(h as u32).to_le_bytes());
+                manifest[hashes + 8 * ch + 4..hashes + 8 * ch + 8]
+                    .copy_from_slice(&((h >> 32) as u32).to_le_bytes());
+                let mut rt = Runtime::open_cells(&manifest).unwrap();
+                assert_eq!(rt.hybrid(hybrid), OK);
+                // Geometry first, then T, defaults and cells in chunk order
+                // (T before its cells and defaults).
+                for c in 0..mf.chunks() {
+                    if matches!(mf.chunk_kind[c], Chunk::Geom(_)) {
+                        let _ = rt.load(c as u32, chunk(c));
+                    }
+                }
+                let mut order: Vec<usize> = (0..mf.chunks())
+                    .filter(|&c| !matches!(mf.chunk_kind[c], Chunk::Geom(_)))
+                    .collect();
+                order.sort_by_key(|&c| match mf.chunk_kind[c] {
+                    Chunk::Part(p) if mf.part_cell(p as usize).is_none() => 0,
+                    Chunk::Defaults(_) => 1,
+                    _ => 2,
+                });
+                for c in order {
+                    if !hybrid && matches!(mf.chunk_kind[c], Chunk::Defaults(_)) {
+                        continue;
+                    }
+                    let st = rt.load(c as u32, if c == ch { &bad[..] } else { chunk(c) });
+                    if c == ch {
+                        cases += 1;
+                        refused += (st != OK) as usize;
+                    }
+                }
+                for k in 0..metrics {
+                    let _ = rt.customize(k);
+                    for _ in 0..4 {
+                        let p = |r: &mut Rng| r.below_u32(1000) as f64;
+                        let (x0, y0, x1, y1) = (p(&mut rng), p(&mut rng), p(&mut rng), p(&mut rng));
+                        if rt.snap(0, k, x0, y0, f64::INFINITY) == OK
+                            && rt.snap(1, k, x1, y1, f64::INFINITY) == OK
+                        {
+                            let _ = rt.route(k);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            cases > 300 && refused > cases / 4 && refused < cases,
+            "{refused} of {cases} refused"
+        );
+    }
 }

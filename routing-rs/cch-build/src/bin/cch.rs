@@ -17,6 +17,7 @@
 //!     profiles, `length` naming the group of the length metric (default
 //!     `car;bicycle,foot,length`)
 //! cch cells PACK.routing OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]
+//!         [--share-min B] [--estimate format5|phase1] [--est-* X]
 //!     the pack in cells (OUT.rcells, OUT.rchunks), cells of at most N vertices
 //! cch cell-curve PACK.routing --max-bytes B1,B2,... [--max N]
 //!     figures of the cut for several cell sizes (bytes, gzip, boundaries)
@@ -26,12 +27,17 @@
 //!     customise for each metric (default: every edge attribute), run N
 //!     random queries with unpacking, compare with Dijkstra, print timings
 //! cch stats CCH
-//! cch route PACK QUERIES [--polyline 1]
+//! cch route PACK QUERIES [--polyline 0|1|2] [--fields all]
 //!     the reference of the browser tests: for each line `metric x0 y0 x1 y1
 //!     max_dist` of QUERIES (frame coordinates, f64 as printed by
 //!     JavaScript), snaps both points and routes through the runtime's
 //!     export table (the code of the wasm module, natively); prints one line
 //!     per query (see `cmd_route`), and the polyline after it if asked
+//! cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]
+//!     the same through the cell runtime on a cell pack, loading what it
+//!     asks for (the oracle check of a cell pack against its monolithic pack)
+//! cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]
+//!     random query lines for the two above
 //! cch bench-pack PACK [--queries N] [--runs R] [--seed S]
 //!     timings of the runtime on a routing pack: open, customisation per
 //!     metric, snap, route (queries, unpacking, polyline)
@@ -53,7 +59,7 @@ fn die(msg: &str) -> ! {
 
 fn usage() -> ! {
     die(
-        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 1]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
+        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
     )
 }
 
@@ -251,15 +257,37 @@ fn cmd_filter(graph_path: &str, profiles: &str, out: &str) {
 /// limit), `--max-bytes B` (most bytes of a cell with its geometry) or
 /// `--cells N` (a group's bytes over N, when larger; defaults:
 /// [`cch_build::cells::CutOptions`]'s), `--boxes N` (boxes per cell for
-/// snapping), `--hybrid 0|1`.
+/// snapping), `--hybrid 0|1`, `--share-min B` (geometry chunks shared with
+/// an earlier group copied below B bytes), the byte estimate's coefficients
+/// (`--est-vertex`, `--est-arc`, `--est-edge`, `--est-profile`,
+/// `--est-geom-edge`, `--est-geom-point`, `--est-geom-seg`: bytes per unit;
+/// `--estimate format5` or `phase1`: format 5's, format 6's before its
+/// phase 2).
 fn cut_options(o: &[(String, String)]) -> cch_build::cells::CutOptions {
+    use cch_build::cells::Estimate;
     let d = cch_build::cells::CutOptions::default();
+    let e = match o.iter().rev().find(|(k, _)| k == "estimate") {
+        None => d.estimate,
+        Some((_, v)) if v == "format5" => Estimate::FORMAT5,
+        Some((_, v)) if v == "phase1" => Estimate::PHASE1,
+        Some(_) => die("bad --estimate (format5, phase1)"),
+    };
     cch_build::cells::CutOptions {
         max_vertices: num(o, "max", d.max_vertices),
         max_bytes: num(o, "max-bytes", d.max_bytes),
         cells: num(o, "cells", d.cells),
         hybrid: num(o, "hybrid", 1u32) == 1,
         boxes: num(o, "boxes", d.boxes),
+        share_min: num(o, "share-min", d.share_min),
+        estimate: Estimate {
+            vertex: num(o, "est-vertex", e.vertex),
+            arc: num(o, "est-arc", e.arc),
+            edge: num(o, "est-edge", e.edge),
+            profile: num(o, "est-profile", e.profile),
+            geom_edge: num(o, "est-geom-edge", e.geom_edge),
+            geom_point: num(o, "est-geom-point", e.geom_point),
+            geom_seg: num(o, "est-geom-seg", e.geom_seg),
+        },
     }
 }
 
@@ -1425,13 +1453,392 @@ fn cmd_check(graph_path: &str, cch_path: &str, o: &[(String, String)]) {
     }
 }
 
+/// Sizes of candidate encodings of a cell pack's routing chunks (Phase 2 of
+/// format 6: measured before coding): per section of the skeletons, cells
+/// and defaults, the current bytes and those of 0-1-2-4 StreamVByte heads,
+/// BP32 degrees and arcs, `u16` weights with an overflow table and BP32
+/// weights; with `--pack PACK.routing`, the arcs that perfect customisation
+/// prunes for every metric of their group (both directions).
+fn cmd_part_sizes(prefix: &str, o: &[(String, String)]) {
+    use cch_build::cch::bp32;
+    use cch_build::cch::cells::{Cell, Manifest, Skeleton, defaults_from_bytes};
+    let manifest = read(&format!("{prefix}.rcells"));
+    let chunks = map(&format!("{prefix}.rchunks"));
+    let mf = Manifest::from_bytes(&manifest).unwrap_or_else(|e| die(&format!("{e}")));
+    let chunk = |c: usize| {
+        let (b, e) = mf.range(c);
+        &chunks[b as usize..e as usize]
+    };
+    let bp = |v: &[u32]| {
+        let mut s = Vec::new();
+        bp32::encode(v, &mut s);
+        s.len()
+    };
+    // 0-1-2-4 StreamVByte: 2 control bits per value, 0, 1, 2 or 4 data bytes.
+    let svb = |v: &[u32]| -> usize {
+        v.len().div_ceil(4)
+            + v.iter()
+                .map(|&x| match x {
+                    0 => 0,
+                    1..=255 => 1,
+                    256..=65535 => 2,
+                    _ => 4,
+                })
+                .sum::<usize>()
+    };
+    // Head deltas: per vertex x (local id), its heads h1 < h2 ...: h - prev - 1,
+    // prev from x.
+    let deltas = |first: &[u32], head: &[u32]| -> (Vec<u32>, Vec<u32>) {
+        let (mut d, mut deg) = (Vec::with_capacity(head.len()), Vec::new());
+        for x in 0..first.len() - 1 {
+            let mut prev = x as u32;
+            for &h in &head[first[x] as usize..first[x + 1] as usize] {
+                d.push(h - prev - 1);
+                prev = h;
+            }
+            deg.push(first[x + 1] - first[x]);
+        }
+        (d, deg)
+    };
+    #[derive(Default)]
+    struct Acc {
+        arcs: usize,
+        verts: usize,
+        edges: usize,
+        head4: usize,
+        head_svb: usize,
+        head_bp: usize,
+        delta1: usize,
+        first4: usize,
+        deg_bp: usize,
+        end_arc: usize,
+        arc_bp: usize,
+        loops: usize,
+        w4: usize,
+        w16: usize,
+        w_ovf: usize,
+        w_inf: usize,
+        w_bp: usize,
+        w_bp_split: usize,
+        flags: usize,
+        rank4: usize,
+        rank_bp: usize,
+        bnd4: usize,
+        bnd_bp: usize,
+    }
+    let edges_acc = |a: &mut Acc, e: &cch_build::cch::cells::Edges| {
+        let n = e.count();
+        a.edges += n;
+        a.end_arc += 12 * n;
+        a.flags += n;
+        let arcs: Vec<u32> = e.arc.iter().map(|&x| x.wrapping_add(1)).collect();
+        a.arc_bp += bp(&arcs);
+        a.loops += e.arc.iter().filter(|&&x| x == INVALID).count();
+        for pw in &e.w {
+            let mut w = Vec::new();
+            pw.decode_into(&mut w).unwrap();
+            // Stored as w + 1 (0: closed).
+            for x in &mut w {
+                *x = x.wrapping_sub(1);
+            }
+            a.w4 += 4 * w.len();
+            a.w16 += 2 * w.len();
+            a.w_ovf += w.iter().filter(|&&x| x != INF && x >= 0xFFFE).count();
+            a.w_inf += w.iter().filter(|&&x| x == INF).count();
+            let p: Vec<u32> = w.iter().map(|&x| x.wrapping_add(1)).collect();
+            a.w_bp += bp(&p);
+            let f: Vec<u32> = p.iter().step_by(2).copied().collect();
+            let b: Vec<u32> = p.iter().skip(1).step_by(2).copied().collect();
+            a.w_bp_split += bp(&f) + bp(&b);
+        }
+    };
+    let print = |what: &str, a: &Acc| {
+        let mb = |x: usize| x as f64 / 1e6;
+        println!(
+            "{what}: {} vertices, {} arcs, {} edges",
+            a.verts, a.arcs, a.edges
+        );
+        println!(
+            "  up_head {:.3} MB -> SVB {:.3} MB ({:.2} B/arc; delta 0: {:.1}%), BP32 {:.3} MB; up_first_out {:.3} MB -> BP32 degrees {:.3} MB",
+            mb(a.head4),
+            mb(a.head_svb),
+            a.head_svb as f64 / a.arcs.max(1) as f64,
+            100.0 * a.delta1 as f64 / a.arcs.max(1) as f64,
+            mb(a.head_bp),
+            mb(a.first4),
+            mb(a.deg_bp)
+        );
+        println!(
+            "  e_end + e_arc {:.3} MB -> BP32 arcs {:.3} MB ({} loops); e_flags {:.3} MB",
+            mb(a.end_arc),
+            mb(a.arc_bp),
+            a.loops,
+            mb(a.flags)
+        );
+        println!(
+            "  e_w {:.3} MB -> u16 {:.3} MB + {} overflows ({:.4}%), BP32 {:.3} MB, BP32 fwd/bwd apart {:.3} MB; {:.1}% closed",
+            mb(a.w4),
+            mb(a.w16),
+            a.w_ovf,
+            100.0 * a.w_ovf as f64 / (a.w4 / 4).max(1) as f64,
+            mb(a.w_bp),
+            mb(a.w_bp_split),
+            100.0 * a.w_inf as f64 / (a.w4 / 4).max(1) as f64
+        );
+        if a.rank4 > 0 {
+            println!(
+                "  rank {:.3} MB -> BP32 deltas {:.3} MB; boundary {:.3} MB -> BP32 deltas {:.3} MB",
+                mb(a.rank4),
+                mb(a.rank_bp),
+                mb(a.bnd4),
+                mb(a.bnd_bp)
+            );
+        }
+    };
+    for g in 0..mf.groups() {
+        let tp = mf.t_part(g);
+        let tb = chunk(mf.part_chunk[tp] as usize);
+        let t = Skeleton::from_bytes(tb, g, &mf).unwrap_or_else(|e| die(&format!("T {g}: {e}")));
+        let mut a = Acc::default();
+        let (d, deg) = deltas(&t.up_first_out, &t.up_head);
+        a.verts = t.node_count();
+        a.arcs = t.up_head.len();
+        a.head4 = 4 * a.arcs;
+        a.head_svb = svb(&d);
+        a.head_bp = bp(&d);
+        a.delta1 = d.iter().filter(|&&x| x == 0).count();
+        a.first4 = 4 * t.up_first_out.len();
+        a.deg_bp = bp(&deg);
+        a.rank4 = 4 * t.rank.len();
+        let rd: Vec<u32> = t
+            .rank
+            .iter()
+            .scan(0u32, |p, &r| {
+                let x = r - *p;
+                *p = r + 1;
+                Some(x)
+            })
+            .collect();
+        a.rank_bp = bp(&rd);
+        a.bnd4 = 4 * (t.boundary.len() + t.boundary_first.len());
+        let mut bd = Vec::new();
+        let mut bdeg = Vec::new();
+        for c in 0..t.boundary_first.len() - 1 {
+            let b = t.boundary_of(c);
+            bdeg.push(b.len() as u32);
+            let mut prev = 0u32;
+            for &v in b {
+                bd.push(v - prev);
+                prev = v + 1;
+            }
+        }
+        a.bnd_bp = bp(&bd) + bp(&bdeg);
+        edges_acc(&mut a, &t.edges);
+        print(&format!("group {g} T ({} bytes)", tb.len()), &a);
+        // Defaults of the group's metrics.
+        for k in (0..mf.metrics()).filter(|&k| mf.metric_group[k] as usize == g) {
+            let Some(c) = mf.defaults_of(k) else { continue };
+            let ext = defaults_from_bytes(chunk(c), k, &mf, &t).unwrap();
+            let (mut n, mut ovf) = (0usize, 0usize);
+            let (mut w, mut mid, mut mid_cell) = (Vec::new(), Vec::new(), Vec::new());
+            for x in 0..t.node_count() {
+                for i in t.up_first_out[x] as usize..t.up_first_out[x + 1] as usize {
+                    for d in 0..2 {
+                        let m = ext[4 * i + 2 + d];
+                        if m != INVALID {
+                            n += 1;
+                            let wt = ext[4 * i + d];
+                            ovf += (wt >= 0xFFFE) as usize;
+                            w.push(wt);
+                            mid.push(t.rank[x] - m);
+                            mid_cell.push(mf.cell_of_rank(g, m).map_or(0, |c| c as u32));
+                        }
+                    }
+                }
+            }
+            let lebs: usize = mid
+                .iter()
+                .map(|&x| (32 - x.leading_zeros()).div_ceil(7).max(1) as usize)
+                .sum();
+            println!(
+                "  defaults of metric {k}: {} bytes, {n} directions set; w -> u16 {:.3} MB + {ovf} overflows ({:.3}%), BP32 {:.3} MB; mid (rank of the tail minus it) BP32 {:.3} MB, LEB128 {:.3} MB, SVB {:.3} MB; set {:.3} MB",
+                chunk(c).len(),
+                2.0 * n as f64 / 1e6,
+                100.0 * ovf as f64 / n.max(1) as f64,
+                bp(&w) as f64 / 1e6,
+                bp(&mid) as f64 / 1e6,
+                lebs as f64 / 1e6,
+                svb(&mid) as f64 / 1e6,
+                (2 * t.up_head.len()).div_ceil(8) as f64 / 1e6
+            );
+            let _ = mid_cell;
+        }
+        // Cells.
+        let mut a = Acc::default();
+        let first = mf.group_info(g, cch_build::cch::cells::GROUP_FIRST_CELL) as usize;
+        for c in first..first + mf.group_info(g, cch_build::cch::cells::GROUP_CELLS) as usize {
+            let cb = chunk(mf.part_chunk[mf.cell_part(c)] as usize);
+            let cell = Cell::from_bytes(cb, c, &mf, &t).unwrap();
+            let (d, deg) = deltas(&cell.up_first_out, &cell.up_head);
+            a.verts += cell.k as usize;
+            a.arcs += cell.up_head.len();
+            a.head4 += 4 * cell.up_head.len();
+            a.head_svb += svb(&d);
+            a.head_bp += bp(&d);
+            a.delta1 += d.iter().filter(|&&x| x == 0).count();
+            a.first4 += 4 * cell.up_first_out.len();
+            a.deg_bp += bp(&deg);
+            edges_acc(&mut a, &cell.edges);
+        }
+        print(&format!("group {g} cells"), &a);
+    }
+    // Pruning by perfect customisation, for the record.
+    if let Some((_, pack_path)) = o.iter().rev().find(|(k, _)| k == "pack") {
+        let bytes = map(pack_path);
+        let pack = cch_build::cch::pack::Pack::from_bytes(&bytes)
+            .unwrap_or_else(|e| die(&format!("{pack_path}: {e}")));
+        for (g, cch) in pack.cchs.iter().enumerate() {
+            let m = cch.arc_count();
+            let mut needed = vec![0u8; m];
+            let mut per = Vec::new();
+            for k in (0..pack.metric_count()).filter(|&k| pack.metric_group[k] == g) {
+                let mut metric = Metric::new(cch);
+                metric.customize(cch, pack.weights(k)).unwrap();
+                let basic = metric.w;
+                drop(metric.how);
+                let mut perf = basic.clone();
+                perfect_pass(cch, &mut perf);
+                let mut kept = 0usize;
+                for a in 0..m {
+                    for d in 0..2 {
+                        if basic[a][d] != INF && perf[a][d] == basic[a][d] {
+                            needed[a] |= 1 << d;
+                            kept += 1;
+                        }
+                    }
+                }
+                let any = (0..m)
+                    .filter(|&a| (0..2).any(|d| basic[a][d] != INF && perf[a][d] == basic[a][d]))
+                    .count();
+                per.push(format!(
+                    "metric {k}: {:.1}% of the arcs needed ({:.1}% of the directions)",
+                    100.0 * any as f64 / m as f64,
+                    50.0 * kept as f64 / m as f64
+                ));
+            }
+            let kept = needed.iter().filter(|&&x| x != 0).count();
+            println!(
+                "pruning, group {g}: {m} arcs, {kept} needed by some metric of the group ({:.1}%; {:.1}% prunable); {}",
+                100.0 * kept as f64 / m as f64,
+                100.0 - 100.0 * kept as f64 / m as f64,
+                per.join("; ")
+            );
+        }
+    }
+}
+
+/// The output of one query of `cch route` and `cch cell-route` (see
+/// [`cmd_route`]).
+fn route_line(
+    out: &mut String,
+    o: &[f64],
+    poly: &[f32],
+    (s0, s1, r): (i32, i32, i32),
+    all_fields: bool,
+    polyline: u32,
+) {
+    use cch_build::cch::ffi::*;
+    use std::fmt::Write;
+    let g = |i: usize| if r == OK { o[i] } else { 0.0 };
+    let sn = |slot: usize, i: usize| o[OUT_SNAP + SNAP_LEN * slot + i];
+    let _ = write!(
+        out,
+        "{s0} {s1} {r} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        g(OUT_COST),
+        g(OUT_LENGTH_DM),
+        g(OUT_POINTS),
+        g(OUT_PATH_ARCS),
+        g(OUT_KIND),
+        sn(0, SNAP_EDGE),
+        sn(0, SNAP_SEG),
+        sn(1, SNAP_EDGE),
+        sn(1, SNAP_SEG),
+        sn(0, SNAP_X),
+        sn(0, SNAP_Y),
+        sn(1, SNAP_X),
+        sn(1, SNAP_Y)
+    );
+    if all_fields {
+        for slot in 0..2 {
+            let _ = write!(
+                out,
+                " {:?} {:?} {:?} {:?}",
+                sn(slot, SNAP_FOUND),
+                sn(slot, SNAP_T),
+                sn(slot, SNAP_DIST),
+                sn(slot, SNAP_FRAC)
+            );
+        }
+    }
+    out.push('\n');
+    let poly = if r == OK { poly } else { &[] };
+    match polyline {
+        1 => {
+            out.push('P');
+            for v in poly {
+                let _ = write!(out, " {v:?}");
+            }
+            out.push('\n');
+        }
+        2 => {
+            let bytes: Vec<u8> = poly.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = writeln!(
+                out,
+                "H {:016x} {}",
+                cch_build::cch::cells::hash64(&bytes),
+                poly.len() / 2
+            );
+        }
+        _ => {}
+    }
+}
+
+/// The queries of a file of `cch route` (`metric x0 y0 x1 y1 max_dist`
+/// per line).
+fn parse_queries(path: &str) -> Vec<(u32, [f64; 5])> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+    let mut qs = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<f64> = line
+            .split_whitespace()
+            .map(|w| {
+                w.parse()
+                    .unwrap_or_else(|_| die(&format!("{path}:{}: bad number {w}", i + 1)))
+            })
+            .collect();
+        if f.len() != 6 {
+            die(&format!(
+                "{path}:{}: expected metric x0 y0 x1 y1 max_dist",
+                i + 1
+            ));
+        }
+        qs.push((f[0] as u32, [f[1], f[2], f[3], f[4], f[5]]));
+    }
+    qs
+}
+
 /// One output line per query:
 /// `snap0 snap1 route cost length_dm points arcs kind edge0 seg0 edge1 seg1 x0 y0 x1 y1`
 /// (statuses as in `cch::ffi`; route fields 0 unless both snaps were found;
-/// the snapped points last, shortest round-trip `f64`), then with
-/// `--polyline 1` a line `P x y x y ...` (the polyline's `f32` values).
-/// The runtime over a monolithic pack, or a message saying why not (the
-/// pack reader's, e.g. an older format version).
+/// the snapped points last, shortest round-trip `f64`); with `--fields all`,
+/// then per slot `found t dist frac` (every snap field the cell runtime
+/// must give back). Then with `--polyline 1` a line `P x y x y ...` (the
+/// polyline's `f32` values), with `--polyline 2` a line `H hash points` (the
+/// [`hash64`](cch_build::cch::cells::hash64) of the polyline's `f32` bytes:
+/// long routes of a country).
 fn open_runtime(bytes: &[u8], pack_path: &str) -> cch_build::runtime::Runtime {
     cch_build::runtime::Runtime::open(bytes)
         .unwrap_or_else(|code| open_error(bytes, pack_path, code))
@@ -1450,7 +1857,8 @@ fn open_error(bytes: &[u8], pack_path: &str, code: i32) -> ! {
 
 fn cmd_route(pack_path: &str, queries: &str, o: &[(String, String)]) {
     use cch_build::cch::ffi::*;
-    let polyline = num(o, "polyline", 0u32) == 1;
+    let polyline = num(o, "polyline", 0u32);
+    let all_fields = o.iter().any(|(k, v)| k == "fields" && v == "all");
     // The pack is read where it is mapped (kept until the end): the runtime's
     // copy of France's pack (5 GB) did not fit with its router under 8 GB.
     let mapped: &'static cch_build::Mapped = Box::leak(Box::new(map(pack_path)));
@@ -1458,72 +1866,267 @@ fn cmd_route(pack_path: &str, queries: &str, o: &[(String, String)]) {
     let mut rt = cch_build::runtime::Runtime::open_static(bytes)
         .unwrap_or_else(|code| open_error(bytes, pack_path, code));
     let metrics = rt.out()[OUT_PROFILES] as u32 + 1;
-    let text = std::fs::read_to_string(queries).unwrap_or_else(|e| die(&format!("{queries}: {e}")));
+    let qs = parse_queries(queries);
     // Only the metrics of the queries are customised (a country's pack holds
     // several, each as large as its topology).
-    let used: std::collections::BTreeSet<u32> = text
-        .lines()
-        .filter_map(|l| l.split_whitespace().next()?.parse::<f64>().ok())
-        .map(|k| k as u32)
-        .collect();
+    let used: std::collections::BTreeSet<u32> = qs.iter().map(|q| q.0).collect();
     for k in (0..metrics).filter(|k| used.contains(k)) {
         if rt.customize(k) != OK {
             die("customisation failed");
         }
     }
     let mut out = String::new();
-    for (i, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let f: Vec<f64> = line
-            .split_whitespace()
-            .map(|w| {
-                w.parse()
-                    .unwrap_or_else(|_| die(&format!("{queries}:{}: bad number {w}", i + 1)))
-            })
-            .collect();
-        if f.len() != 6 {
-            die(&format!(
-                "{queries}:{}: expected metric x0 y0 x1 y1 max_dist",
-                i + 1
-            ));
-        }
-        let k = f[0] as u32;
-        let s0 = rt.snap(0, k, f[1], f[2], f[5]);
-        let s1 = rt.snap(1, k, f[3], f[4], f[5]);
+    for (k, f) in qs {
+        let s0 = rt.snap(0, k, f[0], f[1], f[4]);
+        let s1 = rt.snap(1, k, f[2], f[3], f[4]);
         let r = if s0 == OK && s1 == OK {
             rt.route(k)
         } else {
             ERR_NO_SNAP
         };
-        let o = rt.out();
-        let g = |i: usize| if r == OK { o[i] } else { 0.0 };
-        let sn = |slot: usize, i: usize| o[OUT_SNAP + SNAP_LEN * slot + i];
-        out.push_str(&format!(
-            "{s0} {s1} {r} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
-            g(OUT_COST),
-            g(OUT_LENGTH_DM),
-            g(OUT_POINTS),
-            g(OUT_PATH_ARCS),
-            g(OUT_KIND),
-            sn(0, SNAP_EDGE),
-            sn(0, SNAP_SEG),
-            sn(1, SNAP_EDGE),
-            sn(1, SNAP_SEG),
-            sn(0, SNAP_X),
-            sn(0, SNAP_Y),
-            sn(1, SNAP_X),
-            sn(1, SNAP_Y)
-        ));
-        if polyline {
-            out.push('P');
-            if r == OK {
-                for v in rt.polyline() {
-                    out.push_str(&format!(" {v:?}"));
+        route_line(
+            &mut out,
+            rt.out(),
+            rt.polyline(),
+            (s0, s1, r),
+            all_fields,
+            polyline,
+        );
+    }
+    print!("{out}");
+}
+
+/// The cell runtime's side of `cch route` (the same output, same options),
+/// as the browser routes in hybrid mode (`--hybrid 0`: strict, every cell
+/// loaded up front): the skeletons and defaults of the queries' metrics,
+/// then the cells that snaps and routes ask for (`NEEDS_CELL`), from the
+/// cell pack PREFIX.rcells, .rchunks (mapped). When the runtime holds more
+/// than `--budget` MB (default 2000), it is opened again with only the
+/// skeletons and defaults (a country's random queries would load it all).
+/// Prints its counts on stderr.
+fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
+    use cch_build::cch::cells::Manifest;
+    use cch_build::cch::ffi::*;
+    use cch_build::runtime::Runtime;
+    let polyline = num(o, "polyline", 0u32);
+    let all_fields = o.iter().any(|(k, v)| k == "fields" && v == "all");
+    let hybrid = num(o, "hybrid", 1u32) == 1;
+    let budget = num(o, "budget", 2000.0f64) * 1e6;
+    let manifest = read(&format!("{prefix}.rcells"));
+    let chunks = map(&format!("{prefix}.rchunks"));
+    let mf = Manifest::from_bytes(&manifest).unwrap_or_else(|e| {
+        die(&format!(
+            "{prefix}.rcells: {e} (an older cell pack: rebuild it with cch cells)"
+        ))
+    });
+    let qs = parse_queries(queries);
+    let used: std::collections::BTreeSet<u32> = qs.iter().map(|q| q.0).collect();
+    let chunk = |c: usize| {
+        let (b, e) = mf.range(c);
+        &chunks[b as usize..e as usize]
+    };
+    let t0 = Instant::now();
+    let (mut loads, mut opens, mut routes, mut snapped) = (0usize, 0usize, 0usize, 0usize);
+    let load = |rt: &mut Runtime, loaded: &mut Vec<bool>, c: usize, loads: &mut usize| {
+        if !loaded[c] {
+            let st = rt.load(c as u32, chunk(c));
+            if st != OK {
+                die(&format!("load of chunk {c}: status {st}"));
+            }
+            loaded[c] = true;
+            *loads += 1;
+        }
+    };
+    let load_part = |rt: &mut Runtime, loaded: &mut Vec<bool>, p: usize, loads: &mut usize| {
+        for &q in mf.geoms_of(p) {
+            let c = mf
+                .geom_chunk_of(q as usize, mf.part_group[p] as usize)
+                .expect("a copy for the group");
+            load(rt, loaded, c, loads);
+        }
+        load(rt, loaded, mf.part_chunk[p] as usize, loads);
+    };
+    // A fresh runtime with the skeletons and defaults of the queries' metrics
+    // (every part in strict mode), customised.
+    let open = |loads: &mut usize| -> (Runtime, Vec<bool>) {
+        let mut rt =
+            Runtime::open_cells(&manifest).unwrap_or_else(|c| die(&format!("rt_cells_open: {c}")));
+        let mut loaded = vec![false; mf.chunks()];
+        if hybrid {
+            if rt.hybrid(true) != OK {
+                die("the cell pack has no defaults (hybrid mode)");
+            }
+            for &k in &used {
+                load_part(
+                    &mut rt,
+                    &mut loaded,
+                    mf.t_part(mf.metric_group[k as usize] as usize),
+                    loads,
+                );
+                if let Some(c) = mf.defaults_of(k as usize) {
+                    load(&mut rt, &mut loaded, c, loads);
                 }
             }
-            out.push('\n');
+        } else {
+            for p in 0..mf.parts() {
+                if used
+                    .iter()
+                    .any(|&k| mf.metric_group[k as usize] == mf.part_group[p])
+                {
+                    load_part(&mut rt, &mut loaded, p, loads);
+                }
+            }
+        }
+        for &k in &used {
+            if rt.customize(k) != OK {
+                die("customisation failed");
+            }
+        }
+        (rt, loaded)
+    };
+    let (mut rt, mut loaded) = open(&mut loads);
+    opens += 1;
+    let mut out = String::new();
+    for (k, f) in qs {
+        if rt.out()[OUT_BYTES] > budget {
+            drop(rt);
+            (rt, loaded) = open(&mut loads);
+            opens += 1;
+        }
+        if rt.customize(k) != OK {
+            die("customisation failed");
+        }
+        let fetch = |rt: &mut Runtime, loaded: &mut Vec<bool>, loads: &mut usize| {
+            let c = rt.out()[OUT_NEED_CELL];
+            let mut all = rt.needed();
+            if all.is_empty() && c >= 0.0 {
+                all.push(c as u32);
+            }
+            if all.is_empty() {
+                die("NEEDS_CELL without a cell");
+            }
+            for &c in &all {
+                load_part(rt, loaded, mf.cell_part(c as usize), loads);
+            }
+            if rt.customize(k) != OK {
+                die("customisation failed");
+            }
+        };
+        let (mut s0, mut s1, mut r);
+        loop {
+            s0 = rt.snap(0, k, f[0], f[1], f[4]);
+            if s0 == NEEDS_CELL {
+                fetch(&mut rt, &mut loaded, &mut loads);
+                continue;
+            }
+            s1 = rt.snap(1, k, f[2], f[3], f[4]);
+            if s1 == NEEDS_CELL {
+                fetch(&mut rt, &mut loaded, &mut loads);
+                continue;
+            }
+            r = if s0 == OK && s1 == OK {
+                rt.route(k)
+            } else {
+                ERR_NO_SNAP
+            };
+            if r == NEEDS_CELL {
+                fetch(&mut rt, &mut loaded, &mut loads);
+                continue;
+            }
+            break;
+        }
+        snapped += (s0 == OK) as usize + (s1 == OK) as usize;
+        routes += (r == OK) as usize;
+        route_line(
+            &mut out,
+            rt.out(),
+            rt.polyline(),
+            (s0, s1, r),
+            all_fields,
+            polyline,
+        );
+    }
+    print!("{out}");
+    eprintln!(
+        "cell-route {prefix}: {} queries, {snapped} snaps found, {routes} routes; {loads} chunks loaded, runtime opened {opens} times (budget {:.0} MB); {:.1} s",
+        out.lines().filter(|l| !l.starts_with(['P', 'H'])).count(),
+        budget / 1e6,
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+/// Query points for `cch route` and `cch cell-route`, as the on-disk
+/// oracle test draws them: per metric (`--metrics 0,1`, default all),
+/// `--per-metric N` queries (default 1000), half their starts within 2
+/// units of a random snapping segment of the monolithic PACK (mapped), the
+/// others uniform over the extent of its points; the ends drawn the same
+/// way (long routes across the region), but for a third of the queries
+/// 100 m to 100 km from the start (log-uniform); every other query with a
+/// snapping radius of 30 units (some find nothing), the others unbounded;
+/// `--seed S`.
+fn cmd_queries(pack_path: &str, o: &[(String, String)]) {
+    use std::fmt::Write;
+    let mapped = map(pack_path);
+    let pack = cch_build::cch::pack::Pack::from_bytes(&mapped)
+        .unwrap_or_else(|e| die(&format!("{pack_path}: {e}")));
+    let per: usize = num(o, "per-metric", 1000);
+    let seed: u64 = num(o, "seed", 17);
+    let metrics: Vec<u32> = match o.iter().rev().find(|(k, _)| k == "metrics") {
+        Some((_, v)) => v
+            .split(',')
+            .map(|s| s.parse().unwrap_or_else(|_| die("bad --metrics")))
+            .collect(),
+        None => (0..pack.metric_count() as u32).collect(),
+    };
+    let mut ext = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for p in pack.shape_xy.as_chunks::<2>().0 {
+        ext = [
+            ext[0].min(p[0] as f64),
+            ext[1].min(p[1] as f64),
+            ext[2].max(p[0] as f64),
+            ext[3].max(p[1] as f64),
+        ];
+    }
+    let mut rng = Rng::new(seed);
+    let pt = |rng: &mut Rng| {
+        let u = |r: &mut Rng| r.below_u32(1 << 20) as f64 / (1 << 20) as f64;
+        if rng.below_u32(2) == 0 {
+            let s = pack.snap_seg[rng.below_u32(pack.snap_seg.len() as u32) as usize];
+            let ((ax, ay), (bx, by)) = (pack.point(s), pack.point(s + 1));
+            let t = u(rng);
+            return (
+                ax + t * (bx - ax) + 4.0 * u(rng) - 2.0,
+                ay + t * (by - ay) + 4.0 * u(rng) - 2.0,
+            );
+        }
+        (
+            ext[0] + u(rng) * (ext[2] - ext[0]),
+            ext[1] + u(rng) * (ext[3] - ext[1]),
+        )
+    };
+    let mut out = String::new();
+    for &k in &metrics {
+        for q in 0..per {
+            let a = pt(&mut rng);
+            // A third of the queries end within 100 m to 100 km of their
+            // start (short and medium routes); the others anywhere.
+            let b = if q % 3 == 2 {
+                let u = |r: &mut Rng| r.below_u32(1 << 20) as f64 / (1 << 20) as f64;
+                let r = 10f64.powf(2.0 + 3.0 * u(&mut rng));
+                (
+                    a.0 + r * (2.0 * u(&mut rng) - 1.0),
+                    a.1 + r * (2.0 * u(&mut rng) - 1.0),
+                )
+            } else {
+                pt(&mut rng)
+            };
+            let r = if q % 2 == 1 { "30" } else { "inf" };
+            let _ = writeln!(out, "{k} {:?} {:?} {:?} {:?} {r}", a.0, a.1, b.0, b.1);
         }
     }
     print!("{out}");
@@ -1771,6 +2374,7 @@ fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
             s.r.set_hybrid(hybrid).unwrap();
             s.start(k);
             let (b0, r0, c0, m0) = (s.bytes, s.requests, s.custom_s, s.r.bytes());
+            let k0 = s.by_kind;
             let a = project(s.r.manifest(), q[0], q[1]);
             let b = project(s.r.manifest(), q[2], q[3]);
             let g = s.r.group_of(k);
@@ -1809,6 +2413,12 @@ fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
                 cells_of(Cause::Unpack),
                 1e3 * (s.custom_s - c0),
                 s.peak_bytes as f64 / 1e6
+            );
+            let kd: Vec<String> = (0..5).map(|i| kb(s.by_kind[i] - k0[i])).collect();
+            let ks: Vec<String> = (0..4).map(|i| kb(k0[i])).collect();
+            println!(
+                "B {name} {what}: start geometry {}, T {}; route geometry {}, T {}, cells {}, defaults {}, gaps {}",
+                ks[0], ks[1], kd[0], kd[1], kd[2], kd[3], kd[4]
             );
             match s.last {
                 Some([c, l, p, n]) if path.is_some() => {
@@ -1876,6 +2486,11 @@ fn main() {
         Some("bench-cells") if args.len() >= 2 => cmd_bench_cells(&args[1], &opts(&args[2..])),
         Some("custom") if args.len() >= 3 => cmd_custom(&args[1], &args[2], &opts(&args[3..])),
         Some("route") if args.len() >= 3 => cmd_route(&args[1], &args[2], &opts(&args[3..])),
+        Some("cell-route") if args.len() >= 3 => {
+            cmd_cell_route(&args[1], &args[2], &opts(&args[3..]))
+        }
+        Some("queries") if args.len() >= 2 => cmd_queries(&args[1], &opts(&args[2..])),
+        Some("part-sizes") if args.len() >= 2 => cmd_part_sizes(&args[1], &opts(&args[2..])),
         Some("bench-pack") if args.len() >= 2 => cmd_bench_pack(&args[1], &opts(&args[2..])),
         _ => usage(),
     }

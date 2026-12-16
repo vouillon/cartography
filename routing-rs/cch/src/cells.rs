@@ -92,17 +92,29 @@
 //! | `chunk_offset`    | f64  | C + 1 | byte offsets in the chunks file |
 //! | `chunk_hash`      | u32  | 2 C   | [`hash64`] of each chunk, low word first |
 //!
+//! Skeletons, defaults and cells are version 6 since format 6's phase 2
+//! (the manifest's `sizes` 11; version 5 held the same arrays as `u32`s,
+//! with the edges' ends): their arrays are compressed, BP32 (as the
+//! geometry's, below) or StreamVByte ([`crate::svb`]), the counts in the
+//! table being of values. The runtime decodes them at load, except the
+//! edge weights, kept compressed.
+//!
+//! **Upward CSR** (T and cells), `n` vertices, `a` arcs: `up_degree`, BP32
+//! of each vertex's number of upward arcs (`n` values); `up_head`, 0-1-2-4
+//! StreamVByte of `head - prev - 1` per arc, `prev` being the arc's tail
+//! for its first arc, then the previous head (heads increase, above the
+//! tail; `a` values).
+//!
 //! **Skeleton T** (magic `OSMRSKEL`) of group `g`, `nT` vertices, `aT` arcs,
 //! `E` edges:
 //!
 //! | name             | type | count  | content |
 //! | :--------------- | :--- | :----- | :------ |
 //! | `head`           | u32  | 2      | group, `E` |
-//! | `rank`           | u32  | nT     | rank of each T vertex, increasing (T-local ids follow) |
-//! | `up_first_out`   | u32  | nT + 1 | upward CSR of T (heads are T-local, increasing, above the tail) |
-//! | `up_head`        | u32  | aT     | |
-//! | `boundary_first` | u32  | Mg + 1 | per cell of the group, its boundary vertices: |
-//! | `boundary`       | u32  | ...    | T-local ids, increasing |
+//! | `rank`           | BP32 | nT     | rank of each T vertex, increasing (T-local ids follow), as gaps (`r - prev - 1`, the first from −1) |
+//! | `up_degree`, `up_head` | | nT, aT | upward CSR of T (above; heads are T-local) |
+//! | `boundary_count` | BP32 | Mg     | per cell of the group, its number of boundary vertices |
+//! | `boundary`       | BP32 | ...    | its boundary vertices, T-local ids, increasing, as gaps per cell |
 //! | edge sections    |      |        | routing data of its edges (below) |
 //!
 //! **Defaults of metric k** (magic `OSMRDFLT`), optional (the *hybrid*
@@ -115,8 +127,10 @@
 //! | name  | type | count       | content |
 //! | :---- | :--- | :---------- | :------ |
 //! | `set` | u32  | ⌈2 aT / 32⌉ | bit `2 a + d` (word `/ 32`, bit `% 32`): direction `d` of arc `a` has a default |
-//! | `w`   | u32  | S           | the weight of each direction set, in order |
-//! | `mid` | u32  | S           | its middle vertex's rank |
+//! | `w`   | BP32 | S           | the weight of each direction set, in order |
+//! | `mid` | BP32 | S           | its middle vertex's rank `m` as `rank(tail) - 1 - m` (it ranks below the arc's tail) |
+//!
+//! Decoding them needs the group's skeleton (the ranks of the arcs' tails).
 //!
 //! **Cell** (magic `OSMRCELL`), `k` vertices, `B` boundary vertices, `a`
 //! arcs, `E` edges. Local vertex handles: `0..k` are the cell's ranks from
@@ -125,18 +139,19 @@
 //! | name           | type | count | content |
 //! | :------------- | :--- | :---- | :------ |
 //! | `head`         | u32  | 6     | group, cell (in the group), first rank, `k`, `B`, `E` |
-//! | `up_first_out` | u32  | k + 1 | upward CSR of the cell's vertices |
-//! | `up_head`      | u32  | a     | local handles, increasing (boundary ones last) |
+//! | `up_degree`, `up_head` | | k, a | upward CSR of the cell's vertices (above; heads are local handles, boundary ones last) |
 //! | edge sections  |      |       | routing data of its edges (below) |
 //!
-//! **Edge sections** (T and cells; ends are local handles, T-local for T):
+//! **Edge sections** (T and cells). An edge's source and target (first and
+//! last shape point, local handles, T-local for T) are its arc's ends, the
+//! lower one first when bit 0 of its flags is set; a loop's are its vertex.
 //!
 //! | name          | type | count  | content |
 //! | :------------ | :--- | :----- | :------ |
-//! | `e_end`       | u32  | 2 E    | source and target (first and last shape point) |
-//! | `e_arc`       | u32  | E      | the local arc joining them, `0xFFFFFFFF` for a loop |
-//! | `e_flags`     | u8   | E      | bit 0: the source is the lower end of the arc; bit 1: open forward to some profile of the group; bit 2: backward |
-//! | `e_w:<prof>`  | u32  | 2 E    | per profile of the group: travel time forward, backward (`0xFFFFFFFF`: closed) |
+//! | `e_arc`       | BP32 | E      | the local arc joining its ends, plus 1 (0 for a loop) |
+//! | `e_loop`      | BP32 | loops  | the vertex of each loop, in order |
+//! | `e_flags`     | BP32 | E      | bit 0: the source is the lower end of the arc; bit 1: open forward to some profile of the group; bit 2: backward |
+//! | `e_w:<prof>`  | BP32 | 2 E    | per profile of the group: travel time forward, backward, plus 1 (0: closed) |
 //!
 //! **Geometry** (magic `OSMRGEOM`, version 6), `E` edges (in Hilbert order
 //! of the centres of their extents: the snapping tree of a chunk, built by
@@ -184,9 +199,11 @@ pub const DEFAULTS_MAGIC: &[u8; 8] = b"OSMRDFLT";
 pub const CELL_MAGIC: &[u8; 8] = b"OSMRCELL";
 /// Geometry magic.
 pub const GEOM_MAGIC: &[u8; 8] = b"OSMRGEOM";
-/// Format version of the cells, skeletons and defaults (their layout is
-/// that of format 5).
-pub const VERSION: u32 = 5;
+/// Format version of the cells, skeletons and defaults: 6, their compact
+/// sections (format 6, phase 2: StreamVByte heads, BP32 degrees, ranks,
+/// boundaries and arcs, edge ends from their arcs, compact weights); 5
+/// before (`u32` arrays).
+pub const VERSION: u32 = 6;
 /// Format version of the manifest (format 6).
 pub const MANIFEST_VERSION: u32 = 6;
 /// Format version of the geometry chunks (format 6: BP32 shapes on the 0.1
@@ -364,13 +381,19 @@ impl<'a> Manifest<'a> {
         }
         let profiles = profile_names(&c)?;
         let sizes = c.u32s("sizes", Some(SIZES))?;
-        if sizes[SIZE_GEOM_VERSION] != GEOM_VERSION
-            || sizes[SIZE_PART_VERSION] != VERSION
-            || sizes[SIZE_MANIFEST_REVISION] != MANIFEST_REVISION
-        {
-            return Err(Error::Invalid(
-                "the manifest names chunk versions this reader does not know (a later format)",
-            ));
+        let named = [
+            sizes[SIZE_GEOM_VERSION],
+            sizes[SIZE_PART_VERSION],
+            sizes[SIZE_MANIFEST_REVISION],
+        ];
+        let known = [GEOM_VERSION, VERSION, MANIFEST_REVISION];
+        if named != known {
+            return Err(Error::Invalid(if named < known {
+                "the manifest names older chunk versions (cells, skeletons and defaults of \
+                 format 5 before its phase 2): cut the pack again with cch cells"
+            } else {
+                "the manifest names chunk versions this reader does not know (a later format)"
+            }));
         }
         let metrics = profiles.len() + 1;
         let (ng, m, nq, nc) = (
@@ -690,21 +713,130 @@ pub struct Edges<'a> {
     /// Local arc.
     pub arc: Cow<'a, [u32]>,
     /// `E_*` flags.
-    pub flags: &'a [u8],
-    /// Per profile of the group: forward, backward times.
-    pub w: Vec<Cow<'a, [u32]>>,
+    pub flags: Vec<u8>,
+    /// Per profile of the group: forward, backward times (`w + 1`, 0 for
+    /// closed: [`INF`]).
+    pub w: Vec<Packed<'a>>,
+}
+
+/// A BP32 stream ([`crate::bp32`]) and the offsets of its blocks (4 bytes
+/// per 32 values): read whole, in order, or one value at a time.
+#[derive(Debug)]
+pub struct Packed<'a> {
+    bytes: Cow<'a, [u8]>,
+    blocks: Vec<u32>,
+    count: usize,
+}
+
+impl<'a> Packed<'a> {
+    /// Checks a stream of `count` values (its block structure).
+    pub fn new(bytes: &'a [u8], count: usize, what: &'static str) -> Result<Self, Error> {
+        let blocks = bp32::blocks(bytes, count).map_err(|_| Error::BadSection(what))?;
+        Ok(Packed {
+            bytes: Cow::Borrowed(bytes),
+            blocks,
+            count,
+        })
+    }
+
+    /// The same stream, its bytes copied if borrowed.
+    pub fn into_owned(self) -> Packed<'static> {
+        Packed {
+            bytes: Cow::Owned(self.bytes.into_owned()),
+            blocks: self.blocks,
+            count: self.count,
+        }
+    }
+
+    /// Number of values.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Whether it has no value.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Value `i` (`None` past the end).
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<u32> {
+        let mut v = None;
+        bp32::for_range(&self.bytes, &self.blocks, self.count, i, 1, |x| {
+            v = Some(x);
+            Ok(())
+        })
+        .ok()?;
+        v
+    }
+
+    /// Every value, into `out` (cleared first).
+    pub fn decode_into(&self, out: &mut Vec<u32>) -> Result<(), Error> {
+        out.clear();
+        out.resize(self.count, 0);
+        bp32::shared::decode(&self.bytes, self.count, out)
+            .map(|_| ())
+            .map_err(|_| Error::BadSection("BP32"))
+    }
+
+    /// Bytes held: the stream (if owned) and its block offsets.
+    pub fn heap_bytes(&self) -> usize {
+        let own = match &self.bytes {
+            Cow::Owned(b) => b.len(),
+            Cow::Borrowed(_) => 0,
+        };
+        own + 4 * self.blocks.len()
+    }
 }
 
 impl<'a> Edges<'a> {
+    /// The edge sections of a part whose upward CSR (over `handles` local
+    /// handles) is `first_out`, `head`: each edge's arc, its ends from the
+    /// arc (lower end first unless flagged) or, for a loop, from `e_loop`.
     fn parse(
         c: &Container<'a>,
         mf: &Manifest,
         g: usize,
         ne: usize,
         handles: usize,
-        arcs: usize,
+        first_out: &[u32],
+        head: &[u32],
     ) -> Result<Self, Error> {
-        let arc = c.u32s("e_arc", Some(ne))?;
+        let mut arc =
+            bp32::decode(c.u8s("e_arc", None)?, ne).map_err(|_| Error::BadSection("e_arc"))?;
+        let flags: Vec<u8> = bp32::decode(c.u8s("e_flags", None)?, ne)
+            .map_err(|_| Error::BadSection("e_flags"))?
+            .into_iter()
+            .map(|f| u8::try_from(f).map_err(|_| Error::Invalid("e_flags")))
+            .collect::<Result<_, _>>()?;
+        let mut loops = 0usize;
+        for a in &mut arc {
+            *a = a.wrapping_sub(1);
+            if *a == INVALID {
+                loops += 1;
+            } else if *a as usize >= head.len() {
+                return Err(Error::Invalid("edge arc"));
+            }
+        }
+        let lv =
+            bp32::decode(c.u8s("e_loop", None)?, loops).map_err(|_| Error::BadSection("e_loop"))?;
+        let mut end = Vec::with_capacity(2 * ne);
+        let mut j = 0;
+        for (i, &a) in arc.iter().enumerate() {
+            if a == INVALID {
+                let v = lv[j];
+                j += 1;
+                end.extend_from_slice(&[v, v]);
+                continue;
+            }
+            let tail = (first_out.partition_point(|&o| o <= a) - 1) as u32;
+            let hi = head[a as usize];
+            if flags[i] & E_SOURCE_LOW != 0 {
+                end.extend_from_slice(&[tail, hi]);
+            } else {
+                end.extend_from_slice(&[hi, tail]);
+            }
+        }
         let mut w = Vec::new();
         let mut name = alloc::string::String::new();
         for k in mf.group_profiles(g) {
@@ -712,22 +844,19 @@ impl<'a> Edges<'a> {
             name.push_str("e_w:");
             name.push_str(mf.profiles[k]);
             let s = c.get(&name).ok_or(Error::MissingSection("e_w:<profile>"))?;
-            if s.dtype != crate::flat::DType::U32 || s.count != 2 * ne {
+            if s.dtype != crate::flat::DType::U8 {
                 return Err(Error::BadSection("e_w:<profile>"));
             }
-            w.push(crate::flat::u32_view(s.bytes));
+            w.push(Packed::new(s.bytes, 2 * ne, "e_w:<profile>")?);
         }
         let e = Edges {
-            end: c.u32s("e_end", Some(2 * ne))?,
-            flags: c.u8s("e_flags", Some(ne))?,
+            end: Cow::Owned(end),
+            flags,
             w,
-            arc,
+            arc: Cow::Owned(arc),
         };
         if e.end.iter().any(|&h| h as usize >= handles) {
             return Err(Error::Invalid("edge end"));
-        }
-        if e.arc.iter().any(|&a| a != INVALID && a as usize >= arcs) {
-            return Err(Error::Invalid("edge arc"));
         }
         Ok(e)
     }
@@ -737,13 +866,38 @@ impl<'a> Edges<'a> {
         self.arc.len()
     }
 
+    /// The same edges, owning their arrays (the chunk's bytes can go).
+    pub fn into_owned(self) -> Edges<'static> {
+        Edges {
+            end: Cow::Owned(self.end.into_owned()),
+            arc: Cow::Owned(self.arc.into_owned()),
+            flags: self.flags,
+            w: self.w.into_iter().map(Packed::into_owned).collect(),
+        }
+    }
+
+    /// Bytes held by the arrays it owns.
+    pub fn heap_bytes(&self) -> usize {
+        let own = |c: &Cow<[u32]>| match c {
+            Cow::Owned(v) => 4 * v.len(),
+            Cow::Borrowed(_) => 0,
+        };
+        own(&self.end)
+            + own(&self.arc)
+            + self.flags.len()
+            + self.w.iter().map(Packed::heap_bytes).sum::<usize>()
+    }
+
     /// Weight of edge `e` forward (`fwd`) or backward for metric slot `s`
     /// of the group (its profiles in order, then the length metric: the
     /// edge's length `len` where it is open).
     #[inline]
     pub fn weight(&self, s: usize, e: usize, fwd: bool, len: u32) -> u32 {
         if s < self.w.len() {
-            self.w[s][2 * e + if fwd { 0 } else { 1 }]
+            // Checked at load: a value past the end cannot be (closed).
+            self.w[s]
+                .get(2 * e + if fwd { 0 } else { 1 })
+                .map_or(INF, |v| v.wrapping_sub(1))
         } else if self.flags[e] & if fwd { E_FWD } else { E_BWD } != 0 {
             len
         } else {
@@ -922,28 +1076,74 @@ impl<'a> Geom<'a> {
         if e0 >= e1 {
             return Ok(());
         }
-        let bad = |_| Error::BadSection("pt_deltas");
         let ne = self.count();
+        if e1 as usize > ne {
+            return Err(Error::Invalid("no such edge"));
+        }
         let total = 2 * (*self.shape_first.last().unwrap_or(&0) as usize - ne);
-        let first = 2 * (self.shape_first[e0 as usize] as usize - e0 as usize);
-        let mut cur = bp32::Cursor::at(self.deltas, &self.blocks, total, first).map_err(bad)?;
+        let inner = |e: u32| 2 * (self.shape_first[e as usize] as usize - e as usize);
+        let (first, last) = (inner(e0), inner(e1));
         let [ox, oy] = [self.grid_box[0] as i64, self.grid_box[1] as i64];
         let (w, h) = (self.grid_box[2] as i64 - ox, self.grid_box[3] as i64 - oy);
         out.reserve((self.shape_first[e1 as usize] - self.shape_first[e0 as usize]) as usize);
-        for e in e0..e1 {
-            let [ax, ay] = self.anchor[e as usize];
-            let (mut x, mut y) = (ax as i64, ay as i64);
-            out.push([grid_f32(ox + x), grid_f32(oy + y)]);
-            for _ in 1..self.point_count(e) {
-                x += bp32::unzigzag32(cur.next_value().map_err(bad)?) as i64;
-                y += bp32::unzigzag32(cur.next_value().map_err(bad)?) as i64;
-                if !(0..=w).contains(&x) || !(0..=h).contains(&y) {
-                    return Err(Error::Invalid("geometry point outside its chunk's box"));
-                }
+        // Every edge has at least two points: one delta (two values) or
+        // more after its anchor. More than a block's worth of values (the
+        // edges of a snapping leaf) go through a cursor unpacking whole
+        // blocks, edge by edge; fewer (a path edge of a polyline) are read
+        // alone (bp32::for_range), each delta added as it comes (a closure
+        // that made the leaves' loop slower in wasm).
+        let n = last - first;
+        if n > 32 {
+            let bad = |_| Error::BadSection("pt_deltas");
+            let mut cur = bp32::Cursor::at(self.deltas, &self.blocks, total, first).map_err(bad)?;
+            for e in e0..e1 {
+                let [ax, ay] = self.anchor[e as usize];
+                let (mut x, mut y) = (ax as i64, ay as i64);
                 out.push([grid_f32(ox + x), grid_f32(oy + y)]);
+                for _ in 1..self.point_count(e) {
+                    x += bp32::unzigzag32(cur.next_value().map_err(bad)?) as i64;
+                    y += bp32::unzigzag32(cur.next_value().map_err(bad)?) as i64;
+                    if !(0..=w).contains(&x) || !(0..=h).contains(&y) {
+                        return Err(Error::Invalid("geometry point outside its chunk's box"));
+                    }
+                    out.push([grid_f32(ox + x), grid_f32(oy + y)]);
+                }
             }
+            return Ok(());
         }
-        Ok(())
+        let anchor = |e: u32, out: &mut Vec<[f32; 2]>| {
+            let [ax, ay] = self.anchor[e as usize];
+            out.push([grid_f32(ox + ax as i64), grid_f32(oy + ay as i64)]);
+            (ax as i64, ay as i64, self.point_count(e) - 1)
+        };
+        let mut e = e0;
+        let (mut x, mut y, mut left) = anchor(e, out);
+        let mut dx: Option<i64> = None;
+        let f = |v: u32| {
+            let d = bp32::unzigzag32(v) as i64;
+            let Some(ddx) = dx.take() else {
+                dx = Some(d);
+                return Ok(());
+            };
+            x += ddx;
+            y += d;
+            if !(0..=w).contains(&x) || !(0..=h).contains(&y) {
+                return Err(Error::Invalid("geometry point outside its chunk's box"));
+            }
+            out.push([grid_f32(ox + x), grid_f32(oy + y)]);
+            left -= 1;
+            if left == 0 {
+                e += 1;
+                if e < e1 {
+                    (x, y, left) = anchor(e, out);
+                }
+            }
+            Ok(())
+        };
+        bp32::for_range(self.deltas, &self.blocks, total, first, n, f).map_err(|e| match e {
+            Error::BadSection(_) => Error::BadSection("pt_deltas"),
+            e => e,
+        })
     }
 }
 
@@ -952,20 +1152,86 @@ pub fn mask_bytes(metrics: usize) -> usize {
     metrics.div_ceil(8).max(1)
 }
 
-/// Checks an upward CSR over `nodes` vertices whose heads are handles below
-/// `handles`, strictly increasing and above their tail.
-fn check_up(first_out: &[u32], head: &[u32], nodes: usize, handles: usize) -> Result<(), Error> {
-    check_first_out(first_out, nodes, head.len(), "up_first_out")?;
-    for x in 0..nodes {
-        let hs = &head[first_out[x] as usize..first_out[x + 1] as usize];
-        if hs.first().is_some_and(|&h| h as usize <= x)
-            || hs.last().is_some_and(|&h| h as usize >= handles)
-            || hs.windows(2).any(|w| w[0] >= w[1])
-        {
-            return Err(Error::Invalid("upward heads"));
+/// The upward CSR of `k` vertices from its sections (format 6 of the
+/// parts): `up_degree`, the BP32 of each vertex's number of upward arcs, and
+/// `up_head`, the 0-1-2-4 StreamVByte ([`crate::svb`]) of the deltas of its
+/// heads, each `h - prev - 1` from the previous head (from the vertex itself
+/// for the first): heads strictly increasing above their tail by
+/// construction, checked below `handles`.
+fn read_up(c: &Container, k: usize, handles: usize) -> Result<(Vec<u32>, Vec<u32>), Error> {
+    let deg =
+        bp32::decode(c.u8s("up_degree", None)?, k).map_err(|_| Error::BadSection("up_degree"))?;
+    let mut first = Vec::with_capacity(k + 1);
+    first.push(0u32);
+    let mut a = 0u64;
+    for d in deg {
+        a += d as u64;
+        if a >= (INVALID / 2) as u64 {
+            return Err(Error::Invalid("upward degrees"));
+        }
+        first.push(a as u32);
+    }
+    let mut head = crate::svb::decode(c.u8s("up_head", None)?, a as usize)?;
+    for x in 0..k {
+        let mut prev = x as u64;
+        for h in &mut head[first[x] as usize..first[x + 1] as usize] {
+            prev += 1 + *h as u64;
+            if prev >= handles as u64 {
+                return Err(Error::Invalid("upward heads"));
+            }
+            *h = prev as u32;
         }
     }
-    Ok(())
+    Ok((first, head))
+}
+
+/// The upward deltas of a CSR (writer side of [`read_up`]): the degrees and
+/// the head deltas.
+pub fn up_deltas(first_out: &[u32], head: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let k = first_out.len() - 1;
+    let mut deg = Vec::with_capacity(k);
+    let mut d = Vec::with_capacity(head.len());
+    for x in 0..k {
+        let mut prev = x as u32;
+        for &h in &head[first_out[x] as usize..first_out[x + 1] as usize] {
+            d.push(h - prev - 1);
+            prev = h;
+        }
+        deg.push(first_out[x + 1] - first_out[x]);
+    }
+    (deg, d)
+}
+
+/// Gaps of an increasing list (`v - prev - 1`, from `prev = -1`): the
+/// writer side of [`from_gaps`].
+pub fn gaps(v: &[u32]) -> Vec<u32> {
+    let mut prev = -1i64;
+    v.iter()
+        .map(|&x| {
+            let g = (x as i64 - prev - 1) as u32;
+            prev = x as i64;
+            g
+        })
+        .collect()
+}
+
+/// An increasing list below `bound` from the BP32 of its gaps ([`gaps`]).
+fn from_gaps(
+    bytes: &[u8],
+    count: usize,
+    bound: u32,
+    what: &'static str,
+) -> Result<Vec<u32>, Error> {
+    let mut v = bp32::decode(bytes, count).map_err(|_| Error::BadSection(what))?;
+    let mut prev = -1i64;
+    for x in &mut v {
+        prev += 1 + *x as i64;
+        if prev >= bound as i64 {
+            return Err(Error::Invalid(what));
+        }
+        *x = prev as u32;
+    }
+    Ok(v)
 }
 
 /// The skeleton T of a group.
@@ -1000,13 +1266,11 @@ impl<'a> Skeleton<'a> {
         let at = mf.group_info(g, GROUP_T_ARCS) as usize;
         let m = mf.group_info(g, GROUP_CELLS) as usize;
         let first = mf.group_info(g, GROUP_FIRST_CELL) as usize;
-        let rank = c.u32s("rank", Some(nt))?;
-        let up_first_out = c.u32s("up_first_out", Some(nt + 1))?;
-        let up_head = c.u32s("up_head", Some(at))?;
-        check_up(&up_first_out, &up_head, nt, nt)?;
         let n = mf.group_info(g, GROUP_RANKS);
-        if rank.windows(2).any(|w| w[0] >= w[1]) || rank.last().is_some_and(|&r| r >= n) {
-            return Err(Error::Invalid("T ranks"));
+        let rank = from_gaps(c.u8s("rank", None)?, nt, n, "rank")?;
+        let (up_first_out, up_head) = read_up(&c, nt, nt)?;
+        if up_head.len() != at {
+            return Err(Error::BadSection("up_head"));
         }
         let cells: usize = (first..first + m)
             .map(|i| (mf.cell_rank[2 * i + 1] - mf.cell_rank[2 * i]) as usize)
@@ -1015,13 +1279,29 @@ impl<'a> Skeleton<'a> {
         {
             return Err(Error::Invalid("T and cells do not partition the ranks"));
         }
-        let boundary_first = c.u32s("boundary_first", Some(m + 1))?;
-        let boundary = c.u32s("boundary", None)?;
-        check_first_out(&boundary_first, m, boundary.len(), "boundary_first")?;
-        for i in 0..m {
-            let b = &boundary[boundary_first[i] as usize..boundary_first[i + 1] as usize];
-            if b.windows(2).any(|w| w[0] >= w[1]) || b.last().is_some_and(|&v| v as usize >= nt) {
+        let counts = bp32::decode(c.u8s("boundary_count", None)?, m)
+            .map_err(|_| Error::BadSection("boundary_count"))?;
+        let mut boundary_first = Vec::with_capacity(m + 1);
+        boundary_first.push(0u32);
+        let mut nb = 0u64;
+        for &x in &counts {
+            nb += x as u64;
+            if nb > nt as u64 * m as u64 || nb >= (INVALID / 2) as u64 {
                 return Err(Error::Invalid("boundary"));
+            }
+            boundary_first.push(nb as u32);
+        }
+        let mut boundary = bp32::decode(c.u8s("boundary", None)?, nb as usize)
+            .map_err(|_| Error::BadSection("boundary"))?;
+        for i in 0..m {
+            let b = &mut boundary[boundary_first[i] as usize..boundary_first[i + 1] as usize];
+            let mut prev = -1i64;
+            for v in b.iter_mut() {
+                prev += 1 + *v as i64;
+                if prev >= nt as i64 {
+                    return Err(Error::Invalid("boundary"));
+                }
+                *v = prev as u32;
             }
             // Boundary vertices rank above the whole cell.
             if b.first()
@@ -1030,14 +1310,14 @@ impl<'a> Skeleton<'a> {
                 return Err(Error::Invalid("boundary below its cell"));
             }
         }
-        let edges = Edges::parse(&c, mf, g, ne, nt, at)?;
+        let edges = Edges::parse(&c, mf, g, ne, nt, &up_first_out, &up_head)?;
         Ok(Skeleton {
             group: g as u32,
-            rank,
-            up_first_out,
-            up_head,
-            boundary_first,
-            boundary,
+            rank: Cow::Owned(rank),
+            up_first_out: Cow::Owned(up_first_out),
+            up_head: Cow::Owned(up_head),
+            boundary_first: Cow::Owned(boundary_first),
+            boundary: Cow::Owned(boundary),
             edges,
         })
     }
@@ -1045,6 +1325,29 @@ impl<'a> Skeleton<'a> {
     /// Number of vertices.
     pub fn node_count(&self) -> usize {
         self.rank.len()
+    }
+
+    /// The same skeleton, owning its arrays (the chunk's bytes can go).
+    pub fn into_owned(self) -> Skeleton<'static> {
+        Skeleton {
+            group: self.group,
+            rank: Cow::Owned(self.rank.into_owned()),
+            up_first_out: Cow::Owned(self.up_first_out.into_owned()),
+            up_head: Cow::Owned(self.up_head.into_owned()),
+            boundary_first: Cow::Owned(self.boundary_first.into_owned()),
+            boundary: Cow::Owned(self.boundary.into_owned()),
+            edges: self.edges.into_owned(),
+        }
+    }
+
+    /// Bytes of its arrays.
+    pub fn heap_bytes(&self) -> usize {
+        4 * (self.rank.len()
+            + self.up_first_out.len()
+            + self.up_head.len()
+            + self.boundary_first.len()
+            + self.boundary.len())
+            + self.edges.heap_bytes()
     }
 
     /// Boundary of cell `c` (index in the group).
@@ -1059,28 +1362,50 @@ impl<'a> Skeleton<'a> {
 }
 
 /// The defaults of metric `k`, expanded: 4 values per T arc of its group
-/// (weight up, down; middle vertex up, down: `0xFFFFFFFF` for none).
-pub fn defaults_from_bytes(bytes: &[u8], k: usize, mf: &Manifest) -> Result<Vec<u32>, Error> {
+/// (weight up, down; middle vertex up, down: `0xFFFFFFFF` for none), from
+/// the chunk (format 6): `set`, a bit per arc direction (arc `a` up at bit
+/// `2a`, down `2a + 1`); `w`, the BP32 weights of the directions set;
+/// `mid`, the BP32 of `rank(tail) - 1 - mid` per direction set (the middle
+/// vertex ranks below the arc's tail, a T vertex of the group's skeleton
+/// `t`).
+pub fn defaults_from_bytes(
+    bytes: &[u8],
+    k: usize,
+    mf: &Manifest,
+    t: &Skeleton,
+) -> Result<Vec<u32>, Error> {
     let c = Container::parse(bytes, DEFAULTS_MAGIC, VERSION)?;
     let g = mf.metric_group[k] as usize;
     let at = mf.group_info(g, GROUP_T_ARCS) as usize;
+    if t.group as usize != g || t.up_head.len() != at {
+        return Err(Error::Invalid("defaults of another skeleton"));
+    }
     let set = c.u32s("set", Some((2 * at).div_ceil(32)))?;
     let n: usize = set.iter().map(|w| w.count_ones() as usize).sum();
-    let (w, mid) = (c.u32s("w", Some(n))?, c.u32s("mid", Some(n))?);
     if (2 * at) % 32 != 0 && set.last().is_some_and(|&x| x >> ((2 * at) % 32) != 0) {
         return Err(Error::Invalid("defaults: bits past the arcs"));
     }
-    if mid.iter().any(|&m| m == INVALID) {
-        return Err(Error::Invalid("defaults: no middle vertex"));
+    let w = bp32::decode(c.u8s("w", None)?, n).map_err(|_| Error::BadSection("w"))?;
+    let mid = bp32::decode(c.u8s("mid", None)?, n).map_err(|_| Error::BadSection("mid"))?;
+    if w.contains(&INF) {
+        return Err(Error::Invalid("defaults: weight"));
     }
     let mut ext = [INF, INF, INVALID, INVALID].repeat(at);
     let mut j = 0;
-    for i in 0..2 * at {
-        if set[i / 32] >> (i % 32) & 1 != 0 {
-            let (a, d) = (i / 2, i % 2);
-            ext[4 * a + d] = w[j];
-            ext[4 * a + 2 + d] = mid[j];
-            j += 1;
+    for u in 0..t.node_count() {
+        let ru = t.rank[u];
+        for a in t.up_first_out[u] as usize..t.up_first_out[u + 1] as usize {
+            for d in 0..2 {
+                let i = 2 * a + d;
+                if set[i / 32] >> (i % 32) & 1 != 0 {
+                    if mid[j] >= ru {
+                        return Err(Error::Invalid("defaults: middle vertex"));
+                    }
+                    ext[4 * a + d] = w[j];
+                    ext[4 * a + 2 + d] = ru - 1 - mid[j];
+                    j += 1;
+                }
+            }
         }
     }
     Ok(ext)
@@ -1134,10 +1459,8 @@ impl<'a> Cell<'a> {
             return Err(Error::Invalid("cell header"));
         }
         let k = (e - b) as usize;
-        let up_first_out = c.u32s("up_first_out", Some(k + 1))?;
-        let up_head = c.u32s("up_head", None)?;
-        check_up(&up_first_out, &up_head, k, k + nb)?;
-        let edges = Edges::parse(&c, mf, g, ne, k + nb, up_head.len())?;
+        let (up_first_out, up_head) = read_up(&c, k, k + nb)?;
+        let edges = Edges::parse(&c, mf, g, ne, k + nb, &up_first_out, &up_head)?;
         // Every edge has an end in the cell.
         for i in 0..edges.count() {
             if edges.end[2 * i] as usize >= k && edges.end[2 * i + 1] as usize >= k {
@@ -1150,9 +1473,28 @@ impl<'a> Cell<'a> {
             rank_begin: b,
             k: k as u32,
             b: nb as u32,
-            up_first_out,
-            up_head,
+            up_first_out: Cow::Owned(up_first_out),
+            up_head: Cow::Owned(up_head),
             edges,
         })
+    }
+
+    /// The same cell, owning its arrays (the chunk's bytes can go).
+    pub fn into_owned(self) -> Cell<'static> {
+        Cell {
+            id: self.id,
+            group: self.group,
+            rank_begin: self.rank_begin,
+            k: self.k,
+            b: self.b,
+            up_first_out: Cow::Owned(self.up_first_out.into_owned()),
+            up_head: Cow::Owned(self.up_head.into_owned()),
+            edges: self.edges.into_owned(),
+        }
+    }
+
+    /// Bytes of its arrays.
+    pub fn heap_bytes(&self) -> usize {
+        4 * (self.up_first_out.len() + self.up_head.len()) + self.edges.heap_bytes()
     }
 }
