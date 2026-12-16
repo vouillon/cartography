@@ -9168,3 +9168,306 @@ It has 5.2 points per edge, against 3.5 in Île-de-France.
   - the snap and polyline decode costs. Each path edge decodes its whole BP32 block;
     a block cache or a decode of the needed values only is possible.
   - `SHARE_MIN` and the cut's byte estimate.
+
+## Routing format 6, phase 2
+
+December 16, 2026. Base 7429fca (the merge of phase 1); branch
+`worktree-agent-ae96da0300d00af96`. This covers what phase 1 left to do (the cut's
+retuning, the polyline decode, an equality check on France) and phase 2 of the user's
+document "Routing Cell Pack Format v6" (§9), as far as the measurements supported it.
+Built: compact skeletons, cells and defaults (StreamVByte upward heads, BP32 everywhere
+else, no edge ends), with routes unchanged. Not built, on the measurements: the offline
+pruning, `u16` weights with an overflow table, a wasm SIMD decoder. Phase 1's packs
+and its France cuts are the reference; the monolithic packs are unchanged.
+
+### Phase 1's leftovers
+
+**Copies and the cut's estimate.** The cut's byte estimate still counted format 5's
+geometry, and `SHARE_MIN` (16 kB) was set on chunks about 4 times larger. A sweep on the
+phase 1 packs (`cch cells --share-min`, `--estimate`, then `cch cell-fetch`: short
+routes strict, long ones hybrid):
+- The format 5 estimate gives phase 1's cuts byte for byte.
+- Copies cost file size only. They save requests: Île-de-France bicycle long, 51
+  requests with copies under 16 kB, 39 under 32 kB, 20 under 64 kB, 85 with no copies;
+  the file is 156.73, 159.12 and 164.54 MB (155.16 with none). Luxembourg bicycle long:
+  21, 12 and 11 requests. The bytes of every route are within 0.5%.
+- Chosen: copies under 32 kB. The estimate counts format 6's geometry (5.0 bytes per
+  edge, 2.85 per point after an edge's first, no segment term), then, since phase 2,
+  its routing data too (below). Cells of 256 KiB with the geometry-only estimate, then
+  128 KiB with the whole of it, give about phase 1's cells (512 KiB at format 5 sizes):
+  Luxembourg car long 1,784 kB in 10 requests (1,890 kB, 10), bicycle long 3,161 kB in
+  11 requests (3,712 kB, 21), the short routes unchanged; Île-de-France car short 2,265
+  kB in 6 requests (2,304, 6). The files grow by the copies: Luxembourg 20.04 → 20.79
+  MB, Île-de-France 156.73 → 159.13 MB.
+- `cch cells --estimate format5` and `--estimate phase1` cut as before, for comparisons.
+
+**The polyline decode.** Phase 1's 4.2 times slower unpacking in wasm (Luxembourg car
+long, 46 → 192 µs) did not reproduce in a page running its build on its packs: 86 to
+104 µs, against format 5's 46. A profile of that route in Chrome gave `edges_xy` 21.5%
+and `Reader::block` 17.7% of the route: each path edge decoded its whole BP32 block.
+`bp32::for_range` now decodes only an edge's values from its block (the bits before
+are skipped). For more than 32 values (a snapping leaf's edges) a block cursor is
+kept, in phase 1's loop: reading those values through `for_range`, then through a
+closure taking one delta at a time, made snaps 20 to 30% slower in wasm. On phase 2's
+packs, three interleaved rounds against phase 1's build: Luxembourg car long unpacking
+74–82 µs (86–110), Île-de-France bicycle long 382–388 µs (456–510), snaps unchanged
+(table "In the browser" below). The decode at load (21 bytes per edge kept) stays:
+phase 2's memory is in T's arcs, not there (below).
+
+**France, cell packs against the monolithic pack.** The oracle test reads the whole
+pack into memory (5.1 GB) and cannot run under 6 GB. `cch queries PACK` writes random
+queries (seed 23, half the points near a segment, every other query with a 30 m
+radius, some across the country), `cch route` answers them on the monolithic pack, `cch
+cell-route` on a cell pack, fetching chunks on demand within a memory budget (2.5 GB)
+as the client does. Each answer prints every snap field, the cost, length, points, arc
+count, kind and a hash of the polyline's bits. Phase 1's France packs, 2,500 queries per
+metric:
+
+| metric | routes | over 100 km | 1 MB cut | default cut |
+| :-- | --: | --: | :-- | :-- |
+| car | 1,380 | 1,362 | equal (38.7 s, 2.97 GB) | equal (6.3 s, 2.96 GB) |
+| bicycle | 1,564 | 1,527 | equal (489.5 s, 4.05 GB) | equal (711.6 s, 4.26 GB) |
+| foot | 1,563 | 1,515 | equal (488.8 s, 4.03 GB) | equal (634.3 s, 4.16 GB) |
+| length | 1,573 | 1,528 | equal (540.8 s, 4.06 GB) | equal (739.2 s, 4.24 GB) |
+
+Every line of every answer is equal. `cch route` on the monolithic pack: 19 to 29 s and
+6.3 to 7.9 GB resident (the pack is mapped; its pages can be reclaimed).
+
+### Phase 2: the document's claims against the measurements
+
+`cch part-sizes PREFIX` decodes a cell pack and prints, per group, what each candidate
+encoding would take (Luxembourg, Île-de-France, France 1 MB, all phase 1).
+
+| claim (§2, §4, §5.2) | measured | outcome |
+| :-- | :-- | :-- |
+| 41.9% (car) and 51% (bicycle) of upward deltas are 0; StreamVByte 1.25 and 0.93 bytes per arc | 42 to 55% zero; 0.77 to 0.90 bytes per arc in cells, 0.30 to 0.35 in T | holds, better |
+| offline pruning removes 30 to 40% of the arcs | 9.3% (car) and 16.0% (bicycle) of arcs unused by every metric of the group in Luxembourg, 14.2% and 18.0% in Île-de-France | does not hold |
+| `u16` weights halve the weights | BP32 of the weights is smaller: Île-de-France cells 1.87 MB (car) and 9.10 MB (bicycle group) against 3.55 and 14.48 in `u16` | BP32 better |
+| overflow about 0% in cells at 0.1 s | 0 in cells | holds |
+| overflow 5 to 15% in upper T at 0.1 s | in the defaults (T's arcs through the cells), France 1 MB: foot 54%, length 64%; Île-de-France 14% and 21.5% | does not hold for foot and length |
+| T costs about 73 bytes per arc at runtime | France 1 MB bicycle: 463 MB at start for 6.64 M T arcs, about 70 bytes per arc | holds |
+
+So:
+- **Pruning was not built.** It removes too little, and arcs removed from T break its
+  runtime customisation: the incremental customisation of T needs every arc of its
+  chordal graph. It belongs with phase 3's pre-customised separator pieces, if anywhere.
+- **No `u16` weights.** BP32 is smaller than `u16` and needs no overflow table. A coarser
+  unit (0.5 s, 1 m) would change every route's cost, so the cell packs would no longer
+  equal the monolithic pack.
+- **No SIMD decoder.** The runtime decodes a part once, at load. A scalar StreamVByte
+  decoder costs nothing measurable there (loading times below).
+
+### What changed
+
+- **Parts** (skeletons, cells, defaults) are version 6; the manifest's `sizes` 11 says
+  so (5 before). The manifest's version (6), its revision (1) and the geometry chunks
+  are unchanged.
+  - Upward CSR: `up_degree`, BP32 of the degrees; `up_head`, 0-1-2-4 StreamVByte of
+    `head − prev − 1` (`prev` from the tail), a control byte per 4 values (`cch::svb`).
+  - T: `rank` as BP32 gaps; `boundary_count` and `boundary` (per-cell gaps) in BP32.
+  - Edges: no `e_end` (an edge's ends are its arc's, ordered by its flag; a loop's
+    vertex is in `e_loop`); `e_arc` (BP32 of arc + 1), `e_flags` and `e_w:<profile>`
+    (BP32 of w + 1, 0 when closed).
+  - Defaults: `w` in BP32, `mid` as BP32 of `rank(tail) − 1 − mid`. Decoding them
+    needs the group's T, loaded first (it always was).
+- **Runtime.** A part is decoded at load into the arrays phase 1 read from the chunk,
+  and the chunk is dropped; the edge weights stay compressed, decoded in full by a
+  customisation and one value at a time for a route's end edges (`bp32::for_range`). The part's
+  memory counts its decoded arrays.
+- **Checks.** Every decoded array is checked as before (degrees, heads increasing and in
+  range, ends derived from arcs, boundaries above their cell, defaults below their
+  tail). A new test mutates every non-geometry chunk of synthetic packs 60 times
+  (truncated, extended, bits flipped), with each mutated chunk's hash put in the
+  manifest so that it reaches the decoders: no panic, over a quarter refused.
+- **Versions.** Rust and OCaml (`Route_pack`) refuse a pack whose parts are version 5:
+  "an older cell pack: cut it again with cch cells". ABI and monolithic pack unchanged.
+- **The cut's estimate** (`Estimate::default`): 0.45 bytes per vertex, 0.85 per arc, 2.0
+  per edge, 2.0 per edge and profile, plus the geometry as above; cells of 128 KiB by
+  default. Measured cells with their geometry: Luxembourg at most 137 and 145 kB for
+  128 KiB (car, bicycle), 259 and 281 kB for 256 KiB.
+
+### Sizes
+
+The same cells (`--estimate format5 --share-min 16384`, phase 1's cut), bytes of the
+chunks:
+
+| | Luxembourg phase 1 | Luxembourg phase 2 | Île-de-France phase 1 | Île-de-France phase 2 |
+| :-- | --: | --: | --: | --: |
+| cells, car | 3.171 MB | 0.622 MB (19.6%) | 29.928 MB | 5.904 MB (19.7%) |
+| cells, bicycle group | 9.848 MB | 2.349 MB (23.9%) | 84.040 MB | 19.028 MB (22.6%) |
+| T, car | 23,728 B | 3,371 B | 458,984 B | 45,993 B |
+| T, bicycle group | 188,320 B | 19,629 B | 2,144,144 B | 175,630 B (8.2%) |
+| defaults, car | 38,992 B | 17,778 B | 525,352 B | 246,066 B |
+| defaults, bicycle group | 1,031,060 B | 492,172 B | 11,056,440 B | 5,419,998 B (49.0%) |
+| geometry, stored once | 4.702 MB | 4.702 MB | 26.956 MB | 26.956 MB |
+| `.rchunks` | 20.04 MB | 9.25 MB (−53.9%) | 156.73 MB | 59.40 MB (−62.1%) |
+| `.rcells` | 57,584 B | 57,584 B | 157,648 B | 157,648 B |
+
+With the new defaults (128 KiB, copies under 32 kB): Luxembourg 9.90 MB, 29 and 78
+cells (30 and 83); Île-de-France 61.79 MB, 150 and 151 cells (the hundred-cell cap
+decides there, as in phase 1). `cch cells`: Luxembourg 0.53 s, 90 MB; Île-de-France 4.43
+s, 679 MB (phase 1: 0.72 s, 90 MB; 5.68 s, 684 MB).
+
+### Native runtime: bytes fetched and memory per route
+
+`cch cell-fetch`, the routes of phase 1's table (start: manifest, T and its geometry;
+then the route's bytes beyond it, its requests, and the runtime's peak). Phase 2 on the
+same cells, then with the new defaults:
+
+| route | Luxembourg phase 1 | phase 2, same cells | phase 2, defaults | Île-de-France phase 1 | phase 2, same cells | phase 2, defaults |
+| :-- | --: | --: | --: | --: | --: | --: |
+| start, car / bicycle | 86 / 256 kB | 66 / 87 kB | 63 / 83 kB | 663 / 2,352 kB | 250 / 384 kB | 252 / 385 kB |
+| car short, strict | +714 kB, 4 req, 2.5 MB | +359 kB, 4, 2.4 MB | +355 kB, 4, 2.4 MB | +2,304 kB, 6, 15.1 MB | +1,046 kB, 6, 14.8 MB | +1,046 kB, 6, 14.8 MB |
+| car long, hybrid | +1,890 kB, 10, 6.2 MB | +906 kB, 10, 6.0 MB | +904 kB, 10, 6.0 MB | +4,957 kB, 12, 23.9 MB | +2,236 kB, 12, 23.4 MB | +2,236 kB, 12, 23.4 MB |
+| bicycle short, strict | +1,167 kB, 5, 7.0 MB | +493 kB, 5, 6.8 MB | +492 kB, 4, 6.7 MB | +6,226 kB, 15, 59.8 MB | +2,318 kB, 15, 58.7 MB | +2,318 kB, 10, 58.7 MB |
+| bicycle long, hybrid | +3,712 kB, 21, 13.7 MB | +1,791 kB, 21, 13.2 MB | +1,788 kB, 12, 13.0 MB | +22,976 kB, 51, 115.3 MB | +9,386 kB, 51, 111.9 MB | +9,373 kB, 39, 111.9 MB |
+| foot long, hybrid | +3,565 kB, 22, 13.3 MB | +1,731 kB, 22, 12.8 MB | +1,728 kB, 13, 12.6 MB | +17,783 kB, 47, 92.1 MB | +7,693 kB, 47, 89.7 MB | +7,689 kB, 37, 89.7 MB |
+
+Every route equals `cch route` (cost, length, points, arcs). The bytes fetched halve or
+better; the runtime's memory barely moves: a part is decoded at load into the same
+arrays, and only the weights stay compressed. Runtime memory is phase 3's (T's
+customisation state, about 70 bytes per arc).
+
+Cells of 192 and 256 KiB (Luxembourg; Île-de-France is at its cell cap) give fewer,
+larger cells: car long +1,321 and +1,444 kB in 7 requests, bicycle long +1,804 and
++2,263 kB in 12 and 15. 128 KiB is kept.
+
+### Native timings
+
+`cch bench-cells` (every cell loaded; 2,000 random pairs snapped then routed with the
+polyline; best of 3), phase 1's build on its packs and phase 2's on the same cells,
+interleaved, two rounds, load average 1.3 to 2.4 (phase 1's figures here are of the
+build kept as phase 1's for this work; they differ from phase 1's own table). µs per query:
+
+| | Luxembourg phase 1 | Luxembourg phase 2 | Île-de-France phase 1 | Île-de-France phase 2 |
+| :-- | --: | --: | --: | --: |
+| car: snap+snap+route | 93.3, 113.5 | 92.9, 91.8 | 295.8, 317.2 | 262.5, 277.4 |
+| car: of which snap+snap | 20.5, 25.0 | 23.8, 23.5 | 65.0, 68.8 | 60.3, 63.7 |
+| bicycle: snap+snap+route | 192.9, 229.6 | 211.7, 193.0 | 789.2, 703.7 | 689.6, 713.6 |
+| bicycle: of which snap+snap | 34.7, 41.6 | 44.0, 41.2 | 84.5, 73.2 | 77.7, 80.3 |
+| customising every cell and T, car | 4.01, 4.55 ms | 4.22, 4.02 ms | 68.8, 73.6 ms | 62.3, 65.4 ms |
+| customising every cell and T, bicycle | 19.4, 23.1 ms | 19.9, 19.7 ms | 360.1, 383.0 ms | 318.2, 331.4 ms |
+| loading every cell, car group | 9.6, 10.1 ms | 11.6, 11.7 ms | 104.4, 108.1 ms | 109.2, 118.9 ms |
+| loading every cell, bicycle group | 26.5, 29.2 ms | 31.6, 29.2 ms | 333.5, 356.7 ms | 340.5, 358.7 ms |
+| runtime, every cell loaded and customised | 69.2 MB | 66.3 MB | 706.7 MB | 682.5 MB |
+| peak RSS | 97.9 MB | 85.3 MB | 881.5 MB | 764.6 MB |
+
+Decoding at load costs 0 to 20%; queries and customisation are unchanged or a little
+faster. The peak resident size drops by the chunks no longer kept.
+
+### In the browser
+
+The page of phase 1 (headless Chrome, `routing.wasm` loading the chunks as the client
+does in hybrid mode, then timing snaps and routes on fresh instances), phase 1's build on
+its packs against phase 2's on the same cells, interleaved, three rounds (ranges over
+the rounds). `routing.wasm`: 199,167 bytes, 84,155 gzipped (phase 1: 189,751 and
+79,632). Bytes are the chunks loaded, T included.
+
+| route | chunks loaded p1 / p2 | wasm memory p1 / p2 | snap+snap p1 / p2 | route p1 / p2 (of which polyline) |
+| :-- | --: | --: | --: | --: |
+| Luxembourg car short | 386 / 169 kB | 3.0 / 3.0 MB | 13.5–23.5 / 13.0–13.5 µs | 24–34 (8–18) / 20–24 (8–12) µs |
+| Luxembourg car long | 1,919 / 914 kB | 7.9 / 7.7 MB | 14.5–17.0 / 14.5–15.0 µs | 116–148 (86–110) / 106–116 (74–82) µs |
+| Île-de-France car short | 2,082 / 759 kB | 14.7 / 14.6 MB | 22.5–25.5 / 22.5–26.0 µs | 102–112 (40–42) / 100–114 (34–44) µs |
+| Île-de-France car long | 5,462 / 2,328 kB | 25.7 / 25.2 MB | 27.5–31.0 / 27.5–31.0 µs | 280–314 (116–132) / 272–314 (108–130) µs |
+| Île-de-France bicycle short | 8,610 / 2,870 kB | 60.8 / 62.1 MB | 25.5–28.0 / 25.5–29.0 µs | 1,260–1,388 (262–286) / 1,240–1,390 (250–288) µs |
+| Île-de-France bicycle long | 25,136 / 9,578 kB | 112.9 / 109.7 MB | 35.5–42.0 / 36.0–36.5 µs | 1,068–1,252 (456–510) / 990–998 (382–388) µs |
+
+Every route has the same cost, length, points and arcs on both. A first version of the
+polyline change made snaps 20 to 30% slower in wasm: a closure read the snapping leaves'
+deltas one at a time. The leaves loop as in phase 1 again; only a path edge's few values
+go through `for_range`.
+
+### France
+
+Phase 1's monolithic pack (5.1 GB, unchanged) cut three ways by phase 2's `cch cells`:
+- **A**: phase 1's cells (`--estimate format5 --share-min 16384 --cells 0 --max-bytes
+  1048576`): the format's gain alone;
+- **B**: phase 2's estimate, cells of 512 KiB, no cap (`--cells 0 --max-bytes 524288`):
+  about twice A's bytes per cell;
+- **C**: the defaults (128 KiB, at most about a hundred cells per group), as phase 1's
+  default cut.
+
+| | phase 1, 1 MB | A | B | phase 1, default | C |
+| :-- | --: | --: | --: | --: | --: |
+| cells, car / bicycle group | 2,175 / 4,116 | 2,175 / 4,116 | 1,013 / 1,953 | 162 / 163 | 162 / 164 |
+| T arcs, car / bicycle group | 1.86 M / 6.64 M | 1.86 M / 6.64 M | 1.47 M / 5.16 M | 0.74 M / 1.86 M | 0.74 M / 1.87 M |
+| cells' bytes, car | 454.2 MB | 91.2 MB (20.1%) | 92.7 MB | 457.6 MB | 97.3 MB (21.3%) |
+| cells' bytes, bicycle group | 980.8 MB | 233.4 MB (23.8%) | 235.8 MB | 997.6 MB | 246.5 MB (24.7%) |
+| T, car / bicycle group | 7.98 / 27.88 MB | 0.80 / 2.57 MB | 0.57 / 1.85 MB | 3.06 / 7.60 MB | 0.24 / 0.56 MB |
+| defaults, car / bicycle group | 9.5 / 116.0 MB | 4.6 / 58.7 MB | 4.0 / 50.2 MB | 5.3 / 44.9 MB | 2.9 / 26.2 MB |
+| `.rchunks` | 2,120 MB | 915 MB (−56.8%) | 894 MB | 1,989 MB | 848 MB (−57.4%) |
+| `.rcells` | 3.21 MB | 3.21 MB | 1.58 MB | 0.18 MB | 0.19 MB |
+| `cch cells`, wall time and resident peak | 77 s, 8.6 GB | 122 s, 6.3 GB | 73 s, 8.6 GB | 83 s, 6.5 GB | 82 s, 8.8 GB |
+
+The cut's resident peak is mostly the mapped pack's pages (under a 6 GB cap). The
+document projected 0.9 to 1.2 GB for France's `.rchunks` after its phases 1 to 3.
+
+`cch cell-fetch` on the reference routes (Paris short 2.3470,48.8590 → 2.3709,48.8485,
+strict; Lille–Marseille 3.0573,50.6292 → 5.3698,43.2965, hybrid): start (manifest, T
+and its geometry), then the route's bytes beyond it, its requests, and the runtime's
+peak:
+
+| | phase 1, 1 MB | A | B | phase 1, default | C |
+| :-- | --: | --: | --: | --: | --: |
+| car start | 11.9 MB, runtime 131 MB | 4.7 MB, 131 MB | 2.5 MB, 103 MB | 3.3 MB, 52 MB | 0.5 MB, 52 MB |
+| car short | +5.4 MB, 6 req, 147 MB | +2.9 MB, 6, 146 MB | +5.1 MB, 5, 128 MB | +17.4 MB, 3, 109 MB | +7.9 MB, 3, 107 MB |
+| car Lille–Marseille | +30.5 MB, 41 req, 228 MB | +14.7 MB, 41, 226 MB | +20.9 MB, 34, 235 MB | +107.5 MB, 15, 388 MB | +52.8 MB, 15, 377 MB |
+| bicycle start | 32.0 MB, runtime 463 MB | 6.7 MB, 463 MB | 3.9 MB, 359 MB | 7.9 MB, 129 MB | 0.8 MB, 129 MB |
+| bicycle short | +7.4 MB, 17 req, 489 MB | +3.0 MB, 17, 488 MB | +4.2 MB, 13, 395 MB | +40.2 MB, 9, 271 MB | +16.1 MB, 8, 265 MB |
+| bicycle Lille–Marseille | +83.1 MB, 162 req, 714 MB | +39.3 MB, 162, 706 MB | +43.6 MB, 123, 625 MB | +194.6 MB, 61, 728 MB | +93.5 MB, 59, 700 MB |
+| foot Lille–Marseille | +83.6 MB, 179 req, 708 MB | +40.9 MB, 179, 701 MB | +46.5 MB, 134, 630 MB | +219.4 MB, 63, 801 MB | +106.4 MB, 60, 770 MB |
+
+Every route has phase 1's cost, length, points and arcs. Against the targets (start
+plus route):
+- car short route ≤ 3 MB: not met. A fetches 7.6 MB in all (phase 1: 17.3), B 7.6, C
+  8.4. The start is T and its defaults; a short route needs phase 3's separator
+  pieces.
+- Lille–Marseille ≤ about 40 MB: met for car with A (19.4 MB; phase 1 42.4) and B (23.5
+  MB), not with C (53.3 MB). Bicycle: 46.0 MB with A (phase 1 115.1).
+- wasm ≤ 300 MB: the native runtime's peak for car is 226 to 235 MB on A and B. For
+  bicycle it stays at 625 to 706 MB: T's arcs and their customisation state, about 70
+  bytes per arc, unchanged by phase 2. That is phase 3's.
+- At France's scale, B's larger cells trade 6 MB more on the long car route for 104 MB
+  less bicycle runtime at start. The default (C) keeps few cells; `--cells 0
+  --max-bytes 524288` (B) or `1048576` (A) suit France better.
+
+### Correctness
+
+- **Cell packs against their monolithic packs** (`cch queries`, `cch route`, `cch
+  cell-route`, every field of every answer compared, line for line), the phase 2 cuts
+  with the defaults (Monaco at 32 KiB and Liechtenstein at 64 KiB, `--cells 0`, for
+  more cells): Monaco, Liechtenstein, Luxembourg and Île-de-France, 10,000 queries
+  per metric (car, bicycle, foot, length), hybrid and strict: all equal (5,310 to 6,577
+  routes per metric). After the snapping leaves' loop change, Monaco and Luxembourg
+  again, 2,500 per metric, both modes: equal.
+- **France** (cuts A and C above, `cch queries` with seed 23, 2,500 queries per metric,
+  the monolithic pack's answers against the cell packs', chunks fetched on demand
+  within 2.5 GB): car, 1,376 routes (925 over 100 km), equal on A (37.8 s, 2.5 GB) and
+  C (5.9 s, 2.5 GB); bicycle, 1,506 routes (1,009 over 100 km), equal on A (396 s, 3.3
+  GB, 236,112 chunk loads); the other runs in progress when this was written.
+- **Corrupt chunks**: the new test `corrupt_part_chunks` (two seeds, 60 mutations of
+  every skeleton, cell and defaults chunk, the manifest naming the mutated chunk's hash)
+  and `bp32`/`svb` corrupt-stream tests: errors, never a panic.
+- **Suites**: `cargo test --release` in `routing-rs` (status 0); `dune build` and `dune
+  test test/routing` (status 0); `web/test/route.sh` (status 0: Monaco, Liechtenstein
+  and Luxembourg, wasm and JS builds, monolithic and cell packs, 10,000 random queries
+  each, every field equal to native). `cargo clippy` stops on a lint in
+  `tests/cells.rs` (line 400) that predates this work.
+
+### Versions, and what to rebuild
+
+- Parts are chunk version 6 (`sizes` 11); manifest version 6, revision 1, geometry
+  chunks version 6 and wasm ABI 3 are unchanged; the monolithic `.routing` format is
+  unchanged.
+- To rebuild: every cell pack (`cch cells`, or `osmq routing-pack --cells`), and
+  `routing.wasm` (`routing-rs/build-wasm.sh`). Monolithic packs (`web/data/*.routing`)
+  stay. A viewer or runtime of phase 1 refuses phase 2's cell packs (a later format),
+  and phase 2's refuses phase 1's ("cut it again").
+
+### Not done
+
+- Pruning, `u16` weights and a SIMD decoder: not built (above).
+- Runtime memory: unchanged but for the weights; the wasm target (300 MB) is not met for
+  bicycle on France. That is T's customisation state, for phase 3.
+- France in the browser: not run; its figures are `cch cell-fetch`'s.
+- The phone was not connected.

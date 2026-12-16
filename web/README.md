@@ -1815,7 +1815,10 @@ format 5's 512 KiB counted the geometry at 4 times and the routing data at about
 times these sizes, which gave about the same cells).
 France at 1 MB cells (format 5):
 `.rchunks` 3.52 GB, `.rcells` 3.17 MB. A short car route fetches about 20 MB,
-Lille–Marseille 63 MB (`bench/m10-france.md`, "Country-scale web loading").
+Lille–Marseille 63 MB (`bench/m10-france.md`, "Country-scale web loading"). The same cells
+in format 6 since its phase 2: `.rchunks` 0.92 GB; car start 4.7 MB, then a short
+route +2.9 MB, Lille–Marseille +14.7 MB (`cch cells --cells 0 --max-bytes 1048576
+--estimate format5 --share-min 16384`; "Routing format 6, phase 2").
 
 Format 6 (`bench/m10-france.md`, "Routing format 6, phase 1") stores a geometry chunk's
 shapes as BP32 deltas on a 0.1 grid (the map chunks' codec, `tricodec-rs/src/bp32.rs`,
