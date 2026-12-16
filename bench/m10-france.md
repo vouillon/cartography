@@ -9417,16 +9417,18 @@ peak:
 | bicycle Lille–Marseille | +83.1 MB, 162 req, 714 MB | +39.3 MB, 162, 706 MB | +43.6 MB, 123, 625 MB | +194.6 MB, 61, 728 MB | +93.5 MB, 59, 700 MB |
 | foot Lille–Marseille | +83.6 MB, 179 req, 708 MB | +40.9 MB, 179, 701 MB | +46.5 MB, 134, 630 MB | +219.4 MB, 63, 801 MB | +106.4 MB, 60, 770 MB |
 
-Every route has phase 1's cost, length, points and arcs. Against the targets (start
-plus route):
-- car short route ≤ 3 MB: not met. A fetches 7.6 MB in all (phase 1: 17.3), B 7.6, C
-  8.4. The start is T and its defaults; a short route needs phase 3's separator
-  pieces.
+Every route has phase 1's cost, length, points and arcs. Against the targets (the
+document's format 5 figures count the start with the route):
+- car short route ≤ 3 MB: met beyond the start on A (+2.9 MB), not with it: A fetches
+  7.6 MB in all (phase 1: 17.3), B 7.6, C 8.4. The start is T and its defaults; a
+  smaller one needs phase 3's separator pieces.
 - Lille–Marseille ≤ about 40 MB: met for car with A (19.4 MB; phase 1 42.4) and B (23.5
   MB), not with C (53.3 MB). Bicycle: 46.0 MB with A (phase 1 115.1).
-- wasm ≤ 300 MB: the native runtime's peak for car is 226 to 235 MB on A and B. For
-  bicycle it stays at 625 to 706 MB: T's arcs and their customisation state, about 70
-  bytes per arc, unchanged by phase 2. That is phase 3's.
+- wasm ≤ 300 MB: inferred from the native runtime's peak (France was not run in the
+  browser; in Île-de-France the wasm memory is within 10% of the native
+  runtime's peak): 226 to 235 MB for car on A and B. For bicycle it stays at 625 to 706 MB: T's
+  arcs and their customisation state, about 70 bytes per arc, unchanged by phase 2.
+  That is phase 3's.
 - At France's scale, B's larger cells trade 6 MB more on the long car route for 104 MB
   less bicycle runtime at start. The default (C) keeps few cells; `--cells 0
   --max-bytes 524288` (B) or `1048576` (A) suit France better.
@@ -9438,20 +9440,32 @@ plus route):
   with the defaults (Monaco at 32 KiB and Liechtenstein at 64 KiB, `--cells 0`, for
   more cells): Monaco, Liechtenstein, Luxembourg and Île-de-France, 10,000 queries
   per metric (car, bicycle, foot, length), hybrid and strict: all equal (5,310 to 6,577
-  routes per metric). After the snapping leaves' loop change, Monaco and Luxembourg
-  again, 2,500 per metric, both modes: equal.
-- **France** (cuts A and C above, `cch queries` with seed 23, 2,500 queries per metric,
+  routes per metric), with the final build (and with the build before the snapping
+  leaves' loop change).
+- **France** (cuts A and C above; `cch queries` with seed 23, 2,500 queries per metric;
   the monolithic pack's answers against the cell packs', chunks fetched on demand
-  within 2.5 GB): car, 1,376 routes (925 over 100 km), equal on A (37.8 s, 2.5 GB) and
-  C (5.9 s, 2.5 GB); bicycle, 1,506 routes (1,009 over 100 km), equal on A (396 s, 3.3
-  GB, 236,112 chunk loads); the other runs in progress when this was written.
+  within 2.5 GB). Every line of every answer equal:
+
+  | metric | routes | over 100 km | A | C |
+  | :-- | --: | --: | :-- | :-- |
+  | car | 1,376 | 925 | equal (37.8 s, 2.5 GB) | equal (5.9 s, 2.5 GB) |
+  | bicycle | 1,506 | 1,009 | equal (396.2 s, 3.3 GB) | equal (547.7 s, 3.5 GB) |
+  | foot | 1,498 | 999 | equal (533.9 s, 3.3 GB) | equal (548.0 s, 3.4 GB) |
+  | length | 1,525 | 1,031 | equal (382.6 s, 3.3 GB) | equal (566.1 s, 3.5 GB) |
+
+  This query set is not the one of phase 1's check above, which used an earlier
+  `cch queries` without short destinations (car: 925 routes over 100 km here, 1,362
+  there, with the same seed).
 - **Corrupt chunks**: the new test `corrupt_part_chunks` (two seeds, 60 mutations of
   every skeleton, cell and defaults chunk, the manifest naming the mutated chunk's hash)
   and `bp32`/`svb` corrupt-stream tests: errors, never a panic.
 - **Suites**: `cargo test --release` in `routing-rs` (status 0); `dune build` and `dune
   test test/routing` (status 0); `web/test/route.sh` (status 0: Monaco, Liechtenstein
   and Luxembourg, wasm and JS builds, monolithic and cell packs, 10,000 random queries
-  each, every field equal to native). `cargo clippy` stops on a lint in
+  each, every field equal to native; its cells per group are phase 1's, Monaco car 1
+  and bicycle 6, Liechtenstein 5 and 11; the "bytes" lines of that run print 0 kB,
+  not investigated: browser bytes were measured only by the page above, not with
+  `BYTES_ONLY=1`). `cargo clippy` stops on a lint in
   `tests/cells.rs` (line 400) that predates this work.
 
 ### Versions, and what to rebuild
