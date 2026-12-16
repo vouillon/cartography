@@ -20,7 +20,8 @@
 # chunk boxes by their labels' reach for the rarer case of a chunk beyond the margin);
 # one-way arrows drawn at z17.3 (at least 30, counted as shapes), none at z15.5;
 # buildings fade in (none of their full colour at z14.02, plenty at 14.6); a small label
-# atlas (200 rows: each view fits, four do not) evicts shelves rather than being emptied.
+# atlas (200 rows: each view fits, four do not) evicts shelves rather than being emptied,
+# also with the label worker drawing its images (labelworker=1).
 # Labels near the view (December 15, 2026: only the labels placed near the view have an
 # item, made again when the view leaves their box), on Luxembourg at zoom 19, laptop and
 # phone viewports: five pans of 0.3 of the view's shorter side, each leaving the box, at least
