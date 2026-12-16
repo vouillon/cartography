@@ -9462,10 +9462,10 @@ document's format 5 figures count the start with the route):
 - **Suites**: `cargo test --release` in `routing-rs` (status 0); `dune build` and `dune
   test test/routing` (status 0); `web/test/route.sh` (status 0: Monaco, Liechtenstein
   and Luxembourg, wasm and JS builds, monolithic and cell packs, 10,000 random queries
-  each, every field equal to native; its cells per group are phase 1's, Monaco car 1
-  and bicycle 6, Liechtenstein 5 and 11; the "bytes" lines of that run print 0 kB,
-  not investigated: browser bytes were measured only by the page above, not with
-  `BYTES_ONLY=1`). `cargo clippy` stops on a lint in
+  each, every field equal to native; cells per group with the script's sizes: Monaco
+  1 and 6, Liechtenstein 5 and 11, against 1 and 4, 5 and 12 in phase 1; the "bytes"
+  lines of that run print 0 kB, as phase 1's did without `BYTES_ONLY=1`, which was not
+  run: browser bytes are the page's above). `cargo clippy` stops on a lint in
   `tests/cells.rs` (line 400) that predates this work.
 
 ### Versions, and what to rebuild

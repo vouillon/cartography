@@ -1811,8 +1811,8 @@ that T stays one range) and of chunks under 32 kB (16 kB before the retuning tha
 copies cost file size, not route bytes, and save requests). The cut aims at cells of
 at most 128 KiB with their geometry (or a hundredth of the group, when larger), counted
 at the sizes of format 6's chunks since its phase 2 (`cch_build::cells::Estimate`;
-format 5's 512 KiB counted the geometry at 4 times and the routing data at about 2.5
-times these sizes, which gave about the same cells).
+format 5's 512 KiB counted the geometry and the routing data at about 4 to 5 times
+these sizes, which gave about the same cells).
 France at 1 MB cells (format 5):
 `.rchunks` 3.52 GB, `.rcells` 3.17 MB. A short car route fetches about 20 MB,
 Lille–Marseille 63 MB (`bench/m10-france.md`, "Country-scale web loading"). The same cells
