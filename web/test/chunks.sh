@@ -90,7 +90,17 @@ if has('luxembourg.map'):
     # a period of 5 widths: 16.2 px at zoom 17, 20 px at 18; at 17.55 that of 18 drawn
     # 2^-0.45 times (14.6 px, a dash of 2.56 widths of 4 px, measured 2.25 to 2.5: the
     # fitting and the antialiased ends); every dash must be at least 2.25 widths long.
-    suites.append({'kind': 'dashes', 'map': 'data/luxembourg.map', 'view': [6.1525, 49.66915], 'colour': [153, 102, 0],
+    # Dashes in widths of the stroke need a map of manifest version 11 (757b646): format
+    # 2 maps (version 6) have no dashes, version 10 dashes in pixels only. An older map
+    # is not a failure of the client: the suite is skipped, said so, exit code 3.
+    with open(f'{site}/data/luxembourg.map', 'rb') as f:
+        lux_version = int.from_bytes(f.read(12)[8:12], 'little')
+    dashes_ok = lux_version >= 11
+    if not dashes_ok and (not os.environ.get('ONLY') or 'dashes' in os.environ['ONLY'].split(',')):
+        with open(f'{work}/outdated', 'a') as f:
+            f.write(f'dashes: web/data/luxembourg.map is of manifest version {lux_version}, built before dashes in '
+                    f'widths of their stroke (version 11, osmq render-chunks DB --format-v3): suite not run\n')
+    if dashes_ok: suites.append({'kind': 'dashes', 'map': 'data/luxembourg.map', 'view': [6.1525, 49.66915], 'colour': [153, 102, 0],
                    'cases': [{'zoom': 17, 'period_px': 16.2, 'fraction': 0.7, 'width_px': 3.24},
                              {'zoom': 18, 'period_px': 20, 'fraction': 0.7, 'width_px': 4},
                              {'zoom': 17.55, 'period_px': 20, 'fraction': 0.7, 'width_px': 4}],
@@ -116,12 +126,20 @@ json.dump(plan, open(f'{work}/plan.json', 'w'))
 if not suites:
     print('SKIP: no chunked map in web/data/ (osmq render-chunks DB --out web/data)')
 PY
-grep -q '"suites": \[\]' "$WORK/plan.json" && exit 0
+# Suites skipped for an outdated map: said so, and a skip is not a pass (exit code 3 if
+# nothing failed).
+outdated=0
+if [ -s "$WORK/outdated" ]; then sed 's/^/OUTDATED MAP: /' "$WORK/outdated"; outdated=3; fi
+grep -q '"suites": \[\]' "$WORK/plan.json" && exit $outdated
 set +e
 timeout ${CHUNKS_TIMEOUT:-3600} node web/test/chunks.mjs "$WORK/plan.json"
 code=$?
 set -e
 if [ $code -eq 2 ]; then exit 0; fi
+if [ $outdated -ne 0 ]; then
+  sed 's/^/OUTDATED MAP: /' "$WORK/outdated"
+  [ $code -ne 0 ] || code=$outdated
+fi
 [ -f "$WORK/results.json" ] && cp "$WORK/results.json" "${RESULTS:-/dev/null}" 2>/dev/null || true
 if [ -n "${SHOTS:-}" ] && command -v pngquant > /dev/null; then
   for f in web/screenshots/monaco-map-*.png web/screenshots/luxembourg-*.png; do
