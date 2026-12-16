@@ -9640,3 +9640,95 @@ its own, one after the other, under `capped 3G` with the other agents' jobs alon
 22 minutes in all, 253 checks, none failing (`/usr/bin/time -v`: maximum resident
 2,594,120 kB). The parent held 550 MB meanwhile (the unit tests, run before the phases
 then); they now run after them.
+
+## Pavements and one-way arrows (December 16, 2026)
+
+Two style changes on 80dbde4 (`web/README.md`, "Roads and fades" and "Dashed strokes").
+
+**One-way arrows** (client only, no format change). The arrows were 8 to 12 CSS pixels
+long with a head at most 0.8 of the road's half width wide and a shaft of 1.3 pixels.
+Measured on the smoke test's view (Luxembourg, zoom 17.3, 800×600, SwiftShader, dpr 1):
+the full-colour cores of the 38 arrows were 2 to 10 pixels long, median 4, only one of 8
+or more: the shaft, straddling two pixel columns, faded to a pale line and an arrow read
+as its head, a dot of 3 or 4 pixels. Now: 10 + (w − 4) / 4 pixels long for a road `w`
+pixels wide (10 to 15), a head 0.42 of the length long and 0.64 of it wide but at most
+1.5 pixels wider than the road, a shaft of 0.16 of the length (1.6 to 2.2), at least 100
+pixels and 8 lengths apart, none on roads drawn narrower than 3.5 pixels. Same view: 39
+shapes, 16 of them 8 pixels long or more (`smoke.sh` now requires 10). Sizes per class
+and zoom: `web/README.md`.
+
+**Pavements.** `highway=footway|path` with `footway=sidewalk|crossing|traffic_island`
+(Île-de-France: 108,104 + 762 sidewalks, 69,398 + 505 crossings, 4,028 traffic islands,
+against 155,420 other footways and 61,432 paths; Luxembourg: 3,511, 2,989 and fewer than
+20, against 16,093 and 16,641) get a class of their own, drawn from zoom 17.5 and fading
+in to full colour at 18, without a label. Other footways and paths unchanged.
+
+**Bytes** (`osmq render-chunks --format-v3` of 80dbde4 and of this change, review
+databases):
+
+| map | chunks before | after | manifest before | after | index before | after |
+| :-- | --: | --: | --: | --: | --: | --: |
+| Monaco | 201,786 | 202,618 | 56,904 | 57,544 | | |
+| Liechtenstein | 2,001,332 | 2,003,380 | 64,136 | 64,776 | | |
+| Luxembourg | 30,473,848 | 30,479,672 | 117,960 | 118,600 | 54,912 | 54,848 |
+| Île-de-France | 140,580,964 | 140,666,980 | 86,472 | 87,112 | 643,744 | 643,552 |
+
+The tiers below zoom 14 are identical (footways were already only in the last tier):
+the last tier of Île-de-France has 4,349,353 features instead of 4,335,297 (lines are no
+longer joined across a pavement meeting a footway: 648,216 joined rows instead of
+633,531), 103.01 MB instead of 102.91, 3,386 chunks instead of 3,381; its labels lose
+590 line labels (named pavements and crossings: 179,897 instead of 180,487), 6.98 MB
+instead of 6.99. Luxembourg: 729 more features, 20 fewer line labels. The manifests
+grow by one class (640 bytes). A variant drawn from zoom 18 without fade has the same
+chunks, byte for byte. Routing packs are built from `osm/routing`, which does not use
+the style: unchanged.
+
+**Screenshots** (headless Chrome, SwiftShader, 1000×700 at dpr 1, 420×320 at dpr 2.625;
+before: the release site and maps of 80dbde4). Paris Châtelet at 16: the faint pink
+pavement dashes along every street are gone, the paths of Les Halles, Beaubourg and the
+squares stay; the arrows are a little larger on residential streets, none on service
+roads. At 17: before, dashed pavements on both sides of every street; after, the streets
+are clean, the arrows (11 pixels) read as arrows, the separate cycle tracks of Rivoli and
+Sébastopol stay as blue lines. At 17.5 the same as 17 for the pavements. At 18 and 19
+the pavements are drawn as before; the arrows are 13 to 15 pixels long on roads of 17 to
+27 pixels.
+Bois de Vincennes at 16 and 17: paths and tracks unchanged. Luxembourg-Ville at 16: no
+arrows on the pedestrian streets of the old town (3.2 pixels); at 17 and 17.3 the arrows
+are twice as visible; at 18 unchanged but for the arrows. Levallois-Perret (one-way
+streets) at 16, 17, 18: an arrow on most blocks, 10 pixels at 16 (overflowing a 4 pixel
+street by about 0.75 pixel on each side), 11 at 17, 13 at 18. At dpr 2.625 (Paris 17,
+Luxembourg 17.3, Levallois 17) the arrows are crisp. Labels move a little where pavement
+labels were removed (e.g. other restaurant names win a place at Paris 17 and 18; at Paris
+16 the "Pont des Arts" point of interest is not placed after, its line label is).
+
+**Frames.** GPU time per frame (timer queries, 60 frames, release builds, laptop GPU),
+p50 in ms over six rounds (three before then after, three after then before), with the
+machine loaded by other jobs (load average 10 to 24):
+
+| view | before | after |
+| :-- | :-- | :-- |
+| Paris z18 | 0.912 0.974 1.085 1.283 1.150 2.434 (median 1.118) | 0.880 1.322 1.982 0.972 1.045 1.097 (1.071) |
+| Bois de Vincennes z16 | 1.166 1.875 1.540 1.348 2.293 1.758 (1.649) | 1.307 1.495 1.435 1.848 1.566 1.149 (1.465) |
+| Luxembourg-Ville z17 | 1.411 1.890 1.666 1.980 2.730 2.587 (1.935) | 2.230 2.159 3.241 2.204 1.566 1.375 (2.181) |
+
+The spread within each column (up to a factor of 2) is larger than any difference
+between them: no change measurable under this load. The arrows' quads are as many as
+before (one per segment of a one-way road), a little taller.
+
+**Tests** (this tree, the maps above in `web/data`, Monaco's pack rebuilt, the
+Liechtenstein pack and the routing packs of the main checkout): `dune build` and
+`dune test --force` exit 0 (with a new check that the compiled line classifier agrees
+with `Style.classify`, pavements included), `web/test/smoke.sh` exit 0 (39 arrows at
+17.3, 16 of them 8 pixels long or more), `web/test/chunks.sh` exit 0. A first smoke run
+on the arrows alone (maps of 80dbde4) failed twice, on test data and timing: a
+Liechtenstein pack rebuilt from the review database is framed differently from the
+routing pack (routing disabled: a console error), and one inertia fling ("at rest after
+NaN ms") that passed in the final run.
+
+**Not done.** Cycleways along streets: Île-de-France has 16,844 `highway=cycleway` ways,
+9,433 of them without a `cycleway=*` subtag, 4,110 `cycleway=crossing`, 1,747
+`cycleway=on_street`, 1,280 `cycleway=sidewalk`. In the screenshots the separate cycle
+tracks (Rivoli, Sébastopol) are a solid blue line along a few major streets at 17, not
+the clutter the pavements were; the crossings are short. Left unchanged; the subtags
+`crossing` and `sidewalk` would be the ones to treat as pavements if wanted. Not
+measured: the phone, France.
