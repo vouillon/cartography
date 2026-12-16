@@ -238,7 +238,11 @@ async function mouseTests(cdp) {
     const zs = out.filter((r) => r[0] >= t0).map((r) => r[3]);
     const monotone = zs.every((z, i) => i === 0 || (dys[0] < 0 ? z >= zs[i - 1] : z <= zs[i - 1]));
     const reached = (out.find((r) => r[0] >= t0 && r[3] === z1) || [still])[0] - t0;
-    const anim = animTime(out, t0, (r) => r[3] === z1);
+    // Animation time from the frame before the first that moved: neither the event's
+    // delivery nor the frames drawn before it count (with frames of 180 ms in software
+    // GL, they added up to two capped intervals that the viewer never stepped).
+    const j = out.findIndex((r) => r[0] >= t0 && r[3] !== z0);
+    const anim = j > 0 ? animTime(out, out[j - 1][0], (r) => r[3] === z1) : NaN;
     const frame = median(intervals(out));
     const between = zs.filter((z) => (z - z0) * (z1 - z) > 0).length;
     return { z0, zNow, z1, centre, under, monotone, reached, anim, frame, frames: zs.length, between };
@@ -316,9 +320,11 @@ async function mouseTests(cdp) {
   if (eased.between === 0) fail('wheel: the notch zoomed at once (no frame between)');
   if (direct.between !== 0) fail('inertia=0: frames between the zooms');
   if (direct.zNow !== direct.z1) fail('inertia=0: the notch did not zoom at once');
-  // 150 ms of animation time (steps of at most 50 ms), within two frames.
+  // 150 ms of animation time (steps of at most 50 ms), within two frames: the first
+  // step (from the event, not from a frame) and the last (past the target).
   const wslack = 2 * Math.min(Math.max(eased.frame, 16.7), 50) + 30;
-  if (!(eased.anim <= 150 + wslack)) fail(`wheel: target reached after ${eased.anim} ms of animation time`);
+  // And not before 150 ms less the first step (at most 50 ms).
+  if (!(eased.anim <= 150 + wslack && eased.anim >= 100)) fail(`wheel: target reached after ${eased.anim} ms of animation time`);
   if (eased2.z1 !== clampZ(clampZ(eased2.z0 + 0.25) + 0.25) || eased2.z1 !== direct2.z1) fail(`two notches: zoom ${eased2.z1}, direct ${direct2.z1}`);
 }
 
