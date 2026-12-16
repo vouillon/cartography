@@ -29,11 +29,13 @@
     only tier 0 was drawn. No label chunk is requested before the pages of the
     view's geometry are loaded (else, on a fresh page, a label set whose chunks'
     records are in the manifest went first: 36 of the 86 label chunks of Paris
-    at zoom 14 read before its geometry). A request none of whose chunks is
-    still wanted is aborted ([AbortController]). An answer of 200 (a server
-    ignoring ranges) is handled too (the chunks are then found at their offset
-    in the whole file). A request that fails (offline, an HTTP error) leaves its
-    chunks waiting 1 s, then 2, 4... up to 30 s before they are asked again.
+    at zoom 14 read before its geometry), nor before the view's geometry is
+    loaded, or 500 ms after it was all requested (requested with it, the label
+    chunks' answers could come first). A request none of whose chunks is still
+    wanted is aborted ([AbortController]). An answer of 200 (a server ignoring
+    ranges) is handled too (the chunks are then found at their offset in the
+    whole file). A request that fails (offline, an HTTP error) leaves its chunks
+    waiting 1 s, then 2, 4... up to 30 s before they are asked again.
 
     {b Offline store} (M8, with [?store]): a missing chunk whose key
     ({!Store.map_key} of its hash) is in the store is read from it (up to 16 at
