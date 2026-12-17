@@ -67,7 +67,7 @@ void main() {
       v_dash = vec2(0.0, 1.0);
       return;
     }
-    float hh = min(0.32 * L, hw + 0.75 * k);
+    float hh = min(0.32 * L, hw - 0.5 * k);
     float hl = 0.42 * L;
     float sh = clamp(0.08 * L, 0.8 * k, 1.1 * k);
     float n_arrows = max(1.0, floor(len / spacing));
@@ -145,9 +145,11 @@ void main() {
    arrows along the segment, pointing from its first point to its second: a shaft and a
    head, antialiased by their distance. In CSS pixels, for a road [w] wide: 10 to 15 long
    (10 + (w - 4) / 4: they grow slowly with the road, wide roads with big arrows looked
-   clumsy), a head 0.42 of that long and 0.64 of it wide but at most 1.5 wider than the
-   road (on the narrowest roads drawn, 3.5 to 5 pixels, it overflows them by 0.75 on each
-   side), a shaft of 1.6 to 2.2 (0.16 of the length: thick enough for its core to be
+   clumsy), a head 0.42 of that long and 0.64 of it wide but at most 1 narrower than the
+   road, half a pixel of road on each side (December 17, 2026: before, at most 1.5 wider,
+   it overflowed the narrowest roads drawn, 3.5 to 5 pixels, by 0.75 on each side; drawn
+   from 5 pixels, 4 at dpr 2 or more, [Chunk_renderer], the head is at least 4 wide, 3), a shaft of 1.6 to 2.2
+   (0.16 of the length: thick enough for its core to be
    drawn in full colour at dpr 1, where a thinner one faded to a pale line and the arrow
    read as a dot of 3 or 4 pixels). Spaced at least [u_arrow.x] apart and 8 lengths. The
    quad is the arrow's height, not the road's. Short segments are culled and arrow

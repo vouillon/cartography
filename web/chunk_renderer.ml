@@ -345,9 +345,13 @@ let free t c =
 
 (* ---- Drawing ---- *)
 
-(* The least width of a road (CSS pixels) whose one-way arrows are drawn: below, the
-   arrow's head would be a blob wider than the road. *)
-let arrow_min_px = 3.5
+(* The least width of a road (CSS pixels) whose one-way arrows are drawn: the head, 1
+   narrower than the road, is then at least 4 wide at device pixel ratios under 2,
+   twice and a half the shaft's 1.6 (on a road of 4.1 pixels, minor roads at zoom 16, a
+   head of 3.1 read as a dash at dpr 1); at least 3 wide from 2 (8 device pixels at
+   2.625: an arrow). 3.5 until December 17, 2026, when the head was 1.5 wider than the
+   road. *)
+let arrow_min_px ~dpr = if dpr >=. 2. then 4. else 5.
 
 let draw ?labels ?relief t (cam : Camera.t) passes =
   let gl = t.gl and m = t.manifest in
@@ -394,7 +398,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   in
   let arrows_drawn (l : Map_manifest.layer) =
     l.pass != Arrows
-    || Map_pack.width_px m.frame l.paint ~zoom:cam.zoom >=. arrow_min_px
+    || Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
+       >=. arrow_min_px ~dpr:cam.dpr
   in
   (* Consecutive line layers of one class and pass with the same paint (a road's one-way
      and two-way buckets of a level): drawn as one, chunk by chunk, and as one call

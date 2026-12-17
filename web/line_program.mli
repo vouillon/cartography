@@ -59,9 +59,10 @@ val draw :
     the polylines (next to a break point) are cut square at the end point
     instead of rounded (joins stay round); every polyline must then be followed
     by a break point. With [~arrows:(spacing, dpr)] (spacing in device pixels),
-    one-way arrows instead of the stroke: within a road of [half_width], in the
-    direction of the points, 8 to 12 CSS pixels long, about one per [spacing]
-    pixels of each segment at least 0.4 [spacing] long (none on shorter
+    one-way arrows instead of the stroke: within a road of [half_width] (half a
+    CSS pixel of road left on each side of the head), in the direction of the
+    points, 10 to 15 CSS pixels long, about one per [spacing] pixels (at least 8
+    lengths) of each segment at least 0.4 [spacing] long (none on shorter
     segments: arrows are placed per segment, in the fragment shader, so the cost
     is that of a stroke). With [~dash:(d, shift)] (and no arrows), the stroke
     dashed ({!Map_format.Dash}): the distances of point [i] are texel

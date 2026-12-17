@@ -10170,3 +10170,22 @@ the atlas once, 240 does not (1.6 times the largest view, as chosen before).
 with this change and with d341e80 alike (run by hand only; `dune test` runs Monaco and
 Liechtenstein).
 
+## One-way arrows inside the road (December 17, 2026)
+
+The head of an arrow was min(0.64 L, w + 1.5) wide on a road w wide (CSS pixels), arrows
+drawn from 3.5 pixels: on minor roads at zoom 16 (4.1 pixels) the head overflowed the
+road by 0.75 pixels on each side. Tried (release site, `arrowmargin` and `arrowmin`
+query parameters of a build not kept, the head min(0.64 L, w − 2m)), at Levallois-Perret
+(2.2870, 48.8930) at zooms 16, 16.5, 17, 18 and Châtelet (2.3470, 48.8590) at 17, 800×600,
+at dpr 1 and 2.625, every arrow drawn: m = 0.25, 0.5, 1. At 16 (4.1 pixel streets), m =
+0.5 and 1 make dashes at dpr 1 (heads of 3.1 and 2.1 pixels), 0.25 a small arrow; at dpr
+2.625 a head of 3.1 CSS pixels (8 device pixels) is still an arrow. From 16.5 (5.9
+pixels) all three read; 1 looks thin. At 17 and above the head is bound by 0.64 L: no
+change.
+
+Chosen: m = 0.5 (the head 1 pixel narrower than the road, half a pixel of road on each
+side), arrows from 5 pixels at dpr under 2 (the head at least 4, 2.5 times the shaft),
+from 4 at dpr 2 or more (minor roads keep their arrows at 16 on a phone). Sizes:
+`web/README.md`, "One-way arrows". `web/test/smoke.sh`, Luxembourg at 17.3: 42 arrows,
+17 of them 8 pixels long or more (39 and 16 before); none at 15.5. No geometry or
+instance change: the same quads.
