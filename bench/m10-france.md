@@ -10487,3 +10487,138 @@ worker's OffscreenCanvas); the contour labels, the layout and fades stay on the 
 14 ms at 4×); Chrome does not throttle workers, so these benchmarks overstate a slow
 phone's worker; and no measurement on a phone in this round (OffscreenCanvas text and
 uploads there unmeasured since the worker draws).
+
+## The label worker: images with the result, and the time to the complete set (December 17, 2026)
+
+On 4a6a3b0 (main merged as 038daaf, then the two commits of this section). Laptop,
+Chrome 1280x800 at dpr 1 unless said, data served locally (`store=0` for the network
+runs; the store runs load the view once with the store emptied, then again from the
+store in a new page), 3 rounds, medians, ms from the navigation's start. Load average 2
+to 5 for the tables below (load 6 to 9 for the first runs, before the batches; a
+repeat at load 4 to 6 gave the same order with every time 1.5 to 2 times longer).
+Scripts and logs: `osm-ng-scratch/v3/labelworker2` (`scripts/lw.mjs`, `fullsum.py`,
+`stable.py`).
+
+### Images with the result
+
+The worker announces, with each result, the images of its labels near the page's view
+(the view grown by a quarter on each side, sent by the page with its view messages,
+again when the view leaves it; only those not sent since the page's atlas was last
+emptied), then draws them, those of the labels on screen first, and sends them in
+batches of about 1 MB (the first 256 kB) as transferable buffers.
+`Text_atlas.offer` keeps them by key (32 MB at most); a place taken for one of them
+uploads it when it is there, without asking; one announced but not come within 1 s
+is asked. The cap of 1 MB uploaded a frame and the frame budget are unchanged: when a
+result's images exceed the cap, the set is drawn in parts over the next frames, each
+label fading in once its image is uploaded (as the main path's slices of
+rasterisation), it does not wait for all of them. Evictions and resets ask again, as
+before (the atlas's generation in the view messages makes the worker send again what
+an emptied atlas lost). `labelworkerpre=0`: the images asked for, as before.
+
+Verified: the images are the same: 0 pixels differ between the worker with and
+without them at Paris z14, z17, z19 and Luxembourg z17, laptop and phone viewport
+(412x915 at dpr 2.625); the main path is unchanged: 0 pixels differ from 038daaf at
+the same 8 views; the worker and the main path differ by 14 to 174 pixels (glyph
+edges, as before). Every image of these views came with the results (Paris z17: 390
+images, none asked).
+
+What the round trip cost: from the result to the first images uploaded, 15 to 20 ms
+less (Paris z17 from the store: result 268, images there 276, uploaded 284, against
+images drawn at 330 and uploaded at 350 when asked, a run at load 8). The 50 ms the
+brief attributed to the round trip were mostly the drawing (0.07 ms an image from the
+store, 0.17 to 0.36 from the network while the worker is still decoding: Paris z17,
+390 images, 27 and 67 ms); the batches let the first labels show once the first is
+uploaded, while the next are drawn.
+
+### The time to the complete set
+
+"All labels": the first frame from which the view's label set is placed, every image
+uploaded and nothing left to do (`labelStats().complete`, with `stats().labelsComplete`;
+fades apart) until the end, and a label drawn. "First": the first frame with a label.
+
+From the network (full-net3, load 2.6 to 3.4):
+
+| view | main first | main all | worker first | worker all | worker, images asked: all |
+|---|---|---|---|---|---|
+| Paris z14 | 386 | 487 | 435 | 484 | 531 |
+| Paris z17 | 349 | 471 | 320 | 370 | 390 |
+| Paris z19 | 362 | 429 | 340 | 361 | 403 |
+| Luxembourg z17 | 336 | 424 | 319 | 369 | 374 |
+
+From the store (full-store2, load 2 to 5):
+
+| view | main first | main all | worker first | worker all | worker, images asked: all |
+|---|---|---|---|---|---|
+| Paris z14 | 513 | 535 | 513 | 513 | 567 |
+| Paris z17 | 205 | 240 | 301 | 334 | 316 |
+| Paris z19 | 224 | 227 | 300 | 310 | 362 |
+| Luxembourg z17 | 188 | 200 | 302 | 319 | 333 |
+
+Jumps on a warm page (from the network, ms from `setView` to the complete set, as above
+but from the first frame after which the drawn and placed counts no longer change: on
+both paths the layer is sometimes busy again for one frame after it completed, nothing
+drawn changing; jumps4, load 5 to 6, noisy, rounds in brackets):
+
+| jump | main | worker | worker, images asked |
+|---|---|---|---|
+| Paris z17, 3 km east | 259 (214, 760, 259) | 217 (194, 369, 217) | 243 (191, 471, 243) |
+| Paris z15 to z17 | 251 (213, 624, 251) | 268 (201, 370, 268) | 274 (205, 516, 274) |
+| Luxembourg z15 to z17 | 263 (263, 555, 209) | 223 (223, 209, 239) | 195 (264, 173, 195) |
+
+So the expectation holds from the network (the complete set 55 to 100 ms sooner at
+three of four views, the same at Paris z14), on jumps it is the same within the noise,
+and it does not hold from the store: 80 to 120 ms later at three of four views.
+
+Why, from the store (Paris z17, full-store2 timelines, medians; worker steps as marked
+by the worker and the page, `__map.labelWorker().timeline`):
+
+| step | main path | worker |
+|---|---|---|
+| label chunks read (main) / view sent to the worker | 146 | 150 |
+| reads started (after the view's geometry) | | 166 |
+| label chunks read | | 190 |
+| set prepared (candidates, order, chains) | | 204 |
+| placement done | (first label) 205 | 267 |
+| result applied on the page | | 269 |
+| first images there, uploaded | | 276, 284 |
+| first label drawn | 205 | 301 |
+| complete set | 240 | 334 |
+
+The placement is not faster in the worker: the same code over the same 2555 texts,
+54 ms of work against 54 on the main thread (measuring the texts: 23 ms on the
+worker's OffscreenCanvas, 21 on the page). From the store the main thread is idle while
+it places, so its slices run back to back (59 ms from the chunks to the first label
+for 54 ms of work): not having to cut the work in slices saves almost nothing. The
+worker instead does in turn what the page overlaps: it gets the view when the page
+already has its chunks (the worker is initialised with the manifest when the map
+starts, and the page reads its label chunks then), waits for the view's geometry (16
+ms; the loader order, below), reads 24 chunks through the store's port (24 ms),
+prepares the set (14 ms, the main path's in its 59), places (63 ms with the result's
+arrays), then the result's message, the images and the frame that uploads them (34 ms
+to the first label, the main path drawing in the frame it places). The rest of the
+gap to the complete set is the upload cap: 390 images, 3 frames, where the main path
+rasterises in 2 to 3. The worker's start itself costs nothing (ready 15 to 22 ms
+after the page starts, initialised 10 ms after the map starts).
+
+From the network the main thread is busy with the map's geometry while it places
+(Paris z17: label chunks in at 244, first label 349, the complete set 471, 90 ms of
+placement over 105), and the worker's reads come before the page's (its own
+requests): its complete set comes first.
+
+Tried and not kept: reading the label chunks from the store without waiting for the
+view's geometry (only the network requests waiting) brought the labels of Paris z17 13
+to 17 ms sooner (3 rounds; Luxembourg no sooner), but breaks the loader order that
+`web/test/chunks.sh` (`order`) checks from the store as from the network (at most 2
+label chunks read before the view's geometry).
+
+What would bring the worker's complete set sooner from the store, not done (not
+cheap): initialising the worker and reading the label chunks before the map starts
+(the manifest is read from the store first); measuring the texts while the chunks are
+read (the measures are those the placement reaches, a quarter of the candidates; all
+would be 4 times the work).
+
+Verified: the timelines, tables and pixel counts above (logs). Inferred: that the
+main path's slices cost nothing from the store because its thread is idle (its frame
+times were not recorded in these runs; its work against its elapsed time says so);
+the share of the upload cap in the tail (from the per-frame samples: 31, 238 then 390
+images uploaded at 277, 291 and 307 ms in a Paris z17 run).
