@@ -140,7 +140,8 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     # is one shape about as long as the arrow where the shaft lies across pixels: at
     # least 10 shapes 8 pixels long or more (16 of 39 measured under SwiftShader; with
     # the arrows of before, 8 px long with a 1.3 px shaft whose core broke up, 1 of 38,
-    # most shapes being heads of 3 to 4 pixels).
+    # most shapes being heads of 3 to 4 pixels). With the head 1 pixel narrower than the
+    # road and no arrows under 5 pixels (December 17, 2026): 17 of 42.
     for z in ['17.3', '15.5']:
         shots.append({'name': f'luxembourg-m9-arrows-{z}', 'query': f'{lux}&view=6.1290,49.6105,{z}', 'width': 800,
                       'height': 600, 'evals': [colour_shapes(0x6c70d5, 10)]})

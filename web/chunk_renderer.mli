@@ -22,7 +22,9 @@
     - Road strokes of bridges (a bucket of level above 0) end square
       ({!Line_program.draw}).
     - One-way arrows (pass [Arrows], one-way buckets): {!Line_program.draw}
-      [~arrows], over the road's inline, about one per 90 CSS pixels of segment.
+      [~arrows], over the road's inline, about one per 100 CSS pixels of
+      segment, on roads drawn at least 5 CSS pixels wide (4 at device pixel
+      ratios of 2 or more).
     - Dashed layers ({!Map_format.Map_pack.dash}, {!Map_format.Dash}): when a
       chunk is uploaded, the distances along its polylines are computed for the
       groups of the classes with a dashed layer, from the points decoded (the
