@@ -1494,7 +1494,11 @@ let declutter t (cam : Camera.t) entries =
     &&
     match t.shown with
     | Some (key, k) ->
-        cam.zoom <. P.step_zoom ~base:(base_of t key) k -. hide_margin
+        (* The view's step below the one shown (not the same step: below the least
+           zoom of the tier, the step is 0). *)
+        let base = base_of t key in
+        P.level ~base cam.zoom < k
+        && cam.zoom <. P.step_zoom ~base k -. hide_margin
     | None -> false
   in
   if below then begin
