@@ -1582,15 +1582,16 @@ let declutter t (cam : Camera.t) entries =
     t.declutter_max_ms <- Float.max t.declutter_max_ms dt;
     t.declutters <- t.declutters + 1
   end
-  else if List.exists (fun it -> not (Float.is_nan it.hid)) t.items then begin
+  else begin
+    (* At or above the step's zoom (or a new step): those hidden fade in again. *)
+    t.hidden <- 0;
     List.iter
       (fun it ->
         if not (Float.is_nan it.hid) then begin
           it.hid <- Float.nan;
           it.t0 <- time
         end)
-      t.items;
-    t.hidden <- 0
+      t.items
   end
 
 let layout t (cam : Camera.t) =
