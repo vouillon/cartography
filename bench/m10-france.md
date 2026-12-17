@@ -10740,3 +10740,245 @@ line, measured continuous by the suite `dashes`: inferred).
   not checked against terrain.
 - Not done from the roadmap item: dashes along offset lines beyond the cliffs' ticks
   (they work, unused otherwise), offsets for railway platforms or embankments.
+
+## The label worker: images with the result, and the time to the complete set (December 17, 2026)
+
+On 4a6a3b0 (main merged as 038daaf, then the two commits of this section). Laptop,
+Chrome 1280x800 at dpr 1 unless said, data served locally (`store=0` for the network
+runs; the store runs load the view once with the store emptied, then again from the
+store in a new page), 3 rounds, medians, ms from the navigation's start. Load average 2
+to 5 for the tables below (load 6 to 9 for the first runs, before the batches; a
+repeat at load 4 to 6 gave the same order with every time 1.5 to 2 times longer).
+Scripts and logs: `osm-ng-scratch/v3/labelworker2` (`scripts/lw.mjs`, `fullsum.py`,
+`stable.py`).
+
+### Images with the result
+
+The worker announces, with each result, the images of its labels near the page's view
+(the view grown by a quarter on each side, sent by the page with its view messages,
+again when the view leaves it; only those not sent since the page's atlas was last
+emptied), then draws them, those of the labels on screen first, and sends them in
+batches of about 1 MB (the first 256 kB) as transferable buffers.
+`Text_atlas.offer` keeps them by key (32 MB at most); a place taken for one of them
+uploads it when it is there, without asking; one announced but not come within 1 s
+is asked. The cap of 1 MB uploaded a frame and the frame budget are unchanged: when a
+result's images exceed the cap, the set is drawn in parts over the next frames, each
+label fading in once its image is uploaded (as the main path's slices of
+rasterisation), it does not wait for all of them. Evictions and resets ask again, as
+before (the atlas's generation in the view messages makes the worker send again what
+an emptied atlas lost). `labelworkerpre=0`: the images asked for, as before.
+
+Verified: the images are the same: 0 pixels differ between the worker with and
+without them at Paris z14, z17, z19 and Luxembourg z17, laptop and phone viewport
+(412x915 at dpr 2.625); the main path is unchanged: 0 pixels differ from 038daaf at
+the same 8 views; the worker and the main path differ by 14 to 174 pixels (glyph
+edges, as before). Every image of these views came with the results (Paris z17: 390
+images, none asked).
+
+What the round trip cost: from the result to the first images uploaded, 15 to 20 ms
+less (Paris z17 from the store: result 268, images there 276, uploaded 284, against
+images drawn at 330 and uploaded at 350 when asked, a run at load 8). The 50 ms the
+brief attributed to the round trip were mostly the drawing (0.07 ms an image from the
+store, 0.17 to 0.36 from the network while the worker is still decoding: Paris z17,
+390 images, 27 and 67 ms); the batches let the first labels show once the first is
+uploaded, while the next are drawn.
+
+### The time to the complete set
+
+"All labels": the first frame from which the view's label set is placed, every image
+uploaded and nothing left to do (`labelStats().complete`, with `stats().labelsComplete`;
+fades apart) until the end, and a label drawn. "First": the first frame with a label.
+
+From the network (full-net3, load 2.6 to 3.4; in brackets, full-net2, the same worker
+code for the network, load 3 to 5):
+
+| view | main first | main all | worker first | worker all | worker, images asked: all |
+|---|---|---|---|---|---|
+| Paris z14 | 386 (430) | 487 (528) | 435 (439) | 484 (470) | 531 (499) |
+| Paris z17 | 349 (325) | 471 (409) | 320 (313) | 370 (363) | 390 (390) |
+| Paris z19 | 362 (352) | 429 (419) | 340 (362) | 361 (394) | 403 (378) |
+| Luxembourg z17 | 336 (305) | 424 (384) | 319 (319) | 369 (360) | 374 (361) |
+
+(full-net3 ran on a build with a change not kept, below: the worker's store
+reads not waiting for the view's geometry; with `store=0`, as here, it does nothing.)
+
+From the store (full-store2, load 2 to 5):
+
+| view | main first | main all | worker first | worker all | worker, images asked: all |
+|---|---|---|---|---|---|
+| Paris z14 | 513 | 535 | 513 | 513 | 567 |
+| Paris z17 | 205 | 240 | 301 | 334 | 316 |
+| Paris z19 | 224 | 227 | 300 | 310 | 362 |
+| Luxembourg z17 | 188 | 200 | 302 | 319 | 333 |
+
+Jumps on a warm page (from the network, ms from `setView`; jumps9: 9 rounds on the final
+build, load 2 to 3, medians, quartiles of the complete set in brackets). "Complete": the
+first frame from which the drawn and placed counts no longer change and the layer is
+complete. On both paths the layer is often busy again for one frame after that, nothing
+drawn changing (main 25 of 27 rounds, worker 13 of 27; not explained), which pushes the
+strict "all labels" of the start-up tables 100 to 120 ms later here.
+
+| jump | main: new set placed | main: complete | worker: new set placed | worker: complete |
+|---|---|---|---|---|
+| Paris z17, 3 km east | 184 | 230 (219, 241) | 155 | 191 (186, 196) |
+| Paris z15 to z17 | 129 | 192 (182, 196) | 114 | 166 (160, 170) |
+| Luxembourg z15 to z17 | 98 | 138 (130, 148) | 102 | 152 (144, 160) |
+
+The worker's set is placed 15 to 30 ms sooner at Paris, the same at Luxembourg; from
+there to the complete set (the images: drawn by the worker, then uploaded at most 1 MB
+a frame) 36 to 52 ms, the main path's rasterising 40 to 63.
+
+At the phone's viewport (412x915 at dpr 2.625, the laptop's CPU unthrottled, 3 rounds,
+load 3 to 5; full-net-phone and full-store-phone, final build), first label / complete
+set:
+
+| view | network: main | network: worker | store: main | store: worker |
+|---|---|---|---|---|
+| Paris z14 | 369 / 454 | 314 / 397 | 320 / 327 | 348 / 398 |
+| Paris z17 | 299 / 392 | 284 / 350 | 221 / 295 | 308 / 375 |
+| Paris z19 | 343 / 412 | 379 / 429 | 236 / 268 | 364 / 398 |
+| Luxembourg z17 | 304 / 390 | 333 / 382 | 224 / 276 | 316 / 349 |
+
+The worker's images there: 132 to 210 a view, drawn in 23 to 76 ms, then 49 to 99 ms
+from the first uploaded to the complete set (at dpr 1: 35 to 50): about 7 times the
+bytes an image, so 3 to 6 frames at the cap. Not measured on a phone.
+
+So the expectation holds from the network (the complete set 25 to 100 ms sooner at
+three of four views over the two runs, the same or 60 ms sooner at Paris z14), on jumps
+at Paris (25 to 40 ms sooner; 14 ms later at Luxembourg), and it does not hold from the
+store: 80 to 120 ms later at three of four views.
+
+Why, from the store (Paris z17, full-store2 timelines, medians; worker steps as marked
+by the worker and the page, `__map.labelWorker().timeline`):
+
+| step | main path | worker |
+|---|---|---|
+| label chunks read (main) / view sent to the worker | 146 | 150 |
+| reads started (after the view's geometry) | | 166 |
+| label chunks read | | 190 |
+| set prepared (candidates, order, chains) | | 204 |
+| placement done | (first label) 205 | 267 |
+| result applied on the page | | 269 |
+| first images there, uploaded | | 276, 284 |
+| first label drawn | 205 | 301 |
+| complete set | 240 | 334 |
+
+The placement is not faster in the worker: the same code over the same 2555 texts,
+54 ms of work against 54 on the main thread (measuring the texts: 23 ms on the
+worker's OffscreenCanvas, 21 on the page). From the store the main thread is idle while
+it places, so its slices run back to back (59 ms from the chunks to the first label
+for 54 ms of work): not having to cut the work in slices saves almost nothing. The
+worker instead does in turn what the page overlaps: it gets the view when the page
+already has its chunks (the worker is initialised with the manifest when the map
+starts, and the page reads its label chunks then), waits for the view's geometry (16
+ms; the loader order, below), reads 24 chunks through the store's port (24 ms),
+prepares the set (14 ms, the main path's in its 59), places (63 ms with the result's
+arrays), then the result's message, the images and the frame that uploads them (34 ms
+to the first label, the main path drawing in the frame it places). The rest of the
+gap to the complete set is the upload cap: 390 images, 3 frames, where the main path
+rasterises in 2 to 3. The worker's start itself costs nothing (ready 15 to 22 ms
+after the page starts, initialised 10 ms after the map starts).
+
+From the network the main thread is busy with the map's geometry while it places
+(Paris z17: label chunks in at 244, first label 349, the complete set 471, 90 ms of
+placement over 105), and the worker's reads come before the page's (its own
+requests): its complete set comes first.
+
+Tried and not kept, a decision to take: reading the label chunks from the store without
+waiting for the view's geometry (only the network requests waiting). It brought the
+complete set of Paris z17 13 to 17 ms sooner (3 rounds, the same build with and
+without; Luxembourg no sooner); in a separate run with it (full-store3, load 2 to 3)
+against full-store2 without, Paris z17 321 against 334 ms and Luxembourg 256 against
+319 (different runs: noise included). It would go against the loader order that
+`web/test/chunks.sh` (`order`) checks from the store as from the network (at most 2
+label chunks read before the view's geometry): inferred from the test's text, not run
+with the change.
+
+What would bring the worker's complete set sooner from the store, not done (not
+cheap): initialising the worker and reading the label chunks before the map starts
+(the manifest is read from the store first); measuring the texts while the chunks are
+read (the measures are those the placement reaches, a quarter of the candidates; all
+would be 4 times the work).
+
+Verified: the timelines, tables and pixel counts above (logs). Inferred: that the
+main path's slices cost nothing from the store because its thread is idle (its frame
+times were not recorded in these runs; its work against its elapsed time says so);
+the share of the upload cap in the tail (from the per-frame samples: 31, 238 then 390
+images uploaded at 277, 291 and 307 ms in a Paris z17 run).
+
+## Labels hidden while zooming out below their step (December 17, 2026)
+
+Below the zoom of the step shown, until the view's step is shown, each layout hides
+the labels that come too close to one taken before them in the step's order, and line
+labels whose path became shorter than their text (`Label_layer.set_hide`; web/README.md,
+"Zooming out below the step shown"). Measured with `__map.bench` zoom-outs from a
+settled page (Paris 2.347, 48.859 from z18 to z14; Luxembourg 6.131, 49.611 from z17 to
+z13), the page's own path and the worker, with and without hiding (`labelhide=0`); each
+frame of the run (the warm-up's apart), the pairs of labels drawn whose boxes (without
+padding) meet on screen (`__map.labelOverlaps()`), the labels hidden and the pass's time.
+"Fast": 4 levels in 20 frames (a third of a second, a fling); "cold": the chunks
+emptied before the run (the bench's cold mode). 2 rounds, medians of the run's means;
+laptop 1280x800 at dpr 1 (load 1 to 2), phone viewport 412x915 at dpr 2.625 throttled
+4× (load 1 to 2).
+
+| zoom-out | path | overlapping pairs a frame, mean (max) | frames with overlaps | labels hidden (max) | pass ms, mean (max) |
+|---|---|---|---|---|---|
+| Paris fast, laptop | main, not hidden | 19,356 (77,726) | 93% | | |
+| | main | 0 (0) | 0% | 1570 | 0.36 (1.8) |
+| | worker, not hidden | 45 (620) | 18% | | |
+| | worker | 0 (0) | 0% | 300 | 0.22 (0.7) |
+| Luxembourg fast, laptop | main, not hidden | 0.5 (8) | 10% | | |
+| | main | 0 (0) | 0% | 24 | 0.22 (0.3) |
+| | worker, not hidden | 20 (238) | 25% | | |
+| | worker | 0 (0) | 0% | 139 | 0.12 (0.4) |
+| Paris fast cold, laptop | worker, not hidden | 92 (1279) | 35% | | |
+| | worker | 0 (0) | 0% | 612 | 0.26 (1.2) |
+| Luxembourg fast cold, laptop | worker, not hidden | 105 (1188) | 59% | | |
+| | worker | 0 (0) | 0% | 631 | 0.24 (1.2) |
+| Paris fast, phone 4× | main, not hidden | 8,665 (26,178) | 98% | | |
+| | main | 0 (0) | 0% | 831 | 0.63 (2.3) |
+| | worker, not hidden | 2.5 (42) | 20% | | |
+| | worker | 0 (0) | 0% | 22 | 0.53 (0.8) |
+| Luxembourg fast, phone 4× | main, not hidden | 445 (1390) | 62% | | |
+| | main | 0 (0) | 0% | 165 | 0.44 (2.9) |
+| Paris fast cold, phone 4× | worker, not hidden | 54 (769) | 35% | | |
+| | worker | 0 (0) | 0% | 230 | 0.44 (2.8) |
+| Luxembourg fast cold, phone 4× | worker, not hidden | 47 (579) | 63% | | |
+| | worker | 0 (0) | 0% | 294 | 0.43 (1.7) |
+
+At the bench's usual pace (4 levels in 2 s, or 1 s cold) the steps mostly keep up: at
+most 4 overlapping pairs a frame on average without hiding (86 at worst), none with it,
+the pass 0.05 to 0.65 ms a frame on average on the laptop (one frame of 12 ms in one
+run, with a layout of 22 ms: a collection, inferred), 0.1 to 0.4 on the phone viewport.
+The main path's cold runs drew almost no labels during the fling (its placement waits
+for the chunks), so nothing to hide. Settled views: no overlap at the end of any run,
+every page settled, no error.
+
+Screenshots mid-gesture (the canvas read at the first frame below z17, z16 and z15.5,
+or z16, z15 and z14.5): `osm-ng-scratch/v3/labelworker2/runs/zoomout3` (laptop) and
+`zoomout3-phone4x`, e.g. `paris-zoomout-18-14-fast-main-r0-z15.5.png` against
+`...-main-nohide-r0-z15.5.png` (115 labels drawn, 711 hidden, against 766 drawn and
+4535 overlapping pairs). The labels shown settled are unchanged: 0 pixels differ from
+before at Paris z14, z17, z19 and Luxembourg z17 (laptop and phone viewport), and
+`smoke.sh` checks the detours (the same labels) and, two frames after a zoom-out of
+Luxembourg from z16.6 to z14.6 in one frame, no overlapping pair, main and worker. It is
+not a regression test of the hiding: both paths may show the new step within those two
+frames (in the last run, with or without hiding, 16 or 53 labels drawn, none hidden, no
+overlap), and `labelhide=0` is printed, not asserted. An earlier version, one level
+out, saw the worker hide 50 labels (29 drawn, none overlapping). The zoom-out benches
+above are the measure. "Overlapping" counts the labels drawn (shown or fading in),
+with the boxes the pass uses without their padding; labels fading out (hidden, or of
+the step replaced) are not counted, and the screenshots show some of them over others
+during their 150 ms.
+
+A fix on the way: below the least zoom of a tier the step is 0 (clamped), so a settled
+view there would have been below step 0's zoom and its labels hidden; the pass now runs
+only when the view's step is below the one shown. And `labelStats().hidden` kept the
+last pass's count after a new step was shown (the worker's 72 "hidden" in a smoke run
+with 16 drawn); it is now 0 then. The zoom-out tables above were measured before both
+fixes (neither changes what is drawn there: the views are above their tiers' least
+zoom; the stale count can only raise "labels hidden (max)").
+
+Not done: the pass runs at every layout below the step (no thinning to every 0.1 zoom:
+not needed at these costs); a label hidden does not come back while the zoom stays below
+the step, even where room returns.

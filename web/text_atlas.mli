@@ -143,6 +143,24 @@ val draw_batch :
 val receive : t -> Js_of_ocaml.Js.Unsafe.any -> unit
 (** The answer of the drawer: its images queued for {!upload_arrived}. *)
 
+val offer : t -> Js_of_ocaml.Js.Unsafe.any -> unit
+(** Images the drawer draws without being asked (the label worker: those of a
+    result's labels near the view, drawn right after sending it), by key (text
+    and class, or icon): announced (fields [ecls], [etexts]: a class, or
+    [-1 - i] for icon [i] and an empty text), then drawn ([icls], [itexts],
+    [rects], [bufs], as {!draw_batch} answers, [w + 1] by [h] pixels), with
+    [dpr] (others are ignored). {!get} then takes a place for an image announced
+    or drawn without asking for it: drawn, it is queued for {!upload_arrived} at
+    once; announced, when it comes (asked after [promise_ms], 1 s, if it does
+    not). *)
+
+val icon_size : dpr:float -> Map_format.Map_manifest.icon -> int * int
+(** An icon's image, device pixels. *)
+
+val generation : t -> int
+(** Times the atlas was emptied (a reset, a change of ratio or of drawer): the
+    images it had are gone. *)
+
 val upload_arrived : t -> max_bytes:int -> int
 (** Uploads the images arrived, those still wanted (an image evicted, or the
     atlas reset, since it was asked is dropped), up to about [max_bytes] (the
@@ -169,6 +187,7 @@ type stats = {
   upload_bytes : int;
   bytes : int;  (** GPU bytes of the atlas (and CPU bytes of its canvas). *)
   used : float;  (** Share of the atlas's height used by shelves. *)
+  predrawn : int;  (** Images drawn in advance by the drawer and used. *)
 }
 
 val stats : t -> stats

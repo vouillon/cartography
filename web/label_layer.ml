@@ -134,6 +134,13 @@ type item = {
   instance : int;  (** {!Label_place.instance}. *)
   mutable t0 : float;  (** Start of the fade (ms since [base]). *)
   dir : float;  (** 1 fading in or shown, -1 fading out. *)
+  mutable hid : float;
+      (** Shown ([dir] 1) but hidden while the view is zoomed out below its step
+          (too close to a label before it): since when (ms since [base]); nan
+          when not hidden. *)
+  mutable plen : float;
+      (** A line label's path length (frame units), once {!declutter} needed it;
+          nan before. *)
 }
 
 (* Items by label instance (the fades kept from one step to the next). *)
@@ -286,6 +293,20 @@ type t = {
   mutable remote_draw : bool;
       (** With the worker: it draws the atlas's images (labelworkerdraw=0: the
           page does). *)
+  mutable remote_pre : bool;
+      (** It draws a result's images with it, unasked (labelworkerpre=0: only
+          when asked). *)
+  mutable hide : bool;
+      (** Labels hidden when zoomed out below their step ({!declutter};
+          labelhide=0: not). *)
+  mutable hidden : int;  (** By the last {!declutter}. *)
+  mutable declutter_ms : float;
+  mutable declutter_max_ms : float;
+  mutable declutters : int;
+  mutable dc_boxes : float array;  (** {!declutter}'s boxes accepted. *)
+  mutable dc_n : int;
+  mutable dc_cells : int list array;
+      (** By cell of a grid over twice the view: indices of its boxes. *)
   mutable raster_frame : bool;
       (** The raster budget is the frame's (both calls of a frame share it) and
           the canvas is read after each image, so that the clock sees its
@@ -473,6 +494,15 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     f_readback = 0.;
     raster_frame = false;
     remote_draw = true;
+    remote_pre = true;
+    hide = true;
+    hidden = 0;
+    declutter_ms = 0.;
+    declutter_max_ms = 0.;
+    declutters = 0;
+    dc_boxes = Array.make 4096 0.;
+    dc_n = 0;
+    dc_cells = [||];
     f_texts = 0;
     f_uploads = 0;
     f_layout = 0.;
@@ -732,7 +762,17 @@ let near_items ~ppu box (s : step) items =
       out :=
         (match Int_tbl.find_opt old rank with
         | Some it -> it
-        | None -> { c; p; rank; instance = P.instance p; t0 = s.at; dir = 1. })
+        | None ->
+            {
+              c;
+              p;
+              rank;
+              instance = P.instance p;
+              t0 = s.at;
+              dir = 1.;
+              hid = Float.nan;
+              plen = Float.nan;
+            })
         :: !out);
   List.rev !out
 
@@ -770,19 +810,39 @@ let apply_step t (cam : Camera.t) ~key ~k ~cand ~reach
   let s = { own_placed; poi_placed; cand; reach; at = time } in
   let fresh = ref [] in
   iter_near ~ppu box s (fun rank c p ->
-      let it = { c; p; rank; instance = P.instance p; t0 = time; dir = 1. } in
+      let it =
+        {
+          c;
+          p;
+          rank;
+          instance = P.instance p;
+          t0 = time;
+          dir = 1.;
+          hid = Float.nan;
+          plen = Float.nan;
+        }
+      in
       (match Item_tbl.find_opt old it with
       | Some i ->
           Item_tbl.remove old it;
           kept.(i) <- true;
-          it.t0 <- prev.(i).t0
+          (* One hidden ({!declutter}) fades in again. *)
+          if Float.is_nan prev.(i).hid then it.t0 <- prev.(i).t0
       | None -> ());
       fresh := it :: !fresh);
   let dying = ref [] in
   Array.iteri
     (fun i it ->
       if not kept.(i) then
-        dying := { it with rank = -1; t0 = time; dir = -1. } :: !dying)
+        dying :=
+          {
+            it with
+            rank = -1;
+            t0 = (if Float.is_nan it.hid then time else it.hid);
+            dir = -1.;
+            hid = Float.nan;
+          }
+          :: !dying)
     prev;
   let fading =
     List.filter (fun it -> it.dir <. 0. && time -. it.t0 <. fade_out_ms) t.items
@@ -1144,13 +1204,31 @@ let update_remote t rm (cam : Camera.t) =
   t.remote_key <- key;
   t.remote_pages_ok <- pages_ok;
   t.raster_frame <- true;
-  (let t0 = now () in
-   if Text_atlas.upload_arrived t.atlas ~max_bytes:upload_max_bytes > 0 then
-     t.dirty <- true;
-   let dt = now () -. t0 in
-   t.f_raster <- t.f_raster +. dt;
-   t.f_atlas <- t.f_atlas +. dt;
-   t.f_upload <- t.f_upload +. dt);
+  (* The images arrived, at most [upload_max_bytes] in the frame (those a result
+     applied below finds drawn in advance too). *)
+  let bytes0 = (Text_atlas.stats t.atlas).upload_bytes in
+  let upload () =
+    let t0 = now () in
+    let max_bytes =
+      upload_max_bytes - ((Text_atlas.stats t.atlas).upload_bytes - bytes0)
+    in
+    if max_bytes > 0 && Text_atlas.upload_arrived t.atlas ~max_bytes > 0 then begin
+      Label_remote.mark r "upload";
+      t.dirty <- true
+    end;
+    let dt = now () -. t0 in
+    t.f_raster <- t.f_raster +. dt;
+    t.f_atlas <- t.f_atlas +. dt;
+    t.f_upload <- t.f_upload +. dt
+  in
+  upload ();
+  if t.remote_draw && t.remote_pre then begin
+    let a = view_box cam 0.25 and b = view_box cam 0. in
+    let arr (x0, y0, x1, y1) = [| x0; y0; x1; y1 |] in
+    Label_remote.set_images r ~box:(arr a) ~inner:(arr b)
+      ~ppu:(Camera.pixels_per_unit cam)
+      ~atlas_gen:(Text_atlas.generation t.atlas)
+  end;
   Label_remote.view r ~key ~pages_ok ~map_ok:q.map_ok ~zoom:cam.zoom
     ~dpr:cam.dpr
     ~ah:(Text_atlas.height t.atlas);
@@ -1161,6 +1239,7 @@ let update_remote t rm (cam : Camera.t) =
       let n0 = Array.length res.own in
       let entry i = if i < n0 then res.own.(i) else res.pois.(i - n0) in
       let r0 = Label_remote.frame_read_ms r in
+      Label_remote.mark r "apply";
       apply_step t cam ~key:res.key ~k:res.k
         ~cand:(fun i -> Label_remote.read r (entry i))
         ~reach:(fun i -> Label_remote.reach (entry i))
@@ -1172,6 +1251,7 @@ let update_remote t rm (cam : Camera.t) =
       t.n_candidates <- res.candidates;
       t.n_poi_candidates <- res.poi_candidates;
       rasterise t cam ~moved:true ~force:true;
+      upload ();
       t.dirty <- true;
       if List.equal Int.equal res.key key then t.jobs <- t.jobs + 1;
       let dt = now () -. t0 in
@@ -1353,6 +1433,167 @@ let grow t ~vertices ~indices =
       Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout
         (max indices (2 * Bigarray.Array1.dim t.idx))
 
+(* ---- Zooming out below the step shown (December 17, 2026) ---- *)
+
+(* The labels of a step are placed apart at its zoom and stay so above it; below it,
+   until the step of the view is shown, their anchors converge while their size stays:
+   they would pile up. So below the step's zoom (by more than [hide_margin]), each
+   layout takes the labels shown in the step's order (its own labels, then points of
+   interest) and hides one that meets a label taken before it (their boxes as placed:
+   with their padding), or a line label whose path became shorter than its text; one
+   hidden fades out and stays so until the zoom is back above the step's (then fades
+   in) or the next step replaces it. Nothing changes at or above the step's zoom, so
+   what a step shows settled is as before. *)
+let hide_margin = 0.02
+
+(* [f x0 y0 x1 y1] for the boxes of an item (CSS pixels from the view's centre), with
+   [pad] times its padding: an icon's and text's, a text's, or along a line label's
+   ribbon (every other strip, from [strips]). *)
+let item_boxes ~ppu ~cx ~cy ~pad it (strips : P.strip array) f =
+  let c = it.c in
+  let x = (it.p.x -. cx) *. ppu and y = (it.p.y -. cy) *. ppu in
+  let pd = pad *. c.padding in
+  if Array.length strips > 0 then begin
+    let hh = (c.height /. 2.) +. pd in
+    let n = Array.length strips in
+    let i = ref 0 in
+    while !i < n do
+      let (s : P.strip) = strips.(!i) in
+      let sx = (s.px -. cx) *. ppu and sy = (s.py -. cy) *. ppu in
+      f (sx -. hh) (sy -. hh) (sx +. hh) (sy +. hh);
+      i := if !i = n - 1 then n else min (n - 1) (!i + 2)
+    done
+  end
+  else if c.icon >. 0. then begin
+    let x0, y0, x1, y1 = P.icon_box c x y in
+    let d = c.padding -. pd in
+    f (x0 +. d) (y0 +. d) (x1 -. d) (y1 -. d)
+  end
+  else
+    let hw = (c.width /. 2.) +. pd and hh = (c.height /. 2.) +. pd in
+    f (x -. hw) (y -. hh) (x +. hw) (y +. hh)
+
+let path_length it =
+  if Float.is_nan it.plen then begin
+    let c = it.c in
+    let l = ref 0. in
+    for i = 1 to Array.length c.xs - 1 do
+      l :=
+        !l +. Float.hypot (c.xs.(i) -. c.xs.(i - 1)) (c.ys.(i) -. c.ys.(i - 1))
+    done;
+    it.plen <- !l
+  end;
+  it.plen
+
+let dc_cell = 64.
+
+let declutter t (cam : Camera.t) entries =
+  let time = now () -. t.base in
+  let below =
+    t.hide
+    &&
+    match t.shown with
+    | Some (key, k) ->
+        (* The view's step below the one shown (not the same step: below the least
+           zoom of the tier, the step is 0). *)
+        let base = base_of t key in
+        P.level ~base cam.zoom < k
+        && cam.zoom <. P.step_zoom ~base k -. hide_margin
+    | None -> false
+  in
+  if below then begin
+    let t0 = now () in
+    let ppu = Camera.pixels_per_unit cam in
+    let cx = cam.cx and cy = cam.cy in
+    (* The grid: over twice the view around its centre, boxes beyond its edges in its
+       edge cells. *)
+    let gw = int_of_float (Float.ceil (2. *. cam.width /. dc_cell))
+    and gh = int_of_float (Float.ceil (2. *. cam.height /. dc_cell)) in
+    if Array.length t.dc_cells < gw * gh then
+      t.dc_cells <- Array.make (gw * gh) []
+    else Array.fill t.dc_cells 0 (gw * gh) [];
+    t.dc_n <- 0;
+    let ox = cam.width and oy = cam.height in
+    let cells x0 y0 x1 y1 f =
+      let g v o n = max 0 (min (n - 1) (int_of_float ((v +. o) /. dc_cell))) in
+      let gx0 = g x0 ox gw and gx1 = g x1 ox gw in
+      let gy0 = g y0 oy gh and gy1 = g y1 oy gh in
+      for gy = gy0 to gy1 do
+        for gx = gx0 to gx1 do
+          f ((gy * gw) + gx)
+        done
+      done
+    in
+    let meets x0 y0 x1 y1 =
+      let b = t.dc_boxes in
+      let hit = ref false in
+      cells x0 y0 x1 y1 (fun key ->
+          if not !hit then
+            List.iter
+              (fun i ->
+                let o = 4 * i in
+                if
+                  Array.unsafe_get b o <. x1
+                  && x0 <. Array.unsafe_get b (o + 2)
+                  && Array.unsafe_get b (o + 1) <. y1
+                  && y0 <. Array.unsafe_get b (o + 3)
+                then hit := true)
+              (Array.unsafe_get t.dc_cells key));
+      !hit
+    in
+    let add x0 y0 x1 y1 =
+      if 4 * (t.dc_n + 1) > Array.length t.dc_boxes then begin
+        let a = Array.make (2 * Array.length t.dc_boxes) 0. in
+        Array.blit t.dc_boxes 0 a 0 (4 * t.dc_n);
+        t.dc_boxes <- a
+      end;
+      let i = t.dc_n and o = 4 * t.dc_n in
+      t.dc_boxes.(o) <- x0;
+      t.dc_boxes.(o + 1) <- y0;
+      t.dc_boxes.(o + 2) <- x1;
+      t.dc_boxes.(o + 3) <- y1;
+      t.dc_n <- i + 1;
+      cells x0 y0 x1 y1 (fun key -> t.dc_cells.(key) <- i :: t.dc_cells.(key))
+    in
+    let hidden = ref 0 in
+    List.iter
+      (fun (it, _, _, strips) ->
+        if it.dir >. 0. && it.rank >= 0 then
+          if not (Float.is_nan it.hid) then incr hidden
+          else begin
+            let hide =
+              (it.c.line && path_length it *. ppu <. it.c.width)
+              ||
+              let hit = ref false in
+              item_boxes ~ppu ~cx ~cy ~pad:1. it strips (fun x0 y0 x1 y1 ->
+                  if not !hit then hit := meets x0 y0 x1 y1);
+              !hit
+            in
+            if hide then begin
+              it.hid <- time;
+              incr hidden
+            end
+            else item_boxes ~ppu ~cx ~cy ~pad:1. it strips add
+          end)
+      entries;
+    t.hidden <- !hidden;
+    let dt = now () -. t0 in
+    t.declutter_ms <- dt;
+    t.declutter_max_ms <- Float.max t.declutter_max_ms dt;
+    t.declutters <- t.declutters + 1
+  end
+  else begin
+    (* At or above the step's zoom (or a new step): those hidden fade in again. *)
+    t.hidden <- 0;
+    List.iter
+      (fun it ->
+        if not (Float.is_nan it.hid) then begin
+          it.hid <- Float.nan;
+          it.t0 <- time
+        end)
+      t.items
+  end
+
 let layout t (cam : Camera.t) =
   let t0 = now () in
   (* Keep fade timestamps small enough for float32 in long-lived sessions (rebase hourly). *)
@@ -1400,9 +1641,19 @@ let layout t (cam : Camera.t) =
           Some (it, text, icon, strips))
       t.items
   in
+  declutter t cam entries;
+  let time = now () -. t.base in
+  (* Those hidden and faded out: not drawn. *)
+  let entries =
+    List.filter
+      (fun (it, _, _, _) ->
+        Float.is_nan it.hid || time -. it.hid <. fade_out_ms)
+      entries
+  in
   t.drawn <-
     List.filter_map
-      (fun (it, _, _, _) -> if it.dir >. 0. then Some it else None)
+      (fun (it, _, _, _) ->
+        if it.dir >. 0. && Float.is_nan it.hid then Some it else None)
       entries;
   let quads (_, text, icon, s) =
     if Array.length s > 0 then 0
@@ -1487,7 +1738,10 @@ let layout t (cam : Camera.t) =
   List.iter
     (fun (it, text, icon, strips) ->
       let c = it.c in
-      let cls = c.cls and t0 = it.t0 and dir = it.dir in
+      let cls = c.cls in
+      let t0, dir =
+        if Float.is_nan it.hid then (it.t0, it.dir) else (it.hid, -1.)
+      in
       (* A quad of an image, its top left corner at the offset (device pixels) from the
          anchor. *)
       let image (e : Text_atlas.entry) ~ox ~oy =
@@ -1609,28 +1863,32 @@ let draw t (cam : Camera.t) =
    (the [__map.settled] hook updates the layer itself); until a frame lays it out, what
    is drawn, and {!placed}, are of the state before (a smoke test saw a settled view
    report the labels of the previous step). *)
-let animating t =
-  let time = now () -. t.base in
+let busy t =
   t.pending || t.raster_pending || (t.enabled && t.dirty)
   || Text_atlas.waiting t.atlas > 0
+
+let animating t =
+  let time = now () -. t.base in
+  busy t
   || List.exists
        (fun it ->
          if it.dir >. 0. then time -. it.t0 <. fade_in_ms
          else time -. it.t0 <. fade_out_ms)
        t.items
 
-let settled t (cam : Camera.t) =
-  if Option.is_some t.remote then remote_shown t cam && not (animating t)
+let shown_current t (cam : Camera.t) =
+  if Option.is_some t.remote then remote_shown t cam
   else
     match t.job with
-    | Some j when Option.is_none t.prep ->
-        (match t.shown with
-          | Some (key, k) ->
-              List.equal Int.equal key j.key
-              && k = P.level ~base:j.base cam.zoom
-          | None -> false)
-        && not (animating t)
+    | Some j when Option.is_none t.prep -> (
+        match t.shown with
+        | Some (key, k) ->
+            List.equal Int.equal key j.key && k = P.level ~base:j.base cam.zoom
+        | None -> false)
     | _ -> false
+
+let settled t cam = shown_current t cam && not (animating t)
+let complete t cam = shown_current t cam && not (busy t)
 
 let stats t =
   {
@@ -1733,11 +1991,63 @@ let set_remote t r ~source ~on_fallback =
   t.worker <- Some r;
   if t.remote_draw then begin
     Text_atlas.set_drawer t.atlas (Some (Label_remote.draw r));
-    Label_remote.set_on_drawn r (Text_atlas.receive t.atlas)
+    Label_remote.set_on_drawn r (Text_atlas.receive t.atlas);
+    Label_remote.set_on_offer r (Text_atlas.offer t.atlas)
   end
 
 let set_check_widths t b = t.check_widths <- b
 let set_remote_draw t b = t.remote_draw <- b
+let set_remote_pre t b = t.remote_pre <- b
+let set_hide t b = t.hide <- b
+
+type declutter_stats = {
+  hidden : int;
+  declutters : int;
+  declutter_ms : float;
+  declutter_max_ms : float;
+}
+
+let declutter_stats (t : t) : declutter_stats =
+  {
+    hidden = t.hidden;
+    declutters = t.declutters;
+    declutter_ms = t.declutter_ms;
+    declutter_max_ms = t.declutter_max_ms;
+  }
+
+let overlaps t (cam : Camera.t) =
+  let ppu = Camera.pixels_per_unit cam in
+  let cx = cam.cx and cy = cam.cy in
+  let hw = cam.width /. 2. and hh = cam.height /. 2. in
+  let boxes =
+    List.filter_map
+      (fun it ->
+        let c = it.c in
+        let strips =
+          if c.line then
+            P.ribbon ~ppu c it.p ~step:(Float.max 3. (c.height /. 2.5))
+          else [||]
+        in
+        let l = ref [] in
+        item_boxes ~ppu ~cx ~cy ~pad:0. it strips (fun x0 y0 x1 y1 ->
+            if x0 <. hw && x1 >. -.hw && y0 <. hh && y1 >. -.hh then
+              l := (x0, y0, x1, y1) :: !l);
+        if List.is_empty !l then None else Some (Array.of_list !l))
+      t.drawn
+    |> Array.of_list
+  in
+  let meet (a0, b0, a1, b1) (c0, d0, c1, d1) =
+    a0 <. c1 && c0 <. a1 && b0 <. d1 && d0 <. b1
+  in
+  let n = ref 0 in
+  Array.iteri
+    (fun i bi ->
+      for j = i + 1 to Array.length boxes - 1 do
+        if Array.exists (fun a -> Array.exists (meet a) boxes.(j)) bi then
+          incr n
+      done)
+    boxes;
+  !n
 
 (* A width the worker measured (device pixels): the atlas's, unless checking (then the
    page measures it too, and counts the differences). *)

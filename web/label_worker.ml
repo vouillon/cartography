@@ -30,6 +30,18 @@ end)
 let now () = Js.to_float Performance.performance##now
 let inj = Js.Unsafe.inject
 
+(* The first time of each step of the start (epoch ms: comparable with the page's),
+   for the [__map.labelWorker()] hook. *)
+let timeline : (string * float) list ref = ref []
+
+let mark name =
+  if not (List.exists (fun (k, _) -> String.equal k name) !timeline) then
+    timeline :=
+      ( name,
+        Js.float_of_number (Js.Unsafe.get Performance.performance "timeOrigin")
+        +. now () )
+      :: !timeline
+
 let field (o : Js.Unsafe.any) name : Js.Unsafe.any =
   Js.Unsafe.get o (Js.string name)
 
@@ -242,6 +254,36 @@ type prep = {
   mutable prep_ms : float;
 }
 
+(* The page's atlas: its images drawn here (Text_atlas.set_drawer), on a canvas of
+   their size, read and sent back (their buffers transferred). The icons are the
+   manifest's (none before init). *)
+let pen =
+  lazy
+    (let canvas =
+       Js.Unsafe.new_obj
+         Js.Unsafe.global##._OffscreenCanvas
+         [| inj 256; inj 64 |]
+     in
+     let ctx =
+       Js.Unsafe.meth_call canvas "getContext"
+         [|
+           str "2d";
+           inj
+             (Js.Unsafe.obj
+                [|
+                  ("alpha", inj Js._false); ("willReadFrequently", inj Js._true);
+                |]);
+         |]
+     in
+     (canvas, ctx))
+
+let pen_paths = ref [||]
+let batch_bytes = 1 lsl 20
+
+let sync_paths (icons : Map_manifest.icon array) =
+  if Array.length !pen_paths <> Array.length icons then
+    pen_paths := Array.make (Array.length icons) None
+
 type st = {
   m : Map_manifest.t;
   styles : Map_labels.style array;
@@ -296,6 +338,15 @@ type st = {
           ([hold_ms] after it lost it: a map that does not complete, e.g. a
           chunk that fails, or a long pan, does not keep the labels away). *)
   mutable hold_timer : bool;
+  (* The images of a result's labels near the page's view, drawn after it is sent:
+     the view's box (grown by a quarter, as the page's [raster_box]), the pixels per
+     unit, the page's atlas generation; the keys sent since it last changed. *)
+  shipped : unit Pair_tbl.t;
+  mutable img_box : (float * float * float * float) option;
+  mutable ppu : float;
+  mutable atlas_gen : int;
+  mutable img_ms : float;
+  mutable imgs : int;
 }
 
 let max_in_flight = 6
@@ -377,6 +428,7 @@ and receive st i (u8 : Typed_array.uint8Array Js.t) =
       ]
   in
   let keep (l : Map_labels.t) =
+    mark "read";
     st.reads <- st.reads + 1;
     if not st.map_ok then st.early <- st.early + 1;
     Int_tbl.remove st.loading i;
@@ -430,6 +482,7 @@ and finish_live st r =
   st.live <- List.filter (fun x -> x != r) st.live
 
 and fetch_net st (range : int Chunk_policy.range) =
+  mark "fetch";
   st.requests <- st.requests + 1;
   List.iter (fun i -> Int_tbl.replace st.loading i ()) range.items;
   let fail r msg =
@@ -585,6 +638,7 @@ and fetch_net st (range : int Chunk_policy.range) =
             Promise.resolve ()))
 
 and read_stored st pt i =
+  mark "fetch";
   let rc = Int_tbl.find st.records i in
   Int_tbl.replace st.loading i ();
   let r = { items = [ i ]; abort = ignore; net = false; over = false } in
@@ -760,6 +814,7 @@ and drop_chunks st keep =
     st.chunks
 
 and start_prep st key =
+  mark "prep";
   let m = st.m in
   let s = List.map (fun i -> (i, Int_tbl.find st.labels i)) key in
   let base =
@@ -923,8 +978,151 @@ and prepare st (p : prep) ~deadline =
 
 (* The labels of step [k]: per label placed, its chunk and row, x, y, s and reversed;
    the candidates the page does not hold yet (measured), their texts and paths. *)
+(* The keys of the images of the labels placed near the page's view that were not sent
+   yet ((cls, text), or (-1 - icon, "")), as Label_layer's [within] and [ready]: those
+   of the labels on screen first (the box is the view grown by a quarter on each side). *)
+and images_of st (j : job) own_placed poi_placed =
+  match st.img_box with
+  | None -> []
+  | Some (x0, y0, x1, y1) ->
+      if Pair_tbl.length st.shipped > 16384 then Pair_tbl.reset st.shipped;
+      let cx = (x0 +. x1) /. 2. and cy = (y0 +. y1) /. 2. in
+      let hx = (x1 -. x0) /. 3. and hy = (y1 -. y0) /. 3. in
+      let out = ref [] in
+      let add key =
+        if not (Pair_tbl.mem st.shipped key) then begin
+          Pair_tbl.replace st.shipped key ();
+          out := key :: !out
+        end
+      in
+      let go (a0, b0, a1, b1) cands (pl : P.placed array) =
+        Array.iter
+          (fun (p : P.placed) ->
+            let c : P.candidate = cands.(p.cand) in
+            let r =
+              (if c.icon >. 0. then c.width +. c.icon else c.width /. 2.)
+              /. st.ppu
+            in
+            if
+              p.x >=. a0 -. r
+              && p.x <=. a1 +. r
+              && p.y >=. b0 -. r
+              && p.y <=. b1 +. r
+            then begin
+              (if not (String.equal c.text "") then
+                 let w, h =
+                   pixel_size st.styles st.ms.dpr ~cls:c.cls
+                     (text_width st.ms st.styles ~cls:c.cls c.text)
+                 in
+                 if w <= atlas_w && h <= st.ms.ah / 4 then add (c.cls, c.text));
+              if c.icon >. 0. then
+                match Map_manifest.class_icon st.m c.cls with
+                | -1 -> ()
+                | i -> add (-1 - i, "")
+            end)
+          pl
+      in
+      List.iter
+        (fun box ->
+          go box (P.candidates j.chain) own_placed;
+          Option.iter
+            (fun pc -> go box (P.candidates pc) poi_placed)
+            j.poi_chain)
+        [ (cx -. hx, cy -. hy, cx +. hx, cy +. hy); (x0, y0, x1, y1) ];
+      List.rev !out
+
+and key_arrays keys =
+  let cls = new%js Typed_array.int32Array (List.length keys) in
+  List.iteri
+    (fun q (c, _) -> Typed_array.set cls q (Js.number_of_float (float c)))
+    keys;
+  (cls, Js.array (Array.of_list (List.map (fun (_, x) -> Js.string x) keys)))
+
+(* Their images drawn ([w + 1] by [h]: the gutter; Text_atlas.offer) and sent in
+   batches of about [batch_bytes] (the first a quarter of it), as the page uploads at
+   most 1 MB a frame: the page uploads a batch while the next is drawn. *)
+and draw_images st keys =
+  let dpr = st.ms.dpr and icons = st.m.extras.icons in
+  let sized =
+    List.map
+      (fun (cls, text) ->
+        if cls < 0 then
+          let w, h = Text_atlas.icon_size ~dpr icons.(-1 - cls) in
+          ((cls, text), -1 - cls, 0., w, h)
+        else
+          let w, h =
+            pixel_size st.styles dpr ~cls (text_width st.ms st.styles ~cls text)
+          in
+          ((cls, text), -1, st.styles.(cls).halo_px *. dpr, w, h))
+      keys
+  in
+  let rec batches acc cur bytes limit = function
+    | [] -> List.rev (if List.is_empty cur then acc else List.rev cur :: acc)
+    | ((_, _, _, w, h) as x) :: rest ->
+        let b = bytes + (4 * (w + 1) * h) in
+        if b >= limit then
+          batches (List.rev (x :: cur) :: acc) [] 0 batch_bytes rest
+        else batches acc (x :: cur) b limit rest
+  in
+  List.iter (draw_batch st) (batches [] [] 0 (batch_bytes / 4) sized)
+
+and draw_batch st batch =
+  let n = List.length batch in
+  if n > 0 then begin
+    let t0 = now () in
+    let dpr = st.ms.dpr and icons = st.m.extras.icons in
+    let reqs = new%js Typed_array.float64Array (7 * n) in
+    let texts = Array.make n (Js.string "")
+    and fonts = Array.make n (Js.string "") in
+    List.iteri
+      (fun q ((cls, text), icon, halo, w, h) ->
+        if cls >= 0 then begin
+          texts.(q) <- Js.string text;
+          fonts.(q) <- Js.string (font st.styles dpr cls)
+        end;
+        List.iteri
+          (fun f v -> Typed_array.set reqs ((7 * q) + f) (Js.number_of_float v))
+          [
+            float q; float icon; halo; float w; float h; float (w + 1); float h;
+          ])
+      batch;
+    let d =
+      Js.Unsafe.obj
+        [|
+          ("reqs", inj reqs);
+          ("texts", inj (Js.array texts));
+          ("fonts", inj (Js.array fonts));
+          ("dpr", num dpr);
+        |]
+    in
+    let canvas, ctx = Lazy.force pen in
+    sync_paths icons;
+    let msg, transfer =
+      Text_atlas.draw_batch ~canvas ~ctx ~paths:!pen_paths ~icons d
+    in
+    let cls, txt = key_arrays (List.map (fun (k, _, _, _, _) -> k) batch) in
+    let set f v = Js.Unsafe.set msg (Js.string f) v in
+    set "op" (str "images");
+    set "icls" (inj cls);
+    set "itexts" (inj txt);
+    set "dpr" (num dpr);
+    set "n" (inj n);
+    let dt = now () -. t0 in
+    set "ms" (num dt);
+    st.img_ms <- st.img_ms +. dt;
+    st.imgs <- st.imgs + n;
+    ignore
+      (Js.Unsafe.meth_call Js.Unsafe.global "postMessage"
+         [|
+           msg; inj (Js.array (Array.append transfer [| inj cls##.buffer |]));
+         |]
+        : Js.Unsafe.any)
+  end
+
 and send st (j : job) k own_placed poi_placed =
   let t0 = now () in
+  let images = images_of st j own_placed poi_placed in
+  let ecls, etexts = key_arrays images in
   let n0 = Array.length own_placed and n1 = Array.length poi_placed in
   let placed = new%js Typed_array.float64Array (6 * (n0 + n1)) in
   let meta = ref [] and texts = ref [] and xy = ref [] and n_new = ref 0 in
@@ -1069,8 +1267,14 @@ and send st (j : job) k own_placed poi_placed =
            ("stale", float st.stale);
            ("reads", float st.reads);
            ("earlyReads", float st.early);
+           ("imagesMs", st.img_ms);
+           ("images", float st.imgs);
          |])
   in
+  mark "sending";
+  Js.Unsafe.set stats (Js.string "timeline")
+    (Js.Unsafe.obj
+       (Array.of_list (List.map (fun (k, v) -> (k, num v)) !timeline)));
   post
     ~transfer:
       [|
@@ -1079,6 +1283,7 @@ and send st (j : job) k own_placed poi_placed =
         inj xy_a##.buffer;
         inj key_a##.buffer;
         inj dropped##.buffer;
+        inj ecls##.buffer;
       |]
     [
       ("op", str "result");
@@ -1100,7 +1305,12 @@ and send st (j : job) k own_placed poi_placed =
                 (fun v -> num (float v))
                 [| a0 + a1; b0 + b1; e0 + e1; f0 + f1 |])) );
       ("stats", inj stats);
-    ]
+      ("ecls", inj ecls);
+      ("etexts", inj etexts);
+    ];
+  mark "result";
+  draw_images st images;
+  if not (List.is_empty images) then mark "images"
 
 and work st (j : job) ~deadline =
   let t0 = now () in
@@ -1149,6 +1359,7 @@ and tick st =
   refill st;
   (* A new set once all its chunks are read (until then the current job goes on). *)
   if st.pages_ok && List.for_all (fun i -> Int_tbl.mem st.labels i) st.want then begin
+    if not (List.is_empty st.want) then mark "allRead";
     let same (k : int list) = List.equal Int.equal k st.want in
     if Option.fold ~none:false ~some:(fun (j : job) -> same j.key) st.job then
       st.prep <- None
@@ -1160,6 +1371,7 @@ and tick st =
   | Some p -> (
       match prepare st p ~deadline with
       | Some j ->
+          mark "job";
           st.prep <- None;
           st.job <- Some j;
           st.new_jobs <- st.new_jobs + 1;
@@ -1225,6 +1437,7 @@ let on_view st (d : Js.Unsafe.any) =
     done
   end;
   if present (field d "key") then begin
+    mark "view";
     let key : Typed_array.int32Array Js.t = Js.Unsafe.coerce (field d "key") in
     st.want <-
       List.init key##.length (fun q ->
@@ -1241,6 +1454,18 @@ let on_view st (d : Js.Unsafe.any) =
         end)
       st.live
   end;
+  (let b = field d "box" in
+   if present b then begin
+     let b : Typed_array.float64Array Js.t = Js.Unsafe.coerce b in
+     let g i = Js.float_of_number (Typed_array.unsafe_get b i) in
+     st.img_box <- Some (g 0, g 1, g 2, g 3);
+     st.ppu <- to_float (field d "ppu")
+   end);
+  (let g = field d "atlasGen" in
+   if present g && to_int g <> st.atlas_gen then begin
+     st.atlas_gen <- to_int g;
+     Pair_tbl.reset st.shipped
+   end);
   st.pages_ok <- to_bool (field d "pagesOk");
   let map_ok = to_bool (field d "mapOk") in
   if st.map_ok && not map_ok then st.hold_until <- now () +. !hold_ms;
@@ -1250,37 +1475,11 @@ let on_view st (d : Js.Unsafe.any) =
 
 let state = ref None
 
-(* The page's atlas: its images drawn here (Text_atlas.set_drawer), on a canvas of
-   their size, read and sent back (their buffers transferred). The icons are the
-   manifest's (none before init). *)
-let pen =
-  lazy
-    (let canvas =
-       Js.Unsafe.new_obj
-         Js.Unsafe.global##._OffscreenCanvas
-         [| inj 256; inj 64 |]
-     in
-     let ctx =
-       Js.Unsafe.meth_call canvas "getContext"
-         [|
-           str "2d";
-           inj
-             (Js.Unsafe.obj
-                [|
-                  ("alpha", inj Js._false); ("willReadFrequently", inj Js._true);
-                |]);
-         |]
-     in
-     (canvas, ctx))
-
-let pen_paths = ref [||]
-
 let on_draw st (d : Js.Unsafe.any) =
   let t0 = now () in
   let canvas, ctx = Lazy.force pen in
   let icons = match st with Some st -> st.m.extras.icons | None -> [||] in
-  if Array.length !pen_paths <> Array.length icons then
-    pen_paths := Array.make (Array.length icons) None;
+  sync_paths icons;
   let msg, transfer =
     Text_atlas.draw_batch ~canvas ~ctx ~paths:!pen_paths ~icons d
   in
@@ -1373,6 +1572,12 @@ let on_init (d : Js.Unsafe.any) =
       early = 0;
       hold_until = 0.;
       hold_timer = false;
+      shipped = Pair_tbl.create 1024;
+      img_box = None;
+      ppu = 1.;
+      atlas_gen = -1;
+      img_ms = 0.;
+      imgs = 0;
     }
   in
   state := Some st;

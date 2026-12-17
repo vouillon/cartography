@@ -55,6 +55,18 @@ type t = {
   on_width : cls:int -> string -> float -> unit;
   mutable on_drawn : Js.Unsafe.any -> unit;
       (** Images the worker drew for the page's atlas. *)
+  mutable on_offer : Js.Unsafe.any -> unit;
+      (** Images it announced with a result, and drew after it. *)
+  mutable img_box : float array;  (** The view's, grown (empty: none yet). *)
+  mutable img_inner : float array;
+  mutable img_sent : float array;  (** The box last sent. *)
+  mutable ppu : float;
+  mutable atlas_gen : int;
+  mutable atlas_gen_sent : int;
+  mutable timeline : (string * float) list;
+      (** The first time of each step (epoch ms), for {!stats}. *)
+  mutable images_ms : float;  (** The worker's, as it reports. *)
+  mutable images : int;
   mutable draw_ms : float;  (** The worker's, as it reports. *)
   mutable drawn : int;
   mutable state : state;
@@ -182,6 +194,31 @@ let reach e =
 
 let frame_read_ms t = t.read_frame_ms
 let set_on_drawn t f = t.on_drawn <- f
+let set_on_offer t f = t.on_offer <- f
+
+let mark t name =
+  if not (List.exists (fun (k, _) -> String.equal k name) t.timeline) then
+    t.timeline <-
+      ( name,
+        Js.float_of_number (Js.Unsafe.get Performance.performance "timeOrigin")
+        +. now () )
+      :: t.timeline
+
+let set_images t ~box ~inner ~ppu ~atlas_gen =
+  t.img_box <- box;
+  t.img_inner <- inner;
+  t.ppu <- ppu;
+  t.atlas_gen <- atlas_gen
+
+(* The view left the box last sent, or the atlas was emptied: sent again. *)
+let images_moved t =
+  t.atlas_gen <> t.atlas_gen_sent
+  || Array.length t.img_inner = 4
+     && (Array.length t.img_sent <> 4
+        || t.img_inner.(0) <. t.img_sent.(0)
+        || t.img_inner.(1) <. t.img_sent.(1)
+        || t.img_inner.(2) >. t.img_sent.(2)
+        || t.img_inner.(3) >. t.img_sent.(3))
 
 let end_frame t =
   t.read_max_ms <- Float.max t.read_max_ms t.read_frame_ms;
@@ -239,11 +276,26 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
         key_changed || zoom <>. t.zoom
         || (not (Bool.equal pages_ok t.pages_ok))
         || (not (Bool.equal map_ok t.map_ok))
-        || dpr <>. t.dpr || ah <> t.ah
+        || dpr <>. t.dpr || ah <> t.ah || images_moved t
       then begin
+        let box =
+          if Array.length t.img_box = 4 then begin
+            let b = new%js Typed_array.float64Array 4 in
+            Array.iteri
+              (fun i v -> Typed_array.set b i (Js.number_of_float v))
+              t.img_box;
+            t.img_sent <- t.img_box;
+            inj b
+          end
+          else inj Js.null
+        in
+        t.atlas_gen_sent <- t.atlas_gen;
         let fields =
           [
             ("op", str "view");
+            ("box", box);
+            ("ppu", num t.ppu);
+            ("atlasGen", inj t.atlas_gen);
             ("pagesOk", inj (Js.bool pages_ok));
             ("mapOk", inj (Js.bool map_ok));
             ("zoom", num zoom);
@@ -254,6 +306,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
         let fields, transfer =
           if not key_changed then (fields, [||])
           else begin
+            mark t "view";
             let fresh = List.filter (fun i -> not t.recs_sent.(i)) key in
             let n = List.length fresh in
             let recs = new%js Typed_array.float64Array (3 * n)
@@ -422,6 +475,8 @@ let on_result t d =
     Js.Unsafe.coerce (field d "placed")
   in
   t.worker_stats <- field d "stats";
+  mark t "result";
+  t.on_offer d;
   t.results <- t.results + 1;
   t.new_cands <- t.new_cands + n_new;
   t.result_bytes <-
@@ -491,6 +546,16 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
       on_change;
       on_width;
       on_drawn = (fun _ -> ());
+      on_offer = (fun _ -> ());
+      img_box = [||];
+      img_inner = [||];
+      img_sent = [||];
+      ppu = 1.;
+      atlas_gen = 0;
+      atlas_gen_sent = -1;
+      images_ms = 0.;
+      images = 0;
+      timeline = [];
       draw_ms = 0.;
       drawn = 0;
       state = Starting;
@@ -569,10 +634,12 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
                  match (to_string (field d "op"), t.state) with
                  | _, Failed _ -> ()
                  | "ready", _ ->
+                     mark t "ready";
                      p.ready_at <- now ();
                      p.urls <- field d "urls";
                      init ()
                  | "inited", _ ->
+                     mark t "inited";
                      t.init_ms <- to_float (field d "ms");
                      t.inited_at <- now ();
                      t.state <- Ready;
@@ -588,7 +655,14 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
                      try on_result t d
                      with e -> give_up t ("result: " ^ Printexc.to_string e))
                  | "pong", _ -> t.ping_at <- nan
+                 | "images", _ ->
+                     mark t "images";
+                     t.images_ms <- t.images_ms +. to_float (field d "ms");
+                     t.images <- t.images + to_int (field d "n");
+                     t.on_offer d;
+                     t.on_change ()
                  | "drawn", _ ->
+                     mark t "drawn";
                      t.draw_ms <- t.draw_ms +. to_float (field d "ms");
                      t.drawn <- t.drawn + to_int (field d "n");
                      t.on_drawn d;
@@ -677,6 +751,13 @@ let stats t =
       ("superseded", inj t.superseded);
       ("drawMs", num t.draw_ms);
       ("drawn", inj t.drawn);
+      ("imagesMs", num t.images_ms);
+      ( "timeline",
+        inj
+          (Js.Unsafe.obj
+             (Array.of_list (List.map (fun (k, v) -> (k, num v)) t.timeline)))
+      );
+      ("images", inj t.images);
       ("handleMs", num t.handle_ms);
       ("handleMaxMs", num t.handle_max_ms);
       ("readMs", num t.read_ms);
