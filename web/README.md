@@ -2118,18 +2118,26 @@ below. Two changes:
   format change; manifest version unchanged).
 
 Measured in 18 views of central Paris (`test_label_kept vanish`, 1280×800, zooms 14 to 19
-by halves, each view placed afresh; the size term computed from the priorities of a map
-built before, `POI_SIZE`): points of interest of group 1 placed at a zoom and not at the
-next higher while in view 661 → 618, group 1 placed 2,098 → 2,224 (summed over views and
-zooms); group 2, 688 → 679 drops for 2,957 → 2,998 placed; line labels in view at zoom 15
-984 (unchanged), 16 921 → 889, 18 333 → 329. The Opéra is shown from 15.5 to 19 in its
-view, the cathedral from 16.5 to 19 (before, from 16.25 with gaps at 17.75 and 18.25).
-All of group 1 holding from the chain's least zoom cost a third of the roads' names at
-zoom 15 (those from 796,000, about a fifth; all of group 1 from 15.75, 7% at 16); a point
-of interest's text on the left of its icon when the right has no room, tried with them,
-placed more but dropped more of group 2; the text centred below the icon (simulated) left
-the Opéra out below 16.25 (on one line, below 16.75) (`bench/m10-france.md`,
-"Landmarks").
+by halves, each view placed afresh, the texts' widths as the browser measures them,
+`WIDTHS_FILE`; the Île-de-France map with the size term, the term of before computed back
+from its priorities): points of interest of group 1 placed at a zoom and not at the next
+higher while in view 678 → 645, group 1 placed 2,146 → 2,306 (summed over views and
+zooms); group 2, 715 → 719 drops for 3,299 → 3,319 placed; line labels in view at zoom 15
+1,155 (unchanged), 16 1,015 → 974, 18 354 → 350. **The hold does not bring the Opéra or
+the cathedral earlier in the browser**: the Opéra is shown from 17.5, the cathedral from
+16.25, as before. The Opéra never fits below 17.5 (at 14 and 14.25 the neighbourhood
+"Opéra" and the boulevard Haussmann are in its way, at 14.5 and 14.75 the Paradox Museum,
+kept, at 15 and 15.25 the station Auber, at 15.5 the rue Halévy and the Hôtel Moreau,
+from 15.75 the rues Halévy and Scribe), and the hold keeps only a landmark placed at the
+step below. A first measure, with the texts' widths approximated (several percent too
+wide), had the Opéra placed at 14.75 or 15.5 and then held, from 15.5 without a gap: the
+client's placement dumped (`__map.labelDump()`) and placed again natively with the
+browser's widths (`test_label_kept replay`) is the same at every step, with the
+approximated widths it is not. Holding the room of every landmark eligible at a step,
+placed or not, shows both from 15.75 in the browser, but costs 13 to 30% of the street
+names at zoom 16; holding the icon only does not fix the Opéra; the text centred below
+the icon (simulated) shows it from 16 or 16.5, the cathedral later (`bench/m10-france.md`,
+"Landmarks: measured with the browser's widths").
 
 **Tests and benchmarks**: `__map.labelStats()` and the benchmark's results add
 `poiCandidates` and `pois` (points of interest eligible and placed, those with an icon;

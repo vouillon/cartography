@@ -265,6 +265,11 @@ val step_labels : t -> Js_of_ocaml.Js.Unsafe.any
      order), box: the box of the items [[x0, y0, x1, y1]], shown: [set size,
      step]}]. For tests (with the worker it reads every candidate it sent). *)
 
+val dump : t -> Js_of_ocaml.Js.Unsafe.any
+(** The current job's chains as text: their candidates as measured and the
+    candidates placed at each step up to the one shown (for
+    [test_label_kept replay]; without the worker). *)
+
 val placed : t -> Camera.t -> Js_of_ocaml.Js.Unsafe.any
 (** The labels drawn (placed, not fading out, in the vertex buffer of the last
     layout: near the view): [[text, class name, x, y, line]] with [x, y] the CSS

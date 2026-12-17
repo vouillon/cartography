@@ -244,16 +244,16 @@ val landmark_priority : int
     categories (rail stations to castles) and the larger sites of the others
     (with the size term: a theatre from about 2,800 m{^ 2}); group 2 is below
     706,500 (checked by [test_chunks]). Measured in 18 views of central Paris at
-    zooms 14 to 19 (December 17, 2026): every point of group 1 (from 782,000)
-    held street names 34% fewer at zoom 15, 18% at 16; these, from {!hold_zoom},
-    none and 3.5%. *)
+    zooms 14 to 19 with the browser's widths of the texts (December 17, 2026):
+    the points from 750,000 holding from the chain's least zoom, street names
+    36% fewer at zoom 15, 19% at 16; these, from {!hold_zoom}, none and 4%. *)
 
 val hold_zoom : float
 (** 15.75: the least zoom of a step where landmarks hold their room. From the
     least zoom of the chain the landmarks placed early, with room to spare, kept
-    it from the street names of every zoom above; from 16, the Opéra Garnier,
-    placed at 15.5, was already pushed out at 15.75 (by the Rue Halévy) and back
-    only at 17.5. *)
+    it from the street names of every zoom above (25% fewer at zoom 15). Only a
+    landmark placed at the step below is held: the Opéra Garnier, which no step
+    below 17.5 has room for in the browser, is not brought earlier. *)
 
 val hold_landmarks : bool ref
 (** For tests: [false] makes {!hold} hold nothing (as before December 17, 2026).

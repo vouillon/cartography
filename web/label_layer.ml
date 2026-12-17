@@ -1833,3 +1833,64 @@ let step_labels t =
                  |])
         | None -> Js.Unsafe.inject Js.null );
     |]
+
+(* The placement of the current job, as text, for a native replay ([test_label_kept
+   replay]): the base, the step shown, the set's chunks; each chain's candidates as
+   measured (one line each: chain, priority, type, id, piece, class, line, width,
+   height, padding, repeat, max angle, icon, zooms, the width and height measured now
+   if the chain did not, points, text), then the candidates placed at each step up to
+   the one shown. Without the worker only. *)
+let dump t =
+  let b = Buffer.create (1 lsl 20) in
+  (match t.job with
+  | None -> ()
+  | Some j ->
+      let k = match t.shown with Some (_, k) -> k | None -> -1 in
+      Printf.bprintf b "job\t%h\t%d\t%s\n" j.base k
+        (String.concat "," (List.map string_of_int j.key));
+      let chains =
+        (0, j.chain, j.own.zooms)
+        ::
+        (match j.poi_chain with
+        | Some c -> [ (1, c, j.pois.zooms) ]
+        | None -> [])
+      in
+      List.iter
+        (fun (n, ch, zooms) ->
+          Array.iteri
+            (fun i (c : P.candidate) ->
+              let lo, hi = zooms.(i) in
+              let full =
+                if c.width >. 0. then c else measure t () (c : P.candidate)
+              in
+              Printf.bprintf b
+                "c\t%d\t%d\t%d\t%h\t%d\t%d\t%b\t%h\t%h\t%h\t%h\t%h\t%h\t%h\t%h\t%h\t%h\t%s\t%s\t%s\n"
+                n c.priority c.osm_type c.id c.piece c.cls c.line c.width
+                c.height c.padding c.repeat c.max_angle c.icon lo hi full.width
+                full.height
+                (String.concat ","
+                   (Array.to_list (Array.map (Printf.sprintf "%h") c.xs)))
+                (String.concat ","
+                   (Array.to_list (Array.map (Printf.sprintf "%h") c.ys)))
+                (String.map
+                   (fun ch ->
+                     if Char.equal ch '\t' || Char.equal ch '\n' then ' '
+                     else ch)
+                   c.text))
+            (P.candidates ch))
+        chains;
+      for s = 0 to k do
+        List.iter
+          (fun (n, ch, _) ->
+            match P.advance ch s ~continue:(fun () -> true) with
+            | Some a ->
+                Printf.bprintf b "p\t%d\t%d\t%s\n" n s
+                  (String.concat ","
+                     (Array.to_list
+                        (Array.map
+                           (fun (q : P.placed) -> string_of_int q.cand)
+                           a)))
+            | None -> ())
+          chains
+      done);
+  Js.Unsafe.inject (Js.string (Buffer.contents b))

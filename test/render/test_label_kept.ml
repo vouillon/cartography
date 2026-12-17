@@ -80,16 +80,65 @@ let load file =
     m.label_classes;
   { m; data; hn_cls = !hn_cls; cache = Hashtbl.create 1024 }
 
+(* WIDTHS_FILE=FILE: the texts' widths and heights as the browser measures them (lines
+   [class, width, height, text]: [widths] of dumps of the client, [__map.labelDump()]);
+   the others approximated, counted. Without it, every text approximated: the
+   placement then differs from the client's (December 17, 2026: the Opéra Garnier, 80
+   pixels wide in the browser, 90 here, placed here at zoom 14.75 and held from there,
+   never in the browser below 17.5; the widths here 4 to 12% wider at the median, 20 to
+   24% at the 90th percentile). *)
+let width_table =
+  match Sys.getenv_opt "WIDTHS_FILE" with
+  | None | Some "" -> None
+  | Some f ->
+      let h = Hashtbl.create 65536 in
+      let ic = open_in_bin f in
+      (try
+         while true do
+           match String.split_on_char '\t' (input_line ic) with
+           | cls :: w :: hh :: text ->
+               Hashtbl.replace h
+                 (int_of_string cls, String.concat "\t" text)
+                 (float_of_string w, float_of_string hh)
+           | _ -> ()
+         done
+       with End_of_file -> close_in ic);
+      Some h
+
+let width_misses = ref 0
+let width_approximated = ref false
+
+let () =
+  at_exit (fun () ->
+      if Option.is_some width_table then
+        Printf.eprintf "WIDTHS_FILE: %d texts not in it, approximated\n"
+          !width_misses
+      else if
+        !width_approximated
+        && Array.length Sys.argv > 1
+        && not (Filename.check_suffix Sys.argv.(1) ".map")
+      then
+        prerr_endline
+          "texts measured approximately (no WIDTHS_FILE): the placement is not \
+           the client's")
+
 let measure (m : Map_manifest.t) (c : P.candidate) =
   if String.equal c.text "" then c
   else
-    let st = m.label_classes.(c.cls) in
-    let w =
-      Float.ceil
-        ((0.55 *. st.size_px *. float (String.length c.text))
-        +. (2. *. st.halo_px) +. 2.)
-    and h = Float.ceil ((st.size_px *. 1.5) +. (2. *. st.halo_px) +. 2.) in
-    { c with width = w; height = h }
+    match
+      Option.bind width_table (fun h -> Hashtbl.find_opt h (c.cls, c.text))
+    with
+    | Some (width, height) -> { c with width; height }
+    | None ->
+        if Option.is_some width_table then incr width_misses
+        else width_approximated := true;
+        let st = m.label_classes.(c.cls) in
+        let w =
+          Float.ceil
+            ((0.55 *. st.size_px *. float (String.length c.text))
+            +. (2. *. st.halo_px) +. 2.)
+        and h = Float.ceil ((st.size_px *. 1.5) +. (2. *. st.halo_px) +. 2.) in
+        { c with width = w; height = h }
 
 (* The category of points of interest of a label class ([-1]: none), by its name. *)
 let poi_cat (m : Map_manifest.t) cls =
@@ -459,6 +508,202 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
         prev1 := p1
       done)
     zooms
+
+(* ---- replay ---- *)
+
+(* The client's placement ([Label_layer.dump], [__map.labelDump()]) placed again here:
+   the same candidates as measured in the browser, the same base, the hold; at each step,
+   the labels placed by one and not the other. With [WIDTHS=native] the texts measured
+   as this program does ([measure]); with the map, the label chunks of a fresh view
+   here at [zoom] compared with the client's, and its first and second chains placed
+   with the client's widths where a label is in both. *)
+let replay ?map ?view_at file =
+  let ic = open_in_bin file in
+  let base = ref 0. and shown = ref (-1) and key = ref [] in
+  let cands = [| ref []; ref [] |] and placed = Hashtbl.create 64 in
+  (try
+     while true do
+       let l = input_line ic in
+       match String.split_on_char '\t' l with
+       | [ "job"; b; k; ks ] ->
+           base := float_of_string b;
+           shown := int_of_string k;
+           key :=
+             List.filter_map int_of_string_opt (String.split_on_char ',' ks)
+       | "c" :: n :: pr :: ty :: id :: piece :: cls :: line :: w :: h :: pad
+         :: rep :: ang :: icon :: lo :: hi :: fw :: fh :: xs :: ys :: rest ->
+           let fl l =
+             Array.of_list
+               (List.map float_of_string (String.split_on_char ',' l))
+           in
+           let full = Sys.getenv_opt "WIDTHS" = Some "full" in
+           let c : P.candidate =
+             {
+               priority = int_of_string pr;
+               osm_type = int_of_string ty;
+               id = float_of_string id;
+               piece = int_of_string piece;
+               cls = int_of_string cls;
+               text = String.concat "\t" rest;
+               line = bool_of_string line;
+               width = float_of_string (if full then fw else w);
+               height = float_of_string (if full then fh else h);
+               padding = float_of_string pad;
+               repeat = float_of_string rep;
+               max_angle = float_of_string ang;
+               icon = float_of_string icon;
+               xs = fl xs;
+               ys = fl ys;
+             }
+           in
+           let r = cands.(int_of_string n) in
+           r := (c, (float_of_string lo, float_of_string hi)) :: !r
+       | [ "p"; n; k; l ] ->
+           Hashtbl.replace placed
+             (int_of_string n, int_of_string k)
+             (List.filter_map int_of_string_opt (String.split_on_char ',' l))
+       | _ -> ()
+     done
+   with End_of_file -> close_in ic);
+  let arr n = Array.of_list (List.rev !(cands.(n))) in
+  let a0 = arr 0 and a1 = arr 1 in
+  let native = Sys.getenv_opt "WIDTHS" = Some "native" in
+  let t = Option.map load map in
+  let remeasure (c : P.candidate) =
+    match t with
+    | Some t when native -> measure t.m { c with width = 0.; height = 0. }
+    | _ -> c
+  in
+  let c0 = Array.map (fun (c, _) -> remeasure c) a0
+  and c1 = Array.map (fun (c, _) -> remeasure c) a1 in
+  let z0 = Array.map snd a0 and z1 = Array.map snd a1 in
+  Printf.printf
+    "client: base %g, step %d, %d label chunks; %d and %d candidates\n" !base
+    !shown (List.length !key) (Array.length c0) (Array.length c1);
+  let label (c : P.candidate) = Printf.sprintf "%S (%d)" c.text c.priority in
+  let compare_steps name ch0 ch1 c0 c1 =
+    let differ = ref 0 in
+    for k = 0 to !shown do
+      List.iter
+        (fun (n, ch, cs) ->
+          let mine =
+            List.sort compare
+              (List.map
+                 (fun (q : P.placed) -> q.cand)
+                 (Array.to_list (go ch k)))
+          and theirs =
+            List.sort compare
+              (Option.value ~default:[] (Hashtbl.find_opt placed (n, k)))
+          in
+          if mine <> theirs then begin
+            incr differ;
+            let only a b = List.filter (fun i -> not (List.mem i b)) a in
+            let show l =
+              String.concat ", "
+                (List.filteri
+                   (fun j _ -> j < 8)
+                   (List.map (fun i -> label cs.(i)) l))
+            in
+            Printf.printf
+              "%s: step %d (zoom %g), chain %d: only the client: %s; only \
+               here: %s\n"
+              name k
+              (P.step_zoom ~base:!base k)
+              n
+              (show (only theirs mine))
+              (show (only mine theirs))
+          end)
+        [ (0, ch0, c0); (1, ch1, c1) ]
+    done;
+    Printf.printf "%s: %d steps and chains differ\n" name !differ
+  in
+  (* The widths measured here against the browser's (with WIDTHS=full: all texts). *)
+  (match t with
+  | Some t when Sys.getenv_opt "WIDTHS" = Some "full" ->
+      let r =
+        Array.of_list
+          (List.filter_map
+             (fun (c : P.candidate) ->
+               if c.width > 0. && not (String.equal c.text "") then
+                 Some
+                   ((measure t.m { c with width = 0.; height = 0. }).width
+                  /. c.width)
+               else None)
+             (Array.to_list c0 @ Array.to_list c1))
+      in
+      Array.sort Float.compare r;
+      let n = Array.length r in
+      if n > 0 then
+        Printf.printf
+          "widths here / the browser's, %d texts: 10%% %.2f, median %.2f, 90%% \
+           %.2f\n"
+          n
+          r.(n / 10)
+          r.(n / 2)
+          r.(n * 9 / 10)
+  | _ -> ());
+  let ch0 = P.chain ~base:!base c0 z0 in
+  let ch1 = P.chain ~under:ch0 ~base:!base c1 z1 in
+  let against cls =
+    match t with
+    | Some t -> P.road_class t.m.label_classes cls
+    | None -> invalid_arg "replay: the map is needed for the classes of roads"
+  in
+  P.hold ch0 ~by:ch1 ~against;
+  compare_steps
+    (if native then "replay, widths here" else "replay")
+    ch0 ch1 c0 c1;
+  (* TRACE=TEXT: that point of interest at each step, and the labels over its box. *)
+  (match Sys.getenv_opt "TRACE" with
+  | Some text ->
+      for k = 0 to !shown do
+        let z = P.step_zoom ~base:!base k in
+        let ppu = Mercator.pixels_per_unit ~zoom:z in
+        let p0 = go ch0 k and p1 = go ch1 k in
+        Array.iteri
+          (fun i (c : P.candidate) ->
+            if String.equal c.text text then begin
+              let lo, hi = z1.(i) in
+              let placed = Array.exists (fun (q : P.placed) -> q.cand = i) p1 in
+              Printf.printf "trace step %d (zoom %g): %s %s (width %g)%s\n" k z
+                (label c)
+                (if lo < z +. P.step && hi > z then "eligible"
+                 else "not eligible")
+                c.width
+                (if placed then ", PLACED" else "");
+              if not placed then begin
+                let b = point_box ppu c in
+                let show n cs a =
+                  Array.iter
+                    (fun (q : P.placed) ->
+                      if List.exists (overlap b) q.boxes then
+                        Printf.printf "      over it: chain %d %s %s\n" n
+                          (match t with
+                          | Some t -> t.m.label_classes.(cs.(q.cand).P.cls).name
+                          | None -> "")
+                          (label cs.(q.cand)))
+                    a
+                in
+                show 0 c0 p0;
+                show 1 c1 p1
+              end
+            end)
+          c1
+      done
+  | None -> ());
+  match (t, view_at) with
+  | Some t, Some (lon, lat, zoom, width, height) ->
+      let v = view t ~lon ~lat ~zoom ~width ~height in
+      let mine = List.sort compare v.chunks
+      and theirs = List.sort compare !key in
+      let only a b = List.filter (fun i -> not (List.mem i b)) a in
+      Printf.printf
+        "label chunks: here %d (base %g), client %d; only here %s; only the \
+         client %s\n"
+        (List.length mine) v.base (List.length theirs)
+        (String.concat "," (List.map string_of_int (only mine theirs)))
+        (String.concat "," (List.map string_of_int (only theirs mine)))
+  | _ -> ()
 
 (* ---- dump ---- *)
 
@@ -1294,6 +1539,51 @@ let () =
              | [ lon; lat ] -> (float_of_string lon, float_of_string lat)
              | _ -> invalid_arg v)
            (String.split_on_char ',' a.(7)))
+  | "classes" ->
+      (* classes MAP: the names of the label classes, one a line. *)
+      let t = load a.(2) in
+      Array.iter
+        (fun (s : Map_labels.style) -> print_endline s.name)
+        t.m.label_classes
+  | "widths" ->
+      (* widths DUMP...: the table of WIDTHS_FILE from dumps of the client. *)
+      let seen = Hashtbl.create 65536 in
+      for i = 2 to Array.length a - 1 do
+        let ic = open_in_bin a.(i) in
+        try
+          while true do
+            match String.split_on_char '\t' (input_line ic) with
+            | "c" :: _ :: _ :: _ :: _ :: _ :: cls :: rest -> (
+                match List.filteri (fun j _ -> j >= 9) rest with
+                | fw :: fh :: _ :: _ :: text ->
+                    let text = String.concat "\t" text in
+                    if
+                      (not (String.equal text ""))
+                      && float_of_string fw > 0.
+                      && not (Hashtbl.mem seen (cls, text))
+                    then begin
+                      Hashtbl.replace seen (cls, text) ();
+                      Printf.printf "%s\t%s\t%s\t%s\n" cls fw fh text
+                    end
+                | _ -> ())
+            | _ -> ()
+          done
+        with End_of_file -> close_in ic
+      done
+  | "replay" ->
+      (* replay DUMP [MAP [LON LAT ZOOM WIDTH HEIGHT]] *)
+      let map = if Array.length a > 3 then Some a.(3) else None in
+      let view_at =
+        if Array.length a > 8 then
+          Some
+            ( float_of_string a.(4),
+              float_of_string a.(5),
+              float_of_string a.(6),
+              float_of_string a.(7),
+              float_of_string a.(8) )
+        else None
+      in
+      replay ?map ?view_at a.(2)
   | "time" ->
       let t = load a.(2) in
       time t

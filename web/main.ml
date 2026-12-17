@@ -861,6 +861,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             (f (Js.wrap_callback (fun () -> Label_layer.remote_kill ll)));
           set "labelStep"
             (f (Js.wrap_callback (fun () -> Label_layer.step_labels ll)));
+          set "labelDump" (f (Js.wrap_callback (fun () -> Label_layer.dump ll)));
           set "setLabels"
             (f
                (Js.wrap_callback (fun b ->

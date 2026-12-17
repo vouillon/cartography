@@ -10951,3 +10951,99 @@ labels of a step when both chains are computed from scratch, and nothing when th
 chain's step below is already there (zooming in step by step). Not removed: the boxes held
 are those of the second chain's placement at the step below, which only that chain
 computes.
+
+## Landmarks: measured with the browser's widths (December 17, 2026, later still)
+
+In the browser (the Île-de-France map with the size term, fresh views of 900×600) the
+Opéra Garnier was not shown from 15.5 to 17, only from 17.5, where the measures above
+had it from 15.5 without a gap. **The native measures above do not predict the client:
+they approximated the texts' widths** (`test_label_kept`'s `measure`: 0.55 × the font
+size a byte), several percent wider than the browser's canvas measures ("Opéra Garnier":
+90 pixels there, 80 in the browser; over all the texts of the Opéra's views, the
+approximation 4 to 12% wider at the median, 20 to 24% at the 90th percentile). With the
+wider text the Opéra fits at 14.75 or 15.5 natively and the hold then keeps it; in the
+browser it never fits below 17.5, so the hold, which keeps only a landmark placed at the
+step below, never engages for it. Those measures also took the chunks of the view at
+zoom 19 for every step of the trace.
+
+Evidence: the client's placement dumped (`__map.labelDump()`, new: the chains'
+candidates with the widths measured by the browser, the candidates placed at each step)
+at the Opéra and the cathedral, zooms 15.5 to 18 by halves, and placed again natively
+(`test_label_kept replay DUMP MAP`): the same labels at every step of both chains in the
+6 dumps at the Opéra and in 4 more of the final tree (the Opéra and the cathedral at 16
+and 17), 0 steps differing, with the browser's widths; with this program's widths
+(`WIDTHS=native`), many steps differ. The label chunks of a native view are the client's
+(6 views compared). In the client the Opéra is refused at every step from 14 to 17.25:
+at 14 and 14.25 the neighbourhood "Opéra" and the boulevard Haussmann (first chain); at
+14.5 and 14.75 the Paradox Museum (796,500, kept); at 15 the boulevard des Italiens and
+the station Auber (800,500); at 15.25 Auber; at 15.5 the rue Halévy and the Hôtel
+Moreau; from 15.75 the rues Halévy and Scribe.
+
+The fix is in the tool: `WIDTHS_FILE` gives `test_label_kept` the browser's widths
+(`test_label_kept widths DUMP...` from dumps of the client; collected here at the 18
+views of the analysis, zooms 14 to 19 by halves, 1280×800, 51,159 texts; no text of the
+runs below missing from it). The client's placement is unchanged.
+
+The measures again, with the browser's widths: the Île-de-France map of p12 (the size
+term built in), `vanish` and `count` as above, the Opéra and the cathedral from `trace`
+in a fresh view of 900×600 at each quarter zoom from 14.5 to 18 (the zooms where the
+label is placed). `base` is without the hold and with the size term of before, computed
+back from the map's priorities (the map of p10 is no longer readable by the client);
+`c` without the hold; `final` the code as committed (the hold from 15.75, landmarks from
+795,000); `f0` the hold from the chain's least zoom, `all` landmarks from 750,000 (b of
+the table above); variants not committed: `elig`, the line labels avoid the boxes of
+every landmark eligible at the step, placed or not (no longer the second chain's step
+below), `fZ` from zoom Z; `ways`, of the landmarks mapped as areas only; `greedy`, only
+the landmarks whose box misses those of the landmarks before them by priority; `hybrid`,
+ways' and the landmarks placed at the step below; `icon`, the icon's box only; `below`,
+the text below the icon as above.
+
+| config | g1 drops | g1 placed | g2 drops | g2 placed | lines z15 | z16 | z18 | kept-blocked | Opéra | Notre-Dame |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|:--|:--|
+| base | 678 | 2146 | 715 | 3299 | 1155 | 1015 | 354 | 559 | 17.5-18 | 16.25-18 |
+| c | 676 | 2146 | 705 | 3300 | 1155 | 1015 | 354 | 722 | 17.5-18 | 16.25-18 |
+| final | 645 | 2306 | 719 | 3319 | 1155 | 974 | 350 | 744 | 17.5-18 | 16.25-18 |
+| final-f0 | 381 | 3090 | 773 | 3446 | 863 | 890 | 352 | 862 | 14.75,17.5-18 | 16.25-18 |
+| all-f0 | 276 | 3544 | 778 | 3505 | 740 | 821 | 347 | 903 | 17.5-18 | 16.25-18 |
+| elig | 641 | 2632 | 785 | 3528 | 1155 | 708 | 353 | 708 | 15.75-18 | 15.75-18 |
+| elig-f16 | 641 | 2632 | 788 | 3530 | 1155 | 707 | 353 | 752 | 16-18 | 16-18 |
+| elig-f155 | 608 | 3009 | 831 | 3714 | 1155 | 708 | 353 | 716 | 15.5-18 | 15.5-18 |
+| elig-f15 | 520 | 3620 | 835 | 3722 | 498 | 700 | 353 | 755 | 15.5-18 | 15.25-18 |
+| elig-f0 | 423 | 4665 | 836 | 3732 | 482 | 699 | 353 | 817 | 15.5-18 | 15.25-18 |
+| elig-icon | 686 | 2256 | 730 | 3367 | 1155 | 933 | 352 | 727 | 17.5-18 | 16.25-18 |
+| ways | 653 | 2437 | 740 | 3413 | 1155 | 855 | 352 | 687 | 15.75-18 | 15.75-18 |
+| ways-lm796500 | 653 | 2431 | 740 | 3410 | 1155 | 856 | 354 | 687 | 15.75-18 | 15.75-18 |
+| greedy | 644 | 2636 | 762 | 3470 | 1155 | 759 | 353 | 688 | 15.75-18 | 15.75-18 |
+| greedy-ways | 652 | 2429 | 725 | 3371 | 1155 | 887 | 352 | 676 | 15.75-18 | 15.75-18 |
+| hybrid | 642 | 2508 | 735 | 3435 | 1155 | 826 | 349 | 688 | 15.75-18 | 15.75-18 |
+| below1 | 467 | 1455 | 642 | 2547 | 1155 | 1015 | 354 | 1007 | 16.5-18 | 16.75-18 |
+| below12 | 546 | 1755 | 633 | 2732 | 1155 | 1015 | 354 | 1194 | 16-18 | 17.25-18 |
+| below12-final | 520 | 1883 | 637 | 2733 | 1155 | 974 | 348 | 1192 | 16-18 | 17.25-18 |
+| below12-ways | 538 | 1973 | 669 | 2772 | 1155 | 862 | 347 | 1177 | 15.75-18 | 15.75-16,16.5-18 |
+
+Read:
+
+- The committed change (`final`) does not bring the Opéra earlier in the client (17.5,
+  as without the hold), nor the cathedral (16.25). Against `c`: group 1, 31 fewer drops
+  and 160 more placed (landmarks placed at a step and kept above); group 2, 14 more
+  drops; street names 4% fewer at zoom 16, 1% at 18. The table above (final: the Opéra
+  from 15.5) is wrong on both landmarks.
+- Only holding the room of the landmarks not yet placed brings them earlier: with every
+  eligible landmark, the Opéra and the cathedral from 15.75 (checked in the browser for
+  `ways`: both shown at every quarter from 15.75 to 18, none at 15.5, as predicted), at
+  the cost of 13% (`greedy-ways`) to 30% (`elig`) of the street names at zoom 16, and 3 to 11%
+  more drops of group 2. Of the landmarks whose room is held, about a quarter are not
+  placed at the step (other points of interest or the first chain's places and areas
+  take it): 1,006 eligible in view from 15.75 and 766 placed for `elig`, 495 and 396
+  for `ways`; reserving only the first of overlapping ones (`greedy`) gives back few of
+  the names. The threshold does not matter much (`ways-lm796500`).
+- The icon alone held (`elig-icon`) costs 8% of the names at 16 and does not fix the
+  Opéra: the rues Halévy and Scribe run over its text.
+- The text below the icon (simulated) shows the Opéra from 16 (12 characters a line) or
+  16.5 (one line), the cathedral later (16.75, 17.25), and places a fifth to a third
+  fewer points of interest.
+
+Nothing kept from these variants: none brings the landmarks earlier without costing
+more than a few percent of the street names at zoom 16. The committed hold stays as it
+is (no gain for the Opéra or the cathedral in the browser; group 1 kept more), to be
+decided.
