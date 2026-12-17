@@ -52,6 +52,20 @@ val set_dpr : t -> float -> bool
 (** The device pixel ratio to rasterise at; [true] if it changed (the atlas and
     the measures are then reset). *)
 
+val block_px :
+  Map_format.Map_labels.style -> dpr:float -> lines:int -> float -> int * int
+(** [block_px style ~dpr ~lines text_w]: the image of a text of [lines] lines
+    whose widest is [text_w] device pixels wide, device pixels: the halo on both
+    sides and a pixel of margin; 1.5 times the font size high for the first
+    line, {!Map_format.Label_place.line_em} times it for each other. *)
+
+val widest : (string -> float) -> string -> float
+(** [widest f text]: the largest [f] of the lines of [text]. *)
+
+val least_width : Map_format.Map_labels.style -> dpr:float -> string -> float
+(** A lower bound of a text's width (its widest line), device pixels, without
+    measuring it. *)
+
 val text_width : t -> cls:int -> string -> float
 (** The width of a text as the canvas measures it, device pixels (cached). *)
 

@@ -78,9 +78,9 @@ type candidate = {
   icon : float;
       (** The side of its icon, CSS pixels; 0: none. A point label with an icon
           (a point of interest) has the icon centred on its anchor and its text,
-          if any ([text] may be [""]), on the icon's right ({!icon_gap} between
-          them), both centred vertically; its one box spans both, plus padding.
-      *)
+          if any ([text] may be [""]; of several lines, {!wrap}), centred below
+          it ({!icon_gap} between them); its boxes ({!poi_boxes}): the icon's
+          and the text's, each with the padding. *)
   xs : float array;  (** Frame coordinates: the anchor, or the path. *)
   ys : float array;
 }
@@ -108,11 +108,49 @@ val sorted : candidate array -> int array
     {!compare_candidates}, ties (equal candidates) by index. *)
 
 val icon_gap : float
-(** 1: CSS pixels between an icon and its text. *)
+(** CSS pixels between the bottom of an icon and the top of its text's image
+    (which has its own margin above the glyphs). *)
+
+val line_em : float
+(** The spacing of the lines of a text of several lines, in font sizes. *)
+
+val wrap_chars : int
+(** 12: the most code points in a line of a point of interest's name, where it
+    can (December 17, 2026; [bench/m10-france.md], "Points of interest: the name
+    below the icon"). *)
+
+val max_lines : int
+(** 3: the most lines of a point of interest's name. *)
+
+val wrap : ?chars:int -> ?lines:int -> string -> string
+(** [wrap ~chars ~lines text]: [text] cut into lines ([\n] between them) of at
+    most [chars] (default {!wrap_chars}) code points where it can: at its spaces
+    and after its hyphens, never within a word (a longer word is a line of its
+    own), the lines filled in turn. If that makes more than [lines] (default
+    {!max_lines}) lines, the lines are widened, one code point at a time, until
+    it does not (nothing is cut off). [chars <= 0]: unchanged; [lines <= 0]: no
+    limit. *)
+
+val poi_text : icon:float -> string -> string
+(** A label's text as placed and drawn: {!wrap} for a label with an icon
+    ([icon > 0.]), unchanged otherwise. *)
+
+val line_count : string -> int
+(** The lines of a text: one more than its newlines. *)
+
+val poi_boxes :
+  candidate -> float -> float -> (float * float * float * float) list
+(** [poi_boxes c x y]: the boxes of a label with an icon at the world pixel
+    [(x, y)], with its padding: the icon's, and its text's below it if it has
+    one. *)
 
 val icon_box : candidate -> float -> float -> float * float * float * float
-(** [icon_box c x y]: the box of a label with an icon at the world pixel
-    [(x, y)]. *)
+(** [icon_box c x y]: the box spanning {!poi_boxes}. *)
+
+val reach : icon:float -> width:float -> height:float -> float
+(** How far a point label reaches from its anchor at most, CSS pixels (without
+    its padding): half its text's width; with an icon, also the icon's half and
+    the text below it. *)
 
 (** {1 The order of the candidates of a list of chunks}
 

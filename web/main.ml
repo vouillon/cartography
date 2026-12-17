@@ -880,6 +880,8 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
           set "labelStep"
             (f (Js.wrap_callback (fun () -> Label_layer.step_labels ll)));
           set "labelDump" (f (Js.wrap_callback (fun () -> Label_layer.dump ll)));
+          set "labelMeasure"
+            (f (Js.wrap_callback (fun a -> Label_layer.measure_texts ll a)));
           set "setLabels"
             (f
                (Js.wrap_callback (fun b ->

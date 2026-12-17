@@ -1983,7 +1983,8 @@ than 96) and at crossings of bridges (levels dropped below zoom 11, clamped to 1
 ## Points of interest (first milestone, December 12, 2026)
 
 Maps built with `osmq render-chunks --format-v3` (not format 2, unchanged) carry points of
-interest: an icon and the name on its right, or the icon alone for a few unnamed kinds.
+interest: an icon and the name below it (on its right before December 17, 2026; "Name
+below the icon" below), or the icon alone for a few unnamed kinds.
 `--no-pois` builds the map as before (manifest version 8, byte-identical);
 `--poi-label-kb 8` is the size of their label chunks: stored (compressed) bytes since
 manifest version 12 (December 16, 2026, "Label sets merged" below); before, the size
@@ -2073,8 +2074,8 @@ and Luxembourg at every step of views from zoom 14.5 to 18, `test_chunks`, and o
 candidates, `test_labels`). A point of interest shown at a step may disappear at the next when a label takes its room. Texts are measured when the chain first tries them (only
 the candidates eligible up to the step placed), the same placement as measuring first.
 The chain of the labels is kept when only the label sets change (group 3 arriving at
-16.5). A point of interest whose icon alone does not fit is not measured (its box holds
-the icon's). The house numbers of the second chain come after the points of interest
+16.5). A point of interest whose icon alone, or the least text below it, does not fit is
+not measured (its boxes hold those). The house numbers of the second chain come after the points of interest
 (lower priority), with the chain's hysteresis within their band only (December 15, 2026,
 `Label_place.step_order`): at each step the chain tries the labels with an icon, those
 of the step below first, then the labels without, those of the step below first. Before,
@@ -2134,6 +2135,28 @@ placed or not, showed both from 15.75 but cost 13 to 30% of the street names at 
 A first measure, with the texts' widths approximated (several percent too wide), had
 wrongly found the Opéra fixed (`bench/m10-france.md`, "Landmarks: measured with the
 browser's widths").
+
+**Name below the icon** (December 17, 2026): the name of a point of interest is centred
+below its icon (no gap: the text's image has its own margin), on several lines
+(`Label_place.wrap`): lines of at most 12 code points where it can, cut at spaces and
+after hyphens, never within a word (a longer word is a line of its own); at most 3 lines,
+the lines widened as needed to keep the whole name (no ellipsis). The lines are 1.15 font
+sizes apart, each centred, in one image of the atlas (key: class and text with its
+newlines). The rule is applied once, where the candidates are made
+(`Label_place.poi_text`, in the page and in the worker), so everything after it (widths:
+the widest line; heights; the images; the dump, where a newline is written `\n`) sees the
+wrapped text; `__map.labels()` gives it with its newlines;
+`__map.labelMeasure([[cls, text], ...])` gives the sizes of texts as the page measures
+them, CSS pixels, for the native tools. A point of interest has two
+boxes, the icon's and the text's, each with its padding (one box spanning both placed
+10 to 15% fewer), and is placed with both or not at all (no icon alone when its name does not
+fit). House numbers, places, streets and areas are unchanged. Measured with the
+browser's widths on 18 views of central Paris (`bench/m10-france.md`, "Points of interest:
+the name below the icon"): 6% more points of interest of group 1 placed than with the name
+on the right and 1.5% more of group 2, for 1.5% fewer drop-outs in group 1 and 4% more in
+group 2; the Opéra Garnier from
+16.25 (17.5 before), Notre-Dame de Paris from 17 (16.25 before: its three lines reach the
+quay below it).
 
 **Tests and benchmarks**: `__map.labelStats()` and the benchmark's results add
 `poiCandidates` and `pois` (points of interest eligible and placed, those with an icon;

@@ -103,9 +103,13 @@ let font (styles : Map_labels.style array) dpr cls =
     (if s.bold then "bold " else "")
     (s.size_px *. dpr) fonts
 
-let text_width ms styles ~cls text =
+let rec text_width ms styles ~cls text =
   match Pair_tbl.find_opt ms.widths (cls, text) with
   | Some w -> w
+  | None when String.contains text '\n' ->
+      let w = Text_atlas.widest (text_width ms styles ~cls) text in
+      Pair_tbl.replace ms.widths (cls, text) w;
+      w
   | None ->
       let t0 = now () in
       let f = font styles ms.dpr cls in
@@ -120,20 +124,15 @@ let text_width ms styles ~cls text =
       ms.measure_ms <- ms.measure_ms +. (now () -. t0);
       w
 
-let pixel_size (styles : Map_labels.style array) dpr ~cls text_w =
-  let s = styles.(cls) in
-  let halo = s.halo_px *. dpr in
-  let w = int_of_float (Float.ceil (text_w +. (2. *. halo) +. 2.)) in
-  let h =
-    int_of_float (Float.ceil ((s.size_px *. dpr *. 1.5) +. (2. *. halo) +. 2.))
-  in
-  (w, h)
+(* As Text_atlas's: the image of a text, device pixels. *)
+let pixel_size (styles : Map_labels.style array) dpr ~cls ~text text_w =
+  Text_atlas.block_px styles.(cls) ~dpr ~lines:(P.line_count text) text_w
 
 let measure ms styles _ (c : P.candidate) =
   if String.equal c.text "" then c
   else
     let w, h =
-      pixel_size styles ms.dpr ~cls:c.cls
+      pixel_size styles ms.dpr ~cls:c.cls ~text:c.text
         (text_width ms styles ~cls:c.cls c.text)
     in
     if w <= atlas_w && h <= ms.ah / 4 then
@@ -147,20 +146,9 @@ let min_size ms (styles : Map_labels.style array) _ (c : P.candidate) =
     let tw =
       match Pair_tbl.find_opt ms.widths (cls, text) with
       | Some tw -> tw
-      | None ->
-          let s = styles.(cls) in
-          let n = ref 0 in
-          for i = 0 to String.length text - 1 do
-            let c = Char.code (String.unsafe_get text i) in
-            if
-              (c >= 48 && c <= 57)
-              || (c >= 65 && c <= 90)
-              || (c >= 97 && c <= 122)
-            then incr n
-          done;
-          float !n *. s.size_px *. ms.dpr *. 0.18
+      | None -> Text_atlas.least_width styles.(cls) ~dpr:ms.dpr text
     in
-    let w, h = pixel_size styles ms.dpr ~cls tw in
+    let w, h = pixel_size styles ms.dpr ~cls ~text tw in
     (float w /. ms.dpr, float h /. ms.dpr)
 
 (* ---- The offline store, through a port to its worker ---- *)
@@ -760,6 +748,11 @@ and decode st ~pass i (ch : Map_labels.t) =
           Array.init n (fun k ->
               ch.origin_y +. ch.points.{(2 * (l.point_first + k)) + 1})
         in
+        let icon =
+          match Map_manifest.class_icon m l.cls with
+          | -1 -> 0.
+          | i -> m.extras.icons.(i).icon_px
+        in
         let c =
           {
             P.priority = l.priority;
@@ -767,17 +760,14 @@ and decode st ~pass i (ch : Map_labels.t) =
             id = l.id;
             piece = l.piece;
             cls = l.cls;
-            text = l.text;
+            text = P.poi_text ~icon l.text;
             line;
             width = 0.;
             height = 0.;
             padding = s.padding_px;
             repeat = s.repeat_px;
             max_angle = s.max_angle;
-            icon =
-              (match Map_manifest.class_icon m l.cls with
-              | -1 -> 0.
-              | i -> m.extras.icons.(i).icon_px);
+            icon;
             xs;
             ys;
           }
@@ -1000,8 +990,7 @@ and images_of st (j : job) own_placed poi_placed =
           (fun (p : P.placed) ->
             let c : P.candidate = cands.(p.cand) in
             let r =
-              (if c.icon >. 0. then c.width +. c.icon else c.width /. 2.)
-              /. st.ppu
+              P.reach ~icon:c.icon ~width:c.width ~height:c.height /. st.ppu
             in
             if
               p.x >=. a0 -. r
@@ -1011,7 +1000,7 @@ and images_of st (j : job) own_placed poi_placed =
             then begin
               (if not (String.equal c.text "") then
                  let w, h =
-                   pixel_size st.styles st.ms.dpr ~cls:c.cls
+                   pixel_size st.styles st.ms.dpr ~cls:c.cls ~text:c.text
                      (text_width st.ms st.styles ~cls:c.cls c.text)
                  in
                  if w <= atlas_w && h <= st.ms.ah / 4 then add (c.cls, c.text));
@@ -1051,7 +1040,8 @@ and draw_images st keys =
           ((cls, text), -1 - cls, 0., w, h)
         else
           let w, h =
-            pixel_size st.styles dpr ~cls (text_width st.ms st.styles ~cls text)
+            pixel_size st.styles dpr ~cls ~text
+              (text_width st.ms st.styles ~cls text)
           in
           ((cls, text), -1, st.styles.(cls).halo_px *. dpr, w, h))
       keys

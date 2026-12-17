@@ -189,12 +189,17 @@
 ;   test_label_kept.exe replay DUMP [MAP.map [LON LAT ZOOM WIDTH HEIGHT]]
 ;   test_label_kept.exe classes MAP.map
 ;   test_label_kept.exe widths DUMP... > WIDTHS
+;   test_label_kept.exe wraps MAP.map N WIDTHS (the points of interest's names of
+;     WIDTHS wrapped at N characters, those of several lines, to measure in the browser
+;     with __map.labelMeasure; a newline written \n)
 ; Environment: POI_SIZE=A,B,C (another size term, on maps built before December 17,
 ; 2026), WIDTHS_FILE=WIDTHS (the browser's widths of
 ; the texts; without it they are approximated, several percent too wide, and the
 ; placement found here is not the client's: what a change does in the browser is told
 ; only with it), WIDTHS=full|native (replay: the browser's widths of every text, or
-; this program's).
+; this program's), POI_WRAP=N and POI_LINES=N (the points of interest's names wrapped
+; at N characters, at most N lines, not Label_place.wrap's defaults; 0: one line, no
+; limit).
 
 (test
  (name test_label_kept)

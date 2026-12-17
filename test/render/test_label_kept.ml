@@ -87,6 +87,43 @@ let load file =
    pixels wide in the browser, 90 here, placed here at zoom 14.75 and held from there,
    never in the browser below 17.5; the widths here 4 to 12% wider at the median, 20 to
    24% at the 90th percentile). *)
+(* Texts in the files of this program and the client's dumps: a newline (between the
+   lines of a point of interest's name) written as [\\n]. *)
+let unescape text =
+  let b = Buffer.create (String.length text) in
+  let n = String.length text in
+  let i = ref 0 in
+  while !i < n do
+    if !i + 1 < n && Char.equal text.[!i] '\\' && Char.equal text.[!i + 1] 'n'
+    then begin
+      Buffer.add_char b '\n';
+      i := !i + 2
+    end
+    else begin
+      Buffer.add_char b text.[!i];
+      incr i
+    end
+  done;
+  Buffer.contents b
+
+(* A name of several lines on one (a line ending with a hyphen joined to the next). *)
+let unwrap t =
+  let b = Buffer.create (String.length t) in
+  String.iteri
+    (fun i ch ->
+      if Char.equal ch '\n' then
+        begin if not (i > 0 && Char.equal t.[i - 1] '-') then
+          Buffer.add_char b ' '
+        end
+      else Buffer.add_char b ch)
+    t;
+  Buffer.contents b
+
+(* The points of interest's names wrapped otherwise than {!P.wrap}'s defaults
+   (POI_WRAP, POI_LINES). *)
+let poi_wrap = ref None
+let poi_lines = ref None
+
 let width_table =
   match Sys.getenv_opt "WIDTHS_FILE" with
   | None | Some "" -> None
@@ -98,7 +135,7 @@ let width_table =
            match String.split_on_char '\t' (input_line ic) with
            | cls :: w :: hh :: text ->
                Hashtbl.replace h
-                 (int_of_string cls, String.concat "\t" text)
+                 (int_of_string cls, unescape (String.concat "\t" text))
                  (float_of_string w, float_of_string hh)
            | _ -> ()
          done
@@ -133,11 +170,19 @@ let measure (m : Map_manifest.t) (c : P.candidate) =
         if Option.is_some width_table then incr width_misses
         else width_approximated := true;
         let st = m.label_classes.(c.cls) in
+        let lines = String.split_on_char '\n' c.text in
+        let longest =
+          List.fold_left (fun a l -> max a (String.length l)) 0 lines
+        in
         let w =
           Float.ceil
-            ((0.55 *. st.size_px *. float (String.length c.text))
+            ((0.55 *. st.size_px *. float longest) +. (2. *. st.halo_px) +. 2.)
+        and h =
+          Float.ceil
+            (st.size_px
+             *. (1.5 +. (float (List.length lines - 1) *. P.line_em))
             +. (2. *. st.halo_px) +. 2.)
-        and h = Float.ceil ((st.size_px *. 1.5) +. (2. *. st.halo_px) +. 2.) in
+        in
         { c with width = w; height = h }
 
 (* The category of points of interest of a label class ([-1]: none), by its name. *)
@@ -229,7 +274,10 @@ let chunk_cands t i =
                   id = b.id;
                   piece = b.piece;
                   cls = b.cls;
-                  text = b.text;
+                  text =
+                    (if icon > 0. then
+                       P.wrap ?chars:!poi_wrap ?lines:!poi_lines b.text
+                     else b.text);
                   line;
                   width = 0.;
                   height = 0.;
@@ -326,14 +374,17 @@ let go ch k = Option.get (P.advance ch k ~continue:(fun () -> true))
 let overlap (a0, b0, a1, b1) (x0, y0, x1, y1) =
   a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1
 
-(* The box a point label would take at [ppu]. *)
-let point_box ppu (c : P.candidate) =
+(* The boxes a point label would take at [ppu]. *)
+let point_boxes ppu (c : P.candidate) =
   let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
-  if c.icon > 0. then P.icon_box c x y
+  if c.icon > 0. then P.poi_boxes c x y
   else
     let hw = (c.width /. 2.) +. c.padding
     and hh = (c.height /. 2.) +. c.padding in
-    (x -. hw, y -. hh, x +. hw, y +. hh)
+    [ (x -. hw, y -. hh, x +. hw, y +. hh) ]
+
+(* One of the boxes [bs] meets one of [l]. *)
+let meets bs l = List.exists (fun b -> List.exists (overlap b) l) bs
 
 (* The order a chain tries its candidates at a step (Label_place's [step_order]), by
    another way than it (a sort by key): by band (labels with an icon, then the others);
@@ -416,7 +467,7 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
     List.exists
       (function
         | `Id (ty, id) -> ty = c.osm_type && Float.equal id c.id
-        | `Text s -> String.equal s c.text)
+        | `Text s -> String.equal s (unwrap c.text))
       ids
   in
   List.iter
@@ -473,10 +524,10 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
                   (if kept.(i) then ", kept from the step below" else "")
                   (if placed then ", PLACED" else ", not placed");
                 if eligible && not placed then begin
-                  let b = point_box ppu c in
+                  let b = point_boxes ppu c in
                   Array.iter
                     (fun (q : P.placed) ->
-                      if List.exists (overlap b) q.boxes then
+                      if meets b q.boxes then
                         let d = c0.(q.cand) in
                         Printf.printf
                           "      refused by (first chain) %s %S (%s %.0f, \
@@ -487,7 +538,7 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
                     p0;
                   Array.iter
                     (fun (q : P.placed) ->
-                      if List.exists (overlap b) q.boxes then
+                      if meets b q.boxes then
                         let d = c1.(q.cand) in
                         Printf.printf
                           "      %s (second chain) %s %S (%s %.0f, priority \
@@ -543,7 +594,7 @@ let replay ?map ?view_at file =
                id = float_of_string id;
                piece = int_of_string piece;
                cls = int_of_string cls;
-               text = String.concat "\t" rest;
+               text = unescape (String.concat "\t" rest);
                line = bool_of_string line;
                width = float_of_string (if full then fw else w);
                height = float_of_string (if full then fh else h);
@@ -665,11 +716,11 @@ let replay ?map ?view_at file =
                 c.width
                 (if placed then ", PLACED" else "");
               if not placed then begin
-                let b = point_box ppu c in
+                let b = point_boxes ppu c in
                 let show n cs a =
                   Array.iter
                     (fun (q : P.placed) ->
-                      if List.exists (overlap b) q.boxes then
+                      if meets b q.boxes then
                         Printf.printf "      over it: chain %d %s %s\n" n
                           (match t with
                           | Some t -> t.m.label_classes.(cs.(q.cand).P.cls).name
@@ -800,12 +851,11 @@ let count t ~width ~height views =
               t0.eligible <- t0.eligible + 1;
               if on0.(i) then t0.placed <- t0.placed + 1
               else if c.width > 0. then begin
-                let b = point_box ppu c in
+                let b = point_boxes ppu c in
                 let blockers =
                   List.filter
                     (fun (q : P.placed) ->
-                      tried_before pos0 q.cand i
-                      && List.exists (overlap b) q.boxes)
+                      tried_before pos0 q.cand i && meets b q.boxes)
                     (Array.to_list p0)
                 in
                 if
@@ -828,17 +878,14 @@ let count t ~width ~height views =
               t1.eligible <- t1.eligible + 1;
               if on1.(i) then t1.placed <- t1.placed + 1
               else begin
-                let b = point_box ppu c in
+                let b = point_boxes ppu c in
                 let under =
-                  Array.exists
-                    (fun (q : P.placed) -> List.exists (overlap b) q.boxes)
-                    p0
+                  Array.exists (fun (q : P.placed) -> meets b q.boxes) p0
                 in
                 let blockers =
                   List.filter
                     (fun (q : P.placed) ->
-                      tried_before pos1 q.cand i
-                      && List.exists (overlap b) q.boxes)
+                      tried_before pos1 q.cand i && meets b q.boxes)
                     (Array.to_list p1)
                 in
                 if (not under) && not (List.is_empty blockers) then begin
@@ -946,12 +993,9 @@ let zoomin t ~width ~height views =
               if on.(i) then incr placed;
               let lo, hi = z1.(i) in
               if before.(i) && (not on.(i)) && lo < z +. P.step && hi > z then
-                let b = point_box ppu c in
-                if
-                  Array.exists
-                    (fun (q : P.placed) -> List.exists (overlap b) q.boxes)
-                    p0
-                then incr by_first
+                let b = point_boxes ppu c in
+                if Array.exists (fun (q : P.placed) -> meets b q.boxes) p0 then
+                  incr by_first
                 else incr by_poi
             end)
           c1;
@@ -1063,11 +1107,11 @@ let vanish t ~width ~height ~zooms ~grp centres =
                   if on.(i) then Bytes.set st zi 'P'
                   else begin
                     Bytes.set st zi '-';
-                    let b = point_box ppu c in
+                    let b = point_boxes ppu c in
                     let l0 =
                       List.filter_map
                         (fun (q : P.placed) ->
-                          if List.exists (overlap b) q.boxes then
+                          if meets b q.boxes then
                             let d = c0.(q.cand) in
                             Some
                               (Printf.sprintf "first chain %s %S" (cname d.cls)
@@ -1077,7 +1121,7 @@ let vanish t ~width ~height ~zooms ~grp centres =
                     and l1 =
                       List.filter_map
                         (fun (q : P.placed) ->
-                          if List.exists (overlap b) q.boxes then
+                          if meets b q.boxes then
                             let d = c1.(q.cand) in
                             Some
                               (Printf.sprintf "%s %S %d%s" (cname d.cls) d.text
@@ -1303,12 +1347,8 @@ let test_map file =
                   (fun i (c : P.candidate) ->
                     let lo, hi = z1.(i) in
                     if is_poi i && lo < z +. P.step && hi > z && not on.(i) then begin
-                      let b = point_box ppu c in
-                      if
-                        not
-                          (List.exists (overlap b) first_boxes
-                          || List.exists (overlap b) poi_boxes)
-                      then begin
+                      let b = point_boxes ppu c in
+                      if not (meets b first_boxes || meets b poi_boxes) then begin
                         incr in_stead;
                         if List.length !cases < 5 then
                           cases :=
@@ -1322,11 +1362,11 @@ let test_map file =
                          are tried after it, unless one of their class not kept
                          outranks it: since December 17, 2026, the size term lets the
                          categories' priorities interleave). *)
-                      if not (List.exists (overlap b) first_boxes) then begin
+                      if not (meets b first_boxes) then begin
                         let meet =
                           List.filter
                             (fun (q : P.placed) ->
-                              is_poi q.cand && List.exists (overlap b) q.boxes)
+                              is_poi q.cand && meets b q.boxes)
                             (Array.to_list p1)
                         in
                         let kept_lower (q : P.placed) =
@@ -1367,13 +1407,13 @@ let test_map file =
                 Array.iteri
                   (fun i (c : P.candidate) ->
                     if (not (is_poi i)) && before.(i) && not on.(i) then begin
-                      let b = point_box ppu c in
+                      let b = point_boxes ppu c in
                       if
                         Array.exists
                           (fun (q : P.placed) ->
                             is_poi q.cand
                             && (not before.(q.cand))
-                            && List.exists (overlap b) q.boxes)
+                            && meets b q.boxes)
                           p1
                       then incr dropped
                     end)
@@ -1416,6 +1456,10 @@ let test_map file =
     end
 
 let () =
+  (* POI_WRAP=N (0: one line), POI_LINES=N (0: no limit): the points of interest's names
+     wrapped otherwise. *)
+  poi_wrap := Option.map int_of_string (Sys.getenv_opt "POI_WRAP");
+  poi_lines := Option.map int_of_string (Sys.getenv_opt "POI_LINES");
   let a = Sys.argv in
   let views s =
     List.map
@@ -1483,6 +1527,27 @@ let () =
       Array.iter
         (fun (s : Map_labels.style) -> print_endline s.name)
         t.m.label_classes
+  | "wraps" -> (
+      (* wraps MAP N WIDTHS: the names of points of interest of the table WIDTHS
+         wrapped at N characters, those of several lines: [class, text] (escaped). *)
+      let t = load a.(2) in
+      let n = int_of_string a.(3) in
+      let ic = open_in_bin a.(4) in
+      try
+        while true do
+          match String.split_on_char '\t' (input_line ic) with
+          | cls :: _ :: _ :: text ->
+              let cls = int_of_string cls
+              and text = unescape (String.concat "\t" text) in
+              if Map_manifest.class_icon t.m cls >= 0 then begin
+                let w = P.wrap ~chars:n ?lines:!poi_lines text in
+                if P.line_count w > 1 then
+                  Printf.printf "%d\t%s\n" cls
+                    (String.concat "\\n" (String.split_on_char '\n' w))
+              end
+          | _ -> ()
+        done
+      with End_of_file -> close_in ic)
   | "widths" ->
       (* widths DUMP...: the table of WIDTHS_FILE from dumps of the client. *)
       let seen = Hashtbl.create 65536 in

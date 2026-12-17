@@ -11306,3 +11306,138 @@ decided.
 earlier in the browser for 4% of the street names at zoom 16, and the variants that did
 cost 13 to 30%. The placement is row `c` above (the size term only); the points of
 interest's text is to go below the icon instead.
+
+## Points of interest: the name below the icon (December 17, 2026, night)
+
+The name of a point of interest is now centred below its icon, wrapped on up to three
+lines (`Label_place.wrap`, `poi_text`; README, "Name below the icon"). House numbers,
+places, streets and areas are unchanged. No map format change (manifest 13; the measures
+below read p12, manifest 12, built with the size term).
+
+**How measured.** Natively, with the browser's widths: `test_label_kept` (`vanish` for
+groups 1 and 2 and the street names, `count`, `trace` of the Opéra and of Notre-Dame in
+fresh 900×600 views at every quarter from 14.5 to 18), the 18 views of central Paris of
+"Landmarks: measured with the browser's widths". The widths of the wrapped names were
+measured by the page itself (`__map.labelMeasure([[cls, text], ...])`, new: the sizes of
+texts as the atlas gives them, a text of several lines as one image): the names that
+wrap at N characters (`test_label_kept wraps MAP N WIDTHS`: 20,673 to 6,186 names for N
+= 10 to 24) added to the table of one-line widths (`WIDTHS_FILE`, a newline written
+`\n`), one table per N; 0 texts missing in every row. `POI_WRAP=N` and `POI_LINES=N`
+set the rule in the tool (0: one line, no limit); the two-boxes, one-box and icon-only
+variants were knobs of `Label_place` during the measure, removed since
+(`kept-blocked` of the rows but `c` and "final" attributed with the box spanning icon and
+text: an approximation of the blockers only; the placements are exact).
+
+| text | lines | boxes | icon alone | g1 drops | g1 placed | g2 drops | g2 placed | streets z15 | z16 | z18 | kept-blocked | Opéra | Notre-Dame |
+|:--|:--|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|:--|:--|
+| right (`c`, before) | 1 | 1 | no | 676 | 2146 | 705 | 3300 | 1155 | 1015 | 354 | 722 | 17.5–18 | 16.25–18 |
+| below | 1 | 2 | no | 579 | 1877 | 712 | 2995 | 1155 | 1015 | 354 | 870 | 16.5–18 | 16.75–18 |
+| below | 1 | 1 | no | 478 | 1502 | 649 | 2629 | 1155 | 1015 | 354 | 997 | 16.5–18 | 16.75–18 |
+| below | 1 | 2 | yes | 1170 (424) | 7571 (1488) | 1780 (447) | 11827 (2220) | 1155 | 1015 | 354 | 223 | 14.5–18 | 15.5–18 |
+| below, 10 a line | ≤ 3 | 2 | no | 643 | 2219 | 745 | 3447 | 1155 | 1015 | 354 | 963 | 16.25–18 | 17–18 |
+| **below, 12 a line (final)** | ≤ 3 | 2 | no | 666 | 2269 | 733 | 3349 | 1155 | 1015 | 354 | 1025 | 16.25–18 | 17–18 |
+| below, 14 a line | ≤ 3 | 2 | no | 654 | 2168 | 746 | 3347 | 1155 | 1015 | 354 | 939 | 16.5–18 | 17–18 |
+| below, 12 a line | ≤ 3 | 1 | no | 575 | 1930 | 697 | 3010 | 1155 | 1015 | 354 | 954 | 16.25–18 | 17–18 |
+| below, 10 a line | ≤ 3 | 2 | yes | 1184 (502) | 7504 (1869) | 1754 (490) | 11472 (2683) | 1155 | 1015 | 354 | 205 | 14.5–18 | 15.5–18 |
+| below, 12 a line | ≤ 3 | 2 | yes | 1178 (541) | 7437 (1907) | 1766 (470) | 11518 (2587) | 1155 | 1015 | 354 | 198 | 14.5–18 | 15.5–18 |
+| below, 14 a line | ≤ 3 | 2 | yes | 1174 (506) | 7464 (1748) | 1800 (475) | 11588 (2586) | 1155 | 1015 | 354 | 209 | 14.5–18 | 15.5–18 |
+| below, 10 a line | any | 2 | no | 632 | 2186 | 752 | 3474 | 1155 | 1015 | 354 | 993 | 16.25–18 | 17–18 |
+| below, 12 a line | any | 2 | no | 641 | 2203 | 737 | 3373 | 1155 | 1015 | 354 | 988 | 16.25–18 | 17–18 |
+| below, 14 a line | any | 2 | no | 637 | 2126 | 743 | 3373 | 1155 | 1015 | 354 | 967 | 16.5–18 | 17–18 |
+| below, 16 a line | any | 2 | no | 655 | 2063 | 794 | 3336 | 1155 | 1015 | 354 | 987 | 16.5–18 | 17–18 |
+| below, 18 a line | any | 2 | no | 635 | 2029 | 765 | 3249 | 1155 | 1015 | 354 | 1047 | 16.5–18 | 17–18 |
+| below, 20 a line | any | 2 | no | 605 | 1971 | 761 | 3174 | 1155 | 1015 | 354 | 904 | 16.5–18 | 17–18 |
+| below, 24 a line | any | 2 | no | 609 | 1933 | 721 | 3054 | 1155 | 1015 | 354 | 954 | 16.5–18 | 17–18 |
+
+"Icon alone": when the name does not fit, the icon placed alone if its own box is free.
+Its drops and placements count a point of interest shown with its icon alone as placed;
+in brackets, counted as not placed (its name gone). The rows of 12, 16 and 20 a line
+with the icon alone and no line limit (not shown) are within 2% of those above. The
+first chain is placed first: its street names are the same in every row.
+
+**Choices.**
+
+- *Two boxes* (the icon's, the text's, each with its padding), not one spanning both:
+  11 to 25% more placed than the one-box rows; those have 5 to 17% fewer drops, having
+  fewer placed to lose.
+- *Wrapped*, not one line: one line below places 13% fewer of group 1 and 9% fewer of
+  group 2 than the text on the right; wrapped at 12, 6% and 1.5% more.
+- *12 characters a line, at most 3 lines*: 10, 12 and 14 are within 2 to 4% of each
+  other, with no consistent sign across the two groups (12 places the most of group 1,
+  10 the most of group 2); 12 kept, the middle one and the simulation's starting point.
+  The three were not compared on screenshots (only 12 was drawn). Without a line limit,
+  16 to 24 a line place 3 to 9% fewer of group 1 than 14, drops within 5%.
+- *At most 3 lines, the lines widened to fit, no ellipsis*: of the 18,336 names that
+  wrap at 12 (central Paris table), 2,825 (15%) would need 4 or more lines; they are
+  wrapped again at the narrowest width giving 3 (widest line: median 15, 90th percentile
+  20, at most 37 characters). Better than no limit (3% more placed in group 1, 0.7% fewer
+  in group 2, kept-blocked 3.5% lower, both attributed with the spanning box) and the
+  whole name is kept; an ellipsis would cut 15%
+  of the wrapped names (not measured).
+- *No icon alone*: with it, 3.3 times as many points of interest are placed, most of
+  them without their name (5,530 and 8,931 placements with the icon alone over the
+  views, groups 1 and 2). Counted by their names: fewer shown (1,907 against 2,269 in
+  group 1, 2,587 against 3,349 in group 2), and fewer names lost while zooming in (541
+  against 666, 470 against 733). The landmarks' ranges (14.5 and 15.5) count a landmark
+  shown with its icon alone. A trade (more icons, fewer names) and a change of the map's
+  look rather than a fix: left out, as by default (`Label_place` places a point of
+  interest with its two boxes or not at all); a rule per group or zoom would need its
+  own measure.
+- *Line spacing 1.15 font sizes, no gap under the icon* (`Label_place.line_em`,
+  `icon_gap`): the text's image has 1.5 font sizes of height for one line and its own
+  margin; checked on the screenshots at dpr 1 and 2.625 (no overlap of icon and text,
+  the lines read as one name).
+- *One image of several lines* (one atlas entry: class and text with its newlines), not
+  one per line: one key, one quad, one fade, the eviction unchanged. Paris z17
+  (Châtelet, 1280×800): 401 → 385 atlas entries (fewer names placed of more lines),
+  31.7% → 33.6% of the atlas's height in shelves (+6%); the worker's images, 2.18 MB of
+  RGBA sent with the result (not counted before). Images of more heights make more
+  shelves: on Luxembourg (`web/data`, the smoke test's four street views at 16.6, fresh
+  pages) a view alone takes 111 to 161 rows of the atlas (25 to 125 before), the four in
+  turn 298 (300 before); the smoke test's small atlas for its eviction case grows from 200
+  rows (now emptied twice) to 280 (one shelf evicted, never emptied; 272 to 288 alike). One image per line would add an
+  entry and a quad per extra line (433 of the 864 points of interest in view in the
+  screenshots below at dpr 1 have a name of several lines).
+
+**Notre-Dame from 17, not 16.25**: its name is three lines ("Cathédrale / Notre-Dame /
+de Paris"), 50 pixels below the icon, over the quai de Montebello and the promenade
+Maurice Carême, labels of the first chain placed first (`trace`, 16.25 to 16.75). The Opéra Garnier now from 16.25 (17.5
+before): its name, two short lines, fits between the rues Scribe and Halévy.
+
+**In the browser** (release sites of 7313ed1, before, and of this tree, after; p12; five
+places, zooms 15.5 to 18 by halves, dpr 1 at 900×600 and 2.625 at 450×450; labels from
+`__map.labels()`, in view): labels 2,501 → 2,526 at dpr 1 and 1,031 → 1,035 at 2.625,
+points of interest 833 → 864 and 349 → 357, of which 433 and 160 are of several lines.
+The Opéra from 16.5 at dpr 1 (17.5 before) and from 16 at 2.625 (17.5 before); Notre-Dame
+from 17 (16.5 before), at both. The worker (`labelworker=1`, and with
+`labelworkercheck=1`) places the same labels as the page at Paris z17, before and after
+(259 after, the same texts at the same places, twice each); the result 457,536 →
+454,848 bytes, 401 → 385 images.
+
+**CPU.** Placement, natively, 8 views of Paris (zooms 15.5 to 18.5, 1280×800), best of 5,
+two runs: first chain 81.4 and 75.5 ms before, 73.2 and 73.0 after (the same work:
+noise); second chain 65.0 and 60.2 ms before, 71.0 and 71.9 after (+9 to +19%: two boxes
+a point of interest to test and to add, and taller texts measured). Benchmarks
+`paris-pan` and `paris-zoom` (warm, 1280×800, SwiftShader: frame times of several
+hundred milliseconds, not comparable), two rounds alternating before and after, the
+labels' CPU per frame p50 / p95 in ms: pan, worker off, 4 / 6.7 and 4 / 6.7 before, 4 /
+6.3 and 4 / 6.7 after; worker on, 0.1 / 4.0 and 0 / 4.2 before, 0 / 4.1 and 0.1 / 4.0
+after; zoom, worker off, 1.7 / 9.1 and 1.0 / 9.0 before, 2.9 / 9.1 and 2.2 / 9.2 after;
+worker on, 0.7 / 2.9 and 0.7 / 3.4 before, 0.8 / 3.1 and 0.8 / 2.9 after. The zoom
+again after the fix below (the machine busier: frames of 0.3 to 1.5 s): worker off, 5.2
+/ 17.3 and 0.9 / 9.2 before, 5.1 / 13.4 and 1.4 / 8.4 after; worker on, 0.9 / 4.1 and 0.7
+/ 3.2 before, 0.8 / 3.5 and 0.7 / 3.1 after. No visible regression; the zoom's median
+without the worker 0.5 to 1.2 ms higher in three of the four pairs, the same in the
+fourth. Over both runs the atlas was
+emptied 1 to 2 times on the zoom path after, 0 to 3 before; shelves evicted 1 to 13
+after, 5 to 12 before.
+
+**Found by the smoke test** (zoom-out case): the boxes of the pass that hides labels
+while zoomed out below the step shown, and of `__map.labelOverlaps()`
+(`Label_layer.item_boxes`, y up), had the text above the icon: 4 pairs of labels
+counted overlapping at the new step (Luxembourg, the city's name and the
+"Biergerzentrum" below it, placed apart), and the hiding judged on wrong boxes. Fixed
+(the boxes of `Label_place.poi_boxes`, y down, turned over; the same for the contour
+numbers' test against a point of interest): 0 pairs in 8 runs, both paths. The browser
+figures above were taken before the fix, on settled views, where the pass does not run;
+the `paris-zoom` benchmark was run again after it (below).

@@ -545,18 +545,127 @@ let[@inline] take_point_q r i c ~x ~y ~wx ~wy =
     }
     :: r.out
 
-(* The gap between an icon and its text, CSS pixels. *)
-let icon_gap = 1.
+let hits_box r (x0, y0, x1, y1) =
+  set_q r.q x0 y0 x1 y1;
+  hits_any_q r
 
-(* The box of a point label with an icon, world pixels: the icon centred on the anchor,
-   the text (if any) on its right, both centred vertically. *)
+(* A point of interest placed with [boxes]. *)
+let take_poi r i c ~x ~y ~wx ~wy boxes =
+  List.iter
+    (fun (x0, y0, x1, y1) ->
+      set_q r.q x0 y0 x1 y1;
+      Grid.add_bbox r.grid r.q)
+    boxes;
+  if c.repeat >. 0. then
+    ignore (Same.add r.same c.cls c.text wx wy : Same.coords);
+  r.out <- { cand = i; x; y; s = 0.; reversed = false; boxes } :: r.out
+
+(* ---- Points of interest: the name below the icon ---- *)
+
+(* The gap between an icon's bottom and the top of its text's image, CSS pixels. *)
+let icon_gap = 0.
+
+(* The lines' spacing of a text of several lines, in font sizes. *)
+let line_em = 1.15
+
+(* A point of interest's name: lines of at most [wrap_chars] code points, at most
+   [max_lines] lines. *)
+let wrap_chars = 12
+let max_lines = 3
+
+(* The length of a UTF-8 string in code points. *)
+let utf8_length s =
+  let n = ref 0 in
+  String.iter (fun ch -> if Char.code ch land 0xC0 <> 0x80 then incr n) s;
+  !n
+
+let wrap_at ~chars text =
+  if chars <= 0 || utf8_length text <= chars then text
+  else begin
+    (* The pieces: the words, cut after their hyphens; [true] for a word's last. *)
+    let pieces =
+      List.concat_map
+        (fun w ->
+          let parts = String.split_on_char '-' w in
+          let n = List.length parts in
+          List.mapi
+            (fun k p -> if k < n - 1 then (p ^ "-", false) else (p, true))
+            parts)
+        (List.filter
+           (fun w -> not (String.equal w ""))
+           (String.split_on_char ' ' text))
+    in
+    let b = Buffer.create (String.length text + 4) in
+    let cur = ref 0 and space = ref false in
+    List.iter
+      (fun (p, last) ->
+        let l = utf8_length p in
+        if Buffer.length b = 0 then begin
+          Buffer.add_string b p;
+          cur := l
+        end
+        else begin
+          let sep = if !space then 1 else 0 in
+          if !cur + sep + l <= chars then begin
+            if !space then Buffer.add_char b ' ';
+            Buffer.add_string b p;
+            cur := !cur + sep + l
+          end
+          else begin
+            Buffer.add_char b '\n';
+            Buffer.add_string b p;
+            cur := l
+          end
+        end;
+        space := last)
+      pieces;
+    Buffer.contents b
+  end
+
+let line_count text =
+  let n = ref 1 in
+  String.iter (fun ch -> if Char.equal ch '\n' then incr n) text;
+  !n
+
+let wrap ?(chars = wrap_chars) ?(lines = max_lines) text =
+  let w = wrap_at ~chars text in
+  if lines <= 0 || line_count w <= lines then w
+  else
+    (* Wider lines, as narrow as gives at most [lines]. *)
+    let n = utf8_length text in
+    let rec go c =
+      let w = wrap_at ~chars:c text in
+      if c >= n || line_count w <= lines then w else go (c + 1)
+    in
+    go (chars + 1)
+
+let poi_text ~icon text = if icon >. 0. then wrap text else text
+
+(* The boxes of a point label with an icon, world pixels, with its padding: the icon
+   centred on the anchor, the text (if any) centred below it. *)
+let icon_part c x y =
+  let h = (c.icon /. 2.) +. c.padding in
+  (x -. h, y -. h, x +. h, y +. h)
+
+let text_part c x y =
+  let top = y +. (c.icon /. 2.) +. icon_gap in
+  let hw = (c.width /. 2.) +. c.padding in
+  (x -. hw, top -. c.padding, x +. hw, top +. c.height +. c.padding)
+
+let union (a0, b0, a1, b1) (c0, d0, c1, d1) =
+  (Float.min a0 c0, Float.min b0 d0, Float.max a1 c1, Float.max b1 d1)
+
+let poi_boxes c x y =
+  if String.equal c.text "" then [ icon_part c x y ]
+  else [ icon_part c x y; text_part c x y ]
+
 let icon_box c x y =
-  let has_text = not (String.equal c.text "") in
-  let right = (c.icon /. 2.) +. if has_text then icon_gap +. c.width else 0. in
-  let hh =
-    (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding
-  in
-  (x -. (c.icon /. 2.) -. c.padding, y -. hh, x +. right +. c.padding, y +. hh)
+  if String.equal c.text "" then icon_part c x y
+  else union (icon_part c x y) (text_part c x y)
+
+let reach ~icon ~width ~height =
+  if icon >. 0. then Float.max (width /. 2.) ((icon /. 2.) +. icon_gap +. height)
+  else width /. 2.
 
 (* Check that turns strictly inside [(a, b)] (world pixels) satisfy the window limit
    (sum over any [height]-pixel window <= [max_angle]) and total limit (<= [2 * max_angle]),
@@ -762,22 +871,10 @@ let attempt r i =
       && (String.equal c.text "" || (c.width >. 0. && c.height >. 0.))
     then begin
       let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
-      let has_text = not (String.equal c.text "") in
-      let half_icon = c.icon /. 2. in
-      let right = half_icon +. if has_text then icon_gap +. c.width else 0. in
-      let hh =
-        (Float.max c.icon (if has_text then c.height else 0.) /. 2.)
-        +. c.padding
-      in
-      set_q r.q
-        (x -. half_icon -. c.padding)
-        (y -. hh)
-        (x +. right +. c.padding)
-        (y +. hh);
-      if
-        (not (hits_any_q r))
-        && not (Same.too_close r.same c.cls c.text x y c.repeat)
-      then take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
+      let boxes = poi_boxes c x y in
+      if not (Same.too_close r.same c.cls c.text x y c.repeat) then
+        if not (List.exists (hits_box r) boxes) then
+          take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y boxes
     end;
     false
   end
@@ -852,20 +949,8 @@ let attempt r i =
 let place_kept_point r i =
   let c = r.cands.(i) and ppu = r.ppu in
   let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
-  if c.icon >. 0. then begin
-    let has_text = not (String.equal c.text "") in
-    let half_icon = c.icon /. 2. in
-    let right = half_icon +. if has_text then icon_gap +. c.width else 0. in
-    let hh =
-      (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding
-    in
-    set_q r.q
-      (x -. half_icon -. c.padding)
-      (y -. hh)
-      (x +. right +. c.padding)
-      (y +. hh);
-    take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
-  end
+  if c.icon >. 0. then
+    take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y (poi_boxes c x y)
   else begin
     let hw = (c.width /. 2.) +. c.padding
     and hh = (c.height /. 2.) +. c.padding in
@@ -891,15 +976,10 @@ let skip_before_measure r i =
           let min_w, min_h =
             match r.min_size with Some f -> f i c | None -> (0., 0.)
           in
-          let half_icon = c.icon /. 2. in
-          let right = half_icon +. icon_gap +. min_w in
-          let hh = (Float.max c.icon min_h /. 2.) +. c.padding in
-          set_q r.q
-            (x -. half_icon -. c.padding)
-            (y -. hh)
-            (x +. right +. c.padding)
-            (y +. hh);
-          (hits_any_q r, false)
+          (* The boxes of the least text (its least width, its height) are within
+             the text's: if one is taken, so are the text's. *)
+          let b = { c with width = min_w; height = min_h } in
+          (List.exists (hits_box r) (poi_boxes b x y), false)
       end
     else if n = 0 || Array.length c.ys <> n then (true, false)
     else if (not c.line) || n < 2 then begin

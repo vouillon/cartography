@@ -1275,12 +1275,17 @@ let test_two_pass () =
     (!late_bounded && early_empty
     && List.init (top + 1) (step late_c) = ref_steps)
     "";
-  (* The box of a label with an icon: the icon centred on the anchor, the text on its right. *)
+  (* The boxes of a label with an icon: the icon centred on the anchor, the text centred
+     below it (December 17, 2026), each with the padding. *)
   let c =
     cand ~id:1 ~padding:1. ~icon:15. ~width:50. ~height:20. [ 0. ] [ 0. ]
   in
+  let top = 7.5 +. P.icon_gap in
   check "icon box"
-    (P.icon_box c 0. 0. = (-8.5, -11., 7.5 +. P.icon_gap +. 50. +. 1., 11.)
+    (P.poi_boxes c 0. 0.
+     = [ (-8.5, -8.5, 8.5, 8.5); (-26., top -. 1., 26., top +. 21.) ]
+    && P.icon_box c 0. 0. = (-26., -8.5, 26., top +. 21.)
+    && P.poi_boxes { c with text = "" } 0. 0. = [ (-8.5, -8.5, 8.5, 8.5) ]
     && P.icon_box { c with text = "" } 0. 0. = (-8.5, -8.5, 8.5, 8.5))
     ""
 
@@ -1532,10 +1537,15 @@ let test_kept_class () =
               (fun i (x : P.candidate) ->
                 let lo, _ = zooms.(i) in
                 if (not on.(i)) && lo < z +. P.step then begin
-                  let b = P.icon_box x (x.xs.(0) *. ppu) (-.x.ys.(0) *. ppu) in
+                  let bs =
+                    P.poi_boxes x (x.xs.(0) *. ppu) (-.x.ys.(0) *. ppu)
+                  in
                   let meet =
                     List.filter
-                      (fun (q : P.placed) -> List.exists (overlap b) q.boxes)
+                      (fun (q : P.placed) ->
+                        List.exists
+                          (fun b -> List.exists (overlap b) q.boxes)
+                          bs)
                       (Array.to_list a)
                   in
                   let kept_lower (q : P.placed) =
@@ -1680,7 +1690,65 @@ let test_instances () =
     && fullest <= 8)
     ""
 
+(* The names of points of interest wrapped (December 17, 2026): at 12 code points a line
+   (accents count one), at spaces and after hyphens, never within a word, at most three
+   lines (wider ones when needed), the text unchanged but for the breaks. *)
+let test_wrap () =
+  let w = P.wrap ~chars:12 in
+  let cases =
+    [
+      ("Pharmacie", "Pharmacie");
+      ("Opéra Garnier", "Opéra\nGarnier");
+      ("Cathédrale Notre-Dame de Paris", "Cathédrale\nNotre-Dame\nde Paris");
+      ("Saint-Germain-des-Prés", "Saint-\nGermain-des-\nPrés");
+      ("Supercalifragilistic", "Supercalifragilistic");
+      ("Hôtel Supercalifragilistic", "Hôtel\nSupercalifragilistic");
+      ( "Institut Supérieur du Management Public et Politique",
+        "Institut Supérieur\ndu Management\nPublic et Politique" );
+      ("", "");
+    ]
+  in
+  let bad =
+    List.filter_map
+      (fun (t, e) ->
+        let r = w t in
+        if String.equal r e then None else Some (Printf.sprintf "%S: %S" t r))
+      cases
+  in
+  let unwrapped r =
+    String.concat ""
+      (List.mapi
+         (fun k l ->
+           if k = 0 then l
+           else if
+             let prev = List.nth (String.split_on_char '\n' r) (k - 1) in
+             String.length prev > 0
+             && Char.equal prev.[String.length prev - 1] '-'
+           then l
+           else " " ^ l)
+         (String.split_on_char '\n' r))
+  in
+  let names =
+    [
+      "Théâtre national de l'Opéra Comique";
+      "Bibliothèque nationale de France, Richelieu";
+      "Église Saint-Louis-en-l'Île";
+      "Musée d'Art et d'Histoire du Judaïsme";
+    ]
+  in
+  check "points of interest: names wrapped at 12 characters, at most 3 lines"
+    (bad = []
+    && List.for_all
+         (fun t ->
+           let r = w t in
+           P.line_count r <= 3 && String.equal (unwrapped r) t)
+         names
+    && String.equal (P.wrap ~chars:0 "Opéra Garnier") "Opéra Garnier"
+    && P.line_count "a\nb\nc" = 3)
+    (String.concat "; " bad)
+
 let () =
+  test_wrap ();
   test_placement ();
   test_chain ();
   test_instances ();

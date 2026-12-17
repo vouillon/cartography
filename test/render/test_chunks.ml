@@ -4420,6 +4420,7 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                 | -1 -> 0.
                 | k -> m.extras.icons.(k).icon_px
               in
+              let text = Label_place.poi_text ~icon b.text in
               let c =
                 {
                   Label_place.priority = b.priority;
@@ -4427,12 +4428,23 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                   id = b.id;
                   piece = b.piece;
                   cls = b.cls;
-                  text = b.text;
+                  text;
                   line;
                   width =
-                    (if b.text = "" then 0.
-                     else 7. *. float (String.length b.text));
-                  height = (if b.text = "" then 0. else st.size_px *. 1.5);
+                    (if text = "" then 0.
+                     else
+                       7.
+                       *. float
+                            (List.fold_left max 0
+                               (List.map String.length
+                                  (String.split_on_char '\n' text))));
+                  height =
+                    (if text = "" then 0.
+                     else
+                       st.size_px
+                       *. (1.5
+                          +. float (Label_place.line_count text - 1)
+                             *. Label_place.line_em));
                   padding = st.padding_px;
                   repeat = st.repeat_px;
                   max_angle = st.max_angle;
@@ -4610,12 +4622,22 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
             let overlap (a0, b0, a1, b1) (x0, y0, x1, y1) =
               a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1
             in
-            let bb = boxes b and pb' = Array.of_list (boxes p2) in
+            (* A point of interest's boxes (its icon's and its text's, which touch)
+               against the labels' and those of the others. *)
+            let bb = boxes b
+            and pb' =
+              Array.of_list
+                (List.concat_map
+                   (fun (q : Label_place.placed) ->
+                     List.map (fun bx -> (q.cand, bx)) q.boxes)
+                   (Array.to_list p2))
+            in
             Array.iteri
-              (fun i x ->
+              (fun i (qi, x) ->
                 if List.exists (overlap x) bb then incr overlaps;
                 for j = i + 1 to Array.length pb' - 1 do
-                  if overlap x pb'.(j) then incr overlaps
+                  let qj, y = pb'.(j) in
+                  if qj <> qi && overlap x y then incr overlaps
                 done)
               pb';
             (* No house number over a point of interest. *)
@@ -4664,15 +4686,17 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                   && lo < z +. Label_place.step
                   && hi > z
                 then begin
-                  let bx =
-                    Label_place.icon_box c (c.xs.(0) *. ppu) (-.c.ys.(0) *. ppu)
+                  let bxs =
+                    Label_place.poi_boxes c (c.xs.(0) *. ppu) (-.c.ys.(0) *. ppu)
                   in
-                  if not (List.exists (overlap bx) bb) then begin
+                  let hits l =
+                    List.exists (fun bx -> List.exists (overlap bx) l) bxs
+                  in
+                  if not (hits bb) then begin
                     let meet =
                       List.filter
                         (fun (q : Label_place.placed) ->
-                          pcands.(q.cand).icon > 0.
-                          && List.exists (overlap bx) q.boxes)
+                          pcands.(q.cand).icon > 0. && hits q.boxes)
                         (Array.to_list p2)
                     in
                     if

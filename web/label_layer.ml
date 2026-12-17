@@ -555,6 +555,11 @@ let decode t ~pass i (ch : Map_labels.t) =
           Array.init n (fun k ->
               ch.origin_y +. ch.points.{(2 * (l.point_first + k)) + 1})
         in
+        let icon =
+          match Map_manifest.class_icon m l.cls with
+          | -1 -> 0.
+          | i -> m.extras.icons.(i).icon_px
+        in
         let c =
           {
             P.priority = l.priority;
@@ -562,17 +567,14 @@ let decode t ~pass i (ch : Map_labels.t) =
             id = l.id;
             piece = l.piece;
             cls = l.cls;
-            text = l.text;
+            text = P.poi_text ~icon l.text;
             line;
             width = 0.;
             height = 0.;
             padding = s.padding_px;
             repeat = s.repeat_px;
             max_angle = s.max_angle;
-            icon =
-              (match Map_manifest.class_icon m l.cls with
-              | -1 -> 0.
-              | i -> m.extras.icons.(i).icon_px);
+            icon;
             xs;
             ys;
           }
@@ -601,9 +603,9 @@ let view_box (cam : Camera.t) margin =
   and hh = cam.height /. 2. /. s *. (1. +. (2. *. margin)) in
   (cam.cx -. hw, cam.cy -. hh, cam.cx +. hw, cam.cy +. hh)
 
-(* Half its text's width (with an icon: its width and the icon's), CSS pixels. *)
+(* How far it reaches from its anchor, CSS pixels ({!P.reach}). *)
 let reach (c : P.candidate) =
-  if c.icon >. 0. then c.width +. c.icon else c.width /. 2.
+  P.reach ~icon:c.icon ~width:c.width ~height:c.height
 
 (* The item's centre is in the box grown by its [reach]: a label centred outside the view
    but reaching into it is rasterised too. *)
@@ -1395,9 +1397,12 @@ let set_contours t cam candidates =
         else if c.line then
           (dx *. dx) +. (dy *. dy) <. (radius +. w +. h) *. (radius +. w +. h)
         else if c.icon >. 0. then
-          dx >. -.radius -. (c.icon /. 2.)
-          && dx <. radius +. (c.icon /. 2.) +. P.icon_gap +. c.width
-          && abs_float dy <. radius +. Float.max h (c.icon /. 2.)
+          (* [P.icon_box]: y down (the text below the icon); [dy]: y up. *)
+          let x0, y0, x1, y1 = P.icon_box c 0. 0. in
+          dx >. x0 -. radius
+          && dx <. x1 +. radius
+          && -.dy >. y0 -. radius
+          && -.dy <. y1 +. radius
         else abs_float dx <. radius +. w && abs_float dy <. radius +. h
       in
       (* Long spans have first choice. In the remaining space allow the
@@ -1446,7 +1451,7 @@ let grow t ~vertices ~indices =
    what a step shows settled is as before. *)
 let hide_margin = 0.02
 
-(* [f x0 y0 x1 y1] for the boxes of an item (CSS pixels from the view's centre), with
+(* [f x0 y0 x1 y1] for the boxes of an item (CSS pixels from the view's centre, y up), with
    [pad] times its padding: an icon's and text's, a text's, or along a line label's
    ribbon (every other strip, from [strips]). *)
 let item_boxes ~ppu ~cx ~cy ~pad it (strips : P.strip array) f =
@@ -1465,9 +1470,11 @@ let item_boxes ~ppu ~cx ~cy ~pad it (strips : P.strip array) f =
     done
   end
   else if c.icon >. 0. then begin
-    let x0, y0, x1, y1 = P.icon_box c x y in
+    (* [P.poi_boxes] has y down (the text below the icon), these boxes y up. *)
     let d = c.padding -. pd in
-    f (x0 +. d) (y0 +. d) (x1 -. d) (y1 -. d)
+    List.iter
+      (fun (x0, y0, x1, y1) -> f (x0 +. d) (-.y1 +. d) (x1 -. d) (-.y0 -. d))
+      (P.poi_boxes c x (-.y))
   end
   else
     let hw = (c.width /. 2.) +. pd and hh = (c.height /. 2.) +. pd in
@@ -1770,13 +1777,13 @@ let layout t (cam : Camera.t) =
       if Array.length strips = 0 then
         begin match (icon, text) with
         | Some ie, _ ->
-            (* The icon centred on the anchor, the text on its right. *)
+            (* The icon centred on the anchor, the text centred below it. *)
             centred ie;
             Option.iter
               (fun (e : Text_atlas.entry) ->
                 image e
-                  ~ox:(Float.round (((c.icon /. 2.) +. P.icon_gap) *. dpr))
-                  ~oy:(float (-(e.h / 2))))
+                  ~ox:(float (-(e.w / 2)))
+                  ~oy:(Float.round (((c.icon /. 2.) +. P.icon_gap) *. dpr)))
               text
         | None, Some e -> centred e
         | None, None -> ()
@@ -2127,6 +2134,40 @@ let step_labels t =
         | None -> Js.Unsafe.inject Js.null );
     |]
 
+(* A text in a line of {!dump}: a tab as a space, a newline (between the lines of a
+   point of interest's name) as [\\n]. *)
+let escape text =
+  String.concat "\\n"
+    (String.split_on_char '\n'
+       (String.map (fun ch -> if Char.equal ch '\t' then ' ' else ch) text))
+
+(* The sizes of texts as this page measures them, CSS pixels: [[cls, text], ...] (a
+   class's index or name) to [[width, height], ...] (a text of several lines as a point
+   of interest's name). For tests. *)
+let measure_texts t (a : Js.Unsafe.any) =
+  let n = Js.Unsafe.get a (Js.string "length") in
+  Js.Unsafe.inject
+    (Js.array
+       (Array.init n (fun i ->
+            let e = Js.Unsafe.get a i in
+            let k = Js.Unsafe.get e 0 in
+            let cls =
+              if String.equal (Js.to_string (Js.typeof k)) "string" then (
+                let name = Js.to_string (Js.Unsafe.coerce k) and r = ref (-1) in
+                Array.iteri
+                  (fun i (s : Map_labels.style) ->
+                    if !r < 0 && String.equal s.name name then r := i)
+                  t.styles;
+                !r)
+              else int_of_float (Js.float_of_number (Js.Unsafe.coerce k))
+            and text = Js.to_string (Js.Unsafe.get e 1) in
+            let w, h =
+              if cls >= 0 && cls < Array.length t.styles then
+                Text_atlas.size t.atlas ~cls text
+              else (nan, nan)
+            in
+            Js.array [| Js.number_of_float w; Js.number_of_float h |])))
+
 (* The placement of the current job, as text, for a native replay ([test_label_kept
    replay]): the base, the step shown, the set's chunks; each chain's candidates as
    measured (one line each: chain, priority, type, id, piece, class, line, width,
@@ -2165,11 +2206,7 @@ let dump t =
                    (Array.to_list (Array.map (Printf.sprintf "%h") c.xs)))
                 (String.concat ","
                    (Array.to_list (Array.map (Printf.sprintf "%h") c.ys)))
-                (String.map
-                   (fun ch ->
-                     if Char.equal ch '\t' || Char.equal ch '\n' then ' '
-                     else ch)
-                   c.text))
+                (escape c.text))
             (P.candidates ch))
         chains;
       for s = 0 to k do
