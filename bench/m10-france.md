@@ -11300,3 +11300,9 @@ Nothing kept from these variants: none brings the landmarks earlier without cost
 more than a few percent of the street names at zoom 16. The committed hold stays as it
 is (no gain for the Opéra or the cathedral in the browser; group 1 kept more), to be
 decided.
+
+**Dropped** (December 17, 2026, the same evening): the hold (`Label_place.hold`, from zoom
+15.75, landmarks from 795,000), since it brought neither the Opéra nor the cathedral
+earlier in the browser for 4% of the street names at zoom 16, and the variants that did
+cost 13 to 30%. The placement is row `c` above (the size term only); the points of
+interest's text is to go below the icon instead.

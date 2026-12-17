@@ -469,17 +469,13 @@ type run = {
   prior : float list ref Int_tbl.t option;
       (** Line labels: the positions (arc length, metres) they had at the step
           below, tried before the others. *)
-  hold_grid : (Grid.t * (int -> bool)) option;
-      (** The boxes the line labels of the classes it accepts avoid: the
-          landmarks of the chain holding this one, placed at the step below
-          ({!hold}). *)
   q : bbox;
   mutable tmp_bx : float array;
   mutable tmp_by : float array;
 }
 
-let start ?prior ?measure ?min_size ?(measured = [||]) ?hold_grid ?under_grid
-    ?grid ?(n_kept_points = 0) ~ppu cands geoms order =
+let start ?prior ?measure ?min_size ?(measured = [||]) ?under_grid ?grid
+    ?(n_kept_points = 0) ~ppu cands geoms order =
   (match under_grid with
   | Some ug -> ug.Grid.readers <- ug.Grid.readers + 1
   | None -> ());
@@ -499,7 +495,6 @@ let start ?prior ?measure ?min_size ?(measured = [||]) ?hold_grid ?under_grid
     same = Same.create ();
     out = [];
     prior;
-    hold_grid;
     q = { qx0 = 0.; qy0 = 0.; qx1 = 0.; qy1 = 0. };
     tmp_bx = Array.make 32 0.;
     tmp_by = Array.make 32 0.;
@@ -701,13 +696,7 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
         let x = (!x_base +. (off *. !dx_pm)) *. ppu in
         let y = -.(!y_base +. (off *. !dy_pm)) *. ppu in
         set_q q (x -. hh) (y -. hh) (x +. hh) (y +. hh);
-        if
-          hits_any_q r
-          ||
-          match r.hold_grid with
-          | Some (g, against) -> against c.cls && Grid.hits_bbox g q
-          | None -> false
-        then clear := false
+        if hits_any_q r then clear := false
         else begin
           bx.(kk) <- x;
           by.(kk) <- y;
@@ -1210,9 +1199,6 @@ type chain = {
       (** By class: the first label kept not yet tried ([step_order]), -1
           between steps. *)
   kept_next : int array;  (** The next label kept of the same class. *)
-  mutable holder : (chain * (int -> bool)) option;
-      (** Whose landmarks placed at step [k - 1] hold their room against this
-          chain's line labels at step [k] ({!hold}). *)
 }
 
 let step_zoom ~base k = base +. (float k *. step)
@@ -1292,7 +1278,6 @@ let chain ?under ?measure ?min_size ?order ~base cands zooms =
     class_of;
     class_head = Array.make classes (-1);
     kept_next = (if classes > 0 then Array.make n (-1) else [||]);
-    holder = None;
   }
 
 let candidates c = c.all
@@ -1491,26 +1476,6 @@ let step_order c k =
   if k > 0 then Array.iter (fun (p : placed) -> before.(p.cand) <- false) prev;
   (order, !n_kept, prior)
 
-(* The least priority of a landmark: in Poi_style's group 1 (named: 800,500 less 1,000 a
-   rank, plus up to 6,000 for its area), the first six categories (stations to castles)
-   and larger sites of the others (a theatre from about 2,800 m2). Group 2 is below
-   706,500. *)
-let landmark_priority = 795_000
-
-(* The least zoom of a step where landmarks hold their room. *)
-let hold_zoom = 15.75
-let hold_landmarks = ref true
-
-let is_landmark c =
-  !hold_landmarks && c.icon >. 0. && c.priority >= landmark_priority
-
-let hold c ~by ~against = c.holder <- Some (by, against)
-
-let road_class (styles : Map_labels.style array) cls =
-  cls >= 0
-  && cls < Array.length styles
-  && String.starts_with ~prefix:"road_" styles.(cls).name
-
 let rec advance c k ~continue =
   (* [continue] is also asked before a step is begun once another was finished by this
      call: otherwise a call past its deadline went on through every step to [k], each
@@ -1532,21 +1497,9 @@ let rec advance c k ~continue =
               if Option.is_some c.current then Some [||]
               else advance u d ~continue
         in
-        (* The chain holding this one: its step [d - 1] (its landmarks hold their room
-           against this one's line labels at step [d], from [hold_zoom]). *)
-        let held =
-          match (below, c.holder) with
-          | Some _, Some (h, against)
-            when d > 0 && Option.is_none c.current
-                 && step_zoom ~base:c.base d >=. hold_zoom -> (
-              match advance h (d - 1) ~continue with
-              | None -> None
-              | Some p -> Some (Some (h, against, p)))
-          | _ -> Some None
-        in
-        match (below, held) with
-        | None, _ | _, None -> None
-        | Some below, Some held -> (
+        match below with
+        | None -> None
+        | Some below -> (
             if Option.is_none c.current && d < c.min_step then begin
               Int_tbl.replace c.steps d [||];
               finished := true;
@@ -1577,35 +1530,9 @@ let rec advance c k ~continue =
                         if Option.is_none c.under then n_kept_points else 0
                       in
                       let grid = acquire_grid c in
-                      let hold_grid =
-                        match held with
-                        | None -> None
-                        | Some (h, against, p) ->
-                            let g = ref None in
-                            Array.iter
-                              (fun (q : placed) ->
-                                let hc = h.all.(q.cand) in
-                                if is_landmark hc then begin
-                                  let x0, y0, x1, y1 =
-                                    icon_box hc (q.x *. ppu) (-.q.y *. ppu)
-                                  in
-                                  let gr =
-                                    match !g with
-                                    | Some gr -> gr
-                                    | None ->
-                                        let gr = Grid.create () in
-                                        g := Some gr;
-                                        gr
-                                  in
-                                  Grid.add_bbox gr
-                                    { qx0 = x0; qy0 = y0; qx1 = x1; qy1 = y1 }
-                                end)
-                              p;
-                            Option.map (fun g -> (g, against)) !g
-                      in
                       let r =
                         start ?prior ?measure:c.measure ?min_size:c.min_size
-                          ~measured:c.measured ?hold_grid ?under_grid ~grid
+                          ~measured:c.measured ?under_grid ~grid
                           ~n_kept_points:kept ~ppu c.all c.shared order
                       in
                       if need_copy then

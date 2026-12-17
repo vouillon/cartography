@@ -445,7 +445,6 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
         (Array.length c0) (Array.length c1) v.base;
       let ch0 = P.chain ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
-      P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
       let rank1 = ranks c1 in
       let prev1 = ref [||] in
       for k = 0 to P.level ~base:v.base zoom do
@@ -512,8 +511,8 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
 (* ---- replay ---- *)
 
 (* The client's placement ([Label_layer.dump], [__map.labelDump()]) placed again here:
-   the same candidates as measured in the browser, the same base, the hold; at each step,
-   the labels placed by one and not the other. With [WIDTHS=native] the texts measured
+   the same candidates as measured in the browser, the same base; at each step, the
+   labels placed by one and not the other. With [WIDTHS=native] the texts measured
    as this program does ([measure]); with the map, the label chunks of a fresh view
    here at [zoom] compared with the client's, and its first and second chains placed
    with the client's widths where a label is in both. *)
@@ -644,12 +643,6 @@ let replay ?map ?view_at file =
   | _ -> ());
   let ch0 = P.chain ~base:!base c0 z0 in
   let ch1 = P.chain ~under:ch0 ~base:!base c1 z1 in
-  let against cls =
-    match t with
-    | Some t -> P.road_class t.m.label_classes cls
-    | None -> invalid_arg "replay: the map is needed for the classes of roads"
-  in
-  P.hold ch0 ~by:ch1 ~against;
   compare_steps
     (if native then "replay, widths here" else "replay")
     ch0 ch1 c0 c1;
@@ -727,7 +720,6 @@ let dump t ~width ~height views =
       let c0, z0 = v.first and c1, z1 = v.second and h, hz = v.hn in
       let ch0 = P.chain ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
-      P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
       let cb = Array.append c0 h in
       let chb = P.chain ~base:v.base cb (Array.append z0 hz) in
       for k = 0 to P.level ~base:v.base zoom do
@@ -787,7 +779,6 @@ let count t ~width ~height views =
       let c0, z0 = v.first and c1, z1 = v.second in
       let ch0 = P.chain ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
-      P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
       let rank0 = ranks c0 and rank1 = ranks c1 in
       let prev0 = ref [||] and prev1 = ref [||] in
       for k = 0 to P.level ~base:v.base zoom do
@@ -941,7 +932,6 @@ let zoomin t ~width ~height views =
       let c0, z0 = v.first and c1, z1 = v.second in
       let ch0 = P.chain ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
-      P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
       let prev = ref [||] in
       for k = 0 to P.level ~base:v.base zoom do
         let z = P.step_zoom ~base:v.base k in
@@ -1022,7 +1012,6 @@ let vanish t ~width ~height ~zooms ~grp centres =
           let c0, z0 = v.first and c1, z1 = v.second in
           let ch0 = P.chain ~base:v.base c0 z0 in
           let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
-          P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
           let k = P.level ~base:v.base zoom in
           let z = P.step_zoom ~base:v.base k in
           let p0 = go ch0 k and p1 = go ch1 k in
@@ -1176,7 +1165,6 @@ let time t ~width ~height ~repeat views =
       for _ = 1 to repeat do
         let ch0 = P.chain ~base:v.base c0 z0 in
         let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
-        P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
         let t0 = Sys.time () in
         ignore (go ch0 top : P.placed array);
         let t1 = Sys.time () in
@@ -1260,9 +1248,7 @@ let test_map file =
       and cases = ref []
       and other_class = ref 0
       and own_class = ref 0
-      and other_cases = ref []
-      and held_count = ref 0
-      and held_over = ref 0 in
+      and other_cases = ref [] in
       List.iter
         (fun (lon, lat) ->
           List.iter
@@ -1276,10 +1262,6 @@ let test_map file =
               let alone = P.chain ~base:v.base c0 z0 in
               let ch0 = P.chain ~base:v.base c0 z0 in
               let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
-              P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
-              (* As without the second chain when no landmark holds its room. *)
-              let fr0 = P.chain ~base:v.base c0 z0 in
-              let fr1 = P.chain ~under:fr0 ~base:v.base c1 z1 in
               let prev = ref [||] in
               for k = 0 to P.level ~base:v.base zoom do
                 incr steps;
@@ -1287,41 +1269,7 @@ let test_map file =
                 let ppu = Mercator.pixels_per_unit ~zoom:z in
                 let p1 = go ch1 k in
                 let p0 = go ch0 k in
-                if go fr0 k <> go alone k then incr first_differ;
-                ignore (go fr1 k);
-                (* No road's name of the first chain over a landmark placed at the
-                   step below (its box at its place there, at this step's scale),
-                   from the zoom of the hold. *)
-                if k > 0 && z >= P.hold_zoom then begin
-                  let held =
-                    List.filter_map
-                      (fun (q : P.placed) ->
-                        let x = c1.(q.cand) in
-                        if
-                          !P.hold_landmarks && x.icon > 0.
-                          && x.priority >= P.landmark_priority
-                        then
-                          Some
-                            (P.icon_box
-                               (P.candidates ch1).(q.cand)
-                               (q.x *. ppu) (-.q.y *. ppu))
-                        else None)
-                      (Array.to_list !prev)
-                  in
-                  held_count := !held_count + List.length held;
-                  Array.iter
-                    (fun (q : P.placed) ->
-                      if
-                        c0.(q.cand).line
-                        && P.road_class t.m.label_classes c0.(q.cand).cls
-                      then
-                        if
-                          List.exists
-                            (fun x -> List.exists (overlap x) held)
-                            q.boxes
-                        then incr held_over)
-                    p0
-                end;
+                if p0 <> go alone k then incr first_differ;
                 let on = kept_of (Array.length c1) p1
                 and before = kept_of (Array.length c1) !prev in
                 let is_poi i = c1.(i).icon > 0. in
@@ -1464,20 +1412,10 @@ let test_map file =
             with an icon"
            name)
         (!first_differ = 0 && !first_icons = 0)
-        (Printf.sprintf "%d steps differ, %d icons" !first_differ !first_icons);
-      check
-        (Printf.sprintf
-           "%s: no road's name over a landmark placed at the step below (%d \
-            held)"
-           name !held_count)
-        (!held_over = 0)
-        (Printf.sprintf "%d line labels over one" !held_over)
+        (Printf.sprintf "%d steps differ, %d icons" !first_differ !first_icons)
     end
 
 let () =
-  (* HOLD=0: landmarks do not hold their room against line labels (before December
-     17, 2026). *)
-  if Sys.getenv_opt "HOLD" = Some "0" then P.hold_landmarks := false;
   let a = Sys.argv in
   let views s =
     List.map

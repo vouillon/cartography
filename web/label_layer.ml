@@ -80,9 +80,7 @@ type pass = { ranking : P.ranking; zooms : (float * float) array }
    first leaves. *)
 type job = {
   key : int list;  (** The set's label chunks. *)
-  base_key : int list;
-      (** Those of the tier's own label chunks and of the first label set
-          ([base_key_of]). *)
+  base_key : int list;  (** Those of the tier's own label chunks. *)
   own : pass;  (** Of the tier's own label chunks. *)
   pois : pass;  (** Of the label sets' chunks (the second pass). *)
   base : float;  (** The least zoom of the set's tier, less 0.5. *)
@@ -993,18 +991,6 @@ let lookup t i (l : Map_labels.t) =
    the points of interest of zoom 17 arriving or leaving): its steps are not computed
    again. The chunks decoded are kept for those of the current set and of the new
    one. *)
-(* The chunks a job's first chain depends on: the tier's own label chunks and those of
-   the first label set, whose landmarks hold their room against its line labels
-   ([Label_place.hold]); a new set with the same ones keeps the chain (the second set,
-   from zoom 16.5, holds no landmark). *)
-let base_key_of (m : Map_manifest.t) own set =
-  let ntiers = Array.length m.tiers in
-  List.map fst own
-  @ List.filter_map
-      (fun (i, _) ->
-        if Map_manifest.label_tier_of_chunk m i = ntiers then Some i else None)
-      set
-
 let start_prep t (s : (int * Map_labels.t) list) key =
   let m = t.manifest in
   let base =
@@ -1021,7 +1007,7 @@ let start_prep t (s : (int * Map_labels.t) list) key =
       (fun (i, _) -> Map_manifest.label_tier_of_chunk m i >= ntiers)
       s
   in
-  let base_key = base_key_of m own_chunks set_chunks in
+  let base_key = List.map fst own_chunks in
   let kept =
     match t.job with
     | Some j when List.equal Int.equal j.base_key base_key && j.base =. base ->
@@ -1072,9 +1058,6 @@ let make_job t (p : prep) =
     if Array.length pois.zooms = 0 then None
     else Some (make_chain ~under:chain t ~base pois)
   in
-  Option.iter
-    (fun by -> P.hold chain ~by ~against:(P.road_class t.styles))
-    poi_chain;
   t.last_own <- Some own.ranking;
   t.last_pois <- Some pois.ranking;
   let wanted = Int_tbl.create 512 in
@@ -1084,7 +1067,7 @@ let make_job t (p : prep) =
     t.chunks;
   {
     key = p.set_key;
-    base_key = base_key_of t.manifest p.own_chunks p.set_chunks;
+    base_key = List.map fst p.own_chunks;
     own;
     pois;
     base;

@@ -438,12 +438,9 @@ let group_zoom = function 1 -> 14. | 2 -> 15.5 | _ -> 17.
    at most 6,000 (64,000 square metres). Until December 17, 2026, [16 log2] of the area
    in square Mercator metres, at most 499: within its rank, and a large building came
    after a node of a category ranked before it that it holds (the Opéra Garnier after
-   its library-museum, a node inside it: once the streets' names no longer took the
-   theatre's room, Label_place.hold, the museum, kept from the step below, did, up to
-   zoom 17.5). The term lets an area pass up to six ranks of its
-   group: from 2,000 square metres, one; 8,000, three; 64,000, six (the Opéra, 10,200
-   square metres: 3,350, its library-museum's rank and 350 more, and over
-   Label_place.landmark_priority, so that it holds its room). *)
+   its library-museum, a node inside it). The term lets an area pass up to six ranks of
+   its group: from 2,000 square metres, one; 8,000, three; 64,000, six (the Opéra,
+   10,200 square metres: 3,350, its library-museum's rank and 350 more). *)
 let size_unit = 1000.
 let size_from_m2 = 1000.
 let size_max = 6000

@@ -52,14 +52,11 @@
     label chunks of the tier's label sets ({!Chunk_loader}) hold classes of the
     second pass, placed by a second chain over the first
     ({!Map_format.Label_place.chain}'s [under]): at each step, in the room the
-    labels of that step left. The labels are placed as without them but for the
-    landmarks' hold (December 17, 2026, {!Map_format.Label_place.hold}: from
-    zoom 15.75, the roads' names avoid the landmarks placed at the step below),
-    so the first chain is kept when only the label sets change and the set of
-    zoom 0 (with the landmarks) stays (the set of zoom 16.5 arriving). A point
-    of interest is drawn as its icon (an image of the atlas, centred on its
-    anchor) and its name on the right, if it has one: two quads of the class's
-    colours.
+    labels of that step left, so the labels are placed exactly as without them.
+    The first chain is kept when only the label sets change (the set of zoom
+    16.5 arriving). A point of interest is drawn as its icon (an image of the
+    atlas, centred on its anchor) and its name on the right, if it has one: two
+    quads of the class's colours.
 
     {b Images} ({!Text_atlas}): texts are measured when the chain first tries
     them (the labels eligible up to the step placed), and rasterised only for

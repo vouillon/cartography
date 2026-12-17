@@ -1680,54 +1680,6 @@ let test_instances () =
     && fullest <= 8)
     ""
 
-(* A landmark holding its room (December 17, 2026): a point of interest placed at step
-   0, a street's name (a line label of the first chain) eligible from step 1 over it,
-   with no other place on its short line. With the hold, the street's name is not placed
-   and the landmark stays; without, for a point of interest under
-   [Label_place.landmark_priority] (another of group 1, or of group 2) or at a step
-   under [Label_place.hold_zoom], the name takes the room and the point of interest is
-   refused. *)
-let test_hold () =
-  let poi priority =
-    cand ~id:1 ~cls:1 ~priority ~padding:1. ~icon:15. ~width:80. ~height:16.
-      [ 0. ] [ 0. ]
-  in
-  let step c k = Option.get (P.advance c k ~continue:(fun () -> true)) in
-  let run ?(base = 16.) priority =
-    let ppu = Mercator.pixels_per_unit ~zoom:base in
-    let m px = px /. ppu in
-    let street =
-      cand ~id:2 ~priority:596_000 ~line:true ~width:90. ~height:14. ~padding:1.
-        [ m (-50.); m 50. ]
-        [ 0.; 0. ]
-    in
-    let c = P.chain ~base [| street |] [| (base +. P.step, infinity) |] in
-    let pc = P.chain ~under:c ~base [| poi priority |] [| (base, infinity) |] in
-    P.hold c ~by:pc ~against:(fun _ -> true);
-    let p1 = step pc 1 in
-    (Array.length (step pc 0), Array.length (step c 1), Array.length p1)
-  in
-  let held = run 797_000
-  and group1 = run 790_000
-  and group2 = run 690_000
-  and early = run ~base:15. 797_000 in
-  P.hold_landmarks := false;
-  let off = run 797_000 in
-  P.hold_landmarks := true;
-  check "a landmark holds its room against a street's name appearing over it"
-    (P.landmark_priority = 795_000
-    && P.hold_zoom = 15.75
-    && held = (1, 0, 1)
-    && group1 = (1, 1, 0)
-    && group2 = (1, 1, 0)
-    && early = (1, 1, 0)
-    && off = (1, 1, 0))
-    (let f (a, b, c) = Printf.sprintf "(%d, %d, %d)" a b c in
-     Printf.sprintf
-       "held %s, group 1 under the landmarks %s, group 2 %s, at 15.25 %s, off \
-        %s"
-       (f held) (f group1) (f group2) (f early) (f off))
-
 let () =
   test_placement ();
   test_chain ();
@@ -1735,7 +1687,6 @@ let () =
   test_two_pass ();
   test_kept_band ();
   test_kept_class ();
-  test_hold ();
   test_format ();
   test_format_v2 ();
   test_style ();

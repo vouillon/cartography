@@ -2070,9 +2070,7 @@ step, the points of interest are placed in the room the labels of that step left
 same collision grid, with their own hysteresis (those of the step below tried first). The
 labels are placed exactly as without points of interest (tested on Monaco, Liechtenstein
 and Luxembourg at every step of views from zoom 14.5 to 18, `test_chunks`, and on random
-candidates, `test_labels`), but for the roads' names, which from zoom 15.75 avoid the
-landmarks shown at the step below (December 17, 2026, below). A point of interest shown at a step may
-disappear at the next when a label takes its room. Texts are measured when the chain first tries them (only
+candidates, `test_labels`). A point of interest shown at a step may disappear at the next when a label takes its room. Texts are measured when the chain first tries them (only
 the candidates eligible up to the step placed), the same placement as measuring first.
 The chain of the labels is kept when only the label sets change (group 3 arriving at
 16.5). A point of interest whose icon alone does not fit is not measured (its box holds
@@ -2105,58 +2103,37 @@ numbers in its way, nor with only points of interest kept of another class and l
 priority but for that case; the default run reads `web/data/luxembourg.map`, SKIP
 without it); the latter property also by `test_chunks` on Monaco and Liechtenstein.
 
-**Landmarks** (December 17, 2026): the Opéra Garnier was not shown from 15.75 to
-17.25, Notre-Dame de Paris below 16.25 (reported as disappearing when zooming out).
-Traced step by step (`test_label_kept trace`, Île-de-France map, views of 1280×800, the
-texts' widths approximated: see below for the browser's, with which the Opéra fits at no
-step below 17.5): from 15.75 to 17.25 the Opéra's name, on the right of its icon, ran over the name of the rue
-Halévy, a label of the first chain, which comes first; under the cathedral, the names of
-the quais and of the rue Saint-Louis-en-l'Île up to 16, "Paris" and a neighbourhood's
-below. Two changes:
+**Landmarks** (December 17, 2026): the Opéra Garnier was not shown below 17.5 in the
+browser, Notre-Dame de Paris below 16.25 (reported as disappearing when zooming out). In
+the client's placement (dumped with `__map.labelDump()` and placed again natively with
+the browser's widths, `test_label_kept replay`: the same at every step) the Opéra never
+fits below 17.5: at 14 and 14.25 the neighbourhood "Opéra" and the boulevard Haussmann
+are in its way, at 14.5 and 14.75 the Paradox Museum (kept), at 15 and 15.25 the station
+Auber, at 15.5 the rue Halévy and the Hôtel Moreau, from 15.75 the rue Halévy, with the
+rue Scribe to 16.25, then Paris Story. Kept:
 
-- From zoom 15.75, the landmarks hold their room against the roads' names
-  (`Label_place.hold`): at step k the line labels of the classes `road_...` avoid the
-  boxes of the points of interest of priority 795,000 or more (`landmark_priority`: in
-  group 1, the named points of its first six categories, rail stations to castles, and
-  the larger sites of the others) placed at step k − 1, at their places there. A road's
-  name finds another place along its path or waits; the names of rivers, places and areas
-  keep their precedence. The first chain's step k then follows the second chain's step
-  k − 1: the client keeps the first chain when the label sets change only if the chunks
-  of the set of zoom 0 (the landmarks') are the same.
 - The size term of a point of interest's priority (`Poi_style.priority`) is 1,000 a
   doubling of its area on the ground from 1,000 square metres, at most 6,000, in place of
   `16 log2` of its area in square Mercator metres, at most 499 (within its rank): a large
   building passes up to six ranks of its group, never a group (group 1 spans 782,000 to
   806,500, group 2 669,000 to 706,500). The Opéra (10,200 square metres) comes before the
-  "Bibliothèque-Musée de l'Opéra", a node inside it (which, with the approximated widths,
-  the hysteresis kept in its room), and passes 795,000; still after the station
-  nodes (Auber); a supermarket of 4,000 square metres stays after a pharmacy node. The
+  "Bibliothèque-Musée de l'Opéra", a node inside it; still after the station nodes
+  (Auber); a supermarket of 4,000 square metres stays after a pharmacy node. The
   1,500·log2(area / 250) term up to 9,000 proposed gave about the same drops with four
   times as many points of interest refused by a kept label of another class, and puts
   most large areas of group 1 before the station nodes. Maps must be built again (no
   format change; manifest version unchanged).
 
-Measured in 18 views of central Paris (`test_label_kept vanish`, 1280×800, zooms 14 to 19
-by halves, each view placed afresh, the texts' widths as the browser measures them,
-`WIDTHS_FILE`; the Île-de-France map with the size term, the term of before computed back
-from its priorities): points of interest of group 1 placed at a zoom and not at the next
-higher while in view 678 → 645, group 1 placed 2,146 → 2,306 (summed over views and
-zooms); group 2, 715 → 719 drops for 3,299 → 3,319 placed; line labels in view at zoom 15
-1,155 (unchanged), 16 1,015 → 974, 18 354 → 350. **The hold does not bring the Opéra or
-the cathedral earlier in the browser**: the Opéra is shown from 17.5, the cathedral from
-16.25, as before. The Opéra never fits below 17.5 (at 14 and 14.25 the neighbourhood
-"Opéra" and the boulevard Haussmann are in its way, at 14.5 and 14.75 the Paradox Museum,
-kept, at 15 and 15.25 the station Auber, at 15.5 the rue Halévy and the Hôtel Moreau,
-from 15.75 the rue Halévy, with the rue Scribe to 16.25, then Paris Story), and the hold keeps only a landmark placed at the
-step below. A first measure, with the texts' widths approximated (several percent too
-wide), had the Opéra placed at 14.75 or 15.5 and then held, from 15.5 without a gap: the
-client's placement dumped (`__map.labelDump()`) and placed again natively with the
-browser's widths (`test_label_kept replay`) is the same at every step, with the
-approximated widths it is not. Holding the room of every landmark eligible at a step,
-placed or not, shows both from 15.75 in the browser, but costs 13 to 30% of the street
-names at zoom 16; holding the icon only does not fix the Opéra; the text centred below
-the icon (simulated) shows it from 16 or 16.5, the cathedral later (`bench/m10-france.md`,
-"Landmarks: measured with the browser's widths").
+Dropped the same day: a hold of the landmarks' room (from zoom 15.75 the roads' names
+avoided the boxes of the points of interest of priority 795,000 or more placed at the
+step below). Measured with the browser's widths (18 views of central Paris,
+`test_label_kept vanish` with `WIDTHS_FILE`), it cost 4% of the street names at zoom 16
+and brought neither the Opéra nor the cathedral earlier in the browser (it keeps only a
+landmark placed at the step below; the Opéra never is); holding every eligible landmark,
+placed or not, showed both from 15.75 but cost 13 to 30% of the street names at zoom 16.
+A first measure, with the texts' widths approximated (several percent too wide), had
+wrongly found the Opéra fixed (`bench/m10-france.md`, "Landmarks: measured with the
+browser's widths").
 
 **Tests and benchmarks**: `__map.labelStats()` and the benchmark's results add
 `poiCandidates` and `pois` (points of interest eligible and placed, those with an icon;

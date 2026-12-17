@@ -215,49 +215,11 @@ val chain :
     chain of the same base, placed first. Step [k] of this chain begins with the
     boxes of step [k] of [under] in its grid, so its labels take the room the
     other left and never change it: [under]'s steps are exactly as without this
-    chain, unless {!hold} links them. A label of this chain kept from step
-    [k - 1] is tried at step [k] as usual (first in its band, or ahead of its
-    class), but may then not fit (a label of [under] that moved or appeared took
-    its room, a point of interest of another class tried before it, or, a house
-    number, a point of interest of the band before): in this chain every label
-    is tested. *)
-
-val hold : chain -> by:chain -> against:(int -> bool) -> unit
-(** [hold c ~by ~against] (December 17, 2026): at each step [k] of zoom at least
-    {!hold_zoom}, the line labels of [c] of the classes [against] accepts avoid
-    the boxes of the landmarks of [by] (points of interest of priority at least
-    {!landmark_priority}) placed at step [k - 1] (at their places there, at the
-    scale of step [k]); [by] is advanced to [k - 1] first. For a chain [by]
-    placed under [c] ([by = chain ~under:c]) and the classes of roads: a
-    landmark shown is no longer pushed out by a street's name appearing or
-    moving on it while zooming in (a road has other places along its path, or
-    its name waits; a river's name, the labels of places and areas keep their
-    precedence). From that zoom, step [k] of [c] depends on step [k - 1] of
-    [by]. *)
-
-val road_class : Map_labels.style array -> int -> bool
-(** The classes of roads (named [road_...]: [Label_style]'s), what {!hold} holds
-    against in the client. *)
-
-val landmark_priority : int
-(** 795,000: in [Poi_style]'s group 1, the named points of its first six
-    categories (rail stations to castles) and the larger sites of the others
-    (with the size term: a theatre from about 2,800 m{^ 2}); group 2 is below
-    706,500 (checked by [test_chunks]). Measured in 18 views of central Paris at
-    zooms 14 to 19 with the browser's widths of the texts (December 17, 2026):
-    the points from 750,000 holding from the chain's least zoom, street names
-    36% fewer at zoom 15, 19% at 16; these, from {!hold_zoom}, none and 4%. *)
-
-val hold_zoom : float
-(** 15.75: the least zoom of a step where landmarks hold their room. From the
-    least zoom of the chain the landmarks placed early, with room to spare, kept
-    it from the street names of every zoom above (25% fewer at zoom 15). Only a
-    landmark placed at the step below is held: the Opéra Garnier, which no step
-    below 17.5 has room for in the browser, is not brought earlier. *)
-
-val hold_landmarks : bool ref
-(** For tests: [false] makes {!hold} hold nothing (as before December 17, 2026).
-*)
+    chain. A label of this chain kept from step [k - 1] is tried at step [k] as
+    usual (first in its band, or ahead of its class), but may then not fit (a
+    label of [under] that moved or appeared took its room, a point of interest
+    of another class tried before it, or, a house number, a point of interest of
+    the band before): in this chain every label is tested. *)
 
 val candidates : chain -> candidate array
 (** The candidates of a chain, measured as far as tried (with [measure]). *)
