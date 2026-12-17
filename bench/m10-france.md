@@ -10982,3 +10982,473 @@ zoom; the stale count can only raise "labels hidden (max)").
 Not done: the pass runs at every layout below the step (no thinning to every 0.1 zoom:
 not needed at these costs); a label hidden does not come back while the zoom stays below
 the step, even where room returns.
+
+## Landmarks while zooming (December 17, 2026)
+
+(The measures of this section and the next approximated the texts' widths and do not
+predict the client: the Opéra was not shown below 17.5 in the browser. Corrected in
+"Landmarks: measured with the browser's widths" below.)
+
+Reported: the Opéra Garnier (`major_theatre`, group 1) not shown below zoom 17.5 (not at
+15.5 either), Notre-Dame de Paris (`major_place_of_worship`) below 16.25, shown at 17 next
+to "Tour Sud" and "Trésor de Notre-Dame" (suspected of taking its place).
+
+**Causes** (`test_label_kept trace`, the Île-de-France map of d341e80, views of 1280×800,
+every quarter step; and in the browser, a slow zoom 15.5 → 19 → 15.5 by quarters, release
+site of d341e80):
+
+- Opéra Garnier (way 54667456, priority 793,732): at every step from 16 to 17.25 refused
+  only by a label of the first chain, the name of the rue Halévy (`road_secondary`) under
+  its text on the right of its icon (with the text on the left as well, the rue Scribe
+  on that side). The browser: absent from 15.5 to 17.25 going up and down, shown
+  from 17.5. The viewpoint node "Palais Garnier" (784,500) from 16.75.
+- Notre-Dame (way 201611261, 794,723): up to 16, refused only by labels of the first
+  chain: "Paris" and the neighbourhood "Le Village Saint-Paul" at 14 to 14.75, then the
+  names of the quais (aux Fleurs, de Bourbon, d'Orléans, de l'Hôtel de Ville) and of the
+  rue Saint-Louis-en-l'Île. "Tour Sud" is a `tower` (group 2, 690,641) and the Trésor a
+  museum node (796,500): both placed after it at those steps, not in its way.
+- Neither "disappears while zooming in": both are absent below a zoom, and a larger size
+  term in the priority cannot change it (the first chain comes first).
+
+**Changes** (`web/README.md`, "Landmarks"): the text of a point of interest on the left
+of its icon when the right has no room (`Label_place.text_left`); the landmarks (priority
+≥ 750,000, group 1) placed at step k − 1 hold their boxes against the roads' names
+(`road_...` classes) at step k (`Label_place.hold`); the size term 1,000·log2(area on the
+ground / 1,000 m²), 0 to 6,000 (`Poi_style.priority`).
+
+**Measurements.** `test_label_kept vanish`: 18 centres of central Paris (2.3470,48.8590;
+2.3376,48.8606; 2.3316,48.8720; 2.3499,48.8530; 2.3420,48.8600; 2.3520,48.8590;
+2.3350,48.8580; 2.3650,48.8560; 2.3600,48.8530; 2.3300,48.8700; 2.3461,48.8462;
+2.3212,48.8656; 2.3125,48.8566; 2.3631,48.8675; 2.3553,48.8809; 2.3690,48.8532;
+2.3335,48.8539; 2.2945,48.8584), 1280×800, zooms 14 to 19 by halves, each view placed
+afresh as a page opened there; a drop is a point of interest placed at a zoom and not at
+a higher one while in view and eligible. On the map of d341e80 (`review/p10/idf.map`);
+the size terms computed from its priorities (`POI_SIZE`: the area recovered from the old
+term, to 4%), not from a map built again (Île-de-France was not rebuilt: under 8 GB of
+memory free during this work).
+
+| rules | group 1 drops (first chain, points of interest) | group 1 placed | group 2 drops | group 2 placed |
+| :-- | :-- | --: | --: | --: |
+| d341e80 | 661 (598, 63) | 2,098 | 688 | 2,957 |
+| text on the left | 740 (692, 48) | 2,767 | 795 | 3,788 |
+| + hold (against every line label) | 351 (201, 150) | 4,386 | 843 | 4,220 |
+| + size 1000,1000,6000 | 283 (180, 103) | 4,292 | 824 | 4,251 |
+| + size 1500,250,9000 (proposed) | 273 (180, 93) | 4,301 | 831 | 4,222 |
+| final: hold against roads only, size 1000,1000,6000 | 331 (237, 94) | 4,140 | 812 | 4,219 |
+
+`count` on the 12 views of Paris of earlier benches (271,681 eligible over their steps):
+placed 76,852 → 96,203; refused with only kept labels of lower priority in the way 586
+(all of the point's class) → 351 (139 of its class, 212 of another class of its group,
+which the size term makes possible: a kept label goes ahead of a better one of another
+class when one of its own class not kept outranks that one); with 1500,250,9000, 1,125
+(803 of another class). `zoomin` (same views, from each step to the next): dropped
+7,785 → 7,717. A kept margin (a kept label tried as if its priority were 2,000 or 3,000
+higher, whatever its class) was tried and dropped: 354 and 315 drops, no better.
+
+The Opéra in the final rules (its view, trace): placed from 14.75 and at every step to 19
+(priority 796,856: after the station node "Auber", 800,500, before the library-museum
+node inside it, 796,500, which held its room up to 17 once the streets' names did not).
+Notre-Dame: from 16 to 19; below, on both sides, the station node "Saint-Michel
+Notre-Dame" (800,500), the university node "Maison de la Recherche" (797,500) and the
+Trésor kept from the step below (796,500, ahead as the best of its class not kept
+outranks the cathedral). Only 1500,250,9000 with the kept margin brought it to 15.25.
+The hold against every line label also took the Seine's name off at zoom 15 (river
+labels in 6 views at zoom 15: 7 → 0): it holds against the roads only (11 with it).
+
+**Cost of the hold**: the roads' names give way. Line labels in the 18 views, summed,
+d341e80 → final: zoom 14.5 574 → 413, 15 984 → 561, 15.5 977 → 608, 16 921 → 668, 16.5
+829 → 658, 17 659 → 568, 17.5 501 → 447, 18 333 → 322. In 6 of the views at zoom 15:
+primary 81 → 47, secondary 65 → 40, tertiary 57 → 25, minor 119 → 63. In exchange, group
+1 placed at 15: 273 → 781. The remaining drops of group 1 are those of fresh views (a
+page opened at the higher zoom places its own steps, with other label chunks), by roads'
+names (202 blockers), rivers (66), suburbs and parks (31 each), pedestrian areas (28),
+and by points of interest of higher priority.
+
+**In the browser** (release site of this change with the Île-de-France map of d341e80,
+old priorities, so the text on the left and the hold without the size term; headless
+Chrome, 1280×800): Notre-Dame shown from 16 (16.25 before), at every quarter of a slow
+zoom 15.5 → 19 → 15.5; the Opéra from 17.75 only: there the library-museum node, of
+higher priority under the old term, is placed instead from 15 to 16.5 (the native trace
+of the same view at 15 placed the Opéra and refused the museum: approximate text widths
+and other label chunks; with the new term the theatre is tried first). Seen with the new
+term only natively. The Seine's name stays at 15. Points of interest placed in the
+Opéra view at 15.5: 554 → 809.
+
+**Time** (`test_label_kept time`, 6 views of Paris at 15.5 to 19, 3 repeats, two runs,
+CPU of the chains, ms, before / text on the left / both changes): first chain 193, 176 /
+168, 153 / 204, 160; second 16.1, 15.5 / 16.8, 15.3 / 18.0, 15.0. No difference beyond
+the noise; in the client the first chain's step k now waits for the second's step k − 1.
+
+**Tests.** `test_labels`: the text on the left, kept on its side, and a landmark holding
+its room against a street's name (synthetic); the kept-by-class cases run with the text
+on one side. `test_label_kept` (Monaco, Liechtenstein, Luxembourg built with this
+change): the first chain as without the second when nothing holds, no road's name over a
+landmark placed at the step below (3,734, 12,995 and 33,671 held), the kept-class check
+restated for interleaved classes. `test_chunks`: the priority ranges of the groups and a
+large area against nodes. `smoke.sh`'s label atlas check: the four Luxembourg views at
+16.6 now take 25 to 150 rows alone, 350 together (125 and 300 before): 200 rows emptied
+the atlas once, 240 does not (1.6 times the largest view, as chosen before).
+`test_chunks` on Luxembourg is killed by the 3 GB cap at its points-of-interest checks,
+with this change and with d341e80 alike (run by hand only; `dune test` runs Monaco and
+Liechtenstein).
+
+## Landmarks: the changes apart (December 17, 2026, later)
+
+(The texts' widths approximated here: the Opéra and Notre-Dame columns, and the
+measures, do not predict the client; corrected in "Landmarks: measured with the
+browser's widths" below.)
+
+The street names lost by the landmarks' hold above were too many for what the cathedral
+gained. Each change apart and in pairs, and variants, with the same native measures:
+`test_label_kept vanish` (18 views of central Paris, 1280×800, zooms 14 to 19 by halves,
+each view placed afresh; groups 1 and 2: points placed at a zoom and not at the next
+higher while in view, and placed, summed over views and zooms; line labels of the first
+chain in view, summed over the 18 views), `count` (12 views: points of interest refused
+with only kept labels of lower priority in their way, the excused case of
+`test_label_kept`), and `trace` at the Opéra Garnier and Notre-Dame (the steps, zooms 14
+to 19 by quarters, where the label is placed; the chunks of the view at 19). Map: the
+Île-de-France map of p10 (built before), the size term remapped (`POI_SIZE`).
+Configurations: a, the text on the icon's left when the right has no room; b, the hold
+(from the chain's least zoom, all of group 1: priority 750,000 or more); c, the size term
+(1,000 log2 (m² / 1,000), at most 6,000); `lmN`, landmarks from priority N only; `fZ`,
+the hold from zoom Z only; `icon`, the hold of the landmark's icon only (not its text);
+`minor`, against the names of minor roads, paths and tracks only; `below1`, the text
+centred below the icon on one line, `below12` wrapped at 12 characters a line (simulated:
+the box of the icon and the text below it, the text's width scaled by the longest line's
+share of the characters, its height by the lines).
+
+| config | g1 drops | g1 placed | g2 drops | g2 placed | lines z15 | z16 | z18 | kept-blocked | Opéra | Notre-Dame |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|:--|:--|
+| base | 661 | 2098 | 688 | 2957 | 984 | 921 | 333 | 586 | 15.5,17.5-19 | 16.25-17.5,18,18.5-19 |
+| a | 740 | 2767 | 795 | 3788 | 984 | 921 | 333 | 320 | 15-15.5,17.25-19 | 16.25-19 |
+| b | 320 | 3309 | 760 | 3180 | 647 | 757 | 323 | 637 | 15.5-15.75,17.75-19 | 16.5-19 |
+| c | 662 | 2086 | 690 | 2952 | 984 | 921 | 333 | 671 | 14.75,15.5,17.5-19 | 16.25-17.5,18,18.5-19 |
+| ab | 384 | 4237 | 825 | 4192 | 531 | 669 | 322 | 430 | 15,17.75-19 | 16-19 |
+| ac | 737 | 2773 | 783 | 3764 | 984 | 921 | 333 | 416 | 14.75-15.5,17.25-19 | 16.25-19 |
+| bc | 284 | 3312 | 747 | 3167 | 648 | 758 | 322 | 693 | 14.75,15.5-19 | 16.5-19 |
+| abc | 331 | 4140 | 812 | 4219 | 561 | 668 | 322 | 351 | 14.75-19 | 16-19 |
+| bc-lm792 | 352 | 2909 | 763 | 3125 | 757 | 818 | 325 | 708 | 14.75,15.5-19 | 16.5-19 |
+| bc-lm796 | 372 | 2844 | 762 | 3115 | 773 | 825 | 328 | 708 | 14.75,15.5-19 | 16.5-19 |
+| bc-icon | 586 | 2309 | 669 | 2956 | 895 | 913 | 329 | 691 | 14.75,15.5,17.5-19 | 16.5-17.5,18,18.5-19 |
+| bc-minor | 539 | 2473 | 681 | 3047 | 874 | 864 | 327 | 746 | 14.75,15.5,17.5-19 | 16.25-19 |
+| bc-f16-lm795 | 636 | 2198 | 680 | 2989 | 984 | 908 | 328 | 725 | 14.75,15.5,17.5-19 | 16.5-19 |
+| bc-f1575 | 585 | 2336 | 682 | 3030 | 984 | 859 | 325 | 767 | 14.75,15.5-19 | 16.5-19 |
+| bc-f155-lm796 | 578 | 2366 | 703 | 3016 | 984 | 874 | 331 | 716 | 14.75,15.5-19 | 16.5-19 |
+| bc-f1575-lm792 | 614 | 2249 | 680 | 3007 | 984 | 880 | 328 | 753 | 14.75,15.5-19 | 16.5-19 |
+| bc-f1575-lm795 | 618 | 2224 | 679 | 2998 | 984 | 889 | 329 | 753 | 14.75,15.5-19 | 16.5-19 |
+| bc-f1575-lm796 | 618 | 2222 | 679 | 2998 | 984 | 889 | 331 | 753 | 14.75,15.5-19 | 16.5-19 |
+| bc-f1575-lm800 | 652 | 2117 | 692 | 2956 | 984 | 912 | 334 | 670 | 14.75,15.5,17.5-19 | 16.25-17.5,18,18.5-19 |
+| b-f1575-lm796 | 623 | 2221 | 692 | 3007 | 984 | 891 | 331 | 663 | 15.5,17.5-19 | 16.5-17.5,18,18.5-19 |
+| abc-lm796 | 438 | 3668 | 843 | 4059 | 690 | 765 | 329 | 409 | 14.75-19 | 16-19 |
+| abc-f1575-lm796 | 682 | 2928 | 790 | 3902 | 984 | 864 | 332 | 462 | 14.75-19 | 16.5-19 |
+| abc-icon-lm796 | 666 | 3004 | 786 | 3802 | 909 | 894 | 332 | 412 | 14.75-15.5,17.25-19 | 16.5-19 |
+| ab-lm796 | 495 | 3822 | 837 | 4015 | 622 | 757 | 328 | 410 | 15,17.75-19 | 16,16.5-19 |
+| below1 | 493 | 1436 | 603 | 2370 | 984 | 921 | 333 | 530 | 16.75-18,18.5-19 | 16.75-19 |
+| below1c | 511 | 1439 | 597 | 2360 | 984 | 921 | 333 | 644 | 16.75-19 | 16.75-19 |
+| below12 | 585 | 1701 | 644 | 2452 | 984 | 921 | 333 | 789 | 16.25-19 | 17.25-19 |
+| below12c | 573 | 1704 | 637 | 2457 | 984 | 921 | 333 | 828 | 16.25-19 | 17.25-19 |
+| below12-bc-f1575-lm796 | 536 | 1817 | 631 | 2444 | 984 | 890 | 330 | 837 | 16.25-19 | 17.25-19 |
+
+Read:
+
+- The size term alone (c) changes nothing but the order within group 1: no street
+  name, no drop. Without the hold, the Opéra's gap (15.75 to 17.25) is the rue Halévy's
+  name over its text on the right (on the left, the rue Scribe's): no order of the
+  points of interest can fix it.
+- The text on the left (a) costs no street name (the first chain is unchanged), places a
+  third more of group 1 and fills the cathedral's gaps (16.25 to 19), but drops more of
+  group 2 (688 → 795: more placed, 2,957 → 3,788, more to lose) and does not fix the
+  Opéra (both sides taken).
+- The hold (b) is what costs the street names, and what doubles group 1's placements
+  with a: a landmark placed at a step keeps its room at every step above, and the room
+  the roads' names give up takes more landmarks, which hold in turn. With every landmark
+  of group 1 from the chain's least zoom, a third of the street names at zoom 15 (984 →
+  647; with a, 531). Holding the icon only, or against minor roads only, keeps most names
+  but no longer fixes the Opéra (the rue Halévy is secondary, over the text).
+- Narrowing the landmarks (lm792 to lm796) halves the cost; starting the hold at 15.75
+  removes it at 15 and below (where the landmarks placed early, with room to spare,
+  claimed it for good). From 16 the Opéra, placed at 15.5, is pushed out at 15.75 and
+  back only at 17.5: the hold works only for a landmark placed at the step below. With
+  priority 800,000 the Opéra (796,856) does not hold.
+- The text below the icon (simulated) does not fix the Opéra by itself: one line, shown
+  from 16.75; two lines of 12 characters, from 16.25 (the rue Halévy's name still over
+  it at 16); the cathedral from 16.75 or 17.25. It places fewer points of interest (of group 1,
+  1,436 and 1,701 against 2,098) and so drops fewer.
+
+Kept: b from zoom 15.75 with landmarks from 795,000 (in group 1, the named nodes of the
+first six categories and the larger sites of the others), and c (`final`, the code as
+committed, the same row as bc-f1575-lm795):
+
+| | g1 drops | g1 placed | g2 drops | g2 placed | lines z15 | z16 | z18 | kept-blocked | Opéra | Notre-Dame |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|:--|:--|
+| before | 661 | 2,098 | 688 | 2,957 | 984 | 921 | 333 | 586 | 15.5, 17.5–19 | 16.25–17.5, 18, 18.5–19 |
+| after | 618 | 2,224 | 679 | 2,998 | 984 | 889 | 329 | 753 | 14.75, 15.5–19 | 16.5–19 |
+
+Street names: none fewer at 15, 3.5% fewer at 16, 1.2% at 18. Group 2: 9 fewer drops,
+41 more placed. The Opéra from 15.5 without a gap; the cathedral from 16.5 without a gap
+(before, from 16.25 with gaps at 17.75 and 18.25; at 16.25 the rue Saint-Louis-en-l'Île's
+name, moved by the hold, is in its way). Kept-blocked: 586 → 753, from the size term (c
+alone: 671; the categories' bands interleave within group 1, the excused case). Dropped:
+the text on the left (and `placed.reversed` for points of interest, the client's mirrored
+offset).
+
+Latency: from zoom 15.75 the first chain's step k waits for the second chain's step
+k − 1, which itself needs the first chain's step k − 1: the steps interleave, the work is
+the same. What the street names wait for is the second chain's steps, natively 1.4 to
+2.1 ms a view at zoom 15.5 to 16 and 2.7 to 3.7 ms at 17 to 19 (`test_label_kept time`,
+6 views; the first chain 9 to 73 ms), so about a tenth more before the first chain's
+labels of a step when both chains are computed from scratch, and nothing when the second
+chain's step below is already there (zooming in step by step). Not removed: the boxes held
+are those of the second chain's placement at the step below, which only that chain
+computes.
+
+## Landmarks: measured with the browser's widths (December 17, 2026, later still)
+
+In the browser (the Île-de-France map with the size term, fresh views of 900×600) the
+Opéra Garnier was not shown from 15.5 to 17, only from 17.5, where the measures above
+had it from 15.5 without a gap. **The native measures above do not predict the client:
+they approximated the texts' widths** (`test_label_kept`'s `measure`: 0.55 × the font
+size a byte), several percent wider than the browser's canvas measures ("Opéra Garnier":
+90 pixels there, 80 in the browser; over all the texts of the Opéra's views, the
+approximation 4 to 12% wider at the median, 20 to 24% at the 90th percentile). With the
+wider text the Opéra fits at 14.75 or 15.5 natively and the hold then keeps it; in the
+browser it never fits below 17.5, so the hold, which keeps only a landmark placed at the
+step below, never engages for it. Those measures also took the chunks of the view at
+zoom 19 for every step of the trace.
+
+Evidence: the client's placement dumped (`__map.labelDump()`, new: the chains'
+candidates with the widths measured by the browser, the candidates placed at each step)
+at the Opéra and the cathedral, zooms 15.5 to 18 by halves, and placed again natively
+(`test_label_kept replay DUMP MAP`): the same labels at every step of both chains in the
+6 dumps at the Opéra and in 4 more of the final tree (the Opéra and the cathedral at 16
+and 17), 0 steps differing, with the browser's widths; with this program's widths
+(`WIDTHS=native`), many steps differ. The label chunks of a native view are the client's
+(6 views compared). In the client the Opéra is refused at every step from 14 to 17.25:
+at 14 and 14.25 the neighbourhood "Opéra" and the boulevard Haussmann (first chain); at
+14.5 and 14.75 the Paradox Museum (796,500, kept); at 15 the boulevard des Italiens and
+the station Auber (800,500); at 15.25 Auber; at 15.5 the rue Halévy and the Hôtel
+Moreau; from 15.75 to 16.25 the rues Halévy and Scribe; from 16.5 to 17.25 the rue
+Halévy and Paris Story (787,500, an attraction).
+
+The fix is in the tool: `WIDTHS_FILE` gives `test_label_kept` the browser's widths
+(`test_label_kept widths DUMP...` from dumps of the client; collected here at the 18
+views of the analysis, zooms 14 to 19 by halves, 1280×800, 51,159 texts; no text of the
+runs below missing from it). The client's placement is unchanged.
+
+The measures again, with the browser's widths: the Île-de-France map of p12 (the size
+term built in), `vanish` and `count` as above, the Opéra and the cathedral from `trace`
+in a fresh view of 900×600 at each quarter zoom from 14.5 to 18 (the zooms where the
+label is placed). `base` is without the hold and with the size term of before, computed
+back from the map's priorities (the browser's widths were collected on the map of p12
+only: the collection on the map of p10 timed out);
+`c` without the hold; `final` the code as committed (the hold from 15.75, landmarks from
+795,000); `f0` the hold from the chain's least zoom, `all` landmarks from 750,000 (b of
+the table above); variants not committed: `elig`, the line labels avoid the boxes of
+every landmark eligible at the step, placed or not (no longer the second chain's step
+below), `fZ` from zoom Z; `ways`, of the landmarks mapped as areas only; `greedy`, only
+the landmarks whose box misses those of the landmarks before them by priority; `hybrid`,
+ways' and the landmarks placed at the step below; `icon`, the icon's box only; `below`,
+the text below the icon as above.
+
+| config | g1 drops | g1 placed | g2 drops | g2 placed | lines z15 | z16 | z18 | kept-blocked | Opéra | Notre-Dame |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|:--|:--|
+| base | 678 | 2146 | 715 | 3299 | 1155 | 1015 | 354 | 559 | 17.5-18 | 16.25-18 |
+| c | 676 | 2146 | 705 | 3300 | 1155 | 1015 | 354 | 722 | 17.5-18 | 16.25-18 |
+| final | 645 | 2306 | 719 | 3319 | 1155 | 974 | 350 | 744 | 17.5-18 | 16.25-18 |
+| final-f0 | 381 | 3090 | 773 | 3446 | 863 | 890 | 352 | 862 | 14.75,17.5-18 | 16.25-18 |
+| all-f0 | 276 | 3544 | 778 | 3505 | 740 | 821 | 347 | 903 | 17.5-18 | 16.25-18 |
+| elig | 641 | 2632 | 785 | 3528 | 1155 | 708 | 353 | 708 | 15.75-18 | 15.75-18 |
+| elig-f16 | 641 | 2632 | 788 | 3530 | 1155 | 707 | 353 | 752 | 16-18 | 16-18 |
+| elig-f155 | 608 | 3009 | 831 | 3714 | 1155 | 708 | 353 | 716 | 15.5-18 | 15.5-18 |
+| elig-f15 | 520 | 3620 | 835 | 3722 | 498 | 700 | 353 | 755 | 15.5-18 | 15.25-18 |
+| elig-f0 | 423 | 4665 | 836 | 3732 | 482 | 699 | 353 | 817 | 15.5-18 | 15.25-18 |
+| elig-icon | 686 | 2256 | 730 | 3367 | 1155 | 933 | 352 | 727 | 17.5-18 | 16.25-18 |
+| ways | 653 | 2437 | 740 | 3413 | 1155 | 855 | 352 | 687 | 15.75-18 | 15.75-18 |
+| ways-lm796500 | 653 | 2431 | 740 | 3410 | 1155 | 856 | 354 | 687 | 15.75-18 | 15.75-18 |
+| greedy | 644 | 2636 | 762 | 3470 | 1155 | 759 | 353 | 688 | 15.75-18 | 15.75-18 |
+| greedy-ways | 652 | 2429 | 725 | 3371 | 1155 | 887 | 352 | 676 | 15.75-18 | 15.75-18 |
+| hybrid | 642 | 2508 | 735 | 3435 | 1155 | 826 | 349 | 688 | 15.75-18 | 15.75-18 |
+| below1 | 467 | 1455 | 642 | 2547 | 1155 | 1015 | 354 | 1007 | 16.5-18 | 16.75-18 |
+| below12 | 546 | 1755 | 633 | 2732 | 1155 | 1015 | 354 | 1194 | 16-18 | 17.25-18 |
+| below12-final | 520 | 1883 | 637 | 2733 | 1155 | 974 | 348 | 1192 | 16-18 | 17.25-18 |
+| below12-ways | 538 | 1973 | 669 | 2772 | 1155 | 862 | 347 | 1177 | 15.75-18 | 15.75-16,16.5-18 |
+
+Read:
+
+- The committed change (`final`) does not bring the Opéra earlier in the client (17.5,
+  as without the hold), nor the cathedral (16.25). Against `c`: group 1, 31 fewer drops
+  and 160 more placed (landmarks placed at a step and kept above); group 2, 14 more
+  drops; street names 4% fewer at zoom 16, 1% at 18. The table above (final: the Opéra
+  from 15.5) is wrong on both landmarks.
+- Only holding the room of the landmarks not yet placed brings them earlier: with every
+  eligible landmark, the Opéra and the cathedral from 15.75 (checked in the browser for
+  `ways`: both shown at every zoom taken from 15.75 to 18, by quarters to 17.5 then 18,
+  none at 15.5, as predicted), at
+  the cost of 13% (`greedy-ways`) to 30% (`elig`) of the street names at zoom 16, and 3 to 11%
+  more drops of group 2. Of the landmarks whose room is held, about a quarter are not
+  placed at the step (other points of interest or the first chain's places and areas
+  take it): 1,006 eligible in view from 15.75 and 766 placed for `elig`, 495 and 396
+  for `ways`; reserving only the first of overlapping ones (`greedy`) gives back few of
+  the names. The threshold does not matter much (`ways-lm796500`).
+- The icon alone held (`elig-icon`) costs 8% of the names at 16 and does not fix the
+  Opéra: the rues Halévy and Scribe run over its text.
+- The text below the icon (simulated) shows the Opéra from 16 (12 characters a line) or
+  16.5 (one line), the cathedral later (16.75, 17.25), and places a fifth to a third
+  fewer points of interest.
+
+Nothing kept from these variants: none brings the landmarks earlier without costing
+more than a few percent of the street names at zoom 16. The committed hold stays as it
+is (no gain for the Opéra or the cathedral in the browser; group 1 kept more), to be
+decided.
+
+**Dropped** (December 17, 2026, the same evening): the hold (`Label_place.hold`, from zoom
+15.75, landmarks from 795,000), since it brought neither the Opéra nor the cathedral
+earlier in the browser for 4% of the street names at zoom 16, and the variants that did
+cost 13 to 30%. The placement is row `c` above (the size term only); the points of
+interest's text is to go below the icon instead.
+
+## Points of interest: the name below the icon (December 17, 2026, night)
+
+The name of a point of interest is now centred below its icon, wrapped on up to three
+lines (`Label_place.wrap`, `poi_text`; README, "Name below the icon"). House numbers,
+places, streets and areas are unchanged. No map format change (manifest 13; the measures
+below read p12, manifest 12, built with the size term).
+
+**How measured.** Natively, with the browser's widths: `test_label_kept` (`vanish` for
+groups 1 and 2 and the street names, `count`, `trace` of the Opéra and of Notre-Dame in
+fresh 900×600 views at every quarter from 14.5 to 18), the 18 views of central Paris of
+"Landmarks: measured with the browser's widths". The widths of the wrapped names were
+measured by the page itself (`__map.labelMeasure([[cls, text], ...])`, new: the sizes of
+texts as the atlas gives them, a text of several lines as one image): the names that
+wrap at N characters (`test_label_kept wraps MAP N WIDTHS`: 20,673 to 6,186 names for N
+= 10 to 24) added to the table of one-line widths (`WIDTHS_FILE`, a newline written
+`\n`), one table per N; 0 texts missing in every row. `POI_WRAP=N` and `POI_LINES=N`
+set the rule in the tool (0: one line, no limit); the two-boxes, one-box and icon-only
+variants were knobs of `Label_place` during the measure, removed since
+(`kept-blocked` of the rows but `c` and "final" attributed with the box spanning icon and
+text: an approximation of the blockers only; the placements are exact).
+
+| text | lines | boxes | icon alone | g1 drops | g1 placed | g2 drops | g2 placed | streets z15 | z16 | z18 | kept-blocked | Opéra | Notre-Dame |
+|:--|:--|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|:--|:--|
+| right (`c`, before) | 1 | 1 | no | 676 | 2146 | 705 | 3300 | 1155 | 1015 | 354 | 722 | 17.5–18 | 16.25–18 |
+| below | 1 | 2 | no | 579 | 1877 | 712 | 2995 | 1155 | 1015 | 354 | 870 | 16.5–18 | 16.75–18 |
+| below | 1 | 1 | no | 478 | 1502 | 649 | 2629 | 1155 | 1015 | 354 | 997 | 16.5–18 | 16.75–18 |
+| below | 1 | 2 | yes | 1170 (424) | 7571 (1488) | 1780 (447) | 11827 (2220) | 1155 | 1015 | 354 | 223 | 14.5–18 | 15.5–18 |
+| below, 10 a line | ≤ 3 | 2 | no | 643 | 2219 | 745 | 3447 | 1155 | 1015 | 354 | 963 | 16.25–18 | 17–18 |
+| **below, 12 a line (final)** | ≤ 3 | 2 | no | 666 | 2269 | 733 | 3349 | 1155 | 1015 | 354 | 1025 | 16.25–18 | 17–18 |
+| below, 14 a line | ≤ 3 | 2 | no | 654 | 2168 | 746 | 3347 | 1155 | 1015 | 354 | 939 | 16.5–18 | 17–18 |
+| below, 12 a line | ≤ 3 | 1 | no | 575 | 1930 | 697 | 3010 | 1155 | 1015 | 354 | 954 | 16.25–18 | 17–18 |
+| below, 10 a line | ≤ 3 | 2 | yes | 1184 (502) | 7504 (1869) | 1754 (490) | 11472 (2683) | 1155 | 1015 | 354 | 205 | 14.5–18 | 15.5–18 |
+| below, 12 a line | ≤ 3 | 2 | yes | 1178 (541) | 7437 (1907) | 1766 (470) | 11518 (2587) | 1155 | 1015 | 354 | 198 | 14.5–18 | 15.5–18 |
+| below, 14 a line | ≤ 3 | 2 | yes | 1174 (506) | 7464 (1748) | 1800 (475) | 11588 (2586) | 1155 | 1015 | 354 | 209 | 14.5–18 | 15.5–18 |
+| below, 10 a line | any | 2 | no | 632 | 2186 | 752 | 3474 | 1155 | 1015 | 354 | 993 | 16.25–18 | 17–18 |
+| below, 12 a line | any | 2 | no | 641 | 2203 | 737 | 3373 | 1155 | 1015 | 354 | 988 | 16.25–18 | 17–18 |
+| below, 14 a line | any | 2 | no | 637 | 2126 | 743 | 3373 | 1155 | 1015 | 354 | 967 | 16.5–18 | 17–18 |
+| below, 16 a line | any | 2 | no | 655 | 2063 | 794 | 3336 | 1155 | 1015 | 354 | 987 | 16.5–18 | 17–18 |
+| below, 18 a line | any | 2 | no | 635 | 2029 | 765 | 3249 | 1155 | 1015 | 354 | 1047 | 16.5–18 | 17–18 |
+| below, 20 a line | any | 2 | no | 605 | 1971 | 761 | 3174 | 1155 | 1015 | 354 | 904 | 16.5–18 | 17–18 |
+| below, 24 a line | any | 2 | no | 609 | 1933 | 721 | 3054 | 1155 | 1015 | 354 | 954 | 16.5–18 | 17–18 |
+
+"Icon alone": when the name does not fit, the icon placed alone if its own box is free.
+Its drops and placements count a point of interest shown with its icon alone as placed;
+in brackets, counted as not placed (its name gone). The rows of 12, 16 and 20 a line
+with the icon alone and no line limit (not shown) are within 2% of those above. The
+first chain is placed first: its street names are the same in every row.
+
+**Choices.**
+
+- *Two boxes* (the icon's, the text's, each with its padding), not one spanning both:
+  11 to 25% more placed than the one-box rows; those have 5 to 17% fewer drops, having
+  fewer placed to lose.
+- *Wrapped*, not one line: one line below places 13% fewer of group 1 and 9% fewer of
+  group 2 than the text on the right; wrapped at 12, 6% and 1.5% more.
+- *12 characters a line, at most 3 lines*: 10, 12 and 14 are within 2 to 4% of each
+  other, with no consistent sign across the two groups (12 places the most of group 1,
+  10 the most of group 2); 12 kept, the middle one and the simulation's starting point.
+  The three were not compared on screenshots (only 12 was drawn). Without a line limit,
+  16 to 24 a line place 3 to 9% fewer of group 1 than 14, drops within 5%.
+- *At most 3 lines, the lines widened to fit, no ellipsis*: of the 18,336 names that
+  wrap at 12 (central Paris table), 2,825 (15%) would need 4 or more lines; they are
+  wrapped again at the narrowest width giving 3 (widest line: median 15, 90th percentile
+  20, at most 37 characters). Better than no limit (3% more placed in group 1, 0.7% fewer
+  in group 2, kept-blocked 3.5% lower, both attributed with the spanning box) and the
+  whole name is kept; an ellipsis would cut 15%
+  of the wrapped names (not measured).
+- *No icon alone*: with it, 3.3 times as many points of interest are placed, most of
+  them without their name (5,530 and 8,931 placements with the icon alone over the
+  views, groups 1 and 2). Counted by their names: fewer shown (1,907 against 2,269 in
+  group 1, 2,587 against 3,349 in group 2), and fewer names lost while zooming in (541
+  against 666, 470 against 733). The landmarks' ranges (14.5 and 15.5) count a landmark
+  shown with its icon alone. A trade (more icons, fewer names) and a change of the map's
+  look rather than a fix: left out, as by default (`Label_place` places a point of
+  interest with its two boxes or not at all); a rule per group or zoom would need its
+  own measure.
+- *Line spacing 1.15 font sizes, no gap under the icon* (`Label_place.line_em`,
+  `icon_gap`): the text's image has 1.5 font sizes of height for one line and its own
+  margin; checked on the screenshots at dpr 1 and 2.625 (no overlap of icon and text,
+  the lines read as one name).
+- *One image of several lines* (one atlas entry: class and text with its newlines), not
+  one per line: one key, one quad, one fade, the eviction unchanged. Paris z17
+  (Châtelet, 1280×800): 401 → 385 atlas entries (fewer names placed of more lines),
+  31.7% → 33.6% of the atlas's height in shelves (+6%); the worker's images, 2.18 MB of
+  RGBA sent with the result (not counted before). Images of more heights make more
+  shelves: on Luxembourg (`web/data`, the smoke test's four street views at 16.6, fresh
+  pages) a view alone takes 111 to 161 rows of the atlas (25 to 125 before), the four in
+  turn 298 (300 before); the smoke test's small atlas for its eviction case grows from 200
+  rows (now emptied twice) to 280 (one shelf evicted, never emptied; 272 to 288 alike). One image per line would add an
+  entry and a quad per extra line (433 of the 864 points of interest in view in the
+  screenshots below at dpr 1 have a name of several lines).
+
+**Notre-Dame from 17, not 16.25**: its name is three lines ("Cathédrale / Notre-Dame /
+de Paris"), 50 pixels below the icon, over the quai de Montebello and the promenade
+Maurice Carême, labels of the first chain placed first (`trace`, 16.25 to 16.75). The Opéra Garnier now from 16.25 (17.5
+before): its name, two short lines, fits between the rues Scribe and Halévy.
+
+**In the browser** (release sites of 7313ed1, before, and of this tree, after; p12; five
+places, zooms 15.5 to 18 by halves, dpr 1 at 900×600 and 2.625 at 450×450; labels from
+`__map.labels()`, in view): labels 2,501 → 2,526 at dpr 1 and 1,031 → 1,035 at 2.625,
+points of interest 833 → 864 and 349 → 357, of which 433 and 160 are of several lines.
+The Opéra from 16.5 at dpr 1 (17.5 before) and from 16 at 2.625 (17.5 before); Notre-Dame
+from 17 (16.5 before), at both. The worker (`labelworker=1`, and with
+`labelworkercheck=1`) places the same labels as the page at Paris z17, before and after
+(259 after, the same texts at the same places, twice each); the result 457,536 →
+454,848 bytes, 401 → 385 images.
+
+**CPU.** Placement, natively, 8 views of Paris (zooms 15.5 to 18.5, 1280×800), best of 5,
+two runs: first chain 81.4 and 75.5 ms before, 73.2 and 73.0 after (the same work:
+noise); second chain 65.0 and 60.2 ms before, 71.0 and 71.9 after (+9 to +19%: two boxes
+a point of interest to test and to add, and taller texts measured). Benchmarks
+`paris-pan` and `paris-zoom` (warm, 1280×800, SwiftShader: frame times of several
+hundred milliseconds, not comparable), two rounds alternating before and after, the
+labels' CPU per frame p50 / p95 in ms: pan, worker off, 4 / 6.7 and 4 / 6.7 before, 4 /
+6.3 and 4 / 6.7 after; worker on, 0.1 / 4.0 and 0 / 4.2 before, 0 / 4.1 and 0.1 / 4.0
+after; zoom, worker off, 1.7 / 9.1 and 1.0 / 9.0 before, 2.9 / 9.1 and 2.2 / 9.2 after;
+worker on, 0.7 / 2.9 and 0.7 / 3.4 before, 0.8 / 3.1 and 0.8 / 2.9 after. The zoom
+again after the fix below (the machine busier: frames of 0.3 to 1.5 s): worker off, 5.2
+/ 17.3 and 0.9 / 9.2 before, 5.1 / 13.4 and 1.4 / 8.4 after; worker on, 0.9 / 4.1 and 0.7
+/ 3.2 before, 0.8 / 3.5 and 0.7 / 3.1 after. No visible regression; the zoom's median
+without the worker 0.5 to 1.2 ms higher in three of the four pairs, the same in the
+fourth. The page's own placement jobs (worker off,
+`paris-pan`): 24 and 19 jobs before, 16 and 17 after; their work 26 and 32 ms p50 (50
+and 59 p95) before, 40 and 37 (76 and 83) after, sliced over 6 to 7 frames before, 9
+after (p50): about 25 to 50% more work a job, spread over more frames (the frame's label
+CPU unchanged, above); with the worker, none on the page. Over both runs the atlas was
+emptied 1 to 2 times on the zoom path after, 0 to 3 before; shelves evicted 1 to 13
+after, 5 to 12 before.
+
+**Found by the smoke test** (zoom-out case): the boxes of the pass that hides labels
+while zoomed out below the step shown, and of `__map.labelOverlaps()`
+(`Label_layer.item_boxes`, y up), had the text above the icon: 4 pairs of labels
+counted overlapping at the new step (Luxembourg, the city's name and the
+"Biergerzentrum" below it, placed apart), and the hiding judged on wrong boxes. Fixed
+(the boxes of `Label_place.poi_boxes`, y down, turned over; the same for the contour
+numbers' test against a point of interest): 0 pairs in 8 runs, both paths. The browser
+figures above were taken before the fix, on settled views, where the pass does not run;
+the `paris-zoom` benchmark was run again after it (below).
+
+**Checked since**: the client's placement after the smoke test's zoom-out (Luxembourg,
+`__map.labelDump()`, names with newlines written `\n`) placed again natively
+(`test_label_kept replay`): 0 steps or chains differ, two boxes a point of interest. A
+word ending with a hyphen and longer than a line, followed by another word, made an
+empty line ("Informations-", "", " und"): fixed (no name of the central Paris table is
+affected, so the measures above stand), with cases in `test_labels`.

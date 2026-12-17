@@ -434,7 +434,18 @@ let label_text ~cat ~name tags =
 
 let group_zoom = function 1 -> 14. | 2 -> 15.5 | _ -> 17.
 
-let priority ~cat ~group ~named ~area_m2 =
+(* The size term: 1,000 a doubling of the area on the ground from 1,000 square metres,
+   at most 6,000 (64,000 square metres). Until December 17, 2026, [16 log2] of the area
+   in square Mercator metres, at most 499: within its rank, and a large building came
+   after a node of a category ranked before it that it holds (the Opéra Garnier after
+   its library-museum, a node inside it). The term lets an area pass up to six ranks of
+   its group: from 2,000 square metres, one; 8,000, three; 64,000, six (the Opéra,
+   10,200 square metres: 3,350, its library-museum's rank and 350 more). *)
+let size_unit = 1000.
+let size_from_m2 = 1000.
+let size_max = 6000
+
+let priority ~cat ~group ~named ~ground_m2 =
   (* Rank in its group: its index less that of the group's first category. *)
   let first = ref cat in
   while !first > 0 && categories.(!first - 1).group = categories.(cat).group do
@@ -442,7 +453,9 @@ let priority ~cat ~group ~named ~area_m2 =
   done;
   let rank = cat - !first in
   let size =
-    if area_m2 >. 1. then min 499 (int_of_float (Float.log2 area_m2 *. 16.))
+    if ground_m2 >. size_from_m2 then
+      min size_max
+        (int_of_float (size_unit *. Float.log2 (ground_m2 /. size_from_m2)))
     else 0
   in
   900_000 - (group * 100_000) - (rank * 1_000)

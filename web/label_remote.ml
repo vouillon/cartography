@@ -67,6 +67,7 @@ type t = {
       (** The first time of each step (epoch ms), for {!stats}. *)
   mutable images_ms : float;  (** The worker's, as it reports. *)
   mutable images : int;
+  mutable image_bytes : float;  (** Of the images the worker sent (RGBA). *)
   mutable draw_ms : float;  (** The worker's, as it reports. *)
   mutable drawn : int;
   mutable state : state;
@@ -186,11 +187,10 @@ let read t e =
 let reach e =
   match e.cand with
   | Some (c : P.candidate) ->
-      if c.icon >. 0. then c.width +. c.icon else c.width /. 2.
+      P.reach ~icon:c.icon ~width:c.width ~height:c.height
   | None ->
       let g f = f64 e.raw.meta ((fields * e.q) + f) in
-      let width = g 8 and icon = g 13 in
-      if icon >. 0. then width +. icon else width /. 2.
+      P.reach ~icon:(g 13) ~width:(g 8) ~height:(g 9)
 
 let frame_read_ms t = t.read_frame_ms
 let set_on_drawn t f = t.on_drawn <- f
@@ -555,6 +555,7 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
       atlas_gen_sent = -1;
       images_ms = 0.;
       images = 0;
+      image_bytes = 0.;
       timeline = [];
       draw_ms = 0.;
       drawn = 0;
@@ -659,6 +660,16 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
                      mark t "images";
                      t.images_ms <- t.images_ms +. to_float (field d "ms");
                      t.images <- t.images + to_int (field d "n");
+                     (let bufs : Js.Unsafe.any Js.js_array Js.t =
+                        Js.Unsafe.get d (Js.string "bufs")
+                      in
+                      for i = 0 to bufs##.length - 1 do
+                        t.image_bytes <-
+                          t.image_bytes
+                          +. to_float
+                               (Js.Unsafe.get (Js.Unsafe.get bufs i)
+                                  (Js.string "byteLength"))
+                      done);
                      t.on_offer d;
                      t.on_change ()
                  | "drawn", _ ->
@@ -758,6 +769,7 @@ let stats t =
              (Array.of_list (List.map (fun (k, v) -> (k, num v)) t.timeline)))
       );
       ("images", inj t.images);
+      ("imageBytes", num t.image_bytes);
       ("handleMs", num t.handle_ms);
       ("handleMaxMs", num t.handle_max_ms);
       ("readMs", num t.read_ms);

@@ -221,6 +221,56 @@ let test_chunk_format () =
    (hash tables and lists): random pairings of the ends of sparse way ids, directed or
    not, with repeated links, and faulty inputs (an end with two partners, a way linked
    to itself) raising the same error. *)
+(* The priorities of the points of interest (December 17, 2026): below 1,000,000, the
+   groups apart whatever the size term (each group's least priority, unnamed node of its
+   last category, above the next group's greatest, named area of 64,000 square metres
+   or more of its first), a large area some ranks ahead of a node of its group. *)
+let test_poi_priorities () =
+  let n = Poi_style.count in
+  let p cat ~named ~ground_m2 =
+    Poi_style.priority ~cat ~group:Poi_style.categories.(cat).group ~named
+      ~ground_m2
+  in
+  let group cat = Poi_style.categories.(cat).group in
+  let groups = List.sort_uniq compare (List.init n group) in
+  let range g =
+    let cats = List.filter (fun c -> group c = g) (List.init n Fun.id) in
+    ( List.fold_left min max_int
+        (List.map (fun c -> p c ~named:false ~ground_m2:0.) cats),
+      List.fold_left max min_int
+        (List.map (fun c -> p c ~named:true ~ground_m2:1e9) cats) )
+  in
+  let rec apart = function
+    | g :: (h :: _ as rest) -> fst (range g) > snd (range h) && apart rest
+    | _ -> true
+  in
+  let cat = Poi_style.index in
+  check "points of interest: priorities below 1,000,000, the groups apart"
+    (snd (range (List.hd groups)) < 1_000_000
+    && apart groups
+    && snd (range (List.nth groups (List.length groups - 1)))
+       > Label_style.classes.(Label_style.index "housenumber").base
+    && fst (range (List.nth groups (List.length groups - 1)))
+       > Label_style.classes.(Label_style.index "housenumber").base)
+    (String.concat "; "
+       (List.map
+          (fun g ->
+            let lo, hi = range g in
+            Printf.sprintf "group %d: %d to %d" g lo hi)
+          groups));
+  (* The Opéra Garnier (a theatre promoted, 10,200 square metres) after a rail station
+     node, before a museum node; an area of 1,000 square metres or less as a node; a
+     pharmacy node before a supermarket of 4,000 square metres. *)
+  let opera = p (cat "major_theatre") ~named:true ~ground_m2:10_200.
+  and museum = p (cat "museum") ~named:true ~ground_m2:0.
+  and station = p (cat "rail_station") ~named:true ~ground_m2:0. in
+  check "points of interest: a large area some ranks ahead of a node"
+    (opera > museum && opera < station
+    && p (cat "museum") ~named:true ~ground_m2:1_000. = museum
+    && p (cat "pharmacy") ~named:true ~ground_m2:0.
+       > p (cat "supermarket") ~named:true ~ground_m2:4_000.)
+    (Printf.sprintf "opera %d, museum %d, station %d" opera museum station)
+
 let test_chains () =
   let reference ?(directed = false) links =
     let open Line_merge in
@@ -4351,7 +4401,7 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
        (Array.init Poi_style.count (fun cat ->
             hn_p
             < Poi_style.priority ~cat ~group:Poi_style.categories.(cat).group
-                ~named:false ~area_m2:0.))
+                ~named:false ~ground_m2:0.))
      && List.for_all (fun ((_, p, _, _, _), _, _) -> p = hn_p) hn_rows)
     "";
   let cands_of keep is =
@@ -4370,6 +4420,7 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                 | -1 -> 0.
                 | k -> m.extras.icons.(k).icon_px
               in
+              let text = Label_place.poi_text ~icon b.text in
               let c =
                 {
                   Label_place.priority = b.priority;
@@ -4377,12 +4428,23 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                   id = b.id;
                   piece = b.piece;
                   cls = b.cls;
-                  text = b.text;
+                  text;
                   line;
                   width =
-                    (if b.text = "" then 0.
-                     else 7. *. float (String.length b.text));
-                  height = (if b.text = "" then 0. else st.size_px *. 1.5);
+                    (if text = "" then 0.
+                     else
+                       7.
+                       *. float
+                            (List.fold_left max 0
+                               (List.map String.length
+                                  (String.split_on_char '\n' text))));
+                  height =
+                    (if text = "" then 0.
+                     else
+                       st.size_px
+                       *. (1.5
+                          +. float (Label_place.line_count text - 1)
+                             *. Label_place.line_em));
                   padding = st.padding_px;
                   repeat = st.repeat_px;
                   max_angle = st.max_angle;
@@ -4560,12 +4622,22 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
             let overlap (a0, b0, a1, b1) (x0, y0, x1, y1) =
               a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1
             in
-            let bb = boxes b and pb' = Array.of_list (boxes p2) in
+            (* A point of interest's boxes (its icon's and its text's, which touch)
+               against the labels' and those of the others. *)
+            let bb = boxes b
+            and pb' =
+              Array.of_list
+                (List.concat_map
+                   (fun (q : Label_place.placed) ->
+                     List.map (fun bx -> (q.cand, bx)) q.boxes)
+                   (Array.to_list p2))
+            in
             Array.iteri
-              (fun i x ->
+              (fun i (qi, x) ->
                 if List.exists (overlap x) bb then incr overlaps;
                 for j = i + 1 to Array.length pb' - 1 do
-                  if overlap x pb'.(j) then incr overlaps
+                  let qj, y = pb'.(j) in
+                  if qj <> qi && overlap x y then incr overlaps
                 done)
               pb';
             (* No house number over a point of interest. *)
@@ -4584,11 +4656,27 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
               hn_boxes;
             (* No point of interest refused with only points of interest kept from the
                step below, of lower priority and of another class (category), in its
-               way: whatever the order, those are tried after it. *)
+               way: whatever the order, those are tried after it, unless one of their
+               class not kept outranks it (since December 17, 2026, the size term lets
+               the categories' priorities interleave). *)
             let z = Label_place.step_zoom ~base k in
             let ppu = Mercator.pixels_per_unit ~zoom:z in
             let on = Array.make (Array.length pcands) false in
             Array.iter (fun (q : Label_place.placed) -> on.(q.cand) <- true) p2;
+            let best_new = Hashtbl.create 64 in
+            Array.iteri
+              (fun i (c : Label_place.candidate) ->
+                let lo, hi = pzooms.(i) in
+                if
+                  c.icon > 0.
+                  && lo < z +. Label_place.step
+                  && hi > z
+                  && not !prev_pc.(i)
+                then
+                  match Hashtbl.find_opt best_new c.cls with
+                  | Some p when p >= c.priority -> ()
+                  | _ -> Hashtbl.replace best_new c.cls c.priority)
+              pcands;
             Array.iteri
               (fun i (c : Label_place.candidate) ->
                 let lo, hi = pzooms.(i) in
@@ -4598,15 +4686,17 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                   && lo < z +. Label_place.step
                   && hi > z
                 then begin
-                  let bx =
-                    Label_place.icon_box c (c.xs.(0) *. ppu) (-.c.ys.(0) *. ppu)
+                  let bxs =
+                    Label_place.poi_boxes c (c.xs.(0) *. ppu) (-.c.ys.(0) *. ppu)
                   in
-                  if not (List.exists (overlap bx) bb) then begin
+                  let hits l =
+                    List.exists (fun bx -> List.exists (overlap bx) l) bxs
+                  in
+                  if not (hits bb) then begin
                     let meet =
                       List.filter
                         (fun (q : Label_place.placed) ->
-                          pcands.(q.cand).icon > 0.
-                          && List.exists (overlap bx) q.boxes)
+                          pcands.(q.cand).icon > 0. && hits q.boxes)
                         (Array.to_list p2)
                     in
                     if
@@ -4626,7 +4716,12 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                       else if
                         List.for_all
                           (fun (q : Label_place.placed) ->
-                            pcands.(q.cand).cls <> c.cls)
+                            let cq = pcands.(q.cand).cls in
+                            cq <> c.cls
+                            &&
+                            match Hashtbl.find_opt best_new cq with
+                            | Some p -> p <= c.priority
+                            | None -> true)
                           meet
                       then incr kept_other
                   end
@@ -5563,6 +5658,7 @@ let () =
   test_layering ();
   test_clip_lines ();
   test_chains ();
+  test_poi_priorities ();
   Array.iteri
     (fun i pbf ->
       if i > 0 then

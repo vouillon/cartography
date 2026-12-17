@@ -264,17 +264,47 @@ let set_dpr t dpr =
     true
   end
 
-(* The image of a label, device pixels: the text, the halo on both sides and a pixel of
-   margin; height 1.5 times the font size (accents, descenders, CJK) plus the halo. *)
-let pixel_size t ~cls text_w =
-  let s = t.styles.(cls) in
-  let halo = s.halo_px *. t.dpr in
+(* The image of a label, device pixels: the text (its widest line), the halo on both
+   sides and a pixel of margin; height 1.5 times the font size (accents, descenders, CJK)
+   plus the halo, and [Label_place.line_em] times it a line after the first (a point of
+   interest's name of several lines, [Label_place.wrap]). Also the page's worker's. *)
+let block_px (s : Map_labels.style) ~dpr ~lines text_w =
+  let halo = s.halo_px *. dpr in
   let w = int_of_float (Float.ceil (text_w +. (2. *. halo) +. 2.)) in
   let h =
     int_of_float
-      (Float.ceil ((s.size_px *. t.dpr *. 1.5) +. (2. *. halo) +. 2.))
+      (Float.ceil
+         (s.size_px *. dpr
+          *. (1.5 +. (float (lines - 1) *. Label_place.line_em))
+         +. (2. *. halo) +. 2.))
   in
   (w, h)
+
+let pixel_size t ~cls ?(lines = 1) text_w =
+  block_px t.styles.(cls) ~dpr:t.dpr ~lines text_w
+
+(* A text's width, its widest line's, with [f] a line's. *)
+let widest f text =
+  if not (String.contains text '\n') then f text
+  else
+    List.fold_left
+      (fun a l -> Float.max a (f l))
+      0.
+      (String.split_on_char '\n' text)
+
+(* A lower bound of a text's width, device pixels: every ASCII alphanumeric glyph in
+   sans-serif is well above 0.18 em even in narrow fonts (Arial 'i'/'l' is 0.222 em). *)
+let least_width (s : Map_labels.style) ~dpr text =
+  widest
+    (fun l ->
+      let n = ref 0 in
+      for i = 0 to String.length l - 1 do
+        let c = Char.code (String.unsafe_get l i) in
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        then incr n
+      done;
+      float !n *. s.size_px *. dpr *. 0.18)
+    text
 
 let set_font t cls =
   let f = font t cls in
@@ -283,9 +313,13 @@ let set_font t cls =
     t.font <- f
   end
 
-let text_width t ~cls text =
+let rec text_width t ~cls text =
   match Pair_tbl.find_opt t.widths (cls, text) with
   | Some w -> w
+  | None when String.contains text '\n' ->
+      let w = widest (text_width t ~cls) text in
+      Pair_tbl.replace t.widths (cls, text) w;
+      w
   | None ->
       let t0 = now () in
       set_font t cls;
@@ -296,32 +330,28 @@ let text_width t ~cls text =
       t.measure_ms <- t.measure_ms +. (now () -. t0);
       w
 
+let text_px t ~cls text =
+  pixel_size t ~cls
+    ~lines:(Label_place.line_count text)
+    (text_width t ~cls text)
+
 let set_width t ~cls text w =
   if not (Pair_tbl.mem t.widths (cls, text)) then
     Pair_tbl.replace t.widths (cls, text) w
 
 let size t ~cls text =
-  let w, h = pixel_size t ~cls (text_width t ~cls text) in
+  let w, h = text_px t ~cls text in
   (float w /. t.dpr, float h /. t.dpr)
 
 let min_size t ~cls text =
-  match Pair_tbl.find_opt t.widths (cls, text) with
-  | Some tw ->
-      let w, h = pixel_size t ~cls tw in
-      (float w /. t.dpr, float h /. t.dpr)
-  | None ->
-      let s = t.styles.(cls) in
-      let n = ref 0 in
-      for i = 0 to String.length text - 1 do
-        let c = Char.code (String.unsafe_get text i) in
-        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
-        then incr n
-      done;
-      (* Conservative lower bound: every ASCII alphanumeric glyph in sans-serif is well
-         above 0.18 em even in narrow fonts (Arial 'i'/'l' is 0.222 em). *)
-      let min_tw = float !n *. s.size_px *. t.dpr *. 0.18 in
-      let w, h = pixel_size t ~cls min_tw in
-      (float w /. t.dpr, float h /. t.dpr)
+  let lines = Label_place.line_count text in
+  let tw =
+    match Pair_tbl.find_opt t.widths (cls, text) with
+    | Some tw -> tw
+    | None -> least_width t.styles.(cls) ~dpr:t.dpr text
+  in
+  let w, h = pixel_size t ~cls ~lines tw in
+  (float w /. t.dpr, float h /. t.dpr)
 
 let begin_pass t = t.pass <- t.pass + 1
 let fitting h s = s.sh >= h && s.sh * 4 <= h * 5
@@ -402,21 +432,43 @@ let draw_text (c : Js.Unsafe.any) ~font ~halo text ~x0 ~y0 ~w ~h ~cw ~ch =
   call "clip" [||];
   set c "font" (str font);
   set c "textBaseline" (str "middle");
-  set c "textAlign" (str "left");
   set c "direction" (str "inherit");
   set c "lineJoin" (str "round");
-  let x = num (float x0 +. halo +. 1.)
-  and y = num (float y0 +. (float h /. 2.)) in
+  (* One line: from the left margin, centred vertically. Several (a point of interest's
+     name): each centred, the first in the place of one line's, the others
+     [Label_place.line_em] font sizes apart (the size from the image's height,
+     {!block_px}). *)
+  let lines =
+    match String.split_on_char '\n' text with
+    | [ l ] ->
+        set c "textAlign" (str "left");
+        [ (l, float x0 +. halo +. 1., float y0 +. (float h /. 2.)) ]
+    | ls ->
+        set c "textAlign" (str "center");
+        let n = List.length ls in
+        let em =
+          (float h -. (2. *. halo) -. 2.)
+          /. (1.5 +. (float (n - 1) *. Label_place.line_em))
+        in
+        List.mapi
+          (fun k l ->
+            ( l,
+              float x0 +. (float w /. 2.),
+              float y0 +. halo +. 1.
+              +. (em *. (0.75 +. (float k *. Label_place.line_em))) ))
+          ls
+  in
+  let each f = List.iter (fun (l, x, y) -> f (str l) (num x) (num y)) lines in
   if halo >. 0. then begin
     set c "lineWidth" (num (2. *. halo));
     set c "strokeStyle" (str "#0f0");
     set c "fillStyle" (str "#0f0");
-    call "strokeText" [| str text; x; y |];
-    call "fillText" [| str text; x; y |]
+    each (fun l x y -> call "strokeText" [| l; x; y |]);
+    each (fun l x y -> call "fillText" [| l; x; y |])
   end;
   set c "globalCompositeOperation" (str "lighter");
   set c "fillStyle" (str "#f00");
-  call "fillText" [| str text; x; y |];
+  each (fun l x y -> call "fillText" [| l; x; y |]);
   call "restore" [||]
 
 (* Into the canvas at [(x0, y0)], clipped to the entry's rectangle. Also clears the 1 px
@@ -884,7 +936,7 @@ let get_icon t i =
           Some e)
 
 let fits t ~cls text =
-  let w, h = pixel_size t ~cls (text_width t ~cls text) in
+  let w, h = text_px t ~cls text in
   w <= t.aw && h <= t.ah / 4
 
 let find t ~cls text =
@@ -899,7 +951,7 @@ let get t ~cls text =
   | Some e -> Some e
   | None when is_waiting t ~cls text -> None
   | None -> (
-      let w, h = pixel_size t ~cls (text_width t ~cls text) in
+      let w, h = text_px t ~cls text in
       match alloc t w h with
       | None -> None
       | Some (s, x, y) when Option.is_some t.drawer ->

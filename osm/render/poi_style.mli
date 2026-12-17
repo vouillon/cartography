@@ -87,10 +87,15 @@ val label_text : cat:int -> name:string -> (String.t * string) list -> string
 val group_zoom : int -> float
 (** The zoom a group shows from: 14, 15.5, 17. *)
 
-val priority : cat:int -> group:int -> named:bool -> area_m2:float -> int
-(** The order of the placement's second pass (higher first): by group, the
-    category's rank in it, named before unnamed, then the area ([0.] for a
-    node), below 1,000,000. *)
+val priority : cat:int -> group:int -> named:bool -> ground_m2:float -> int
+(** The order of the placement's second pass (higher first):
+    [900,000 - 100,000 group - 1,000 rank], the rank the category's in its
+    group, [+ 500] if named, [+ 1,000 log2 (ground_m2 / 1,000)] between 0 and
+    6,000 for an area of [ground_m2] square metres on the ground ([0.] for a
+    node). A large area passes a few ranks of its group (64,000 square metres:
+    six), never a group: the groups' ranges are apart (group 1, 782,000 to
+    806,500; group 2, from 669,000 to 706,500; group 3, below 606,500 and above
+    the house numbers' 100,000). *)
 
 (** {1 Sets of label chunks}
 
