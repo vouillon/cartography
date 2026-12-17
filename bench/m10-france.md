@@ -9653,12 +9653,14 @@ database. "Main" is the page placing its labels (the default), "worker" the wasm
 
 In short: the long frames of zooms were the text atlas's drawing (2 to 8 ms a text at a
 ratio of 2.625), on both paths; with the worker drawing the images, the page's label
-time per frame is at most 2.6 to 5 ms unthrottled (phone viewport) and the page,
-throttled 4×, drops fewer frames than the main path. The price: first labels 25 to 60
+time per frame is at most 1.3 to 5.1 ms unthrottled on a quiet machine (14 to 21 ms
+on the main path) and the page, throttled 4× on the phone viewport, drops fewer frames
+than the main path (in total; not in every round on a loaded machine). The price: first labels 25 to 60
 ms later from the network, 100 to 140 ms from the store (an image round trip), and
 glyph edges a few pixels different. The default path draws exactly as before (0 pixels
 differ from 80dbde4 at eight views); its loader now reads the view's label chunks after
-its geometry, as the worker does.
+its geometry, as the worker does, which shows its first labels 50 to 75 ms later on a
+fresh page from the network (the same from the store).
 
 ### Where the long frames of a zoom came from
 
@@ -9794,7 +9796,7 @@ The wasm worker dropped fewer frames than the main path in 10 of the 12 rounds (
 812 against 1,654), more in two (114 against 44 on the first warm Luxembourg round, 79
 against 63 on the first cold Paris one), and its median worst frame is longer once
 (warm Luxembourg, 83 against 67 ms). Its label CPU per frame is about half the main
-path's, its maximum a quarter to a third, in every bench. So the acceptance holds on
+path's, its maximum a quarter to two fifths, in every bench. So the acceptance holds on
 the clean run of the earlier table and on the totals here, not round by round on a
 loaded machine.
 
@@ -9892,14 +9894,34 @@ against 24 to 28 and 44 to 58 on the main path; see below), and the zoom throttl
 (no difference beyond the rounds' spread). The js worker is as good as the wasm one on
 the page's side (the page's work is the same), slower to start (above).
 
+Unthrottled on a quiet machine (load average 1 to 3, one round, `benchdetail=1`), the
+page's label CPU per frame, mean / p95 / max (ms), frames dropped:
+
+| | main | worker |
+| :-- | :-- | :-- |
+| laptop, z17 pan | 1.58 / 4.7 / 20.8, 0 | 0.32 / 2.4 / 4.4, 0 |
+| laptop, zoom 14 to 18 | 2.85 / 5.7 / 14.3, 0 | 1.11 / 2.3 / 5.1, 1 |
+| phone viewport, Paris zoom (warm) | 1.74 / 7.8 / 19.5, 0 | 0.33 / 0.8 / 2.1, 0 |
+| phone viewport, Luxembourg zoom (warm) | 0.79 / 4.5 / 14.1, 0 | 0.23 / 0.6 / 1.3, 0 |
+
+The worker's longest label frame: 4.4 and 5.1 ms on the laptop (the layout of labels and
+fades, up to 2.9 ms, a result's application up to 1.2, a chunk's read up to 1.2), 1.3
+and 2.1 on the phone viewport, against 14 to 21 ms on the main path (placement up to
+20.7, the atlas's drawing and readback up to 18 and 16). A result's handling at most 0.4
+ms on the phone viewport. The 19 to 21 ms maxima of the worker in the table above are
+the load's (40).
+
 The worst frames of the z17 pan throttled 4×, with the breakdown (`benchdetail=1`, one
 more round each, load 10 to 14; that round: main 223 frames dropped, worker 24): with
 the worker, the five longest label frames (31 to 38 ms) are a result applied (7 to 14
 ms, the frame budget cannot split one result), the layout of the labels and fades (7 to
-15 ms, the same work as on the main path) and the contour labels (6 to 10 ms); on the
+15 ms, the same work as on the main path) and 6 to 10 ms not in the breakdown's parts
+(the contour labels' placement among them, inferred: the remainder is not a clean
+measure, it is negative in one of the main path's frames); on the
 main path (36 to 55 ms) the atlas's drawing and readback (8 to 18 ms), the layout (15 to
-21 ms) and the placement. Throttled 4×, the 14 ms of a result's application are about
-3.5 ms unthrottled, the brief's bound of about 4 ms.
+21 ms) and the placement. Throttled 4×, the 14 ms of a result's application would be
+about 3.5 ms unthrottled (inferred; measured unthrottled on the laptop's pans: at most
+3 ms).
 
 ### Start-up
 
@@ -9958,21 +9980,23 @@ Two to three points fewer frames with the view's labels complete during the pan,
 same time to complete them after it, the same chunks read, the same labels drawn on
 average (595 against 600, 156 against 156).
 
-Fresh pages, main against base, 3 rounds, with the machine loaded (load average 38 to
-42: the times are three to four times those above; only the comparison holds): first
-labels (median)
+Fresh pages, main against base (80dbde4), 3 rounds, at a load average of 2: first
+labels and map complete (median, ms)
 
 | | Paris z14 | Paris z17 | Paris z19 | Luxembourg-Ville z17 |
 | :-- | :-- | :-- | :-- | :-- |
-| network, main | 2,458 | 1,637 | 1,628 | 1,349 |
-| network, base | 2,690 | 1,523 | 1,360 | 1,276 |
-| store, main | 2,216 | 874 | 1,074 | 875 |
-| store, base | 2,000 | 920 | 1,052 | 916 |
+| network, main | 464 | 329 | 335 | 299 |
+| network, base | 390 | 278 | 287 | 245 |
+| store, main | 394 | 193 | 213 | 178 |
+| store, base | 400 | 194 | 210 | 175 |
+| map complete, network, main / base | 248 / 267 | 179 / 175 | 162 / 159 | 168 / 207 |
+| map complete, store, main / base | 266 / 282 | 127 / 131 | 133 / 134 | 131 / 151 |
 
-Base read 4 to 40 label chunks before the view's geometry from the network (18 to 31 at
-Paris z14 from the store), main none. From the network the main path's first labels
-came 70 to 270 ms later at three views (230 ms sooner at Paris z14), when the geometry
-is slow to come: the cost of the order; from the store, within the rounds' spread.
+Base read 4 to 40 label chunks before the view's geometry, main none. The default path's
+first labels come 50 to 75 ms later from the network (here a local server: the label
+chunks wait for the geometry's), the same from the store; the map is complete as soon
+or sooner. The same at a load of 40 (times three to four times longer): 70 to 270 ms
+later at three views, 230 ms sooner at Paris z14.
 
 ### Contour labels
 
@@ -9999,7 +10023,9 @@ default.
 
 ### Tests
 
-On the final code (860a1cd), each under `capped 3G`, load average 16 to 50:
+On 860a1cd (the label code as it stays; since, only the bench hook's `benchdetail`,
+3a821fe, on which `dune build`, `dune test --force` and `smoke.sh` passed again, 0, 0
+and 0), each under `capped 3G`, load average 16 to 50:
 `dune build` 0, `dune test --force` 0, `web/test/smoke.sh` 0 (with
 `luxembourg-m9-evict-worker`: 6 evictions, no reset, 290 images drawn by the worker),
 `web/test/chunks.sh` 0 (`order`: 0 label chunks read before the view's geometry on
