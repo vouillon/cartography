@@ -3,51 +3,106 @@ open Map_format
 module P = Label_place
 module Int_tbl = Hashtbl.Make (Int)
 
+(* The new candidates of one result, as received: read when first needed. *)
+type raw = {
+  meta : Typed_array.float64Array Js.t;  (** [fields] floats each. *)
+  texts : Js.js_string Js.t Js.js_array Js.t;
+  xy : Typed_array.float64Array Js.t;
+}
+
+type entry = {
+  raw : raw;
+  q : int;  (** Its index in [raw]. *)
+  xy_at : int;  (** Its first coordinate in [raw.xy]. *)
+  mutable cand : P.candidate option;  (** Once read. *)
+}
+
 type result = {
+  gen : int;
   key : int list;
   base : float;
   k : int;
   dpr : float;
-  own_cands : P.candidate array;
+  own : entry array;
   own_placed : P.placed array;
-  poi_cands : P.candidate array;
+  pois : entry array;
   poi_placed : P.placed array;
   placed : int;
-  pois : int;
+  pois_placed : int;
   candidates : int;
   poi_candidates : int;
 }
 
+type state = Starting | Ready | Failed of string
+
+type pre = {
+  w : Js.Unsafe.any;
+  started : float;
+  mutable ready_at : float;  (** When its first message came (nan: not yet). *)
+  mutable urls : Js.Unsafe.any;  (** The scripts and code it loaded. *)
+  mutable early_error : string option;
+}
+
 type t = {
   worker : Js.Unsafe.any;
+  pre : pre;
   m : Map_manifest.t;
   store : Store.t option;
-  rows : P.candidate Int_tbl.t Int_tbl.t;
+  rows : entry Int_tbl.t Int_tbl.t;
       (** The candidates the worker sent, by chunk and row. *)
   recs_sent : bool array;
   on_change : unit -> unit;
   on_width : cls:int -> string -> float -> unit;
-  mutable inited : bool;
+  mutable on_drawn : Js.Unsafe.any -> unit;
+      (** Images the worker drew for the page's atlas. *)
+  mutable draw_ms : float;  (** The worker's, as it reports. *)
+  mutable drawn : int;
+  mutable state : state;
   mutable key : int list option;  (** Sent. *)
   mutable zoom : float;
   mutable dpr : float;
   mutable ah : int;
   mutable pages_ok : bool;
-  mutable want : (int list * bool * float * float * int) option;
+  mutable map_ok : bool;
+  mutable want : (int list * bool * bool * float * float * int) option;
       (** Asked before the worker was ready. *)
-  mutable result : result option;
+  mutable first_want : float;  (** When the page first asked (nan: not yet). *)
+  mutable gen : int;  (** View messages sent (the worker counts them too). *)
+  mutable reset_gen : int;
+      (** The view message that last changed the ratio or the atlas height:
+          results of before are dropped. *)
+  mutable result : (unit -> result) option;
+  mutable superseded : int;
+      (** Results replaced by a newer one before a frame took them. *)
   mutable worker_stats : Js.Unsafe.any;
-  created : float;
+  mutable last_heard : float;
+  mutable ping_at : float;  (** A ping unanswered since (nan: none). *)
+  mutable last_check : float;
   mutable ready_ms : float;  (** From [new Worker] to its first message. *)
   mutable init_ms : float;  (** The worker reading the manifest. *)
+  mutable inited_at : float;
   mutable views : int;
   mutable results : int;
-  mutable handle_ms : float;  (** Main thread, handling the results. *)
+  mutable stale : int;  (** Results dropped (of an older ratio or atlas). *)
+  mutable handle_ms : float;  (** Main thread, receiving the results. *)
   mutable handle_max_ms : float;
+  mutable read_ms : float;  (** Main thread, reading candidates. *)
+  mutable read_max_ms : float;  (** In one frame ({!end_frame}). *)
+  mutable read_frame_ms : float;
   mutable new_cands : int;
+  mutable read_cands : int;
   mutable result_bytes : float;
 }
 
+let fields = 16
+
+(* The worker answers a ping within its slice of 8 ms; a page asking for labels that
+   heard nothing for [ping_after_ms] pings it, and gives up after [dead_ms] without an
+   answer. A worker that has not read the manifest [start_ms] after the page first
+   asked for labels has failed to start. *)
+let ping_after_ms = 1000.
+let dead_ms = 2000.
+let start_ms = 5000.
 let now () = Js.to_float Performance.performance##now
 let inj = Js.Unsafe.inject
 let str s = inj (Js.string s)
@@ -60,85 +115,198 @@ let to_float (o : Js.Unsafe.any) = Js.float_of_number (Js.Unsafe.coerce o)
 let to_int o = int_of_float (to_float o)
 let to_string (o : Js.Unsafe.any) = Js.to_string (Js.Unsafe.coerce o)
 
-let post ?(transfer = [||]) t fields =
-  ignore
-    (Js.Unsafe.meth_call t.worker "postMessage"
-       [| inj (Js.Unsafe.obj (Array.of_list fields)); inj (Js.array transfer) |]
-      : Js.Unsafe.any)
+(* An error event's message, if it has one (a script that fails to load gives an event
+   without: not a string, which [to_string] cannot take, under wasm a trap rather than
+   an exception). *)
+let message (ev : Js.Unsafe.any) =
+  let m = field ev "message" in
+  if String.equal (Js.to_string (Js.typeof m)) "string" then to_string m
+  else "failed to start"
 
 let f64 (a : Typed_array.float64Array Js.t) i =
   Js.float_of_number (Typed_array.unsafe_get a i)
 
-let view t ~key ~pages_ok ~zoom ~dpr ~ah =
-  if not t.inited then t.want <- Some (key, pages_ok, zoom, dpr, ah)
-  else begin
-    let key_changed =
-      match t.key with
-      | Some k -> not (List.equal Int.equal k key)
-      | None -> true
-    in
-    if
-      key_changed || zoom <>. t.zoom
-      || (not (Bool.equal pages_ok t.pages_ok))
-      || dpr <>. t.dpr || ah <> t.ah
-    then begin
-      let fields =
-        [
-          ("op", str "view");
-          ("pagesOk", inj (Js.bool pages_ok));
-          ("zoom", num zoom);
-          ("dpr", num dpr);
-          ("ah", inj ah);
-        ]
-      in
-      let fields, transfer =
-        if not key_changed then (fields, [||])
-        else begin
-          let fresh = List.filter (fun i -> not t.recs_sent.(i)) key in
-          let n = List.length fresh in
-          let recs = new%js Typed_array.float64Array (3 * n)
-          and stored = new%js Typed_array.uint8Array n in
-          let keys =
-            List.mapi
-              (fun q i ->
-                t.recs_sent.(i) <- true;
-                let c = t.m.chunks.(i) in
-                let set o v =
-                  Typed_array.set recs ((3 * q) + o) (Js.number_of_float v)
-                in
-                set 0 (float i);
-                set 1 c.offset;
-                set 2 (float c.length);
-                let k = Store.map_key t.m.content_hash c.hash in
-                Typed_array.set stored q
-                  (match t.store with Some s when Store.has s k -> 1 | _ -> 0);
-                Js.string k)
-              fresh
-          in
-          let key_a = new%js Typed_array.int32Array (List.length key) in
-          List.iteri
-            (fun q i -> Typed_array.set key_a q (Js.number_of_float (float i)))
-            key;
-          ( fields
-            @ [
-                ("key", inj key_a);
-                ("recs", inj recs);
-                ("keys", inj (Js.array (Array.of_list keys)));
-                ("stored", inj stored);
-              ],
-            [| inj key_a##.buffer; inj recs##.buffer; inj stored##.buffer |] )
-        end
-      in
-      t.key <- Some key;
-      t.zoom <- zoom;
-      t.pages_ok <- pages_ok;
-      t.dpr <- dpr;
-      t.ah <- ah;
-      t.views <- t.views + 1;
-      post ~transfer t fields
-    end
-  end
+(* ---- Candidates, read when first needed ---- *)
 
+let read t e =
+  match e.cand with
+  | Some c -> c
+  | None ->
+      let t0 = now () in
+      let r = e.raw in
+      let g f = f64 r.meta ((fields * e.q) + f) in
+      let np = int_of_float (g 15) in
+      let text =
+        Js.to_string
+          (Js.Optdef.get (Js.array_get r.texts e.q) (fun () -> Js.string ""))
+      in
+      let xs = Array.init np (fun p -> f64 r.xy (e.xy_at + (2 * p)))
+      and ys = Array.init np (fun p -> f64 r.xy (e.xy_at + (2 * p) + 1)) in
+      let cls = int_of_float (g 6) in
+      let c =
+        {
+          P.priority = int_of_float (g 2);
+          osm_type = int_of_float (g 3);
+          id = g 4;
+          piece = int_of_float (g 5);
+          cls;
+          text;
+          line = g 7 >. 0.;
+          width = g 8;
+          height = g 9;
+          padding = g 10;
+          repeat = g 11;
+          max_angle = g 12;
+          icon = g 13;
+          xs;
+          ys;
+        }
+      in
+      if g 14 >=. 0. then t.on_width ~cls text (g 14);
+      e.cand <- Some c;
+      t.read_cands <- t.read_cands + 1;
+      let dt = now () -. t0 in
+      t.read_ms <- t.read_ms +. dt;
+      t.read_frame_ms <- t.read_frame_ms +. dt;
+      c
+
+(* As Label_layer.reach, without reading the candidate. *)
+let reach e =
+  match e.cand with
+  | Some (c : P.candidate) ->
+      if c.icon >. 0. then c.width +. c.icon else c.width /. 2.
+  | None ->
+      let g f = f64 e.raw.meta ((fields * e.q) + f) in
+      let width = g 8 and icon = g 13 in
+      if icon >. 0. then width +. icon else width /. 2.
+
+let frame_read_ms t = t.read_frame_ms
+let set_on_drawn t f = t.on_drawn <- f
+
+let end_frame t =
+  t.read_max_ms <- Float.max t.read_max_ms t.read_frame_ms;
+  t.read_frame_ms <- 0.
+
+(* ---- Messages ---- *)
+
+let post ?(transfer = [||]) t fields =
+  match t.state with
+  | Failed _ -> ()
+  | _ ->
+      ignore
+        (Js.Unsafe.meth_call t.worker "postMessage"
+           [|
+             inj (Js.Unsafe.obj (Array.of_list fields)); inj (Js.array transfer);
+           |]
+          : Js.Unsafe.any)
+
+(* Images to draw for the page's atlas ({!Text_atlas.send}). *)
+let draw t (msg : Js.Unsafe.any) transfer =
+  Js.Unsafe.set msg (Js.string "op") (str "draw");
+  match t.state with
+  | Failed _ -> ()
+  | _ ->
+      ignore
+        (Js.Unsafe.meth_call t.worker "postMessage"
+           [| msg; inj (Js.array transfer) |]
+          : Js.Unsafe.any)
+
+let give_up t msg =
+  match t.state with
+  | Failed _ -> ()
+  | _ ->
+      t.state <- Failed msg;
+      (try
+         ignore (Js.Unsafe.meth_call t.worker "terminate" [||] : Js.Unsafe.any)
+       with _ -> ());
+      Gl.report ("label worker: " ^ msg ^ "; labels placed on the page");
+      t.on_change ()
+
+let failed t = match t.state with Failed m -> Some m | _ -> None
+
+let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
+  if Float.is_nan t.first_want then t.first_want <- now ();
+  match t.state with
+  | Failed _ -> ()
+  | Starting -> t.want <- Some (key, pages_ok, map_ok, zoom, dpr, ah)
+  | Ready ->
+      let key_changed =
+        match t.key with
+        | Some k -> not (List.equal Int.equal k key)
+        | None -> true
+      in
+      if
+        key_changed || zoom <>. t.zoom
+        || (not (Bool.equal pages_ok t.pages_ok))
+        || (not (Bool.equal map_ok t.map_ok))
+        || dpr <>. t.dpr || ah <> t.ah
+      then begin
+        let fields =
+          [
+            ("op", str "view");
+            ("pagesOk", inj (Js.bool pages_ok));
+            ("mapOk", inj (Js.bool map_ok));
+            ("zoom", num zoom);
+            ("dpr", num dpr);
+            ("ah", inj ah);
+          ]
+        in
+        let fields, transfer =
+          if not key_changed then (fields, [||])
+          else begin
+            let fresh = List.filter (fun i -> not t.recs_sent.(i)) key in
+            let n = List.length fresh in
+            let recs = new%js Typed_array.float64Array (3 * n)
+            and stored = new%js Typed_array.uint8Array n in
+            let keys =
+              List.mapi
+                (fun q i ->
+                  t.recs_sent.(i) <- true;
+                  let c = t.m.chunks.(i) in
+                  let set o v =
+                    Typed_array.set recs ((3 * q) + o) (Js.number_of_float v)
+                  in
+                  set 0 (float i);
+                  set 1 c.offset;
+                  set 2 (float c.length);
+                  let k = Store.map_key t.m.content_hash c.hash in
+                  Typed_array.set stored q
+                    (match t.store with
+                    | Some s when Store.has s k -> 1
+                    | _ -> 0);
+                  Js.string k)
+                fresh
+            in
+            let key_a = new%js Typed_array.int32Array (List.length key) in
+            List.iteri
+              (fun q i ->
+                Typed_array.set key_a q (Js.number_of_float (float i)))
+              key;
+            ( fields
+              @ [
+                  ("key", inj key_a);
+                  ("recs", inj recs);
+                  ("keys", inj (Js.array (Array.of_list keys)));
+                  ("stored", inj stored);
+                ],
+              [| inj key_a##.buffer; inj recs##.buffer; inj stored##.buffer |]
+            )
+          end
+        in
+        if dpr <>. t.dpr || ah <> t.ah then t.reset_gen <- t.gen + 1;
+        t.key <- Some key;
+        t.zoom <- zoom;
+        t.pages_ok <- pages_ok;
+        t.map_ok <- map_ok;
+        t.dpr <- dpr;
+        t.ah <- ah;
+        t.views <- t.views + 1;
+        t.gen <- t.gen + 1;
+        post ~transfer t fields
+      end
+
+(* A result: the candidates it brings registered (not read: {!read}), the labels
+   placed looked up. No text nor array made here: a few lookups per label. *)
 let on_result t d =
   let t0 = now () in
   let dropped : Typed_array.int32Array Js.t =
@@ -148,158 +316,213 @@ let on_result t d =
     Int_tbl.remove t.rows
       (int_of_float (Js.float_of_number (Typed_array.unsafe_get dropped q)))
   done;
-  let meta : Typed_array.float64Array Js.t =
-    Js.Unsafe.coerce (field d "meta")
+  let raw =
+    {
+      meta = Js.Unsafe.coerce (field d "meta");
+      texts = Js.Unsafe.coerce (field d "texts");
+      xy = Js.Unsafe.coerce (field d "xy");
+    }
   in
-  let texts : Js.js_string Js.t Js.js_array Js.t =
-    Js.Unsafe.coerce (field d "texts")
-  in
-  let xy : Typed_array.float64Array Js.t = Js.Unsafe.coerce (field d "xy") in
-  let fields = 16 in
-  let n_new = meta##.length / fields in
+  let n_new = raw.meta##.length / fields in
   let o_xy = ref 0 in
+  let tbl = ref None and tbl_ci = ref (-1) in
   for q = 0 to n_new - 1 do
-    let g f = f64 meta ((fields * q) + f) in
-    let ci = int_of_float (g 0) and row = int_of_float (g 1) in
-    let np = int_of_float (g 15) in
-    let text =
-      Js.to_string
-        (Js.Optdef.get (Js.array_get texts q) (fun () -> Js.string ""))
-    in
-    let xs = Array.init np (fun p -> f64 xy (!o_xy + (2 * p)))
-    and ys = Array.init np (fun p -> f64 xy (!o_xy + (2 * p) + 1)) in
+    let ci = int_of_float (f64 raw.meta (fields * q))
+    and row = int_of_float (f64 raw.meta ((fields * q) + 1)) in
+    let np = int_of_float (f64 raw.meta ((fields * q) + 15)) in
+    let e = { raw; q; xy_at = !o_xy; cand = None } in
     o_xy := !o_xy + (2 * np);
-    let cls = int_of_float (g 6) in
-    let c =
-      {
-        P.priority = int_of_float (g 2);
-        osm_type = int_of_float (g 3);
-        id = g 4;
-        piece = int_of_float (g 5);
-        cls;
-        text;
-        line = g 7 >. 0.;
-        width = g 8;
-        height = g 9;
-        padding = g 10;
-        repeat = g 11;
-        max_angle = g 12;
-        icon = g 13;
-        xs;
-        ys;
-      }
+    let tb =
+      match !tbl with
+      | Some tb when !tbl_ci = ci -> tb
+      | _ ->
+          let tb =
+            match Int_tbl.find_opt t.rows ci with
+            | Some tb -> tb
+            | None ->
+                let tb = Int_tbl.create 64 in
+                Int_tbl.replace t.rows ci tb;
+                tb
+          in
+          tbl := Some tb;
+          tbl_ci := ci;
+          tb
     in
-    if g 14 >=. 0. then t.on_width ~cls text (g 14);
-    let tbl =
-      match Int_tbl.find_opt t.rows ci with
-      | Some tbl -> tbl
-      | None ->
-          let tbl = Int_tbl.create 64 in
-          Int_tbl.replace t.rows ci tbl;
-          tbl
-    in
-    Int_tbl.replace tbl row c
+    Int_tbl.replace tb row e
   done;
+  let gen = to_int (field d "gen") in
+  (* The result is made (its labels looked up) when taken: one that a newer one
+     replaces before the next frame costs only its candidates' registration. *)
+  let make_result () =
+    let placed : Typed_array.float64Array Js.t =
+      Js.Unsafe.coerce (field d "placed")
+    in
+    let n = placed##.length / 6 and n0 = to_int (field d "own") in
+    let make first count =
+      let entries =
+        Array.init count (fun q ->
+            let o = 6 * (first + q) in
+            let ci = int_of_float (f64 placed o)
+            and row = int_of_float (f64 placed (o + 1)) in
+            Int_tbl.find (Int_tbl.find t.rows ci) row)
+      in
+      let pl =
+        Array.init count (fun q ->
+            let o = 6 * (first + q) in
+            {
+              P.cand = q;
+              x = f64 placed (o + 2);
+              y = f64 placed (o + 3);
+              s = f64 placed (o + 4);
+              reversed = f64 placed (o + 5) >. 0.;
+              boxes = [];
+            })
+      in
+      (entries, pl)
+    in
+    let own, own_placed = make 0 n0 in
+    let pois, poi_placed = make n0 (n - n0) in
+    let key : Typed_array.int32Array Js.t = Js.Unsafe.coerce (field d "key") in
+    let counts : Js.number_t Js.js_array Js.t =
+      Js.Unsafe.coerce (field d "counts")
+    in
+    let count i =
+      int_of_float
+        (Js.float_of_number
+           (Js.Optdef.get (Js.array_get counts i) (fun () ->
+                Js.number_of_float 0.)))
+    in
+    {
+      gen;
+      key =
+        List.init key##.length (fun q ->
+            int_of_float (Js.float_of_number (Typed_array.unsafe_get key q)));
+      base = to_float (field d "base");
+      k = to_int (field d "k");
+      dpr = to_float (field d "dpr");
+      own;
+      own_placed;
+      pois;
+      poi_placed;
+      placed = count 0;
+      pois_placed = count 1;
+      candidates = count 2;
+      poi_candidates = count 3;
+    }
+  in
+  (* Of before the last change of ratio or atlas height: its widths are not the
+     page's (its candidates are registered all the same: the worker counts them as
+     sent until it drops their chunks). *)
+  if gen < t.reset_gen then t.stale <- t.stale + 1
+  else begin
+    if Option.is_some t.result then t.superseded <- t.superseded + 1;
+    t.result <- Some make_result
+  end;
   let placed : Typed_array.float64Array Js.t =
     Js.Unsafe.coerce (field d "placed")
   in
-  let n = placed##.length / 6 and n0 = to_int (field d "own") in
-  let make first count =
-    let cands =
-      Array.init count (fun q ->
-          let o = 6 * (first + q) in
-          let ci = int_of_float (f64 placed o)
-          and row = int_of_float (f64 placed (o + 1)) in
-          Int_tbl.find (Int_tbl.find t.rows ci) row)
-    in
-    let pl =
-      Array.init count (fun q ->
-          let o = 6 * (first + q) in
-          {
-            P.cand = q;
-            x = f64 placed (o + 2);
-            y = f64 placed (o + 3);
-            s = f64 placed (o + 4);
-            reversed = f64 placed (o + 5) >. 0.;
-            boxes = [];
-          })
-    in
-    (cands, pl)
-  in
-  let own_cands, own_placed = make 0 n0 in
-  let poi_cands, poi_placed = make n0 (n - n0) in
-  let key : Typed_array.int32Array Js.t = Js.Unsafe.coerce (field d "key") in
-  let counts : Js.number_t Js.js_array Js.t =
-    Js.Unsafe.coerce (field d "counts")
-  in
-  let count i =
-    int_of_float
-      (Js.float_of_number
-         (Js.Optdef.get (Js.array_get counts i) (fun () ->
-              Js.number_of_float 0.)))
-  in
-  t.result <-
-    Some
-      {
-        key =
-          List.init key##.length (fun q ->
-              int_of_float (Js.float_of_number (Typed_array.unsafe_get key q)));
-        base = to_float (field d "base");
-        k = to_int (field d "k");
-        dpr = to_float (field d "dpr");
-        own_cands;
-        own_placed;
-        poi_cands;
-        poi_placed;
-        placed = count 0;
-        pois = count 1;
-        candidates = count 2;
-        poi_candidates = count 3;
-      };
   t.worker_stats <- field d "stats";
   t.results <- t.results + 1;
   t.new_cands <- t.new_cands + n_new;
   t.result_bytes <-
     t.result_bytes
-    +. float (placed##.byteLength + meta##.byteLength + xy##.byteLength);
+    +. float (placed##.byteLength + raw.meta##.byteLength + raw.xy##.byteLength);
   let dt = now () -. t0 in
   t.handle_ms <- t.handle_ms +. dt;
   t.handle_max_ms <- Float.max t.handle_max_ms dt;
   t.on_change ()
 
-let create ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~on_change
-    ~on_width () =
-  let created = now () in
-  let worker =
-    Js.Unsafe.new_obj Js.Unsafe.global##._Worker
-      [| str (if js then "label_worker.bc.js" else "label_worker.bc.wasm.js") |]
-  in
+(* ---- The worker ---- *)
+
+let script ~js ~fail =
+  match fail with
+  | Some "start" -> "label_worker.missing.js"
+  | _ -> if js then "label_worker.bc.js" else "label_worker.bc.wasm.js"
+
+let prestart ~js ~fail =
+  match
+    Js.Unsafe.new_obj Js.Unsafe.global##._Worker [| str (script ~js ~fail) |]
+  with
+  | exception _ -> None
+  | w ->
+      let p =
+        {
+          w;
+          started = now ();
+          ready_at = nan;
+          urls = inj (Js.array [||]);
+          early_error = None;
+        }
+      in
+      (* Until {!create}: its first message (and an error) noted. *)
+      Js.Unsafe.set w (Js.string "onmessage")
+        (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+             let d = field ev "data" in
+             if String.equal (to_string (field d "op")) "ready" then begin
+               p.ready_at <- now ();
+               p.urls <- field d "urls"
+             end));
+      Js.Unsafe.set w (Js.string "onerror")
+        (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+             p.early_error <- Some (message ev)));
+      Some p
+
+let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
+    ~on_change ~on_width ~on_urls () =
+  let pre = match pre with Some p -> Some p | None -> prestart ~js ~fail in
   let t =
     {
-      worker;
+      worker = (match pre with Some p -> p.w | None -> inj Js.null);
+      pre =
+        (match pre with
+        | Some p -> p
+        | None ->
+            {
+              w = inj Js.null;
+              started = now ();
+              ready_at = nan;
+              urls = inj Js.null;
+              early_error = None;
+            });
       m;
       store;
       rows = Int_tbl.create 1024;
       recs_sent = Array.make (Array.length m.chunks) false;
       on_change;
       on_width;
-      inited = false;
+      on_drawn = (fun _ -> ());
+      draw_ms = 0.;
+      drawn = 0;
+      state = Starting;
       key = None;
       zoom = nan;
       dpr = nan;
       ah = 0;
       pages_ok = false;
+      map_ok = false;
       want = None;
+      first_want = nan;
+      gen = 0;
+      reset_gen = 0;
       result = None;
+      superseded = 0;
       worker_stats = inj Js.null;
-      created;
+      last_heard = now ();
+      ping_at = nan;
+      last_check = nan;
       ready_ms = nan;
       init_ms = nan;
+      inited_at = nan;
       views = 0;
       results = 0;
+      stale = 0;
       handle_ms = 0.;
       handle_max_ms = 0.;
+      read_ms = 0.;
+      read_max_ms = 0.;
+      read_frame_ms = 0.;
       new_cands = 0;
+      read_cands = 0;
       result_bytes = 0.;
     }
   in
@@ -310,65 +533,156 @@ let create ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~on_change
             [| str u; inj Dom_html.window##.location##.href |])
          "href")
   in
-  Js.Unsafe.set worker (Js.string "onmessage")
-    (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
-         let d = field ev "data" in
-         match to_string (field d "op") with
-         | "ready" ->
-             t.ready_ms <- now () -. created;
-             let copy : Typed_array.arrayBuffer Js.t =
-               Js.Unsafe.meth_call manifest "slice" [| inj 0 |]
-             in
-             let port = Option.bind store Store.port in
-             post t
-               ~transfer:
-                 (Array.append
-                    [| inj copy |]
-                    (match port with Some p -> [| p |] | None -> [||]))
-               [
-                 ("op", str "init");
-                 ("manifest", inj copy);
-                 ("url", str (absolute data_url));
-                 ("dpr", num 1.);
-                 ("ah", inj 1024);
-                 ("port", match port with Some p -> p | None -> inj Js.null);
-               ]
-         | "inited" ->
-             t.init_ms <- to_float (field d "ms");
-             t.inited <- true;
-             Option.iter
-               (fun (key, pages_ok, zoom, dpr, ah) ->
-                 t.want <- None;
-                 view t ~key ~pages_ok ~zoom ~dpr ~ah)
-               t.want
-         | "result" -> on_result t d
-         | "error" -> Gl.report ("label worker: " ^ to_string (field d "msg"))
-         | _ -> ()));
-  Js.Unsafe.set worker (Js.string "onerror")
-    (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
-         Gl.report
-           ("label worker: "
-           ^ try to_string (field ev "message") with _ -> "failed to start")));
+  let init () =
+    t.ready_ms <- t.pre.ready_at -. t.pre.started;
+    on_urls t.pre.urls;
+    let copy : Typed_array.arrayBuffer Js.t =
+      Js.Unsafe.meth_call manifest "slice" [| inj 0 |]
+    in
+    let port = Option.bind store Store.port in
+    post t
+      ~transfer:
+        (Array.append
+           [| inj copy |]
+           (match port with Some p -> [| p |] | None -> [||]))
+      [
+        ("op", str "init");
+        ("manifest", inj copy);
+        ("url", str (absolute data_url));
+        ("dpr", num 1.);
+        ("ah", inj 1024);
+        ("port", match port with Some p -> p | None -> inj Js.null);
+        ("fail", match fail with Some f -> str f | None -> inj Js.null);
+        ("hold", match hold with Some h -> num h | None -> inj Js.null);
+      ]
+  in
+  (match pre with
+  | None -> give_up t "no Worker"
+  | Some p -> (
+      match p.early_error with
+      | Some msg -> give_up t msg
+      | None ->
+          Js.Unsafe.set t.worker (Js.string "onmessage")
+            (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+                 t.last_heard <- now ();
+                 let d = field ev "data" in
+                 match (to_string (field d "op"), t.state) with
+                 | _, Failed _ -> ()
+                 | "ready", _ ->
+                     p.ready_at <- now ();
+                     p.urls <- field d "urls";
+                     init ()
+                 | "inited", _ ->
+                     t.init_ms <- to_float (field d "ms");
+                     t.inited_at <- now ();
+                     t.state <- Ready;
+                     Option.iter
+                       (fun (key, pages_ok, map_ok, zoom, dpr, ah) ->
+                         t.want <- None;
+                         view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah)
+                       t.want;
+                     t.on_change ()
+                 | "result", _ -> (
+                     (* A result the page cannot read (a candidate it never got): the
+                        worker given up rather than the page failing. *)
+                     try on_result t d
+                     with e -> give_up t ("result: " ^ Printexc.to_string e))
+                 | "pong", _ -> t.ping_at <- nan
+                 | "drawn", _ ->
+                     t.draw_ms <- t.draw_ms +. to_float (field d "ms");
+                     t.drawn <- t.drawn + to_int (field d "n");
+                     t.on_drawn d;
+                     t.on_change ()
+                 | "error", _ ->
+                     let msg = to_string (field d "msg") in
+                     if Js.Unsafe.equals (field d "fatal") (inj Js._true) then
+                       give_up t msg
+                     else Gl.report ("label worker: " ^ msg)
+                 | _ -> ()));
+          Js.Unsafe.set t.worker (Js.string "onerror")
+            (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+                 give_up t (message ev)));
+          (* Ready before {!create}: started at once. *)
+          if not (Float.is_nan p.ready_at) then init ()));
   t
+
+(* Each frame while the page waits for labels: a worker silent too long is pinged,
+   one that does not answer (or never started) given up. A gap between two checks
+   (the page hidden, the machine asleep) starts the wait again. *)
+let check t ~waiting =
+  let time = now () in
+  let gap =
+    Float.is_nan t.last_check || time -. t.last_check >. ping_after_ms
+  in
+  t.last_check <- time;
+  match t.state with
+  | Failed _ -> ()
+  | Starting ->
+      if gap && not (Float.is_nan t.first_want) then t.first_want <- time;
+      if
+        (not (Float.is_nan t.first_want))
+        && time -. Float.max t.first_want t.pre.started >. start_ms
+      then
+        give_up t
+          (Printf.sprintf "not started after %.0f s" (start_ms /. 1000.))
+  | Ready ->
+      if gap && not (Float.is_nan t.ping_at) then t.ping_at <- time;
+      if not (Float.is_nan t.ping_at) then
+        begin if time -. t.ping_at >. dead_ms then
+          give_up t
+            (Printf.sprintf "no answer for %.0f s"
+               ((time -. t.last_heard) /. 1000.))
+        end
+      else if waiting && time -. t.last_heard >. ping_after_ms then begin
+        t.ping_at <- time;
+        post t [ ("op", str "ping") ]
+      end
 
 let take t =
   let r = t.result in
   t.result <- None;
-  r
+  (* A label it names gone (its chunk dropped by a later result that was itself
+     stale): no frame of it. *)
+  try Option.map (fun f -> f ()) r
+  with Not_found ->
+    t.stale <- t.stale + 1;
+    None
 
-let reset_max t = t.handle_max_ms <- 0.
+(* For a test: the worker stopped as if it had died (no error event). *)
+let kill t =
+  try ignore (Js.Unsafe.meth_call t.worker "terminate" [||] : Js.Unsafe.any)
+  with _ -> ()
+
+let reset_max t =
+  t.handle_max_ms <- 0.;
+  t.read_max_ms <- 0.
 
 let stats t =
   Js.Unsafe.obj
     [|
-      ("ageMs", num (now () -. t.created));
+      ("ageMs", num (now () -. t.pre.started));
       ("readyMs", num t.ready_ms);
       ("initMs", num t.init_ms);
+      ("initedAt", num t.inited_at);
+      ( "state",
+        str
+          (match t.state with
+          | Starting -> "starting"
+          | Ready -> "ready"
+          | Failed _ -> "failed") );
+      ("failure", match t.state with Failed m -> str m | _ -> inj Js.null);
       ("views", inj t.views);
       ("results", inj t.results);
+      ("stale", inj t.stale);
+      ("superseded", inj t.superseded);
+      ("drawMs", num t.draw_ms);
+      ("drawn", inj t.drawn);
       ("handleMs", num t.handle_ms);
       ("handleMaxMs", num t.handle_max_ms);
+      ("readMs", num t.read_ms);
+      ("readMaxMs", num t.read_max_ms);
       ("newCandidates", inj t.new_cands);
+      ("readCandidates", inj t.read_cands);
       ("resultBytes", num t.result_bytes);
       ("heldChunks", inj (Int_tbl.length t.rows));
       ("worker", t.worker_stats);

@@ -14,13 +14,18 @@
 #   (simplification artefacts, measured only);
 # - Luxembourg, the city at zoom 14 (1600x1200), reloaded from the offline store: the
 #   map of the view before its label chunks (at most 2 of its 14 read before its
-#   geometry is loaded), with the default budget and with 1 ms;
+#   geometry is loaded), with the default budget and with 1 ms; on a fresh page too
+#   (index pages loading), and with the label worker (labelworker=1, its own reads);
+# - Luxembourg: the label worker failing (labelworkerfail=start, init, crash, silent,
+#   and killed): the page places the labels, the same as without the worker;
 # - the coded triangles (M6c) decoded by the Rust wasm decoder and by the OCaml one
 #   (decoder=ocaml), on Monaco and Liechtenstein: pixel for pixel identical (the same
 #   indices);
 # - Luxembourg: a dashed track (in the Gruenewald, across a shattering cell border) at
 #   zooms 17, 18 and 17.55 and dpr 1 and 2.625: dashes and gaps alternating with the
 #   pattern's period and share, every dash at least 2.25 widths of the track long.
+# - Luxembourg: a hatched military area at zooms 16 and 17.4, dpr 1 and 2.625: the
+#   hatch's share and period, and the same marks on the ground after a pan.
 # GL: OSM_NG_GL if set, else the GPU when the browser starts with it, else SwiftShader.
 #
 #   web/test/chunks.sh       (SHOTS=1 also writes the screenshots of web/screenshots/, or of SHOTS_DIR;
@@ -107,8 +112,50 @@ if has('luxembourg.map'):
                    'min_widths': 2.25, 'dprs': [1, 2.625],
                    'path': [[6.151857, 49.669102], [6.152099, 49.669102], [6.152340, 49.669126], [6.152662, 49.669149],
                             [6.152876, 49.669184], [6.153145, 49.669218]]})
+    # Area patterns (manifest version 13, Map_pack.pattern): the military areas (Waldhof,
+    # a depot near Sanem, the barracks of Diekirch), hatched red at 45 degrees, 1 px every
+    # 8 px (12.5% of the area), at alpha 0.45 over what is drawn under it (woods, grass,
+    # their fill), at the one of these points where the window is the most plain without
+    # patterns (measured on its plain pixels: the forest's tracks left out); at zooms 16
+    # (the step's period) and 17.4 (that of 17 drawn 2^0.4 times: 10.6 px), dpr 1 and
+    # 2.625, and a page panned 40 px east. An older map is skipped, said so, exit code 3.
+    patterns_ok = lux_version >= 13
+    if not patterns_ok and (not os.environ.get('ONLY') or 'patterns' in os.environ['ONLY'].split(',')):
+        with open(f'{work}/outdated', 'a') as f:
+            f.write(f'patterns: web/data/luxembourg.map is of manifest version {lux_version}, built before area '
+                    f'patterns (version 13, osmq render-chunks DB --format-v3): suite not run\n')
+    if patterns_ok: suites.append({'kind': 'patterns', 'map': 'data/luxembourg.map',
+                   'views': [[6.17448, 49.65177], [6.17557, 49.65227], [6.17665, 49.65276], [5.94905, 49.5443],
+                             [5.94994, 49.54363], [5.95083, 49.54297], [5.95172, 49.5423], [6.16459, 49.87643],
+                             [6.16664, 49.87549], [6.16767, 49.87643], [6.16869, 49.87737]],
+                   'colour': [210, 60, 60], 'alpha': 0.45, 'angle': 45, 'spacing_px': 8,
+                   'share': 0.125, 'zooms': [16, 17.4], 'dprs': [1, 2.625], 'pan_px': 40, 'min_plain': 0.5})
+    # Strokes beside their line (manifest version 13 with its section "offsets",
+    # Map_pack.offset): cycle lanes, blue, 1.5 px wide inside the road's edge, at half
+    # its width less 0.75 px from its centre: Route de Luxembourg (primary, lanes on both
+    # sides) and Rue Antoine Meyer (residential, cycleway:right=lane only: its left side
+    # must stay empty), at zooms 16.5 and 18 (the primary's width clamped to 27 px, the
+    # street's to 17), dpr 1 and 2.625. A map without the section is skipped, said so, exit code 3.
+    with open(f'{site}/data/luxembourg.map', 'rb') as f:
+        offsets_ok = lux_version >= 13 and b'offsets' in f.read()
+    if not offsets_ok and (not os.environ.get('ONLY') or 'offsets' in os.environ['ONLY'].split(',')):
+        with open(f'{work}/outdated', 'a') as f:
+            f.write(f'offsets: web/data/luxembourg.map has no strokes beside their line (manifest version '
+                    f'{lux_version}, built before them): suite not run\n')
+    if offsets_ok: suites.append({'kind': 'offsets', 'map': 'data/luxembourg.map',
+                   'lines': [{'name': 'Route de Luxembourg', 'view': [5.8969123, 49.6586676], 'angle': -178.7,
+                              'sides': ['left', 'right'], 'ref': {'metres': 10.5, 'min_px': 1.4, 'max_px': 27}},
+                             {'name': 'Rue Antoine Meyer', 'view': [6.1156524, 49.6032752], 'angle': -46.9,
+                              'sides': ['right'], 'ref': {'metres': 6.5, 'min_px': 0.8, 'max_px': 17}}],
+                   'colour': [42, 106, 212],
+                   'ref_k': 0.5, 'px': -0.75, 'zooms': [16.5, 18], 'dprs': [1, 2.625], 'reach_px': 20,
+                   'tolerance_px': 0.5})
+    # Also on a fresh page (its index pages loading with the view), for both paths.
     suites.append({'kind': 'order', 'map': 'data/luxembourg.map', 'view': [6.1300, 49.6116, 14.0], 'size': [1600, 1200],
-                   'params': ['', 'chunkbudget=1'], 'max_early': 2, 'min_labels': 8})
+                   'params': ['', 'chunkbudget=1', 'labelworker=1'], 'max_early': 2, 'max_early_fresh': 2, 'min_labels': 8})
+    # The label worker failing at its start and later: the page places the labels.
+    suites.append({'kind': 'fallback', 'map': 'data/luxembourg.map', 'views': [[6.1300, 49.6110, 17], [6.1400, 49.6080, 17]],
+                   'modes': ['start', 'init', 'crash', 'silent', 'kill']})
 # The Rust decoder against the OCaml one: the same indices, so the same pixels.
 li_views = [['country', 9.53, 47.17, 11.0], ['city', 9.5209, 47.1410, 14.5], ['street', 9.5215, 47.1395, 17.0]]
 mc_views = [['whole', 7.4200, 43.7380, 14.3], ['harbour', 7.4245, 43.7350, 16.2], ['street', 7.4275, 43.7395, 18.2]]

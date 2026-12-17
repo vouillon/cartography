@@ -252,6 +252,45 @@ let shell_urls () =
   in
   Js.Unsafe.fun_call f [||]
 
+(* The service worker once active, the cache messages it has not answered, and the
+   URLs reported before it was (the label worker's scripts and code: loaded by the
+   worker, so not in the page's list). *)
+let shell_active = ref None
+let shell_busy = ref 0
+let shell_extra = ref []
+
+let send_shell active (urls : Js.Unsafe.any) =
+  incr shell_busy;
+  shell_cached := false;
+  set_hook "shellCached" (inj Js._false);
+  (* It answers on a channel. *)
+  Promise.make (fun ~resolve ~reject:_ ->
+      let ch =
+        Js.Unsafe.new_obj (Js.Unsafe.get Js.Unsafe.global "MessageChannel") [||]
+      in
+      Js.Unsafe.set (Js.Unsafe.get ch "port1") (Js.string "onmessage")
+        (inj (Js.wrap_callback (fun ev -> resolve ev)));
+      ignore
+        (Js.Unsafe.meth_call active "postMessage"
+           [|
+             inj
+               (Js.Unsafe.obj
+                  [| ("op", inj (Js.string "cache")); ("urls", urls) |]);
+             inj (Js.array [| Js.Unsafe.get ch "port2" |]);
+           |]
+          : Js.Unsafe.any))
+  |> Promise.map (fun _ ->
+      decr shell_busy;
+      if !shell_busy = 0 then begin
+        shell_cached := true;
+        set_hook "shellCached" (inj Js._true)
+      end)
+
+let add_shell_urls (urls : Js.Unsafe.any) =
+  match !shell_active with
+  | Some a -> ignore (send_shell a urls : unit Promise.t)
+  | None -> shell_extra := urls :: !shell_extra
+
 let register_shell param =
   match param "sw" with
   | Some "0" -> ()
@@ -264,32 +303,17 @@ let register_shell param =
              (Js.Unsafe.meth_call sw "register" [| inj (Js.string "sw.js") |])
           |> Promise.then_ (fun _ -> Promise.of_any (Js.Unsafe.get sw "ready"))
           |> Promise.then_ (fun (reg : Js.Unsafe.any) ->
-              (* The page's resources, cached by the worker; it answers on a channel. *)
-              Promise.make (fun ~resolve ~reject:_ ->
-                  let ch =
-                    Js.Unsafe.new_obj
-                      (Js.Unsafe.get Js.Unsafe.global "MessageChannel")
-                      [||]
-                  in
-                  Js.Unsafe.set (Js.Unsafe.get ch "port1")
-                    (Js.string "onmessage")
-                    (inj (Js.wrap_callback (fun ev -> resolve ev)));
-                  ignore
-                    (Js.Unsafe.meth_call
-                       (Js.Unsafe.get reg "active")
-                       "postMessage"
-                       [|
-                         inj
-                           (Js.Unsafe.obj
-                              [|
-                                ("op", inj (Js.string "cache"));
-                                ("urls", shell_urls ());
-                              |]);
-                         inj (Js.array [| Js.Unsafe.get ch "port2" |]);
-                       |])))
-          |> Promise.map (fun _ ->
-              shell_cached := true;
-              set_hook "shellCached" (inj Js._true))
+              (* The page's resources (and those reported meanwhile), cached by the
+                 worker. *)
+              let active = Js.Unsafe.get reg "active" in
+              shell_active := Some active;
+              let urls =
+                List.fold_left
+                  (fun acc u -> Js.Unsafe.meth_call acc "concat" [| u |])
+                  (shell_urls ()) (List.rev !shell_extra)
+              in
+              shell_extra := [];
+              send_shell active urls)
           |> Promise.catch (fun e ->
               Console.console##warn
                 (Js.string ("service worker: " ^ error_text e));

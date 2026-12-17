@@ -10065,6 +10065,682 @@ the clutter the pavements were; the crossings are short. Left unchanged; the sub
 `crossing` and `sidewalk` would be the ones to treat as pavements if wanted. Not
 measured: the phone, France.
 
+## Label worker: towards the default (December 16, 2026)
+
+`labelworker=1` (still off by default) with a fallback, the worker's files offline, the
+loader's order on a fresh page, results handled within the frame and the text atlas's
+images drawn by the worker. Release build, Chrome headless on the laptop (shared with
+other agents: load average 2 to 40 during the runs, noted where it mattered); maps of
+format 3, Paris from `idf-1215` (the database of December 15), Luxembourg from the review
+database. "Main" is the page placing its labels (the default), "worker" the wasm worker,
+"worker-js" the js worker under the wasm page (`labelworkerjs=1`).
+
+In short: the long frames of zooms were the text atlas's drawing (2 to 8 ms a text at a
+ratio of 2.625), on both paths; with the worker drawing the images, the page's label
+time per frame is at most 1.3 to 5.1 ms unthrottled on a quiet machine (14 to 21 ms
+on the main path) and the page, throttled 4× on the phone viewport, drops fewer frames
+than the main path (in total; not in every round on a loaded machine). The price: first labels 25 to 60
+ms later from the network, 100 to 140 ms from the store (an image round trip), and
+glyph edges a few pixels different. The default path draws exactly as before (0 pixels
+differ from 80dbde4 at eight views); its loader now reads the view's label chunks after
+its geometry, as the worker does, which shows its first labels 50 to 75 ms later on a
+fresh page from the network (the same from the store).
+
+### Where the long frames of a zoom came from
+
+The phone (Pixel 8a) dropped more frames with the worker than without during zooms. On
+the laptop, phone viewport (412×915, ratio 2.625), unthrottled, `bench=paris-zoom` and
+`lux-zoom` warm, one round each, the page's label time per frame split by
+`benchdetail=1` (frameLog: placement, applying a result, reading candidates, atlas,
+layout, upload, reset, readback, texts, uploads):
+
+| bench | path | label CPU per frame, mean / p95 / max (ms) | dropped | atlas in the worst frame |
+| :-- | :-- | :-- | --: | :-- |
+| lux-zoom | main | 2.01 / 8.3 / 19.3 | 0 | 13.1 ms (16 texts; readback 11.9) |
+| | worker | 2.09 / 11.7 / 24.0 | 6 | 19.3 ms (12 texts; readback 16.5) |
+| paris-zoom | main | 3.73 / 14.4 / 35.3 | 5 | 16.4 ms (8 texts; readback 14.6), placement 16.4 |
+| | worker | 3.03 / 13.6 / 23.8 | 9 | 19.7 ms (8 texts; readback 15.2) |
+
+The long frames were the text atlas, on both paths: a 2D canvas draws its texts when it
+is read (`getImageData`, before `texSubImage2D`), 2 ms a text at this ratio, up to 8 ms
+for one. The raster budget (4 ms) was checked between texts but the canvas read every
+four, and rasterising ran twice in a frame (after applying, then in `tidy`): 15 to 22 ms
+of atlas in a frame. The upload itself, the worker's results (applying them: at most
+1.7 ms, reading candidates: at most 1 ms) and the layout (usually under 1 ms, up to 11
+ms once) were not the cause. With the worker the page had no placement to do, so it
+rasterised more images per frame, sooner: more long frames than the main path.
+
+### First fixes (results and budget)
+
+- A result replaced before a frame takes it costs only its candidates' registration
+  (`superseded`); a result of before a change of ratio or atlas height is dropped.
+- The worker path's raster budget is the frame's (4 ms less what the frame already
+  rasterised) and the canvas is read after each image.
+
+Same runs: lux-zoom worker 1.90 / 6.7 / 8.9 ms, none dropped; paris-zoom worker 2.72 /
+7.3 / 12.2 ms, 7 dropped. Better, still above the main path's drops on Paris: a single
+text costs up to 8 ms, so no budget between texts keeps a frame short.
+
+### The worker draws the atlas's images
+
+The page keeps the atlas's packing, its passes and evictions; for each new image it
+sends the worker the text, font, halo and size (`Text_atlas.set_drawer`), the worker
+draws it on its `OffscreenCanvas` (the same drawing code, `Text_atlas.draw_text` and
+`draw_icon`), reads it and transfers the pixels; the page uploads them where it packed
+them (at most 1 MB a frame) and the label fades in then. Eviction and reset work as
+before (a reply for a place since evicted is dropped by its sequence number); smoke.sh's
+`luxembourg-m9-evict-worker` runs the 200-row atlas with the worker drawing. Fades stay
+on the page (they follow the items, which the page makes). Same runs:
+
+| bench | path | label CPU per frame, mean / p95 / max (ms) | dropped | worst frame's parts (ms) |
+| :-- | :-- | :-- | --: | :-- |
+| lux-zoom | main | 1.40 / 6.1 / 17.0 | 0 | atlas 15.4 |
+| | worker | 0.46 / 1.3 / 2.6 | 0 | apply 0.7, upload 0.3, layout 1.3 |
+| | worker, page draws | 3.05 / 10.2 / 17.0 | 26 | |
+| paris-zoom | main | 3.18 / 12.7 / 19.9 | 2 | atlas 16.4, placement 11.1 |
+| | worker | 0.73 / 2.2 / 5.1 | 4 | upload 2.0, layout 4.7 |
+| | worker, page draws | 2.52 / 6.9 / 9.5 | 7 | |
+
+The page's label time per frame: at most 2.6 and 5.1 ms (the target: about 5). The
+atlas's evictions on Paris 39 against 30 (images wait for the worker while the view
+moves on), its resets as many (4 and 1; the worker's runs counted one more, emptying
+the atlas when the worker took over the drawing, no longer counted).
+
+The images differ from the page's by a few pixels: at eight views (laptop and phone
+viewports) 14 to 174 pixels of the screenshot differ, by at most 34 of 255, in short
+runs along glyph edges; the labels and their places are identical, and with
+`labelworkerdraw=0` (the page draws) the screenshots are identical. The default path's
+screenshots are identical to those of the commit before (80dbde4) at the eight views.
+
+### Zooms with the page throttled 4×, phone viewport
+
+`bench=paris-zoom` and `lux-zoom`, warm and cold, 3 rounds; the worker unthrottled
+(Chrome refuses CPU throttling on a worker: "Operation is only supported for pages, not
+workers"), so these runs flatter the worker. Load average 4 to 12.
+
+| bench | path | dropped (each round) | max frame (median, ms) | label CPU mean / p95 / max (median, ms) |
+| :-- | :-- | :-- | --: | :-- |
+| lux-zoom warm | main | 4, 2, 13 | 33.4 | 3.77 / 15.0 / 32.5 |
+| | worker | 0, 0, 0 | 16.8 | 1.13 / 2.6 / 6.7 |
+| lux-zoom cold | main | 12, 10, 9 | 50.1 | 3.56 / 13.9 / 30.1 |
+| | worker | 4, 4, 3 | 33.4 | 1.09 / 2.6 / 7.4 |
+| paris-zoom warm | main | 71, 4, 3 | 50.0 | 4.87 / 14.1 / 43.0 |
+| | worker | 32, 0, 0 | 16.8 | 1.52 / 3.8 / 8.3 |
+| paris-zoom cold | main | 22, 28, 376 | 83.4 | 5.41 / 14.9 / 39.9 |
+| | worker | 10, 11, 13 | 33.4 | 1.59 / 4.4 / 8.2 |
+
+With the worker, fewer frames dropped and shorter worst frames than the main path in
+every bench (the first warm Paris round's 32 against 71). No result was superseded or
+stale in these runs.
+
+The same on the final commit, with the js worker too, but with other agents' builds
+running (load average 10 at the start, 35 at the end):
+
+| bench | path | dropped (each round) | max frame (median, ms) | label CPU mean / p95 / max (median, ms) |
+| :-- | :-- | :-- | --: | :-- |
+| lux-zoom warm | main | 19, 11, 7 | 50.0 | 4.51 / 17.1 / 50.3 |
+| | worker | 0, 0, 0 | 16.8 | 1.41 / 3.5 / 10.3 |
+| | worker-js | 316, 0, 0 | 16.8 | 1.19 / 2.8 / 7.8 |
+| lux-zoom cold | main | 550, 6, 1087 | 133.4 | 8.02 / 21.7 / 96.1 |
+| | worker | 326, 4, 959 | 150.0 | 4.56 / 13.5 / 39.6 |
+| | worker-js | 64, 4, 1017 | 83.3 | 2.64 / 7.1 / 19.1 |
+| paris-zoom warm | main | 11, 14, 4 | 66.7 | 5.47 / 14.0 / 52.6 |
+| | worker | 3, 178, 204 | 83.3 | 3.82 / 10.1 / 24.4 |
+| | worker-js | 3, 23, 381 | 66.7 | 2.51 / 6.1 / 14.4 |
+| paris-zoom cold | main | 36, 53, 425 | 83.3 | 5.77 / 16.0 / 61.3 |
+| | worker | 20, 20, 124 | 33.4 | 2.00 / 5.2 / 10.0 |
+| | worker-js | 69, 19, 18 | 33.4 | 2.02 / 5.3 / 16.9 |
+
+The rounds with hundreds of drops come and go with the load (no path has them in every
+round, and every path has some). The worker's two bad warm Paris rounds have
+single operations of 36 to 39 ms (one upload, one layout) that take under 3 ms in the
+other rounds: stalls of the machine, not label work; its label CPU stays below the main
+path's in every bench. Not a clean acceptance run: the clean one is the table above.
+Once more at a load of 40 to 44 (every path dropping hundreds of frames): the worker
+dropped fewer frames than the main path in 11 of the 12 rounds of the four benches, its
+median worst frame shorter in all four (100 to 167 ms against 117 to 233), its label CPU
+per frame lower (mean 5.2 to 7.4 ms against 8.4 to 9.8). And at a load of 7 to 14:
+
+| bench | path | dropped (each round) | max frame (median, ms) | label CPU mean / p95 / max (median, ms) |
+| :-- | :-- | :-- | --: | :-- |
+| lux-zoom warm | main | 44, 302, 26 | 66.6 | 5.42 / 19.3 / 60.5 |
+| | worker | 114, 227, 0 | 83.3 | 3.07 / 10.0 / 25.0 |
+| | worker-js | 21, 301, 0 | 50.0 | 2.54 / 7.4 / 13.2 |
+| lux-zoom cold | main | 45, 485, 13 | 66.7 | 5.21 / 19.9 / 42.3 |
+| | worker | 39, 183, 6 | 66.7 | 2.23 / 6.2 / 13.9 |
+| | worker-js | 87, 127, 5 | 66.6 | 3.09 / 10.1 / 23.7 |
+| paris-zoom warm | main | 108, 122, 45 | 100.0 | 7.02 / 17.8 / 70.8 |
+| | worker | 55, 8, 22 | 33.5 | 2.94 / 8.0 / 16.8 |
+| | worker-js | 11, 353, 257 | 100.0 | 4.33 / 10.7 / 25.0 |
+| paris-zoom cold | main | 63, 277, 124 | 100.0 | 7.28 / 21.1 / 69.6 |
+| | worker | 79, 49, 30 | 66.7 | 2.82 / 7.8 / 16.0 |
+| | worker-js | 25, 453, 56 | 50.1 | 3.08 / 9.0 / 21.8 |
+
+The wasm worker dropped fewer frames than the main path in 10 of the 12 rounds (in all,
+812 against 1,654), more in two (114 against 44 on the first warm Luxembourg round, 79
+against 63 on the first cold Paris one), and its median worst frame is longer once
+(warm Luxembourg, 83 against 67 ms). Its label CPU per frame is about half the main
+path's, its maximum a quarter to two fifths, in every bench. So the acceptance holds on
+the clean run of the earlier table and on the totals here, not round by round on a
+loaded machine.
+
+### Off screen at the end of pans
+
+At the end of the pans of the earlier section (Paris z17 and z19, the zoom 14 → 18;
+laptop, 2 rounds), then, after the pans, five steps at the same zoom (two further east,
+then three back west past the pan's end), each settled: the labels on screen are
+identical between the paths at every stop, and so is the step placed (2,545, 3,995 and 2,861 labels, in the same order). Off screen the
+drawn labels differ (4 to 28, the nearest 85 px outside the view), as before. Their
+cause, in `Label_layer`: only the labels near a box (the view grown by a quarter on each
+side, made by `rebuild` and `apply_step`) have an item (`near`: within twice their reach
+of the box), and only those within their reach of it are rasterised (`within`); the box
+is made when a step is applied or the view leaves it.
+
+- At the end of the pans the two paths' boxes differ (the last step was applied at a
+  different moment of the pan), and each path's own labels lie nearer its own box
+  (all 127 differing labels of both pans and rounds: a label drawn by main only is
+  nearer main's box than the worker's, and the other way round; the transform from the
+  frame to the screen fitted on the labels both draw).
+- At the end of the zoom the boxes are identical and the steps too, yet 1 to 8 labels
+  differ, 42 to 336 px outside the box: inferred, not traced, labels between their reach
+  and twice their reach of the box, which have an item but are drawn only if their image
+  is already in the atlas from an earlier box (which differs with the history).
+
+Never visible: the view is inside the box (else it is made again), and a label whose text
+reaches into the view is within its reach of the box, so it has an item and an image;
+what is drawn in the view is the step's, the same on both paths.
+
+### Pans of 0.3 of the view without a new label set
+
+Five pans of 0.3 of the view's shorter side from three starts each in Luxembourg-Ville
+and Paris, zooms 16 to 19, laptop (1280×800) and, on Luxembourg, phone (412×915) viewports,
+one round: pans that kept the set of label chunks (of 5):
+
+| | z16 | z17 | z18 | z19 |
+| :-- | :-- | :-- | :-- | :-- |
+| Luxembourg, laptop | 1, 2, 0 | 1, 2, 2 | 1, 2, 3 | 3, 3, 4 |
+| Paris, laptop | 0, 0, 0 | 0, 1, 0 | 0, 0, 2 | 2, 3, 3 |
+| Luxembourg, phone | 2, 3 | 3, 3 | 5 | 5 |
+
+The same on both paths at every start. Below z19, and on Paris at every zoom, most pans
+change the set (the label chunks are small where the data is dense), so the strict check
+(every pan without a new set) does not hold. A hysteresis on the set (keep it while it
+covers the view) would make the labels at a stop depend on the way there: smoke.sh's
+check that the last stop shows the labels of a page opened there would no longer hold.
+Not done; smoke.sh keeps "at least one pan without a new set" at z19 on Luxembourg.
+
+### Pans and a zoom, laptop, unthrottled and throttled
+
+The earlier section's benchmarks (1280×800, Paris: a pan at z17, one at z19, the zoom
+from 14 to 18; warm) on the final code, with the js worker, the page unthrottled (3
+rounds, load average 40), throttled 4× (2 rounds, load 39 to 20) and 6× (2 rounds, load
+20 to 14). Chrome does not throttle workers (it refuses: "Operation is only supported
+for pages, not workers"), so the worker runs at full speed in the throttled runs.
+Label CPU per frame mean / p95 / max (median of the rounds, ms), frame CPU mean, frames
+dropped and frames over 16 ms of CPU (each round):
+
+| | path | label CPU | frame CPU | dropped | over 16 ms |
+| :-- | :-- | :-- | --: | :-- | :-- |
+| z17 pan, 1× | main | 5.94 / 11.8 / 31.4 | 8.25 | 21, 9, 5 | 34, 22, 22 |
+| | worker | 1.17 / 9.6 / 19.2 | 3.72 | 7, 0, 0 | 21, 6, 18 |
+| | worker-js | 0.97 / 7.9 / 22.1 | 3.35 | 6, 1, 2 | 16, 10, 15 |
+| z19 pan, 1× | main | 2.73 / 9.9 / 24.6 | 4.77 | 3, 0, 0 | 14, 6, 9 |
+| | worker | 0.46 / 2.0 / 20.5 | 2.53 | 0, 0, 1 | 4, 3, 4 |
+| | worker-js | 0.46 / 1.7 / 23.0 | 2.43 | 0, 0, 0 | 6, 4, 6 |
+| zoom, 1× | main | 8.69 / 13.6 / 29.9 | 15.35 | 205, 199, 144 | 146, 136, 89 |
+| | worker | 4.76 / 9.8 / 21.2 | 12.23 | 238, 205, 140 | 124, 107, 69 |
+| | worker-js | 4.61 / 9.7 / 17.4 | 11.82 | 218, 195, 147 | 115, 96, 72 |
+| z17 pan, 4× | main | 8.11 / 24.2 / 44.2 | 18.65 | 316, 190 | 280, 198 |
+| | worker | 4.20 / 30.0 / 70.1 | 14.95 | 199, 183 | 142, 144 |
+| | worker-js | 3.09 / 21.4 / 70.6 | 13.27 | 134, 146 | 114, 134 |
+| z19 pan, 4× | main | 5.89 / 19.7 / 36.8 | 13.82 | 170, 106 | 178, 127 |
+| | worker | 1.42 / 6.7 / 56.1 | 9.92 | 58, 73 | 61, 79 |
+| | worker-js | 1.48 / 6.8 / 67.2 | 10.05 | 52, 71 | 52, 83 |
+| zoom, 4× | main | 13.87 / 23.0 / 47.9 | 37.00 | 851, 703 | 462, 455 |
+| | worker | 11.71 / 22.6 / 49.4 | 35.74 | 964, 504 | 445, 361 |
+| | worker-js | 10.90 / 22.0 / 43.7 | 33.60 | 816, 531 | 429, 360 |
+| z17 pan, 6× | main | 9.15 / 27.9 / 58.1 | 21.44 | 377, 339 | 278, 275 |
+| | worker | 5.12 / 36.3 / 69.6 | 17.00 | 265, 251 | 171, 166 |
+| | worker-js | 4.38 / 34.0 / 60.5 | 14.02 | 244, 89 | 165, 91 |
+| z19 pan, 6× | main | 6.10 / 19.9 / 39.1 | 13.43 | 92, 112 | 114, 135 |
+| | worker | 1.20 / 6.8 / 51.1 | 7.16 | 3, 46 | 9, 53 |
+| | worker-js | 1.09 / 5.9 / 46.6 | 6.43 | 3, 29 | 6, 32 |
+| zoom, 6× | main | 12.61 / 21.5 / 37.8 | 30.41 | 275, 791 | 254, 472 |
+| | worker | 8.39 / 16.6 / 29.1 | 21.34 | 168, 353 | 237, 309 |
+| | worker-js | 12.85 / 26.5 / 55.8 | 36.07 | 1134, 372 | 456, 351 |
+
+With the machine this loaded the drops are mostly the load's (the zoom drops a hundred
+frames unthrottled on every path, none in the earlier section). What holds across the
+table: the worker cuts the page's mean label CPU per frame by 44 to 83% on the pans, 16
+to 45% on the zoom, and the page drops fewer frames on the pans. Not
+better: the worst frame of the throttled z17 pan (label CPU p95 30 to 36 and max 70 ms
+against 24 to 28 and 44 to 58 on the main path; see below), and the zoom throttled 4×
+(no difference beyond the rounds' spread). The js worker is as good as the wasm one on
+the page's side (the page's work is the same), slower to start (above).
+
+Unthrottled on a quiet machine (load average 1 to 3, one round, `benchdetail=1`), the
+page's label CPU per frame, mean / p95 / max (ms), frames dropped:
+
+| | main | worker |
+| :-- | :-- | :-- |
+| laptop, z17 pan | 1.58 / 4.7 / 20.8, 0 | 0.32 / 2.4 / 4.4, 0 |
+| laptop, zoom 14 to 18 | 2.85 / 5.7 / 14.3, 0 | 1.11 / 2.3 / 5.1, 1 |
+| phone viewport, Paris zoom (warm) | 1.74 / 7.8 / 19.5, 0 | 0.33 / 0.8 / 2.1, 0 |
+| phone viewport, Luxembourg zoom (warm) | 0.79 / 4.5 / 14.1, 0 | 0.23 / 0.6 / 1.3, 0 |
+
+The worker's longest label frame: 4.4 and 5.1 ms on the laptop (the layout of labels and
+fades, up to 2.9 ms, a result's application up to 1.2, a chunk's read up to 1.2), 1.3
+and 2.1 on the phone viewport, against 14 to 21 ms on the main path (placement up to
+20.7, the atlas's drawing and readback up to 18 and 16). A result's handling at most 0.4
+ms on the phone viewport. The 19 to 21 ms maxima of the worker in the table above are
+the load's (40).
+
+The worst frames of the z17 pan throttled 4×, with the breakdown (`benchdetail=1`, one
+more round each, load 10 to 14; that round: main 223 frames dropped, worker 24): with
+the worker, the five longest label frames (31 to 38 ms) are a result applied (7 to 14
+ms, the frame budget cannot split one result), the layout of the labels and fades (7 to
+15 ms, the same work as on the main path) and 6 to 10 ms not in the breakdown's parts
+(the contour labels' placement among them, inferred: the remainder is not a clean
+measure, it is negative in one of the main path's frames); on the
+main path (36 to 55 ms) the atlas's drawing and readback (8 to 18 ms), the layout (15 to
+21 ms) and the placement. Throttled 4×, the 14 ms of a result's application would be
+about 3.5 ms unthrottled (inferred; measured unthrottled on the laptop's pans: at most
+3 ms).
+
+### Start-up
+
+Fresh pages (laptop, 1280×800), from the network (the store emptied) and from the store
+(the store filled, a new page), 3 rounds, the final build (load average 3 to 9). First
+labels: the first frame with a label drawn, ms after navigation start (median, then the
+rounds). "worker-late" starts the worker when the map starts (`labelworkerearly=0`)
+rather than with the page.
+
+| network | main | worker | worker-late | worker-js |
+| :-- | :-- | :-- | :-- | :-- |
+| Paris z14 | 646 (710, 646, 550) | 706 (709, 706, 623) | 657 (657, 771, 640) | 825 (785, 1012, 825) |
+| Paris z17 | 503 (503, 538, 377) | 527 (465, 527, 652) | 561 (507, 561, 721) | 659 (520, 659, 772) |
+| Paris z19 | 406 (405, 406, 526) | 456 (511, 454, 456) | 519 (551, 519, 503) | 643 (643, 685, 560) |
+| Luxembourg-Ville z17 | 381 (386, 381, 374) | 436 (489, 407, 436) | 476 (526, 475, 476) | 567 (666, 567, 503) |
+
+| store | main | worker | worker-late | worker-js |
+| :-- | :-- | :-- | :-- | :-- |
+| Paris z14 | 551 (551, 558, 524) | 663 (777, 663, 594) | 653 (818, 653, 610) | 855 (986, 855, 773) |
+| Paris z17 | 226 (281, 226, 215) | 367 (455, 360, 367) | 398 (398, 399, 370) | 428 (419, 431, 428) |
+| Paris z19 | 261 (270, 261, 242) | 365 (435, 352, 365) | 372 (390, 370, 372) | 434 (499, 434, 424) |
+| Luxembourg-Ville z17 | 211 (226, 206, 211) | 350 (354, 350, 338) | 338 (345, 338, 311) | 409 (409, 434, 297) |
+
+- No label chunk was read before the view's geometry on any path (0 of 25 to 86, every
+  run); the same labels placed on every path at the four views.
+- The worker's first labels come 25 to 60 ms after the main path's from the network,
+  100 to 140 ms from the store. Most of it is the images: the first label is drawn 50
+  ms (store) to 100 ms (network) after the worker's first result is applied (median),
+  the time to ask the worker for the images and upload them, against 3 to 4 ms on the
+  main path, which draws them in the frame that applies the step. The worker is ready
+  62 ms after the page starts (22 ms from the store, its code cached), its `init` 16
+  ms.
+- Starting the worker with the page (the default of `labelworker=1`) rather than with
+  the map: 34 to 63 ms sooner at three views from the network, 49 ms later at Paris z14
+  (within the rounds' spread there); from the store within 31 ms either way.
+- The js worker under the wasm page: ready as soon, its `init` twice as long (33 ms),
+  its first labels 60 to 190 ms after the wasm worker's. Not worth it.
+- The page's label work on a load: 71 to 144 ms (main) against 5 to 9 ms (worker) from
+  the network, 25 to 104 against 2 to 4 from the store.
+
+### The main path's loader order on a slow link
+
+The main path now requests the view's label chunks once its geometry is loaded, or 500
+ms after it stopped being loaded (as the worker reads them). On a slow link (Chrome's
+network emulation: 150 ms latency, 250 kB/s), cold pans of 8 s (Paris z17, Luxembourg
+z16; laptop; 2 rounds), against the commit before this work (80dbde4, "base"):
+
+| pan | path | frames with the view's labels complete during the pan | labels complete after the pan's end | label chunks read |
+| :-- | :-- | :-- | :-- | :-- |
+| Paris z17 | main | 46.8%, 46.8% | 457, 461 ms | 64 |
+| | base | 49.1%, 49.3% | 455, 460 ms | 64 |
+| Luxembourg z16 | main | 57.2%, 56.6% | before the end | 26 |
+| | base | 59.9%, 59.5% | before the end | 26 |
+
+Two to three points fewer frames with the view's labels complete during the pan, the
+same time to complete them after it, the same chunks read, the same labels drawn on
+average (595 against 600, 156 against 156).
+
+Fresh pages, main against base (80dbde4), 3 rounds, at a load average of 2: first
+labels and map complete (median, ms)
+
+| | Paris z14 | Paris z17 | Paris z19 | Luxembourg-Ville z17 |
+| :-- | :-- | :-- | :-- | :-- |
+| network, main | 464 | 329 | 335 | 299 |
+| network, base | 390 | 278 | 287 | 245 |
+| store, main | 394 | 193 | 213 | 178 |
+| store, base | 400 | 194 | 210 | 175 |
+| map complete, network, main / base | 248 / 267 | 179 / 175 | 162 / 159 | 168 / 207 |
+| map complete, store, main / base | 266 / 282 | 127 / 131 | 133 / 134 | 131 / 151 |
+
+Base read 4 to 40 label chunks before the view's geometry, main none. The default path's
+first labels come 50 to 75 ms later from the network (here a local server: the label
+chunks wait for the geometry's), the same from the store; the map is complete as soon
+or sooner. The same at a load of 40 (times three to four times longer): 70 to 270 ms
+later at three views, 230 ms sooner at Paris z14.
+
+### Contour labels
+
+They stay on the page on both paths (`dem=`; `labelStats()`: `contourMs`,
+`contourMaxMs`, `contourTotalMs`, `contourFrames`). Liechtenstein, a pan at z14.4 and a
+zoom from 12.5 to 15, 480 frames, 2 rounds; load average 35 to 42 (other agents'
+builds), so absolute figures are high:
+
+| | path | contour labels per frame, mean (ms) | largest (ms) | other label CPU per frame, mean (ms) |
+| :-- | :-- | :-- | :-- | :-- |
+| laptop, pan | main | 1.71, 1.72 | 17, 20 | 0.11, 0.17 |
+| | worker | 1.66, 1.05 | 12, 8 | 0.07, 0.10 |
+| laptop, zoom | main | 3.42, 2.57 | 34, 22 | 0.68, 0.54 |
+| | worker | 4.20, 2.62 | 30, 24 | 0.41, 0.46 |
+| phone, 4× throttled, pan | main | 5.18, 4.48 | 40, 50 | 1.18, 0.91 |
+| | worker | 5.15, 3.74 | 65, 33 | 0.67, 0.60 |
+| phone, 4× throttled, zoom | main | 10.3, 9.5 | 61, 79 | 2.27, 3.06 |
+| | worker | 10.2, 9.3 | 53, 48 | 3.19, 2.52 |
+
+(The largest is the page's since it started, so it may include the load.) Where there is
+relief, the contour labels cost the page more than the other labels do with the worker,
+several times more during a zoom: the next thing to move, if relief is to be on by
+default.
+
+### Tests
+
+On 860a1cd (the label code as it stays; since, only the bench hook's `benchdetail`,
+3a821fe, on which `dune build`, `dune test --force` and `smoke.sh` passed again, 0, 0
+and 0), each under `capped 3G`, load average 16 to 50:
+`dune build` 0, `dune test --force` 0, `web/test/smoke.sh` 0 (with
+`luxembourg-m9-evict-worker`: 6 evictions, no reset, 290 images drawn by the worker),
+`web/test/chunks.sh` 0 (`order`: 0 label chunks read before the view's geometry on
+fresh pages, every path; `fallback`: start, init, crash, silent and kill, each followed
+by the page's own labels, identical to a page without the worker), `web/test/route.sh`
+0 (Luxembourg skipped: no routing pack in `web/data`), `web/test/offline.sh` 0, run as
+`CHECKS="a b c d f"` then `CHECKS=bench` (the benchmark under SwiftShader: 12 minutes
+at a load of 17, not finished after 45 at a load of 40 to 53, an earlier run), with Paris built from `idf-1215` (`OFFLINE_DBS`): a cold offline
+start and a browser restart with `labelworker=1` show the page's own labels (38 on
+Luxembourg, 44 on Paris), the worker reading 15 and 32 label chunks from the store.
+
+Two failures on the way were data, not code: the Monaco and Liechtenstein packs and
+routing packs in the worktree's `web/data` had been copied from another checkout,
+built from other extracts than the maps (Liechtenstein's routing pack framed at
+(1063793, 5968125), the map at (1063834, 5968158): routing disabled, and `route.sh`
+failed; `chunks.sh`'s equivalence of the Monaco pack and map differed by 0.3 and 1.3%
+of pixels away from edges). Built again from the maps' databases, both pass.
+
+### Recommendation
+
+The wasm worker can become the default. It takes the label work off the page (its label
+CPU per frame a half to a sixth of the main path's, its worst a quarter to two fifths
+on the phone viewport throttled 4×), the page drops fewer frames on the phone
+viewport's zooms and on the laptop's pans (the laptop's zoom: no difference), labels
+are never missing (fallback tested at start, init, crash, silence and kill), it works
+offline, and the main path stays as it was. The js worker brings nothing more on the
+page's side and shows its first labels 60 to 190 ms later: keep it for the js build
+only.
+
+What remains: first labels 25 to 60 ms later from the network and 100 to 140 ms from the
+store (a round trip for the atlas's images; the worker could draw a result's images
+before sending it); glyph edges differ by a few pixels from the page's drawing (the
+worker's OffscreenCanvas); the contour labels, the layout and fades stay on the page
+(the largest remaining part of a throttled frame, with a result's application, up to
+14 ms at 4×); Chrome does not throttle workers, so these benchmarks overstate a slow
+phone's worker; and no measurement on a phone in this round (OffscreenCanvas text and
+uploads there unmeasured since the worker draws).
+
+## One-way arrows inside the road (December 17, 2026)
+
+The head of an arrow was min(0.64 L, w + 1.5) wide on a road w wide (CSS pixels), arrows
+drawn from 3.5 pixels: on minor roads at zoom 16 (4.1 pixels) the head overflowed the
+road by 0.75 pixels on each side. Tried (release site, `arrowmargin` and `arrowmin`
+query parameters of a build not kept, the head min(0.64 L, w − 2m)), at Levallois-Perret
+(2.2870, 48.8930) at zooms 16, 16.5, 17, 18 and Châtelet (2.3470, 48.8590) at 17, 800×600,
+at dpr 1 and 2.625, every arrow drawn: m = 0.25, 0.5, 1. At 16 (4.1 pixel streets), m =
+0.5 and 1 make dashes at dpr 1 (heads of 3.1 and 2.1 pixels), 0.25 a small arrow; at dpr
+2.625 a head of 3.1 CSS pixels (8 device pixels) is still an arrow. From 16.5 (5.9
+pixels) all three read; 1 looks thin. At 17 and above the head is bound by 0.64 L: no
+change.
+
+Chosen: m = 0.5 (the head 1 pixel narrower than the road, half a pixel of road on each
+side), arrows from 5 pixels at dpr under 2 (the head at least 4, 2.5 times the shaft),
+from 4 at dpr 2 or more (minor roads keep their arrows at 16 on a phone). Sizes:
+`web/README.md`, "One-way arrows". `web/test/smoke.sh`, Luxembourg at 17.3: 42 arrows,
+17 of them 8 pixels long or more (39 and 16 before); none at 15.5. No geometry or
+instance change: the same quads.
+
+## Area patterns (December 16, 2026)
+
+Hatching and stippling of areas (section 1 of the style roadmap, "Area hatching and
+stippling"); branch `worktree-agent-af8b600f198a12be6`, base f2d5101. Design and style
+in `web/README.md` ("Area patterns"). Manifest version 13 (an optional section
+`patterns`); versions 11 and 12 read as "no pattern". Another branch may also take 13: the
+number is to be settled at the merge.
+
+**Bytes.** Patterns themselves are in the manifest only: a first build with patterns on
+the existing classes only (wetland, sand, glacier, military) gave `.chunks` and `.mapidx`
+byte-identical to f2d5101's for Monaco, Liechtenstein, Luxembourg and Île-de-France, the
+manifests 568 bytes larger, map packs and format-2 maps identical (but for the data file's
+name in the format-2 `.map`). The three classes split out to carry a pattern (cemetery
+from park, orchard and vineyard from farmland) do change the chunks, as any new class
+does (their polygons are no longer merged with their old class's, and they get a draw
+range of their own); the brief's "bytes unchanged" does not hold for them:
+
+| file | f2d5101 | patterns | change |
+| :-- | --: | --: | --: |
+| monaco.chunks | 201,786 | 201,850 | +64 |
+| liechtenstein.chunks | 2,001,332 | 2,001,844 | +512 |
+| luxembourg.chunks | 30,473,848 | 30,482,872 | +9,024 (0.03%) |
+| idf.chunks | 140,580,964 | 140,591,908 | +10,944 (0.008%) |
+| manifests (each) | 56,904 to 117,960 | | +1,240 |
+| luxembourg.mapidx, idf.mapidx | | | same size, contents differ |
+| monaco.pack (map pack) | 740,408 | 740,664 | +256 |
+| liechtenstein.pack | 7,661,720 | 7,661,976 | +256 |
+| monaco format 2 `.chunks` / `.map` | 681,876 / 25,728 | 681,940 / 26,112 | +64 / +384 |
+
+The last build (the military hatch's z and the orchard and vineyard fills' z changed)
+has the same chunks and indexes as the one before it, byte for byte, in all four
+regions: z is in the manifest only. Peak memory is unchanged (Luxembourg 373 MB before,
+375 MB after; Île-de-France 2.01 GB both). Build times were not measured reliably: runs
+of the same source differ twofold on this shared machine (Île-de-France 38 to 93 s, 81 s
+before; Luxembourg 17.5 s before, 25.6 and 37.3 s after).
+
+Precedence: the classes are first match, the new ones last. Of Luxembourg's 846 and
+Île-de-France's 3,186 cemeteries none carries a tag of a class between park and the end
+(they are all now `cemetery`); of 7,233 and 1,305 orchards and vineyards, the ones with
+another class's tag (scrub, garden, heath, park) keep that class, as before.
+
+**GPU time** (`__map.gpuBench(60)`: GPU timer queries, median of 60 frames, then the
+median of 3 rounds in alternating order; 1280 × 800 at dpr 1, Chrome on the laptop's
+Intel Iris Xe through ANGLE, the real GPU), f2d5101's site, this one, this one with
+`pattern=0`:
+
+| view | f2d5101 | patterns | `pattern=0` |
+| :-- | --: | --: | --: |
+| Père-Lachaise z16 (crosses over most of the view) | 4.98 ms | 4.99 | 4.97 |
+| vineyards near Remich z15 (dots) | 2.33 | 1.90 | 1.72 |
+| Paris z14 | 24.3 | 20.8 | 20.5 |
+| Luxembourg z12 | 8.48 | 8.61 | 9.44 |
+| Villacoublay z14 (an air base: little hatch, below) | 9.63 | 7.75 | 8.25 |
+
+Rounds of one site differ by up to 2.8 ms (Luxembourg z12: 7.7 to 10.5). With and
+without patterns on the same site, the medians are within that spread everywhere: no cost
+of the patterns is measurable. Against f2d5101, Paris z14 is 3.5 ms faster (24.3 against
+20.8 and 20.5; its rounds 23.5 to 25.0 ms, those since 20.1 to 24.2): not a cost, and not from
+the patterns (`pattern=0` is as fast); unexplained. The plain fills' shader is
+unchanged: a pattern is a second draw of its class's triangles with its own program.
+
+**Checks.**
+- `test_map_chunk_v3`, `test_label_order` and `test_label_kept`, which `dune test`
+  skipped (`web/data` was empty then), run on this build's maps: status 0 each.
+- `dune build` and `dune test` (status 0; `test_chunks`: manifest round trips with and
+  without patterns, version 12 read with none, 19 bad manifests refused (values and bytes), the
+  reference arithmetic of `Pattern`: steps, anchoring, nesting across a step, hatch
+  period and share at k 1 and 2.625, horizontal and diagonal).
+- Screenshots of 13 places (vineyards near Remich, orchards, cemeteries of Merl and
+  Notre-Dame and Père-Lachaise, the Waldhof depot, Villacoublay, wetlands, sand) at dpr 1
+  and 2.625, before and after; zoom sweeps in 0.25 steps with 0.49/0.50/0.51 around the
+  half levels; pans across chunk edges at Père-Lachaise. Fixed after the first look: the
+  military hatch was drawn under the woods and grass inside the area (z 11), now over
+  them (z 19, under water).
+- `web/test/chunks.sh`: a suite `patterns` (the Waldhof, Sanem and Diekirch military
+  areas, zooms 16 and 17.4, dpr 1 and 2.625; status 0 with the whole script): on the
+  view's plain pixels (84% of the window at zoom 16, 98% at 17.4: forest tracks cross the
+  others), the hatch's share 12.5 to 12.6% (pattern 12.5%), its period 8.50 px at zoom
+  16 dpr 1 (8.00), 21.25 (21.00) at dpr 2.625, 11.25 (10.56) and 28.25 (27.71) at 17.4,
+  and the same coverage, shifted, after a pan of 40 px (mean difference 0.000). A first
+  version of the suite, which required a window plain at 95% and averaged the spacing,
+  failed on the data (no such window at zoom 16; a missed line at 17.4).
+- `web/test/smoke.sh`: status 0 (with `routing.wasm` and Monaco's and Liechtenstein's
+  routing packs built for it: without them its pack pages fail on the 404s).
+
+**Defect: military airfields.** The air base of Villacoublay is one polygon tagged
+`aeroway=aerodrome` and `landuse=military`: the class `aerodrome`, before `military`,
+takes it (first match), so it gets neither the military fill nor the hatch (it had no
+military fill before either). Only its small neighbours tagged `landuse=military` alone
+are hatched. A class for military aerodromes (the aerodrome's fill and the hatch) before
+`aerodrome` would fix it, at the cost of every later class id; not done.
+
+**Not done.** Extras beyond sand (scree, quarries, allotments and the like): not
+patterned; patterns on lines; marks other than the four kinds (a texture per pattern).
+
+## Strokes beside their line (December 17, 2026)
+
+Offset lines (section 1 of the style roadmap, "Offset lines"); branch
+`worktree-agent-af8b600f198a12be6`, after the area patterns. Design and style in
+`web/README.md` ("Strokes beside their line"): cycle lanes from zoom 16 (fading in to
+16.5), cliffs' ticks from 15, a band inside nature reserves and national parks from 8.
+Manifest version 13 as the patterns (an optional section `offsets`); versions 11 and 12
+read without offsets. Another branch may also take 13: the number is to be settled at
+the merge.
+
+**Bytes**, against the area patterns' build (same databases):
+
+| file | patterns | offsets | change |
+| :-- | --: | --: | --: |
+| monaco.chunks | 201,850 | 201,914 | +64 |
+| liechtenstein.chunks | 2,001,844 | 2,010,548 | +8,704 (0.43%) |
+| luxembourg.chunks | 30,482,872 | 30,557,240 | +74,368 (0.24%) |
+| idf.chunks | 140,591,908 | 140,766,692 | +174,784 (0.12%) |
+| luxembourg.mapidx | 54,912 | 55,040 | +128 |
+| manifests (Monaco, Liechtenstein, Luxembourg) | 58,144 / 65,376 / 119,200 | 91,056 / 98,288 / 152,240 | +32,912 / +32,912 / +33,040 |
+| idf.map | 87,712 | 120,816 | +33,104 |
+| idf.mapidx | 643,744 | 644,256 | +512 |
+| monaco.pack (map pack) | 740,664 | 742,776 | +2,112 |
+| liechtenstein.pack | 7,661,976 | 7,676,048 | +14,072 |
+| monaco format 2 `.chunks` / `.map` | 681,940 / 26,112 | 682,452 / 45,504 | +512 / +19,392 |
+
+Why:
+- The manifest (Luxembourg's sections: paints +17,760, layers +11,840, offsets +3,120,
+  class names +222): the twelve lane classes (primary, secondary, tertiary and minor
+  roads, each with lanes on both sides, on the right, on the left) carry their road's
+  layers in every bucket of their road (4 levels × one-way or not), plus their lanes:
+  370 layers more. Cliffs and the reserves' band add a layer each; a sided class has as
+  many buckets as before (only those with the sided bit).
+- The chunks: roads with lanes are classes of their own, so their lines are no longer
+  joined with the plain road's; sided lines (cliffs, roads with a lane on one side)
+  are joined head to tail only; lines with a stroke beside them are not cut into
+  runs; the reserves' outlines are new geometry (a class that was not drawn).
+- Map packs and format-2 maps leave offset layers out, but the lane classes' road layers
+  are in them (their roads drawn as before) and their lines are split from the plain
+  roads'.
+
+Peak memory: Luxembourg 380 MB (375 before), Île-de-France 2.07 GB (2.01 GB before).
+Build times are not compared (this shared machine's runs of one source differ twofold).
+
+**Routing is unaffected**: the routing packs built by this branch's `osmq` (with
+this branch's map packs as frames) are byte-identical to those of the patterns' build:
+Monaco 1,189,072 bytes, Liechtenstein 5,672,668.
+
+**GPU time** (`__map.gpuBench(60)`, median of 60 frames, median of 3 rounds in
+alternating order; 1280 × 800 at dpr 1, Intel Iris Xe through ANGLE):
+
+| view | patterns' site | this one | this one, `offset=0` | patterns' site, `offset=0` |
+| :-- | --: | --: | --: | --: |
+| Luxembourg centre z17 (lanes) | 1.68 ms | 1.59 | 1.56 | 1.71 |
+| Route de Luxembourg z17 (lanes both sides) | 0.35 | 0.54 | 0.26 | 0.38 |
+| Rue de Munsbach z17 (lanes on bends) | 0.39 | 0.40 | 0.39 | 0.38 |
+| cliffs at 6.3114, 49.8019 z16 (ticks) | 0.26 | 0.28 | 0.26 | 0.26 |
+| reserves of the Haard, 6.0289, 49.4676 z12 (bands) | 1.60 | 1.95 | 1.60 | 1.56 |
+
+(`offset=0` on the patterns' site changes nothing: it has no offsets; the column shows
+the spread.) Rounds of one view differ by up to 0.5 ms (Route de Luxembourg: 0.32 to
+0.78 with lanes). Only the reserves' view shows a cost above that spread in all three
+rounds: 1.72 to 1.97 ms against 1.59 to 1.98 with `offset=0` and 1.59 to 1.77 before,
+about 0.35 ms (the band is 6 px wide and translucent over long outlines); the lane and
+tick views are within their spread. Paris, once its map was built (2.347, 48.859,
+the same plan as the patterns' table, 3 rounds): z16 5.18 ms before, 5.11 after
+(lanes from 16); z14 13.18 and 13.04; within their spread.
+
+**Checks**: `dune test` exit 0 (the offset reference `osm/render/format/offset.ml`:
+straight lines, miters, the tan 60° clamp, short inner corners; lanes: classes and
+buckets by side, one-way and level, cliffs sided, the sided bit in every tier, labels
+as their roads; manifests of version 13 with offsets: read back and rewritten
+identical, read as version 12 without offsets, 13 malformed sections refused); the
+tests reading `web/data`'s maps run on this build's maps: `test_map_chunk_v3`,
+`test_label_order` and `test_label_kept` exit 0; `web/test/smoke.sh` exit 0 (with
+routing data); `web/test/chunks.sh` exit 0 (every suite: equivalence with M6a, now
+also with `offset=0`, path, views, budget comparison, tiers, dashes, patterns, offsets, order,
+decoders). A first run had failed the new suite `offsets` on every lane, 0.5 to 0.9
+device pixels off in the same direction on both sides and at both dprs: the suite read
+the pixel nearest each sample point instead of the one containing it, half a pixel off
+in x and y; fixed (`Math.floor`).
+
+Suite `offsets` of `chunks.sh` (lane colour's centroid across the road, its expected
+distance `dpr × (w / 2 − 0.75)`):
+
+| line | zoom | dpr | expected | left | right |
+| :-- | --: | --: | --: | --: | --: |
+| Route de Luxembourg (both sides) | 16.5 | 1 | 4.05 | 4.14 | 4.16 |
+| | 16.5 | 2.625 | 10.64 | 10.71 | 10.74 |
+| | 18 | 1 | 12.75 | 12.60 | 12.64 |
+| | 18 | 2.625 | 33.47 | 33.46 | 33.55 |
+| Rue Antoine Meyer (right only) | 16.5 | 1 | 2.22 | none | 2.28 |
+| | 16.5 | 2.625 | 5.83 | none | 5.88 |
+| | 18 | 1 | 7.65 | none | 7.76 |
+| | 18 | 2.625 | 20.08 | none | 20.16 |
+
+Device pixels from the road's centre; every lane within 0.15 px of the expected distance
+(tolerance 0.5), about 1 × dpr pixels of lane colour on each side drawn, none on the
+left of Rue Antoine Meyer.
+
+Screenshots (`shoot.mjs`, dpr 1 and 2.625): lanes on both sides (Route de Luxembourg,
+Rue de Munsbach and its bends, Boulevard Patton), on one side (Rue Antoine Meyer, on the
+right; Rue Notre-Dame and Rue du Fossé in Luxembourg, `cycleway:left=lane`, on the
+left), a zoom sweep 15.5 to 18.5 in quarter levels (nothing at 16, faint at 16.25, full
+at 16.5) and pans of 0.0008° across chunk borders at 17.5 (the lanes unbroken); cliffs
+at 15, 16.5 and 18 (ticks on one side, the right by the offset's sign: the ways'
+direction not checked on these shots); reserves at 12, 14 and 16 (no darker spots at
+vertices since the joins cut both segments); lanes drawn on two bridges (Pont Joseph Bech at 17, Val de Hamm over the
+Alzette at 18), the bridge level itself covered by the buckets' unit test.
+
+The band's side was measured at one place, Birelergronn at z16 dpr 2.625, against the
+same view of the patterns' site (no band): in three columns (CSS x = 60, 100, 140), the
+rows that changed start at the outline's crossing computed from the OSM polygon (within
+a device pixel) and extend 6 CSS px (16 or 17 device rows; 30 at x = 140, near a
+vertex) towards the other crossing of that column, on the
+strip between the two (the polygon's western tongue; its ring is counter-clockwise,
+whose inside is on the left, where the offset puts the band). Not checked: dashes
+beside a line across a chunk cut (the cliffs' ticks use the same phase as dashes on a
+line, measured continuous by the suite `dashes`: inferred).
+
+**Defects and limits**:
+- Where a chain with a stroke beside it ends on a bend (a junction of three ways, a
+  change of class or bucket, or a cell border of the shattering through a vertex), the
+  offset segment ends square to its own direction: a notch of about
+  offset × tan(turn / 2), for lanes at zoom 18 (offsets of 7 to 13 px) about 2 to 3.5 px
+  at a 30° turn. Computed, not measured on the map. Ring starts of the reserves'
+  outlines are such free ends too.
+- Roads in tunnels have no lanes (the tunnel classes are drawn alike); nor do
+  motorways, trunks, service roads and paths (lanes only on primary, secondary,
+  tertiary roads, their links, and residential, unclassified, living streets and
+  `highway=road`).
+- `boundary=protected_area` alone has no band (it also marks heritage areas, and the
+  fast area classifier cannot exclude by a second key).
+- The cliffs' downhill side is taken from the OSM convention (the foot on the right);
+  not checked against terrain.
+- Not done from the roadmap item: dashes along offset lines beyond the cliffs' ticks
+  (they work, unused otherwise), offsets for railway platforms or embankments.
+
 ## Landmarks while zooming (December 17, 2026)
 
 Reported: the Opéra Garnier (`major_theatre`, group 1) not shown below zoom 17.5 (not at
@@ -10169,26 +10845,6 @@ the atlas once, 240 does not (1.6 times the largest view, as chosen before).
 `test_chunks` on Luxembourg is killed by the 3 GB cap at its points-of-interest checks,
 with this change and with d341e80 alike (run by hand only; `dune test` runs Monaco and
 Liechtenstein).
-
-## One-way arrows inside the road (December 17, 2026)
-
-The head of an arrow was min(0.64 L, w + 1.5) wide on a road w wide (CSS pixels), arrows
-drawn from 3.5 pixels: on minor roads at zoom 16 (4.1 pixels) the head overflowed the
-road by 0.75 pixels on each side. Tried (release site, `arrowmargin` and `arrowmin`
-query parameters of a build not kept, the head min(0.64 L, w − 2m)), at Levallois-Perret
-(2.2870, 48.8930) at zooms 16, 16.5, 17, 18 and Châtelet (2.3470, 48.8590) at 17, 800×600,
-at dpr 1 and 2.625, every arrow drawn: m = 0.25, 0.5, 1. At 16 (4.1 pixel streets), m =
-0.5 and 1 make dashes at dpr 1 (heads of 3.1 and 2.1 pixels), 0.25 a small arrow; at dpr
-2.625 a head of 3.1 CSS pixels (8 device pixels) is still an arrow. From 16.5 (5.9
-pixels) all three read; 1 looks thin. At 17 and above the head is bound by 0.64 L: no
-change.
-
-Chosen: m = 0.5 (the head 1 pixel narrower than the road, half a pixel of road on each
-side), arrows from 5 pixels at dpr under 2 (the head at least 4, 2.5 times the shaft),
-from 4 at dpr 2 or more (minor roads keep their arrows at 16 on a phone). Sizes:
-`web/README.md`, "One-way arrows". `web/test/smoke.sh`, Luxembourg at 17.3: 42 arrows,
-17 of them 8 pixels long or more (39 and 16 before); none at 15.5. No geometry or
-instance change: the same quads.
 
 ## Landmarks: the changes apart (December 17, 2026, later)
 

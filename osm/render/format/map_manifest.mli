@@ -88,6 +88,11 @@
                                       tier, bottom-up: from 1, or from the page level
                                       with pages; then those of every label tier)
     nodes        f64   4 per node     min_x, min_y, max_x, max_y
+    patterns     f32   8 per pattern  version 13, when a layer has a pattern: layer,
+                                      kind, spacing_px, row_px, size_px,
+                                      thickness_px, angle, stagger (below)
+    offsets      f32   6 per offset   version 13, when a stroke has an offset: layer,
+                                      ref_k, px, ref metres, ref min_px, ref max_px
     v}
 
     A page: a {!Container} with magic ["OSMMPAGE"], version 1 (of a version 6
@@ -125,13 +130,23 @@
     [label_sets], the stored size its chunks were merged up to
     ([label_set.set_chunk_bytes]): a map whose label sets were merged is written
     as version 12; the chunk records and the chunks are as in version 11, so a
-    version 11 map is read as before (its sets' [set_chunk_bytes] 0). Format-2
-    maps have no dashes (their style table is the style's without them, so they
-    stay version 6, byte for byte). {!read} reads version 5 as version 6 with
-    chunk format 2, and rejects versions 1 to 4 with a message saying to rebuild
-    (or convert) the map, a version 6 map of format 3 (its chunks have the older
-    layout) with a message saying to rebuild it, and a chunk format other than 2
-    and 3 (version 6) or 3 (versions 7 and 8).
+    version 11 map is read as before (its sets' [set_chunk_bytes] 0). Version 13
+    (December 16, 2026) is version 12 with area patterns ({!Map_pack.pattern},
+    drawn by {!Pattern}): an optional section [patterns] (f32, 8 per layer with
+    a pattern, by increasing layer: the layer's index, kind (1 hatch, 2 dots, 3
+    bars, 4 crosses), spacing_px, row_px, size_px, thickness_px, angle, stagger
+    (0 or 1)), present when a layer has a pattern: a map with one is written as
+    version 13; a map of an older version has no pattern. Version 13 also has
+    strokes beside their lines ({!Map_pack.offset}): an optional section
+    [offsets] (f32, 6 per stroke with an offset, by increasing layer: the
+    layer's index, ref_k, px, then the reference width's metres, min_px and
+    max_px), present when a stroke has an offset; a map of an older version has
+    none. Format-2 maps have no dashes (their style table is the style's without
+    them, so they stay version 6, byte for byte). {!read} reads version 5 as
+    version 6 with chunk format 2, and rejects versions 1 to 4 with a message
+    saying to rebuild (or convert) the map, a version 6 map of format 3 (its
+    chunks have the older layout) with a message saying to rebuild it, and a
+    chunk format other than 2 and 3 (version 6) or 3 (versions 7 and 8).
 
     {b Buckets.} A layer's [bucket] (and a chunk group's) is a layering level in
     bits 0 and 1 (0: ground, 1 and up: bridges and higher layers, drawn
@@ -304,13 +319,15 @@ type t = {
 val magic : string
 
 val version : int
-(** The latest: 12. *)
+(** The latest: 13. *)
 
 val version_of :
   ?extras:bool ->
   ?dashes:bool ->
   ?dash_widths:bool ->
   ?merged_sets:bool ->
+  ?patterns:bool ->
+  ?offsets:bool ->
   chunk_format:int ->
   content_hash:content_hash ->
   unit ->
@@ -320,12 +337,21 @@ val version_of :
     SHA-256/128), with a dashed layer ([dashes]) 10 (format 3, SHA-256/128), and
     with a dash with lengths in widths ([dash_widths]) 11 (format 3,
     SHA-256/128), with label sets merged up to a stored size ([merged_sets]: a
-    set's [set_chunk_bytes] not 0) 12 (format 3, SHA-256/128).
+    set's [set_chunk_bytes] not 0) 12 (format 3, SHA-256/128), with an area
+    pattern ([patterns]) or a stroke beside its line ([offsets]) 13 (format 3,
+    SHA-256/128).
     @raise Invalid_argument
-      for format 2 with SHA-256/128, or extras or dashes otherwise. *)
+      for format 2 with SHA-256/128, or extras, dashes, patterns or offsets
+      otherwise. *)
 
 val has_dashes : t -> bool
 (** A layer has a dash. *)
+
+val has_patterns : t -> bool
+(** A layer has an area pattern (written as version 13). *)
+
+val has_offsets : t -> bool
+(** A stroke has an offset (written as version 13). *)
 
 val has_merged_sets : label_extras -> bool
 (** A label set has a [set_chunk_bytes] (written as version 12). *)
@@ -425,7 +451,12 @@ val check : t -> unit
     dashes only on the strokes (outline, casing, inline) of a map of format 3
     with SHA-256/128 hashes, finite, [gap_px > 0], [dash_px >= 0] ([> 0] unless
     round), a period of at most 1024 pixels, [dash_w] and [gap_w] between 0 and
-    64 widths.
+    64 widths; patterns only on the fills of such a map, finite, a spacing
+    between 2 and 256 pixels (and a row, for grids), a size above 0 and at most
+    the spacing, a thickness between 0 and 256 (above 0 for bars and crosses),
+    an angle between -360 and 360 degrees; offsets only on the strokes of such a
+    map, finite, [ref_k] between -4 and 4, [px] between -64 and 64 pixels, a
+    reference width of 0 to 1000 metres, [0 <= min_px <= max_px <= 256].
     @raise Container.Format_error otherwise. *)
 
 val check_tree : t -> unit

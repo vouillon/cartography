@@ -567,6 +567,8 @@ let synthetic_manifest ~fanout ~counts =
       min_zoom = 3.;
       fade_zoom = 3.25;
       dash = None;
+      pattern = None;
+      offset = None;
     }
   in
   {
@@ -635,6 +637,338 @@ let as_format3 ?(content_hash = Map_manifest.Blake2b_128) (m : Map_manifest.t) =
   }
 
 let round32 x = Int32.float_of_bits (Int32.bits_of_float x)
+
+(* Version 13: area patterns, on fills, with and without dashes and label sets; older
+   versions read without them; strict validation. *)
+let test_patterns ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
+    (m9 : Map_manifest.t) =
+  let with_pattern ?(layer = 0) q (m : Map_manifest.t) =
+    {
+      m with
+      layers =
+        Array.mapi
+          (fun i (l : Map_manifest.layer) ->
+            if i = layer then { l with paint = { l.paint with pattern = q } }
+            else l)
+          m.layers;
+    }
+  in
+  let hatch =
+    {
+      Map_pack.kind = Hatch;
+      spacing_px = 8.;
+      row_px = 0.;
+      size_px = 1.;
+      thickness_px = 0.;
+      angle = 45.;
+      stagger = false;
+    }
+  in
+  let crosses =
+    {
+      Map_pack.kind = Crosses;
+      spacing_px = 14.;
+      row_px = 14.;
+      size_px = 6.;
+      thickness_px = 1.25;
+      angle = 0.;
+      stagger = true;
+    }
+  in
+  let dash =
+    Some
+      {
+        Map_pack.dash_px = 3.;
+        gap_px = 2.;
+        dash_w = 3.5;
+        gap_w = 2.;
+        round = false;
+        ornament = false;
+      }
+  in
+  let with_dash (m : Map_manifest.t) =
+    {
+      m with
+      layers =
+        Array.mapi
+          (fun i (l : Map_manifest.layer) ->
+            if i = 1 then { l with paint = { l.paint with dash } } else l)
+          m.layers;
+    }
+  in
+  List.iter
+    (fun (name, base, q) ->
+      let m13 = with_pattern (Some q) base in
+      let b = Map_manifest.to_bytes m13 in
+      let r = Map_manifest.read (src_of b) in
+      check
+        ("manifest of version 13 " ^ name ^ ": read back, rewrite identical")
+        (Bytes.get_int32_le b 8 = 13l
+        && r.layers.(0).paint.pattern = Some q
+        && Option.is_none r.layers.(1).paint.pattern
+        && r.layers.(1).paint.dash = base.layers.(1).paint.dash
+        && r.extras = base.extras && r.chunks = m13.chunks
+        && Map_manifest.has_patterns r
+        && Bytes.equal b (Map_manifest.to_bytes r))
+        "differs";
+      (* Its bytes called version 12: read without patterns (the section is not read). *)
+      let b' = Bytes.copy b in
+      Bytes.set_int32_le b' 8 12l;
+      check
+        ("manifest of version 13 " ^ name ^ " called version 12: no pattern")
+        (match Map_manifest.read (src_of b') with
+        | r12 ->
+            (not (Map_manifest.has_patterns r12))
+            && r12.layers.(1).paint.dash = base.layers.(1).paint.dash
+        | exception Container.Format_error _ ->
+            (* Without label sets, version 12 needs... nothing more: it reads. *)
+            false)
+        "")
+    [
+      ("(a hatch, no label sets)", m8, hatch);
+      ("(crosses, label sets)", m9, crosses);
+      ("(a hatch, dashes, label sets)", with_dash m9, hatch);
+    ];
+  check "manifest without patterns: as before (version 8, 9 or 11)"
+    (Bytes.get_int32_le (Map_manifest.to_bytes m8) 8 = 8l
+    && Bytes.get_int32_le (Map_manifest.to_bytes (with_dash m9)) 8 = 11l
+    && Map_manifest.version_of ~patterns:true ~chunk_format:3
+         ~content_hash:Sha256_128 ()
+       = 13
+    && (match
+          Map_manifest.version_of ~patterns:true ~chunk_format:2
+            ~content_hash:Blake2b_128 ()
+        with
+      | _ -> false
+      | exception Invalid_argument _ -> true)
+    && raises (fun () -> Map_manifest.check (with_pattern (Some hatch) m)))
+    "";
+  check "map pack: no pattern written"
+    (match
+       Map_pack.to_bytes
+         {
+           frame = m.frame;
+           background = m.background;
+           classes = m.classes;
+           batches =
+             [|
+               {
+                 cls = 0;
+                 kind = Triangles;
+                 pass = Fill;
+                 z = 1;
+                 first = 0;
+                 count = 0;
+                 paint = { (m.layers.(0).paint) with pattern = Some hatch };
+               };
+             |];
+           fill_xy = f32 [||];
+           fill_idx = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 0;
+           line_xy = f32 [||];
+         }
+     with
+    | _ -> false
+    | exception Invalid_argument _ -> true)
+    "written";
+  let bad_pattern name q =
+    bad ("version 13: " ^ name) (with_pattern (Some q) m8)
+  in
+  bad_pattern "spacing 1" { hatch with spacing_px = 1. };
+  bad_pattern "spacing 300" { hatch with spacing_px = 300. };
+  bad_pattern "size over the spacing" { hatch with size_px = 9. };
+  bad_pattern "size 0" { hatch with size_px = 0. };
+  bad_pattern "nan angle" { hatch with angle = nan };
+  bad_pattern "angle 400" { hatch with angle = 400. };
+  bad_pattern "infinite spacing" { hatch with spacing_px = infinity };
+  bad_pattern "a grid's row 0" { crosses with row_px = 0. };
+  bad_pattern "crosses without thickness" { crosses with thickness_px = 0. };
+  bad_pattern "negative thickness" { hatch with thickness_px = -1. };
+  bad "version 13: a pattern on a stroke"
+    (with_pattern ~layer:1 (Some hatch) m8);
+  (* The section's values, byte by byte: kind, stagger, layer index and order. *)
+  let b = Map_manifest.to_bytes (with_pattern (Some crosses) m8) in
+  let c = Container.read ~magic:Map_manifest.magic ~version:13 (src_of b) in
+  match Container.find c "patterns" with
+  | None -> check "patterns section" false "missing"
+  | Some e ->
+      let set j v =
+        let b' = Bytes.copy b in
+        Bytes.set_int32_le b' (e.offset + (4 * j)) (Int32.bits_of_float v);
+        b'
+      in
+      bad_bytes "version 13: pattern kind 5" (set 1 5.);
+      bad_bytes "version 13: pattern kind 0" (set 1 0.);
+      bad_bytes "version 13: pattern stagger 2" (set 7 2.);
+      bad_bytes "version 13: pattern of layer 2 (of 2)" (set 0 2.);
+      bad_bytes "version 13: pattern of layer -1" (set 0 (-1.));
+      bad_bytes "version 13: pattern of layer 0.5" (set 0 0.5);
+      bad_bytes "version 13: a pattern on the stroke layer 1" (set 0 1.);
+      bad_bytes "version 13: pattern spacing 0" (set 2 0.)
+
+(* Version 13 too: strokes beside their lines (the section [offsets]), alone and with
+   a pattern, dashes and label sets; older versions read without offsets. *)
+let test_offsets ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
+    (m9 : Map_manifest.t) =
+  let with_offset ?(layer = 1) o (m : Map_manifest.t) =
+    {
+      m with
+      layers =
+        Array.mapi
+          (fun i (l : Map_manifest.layer) ->
+            if i = layer then { l with paint = { l.paint with offset = o } }
+            else l)
+          m.layers;
+    }
+  in
+  let lane =
+    {
+      Map_pack.ref_width = { metres = 6.5; min_px = 0.8; max_px = 17. };
+      ref_k = -0.5;
+      px = 0.75;
+    }
+  and ticks =
+    {
+      Map_pack.ref_width = { metres = 0.; min_px = 0.; max_px = 0. };
+      ref_k = 0.;
+      px = -2.5;
+    }
+  in
+  let hatch =
+    {
+      Map_pack.kind = Hatch;
+      spacing_px = 8.;
+      row_px = 0.;
+      size_px = 1.;
+      thickness_px = 0.;
+      angle = 45.;
+      stagger = false;
+    }
+  in
+  let with_hatch (m : Map_manifest.t) =
+    {
+      m with
+      layers =
+        Array.mapi
+          (fun i (l : Map_manifest.layer) ->
+            if i = 0 then
+              { l with paint = { l.paint with pattern = Some hatch } }
+            else l)
+          m.layers;
+    }
+  in
+  (* The values as stored: 32-bit floats (0.8 px reads back as 0.800000012). *)
+  let single x = Int32.float_of_bits (Int32.bits_of_float x) in
+  let stored (o : Map_pack.offset) =
+    {
+      Map_pack.ref_width =
+        {
+          Map_pack.metres = single o.ref_width.metres;
+          min_px = single o.ref_width.min_px;
+          max_px = single o.ref_width.max_px;
+        };
+      ref_k = single o.ref_k;
+      px = single o.px;
+    }
+  in
+  List.iter
+    (fun (name, base, o) ->
+      let m13 = with_offset (Some o) base in
+      let b = Map_manifest.to_bytes m13 in
+      let r = Map_manifest.read (src_of b) in
+      check
+        ("manifest of version 13 " ^ name ^ ": read back, rewrite identical")
+        (Bytes.get_int32_le b 8 = 13l
+        && r.layers.(1).paint.offset = Some (stored o)
+        && Option.is_none r.layers.(0).paint.offset
+        && r.layers.(0).paint.pattern = base.layers.(0).paint.pattern
+        && r.extras = base.extras && r.chunks = m13.chunks
+        && Map_manifest.has_offsets r
+        && Bytes.equal b (Map_manifest.to_bytes r))
+        "differs";
+      let b' = Bytes.copy b in
+      Bytes.set_int32_le b' 8 12l;
+      check
+        ("manifest of version 13 " ^ name ^ " called version 12: no offset")
+        (match Map_manifest.read (src_of b') with
+        | r12 ->
+            (not (Map_manifest.has_offsets r12))
+            && not (Map_manifest.has_patterns r12)
+        | exception Container.Format_error _ -> false)
+        "")
+    [
+      ("(a lane, no label sets)", m8, lane);
+      ("(ticks, label sets)", m9, ticks);
+      ("(a lane, a pattern, label sets)", with_hatch m9, lane);
+    ];
+  check "manifest without offsets: as before"
+    (Bytes.get_int32_le (Map_manifest.to_bytes m8) 8 = 8l
+    && Map_manifest.version_of ~offsets:true ~chunk_format:3
+         ~content_hash:Sha256_128 ()
+       = 13
+    && (match
+          Map_manifest.version_of ~offsets:true ~chunk_format:2
+            ~content_hash:Blake2b_128 ()
+        with
+      | _ -> false
+      | exception Invalid_argument _ -> true)
+    && raises (fun () -> Map_manifest.check (with_offset (Some lane) m)))
+    "";
+  check "map pack: no offset written"
+    (match
+       Map_pack.to_bytes
+         {
+           frame = m.frame;
+           background = m.background;
+           classes = m.classes;
+           batches =
+             [|
+               {
+                 cls = 0;
+                 kind = Segments;
+                 pass = Inline;
+                 z = 1;
+                 first = 0;
+                 count = 0;
+                 paint = { (m.layers.(1).paint) with offset = Some lane };
+               };
+             |];
+           fill_xy = f32 [||];
+           fill_idx = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 0;
+           line_xy = f32 [||];
+         }
+     with
+    | _ -> false
+    | exception Invalid_argument _ -> true)
+    "written";
+  let bad_offset name o =
+    bad ("version 13: " ^ name) (with_offset (Some o) m8)
+  in
+  bad_offset "offset of 5 widths" { lane with ref_k = 5. };
+  bad_offset "offset of 65 px" { lane with px = -65. };
+  bad_offset "nan offset" { lane with px = nan };
+  bad_offset "reference min over max"
+    { lane with ref_width = { metres = 6.5; min_px = 18.; max_px = 17. } };
+  bad_offset "reference of 2 km"
+    { lane with ref_width = { metres = 2000.; min_px = 0.; max_px = 17. } };
+  bad_offset "infinite reference"
+    { lane with ref_width = { metres = infinity; min_px = 0.; max_px = 17. } };
+  bad "version 13: an offset on a fill" (with_offset ~layer:0 (Some lane) m8);
+  let b = Map_manifest.to_bytes (with_offset (Some lane) m8) in
+  let c = Container.read ~magic:Map_manifest.magic ~version:13 (src_of b) in
+  match Container.find c "offsets" with
+  | None -> check "offsets section" false "missing"
+  | Some e ->
+      let set j v =
+        let b' = Bytes.copy b in
+        Bytes.set_int32_le b' (e.offset + (4 * j)) (Int32.bits_of_float v);
+        b'
+      in
+      bad_bytes "version 13: offset of layer 2 (of 2)" (set 0 2.);
+      bad_bytes "version 13: offset of layer -1" (set 0 (-1.));
+      bad_bytes "version 13: offset of layer 0.5" (set 0 0.5);
+      bad_bytes "version 13: an offset on the fill layer 0" (set 0 0.);
+      bad_bytes "version 13: offset of 9 widths" (set 1 9.);
+      bad_bytes "version 13: reference max_px 300" (set 5 300.)
 
 (* Version 10: dashed strokes, with and without the label sets and icons of version 9;
    older versions read without dashes (their spare slots were written 0). Version 11:
@@ -1006,9 +1340,9 @@ let test_manifest () =
     && raises (fun () ->
         Map_manifest.check { m with content_hash = Sha256_128 }))
     "accepted";
-  (let b13 = Bytes.copy b8 in
-   Bytes.set_int32_le b13 8 13l;
-   bad_bytes "manifest version 13" b13;
+  (let b14 = Bytes.copy b8 in
+   Bytes.set_int32_le b14 8 14l;
+   bad_bytes "manifest version 14" b14;
    (* Version 8 bytes called version 9: no label sets nor icons. *)
    let b9 = Bytes.copy b8 in
    Bytes.set_int32_le b9 8 9l;
@@ -1104,6 +1438,8 @@ let test_manifest () =
      && Array.length rp.label_tiers = nt + 1)
     "";
   test_dashes ~bad ~bad_bytes m m8 m9;
+  test_patterns ~bad ~bad_bytes m m8 m9;
+  test_offsets ~bad ~bad_bytes m m8 m9;
   let with_extras f = { m9 with extras = f m9.extras } in
   let with_icon f =
     with_extras (fun e -> { e with icons = Array.map f e.icons })
@@ -1736,6 +2072,113 @@ let test_layering () =
     && Tiers.directed Tiers.defaults.(3)
     && not (Array.exists Tiers.directed (Array.sub Tiers.defaults 0 3)))
     (String.concat " " (List.map string_of_int (tb 14.)))
+
+(* Cycle lanes (Style.lane_classes): the side of the line drawn (one-way roads against
+   their way reversed), the class, the bucket (sided: 8; one-way: 4); cliffs sided;
+   the sided bit only in the tiers that draw arrows; labels of the road. *)
+let test_lanes () =
+  let line tags = Style.classify Line (("highway", "primary") :: tags) in
+  let named c = if c < 0 then "-" else Style.name c in
+  let cases =
+    [
+      ([], "primary", 0);
+      ([ ("cycleway", "lane") ], "primary_lanes", 0);
+      ([ ("cycleway", "track"); ("bridge", "yes") ], "primary_lanes", 1);
+      ([ ("cycleway", "shared_lane") ], "primary", 0);
+      ([ ("cycleway", "no") ], "primary", 0);
+      ([ ("cycleway:both", "lane") ], "primary_lanes", 0);
+      ([ ("cycleway:right", "lane") ], "primary_lane_right", 8);
+      ([ ("cycleway:left", "lane") ], "primary_lane_left", 8);
+      ( [ ("cycleway:right", "lane"); ("cycleway:left", "lane") ],
+        "primary_lanes",
+        0 );
+      ([ ("oneway", "yes"); ("cycleway", "lane") ], "primary_lane_right", 12);
+      ( [ ("oneway", "yes"); ("cycleway", "opposite_lane") ],
+        "primary_lane_left",
+        12 );
+      (* Against its way: drawn reversed, its right lane on the left. *)
+      ([ ("oneway", "-1"); ("cycleway:right", "lane") ], "primary_lane_left", 12);
+      ( [ ("oneway", "-1"); ("cycleway:left", "opposite_lane") ],
+        "primary_lane_right",
+        12 );
+      ( [ ("junction", "roundabout"); ("cycleway", "lane") ],
+        "primary_lane_right",
+        12 );
+      ([ ("tunnel", "yes"); ("cycleway", "lane") ], "tunnel_major", 0);
+    ]
+  in
+  let got =
+    List.map
+      (fun (tags, _, _) ->
+        let tags = ("highway", "primary") :: tags in
+        let c = Style.classify Line tags in
+        (named c, if c < 0 then -1 else Layering.bucket c tags))
+      cases
+  in
+  let want = List.map (fun (_, n, b) -> (n, b)) cases in
+  ignore line;
+  check "lanes: classes and buckets by side, one-way and level" (got = want)
+    (String.concat "; "
+       (List.map (fun (n, b) -> Printf.sprintf "%s %d" n b) got));
+  let cls name =
+    Option.get
+      (Array.find_index
+         (fun (c : Style.style_class) -> c.name = name)
+         Style.classes)
+  in
+  let minor_right =
+    Style.classify Line
+      [ ("highway", "residential"); ("cycleway:right", "lane") ]
+  in
+  check "lanes: minor roads, cliffs sided, roads and lanes on both sides not"
+    (named minor_right = "minor_lane_right"
+    && Layering.sided (cls "cliff")
+    && Layering.bucket (cls "cliff") [] = Layering.sided_bit
+    && Layering.sided (cls "minor_lane_left")
+    && Layering.directed (cls "minor_lane_left")
+    && Layering.layered (cls "secondary_lanes")
+    && (not (Layering.sided (cls "primary")))
+    && (not (Layering.sided (cls "minor_lanes")))
+    && not (Layering.sided (cls "protected_area")))
+    "";
+  check "lanes: the sided bit in every tier, the one-way bit where arrows are"
+    (Layering.tier_bucket ~max_zoom:infinity 13 = 13
+    && Layering.tier_bucket ~max_zoom:14. 13 = 9
+    && Layering.tier_bucket ~max_zoom:14. 8 = 8
+    && Layering.tier_bucket ~max_zoom:14. 5 = 1)
+    "";
+  check "lanes: labelled as their roads"
+    (List.for_all
+       (fun (v, r) ->
+         Label_style.line_class (cls v) = Label_style.line_class (cls r)
+         && Option.is_some (Label_style.line_class (cls v)))
+       [
+         ("primary_lanes", "primary");
+         ("secondary_lane_left", "secondary");
+         ("tertiary_lane_right", "tertiary");
+         ("minor_lanes", "minor");
+       ])
+    "";
+  (* Every lane layer beside its line, at the road's half width less 0.75 px, on its
+     side; no lane layer in packs (an ornament). *)
+  let lane_layers name =
+    List.filter_map
+      (fun (l : Style.layer) -> l.paint.offset)
+      Style.classes.(cls name).layers
+  in
+  check "lanes: offsets by side"
+    (List.map
+       (fun (o : Map_pack.offset) -> (o.ref_k, o.px))
+       (lane_layers "minor_lanes")
+     = [ (0.5, -0.75); (-0.5, 0.75) ]
+    && List.map
+         (fun (o : Map_pack.offset) -> (o.ref_k, o.px))
+         (lane_layers "minor_lane_right")
+       = [ (-0.5, 0.75) ]
+    && List.for_all
+         (fun (l : Style.layer) -> Option.is_none l.paint.offset)
+         (Style.undashed Style.classes.(cls "minor_lanes").layers))
+    ""
 
 (* ---- On an extract ---- *)
 
@@ -2729,11 +3172,12 @@ let check_map ?(v3 = false) name db ~tables ~dir =
        (Map_manifest.content_hash_name kind)
        (String.get_int32_le (read_file manifest) 8))
     (m.content_hash = kind && m'.content_hash = kind
-    (* The style's dashes (some in widths): version 11 in format 3, none in format
-       2. *)
+    (* The style's dashes (some in widths) and area patterns: version 13 in format
+       3, neither in format 2. *)
     && Bool.equal (Map_manifest.has_dashes m') v3
     && Bool.equal (Map_manifest.has_dash_widths m') v3
-    && String.get_int32_le (read_file manifest) 8 = if v3 then 11l else 6l)
+    && Bool.equal (Map_manifest.has_patterns m') v3
+    && String.get_int32_le (read_file manifest) 8 = if v3 then 13l else 6l)
     "";
   check
     (name ^ ": the hashes are those of the chunks' prefixes and tails")
@@ -3354,7 +3798,9 @@ let check_lines name db tables =
      segments as without joining (multiset per class and bucket, undirected): runs and
      shattering only cut at vertices and on the same grid;
    - the open line rows of the tier are named by the runs of render/lines
-     (Line_merge.runs at the tier's bound; bridges whole): each run by its smallest way,
+     (Line_merge.runs at the tier's bound; bridges and lines with strokes beside them
+     whole): each run by
+     its smallest way,
      every way in exactly one run, and a run of several ways within the bound once its
      pieces are put together. *)
 let check_runs name db tables ~work =
@@ -3404,9 +3850,12 @@ let check_runs name db tables ~work =
   |> Q.iter_rows (fun r ->
       let ways = Array.of_list (Row.get r J.ways)
       and starts = Array.of_list (Row.get r J.starts) in
+      let whole =
+        Map_manifest.level (Row.get r J.bucket) > 0
+        || Layering.beside (Row.get r J.cls)
+      in
       let runs =
-        if Map_manifest.level (Row.get r J.bucket) > 0 then
-          [ (0, Array.length ways - 1) ]
+        if whole then [ (0, Array.length ways - 1) ]
         else
           Line_merge.runs ~max_extent
             (Array.of_list (Row.get r J.lons))
@@ -3425,8 +3874,7 @@ let check_runs name db tables ~work =
           let id = Array.fold_left min max_int members in
           if Hashtbl.mem expected id then incr bad;
           Hashtbl.replace expected id ();
-          if b > a && Map_manifest.level (Row.get r J.bucket) = 0 then
-            Hashtbl.replace several id ())
+          if b > a && not whole then Hashtbl.replace several id ())
         runs);
   let not_once =
     Hashtbl.fold (fun _ n acc -> if n <> 1 then acc + 1 else acc) seen 0
@@ -3788,8 +4236,8 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
          (read_file (Filename.concat dir m'.paging.index)));
   check
     (name
-   ^ ": with points of interest, manifest version 12 (label sets merged) read \
-      back")
+   ^ ": with points of interest, manifest version 13 (label sets merged, area \
+      patterns) read back")
     (Map_manifest.complete m' && m'.chunks = m.chunks && m'.extras = m.extras
     && Map_manifest.has_extras m'.extras
     && Map_manifest.has_merged_sets m'.extras
@@ -3797,7 +4245,8 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
          (fun (s : Map_manifest.label_set) ->
            s.set_chunk_bytes = options.poi_label_bytes)
          m'.extras.sets
-    && String.get_int32_le (read_file manifest) 8 = 12l)
+    && Map_manifest.has_patterns m'
+    && String.get_int32_le (read_file manifest) 8 = 13l)
     "";
   check_set_merge name db m' src stats;
   (* A small size (1 kB stored): more chunks, merged from smaller pieces; the data file
@@ -4868,6 +5317,279 @@ let test_dash () =
     (c 0. = 1. && c 16. = 1. && c 1. = 1. && c 4. = 0. && c 2. = 0.)
     ""
 
+(* Area patterns (Pattern): zoom steps and their crossfade, anchoring on the plane
+   (the same coverage of a ground point whatever the view centre, at any zoom), the
+   marks of a step among those of the next, periods and shares, pixel ratios. *)
+(* Offset joins (Offset, the line shader's offset_join): on a straight line, at the
+   offset; at a corner, both segments' ends on one point, each offset segment parallel
+   to its segment at the offset, the miter at most twice the offset away and, at an
+   inner corner, no segment reversed; the same left and right by sign. *)
+let test_offset () =
+  let close ?(eps = 1e-9) a b = Float.abs (a -. b) <= eps in
+  let dist_to_line (ax, ay) (bx, by) (px, py) =
+    (* Signed distance of p to the line a -> b, positive on its left. *)
+    let dx = bx -. ax and dy = by -. ay in
+    ((dx *. (py -. ay)) -. (dy *. (px -. ax))) /. Float.hypot dx dy
+  in
+  let straight = [| (0., 0.); (10., 0.); (25., 0.) |] in
+  check "offset: a straight line at the offset, left and right"
+    (Array.for_all2
+       (fun (x, y) (x', y') -> close x x' && close (y +. 3.) y')
+       straight
+       (Offset.polyline straight 3.)
+    && Array.for_all2
+         (fun (x, y) (x', y') -> close x x' && close (y -. 2.) y')
+         straight
+         (Offset.polyline straight (-2.)))
+    "";
+  (* Polylines with turns of every angle, long and short segments: each offset
+     segment parallel to its own, at the offset (when not clamped). *)
+  let ok_poly pts o =
+    let q = Offset.polyline pts o in
+    let n = Array.length pts in
+    let ok = ref true in
+    for i = 0 to n - 2 do
+      let a = pts.(i) and b = pts.(i + 1) in
+      let qa = q.(i) and qb = q.(i + 1) in
+      (* Never farther than twice the offset from its vertex. *)
+      let far (x, y) (x', y') =
+        Float.hypot (x -. x') (y -. y') > (2. *. Float.abs o) +. 1e-9
+      in
+      if far a qa || far b qb then ok := false;
+      (* Same direction as the segment (not reversed). *)
+      let dx = fst b -. fst a and dy = snd b -. snd a in
+      let ex = fst qb -. fst qa and ey = snd qb -. snd qa in
+      if (dx *. ex) +. (dy *. ey) < -1e-9 then ok := false;
+      (* Ends on the side of the offset. *)
+      if dist_to_line a b qa *. o < -1e-9 || dist_to_line a b qb *. o < -1e-9
+      then ok := false
+    done;
+    !ok
+  in
+  let corner deg l1 l2 =
+    let a = deg *. Float.pi /. 180. in
+    [| (-.l1, 0.); (0., 0.); (l2 *. Float.cos a, l2 *. Float.sin a) |]
+  in
+  let angles = [ 0.; 10.; 45.; 90.; 120.; 135.; 170.; 179. ] in
+  let turns =
+    List.concat_map (fun d -> [ d; -.d ]) angles
+    |> List.concat_map (fun d ->
+        [ corner d 40. 40.; corner d 3. 40.; corner d 40. 2.; corner d 1.5 1.5 ])
+  in
+  check
+    "offset: segments beside theirs, never reversed, miters at most 2 offsets"
+    (List.for_all
+       (fun p -> List.for_all (ok_poly p) [ 3.; -3.; 0.5; -8. ])
+       turns)
+    "";
+  (* An outer corner of 90 degrees with long segments: the miter, at sqrt 2 offsets
+     on the bisector, each offset segment exactly at the offset. *)
+  let q = Offset.polyline (corner 90. 40. 40.) 4. in
+  check "offset: a right angle's miter"
+    (close (fst q.(1)) (-4.)
+    && close (snd q.(1)) 4.
+    && close (dist_to_line (-40., 0.) (0., 0.) q.(0)) 4.
+    && close (dist_to_line (0., 0.) (0., 40.) q.(2)) 4.)
+    (Printf.sprintf "(%g, %g)" (fst q.(1)) (snd q.(1)));
+  (* A turn of 150 degrees (sharper than the 120 degrees of the miter limit): moved
+     tan 60 offsets along each segment, on the bisector. *)
+  let q = Offset.polyline (corner 150. 40. 40.) (-3.) in
+  check "offset: a sharp corner cut at tan 60 offsets along"
+    (close ~eps:1e-9
+       (Float.hypot (fst q.(1)) (snd q.(1)))
+       (3. *. Float.sqrt 3. /. Float.sin (75. *. Float.pi /. 180.)))
+    "";
+  (* The point is the same seen from both segments: Offset.join with the neighbour's
+     arguments (the shader computes it twice). *)
+  let p0 = (0., 0.) and p1 = (7., 1.) and p2 = (9., 6.) in
+  let dir (x0, y0) (x1, y1) =
+    let l = Float.hypot (x1 -. x0) (y1 -. y0) in
+    (((x1 -. x0) /. l, (y1 -. y0) /. l), l)
+  in
+  let t1, l1 = dir p0 p1 and t2, l2 = dir p1 p2 in
+  let a = Offset.join p1 t1 l1 t2 l2 2.5
+  and b = Offset.join p1 t1 l1 t2 l2 2.5 in
+  check "offset: one join point for both segments" (a = b) "";
+  (* An inner corner of short segments: no spike (moved along each by at most half
+     the shorter one). *)
+  let q = Offset.polyline (corner 135. 2. 2.) 5. in
+  let along_in = -.fst q.(1) in
+  check "offset: an inner corner of short segments clamped"
+    (along_in <= 1. +. 1e-9 && ok_poly (corner 135. 2. 2.) 5.)
+    (Printf.sprintf "moved %g along" along_in)
+
+let test_pattern () =
+  let close ?(eps = 1e-9) a b = Float.abs (a -. b) <= eps in
+  let hatch =
+    {
+      Map_pack.kind = Hatch;
+      spacing_px = 8.;
+      row_px = 0.;
+      size_px = 1.;
+      thickness_px = 0.;
+      angle = 45.;
+      stagger = false;
+    }
+  in
+  let dots =
+    {
+      hatch with
+      kind = Dots;
+      spacing_px = 10.;
+      row_px = 8.;
+      size_px = 3.;
+      stagger = true;
+      angle = 0.;
+    }
+  in
+  let bars = { dots with kind = Bars; size_px = 6.; thickness_px = 1. } in
+  let crosses =
+    { dots with kind = Crosses; size_px = 6.; thickness_px = 1.2; row_px = 12. }
+  in
+  let steps z = Pattern.steps z in
+  let sum l = List.fold_left (fun a (_, w) -> a +. w) 0. l in
+  check "pattern: zoom steps and crossfade"
+    (steps 15.2 = [ (15., 1.) ]
+    && steps 15.7 = [ (16., 1.) ]
+    && (match steps 15.5 with
+      | [ (15., a); (16., b) ] -> close a 0.5 && close b 0.5
+      | _ -> false)
+    && (match steps 15.45 with
+      | [ (15., a); (16., b) ] -> a > b && close (a +. b) 1.
+      | _ -> false)
+    && List.for_all (fun z -> close (sum (steps z)) 1.) [ 3.; 14.41; 17.59 ]
+    && Pattern.steps ~band:0. 15.5 = [ (16., 1.) ]
+    && Pattern.steps ~band:0. 15.49 = [ (15., 1.) ])
+    "";
+  (* A ground point seen from two view centres far apart (Paris, 2,600 km of pan), at
+     fractional zooms and two pixel ratios: the same coverage at its pixel. *)
+  let x0 = 261_500.123 and y0 = 6_250_300.456 in
+  let anchored p =
+    List.for_all
+      (fun (zoom, dpr) ->
+        let ppu = Mercator.pixels_per_unit ~zoom *. dpr in
+        List.for_all
+          (fun (gx, gy) ->
+            let px = x0 +. gx and py = y0 +. gy in
+            let cov (cx, cy) =
+              Pattern.at p ~dpr ~zoom ~x:cx ~y:cy
+                ((px -. cx) *. ppu, (py -. cy) *. ppu)
+            in
+            close ~eps:1e-4
+              (cov (x0, y0))
+              (cov (x0 -. 1234.567, y0 +. 2_600_000.)))
+          [ (0., 0.); (3.21, -7.7); (101.5, 55.25); (-0.33, 0.71) ])
+      [ (15., 1.); (16.37, 2.625); (17.5, 1.); (18.52, 2.) ]
+  in
+  check "pattern: anchored on the plane (hatch, dots, bars, crosses)"
+    (anchored hatch && anchored dots && anchored bars && anchored crosses)
+    "";
+  (* The marks of a step are among those of the next: at the centre of a line (dot) of
+     step 15, the pattern of step 16 is covered too. *)
+  let nested p (qx, qy) =
+    (* (qx, qy): a mark's centre at step 15 (pattern pixels from the plane's origin);
+       the same ground point at step 16 is at twice those. *)
+    close (Pattern.coverage p ~k:1. (qx, qy)) 1.
+    && close (Pattern.coverage p ~k:1. (2. *. qx, 2. *. qy)) 1.
+  in
+  let s2 = 8. /. Float.sqrt 2. in
+  check "pattern: the marks of a step among those of the next"
+    (nested hatch (3. *. s2 *. -1., 3. *. s2)
+    && nested dots (30., 16.)
+    && nested dots (35., 8.)
+    && nested bars (35., 24.)
+    && nested crosses (25., 12.))
+    "";
+  (* Measured: the hatch's lines crossed along its normal, sampled every 1/16 pixel at
+     k = 1 and k = 2.625: a line every spacing * k device pixels, its share size /
+     spacing. *)
+  let along p ~k =
+    let nx, ny =
+      let a = p.Map_pack.angle *. Float.pi /. 180. in
+      (-.Float.sin a, Float.cos a)
+    in
+    let n = 16 * 400 in
+    let cov =
+      Array.init n (fun i ->
+          let t = float i /. 16. /. k in
+          Pattern.coverage p ~k (13.7 +. (t *. nx), -4.2 +. (t *. ny)))
+    in
+    let starts = ref [] in
+    for i = 1 to n - 1 do
+      if cov.(i) >= 0.5 && cov.(i - 1) < 0.5 then
+        starts := (float i /. 16.) :: !starts
+    done;
+    let starts = List.rev !starts in
+    let period =
+      match (starts, List.rev starts) with
+      | a :: _, b :: _ when List.length starts > 1 ->
+          (b -. a) /. float (List.length starts - 1)
+      | _ -> nan
+    in
+    (period, Array.fold_left ( +. ) 0. cov /. float n)
+  in
+  let ok_hatch ?(hatch = hatch) k =
+    let period, share = along hatch ~k in
+    close ~eps:0.05 period (hatch.spacing_px *. k)
+    && close ~eps:0.01 share (hatch.size_px /. hatch.spacing_px)
+  in
+  (* Also horizontal lines (the glacier's: angle 0, 7 px). *)
+  let level = { hatch with angle = 0.; spacing_px = 7. } in
+  check "pattern: hatch period and share at two pixel ratios"
+    (ok_hatch 1. && ok_hatch 2.625 && ok_hatch ~hatch:level 1.
+    && ok_hatch ~hatch:level 2.625
+    && anchored level)
+    (let p1, s1 = along hatch ~k:1. and p2, s2 = along hatch ~k:2.625 in
+     Printf.sprintf "k 1: period %g share %g; k 2.625: period %g share %g" p1 s1
+       p2 s2);
+  (* Shares of the grids over a whole period (2 rows when staggered), sampled finely:
+     dots pi d^2 / 4 per cell, bars their box, crosses their two boxes less the overlap. *)
+  let share p ~k =
+    let n = 200 in
+    let acc = ref 0. in
+    for i = 0 to n - 1 do
+      for j = 0 to n - 1 do
+        let qx = (float i +. 0.5) /. float n *. p.Map_pack.spacing_px
+        and qy = (float j +. 0.5) /. float n *. 2. *. p.row_px in
+        acc := !acc +. Pattern.coverage p ~k (qx, qy)
+      done
+    done;
+    !acc /. float (n * n)
+  in
+  let cell p = p.Map_pack.spacing_px *. p.row_px in
+  let expect_dots = Float.pi *. 9. /. 4. /. cell dots
+  and expect_bars = 6. /. cell bars
+  and expect_cross =
+    ((6. *. 1.2) +. (4. *. 1.2) -. (1.2 *. 1.2)) /. cell crosses
+  in
+  let near a b = Float.abs (a -. b) <= 0.08 *. b in
+  check "pattern: shares of dots, bars and crosses at k 4 and 2.625"
+    (near (share dots ~k:4.) expect_dots
+    && near (share bars ~k:4.) expect_bars
+    && near (share crosses ~k:4.) expect_cross
+    && near (share dots ~k:2.625) expect_dots
+    && near (share bars ~k:2.625) expect_bars)
+    (Printf.sprintf "dots %g (%g), bars %g (%g), crosses %g (%g)"
+       (share dots ~k:4.) expect_dots (share bars ~k:4.) expect_bars
+       (share crosses ~k:4.) expect_cross);
+  (* Staggered: the odd rows' marks halfway between the even rows' columns. *)
+  check "pattern: staggered rows"
+    (close (Pattern.coverage dots ~k:4. (0., 0.)) 1.
+    && close (Pattern.coverage dots ~k:4. (5., 8.)) 1.
+    && Pattern.coverage dots ~k:4. (0., 8.) = 0.
+    && close (Pattern.coverage { dots with stagger = false } ~k:4. (0., 8.)) 1.
+    )
+    "";
+  (* The phase is small (float32 in the shader) wherever the view is. *)
+  check "pattern: phases reduced by a period"
+    (List.for_all
+       (fun (x, y) ->
+         let hx, hy = Pattern.phase hatch ~ppu:3.7 ~x ~y
+         and gx, gy = Pattern.phase dots ~ppu:3.7 ~x ~y in
+         Float.hypot hx hy < 8. && gx >= 0. && gx < 10. && gy >= 0. && gy < 16.)
+       [ (0., 0.); (-2e7, 2e7); (261_500.7, 6_250_300.1); (-1.5, -1e6) ])
+    ""
+
 (* This process's peak resident memory (Linux), printed after [label]. *)
 let print_peak label =
   try
@@ -4910,6 +5632,9 @@ let () =
       print_peak "phases' parent"
   | None -> ());
   test_dash ();
+  test_pattern ();
+  test_offset ();
+  test_lanes ();
   test_chunk_format ();
   test_manifest ();
   test_sha256 ();

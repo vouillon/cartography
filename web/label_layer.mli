@@ -184,18 +184,65 @@ type stats = {
   job_candidates : int * int;
       (** The current job's candidates, of every chunk of its set (not only
           those eligible): the labels', the second pass's. *)
+  contour_ms : float;
+      (** The contour labels of the last frame with a relief: their candidates
+          from the relief, tested against the labels, the gaps (main thread). *)
+  contour_max_ms : float;
+  contour_total_ms : float;
+  contour_frames : int;
+  frame : frame;  (** The last frame's time, by part. *)
 }
+
+and frame = {
+  f_place : float;
+  f_apply : float;
+  f_read : float;
+  f_raster : float;
+  f_atlas : float;
+  f_upload : float;  (** Of [f_atlas]: uploading. *)
+  f_reset : float;  (** Emptying the atlas (not in [f_atlas]). *)
+  f_layout : float;
+  f_readback : float;  (** Of [f_upload]: reading the canvas (it draws then). *)
+  f_texts : int;  (** Images rasterised. *)
+  f_uploads : int;
+}
+(** Main-thread ms of the last frame: placing (the page's chains), applying a
+    step (matching with the labels shown for the fades, the items near the view;
+    the worker's candidates read apart), reading the worker's candidates,
+    rasterising (of which drawing the texts and uploading them: [f_atlas]), the
+    layout of the items (the instance buffer, in {!draw}). *)
 
 val stats : t -> stats
 
-(** {1 The label worker (prototype, [labelworker=1])} *)
+(** {1 The label worker ([labelworker=1])} *)
 
-val set_remote : t -> Label_remote.t -> source:(unit -> int list * bool) -> unit
+val set_remote :
+  t ->
+  Label_remote.t ->
+  source:(unit -> Chunk_loader.label_request) ->
+  on_fallback:(unit -> unit) ->
+  unit
 (** From now on the placements come from the worker: [source ()] gives the
-    loader's label chunks of the view and whether their pages are loaded
-    ({!Chunk_loader.label_request}); {!update} sends them with the zoom and
+    loader's label chunks of the view and the state of their pages and of the
+    view's geometry; {!update} sends the chunks (once the pages of the view's
+    geometry are in: the map of the view before its labels) with the zoom, and
     shows each result of the view's step as it shows its own placements (the
-    items, the atlas, the fades and the drawing are the same). *)
+    items, the atlas, the fades and the drawing are the same). If the worker
+    fails ({!Label_remote.failed}), {!update} places the labels on the page from
+    then on and calls [on_fallback] (the loader must fetch the label chunks
+    again: {!Chunk_loader.set_remote_labels} [false]). *)
+
+val labels_known : t -> (int * Map_format.Map_labels.t) list option -> bool
+(** Contour labels may be admitted (after the other labels): the label chunks
+    given ({!Chunk_loader.labels}) are there, or, with the worker (whose chunks
+    the loader does not hold), one of its placements is shown. *)
+
+val note_contour_ms : t -> float -> unit
+(** The time a frame spent on contour labels (main thread; {!stats}). *)
+
+val set_remote_draw : t -> bool -> unit
+(** With the worker, whether it draws the atlas's images (default [true]; before
+    {!set_remote}). *)
 
 val set_check_widths : t -> bool -> unit
 (** The widths the worker sends are measured again by the page and compared
@@ -208,6 +255,15 @@ val remote_stats : t -> Js_of_ocaml.Js.Unsafe.any option
 
 val remote_reset_max : t -> unit
 (** {!Label_remote.reset_max}, with the worker. *)
+
+val remote_kill : t -> unit
+(** {!Label_remote.kill}, with the worker (a test of the fallback). *)
+
+val step_labels : t -> Js_of_ocaml.Js.Unsafe.any
+(** Every label of the step shown, not only those near the view:
+    [{labels: [[text, class name, x, y]] (frame coordinates, in the step's
+     order), box: the box of the items [[x0, y0, x1, y1]], shown: [set size,
+     step]}]. For tests (with the worker it reads every candidate it sent). *)
 
 val placed : t -> Camera.t -> Js_of_ocaml.Js.Unsafe.any
 (** The labels drawn (placed, not fading out, in the vertex buffer of the last

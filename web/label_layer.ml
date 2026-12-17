@@ -117,11 +117,12 @@ type prep = {
    the view have an item ([items]); kept to make them again when the view leaves the
    box they were made for. *)
 type step = {
-  own_cands : P.candidate array;
-      (** The first chain's candidates, as measured (the chain's array). *)
-  poi_cands : P.candidate array;  (** The second chain's ([||]: none). *)
   own_placed : P.placed array;
   poi_placed : P.placed array;
+  cand : int -> P.candidate;
+      (** By rank (in [own_placed], then [poi_placed]): the label's candidate,
+          as measured (the chain's; the worker's, read when first asked). *)
+  reach : int -> float;  (** By rank: {!reach} of its candidate. *)
   mutable at : float;  (** When it was shown (ms since [base]). *)
 }
 
@@ -179,6 +180,25 @@ type stats = {
   chain_ms : float;
   decoded : int;
   job_candidates : int * int;
+  contour_ms : float;
+  contour_max_ms : float;
+  contour_total_ms : float;
+  contour_frames : int;
+  frame : frame;
+}
+
+and frame = {
+  f_place : float;
+  f_apply : float;
+  f_read : float;
+  f_raster : float;
+  f_atlas : float;
+  f_upload : float;
+  f_reset : float;
+  f_layout : float;
+  f_readback : float;
+  f_texts : int;
+  f_uploads : int;
 }
 
 type t = {
@@ -251,9 +271,41 @@ type t = {
   mutable order_ms : float;
   mutable chain_ms : float;
   mutable decoded : int;
-  mutable remote : (Label_remote.t * (unit -> int list * bool)) option;
-      (** [labelworker=1]: the placements of a worker, and the loader's label
-          chunks of the view and whether their pages are loaded. *)
+  mutable contour_ms : float;  (** The contour labels of the last frame. *)
+  mutable f_place : float;
+      (** The last frame: placing (the page's chains), applying a step (the
+          matching with the labels shown for the fades, the items near the view;
+          reads of the worker's candidates apart), reading the worker's
+          candidates, rasterising (of which drawing texts and uploading them:
+          atlas), the layout of the items (in {!draw}). *)
+  mutable f_apply : float;
+  mutable f_read : float;
+  mutable f_raster : float;
+  mutable f_atlas : float;
+  mutable f_upload : float;
+  mutable f_reset : float;
+  mutable f_readback : float;
+  mutable remote_draw : bool;
+      (** With the worker: it draws the atlas's images (labelworkerdraw=0: the
+          page does). *)
+  mutable raster_frame : bool;
+      (** The raster budget is the frame's (both calls of a frame share it) and
+          the canvas is read after each image, so that the clock sees its
+          drawing (the worker's path: measured, the canvas draws when read,
+          about 2 ms an image at a pixel ratio of 2.625, so that 4 images then a
+          read went up to 15 ms over the budget). *)
+  mutable f_texts : int;
+  mutable f_uploads : int;
+  mutable f_layout : float;
+  mutable contour_max_ms : float;
+  mutable contour_total_ms : float;
+  mutable contour_frames : int;
+  mutable remote : remote option;
+      (** [labelworker=1]: the placements of a worker. *)
+  mutable worker : Label_remote.t option;
+      (** The worker, still there after a fallback (its statistics). *)
+  mutable fallback : string option;
+      (** The worker failed: why (the page places the labels since). *)
   mutable remote_key : int list;  (** The last such. *)
   mutable remote_pages_ok : bool;
   mutable check_widths : bool;
@@ -263,6 +315,13 @@ type t = {
   mutable verts :
     (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t;
   mutable idx : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t;
+}
+
+and remote = {
+  r : Label_remote.t;
+  source : unit -> Chunk_loader.label_request;
+      (** The loader's label chunks of the view, and the state of its pages. *)
+  on_fallback : unit -> unit;  (** The loader fetches the label chunks again. *)
 }
 
 let now () = Js.to_float Performance.performance##now
@@ -405,7 +464,26 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     order_ms = 0.;
     chain_ms = 0.;
     decoded = 0;
+    contour_ms = 0.;
+    f_place = 0.;
+    f_apply = 0.;
+    f_read = 0.;
+    f_raster = 0.;
+    f_atlas = 0.;
+    f_upload = 0.;
+    f_reset = 0.;
+    f_readback = 0.;
+    raster_frame = false;
+    remote_draw = true;
+    f_texts = 0;
+    f_uploads = 0;
+    f_layout = 0.;
+    contour_max_ms = 0.;
+    contour_total_ms = 0.;
+    contour_frames = 0;
     remote = None;
+    worker = None;
+    fallback = None;
     remote_key = [];
     remote_pages_ok = false;
     check_widths = false;
@@ -513,8 +591,8 @@ let within ~ppu (x0, y0, x1, y1) it =
    view stays in the box (a zoom out of more than 1.5 leaves it), and what is drawn there
    is what all the labels placed would draw. No allocation: the step's labels are tested
    at every change of box. *)
-let near ~ppu (x0, y0, x1, y1) (c : P.candidate) (p : P.placed) =
-  let r = 2. *. reach c /. ppu in
+let near ~ppu (x0, y0, x1, y1) reach (p : P.placed) =
+  let r = 2. *. reach /. ppu in
   p.x >=. x0 -. r && p.x <=. x1 +. r && p.y >=. y0 -. r && p.y <=. y1 +. r
 
 (* The view leaves the box. *)
@@ -532,6 +610,11 @@ let leaves t (cam : Camera.t) =
    uploaded (read) every four texts, else the clock saw only the calls and the drawing
    came all at once in the final upload (35 to 45 ms after a pan's placement). *)
 let raster_budget_ms = 4.
+
+(* Images drawn by the worker uploaded per frame, at most (about; the rest at the next
+   frames): with it, at most 2 ms of uploads in a frame of the Paris and Luxembourg
+   zooms at a pixel ratio of 2.625 (bench/m10-france.md). *)
+let upload_max_bytes = 1 lsl 20
 let icon_of t (c : P.candidate) = Map_manifest.class_icon t.manifest c.cls
 
 (* The images of an item are in the atlas: its text's (unless empty) and its icon's. *)
@@ -544,10 +627,28 @@ let ready t it =
 
 (* [moved]: the box was just set ([force]: by a placement, whose new labels fade in from
    its time). *)
-let rasterise t (cam : Camera.t) ~moved ~force =
+let rec rasterise t (cam : Camera.t) ~moved ~force =
+  if moved || t.raster_pending then begin
+    let t0 = now () and a0 = Text_atlas.stats t.atlas in
+    rasterise_ t cam ~moved ~force;
+    let a1 = Text_atlas.stats t.atlas in
+    t.f_raster <- t.f_raster +. (now () -. t0);
+    t.f_atlas <- t.f_atlas +. (a1.raster_ms -. a0.raster_ms);
+    t.f_upload <- t.f_upload +. (a1.upload_ms -. a0.upload_ms);
+    t.f_reset <- t.f_reset +. (a1.reset_ms -. a0.reset_ms);
+    t.f_readback <- t.f_readback +. (a1.readback_ms -. a0.readback_ms);
+    t.f_texts <- t.f_texts + (a1.rasterised - a0.rasterised);
+    t.f_uploads <- t.f_uploads + (a1.uploads - a0.uploads)
+  end
+
+and rasterise_ t (cam : Camera.t) ~moved ~force =
   if moved || t.raster_pending then begin
     let box = t.raster_box in
     let start = now () in
+    let budget, every =
+      if t.raster_frame then (raster_budget_ms -. t.f_raster, 0)
+      else (raster_budget_ms, 3)
+    in
     let time = start -. t.base in
     let ppu = Camera.pixels_per_unit cam in
     let fill () =
@@ -568,18 +669,20 @@ let rasterise t (cam : Camera.t) ~moved ~force =
           let c = it.c in
           (* Two labels of one text (or icon): the second finds the first's image. *)
           if not (ready t it) then
-            if now () -. start >. raster_budget_ms then pending := true
+            if now () -. start >. budget then pending := true
             else if
               (not (String.equal c.text ""))
               && Option.is_none (Text_atlas.get t.atlas ~cls:c.cls c.text)
+              && not (Text_atlas.is_waiting t.atlas ~cls:c.cls c.text)
               || c.icon >. 0.
                  && Option.is_none (Text_atlas.get_icon t.atlas (icon_of t c))
+                 && not (Text_atlas.is_waiting_icon t.atlas (icon_of t c))
             then incr missing
             else begin
               (* The canvas draws when read: uploading every few texts makes the
                  clock above count the drawing too. *)
               incr batch;
-              if !batch land 3 = 0 then Text_atlas.flush t.atlas;
+              if !batch land every = 0 then Text_atlas.flush t.atlas;
               added := true;
               if it.dir >. 0. && not force then it.t0 <- time
             end)
@@ -608,15 +711,15 @@ let rasterise t (cam : Camera.t) ~moved ~force =
 
 (* [f rank c p] for each label of the step near [box], in the step's order. *)
 let iter_near ~ppu box (s : step) f =
-  let go base cands (placed : P.placed array) =
+  let go base (placed : P.placed array) =
     for i = 0 to Array.length placed - 1 do
       let p = placed.(i) in
-      let c = cands.(p.cand) in
-      if near ~ppu box c p then f (base + i) c p
+      if near ~ppu box (s.reach (base + i)) p then
+        f (base + i) (s.cand (base + i)) p
     done
   in
-  go 0 s.own_cands s.own_placed;
-  go (Array.length s.own_placed) s.poi_cands s.poi_placed
+  go 0 s.own_placed;
+  go (Array.length s.own_placed) s.poi_placed
 
 (* The items of the labels of [s] near [box]: those of [items] (of [s]) kept, with their
    fade; the others shown from [s.at] (they were placed all along, outside the box:
@@ -651,7 +754,7 @@ let rebuild t (cam : Camera.t) =
 (* The labels of step [k] of the job replace those shown: kept ones keep their fade,
    new ones fade in, the others fade out; near a new box around the view (as the
    unrestricted list of all the labels placed, there). *)
-let apply_step t (cam : Camera.t) ~key ~k ~own_cands ~poi_cands
+let apply_step t (cam : Camera.t) ~key ~k ~cand ~reach
     (own_placed : P.placed array) (poi_placed : P.placed array) =
   let time = now () -. t.base in
   let ppu = Camera.pixels_per_unit cam in
@@ -666,7 +769,7 @@ let apply_step t (cam : Camera.t) ~key ~k ~own_cands ~poi_cands
   let old = Item_tbl.create (2 * Array.length prev) in
   Array.iteri (fun i it -> Item_tbl.add old it i) prev;
   let kept = Array.make (Array.length prev) false in
-  let s = { own_cands; poi_cands; own_placed; poi_placed; at = time } in
+  let s = { own_placed; poi_placed; cand; reach; at = time } in
   let fresh = ref [] in
   iter_near ~ppu box s (fun rank c p ->
       let it = { c; p; rank; instance = P.instance p; t0 = time; dir = 1. } in
@@ -694,9 +797,17 @@ let apply_step t (cam : Camera.t) ~key ~k ~own_cands ~poi_cands
 
 let apply t (cam : Camera.t) j k (own_placed : P.placed array)
     (poi_placed : P.placed array) =
-  apply_step t cam ~key:j.key ~k ~own_cands:(P.candidates j.chain)
-    ~poi_cands:
-      (match j.poi_chain with Some pc -> P.candidates pc | None -> [||])
+  let own_cands = P.candidates j.chain
+  and poi_cands =
+    match j.poi_chain with Some pc -> P.candidates pc | None -> [||]
+  in
+  let n0 = Array.length own_placed in
+  let cand r =
+    if r < n0 then own_cands.(own_placed.(r).cand)
+    else poi_cands.(poi_placed.(r - n0).cand)
+  in
+  apply_step t cam ~key:j.key ~k ~cand
+    ~reach:(fun r -> reach (cand r))
     own_placed poi_placed;
   let count (placed : P.placed array) cands =
     let n = ref 0 and m = ref 0 in
@@ -760,7 +871,13 @@ let work t (cam : Camera.t) (j : job) ~deadline =
                   (fun b -> (b, pp))
                   (P.advance j.chain k ~continue:(fun () -> true)))
       in
-      match r with Some (b, pp) -> apply t cam j k b pp | None -> ())
+      t.f_place <- t.f_place +. (now () -. t0);
+      match r with
+      | Some (b, pp) ->
+          let t1 = now () in
+          apply t cam j k b pp;
+          t.f_apply <- t.f_apply +. (now () -. t1)
+      | None -> ())
   end;
   let dt = now () -. t0 in
   j.frames <- j.frames + 1;
@@ -1024,8 +1141,11 @@ let remote_shown t (cam : Camera.t) =
   | None -> false
 
 (* With the worker (labelworker=1): the view's label chunks and zoom sent; a result of
-   the view's step shown as a placement of its own would be. *)
-let update_remote t r source (cam : Camera.t) =
+   the view's step shown as a placement of its own would be. The label chunks of the
+   view are sent once the pages of its geometry are loaded (the loader's order: the
+   map of the view before its labels); until then the last set sent stays. *)
+let update_remote t rm (cam : Camera.t) =
+  let r = rm.r in
   let t_start = now () in
   if Text_atlas.set_dpr t.atlas cam.dpr then begin
     t.shown <- None;
@@ -1034,19 +1154,38 @@ let update_remote t r source (cam : Camera.t) =
     t.n_pois <- 0;
     t.items <- []
   end;
-  let key, pages_ok = source () in
+  let q : Chunk_loader.label_request = rm.source () in
+  let key, pages_ok =
+    if q.view_requested then (q.key, q.pages_ok) else (t.remote_key, false)
+  in
   t.remote_key <- key;
   t.remote_pages_ok <- pages_ok;
-  Label_remote.view r ~key ~pages_ok ~zoom:cam.zoom ~dpr:cam.dpr
+  t.raster_frame <- true;
+  (let t0 = now () in
+   if Text_atlas.upload_arrived t.atlas ~max_bytes:upload_max_bytes > 0 then
+     t.dirty <- true;
+   let dt = now () -. t0 in
+   t.f_raster <- t.f_raster +. dt;
+   t.f_atlas <- t.f_atlas +. dt;
+   t.f_upload <- t.f_upload +. dt);
+  Label_remote.view r ~key ~pages_ok ~map_ok:q.map_ok ~zoom:cam.zoom
+    ~dpr:cam.dpr
     ~ah:(Text_atlas.height t.atlas);
   (match Label_remote.take r with
   | Some (res : Label_remote.result)
     when res.dpr =. cam.dpr && res.k = P.level ~base:res.base cam.zoom ->
       let t0 = now () in
-      apply_step t cam ~key:res.key ~k:res.k ~own_cands:res.own_cands
-        ~poi_cands:res.poi_cands res.own_placed res.poi_placed;
+      let n0 = Array.length res.own in
+      let entry i = if i < n0 then res.own.(i) else res.pois.(i - n0) in
+      let r0 = Label_remote.frame_read_ms r in
+      apply_step t cam ~key:res.key ~k:res.k
+        ~cand:(fun i -> Label_remote.read r (entry i))
+        ~reach:(fun i -> Label_remote.reach (entry i))
+        res.own_placed res.poi_placed;
+      t.f_apply <-
+        t.f_apply +. (now () -. t0) -. (Label_remote.frame_read_ms r -. r0);
       t.n_placed <- res.placed;
-      t.n_pois <- res.pois;
+      t.n_pois <- res.pois_placed;
       t.n_candidates <- res.candidates;
       t.n_poi_candidates <- res.poi_candidates;
       rasterise t cam ~moved:true ~force:true;
@@ -1059,7 +1198,12 @@ let update_remote t r source (cam : Camera.t) =
       t.place_total_ms <- t.place_total_ms +. dt
   | _ -> ());
   t.pending <- not (remote_shown t cam);
-  tidy t cam t_start
+  (* Waiting for the worker: for the view's labels, or for images it was asked to draw. *)
+  Label_remote.check r ~waiting:(t.pending || Text_atlas.waiting t.atlas > 0);
+  tidy t cam t_start;
+  Text_atlas.send t.atlas;
+  t.f_read <- Label_remote.frame_read_ms r;
+  Label_remote.end_frame r
 
 let update_local t (cam : Camera.t) set =
   let t_start = now () in
@@ -1119,9 +1263,43 @@ let update_local t (cam : Camera.t) set =
     | None -> false);
   tidy t cam t_start
 
+(* The worker failed (did not start, crashed, stopped answering): the page places the
+   labels from now on, as without the worker. What is shown stays until its own
+   placement replaces it (the same labels keep their fades). *)
+let fall_back t rm reason =
+  t.remote <- None;
+  t.raster_frame <- false;
+  if t.remote_draw then begin
+    (* Drawn here again, from an empty atlas. *)
+    Text_atlas.set_drawer t.atlas None;
+    t.raster_pending <- true;
+    t.dirty <- true
+  end;
+  t.fallback <- Some reason;
+  t.shown <- None;
+  t.pending <- true;
+  rm.on_fallback ()
+
 let update t (cam : Camera.t) set =
+  t.f_place <- 0.;
+  t.f_apply <- 0.;
+  t.f_read <- 0.;
+  t.f_raster <- 0.;
+  t.f_atlas <- 0.;
+  t.f_upload <- 0.;
+  t.f_reset <- 0.;
+  t.f_readback <- 0.;
+  t.f_texts <- 0;
+  t.f_uploads <- 0;
+  t.f_layout <- 0.;
+  (match t.remote with
+  | Some rm -> (
+      match Label_remote.failed rm.r with
+      | Some reason -> fall_back t rm reason
+      | None -> ())
+  | None -> ());
   match t.remote with
-  | Some (r, source) -> update_remote t r source cam
+  | Some rm -> update_remote t rm cam
   | None -> update_local t cam set
 
 (* Contour numbers have the lowest priority. Test against the placed vector
@@ -1402,7 +1580,8 @@ let layout t (cam : Camera.t) =
   t.layout_zoom <- cam.zoom;
   t.dirty <- false;
   t.layouts <- t.layouts + 1;
-  t.layout_ms <- now () -. t0
+  t.layout_ms <- now () -. t0;
+  t.f_layout <- t.layout_ms
 
 let contour_gaps t (cam : Camera.t) =
   if not t.enabled then []
@@ -1450,6 +1629,7 @@ let draw t (cam : Camera.t) =
 let animating t =
   let time = now () -. t.base in
   t.pending || t.raster_pending || (t.enabled && t.dirty)
+  || Text_atlas.waiting t.atlas > 0
   || List.exists
        (fun it ->
          if it.dir >. 0. then time -. it.t0 <. fade_in_ms
@@ -1504,6 +1684,24 @@ let stats t =
     order_ms = t.order_ms;
     chain_ms = t.chain_ms;
     decoded = t.decoded;
+    contour_ms = t.contour_ms;
+    contour_max_ms = t.contour_max_ms;
+    contour_total_ms = t.contour_total_ms;
+    contour_frames = t.contour_frames;
+    frame =
+      {
+        f_place = t.f_place;
+        f_apply = t.f_apply;
+        f_read = t.f_read;
+        f_raster = t.f_raster;
+        f_atlas = t.f_atlas;
+        f_upload = t.f_upload;
+        f_reset = t.f_reset;
+        f_readback = t.f_readback;
+        f_texts = t.f_texts;
+        f_uploads = t.f_uploads;
+        f_layout = t.f_layout;
+      };
     job_candidates =
       (match t.job with
       | Some j ->
@@ -1531,8 +1729,32 @@ let placed t (cam : Camera.t) =
                     |]))
              items)))
 
-let set_remote t r ~source = t.remote <- Some (r, source)
+(* Contour labels may be admitted: the label chunks of the view are loaded (the page's
+   placement), or a placement of the worker is shown. *)
+let labels_known t chunks =
+  match t.remote with
+  | Some _ -> Option.is_some t.step
+  | None -> Option.is_some chunks
+
+let note_contour_ms t dt =
+  t.contour_ms <- dt;
+  t.contour_max_ms <- Float.max t.contour_max_ms dt;
+  t.contour_total_ms <- t.contour_total_ms +. dt;
+  t.contour_frames <- t.contour_frames + 1
+
+(* With the worker, it draws the atlas's images too (Text_atlas.set_drawer): measured
+   (December 16, 2026, Paris and Luxembourg zooms at a pixel ratio of 2.625), drawing
+   the texts was nearly all the page's time on labels in the frames over budget. *)
+let set_remote t r ~source ~on_fallback =
+  t.remote <- Some { r; source; on_fallback };
+  t.worker <- Some r;
+  if t.remote_draw then begin
+    Text_atlas.set_drawer t.atlas (Some (Label_remote.draw r));
+    Label_remote.set_on_drawn r (Text_atlas.receive t.atlas)
+  end
+
 let set_check_widths t b = t.check_widths <- b
+let set_remote_draw t b = t.remote_draw <- b
 
 (* A width the worker measured (device pixels): the atlas's, unless checking (then the
    page measures it too, and counts the differences). *)
@@ -1549,7 +1771,7 @@ let seed_width t ~cls text w =
 
 let remote_stats t =
   Option.map
-    (fun (r, _) ->
+    (fun r ->
       let o = Label_remote.stats r in
       List.iter
         (fun (k, v) -> Js.Unsafe.set o (Js.string k) (Js.number_of_float v))
@@ -1558,8 +1780,56 @@ let remote_stats t =
           ("widthMismatches", float t.width_mismatches);
           ("widthMaxDiff", t.width_max_diff);
         ];
+      Js.Unsafe.set o (Js.string "fallback")
+        (match t.fallback with
+        | Some m -> Js.Unsafe.inject (Js.string m)
+        | None -> Js.Unsafe.inject Js.null);
       o)
-    t.remote
+    t.worker
 
-let remote_reset_max t =
-  Option.iter (fun (r, _) -> Label_remote.reset_max r) t.remote
+let remote_reset_max t = Option.iter Label_remote.reset_max t.worker
+let remote_kill t = Option.iter (fun rm -> Label_remote.kill rm.r) t.remote
+
+(* Every label of the step shown (not only those near the view): [text, class, x, y]
+   in frame coordinates, in the step's order; and the box of the items. For tests (it
+   reads every candidate the worker sent). *)
+let step_labels t =
+  let a =
+    match t.step with
+    | None -> [||]
+    | Some s ->
+        let n = Array.length s.own_placed + Array.length s.poi_placed in
+        Array.init n (fun i ->
+            let p =
+              if i < Array.length s.own_placed then s.own_placed.(i)
+              else s.poi_placed.(i - Array.length s.own_placed)
+            in
+            let c = s.cand i in
+            Js.Unsafe.inject
+              (Js.array
+                 [|
+                   Js.Unsafe.inject (Js.string c.text);
+                   Js.Unsafe.inject (Js.string t.styles.(c.cls).name);
+                   Js.Unsafe.inject (Js.number_of_float p.x);
+                   Js.Unsafe.inject (Js.number_of_float p.y);
+                 |]))
+  in
+  let x0, y0, x1, y1 = t.raster_box in
+  Js.Unsafe.obj
+    [|
+      ("labels", Js.Unsafe.inject (Js.array a));
+      ( "box",
+        Js.Unsafe.inject
+          (Js.array (Array.map Js.number_of_float [| x0; y0; x1; y1 |])) );
+      ( "shown",
+        match t.shown with
+        | Some (key, k) ->
+            Js.Unsafe.inject
+              (Js.array
+                 [|
+                   Js.Unsafe.inject
+                     (Js.number_of_float (float (List.length key)));
+                   Js.Unsafe.inject (Js.number_of_float (float k));
+                 |])
+        | None -> Js.Unsafe.inject Js.null );
+    |]

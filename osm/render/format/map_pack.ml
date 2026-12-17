@@ -14,6 +14,20 @@ type dash = {
   ornament : bool;
 }
 
+type pattern_kind = Hatch | Dots | Bars | Crosses
+
+type pattern = {
+  kind : pattern_kind;
+  spacing_px : float;
+  row_px : float;
+  size_px : float;
+  thickness_px : float;
+  angle : float;
+  stagger : bool;
+}
+
+type offset = { ref_width : width; ref_k : float; px : float }
+
 type paint = {
   colour : colour;
   width : width;
@@ -21,6 +35,8 @@ type paint = {
   min_zoom : float;
   fade_zoom : float;
   dash : dash option;
+  pattern : pattern option;
+  offset : offset option;
 }
 
 type batch = {
@@ -127,6 +143,11 @@ let width_px f p ~zoom =
   let px = w.metres *. f.units_per_metre *. Mercator.pixels_per_unit ~zoom in
   Float.min w.max_px (Float.max w.min_px px) +. p.extra_px
 
+let offset_px f (o : offset) ~zoom =
+  let w = o.ref_width in
+  let px = w.metres *. f.units_per_metre *. Mercator.pixels_per_unit ~zoom in
+  (o.ref_k *. Float.min w.max_px (Float.max w.min_px px)) +. o.px
+
 let opacity p ~zoom =
   if p.fade_zoom <=. p.min_zoom then 1.
   else
@@ -141,6 +162,10 @@ let paint_floats = 12
 let to_bytes t =
   if Array.exists (fun b -> Option.is_some b.paint.dash) t.batches then
     invalid_arg "Map_pack.to_bytes: a pack has no dashes";
+  if Array.exists (fun b -> Option.is_some b.paint.pattern) t.batches then
+    invalid_arg "Map_pack.to_bytes: a pack has no patterns";
+  if Array.exists (fun b -> Option.is_some b.paint.offset) t.batches then
+    invalid_arg "Map_pack.to_bytes: a pack has no offsets";
   let f = t.frame in
   let frame = Array1.of_array float64 c_layout (frame_floats f) in
   let n = Array.length t.batches in
@@ -284,6 +309,8 @@ let read ?indices src =
               min_zoom = float 8;
               fade_zoom = float 9;
               dash = None;
+              pattern = None;
+              offset = None;
             };
         })
   in

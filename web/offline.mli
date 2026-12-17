@@ -60,14 +60,20 @@ val install_hook : unit -> unit
 (** [__map.store(keys)] (a promise of the store's statistics, with every key
     stored if [keys]; or null without a store), [storeIdle()], [storeClear()],
     [storeCap(mb)], [manifests] (per manifest URL: its identity and whether it
-    came from the network or the store), [shellCached] (set once the service
-    worker has the app shell), [storeReadBench(n)] (a promise of the read
-    latency seen by the page over [n] stored files read one after the other:
-    [{ reads, meanBytes, meanMs, p50, p90, max }]). *)
+    came from the network or the store), [shellCached] (true while the service
+    worker has every URL of the app shell sent to it: false again while
+    {!add_shell_urls} are being cached), [storeReadBench(n)] (a promise of the
+    read latency seen by the page over [n] stored files read one after the
+    other: [{ reads, meanBytes, meanMs, p50, p90, max }]). *)
 
 val register_shell : (string -> string option) -> unit
 (** Registers the service worker ([sw=0]: none) and, once it is active, has it
     cache the resources this page loaded. *)
+
+val add_shell_urls : Js.Unsafe.any -> unit
+(** More URLs for the app shell (a JS array; the label worker's script and code,
+    which the page's own list does not see: the worker loads them): cached with
+    the page's, or at once if those already were. *)
 
 val install_regions :
   cam:Camera.t ->

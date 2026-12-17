@@ -1676,6 +1676,139 @@ line-joining key of their own, and their labels are gone): Île-de-France 140,58
 "Pavements and one-way arrows"). Routing reads its own tables (`osm/routing`, no use of
 `Style`): unchanged.
 
+### Area patterns (December 16, 2026)
+
+A fill layer may carry a pattern instead of a flat colour (`Map_pack.pattern`): marks of
+the layer's colour (its alpha the pattern's opacity, its `min_zoom` and fade those of
+the pattern) drawn over the fill of its class, a layer just before it at the same z. Four
+kinds, procedural, in CSS pixels at an integer zoom: a hatch (lines `size_px` thick,
+`spacing_px` apart across them, at `angle` degrees), and on a grid of `spacing_px` by
+`row_px` (odd rows shifted half a column when staggered) dots (`size_px` across), bars
+(`size_px` by `thickness_px`, along `angle`: wetland tufts) and Latin crosses. Stored in
+the manifest (version 13: an optional section `patterns`, 8 values per layer with a
+pattern, `map_manifest.mli`), 568 bytes for the four patterns of existing classes, whose
+chunks are unchanged byte for byte. A pattern layer is an ornament (`Style.ornament`):
+map packs and format-2 maps leave it out. The three classes split out to carry one
+(below) change the chunks as any new class does: Luxembourg +9 kB (0.03%),
+Île-de-France +11 kB (0.008%), the manifests +1.2 kB (`bench/m10-france.md`, "Area
+patterns").
+
+**Drawing** (`web/chunk_renderer.ml`, reference `osm/render/format/pattern.mli`): a
+pattern layer draws its class's triangles again with a program of its own (the fill's
+vertex shader, a fragment shader of about 30 lines); plain fills keep their one-line
+shader, so a map without patterns draws exactly as before. The fragment shader takes the
+pixel's offset from the viewport's centre (`gl_FragCoord`), divides it by k (device pixels
+per pattern pixel: dpr × 2^(zoom − step)) and adds the view centre's position in the
+pattern, computed on the CPU in float64 from its Mercator position and reduced by a
+period of the pattern: the marks are anchored on the Mercator plane itself (lines where
+`n·q` is a multiple of the spacing, grid marks at the multiples of the spacing and the
+row), with no data per chunk, so a pattern is continuous across chunks, cells and
+separate polygons, and stays put while panning.
+
+**Zoom.** As dashes: within a zoom step (half a level around an integer) the pattern is
+fixed on the ground, drawn 0.71 to 1.41 times its size; from one step to the next it keeps
+its size on the screen, and since its lattice is anchored at the plane's origin the marks
+of a step are among those of the next (the period on the ground halves): at a half level
+half of them stay put, the others appear between them. Within 0.1 level of a half level
+both steps are drawn, mixed (a crossfade over 0.2 level, `patband=B` to change it, 0 for
+a jump); there the shader evaluates the pattern twice. GPU time: no difference measurable
+with and without patterns (`pattern=0`) nor against the site before them, rounds of one
+site varying more (Père-Lachaise at zoom 16, crosses over most of the view, 4.99 ms
+against 4.97 ms).
+
+**Antialiasing**: each line, bar or disc is covered by a pixel's box filter across it, in
+device pixels (`band(h, d) = clamp(h + 0.5 − d) − clamp(0.5 − h − d)`, the line shader's
+rule): a mark thinner than a pixel is fainter rather than dropped or aliased, and a
+pattern draws alike at dpr 1 and 2.625 (the same share of the area). `pattern=0` leaves
+the pattern layers out (to measure their cost).
+
+**The style** (`osm/render/style.ml`): military areas red diagonal hatching (45°, 8 px,
+1 px, 45% opacity, from zoom 12; drawn over the woods, grass and fields inside the area,
+under water), wetland (and mud, shoals) rows of blue bars (6 × 1 px
+every 12 px, rows 6 px apart, staggered, 70%, from 12), glaciers light blue horizontal
+lines (7 px apart, 1 px, 50%, from 12), sand and beaches a stipple of fine dots (1.2 px,
+6 × 5 px staggered, 60%, from 14). Three classes split out of others to get a pattern
+(and OSM Carto's colours): `cemetery` (`landuse=cemetery`, `amenity=grave_yard`, from
+`park`; #aacbaf, small crosses 7 px tall every 16 × 14 px, staggered, from 15), `orchard`
+and `vineyard` (from `farmland`; #aedfa3; orchards dots of 3.5 px in a quincunx of 12 ×
+10 px, vineyards dots of 2 px in rows 8 px apart, 5 px along them, from 14). The new
+classes are at the end of the style table, so the class ids before them do not change,
+and at an equal z they are drawn over the classes they came from (a cemetery in a park).
+Their labels are those of before (`Label_style.area_class`). Each pattern fades in over
+half a level from its least zoom, below which the areas are small and their marks noise.
+
+### Strokes beside their line (December 17, 2026)
+
+A stroke layer may be drawn beside its line instead of on it (`Map_pack.offset`): at
+`ref_k × w + px` CSS pixels to the left of the line's direction (negative: to the right),
+`w` the width (in metres, clamped to pixels) of a reference stroke, so that a stroke can
+follow the edge of a road whose width changes with the zoom. Stored in the manifest
+(version 13 as patterns: an optional section `offsets`, 6 values per layer with an
+offset, `map_manifest.mli`; versions 11 and 12 read without offsets), on the strokes of
+the passes Outline, Casing and Inline only. An offset layer is an ornament
+(`Style.ornament`): map packs and format-2 maps leave it out.
+
+**Drawing** (`web/line_program.ml`, reference `osm/render/format/offset.mli`): the line
+shader moves each segment by the offset along its normal, and its ends onto the joins
+with its neighbours in the same polyline: on the bisector of the two normals (a miter),
+at most tan 60° offsets along each segment (so at most 2 offsets from the vertex) and
+half the shorter segment (a tight inner corner of short segments ends in a bevel, no
+spike); a U-turn keeps the vertex. Both segments at a vertex compute the same point from
+the same three points, so the offset polyline stays joined, whatever the chunk or the
+draw. The segment's length on the line over its drawn length scales the distance along
+it, so dashes beside a line keep the line's phase (continuous across segments and
+chunks, as on the line). Where a polyline ends with no neighbour (its end, or a cut),
+the offset segment ends square to its own direction: a cut on a bend would leave a notch
+of about offset × tan(turn / 2), so the build keeps these lines whole (below). At a
+join, both segments are cut on the miter line through the joined point, so that a
+translucent stroke is not drawn twice where their caps would overlap (the darker dots of
+a first version at every vertex of the reserves' bands). `offset=0` leaves these
+strokes out.
+
+**Direction.** Left and right only mean something along the way's direction, which the
+build loses where it joins lines without it (`Line_merge`). A line class with a stroke
+beside it on one side only is *sided* (`Layering.sided`; lanes on both sides of a road
+draw alike reversed, so are not): its features get the sided bit (8; buckets are 16
+now) in every tier, so they are joined head to tail only, as one-way roads are, and
+ways tagged against their direction (`oneway=-1`) are reversed first, as before. A
+sided class has only the buckets with the bit: its layers are as many as another
+class's. The lines of every class with a stroke beside it (`Layering.beside`: sided or
+on both sides) are not cut into runs at their ways' junctions either (`Tiers`, like
+bridges), so the notch above appears only where their chains end (a junction of three
+ways, a change of class or bucket) and where a cell border of the shattering passes
+through a vertex (elsewhere both pieces of the cut segment are in line). Area outlines
+need no bit: rings are
+counter-clockwise outside, clockwise around holes, so their inside is on their left.
+
+**The style** (`osm/render/style.ml`):
+- Cycle lanes: `cycleway=lane|track` (both sides of a two-way road, the right of a
+  one-way road), `cycleway=opposite_lane|opposite_track` (the left of a one-way road),
+  `cycleway:right|left|both=lane|track` (`opposite_*` too on the left), as seen along the
+  line drawn (a road against its way's direction, drawn reversed, has its `:right` lanes
+  on the left). A blue line (#2a6ad4) 1.5 px wide inside the road's inline, along its
+  edge (half the road's width less 0.75 px from its centre), fading in from zoom 16 to
+  16.5 (the road is 6 to 9 px wide there), over the inline (same z, drawn after it).
+  Primary, secondary, tertiary and minor roads (and
+  their links) with lanes are classes of their own (`primary_lanes`, `primary_lane_right`,
+  `primary_lane_left`, ...): the road's layers plus its lanes, appended to the style
+  table (the ids before them unchanged), layered and labelled as their road
+  (`Style.road_of_lanes`): on a bridge, at the bridge's level; one-way roads keep their
+  arrows. In tunnels, no lane (the tunnel classes are drawn alike). The build's fast
+  line classifier (`Style.compile_classifier`, by the `highway` value) hands the ways
+  of these roads that have a `cycleway` key to the whole predicate.
+- Cliffs (`natural=cliff`, whose foot is on the right of the way): ticks from zoom 15,
+  square dashes 1.5 px every 5 px, 3.5 px long across the line, 2.5 px to its right.
+- Nature reserves and national parks (`leisure=nature_reserve`,
+  `boundary=national_park`; a new class `protected_area` without a fill): a green band
+  (#3f8f45 at 30%) 6 px wide inside the boundary, from zoom 8. Not
+  `boundary=protected_area` alone: it also marks cultural heritage (`protect_class=22`,
+  the old town of Luxembourg drew a green band through its streets), and the build's
+  fast area classifier cannot exclude the values of a second key.
+
+The lanes' distance from the road's centre, and their side, are measured by the suite
+`offsets` of `web/test/chunks.sh` (below); the cliffs' ticks and the reserves' bands
+were only looked at, on screenshots.
+
 ## Labels (M9)
 
 Place names, road names along the roads, water and park names, stored at build time in
@@ -2054,15 +2187,62 @@ typed arrays are transferred, not copied. The worker forgets a chunk's rows when
 the chunk and tells the page (`dropped`). A view message is sent only when the set, the
 zoom, the pages, the ratio or the atlas height change.
 
-**Staleness.** Each view message bumps a generation (sent back with each result, not used
-by the page yet); the worker works in slices of 8 ms,
+**Staleness.** Each view message bumps a generation (sent back with each result); the
+worker works in slices of 8 ms,
 yielding with a `MessageChannel` message to itself so the page's messages are read
 between slices. A result is for a set and a step: the page shows it if its step is the
 view's (and its ratio), whatever its set, as the main thread keeps showing the old set's
 labels until the new set's are placed; it counts as settled only once the view's set is
 shown at the view's step. The worker starts a new set once all its chunks are read, and
 places the step of the latest zoom. Requests none of whose chunks the set still wants are
-aborted.
+aborted. The page keeps only the latest result: one replaced before a frame takes it costs
+its candidates' registration only (the labels are looked up when taken); a result of
+before a change of ratio or atlas height is dropped (`stale`).
+
+**Within the frame.** A result's candidates are read lazily (only those near the view
+become `Label_place` candidates); the step is applied as on the main thread. The text
+atlas's images are drawn by the worker (`Text_atlas.set_drawer`): the page packs them,
+marks them by pass and evicts as before, asks the worker for each new image (its place
+taken), and uploads the pixels that come back (`texSubImage2D`, at most 1 MB a frame);
+an image appears once uploaded (the label fades in then). The worker draws on an
+`OffscreenCanvas` with the same calls and font strings. Measured on Paris and
+Luxembourg zooms (phone viewport, 2.625): the canvas draws a text when it is read, 2 to
+8 ms each, and that was nearly all the page's label time in its long frames (up to 30 ms
+in a frame against a 4 ms budget: the budget is checked between texts, and the drawing
+happens at the read every four texts). With the worker drawing, the page's label time per
+frame is at most 2.6 to 5 ms (unthrottled), and its frames no longer drop more than the
+main thread's (`bench/m10-france.md`). `labelworkerdraw=0` keeps the drawing on the page
+(then the raster budget is the frame's and the canvas is read after each image). The
+worker's images differ from the page's in a few pixels (14 to 174 of a 1080×2400
+screenshot, by at most 34 of 255; with `labelworkerdraw=0`, none): the same calls, so
+probably the worker's canvas antialiasing some glyph edges differently (not investigated
+further); the labels and their places are the same.
+
+**Fallback.** If the worker cannot start (no `Worker`, its script fails to load or its
+`init` throws; 5 s to start), throws later (an `error` event), or stops answering (the
+page pings it after 1 s of silence while it waits for labels or images, and gives up 2 s
+later), the page terminates it, reports it (`Gl.report`), and places the labels itself from then
+on: the loader fetches the label chunks again, the atlas is emptied (the page draws its
+images again) and what was shown stays until the page's own placement replaces it.
+`labelworkerfail=start|init|crash|silent[:N]` (tests) makes the worker fail at start, at
+init, by throwing at the N-th result's next set, or by going silent after N results (it
+still draws the images asked for); the hook
+`labelWorkerKill()` terminates it as if it had died (`web/test/chunks.sh`, suite
+`fallback`: on-screen labels then those of a page without the worker).
+
+**Loader order.** The page sends the view's label chunks once the view's geometry is
+requested (its pages loaded, every geometry chunk of the view and of tier 0 requested or
+loaded: `Chunk_loader.label_request`), and the worker reads them once the page has the
+view's geometry (`mapOk`), or 500 ms after the page lost it (`labelworkerhold=MS`), so
+that a chunk that fails or a long pan does not keep the labels away. The main thread's
+loader does the same (`Chunk_loader`): the view's label chunks are requested once its
+geometry is loaded, or 500 ms after it stopped being; on a fresh page it also waits
+for the pages of the view's geometry (the label sets' chunk records are in the manifest
+since manifest 12, known before the geometry's pages).
+
+**Start-up.** The worker is started with the page (`labelworkerearly=0`: when the map
+starts), in parallel with the manifest's fetch; `labelworkerjs=1` starts the js build
+of the worker under the wasm page.
 
 **Offline.** The worker gets a `MessagePort` to the store worker (`Store.port`, the
 store worker's `port` operation): it reads stored chunks there (16 at a time) and fetches
@@ -2085,13 +2265,11 @@ counters (`labelWorkerResetMax()` restarts the largest handling time); the bench
 result counts `framesOver` (frame intervals over 1.05 refresh periods) and `cpuOver16`
 (frames of more than 16 ms of CPU).
 
-**Not done.** No fallback: if the worker cannot start, the page shows no labels. The
-service worker's shell list holds what the page loaded, not the worker's own scripts and
-wasm code (fetched by the worker): offline from a cold start, a page with `labelworker=1`
-would lack its worker (not tested). Chrome's CPU throttling does not apply to workers, so
-the throttled runs slowed the page only. The page handles a result in one task (the new
-candidates, then the step's items and their images): up to 12 ms at full speed, 39 ms
-with the page throttled 4×; not split. Contour labels stay on the page.
+**Not done.** Chrome's CPU throttling does not apply to workers, so throttled runs slow
+the page only. The page still lays out the items (the instance buffer, every frame of a
+zoom: curved labels follow the zoom) and handles the fades: measured, at most 1 to 5 ms in
+a frame of the zooms above. Contour labels stay on the page (their cost in
+`bench/m10-france.md`).
 
 ## Coded triangles (M6c)
 
@@ -2153,7 +2331,7 @@ read/decode/upload times, bytes fetched, GPU bytes cached, time to settled, canv
 pixel ratio, GPU, decoder, build and profile, visibility) is shown at the bottom of the
 page and left in `window.__map.benchResult`. With `benchdetail=1` the result also holds
 the run's timeline (`web/bench.mli`): every frame (`frameLog`: rAF stamp, callback entry,
-CPU ms), every main-thread task that handled chunks (`deliveryLog`: start, chunks, bytes,
+CPU ms, labels CPU ms), every main-thread task that handled chunks (`deliveryLog`: start, chunks, bytes,
 source, receive/evict/refill/total ms), every chunk read (`chunkLog`: start, chunk,
 position in its task, bytes, triangles, read/decode/upload ms and the `getError` part of
 the upload), the HTTP requests of the run (`requestLog`) and
@@ -2731,7 +2909,21 @@ track crossing a shattering cell border, sampled along its path at zooms 17, 18 
 2.625: found solid with `dash=0` at 90% of the samples, then dashes and gaps
 alternating with the pattern's share and period (within 0.15 and 25%), none twice its
 length, and every dash at least 2.25 times the track's width long (its pattern has
-dashes of at least 3.5 widths, 2.47 just past a half level, a little less once fitted). The equivalence with M6a runs with `dash=0`.
+dashes of at least 3.5 widths, 2.47 just past a half level, a little less once fitted); a
+hatched military area (`ONLY=patterns`; of eleven points in three areas, the one whose
+100 × 100 window is the most plain with `pattern=0`, its most common colour the fill under
+the hatch, at least 50% of its pixels, measured on those pixels only: the tracks across
+the forest left out), at zooms 16 and 17.4 and dpr 1 and 2.625: the hatch's share
+(within 30%) and period along its normal (within 10% of dpr × 8 × 2^(zoom − step)), and a
+page panned 40 px east showing the same marks 40 px further west on the screen (mean
+coverage difference under 0.04: anchored on the ground); cycle lanes (`ONLY=offsets`;
+Route de Luxembourg, lanes on both sides, and Rue Antoine Meyer, a lane on its right
+only), at zooms 16.5 and 18 and dpr 1 and 2.625: across the road through a point of its
+way, the lane's colour on each side within 0.5 device pixels of dpr × (w / 2 − 0.75)
+from the centre (w the road's width at the zoom), and none on the left of Rue Antoine
+Meyer (a lane on the wrong side fails; the map needs the section `offsets`, else the
+suite is skipped, exit code 3). The equivalence with M6a runs with `dash=0`,
+`pattern=0` and `offset=0`.
 
 Labels (M9): `test/render/test_labels.ml` (placement independent of the order of the
 candidates, no overlap, priorities, upright and repeated line labels, bent and short

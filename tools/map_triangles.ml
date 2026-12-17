@@ -34,8 +34,9 @@ let families = [| "buildings"; "landuse/natural"; "water"; "other" |]
 
 let family = function
   | "building" -> 0
-  | "wood" | "park" | "grass" | "rock" | "sand" | "glacier" | "farmland"
-  | "residential" | "commercial" | "industrial" | "sport" | "parking" ->
+  | "wood" | "park" | "cemetery" | "grass" | "rock" | "sand" | "glacier"
+  | "farmland" | "orchard" | "vineyard" | "residential" | "commercial"
+  | "industrial" | "sport" | "parking" ->
       1
   | "water" | "sea" -> 2
   | _ -> 3
