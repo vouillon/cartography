@@ -56,9 +56,10 @@
     {b Joined lines} ({!Line_merge}) are cut first, in a tier with a finite
     [chain_px] (the last: 256 pixels at zoom 16, 611 m), at their ways'
     junctions into runs no larger than that (or than their largest way), each a
-    feature named by its smallest way; bridges are left whole
-    ({!Line_merge.runs}). The coarse tiers keep the whole chains. A run larger
-    than [grid_px] is then shattered like any line.
+    feature named by its smallest way; bridges and the lines of
+    classes with a stroke beside them ({!Layering.beside}) are left whole ({!Line_merge.runs}). The coarse tiers
+    keep the whole chains. A run larger than [grid_px] is then shattered like
+    any line.
 
     {b Layering}: see {!Layering}; the bucket is a column.
 
@@ -179,7 +180,8 @@ end
 val directed : tier -> bool
 (** The tier draws one-way arrows ([max_zoom] above {!Layering.arrow_zoom}): its
     lines are those joined with one-way keys ({!Line_merge.materialize}), the
-    others' those joined without. *)
+    others' those joined without (but for {!Layering.sided} classes, joined head
+    to tail in both). *)
 
 val sources : ?lines:Table.t -> ?tier:tier -> Build.tables -> Q.t list
 (** The classified features of every source table, in the schema of the tier

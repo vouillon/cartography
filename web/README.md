@@ -1690,6 +1690,78 @@ and at an equal z they are drawn over the classes they came from (a cemetery in 
 Their labels are those of before (`Label_style.area_class`). Each pattern fades in over
 half a level from its least zoom, below which the areas are small and their marks noise.
 
+### Strokes beside their line (December 17, 2026)
+
+A stroke layer may be drawn beside its line instead of on it (`Map_pack.offset`): at
+`ref_k × w + px` CSS pixels to the left of the line's direction (negative: to the right),
+`w` the width (in metres, clamped to pixels) of a reference stroke, so that a stroke can
+follow the edge of a road whose width changes with the zoom. Stored in the manifest
+(version 13 as patterns: an optional section `offsets`, 6 values per layer with an
+offset, `map_manifest.mli`; versions 11 and 12 read without offsets), on the strokes of
+the passes Outline, Casing and Inline only. An offset layer is an ornament
+(`Style.ornament`): map packs and format-2 maps leave it out.
+
+**Drawing** (`web/line_program.ml`, reference `osm/render/format/offset.mli`): the line
+shader moves each segment by the offset along its normal, and its ends onto the joins
+with its neighbours in the same polyline: on the bisector of the two normals (a miter),
+at most tan 60° offsets along each segment (so at most 2 offsets from the vertex) and
+half the shorter segment (a tight inner corner of short segments ends in a bevel, no
+spike); a U-turn keeps the vertex. Both segments at a vertex compute the same point from
+the same three points, so the offset polyline stays joined, whatever the chunk or the
+draw. The segment's length on the line over its drawn length scales the distance along
+it, so dashes beside a line keep the line's phase (continuous across segments and
+chunks, as on the line). Where a polyline ends with no neighbour (its end, or a cut),
+the offset segment ends square to its own direction: a cut on a bend would leave a notch
+of about offset × tan(turn / 2), so the build keeps these lines whole (below). At a
+join, both segments are cut on the miter line through the joined point, so that a
+translucent stroke is not drawn twice where their caps would overlap (the darker dots of
+a first version at every vertex of the reserves' bands). `offset=0` leaves these
+strokes out.
+
+**Direction.** Left and right only mean something along the way's direction, which the
+build loses where it joins lines without it (`Line_merge`). A line class with a stroke
+beside it on one side only is *sided* (`Layering.sided`; lanes on both sides of a road
+draw alike reversed, so are not): its features get the sided bit (8; buckets are 16
+now) in every tier, so they are joined head to tail only, as one-way roads are, and
+ways tagged against their direction (`oneway=-1`) are reversed first, as before. A
+sided class has only the buckets with the bit: its layers are as many as another
+class's. The lines of every class with a stroke beside it (`Layering.beside`: sided or
+on both sides) are not cut into runs at their ways' junctions either (`Tiers`, like
+bridges), so the notch above appears only where their chains end (a junction of three
+ways, a change of class or bucket) and where a cell border of the shattering passes
+through a vertex (elsewhere both pieces of the cut segment are in line). Area outlines
+need no bit: rings are
+counter-clockwise outside, clockwise around holes, so their inside is on their left.
+
+**The style** (`osm/render/style.ml`):
+- Cycle lanes: `cycleway=lane|track` (both sides of a two-way road, the right of a
+  one-way road), `cycleway=opposite_lane|opposite_track` (the left of a one-way road),
+  `cycleway:right|left|both=lane|track` (`opposite_*` too on the left), as seen along the
+  line drawn (a road against its way's direction, drawn reversed, has its `:right` lanes
+  on the left). A blue line (#2a6ad4) 1.5 px wide inside the road's inline, along its
+  edge (half the road's width less 0.75 px from its centre), fading in from zoom 16 to
+  16.5 (the road is 6 to 9 px wide there), over the inline (same z, drawn after it).
+  Primary, secondary, tertiary and minor roads (and
+  their links) with lanes are classes of their own (`primary_lanes`, `primary_lane_right`,
+  `primary_lane_left`, ...): the road's layers plus its lanes, appended to the style
+  table (the ids before them unchanged), layered and labelled as their road
+  (`Style.road_of_lanes`): on a bridge, at the bridge's level; one-way roads keep their
+  arrows. In tunnels, no lane (the tunnel classes are drawn alike). The build's fast
+  line classifier (`Style.compile_classifier`, by the `highway` value) hands the ways
+  of these roads that have a `cycleway` key to the whole predicate.
+- Cliffs (`natural=cliff`, whose foot is on the right of the way): ticks from zoom 15,
+  square dashes 1.5 px every 5 px, 3.5 px long across the line, 2.5 px to its right.
+- Nature reserves and national parks (`leisure=nature_reserve`,
+  `boundary=national_park`; a new class `protected_area` without a fill): a green band
+  (#3f8f45 at 30%) 6 px wide inside the boundary, from zoom 8. Not
+  `boundary=protected_area` alone: it also marks cultural heritage (`protect_class=22`,
+  the old town of Luxembourg drew a green band through its streets), and the build's
+  fast area classifier cannot exclude the values of a second key.
+
+The lanes' distance from the road's centre, and their side, are measured by the suite
+`offsets` of `web/test/chunks.sh` (below); the cliffs' ticks and the reserves' bands
+were only looked at, on screenshots.
+
 ## Labels (M9)
 
 Place names, road names along the roads, water and park names, stored at build time in
@@ -2707,8 +2779,14 @@ the hatch, at least 50% of its pixels, measured on those pixels only: the tracks
 the forest left out), at zooms 16 and 17.4 and dpr 1 and 2.625: the hatch's share
 (within 30%) and period along its normal (within 10% of dpr × 8 × 2^(zoom − step)), and a
 page panned 40 px east showing the same marks 40 px further west on the screen (mean
-coverage difference under 0.04: anchored on the ground). The equivalence with M6a runs with
-`dash=0` and `pattern=0`.
+coverage difference under 0.04: anchored on the ground); cycle lanes (`ONLY=offsets`;
+Route de Luxembourg, lanes on both sides, and Rue Antoine Meyer, a lane on its right
+only), at zooms 16.5 and 18 and dpr 1 and 2.625: across the road through a point of its
+way, the lane's colour on each side within 0.5 device pixels of dpr × (w / 2 − 0.75)
+from the centre (w the road's width at the zoom), and none on the left of Rue Antoine
+Meyer (a lane on the wrong side fails; the map needs the section `offsets`, else the
+suite is skipped, exit code 3). The equivalence with M6a runs with `dash=0`,
+`pattern=0` and `offset=0`.
 
 Labels (M9): `test/render/test_labels.ml` (placement independent of the order of the
 candidates, no overlap, priorities, upright and repeated line labels, bent and short

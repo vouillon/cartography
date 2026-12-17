@@ -127,6 +127,26 @@ if has('luxembourg.map'):
                              [6.16664, 49.87549], [6.16767, 49.87643], [6.16869, 49.87737]],
                    'colour': [210, 60, 60], 'alpha': 0.45, 'angle': 45, 'spacing_px': 8,
                    'share': 0.125, 'zooms': [16, 17.4], 'dprs': [1, 2.625], 'pan_px': 40, 'min_plain': 0.5})
+    # Strokes beside their line (manifest version 13 with its section "offsets",
+    # Map_pack.offset): cycle lanes, blue, 1.5 px wide inside the road's edge, at half
+    # its width less 0.75 px from its centre: Route de Luxembourg (primary, lanes on both
+    # sides) and Rue Antoine Meyer (residential, cycleway:right=lane only: its left side
+    # must stay empty), at zooms 16.5 and 18 (the primary's width clamped to 27 px, the
+    # street's to 17), dpr 1 and 2.625. A map without the section is skipped, said so, exit code 3.
+    with open(f'{site}/data/luxembourg.map', 'rb') as f:
+        offsets_ok = lux_version >= 13 and b'offsets' in f.read()
+    if not offsets_ok and (not os.environ.get('ONLY') or 'offsets' in os.environ['ONLY'].split(',')):
+        with open(f'{work}/outdated', 'a') as f:
+            f.write(f'offsets: web/data/luxembourg.map has no strokes beside their line (manifest version '
+                    f'{lux_version}, built before them): suite not run\n')
+    if offsets_ok: suites.append({'kind': 'offsets', 'map': 'data/luxembourg.map',
+                   'lines': [{'name': 'Route de Luxembourg', 'view': [5.8969123, 49.6586676], 'angle': -178.7,
+                              'sides': ['left', 'right'], 'ref': {'metres': 10.5, 'min_px': 1.4, 'max_px': 27}},
+                             {'name': 'Rue Antoine Meyer', 'view': [6.1156524, 49.6032752], 'angle': -46.9,
+                              'sides': ['right'], 'ref': {'metres': 6.5, 'min_px': 0.8, 'max_px': 17}}],
+                   'colour': [42, 106, 212],
+                   'ref_k': 0.5, 'px': -0.75, 'zooms': [16.5, 18], 'dprs': [1, 2.625], 'reach_px': 20,
+                   'tolerance_px': 0.5})
     suites.append({'kind': 'order', 'map': 'data/luxembourg.map', 'view': [6.1300, 49.6116, 14.0], 'size': [1600, 1200],
                    'params': ['', 'chunkbudget=1'], 'max_early': 2, 'min_labels': 8})
 # The Rust decoder against the OCaml one: the same indices, so the same pixels.

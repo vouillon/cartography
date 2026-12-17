@@ -23,13 +23,33 @@ uniform int u_dist_shift;      // mode 2: the texel of point i is i + u_dist_shi
 uniform int u_dist_mask;       // mode 2: the distances texture's width - 1
 uniform int u_dist_wshift;     // mode 2: and its log2
 uniform vec4 u_dash;           // mode 2: (period in device pixels, dash fraction, round, fit)
+uniform float u_offset;        // modes 0 and 2: device pixels to the left of the line (0: on it)
 out vec2 v_pos;                // position in the segment frame: along, across (pixels)
 flat out float v_len;          // segment length (mode 0) or arrow period (mode 1)
 flat out vec2 v_butt;          // butt flags (mode 0) or (tip, shaft half-width) (mode 1)
 flat out vec4 v_arrow;         // join bisectors (mode 0) or (u0, hh, hl, 1 / hypot(hh, hl)) (mode 1)
 flat out vec2 v_dash;          // mode 2: (pattern phase at the segment's start, period), pixels
+flat out float v_scale;        // mode 2: the segment's length on the line over its drawn length
 const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
 vec2 point(int i) { return texelFetch(u_points, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy; }
+// The point at distance o to the left of the polyline at q (pixels), between the
+// directions tin (from the point before) and tout (to the point after), of lengths lin
+// and lout: on the bisector of the two normals (a miter), moved along each segment by
+// at most tan 60 o (so at most 2 o away) and half the shorter one (an inner corner of
+// short segments: no spike). Both segments at q compute it from the same three points, so the
+// offset polyline stays joined.
+vec2 offset_join(vec2 q, vec2 tin, float lin, vec2 tout, float lout, float o) {
+  vec2 nin = vec2(-tin.y, tin.x), nout = vec2(-tout.y, tout.x);
+  float c = 1.0 + dot(nin, nout);
+  if (c < 1e-6) return q;  // a U-turn: no side, the vertex itself
+  vec2 m = (nin + nout) / c;          // length 1 / cos(half the turn)
+  float lm = length(m);
+  float tn = sqrt(max(lm * lm - 1.0, 0.0));  // tan(half the turn)
+  float tmax = 0.5 * min(lin, lout) / max(abs(o), 1e-6);
+  float tc = min(tn, min(tmax, sqrt(3.0)));  // miter limit: tan 60
+  if (tc < tn) m *= tc / tn;  // on the bisector, moved tc o along each segment
+  return q + o * m;
+}
 void main() {
   int seg = u_first + gl_VertexID / 6;
   int corner = corners[gl_VertexID % 6];  // bit 0: end (a or b), bit 1: side
@@ -42,15 +62,44 @@ void main() {
     v_butt = vec2(0.0);
     v_arrow = vec4(0.0);
     v_dash = vec2(0.0, 1.0);
+    v_scale = 1.0;
     return;
   }
   v_dash = vec2(0.0, 1.0);
+  v_scale = 1.0;
   vec2 pa = (a - u_centre) * u_ppu;
   vec2 pb = (b - u_centre) * u_ppu;
   vec2 d = pb - pa;
   float len = length(d);
   vec2 t = len > 1e-6 ? d / len : vec2(1.0, 0.0);
   vec2 n = vec2(-t.y, t.x);
+  vec2 t0 = t;  // the segment's direction on the line (the joins' bisectors)
+  bool beside = u_offset != 0.0 && u_mode != 1 && len > 1e-6;
+  if (beside) {
+    // Beside the line: the segment moved to the left by u_offset, its ends on the
+    // joins with its neighbours in the same polyline (none at a break point).
+    vec2 pp = seg > u_first ? point(seg - 1) : vec2(1e30);
+    vec2 pn = seg + 1 < u_last ? point(seg + 2) : vec2(1e30);
+    vec2 qa = pa + u_offset * n, qb = pb + u_offset * n;
+    if (abs(pp.x) < 1e29) {
+      vec2 dp = pa - (pp - u_centre) * u_ppu;
+      float lp = length(dp);
+      if (lp > 1e-6) qa = offset_join(pa, dp / lp, lp, t, len, u_offset);
+    }
+    if (abs(pn.x) < 1e29) {
+      vec2 dn = (pn - u_centre) * u_ppu - pb;
+      float ln = length(dn);
+      if (ln > 1e-6) qb = offset_join(pb, t, len, dn / ln, ln, u_offset);
+    }
+    float l2 = length(qb - qa);
+    v_scale = l2 > 1e-6 ? len / l2 : 1.0;
+    pa = qa;
+    pb = qb;
+    d = pb - pa;
+    len = l2;
+    if (len > 1e-6) t = d / len;
+    n = vec2(-t.y, t.x);
+  }
   bool at_b = (corner & 1) == 1;
   float side = (corner & 2) == 2 ? 1.0 : -1.0;
   if (u_mode == 1) {
@@ -91,21 +140,25 @@ void main() {
     float ph = sl.x * u_ppu / period;
     v_dash = vec2((ph - floor(ph)) * period, period);
   }
-  bool has_prev = u_butt == 1 && seg > u_first;
+  // Beside the line too, both segments at a join are cut there (on the miter line
+  // through the joined point), so that a translucent stroke is not drawn twice where
+  // their caps overlap.
+  bool clip = u_butt == 1 || beside;
+  bool has_prev = clip && seg > u_first;
   vec2 prev_pt = has_prev ? point(seg - 1) : vec2(1e30);
   bool butt_a = u_butt == 1 && abs(prev_pt.x) > 1e29;
-  bool has_next = u_butt == 1 && seg + 1 < u_last;
+  bool has_next = clip && seg + 1 < u_last;
   vec2 next_pt = has_next ? point(seg + 2) : vec2(1e30);
   bool butt_b = u_butt == 1 && abs(next_pt.x) > 1e29;
   // At interior joins of butt-ended polylines (bridges), clip each segment's round
   // join cap at the miter bisector so an interior join near a bridge end cannot
   // protrude past the square butt cut.
   vec2 clip_a = vec2(0.0);
-  if (u_butt == 1 && !butt_a && len > 1e-6) {
+  if (clip && abs(prev_pt.x) < 1e29 && len > 1e-6) {
     vec2 dp = (a - prev_pt) * u_ppu;
     float lp = length(dp);
     if (lp > 1e-6) {
-      vec2 bi = dp / lp + t;
+      vec2 bi = dp / lp + t0;
       float lb = length(bi);
       if (lb > 1e-3) {
         bi /= lb;
@@ -114,11 +167,11 @@ void main() {
     }
   }
   vec2 clip_b = vec2(0.0);
-  if (u_butt == 1 && !butt_b && len > 1e-6) {
+  if (clip && abs(next_pt.x) < 1e29 && len > 1e-6) {
     vec2 dn = (next_pt - b) * u_ppu;
     float ln = length(dn);
     if (ln > 1e-6) {
-      vec2 bi = t + dn / ln;
+      vec2 bi = t0 + dn / ln;
       float lb = length(bi);
       if (lb > 1e-3) {
         bi /= lb;
@@ -154,6 +207,7 @@ flat in float v_len;
 flat in vec2 v_butt;
 flat in vec4 v_arrow;
 flat in vec2 v_dash;
+flat in float v_scale;
 uniform vec4 u_colour;  // premultiplied
 uniform float u_half_width;
 uniform highp int u_mode;
@@ -183,7 +237,7 @@ void main() {
   if (u_mode == 2) {
     // The pattern at the along coordinate clamped to the segment: in the caps (joins)
     // that of the end point, so both capsules at a vertex agree.
-    float u = v_dash.x + clamp(v_pos.x, 0.0, v_len);
+    float u = v_dash.x + clamp(v_pos.x, 0.0, v_len) * v_scale;
     float k = abs(u - v_dash.y * floor(u / v_dash.y + 0.5));
     float hd = 0.5 * u_dash.y * v_dash.y;
     if (u_dash.z > 0.5) d = length(vec2(max(k - hd, 0.0), d));
@@ -215,6 +269,8 @@ type t = {
   dist_mask : int WebGL.uniformLocation Js.t;
   dist_wshift : int WebGL.uniformLocation Js.t;
   dash : [ `vec4 ] WebGL.uniformLocation Js.t;
+  offset : Js.number_t WebGL.uniformLocation Js.t;
+  mutable last_offset : float;
   empty : WebGL.texture Js.t;
       (** RG32F, 1 x 1: on texture unit 1 when no distances are bound. *)
   vao : WebGL2.vertexArrayObject Js.t;
@@ -266,6 +322,8 @@ let create (gl : Gl.ctx) =
     dist_mask = Gl.uniform gl p "u_dist_mask";
     dist_wshift = Gl.uniform gl p "u_dist_wshift";
     dash = Gl.uniform gl p "u_dash";
+    offset = Gl.uniform gl p "u_offset";
+    last_offset = 0.;
     empty;
     vao = gl##createVertexArray;
     last_width = 0;
@@ -338,9 +396,14 @@ let set_centre t x y = t.gl##uniform2f t.centre (Js.float x) (Js.float y)
 
 type dash = { period : float; fraction : float; round : bool; fit : bool }
 
-let draw ?(butt = false) ?arrows ?dash t ~first ~count ~colour ~half_width =
+let draw ?(butt = false) ?arrows ?dash ?(offset = 0.) t ~first ~count ~colour
+    ~half_width =
   let gl = t.gl in
   set_colour gl t.colour colour;
+  if offset <>. t.last_offset then begin
+    gl##uniform1f t.offset (Js.float offset);
+    t.last_offset <- offset
+  end;
   gl##uniform1i t.butt (if butt then 1 else 0);
   (match (arrows, dash) with
   | Some (spacing, dpr), _ ->

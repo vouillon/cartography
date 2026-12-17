@@ -122,6 +122,7 @@ type t = {
   fp : fill_program;
   pat : pattern_program;
   patterns : bool;  (** Pattern layers drawn (else left out). *)
+  offsets : bool;  (** Strokes beside their line drawn (else left out). *)
   pattern_band : float;  (** {!Map_format.Pattern.steps}'s crossfade band. *)
   line : Line_program.t;
   vao : WebGL2.vertexArrayObject Js.t;
@@ -167,6 +168,14 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
          && Float.equal x.angle y.angle
          && Bool.equal x.stagger y.stagger)
        a.pattern b.pattern
+  && Option.equal
+       (fun (x : Map_pack.offset) (y : Map_pack.offset) ->
+         Float.equal x.ref_k y.ref_k
+         && Float.equal x.px y.px
+         && Float.equal x.ref_width.metres y.ref_width.metres
+         && Float.equal x.ref_width.min_px y.ref_width.min_px
+         && Float.equal x.ref_width.max_px y.ref_width.max_px)
+       a.offset b.offset
   &&
   match (a.dash, b.dash) with
   | None, None -> true
@@ -191,8 +200,8 @@ let fill_program gl ~name ~fragment =
   }
 
 let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
-    ?(patterns = true) ?(pattern_band = Pattern.default_band) (gl : Gl.ctx)
-    (m : Map_manifest.t) =
+    ?(patterns = true) ?(pattern_band = Pattern.default_band) ?(offsets = true)
+    (gl : Gl.ctx) (m : Map_manifest.t) =
   let fp = fill_program gl ~name:"chunk fill" ~fragment:fill_fragment in
   let pat =
     let pp = fill_program gl ~name:"chunk pattern" ~fragment:pattern_fragment in
@@ -227,6 +236,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     fp;
     pat;
     patterns;
+    offsets;
     pattern_band;
     line = Line_program.create gl;
     vao = gl##createVertexArray;
@@ -565,6 +575,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           (* An ornament is drawn dashed or not at all (dash=0); a pattern layer
              not at all with pattern=0. *)
           && (t.patterns || Option.is_none l.paint.pattern)
+          && (t.offsets || Option.is_none l.paint.offset)
           &&
           match l.paint.dash with
           | Some { ornament = true; _ } ->
@@ -612,6 +623,14 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               let half =
                 Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
                 *. cam.dpr /. 2.
+              in
+              (* Beside the line (a cycle lane at a road's edge): device pixels to
+                 its left. *)
+              let offset =
+                Option.map
+                  (fun o ->
+                    Map_pack.offset_px m.frame o ~zoom:cam.zoom *. cam.dpr)
+                  l.paint.offset
               in
               (* A dashed layer (Dash): its pattern at this zoom, from the
                  stroke's width at the zoom step's integer zoom. *)
@@ -675,7 +694,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                         (* Bridges end square, so that their casing does not cut
                              across the road they continue. *)
                         Line_program.draw t.line ~butt:(butt l)
-                          ?arrows:(arrows l) ?dash ~first ~count ~colour
+                          ?arrows:(arrows l) ?dash ?offset ~first ~count ~colour
                           ~half_width:half;
                         incr calls;
                         segments := !segments + count - 1)

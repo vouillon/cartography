@@ -2,7 +2,8 @@ let min (a : int) (b : int) = if a <= b then a else b
 let levels = 4
 let underpass_level = 3
 let oneway_bit = 4
-let buckets = 8
+let sided_bit = 8
+let buckets = 16
 let step = 50
 
 let layered_names =
@@ -35,16 +36,61 @@ let directed_names =
     "service";
   ]
 
+(* Line classes drawn with a stroke beside their line on one side (Map_pack.offset):
+   their lines keep their direction (the sided bit in every tier, joined head to tail
+   only). A class whose strokes beside it are symmetric (the same at the opposite
+   offset: lanes on both sides of a road) is not sided: its lines reversed draw alike. *)
+let beside_table =
+  Array.init Style.count (fun c ->
+      List.exists
+        (fun (l : Style.layer) ->
+          match l.paint.offset with
+          | Some o -> o.ref_k <>. 0. || o.px <>. 0.
+          | None -> false)
+        Style.classes.(c).layers
+      && match Style.classes.(c).geometry with Line -> true | Area -> false)
+
+let sided_table =
+  Array.init Style.count (fun c ->
+      let offsets =
+        List.filter_map
+          (fun (l : Style.layer) ->
+            match l.paint.offset with
+            | Some o when o.ref_k <>. 0. || o.px <>. 0. -> Some (l, o)
+            | _ -> None)
+          Style.classes.(c).layers
+      in
+      let mirrored ((l : Style.layer), (o : Map_format.Map_pack.offset)) =
+        List.exists
+          (fun ((l' : Style.layer), (o' : Map_format.Map_pack.offset)) ->
+            Poly.( = ) l'.pass l.pass && l'.z = l.z
+            && Poly.( = ) o'.ref_width o.ref_width
+            && o'.ref_k =. -.o.ref_k && o'.px =. -.o.px
+            && Poly.( = )
+                 { l'.paint with offset = None }
+                 { l.paint with offset = None })
+          offsets
+      in
+      (not (List.is_empty offsets))
+      && (not (List.for_all mirrored offsets))
+      && match Style.classes.(c).geometry with Line -> true | Area -> false)
+
 let layered_table =
   Array.init Style.count (fun c ->
-      List.exists (String.equal (Style.name c)) layered_names)
+      List.exists
+        (String.equal (Style.road_of_lanes (Style.name c)))
+        layered_names)
 
 let directed_table =
   Array.init Style.count (fun c ->
-      List.exists (String.equal (Style.name c)) directed_names)
+      List.exists
+        (String.equal (Style.road_of_lanes (Style.name c)))
+        directed_names)
 
 let layered c = c >= 0 && c < Style.count && layered_table.(c)
 let directed c = c >= 0 && c < Style.count && directed_table.(c)
+let sided c = c >= 0 && c < Style.count && sided_table.(c)
+let beside c = c >= 0 && c < Style.count && beside_table.(c)
 
 let rec assoc_str (key : string) = function
   | [] -> None
@@ -76,7 +122,10 @@ let level c tags =
     let l = match layer with Some l -> l | None -> if bridge then 1 else 0 in
     if l < 0 then underpass_level else min 2 l
 
-let bucket c tags = level c tags + if oneway c tags <> 0 then oneway_bit else 0
+let bucket c tags =
+  level c tags
+  + (if oneway c tags <> 0 then oneway_bit else 0)
+  + if sided c then sided_bit else 0
 
 module C = Engine.Slice.String_list_codes
 
@@ -207,7 +256,9 @@ let compile ~keys:kc ~values:vc =
       if l < 0 then underpass_level else min 2 l
   in
   let bucket_row c row =
-    level_row c row + if oneway_row c row <> 0 then oneway_bit else 0
+    level_row c row
+    + (if oneway_row c row <> 0 then oneway_bit else 0)
+    + if sided c then sided_bit else 0
   in
   { oneway_row; level_row; bucket_row }
 
@@ -233,7 +284,10 @@ let casing_zoom =
 let stack_zoom = 14.
 
 let tier_bucket ~max_zoom b =
-  let oneway = if max_zoom >. arrow_zoom then b land oneway_bit else 0 in
+  let oneway =
+    (if max_zoom >. arrow_zoom then b land oneway_bit else 0)
+    lor (b land sided_bit)
+  in
   let level = b land 3 in
   let level =
     if max_zoom <=. casing_zoom then 0
@@ -280,11 +334,11 @@ let layers ?(dashes = true) () =
           cls_layers
       in
       let bs =
-        if not (layered c) then [ 0 ]
-        else
-          List.init levels Fun.id
-          @
-          if directed c then List.init levels (fun l -> l + oneway_bit) else []
+        let ls = if layered c then List.init levels Fun.id else [ 0 ] in
+        let ls =
+          if directed c then ls @ List.map (fun l -> l + oneway_bit) ls else ls
+        in
+        if sided c then List.map (fun b -> b + sided_bit) ls else ls
       in
       List.concat_map
         (fun b ->

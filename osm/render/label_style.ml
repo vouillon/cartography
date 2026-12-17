@@ -169,8 +169,9 @@ let area_class cls =
   | "building" -> Some (index "building")
   | _ -> None
 
+(* A road with cycle lanes (a class of its own, Style) is labelled as the road. *)
 let line_class cls =
-  match Style.name cls with
+  match Style.road_of_lanes (Style.name cls) with
   | "motorway" | "trunk" -> Some (index "road_major")
   | "primary" -> Some (index "road_primary")
   | "secondary" -> Some (index "road_secondary")

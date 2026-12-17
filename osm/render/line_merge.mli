@@ -65,12 +65,13 @@
     junctions into runs ({!runs}), never inside a way, so a run of several ways
     is within the bound (a run of one way may be larger, as without joining),
     the segments are unchanged, and each way is in exactly one run. Bridges
-    (bucket above 0) are not cut, as their square ends would show. A run is
-    named by its smallest way (the chain's id when the run is the whole chain):
-    the [osm_id] of a tier row of a line is always one of its ways, which
-    [render/line_chains] maps to its chain. The chain's id thus names the whole
-    chain in the coarse tiers but, in the last, only the run that holds that
-    way; the members of a run are not stored, but {!runs} on the row of
+    (level above 0) are not cut, as their square ends would show, nor lines with
+    a stroke beside them ({!Layering.beside}: a notch at a cut on a bend). A run
+    is named by its smallest way (the chain's id when the run is the whole
+    chain): the [osm_id] of a tier row of a line is always one of its ways,
+    which [render/line_chains] maps to its chain. The chain's id thus names the
+    whole chain in the coarse tiers but, in the last, only the run that holds
+    that way; the members of a run are not stored, but {!runs} on the row of
     [render/lines] at the tier's bound gives them again (bridges whole). With
     the bound, street-level views fetch no more than with unjoined ways (3 to 9%
     fewer bytes over the same views), and the runs give back only part of the

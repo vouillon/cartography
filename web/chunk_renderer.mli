@@ -59,6 +59,7 @@ val create :
   ?dash_fit:bool ->
   ?patterns:bool ->
   ?pattern_band:float ->
+  ?offsets:bool ->
   Gl.ctx ->
   Map_format.Map_manifest.t ->
   t
@@ -68,7 +69,8 @@ val create :
     ({!Map_format.Dash}). [patterns] (default [true]): the pattern layers drawn,
     else left out; [pattern_band]: the crossfade band of
     {!Map_format.Pattern.steps} (default its [default_band]; 0: a jump at the
-    half levels). *)
+    half levels). [offsets] (default [true]): the strokes beside their line
+    ({!Map_format.Map_pack.offset}) drawn, else left out. *)
 
 val dash_stats : t -> float * int * int
 (** Since creation: milliseconds computing distances along lines at upload,

@@ -11,8 +11,8 @@
 //      renderer, whole canvases compared pixel by pixel: a pixel differs when its RGB
 //      distance (sum of absolute differences) exceeds 24; a differing pixel is "far from
 //      an edge" when the 5x5 neighbourhood is uniform in the M6a image. Fails when that
-//      share exceeds max_far, or on any error. The chunked map is drawn with dash=0 and
-//      pattern=0 (the M6a renderer has neither).
+//      share exceeds max_far, or on any error. The chunked map is drawn with dash=0,
+//      pattern=0 and offset=0 (the M6a renderer has none of them).
 //  { "kind": "path", "map": "data/luxembourg.map", "cache_mb": 48, "steps": [[lon, lat, zoom], ...],
 //    "fast_pan": { "from": [lon, lat], "to": [lon, lat], "zoom": 16.5, "moves": 24 } }
 //      On the slow server: loads the first view, waits until settled, then follows the
@@ -62,6 +62,15 @@
 //      2^(zoom - round zoom)); then a page panned by pan_px CSS pixels east must show the
 //      same coverage shifted by pan_px * dpr device pixels (mean difference under 0.04):
 //      anchored on the ground, not on the screen.
+//  { "kind": "offsets", "map": ..., "lines": [{ "name": ..., "view": [lon, lat], "angle": deg, "sides": ["left", "right"],
+//    "ref": { "metres": m, "min_px": a, "max_px": b } }], "colour": [r, g, b], "ref_k": 0.5, "px": -0.75,
+//    "zooms": [...], "dprs": [...], "reach_px": 20, "tolerance_px": 0.5 }
+//      Strokes beside their line (Map_pack.offset: cycle lanes): at each view, the centre
+//      a point of a straight way going angle degrees from east (counter-clockwise), the
+//      pixels of the lane's colour across it, on each side, from the centre up to reach_px
+//      CSS pixels: on each side in sides, their weighted centre within tolerance_px device
+//      pixels of dpr * (ref_k * w + px), w the road's width (the line's ref, its metres at
+//      the zoom, clamped); on a side not in sides, none (a lane on the wrong side fails).
 //  { "kind": "order", "map": ..., "view": [lon, lat, zoom], "size": [w, h], "params": ["", "chunkbudget=1"],
 //    "max_early": 2, "min_labels": 8 }
 //      The map of the view before its labels (chunk_loader.mli, "Fetching"), with the
@@ -143,8 +152,9 @@ async function equivalence(cdp, su) {
     const a = await canvas(cdp, p1.sessionId);
     const e1 = await errorsOf(cdp, p1);
     await p1.detach();
-    // dash=0, pattern=0: the M6a renderer has no dashes (nor ornaments), nor area patterns.
-    const p2 = await open(cdp, plan.base, `map=${su.map}&routing=0&layering=0&labels=0&dash=0&pattern=0&${view}`);
+    // dash=0, pattern=0, offset=0: the M6a renderer has no dashes (nor ornaments), nor
+    // area patterns, nor strokes beside their line.
+    const p2 = await open(cdp, plan.base, `map=${su.map}&routing=0&layering=0&labels=0&dash=0&pattern=0&offset=0&${view}`);
     const settled = await evaluate(cdp, p2.sessionId, '__map.settled(60000)');
     await evaluate(cdp, p2.sessionId, '__map.pixelStats() && 0');
     const st = await evaluate(cdp, p2.sessionId, '__map.stats()');
@@ -479,6 +489,59 @@ async function patterns(cdp, su) {
 
 // Simplification artefacts, measured: a coarse tier against the full data (the last
 // tier) at the same view, near the coarse tier's most detailed zoom.
+async function offsets(cdp, su) {
+  report.push(`offsets: ${su.map}: lanes ${su.ref_k} road widths ${su.px >= 0 ? '+' : ''}${su.px} px beside the road's centre`);
+  const W = 400, H = 300;
+  for (const ln of su.lines)
+    for (const zoom of su.zooms)
+      for (const dpr of su.dprs || [1]) {
+        const [lon, lat] = ln.view;
+        const what = `${ln.name} z ${zoom} dpr ${dpr}`;
+        const page = await openPage(cdp, `${plan.base}?map=${su.map}&routing=0&labels=0&hud=0&view=${lon},${lat},${zoom}`,
+          { width: W, height: H, dpr, timeout_ms: 120000 });
+        if (page.state !== 'ready') { fail(`offsets ${what}: page not ready: ${page.state}`); continue; }
+        const s = page.sessionId;
+        if (!(await evaluate(cdp, s, '__map.settled(60000)'))) fail(`offsets ${what}: not settled`);
+        const img = await canvas(cdp, s);
+        const errs = await errorsOf(cdp, page);
+        if (errs.length) fail(`offsets ${what}: errors ${JSON.stringify(errs).slice(0, 300)}`);
+        await page.detach();
+        // Across the line (its way's direction ln.angle degrees from east, counter-
+        // clockwise) through the centre, every 1/4 device pixel up to reach_px CSS
+        // pixels on each side, a few rows along it averaged: each sample weighted by its
+        // closeness to the lane's colour; per side, the weight and its centre.
+        const th = (ln.angle * Math.PI) / 180, tx = Math.cos(th), ty = Math.sin(th), nx = -ty, ny = tx;
+        const cx = img.w / 2, cy = img.h / 2;
+        const side = (sgn) => {
+          let w = 0, wt = 0;
+          for (const a of [-4, -2, 0, 2, 4])
+            for (let t = 0; t <= su.reach_px * dpr; t += 0.25) {
+              // Rows from the bottom (readPixels): y up is +row. The pixel containing the
+              // point (pixel i covers [i, i + 1]; rounding would read half a pixel off).
+              const x = Math.floor(cx + a * dpr * tx + sgn * t * nx), y = Math.floor(cy + a * dpr * ty + sgn * t * ny);
+              if (x < 0 || y < 0 || x >= img.w || y >= img.h) break;
+              const i = 4 * (y * img.w + x);
+              const d = Math.hypot(img.px[i] - su.colour[0], img.px[i + 1] - su.colour[1], img.px[i + 2] - su.colour[2]);
+              const c = Math.max(0, 1 - d / 120);
+              w += c; wt += c * t;
+            }
+          return { w: w / 5 / 4, at: w > 0 ? wt / w : NaN };
+        };
+        const left = side(1), right = side(-1);
+        // The road's width at the zoom (metres to pixels at the view's latitude), clamped.
+        const ppm = (256 * Math.pow(2, zoom)) / (2 * Math.PI * 6378137) / Math.cos((lat * Math.PI) / 180);
+        const width = Math.min(ln.ref.max_px, Math.max(ln.ref.min_px, ln.ref.metres * ppm));
+        const expected = dpr * (su.ref_k * width + su.px);
+        note(`${what} at ${lon}, ${lat}: road ${width.toFixed(2)} px; left ${left.at.toFixed(2)} (${left.w.toFixed(2)} px of lane), right ${right.at.toFixed(2)} (${right.w.toFixed(2)}), device px from the centre; expected ${expected.toFixed(2)} on ${ln.sides.join(' and ')}`);
+        for (const [name, v] of [['left', left], ['right', right]]) {
+          if (ln.sides.includes(name)) {
+            if (!(v.w >= 0.5 * dpr)) fail(`offsets ${what}: no lane on the ${name} (${v.w.toFixed(2)} px)`);
+            else if (!(Math.abs(v.at - expected) <= su.tolerance_px)) fail(`offsets ${what}: the ${name} lane at ${v.at.toFixed(2)} device px, expected ${expected.toFixed(2)}`);
+          } else if (!(v.w < 0.1)) fail(`offsets ${what}: a lane on the ${name} (${v.w.toFixed(2)} px), expected none`);
+        }
+      }
+}
+
 async function tiers(cdp, su) {
   report.push(`tiers against the full data: ${su.map}`);
   for (const [name, lon, lat, zoom, tier] of su.views) {
@@ -563,6 +626,7 @@ try {
     else if (su.kind === 'tiers') await tiers(browser.cdp, su);
     else if (su.kind === 'dashes') await dashes(browser.cdp, su);
     else if (su.kind === 'patterns') await patterns(browser.cdp, su);
+    else if (su.kind === 'offsets') await offsets(browser.cdp, su);
     else if (su.kind === 'order') await order(browser.cdp, su);
   }
 } finally {

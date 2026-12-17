@@ -123,12 +123,14 @@ let page_version = 2
    (the extras then optional); with dashes scaled to the width of their stroke as
    version 11; with label sets whose chunks were merged up to a stored size (their
    [set_chunk_bytes], a third value per set in [label_sets]) as version 12; with area
-   patterns (the optional section [patterns]) as version 13. *)
+   patterns (the optional section [patterns]) or strokes beside their lines (the
+   optional section [offsets]) as version 13. *)
 let version_of ?(extras = false) ?(dashes = false) ?(dash_widths = false)
-    ?(merged_sets = false) ?(patterns = false) ~chunk_format ~content_hash () =
+    ?(merged_sets = false) ?(patterns = false) ?(offsets = false) ~chunk_format
+    ~content_hash () =
   match (chunk_format, content_hash) with
   | 3, Sha256_128 ->
-      if patterns then 13
+      if patterns || offsets then 13
       else if merged_sets then 12
       else if dash_widths then 11
       else if dashes then 10
@@ -141,6 +143,10 @@ let version_of ?(extras = false) ?(dashes = false) ?(dash_widths = false)
   | _ when patterns ->
       invalid_arg
         "Map_manifest: area patterns need chunk format 3 with SHA-256/128 \
+         hashes"
+  | _ when offsets ->
+      invalid_arg
+        "Map_manifest: offset strokes need chunk format 3 with SHA-256/128 \
          hashes"
   | _ when dashes || dash_widths ->
       invalid_arg
@@ -181,6 +187,15 @@ let has_patterns t =
   Array.exists (fun l -> Option.is_some l.paint.pattern) t.layers
 
 let pattern_floats = 8
+
+(* Version 13 too: strokes beside their lines (the section [offsets], 6 values per
+   layer with an offset, present when there is one); before, none. *)
+let offsets_in = patterns_in
+
+let has_offsets t =
+  Array.exists (fun l -> Option.is_some l.paint.offset) t.layers
+
+let offset_floats = 6
 
 let pattern_kind_code : Map_pack.pattern_kind -> int = function
   | Hatch -> 1
@@ -338,8 +353,8 @@ let to_bytes t =
   let file_version =
     version_of ~extras:v9 ~dashes:(has_dashes t)
       ~dash_widths:(has_dash_widths t) ~merged_sets:(has_merged_sets t.extras)
-      ~patterns:(has_patterns t) ~chunk_format:t.chunk_format
-      ~content_hash:t.content_hash ()
+      ~patterns:(has_patterns t) ~offsets:(has_offsets t)
+      ~chunk_format:t.chunk_format ~content_hash:t.content_hash ()
   in
   let dash l = if dashes_in file_version then l.paint.dash else None in
   let widths f l =
@@ -554,30 +569,54 @@ let to_bytes t =
         ("nodes", F64 (f64 (Array.of_list (List.rev !node_list))));
       ]
     @ (if not v9 then [] else extras_sections ~file_version t.extras)
+    @ (if not (has_patterns t) then []
+       else
+         [
+           ( "patterns",
+             Container.F32
+               (f32
+                  (Array.concat
+                     (List.filter_map Fun.id
+                        (List.mapi
+                           (fun i l ->
+                             match l.paint.pattern with
+                             | None -> None
+                             | Some (q : Map_pack.pattern) ->
+                                 Some
+                                   [|
+                                     float i;
+                                     float (pattern_kind_code q.kind);
+                                     q.spacing_px;
+                                     q.row_px;
+                                     q.size_px;
+                                     q.thickness_px;
+                                     q.angle;
+                                     (if q.stagger then 1. else 0.);
+                                   |])
+                           (Array.to_list p))))) );
+         ])
     @
-    if not (has_patterns t) then []
+    if not (has_offsets t) then []
     else
       [
-        ( "patterns",
-          F32
+        ( "offsets",
+          Container.F32
             (f32
                (Array.concat
                   (List.filter_map Fun.id
                      (List.mapi
                         (fun i l ->
-                          match l.paint.pattern with
+                          match l.paint.offset with
                           | None -> None
-                          | Some (q : Map_pack.pattern) ->
+                          | Some (o : Map_pack.offset) ->
                               Some
                                 [|
                                   float i;
-                                  float (pattern_kind_code q.kind);
-                                  q.spacing_px;
-                                  q.row_px;
-                                  q.size_px;
-                                  q.thickness_px;
-                                  q.angle;
-                                  (if q.stagger then 1. else 0.);
+                                  o.ref_k;
+                                  o.px;
+                                  o.ref_width.metres;
+                                  o.ref_width.min_px;
+                                  o.ref_width.max_px;
                                 |])
                         (Array.to_list p))))) );
       ])
@@ -835,6 +874,26 @@ let check t =
               "layer %d: pattern spacing %g, row %g, size %g, thickness %g, \
                angle %g"
               i q.spacing_px q.row_px q.size_px q.thickness_px q.angle);
+      (match l.paint.offset with
+      | None -> ()
+      | Some o ->
+          if not (t.chunk_format = 3 && is_sha256 t.content_hash) then
+            fail "layer %d: an offset with chunks of format %d" i t.chunk_format;
+          (match (l.kind, l.pass) with
+          | Segments, (Outline | Casing | Inline) -> ()
+          | _ ->
+              fail "layer %d: an offset on a %s pass" i
+                (Map_pack.pass_name l.pass));
+          let within lo hi x = Float.is_finite x && x >=. lo && x <=. hi in
+          let w = o.ref_width in
+          if
+            not
+              (within (-4.) 4. o.ref_k && within (-64.) 64. o.px
+             && within 0. 1000. w.metres && within 0. 256. w.min_px
+              && within w.min_px 256. w.max_px)
+          then
+            fail "layer %d: offset %g widths of (%g m, %g to %g px) and %g px" i
+              o.ref_k w.metres w.min_px w.max_px o.px);
       match l.paint.dash with
       | None -> ()
       | Some d ->
@@ -1129,6 +1188,7 @@ let read src =
               fade_zoom = fl 9;
               dash = dash int fl;
               pattern = None;
+              offset = None;
             };
         })
   in
@@ -1183,6 +1243,45 @@ let read src =
                         thickness_px = v 5;
                         angle = v 6;
                         stagger;
+                      };
+                };
+            }
+        done;
+        layers
+  in
+  (* Version 13 too: the offsets, when a stroke has one. *)
+  let layers =
+    match
+      if offsets_in file_version then Container.find c "offsets" else None
+    with
+    | None -> layers
+    | Some _ ->
+        let pf = Container.f32s c "offsets" in
+        let np = Array1.dim pf / offset_floats in
+        if Array1.dim pf <> np * offset_floats || np = 0 then
+          fail "offsets: %d values" (Array1.dim pf);
+        let layers = Array.copy layers in
+        for e = 0 to np - 1 do
+          let v j = pf.{(e * offset_floats) + j} in
+          let i = int_of (v 0) in
+          if
+            Float.of_int i <>. v 0
+            || i < 0 || i >= n
+            || (e > 0 && v 0 <=. pf.{(e - 1) * offset_floats})
+          then fail "offsets: layer %g (entry %d)" (v 0) e;
+          let l = layers.(i) in
+          layers.(i) <-
+            {
+              l with
+              paint =
+                {
+                  l.paint with
+                  offset =
+                    Some
+                      {
+                        ref_k = v 1;
+                        px = v 2;
+                        ref_width = { metres = v 3; min_px = v 4; max_px = v 5 };
                       };
                 };
             }

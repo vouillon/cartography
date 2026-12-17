@@ -33,6 +33,11 @@ val classes : style_class array
 val count : int
 val name : int -> string
 
+val road_of_lanes : string -> string
+(** The road class of a class of roads with cycle lanes (["minor_lanes"],
+    ["minor_lane_right"], ["minor_lane_left"]: ["minor"]), drawn as that road
+    plus its lanes; any other name unchanged. *)
+
 val classify : geometry -> tags -> int
 (** The class id of a feature, or [-1] when it has none. *)
 
@@ -56,13 +61,14 @@ val has_stroke : int -> bool
     as lines. *)
 
 val ornament : layer -> bool
-(** The layer is an ornament: dashes only ([Map_pack.dash.ornament]) or an area
-    pattern ([Map_pack.paint.pattern]). *)
+(** The layer is an ornament: dashes only ([Map_pack.dash.ornament]), an area
+    pattern ([Map_pack.paint.pattern]) or a stroke beside its line
+    ([Map_pack.paint.offset]: drawn on it, it would be misplaced). *)
 
 val undashed : layer list -> layer list
-(** The layers of a class as drawn without dashes nor patterns (map packs,
-    format-2 chunked maps: their files have neither): the ornaments left out,
-    the other layers solid. *)
+(** The layers of a class as drawn without dashes, patterns nor offsets (map
+    packs, format-2 chunked maps: their files have none): the ornaments left
+    out, the other layers solid. *)
 
 val background : Map_pack.colour
 (** The colour of land where nothing is drawn: neutral. The sea is drawn by the

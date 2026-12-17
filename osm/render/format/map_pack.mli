@@ -112,6 +112,21 @@ type pattern = {
     by the client, {!Pattern}): marks of the paint's colour drawn over a fill,
     anchored on the ground. *)
 
+type offset = {
+  ref_width : width;
+      (** A width, clamped as a stroke's ({!width_px} without [extra_px]): that
+          of the line the stroke goes along (a road's), CSS pixels. *)
+  ref_k : float;
+      (** Times [ref_width]: 0.5 puts the stroke's centre on the edge of a line
+          of that width. *)
+  px : float;  (** Added, CSS pixels. *)
+}
+(** A stroke drawn parallel to its line, at [ref_k * ref_width + px] CSS pixels
+    to its left (to the right when negative), the left of the line's direction
+    (from its first point to its last; for the rings of an area, its inside when
+    the outer rings are counter-clockwise). Chunked maps of manifest version 13
+    ({!Map_manifest}); drawn by the client (the line program's offset joins). *)
+
 type paint = {
   colour : colour;
   width : width;  (** Unused by fills. *)
@@ -128,6 +143,9 @@ type paint = {
       (** A fill layer that draws only this pattern over the fills below it (the
           base fill of its class, a layer before it at the same [z]); [None]: a
           plain fill. Never in a pack, as [dash]. *)
+  offset : offset option;
+      (** A stroke drawn beside its line; [None]: on it. Never in a pack, as
+          [dash]. *)
 }
 
 type batch = {
@@ -196,6 +214,10 @@ val width_px : frame -> paint -> zoom:float -> float
 (** The width of a stroke in CSS pixels: [metres] converted to pixels at the
     zoom (or 0 when [metres = 0]), clamped to [[min_px, max_px]], plus
     [extra_px]. *)
+
+val offset_px : frame -> offset -> zoom:float -> float
+(** The distance of an offset stroke from its line, CSS pixels, positive to the
+    left: [ref_k] times [ref_width] at the zoom, clamped, plus [px]. *)
 
 val opacity : paint -> zoom:float -> float
 (** The fade factor at a zoom (at or above [min_zoom]): 1 without a fade. *)

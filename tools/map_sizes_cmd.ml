@@ -698,7 +698,8 @@ let map_sizes manifest every dump limit variants values triangles label_variants
       (M.content_hash_name m.content_hash)
       (M.version_of ~extras:(M.has_extras m.extras) ~dashes:(M.has_dashes m)
          ~dash_widths:(M.has_dash_widths m) ~patterns:(M.has_patterns m)
-         ~chunk_format:m.chunk_format ~content_hash:m.content_hash ())
+         ~offsets:(M.has_offsets m) ~chunk_format:m.chunk_format
+         ~content_hash:m.content_hash ())
       !hashed
       (if m.paging.index = "" then ""
        else
@@ -1013,7 +1014,8 @@ let map_index manifest out_dir name page_chunks =
       target (Bytes.length root)
       (M.version_of ~extras:(M.has_extras m.extras) ~dashes:(M.has_dashes m)
          ~dash_widths:(M.has_dash_widths m) ~patterns:(M.has_patterns m)
-         ~chunk_format:m.chunk_format ~content_hash:m.content_hash ())
+         ~offsets:(M.has_offsets m) ~chunk_format:m.chunk_format
+         ~content_hash:m.content_hash ())
       (M.content_hash_name m.content_hash)
       (if m.paging.index = "" then "no index file (no tier has pages)"
        else

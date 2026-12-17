@@ -434,7 +434,7 @@ let oriented name cls (keys : string list E.t) values (l : int list E.t) =
     ]
     (fun c k v l -> reverse_if_backward ~cls:c (Rules.zip k v) l)
 
-let directed_bucket b = b land Layering.oneway_bit <> 0
+let directed_bucket b = b land (Layering.oneway_bit lor Layering.sided_bit) <> 0
 
 (* ---- The queries ---- *)
 
@@ -519,12 +519,16 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
            let state_row = compile_state ~keys:kc ~values:vc in
            fun row out ->
              let c = classify row in
-             if c >= 0 && ((not only_directed_classes) || Layering.directed c)
+             if
+               c >= 0
+               && ((not only_directed_classes)
+                  || Layering.directed c || Layering.sided c)
              then begin
                let ow = lay.oneway_row c row in
                let b =
                  lay.level_row c row
-                 + if directed && ow <> 0 then Layering.oneway_bit else 0
+                 + (if directed && ow <> 0 then Layering.oneway_bit else 0)
+                 + if Layering.sided c then Layering.sided_bit else 0
                in
                let st = state_row row in
                let back = ow < 0 in
@@ -1387,7 +1391,8 @@ let materialize_undirected_from_directed db tables =
   Fun.protect ~finally:cleanup (fun () ->
       let prev_chains = Db.table db chains_path ~def:Place.def in
       let prev_lines = Db.table db lines_path ~def:Joined.def in
-      (* Classify only the 8 directed classes, preserving one-way bit in [Line.bucket]. *)
+      (* Classify only the directed and sided classes, preserving the one-way and
+         sided bits in [Line.bucket]. *)
       Db.materialize db dir_tmp_path
         (classified_gen ~directed:true ~only_directed_classes:true tables);
       let dir_tbl = Db.table db dir_tmp_path ~def:Line.def in
@@ -1504,7 +1509,11 @@ let materialize_undirected_from_directed db tables =
              [
                Line.osm_id;
                Line.cls;
-               E.(Line.bucket mod int 4) |> as_ "bucket";
+               (* Without the one-way bit (the level, and the sided bit, kept). *)
+               E.(
+                 (Line.bucket mod int 4)
+                 + Line.bucket / int Layering.sided_bit * int Layering.sided_bit)
+               |> as_ "bucket";
                Line.state;
                Line.lons;
                Line.lats;

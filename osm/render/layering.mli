@@ -37,8 +37,12 @@ val underpass_level : int
 val oneway_bit : int
 (** 4. *)
 
+val sided_bit : int
+(** 8. *)
+
 val buckets : int
-(** 8: levels [0 .. 3] and [4 .. 7] (one-way). *)
+(** 16: levels [0 .. 3], [4 .. 7] (one-way), and those plus 8 (sided): a sided
+    class has only the latter, so its layers are as many as another's. *)
 
 val step : int
 (** 50: more than the span of the z's of the layers of the layered classes (48
@@ -50,6 +54,19 @@ val layered : int -> bool
 val directed : int -> bool
 (** The class is a road whose one-way ways get the one-way bit. *)
 
+val beside : int -> bool
+(** The class is a line class with a stroke beside its line
+    ({!Map_format.Map_pack.offset}), on one side or both: its lines are not cut
+    into runs ({!Tiers}), whose free ends would show a notch on a bend. *)
+
+val sided : int -> bool
+(** The class is a line class with a stroke beside its line, on one side
+    ({!Map_format.Map_pack.offset}: a cycle lane on the right or left of a road,
+    a cliff's ticks), not mirrored by the same stroke on the other side (lanes
+    on both sides): its features get the sided bit (8) in every tier, and keep
+    their direction ({!Line_merge} joins them head to tail only), as one-way
+    roads, but without arrows. *)
+
 val oneway : int -> Style.tags -> int
 (** [oneway cls tags]: 1 when the way is one-way in its direction, -1 against
     it, 0 otherwise (or the class is not directed). [oneway=yes], [true], [1]:
@@ -60,7 +77,8 @@ val oneway : int -> Style.tags -> int
 val level : int -> Style.tags -> int
 
 val bucket : int -> Style.tags -> int
-(** [bucket cls tags]: [level], plus {!oneway_bit} when {!oneway} is not 0. *)
+(** [bucket cls tags]: [level], plus {!oneway_bit} when {!oneway} is not 0, plus
+    {!sided_bit} when the class is {!sided}. *)
 
 type compiled = {
   oneway_row : int -> int -> int;
@@ -87,7 +105,8 @@ val stack_zoom : float
 val tier_bucket : max_zoom:float -> int -> int
 (** The bucket a feature gets in a tier drawn below [max_zoom]:
     - without the one-way bit when the tier draws no arrows
-      ([max_zoom <= arrow_zoom]);
+      ([max_zoom <= arrow_zoom]: its lines are joined without direction, but
+      those of {!sided} classes, which keep the sided bit in every tier);
     - at level 0 when it draws no casing ([max_zoom <= casing_zoom]): a bridge
       is then a line among others, drawn in the style's order, which changes
       only the order at a crossing, a pixel or two;
