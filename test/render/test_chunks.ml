@@ -221,6 +221,59 @@ let test_chunk_format () =
    (hash tables and lists): random pairings of the ends of sparse way ids, directed or
    not, with repeated links, and faulty inputs (an end with two partners, a way linked
    to itself) raising the same error. *)
+(* The priorities of the points of interest (December 17, 2026): below 1,000,000, the
+   groups apart whatever the size term (each group's least priority, unnamed node of its
+   last category, above the next group's greatest, named area of 64,000 square metres
+   or more of its first), group 1 at or above [Label_place.landmark_priority] and group
+   2 below it, a large area some ranks ahead of a node of its group. *)
+let test_poi_priorities () =
+  let n = Poi_style.count in
+  let p cat ~named ~ground_m2 =
+    Poi_style.priority ~cat ~group:Poi_style.categories.(cat).group ~named
+      ~ground_m2
+  in
+  let group cat = Poi_style.categories.(cat).group in
+  let groups = List.sort_uniq compare (List.init n group) in
+  let range g =
+    let cats = List.filter (fun c -> group c = g) (List.init n Fun.id) in
+    ( List.fold_left min max_int
+        (List.map (fun c -> p c ~named:false ~ground_m2:0.) cats),
+      List.fold_left max min_int
+        (List.map (fun c -> p c ~named:true ~ground_m2:1e9) cats) )
+  in
+  let rec apart = function
+    | g :: (h :: _ as rest) -> fst (range g) > snd (range h) && apart rest
+    | _ -> true
+  in
+  let cat = Poi_style.index in
+  check "points of interest: priorities below 1,000,000, the groups apart"
+    (snd (range (List.hd groups)) < 1_000_000
+    && apart groups
+    && fst (range 1) >= Label_place.landmark_priority
+    && snd (range 2) < Label_place.landmark_priority
+    && snd (range (List.nth groups (List.length groups - 1)))
+       > Label_style.classes.(Label_style.index "housenumber").base
+    && fst (range (List.nth groups (List.length groups - 1)))
+       > Label_style.classes.(Label_style.index "housenumber").base)
+    (String.concat "; "
+       (List.map
+          (fun g ->
+            let lo, hi = range g in
+            Printf.sprintf "group %d: %d to %d" g lo hi)
+          groups));
+  (* The Opéra Garnier (a theatre promoted, 10,200 square metres) after a rail station
+     node, before a museum node; an area of 1,000 square metres or less as a node; a
+     pharmacy node before a supermarket of 4,000 square metres. *)
+  let opera = p (cat "major_theatre") ~named:true ~ground_m2:10_200.
+  and museum = p (cat "museum") ~named:true ~ground_m2:0.
+  and station = p (cat "rail_station") ~named:true ~ground_m2:0. in
+  check "points of interest: a large area some ranks ahead of a node"
+    (opera > museum && opera < station
+    && p (cat "museum") ~named:true ~ground_m2:1_000. = museum
+    && p (cat "pharmacy") ~named:true ~ground_m2:0.
+       > p (cat "supermarket") ~named:true ~ground_m2:4_000.)
+    (Printf.sprintf "opera %d, museum %d, station %d" opera museum station)
+
 let test_chains () =
   let reference ?(directed = false) links =
     let open Line_merge in
@@ -3902,7 +3955,7 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
        (Array.init Poi_style.count (fun cat ->
             hn_p
             < Poi_style.priority ~cat ~group:Poi_style.categories.(cat).group
-                ~named:false ~area_m2:0.))
+                ~named:false ~ground_m2:0.))
      && List.for_all (fun ((_, p, _, _, _), _, _) -> p = hn_p) hn_rows)
     "";
   let cands_of keep is =
@@ -4135,11 +4188,27 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
               hn_boxes;
             (* No point of interest refused with only points of interest kept from the
                step below, of lower priority and of another class (category), in its
-               way: whatever the order, those are tried after it. *)
+               way: whatever the order, those are tried after it, unless one of their
+               class not kept outranks it (since December 17, 2026, the size term lets
+               the categories' priorities interleave). *)
             let z = Label_place.step_zoom ~base k in
             let ppu = Mercator.pixels_per_unit ~zoom:z in
             let on = Array.make (Array.length pcands) false in
             Array.iter (fun (q : Label_place.placed) -> on.(q.cand) <- true) p2;
+            let best_new = Hashtbl.create 64 in
+            Array.iteri
+              (fun i (c : Label_place.candidate) ->
+                let lo, hi = pzooms.(i) in
+                if
+                  c.icon > 0.
+                  && lo < z +. Label_place.step
+                  && hi > z
+                  && not !prev_pc.(i)
+                then
+                  match Hashtbl.find_opt best_new c.cls with
+                  | Some p when p >= c.priority -> ()
+                  | _ -> Hashtbl.replace best_new c.cls c.priority)
+              pcands;
             Array.iteri
               (fun i (c : Label_place.candidate) ->
                 let lo, hi = pzooms.(i) in
@@ -4177,7 +4246,12 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                       else if
                         List.for_all
                           (fun (q : Label_place.placed) ->
-                            pcands.(q.cand).cls <> c.cls)
+                            let cq = pcands.(q.cand).cls in
+                            cq <> c.cls
+                            &&
+                            match Hashtbl.find_opt best_new cq with
+                            | Some p -> p <= c.priority
+                            | None -> true)
                           meet
                       then incr kept_other
                   end
@@ -4838,6 +4912,7 @@ let () =
   test_layering ();
   test_clip_lines ();
   test_chains ();
+  test_poi_priorities ();
   Array.iteri
     (fun i pbf ->
       if i > 0 then

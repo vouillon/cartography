@@ -469,13 +469,20 @@ type run = {
   prior : float list ref Int_tbl.t option;
       (** Line labels: the positions (arc length, metres) they had at the step
           below, tried before the others. *)
+  left_before : bool array;
+      (** Points of interest placed at the step below with their text on the
+          icon's left ([[||]]: none). *)
+  hold_grid : (Grid.t * (int -> bool)) option;
+      (** The boxes the line labels of the classes it accepts avoid: the
+          landmarks of the chain holding this one, placed at the step below
+          ({!hold}). *)
   q : bbox;
   mutable tmp_bx : float array;
   mutable tmp_by : float array;
 }
 
-let start ?prior ?measure ?min_size ?(measured = [||]) ?under_grid ?grid
-    ?(n_kept_points = 0) ~ppu cands geoms order =
+let start ?prior ?measure ?min_size ?(measured = [||]) ?(left_before = [||])
+    ?hold_grid ?under_grid ?grid ?(n_kept_points = 0) ~ppu cands geoms order =
   (match under_grid with
   | Some ug -> ug.Grid.readers <- ug.Grid.readers + 1
   | None -> ());
@@ -495,6 +502,8 @@ let start ?prior ?measure ?min_size ?(measured = [||]) ?under_grid ?grid
     same = Same.create ();
     out = [];
     prior;
+    left_before;
+    hold_grid;
     q = { qx0 = 0.; qy0 = 0.; qx1 = 0.; qy1 = 0. };
     tmp_bx = Array.make 32 0.;
     tmp_by = Array.make 32 0.;
@@ -529,7 +538,7 @@ let[@inline] get_geom r i c =
       r.geoms.(i) <- Some g;
       (g, true)
 
-let[@inline] take_point_q r i c ~x ~y ~wx ~wy =
+let[@inline] take_point_q ?(reversed = false) r i c ~x ~y ~wx ~wy =
   let q = r.q in
   Grid.add_bbox r.grid q;
   if c.repeat >. 0. then
@@ -540,7 +549,7 @@ let[@inline] take_point_q r i c ~x ~y ~wx ~wy =
       x;
       y;
       s = 0.;
-      reversed = false;
+      reversed;
       boxes = [ (q.qx0, q.qy0, q.qx1, q.qy1) ];
     }
     :: r.out
@@ -548,15 +557,45 @@ let[@inline] take_point_q r i c ~x ~y ~wx ~wy =
 (* The gap between an icon and its text, CSS pixels. *)
 let icon_gap = 1.
 
+(* Whether a point of interest whose text does not fit on its icon's right tries it on
+   the left (for tests: false gives the placement of before December 17, 2026). *)
+let text_left = ref true
+
 (* The box of a point label with an icon, world pixels: the icon centred on the anchor,
-   the text (if any) on its right, both centred vertically. *)
-let icon_box c x y =
+   the text (if any) on its right (on its left with [left]), both centred vertically;
+   [w]: the text's width. *)
+let icon_box_w ~left c ~w x y =
   let has_text = not (String.equal c.text "") in
-  let right = (c.icon /. 2.) +. if has_text then icon_gap +. c.width else 0. in
+  let half_icon = c.icon /. 2. in
+  let side = half_icon +. if has_text then icon_gap +. w else 0. in
   let hh =
     (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding
   in
-  (x -. (c.icon /. 2.) -. c.padding, y -. hh, x +. right +. c.padding, y +. hh)
+  if left then
+    (x -. side -. c.padding, y -. hh, x +. half_icon +. c.padding, y +. hh)
+  else (x -. half_icon -. c.padding, y -. hh, x +. side +. c.padding, y +. hh)
+
+let icon_box ?(left = false) c x y = icon_box_w ~left c ~w:c.width x y
+
+let[@inline] set_icon_q r ~left c ~w ~h x y =
+  let half_icon = c.icon /. 2. in
+  let has_text = not (String.equal c.text "") in
+  let side = half_icon +. if has_text then icon_gap +. w else 0. in
+  let hh = (Float.max c.icon (if has_text then h else 0.) /. 2.) +. c.padding in
+  if left then
+    set_q r.q
+      (x -. side -. c.padding)
+      (y -. hh)
+      (x +. half_icon +. c.padding)
+      (y +. hh)
+  else
+    set_q r.q
+      (x -. half_icon -. c.padding)
+      (y -. hh)
+      (x +. side +. c.padding)
+      (y +. hh)
+
+let[@inline] was_left r i = Array.length r.left_before > 0 && r.left_before.(i)
 
 (* Check that turns strictly inside [(a, b)] (world pixels) satisfy the window limit
    (sum over any [height]-pixel window <= [max_angle]) and total limit (<= [2 * max_angle]),
@@ -696,7 +735,13 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
         let x = (!x_base +. (off *. !dx_pm)) *. ppu in
         let y = -.(!y_base +. (off *. !dy_pm)) *. ppu in
         set_q q (x -. hh) (y -. hh) (x +. hh) (y +. hh);
-        if hits_any_q r then clear := false
+        if
+          hits_any_q r
+          ||
+          match r.hold_grid with
+          | Some (g, against) -> against c.cls && Grid.hits_bbox g q
+          | None -> false
+        then clear := false
         else begin
           bx.(kk) <- x;
           by.(kk) <- y;
@@ -762,22 +807,21 @@ let attempt r i =
       && (String.equal c.text "" || (c.width >. 0. && c.height >. 0.))
     then begin
       let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
-      let has_text = not (String.equal c.text "") in
-      let half_icon = c.icon /. 2. in
-      let right = half_icon +. if has_text then icon_gap +. c.width else 0. in
-      let hh =
-        (Float.max c.icon (if has_text then c.height else 0.) /. 2.)
-        +. c.padding
-      in
-      set_q r.q
-        (x -. half_icon -. c.padding)
-        (y -. hh)
-        (x +. right +. c.padding)
-        (y +. hh);
-      if
-        (not (hits_any_q r))
-        && not (Same.too_close r.same c.cls c.text x y c.repeat)
-      then take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
+      if not (Same.too_close r.same c.cls c.text x y c.repeat) then begin
+        (* The side it had at the step below first, then the other. *)
+        let first = was_left r i in
+        let try_side left =
+          set_icon_q r ~left c ~w:c.width ~h:c.height x y;
+          if hits_any_q r then false
+          else begin
+            take_point_q ~reversed:left r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x
+              ~wy:y;
+            true
+          end
+        in
+        if (not (try_side first)) && !text_left && not (String.equal c.text "")
+        then ignore (try_side (not first) : bool)
+      end
     end;
     false
   end
@@ -853,18 +897,9 @@ let place_kept_point r i =
   let c = r.cands.(i) and ppu = r.ppu in
   let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
   if c.icon >. 0. then begin
-    let has_text = not (String.equal c.text "") in
-    let half_icon = c.icon /. 2. in
-    let right = half_icon +. if has_text then icon_gap +. c.width else 0. in
-    let hh =
-      (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding
-    in
-    set_q r.q
-      (x -. half_icon -. c.padding)
-      (y -. hh)
-      (x +. right +. c.padding)
-      (y +. hh);
-    take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
+    let left = was_left r i in
+    set_icon_q r ~left c ~w:c.width ~h:c.height x y;
+    take_point_q ~reversed:left r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
   end
   else begin
     let hw = (c.width /. 2.) +. c.padding
@@ -891,15 +926,14 @@ let skip_before_measure r i =
           let min_w, min_h =
             match r.min_size with Some f -> f i c | None -> (0., 0.)
           in
-          let half_icon = c.icon /. 2. in
-          let right = half_icon +. icon_gap +. min_w in
-          let hh = (Float.max c.icon min_h /. 2.) +. c.padding in
-          set_q r.q
-            (x -. half_icon -. c.padding)
-            (y -. hh)
-            (x +. right +. c.padding)
-            (y +. hh);
-          (hits_any_q r, false)
+          set_icon_q r ~left:false c ~w:min_w ~h:min_h x y;
+          let right = hits_any_q r in
+          ( right
+            && ((not !text_left)
+               ||
+               (set_icon_q r ~left:true c ~w:min_w ~h:min_h x y;
+                hits_any_q r)),
+            false )
       end
     else if n = 0 || Array.length c.ys <> n then (true, false)
     else if (not c.line) || n < 2 then begin
@@ -1199,6 +1233,12 @@ type chain = {
       (** By class: the first label kept not yet tried ([step_order]), -1
           between steps. *)
   kept_next : int array;  (** The next label kept of the same class. *)
+  left_buf : bool array;
+      (** Points of interest placed at the step below with their text on the
+          left ([[||]] without icons). *)
+  mutable holder : (chain * (int -> bool)) option;
+      (** Whose landmarks placed at step [k - 1] hold their room against this
+          chain's line labels at step [k] ({!hold}). *)
 }
 
 let step_zoom ~base k = base +. (float k *. step)
@@ -1278,6 +1318,8 @@ let chain ?under ?measure ?min_size ?order ~base cands zooms =
     class_of;
     class_head = Array.make classes (-1);
     kept_next = (if classes > 0 then Array.make n (-1) else [||]);
+    left_buf = (if classes > 0 then Array.make n false else [||]);
+    holder = None;
   }
 
 let candidates c = c.all
@@ -1369,6 +1411,12 @@ let step_order c k =
   let before = c.before_buf in
   let prior = if k > 0 && c.has_lines then Some (Int_tbl.create 64) else None in
   let prev = if k > 0 then Int_tbl.find c.steps (k - 1) else [||] in
+  if Array.length c.left_buf > 0 then begin
+    Array.fill c.left_buf 0 n false;
+    Array.iter
+      (fun (p : placed) -> if p.reversed then c.left_buf.(p.cand) <- true)
+      prev
+  end;
   if k > 0 then begin
     Array.iter
       (fun (p : placed) ->
@@ -1476,6 +1524,21 @@ let step_order c k =
   if k > 0 then Array.iter (fun (p : placed) -> before.(p.cand) <- false) prev;
   (order, !n_kept, prior)
 
+(* Priorities of the landmarks (Poi_style's group 1: from 782,000; group 2 below
+   706,500). *)
+let landmark_priority = 750_000
+let hold_landmarks = ref true
+
+let is_landmark c =
+  !hold_landmarks && c.icon >. 0. && c.priority >= landmark_priority
+
+let hold c ~by ~against = c.holder <- Some (by, against)
+
+let road_class (styles : Map_labels.style array) cls =
+  cls >= 0
+  && cls < Array.length styles
+  && String.starts_with ~prefix:"road_" styles.(cls).name
+
 let rec advance c k ~continue =
   (* [continue] is also asked before a step is begun once another was finished by this
      call: otherwise a call past its deadline went on through every step to [k], each
@@ -1497,9 +1560,20 @@ let rec advance c k ~continue =
               if Option.is_some c.current then Some [||]
               else advance u d ~continue
         in
-        match below with
-        | None -> None
-        | Some below -> (
+        (* The chain holding this one: its step [d - 1] (its landmarks hold their room
+           against this one's line labels at step [d]). *)
+        let held =
+          match (below, c.holder) with
+          | Some _, Some (h, against) when d > 0 && Option.is_none c.current
+            -> (
+              match advance h (d - 1) ~continue with
+              | None -> None
+              | Some p -> Some (Some (h, against, p)))
+          | _ -> Some None
+        in
+        match (below, held) with
+        | None, _ | _, None -> None
+        | Some below, Some held -> (
             if Option.is_none c.current && d < c.min_step then begin
               Int_tbl.replace c.steps d [||];
               finished := true;
@@ -1530,10 +1604,38 @@ let rec advance c k ~continue =
                         if Option.is_none c.under then n_kept_points else 0
                       in
                       let grid = acquire_grid c in
+                      let hold_grid =
+                        match held with
+                        | None -> None
+                        | Some (h, against, p) ->
+                            let g = ref None in
+                            Array.iter
+                              (fun (q : placed) ->
+                                let hc = h.all.(q.cand) in
+                                if is_landmark hc then begin
+                                  let x0, y0, x1, y1 =
+                                    icon_box ~left:q.reversed hc (q.x *. ppu)
+                                      (-.q.y *. ppu)
+                                  in
+                                  let gr =
+                                    match !g with
+                                    | Some gr -> gr
+                                    | None ->
+                                        let gr = Grid.create () in
+                                        g := Some gr;
+                                        gr
+                                  in
+                                  Grid.add_bbox gr
+                                    { qx0 = x0; qy0 = y0; qx1 = x1; qy1 = y1 }
+                                end)
+                              p;
+                            Option.map (fun g -> (g, against)) !g
+                      in
                       let r =
                         start ?prior ?measure:c.measure ?min_size:c.min_size
-                          ~measured:c.measured ?under_grid ~grid
-                          ~n_kept_points:kept ~ppu c.all c.shared order
+                          ~measured:c.measured ~left_before:c.left_buf
+                          ?hold_grid ?under_grid ~grid ~n_kept_points:kept ~ppu
+                          c.all c.shared order
                       in
                       if need_copy then
                         Array.iter

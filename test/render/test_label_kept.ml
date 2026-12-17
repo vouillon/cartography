@@ -91,6 +91,55 @@ let measure (m : Map_manifest.t) (c : P.candidate) =
     and h = Float.ceil ((st.size_px *. 1.5) +. (2. *. st.halo_px) +. 2.) in
     { c with width = w; height = h }
 
+(* The category of points of interest of a label class ([-1]: none), by its name. *)
+let poi_cat (m : Map_manifest.t) cls =
+  let n = m.label_classes.(cls).Map_labels.name in
+  if String.length n > 4 && String.equal (String.sub n 0 4) "poi_" then
+    match Osm_render.Poi_style.index (String.sub n 4 (String.length n - 4)) with
+    | k -> k
+    | exception Not_found -> -1
+  else -1
+
+(* POI_SIZE=A,B,C, on a map built before December 17, 2026 (to weigh size terms without
+   building the map again): the priority of each point of interest with its size term of
+   then, [min 499 (16 log2 area)] (area in square Mercator metres; 0 for a node),
+   replaced by [clamp (A log2 (g / B)) 0 C], [g] the area on the ground (the area
+   recovered from the term: to 4%). The term since is 1000,1000,6000 (Poi_style). Wrong
+   on a later map. *)
+let size_remap =
+  match Sys.getenv_opt "POI_SIZE" with
+  | None | Some "" -> None
+  | Some s -> (
+      match List.map float_of_string (String.split_on_char ',' s) with
+      | [ a; b; c ] -> Some (a, b, c)
+      | _ -> failwith ("POI_SIZE: " ^ s))
+
+let remap_priority (m : Map_manifest.t) cls ~lat p =
+  match size_remap with
+  | None -> p
+  | Some (a, b, cap) ->
+      let cat = poi_cat m cls in
+      if cat < 0 then p
+      else
+        let module S = Osm_render.Poi_style in
+        let group = S.categories.(cat).group in
+        let base = S.priority ~cat ~group ~named:false ~ground_m2:0. in
+        let rest = p - base in
+        let named = rest >= 500 in
+        let size = rest - if named then 500 else 0 in
+        let area =
+          if size > 0 then Float.pow 2. ((float size +. 0.5) /. 16.) else 0.
+        in
+        let c = Float.cos (lat *. Float.pi /. 180.) in
+        let g = area *. c *. c in
+        let s =
+          if g <= 0. then 0
+          else
+            max 0
+              (min (int_of_float cap) (int_of_float (a *. Float.log2 (g /. b))))
+        in
+        base + (if named then 500 else 0) + s
+
 (* The candidates of a label chunk (every class), measured, with their zoom ranges. *)
 let chunk_cands t i =
   match Hashtbl.find_opt t.cache i with
@@ -116,9 +165,17 @@ let chunk_cands t i =
               | -1 -> 0.
               | k -> m.extras.icons.(k).icon_px
             in
+            let lat =
+              if Option.is_none size_remap || b.point_count < 1 then 0.
+              else
+                Mercator.lat_of_y
+                  (l.origin_y
+                  +. l.points.{(2 * b.point_first) + 1}
+                  +. m.frame.origin_y)
+            in
             ( measure m
                 {
-                  P.priority = b.priority;
+                  P.priority = remap_priority m b.cls ~lat b.priority;
                   osm_type = b.osm_type;
                   id = b.id;
                   piece = b.piece;
@@ -284,11 +341,11 @@ let positions (cs : P.candidate array) zooms rank kept z =
 
 let tried_before pos q i = pos.(q) >= 0 && pos.(q) < pos.(i)
 
-(* The group of a point of interest, from its priority (Poi_style.priority: 900,000 less
-   100,000 a group, less 1,000 a rank, plus 500 named and the size). *)
-let group p =
-  let q = 900_000 - p in
-  (q + 999) / 1000 / 100
+(* The group of a point of interest, from its class. *)
+let group m cls =
+  match poi_cat m cls with
+  | -1 -> 0
+  | k -> Osm_render.Poi_style.categories.(k).group
 
 let ranks cs =
   let order = P.sorted cs in
@@ -339,6 +396,7 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
         (Array.length c0) (Array.length c1) v.base;
       let ch0 = P.chain ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
+      P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
       let rank1 = ranks c1 in
       let prev1 = ref [||] in
       for k = 0 to P.level ~base:v.base zoom do
@@ -366,35 +424,52 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
                   (if eligible then "eligible" else "not eligible")
                   (if kept.(i) then ", kept from the step below" else "")
                   (if placed then ", PLACED" else ", not placed");
-                if eligible && not placed then begin
-                  let b = point_box ppu c in
-                  Array.iter
-                    (fun (q : P.placed) ->
-                      if List.exists (overlap b) q.boxes then
-                        let d = c0.(q.cand) in
-                        Printf.printf
-                          "      refused by (first chain) %s %S (%s %.0f, \
-                           priority %d)\n"
-                          (cname d.cls) d.text
-                          (if d.osm_type = 0 then "node" else "way")
-                          d.id d.priority)
-                    p0;
-                  Array.iter
-                    (fun (q : P.placed) ->
-                      if List.exists (overlap b) q.boxes then
-                        let d = c1.(q.cand) in
-                        Printf.printf
-                          "      %s (second chain) %s %S (%s %.0f, priority \
-                           %d%s)\n"
-                          (if tried_before pos1 q.cand i then "refused by"
-                           else "meets (placed after it)")
-                          (cname d.cls) d.text
-                          (if d.osm_type = 0 then "node" else "way")
-                          d.id d.priority
-                          (if kept.(q.cand) then ", kept from the step below"
-                           else ""))
-                    p1
-                end
+                if eligible && not placed then
+                  (* Each side (the text on the right, then on the left). *)
+                  List.iter
+                    (fun left ->
+                      let b =
+                        if c.icon > 0. then
+                          P.icon_box ~left c
+                            (c.xs.(0) *. ppu)
+                            (-.c.ys.(0) *. ppu)
+                        else point_box ppu c
+                      in
+                      let side =
+                        if c.icon > 0. && !P.text_left then
+                          if left then "left: " else "right: "
+                        else ""
+                      in
+                      Array.iter
+                        (fun (q : P.placed) ->
+                          if List.exists (overlap b) q.boxes then
+                            let d = c0.(q.cand) in
+                            Printf.printf
+                              "      %srefused by (first chain) %s %S (%s \
+                               %.0f, priority %d)\n"
+                              side (cname d.cls) d.text
+                              (if d.osm_type = 0 then "node" else "way")
+                              d.id d.priority)
+                        p0;
+                      Array.iter
+                        (fun (q : P.placed) ->
+                          if List.exists (overlap b) q.boxes then
+                            let d = c1.(q.cand) in
+                            Printf.printf
+                              "      %s%s (second chain) %s %S (%s %.0f, \
+                               priority %d%s)\n"
+                              side
+                              (if tried_before pos1 q.cand i then "refused by"
+                               else "meets (placed after it)")
+                              (cname d.cls) d.text
+                              (if d.osm_type = 0 then "node" else "way")
+                              d.id d.priority
+                              (if kept.(q.cand) then
+                                 ", kept from the step below"
+                               else ""))
+                        p1)
+                    (if c.icon > 0. && !P.text_left then [ false; true ]
+                     else [ false ])
               end)
             (P.candidates ch1)
         end;
@@ -424,6 +499,7 @@ let dump t ~width ~height views =
       let c0, z0 = v.first and c1, z1 = v.second and h, hz = v.hn in
       let ch0 = P.chain ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
+      P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
       let cb = Array.append c0 h in
       let chb = P.chain ~base:v.base cb (Array.append z0 hz) in
       for k = 0 to P.level ~base:v.base zoom do
@@ -483,6 +559,7 @@ let count t ~width ~height views =
       let c0, z0 = v.first and c1, z1 = v.second in
       let ch0 = P.chain ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
+      P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
       let rank0 = ranks c0 and rank1 = ranks c1 in
       let prev0 = ref [||] and prev1 = ref [||] in
       for k = 0 to P.level ~base:v.base zoom do
@@ -565,7 +642,7 @@ let count t ~width ~height views =
                         blockers
                     in
                     if s.cls = c.cls then t1.same_class <- t1.same_class + 1
-                    else if group s.priority = group c.priority then
+                    else if group t.m s.cls = group t.m c.cls then
                       t1.same_group <- t1.same_group + 1
                     else t1.other_group <- t1.other_group + 1
                   end
@@ -636,6 +713,7 @@ let zoomin t ~width ~height views =
       let c0, z0 = v.first and c1, z1 = v.second in
       let ch0 = P.chain ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
+      P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
       let prev = ref [||] in
       for k = 0 to P.level ~base:v.base zoom do
         let z = P.step_zoom ~base:v.base k in
@@ -680,6 +758,197 @@ let zoomin t ~width ~height views =
         z a b c d)
     (List.sort Float.compare (Hashtbl.fold (fun z _ l -> z :: l) by_zoom []))
 
+(* ---- vanish ---- *)
+
+(* Points of interest of a group that are placed at a zoom and not at a higher one while
+   in view: for each centre, a view (fresh, as [view]) at each zoom of ZOOMS; a point of
+   interest counts when its anchor is in the viewport and it is placed at a zoom, and at
+   a higher zoom its anchor is in the viewport, it is eligible and not placed. Prints
+   each with its zooms (P placed, - eligible in view and not placed, . out of view or
+   not eligible) and, at the first zoom where it is missing, what is in its way. *)
+let vanish t ~width ~height ~zooms ~grp centres =
+  let m = t.m in
+  let cname c = m.label_classes.(c).Map_labels.name in
+  let f = m.frame in
+  let total = ref 0 and gone = ref 0 and gone_first = ref 0 in
+  let by_cause = Hashtbl.create 16 in
+  (* Per zoom: in view and eligible, placed, not placed with a label of the first chain
+     in the way, not placed with only points of interest in the way. *)
+  let per_zoom = Array.make (List.length zooms) (0, 0, 0, 0) in
+  (* Per zoom: the labels of the first chain placed in view (line labels, point
+     labels). *)
+  let first_in_view = Array.make (List.length zooms) (0, 0) in
+  let line_classes =
+    Array.init (List.length zooms) (fun _ -> Hashtbl.create 16)
+  in
+  List.iter
+    (fun (lon, lat) ->
+      let cx = Mercator.x_of_lon lon -. f.origin_x
+      and cy = Mercator.y_of_lat lat -. f.origin_y in
+      (* Per zoom: the state of each point of interest of the group seen, by key. *)
+      let seen = Hashtbl.create 256 in
+      let nz = List.length zooms in
+      List.iteri
+        (fun zi zoom ->
+          let v = view t ~lon ~lat ~zoom ~width ~height in
+          let c0, z0 = v.first and c1, z1 = v.second in
+          let ch0 = P.chain ~base:v.base c0 z0 in
+          let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
+          P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
+          let k = P.level ~base:v.base zoom in
+          let z = P.step_zoom ~base:v.base k in
+          let p0 = go ch0 k and p1 = go ch1 k in
+          let ppu = Mercator.pixels_per_unit ~zoom:z in
+          let s = Mercator.pixels_per_unit ~zoom in
+          let on = kept_of (Array.length c1) p1 in
+          Array.iter
+            (fun (q : P.placed) ->
+              if
+                Float.abs (q.x -. cx) *. s <= width /. 2.
+                && Float.abs (q.y -. cy) *. s <= height /. 2.
+              then (
+                let l, pt = first_in_view.(zi) in
+                first_in_view.(zi) <-
+                  (if c0.(q.cand).line then (l + 1, pt) else (l, pt + 1));
+                if c0.(q.cand).line then begin
+                  let h = line_classes.(zi) and n = cname c0.(q.cand).cls in
+                  Hashtbl.replace h n
+                    (1 + Option.value ~default:0 (Hashtbl.find_opt h n))
+                end))
+            p0;
+          let prev = if k > 0 then go ch1 (k - 1) else [||] in
+          let kept = kept_of (Array.length c1) prev in
+          Array.iteri
+            (fun i (c : P.candidate) ->
+              if c.icon > 0. && group m c.cls = grp then begin
+                let lo, hi = z1.(i) in
+                let inview =
+                  Float.abs (c.xs.(0) -. cx) *. s <= width /. 2.
+                  && Float.abs (c.ys.(0) -. cy) *. s <= height /. 2.
+                in
+                if inview && lo < z +. P.step && hi > z then begin
+                  let key = (c.osm_type, c.id, c.cls) in
+                  let st, why, info =
+                    match Hashtbl.find_opt seen key with
+                    | Some x -> x
+                    | None ->
+                        let x =
+                          ( Bytes.make nz '.',
+                            Array.make nz "",
+                            (c.text, c.cls, c.priority) )
+                        in
+                        Hashtbl.replace seen key x;
+                        x
+                  in
+                  ignore info;
+                  let a, b, c', d = per_zoom.(zi) in
+                  per_zoom.(zi) <- (a + 1, (b + if on.(i) then 1 else 0), c', d);
+                  if on.(i) then Bytes.set st zi 'P'
+                  else begin
+                    Bytes.set st zi '-';
+                    let b = point_box ppu c in
+                    (* Its text on either side (Label_place.text_left). *)
+                    let bl =
+                      if !P.text_left && c.text <> "" then
+                        P.icon_box ~left:true c
+                          (c.xs.(0) *. ppu)
+                          (-.c.ys.(0) *. ppu)
+                      else b
+                    in
+                    let l0 =
+                      List.filter_map
+                        (fun (q : P.placed) ->
+                          if
+                            List.exists
+                              (fun x -> overlap b x || overlap bl x)
+                              q.boxes
+                          then
+                            let d = c0.(q.cand) in
+                            Some
+                              (Printf.sprintf "first chain %s %S" (cname d.cls)
+                                 d.text)
+                          else None)
+                        (Array.to_list p0)
+                    and l1 =
+                      List.filter_map
+                        (fun (q : P.placed) ->
+                          if
+                            List.exists
+                              (fun x -> overlap b x || overlap bl x)
+                              q.boxes
+                          then
+                            let d = c1.(q.cand) in
+                            Some
+                              (Printf.sprintf "%s %S %d%s" (cname d.cls) d.text
+                                 d.priority
+                                 (if kept.(q.cand) then " kept" else ""))
+                          else None)
+                        (Array.to_list p1)
+                    in
+                    let a, b, c', d = per_zoom.(zi) in
+                    per_zoom.(zi) <-
+                      (if l0 <> [] then (a, b, c' + 1, d)
+                       else if l1 <> [] then (a, b, c', d + 1)
+                       else (a, b, c', d));
+                    why.(zi) <- String.concat "; " (l0 @ l1)
+                  end
+                end
+              end)
+            c1)
+        zooms;
+      Hashtbl.iter
+        (fun _ (st, why, (text, cls, prio)) ->
+          let s = Bytes.to_string st in
+          incr total;
+          match String.index_opt s 'P' with
+          | None -> ()
+          | Some i0 -> (
+              match String.index_from_opt s i0 '-' with
+              | None -> ()
+              | Some j ->
+                  incr gone;
+                  let w = why.(j) in
+                  let cause =
+                    if
+                      String.length w >= 11
+                      && String.equal (String.sub w 0 11) "first chain"
+                    then "first chain"
+                    else if String.equal w "" then "none"
+                    else "point of interest"
+                  in
+                  if String.equal cause "first chain" then incr gone_first;
+                  Hashtbl.replace by_cause cause
+                    (1
+                    + Option.value ~default:0 (Hashtbl.find_opt by_cause cause)
+                    );
+                  Printf.printf "vanish %g,%g %s %S %d %s at %g: %s\n" lon lat
+                    (cname cls) text prio s (List.nth zooms j) w))
+        seen)
+    centres;
+  List.iteri
+    (fun zi z ->
+      let a, b, c, d = per_zoom.(zi) in
+      let l, pt = first_in_view.(zi) in
+      Printf.printf
+        "vanish zoom %g: %d in view and eligible, %d placed, not placed: %d \
+         with the first chain in the way, %d with only points of interest; \
+         first chain in view: %d line labels, %d point labels\n"
+        z a b c d l pt;
+      Printf.printf "vanish lines %g:%s\n" z
+        (String.concat ""
+           (List.map
+              (fun (n, k) -> Printf.sprintf " %s %d" n k)
+              (List.sort compare
+                 (Hashtbl.fold (fun n k l -> (n, k) :: l) line_classes.(zi) [])))))
+    zooms;
+  Printf.printf
+    "vanish in all: %d points of interest of group %d in view and placed or \
+     not, %d placed at a zoom and not at a higher one in view (%s)\n"
+    !total grp !gone
+    (String.concat ", "
+       (Hashtbl.fold (fun k n l -> Printf.sprintf "%s %d" k n :: l) by_cause []));
+  ignore gone_first
+
 (* ---- time ---- *)
 
 (* CPU time of the chains up to the view's step, each view [repeat] times (fresh chains,
@@ -695,6 +964,7 @@ let time t ~width ~height ~repeat views =
       for _ = 1 to repeat do
         let ch0 = P.chain ~base:v.base c0 z0 in
         let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
+        P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
         let t0 = Sys.time () in
         ignore (go ch0 top : P.placed array);
         let t1 = Sys.time () in
@@ -778,7 +1048,9 @@ let test_map file =
       and cases = ref []
       and other_class = ref 0
       and own_class = ref 0
-      and other_cases = ref [] in
+      and other_cases = ref []
+      and held_count = ref 0
+      and held_over = ref 0 in
       List.iter
         (fun (lon, lat) ->
           List.iter
@@ -792,6 +1064,10 @@ let test_map file =
               let alone = P.chain ~base:v.base c0 z0 in
               let ch0 = P.chain ~base:v.base c0 z0 in
               let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
+              P.hold ch0 ~by:ch1 ~against:(P.road_class t.m.label_classes);
+              (* As without the second chain when no landmark holds its room. *)
+              let fr0 = P.chain ~base:v.base c0 z0 in
+              let fr1 = P.chain ~under:fr0 ~base:v.base c1 z1 in
               let prev = ref [||] in
               for k = 0 to P.level ~base:v.base zoom do
                 incr steps;
@@ -799,7 +1075,41 @@ let test_map file =
                 let ppu = Mercator.pixels_per_unit ~zoom:z in
                 let p1 = go ch1 k in
                 let p0 = go ch0 k in
-                if p0 <> go alone k then incr first_differ;
+                if go fr0 k <> go alone k then incr first_differ;
+                ignore (go fr1 k);
+                (* No line label of the first chain over a landmark placed at the
+                   step below (its box at its place and side there, at this step's
+                   scale). *)
+                if k > 0 then begin
+                  let held =
+                    List.filter_map
+                      (fun (q : P.placed) ->
+                        let x = c1.(q.cand) in
+                        if
+                          !P.hold_landmarks && x.icon > 0.
+                          && x.priority >= P.landmark_priority
+                        then
+                          Some
+                            (P.icon_box ~left:q.reversed
+                               (P.candidates ch1).(q.cand)
+                               (q.x *. ppu) (-.q.y *. ppu))
+                        else None)
+                      (Array.to_list !prev)
+                  in
+                  held_count := !held_count + List.length held;
+                  Array.iter
+                    (fun (q : P.placed) ->
+                      if
+                        c0.(q.cand).line
+                        && P.road_class t.m.label_classes c0.(q.cand).cls
+                      then
+                        if
+                          List.exists
+                            (fun x -> List.exists (overlap x) held)
+                            q.boxes
+                        then incr held_over)
+                    p0
+                end;
                 let on = kept_of (Array.length c1) p1
                 and before = kept_of (Array.length c1) !prev in
                 let is_poi i = c1.(i).icon > 0. in
@@ -817,6 +1127,18 @@ let test_map file =
                   (fun (q : P.placed) ->
                     if is_poi q.cand then incr pois else incr hns)
                   p1;
+                (* Per class, the best priority of the points of interest eligible
+                   and not kept: a kept one of that class is tried just before it. *)
+                let best_new = Hashtbl.create 64 in
+                Array.iteri
+                  (fun i (c : P.candidate) ->
+                    let lo, hi = z1.(i) in
+                    if is_poi i && lo < z +. P.step && hi > z && not before.(i)
+                    then
+                      match Hashtbl.find_opt best_new c.cls with
+                      | Some p when p >= c.priority -> ()
+                      | _ -> Hashtbl.replace best_new c.cls c.priority)
+                  c1;
                 Array.iteri
                   (fun i (c : P.candidate) ->
                     let lo, hi = z1.(i) in
@@ -837,7 +1159,9 @@ let test_map file =
                       (* Only points of interest kept from the step below, of lower
                          priority, in its way (whatever the order: those of its class,
                          tried before it, may hold their room; those of another class
-                         are tried after it). *)
+                         are tried after it, unless one of their class not kept
+                         outranks it: since December 17, 2026, the size term lets the
+                         categories' priorities interleave). *)
                       if not (List.exists (overlap b) first_boxes) then begin
                         let meet =
                           List.filter
@@ -859,7 +1183,13 @@ let test_map file =
                           then incr own_class
                           else if
                             List.for_all
-                              (fun (q : P.placed) -> c1.(q.cand).cls <> c.cls)
+                              (fun (q : P.placed) ->
+                                let cq = c1.(q.cand).cls in
+                                cq <> c.cls
+                                &&
+                                match Hashtbl.find_opt best_new cq with
+                                | Some p -> p <= c.priority
+                                | None -> true)
                               meet
                           then begin
                             incr other_class;
@@ -922,10 +1252,23 @@ let test_map file =
             with an icon"
            name)
         (!first_differ = 0 && !first_icons = 0)
-        (Printf.sprintf "%d steps differ, %d icons" !first_differ !first_icons)
+        (Printf.sprintf "%d steps differ, %d icons" !first_differ !first_icons);
+      check
+        (Printf.sprintf
+           "%s: no road's name over a landmark placed at the step below (%d \
+            held)"
+           name !held_count)
+        (!held_over = 0)
+        (Printf.sprintf "%d line labels over one" !held_over)
     end
 
 let () =
+  (* TEXT_LEFT=0: points of interest with their text on the right only (the placement
+     of before December 17, 2026). *)
+  if Sys.getenv_opt "TEXT_LEFT" = Some "0" then P.text_left := false;
+  (* HOLD=0: landmarks do not hold their room against line labels (before December
+     17, 2026). *)
+  if Sys.getenv_opt "HOLD" = Some "0" then P.hold_landmarks := false;
   let a = Sys.argv in
   let views s =
     List.map
@@ -974,6 +1317,19 @@ let () =
         ~width:(float_of_string a.(3))
         ~height:(float_of_string a.(4))
         (views a.(5))
+  | "vanish" ->
+      let t = load a.(2) in
+      vanish t
+        ~width:(float_of_string a.(3))
+        ~height:(float_of_string a.(4))
+        ~zooms:(List.map float_of_string (String.split_on_char ',' a.(5)))
+        ~grp:(int_of_string a.(6))
+        (List.map
+           (fun v ->
+             match String.split_on_char ':' v with
+             | [ lon; lat ] -> (float_of_string lon, float_of_string lat)
+             | _ -> invalid_arg v)
+           (String.split_on_char ',' a.(7)))
   | "time" ->
       let t = load a.(2) in
       time t

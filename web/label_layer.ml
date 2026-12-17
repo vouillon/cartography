@@ -80,7 +80,9 @@ type pass = { ranking : P.ranking; zooms : (float * float) array }
    first leaves. *)
 type job = {
   key : int list;  (** The set's label chunks. *)
-  base_key : int list;  (** Those of the tier's own label chunks. *)
+  base_key : int list;
+      (** Those of the tier's own label chunks and of the first label set
+          ([base_key_of]). *)
   own : pass;  (** Of the tier's own label chunks. *)
   pois : pass;  (** Of the label sets' chunks (the second pass). *)
   base : float;  (** The least zoom of the set's tier, less 0.5. *)
@@ -814,6 +816,18 @@ let lookup t i (l : Map_labels.t) =
    the points of interest of zoom 17 arriving or leaving): its steps are not computed
    again. The chunks decoded are kept for those of the current set and of the new
    one. *)
+(* The chunks a job's first chain depends on: the tier's own label chunks and those of
+   the first label set, whose landmarks hold their room against its line labels
+   ([Label_place.hold]); a new set with the same ones keeps the chain (the second set,
+   from zoom 16.5, holds no landmark). *)
+let base_key_of (m : Map_manifest.t) own set =
+  let ntiers = Array.length m.tiers in
+  List.map fst own
+  @ List.filter_map
+      (fun (i, _) ->
+        if Map_manifest.label_tier_of_chunk m i = ntiers then Some i else None)
+      set
+
 let start_prep t (s : (int * Map_labels.t) list) key =
   let m = t.manifest in
   let base =
@@ -830,7 +844,7 @@ let start_prep t (s : (int * Map_labels.t) list) key =
       (fun (i, _) -> Map_manifest.label_tier_of_chunk m i >= ntiers)
       s
   in
-  let base_key = List.map fst own_chunks in
+  let base_key = base_key_of m own_chunks set_chunks in
   let kept =
     match t.job with
     | Some j when List.equal Int.equal j.base_key base_key && j.base =. base ->
@@ -881,6 +895,9 @@ let make_job t (p : prep) =
     if Array.length pois.zooms = 0 then None
     else Some (make_chain ~under:chain t ~base pois)
   in
+  Option.iter
+    (fun by -> P.hold chain ~by ~against:(P.road_class t.styles))
+    poi_chain;
   t.last_own <- Some own.ranking;
   t.last_pois <- Some pois.ranking;
   let wanted = Int_tbl.create 512 in
@@ -890,7 +907,7 @@ let make_job t (p : prep) =
     t.chunks;
   {
     key = p.set_key;
-    base_key = List.map fst p.own_chunks;
+    base_key = base_key_of t.manifest p.own_chunks p.set_chunks;
     own;
     pois;
     base;
@@ -1137,6 +1154,8 @@ let set_contours t cam candidates =
         else if c.line then
           (dx *. dx) +. (dy *. dy) <. (radius +. w +. h) *. (radius +. w +. h)
         else if c.icon >. 0. then
+          (* The text on the icon's right, or its left (reversed). *)
+          let dx = if it.p.reversed then -.dx else dx in
           dx >. -.radius -. (c.icon /. 2.)
           && dx <. radius +. (c.icon /. 2.) +. P.icon_gap +. c.width
           && abs_float dy <. radius +. Float.max h (c.icon /. 2.)
@@ -1338,12 +1357,14 @@ let layout t (cam : Camera.t) =
       if Array.length strips = 0 then
         begin match (icon, text) with
         | Some ie, _ ->
-            (* The icon centred on the anchor, the text on its right. *)
+            (* The icon centred on the anchor, the text on its right (on its left
+               when reversed, Label_place). *)
             centred ie;
             Option.iter
               (fun (e : Text_atlas.entry) ->
+                let off = Float.round (((c.icon /. 2.) +. P.icon_gap) *. dpr) in
                 image e
-                  ~ox:(Float.round (((c.icon /. 2.) +. P.icon_gap) *. dpr))
+                  ~ox:(if it.p.reversed then -.off -. float e.w else off)
                   ~oy:(float (-(e.h / 2))))
               text
         | None, Some e -> centred e
@@ -1511,6 +1532,7 @@ let placed t (cam : Camera.t) =
                       Js.Unsafe.inject (Js.number_of_float x);
                       Js.Unsafe.inject (Js.number_of_float y);
                       Js.Unsafe.inject (Js.bool it.c.line);
+                      Js.Unsafe.inject (Js.bool it.p.reversed);
                     |]))
              items)))
 

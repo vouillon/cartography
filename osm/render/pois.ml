@@ -490,8 +490,9 @@ let materialize db (t : Build.tables) =
         Record.set_int_array o Kept.priority
           (Array.map
              (fun i ->
+               let c = Float.cos (float lat.(i) *. 1e-7 *. Float.pi /. 180.) in
                Poi_style.priority ~cat:cat.(i) ~group:(group i) ~named:named.(i)
-                 ~area_m2:area.(i))
+                 ~ground_m2:(area.(i) *. c *. c))
              kept);
         Record.set o Kept.min_zoom
           (Array.to_list

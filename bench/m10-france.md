@@ -10064,3 +10064,109 @@ tracks (Rivoli, Sébastopol) are a solid blue line along a few major streets at 
 the clutter the pavements were; the crossings are short. Left unchanged; the subtags
 `crossing` and `sidewalk` would be the ones to treat as pavements if wanted. Not
 measured: the phone, France.
+
+## Landmarks while zooming (December 17, 2026)
+
+Reported: the Opéra Garnier (`major_theatre`, group 1) not shown below zoom 17.5 (not at
+15.5 either), Notre-Dame de Paris (`major_place_of_worship`) below 16.25, shown at 17 next
+to "Tour Sud" and "Trésor de Notre-Dame" (suspected of taking its place).
+
+**Causes** (`test_label_kept trace`, the Île-de-France map of d341e80, views of 1280×800,
+every quarter step; and in the browser, a slow zoom 15.5 → 19 → 15.5 by quarters, release
+site of d341e80):
+
+- Opéra Garnier (way 54667456, priority 793,732): at every step from 16 to 17.25 refused
+  only by a label of the first chain, the name of the rue Halévy (`road_secondary`) under
+  its text on the right of its icon (with the text on the left as well, the rue Scribe
+  on that side). The browser: absent from 15.5 to 17.25 going up and down, shown
+  from 17.5. The viewpoint node "Palais Garnier" (784,500) from 16.75.
+- Notre-Dame (way 201611261, 794,723): up to 16, refused only by labels of the first
+  chain: "Paris" and the neighbourhood "Le Village Saint-Paul" at 14 to 14.75, then the
+  names of the quais (aux Fleurs, de Bourbon, d'Orléans, de l'Hôtel de Ville) and of the
+  rue Saint-Louis-en-l'Île. "Tour Sud" is a `tower` (group 2, 690,641) and the Trésor a
+  museum node (796,500): both placed after it at those steps, not in its way.
+- Neither "disappears while zooming in": both are absent below a zoom, and a larger size
+  term in the priority cannot change it (the first chain comes first).
+
+**Changes** (`web/README.md`, "Landmarks"): the text of a point of interest on the left
+of its icon when the right has no room (`Label_place.text_left`); the landmarks (priority
+≥ 750,000, group 1) placed at step k − 1 hold their boxes against the roads' names
+(`road_...` classes) at step k (`Label_place.hold`); the size term 1,000·log2(area on the
+ground / 1,000 m²), 0 to 6,000 (`Poi_style.priority`).
+
+**Measurements.** `test_label_kept vanish`: 18 centres of central Paris (2.3470,48.8590;
+2.3376,48.8606; 2.3316,48.8720; 2.3499,48.8530; 2.3420,48.8600; 2.3520,48.8590;
+2.3350,48.8580; 2.3650,48.8560; 2.3600,48.8530; 2.3300,48.8700; 2.3461,48.8462;
+2.3212,48.8656; 2.3125,48.8566; 2.3631,48.8675; 2.3553,48.8809; 2.3690,48.8532;
+2.3335,48.8539; 2.2945,48.8584), 1280×800, zooms 14 to 19 by halves, each view placed
+afresh as a page opened there; a drop is a point of interest placed at a zoom and not at
+a higher one while in view and eligible. On the map of d341e80 (`review/p10/idf.map`);
+the size terms computed from its priorities (`POI_SIZE`: the area recovered from the old
+term, to 4%), not from a map built again (Île-de-France was not rebuilt: under 8 GB of
+memory free during this work).
+
+| rules | group 1 drops (first chain, points of interest) | group 1 placed | group 2 drops | group 2 placed |
+| :-- | :-- | --: | --: | --: |
+| d341e80 | 661 (598, 63) | 2,098 | 688 | 2,957 |
+| text on the left | 740 (692, 48) | 2,767 | 795 | 3,788 |
+| + hold (against every line label) | 351 (201, 150) | 4,386 | 843 | 4,220 |
+| + size 1000,1000,6000 | 283 (180, 103) | 4,292 | 824 | 4,251 |
+| + size 1500,250,9000 (proposed) | 273 (180, 93) | 4,301 | 831 | 4,222 |
+| final: hold against roads only, size 1000,1000,6000 | 331 (237, 94) | 4,140 | 812 | 4,219 |
+
+`count` on the 12 views of Paris of earlier benches (271,681 eligible over their steps):
+placed 76,852 → 96,203; refused with only kept labels of lower priority in the way 586
+(all of the point's class) → 351 (139 of its class, 212 of another class of its group,
+which the size term makes possible: a kept label goes ahead of a better one of another
+class when one of its own class not kept outranks that one); with 1500,250,9000, 1,125
+(803 of another class). `zoomin` (same views, from each step to the next): dropped
+7,785 → 7,717. A kept margin (a kept label tried as if its priority were 2,000 or 3,000
+higher, whatever its class) was tried and dropped: 354 and 315 drops, no better.
+
+The Opéra in the final rules (its view, trace): placed from 14.75 and at every step to 19
+(priority 796,856: after the station node "Auber", 800,500, before the library-museum
+node inside it, 796,500, which held its room up to 17 once the streets' names did not).
+Notre-Dame: from 16 to 19; below, on both sides, the station node "Saint-Michel
+Notre-Dame" (800,500), the university node "Maison de la Recherche" (797,500) and the
+Trésor kept from the step below (796,500, ahead as the best of its class not kept
+outranks the cathedral). Only 1500,250,9000 with the kept margin brought it to 15.25.
+The hold against every line label also took the Seine's name off at zoom 15 (river
+labels in 6 views at zoom 15: 7 → 0): it holds against the roads only (11 with it).
+
+**Cost of the hold**: the roads' names give way. Line labels in the 18 views, summed,
+d341e80 → final: zoom 14.5 574 → 413, 15 984 → 561, 15.5 977 → 608, 16 921 → 668, 16.5
+829 → 658, 17 659 → 568, 17.5 501 → 447, 18 333 → 322. In 6 of the views at zoom 15:
+primary 81 → 47, secondary 65 → 40, tertiary 57 → 25, minor 119 → 63. In exchange, group
+1 placed at 15: 273 → 781. The remaining drops of group 1 are those of fresh views (a
+page opened at the higher zoom places its own steps, with other label chunks), by roads'
+names (202 blockers), rivers (66), suburbs and parks (31 each), pedestrian areas (28),
+and by points of interest of higher priority.
+
+**In the browser** (release site of this change with the Île-de-France map of d341e80,
+old priorities, so the text on the left and the hold without the size term; headless
+Chrome, 1280×800): Notre-Dame shown from 16 (16.25 before), at every quarter of a slow
+zoom 15.5 → 19 → 15.5; the Opéra from 17.75 only: there the library-museum node, of
+higher priority under the old term, is placed instead from 15 to 16.5 (the native trace
+of the same view at 15 placed the Opéra and refused the museum: approximate text widths
+and other label chunks; with the new term the theatre is tried first). Seen with the new
+term only natively. The Seine's name stays at 15. Points of interest placed in the
+Opéra view at 15.5: 554 → 809.
+
+**Time** (`test_label_kept time`, 6 views of Paris at 15.5 to 19, 3 repeats, two runs,
+CPU of the chains, ms, before / text on the left / both changes): first chain 193, 176 /
+168, 153 / 204, 160; second 16.1, 15.5 / 16.8, 15.3 / 18.0, 15.0. No difference beyond
+the noise; in the client the first chain's step k now waits for the second's step k − 1.
+
+**Tests.** `test_labels`: the text on the left, kept on its side, and a landmark holding
+its room against a street's name (synthetic); the kept-by-class cases run with the text
+on one side. `test_label_kept` (Monaco, Liechtenstein, Luxembourg built with this
+change): the first chain as without the second when nothing holds, no road's name over a
+landmark placed at the step below (3,734, 12,995 and 33,671 held), the kept-class check
+restated for interleaved classes. `test_chunks`: the priority ranges of the groups and a
+large area against nodes. `smoke.sh`'s label atlas check: the four Luxembourg views at
+16.6 now take 25 to 150 rows alone, 350 together (125 and 300 before): 200 rows emptied
+the atlas once, 240 does not (1.6 times the largest view, as chosen before).
+`test_chunks` on Luxembourg is killed by the 3 GB cap at its points-of-interest checks,
+with this change and with d341e80 alike (run by hand only; `dune test` runs Monaco and
+Liechtenstein).
+

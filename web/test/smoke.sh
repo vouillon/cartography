@@ -21,7 +21,7 @@
 # one-way arrows drawn at z17.3 (at least 30, counted as shapes, at least 10 of them 8
 # pixels long or more), none at z15.5;
 # buildings fade in (none of their full colour at z14.02, plenty at 14.6); a small label
-# atlas (200 rows: each view fits, four do not) evicts shelves rather than being emptied.
+# atlas (240 rows: each view fits, four do not) evicts shelves rather than being emptied.
 # Labels near the view (December 15, 2026: only the labels placed near the view have an
 # item, made again when the view leaves their box), on Luxembourg at zoom 19, laptop and
 # phone viewports: five pans of 0.3 of the view's shorter side, each leaving the box, at least
@@ -143,7 +143,7 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     for z in ['17.3', '15.5']:
         shots.append({'name': f'luxembourg-m9-arrows-{z}', 'query': f'{lux}&view=6.1290,49.6105,{z}', 'width': 800,
                       'height': 600, 'evals': [colour_shapes(0x6c70d5, 10)]})
-    # A label atlas of 200 rows: four street views in turn fill it, so shelves are
+    # A label atlas of 240 rows: four street views in turn fill it, so shelves are
     # evicted, never the whole atlas emptied, nothing dropped, the last view complete.
     # The size is the label content's: each view alone must fit with room for the
     # shelves' fragmentation, the four together not. With the house numbers, buildings
@@ -151,12 +151,16 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     # of format 3, the views alone take 25 to 125 rows, together 300 (atlasUsed on fresh
     # pages); 112 rows (chosen for 75 and 200 before) then could not hold the last view
     # and emptied the atlas. 200 is 1.6 times the largest view (112 was 1.5 times), and
-    # two thirds of the four: 160 still empties it once.
+    # two thirds of the four: 160 still empties it once. With the text of a point of
+    # interest on the left of its icon when the right has no room (December 17, 2026)
+    # more of them are placed: the views alone take 25 to 150 rows, together 350; 200
+    # emptied the atlas once; 240 is 1.6 times the largest view, two thirds of the four
+    # (6 evictions, no reset; 280 and 320: 4 and 3).
     evict = ("(async () => { await __map.settled(60000); for (const [lon, lat] of [[6.1100, 49.6000], [6.1500, 49.6200], "
              "[6.0900, 49.6250], [6.1290, 49.6105]]) { __map.setView(lon, lat, 16.6); await __map.settled(60000); } "
              "const s = __map.labelStats(); const k = __map.labels().filter(l => l[2] > 0 && l[3] > 0 && l[2] < innerWidth && "
              "l[3] < innerHeight).map(l => l[0]); return [s.atlasEvictions, s.atlasResets, s.dropped, k.includes('Boulevard Royal')]; })()")
-    shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=200', 'width': 800,
+    shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=240', 'width': 800,
                   'height': 600, 'evals': [evict]})
     for z in ['14.02', '14.6']:
         shots.append({'name': f'luxembourg-m9-buildings-{z}', 'query': f'{lux}&view=6.1300,49.6116,{z}', 'width': 800,
@@ -286,7 +290,7 @@ for r in d['results']:
         elif n.endswith('-evict'):
             if not (isinstance(v, list) and v[0] > 0 and v[1] == 0 and v[2] == 0 and v[3]):
                 problems.append(f'atlas eviction: [evictions, resets, dropped, expected label drawn] = {v}')
-            print(f'     atlas of 200 rows: [evictions, resets, dropped, expected label drawn] = {v}')
+            print(f'     atlas of 240 rows: [evictions, resets, dropped, expected label drawn] = {v}')
         elif n.endswith('-edge'):
             if not v: problems.append('no label centred just outside the view')
             print(f'     labels centred just outside the view: {v}')

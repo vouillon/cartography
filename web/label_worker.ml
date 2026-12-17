@@ -723,6 +723,18 @@ and drop_chunks st keep =
       end)
     st.chunks
 
+(* The chunks a job's first chain depends on: the tier's own label chunks and those of
+   the first label set, whose landmarks hold their room against its line labels
+   ([Label_place.hold]); a new set with the same ones keeps the chain (the second set,
+   from zoom 16.5, holds no landmark). *)
+and base_key_of (m : Map_manifest.t) own set =
+  let ntiers = Array.length m.tiers in
+  List.map fst own
+  @ List.filter_map
+      (fun (i, _) ->
+        if Map_manifest.label_tier_of_chunk m i = ntiers then Some i else None)
+      set
+
 and start_prep st key =
   let m = st.m in
   let s = List.map (fun i -> (i, Int_tbl.find st.labels i)) key in
@@ -737,7 +749,7 @@ and start_prep st key =
       (fun (i, _) -> Map_manifest.label_tier_of_chunk m i >= ntiers)
       s
   in
-  let base_key = List.map fst own_chunks in
+  let base_key = base_key_of m own_chunks set_chunks in
   let kept =
     match st.job with
     | Some j when List.equal Int.equal j.base_key base_key && j.base =. base ->
@@ -802,6 +814,9 @@ and make_job st (p : prep) =
     if Array.length pois.zooms = 0 then None
     else Some (make_chain ~under:chain st ~base pois)
   in
+  Option.iter
+    (fun by -> P.hold chain ~by ~against:(P.road_class st.styles))
+    poi_chain;
   st.last_own <- Some own.ranking;
   st.last_pois <- Some pois.ranking;
   let wanted = Int_tbl.create 512 in
@@ -809,7 +824,7 @@ and make_job st (p : prep) =
   drop_chunks st wanted;
   {
     key = p.set_key;
-    base_key = List.map fst p.own_chunks;
+    base_key = base_key_of st.m p.own_chunks p.set_chunks;
     own;
     pois;
     base;

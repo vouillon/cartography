@@ -1680,13 +1680,146 @@ let test_instances () =
     && fullest <= 8)
     ""
 
+(* The text of a point of interest on its icon's left (December 17, 2026): a street's
+   name in the first chain on the right of a landmark's icon (the Opéra Garnier and
+   "Rue Halévy" below zoom 17.5); the landmark is placed with its text on the left
+   (reversed), its box the icon's and the text's to the left. At the next step, with the
+   street's name gone, it keeps its text on the left (tried first on the side it had).
+   With room on neither side, or with [text_left] off, it is not placed. In one chain (no
+   [under]), the label kept is placed on its side (no overlap with a label on its
+   right). *)
+let test_text_left () =
+  let base = 16. in
+  let ppu = Mercator.pixels_per_unit ~zoom:base in
+  let m px = px /. ppu in
+  let poi =
+    cand ~id:1 ~cls:1 ~priority:793_000 ~padding:1. ~icon:15. ~width:80.
+      ~height:16. ~text:"Opéra Garnier" [ 0. ] [ 0. ]
+  in
+  let street at =
+    cand ~id:2 ~priority:596_000 ~width:60. ~height:14. ~padding:1.
+      [ m at ]
+      [ 0. ]
+  in
+  let step c k = Option.get (P.advance c k ~continue:(fun () -> true)) in
+  let run ?(until = base +. P.step) blockers =
+    let c =
+      P.chain ~base (Array.of_list blockers)
+        (Array.of_list (List.map (fun _ -> (base, until)) blockers))
+    in
+    let pc = P.chain ~under:c ~base [| poi |] [| (base, infinity) |] in
+    (step pc 0, step pc 1)
+  in
+  let s0, s1 = run [ street 60. ] in
+  let left (a : P.placed array) =
+    Array.length a = 1
+    && a.(0).reversed
+    && a.(0).boxes = [ P.icon_box ~left:true poi 0. 0. ]
+  in
+  let box_left =
+    let x0, y0, x1, y1 = P.icon_box ~left:true poi 0. 0. in
+    x0 = -7.5 -. P.icon_gap -. 80. -. 1. && y0 = -9. && x1 = 8.5 && y1 = 9.
+  in
+  let s0_both, _ = run [ street 60.; street (-60.) ] in
+  P.text_left := false;
+  let s0_off, _ = run [ street 60. ] in
+  P.text_left := true;
+  let right0, right1 = run [] in
+  check "a point of interest's text on its icon's left when its right is taken"
+    (box_left && left s0 && left s1
+    && Array.length s0_both = 0
+    && Array.length s0_off = 0
+    && Array.length right0 = 1
+    && (not right0.(0).reversed)
+    && Array.length right1 = 1
+    && not right1.(0).reversed)
+    "";
+  (* One chain: the point of interest (eligible from step 0, a label of higher priority
+     on its right at step 0 only), then at step 1 a label on its right eligible from
+     step 1, of lower priority: the kept point of interest is placed on its left again
+     (a prefix of kept labels placed without a test), the other on the right. *)
+  let a =
+    cand ~id:3 ~cls:2 ~priority:900_000 ~padding:1. ~icon:15. ~width:20.
+      ~height:16.
+      [ m 60. ]
+      [ 0. ]
+  in
+  let b =
+    cand ~id:4 ~cls:3 ~priority:100_000 ~padding:1. ~icon:15. ~width:20.
+      ~height:16.
+      [ m 60. ]
+      [ 0. ]
+  in
+  let c =
+    P.chain ~base [| poi; a; b |]
+      [| (base, infinity); (base, base +. P.step); (base +. P.step, infinity) |]
+  in
+  let t0 = step c 0 and t1 = step c 1 in
+  let side (arr : P.placed array) id =
+    Array.find_map
+      (fun (q : P.placed) ->
+        if Float.equal (P.candidates c).(q.cand).id (float id) then
+          Some q.reversed
+        else None)
+      arr
+  in
+  check
+    "a point of interest kept with its text on the left stays on the left (one \
+     chain)"
+    (side t0 1 = Some true
+    && side t1 1 = Some true
+    && side t1 4 = Some false
+    && no_overlaps t1)
+    ""
+
+(* A landmark holding its room (December 17, 2026): a point of interest of group 1 placed
+   at step 0, a street's name (a line label of the first chain) eligible from step 1
+   over it, with no other place on its short line. With the hold, the street's name is
+   not placed and the landmark stays; without (or a point of interest of group 2), the
+   name takes the room and the point of interest is refused. *)
+let test_hold () =
+  let base = 16. in
+  let ppu = Mercator.pixels_per_unit ~zoom:base in
+  let m px = px /. ppu in
+  let poi priority =
+    cand ~id:1 ~cls:1 ~priority ~padding:1. ~icon:15. ~width:80. ~height:16.
+      [ 0. ] [ 0. ]
+  in
+  let street =
+    cand ~id:2 ~priority:596_000 ~line:true ~width:90. ~height:14. ~padding:1.
+      [ m (-50.); m 50. ]
+      [ 0.; 0. ]
+  in
+  let step c k = Option.get (P.advance c k ~continue:(fun () -> true)) in
+  let run priority =
+    let c = P.chain ~base [| street |] [| (base +. P.step, infinity) |] in
+    let pc = P.chain ~under:c ~base [| poi priority |] [| (base, infinity) |] in
+    P.hold c ~by:pc ~against:(fun _ -> true);
+    let p1 = step pc 1 in
+    (Array.length (step pc 0), Array.length (step c 1), Array.length p1)
+  in
+  let held = run 793_000 and group2 = run 690_000 in
+  P.hold_landmarks := false;
+  let off = run 793_000 in
+  P.hold_landmarks := true;
+  check "a landmark holds its room against a street's name appearing over it"
+    (held = (1, 0, 1) && group2 = (1, 1, 0) && off = (1, 1, 0))
+    (let f (a, b, c) = Printf.sprintf "(%d, %d, %d)" a b c in
+     Printf.sprintf "held %s, group 2 %s, off %s" (f held) (f group2) (f off))
+
 let () =
   test_placement ();
   test_chain ();
   test_instances ();
   test_two_pass ();
   test_kept_band ();
+  (* The order of the kept labels, on one side (a label refused on the right would
+     otherwise find room on the left in these small cases). *)
+  P.text_left := false;
   test_kept_class ();
+  P.text_left := true;
+  test_text_left ();
+  test_hold ();
   test_format ();
   test_format_v2 ();
   test_style ();
