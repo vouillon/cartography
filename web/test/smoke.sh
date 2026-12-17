@@ -101,6 +101,9 @@ def detour(views):
 detours = [['6.20, 49.65, 12.3', '6.1290, 49.6105, 15.1', '6.1350, 49.6105, 16.9'],
            ['6.1290, 49.6105, 16.85', '6.1250, 49.6080, 16.6'],
            ['6.1290, 49.6105, 14.2', '6.1300, 49.6120, 17.4', '6.1290, 49.6105, 16.4']]
+zoomout = ("(async () => { await __map.settled(60000); __map.setView(6.1290, 49.6105, 14.6); "
+           "await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); "
+           "const s = __map.labelStats(); return [__map.labelOverlaps(), s.hidden, s.drawn]; })()")
 edge = ("__map.labels().filter(l => (l[2] < 0 || l[2] > innerWidth || l[3] < 0 || l[3] > innerHeight) && "
         "l[2] > -80 && l[2] < innerWidth + 80 && l[3] > -12 && l[3] < innerHeight + 12).map(l => l[0])")
 def colour_count(h, tol):
@@ -165,6 +168,14 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     # and evicts): its images drawn, no fallback.
     shots.append({'name': 'luxembourg-m9-evict-worker', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=200&labelworker=1',
                   'width': 800, 'height': 600, 'evals': [evict]})
+    # A zoom-out of two levels in one frame, two frames later: no two labels drawn
+    # overlapping (Label_layer.set_hide). Not a regression test of the hiding: both
+    # paths may show the new step within these two frames (the page's own path, its
+    # steps kept, a 12 ms slice; the worker, few labels at z14.6), and then nothing is
+    # hidden; labelhide=0 printed for comparison, not asserted.
+    for sfx, extra in [('', ''), ('-worker', '&labelworker=1'), ('-worker-nohide', '&labelworker=1&labelhide=0')]:
+        shots.append({'name': f'luxembourg-m9-zoomout{sfx}', 'query': f'{lux}&view=6.1290,49.6105,16.6{extra}',
+                      'width': 800, 'height': 600, 'evals': [zoomout]})
     for z in ['14.02', '14.6']:
         shots.append({'name': f'luxembourg-m9-buildings-{z}', 'query': f'{lux}&view=6.1300,49.6116,{z}', 'width': 800,
                       'height': 600, 'evals': [colour_count(0xd9d0c9, 1)]})
@@ -290,6 +301,11 @@ for r in d['results']:
             if not (isinstance(v, list) and v[0] > 0 and v[0] == v[1] and not v[2] and not v[3]):
                 problems.append(f'labels differ after a detour: {v}')
             print(f'     {v[0] if v else 0} labels, the same after a detour')
+        elif '-zoomout' in n:
+            if not isinstance(v, list): problems.append(f'zoom-out: {v}')
+            elif not n.endswith('-nohide') and v[0] != 0:
+                problems.append(f'zoom-out: {v[0]} pairs of labels drawn overlapping ({v[1]} hidden, {v[2]} drawn)')
+            print(f'     two levels out in one frame: [overlapping pairs, hidden, drawn] = {v}')
         elif n.endswith(('-evict', '-evict-worker')):
             if not (isinstance(v, list) and v[0] > 0 and v[1] == 0 and v[2] == 0 and v[3]):
                 problems.append(f'atlas eviction: [evictions, resets, dropped, expected label drawn] = {v}')

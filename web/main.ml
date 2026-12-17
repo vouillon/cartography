@@ -792,6 +792,10 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
         (fun ll ->
           set "labels"
             (f (Js.wrap_callback (fun () -> Label_layer.placed ll app.cam)));
+          set "labelOverlaps"
+            (f
+               (Js.wrap_callback (fun () ->
+                    Js.number_of_float (float (Label_layer.overlaps ll app.cam)))));
           set "labelStats"
             (f
                (Js.wrap_callback (fun () ->
@@ -801,6 +805,9 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                          (fun (k, v) -> (k, f (Js.float v)))
                          [|
                            ("candidates", float s.candidates);
+                           ( "complete",
+                             if Label_layer.complete ll app.cam then 1. else 0.
+                           );
                            ("placed", float s.placed);
                            ("poiCandidates", float s.poi_candidates);
                            ("pois", float s.pois);
@@ -825,6 +832,17 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                            ("measureMs", s.atlas.measure_ms);
                            (* M9, second round. *)
                            ("atlasEvictions", float s.atlas.evictions);
+                           ("predrawn", float s.atlas.predrawn);
+                           ( "hidden",
+                             float (Label_layer.declutter_stats ll).hidden );
+                           ( "declutters",
+                             float (Label_layer.declutter_stats ll).declutters
+                           );
+                           ( "declutterMs",
+                             (Label_layer.declutter_stats ll).declutter_ms );
+                           ( "declutterMaxMs",
+                             (Label_layer.declutter_stats ll).declutter_max_ms
+                           );
                            ("jobs", float s.jobs);
                            ("jobMs", s.job_ms);
                            ("jobMaxMs", s.job_max_ms);
@@ -1284,6 +1302,11 @@ let start_map hud url buf ~fetch_ms ~routing =
              gl m)
   in
   if Option.is_none labels then Chunk_loader.set_labels loader false;
+  (* labelhide=0: the labels not hidden when they come too close while zooming out
+     below their step (Label_layer.set_hide, December 17, 2026). *)
+  (match (param "labelhide", labels) with
+  | Some "0", Some ll -> Label_layer.set_hide ll false
+  | _ -> ());
   (* labelworker=1 (December 16, 2026): the label chunks fetched, decoded and placed by
      a worker (label_worker.ml), the page drawing what it sends back (the page places
      them itself if the worker fails); labelworkercheck=1: the widths it measured
@@ -1304,6 +1327,8 @@ let start_map hud url buf ~fetch_ms ~routing =
         (match param "labelworkercheck" with Some "1" -> true | _ -> false);
       Label_layer.set_remote_draw ll
         (match param "labelworkerdraw" with Some "0" -> false | _ -> true);
+      Label_layer.set_remote_pre ll
+        (match param "labelworkerpre" with Some "0" -> false | _ -> true);
       Label_layer.set_remote ll r
         ~source:(fun () -> Chunk_loader.label_request loader)
         ~on_fallback:(fun () ->

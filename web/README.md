@@ -1875,6 +1875,24 @@ was decoded and sorted in the frame that took it: 50 to 280 ms at zoom 14 over P
 (`bench/m10-france.md`, "Label order on a change of chunks"). Steps computed are kept,
 so zooming back costs nothing. Labels fade in (200 ms) and out (150 ms). Everything is one draw call.
 
+**Zooming out below the step shown** (December 17, 2026). The labels of a step are
+placed apart at its zoom and stay apart above it; below it, until the view's step is
+shown, their anchors converge while they keep their size, and a fast zoom-out piled them
+up (Paris 18 to 14 in a third of a second: up to 886 labels drawn, 19,000 overlapping
+pairs a frame on average). So each layout below the step's zoom (by more than 0.02)
+takes the labels shown in the step's order and hides one whose box (as placed, with its
+padding) meets that of a label taken before it, or a line label whose path became
+shorter than its text: it fades out (150 ms), stops blocking the others and stays
+hidden until the next step replaces it, or fades in again if the zoom comes back above
+the step's. Icons go with their text. At or above the step's zoom nothing changes, so
+what a step shows settled is as before (`smoke.sh`: the detours, and a zoom-out of a
+two levels in one frame with no two labels drawn overlapping, not a test of the hiding
+itself: the new step may be shown within the two frames it waits). Both paths (it is the page's
+layout); the pass takes 0.05 to 0.65 ms a frame on average on the laptop, 0.15 to 0.65
+on the phone viewport throttled 4×, up to 2.3 to 2.9 ms in its worst frames there
+(`bench/m10-france.md`): not always under a millisecond. `labelhide=0`: not
+hidden; `__map.labelOverlaps()`: the pairs of labels drawn that overlap on screen.
+
 **Labels near the view** (December 15, 2026). Only the labels of the step shown that are
 near the view have an item (what a drawn label needs: its fade, its image, its place in
 the vertex buffer): those centred within twice their half width of the box the images
@@ -2227,6 +2245,20 @@ screenshot, by at most 34 of 255; with `labelworkerdraw=0`, none): the same call
 probably the worker's canvas antialiasing some glyph edges differently (not investigated
 further); the labels and their places are the same.
 
+**Images with the result** (December 17, 2026). The worker does not wait to be asked for
+the images of a result: with the result it announces those of its labels near the view
+(the page's box, the view grown by a quarter, sent with the view messages, again when the
+view leaves it; those not sent since the page's atlas was last emptied), then draws them,
+those of the labels on screen first, and sends them in batches of about 1 MB (the first
+256 kB), keyed by text and class or icon (`Text_atlas.offer`). The page then takes a
+place for an announced image without asking for it, and uploads it when it comes (in the
+frame that applies the result if it is already there); an image announced but not come
+within 1 s is asked. The upload cap stays 1 MB a frame and the frame budget is
+unchanged: a result whose images exceed the cap is drawn in parts, each label appearing
+(fading in) once its image is uploaded, as before. Eviction and resets are as before (an
+evicted image is asked again); the images are the same pixels as those asked for (0
+pixels differ at four views). `labelworkerpre=0`: only when asked, as before.
+
 **Fallback.** If the worker cannot start (no `Worker`, its script fails to load or its
 `init` throws; 5 s to start), throws later (an `error` event), or stops answering (the
 page pings it after 1 s of silence while it waits for labels or images, and gives up 2 s
@@ -2251,7 +2283,20 @@ since manifest 12, known before the geometry's pages).
 
 **Start-up.** The worker is started with the page (`labelworkerearly=0`: when the map
 starts), in parallel with the manifest's fetch; `labelworkerjs=1` starts the js build
-of the worker under the wasm page.
+of the worker under the wasm page. Placing the view's labels takes the worker about as
+long as the main thread's slices add up to (the same code, measuring the same texts):
+from the network, where the page's main thread is busy with the map, the worker's
+complete set of labels is on screen 25 to 100 ms sooner at three of four views (two
+runs of 3 rounds; at Paris z14 the same, or 60 ms sooner in one run); from the store, where the main thread is idle and its slices run
+back to back, 80 to 120 ms later at three of four views (the same at Paris z14): the
+worker is initialised when the page's own reads are done, then reads, prepares and
+places in turn what the page overlaps (`bench/m10-france.md`, December 17). On a
+jump to a fresh view of a warm page, the worker's complete set comes 25 to 40 ms sooner
+at Paris, 14 ms later at Luxembourg.
+`__map.labelWorker().timeline` (and `worker.timeline`) gives the first time of each step
+of the start (epoch ms): the page's `create`… `ready`, `inited`, `view`, `result`,
+`apply`, `images`, `upload`, the worker's `view`, `fetch`, `read`, `allRead`, `prep`,
+`job`, `sending`.
 
 **Offline.** The worker gets a `MessagePort` to the store worker (`Store.port`, the
 store worker's `port` operation): it reads stored chunks there (16 at a time) and fetches
@@ -3016,7 +3061,7 @@ error otherwise):
 | `gpuBench(n)` | a promise of `{ ms: [...] }`: GPU time of `n` frames (`EXT_disjoint_timer_query_webgl2`), or `null` |
 | `settled(timeout)` | chunked map: a promise, true once the view's chunks (label chunks included) are loaded, nothing is in flight, the labels of the current zoom's step are shown (laid out by a drawn frame: the hook advances the placement itself, and asks for a frame) and no label is fading |
 | `labels()` | chunked map: the labels drawn (those near the view), `[text, class, x, y, line]` (CSS pixel of the text's centre, possibly outside the view) |
-| `labelStats()` | chunked map: candidates, placed (in the set), near (placed near the view: with an item), drawn (near the view), dropped (atlas full), placements (slices of placement work) and their time, layouts, atlas entries, bytes, use, resets and shelves evicted, texts rasterised and measured, and their time; sets of label chunks placed (`jobs`) and, for the last, the time from loaded to shown, its frames and work |
+| `labelStats()` | chunked map: `complete` (1: the view's labels all placed and their images uploaded, fades apart; with `labelsComplete` of `stats()`, the complete set drawn), `predrawn` (images the label worker drew unasked and the page used), candidates, placed (in the set), near (placed near the view: with an item), drawn (near the view), dropped (atlas full), placements (slices of placement work) and their time, layouts, atlas entries, bytes, use, resets and shelves evicted, texts rasterised and measured, and their time; sets of label chunks placed (`jobs`) and, for the last, the time from loaded to shown, its frames and work |
 | `setLabels(b)` | chunked map: labels on or off |
 | `setTier(k)`, `setCacheLimit(mb)`, `setLayering(b)`, `requestLog()`, `decoder` | chunked map: force a tier (-1: by zoom), the cache limit, layering on or off, the requests made (`[first, last, chunks, status, started]`, started in ms of `performance.now()`), the triangle decoder (`wasm`, `ocaml`, `bytes`) |
 | `classes` | style class names |
