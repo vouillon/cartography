@@ -286,6 +286,9 @@ type t = {
   mutable remote_draw : bool;
       (** With the worker: it draws the atlas's images (labelworkerdraw=0: the
           page does). *)
+  mutable remote_pre : bool;
+      (** It draws a result's images with it, unasked (labelworkerpre=0: only
+          when asked). *)
   mutable raster_frame : bool;
       (** The raster budget is the frame's (both calls of a frame share it) and
           the canvas is read after each image, so that the clock sees its
@@ -473,6 +476,7 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     f_readback = 0.;
     raster_frame = false;
     remote_draw = true;
+    remote_pre = true;
     f_texts = 0;
     f_uploads = 0;
     f_layout = 0.;
@@ -1144,13 +1148,31 @@ let update_remote t rm (cam : Camera.t) =
   t.remote_key <- key;
   t.remote_pages_ok <- pages_ok;
   t.raster_frame <- true;
-  (let t0 = now () in
-   if Text_atlas.upload_arrived t.atlas ~max_bytes:upload_max_bytes > 0 then
-     t.dirty <- true;
-   let dt = now () -. t0 in
-   t.f_raster <- t.f_raster +. dt;
-   t.f_atlas <- t.f_atlas +. dt;
-   t.f_upload <- t.f_upload +. dt);
+  (* The images arrived, at most [upload_max_bytes] in the frame (those a result
+     applied below finds drawn in advance too). *)
+  let bytes0 = (Text_atlas.stats t.atlas).upload_bytes in
+  let upload () =
+    let t0 = now () in
+    let max_bytes =
+      upload_max_bytes - ((Text_atlas.stats t.atlas).upload_bytes - bytes0)
+    in
+    if max_bytes > 0 && Text_atlas.upload_arrived t.atlas ~max_bytes > 0 then begin
+      Label_remote.mark r "upload";
+      t.dirty <- true
+    end;
+    let dt = now () -. t0 in
+    t.f_raster <- t.f_raster +. dt;
+    t.f_atlas <- t.f_atlas +. dt;
+    t.f_upload <- t.f_upload +. dt
+  in
+  upload ();
+  if t.remote_draw && t.remote_pre then begin
+    let a = view_box cam 0.25 and b = view_box cam 0. in
+    let arr (x0, y0, x1, y1) = [| x0; y0; x1; y1 |] in
+    Label_remote.set_images r ~box:(arr a) ~inner:(arr b)
+      ~ppu:(Camera.pixels_per_unit cam)
+      ~atlas_gen:(Text_atlas.generation t.atlas)
+  end;
   Label_remote.view r ~key ~pages_ok ~map_ok:q.map_ok ~zoom:cam.zoom
     ~dpr:cam.dpr
     ~ah:(Text_atlas.height t.atlas);
@@ -1161,6 +1183,7 @@ let update_remote t rm (cam : Camera.t) =
       let n0 = Array.length res.own in
       let entry i = if i < n0 then res.own.(i) else res.pois.(i - n0) in
       let r0 = Label_remote.frame_read_ms r in
+      Label_remote.mark r "apply";
       apply_step t cam ~key:res.key ~k:res.k
         ~cand:(fun i -> Label_remote.read r (entry i))
         ~reach:(fun i -> Label_remote.reach (entry i))
@@ -1172,6 +1195,7 @@ let update_remote t rm (cam : Camera.t) =
       t.n_candidates <- res.candidates;
       t.n_poi_candidates <- res.poi_candidates;
       rasterise t cam ~moved:true ~force:true;
+      upload ();
       t.dirty <- true;
       if List.equal Int.equal res.key key then t.jobs <- t.jobs + 1;
       let dt = now () -. t0 in
@@ -1609,28 +1633,32 @@ let draw t (cam : Camera.t) =
    (the [__map.settled] hook updates the layer itself); until a frame lays it out, what
    is drawn, and {!placed}, are of the state before (a smoke test saw a settled view
    report the labels of the previous step). *)
-let animating t =
-  let time = now () -. t.base in
+let busy t =
   t.pending || t.raster_pending || (t.enabled && t.dirty)
   || Text_atlas.waiting t.atlas > 0
+
+let animating t =
+  let time = now () -. t.base in
+  busy t
   || List.exists
        (fun it ->
          if it.dir >. 0. then time -. it.t0 <. fade_in_ms
          else time -. it.t0 <. fade_out_ms)
        t.items
 
-let settled t (cam : Camera.t) =
-  if Option.is_some t.remote then remote_shown t cam && not (animating t)
+let shown_current t (cam : Camera.t) =
+  if Option.is_some t.remote then remote_shown t cam
   else
     match t.job with
-    | Some j when Option.is_none t.prep ->
-        (match t.shown with
-          | Some (key, k) ->
-              List.equal Int.equal key j.key
-              && k = P.level ~base:j.base cam.zoom
-          | None -> false)
-        && not (animating t)
+    | Some j when Option.is_none t.prep -> (
+        match t.shown with
+        | Some (key, k) ->
+            List.equal Int.equal key j.key && k = P.level ~base:j.base cam.zoom
+        | None -> false)
     | _ -> false
+
+let settled t cam = shown_current t cam && not (animating t)
+let complete t cam = shown_current t cam && not (busy t)
 
 let stats t =
   {
@@ -1733,11 +1761,13 @@ let set_remote t r ~source ~on_fallback =
   t.worker <- Some r;
   if t.remote_draw then begin
     Text_atlas.set_drawer t.atlas (Some (Label_remote.draw r));
-    Label_remote.set_on_drawn r (Text_atlas.receive t.atlas)
+    Label_remote.set_on_drawn r (Text_atlas.receive t.atlas);
+    Label_remote.set_on_offer r (Text_atlas.offer t.atlas)
   end
 
 let set_check_widths t b = t.check_widths <- b
 let set_remote_draw t b = t.remote_draw <- b
+let set_remote_pre t b = t.remote_pre <- b
 
 (* A width the worker measured (device pixels): the atlas's, unless checking (then the
    page measures it too, and counts the differences). *)

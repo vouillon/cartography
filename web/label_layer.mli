@@ -120,6 +120,10 @@ val settled : t -> Camera.t -> bool
     progress, and it has been laid out: what is drawn, and {!placed}, are that
     placement. *)
 
+val complete : t -> Camera.t -> bool
+(** As {!settled}, fades apart: the labels of the view all drawn (their images
+    uploaded). *)
+
 val set_enabled : t -> bool -> unit
 
 type stats = {
@@ -240,6 +244,10 @@ val note_contour_ms : t -> float -> unit
 val set_remote_draw : t -> bool -> unit
 (** With the worker, whether it draws the atlas's images (default [true]; before
     {!set_remote}). *)
+
+val set_remote_pre : t -> bool -> unit
+(** With the worker drawing, whether it draws a result's images with it, without
+    being asked (default [true]). *)
 
 val set_check_widths : t -> bool -> unit
 (** The widths the worker sends are measured again by the page and compared

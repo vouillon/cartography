@@ -801,6 +801,9 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                          (fun (k, v) -> (k, f (Js.float v)))
                          [|
                            ("candidates", float s.candidates);
+                           ( "complete",
+                             if Label_layer.complete ll app.cam then 1. else 0.
+                           );
                            ("placed", float s.placed);
                            ("poiCandidates", float s.poi_candidates);
                            ("pois", float s.pois);
@@ -825,6 +828,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                            ("measureMs", s.atlas.measure_ms);
                            (* M9, second round. *)
                            ("atlasEvictions", float s.atlas.evictions);
+                           ("predrawn", float s.atlas.predrawn);
                            ("jobs", float s.jobs);
                            ("jobMs", s.job_ms);
                            ("jobMaxMs", s.job_max_ms);
@@ -1298,6 +1302,8 @@ let start_map hud url buf ~fetch_ms ~routing =
         (match param "labelworkercheck" with Some "1" -> true | _ -> false);
       Label_layer.set_remote_draw ll
         (match param "labelworkerdraw" with Some "0" -> false | _ -> true);
+      Label_layer.set_remote_pre ll
+        (match param "labelworkerpre" with Some "0" -> false | _ -> true);
       Label_layer.set_remote ll r
         ~source:(fun () -> Chunk_loader.label_request loader)
         ~on_fallback:(fun () ->
