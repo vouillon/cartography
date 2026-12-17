@@ -83,16 +83,28 @@ let fill ?(min_zoom = 0.) ?(fade = 0.) ~z colour =
         min_zoom;
         fade_zoom = fade;
         dash = None;
+        pattern = None;
+        offset = None;
       };
   }
 
 (* [dash]: a dash pattern ({!dashes}). *)
 let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ?dash
-    ~z colour width =
+    ?offset ~z colour width =
   {
     pass;
     z;
-    paint = { colour; width; extra_px; min_zoom; fade_zoom = fade; dash };
+    paint =
+      {
+        colour;
+        width;
+        extra_px;
+        min_zoom;
+        fade_zoom = fade;
+        dash;
+        pattern = None;
+        offset;
+      };
   }
 
 (* Dash patterns, CSS pixels at an integer zoom (Map_format.Dash); [widths]: the least
@@ -102,8 +114,57 @@ let dashes ?(round = false) ?(ornament = false) ?widths dash_px gap_px =
   let dash_w, gap_w = Option.value widths ~default:(0., 0.) in
   { dash_px; gap_px; dash_w; gap_w; round; ornament }
 
+(* Area patterns (Map_format.Pattern), CSS pixels at an integer zoom: a fill layer of
+   their own, marks of [colour] over the fill of their class (the layer before, at the
+   same [z]), fading in over half a level from [min_zoom] (below it the areas are
+   small, and marks on them noise). *)
+let pattern ~min_zoom ~z colour pattern =
+  {
+    pass = Fill;
+    z;
+    paint =
+      {
+        colour;
+        width = no_width;
+        extra_px = 0.;
+        min_zoom;
+        fade_zoom = min_zoom +. 0.5;
+        dash = None;
+        pattern = Some pattern;
+        offset = None;
+      };
+  }
+
+(* Lines [size] thick, [spacing] apart (across them), along [angle] degrees. *)
+let hatch ~angle ~spacing size =
+  {
+    kind = Hatch;
+    spacing_px = spacing;
+    row_px = 0.;
+    size_px = size;
+    thickness_px = 0.;
+    angle;
+    stagger = false;
+  }
+
+(* Marks on a grid of [spacing] by [row], odd rows shifted half a column with
+   [stagger]. *)
+let grid kind ?(stagger = false) ?(angle = 0.) ?(thickness = 0.) ~spacing ~row
+    size =
+  {
+    kind;
+    spacing_px = spacing;
+    row_px = row;
+    size_px = size;
+    thickness_px = thickness;
+    angle;
+    stagger;
+  }
+
 let ornament l =
-  match l.paint.dash with Some { ornament; _ } -> ornament | None -> false
+  Option.is_some l.paint.pattern
+  || Option.is_some l.paint.offset
+  || match l.paint.dash with Some { ornament; _ } -> ornament | None -> false
 
 let undashed layers =
   List.filter_map
@@ -133,21 +194,131 @@ let line name pred layers =
    {!Layering}) also get arrows along them from zoom 16, over their inline (same [z],
    after it), except motorways (one-way by definition: arrows would only clutter). The
    arrows' width is the road's: the client sizes them from it. *)
+(* Cycle lanes (cycleway=lane|track on both sides of a two-way road, on the right of a
+   one-way road; cycleway=opposite_lane|opposite_track on the left of a one-way road,
+   against its traffic; cycleway:right, :left and :both on that side of the way), as
+   seen along the line drawn: a one-way road against its way (oneway=-1) is drawn
+   reversed (Line_merge), its :right lanes then on the left. *)
+let lane_values = [ "lane"; "track" ]
+let left_values = [ "lane"; "track"; "opposite_lane"; "opposite_track" ]
+
+let oneway_tagged =
+  any
+    [
+      is "oneway" [ "yes"; "true"; "1"; "-1"; "reverse" ];
+      all
+        [
+          not_ (is "oneway" [ "no"; "false"; "0" ]);
+          is "junction" [ "roundabout"; "circular" ];
+        ];
+    ]
+
+let backward = is "oneway" [ "-1"; "reverse" ]
+
+let lane_right =
+  any
+    [
+      is "cycleway" lane_values;
+      is "cycleway:both" lane_values;
+      all [ not_ backward; is "cycleway:right" lane_values ];
+      all [ backward; is "cycleway:left" left_values ];
+    ]
+
+let lane_left =
+  any
+    [
+      all [ not_ oneway_tagged; is "cycleway" lane_values ];
+      is "cycleway" [ "opposite_lane"; "opposite_track" ];
+      is "cycleway:both" lane_values;
+      all [ not_ backward; is "cycleway:left" left_values ];
+      all [ backward; is "cycleway:right" lane_values ];
+    ]
+
+let has_lane = any [ lane_right; lane_left ]
+
+type road = {
+  r_name : string;
+  rank : int;
+  values : string list;
+  width : Map_pack.width;
+  r_casing_zoom : float;
+  r_min_zoom : float;
+  arrows : bool;
+  colour : Map_pack.colour;
+  casing : Map_pack.colour;
+  lanes : bool;
+}
+
+(* [beside]: strokes beside the road (its lanes), after its inline and before its
+   arrows, so that the arrows are drawn over the lanes. *)
+let road_layers ?(beside = []) r =
+  [
+    stroke ~pass:Casing
+      ~min_zoom:(Float.max r.r_min_zoom r.r_casing_zoom)
+      ~extra_px:2.5 ~z:(60 + r.rank) r.casing r.width;
+    stroke ~min_zoom:r.r_min_zoom ~z:(70 + r.rank) r.colour r.width;
+  ]
+  @ beside
+  @
+  if r.arrows then
+    [ stroke ~pass:Arrows ~min_zoom:16. ~z:(70 + r.rank) arrow_colour r.width ]
+  else []
+
+let road_pred r = all [ is "highway" r.values; not_ in_tunnel ]
+
 let road name ~rank ~values ~m ~min_px ~max_px ?(casing_zoom = 12.)
-    ?(min_zoom = 0.) ?(arrows = true) ~colour ~casing () =
-  let width = metres m ~min_px ~max_px in
-  line name
-    (all [ is "highway" values; not_ in_tunnel ])
-    ([
-       stroke ~pass:Casing
-         ~min_zoom:(Float.max min_zoom casing_zoom)
-         ~extra_px:2.5 ~z:(60 + rank) casing width;
-       stroke ~min_zoom ~z:(70 + rank) colour width;
-     ]
-    @
-    if arrows then
-      [ stroke ~pass:Arrows ~min_zoom:16. ~z:(70 + rank) arrow_colour width ]
-    else [])
+    ?(min_zoom = 0.) ?(arrows = true) ?(lanes = false) ~colour ~casing () =
+  let r =
+    {
+      r_name = name;
+      rank;
+      values;
+      width = metres m ~min_px ~max_px;
+      r_casing_zoom = casing_zoom;
+      r_min_zoom = min_zoom;
+      arrows;
+      colour;
+      casing;
+      lanes;
+    }
+  in
+  ( r,
+    line name
+      (if lanes then all [ road_pred r; not_ has_lane ] else road_pred r)
+      (road_layers r) )
+
+(* A cycle lane: a blue line 1.5 px wide inside the road's inline, along its edge (its
+   outer side on the inline's edge), fading in from zoom 16 to 16.5 (the road is 6 to
+   9 px wide there), over the inline (same [z], after it: the classes with lanes come
+   after the roads), under the roads of higher rank crossing it. On a bridge, at the
+   bridge's level (Layering). *)
+let lane_colour = hex 0x2a6ad4
+
+let lane_stroke r side =
+  stroke ~min_zoom:16. ~fade:16.5 ~z:(70 + r.rank)
+    ~offset:{ ref_width = r.width; ref_k = 0.5 *. side; px = -0.75 *. side }
+    lane_colour (pixels 1.5)
+
+(* The roads of [roads] with lanes on both sides, on the right, on the left: classes
+   of their own (appended to the table, so that the classes before keep their ids),
+   drawn as the road plus its lanes (under its arrows). The sided ones keep their direction (Layering). *)
+let lane_classes roads =
+  List.concat_map
+    (fun r ->
+      if not r.lanes then []
+      else
+        [
+          line (r.r_name ^ "_lanes")
+            (all [ road_pred r; lane_right; lane_left ])
+            (road_layers ~beside:[ lane_stroke r 1.; lane_stroke r (-1.) ] r);
+          line (r.r_name ^ "_lane_right")
+            (all [ road_pred r; lane_right; not_ lane_left ])
+            (road_layers ~beside:[ lane_stroke r (-1.) ] r);
+          line (r.r_name ^ "_lane_left")
+            (all [ road_pred r; lane_left; not_ lane_right ])
+            (road_layers ~beside:[ lane_stroke r 1. ] r);
+        ])
+    roads
 
 let links l = l @ List.map (fun v -> v ^ "_link") l
 
@@ -181,6 +352,28 @@ let rails =
    80..82, boundaries 140..141, coastline 145. Buildings fade in over half a zoom level
    (fill from 14, outline from 16) instead of popping. *)
 
+(* The roads that may have cycle lanes (classes of their own, {!lane_classes}). *)
+let primary =
+  road "primary" ~rank:5 ~values:(links [ "primary" ]) ~m:10.5 ~min_px:1.4
+    ~max_px:27. ~min_zoom:7. ~lanes:true ~colour:(hex 0xfcd6a4)
+    ~casing:(hex 0xa06b00) ()
+
+let secondary =
+  road "secondary" ~rank:4 ~values:(links [ "secondary" ]) ~m:9.5 ~min_px:1.2
+    ~max_px:27. ~min_zoom:8. ~lanes:true ~colour:(hex 0xf7fabf)
+    ~casing:(hex 0x707d05) ()
+
+let tertiary =
+  road "tertiary" ~rank:3 ~values:(links [ "tertiary" ]) ~m:8.5 ~min_px:1.0
+    ~max_px:27. ~min_zoom:10. ~lanes:true ~colour:(hex 0xffffff)
+    ~casing:(hex 0x8f8f8f) ()
+
+let minor =
+  road "minor" ~rank:2
+    ~values:[ "residential"; "unclassified"; "living_street"; "road" ]
+    ~m:6.5 ~min_px:0.8 ~max_px:17. ~casing_zoom:13. ~min_zoom:11. ~lanes:true
+    ~colour:(hex 0xffffff) ~casing:(hex 0xa8a8a8) ()
+
 let class_defs =
   [|
     (* Areas, most specific first. *)
@@ -209,7 +402,12 @@ let class_defs =
       [ fill ~z:20 (hex 0xaad3df) ];
     area "wetland"
       (is "natural" [ "wetland"; "mud"; "shoal" ])
-      [ fill ~min_zoom:10. ~z:21 (hex 0xc8e4d8) ];
+      [
+        fill ~min_zoom:10. ~z:21 (hex 0xc8e4d8);
+        (* Marsh: rows of short blue bars, staggered. *)
+        pattern ~min_zoom:12. ~z:21 (hex ~a:0.7 0x4d8fb8)
+          (grid Bars ~stagger:true ~thickness:1. ~spacing:12. ~row:6. 6.);
+      ];
     area "pier"
       (is "man_made" [ "pier"; "breakwater"; "quay"; "groyne" ])
       [ fill ~z:23 (hex 0xe6e1da) ];
@@ -244,8 +442,7 @@ let class_defs =
          [
            is "leisure"
              [ "park"; "garden"; "playground"; "dog_park"; "golf_course" ];
-           is "landuse" [ "recreation_ground"; "cemetery"; "village_green" ];
-           is "amenity" [ "grave_yard" ];
+           is "landuse" [ "recreation_ground"; "village_green" ];
          ])
       [ fill ~min_zoom:10. ~z:12 (hex 0xc8facc) ];
     area "grass"
@@ -260,10 +457,21 @@ let class_defs =
       [ fill ~min_zoom:10. ~z:14 (hex 0xe4dcd3) ];
     area "sand"
       (is "natural" [ "beach"; "sand" ])
-      [ fill ~min_zoom:10. ~z:14 (hex 0xfff1ba) ];
+      [
+        fill ~min_zoom:10. ~z:14 (hex 0xfff1ba);
+        (* Stipple: fine dots. *)
+        pattern ~min_zoom:14. ~z:14 (hex ~a:0.6 0xc2a25c)
+          (grid Dots ~stagger:true ~spacing:6. ~row:5. 1.2);
+      ];
     area "glacier"
       (is "natural" [ "glacier" ])
-      [ fill ~min_zoom:10. ~z:14 (hex 0xddecec) ];
+      [
+        fill ~min_zoom:10. ~z:14 (hex 0xddecec);
+        (* Light blue lines along the slope's contours, as on topographic maps:
+           horizontal, untied to the ice's flow. *)
+        pattern ~min_zoom:12. ~z:14 (hex ~a:0.5 0x7fb2d4)
+          (hatch ~angle:0. ~spacing:7. 1.);
+      ];
     area "aerodrome"
       (is "aeroway" [ "aerodrome"; "apron"; "helipad" ])
       [ fill ~min_zoom:10. ~z:11 (hex 0xe9e7e2) ];
@@ -272,8 +480,6 @@ let class_defs =
          [
            "farmland";
            "farmyard";
-           "orchard";
-           "vineyard";
            "allotments";
            "greenhouse_horticulture";
            "plant_nursery";
@@ -298,7 +504,13 @@ let class_defs =
       [ fill ~min_zoom:10. ~z:10 (hex 0xebdbe8) ];
     area "military"
       (is "landuse" [ "military" ])
-      [ fill ~min_zoom:10. ~z:11 (hex 0xf5d7d7) ];
+      [
+        fill ~min_zoom:10. ~z:11 (hex 0xf5d7d7);
+        (* Red diagonal hatching, as OSM Carto's: over the landcover inside the area
+           (wood, grass, fields: z 19, under water at 20). *)
+        pattern ~min_zoom:12. ~z:19 (hex ~a:0.45 0xd23c3c)
+          (hatch ~angle:45. ~spacing:8. 1.);
+      ];
     (* Boundaries are areas (relations) drawn by their rings only: never filled. *)
     area "admin_boundary"
       (all
@@ -348,23 +560,21 @@ let class_defs =
         stroke ~min_zoom:13. ~z:29 ~dash:(dashes 4. 3.) (hex 0xd2cfcc)
           (metres 2.5 ~min_px:0.8 ~max_px:5.);
       ];
-    road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:13. ~min_px:1.6
-      ~max_px:27. ~arrows:false ~colour:(hex 0xe892a2) ~casing:(hex 0xdc2a67) ();
-    road "trunk" ~rank:6 ~values:(links [ "trunk" ]) ~m:12. ~min_px:1.5
-      ~max_px:27. ~colour:(hex 0xf9b29c) ~casing:(hex 0xc84e2f) ();
-    road "primary" ~rank:5 ~values:(links [ "primary" ]) ~m:10.5 ~min_px:1.4
-      ~max_px:27. ~min_zoom:7. ~colour:(hex 0xfcd6a4) ~casing:(hex 0xa06b00) ();
-    road "secondary" ~rank:4 ~values:(links [ "secondary" ]) ~m:9.5 ~min_px:1.2
-      ~max_px:27. ~min_zoom:8. ~colour:(hex 0xf7fabf) ~casing:(hex 0x707d05) ();
-    road "tertiary" ~rank:3 ~values:(links [ "tertiary" ]) ~m:8.5 ~min_px:1.0
-      ~max_px:27. ~min_zoom:10. ~colour:(hex 0xffffff) ~casing:(hex 0x8f8f8f) ();
-    road "minor" ~rank:2
-      ~values:[ "residential"; "unclassified"; "living_street"; "road" ]
-      ~m:6.5 ~min_px:0.8 ~max_px:17. ~casing_zoom:13. ~min_zoom:11.
-      ~colour:(hex 0xffffff) ~casing:(hex 0xa8a8a8) ();
-    road "pedestrian" ~rank:1 ~values:[ "pedestrian" ] ~m:5. ~min_px:0.8
-      ~max_px:17. ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xdddde8)
-      ~casing:(hex 0xa5a5a5) ();
+    snd
+    @@ road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:13. ~min_px:1.6
+         ~max_px:27. ~arrows:false ~colour:(hex 0xe892a2) ~casing:(hex 0xdc2a67)
+         ();
+    snd
+    @@ road "trunk" ~rank:6 ~values:(links [ "trunk" ]) ~m:12. ~min_px:1.5
+         ~max_px:27. ~colour:(hex 0xf9b29c) ~casing:(hex 0xc84e2f) ();
+    snd primary;
+    snd secondary;
+    snd tertiary;
+    snd minor;
+    snd
+    @@ road "pedestrian" ~rank:1 ~values:[ "pedestrian" ] ~m:5. ~min_px:0.8
+         ~max_px:17. ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xdddde8)
+         ~casing:(hex 0xa5a5a5) ();
     line "service_minor"
       (all [ is "highway" [ "service" ]; minor_service; not_ in_tunnel ])
       [
@@ -373,9 +583,10 @@ let class_defs =
         stroke ~min_zoom:15. ~z:70 (hex 0xffffff)
           (metres 2.75 ~min_px:0.6 ~max_px:7.);
       ];
-    road "service" ~rank:0 ~values:[ "service" ] ~m:4. ~min_px:0.6 ~max_px:11.
-      ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xffffff)
-      ~casing:(hex 0xb5b5b5) ();
+    snd
+    @@ road "service" ~rank:0 ~values:[ "service" ] ~m:4. ~min_px:0.6
+         ~max_px:11. ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xffffff)
+         ~casing:(hex 0xb5b5b5) ();
     (* Paths: to scale (metres) up to a few pixels, capped from zoom 17.2 to 18 next to
        the capped roads (the standard style's paths are 1.3 to 1.6 px there). Their
        dashes keep their pixel lengths on thin lines and are at least 3.5 widths long
@@ -491,16 +702,84 @@ let class_defs =
         stroke ~min_zoom:10. ~z:25 ~dash:(dashes 6. 4.) (hex 0x6666aa)
           (pixels 1.2);
       ];
+    (* The foot of a cliff is on the right of its way: ticks there, from zoom 15,
+       square dashes 3.5 px long across the line, beside it (a sided class: its lines
+       keep their direction, Layering). *)
     line "cliff" (is "natural" [ "cliff" ])
-      [ stroke ~min_zoom:13. ~z:54 (hex 0x888888) (pixels 1.5) ];
+      [
+        stroke ~min_zoom:13. ~z:54 (hex 0x888888) (pixels 1.5);
+        stroke ~min_zoom:15. ~z:54
+          ~dash:(dashes ~ornament:true 1.5 3.5)
+          ~offset:{ ref_width = no_width; ref_k = 0.; px = -2.5 }
+          (hex 0x888888) (pixels 3.5);
+      ];
     line "coastline"
       (is "natural" [ "coastline" ])
       [ stroke ~z:145 (hex 0x4a7fae) (pixels 1.5) ];
     (* The sea pieces of geometry/sea (tagged natural=sea), under everything. *)
     area "sea" (is "natural" [ "sea" ]) [ fill ~z:5 (hex 0xaad3df) ];
+    (* Areas with a pattern of their own, once parts of "park" and "farmland" (December
+       16, 2026): at the end of the table, so that the class ids before them, hence the
+       chunks of the areas they do not hold, do not change, and so that at an equal z
+       they are drawn over the classes they came from (a cemetery in a park, an orchard
+       in farmland). Colours of OSM Carto. *)
+    area "cemetery"
+      (any [ is "landuse" [ "cemetery" ]; is "amenity" [ "grave_yard" ] ])
+      [
+        fill ~min_zoom:10. ~z:12 (hex 0xaacbaf);
+        (* Small crosses, staggered. *)
+        pattern ~min_zoom:15. ~z:12 (hex ~a:0.55 0x52705a)
+          (grid Crosses ~stagger:true ~thickness:1.2 ~spacing:16. ~row:14. 7.);
+      ];
+    area "orchard"
+      (is "landuse" [ "orchard" ])
+      [
+        fill ~min_zoom:10. ~z:10 (hex 0xaedfa3);
+        (* Trees in a quincunx. *)
+        pattern ~min_zoom:14. ~z:10 (hex ~a:0.6 0x5e9a52)
+          (grid Dots ~stagger:true ~spacing:12. ~row:10. 3.5);
+      ];
+    area "vineyard"
+      (is "landuse" [ "vineyard" ])
+      [
+        fill ~min_zoom:10. ~z:10 (hex 0xaedfa3);
+        (* Vines: small dots in close rows. *)
+        pattern ~min_zoom:14. ~z:10 (hex ~a:0.6 0x5e9a52)
+          (grid Dots ~spacing:5. ~row:8. 2.);
+      ];
+    (* Nature reserves and national parks (December 2026): a green band 6 px wide
+       inside their boundary (the rings' inside is on their left: outer rings
+       counter-clockwise, holes clockwise), from zoom 8, without a fill. Not
+       boundary=protected_area alone: it also marks cultural heritage (protect_class
+       22: the old town of Luxembourg), and the fast area classifier cannot exclude
+       values of a second key. *)
+    area "protected_area"
+      (any
+         [
+           is "boundary" [ "national_park" ]; is "leisure" [ "nature_reserve" ];
+         ])
+      [
+        stroke ~pass:Outline ~min_zoom:8. ~z:139
+          ~offset:{ ref_width = no_width; ref_k = 0.; px = 3. }
+          (hex ~a:0.3 0x3f8f45) (pixels 6.);
+      ];
   |]
+  (* Roads with cycle lanes: classes of their own, last. *)
+  |> Fun.flip Array.append
+       (Array.of_list
+          (lane_classes [ fst primary; fst secondary; fst tertiary; fst minor ]))
 
 let classes = Array.map snd class_defs
+
+let road_of_lanes name =
+  match String.index_opt name '_' with
+  | Some i
+    when List.exists
+           (fun suffix -> String.ends_with ~suffix name)
+           [ "_lanes"; "_lane_right"; "_lane_left" ] ->
+      String.sub name 0 i
+  | _ -> name
+
 let preds = Array.map fst class_defs
 let count = Array.length classes
 let name i = classes.(i).name
@@ -634,8 +913,32 @@ let build_line_classifier kc vc =
   let mm_map = make_val_map "man_made" [] in
   let route_map = make_val_map "route" [] in
   let nat_map = make_val_map "natural" [] in
+  (* Roads that may have cycle lanes ({!lane_classes}): with a cycleway key, their class
+     depends on more tags (the lanes' sides, oneway): the whole predicate, on the
+     row's tags. *)
+  let k_cycle =
+    List.map (C.find_code kc)
+      [ "cycleway"; "cycleway:left"; "cycleway:right"; "cycleway:both" ]
+    |> List.filter (fun k -> k >= 0)
+    |> Array.of_list
+  in
+  let lane_base =
+    Array.map
+      (fun (cl : style_class) ->
+        Array.exists
+          (fun (cl' : style_class) ->
+            String.equal cl'.name (cl.name ^ "_lanes"))
+          classes)
+      classes
+  in
+  let row_tags kc vc k0 v0 len =
+    List.init len (fun j ->
+        ( C.get_string kc (C.code kc (k0 + j)),
+          C.get_string vc (C.code vc (v0 + j)) ))
+  in
   fun kc vc k0 v0 len ->
     let v_hw = ref (-1) and v_rw = ref (-1) and v_ww = ref (-1) in
+    let cycle = ref false in
     let v_aero = ref (-1) and v_aerial = ref (-1) and v_mm = ref (-1) in
     let v_route = ref (-1) and v_nat = ref (-1) and v_tun = ref (-1) in
     let v_svc = ref (-1) and v_fw = ref (-1) in
@@ -653,7 +956,8 @@ let build_line_classifier kc vc =
       else if k = k_mm then (if !v_mm < 0 then v_mm := C.code vc (v0 + j))
       else if k = k_route then (
         if !v_route < 0 then v_route := C.code vc (v0 + j))
-      else if k = k_nat then if !v_nat < 0 then v_nat := C.code vc (v0 + j)
+      else if k = k_nat then (if !v_nat < 0 then v_nat := C.code vc (v0 + j))
+      else if Array.exists (fun c -> c = k) k_cycle then cycle := true
     done;
     let tun =
       !v_tun >= 0
@@ -677,6 +981,11 @@ let build_line_classifier kc vc =
         in
         map_find tbl !v_hw
       else -1
+    in
+    let r =
+      if r >= 0 && !cycle && lane_base.(r) then
+        classify Line (row_tags kc vc k0 v0 len)
+      else r
     in
     if r >= 0 then r
     else

@@ -41,6 +41,8 @@ let synthetic () : Map_pack.t =
       min_zoom = 12.;
       fade_zoom = 12.5;
       dash = None;
+      pattern = None;
+      offset = None;
     }
   in
   {
@@ -119,6 +121,8 @@ let batch32 (b : Map_pack.batch) =
         min_zoom = round32 p.min_zoom;
         fade_zoom = round32 p.fade_zoom;
         dash = p.dash;
+        pattern = p.pattern;
+        offset = p.offset;
       };
   }
 

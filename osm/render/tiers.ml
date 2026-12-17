@@ -288,7 +288,9 @@ end
 
 (* The lines joined end to end (render/lines, {!Line_merge}): classified already. With
    a finite [chain_px], cut into runs at their members' junctions (bridges, level > 0,
-   are left whole: their square ends would show at the cut). *)
+   are left whole: their square ends would show at the cut; so are the lines of classes
+   with a stroke beside them (Layering.beside), which would show a notch at a cut on a
+   bend: the client joins the offset segments only within a polyline). *)
 let joined ?tier table =
   let module J = Line_merge.Joined in
   let max_extent = match tier with Some t -> chain_m t | None -> infinity in
@@ -303,6 +305,7 @@ let joined ?tier table =
     |> Q.flat_map_batch "runs" Run.def
          [
            J.osm_id;
+           J.cls;
            J.bucket;
            J.lons;
            J.lats;
@@ -315,6 +318,7 @@ let joined ?tier table =
            J.hilbert;
          ] (fun b ->
            let osm_id_c = Batch.column b J.osm_id in
+           let cls_c = Batch.column b J.cls in
            let bucket_c = Batch.column b J.bucket in
            let lons_c = Batch.column b J.lons in
            let lats_c = Batch.column b J.lats in
@@ -347,6 +351,7 @@ let joined ?tier table =
              in
              if
                Slice.get bucket_c row land 3 > 0
+               || Layering.beside (Slice.get cls_c row)
                || Slice.list_length starts_c row = 1
              then
                Rows.add out (fun o ->

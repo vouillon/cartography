@@ -25,6 +25,59 @@ out vec4 o_colour;
 void main() { o_colour = u_colour; }
 |}
 
+(* Area patterns (Map_format.Pattern, its reference): the fill's triangles again, each
+   pixel covered by the marks of the pattern at its position on the Mercator plane: the
+   device pixel's offset from the viewport's centre over k (device pixels per pattern
+   pixel, CSS pixels at the zoom step), plus the view centre's position in the pattern
+   (computed in float64, reduced by a period). Within the crossfade band of a half
+   level, a second step mixed in (weight u_step1.w > 0). A program of its own: plain
+   fills keep their one-line shader. *)
+let pattern_fragment =
+  {|#version 300 es
+precision highp float;
+uniform vec4 u_colour;         // premultiplied
+uniform vec2 u_half_viewport;  // device pixels
+uniform highp int u_kind;      // 1 hatch, 2 dots, 3 bars, 4 crosses
+uniform vec4 u_pat;            // spacing, row, size, thickness (CSS pixels at the step)
+uniform vec3 u_dir;            // cos angle, sin angle, stagger
+uniform vec4 u_step0;          // phase x, y (pattern pixels); k; weight
+uniform vec4 u_step1;          // the other step of a crossfade (weight 0: none)
+out vec4 o_colour;
+float band(float h, float d) {
+  return clamp(h + 0.5 - d, 0.0, 1.0) - clamp(0.5 - h - d, 0.0, 1.0);
+}
+float box(float hu, float hv, float u, float v, float k) {
+  return band(hu * k, abs(u) * k) * band(hv * k, abs(v) * k);
+}
+float cover(vec2 f, vec4 st) {
+  float k = st.z;
+  vec2 q = f / k + st.xy;
+  float s = u_pat.x;
+  if (u_kind == 1) {
+    float v = dot(vec2(-u_dir.y, u_dir.x), q);
+    return band(0.5 * u_pat.z * k, abs(v - s * floor(v / s + 0.5)) * k);
+  }
+  float r = u_pat.y;
+  float j = floor(q.y / r + 0.5);
+  float x = q.x - ((u_dir.z > 0.5 && mod(j, 2.0) >= 1.0) ? 0.5 * s : 0.0);
+  float lx = x - s * floor(x / s + 0.5);
+  float ly = q.y - j * r;
+  if (u_kind == 2) return band(0.5 * u_pat.z * k, length(vec2(lx, ly)) * k);
+  if (u_kind == 3)
+    return box(0.5 * u_pat.z, 0.5 * u_pat.w, u_dir.x * lx + u_dir.y * ly,
+               u_dir.x * ly - u_dir.y * lx, k);
+  float l = u_pat.z, t = 0.5 * u_pat.w;
+  return max(box(t, 0.5 * l, lx, ly, k), box(l / 3.0, t, lx, ly - l / 6.0, k));
+}
+void main() {
+  vec2 f = gl_FragCoord.xy - u_half_viewport;
+  float c = u_step0.w * cover(f, u_step0);
+  if (u_step1.w > 0.0) c += u_step1.w * cover(f, u_step1);
+  if (c <= 0.0) discard;
+  o_colour = u_colour * c;
+}
+|}
+
 type decoder = Direct | Via_bytes | Wasm of Tri_wasm.t
 
 type fill_program = {
@@ -32,6 +85,16 @@ type fill_program = {
   f_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   f_scale : [ `vec2 ] WebGL.uniformLocation Js.t;
   f_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+}
+
+type pattern_program = {
+  pp : fill_program;
+  p_half_viewport : [ `vec2 ] WebGL.uniformLocation Js.t;
+  p_kind : int WebGL.uniformLocation Js.t;
+  p_pat : [ `vec4 ] WebGL.uniformLocation Js.t;
+  p_dir : [ `vec3 ] WebGL.uniformLocation Js.t;
+  p_step0 : [ `vec4 ] WebGL.uniformLocation Js.t;
+  p_step1 : [ `vec4 ] WebGL.uniformLocation Js.t;
 }
 
 type chunk = {
@@ -57,6 +120,10 @@ type t = {
   gl : Gl.ctx;
   manifest : Map_manifest.t;
   fp : fill_program;
+  pat : pattern_program;
+  patterns : bool;  (** Pattern layers drawn (else left out). *)
+  offsets : bool;  (** Strokes beside their line drawn (else left out). *)
+  pattern_band : float;  (** {!Map_format.Pattern.steps}'s crossfade band. *)
   line : Line_program.t;
   vao : WebGL2.vertexArrayObject Js.t;
   overlays : Overlay.t;
@@ -91,6 +158,24 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
   && Float.equal a.extra_px b.extra_px
   && Float.equal a.min_zoom b.min_zoom
   && Float.equal a.fade_zoom b.fade_zoom
+  && Option.equal
+       (fun (x : Map_pack.pattern) (y : Map_pack.pattern) ->
+         x.kind == y.kind
+         && Float.equal x.spacing_px y.spacing_px
+         && Float.equal x.row_px y.row_px
+         && Float.equal x.size_px y.size_px
+         && Float.equal x.thickness_px y.thickness_px
+         && Float.equal x.angle y.angle
+         && Bool.equal x.stagger y.stagger)
+       a.pattern b.pattern
+  && Option.equal
+       (fun (x : Map_pack.offset) (y : Map_pack.offset) ->
+         Float.equal x.ref_k y.ref_k
+         && Float.equal x.px y.px
+         && Float.equal x.ref_width.metres y.ref_width.metres
+         && Float.equal x.ref_width.min_px y.ref_width.min_px
+         && Float.equal x.ref_width.max_px y.ref_width.max_px)
+       a.offset b.offset
   &&
   match (a.dash, b.dash) with
   | None, None -> true
@@ -103,19 +188,31 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
       && Bool.equal x.ornament y.ornament
   | _ -> false
 
-let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true) (gl : Gl.ctx)
-    (m : Map_manifest.t) =
-  let p =
-    Gl.program gl ~name:"chunk fill" ~vertex:fill_vertex ~fragment:fill_fragment
-  in
+let fill_program gl ~name ~fragment =
+  let p = Gl.program gl ~name ~vertex:fill_vertex ~fragment in
   gl##useProgram p;
   gl##uniform1i (Gl.uniform gl p "u_points") 0;
-  let fp =
+  {
+    fp = p;
+    f_centre = Gl.uniform gl p "u_centre";
+    f_scale = Gl.uniform gl p "u_scale";
+    f_colour = Gl.uniform gl p "u_colour";
+  }
+
+let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
+    ?(patterns = true) ?(pattern_band = Pattern.default_band) ?(offsets = true)
+    (gl : Gl.ctx) (m : Map_manifest.t) =
+  let fp = fill_program gl ~name:"chunk fill" ~fragment:fill_fragment in
+  let pat =
+    let pp = fill_program gl ~name:"chunk pattern" ~fragment:pattern_fragment in
     {
-      fp = p;
-      f_centre = Gl.uniform gl p "u_centre";
-      f_scale = Gl.uniform gl p "u_scale";
-      f_colour = Gl.uniform gl p "u_colour";
+      pp;
+      p_half_viewport = Gl.uniform gl pp.fp "u_half_viewport";
+      p_kind = Gl.uniform gl pp.fp "u_kind";
+      p_pat = Gl.uniform gl pp.fp "u_pat";
+      p_dir = Gl.uniform gl pp.fp "u_dir";
+      p_step0 = Gl.uniform gl pp.fp "u_step0";
+      p_step1 = Gl.uniform gl pp.fp "u_step1";
     }
   in
   (* Layering off is M6a's drawing: no bridge levels, and no arrows (a pack has none). *)
@@ -137,6 +234,10 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true) (gl : Gl.ctx)
     gl;
     manifest = m;
     fp;
+    pat;
+    patterns;
+    offsets;
+    pattern_band;
     line = Line_program.create gl;
     vao = gl##createVertexArray;
     overlays = Overlay.create gl;
@@ -366,7 +467,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   let ppu = Camera.pixels_per_unit cam *. cam.dpr in
   let sx = 2. *. ppu /. w and sy = 2. *. ppu /. h in
   let calls = ref 0 and triangles = ref 0 and segments = ref 0 in
-  let current = ref `None and fill_scale_set = ref false in
+  let current = ref `None
+  and fill_scale_set = ref false
+  and pattern_scale_set = ref false in
   let use p =
     if !current != p then begin
       current := p;
@@ -379,9 +482,61 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             gl##uniform2f t.fp.f_scale (Js.float sx) (Js.float sy);
             fill_scale_set := true
           end
+      | `Pattern ->
+          gl##useProgram t.pat.pp.fp;
+          gl##bindVertexArray t.vao;
+          gl##activeTexture gl##._TEXTURE0;
+          if not !pattern_scale_set then begin
+            gl##uniform2f t.pat.pp.f_scale (Js.float sx) (Js.float sy);
+            gl##uniform2f t.pat.p_half_viewport
+              (Js.float (w /. 2.))
+              (Js.float (h /. 2.));
+            pattern_scale_set := true
+          end
       | `Line -> Line_program.use t.line ~ppu ~w ~h
       | `None -> ()
     end
+  in
+  (* A pattern layer's uniforms at this view (Pattern.steps, Pattern.phase): the view
+     centre on the Mercator plane in float64. *)
+  let set_pattern (q : Map_pack.pattern) colour =
+    let pp = t.pat in
+    Line_program.set_colour gl pp.pp.f_colour colour;
+    gl##uniform1i pp.p_kind
+      (match q.kind with
+      | Map_pack.Hatch -> 1
+      | Dots -> 2
+      | Bars -> 3
+      | Crosses -> 4);
+    gl##uniform4f pp.p_pat (Js.float q.spacing_px) (Js.float q.row_px)
+      (Js.float q.size_px) (Js.float q.thickness_px);
+    let a = q.angle *. Float.pi /. 180. in
+    gl##uniform3f pp.p_dir
+      (Js.float (Float.cos a))
+      (Js.float (Float.sin a))
+      (Js.float (if q.stagger then 1. else 0.));
+    let x = m.frame.origin_x +. cam.cx and y = m.frame.origin_y +. cam.cy in
+    let step (step, weight) =
+      let k = cam.dpr *. Float.pow 2. (cam.zoom -. step) in
+      let ax, ay =
+        Pattern.phase q
+          ~ppu:(Map_format.Mercator.pixels_per_unit ~zoom:step)
+          ~x ~y
+      in
+      (ax, ay, k, weight)
+    in
+    let set loc (ax, ay, k, weight) =
+      gl##uniform4f loc (Js.float ax) (Js.float ay) (Js.float k)
+        (Js.float weight)
+    in
+    match Pattern.steps ~band:t.pattern_band cam.zoom with
+    | [ s0; s1 ] ->
+        set pp.p_step0 (step s0);
+        set pp.p_step1 (step s1)
+    | s0 :: _ ->
+        set pp.p_step0 (step s0);
+        set pp.p_step1 (0., 0., 1., 0.)
+    | [] -> set pp.p_step0 (0., 0., 1., 0.)
   in
   let centre c = (cam.cx -. c.origin_x, cam.cy -. c.origin_y) in
   let layers = if t.layering then m.layers else t.flat_layers in
@@ -433,7 +588,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           && List.memq l.kind t.kinds
           && (t.casing || l.pass != Casing)
           && arrows_drawn l
-          (* An ornament is drawn dashed or not at all (dash=0). *)
+          (* An ornament is drawn dashed or not at all (dash=0); a pattern layer
+             not at all with pattern=0. *)
+          && (t.patterns || Option.is_none l.paint.pattern)
+          && (t.offsets || Option.is_none l.paint.offset)
           &&
           match l.paint.dash with
           | Some { ornament = true; _ } ->
@@ -454,15 +612,23 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                 (fun c ->
                   match (c.groups.(key), c.elements) with
                   | Some gr, Some (buf, ty, size) when gr.index_count > 0 ->
-                      use `Fill;
-                      if !first then begin
-                        Line_program.set_colour gl t.fp.f_colour colour;
-                        first := false
-                      end;
+                      let fp =
+                        match l.paint.pattern with
+                        | None ->
+                            use `Fill;
+                            if !first then
+                              Line_program.set_colour gl t.fp.f_colour colour;
+                            t.fp
+                        | Some q ->
+                            use `Pattern;
+                            if !first then set_pattern q colour;
+                            t.pat.pp
+                      in
+                      first := false;
                       gl##bindTexture gl##._TEXTURE_2D_ c.texture;
                       gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
                       let cx, cy = centre c in
-                      gl##uniform2f t.fp.f_centre (Js.float cx) (Js.float cy);
+                      gl##uniform2f fp.f_centre (Js.float cx) (Js.float cy);
                       gl##drawElements gl##._TRIANGLES gr.index_count ty
                         (size * gr.index_first);
                       incr calls;
@@ -473,6 +639,14 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               let half =
                 Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
                 *. cam.dpr /. 2.
+              in
+              (* Beside the line (a cycle lane at a road's edge): device pixels to
+                 its left. *)
+              let offset =
+                Option.map
+                  (fun o ->
+                    Map_pack.offset_px m.frame o ~zoom:cam.zoom *. cam.dpr)
+                  l.paint.offset
               in
               (* A dashed layer (Dash): its pattern at this zoom, from the
                  stroke's width at the zoom step's integer zoom. *)
@@ -536,7 +710,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                         (* Bridges end square, so that their casing does not cut
                              across the road they continue. *)
                         Line_program.draw t.line ~butt:(butt l)
-                          ?arrows:(arrows l) ?dash ~first ~count ~colour
+                          ?arrows:(arrows l) ?dash ?offset ~first ~count ~colour
                           ~half_width:half;
                         incr calls;
                         segments := !segments + count - 1)

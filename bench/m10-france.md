@@ -10507,3 +10507,236 @@ from 4 at dpr 2 or more (minor roads keep their arrows at 16 on a phone). Sizes:
 `web/README.md`, "One-way arrows". `web/test/smoke.sh`, Luxembourg at 17.3: 42 arrows,
 17 of them 8 pixels long or more (39 and 16 before); none at 15.5. No geometry or
 instance change: the same quads.
+
+## Area patterns (December 16, 2026)
+
+Hatching and stippling of areas (section 1 of the style roadmap, "Area hatching and
+stippling"); branch `worktree-agent-af8b600f198a12be6`, base f2d5101. Design and style
+in `web/README.md` ("Area patterns"). Manifest version 13 (an optional section
+`patterns`); versions 11 and 12 read as "no pattern". Another branch may also take 13: the
+number is to be settled at the merge.
+
+**Bytes.** Patterns themselves are in the manifest only: a first build with patterns on
+the existing classes only (wetland, sand, glacier, military) gave `.chunks` and `.mapidx`
+byte-identical to f2d5101's for Monaco, Liechtenstein, Luxembourg and Île-de-France, the
+manifests 568 bytes larger, map packs and format-2 maps identical (but for the data file's
+name in the format-2 `.map`). The three classes split out to carry a pattern (cemetery
+from park, orchard and vineyard from farmland) do change the chunks, as any new class
+does (their polygons are no longer merged with their old class's, and they get a draw
+range of their own); the brief's "bytes unchanged" does not hold for them:
+
+| file | f2d5101 | patterns | change |
+| :-- | --: | --: | --: |
+| monaco.chunks | 201,786 | 201,850 | +64 |
+| liechtenstein.chunks | 2,001,332 | 2,001,844 | +512 |
+| luxembourg.chunks | 30,473,848 | 30,482,872 | +9,024 (0.03%) |
+| idf.chunks | 140,580,964 | 140,591,908 | +10,944 (0.008%) |
+| manifests (each) | 56,904 to 117,960 | | +1,240 |
+| luxembourg.mapidx, idf.mapidx | | | same size, contents differ |
+| monaco.pack (map pack) | 740,408 | 740,664 | +256 |
+| liechtenstein.pack | 7,661,720 | 7,661,976 | +256 |
+| monaco format 2 `.chunks` / `.map` | 681,876 / 25,728 | 681,940 / 26,112 | +64 / +384 |
+
+The last build (the military hatch's z and the orchard and vineyard fills' z changed)
+has the same chunks and indexes as the one before it, byte for byte, in all four
+regions: z is in the manifest only. Peak memory is unchanged (Luxembourg 373 MB before,
+375 MB after; Île-de-France 2.01 GB both). Build times were not measured reliably: runs
+of the same source differ twofold on this shared machine (Île-de-France 38 to 93 s, 81 s
+before; Luxembourg 17.5 s before, 25.6 and 37.3 s after).
+
+Precedence: the classes are first match, the new ones last. Of Luxembourg's 846 and
+Île-de-France's 3,186 cemeteries none carries a tag of a class between park and the end
+(they are all now `cemetery`); of 7,233 and 1,305 orchards and vineyards, the ones with
+another class's tag (scrub, garden, heath, park) keep that class, as before.
+
+**GPU time** (`__map.gpuBench(60)`: GPU timer queries, median of 60 frames, then the
+median of 3 rounds in alternating order; 1280 × 800 at dpr 1, Chrome on the laptop's
+Intel Iris Xe through ANGLE, the real GPU), f2d5101's site, this one, this one with
+`pattern=0`:
+
+| view | f2d5101 | patterns | `pattern=0` |
+| :-- | --: | --: | --: |
+| Père-Lachaise z16 (crosses over most of the view) | 4.98 ms | 4.99 | 4.97 |
+| vineyards near Remich z15 (dots) | 2.33 | 1.90 | 1.72 |
+| Paris z14 | 24.3 | 20.8 | 20.5 |
+| Luxembourg z12 | 8.48 | 8.61 | 9.44 |
+| Villacoublay z14 (an air base: little hatch, below) | 9.63 | 7.75 | 8.25 |
+
+Rounds of one site differ by up to 2.8 ms (Luxembourg z12: 7.7 to 10.5). With and
+without patterns on the same site, the medians are within that spread everywhere: no cost
+of the patterns is measurable. Against f2d5101, Paris z14 is 3.5 ms faster (24.3 against
+20.8 and 20.5; its rounds 23.5 to 25.0 ms, those since 20.1 to 24.2): not a cost, and not from
+the patterns (`pattern=0` is as fast); unexplained. The plain fills' shader is
+unchanged: a pattern is a second draw of its class's triangles with its own program.
+
+**Checks.**
+- `test_map_chunk_v3`, `test_label_order` and `test_label_kept`, which `dune test`
+  skipped (`web/data` was empty then), run on this build's maps: status 0 each.
+- `dune build` and `dune test` (status 0; `test_chunks`: manifest round trips with and
+  without patterns, version 12 read with none, 19 bad manifests refused (values and bytes), the
+  reference arithmetic of `Pattern`: steps, anchoring, nesting across a step, hatch
+  period and share at k 1 and 2.625, horizontal and diagonal).
+- Screenshots of 13 places (vineyards near Remich, orchards, cemeteries of Merl and
+  Notre-Dame and Père-Lachaise, the Waldhof depot, Villacoublay, wetlands, sand) at dpr 1
+  and 2.625, before and after; zoom sweeps in 0.25 steps with 0.49/0.50/0.51 around the
+  half levels; pans across chunk edges at Père-Lachaise. Fixed after the first look: the
+  military hatch was drawn under the woods and grass inside the area (z 11), now over
+  them (z 19, under water).
+- `web/test/chunks.sh`: a suite `patterns` (the Waldhof, Sanem and Diekirch military
+  areas, zooms 16 and 17.4, dpr 1 and 2.625; status 0 with the whole script): on the
+  view's plain pixels (84% of the window at zoom 16, 98% at 17.4: forest tracks cross the
+  others), the hatch's share 12.5 to 12.6% (pattern 12.5%), its period 8.50 px at zoom
+  16 dpr 1 (8.00), 21.25 (21.00) at dpr 2.625, 11.25 (10.56) and 28.25 (27.71) at 17.4,
+  and the same coverage, shifted, after a pan of 40 px (mean difference 0.000). A first
+  version of the suite, which required a window plain at 95% and averaged the spacing,
+  failed on the data (no such window at zoom 16; a missed line at 17.4).
+- `web/test/smoke.sh`: status 0 (with `routing.wasm` and Monaco's and Liechtenstein's
+  routing packs built for it: without them its pack pages fail on the 404s).
+
+**Defect: military airfields.** The air base of Villacoublay is one polygon tagged
+`aeroway=aerodrome` and `landuse=military`: the class `aerodrome`, before `military`,
+takes it (first match), so it gets neither the military fill nor the hatch (it had no
+military fill before either). Only its small neighbours tagged `landuse=military` alone
+are hatched. A class for military aerodromes (the aerodrome's fill and the hatch) before
+`aerodrome` would fix it, at the cost of every later class id; not done.
+
+**Not done.** Extras beyond sand (scree, quarries, allotments and the like): not
+patterned; patterns on lines; marks other than the four kinds (a texture per pattern).
+
+## Strokes beside their line (December 17, 2026)
+
+Offset lines (section 1 of the style roadmap, "Offset lines"); branch
+`worktree-agent-af8b600f198a12be6`, after the area patterns. Design and style in
+`web/README.md` ("Strokes beside their line"): cycle lanes from zoom 16 (fading in to
+16.5), cliffs' ticks from 15, a band inside nature reserves and national parks from 8.
+Manifest version 13 as the patterns (an optional section `offsets`); versions 11 and 12
+read without offsets. Another branch may also take 13: the number is to be settled at
+the merge.
+
+**Bytes**, against the area patterns' build (same databases):
+
+| file | patterns | offsets | change |
+| :-- | --: | --: | --: |
+| monaco.chunks | 201,850 | 201,914 | +64 |
+| liechtenstein.chunks | 2,001,844 | 2,010,548 | +8,704 (0.43%) |
+| luxembourg.chunks | 30,482,872 | 30,557,240 | +74,368 (0.24%) |
+| idf.chunks | 140,591,908 | 140,766,692 | +174,784 (0.12%) |
+| luxembourg.mapidx | 54,912 | 55,040 | +128 |
+| manifests (Monaco, Liechtenstein, Luxembourg) | 58,144 / 65,376 / 119,200 | 91,056 / 98,288 / 152,240 | +32,912 / +32,912 / +33,040 |
+| idf.map | 87,712 | 120,816 | +33,104 |
+| idf.mapidx | 643,744 | 644,256 | +512 |
+| monaco.pack (map pack) | 740,664 | 742,776 | +2,112 |
+| liechtenstein.pack | 7,661,976 | 7,676,048 | +14,072 |
+| monaco format 2 `.chunks` / `.map` | 681,940 / 26,112 | 682,452 / 45,504 | +512 / +19,392 |
+
+Why:
+- The manifest (Luxembourg's sections: paints +17,760, layers +11,840, offsets +3,120,
+  class names +222): the twelve lane classes (primary, secondary, tertiary and minor
+  roads, each with lanes on both sides, on the right, on the left) carry their road's
+  layers in every bucket of their road (4 levels × one-way or not), plus their lanes:
+  370 layers more. Cliffs and the reserves' band add a layer each; a sided class has as
+  many buckets as before (only those with the sided bit).
+- The chunks: roads with lanes are classes of their own, so their lines are no longer
+  joined with the plain road's; sided lines (cliffs, roads with a lane on one side)
+  are joined head to tail only; lines with a stroke beside them are not cut into
+  runs; the reserves' outlines are new geometry (a class that was not drawn).
+- Map packs and format-2 maps leave offset layers out, but the lane classes' road layers
+  are in them (their roads drawn as before) and their lines are split from the plain
+  roads'.
+
+Peak memory: Luxembourg 380 MB (375 before), Île-de-France 2.07 GB (2.01 GB before).
+Build times are not compared (this shared machine's runs of one source differ twofold).
+
+**Routing is unaffected**: the routing packs built by this branch's `osmq` (with
+this branch's map packs as frames) are byte-identical to those of the patterns' build:
+Monaco 1,189,072 bytes, Liechtenstein 5,672,668.
+
+**GPU time** (`__map.gpuBench(60)`, median of 60 frames, median of 3 rounds in
+alternating order; 1280 × 800 at dpr 1, Intel Iris Xe through ANGLE):
+
+| view | patterns' site | this one | this one, `offset=0` | patterns' site, `offset=0` |
+| :-- | --: | --: | --: | --: |
+| Luxembourg centre z17 (lanes) | 1.68 ms | 1.59 | 1.56 | 1.71 |
+| Route de Luxembourg z17 (lanes both sides) | 0.35 | 0.54 | 0.26 | 0.38 |
+| Rue de Munsbach z17 (lanes on bends) | 0.39 | 0.40 | 0.39 | 0.38 |
+| cliffs at 6.3114, 49.8019 z16 (ticks) | 0.26 | 0.28 | 0.26 | 0.26 |
+| reserves of the Haard, 6.0289, 49.4676 z12 (bands) | 1.60 | 1.95 | 1.60 | 1.56 |
+
+(`offset=0` on the patterns' site changes nothing: it has no offsets; the column shows
+the spread.) Rounds of one view differ by up to 0.5 ms (Route de Luxembourg: 0.32 to
+0.78 with lanes). Only the reserves' view shows a cost above that spread in all three
+rounds: 1.72 to 1.97 ms against 1.59 to 1.98 with `offset=0` and 1.59 to 1.77 before,
+about 0.35 ms (the band is 6 px wide and translucent over long outlines); the lane and
+tick views are within their spread. Paris, once its map was built (2.347, 48.859,
+the same plan as the patterns' table, 3 rounds): z16 5.18 ms before, 5.11 after
+(lanes from 16); z14 13.18 and 13.04; within their spread.
+
+**Checks**: `dune test` exit 0 (the offset reference `osm/render/format/offset.ml`:
+straight lines, miters, the tan 60° clamp, short inner corners; lanes: classes and
+buckets by side, one-way and level, cliffs sided, the sided bit in every tier, labels
+as their roads; manifests of version 13 with offsets: read back and rewritten
+identical, read as version 12 without offsets, 13 malformed sections refused); the
+tests reading `web/data`'s maps run on this build's maps: `test_map_chunk_v3`,
+`test_label_order` and `test_label_kept` exit 0; `web/test/smoke.sh` exit 0 (with
+routing data); `web/test/chunks.sh` exit 0 (every suite: equivalence with M6a, now
+also with `offset=0`, path, views, budget comparison, tiers, dashes, patterns, offsets, order,
+decoders). A first run had failed the new suite `offsets` on every lane, 0.5 to 0.9
+device pixels off in the same direction on both sides and at both dprs: the suite read
+the pixel nearest each sample point instead of the one containing it, half a pixel off
+in x and y; fixed (`Math.floor`).
+
+Suite `offsets` of `chunks.sh` (lane colour's centroid across the road, its expected
+distance `dpr × (w / 2 − 0.75)`):
+
+| line | zoom | dpr | expected | left | right |
+| :-- | --: | --: | --: | --: | --: |
+| Route de Luxembourg (both sides) | 16.5 | 1 | 4.05 | 4.14 | 4.16 |
+| | 16.5 | 2.625 | 10.64 | 10.71 | 10.74 |
+| | 18 | 1 | 12.75 | 12.60 | 12.64 |
+| | 18 | 2.625 | 33.47 | 33.46 | 33.55 |
+| Rue Antoine Meyer (right only) | 16.5 | 1 | 2.22 | none | 2.28 |
+| | 16.5 | 2.625 | 5.83 | none | 5.88 |
+| | 18 | 1 | 7.65 | none | 7.76 |
+| | 18 | 2.625 | 20.08 | none | 20.16 |
+
+Device pixels from the road's centre; every lane within 0.15 px of the expected distance
+(tolerance 0.5), about 1 × dpr pixels of lane colour on each side drawn, none on the
+left of Rue Antoine Meyer.
+
+Screenshots (`shoot.mjs`, dpr 1 and 2.625): lanes on both sides (Route de Luxembourg,
+Rue de Munsbach and its bends, Boulevard Patton), on one side (Rue Antoine Meyer, on the
+right; Rue Notre-Dame and Rue du Fossé in Luxembourg, `cycleway:left=lane`, on the
+left), a zoom sweep 15.5 to 18.5 in quarter levels (nothing at 16, faint at 16.25, full
+at 16.5) and pans of 0.0008° across chunk borders at 17.5 (the lanes unbroken); cliffs
+at 15, 16.5 and 18 (ticks on one side, the right by the offset's sign: the ways'
+direction not checked on these shots); reserves at 12, 14 and 16 (no darker spots at
+vertices since the joins cut both segments); lanes drawn on two bridges (Pont Joseph Bech at 17, Val de Hamm over the
+Alzette at 18), the bridge level itself covered by the buckets' unit test.
+
+The band's side was measured at one place, Birelergronn at z16 dpr 2.625, against the
+same view of the patterns' site (no band): in three columns (CSS x = 60, 100, 140), the
+rows that changed start at the outline's crossing computed from the OSM polygon (within
+a device pixel) and extend 6 CSS px (16 or 17 device rows; 30 at x = 140, near a
+vertex) towards the other crossing of that column, on the
+strip between the two (the polygon's western tongue; its ring is counter-clockwise,
+whose inside is on the left, where the offset puts the band). Not checked: dashes
+beside a line across a chunk cut (the cliffs' ticks use the same phase as dashes on a
+line, measured continuous by the suite `dashes`: inferred).
+
+**Defects and limits**:
+- Where a chain with a stroke beside it ends on a bend (a junction of three ways, a
+  change of class or bucket, or a cell border of the shattering through a vertex), the
+  offset segment ends square to its own direction: a notch of about
+  offset × tan(turn / 2), for lanes at zoom 18 (offsets of 7 to 13 px) about 2 to 3.5 px
+  at a 30° turn. Computed, not measured on the map. Ring starts of the reserves'
+  outlines are such free ends too.
+- Roads in tunnels have no lanes (the tunnel classes are drawn alike); nor do
+  motorways, trunks, service roads and paths (lanes only on primary, secondary,
+  tertiary roads, their links, and residential, unclassified, living streets and
+  `highway=road`).
+- `boundary=protected_area` alone has no band (it also marks heritage areas, and the
+  fast area classifier cannot exclude by a second key).
+- The cliffs' downhill side is taken from the OSM convention (the foot on the right);
+  not checked against terrain.
+- Not done from the roadmap item: dashes along offset lines beyond the cliffs' ticks
+  (they work, unused otherwise), offsets for railway platforms or embankments.

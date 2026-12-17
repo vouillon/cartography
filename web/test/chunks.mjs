@@ -11,7 +11,8 @@
 //      renderer, whole canvases compared pixel by pixel: a pixel differs when its RGB
 //      distance (sum of absolute differences) exceeds 24; a differing pixel is "far from
 //      an edge" when the 5x5 neighbourhood is uniform in the M6a image. Fails when that
-//      share exceeds max_far, or on any error.
+//      share exceeds max_far, or on any error. The chunked map is drawn with dash=0,
+//      pattern=0 and offset=0 (the M6a renderer has none of them).
 //  { "kind": "path", "map": "data/luxembourg.map", "cache_mb": 48, "steps": [[lon, lat, zoom], ...],
 //    "fast_pan": { "from": [lon, lat], "to": [lon, lat], "zoom": 16.5, "moves": 24 } }
 //      On the slow server: loads the first view, waits until settled, then follows the
@@ -47,6 +48,29 @@
 //      longer than twice its nominal length; with min_widths, every dash (but the two
 //      cut by the path's ends) at least min_widths times the stroke's width_px (CSS
 //      pixels at the zoom) long, less a pixel of antialiasing.
+//  { "kind": "patterns", "map": ..., "views": [[lon, lat], ...], "colour": [r, g, b], "alpha": 0.45,
+//    "angle": 45, "spacing_px": 8, "share": 0.125, "zooms": [16, 17.4], "dprs": [1, 2.625], "pan_px": 40,
+//    "min_plain": 0.5 }
+//      A hatched area (Map_pack.pattern, Pattern) at a view inside it, the one of the
+//      views whose window around the centre (100 x 100 CSS pixels) is the most plain with
+//      pattern=0 (its pixels within 12 of their most common colour, the fill under the
+//      pattern: at least min_plain of them, else the data moved, update the views); on
+//      those pixels only (not the tracks across the area), with patterns, each pixel's
+//      coverage (its distance from the fill over that of the pattern's colour blended at
+//      full coverage) gives the pattern's share (within 30% of share) and, along the
+//      hatch's normal, its period (the median spacing of its rising edges: within 10% of dpr * spacing_px *
+//      2^(zoom - round zoom)); then a page panned by pan_px CSS pixels east must show the
+//      same coverage shifted by pan_px * dpr device pixels (mean difference under 0.04):
+//      anchored on the ground, not on the screen.
+//  { "kind": "offsets", "map": ..., "lines": [{ "name": ..., "view": [lon, lat], "angle": deg, "sides": ["left", "right"],
+//    "ref": { "metres": m, "min_px": a, "max_px": b } }], "colour": [r, g, b], "ref_k": 0.5, "px": -0.75,
+//    "zooms": [...], "dprs": [...], "reach_px": 20, "tolerance_px": 0.5 }
+//      Strokes beside their line (Map_pack.offset: cycle lanes): at each view, the centre
+//      a point of a straight way going angle degrees from east (counter-clockwise), the
+//      pixels of the lane's colour across it, on each side, from the centre up to reach_px
+//      CSS pixels: on each side in sides, their weighted centre within tolerance_px device
+//      pixels of dpr * (ref_k * w + px), w the road's width (the line's ref, its metres at
+//      the zoom, clamped); on a side not in sides, none (a lane on the wrong side fails).
 //  { "kind": "order", "map": ..., "view": [lon, lat, zoom], "size": [w, h], "params": ["", "chunkbudget=1"],
 //    "max_early": 2, "min_labels": 8, "max_early_fresh": 2 }
 //      The map of the view before its labels (chunk_loader.mli, "Fetching"), with the
@@ -141,8 +165,9 @@ async function equivalence(cdp, su) {
     const a = await canvas(cdp, p1.sessionId);
     const e1 = await errorsOf(cdp, p1);
     await p1.detach();
-    // dash=0: the M6a renderer has no dashes (nor ornaments).
-    const p2 = await open(cdp, plan.base, `map=${su.map}&routing=0&layering=0&labels=0&dash=0&${view}`);
+    // dash=0, pattern=0, offset=0: the M6a renderer has no dashes (nor ornaments), nor
+    // area patterns, nor strokes beside their line.
+    const p2 = await open(cdp, plan.base, `map=${su.map}&routing=0&layering=0&labels=0&dash=0&pattern=0&offset=0&${view}`);
     const settled = await evaluate(cdp, p2.sessionId, '__map.settled(60000)');
     await evaluate(cdp, p2.sessionId, '__map.pixelStats() && 0');
     const st = await evaluate(cdp, p2.sessionId, '__map.stats()');
@@ -378,8 +403,158 @@ async function dashesAt(cdp, su, lon, lat, cs) {
   }
 }
 
+// A hatched area: share, period along the normal, and anchoring under a pan.
+async function patterns(cdp, su) {
+  report.push(`patterns: ${su.map}: a hatch of ${su.spacing_px} px at ${su.angle} degrees, ${(100 * su.share).toFixed(1)}% of the area`);
+  for (const zoom of su.zooms)
+    for (const dpr of su.dprs || [1]) {
+      const W = 400, H = 300, win = 100;
+      let lat, fill = null;
+      const grab = async (params, clon) => {
+        const page = await openPage(cdp, `${plan.base}?map=${su.map}&routing=0&labels=0&hud=0&${params}&view=${clon},${lat},${zoom}`,
+          { width: W, height: H, dpr, timeout_ms: 120000 });
+        if (page.state !== 'ready') { fail(`patterns z ${zoom} dpr ${dpr} ${params}: page not ready: ${page.state}`); return null; }
+        const s = page.sessionId;
+        if (!(await evaluate(cdp, s, '__map.settled(60000)'))) fail(`patterns z ${zoom} dpr ${dpr} ${params}: not settled`);
+        const img = await canvas(cdp, s);
+        const east = await evaluate(cdp, s, `__map.unproject(${W / 2 + su.pan_px}, ${H / 2})`);
+        const errs = await errorsOf(cdp, page);
+        if (errs.length) fail(`patterns z ${zoom} dpr ${dpr} ${params}: errors ${JSON.stringify(errs).slice(0, 300)}`);
+        await page.detach();
+        // The window's pixels (device pixels, y up from the canvas's bottom); the fill
+        // under the pattern: their most common colour without patterns.
+        const n = Math.round(win * dpr), x0 = Math.round(img.w / 2 - n / 2), y0 = Math.round(img.h / 2 - n / 2);
+        const at = (x, y) => 4 * ((y0 + y) * img.w + x0 + x);
+        if (!fill) {
+          const counts = new Map();
+          for (let y = 0; y < n; y++)
+            for (let x = 0; x < n; x++) {
+              const i = at(x, y), k = (img.px[i] << 16) | (img.px[i + 1] << 8) | img.px[i + 2];
+              counts.set(k, (counts.get(k) || 0) + 1);
+            }
+          const k = [...counts.entries()].reduce((a, b) => (b[1] > a[1] ? b : a))[0];
+          fill = [(k >> 16) & 255, (k >> 8) & 255, k & 255];
+        }
+        const blend = fill.map((f, i) => f * (1 - su.alpha) + su.colour[i] * su.alpha);
+        const full = Math.hypot(...blend.map((b, i) => b - fill[i]));
+        const cov = new Float64Array(n * n), mask = new Uint8Array(n * n);
+        let plain = 0;
+        for (let y = 0; y < n; y++)
+          for (let x = 0; x < n; x++) {
+            const i = at(x, y);
+            const d = Math.hypot(img.px[i] - fill[0], img.px[i + 1] - fill[1], img.px[i + 2] - fill[2]);
+            if (d <= 12) { plain++; mask[y * n + x] = 1; }
+            cov[y * n + x] = Math.min(1.5, d / full);
+          }
+        return { cov, mask, n, plain: plain / (n * n), east };
+      };
+      // The candidate view whose window is the most plain without patterns: the
+      // measures below are on its plain pixels (the mask) only, not on the paths and
+      // tracks across it.
+      let best = null;
+      for (const [vlon, vlat] of su.views) {
+        lat = vlat; fill = null;
+        const solid = await grab('pattern=0', vlon);
+        if (!solid) return;
+        if (!best || solid.plain > best.solid.plain) best = { solid, lon: vlon, lat: vlat, fill };
+        if (solid.plain >= 0.95) break;
+      }
+      const { solid, lon } = best;
+      lat = best.lat; fill = best.fill;
+      if (solid.plain < su.min_plain) { fail(`patterns z ${zoom} dpr ${dpr}: no view with a window plain at ${(100 * su.min_plain).toFixed(0)}% without patterns (best ${(100 * solid.plain).toFixed(0)}%): update the views`); continue; }
+      const a = await grab('', lon);
+      const b = await grab('', solid.east[0]);
+      if (!a || !b) return;
+      const { cov, n } = a, mask = solid.mask;
+      let sum = 0, cnt0 = 0;
+      for (let k = 0; k < n * n; k++) if (mask[k]) { sum += cov[k]; cnt0++; }
+      const mean = sum / cnt0;
+      // Along the hatch's normal (y up), from the window's centre, both ways: the rising
+      // edges on plain pixels (a gap in the mask resets), their spacing's median.
+      const th = (su.angle * Math.PI) / 180, nx = -Math.sin(th), ny = Math.cos(th);
+      const idx = (x, y) => Math.min(n - 1, Math.max(0, Math.round(y))) * n + Math.min(n - 1, Math.max(0, Math.round(x)));
+      const starts = [];
+      let prev = null;
+      for (let t = -0.7 * n; t <= 0.7 * n; t += 0.25) {
+        const x = n / 2 + t * nx, y = n / 2 + t * ny;
+        if (x < 0 || y < 0 || x > n - 1 || y > n - 1 || !mask[idx(x, y)]) { prev = null; continue; }
+        const v = cov[idx(x, y)] >= 0.5;
+        if (prev === false && v) starts.push(t);
+        prev = v;
+      }
+      const gaps = starts.slice(1).map((t, k) => t - starts[k]).sort((p, q) => p - q);
+      const period = gaps.length ? gaps[Math.floor(gaps.length / 2)] : NaN;
+      const expected = dpr * su.spacing_px * Math.pow(2, zoom - Math.round(zoom));
+      // The panned page: b(x) = a(x + shift), on the plain pixels.
+      const shift = Math.round(su.pan_px * dpr);
+      let diff = 0, cnt = 0;
+      for (let y = 0; y < n; y++)
+        for (let x = 0; x + shift < n; x++)
+          if (mask[y * n + x + shift]) { diff += Math.abs(b.cov[y * n + x] - cov[y * n + x + shift]); cnt++; }
+      diff /= cnt;
+      note(`z ${zoom} dpr ${dpr} at ${lon}, ${lat}: fill rgb(${fill.join(', ')}), plain at ${(100 * solid.plain).toFixed(0)}% with pattern=0; on those pixels: share ${(100 * mean).toFixed(1)}% (pattern ${(100 * su.share).toFixed(1)}%), ` +
+        `${starts.length} lines crossed, period ${period.toFixed(2)} px (pattern ${expected.toFixed(2)}); panned ${su.pan_px} px: mean difference ${diff.toFixed(3)}`);
+      if (!(Math.abs(mean - su.share) <= 0.3 * su.share)) fail(`patterns z ${zoom} dpr ${dpr}: share ${(100 * mean).toFixed(1)}%, expected ${(100 * su.share).toFixed(1)}%`);
+      if (!(Math.abs(period - expected) <= 0.1 * expected)) fail(`patterns z ${zoom} dpr ${dpr}: period ${period.toFixed(2)} px, expected ${expected.toFixed(2)}`);
+      if (!(diff < 0.04)) fail(`patterns z ${zoom} dpr ${dpr}: not anchored under a pan (mean difference ${diff.toFixed(3)})`);
+    }
+}
+
 // Simplification artefacts, measured: a coarse tier against the full data (the last
 // tier) at the same view, near the coarse tier's most detailed zoom.
+async function offsets(cdp, su) {
+  report.push(`offsets: ${su.map}: lanes ${su.ref_k} road widths ${su.px >= 0 ? '+' : ''}${su.px} px beside the road's centre`);
+  const W = 400, H = 300;
+  for (const ln of su.lines)
+    for (const zoom of su.zooms)
+      for (const dpr of su.dprs || [1]) {
+        const [lon, lat] = ln.view;
+        const what = `${ln.name} z ${zoom} dpr ${dpr}`;
+        const page = await openPage(cdp, `${plan.base}?map=${su.map}&routing=0&labels=0&hud=0&view=${lon},${lat},${zoom}`,
+          { width: W, height: H, dpr, timeout_ms: 120000 });
+        if (page.state !== 'ready') { fail(`offsets ${what}: page not ready: ${page.state}`); continue; }
+        const s = page.sessionId;
+        if (!(await evaluate(cdp, s, '__map.settled(60000)'))) fail(`offsets ${what}: not settled`);
+        const img = await canvas(cdp, s);
+        const errs = await errorsOf(cdp, page);
+        if (errs.length) fail(`offsets ${what}: errors ${JSON.stringify(errs).slice(0, 300)}`);
+        await page.detach();
+        // Across the line (its way's direction ln.angle degrees from east, counter-
+        // clockwise) through the centre, every 1/4 device pixel up to reach_px CSS
+        // pixels on each side, a few rows along it averaged: each sample weighted by its
+        // closeness to the lane's colour; per side, the weight and its centre.
+        const th = (ln.angle * Math.PI) / 180, tx = Math.cos(th), ty = Math.sin(th), nx = -ty, ny = tx;
+        const cx = img.w / 2, cy = img.h / 2;
+        const side = (sgn) => {
+          let w = 0, wt = 0;
+          for (const a of [-4, -2, 0, 2, 4])
+            for (let t = 0; t <= su.reach_px * dpr; t += 0.25) {
+              // Rows from the bottom (readPixels): y up is +row. The pixel containing the
+              // point (pixel i covers [i, i + 1]; rounding would read half a pixel off).
+              const x = Math.floor(cx + a * dpr * tx + sgn * t * nx), y = Math.floor(cy + a * dpr * ty + sgn * t * ny);
+              if (x < 0 || y < 0 || x >= img.w || y >= img.h) break;
+              const i = 4 * (y * img.w + x);
+              const d = Math.hypot(img.px[i] - su.colour[0], img.px[i + 1] - su.colour[1], img.px[i + 2] - su.colour[2]);
+              const c = Math.max(0, 1 - d / 120);
+              w += c; wt += c * t;
+            }
+          return { w: w / 5 / 4, at: w > 0 ? wt / w : NaN };
+        };
+        const left = side(1), right = side(-1);
+        // The road's width at the zoom (metres to pixels at the view's latitude), clamped.
+        const ppm = (256 * Math.pow(2, zoom)) / (2 * Math.PI * 6378137) / Math.cos((lat * Math.PI) / 180);
+        const width = Math.min(ln.ref.max_px, Math.max(ln.ref.min_px, ln.ref.metres * ppm));
+        const expected = dpr * (su.ref_k * width + su.px);
+        note(`${what} at ${lon}, ${lat}: road ${width.toFixed(2)} px; left ${left.at.toFixed(2)} (${left.w.toFixed(2)} px of lane), right ${right.at.toFixed(2)} (${right.w.toFixed(2)}), device px from the centre; expected ${expected.toFixed(2)} on ${ln.sides.join(' and ')}`);
+        for (const [name, v] of [['left', left], ['right', right]]) {
+          if (ln.sides.includes(name)) {
+            if (!(v.w >= 0.5 * dpr)) fail(`offsets ${what}: no lane on the ${name} (${v.w.toFixed(2)} px)`);
+            else if (!(Math.abs(v.at - expected) <= su.tolerance_px)) fail(`offsets ${what}: the ${name} lane at ${v.at.toFixed(2)} device px, expected ${expected.toFixed(2)}`);
+          } else if (!(v.w < 0.1)) fail(`offsets ${what}: a lane on the ${name} (${v.w.toFixed(2)} px), expected none`);
+        }
+      }
+}
+
 async function tiers(cdp, su) {
   report.push(`tiers against the full data: ${su.map}`);
   for (const [name, lon, lat, zoom, tier] of su.views) {
@@ -532,6 +707,8 @@ try {
     else if (su.kind === 'compare') await compareAny(browser.cdp, su);
     else if (su.kind === 'tiers') await tiers(browser.cdp, su);
     else if (su.kind === 'dashes') await dashes(browser.cdp, su);
+    else if (su.kind === 'patterns') await patterns(browser.cdp, su);
+    else if (su.kind === 'offsets') await offsets(browser.cdp, su);
     else if (su.kind === 'order') await order(browser.cdp, su);
     else if (su.kind === 'fallback') await fallback(browser.cdp, su);
   }

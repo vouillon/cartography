@@ -1223,11 +1223,16 @@ let start_map hud url buf ~fetch_ms ~routing =
     | _, Some w -> Wasm w
   in
   (* dash=0: dashed layers drawn solid, ornaments left out; dashfit=0: no whole number of periods per
-     polyline (the pattern starts at each polyline's first point). *)
+     polyline (the pattern starts at each polyline's first point); pattern=0: no area
+     patterns; patband=B: their crossfade band at half levels (0: a jump); offset=0: no
+     strokes beside their line (cycle lanes, cliffs' ticks, reserves' bands). *)
   let renderer =
     Chunk_renderer.create ~decoder
       ~dashes:(match param "dash" with Some "0" -> false | _ -> true)
       ~dash_fit:(match param "dashfit" with Some "0" -> false | _ -> true)
+      ~patterns:(match param "pattern" with Some "0" -> false | _ -> true)
+      ?pattern_band:(Option.bind (param "patband") float_of_string_opt)
+      ~offsets:(match param "offset" with Some "0" -> false | _ -> true)
       gl m
   in
   (* M9: [casing=0] leaves road casings out (to measure their cost). *)
