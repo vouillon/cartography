@@ -29,6 +29,7 @@ type stats = {
   upload_bytes : int;
   bytes : int;
   used : float;
+  predrawn : int;
 }
 
 module Int_tbl = Hashtbl.Make (Int)
@@ -75,13 +76,34 @@ type t = {
   mutable drawer : (Js.Unsafe.any -> Js.Unsafe.any array -> unit) option;
   mutable requests : request list;  (** Not sent yet, last first. *)
   waiting : int Pair_tbl.t;  (** Images asked and not uploaded: their [seq]. *)
-  sent : ((int * string) * int * int) Int_tbl.t;
+  sent : slot Int_tbl.t;
       (** By [seq]: the key and place of each image asked. *)
   arrived : (int * int * int * Js.Unsafe.any) Queue.t;
       (** Images drawn, not uploaded yet: [seq], width, height, pixels. *)
   mutable seq : int;
   mutable remote_drawn : int;
+  (* Images the drawer drew before being asked (those of a result's labels, sent after
+     it): announced ([Coming]), then drawn, by key; and those a place was taken for
+     while they were coming, by key: their [seq] and when. *)
+  pre : pre Pair_tbl.t;
+  mutable pre_bytes : int;
+  promised : (int * float) Pair_tbl.t;
+  mutable predrawn : int;
+  mutable generation : int;  (** Times emptied. *)
+  mutable zeros : Typed_array.uint8Array Js.t;
 }
+
+and slot = {
+  key : int * string;
+  px : int;
+  py : int;
+  iw : int;
+  ih : int;
+  cw : int;
+  ch : int;  (** The rectangle cleared: the gutter and the shelf's height. *)
+}
+
+and pre = Coming | Drawn of int * int * Js.Unsafe.any
 
 and request = {
   r_seq : int;
@@ -185,6 +207,12 @@ let create ?rows ?(icons = [||]) gl styles =
     arrived = Queue.create ();
     seq = 0;
     remote_drawn = 0;
+    pre = Pair_tbl.create 256;
+    pre_bytes = 0;
+    promised = Pair_tbl.create 64;
+    predrawn = 0;
+    generation = 0;
+    zeros = new%js Typed_array.uint8Array 0;
   }
 
 let clear_canvas t =
@@ -205,6 +233,8 @@ let clear t =
   Pair_tbl.reset t.waiting;
   Int_tbl.reset t.sent;
   Queue.clear t.arrived;
+  Pair_tbl.reset t.promised;
+  t.generation <- t.generation + 1;
   t.requests <- [];
   t.shelves <- [];
   t.bottom <- 0;
@@ -228,6 +258,8 @@ let set_dpr t dpr =
       t.font <- "";
       t.ah <- h
     end;
+    Pair_tbl.reset t.pre;
+    t.pre_bytes <- 0;
     reset t;
     true
   end
@@ -406,14 +438,14 @@ let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
    scaled to it) and the halo on both sides and a pixel of margin, as texts. *)
 let icon_key i = (-1 - i, "")
 
-let icon_pixel_size t i =
-  let ic = t.icons.(i) in
+let icon_size ~dpr (ic : Map_manifest.icon) =
   let s =
     int_of_float
-      (Float.ceil
-         ((ic.icon_px *. t.dpr) +. (2. *. ic.icon_halo_px *. t.dpr) +. 2.))
+      (Float.ceil ((ic.icon_px *. dpr) +. (2. *. ic.icon_halo_px *. dpr) +. 2.))
   in
   (s, s)
+
+let icon_pixel_size t i = icon_size ~dpr:t.dpr t.icons.(i)
 
 let icon_path paths (icons : Map_manifest.icon array) i =
   match paths.(i) with
@@ -471,25 +503,57 @@ let rasterise_icon t i ~x0 ~y0 ~sh (w, h) =
 
 (* ---- Drawing elsewhere (the label worker) ---- *)
 
-(* An image asked of the drawer: its place kept, uploaded when it comes back. *)
-let ask t key (s : shelf) ~x ~y ~w ~h ~icon ~text ~font ~halo =
+(* A place waiting for its image (asked, or coming): uploaded when it is there. *)
+let register t key (s : shelf) ~x ~y ~w ~h =
   let cw, ch = clear_size t ~x0:x ~y0:y ~sh:s.sh w in
   t.seq <- t.seq + 1;
   Pair_tbl.replace t.waiting key t.seq;
-  Int_tbl.replace t.sent t.seq (key, x, y);
+  let sl = { key; px = x; py = y; iw = w; ih = h; cw; ch } in
+  Int_tbl.replace t.sent t.seq sl;
+  (t.seq, sl)
+
+let request t (seq, sl) =
+  let cls, text = sl.key in
+  let icon, font, halo =
+    if cls < 0 then (-1 - cls, "", 0.)
+    else (-1, font t cls, t.styles.(cls).halo_px *. t.dpr)
+  in
   t.requests <-
     {
-      r_seq = t.seq;
+      r_seq = seq;
       r_icon = icon;
       r_text = text;
       r_font = font;
       r_halo = halo;
-      r_w = w;
-      r_h = h;
-      r_cw = cw;
-      r_ch = ch;
+      r_w = sl.iw;
+      r_h = sl.ih;
+      r_cw = sl.cw;
+      r_ch = sl.ch;
     }
     :: t.requests
+
+(* An image the drawer drew in advance is [w + 1] by [h] (the gutter, not the shelf's
+   height: it does not know the place). *)
+let fits_pre sl bw bh = bw = sl.iw + 1 && bh = sl.ih
+
+(* The image of [key], given a place: drawn in advance (queued for upload), coming
+   (waited for), else asked of the drawer. *)
+let obtain t key s ~x ~y ~w ~h =
+  let ((seq, sl) as r) = register t key s ~x ~y ~w ~h in
+  match Pair_tbl.find_opt t.pre key with
+  | Some (Drawn (bw, bh, buf)) when fits_pre sl bw bh ->
+      Pair_tbl.remove t.pre key;
+      t.pre_bytes <- t.pre_bytes - (4 * bw * bh);
+      t.predrawn <- t.predrawn + 1;
+      Queue.add (seq, bw, bh, buf) t.arrived
+  | Some Coming ->
+      Pair_tbl.remove t.pre key;
+      Pair_tbl.replace t.promised key (seq, now ())
+  | Some (Drawn (bw, bh, _)) ->
+      Pair_tbl.remove t.pre key;
+      t.pre_bytes <- t.pre_bytes - (4 * bw * bh);
+      request t r
+  | None -> request t r
 
 let set_drawer t d =
   t.drawer <- d;
@@ -498,7 +562,31 @@ let set_drawer t d =
 let waiting t = Pair_tbl.length t.waiting
 let is_waiting t ~cls text = Pair_tbl.mem t.waiting (cls, text)
 
+(* An image announced and not come within [promise_ms] (it should follow its result at
+   once) is asked. *)
+let promise_ms = 1000.
+
 let send t =
+  if Pair_tbl.length t.promised > 0 then begin
+    let time = now () in
+    let late =
+      Pair_tbl.fold
+        (fun key (seq, at) l ->
+          if time -. at >. promise_ms then (key, seq) :: l else l)
+        t.promised []
+    in
+    List.iter
+      (fun (key, seq) ->
+        Pair_tbl.remove t.promised key;
+        match Int_tbl.find_opt t.sent seq with
+        | Some sl
+          when Option.equal Int.equal
+                 (Pair_tbl.find_opt t.waiting key)
+                 (Some seq) ->
+            request t (seq, sl)
+        | _ -> ())
+      late
+  end;
   match (t.drawer, t.requests) with
   | Some f, (_ :: _ as l) ->
       let l = Array.of_list (List.rev l) in
@@ -587,6 +675,81 @@ let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
       |],
     Array.append [| Js.Unsafe.inject out##.buffer |] bufs )
 
+(* Images drawn in advance (Label_worker: a result's, after it): announced first, keys
+   [ecls]/[etexts] (an icon [i]: [-1 - i], ""), then drawn, keys [icls]/[itexts] with
+   [rects]/[bufs] as {!draw_batch} gives them. An image whose place was taken while it
+   was coming is queued for upload; the others are kept (at most [pre_max_bytes]: past
+   that, those kept are dropped, and asked if needed). *)
+let pre_max_bytes = 32 lsl 20
+
+let keys_of (d : Js.Unsafe.any) cls_f texts_f =
+  let cls : Typed_array.int32Array Js.t = Js.Unsafe.get d (Js.string cls_f)
+  and texts : Js.js_string Js.t Js.js_array Js.t =
+    Js.Unsafe.get d (Js.string texts_f)
+  in
+  Array.init cls##.length (fun i ->
+      ( int_of_float (Js.float_of_number (Typed_array.unsafe_get cls i)),
+        Js.to_string
+          (Js.Optdef.get (Js.array_get texts i) (fun () -> Js.string "")) ))
+
+let present (d : Js.Unsafe.any) f =
+  Js.Optdef.test (Js.Unsafe.get d (Js.string f) : Js.Unsafe.any Js.Optdef.t)
+
+let offer t (d : Js.Unsafe.any) =
+  if Js.float_of_number (Js.Unsafe.get d (Js.string "dpr")) =. t.dpr then begin
+    if present d "ecls" then
+      Array.iter
+        (fun key ->
+          if not (Pair_tbl.mem t.entries key || Pair_tbl.mem t.pre key) then
+            Pair_tbl.replace t.pre key Coming)
+        (keys_of d "ecls" "etexts");
+    if present d "icls" then begin
+      let keys = keys_of d "icls" "itexts" in
+      let rects : Typed_array.float64Array Js.t =
+        Js.Unsafe.get d (Js.string "rects")
+      and bufs : Js.Unsafe.any Js.js_array Js.t =
+        Js.Unsafe.get d (Js.string "bufs")
+      in
+      Array.iteri
+        (fun i key ->
+          let g j =
+            int_of_float
+              (Js.float_of_number (Typed_array.unsafe_get rects ((3 * i) + j)))
+          in
+          let bw = g 1 and bh = g 2 in
+          let buf =
+            Js.Optdef.get (Js.array_get bufs i) (fun () ->
+                Js.Unsafe.inject Js.null)
+          in
+          match Pair_tbl.find_opt t.promised key with
+          | Some (seq, _) -> (
+              Pair_tbl.remove t.promised key;
+              match Int_tbl.find_opt t.sent seq with
+              | Some sl when fits_pre sl bw bh ->
+                  t.predrawn <- t.predrawn + 1;
+                  Queue.add (seq, bw, bh, buf) t.arrived
+              | Some sl -> request t (seq, sl)
+              | None -> ())
+          | None ->
+              (match Pair_tbl.find_opt t.pre key with
+              | Some (Drawn (w, h, _)) ->
+                  t.pre_bytes <- t.pre_bytes - (4 * w * h)
+              | _ -> ());
+              if Pair_tbl.mem t.entries key then Pair_tbl.remove t.pre key
+              else begin
+                Pair_tbl.replace t.pre key (Drawn (bw, bh, buf));
+                t.pre_bytes <- t.pre_bytes + (4 * bw * bh)
+              end)
+        keys;
+      if t.pre_bytes > pre_max_bytes then begin
+        Pair_tbl.filter_map_inplace
+          (fun _ p -> match p with Drawn _ -> None | Coming -> Some Coming)
+          t.pre;
+        t.pre_bytes <- 0
+      end
+    end
+  end
+
 let receive t (d : Js.Unsafe.any) =
   let rects : Typed_array.float64Array Js.t =
     Js.Unsafe.get d (Js.string "rects")
@@ -617,33 +780,60 @@ let upload_arrived t ~max_bytes =
     let seq, cw, ch, buf = Queue.pop t.arrived in
     match Int_tbl.find_opt t.sent seq with
     | None -> ()
-    | Some (key, x, y) -> (
+    | Some sl -> (
         Int_tbl.remove t.sent seq;
-        match Pair_tbl.find_opt t.waiting key with
+        match Pair_tbl.find_opt t.waiting sl.key with
         | Some s when s = seq ->
-            Pair_tbl.remove t.waiting key;
+            Pair_tbl.remove t.waiting sl.key;
             if cw > 0 && ch > 0 then begin
               if !n = 0 then gl##bindTexture gl##._TEXTURE_2D_ t.texture;
+              let sub x y w h (px : Typed_array.uint8Array Js.t) =
+                ignore
+                  (Js.Unsafe.meth_call gl "texSubImage2D"
+                     [|
+                       Js.Unsafe.inject gl##._TEXTURE_2D_;
+                       num 0.;
+                       num (float x);
+                       num (float y);
+                       num (float w);
+                       num (float h);
+                       Js.Unsafe.inject gl##._RGBA;
+                       Js.Unsafe.inject gl##._UNSIGNED_BYTE_;
+                       Js.Unsafe.inject px;
+                     |]
+                    : Js.Unsafe.any)
+              in
               let px =
                 new%js Typed_array.uint8Array_fromBuffer (Js.Unsafe.coerce buf)
               in
-              ignore
-                (Js.Unsafe.meth_call gl "texSubImage2D"
-                   [|
-                     Js.Unsafe.inject gl##._TEXTURE_2D_;
-                     num 0.;
-                     num (float x);
-                     num (float y);
-                     num (float cw);
-                     num (float ch);
-                     Js.Unsafe.inject gl##._RGBA;
-                     Js.Unsafe.inject gl##._UNSIGNED_BYTE_;
-                     Js.Unsafe.inject px;
-                   |]
-                  : Js.Unsafe.any);
-              bytes := !bytes + (4 * cw * ch);
+              if cw = sl.cw && ch = sl.ch then sub sl.px sl.py cw ch px
+              else begin
+                (* Drawn in advance ([w + 1] by [h]): its columns that fit the place
+                   (the gutter, unless at the atlas's edge), then the shelf's height
+                   below it cleared. *)
+                let w = min cw sl.cw in
+                let row_length v =
+                  ignore
+                    (Js.Unsafe.meth_call gl "pixelStorei"
+                       [|
+                         Js.Unsafe.get gl (Js.string "UNPACK_ROW_LENGTH");
+                         num (float v);
+                       |]
+                      : Js.Unsafe.any)
+                in
+                if w < cw then row_length cw;
+                sub sl.px sl.py w (min ch sl.ch) px;
+                if w < cw then row_length 0;
+                if sl.ch > ch then begin
+                  let n = 4 * sl.cw * (sl.ch - ch) in
+                  if t.zeros##.length < n then
+                    t.zeros <- new%js Typed_array.uint8Array n;
+                  sub sl.px (sl.py + ch) sl.cw (sl.ch - ch) t.zeros
+                end
+              end;
+              bytes := !bytes + (4 * sl.cw * sl.ch);
               t.uploads <- t.uploads + 1;
-              t.upload_bytes <- t.upload_bytes + (4 * cw * ch)
+              t.upload_bytes <- t.upload_bytes + (4 * sl.cw * sl.ch)
             end;
             t.remote_drawn <- t.remote_drawn + 1;
             incr n
@@ -677,7 +867,7 @@ let get_icon t i =
           Pair_tbl.replace t.entries k ({ x; y; w; h }, s);
           s.keys <- k :: s.keys;
           s.stamp <- t.pass;
-          ask t k s ~x ~y ~w ~h ~icon:i ~text:"" ~font:"" ~halo:0.;
+          obtain t k s ~x ~y ~w ~h;
           None
       | Some (s, x, y) ->
           let t0 = now () in
@@ -717,8 +907,7 @@ let get t ~cls text =
           Pair_tbl.replace t.entries k ({ x; y; w; h }, s);
           s.keys <- k :: s.keys;
           s.stamp <- t.pass;
-          ask t k s ~x ~y ~w ~h ~icon:(-1) ~text ~font:(font t cls)
-            ~halo:(t.styles.(cls).halo_px *. t.dpr);
+          obtain t k s ~x ~y ~w ~h;
           None
       | Some (s, x, y) ->
           let t0 = now () in
@@ -798,4 +987,7 @@ let stats t =
     upload_bytes = t.upload_bytes;
     bytes = 4 * t.aw * t.ah;
     used = float t.bottom /. float t.ah;
+    predrawn = t.predrawn;
   }
+
+let generation t = t.generation
