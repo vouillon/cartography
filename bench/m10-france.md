@@ -11428,7 +11428,11 @@ again after the fix below (the machine busier: frames of 0.3 to 1.5 s): worker o
 / 17.3 and 0.9 / 9.2 before, 5.1 / 13.4 and 1.4 / 8.4 after; worker on, 0.9 / 4.1 and 0.7
 / 3.2 before, 0.8 / 3.5 and 0.7 / 3.1 after. No visible regression; the zoom's median
 without the worker 0.5 to 1.2 ms higher in three of the four pairs, the same in the
-fourth. Over both runs the atlas was
+fourth. The page's own placement jobs (worker off,
+`paris-pan`): 24 and 19 jobs before, 16 and 17 after; their work 26 and 32 ms p50 (50
+and 59 p95) before, 40 and 37 (76 and 83) after, sliced over 6 to 7 frames before, 9
+after (p50): about 25 to 50% more work a job, spread over more frames (the frame's label
+CPU unchanged, above); with the worker, none on the page. Over both runs the atlas was
 emptied 1 to 2 times on the zoom path after, 0 to 3 before; shelves evicted 1 to 13
 after, 5 to 12 before.
 
@@ -11441,3 +11445,10 @@ counted overlapping at the new step (Luxembourg, the city's name and the
 numbers' test against a point of interest): 0 pairs in 8 runs, both paths. The browser
 figures above were taken before the fix, on settled views, where the pass does not run;
 the `paris-zoom` benchmark was run again after it (below).
+
+**Checked since**: the client's placement after the smoke test's zoom-out (Luxembourg,
+`__map.labelDump()`, names with newlines written `\n`) placed again natively
+(`test_label_kept replay`): 0 steps or chains differ, two boxes a point of interest. A
+word ending with a hyphen and longer than a line, followed by another word, made an
+empty line ("Informations-", "", " und"): fixed (no name of the central Paris table is
+affected, so the measures above stand), with cases in `test_labels`.

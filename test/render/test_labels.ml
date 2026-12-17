@@ -1706,6 +1706,12 @@ let test_wrap () =
       ( "Institut Supérieur du Management Public et Politique",
         "Institut Supérieur\ndu Management\nPublic et Politique" );
       ("", "");
+      (* A word ending with a hyphen, longer than a line, then another word; a name
+         ending with a hyphen. *)
+      ( "Informations- und Beratungsstelle",
+        "Informations-\nund\nBeratungsstelle" );
+      ("Supercalifragilistic-", "Supercalifragilistic-");
+      ("Auberge Bistro-", "Auberge\nBistro-");
     ]
   in
   let bad =

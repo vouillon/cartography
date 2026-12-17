@@ -600,7 +600,9 @@ let wrap_at ~chars text =
     List.iter
       (fun (p, last) ->
         let l = utf8_length p in
-        if Buffer.length b = 0 then begin
+        (* The empty piece after a word's final hyphen: no break for it. *)
+        if l = 0 then ()
+        else if Buffer.length b = 0 then begin
           Buffer.add_string b p;
           cur := l
         end
