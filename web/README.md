@@ -2089,8 +2089,9 @@ without it); the latter property also by `test_chunks` on Monaco and Liechtenste
 
 **Landmarks** (December 17, 2026): the Opéra Garnier was not shown from 15.75 to
 17.25, Notre-Dame de Paris below 16.25 (reported as disappearing when zooming out).
-Traced step by step (`test_label_kept trace`, Île-de-France map, views of 1280×800): from
-15.75 to 17.25 the Opéra's name, on the right of its icon, ran over the name of the rue
+Traced step by step (`test_label_kept trace`, Île-de-France map, views of 1280×800, the
+texts' widths approximated: see below for the browser's, with which the Opéra fits at no
+step below 17.5): from 15.75 to 17.25 the Opéra's name, on the right of its icon, ran over the name of the rue
 Halévy, a label of the first chain, which comes first; under the cathedral, the names of
 the quais and of the rue Saint-Louis-en-l'Île up to 16, "Paris" and a neighbourhood's
 below. Two changes:
@@ -2109,8 +2110,8 @@ below. Two changes:
   `16 log2` of its area in square Mercator metres, at most 499 (within its rank): a large
   building passes up to six ranks of its group, never a group (group 1 spans 782,000 to
   806,500, group 2 669,000 to 706,500). The Opéra (10,200 square metres) comes before the
-  "Bibliothèque-Musée de l'Opéra", a node inside it that the hysteresis kept in its room
-  once the rue Halévy no longer took it, and passes 795,000; still after the station
+  "Bibliothèque-Musée de l'Opéra", a node inside it (which, with the approximated widths,
+  the hysteresis kept in its room), and passes 795,000; still after the station
   nodes (Auber); a supermarket of 4,000 square metres stays after a pharmacy node. The
   1,500·log2(area / 250) term up to 9,000 proposed gave about the same drops with four
   times as many points of interest refused by a kept label of another class, and puts
@@ -2128,7 +2129,7 @@ the cathedral earlier in the browser**: the Opéra is shown from 17.5, the cathe
 16.25, as before. The Opéra never fits below 17.5 (at 14 and 14.25 the neighbourhood
 "Opéra" and the boulevard Haussmann are in its way, at 14.5 and 14.75 the Paradox Museum,
 kept, at 15 and 15.25 the station Auber, at 15.5 the rue Halévy and the Hôtel Moreau,
-from 15.75 the rues Halévy and Scribe), and the hold keeps only a landmark placed at the
+from 15.75 the rue Halévy, with the rue Scribe to 16.25, then Paris Story), and the hold keeps only a landmark placed at the
 step below. A first measure, with the texts' widths approximated (several percent too
 wide), had the Opéra placed at 14.75 or 15.5 and then held, from 15.5 without a gap: the
 client's placement dumped (`__map.labelDump()`) and placed again natively with the

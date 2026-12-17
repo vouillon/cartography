@@ -10743,6 +10743,10 @@ line, measured continuous by the suite `dashes`: inferred).
 
 ## Landmarks while zooming (December 17, 2026)
 
+(The measures of this section and the next approximated the texts' widths and do not
+predict the client: the Opéra was not shown below 17.5 in the browser. Corrected in
+"Landmarks: measured with the browser's widths" below.)
+
 Reported: the Opéra Garnier (`major_theatre`, group 1) not shown below zoom 17.5 (not at
 15.5 either), Notre-Dame de Paris (`major_place_of_worship`) below 16.25, shown at 17 next
 to "Tour Sud" and "Trésor de Notre-Dame" (suspected of taking its place).
@@ -10847,6 +10851,10 @@ with this change and with d341e80 alike (run by hand only; `dune test` runs Mona
 Liechtenstein).
 
 ## Landmarks: the changes apart (December 17, 2026, later)
+
+(The texts' widths approximated here: the Opéra and Notre-Dame columns, and the
+measures, do not predict the client; corrected in "Landmarks: measured with the
+browser's widths" below.)
 
 The street names lost by the landmarks' hold above were too many for what the cathedral
 gained. Each change apart and in pairs, and variants, with the same native measures:
@@ -10977,7 +10985,8 @@ and 17), 0 steps differing, with the browser's widths; with this program's width
 at 14 and 14.25 the neighbourhood "Opéra" and the boulevard Haussmann (first chain); at
 14.5 and 14.75 the Paradox Museum (796,500, kept); at 15 the boulevard des Italiens and
 the station Auber (800,500); at 15.25 Auber; at 15.5 the rue Halévy and the Hôtel
-Moreau; from 15.75 the rues Halévy and Scribe.
+Moreau; from 15.75 to 16.25 the rues Halévy and Scribe; from 16.5 to 17.25 the rue
+Halévy and Paris Story (787,500, an attraction).
 
 The fix is in the tool: `WIDTHS_FILE` gives `test_label_kept` the browser's widths
 (`test_label_kept widths DUMP...` from dumps of the client; collected here at the 18
@@ -10988,7 +10997,8 @@ The measures again, with the browser's widths: the Île-de-France map of p12 (th
 term built in), `vanish` and `count` as above, the Opéra and the cathedral from `trace`
 in a fresh view of 900×600 at each quarter zoom from 14.5 to 18 (the zooms where the
 label is placed). `base` is without the hold and with the size term of before, computed
-back from the map's priorities (the map of p10 is no longer readable by the client);
+back from the map's priorities (the browser's widths were collected on the map of p12
+only: the collection on the map of p10 timed out);
 `c` without the hold; `final` the code as committed (the hold from 15.75, landmarks from
 795,000); `f0` the hold from the chain's least zoom, `all` landmarks from 750,000 (b of
 the table above); variants not committed: `elig`, the line labels avoid the boxes of
@@ -11030,7 +11040,8 @@ Read:
   from 15.5) is wrong on both landmarks.
 - Only holding the room of the landmarks not yet placed brings them earlier: with every
   eligible landmark, the Opéra and the cathedral from 15.75 (checked in the browser for
-  `ways`: both shown at every quarter from 15.75 to 18, none at 15.5, as predicted), at
+  `ways`: both shown at every zoom taken from 15.75 to 18, by quarters to 17.5 then 18,
+  none at 15.5, as predicted), at
   the cost of 13% (`greedy-ways`) to 30% (`elig`) of the street names at zoom 16, and 3 to 11%
   more drops of group 2. Of the landmarks whose room is held, about a quarter are not
   placed at the step (other points of interest or the first chain's places and areas
