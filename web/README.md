@@ -2004,15 +2004,62 @@ typed arrays are transferred, not copied. The worker forgets a chunk's rows when
 the chunk and tells the page (`dropped`). A view message is sent only when the set, the
 zoom, the pages, the ratio or the atlas height change.
 
-**Staleness.** Each view message bumps a generation (sent back with each result, not used
-by the page yet); the worker works in slices of 8 ms,
+**Staleness.** Each view message bumps a generation (sent back with each result); the
+worker works in slices of 8 ms,
 yielding with a `MessageChannel` message to itself so the page's messages are read
 between slices. A result is for a set and a step: the page shows it if its step is the
 view's (and its ratio), whatever its set, as the main thread keeps showing the old set's
 labels until the new set's are placed; it counts as settled only once the view's set is
 shown at the view's step. The worker starts a new set once all its chunks are read, and
 places the step of the latest zoom. Requests none of whose chunks the set still wants are
-aborted.
+aborted. The page keeps only the latest result: one replaced before a frame takes it costs
+its candidates' registration only (the labels are looked up when taken); a result of
+before a change of ratio or atlas height is dropped (`stale`).
+
+**Within the frame.** A result's candidates are read lazily (only those near the view
+become `Label_place` candidates); the step is applied as on the main thread. The text
+atlas's images are drawn by the worker (`Text_atlas.set_drawer`): the page packs them,
+marks them by pass and evicts as before, asks the worker for each new image (its place
+taken), and uploads the pixels that come back (`texSubImage2D`, at most 1 MB a frame);
+an image appears once uploaded (the label fades in then). The worker draws on an
+`OffscreenCanvas` with the same calls and font strings. Measured on Paris and
+Luxembourg zooms (phone viewport, 2.625): the canvas draws a text when it is read, 2 to
+8 ms each, and that was nearly all the page's label time in its long frames (up to 30 ms
+in a frame against a 4 ms budget: the budget is checked between texts, and the drawing
+happens at the read every four texts). With the worker drawing, the page's label time per
+frame is at most 2.6 to 5 ms (unthrottled), and its frames no longer drop more than the
+main thread's (`bench/m10-france.md`). `labelworkerdraw=0` keeps the drawing on the page
+(then the raster budget is the frame's and the canvas is read after each image). The
+worker's images differ from the page's in a few pixels (14 to 174 of a 1080×2400
+screenshot, by at most 34 of 255; with `labelworkerdraw=0`, none): the same calls, so
+probably the worker's canvas antialiasing some glyph edges differently (not investigated
+further); the labels and their places are the same.
+
+**Fallback.** If the worker cannot start (no `Worker`, its script fails to load or its
+`init` throws; 5 s to start), throws later (an `error` event), or stops answering (the
+page pings it after 1 s of silence while it waits for labels or images, and gives up 2 s
+later), the page terminates it, reports it (`Gl.report`), and places the labels itself from then
+on: the loader fetches the label chunks again, the atlas is emptied (the page draws its
+images again) and what was shown stays until the page's own placement replaces it.
+`labelworkerfail=start|init|crash|silent[:N]` (tests) makes the worker fail at start, at
+init, by throwing at the N-th result's next set, or by going silent after N results (it
+still draws the images asked for); the hook
+`labelWorkerKill()` terminates it as if it had died (`web/test/chunks.sh`, suite
+`fallback`: on-screen labels then those of a page without the worker).
+
+**Loader order.** The page sends the view's label chunks once the view's geometry is
+requested (its pages loaded, every geometry chunk of the view and of tier 0 requested or
+loaded: `Chunk_loader.label_request`), and the worker reads them once the page has the
+view's geometry (`mapOk`), or 500 ms after the page lost it (`labelworkerhold=MS`), so
+that a chunk that fails or a long pan does not keep the labels away. The main thread's
+loader does the same (`Chunk_loader`): the view's label chunks are requested once its
+geometry is loaded, or 500 ms after it stopped being; on a fresh page it also waits
+for the pages of the view's geometry (the label sets' chunk records are in the manifest
+since manifest 12, known before the geometry's pages).
+
+**Start-up.** The worker is started with the page (`labelworkerearly=0`: when the map
+starts), in parallel with the manifest's fetch; `labelworkerjs=1` starts the js build
+of the worker under the wasm page.
 
 **Offline.** The worker gets a `MessagePort` to the store worker (`Store.port`, the
 store worker's `port` operation): it reads stored chunks there (16 at a time) and fetches
@@ -2035,13 +2082,11 @@ counters (`labelWorkerResetMax()` restarts the largest handling time); the bench
 result counts `framesOver` (frame intervals over 1.05 refresh periods) and `cpuOver16`
 (frames of more than 16 ms of CPU).
 
-**Not done.** No fallback: if the worker cannot start, the page shows no labels. The
-service worker's shell list holds what the page loaded, not the worker's own scripts and
-wasm code (fetched by the worker): offline from a cold start, a page with `labelworker=1`
-would lack its worker (not tested). Chrome's CPU throttling does not apply to workers, so
-the throttled runs slowed the page only. The page handles a result in one task (the new
-candidates, then the step's items and their images): up to 12 ms at full speed, 39 ms
-with the page throttled 4×; not split. Contour labels stay on the page.
+**Not done.** Chrome's CPU throttling does not apply to workers, so throttled runs slow
+the page only. The page still lays out the items (the instance buffer, every frame of a
+zoom: curved labels follow the zoom) and handles the fades: measured, at most 1 to 5 ms in
+a frame of the zooms above. Contour labels stay on the page (their cost in
+`bench/m10-france.md`).
 
 ## Coded triangles (M6c)
 
@@ -2103,7 +2148,7 @@ read/decode/upload times, bytes fetched, GPU bytes cached, time to settled, canv
 pixel ratio, GPU, decoder, build and profile, visibility) is shown at the bottom of the
 page and left in `window.__map.benchResult`. With `benchdetail=1` the result also holds
 the run's timeline (`web/bench.mli`): every frame (`frameLog`: rAF stamp, callback entry,
-CPU ms), every main-thread task that handled chunks (`deliveryLog`: start, chunks, bytes,
+CPU ms, labels CPU ms), every main-thread task that handled chunks (`deliveryLog`: start, chunks, bytes,
 source, receive/evict/refill/total ms), every chunk read (`chunkLog`: start, chunk,
 position in its task, bytes, triangles, read/decode/upload ms and the `getError` part of
 the upload), the HTTP requests of the run (`requestLog`) and

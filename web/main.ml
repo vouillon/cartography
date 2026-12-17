@@ -129,15 +129,17 @@ let draw_scene app =
             Label_layer.update ll app.cam chunks;
             Option.iter
               (fun d ->
+                let t0 = now () in
                 (* Admit numbers as a batch, after both layers have arrived.
                    Otherwise the order in the shared atlas depends on I/O. *)
                 let candidates =
-                  if Relief.settled d && Option.is_some chunks then
+                  if Relief.settled d && Label_layer.labels_known ll chunks then
                     Relief.contours d app.frame app.cam
                   else []
                 in
                 Label_layer.set_contours ll app.cam candidates;
-                Relief.set_gaps d (Label_layer.contour_gaps ll app.cam))
+                Relief.set_gaps d (Label_layer.contour_gaps ll app.cam);
+                Label_layer.note_contour_ms ll (now () -. t0))
               app.relief;
             fun () -> Label_layer.draw ll app.cam)
           app.labels
@@ -686,7 +688,16 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             else
               match Bench.of_spec arg with
               | Ok (path, mode, frames) ->
-                  Promise.to_any (Bench.run (bench_env app) ?mode ?frames path)
+                  (* benchdetail=1 in the page's URL: the frame log too. *)
+                  let detail =
+                    Js.to_bool
+                      (Js.Unsafe.js_expr
+                         "new \
+                          URLSearchParams(location.search).get('benchdetail') \
+                          === '1'")
+                  in
+                  Promise.to_any
+                    (Bench.run (bench_env app) ?mode ?frames ~detail path)
               | Error e ->
                   Promise.to_any
                     (Promise.reject (Promise.error_of_exn (Failure e))))));
@@ -829,6 +840,10 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                            ("orderMs", s.order_ms);
                            ("chainMs", s.chain_ms);
                            ("decoded", float s.decoded);
+                           ("contourMs", s.contour_ms);
+                           ("contourMaxMs", s.contour_max_ms);
+                           ("contourTotalMs", s.contour_total_ms);
+                           ("contourFrames", float s.contour_frames);
                            ("jobCandidates", float (fst s.job_candidates));
                            ("jobPoiCandidates", float (snd s.job_candidates));
                          |]))));
@@ -840,6 +855,12 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                     | None -> Js.Unsafe.inject Js.null)));
           set "labelWorkerResetMax"
             (f (Js.wrap_callback (fun () -> Label_layer.remote_reset_max ll)));
+          (* Tests: the worker terminated as if it had died; every label of the step
+             shown, and the box of the items. *)
+          set "labelWorkerKill"
+            (f (Js.wrap_callback (fun () -> Label_layer.remote_kill ll)));
+          set "labelStep"
+            (f (Js.wrap_callback (fun () -> Label_layer.step_labels ll)));
           set "setLabels"
             (f
                (Js.wrap_callback (fun b ->
@@ -1176,6 +1197,20 @@ let start_pack hud url buf ~fetch_ms ~routing =
    it loads), for chunked maps; decoder=ocaml or bytes: the OCaml one. *)
 let tricodec : Tri_wasm.t option ref = ref None
 
+let js_build =
+  match Sys.backend_type with
+  | Other s -> String.equal s "js_of_ocaml"
+  | _ -> false
+
+(* The label worker compiled to JavaScript (labelworkerjs=1; the page's own target
+   otherwise; compared in bench/m10-france.md). *)
+let worker_js =
+  js_build || Option.equal String.equal (param "labelworkerjs") (Some "1")
+
+(* labelworker=1: the worker started with the page, before the manifest is known
+   (labelworkerearly=0: when the map starts, as before). *)
+let label_worker : Label_remote.pre option ref = ref None
+
 let start_map hud url buf ~fetch_ms ~routing =
   let t0 = now () in
   let m = Map_manifest.read (Pack_source.of_array_buffer buf) in
@@ -1243,27 +1278,31 @@ let start_map hud url buf ~fetch_ms ~routing =
              gl m)
   in
   if Option.is_none labels then Chunk_loader.set_labels loader false;
-  (* labelworker=1 (prototype, December 16, 2026): the label chunks fetched, decoded and
-     placed by a worker (label_worker.ml), the page drawing what it sends back;
-     labelworkercheck=1: the widths it measured measured again here and compared. *)
+  (* labelworker=1 (December 16, 2026): the label chunks fetched, decoded and placed by
+     a worker (label_worker.ml), the page drawing what it sends back (the page places
+     them itself if the worker fails); labelworkercheck=1: the widths it measured
+     measured again here and compared. *)
   (match (param "labelworker", labels) with
   | Some "1", Some ll ->
       Chunk_loader.set_remote_labels loader true;
-      let js =
-        match Sys.backend_type with
-        | Other s -> String.equal s "js_of_ocaml"
-        | _ -> false
-      in
       let r =
-        Label_remote.create ~manifest:buf m ~data_url ?store:!Offline.store ~js
+        Label_remote.create ?pre:!label_worker ~manifest:buf m ~data_url
+          ?store:!Offline.store ~js:worker_js ~fail:(param "labelworkerfail")
+          ?hold:(Option.bind (param "labelworkerhold") float_of_string_opt)
           ~on_change
           ~on_width:(Label_layer.seed_width ll)
-          ()
+          ~on_urls:Offline.add_shell_urls ()
       in
+      label_worker := None;
       Label_layer.set_check_widths ll
         (match param "labelworkercheck" with Some "1" -> true | _ -> false);
-      Label_layer.set_remote ll r ~source:(fun () ->
-          Chunk_loader.label_request loader)
+      Label_layer.set_remote_draw ll
+        (match param "labelworkerdraw" with Some "0" -> false | _ -> true);
+      Label_layer.set_remote ll r
+        ~source:(fun () -> Chunk_loader.label_request loader)
+        ~on_fallback:(fun () ->
+          Chunk_loader.set_remote_labels loader false;
+          on_change ())
   | _ -> ());
   let info =
     Printf.sprintf
@@ -1393,6 +1432,14 @@ let () =
     | Some m, _ -> (true, m)
     | None, p -> (false, Option.value p ~default:"data/monaco.pack")
   in
+  let is name v = Option.equal String.equal (param name) (Some v) in
+  if
+    chunked && is "labelworker" "1"
+    && (not (is "labels" "0"))
+    && not (is "labelworkerearly" "0")
+  then
+    label_worker :=
+      Label_remote.prestart ~js:worker_js ~fail:(param "labelworkerfail");
   let t0 = now () in
   let guard f x =
     try f x with
