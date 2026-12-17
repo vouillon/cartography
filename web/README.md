@@ -1737,6 +1737,22 @@ was decoded and sorted in the frame that took it: 50 to 280 ms at zoom 14 over P
 (`bench/m10-france.md`, "Label order on a change of chunks"). Steps computed are kept,
 so zooming back costs nothing. Labels fade in (200 ms) and out (150 ms). Everything is one draw call.
 
+**Zooming out below the step shown** (December 17, 2026). The labels of a step are
+placed apart at its zoom and stay apart above it; below it, until the view's step is
+shown, their anchors converge while they keep their size, and a fast zoom-out piled them
+up (Paris 18 to 14 in a third of a second: up to 886 labels drawn, 19,000 overlapping
+pairs a frame on average). So each layout below the step's zoom (by more than 0.02)
+takes the labels shown in the step's order and hides one whose box (as placed, with its
+padding) meets that of a label taken before it, or a line label whose path became
+shorter than its text: it fades out (150 ms), stops blocking the others and stays
+hidden until the next step replaces it, or fades in again if the zoom comes back above
+the step's. Icons go with their text. At or above the step's zoom nothing changes, so
+what a step shows settled is as before (`smoke.sh`: the detours, and a zoom-out of a
+level in one frame with no two labels drawn overlapping). Both paths (it is the page's
+layout); the pass takes 0.05 to 0.65 ms a frame on the laptop, 0.15 to 0.65 on the
+phone viewport throttled 4× (at most 2.9; `bench/m10-france.md`). `labelhide=0`: not
+hidden; `__map.labelOverlaps()`: the pairs of labels drawn that overlap on screen.
+
 **Labels near the view** (December 15, 2026). Only the labels of the step shown that are
 near the view have an item (what a drawn label needs: its fade, its image, its place in
 the vertex buffer): those centred within twice their half width of the box the images

@@ -23,9 +23,11 @@
     removes them). Never while panning. The work (measuring the texts, then the
     steps) is cut in slices of at most 4 ms per frame (a few candidates more; 12
     ms while no label is shown yet); what is shown stays until the view's step
-    is ready. Steps computed are kept for the set, so a zoom back shows them at
-    once. Labels that appear fade in (200 ms), those that disappear fade out
-    (150 ms) and no longer block others.
+    is ready, but below the zoom of the step shown, the labels that come too
+    close to one taken before them are hidden ({!set_hide}). Steps computed are
+    kept for the set, so a zoom back shows them at once. Labels that appear fade
+    in (200 ms), those that disappear fade out (150 ms) and no longer block
+    others.
 
     {b Invariant.} Once settled ({!settled}), the labels shown are step
     [floor ((zoom - base) / 0.25)] (base: the tier's least zoom less 0.5) of the
@@ -248,6 +250,25 @@ val set_remote_draw : t -> bool -> unit
 val set_remote_pre : t -> bool -> unit
 (** With the worker drawing, whether it draws a result's images with it, without
     being asked (default [true]). *)
+
+val set_hide : t -> bool -> unit
+(** Whether the labels shown are hidden when they come too close to one another
+    while the view is zoomed out below the zoom of the step shown, until the
+    view's step is shown (default [true]; [labelhide=0]: not). Nothing changes
+    at or above the step's zoom. *)
+
+type declutter_stats = {
+  hidden : int;  (** Labels hidden at the last layout. *)
+  declutters : int;  (** Layouts that hid labels (or checked). *)
+  declutter_ms : float;  (** The last one's time. *)
+  declutter_max_ms : float;
+}
+
+val declutter_stats : t -> declutter_stats
+
+val overlaps : t -> Camera.t -> int
+(** Pairs of labels drawn (those hidden apart) whose boxes, without their
+    padding, meet on screen (a check for tests: quadratic). *)
 
 val set_check_widths : t -> bool -> unit
 (** The widths the worker sends are measured again by the page and compared
