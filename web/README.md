@@ -1748,9 +1748,11 @@ shorter than its text: it fades out (150 ms), stops blocking the others and stay
 hidden until the next step replaces it, or fades in again if the zoom comes back above
 the step's. Icons go with their text. At or above the step's zoom nothing changes, so
 what a step shows settled is as before (`smoke.sh`: the detours, and a zoom-out of a
-level in one frame with no two labels drawn overlapping). Both paths (it is the page's
-layout); the pass takes 0.05 to 0.65 ms a frame on the laptop, 0.15 to 0.65 on the
-phone viewport throttled 4× (at most 2.9; `bench/m10-france.md`). `labelhide=0`: not
+two levels in one frame with no two labels drawn overlapping, not a test of the hiding
+itself: the new step may be shown within the two frames it waits). Both paths (it is the page's
+layout); the pass takes 0.05 to 0.65 ms a frame on average on the laptop, 0.15 to 0.65
+on the phone viewport throttled 4×, up to 2.3 to 2.9 ms in its worst frames there
+(`bench/m10-france.md`): not always under a millisecond. `labelhide=0`: not
 hidden; `__map.labelOverlaps()`: the pairs of labels drawn that overlap on screen.
 
 **Labels near the view** (December 15, 2026). Only the labels of the step shown that are
@@ -2092,11 +2094,13 @@ starts), in parallel with the manifest's fetch; `labelworkerjs=1` starts the js 
 of the worker under the wasm page. Placing the view's labels takes the worker about as
 long as the main thread's slices add up to (the same code, measuring the same texts):
 from the network, where the page's main thread is busy with the map, the worker's
-complete set of labels is on screen 55 to 100 ms sooner at three of four views (the
-same at Paris z14); from the store, where the main thread is idle and its slices run
+complete set of labels is on screen 25 to 100 ms sooner at three of four views (two
+runs of 3 rounds; at Paris z14 the same, or 60 ms sooner in one run); from the store, where the main thread is idle and its slices run
 back to back, 80 to 120 ms later at three of four views (the same at Paris z14): the
 worker is initialised when the page's own reads are done, then reads, prepares and
-places in turn what the page overlaps (`bench/m10-france.md`, December 17).
+places in turn what the page overlaps (`bench/m10-france.md`, December 17). On a
+jump to a fresh view of a warm page, the worker's complete set comes 25 to 40 ms sooner
+at Paris, 14 ms later at Luxembourg.
 `__map.labelWorker().timeline` (and `worker.timeline`) gives the first time of each step
 of the start (epoch ms): the page's `create`… `ready`, `inited`, `view`, `result`,
 `apply`, `images`, `upload`, the worker's `view`, `fetch`, `read`, `allRead`, `prep`,
