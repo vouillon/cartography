@@ -167,10 +167,12 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     # and evicts): its images drawn, no fallback.
     shots.append({'name': 'luxembourg-m9-evict-worker', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=200&labelworker=1',
                   'width': 800, 'height': 600, 'evals': [evict]})
-    # A zoom-out of a level in one frame, two frames later (the step of the new zoom not
-    # placed yet): the labels of the step shown that came too close hidden, no two labels
-    # drawn overlapping (Label_layer.set_hide); with labelhide=0, what they would be.
-    for sfx, extra in [('', ''), ('-worker', '&labelworker=1'), ('-nohide', '&labelhide=0')]:
+    # A zoom-out of a level in one frame, two frames later: no two labels drawn
+    # overlapping. With the worker, the step of the new zoom is not shown yet (its result
+    # takes longer): the labels of the step shown that came too close are hidden
+    # (Label_layer.set_hide; with labelhide=0, what they would be); the page's own path
+    # places the new step within these two frames here (steps kept, a 12 ms slice).
+    for sfx, extra in [('', ''), ('-worker', '&labelworker=1'), ('-worker-nohide', '&labelworker=1&labelhide=0')]:
         shots.append({'name': f'luxembourg-m9-zoomout{sfx}', 'query': f'{lux}&view=6.1290,49.6105,16.6{extra}',
                       'width': 800, 'height': 600, 'evals': [zoomout]})
     for z in ['14.02', '14.6']:

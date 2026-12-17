@@ -10622,3 +10622,69 @@ main path's slices cost nothing from the store because its thread is idle (its f
 times were not recorded in these runs; its work against its elapsed time says so);
 the share of the upload cap in the tail (from the per-frame samples: 31, 238 then 390
 images uploaded at 277, 291 and 307 ms in a Paris z17 run).
+
+## Labels hidden while zooming out below their step (December 17, 2026)
+
+Below the zoom of the step shown, until the view's step is shown, each layout hides
+the labels that come too close to one taken before them in the step's order, and line
+labels whose path became shorter than their text (`Label_layer.set_hide`; web/README.md,
+"Zooming out below the step shown"). Measured with `__map.bench` zoom-outs from a
+settled page (Paris 2.347, 48.859 from z18 to z14; Luxembourg 6.131, 49.611 from z17 to
+z13), the page's own path and the worker, with and without hiding (`labelhide=0`); each
+frame of the run (the warm-up's apart), the pairs of labels drawn whose boxes (without
+padding) meet on screen (`__map.labelOverlaps()`), the labels hidden and the pass's time.
+"Fast": 4 levels in 20 frames (a third of a second, a fling); "cold": the chunks
+emptied before the run (the bench's cold mode). 2 rounds, medians of the run's means;
+laptop 1280x800 at dpr 1 (load 1 to 2), phone viewport 412x915 at dpr 2.625 throttled
+4× (load 1 to 2).
+
+| zoom-out | path | overlapping pairs a frame, mean (max) | frames with overlaps | labels hidden (max) | pass ms, mean (max) |
+|---|---|---|---|---|---|
+| Paris fast, laptop | main, not hidden | 19,356 (77,726) | 93% | | |
+| | main | 0 (0) | 0% | 1570 | 0.36 (1.8) |
+| | worker, not hidden | 45 (620) | 18% | | |
+| | worker | 0 (0) | 0% | 300 | 0.22 (0.7) |
+| Luxembourg fast, laptop | main, not hidden | 0.5 (8) | 10% | | |
+| | main | 0 (0) | 0% | 24 | 0.22 (0.3) |
+| | worker, not hidden | 20 (238) | 25% | | |
+| | worker | 0 (0) | 0% | 139 | 0.12 (0.4) |
+| Paris fast cold, laptop | worker, not hidden | 92 (1279) | 35% | | |
+| | worker | 0 (0) | 0% | 612 | 0.26 (1.2) |
+| Luxembourg fast cold, laptop | worker, not hidden | 105 (1188) | 59% | | |
+| | worker | 0 (0) | 0% | 631 | 0.24 (1.2) |
+| Paris fast, phone 4× | main, not hidden | 8,665 (26,178) | 98% | | |
+| | main | 0 (0) | 0% | 831 | 0.63 (2.3) |
+| | worker, not hidden | 2.5 (42) | 20% | | |
+| | worker | 0 (0) | 0% | 22 | 0.53 (0.8) |
+| Luxembourg fast, phone 4× | main, not hidden | 445 (1390) | 62% | | |
+| | main | 0 (0) | 0% | 165 | 0.44 (2.9) |
+| Paris fast cold, phone 4× | worker, not hidden | 54 (769) | 35% | | |
+| | worker | 0 (0) | 0% | 230 | 0.44 (2.8) |
+| Luxembourg fast cold, phone 4× | worker, not hidden | 47 (579) | 63% | | |
+| | worker | 0 (0) | 0% | 294 | 0.43 (1.7) |
+
+At the bench's usual pace (4 levels in 2 s, or 1 s cold) the steps mostly keep up: at
+most 4 overlapping pairs a frame on average without hiding (86 at worst), none with it,
+the pass 0.05 to 0.65 ms a frame on average on the laptop (one frame of 12 ms in one
+run, with a layout of 22 ms: a collection, inferred), 0.1 to 0.4 on the phone viewport.
+The main path's cold runs drew almost no labels during the fling (its placement waits
+for the chunks), so nothing to hide. Settled views: no overlap at the end of any run,
+every page settled, no error.
+
+Screenshots mid-gesture (the canvas read at the first frame below z17, z16 and z15.5,
+or z16, z15 and z14.5): `osm-ng-scratch/v3/labelworker2/runs/zoomout3` (laptop) and
+`zoomout3-phone4x`, e.g. `paris-zoomout-18-14-fast-main-r0-z15.5.png` against
+`...-main-nohide-r0-z15.5.png` (115 labels drawn, 711 hidden, against 766 drawn and
+4535 overlapping pairs). The labels shown settled are unchanged: 0 pixels differ from
+before at Paris z14, z17, z19 and Luxembourg z17 (laptop and phone viewport), and
+`smoke.sh` checks the detours (the same labels) and a zoom-out of Luxembourg from z16.6
+to z15.6 in one frame, two frames later: no overlapping pair, main and worker. The check
+is weak on the main path, which shows the new step within those two frames there (its
+steps kept, 0 labels hidden); with the worker, 50 labels hidden, 29 drawn, none
+overlapping (with `labelhide=0` the run gave 0 overlapping pairs too, 39 drawn: the
+step had changed, or those hidden were street labels whose path became shorter than
+their text and boxes meeting only with their padding; not checked, not asserted).
+
+Not done: the pass runs at every layout below the step (no thinning to every 0.1 zoom:
+not needed at these costs); a label hidden does not come back while the zoom stays below
+the step, even where room returns.
