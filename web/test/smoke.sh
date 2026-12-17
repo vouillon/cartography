@@ -18,7 +18,8 @@
 # places: the settled placement depends on the view only); labels centred just outside
 # the view are drawn (their visible part; a regression check: the build grows label
 # chunk boxes by their labels' reach for the rarer case of a chunk beyond the margin);
-# one-way arrows drawn at z17.3 (at least 30, counted as shapes), none at z15.5;
+# one-way arrows drawn at z17.3 (at least 30, counted as shapes, at least 10 of them 8
+# pixels long or more), none at z15.5;
 # buildings fade in (none of their full colour at z14.02, plenty at 14.6); a small label
 # atlas (200 rows: each view fits, four do not) evicts shelves rather than being emptied,
 # also with the label worker drawing its images (labelworker=1).
@@ -107,17 +108,21 @@ def colour_count(h, tol):
             f"for (let i = 0; i < s.length; i += 4) if (Math.abs(s.charCodeAt(i) - {h >> 16}) <= {tol} && "
             f"Math.abs(s.charCodeAt(i + 1) - {(h >> 8) & 255}) <= {tol} && Math.abs(s.charCodeAt(i + 2) - {h & 255}) <= {tol}) n++; "
             f"return n; }})()")
-# [pixels, shapes]: the pixels of a colour and their connected shapes (8-neighbours) of at
-# least 3 pixels: one per arrow drawn (the arrows' antialiased cores).
+# [pixels, shapes, sizes]: the pixels of a colour and their connected shapes (8-neighbours)
+# of at least 3 pixels: one per arrow drawn (the arrows' antialiased cores); sizes: the
+# longer side of each shape's box, in pixels, sorted.
 def colour_shapes(h, tol):
     return (f"(() => {{ const c = __map.readCanvas(), s = atob(c.rgba), w = c.width, n = w * c.height, m = new Uint8Array(n); "
             f"let px = 0; for (let i = 0; i < n; i++) if (Math.abs(s.charCodeAt(4 * i) - {h >> 16}) <= {tol} && "
             f"Math.abs(s.charCodeAt(4 * i + 1) - {(h >> 8) & 255}) <= {tol} && Math.abs(s.charCodeAt(4 * i + 2) - {h & 255}) <= {tol}) {{ m[i] = 1; px++; }} "
-            "let shapes = 0; for (let i = 0; i < n; i++) if (m[i]) { let k = 0; const st = [i]; m[i] = 0; "
-            "while (st.length) { const j = st.pop(); k++; const x = j % w; "
+            "let shapes = 0; const sizes = []; for (let i = 0; i < n; i++) if (m[i]) { let k = 0; const st = [i]; m[i] = 0; "
+            "let x0 = w, x1 = 0, y0 = n, y1 = 0; "
+            "while (st.length) { const j = st.pop(); k++; const x = j % w, y = (j - x) / w; "
+            "x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); "
             "for (const d of [-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1]) { const q = j + d, qx = q % w; "
-            "if (q >= 0 && q < n && Math.abs(qx - x) <= 1 && m[q]) { m[q] = 0; st.push(q); } } } if (k >= 3) shapes++; } "
-            "return [px, shapes]; })()")
+            "if (q >= 0 && q < n && Math.abs(qx - x) <= 1 && m[q]) { m[q] = 0; st.push(q); } } } "
+            "if (k >= 3) { shapes++; sizes.push(Math.max(x1 - x0, y1 - y0) + 1); } } "
+            "return [px, shapes, sizes.sort((a, b) => a - b)]; })()")
 if os.path.exists(f'{site}/data/luxembourg.map'):
     lux = 'map=data/luxembourg.map&routing=0'
     for i, d in enumerate(detours):
@@ -130,6 +135,12 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     # narrower roads of d55c831 the arrows of this view cover 267 pixels instead of 357
     # (the check was more than 300), as many of them drawn (in screenshots of the maps
     # before and after, the same 23 shapes). 38 shapes on the maps of 2026-12-16.
+    # Their size (December 16, later): arrows 10 to 15 CSS pixels long with a shaft of
+    # 1.6 to 2.2 (Line_program), so that the arrow's full-colour core (shaft and head)
+    # is one shape about as long as the arrow where the shaft lies across pixels: at
+    # least 10 shapes 8 pixels long or more (16 of 39 measured under SwiftShader; with
+    # the arrows of before, 8 px long with a 1.3 px shaft whose core broke up, 1 of 38,
+    # most shapes being heads of 3 to 4 pixels).
     for z in ['17.3', '15.5']:
         shots.append({'name': f'luxembourg-m9-arrows-{z}', 'query': f'{lux}&view=6.1290,49.6105,{z}', 'width': 800,
                       'height': 600, 'evals': [colour_shapes(0x6c70d5, 10)]})
@@ -288,10 +299,12 @@ for r in d['results']:
             if not v: problems.append('no label centred just outside the view')
             print(f'     labels centred just outside the view: {v}')
         elif '-arrows-' in n:
-            px, shapes = v if isinstance(v, list) else (0, 0)
+            px, shapes, sizes = v if isinstance(v, list) else (0, 0, [])
+            long = sum(1 for x in sizes if x >= 8)
             if n.endswith('arrows-17.3') and not shapes >= 30: problems.append(f'arrows: {shapes} drawn ({px} pixels of their colour)')
+            if n.endswith('arrows-17.3') and not long >= 10: problems.append(f'arrows: {long} of {shapes} at least 8 pixels long (sizes {sizes})')
             if n.endswith('arrows-15.5') and (shapes > 0 or px > 30): problems.append(f'arrows at z15.5: {shapes} drawn ({px} pixels of their colour)')
-            print(f'     {shapes} arrows, {px} pixels of their colour')
+            print(f'     {shapes} arrows ({long} at least 8 pixels long), {px} pixels of their colour')
         else:
             if n.endswith('buildings-14.02') and (v or 0) > 50: problems.append(f'buildings at z14.02: {v} pixels')
             if n.endswith('buildings-14.6') and not (v or 0) > 5000: problems.append(f'buildings at z14.6: {v} pixels')

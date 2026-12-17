@@ -345,6 +345,10 @@ let free t c =
 
 (* ---- Drawing ---- *)
 
+(* The least width of a road (CSS pixels) whose one-way arrows are drawn: below, the
+   arrow's head would be a blob wider than the road. *)
+let arrow_min_px = 3.5
+
 let draw ?labels ?relief t (cam : Camera.t) passes =
   let gl = t.gl and m = t.manifest in
   let w = Float.round (cam.width *. cam.dpr)
@@ -382,9 +386,15 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     && (l.pass == Casing || l.pass == Inline)
     && Map_manifest.level l.bucket > 0
   in
-  (* Arrows about every 90 CSS pixels along a segment. *)
+  (* One-way arrows at least every 100 CSS pixels along a segment (more for the longer
+     arrows of wide roads: Line_program), none on roads narrower than
+     [arrow_min_px]. *)
   let arrows (l : Map_manifest.layer) =
-    if l.pass == Arrows then Some (90. *. cam.dpr, cam.dpr) else None
+    if l.pass == Arrows then Some (100. *. cam.dpr, cam.dpr) else None
+  in
+  let arrows_drawn (l : Map_manifest.layer) =
+    l.pass != Arrows
+    || Map_pack.width_px m.frame l.paint ~zoom:cam.zoom >=. arrow_min_px
   in
   (* Consecutive line layers of one class and pass with the same paint (a road's one-way
      and two-way buckets of a level): drawn as one, chunk by chunk, and as one call
@@ -417,6 +427,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           && cam.zoom >=. l.paint.min_zoom
           && List.memq l.kind t.kinds
           && (t.casing || l.pass != Casing)
+          && arrows_drawn l
           (* An ornament is drawn dashed or not at all (dash=0). *)
           &&
           match l.paint.dash with

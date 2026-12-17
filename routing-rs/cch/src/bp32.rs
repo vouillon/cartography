@@ -174,6 +174,60 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Values `i..i + n` of a stream of `count` values whose block offsets are
+/// `offsets` ([`blocks`], which checked the stream), each passed to `f` in
+/// order: each read alone (a 64-bit load at its first byte, a shift and a
+/// mask), without unpacking the blocks around it. An edge's points need a
+/// few values of a block of 32: unpacking the whole block, and zeroing the
+/// window and buffer of a [`Cursor`], cost several times more in wasm.
+#[inline]
+pub fn for_range(
+    bytes: &[u8],
+    offsets: &[u32],
+    count: usize,
+    i: usize,
+    n: usize,
+    mut f: impl FnMut(u32) -> Result<(), crate::Error>,
+) -> Result<(), crate::Error> {
+    let bad = || crate::Error::BadSection("BP32 range");
+    if i.checked_add(n).is_none_or(|e| e > count) {
+        return Err(bad());
+    }
+    let (mut j, end) = (i, i + n);
+    while j < end {
+        let b = j / 32;
+        let at = *offsets.get(b).ok_or_else(bad)? as usize;
+        let bw = *bytes.get(at).ok_or_else(bad)? as u32;
+        let last = end.min(32 * (b + 1));
+        if bw == 0 {
+            for _ in j..last {
+                f(0)?;
+            }
+        } else if bw > 32 {
+            return Err(bad());
+        } else {
+            let payload = at + 1;
+            let m = shared::mask(bw);
+            for v in j..last {
+                let bit = (v - 32 * b) * bw as usize;
+                let byte = payload + (bit >> 3);
+                let word = match bytes.get(byte..byte + 8) {
+                    Some(s) => u64::from_le_bytes(s.try_into().unwrap()),
+                    None => {
+                        let mut w = [0u8; 8];
+                        let s = bytes.get(byte..).ok_or_else(bad)?;
+                        w[..s.len()].copy_from_slice(s);
+                        u64::from_le_bytes(w)
+                    }
+                };
+                f(((word >> (bit & 7)) & m) as u32)?;
+            }
+        }
+        j = last;
+    }
+    Ok(())
+}
+
 /// Appends the zigzag LEB128 deltas of `values` (the first from 0) to `out`.
 pub fn encode_deltas(values: &[u32], out: &mut Vec<u8>) {
     let mut prev = 0i64;
@@ -268,9 +322,36 @@ mod tests {
         }
     }
 
+    /// [`for_range`] gives the decoded values over every range (i, n), the
+    /// whole stream included, and refuses a range past the end.
+    #[test]
+    fn ranges() {
+        let mut rng = Rng(13);
+        for n in (0..=97).chain([256, 300]) {
+            let v = values(&mut rng, n);
+            let mut s = Vec::new();
+            encode(&v, &mut s);
+            let off = blocks(&s, n).unwrap();
+            let step = if n > 100 { 7 } else { 1 };
+            for i in (0..=n).step_by(step) {
+                for m in (0..=n - i).step_by(step) {
+                    let mut got = Vec::new();
+                    for_range(&s, &off, n, i, m, |x| {
+                        got.push(x);
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert_eq!(got, v[i..i + m], "{n} values, {m} from {i}");
+                }
+                assert!(for_range(&s, &off, n, i, n - i + 1, |_| Ok(())).is_err());
+            }
+            assert!(for_range(&s, &off, n, usize::MAX, 2, |_| Ok(())).is_err());
+        }
+    }
+
     /// Truncated, extended and mutated streams, wrong counts: an error or
     /// some values, never a panic; the block walk refuses exactly what the
-    /// decoder refuses.
+    /// decoder refuses; so does a range read of the values ([`for_range`]).
     #[test]
     fn corrupt_streams() {
         let mut rng = Rng(11);
@@ -307,6 +388,21 @@ mod tests {
                 let all = d.unwrap();
                 for x in &all[i..count] {
                     assert_eq!(c.next_value().unwrap(), *x);
+                }
+                let mut got = Vec::new();
+                for_range(&s, &off, count, i, count - i, |x| {
+                    got.push(x);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(got, all[i..count]);
+            } else if count > 0 {
+                // Offsets of a valid stream of the same count against these
+                // bytes: errors or values, never a panic.
+                let mut good = Vec::new();
+                encode(&v[..n.min(count)], &mut good);
+                if let Ok(off) = blocks(&good, n.min(count)) {
+                    let _ = for_range(&s, &off, n.min(count), 0, n.min(count), |_| Ok(()));
                 }
             }
         }

@@ -20,6 +20,15 @@
       (benches, waste baskets, post boxes, defibrillators...), information
       boards, unnamed memorials and the like are not points of interest here.
 
+    {b Attractions.} [tourism=attraction] says that a place is worth a visit,
+    not what it is, so it does not give the icon when a more precise category
+    matches (Notre-Dame de Paris is a place of worship and an attraction). It
+    promotes the place to group 1 instead: a place of worship, theatre, library,
+    gallery, manor, tower or memorial that is also an attraction is in a group 1
+    twin of its category ([major_theatre]...), with the same icon. A place with
+    no other category, or whose category has no twin (a restaurant), is an
+    [attraction].
+
     {b Names.} A point of interest is drawn with its [name]. Without one, it is
     dropped, but for a few categories drawn as an icon alone ([unnamed]):
     toilets, drinking water, cash machines and public parkings ([access] not

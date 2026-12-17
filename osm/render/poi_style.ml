@@ -33,6 +33,16 @@ let categories =
     c 1 "university" brown "college";
     c 1 "museum" brown "museum";
     c 1 "castle" brown "castle";
+    (* Places of a more precise kind that are also tagged tourism=attraction (a
+       cathedral, an opera house): shown as early as an attraction, with the icon of
+       their kind ({!promoted}). *)
+    c 1 "major_place_of_worship" grey "place-of-worship";
+    c 1 "major_theatre" brown "theatre";
+    c 1 "major_library" brown "library";
+    c 1 "major_gallery" brown "art-gallery";
+    c 1 "major_manor" brown "castle";
+    c 1 "major_tower" grey "tower";
+    c 1 "major_memorial" brown "monument";
     c 1 "attraction" brown "attraction";
     c 1 "stadium" leisure "stadium";
     c 1 "peak" landform "mountain";
@@ -274,6 +284,23 @@ let toilets = index "toilets"
 let drinking_water = index "drinking_water"
 let charging_station = index "charging_station"
 let shelter = index "shelter"
+let attraction = index "attraction"
+
+(* The category of group 1 standing for a category that is also an attraction. *)
+let promoted =
+  let t = Array.make count (-1) in
+  List.iter
+    (fun name -> t.(index name) <- index ("major_" ^ name))
+    [
+      "place_of_worship";
+      "theatre";
+      "library";
+      "gallery";
+      "manor";
+      "tower";
+      "memorial";
+    ];
+  t
 
 let private_filtered cat =
   cat = toilets || cat = drinking_water || cat = charging_station
@@ -313,7 +340,10 @@ let better a b =
     ga < gb || (ga = gb && a < b)
 
 let classify ~named tags =
-  let best = ref (-1) in
+  (* [best]: the best category but [attraction], which only says that a place is worth
+     a visit: it stands when nothing more precise is known, and otherwise promotes the
+     precise category to group 1 when it has a twin there. *)
+  let best = ref (-1) and is_attraction = ref false in
   List.iter
     (fun (k, v) ->
       let cat =
@@ -339,9 +369,16 @@ let classify ~named tags =
             then food_shop
             else -1
       in
-      if cat >= 0 && better cat !best then best := cat)
+      if cat = attraction then is_attraction := true
+      else if cat >= 0 && better cat !best then best := cat)
     tags;
-  let cat = !best in
+  let cat =
+    if not !is_attraction then !best
+    else if !best < 0 then attraction
+    else if categories.(!best).group = 1 then !best
+    else if promoted.(!best) >= 0 then promoted.(!best)
+    else attraction
+  in
   if cat < 0 || named then cat
   else if not categories.(cat).unnamed then -1
   else if cat = parking && not_public tags then -1

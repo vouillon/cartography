@@ -110,6 +110,27 @@ impl<T> Owned<T> {
     }
 }
 
+impl<T: 'static> Owned<T> {
+    /// Parses `len` bytes of `buf` into a value that owns all it holds
+    /// (`T: 'static` cannot borrow the bytes, which the caller drops).
+    pub(crate) fn decoded(
+        buf: &[u64],
+        len: usize,
+        parse: impl FnOnce(&[u8]) -> Result<T, Error>,
+    ) -> Result<Self, Error> {
+        if len > buf.len() * 8 {
+            return Err(Error::Truncated);
+        }
+        // SAFETY: the bytes of `buf`, borrowed for this call; `T: 'static`
+        // cannot keep them.
+        let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+        Ok(Owned {
+            value: parse(bytes)?,
+            _buf: None,
+        })
+    }
+}
+
 impl<T> core::ops::Deref for Owned<T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -855,7 +876,11 @@ impl CellRouter {
                     return Err(Error::Invalid("load the skeleton first"));
                 }
                 self.reset();
-                let d = defaults_from_bytes(bytes, k, &self.mf)?;
+                let t = self.parts[self.mf.t_part(g)]
+                    .as_ref()
+                    .and_then(|x| x.t.as_deref())
+                    .ok_or(Error::Invalid("load the skeleton first"))?;
+                let d = defaults_from_bytes(bytes, k, &self.mf, t)?;
                 self.defaults[k] = Some(d);
                 self.invalidate_t(g);
                 return Ok(());
@@ -887,12 +912,17 @@ impl CellRouter {
         }
         let mf: &Manifest = &self.mf;
         let part = if p == tp {
-            let t = Owned::new(buf, len, |b| Skeleton::from_bytes(b, g, mf))?;
+            // Every array decoded or copied out of the chunk, which goes.
+            let t = Owned::decoded(&buf, len, |b| {
+                Skeleton::from_bytes(b, g, mf).map(Skeleton::into_owned)
+            })?;
             check_edge_arcs(&t.edges, &t.up_first_out, &t.up_head)?;
             let topo = build_topo(&t.up_first_out, &t.up_head, 0, &[], None)?;
             let n = t.node_count();
+            // The chunk, the arrays decoded from it (format 6: ranks, CSR,
+            // boundaries, edge ends and arcs), the derived ones.
             Part {
-                bytes: len + 24 * n + 12 * t.up_head.len() + 8 * edge_id.len(),
+                bytes: t.heap_bytes() + 24 * n + 12 * t.up_head.len() + 8 * edge_id.len(),
                 topo,
                 w: vec![Vec::new(); metrics],
                 how: vec![Vec::new(); metrics],
@@ -923,13 +953,15 @@ impl CellRouter {
                 .expect("skeleton");
             let cell = mf.part_cell(p).expect("a cell part");
             let local = cell - mf.group_info(g, crate::cells::GROUP_FIRST_CELL) as usize;
-            let c = Owned::new(buf, len, |b| Cell::from_bytes(b, cell, mf, t))?;
+            let c = Owned::decoded(&buf, len, |b| {
+                Cell::from_bytes(b, cell, mf, t).map(Cell::into_owned)
+            })?;
             check_edge_arcs(&c.edges, &c.up_first_out, &c.up_head)?;
             let boundary = t.boundary_of(local);
             let topo = build_topo(&c.up_first_out, &c.up_head, c.b as usize, boundary, Some(t))?;
             let (k, nb) = (c.k as usize, c.b as usize);
             Part {
-                bytes: len
+                bytes: c.heap_bytes()
                     + 24 * k
                     + 4 * nb
                     + 12 * c.up_head.len()
@@ -1137,7 +1169,7 @@ impl CellRouter {
         let (nw, nh) = (&mut inc.new_w, &mut inc.new_how);
         nw.fill([INF; 2]);
         nh.fill([NO_HOW; 2]);
-        init_from_edges(&t.edges, slot, &tp.edge_id, &tp.edge_len, nw, nh);
+        init_from_edges(&t.edges, slot, &tp.edge_id, &tp.edge_len, nw, nh)?;
         let offer = |w: &mut u32, h: &mut How, cand: u32, m: How| {
             if cand < *w || (cand == *w && cand != INF && is_mid(*h) && *h > m) {
                 *w = cand;
@@ -2418,7 +2450,13 @@ fn init_from_edges(
     len: &[u32],
     w: &mut [Pair],
     how: &mut [[How; 2]],
-) {
+) -> Result<(), Error> {
+    // The profile's weights decoded once (`w + 1`, 0 closed), for the
+    // length metric the lengths where open.
+    let mut ws = Vec::new();
+    if s < e.w.len() {
+        e.w[s].decode_into(&mut ws)?;
+    }
     for i in 0..e.count() {
         let a = e.arc[i];
         if a == INVALID {
@@ -2426,7 +2464,11 @@ fn init_from_edges(
         }
         let low = e.flags[i] & E_SOURCE_LOW != 0;
         for fwd in [true, false] {
-            let wt = e.weight(s, i, fwd, len[i]);
+            let wt = if s < e.w.len() {
+                ws[2 * i + if fwd { 0 } else { 1 }].wrapping_sub(1)
+            } else {
+                e.weight(s, i, fwd, len[i])
+            };
             // Forward along the edge runs up the arc when the source is low.
             let d = if fwd == low { 0 } else { 1 };
             let cur = w[a as usize][d];
@@ -2438,6 +2480,7 @@ fn init_from_edges(
             }
         }
     }
+    Ok(())
 }
 
 /// Customises a cell alone for metric `k` (slot `s` of its group): its arcs
@@ -2452,7 +2495,11 @@ fn customize_cell(p: &mut Part, k: usize, s: usize) -> Result<(), Error> {
     let (mut w, mut how) = (core::mem::take(&mut p.w[k]), core::mem::take(&mut p.how[k]));
     w.fill([INF; 2]);
     how.fill([NO_HOW; 2]);
-    init_from_edges(&c.edges, s, &p.edge_id, &p.edge_len, &mut w, &mut how);
+    if let Err(e) = init_from_edges(&c.edges, s, &p.edge_id, &p.edge_len, &mut w, &mut how) {
+        p.w[k] = w;
+        p.how[k] = how;
+        return Err(e);
+    }
     let nodes = p.topo.first.len() as u32 - 1;
     let up = Up {
         first_out: &p.topo.first,

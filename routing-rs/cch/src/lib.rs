@@ -64,6 +64,7 @@ pub mod pack;
 pub mod query;
 pub mod route;
 pub mod snap;
+pub mod svb;
 pub mod topology;
 
 pub use customize::Metric;

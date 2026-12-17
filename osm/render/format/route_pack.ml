@@ -196,8 +196,9 @@ let cells_older =
    routing-pack then cch cells (format 6)"
 
 (* The versions of the chunks a format 6 manifest names (its [sizes] 10 to 12):
-   geometry chunks 6, cells, skeletons and defaults 5, manifest revision 1. *)
-let cells_chunk_versions = [| 6; 5; 1 |]
+   geometry chunks 6, cells, skeletons and defaults 6 (compact sections: 5
+   before), manifest revision 1. *)
+let cells_chunk_versions = [| 6; 6; 1 |]
 
 type cells_manifest = {
   c_frame : Map_pack.frame;
@@ -243,12 +244,13 @@ let read_cells_manifest (src : Container.source) =
   Array.iteri
     (fun i v ->
       if sizes.(10 + i) <> v then
-        fail
-          "sizes: %s version %d, expected %d (a newer cell pack: update the \
-           viewer)"
+        fail "sizes: %s version %d, expected %d (%s)"
           [| "geometry chunk"; "cell chunk"; "manifest revision" |].(i)
           sizes.(10 + i)
-          v)
+          v
+          (if sizes.(10 + i) < v then
+             "an older cell pack: cut it again with cch cells"
+           else "a newer cell pack: update the viewer"))
     cells_chunk_versions;
   let ng = sizes.(6) and m = sizes.(7) and nq = sizes.(8) and nc = sizes.(9) in
   let metrics = Array.length profiles + 1 in

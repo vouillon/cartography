@@ -1546,10 +1546,30 @@ pass is measured below (`casing=0`).
 (`oneway=yes`, `-1`, implied by `junction=roundabout` and by motorways) get a bucket of
 their own, the line runs in the direction of travel, and the class's `Arrows` layer is
 drawn on those buckets from zoom 16 (not on motorways, as on the standard map): the
-line shader in arrow mode draws, inside each segment's quad, arrows 8 to 12 CSS pixels
-long about every 90 pixels (none on segments shorter than 36 pixels: a segment knows
-nothing of its neighbours, so a curve of short segments, a roundabout in particular,
-gets few or none). No geometry is added; the price is one more draw group per road class
+line shader in arrow mode draws arrows along each segment, sized from the road's drawn
+width `w` (CSS pixels): 10 + (w − 4) / 4 long, from 10 to 15 (about the standard style's
+10 to 12 on most streets), a head 0.42 of the length long and 0.64 of it wide but at most
+1.5 pixels wider than the road, a shaft of 0.16 of the length (1.6 to 2.2 pixels); at
+least 100 pixels and 8 lengths apart (none on segments shorter than 0.4 of that or than
+the arrow and 4 pixels: a segment knows nothing of its neighbours, so a curve of short
+segments, a roundabout in particular, gets few or none). No arrows on roads drawn
+narrower than 3.5 pixels (`Chunk_renderer.arrow_min_px`: service and pedestrian roads at
+zoom 16), where the head would be a blob wider than the road. Until December 16 the
+arrows were 8 to 12 pixels long every 90 pixels with a head at most 0.8 of the road's
+half width wide and a shaft of 1.3 pixels: at dpr 1 the shaft faded to a pale line and
+an arrow read as a dot of 3 or 4 pixels (its head) on the narrower roads of d55c831.
+Sizes in CSS pixels (length × head width), at 48.86° N (roads 4.1 to 7.6 pixels wide at
+zoom 16, 5.1 to 15.3 at 17, 10.2 to 27 at 18), computed from the formulas above and the
+road widths of the style:
+
+| class | z16 | z17 | z18 | z19 |
+| :-- | :-- | :-- | :-- | :-- |
+| trunk, primary, secondary, tertiary | 10.4–10.9 × 6.6–7 | 11.7–12.8 × 7.5–8.2 | 14.4–15 × 9.2–9.6 | 15 × 9.6 |
+| minor (residential...) | 10 × 5.6 | 11.1 × 7.1 | 13.1 × 8.4 | 13.2 × 8.5 |
+| pedestrian | none (3.2 px) | 10.6 × 6.8 | 12.2 × 7.8 | 13.2 × 8.5 |
+| service | none (2.5 px) | 10.3 × 6.6 | 11.5 × 7.4 | 11.8 × 7.5 |
+
+No geometry is added; the price is one more draw group per road class
 in the full tier's chunks that have both kinds, and slightly fewer joins there (above).
 The renderer draws a class's one-way and two-way groups of a level (same paint) chunk by
 chunk, as one call when they are adjacent (no bridge group between).
@@ -1628,6 +1648,28 @@ against roads to scale; with the roads capped (minor roads 17 px, service roads 
 from zoom 18) they are capped at 2.2 px, a little above the standard OpenStreetMap
 style's 1.3 to 1.6 px (whose footways are dotted, over a light casing), so that a dash
 pattern stays readable without a casing.
+
+**Pavements** (December 16): in dense cities every pavement is mapped as a way of its
+own (`highway=footway` or `path` with `footway=sidewalk`, the crossings between them
+`footway=crossing`, their bits on traffic islands `footway=traffic_island`): 108,000,
+69,000 and 4,000 ways in Île-de-France against 155,000 other footways (Luxembourg:
+3,400 and 2,900 against 16,000), so at zoom 17 central Paris was covered with dashes
+along both sides of every street. They have a class of their own, `sidewalk` (before
+`footway`; same stroke and dashes), drawn from zoom 18, and without a label (a named
+pavement or crossing repeats its street's name). Other footways and paths (parks,
+pedestrian links, hiking paths) are drawn from 14 as before. Tried and not kept: the
+pavements faded in from 16.5 to 18 (a third of their colour at 17, two thirds at 17.5):
+at 17 a faint pink texture along the streets, at 17.5 most of the clutter back; and
+faded in from 17.5 to 18 (as buildings, so that they do not pop in): a dashed stroke at
+partial opacity draws a darker bead at every bend (the round joins of consecutive
+segments overlap and blend twice: 0.87 of the colour there against 0.54 along the dash
+at 17.75). The class is read by the compiled line classifier
+(`Style.compile_classifier`, the `footway` key) and has bridge levels (`Layering`). The tiers do not change (footways were already only in
+the last, from zoom 14); the chunks change a little (pavements are a draw group and a
+line-joining key of their own, and their labels are gone): Île-de-France 140,580,964 →
+140,666,916 bytes of chunks, Luxembourg 30,473,848 → 30,479,672 (`bench/m10-france.md`,
+"Pavements and one-way arrows"). Routing reads its own tables (`osm/routing`, no use of
+`Style`): unchanged.
 
 ## Labels (M9)
 
@@ -2242,9 +2284,18 @@ cells, with the skeleton T above them. The page fetches by range what a route ne
 
 A geometry chunk shared by two groups is stored once, next to the first part that needs
 it. A later group reads it from there, but gets its own copy of the chunks of its T (so
-that T stays one range) and of chunks under 16 kB. France at 1 MB cells (format 5):
+that T stays one range) and of chunks under 32 kB (16 kB before the retuning that followed format 6's phase 1: the
+copies cost file size, not route bytes, and save requests). The cut aims at cells of
+at most 128 KiB with their geometry (or a hundredth of the group, when larger), counted
+at the sizes of format 6's chunks since its phase 2 (`cch_build::cells::Estimate`;
+format 5's 512 KiB counted the geometry and the routing data at about 4 to 5 times
+these sizes, which gave about the same cells).
+France at 1 MB cells (format 5):
 `.rchunks` 3.52 GB, `.rcells` 3.17 MB. A short car route fetches about 20 MB,
-Lille–Marseille 63 MB (`bench/m10-france.md`, "Country-scale web loading").
+Lille–Marseille 63 MB (`bench/m10-france.md`, "Country-scale web loading"). The same cells
+in format 6 since its phase 2: `.rchunks` 0.92 GB; car start 4.7 MB, then a short
+route +2.9 MB, Lille–Marseille +14.7 MB (`cch cells --cells 0 --max-bytes 1048576
+--estimate format5 --share-min 16384`; "Routing format 6, phase 2").
 
 Format 6 (`bench/m10-france.md`, "Routing format 6, phase 1") stores a geometry chunk's
 shapes as BP32 deltas on a 0.1 grid (the map chunks' codec, `tricodec-rs/src/bp32.rs`,
@@ -2256,6 +2307,18 @@ same grid (`osmq routing-pack` rounds them), so the cell pack gives back its flo
 values bit for bit and its routes equal `cch route`'s. A format 5 cell pack is refused
 (rebuild it with `cch cells`, from a monolithic pack written by `osmq routing-pack`
 since).
+
+Since phase 2 of format 6 (`bench/m10-france.md`, "Routing format 6, phase 2"), the
+skeletons, cells and defaults (chunk version 6, the manifest's `sizes` 11) are compact:
+upward heads as 0-1-2-4 StreamVByte deltas (`cch::svb`), degrees, ranks, boundaries,
+arcs and flags in BP32, no edge ends (an edge's ends are its arc's), the edge weights
+and the defaults' weights in BP32 (the edge weights read one value at a time for a
+route's end edges), the
+defaults' middle vertices as BP32 of their rank below the arc's tail. The runtime
+decodes a part at load into the arrays it used before and drops the chunk, keeping only
+the weights compressed. The units are unchanged (0.1 s, 0.1 m), so routes still equal
+`cch route`'s on the same monolithic pack. A cell pack cut before phase 2 is refused
+with a message saying to cut it again (`cch cells`); the monolithic pack is unchanged.
 
 Controls: a click sets the origin, the next the destination, later ones move the
 destination; drag a marker to move it, the route follows at every pointer move; the

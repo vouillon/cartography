@@ -129,8 +129,9 @@ val cells_magic : string
 
 val cells_version : int
 (** 6. The manifest's [sizes] 10 to 12 give the versions of the geometry chunks
-    (6), of the other chunks (5) and the manifest's revision (1); another value
-    is refused (a later format). *)
+    (6), of the other chunks (6: compact skeletons, cells and defaults; 5
+    before) and the manifest's revision (1); another value is refused (an older
+    pack: cut it again; a later one: update the viewer). *)
 
 type cells_manifest = {
   c_frame : Map_pack.frame;
