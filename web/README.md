@@ -1919,8 +1919,8 @@ step, the points of interest are placed in the room the labels of that step left
 same collision grid, with their own hysteresis (those of the step below tried first). The
 labels are placed exactly as without points of interest (tested on Monaco, Liechtenstein
 and Luxembourg at every step of views from zoom 14.5 to 18, `test_chunks`, and on random
-candidates, `test_labels`), but for the roads' names, which avoid the landmarks shown at
-the step below (December 17, 2026, below). A point of interest shown at a step may
+candidates, `test_labels`), but for the roads' names, which from zoom 15.75 avoid the
+landmarks shown at the step below (December 17, 2026, below). A point of interest shown at a step may
 disappear at the next when a label takes its room. Texts are measured when the chain first tries them (only
 the candidates eligible up to the step placed), the same placement as measuring first.
 The chain of the labels is kept when only the label sets change (group 3 arriving at
@@ -1947,66 +1947,56 @@ while zooming in for one of another category of higher priority (in 24 views of 
 and Luxembourg, 2,022 such drops over their steps, for 5,552 by labels of the first
 chain). Since December 17, 2026, the categories' bands of priority (1,000 each)
 interleave within a group (the size term, below): a kept label goes ahead of a better one
-of another class only when a label of its own class not kept outranks that one (in 12
-views of Paris, 212 points of interest refused with only such kept labels in their way,
-of 271,681 eligible over the views' steps). Tested by `test_labels` (the cases above,
+of another class only when a label of its own class not kept outranks that one. Tested by `test_labels` (the cases above,
 synthetic) and `test_label_kept` (on maps with points of interest given as arguments: at
 every step of views at zooms 16.5 to 19, no point of interest refused with only house
 numbers in its way, nor with only points of interest kept of another class and lower
 priority but for that case; the default run reads `web/data/luxembourg.map`, SKIP
 without it); the latter property also by `test_chunks` on Monaco and Liechtenstein.
 
-**Landmarks** (December 17, 2026): the Opéra Garnier was not shown below zoom 17.5,
-Notre-Dame de Paris below 16.25 (reported as disappearing when zooming out). Traced
-step by step (`test_label_kept trace`, Île-de-France map, views of 1280×800): from 16 to
-17.25 the Opéra's name, on the right of its icon, ran over the name of the rue Halévy
-(and on the left that of the rue Scribe), labels of the first chain, which comes first;
-under the cathedral, the names of the quais and of the rue Saint-Louis-en-l'Île up to 16,
-"Paris" and a neighbourhood's below. Three changes:
+**Landmarks** (December 17, 2026): the Opéra Garnier was not shown from 15.75 to
+17.25, Notre-Dame de Paris below 16.25 (reported as disappearing when zooming out).
+Traced step by step (`test_label_kept trace`, Île-de-France map, views of 1280×800): from
+15.75 to 17.25 the Opéra's name, on the right of its icon, ran over the name of the rue
+Halévy, a label of the first chain, which comes first; under the cathedral, the names of
+the quais and of the rue Saint-Louis-en-l'Île up to 16, "Paris" and a neighbourhood's
+below. Two changes:
 
-- A point of interest whose text has no room on its icon's right puts it on the left
-  (`Label_place.text_left`; one placed at a step tries the same side first at the next;
-  `placed.reversed`). In 18 views of central Paris at zooms 14 to 19 by halves, the
-  points of interest of group 1 placed (summed over views and zooms) 2,098 → 2,767; alone
-  it removes no drop (740 placed at a zoom and not at the next higher in view, against
-  661: more shown, more to lose).
-- The landmarks hold their room against the roads' names (`Label_place.hold`): at step
-  k the line labels of the classes `road_...` avoid the boxes of the points of interest
-  of priority 750,000 or more (group 1) placed at step k − 1, at their places and sides
-  there. A road's name finds another place along its path or waits; the names of
-  rivers, places and areas keep their precedence. The first chain's step k then follows
-  the second chain's step k − 1: the client keeps the first chain when the label sets
-  change only if the chunks of the set of zoom 0 (the landmarks') are the same. The cost:
-  fewer roads' names at middle zooms where the landmarks are dense. In 18 views of
-  central Paris (1280×800), the line labels in view, summed: zoom 14.5 574 → 413, 15
-  984 → 561, 15.5 977 → 608, 16 921 → 668, 17 659 → 568, 18 333 → 322; at zoom 15 in 6
-  of them, primary roads 81 → 47, secondary 65 → 40, tertiary 57 → 25, minor 119 → 63
-  (rivers 7 → 11). In exchange the points of interest of group 1 in view at zoom 15,
-  273 → 781 (421 with the text on the left alone).
+- From zoom 15.75, the landmarks hold their room against the roads' names
+  (`Label_place.hold`): at step k the line labels of the classes `road_...` avoid the
+  boxes of the points of interest of priority 795,000 or more (`landmark_priority`: in
+  group 1, the named points of its first six categories, rail stations to castles, and
+  the larger sites of the others) placed at step k − 1, at their places there. A road's
+  name finds another place along its path or waits; the names of rivers, places and areas
+  keep their precedence. The first chain's step k then follows the second chain's step
+  k − 1: the client keeps the first chain when the label sets change only if the chunks
+  of the set of zoom 0 (the landmarks') are the same.
 - The size term of a point of interest's priority (`Poi_style.priority`) is 1,000 a
   doubling of its area on the ground from 1,000 square metres, at most 6,000, in place of
   `16 log2` of its area in square Mercator metres, at most 499 (within its rank): a large
   building passes up to six ranks of its group, never a group (group 1 spans 782,000 to
-  806,500, group 2 669,000 to 706,500). The Opéra (10,200 square metres) now comes
-  before the "Bibliothèque-Musée de l'Opéra", a node inside it that the hysteresis kept
-  in its room; still after the station nodes (Auber); a supermarket of 4,000 square
-  metres stays after a pharmacy node (five ranks before). The 1,500·log2(area / 250)
-  term up to 9,000 proposed gave about the same drops (273 against 283) with four times
-  as many points of interest refused by a kept label of another class (803 against 214),
-  and puts most large areas of group 1 before the station nodes. Maps must be built again
-  (no format change; manifest version unchanged).
+  806,500, group 2 669,000 to 706,500). The Opéra (10,200 square metres) comes before the
+  "Bibliothèque-Musée de l'Opéra", a node inside it that the hysteresis kept in its room
+  once the rue Halévy no longer took it, and passes 795,000; still after the station
+  nodes (Auber); a supermarket of 4,000 square metres stays after a pharmacy node. The
+  1,500·log2(area / 250) term up to 9,000 proposed gave about the same drops with four
+  times as many points of interest refused by a kept label of another class, and puts
+  most large areas of group 1 before the station nodes. Maps must be built again (no
+  format change; manifest version unchanged).
 
-Together, in the 18 views (`test_label_kept vanish`, at zooms 14 to 19 by halves, each
-view placed afresh; the size term computed from the priorities of a map built before,
-`POI_SIZE`): points of interest of group 1 placed at a zoom and not at the next higher
-while in view 661 → 331 (by the first chain 598 → 237, by points of interest 63 → 94),
-group 1 placed 2,098 → 4,140 (summed over views and zooms); group 2, 688 → 812 drops
-for 2,957 → 4,219 placed. In 12 views of Paris (`zoomin`): 76,852 → 96,203 points of
-interest placed over the steps, 7,785 → 7,717 dropped at the next step. The Opéra is
-shown from 14.75 in its view and kept up to 19; the cathedral from 16 (below, the
-station node "Saint-Michel Notre-Dame", 800,500, a university node and the Trésor kept
-from the step below are in its way on both sides). Measurements: `bench/m10-france.md`,
-"Landmarks".
+Measured in 18 views of central Paris (`test_label_kept vanish`, 1280×800, zooms 14 to 19
+by halves, each view placed afresh; the size term computed from the priorities of a map
+built before, `POI_SIZE`): points of interest of group 1 placed at a zoom and not at the
+next higher while in view 661 → 618, group 1 placed 2,098 → 2,224 (summed over views and
+zooms); group 2, 688 → 679 drops for 2,957 → 2,998 placed; line labels in view at zoom 15
+984 (unchanged), 16 921 → 889, 18 333 → 329. The Opéra is shown from 15.5 to 19 in its
+view, the cathedral from 16.5 to 19 (before, from 16.25 with gaps at 17.75 and 18.25).
+All of group 1 holding from the chain's least zoom cost a third of the roads' names at
+zoom 15 (those from 796,000, about a fifth; all of group 1 from 15.75, 7% at 16); a point
+of interest's text on the left of its icon when the right has no room, tried with them,
+placed more but dropped more of group 2; the text centred below the icon (simulated) left
+the Opéra out below 16.25 (on one line, below 16.75) (`bench/m10-france.md`,
+"Landmarks").
 
 **Tests and benchmarks**: `__map.labelStats()` and the benchmark's results add
 `poiCandidates` and `pois` (points of interest eligible and placed, those with an icon;

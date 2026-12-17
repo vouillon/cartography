@@ -17,13 +17,6 @@
     {b Point labels} are centred on their anchor; placed when their box (the
     text's, plus padding) meets no box placed before.
 
-    {b Points of interest} (point labels with an icon): the icon centred on the
-    anchor and the text on its right; when that box meets a box placed before,
-    the text on its left (December 17, 2026: in 18 views of central Paris at
-    zooms 14 to 19, a third more points of interest of [Poi_style]'s group 1
-    placed). One placed at step [k] with its text on a side tries that side
-    first at step [k + 1].
-
     {b Line labels} follow their path: the text is centred at the middle of the
     path and, on a path longer than twice the class's [repeat] spacing, also at
     the middle plus and minus multiples of it (tried nearest the middle first).
@@ -100,9 +93,7 @@ type placed = {
       *)
   s : float;
       (** Line labels: arc length of the centre along the path, metres. *)
-  reversed : bool;
-      (** Line labels: laid along the path backwards. Points of interest: the
-          text on the icon's left. *)
+  reversed : bool;  (** Line labels: laid along the path backwards. *)
   boxes : (float * float * float * float) list;
       (** The boxes it occupies, world pixels: [x0, y0, x1, y1]. *)
 }
@@ -119,15 +110,9 @@ val sorted : candidate array -> int array
 val icon_gap : float
 (** 1: CSS pixels between an icon and its text. *)
 
-val icon_box :
-  ?left:bool -> candidate -> float -> float -> float * float * float * float
+val icon_box : candidate -> float -> float -> float * float * float * float
 (** [icon_box c x y]: the box of a label with an icon at the world pixel
-    [(x, y)], its text on the icon's right (on its left with [left]). *)
-
-val text_left : bool ref
-(** Whether a point of interest whose text does not fit on its icon's right
-    tries it on the left (default; for tests: [false] places as before December
-    17, 2026). *)
+    [(x, y)]. *)
 
 (** {1 The order of the candidates of a list of chunks}
 
@@ -238,24 +223,37 @@ val chain :
     is tested. *)
 
 val hold : chain -> by:chain -> against:(int -> bool) -> unit
-(** [hold c ~by ~against] (December 17, 2026): at each step [k > 0], the line
-    labels of [c] of the classes [against] accepts avoid the boxes of the
-    landmarks of [by] (points of interest of priority at least
-    {!landmark_priority}) placed at step [k - 1] (at their places and sides
-    there, at the scale of step [k]); [by] is advanced to [k - 1] first. For a
-    chain [by] placed under [c] ([by = chain ~under:c]) and the classes of
-    roads: a landmark shown is no longer pushed out by a street's name appearing
-    or moving on it while zooming in (a road has other places along its path, or
+(** [hold c ~by ~against] (December 17, 2026): at each step [k] of zoom at least
+    {!hold_zoom}, the line labels of [c] of the classes [against] accepts avoid
+    the boxes of the landmarks of [by] (points of interest of priority at least
+    {!landmark_priority}) placed at step [k - 1] (at their places there, at the
+    scale of step [k]); [by] is advanced to [k - 1] first. For a chain [by]
+    placed under [c] ([by = chain ~under:c]) and the classes of roads: a
+    landmark shown is no longer pushed out by a street's name appearing or
+    moving on it while zooming in (a road has other places along its path, or
     its name waits; a river's name, the labels of places and areas keep their
-    precedence). Step [k] of [c] then depends on step [k - 1] of [by]. *)
+    precedence). From that zoom, step [k] of [c] depends on step [k - 1] of
+    [by]. *)
 
 val road_class : Map_labels.style array -> int -> bool
 (** The classes of roads (named [road_...]: [Label_style]'s), what {!hold} holds
     against in the client. *)
 
 val landmark_priority : int
-(** 750,000: [Poi_style]'s group 1 (782,000 to 806,500; group 2 below 706,500;
-    checked by [test_chunks]). *)
+(** 795,000: in [Poi_style]'s group 1, the named points of its first six
+    categories (rail stations to castles) and the larger sites of the others
+    (with the size term: a theatre from about 2,800 m{^ 2}); group 2 is below
+    706,500 (checked by [test_chunks]). Measured in 18 views of central Paris at
+    zooms 14 to 19 (December 17, 2026): every point of group 1 (from 782,000)
+    held street names 34% fewer at zoom 15, 18% at 16; these, from {!hold_zoom},
+    none and 3.5%. *)
+
+val hold_zoom : float
+(** 15.75: the least zoom of a step where landmarks hold their room. From the
+    least zoom of the chain the landmarks placed early, with room to spare, kept
+    it from the street names of every zoom above; from 16, the Opéra Garnier,
+    placed at 15.5, was already pushed out at 15.75 (by the Rue Halévy) and back
+    only at 17.5. *)
 
 val hold_landmarks : bool ref
 (** For tests: [false] makes {!hold} hold nothing (as before December 17, 2026).

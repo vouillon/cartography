@@ -224,8 +224,8 @@ let test_chunk_format () =
 (* The priorities of the points of interest (December 17, 2026): below 1,000,000, the
    groups apart whatever the size term (each group's least priority, unnamed node of its
    last category, above the next group's greatest, named area of 64,000 square metres
-   or more of its first), group 1 at or above [Label_place.landmark_priority] and group
-   2 below it, a large area some ranks ahead of a node of its group. *)
+   or more of its first), group 2 below [Label_place.landmark_priority], a large area
+   some ranks ahead of a node of its group. *)
 let test_poi_priorities () =
   let n = Poi_style.count in
   let p cat ~named ~ground_m2 =
@@ -249,7 +249,6 @@ let test_poi_priorities () =
   check "points of interest: priorities below 1,000,000, the groups apart"
     (snd (range (List.hd groups)) < 1_000_000
     && apart groups
-    && fst (range 1) >= Label_place.landmark_priority
     && snd (range 2) < Label_place.landmark_priority
     && snd (range (List.nth groups (List.length groups - 1)))
        > Label_style.classes.(Label_style.index "housenumber").base
@@ -263,7 +262,9 @@ let test_poi_priorities () =
           groups));
   (* The Opéra Garnier (a theatre promoted, 10,200 square metres) after a rail station
      node, before a museum node; an area of 1,000 square metres or less as a node; a
-     pharmacy node before a supermarket of 4,000 square metres. *)
+     pharmacy node before a supermarket of 4,000 square metres. The landmarks: the named
+     nodes of the first six categories of group 1 (to castles), not a cathedral's node,
+     the Opéra. *)
   let opera = p (cat "major_theatre") ~named:true ~ground_m2:10_200.
   and museum = p (cat "museum") ~named:true ~ground_m2:0.
   and station = p (cat "rail_station") ~named:true ~ground_m2:0. in
@@ -271,7 +272,12 @@ let test_poi_priorities () =
     (opera > museum && opera < station
     && p (cat "museum") ~named:true ~ground_m2:1_000. = museum
     && p (cat "pharmacy") ~named:true ~ground_m2:0.
-       > p (cat "supermarket") ~named:true ~ground_m2:4_000.)
+       > p (cat "supermarket") ~named:true ~ground_m2:4_000.
+    && p (cat "castle") ~named:true ~ground_m2:0.
+       >= Label_place.landmark_priority
+    && p (cat "major_place_of_worship") ~named:true ~ground_m2:0.
+       < Label_place.landmark_priority
+    && opera >= Label_place.landmark_priority)
     (Printf.sprintf "opera %d, museum %d, station %d" opera museum station)
 
 let test_chains () =

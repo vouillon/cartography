@@ -424,52 +424,35 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
                   (if eligible then "eligible" else "not eligible")
                   (if kept.(i) then ", kept from the step below" else "")
                   (if placed then ", PLACED" else ", not placed");
-                if eligible && not placed then
-                  (* Each side (the text on the right, then on the left). *)
-                  List.iter
-                    (fun left ->
-                      let b =
-                        if c.icon > 0. then
-                          P.icon_box ~left c
-                            (c.xs.(0) *. ppu)
-                            (-.c.ys.(0) *. ppu)
-                        else point_box ppu c
-                      in
-                      let side =
-                        if c.icon > 0. && !P.text_left then
-                          if left then "left: " else "right: "
-                        else ""
-                      in
-                      Array.iter
-                        (fun (q : P.placed) ->
-                          if List.exists (overlap b) q.boxes then
-                            let d = c0.(q.cand) in
-                            Printf.printf
-                              "      %srefused by (first chain) %s %S (%s \
-                               %.0f, priority %d)\n"
-                              side (cname d.cls) d.text
-                              (if d.osm_type = 0 then "node" else "way")
-                              d.id d.priority)
-                        p0;
-                      Array.iter
-                        (fun (q : P.placed) ->
-                          if List.exists (overlap b) q.boxes then
-                            let d = c1.(q.cand) in
-                            Printf.printf
-                              "      %s%s (second chain) %s %S (%s %.0f, \
-                               priority %d%s)\n"
-                              side
-                              (if tried_before pos1 q.cand i then "refused by"
-                               else "meets (placed after it)")
-                              (cname d.cls) d.text
-                              (if d.osm_type = 0 then "node" else "way")
-                              d.id d.priority
-                              (if kept.(q.cand) then
-                                 ", kept from the step below"
-                               else ""))
-                        p1)
-                    (if c.icon > 0. && !P.text_left then [ false; true ]
-                     else [ false ])
+                if eligible && not placed then begin
+                  let b = point_box ppu c in
+                  Array.iter
+                    (fun (q : P.placed) ->
+                      if List.exists (overlap b) q.boxes then
+                        let d = c0.(q.cand) in
+                        Printf.printf
+                          "      refused by (first chain) %s %S (%s %.0f, \
+                           priority %d)\n"
+                          (cname d.cls) d.text
+                          (if d.osm_type = 0 then "node" else "way")
+                          d.id d.priority)
+                    p0;
+                  Array.iter
+                    (fun (q : P.placed) ->
+                      if List.exists (overlap b) q.boxes then
+                        let d = c1.(q.cand) in
+                        Printf.printf
+                          "      %s (second chain) %s %S (%s %.0f, priority \
+                           %d%s)\n"
+                          (if tried_before pos1 q.cand i then "refused by"
+                           else "meets (placed after it)")
+                          (cname d.cls) d.text
+                          (if d.osm_type = 0 then "node" else "way")
+                          d.id d.priority
+                          (if kept.(q.cand) then ", kept from the step below"
+                           else ""))
+                    p1
+                end
               end)
             (P.candidates ch1)
         end;
@@ -847,22 +830,10 @@ let vanish t ~width ~height ~zooms ~grp centres =
                   else begin
                     Bytes.set st zi '-';
                     let b = point_box ppu c in
-                    (* Its text on either side (Label_place.text_left). *)
-                    let bl =
-                      if !P.text_left && c.text <> "" then
-                        P.icon_box ~left:true c
-                          (c.xs.(0) *. ppu)
-                          (-.c.ys.(0) *. ppu)
-                      else b
-                    in
                     let l0 =
                       List.filter_map
                         (fun (q : P.placed) ->
-                          if
-                            List.exists
-                              (fun x -> overlap b x || overlap bl x)
-                              q.boxes
-                          then
+                          if List.exists (overlap b) q.boxes then
                             let d = c0.(q.cand) in
                             Some
                               (Printf.sprintf "first chain %s %S" (cname d.cls)
@@ -872,11 +843,7 @@ let vanish t ~width ~height ~zooms ~grp centres =
                     and l1 =
                       List.filter_map
                         (fun (q : P.placed) ->
-                          if
-                            List.exists
-                              (fun x -> overlap b x || overlap bl x)
-                              q.boxes
-                          then
+                          if List.exists (overlap b) q.boxes then
                             let d = c1.(q.cand) in
                             Some
                               (Printf.sprintf "%s %S %d%s" (cname d.cls) d.text
@@ -1077,10 +1044,10 @@ let test_map file =
                 let p0 = go ch0 k in
                 if go fr0 k <> go alone k then incr first_differ;
                 ignore (go fr1 k);
-                (* No line label of the first chain over a landmark placed at the
-                   step below (its box at its place and side there, at this step's
-                   scale). *)
-                if k > 0 then begin
+                (* No road's name of the first chain over a landmark placed at the
+                   step below (its box at its place there, at this step's scale),
+                   from the zoom of the hold. *)
+                if k > 0 && z >= P.hold_zoom then begin
                   let held =
                     List.filter_map
                       (fun (q : P.placed) ->
@@ -1090,7 +1057,7 @@ let test_map file =
                           && x.priority >= P.landmark_priority
                         then
                           Some
-                            (P.icon_box ~left:q.reversed
+                            (P.icon_box
                                (P.candidates ch1).(q.cand)
                                (q.x *. ppu) (-.q.y *. ppu))
                         else None)
@@ -1263,9 +1230,6 @@ let test_map file =
     end
 
 let () =
-  (* TEXT_LEFT=0: points of interest with their text on the right only (the placement
-     of before December 17, 2026). *)
-  if Sys.getenv_opt "TEXT_LEFT" = Some "0" then P.text_left := false;
   (* HOLD=0: landmarks do not hold their room against line labels (before December
      17, 2026). *)
   if Sys.getenv_opt "HOLD" = Some "0" then P.hold_landmarks := false;

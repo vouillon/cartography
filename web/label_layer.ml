@@ -1154,8 +1154,6 @@ let set_contours t cam candidates =
         else if c.line then
           (dx *. dx) +. (dy *. dy) <. (radius +. w +. h) *. (radius +. w +. h)
         else if c.icon >. 0. then
-          (* The text on the icon's right, or its left (reversed). *)
-          let dx = if it.p.reversed then -.dx else dx in
           dx >. -.radius -. (c.icon /. 2.)
           && dx <. radius +. (c.icon /. 2.) +. P.icon_gap +. c.width
           && abs_float dy <. radius +. Float.max h (c.icon /. 2.)
@@ -1357,14 +1355,12 @@ let layout t (cam : Camera.t) =
       if Array.length strips = 0 then
         begin match (icon, text) with
         | Some ie, _ ->
-            (* The icon centred on the anchor, the text on its right (on its left
-               when reversed, Label_place). *)
+            (* The icon centred on the anchor, the text on its right. *)
             centred ie;
             Option.iter
               (fun (e : Text_atlas.entry) ->
-                let off = Float.round (((c.icon /. 2.) +. P.icon_gap) *. dpr) in
                 image e
-                  ~ox:(if it.p.reversed then -.off -. float e.w else off)
+                  ~ox:(Float.round (((c.icon /. 2.) +. P.icon_gap) *. dpr))
                   ~oy:(float (-(e.h / 2))))
               text
         | None, Some e -> centred e
@@ -1532,7 +1528,6 @@ let placed t (cam : Camera.t) =
                       Js.Unsafe.inject (Js.number_of_float x);
                       Js.Unsafe.inject (Js.number_of_float y);
                       Js.Unsafe.inject (Js.bool it.c.line);
-                      Js.Unsafe.inject (Js.bool it.p.reversed);
                     |]))
              items)))
 

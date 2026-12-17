@@ -10189,3 +10189,109 @@ from 4 at dpr 2 or more (minor roads keep their arrows at 16 on a phone). Sizes:
 `web/README.md`, "One-way arrows". `web/test/smoke.sh`, Luxembourg at 17.3: 42 arrows,
 17 of them 8 pixels long or more (39 and 16 before); none at 15.5. No geometry or
 instance change: the same quads.
+
+## Landmarks: the changes apart (December 17, 2026, later)
+
+The street names lost by the landmarks' hold above were too many for what the cathedral
+gained. Each change apart and in pairs, and variants, with the same native measures:
+`test_label_kept vanish` (18 views of central Paris, 1280×800, zooms 14 to 19 by halves,
+each view placed afresh; groups 1 and 2: points placed at a zoom and not at the next
+higher while in view, and placed, summed over views and zooms; line labels of the first
+chain in view, summed over the 18 views), `count` (12 views: points of interest refused
+with only kept labels of lower priority in their way, the excused case of
+`test_label_kept`), and `trace` at the Opéra Garnier and Notre-Dame (the steps, zooms 14
+to 19 by quarters, where the label is placed; the chunks of the view at 19). Map: the
+Île-de-France map of p10 (built before), the size term remapped (`POI_SIZE`).
+Configurations: a, the text on the icon's left when the right has no room; b, the hold
+(from the chain's least zoom, all of group 1: priority 750,000 or more); c, the size term
+(1,000 log2 (m² / 1,000), at most 6,000); `lmN`, landmarks from priority N only; `fZ`,
+the hold from zoom Z only; `icon`, the hold of the landmark's icon only (not its text);
+`minor`, against the names of minor roads, paths and tracks only; `below1`, the text
+centred below the icon on one line, `below12` wrapped at 12 characters a line (simulated:
+the box of the icon and the text below it, the text's width scaled by the longest line's
+share of the characters, its height by the lines).
+
+| config | g1 drops | g1 placed | g2 drops | g2 placed | lines z15 | z16 | z18 | kept-blocked | Opéra | Notre-Dame |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|:--|:--|
+| base | 661 | 2098 | 688 | 2957 | 984 | 921 | 333 | 586 | 15.5,17.5-19 | 16.25-17.5,18,18.5-19 |
+| a | 740 | 2767 | 795 | 3788 | 984 | 921 | 333 | 320 | 15-15.5,17.25-19 | 16.25-19 |
+| b | 320 | 3309 | 760 | 3180 | 647 | 757 | 323 | 637 | 15.5-15.75,17.75-19 | 16.5-19 |
+| c | 662 | 2086 | 690 | 2952 | 984 | 921 | 333 | 671 | 14.75,15.5,17.5-19 | 16.25-17.5,18,18.5-19 |
+| ab | 384 | 4237 | 825 | 4192 | 531 | 669 | 322 | 430 | 15,17.75-19 | 16-19 |
+| ac | 737 | 2773 | 783 | 3764 | 984 | 921 | 333 | 416 | 14.75-15.5,17.25-19 | 16.25-19 |
+| bc | 284 | 3312 | 747 | 3167 | 648 | 758 | 322 | 693 | 14.75,15.5-19 | 16.5-19 |
+| abc | 331 | 4140 | 812 | 4219 | 561 | 668 | 322 | 351 | 14.75-19 | 16-19 |
+| bc-lm792 | 352 | 2909 | 763 | 3125 | 757 | 818 | 325 | 708 | 14.75,15.5-19 | 16.5-19 |
+| bc-lm796 | 372 | 2844 | 762 | 3115 | 773 | 825 | 328 | 708 | 14.75,15.5-19 | 16.5-19 |
+| bc-icon | 586 | 2309 | 669 | 2956 | 895 | 913 | 329 | 691 | 14.75,15.5,17.5-19 | 16.5-17.5,18,18.5-19 |
+| bc-minor | 539 | 2473 | 681 | 3047 | 874 | 864 | 327 | 746 | 14.75,15.5,17.5-19 | 16.25-19 |
+| bc-f16-lm795 | 636 | 2198 | 680 | 2989 | 984 | 908 | 328 | 725 | 14.75,15.5,17.5-19 | 16.5-19 |
+| bc-f1575 | 585 | 2336 | 682 | 3030 | 984 | 859 | 325 | 767 | 14.75,15.5-19 | 16.5-19 |
+| bc-f155-lm796 | 578 | 2366 | 703 | 3016 | 984 | 874 | 331 | 716 | 14.75,15.5-19 | 16.5-19 |
+| bc-f1575-lm792 | 614 | 2249 | 680 | 3007 | 984 | 880 | 328 | 753 | 14.75,15.5-19 | 16.5-19 |
+| bc-f1575-lm795 | 618 | 2224 | 679 | 2998 | 984 | 889 | 329 | 753 | 14.75,15.5-19 | 16.5-19 |
+| bc-f1575-lm796 | 618 | 2222 | 679 | 2998 | 984 | 889 | 331 | 753 | 14.75,15.5-19 | 16.5-19 |
+| bc-f1575-lm800 | 652 | 2117 | 692 | 2956 | 984 | 912 | 334 | 670 | 14.75,15.5,17.5-19 | 16.25-17.5,18,18.5-19 |
+| b-f1575-lm796 | 623 | 2221 | 692 | 3007 | 984 | 891 | 331 | 663 | 15.5,17.5-19 | 16.5-17.5,18,18.5-19 |
+| abc-lm796 | 438 | 3668 | 843 | 4059 | 690 | 765 | 329 | 409 | 14.75-19 | 16-19 |
+| abc-f1575-lm796 | 682 | 2928 | 790 | 3902 | 984 | 864 | 332 | 462 | 14.75-19 | 16.5-19 |
+| abc-icon-lm796 | 666 | 3004 | 786 | 3802 | 909 | 894 | 332 | 412 | 14.75-15.5,17.25-19 | 16.5-19 |
+| ab-lm796 | 495 | 3822 | 837 | 4015 | 622 | 757 | 328 | 410 | 15,17.75-19 | 16,16.5-19 |
+| below1 | 493 | 1436 | 603 | 2370 | 984 | 921 | 333 | 530 | 16.75-18,18.5-19 | 16.75-19 |
+| below1c | 511 | 1439 | 597 | 2360 | 984 | 921 | 333 | 644 | 16.75-19 | 16.75-19 |
+| below12 | 585 | 1701 | 644 | 2452 | 984 | 921 | 333 | 789 | 16.25-19 | 17.25-19 |
+| below12c | 573 | 1704 | 637 | 2457 | 984 | 921 | 333 | 828 | 16.25-19 | 17.25-19 |
+| below12-bc-f1575-lm796 | 536 | 1817 | 631 | 2444 | 984 | 890 | 330 | 837 | 16.25-19 | 17.25-19 |
+
+Read:
+
+- The size term alone (c) changes nothing but the order within group 1: no street
+  name, no drop. Without the hold, the Opéra's gap (15.75 to 17.25) is the rue Halévy's
+  name over its text on the right (on the left, the rue Scribe's): no order of the
+  points of interest can fix it.
+- The text on the left (a) costs no street name (the first chain is unchanged), places a
+  third more of group 1 and fills the cathedral's gaps (16.25 to 19), but drops more of
+  group 2 (688 → 795: more placed, 2,957 → 3,788, more to lose) and does not fix the
+  Opéra (both sides taken).
+- The hold (b) is what costs the street names, and what doubles group 1's placements
+  with a: a landmark placed at a step keeps its room at every step above, and the room
+  the roads' names give up takes more landmarks, which hold in turn. With every landmark
+  of group 1 from the chain's least zoom, a third of the street names at zoom 15 (984 →
+  647; with a, 531). Holding the icon only, or against minor roads only, keeps most names
+  but no longer fixes the Opéra (the rue Halévy is secondary, over the text).
+- Narrowing the landmarks (lm792 to lm796) halves the cost; starting the hold at 15.75
+  removes it at 15 and below (where the landmarks placed early, with room to spare,
+  claimed it for good). From 16 the Opéra, placed at 15.5, is pushed out at 15.75 and
+  back only at 17.5: the hold works only for a landmark placed at the step below. With
+  priority 800,000 the Opéra (796,856) does not hold.
+- The text below the icon (simulated) does not fix the Opéra by itself: one line, shown
+  from 16.75; two lines of 12 characters, from 16.25 (the rue Halévy's name still over
+  it at 16); the cathedral from 16.75 or 17.25. It places fewer points of interest (of group 1,
+  1,436 and 1,701 against 2,098) and so drops fewer.
+
+Kept: b from zoom 15.75 with landmarks from 795,000 (in group 1, the named nodes of the
+first six categories and the larger sites of the others), and c (`final`, the code as
+committed, the same row as bc-f1575-lm795):
+
+| | g1 drops | g1 placed | g2 drops | g2 placed | lines z15 | z16 | z18 | kept-blocked | Opéra | Notre-Dame |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|:--|:--|
+| before | 661 | 2,098 | 688 | 2,957 | 984 | 921 | 333 | 586 | 15.5, 17.5–19 | 16.25–17.5, 18, 18.5–19 |
+| after | 618 | 2,224 | 679 | 2,998 | 984 | 889 | 329 | 753 | 14.75, 15.5–19 | 16.5–19 |
+
+Street names: none fewer at 15, 3.5% fewer at 16, 1.2% at 18. Group 2: 9 fewer drops,
+41 more placed. The Opéra from 15.5 without a gap; the cathedral from 16.5 without a gap
+(before, from 16.25 with gaps at 17.75 and 18.25; at 16.25 the rue Saint-Louis-en-l'Île's
+name, moved by the hold, is in its way). Kept-blocked: 586 → 753, from the size term (c
+alone: 671; the categories' bands interleave within group 1, the excused case). Dropped:
+the text on the left (and `placed.reversed` for points of interest, the client's mirrored
+offset).
+
+Latency: from zoom 15.75 the first chain's step k waits for the second chain's step
+k − 1, which itself needs the first chain's step k − 1: the steps interleave, the work is
+the same. What the street names wait for is the second chain's steps, natively 1.4 to
+2.1 ms a view at zoom 15.5 to 16 and 2.7 to 3.7 ms at 17 to 19 (`test_label_kept time`,
+6 views; the first chain 9 to 73 ms), so about a tenth more before the first chain's
+labels of a step when both chains are computed from scratch, and nothing when the second
+chain's step below is already there (zooming in step by step). Not removed: the boxes held
+are those of the second chain's placement at the step below, which only that chain
+computes.
