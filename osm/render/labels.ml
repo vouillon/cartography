@@ -17,6 +17,25 @@ let deg v = float v *. 1e-7
 let proj_y lat =
   int_of_float (Float.round (Mercator.y_of_lat (deg lat) /. unit_m))
 
+external rust_project_y_tagged : int array -> int array -> unit
+  = "caml_osmg_project_y_tagged"
+[@@noalloc]
+
+let area_py_buf_key = Domain.DLS.new_key (fun () -> ref [||])
+
+let project_y_scratch lats =
+  let n = Array.length lats in
+  let r = Domain.DLS.get area_py_buf_key in
+  let buf =
+    if Array.length !r >= n then !r
+    else
+      let b = Array.make (max n 64) 0 in
+      if n <= 65_536 then r := b;
+      b
+  in
+  rust_project_y_tagged lats buf;
+  buf
+
 let unproj_y y =
   int_of_float (Float.round (Mercator.lat_of_y (float y *. unit_m) *. 1e7))
 
@@ -556,22 +575,26 @@ let places (t : Build.tables) =
    of the outer ring), on projected coordinates; and the area of the whole, square
    Mercator metres. *)
 let area_anchor px lats rings polygons =
-  let py = Array.map proj_y lats in
+  let py = project_y_scratch lats in
   let ring_area k =
-    let a = rings.(k) and n = rings.(k + 1) - rings.(k) in
+    let a = Array.unsafe_get rings k
+    and n = Array.unsafe_get rings (k + 1) - Array.unsafe_get rings k in
     let s = ref 0. in
     for i = 0 to n - 1 do
       let j = if i = n - 1 then 0 else i + 1 in
       s :=
         !s
-        +. ((float px.(a + i) *. float py.(a + j))
-           -. (float px.(a + j) *. float py.(a + i)))
+        +. ((float (Array.unsafe_get px (a + i))
+            *. float (Array.unsafe_get py (a + j)))
+           -. (float (Array.unsafe_get px (a + j))
+              *. float (Array.unsafe_get py (a + i))))
     done;
     Float.abs !s /. 2.
   in
   let total = ref 0. and best = ref (-1) and best_area = ref (-1.) in
   for p = 0 to Array.length polygons - 2 do
-    let r0 = polygons.(p) and r1 = polygons.(p + 1) in
+    let r0 = Array.unsafe_get polygons p
+    and r1 = Array.unsafe_get polygons (p + 1) in
     if r1 > r0 then begin
       let outer = ring_area r0 in
       let holes = ref 0. in
@@ -587,22 +610,24 @@ let area_anchor px lats rings polygons =
   done;
   if !best < 0 then None
   else begin
-    let r0 = polygons.(!best) and r1 = polygons.(!best + 1) in
-    let v0 = rings.(r0) and v1 = rings.(r1) in
-    let sub_x = Array.sub px v0 (v1 - v0)
-    and sub_y = Array.sub py v0 (v1 - v0) in
-    let coords = Geom.Coords.of_arrays sub_x sub_y in
-    let poly =
-      {
-        Geom.Polygon.coords;
-        rings = Array.init (r1 - r0 + 1) (fun k -> rings.(r0 + k) - v0);
-      }
-    in
-    let x0, y0, x1, y1 = bounds sub_x sub_y in
+    let r0 = Array.unsafe_get polygons !best
+    and r1 = Array.unsafe_get polygons (!best + 1) in
+    let v0 = Array.unsafe_get rings r0 and v1 = Array.unsafe_get rings r1 in
+    let x0 = ref max_int
+    and y0 = ref max_int
+    and x1 = ref min_int
+    and y1 = ref min_int in
+    for i = v0 to v1 - 1 do
+      let x = Array.unsafe_get px i and y = Array.unsafe_get py i in
+      if x < !x0 then x0 := x;
+      if x > !x1 then x1 := x;
+      if y < !y0 then y0 := y;
+      if y > !y1 then y1 := y
+    done;
     (* A precision of 1/200 of the polygon's size: the label is a few pixels wide at
        any zoom it is drawn at, and big rings cost less. *)
-    let precision = Float.max 1. (float (max (x1 - x0) (y1 - y0)) /. 200.) in
-    let l = Spatial_geom.Polylabel.polygon ~precision poly in
+    let precision = Float.max 1. (float (max (!x1 - !x0) (!y1 - !y0)) /. 200.) in
+    let l = Spatial_geom.Polylabel.polygon_tagged ~precision px py rings ~r0 ~r1 in
     Some (l.x, unproj_y l.y, !total *. unit_m *. unit_m)
   end
 

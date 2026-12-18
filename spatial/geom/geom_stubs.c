@@ -57,6 +57,12 @@ extern void osmk_polylabel_search(
     int64_t ox, int64_t oy, double w, double hgt, double gx, double gy,
     double precision, double *out_xy);
 
+extern void osmk_polylabel_tagged(
+    const intptr_t *xs_tagged, const intptr_t *ys_tagged, uintptr_t n_verts,
+    const intptr_t *rings_tagged, uintptr_t n_rings_plus_1,
+    uintptr_t r0_idx, uintptr_t r1_idx, double precision_in,
+    int64_t *out_xy, double *out_dist);
+
 extern intptr_t osmk_tier_snap_single_i32(
     const int32_t *lons, const int32_t *lats, uintptr_t nv_in,
     double origin_x, double origin_y, double quantum,
@@ -427,6 +433,35 @@ value caml_osmg_polylabel_search_byte(value *argv, int argn)
       argv[0], argv[1], argv[2], Long_val(argv[3]), Long_val(argv[4]),
       Double_val(argv[5]), Double_val(argv[6]), Double_val(argv[7]),
       Double_val(argv[8]), Double_val(argv[9]), argv[10]);
+}
+
+value caml_osmg_polylabel_tagged(
+    value xs, value ys, value rings, intnat r0, intnat r1,
+    double precision, value out_xy, value out_dist)
+{
+  mlsize_t n_verts = Wosize_val(xs);
+  mlsize_t n_rings_p1 = Wosize_val(rings);
+  int64_t res_xy[2] = { 0, 0 };
+  double res_d = 0.0;
+  if (n_verts > 0 && Wosize_val(ys) >= n_verts && r0 >= 0 && r1 > r0
+      && (mlsize_t)r1 < n_rings_p1) {
+    osmk_polylabel_tagged(
+        int_array_cptr(xs, 0), int_array_cptr(ys, 0), (uintptr_t)n_verts,
+        int_array_cptr(rings, 0), (uintptr_t)n_rings_p1,
+        (uintptr_t)r0, (uintptr_t)r1, precision, res_xy, &res_d);
+  }
+  Field(out_xy, 0) = Val_long((intnat)res_xy[0]);
+  Field(out_xy, 1) = Val_long((intnat)res_xy[1]);
+  Store_double_field(out_dist, 0, res_d);
+  return Val_unit;
+}
+
+value caml_osmg_polylabel_tagged_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_polylabel_tagged(
+      argv[0], argv[1], argv[2], Long_val(argv[3]), Long_val(argv[4]),
+      Double_val(argv[5]), argv[6], argv[7]);
 }
 
 /* ---- Mercator projection & fused Tier-3 single-part snap ---- */
@@ -892,6 +927,69 @@ value caml_osmg_polylabel_search_rel_byte(value *argv, int argn)
   return caml_osmg_polylabel_search_rel(
       argv[0], argv[1], argv[2], argv[3], argv[4],
       argv[5], argv[6], argv[7], argv[8], argv[9], argv[10]);
+}
+
+value caml_osmg_polylabel_tagged_rel(
+    value xs, value ys, value rings, value v_r0, value v_r1,
+    value v_precision, value out_xy, value out_dist)
+{
+  CAMLparam5(xs, ys, rings, out_xy, out_dist);
+  mlsize_t n_verts = Wosize_val(xs);
+  mlsize_t n_rings_p1 = Wosize_val(rings);
+  intnat r0 = Long_val(v_r0);
+  intnat r1 = Long_val(v_r1);
+  double precision = Double_val(v_precision);
+  int64_t res_xy[2] = { 0, 0 };
+  double res_d = 0.0;
+  if (n_verts > 0 && Wosize_val(ys) >= n_verts && r0 >= 0 && r1 > r0
+      && (mlsize_t)r1 < n_rings_p1) {
+    intnat v0 = Long_val(Field(rings, r0));
+    intnat v1 = Long_val(Field(rings, r1));
+    mlsize_t nv = (v1 > v0 && v0 >= 0 && (mlsize_t)v1 <= n_verts)
+                      ? (mlsize_t)(v1 - v0)
+                      : 0;
+    mlsize_t nr_p1 = (mlsize_t)(r1 - r0 + 1);
+    if (nv > 0) {
+      intptr_t *tx = (intptr_t *)malloc(nv * sizeof(intptr_t));
+      intptr_t *ty = (intptr_t *)malloc(nv * sizeof(intptr_t));
+      intptr_t stack_rings[64];
+      intptr_t *tr = (nr_p1 <= 64)
+                         ? stack_rings
+                         : (intptr_t *)malloc(nr_p1 * sizeof(intptr_t));
+      if (tx && ty && tr) {
+        memcpy(tx, int_array_cptr(xs, (mlsize_t)v0), nv * sizeof(intptr_t));
+        memcpy(ty, int_array_cptr(ys, (mlsize_t)v0), nv * sizeof(intptr_t));
+        for (mlsize_t k = 0; k < nr_p1; k++) {
+          intnat rk = Long_val(Field(rings, r0 + (intnat)k)) - v0;
+          tr[k] = (intptr_t)Val_long(rk);
+        }
+        caml_release_runtime_system();
+        osmk_polylabel_tagged(
+            tx, ty, (uintptr_t)nv, tr, (uintptr_t)nr_p1,
+            0, (uintptr_t)(nr_p1 - 1), precision, res_xy, &res_d);
+        caml_acquire_runtime_system();
+      } else {
+        osmk_polylabel_tagged(
+            int_array_cptr(xs, 0), int_array_cptr(ys, 0), (uintptr_t)n_verts,
+            int_array_cptr(rings, 0), (uintptr_t)n_rings_p1,
+            (uintptr_t)r0, (uintptr_t)r1, precision, res_xy, &res_d);
+      }
+      free(tx);
+      free(ty);
+      if (tr != stack_rings) free(tr);
+    }
+  }
+  Field(out_xy, 0) = Val_long((intnat)res_xy[0]);
+  Field(out_xy, 1) = Val_long((intnat)res_xy[1]);
+  Store_double_field(out_dist, 0, res_d);
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmg_polylabel_tagged_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_polylabel_tagged_rel(
+      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
 }
 
 value caml_osmg_ring_self_intersects_tagged_rel(value xs, value ys, value v_n, value v_budget)

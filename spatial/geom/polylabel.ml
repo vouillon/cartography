@@ -96,6 +96,47 @@ external rust_polylabel_search_rel :
   float array ->
   unit = "caml_osmg_polylabel_search_rel_byte" "caml_osmg_polylabel_search_rel"
 
+external rust_polylabel_tagged :
+  int array ->
+  int array ->
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (float[@unboxed]) ->
+  int array ->
+  float array ->
+  unit = "caml_osmg_polylabel_tagged_byte" "caml_osmg_polylabel_tagged"
+[@@noalloc]
+
+external rust_polylabel_tagged_rel :
+  int array ->
+  int array ->
+  int array ->
+  int ->
+  int ->
+  float ->
+  int array ->
+  float array ->
+  unit = "caml_osmg_polylabel_tagged_rel_byte" "caml_osmg_polylabel_tagged_rel"
+
+let polygon_tagged ?precision (xs : int array) (ys : int array)
+    (rings : int array) ~r0 ~r1 =
+  if r1 <= r0 || r0 < 0 || r1 >= Array.length rings then
+    invalid_arg "Polylabel.polygon_tagged: invalid ring range";
+  let v0 = Array.unsafe_get rings r0 and v1 = Array.unsafe_get rings r1 in
+  let n = v1 - v0 in
+  if n <= 0 then invalid_arg "Polylabel.polygon_tagged: empty polygon";
+  let prec = match precision with Some e -> Float.max e 1e-3 | None -> -1. in
+  let out_xy = [| 0; 0 |] and out_d = [| 0. |] in
+  if n >= 256 then
+    rust_polylabel_tagged_rel xs ys rings r0 r1 prec out_xy out_d
+  else rust_polylabel_tagged xs ys rings r0 r1 prec out_xy out_d;
+  {
+    x = Array.unsafe_get out_xy 0;
+    y = Array.unsafe_get out_xy 1;
+    distance = Array.unsafe_get out_d 0;
+  }
+
 let polygon ?precision (p : Geom.Polygon.t) =
   let n = Geom.Polygon.num_vertices p in
   if n = 0 then invalid_arg "Polylabel.polygon: empty polygon";

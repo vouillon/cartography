@@ -1287,11 +1287,40 @@ let polylabel_random =
     (fun rings ->
       let p = poly rings in
       let l = Polylabel.polygon p in
+      let xs_p, ys_p = Geom.Coords.to_arrays p.coords in
+      let pad = 3 in
+      let xs_pad =
+        Array.init
+          (Array.length xs_p + (2 * pad))
+          (fun i ->
+            if i < pad || i >= pad + Array.length xs_p then 777
+            else xs_p.(i - pad))
+      and ys_pad =
+        Array.init
+          (Array.length ys_p + (2 * pad))
+          (fun i ->
+            if i < pad || i >= pad + Array.length ys_p then -555
+            else ys_p.(i - pad))
+      and rings_pad =
+        Array.init
+          (Array.length p.rings + 2)
+          (fun k ->
+            if k = 0 then 0
+            else if k <= Array.length p.rings then p.rings.(k - 1) + pad
+            else Array.length xs_p + (2 * pad))
+      in
+      let lt =
+        Polylabel.polygon_tagged xs_pad ys_pad rings_pad ~r0:1
+          ~r1:(Array.length p.rings)
+      in
       let gx, gy = Measure.centroid p in
       let dg = Polylabel.distance_to_boundary p gx gy in
       P.point_in_polygon p l.x l.y = P.Inside
       && l.distance > 0.
-      && (dg <= 0. || l.distance >= dg -. 1.))
+      && (dg <= 0. || l.distance >= dg -. 1.)
+      && lt.x = l.x && lt.y = l.y
+      && Int64.equal (Int64.bits_of_float lt.distance)
+           (Int64.bits_of_float l.distance))
 
 let polylabel_fixed =
   fixed "polylabel: fixed cases" (fun () ->

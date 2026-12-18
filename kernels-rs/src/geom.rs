@@ -3852,6 +3852,81 @@ impl PolylabelState {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn signed_distance_4pts_avx2(&self, xs4: [f64; 4], ys4: [f64; 4]) -> [f64; 4] {
+        use std::arch::x86_64::*;
+        let ne = self.eax.len();
+        let eax = self.eax.as_ptr();
+        let eay = self.eay.as_ptr();
+        let eby = self.eby.as_ptr();
+        let edx = self.edx.as_ptr();
+        let edy = self.edy.as_ptr();
+        let elen2 = self.elen2.as_ptr();
+
+        let vx = unsafe { _mm256_loadu_pd(xs4.as_ptr()) };
+        let vy = unsafe { _mm256_loadu_pd(ys4.as_ptr()) };
+        let vzero = _mm256_setzero_pd();
+        let vone = _mm256_set1_pd(1.0);
+        let mut vbest = _mm256_set1_pd(f64::INFINITY);
+        let mut inside_bits: u32 = 0;
+
+        for e in 0..ne {
+            let ax = _mm256_set1_pd(unsafe { *eax.add(e) });
+            let ay = _mm256_set1_pd(unsafe { *eay.add(e) });
+            let by = _mm256_set1_pd(unsafe { *eby.add(e) });
+            let dx = _mm256_set1_pd(unsafe { *edx.add(e) });
+            let dy = _mm256_set1_pd(unsafe { *edy.add(e) });
+
+            let ay_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(ay, vy);
+            let by_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(by, vy);
+            let straddle = _mm256_xor_pd(ay_gt, by_gt);
+            if _mm256_movemask_pd(straddle) != 0 {
+                let x_cross = _mm256_add_pd(
+                    _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
+                    ax,
+                );
+                let x_lt = _mm256_cmp_pd::<_CMP_LT_OQ>(vx, x_cross);
+                let hit = _mm256_and_pd(straddle, x_lt);
+                inside_bits ^= _mm256_movemask_pd(hit) as u32;
+            }
+
+            let len2_s = unsafe { *elen2.add(e) };
+            let d2 = if len2_s == 0.0 {
+                let qx = _mm256_sub_pd(ax, vx);
+                let qy = _mm256_sub_pd(ay, vy);
+                _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
+            } else {
+                let len2 = _mm256_set1_pd(len2_s);
+                let num = _mm256_add_pd(
+                    _mm256_mul_pd(_mm256_sub_pd(vx, ax), dx),
+                    _mm256_mul_pd(_mm256_sub_pd(vy, ay), dy),
+                );
+                let t0 = _mm256_div_pd(num, len2);
+                let t = _mm256_max_pd(_mm256_min_pd(t0, vone), vzero);
+                let qx = _mm256_sub_pd(_mm256_add_pd(ax, _mm256_mul_pd(t, dx)), vx);
+                let qy = _mm256_sub_pd(_mm256_add_pd(ay, _mm256_mul_pd(t, dy)), vy);
+                _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
+            };
+            vbest = _mm256_min_pd(vbest, d2);
+        }
+
+        let mut best = [0.0f64; 4];
+        unsafe { _mm256_storeu_pd(best.as_mut_ptr(), vbest) };
+        let mut out = [0.0f64; 4];
+        for k in 0..4 {
+            let b = best[k];
+            out[k] = if b == 0.0 {
+                0.0
+            } else if ((inside_bits >> k) & 1) != 0 {
+                b.sqrt()
+            } else {
+                -b.sqrt()
+            };
+        }
+        out
+    }
+
     #[inline(always)]
     fn signed_distance(&self, use_avx2: bool, x: f64, y: f64) -> f64 {
         #[cfg(target_arch = "x86_64")]
@@ -3862,11 +3937,71 @@ impl PolylabelState {
         self.signed_distance_scalar(x, y)
     }
 
-    fn search(
+    #[inline(always)]
+    fn signed_distance_4pts(&self, use_avx2: bool, xs4: [f64; 4], ys4: [f64; 4]) -> [f64; 4] {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            return unsafe { self.signed_distance_4pts_avx2(xs4, ys4) };
+        }
+        let _ = use_avx2;
+        [
+            self.signed_distance_scalar(xs4[0], ys4[0]),
+            self.signed_distance_scalar(xs4[1], ys4[1]),
+            self.signed_distance_scalar(xs4[2], ys4[2]),
+            self.signed_distance_scalar(xs4[3], ys4[3]),
+        ]
+    }
+
+    fn build_edges_tagged(
         &mut self,
-        xs: &[i32],
-        ys: &[i32],
+        xs_tagged: &[isize],
+        ys_tagged: &[isize],
         rings_tagged: &[isize],
+        r0_idx: usize,
+        r1_idx: usize,
+        ox: i64,
+        oy: i64,
+    ) {
+        let v_start = (rings_tagged[r0_idx] >> 1) as usize;
+        let v_end = (rings_tagged[r1_idx] >> 1) as usize;
+        let ne = v_end.saturating_sub(v_start);
+        self.eax.clear();
+        self.eay.clear();
+        self.eby.clear();
+        self.edx.clear();
+        self.edy.clear();
+        self.elen2.clear();
+        self.eax.reserve(ne);
+        self.eay.reserve(ne);
+        self.eby.reserve(ne);
+        self.edx.reserve(ne);
+        self.edy.reserve(ne);
+        self.elen2.reserve(ne);
+        for k in r0_idx..r1_idx {
+            let a0 = (rings_tagged[k] >> 1) as usize;
+            let a1 = (rings_tagged[k + 1] >> 1) as usize;
+            let n = a1.saturating_sub(a0);
+            for i in 0..n {
+                let a = a0 + i;
+                let b = a0 + if i + 1 == n { 0 } else { i + 1 };
+                let ax = ((xs_tagged[a] >> 1) as i64 - ox) as f64;
+                let ay = ((ys_tagged[a] >> 1) as i64 - oy) as f64;
+                let bx = ((xs_tagged[b] >> 1) as i64 - ox) as f64;
+                let by = ((ys_tagged[b] >> 1) as i64 - oy) as f64;
+                let dx = bx - ax;
+                let dy = by - ay;
+                self.eax.push(ax);
+                self.eay.push(ay);
+                self.eby.push(by);
+                self.edx.push(dx);
+                self.edy.push(dy);
+                self.elen2.push(dx * dx + dy * dy);
+            }
+        }
+    }
+
+    fn search_prepared(
+        &mut self,
         ox: i64,
         oy: i64,
         w: f64,
@@ -3875,7 +4010,6 @@ impl PolylabelState {
         gy: f64,
         precision: f64,
     ) -> (f64, f64) {
-        self.build_edges(xs, ys, rings_tagged, ox, oy);
         self.heap.clear();
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = std::is_x86_feature_detected!("avx2");
@@ -3902,22 +4036,30 @@ impl PolylabelState {
             best = bbox_cell;
         }
 
-        let consider = |st: &mut PolylabelState, best: &mut PolyCell, cx: f64, cy: f64, h: f64| {
-            let c = make(st, cx, cy, h);
-            if c.max > best.d + precision {
-                st.heap_push(c);
-            }
-            if c.d > best.d {
-                *best = c;
-            }
-        };
+        let consider_d =
+            |st: &mut PolylabelState, best: &mut PolyCell, cx: f64, cy: f64, h: f64, d: f64| {
+                let c = PolyCell {
+                    cx,
+                    cy,
+                    h,
+                    d,
+                    max: d + (h * sqrt2),
+                };
+                if c.max > best.d + precision {
+                    st.heap_push(c);
+                }
+                if c.d > best.d {
+                    *best = c;
+                }
+            };
 
         let h = cell_size / 2.0;
         let mut x = 0.0;
         while x < w {
             let mut y = 0.0;
             while y < hgt {
-                consider(self, &mut best, x + h, y + h, h);
+                let d = self.signed_distance(use_avx2, x + h, y + h);
+                consider_d(self, &mut best, x + h, y + h, h, d);
                 y += cell_size;
             }
             x += cell_size;
@@ -3929,14 +4071,364 @@ impl PolylabelState {
                 break;
             }
             let h = c.h / 2.0;
-            consider(self, &mut best, c.cx - h, c.cy - h, h);
-            consider(self, &mut best, c.cx + h, c.cy - h, h);
-            consider(self, &mut best, c.cx - h, c.cy + h, h);
-            consider(self, &mut best, c.cx + h, c.cy + h, h);
+            let xs4 = [c.cx - h, c.cx + h, c.cx - h, c.cx + h];
+            let ys4 = [c.cy - h, c.cy - h, c.cy + h, c.cy + h];
+            let ds = self.signed_distance_4pts(use_avx2, xs4, ys4);
+            consider_d(self, &mut best, xs4[0], ys4[0], h, ds[0]);
+            consider_d(self, &mut best, xs4[1], ys4[1], h, ds[1]);
+            consider_d(self, &mut best, xs4[2], ys4[2], h, ds[2]);
+            consider_d(self, &mut best, xs4[3], ys4[3], h, ds[3]);
         }
 
         (best.cx + (ox as f64), best.cy + (oy as f64))
     }
+
+    fn search(
+        &mut self,
+        xs: &[i32],
+        ys: &[i32],
+        rings_tagged: &[isize],
+        ox: i64,
+        oy: i64,
+        w: f64,
+        hgt: f64,
+        gx: f64,
+        gy: f64,
+        precision: f64,
+    ) -> (f64, f64) {
+        self.build_edges(xs, ys, rings_tagged, ox, oy);
+        self.search_prepared(ox, oy, w, hgt, gx, gy, precision)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn signed_distance_origin0_4pts_avx2(
+        &self,
+        xs4: [f64; 4],
+        ys4: [f64; 4],
+        ox_f: f64,
+        oy_f: f64,
+    ) -> [f64; 4] {
+        use std::arch::x86_64::*;
+        let ne = self.eax.len();
+        let eax = self.eax.as_ptr();
+        let eay = self.eay.as_ptr();
+        let eby = self.eby.as_ptr();
+        let edx = self.edx.as_ptr();
+        let edy = self.edy.as_ptr();
+        let elen2 = self.elen2.as_ptr();
+
+        let vx = unsafe { _mm256_loadu_pd(xs4.as_ptr()) };
+        let vy = unsafe { _mm256_loadu_pd(ys4.as_ptr()) };
+        let vzero = _mm256_setzero_pd();
+        let vone = _mm256_set1_pd(1.0);
+        let mut vbest = _mm256_set1_pd(f64::INFINITY);
+        let mut inside_bits: u32 = 0;
+
+        for e in 0..ne {
+            let ax = _mm256_set1_pd(unsafe { *eax.add(e) } + ox_f);
+            let ay = _mm256_set1_pd(unsafe { *eay.add(e) } + oy_f);
+            let by = _mm256_set1_pd(unsafe { *eby.add(e) } + oy_f);
+            let dx = _mm256_set1_pd(unsafe { *edx.add(e) });
+            let dy = _mm256_set1_pd(unsafe { *edy.add(e) });
+
+            let ay_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(ay, vy);
+            let by_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(by, vy);
+            let straddle = _mm256_xor_pd(ay_gt, by_gt);
+            if _mm256_movemask_pd(straddle) != 0 {
+                let x_cross = _mm256_add_pd(
+                    _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
+                    ax,
+                );
+                let x_lt = _mm256_cmp_pd::<_CMP_LT_OQ>(vx, x_cross);
+                let hit = _mm256_and_pd(straddle, x_lt);
+                inside_bits ^= _mm256_movemask_pd(hit) as u32;
+            }
+
+            let len2_s = unsafe { *elen2.add(e) };
+            let d2 = if len2_s == 0.0 {
+                let qx = _mm256_sub_pd(ax, vx);
+                let qy = _mm256_sub_pd(ay, vy);
+                _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
+            } else {
+                let len2 = _mm256_set1_pd(len2_s);
+                let num = _mm256_add_pd(
+                    _mm256_mul_pd(_mm256_sub_pd(vx, ax), dx),
+                    _mm256_mul_pd(_mm256_sub_pd(vy, ay), dy),
+                );
+                let t0 = _mm256_div_pd(num, len2);
+                let t = _mm256_max_pd(_mm256_min_pd(t0, vone), vzero);
+                let qx = _mm256_sub_pd(_mm256_add_pd(ax, _mm256_mul_pd(t, dx)), vx);
+                let qy = _mm256_sub_pd(_mm256_add_pd(ay, _mm256_mul_pd(t, dy)), vy);
+                _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
+            };
+            vbest = _mm256_min_pd(vbest, d2);
+        }
+
+        let mut best = [0.0f64; 4];
+        unsafe { _mm256_storeu_pd(best.as_mut_ptr(), vbest) };
+        let mut out = [0.0f64; 4];
+        for k in 0..4 {
+            let b = best[k];
+            out[k] = if b == 0.0 {
+                0.0
+            } else if ((inside_bits >> k) & 1) != 0 {
+                b.sqrt()
+            } else {
+                -b.sqrt()
+            };
+        }
+        out
+    }
+
+    fn signed_distance_origin0_scalar(&self, x: f64, y: f64, ox_f: f64, oy_f: f64) -> f64 {
+        let ne = self.eax.len();
+        let mut inside = false;
+        let mut best = f64::INFINITY;
+        for e in 0..ne {
+            let ax = self.eax[e] + ox_f;
+            let ay = self.eay[e] + oy_f;
+            let by = self.eby[e] + oy_f;
+            let dx = self.edx[e];
+            let dy = self.edy[e];
+            if (ay > y) != (by > y) && x < (dx * (y - ay) / dy) + ax {
+                inside = !inside;
+            }
+            let len2 = self.elen2[e];
+            let mut t = if len2 == 0.0 {
+                0.0
+            } else {
+                (((x - ax) * dx) + ((y - ay) * dy)) / len2
+            };
+            if t < 0.0 {
+                t = 0.0;
+            } else if t > 1.0 {
+                t = 1.0;
+            }
+            let qx = ax + (t * dx) - x;
+            let qy = ay + (t * dy) - y;
+            let d2 = (qx * qx) + (qy * qy);
+            if d2 < best {
+                best = d2;
+            }
+        }
+        if best == 0.0 {
+            0.0
+        } else if inside {
+            best.sqrt()
+        } else {
+            -best.sqrt()
+        }
+    }
+}
+
+#[inline(always)]
+fn locate_ring_tagged(
+    xs_tagged: &[isize],
+    ys_tagged: &[isize],
+    a0: usize,
+    a1: usize,
+    px: i64,
+    py: i64,
+) -> i32 {
+    let n = a1.saturating_sub(a0);
+    if n == 0 {
+        return 0;
+    }
+    let mut inside = false;
+    let mut ax = (unsafe { *xs_tagged.get_unchecked(a0) } >> 1) as i64;
+    let mut ay = (unsafe { *ys_tagged.get_unchecked(a0) } >> 1) as i64;
+    for i in 0..n {
+        let j = a0 + if i + 1 < n { i + 1 } else { 0 };
+        let bx = (unsafe { *xs_tagged.get_unchecked(j) } >> 1) as i64;
+        let by = (unsafe { *ys_tagged.get_unchecked(j) } >> 1) as i64;
+        if locate_scaled_edge(ax, ay, bx, by, px, py, &mut inside) {
+            return 1;
+        }
+        ax = bx;
+        ay = by;
+    }
+    if inside { 2 } else { 0 }
+}
+
+#[inline(always)]
+fn point_in_polygon_tagged(
+    xs_tagged: &[isize],
+    ys_tagged: &[isize],
+    rings_tagged: &[isize],
+    r0_idx: usize,
+    r1_idx: usize,
+    px: i64,
+    py: i64,
+) -> i32 {
+    if r1_idx <= r0_idx {
+        return 0;
+    }
+    let o0 = (rings_tagged[r0_idx] >> 1) as usize;
+    let o1 = (rings_tagged[r0_idx + 1] >> 1) as usize;
+    let loc = locate_ring_tagged(xs_tagged, ys_tagged, o0, o1, px, py);
+    if loc != 2 {
+        return loc;
+    }
+    for k in (r0_idx + 1)..r1_idx {
+        let h0 = (rings_tagged[k] >> 1) as usize;
+        let h1 = (rings_tagged[k + 1] >> 1) as usize;
+        match locate_ring_tagged(xs_tagged, ys_tagged, h0, h1, px, py) {
+            0 => {}
+            1 => return 1,
+            _ => return 0,
+        }
+    }
+    2
+}
+
+fn centroid_tagged(
+    xs_tagged: &[isize],
+    ys_tagged: &[isize],
+    rings_tagged: &[isize],
+    r0_idx: usize,
+    r1_idx: usize,
+) -> (f64, f64) {
+    let v0 = (rings_tagged[r0_idx] >> 1) as usize;
+    let v1 = (rings_tagged[r1_idx] >> 1) as usize;
+    let x0 = (xs_tagged[v0] >> 1) as i64;
+    let y0 = (ys_tagged[v0] >> 1) as i64;
+    let mut sa = 0.0f64;
+    let mut sx = 0.0f64;
+    let mut sy = 0.0f64;
+    for k in r0_idx..r1_idx {
+        let a0 = (rings_tagged[k] >> 1) as usize;
+        let a1 = (rings_tagged[k + 1] >> 1) as usize;
+        let m = a1.saturating_sub(a0);
+        if m >= 3 {
+            let rx0 = (xs_tagged[a0] >> 1) as i64;
+            let ry0 = (ys_tagged[a0] >> 1) as i64;
+            let mut area2: i128 = 0;
+            for i in 1..(m - 1) {
+                let ax = ((xs_tagged[a0 + i] >> 1) as i64 - rx0) as i128;
+                let ay = ((ys_tagged[a0 + i] >> 1) as i64 - ry0) as i128;
+                let bx = ((xs_tagged[a0 + i + 1] >> 1) as i64 - rx0) as i128;
+                let by = ((ys_tagged[a0 + i + 1] >> 1) as i64 - ry0) as i128;
+                area2 += ax * by - ay * bx;
+            }
+            let sign_r = if area2 > 0 {
+                1.0f64
+            } else if area2 < 0 {
+                -1.0f64
+            } else {
+                0.0f64
+            };
+            let want = if k == r0_idx { 1.0f64 } else { -1.0f64 };
+            let s = if sign_r == 0.0 { 0.0 } else { want * sign_r };
+            for i in 0..m {
+                let j = if i + 1 == m { 0 } else { i + 1 };
+                let ax = ((xs_tagged[a0 + i] >> 1) as i64 - x0) as f64;
+                let ay = ((ys_tagged[a0 + i] >> 1) as i64 - y0) as f64;
+                let bx = ((xs_tagged[a0 + j] >> 1) as i64 - x0) as f64;
+                let by = ((ys_tagged[a0 + j] >> 1) as i64 - y0) as f64;
+                let cr = s * ((ax * by) - (bx * ay));
+                sa += cr;
+                sx += (ax + bx) * cr;
+                sy += (ay + by) * cr;
+            }
+        }
+    }
+    if sa == 0.0 {
+        let n = v1.saturating_sub(v0);
+        let mut mx = 0.0f64;
+        let mut my = 0.0f64;
+        for i in v0..v1 {
+            mx += ((xs_tagged[i] >> 1) as i64 - x0) as f64;
+            my += ((ys_tagged[i] >> 1) as i64 - y0) as f64;
+        }
+        (x0 as f64 + (mx / n as f64), y0 as f64 + (my / n as f64))
+    } else {
+        (x0 as f64 + (sx / (3.0 * sa)), y0 as f64 + (sy / (3.0 * sa)))
+    }
+}
+
+fn finish_tagged(
+    st: &PolylabelState,
+    use_avx2: bool,
+    xs_tagged: &[isize],
+    ys_tagged: &[isize],
+    rings_tagged: &[isize],
+    r0_idx: usize,
+    r1_idx: usize,
+    ox_f: f64,
+    oy_f: f64,
+    fx: f64,
+    fy: f64,
+) -> Option<(i64, i64, f64)> {
+    const OFFSETS: [(i64, i64); 9] = [
+        (0, 0),
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ];
+    let x0 = fx.round();
+    let y0 = fy.round();
+    let mut cand_x = [0.0f64; 9];
+    let mut cand_y = [0.0f64; 9];
+    let mut cand_xi = [0i64; 9];
+    let mut cand_yi = [0i64; 9];
+    let mut nc = 0usize;
+    for &(dx, dy) in &OFFSETS {
+        let cx = x0 + (dx as f64);
+        let cy = y0 + (dy as f64);
+        let xi = cx as i64;
+        let yi = cy as i64;
+        if point_in_polygon_tagged(xs_tagged, ys_tagged, rings_tagged, r0_idx, r1_idx, xi, yi) == 2
+        {
+            cand_x[nc] = cx;
+            cand_y[nc] = cy;
+            cand_xi[nc] = xi;
+            cand_yi[nc] = yi;
+            nc += 1;
+        }
+    }
+    if nc == 0 {
+        return None;
+    }
+    let mut dists = [0.0f64; 9];
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        while i + 4 <= nc {
+            let ds = unsafe {
+                st.signed_distance_origin0_4pts_avx2(
+                    [cand_x[i], cand_x[i + 1], cand_x[i + 2], cand_x[i + 3]],
+                    [cand_y[i], cand_y[i + 1], cand_y[i + 2], cand_y[i + 3]],
+                    ox_f,
+                    oy_f,
+                )
+            };
+            dists[i] = ds[0];
+            dists[i + 1] = ds[1];
+            dists[i + 2] = ds[2];
+            dists[i + 3] = ds[3];
+            i += 4;
+        }
+    }
+    let _ = use_avx2;
+    while i < nc {
+        dists[i] = st.signed_distance_origin0_scalar(cand_x[i], cand_y[i], ox_f, oy_f);
+        i += 1;
+    }
+    let mut best_idx = 0usize;
+    let mut best_d = dists[0];
+    for k in 1..nc {
+        if dists[k] > best_d {
+            best_d = dists[k];
+            best_idx = k;
+        }
+    }
+    Some((cand_xi[best_idx], cand_yi[best_idx], best_d))
 }
 
 thread_local! {
@@ -3975,6 +4467,103 @@ pub unsafe extern "C" fn osmk_polylabel_search(
     });
 }
 
+/// Full Polylabel (bbox + centroid + 4-pt AVX2 search + exact finish/fallback) directly on
+/// OCaml tagged `int array`s for polygon rings `[r0_idx, r1_idx)`.
+/// `precision < 0.0` uses the default `max(1.0, max(w, h) / 1000.0)`; otherwise `max(precision, 1e-3)`.
+/// Writes `out_xy[0] = x`, `out_xy[1] = y`, `out_dist[0] = distance`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_polylabel_tagged(
+    xs_tagged: *const isize,
+    ys_tagged: *const isize,
+    n_verts: usize,
+    rings_tagged: *const isize,
+    n_rings_plus_1: usize,
+    r0_idx: usize,
+    r1_idx: usize,
+    precision_in: f64,
+    out_xy: *mut i64,
+    out_dist: *mut f64,
+) {
+    if n_verts == 0 || r1_idx <= r0_idx || r1_idx >= n_rings_plus_1 {
+        return;
+    }
+    let xs = unsafe { std::slice::from_raw_parts(xs_tagged, n_verts) };
+    let ys = unsafe { std::slice::from_raw_parts(ys_tagged, n_verts) };
+    let rings = unsafe { std::slice::from_raw_parts(rings_tagged, n_rings_plus_1) };
+    let o0 = (rings[r0_idx] >> 1) as usize;
+    let o1 = (rings[r0_idx + 1] >> 1) as usize;
+    let v0 = o0;
+    let v1 = (rings[r1_idx] >> 1) as usize;
+    if v1 <= v0 || o1 <= o0 || v1 > n_verts {
+        return;
+    }
+    let mut xmin = i64::MAX;
+    let mut ymin = i64::MAX;
+    let mut xmax = i64::MIN;
+    let mut ymax = i64::MIN;
+    for i in o0..o1 {
+        let x = (xs[i] >> 1) as i64;
+        let y = (ys[i] >> 1) as i64;
+        if x < xmin { xmin = x; }
+        if x > xmax { xmax = x; }
+        if y < ymin { ymin = y; }
+        if y > ymax { ymax = y; }
+    }
+    let ox = xmin;
+    let oy = ymin;
+    let w = (xmax - xmin) as f64;
+    let hgt = (ymax - ymin) as f64;
+    let precision = if precision_in >= 0.0 {
+        precision_in.max(1e-3)
+    } else {
+        1.0f64.max(w.max(hgt) / 1000.0)
+    };
+    let (gx, gy) = centroid_tagged(xs, ys, rings, r0_idx, r1_idx);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    let (rx, ry, rdist) = POLYLABEL.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.build_edges_tagged(xs, ys, rings, r0_idx, r1_idx, ox, oy);
+        let ox_f = ox as f64;
+        let oy_f = oy as f64;
+        let fallback = |st: &PolylabelState| -> (i64, i64, f64) {
+            if let Some(res) =
+                finish_tagged(st, use_avx2, xs, ys, rings, r0_idx, r1_idx, ox_f, oy_f, gx, gy)
+            {
+                res
+            } else {
+                let rxi = gx.round() as i64;
+                let ryi = gy.round() as i64;
+                if point_in_polygon_tagged(xs, ys, rings, r0_idx, r1_idx, rxi, ryi) == 0 {
+                    ((xs[v0] >> 1) as i64, (ys[v0] >> 1) as i64, 0.0)
+                } else {
+                    (rxi, ryi, 0.0)
+                }
+            }
+        };
+        let cell_size = w.min(hgt);
+        if cell_size <= 0.0 {
+            fallback(&st)
+        } else {
+            let (fx, fy) = st.search_prepared(ox, oy, w, hgt, gx, gy, precision);
+            match finish_tagged(
+                &st, use_avx2, xs, ys, rings, r0_idx, r1_idx, ox_f, oy_f, fx, fy,
+            ) {
+                Some(res) => res,
+                None => fallback(&st),
+            }
+        }
+    });
+    unsafe {
+        *out_xy = rx;
+        *out_xy.add(1) = ry;
+        *out_dist = rdist;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4000,6 +4589,25 @@ mod tests {
                         "mismatch at ({x}, {y}): {sc} vs {av}"
                     );
                 }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            let xs4 = [12.25, 45.5, 85.75, -5.0];
+            let ys4 = [15.5, 35.25, 75.0, 50.0];
+            let d4 = unsafe { st.signed_distance_4pts_avx2(xs4, ys4) };
+            for k in 0..4 {
+                let sc = st.signed_distance_scalar(xs4[k], ys4[k]);
+                assert_eq!(sc.to_bits(), d4[k].to_bits(), "4pts mismatch lane {k}");
+            }
+            let mut st_shifted = PolylabelState::new();
+            st_shifted.build_edges(&xs, &ys, &rings, 50, 30);
+            let d4_0 = unsafe {
+                st_shifted.signed_distance_origin0_4pts_avx2(xs4, ys4, 50.0, 30.0)
+            };
+            for k in 0..4 {
+                let sc = st.signed_distance_scalar(xs4[k], ys4[k]);
+                assert_eq!(sc.to_bits(), d4_0[k].to_bits(), "origin0 4pts mismatch lane {k}");
             }
         }
     }

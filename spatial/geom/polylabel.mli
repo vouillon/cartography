@@ -25,6 +25,18 @@ val polygon : ?precision:float -> Geom.Polygon.t -> label
 (** [precision] defaults to 1/1000 of the larger side of the bounding box, and
     at least 1 unit. *)
 
+val polygon_tagged :
+  ?precision:float ->
+  int array ->
+  int array ->
+  int array ->
+  r0:int ->
+  r1:int ->
+  label
+(** Like {!polygon}, reading a polygon's rings [\[r0, r1)] directly from OCaml
+    [int array] vertex coordinates and ring offsets without allocating
+    {!Geom.Coords.t} Bigarrays. Bit-identical to {!polygon}. *)
+
 val distance_to_boundary : Geom.Polygon.t -> float -> float -> float
 (** Signed planar distance from a point to the polygon's boundary: positive
     inside, negative outside or in a hole (floating-point even-odd test). *)
