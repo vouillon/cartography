@@ -91,9 +91,9 @@ let premultiplied = Line_program.premultiplied
 
 let draw t (cam : Camera.t) =
   let gl = t.gl in
-  let w = Float.round (cam.width *. cam.dpr)
-  and h = Float.round (cam.height *. cam.dpr) in
-  gl##viewport 0 0 (int_of_float w) (int_of_float h);
+  let bw = gl##.drawingBufferWidth and bh = gl##.drawingBufferHeight in
+  let w = float bw and h = float bh in
+  gl##viewport 0 0 bw bh;
   let r, g, b, a = premultiplied t.pack.background in
   gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
   gl##clear gl##._COLOR_BUFFER_BIT_;

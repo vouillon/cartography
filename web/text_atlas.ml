@@ -254,7 +254,7 @@ let set_dpr t dpr =
     Pair_tbl.reset t.widths;
     let h = atlas_height ?rows:t.rows dpr in
     if h <> t.ah then begin
-      t.canvas##.height := h;
+      if Option.is_none t.drawer then t.canvas##.height := h;
       t.font <- "";
       t.ah <- h
     end;
@@ -609,9 +609,16 @@ let obtain t key s ~x ~y ~w ~h =
 
 let set_drawer t d =
   t.drawer <- d;
+  (* Shrink the main-thread backing canvas to 1x1 while a worker draws (saves 8-16 MB
+     CPU RAM; measureText still works on a 1x1 canvas). *)
+  let cw, ch = match d with Some _ -> (1, 1) | None -> (t.aw, t.ah) in
+  if t.canvas##.width <> cw then t.canvas##.width := cw;
+  if t.canvas##.height <> ch then t.canvas##.height := ch;
+  t.font <- "";
   clear t
 
 let waiting t = Pair_tbl.length t.waiting
+let has_arrived t = not (Queue.is_empty t.arrived)
 let is_waiting t ~cls text = Pair_tbl.mem t.waiting (cls, text)
 
 (* An image announced and not come within [promise_ms] (it should follow its result at

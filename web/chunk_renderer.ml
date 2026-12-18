@@ -143,6 +143,7 @@ type t = {
   mutable dash_ms : float;
   mutable dash_points : int;
   mutable dash_bytes : int;
+  mutable dash_scratch : Map_pack.float32s;
 }
 
 let now () = Js.to_float Performance.performance##now
@@ -263,6 +264,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     dash_ms = 0.;
     dash_points = 0;
     dash_bytes = 0;
+    dash_scratch = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0;
   }
 
 let last_decode_ms t = t.last_decode_ms
@@ -317,9 +319,11 @@ let distances t (xy : Map_pack.float32s) (groups : Map_chunk.group array) =
   if n = 0 then (None, no_shift, 0)
   else begin
     let t0 = now () in
-    let out =
-      Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (2 * n)
-    in
+    if Bigarray.Array1.dim t.dash_scratch < 2 * n then
+      t.dash_scratch <-
+        Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout
+          (max (2 * n) (2 * Bigarray.Array1.dim t.dash_scratch));
+    let out = t.dash_scratch in
     let shift = Array.make (Array.length t.dashed) 0 and pos = ref 0 in
     Array.iter
       (fun (g : Map_chunk.group) ->
@@ -331,7 +335,12 @@ let distances t (xy : Map_pack.float32s) (groups : Map_chunk.group array) =
         end)
       groups;
     let width = Line_program.distances_width n in
-    let tex = Line_program.texture t.gl ~width out in
+    t.gl##activeTexture t.gl##._TEXTURE0;
+    let tex =
+      Line_program.texture_of_view t.gl ~width
+        (Gl.typed_array Typed_array.Float32 out)
+        n
+    in
     t.dash_ms <- t.dash_ms +. (now () -. t0);
     t.dash_points <- t.dash_points + n;
     t.dash_bytes <- t.dash_bytes + Line_program.texture_bytes ~width ~points:n;
@@ -456,9 +465,9 @@ let arrow_min_px ~dpr = if dpr >=. 2. then 4. else 5.
 
 let draw ?labels ?relief t (cam : Camera.t) passes =
   let gl = t.gl and m = t.manifest in
-  let w = Float.round (cam.width *. cam.dpr)
-  and h = Float.round (cam.height *. cam.dpr) in
-  gl##viewport 0 0 (int_of_float w) (int_of_float h);
+  let bw = gl##.drawingBufferWidth and bh = gl##.drawingBufferHeight in
+  let w = float bw and h = float bh in
+  gl##viewport 0 0 bw bh;
   let r, g, b, a = Line_program.premultiplied m.background in
   gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
   gl##clear gl##._COLOR_BUFFER_BIT_;

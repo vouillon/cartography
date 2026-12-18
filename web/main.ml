@@ -36,6 +36,10 @@ type app = {
   mutable stats : Renderer.stats;
   mutable scheduled : bool;
   mutable held : bool;  (** A benchmark draws: no redraw of our own. *)
+  mutable needs_resize : bool;
+  mutable context_lost : bool;
+  hud_hidden : bool;
+  mutable last_hud_ms : float;
   dpr_override : float option;
       (** [dpr=]: the device pixel ratio to draw at. *)
   mutable route : Route_ui.t option;
@@ -48,16 +52,21 @@ type app = {
 
 let resize app =
   let c = app.cam in
-  c.width <- float app.canvas##.clientWidth;
-  c.height <- float app.canvas##.clientHeight;
-  c.dpr <-
-    (match app.dpr_override with
+  let dpr =
+    match app.dpr_override with
     | Some d -> d
-    | None -> Js.to_float window##.devicePixelRatio);
-  let w = int_of_float (Float.round (c.width *. c.dpr))
-  and h = int_of_float (Float.round (c.height *. c.dpr)) in
-  if app.canvas##.width <> w then app.canvas##.width := w;
-  if app.canvas##.height <> h then app.canvas##.height := h
+    | None -> Js.to_float window##.devicePixelRatio
+  in
+  if app.needs_resize || dpr <>. c.dpr then begin
+    app.needs_resize <- false;
+    c.width <- float app.canvas##.clientWidth;
+    c.height <- float app.canvas##.clientHeight;
+    c.dpr <- dpr;
+    let w = int_of_float (Float.round (c.width *. c.dpr))
+    and h = int_of_float (Float.round (c.height *. c.dpr)) in
+    if app.canvas##.width <> w then app.canvas##.width := w;
+    if app.canvas##.height <> h then app.canvas##.height := h
+  end
 
 let mb x = x /. 1048576.
 let decoder_name = Chunk_renderer.decoder_name
@@ -148,19 +157,29 @@ let draw_scene app =
         (Chunk_loader.passes l)
 
 let rec render app =
-  resize app;
-  let t0 = now () in
-  app.stats <- draw_scene app;
-  Hud.record_frame app.hud (now () -. t0);
-  let lines =
-    chunk_lines app
-    @ match app.route with Some r -> Route_ui.hud_lines r | None -> []
-  in
-  Hud.show ~lines app.hud ~zoom:app.cam.zoom app.stats ~info:app.info;
-  (* Label fades, or a placement held back during a zoom: another frame. *)
-  match app.labels with
-  | Some ll when Label_layer.animating ll -> request app
-  | _ -> ()
+  if not app.context_lost then begin
+    resize app;
+    let t0 = now () in
+    app.stats <- draw_scene app;
+    let t1 = now () in
+    Hud.record_frame app.hud (t1 -. t0);
+    let label_anim =
+      Option.fold ~none:false ~some:Label_layer.animating app.labels
+    in
+    if not app.hud_hidden then begin
+      let busy = label_anim || Motion.flinging app.motion in
+      if (not busy) || t1 -. app.last_hud_ms >=. 150. then begin
+        app.last_hud_ms <- t1;
+        let lines =
+          chunk_lines app
+          @ match app.route with Some r -> Route_ui.hud_lines r | None -> []
+        in
+        Hud.show ~lines app.hud ~zoom:app.cam.zoom app.stats ~info:app.info
+      end
+    end;
+    (* Label fades, or runnable time-sliced placement/raster work: another frame. *)
+    if label_anim then request app
+  end
 
 (* Redraws at the next animation frame, once, only when something changed; while
    the camera is in motion (a fling, a wheel ease), it is advanced to the frame's
@@ -408,12 +427,47 @@ let install_input app =
                 Camera.zoom_at app.cam p dz);
             request app;
             Js._false)));
+  let on_resize () =
+    app.needs_resize <- true;
+    Motion.finish motion;
+    request app
+  in
   ignore
     (Dom_html.addEventListener window Dom_html.Event.resize
        (Dom_html.handler (fun _ ->
-            Motion.finish motion;
-            request app;
+            on_resize ();
             Js._true))
+       Js._false);
+  let ro_ctor : Js.Unsafe.any Js.optdef =
+    Js.Unsafe.get Js.Unsafe.global (Js.string "ResizeObserver")
+  in
+  Js.Optdef.iter ro_ctor (fun ctor ->
+      let cb =
+        Js.wrap_callback (fun _ ->
+            app.needs_resize <- true;
+            request app)
+      in
+      let ro = Js.Unsafe.new_obj ctor [| Js.Unsafe.inject cb |] in
+      ignore
+        (Js.Unsafe.meth_call ro "observe" [| Js.Unsafe.inject canvas |]
+          : Js.Unsafe.any));
+  ignore
+    (Dom_html.addEventListener canvas
+       (Dom_html.Event.make "webglcontextlost")
+       (Dom_html.handler (fun e ->
+            Dom.preventDefault e;
+            app.context_lost <- true;
+            Motion.stop motion;
+            Gl.report "WebGL context lost";
+            Hud.show_errors app.hud;
+            Js._false))
+       Js._false);
+  ignore
+    (Dom_html.addEventListener canvas
+       (Dom_html.Event.make "webglcontextrestored")
+       (Dom_html.handler (fun _ ->
+            window##.location##reload;
+            Js._false))
        Js._false);
   (* A hidden tab draws no frame: the motion ends rather than resumes later. *)
   ignore
@@ -585,7 +639,10 @@ let bench_env app =
       (fun () ->
         render app;
         app.stats);
-    resize = (fun () -> resize app);
+    resize =
+      (fun () ->
+        app.needs_resize <- true;
+        resize app);
     hold =
       (fun b ->
         (* The benchmark moves the camera itself: no fling nor ease on top. *)
@@ -1068,6 +1125,10 @@ let start ?labels ?relief hud ~url ~scene ~gl ~canvas ~frame ~background ~info
       stats = { draw_calls = 0; triangles = 0; segments = 0 };
       scheduled = false;
       held = false;
+      needs_resize = true;
+      context_lost = false;
+      hud_hidden = Option.equal String.equal (param "hud") (Some "0");
+      last_hud_ms = neg_infinity;
       dpr_override =
         Option.bind (param "dpr") float_of_string_opt
         |> Option.map (Float.max 0.25);

@@ -299,6 +299,20 @@ type t = {
   mutable last_ppu : float;
   mutable last_w : float;
   mutable last_h : float;
+  mutable last_r : float;
+  mutable last_g : float;
+  mutable last_b : float;
+  mutable last_a : float;
+  mutable last_butt : int;
+  mutable last_mode : int;
+  mutable last_half_width : float;
+  mutable last_arrow_s : float;
+  mutable last_arrow_d : float;
+  mutable last_dist_shift : int;
+  mutable last_dash_p : float;
+  mutable last_dash_f : float;
+  mutable last_dash_r : float;
+  mutable last_dash_fit : float;
 }
 
 let storage (gl : Gl.ctx) ~width ~capacity =
@@ -351,6 +365,20 @@ let create (gl : Gl.ctx) =
     last_ppu = nan;
     last_w = nan;
     last_h = nan;
+    last_r = nan;
+    last_g = nan;
+    last_b = nan;
+    last_a = nan;
+    last_butt = -1;
+    last_mode = -1;
+    last_half_width = nan;
+    last_arrow_s = nan;
+    last_arrow_d = nan;
+    last_dist_shift = min_int;
+    last_dash_p = nan;
+    last_dash_f = nan;
+    last_dash_r = nan;
+    last_dash_fit = nan;
   }
 
 let premultiplied (c : Map_format.Map_pack.colour) =
@@ -419,24 +447,67 @@ type dash = { period : float; fraction : float; round : bool; fit : bool }
 let draw ?(butt = false) ?arrows ?dash ?(offset = 0.) t ~first ~count ~colour
     ~half_width =
   let gl = t.gl in
-  set_colour gl t.colour colour;
+  if
+    colour.Map_format.Map_pack.r <>. t.last_r
+    || colour.g <>. t.last_g || colour.b <>. t.last_b || colour.a <>. t.last_a
+  then begin
+    set_colour gl t.colour colour;
+    t.last_r <- colour.r;
+    t.last_g <- colour.g;
+    t.last_b <- colour.b;
+    t.last_a <- colour.a
+  end;
   if offset <>. t.last_offset then begin
     gl##uniform1f t.offset (Js.float offset);
     t.last_offset <- offset
   end;
-  gl##uniform1i t.butt (if butt then 1 else 0);
+  let butt_i = if butt then 1 else 0 in
+  if butt_i <> t.last_butt then begin
+    gl##uniform1i t.butt butt_i;
+    t.last_butt <- butt_i
+  end;
   (match (arrows, dash) with
   | Some (spacing, dpr), _ ->
-      gl##uniform1i t.mode 1;
-      gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr)
+      if t.last_mode <> 1 then begin
+        gl##uniform1i t.mode 1;
+        t.last_mode <- 1
+      end;
+      if spacing <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
+        gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr);
+        t.last_arrow_s <- spacing;
+        t.last_arrow_d <- dpr
+      end
   | None, Some (d, shift) ->
-      gl##uniform1i t.mode 2;
-      gl##uniform1i t.dist_shift shift;
-      gl##uniform4f t.dash (Js.float d.period) (Js.float d.fraction)
-        (Js.float (if d.round then 1. else 0.))
-        (Js.float (if d.fit then 1. else 0.))
-  | None, None -> gl##uniform1i t.mode 0);
-  gl##uniform1f t.half_width (Js.float half_width);
+      if t.last_mode <> 2 then begin
+        gl##uniform1i t.mode 2;
+        t.last_mode <- 2
+      end;
+      if shift <> t.last_dist_shift then begin
+        gl##uniform1i t.dist_shift shift;
+        t.last_dist_shift <- shift
+      end;
+      let dr = if d.round then 1. else 0. and df = if d.fit then 1. else 0. in
+      if
+        d.period <>. t.last_dash_p
+        || d.fraction <>. t.last_dash_f
+        || dr <>. t.last_dash_r || df <>. t.last_dash_fit
+      then begin
+        gl##uniform4f t.dash (Js.float d.period) (Js.float d.fraction)
+          (Js.float dr) (Js.float df);
+        t.last_dash_p <- d.period;
+        t.last_dash_f <- d.fraction;
+        t.last_dash_r <- dr;
+        t.last_dash_fit <- df
+      end
+  | None, None ->
+      if t.last_mode <> 0 then begin
+        gl##uniform1i t.mode 0;
+        t.last_mode <- 0
+      end);
+  if half_width <>. t.last_half_width then begin
+    gl##uniform1f t.half_width (Js.float half_width);
+    t.last_half_width <- half_width
+  end;
   gl##uniform1i t.first first;
   gl##uniform1i t.last (first + count - 1);
   gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))

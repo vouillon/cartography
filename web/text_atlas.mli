@@ -140,6 +140,9 @@ val is_waiting_icon : t -> int -> bool
 val waiting : t -> int
 (** Images asked and not uploaded yet. *)
 
+val has_arrived : t -> bool
+(** [true] when images returned by the drawer are still queued for {!upload_arrived}. *)
+
 val send : t -> unit
 (** Posts the images asked since the last send (none: nothing). *)
 

@@ -764,9 +764,9 @@ let bind_mask (gl : Gl.ctx) l (cam : Camera.t) =
         buf)
       else
         let buf = l.mask_buf in
-        for i = 0 to buf##.length - 1 do
-          Typed_array.set buf i (Js.float 0.)
-        done;
+        ignore
+          (Js.Unsafe.meth_call buf "fill" [| Js.Unsafe.inject (Js.float 0.) |]
+            : Js.Unsafe.any);
         buf
     in
     let ppu = Camera.pixels_per_unit cam in

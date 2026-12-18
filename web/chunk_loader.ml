@@ -114,7 +114,11 @@ type t = {
   mutable labels_on : bool;
   mutable tier : int option;
   mutable view : Map_chunk.box;
-  mutable wanted : bool array;
+  wanted_gen : int array;
+  mutable want_mark : int;
+  mutable wanted_list : int list;
+  dirty : bool ref;
+  mutable last_cam : (float * float * float * float * float) option;
   mutable visible : int list;
       (** Of the current tier, in the view (no margin). *)
   mutable label_view : int list;
@@ -138,7 +142,8 @@ type t = {
   mutable deliveries : delivery list;
   budget : float option;
       (** ms of chunk reading and uploading per frame ({!update}). *)
-  mutable queue : pending list;  (** In the order received. *)
+  queue : pending Queue.t array;  (** Five priority buckets (rank 0..4), FIFO each. *)
+  mutable queue_len : int;
   mutable spent : float;  (** Of the budget, since the last {!update}. *)
   mutable slice : bool;  (** A task to work on the queue is scheduled. *)
   mutable zero_copy : bool;
@@ -185,6 +190,11 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     ?(hysteresis = 0.3) ?budget ?(check = false) ?store ~pages renderer
     (m : Map_manifest.t) ~data_url ~on_change =
   let n = Array.length m.chunks in
+  let dirty = ref true in
+  let on_change () =
+    dirty := true;
+    on_change ()
+  in
   Map_pages.on_load pages (fun _ -> on_change ());
   Chunk_renderer.set_check_uploads renderer check;
   {
@@ -204,7 +214,11 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     labels_on = true;
     tier = None;
     view = Map_chunk.empty_box;
-    wanted = Array.make n false;
+    wanted_gen = Array.make n 0;
+    want_mark = 0;
+    wanted_list = [];
+    dirty;
+    last_cam = None;
     visible = [];
     label_view = [];
     label_tiers_on = [];
@@ -223,7 +237,8 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     timings = [];
     deliveries = [];
     budget;
-    queue = [];
+    queue = Array.init 5 (fun _ -> Queue.create ());
+    queue_len = 0;
     spent = 0.;
     slice = false;
     zero_copy = false;
@@ -250,9 +265,19 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
   }
 
 let manifest t = t.m
-let set_tier t k = t.forced <- k
-let set_labels t b = t.labels_on <- b
-let set_limit t l = t.limit <- l
+let is_wanted t i = t.wanted_gen.(i) = t.want_mark
+
+let set_tier t k =
+  t.forced <- k;
+  t.dirty := true
+
+let set_labels t b =
+  t.labels_on <- b;
+  t.dirty := true
+
+let set_limit t l =
+  t.limit <- l;
+  t.dirty := true
 
 let loaded t i =
   match t.states.(i) with Loaded _ | Labels _ -> true | _ -> false
@@ -302,7 +327,7 @@ let evict t =
           Lru.remove t.lru i
       | _ -> Lru.remove t.lru i)
     (Lru.victims t.lru ~limit:t.limit ~keep:(fun i ->
-         t.wanted.(i) || Int_tbl.mem drawn i
+         is_wanted t i || Int_tbl.mem drawn i
          ||
          match t.label_set with
          | Some l -> List.exists (fun (j, _) -> j = i) l
@@ -552,30 +577,20 @@ let rank t i =
     | false, false -> 3
     | true, false -> 4
 
-(* The next chunk of the queue: without a budget, the first received; with one, the
-   first received of the least {!rank}, a chunk no longer wanted before all (dropped, it
-   costs nothing). A scan of a list: at most 200 chunks queued at zoom 14 over Paris,
-   4 ms of [take] in all for its 700 chunks. *)
+(* The next chunk of the queue: without a budget, bucket 0 (FIFO); with one, the first
+   non-empty priority bucket 0..4 (FIFO). O(1) enqueue and dequeue. *)
 let take t =
-  match t.queue with
-  | [] -> None
-  | first :: rest when Option.is_none t.budget ->
-      t.queue <- rest;
-      Some first
-  | first :: rest ->
-      let key p = if t.wanted.(p.p_chunk) then rank t p.p_chunk else -1 in
-      let best, _ =
-        List.fold_left
-          (fun ((_, k) as b) p ->
-            if k <= -1 then b
-            else
-              let k' = key p in
-              if k' < k then (p, k') else b)
-          (first, key first)
-          rest
-      in
-      t.queue <- List.filter (fun q -> q != best) t.queue;
-      Some best
+  if t.queue_len = 0 then None
+  else
+    let rec find r =
+      if r >= 5 then None
+      else if Queue.is_empty t.queue.(r) then find (r + 1)
+      else begin
+        t.queue_len <- t.queue_len - 1;
+        Some (Queue.take t.queue.(r))
+      end
+    in
+    find 0
 
 (* Without a budget, a chunk received is read and uploaded at once. With one, it is
    queued (still [Loading]) and the queue worked on while the chunks of this frame took
@@ -591,7 +606,7 @@ let drain t =
         | None -> ()
         | Some p ->
             if t.states.(p.p_chunk) == Loading then
-              if Option.is_none t.budget || t.wanted.(p.p_chunk) then begin
+              if Option.is_none t.budget || is_wanted t p.p_chunk then begin
                 let t0 = now () in
                 receive_chunk t p.p_chunk p.p_buf p.p_src ~pos:p.p_pos ~nth:!n;
                 incr n;
@@ -605,8 +620,9 @@ let drain t =
   !n
 
 let enqueue t i buf src ~pos =
-  t.queue <-
-    t.queue @ [ { p_chunk = i; p_buf = buf; p_src = src; p_pos = pos } ]
+  let r = if Option.is_none t.budget then 0 else rank t i in
+  Queue.add { p_chunk = i; p_buf = buf; p_src = src; p_pos = pos } t.queue.(r);
+  t.queue_len <- t.queue_len + 1
 
 (* A whole answer (no store): every chunk read in place from the response. *)
 let receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole =
@@ -735,6 +751,7 @@ and failed t r e =
    of the queue alone; then eviction, more requests and a redraw; timed as a whole
    ({!deliveries}). *)
 and deliver t ~source ~bytes receive =
+  t.dirty := true;
   let t0 = now () in
   let touched = t.touched in
   receive ();
@@ -749,8 +766,8 @@ and deliver t ~source ~bytes receive =
      no frame for them (now that they come after the map, a frame of the whole map for
      each answer put the 445 label chunks of zoom 14 over Paris on screen 350 ms later,
      on a laptop). *)
-  if t.touched <> touched || (not (List.is_empty t.queue)) || labels_ready t
-  then t.on_change ();
+  if t.touched <> touched || t.queue_len > 0 || labels_ready t then
+    t.on_change ();
   t.deliveries <-
     {
       at = t0;
@@ -813,15 +830,14 @@ and refill t =
   let stored = List.length t.live - net in
   let time = now () in
   let missing = ref [] in
-  Array.iteri
-    (fun i w ->
+  List.iter
+    (fun i ->
       if
-        w
-        && t.states.(i) == Absent
+        t.states.(i) == Absent
         && t.retry_at.(i) <=. time
         && (t.geometry_pages_ok || not (Map_manifest.is_label_chunk t.m i))
       then missing := i :: !missing)
-    t.wanted;
+    t.wanted_list;
   t.view_requested <-
     t.geometry_pages_ok
     && not
@@ -947,123 +963,149 @@ let request_pages t k ~view ~wide =
 
 (* The queue, after a frame: a task of its own (so that the frame is not delayed). *)
 let schedule_slice t =
-  if (not t.slice) && not (List.is_empty t.queue) then begin
+  if (not t.slice) && t.queue_len > 0 then begin
     t.slice <- true;
     ignore
       (Dom_html.window##setTimeout
          (Js.wrap_callback (fun () ->
               t.slice <- false;
-              if not (List.is_empty t.queue) then
-                deliver t ~source:Queue ~bytes:0 ignore))
+              if t.queue_len > 0 then deliver t ~source:Queue ~bytes:0 ignore))
          (Js.float 0.))
   end
 
 let update t (cam : Camera.t) =
   t.spent <- 0.;
-  let tiers = t.m.tiers in
-  let k =
-    match t.forced with
-    | Some k -> k
-    | None ->
-        Chunk_policy.choose_tier tiers ~current:t.tier ~hysteresis:t.hysteresis
-          ~zoom:cam.zoom
+  let same_cam =
+    match t.last_cam with
+    | Some (cx, cy, zoom, w, h) ->
+        cx =. cam.cx && cy =. cam.cy && zoom =. cam.zoom && w =. cam.width
+        && h =. cam.height
+    | None -> false
   in
-  t.tier <- Some k;
-  (* The label tiers of tier [k]: its own, and its label sets (points of interest) from
-     their zoom, kept down to 0.3 below it (the hysteresis of the tiers). *)
-  t.label_tiers_on <-
-    List.filter
-      (fun j ->
-        let z = Map_manifest.label_tier_min_zoom t.m j in
-        z <=. 0. || cam.zoom >=. z
-        || (List.memq j t.label_tiers_on && cam.zoom >=. z -. t.hysteresis))
-      (Map_manifest.label_tiers_of t.m ~tier:k);
-  let view = view_box cam ~margin:0. in
-  t.view <- view;
-  let wide = view_box cam ~margin:t.margin in
-  request_pages t k ~view ~wide;
-  let wanted = Array.make (Array.length t.m.chunks) false in
-  List.iter (fun i -> wanted.(i) <- true) (tier_chunks t k wide);
-  List.iter (fun i -> wanted.(i) <- true) (tier_chunks t 0 view);
-  let label_view =
-    if t.labels_on then
-      List.concat_map
-        (fun j -> Map_manifest.search_labels t.m ~tier:j wide)
-        t.label_tiers_on
-    else []
-  in
-  if not t.remote_labels then List.iter (fun i -> wanted.(i) <- true) label_view;
-  t.wanted <- wanted;
-  t.visible <- tier_chunks t k view;
-  t.label_view <- label_view;
-  (* The labels: a complete set, else the last one (kept as long as its tier is). *)
-  (if t.label_pages_ok && List.for_all (loaded t) label_view then
-     t.label_set <-
-       Some
-         (List.filter_map
-            (fun i ->
-              match t.states.(i) with Labels l -> Some (i, l) | _ -> None)
-            label_view)
-   else
-     match t.label_set with
-     | Some ((i, _) :: _) when Map_manifest.tier_of_chunk t.m i <> k ->
-         t.label_set <- None
-     | _ -> ());
-  (* Cancel what is no longer wanted. *)
-  List.iter
-    (fun r ->
-      if not (List.exists (fun i -> wanted.(i)) r.range.items) then begin
-        finish t r 2;
-        if not r.stored then t.aborted <- t.aborted + 1;
-        List.iter
-          (fun i -> if t.states.(i) == Loading then t.states.(i) <- Absent)
-          r.range.items;
-        r.abort ()
-      end)
-    t.live;
-  (* What to draw. *)
-  let loaded_of l = List.filter_map (chunk t) l in
-  (* A tier is complete in the view when the pages there are loaded too (else the
-     chunks found are only some of those there). *)
-  let complete k' =
-    List.is_empty (Map_manifest.missing_pages t.m ~labels:false ~tier:k' view)
-    && List.for_all (loaded t) (tier_chunks t k' view)
-  in
-  if complete k then begin
-    t.drawn <- [ loaded_of t.visible ];
-    t.fallback <- -1
-  end
+  if same_cam && not !(t.dirty) then schedule_slice t
   else begin
-    let others =
-      List.init (Array.length tiers) Fun.id
-      |> List.filter (fun j -> j <> k)
-      |> List.sort (fun a b ->
-          let c = compare (abs (a - k)) (abs (b - k)) in
-          if c <> 0 then c else Bool.compare (a > k) (b > k))
+    t.dirty := false;
+    t.last_cam <- Some (cam.cx, cam.cy, cam.zoom, cam.width, cam.height);
+    let tiers = t.m.tiers in
+    let k =
+      match t.forced with
+      | Some k -> k
+      | None ->
+          Chunk_policy.choose_tier tiers ~current:t.tier
+            ~hysteresis:t.hysteresis ~zoom:cam.zoom
     in
-    match List.find_opt complete others with
-    | Some f ->
-        t.fallback <- f;
-        t.drawn <- [ loaded_of (tier_chunks t f view); loaded_of t.visible ]
-    | None ->
-        t.fallback <- -1;
-        t.drawn <- [ loaded_of t.visible ]
-  end;
-  List.iter
-    (List.iter (fun c -> Lru.touch t.lru (Chunk_renderer.index c)))
-    t.drawn;
-  Option.iter (List.iter (fun (i, _) -> Lru.touch t.lru i)) t.label_set;
-  evict t;
-  refill t;
-  schedule_slice t
+    t.tier <- Some k;
+    (* The label tiers of tier [k]: its own, and its label sets (points of interest) from
+       their zoom, kept down to 0.3 below it (the hysteresis of the tiers). *)
+    t.label_tiers_on <-
+      List.filter
+        (fun j ->
+          let z = Map_manifest.label_tier_min_zoom t.m j in
+          z <=. 0. || cam.zoom >=. z
+          || (List.memq j t.label_tiers_on && cam.zoom >=. z -. t.hysteresis))
+        (Map_manifest.label_tiers_of t.m ~tier:k);
+    let view = view_box cam ~margin:0. in
+    t.view <- view;
+    let wide = view_box cam ~margin:t.margin in
+    request_pages t k ~view ~wide;
+    let g = t.want_mark + 1 in
+    t.want_mark <- g;
+    let wl = ref [] in
+    let mark i =
+      if t.wanted_gen.(i) <> g then begin
+        t.wanted_gen.(i) <- g;
+        wl := i :: !wl
+      end
+    in
+    List.iter mark (tier_chunks t k wide);
+    let tier0_view = tier_chunks t 0 view in
+    List.iter mark tier0_view;
+    let label_view =
+      if t.labels_on then
+        List.concat_map
+          (fun j -> Map_manifest.search_labels t.m ~tier:j wide)
+          t.label_tiers_on
+      else []
+    in
+    if not t.remote_labels then List.iter mark label_view;
+    t.wanted_list <- !wl;
+    let visible = if k = 0 then tier0_view else tier_chunks t k view in
+    t.visible <- visible;
+    t.label_view <- label_view;
+    (* The labels: a complete set, else the last one (kept as long as its tier is). *)
+    (if t.label_pages_ok && List.for_all (loaded t) label_view then
+       t.label_set <-
+         Some
+           (List.filter_map
+              (fun i ->
+                match t.states.(i) with Labels l -> Some (i, l) | _ -> None)
+              label_view)
+     else
+       match t.label_set with
+       | Some ((i, _) :: _) when Map_manifest.tier_of_chunk t.m i <> k ->
+           t.label_set <- None
+       | _ -> ());
+    (* Cancel what is no longer wanted. *)
+    List.iter
+      (fun r ->
+        if not (List.exists (is_wanted t) r.range.items) then begin
+          finish t r 2;
+          if not r.stored then t.aborted <- t.aborted + 1;
+          List.iter
+            (fun i -> if t.states.(i) == Loading then t.states.(i) <- Absent)
+            r.range.items;
+          r.abort ()
+        end)
+      t.live;
+    (* What to draw. *)
+    let loaded_of l = List.filter_map (chunk t) l in
+    (* A tier is complete in the view when the pages there are loaded too (else the
+       chunks found are only some of those there). *)
+    let complete k' cs =
+      List.is_empty (Map_manifest.missing_pages t.m ~labels:false ~tier:k' view)
+      && List.for_all (loaded t) cs
+    in
+    if complete k visible then begin
+      t.drawn <- [ loaded_of visible ];
+      t.fallback <- -1
+    end
+    else begin
+      let others =
+        List.init (Array.length tiers) Fun.id
+        |> List.filter (fun j -> j <> k)
+        |> List.sort (fun a b ->
+            let c = compare (abs (a - k)) (abs (b - k)) in
+            if c <> 0 then c else Bool.compare (a > k) (b > k))
+      in
+      let found =
+        List.find_map
+          (fun j ->
+            let cs = if j = 0 then tier0_view else tier_chunks t j view in
+            if complete j cs then Some (j, cs) else None)
+          others
+      in
+      match found with
+      | Some (f, cs) ->
+          t.fallback <- f;
+          t.drawn <- [ loaded_of cs; loaded_of visible ]
+      | None ->
+          t.fallback <- -1;
+          t.drawn <- [ loaded_of visible ]
+    end;
+    List.iter
+      (List.iter (fun c -> Lru.touch t.lru (Chunk_renderer.index c)))
+      t.drawn;
+    Option.iter (List.iter (fun (i, _) -> Lru.touch t.lru i)) t.label_set;
+    evict t;
+    refill t;
+    schedule_slice t
+  end
 
 let passes t = t.drawn
 let labels t = t.label_set
 
 let in_flight t =
-  List.fold_left
-    (fun n r -> n + List.length r.range.items)
-    (List.length t.queue) t.live
+  List.fold_left (fun n r -> n + List.length r.range.items) t.queue_len t.live
 
 let stats t =
   {
@@ -1102,12 +1144,13 @@ let stats t =
   }
 
 let settled t =
-  List.is_empty t.live && List.is_empty t.queue && t.inflating = 0
-  && t.wide_pages_ok
+  List.is_empty t.live && t.queue_len = 0 && t.inflating = 0 && t.wide_pages_ok
   && List.for_all (loaded t) t.visible
   && (t.remote_labels || List.for_all (loaded t) t.label_view)
 
-let set_remote_labels t b = t.remote_labels <- b
+let set_remote_labels t b =
+  t.remote_labels <- b;
+  t.dirty := true
 
 let label_request t =
   {
@@ -1125,11 +1168,15 @@ let clear_timings t =
   t.timings <- [];
   t.deliveries <- []
 
-let forget_tier t = t.tier <- None
+let forget_tier t =
+  t.tier <- None;
+  t.dirty := true
 
 let reset t =
   t.generation <- t.generation + 1;
-  t.queue <- [];
+  t.dirty := true;
+  Array.iter Queue.clear t.queue;
+  t.queue_len <- 0;
   List.iter
     (fun r ->
       finish t r 2;

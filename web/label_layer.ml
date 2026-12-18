@@ -1733,11 +1733,15 @@ let layout t (cam : Camera.t) =
     incr nv
   in
   let quad a b c d =
-    List.iter
-      (fun k ->
-        ix.{!ni} <- Int32.of_int k;
-        incr ni)
-      [ a; b; c; a; c; d ]
+    let i = !ni in
+    let a = Int32.of_int a and c = Int32.of_int c in
+    ix.{i} <- a;
+    ix.{i + 1} <- Int32.of_int b;
+    ix.{i + 2} <- c;
+    ix.{i + 3} <- a;
+    ix.{i + 4} <- c;
+    ix.{i + 5} <- Int32.of_int d;
+    ni := i + 6
   in
   List.iter
     (fun ((a : Relief.contour), (e : Text_atlas.entry)) ->
@@ -1846,7 +1850,11 @@ let layout t (cam : Camera.t) =
 let contour_gaps t (cam : Camera.t) =
   if not t.enabled then []
   else begin
-    if t.dirty || cam.zoom <>. t.layout_zoom then layout t cam;
+    if t.dirty || cam.zoom <>. t.layout_zoom then begin
+      layout t cam;
+      (* Flush any contour numbers requested inside [layout] when a remote drawer is on. *)
+      Text_atlas.send t.atlas
+    end;
     t.gaps
   end
 
@@ -1859,8 +1867,8 @@ let draw t (cam : Camera.t) =
     if t.n_indices = 0 then 0
     else begin
       let gl = t.gl in
-      let w = Float.round (cam.width *. cam.dpr)
-      and h = Float.round (cam.height *. cam.dpr) in
+      let w = float gl##.drawingBufferWidth
+      and h = float gl##.drawingBufferHeight in
       gl##useProgram t.program;
       gl##bindVertexArray t.vao;
       Text_atlas.flush t.atlas;
@@ -1890,14 +1898,24 @@ let busy t =
   t.pending || t.raster_pending || (t.enabled && t.dirty)
   || Text_atlas.waiting t.atlas > 0
 
-let animating t =
+let fading t =
   let time = now () -. t.base in
-  busy t
-  || List.exists
-       (fun it ->
-         if it.dir >. 0. then time -. it.t0 <. fade_in_ms
-         else time -. it.t0 <. fade_out_ms)
-       t.items
+  List.exists
+    (fun it ->
+      if not (Float.is_nan it.hid) then time -. it.hid <. fade_out_ms
+      else if it.dir >. 0. then time -. it.t0 <. fade_in_ms
+      else time -. it.t0 <. fade_out_ms)
+    t.items
+
+(* Only reschedule rAF when there is runnable main-thread work or an active fade, not
+   while merely waiting on async worker/network replies (which invoke [on_change] or
+   the worker watchdog timer). *)
+let animating t =
+  (Option.is_none t.remote && t.pending)
+  || t.raster_pending
+  || (t.enabled && t.dirty)
+  || Text_atlas.has_arrived t.atlas
+  || fading t
 
 let shown_current t (cam : Camera.t) =
   if Option.is_some t.remote then remote_shown t cam
@@ -1910,7 +1928,7 @@ let shown_current t (cam : Camera.t) =
         | None -> false)
     | _ -> false
 
-let settled t cam = shown_current t cam && not (animating t)
+let settled t cam = shown_current t cam && not (busy t || fading t)
 let complete t cam = shown_current t cam && not (busy t)
 
 let stats t =

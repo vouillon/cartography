@@ -91,6 +91,7 @@ type t = {
   mutable last_heard : float;
   mutable ping_at : float;  (** A ping unanswered since (nan: none). *)
   mutable last_check : float;
+  mutable watching : bool;
   mutable ready_ms : float;  (** From [new Worker] to its first message. *)
   mutable init_ms : float;  (** The worker reading the manifest. *)
   mutable inited_at : float;
@@ -576,6 +577,7 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
       last_heard = now ();
       ping_at = nan;
       last_check = nan;
+      watching = false;
       ready_ms = nan;
       init_ms = nan;
       inited_at = nan;
@@ -694,6 +696,17 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
 (* Each frame while the page waits for labels: a worker silent too long is pinged,
    one that does not answer (or never started) given up. A gap between two checks
    (the page hidden, the machine asleep) starts the wait again. *)
+let schedule_watch t =
+  if not t.watching then begin
+    t.watching <- true;
+    ignore
+      (Dom_html.window##setTimeout
+         (Js.wrap_callback (fun () ->
+              t.watching <- false;
+              t.on_change ()))
+         (Js.float 500.))
+  end
+
 let check t ~waiting =
   let time = now () in
   let gap =
@@ -710,6 +723,7 @@ let check t ~waiting =
       then
         give_up t
           (Printf.sprintf "not started after %.0f s" (start_ms /. 1000.))
+      else if waiting then schedule_watch t
   | Ready ->
       if gap && not (Float.is_nan t.ping_at) then t.ping_at <- time;
       if not (Float.is_nan t.ping_at) then
@@ -717,10 +731,14 @@ let check t ~waiting =
           give_up t
             (Printf.sprintf "no answer for %.0f s"
                ((time -. t.last_heard) /. 1000.))
+        else schedule_watch t
         end
-      else if waiting && time -. t.last_heard >. ping_after_ms then begin
-        t.ping_at <- time;
-        post t [ ("op", str "ping") ]
+      else if waiting then begin
+        if time -. t.last_heard >. ping_after_ms then begin
+          t.ping_at <- time;
+          post t [ ("op", str "ping") ]
+        end;
+        schedule_watch t
       end
 
 let take t =
