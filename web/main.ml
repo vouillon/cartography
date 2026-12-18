@@ -1236,14 +1236,14 @@ let start ?labels ?relief hud ~url ~scene ~gl ~canvas ~frame ~background ~info
   | None -> ());
   app
 
-let new_canvas () =
+let new_canvas ?(depth = false) () =
   let canvas = Dom_html.createCanvas document in
   canvas##.id := Js.string "map";
   Dom.appendChild document##.body canvas;
   ( canvas,
     Gl.create
       ~msaa:(match param "msaa" with Some "0" -> false | _ -> true)
-      canvas )
+      ~depth canvas )
 
 let start_pack hud url buf ~fetch_ms ~routing =
   let t0 = now () in
@@ -1298,7 +1298,9 @@ let start_map hud url buf ~fetch_ms ~routing =
   let t0 = now () in
   let m = Map_manifest.read (Pack_source.of_array_buffer buf) in
   let read_ms = now () -. t0 in
-  let canvas, gl = new_canvas () in
+  let depth = match param "depth" with Some "0" -> false | _ -> true in
+  let multidraw = match param "multidraw" with Some "0" -> false | _ -> true in
+  let canvas, gl = new_canvas ~depth () in
   let decoder : Chunk_renderer.decoder =
     match (param "decoder", !tricodec) with
     | Some "bytes", _ -> Via_bytes
@@ -1308,7 +1310,8 @@ let start_map hud url buf ~fetch_ms ~routing =
   (* dash=0: dashed layers drawn solid, ornaments left out; dashfit=0: no whole number of periods per
      polyline (the pattern starts at each polyline's first point); pattern=0: no area
      patterns; patband=B: their crossfade band at half levels (0: a jump); offset=0: no
-     strokes beside their line (cycle lanes, cliffs' ticks, reserves' bands). *)
+     strokes beside their line (cycle lanes, cliffs' ticks, reserves' bands); depth=0:
+     painter's order without a depth buffer; multidraw=0: disable WEBGL_multi_draw. *)
   let renderer =
     Chunk_renderer.create ~decoder
       ~dashes:(match param "dash" with Some "0" -> false | _ -> true)
@@ -1316,7 +1319,7 @@ let start_map hud url buf ~fetch_ms ~routing =
       ~patterns:(match param "pattern" with Some "0" -> false | _ -> true)
       ?pattern_band:(Option.bind (param "patband") float_of_string_opt)
       ~offsets:(match param "offset" with Some "0" -> false | _ -> true)
-      gl m
+      ~depth ~multidraw gl m
   in
   (* M9: [casing=0] leaves road casings out (to measure their cost). *)
   (match param "casing" with

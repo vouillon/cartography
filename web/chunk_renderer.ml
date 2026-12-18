@@ -10,9 +10,10 @@ let fill_vertex =
 uniform highp sampler2D u_points;
 uniform vec2 u_centre;  // view centre, Mercator metres from the chunk's origin
 uniform vec2 u_scale;   // clip units per Mercator metre
+uniform float u_depth;  // NDC z (0.0 when depth buffer is off)
 void main() {
   vec2 p = texelFetch(u_points, ivec2(gl_VertexID & %d, gl_VertexID >> %d), 0).xy;
-  gl_Position = vec4((p - u_centre) * u_scale, 0.0, 1.0);
+  gl_Position = vec4((p - u_centre) * u_scale, u_depth, 1.0);
 }
 |}
     (width - 1) width_shift
@@ -23,6 +24,34 @@ precision mediump float;
 uniform vec4 u_colour;  // premultiplied
 out vec4 o_colour;
 void main() { o_colour = u_colour; }
+|}
+
+let max_multi_batch = 64
+
+let multi_fill_vertex =
+  Printf.sprintf
+    {|#version 300 es
+#extension GL_ANGLE_multi_draw : require
+uniform highp sampler2D u_points;
+uniform vec2 u_centre;
+uniform vec2 u_scale;
+uniform vec4 u_colours[%d];
+uniform float u_depths[%d];
+flat out mediump vec4 v_colour;
+void main() {
+  vec2 p = texelFetch(u_points, ivec2(gl_VertexID & %d, gl_VertexID >> %d), 0).xy;
+  gl_Position = vec4((p - u_centre) * u_scale, u_depths[gl_DrawID], 1.0);
+  v_colour = u_colours[gl_DrawID];
+}
+|}
+    max_multi_batch max_multi_batch (width - 1) width_shift
+
+let multi_fill_fragment =
+  {|#version 300 es
+precision mediump float;
+flat in mediump vec4 v_colour;
+out vec4 o_colour;
+void main() { o_colour = v_colour; }
 |}
 
 (* Area patterns (Map_format.Pattern, its reference): the fill's triangles again, each
@@ -85,6 +114,20 @@ type fill_program = {
   f_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   f_scale : [ `vec2 ] WebGL.uniformLocation Js.t;
   f_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+  f_depth : Js.number_t WebGL.uniformLocation Js.t;
+}
+
+type multi_draw = {
+  ext : Js.Unsafe.any;
+  mp : WebGL.program Js.t;
+  m_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
+  m_scale : [ `vec2 ] WebGL.uniformLocation Js.t;
+  m_colours : [ `vec4 ] WebGL.uniformLocation Js.t;
+  m_depths : Js.number_t WebGL.uniformLocation Js.t;
+  colours : Typed_array.float32Array Js.t;
+  depths : Typed_array.float32Array Js.t;
+  counts : Typed_array.int32Array Js.t;
+  offsets : Typed_array.int32Array Js.t;
 }
 
 type pattern_program = {
@@ -121,6 +164,8 @@ type t = {
   manifest : Map_manifest.t;
   fp : fill_program;
   pat : pattern_program;
+  depth : bool;
+  multi_draw : multi_draw option;
   patterns : bool;  (** Pattern layers drawn (else left out). *)
   offsets : bool;  (** Strokes beside their line drawn (else left out). *)
   pattern_band : float;  (** {!Map_format.Pattern.steps}'s crossfade band. *)
@@ -202,12 +247,43 @@ let fill_program gl ~name ~fragment =
     f_centre = Gl.uniform gl p "u_centre";
     f_scale = Gl.uniform gl p "u_scale";
     f_colour = Gl.uniform gl p "u_colour";
+    f_depth = Gl.uniform gl p "u_depth";
   }
 
 let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     ?(patterns = true) ?(pattern_band = Pattern.default_band) ?(offsets = true)
-    (gl : Gl.ctx) (m : Map_manifest.t) =
+    ?(depth = true) ?(multidraw = true) (gl : Gl.ctx) (m : Map_manifest.t) =
   let fp = fill_program gl ~name:"chunk fill" ~fragment:fill_fragment in
+  let multi_draw =
+    if not (depth && multidraw) then None
+    else
+      match
+        Js.Opt.to_option (gl##getExtension (Js.string "WEBGL_multi_draw"))
+      with
+      | None -> None
+      | Some ext -> (
+          try
+            let mp =
+              Gl.program gl ~name:"chunk multi fill" ~vertex:multi_fill_vertex
+                ~fragment:multi_fill_fragment
+            in
+            gl##useProgram mp;
+            gl##uniform1i (Gl.uniform gl mp "u_points") 0;
+            Some
+              {
+                ext = Js.Unsafe.inject ext;
+                mp;
+                m_centre = Gl.uniform gl mp "u_centre";
+                m_scale = Gl.uniform gl mp "u_scale";
+                m_colours = Gl.uniform gl mp "u_colours";
+                m_depths = Gl.uniform gl mp "u_depths";
+                colours = new%js Typed_array.float32Array (4 * max_multi_batch);
+                depths = new%js Typed_array.float32Array max_multi_batch;
+                counts = new%js Typed_array.int32Array max_multi_batch;
+                offsets = new%js Typed_array.int32Array max_multi_batch;
+              }
+          with Failure _ -> None)
+  in
   let pat =
     let pp = fill_program gl ~name:"chunk pattern" ~fragment:pattern_fragment in
     {
@@ -271,6 +347,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     manifest = m;
     fp;
     pat;
+    depth;
+    multi_draw;
     patterns;
     offsets;
     pattern_band;
@@ -507,6 +585,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   gl##viewport 0 0 bw bh;
   let r, g, b, a = Line_program.premultiplied m.background in
   gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
+  if t.depth then gl##clearDepth (Js.float 1.);
   gl##clear gl##._COLOR_BUFFER_BIT_;
   gl##enable gl##._BLEND;
   gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
@@ -515,6 +594,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   let calls = ref 0 and triangles = ref 0 and segments = ref 0 in
   let current = ref `None
   and fill_scale_set = ref false
+  and multi_scale_set = ref false
   and pattern_scale_set = ref false in
   let use p =
     if !current != p then begin
@@ -528,6 +608,17 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             gl##uniform2f t.fp.f_scale (Js.float sx) (Js.float sy);
             fill_scale_set := true
           end
+      | `Multi_fill -> (
+          match t.multi_draw with
+          | Some md ->
+              gl##useProgram md.mp;
+              gl##bindVertexArray t.vao;
+              gl##activeTexture gl##._TEXTURE0;
+              if not !multi_scale_set then begin
+                gl##uniform2f md.m_scale (Js.float sx) (Js.float sy);
+                multi_scale_set := true
+              end
+          | None -> ())
       | `Pattern ->
           gl##useProgram t.pat.pp.fp;
           gl##bindVertexArray t.vao;
@@ -608,148 +699,298 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
        >=. arrow_min_px ~dpr:cam.dpr
   in
   let n_runs = Array.length runs in
+  let ndc_z r = 1. -. (2. *. float (r + 1) /. float (n_runs + 2)) in
   let draw_layers accept =
+    (* Opaque fills in front-to-back order (highest run index first = smallest NDC z)
+       for the depth-buffered chunk-outer pass. *)
+    let opaque_runs =
+      if (not t.depth) || not (List.memq Map_pack.Triangles t.kinds) then [||]
+      else
+        let acc = ref [] in
+        for r = 0 to n_runs - 1 do
+          let first_layer, _ = runs.(r) in
+          let l = layers.(first_layer) in
+          if
+            l.kind == Triangles && Option.is_none l.paint.pattern && accept l
+            && cam.zoom >=. l.paint.min_zoom
+            && l.paint.colour.a >=. 1.
+            && Map_pack.opacity l.paint ~zoom:cam.zoom >=. 1.
+          then begin
+            let key = (l.cls * m.buckets) + l.bucket in
+            acc := (key, l.paint.colour, ndc_z r) :: !acc
+          end
+        done;
+        Array.of_list !acc
+    in
+    let n_opaque = Array.length opaque_runs in
     let draw_chunks chunks =
-      for r = 0 to n_runs - 1 do
-        let first_layer, last = runs.(r) in
-        let l = layers.(first_layer) in
-        if
-          accept l
-          && cam.zoom >=. l.paint.min_zoom
-          && List.memq l.kind t.kinds
-          && (t.casing || l.pass != Casing)
-          && arrows_drawn l
-          (* An ornament is drawn dashed or not at all (dash=0); a pattern layer
-             not at all with pattern=0. *)
-          && (t.patterns || Option.is_none l.paint.pattern)
-          && (t.offsets || Option.is_none l.paint.offset)
-          &&
-          match l.paint.dash with
-          | Some { ornament = true; _ } ->
-              t.dashed.((l.cls * m.buckets) + l.bucket)
-          | _ -> true
-        then begin
-          let key = (l.cls * m.buckets) + l.bucket in
-          (* A fade from min_zoom (buildings): the colour's alpha. *)
-          let colour =
-            let o = Map_pack.opacity l.paint ~zoom:cam.zoom in
-            if o >=. 1. then l.paint.colour
-            else { l.paint.colour with a = l.paint.colour.a *. o }
-          in
-          match l.kind with
-          | Triangles ->
-              let first = ref true in
-              List.iter
-                (fun c ->
-                  match (c.groups.(key), c.elements) with
-                  | Some gr, Some (buf, ty, size) when gr.index_count > 0 ->
-                      let fp =
-                        match l.paint.pattern with
-                        | None ->
-                            use `Fill;
-                            if !first then
-                              Line_program.set_colour gl t.fp.f_colour colour;
-                            t.fp
-                        | Some q ->
-                            use `Pattern;
-                            if !first then set_pattern q colour;
-                            t.pat.pp
-                      in
-                      first := false;
-                      gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                      gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                      let cx, cy = centre c in
-                      gl##uniform2f fp.f_centre (Js.float cx) (Js.float cy);
-                      gl##drawElements gl##._TRIANGLES gr.index_count ty
-                        (size * gr.index_first);
-                      incr calls;
-                      triangles := !triangles + (gr.index_count / 3)
-                  | _ -> ())
-                chunks
-          | Segments ->
-              let half =
-                Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
-                *. cam.dpr /. 2.
-              in
-              (* Beside the line (a cycle lane at a road's edge): device pixels to
-                 its left. *)
-              let offset =
-                Option.map
-                  (fun o ->
-                    Map_pack.offset_px m.frame o ~zoom:cam.zoom *. cam.dpr)
-                  l.paint.offset
-              in
-              (* A dashed layer (Dash): its pattern at this zoom, from the
-                 stroke's width at the zoom step's integer zoom. *)
-              let dash =
-                match l.paint.dash with
-                | Some d
-                  when l.pass != Arrows
-                       && t.dashed.((l.cls * m.buckets) + l.bucket) ->
-                    let period, fraction =
-                      Dash.pattern d
-                        ~width:(fun zoom ->
-                          Map_pack.width_px m.frame l.paint ~zoom)
-                        ~dpr:cam.dpr ~zoom:cam.zoom
-                    in
-                    Some
-                      {
-                        Line_program.period;
-                        fraction;
-                        round = d.round;
-                        fit = t.dash_fit;
-                      }
-                | _ -> None
-              in
-              List.iter
-                (fun c ->
-                  (* The ranges of points to draw: the run's groups present, adjacent
-                       ones coalesced. *)
-                  let ranges = ref [] in
-                  for j = first_layer to last do
-                    let lj = layers.(j) in
-                    let key = (lj.cls * m.buckets) + lj.bucket in
-                    match c.groups.(key) with
-                    | Some gr when gr.point_count > 1 -> (
-                        (* Adjacent groups of a dashed run are adjacent in the
-                           distances too (packed in group order). *)
-                        match !ranges with
-                        | (f, n, k) :: rest when f + n = gr.point_first ->
-                            ranges := (f, n + gr.point_count, k) :: rest
-                        | rs ->
-                            ranges :=
-                              (gr.point_first, gr.point_count, key) :: rs)
-                    | _ -> ()
+      if not (List.is_empty chunks) then begin
+        if n_opaque > 0 then begin
+          gl##depthMask Js._true;
+          gl##clear gl##._DEPTH_BUFFER_BIT_;
+          gl##disable gl##._BLEND;
+          gl##enable gl##._DEPTH_TEST_;
+          gl##depthFunc gl##._LESS;
+          (match t.multi_draw with
+          | Some md ->
+              use `Multi_fill;
+              let rec batch base =
+                if base < n_opaque then begin
+                  let len = min max_multi_batch (n_opaque - base) in
+                  for j = 0 to len - 1 do
+                    let _, colour, z = opaque_runs.(base + j) in
+                    let cr, cg, cb, ca = Line_program.premultiplied colour in
+                    let o = 4 * j in
+                    Typed_array.set md.colours o (Js.float cr);
+                    Typed_array.set md.colours (o + 1) (Js.float cg);
+                    Typed_array.set md.colours (o + 2) (Js.float cb);
+                    Typed_array.set md.colours (o + 3) (Js.float ca);
+                    Typed_array.set md.depths j (Js.float z)
                   done;
-                  if not (List.is_empty !ranges) then begin
-                    use `Line;
-                    Line_program.bind_points t.line ~texture:c.texture
-                      ~width:c.width;
-                    let cx, cy = centre c in
-                    Line_program.set_centre t.line cx cy;
-                    (match (dash, c.distances) with
-                    | Some _, Some (texture, width) ->
-                        Line_program.bind_distances t.line ~texture ~width
-                    | _ -> ());
-                    List.iter
-                      (fun (first, count, key) ->
-                        let dash =
-                          match (dash, c.distances) with
-                          | Some d, Some _ -> Some (d, c.dist_shift.(key))
-                          | _ -> None
-                        in
-                        (* Bridges end square, so that their casing does not cut
-                             across the road they continue. *)
-                        Line_program.draw t.line ~butt:(butt l)
-                          ?arrows:(arrows l) ?dash ?offset ~first ~count ~colour
-                          ~half_width:half;
-                        incr calls;
-                        segments := !segments + count - 1)
-                      (List.rev !ranges)
-                  end)
-                chunks
+                  let inj = Js.Unsafe.inject in
+                  ignore
+                    (Js.Unsafe.meth_call gl "uniform4fv"
+                       [| inj md.m_colours; inj md.colours; inj 0; inj (4 * len) |]
+                      : Js.Unsafe.any);
+                  ignore
+                    (Js.Unsafe.meth_call gl "uniform1fv"
+                       [| inj md.m_depths; inj md.depths; inj 0; inj len |]
+                      : Js.Unsafe.any);
+                  List.iter
+                    (fun c ->
+                      match c.elements with
+                      | None -> ()
+                      | Some (buf, ty, size) ->
+                          let last_nz = ref (-1) in
+                          for j = 0 to len - 1 do
+                            let key, _, _ = opaque_runs.(base + j) in
+                            match c.groups.(key) with
+                            | Some gr when gr.index_count > 0 ->
+                                Typed_array.set md.counts j
+                                  (Js.number_of_float (float gr.index_count));
+                                Typed_array.set md.offsets j
+                                  (Js.number_of_float
+                                     (float (size * gr.index_first)));
+                                last_nz := j;
+                                triangles := !triangles + (gr.index_count / 3)
+                            | _ ->
+                                Typed_array.set md.counts j
+                                  (Js.number_of_float 0.);
+                                Typed_array.set md.offsets j
+                                  (Js.number_of_float 0.)
+                          done;
+                          if !last_nz >= 0 then begin
+                            gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                            gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                            let cx, cy = centre c in
+                            gl##uniform2f md.m_centre (Js.float cx)
+                              (Js.float cy);
+                            ignore
+                              (Js.Unsafe.meth_call md.ext
+                                 "multiDrawElementsWEBGL"
+                                 [|
+                                   inj gl##._TRIANGLES;
+                                   inj md.counts;
+                                   inj 0;
+                                   inj ty;
+                                   inj md.offsets;
+                                   inj 0;
+                                   inj (!last_nz + 1);
+                                 |]
+                                : Js.Unsafe.any);
+                            incr calls
+                          end)
+                    chunks;
+                  batch (base + len)
+                end
+              in
+              batch 0
+          | None ->
+              use `Fill;
+              List.iter
+                (fun c ->
+                  match c.elements with
+                  | None -> ()
+                  | Some (buf, ty, size) ->
+                      let bound = ref false in
+                      for j = 0 to n_opaque - 1 do
+                        let key, colour, z = opaque_runs.(j) in
+                        match c.groups.(key) with
+                        | Some gr when gr.index_count > 0 ->
+                            if not !bound then begin
+                              gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                              gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                              let cx, cy = centre c in
+                              gl##uniform2f t.fp.f_centre (Js.float cx)
+                                (Js.float cy);
+                              bound := true
+                            end;
+                            Line_program.set_colour gl t.fp.f_colour colour;
+                            gl##uniform1f t.fp.f_depth (Js.float z);
+                            gl##drawElements gl##._TRIANGLES gr.index_count ty
+                              (size * gr.index_first);
+                            incr calls;
+                            triangles := !triangles + (gr.index_count / 3)
+                        | _ -> ()
+                      done)
+                chunks);
+          gl##enable gl##._BLEND;
+          gl##depthMask Js._false
+        end;
+        for r = 0 to n_runs - 1 do
+          let first_layer, last = runs.(r) in
+          let l = layers.(first_layer) in
+          if
+            accept l
+            && cam.zoom >=. l.paint.min_zoom
+            && List.memq l.kind t.kinds
+            && (t.casing || l.pass != Casing)
+            && arrows_drawn l
+            (* An ornament is drawn dashed or not at all (dash=0); a pattern layer
+               not at all with pattern=0. *)
+            && (t.patterns || Option.is_none l.paint.pattern)
+            && (t.offsets || Option.is_none l.paint.offset)
+            &&
+            match l.paint.dash with
+            | Some { ornament = true; _ } ->
+                t.dashed.((l.cls * m.buckets) + l.bucket)
+            | _ -> true
+          then begin
+            let key = (l.cls * m.buckets) + l.bucket in
+            (* A fade from min_zoom (buildings): the colour's alpha. *)
+            let colour =
+              let o = Map_pack.opacity l.paint ~zoom:cam.zoom in
+              if o >=. 1. then l.paint.colour
+              else { l.paint.colour with a = l.paint.colour.a *. o }
+            in
+            let z = if n_opaque > 0 then ndc_z r else 0. in
+            match l.kind with
+            | Triangles ->
+                if not (n_opaque > 0 && Option.is_none l.paint.pattern && colour.a >=. 1.) then begin
+                  let first = ref true in
+                  List.iter
+                    (fun c ->
+                      match (c.groups.(key), c.elements) with
+                      | Some gr, Some (buf, ty, size) when gr.index_count > 0 ->
+                          let fp =
+                            match l.paint.pattern with
+                            | None ->
+                                use `Fill;
+                                if !first then begin
+                                  Line_program.set_colour gl t.fp.f_colour
+                                    colour;
+                                  gl##uniform1f t.fp.f_depth (Js.float z)
+                                end;
+                                t.fp
+                            | Some q ->
+                                use `Pattern;
+                                if !first then begin
+                                  set_pattern q colour;
+                                  gl##uniform1f t.pat.pp.f_depth (Js.float z)
+                                end;
+                                t.pat.pp
+                          in
+                          first := false;
+                          gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                          gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                          let cx, cy = centre c in
+                          gl##uniform2f fp.f_centre (Js.float cx) (Js.float cy);
+                          gl##drawElements gl##._TRIANGLES gr.index_count ty
+                            (size * gr.index_first);
+                          incr calls;
+                          triangles := !triangles + (gr.index_count / 3)
+                      | _ -> ())
+                    chunks
+                end
+            | Segments ->
+                let half =
+                  Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
+                  *. cam.dpr /. 2.
+                in
+                (* Beside the line (a cycle lane at a road's edge): device pixels to
+                   its left. *)
+                let offset =
+                  Option.map
+                    (fun o ->
+                      Map_pack.offset_px m.frame o ~zoom:cam.zoom *. cam.dpr)
+                    l.paint.offset
+                in
+                (* A dashed layer (Dash): its pattern at this zoom, from the
+                   stroke's width at the zoom step's integer zoom. *)
+                let dash =
+                  match l.paint.dash with
+                  | Some d
+                    when l.pass != Arrows
+                         && t.dashed.((l.cls * m.buckets) + l.bucket) ->
+                      let period, fraction =
+                        Dash.pattern d
+                          ~width:(fun zoom ->
+                            Map_pack.width_px m.frame l.paint ~zoom)
+                          ~dpr:cam.dpr ~zoom:cam.zoom
+                      in
+                      Some
+                        {
+                          Line_program.period;
+                          fraction;
+                          round = d.round;
+                          fit = t.dash_fit;
+                        }
+                  | _ -> None
+                in
+                List.iter
+                  (fun c ->
+                    (* The ranges of points to draw: the run's groups present, adjacent
+                         ones coalesced. *)
+                    let ranges = ref [] in
+                    for j = first_layer to last do
+                      let lj = layers.(j) in
+                      let key = (lj.cls * m.buckets) + lj.bucket in
+                      match c.groups.(key) with
+                      | Some gr when gr.point_count > 1 -> (
+                          (* Adjacent groups of a dashed run are adjacent in the
+                             distances too (packed in group order). *)
+                          match !ranges with
+                          | (f, n, k) :: rest when f + n = gr.point_first ->
+                              ranges := (f, n + gr.point_count, k) :: rest
+                          | rs ->
+                              ranges :=
+                                (gr.point_first, gr.point_count, key) :: rs)
+                      | _ -> ()
+                    done;
+                    if not (List.is_empty !ranges) then begin
+                      use `Line;
+                      Line_program.bind_points t.line ~texture:c.texture
+                        ~width:c.width;
+                      let cx, cy = centre c in
+                      Line_program.set_centre t.line cx cy;
+                      (match (dash, c.distances) with
+                      | Some _, Some (texture, width) ->
+                          Line_program.bind_distances t.line ~texture ~width
+                      | _ -> ());
+                      List.iter
+                        (fun (first, count, key) ->
+                          let dash =
+                            match (dash, c.distances) with
+                            | Some d, Some _ -> Some (d, c.dist_shift.(key))
+                            | _ -> None
+                          in
+                          (* Bridges end square, so that their casing does not cut
+                               across the road they continue. *)
+                          Line_program.draw t.line ~butt:(butt l)
+                            ?arrows:(arrows l) ?dash ?offset ~depth:z ~first
+                            ~count ~colour ~half_width:half;
+                          incr calls;
+                          segments := !segments + count - 1)
+                        (List.rev !ranges)
+                    end)
+                  chunks
+          end
+        done;
+        if n_opaque > 0 then begin
+          gl##disable gl##._DEPTH_TEST_;
+          gl##depthMask Js._true
         end
-      done
+      end
     in
     List.iter draw_chunks passes
   in

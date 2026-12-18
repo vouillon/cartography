@@ -6,21 +6,7 @@ Tracking list of remaining rendering, shader, performance, and test-coverage ite
 
 ## 1. High-Impact / Ready to Tackle
 
-### 1.1 Depth-buffered opaque fills + `WEBGL_multi_draw` (`gl_DrawID`)
-- **Files:** `web/gl.ml`, `web/chunk_renderer.ml`, `web/README.md`
-- **Why:** Dense mid-zoom views (z11–z14) issue 600–1,000+ draw calls because painter's order (`layer → chunk`) rebinds each chunk's `u_points` texture, EBO, and `u_centre` for every fill layer. All 24 flat fills in `osm/render/style.ml` are opaque (`a = 1.0`, except buildings during their `14.0..14.5` fade window).
-- **Design:**
-  1. Enable `attrs##.depth := Js._true` in `web/gl.ml` and clear `DEPTH_BUFFER_BIT` each frame (and between fallback-tier and current-tier passes when `passes` has length 2).
-  2. Draw opaque fills **chunk-outer, front-to-back** with `BLEND` disabled, `DEPTH_TEST` enabled (`LESS`), and `depthMask(true)`. With MSAA enabled, per-sample depth testing resolves polygon boundaries without AA halos.
-  3. **Fast path (`WEBGL_multi_draw`):** When the extension is present (Chrome/Edge/Firefox), store per-layer `(colour, z)` in a UBO indexed by `gl_DrawID` and collapse all opaque fill layers of a chunk into **1 `multiDrawElementsWEBGL` call per chunk** (2 when relief is active).
-  4. **Fallback path (Safari / iOS WebKit):** Keep the chunk-outer loop, binding `c.texture`, `c.elements`, and `u_centre` once per chunk and iterating only the chunk's non-empty opaque fill groups.
-  5. Draw translucent fills (fading buildings at `14.0 ≤ zoom < 14.5`), pattern overlays (`z + 0.5` so a pattern renders over its own fill while staying clipped behind higher-`z` opaque fills), and interleaved strokes (`z = 22..36`: waterways, piers, ferries, tunnels, aeroway outlines) back-to-front with `DEPTH_TEST` on and `depthMask(false)`.
-- **Edge cases & validation:**
-  - Split opaque fills around `Relief.draw` when relief is active (`landcover 10..19` before relief, `sea 5` and `z ≥ 20` after; `DEPTH_TEST` off during `Relief.draw`).
-  - Benchmark on a real phone (`?bench=...`) to confirm net GPU gain vs. the 4× MSAA depth-buffer memory/clear cost (~16 bytes/px, mostly transient in mobile TBDR tile SRAM).
-  - Verify pixel equivalence against the current painter's-order path.
-
-### 1.2 Refresh local test maps to manifest v13
+### 1.1 Refresh local test maps to manifest v13
 - **Files:** `web/data/luxembourg.{map,mapidx,chunks}`, `web/test/smoke.sh`, `web/test/chunks.sh`
 - **Why:** `web/data/luxembourg.map` is from Dec 10 (manifest v6), so:
   - `chunks.sh` currently skips the `dashes`, `patterns`, and `offsets` suites (`OUTDATED MAP`, exit 3).
@@ -45,8 +31,8 @@ Tracking list of remaining rendering, shader, performance, and test-coverage ite
 
 ### 2.3 Cross-chunk batching for `Segments` (lines)
 - **Files:** `web/chunk_renderer.ml`, `web/line_program.ml`
-- **Why:** Even after batching opaque fills per chunk (1.1), street-zoom views (z16–z18) spend most draw calls on road/casing/inline/arrow `Segments` across chunks.
-- **Approach:** Pool chunk point data into shared fixed-size `RG32F` texture atlases or a `TEXTURE_2D_ARRAY` (with per-chunk slot/origin in a UBO) so `WEBGL_multi_draw` + `gl_DrawID` can merge line draws *across* chunks as well. Higher complexity (free-list / fragmentation management); evaluate only if profiling shows `Segments` draw calls bottlenecking mobile frames after 1.1.
+- **Why:** Even with per-chunk opaque fill batching in place, street-zoom views (z16–z18) spend most draw calls on road/casing/inline/arrow `Segments` across chunks.
+- **Approach:** Pool chunk point data into shared fixed-size `RG32F` texture atlases or a `TEXTURE_2D_ARRAY` (with per-chunk slot/origin in a UBO) so `WEBGL_multi_draw` + `gl_DrawID` can merge line draws *across* chunks as well. Higher complexity (free-list / fragmentation management); evaluate only if profiling shows `Segments` draw calls bottlenecking mobile frames.
 
 ---
 
@@ -67,4 +53,5 @@ Tracking list of remaining rendering, shader, performance, and test-coverage ite
 - `859eab0` — `offset_join` outer miter clamping, merged neighbor `texelFetch`, offset collapsed-segment culling & bisector clip, device-pixel dash AA, `relief.ml` `u_gaps` init + `inkMask` guard + flat-terrain/fade early-outs + per-vertex `cosh` + `MAX_ARRAY_TEXTURE_LAYERS` clamp, `label_layer.ml` `std140` UBO palette (`max_classes = 512`), `chunk_renderer.ml` pattern stagger & `p_step1` zeroing.
 - `f1cc3e3` — Stop idle/waiting `rAF` spinning (`Label_layer` / `Label_remote` 500 ms watchdog), `Text_atlas.send` flush after `contour_gaps`, `1×1` backing canvas when remote drawer is active, `Chunk_loader` `(camera, dirty)` fast-path + generation-stamped `wanted` + `O(1)` 5-bucket queue, `Line_program.draw` uniform caching, `dash_scratch` reuse, `TypedArray.fill` for relief mask, `ResizeObserver`-gated layout reads, throttled/skippable HUD, `webglcontextlost`/`restored` handling, `drawingBufferWidth/Height` viewports.
 - `63d4eff` — `Relief.contours` tile-keyed pan cache, guarded `Chunk_loader` stale timers, `Line_program` `TEXTURE1` dirty tracking, precomputed `Chunk_renderer` layer runs, default `chunkbudget` 16 → 8 ms.
-- `labelworker=1` default — Promoted `labelworker=1` to default for chunked maps (`labelworker=0` escape hatch, automatic fallback preserved); guarded `Label_remote.schedule_watch` and speculative `"images"` offers against triggering idle redraws.
+- `1c0ce0a` — Promoted `labelworker=1` to default for chunked maps (`labelworker=0` escape hatch, automatic fallback preserved); guarded `Label_remote.schedule_watch` and speculative `"images"` offers against triggering idle redraws.
+- `depth + WEBGL_multi_draw` — Depth-buffered front-to-back opaque fill pass with `WEBGL_multi_draw` (`gl_DrawID`) fast path and chunk-outer fallback (`?depth=0`, `?multidraw=0`), depth-tested translucent fills/patterns/strokes (`Line_program` `u_depth`); pixel-identical (`0` differing pixels across v6/v13 Paris, Luxembourg, and Liechtenstein+relief), −13–49% draw calls, and −6–10% GPU time on Pixel 8a (`paris-mid`, `paris-city`).

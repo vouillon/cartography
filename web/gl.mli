@@ -6,9 +6,10 @@ open Js_of_ocaml
 
 type ctx = WebGL2.renderingContext Js.t
 
-val create : ?msaa:bool -> Dom_html.canvasElement Js.t -> ctx
-(** A WebGL2 context with MSAA ([antialias], unless [~msaa:false]), no alpha
-    channel, no depth nor stencil buffer.
+val create : ?msaa:bool -> ?depth:bool -> Dom_html.canvasElement Js.t -> ctx
+(** A WebGL2 context with MSAA ([antialias], unless [~msaa:false]), optional
+    depth buffer ([~depth:true], default [false]), no alpha channel nor stencil
+    buffer.
     @raise Failure if WebGL2 is not available. *)
 
 val program :

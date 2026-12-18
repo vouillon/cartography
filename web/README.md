@@ -41,7 +41,9 @@ this device pixel ratio instead of the device's, e.g. `dpr=1` on a phone). Chunk
 also take `decoder=ocaml` (the coded triangles decoded by `Map_format.Tri_codec`
 instead of the Rust decoder) or `decoder=bytes` (the same, through OCaml bytes), `tier=K`
 (draw tier K at every zoom), `cache=MB` (the cache limit, default 96), `layering=0`
-(ignore the bridge layers: the M6a drawing order), `casing=0` (no road casings: to
+(ignore the bridge layers: the M6a drawing order), `depth=0` (draw fills in painter's
+order without a depth buffer), `multidraw=0` (disable `WEBGL_multi_draw` batching for
+opaque fills), `casing=0` (no road casings: to
 measure their cost), `dash=0` (dashed layers drawn solid, their ornaments left out, no
 distances computed: the drawing of a map pack), `dashfit=0` (no whole number of dash
 periods per line: the pattern starts at each line's first point; below, "Dashed

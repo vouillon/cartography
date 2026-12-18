@@ -62,6 +62,8 @@ val create :
   ?patterns:bool ->
   ?pattern_band:float ->
   ?offsets:bool ->
+  ?depth:bool ->
+  ?multidraw:bool ->
   Gl.ctx ->
   Map_format.Map_manifest.t ->
   t
@@ -72,7 +74,12 @@ val create :
     else left out; [pattern_band]: the crossfade band of
     {!Map_format.Pattern.steps} (default its [default_band]; 0: a jump at the
     half levels). [offsets] (default [true]): the strokes beside their line
-    ({!Map_format.Map_pack.offset}) drawn, else left out. *)
+    ({!Map_format.Map_pack.offset}) drawn, else left out. [depth] (default
+    [true]): draw opaque fills front-to-back into the depth buffer (chunk-outer,
+    batching all opaque fill layers of a chunk together), then translucent
+    fills, patterns, and strokes back-to-front with depth testing. [multidraw]
+    (default [true]): use [WEBGL_multi_draw] when supported to issue all opaque
+    fills of a chunk in one call. *)
 
 val dash_stats : t -> float * int * int
 (** Since creation: milliseconds computing distances along lines at upload,

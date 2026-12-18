@@ -54,6 +54,7 @@ val draw :
   ?arrows:float * float ->
   ?dash:dash * int ->
   ?offset:float ->
+  ?depth:float ->
   t ->
   first:int ->
   count:int ->

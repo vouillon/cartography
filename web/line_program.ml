@@ -24,6 +24,7 @@ uniform int u_dist_mask;       // mode 2: the distances texture's width - 1
 uniform int u_dist_wshift;     // mode 2: and its log2
 uniform vec4 u_dash;           // mode 2: (period in device pixels, dash fraction, round, fit)
 uniform float u_offset;        // modes 0 and 2: device pixels to the left of the line (0: on it)
+uniform float u_depth;         // NDC z for depth testing against opaque fills (0.0 when depth off)
 out vec2 v_pos;                // position in the segment frame: along, across (pixels)
 flat out float v_len;          // segment length (mode 0) or arrow period (mode 1)
 flat out vec2 v_butt;          // butt flags (mode 0) or (tip, shaft half-width) (mode 1)
@@ -107,7 +108,7 @@ void main() {
     v_len = period;
     v_butt = vec2(0.5 * L, sh);
     v_arrow = vec4(0.5 * L - hl, hh, hl, 1.0 / length(vec2(hh, hl)));
-    gl_Position = vec4(p / u_half_viewport, 0.0, 1.0);
+    gl_Position = vec4(p / u_half_viewport, u_depth, 1.0);
     return;
   }
   bool beside = u_offset != 0.0 && len > 1e-6;
@@ -192,7 +193,7 @@ void main() {
   v_len = len;
   v_butt = vec2(butt_a ? 1.0 : 0.0, butt_b ? 1.0 : 0.0);
   v_arrow = vec4(clip_a, clip_b);
-  gl_Position = vec4(p / u_half_viewport, 0.0, 1.0);
+  gl_Position = vec4(p / u_half_viewport, u_depth, 1.0);
 }
 |}
 
@@ -291,6 +292,8 @@ type t = {
   dash : [ `vec4 ] WebGL.uniformLocation Js.t;
   offset : Js.number_t WebGL.uniformLocation Js.t;
   mutable last_offset : float;
+  depth : Js.number_t WebGL.uniformLocation Js.t;
+  mutable last_depth : float;
   empty : WebGL.texture Js.t;
       (** RG32F, 1 x 1: on texture unit 1 when no distances are bound. *)
   mutable tex1_dirty : bool;
@@ -359,6 +362,8 @@ let create (gl : Gl.ctx) =
     dash = Gl.uniform gl p "u_dash";
     offset = Gl.uniform gl p "u_offset";
     last_offset = 0.;
+    depth = Gl.uniform gl p "u_depth";
+    last_depth = 0.;
     empty;
     tex1_dirty = true;
     vao = gl##createVertexArray;
@@ -452,9 +457,13 @@ let set_centre t x y = t.gl##uniform2f t.centre (Js.float x) (Js.float y)
 
 type dash = { period : float; fraction : float; round : bool; fit : bool }
 
-let draw ?(butt = false) ?arrows ?dash ?(offset = 0.) t ~first ~count ~colour
-    ~half_width =
+let draw ?(butt = false) ?arrows ?dash ?(offset = 0.) ?(depth = 0.) t ~first
+    ~count ~colour ~half_width =
   let gl = t.gl in
+  if depth <>. t.last_depth then begin
+    gl##uniform1f t.depth (Js.float depth);
+    t.last_depth <- depth
+  end;
   if
     colour.Map_format.Map_pack.r <>. t.last_r
     || colour.g <>. t.last_g || colour.b <>. t.last_b || colour.a <>. t.last_a
