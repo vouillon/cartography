@@ -28,6 +28,10 @@ val bind_distances : t -> texture:WebGL.texture Js.t -> width:int -> unit
     and the polyline's length, {!Map_format.Dash.arc_lengths}) for dashed draws,
     on texture unit 1 ({!use} binds an empty one there). *)
 
+val invalidate_tex1 : t -> unit
+(** Marks texture unit 1 dirty after another pass binds a different texture
+    there, so the next {!use} rebinds the empty placeholder. *)
+
 val distances_width : int -> int
 (** The width of a texture of distances for [n] points: the least power of 2
     whose square holds them (its last row wastes less than [2 sqrt n] texels,

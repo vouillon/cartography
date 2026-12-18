@@ -48,7 +48,7 @@ periods per line: the pattern starts at each line's first point; below, "Dashed
 strokes"), `labels=0` (no labels: none fetched
 nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full),
 `chunkbudget=MS` (ms of chunk reading and uploading per frame, the rest queued for the
-next frames in the order of the requests, the geometry in the view first; default 16;
+next frames in the order of the requests, the geometry in the view first; default 8;
 0: none, every chunk of an answer at once;
 `chunk_loader.mli`, "Budget"), `uploadcheck=1` (`getError` after each chunk uploaded, to
 tell which upload made a WebGL error; off by default: each call waits for the GPU

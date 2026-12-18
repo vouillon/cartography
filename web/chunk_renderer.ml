@@ -137,6 +137,10 @@ type t = {
   mutable draws : int;
   flat_layers : Map_manifest.layer array;
       (** Sorted by style z: layering off. *)
+  layered_runs : (int * int) array;
+      (** Merged [(first, last)] runs of [manifest.layers] (layering on). *)
+  flat_runs : (int * int) array;
+      (** Single-layer runs of [flat_layers] (layering off). *)
   dashed : bool array;
       (** By key: the group has a dashed layer (none with dashes off). *)
   dash_fit : bool;
@@ -231,6 +235,37 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
           if c <> 0 then c else compare a.bucket b.bucket)
     |> Array.of_list
   in
+  (* Consecutive line layers of one class and pass with the same paint (a road's one-way
+     and two-way buckets of a level): drawn as one, chunk by chunk, and as one call
+     where the chunk's groups are adjacent (the groups are sorted by bucket, so they are
+     when no bridge group of the class lies between). Their order does not matter:
+     blending a colour over itself commutes, up to the rounding of the 8-bit target
+     (measured against drawing them apart: 0 to 313 pixels of a 1280 x 813 view differ,
+     by 1 or 2 of 255, where two antialiased edges overlap). *)
+  let layered_runs =
+    let layers = m.layers in
+    let n = Array.length layers in
+    let is_butt (l : Map_manifest.layer) =
+      (l.pass == Casing || l.pass == Inline) && Map_manifest.level l.bucket > 0
+    in
+    let same (a : Map_manifest.layer) (b : Map_manifest.layer) =
+      a.kind == Segments && b.kind == Segments && a.cls = b.cls
+      && a.pass == b.pass && a.pass != Arrows
+      && paint_equal a.paint b.paint
+      && Bool.equal (is_butt a) (is_butt b)
+    in
+    let rec run_end i =
+      if i + 1 < n && same layers.(i) layers.(i + 1) then run_end (i + 1) else i
+    in
+    let rec build i acc =
+      if i >= n then Array.of_list (List.rev acc)
+      else
+        let last = run_end i in
+        build (last + 1) ((i, last) :: acc)
+    in
+    build 0 []
+  in
+  let flat_runs = Array.init (Array.length flat_layers) (fun i -> (i, i)) in
   {
     gl;
     manifest = m;
@@ -251,6 +286,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     last_check_ms = 0.;
     draws = 0;
     flat_layers;
+    layered_runs;
+    flat_runs;
     dashed =
       (let d = Array.make (Array.length m.classes * m.buckets) false in
        if dashes then
@@ -550,7 +587,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
         set pp.p_step1 (0., 0., 1., 0.)
   in
   let centre c = (cam.cx -. c.origin_x, cam.cy -. c.origin_y) in
-  let layers = if t.layering then m.layers else t.flat_layers in
+  let layers, runs =
+    if t.layering then (m.layers, t.layered_runs)
+    else (t.flat_layers, t.flat_runs)
+  in
   let butt (l : Map_manifest.layer) =
     t.layering
     && (l.pass == Casing || l.pass == Inline)
@@ -567,32 +607,12 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     || Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
        >=. arrow_min_px ~dpr:cam.dpr
   in
-  (* Consecutive line layers of one class and pass with the same paint (a road's one-way
-     and two-way buckets of a level): drawn as one, chunk by chunk, and as one call
-     where the chunk's groups are adjacent (the groups are sorted by bucket, so they are
-     when no bridge group of the class lies between). Their order does not matter:
-     blending a colour over itself commutes, up to the rounding of the 8-bit target
-     (measured against drawing them apart: 0 to 313 pixels of a 1280 x 813 view differ,
-     by 1 or 2 of 255, where two antialiased edges overlap). *)
-  let same (a : Map_manifest.layer) (b : Map_manifest.layer) =
-    t.layering && a.kind == Segments && b.kind == Segments && a.cls = b.cls
-    && a.pass == b.pass && a.pass != Arrows
-    && paint_equal a.paint b.paint
-    && Bool.equal (butt a) (butt b)
-  in
-  let n_layers = Array.length layers in
-  let rec run_end i =
-    if i + 1 < n_layers && same layers.(i) layers.(i + 1) then run_end (i + 1)
-    else i
-  in
+  let n_runs = Array.length runs in
   let draw_layers accept =
     let draw_chunks chunks =
-      let i = ref 0 in
-      while !i < n_layers do
-        let l = layers.(!i) in
-        let last = run_end !i in
-        let first_layer = !i in
-        i := last + 1;
+      for r = 0 to n_runs - 1 do
+        let first_layer, last = runs.(r) in
+        let l = layers.(first_layer) in
         if
           accept l
           && cam.zoom >=. l.paint.min_zoom
@@ -740,6 +760,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       let landcover (l : Map_manifest.layer) = l.z >= 10 && l.z < 20 in
       draw_layers landcover;
       let n = Relief.draw dem m.frame cam in
+      Line_program.invalidate_tex1 t.line;
       current := `None;
       calls := !calls + n;
       triangles := !triangles + (2 * n);

@@ -651,7 +651,12 @@ let back_off t items =
     items;
   ignore
     (Dom_html.window##setTimeout
-       (Js.wrap_callback (fun () -> t.on_change ()))
+       (Js.wrap_callback (fun () ->
+            if
+              List.exists
+                (fun i -> is_wanted t i && t.states.(i) == Absent)
+                items
+            then t.on_change ()))
        (Js.float (!delay +. 10.)))
 
 let rec start t (range : int Chunk_policy.range) =
@@ -856,7 +861,7 @@ and refill t =
     t.unloaded_at <- time;
     ignore
       (Dom_html.window##setTimeout
-         (Js.wrap_callback (fun () -> t.on_change ()))
+         (Js.wrap_callback (fun () -> if not t.view_loaded then t.on_change ()))
          (Js.float (label_hold_ms +. 10.)))
   end;
   t.view_loaded <- loaded_now;
@@ -953,7 +958,8 @@ let request_pages t k ~view ~wide =
       Gl.report msg;
       ignore
         (Dom_html.window##setTimeout
-           (Js.wrap_callback (fun () -> t.on_change ()))
+           (Js.wrap_callback (fun () ->
+                if not t.wide_pages_ok then t.on_change ()))
            (Js.float (Map_pages.retry_delay t.pages +. 10.))));
   t.pages_ok <- List.is_empty (missing false k view);
   (* The view's own (not the margin's: offline, at the edge of a region downloaded, a

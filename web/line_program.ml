@@ -293,6 +293,7 @@ type t = {
   mutable last_offset : float;
   empty : WebGL.texture Js.t;
       (** RG32F, 1 x 1: on texture unit 1 when no distances are bound. *)
+  mutable tex1_dirty : bool;
   vao : WebGL2.vertexArrayObject Js.t;
   mutable last_width : int;
   mutable last_dist_width : int;
@@ -359,6 +360,7 @@ let create (gl : Gl.ctx) =
     offset = Gl.uniform gl p "u_offset";
     last_offset = 0.;
     empty;
+    tex1_dirty = true;
     vao = gl##createVertexArray;
     last_width = 0;
     last_dist_width = 0;
@@ -396,13 +398,18 @@ let width_shift width =
   let rec go s w = if w = 1 then s else go (s + 1) (w lsr 1) in
   go 0 width
 
+let invalidate_tex1 t = t.tex1_dirty <- true
+
 let use t ~ppu ~w ~h =
   let gl = t.gl in
   gl##useProgram t.program;
   gl##bindVertexArray t.vao;
   (* A texture on unit 1 whatever is drawn (the sampler is part of the program). *)
-  gl##activeTexture gl##._TEXTURE1;
-  gl##bindTexture gl##._TEXTURE_2D_ t.empty;
+  if t.tex1_dirty then begin
+    gl##activeTexture gl##._TEXTURE1;
+    gl##bindTexture gl##._TEXTURE_2D_ t.empty;
+    t.tex1_dirty <- false
+  end;
   gl##activeTexture gl##._TEXTURE0;
   if ppu <>. t.last_ppu then begin
     gl##uniform1f t.ppu (Js.float ppu);
@@ -427,6 +434,7 @@ let bind_distances t ~texture ~width =
   let gl = t.gl in
   gl##activeTexture gl##._TEXTURE1;
   gl##bindTexture gl##._TEXTURE_2D_ texture;
+  t.tex1_dirty <- true;
   gl##activeTexture gl##._TEXTURE0;
   if width <> t.last_dist_width then begin
     gl##uniform1i t.dist_mask (width - 1);

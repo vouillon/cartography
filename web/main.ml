@@ -1333,10 +1333,10 @@ let start_map hud url buf ~fetch_ms ~routing =
     Map_pages.create ?store:!Offline.store m
       ~url:(Filename.concat (Filename.dirname url) m.paging.index)
   in
-  (* chunkbudget=MS: ms of chunk reading and uploading per frame (default 16; 0: none). *)
+  (* chunkbudget=MS: ms of chunk reading and uploading per frame (default 8; 0: none). *)
   let budget =
     Option.bind (param "chunkbudget") float_of_string_opt
-    |> Option.value ~default:16.
+    |> Option.value ~default:8.
   in
   let budget = if budget >. 0. then Some budget else None in
   (* rangemax=BYTES: the longest request (several chunks coalesced), default 1 MB. *)

@@ -261,6 +261,7 @@ type layer = {
   mutable evictions : int;
   mutable fallbacks : int;
   mutable cached : (Camera.t * contour list) option;
+  mutable tile_cached : (float * Dem_stack.tile list * contour list) option;
   has_gaps : int WebGL.uniformLocation Js.t;
   mutable mask_cols : int;
   mutable mask_rows : int;
@@ -358,6 +359,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     evictions = 0;
     fallbacks = 0;
     cached = None;
+    tile_cached = None;
     has_gaps = uniform "u_hasGaps";
     mask_cols = 1;
     mask_rows = 1;
@@ -478,6 +480,7 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
   gl##texSubImage3D_fromView target 0 0 0 slot 260 260 1 gl##._RED_INTEGER_
     ushort d.samples;
   l.cached <- None;
+  l.tile_cached <- None;
   Lru.add l.lru d.index ~bytes:1;
   Int_tbl.replace l.states d.index
     (Resident
@@ -517,6 +520,7 @@ let prepare_labels t l =
             job.result <- result;
             l.computing <- l.computing - 1;
             l.cached <- None;
+            l.tile_cached <- None;
             t.on_change ()
           in
           ignore
@@ -615,6 +619,16 @@ let same_view (a : Camera.t) (b : Camera.t) =
   a.cx =. b.cx && a.cy =. b.cy && a.zoom =. b.zoom && a.dpr =. b.dpr
   && a.width =. b.width && a.height =. b.height
 
+let same_blend (a : Dem_stack.blend) (b : Dem_stack.blend) =
+  a.parent = b.parent && a.mask = b.mask && a.u =. b.u && a.v =. b.v
+  && a.scale =. b.scale
+
+let same_tile (a : Dem_stack.tile) (b : Dem_stack.tile) =
+  a.z = b.z && a.x = b.x && a.y = b.y && a.level = b.level
+  && a.index = b.index && Option.equal same_blend a.blend b.blend
+
+let same_tiles a b = List.equal same_tile a b
+
 (* Match the support of detailWeight, also used to suppress stale anchors
    if the worker cannot produce a corrected set. *)
 let in_transition (b : Dem_stack.blend) x y =
@@ -636,99 +650,121 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
   match t.state with
   | Loaded { cached = Some (c, items); _ } when same_view c cam -> items
   | Loaded ({ visible = _ :: _; _ } as l) when interval > 0 ->
-      let world = Mercator.radius *. 2. *. Float.pi in
-      let ppu = Camera.pixels_per_unit cam in
-      let labels = ref [] in
-      List.iter
-        (fun (v : Dem_stack.tile) ->
-          match status l v.index with
-          | Resident r ->
-              let size = world /. float (1 lsl v.level) in
-              let cell = size /. 256. in
-              let dz = v.z - v.level in
-              let ax = v.x lsr dz and ay = v.y lsr dz in
-              let x0 = (float ax *. size) -. (world /. 2.) -. frame.origin_x
-              and y0 = (world /. 2.) -. (float ay *. size) -. frame.origin_y in
-              let owns a i p =
-                dz = 0
-                || (a lsl dz) + int_of_float (p *. float (1 lsl dz) /. 256.) = i
-              in
-              let anchors, corrected =
-                match v.blend with
-                | Some b -> (
-                    match
-                      ( status l b.parent,
-                        Blend_tbl.find_opt l.variants (v.index, b) )
-                    with
-                    | Resident _, Some { result = Computed a; _ } -> (a, true)
-                    | _ -> (r.anchors, false))
-                | None -> (r.anchors, false)
-              in
-              let get i =
-                Js.float_of_number (Typed_array.unsafe_get anchors i)
-              in
-              for k = 0 to (anchors##.length / 7) - 1 do
-                let i = k * 7 in
-                let metres = int_of_float (get (i + 4)) in
-                let grad_per_texel = get (i + 5) in
-                let density =
-                  grad_per_texel /. (cell *. ppu *. float interval)
-                in
-                let blended =
-                  match v.blend with
-                  | None -> false
-                  | Some b -> in_transition b (get i) (get (i + 1))
-                in
-                if
-                  metres mod interval = 0
-                  && density <. 0.075
-                  && owns ax v.x (get i)
-                  && owns ay v.y (get (i + 1))
-                  && (corrected || not blended)
-                then
-                  let y = y0 -. (cell *. get (i + 1)) in
-                  let merc_y = (y +. frame.origin_y) /. Mercator.radius in
-                  let world_slope =
-                    grad_per_texel /. cell *. Float.cosh merc_y
-                  in
-                  if world_slope >. 0.02 then
-                    let x = x0 +. (cell *. get i) in
-                    let px, py = Camera.to_screen cam (x, y) in
-                    if
-                      px >. 24.
-                      && px <. cam.width -. 24.
-                      && py >. 24.
-                      && py <. cam.height -. 24.
-                    then
-                      (* A stable order independent of the worker and the pan direction. *)
-                      let priority =
-                        ax * 73856093 lxor (ay * 19349663) lxor (k * 83492791)
-                        land 0xffffff
+      let all =
+        match l.tile_cached with
+        | Some (z, tiles, items)
+          when z =. cam.zoom && same_tiles tiles l.visible ->
+            items
+        | _ ->
+            let world = Mercator.radius *. 2. *. Float.pi in
+            let ppu = Camera.pixels_per_unit cam in
+            let labels = ref [] in
+            List.iter
+              (fun (v : Dem_stack.tile) ->
+                match status l v.index with
+                | Resident r ->
+                    let size = world /. float (1 lsl v.level) in
+                    let cell = size /. 256. in
+                    let dz = v.z - v.level in
+                    let ax = v.x lsr dz and ay = v.y lsr dz in
+                    let x0 =
+                      (float ax *. size) -. (world /. 2.) -. frame.origin_x
+                    and y0 =
+                      (world /. 2.) -. (float ay *. size) -. frame.origin_y
+                    in
+                    let owns a i p =
+                      dz = 0
+                      || (a lsl dz)
+                         + int_of_float (p *. float (1 lsl dz) /. 256.)
+                         = i
+                    in
+                    let anchors, corrected =
+                      match v.blend with
+                      | Some b -> (
+                          match
+                            ( status l b.parent,
+                              Blend_tbl.find_opt l.variants (v.index, b) )
+                          with
+                          | Resident _, Some { result = Computed a; _ } ->
+                              (a, true)
+                          | _ -> (r.anchors, false))
+                      | None -> (r.anchors, false)
+                    in
+                    let get i =
+                      Js.float_of_number (Typed_array.unsafe_get anchors i)
+                    in
+                    for k = 0 to (anchors##.length / 7) - 1 do
+                      let i = k * 7 in
+                      let metres = int_of_float (get (i + 4)) in
+                      let grad_per_texel = get (i + 5) in
+                      let density =
+                        grad_per_texel /. (cell *. ppu *. float interval)
                       in
-                      labels :=
-                        {
-                          x;
-                          y;
-                          tx = get (i + 2);
-                          ty = get (i + 3);
-                          metres;
-                          span = get (i + 6) *. cell *. ppu;
-                          priority;
-                          blended;
-                        }
-                        :: !labels
-              done
-          | _ -> ())
-        l.visible;
+                      let blended =
+                        match v.blend with
+                        | None -> false
+                        | Some b -> in_transition b (get i) (get (i + 1))
+                      in
+                      if
+                        metres mod interval = 0
+                        && density <. 0.075
+                        && owns ax v.x (get i)
+                        && owns ay v.y (get (i + 1))
+                        && (corrected || not blended)
+                      then
+                        let y = y0 -. (cell *. get (i + 1)) in
+                        let merc_y =
+                          (y +. frame.origin_y) /. Mercator.radius
+                        in
+                        let world_slope =
+                          grad_per_texel /. cell *. Float.cosh merc_y
+                        in
+                        if world_slope >. 0.02 then
+                          let x = x0 +. (cell *. get i) in
+                          (* A stable order independent of the worker and the pan direction. *)
+                          let priority =
+                            ax * 73856093
+                            lxor (ay * 19349663)
+                            lxor (k * 83492791)
+                            land 0xffffff
+                          in
+                          labels :=
+                            {
+                              x;
+                              y;
+                              tx = get (i + 2);
+                              ty = get (i + 3);
+                              metres;
+                              span = get (i + 6) *. cell *. ppu;
+                              priority;
+                              blended;
+                            }
+                            :: !labels
+                    done
+                | _ -> ())
+              l.visible;
+            let sorted =
+              (* Give longer straight sections first choice. Cap the preference
+                 once both sides comfortably fit a number. *)
+              List.sort
+                (fun a b ->
+                  let rank c = Float.min 30. c.span in
+                  let order = Float.compare (rank b) (rank a) in
+                  if order = 0 then compare a.priority b.priority else order)
+                !labels
+            in
+            l.tile_cached <- Some (cam.zoom, l.visible, sorted);
+            sorted
+      in
       let items =
-        (* Give longer straight sections first choice. Cap the preference
-           once both sides comfortably fit a number. *)
-        List.sort
-          (fun a b ->
-            let rank c = Float.min 30. c.span in
-            let order = Float.compare (rank b) (rank a) in
-            if order = 0 then compare a.priority b.priority else order)
-          !labels
+        List.filter
+          (fun (c : contour) ->
+            let px, py = Camera.to_screen cam (c.x, c.y) in
+            px >. 24.
+            && px <. cam.width -. 24.
+            && py >. 24.
+            && py <. cam.height -. 24.)
+          all
       in
       l.cached <- Some ({ cam with cx = cam.cx }, items);
       items
