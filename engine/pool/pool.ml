@@ -8,7 +8,6 @@ type state = {
   done_ : Condition.t;
   queue : (unit -> unit) Queue.t;
   mutable idle_workers : int;  (** Guarded by [lock]. *)
-  waiters : int Atomic.t;  (** Threads parked in [Condition.wait done_]. *)
   mutable stop : bool;
   mutable workers : unit Domain.t list;
 }
@@ -20,7 +19,6 @@ let state =
     done_ = Condition.create ();
     queue = Queue.create ();
     idle_workers = 0;
-    waiters = Atomic.make 0;
     stop = false;
     workers = [];
   }
@@ -75,10 +73,19 @@ let ensure_workers () =
         if List.length state.workers <> n then
           state.workers <- List.init n (fun _ -> Domain.spawn worker))
 
+let wake_locked count =
+  let idle = state.idle_workers in
+  if idle > 0 then
+    if count >= idle then Condition.broadcast state.work
+    else
+      for _ = 1 to count do
+        Condition.signal state.work
+      done
+
 let submit_one task =
   Mutex.lock state.lock;
   Queue.push task state.queue;
-  if state.idle_workers > 0 then Condition.signal state.work;
+  wake_locked 1;
   Mutex.unlock state.lock
 
 let submit_batch nw task =
@@ -86,11 +93,17 @@ let submit_batch nw task =
   for _ = 1 to nw do
     Queue.push task state.queue
   done;
-  if state.idle_workers > 0 then
-    begin if nw = 1 then Condition.signal state.work
-    else Condition.broadcast state.work
-    end;
+  wake_locked nw;
   Mutex.unlock state.lock
+
+let submit_many tasks =
+  let k = List.length tasks in
+  if k > 0 then begin
+    Mutex.lock state.lock;
+    List.iter (fun t -> Queue.push t state.queue) tasks;
+    wake_locked k;
+    Mutex.unlock state.lock
+  end
 
 (* ---- Promises ---- *)
 
@@ -99,24 +112,24 @@ type 'a result =
   | Value of 'a
   | Raised of exn * Printexc.raw_backtrace
 
-type 'a promise = { result : 'a result Atomic.t }
+type 'a promise = { result : 'a result Atomic.t; waiters : int Atomic.t }
 
-let submit p f =
-  let task () =
-    let r =
-      match f () with
-      | v -> Value v
-      | exception e -> Raised (e, Printexc.get_raw_backtrace ())
-    in
-    Atomic.set p.result r;
-    if Atomic.get state.waiters > 0 then
-      Mutex.protect state.lock (fun () -> Condition.broadcast state.done_)
+let make_task p f () =
+  let r =
+    match f () with
+    | v -> Value v
+    | exception e -> Raised (e, Printexc.get_raw_backtrace ())
   in
-  submit_one task
+  Atomic.set p.result r;
+  if Atomic.get p.waiters > 0 then
+    Mutex.protect state.lock (fun () ->
+        if Atomic.get p.waiters > 0 then Condition.broadcast state.done_)
+
+let submit p f = submit_one (make_task p f)
 
 let async f =
   if parallel () then begin
-    let p = { result = Atomic.make Pending } in
+    let p = { result = Atomic.make Pending; waiters = Atomic.make 0 } in
     ensure_workers ();
     submit p f;
     p
@@ -127,7 +140,7 @@ let async f =
       | v -> Value v
       | exception e -> Raised (e, Printexc.get_raw_backtrace ())
     in
-    { result = Atomic.make r }
+    { result = Atomic.make r; waiters = Atomic.make 0 }
 
 (* Waits for [p], running queued tasks meanwhile. *)
 let wait p =
@@ -143,11 +156,11 @@ let wait p =
           loop ()
         end
         else begin
-          Atomic.incr state.waiters;
+          Atomic.incr p.waiters;
           (match Atomic.get p.result with
           | Pending -> Condition.wait state.done_ state.lock
           | _ -> ());
-          Atomic.decr state.waiters;
+          Atomic.decr p.waiters;
           loop ()
         end
     | _ -> ()
@@ -185,14 +198,23 @@ let map_ordered ~n ?window ?window_fn f consume =
       | Some wf -> max 1 (wf ())
       | None -> max 1 (Option.value window ~default:(2 * domains ()))
     in
+    ensure_workers ();
     let promises = Array.make n None in
     let started = ref 0 in
     let start_until k =
-      while !started < min n k do
+      let limit = min n k in
+      let batch = ref [] in
+      while !started < limit do
         let i = !started in
-        promises.(i) <- Some (async (fun () -> f i));
+        let p = { result = Atomic.make Pending; waiters = Atomic.make 0 } in
+        promises.(i) <- Some p;
+        batch := make_task p (fun () -> f i) :: !batch;
         incr started
-      done
+      done;
+      match !batch with
+      | [] -> ()
+      | [ t ] -> submit_one t
+      | ts -> submit_many (List.rev ts)
     in
     start_until (cur_window ());
     let finish_all () =

@@ -19,6 +19,15 @@ let small_limit = 4096
 let next_dict_id = Atomic.make 0
 let fresh_id () = Atomic.fetch_and_add next_dict_id 1
 
+type hot_snap = {
+  snap_base : int;
+  snap_data : chars;
+  snap_ends : Engine_buffer.int64s;
+  snap_tdata : chars;
+  snap_tends : Engine_buffer.int64s;
+  snap_slots : Engine_buffer.int32s;
+}
+
 type t = {
   id : int;
       (** Monotonic unique ID for lock-free/GC-free remap cache keying. *)
@@ -35,11 +44,6 @@ type t = {
   mutable index : index option;
   lock : Mutex.t;
       (** For [index], [find] and [add]: queries run on several domains. *)
-  mutable cache : (int * string) array;
-      (** Off-heap strings read recently, direct-mapped by code (allocated on
-          first use): reading the same string again does not copy it again. Each
-          slot holds an immutable pair, so that domains racing on a slot see a
-          consistent one. *)
   mutable last_remap_id : int;
       (** 1-entry cache of the last source dictionary ID remapped into [dst]
           (protected by [dst.lock]): reuses the code-mapping array across
@@ -53,11 +57,35 @@ type t = {
           [>= 0] before worker tasks read them, enabling lock-free parallel
           {!remap_codes}. *)
   mutable src_remap : int array;
+  hot_snap : hot_snap option Atomic.t;
+      (** Frozen read-only prefix snapshot (published at 4k/16k/64k/256k strings) for
+          lock-free parallel {!pre_intern} during bulk loading. *)
+  mutable hot_snap_next : int;
   mutable persistent : bool;
 }
 
-let cache_size = 1 lsl 16
-let no_entry = (-1, "")
+(* Per-domain direct-mapped cache for off-heap string reads (4,096 slots, ~32 KiB per
+   domain): avoids cross-core cache-line bouncing on a shared cache array and avoids
+   allocating [(code, str)] tuples on misses. Only short strings (<= 128 bytes) are
+   cached so large strings are never pinned in DLS. *)
+let dls_cache_size = 1 lsl 12
+let dls_cache_mask = dls_cache_size - 1
+let dls_cache_max_len = 128
+
+type domain_cache = {
+  dict_ids : int array;
+  codes : int array;
+  strs : string array;
+}
+
+let domain_cache_key =
+  Domain.DLS.new_key (fun () ->
+      {
+        dict_ids = Array.make dls_cache_size (-1);
+        codes = Array.make dls_cache_size (-1);
+        strs = Array.make dls_cache_size "";
+      })
+
 let empty_chars = A.create Bigarray.char Bigarray.c_layout 0
 
 let empty_tail_buf () =
@@ -76,12 +104,13 @@ let create () =
     offheap_tail = false;
     index = None;
     lock = Mutex.create ();
-    cache = [||];
     last_remap_id = -1;
     last_remap_len = 0;
     last_remap = [||];
     src_remap_dst = -1;
     src_remap = [||];
+    hot_snap = Atomic.make None;
+    hot_snap_next = 4096;
     persistent = false;
   }
 
@@ -110,12 +139,13 @@ let of_buffers ~data ~ends =
     offheap_tail = true;
     index = None;
     lock = Mutex.create ();
-    cache = [||];
     last_remap_id = -1;
     last_remap_len = 0;
     last_remap = [||];
     src_remap_dst = -1;
     src_remap = [||];
+    hot_snap = Atomic.make None;
+    hot_snap_next = 4096;
     persistent = false;
   }
 
@@ -156,12 +186,13 @@ let of_packed_strings ~(data : string) ~(offsets : Engine_buffer.int32s) =
     offheap_tail = true;
     index = None;
     lock = Mutex.create ();
-    cache = [||];
     last_remap_id = -1;
     last_remap_len = 0;
     last_remap = [||];
     src_remap_dst = -1;
     src_remap = [||];
+    hot_snap = Atomic.make None;
+    hot_snap_next = 4096;
     persistent = false;
   }
 
@@ -207,14 +238,21 @@ let blit_bytes d code dst dst_pos =
       Bytes.blit_string s 0 dst dst_pos (String.length s)
 
 let get_offheap d code (buf : chars) s len =
-  if Array.length d.cache = 0 then d.cache <- Array.make cache_size no_entry;
-  let slot = code land (cache_size - 1) in
-  match Array.unsafe_get d.cache slot with
-  | c, str when c = code -> str
-  | _ ->
+  if len > dls_cache_max_len then String.init len (fun k -> A.unsafe_get buf (s + k))
+  else
+    let dc = Domain.DLS.get domain_cache_key in
+    let slot = (code lxor (d.id * 2654435761)) land dls_cache_mask in
+    if
+      Array.unsafe_get dc.codes slot = code
+      && Array.unsafe_get dc.dict_ids slot = d.id
+    then Array.unsafe_get dc.strs slot
+    else begin
       let str = String.init len (fun k -> A.unsafe_get buf (s + k)) in
-      Array.unsafe_set d.cache slot (code, str);
+      Array.unsafe_set dc.dict_ids slot d.id;
+      Array.unsafe_set dc.codes slot code;
+      Array.unsafe_set dc.strs slot str;
       str
+    end
 
 let get d code =
   if code < 0 || code >= size d then invalid_arg "Dict.get";
@@ -630,12 +668,13 @@ let of_array (table : string array) =
         offheap_tail = false;
         index = Some ix;
         lock = Mutex.create ();
-        cache = [||];
         last_remap_id = -1;
         last_remap_len = 0;
         last_remap = [||];
         src_remap_dst = -1;
         src_remap = [||];
+        hot_snap = Atomic.make None;
+        hot_snap_next = 4096;
         persistent = false;
       }
     in
@@ -688,12 +727,13 @@ let of_array (table : string array) =
         offheap_tail = true;
         index = Some ix;
         lock = Mutex.create ();
-        cache = [||];
         last_remap_id = -1;
         last_remap_len = 0;
         last_remap = [||];
         src_remap_dst = -1;
         src_remap = [||];
+        hot_snap = Atomic.make None;
+        hot_snap_next = 4096;
         persistent = false;
       }
     in
@@ -826,6 +866,65 @@ let probe_scratch_dls =
         probe_out = Engine_buffer.create Engine_buffer.int32 4096;
       })
 
+let maybe_publish_hot_snap d =
+  if
+    d.offheap_tail && d.persistent && d.hot_snap_next <= 262_144
+    && size d >= d.hot_snap_next
+  then
+    match d.index with
+    | None -> ()
+    | Some ix ->
+        let n_slots = A.dim ix.slots in
+        let snap_slots = Engine_buffer.create Engine_buffer.int32 n_slots in
+        Engine_buffer.unsafe_blit_i32 ix.slots 0 snap_slots 0 n_slots;
+        let tb = d.tail_buf in
+        let nb = d.tail_bytes and nt = d.tail_size in
+        let snap_tdata = A.create Bigarray.char Bigarray.c_layout nb in
+        if nb > 0 then A.blit (A.sub tb.tdata 0 nb) snap_tdata;
+        let snap_tends = Engine_buffer.create Engine_buffer.int64 nt in
+        if nt > 0 then Engine_buffer.unsafe_blit_i64 tb.tends 0 snap_tends 0 nt;
+        Atomic.set d.hot_snap
+          (Some
+             {
+               snap_base = d.base;
+               snap_data = d.data;
+               snap_ends = d.ends;
+               snap_tdata;
+               snap_tends;
+               snap_slots;
+             });
+        d.hot_snap_next <- d.hot_snap_next * 4
+
+let pre_intern ~dst ~src =
+  if
+    src != dst && src.base > 0 && src.base <= 262_144 && src.tail_size = 0
+    && src.src_remap_dst = -1
+  then
+    match Atomic.get dst.hot_snap with
+    | None -> ()
+    | Some snap ->
+        let src_sz = src.base in
+        let remap = ensure_src_remap ~dst ~src in
+        let ps = Domain.DLS.get probe_scratch_dls in
+        if A.dim ps.uniq_ids < src_sz then begin
+          let cap = max src_sz (2 * A.dim ps.uniq_ids) in
+          ps.uniq_ids <- Engine_buffer.create Engine_buffer.int32 cap;
+          ps.probe_out <- Engine_buffer.create Engine_buffer.int32 cap
+        end;
+        let uniq = ps.uniq_ids and out = ps.probe_out in
+        for sc = 0 to src_sz - 1 do
+          A.unsafe_set uniq sc (Int32.of_int sc)
+        done;
+        Engine_kernels.Active.dict_probe_batch ~base_data:snap.snap_data
+          ~base_ends:snap.snap_ends ~base:snap.snap_base
+          ~tail_data:snap.snap_tdata ~tail_ends:snap.snap_tends
+          ~slots:snap.snap_slots ~src_data:src.data ~src_ends:src.ends
+          ~src_ids:uniq ~len:src_sz ~out_codes:out;
+        for sc = 0 to src_sz - 1 do
+          let dc = Int32.to_int (A.unsafe_get out sc) in
+          if dc >= 0 then Array.unsafe_set remap sc dc
+        done
+
 let intern_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos ~len
     ?(validity : Engine_buffer.uint8s option) () =
   if len > 0 && src != dst then begin
@@ -920,7 +1019,8 @@ let intern_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos ~len
               in
               Array.unsafe_set remap sc c
             done
-        end
+        end;
+        maybe_publish_hot_snap dst
       end
       else begin
         let add_src = make_add_src ~dst ~ix ~src in
