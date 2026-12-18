@@ -5,6 +5,8 @@ type 'a slice_cache = {
   mutable col : 'a Column.t option;
 }
 
+type any_cache = Any_cache : 'a slice_cache -> any_cache
+
 type slot_writer =
   | W_int of int * int Builder.t * int slice_cache
   | W_bool of int * bool Builder.t * bool slice_cache
@@ -18,6 +20,10 @@ let dummy_any =
   Column.Any (Column.of_bools (Engine_buffer.create Engine_buffer.uint8 0))
 
 let make_cache () = { any = dummy_any; col = None }
+
+let clear_cache (Any_cache c) =
+  c.any <- dummy_any;
+  c.col <- None
 
 let[@inline always] add_from_cached (type a) (ty : a Type.t) (bld : a Builder.t)
     (cache : a slice_cache) (slice_cols : Column.any array)
@@ -38,15 +44,22 @@ let[@inline always] add_from_cached (type a) (ty : a Type.t) (bld : a Builder.t)
   Builder.add_from bld col (Array.unsafe_get slice_rows k)
 
 let make_fast_writer (type a) (r : Expr.record_out) (k : int)
-    (bld : a Builder.t) : slot_writer =
+    (bld : a Builder.t) (Any_cache cache : any_cache) : slot_writer =
   match Builder.ty bld with
-  | Type.Int -> W_int (k, bld, make_cache ())
-  | Type.Bool -> W_bool (k, bld, make_cache ())
-  | Type.Float -> W_float (k, bld, make_cache ())
-  | Type.String -> W_string (k, bld, make_cache ())
+  | Type.Int ->
+      W_int (k, bld, (Obj.magic cache : int slice_cache))
+  | Type.Bool ->
+      W_bool (k, bld, (Obj.magic cache : bool slice_cache))
+  | Type.Float ->
+      W_float (k, bld, (Obj.magic cache : float slice_cache))
+  | Type.String ->
+      W_string (k, bld, (Obj.magic cache : string slice_cache))
   | Type.List Type.Int ->
       W_int_list
-        (k, bld, make_cache (), Expr.make_slot_writer ~clear_tag:true r k bld)
+        ( k,
+          bld,
+          (Obj.magic cache : int list slice_cache),
+          Expr.make_slot_writer ~clear_tag:true r k bld )
   | _ -> W_other (Expr.make_slot_writer ~clear_tag:true r k bld)
 
 let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
@@ -74,6 +87,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
   let slice_rows = r.slice_rows in
   let sources = Array.make batch_size 0 in
   let ordinals = if ordinal then Array.make batch_size 0 else [||] in
+  let caches = Array.init nkept (fun _ -> Any_cache (make_cache ())) in
   let est_cap = ref 64 in
   let push (b : Batch.t) =
     let b = Keys.compact b in
@@ -102,7 +116,8 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
         let ws =
           Array.mapi
             (fun j (Builder.Any bld) ->
-              make_fast_writer r (Array.unsafe_get kept j) bld)
+              make_fast_writer r (Array.unsafe_get kept j) bld
+                (Array.unsafe_get caches j))
             bs
         in
         builders := bs;
@@ -236,6 +251,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
         call i emit
       done;
       flush ();
+      Array.iter clear_cache caches;
       Expr.clear_record_out_refs r
     end
   in

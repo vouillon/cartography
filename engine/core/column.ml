@@ -705,9 +705,27 @@ module Builder = struct
     reserve_valid b;
     let n = b.length in
     let (Lists s) = b.store in
-    let (Ints vs) = s.values.store in
     let base = s.values.length in
-    if len > 0 then begin
+    if len = 1 then begin
+      let (Ints vs) = s.values.store in
+      let x = Array.unsafe_get arr pos in
+      if vs.is32 then
+        if fits_i32 x then begin
+          ensure_i32 vs (base + 1);
+          A.unsafe_set vs.buf32 base (Int32.of_int x)
+        end
+        else begin
+          promote_i64 vs ~len:base ~needed:(base + 1);
+          A.unsafe_set vs.buf64 base (Int64.of_int x)
+        end
+      else begin
+        ensure_i64 vs (base + 1);
+        A.unsafe_set vs.buf64 base (Int64.of_int x)
+      end;
+      s.values.length <- base + 1
+    end
+    else if len > 1 then begin
+      let (Ints vs) = s.values.store in
       if vs.is32 then begin
         ensure_i32 vs (base + len);
         if len <= 4 then begin

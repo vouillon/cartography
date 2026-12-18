@@ -505,6 +505,19 @@ value caml_osmg_project_y_tagged(value ys, value py)
   return Val_unit;
 }
 
+value caml_osmg_project_y_tagged_n(value ys, value py, intnat n)
+{
+  if (n > 0 && (mlsize_t)n <= Wosize_val(ys) && (mlsize_t)n <= Wosize_val(py)) {
+    osmk_project_y_tagged(int_array_cptr(ys, 0), int_array_mptr(py, 0), (uintptr_t)n);
+  }
+  return Val_unit;
+}
+
+value caml_osmg_project_y_tagged_n_byte(value ys, value py, value v_n)
+{
+  return caml_osmg_project_y_tagged_n(ys, py, Long_val(v_n));
+}
+
 value caml_osmg_project_grid_tagged(
     value xs, value ys, value gx, value gy,
     double origin_x, double origin_y, double quantum)

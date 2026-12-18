@@ -17,24 +17,40 @@ let deg v = float v *. 1e-7
 let proj_y lat =
   int_of_float (Float.round (Mercator.y_of_lat (deg lat) /. unit_m))
 
-external rust_project_y_tagged : int array -> int array -> unit
-  = "caml_osmg_project_y_tagged"
+external rust_project_y_tagged_n :
+  int array -> int array -> (int[@untagged]) -> unit
+  = "caml_osmg_project_y_tagged_n_byte" "caml_osmg_project_y_tagged_n"
 [@@noalloc]
 
-let area_py_buf_key = Domain.DLS.new_key (fun () -> ref [||])
+type area_scratch = {
+  mutable px : int array;
+  mutable lats : int array;
+  mutable py : int array;
+  mutable rings : int array;
+  mutable polys : int array;
+}
 
-let project_y_scratch lats =
-  let n = Array.length lats in
-  let r = Domain.DLS.get area_py_buf_key in
-  let buf =
-    if Array.length !r >= n then !r
-    else
-      let b = Array.make (max n 64) 0 in
-      if n <= 65_536 then r := b;
-      b
-  in
-  rust_project_y_tagged lats buf;
+let area_scratch_key =
+  Domain.DLS.new_key (fun () ->
+      {
+        px = Array.make 64 0;
+        lats = Array.make 64 0;
+        py = Array.make 64 0;
+        rings = Array.make 16 0;
+        polys = Array.make 8 0;
+      })
+
+let ensure_scratch cur n =
+  if Array.length cur >= n then cur else Array.make (max n 64) 0
+
+let project_y_scratch lats n =
+  let sc = Domain.DLS.get area_scratch_key in
+  let buf = ensure_scratch sc.py n in
+  if n <= 65_536 && buf != sc.py then sc.py <- buf;
+  rust_project_y_tagged_n lats buf n;
   buf
+
+let point_buf_key = Domain.DLS.new_key (fun () -> ([| 0 |], [| 0 |]))
 
 let unproj_y y =
   int_of_float (Float.round (Mercator.lat_of_y (float y *. unit_m) *. 1e7))
@@ -141,6 +157,14 @@ let emit out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id ~lons
       Record.set_int_array o Label.lons lons;
       Record.set_int_array o Label.lats lats;
       Record.set o Label.hilbert (hilbert_of lons lats))
+
+let emit_point out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id
+    ~lon ~lat =
+  let lons, lats = Domain.DLS.get point_buf_key in
+  Array.unsafe_set lons 0 lon;
+  Array.unsafe_set lats 0 lat;
+  emit out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id ~lons
+    ~lats
 
 let finish q =
   q
@@ -574,8 +598,8 @@ let places (t : Build.tables) =
 (* The anchor of an area: the pole of inaccessibility of its largest polygon (by the area
    of the outer ring), on projected coordinates; and the area of the whole, square
    Mercator metres. *)
-let area_anchor px lats rings polygons =
-  let py = project_y_scratch lats in
+let area_anchor_n px lats n_verts rings polygons n_polys =
+  let py = project_y_scratch lats n_verts in
   let ring_area k =
     let a = Array.unsafe_get rings k
     and n = Array.unsafe_get rings (k + 1) - Array.unsafe_get rings k in
@@ -592,7 +616,7 @@ let area_anchor px lats rings polygons =
     Float.abs !s /. 2.
   in
   let total = ref 0. and best = ref (-1) and best_area = ref (-1.) in
-  for p = 0 to Array.length polygons - 2 do
+  for p = 0 to n_polys - 1 do
     let r0 = Array.unsafe_get polygons p
     and r1 = Array.unsafe_get polygons (p + 1) in
     if r1 > r0 then begin
@@ -629,6 +653,38 @@ let area_anchor px lats rings polygons =
     let precision = Float.max 1. (float (max (!x1 - !x0) (!y1 - !y0)) /. 200.) in
     let l = Spatial_geom.Polylabel.polygon_tagged ~precision px py rings ~r0 ~r1 in
     Some (l.x, unproj_y l.y, !total *. unit_m *. unit_m)
+  end
+
+let area_anchor px lats rings polygons =
+  area_anchor_n px lats (Array.length lats) rings polygons
+    (Array.length polygons - 1)
+
+let copy_int_list_into (v : Slice.Int_list.view) row dst =
+  let a = Slice.Int_list.row_start v row
+  and b = Slice.Int_list.row_end v row in
+  let n = b - a in
+  let buf = ensure_scratch dst n in
+  for i = 0 to n - 1 do
+    Array.unsafe_set buf i (Slice.Int_list.elem v (a + i))
+  done;
+  (buf, n)
+
+let area_anchor_views lons_v lats_v rings_v polys_v row =
+  let np_raw =
+    Slice.Int_list.row_end polys_v row - Slice.Int_list.row_start polys_v row
+  in
+  if np_raw < 2 then None
+  else begin
+    let sc = Domain.DLS.get area_scratch_key in
+    let px, nv = copy_int_list_into lons_v row sc.px in
+    if nv <= 65_536 && px != sc.px then sc.px <- px;
+    let lats, _ = copy_int_list_into lats_v row sc.lats in
+    if nv <= 65_536 && lats != sc.lats then sc.lats <- lats;
+    let rings, nr = copy_int_list_into rings_v row sc.rings in
+    if nr <= 65_536 && rings != sc.rings then sc.rings <- rings;
+    let polys, np = copy_int_list_into polys_v row sc.polys in
+    if np <= 65_536 && polys != sc.polys then sc.polys <- polys;
+    area_anchor_n px lats nv rings polys (np - 1)
   end
 
 let area_label_of_style =
@@ -682,10 +738,12 @@ let areas (t : Build.tables) =
              let cls_c = Batch.column b area_cls in
              let osm_type_c = Batch.column b P.osm_type in
              let osm_id_c = Batch.column b P.osm_id in
-             let lons_c = Batch.column b P.lons in
-             let lats_c = Batch.column b P.lats in
-             let rings_c = Batch.column b P.rings in
-             let polygons_c = Batch.column b P.polygons in
+             let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
+             and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
+             and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
+             and polygons_v =
+               Slice.Int_list.of_slice (Batch.column b P.polygons)
+             in
              let keys_c = Batch.column b P.tag_keys
              and vals_c = Batch.column b P.tag_values in
              let kc = Slice.String_list_codes.of_slice keys_c in
@@ -702,11 +760,7 @@ let areas (t : Build.tables) =
                    ()
                | Some text -> (
                    match
-                     area_anchor
-                       (Slice.get_int_array lons_c row)
-                       (Slice.get_int_array lats_c row)
-                       (Slice.get_int_array rings_c row)
-                       (Slice.get_int_array polygons_c row)
+                     area_anchor_views lons_v lats_v rings_v polygons_v row
                    with
                    | None -> ()
                    | Some (x, y, area_m2) ->
@@ -715,12 +769,11 @@ let areas (t : Build.tables) =
                          | "relation" -> 2
                          | _ -> 1
                        in
-                       emit out ~cls
+                       emit_point out ~cls
                          ~priority:(Label_style.size_priority ~cls area_m2)
                          ~min_zoom:(Label_style.area_min_zoom ~cls ~area_m2)
                          ~max_zoom:infinity ~text ~osm_type
-                         ~osm_id:(Slice.get osm_id_c row) ~lons:[| x |]
-                         ~lats:[| y |]))
+                         ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y))
       |> finish
   | None ->
       Q.scan t.polygons
@@ -737,10 +790,12 @@ let areas (t : Build.tables) =
            ] (fun b ->
              let osm_type_c = Batch.column b P.osm_type in
              let osm_id_c = Batch.column b P.osm_id in
-             let lons_c = Batch.column b P.lons in
-             let lats_c = Batch.column b P.lats in
-             let rings_c = Batch.column b P.rings in
-             let polygons_c = Batch.column b P.polygons in
+             let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
+             and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
+             and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
+             and polygons_v =
+               Slice.Int_list.of_slice (Batch.column b P.polygons)
+             in
              let keys_c = Batch.column b P.tag_keys
              and vals_c = Batch.column b P.tag_values in
              let kc = Slice.String_list_codes.of_slice keys_c in
@@ -772,11 +827,8 @@ let areas (t : Build.tables) =
                            ()
                        | Some text -> (
                            match
-                             area_anchor
-                               (Slice.get_int_array lons_c row)
-                               (Slice.get_int_array lats_c row)
-                               (Slice.get_int_array rings_c row)
-                               (Slice.get_int_array polygons_c row)
+                             area_anchor_views lons_v lats_v rings_v polygons_v
+                               row
                            with
                            | None -> ()
                            | Some (x, y, area_m2) ->
@@ -785,14 +837,13 @@ let areas (t : Build.tables) =
                                  | "relation" -> 2
                                  | _ -> 1
                                in
-                               emit out ~cls
+                               emit_point out ~cls
                                  ~priority:
                                    (Label_style.size_priority ~cls area_m2)
                                  ~min_zoom:
                                    (Label_style.area_min_zoom ~cls ~area_m2)
                                  ~max_zoom:infinity ~text ~osm_type
-                                 ~osm_id:(Slice.get osm_id_c row) ~lons:[| x |]
-                                 ~lats:[| y |]))
+                                 ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y))
       |> finish
 
 (* ---- Named lines joined end to end: render/label_ways, render/label_chains ---- *)
@@ -1096,11 +1147,10 @@ let fixed_point_labels (t : Build.tables) =
                match text_of ~cls row with
                | None -> ()
                | Some text ->
-                   emit out ~cls ~priority:c.base ~min_zoom:c.min_zoom
+                   emit_point out ~cls ~priority:c.base ~min_zoom:c.min_zoom
                      ~max_zoom:c.max_zoom ~text ~osm_type:0
                      ~osm_id:(Slice.get osm_id_c row)
-                     ~lons:[| Slice.get lon_c row |]
-                     ~lats:[| Slice.get lat_c row |]
+                     ~lon:(Slice.get lon_c row) ~lat:(Slice.get lat_c row)
              in
              (* No house number on a named node (a shop, ...), as on a named
                 polygon below. *)
@@ -1123,10 +1173,12 @@ let fixed_point_labels (t : Build.tables) =
          ] (fun b ->
            let osm_type_c = Batch.column b P.osm_type
            and osm_id_c = Batch.column b P.osm_id in
-           let lons_c = Batch.column b P.lons
-           and lats_c = Batch.column b P.lats
-           and rings_c = Batch.column b P.rings
-           and polygons_c = Batch.column b P.polygons in
+           let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
+           and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
+           and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
+           and polygons_v =
+             Slice.Int_list.of_slice (Batch.column b P.polygons)
+           in
            let kc = Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
            and vc =
              Slice.String_list_codes.of_slice (Batch.column b P.tag_values)
@@ -1152,11 +1204,7 @@ let fixed_point_labels (t : Build.tables) =
                    in
                    if k_name < 0 || not (has_name k0) then
                      match
-                       area_anchor
-                         (Slice.get_int_array lons_c row)
-                         (Slice.get_int_array lats_c row)
-                         (Slice.get_int_array rings_c row)
-                         (Slice.get_int_array polygons_c row)
+                       area_anchor_views lons_v lats_v rings_v polygons_v row
                      with
                      | None -> ()
                      | Some (x, y, _) ->
@@ -1165,10 +1213,10 @@ let fixed_point_labels (t : Build.tables) =
                            | "relation" -> 2
                            | _ -> 1
                          in
-                         emit out ~cls:housenumber_cls ~priority:hn_c.base
+                         emit_point out ~cls:housenumber_cls ~priority:hn_c.base
                            ~min_zoom:hn_c.min_zoom ~max_zoom:hn_c.max_zoom ~text
-                           ~osm_type ~osm_id:(Slice.get osm_id_c row)
-                           ~lons:[| x |] ~lats:[| y |]))
+                           ~osm_type ~osm_id:(Slice.get osm_id_c row) ~lon:x
+                           ~lat:y))
     |> finish
   in
   Q.union [ nodes; polys ] |> finish

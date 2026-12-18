@@ -245,10 +245,12 @@ let areas (t : Build.tables) =
        ] (fun b ->
          let osm_type_c = Batch.column b P.osm_type
          and osm_id_c = Batch.column b P.osm_id in
-         let lons_c = Batch.column b P.lons
-         and lats_c = Batch.column b P.lats in
-         let rings_c = Batch.column b P.rings
-         and polygons_c = Batch.column b P.polygons in
+         let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
+         and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
+         and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
+         and polygons_v =
+           Slice.Int_list.of_slice (Batch.column b P.polygons)
+         in
          let keys_c = Batch.column b P.tag_keys
          and vals_c = Batch.column b P.tag_values in
          let kc = Slice.String_list_codes.of_slice keys_c
@@ -279,12 +281,8 @@ let areas (t : Build.tables) =
              let labelled = cat >= 0 && labelled () in
              if labelled then lc.labelled <- lc.labelled + 1;
              if cat >= 0 && not labelled then
-               let lons = Slice.get_int_array lons_c row
-               and lats = Slice.get_int_array lats_c row in
                match
-                 Labels.area_anchor lons lats
-                   (Slice.get_int_array rings_c row)
-                   (Slice.get_int_array polygons_c row)
+                 Labels.area_anchor_views lons_v lats_v rings_v polygons_v row
                with
                | None -> ()
                | Some (_, y, area)
@@ -293,7 +291,22 @@ let areas (t : Build.tables) =
                    let grp = Poi_style.categories.(cat).group in
                    lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
                | Some (x, y, area) ->
-                   let (bx0, by0, bx1, by1) as box = Labels.bounds lons lats in
+                   let la0 = Slice.Int_list.row_start lons_v row
+                   and la1 = Slice.Int_list.row_end lons_v row
+                   and ta0 = Slice.Int_list.row_start lats_v row in
+                   let x0 = ref max_int
+                   and y0 = ref max_int
+                   and x1 = ref min_int
+                   and y1 = ref min_int in
+                   for i = 0 to la1 - la0 - 1 do
+                     let vx = Slice.Int_list.elem lons_v (la0 + i)
+                     and vy = Slice.Int_list.elem lats_v (ta0 + i) in
+                     if vx < !x0 then x0 := vx;
+                     if vx > !x1 then x1 := vx;
+                     if vy < !y0 then y0 := vy;
+                     if vy > !y1 then y1 := vy
+                   done;
+                   let ((bx0, by0, bx1, by1) as box) = (!x0, !y0, !x1, !y1) in
                    let osm_type =
                      match Slice.get osm_type_c row with
                      | "relation" -> 2

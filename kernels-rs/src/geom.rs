@@ -1793,28 +1793,67 @@ fn try_triangulate_small_single_ring<O: TriOut>(
         return Some(0);
     }
     let mut reflex_mask: u64 = 0;
+    let mut x_reversals: u32 = 0;
+    let mut prev_dx_sign: i32 = 0;
+    let mut first_dx_sign: i32 = 0;
     let mut u = last;
     loop {
         let pv = prev[u] as usize;
         let nx = next[u] as usize;
-        if turn_nonpos_i64(
-            px[pv] as i64,
-            py[pv] as i64,
-            px[u] as i64,
-            py[u] as i64,
-            px[nx] as i64,
-            py[nx] as i64,
-        ) {
+        let ux = px[u] as i64;
+        let uy = py[u] as i64;
+        let nxx = px[nx] as i64;
+        let nxy = py[nx] as i64;
+        if turn_nonpos_i64(px[pv] as i64, py[pv] as i64, ux, uy, nxx, nxy) {
             reflex_mask |= 1u64 << u;
+        }
+        let dx_sign = if nxx > ux {
+            1
+        } else if nxx < ux {
+            -1
+        } else {
+            0
+        };
+        if dx_sign != 0 {
+            if first_dx_sign == 0 {
+                first_dx_sign = dx_sign;
+            } else if prev_dx_sign != 0 && dx_sign != prev_dx_sign {
+                x_reversals += 1;
+            }
+            prev_dx_sign = dx_sign;
         }
         u = nx;
         if u == last {
             break;
         }
     }
+    if first_dx_sign != 0 && prev_dx_sign != 0 && first_dx_sign != prev_dx_sign {
+        x_reversals += 1;
+    }
     let mut ear = last;
-    let mut stop = last;
     let mut out_pos = 0usize;
+    // Strictly convex simple polygon (all turns > 0 and <= 2 x-direction reversals, so
+    // winding number == 1): every clipped vertex preserves strict convexity, avoiding
+    // all per-clip i128 turn re-checks while emitting the exact same earcut order.
+    if reflex_mask == 0 && x_reversals <= 2 {
+        while prev[ear] != next[ear] {
+            let pv = prev[ear] as usize;
+            let nx = next[ear] as usize;
+            unsafe {
+                dst.write_tri(out_pos, v_of(pv), v_of(ear), v_of(nx));
+            }
+            out_pos += 3;
+            let nx_next = next[nx] as usize;
+            next[pv] = nx as u8;
+            prev[nx] = pv as u8;
+            if pv == nx_next {
+                break;
+            }
+            ear = nx_next;
+        }
+        return Some(out_pos as isize);
+    }
+    let mut stop = last;
     while prev[ear] != next[ear] {
         let pv = prev[ear] as usize;
         let nx = next[ear] as usize;

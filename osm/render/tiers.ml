@@ -1403,65 +1403,96 @@ let clip_lines_shifted ~cell ~ox ~oy (lines : Geom.Coords.t list) =
     lines;
   let i0 = floor_div (!x0 - ox) cell and i1 = floor_div (!x1 - ox) cell in
   let j0 = floor_div (!y0 - oy) cell and j1 = floor_div (!y1 - oy) cell in
-  let width = i1 - i0 + 1 in
+  let width = i1 - i0 + 1 and height = j1 - j0 + 1 in
   (* Cell [i] (closed) touches the coordinates [a, b] for i in [floor ((a - 1) / cell),
      floor (b / cell)]. *)
   let range cell a b lo hi =
     (max lo (floor_div (a - 1) cell), min hi (floor_div b cell))
   in
-  let module Int_tbl = Fast_int_tbl in
-  let cells = Int_tbl.create 64 in
-  Array.iteri
-    (fun k c ->
+  let emit_cell key segs_rev =
+    let i = i0 + (key mod width) and j = j0 + (key / width) in
+    let r =
+      {
+        Clip.xmin = (i * cell) + ox;
+        xmax = ((i + 1) * cell) + ox;
+        ymin = (j * cell) + oy;
+        ymax = ((j + 1) * cell) + oy;
+      }
+    in
+    let b = Geom.Builder.create () in
+    (* Segments in order (line, then segment): clip each run of consecutive ones. *)
+    let run k first last =
+      Clip.line r
+        (Geom.Coords.sub lines.(k) ~pos:first ~len:(last - first + 2))
+        b
+    in
+    let rec go k first last = function
+      | (k', s) :: rest when k' = k && s = last + 1 -> go k first s rest
+      | (k', s) :: rest ->
+          run k first last;
+          go k' s s rest
+      | [] -> run k first last
+    in
+    (match List.rev segs_rev with
+    | (k, s) :: rest -> go k s s rest
+    | [] -> ());
+    if Geom.Builder.num_parts b > 0 then Some (Geom.Builder.multi_line b)
+    else None
+  in
+  if width * height <= 64 then begin
+    let ncells = width * height in
+    let cells = Array.make ncells [] in
+    for k = 0 to Array.length lines - 1 do
+      let c = Array.unsafe_get lines k in
       for s = 0 to Geom.Coords.length c - 2 do
         let xa = Geom.Coords.x c s and ya = Geom.Coords.y c s in
         let xb = Geom.Coords.x c (s + 1) and yb = Geom.Coords.y c (s + 1) in
         let ia, ib = range cell (min xa xb - ox) (max xa xb - ox) i0 i1
         and ja, jb = range cell (min ya yb - oy) (max ya yb - oy) j0 j1 in
         for j = ja to jb do
+          let row_off = (j - j0) * width in
           for i = ia to ib do
-            let key = ((j - j0) * width) + (i - i0) in
-            match Int_tbl.find_opt cells key with
-            | Some l -> l := (k, s) :: !l
-            | None -> Int_tbl.add cells key (ref [ (k, s) ])
+            let key = row_off + (i - i0) in
+            Array.unsafe_set cells key ((k, s) :: Array.unsafe_get cells key)
           done
         done
-      done)
-    lines;
-  let keys =
-    List.sort Int.compare (Int_tbl.fold (fun key _ acc -> key :: acc) cells [])
-  in
-  List.filter_map
-    (fun key ->
-      let i = i0 + (key mod width) and j = j0 + (key / width) in
-      let r =
-        {
-          Clip.xmin = (i * cell) + ox;
-          xmax = ((i + 1) * cell) + ox;
-          ymin = (j * cell) + oy;
-          ymax = ((j + 1) * cell) + oy;
-        }
-      in
-      let b = Geom.Builder.create () in
-      (* Segments in order (line, then segment): clip each run of consecutive ones. *)
-      let run k first last =
-        Clip.line r
-          (Geom.Coords.sub lines.(k) ~pos:first ~len:(last - first + 2))
-          b
-      in
-      let rec go k first last = function
-        | (k', s) :: rest when k' = k && s = last + 1 -> go k first s rest
-        | (k', s) :: rest ->
-            run k first last;
-            go k' s s rest
-        | [] -> run k first last
-      in
-      (match List.rev !(Int_tbl.find cells key) with
-      | (k, s) :: rest -> go k s s rest
-      | [] -> ());
-      if Geom.Builder.num_parts b > 0 then Some (Geom.Builder.multi_line b)
-      else None)
-    keys
+      done
+    done;
+    let out = ref [] in
+    for key = ncells - 1 downto 0 do
+      let segs = Array.unsafe_get cells key in
+      if not (List.is_empty segs) then
+        match emit_cell key segs with
+        | Some ml -> out := ml :: !out
+        | None -> ()
+    done;
+    !out
+  end
+  else begin
+    let module Int_tbl = Fast_int_tbl in
+    let cells = Int_tbl.create 64 in
+    Array.iteri
+      (fun k c ->
+        for s = 0 to Geom.Coords.length c - 2 do
+          let xa = Geom.Coords.x c s and ya = Geom.Coords.y c s in
+          let xb = Geom.Coords.x c (s + 1) and yb = Geom.Coords.y c (s + 1) in
+          let ia, ib = range cell (min xa xb - ox) (max xa xb - ox) i0 i1
+          and ja, jb = range cell (min ya yb - oy) (max ya yb - oy) j0 j1 in
+          for j = ja to jb do
+            for i = ia to ib do
+              let key = ((j - j0) * width) + (i - i0) in
+              match Int_tbl.find_opt cells key with
+              | Some l -> l := (k, s) :: !l
+              | None -> Int_tbl.add cells key (ref [ (k, s) ])
+            done
+          done
+        done)
+      lines;
+    let keys =
+      List.sort Int.compare (Int_tbl.fold (fun key _ acc -> key :: acc) cells [])
+    in
+    List.filter_map (fun key -> emit_cell key !(Int_tbl.find cells key)) keys
+  end
 
 (* The pieces of a shape on the grid of [cell] units (shifted by [(ox, oy)]), or [None]
    when it lies in one cell. Pieces of polygons come with their cell and, per polygon of
@@ -1476,89 +1507,110 @@ let shatter_full ~cell ?(ox = 0) ?(oy = 0) ~outline_only
   else if closed && not outline_only then begin
     let mp = multi_polygon xs ys parts polygons in
     let np = Geom.Multi_polygon.num_polygons mp in
-    let bx0 = Array.make np 0 and bx1 = Array.make np 0 in
-    let by0 = Array.make np 0 and by1 = Array.make np 0 in
-    for p = 0 to np - 1 do
-      let r0 = Array.unsafe_get polygons p in
-      let a = Array.unsafe_get parts r0
-      and e = Array.unsafe_get parts (r0 + 1) in
-      let lx0 = ref max_int
-      and lx1 = ref min_int
-      and ly0 = ref max_int
-      and ly1 = ref min_int in
-      for v = a to e - 1 do
-        let x = Array.unsafe_get xs v and y = Array.unsafe_get ys v in
-        if x < !lx0 then lx0 := x;
-        if x > !lx1 then lx1 := x;
-        if y < !ly0 then ly0 := y;
-        if y > !ly1 then ly1 := y
-      done;
-      Array.unsafe_set bx0 p !lx0;
-      Array.unsafe_set bx1 p !lx1;
-      Array.unsafe_set by0 p !ly0;
-      Array.unsafe_set by1 p !ly1
-    done;
     let nj = j1 - j0 + 1 and ni = i1 - i0 + 1 in
     let pieces = Array.make_matrix nj ni None in
-    for i = i0 to i1 do
-      let xmin = (i * cell) + ox and xmax = ((i + 1) * cell) + ox in
-      let cols_rev = ref [] in
-      let col_y0 = ref max_int and col_y1 = ref min_int in
+    if np = 1 then begin
+      let poly0 = Geom.Multi_polygon.polygon mp 0 in
+      let src0 = [| 0 |] in
+      for i = i0 to i1 do
+        let xmin = (i * cell) + ox and xmax = ((i + 1) * cell) + ox in
+        let col = Clip.column ~xmin ~xmax poly0 in
+        for j = j0 to j1 do
+          let ymin = (j * cell) + oy and ymax = ((j + 1) * cell) + oy in
+          let r = { Clip.xmin; xmax; ymin; ymax } in
+          let b = Geom.Builder.create () in
+          if Clip.polygon_in_column r col b && Geom.Builder.num_polygons b > 0
+          then
+            pieces.(j - j0).(i - i0) <-
+              Some
+                (of_multi_polygon (Geom.Builder.multi_polygon b), Some (r, src0))
+        done
+      done
+    end
+    else begin
+      let bx0 = Array.make np 0 and bx1 = Array.make np 0 in
+      let by0 = Array.make np 0 and by1 = Array.make np 0 in
       for p = 0 to np - 1 do
-        if Array.unsafe_get bx1 p >= xmin && Array.unsafe_get bx0 p <= xmax then begin
-          let py0 = Array.unsafe_get by0 p and py1 = Array.unsafe_get by1 p in
-          if py0 < !col_y0 then col_y0 := py0;
-          if py1 > !col_y1 then col_y1 := py1;
-          cols_rev :=
-            ( p,
-              py0,
-              py1,
-              Clip.column ~xmin ~xmax (Geom.Multi_polygon.polygon mp p) )
-            :: !cols_rev
-        end
+        let r0 = Array.unsafe_get polygons p in
+        let a = Array.unsafe_get parts r0
+        and e = Array.unsafe_get parts (r0 + 1) in
+        let lx0 = ref max_int
+        and lx1 = ref min_int
+        and ly0 = ref max_int
+        and ly1 = ref min_int in
+        for v = a to e - 1 do
+          let x = Array.unsafe_get xs v and y = Array.unsafe_get ys v in
+          if x < !lx0 then lx0 := x;
+          if x > !lx1 then lx1 := x;
+          if y < !ly0 then ly0 := y;
+          if y > !ly1 then ly1 := y
+        done;
+        Array.unsafe_set bx0 p !lx0;
+        Array.unsafe_set bx1 p !lx1;
+        Array.unsafe_set by0 p !ly0;
+        Array.unsafe_set by1 p !ly1
       done;
-      match !cols_rev with
-      | [] -> ()
-      | _ ->
-          let columns = List.rev !cols_rev in
-          let ja = max j0 (floor_div (!col_y0 - oy) cell) in
-          let jb = min j1 (floor_div (!col_y1 - oy) cell) in
-          for j = ja to jb do
-            let ymin = (j * cell) + oy and ymax = ((j + 1) * cell) + oy in
-            let r = { Clip.xmin; xmax; ymin; ymax } in
-            let b_ref = ref None and src_ref = ref None in
-            List.iter
-              (fun (p, py0, py1, col) ->
-                if py1 >= ymin && py0 <= ymax then begin
-                  let b =
-                    match !b_ref with
-                    | Some b -> b
-                    | None ->
-                        let b = Geom.Builder.create () in
-                        b_ref := Some b;
-                        b
-                  in
-                  if Clip.polygon_in_column r col b then
-                    let src =
-                      match !src_ref with
-                      | Some s -> s
+      for i = i0 to i1 do
+        let xmin = (i * cell) + ox and xmax = ((i + 1) * cell) + ox in
+        let cols_rev = ref [] in
+        let col_y0 = ref max_int and col_y1 = ref min_int in
+        for p = 0 to np - 1 do
+          if Array.unsafe_get bx1 p >= xmin && Array.unsafe_get bx0 p <= xmax
+          then begin
+            let py0 = Array.unsafe_get by0 p and py1 = Array.unsafe_get by1 p in
+            if py0 < !col_y0 then col_y0 := py0;
+            if py1 > !col_y1 then col_y1 := py1;
+            cols_rev :=
+              ( p,
+                py0,
+                py1,
+                Clip.column ~xmin ~xmax (Geom.Multi_polygon.polygon mp p) )
+              :: !cols_rev
+          end
+        done;
+        match !cols_rev with
+        | [] -> ()
+        | _ ->
+            let columns = List.rev !cols_rev in
+            let ja = max j0 (floor_div (!col_y0 - oy) cell) in
+            let jb = min j1 (floor_div (!col_y1 - oy) cell) in
+            for j = ja to jb do
+              let ymin = (j * cell) + oy and ymax = ((j + 1) * cell) + oy in
+              let r = { Clip.xmin; xmax; ymin; ymax } in
+              let b_ref = ref None and src_ref = ref None in
+              List.iter
+                (fun (p, py0, py1, col) ->
+                  if py1 >= ymin && py0 <= ymax then begin
+                    let b =
+                      match !b_ref with
+                      | Some b -> b
                       | None ->
-                          let s = Grow_int.create () in
-                          src_ref := Some s;
-                          s
+                          let b = Geom.Builder.create () in
+                          b_ref := Some b;
+                          b
                     in
-                    Grow_int.add src p
-                end)
-              columns;
-            match (!b_ref, !src_ref) with
-            | Some b, Some src when Geom.Builder.num_polygons b > 0 ->
-                pieces.(j - j0).(i - i0) <-
-                  Some
-                    ( of_multi_polygon (Geom.Builder.multi_polygon b),
-                      Some (r, Grow_int.to_array src) )
-            | _ -> ()
-          done
-    done;
+                    if Clip.polygon_in_column r col b then
+                      let src =
+                        match !src_ref with
+                        | Some s -> s
+                        | None ->
+                            let s = Grow_int.create () in
+                            src_ref := Some s;
+                            s
+                      in
+                      Grow_int.add src p
+                  end)
+                columns;
+              match (!b_ref, !src_ref) with
+              | Some b, Some src when Geom.Builder.num_polygons b > 0 ->
+                  pieces.(j - j0).(i - i0) <-
+                    Some
+                      ( of_multi_polygon (Geom.Builder.multi_polygon b),
+                        Some (r, Grow_int.to_array src) )
+              | _ -> ()
+            done
+      done
+    end;
     let out = ref [] in
     for j = nj - 1 downto 0 do
       let row = Array.unsafe_get pieces j in

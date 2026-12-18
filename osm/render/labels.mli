@@ -121,6 +121,16 @@ val area_anchor :
     and the area of the whole, square Mercator metres; [None] without a polygon.
 *)
 
+val area_anchor_views :
+  Engine.Slice.Int_list.view ->
+  Engine.Slice.Int_list.view ->
+  Engine.Slice.Int_list.view ->
+  Engine.Slice.Int_list.view ->
+  int ->
+  (int * int * float) option
+(** Like {!area_anchor}, reading row [row] directly from {!Engine.Slice.Int_list}
+    views into per-domain scratch buffers without allocating intermediate arrays. *)
+
 val margin : float
 val in_tier : Tiers.tier -> min_zoom:float -> max_zoom:float -> bool
 
