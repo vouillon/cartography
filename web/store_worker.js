@@ -70,14 +70,17 @@ let regions = {}; // name -> { name, box, map, routing, keys, bytes, created }
 const pins = new Map(); // key -> count (regions, downloads in progress)
 const pending = new Map(); // download tag -> keys pinned
 let totalBytes = 0;
+let pinnedTotalBytes = 0;
 const counters = {
   hits: 0, misses: 0, readBytes: 0, readMs: 0, puts: 0, putBytes: 0, writeMs: 0, evictions: 0,
   evictedBytes: 0, stale: 0, fetches: 0, fetchedBytes: 0, hashMs: 0, failedWrites: 0, corrupt: 0,
 };
-const aborts = new Map(); // fetch id -> AbortController
+const aborts = new Map(); // "<portId>:<fetchId>" -> AbortController
+let nextPortId = 1;
 let queue = Promise.resolve(); // writes and removals, one at a time
 let writesPending = 0;
 let persistTimer = null;
+let persistAt = Infinity;
 let ready = null;
 
 const now = () => Date.now();
@@ -120,16 +123,18 @@ function tracked(p) {
 const checked = () => Promise.all([...checking]);
 
 const pinned = (key) => (pins.get(key) || 0) > 0;
-function pinnedBytes() {
-  let b = 0;
-  for (const [k, n] of pins) if (n > 0 && entries.has(k)) b += entries.get(k).size;
-  return b;
-}
+const pinnedBytes = () => pinnedTotalBytes;
 function pin(keys, d) {
   for (const k of keys) {
-    const n = (pins.get(k) || 0) + d;
+    const prev = pins.get(k) || 0;
+    const n = prev + d;
     if (n > 0) pins.set(k, n);
     else pins.delete(k);
+    const e = entries.get(k);
+    if (e) {
+      if (prev <= 0 && n > 0) pinnedTotalBytes += e.size;
+      else if (prev > 0 && n <= 0) pinnedTotalBytes -= e.size;
+    }
   }
 }
 
@@ -165,6 +170,7 @@ async function writeAtomic(dir, name, bytes) {
 function store(key, bytes) {
   if (entries.has(key)) {
     entries.get(key).atime = now();
+    schedulePersist(15000);
     return Promise.resolve();
   }
   return enqueue(async () => {
@@ -174,11 +180,12 @@ function store(key, bytes) {
     counters.writeMs += performance.now() - t0;
     entries.set(key, { size: bytes.length, atime: now() });
     totalBytes += bytes.length;
+    if (pinned(key)) pinnedTotalBytes += bytes.length;
     counters.puts++;
     counters.putBytes += bytes.length;
     post({ ev: 'stored', key });
     evict();
-    schedulePersist();
+    schedulePersist(1000);
   });
 }
 
@@ -189,6 +196,7 @@ function remove(keys) {
     if (!e) continue;
     entries.delete(k);
     totalBytes -= e.size;
+    if (pinned(k)) pinnedTotalBytes -= e.size;
     gone.push(k);
   }
   if (gone.length) {
@@ -196,14 +204,17 @@ function remove(keys) {
     enqueue(async () => {
       for (const k of gone) await cdir.removeEntry(k).catch(() => {});
     });
-    schedulePersist();
+    schedulePersist(1000);
   }
   return gone;
 }
 
 // Least recently used first, among the files no region or download holds.
+// Evicts with a small headroom (5%, up to 4 MiB) to amortize the sort over writes.
 function evict() {
-  let over = totalBytes - pinnedBytes() - cap;
+  if (totalBytes - pinnedTotalBytes <= cap) return;
+  const target = Math.max(0, cap - Math.min(4 * 1024 * 1024, Math.floor(cap * 0.05)));
+  let over = totalBytes - pinnedTotalBytes - target;
   if (over <= 0) return;
   const victims = [...entries].filter(([k]) => !pinned(k)).sort((a, b) => a[1].atime - b[1].atime);
   const keys = [];
@@ -219,12 +230,16 @@ function evict() {
 
 // ---- The index ----
 
-function schedulePersist() {
-  if (persistTimer) return;
+function schedulePersist(delay = 1000) {
+  const deadline = now() + delay;
+  if (persistTimer && persistAt <= deadline) return;
+  if (persistTimer) clearTimeout(persistTimer);
+  persistAt = deadline;
   persistTimer = setTimeout(() => {
     persistTimer = null;
+    persistAt = Infinity;
     enqueue(persist);
-  }, 1000);
+  }, delay);
 }
 
 async function persist() {
@@ -241,6 +256,7 @@ async function persistNow() {
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
+    persistAt = Infinity;
   }
   await enqueue(persist);
 }
@@ -285,14 +301,18 @@ async function open(clear) {
   datasets = index.datasets || {};
   regions = index.regions || {};
   pins.clear();
+  pinnedTotalBytes = 0;
   for (const r of Object.values(regions)) pin(r.keys, 1);
 }
 
 // ---- Fetching through the worker: hashed before it reaches the page or the disk ----
 
+const abortKey = (m, id) => `${m.portId || 0}:${id}`;
+
 async function fetchRange(m) {
   const controller = new AbortController();
-  aborts.set(m.id, controller);
+  const ak = abortKey(m, m.id);
+  aborts.set(ak, controller);
   try {
     const resp = await fetch(m.url, { headers: { Range: `bytes=${m.first}-${m.last}` }, signal: controller.signal, cache: 'no-store' });
     if (resp.status !== 206 && resp.status !== 200) throw new Error(`${m.url}: HTTP ${resp.status}`);
@@ -309,6 +329,12 @@ async function fetchRange(m) {
     const chunks = [];
     const transfer = [];
     await tracked(verifyAll(items).then((ok) => {
+      let keptBytes = 0;
+      if (m.store) {
+        items.forEach(([, bytes], i) => { if (ok[i]) keptBytes += bytes.length; });
+      }
+      // Avoid pinning a large whole-file (200) or sparse buffer in the serial write queue.
+      const detach = buf.byteLength > keptBytes * 2;
       items.forEach(([key, bytes], i) => {
         if (!ok[i]) {
           counters.stale++;
@@ -318,14 +344,14 @@ async function fetchRange(m) {
         const copy = bytes.slice();
         chunks.push([key, copy.buffer]);
         transfer.push(copy.buffer);
-        if (m.store) store(key, bytes);
+        if (m.store) store(key, detach ? bytes.slice() : bytes);
       });
     }));
     reply(m, { id: m.id, status: resp.status, bytes: buf.byteLength, chunks }, transfer);
   } catch (e) {
     reply(m, { id: m.id, error: String(e && e.message ? e.message : e), aborted: e && e.name === 'AbortError' });
   } finally {
-    aborts.delete(m.id);
+    aborts.delete(ak);
   }
 }
 
@@ -346,13 +372,15 @@ async function get(m) {
     counters.hits++;
     counters.readBytes += buf.byteLength;
     counters.readMs += performance.now() - t0;
-    schedulePersist();
+    schedulePersist(15000);
     reply(m, { id: m.id, buf }, [buf]);
   } catch (err) {
     // Gone (another tab evicted it) or damaged: a miss; the page fetches it again.
     if (String(err && err.message) !== 'size' && String(err && err.message) !== 'hash') {
       if (entries.has(m.key)) {
-        totalBytes -= entries.get(m.key).size;
+        const lost = entries.get(m.key);
+        totalBytes -= lost.size;
+        if (pinned(m.key)) pinnedTotalBytes -= lost.size;
         entries.delete(m.key);
         post({ ev: 'removed', keys: [m.key] });
       }
@@ -515,10 +543,12 @@ onmessage = (ev) => {
   // page's, answered on the port.
   if (m.op === 'port') {
     const port = m.port;
+    const portId = nextPortId++;
     port.onmessage = (e) => {
       const r = e.data;
       if (r.op !== 'get' && r.op !== 'fetch' && r.op !== 'abort') return;
       r.port = port;
+      r.portId = portId;
       onmessage({ data: r });
     };
     return;
@@ -528,7 +558,7 @@ onmessage = (ev) => {
       case 'get': return get(m);
       case 'fetch': return fetchRange(m);
       case 'abort': {
-        const c = aborts.get(m.fetch);
+        const c = aborts.get(abortKey(m, m.fetch));
         if (c) c.abort();
         return;
       }
@@ -576,6 +606,7 @@ onmessage = (ev) => {
         regions = {};
         datasets = {};
         pins.clear();
+        pinnedTotalBytes = 0;
         pending.clear();
         post({ ev: 'removed', keys });
         await persistNow();

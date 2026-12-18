@@ -62,15 +62,27 @@ let on_message t (ev : Js.Unsafe.any) =
         k d
     | None -> ()
 
-let hex s =
-  String.concat ""
-    (List.init (String.length s) (fun i ->
-         Printf.sprintf "%02x" (Char.code s.[i])))
+let hex_digits = "0123456789abcdef"
 
 (* "m": BLAKE2b-128 (manifest versions 6 and 7), "s": SHA-256/128 (version 8); the
    worker hashes a key's bytes with the function its first letter names. *)
 let map_key (kind : Map_format.Map_manifest.content_hash) hash =
-  (match kind with Blake2b_128 -> "m" | Sha256_128 -> "s") ^ hex hash
+  let n = String.length hash in
+  let b = Bytes.create (1 + (2 * n)) in
+  Bytes.unsafe_set b 0 (match kind with Blake2b_128 -> 'm' | Sha256_128 -> 's');
+  for i = 0 to n - 1 do
+    let c = Char.code (String.unsafe_get hash i) in
+    Bytes.unsafe_set b (1 + (2 * i)) (String.unsafe_get hex_digits (c lsr 4));
+    Bytes.unsafe_set b (2 + (2 * i)) (String.unsafe_get hex_digits (c land 0xf))
+  done;
+  Bytes.unsafe_to_string b
+
+(* A JS Error: its message survives String () under wasm_of_ocaml (an OCaml
+   exception shows as "[object WebAssembly.Exception]"). *)
+let reject_msg msg =
+  Promise.reject
+    (Promise.error_of_any
+       (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg))))
 
 let routing_key ~lo ~hi = Printf.sprintf "r%08lx%08lx" hi lo
 
@@ -112,8 +124,21 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
             verify;
           }
         in
+        let failed, fail_init, _ = Promise.with_resolvers () in
         Js.Unsafe.set worker (Js.string "onmessage")
           (inj (Js.wrap_callback (fun ev -> on_message t ev)));
+        Js.Unsafe.set worker (Js.string "onerror")
+          (inj
+             (Js.wrap_callback (fun ev ->
+                  let msg =
+                    if defined ev "message" then
+                      to_string (get_field ev "message")
+                    else "worker failed to load"
+                  in
+                  Console.console##warn (Js.string ("store: " ^ msg));
+                  fail_init None)));
+        Js.Unsafe.set worker (Js.string "onmessageerror")
+          (inj (Js.wrap_callback (fun _ -> fail_init None)));
         let init =
           request t
             [
@@ -136,15 +161,18 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
               end)
         in
         (* A worker that never answers (it failed to load): run without it. *)
+        let timer = ref None in
         let timeout =
           Promise.make (fun ~resolve ~reject:_ ->
-              ignore
-                (Dom_html.window##setTimeout
-                   (Js.wrap_callback (fun () -> resolve None))
-                   (Js.float 15000.)))
+              timer :=
+                Some
+                  (Dom_html.window##setTimeout
+                     (Js.wrap_callback (fun () -> resolve None))
+                     (Js.float 15000.)))
         in
-        Promise.race [ init; timeout ]
+        Promise.race [ init; failed; timeout ]
         |> Promise.map (fun r ->
+            Option.iter (fun id -> Dom_html.window##clearTimeout id) !timer;
             if Option.is_none r then
               ignore (Js.Unsafe.meth_call worker "terminate" [||]);
             r)
@@ -205,9 +233,7 @@ let fetch t ~url ~first ~last ?(store = true) items =
         ("store", inj (Js.bool store));
       ]
     |> Promise.then_ (fun d ->
-        if defined d "error" then
-          Promise.reject
-            (Promise.error_of_exn (Failure (to_string (get_field d "error"))))
+        if defined d "error" then reject_msg (to_string (get_field d "error"))
         else
           let chunks : Js.Unsafe.any Js.js_array Js.t =
             Js.Unsafe.coerce (get_field d "chunks")
@@ -290,9 +316,7 @@ let fetch_network url =
   Fetch.fetch_with_init (Js.string url) init
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       if not (Js.to_bool r##.ok) then
-        Promise.reject
-          (Promise.error_of_exn
-             (Failure (Printf.sprintf "%s: HTTP %d" url r##.status)))
+        reject_msg (Printf.sprintf "%s: HTTP %d" url r##.status)
       else r##arrayBuffer)
 
 let fetch_manifest ?(load = fetch_network) store url =

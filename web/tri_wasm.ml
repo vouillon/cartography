@@ -63,11 +63,18 @@ let run t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features
     len > t.in_bytes || points > t.max_points || indices > t.max_indices
     || features > t.max_features
   then begin
-    (* Reserve with some room, so that growing is rare. *)
-    let in_bytes = max len t.in_bytes
-    and max_points = max points t.max_points
-    and max_indices = max indices t.max_indices
-    and max_features = max features t.max_features in
+    (* Reserve with 1.5x headroom on grown dimensions so repeated reallocations
+       during warmup are rare, keeping in_bytes large enough for td_reserve's
+       plausibility ratios (8 points, 4 features, 12 indices per byte). *)
+    let grow cur need = if need <= cur then cur else max need (cur + (cur / 2)) in
+    let max_points = grow t.max_points points
+    and max_indices = grow t.max_indices indices
+    and max_features = grow t.max_features features in
+    let min_in =
+      max ((max_points + 7) / 8)
+        (max ((max_features + 3) / 4) ((max_indices + 11) / 12))
+    in
+    let in_bytes = max min_in (grow t.in_bytes len) in
     if
       call e "td_reserve"
         [| num in_bytes; num max_points; num max_indices; num max_features |]

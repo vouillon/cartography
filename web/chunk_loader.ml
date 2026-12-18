@@ -17,7 +17,7 @@ type state =
 
 type request = {
   range : int Chunk_policy.range;
-  abort : unit -> unit;
+  mutable abort : unit -> unit;
   stored : bool;
       (** A read from the offline store (one chunk), not an HTTP request. *)
   mutable status : int;  (** 0 in flight, 1 done, 2 aborted, 3 failed *)
@@ -130,7 +130,9 @@ type t = {
   mutable drawn : Chunk_renderer.chunk list list;
   mutable fallback : int;
   mutable live : request list;  (** In flight. *)
+  mutable requests : int;  (** Total HTTP requests started (store reads excluded). *)
   mutable log : request list;
+  mutable log_len : int;
   mutable fetched : float;
   mutable aborted : int;
   mutable uploads : int;
@@ -139,7 +141,9 @@ type t = {
   mutable decode_ms : float;
   mutable decode_max_ms : float;
   mutable timings : timing list;
+  mutable timings_len : int;
   mutable deliveries : delivery list;
+  mutable deliveries_len : int;
   budget : float option;
       (** ms of chunk reading and uploading per frame ({!update}). *)
   queue : pending Queue.t array;  (** Five priority buckets (rank 0..4), FIFO each. *)
@@ -148,6 +152,7 @@ type t = {
   mutable slice : bool;  (** A task to work on the queue is scheduled. *)
   mutable zero_copy : bool;
   store : Store.t option;
+  keys : string option array;  (** Cached [Store.map_key] per chunk. *)
   pages : Map_pages.t;
   mutable pages_ok : bool;
       (** The pages of the current tier's view are loaded. *)
@@ -226,7 +231,9 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     drawn = [];
     fallback = -1;
     live = [];
+    requests = 0;
     log = [];
+    log_len = 0;
     fetched = 0.;
     aborted = 0;
     uploads = 0;
@@ -235,7 +242,9 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     decode_ms = 0.;
     decode_max_ms = 0.;
     timings = [];
+    timings_len = 0;
     deliveries = [];
+    deliveries_len = 0;
     budget;
     queue = Array.init 5 (fun _ -> Queue.create ());
     queue_len = 0;
@@ -243,6 +252,7 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     slice = false;
     zero_copy = false;
     store;
+    keys = Array.make n None;
     pages;
     pages_ok = false;
     label_pages_ok = false;
@@ -291,7 +301,50 @@ let labels_ready t =
   && List.for_all (loaded t) t.label_view
 
 let current_tier t = Option.value t.tier ~default:0
-let key t i = Store.map_key t.m.content_hash t.m.chunks.(i).hash
+
+let key t i =
+  match t.keys.(i) with
+  | Some k -> k
+  | None ->
+      let k = Store.map_key t.m.content_hash t.m.chunks.(i).hash in
+      t.keys.(i) <- Some k;
+      k
+
+(* Cap diagnostic histories so long interactive sessions do not leak memory
+   while keeping full benchmark runs (typically tens to hundreds of entries). *)
+let max_history = 4096
+
+let take_prefix n xs =
+  let rec go k acc = function
+    | _ when k <= 0 -> List.rev acc
+    | [] -> List.rev acc
+    | x :: rest -> go (k - 1) (x :: acc) rest
+  in
+  go n [] xs
+
+let push_log t r =
+  t.log <- r :: t.log;
+  t.log_len <- t.log_len + 1;
+  if t.log_len > max_history + 1024 then begin
+    t.log <- take_prefix max_history t.log;
+    t.log_len <- max_history
+  end
+
+let push_timing t x =
+  t.timings <- x :: t.timings;
+  t.timings_len <- t.timings_len + 1;
+  if t.timings_len > max_history + 1024 then begin
+    t.timings <- take_prefix max_history t.timings;
+    t.timings_len <- max_history
+  end
+
+let push_delivery t x =
+  t.deliveries <- x :: t.deliveries;
+  t.deliveries_len <- t.deliveries_len + 1;
+  if t.deliveries_len > max_history + 1024 then begin
+    t.deliveries <- take_prefix max_history t.deliveries;
+    t.deliveries_len <- max_history
+  end
 
 let view_box (cam : Camera.t) ~margin =
   let s = Camera.pixels_per_unit cam in
@@ -306,32 +359,31 @@ let view_box (cam : Camera.t) ~margin =
 
 (* ---- Eviction ---- *)
 
-let drawn_set t =
+let pinned_set t =
   let h = Int_tbl.create 64 in
   List.iter
     (List.iter (fun c -> Int_tbl.replace h (Chunk_renderer.index c) ()))
     t.drawn;
+  Option.iter (List.iter (fun (j, _) -> Int_tbl.replace h j ())) t.label_set;
   h
 
 let evict t =
-  let drawn = drawn_set t in
-  List.iter
-    (fun i ->
-      match t.states.(i) with
-      | Loaded c ->
-          Chunk_renderer.free t.renderer c;
-          t.states.(i) <- Absent;
-          Lru.remove t.lru i
-      | Labels _ ->
-          t.states.(i) <- Absent;
-          Lru.remove t.lru i
-      | _ -> Lru.remove t.lru i)
-    (Lru.victims t.lru ~limit:t.limit ~keep:(fun i ->
-         is_wanted t i || Int_tbl.mem drawn i
-         ||
-         match t.label_set with
-         | Some l -> List.exists (fun (j, _) -> j = i) l
-         | None -> false))
+  if Lru.bytes t.lru > t.limit then begin
+    let pinned = pinned_set t in
+    List.iter
+      (fun i ->
+        match t.states.(i) with
+        | Loaded c ->
+            Chunk_renderer.free t.renderer c;
+            t.states.(i) <- Absent;
+            Lru.remove t.lru i
+        | Labels _ ->
+            t.states.(i) <- Absent;
+            Lru.remove t.lru i
+        | _ -> Lru.remove t.lru i)
+      (Lru.victims t.lru ~limit:t.limit ~keep:(fun i ->
+           is_wanted t i || Int_tbl.mem pinned i))
+  end
 
 (* ---- Fetching ---- *)
 
@@ -342,16 +394,46 @@ let error_text e : string =
   Js.to_string
     (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
 
+(* A JS Error: its message survives String () under wasm_of_ocaml (an OCaml
+   exception shows as "[object WebAssembly.Exception]"). *)
+let reject_msg msg =
+  Promise.reject
+    (Promise.error_of_any
+       (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg))))
+
 let finish t r status =
   r.status <- status;
+  r.abort <- ignore;
   t.live <- List.filter (fun x -> x != r) t.live
+
+(* A failed fetch or malformed chunk: waits 1 s, then 2, 4... up to 30 s before
+   it is asked again (offline or corrupt data would otherwise retry in a tight
+   loop on every update/delivery). *)
+let back_off t items =
+  let delay = ref 30000. in
+  List.iter
+    (fun i ->
+      if t.states.(i) == Loading then t.states.(i) <- Absent;
+      let d = Float.min 30000. (1000. *. (2. ** float t.failures.(i))) in
+      t.failures.(i) <- t.failures.(i) + 1;
+      t.retry_at.(i) <- now () +. d;
+      delay := Float.min !delay d)
+    items;
+  ignore
+    (Dom_html.window##setTimeout
+       (Js.wrap_callback (fun () ->
+            if
+              List.exists
+                (fun i -> is_wanted t i && t.states.(i) == Absent)
+                items
+            then t.on_change ()))
+       (Js.float (!delay +. 10.)))
 
 (* Reads and uploads chunk [i], at byte [pos] of [buf] (of its source [src]): its first
    [prefix] bytes, all of it but the tail of a chunk of format 3 (its metadata, never
    fetched for drawing). *)
 let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
   let e = t.m.chunks.(i) in
-  t.failures.(i) <- 0;
   let t0 = now () in
   let read_ms = ref 0.
   and decode_ms = ref 0.
@@ -389,7 +471,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
   (if label then
      match Map_labels.stored_version (sub ()) with
      | exception Container.Format_error msg ->
-         t.states.(i) <- Absent;
+         back_off t [ i ];
          Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
      | v when v = Map_labels.version_2 -> (
          (* Format 2 (maps of format 3): the deflate stream copied out of the buffer
@@ -399,7 +481,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
             before and after). *)
          match Map_labels.deflated_v2 (sub ()) with
          | exception Container.Format_error msg ->
-             t.states.(i) <- Absent;
+             back_off t [ i ];
              Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
          | n, p ->
              timed := false;
@@ -421,7 +503,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
                && match t.states.(i) with Loading -> true | _ -> false
              in
              let failed msg =
-               t.states.(i) <- Absent;
+               back_off t [ i ];
                Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
              in
              ignore
@@ -439,12 +521,13 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
                         l
                       with
                      | l ->
+                         t.failures.(i) <- 0;
                          t.states.(i) <- Labels l;
                          (* The decoded labels and their strings: about twice the body. *)
                          Lru.add t.lru i ~bytes:(2 * n)
                      | exception Container.Format_error msg -> failed msg);
                      let t3 = now () in
-                     t.timings <-
+                     push_timing t
                        {
                          chunk = i;
                          length = len;
@@ -455,18 +538,14 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
                          check_ms = 0.;
                          at = t0;
                          nth;
-                       }
-                       :: t.timings;
-                     (* A frame once the set is complete, or to ask again for a
-                        chunk refused. *)
-                     if labels_ready t || t.states.(i) == Absent then
-                       t.on_change ()
+                       };
+                     (* A frame once the set is complete (failed chunks back off
+                        via [back_off]'s timer). *)
+                     if labels_ready t then t.on_change ()
                    end)
                |> Promise.catch (fun e ->
-                   if finish () then begin
+                   if finish () then
                      failed (Printf.sprintf "inflating: %s" (error_text e));
-                     t.on_change ()
-                   end;
                    Promise.resolve ())))
      | _ -> (
          match
@@ -476,11 +555,12 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
          with
          | l ->
              read_ms := now () -. t0;
+             t.failures.(i) <- 0;
              t.states.(i) <- Labels l;
              (* The decoded labels and their strings: about twice the chunk. *)
              Lru.add t.lru i ~bytes:(2 * len)
          | exception Container.Format_error msg ->
-             t.states.(i) <- Absent;
+             back_off t [ i ];
              Gl.report (Printf.sprintf "label chunk %d: %s" i msg))
    else
      (* The chunk format is the manifest's: format 3 with the wasm decoder, its head
@@ -520,13 +600,14 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
          | g ->
              decode_ms := Chunk_renderer.last_decode_ms t.renderer;
              check_ms := Chunk_renderer.last_check_ms t.renderer;
+             t.failures.(i) <- 0;
              t.states.(i) <- Loaded g;
              Lru.add t.lru i ~bytes:(Chunk_renderer.bytes g)
          | exception Container.Format_error msg ->
-             t.states.(i) <- Absent;
+             back_off t [ i ];
              Gl.report (Printf.sprintf "chunk %d: %s" i msg))
      | exception Container.Format_error msg ->
-         t.states.(i) <- Absent;
+         back_off t [ i ];
          Gl.report (Printf.sprintf "chunk %d: %s" i msg));
   if !timed then begin
     let dt = now () -. t0 in
@@ -535,7 +616,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
     t.upload_max_ms <- Float.max t.upload_max_ms dt;
     t.decode_ms <- t.decode_ms +. !decode_ms;
     t.decode_max_ms <- Float.max t.decode_max_ms !decode_ms;
-    t.timings <-
+    push_timing t
       {
         chunk = i;
         length = len;
@@ -547,7 +628,6 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
         at = t0;
         nth;
       }
-      :: t.timings
   end
 
 let meets (a : Map_chunk.box) (b : Map_chunk.box) =
@@ -592,6 +672,30 @@ let take t =
     in
     find 0
 
+(* Drops chunks no longer wanted from the upload queue and re-buckets surviving
+   wanted chunks using their current view rank so panning keeps queue order fresh
+   and immediately releases unneeded buffers. *)
+let refresh_queue t =
+  if t.queue_len > 0 then begin
+    let kept = ref [] in
+    for r = 0 to 4 do
+      let q = t.queue.(r) in
+      while not (Queue.is_empty q) do
+        let p = Queue.take q in
+        if t.states.(p.p_chunk) == Loading then
+          if is_wanted t p.p_chunk then kept := p :: !kept
+          else t.states.(p.p_chunk) <- Absent
+      done
+    done;
+    t.queue_len <- 0;
+    List.iter
+      (fun p ->
+        let r = if Option.is_none t.budget then 0 else rank t p.p_chunk in
+        Queue.add p t.queue.(r);
+        t.queue_len <- t.queue_len + 1)
+      (List.rev !kept)
+  end
+
 (* Without a budget, a chunk received is read and uploaded at once. With one, it is
    queued (still [Loading]) and the queue worked on while the chunks of this frame took
    less than the budget (at least one chunk per frame), in the order of {!take}; a chunk
@@ -606,7 +710,7 @@ let drain t =
         | None -> ()
         | Some p ->
             if t.states.(p.p_chunk) == Loading then
-              if Option.is_none t.budget || is_wanted t p.p_chunk then begin
+              if is_wanted t p.p_chunk then begin
                 let t0 = now () in
                 receive_chunk t p.p_chunk p.p_buf p.p_src ~pos:p.p_pos ~nth:!n;
                 incr n;
@@ -637,28 +741,6 @@ let receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole =
 let receive_own t i (buf : Typed_array.arrayBuffer Js.t) =
   enqueue t i buf (Pack_source.of_array_buffer buf) ~pos:0
 
-(* A failed fetch: the chunk waits 1 s, then 2, 4... up to 30 s before it is asked again
-   (offline, every update would otherwise ask again at once, and report again). *)
-let back_off t items =
-  let delay = ref 30000. in
-  List.iter
-    (fun i ->
-      if t.states.(i) == Loading then t.states.(i) <- Absent;
-      let d = Float.min 30000. (1000. *. (2. ** float t.failures.(i))) in
-      t.failures.(i) <- t.failures.(i) + 1;
-      t.retry_at.(i) <- now () +. d;
-      delay := Float.min !delay d)
-    items;
-  ignore
-    (Dom_html.window##setTimeout
-       (Js.wrap_callback (fun () ->
-            if
-              List.exists
-                (fun i -> is_wanted t i && t.states.(i) == Absent)
-                items
-            then t.on_change ()))
-       (Js.float (!delay +. 10.)))
-
 let rec start t (range : int Chunk_policy.range) =
   match t.store with
   | Some store -> start_checked t store range
@@ -675,7 +757,8 @@ let rec start t (range : int Chunk_policy.range) =
       in
       List.iter (fun i -> t.states.(i) <- Loading) range.items;
       t.live <- r :: t.live;
-      t.log <- r :: t.log;
+      t.requests <- t.requests + 1;
+      push_log t r;
       let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
       init##.headers :=
         Fetch.headers_of_list
@@ -686,9 +769,7 @@ let rec start t (range : int Chunk_policy.range) =
         |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
             let status = resp##.status in
             if status <> 206 && status <> 200 then
-              Promise.reject
-                (Promise.error_of_exn
-                   (Failure (Printf.sprintf "%s: HTTP %d" t.data_url status)))
+              reject_msg (Printf.sprintf "%s: HTTP %d" t.data_url status)
             else Promise.map (fun b -> (b, status = 200)) resp##arrayBuffer)
         |> Promise.map (fun (buf, whole) ->
             if r.status = 0 then begin
@@ -714,7 +795,8 @@ and start_checked t store (range : int Chunk_policy.range) =
   let r = { range; abort; stored = false; status = 0; started = now () } in
   List.iter (fun i -> t.states.(i) <- Loading) range.items;
   t.live <- r :: t.live;
-  t.log <- r :: t.log;
+  t.requests <- t.requests + 1;
+  push_log t r;
   ignore
     (p
     |> Promise.map (fun (res : Store.fetched) ->
@@ -773,7 +855,7 @@ and deliver t ~source ~bytes receive =
      on a laptop). *)
   if t.touched <> touched || t.queue_len > 0 || labels_ready t then
     t.on_change ();
-  t.deliveries <-
+  push_delivery t
     {
       at = t0;
       chunks;
@@ -784,7 +866,6 @@ and deliver t ~source ~bytes receive =
       refill_ms = t3 -. t2;
       total_ms = now () -. t0;
     }
-    :: t.deliveries
 
 (* A chunk from the offline store; a miss (evicted meanwhile) goes back to the network. *)
 and start_stored t store i =
@@ -822,7 +903,7 @@ and start_stored t store i =
     |> Promise.catch (fun e ->
         if r.status = 0 then begin
           finish t r 3;
-          t.states.(i) <- Absent;
+          back_off t [ i ];
           Gl.report
             (Printf.sprintf "store: reading chunk %d: %s" i (error_text e))
         end;
@@ -859,10 +940,15 @@ and refill t =
   let loaded_now = t.pages_ok && List.for_all (loaded t) t.visible in
   if t.view_loaded && not loaded_now then begin
     t.unloaded_at <- time;
-    ignore
-      (Dom_html.window##setTimeout
-         (Js.wrap_callback (fun () -> if not t.view_loaded then t.on_change ()))
-         (Js.float (label_hold_ms +. 10.)))
+    if t.labels_on && not t.remote_labels then begin
+      let stamp = time in
+      ignore
+        (Dom_html.window##setTimeout
+           (Js.wrap_callback (fun () ->
+                if (not t.view_loaded) && t.unloaded_at =. stamp then
+                  t.on_change ()))
+           (Js.float (label_hold_ms +. 10.)))
+    end
   end;
   t.view_loaded <- loaded_now;
   if
@@ -896,18 +982,27 @@ and refill t =
     in
     (match t.store with
     | Some s ->
-        let n = ref stored in
-        List.iter
-          (fun (_, i) ->
-            if !n < store_reads then begin
-              incr n;
-              start_stored t s i
-            end)
-          (List.sort
-             (fun (p1, i1) (p2, i2) ->
-               let c = compare_priority p1 p2 in
-               if c <> 0 then c else Int.compare i1 i2)
-             (List.map (fun i -> (priority i, i)) from_store))
+        (* Backpressure against the upload queue: keep at most [store_reads]
+           chunks in flight + queued when budgeted so OPFS does not flood RAM
+           ahead of the per-frame upload budget during fast pans. *)
+        let store_limit =
+          if Option.is_some t.budget then max 0 (store_reads - t.queue_len)
+          else store_reads
+        in
+        if stored < store_limit && not (List.is_empty from_store) then begin
+          let n = ref stored in
+          List.iter
+            (fun (_, i) ->
+              if !n < store_limit then begin
+                incr n;
+                start_stored t s i
+              end)
+            (List.sort
+               (fun (p1, i1) (p2, i2) ->
+                 let c = compare_priority p1 p2 in
+                 if c <> 0 then c else Int.compare i1 i2)
+               (List.map (fun i -> (priority i, i)) from_store))
+        end
     | None -> ());
     if net < t.max_in_flight && not (List.is_empty from_net) then begin
       let ranges =
@@ -956,12 +1051,14 @@ let request_pages t k ~view ~wide =
   t.wide_pages_ok <- List.is_empty all;
   Map_pages.request t.pages all ~on_error:(fun msg ->
       Gl.report msg;
-      ignore
-        (Dom_html.window##setTimeout
-           (Js.wrap_callback (fun () ->
-                if not t.wide_pages_ok then t.on_change ()))
-           (Js.float (Map_pages.retry_delay t.pages +. 10.))));
-  t.pages_ok <- List.is_empty (missing false k view);
+      let d = Map_pages.retry_delay t.pages in
+      if Float.is_finite d then
+        ignore
+          (Dom_html.window##setTimeout
+             (Js.wrap_callback (fun () ->
+                  if not t.wide_pages_ok then t.on_change ()))
+             (Js.float (d +. 10.))));
+  t.pages_ok <- List.is_empty geometry || List.is_empty (missing false k view);
   (* The view's own (not the margin's: offline, at the edge of a region downloaded, a
      page of the margin may never come). *)
   t.geometry_pages_ok <- t.pages_ok && List.is_empty tier0;
@@ -1023,7 +1120,8 @@ let update t (cam : Camera.t) =
         wl := i :: !wl
       end
     in
-    List.iter mark (tier_chunks t k wide);
+    let wide_chunks = tier_chunks t k wide in
+    List.iter mark wide_chunks;
     let tier0_view = tier_chunks t 0 view in
     List.iter mark tier0_view;
     let label_view =
@@ -1035,9 +1133,13 @@ let update t (cam : Camera.t) =
     in
     if not t.remote_labels then List.iter mark label_view;
     t.wanted_list <- !wl;
-    let visible = if k = 0 then tier0_view else tier_chunks t k view in
+    let visible =
+      if k = 0 then tier0_view
+      else List.filter (fun i -> meets t.m.chunks.(i).box view) wide_chunks
+    in
     t.visible <- visible;
     t.label_view <- label_view;
+    refresh_queue t;
     (* The labels: a complete set, else the last one (kept as long as its tier is). *)
     (if t.label_pages_ok && List.for_all (loaded t) label_view then
        t.label_set <-
@@ -1055,12 +1157,13 @@ let update t (cam : Camera.t) =
     List.iter
       (fun r ->
         if not (List.exists (is_wanted t) r.range.items) then begin
+          let abort = r.abort in
           finish t r 2;
           if not r.stored then t.aborted <- t.aborted + 1;
           List.iter
             (fun i -> if t.states.(i) == Loading then t.states.(i) <- Absent)
             r.range.items;
-          r.abort ()
+          abort ()
         end)
       t.live;
     (* What to draw. *)
@@ -1068,7 +1171,9 @@ let update t (cam : Camera.t) =
     (* A tier is complete in the view when the pages there are loaded too (else the
        chunks found are only some of those there). *)
     let complete k' cs =
-      List.is_empty (Map_manifest.missing_pages t.m ~labels:false ~tier:k' view)
+      (if k' = k then t.pages_ok
+       else
+         List.is_empty (Map_manifest.missing_pages t.m ~labels:false ~tier:k' view))
       && List.for_all (loaded t) cs
     in
     if complete k visible then begin
@@ -1122,7 +1227,7 @@ let stats t =
     cached_bytes = Lru.bytes t.lru;
     limit_bytes = t.limit;
     fetched_bytes = t.fetched;
-    requests = List.length t.log;
+    requests = t.requests;
     (* HTTP requests only: store reads are not logged *)
     aborted = t.aborted;
     uploads = t.uploads;
@@ -1172,7 +1277,9 @@ let deliveries t = List.rev t.deliveries
 
 let clear_timings t =
   t.timings <- [];
-  t.deliveries <- []
+  t.timings_len <- 0;
+  t.deliveries <- [];
+  t.deliveries_len <- 0
 
 let forget_tier t =
   t.tier <- None;
@@ -1181,12 +1288,18 @@ let forget_tier t =
 let reset t =
   t.generation <- t.generation + 1;
   t.dirty := true;
+  t.spent <- 0.;
+  t.view_loaded <- true;
+  t.unloaded_at <- 0.;
+  Array.fill t.retry_at 0 (Array.length t.retry_at) 0.;
+  Array.fill t.failures 0 (Array.length t.failures) 0;
   Array.iter Queue.clear t.queue;
   t.queue_len <- 0;
   List.iter
     (fun r ->
+      let abort = r.abort in
       finish t r 2;
-      r.abort ())
+      abort ())
     t.live;
   Array.iteri
     (fun i s ->

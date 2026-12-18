@@ -10,6 +10,7 @@ type t = {
   url : string;
   store : Store.t option;
   loading : unit Promise.t Int_tbl.t;
+  stale : bool array;
   retry_at : float array;
   failures : int array;
   mutable listeners : (int list -> unit) list;
@@ -25,6 +26,7 @@ let create ?store (m : Map_manifest.t) ~url =
     url;
     store;
     loading = Int_tbl.create 16;
+    stale = Array.make n false;
     retry_at = Array.make n 0.;
     failures = Array.make n 0;
     listeners = [];
@@ -92,23 +94,28 @@ let fetch_range t (r : int Chunk_policy.range) =
       fst (Store.fetch store ~url:t.url ~first:r.first ~last:r.last items)
       |> Promise.then_ (fun (res : Store.fetched) ->
           t.bytes <- t.bytes +. float res.bytes;
-          match
-            List.iter2
-              (fun p (_, b) ->
-                match b with
-                | Some buf -> install t p buf ~pos:0
-                | None ->
-                    failwith
-                      (Printf.sprintf
-                         "map page %d: the bytes on the server differ from the \
-                          manifest (the map was rebuilt: reload the page)"
-                         p))
-              r.items res.chunks
-          with
-          | () -> Promise.resolve ()
-          | exception Failure msg -> fail msg
-          | exception Container.Format_error msg ->
-              fail (Printf.sprintf "map page: %s" msg))
+          let ok = ref [] and err = ref None in
+          List.iter2
+            (fun p (_, b) ->
+              match b with
+              | Some buf -> (
+                  match install t p buf ~pos:0 with
+                  | () -> ok := p :: !ok
+                  | exception Container.Format_error msg ->
+                      if Option.is_none !err then
+                        err := Some (Printf.sprintf "map page: %s" msg))
+              | None ->
+                  t.stale.(p) <- true;
+                  if Option.is_none !err then
+                    err :=
+                      Some
+                        (Printf.sprintf
+                           "map page %d: the bytes on the server differ from \
+                            the manifest (the map was rebuilt: reload the page)"
+                           p))
+            r.items res.chunks;
+          if not (List.is_empty !ok) then installed t (List.rev !ok);
+          match !err with None -> Promise.resolve () | Some msg -> fail msg)
   | None ->
       let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
       init##.headers :=
@@ -123,15 +130,19 @@ let fetch_range t (r : int Chunk_policy.range) =
       |> Promise.then_ (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
           t.bytes <- t.bytes +. float buf##.byteLength;
           let base = if whole then 0. else r.first in
-          match
-            List.iter
-              (fun p ->
-                install t p buf ~pos:(int_of_float (pages.(p).offset -. base)))
-              r.items
-          with
-          | () -> Promise.resolve ()
-          | exception Container.Format_error msg ->
-              fail (Printf.sprintf "map page: %s" msg))
+          let ok = ref [] and err = ref None in
+          List.iter
+            (fun p ->
+              match
+                install t p buf ~pos:(int_of_float (pages.(p).offset -. base))
+              with
+              | () -> ok := p :: !ok
+              | exception Container.Format_error msg ->
+                  if Option.is_none !err then
+                    err := Some (Printf.sprintf "map page: %s" msg))
+            r.items;
+          if not (List.is_empty !ok) then installed t (List.rev !ok);
+          match !err with None -> Promise.resolve () | Some msg -> fail msg)
 
 (* A page from the store; [false] when it is not there (evicted meanwhile). *)
 let read_stored t store p =
@@ -149,19 +160,24 @@ let read_stored t store p =
 let back_off t ps =
   List.iter
     (fun p ->
-      let d = Float.min 30000. (1000. *. (2. ** float t.failures.(p))) in
-      t.failures.(p) <- t.failures.(p) + 1;
-      t.retry_at.(p) <- now () +. d)
+      if (not (loaded t p)) && not t.stale.(p) then begin
+        let d = Float.min 30000. (1000. *. (2. ** float t.failures.(p))) in
+        t.failures.(p) <- t.failures.(p) + 1;
+        t.retry_at.(p) <- now () +. d
+      end)
     ps
 
-(* Starts loading the pages of [ps] neither loaded nor loading: those in the store from
-   it, the others by range requests (consecutive pages coalesced, up to 1 MB). The
-   promises of the loads started. *)
+(* Starts loading the pages of [ps] neither loaded, stale nor loading: those in the
+   store from it, the others by range requests (consecutive pages coalesced, up to 1 MB).
+   The promises of the loads started. *)
 let start t ps =
   let todo =
     List.sort_uniq compare
       (List.filter
-         (fun p -> (not (loaded t p)) && not (Int_tbl.mem t.loading p))
+         (fun p ->
+           (not (loaded t p))
+           && (not t.stale.(p))
+           && not (Int_tbl.mem t.loading p))
          ps)
   in
   let pages = t.m.paging.pages in
@@ -171,9 +187,7 @@ let start t ps =
       Chunk_policy.coalesce ~max_length:(1024 * 1024) ~max_gap:4096
         (List.map (fun p -> (pages.(p).offset, pages.(p).length, p)) ps)
       |> List.map (fun (r : int Chunk_policy.range) ->
-          ( r.items,
-            fun () ->
-              fetch_range t r |> Promise.map (fun () -> installed t r.items) ))
+          (r.items, fun () -> fetch_range t r))
   in
   let jobs =
     match t.store with
@@ -237,6 +251,10 @@ let request t ps ~on_error =
 
 let retry_delay t =
   let time = now () in
-  Array.fold_left
-    (fun d r -> if r >. time then Float.min d (r -. time) else d)
-    infinity t.retry_at
+  let d = ref infinity in
+  for p = 0 to Array.length t.retry_at - 1 do
+    let r = t.retry_at.(p) in
+    if (not (loaded t p)) && (not t.stale.(p)) && r >. time then
+      d := Float.min !d (r -. time)
+  done;
+  !d

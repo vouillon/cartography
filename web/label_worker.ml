@@ -64,6 +64,13 @@ let error_text e =
     Js.to_string (Js.Unsafe.meth_call (Promise.error_to_any e) "toString" [||])
   with _ -> "error"
 
+(* A JS Error: its message survives toString () under wasm_of_ocaml (an OCaml
+   exception shows as "[object WebAssembly.Exception]"). *)
+let reject_msg msg =
+  Promise.reject
+    (Promise.error_of_any
+       (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg))))
+
 (* ---- Measuring (as Text_atlas: the same font strings, the same sizes) ---- *)
 
 let fonts =
@@ -393,15 +400,61 @@ let rec schedule st =
         : Js.Unsafe.any)
   end
 
-(* A chunk that failed waits 1 s, then 2, 4... up to 30 s; then a tick asks again. *)
-and back_off st i =
-  let _, n = Option.value ~default:(0., 0) (Int_tbl.find_opt st.retry i) in
-  let d = Float.min 30000. (1000. *. (2. ** float n)) in
-  Int_tbl.replace st.retry i (now () +. d, n + 1);
-  ignore
-    (Js.Unsafe.meth_call Js.Unsafe.global "setTimeout"
-       [| inj (Js.wrap_callback (fun () -> schedule st)); num (d +. 10.) |]
-      : Js.Unsafe.any)
+(* Chunks that failed wait 1 s, then 2, 4... up to 30 s; one timer at the
+   shortest delay wakes the worker to ask again. *)
+and back_off_many st items =
+  let delay = ref 30000. and any = ref false in
+  List.iter
+    (fun i ->
+      any := true;
+      let _, n = Option.value ~default:(0., 0) (Int_tbl.find_opt st.retry i) in
+      let d = Float.min 30000. (1000. *. (2. ** float n)) in
+      Int_tbl.replace st.retry i (now () +. d, n + 1);
+      delay := Float.min !delay d)
+    items;
+  if !any then
+    ignore
+      (Js.Unsafe.meth_call Js.Unsafe.global "setTimeout"
+         [| inj (Js.wrap_callback (fun () -> schedule st)); num (!delay +. 10.) |]
+        : Js.Unsafe.any)
+
+and back_off st i = back_off_many st [ i ]
+
+(* Direct Container.source over a Uint8Array slice: avoids copying the entire
+   compressed v2 chunk into an OCaml string just to inspect its 22-byte header. *)
+and u8_source (u8 : Typed_array.uint8Array Js.t) : Container.source =
+  let length = u8##.length in
+  let base = Pack_source.of_array_buffer u8##.buffer and off = u8##.byteOffset in
+  let check pos len size =
+    if pos < 0 || len < 0 || pos > length || len > (length - pos) / size then
+      raise
+        (Container.Format_error
+           (Printf.sprintf "label chunk: range %d+%d*%d out of %d bytes" pos
+              len size length))
+  in
+  {
+    length;
+    sub_string =
+      (fun ~pos ~len ->
+        check pos len 1;
+        Typed_array.String.of_uint8Array (u8##subarray pos (pos + len)));
+    uint16s =
+      (fun ~pos ~len ->
+        check pos len 2;
+        base.uint16s ~pos:(off + pos) ~len);
+    int32s =
+      (fun ~pos ~len ->
+        check pos len 4;
+        base.int32s ~pos:(off + pos) ~len);
+    float32s =
+      (fun ~pos ~len ->
+        check pos len 4;
+        base.float32s ~pos:(off + pos) ~len);
+    float64s =
+      (fun ~pos ~len ->
+        check pos len 8;
+        base.float64s ~pos:(off + pos) ~len);
+  }
 
 (* A chunk's bytes (its own buffer): read, checked, kept. *)
 and receive st i (u8 : Typed_array.uint8Array Js.t) =
@@ -420,6 +473,7 @@ and receive st i (u8 : Typed_array.uint8Array Js.t) =
     st.reads <- st.reads + 1;
     if not st.map_ok then st.early <- st.early + 1;
     Int_tbl.remove st.loading i;
+    Int_tbl.remove st.retry i;
     Int_tbl.replace st.labels i l;
     st.clock <- st.clock + 1;
     Int_tbl.replace st.stamps i st.clock;
@@ -427,8 +481,7 @@ and receive st i (u8 : Typed_array.uint8Array Js.t) =
     evict st;
     schedule st
   in
-  let s = Typed_array.String.of_uint8Array u8 in
-  let src = Container.source_of_string s in
+  let src = u8_source u8 in
   (match Map_labels.stored_version src with
   | exception Container.Format_error msg -> failed msg
   | v when v = Map_labels.version_2 -> (
@@ -476,11 +529,8 @@ and fetch_net st (range : int Chunk_policy.range) =
   let fail r msg =
     if not r.over then begin
       finish_live st r;
-      List.iter
-        (fun i ->
-          Int_tbl.remove st.loading i;
-          back_off st i)
-        range.items;
+      List.iter (fun i -> Int_tbl.remove st.loading i) range.items;
+      back_off_many st range.items;
       post [ ("op", str "error"); ("msg", str msg) ];
       schedule st
     end
@@ -601,24 +651,39 @@ and fetch_net st (range : int Chunk_policy.range) =
         |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
             let status = resp##.status in
             if status <> 206 && status <> 200 then
-              Promise.reject
-                (Promise.error_of_exn
-                   (Failure (Printf.sprintf "%s: HTTP %d" st.data_url status)))
+              reject_msg (Printf.sprintf "%s: HTTP %d" st.data_url status)
             else Promise.map (fun b -> (b, status = 200)) resp##arrayBuffer)
         |> Promise.map (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
             if not r.over then begin
               finish_live st r;
-              st.fetched_bytes <- st.fetched_bytes +. float buf##.byteLength;
+              let blen = buf##.byteLength in
+              st.fetched_bytes <- st.fetched_bytes +. float blen;
               let base = if whole then 0. else range.first in
+              let bad = ref [] in
               List.iter
                 (fun i ->
                   let rc = Int_tbl.find st.records i in
-                  receive st i
-                    (new%js Typed_array.uint8Array_inBuffer
-                       buf
-                       (int_of_float (rc.offset -. base))
-                       rc.length))
+                  let pos = int_of_float (rc.offset -. base) in
+                  if pos < 0 || rc.length < 0 || pos + rc.length > blen then begin
+                    Int_tbl.remove st.loading i;
+                    bad := i :: !bad
+                  end
+                  else
+                    receive st i
+                      (new%js Typed_array.uint8Array_inBuffer buf pos rc.length))
                 range.items;
+              if not (List.is_empty !bad) then begin
+                back_off_many st !bad;
+                post
+                  [
+                    ("op", str "error");
+                    ( "msg",
+                      str
+                        (Printf.sprintf
+                           "%s: answer of %d bytes misses %d label chunk(s)"
+                           st.data_url blen (List.length !bad)) );
+                  ]
+              end;
               schedule st
             end)
         |> Promise.catch (fun e ->
