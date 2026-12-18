@@ -3,7 +3,84 @@ open Js_of_ocaml
 (* Vertex pulling: no vertex attribute. Vertex k of a batch belongs to segment
    u_first + k / 6, whose endpoints are points read from a texture (u_points, RG32F,
    power-of-two texels per row: mask + shift); k % 6 is one of the 6 corners of the two
-   triangles of its quad. *)
+   triangles of its quad. Dense [drawArrays] packs all vertices across full GPU SIMD
+   lanes (measured faster than 4-vertex [drawElementsInstanced] on both Intel Xe and
+   Pixel 8a Mali G715).
+
+   Two programs share the same VAO:
+   - [solid_vertex]/[solid_fragment]: plain solid round-cap strokes (mode 0, butt 0,
+     offset 0 — ~80-85% of strokes). Minimal VS (2 texelFetches, no u_last), 3 varying
+     floats, mediump FP16 distance/alpha, and NO discard (keeps Mali Early-Z / FPK
+     enabled).
+   - [vertex]/[fragment]: full stroke shader for bridges (butt), dashed lines, offset
+     strokes, and one-way arrows. *)
+let solid_vertex =
+  {|#version 300 es
+uniform highp sampler2D u_points;
+uniform int u_width_mask;
+uniform int u_width_shift;
+uniform int u_first;
+uniform vec2 u_centre;         // view centre, in the coordinates of the points
+uniform float u_ppu;           // device pixels per Mercator metre
+uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
+uniform mediump float u_half_width;  // device pixels
+uniform float u_depth;         // NDC z for depth testing against opaque fills
+out highp vec2 v_pos;          // position in the segment frame: along, across (pixels)
+flat out highp float v_len;    // segment length (pixels)
+const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
+vec2 point(int i) { return texelFetch(u_points, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy; }
+void main() {
+  int seg = u_first + gl_VertexID / 6;
+  int corner = corners[gl_VertexID % 6];
+  vec2 a = point(seg);
+  vec2 b = point(seg + 1);
+  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) {  // a break point: no segment
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_pos = vec2(0.0);
+    v_len = 0.0;
+    return;
+  }
+  vec2 pa = (a - u_centre) * u_ppu;
+  vec2 pb = (b - u_centre) * u_ppu;
+  float r = u_half_width + 1.5;
+  if (max(pa.x, pb.x) < -u_half_viewport.x - r || min(pa.x, pb.x) > u_half_viewport.x + r ||
+      max(pa.y, pb.y) < -u_half_viewport.y - r || min(pa.y, pb.y) > u_half_viewport.y + r) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_pos = vec2(0.0);
+    v_len = 0.0;
+    return;
+  }
+  vec2 d = pb - pa;
+  float len = length(d);
+  vec2 t = len > 1e-6 ? d / len : vec2(1.0, 0.0);
+  vec2 n = vec2(-t.y, t.x);
+  bool at_b = (corner & 1) == 1;
+  float side = (corner & 2) == 2 ? 1.0 : -1.0;
+  vec2 p = (at_b ? pb + t * r : pa - t * r) + n * (side * r);
+  v_pos = vec2(at_b ? len + r : -r, side * r);
+  v_len = len;
+  gl_Position = vec4(p / u_half_viewport, u_depth, 1.0);
+}
+|}
+
+let solid_fragment =
+  {|#version 300 es
+precision mediump float;
+in highp vec2 v_pos;
+flat in highp float v_len;
+uniform mediump vec4 u_colour;  // premultiplied
+uniform mediump float u_half_width;
+out mediump vec4 o_colour;
+void main() {
+  highp float ax = v_pos.x < 0.0 ? v_pos.x : (v_pos.x > v_len ? v_pos.x - v_len : 0.0);
+  mediump vec2 q = vec2(ax, v_pos.y);
+  mediump float d = length(q);
+  mediump float alpha = clamp(u_half_width + 0.5 - d, 0.0, 1.0)
+                      - clamp(0.5 - u_half_width - d, 0.0, 1.0);
+  o_colour = u_colour * alpha;
+}
+|}
+
 let vertex =
   {|#version 300 es
 uniform highp sampler2D u_points;
@@ -76,6 +153,16 @@ void main() {
   v_scale = 1.0;
   vec2 pa = (a - u_centre) * u_ppu;
   vec2 pb = (b - u_centre) * u_ppu;
+  float rc = u_half_width + 2.0 * abs(u_offset) + 2.5;
+  if (max(pa.x, pb.x) < -u_half_viewport.x - rc || min(pa.x, pb.x) > u_half_viewport.x + rc ||
+      max(pa.y, pb.y) < -u_half_viewport.y - rc || min(pa.y, pb.y) > u_half_viewport.y + rc) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_pos = vec2(0.0);
+    v_len = 0.0;
+    v_butt = vec2(0.0);
+    v_arrow = vec4(0.0);
+    return;
+  }
   vec2 d = pb - pa;
   float len = length(d);
   vec2 t = len > 1e-6 ? d / len : vec2(1.0, 0.0);
@@ -271,8 +358,34 @@ void main() {
 }
 |}
 
+type solid_prog = {
+  s_program : WebGL.program Js.t;
+  s_width_mask : int WebGL.uniformLocation Js.t;
+  s_width_shift : int WebGL.uniformLocation Js.t;
+  s_first : int WebGL.uniformLocation Js.t;
+  s_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
+  s_ppu : Js.number_t WebGL.uniformLocation Js.t;
+  s_half_viewport : [ `vec2 ] WebGL.uniformLocation Js.t;
+  s_half_width : Js.number_t WebGL.uniformLocation Js.t;
+  s_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+  s_depth : Js.number_t WebGL.uniformLocation Js.t;
+  mutable s_last_width : int;
+  mutable s_last_ppu : float;
+  mutable s_last_w : float;
+  mutable s_last_h : float;
+  mutable s_last_cx : float;
+  mutable s_last_cy : float;
+  mutable s_last_depth : float;
+  mutable s_last_r : float;
+  mutable s_last_g : float;
+  mutable s_last_b : float;
+  mutable s_last_a : float;
+  mutable s_last_half_width : float;
+}
+
 type t = {
   gl : Gl.ctx;
+  solid : solid_prog;
   program : WebGL.program Js.t;
   width_mask : int WebGL.uniformLocation Js.t;
   width_shift : int WebGL.uniformLocation Js.t;
@@ -298,11 +411,21 @@ type t = {
       (** RG32F, 1 x 1: on texture unit 1 when no distances are bound. *)
   mutable tex1_dirty : bool;
   vao : WebGL2.vertexArrayObject Js.t;
+  mutable active_prog : [ `None | `Solid | `Full ];
+  mutable cur_ppu : float;
+  mutable cur_w : float;
+  mutable cur_h : float;
+  mutable cur_width : int;
+  mutable cur_dist_width : int;
+  mutable cur_cx : float;
+  mutable cur_cy : float;
   mutable last_width : int;
   mutable last_dist_width : int;
   mutable last_ppu : float;
   mutable last_w : float;
   mutable last_h : float;
+  mutable last_cx : float;
+  mutable last_cy : float;
   mutable last_r : float;
   mutable last_g : float;
   mutable last_b : float;
@@ -333,6 +456,38 @@ let storage (gl : Gl.ctx) ~width ~capacity =
   tex
 
 let create (gl : Gl.ctx) =
+  let sp =
+    Gl.program gl ~name:"line solid" ~vertex:solid_vertex
+      ~fragment:solid_fragment
+  in
+  gl##useProgram sp;
+  gl##uniform1i (Gl.uniform gl sp "u_points") 0;
+  let solid =
+    {
+      s_program = sp;
+      s_width_mask = Gl.uniform gl sp "u_width_mask";
+      s_width_shift = Gl.uniform gl sp "u_width_shift";
+      s_first = Gl.uniform gl sp "u_first";
+      s_centre = Gl.uniform gl sp "u_centre";
+      s_ppu = Gl.uniform gl sp "u_ppu";
+      s_half_viewport = Gl.uniform gl sp "u_half_viewport";
+      s_half_width = Gl.uniform gl sp "u_half_width";
+      s_colour = Gl.uniform gl sp "u_colour";
+      s_depth = Gl.uniform gl sp "u_depth";
+      s_last_width = 0;
+      s_last_ppu = nan;
+      s_last_w = nan;
+      s_last_h = nan;
+      s_last_cx = nan;
+      s_last_cy = nan;
+      s_last_depth = 0.;
+      s_last_r = nan;
+      s_last_g = nan;
+      s_last_b = nan;
+      s_last_a = nan;
+      s_last_half_width = nan;
+    }
+  in
   let p = Gl.program gl ~name:"line" ~vertex ~fragment in
   let points = Gl.uniform gl p "u_points" in
   gl##useProgram p;
@@ -341,8 +496,10 @@ let create (gl : Gl.ctx) =
   gl##activeTexture gl##._TEXTURE1;
   let empty = storage gl ~width:1 ~capacity:1 in
   gl##activeTexture gl##._TEXTURE0;
+  let vao = gl##createVertexArray in
   {
     gl;
+    solid;
     program = p;
     width_mask = Gl.uniform gl p "u_width_mask";
     width_shift = Gl.uniform gl p "u_width_shift";
@@ -366,12 +523,22 @@ let create (gl : Gl.ctx) =
     last_depth = 0.;
     empty;
     tex1_dirty = true;
-    vao = gl##createVertexArray;
+    vao;
+    active_prog = `None;
+    cur_ppu = nan;
+    cur_w = nan;
+    cur_h = nan;
+    cur_width = 0;
+    cur_dist_width = 0;
+    cur_cx = nan;
+    cur_cy = nan;
     last_width = 0;
     last_dist_width = 0;
     last_ppu = nan;
     last_w = nan;
     last_h = nan;
+    last_cx = nan;
+    last_cy = nan;
     last_r = nan;
     last_g = nan;
     last_b = nan;
@@ -407,33 +574,22 @@ let invalidate_tex1 t = t.tex1_dirty <- true
 
 let use t ~ppu ~w ~h =
   let gl = t.gl in
-  gl##useProgram t.program;
   gl##bindVertexArray t.vao;
-  (* A texture on unit 1 whatever is drawn (the sampler is part of the program). *)
+  (* A texture on unit 1 whatever is drawn (the sampler is part of the full program). *)
   if t.tex1_dirty then begin
     gl##activeTexture gl##._TEXTURE1;
     gl##bindTexture gl##._TEXTURE_2D_ t.empty;
     t.tex1_dirty <- false
   end;
   gl##activeTexture gl##._TEXTURE0;
-  if ppu <>. t.last_ppu then begin
-    gl##uniform1f t.ppu (Js.float ppu);
-    t.last_ppu <- ppu
-  end;
-  if w <>. t.last_w || h <>. t.last_h then begin
-    gl##uniform2f t.half_viewport (Js.float (w /. 2.)) (Js.float (h /. 2.));
-    t.last_w <- w;
-    t.last_h <- h
-  end
+  t.cur_ppu <- ppu;
+  t.cur_w <- w;
+  t.cur_h <- h;
+  t.active_prog <- `None
 
 let bind_points t ~texture ~width =
-  let gl = t.gl in
-  gl##bindTexture gl##._TEXTURE_2D_ texture;
-  if width <> t.last_width then begin
-    gl##uniform1i t.width_mask (width - 1);
-    gl##uniform1i t.width_shift (width_shift width);
-    t.last_width <- width
-  end
+  t.gl##bindTexture t.gl##._TEXTURE_2D_ texture;
+  t.cur_width <- width
 
 let bind_distances t ~texture ~width =
   let gl = t.gl in
@@ -441,11 +597,7 @@ let bind_distances t ~texture ~width =
   gl##bindTexture gl##._TEXTURE_2D_ texture;
   t.tex1_dirty <- true;
   gl##activeTexture gl##._TEXTURE0;
-  if width <> t.last_dist_width then begin
-    gl##uniform1i t.dist_mask (width - 1);
-    gl##uniform1i t.dist_wshift (width_shift width);
-    t.last_dist_width <- width
-  end
+  t.cur_dist_width <- width
 
 (* The least power of 2 whose square holds [n] texels: a texture of [n] texels wastes
    less than a row of that width. *)
@@ -453,81 +605,165 @@ let distances_width n =
   let rec go w = if w * w >= n then w else go (2 * w) in
   go 1
 
-let set_centre t x y = t.gl##uniform2f t.centre (Js.float x) (Js.float y)
+let set_centre t x y =
+  t.cur_cx <- x;
+  t.cur_cy <- y
 
 type dash = { period : float; fraction : float; round : bool; fit : bool }
 
 let draw ?(butt = false) ?arrows ?dash ?(offset = 0.) ?(depth = 0.) t ~first
     ~count ~colour ~half_width =
   let gl = t.gl in
-  if depth <>. t.last_depth then begin
-    gl##uniform1f t.depth (Js.float depth);
-    t.last_depth <- depth
-  end;
-  if
-    colour.Map_format.Map_pack.r <>. t.last_r
-    || colour.g <>. t.last_g || colour.b <>. t.last_b || colour.a <>. t.last_a
+  if (not butt) && Option.is_none arrows && Option.is_none dash && offset =. 0.
   then begin
-    set_colour gl t.colour colour;
-    t.last_r <- colour.r;
-    t.last_g <- colour.g;
-    t.last_b <- colour.b;
-    t.last_a <- colour.a
-  end;
-  if offset <>. t.last_offset then begin
-    gl##uniform1f t.offset (Js.float offset);
-    t.last_offset <- offset
-  end;
-  let butt_i = if butt then 1 else 0 in
-  if butt_i <> t.last_butt then begin
-    gl##uniform1i t.butt butt_i;
-    t.last_butt <- butt_i
-  end;
-  (match (arrows, dash) with
-  | Some (spacing, dpr), _ ->
-      if t.last_mode <> 1 then begin
-        gl##uniform1i t.mode 1;
-        t.last_mode <- 1
-      end;
-      if spacing <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
-        gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr);
-        t.last_arrow_s <- spacing;
-        t.last_arrow_d <- dpr
-      end
-  | None, Some (d, shift) ->
-      if t.last_mode <> 2 then begin
-        gl##uniform1i t.mode 2;
-        t.last_mode <- 2
-      end;
-      if shift <> t.last_dist_shift then begin
-        gl##uniform1i t.dist_shift shift;
-        t.last_dist_shift <- shift
-      end;
-      let dr = if d.round then 1. else 0. and df = if d.fit then 1. else 0. in
-      if
-        d.period <>. t.last_dash_p
-        || d.fraction <>. t.last_dash_f
-        || dr <>. t.last_dash_r || df <>. t.last_dash_fit
-      then begin
-        gl##uniform4f t.dash (Js.float d.period) (Js.float d.fraction)
-          (Js.float dr) (Js.float df);
-        t.last_dash_p <- d.period;
-        t.last_dash_f <- d.fraction;
-        t.last_dash_r <- dr;
-        t.last_dash_fit <- df
-      end
-  | None, None ->
-      if t.last_mode <> 0 then begin
-        gl##uniform1i t.mode 0;
-        t.last_mode <- 0
-      end);
-  if half_width <>. t.last_half_width then begin
-    gl##uniform1f t.half_width (Js.float half_width);
-    t.last_half_width <- half_width
-  end;
-  gl##uniform1i t.first first;
-  gl##uniform1i t.last (first + count - 1);
-  gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))
+    let s = t.solid in
+    if t.active_prog != `Solid then begin
+      gl##useProgram s.s_program;
+      t.active_prog <- `Solid
+    end;
+    if t.cur_ppu <>. s.s_last_ppu then begin
+      gl##uniform1f s.s_ppu (Js.float t.cur_ppu);
+      s.s_last_ppu <- t.cur_ppu
+    end;
+    if t.cur_w <>. s.s_last_w || t.cur_h <>. s.s_last_h then begin
+      gl##uniform2f s.s_half_viewport
+        (Js.float (t.cur_w /. 2.))
+        (Js.float (t.cur_h /. 2.));
+      s.s_last_w <- t.cur_w;
+      s.s_last_h <- t.cur_h
+    end;
+    if t.cur_width <> s.s_last_width then begin
+      gl##uniform1i s.s_width_mask (t.cur_width - 1);
+      gl##uniform1i s.s_width_shift (width_shift t.cur_width);
+      s.s_last_width <- t.cur_width
+    end;
+    if t.cur_cx <>. s.s_last_cx || t.cur_cy <>. s.s_last_cy then begin
+      gl##uniform2f s.s_centre (Js.float t.cur_cx) (Js.float t.cur_cy);
+      s.s_last_cx <- t.cur_cx;
+      s.s_last_cy <- t.cur_cy
+    end;
+    if depth <>. s.s_last_depth then begin
+      gl##uniform1f s.s_depth (Js.float depth);
+      s.s_last_depth <- depth
+    end;
+    if
+      colour.Map_format.Map_pack.r <>. s.s_last_r
+      || colour.g <>. s.s_last_g || colour.b <>. s.s_last_b
+      || colour.a <>. s.s_last_a
+    then begin
+      set_colour gl s.s_colour colour;
+      s.s_last_r <- colour.r;
+      s.s_last_g <- colour.g;
+      s.s_last_b <- colour.b;
+      s.s_last_a <- colour.a
+    end;
+    if half_width <>. s.s_last_half_width then begin
+      gl##uniform1f s.s_half_width (Js.float half_width);
+      s.s_last_half_width <- half_width
+    end;
+    gl##uniform1i s.s_first first;
+    gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))
+  end
+  else begin
+    if t.active_prog != `Full then begin
+      gl##useProgram t.program;
+      t.active_prog <- `Full
+    end;
+    if t.cur_ppu <>. t.last_ppu then begin
+      gl##uniform1f t.ppu (Js.float t.cur_ppu);
+      t.last_ppu <- t.cur_ppu
+    end;
+    if t.cur_w <>. t.last_w || t.cur_h <>. t.last_h then begin
+      gl##uniform2f t.half_viewport
+        (Js.float (t.cur_w /. 2.))
+        (Js.float (t.cur_h /. 2.));
+      t.last_w <- t.cur_w;
+      t.last_h <- t.cur_h
+    end;
+    if t.cur_width <> t.last_width then begin
+      gl##uniform1i t.width_mask (t.cur_width - 1);
+      gl##uniform1i t.width_shift (width_shift t.cur_width);
+      t.last_width <- t.cur_width
+    end;
+    if t.cur_cx <>. t.last_cx || t.cur_cy <>. t.last_cy then begin
+      gl##uniform2f t.centre (Js.float t.cur_cx) (Js.float t.cur_cy);
+      t.last_cx <- t.cur_cx;
+      t.last_cy <- t.cur_cy
+    end;
+    if depth <>. t.last_depth then begin
+      gl##uniform1f t.depth (Js.float depth);
+      t.last_depth <- depth
+    end;
+    if
+      colour.Map_format.Map_pack.r <>. t.last_r
+      || colour.g <>. t.last_g || colour.b <>. t.last_b || colour.a <>. t.last_a
+    then begin
+      set_colour gl t.colour colour;
+      t.last_r <- colour.r;
+      t.last_g <- colour.g;
+      t.last_b <- colour.b;
+      t.last_a <- colour.a
+    end;
+    if offset <>. t.last_offset then begin
+      gl##uniform1f t.offset (Js.float offset);
+      t.last_offset <- offset
+    end;
+    let butt_i = if butt then 1 else 0 in
+    if butt_i <> t.last_butt then begin
+      gl##uniform1i t.butt butt_i;
+      t.last_butt <- butt_i
+    end;
+    (match (arrows, dash) with
+    | Some (spacing, dpr), _ ->
+        if t.last_mode <> 1 then begin
+          gl##uniform1i t.mode 1;
+          t.last_mode <- 1
+        end;
+        if spacing <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
+          gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr);
+          t.last_arrow_s <- spacing;
+          t.last_arrow_d <- dpr
+        end
+    | None, Some (d, shift) ->
+        if t.cur_dist_width <> t.last_dist_width then begin
+          gl##uniform1i t.dist_mask (t.cur_dist_width - 1);
+          gl##uniform1i t.dist_wshift (width_shift t.cur_dist_width);
+          t.last_dist_width <- t.cur_dist_width
+        end;
+        if t.last_mode <> 2 then begin
+          gl##uniform1i t.mode 2;
+          t.last_mode <- 2
+        end;
+        if shift <> t.last_dist_shift then begin
+          gl##uniform1i t.dist_shift shift;
+          t.last_dist_shift <- shift
+        end;
+        let dr = if d.round then 1. else 0. and df = if d.fit then 1. else 0. in
+        if
+          d.period <>. t.last_dash_p
+          || d.fraction <>. t.last_dash_f
+          || dr <>. t.last_dash_r || df <>. t.last_dash_fit
+        then begin
+          gl##uniform4f t.dash (Js.float d.period) (Js.float d.fraction)
+            (Js.float dr) (Js.float df);
+          t.last_dash_p <- d.period;
+          t.last_dash_f <- d.fraction;
+          t.last_dash_r <- dr;
+          t.last_dash_fit <- df
+        end
+    | None, None ->
+        if t.last_mode <> 0 then begin
+          gl##uniform1i t.mode 0;
+          t.last_mode <- 0
+        end);
+    if half_width <>. t.last_half_width then begin
+      gl##uniform1f t.half_width (Js.float half_width);
+      t.last_half_width <- half_width
+    end;
+    gl##uniform1i t.first first;
+    gl##uniform1i t.last (first + count - 1);
+    gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))
+  end
 
 (* ---- Points textures ---- *)
 

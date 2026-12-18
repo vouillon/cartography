@@ -15,7 +15,15 @@ Tracking list of remaining rendering, shader, performance, and test-coverage ite
 
 ## 2. Medium-Priority Rendering & Geometry Improvements
 
-### 2.1 Cross-chunk batching for `Segments` (lines)
+### 2.1 Skip redundant chunk binds & `Pattern` group bbox culling
+- **Files:** `web/line_program.ml`, `web/chunk_renderer.ml`
+- **Approach:** Cache the bound points texture/centre in `Line_program` across consecutive draws of the same chunk; compute tight bboxes for `Pattern` triangle groups at upload to cull off-screen pattern polygons on perimeter chunks; optionally use `WEBGL_multi_draw` for multi-range bridge-split `Segments` within a chunk.
+
+### 2.2 Evaluate `msaa=0` at high DPR (≥ 2.5)
+- **Files:** `web/gl.ml`, `web/main.ml`
+- **Why:** `Line_program` and `Label_layer` are already analytically antialiased; at DPR `2.625` (`1079×1922`), 4× MSAA processes 8.3M samples/frame mainly for polygon edges and bridge butt-caps. Worth testing visual quality vs GPU savings on Pixel 8a with `?msaa=0`.
+
+### 2.3 Cross-chunk batching for `Segments` (lines)
 - **Files:** `web/chunk_renderer.ml`, `web/line_program.ml`
 - **Why:** Even with per-chunk opaque fill batching in place, street-zoom views (z16–z18) spend most draw calls on road/casing/inline/arrow `Segments` across chunks.
 - **Approach:** Pool chunk point data into shared fixed-size `RG32F` texture atlases or a `TEXTURE_2D_ARRAY` (with per-chunk slot/origin in a UBO) so `WEBGL_multi_draw` + `gl_DrawID` can merge line draws *across* chunks as well. Higher complexity (free-list / fragmentation management); evaluate only if profiling shows `Segments` draw calls bottlenecking mobile frames.
@@ -41,4 +49,5 @@ Tracking list of remaining rendering, shader, performance, and test-coverage ite
 - `63d4eff` — `Relief.contours` tile-keyed pan cache, guarded `Chunk_loader` stale timers, `Line_program` `TEXTURE1` dirty tracking, precomputed `Chunk_renderer` layer runs, default `chunkbudget` 16 → 8 ms.
 - `1c0ce0a` — Promoted `labelworker=1` to default for chunked maps (`labelworker=0` escape hatch, automatic fallback preserved); guarded `Label_remote.schedule_watch` and speculative `"images"` offers against triggering idle redraws.
 - `4c74507` — Depth-buffered front-to-back opaque fill pass with `WEBGL_multi_draw` (`gl_DrawID`) fast path and chunk-outer fallback (`?depth=0`, `?multidraw=0`), depth-tested translucent fills/patterns/strokes (`Line_program` `u_depth`); pixel-identical (`0` differing pixels across v6/v13 Paris, Luxembourg, and Liechtenstein+relief), −13–49% draw calls, and −6–10% GPU time on Pixel 8a (`paris-mid`, `paris-city`).
-- `group culling + v13 test map` — Refreshed local `web/data/luxembourg.*` to manifest v13 (all suites in `chunks.sh` and `smoke.sh` now exit `0`); added per-chunk run-presence bitmasks (`layered_mask` / `flat_mask` ORed into `pass_mask`), upload-time tight `Segments` group bounding-box culling, and a zero-alloc single-layer `Segments` fast path in `Chunk_renderer` (−14–48% additional draw calls and −22% GPU time on Pixel 8a `paris-street`, pushing `paris-mid` to `8.11 ms`).
+- `9a71ff8` — Refreshed local `web/data/luxembourg.*` to manifest v13 (all suites in `chunks.sh` and `smoke.sh` now exit `0`); added per-chunk run-presence bitmasks (`layered_mask` / `flat_mask` ORed into `pass_mask`), upload-time tight `Segments` group bounding-box culling, and a zero-alloc single-layer `Segments` fast path in `Chunk_renderer` (−14–48% additional draw calls and −22% GPU time on Pixel 8a `paris-street`, pushing `paris-mid` to `8.11 ms`).
+- `solid line shader + VS culling` — Dedicated `solid` stroke shader in `Line_program` (no `discard` so Mali Early-Z / FPK stay enabled, `mediump` FP16 distance/alpha, 3 varying floats, 2 `texelFetch`es, no `u_last`) + VS screen-space segment culling with dense `drawArrays` (4-vertex `drawElementsInstanced` was benchmarked on Intel Xe and Pixel 8a Mali G715 and rejected due to underfilled SIMD vertex lanes). Pushed Pixel 8a `paris-mid` to `7.85 / 9.96 ms`, `paris-city` p95 to `7.77 ms`, `paris-street` to `3.39 ms`, `paris-pan` to `2.99 ms`, `lux-city` to `4.10 ms`.
