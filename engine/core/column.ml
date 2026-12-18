@@ -761,6 +761,25 @@ module Builder = struct
   let add_int_array (b : int list t) (arr : int array) =
     add_int_subarray b arr ~pos:0 ~len:(Array.length arr)
 
+  let add_float_array (b : float list t) (arr : float array) =
+    reserve_valid b;
+    let n = b.length in
+    let (Lists s) = b.store in
+    let (Floats vs) = s.values.store in
+    let len = Array.length arr in
+    let base = s.values.length in
+    if len > 0 then begin
+      let buf = grow_f64 vs.buf (base + len) in
+      vs.buf <- buf;
+      for k = 0 to len - 1 do
+        A.unsafe_set buf (base + k) (Array.unsafe_get arr k)
+      done;
+      s.values.length <- base + len
+    end;
+    s.offsets <- grow_i64 s.offsets (n + 2);
+    A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + len));
+    b.length <- n + 1
+
   let add_null (type a) (b : a t) =
     reserve b ~valid:false;
     let n = b.length in
@@ -1042,6 +1061,24 @@ module Builder = struct
 
   (* One row: the common case of gathers and [Record.copy_from], without the range
      machinery of [append]. *)
+  let add_list_from_column (b : 'a list t) (c : 'a column) ~pos ~len =
+    reserve_valid b;
+    let n = b.length in
+    let (Lists s) = b.store in
+    if len > 0 then append s.values c ~pos ~len;
+    s.offsets <- grow_i64 s.offsets (n + 2);
+    A.unsafe_set s.offsets (n + 1) (Int64.of_int s.values.length);
+    b.length <- n + 1
+
+  let add_list_from_rows (b : 'a list t) (c : 'a column) rows len =
+    reserve_valid b;
+    let n = b.length in
+    let (Lists s) = b.store in
+    if len > 0 then append_rows s.values c rows len;
+    s.offsets <- grow_i64 s.offsets (n + 2);
+    A.unsafe_set s.offsets (n + 1) (Int64.of_int s.values.length);
+    b.length <- n + 1
+
   let add_from : type a. a t -> a column -> int -> unit =
    fun b c i ->
     if i < 0 || i >= c.length then invalid_arg "Builder.add_from";

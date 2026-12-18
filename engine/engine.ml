@@ -197,6 +197,9 @@ module Record = struct
   let set_int_subarray r e arr pos len =
     P.Expr.record_set_int_subarray r e arr pos len
 
+  let set_float_array r e arr = P.Expr.record_set_float_array r e arr
+  let set_slice_as_list r e s = P.Expr.record_set_slice_as_list r e s
+
   let copy_from r e s row = P.Expr.record_set_from_slice r e s row
 end
 

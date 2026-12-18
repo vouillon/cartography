@@ -90,7 +90,11 @@ and record_out = {
   slots : slot array;
 }
 
-and slot = Unset | Set : 'a Type.t * 'a -> slot
+and slot =
+  | Unset
+  | Set : 'a Type.t * 'a -> slot
+  | Set_float_array : float array -> slot
+  | Set_slice_list : Slice.any -> slot
 
 and _ win =
   | Index : int win
@@ -453,6 +457,47 @@ let record_set_int_subarray (out : record_out) (e : int list t)
 let record_set_int_array (out : record_out) (e : int list t) (arr : int array) =
   record_set_int_subarray out e arr 0 (Array.length arr)
 
+let record_set_float_array (out : record_out) (e : float list t)
+    (arr : float array) =
+  match e with
+  | Column c
+    when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
+      let idx = c.index in
+      Array.unsafe_set out.slots idx (Set_float_array arr);
+      Array.unsafe_set out.tags idx 7
+  | _ -> (
+      let name, k = find_field_index ~fn:"Record.set_float_array" out e in
+      let (Type.Any declared) = snd (Array.unsafe_get out.fields k) in
+      match Type.equal (Type.List Type.Float) declared with
+      | None ->
+          Error.fail
+            "Record.set_float_array (%s): %s has type %s, used as float list"
+            out.out_name name (Type.to_string declared)
+      | Some Equal ->
+          Array.unsafe_set out.slots k (Set_float_array arr);
+          Array.unsafe_set out.tags k 7)
+
+let record_set_slice_as_list (type a) (out : record_out) (e : a list t)
+    (slice : a Slice.t) =
+  match e with
+  | Column c
+    when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
+      let idx = c.index in
+      Array.unsafe_set out.slots idx (Set_slice_list (Slice.Any slice));
+      Array.unsafe_set out.tags idx 7
+  | _ -> (
+      let name, k = find_field_index ~fn:"Record.set_slice_as_list" out e in
+      let (Type.Any declared) = snd (Array.unsafe_get out.fields k) in
+      match Type.equal (Type.List (Slice.ty slice)) declared with
+      | None ->
+          Error.fail
+            "Record.set_slice_as_list (%s): %s has type %s, used as %s"
+            out.out_name name (Type.to_string declared)
+            (Type.to_string (Type.List (Slice.ty slice)))
+      | Some Equal ->
+          Array.unsafe_set out.slots k (Set_slice_list (Slice.Any slice));
+          Array.unsafe_set out.tags k 7)
+
 let record_set_from_slice (type a) (out : record_out) (e : a t)
     (slice : a Slice.t) (row : int) =
   let col = Slice.column slice and phys = Slice.physical slice row in
@@ -554,6 +599,11 @@ let make_slot_writer (type a) ~clear_tag (out : record_out) (k : int)
               match Type.equal ty' (Type.List Type.Int) with
               | Some Equal -> Column.Builder.add bld v
               | None -> assert false)
+          | Set_slice_list (Slice.Any s) -> (
+              match Type.equal (Slice.ty s) Type.Int with
+              | Some Equal -> Slice.append_as_list bld s
+              | None -> assert false)
+          | Set_float_array _ -> assert false
           | Unset -> Column.Builder.add_null bld)
   | _ -> (
       let slots = out.slots in
@@ -567,6 +617,14 @@ let make_slot_writer (type a) ~clear_tag (out : record_out) (k : int)
           | Set (ty', v) -> (
               match Type.equal ty' ty with
               | Some Equal -> Column.Builder.add bld v
+              | None -> assert false)
+          | Set_float_array arr -> (
+              match Type.equal (Type.List Type.Float) ty with
+              | Some Equal -> Column.Builder.add_float_array bld arr
+              | None -> assert false)
+          | Set_slice_list (Slice.Any s) -> (
+              match Type.equal (Type.List (Slice.ty s)) ty with
+              | Some Equal -> Slice.append_as_list bld s
               | None -> assert false)
           | Unset -> Column.Builder.add_null bld)
 
@@ -639,6 +697,11 @@ let copy_slot_to_builder (type a) (out : record_out) (k : int)
               match Type.equal ty' (Type.List Type.Int) with
               | Some Equal -> Column.Builder.add bld v
               | None -> assert false)
+          | Set_slice_list (Slice.Any s) -> (
+              match Type.equal (Slice.ty s) Type.Int with
+              | Some Equal -> Slice.append_as_list bld s
+              | None -> assert false)
+          | Set_float_array _ -> assert false
           | Unset -> Column.Builder.add_null bld)
     | ty -> (
         if t = 6 then
@@ -653,5 +716,13 @@ let copy_slot_to_builder (type a) (out : record_out) (k : int)
           | Set (ty', v) -> (
               match Type.equal ty' ty with
               | Some Equal -> Column.Builder.add bld v
+              | None -> assert false)
+          | Set_float_array arr -> (
+              match Type.equal (Type.List Type.Float) ty with
+              | Some Equal -> Column.Builder.add_float_array bld arr
+              | None -> assert false)
+          | Set_slice_list (Slice.Any s) -> (
+              match Type.equal (Type.List (Slice.ty s)) ty with
+              | Some Equal -> Slice.append_as_list bld s
               | None -> assert false)
           | Unset -> Column.Builder.add_null bld)

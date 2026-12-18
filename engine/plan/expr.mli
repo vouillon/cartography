@@ -112,7 +112,11 @@ and record_out = {
     Primitives are staged in unboxed/immediate arrays to avoid per-field
     allocations and write barriers. *)
 
-and slot = Unset | Set : 'a Type.t * 'a -> slot
+and slot =
+  | Unset
+  | Set : 'a Type.t * 'a -> slot
+  | Set_float_array : float array -> slot
+  | Set_slice_list : Slice.any -> slot
 
 (** Window functions: computed for each row from the rows of its partition, in
     the window's order (see [Q.window]). *)
@@ -182,6 +186,14 @@ val record_set_int_subarray :
   record_out -> int list t -> int array -> int -> int -> unit
 (** Sets an [int list] field directly from an [int array], avoiding intermediate
     lists. *)
+
+val record_set_float_array : record_out -> float list t -> float array -> unit
+(** Sets a [float list] field directly from a [float array], avoiding
+    intermediate lists. *)
+
+val record_set_slice_as_list : record_out -> 'a list t -> 'a Slice.t -> unit
+(** Sets an ['a list] field directly from an ['a Slice.t], copying buffers in
+    bulk without intermediate OCaml lists or string allocations. *)
 
 val record_set_from_slice : record_out -> 'a t -> 'a Slice.t -> int -> unit
 (** Copies row [k] of a slice directly into an output column without

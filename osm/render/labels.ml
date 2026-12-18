@@ -485,41 +485,27 @@ let places (t : Build.tables) =
         and lon_c = c Place_row.lon
         and lat_c = c Place_row.lat in
         let ng = Group.length g in
-        let cls_arr = Array.make ng 0 in
-        let pr_arr = Array.make ng 0 in
-        let id_arr = Array.make ng 0 in
-        let lon_arr = Array.make ng 0 in
-        let lat_arr = Array.make ng 0 in
         let ps =
           Array.init ng (fun i ->
-              let id = Slice.get ids i in
-              let p = Slice.get pr i in
-              let lo = Slice.get lon_c i in
-              let la = Slice.get lat_c i in
-              Array.unsafe_set cls_arr i (Slice.get cls_c i);
-              Array.unsafe_set pr_arr i p;
-              Array.unsafe_set id_arr i id;
-              Array.unsafe_set lon_arr i lo;
-              Array.unsafe_set lat_arr i la;
               {
-                id;
-                priority = p;
+                id = Slice.get ids i;
+                priority = Slice.get pr i;
                 floor = Slice.get fl i;
                 latest = Slice.get mz i;
                 until = Slice.get xz i;
-                x = float lo *. unit_m;
-                y = Mercator.y_of_lat (deg la);
+                x = float (Slice.get lon_c i) *. unit_m;
+                y = Mercator.y_of_lat (deg (Slice.get lat_c i));
               })
         in
         let z = isolate ps in
-        Record.set_int_array o Isolation.cls cls_arr;
-        Record.set_int_array o Isolation.priority pr_arr;
-        Record.set o Isolation.min_zoom (Array.to_list z);
-        Record.set o Isolation.max_zoom (List.init ng (Slice.get xz));
-        Record.set o Isolation.text (List.init ng (Slice.get text_c));
-        Record.set_int_array o Isolation.osm_id id_arr;
-        Record.set_int_array o Isolation.lon lon_arr;
-        Record.set_int_array o Isolation.lat lat_arr)
+        Record.set_slice_as_list o Isolation.cls cls_c;
+        Record.set_slice_as_list o Isolation.priority pr;
+        Record.set_float_array o Isolation.min_zoom z;
+        Record.set_slice_as_list o Isolation.max_zoom xz;
+        Record.set_slice_as_list o Isolation.text text_c;
+        Record.set_slice_as_list o Isolation.osm_id ids;
+        Record.set_slice_as_list o Isolation.lon lon_c;
+        Record.set_slice_as_list o Isolation.lat lat_c)
   in
   let u_cls = col ~ty:Type.int "cls"
   and u_priority = col ~ty:Type.int "priority"

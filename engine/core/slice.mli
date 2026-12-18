@@ -40,6 +40,10 @@ val int_list_min_max_opt : int list t -> int -> (int * int) option
 val to_list : 'a t -> 'a list
 (** @raise Invalid_argument if a value is null. *)
 
+val append_as_list : 'a list Column.Builder.t -> 'a t -> unit
+(** Appends all elements of the slice as a single list row into the builder,
+    copying buffers in bulk without intermediate OCaml lists. *)
+
 val column_and_row : 'a t -> int -> 'a Column.t * int
 (** Underlying column and physical row index for row [k].
     @raise Invalid_argument if [k] is out of bounds. *)

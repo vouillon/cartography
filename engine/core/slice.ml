@@ -53,6 +53,23 @@ let int_list_min_max_opt (s : int list t) k =
   Column.int_list_min_max_opt s.column (physical s k)
 
 let to_list s = List.init (length s) (get s)
+
+let append_as_list (bld : 'a list Column.Builder.t) (s : 'a t) =
+  match s.batch with
+  | None ->
+      Column.Builder.add_list_from_column bld s.column ~pos:s.pos ~len:s.len
+  | Some b -> (
+      match b.Batch.selection with
+      | None ->
+          Column.Builder.add_list_from_column bld s.column ~pos:0 ~len:s.len
+      | Some sel ->
+          let n = s.len in
+          let rows =
+            Array.init n (fun k ->
+                Int32.to_int (Bigarray.Array1.unsafe_get sel k))
+          in
+          Column.Builder.add_list_from_rows bld s.column rows n)
+
 let column_and_row s k = (s.column, physical s k)
 
 module Int = struct

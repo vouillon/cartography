@@ -189,6 +189,15 @@ module Builder : sig
   val add_string : string t -> string -> unit
   val add_int_array : int list t -> int array -> unit
   val add_int_subarray : int list t -> int array -> pos:int -> len:int -> unit
+  val add_float_array : float list t -> float array -> unit
+
+  val add_list_from_column : 'a list t -> 'a column -> pos:int -> len:int -> unit
+  (** Appends rows [\[pos, pos + len)] of a column as one list row, copying
+      buffers in bulk. *)
+
+  val add_list_from_rows : 'a list t -> 'a column -> int array -> int -> unit
+  (** Appends the given physical row indices of a column as one list row. *)
+
   val add_null : _ t -> unit
 
   val add_from : 'a t -> 'a column -> int -> unit
