@@ -55,10 +55,43 @@ let lead_validity ~n ~(starts : B.uint8s) ~last_ends ~(a_val : B.uint8s option)
   in
   if null_init || null_last then Some v else None
 
+let is_all_index (funcs : Rexpr.any_win array) =
+  Array.length funcs > 0
+  && Array.for_all
+       (function Rexpr.Any_win Rexpr.Index -> true | _ -> false)
+       funcs
+
+let fill_index_batch ~base ~nfuncs (b : Batch.t) =
+  let b = if Option.is_none b.selection then b else Keys.compact b in
+  let n = b.length in
+  let out = B.create B.int64 n in
+  for i = 0 to n - 1 do
+    A.unsafe_set out i (Int64.of_int (base + i))
+  done;
+  let col = Column.Any (Column.of_ints out) in
+  {
+    Batch.length = n;
+    columns = Array.append b.columns (Array.make nfuncs col);
+    selection = None;
+  }
+
 (* Input sorted by partition, then by the window's order. Each batch is held back until
    the first row of the next one is known, which tells whether its last row ends a
    partition and gives [lead] its value. *)
 let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
+  if List.is_empty within && is_all_index funcs then begin
+    let counter = ref 0 and nfuncs = Array.length funcs in
+    let push (b : Batch.t) =
+      let n = Batch.rows b in
+      if n > 0 then begin
+        let base = !counter in
+        counter := base + n;
+        sink.push (fill_index_batch ~base ~nfuncs b)
+      end
+    in
+    { Sink.push; finish = sink.finish }
+  end
+  else begin
   (* State carried from row to row, across batches. *)
   let counters = Array.make (Array.length funcs) 0 in
   let previous = ref None (* the last emitted batch *) in
@@ -327,3 +360,4 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
     sink.finish ()
   in
   { Sink.push; finish }
+  end

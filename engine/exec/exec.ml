@@ -430,11 +430,15 @@ let rec leading_stages = function
   | Row (Physical.Filter p) :: rest -> p :: leading_stages rest
   | _ -> []
 
-(* A join among the streaming operators above the source of [p]. *)
-let rec has_join (p : Physical.t) =
+(* A join or compute-heavy stage ([Flat_map] or [Project] calling a user function such as
+   [Spatial.Hilbert.expr]) among the streaming operators above the source of [p]. *)
+let rec has_join_or_compute (p : Physical.t) =
   match (p.op, p.inputs) with
-  | (Physical.Filter _ | Physical.Project _ | Physical.Flat_map _), [ input ] ->
-      has_join input
+  | Physical.Flat_map _, [ _ ] -> true
+  | Physical.Project exprs, [ input ] ->
+      Array.exists (function Rexpr.Any (Rexpr.Func _) -> true | _ -> false) exprs
+      || has_join_or_compute input
+  | Physical.Filter _, [ input ] -> has_join_or_compute input
   | (Physical.Merge_join _ | Physical.Lookup_join _), [ _; _ ] -> true
   | _ -> false
 
@@ -470,7 +474,7 @@ let rec run_ctx ctx (p : Physical.t) sink =
   | ( ( Physical.Filter _ | Physical.Project _ | Physical.Flat_map _
       | Physical.Merge_join _ | Physical.Lookup_join _ ),
       _ )
-    when Engine_pool.Pool.parallel () && has_join p ->
+    when Engine_pool.Pool.parallel () && has_join_or_compute p ->
       run_pipeline ctx p sink
   | _ -> run_sequential ctx p sink
 
@@ -693,9 +697,9 @@ and run_sequential ctx (p : Physical.t) sink =
          else make ~prime:None sink)
   | Physical.Distinct, [ input ] -> run_ctx ctx input (distinct sink)
   | Physical.Window { within; funcs; _ }, [ input ] ->
-      run_ctx ctx input
-        (if (not (List.is_empty within)) && Engine_pool.Pool.parallel () then
-           Chunked.sink ~scratch:ctx.scratch ~keys:within
+      if (not (List.is_empty within)) && Engine_pool.Pool.parallel () then
+        run_ctx ctx input
+          (Chunked.sink ~scratch:ctx.scratch ~keys:within
              ~columns:
                (within
                @ List.concat_map
@@ -705,8 +709,45 @@ and run_sequential ctx (p : Physical.t) sink =
                      | _ -> [])
                    (Array.to_list funcs))
              ~make:(fun ~prime:_ sink -> Window_op.window within funcs sink)
-             sink
-         else Window_op.window within funcs sink)
+             sink)
+      else if
+        List.is_empty within && Engine_pool.Pool.parallel ()
+        && Window_op.is_all_index funcs
+      then begin
+        (* Global [Win.index]: assign exact monotonic offsets in O(1) and fill index
+           columns (and compact any selection) in parallel across an ordered window. *)
+        let counter = ref 0 and nfuncs = Array.length funcs in
+        let max_q = 2 * Engine_pool.Pool.domains () in
+        let q = Queue.create () in
+        let drain_to k =
+          while Queue.length q > k do
+            sink.push (Engine_pool.Pool.await (Queue.pop q))
+          done
+        in
+        let push (b : Batch.t) =
+          let n = Batch.rows b in
+          if n > 0 then begin
+            let base = !counter in
+            counter := base + n;
+            Queue.push
+              (Engine_pool.Pool.async (fun () ->
+                   Window_op.fill_index_batch ~base ~nfuncs b))
+              q;
+            drain_to max_q
+          end
+        in
+        let finish () =
+          drain_to 0;
+          sink.finish ()
+        in
+        Fun.protect
+          ~finally:(fun () ->
+            while not (Queue.is_empty q) do
+              try ignore (Engine_pool.Pool.await (Queue.pop q)) with _ -> ()
+            done)
+          (fun () -> run_ctx ctx input { Sink.push; finish })
+      end
+      else run_ctx ctx input (Window_op.window within funcs sink)
   | Physical.Limit n, [ input ] ->
       (* Stops the input once [n] rows have gone through. *)
       let exception Done in

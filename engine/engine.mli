@@ -1139,4 +1139,8 @@ module Db : sig
 
   val dictionary_info : t -> int * int
   (** Strings and bytes on disk of the database dictionary. *)
+
+  val pre_intern : t -> Column.dictionary -> unit
+  (** Lock-free parallel pre-interning of an exclusively-owned dictionary against the
+      database dictionary's frozen hot-prefix snapshot. *)
 end

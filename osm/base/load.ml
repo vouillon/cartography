@@ -273,7 +273,7 @@ type prepared = {
     (Table.values list * Table.values list * Table.values list) option;
 }
 
-let prepare_block (b : Block.t) =
+let prepare_block ?pre_intern (b : Block.t) =
   let has_strings =
     A.dim b.nodes.tags.keys > 0
     || A.dim b.ways.tags.keys > 0
@@ -281,8 +281,11 @@ let prepare_block (b : Block.t) =
     || A.dim b.relations.member_roles > 0
   in
   let dict =
-    if has_strings then
-      Column.packed_dictionary b.strings.data b.strings.offsets
+    if has_strings then begin
+      let d = Column.packed_dictionary b.strings.data b.strings.offsets in
+      Option.iter (fun f -> f d) pre_intern;
+      d
+    end
     else empty_dict
   in
   let p_nodes =
@@ -454,7 +457,7 @@ let stats_of header blocks w =
    domain so dictionary interning and tag table encoding overlap with PBF reading,
    decoding, and the int-only tables ([nodes], [ways], [way_nodes], [relations]) without
    head-of-line blocking behind the PBF decode pool queue. *)
-let read_blocks ?domains ~check file w =
+let read_blocks ?domains ~db ~check file w =
   Osm_pbf.Reader.with_file file (fun reader ->
       let header = Osm_pbf.Reader.header reader in
       let order = Osm_pbf.Order.create () and blocks = ref 0 in
@@ -484,7 +487,7 @@ let read_blocks ?domains ~check file w =
           let str_not_empty = Condition.create () in
           let str_not_full = Condition.create () in
           let str_queue : (unit -> unit) Queue.t = Queue.create () in
-          let str_cap = 8 in
+          let str_cap = max 16 (2 * d) in
           let str_done = ref false in
           let str_err : (exn * Printexc.raw_backtrace) option ref = ref None in
           let str_worker () =
@@ -577,11 +580,12 @@ let read_blocks ?domains ~check file w =
           in
           try
             if use_pool then begin
+              let pre_intern = Db.pre_intern db in
               (try
                  Osm_pbf.Reader.map_with
                    ~window:((2 * pool_d) + 2)
                    ~async:Engine_pool.Pool.async ~await:Engine_pool.Pool.await
-                   reader prepare_block consume
+                   reader (prepare_block ~pre_intern) consume
                with e ->
                  let bt = Printexc.get_raw_backtrace () in
                  finish_str ~abort:true;
@@ -630,7 +634,7 @@ let load_unsorted ?domains db file =
   in
   Fun.protect ~finally:drop_staging (fun () ->
       let header, blocks =
-        read_blocks ?domains ~check:false file (create_writers ~staged:true db)
+        read_blocks ?domains ~db ~check:false file (create_writers ~staged:true db)
       in
       let w = create_writers db in
       (try
@@ -657,7 +661,7 @@ let load_unsorted ?domains db file =
 let load ?domains db file =
   Config.set_memory_budget (Config.memory_budget ());
   let w = create_writers db in
-  match read_blocks ?domains ~check:true file w with
+  match read_blocks ?domains ~db ~check:true file w with
   | header, blocks ->
       write_header db header;
       stats_of header blocks w

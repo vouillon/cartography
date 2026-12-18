@@ -45,6 +45,12 @@ val can_defer_intern : dst:t -> src:t -> bool
     subsequent {!remap_codes} calls run lock-free in parallel without touching
     [dst.lock]. *)
 
+val pre_intern : dst:t -> src:t -> unit
+(** Lock-free parallel pre-interning: probes [src]'s strings against [dst]'s latest
+    frozen hot-prefix snapshot and populates hits in [src]'s cached remap table without
+    acquiring [dst.lock] or modifying [dst]. Misses remain [-1] and are resolved in exact
+    order by {!intern_codes}. Caller must hold exclusive ownership of [src]. *)
+
 val intern_codes :
   dst:t ->
   src:t ->

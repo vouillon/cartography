@@ -731,4 +731,6 @@ module Db = struct
 
   let info = Db.info
   let dictionary_info = Db.dictionary_info
+  let pre_intern db (src : Column.dictionary) =
+    Engine_core.Dict.pre_intern ~dst:(Db.dict db) ~src:src.dict
 end
