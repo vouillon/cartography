@@ -115,3 +115,10 @@ let unsafe_zero_i32 (dst : int32s) pos len =
 
 let unsafe_zero_i64 (dst : int64s) pos len =
   zero_bytes_raw dst (pos lsl 3) (len lsl 3)
+
+external try_destroy : (_, _) t -> bool = "caml_ebuf_try_destroy" [@@noalloc]
+
+external unsafe_destroy : (_, _) t -> unit = "caml_ebuf_unsafe_destroy"
+
+external unsafe_realloc : ('a, 'b) t -> int -> ('a, 'b) t
+  = "caml_ebuf_unsafe_realloc"

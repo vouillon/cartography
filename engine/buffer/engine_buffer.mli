@@ -47,3 +47,18 @@ val unsafe_blit_to_bytes : (_, _) t -> int -> bytes -> int -> int -> unit
 
 val unsafe_zero_i32 : int32s -> int -> int -> unit
 val unsafe_zero_i64 : int64s -> int -> int -> unit
+
+val try_destroy : (_, _) t -> bool
+(** Immediately frees (or unmaps) a uniquely-owned, non-proxied buffer and sets
+    its length to 0. Returns [false] without modifying the buffer if it is
+    empty, external, already destroyed, or has a [Bigarray.sub] proxy. Caller
+    must ensure no concurrent reader or [unsafe_get] accesses the buffer. *)
+
+val unsafe_destroy : (_, _) t -> unit
+(** Like {!try_destroy}, but raises [Failure] if a non-empty buffer has a proxy
+    or is already external/destroyed. No-op on empty buffers. *)
+
+val unsafe_realloc : ('a, 'b) t -> int -> ('a, 'b) t
+(** Resizes a uniquely-owned managed buffer in place via [realloc] (detaching
+    the old handle with length 0). Falls back to allocating and copying if the
+    buffer is empty, external, or proxied. *)

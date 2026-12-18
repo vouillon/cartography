@@ -35,24 +35,36 @@ let acquire () =
 
 let release w =
   w.len <- 0;
-  if A.dim w.buf <= max_pooled_words then
-    Mutex.protect pool_lock (fun () ->
-        if !pool_count < max_pool_entries then begin
-          pool := w :: !pool;
-          incr pool_count
-        end)
+  let kept =
+    if A.dim w.buf <= max_pooled_words then
+      Mutex.protect pool_lock (fun () ->
+          if !pool_count < max_pool_entries then begin
+            pool := w :: !pool;
+            incr pool_count;
+            true
+          end
+          else false)
+    else false
+  in
+  if not kept then ignore (B.try_destroy w.buf : bool)
 
 let trim_pool () =
-  Mutex.protect pool_lock (fun () ->
-      pool := [];
-      pool_count := 0)
+  let old =
+    Mutex.protect pool_lock (fun () ->
+        let l = !pool in
+        pool := [];
+        pool_count := 0;
+        l)
+  in
+  List.iter (fun w -> ignore (B.try_destroy w.buf : bool)) old
 
 let reserve w n =
   let pos = w.len in
-  if pos + n > A.dim w.buf then begin
-    let buf = B.create B.int64 (max (pos + n) (2 * A.dim w.buf)) in
-    A.blit (A.sub w.buf 0 pos) (A.sub buf 0 pos);
-    w.buf <- buf
+  let cap = A.dim w.buf in
+  if pos + n > cap then begin
+    let cap' = max (pos + n) (max 1024 (2 * cap)) in
+    w.buf <-
+      (if cap > 0 then B.unsafe_realloc w.buf cap' else B.create B.int64 cap')
   end;
   w.len <- pos + n;
   pos

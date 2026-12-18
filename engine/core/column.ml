@@ -367,30 +367,26 @@ let of_offsets_unchecked ?validity offsets values =
 module Builder = struct
   type 'col column = 'col t
 
-  (* Growable buffers: inline capacity check on the hot path, cold reallocation helper. *)
+  (* Growable buffers: inline capacity check on the hot path, cold in-place realloc helper. *)
   let[@inline never] grow_i32_slow (buf : B.int32s) needed : B.int32s =
     let cap = A.dim buf in
-    let buf' = B.create B.int32 (max needed (2 * cap)) in
-    if cap > 0 then B.unsafe_blit_i32 buf 0 buf' 0 cap;
-    buf'
+    let cap' = max needed (2 * cap) in
+    if cap > 0 then B.unsafe_realloc buf cap' else B.create B.int32 cap'
 
   let[@inline never] grow_i64_slow (buf : B.int64s) needed : B.int64s =
     let cap = A.dim buf in
-    let buf' = B.create B.int64 (max needed (2 * cap)) in
-    if cap > 0 then B.unsafe_blit_i64 buf 0 buf' 0 cap;
-    buf'
+    let cap' = max needed (2 * cap) in
+    if cap > 0 then B.unsafe_realloc buf cap' else B.create B.int64 cap'
 
   let[@inline never] grow_f64_slow (buf : B.float64s) needed : B.float64s =
     let cap = A.dim buf in
-    let buf' = B.create B.float64 (max needed (2 * cap)) in
-    if cap > 0 then B.unsafe_blit_f64 buf 0 buf' 0 cap;
-    buf'
+    let cap' = max needed (2 * cap) in
+    if cap > 0 then B.unsafe_realloc buf cap' else B.create B.float64 cap'
 
   let[@inline never] grow_u8_slow (buf : B.uint8s) needed : B.uint8s =
     let cap = A.dim buf in
-    let buf' = B.create B.uint8 (max needed (2 * cap)) in
-    if cap > 0 then B.unsafe_blit_u8 buf 0 buf' 0 cap;
-    buf'
+    let cap' = max needed (2 * cap) in
+    if cap > 0 then B.unsafe_realloc buf cap' else B.create B.uint8 cap'
 
   let[@inline always] grow_i32 (buf : B.int32s) needed =
     if needed <= A.dim buf then buf else grow_i32_slow buf needed
@@ -420,8 +416,9 @@ module Builder = struct
   let[@inline never] ensure_i32_slow (s : int_store) needed =
     let cap = s.cap32 in
     let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
-    let b' = B.create B.int32 cap' in
-    if cap > 0 then B.unsafe_blit_i32 s.buf32 0 b' 0 cap;
+    let b' =
+      if cap > 0 then B.unsafe_realloc s.buf32 cap' else B.create B.int32 cap'
+    in
     s.buf32 <- b';
     s.cap32 <- cap'
 
@@ -431,8 +428,9 @@ module Builder = struct
   let[@inline never] ensure_i64_slow (s : int_store) needed =
     let cap = s.cap64 in
     let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
-    let b' = B.create B.int64 cap' in
-    if cap > 0 then B.unsafe_blit_i64 s.buf64 0 b' 0 cap;
+    let b' =
+      if cap > 0 then B.unsafe_realloc s.buf64 cap' else B.create B.int64 cap'
+    in
     s.buf64 <- b';
     s.cap64 <- cap'
 
@@ -442,14 +440,15 @@ module Builder = struct
   let[@inline never] promote_i64 (s : int_store) ~len ~needed =
     let cap = max needed (max s.init_cap (max 16 (2 * len))) in
     let b64 = B.create B.int64 cap in
+    let b32 = s.buf32 in
     if len > 0 then begin
-      let b32 = s.buf32 in
       if len > 8 then K.widen_i32_to_i64 ~src:b32 ~pos:0 ~dst:b64 ~dpos:0 ~len
       else
         for i = 0 to len - 1 do
           A.unsafe_set b64 i (Int64.of_int32 (A.unsafe_get b32 i))
         done
     end;
+    if s.cap32 > 0 then ignore (B.try_destroy b32 : bool);
     s.is32 <- false;
     s.buf64 <- b64;
     s.cap64 <- cap;

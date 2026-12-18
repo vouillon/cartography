@@ -76,10 +76,11 @@ let max_retained_words = 1 lsl 20
 
 let recycle_bufs w bufs =
   for i = 0 to Array.length bufs - 1 do
-    if
-      Bigarray.Array1.dim (Words.buffer (Array.unsafe_get bufs i))
-      > max_retained_words
-    then Array.unsafe_set bufs i (Words.acquire ())
+    let cur = Array.unsafe_get bufs i in
+    if Bigarray.Array1.dim (Words.buffer cur) > max_retained_words then begin
+      Words.release cur;
+      Array.unsafe_set bufs i (Words.acquire ())
+    end
   done;
   Queue.push bufs w.free_bufs
 

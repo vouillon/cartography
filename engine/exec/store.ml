@@ -547,6 +547,9 @@ let free t =
   | None -> ()
   | Some d ->
       Scratch.close_writer d.writer;
+      (match d.words with
+      | Some w -> ignore (Engine_buffer.try_destroy w : bool)
+      | None -> ());
       d.words <- None;
       (try Sys.remove d.path with Sys_error _ -> ());
       Scratch.account t.scratch (-d.bytes);

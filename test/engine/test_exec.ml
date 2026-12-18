@@ -1271,6 +1271,75 @@ let heavy_hitter_test =
               in
               ok_merge && check_in_mem [ 0 ] && check_in_mem [ 0; 1 ])))
 
+let buffer_destroy_realloc_test =
+  QCheck.Test.make ~count:1 ~name:"engine_buffer: unsafe_realloc & try_destroy"
+    QCheck.unit (fun () ->
+      let module A = Bigarray.Array1 in
+      let module B = Engine_buffer in
+      (* 1. In-place grow & shrink across all 4 kinds, detaching old handle. *)
+      let b32 = B.init B.int32 16 (fun i -> Int32.of_int (i * 7)) in
+      let b32' = B.unsafe_realloc b32 1024 in
+      assert (B.length b32 = 0);
+      assert (B.length b32' = 1024);
+      for i = 0 to 15 do
+        assert (Int32.equal (A.get b32' i) (Int32.of_int (i * 7)))
+      done;
+      let b32'' = B.unsafe_realloc b32' 8 in
+      assert (B.length b32' = 0);
+      assert (B.length b32'' = 8);
+      for i = 0 to 7 do
+        assert (Int32.equal (A.get b32'' i) (Int32.of_int (i * 7)))
+      done;
+      assert (B.try_destroy b32'');
+      assert (B.length b32'' = 0);
+      assert (not (B.try_destroy b32''));
+      (* 2. int64, float64, uint8 *)
+      let b64 = B.init B.int64 12 (fun i -> Int64.of_int (i * 1000)) in
+      let b64' = B.unsafe_realloc b64 64 in
+      assert (B.length b64 = 0 && B.length b64' = 64);
+      for i = 0 to 11 do
+        assert (Int64.equal (A.get b64' i) (Int64.of_int (i * 1000)))
+      done;
+      B.unsafe_destroy b64';
+      assert (B.length b64' = 0);
+      let bf = B.init B.float64 10 (fun i -> float i +. 0.5) in
+      let bf' = B.unsafe_realloc bf 40 in
+      assert (B.length bf = 0 && B.length bf' = 40);
+      for i = 0 to 9 do
+        assert (Float.equal (A.get bf' i) (float i +. 0.5))
+      done;
+      assert (B.try_destroy bf');
+      let bu = B.init B.uint8 10 (fun i -> i + 1) in
+      let bu' = B.unsafe_realloc bu 40 in
+      assert (B.length bu = 0 && B.length bu' = 40);
+      for i = 0 to 9 do
+        assert (A.get bu' i = i + 1)
+      done;
+      assert (B.try_destroy bu');
+      (* 3. Empty singleton safety *)
+      let e0 = B.create B.int32 0 in
+      assert (not (B.try_destroy e0));
+      B.unsafe_destroy e0;
+      let e1 = B.unsafe_realloc e0 16 in
+      assert (B.length e0 = 0 && B.length e1 = 16);
+      assert (B.try_destroy e1);
+      (* 4. Proxied buffer: try_destroy returns false, realloc copies safely *)
+      let p = B.init B.int64 32 (fun i -> Int64.of_int i) in
+      let sub = B.sub p ~pos:4 ~len:8 in
+      assert (not (B.try_destroy p));
+      assert (B.length p = 32);
+      let p2 = B.unsafe_realloc p 64 in
+      assert (B.length p = 32 && B.length p2 = 64);
+      for i = 0 to 7 do
+        assert (Int64.equal (A.get sub i) (Int64.of_int (i + 4)))
+      done;
+      for i = 0 to 31 do
+        assert (Int64.equal (A.get p2 i) (Int64.of_int i))
+      done;
+      assert (B.try_destroy p2);
+      Gc.full_major ();
+      true)
+
 let () =
   QCheck_base_runner.run_tests_main
     [
@@ -1289,4 +1358,5 @@ let () =
       heavy_hitter_test;
       dict_test;
       dict_duplicate_test;
+      buffer_destroy_realloc_test;
     ]
