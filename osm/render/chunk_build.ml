@@ -1615,9 +1615,17 @@ let compact_non_zero_tris_i32 (xs : Engine_buffer.int32s)
 let index_name manifest =
   Filename.remove_extension (Filename.basename manifest) ^ ".mapidx"
 
+let parallel_mapi n f =
+  if n <= 1 || not (Engine_pool.Pool.parallel ()) then Array.init n f
+  else begin
+    let out = Array.make n None in
+    Engine_pool.Pool.iter ~n (fun j -> Array.unsafe_set out j (Some (f j)));
+    Array.init n (fun j -> Option.get (Array.unsafe_get out j))
+  end
+
 let write_manifest m ~manifest =
   let m, index =
-    Map_manifest.paginate ~digest:Map_digest.digest m
+    Map_manifest.paginate ~mapi:parallel_mapi ~digest:Map_digest.digest m
       ~index:(index_name manifest)
   in
   Map_manifest.check m;
@@ -1766,65 +1774,81 @@ let build ?(options = default_options) db tables ~manifest ~data =
           let format_v3 = options.format_v3
           and check_fills = options.check_fills in
           let n_workers = max 1 (Engine_pool.Pool.domains ()) in
-          (* Cost-weighted adaptive slicing with LPTF (heaviest-first) dispatch: isolates
-             giant multipolygons into dedicated slices launched at t=0 while consuming
-             results in exact original row order so chunk boundaries stay bit-identical. *)
-          let run_slices_lptf ~n ~row_weight ~prepare ~consume =
-            if n <= 0 then ()
-            else if n_workers <= 1 || n <= 128 then consume (prepare 0 n)
-            else begin
-              let max_win_weight = max 2_000_000 (n_workers * 250_000) in
-              let max_win_rows = max 16_384 (n_workers * 4096) in
-              let max_slice_rows = 1024 in
-              let off = ref 0 in
-              while !off < n do
-                let win_lo = !off in
-                let win_hi = ref win_lo and win_w = ref 0 in
-                while
-                  !win_hi < n
-                  && (!win_hi = win_lo
-                     || !win_hi - win_lo < max_win_rows
-                        && !win_w < max_win_weight)
-                do
-                  win_w := !win_w + row_weight !win_hi;
-                  incr win_hi
-                done;
-                let win_hi = !win_hi and win_w = !win_w in
-                off := win_hi;
-                let target_w = max 4096 (win_w / (4 * n_workers)) in
-                let slices = ref [] in
-                let s_lo = ref win_lo and s_len = ref 0 and s_w = ref 0 in
-                for i = win_lo to win_hi - 1 do
-                  let w = row_weight i in
-                  if
-                    !s_len > 0
-                    && (!s_len >= max_slice_rows || !s_w + w > target_w)
-                  then begin
-                    slices := (!s_lo, !s_len, !s_w) :: !slices;
-                    s_lo := i;
-                    s_len := 1;
-                    s_w := w
-                  end
-                  else begin
-                    s_len := !s_len + 1;
-                    s_w := !s_w + w
-                  end
-                done;
-                if !s_len > 0 then slices := (!s_lo, !s_len, !s_w) :: !slices;
-                let slices = Array.of_list (List.rev !slices) in
-                let ns = Array.length slices in
-                if ns = 1 then
-                  let lo, len, _ = Array.unsafe_get slices 0 in
-                  consume (prepare lo len)
-                else begin
+          (* Rolling cost-weighted adaptive LPTF slice pipeline shared across all windows
+             and row groups of a tier: avoids draining to 0 at every window/batch boundary
+             so a giant multipolygon in one row group does not stall all other domains,
+             while consuming results in exact FIFO row order for bit-identical outputs. *)
+          let with_slice_pipeline ~consume body =
+            let q = Queue.create () in
+            let q_weight = ref 0 in
+            let max_win_weight = max 2_000_000 (n_workers * 250_000) in
+            let max_win_rows = max 16_384 (n_workers * 4096) in
+            let max_slice_rows = 1024 in
+            let max_q_weight =
+              let base = max 4_000_000 (n_workers * 500_000) in
+              match Config.memory_budget () with
+              | Some m -> min base (max 250_000 (m / 32))
+              | None -> base
+            in
+            let max_q_slices = max 16 (8 * n_workers) in
+            let drain_to ~max_slices ~max_weight =
+              while Queue.length q > max_slices || !q_weight > max_weight do
+                let p, w = Queue.pop q in
+                q_weight := !q_weight - w;
+                consume (Engine_pool.Pool.await p)
+              done
+            in
+            let push ~n ~row_weight ~prepare =
+              if n <= 0 then ()
+              else if n_workers <= 1 then consume (prepare 0 n)
+              else begin
+                let off = ref 0 in
+                while !off < n do
+                  drain_to ~max_slices:max_q_slices ~max_weight:max_q_weight;
+                  let win_lo = !off in
+                  let win_hi = ref win_lo and win_w = ref 0 in
+                  while
+                    !win_hi < n
+                    && (!win_hi = win_lo
+                       || !win_hi - win_lo < max_win_rows
+                          && !win_w < max_win_weight)
+                  do
+                    win_w := !win_w + row_weight !win_hi;
+                    incr win_hi
+                  done;
+                  let win_hi = !win_hi and win_w = !win_w in
+                  off := win_hi;
+                  let target_w = max 4096 (win_w / (4 * n_workers)) in
+                  let slices = ref [] in
+                  let s_lo = ref win_lo and s_len = ref 0 and s_w = ref 0 in
+                  for i = win_lo to win_hi - 1 do
+                    let w = row_weight i in
+                    if
+                      !s_len > 0
+                      && (!s_len >= max_slice_rows || !s_w + w > target_w)
+                    then begin
+                      slices := (!s_lo, !s_len, !s_w) :: !slices;
+                      s_lo := i;
+                      s_len := 1;
+                      s_w := w
+                    end
+                    else begin
+                      s_len := !s_len + 1;
+                      s_w := !s_w + w
+                    end
+                  done;
+                  if !s_len > 0 then slices := (!s_lo, !s_len, !s_w) :: !slices;
+                  let slices = Array.of_list (List.rev !slices) in
+                  let ns = Array.length slices in
                   let order = Array.init ns Fun.id in
-                  Array.sort
-                    (fun a b ->
-                      let _, _, wa = Array.unsafe_get slices a
-                      and _, _, wb = Array.unsafe_get slices b in
-                      let c = Int.compare wb wa in
-                      if c <> 0 then c else Int.compare a b)
-                    order;
+                  if ns > 1 then
+                    Array.sort
+                      (fun a b ->
+                        let _, _, wa = Array.unsafe_get slices a
+                        and _, _, wb = Array.unsafe_get slices b in
+                        let c = Int.compare wb wa in
+                        if c <> 0 then c else Int.compare a b)
+                      order;
                   let tasks = Array.make ns None in
                   for r = 0 to ns - 1 do
                     let k = Array.unsafe_get order r in
@@ -1832,28 +1856,24 @@ let build ?(options = default_options) db tables ~manifest ~data =
                     Array.unsafe_set tasks k
                       (Some (Engine_pool.Pool.async (fun () -> prepare lo len)))
                   done;
-                  let finish_all () =
-                    for k = 0 to ns - 1 do
-                      match Array.unsafe_get tasks k with
-                      | Some p -> (
-                          Array.unsafe_set tasks k None;
-                          try ignore (Engine_pool.Pool.await p) with _ -> ())
-                      | None -> ()
-                    done
-                  in
-                  try
-                    for k = 0 to ns - 1 do
-                      let p = Option.get (Array.unsafe_get tasks k) in
-                      Array.unsafe_set tasks k None;
-                      consume (Engine_pool.Pool.await p)
-                    done
-                  with e ->
-                    let bt = Printexc.get_raw_backtrace () in
-                    finish_all ();
-                    Printexc.raise_with_backtrace e bt
-                end
-              done
-            end
+                  for k = 0 to ns - 1 do
+                    let _, _, w = Array.unsafe_get slices k in
+                    Queue.push (Option.get (Array.unsafe_get tasks k), w) q;
+                    q_weight := !q_weight + w
+                  done
+                done
+              end
+            in
+            let finish () = drain_to ~max_slices:0 ~max_weight:0 in
+            Fun.protect
+              ~finally:(fun () ->
+                while not (Queue.is_empty q) do
+                  let p, _ = Queue.pop q in
+                  try ignore (Engine_pool.Pool.await p) with _ -> ()
+                done)
+              (fun () ->
+                body push;
+                finish ())
           in
           if format_v3 then begin
             let est_nf = ref 256
@@ -1980,11 +2000,12 @@ let build ?(options = default_options) db tables ~manifest ~data =
               if sn > !run_start then
                 append_slice_run !cur_chunk s !run_start sn
             in
-            Q.iter_batches
-              (fun b ->
-                let n = Batch.length b in
-                if n > 0 then begin
-                  let v_cls = Slice.Int.of_slice (Batch.column b T.cls) in
+            with_slice_pipeline ~consume:consume_slice_v3 (fun push_slices ->
+                Q.iter_batches
+                  (fun b ->
+                    let n = Batch.length b in
+                    if n > 0 then begin
+                      let v_cls = Slice.Int.of_slice (Batch.column b T.cls) in
                   let v_closed =
                     Slice.Bool.of_slice (Batch.column b T.closed)
                   in
@@ -2387,10 +2408,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
                     if Slice.Bool.get v_closed i then 16 + (nv lsl 1)
                     else 16 + nv
                   in
-                  run_slices_lptf ~n ~row_weight ~prepare:prepare_slice_v3
-                    ~consume:consume_slice_v3
+                  push_slices ~n ~row_weight ~prepare:prepare_slice_v3
                 end)
-              (Q.scan table);
+              (Q.scan table));
             emit_v3 ()
           end
           else begin
@@ -2480,11 +2500,12 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 pending_points := !pending_points + f.points
               done
             in
-            Q.iter_batches
-              (fun b ->
-                let n = Batch.length b in
-                if n > 0 then begin
-                  let c_cls = Batch.column b T.cls
+            with_slice_pipeline ~consume:consume_slice (fun push_slices ->
+                Q.iter_batches
+                  (fun b ->
+                    let n = Batch.length b in
+                    if n > 0 then begin
+                      let c_cls = Batch.column b T.cls
                   and c_closed = Batch.column b T.closed in
                   let c_lons = Batch.column b T.lons
                   and c_lats = Batch.column b T.lats in
@@ -2628,10 +2649,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
                     if Slice.Bool.get v_closed i then 16 + (nv lsl 1)
                     else 16 + nv
                   in
-                  run_slices_lptf ~n ~row_weight ~prepare:prepare_slice
-                    ~consume:consume_slice
+                  push_slices ~n ~row_weight ~prepare:prepare_slice
                 end)
-              (Q.scan table);
+              (Q.scan table));
             emit ()
           end;
           drain_to 0;
@@ -3015,75 +3035,117 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 with _ -> ()
               done)
             (fun () ->
-              Option.iter
-                (fun t ->
-                  Q.scan t
-                  |> Q.iter_batches (fun b ->
-                      let cls_c = Batch.column b L.cls in
-                      let priority_c = Batch.column b L.priority in
-                      let min_zoom_c = Batch.column b L.min_zoom in
-                      let max_zoom_c = Batch.column b L.max_zoom in
-                      let text_c = Batch.column b L.text in
-                      let osm_type_c = Batch.column b L.osm_type in
-                      let osm_id_c = Batch.column b L.osm_id in
-                      let piece_c = Batch.column b L.piece in
-                      let lons_c = Batch.column b T.lons in
-                      let lats_c = Batch.column b T.lats in
-                      for row = 0 to Batch.length b - 1 do
-                        let lons = Slice.get_int_array lons_c row
-                        and lats = Slice.get_int_array lats_c row in
-                        let lxs, lys, (lx0, ly0, lx1, ly1) =
-                          project_and_box ~format_v3:false frame lons lats
-                        in
-                        let l =
-                          {
-                            label =
-                              {
-                                Map_labels.cls = Slice.get cls_c row;
-                                priority = Slice.get priority_c row;
-                                min_zoom = Slice.get min_zoom_c row;
-                                max_zoom = Slice.get max_zoom_c row;
-                                text = Slice.get text_c row;
-                                osm_type = Slice.get osm_type_c row;
-                                id = float (Slice.get osm_id_c row);
-                                piece = Slice.get piece_c row;
-                                point_first = 0;
-                                point_count = 0;
-                              };
-                            lxs;
-                            lys;
-                          }
-                        in
-                        let lb = label_bytes l in
-                        let box =
-                          let tr = options.tiers.(tier_index) in
-                          let rx, ry =
-                            Labels.reach tr ~cls:l.label.cls
-                              ~min_zoom:l.label.min_zoom ~text:l.label.text
-                          in
-                          (lx0 -. rx, ly0 -. ry, lx1 +. rx, ly1 +. ry)
-                        in
-                        if match !pending with [] -> false | _ -> true then
-                          begin if !pending_bytes + lb > target then emit ()
-                          else if label_jumps && jump ~margin !pending_box box
-                          then begin
-                            incr label_jump_cuts;
-                            emit ()
-                          end
-                          end;
-                        if match !pending with [] -> true | _ -> false then
-                          pending_first := box;
-                        (pending_box :=
-                           match !pending with
-                           | [] -> box
-                           | _ ->
-                               let x0, y0, x1, y1 = !pending_box
-                               and a0, b0, a1, b1 = box in
-                               (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
-                        pending := l :: !pending;
-                        pending_bytes := !pending_bytes + lb
-                      done))
-                table;
+              let tr = options.tiers.(tier_index) in
+              let l_workers = max 1 (Engine_pool.Pool.domains ()) in
+              let prep_q = Queue.create () in
+              let push_prepared (l, lb, box) =
+                if match !pending with [] -> false | _ -> true then
+                  begin if !pending_bytes + lb > target then emit ()
+                  else if label_jumps && jump ~margin !pending_box box then begin
+                    incr label_jump_cuts;
+                    emit ()
+                  end
+                  end;
+                if match !pending with [] -> true | _ -> false then
+                  pending_first := box;
+                (pending_box :=
+                   match !pending with
+                   | [] -> box
+                   | _ ->
+                       let x0, y0, x1, y1 = !pending_box
+                       and a0, b0, a1, b1 = box in
+                       (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
+                pending := l :: !pending;
+                pending_bytes := !pending_bytes + lb
+              in
+              let drain_prep k =
+                while Queue.length prep_q > k do
+                  Array.iter push_prepared
+                    (Engine_pool.Pool.await (Queue.pop prep_q))
+                done
+              in
+              Fun.protect
+                ~finally:(fun () ->
+                  while not (Queue.is_empty prep_q) do
+                    try ignore (Engine_pool.Pool.await (Queue.pop prep_q))
+                    with _ -> ()
+                  done)
+                (fun () ->
+                  Option.iter
+                    (fun t ->
+                      Q.scan t
+                      |> Q.iter_batches (fun b ->
+                          let n = Batch.length b in
+                          if n > 0 then begin
+                            let cls_c = Batch.column b L.cls in
+                            let priority_c = Batch.column b L.priority in
+                            let min_zoom_c = Batch.column b L.min_zoom in
+                            let max_zoom_c = Batch.column b L.max_zoom in
+                            let text_c = Batch.column b L.text in
+                            let osm_type_c = Batch.column b L.osm_type in
+                            let osm_id_c = Batch.column b L.osm_id in
+                            let piece_c = Batch.column b L.piece in
+                            let lons_c = Batch.column b T.lons in
+                            let lats_c = Batch.column b T.lats in
+                            let prep_row row =
+                              let lons = Slice.get_int_array lons_c row
+                              and lats = Slice.get_int_array lats_c row in
+                              let lxs, lys, (lx0, ly0, lx1, ly1) =
+                                project_and_box ~format_v3:false frame lons lats
+                              in
+                              let l =
+                                {
+                                  label =
+                                    {
+                                      Map_labels.cls = Slice.get cls_c row;
+                                      priority = Slice.get priority_c row;
+                                      min_zoom = Slice.get min_zoom_c row;
+                                      max_zoom = Slice.get max_zoom_c row;
+                                      text = Slice.get text_c row;
+                                      osm_type = Slice.get osm_type_c row;
+                                      id = float (Slice.get osm_id_c row);
+                                      piece = Slice.get piece_c row;
+                                      point_first = 0;
+                                      point_count = 0;
+                                    };
+                                  lxs;
+                                  lys;
+                                }
+                              in
+                              let lb = label_bytes l in
+                              let rx, ry =
+                                Labels.reach tr ~cls:l.label.cls
+                                  ~min_zoom:l.label.min_zoom ~text:l.label.text
+                              in
+                              let box =
+                                (lx0 -. rx, ly0 -. ry, lx1 +. rx, ly1 +. ry)
+                              in
+                              (l, lb, box)
+                            in
+                            if l_workers <= 1 then
+                              for row = 0 to n - 1 do
+                                push_prepared (prep_row row)
+                              done
+                            else begin
+                              let slice_sz =
+                                max 64 (min 1024 ((n / (4 * l_workers)) + 1))
+                              in
+                              let lo = ref 0 in
+                              while !lo < n do
+                                let start = !lo in
+                                let len = min slice_sz (n - start) in
+                                lo := start + len;
+                                Queue.push
+                                  (Engine_pool.Pool.async (fun () ->
+                                       Array.init len (fun k ->
+                                           prep_row (start + k))))
+                                  prep_q;
+                                drain_prep (4 * l_workers)
+                              done
+                            end
+                          end))
+                    table;
+                  drain_prep 0);
               emit ();
               drain_labels 0;
               flush_group ~next:0 ~barrier:false;

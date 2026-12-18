@@ -398,6 +398,7 @@ val to_bytes : t -> bytes
 
 val paginate :
   ?page_chunks:int ->
+  ?mapi:(int -> (int -> string * string) -> (string * string) array) ->
   digest:(content_hash -> string -> string) ->
   t ->
   index:string ->

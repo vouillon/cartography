@@ -1759,7 +1759,7 @@ let page_hash_ok ~digest t (pg : page) bytes =
 
 (* Pages of [size] chunks (a power of the fanout) for the tiers with more chunks than
    that; the index file's bytes. *)
-let paginate ?(page_chunks = 256) ~digest t ~index =
+let paginate ?(page_chunks = 256) ?(mapi = Array.init) ~digest t ~index =
   let pl = ref 1 in
   while pow t.fanout !pl < page_chunks do
     incr pl
@@ -1812,22 +1812,27 @@ let paginate ?(page_chunks = 256) ~digest t ~index =
         };
     }
   in
-  let buf = Buffer.create 65536 in
+  let n_pages = Array.length draft in
+  let built =
+    mapi n_pages (fun j ->
+        let b = Bytes.unsafe_to_string (page_bytes t' j) in
+        (b, digest t.content_hash b))
+  in
+  let total_len =
+    Array.fold_left
+      (fun acc (b, _) -> ((acc + 63) / 64 * 64) + String.length b)
+      0 built
+  in
+  let buf = Buffer.create (max 64 total_len) in
   let pages =
     Array.mapi
       (fun j (pg : page) ->
-        let b = Bytes.unsafe_to_string (page_bytes t' j) in
-        while Buffer.length buf mod 64 <> 0 do
-          Buffer.add_char buf '\000'
-        done;
+        let b, hash = Array.unsafe_get built j in
+        let pad = ((Buffer.length buf + 63) / 64 * 64) - Buffer.length buf in
+        if pad > 0 then Buffer.add_string buf (String.make pad '\000');
         let offset = float (Buffer.length buf) in
         Buffer.add_string buf b;
-        {
-          pg with
-          offset;
-          length = String.length b;
-          hash = digest t.content_hash b;
-        })
+        { pg with offset; length = String.length b; hash })
       draft
   in
   let t'' =
