@@ -222,88 +222,112 @@ let put_f64 b v =
   Bytes.set_int64_le s 0 (Int64.bits_of_float v);
   Buffer.add_bytes b s
 
-let body_v2 ?icons ~tier ~quantum labels ~xs ~ys =
+let body_v2_with ?icons ~encode_rice_zigzag ~tier ~quantum labels ~xs ~ys =
   let np = Array.length xs in
-  Array.iter
-    (fun l ->
-      if String.equal l.text "" && not (icon_ok icons l.cls) then
-        invalid_arg "Map_labels.body_v2: empty text")
-    labels;
+  let nl = Array.length labels in
   if Array.length ys <> np then invalid_arg "Map_labels.body_v2: xs and ys";
   if tier < 0 || tier > 255 || not (Float.is_finite quantum && quantum >. 0.)
   then invalid_arg "Map_labels.body_v2: tier or quantum";
-  Array.iter
-    (fun v ->
-      if abs v >= grid_limit then
-        invalid_arg "Map_labels.body_v2: coordinate beyond 2^28")
-    xs;
-  Array.iter
-    (fun v ->
-      if abs v >= grid_limit then
-        invalid_arg "Map_labels.body_v2: coordinate beyond 2^28")
-    ys;
-  let range a f =
-    if np = 0 then 0
-    else f (Array.fold_left min max_int a) (Array.fold_left max min_int a)
-  in
-  let mid a b = (a + b) asr 1 in
-  let ox = range xs mid and oy = range ys mid in
-  let b = Buffer.create 4096 in
+  let next = ref 0 and text_bytes = ref 0 in
+  for i = 0 to nl - 1 do
+    let l = Array.unsafe_get labels i in
+    let tl = String.length l.text in
+    if tl = 0 && not (icon_ok icons l.cls) then
+      invalid_arg "Map_labels.body_v2: empty text";
+    if l.point_first <> !next || l.point_count < 1 then
+      invalid_arg "Map_labels.body_v2: labels' points not in order";
+    next := !next + l.point_count;
+    text_bytes := !text_bytes + tl
+  done;
+  if !next <> np then invalid_arg "Map_labels.body_v2: points left over";
+  let min_x = ref max_int
+  and max_x = ref min_int
+  and min_y = ref max_int
+  and max_y = ref min_int in
+  for i = 0 to np - 1 do
+    let x = Array.unsafe_get xs i and y = Array.unsafe_get ys i in
+    if abs x >= grid_limit || abs y >= grid_limit then
+      invalid_arg "Map_labels.body_v2: coordinate beyond 2^28";
+    if x < !min_x then min_x := x;
+    if x > !max_x then max_x := x;
+    if y < !min_y then min_y := y;
+    if y > !max_y then max_y := y
+  done;
+  let ox = if np = 0 then 0 else (!min_x + !max_x) asr 1
+  and oy = if np = 0 then 0 else (!min_y + !max_y) asr 1 in
+  let b = Buffer.create (max 4096 ((nl * 20) + (np * 3) + !text_bytes)) in
   let u = Bp32.put_uleb_int b in
   Buffer.add_char b (Char.chr tier);
   put_f64 b quantum;
   u (zigzag ox);
   u (zigzag oy);
-  u (Array.length labels);
-  (* The points of each label in order: [point_first] must follow. *)
-  let next = ref 0 in
-  Array.iter
-    (fun l ->
-      if l.point_first <> !next || l.point_count < 1 then
-        invalid_arg "Map_labels.body_v2: labels' points not in order";
-      next := !next + l.point_count)
-    labels;
-  if !next <> np then invalid_arg "Map_labels.body_v2: points left over";
-  Array.iter (fun l -> Buffer.add_char b (Char.chr l.cls)) labels;
-  Array.iter (fun l -> u l.priority) labels;
-  Array.iter (fun l -> u (zoom_code l.min_zoom)) labels;
-  Array.iter (fun l -> u (zoom_code l.max_zoom)) labels;
-  Array.iter (fun l -> u (String.length l.text)) labels;
-  Array.iter (fun l -> u l.point_count) labels;
-  Array.iter (fun l -> u ((l.piece * 4) + l.osm_type)) labels;
-  Array.iter
-    (fun l ->
-      if not (Float.is_integer l.id && l.id >=. 0. && l.id <=. 0x1p53) then
-        invalid_arg "Map_labels.body_v2: id";
-      Bp32.put_uleb128 b (Int64.of_float l.id))
-    labels;
+  u nl;
+  for i = 0 to nl - 1 do
+    Buffer.add_char b (Char.chr (Array.unsafe_get labels i).cls)
+  done;
+  for i = 0 to nl - 1 do
+    u (Array.unsafe_get labels i).priority
+  done;
+  for i = 0 to nl - 1 do
+    u (zoom_code (Array.unsafe_get labels i).min_zoom)
+  done;
+  for i = 0 to nl - 1 do
+    u (zoom_code (Array.unsafe_get labels i).max_zoom)
+  done;
+  for i = 0 to nl - 1 do
+    u (String.length (Array.unsafe_get labels i).text)
+  done;
+  for i = 0 to nl - 1 do
+    u (Array.unsafe_get labels i).point_count
+  done;
+  for i = 0 to nl - 1 do
+    let l = Array.unsafe_get labels i in
+    u ((l.piece * 4) + l.osm_type)
+  done;
+  for i = 0 to nl - 1 do
+    let l = Array.unsafe_get labels i in
+    if not (Float.is_integer l.id && l.id >=. 0. && l.id <=. 0x1p53) then
+      invalid_arg "Map_labels.body_v2: id";
+    Bp32.put_uleb128 b (Int64.of_float l.id)
+  done;
   (* The first point of each label from the previous label's (the first from the
      origin), its others from the point before; x and y interleaved. *)
-  let nl = Array.length labels in
   let anchors = Array.make (2 * nl) 0
   and deltas = Array.make (2 * (np - nl)) 0 in
   let ax = ref ox and ay = ref oy and d = ref 0 in
-  Array.iteri
-    (fun i l ->
-      let p = l.point_first in
-      anchors.(2 * i) <- zigzag (xs.(p) - !ax);
-      anchors.((2 * i) + 1) <- zigzag (ys.(p) - !ay);
-      ax := xs.(p);
-      ay := ys.(p);
-      for k = p + 1 to p + l.point_count - 1 do
-        deltas.(!d) <- zigzag (xs.(k) - xs.(k - 1));
-        deltas.(!d + 1) <- zigzag (ys.(k) - ys.(k - 1));
-        d := !d + 2
-      done)
-    labels;
-  List.iter
-    (fun v ->
-      let s = Rice32.encode v in
-      u (String.length s);
-      Buffer.add_string b s)
-    [ anchors; deltas ];
-  Array.iter (fun l -> Buffer.add_string b l.text) labels;
+  for i = 0 to nl - 1 do
+    let l = Array.unsafe_get labels i in
+    let p = l.point_first in
+    let xp = Array.unsafe_get xs p and yp = Array.unsafe_get ys p in
+    Array.unsafe_set anchors (2 * i) (xp - !ax);
+    Array.unsafe_set anchors ((2 * i) + 1) (yp - !ay);
+    ax := xp;
+    ay := yp;
+    let di = ref !d in
+    for k = p + 1 to p + l.point_count - 1 do
+      let pos = !di in
+      Array.unsafe_set deltas pos
+        (Array.unsafe_get xs k - Array.unsafe_get xs (k - 1));
+      Array.unsafe_set deltas (pos + 1)
+        (Array.unsafe_get ys k - Array.unsafe_get ys (k - 1));
+      di := pos + 2
+    done;
+    d := !di
+  done;
+  let sa = encode_rice_zigzag anchors in
+  u (String.length sa);
+  Buffer.add_string b sa;
+  let sd = encode_rice_zigzag deltas in
+  u (String.length sd);
+  Buffer.add_string b sd;
+  for i = 0 to nl - 1 do
+    Buffer.add_string b (Array.unsafe_get labels i).text
+  done;
   Buffer.contents b
+
+let body_v2 ?icons ~tier ~quantum labels ~xs ~ys =
+  body_v2_with ?icons ~encode_rice_zigzag:Rice32.encode_zigzag ~tier ~quantum
+    labels ~xs ~ys
 
 let stored_v2 ~body ~deflated =
   let b = Buffer.create (String.length deflated + 24) in

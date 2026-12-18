@@ -84,9 +84,11 @@ type stats = {
   rows : int;
 }
 
-val materialize : Db.t -> Build.tables -> Table.t * stats
+val materialize :
+  ?sort:bool -> ?keep_cache:bool -> Db.t -> Build.tables -> Table.t * stats
 (** Writes [render/label_ways], [render/label_chains] and [render/labels]; the
-    last. *)
+    last (sorted by Hilbert key, type and id when [sort] is true, the default).
+    Clears {!Build.cached_polygon_classes} unless [keep_cache] is true. *)
 
 val build :
   ?path:string ->

@@ -1319,34 +1319,127 @@ let encode_labels ~tier labels : Map_labels.t =
    the body as the client reads it. *)
 let label_deflate_level = 6
 
-let encode_labels_v2 ?icons ~tier ~quantum labels =
-  let n = List.fold_left (fun a l -> a + Array.length l.lxs) 0 labels in
+type label_chunk_meta = {
+  lbox : Map_chunk.box;
+  n_labels : int;
+  n_points : int;
+  n_text : int;
+}
+
+let label_meta_of_chunk (chunk : Map_labels.t) =
+  let nt = ref 0 in
+  let labels = chunk.Map_labels.labels in
+  for i = 0 to Array.length labels - 1 do
+    nt := !nt + String.length (Array.unsafe_get labels i).Map_labels.text
+  done;
+  {
+    lbox = chunk.box;
+    n_labels = Array.length labels;
+    n_points = Bigarray.Array1.dim chunk.points / 2;
+    n_text = !nt;
+  }
+
+let encode_labels_v2 ?classes ?icons ~tier ~quantum labels =
+  let n = ref 0 and nl = ref 0 in
+  let rec count = function
+    | [] -> ()
+    | l :: rest ->
+        n := !n + Array.length l.lxs;
+        incr nl;
+        count rest
+  in
+  count labels;
+  let n = !n and nl = !nl in
   let xs = Array.make n 0 and ys = Array.make n 0 in
-  let first = ref 0 in
-  let labels =
-    List.map
-      (fun l ->
-        Array.iteri
-          (fun i x ->
-            xs.(!first + i) <- Float.to_int (Float.round (x /. quantum));
-            ys.(!first + i) <- Float.to_int (Float.round (l.lys.(i) /. quantum)))
-          l.lxs;
-        let lb =
-          {
-            l.label with
-            point_first = !first;
-            point_count = Array.length l.lxs;
-          }
-        in
-        first := !first + Array.length l.lxs;
-        lb)
-      labels
+  let inv_check =
+    match icons with
+    | Some a -> fun cls -> cls >= 0 && cls < Array.length a && a.(cls) >= 0
+    | None -> fun _ -> false
+  in
+  let no_zoom = 10000 in
+  let zoom_code z =
+    if z =. infinity then no_zoom else int_of_float (Float.round (z *. 100.))
+  in
+  let min_x = ref max_int
+  and max_x = ref min_int
+  and min_y = ref max_int
+  and max_y = ref min_int in
+  let n_text = ref 0 in
+  let arr =
+    if nl = 0 then [||]
+    else begin
+      let first_l = (List.hd labels).label in
+      let arr = Array.make nl first_l in
+      let first = ref 0 and idx = ref 0 in
+      let rec fill = function
+        | [] -> ()
+        | l :: rest ->
+            let lxs = l.lxs and lys = l.lys in
+            let pc = Array.length lxs in
+            let lb = l.label in
+            if pc < 1 then
+              raise (Container.Format_error "label: empty point list");
+            if lb.cls < 0 then
+              raise (Container.Format_error "label: negative class");
+            (match classes with
+            | Some nc when lb.cls >= nc ->
+                raise (Container.Format_error "label: class out of range")
+            | _ -> ());
+            let tl = String.length lb.text in
+            if tl = 0 && not (inv_check lb.cls) then
+              raise (Container.Format_error "label: empty text");
+            if not (String.is_valid_utf_8 lb.text) then
+              raise (Container.Format_error "label: text not UTF-8");
+            let z0 = zoom_code lb.min_zoom and z1 = zoom_code lb.max_zoom in
+            if z0 < 0 || z0 >= no_zoom || z1 > no_zoom || z0 >= z1 then
+              raise (Container.Format_error "label: invalid zooms");
+            if lb.osm_type < 0 || lb.osm_type > 2 || lb.piece < 0 then
+              raise (Container.Format_error "label: invalid type or piece");
+            let f = !first in
+            for i = 0 to pc - 1 do
+              let gx = Float.to_int (Float.round (Array.unsafe_get lxs i /. quantum))
+              and gy = Float.to_int (Float.round (Array.unsafe_get lys i /. quantum)) in
+              Array.unsafe_set xs (f + i) gx;
+              Array.unsafe_set ys (f + i) gy;
+              if gx < !min_x then min_x := gx;
+              if gx > !max_x then max_x := gx;
+              if gy < !min_y then min_y := gy;
+              if gy > !max_y then max_y := gy
+            done;
+            Array.unsafe_set arr !idx
+              { lb with point_first = f; point_count = pc };
+            first := f + pc;
+            n_text := !n_text + tl;
+            incr idx;
+            fill rest
+      in
+      fill labels;
+      arr
+    end
   in
   let body =
-    Map_labels.body_v2 ?icons ~tier ~quantum (Array.of_list labels) ~xs ~ys
+    Map_labels.body_v2_with ?icons
+      ~encode_rice_zigzag:Engine_kernels.Active.rice32_encode_zigzag ~tier
+      ~quantum arr ~xs ~ys
   in
-  let chunk = Map_labels.read_body_v2 ?icons body in
-  ( chunk,
+  let ox = if n = 0 then 0 else (!min_x + !max_x) asr 1
+  and oy = if n = 0 then 0 else (!min_y + !max_y) asr 1 in
+  let origin_x = float ox *. quantum and origin_y = float oy *. quantum in
+  let f32 v = Int32.float_of_bits (Int32.bits_of_float v) in
+  let gx v = origin_x +. f32 (float (v - ox) *. quantum)
+  and gy v = origin_y +. f32 (float (v - oy) *. quantum) in
+  let lbox =
+    if n = 0 then Map_chunk.empty_box
+    else
+      {
+        Map_chunk.min_x = gx !min_x;
+        min_y = gy !min_y;
+        max_x = gx !max_x;
+        max_y = gy !max_y;
+      }
+  in
+  let meta = { lbox; n_labels = nl; n_points = n; n_text = !n_text } in
+  ( meta,
     Map_labels.stored_v2 ~body
       ~deflated:(Deflate.deflate_raw ~level:label_deflate_level body) )
 
@@ -2736,18 +2829,26 @@ let build ?(options = default_options) db tables ~manifest ~data =
   (* With points of interest, the house numbers are in the second pass (December 15,
      2026): in the label set of their zoom, not in the last tier's own label chunks. *)
   let housenumber_cls = Label_style.index "housenumber" in
+  let hn_min_zoom = Label_style.classes.(housenumber_cls).min_zoom in
   let hn = E.(Labels.Label.cls = int housenumber_cls) in
+  let not_hn = E.(Labels.Label.cls <> int housenumber_cls) in
   let label_sources, label_tables, labels_table =
     if options.labels then (
-      let table, s = Labels.materialize db tables in
+      let table, s =
+        Labels.materialize ~sort:false ~keep_cache:options.pois db tables
+      in
       drop_if "render/label_ways";
       drop_if "render/label_chains";
       let tbls =
         Array.mapi
           (fun index tr ->
+            let exclude_hn =
+              (options.pois && index = last)
+              || tr.Tiers.max_zoom +. Labels.margin <=. hn_min_zoom
+            in
             ( Some
-                (if options.pois && index = last then
-                   Labels.build ~where:E.(not hn) db table ~index tr
+                (if exclude_hn then
+                   Labels.build ~where:not_hn db table ~index tr
                  else Labels.build db table ~index tr),
               Printf.sprintf "render/labels%d" index ))
           options.tiers
@@ -2758,7 +2859,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
   in
   let poi_sources, poi_tables =
     if options.labels && options.pois then begin
-      let table, s = Pois.materialize db tables in
+      let table, s = Pois.materialize ~sort:false db tables in
+      Build.clear_polygon_classes ();
       let hn_set =
         Poi_style.set_of_zoom Label_style.classes.(housenumber_cls).min_zoom
       in
@@ -2857,20 +2959,19 @@ let build ?(options = default_options) db tables ~manifest ~data =
           let n_pieces = ref 0 and merge_jumps = ref 0 and fallbacks = ref 0 in
           let cuts = ref [] in
           let label_in_flight = Queue.create () in
-          let write_label (chunk, bytes, (bx0, by0, bx1, by1), hash) =
+          let write_label (meta, bytes, (bx0, by0, bx1, by1), hash) =
             let len = Bytes.length bytes in
             let pad = ((!offset + 63) / 64 * 64) - !offset in
             output_string oc (String.make pad '\000');
             offset := !offset + pad;
             output_bytes oc bytes;
-            let np = Bigarray.Array1.dim chunk.Map_labels.points / 2 in
             (* The manifest's box: grown by the reach of the labels' texts. *)
             let box =
               {
-                Map_chunk.min_x = fmin chunk.box.min_x bx0;
-                min_y = fmin chunk.box.min_y by0;
-                max_x = fmax chunk.box.max_x bx1;
-                max_y = fmax chunk.box.max_y by1;
+                Map_chunk.min_x = fmin meta.lbox.min_x bx0;
+                min_y = fmin meta.lbox.min_y by0;
+                max_x = fmax meta.lbox.max_x bx1;
+                max_y = fmax meta.lbox.max_y by1;
               }
             in
             Grow.add entries
@@ -2880,37 +2981,37 @@ let build ?(options = default_options) db tables ~manifest ~data =
                    length = len;
                    prefix = len;
                    box;
-                   features = Array.length chunk.labels;
-                   points = np;
+                   features = meta.n_labels;
+                   points = meta.n_points;
                    hash;
                    tail_hash = Map_manifest.empty_hash content_hash;
                  });
             offset := !offset + len;
-            n_labels := !n_labels + Array.length chunk.labels;
-            n_points := !n_points + np;
+            n_labels := !n_labels + meta.n_labels;
+            n_points := !n_points + meta.n_points;
             n_bytes := !n_bytes + len;
-            Array.iter
-              (fun (l : Map_labels.label) ->
-                n_text := !n_text + String.length l.text)
-              chunk.labels
+            n_text := !n_text + meta.n_text
           in
-          let encode items =
-            let chunk, bytes =
+          let n_label_classes = Array.length label_classes in
+          let hash_bytes bytes =
+            Map_digest.digest content_hash (Bytes.unsafe_to_string bytes)
+          in
+          let encode ~need_hash items =
+            let meta, bytes =
               if options.format_v3 then
-                let chunk, s =
-                  encode_labels_v2 ?icons ~tier:tier_index
-                    ~quantum:(v3_quantum tier_index) items
+                let meta, s =
+                  encode_labels_v2 ~classes:n_label_classes ?icons
+                    ~tier:tier_index ~quantum:(v3_quantum tier_index) items
                 in
-                (chunk, Bytes.unsafe_of_string s)
+                (meta, Bytes.unsafe_of_string s)
               else
                 let chunk = encode_labels ~tier:tier_index items in
-                (chunk, Map_labels.to_bytes_with ~blit:fast_blit_payload chunk)
+                Map_labels.check ~classes:n_label_classes ?icons chunk;
+                ( label_meta_of_chunk chunk,
+                  Map_labels.to_bytes_with ~blit:fast_blit_payload chunk )
             in
-            Map_labels.check ~classes:(Array.length label_classes) ?icons chunk;
-            let hash =
-              Map_digest.digest content_hash (Bytes.unsafe_to_string bytes)
-            in
-            (chunk, bytes, hash)
+            let hash = if need_hash then hash_bytes bytes else "" in
+            (meta, bytes, hash)
           in
           let union (x0, y0, x1, y1) (a0, b0, a1, b1) =
             (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1)
@@ -2952,10 +3053,13 @@ let build ?(options = default_options) db tables ~manifest ~data =
                     fallback = false;
                   }
                 in
+                let with_hash (meta, b, pbox, h) =
+                  (meta, b, pbox, if String.length h = 0 then hash_bytes b else h)
+                in
                 let alone () =
                   List.map
                     (fun (_, ((_, b, _, _) as w), _) ->
-                      ( w,
+                      ( with_hash w,
                         {
                           pieces = 1;
                           piece_bytes = Bytes.length b;
@@ -2968,14 +3072,16 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 Queue.push
                   (Engine_pool.Pool.async (fun () ->
                        match ps with
-                       | [ (_, w, _) ] -> [ (w, cut) ]
+                       | [ (_, w, _) ] -> [ (with_hash w, cut) ]
                        | _ ->
                            let items =
                              List.concat_map (fun (items, _, _) -> items) ps
                            in
-                           let chunk, bytes, hash = encode items in
+                           let meta, bytes, hash =
+                             encode ~need_hash:true items
+                           in
                            if Bytes.length bytes <= Option.get merge then
-                             [ ((chunk, bytes, box, hash), cut) ]
+                             [ ((meta, bytes, box, hash), cut) ]
                            else alone ()))
                   out_q;
                 drain_out (2 * Engine_pool.Pool.domains ())
@@ -3012,11 +3118,12 @@ let build ?(options = default_options) db tables ~manifest ~data =
               let pbox = !pending_box and first_box = !pending_first in
               pending := [];
               pending_bytes := 0;
+              let need_hash = Option.is_none merge in
               Queue.push
                 (Engine_pool.Pool.async (fun () ->
-                     let chunk, bytes, hash = encode items in
+                     let meta, bytes, hash = encode ~need_hash items in
                      ( (match merge with Some _ -> items | None -> []),
-                       (chunk, bytes, pbox, hash),
+                       (meta, bytes, pbox, hash),
                        first_box )))
                 label_in_flight;
               drain_labels (2 * Engine_pool.Pool.domains ())
@@ -3085,13 +3192,51 @@ let build ?(options = default_options) db tables ~manifest ~data =
                             let osm_type_c = Batch.column b L.osm_type in
                             let osm_id_c = Batch.column b L.osm_id in
                             let piece_c = Batch.column b L.piece in
-                            let lons_c = Batch.column b T.lons in
-                            let lats_c = Batch.column b T.lats in
+                            let lons_v =
+                              Slice.Int_list.of_slice (Batch.column b T.lons)
+                            and lats_v =
+                              Slice.Int_list.of_slice (Batch.column b T.lats)
+                            in
                             let prep_row row =
-                              let lons = Slice.get_int_array lons_c row
-                              and lats = Slice.get_int_array lats_c row in
-                              let lxs, lys, (lx0, ly0, lx1, ly1) =
-                                project_and_box ~format_v3:false frame lons lats
+                              let a = Slice.Int_list.row_start lons_v row
+                              and e = Slice.Int_list.row_end lons_v row
+                              and la = Slice.Int_list.row_start lats_v row in
+                              let np = e - a in
+                              let lxs, lys, lx0, ly0, lx1, ly1 =
+                                if np = 1 then begin
+                                  let fx =
+                                    Map_pack.x_of_lon frame
+                                      (Slice.Int_list.elem lons_v a)
+                                  and fy =
+                                    Map_pack.y_of_lat frame
+                                      (Slice.Int_list.elem lats_v la)
+                                  in
+                                  ([| fx |], [| fy |], fx, fy, fx, fy)
+                                end
+                                else begin
+                                  let xs = Array.create_float np
+                                  and ys = Array.create_float np in
+                                  let x0 = ref infinity
+                                  and y0 = ref infinity
+                                  and x1 = ref neg_infinity
+                                  and y1 = ref neg_infinity in
+                                  for i = 0 to np - 1 do
+                                    let fx =
+                                      Map_pack.x_of_lon frame
+                                        (Slice.Int_list.elem lons_v (a + i))
+                                    and fy =
+                                      Map_pack.y_of_lat frame
+                                        (Slice.Int_list.elem lats_v (la + i))
+                                    in
+                                    Array.unsafe_set xs i fx;
+                                    Array.unsafe_set ys i fy;
+                                    if fx <. !x0 then x0 := fx;
+                                    if fx >. !x1 then x1 := fx;
+                                    if fy <. !y0 then y0 := fy;
+                                    if fy >. !y1 then y1 := fy
+                                  done;
+                                  (xs, ys, !x0, !y0, !x1, !y1)
+                                end
                               in
                               let l =
                                 {

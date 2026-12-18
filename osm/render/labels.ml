@@ -3,7 +3,6 @@ open Map_format
 module F = Osm_geometry.Feature_tables
 module P = F.Polygons
 module Rules = Osm_geometry.Rules
-module Geom = Spatial_geom.Geom
 
 let min (a : int) (b : int) = if a <= b then a else b
 let max (a : int) (b : int) = if a >= b then a else b
@@ -14,12 +13,13 @@ let max (a : int) (b : int) = if a >= b then a else b
 let unit_m = Line_merge.unit_m
 let deg v = float v *. 1e-7
 
-let proj_y lat =
-  int_of_float (Float.round (Mercator.y_of_lat (deg lat) /. unit_m))
-
 external rust_project_y_tagged_n :
   int array -> int array -> (int[@untagged]) -> unit
   = "caml_osmg_project_y_tagged_n_byte" "caml_osmg_project_y_tagged_n"
+[@@noalloc]
+
+external rust_unproj_y_tagged : int array -> int array -> unit
+  = "caml_osmg_unproj_y_tagged"
 [@@noalloc]
 
 type area_scratch = {
@@ -107,7 +107,8 @@ let length px py =
   done;
   !l
 
-(* Projected length directly from Slice.Int_list lon/lat columns, with zero array allocation. *)
+(* Projected length directly from Slice.Int_list lon/lat columns, using AVX2 batch
+   projection into per-domain scratch buffers with zero per-row array allocation. *)
 let length_lon_lat_slice lons_v lats_v row =
   let a = Slice.Int_list.row_start lons_v row
   and b = Slice.Int_list.row_end lons_v row in
@@ -115,12 +116,19 @@ let length_lon_lat_slice lons_v lats_v row =
   if n < 2 then 0.
   else begin
     let la = Slice.Int_list.row_start lats_v row in
+    let sc = Domain.DLS.get area_scratch_key in
+    let lats = ensure_scratch sc.lats n in
+    if n <= 65_536 && lats != sc.lats then sc.lats <- lats;
+    for k = 0 to n - 1 do
+      Array.unsafe_set lats k (Slice.Int_list.elem lats_v (la + k))
+    done;
+    let py = project_y_scratch lats n in
     let prev_x = ref (Slice.Int_list.elem lons_v a) in
-    let prev_y = ref (proj_y (Slice.Int_list.elem lats_v la)) in
+    let prev_y = ref (Array.unsafe_get py 0) in
     let l = ref 0. in
     for k = 1 to n - 1 do
       let x = Slice.Int_list.elem lons_v (a + k) in
-      let y = proj_y (Slice.Int_list.elem lats_v (la + k)) in
+      let y = Array.unsafe_get py k in
       l := !l +. Float.hypot (float (x - !prev_x)) (float (y - !prev_y));
       prev_x := x;
       prev_y := y
@@ -573,11 +581,14 @@ let places (t : Build.tables) =
   |> Q.flat_map_batch ~at_most_one:true "place_geom" Place_geom.def
        [ u_lon; u_lat ] (fun b ->
          let lon_c = Batch.column b u_lon and lat_c = Batch.column b u_lat in
+         let lons_buf, lats_buf = Domain.DLS.get point_buf_key in
          fun row out ->
            let lon = Slice.get lon_c row and lat = Slice.get lat_c row in
+           Array.unsafe_set lons_buf 0 lon;
+           Array.unsafe_set lats_buf 0 lat;
            Rows.add out (fun o ->
-               Record.set_int_array o Place_geom.lons [| lon |];
-               Record.set_int_array o Place_geom.lats [| lat |];
+               Record.set_int_array o Place_geom.lons lons_buf;
+               Record.set_int_array o Place_geom.lats lats_buf;
                Record.set o Place_geom.hilbert
                  (Spatial.Hilbert.of_lon_lat lon lat)))
   |> Q.select
@@ -717,8 +728,10 @@ let areas (t : Build.tables) =
       let poly_tbl, area_cls =
         Table.with_int8_column t.polygons ~name:"area_cls" cls_ba
           ~decode:(fun b ->
-            if b = 255 || b land 0x80 = 0 then -1
-            else Array.unsafe_get area_label_of_style (b land 0x7f))
+            if b land Build.poly_flag_area_label = 0 then -1
+            else
+              let sc = Build.poly_decode_style b in
+              if sc < 0 then -1 else Array.unsafe_get area_label_of_style sc)
           ~keep:(fun c -> c >= 0)
           ()
       in
@@ -1035,8 +1048,12 @@ let chains ways places =
             in
             if k = 0 then total := len else total := !total + len - 1
           done;
-          let xs = Array.make !total 0 in
-          let ys = Array.make !total 0 in
+          let total_n = !total in
+          let sc = Domain.DLS.get area_scratch_key in
+          let xs = ensure_scratch sc.px total_n in
+          if total_n <= 65_536 && xs != sc.px then sc.px <- xs;
+          let ys = ensure_scratch sc.lats total_n in
+          if total_n <= 65_536 && ys != sc.lats then sc.lats <- ys;
           let pos = ref 0 in
           for k = 0 to ng - 1 do
             let idx = Array.unsafe_get order k in
@@ -1078,8 +1095,8 @@ let chains ways places =
               done;
             pos := !p
           done;
-          Record.set_int_array o Concat.lons xs;
-          Record.set_int_array o Concat.lats ys
+          Record.set_int_subarray o Concat.lons xs 0 total_n;
+          Record.set_int_subarray o Concat.lats ys 0 total_n
         end)
   in
   let cls = col ~ty:Type.int "label_cls"
@@ -1159,65 +1176,87 @@ let fixed_point_labels (t : Build.tables) =
     |> finish
   in
   let polys =
-    Q.scan t.polygons
-    |> Q.flat_map_batch ~at_most_one:true "hn_poly" Label.def
-         [
-           P.osm_type;
-           P.osm_id;
-           P.lons;
-           P.lats;
-           P.rings;
-           P.polygons;
-           P.tag_keys;
-           P.tag_values;
-         ] (fun b ->
-           let osm_type_c = Batch.column b P.osm_type
-           and osm_id_c = Batch.column b P.osm_id in
-           let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
-           and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
-           and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
-           and polygons_v =
-             Slice.Int_list.of_slice (Batch.column b P.polygons)
-           in
-           let kc = Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
-           and vc =
-             Slice.String_list_codes.of_slice (Batch.column b P.tag_values)
-           in
-           let k_hn = Slice.String_list_codes.find_code kc "addr:housenumber" in
-           let k_name = Slice.String_list_codes.find_code kc "name" in
-           let text_of =
-             Label_style.compile_text ~lang:None ~keys:kc ~values:vc
-           in
-           fun row out ->
-             if k_hn >= 0 then
-               match text_of ~cls:housenumber_cls row with
-               | None -> ()
-               | Some text -> (
-                   (* Skip polygons that already have a name label. *)
-                   let k0 = Slice.String_list_codes.row_start kc row
-                   and k1 = Slice.String_list_codes.row_end kc row in
-                   let rec has_name j =
-                     if j = k1 then false
-                     else if Slice.String_list_codes.code kc j = k_name then
-                       true
-                     else has_name (j + 1)
-                   in
-                   if k_name < 0 || not (has_name k0) then
-                     match
-                       area_anchor_views lons_v lats_v rings_v polygons_v row
-                     with
-                     | None -> ()
-                     | Some (x, y, _) ->
-                         let osm_type =
-                           match Slice.get osm_type_c row with
-                           | "relation" -> 2
-                           | _ -> 1
+    let emit_hn_poly ?(skip_name_check = false) src =
+      src
+      |> Q.flat_map_batch ~at_most_one:true "hn_poly" Label.def
+           [
+             P.osm_type;
+             P.osm_id;
+             P.lons;
+             P.lats;
+             P.rings;
+             P.polygons;
+             P.tag_keys;
+             P.tag_values;
+           ] (fun b ->
+             let osm_type_c = Batch.column b P.osm_type
+             and osm_id_c = Batch.column b P.osm_id in
+             let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
+             and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
+             and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
+             and polygons_v =
+               Slice.Int_list.of_slice (Batch.column b P.polygons)
+             in
+             let kc =
+               Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
+             and vc =
+               Slice.String_list_codes.of_slice (Batch.column b P.tag_values)
+             in
+             let k_hn =
+               Slice.String_list_codes.find_code kc "addr:housenumber"
+             in
+             let k_name =
+               if skip_name_check then -1
+               else Slice.String_list_codes.find_code kc "name"
+             in
+             let text_of =
+               Label_style.compile_text ~lang:None ~keys:kc ~values:vc
+             in
+             fun row out ->
+               if k_hn >= 0 then
+                 match text_of ~cls:housenumber_cls row with
+                 | None -> ()
+                 | Some text -> (
+                     let no_name =
+                       if skip_name_check || k_name < 0 then true
+                       else
+                         let k0 = Slice.String_list_codes.row_start kc row
+                         and k1 = Slice.String_list_codes.row_end kc row in
+                         let rec has_name j =
+                           if j = k1 then false
+                           else if Slice.String_list_codes.code kc j = k_name
+                           then true
+                           else has_name (j + 1)
                          in
-                         emit_point out ~cls:housenumber_cls ~priority:hn_c.base
-                           ~min_zoom:hn_c.min_zoom ~max_zoom:hn_c.max_zoom ~text
-                           ~osm_type ~osm_id:(Slice.get osm_id_c row) ~lon:x
-                           ~lat:y))
-    |> finish
+                         not (has_name k0)
+                     in
+                     if no_name then
+                       match
+                         area_anchor_views lons_v lats_v rings_v polygons_v row
+                       with
+                       | None -> ()
+                       | Some (x, y, _) ->
+                           let osm_type =
+                             match Slice.get osm_type_c row with
+                             | "relation" -> 2
+                             | _ -> 1
+                           in
+                           emit_point out ~cls:housenumber_cls
+                             ~priority:hn_c.base ~min_zoom:hn_c.min_zoom
+                             ~max_zoom:hn_c.max_zoom ~text ~osm_type
+                             ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y))
+      |> finish
+    in
+    match Build.cached_polygon_classes t.polygons with
+    | Some cls_ba ->
+        let poly_tbl, _ =
+          Table.with_int8_column t.polygons ~name:"hn_flag" cls_ba
+            ~decode:(fun b -> b land Build.poly_flag_hn_unnamed)
+            ~keep:(fun f -> f <> 0)
+            ()
+        in
+        emit_hn_poly ~skip_name_check:true (Q.scan poly_tbl)
+    | None -> emit_hn_poly (Q.scan t.polygons)
   in
   Q.union [ nodes; polys ] |> finish
 
@@ -1236,7 +1275,7 @@ type stats = {
   rows : int;
 }
 
-let materialize db (t : Build.tables) =
+let materialize ?(sort = true) ?(keep_cache = false) db (t : Build.tables) =
   Db.materialize db ways_path (label_ways t |> Q.order_by [ Way.osm_id ]);
   let ways = Db.table db ways_path ~def:Way.def in
   let lines =
@@ -1259,14 +1298,16 @@ let materialize db (t : Build.tables) =
     (Line_merge.places lines |> Q.order_by [ Line_merge.Place.way ]);
   let places_t = Db.table db chains_path ~def:Line_merge.Place.def in
   let p = places t
-  and f = fixed_point_labels t
   and a = areas t
-  and c = chains ways places_t in
-  Db.materialize db labels_path
-    (Q.union [ p; f; a; c ]
-    |> Q.bind Label.def
-    |> Q.order_by [ Label.hilbert; Label.osm_type; Label.osm_id ]);
-  Build.clear_polygon_classes ();
+  and c = chains ways places_t
+  and f = fixed_point_labels t in
+  let q = Q.union [ p; a; c; f ] |> Q.bind Label.def in
+  let q =
+    if sort then Q.order_by [ Label.hilbert; Label.osm_type; Label.osm_id ] q
+    else q
+  in
+  Db.materialize db labels_path q;
+  if not keep_cache then Build.clear_polygon_classes ();
   let table = Db.table db labels_path ~def:Label.def in
   let np = ref 0 and na = ref 0 and nl = ref 0 in
   Q.scan table |> Q.select [ Label.cls ]
@@ -1414,28 +1455,44 @@ let placement cls : Map_labels.placement =
    pixel at the tier's detail zoom), dropped when shorter than a guess of its text at
    the most detailed zoom the tier is drawn at, and cut into pieces of at most 1024
    pixels at the detail zoom. *)
+let tier_pieces_line_n (tr : Tiers.tier) ~cls ~text px_in lats_in n_in =
+  let c = Label_style.classes.(cls) in
+  let py_in = project_y_scratch lats_in n_in in
+  let tolerance = pixel_m tr.detail_zoom /. unit_m in
+  let kept =
+    Spatial_geom.Simplify.line_arrays ~tolerance px_in py_in ~off:0 ~len:n_in
+  in
+  let nk = Array.length kept in
+  if nk < 2 then []
+  else begin
+    let px = Array.make nk 0 and py = Array.make nk 0 in
+    for j = 0 to nk - 1 do
+      let idx = Array.unsafe_get kept j in
+      Array.unsafe_set px j (Array.unsafe_get px_in idx);
+      Array.unsafe_set py j (Array.unsafe_get py_in idx)
+    done;
+    let len_m = length px py *. unit_m in
+    let zmax = Float.min 19. (tr.max_zoom +. margin) in
+    let text_px =
+      (0.55 *. c.style.size_px *. float (utf8_length text)) +. 8.
+    in
+    if len_m /. pixel_m zmax <. text_px then []
+    else
+      let piece_m = 1024. *. pixel_m tr.detail_zoom in
+      let n = max 1 (int_of_float (Float.ceil (len_m /. piece_m))) in
+      let unproj_piece (xs, ys) =
+        let out = Array.make (Array.length ys) 0 in
+        rust_unproj_y_tagged ys out;
+        (xs, out)
+      in
+      if n <= 1 then [ unproj_piece (px, py) ]
+      else List.map unproj_piece (cut px py n)
+  end
+
 let tier_pieces (tr : Tiers.tier) ~cls ~text lons lats =
   match placement cls with
   | Point -> [ (lons, lats) ]
-  | Line ->
-      let c = Label_style.classes.(cls) in
-      let px = lons and py = Array.map proj_y lats in
-      let tolerance = pixel_m tr.detail_zoom /. unit_m in
-      let kept =
-        Spatial_geom.Simplify.line ~tolerance (Geom.Coords.of_arrays px py)
-      in
-      let px = Array.map (fun i -> px.(i)) kept
-      and py = Array.map (fun i -> py.(i)) kept in
-      let len_m = length px py *. unit_m in
-      let zmax = Float.min 19. (tr.max_zoom +. margin) in
-      let text_px =
-        (0.55 *. c.style.size_px *. float (utf8_length text)) +. 8.
-      in
-      if Array.length px < 2 || len_m /. pixel_m zmax <. text_px then []
-      else
-        let piece_m = 1024. *. pixel_m tr.detail_zoom in
-        let n = max 1 (int_of_float (Float.ceil (len_m /. piece_m))) in
-        cut px py n |> List.map (fun (xs, ys) -> (xs, Array.map unproj_y ys))
+  | Line -> tier_pieces_line_n tr ~cls ~text lons lats (Array.length lons)
 
 (* The reach of a label beyond its points, Mercator metres on each axis: half its text
    (a guess from its length, wider than the canvas's measure for Latin text) and its
@@ -1508,12 +1565,31 @@ let build ?path ?where ?(also = []) db labels ~index (tr : Tiers.tier) =
                 Hilbert curve in Web Mercator), of the box of the label's points. *)
              match placement cls with
              | Point ->
-                 let x0, y0, x1, y1 = bounds_slice lons_v lats_v row in
+                 let a = Slice.Int_list.row_start lons_v row
+                 and e = Slice.Int_list.row_end lons_v row in
+                 let key =
+                   if e - a = 1 then
+                     let x = Slice.Int_list.elem lons_v a
+                     and y =
+                       Slice.Int_list.elem lats_v
+                         (Slice.Int_list.row_start lats_v row)
+                     in
+                     Tiers.box_key x y x y
+                   else
+                     let x0, y0, x1, y1 = bounds_slice lons_v lats_v row in
+                     Tiers.box_key x0 y0 x1 y1
+                 in
                  Rows.add out (fun o ->
                      Record.copy_from o Tier_label.lons lons_c row;
                      Record.copy_from o Tier_label.lats lats_c row;
-                     Record.set o Tier_label.hilbert (Tiers.box_key x0 y0 x1 y1))
+                     Record.set o Tier_label.hilbert key)
              | Line ->
+                 let sc = Domain.DLS.get area_scratch_key in
+                 let px_in, n_in = copy_int_list_into lons_v row sc.px in
+                 if n_in <= 65_536 && px_in != sc.px then sc.px <- px_in;
+                 let lats_in, _ = copy_int_list_into lats_v row sc.lats in
+                 if n_in <= 65_536 && lats_in != sc.lats then
+                   sc.lats <- lats_in;
                  List.iter
                    (fun (xs, ys) ->
                      let x0, y0, x1, y1 = bounds xs ys in
@@ -1522,9 +1598,8 @@ let build ?path ?where ?(also = []) db labels ~index (tr : Tiers.tier) =
                          Record.set_int_array o Tier_label.lats ys;
                          Record.set o Tier_label.hilbert
                            (Tiers.box_key x0 y0 x1 y1)))
-                   (tier_pieces tr ~cls ~text:(Slice.get text_c row)
-                      (Slice.get_int_array lons_c row)
-                      (Slice.get_int_array lats_c row)))
+                   (tier_pieces_line_n tr ~cls ~text:(Slice.get text_c row)
+                      px_in lats_in n_in))
     |> Q.select
          [
            Label.cls;

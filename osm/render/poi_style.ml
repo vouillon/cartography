@@ -386,27 +386,71 @@ let classify ~named tags =
 
 module C = Engine.Slice.String_list_codes
 
+type compiled_poi = {
+  k_dict : C.dict_key;
+  k_size : int;
+  v_dict : C.dict_key;
+  v_size : int;
+  k_shop : int;
+  key_mask : bool array;
+  pairs : unit Int_tbl.t;
+}
+
+let compile_cache : compiled_poi option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
+
 let compile ~keys:kc ~values:vc =
-  (* The pairs of the table as codes of these dictionaries (a pair absent from either is
-     in no row), and the code of [shop]. *)
-  let pairs = Int_tbl.create 256 in
-  List.iter
-    (fun (k, v, _) ->
-      let a = C.find_code kc k and b = C.find_code vc v in
-      if a >= 0 && b >= 0 then Int_tbl.replace pairs ((a lsl 31) lor b) ())
-    table;
-  let k_shop = C.find_code kc "shop" in
+  let d =
+    match Domain.DLS.get compile_cache with
+    | Some d
+      when C.same_dict_key d.k_dict kc
+           && d.k_size = C.dict_size kc
+           && C.same_dict_key d.v_dict vc
+           && d.v_size = C.dict_size vc ->
+        d
+    | _ ->
+        let k_size = C.dict_size kc in
+        let key_mask = Array.make k_size false in
+        let pairs = Int_tbl.create 256 in
+        List.iter
+          (fun (k, v, _) ->
+            let a = C.find_code kc k and b = C.find_code vc v in
+            if a >= 0 && b >= 0 then begin
+              if a < k_size then Array.unsafe_set key_mask a true;
+              Int_tbl.replace pairs ((a lsl 31) lor b) ()
+            end)
+          table;
+        let k_shop = C.find_code kc "shop" in
+        let d =
+          {
+            k_dict = C.dict_key kc;
+            k_size;
+            v_dict = C.dict_key vc;
+            v_size = C.dict_size vc;
+            k_shop;
+            key_mask;
+            pairs;
+          }
+        in
+        Domain.DLS.set compile_cache (Some d);
+        d
+  in
+  let k_shop = d.k_shop and key_mask = d.key_mask and pairs = d.pairs in
+  let km_len = Array.length key_mask in
   fun row ->
     let k0 = C.row_start kc row
     and k1 = C.row_end kc row
     and v0 = C.row_start vc row in
     let rec go j =
-      j < k1
-      &&
-      let k = C.code kc j in
-      (k_shop >= 0 && k = k_shop)
-      || Int_tbl.mem pairs ((k lsl 31) lor C.code vc (v0 + (j - k0)))
-      || go (j + 1)
+      if j >= k1 then false
+      else
+        let k = C.code kc j in
+        if k = k_shop && k_shop >= 0 then true
+        else if
+          k >= 0 && k < km_len && Array.unsafe_get key_mask k
+          && Int_tbl.mem pairs ((k lsl 31) lor C.code vc (v0 + (j - k0)))
+        then true
+        else go (j + 1)
     in
     go k0
 
@@ -445,13 +489,17 @@ let size_unit = 1000.
 let size_from_m2 = 1000.
 let size_max = 6000
 
+let cat_rank =
+  Array.init count (fun cat ->
+      let g = categories.(cat).group in
+      let first = ref cat in
+      while !first > 0 && categories.(!first - 1).group = g do
+        decr first
+      done;
+      cat - !first)
+
 let priority ~cat ~group ~named ~ground_m2 =
-  (* Rank in its group: its index less that of the group's first category. *)
-  let first = ref cat in
-  while !first > 0 && categories.(!first - 1).group = categories.(cat).group do
-    decr first
-  done;
-  let rank = cat - !first in
+  let rank = Array.unsafe_get cat_rank cat in
   let size =
     if ground_m2 >. size_from_m2 then
       min size_max

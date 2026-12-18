@@ -412,7 +412,7 @@ let sources_with ~filter_tier ?lines ?tier (t : Build.tables) =
         let pred = match keep with Some f -> f | None -> fun c -> c >= 0 in
         let poly_tbl, poly_cls =
           Table.with_int8_column t.polygons ~name:"cls" cls_ba
-            ~decode:(fun b -> if b = 255 then -1 else b land 0x7f)
+            ~decode:Build.poly_decode_style
             ~keep:pred ()
         in
         Q.scan poly_tbl

@@ -74,9 +74,36 @@ let class_has f = E.func1 "class_has" Type.int Type.bool f (col "style_class")
 (* ---- Extent and projection ---- *)
 
 (* Single-pass polygon classification cache populated during [extent] and consumed across
-   zoom tiers (1 byte per row: 255 = unclassified, 0..Style.count-1 = class). Keyed by
-   physical identity of [tables.polygons] and capped at 200M rows (~200 MB). *)
+   zoom tiers, {!Labels} and {!Pois} (1 byte per row: bits 0..4 hold a compact area style
+   code with 31 = unclassified, bit 5 = maybe_poi, bit 6 = unnamed housenumber, bit 7 =
+   named area label). Keyed by physical identity of [tables.polygons] and capped at 200M
+   rows (~200 MB). *)
 type poly_cls_cache = { tbl : Table.t; cls : Engine_buffer.uint8s }
+
+let poly_flag_area_label = 0x80
+let poly_flag_hn_unnamed = 0x40
+let poly_flag_maybe_poi = 0x20
+let poly_unclassified_code = 0x1f
+
+let poly_area_code_of_style, poly_style_of_area_code, poly_area_count =
+  let to_code = Array.make Style.count poly_unclassified_code in
+  let from_code = Array.make 32 (-1) in
+  let n = ref 0 in
+  for c = 0 to Style.count - 1 do
+    match Style.classes.(c).geometry with
+    | Style.Area ->
+        let k = !n in
+        if k < poly_unclassified_code then begin
+          to_code.(c) <- k;
+          from_code.(k) <- c
+        end;
+        incr n
+    | Style.Line -> ()
+  done;
+  (to_code, from_code, !n)
+
+let[@inline] poly_decode_style b =
+  Array.unsafe_get poly_style_of_area_code (b land 0x1f)
 
 let poly_cls_limit = 200_000_000
 let last_poly_cls : poly_cls_cache option Atomic.t = Atomic.make None
@@ -96,8 +123,10 @@ module Cls_centre = struct
 end
 
 (* Classify every polygon once (reading only tags and bounding box, never coordinates).
-   Bit 7 (0x80) of [cls] marks polygons whose style class has an area label and that carry
-   a [name] tag, allowing {!Labels.areas} to skip >99% of polygons before decoding geometry. *)
+   Packs compact area class (bits 0..4) + [poly_flag_maybe_poi] (bit 5) +
+   [poly_flag_hn_unnamed] (bit 6) + [poly_flag_area_label] (bit 7), allowing
+   {!Labels.areas}, {!Labels.fixed_point_labels} and {!Pois.areas} to skip >90-99% of
+   polygons before decoding geometry or re-classifying tags. *)
 let area_label_mask =
   Array.init Style.count (fun c -> Option.is_some (Label_style.area_class c))
 
@@ -117,23 +146,35 @@ let polygon_classes_and_centres t =
          let y0_v = Slice.Int.of_slice (Batch.column b P.min_lat)
          and y1_v = Slice.Int.of_slice (Batch.column b P.max_lat) in
          let k_name = Slice.String_list_codes.find_code kc "name" in
+         let k_hn = Slice.String_list_codes.find_code kc "addr:housenumber" in
          let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
+         let maybe_poi = Poi_style.compile ~keys:kc ~values:vc in
          fun row out ->
            let c = classify row in
-           let flagged =
-             if c >= 0 && k_name >= 0 && Array.unsafe_get area_label_mask c then
-               let k0 = Slice.String_list_codes.row_start kc row
-               and k1 = Slice.String_list_codes.row_end kc row in
-               let rec has_name j =
-                 if j = k1 then false
-                 else if Slice.String_list_codes.code kc j = k_name then true
-                 else has_name (j + 1)
-               in
-               if has_name k0 then c lor 0x80 else c
-             else c
+           let code =
+             if c < 0 then poly_unclassified_code
+             else Array.unsafe_get poly_area_code_of_style c
            in
+           let want_area_lbl = c >= 0 && Array.unsafe_get area_label_mask c in
+           let flags = ref 0 in
+           if (want_area_lbl && k_name >= 0) || k_hn >= 0 then begin
+             let k0 = Slice.String_list_codes.row_start kc row
+             and k1 = Slice.String_list_codes.row_end kc row in
+             let has_name = ref false and has_hn = ref false in
+             for j = k0 to k1 - 1 do
+               let k = Slice.String_list_codes.code kc j in
+               if k = k_name && k_name >= 0 then has_name := true
+               else if k = k_hn && k_hn >= 0 then has_hn := true
+             done;
+             if want_area_lbl && !has_name then
+               flags := !flags lor poly_flag_area_label;
+             if !has_hn && not !has_name then
+               flags := !flags lor poly_flag_hn_unnamed
+           end;
+           if maybe_poi row then flags := !flags lor poly_flag_maybe_poi;
+           let packed = code lor !flags in
            Rows.add out (fun o ->
-               Record.set o Cls_centre.cls flagged;
+               Record.set o Cls_centre.cls packed;
                if c >= 0 && Style.has_fill c && not (Slice.Int.is_null x0_v row)
                then begin
                  Record.set o Cls_centre.lon
@@ -148,7 +189,7 @@ let polygon_classes_and_centres t =
 let centres_from_cache t cls_ba =
   let tbl, _ =
     Table.with_int8_column t.polygons ~name:"style_class" cls_ba
-      ~decode:(fun b -> if b = 255 then -1 else b land 0x7f)
+      ~decode:poly_decode_style
       ~keep:(fun c -> c >= 0 && Style.has_fill c)
       ()
   in
@@ -261,7 +302,7 @@ let extent t =
   in
   let poly_len = Table.length t.polygons in
   let cls_ba =
-    if Style.count < 127 && poly_len > 0 && poly_len <= poly_cls_limit then
+    if poly_area_count < poly_unclassified_code && poly_len > 0 && poly_len <= poly_cls_limit then
       Some (Engine_buffer.create Engine_buffer.uint8 poly_len)
     else None
   in
@@ -278,20 +319,16 @@ let extent t =
         | Some ba ->
             let base = !row_idx in
             for i = 0 to len - 1 do
-              let c = Slice.Int.get cc i in
-              A.unsafe_set ba (base + i) (if c < 0 then 255 else c)
+              A.unsafe_set ba (base + i) (Slice.Int.get cc i)
             done
         | None -> ());
         row_idx := !row_idx + len;
         (* Count filled rows in this batch before buffering. *)
         let kept = ref 0 in
         for i = 0 to len - 1 do
-          let c = Slice.Int.get cc i in
-          if
-            c >= 0
-            && Style.has_fill (c land 0x7f)
-            && not (Slice.Int.is_null lc i)
-          then incr kept
+          let c = poly_decode_style (Slice.Int.get cc i) in
+          if c >= 0 && Style.has_fill c && not (Slice.Int.is_null lc i) then
+            incr kept
         done;
         let klen = !kept in
         if klen > 0 then begin
@@ -299,12 +336,9 @@ let extent t =
           if !hist_mode then begin
             let lh = !lon_hist and th = !lat_hist in
             for i = 0 to len - 1 do
-              let c = Slice.Int.get cc i in
-              if
-                c >= 0
-                && Style.has_fill (c land 0x7f)
-                && not (Slice.Int.is_null lc i)
-              then begin
+              let c = poly_decode_style (Slice.Int.get cc i) in
+              if c >= 0 && Style.has_fill c && not (Slice.Int.is_null lc i) then
+                begin
                 let bx = bucket_of (Slice.Int.get lc i)
                 and by = bucket_of (Slice.Int.get tc i) in
                 Array.unsafe_set lh bx (Array.unsafe_get lh bx + 1);
@@ -318,12 +352,9 @@ let extent t =
             let xs = !lons and ys = !lats in
             let w = ref !n in
             for i = 0 to len - 1 do
-              let c = Slice.Int.get cc i in
-              if
-                c >= 0
-                && Style.has_fill (c land 0x7f)
-                && not (Slice.Int.is_null lc i)
-              then begin
+              let c = poly_decode_style (Slice.Int.get cc i) in
+              if c >= 0 && Style.has_fill c && not (Slice.Int.is_null lc i) then
+                begin
                 let pos = !w in
                 A.unsafe_set xs pos (Int32.of_int (Slice.Int.get lc i));
                 A.unsafe_set ys pos (Int32.of_int (Slice.Int.get tc i));

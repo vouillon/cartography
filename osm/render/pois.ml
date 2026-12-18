@@ -230,141 +230,195 @@ let nodes (t : Build.tables) =
            end)
   |> Q.select row_cols
 
+type step2_bufs = {
+  s_cls : int array;
+  s_prio : int array;
+  s_mz : float array;
+  s_type : int array;
+  s_id : int array;
+  s_lon : int array;
+  s_lat : int array;
+}
+
+let step2_bufs_key =
+  Domain.DLS.new_key (fun () ->
+      {
+        s_cls = [| 0 |];
+        s_prio = [| 0 |];
+        s_mz = [| 0. |];
+        s_type = [| 0 |];
+        s_id = [| 0 |];
+        s_lon = [| 0 |];
+        s_lat = [| 0 |];
+      })
+
+let point_buf_key = Domain.DLS.new_key (fun () -> ([| 0 |], [| 0 |]))
+
 let areas (t : Build.tables) =
-  Q.scan t.polygons
-  |> Q.flat_map_batch "poi_area" Row.def
-       [
-         P.osm_type;
-         P.osm_id;
-         P.lons;
-         P.lats;
-         P.rings;
-         P.polygons;
-         P.tag_keys;
-         P.tag_values;
-       ] (fun b ->
-         let osm_type_c = Batch.column b P.osm_type
-         and osm_id_c = Batch.column b P.osm_id in
-         let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
-         and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
-         and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
-         and polygons_v =
-           Slice.Int_list.of_slice (Batch.column b P.polygons)
-         in
-         let keys_c = Batch.column b P.tag_keys
-         and vals_c = Batch.column b P.tag_values in
-         let kc = Slice.String_list_codes.of_slice keys_c
-         and vc = Slice.String_list_codes.of_slice vals_c in
-         let maybe = Poi_style.compile ~keys:kc ~values:vc in
-         let style_class = Style.compile_classifier Area ~keys:kc ~values:vc in
-         let lc = get_local_counts () in
-         fun row out ->
-           if maybe row then begin
-             let tags =
-               Rules.zip (Slice.get keys_c row) (Slice.get vals_c row)
+  let emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v ~polygons_v
+      ~keys_c ~vals_c ~style_of ~lc row out =
+    let tags = Rules.zip (Slice.get keys_c row) (Slice.get vals_c row) in
+    let text = name_of tags in
+    let named = Option.is_some text in
+    let cat = Poi_style.classify ~named tags in
+    if cat < 0 then count_unnamed lc ~named tags;
+    (* A named area of water, a park or a wood has its area label. *)
+    let labelled =
+      cat >= 0 && named
+      &&
+      let sc = style_of row in
+      sc >= 0
+      &&
+      match Label_style.area_class sc with
+      | Some c -> c <> building_cls && c <> landuse_cls
+      | None -> false
+    in
+    if labelled then lc.labelled <- lc.labelled + 1;
+    if cat >= 0 && not labelled then
+      match Labels.area_anchor_views lons_v lats_v rings_v polygons_v row with
+      | None -> ()
+      | Some (_, y, area)
+        when (not named) && cat = parking
+             && not (Poi_style.large_parking ~area_m2:area ~lat:y) ->
+          let grp = Poi_style.categories.(cat).group in
+          lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
+      | Some (x, y, area) ->
+          let la0 = Slice.Int_list.row_start lons_v row
+          and la1 = Slice.Int_list.row_end lons_v row
+          and ta0 = Slice.Int_list.row_start lats_v row in
+          let x0 = ref max_int
+          and y0 = ref max_int
+          and x1 = ref min_int
+          and y1 = ref min_int in
+          for i = 0 to la1 - la0 - 1 do
+            let vx = Slice.Int_list.elem lons_v (la0 + i)
+            and vy = Slice.Int_list.elem lats_v (ta0 + i) in
+            if vx < !x0 then x0 := vx;
+            if vx > !x1 then x1 := vx;
+            if vy < !y0 then y0 := vy;
+            if vy > !y1 then y1 := vy
+          done;
+          let ((bx0, by0, bx1, by1) as box) = (!x0, !y0, !x1, !y1) in
+          let osm_type =
+            match Slice.get osm_type_c row with "relation" -> 2 | _ -> 1
+          in
+          let text =
+            Poi_style.label_text ~cat ~name:(Option.value text ~default:"") tags
+          in
+          let osm_id = Slice.get osm_id_c row in
+          let tx_h = floor_div x tile_size and ty_h = floor_div y tile_size in
+          set_row out ~cat ~tile:(pack_tile tx_h ty_h) ~is_halo:false ~named
+            ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area;
+          (* Emit halo copies into any neighboring 1-degree tile overlapped by
+             the 30 m-grown box so node-in-area dedup stays exact across edges. *)
+          let my = int_of_float (Float.ceil (30. /. 111_195. *. 1e7)) in
+          let mid_lat = (by0 + by1) / 2 in
+          let mx =
+            int_of_float
+              (Float.ceil
+                 (30.
+                 /. (111_195.
+                    *. Float.max 0.01
+                         (Float.cos
+                            (float mid_lat *. 1e-7 *. Float.pi /. 180.)))
+                 *. 1e7))
+          in
+          let gx0 = bx0 - mx
+          and gx1 = bx1 + mx
+          and gy0 = by0 - my
+          and gy1 = by1 + my in
+          let cell = 20_000 in
+          let cx0 = gx0 / cell
+          and cx1 = gx1 / cell
+          and cy0 = gy0 / cell
+          and cy1 = gy1 / cell in
+          if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) <= 4096 then
+            let tx0 = floor_div gx0 tile_size
+            and tx1 = floor_div gx1 tile_size
+            and ty0 = floor_div gy0 tile_size
+            and ty1 = floor_div gy1 tile_size in
+            if tx0 <> tx_h || tx1 <> tx_h || ty0 <> ty_h || ty1 <> ty_h then
+              for tx = tx0 to tx1 do
+                for ty = ty0 to ty1 do
+                  if tx <> tx_h || ty <> ty_h then
+                    set_row out ~cat ~tile:(pack_tile tx ty) ~is_halo:true
+                      ~named ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area
+                done
+              done
+  in
+  match Build.cached_polygon_classes t.polygons with
+  | Some cls_ba ->
+      let poly_tbl, style_col =
+        Table.with_int8_column t.polygons ~name:"poi_style_cls" cls_ba
+          ~decode:(fun b ->
+            if b land Build.poly_flag_maybe_poi = 0 then -2
+            else Build.poly_decode_style b)
+          ~keep:(fun c -> c >= -1)
+          ()
+      in
+      Q.scan poly_tbl
+      |> Q.flat_map_batch "poi_area" Row.def
+           [
+             style_col;
+             P.osm_type;
+             P.osm_id;
+             P.lons;
+             P.lats;
+             P.rings;
+             P.polygons;
+             P.tag_keys;
+             P.tag_values;
+           ] (fun b ->
+             let style_c = Batch.column b style_col in
+             let osm_type_c = Batch.column b P.osm_type
+             and osm_id_c = Batch.column b P.osm_id in
+             let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
+             and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
+             and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
+             and polygons_v =
+               Slice.Int_list.of_slice (Batch.column b P.polygons)
              in
-             let text = name_of tags in
-             let named = Option.is_some text in
-             let cat = Poi_style.classify ~named tags in
-             if cat < 0 then count_unnamed lc ~named tags;
-             (* A named area of water, a park or a wood has its area label. *)
-             let labelled () =
-               named
-               &&
-               let sc = style_class row in
-               sc >= 0
-               &&
-               match Label_style.area_class sc with
-               | Some c -> c <> building_cls && c <> landuse_cls
-               | None -> false
+             let keys_c = Batch.column b P.tag_keys
+             and vals_c = Batch.column b P.tag_values in
+             let lc = get_local_counts () in
+             let style_of row = Slice.get style_c row in
+             fun row out ->
+               emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
+                 ~polygons_v ~keys_c ~vals_c ~style_of ~lc row out)
+      |> Q.select row_cols
+  | None ->
+      Q.scan t.polygons
+      |> Q.flat_map_batch "poi_area" Row.def
+           [
+             P.osm_type;
+             P.osm_id;
+             P.lons;
+             P.lats;
+             P.rings;
+             P.polygons;
+             P.tag_keys;
+             P.tag_values;
+           ] (fun b ->
+             let osm_type_c = Batch.column b P.osm_type
+             and osm_id_c = Batch.column b P.osm_id in
+             let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
+             and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
+             and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
+             and polygons_v =
+               Slice.Int_list.of_slice (Batch.column b P.polygons)
              in
-             let labelled = cat >= 0 && labelled () in
-             if labelled then lc.labelled <- lc.labelled + 1;
-             if cat >= 0 && not labelled then
-               match
-                 Labels.area_anchor_views lons_v lats_v rings_v polygons_v row
-               with
-               | None -> ()
-               | Some (_, y, area)
-                 when (not named) && cat = parking
-                      && not (Poi_style.large_parking ~area_m2:area ~lat:y) ->
-                   let grp = Poi_style.categories.(cat).group in
-                   lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
-               | Some (x, y, area) ->
-                   let la0 = Slice.Int_list.row_start lons_v row
-                   and la1 = Slice.Int_list.row_end lons_v row
-                   and ta0 = Slice.Int_list.row_start lats_v row in
-                   let x0 = ref max_int
-                   and y0 = ref max_int
-                   and x1 = ref min_int
-                   and y1 = ref min_int in
-                   for i = 0 to la1 - la0 - 1 do
-                     let vx = Slice.Int_list.elem lons_v (la0 + i)
-                     and vy = Slice.Int_list.elem lats_v (ta0 + i) in
-                     if vx < !x0 then x0 := vx;
-                     if vx > !x1 then x1 := vx;
-                     if vy < !y0 then y0 := vy;
-                     if vy > !y1 then y1 := vy
-                   done;
-                   let ((bx0, by0, bx1, by1) as box) = (!x0, !y0, !x1, !y1) in
-                   let osm_type =
-                     match Slice.get osm_type_c row with
-                     | "relation" -> 2
-                     | _ -> 1
-                   in
-                   let text =
-                     Poi_style.label_text ~cat
-                       ~name:(Option.value text ~default:"")
-                       tags
-                   in
-                   let osm_id = Slice.get osm_id_c row in
-                   let tx_h = floor_div x tile_size
-                   and ty_h = floor_div y tile_size in
-                   set_row out ~cat ~tile:(pack_tile tx_h ty_h) ~is_halo:false
-                     ~named ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area;
-                   (* Emit halo copies into any neighboring 1-degree tile overlapped by
-                      the 30 m-grown box so node-in-area dedup stays exact across edges. *)
-                   let my =
-                     int_of_float (Float.ceil (30. /. 111_195. *. 1e7))
-                   in
-                   let mid_lat = (by0 + by1) / 2 in
-                   let mx =
-                     int_of_float
-                       (Float.ceil
-                          (30.
-                          /. (111_195.
-                             *. Float.max 0.01
-                                  (Float.cos
-                                     (float mid_lat *. 1e-7 *. Float.pi /. 180.))
-                             )
-                          *. 1e7))
-                   in
-                   let gx0 = bx0 - mx
-                   and gx1 = bx1 + mx
-                   and gy0 = by0 - my
-                   and gy1 = by1 + my in
-                   let cell = 20_000 in
-                   let cx0 = gx0 / cell
-                   and cx1 = gx1 / cell
-                   and cy0 = gy0 / cell
-                   and cy1 = gy1 / cell in
-                   if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) <= 4096 then
-                     let tx0 = floor_div gx0 tile_size
-                     and tx1 = floor_div gx1 tile_size
-                     and ty0 = floor_div gy0 tile_size
-                     and ty1 = floor_div gy1 tile_size in
-                     if tx0 <> tx_h || tx1 <> tx_h || ty0 <> ty_h || ty1 <> ty_h
-                     then
-                       for tx = tx0 to tx1 do
-                         for ty = ty0 to ty1 do
-                           if tx <> tx_h || ty <> ty_h then
-                             set_row out ~cat ~tile:(pack_tile tx ty)
-                               ~is_halo:true ~named ~text ~osm_type ~osm_id
-                               ~lon:x ~lat:y ~box ~area
-                         done
-                       done
-           end)
-  |> Q.select row_cols
+             let keys_c = Batch.column b P.tag_keys
+             and vals_c = Batch.column b P.tag_values in
+             let kc = Slice.String_list_codes.of_slice keys_c
+             and vc = Slice.String_list_codes.of_slice vals_c in
+             let maybe = Poi_style.compile ~keys:kc ~values:vc in
+             let style_of = Style.compile_classifier Area ~keys:kc ~values:vc in
+             let lc = get_local_counts () in
+             fun row out ->
+               if maybe row then
+                 emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
+                   ~polygons_v ~keys_c ~vals_c ~style_of ~lc row out)
+      |> Q.select row_cols
 
 (* ---- Duplicates ---- *)
 
@@ -563,7 +617,7 @@ let step1_cols : Exprs.t =
     Row.area;
   ]
 
-let materialize db (t : Build.tables) =
+let materialize ?(sort = true) db (t : Build.tables) =
   (* Stage 1: per (cat, 1-degree tile) node-in-area drop (parallel & out-of-core). *)
   let step1_udf =
     Agg.udf_record "poi_dedup_tile" Step1.def step1_cols (fun g o ->
@@ -606,19 +660,23 @@ let materialize db (t : Build.tables) =
             + (y / cell land 0xffff)
           in
           let grid = Int_tbl.create (max 16 (!n_nodes / 2)) in
+          let next_node = Array.make n (-1) in
           for i = 0 to n - 1 do
-            if osm_type.(i) = 0 then begin
-              let k = key lon.(i) lat.(i) in
-              Int_tbl.replace grid k
-                (i :: Option.value (Int_tbl.find_opt grid k) ~default:[])
+            if Array.unsafe_get osm_type i = 0 then begin
+              let k = key (Array.unsafe_get lon i) (Array.unsafe_get lat i) in
+              (match Int_tbl.find_opt grid k with
+              | Some head ->
+                  Array.unsafe_set next_node i head;
+                  Int_tbl.replace grid k i
+              | None -> Int_tbl.add grid k i)
             end
           done;
           for a = 0 to n - 1 do
-            if osm_type.(a) <> 0 then begin
-              let bx0 = x0_a.(a)
-              and by0 = y0_a.(a)
-              and bx1 = x1_a.(a)
-              and by1 = y1_a.(a) in
+            if Array.unsafe_get osm_type a <> 0 then begin
+              let bx0 = Array.unsafe_get x0_a a
+              and by0 = Array.unsafe_get y0_a a
+              and bx1 = Array.unsafe_get x1_a a
+              and by1 = Array.unsafe_get y1_a a in
               let my = int_of_float (Float.ceil (lat_units 30.)) in
               let mx =
                 int_of_float (Float.ceil (lon_units 30. ((by0 + by1) / 2)))
@@ -638,23 +696,26 @@ let materialize db (t : Build.tables) =
                       Int_tbl.find_opt grid (key (cx * cell) (cy * cell))
                     with
                     | None -> ()
-                    | Some l ->
-                        List.iter
-                          (fun i ->
-                            if
-                              (not dropped.(i))
-                              && lon.(i) >= gx0
-                              && lon.(i) <= gx1
-                              && lat.(i) >= gy0
-                              && lat.(i) <= gy1
-                              && ((not named.(i))
-                                 || (not named.(a))
-                                 || String.equal text.(i) text.(a))
-                            then begin
-                              dropped.(i) <- true;
-                              incr dropped_nodes
-                            end)
-                          l
+                    | Some head ->
+                        let j = ref head in
+                        while !j >= 0 do
+                          let i = !j in
+                          if
+                            (not (Array.unsafe_get dropped i))
+                            && Array.unsafe_get lon i >= gx0
+                            && Array.unsafe_get lon i <= gx1
+                            && Array.unsafe_get lat i >= gy0
+                            && Array.unsafe_get lat i <= gy1
+                            && ((not (Array.unsafe_get named i))
+                               || (not (Array.unsafe_get named a))
+                               || String.equal (Array.unsafe_get text i)
+                                    (Array.unsafe_get text a))
+                          then begin
+                            Array.unsafe_set dropped i true;
+                            incr dropped_nodes
+                          end;
+                          j := Array.unsafe_get next_node i
+                        done
                   done
                 done
             end
@@ -678,32 +739,45 @@ let materialize db (t : Build.tables) =
         add_step1_counts ~nodes:!n_nodes ~areas:!n_areas
           ~dropped:!dropped_nodes ~pk;
         let kept = Array.of_list (List.rev !kept_rev) in
+        let klen = Array.length kept in
         let is_stop_cat = cat_val = bus_stop || cat_val = tram_stop in
         Record.set_int_array o Step1.m_type
-          (Array.map
-             (fun i -> if is_stop_cat && named.(i) then -1 else osm_type.(i))
-             kept);
+          (Array.init klen (fun k ->
+               let i = Array.unsafe_get kept k in
+               if is_stop_cat && Array.unsafe_get named i then -1
+               else Array.unsafe_get osm_type i));
         Record.set_int_array o Step1.m_id
-          (Array.map
-             (fun i -> if is_stop_cat && named.(i) then -1 else osm_id.(i))
-             kept);
+          (Array.init klen (fun k ->
+               let i = Array.unsafe_get kept k in
+               if is_stop_cat && Array.unsafe_get named i then -1
+               else Array.unsafe_get osm_id i));
         Record.set o Step1.m_text
-          (Array.to_list
-             (Array.map
-                (fun i -> if is_stop_cat && named.(i) then text.(i) else "")
-                kept));
+          (List.init klen (fun k ->
+               let i = Array.unsafe_get kept k in
+               if is_stop_cat && Array.unsafe_get named i then
+                 Array.unsafe_get text i
+               else ""));
         Record.set o Step1.named
-          (Array.to_list (Array.map (fun i -> named.(i)) kept));
+          (List.init klen (fun k ->
+               Array.unsafe_get named (Array.unsafe_get kept k)));
         Record.set o Step1.text
-          (Array.to_list (Array.map (fun i -> text.(i)) kept));
+          (List.init klen (fun k ->
+               Array.unsafe_get text (Array.unsafe_get kept k)));
         Record.set_int_array o Step1.osm_type
-          (Array.map (fun i -> osm_type.(i)) kept);
+          (Array.init klen (fun k ->
+               Array.unsafe_get osm_type (Array.unsafe_get kept k)));
         Record.set_int_array o Step1.osm_id
-          (Array.map (fun i -> osm_id.(i)) kept);
-        Record.set_int_array o Step1.lon (Array.map (fun i -> lon.(i)) kept);
-        Record.set_int_array o Step1.lat (Array.map (fun i -> lat.(i)) kept);
-        Record.set o Step1.area
-          (Array.to_list (Array.map (fun i -> area.(i)) kept)))
+          (Array.init klen (fun k ->
+               Array.unsafe_get osm_id (Array.unsafe_get kept k)));
+        Record.set_int_array o Step1.lon
+          (Array.init klen (fun k ->
+               Array.unsafe_get lon (Array.unsafe_get kept k)));
+        Record.set_int_array o Step1.lat
+          (Array.init klen (fun k ->
+               Array.unsafe_get lat (Array.unsafe_get kept k)));
+        Record.set_float_array o Step1.area
+          (Array.init klen (fun k ->
+               Array.unsafe_get area (Array.unsafe_get kept k))))
   in
   let s1_cat = col ~ty:Type.int "cat"
   and s1_m_type = col ~ty:Type.int "m_type"
@@ -750,13 +824,33 @@ let materialize db (t : Build.tables) =
           Poi_style.priority ~cat:cat_val ~group:grp ~named:nm
             ~ground_m2:(ar *. c *. c)
         in
-        if n = 1 || m_type_val >= 0 then begin
+        if n = 1 then begin
+          let la = Slice.get lat_s 0 in
+          let p = prio_of (Slice.get named_s 0) la (Slice.get area_s 0) in
+          let sb = Domain.DLS.get step2_bufs_key in
+          Array.unsafe_set sb.s_cls 0 cls_val;
+          Array.unsafe_set sb.s_prio 0 p;
+          Array.unsafe_set sb.s_mz 0 mz_val;
+          Array.unsafe_set sb.s_type 0 (Slice.get osm_type_s 0);
+          Array.unsafe_set sb.s_id 0 (Slice.get osm_id_s 0);
+          Array.unsafe_set sb.s_lon 0 (Slice.get lon_s 0);
+          Array.unsafe_set sb.s_lat 0 la;
+          Record.set_int_array o Kept.cls sb.s_cls;
+          Record.set_int_array o Kept.priority sb.s_prio;
+          Record.set_float_array o Kept.min_zoom sb.s_mz;
+          Record.set o Kept.text [ Slice.get text_s 0 ];
+          Record.set_int_array o Kept.osm_type sb.s_type;
+          Record.set_int_array o Kept.osm_id sb.s_id;
+          Record.set_int_array o Kept.lon sb.s_lon;
+          Record.set_int_array o Kept.lat sb.s_lat
+        end
+        else if m_type_val >= 0 then begin
           Record.set_int_array o Kept.cls (Array.make n cls_val);
           Record.set_int_array o Kept.priority
             (Array.init n (fun i ->
                  prio_of (Slice.get named_s i) (Slice.get lat_s i)
                    (Slice.get area_s i)));
-          Record.set o Kept.min_zoom (List.init n (fun _ -> mz_val));
+          Record.set_float_array o Kept.min_zoom (Array.make n mz_val);
           Record.set o Kept.text (List.init n (Slice.get text_s));
           Record.set_int_array o Kept.osm_type
             (Array.init n (Slice.get osm_type_s));
@@ -804,7 +898,7 @@ let materialize db (t : Build.tables) =
             (Array.map
                (fun i -> prio_of true lat.(i) (Slice.get area_s i))
                kept);
-          Record.set o Kept.min_zoom (List.init klen (fun _ -> mz_val));
+          Record.set_float_array o Kept.min_zoom (Array.make klen mz_val);
           Record.set o Kept.text
             (List.init klen (fun _ -> Slice.get text_s 0));
           Record.set_int_array o Kept.osm_type
@@ -863,11 +957,14 @@ let materialize db (t : Build.tables) =
     |> Q.flat_map_batch ~at_most_one:true "poi_geom" Geom.def [ u_lon; u_lat ]
          (fun b ->
            let lon_c = Batch.column b u_lon and lat_c = Batch.column b u_lat in
+           let lons_buf, lats_buf = Domain.DLS.get point_buf_key in
            fun row out ->
              let lon = Slice.get lon_c row and lat = Slice.get lat_c row in
+             Array.unsafe_set lons_buf 0 lon;
+             Array.unsafe_set lats_buf 0 lat;
              Rows.add out (fun o ->
-                 Record.set_int_array o Geom.lons [| lon |];
-                 Record.set_int_array o Geom.lats [| lat |];
+                 Record.set_int_array o Geom.lons lons_buf;
+                 Record.set_int_array o Geom.lats lats_buf;
                  Record.set o Geom.hilbert (Spatial.Hilbert.of_lon_lat lon lat)))
     |> Q.select
          [
@@ -883,8 +980,12 @@ let materialize db (t : Build.tables) =
            Geom.hilbert;
          ]
     |> Q.bind Labels.Label.def
-    |> Q.order_by
-         [ Labels.Label.hilbert; Labels.Label.osm_type; Labels.Label.osm_id ]
+  in
+  let q =
+    if sort then
+      Q.order_by
+        [ Labels.Label.hilbert; Labels.Label.osm_type; Labels.Label.osm_id ] q
+    else q
   in
   let gen = Atomic.fetch_and_add current_gen 1 + 1 in
   reset_counts ();
@@ -895,7 +996,9 @@ let materialize db (t : Build.tables) =
         (!cnt_nodes, !cnt_areas, !cnt_dropped, !cnt_merged, !cnt_pk))
   in
   let unnamed, places, labelled_areas = collect_local_counts gen in
-  let per = Array.make Poi_style.count (0, 0, 0) in
+  let per_r = Array.make Poi_style.count 0
+  and per_nm = Array.make Poi_style.count 0
+  and per_ar = Array.make Poi_style.count 0 in
   let module L = Labels.Label in
   Q.scan table
   |> Q.select [ L.cls; L.text; L.osm_type ]
@@ -905,12 +1008,14 @@ let materialize db (t : Build.tables) =
       and ty = Batch.column b L.osm_type in
       for i = 0 to Batch.length b - 1 do
         let c = Slice.get cls i - Label_style.count in
-        let r, nm, ar = per.(c) in
-        per.(c) <-
-          ( r + 1,
-            (if not (String.equal (Slice.get tx i) "") then nm + 1 else nm),
-            if Slice.get ty i <> 0 then ar + 1 else ar )
+        per_r.(c) <- per_r.(c) + 1;
+        if String.length (Slice.get tx i) > 0 then
+          per_nm.(c) <- per_nm.(c) + 1;
+        if Slice.get ty i <> 0 then per_ar.(c) <- per_ar.(c) + 1
       done);
+  let per =
+    Array.init Poi_style.count (fun c -> (per_r.(c), per_nm.(c), per_ar.(c)))
+  in
   ( table,
     {
       nodes = nn;

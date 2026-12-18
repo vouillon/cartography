@@ -47,11 +47,24 @@ val extent : tables -> (int * int * int * int) option
     it, a maritime boundary) are left out. The frame's origin is its centre, and
     the client's initial view fits it. [None] when there is no filled area. *)
 
+val poly_flag_area_label : int
+(** Bit 7 ([0x80]): named polygon whose style class has an area label. *)
+
+val poly_flag_hn_unnamed : int
+(** Bit 6 ([0x40]): unnamed polygon carrying [addr:housenumber]. *)
+
+val poly_flag_maybe_poi : int
+(** Bit 5 ([0x20]): polygon matching {!Poi_style.compile}. *)
+
+val poly_decode_style : int -> int
+(** Decodes the {!Style} class id ([-1] when unclassified) from a cached byte. *)
+
 val cached_polygon_classes : Table.t -> Engine_buffer.uint8s option
-(** Cached 1-byte-per-row classification of [polygons] populated by {!extent}
-    (255 = unclassified; otherwise bits 0..6 hold [0 .. Style.count - 1] and bit
-    7 [0x80] marks named polygons with an area label), avoiding redundant tag
-    decoding and classification across zoom tiers and {!Labels.areas}. *)
+(** Cached 1-byte-per-row classification and label/POI flags of [polygons]
+    populated by {!extent}: bits 0..4 hold the compact area class code
+    ([31] = unclassified, decoded via {!poly_decode_style}), bit 5 marks
+    {!poly_flag_maybe_poi}, bit 6 marks {!poly_flag_hn_unnamed}, and bit 7 marks
+    {!poly_flag_area_label}. *)
 
 val clear_polygon_classes : unit -> unit
 (** Releases the cached polygon classification buffer. *)

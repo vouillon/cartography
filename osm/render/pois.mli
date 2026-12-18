@@ -45,8 +45,9 @@ type stats = {
 val path : string
 (** ["render/pois"]. *)
 
-val materialize : Db.t -> Build.tables -> Table.t * stats
-(** Writes [render/pois], sorted by {!Labels.Label.hilbert}, type, id. *)
+val materialize : ?sort:bool -> Db.t -> Build.tables -> Table.t * stats
+(** Writes [render/pois] (sorted by {!Labels.Label.hilbert}, type, id when
+    [sort] is true, the default). *)
 
 val dedup :
   cat:int array ->

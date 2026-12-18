@@ -171,6 +171,18 @@ val zigzag : int -> int
 val stored_version : Container.source -> int
 (** The version of a label chunk (its magic checked). @raise Container.Format_error *)
 
+val body_v2_with :
+  ?icons:int array ->
+  encode_rice_zigzag:(int array -> string) ->
+  tier:int ->
+  quantum:float ->
+  label array ->
+  xs:int array ->
+  ys:int array ->
+  string
+(** Like {!body_v2}, using [encode_rice_zigzag] for the anchor and delta Rice
+    streams (e.g. a SIMD encoder matching {!Rice32.encode_zigzag}). *)
+
 val body_v2 :
   ?icons:int array ->
   tier:int ->
