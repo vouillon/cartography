@@ -49,12 +49,15 @@ type ends = {
   extension_diagnostics : CL.diagnostic list;
 }
 
-let coastline_way row =
+let way_of_slices ~ids ~firsts ~lasts ~lons ~lats k =
   {
-    CL.id = Row.get row CT.osm_id;
-    first_node = Row.get row CT.first_node;
-    last_node = Row.get row CT.last_node;
-    coords = Shapes.coords (Row.get row CT.lons) (Row.get row CT.lats);
+    CL.id = Slice.get ids k;
+    first_node = Slice.get firsts k;
+    last_node = Slice.get lasts k;
+    coords =
+      Geom.Coords.of_arrays
+        (Slice.get_int_array lons k)
+        (Slice.get_int_array lats k);
   }
 
 let ends ?extract ?(cell = default_cell) ~coastlines () =
@@ -65,16 +68,54 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
            CT.osm_id; CT.first_node; CT.last_node; CT.lons; CT.lats; CT.complete;
          ]
   in
-  let rows = ref 0 and complete = ref true and summaries = ref [] in
-  Q.iter_rows
-    (fun row ->
-      incr rows;
-      (match Row.get_opt row CT.complete with
-      | Some true -> ()
-      | _ -> complete := false);
-      Option.iter
-        (fun r -> summaries := CL.summary r (coastline_way row) :: !summaries)
-        extract)
+  let valid_rect =
+    match extract with
+    | Some r when r.Clip.xmin < r.xmax && r.ymin < r.ymax -> Some r
+    | _ -> None
+  in
+  let rows = ref 0 and complete = ref true and summary_chunks = ref [] in
+  Q.iter_batches
+    (fun b ->
+      let nb = Batch.length b in
+      if nb > 0 then begin
+        rows := !rows + nb;
+        let comp = Batch.column b CT.complete in
+        let cv = Slice.Bool.of_slice comp in
+        for k = 0 to nb - 1 do
+          if !complete && (Slice.Bool.is_null cv k || not (Slice.Bool.get cv k))
+          then complete := false
+        done;
+        match valid_rect with
+        | None -> ()
+        | Some r ->
+            let ids = Batch.column b CT.osm_id
+            and firsts = Batch.column b CT.first_node
+            and lasts = Batch.column b CT.last_node
+            and lons = Batch.column b CT.lons
+            and lats = Batch.column b CT.lats in
+            let chunk =
+              if Engine_pool.Pool.parallel () && nb >= 64 then begin
+                let parts =
+                  min (Engine_pool.Pool.domains ()) ((nb + 15) / 16)
+                in
+                let per = (nb + parts - 1) / parts in
+                let out = Array.make nb None in
+                Engine_pool.Pool.iter ~n:parts (fun p ->
+                    let lo = p * per in
+                    let hi = min nb (lo + per) in
+                    for k = lo to hi - 1 do
+                      let w = way_of_slices ~ids ~firsts ~lasts ~lons ~lats k in
+                      Array.unsafe_set out k (Some (CL.summary r w))
+                    done);
+                Array.map Option.get out
+              end
+              else
+                Array.init nb (fun k ->
+                    CL.summary r
+                      (way_of_slices ~ids ~firsts ~lasts ~lons ~lats k))
+            in
+            summary_chunks := chunk :: !summary_chunks
+      end)
     (scan ());
   let none =
     {
@@ -87,15 +128,49 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
       extension_diagnostics = [];
     }
   in
-  match extract with
-  | Some r when r.xmin < r.xmax && r.ymin < r.ymax ->
-      let e = CL.ends r (Array.of_list (List.rev !summaries)) in
+  match valid_rect with
+  | Some r ->
+      let summaries = Array.concat (List.rev !summary_chunks) in
+      let e = CL.ends r summaries in
       let blocked = ref [] in
       if Array.length e.dangling > 0 then
-        Q.iter_rows
-          (fun row ->
-            blocked :=
-              List.rev_append (CL.blocked e (coastline_way row)) !blocked)
+        Q.iter_batches
+          (fun b ->
+            let nb = Batch.length b in
+            if nb > 0 then begin
+              let ids = Batch.column b CT.osm_id
+              and firsts = Batch.column b CT.first_node
+              and lasts = Batch.column b CT.last_node
+              and lons = Batch.column b CT.lons
+              and lats = Batch.column b CT.lats in
+              if Engine_pool.Pool.parallel () && nb >= 64 then begin
+                let parts =
+                  min (Engine_pool.Pool.domains ()) ((nb + 15) / 16)
+                in
+                let per = (nb + parts - 1) / parts in
+                let part_res = Array.make parts [] in
+                Engine_pool.Pool.iter ~n:parts (fun p ->
+                    let lo = p * per in
+                    let hi = min nb (lo + per) in
+                    let acc = ref [] in
+                    for k = lo to hi - 1 do
+                      let w = way_of_slices ~ids ~firsts ~lasts ~lons ~lats k in
+                      acc := List.rev_append (CL.blocked e w) !acc
+                    done;
+                    Array.unsafe_set part_res p !acc);
+                for p = 0 to parts - 1 do
+                  blocked :=
+                    List.rev_append
+                      (List.rev (Array.unsafe_get part_res p))
+                      !blocked
+                done
+              end
+              else
+                for k = 0 to nb - 1 do
+                  let w = way_of_slices ~ids ~firsts ~lasts ~lons ~lats k in
+                  blocked := List.rev_append (CL.blocked e w) !blocked
+                done
+            end)
           (scan ());
       let exts, xdiag = CL.extend e !blocked in
       {
@@ -105,7 +180,7 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
         extensions = List.mapi CL.extension_way exts;
         extension_diagnostics = xdiag;
       }
-  | _ -> none
+  | None -> none
 
 (* A grid for the queries that find no cell (no rectangle): any. *)
 let grid_of t =
@@ -167,10 +242,10 @@ end
 let set_multi_polygon out ~lons ~lats ~rings ~polygons
     (mp : Geom.Multi_polygon.t) =
   let xs, ys = Geom.Coords.to_arrays mp.coords in
-  Record.set out lons (Array.to_list xs);
-  Record.set out lats (Array.to_list ys);
-  Record.set out rings (Array.to_list mp.rings);
-  Record.set out polygons (Array.to_list mp.polygons)
+  Record.set_int_array out lons xs;
+  Record.set_int_array out lats ys;
+  Record.set_int_array out rings mp.rings;
+  Record.set_int_array out polygons mp.polygons
 
 let cell_udf g =
   let module O = Cell_out in
@@ -276,8 +351,8 @@ let cells t ~coastlines =
                  Record.set r Fragment.id f.id;
                  Record.set r Fragment.first_node f.first_node;
                  Record.set r Fragment.last_node f.last_node;
-                 Record.set r Fragment.lons (Array.to_list xs);
-                 Record.set r Fragment.lats (Array.to_list ys)))
+                 Record.set_int_array r Fragment.lons xs;
+                 Record.set_int_array r Fragment.lats ys))
            (CL.fragments g (way_of_input row)))
   |> Q.order_by [ Fragment.j; Fragment.i ]
   |> Q.group_by [ Fragment.j; Fragment.i ] [ cell_udf g ]
@@ -361,57 +436,130 @@ let assembly t ~cells =
       ] (fun grp out ->
         let column e = Group.column grp e in
         let n = Group.length grp in
-        let ints e =
-          let s = column e in
-          Array.init n (Slice.get s)
+        let js_s = Slice.Int.of_slice (column SC.j)
+        and is_s = Slice.Int.of_slice (column SC.i)
+        and cr_s = Slice.Bool.of_slice (column SC.crossed)
+        and w_s = Slice.Bool.of_slice (column SC.west)
+        and e_s = Slice.Bool.of_slice (column SC.east)
+        and s_s = Slice.Bool.of_slice (column SC.south)
+        and nn_s = Slice.Bool.of_slice (column SC.north) in
+        let inner_s = Slice.Int.of_slice (column SC.inner_rings)
+        and pieces_s = Slice.Int.of_slice (column SC.pieces)
+        and cross_s = Slice.Int.of_slice (column SC.crossings)
+        and walk_s = Slice.Int.of_slice (column SC.walk_rings)
+        and isl_s = Slice.Int.of_slice (column SC.islands)
+        and lakes_s = Slice.Int.of_slice (column SC.lakes) in
+        let kinds_s = column SC.kinds
+        and land_kinds_s = column SC.land_kinds
+        and msgs_s = column SC.messages
+        and land_msgs_s = column SC.land_messages in
+        let parts =
+          if Engine_pool.Pool.parallel () && n >= 1024 then
+            min (Engine_pool.Pool.domains ()) ((n + 255) / 256)
+          else 1
         in
-        let bools e =
-          let s = column e in
-          Array.init n (Slice.get s)
+        let per = if parts <= 1 then n else (n + parts - 1) / parts in
+        (* Phase 1: extract crossed cells and sum integer stats in parallel. *)
+        let part_crossed = Array.make parts [||] in
+        let part_sums = Array.make parts (0, 0, 0, 0, 0, 0) in
+        let run_phase1 p =
+          let lo = p * per in
+          let hi = min n (lo + per) in
+          let cnt = ref 0 in
+          let s_inner = ref 0
+          and s_pieces = ref 0
+          and s_cross = ref 0
+          and s_walk = ref 0
+          and s_isl = ref 0
+          and s_lakes = ref 0 in
+          for k = lo to hi - 1 do
+            if Slice.Bool.get cr_s k then incr cnt;
+            s_inner := !s_inner + Slice.Int.get inner_s k;
+            s_pieces := !s_pieces + Slice.Int.get pieces_s k;
+            s_cross := !s_cross + Slice.Int.get cross_s k;
+            s_walk := !s_walk + Slice.Int.get walk_s k;
+            s_isl := !s_isl + Slice.Int.get isl_s k;
+            s_lakes := !s_lakes + Slice.Int.get lakes_s k
+          done;
+          Array.unsafe_set part_sums p
+            (!s_inner, !s_pieces, !s_cross, !s_walk, !s_isl, !s_lakes);
+          if !cnt > 0 then begin
+            let arr = Array.make !cnt (0, 0, [||]) in
+            let w = ref 0 in
+            for k = lo to hi - 1 do
+              if Slice.Bool.get cr_s k then begin
+                Array.unsafe_set arr !w
+                  ( Slice.Int.get is_s k,
+                    Slice.Int.get js_s k,
+                    [|
+                      Slice.Bool.get w_s k;
+                      Slice.Bool.get e_s k;
+                      Slice.Bool.get s_s k;
+                      Slice.Bool.get nn_s k;
+                    |] );
+                incr w
+              end
+            done;
+            Array.unsafe_set part_crossed p arr
+          end
         in
-        let js = ints SC.j and is = ints SC.i and crossed = bools SC.crossed in
-        let w = bools SC.west
-        and e_ = bools SC.east
-        and s_ = bools SC.south
-        and nn = bools SC.north in
-        let crossed_cells =
-          List.filter_map
-            (fun k ->
-              if crossed.(k) then
-                Some (is.(k), js.(k), [| w.(k); e_.(k); s_.(k); nn.(k) |])
-              else None)
-            (List.init n Fun.id)
+        if parts > 1 then Engine_pool.Pool.iter ~n:parts run_phase1
+        else run_phase1 0;
+        let crossed_arr =
+          if parts = 1 then part_crossed.(0)
+          else Array.concat (Array.to_list part_crossed)
         in
+        let sum_inner = ref 0
+        and sum_pieces = ref 0
+        and sum_cross = ref 0
+        and sum_walk = ref 0
+        and sum_isl = ref 0
+        and sum_lakes = ref 0 in
+        for p = 0 to parts - 1 do
+          let a, b, c, d, e, f = Array.unsafe_get part_sums p in
+          sum_inner := !sum_inner + a;
+          sum_pieces := !sum_pieces + b;
+          sum_cross := !sum_cross + c;
+          sum_walk := !sum_walk + d;
+          sum_isl := !sum_isl + e;
+          sum_lakes := !sum_lakes + f
+        done;
         let fallback =
           match t.chain_ends with Some e -> e.fallback | None -> false
         in
         let runs, corner =
           if Option.is_none t.grid then ([], false)
-          else
-            CL.fill g ~cells:(Array.of_list crossed_cells) ~background:fallback
+          else CL.fill g ~cells:crossed_arr ~background:fallback
         in
         let water = runs_by_row runs in
-        (* The variant kept for a cell not crossed: water around if the fill says so. *)
-        let water_variant k = crossed.(k) || water is.(k) js.(k) in
         let filled = List.fold_left (fun s (_, a, b) -> s + b - a + 1) 0 runs in
-        let sum e = Array.fold_left ( + ) 0 (ints e) in
-        let lists e =
-          let s = column e in
-          Array.init n (Slice.get s)
+        (* Phase 2: collect cell diagnostics for the chosen variant in parallel,
+           skipping empty diagnostic lists without allocating. *)
+        let part_diags = Array.make parts ([], []) in
+        let run_phase2 p =
+          let lo = p * per in
+          let hi = min n (lo + per) in
+          let ks = ref [] and ms = ref [] in
+          for k = lo to hi - 1 do
+            let use_water =
+              Slice.Bool.get cr_s k
+              || water (Slice.Int.get is_s k) (Slice.Int.get js_s k)
+            in
+            let k_slice = if use_water then kinds_s else land_kinds_s in
+            if Slice.list_length k_slice k > 0 then
+              ks := List.rev_append (Slice.get k_slice k) !ks;
+            let m_slice = if use_water then msgs_s else land_msgs_s in
+            if Slice.list_length m_slice k > 0 then
+              ms := List.rev_append (Slice.get m_slice k) !ms
+          done;
+          Array.unsafe_set part_diags p (List.rev !ks, List.rev !ms)
         in
-        let kinds = lists SC.kinds and land_kinds = lists SC.land_kinds in
-        let messages = lists SC.messages
-        and land_messages = lists SC.land_messages in
-        let pick k a b = if water_variant k then a.(k) else b.(k) in
+        if parts > 1 then Engine_pool.Pool.iter ~n:parts run_phase2
+        else run_phase2 0;
         let cell_kinds =
-          List.concat_map
-            (fun k -> pick k kinds land_kinds)
-            (List.init n Fun.id)
-        in
-        let cell_messages =
-          List.concat_map
-            (fun k -> pick k messages land_messages)
-            (List.init n Fun.id)
+          List.concat_map fst (Array.to_list part_diags)
+        and cell_messages =
+          List.concat_map snd (Array.to_list part_diags)
         in
         let global =
           (match t.chain_ends with Some e -> e.ediagnostics | None -> [])
@@ -449,14 +597,14 @@ let assembly t ~cells =
             (SA.outside_chains, ev (fun e -> e.e_outside));
             (SA.dangling, ev (fun e -> Array.length e.dangling));
             (SA.cells, n);
-            (SA.crossed_cells, List.length crossed_cells);
+            (SA.crossed_cells, Array.length crossed_arr);
             (SA.filled, filled);
-            (SA.inner_rings, sum SC.inner_rings);
-            (SA.pieces, sum SC.pieces);
-            (SA.crossings, sum SC.crossings);
-            (SA.walk_rings, sum SC.walk_rings);
-            (SA.islands, sum SC.islands);
-            (SA.lakes, sum SC.lakes);
+            (SA.inner_rings, !sum_inner);
+            (SA.pieces, !sum_pieces);
+            (SA.crossings, !sum_cross);
+            (SA.walk_rings, !sum_walk);
+            (SA.islands, !sum_isl);
+            (SA.lakes, !sum_lakes);
           ];
         Record.set out SA.background
           (background_name
@@ -493,10 +641,10 @@ let emit_piece out i j (mp : Geom.Multi_polygon.t) =
     Rows.add out (fun r ->
         Record.set r Piece.j j;
         Record.set r Piece.i i;
-        Record.set r Piece.lons (Array.to_list xs);
-        Record.set r Piece.lats (Array.to_list ys);
-        Record.set r Piece.rings (Array.to_list mp.rings);
-        Record.set r Piece.polygons (Array.to_list mp.polygons))
+        Record.set_int_array r Piece.lons xs;
+        Record.set_int_array r Piece.lats ys;
+        Record.set_int_array r Piece.rings mp.rings;
+        Record.set_int_array r Piece.polygons mp.polygons)
   end
 
 let pieces t ~cells ~assembly =
@@ -522,12 +670,9 @@ let pieces t ~cells ~assembly =
   |> Q.select [ SC.i; SC.j ]
   |> Q.iter_rows (fun row ->
       Pair_tbl.replace not_crossed (Row.get row SC.i, Row.get row SC.j) ());
-  let shape l =
-    Shapes.multi_polygon (fst (fst l)) (snd (fst l)) (fst (snd l)) (snd (snd l))
-  in
   let from_cells =
     Q.scan cells
-    |> Q.flat_map "sea_cell_water" Piece.def
+    |> Q.flat_map_batch ~at_most_one:true "sea_cell_water" Piece.def
          [
            SC.j;
            SC.i;
@@ -540,19 +685,33 @@ let pieces t ~cells ~assembly =
            SC.land_lats;
            SC.land_rings;
            SC.land_polygons;
-         ] (fun row out ->
-           let get e = Row.get row e in
-           let i = get SC.i and j = get SC.j in
-           let mp =
-             if get SC.crossed || water i j then
-               shape
-                 ((get SC.lons, get SC.lats), (get SC.rings, get SC.polygons))
-             else
-               shape
-                 ( (get SC.land_lons, get SC.land_lats),
-                   (get SC.land_rings, get SC.land_polygons) )
-           in
-           emit_piece out i j mp)
+         ] (fun b ->
+           let js = Slice.Int.of_slice (Batch.column b SC.j)
+           and is = Slice.Int.of_slice (Batch.column b SC.i)
+           and crossed = Slice.Bool.of_slice (Batch.column b SC.crossed)
+           and w_lons = Batch.column b SC.lons
+           and w_lats = Batch.column b SC.lats
+           and w_rings = Batch.column b SC.rings
+           and w_polys = Batch.column b SC.polygons
+           and l_lons = Batch.column b SC.land_lons
+           and l_lats = Batch.column b SC.land_lats
+           and l_rings = Batch.column b SC.land_rings
+           and l_polys = Batch.column b SC.land_polygons in
+           fun k out ->
+             let i = Slice.Int.get is k and j = Slice.Int.get js k in
+             let use_water = Slice.Bool.get crossed k || water i j in
+             let lons_s, lats_s, rings_s, polys_s =
+               if use_water then (w_lons, w_lats, w_rings, w_polys)
+               else (l_lons, l_lats, l_rings, l_polys)
+             in
+             if Slice.list_length polys_s k > 1 then
+               Rows.add out (fun r ->
+                   Record.set r Piece.j j;
+                   Record.set r Piece.i i;
+                   Record.copy_from r Piece.lons lons_s k;
+                   Record.copy_from r Piece.lats lats_s k;
+                   Record.copy_from r Piece.rings rings_s k;
+                   Record.copy_from r Piece.polygons polys_s k))
   in
   let filled =
     Q.scan assembly

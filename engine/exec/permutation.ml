@@ -179,9 +179,38 @@ let words_sorted n (words : (B.int64s * int) list) =
 
 type order = Identity of int | I32 of Engine_buffer.int32s | Arr of int array
 
+type radix_scratch = {
+  mutable keys : B.int64s;
+  mutable tk : B.int64s;
+  mutable ti : B.int32s;
+}
+
+let radix_scratch_cap = 131_072
+
+let radix_dls =
+  Domain.DLS.new_key (fun () ->
+      {
+        keys = B.create B.int64 0;
+        tk = B.create B.int64 0;
+        ti = B.create B.int32 0;
+      })
+
+let acquire_radix_scratch n =
+  if n > radix_scratch_cap then
+    (B.create B.int64 n, B.create B.int64 n, B.create B.int32 n)
+  else
+    let sc = Domain.DLS.get radix_dls in
+    if A.dim sc.keys < n then begin
+      let cap = min radix_scratch_cap (max n (max 1024 (2 * A.dim sc.keys))) in
+      sc.keys <- B.create B.int64 cap;
+      sc.tk <- B.create B.int64 cap;
+      sc.ti <- B.create B.int32 cap
+    end;
+    (sc.keys, sc.tk, sc.ti)
+
 let radix_i32 n (words : (B.int64s * int) list) =
-  let keys = B.create B.int64 n and idx = B.create B.int32 n in
-  let tk = B.create B.int64 n and ti = B.create B.int32 n in
+  let idx = B.create B.int32 n in
+  let keys, tk, ti = acquire_radix_scratch n in
   for i = 0 to n - 1 do
     A.unsafe_set idx i (Int32.of_int i)
   done;

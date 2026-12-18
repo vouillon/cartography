@@ -4,6 +4,9 @@
 type t
 
 val create : unit -> t
+val acquire : unit -> t
+val release : t -> unit
+val trim_pool : unit -> unit
 val clear : t -> unit
 val length : t -> int
 val push : t -> int64 -> unit

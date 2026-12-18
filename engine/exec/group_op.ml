@@ -73,7 +73,7 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
           else None
       | [] -> None
     in
-    let b = Builder.create ?dict ty in
+    let b = Builder.create ~capacity:!cur_len ?dict ty in
     List.iter
       (fun ((cs : Column.any array), lo, hi) ->
         Builder.append b
@@ -82,11 +82,20 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
       ps;
     Slice.Any (Slice.of_column (Builder.finish b))
   in
+  let empty_slices = Array.make (Array.length inputs) None in
   let get k : Slice.any =
     let len = !cur_len in
     if len = 0 then
-      let _, Rexpr.Any e = Array.unsafe_get inputs k in
-      Slice.Any (Slice.of_column (Builder.finish (Builder.create (Rexpr.ty e))))
+      match Array.unsafe_get empty_slices k with
+      | Some s -> s
+      | None ->
+          let _, Rexpr.Any e = Array.unsafe_get inputs k in
+          let s =
+            Slice.Any
+              (Slice.of_column (Builder.finish (Builder.create (Rexpr.ty e))))
+          in
+          Array.unsafe_set empty_slices k (Some s);
+          s
     else if Array.length !cur_multi = 0 then
       let (Column.Any c) = Array.unsafe_get !cur_cols k in
       Slice.Any (Slice.of_range c ~pos:!cur_lo ~len)

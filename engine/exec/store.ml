@@ -253,31 +253,38 @@ let spill t =
         let acquire () =
           Mutex.protect free_lock (fun () ->
               if Queue.is_empty free_bufs then
-                Array.init ncols (fun _ -> Words.create ())
+                Array.init ncols (fun _ -> Words.acquire ())
               else Queue.pop free_bufs)
         in
         let release bufs =
           Mutex.protect free_lock (fun () -> Queue.push bufs free_bufs)
         in
-        Engine_pool.Pool.map_ordered ~n:np
-          ~window:(Engine_pool.Pool.domains ())
-          (fun k ->
-            let cols = Array.unsafe_get pieces k in
-            let bufs = acquire () in
-            for j = 0 to ncols - 1 do
-              let (Column.Any c) = Array.unsafe_get cols j in
-              let buf = Array.unsafe_get bufs j in
-              Words.clear buf;
-              ignore
-                (Page.encode_with_stats ~fast:true buf c
-                  : int * (int64 * int64) option)
-            done;
-            bufs)
-          (fun k bufs ->
-            let cols = Array.unsafe_get pieces k in
-            write_encoded_piece t d cols bufs;
-            Array.unsafe_set pieces k [||];
-            release bufs)
+        Fun.protect
+          ~finally:(fun () ->
+            Mutex.protect free_lock (fun () ->
+                while not (Queue.is_empty free_bufs) do
+                  Array.iter Words.release (Queue.pop free_bufs)
+                done))
+          (fun () ->
+            Engine_pool.Pool.map_ordered ~n:np
+              ~window:(Engine_pool.Pool.domains ())
+              (fun k ->
+                let cols = Array.unsafe_get pieces k in
+                let bufs = acquire () in
+                for j = 0 to ncols - 1 do
+                  let (Column.Any c) = Array.unsafe_get cols j in
+                  let buf = Array.unsafe_get bufs j in
+                  Words.clear buf;
+                  ignore
+                    (Page.encode_with_stats ~fast:true buf c
+                      : int * (int64 * int64) option)
+                done;
+                bufs)
+              (fun k bufs ->
+                let cols = Array.unsafe_get pieces k in
+                write_encoded_piece t d cols bufs;
+                Array.unsafe_set pieces k [||];
+                release bufs))
       end
       else if np = 1 then write_piece t d (Array.unsafe_get pieces 0)
     end

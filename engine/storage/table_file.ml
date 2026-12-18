@@ -79,7 +79,7 @@ let recycle_bufs w bufs =
     if
       Bigarray.Array1.dim (Words.buffer (Array.unsafe_get bufs i))
       > max_retained_words
-    then Array.unsafe_set bufs i (Words.create ())
+    then Array.unsafe_set bufs i (Words.acquire ())
   done;
   Queue.push bufs w.free_bufs
 
@@ -119,7 +119,7 @@ let dispatch_list_first columns f =
 let flush_columns w (cols : Column.any array) =
   let bufs =
     if Queue.is_empty w.free_bufs then
-      Array.map (fun _ -> Words.create ()) w.columns
+      Array.map (fun _ -> Words.acquire ()) w.columns
     else Queue.pop w.free_bufs
   in
   (* Intern any foreign-dictionary strings synchronously in strict column order before
@@ -178,7 +178,7 @@ let flush_staged w =
     else begin
       let bufs =
         if Queue.is_empty w.free_bufs then
-          Array.map (fun _ -> Words.create ()) w.columns
+          Array.map (fun _ -> Words.acquire ()) w.columns
         else Queue.pop w.free_bufs
       in
       let rg =
@@ -301,7 +301,9 @@ let add w (cols : Column.any array) =
 let finish w =
   flush_staged w;
   wait w;
-  Queue.clear w.free_bufs;
+  while not (Queue.is_empty w.free_bufs) do
+    Array.iter Words.release (Queue.pop w.free_bufs)
+  done;
   Array.iter Column_file.close w.files;
   let m =
     {

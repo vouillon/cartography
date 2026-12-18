@@ -8,6 +8,45 @@ let clear w = w.len <- 0
 let length w = w.len
 let buffer w = w.buf
 
+(* Bounded thread-safe pool of reusable scratch buffers (at most 32 buffers,
+   each <= 512K words = 4 MiB) to eliminate repeated grow-doubling Bigarray
+   malloc/free churn across Store.spill and Table_file writes. *)
+let pool_lock = Mutex.create ()
+let pool : t list ref = ref []
+let pool_count = ref 0
+let max_pool_entries = 32
+let max_pooled_words = 524_288
+
+let acquire () =
+  let found =
+    Mutex.protect pool_lock (fun () ->
+        match !pool with
+        | w :: rest ->
+            pool := rest;
+            decr pool_count;
+            Some w
+        | [] -> None)
+  in
+  match found with
+  | Some w ->
+      w.len <- 0;
+      w
+  | None -> create ()
+
+let release w =
+  w.len <- 0;
+  if A.dim w.buf <= max_pooled_words then
+    Mutex.protect pool_lock (fun () ->
+        if !pool_count < max_pool_entries then begin
+          pool := w :: !pool;
+          incr pool_count
+        end)
+
+let trim_pool () =
+  Mutex.protect pool_lock (fun () ->
+      pool := [];
+      pool_count := 0)
+
 let reserve w n =
   let pos = w.len in
   if pos + n > A.dim w.buf then begin

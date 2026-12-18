@@ -944,26 +944,26 @@ let gc_params_for mem =
     max (12 lsl 20) ((Gc.quick_stat ()).heap_words * (Sys.word_size / 8))
   in
   match mem with
-  | Some m when m < 64 lsl 20 -> (262_144, 100, 100, 70_000)
+  | Some m when m < 64 lsl 20 -> (262_144, 100, 100, 70_000, 120)
   | Some m when m < 256 lsl 20 ->
       let dead_target = min (128 lsl 20) (max (48 lsl 20) (m / 8)) in
       let maj_r = max 80 (min 350 (dead_target * 100 / heap_bytes)) in
       let min_max = min 524_288 (max 262_144 (m / 512)) in
-      (1_048_576, maj_r, 150, min_max)
+      (1_048_576, maj_r, 150, min_max, 120)
   | Some m when m < 2 lsl 30 ->
       let dead_target = min (256 lsl 20) (max (64 lsl 20) (m / 8)) in
       let maj_r = max 80 (min 350 (dead_target * 100 / heap_bytes)) in
       let min_max = min 1_048_576 (max 262_144 (m / 256)) in
-      (1_048_576, maj_r, 250, min_max)
+      (1_048_576, maj_r, 250, min_max, 120)
   | Some m ->
-      let dead_target = min (256 lsl 20) (max (128 lsl 20) (m / 16)) in
-      let maj_r = max 80 (min 350 (dead_target * 100 / heap_bytes)) in
-      let min_max = min 1_048_576 (max 262_144 (m / 512)) in
-      (2_097_152, maj_r, 300, min_max)
+      let dead_target = min (512 lsl 20) (max (192 lsl 20) (m / 8)) in
+      let maj_r = max 150 (min 500 (dead_target * 100 / heap_bytes)) in
+      let min_max = min (4 lsl 20) (max (512 lsl 10) (m / 1024)) in
+      (2_097_152, maj_r, 400, min_max, 200)
   | None ->
       let dead_target = 512 lsl 20 in
-      let maj_r = max 100 (min 450 (dead_target * 100 / heap_bytes)) in
-      (2_097_152, maj_r, 500, 2_097_152)
+      let maj_r = max 150 (min 500 (dead_target * 100 / heap_bytes)) in
+      (2_097_152, maj_r, 500, 4 lsl 20, 200)
 
 let tune_gc () =
   let mem = Settings.memory () in
@@ -972,7 +972,7 @@ let tune_gc () =
     | Some prev -> not (Option.equal Int.equal prev mem)
     | None -> true
   in
-  let minor, maj_r, min_r, min_max = gc_params_for mem in
+  let minor, maj_r, min_r, min_max, overhead = gc_params_for mem in
   let cur = Gc.get () in
   let target_maj = if set_by_user 'M' then cur.custom_major_ratio else maj_r in
   if budget_changed || abs (target_maj - cur.custom_major_ratio) >= 20 then begin
@@ -981,6 +981,8 @@ let tune_gc () =
         cur with
         minor_heap_size =
           (if set_by_user 's' then cur.minor_heap_size else minor);
+        space_overhead =
+          (if set_by_user 'o' then cur.space_overhead else overhead);
         custom_major_ratio = target_maj;
         custom_minor_ratio =
           (if set_by_user 'm' then cur.custom_minor_ratio else min_r);
@@ -990,6 +992,7 @@ let tune_gc () =
     in
     if
       next.minor_heap_size <> cur.minor_heap_size
+      || next.space_overhead <> cur.space_overhead
       || next.custom_major_ratio <> cur.custom_major_ratio
       || next.custom_minor_ratio <> cur.custom_minor_ratio
       || next.custom_minor_max_size <> cur.custom_minor_max_size
@@ -1020,7 +1023,10 @@ let with_ctx ?(batch_size = default_batch_size) (p : Physical.t) f =
           (* If this query moved substantial off-heap memory, run a major GC before
              malloc_trim so dead Bigarrays and unlinked Store mmaps are released
              promptly instead of lingering into the next stage. *)
-          if Budget.peak () >= m / 2 then Gc.full_major ()
+          if Budget.peak () >= m / 2 then begin
+            Engine_storage.Words.trim_pool ();
+            Gc.full_major ()
+          end
           else if Budget.peak () > peak_before then Gc.major ();
           ignore (malloc_trim () : bool)
       | None -> ())

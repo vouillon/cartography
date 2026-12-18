@@ -10,7 +10,21 @@ let int32 = Bigarray.int32
 let int64 = Bigarray.int64
 let uint8 = Bigarray.int8_unsigned
 let float64 = Bigarray.float64
-let create kind n = A.create kind Bigarray.c_layout n
+
+let empty_i32 : int32s = A.create Bigarray.int32 Bigarray.c_layout 0
+let empty_i64 : int64s = A.create Bigarray.int64 Bigarray.c_layout 0
+let empty_u8 : uint8s = A.create Bigarray.int8_unsigned Bigarray.c_layout 0
+let empty_f64 : float64s = A.create Bigarray.float64 Bigarray.c_layout 0
+
+let create (type a b) (kind : (a, b) Bigarray.kind) n : (a, b) t =
+  if n = 0 then
+    match kind with
+    | Bigarray.Int32 -> empty_i32
+    | Bigarray.Int64 -> empty_i64
+    | Bigarray.Int8_unsigned -> empty_u8
+    | Bigarray.Float64 -> empty_f64
+    | _ -> A.create kind Bigarray.c_layout 0
+  else A.create kind Bigarray.c_layout n
 
 (* One loop per kind of element, so that each is compiled with inline accesses (a
    loop polymorphic in the kind makes a C call and an allocation per element). *)
