@@ -197,87 +197,87 @@ let isolate (ps : place_input array) =
   done;
   let next_fine = Array.make n (-1) in
   let next_coarse = Array.make n (-1) in
-  let grid_fine : int ref Int_tbl.t = Int_tbl.create (max 16 (n / 2)) in
-  let grid_coarse : int ref Int_tbl.t =
+  let grid_fine : int Int_tbl.t = Int_tbl.create (max 16 (n / 2)) in
+  let grid_coarse : int Int_tbl.t =
     Int_tbl.create (max 16 (min (n / 8) (!last_coarse + 1)))
   in
   let pack cx cy = ((cx + 0x2000_0000) lsl 30) lor (cy + 0x2000_0000) in
   let cell_of c v = int_of_float (Float.floor (v /. c)) in
   let push_grid g next k i =
     match Int_tbl.find_opt g k with
-    | Some r ->
-        Array.unsafe_set next i !r;
-        r := i
-    | None -> Int_tbl.add g k (ref i)
+    | Some head ->
+        Array.unsafe_set next i head;
+        Int_tbl.replace g k i
+    | None -> Int_tbl.add g k i
   in
-  for idx = 0 to n - 1 do
-    let i = Array.unsafe_get order idx in
+  let compute_one i =
     let p = Array.unsafe_get ps i in
-    let z =
-      if p.floor >=. p.latest then p.latest
-      else begin
-        let radius = iso_scale /. (2. ** p.floor) in
-        let grid, next, cell =
-          if radius <=. fine_limit then (grid_fine, next_fine, cell_fine)
-          else (grid_coarse, next_coarse, cell_coarse)
-        in
-        let r0 = radius *. 1.000001 in
-        let k = ref (int_of_float (Float.ceil (r0 /. cell))) in
-        let cx = cell_of cell p.x and cy = cell_of cell p.y in
-        let px = p.x and py = p.y and latest = p.latest in
-        let z = ref p.floor in
-        let cur_r2 = ref (r0 *. r0) in
-        let scan_cell a b =
-          match Int_tbl.find_opt grid (pack a b) with
-          | None -> ()
-          | Some head ->
-              let j = ref !head in
-              while !j >= 0 && !z <. latest do
-                let jj = !j in
-                let hu = Array.unsafe_get until_arr jj in
-                if hu >. !z then begin
-                  let dx = Array.unsafe_get px_arr jj -. px in
-                  let dy = Array.unsafe_get py_arr jj -. py in
-                  let d2 = (dx *. dx) +. (dy *. dy) in
-                  if d2 <=. !cur_r2 && d2 <=. Array.unsafe_get vis_r2 jj then begin
-                    let d = Float.hypot dx dy in
-                    let sep =
-                      if d >. 0. then Float.log2 (iso_scale /. d) else infinity
-                    in
-                    let until = Float.min sep hu in
-                    if Array.unsafe_get zoom jj <. until && until >. !z then begin
-                      z := until;
-                      let r = iso_scale /. (2. ** until) *. 1.000001 in
-                      cur_r2 := r *. r;
-                      let k' = int_of_float (Float.ceil (r /. cell)) in
-                      if k' < !k then k := k'
-                    end
+    if p.floor >=. p.latest then p.latest
+    else begin
+      let radius = iso_scale /. (2. ** p.floor) in
+      let grid, next, cell =
+        if radius <=. fine_limit then (grid_fine, next_fine, cell_fine)
+        else (grid_coarse, next_coarse, cell_coarse)
+      in
+      let r0 = radius *. 1.000001 in
+      let k = ref (int_of_float (Float.ceil (r0 /. cell))) in
+      let cx = cell_of cell p.x and cy = cell_of cell p.y in
+      let px = p.x and py = p.y and latest = p.latest in
+      let z = ref p.floor in
+      let cur_r2 = ref (r0 *. r0) in
+      let scan_cell a b =
+        match Int_tbl.find_opt grid (pack a b) with
+        | None -> ()
+        | Some head ->
+            let j = ref head in
+            while !j >= 0 && !z <. latest do
+              let jj = !j in
+              let hu = Array.unsafe_get until_arr jj in
+              if hu >. !z then begin
+                let dx = Array.unsafe_get px_arr jj -. px in
+                let dy = Array.unsafe_get py_arr jj -. py in
+                let d2 = (dx *. dx) +. (dy *. dy) in
+                if d2 <=. !cur_r2 && d2 <=. Array.unsafe_get vis_r2 jj then begin
+                  let d = Float.hypot dx dy in
+                  let sep =
+                    if d >. 0. then Float.log2 (iso_scale /. d) else infinity
+                  in
+                  let until = Float.min sep hu in
+                  if Array.unsafe_get zoom jj <. until && until >. !z then begin
+                    z := until;
+                    let r = iso_scale /. (2. ** until) *. 1.000001 in
+                    cur_r2 := r *. r;
+                    let k' = int_of_float (Float.ceil (r /. cell)) in
+                    if k' < !k then k := k'
                   end
-                end;
-                j := Array.unsafe_get next jj
-              done
-        in
-        scan_cell cx cy;
-        let ring = ref 1 in
-        while !ring <= !k && !z <. latest do
-          let r = !ring in
-          let a = ref (cx - r) and a_end = cx + r in
-          while !a <= a_end && !z <. latest do
-            scan_cell !a (cy - r);
-            if !z <. latest then scan_cell !a (cy + r);
-            incr a
-          done;
-          let b = ref (cy - r + 1) and b_end = cy + r - 1 in
-          while !b <= b_end && !z <. latest do
-            scan_cell (cx - r) !b;
-            if !z <. latest then scan_cell (cx + r) !b;
-            incr b
-          done;
-          incr ring
+                end
+              end;
+              j := Array.unsafe_get next jj
+            done
+      in
+      scan_cell cx cy;
+      let ring = ref 1 in
+      while !ring <= !k && !z <. latest do
+        let r = !ring in
+        let a = ref (cx - r) and a_end = cx + r in
+        while !a <= a_end && !z <. latest do
+          scan_cell !a (cy - r);
+          if !z <. latest then scan_cell !a (cy + r);
+          incr a
         done;
-        Float.min latest (Float.ceil (!z *. 20.) /. 20.)
-      end
-    in
+        let b = ref (cy - r + 1) and b_end = cy + r - 1 in
+        while !b <= b_end && !z <. latest do
+          scan_cell (cx - r) !b;
+          if !z <. latest then scan_cell (cx + r) !b;
+          incr b
+        done;
+        incr ring
+      done;
+      Float.min latest (Float.ceil (!z *. 20.) /. 20.)
+    end
+  in
+  let commit_one idx i z =
+    let p = Array.unsafe_get ps i in
     Array.unsafe_set zoom i z;
     if z <. p.until then begin
       let vr = iso_scale /. (2. ** z) *. 1.000001 in
@@ -291,6 +291,68 @@ let isolate (ps : place_input array) =
           i
     end;
     if idx = !last_coarse then Int_tbl.reset grid_coarse
+  in
+  (* Once past [!last_coarse], every remaining place only queries [grid_fine] within
+     [fine_limit * 1.000001]. Partition batches into conflict-free spatial cells so
+     non-adjacent places evaluate in parallel while conflicting pairs run sequentially
+     in exact [(priority, -id)] order (bit-exact identical to sequential [isolate]). *)
+  let use_par = Engine_pool.Pool.parallel () && n >= 4096 in
+  let batch_cap = max 512 (32 * max 1 (Engine_pool.Pool.domains ())) in
+  let conflict_cell = fine_limit *. 1.000002 in
+  let seen_cells : unit Int_tbl.t = Int_tbl.create (if use_par then batch_cap * 2 else 0) in
+  let has_conflict = if use_par then Array.make batch_cap false else [||] in
+  let batch_z = if use_par then Array.create_float batch_cap else [||] in
+  let idx = ref 0 in
+  while !idx < n do
+    let cur = !idx in
+    if use_par && cur > !last_coarse && n - cur >= 256 then begin
+      let bn = min batch_cap (n - cur) in
+      Int_tbl.clear seen_cells;
+      let n_indep = ref 0 in
+      for k = 0 to bn - 1 do
+        let i = Array.unsafe_get order (cur + k) in
+        let bx = cell_of conflict_cell (Array.unsafe_get px_arr i)
+        and by = cell_of conflict_cell (Array.unsafe_get py_arr i) in
+        let conflict = ref false in
+        for dx = -1 to 1 do
+          if not !conflict then
+            for dy = -1 to 1 do
+              if (not !conflict) && Int_tbl.mem seen_cells (pack (bx + dx) (by + dy))
+              then conflict := true
+            done
+        done;
+        Array.unsafe_set has_conflict k !conflict;
+        if not !conflict then incr n_indep;
+        Int_tbl.replace seen_cells (pack bx by) ()
+      done;
+      if !n_indep >= 64 then begin
+        Engine_pool.Pool.iter ~n:bn (fun k ->
+            if not (Array.unsafe_get has_conflict k) then
+              Array.unsafe_set batch_z k
+                (compute_one (Array.unsafe_get order (cur + k))));
+        for k = 0 to bn - 1 do
+          let idx_k = cur + k in
+          let i = Array.unsafe_get order idx_k in
+          let z =
+            if Array.unsafe_get has_conflict k then compute_one i
+            else Array.unsafe_get batch_z k
+          in
+          commit_one idx_k i z
+        done
+      end
+      else
+        for k = 0 to bn - 1 do
+          let idx_k = cur + k in
+          let i = Array.unsafe_get order idx_k in
+          commit_one idx_k i (compute_one i)
+        done;
+      idx := cur + bn
+    end
+    else begin
+      let i = Array.unsafe_get order cur in
+      commit_one cur i (compute_one i);
+      idx := cur + 1
+    end
   done;
   zoom
 

@@ -79,6 +79,8 @@ let path = "render/pois"
 module Row = struct
   let def = Table.define "render_poi_row"
   let cat = Table.int def "cat"
+  let tile = Table.int def "tile"
+  let is_halo = Table.bool def "is_halo"
   let named = Table.bool def "named"
   let text = Table.string def "text"
   let osm_type = Table.int def "osm_type"
@@ -90,6 +92,20 @@ module Row = struct
   let x1 = Table.int def "x1"
   let y1 = Table.int def "y1"
   let area = Table.float def "area"
+end
+
+module Step1 = struct
+  let def = Table.define "render_poi_step1"
+  let m_type = Table.list def Type.int "m_type"
+  let m_id = Table.list def Type.int "m_id"
+  let m_text = Table.list def Type.string "m_text"
+  let named = Table.list def Type.bool "named"
+  let text = Table.list def Type.string "text"
+  let osm_type = Table.list def Type.int "osm_type"
+  let osm_id = Table.list def Type.int "osm_id"
+  let lon = Table.list def Type.int "lon"
+  let lat = Table.list def Type.int "lat"
+  let area = Table.list def Type.float "area"
 end
 
 module Kept = struct
@@ -115,10 +131,21 @@ let parking = Poi_style.index "parking"
 let building_cls = Label_style.index "building"
 let landuse_cls = Label_style.index "landuse"
 
-let set_row out ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat
+(* 1-degree spatial tile grid (1e-7 degrees) for parallel out-of-core node-in-area dedup. *)
+let tile_size = 10_000_000
+
+let[@inline] floor_div x d =
+  let q = x / d in
+  if x < 0 && x mod d <> 0 then q - 1 else q
+
+let[@inline] pack_tile tx ty = ((tx + 0x10000) lsl 17) lor (ty + 0x10000)
+
+let set_row out ~cat ~tile ~is_halo ~named ~text ~osm_type ~osm_id ~lon ~lat
     ~box:(x0, y0, x1, y1) ~area =
   Rows.add out (fun o ->
       Record.set o Row.cat cat;
+      Record.set o Row.tile tile;
+      Record.set o Row.is_halo is_halo;
       Record.set o Row.named named;
       Record.set o Row.text text;
       Record.set o Row.osm_type osm_type;
@@ -134,6 +161,8 @@ let set_row out ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat
 let row_cols : Exprs.t =
   [
     Row.cat;
+    Row.tile;
+    Row.is_halo;
     Row.named;
     Row.text;
     Row.osm_type;
@@ -192,7 +221,10 @@ let nodes (t : Build.tables) =
                    ~name:(Option.value text ~default:"")
                    tags
                in
-               set_row out ~cat ~named ~text ~osm_type:0
+               let tile =
+                 pack_tile (floor_div lon tile_size) (floor_div lat tile_size)
+               in
+               set_row out ~cat ~tile ~is_halo:false ~named ~text ~osm_type:0
                  ~osm_id:(Slice.get osm_id_c row) ~lon ~lat
                  ~box:(lon, lat, lon, lat) ~area:0.
            end)
@@ -200,7 +232,7 @@ let nodes (t : Build.tables) =
 
 let areas (t : Build.tables) =
   Q.scan t.polygons
-  |> Q.flat_map_batch ~at_most_one:true "poi_area" Row.def
+  |> Q.flat_map_batch "poi_area" Row.def
        [
          P.osm_type;
          P.osm_id;
@@ -261,7 +293,7 @@ let areas (t : Build.tables) =
                    let grp = Poi_style.categories.(cat).group in
                    lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
                | Some (x, y, area) ->
-                   let box = Labels.bounds lons lats in
+                   let (bx0, by0, bx1, by1) as box = Labels.bounds lons lats in
                    let osm_type =
                      match Slice.get osm_type_c row with
                      | "relation" -> 2
@@ -272,8 +304,52 @@ let areas (t : Build.tables) =
                        ~name:(Option.value text ~default:"")
                        tags
                    in
-                   set_row out ~cat ~named ~text ~osm_type
-                     ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y ~box ~area
+                   let osm_id = Slice.get osm_id_c row in
+                   let tx_h = floor_div x tile_size
+                   and ty_h = floor_div y tile_size in
+                   set_row out ~cat ~tile:(pack_tile tx_h ty_h) ~is_halo:false
+                     ~named ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area;
+                   (* Emit halo copies into any neighboring 1-degree tile overlapped by
+                      the 30 m-grown box so node-in-area dedup stays exact across edges. *)
+                   let my =
+                     int_of_float (Float.ceil (30. /. 111_195. *. 1e7))
+                   in
+                   let mid_lat = (by0 + by1) / 2 in
+                   let mx =
+                     int_of_float
+                       (Float.ceil
+                          (30.
+                          /. (111_195.
+                             *. Float.max 0.01
+                                  (Float.cos
+                                     (float mid_lat *. 1e-7 *. Float.pi /. 180.))
+                             )
+                          *. 1e7))
+                   in
+                   let gx0 = bx0 - mx
+                   and gx1 = bx1 + mx
+                   and gy0 = by0 - my
+                   and gy1 = by1 + my in
+                   let cell = 20_000 in
+                   let cx0 = gx0 / cell
+                   and cx1 = gx1 / cell
+                   and cy0 = gy0 / cell
+                   and cy1 = gy1 / cell in
+                   if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) <= 4096 then
+                     let tx0 = floor_div gx0 tile_size
+                     and tx1 = floor_div gx1 tile_size
+                     and ty0 = floor_div gy0 tile_size
+                     and ty1 = floor_div gy1 tile_size in
+                     if tx0 <> tx_h || tx1 <> tx_h || ty0 <> ty_h || ty1 <> ty_h
+                     then
+                       for tx = tx0 to tx1 do
+                         for ty = ty0 to ty1 do
+                           if tx <> tx_h || ty <> ty_h then
+                             set_row out ~cat ~tile:(pack_tile tx ty)
+                               ~is_halo:true ~named ~text ~osm_type ~osm_id
+                               ~lon:x ~lat:y ~box ~area
+                         done
+                       done
            end)
   |> Q.select row_cols
 
@@ -428,88 +504,338 @@ let dedup ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat ~box =
 
 (* ---- The table ---- *)
 
-(* The counts of the aggregate (one group: it runs once). *)
-let counts = Atomic.make (0, 0, 0, 0, [||])
+(* Parallel-safe stats counters accumulated once per group. *)
+let counts_lock = Mutex.create ()
+let cnt_nodes = ref 0
+let cnt_areas = ref 0
+let cnt_dropped = ref 0
+let cnt_merged = ref 0
+let cnt_pk = ref [||]
+
+let reset_counts () =
+  Mutex.protect counts_lock (fun () ->
+      cnt_nodes := 0;
+      cnt_areas := 0;
+      cnt_dropped := 0;
+      cnt_merged := 0;
+      cnt_pk := Array.make (Array.length parking_sizes) 0)
+
+let add_step1_counts ~nodes ~areas ~dropped ~pk =
+  Mutex.protect counts_lock (fun () ->
+      cnt_nodes := !cnt_nodes + nodes;
+      cnt_areas := !cnt_areas + areas;
+      cnt_dropped := !cnt_dropped + dropped;
+      let dst = !cnt_pk in
+      for k = 0 to Array.length dst - 1 do
+        dst.(k) <- dst.(k) + pk.(k)
+      done)
+
+let add_merged_count m =
+  if m > 0 then Mutex.protect counts_lock (fun () -> cnt_merged := !cnt_merged + m)
+
+let step1_cols : Exprs.t =
+  [
+    Row.is_halo;
+    Row.cat;
+    Row.named;
+    Row.text;
+    Row.osm_type;
+    Row.osm_id;
+    Row.lon;
+    Row.lat;
+    Row.x0;
+    Row.y0;
+    Row.x1;
+    Row.y1;
+    Row.area;
+  ]
 
 let materialize db (t : Build.tables) =
-  let udf =
-    Agg.udf_record "poi_dedup" Kept.def row_cols (fun g o ->
+  (* Stage 1: per (cat, 1-degree tile) node-in-area drop (parallel & out-of-core). *)
+  let step1_udf =
+    Agg.udf_record "poi_dedup_tile" Step1.def step1_cols (fun g o ->
         let n = Group.length g in
         let col c = Group.column g c in
         let ints c =
           let s = col c in
           Array.init n (Slice.get s)
         in
-        let cat = ints Row.cat
-        and osm_type = ints Row.osm_type
-        and osm_id = ints Row.osm_id in
+        let is_halo_s = col Row.is_halo in
+        let is_halo = Array.init n (Slice.get is_halo_s) in
+        let cat_val = Slice.get (col Row.cat) 0 in
+        let osm_type = ints Row.osm_type and osm_id = ints Row.osm_id in
         let lon = ints Row.lon and lat = ints Row.lat in
-        let x0 = ints Row.x0
-        and y0 = ints Row.y0
-        and x1 = ints Row.x1
-        and y1 = ints Row.y1 in
-        let named =
-          let s = col Row.named in
-          Array.init n (Slice.get s)
-        in
-        let text =
-          let s = col Row.text in
-          Array.init n (Slice.get s)
-        in
-        let area =
-          let s = col Row.area in
-          Array.init n (Slice.get s)
-        in
-        let box = Array.init n (fun i -> (x0.(i), y0.(i), x1.(i), y1.(i))) in
-        let kept, anchors, dropped, merged =
-          dedup ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat ~box
-        in
-        let nodes =
-          Array.fold_left (fun a ty -> if ty = 0 then a + 1 else a) 0 osm_type
-        in
+        let named = Array.init n (Slice.get (col Row.named)) in
+        let text = Array.init n (Slice.get (col Row.text)) in
+        let area = Array.init n (Slice.get (col Row.area)) in
+        let has_node = ref false and has_area = ref false in
+        let n_nodes = ref 0 and n_areas = ref 0 in
+        for i = 0 to n - 1 do
+          if osm_type.(i) = 0 then begin
+            has_node := true;
+            incr n_nodes
+          end
+          else begin
+            has_area := true;
+            if not is_halo.(i) then incr n_areas
+          end
+        done;
+        let dropped = Array.make n false in
+        let dropped_nodes = ref 0 in
+        if !has_node && !has_area then begin
+          let x0_a = ints Row.x0
+          and y0_a = ints Row.y0
+          and x1_a = ints Row.x1
+          and y1_a = ints Row.y1 in
+          let cell = 20_000 in
+          let key x y =
+            (((cat_val * 0x10000) + (x / cell land 0xffff)) * 0x10000)
+            + (y / cell land 0xffff)
+          in
+          let grid = Int_tbl.create (max 16 (!n_nodes / 2)) in
+          for i = 0 to n - 1 do
+            if osm_type.(i) = 0 then begin
+              let k = key lon.(i) lat.(i) in
+              Int_tbl.replace grid k
+                (i :: Option.value (Int_tbl.find_opt grid k) ~default:[])
+            end
+          done;
+          for a = 0 to n - 1 do
+            if osm_type.(a) <> 0 then begin
+              let bx0 = x0_a.(a)
+              and by0 = y0_a.(a)
+              and bx1 = x1_a.(a)
+              and by1 = y1_a.(a) in
+              let my = int_of_float (Float.ceil (lat_units 30.)) in
+              let mx =
+                int_of_float (Float.ceil (lon_units 30. ((by0 + by1) / 2)))
+              in
+              let gx0 = bx0 - mx
+              and gx1 = bx1 + mx
+              and gy0 = by0 - my
+              and gy1 = by1 + my in
+              let cx0 = gx0 / cell
+              and cx1 = gx1 / cell
+              and cy0 = gy0 / cell
+              and cy1 = gy1 / cell in
+              if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) <= 4096 then
+                for cx = cx0 to cx1 do
+                  for cy = cy0 to cy1 do
+                    match
+                      Int_tbl.find_opt grid (key (cx * cell) (cy * cell))
+                    with
+                    | None -> ()
+                    | Some l ->
+                        List.iter
+                          (fun i ->
+                            if
+                              (not dropped.(i))
+                              && lon.(i) >= gx0
+                              && lon.(i) <= gx1
+                              && lat.(i) >= gy0
+                              && lat.(i) <= gy1
+                              && ((not named.(i))
+                                 || (not named.(a))
+                                 || String.equal text.(i) text.(a))
+                            then begin
+                              dropped.(i) <- true;
+                              incr dropped_nodes
+                            end)
+                          l
+                  done
+                done
+            end
+          done
+        end;
         let pk = Array.make (Array.length parking_sizes) 0 in
-        (* Unnamed parkings by their area (square metres on the ground). *)
-        Array.iter
-          (fun i ->
-            if
-              (not named.(i))
-              && cat.(i) = Poi_style.index "parking"
-              && osm_type.(i) <> 0
-            then begin
+        let is_parking = cat_val = parking in
+        let kept_rev = ref [] in
+        for i = 0 to n - 1 do
+          if (not dropped.(i)) && not is_halo.(i) then begin
+            if is_parking && (not named.(i)) && osm_type.(i) <> 0 then begin
               let c = Float.cos (float lat.(i) *. 1e-7 *. Float.pi /. 180.) in
               let a = area.(i) *. c *. c in
               Array.iteri
                 (fun k m -> if a >=. m then pk.(k) <- pk.(k) + 1)
                 parking_sizes
-            end)
-          kept;
-        Atomic.set counts (nodes, n - nodes, dropped, merged, pk);
-        let group i = Poi_style.categories.(cat.(i)).group in
-        Record.set_int_array o Kept.cls
-          (Array.map (fun i -> Label_style.count + cat.(i)) kept);
-        Record.set_int_array o Kept.priority
+            end;
+            kept_rev := i :: !kept_rev
+          end
+        done;
+        add_step1_counts ~nodes:!n_nodes ~areas:!n_areas
+          ~dropped:!dropped_nodes ~pk;
+        let kept = Array.of_list (List.rev !kept_rev) in
+        let is_stop_cat = cat_val = bus_stop || cat_val = tram_stop in
+        Record.set_int_array o Step1.m_type
           (Array.map
-             (fun i ->
-               let c = Float.cos (float lat.(i) *. 1e-7 *. Float.pi /. 180.) in
-               Poi_style.priority ~cat:cat.(i) ~group:(group i) ~named:named.(i)
-                 ~ground_m2:(area.(i) *. c *. c))
+             (fun i -> if is_stop_cat && named.(i) then -1 else osm_type.(i))
              kept);
-        Record.set o Kept.min_zoom
+        Record.set_int_array o Step1.m_id
+          (Array.map
+             (fun i -> if is_stop_cat && named.(i) then -1 else osm_id.(i))
+             kept);
+        Record.set o Step1.m_text
           (Array.to_list
-             (Array.map (fun i -> Poi_style.group_zoom (group i)) kept));
-        Record.set o Kept.text
+             (Array.map
+                (fun i -> if is_stop_cat && named.(i) then text.(i) else "")
+                kept));
+        Record.set o Step1.named
+          (Array.to_list (Array.map (fun i -> named.(i)) kept));
+        Record.set o Step1.text
           (Array.to_list (Array.map (fun i -> text.(i)) kept));
-        Record.set_int_array o Kept.osm_type
+        Record.set_int_array o Step1.osm_type
           (Array.map (fun i -> osm_type.(i)) kept);
-        Record.set_int_array o Kept.osm_id
+        Record.set_int_array o Step1.osm_id
           (Array.map (fun i -> osm_id.(i)) kept);
-        Record.set_int_array o Kept.lon (Array.map fst anchors);
-        Record.set_int_array o Kept.lat (Array.map snd anchors))
+        Record.set_int_array o Step1.lon (Array.map (fun i -> lon.(i)) kept);
+        Record.set_int_array o Step1.lat (Array.map (fun i -> lat.(i)) kept);
+        Record.set o Step1.area
+          (Array.to_list (Array.map (fun i -> area.(i)) kept)))
+  in
+  let s1_cat = col ~ty:Type.int "cat"
+  and s1_m_type = col ~ty:Type.int "m_type"
+  and s1_m_id = col ~ty:Type.int "m_id"
+  and s1_m_text = col ~ty:Type.string "m_text"
+  and s1_named = col ~ty:Type.bool "named"
+  and s1_text = col ~ty:Type.string "text"
+  and s1_osm_type = col ~ty:Type.int "osm_type"
+  and s1_osm_id = col ~ty:Type.int "osm_id"
+  and s1_lon = col ~ty:Type.int "lon"
+  and s1_lat = col ~ty:Type.int "lat"
+  and s1_area = col ~ty:Type.float "area" in
+  (* Stage 2: per (cat, text) 100 m greedy stop merge (non-stops are 1-row groups). *)
+  let step2_udf =
+    Agg.udf_record "poi_merge_stops" Kept.def
+      [
+        s1_cat;
+        s1_m_type;
+        s1_named;
+        s1_text;
+        s1_osm_type;
+        s1_osm_id;
+        s1_lon;
+        s1_lat;
+        s1_area;
+      ]
+      (fun g o ->
+        let n = Group.length g in
+        let col c = Group.column g c in
+        let cat_val = Slice.get (col s1_cat) 0 in
+        let grp = Poi_style.categories.(cat_val).group in
+        let cls_val = Label_style.count + cat_val in
+        let mz_val = Poi_style.group_zoom grp in
+        let m_type_val = Slice.get (col s1_m_type) 0 in
+        let named_s = col s1_named
+        and text_s = col s1_text
+        and osm_type_s = col s1_osm_type
+        and osm_id_s = col s1_osm_id
+        and lon_s = col s1_lon
+        and lat_s = col s1_lat
+        and area_s = col s1_area in
+        let prio_of nm la ar =
+          let c = Float.cos (float la *. 1e-7 *. Float.pi /. 180.) in
+          Poi_style.priority ~cat:cat_val ~group:grp ~named:nm
+            ~ground_m2:(ar *. c *. c)
+        in
+        if n = 1 || m_type_val >= 0 then begin
+          Record.set_int_array o Kept.cls (Array.make n cls_val);
+          Record.set_int_array o Kept.priority
+            (Array.init n (fun i ->
+                 prio_of (Slice.get named_s i) (Slice.get lat_s i)
+                   (Slice.get area_s i)));
+          Record.set o Kept.min_zoom (List.init n (fun _ -> mz_val));
+          Record.set o Kept.text (List.init n (Slice.get text_s));
+          Record.set_int_array o Kept.osm_type
+            (Array.init n (Slice.get osm_type_s));
+          Record.set_int_array o Kept.osm_id (Array.init n (Slice.get osm_id_s));
+          Record.set_int_array o Kept.lon (Array.init n (Slice.get lon_s));
+          Record.set_int_array o Kept.lat (Array.init n (Slice.get lat_s))
+        end
+        else begin
+          let osm_type = Array.init n (Slice.get osm_type_s) in
+          let osm_id = Array.init n (Slice.get osm_id_s) in
+          let lon = Array.init n (Slice.get lon_s) in
+          let lat = Array.init n (Slice.get lat_s) in
+          let order = Array.init n Fun.id in
+          Array.sort
+            (fun i j ->
+              let c = Int.compare osm_type.(i) osm_type.(j) in
+              if c <> 0 then c else Int.compare osm_id.(i) osm_id.(j))
+            order;
+          (* Greedy 100 m clustering in ascending (osm_type, osm_id) order. *)
+          let heads = ref [] in
+          let sx = Array.make n 0
+          and sy = Array.make n 0
+          and sn = Array.make n 0 in
+          let merged = ref 0 in
+          for idx = 0 to n - 1 do
+            let i = order.(idx) in
+            let near f =
+              let dy = float (lat.(i) - lat.(f)) /. lat_units 1.
+              and dx = float (lon.(i) - lon.(f)) /. lon_units 1. lat.(f) in
+              Float.hypot dx dy <=. 100.
+            in
+            match List.find_opt near (List.rev !heads) with
+            | Some f ->
+                sx.(f) <- sx.(f) + lon.(i);
+                sy.(f) <- sy.(f) + lat.(i);
+                sn.(f) <- sn.(f) + 1;
+                incr merged
+            | None -> heads := i :: !heads
+          done;
+          add_merged_count !merged;
+          let kept = Array.of_list (List.rev !heads) in
+          let klen = Array.length kept in
+          Record.set_int_array o Kept.cls (Array.make klen cls_val);
+          Record.set_int_array o Kept.priority
+            (Array.map
+               (fun i -> prio_of true lat.(i) (Slice.get area_s i))
+               kept);
+          Record.set o Kept.min_zoom (List.init klen (fun _ -> mz_val));
+          Record.set o Kept.text
+            (List.init klen (fun _ -> Slice.get text_s 0));
+          Record.set_int_array o Kept.osm_type
+            (Array.map (fun i -> osm_type.(i)) kept);
+          Record.set_int_array o Kept.osm_id
+            (Array.map (fun i -> osm_id.(i)) kept);
+          Record.set_int_array o Kept.lon
+            (Array.map
+               (fun i ->
+                 let m = sn.(i) in
+                 if m = 0 then lon.(i)
+                 else
+                   int_of_float
+                     (Float.round (float (sx.(i) + lon.(i)) /. float (m + 1))))
+               kept);
+          Record.set_int_array o Kept.lat
+            (Array.map
+               (fun i ->
+                 let m = sn.(i) in
+                 if m = 0 then lat.(i)
+                 else
+                   int_of_float
+                     (Float.round (float (sy.(i) + lat.(i)) /. float (m + 1))))
+               kept)
+        end)
   in
   let u_lon = col ~ty:Type.int "lon" and u_lat = col ~ty:Type.int "lat" in
   let q =
     Q.union [ nodes t; areas t ]
-    |> Q.group_by [] [ udf ]
+    |> Q.group_by [ Row.cat; Row.tile ] [ step1_udf ]
+    |> Q.unnest
+         [
+           Step1.m_type;
+           Step1.m_id;
+           Step1.m_text;
+           Step1.named;
+           Step1.text;
+           Step1.osm_type;
+           Step1.osm_id;
+           Step1.lon;
+           Step1.lat;
+           Step1.area;
+         ]
+    |> Q.group_by [ s1_cat; s1_m_type; s1_m_id; s1_m_text ] [ step2_udf ]
     |> Q.unnest
          [
            Kept.cls;
@@ -548,11 +874,12 @@ let materialize db (t : Build.tables) =
          [ Labels.Label.hilbert; Labels.Label.osm_type; Labels.Label.osm_id ]
   in
   let gen = Atomic.fetch_and_add current_gen 1 + 1 in
-  Atomic.set counts (0, 0, 0, 0, Array.make (Array.length parking_sizes) 0);
+  reset_counts ();
   Db.materialize db path q;
   let table = Db.table db path ~def:Labels.Label.def in
   let nn, na, dropped_nodes, merged_stops, unnamed_parkings =
-    Atomic.get counts
+    Mutex.protect counts_lock (fun () ->
+        (!cnt_nodes, !cnt_areas, !cnt_dropped, !cnt_merged, !cnt_pk))
   in
   let unnamed, places, labelled_areas = collect_local_counts gen in
   let per = Array.make Poi_style.count (0, 0, 0) in
