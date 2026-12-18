@@ -140,6 +140,13 @@ type pattern_program = {
   p_step1 : [ `vec4 ] WebGL.uniformLocation Js.t;
 }
 
+type offset_slice = {
+  s_wrapped : bool;
+  s_first : int;
+  s_count : int;
+  s_orig_first : int;
+}
+
 type group = {
   point_first : int;
   point_count : int;
@@ -149,6 +156,7 @@ type group = {
   min_y : float;
   max_x : float;
   max_y : float;
+  offset_slices : offset_slice list option;
 }
 
 type chunk = {
@@ -171,6 +179,10 @@ type chunk = {
           (Line_program.distances_width). *)
   dist_shift : int array;
       (** By key, for those groups: the texel of point [i] is [i + shift]. *)
+  offset_tex : (WebGL.texture Js.t * int) option;
+      (** Compact RG32F texture holding closed offset rings wrapped with ghost
+          neighbour vertices [P_prev, P_0 .. P_0, P_next], plus its width.
+          [None] on chunks with no closed offset rings. *)
   bytes : int;
 }
 
@@ -205,6 +217,8 @@ type t = {
       (** Reusable bitset of runs present in at least one visible chunk. *)
   dashed : bool array;
       (** By key: the group has a dashed layer (none with dashes off). *)
+  has_offset : bool array;
+      (** By key: the group has an offset stroke layer (none with offsets off). *)
   dash_fit : bool;
   mutable dash_ms : float;
   mutable dash_points : int;
@@ -400,6 +414,15 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
                d.((l.cls * m.buckets) + l.bucket) <- true)
            m.layers;
        d);
+    has_offset =
+      (let o = Array.make (Array.length m.classes * m.buckets) false in
+       if offsets then
+         Array.iter
+           (fun (l : Map_manifest.layer) ->
+             if Option.is_some l.paint.offset then
+               o.((l.cls * m.buckets) + l.bucket) <- true)
+           m.layers;
+       o);
     dash_fit;
     dash_ms = 0.;
     dash_points = 0;
@@ -426,7 +449,165 @@ let bytes c = c.bytes
 let index c = c.index
 let tier c = c.tier
 
-let groups_by_key t (xy : Map_pack.float32s) (gs : Map_chunk.group array) =
+(* Scan groups that have an offset stroke layer for closed rings (P_0 .. P_0).
+   Each closed ring is packed with its ghost neighbour vertices [P_prev, P_0 .. P_0,
+   P_next] into a single compact RG32F texture per chunk so Line_program can form
+   a seamless miter join and bisector clip at P_0. Open polylines in the same group
+   stay in the chunk's main points texture (coalesced into contiguous slices). *)
+let offset_rings t (xy : Map_pack.float32s) (gs : Map_chunk.group array) =
+  let m = t.manifest in
+  let limit = Bigarray.Array1.dim xy / 2 in
+  let total_pts = ref 0 in
+  let rings = ref [] in
+  let slices_by_key = ref None in
+  let get_slices_arr () =
+    match !slices_by_key with
+    | Some a -> a
+    | None ->
+        let a = Array.make (Array.length t.has_offset) None in
+        slices_by_key := Some a;
+        a
+  in
+  Array.iter
+    (fun (g : Map_chunk.group) ->
+      let key = (g.cls * m.buckets) + g.bucket in
+      if g.point_count > 3 && t.has_offset.(key) then begin
+        let lo = max 0 g.point_first
+        and hi = min (g.point_first + g.point_count - 1) (limit - 1) in
+        let parts = ref [] in
+        let has_closed = ref false in
+        let i = ref lo in
+        while !i <= hi do
+          while
+            !i <= hi
+            && Map_pack.is_break (Bigarray.Array1.unsafe_get xy (2 * !i))
+          do
+            incr i
+          done;
+          if !i <= hi then begin
+            let s0 = !i in
+            while
+              !i <= hi
+              && not (Map_pack.is_break (Bigarray.Array1.unsafe_get xy (2 * !i)))
+            do
+              incr i
+            done;
+            let s1 = !i - 1 in
+            if s1 > s0 then begin
+              let x0 = Bigarray.Array1.unsafe_get xy (2 * s0)
+              and y0 = Bigarray.Array1.unsafe_get xy ((2 * s0) + 1)
+              and x1 = Bigarray.Array1.unsafe_get xy (2 * s1)
+              and y1 = Bigarray.Array1.unsafe_get xy ((2 * s1) + 1) in
+              let closed =
+                if s1 - s0 >= 3 && x0 =. x1 && y0 =. y1 then begin
+                  let rec find_prev j =
+                    if j <= s0 then -1
+                    else if
+                      Bigarray.Array1.unsafe_get xy (2 * j) <>. x0
+                      || Bigarray.Array1.unsafe_get xy ((2 * j) + 1) <>. y0
+                    then j
+                    else find_prev (j - 1)
+                  and find_next j =
+                    if j >= s1 then -1
+                    else if
+                      Bigarray.Array1.unsafe_get xy (2 * j) <>. x0
+                      || Bigarray.Array1.unsafe_get xy ((2 * j) + 1) <>. y0
+                    then j
+                    else find_next (j + 1)
+                  in
+                  let prev = find_prev (s1 - 1)
+                  and next = find_next (s0 + 1) in
+                  if prev >= 0 && next >= 0 then Some (prev, next) else None
+                end
+                else None
+              in
+              match closed with
+              | Some (prev, next) ->
+                  has_closed := true;
+                  parts := `Closed (s0, s1, prev, next) :: !parts
+              | None -> parts := `Open (s0, s1) :: !parts
+            end
+          end
+        done;
+        if !has_closed then begin
+          let slices = ref [] in
+          let open_run = ref None in
+          let flush_open () =
+            match !open_run with
+            | None -> ()
+            | Some (a0, a1) ->
+                slices :=
+                  {
+                    s_wrapped = false;
+                    s_first = a0;
+                    s_count = a1 - a0 + 1;
+                    s_orig_first = a0;
+                  }
+                  :: !slices;
+                open_run := None
+          in
+          List.iter
+            (function
+              | `Open (s0, s1) -> (
+                  match !open_run with
+                  | None -> open_run := Some (s0, s1)
+                  | Some (a0, _) -> open_run := Some (a0, s1))
+              | `Closed (s0, s1, prev, next) ->
+                  flush_open ();
+                  let pos = !total_pts in
+                  let len = s1 - s0 + 1 in
+                  total_pts := pos + len + 2;
+                  rings := (pos, s0, s1, prev, next) :: !rings;
+                  slices :=
+                    {
+                      s_wrapped = true;
+                      s_first = pos + 1;
+                      s_count = len;
+                      s_orig_first = s0;
+                    }
+                    :: !slices)
+            (List.rev !parts);
+          flush_open ();
+          (get_slices_arr ()).(key) <- Some (List.rev !slices)
+        end
+      end)
+    gs;
+  let n = !total_pts in
+  if n = 0 then (None, 0, None)
+  else begin
+    if Bigarray.Array1.dim t.dash_scratch < 2 * n then
+      t.dash_scratch <-
+        Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout
+          (max (2 * n) (2 * Bigarray.Array1.dim t.dash_scratch));
+    let out = t.dash_scratch in
+    let copy_pt dst src =
+      Bigarray.Array1.unsafe_set out (2 * dst)
+        (Bigarray.Array1.unsafe_get xy (2 * src));
+      Bigarray.Array1.unsafe_set out ((2 * dst) + 1)
+        (Bigarray.Array1.unsafe_get xy ((2 * src) + 1))
+    in
+    List.iter
+      (fun (pos, s0, s1, prev, next) ->
+        copy_pt pos prev;
+        let len = s1 - s0 + 1 in
+        for k = 0 to len - 1 do
+          copy_pt (pos + 1 + k) (s0 + k)
+        done;
+        copy_pt (pos + 1 + len) next)
+      !rings;
+    let owidth = min width (Line_program.distances_width n) in
+    t.gl##activeTexture t.gl##._TEXTURE0;
+    let otex =
+      Line_program.texture_of_view t.gl ~width:owidth
+        (Gl.typed_array Typed_array.Float32 out)
+        n
+    in
+    (Some (otex, owidth), n, !slices_by_key)
+  end
+
+let groups_by_key t (xy : Map_pack.float32s)
+    (slices_by_key : offset_slice list option array option)
+    (gs : Map_chunk.group array) =
   let m = t.manifest in
   let limit = Bigarray.Array1.dim xy / 2 in
   let groups = Array.make (Array.length m.classes * m.buckets) None in
@@ -441,7 +622,7 @@ let groups_by_key t (xy : Map_pack.float32s) (gs : Map_chunk.group array) =
         and hi = min (g.point_first + g.point_count - 1) (limit - 1) in
         for i = lo to hi do
           let x = Bigarray.Array1.unsafe_get xy (2 * i) in
-          if not (Float.is_nan x) then begin
+          if (not (Map_pack.is_break x)) && not (Float.is_nan x) then begin
             let y = Bigarray.Array1.unsafe_get xy ((2 * i) + 1) in
             if not (Float.is_nan y) then begin
               if x <. !min_x then min_x := x;
@@ -452,7 +633,11 @@ let groups_by_key t (xy : Map_pack.float32s) (gs : Map_chunk.group array) =
           end
         done
       end;
-      groups.((g.cls * m.buckets) + g.bucket) <-
+      let key = (g.cls * m.buckets) + g.bucket in
+      let offset_slices =
+        match slices_by_key with Some a -> a.(key) | None -> None
+      in
+      groups.(key) <-
         Some
           {
             point_first = g.point_first;
@@ -463,6 +648,7 @@ let groups_by_key t (xy : Map_pack.float32s) (gs : Map_chunk.group array) =
             min_y = !min_y;
             max_x = !max_x;
             max_y = !max_y;
+            offset_slices;
           })
     gs;
   groups
@@ -480,7 +666,7 @@ let run_mask (m : Map_manifest.t) (layers : Map_manifest.layer array)
           if not has_elements then false
           else
             match groups.((l.cls * m.buckets) + l.bucket) with
-            | Some gr -> gr.index_count > 0
+            | Some gr -> gr.index_count > 0 && gr.min_x <=. gr.max_x
             | None -> false)
       | Segments ->
           let rec any j =
@@ -554,13 +740,14 @@ let distances t (xy : Map_pack.float32s) (groups : Map_chunk.group array) =
 let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     ~xy groups =
   let distances, dist_shift, dist_points = distances t xy groups in
+  let offset_tex, offset_points, slices_by_key = offset_rings t xy groups in
   if t.check_uploads then begin
     let t0 = now () in
     Gl.check t.gl "uploading a chunk";
     t.last_check_ms <- now () -. t0
   end
   else t.last_check_ms <- 0.;
-  let groups_arr = groups_by_key t xy groups in
+  let groups_arr = groups_by_key t xy slices_by_key groups in
   let has_elements = Option.is_some elements in
   let layered_mask =
     run_mask t.manifest t.manifest.layers t.layered_runs has_elements groups_arr
@@ -580,11 +767,16 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     flat_mask;
     distances;
     dist_shift;
+    offset_tex;
     bytes =
       (Line_program.texture_bytes ~width ~points
       + (match distances with
         | Some (_, width) ->
             Line_program.texture_bytes ~width ~points:dist_points
+        | None -> 0)
+      + (match offset_tex with
+        | Some (_, owidth) ->
+            Line_program.texture_bytes ~width:owidth ~points:offset_points
         | None -> 0)
       + match elements with Some (_, _, s) -> s * indices | None -> 0);
   }
@@ -664,6 +856,7 @@ let free t c =
   let gl = t.gl in
   gl##deleteTexture c.texture;
   Option.iter (fun (d, _) -> gl##deleteTexture d) c.distances;
+  Option.iter (fun (o, _) -> gl##deleteTexture o) c.offset_tex;
   Option.iter (fun (b, _, _) -> gl##deleteBuffer b) c.elements
 
 (* ---- Drawing ---- *)
@@ -802,6 +995,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   let chunk_mask c = if t.layering then c.layered_mask else c.flat_mask in
   let ndc_z r = 1. -. (2. *. float (r + 1) /. float (n_runs + 2)) in
   let half_w_m = w /. 2. /. ppu and half_h_m = h /. 2. /. ppu in
+  let fill_hw = half_w_m +. (2. /. ppu) and fill_hh = half_h_m +. (2. /. ppu) in
   let draw_layers accept =
     let draw_chunks chunks =
       if not (List.is_empty chunks) then begin
@@ -877,11 +1071,19 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                       match c.elements with
                       | None -> ()
                       | Some (buf, ty, size) ->
+                          let cx, cy = centre c in
+                          let vx0 = cx -. fill_hw
+                          and vx1 = cx +. fill_hw
+                          and vy0 = cy -. fill_hh
+                          and vy1 = cy +. fill_hh in
                           let last_nz = ref (-1) in
                           for j = 0 to len - 1 do
                             let key, _, _ = opaque_runs.(base + j) in
                             match c.groups.(key) with
-                            | Some gr when gr.index_count > 0 ->
+                            | Some gr
+                              when gr.index_count > 0 && gr.max_x >=. vx0
+                                   && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                                   && gr.min_y <=. vy1 ->
                                 Typed_array.set md.counts j
                                   (Js.number_of_float (float gr.index_count));
                                 Typed_array.set md.offsets j
@@ -898,7 +1100,6 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                           if !last_nz >= 0 then begin
                             gl##bindTexture gl##._TEXTURE_2D_ c.texture;
                             gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                            let cx, cy = centre c in
                             gl##uniform2f md.m_centre (Js.float cx)
                               (Js.float cy);
                             ignore
@@ -928,15 +1129,22 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   match c.elements with
                   | None -> ()
                   | Some (buf, ty, size) ->
+                      let cx, cy = centre c in
+                      let vx0 = cx -. fill_hw
+                      and vx1 = cx +. fill_hw
+                      and vy0 = cy -. fill_hh
+                      and vy1 = cy +. fill_hh in
                       let bound = ref false in
                       for j = 0 to n_opaque - 1 do
                         let key, colour, z = opaque_runs.(j) in
                         match c.groups.(key) with
-                        | Some gr when gr.index_count > 0 ->
+                        | Some gr
+                          when gr.index_count > 0 && gr.max_x >=. vx0
+                               && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                               && gr.min_y <=. vy1 ->
                             if not !bound then begin
                               gl##bindTexture gl##._TEXTURE_2D_ c.texture;
                               gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                              let cx, cy = centre c in
                               gl##uniform2f t.fp.f_centre (Js.float cx)
                                 (Js.float cy);
                               bound := true
@@ -996,35 +1204,43 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                           match (c.groups.(key), c.elements) with
                           | Some gr, Some (buf, ty, size)
                             when gr.index_count > 0 ->
-                              let fp =
-                                match l.paint.pattern with
-                                | None ->
-                                    use `Fill;
-                                    if !first then begin
-                                      Line_program.set_colour gl t.fp.f_colour
-                                        colour;
-                                      gl##uniform1f t.fp.f_depth (Js.float z)
-                                    end;
-                                    t.fp
-                                | Some q ->
-                                    use `Pattern;
-                                    if !first then begin
-                                      set_pattern q colour;
-                                      gl##uniform1f t.pat.pp.f_depth
-                                        (Js.float z)
-                                    end;
-                                    t.pat.pp
-                              in
-                              first := false;
-                              gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                              gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
                               let cx, cy = centre c in
-                              gl##uniform2f fp.f_centre (Js.float cx)
-                                (Js.float cy);
-                              gl##drawElements gl##._TRIANGLES gr.index_count ty
-                                (size * gr.index_first);
-                              incr calls;
-                              triangles := !triangles + (gr.index_count / 3)
+                              if
+                                gr.max_x >=. cx -. fill_hw
+                                && gr.min_x <=. cx +. fill_hw
+                                && gr.max_y >=. cy -. fill_hh
+                                && gr.min_y <=. cy +. fill_hh
+                              then begin
+                                let fp =
+                                  match l.paint.pattern with
+                                  | None ->
+                                      use `Fill;
+                                      if !first then begin
+                                        Line_program.set_colour gl
+                                          t.fp.f_colour colour;
+                                        gl##uniform1f t.fp.f_depth (Js.float z)
+                                      end;
+                                      t.fp
+                                  | Some q ->
+                                      use `Pattern;
+                                      if !first then begin
+                                        set_pattern q colour;
+                                        gl##uniform1f t.pat.pp.f_depth
+                                          (Js.float z)
+                                      end;
+                                      t.pat.pp
+                                in
+                                first := false;
+                                gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                                gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                                gl##uniform2f fp.f_centre (Js.float cx)
+                                  (Js.float cy);
+                                gl##drawElements gl##._TRIANGLES gr.index_count
+                                  ty
+                                  (size * gr.index_first);
+                                incr calls;
+                                triangles := !triangles + (gr.index_count / 3)
+                              end
                           | _ -> ())
                       chunks
                   end
@@ -1071,6 +1287,44 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                           }
                     | _ -> None
                   in
+                  let draw_offset_slices c cx cy key slices =
+                    match c.offset_tex with
+                    | None -> ()
+                    | Some (otex, owidth) ->
+                        use `Line;
+                        Line_program.set_centre t.line cx cy;
+                        (match (dash, c.distances) with
+                        | Some _, Some (texture, width) ->
+                            Line_program.bind_distances t.line ~texture ~width
+                        | _ -> ());
+                        List.iter
+                          (fun s ->
+                            if s.s_wrapped then
+                              Line_program.bind_points t.line ~texture:otex
+                                ~width:owidth
+                            else
+                              Line_program.bind_points t.line ~texture:c.texture
+                                ~width:c.width;
+                            let dash =
+                              match (dash, c.distances) with
+                              | Some d, Some _ ->
+                                  let sh =
+                                    if s.s_wrapped then
+                                      c.dist_shift.(key) + s.s_orig_first
+                                      - s.s_first
+                                    else c.dist_shift.(key)
+                                  in
+                                  Some (d, sh)
+                              | _ -> None
+                            in
+                            Line_program.draw t.line ~butt:(butt l)
+                              ~wrapped:s.s_wrapped ?arrows:(arrows l) ?dash
+                              ?offset ~depth:z ~first:s.s_first ~count:s.s_count
+                              ~colour ~half_width:half;
+                            incr calls;
+                            segments := !segments + s.s_count - 1)
+                          slices
+                  in
                   List.iter
                     (fun c ->
                       if (chunk_mask c).(w_idx) land bit <> 0 then begin
@@ -1084,27 +1338,32 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                           | Some gr
                             when gr.point_count > 1 && gr.max_x >=. vx0
                                  && gr.min_x <=. vx1 && gr.max_y >=. vy0
-                                 && gr.min_y <=. vy1 ->
-                              use `Line;
-                              Line_program.bind_points t.line
-                                ~texture:c.texture ~width:c.width;
-                              Line_program.set_centre t.line cx cy;
-                              (match (dash, c.distances) with
-                              | Some _, Some (texture, width) ->
-                                  Line_program.bind_distances t.line ~texture
-                                    ~width
-                              | _ -> ());
-                              let dash =
-                                match (dash, c.distances) with
-                                | Some d, Some _ -> Some (d, c.dist_shift.(key))
-                                | _ -> None
-                              in
-                              Line_program.draw t.line ~butt:(butt l)
-                                ?arrows:(arrows l) ?dash ?offset ~depth:z
-                                ~first:gr.point_first ~count:gr.point_count
-                                ~colour ~half_width:half;
-                              incr calls;
-                              segments := !segments + gr.point_count - 1
+                                 && gr.min_y <=. vy1 -> (
+                              match (offset, gr.offset_slices) with
+                              | Some _, Some slices ->
+                                  draw_offset_slices c cx cy key slices
+                              | _ ->
+                                  use `Line;
+                                  Line_program.bind_points t.line
+                                    ~texture:c.texture ~width:c.width;
+                                  Line_program.set_centre t.line cx cy;
+                                  (match (dash, c.distances) with
+                                  | Some _, Some (texture, width) ->
+                                      Line_program.bind_distances t.line
+                                        ~texture ~width
+                                  | _ -> ());
+                                  let dash =
+                                    match (dash, c.distances) with
+                                    | Some d, Some _ ->
+                                        Some (d, c.dist_shift.(key))
+                                    | _ -> None
+                                  in
+                                  Line_program.draw t.line ~butt:(butt l)
+                                    ?arrows:(arrows l) ?dash ?offset ~depth:z
+                                    ~first:gr.point_first ~count:gr.point_count
+                                    ~colour ~half_width:half;
+                                  incr calls;
+                                  segments := !segments + gr.point_count - 1)
                           | _ -> ()
                         end
                         else begin
@@ -1119,16 +1378,21 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                               when gr.point_count > 1 && gr.max_x >=. vx0
                                    && gr.min_x <=. vx1 && gr.max_y >=. vy0
                                    && gr.min_y <=. vy1 -> (
-                                (* Adjacent groups of a dashed run are adjacent in the
-                                   distances too (packed in group order). *)
-                                match !ranges with
-                                | (f, n, k) :: rest when f + n = gr.point_first
-                                  ->
-                                    ranges := (f, n + gr.point_count, k) :: rest
-                                | rs ->
-                                    ranges :=
-                                      (gr.point_first, gr.point_count, key)
-                                      :: rs)
+                                match (offset, gr.offset_slices) with
+                                | Some _, Some slices ->
+                                    draw_offset_slices c cx cy key slices
+                                | _ -> (
+                                    (* Adjacent groups of a dashed run are adjacent in the
+                                       distances too (packed in group order). *)
+                                    match !ranges with
+                                    | (f, n, k) :: rest
+                                      when f + n = gr.point_first ->
+                                        ranges :=
+                                          (f, n + gr.point_count, k) :: rest
+                                    | rs ->
+                                        ranges :=
+                                          (gr.point_first, gr.point_count, key)
+                                          :: rs))
                             | _ -> ()
                           done;
                           if not (List.is_empty !ranges) then begin

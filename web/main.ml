@@ -1240,10 +1240,24 @@ let new_canvas ?(depth = false) () =
   let canvas = Dom_html.createCanvas document in
   canvas##.id := Js.string "map";
   Dom.appendChild document##.body canvas;
-  ( canvas,
-    Gl.create
-      ~msaa:(match param "msaa" with Some "0" -> false | _ -> true)
-      ~depth canvas )
+  let dpr =
+    match
+      Option.bind (param "dpr") float_of_string_opt
+      |> Option.map (Float.max 0.25)
+    with
+    | Some d -> d
+    | None -> Js.to_float window##.devicePixelRatio
+  in
+  (* Strokes, patterns, arrows and labels are analytically antialiased; at high
+     DPR (>= 2.5, e.g. modern phones), 4x MSAA only touches un-outlined fill
+     edges (~0.1% of pixels) while costing 14-29% GPU time. *)
+  let msaa =
+    match param "msaa" with
+    | Some "0" -> false
+    | Some "1" -> true
+    | _ -> dpr <. 2.5
+  in
+  (canvas, Gl.create ~msaa ~depth canvas)
 
 let start_pack hud url buf ~fetch_ms ~routing =
   let t0 = now () in

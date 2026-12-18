@@ -92,7 +92,7 @@ uniform vec2 u_centre;         // view centre, in the coordinates of the points
 uniform float u_ppu;           // device pixels per Mercator metre
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
 uniform float u_half_width;    // device pixels
-uniform int u_butt;            // 1: butt caps at the ends of polylines (not at joins)
+uniform int u_butt;            // 1: butt caps at polyline ends; 2: wrapped closed ring (ghosts at u_first-1, u_last+1)
 uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule
 uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel)
 uniform highp sampler2D u_dist; // mode 2: (distance along the polyline, its length) per point
@@ -199,10 +199,11 @@ void main() {
     return;
   }
   bool beside = u_offset != 0.0 && len > 1e-6;
+  bool wrapped = u_butt == 2;
   bool clip = u_butt == 1 || beside;
   // Fetch neighbour points once and reuse for both offset_join and join bisectors.
-  vec2 prev_pt = (clip && seg > u_first) ? point(seg - 1) : vec2(1e30);
-  vec2 next_pt = (clip && seg + 1 < u_last) ? point(seg + 2) : vec2(1e30);
+  vec2 prev_pt = (clip && (wrapped || seg > u_first)) ? point(seg - 1) : vec2(1e30);
+  vec2 next_pt = (clip && (wrapped || seg + 1 < u_last)) ? point(seg + 2) : vec2(1e30);
   bool has_prev = abs(prev_pt.x) < 1e29;
   bool has_next = abs(next_pt.x) < 1e29;
   bool butt_a = u_butt == 1 && !has_prev;
@@ -410,6 +411,8 @@ type t = {
   empty : WebGL.texture Js.t;
       (** RG32F, 1 x 1: on texture unit 1 when no distances are bound. *)
   mutable tex1_dirty : bool;
+  mutable bound_points : WebGL.texture Js.t option;
+  mutable bound_dist : WebGL.texture Js.t option;
   vao : WebGL2.vertexArrayObject Js.t;
   mutable active_prog : [ `None | `Solid | `Full ];
   mutable cur_ppu : float;
@@ -495,6 +498,11 @@ let create (gl : Gl.ctx) =
   gl##uniform1i (Gl.uniform gl p "u_dist") 1;
   gl##activeTexture gl##._TEXTURE1;
   let empty = storage gl ~width:1 ~capacity:1 in
+  let float_texels : WebGL.pixelType = Js.Unsafe.get gl (Js.string "FLOAT") in
+  gl##texSubImage2D_withOffset
+    gl##._TEXTURE_2D_ 0 0 0 1 1 gl##._RG_ float_texels
+    (new%js Typed_array.float32Array 2)
+    0;
   gl##activeTexture gl##._TEXTURE0;
   let vao = gl##createVertexArray in
   {
@@ -522,7 +530,9 @@ let create (gl : Gl.ctx) =
     depth = Gl.uniform gl p "u_depth";
     last_depth = 0.;
     empty;
-    tex1_dirty = true;
+    tex1_dirty = false;
+    bound_points = None;
+    bound_dist = Some empty;
     vao;
     active_prog = `None;
     cur_ppu = nan;
@@ -570,7 +580,9 @@ let width_shift width =
   let rec go s w = if w = 1 then s else go (s + 1) (w lsr 1) in
   go 0 width
 
-let invalidate_tex1 t = t.tex1_dirty <- true
+let invalidate_tex1 t =
+  t.tex1_dirty <- true;
+  t.bound_dist <- None
 
 let use t ~ppu ~w ~h =
   let gl = t.gl in
@@ -579,24 +591,34 @@ let use t ~ppu ~w ~h =
   if t.tex1_dirty then begin
     gl##activeTexture gl##._TEXTURE1;
     gl##bindTexture gl##._TEXTURE_2D_ t.empty;
+    t.bound_dist <- Some t.empty;
     t.tex1_dirty <- false
   end;
   gl##activeTexture gl##._TEXTURE0;
+  t.bound_points <- None;
   t.cur_ppu <- ppu;
   t.cur_w <- w;
   t.cur_h <- h;
   t.active_prog <- `None
 
 let bind_points t ~texture ~width =
-  t.gl##bindTexture t.gl##._TEXTURE_2D_ texture;
+  (match t.bound_points with
+  | Some cur when cur == texture -> ()
+  | _ ->
+      t.gl##bindTexture t.gl##._TEXTURE_2D_ texture;
+      t.bound_points <- Some texture);
   t.cur_width <- width
 
 let bind_distances t ~texture ~width =
-  let gl = t.gl in
-  gl##activeTexture gl##._TEXTURE1;
-  gl##bindTexture gl##._TEXTURE_2D_ texture;
-  t.tex1_dirty <- true;
-  gl##activeTexture gl##._TEXTURE0;
+  (match t.bound_dist with
+  | Some cur when cur == texture -> ()
+  | _ ->
+      let gl = t.gl in
+      gl##activeTexture gl##._TEXTURE1;
+      gl##bindTexture gl##._TEXTURE_2D_ texture;
+      t.bound_dist <- Some texture;
+      t.tex1_dirty <- true;
+      gl##activeTexture gl##._TEXTURE0);
   t.cur_dist_width <- width
 
 (* The least power of 2 whose square holds [n] texels: a texture of [n] texels wastes
@@ -611,10 +633,12 @@ let set_centre t x y =
 
 type dash = { period : float; fraction : float; round : bool; fit : bool }
 
-let draw ?(butt = false) ?arrows ?dash ?(offset = 0.) ?(depth = 0.) t ~first
-    ~count ~colour ~half_width =
+let draw ?(butt = false) ?(wrapped = false) ?arrows ?dash ?(offset = 0.)
+    ?(depth = 0.) t ~first ~count ~colour ~half_width =
   let gl = t.gl in
-  if (not butt) && Option.is_none arrows && Option.is_none dash && offset =. 0.
+  if
+    (not butt) && (not wrapped) && Option.is_none arrows && Option.is_none dash
+    && offset =. 0.
   then begin
     let s = t.solid in
     if t.active_prog != `Solid then begin
@@ -708,7 +732,7 @@ let draw ?(butt = false) ?arrows ?dash ?(offset = 0.) ?(depth = 0.) t ~first
       gl##uniform1f t.offset (Js.float offset);
       t.last_offset <- offset
     end;
-    let butt_i = if butt then 1 else 0 in
+    let butt_i = if wrapped then 2 else if butt then 1 else 0 in
     if butt_i <> t.last_butt then begin
       gl##uniform1i t.butt butt_i;
       t.last_butt <- butt_i
