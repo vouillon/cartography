@@ -2,15 +2,23 @@ open Js_of_ocaml
 open Map_format
 module P = Label_place
 
+(* The classes the shader holds colours for, stored in a std140 UBO (2 * 512 vec4s =
+   16 KB, the WebGL 2 minimum MAX_UNIFORM_BLOCK_SIZE) rather than default-block vertex
+   uniforms (which cap out at 256 vec4s). *)
+let max_classes = 512
+
 let vertex =
-  {|#version 300 es
+  Printf.sprintf
+    {|#version 300 es
 uniform vec2 u_centre;     // view centre - reference point, frame metres
 uniform float u_ppu;       // device pixels per metre
 uniform vec2 u_half;       // half the drawing buffer, device pixels
 uniform float u_now;       // ms
 uniform vec2 u_atlas;      // atlas size, pixels
-uniform vec4 u_fill[120];  // premultiplied
-uniform vec4 u_halo[120];
+layout(std140) uniform Styles {
+  vec4 u_fill[%d];         // premultiplied
+  vec4 u_halo[%d];
+};
 in vec2 a_anchor;          // frame metres - reference point
 in vec2 a_offset;          // device pixels, y down
 in vec2 a_uv;              // atlas pixels
@@ -36,12 +44,13 @@ void main() {
   p += a_offset;
   gl_Position = vec4(p.x / u_half.x, -p.y / u_half.y, 0.0, 1.0);
   v_uv = a_uv / u_atlas;
-  int cls = clamp(int(a_misc.x + 0.5), 0, 119);
+  int cls = clamp(int(a_misc.x + 0.5), 0, %d);
   v_fill = u_fill[cls];
   v_halo = u_halo[cls];
   v_alpha = alpha;
 }
 |}
+    max_classes max_classes (max_classes - 1)
 
 let fragment =
   {|#version 300 es
@@ -348,12 +357,6 @@ let fade_out_ms = 150.
 let fade_in_ms = 200.
 let floats = 10
 
-(* The classes the shader holds colours for: 2 x 120 vec4 uniforms and the 5 other
-   uniforms of the vertex shader within the 256 vectors a WebGL 2 vertex shader has at
-   least. In use: 36 of labels and 63 of points of interest, and the contour labels' own
-   class. The arrays and the clamp in [vertex] have this size. *)
-let max_classes = 120
-
 let contour_style : Map_labels.style =
   {
     name = "contour";
@@ -382,28 +385,41 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     else Array.append styles [| contour_style |]
   in
   let p = Gl.program gl ~name:"labels" ~vertex ~fragment in
-  let fills = new%js Typed_array.float32Array (4 * max_classes)
-  and halos = new%js Typed_array.float32Array (4 * max_classes) in
+  let palette = new%js Typed_array.float32Array (8 * max_classes) in
   Array.iteri
     (fun i (s : Map_labels.style) ->
-      let put a (c : Map_pack.colour) =
+      let put base (c : Map_pack.colour) =
         let r, g, b, al = Line_program.premultiplied c in
         List.iteri
-          (fun j v -> Typed_array.set a ((4 * i) + j) (Js.float v))
+          (fun j v -> Typed_array.set palette (base + (4 * i) + j) (Js.float v))
           [ r; g; b; al ]
       in
-      put fills s.colour;
-      put halos s.halo)
+      put 0 s.colour;
+      put (4 * max_classes) s.halo)
     atlas_styles;
   gl##useProgram p;
   gl##uniform1i (Gl.uniform gl p "u_tex") 0;
-  let u_fill = Js.Unsafe.inject (Gl.uniform gl p "u_fill") in
-  let u_halo = Js.Unsafe.inject (Gl.uniform gl p "u_halo") in
+  let block : Js.Unsafe.any =
+    Js.Unsafe.meth_call gl "getUniformBlockIndex"
+      [| Js.Unsafe.inject p; Js.Unsafe.inject (Js.string "Styles") |]
+  in
+  let invalid : Js.Unsafe.any = Js.Unsafe.get gl (Js.string "INVALID_INDEX") in
+  if Js.strict_equals block invalid then failwith "no uniform block Styles";
   ignore
-    (Js.Unsafe.meth_call gl "uniform4fv" [| u_fill; Js.Unsafe.inject fills |]
+    (Js.Unsafe.meth_call gl "uniformBlockBinding"
+       [| Js.Unsafe.inject p; block; Js.Unsafe.inject 0 |]
       : Js.Unsafe.any);
+  let ubo_target : WebGL.bufferTarget =
+    Js.Unsafe.get gl (Js.string "UNIFORM_BUFFER")
+  in
+  let ubo = Gl.static_buffer gl ubo_target palette in
   ignore
-    (Js.Unsafe.meth_call gl "uniform4fv" [| u_halo; Js.Unsafe.inject halos |]
+    (Js.Unsafe.meth_call gl "bindBufferBase"
+       [|
+         Js.Unsafe.inject ubo_target;
+         Js.Unsafe.inject 0;
+         Js.Unsafe.inject ubo;
+       |]
       : Js.Unsafe.any);
   let vao = gl##createVertexArray in
   gl##bindVertexArray vao;

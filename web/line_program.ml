@@ -44,10 +44,16 @@ vec2 offset_join(vec2 q, vec2 tin, float lin, vec2 tout, float lout, float o) {
   if (c < 1e-6) return q;  // a U-turn: no side, the vertex itself
   vec2 m = (nin + nout) / c;          // length 1 / cos(half the turn)
   float lm = length(m);
-  float tn = sqrt(max(lm * lm - 1.0, 0.0));  // tan(half the turn)
-  float tmax = 0.5 * min(lin, lout) / max(abs(o), 1e-6);
-  float tc = min(tn, min(tmax, sqrt(3.0)));  // miter limit: tan 60
-  if (tc < tn) m *= tc / tn;  // on the bisector, moved tc o along each segment
+  if ((tin.x * tout.y - tin.y * tout.x) * o > 0.0) {
+    // Inner corner: clamp along-segment shift to half the shorter neighbour and tan 60.
+    float tn = sqrt(max(lm * lm - 1.0, 0.0));  // tan(half the turn)
+    float tmax = 0.5 * min(lin, lout) / max(abs(o), 1e-6);
+    float tc = min(tn, min(tmax, sqrt(3.0)));
+    if (tc < tn) m *= tc / tn;
+  } else if (lm > 2.0) {
+    // Outer corner: cannot fold over; apply only the 60 deg miter limit (sec 60 = 2).
+    m *= 2.0 / lm;
+  }
   return q + o * m;
 }
 void main() {
@@ -74,32 +80,6 @@ void main() {
   vec2 t = len > 1e-6 ? d / len : vec2(1.0, 0.0);
   vec2 n = vec2(-t.y, t.x);
   vec2 t0 = t;  // the segment's direction on the line (the joins' bisectors)
-  bool beside = u_offset != 0.0 && u_mode != 1 && len > 1e-6;
-  if (beside) {
-    // Beside the line: the segment moved to the left by u_offset, its ends on the
-    // joins with its neighbours in the same polyline (none at a break point).
-    vec2 pp = seg > u_first ? point(seg - 1) : vec2(1e30);
-    vec2 pn = seg + 1 < u_last ? point(seg + 2) : vec2(1e30);
-    vec2 qa = pa + u_offset * n, qb = pb + u_offset * n;
-    if (abs(pp.x) < 1e29) {
-      vec2 dp = pa - (pp - u_centre) * u_ppu;
-      float lp = length(dp);
-      if (lp > 1e-6) qa = offset_join(pa, dp / lp, lp, t, len, u_offset);
-    }
-    if (abs(pn.x) < 1e29) {
-      vec2 dn = (pn - u_centre) * u_ppu - pb;
-      float ln = length(dn);
-      if (ln > 1e-6) qb = offset_join(pb, t, len, dn / ln, ln, u_offset);
-    }
-    float l2 = length(qb - qa);
-    v_scale = l2 > 1e-6 ? len / l2 : 1.0;
-    pa = qa;
-    pb = qb;
-    d = pb - pa;
-    len = l2;
-    if (len > 1e-6) t = d / len;
-    n = vec2(-t.y, t.x);
-  }
   bool at_b = (corner & 1) == 1;
   float side = (corner & 2) == 2 ? 1.0 : -1.0;
   if (u_mode == 1) {
@@ -107,7 +87,8 @@ void main() {
     float k = u_arrow.y;
     float L = clamp(10.0 + 0.25 * (2.0 * hw / k - 4.0), 10.0, 15.0) * k;
     float spacing = max(u_arrow.x, 8.0 * L);
-    if (len < max(L + 4.0 * k, 0.4 * spacing)) {
+    float hh = min(0.32 * L, hw - 0.5 * k);
+    if (hh <= 0.0 || len < max(L + 4.0 * k, 0.4 * spacing)) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       v_pos = vec2(0.0);
       v_len = 0.0;
@@ -116,7 +97,6 @@ void main() {
       v_dash = vec2(0.0, 1.0);
       return;
     }
-    float hh = min(0.32 * L, hw - 0.5 * k);
     float hl = 0.42 * L;
     float sh = clamp(0.08 * L, 0.8 * k, 1.1 * k);
     float n_arrows = max(1.0, floor(len / spacing));
@@ -130,6 +110,49 @@ void main() {
     gl_Position = vec4(p / u_half_viewport, 0.0, 1.0);
     return;
   }
+  bool beside = u_offset != 0.0 && len > 1e-6;
+  bool clip = u_butt == 1 || beside;
+  // Fetch neighbour points once and reuse for both offset_join and join bisectors.
+  vec2 prev_pt = (clip && seg > u_first) ? point(seg - 1) : vec2(1e30);
+  vec2 next_pt = (clip && seg + 1 < u_last) ? point(seg + 2) : vec2(1e30);
+  bool has_prev = abs(prev_pt.x) < 1e29;
+  bool has_next = abs(next_pt.x) < 1e29;
+  bool butt_a = u_butt == 1 && !has_prev;
+  bool butt_b = u_butt == 1 && !has_next;
+  float lp = 0.0, ln = 0.0;
+  vec2 tin = vec2(0.0), tout = vec2(0.0);
+  if (has_prev) {
+    vec2 dp = (a - prev_pt) * u_ppu;
+    lp = length(dp);
+    if (lp > 1e-6) tin = dp / lp;
+  }
+  if (has_next) {
+    vec2 dn = (next_pt - b) * u_ppu;
+    ln = length(dn);
+    if (ln > 1e-6) tout = dn / ln;
+  }
+  if (beside) {
+    // Beside the line: the segment moved to the left by u_offset, its ends on the
+    // joins with its neighbours in the same polyline (none at a break point).
+    vec2 qa = lp > 1e-6 ? offset_join(pa, tin, lp, t0, len, u_offset) : pa + u_offset * n;
+    vec2 qb = ln > 1e-6 ? offset_join(pb, t0, len, tout, ln, u_offset) : pb + u_offset * n;
+    float l2 = length(qb - qa);
+    if (l2 <= 1e-6) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      v_pos = vec2(0.0);
+      v_len = 0.0;
+      v_butt = vec2(0.0);
+      v_arrow = vec4(0.0);
+      return;
+    }
+    v_scale = len / l2;
+    pa = qa;
+    pb = qb;
+    d = pb - pa;
+    len = l2;
+    t = d / len;
+    n = vec2(-t.y, t.x);
+  }
   if (u_mode == 2) {
     // The pattern's phase at a, reduced modulo the period here (small numbers for the
     // fragments); with fitting, a whole number of periods along the polyline.
@@ -141,43 +164,25 @@ void main() {
     float ph = sl.x * u_ppu / period;
     v_dash = vec2((ph - floor(ph)) * period, period);
   }
-  // Beside the line too, both segments at a join are cut there (on the miter line
-  // through the joined point), so that a translucent stroke is not drawn twice where
-  // their caps overlap.
-  bool clip = u_butt == 1 || beside;
-  bool has_prev = clip && seg > u_first;
-  vec2 prev_pt = has_prev ? point(seg - 1) : vec2(1e30);
-  bool butt_a = u_butt == 1 && abs(prev_pt.x) > 1e29;
-  bool has_next = clip && seg + 1 < u_last;
-  vec2 next_pt = has_next ? point(seg + 2) : vec2(1e30);
-  bool butt_b = u_butt == 1 && abs(next_pt.x) > 1e29;
-  // At interior joins of butt-ended polylines (bridges), clip each segment's round
-  // join cap at the miter bisector so an interior join near a bridge end cannot
-  // protrude past the square butt cut.
+  // At interior joins of butt-ended polylines (bridges) and offset strokes, clip at the
+  // miter bisector so joins never protrude past a square bridge end or double-blend on
+  // translucent offset bands.
   vec2 clip_a = vec2(0.0);
-  if (clip && abs(prev_pt.x) < 1e29 && len > 1e-6) {
-    vec2 dp = (a - prev_pt) * u_ppu;
-    float lp = length(dp);
-    if (lp > 1e-6) {
-      vec2 bi = dp / lp + t0;
-      float lb = length(bi);
-      if (lb > 1e-3) {
-        bi /= lb;
-        clip_a = vec2(dot(bi, t), dot(bi, n));
-      }
+  if (lp > 1e-6 && len > 1e-6) {
+    vec2 bi = tin + t0;
+    float lb = length(bi);
+    if (lb > 1e-3) {
+      bi /= lb;
+      clip_a = vec2(dot(bi, t), dot(bi, n));
     }
   }
   vec2 clip_b = vec2(0.0);
-  if (clip && abs(next_pt.x) < 1e29 && len > 1e-6) {
-    vec2 dn = (next_pt - b) * u_ppu;
-    float ln = length(dn);
-    if (ln > 1e-6) {
-      vec2 bi = t0 + dn / ln;
-      float lb = length(bi);
-      if (lb > 1e-3) {
-        bi /= lb;
-        clip_b = vec2(dot(bi, t), dot(bi, n));
-      }
+  if (ln > 1e-6 && len > 1e-6) {
+    vec2 bi = t0 + tout;
+    float lb = length(bi);
+    if (lb > 1e-3) {
+      bi /= lb;
+      clip_b = vec2(dot(bi, t), dot(bi, n));
     }
   }
   float r = u_half_width + 1.0;
@@ -221,6 +226,7 @@ uniform vec4 u_colour;  // premultiplied
 uniform float u_half_width;
 uniform highp int u_mode;
 uniform vec4 u_dash;
+uniform float u_offset;
 out vec4 o_colour;
 void main() {
   if (u_mode == 1) {
@@ -236,8 +242,9 @@ void main() {
     o_colour = u_colour * alpha;
     return;
   }
-  if (v_pos.x < 0.0 && dot(v_pos, v_arrow.xy) < -1e-3) discard;
-  if (v_pos.x > v_len && dot(vec2(v_pos.x - v_len, v_pos.y), v_arrow.zw) > 1e-3) discard;
+  bool full_clip = u_offset != 0.0;
+  if ((full_clip || v_pos.x < 0.0) && dot(v_pos, v_arrow.xy) < -1e-3) discard;
+  if ((full_clip || v_pos.x > v_len) && dot(vec2(v_pos.x - v_len, v_pos.y), v_arrow.zw) > 1e-3) discard;
   float ax = 0.0;
   if (v_butt.x < 0.5 && v_pos.x < 0.0) ax = v_pos.x;
   else if (v_butt.y < 0.5 && v_pos.x > v_len) ax = v_pos.x - v_len;
@@ -249,8 +256,12 @@ void main() {
     float u = v_dash.x + clamp(v_pos.x, 0.0, v_len) * v_scale;
     float k = abs(u - v_dash.y * floor(u / v_dash.y + 0.5));
     float hd = 0.5 * u_dash.y * v_dash.y;
-    if (u_dash.z > 0.5) d = length(vec2(max(k - hd, 0.0), d));
-    else cover = clamp(hd - k + 0.5, 0.0, 1.0);
+    float inv_s = 1.0 / v_scale;
+    if (u_dash.z > 0.5) d = length(vec2(max(k - hd, 0.0) * inv_s, d));
+    else {
+      float h = hd * inv_s, dk = k * inv_s;
+      cover = clamp(h + 0.5 - dk, 0.0, 1.0) - clamp(0.5 - h - dk, 0.0, 1.0);
+    }
   }
   float alpha = (clamp(u_half_width + 0.5 - d, 0.0, 1.0)
               - clamp(0.5 - u_half_width - d, 0.0, 1.0)) * cover;

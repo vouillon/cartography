@@ -59,7 +59,7 @@ float cover(vec2 f, vec4 st) {
   }
   float r = u_pat.y;
   float j = floor(q.y / r + 0.5);
-  float x = q.x - ((u_dir.z > 0.5 && mod(j, 2.0) >= 1.0) ? 0.5 * s : 0.0);
+  float x = q.x - ((u_dir.z > 0.5 && mod(j, 2.0) > 0.5) ? 0.5 * s : 0.0);
   float lx = x - s * floor(x / s + 0.5);
   float ly = q.y - j * r;
   if (u_kind == 2) return band(0.5 * u_pat.z * k, length(vec2(lx, ly)) * k);
@@ -536,7 +536,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     | s0 :: _ ->
         set pp.p_step0 (step s0);
         set pp.p_step1 (0., 0., 1., 0.)
-    | [] -> set pp.p_step0 (0., 0., 1., 0.)
+    | [] ->
+        set pp.p_step0 (0., 0., 1., 0.);
+        set pp.p_step1 (0., 0., 1., 0.)
   in
   let centre c = (cam.cx -. c.origin_x, cam.cy -. c.origin_y) in
   let layers = if t.layering then m.layers else t.flat_layers in

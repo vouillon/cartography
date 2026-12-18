@@ -6,11 +6,14 @@ open Map_format
 let vertex =
   {|#version 300 es
 uniform vec4 u_bounds;
-uniform vec3 u_uv; // offset and scale within the resident ancestor
+uniform vec3 u_uv;    // offset and scale within the resident ancestor
+uniform vec3 u_scale; // top Mercator ordinate (radians), span, texels/equatorial metre
 out vec2 uv;
+out float v_invMetres;
 void main() {
   vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
   uv = u_uv.xy + u_uv.z * corner;
+  v_invMetres = u_scale.z * cosh(u_scale.x - u_scale.y * uv.y);
   gl_Position = vec4(mix(u_bounds.xy, u_bounds.zw, corner), 0., 1.);
 }
 |}
@@ -31,14 +34,14 @@ uniform float u_blendWidth;     // native detail texels
 uniform int u_parentSlot;
 uniform vec3 u_parentUV;
 uniform vec2 u_parentHeight;    // base relative to detail base, step
-uniform vec2 u_height;          // base, step in metres
-uniform vec3 u_scale;           // top Mercator ordinate (radians), span, texels/equatorial metre
+uniform float u_step;           // height step in metres
 uniform vec3 u_style;           // exaggeration, minor interval, device pixel ratio
 uniform float u_texelsPerPx;    // texels per device pixel
-uniform vec2 u_phase;           // CPU float64: fract(u_height.x / vec2(minor, major))
+uniform vec2 u_phase;           // CPU float64: fract(base / vec2(minor, major))
 uniform vec4 u_stepSplit;       // CPU float64: (minorHi, minorLo, majorHi, majorLo)
 uniform int u_hasGaps;
 in vec2 uv;
+in float v_invMetres;
 out vec4 colour;
 
 void weights(float t, out vec4 w, out vec4 dw) {
@@ -119,6 +122,7 @@ float line(float h0, float relH, float grad, float worldSlope,
   // and fade out when lines crowd together on steep cliffs.
   float flatFade = smoothstep(0.005, 0.02, worldSlope);
   float fade = flatFade * (1.-smoothstep(cliff.x, cliff.y, density));
+  if (fade <= 0.) return 0.;
   // Phase-reduced contour distance to avoid float32 mantissa loss at high elevation.
   float h0Phase = fract(fract(h0 * stepSplit.x) + fract(h0 * stepSplit.y));
   float phase = fract(phaseBase + h0Phase + (relH / interval) + 0.5) - 0.5;
@@ -143,14 +147,14 @@ float inkMask() {
 void main() {
   vec2 p = 2. + 256.*uv;
   float h0;
-  vec3 h = surface(p, u_slot, u_height.y, h0);
+  vec3 h = surface(p, u_slot, u_step, h0);
   if (u_edges != 0) {
     vec3 w = detailWeight(256.*uv);
     if (w.x < 1.) {
       float anchor;
       vec2 parent = u_parentUV.xy + u_parentUV.z * uv;
       vec3 coarse = surface(2. + 256.*parent, u_parentSlot, u_parentHeight.y, anchor);
-      float delta = u_parentHeight.x + (anchor*u_parentHeight.y - h0*u_height.y)
+      float delta = u_parentHeight.x + (anchor*u_parentHeight.y - h0*u_step)
                     + (coarse.x - h.x);
       // Differentiate the blended elevation, including the changing weight.
       // Retain the fine anchor for phase-reduced contour calculations.
@@ -158,20 +162,21 @@ void main() {
       h.yz = mix(coarse.yz*u_parentUV.z, h.yz, w.x) - delta*w.yz;
     }
   }
-  float invMetres = u_scale.z * cosh(u_scale.x - u_scale.y * uv.y);
-  vec2 rawSlope = h.yz * invMetres;
+  vec2 rawSlope = h.yz * v_invMetres;
   vec2 slope = rawSlope * u_style.x;
   colour = shade(normalize(vec3(-slope.x, slope.y, 1.)));
   if (u_style.y > 0.) {
-    float grad = length(h.yz) * u_texelsPerPx;
     float worldSlope = length(rawSlope);
-    // Thin out minor strokes as spacing falls from 8 to 4 CSS px.
-    // The heavier fifth line survives until it too is crowded (6 to 3 px).
-    float major = line(h0, h.x, grad, worldSlope, 5.*u_style.y, u_phase.y, u_stepSplit.zw, 1.45, vec2(1./6., 1./3.));
-    float minor = line(h0, h.x, grad, worldSlope,    u_style.y, u_phase.x, u_stepSplit.xy, 0.85, vec2(1./8., 1./4.));
-    float a = major*0.66 + (1.-major)*minor*0.40;
-    if (u_hasGaps != 0) a *= inkMask();
-    colour = vec4(vec3(0.43, 0.26, 0.13)*a, a) + (1.-a)*colour;
+    if (worldSlope > 0.005) {
+      float grad = length(h.yz) * u_texelsPerPx;
+      // Thin out minor strokes as spacing falls from 8 to 4 CSS px.
+      // The heavier fifth line survives until it too is crowded (6 to 3 px).
+      float major = line(h0, h.x, grad, worldSlope, 5.*u_style.y, u_phase.y, u_stepSplit.zw, 1.45, vec2(1./6., 1./3.));
+      float minor = line(h0, h.x, grad, worldSlope,    u_style.y, u_phase.x, u_stepSplit.xy, 0.85, vec2(1./8., 1./4.));
+      float a = major*0.66 + (1.-major)*minor*0.40;
+      if (u_hasGaps != 0 && a > 0.) a *= inkMask();
+      colour = vec4(vec3(0.43, 0.26, 0.13)*a, a) + (1.-a)*colour;
+    }
   }
 }
 |}
@@ -230,7 +235,7 @@ type layer = {
   mutable mask_view : Camera.t option;
   bounds : [ `vec4 ] WebGL.uniformLocation Js.t;
   uv : [ `vec3 ] WebGL.uniformLocation Js.t;
-  height : [ `vec2 ] WebGL.uniformLocation Js.t;
+  step : Js.number_t WebGL.uniformLocation Js.t;
   scale : [ `vec3 ] WebGL.uniformLocation Js.t;
   style : [ `vec3 ] WebGL.uniformLocation Js.t;
   texels_per_px : Js.number_t WebGL.uniformLocation Js.t;
@@ -287,7 +292,8 @@ let split_step step interval =
 
 let make_layer (gl : Gl.ctx) source capacity =
   let count = Dem_stack.count source in
-  let capacity = min count capacity in
+  let max_layers = gl##getParameter gl##._MAX_ARRAY_TEXTURE_LAYERS_ in
+  let capacity = min count (min capacity max_layers) in
   let program = Gl.program gl ~name:"relief" ~vertex ~fragment in
   let uniform name = Gl.uniform gl program name in
   gl##useProgram program;
@@ -299,6 +305,10 @@ let make_layer (gl : Gl.ctx) source capacity =
   List.iter
     (fun p -> gl##texParameteri gl##._TEXTURE_2D_ p gl##._NEAREST)
     [ gl##._TEXTURE_MIN_FILTER_; gl##._TEXTURE_MAG_FILTER_ ];
+  let float_texels : WebGL.pixelType = Js.Unsafe.get gl (Js.string "FLOAT") in
+  let mask_buf = new%js Typed_array.float32Array 4 in
+  gl##texImage2D_fromView gl##._TEXTURE_2D_ 0 gl##._RGBA32F_ 1 1 0 gl##._RGBA
+    float_texels mask_buf;
   let texture = gl##createTexture in
   let target = gl##._TEXTURE_2D_ARRAY_ in
   gl##activeTexture gl##._TEXTURE0;
@@ -322,7 +332,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     source;
     bounds = uniform "u_bounds";
     uv = uniform "u_uv";
-    height = uniform "u_height";
+    step = uniform "u_step";
     scale = uniform "u_scale";
     style = uniform "u_style";
     texels_per_px = uniform "u_texelsPerPx";
@@ -349,9 +359,9 @@ let make_layer (gl : Gl.ctx) source capacity =
     fallbacks = 0;
     cached = None;
     has_gaps = uniform "u_hasGaps";
-    mask_cols = 0;
-    mask_rows = 0;
-    mask_buf = new%js Typed_array.float32Array 0;
+    mask_cols = 1;
+    mask_rows = 1;
+    mask_buf;
   }
 
 let status l i =
@@ -798,7 +808,11 @@ let draw t frame (cam : Camera.t) =
       gl##bindVertexArray_ Js.null;
       let has_gaps = not (List.is_empty l.gaps) in
       gl##uniform1i l.has_gaps (if has_gaps then 1 else 0);
-      if has_gaps then bind_mask gl l cam;
+      if has_gaps then bind_mask gl l cam
+      else begin
+        gl##activeTexture gl##._TEXTURE1;
+        gl##bindTexture gl##._TEXTURE_2D_ l.mask
+      end;
       gl##activeTexture gl##._TEXTURE0;
       gl##bindTexture gl##._TEXTURE_2D_ARRAY_ l.texture;
       gl##uniform3f l.style (Js.float ex) (Js.float interval) (Js.float cam.dpr);
@@ -837,7 +851,7 @@ let draw t frame (cam : Camera.t) =
                 (Js.float (y tile.y))
                 (Js.float (x (tile.x + 1)))
                 (Js.float (y (tile.y + 1)));
-              gl##uniform2f l.height (Js.float r.base) (Js.float r.step);
+              gl##uniform1f l.step (Js.float r.step);
               gl##uniform3f l.scale
                 (Js.float (Float.pi -. (float ay *. span)))
                 (Js.float span) (Js.float texels_per_m);
