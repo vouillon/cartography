@@ -140,6 +140,17 @@ type pattern_program = {
   p_step1 : [ `vec4 ] WebGL.uniformLocation Js.t;
 }
 
+type group = {
+  point_first : int;
+  point_count : int;
+  index_first : int;
+  index_count : int;
+  min_x : float;
+  min_y : float;
+  max_x : float;
+  max_y : float;
+}
+
 type chunk = {
   index : int;
   tier : int;
@@ -149,7 +160,11 @@ type chunk = {
   width : int;
   elements : (WebGL.buffer Js.t * WebGL.dataType * int) option;
       (** Buffer, type, bytes per index. *)
-  groups : Map_chunk.group option array;  (** By [cls * buckets + bucket]. *)
+  groups : group option array;  (** By [cls * buckets + bucket]. *)
+  layered_mask : int array;
+      (** Bit [r] set iff [layered_runs.(r)] has non-empty geometry here. *)
+  flat_mask : int array;
+      (** Bit [r] set iff [flat_runs.(r)] has non-empty geometry here. *)
   distances : (WebGL.texture Js.t * int) option;
       (** The distances along the lines of the groups with a dashed layer
           (Dash.arc_lengths), packed group after group, and the texture's width
@@ -186,6 +201,8 @@ type t = {
       (** Merged [(first, last)] runs of [manifest.layers] (layering on). *)
   flat_runs : (int * int) array;
       (** Single-layer runs of [flat_layers] (layering off). *)
+  pass_mask : int array;
+      (** Reusable bitset of runs present in at least one visible chunk. *)
   dashed : bool array;
       (** By key: the group has a dashed layer (none with dashes off). *)
   dash_fit : bool;
@@ -342,6 +359,13 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     build 0 []
   in
   let flat_runs = Array.init (Array.length flat_layers) (fun i -> (i, i)) in
+  let mask_words n = (n + 29) / 30 in
+  let pass_mask =
+    Array.make
+      (max (mask_words (Array.length layered_runs))
+         (mask_words (Array.length flat_runs)))
+      0
+  in
   {
     gl;
     manifest = m;
@@ -366,6 +390,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     flat_layers;
     layered_runs;
     flat_runs;
+    pass_mask;
     dashed =
       (let d = Array.make (Array.length m.classes * m.buckets) false in
        if dashes then
@@ -401,14 +426,78 @@ let bytes c = c.bytes
 let index c = c.index
 let tier c = c.tier
 
-let groups_by_key t (gs : Map_chunk.group array) =
+let groups_by_key t (xy : Map_pack.float32s) (gs : Map_chunk.group array) =
   let m = t.manifest in
+  let limit = Bigarray.Array1.dim xy / 2 in
   let groups = Array.make (Array.length m.classes * m.buckets) None in
   Array.iter
     (fun (g : Map_chunk.group) ->
-      groups.((g.cls * m.buckets) + g.bucket) <- Some g)
+      let min_x = ref infinity
+      and min_y = ref infinity
+      and max_x = ref neg_infinity
+      and max_y = ref neg_infinity in
+      if g.point_count > 1 then begin
+        let lo = max 0 g.point_first
+        and hi = min (g.point_first + g.point_count - 1) (limit - 1) in
+        for i = lo to hi do
+          let x = Bigarray.Array1.unsafe_get xy (2 * i) in
+          if not (Float.is_nan x) then begin
+            let y = Bigarray.Array1.unsafe_get xy ((2 * i) + 1) in
+            if not (Float.is_nan y) then begin
+              if x <. !min_x then min_x := x;
+              if x >. !max_x then max_x := x;
+              if y <. !min_y then min_y := y;
+              if y >. !max_y then max_y := y
+            end
+          end
+        done
+      end;
+      groups.((g.cls * m.buckets) + g.bucket) <-
+        Some
+          {
+            point_first = g.point_first;
+            point_count = g.point_count;
+            index_first = g.index_first;
+            index_count = g.index_count;
+            min_x = !min_x;
+            min_y = !min_y;
+            max_x = !max_x;
+            max_y = !max_y;
+          })
     gs;
   groups
+
+let run_mask (m : Map_manifest.t) (layers : Map_manifest.layer array)
+    (runs : (int * int) array) has_elements (groups : group option array) =
+  let n = Array.length runs in
+  let mask = Array.make ((n + 29) / 30) 0 in
+  for r = 0 to n - 1 do
+    let first_layer, last = runs.(r) in
+    let l = layers.(first_layer) in
+    let present =
+      match l.kind with
+      | Triangles -> (
+          if not has_elements then false
+          else
+            match groups.((l.cls * m.buckets) + l.bucket) with
+            | Some gr -> gr.index_count > 0
+            | None -> false)
+      | Segments ->
+          let rec any j =
+            if j > last then false
+            else
+              let lj = layers.(j) in
+              match groups.((lj.cls * m.buckets) + lj.bucket) with
+              | Some gr when gr.point_count > 1 && gr.min_x <=. gr.max_x -> true
+              | _ -> any (j + 1)
+          in
+          any first_layer
+    in
+    if present then
+      let w = r / 30 in
+      mask.(w) <- mask.(w) lor (1 lsl (r mod 30))
+  done;
+  mask
 
 let element_buffer t (a, wide) =
   let gl = t.gl in
@@ -471,6 +560,13 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     t.last_check_ms <- now () -. t0
   end
   else t.last_check_ms <- 0.;
+  let groups_arr = groups_by_key t xy groups in
+  let has_elements = Option.is_some elements in
+  let layered_mask =
+    run_mask t.manifest t.manifest.layers t.layered_runs has_elements groups_arr
+  and flat_mask =
+    run_mask t.manifest t.flat_layers t.flat_runs has_elements groups_arr
+  in
   {
     index;
     tier;
@@ -479,7 +575,9 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     texture;
     width;
     elements;
-    groups = groups_by_key t groups;
+    groups = groups_arr;
+    layered_mask;
+    flat_mask;
     distances;
     dist_shift;
     bytes =
@@ -699,32 +797,50 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
        >=. arrow_min_px ~dpr:cam.dpr
   in
   let n_runs = Array.length runs in
+  let n_words = (n_runs + 29) / 30 in
+  let pass_mask = t.pass_mask in
+  let chunk_mask c = if t.layering then c.layered_mask else c.flat_mask in
   let ndc_z r = 1. -. (2. *. float (r + 1) /. float (n_runs + 2)) in
+  let half_w_m = w /. 2. /. ppu and half_h_m = h /. 2. /. ppu in
   let draw_layers accept =
-    (* Opaque fills in front-to-back order (highest run index first = smallest NDC z)
-       for the depth-buffered chunk-outer pass. *)
-    let opaque_runs =
-      if (not t.depth) || not (List.memq Map_pack.Triangles t.kinds) then [||]
-      else
-        let acc = ref [] in
-        for r = 0 to n_runs - 1 do
-          let first_layer, _ = runs.(r) in
-          let l = layers.(first_layer) in
-          if
-            l.kind == Triangles && Option.is_none l.paint.pattern && accept l
-            && cam.zoom >=. l.paint.min_zoom
-            && l.paint.colour.a >=. 1.
-            && Map_pack.opacity l.paint ~zoom:cam.zoom >=. 1.
-          then begin
-            let key = (l.cls * m.buckets) + l.bucket in
-            acc := (key, l.paint.colour, ndc_z r) :: !acc
-          end
-        done;
-        Array.of_list !acc
-    in
-    let n_opaque = Array.length opaque_runs in
     let draw_chunks chunks =
       if not (List.is_empty chunks) then begin
+        for wi = 0 to n_words - 1 do
+          pass_mask.(wi) <- 0
+        done;
+        List.iter
+          (fun c ->
+            let cm = chunk_mask c in
+            for wi = 0 to n_words - 1 do
+              pass_mask.(wi) <- pass_mask.(wi) lor cm.(wi)
+            done)
+          chunks;
+        (* Opaque fills present in at least one visible chunk, in front-to-back order
+           (highest run index first = smallest NDC z) for the depth-buffered pass. *)
+        let opaque_runs =
+          if (not t.depth) || not (List.memq Map_pack.Triangles t.kinds) then
+            [||]
+          else
+            let acc = ref [] in
+            for r = 0 to n_runs - 1 do
+              if pass_mask.(r / 30) land (1 lsl (r mod 30)) <> 0 then begin
+                let first_layer, _ = runs.(r) in
+                let l = layers.(first_layer) in
+                if
+                  l.kind == Triangles && Option.is_none l.paint.pattern
+                  && accept l
+                  && cam.zoom >=. l.paint.min_zoom
+                  && l.paint.colour.a >=. 1.
+                  && Map_pack.opacity l.paint ~zoom:cam.zoom >=. 1.
+                then begin
+                  let key = (l.cls * m.buckets) + l.bucket in
+                  acc := (key, l.paint.colour, ndc_z r) :: !acc
+                end
+              end
+            done;
+            Array.of_list !acc
+        in
+        let n_opaque = Array.length opaque_runs in
         if n_opaque > 0 then begin
           gl##depthMask Js._true;
           gl##clear gl##._DEPTH_BUFFER_BIT_;
@@ -838,152 +954,214 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           gl##depthMask Js._false
         end;
         for r = 0 to n_runs - 1 do
-          let first_layer, last = runs.(r) in
-          let l = layers.(first_layer) in
-          if
-            accept l
-            && cam.zoom >=. l.paint.min_zoom
-            && List.memq l.kind t.kinds
-            && (t.casing || l.pass != Casing)
-            && arrows_drawn l
-            (* An ornament is drawn dashed or not at all (dash=0); a pattern layer
-               not at all with pattern=0. *)
-            && (t.patterns || Option.is_none l.paint.pattern)
-            && (t.offsets || Option.is_none l.paint.offset)
-            &&
-            match l.paint.dash with
-            | Some { ornament = true; _ } ->
-                t.dashed.((l.cls * m.buckets) + l.bucket)
-            | _ -> true
-          then begin
-            let key = (l.cls * m.buckets) + l.bucket in
-            (* A fade from min_zoom (buildings): the colour's alpha. *)
-            let colour =
-              let o = Map_pack.opacity l.paint ~zoom:cam.zoom in
-              if o >=. 1. then l.paint.colour
-              else { l.paint.colour with a = l.paint.colour.a *. o }
-            in
-            let z = if n_opaque > 0 then ndc_z r else 0. in
-            match l.kind with
-            | Triangles ->
-                if not (n_opaque > 0 && Option.is_none l.paint.pattern && colour.a >=. 1.) then begin
-                  let first = ref true in
+          let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
+          if pass_mask.(w_idx) land bit <> 0 then begin
+            let first_layer, last = runs.(r) in
+            let l = layers.(first_layer) in
+            if
+              accept l
+              && cam.zoom >=. l.paint.min_zoom
+              && List.memq l.kind t.kinds
+              && (t.casing || l.pass != Casing)
+              && arrows_drawn l
+              (* An ornament is drawn dashed or not at all (dash=0); a pattern layer
+                 not at all with pattern=0. *)
+              && (t.patterns || Option.is_none l.paint.pattern)
+              && (t.offsets || Option.is_none l.paint.offset)
+              &&
+              match l.paint.dash with
+              | Some { ornament = true; _ } ->
+                  t.dashed.((l.cls * m.buckets) + l.bucket)
+              | _ -> true
+            then begin
+              let key = (l.cls * m.buckets) + l.bucket in
+              (* A fade from min_zoom (buildings): the colour's alpha. *)
+              let colour =
+                let o = Map_pack.opacity l.paint ~zoom:cam.zoom in
+                if o >=. 1. then l.paint.colour
+                else { l.paint.colour with a = l.paint.colour.a *. o }
+              in
+              let z = if n_opaque > 0 then ndc_z r else 0. in
+              match l.kind with
+              | Triangles ->
+                  if
+                    not
+                      (n_opaque > 0 && Option.is_none l.paint.pattern
+                     && colour.a >=. 1.)
+                  then begin
+                    let first = ref true in
+                    List.iter
+                      (fun c ->
+                        if (chunk_mask c).(w_idx) land bit <> 0 then
+                          match (c.groups.(key), c.elements) with
+                          | Some gr, Some (buf, ty, size)
+                            when gr.index_count > 0 ->
+                              let fp =
+                                match l.paint.pattern with
+                                | None ->
+                                    use `Fill;
+                                    if !first then begin
+                                      Line_program.set_colour gl t.fp.f_colour
+                                        colour;
+                                      gl##uniform1f t.fp.f_depth (Js.float z)
+                                    end;
+                                    t.fp
+                                | Some q ->
+                                    use `Pattern;
+                                    if !first then begin
+                                      set_pattern q colour;
+                                      gl##uniform1f t.pat.pp.f_depth
+                                        (Js.float z)
+                                    end;
+                                    t.pat.pp
+                              in
+                              first := false;
+                              gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                              gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                              let cx, cy = centre c in
+                              gl##uniform2f fp.f_centre (Js.float cx)
+                                (Js.float cy);
+                              gl##drawElements gl##._TRIANGLES gr.index_count ty
+                                (size * gr.index_first);
+                              incr calls;
+                              triangles := !triangles + (gr.index_count / 3)
+                          | _ -> ())
+                      chunks
+                  end
+              | Segments ->
+                  let half =
+                    Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
+                    *. cam.dpr /. 2.
+                  in
+                  (* Beside the line (a cycle lane at a road's edge): device pixels to
+                     its left. *)
+                  let offset =
+                    Option.map
+                      (fun o ->
+                        Map_pack.offset_px m.frame o ~zoom:cam.zoom *. cam.dpr)
+                      l.paint.offset
+                  in
+                  let off_abs =
+                    match offset with Some o -> Float.abs o | None -> 0.
+                  in
+                  (* Conservative margin in Mercator metres for stroke width, outer
+                     miter limit (2 * |offset|), and AA halo. *)
+                  let pad_m = (half +. (2. *. off_abs) +. 4.) /. ppu in
+                  let hw_pad = half_w_m +. pad_m
+                  and hh_pad = half_h_m +. pad_m in
+                  (* A dashed layer (Dash): its pattern at this zoom, from the
+                     stroke's width at the zoom step's integer zoom. *)
+                  let dash =
+                    match l.paint.dash with
+                    | Some d
+                      when l.pass != Arrows
+                           && t.dashed.((l.cls * m.buckets) + l.bucket) ->
+                        let period, fraction =
+                          Dash.pattern d
+                            ~width:(fun zoom ->
+                              Map_pack.width_px m.frame l.paint ~zoom)
+                            ~dpr:cam.dpr ~zoom:cam.zoom
+                        in
+                        Some
+                          {
+                            Line_program.period;
+                            fraction;
+                            round = d.round;
+                            fit = t.dash_fit;
+                          }
+                    | _ -> None
+                  in
                   List.iter
                     (fun c ->
-                      match (c.groups.(key), c.elements) with
-                      | Some gr, Some (buf, ty, size) when gr.index_count > 0 ->
-                          let fp =
-                            match l.paint.pattern with
-                            | None ->
-                                use `Fill;
-                                if !first then begin
-                                  Line_program.set_colour gl t.fp.f_colour
-                                    colour;
-                                  gl##uniform1f t.fp.f_depth (Js.float z)
-                                end;
-                                t.fp
-                            | Some q ->
-                                use `Pattern;
-                                if !first then begin
-                                  set_pattern q colour;
-                                  gl##uniform1f t.pat.pp.f_depth (Js.float z)
-                                end;
-                                t.pat.pp
-                          in
-                          first := false;
-                          gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                          gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                          let cx, cy = centre c in
-                          gl##uniform2f fp.f_centre (Js.float cx) (Js.float cy);
-                          gl##drawElements gl##._TRIANGLES gr.index_count ty
-                            (size * gr.index_first);
-                          incr calls;
-                          triangles := !triangles + (gr.index_count / 3)
-                      | _ -> ())
+                      if (chunk_mask c).(w_idx) land bit <> 0 then begin
+                        let cx, cy = centre c in
+                        let vx0 = cx -. hw_pad
+                        and vx1 = cx +. hw_pad
+                        and vy0 = cy -. hh_pad
+                        and vy1 = cy +. hh_pad in
+                        if first_layer = last then begin
+                          match c.groups.(key) with
+                          | Some gr
+                            when gr.point_count > 1 && gr.max_x >=. vx0
+                                 && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                                 && gr.min_y <=. vy1 ->
+                              use `Line;
+                              Line_program.bind_points t.line
+                                ~texture:c.texture ~width:c.width;
+                              Line_program.set_centre t.line cx cy;
+                              (match (dash, c.distances) with
+                              | Some _, Some (texture, width) ->
+                                  Line_program.bind_distances t.line ~texture
+                                    ~width
+                              | _ -> ());
+                              let dash =
+                                match (dash, c.distances) with
+                                | Some d, Some _ -> Some (d, c.dist_shift.(key))
+                                | _ -> None
+                              in
+                              Line_program.draw t.line ~butt:(butt l)
+                                ?arrows:(arrows l) ?dash ?offset ~depth:z
+                                ~first:gr.point_first ~count:gr.point_count
+                                ~colour ~half_width:half;
+                              incr calls;
+                              segments := !segments + gr.point_count - 1
+                          | _ -> ()
+                        end
+                        else begin
+                          (* The ranges of points to draw: the run's visible groups,
+                             adjacent ones coalesced. *)
+                          let ranges = ref [] in
+                          for j = first_layer to last do
+                            let lj = layers.(j) in
+                            let key = (lj.cls * m.buckets) + lj.bucket in
+                            match c.groups.(key) with
+                            | Some gr
+                              when gr.point_count > 1 && gr.max_x >=. vx0
+                                   && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                                   && gr.min_y <=. vy1 -> (
+                                (* Adjacent groups of a dashed run are adjacent in the
+                                   distances too (packed in group order). *)
+                                match !ranges with
+                                | (f, n, k) :: rest when f + n = gr.point_first
+                                  ->
+                                    ranges := (f, n + gr.point_count, k) :: rest
+                                | rs ->
+                                    ranges :=
+                                      (gr.point_first, gr.point_count, key)
+                                      :: rs)
+                            | _ -> ()
+                          done;
+                          if not (List.is_empty !ranges) then begin
+                            use `Line;
+                            Line_program.bind_points t.line ~texture:c.texture
+                              ~width:c.width;
+                            Line_program.set_centre t.line cx cy;
+                            (match (dash, c.distances) with
+                            | Some _, Some (texture, width) ->
+                                Line_program.bind_distances t.line ~texture
+                                  ~width
+                            | _ -> ());
+                            List.iter
+                              (fun (first, count, key) ->
+                                let dash =
+                                  match (dash, c.distances) with
+                                  | Some d, Some _ ->
+                                      Some (d, c.dist_shift.(key))
+                                  | _ -> None
+                                in
+                                (* Bridges end square, so that their casing does not cut
+                                   across the road they continue. *)
+                                Line_program.draw t.line ~butt:(butt l)
+                                  ?arrows:(arrows l) ?dash ?offset ~depth:z
+                                  ~first ~count ~colour ~half_width:half;
+                                incr calls;
+                                segments := !segments + count - 1)
+                              (List.rev !ranges)
+                          end
+                        end
+                      end)
                     chunks
-                end
-            | Segments ->
-                let half =
-                  Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
-                  *. cam.dpr /. 2.
-                in
-                (* Beside the line (a cycle lane at a road's edge): device pixels to
-                   its left. *)
-                let offset =
-                  Option.map
-                    (fun o ->
-                      Map_pack.offset_px m.frame o ~zoom:cam.zoom *. cam.dpr)
-                    l.paint.offset
-                in
-                (* A dashed layer (Dash): its pattern at this zoom, from the
-                   stroke's width at the zoom step's integer zoom. *)
-                let dash =
-                  match l.paint.dash with
-                  | Some d
-                    when l.pass != Arrows
-                         && t.dashed.((l.cls * m.buckets) + l.bucket) ->
-                      let period, fraction =
-                        Dash.pattern d
-                          ~width:(fun zoom ->
-                            Map_pack.width_px m.frame l.paint ~zoom)
-                          ~dpr:cam.dpr ~zoom:cam.zoom
-                      in
-                      Some
-                        {
-                          Line_program.period;
-                          fraction;
-                          round = d.round;
-                          fit = t.dash_fit;
-                        }
-                  | _ -> None
-                in
-                List.iter
-                  (fun c ->
-                    (* The ranges of points to draw: the run's groups present, adjacent
-                         ones coalesced. *)
-                    let ranges = ref [] in
-                    for j = first_layer to last do
-                      let lj = layers.(j) in
-                      let key = (lj.cls * m.buckets) + lj.bucket in
-                      match c.groups.(key) with
-                      | Some gr when gr.point_count > 1 -> (
-                          (* Adjacent groups of a dashed run are adjacent in the
-                             distances too (packed in group order). *)
-                          match !ranges with
-                          | (f, n, k) :: rest when f + n = gr.point_first ->
-                              ranges := (f, n + gr.point_count, k) :: rest
-                          | rs ->
-                              ranges :=
-                                (gr.point_first, gr.point_count, key) :: rs)
-                      | _ -> ()
-                    done;
-                    if not (List.is_empty !ranges) then begin
-                      use `Line;
-                      Line_program.bind_points t.line ~texture:c.texture
-                        ~width:c.width;
-                      let cx, cy = centre c in
-                      Line_program.set_centre t.line cx cy;
-                      (match (dash, c.distances) with
-                      | Some _, Some (texture, width) ->
-                          Line_program.bind_distances t.line ~texture ~width
-                      | _ -> ());
-                      List.iter
-                        (fun (first, count, key) ->
-                          let dash =
-                            match (dash, c.distances) with
-                            | Some d, Some _ -> Some (d, c.dist_shift.(key))
-                            | _ -> None
-                          in
-                          (* Bridges end square, so that their casing does not cut
-                               across the road they continue. *)
-                          Line_program.draw t.line ~butt:(butt l)
-                            ?arrows:(arrows l) ?dash ?offset ~depth:z ~first
-                            ~count ~colour ~half_width:half;
-                          incr calls;
-                          segments := !segments + count - 1)
-                        (List.rev !ranges)
-                    end)
-                  chunks
+            end
           end
         done;
         if n_opaque > 0 then begin
