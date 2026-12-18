@@ -152,7 +152,7 @@ if has('luxembourg.map'):
                    'tolerance_px': 0.5})
     # Also on a fresh page (its index pages loading with the view), for both paths.
     suites.append({'kind': 'order', 'map': 'data/luxembourg.map', 'view': [6.1300, 49.6116, 14.0], 'size': [1600, 1200],
-                   'params': ['', 'chunkbudget=1', 'labelworker=1'], 'max_early': 2, 'max_early_fresh': 2, 'min_labels': 8})
+                   'params': ['labelworker=0', 'labelworker=0&chunkbudget=1', ''], 'max_early': 2, 'max_early_fresh': 2, 'min_labels': 8})
     # The label worker failing at its start and later: the page places the labels.
     suites.append({'kind': 'fallback', 'map': 'data/luxembourg.map', 'views': [[6.1300, 49.6110, 17], [6.1400, 49.6080, 17]],
                    'modes': ['start', 'init', 'crash', 'silent', 'kill']})

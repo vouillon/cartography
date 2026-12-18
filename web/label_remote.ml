@@ -55,8 +55,9 @@ type t = {
   on_width : cls:int -> string -> float -> unit;
   mutable on_drawn : Js.Unsafe.any -> unit;
       (** Images the worker drew for the page's atlas. *)
-  mutable on_offer : Js.Unsafe.any -> unit;
-      (** Images it announced with a result, and drew after it. *)
+  mutable on_offer : Js.Unsafe.any -> bool;
+      (** Images it announced with a result, and drew after it; returns [true]
+          if any matched a waiting slot. *)
   mutable img_box : float array;  (** The view's, grown (empty: none yet). *)
   mutable img_inner : float array;
   mutable img_sent : float array;  (** The box last sent. *)
@@ -92,6 +93,7 @@ type t = {
   mutable ping_at : float;  (** A ping unanswered since (nan: none). *)
   mutable last_check : float;
   mutable watching : bool;
+  mutable waiting : bool;
   mutable ready_ms : float;  (** From [new Worker] to its first message. *)
   mutable init_ms : float;  (** The worker reading the manifest. *)
   mutable inited_at : float;
@@ -477,7 +479,7 @@ let on_result t d =
   in
   t.worker_stats <- field d "stats";
   mark t "result";
-  t.on_offer d;
+  ignore (t.on_offer d : bool);
   t.results <- t.results + 1;
   t.new_cands <- t.new_cands + n_new;
   t.result_bytes <-
@@ -547,7 +549,7 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
       on_change;
       on_width;
       on_drawn = (fun _ -> ());
-      on_offer = (fun _ -> ());
+      on_offer = (fun _ -> false);
       img_box = [||];
       img_inner = [||];
       img_sent = [||];
@@ -578,6 +580,7 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
       ping_at = nan;
       last_check = nan;
       watching = false;
+      waiting = false;
       ready_ms = nan;
       init_ms = nan;
       inited_at = nan;
@@ -672,8 +675,7 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
                                (Js.Unsafe.get (Js.Unsafe.get bufs i)
                                   (Js.string "byteLength"))
                       done);
-                     t.on_offer d;
-                     t.on_change ()
+                     if t.on_offer d then t.on_change ()
                  | "drawn", _ ->
                      mark t "drawn";
                      t.draw_ms <- t.draw_ms +. to_float (field d "ms");
@@ -703,11 +705,16 @@ let schedule_watch t =
       (Dom_html.window##setTimeout
          (Js.wrap_callback (fun () ->
               t.watching <- false;
-              t.on_change ()))
+              match t.state with
+              | Failed _ -> ()
+              | Starting | Ready ->
+                  if t.waiting || not (Float.is_nan t.ping_at) then
+                    t.on_change ()))
          (Js.float 500.))
   end
 
 let check t ~waiting =
+  t.waiting <- waiting;
   let time = now () in
   let gap =
     Float.is_nan t.last_check || time -. t.last_check >. ping_after_ms

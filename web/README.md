@@ -46,7 +46,8 @@ measure their cost), `dash=0` (dashed layers drawn solid, their ornaments left o
 distances computed: the drawing of a map pack), `dashfit=0` (no whole number of dash
 periods per line: the pattern starts at each line's first point; below, "Dashed
 strokes"), `labels=0` (no labels: none fetched
-nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full),
+nor drawn), `labelworker=0` (place and draw labels on the main thread instead of the
+label worker, which is on by default), `labelatlas=ROWS` (a smaller label atlas, to test it full),
 `chunkbudget=MS` (ms of chunk reading and uploading per frame, the rest queued for the
 next frames in the order of the requests, the geometry in the view first; default 8;
 0: none, every chunk of an answer at once;
@@ -2178,12 +2179,12 @@ At the desktop, the labels' work per new set of chunks grows from about 50 to 60
 
 ## Label placement in a worker (prototype, December 16, 2026)
 
-`labelworker=1` moves the label chunks' fetching, decoding, ranking and both placement
+`labelworker=1` (on by default; pass `labelworker=0` to run on the main thread) moves the label chunks' fetching, decoding, ranking and both placement
 chains to a dedicated worker (`label_worker.ml`, built by `web/dune` as a second
 executable, `label_worker.bc.js` and `label_worker.bc.wasm.js` with its
 `label_worker.bc.wasm.assets/`, the same build as the page's: `target=js` starts the js
-one). Off by default; without the parameter the page runs exactly as before
-(`Label_layer.update` takes the same path; placements identical, checked).
+one). With `labelworker=0` (or automatic fallback if the worker fails), the page runs
+`Label_layer.update` on the main thread with identical placements.
 
 **Split.** The page's loader still chooses the view's label chunks (`label_view`: the
 tier, with its hysteresis, and the index pages), but does not fetch them

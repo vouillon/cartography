@@ -104,7 +104,7 @@ val draw :
 val set_on_drawn : t -> (Js_of_ocaml.Js.Unsafe.any -> unit) -> unit
 (** The worker's answer ({!Text_atlas.receive}); a frame is asked after it. *)
 
-val set_on_offer : t -> (Js_of_ocaml.Js.Unsafe.any -> unit) -> unit
+val set_on_offer : t -> (Js_of_ocaml.Js.Unsafe.any -> bool) -> unit
 (** The images the worker announces with a result and draws right after it,
     those of its labels near the view not sent before ({!Text_atlas.offer}): the
     page draws them without asking (the round trip of {!draw} saved). *)

@@ -583,7 +583,7 @@ async function order(cdp, su) {
   report.push(`order: ${su.map} at ${lon}, ${lat}, z ${zoom} (${w}x${h}), the map of the view before its labels`);
   for (const params of su.params || ['']) {
     const query = `map=${su.map}&routing=0&store=1${params ? '&' + params : ''}&view=${lon},${lat},${zoom}`;
-    const worker = /labelworker=1/.test(params);
+    const worker = !/labelworker=0/.test(params);
     // Fresh pages (their index pages load with the view; since the label sets' chunks
     // were merged, manifest 12, a set of fewer than 256 chunks has its records in the
     // manifest, known before the geometry's pages): from the network (the store emptied
@@ -639,14 +639,14 @@ async function fallback(cdp, su) {
   const onScreen = `__map.labels().filter(l => l[2] >= 0 && l[3] >= 0 && l[2] < innerWidth && l[3] < innerHeight).map(l => l[0] + '|' + l[1] + '|' + Math.round(10 * l[2]) / 10 + '|' + Math.round(10 * l[3]) / 10).sort()`;
   const reference = {};
   for (const v of [v1, v2]) {
-    const page = await open(cdp, plan.base, `map=${su.map}&routing=0&${at(v)}`);
+    const page = await open(cdp, plan.base, `map=${su.map}&routing=0&labelworker=0&${at(v)}`);
     await evaluate(cdp, page.sessionId, '__map.settled(60000)');
     reference[v.join(',')] = await evaluate(cdp, page.sessionId, onScreen);
     await page.detach();
   }
   for (const mode of su.modes) {
     const late = mode !== 'start' && mode !== 'init';
-    const page = await open(cdp, plan.base, `map=${su.map}&routing=0&${at(v1)}&labelworker=1${mode === 'kill' ? '' : '&labelworkerfail=' + mode}`);
+    const page = await open(cdp, plan.base, `map=${su.map}&routing=0&${at(v1)}${mode === 'kill' ? '' : '&labelworkerfail=' + mode}`);
     const s = page.sessionId;
     const t0 = Date.now();
     const settled1 = await evaluate(cdp, s, '__map.settled(60000)');

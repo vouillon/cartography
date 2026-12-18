@@ -166,18 +166,18 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
              "const s = __map.labelStats(); const k = __map.labels().filter(l => l[2] > 0 && l[3] > 0 && l[2] < innerWidth && "
              "l[3] < innerHeight).map(l => l[0]); const w = __map.labelWorker ? __map.labelWorker() : null; "
              "return [s.atlasEvictions, s.atlasResets, s.dropped, k.includes('Boulevard Royal'), w ? [w.drawn, w.fallback] : null]; })()")
-    shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=280', 'width': 800,
+    shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=280&labelworker=0', 'width': 800,
                   'height': 600, 'evals': [evict]})
-    # The same with the label worker, which draws the atlas's images (the page packs
+    # The same with the label worker (default), which draws the atlas's images (the page packs
     # and evicts): its images drawn, no fallback.
-    shots.append({'name': 'luxembourg-m9-evict-worker', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=280&labelworker=1',
+    shots.append({'name': 'luxembourg-m9-evict-worker', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=280',
                   'width': 800, 'height': 600, 'evals': [evict]})
     # A zoom-out of two levels in one frame, two frames later: no two labels drawn
     # overlapping (Label_layer.set_hide). Not a regression test of the hiding: both
     # paths may show the new step within these two frames (the page's own path, its
     # steps kept, a 12 ms slice; the worker, few labels at z14.6), and then nothing is
     # hidden; labelhide=0 printed for comparison, not asserted.
-    for sfx, extra in [('', ''), ('-worker', '&labelworker=1'), ('-worker-nohide', '&labelworker=1&labelhide=0')]:
+    for sfx, extra in [('', '&labelworker=0'), ('-worker', ''), ('-worker-nohide', '&labelhide=0')]:
         shots.append({'name': f'luxembourg-m9-zoomout{sfx}', 'query': f'{lux}&view=6.1290,49.6105,16.6{extra}',
                       'width': 800, 'height': 600, 'evals': [zoomout]})
     for z in ['14.02', '14.6']:

@@ -1289,8 +1289,9 @@ let js_build =
 let worker_js =
   js_build || Option.equal String.equal (param "labelworkerjs") (Some "1")
 
-(* labelworker=1: the worker started with the page, before the manifest is known
-   (labelworkerearly=0: when the map starts, as before). *)
+(* Label worker: started with the page, before the manifest is known (on by
+   default for chunked maps; labelworker=0 disables it, labelworkerearly=0
+   starts it when the map starts). *)
 let label_worker : Label_remote.pre option ref = ref None
 
 let start_map hud url buf ~fetch_ms ~routing =
@@ -1370,12 +1371,14 @@ let start_map hud url buf ~fetch_ms ~routing =
   (match (param "labelhide", labels) with
   | Some "0", Some ll -> Label_layer.set_hide ll false
   | _ -> ());
-  (* labelworker=1 (December 16, 2026): the label chunks fetched, decoded and placed by
-     a worker (label_worker.ml), the page drawing what it sends back (the page places
+  (* Label worker (December 16, 2026; on by default, labelworker=0 to run on the
+     main thread): the label chunks fetched, decoded and placed by a worker
+     (label_worker.ml), the page drawing what it sends back (the page places
      them itself if the worker fails); labelworkercheck=1: the widths it measured
      measured again here and compared. *)
   (match (param "labelworker", labels) with
-  | Some "1", Some ll ->
+  | Some "0", _ | _, None -> ()
+  | _, Some ll ->
       Chunk_loader.set_remote_labels loader true;
       let r =
         Label_remote.create ?pre:!label_worker ~manifest:buf m ~data_url
@@ -1396,8 +1399,7 @@ let start_map hud url buf ~fetch_ms ~routing =
         ~source:(fun () -> Chunk_loader.label_request loader)
         ~on_fallback:(fun () ->
           Chunk_loader.set_remote_labels loader false;
-          on_change ())
-  | _ -> ());
+          on_change ()));
   let info =
     Printf.sprintf
       "%s: %.0f kB manifest, %d chunks (%.1f MB) · fetch %.0f ms · read %.1f ms\n\
@@ -1528,7 +1530,8 @@ let () =
   in
   let is name v = Option.equal String.equal (param name) (Some v) in
   if
-    chunked && is "labelworker" "1"
+    chunked
+    && (not (is "labelworker" "0"))
     && (not (is "labels" "0"))
     && not (is "labelworkerearly" "0")
   then

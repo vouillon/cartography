@@ -755,6 +755,7 @@ let present (d : Js.Unsafe.any) f =
   Js.Optdef.test (Js.Unsafe.get d (Js.string f) : Js.Unsafe.any Js.Optdef.t)
 
 let offer t (d : Js.Unsafe.any) =
+  let matched = ref false in
   if Js.float_of_number (Js.Unsafe.get d (Js.string "dpr")) =. t.dpr then begin
     if present d "ecls" then
       Array.iter
@@ -785,9 +786,12 @@ let offer t (d : Js.Unsafe.any) =
               Pair_tbl.remove t.promised key;
               match Int_tbl.find_opt t.sent seq with
               | Some sl when fits_pre sl bw bh ->
+                  matched := true;
                   t.predrawn <- t.predrawn + 1;
                   Queue.add (seq, bw, bh, buf) t.arrived
-              | Some sl -> request t (seq, sl)
+              | Some sl ->
+                  matched := true;
+                  request t (seq, sl)
               | None -> ())
           | None ->
               (match Pair_tbl.find_opt t.pre key with
@@ -807,7 +811,8 @@ let offer t (d : Js.Unsafe.any) =
         t.pre_bytes <- 0
       end
     end
-  end
+  end;
+  !matched
 
 let receive t (d : Js.Unsafe.any) =
   let rects : Typed_array.float64Array Js.t =

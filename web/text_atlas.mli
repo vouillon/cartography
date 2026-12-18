@@ -160,7 +160,7 @@ val draw_batch :
 val receive : t -> Js_of_ocaml.Js.Unsafe.any -> unit
 (** The answer of the drawer: its images queued for {!upload_arrived}. *)
 
-val offer : t -> Js_of_ocaml.Js.Unsafe.any -> unit
+val offer : t -> Js_of_ocaml.Js.Unsafe.any -> bool
 (** Images the drawer draws without being asked (the label worker: those of a
     result's labels near the view, drawn right after sending it), by key (text
     and class, or icon): announced (fields [ecls], [etexts]: a class, or
@@ -169,7 +169,9 @@ val offer : t -> Js_of_ocaml.Js.Unsafe.any -> unit
     [dpr] (others are ignored). {!get} then takes a place for an image announced
     or drawn without asking for it: drawn, it is queued for {!upload_arrived} at
     once; announced, when it comes (asked after [promise_ms], 1 s, if it does
-    not). *)
+    not). Returns [true] when any offered image matched a promised slot
+    (requiring a redraw/upload), [false] when it only warmed the pre-drawn
+    cache. *)
 
 val icon_size : dpr:float -> Map_format.Map_manifest.icon -> int * int
 (** An icon's image, device pixels. *)
