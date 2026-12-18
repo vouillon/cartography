@@ -251,6 +251,18 @@ module Builder = struct
     let parts = with_zero b.parts in
     { Multi_line.coords = coords b parts.(Array.length parts - 1); parts }
 
+  let multi_polygon_arrays b =
+    let polygons = with_zero b.polygons in
+    let nparts = polygons.(Array.length polygons - 1) in
+    let rings = Array.sub (with_zero b.parts) 0 (nparts + 1) in
+    let n = rings.(nparts) in
+    (Array.sub b.xs.Ints.data 0 n, Array.sub b.ys.Ints.data 0 n, rings, polygons)
+
+  let multi_line_arrays b =
+    let parts = with_zero b.parts in
+    let n = parts.(Array.length parts - 1) in
+    (Array.sub b.xs.Ints.data 0 n, Array.sub b.ys.Ints.data 0 n, parts)
+
   let unsafe_xs b = b.xs
   let unsafe_ys b = b.ys
 end

@@ -31,6 +31,11 @@ val line : tolerance:float -> Geom.Coords.t -> int array
 (** Indices of the kept vertices, increasing. The first and last vertices are
     always kept (a line of one vertex gives [[|0|]], an empty one [[||]]). *)
 
+val line_arrays :
+  tolerance:float -> int array -> int array -> off:int -> len:int -> int array
+(** Same as {!line}, reading directly from OCaml int arrays at
+    [off .. off + len - 1] without Bigarray allocation. *)
+
 type small_ring = Keep_minimum | Drop
 
 val ring : ?small:small_ring -> tolerance:float -> Geom.Coords.t -> int array
@@ -47,6 +52,17 @@ val ring : ?small:small_ring -> tolerance:float -> Geom.Coords.t -> int array
     than 3 vertices or zero signed area (all vertices collinear included) is
     always dropped. Every non-empty result has a non-zero signed area. Holes and
     outer rings simplified separately may cross each other. *)
+
+val ring_arrays :
+  ?small:small_ring ->
+  tolerance:float ->
+  int array ->
+  int array ->
+  off:int ->
+  len:int ->
+  int array
+(** Same as {!ring}, reading directly from OCaml int arrays at
+    [off .. off + len - 1] without Bigarray allocation. *)
 
 val line_into : tolerance:float -> Geom.Coords.t -> Geom.Builder.t -> unit
 (** Appends the simplified line as a finished part. *)

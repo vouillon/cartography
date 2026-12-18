@@ -165,6 +165,15 @@ module Builder : sig
   val multi_line : t -> Multi_line.t
   (** Copies the finished parts out, ignoring polygon grouping. *)
 
+  val multi_polygon_arrays :
+    t -> int array * int array * int array * int array
+  (** [(xs, ys, rings, polygons)] copied directly into OCaml int arrays,
+      without allocating off-heap Bigarrays. *)
+
+  val multi_line_arrays : t -> int array * int array * int array
+  (** [(xs, ys, parts)] copied directly into OCaml int arrays, without
+      allocating off-heap Bigarrays. *)
+
   val unsafe_xs : t -> Ints.t
   val unsafe_ys : t -> Ints.t
 end

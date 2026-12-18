@@ -25,6 +25,29 @@ external rust_simplify_ring_rel :
   Geom.int32s -> Geom.int32s -> float -> int -> int array -> int
   = "caml_osmg_simplify_ring_rel"
 
+external rust_simplify_line_tagged :
+  int array ->
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (float[@unboxed]) ->
+  int array ->
+  (int[@untagged])
+  = "caml_osmg_simplify_line_tagged_byte" "caml_osmg_simplify_line_tagged"
+[@@noalloc]
+
+external rust_simplify_ring_tagged :
+  int array ->
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (float[@unboxed]) ->
+  (int[@untagged]) ->
+  int array ->
+  (int[@untagged])
+  = "caml_osmg_simplify_ring_tagged_byte" "caml_osmg_simplify_ring_tagged"
+[@@noalloc]
+
 let simplify_line_call xs ys n tol2 buf =
   if n >= 1024 then rust_simplify_line_rel xs ys tol2 buf
   else rust_simplify_line xs ys tol2 buf
@@ -56,6 +79,23 @@ let line ~tolerance (c : C.t) =
     Array.sub buf 0 k
   end
 
+let line_arrays ~tolerance xs ys ~off ~len =
+  let tol2 = tol2_of tolerance in
+  if off < 0 || len < 0 || off + len > Array.length xs || off + len > Array.length ys
+  then invalid_arg "Simplify.line_arrays";
+  if len <= 2 then Array.init len Fun.id
+  else if len >= 1024 then
+    let c = Geom.Coords.of_arrays (Array.sub xs off len) (Array.sub ys off len) in
+    let buf = scratch_idx len in
+    let k = rust_simplify_line_rel c.xs c.ys tol2 buf in
+    Array.sub buf 0 k
+  else begin
+    let buf = scratch_idx len in
+    let k = rust_simplify_line_tagged xs ys off len tol2 buf in
+    if k < 0 then invalid_arg "Coords.of_arrays: value out of int32 range";
+    Array.sub buf 0 k
+  end
+
 type small_ring = Keep_minimum | Drop
 
 let ring ?(small = Keep_minimum) ~tolerance (c : C.t) =
@@ -66,6 +106,25 @@ let ring ?(small = Keep_minimum) ~tolerance (c : C.t) =
     let buf = scratch_idx n in
     let keep_min = match small with Keep_minimum -> 1 | Drop -> 0 in
     let k = simplify_ring_call c.xs c.ys n tol2 keep_min buf in
+    if k = 0 then [||] else Array.sub buf 0 k
+  end
+
+let ring_arrays ?(small = Keep_minimum) ~tolerance xs ys ~off ~len =
+  let tol2 = tol2_of tolerance in
+  if off < 0 || len < 0 || off + len > Array.length xs || off + len > Array.length ys
+  then invalid_arg "Simplify.ring_arrays";
+  if len < 3 then [||]
+  else if len >= 1024 then
+    let c = Geom.Coords.of_arrays (Array.sub xs off len) (Array.sub ys off len) in
+    let buf = scratch_idx len in
+    let keep_min = match small with Keep_minimum -> 1 | Drop -> 0 in
+    let k = rust_simplify_ring_rel c.xs c.ys tol2 keep_min buf in
+    if k = 0 then [||] else Array.sub buf 0 k
+  else begin
+    let buf = scratch_idx len in
+    let keep_min = match small with Keep_minimum -> 1 | Drop -> 0 in
+    let k = rust_simplify_ring_tagged xs ys off len tol2 keep_min buf in
+    if k < 0 then invalid_arg "Coords.of_arrays: value out of int32 range";
     if k = 0 then [||] else Array.sub buf 0 k
   end
 

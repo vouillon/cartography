@@ -27,9 +27,17 @@ extern int32_t osmk_locate_scaled_i32(
 extern uintptr_t osmk_simplify_line(
     const int32_t *xs, const int32_t *ys, uintptr_t n, double tol2, intptr_t *out_tagged);
 
+extern intptr_t osmk_simplify_line_tagged(
+    const intptr_t *xs_tagged, const intptr_t *ys_tagged, uintptr_t n,
+    double tol2, intptr_t *out_tagged);
+
 extern uintptr_t osmk_simplify_ring(
     const int32_t *xs, const int32_t *ys, uintptr_t n, double tol2,
     int32_t keep_minimum, intptr_t *out_tagged);
+
+extern intptr_t osmk_simplify_ring_tagged(
+    const intptr_t *xs_tagged, const intptr_t *ys_tagged, uintptr_t n,
+    double tol2, int32_t keep_minimum, intptr_t *out_tagged);
 
 extern uintptr_t osmk_clip_ring_x(
     const int32_t *xs, const int32_t *ys, uintptr_t n, int64_t xmin, int64_t xmax);
@@ -71,6 +79,14 @@ extern intptr_t osmk_tier_snap_single_i32(
 
 extern void osmk_project_y_tagged(
     const intptr_t *ys_tagged, intptr_t *py_tagged, uintptr_t n);
+
+extern void osmk_unproj_y_tagged(
+    const intptr_t *py_tagged, intptr_t *out_tagged, uintptr_t n);
+
+extern void osmk_emit_ring_unproj_tagged(
+    const intptr_t *xs_tagged, const intptr_t *py_tagged,
+    const intptr_t *idx_tagged,
+    intptr_t *rx_tagged, intptr_t *ry_tagged, uintptr_t n);
 
 extern void osmk_project_grid_tagged(
     const intptr_t *xs_tagged, const intptr_t *ys_tagged,
@@ -291,6 +307,50 @@ intnat caml_osmg_simplify_ring(value xs, value ys, double tol2, intnat keep_min,
 value caml_osmg_simplify_ring_byte(value xs, value ys, value tol2, value keep_min, value out_arr)
 {
   return Val_long(caml_osmg_simplify_ring(xs, ys, Double_val(tol2), Long_val(keep_min), out_arr));
+}
+
+intnat caml_osmg_simplify_line_tagged(
+    value xs, value ys, intnat off, intnat n, double tol2, value out_arr)
+{
+  if (n <= 0) return 0;
+  if (off < 0 || (mlsize_t)(off + n) > Wosize_val(xs)
+      || (mlsize_t)(off + n) > Wosize_val(ys)
+      || (mlsize_t)n > Wosize_val(out_arr))
+    return -1;
+  return (intnat)osmk_simplify_line_tagged(
+      int_array_cptr(xs, (mlsize_t)off),
+      int_array_cptr(ys, (mlsize_t)off),
+      (uintptr_t)n, tol2, int_array_mptr(out_arr, 0));
+}
+
+value caml_osmg_simplify_line_tagged_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmg_simplify_line_tagged(
+      argv[0], argv[1], Long_val(argv[2]), Long_val(argv[3]),
+      Double_val(argv[4]), argv[5]));
+}
+
+intnat caml_osmg_simplify_ring_tagged(
+    value xs, value ys, intnat off, intnat n, double tol2, intnat keep_min, value out_arr)
+{
+  if (n <= 0) return 0;
+  if (off < 0 || (mlsize_t)(off + n) > Wosize_val(xs)
+      || (mlsize_t)(off + n) > Wosize_val(ys)
+      || (mlsize_t)n > Wosize_val(out_arr))
+    return -1;
+  return (intnat)osmk_simplify_ring_tagged(
+      int_array_cptr(xs, (mlsize_t)off),
+      int_array_cptr(ys, (mlsize_t)off),
+      (uintptr_t)n, tol2, (int32_t)keep_min, int_array_mptr(out_arr, 0));
+}
+
+value caml_osmg_simplify_ring_tagged_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmg_simplify_ring_tagged(
+      argv[0], argv[1], Long_val(argv[2]), Long_val(argv[3]),
+      Double_val(argv[4]), Long_val(argv[5]), argv[6]));
 }
 
 /* ---- Clip ---- */
@@ -516,6 +576,57 @@ value caml_osmg_project_y_tagged_n(value ys, value py, intnat n)
 value caml_osmg_project_y_tagged_n_byte(value ys, value py, value v_n)
 {
   return caml_osmg_project_y_tagged_n(ys, py, Long_val(v_n));
+}
+
+value caml_osmg_unproj_y_tagged(value py, value out)
+{
+  mlsize_t n = Wosize_val(py);
+  if (n > 0 && Wosize_val(out) >= n) {
+    osmk_unproj_y_tagged(int_array_cptr(py, 0), int_array_mptr(out, 0), (uintptr_t)n);
+  }
+  return Val_unit;
+}
+
+value caml_osmg_unproj_y_tagged_sub(value py, value out, intnat dst_off, intnat n)
+{
+  if (n > 0 && dst_off >= 0 && (mlsize_t)n <= Wosize_val(py)
+      && (mlsize_t)(dst_off + n) <= Wosize_val(out)) {
+    osmk_unproj_y_tagged(
+        int_array_cptr(py, 0),
+        int_array_mptr(out, (mlsize_t)dst_off),
+        (uintptr_t)n);
+  }
+  return Val_unit;
+}
+
+value caml_osmg_unproj_y_tagged_sub_byte(value py, value out, value v_off, value v_n)
+{
+  return caml_osmg_unproj_y_tagged_sub(py, out, Long_val(v_off), Long_val(v_n));
+}
+
+value caml_osmg_emit_ring_unproj_tagged(
+    value xs, value py, intnat base, value idx, value rx, value ry)
+{
+  mlsize_t n = Wosize_val(idx);
+  if (n > 0 && base >= 0 && (mlsize_t)base < Wosize_val(xs)
+      && (mlsize_t)base < Wosize_val(py)
+      && Wosize_val(rx) >= n && Wosize_val(ry) >= n) {
+    osmk_emit_ring_unproj_tagged(
+        int_array_cptr(xs, (mlsize_t)base),
+        int_array_cptr(py, (mlsize_t)base),
+        int_array_cptr(idx, 0),
+        int_array_mptr(rx, 0),
+        int_array_mptr(ry, 0),
+        (uintptr_t)n);
+  }
+  return Val_unit;
+}
+
+value caml_osmg_emit_ring_unproj_tagged_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_emit_ring_unproj_tagged(
+      argv[0], argv[1], Long_val(argv[2]), argv[3], argv[4], argv[5]);
 }
 
 value caml_osmg_project_grid_tagged(

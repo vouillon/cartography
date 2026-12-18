@@ -59,6 +59,11 @@ val line : rect -> Geom.Coords.t -> Geom.Builder.t -> unit
 (** Appends the pieces of the line inside the rectangle, each as a finished
     part. *)
 
+val line_arrays :
+  rect -> int array -> int array -> pos:int -> len:int -> Geom.Builder.t -> unit
+(** Same as {!line}, reading directly from OCaml int arrays at
+    [pos .. pos + len - 1] without Bigarray conversion. *)
+
 val ring : rect -> Geom.Coords.t -> Geom.Builder.t -> bool
 (** Appends the clipped ring as a finished part (same orientation as the input);
     [false] if it is empty or degenerate. *)

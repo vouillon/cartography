@@ -113,6 +113,70 @@ let line r c b =
   done;
   if !open_piece then close_piece b
 
+let line_arrays r (xs : int array) (ys : int array) ~pos ~len b =
+  if pos < 0 || len < 0 || pos + len > Array.length xs || pos + len > Array.length ys
+  then invalid_arg "Clip.line_arrays";
+  let open_piece = ref false in
+  let side_point k x1 y1 x2 y2 =
+    match k with
+    | 0 -> (r.xmin, clamp r.ymin r.ymax (crossing_x x1 y1 x2 y2 r.xmin))
+    | 1 -> (r.xmax, clamp r.ymin r.ymax (crossing_x x1 y1 x2 y2 r.xmax))
+    | 2 -> (clamp r.xmin r.xmax (crossing_y x1 y1 x2 y2 r.ymin), r.ymin)
+    | _ -> (clamp r.xmin r.xmax (crossing_y x1 y1 x2 y2 r.ymax), r.ymax)
+  in
+  for i = 0 to len - 2 do
+    let x1 = Array.unsafe_get xs (pos + i)
+    and y1 = Array.unsafe_get ys (pos + i)
+    and x2 = Array.unsafe_get xs (pos + i + 1)
+    and y2 = Array.unsafe_get ys (pos + i + 1) in
+    let dx = x2 - x1 and dy = y2 - y1 in
+    let n0 = ref 0 and d0 = ref 1 and e0 = ref (-1) in
+    let n1 = ref 1 and d1 = ref 1 and e1 = ref (-1) in
+    let reject = ref false in
+    let side k p q =
+      if p = 0 then (if q < 0 then reject := true)
+      else begin
+        let num, den = if p > 0 then (q, p) else (-q, -p) in
+        if p < 0 then
+          begin if frac_lt !n0 !d0 num den then begin
+            n0 := num;
+            d0 := den;
+            e0 := k
+          end
+          end
+        else if frac_lt num den !n1 !d1 then begin
+          n1 := num;
+          d1 := den;
+          e1 := k
+        end
+      end
+    in
+    side 0 (-dx) (x1 - r.xmin);
+    side 1 dx (r.xmax - x1);
+    side 2 (-dy) (y1 - r.ymin);
+    side 3 dy (r.ymax - y1);
+    let empty = !reject || not (frac_lt !n0 !d0 !n1 !d1) in
+    if empty then begin
+      if !open_piece then close_piece b;
+      open_piece := false
+    end
+    else begin
+      let sx, sy = if !e0 < 0 then (x1, y1) else side_point !e0 x1 y1 x2 y2 in
+      let ex, ey = if !e1 < 0 then (x2, y2) else side_point !e1 x1 y1 x2 y2 in
+      if not (!open_piece && !e0 < 0) then begin
+        if !open_piece then close_piece b;
+        add_distinct b sx sy
+      end;
+      add_distinct b ex ey;
+      open_piece := true;
+      if !e1 >= 0 then begin
+        close_piece b;
+        open_piece := false
+      end
+    end
+  done;
+  if !open_piece then close_piece b
+
 (* ---------- Polygons ---------- *)
 
 external rust_clip_ring_x :

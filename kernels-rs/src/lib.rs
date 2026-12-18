@@ -747,31 +747,53 @@ fn search_bucket(keys: &[i64], rows: &[i32], lo: usize, hi: usize, key: i64) -> 
             -1
         };
     }
-    if len <= 8 {
-        let mut p = lo;
-        while p < hi && unsafe { *keys.get_unchecked(p) } < key {
-            p += 1;
-        }
-        if p < hi && unsafe { *keys.get_unchecked(p) } == key {
-            unsafe { *rows.get_unchecked(p) }
-        } else {
-            -1
-        }
+    let mut lo = lo;
+    let mut hi = hi;
+    while hi - lo > 1 {
+        let mid = (lo + hi) >> 1;
+        // SAFETY: lo < mid < hi <= keys.len()
+        let le = unsafe { *keys.get_unchecked(mid) } <= key;
+        lo = if le { mid } else { lo };
+        hi = if le { hi } else { mid };
+    }
+    // SAFETY: lo < hi <= keys.len() == rows.len()
+    if unsafe { *keys.get_unchecked(lo) } == key {
+        unsafe { *rows.get_unchecked(lo) }
     } else {
-        let mut lo = lo;
-        let mut hi = hi;
-        while hi - lo > 1 {
-            let mid = (lo + hi) >> 1;
-            // SAFETY: lo < mid < hi <= keys.len()
-            let le = unsafe { *keys.get_unchecked(mid) } <= key;
-            lo = if le { mid } else { lo };
-            hi = if le { hi } else { mid };
-        }
-        // SAFETY: lo < hi <= keys.len() == rows.len()
-        if unsafe { *keys.get_unchecked(lo) } == key {
-            unsafe { *rows.get_unchecked(lo) }
+        -1
+    }
+}
+
+#[inline(always)]
+unsafe fn prefetch_bucket(keys: &[i64], rows: &[i32], lo: usize, hi: usize, size: usize) {
+    if lo < hi && hi <= size {
+        let len = hi - lo;
+        if len <= 16 {
+            let k0 = unsafe { keys.as_ptr().add(lo) };
+            unsafe { prefetch_t0(k0) };
+            if len > 1 {
+                let k1 = unsafe { keys.as_ptr().add(hi - 1) };
+                if ((k0 as usize) ^ (k1 as usize)) >= 64 {
+                    unsafe { prefetch_t0(k1) };
+                }
+            }
+            let r0 = unsafe { rows.as_ptr().add(lo) };
+            unsafe { prefetch_t0(r0) };
+            if len > 1 {
+                let r1 = unsafe { rows.as_ptr().add(hi - 1) };
+                if ((r0 as usize) ^ (r1 as usize)) >= 64 {
+                    unsafe { prefetch_t0(r1) };
+                }
+            }
         } else {
-            -1
+            let mid = (lo + hi) >> 1;
+            let lmid = (lo + mid) >> 1;
+            let rmid = (mid + hi) >> 1;
+            unsafe {
+                prefetch_t0(keys.as_ptr().add(mid));
+                prefetch_t0(keys.as_ptr().add(lmid));
+                prefetch_t0(keys.as_ptr().add(rmid));
+            }
         }
     }
 }
@@ -849,17 +871,7 @@ pub unsafe extern "C" fn osmk_key_index_probe(
             let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
             buf_lo[j] = lo;
             buf_hi[j] = hi;
-            if lo < hi && hi <= size {
-                if hi - lo <= 8 {
-                    unsafe {
-                        prefetch_t0(keys.as_ptr().add(lo));
-                        prefetch_t0(rows.as_ptr().add(lo));
-                    }
-                } else {
-                    let mid = (lo + hi) >> 1;
-                    unsafe { prefetch_t0(keys.as_ptr().add(mid)) };
-                }
-            }
+            unsafe { prefetch_bucket(keys, rows, lo, hi, size) };
         }
     }
 
@@ -897,17 +909,7 @@ pub unsafe extern "C" fn osmk_key_index_probe(
                 let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
                 buf_lo[slot] = lo;
                 buf_hi[slot] = hi;
-                if lo < hi && hi <= size {
-                    if hi - lo <= 8 {
-                        unsafe {
-                            prefetch_t0(keys.as_ptr().add(lo));
-                            prefetch_t0(rows.as_ptr().add(lo));
-                        }
-                    } else {
-                        let mid = (lo + hi) >> 1;
-                        unsafe { prefetch_t0(keys.as_ptr().add(mid)) };
-                    }
-                }
+                unsafe { prefetch_bucket(keys, rows, lo, hi, size) };
             }
         }
     }
@@ -1712,6 +1714,159 @@ unsafe fn copy_small_u32(src: *const u32, dst: *mut u32, m: usize) {
 }
 
 /// Single-chunk gather of 64-bit elements (int64 or float64) indexed by OCaml tagged `int array`.
+#[inline(always)]
+unsafe fn gather_single_prim<S: Copy, D: Copy, F: Fn(S) -> D>(
+    src: *const S,
+    rows: &[i64],
+    dst: *mut D,
+    missing: usize,
+    zero: D,
+    map: F,
+) {
+    const PF: usize = 16;
+    let len = rows.len();
+    if len == 0 {
+        return;
+    }
+    if missing == 0 {
+        if len >= PF {
+            for j in 0..PF {
+                let pi = (unsafe { *rows.get_unchecked(j) } >> 1) as usize;
+                unsafe { prefetch_t0(src.add(pi)) };
+            }
+            for k in 0..len - PF {
+                let pi = (unsafe { *rows.get_unchecked(k + PF) } >> 1) as usize;
+                unsafe { prefetch_t0(src.add(pi)) };
+                let i = (unsafe { *rows.get_unchecked(k) } >> 1) as usize;
+                unsafe { *dst.add(k) = map(*src.add(i)) };
+            }
+            for k in len - PF..len {
+                let i = (unsafe { *rows.get_unchecked(k) } >> 1) as usize;
+                unsafe { *dst.add(k) = map(*src.add(i)) };
+            }
+        } else {
+            for (k, &tr) in rows.iter().enumerate() {
+                let i = (tr >> 1) as usize;
+                unsafe { *dst.add(k) = map(*src.add(i)) };
+            }
+        }
+    } else if len >= PF {
+        for j in 0..PF {
+            let pi = unsafe { *rows.get_unchecked(j) } >> 1;
+            if pi >= 0 {
+                unsafe { prefetch_t0(src.add(pi as usize)) };
+            }
+        }
+        for k in 0..len - PF {
+            let pi = unsafe { *rows.get_unchecked(k + PF) } >> 1;
+            if pi >= 0 {
+                unsafe { prefetch_t0(src.add(pi as usize)) };
+            }
+            let i = unsafe { *rows.get_unchecked(k) } >> 1;
+            unsafe { *dst.add(k) = if i >= 0 { map(*src.add(i as usize)) } else { zero } };
+        }
+        for k in len - PF..len {
+            let i = unsafe { *rows.get_unchecked(k) } >> 1;
+            unsafe { *dst.add(k) = if i >= 0 { map(*src.add(i as usize)) } else { zero } };
+        }
+    } else {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = tr >> 1;
+            unsafe { *dst.add(k) = if i >= 0 { map(*src.add(i as usize)) } else { zero } };
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn gather_chunks_prim<S: Copy, D: Copy, F: Fn(S) -> D>(
+    ptrs: *const usize,
+    ids: &[i64],
+    offs: &[i64],
+    dst: *mut D,
+    nulls: usize,
+    zero: D,
+    map: F,
+) {
+    const PF: usize = 16;
+    let len = ids.len();
+    if len == 0 {
+        return;
+    }
+    if nulls == 0 {
+        if len >= PF {
+            let mut ring = [std::ptr::null::<S>(); PF];
+            for j in 0..PF {
+                let c = (unsafe { *ids.get_unchecked(j) } >> 1) as usize;
+                let o = (unsafe { *offs.get_unchecked(j) } >> 1) as usize;
+                let p = unsafe { (*ptrs.add(c) as *const S).add(o) };
+                unsafe { prefetch_t0(p) };
+                ring[j] = p;
+            }
+            for k in 0..len - PF {
+                let slot = k & (PF - 1);
+                unsafe { *dst.add(k) = map(*ring[slot]) };
+                let nk = k + PF;
+                let c = (unsafe { *ids.get_unchecked(nk) } >> 1) as usize;
+                let o = (unsafe { *offs.get_unchecked(nk) } >> 1) as usize;
+                let np = unsafe { (*ptrs.add(c) as *const S).add(o) };
+                unsafe { prefetch_t0(np) };
+                ring[slot] = np;
+            }
+            for k in len - PF..len {
+                unsafe { *dst.add(k) = map(*ring[k & (PF - 1)]) };
+            }
+        } else {
+            for k in 0..len {
+                let c = (unsafe { *ids.get_unchecked(k) } >> 1) as usize;
+                let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
+                let p = unsafe { *ptrs.add(c) } as *const S;
+                unsafe { *dst.add(k) = map(*p.add(o)) };
+            }
+        }
+    } else if len >= PF {
+        let mut ring = [std::ptr::null::<S>(); PF];
+        for j in 0..PF {
+            let c = unsafe { *ids.get_unchecked(j) } >> 1;
+            if c >= 0 {
+                let o = (unsafe { *offs.get_unchecked(j) } >> 1) as usize;
+                let p = unsafe { (*ptrs.add(c as usize) as *const S).add(o) };
+                unsafe { prefetch_t0(p) };
+                ring[j] = p;
+            }
+        }
+        for k in 0..len - PF {
+            let slot = k & (PF - 1);
+            let p = ring[slot];
+            unsafe { *dst.add(k) = if p.is_null() { zero } else { map(*p) } };
+            let nk = k + PF;
+            let c = unsafe { *ids.get_unchecked(nk) } >> 1;
+            if c >= 0 {
+                let o = (unsafe { *offs.get_unchecked(nk) } >> 1) as usize;
+                let np = unsafe { (*ptrs.add(c as usize) as *const S).add(o) };
+                unsafe { prefetch_t0(np) };
+                ring[slot] = np;
+            } else {
+                ring[slot] = std::ptr::null();
+            }
+        }
+        for k in len - PF..len {
+            let p = ring[k & (PF - 1)];
+            unsafe { *dst.add(k) = if p.is_null() { zero } else { map(*p) } };
+        }
+    } else {
+        for k in 0..len {
+            let c = unsafe { *ids.get_unchecked(k) } >> 1;
+            if c >= 0 {
+                let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
+                let p = unsafe { *ptrs.add(c as usize) } as *const S;
+                unsafe { *dst.add(k) = map(*p.add(o)) };
+            } else {
+                unsafe { *dst.add(k) = zero };
+            }
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_gather_u64(
     src: *const u64,
@@ -1724,17 +1879,7 @@ pub unsafe extern "C" fn osmk_gather_u64(
         return;
     }
     let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
-    if missing == 0 {
-        for (k, &tr) in rows.iter().enumerate() {
-            let i = (tr >> 1) as usize;
-            unsafe { *dst.add(k) = *src.add(i) };
-        }
-    } else {
-        for (k, &tr) in rows.iter().enumerate() {
-            let i = tr >> 1;
-            unsafe { *dst.add(k) = if i >= 0 { *src.add(i as usize) } else { 0 } };
-        }
-    }
+    unsafe { gather_single_prim(src, rows, dst, missing, 0u64, |v| v) };
 }
 
 /// Single-chunk gather of 32-bit elements (int32 or string codes) indexed by OCaml tagged `int array`.
@@ -1750,17 +1895,7 @@ pub unsafe extern "C" fn osmk_gather_u32(
         return;
     }
     let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
-    if missing == 0 {
-        for (k, &tr) in rows.iter().enumerate() {
-            let i = (tr >> 1) as usize;
-            unsafe { *dst.add(k) = *src.add(i) };
-        }
-    } else {
-        for (k, &tr) in rows.iter().enumerate() {
-            let i = tr >> 1;
-            unsafe { *dst.add(k) = if i >= 0 { *src.add(i as usize) } else { 0 } };
-        }
-    }
+    unsafe { gather_single_prim(src, rows, dst, missing, 0u32, |v| v) };
 }
 
 /// Single-chunk gather of int32 widened to int64, indexed by OCaml tagged `int array`.
@@ -1776,23 +1911,7 @@ pub unsafe extern "C" fn osmk_gather_i32_to_i64(
         return;
     }
     let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
-    if missing == 0 {
-        for (k, &tr) in rows.iter().enumerate() {
-            let i = (tr >> 1) as usize;
-            unsafe { *dst.add(k) = *src.add(i) as i64 };
-        }
-    } else {
-        for (k, &tr) in rows.iter().enumerate() {
-            let i = tr >> 1;
-            unsafe {
-                *dst.add(k) = if i >= 0 {
-                    *src.add(i as usize) as i64
-                } else {
-                    0
-                }
-            };
-        }
-    }
+    unsafe { gather_single_prim(src, rows, dst, missing, 0i64, |v| v as i64) };
 }
 
 /// Single-chunk gather of bool bytes (normalized to 0/1) indexed by OCaml tagged `int array`.
@@ -1808,23 +1927,7 @@ pub unsafe extern "C" fn osmk_gather_bool(
         return;
     }
     let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
-    if missing == 0 {
-        for (k, &tr) in rows.iter().enumerate() {
-            let i = (tr >> 1) as usize;
-            unsafe { *dst.add(k) = (*src.add(i) != 0) as u8 };
-        }
-    } else {
-        for (k, &tr) in rows.iter().enumerate() {
-            let i = tr >> 1;
-            unsafe {
-                *dst.add(k) = if i >= 0 {
-                    (*src.add(i as usize) != 0) as u8
-                } else {
-                    0
-                }
-            };
-        }
-    }
+    unsafe { gather_single_prim(src, rows, dst, missing, 0u8, |v| (v != 0) as u8) };
 }
 
 /// Single-chunk gather of validity bytes; returns 1 if any gathered byte is 0, else 0.
@@ -1839,12 +1942,65 @@ pub unsafe extern "C" fn osmk_gather_validity(
     if len == 0 {
         return 0;
     }
+    const PF: usize = 16;
     let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
     let mut has_null = 0u8;
     if missing == 0 {
-        for (k, &tr) in rows.iter().enumerate() {
-            let i = (tr >> 1) as usize;
-            let ok = unsafe { *src.add(i) };
+        if len >= PF {
+            for j in 0..PF {
+                let pi = (unsafe { *rows.get_unchecked(j) } >> 1) as usize;
+                unsafe { prefetch_t0(src.add(pi)) };
+            }
+            for k in 0..len - PF {
+                let pi = (unsafe { *rows.get_unchecked(k + PF) } >> 1) as usize;
+                unsafe { prefetch_t0(src.add(pi)) };
+                let i = (unsafe { *rows.get_unchecked(k) } >> 1) as usize;
+                let ok = unsafe { *src.add(i) };
+                unsafe { *dst.add(k) = ok };
+                has_null |= (ok == 0) as u8;
+            }
+            for k in len - PF..len {
+                let i = (unsafe { *rows.get_unchecked(k) } >> 1) as usize;
+                let ok = unsafe { *src.add(i) };
+                unsafe { *dst.add(k) = ok };
+                has_null |= (ok == 0) as u8;
+            }
+        } else {
+            for (k, &tr) in rows.iter().enumerate() {
+                let i = (tr >> 1) as usize;
+                let ok = unsafe { *src.add(i) };
+                unsafe { *dst.add(k) = ok };
+                has_null |= (ok == 0) as u8;
+            }
+        }
+    } else if len >= PF {
+        for j in 0..PF {
+            let pi = unsafe { *rows.get_unchecked(j) } >> 1;
+            if pi >= 0 {
+                unsafe { prefetch_t0(src.add(pi as usize)) };
+            }
+        }
+        for k in 0..len - PF {
+            let pi = unsafe { *rows.get_unchecked(k + PF) } >> 1;
+            if pi >= 0 {
+                unsafe { prefetch_t0(src.add(pi as usize)) };
+            }
+            let i = unsafe { *rows.get_unchecked(k) } >> 1;
+            let ok = if i >= 0 {
+                unsafe { *src.add(i as usize) }
+            } else {
+                0
+            };
+            unsafe { *dst.add(k) = ok };
+            has_null |= (ok == 0) as u8;
+        }
+        for k in len - PF..len {
+            let i = unsafe { *rows.get_unchecked(k) } >> 1;
+            let ok = if i >= 0 {
+                unsafe { *src.add(i as usize) }
+            } else {
+                0
+            };
             unsafe { *dst.add(k) = ok };
             has_null |= (ok == 0) as u8;
         }
@@ -1896,18 +2052,48 @@ pub unsafe extern "C" fn osmk_gather_list_offsets(
     if len == 0 {
         return acc;
     }
+    const PF: usize = 16;
     let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
     if missing == 0 {
-        for (k, &tr) in rows.iter().enumerate() {
-            let i = (tr >> 1) as usize;
-            let lo = unsafe { *src_offs.add(i) };
-            let hi = unsafe { *src_offs.add(i + 1) };
-            acc += hi - lo;
-            unsafe { *dst_offs.add(k + 1) = acc };
+        if len >= PF {
+            for j in 0..PF {
+                let pi = (unsafe { *rows.get_unchecked(j) } >> 1) as usize;
+                unsafe { prefetch_t0(src_offs.add(pi)) };
+            }
+            for k in 0..len - PF {
+                let pi = (unsafe { *rows.get_unchecked(k + PF) } >> 1) as usize;
+                unsafe { prefetch_t0(src_offs.add(pi)) };
+                let i = (unsafe { *rows.get_unchecked(k) } >> 1) as usize;
+                let lo = unsafe { *src_offs.add(i) };
+                let hi = unsafe { *src_offs.add(i + 1) };
+                acc += hi - lo;
+                unsafe { *dst_offs.add(k + 1) = acc };
+            }
+            for k in len - PF..len {
+                let i = (unsafe { *rows.get_unchecked(k) } >> 1) as usize;
+                let lo = unsafe { *src_offs.add(i) };
+                let hi = unsafe { *src_offs.add(i + 1) };
+                acc += hi - lo;
+                unsafe { *dst_offs.add(k + 1) = acc };
+            }
+        } else {
+            for (k, &tr) in rows.iter().enumerate() {
+                let i = (tr >> 1) as usize;
+                let lo = unsafe { *src_offs.add(i) };
+                let hi = unsafe { *src_offs.add(i + 1) };
+                acc += hi - lo;
+                unsafe { *dst_offs.add(k + 1) = acc };
+            }
         }
     } else {
-        for (k, &tr) in rows.iter().enumerate() {
-            let i = tr >> 1;
+        for k in 0..len {
+            if k + PF < len {
+                let pi = unsafe { *rows.get_unchecked(k + PF) } >> 1;
+                if pi >= 0 {
+                    unsafe { prefetch_t0(src_offs.add(pi as usize)) };
+                }
+            }
+            let i = unsafe { *rows.get_unchecked(k) } >> 1;
             if i >= 0 {
                 let iu = i as usize;
                 let lo = unsafe { *src_offs.add(iu) };
@@ -1933,9 +2119,56 @@ pub unsafe extern "C" fn osmk_gather_list_u64(
     if len == 0 {
         return;
     }
+    const PF_DATA: usize = 16;
+    const PF_OFF: usize = 32;
     let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
     let mut pos = 0usize;
     if missing == 0 {
+        if len >= PF_DATA {
+            let mut ring_src = [std::ptr::null::<u64>(); PF_DATA];
+            let mut ring_m = [0usize; PF_DATA];
+            for j in 0..len.min(PF_OFF) {
+                let i = (unsafe { *rows.get_unchecked(j) } >> 1) as usize;
+                unsafe { prefetch_t0(src_offs.add(i)) };
+            }
+            for j in 0..PF_DATA {
+                let i = (unsafe { *rows.get_unchecked(j) } >> 1) as usize;
+                let lo = unsafe { *src_offs.add(i) } as usize;
+                let hi = unsafe { *src_offs.add(i + 1) } as usize;
+                let m = hi - lo;
+                let s = unsafe { src_vals.add(lo) };
+                if m > 0 {
+                    unsafe { prefetch_t0(s) };
+                }
+                ring_src[j] = s;
+                ring_m[j] = m;
+            }
+            for k in 0..len {
+                if k + PF_OFF < len {
+                    let i = (unsafe { *rows.get_unchecked(k + PF_OFF) } >> 1) as usize;
+                    unsafe { prefetch_t0(src_offs.add(i)) };
+                }
+                let slot = k & (PF_DATA - 1);
+                let m = ring_m[slot];
+                if m > 0 {
+                    unsafe { copy_small_u64(ring_src[slot], dst.add(pos), m) };
+                    pos += m;
+                }
+                if k + PF_DATA < len {
+                    let i = (unsafe { *rows.get_unchecked(k + PF_DATA) } >> 1) as usize;
+                    let lo = unsafe { *src_offs.add(i) } as usize;
+                    let hi = unsafe { *src_offs.add(i + 1) } as usize;
+                    let nm = hi - lo;
+                    let ns = unsafe { src_vals.add(lo) };
+                    if nm > 0 {
+                        unsafe { prefetch_t0(ns) };
+                    }
+                    ring_src[slot] = ns;
+                    ring_m[slot] = nm;
+                }
+            }
+            return;
+        }
         for &tr in rows {
             let i = (tr >> 1) as usize;
             let lo = unsafe { *src_offs.add(i) } as usize;
@@ -1944,6 +2177,61 @@ pub unsafe extern "C" fn osmk_gather_list_u64(
             if m > 0 {
                 unsafe { copy_small_u64(src_vals.add(lo), dst.add(pos), m) };
                 pos += m;
+            }
+        }
+    } else if len >= PF_DATA {
+        let mut ring_src = [std::ptr::null::<u64>(); PF_DATA];
+        let mut ring_m = [0usize; PF_DATA];
+        for j in 0..len.min(PF_OFF) {
+            let pi = unsafe { *rows.get_unchecked(j) } >> 1;
+            if pi >= 0 {
+                unsafe { prefetch_t0(src_offs.add(pi as usize)) };
+            }
+        }
+        for j in 0..PF_DATA {
+            let i = unsafe { *rows.get_unchecked(j) } >> 1;
+            if i >= 0 {
+                let iu = i as usize;
+                let lo = unsafe { *src_offs.add(iu) } as usize;
+                let hi = unsafe { *src_offs.add(iu + 1) } as usize;
+                let m = hi - lo;
+                let s = unsafe { src_vals.add(lo) };
+                if m > 0 {
+                    unsafe { prefetch_t0(s) };
+                }
+                ring_src[j] = s;
+                ring_m[j] = m;
+            }
+        }
+        for k in 0..len {
+            if k + PF_OFF < len {
+                let pi = unsafe { *rows.get_unchecked(k + PF_OFF) } >> 1;
+                if pi >= 0 {
+                    unsafe { prefetch_t0(src_offs.add(pi as usize)) };
+                }
+            }
+            let slot = k & (PF_DATA - 1);
+            let m = ring_m[slot];
+            if m > 0 {
+                unsafe { copy_small_u64(ring_src[slot], dst.add(pos), m) };
+                pos += m;
+            }
+            if k + PF_DATA < len {
+                let i = unsafe { *rows.get_unchecked(k + PF_DATA) } >> 1;
+                if i >= 0 {
+                    let iu = i as usize;
+                    let lo = unsafe { *src_offs.add(iu) } as usize;
+                    let hi = unsafe { *src_offs.add(iu + 1) } as usize;
+                    let nm = hi - lo;
+                    let ns = unsafe { src_vals.add(lo) };
+                    if nm > 0 {
+                        unsafe { prefetch_t0(ns) };
+                    }
+                    ring_src[slot] = ns;
+                    ring_m[slot] = nm;
+                } else {
+                    ring_m[slot] = 0;
+                }
             }
         }
     } else {
@@ -1976,8 +2264,8 @@ pub unsafe extern "C" fn osmk_gather_list_u32(
     if len == 0 {
         return;
     }
-    const PF_DATA: usize = 8;
-    const PF_OFF: usize = 16;
+    const PF_DATA: usize = 16;
+    const PF_OFF: usize = 32;
     let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
     let mut pos = 0usize;
     if missing == 0 {
@@ -2036,15 +2324,64 @@ pub unsafe extern "C" fn osmk_gather_list_u32(
                 pos += m;
             }
         }
-    } else {
+    } else if len >= PF_DATA {
+        let mut ring_src = [std::ptr::null::<u32>(); PF_DATA];
+        let mut ring_m = [0usize; PF_DATA];
+        for j in 0..len.min(PF_OFF) {
+            let pi = unsafe { *rows.get_unchecked(j) } >> 1;
+            if pi >= 0 {
+                unsafe { prefetch_t0(src_offs.add(pi as usize)) };
+            }
+        }
+        for j in 0..PF_DATA {
+            let i = unsafe { *rows.get_unchecked(j) } >> 1;
+            if i >= 0 {
+                let iu = i as usize;
+                let lo = unsafe { *src_offs.add(iu) } as usize;
+                let hi = unsafe { *src_offs.add(iu + 1) } as usize;
+                let m = hi - lo;
+                let s = unsafe { src_vals.add(lo) };
+                if m > 0 {
+                    unsafe { prefetch_t0(s) };
+                }
+                ring_src[j] = s;
+                ring_m[j] = m;
+            }
+        }
         for k in 0..len {
-            if k + PF_DATA < len {
-                let pi = unsafe { *rows.get_unchecked(k + PF_DATA) } >> 1;
+            if k + PF_OFF < len {
+                let pi = unsafe { *rows.get_unchecked(k + PF_OFF) } >> 1;
                 if pi >= 0 {
                     unsafe { prefetch_t0(src_offs.add(pi as usize)) };
                 }
             }
-            let i = unsafe { *rows.get_unchecked(k) } >> 1;
+            let slot = k & (PF_DATA - 1);
+            let m = ring_m[slot];
+            if m > 0 {
+                unsafe { copy_small_u32(ring_src[slot], dst.add(pos), m) };
+                pos += m;
+            }
+            if k + PF_DATA < len {
+                let i = unsafe { *rows.get_unchecked(k + PF_DATA) } >> 1;
+                if i >= 0 {
+                    let iu = i as usize;
+                    let lo = unsafe { *src_offs.add(iu) } as usize;
+                    let hi = unsafe { *src_offs.add(iu + 1) } as usize;
+                    let nm = hi - lo;
+                    let ns = unsafe { src_vals.add(lo) };
+                    if nm > 0 {
+                        unsafe { prefetch_t0(ns) };
+                    }
+                    ring_src[slot] = ns;
+                    ring_m[slot] = nm;
+                } else {
+                    ring_m[slot] = 0;
+                }
+            }
+        }
+    } else {
+        for &tr in rows {
+            let i = tr >> 1;
             if i >= 0 {
                 let iu = i as usize;
                 let lo = unsafe { *src_offs.add(iu) } as usize;
@@ -2130,42 +2467,9 @@ pub unsafe extern "C" fn osmk_gather_chunks_u64(
     if len == 0 {
         return;
     }
-    const PF: usize = 16;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
-    if nulls == 0 {
-        for k in 0..len {
-            if k + PF < len {
-                let pc = (unsafe { *ids.get_unchecked(k + PF) } >> 1) as usize;
-                let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                let pp = unsafe { *ptrs.add(pc) } as *const u64;
-                unsafe { prefetch_t0(pp.add(po)) };
-            }
-            let c = (unsafe { *ids.get_unchecked(k) } >> 1) as usize;
-            let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
-            let p = unsafe { *ptrs.add(c) } as *const u64;
-            unsafe { *dst.add(k) = *p.add(o) };
-        }
-    } else {
-        for k in 0..len {
-            if k + PF < len {
-                let pc = unsafe { *ids.get_unchecked(k + PF) } >> 1;
-                if pc >= 0 {
-                    let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                    let pp = unsafe { *ptrs.add(pc as usize) } as *const u64;
-                    unsafe { prefetch_t0(pp.add(po)) };
-                }
-            }
-            let c = unsafe { *ids.get_unchecked(k) } >> 1;
-            if c >= 0 {
-                let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
-                let p = unsafe { *ptrs.add(c as usize) } as *const u64;
-                unsafe { *dst.add(k) = *p.add(o) };
-            } else {
-                unsafe { *dst.add(k) = 0 };
-            }
-        }
-    }
+    unsafe { gather_chunks_prim(ptrs, ids, offs, dst, nulls, 0u64, |v: u64| v) };
 }
 
 /// Multi-chunk gather of 32-bit elements (int32 or string codes).
@@ -2181,42 +2485,9 @@ pub unsafe extern "C" fn osmk_gather_chunks_u32(
     if len == 0 {
         return;
     }
-    const PF: usize = 16;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
-    if nulls == 0 {
-        for k in 0..len {
-            if k + PF < len {
-                let pc = (unsafe { *ids.get_unchecked(k + PF) } >> 1) as usize;
-                let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                let pp = unsafe { *ptrs.add(pc) } as *const u32;
-                unsafe { prefetch_t0(pp.add(po)) };
-            }
-            let c = (unsafe { *ids.get_unchecked(k) } >> 1) as usize;
-            let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
-            let p = unsafe { *ptrs.add(c) } as *const u32;
-            unsafe { *dst.add(k) = *p.add(o) };
-        }
-    } else {
-        for k in 0..len {
-            if k + PF < len {
-                let pc = unsafe { *ids.get_unchecked(k + PF) } >> 1;
-                if pc >= 0 {
-                    let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                    let pp = unsafe { *ptrs.add(pc as usize) } as *const u32;
-                    unsafe { prefetch_t0(pp.add(po)) };
-                }
-            }
-            let c = unsafe { *ids.get_unchecked(k) } >> 1;
-            if c >= 0 {
-                let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
-                let p = unsafe { *ptrs.add(c as usize) } as *const u32;
-                unsafe { *dst.add(k) = *p.add(o) };
-            } else {
-                unsafe { *dst.add(k) = 0 };
-            }
-        }
-    }
+    unsafe { gather_chunks_prim(ptrs, ids, offs, dst, nulls, 0u32, |v: u32| v) };
 }
 
 /// Multi-chunk gather of bool bytes (normalized to 0/1).
@@ -2234,25 +2505,7 @@ pub unsafe extern "C" fn osmk_gather_chunks_bool(
     }
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
-    if nulls == 0 {
-        for k in 0..len {
-            let c = (unsafe { *ids.get_unchecked(k) } >> 1) as usize;
-            let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
-            let p = unsafe { *ptrs.add(c) } as *const u8;
-            unsafe { *dst.add(k) = (*p.add(o) != 0) as u8 };
-        }
-    } else {
-        for k in 0..len {
-            let c = unsafe { *ids.get_unchecked(k) } >> 1;
-            if c >= 0 {
-                let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
-                let p = unsafe { *ptrs.add(c as usize) } as *const u8;
-                unsafe { *dst.add(k) = (*p.add(o) != 0) as u8 };
-            } else {
-                unsafe { *dst.add(k) = 0 };
-            }
-        }
-    }
+    unsafe { gather_chunks_prim(ptrs, ids, offs, dst, nulls, 0u8, |v: u8| (v != 0) as u8) };
 }
 
 /// Multi-chunk gather of mixed int32/int64 chunks into int64.
@@ -2269,8 +2522,78 @@ pub unsafe extern "C" fn osmk_gather_chunks_int_mixed(
     if len == 0 {
         return;
     }
+    const PF: usize = 16;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
+    if len >= PF {
+        let mut ring_ptr = [0usize; PF];
+        let mut ring_tag = [0u8; PF]; // 0 = null, 1 = i32, 2 = i64
+        for j in 0..PF {
+            let c = unsafe { *ids.get_unchecked(j) } >> 1;
+            if nulls == 0 || c >= 0 {
+                let cu = c as usize;
+                let o = (unsafe { *offs.get_unchecked(j) } >> 1) as usize;
+                let base = unsafe { *ptrs.add(cu) };
+                if unsafe { *is64.add(cu) } != 0 {
+                    let p = unsafe { (base as *const i64).add(o) };
+                    unsafe { prefetch_t0(p) };
+                    ring_ptr[j] = p as usize;
+                    ring_tag[j] = 2;
+                } else {
+                    let p = unsafe { (base as *const i32).add(o) };
+                    unsafe { prefetch_t0(p) };
+                    ring_ptr[j] = p as usize;
+                    ring_tag[j] = 1;
+                }
+            }
+        }
+        for k in 0..len - PF {
+            let slot = k & (PF - 1);
+            let tag = ring_tag[slot];
+            let v = if tag == 2 {
+                unsafe { *(ring_ptr[slot] as *const i64) }
+            } else if tag == 1 {
+                unsafe { *(ring_ptr[slot] as *const i32) as i64 }
+            } else {
+                0
+            };
+            unsafe { *dst.add(k) = v };
+
+            let nk = k + PF;
+            let c = unsafe { *ids.get_unchecked(nk) } >> 1;
+            if nulls == 0 || c >= 0 {
+                let cu = c as usize;
+                let o = (unsafe { *offs.get_unchecked(nk) } >> 1) as usize;
+                let base = unsafe { *ptrs.add(cu) };
+                if unsafe { *is64.add(cu) } != 0 {
+                    let p = unsafe { (base as *const i64).add(o) };
+                    unsafe { prefetch_t0(p) };
+                    ring_ptr[slot] = p as usize;
+                    ring_tag[slot] = 2;
+                } else {
+                    let p = unsafe { (base as *const i32).add(o) };
+                    unsafe { prefetch_t0(p) };
+                    ring_ptr[slot] = p as usize;
+                    ring_tag[slot] = 1;
+                }
+            } else {
+                ring_tag[slot] = 0;
+            }
+        }
+        for k in len - PF..len {
+            let slot = k & (PF - 1);
+            let tag = ring_tag[slot];
+            let v = if tag == 2 {
+                unsafe { *(ring_ptr[slot] as *const i64) }
+            } else if tag == 1 {
+                unsafe { *(ring_ptr[slot] as *const i32) as i64 }
+            } else {
+                0
+            };
+            unsafe { *dst.add(k) = v };
+        }
+        return;
+    }
     if nulls == 0 {
         for k in 0..len {
             let c = (unsafe { *ids.get_unchecked(k) } >> 1) as usize;
@@ -2317,9 +2640,60 @@ pub unsafe extern "C" fn osmk_gather_chunks_validity(
     if len == 0 {
         return 0;
     }
+    static VALID_ONE: u8 = 1;
+    static VALID_ZERO: u8 = 0;
+    const PF: usize = 16;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
     let mut has_null = 0u8;
+    if len >= PF {
+        let mut ring = [&VALID_ONE as *const u8; PF];
+        for j in 0..PF {
+            let c = unsafe { *ids.get_unchecked(j) } >> 1;
+            let p = if nulls != 0 && c < 0 {
+                &VALID_ZERO as *const u8
+            } else {
+                let vp = unsafe { *val_ptrs.add(c as usize) } as *const u8;
+                if vp.is_null() {
+                    &VALID_ONE as *const u8
+                } else {
+                    let o = (unsafe { *offs.get_unchecked(j) } >> 1) as usize;
+                    let p = unsafe { vp.add(o) };
+                    unsafe { prefetch_t0(p) };
+                    p
+                }
+            };
+            ring[j] = p;
+        }
+        for k in 0..len - PF {
+            let slot = k & (PF - 1);
+            let ok = unsafe { *ring[slot] };
+            unsafe { *dst.add(k) = ok };
+            has_null |= (ok == 0) as u8;
+
+            let nk = k + PF;
+            let c = unsafe { *ids.get_unchecked(nk) } >> 1;
+            ring[slot] = if nulls != 0 && c < 0 {
+                &VALID_ZERO as *const u8
+            } else {
+                let vp = unsafe { *val_ptrs.add(c as usize) } as *const u8;
+                if vp.is_null() {
+                    &VALID_ONE as *const u8
+                } else {
+                    let o = (unsafe { *offs.get_unchecked(nk) } >> 1) as usize;
+                    let p = unsafe { vp.add(o) };
+                    unsafe { prefetch_t0(p) };
+                    p
+                }
+            };
+        }
+        for k in len - PF..len {
+            let ok = unsafe { *ring[k & (PF - 1)] };
+            unsafe { *dst.add(k) = ok };
+            has_null |= (ok == 0) as u8;
+        }
+        return has_null as usize;
+    }
     if nulls == 0 {
         for k in 0..len {
             let c = (ids[k] >> 1) as usize;
@@ -2370,10 +2744,40 @@ pub unsafe extern "C" fn osmk_build_list_offsets_chunks(
     if len == 0 {
         return 0;
     }
+    const PF: usize = 16;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
     let mut total = 0i64;
     if no_validity != 0 && nulls == 0 {
+        if len >= PF {
+            let mut ring = [std::ptr::null::<i64>(); PF];
+            for j in 0..PF {
+                let c = (unsafe { *ids.get_unchecked(j) } >> 1) as usize;
+                let row = (unsafe { *offs.get_unchecked(j) } >> 1) as usize;
+                let p = unsafe { (*off_ptrs.add(c) as *const i64).add(row) };
+                unsafe { prefetch_t0(p) };
+                ring[j] = p;
+            }
+            for k in 0..len - PF {
+                let slot = k & (PF - 1);
+                let p = ring[slot];
+                total += unsafe { *p.add(1) - *p };
+                unsafe { *dst_offs.add(k + 1) = total };
+
+                let nk = k + PF;
+                let c = (unsafe { *ids.get_unchecked(nk) } >> 1) as usize;
+                let row = (unsafe { *offs.get_unchecked(nk) } >> 1) as usize;
+                let np = unsafe { (*off_ptrs.add(c) as *const i64).add(row) };
+                unsafe { prefetch_t0(np) };
+                ring[slot] = np;
+            }
+            for k in len - PF..len {
+                let p = ring[k & (PF - 1)];
+                total += unsafe { *p.add(1) - *p };
+                unsafe { *dst_offs.add(k + 1) = total };
+            }
+            return total;
+        }
         for k in 0..len {
             let c = (ids[k] >> 1) as usize;
             let row = (offs[k] >> 1) as usize;
@@ -2381,6 +2785,66 @@ pub unsafe extern "C" fn osmk_build_list_offsets_chunks(
             let lo = unsafe { *co.add(row) };
             let hi = unsafe { *co.add(row + 1) };
             total += hi - lo;
+            unsafe { *dst_offs.add(k + 1) = total };
+        }
+    } else if len >= PF {
+        static VALID_ONE: u8 = 1;
+        let mut ring_off = [std::ptr::null::<i64>(); PF];
+        let mut ring_val = [&VALID_ONE as *const u8; PF];
+        for j in 0..PF {
+            let c = unsafe { *ids.get_unchecked(j) } >> 1;
+            if nulls == 0 || c >= 0 {
+                let cu = c as usize;
+                let row = (unsafe { *offs.get_unchecked(j) } >> 1) as usize;
+                let p = unsafe { (*off_ptrs.add(cu) as *const i64).add(row) };
+                unsafe { prefetch_t0(p) };
+                ring_off[j] = p;
+                if no_validity == 0 {
+                    let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                    if !vp.is_null() {
+                        let vpp = unsafe { vp.add(row) };
+                        unsafe { prefetch_t0(vpp) };
+                        ring_val[j] = vpp;
+                    }
+                }
+            }
+        }
+        for k in 0..len - PF {
+            let slot = k & (PF - 1);
+            let p = ring_off[slot];
+            if !p.is_null() && unsafe { *ring_val[slot] } != 0 {
+                total += unsafe { *p.add(1) - *p };
+            }
+            unsafe { *dst_offs.add(k + 1) = total };
+
+            let nk = k + PF;
+            let c = unsafe { *ids.get_unchecked(nk) } >> 1;
+            if nulls == 0 || c >= 0 {
+                let cu = c as usize;
+                let row = (unsafe { *offs.get_unchecked(nk) } >> 1) as usize;
+                let np = unsafe { (*off_ptrs.add(cu) as *const i64).add(row) };
+                unsafe { prefetch_t0(np) };
+                ring_off[slot] = np;
+                if no_validity == 0 {
+                    let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                    if !vp.is_null() {
+                        let vpp = unsafe { vp.add(row) };
+                        unsafe { prefetch_t0(vpp) };
+                        ring_val[slot] = vpp;
+                    } else {
+                        ring_val[slot] = &VALID_ONE as *const u8;
+                    }
+                }
+            } else {
+                ring_off[slot] = std::ptr::null();
+            }
+        }
+        for k in len - PF..len {
+            let slot = k & (PF - 1);
+            let p = ring_off[slot];
+            if !p.is_null() && unsafe { *ring_val[slot] } != 0 {
+                total += unsafe { *p.add(1) - *p };
+            }
             unsafe { *dst_offs.add(k + 1) = total };
         }
     } else {
@@ -2496,16 +2960,100 @@ pub unsafe extern "C" fn osmk_gather_list_chunks_u32(
                 pos += m;
             }
         }
-    } else {
-        for k in 0..len {
-            if k + PF_DATA < len {
-                let pc = unsafe { *ids.get_unchecked(k + PF_DATA) } >> 1;
-                if nulls == 0 || pc >= 0 {
-                    let prow = (unsafe { *offs.get_unchecked(k + PF_DATA) } >> 1) as usize;
-                    let co = unsafe { *off_ptrs.add(pc as usize) } as *const i64;
-                    unsafe { prefetch_t0(co.add(prow)) };
+    } else if len >= PF_DATA {
+        let mut ring_src = [std::ptr::null::<u32>(); PF_DATA];
+        let mut ring_m = [0usize; PF_DATA];
+        for j in 0..len.min(PF_OFF) {
+            let pc = unsafe { *ids.get_unchecked(j) } >> 1;
+            if nulls == 0 || pc >= 0 {
+                let cu = pc as usize;
+                let prow = (unsafe { *offs.get_unchecked(j) } >> 1) as usize;
+                let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                unsafe { prefetch_t0(co.add(prow)) };
+                if no_validity == 0 {
+                    let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                    if !vp.is_null() {
+                        unsafe { prefetch_t0(vp.add(prow)) };
+                    }
                 }
             }
+        }
+        for j in 0..PF_DATA {
+            let c = unsafe { *ids.get_unchecked(j) } >> 1;
+            if nulls == 0 || c >= 0 {
+                let cu = c as usize;
+                let row = (unsafe { *offs.get_unchecked(j) } >> 1) as usize;
+                let is_valid = if no_validity != 0 {
+                    true
+                } else {
+                    let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                    vp.is_null() || unsafe { *vp.add(row) } != 0
+                };
+                if is_valid {
+                    let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                    let lo = unsafe { *co.add(row) } as usize;
+                    let hi = unsafe { *co.add(row + 1) } as usize;
+                    let m = hi - lo;
+                    let s = (unsafe { *data_ptrs.add(cu) } as *const u32).wrapping_add(lo);
+                    if m > 0 {
+                        unsafe { prefetch_t0(s) };
+                    }
+                    ring_src[j] = s;
+                    ring_m[j] = m;
+                }
+            }
+        }
+        for k in 0..len {
+            if k + PF_OFF < len {
+                let pc = unsafe { *ids.get_unchecked(k + PF_OFF) } >> 1;
+                if nulls == 0 || pc >= 0 {
+                    let cu = pc as usize;
+                    let prow = (unsafe { *offs.get_unchecked(k + PF_OFF) } >> 1) as usize;
+                    let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                    unsafe { prefetch_t0(co.add(prow)) };
+                    if no_validity == 0 {
+                        let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                        if !vp.is_null() {
+                            unsafe { prefetch_t0(vp.add(prow)) };
+                        }
+                    }
+                }
+            }
+            let slot = k & (PF_DATA - 1);
+            let m = ring_m[slot];
+            if m > 0 {
+                unsafe { copy_small_u32(ring_src[slot], dst.add(pos), m) };
+                pos += m;
+            }
+            if k + PF_DATA < len {
+                let c = unsafe { *ids.get_unchecked(k + PF_DATA) } >> 1;
+                let mut nm = 0usize;
+                if nulls == 0 || c >= 0 {
+                    let cu = c as usize;
+                    let row = (unsafe { *offs.get_unchecked(k + PF_DATA) } >> 1) as usize;
+                    let is_valid = if no_validity != 0 {
+                        true
+                    } else {
+                        let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                        vp.is_null() || unsafe { *vp.add(row) } != 0
+                    };
+                    if is_valid {
+                        let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                        let lo = unsafe { *co.add(row) } as usize;
+                        let hi = unsafe { *co.add(row + 1) } as usize;
+                        nm = hi - lo;
+                        let ns = (unsafe { *data_ptrs.add(cu) } as *const u32).wrapping_add(lo);
+                        if nm > 0 {
+                            unsafe { prefetch_t0(ns) };
+                        }
+                        ring_src[slot] = ns;
+                    }
+                }
+                ring_m[slot] = nm;
+            }
+        }
+    } else {
+        for k in 0..len {
             let c = ids[k] >> 1;
             if nulls == 0 || c >= 0 {
                 let cu = c as usize;
@@ -2618,6 +3166,98 @@ pub unsafe extern "C" fn osmk_gather_list_chunks_u64(
                 let src = (unsafe { *data_ptrs.add(c) } as *const u64).wrapping_add(lo);
                 unsafe { copy_small_u64(src, dst.add(pos), m) };
                 pos += m;
+            }
+        }
+    } else if len >= PF_DATA {
+        let mut ring_src = [std::ptr::null::<u64>(); PF_DATA];
+        let mut ring_m = [0usize; PF_DATA];
+        for j in 0..len.min(PF_OFF) {
+            let pc = unsafe { *ids.get_unchecked(j) } >> 1;
+            if nulls == 0 || pc >= 0 {
+                let cu = pc as usize;
+                let prow = (unsafe { *offs.get_unchecked(j) } >> 1) as usize;
+                let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                unsafe { prefetch_t0(co.add(prow)) };
+                if no_validity == 0 {
+                    let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                    if !vp.is_null() {
+                        unsafe { prefetch_t0(vp.add(prow)) };
+                    }
+                }
+            }
+        }
+        for j in 0..PF_DATA {
+            let c = unsafe { *ids.get_unchecked(j) } >> 1;
+            if nulls == 0 || c >= 0 {
+                let cu = c as usize;
+                let row = (unsafe { *offs.get_unchecked(j) } >> 1) as usize;
+                let is_valid = if no_validity != 0 {
+                    true
+                } else {
+                    let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                    vp.is_null() || unsafe { *vp.add(row) } != 0
+                };
+                if is_valid {
+                    let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                    let lo = unsafe { *co.add(row) } as usize;
+                    let hi = unsafe { *co.add(row + 1) } as usize;
+                    let m = hi - lo;
+                    let s = (unsafe { *data_ptrs.add(cu) } as *const u64).wrapping_add(lo);
+                    if m > 0 {
+                        unsafe { prefetch_t0(s) };
+                    }
+                    ring_src[j] = s;
+                    ring_m[j] = m;
+                }
+            }
+        }
+        for k in 0..len {
+            if k + PF_OFF < len {
+                let pc = unsafe { *ids.get_unchecked(k + PF_OFF) } >> 1;
+                if nulls == 0 || pc >= 0 {
+                    let cu = pc as usize;
+                    let prow = (unsafe { *offs.get_unchecked(k + PF_OFF) } >> 1) as usize;
+                    let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                    unsafe { prefetch_t0(co.add(prow)) };
+                    if no_validity == 0 {
+                        let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                        if !vp.is_null() {
+                            unsafe { prefetch_t0(vp.add(prow)) };
+                        }
+                    }
+                }
+            }
+            let slot = k & (PF_DATA - 1);
+            let m = ring_m[slot];
+            if m > 0 {
+                unsafe { copy_small_u64(ring_src[slot], dst.add(pos), m) };
+                pos += m;
+            }
+            if k + PF_DATA < len {
+                let c = unsafe { *ids.get_unchecked(k + PF_DATA) } >> 1;
+                let mut nm = 0usize;
+                if nulls == 0 || c >= 0 {
+                    let cu = c as usize;
+                    let row = (unsafe { *offs.get_unchecked(k + PF_DATA) } >> 1) as usize;
+                    let is_valid = if no_validity != 0 {
+                        true
+                    } else {
+                        let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                        vp.is_null() || unsafe { *vp.add(row) } != 0
+                    };
+                    if is_valid {
+                        let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                        let lo = unsafe { *co.add(row) } as usize;
+                        let hi = unsafe { *co.add(row + 1) } as usize;
+                        nm = hi - lo;
+                        let ns = (unsafe { *data_ptrs.add(cu) } as *const u64).wrapping_add(lo);
+                        if nm > 0 {
+                            unsafe { prefetch_t0(ns) };
+                        }
+                        ring_src[slot] = ns;
+                    }
+                }
+                ring_m[slot] = nm;
             }
         }
     } else {

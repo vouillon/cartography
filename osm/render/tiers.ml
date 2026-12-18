@@ -453,13 +453,13 @@ let deg v = float v *. 1e-7
 
 type shape = bool * int array * int array * int array * int array
 
-let of_multi_polygon (mp : Geom.Multi_polygon.t) : shape =
-  let xs, ys = Geom.Coords.to_arrays mp.coords in
-  (true, xs, ys, mp.rings, mp.polygons)
+let of_builder_polygon b : shape =
+  let xs, ys, rings, polygons = Geom.Builder.multi_polygon_arrays b in
+  (true, xs, ys, rings, polygons)
 
-let of_multi_line (ml : Geom.Multi_line.t) : shape =
-  let xs, ys = Geom.Coords.to_arrays ml.coords in
-  (false, xs, ys, ml.parts, [| 0 |])
+let of_builder_line b : shape =
+  let xs, ys, parts = Geom.Builder.multi_line_arrays b in
+  (false, xs, ys, parts, [| 0 |])
 
 let multi_polygon xs ys parts polygons =
   {
@@ -614,6 +614,26 @@ external rust_project_y_tagged : int array -> int array -> unit
   = "caml_osmg_project_y_tagged"
 [@@noalloc]
 
+external rust_unproj_y_tagged : int array -> int array -> unit
+  = "caml_osmg_unproj_y_tagged"
+[@@noalloc]
+
+external rust_unproj_y_tagged_sub :
+  int array -> int array -> (int[@untagged]) -> (int[@untagged]) -> unit
+  = "caml_osmg_unproj_y_tagged_sub_byte" "caml_osmg_unproj_y_tagged_sub"
+[@@noalloc]
+
+external rust_emit_ring_unproj_tagged :
+  int array ->
+  int array ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  int array ->
+  unit
+  = "caml_osmg_emit_ring_unproj_tagged_byte" "caml_osmg_emit_ring_unproj_tagged"
+[@@noalloc]
+
 external rust_project_grid_tagged :
   int array ->
   int array ->
@@ -624,8 +644,6 @@ external rust_project_grid_tagged :
   (float[@unboxed]) ->
   unit = "caml_osmg_project_grid_tagged_byte" "caml_osmg_project_grid_tagged"
 [@@noalloc]
-
-let unproj_y y = round_to_int (Mercator.lat_of_y (float y *. unit_m) *. 1e7)
 
 let snap_to g v =
   let h = g / 2 in
@@ -642,33 +660,34 @@ let ring_area xs ys a n =
   done;
   !s /. 2.
 
-let ring_area_indexed xs ys idx =
+let ring_area_indexed_off xs ys off idx =
   let n = Array.length idx in
   let s = ref 0. in
   for i = 0 to n - 1 do
     let j = if i = n - 1 then 0 else i + 1 in
-    let ii = Array.unsafe_get idx i and jj = Array.unsafe_get idx j in
+    let ii = off + Array.unsafe_get idx i
+    and jj = off + Array.unsafe_get idx j in
     let xi = Array.unsafe_get xs ii and yi = Array.unsafe_get ys ii in
     let xj = Array.unsafe_get xs jj and yj = Array.unsafe_get ys jj in
     s := !s +. ((float xi *. float yj) -. (float xj *. float yi))
   done;
   !s /. 2.
 
-(* The kept vertices of one part, in projected coordinates: [None] if it vanishes. *)
-let simplify_part ~tolerance ~snap ~ring px py =
-  let c = Geom.Coords.of_arrays px py in
+(* The kept vertices of one part [off .. off + len - 1], in projected coordinates:
+   [None] if it vanishes. *)
+let simplify_part_sub ~tolerance ~snap ~ring px py ~off ~len =
   let kept =
-    if ring then Simplify.ring ~small:Drop ~tolerance c
-    else Simplify.line ~tolerance c
+    if ring then Simplify.ring_arrays ~small:Drop ~tolerance px py ~off ~len
+    else Simplify.line_arrays ~tolerance px py ~off ~len
   in
   let nk = Array.length kept in
   if not snap then
     begin if ring then
-      if nk < 3 || ring_area_indexed px py kept =. 0. then None
+      if nk < 3 || ring_area_indexed_off px py off kept =. 0. then None
       else begin
         let xs = Array.make nk 0 and ys = Array.make nk 0 in
         for i = 0 to nk - 1 do
-          let idx = Array.unsafe_get kept i in
+          let idx = off + Array.unsafe_get kept i in
           Array.unsafe_set xs i (Array.unsafe_get px idx);
           Array.unsafe_set ys i (Array.unsafe_get py idx)
         done;
@@ -678,7 +697,7 @@ let simplify_part ~tolerance ~snap ~ring px py =
     else begin
       let xs = Array.make nk 0 and ys = Array.make nk 0 in
       for i = 0 to nk - 1 do
-        let idx = Array.unsafe_get kept i in
+        let idx = off + Array.unsafe_get kept i in
         Array.unsafe_set xs i (Array.unsafe_get px idx);
         Array.unsafe_set ys i (Array.unsafe_get py idx)
       done;
@@ -689,7 +708,7 @@ let simplify_part ~tolerance ~snap ~ring px py =
     let g = max 1 (int_of_float tolerance) in
     let ox = Grow_int.create_cap nk and oy = Grow_int.create_cap nk in
     for i = 0 to nk - 1 do
-      let idx = Array.unsafe_get kept i in
+      let idx = off + Array.unsafe_get kept i in
       let x = snap_to g (Array.unsafe_get px idx)
       and y = snap_to g (Array.unsafe_get py idx) in
       let n = Grow_int.length ox in
@@ -928,23 +947,18 @@ let grid_rounds = 32
 let simplify_polygon ?on_grid ?on_clean_grid (t : topo_stats) ~cls ~tolerance xs
     py parts r0 r1 =
   let nr = r1 - r0 in
-  let n_all = Array.length xs in
   let simplify_one k =
     let a = Array.unsafe_get parts (r0 + k)
     and e = Array.unsafe_get parts (r0 + k + 1) in
     let m = e - a in
     if m < 3 then [||]
     else
-      let rx, ry =
-        if a = 0 && m = n_all then (xs, py)
-        else (Array.sub xs a m, Array.sub py a m)
-      in
       let idx =
-        Simplify.ring ~small:Drop ~tolerance (Geom.Coords.of_arrays rx ry)
+        Simplify.ring_arrays ~small:Drop ~tolerance xs py ~off:a ~len:m
       in
       (* As simplify_part: a ring left with no area dropped. *)
       let n = Array.length idx in
-      if n < 3 || ring_area_indexed rx ry idx =. 0. then [||] else idx
+      if n < 3 || ring_area_indexed_off xs py a idx =. 0. then [||] else idx
   in
   let kept =
     if nr = 1 then [| simplify_one 0 |] else Array.init nr simplify_one
@@ -955,11 +969,7 @@ let simplify_polygon ?on_grid ?on_clean_grid (t : topo_stats) ~cls ~tolerance xs
     let emit_ring a idx =
       let n = Array.length idx in
       let rx = Array.make n 0 and ry = Array.make n 0 in
-      for i = 0 to n - 1 do
-        let v = a + Array.unsafe_get idx i in
-        Array.unsafe_set rx i (Array.unsafe_get xs v);
-        Array.unsafe_set ry i (unproj_y (Array.unsafe_get py v))
-      done;
+      rust_emit_ring_unproj_tagged xs py a idx rx ry;
       (rx, ry)
     in
     let live_arr, plain =
@@ -1010,9 +1020,7 @@ let simplify_polygon ?on_grid ?on_clean_grid (t : topo_stats) ~cls ~tolerance xs
               Array.blit py a qy starts.(j) (starts.(j + 1) - starts.(j)))
             live;
           let oy = Array.make n 0 in
-          for i = 0 to n - 1 do
-            Array.unsafe_set oy i (unproj_y (Array.unsafe_get qy i))
-          done;
+          rust_unproj_y_tagged qy oy;
           let w = (live, starts, n, px, qy, oy) in
           whole_cache := Some w;
           w
@@ -1171,12 +1179,7 @@ let simplify_fixes ?on_grid ?on_clean_grid ?topo ~tolerance ~snap
   let py = Array.make n_all 0 in
   rust_project_y_tagged ys py;
   let part a e ~ring =
-    let m = e - a in
-    let rx, ry =
-      if a = 0 && m = n_all then (xs, py)
-      else (Array.sub xs a m, Array.sub py a m)
-    in
-    simplify_part ~tolerance ~snap ~ring rx ry
+    simplify_part_sub ~tolerance ~snap ~ring xs py ~off:a ~len:(e - a)
   in
   let n_parts = Array.length parts - 1 in
   let n_polys = Array.length polygons - 1 in
@@ -1208,9 +1211,7 @@ let simplify_fixes ?on_grid ?on_clean_grid ?topo ~tolerance ~snap
           | Some (px, qy) ->
               let m = Array.length px in
               let oy = Array.make m 0 in
-              for i = 0 to m - 1 do
-                Array.unsafe_set oy i (unproj_y (Array.unsafe_get qy i))
-              done;
+              rust_unproj_y_tagged qy oy;
               Some ((true, px, oy, [| 0; m |], [| 0; 1 |]), []))
   end
   else if (not closed) && n_parts = 1 then begin
@@ -1222,9 +1223,7 @@ let simplify_fixes ?on_grid ?on_clean_grid ?topo ~tolerance ~snap
       | Some (px, qy) ->
           let m = Array.length px in
           let oy = Array.make m 0 in
-          for i = 0 to m - 1 do
-            Array.unsafe_set oy i (unproj_y (Array.unsafe_get qy i))
-          done;
+          rust_unproj_y_tagged qy oy;
           Some ((false, px, oy, [| 0; m |], [| 0 |]), [])
   end
   else begin
@@ -1242,11 +1241,8 @@ let simplify_fixes ?on_grid ?on_clean_grid ?topo ~tolerance ~snap
       let base = Grow_int.length ox in
       Grow_int.ensure ox (base + m);
       Grow_int.ensure oy (base + m);
-      let oxa = ox.Grow_int.a and oya = oy.Grow_int.a in
-      for i = 0 to m - 1 do
-        Array.unsafe_set oxa (base + i) (Array.unsafe_get px i);
-        Array.unsafe_set oya (base + i) (unproj_y (Array.unsafe_get qy i))
-      done;
+      Array.blit px 0 ox.Grow_int.a base m;
+      rust_unproj_y_tagged_sub qy oy.Grow_int.a base m;
       ox.Grow_int.n <- base + m;
       oy.Grow_int.n <- base + m;
       Grow_int.add oparts (base + m)
@@ -1494,6 +1490,141 @@ let clip_lines_shifted ~cell ~ox ~oy (lines : Geom.Coords.t list) =
     List.filter_map (fun key -> emit_cell key !(Int_tbl.find cells key)) keys
   end
 
+let shatter_lines_arrays ~cell ~ox ~oy ~i0 ~i1 ~j0 ~j1 closed xs ys parts =
+  let nparts = Array.length parts - 1 in
+  let width = i1 - i0 + 1 and height = j1 - j0 + 1 in
+  let pxs, pys, ppos, plen =
+    if closed then begin
+      let pxs = Array.make nparts [||] and pys = Array.make nparts [||] in
+      let ppos = Array.make nparts 0 and plen = Array.make nparts 0 in
+      for k = 0 to nparts - 1 do
+        let a = Array.unsafe_get parts k
+        and n = Array.unsafe_get parts (k + 1) - Array.unsafe_get parts k in
+        let rx = Array.make (n + 1) 0 and ry = Array.make (n + 1) 0 in
+        Array.blit xs a rx 0 n;
+        Array.blit ys a ry 0 n;
+        if n > 0 then begin
+          Array.unsafe_set rx n (Array.unsafe_get xs a);
+          Array.unsafe_set ry n (Array.unsafe_get ys a)
+        end;
+        Array.unsafe_set pxs k rx;
+        Array.unsafe_set pys k ry;
+        Array.unsafe_set plen k (n + 1)
+      done;
+      (pxs, pys, ppos, plen)
+    end
+    else begin
+      let pxs = Array.make nparts xs and pys = Array.make nparts ys in
+      let ppos = Array.make nparts 0 and plen = Array.make nparts 0 in
+      for k = 0 to nparts - 1 do
+        let a = Array.unsafe_get parts k
+        and e = Array.unsafe_get parts (k + 1) in
+        Array.unsafe_set ppos k a;
+        Array.unsafe_set plen k (e - a)
+      done;
+      (pxs, pys, ppos, plen)
+    end
+  in
+  let range cell a b lo hi =
+    (max lo (floor_div (a - 1) cell), min hi (floor_div b cell))
+  in
+  let b = Geom.Builder.create () in
+  let emit_cell key segs_rev =
+    let i = i0 + (key mod width) and j = j0 + (key / width) in
+    let r =
+      {
+        Clip.xmin = (i * cell) + ox;
+        xmax = ((i + 1) * cell) + ox;
+        ymin = (j * cell) + oy;
+        ymax = ((j + 1) * cell) + oy;
+      }
+    in
+    Geom.Builder.clear b;
+    let run k first last =
+      let lx = Array.unsafe_get pxs k
+      and ly = Array.unsafe_get pys k
+      and off = Array.unsafe_get ppos k in
+      Clip.line_arrays r lx ly ~pos:(off + first) ~len:(last - first + 2) b
+    in
+    let rec go k first last = function
+      | (k', s) :: rest when k' = k && s = last + 1 -> go k first s rest
+      | (k', s) :: rest ->
+          run k first last;
+          go k' s s rest
+      | [] -> run k first last
+    in
+    (match List.rev segs_rev with
+    | (k, s) :: rest -> go k s s rest
+    | [] -> ());
+    if Geom.Builder.num_parts b > 0 then Some (of_builder_line b, None)
+    else None
+  in
+  if width * height <= 64 then begin
+    let ncells = width * height in
+    let cells = Array.make ncells [] in
+    for k = 0 to nparts - 1 do
+      let lx = Array.unsafe_get pxs k
+      and ly = Array.unsafe_get pys k
+      and off = Array.unsafe_get ppos k
+      and n = Array.unsafe_get plen k in
+      for s = 0 to n - 2 do
+        let xa = Array.unsafe_get lx (off + s)
+        and ya = Array.unsafe_get ly (off + s) in
+        let xb = Array.unsafe_get lx (off + s + 1)
+        and yb = Array.unsafe_get ly (off + s + 1) in
+        let ia, ib = range cell (min xa xb - ox) (max xa xb - ox) i0 i1
+        and ja, jb = range cell (min ya yb - oy) (max ya yb - oy) j0 j1 in
+        for j = ja to jb do
+          let row_off = (j - j0) * width in
+          for i = ia to ib do
+            let key = row_off + (i - i0) in
+            Array.unsafe_set cells key ((k, s) :: Array.unsafe_get cells key)
+          done
+        done
+      done
+    done;
+    let out = ref [] in
+    for key = ncells - 1 downto 0 do
+      let segs = Array.unsafe_get cells key in
+      if not (List.is_empty segs) then
+        match emit_cell key segs with
+        | Some item -> out := item :: !out
+        | None -> ()
+    done;
+    !out
+  end
+  else begin
+    let module Int_tbl = Fast_int_tbl in
+    let cells = Int_tbl.create 64 in
+    for k = 0 to nparts - 1 do
+      let lx = Array.unsafe_get pxs k
+      and ly = Array.unsafe_get pys k
+      and off = Array.unsafe_get ppos k
+      and n = Array.unsafe_get plen k in
+      for s = 0 to n - 2 do
+        let xa = Array.unsafe_get lx (off + s)
+        and ya = Array.unsafe_get ly (off + s) in
+        let xb = Array.unsafe_get lx (off + s + 1)
+        and yb = Array.unsafe_get ly (off + s + 1) in
+        let ia, ib = range cell (min xa xb - ox) (max xa xb - ox) i0 i1
+        and ja, jb = range cell (min ya yb - oy) (max ya yb - oy) j0 j1 in
+        for j = ja to jb do
+          let row_off = (j - j0) * width in
+          for i = ia to ib do
+            let key = row_off + (i - i0) in
+            match Int_tbl.find_opt cells key with
+            | Some l -> l := (k, s) :: !l
+            | None -> Int_tbl.add cells key (ref [ (k, s) ])
+          done
+        done
+      done
+    done;
+    let keys =
+      List.sort Int.compare (Int_tbl.fold (fun key _ acc -> key :: acc) cells [])
+    in
+    List.filter_map (fun key -> emit_cell key !(Int_tbl.find cells key)) keys
+  end
+
 (* The pieces of a shape on the grid of [cell] units (shifted by [(ox, oy)]), or [None]
    when it lies in one cell. Pieces of polygons come with their cell and, per polygon of
    the piece, the polygon of the shape it was cut from. *)
@@ -1509,6 +1640,7 @@ let shatter_full ~cell ?(ox = 0) ?(oy = 0) ~outline_only
     let np = Geom.Multi_polygon.num_polygons mp in
     let nj = j1 - j0 + 1 and ni = i1 - i0 + 1 in
     let pieces = Array.make_matrix nj ni None in
+    let b = Geom.Builder.create () in
     if np = 1 then begin
       let poly0 = Geom.Multi_polygon.polygon mp 0 in
       let src0 = [| 0 |] in
@@ -1518,12 +1650,11 @@ let shatter_full ~cell ?(ox = 0) ?(oy = 0) ~outline_only
         for j = j0 to j1 do
           let ymin = (j * cell) + oy and ymax = ((j + 1) * cell) + oy in
           let r = { Clip.xmin; xmax; ymin; ymax } in
-          let b = Geom.Builder.create () in
+          Geom.Builder.clear b;
           if Clip.polygon_in_column r col b && Geom.Builder.num_polygons b > 0
           then
             pieces.(j - j0).(i - i0) <-
-              Some
-                (of_multi_polygon (Geom.Builder.multi_polygon b), Some (r, src0))
+              Some (of_builder_polygon b, Some (r, src0))
         done
       done
     end
@@ -1550,6 +1681,7 @@ let shatter_full ~cell ?(ox = 0) ?(oy = 0) ~outline_only
         Array.unsafe_set by0 p !ly0;
         Array.unsafe_set by1 p !ly1
       done;
+      let src = Grow_int.create () in
       for i = i0 to i1 do
         let xmin = (i * cell) + ox and xmax = ((i + 1) * cell) + ox in
         let cols_rev = ref [] in
@@ -1577,37 +1709,18 @@ let shatter_full ~cell ?(ox = 0) ?(oy = 0) ~outline_only
             for j = ja to jb do
               let ymin = (j * cell) + oy and ymax = ((j + 1) * cell) + oy in
               let r = { Clip.xmin; xmax; ymin; ymax } in
-              let b_ref = ref None and src_ref = ref None in
+              Geom.Builder.clear b;
+              src.Grow_int.n <- 0;
               List.iter
                 (fun (p, py0, py1, col) ->
-                  if py1 >= ymin && py0 <= ymax then begin
-                    let b =
-                      match !b_ref with
-                      | Some b -> b
-                      | None ->
-                          let b = Geom.Builder.create () in
-                          b_ref := Some b;
-                          b
-                    in
-                    if Clip.polygon_in_column r col b then
-                      let src =
-                        match !src_ref with
-                        | Some s -> s
-                        | None ->
-                            let s = Grow_int.create () in
-                            src_ref := Some s;
-                            s
-                      in
-                      Grow_int.add src p
-                  end)
+                  if py1 >= ymin && py0 <= ymax then
+                    if Clip.polygon_in_column r col b then Grow_int.add src p)
                 columns;
-              match (!b_ref, !src_ref) with
-              | Some b, Some src when Geom.Builder.num_polygons b > 0 ->
-                  pieces.(j - j0).(i - i0) <-
-                    Some
-                      ( of_multi_polygon (Geom.Builder.multi_polygon b),
-                        Some (r, Grow_int.to_array src) )
-              | _ -> ()
+              if Geom.Builder.num_polygons b > 0 then
+                pieces.(j - j0).(i - i0) <-
+                  Some
+                    ( of_builder_polygon b,
+                      Some (r, Array.sub src.Grow_int.a 0 src.Grow_int.n) )
             done
       done
     end;
@@ -1622,28 +1735,7 @@ let shatter_full ~cell ?(ox = 0) ?(oy = 0) ~outline_only
     done;
     Some !out
   end
-  else begin
-    let lines =
-      if closed then
-        List.init
-          (Array.length parts - 1)
-          (fun k ->
-            let a = parts.(k) and n = parts.(k + 1) - parts.(k) in
-            Geom.Coords.of_arrays
-              (Array.init (n + 1) (fun i -> xs.(a + (i mod n))))
-              (Array.init (n + 1) (fun i -> ys.(a + (i mod n)))))
-      else
-        let c = Geom.Coords.of_arrays xs ys in
-        List.init
-          (Array.length parts - 1)
-          (fun k ->
-            Geom.Coords.sub c ~pos:parts.(k) ~len:(parts.(k + 1) - parts.(k)))
-    in
-    Some
-      (List.map
-         (fun l -> (of_multi_line l, None))
-         (clip_lines_shifted ~cell ~ox ~oy lines))
-  end
+  else Some (shatter_lines_arrays ~cell ~ox ~oy ~i0 ~i1 ~j0 ~j1 closed xs ys parts)
 
 let clip_lines ~cell lines = clip_lines_shifted ~cell ~ox:0 ~oy:0 lines
 
