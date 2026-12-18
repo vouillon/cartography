@@ -462,38 +462,52 @@ let promote_to_offheap d =
     d.small_tail <- [||]
   end
 
-let append_offheap d s =
-  let slen = String.length s in
+(* Above 16 MiB, grow off-heap tail buffers by 1.25x instead of 2x so Planet-scale
+   dictionaries (~150M strings / ~4 GB text) avoid multi-GB doubling spikes while
+   staying O(N) amortized and preserving lock-free immutable [tail_buf] reads. *)
+let[@inline] grow_tail_cap ~min_cap ~threshold cur need =
+  let grown = if cur < threshold then 2 * cur else cur + (cur lsr 2) in
+  max need (max min_cap grown)
+
+let ensure_tail_cap d ~need_ends ~need_data =
   let tb = d.tail_buf in
   let cur_ends = A.dim tb.tends and cur_data = A.dim tb.tdata in
-  let need_ends = d.tail_size + 1 and need_data = d.tail_bytes + slen in
+  if need_ends > cur_ends || need_data > cur_data then begin
+    let tends =
+      if need_ends > cur_ends then begin
+        let cap =
+          grow_tail_cap ~min_cap:16 ~threshold:(2 lsl 20) cur_ends need_ends
+        in
+        let e = Engine_buffer.create Engine_buffer.int64 cap in
+        if d.tail_size > 0 then
+          A.blit (A.sub tb.tends 0 d.tail_size) (A.sub e 0 d.tail_size);
+        e
+      end
+      else tb.tends
+    in
+    let tdata =
+      if need_data > cur_data then begin
+        let cap =
+          grow_tail_cap ~min_cap:256 ~threshold:(16 lsl 20) cur_data need_data
+        in
+        let b = A.create Bigarray.char Bigarray.c_layout cap in
+        if d.tail_bytes > 0 then
+          A.blit (A.sub tb.tdata 0 d.tail_bytes) (A.sub b 0 d.tail_bytes);
+        b
+      end
+      else tb.tdata
+    in
+    let tb' = { tdata; tends } in
+    d.tail_buf <- tb';
+    tb'
+  end
+  else tb
+
+let append_offheap d s =
+  let slen = String.length s in
   let tb =
-    if need_ends > cur_ends || need_data > cur_data then begin
-      let tends =
-        if need_ends > cur_ends then begin
-          let cap = max need_ends (max 16 (2 * cur_ends)) in
-          let e = Engine_buffer.create Engine_buffer.int64 cap in
-          if d.tail_size > 0 then
-            A.blit (A.sub tb.tends 0 d.tail_size) (A.sub e 0 d.tail_size);
-          e
-        end
-        else tb.tends
-      in
-      let tdata =
-        if need_data > cur_data then begin
-          let cap = max need_data (max 256 (2 * cur_data)) in
-          let b = A.create Bigarray.char Bigarray.c_layout cap in
-          if d.tail_bytes > 0 then
-            A.blit (A.sub tb.tdata 0 d.tail_bytes) (A.sub b 0 d.tail_bytes);
-          b
-        end
-        else tb.tdata
-      in
-      let tb' = { tdata; tends } in
-      d.tail_buf <- tb';
-      tb'
-    end
-    else tb
+    ensure_tail_cap d ~need_ends:(d.tail_size + 1)
+      ~need_data:(d.tail_bytes + slen)
   in
   let o = d.tail_bytes in
   if slen > 0 then Engine_kernels.Active.blit_string_to_chars s tb.tdata ~dpos:o;
@@ -545,36 +559,9 @@ let rehash_slots d ix code =
   ix.slots <- slots
 
 let append_offheap_chars d (src : chars) ~pos ~len =
-  let tb = d.tail_buf in
-  let cur_ends = A.dim tb.tends and cur_data = A.dim tb.tdata in
-  let need_ends = d.tail_size + 1 and need_data = d.tail_bytes + len in
   let tb =
-    if need_ends > cur_ends || need_data > cur_data then begin
-      let tends =
-        if need_ends > cur_ends then begin
-          let cap = max need_ends (max 16 (2 * cur_ends)) in
-          let e = Engine_buffer.create Engine_buffer.int64 cap in
-          if d.tail_size > 0 then
-            A.blit (A.sub tb.tends 0 d.tail_size) (A.sub e 0 d.tail_size);
-          e
-        end
-        else tb.tends
-      in
-      let tdata =
-        if need_data > cur_data then begin
-          let cap = max need_data (max 256 (2 * cur_data)) in
-          let b = A.create Bigarray.char Bigarray.c_layout cap in
-          if d.tail_bytes > 0 then
-            A.blit (A.sub tb.tdata 0 d.tail_bytes) (A.sub b 0 d.tail_bytes);
-          b
-        end
-        else tb.tdata
-      in
-      let tb' = { tdata; tends } in
-      d.tail_buf <- tb';
-      tb'
-    end
-    else tb
+    ensure_tail_cap d ~need_ends:(d.tail_size + 1)
+      ~need_data:(d.tail_bytes + len)
   in
   let o = d.tail_bytes in
   if len > 0 then A.blit (A.sub src pos len) (A.sub tb.tdata o len);

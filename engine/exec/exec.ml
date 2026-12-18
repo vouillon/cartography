@@ -177,7 +177,8 @@ let chain ~batch_size ops (sink : Sink.t) =
 (* The row groups of [table] kept by the leading filters' zone maps, each read and run
    through the chain made by [make] (the chain's sink, and what to release when the
    task ends) in a pool task. *)
-let parallel_chunks ~batch_size ~scratch ~preds table columns make sink =
+let parallel_chunks ?(finish_piece = false) ~batch_size ~scratch ~preds table
+    columns make sink =
   let keep =
     Option.value (zone_filter table columns preds) ~default:(fun _ -> true)
   in
@@ -214,7 +215,8 @@ let parallel_chunks ~batch_size ~scratch ~preds table columns make sink =
             local.push
               { length = len; columns = Array.map sub cols; selection = None };
             pos := !pos + len
-          done);
+          done;
+          if finish_piece then local.finish ());
       (* Results waiting to be pushed are counted in the budget; [window_fn] caps
          the number of in-flight row groups to stay within ~1/3 of the budget. *)
       let bytes =
@@ -253,7 +255,7 @@ let parallel_scan ~batch_size ~scratch table columns ops sink =
    flight; a piece's input and output are counted in the budget until pushed. [abort]
    waits for the pieces in flight (before the stores they read are freed, when the
    query stops early or fails). *)
-let ordered_tasks ~scratch make (sink : Sink.t) =
+let ordered_tasks ?(finish_piece = false) ~scratch make (sink : Sink.t) =
   let chunk_rows = Settings.chunk_rows () in
   (* With a budget, pieces of long rows are cut smaller, so that the pieces in flight
      take a small part of it. *)
@@ -293,7 +295,8 @@ let ordered_tasks ~scratch make (sink : Sink.t) =
                 }
             in
             Fun.protect ~finally:release (fun () ->
-                List.iter local.push batches);
+                List.iter local.push batches;
+                if finish_piece then local.finish ());
             let out_bytes =
               List.fold_left
                 (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns)
@@ -672,9 +675,41 @@ and run_sequential ctx (p : Physical.t) sink =
         };
       ] )
     when Group_op.can_hash_agg sort_schema keys sort_keys aggs ->
-      run_ctx ctx raw
-        (Group_op.hash_group_by ~scratch:ctx.scratch ~batch_size sort_schema
-           keys aggs sink)
+      if Engine_pool.Pool.parallel () then begin
+        let partial_schema, final_aggs =
+          Group_op.hash_partial_spec sort_schema keys aggs
+        in
+        let final_sink =
+          Group_op.hash_group_by ~scratch:ctx.scratch ~batch_size partial_schema
+            [ 0 ] final_aggs sink
+        in
+        let make_partial s =
+          ( Group_op.partial_hash_group_by ~batch_size sort_schema keys aggs s,
+            ignore )
+        in
+        match fragment raw with
+        | Some (table, columns, ops) when Table.chunk_count table > 1 ->
+            parallel_chunks ~finish_piece:true ~batch_size ~scratch:ctx.scratch
+              ~preds:(leading ops) table columns
+              (fun s ->
+                let p, rel = make_partial s in
+                (chain ~batch_size ops p, rel))
+              final_sink
+        | _ -> (
+            let s, abort =
+              ordered_tasks ~finish_piece:true ~scratch:ctx.scratch make_partial
+                final_sink
+            in
+            try run_ctx ctx raw s
+            with e ->
+              let bt = Printexc.get_raw_backtrace () in
+              abort ();
+              Printexc.raise_with_backtrace e bt)
+      end
+      else
+        run_ctx ctx raw
+          (Group_op.hash_group_by ~scratch:ctx.scratch ~batch_size sort_schema
+             keys aggs sink)
   | Physical.Group_by { keys; aggs }, [ input ] ->
       let make ~prime sink =
         Group_op.group_by ~scratch:ctx.scratch ?prime ~batch_size input.schema

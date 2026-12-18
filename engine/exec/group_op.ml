@@ -1062,8 +1062,37 @@ let hash_int x =
   let h = x lxor (x lsr 30) * 0xbf58476d1ce4e5b land max_int in
   h lxor (h lsr 27)
 
-let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs
-    (sink : Sink.t) =
+let hash_partial_spec (schema : Schema.t) keys aggs =
+  let key_col = List.hd keys in
+  let kinds = Array.map (fun a -> Option.get (classify_agg a)) aggs in
+  let naggs = Array.length kinds in
+  let partial_schema =
+    Array.init (1 + naggs) (fun i ->
+        if i = 0 then schema.(key_col)
+        else
+          {
+            Schema.id = Schema.fresh_id ();
+            name = Printf.sprintf "_p%d" i;
+            ty = Type.Any Type.Int;
+            origin = None;
+            alias = None;
+          })
+  in
+  let final_aggs =
+    Array.mapi
+      (fun j k ->
+        let inp = Rexpr.Input (Type.Int, 1 + j) in
+        match k with
+        | HCount | HSum _ -> Rexpr.Any_agg (Rexpr.Sum inp)
+        | HXor _ -> Rexpr.Any_agg (Rexpr.Xor inp)
+        | HMin _ -> Rexpr.Any_agg (Rexpr.Min inp)
+        | HMax _ -> Rexpr.Any_agg (Rexpr.Max inp))
+      kinds
+  in
+  (partial_schema, final_aggs)
+
+let hash_group_by_impl ?scratch ~partial_only ~batch_size (schema : Schema.t)
+    keys aggs (sink : Sink.t) =
   let key_col = List.hd keys in
   let key_ty = schema.(key_col).Schema.ty in
   let is_string_key =
@@ -1072,7 +1101,10 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs
   let kinds = Array.map (fun a -> Option.get (classify_agg a)) aggs in
   let naggs = Array.length kinds in
   let max_groups =
-    if Budget.available () < 4 * 1024 * 1024 then 4096 else 65_536
+    if partial_only then
+      if Budget.available () < 4 * 1024 * 1024 then 2048 else 16_384
+    else if Budget.available () < 4 * 1024 * 1024 then 4096
+    else 65_536
   in
   let init_cap = 256 in
   let cap = ref init_cap in
@@ -1176,43 +1208,33 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs
     end
   in
   let ensure_fallback () =
-    match !fallback with
-    | Some s -> s
-    | None ->
-        let partial_schema =
-          Array.init (1 + naggs) (fun i ->
-              if i = 0 then schema.(key_col)
-              else
-                {
-                  Schema.id = Schema.fresh_id ();
-                  name = Printf.sprintf "_p%d" i;
-                  ty = Type.Any Type.Int;
-                  origin = None;
-                  alias = None;
-                })
-        in
-        let partial_types =
-          Array.map (fun (e : Schema.entry) -> e.ty) partial_schema
-        in
-        let final_aggs =
-          Array.mapi
-            (fun j k ->
-              let inp = Rexpr.Input (Type.Int, 1 + j) in
-              match k with
-              | HCount | HSum _ -> Rexpr.Any_agg (Rexpr.Sum inp)
-              | HXor _ -> Rexpr.Any_agg (Rexpr.Xor inp)
-              | HMin _ -> Rexpr.Any_agg (Rexpr.Min inp)
-              | HMax _ -> Rexpr.Any_agg (Rexpr.Max inp))
-            kinds
-        in
-        let final_gb =
-          group_by ~scratch ~batch_size partial_schema [ 0 ] final_aggs sink
-        in
-        let s =
-          Sort_op.sort ~batch_size ~scratch ~keys:[ 0 ] partial_types final_gb
-        in
-        fallback := Some s;
-        s
+    if partial_only then sink
+    else
+      match !fallback with
+      | Some s -> s
+      | None ->
+          let scratch = Option.get scratch in
+          let partial_schema, final_aggs =
+            hash_partial_spec schema keys aggs
+          in
+          let partial_types =
+            Array.map (fun (e : Schema.entry) -> e.ty) partial_schema
+          in
+          let make ~prime s =
+            group_by ~scratch ?prime ~batch_size partial_schema [ 0 ]
+              final_aggs s
+          in
+          let final_gb =
+            if Engine_pool.Pool.parallel () then
+              Chunked.sink ~scratch ~keys:[ 0 ] ~columns:[ 0 ] ~make sink
+            else make ~prime:None sink
+          in
+          let s =
+            Sort_op.sort ~batch_size ~scratch ~keys:[ 0 ] partial_types
+              final_gb
+          in
+          fallback := Some s;
+          s
   in
   let emit_gids (order : int array) (target : Sink.t) =
     let total = Array.length order in
@@ -1596,52 +1618,64 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs
       end
   in
   let finish () =
-    match !fallback with
-    | Some sort_sink ->
-        flush_to_fallback ();
-        sort_sink.finish ()
-    | None ->
-        let total = !ngroups in
-        if total > 0 then begin
-          let ng = !null_gid in
-          let non_null_n = if ng >= 0 then total - 1 else total in
-          let non_null = Array.make non_null_n 0 in
-          let idx = ref 0 in
-          for g = 0 to total - 1 do
-            if g <> ng then begin
-              Array.unsafe_set non_null !idx g;
-              incr idx
+    if partial_only then begin
+      flush_to_fallback ();
+      sink.finish ()
+    end
+    else
+      match !fallback with
+      | Some sort_sink ->
+          flush_to_fallback ();
+          sort_sink.finish ()
+      | None ->
+          let total = !ngroups in
+          if total > 0 then begin
+            let ng = !null_gid in
+            let non_null_n = if ng >= 0 then total - 1 else total in
+            let non_null = Array.make non_null_n 0 in
+            let idx = ref 0 in
+            for g = 0 to total - 1 do
+              if g <> ng then begin
+                Array.unsafe_set non_null !idx g;
+                incr idx
+              end
+            done;
+            let keys_arr = !g_keys in
+            if is_string_key then begin
+              let dict = Option.get !base_dict in
+              Array.sort
+                (fun a b ->
+                  Dict.compare dict
+                    (Array.unsafe_get keys_arr a)
+                    dict
+                    (Array.unsafe_get keys_arr b))
+                non_null
             end
-          done;
-          let keys_arr = !g_keys in
-          if is_string_key then begin
-            let dict = Option.get !base_dict in
-            Array.sort
-              (fun a b ->
-                Dict.compare dict
-                  (Array.unsafe_get keys_arr a)
-                  dict
-                  (Array.unsafe_get keys_arr b))
-              non_null
-          end
-          else
-            Array.sort
-              (fun a b ->
-                Int.compare
-                  (Array.unsafe_get keys_arr a)
-                  (Array.unsafe_get keys_arr b))
-              non_null;
-          let order =
-            if ng < 0 then non_null
-            else begin
-              let a = Array.make total 0 in
-              a.(0) <- ng;
-              Array.blit non_null 0 a 1 non_null_n;
-              a
-            end
-          in
-          emit_gids order sink
-        end;
-        sink.finish ()
+            else
+              Array.sort
+                (fun a b ->
+                  Int.compare
+                    (Array.unsafe_get keys_arr a)
+                    (Array.unsafe_get keys_arr b))
+                non_null;
+            let order =
+              if ng < 0 then non_null
+              else begin
+                let a = Array.make total 0 in
+                a.(0) <- ng;
+                Array.blit non_null 0 a 1 non_null_n;
+                a
+              end
+            in
+            emit_gids order sink
+          end;
+          sink.finish ()
   in
   { Sink.push; finish }
+
+let partial_hash_group_by ~batch_size schema keys aggs sink =
+  hash_group_by_impl ~partial_only:true ~batch_size schema keys aggs sink
+
+let hash_group_by ~scratch ~batch_size schema keys aggs sink =
+  hash_group_by_impl ~scratch ~partial_only:false ~batch_size schema keys aggs
+    sink

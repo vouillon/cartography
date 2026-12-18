@@ -20,6 +20,22 @@ val can_hash_agg :
     through {!hash_group_by} (single [int] or [string] key, associative scalar
     aggregates). *)
 
+val hash_partial_spec :
+  Schema.t -> int list -> Rexpr.any_agg array -> Schema.t * Rexpr.any_agg array
+(** [(partial_schema, final_aggs)] for decomposing a hash-aggregable [Group_by]
+    into per-chunk {!partial_hash_group_by} followed by {!hash_group_by}. *)
+
+val partial_hash_group_by :
+  batch_size:int ->
+  Schema.t ->
+  int list ->
+  Rexpr.any_agg array ->
+  Sink.t ->
+  Sink.t
+(** Per-chunk partial hash aggregation emitting unsorted partial rows matching
+    {!hash_partial_spec} directly to [sink] (flushing on cap/dict-change or
+    low reduction without sorting). *)
+
 val hash_group_by :
   scratch:Scratch.t ->
   batch_size:int ->
@@ -31,4 +47,5 @@ val hash_group_by :
 (** Hash aggregation with automatic spill-to-sort fallback: accumulates groups
     in an open-addressed table up to a bounded cap, emitting in exact sorted key
     order without sorting the input rows when cardinality fits, and flushing
-    partial aggregates into {!Sort_op.sort} + {!group_by} otherwise. *)
+    partial aggregates into {!Sort_op.sort} + {!Chunked.sink}/{!group_by}
+    otherwise. *)
