@@ -985,8 +985,8 @@ let with_ctx ?(batch_size = default_batch_size) (p : Physical.t) f =
           (* If this query moved substantial off-heap memory, run a major GC before
              malloc_trim so dead Bigarrays and unlinked Store mmaps are released
              promptly instead of lingering into the next stage. *)
-          if Budget.peak () > peak_before || Budget.peak () >= m / 2 then
-            Gc.major ();
+          if Budget.peak () >= m / 2 then Gc.full_major ()
+          else if Budget.peak () > peak_before then Gc.major ();
           ignore (malloc_trim () : bool)
       | None -> ())
     (fun () ->

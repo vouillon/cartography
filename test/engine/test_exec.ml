@@ -1105,8 +1105,64 @@ let multipass_merge_test =
                     (fun b -> actual := b :: !actual));
               let exp_rows = rows_of_batches (List.rev !expected)
               and act_rows = rows_of_batches (List.rev !actual) in
-              Array.for_all Fun.id freed
-              && List.compare (List.compare V.compare) exp_rows act_rows = 0)))
+              let ok_full =
+                Array.for_all Fun.id freed
+                && List.compare (List.compare V.compare) exp_rows act_rows = 0
+              in
+              (* Partial first pass: 10 runs with max_fan_in = 7 merges only 4 runs
+                 first, leaving 6 original runs untouched until the final pass. *)
+              let n2 = 10 in
+              let stores2 =
+                Array.init n2 (fun r ->
+                    let st = X.Store.create ~first_keys:[ 0 ] scratch types in
+                    let len = 30 in
+                    let kcol =
+                      C.of_list T.Int (List.init len (fun i -> (i / 2) + (r mod 3)))
+                    in
+                    let vcol =
+                      C.of_list T.Int (List.init len (fun i -> (r * 1000) + i))
+                    in
+                    X.Store.add_to_disk st [| C.Any kcol; C.Any vcol |];
+                    ignore (X.Store.chunk_count st : int);
+                    st)
+              in
+              let rows2 = n2 * 30 in
+              let sources2 () =
+                Array.map
+                  (fun st ->
+                    let done_ = ref false in
+                    X.Merge.source (fun () ->
+                        if !done_ then None
+                        else (
+                          done_ := true;
+                          Some (X.Store.read st 0))))
+                  stores2
+              in
+              let exp2 = ref [] in
+              X.Merge.merge ~batch_size:19 ~keys:[ 0 ] types (sources2 ())
+                (fun b -> exp2 := b :: !exp2);
+              let freed2 = Array.make n2 false in
+              let act2 = ref [] in
+              Fun.protect
+                ~finally:(fun () -> Array.iter X.Store.free stores2)
+                (fun () ->
+                  X.Sort_op.merge_runs ~max_fan_in:7
+                    ~on_run_done:(fun i ->
+                      freed2.(i) <- true;
+                      X.Store.free stores2.(i))
+                    ~batch_size:19 ~scratch ~keys:[ 0 ] ~rows:rows2
+                    ~bytes:(rows2 * 16) types
+                    (Array.map (X.Merge.run_of_store ~keys:[ 0 ]) stores2)
+                    sources2
+                    (fun b -> act2 := b :: !act2));
+              let ok_partial =
+                Array.for_all Fun.id freed2
+                && List.compare (List.compare V.compare)
+                     (rows_of_batches (List.rev !exp2))
+                     (rows_of_batches (List.rev !act2))
+                   = 0
+              in
+              ok_full && ok_partial)))
 
 (* Heavy-hitter equal-key ranges: both [Merge.parallel_merge] and in-memory parallel
    [Sort_op.sort] (1-key and 2-key Rust merge_drain* paths) split huge runs of equal keys

@@ -1713,12 +1713,13 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
     in
     let total_out_bytes = Atomic.make 0 in
     let width = Array.length left_types in
-    (* Size per-partition output chunks for bounded fan-in merge (at most 64 runs per pass)
-       so parallel final merge has <= 1 boundary chunk per active run within the budget. *)
+    (* Size per-partition output chunks to match [Sort_op.merge_runs]'s up-to-256 fan-in
+       so final merges stay single-pass whenever memory permits while keeping <= 1 boundary
+       chunk per active run within the budget. *)
     let out_chunk_bytes =
       if parts <= 1 then Store.disk_chunk_bytes
       else
-        let merge_fan_in = min parts 64 in
+        let merge_fan_in = min parts max_parts in
         min Store.disk_chunk_bytes
           (max (128 lsl 10) (budget / (4 * (d + 1) * merge_fan_in)))
     in

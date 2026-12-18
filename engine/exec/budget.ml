@@ -13,22 +13,23 @@ let has_credits = Atomic.make false
 let local_credit_key =
   Domain.DLS.new_key (fun () ->
       let c = Atomic.make 0 in
-      Mutex.protect credits_lock (fun () ->
-          credits := c :: !credits;
-          Atomic.set has_credits true);
+      Mutex.protect credits_lock (fun () -> credits := c :: !credits);
       c)
 
 let flush_all () =
-  if Atomic.get has_credits then begin
-    let list = Mutex.protect credits_lock (fun () -> !credits) in
-    let total = ref 0 in
-    List.iter
-      (fun c ->
-        let v = Atomic.get c in
-        if v > 0 then total := !total + Atomic.exchange c 0)
-      list;
-    if !total > 0 then ignore (Atomic.fetch_and_add reserved (- !total) : int)
-  end
+  if Atomic.get has_credits then
+    Mutex.protect credits_lock (fun () ->
+        if Atomic.get has_credits then begin
+          Atomic.set has_credits false;
+          let total = ref 0 in
+          List.iter
+            (fun c ->
+              let v = Atomic.get c in
+              if v > 0 then total := !total + Atomic.exchange c 0)
+            !credits;
+          if !total > 0 then
+            ignore (Atomic.fetch_and_add reserved (- !total) : int)
+        end)
 
 let[@inline] batch_cap () =
   match Settings.memory () with
@@ -70,8 +71,10 @@ let try_reserve n =
             else if Atomic.compare_and_set reserved r (r + want) then begin
               raise_peak (r + want);
               let extra = want - n in
-              if extra > 0 then
+              if extra > 0 then begin
                 ignore (Atomic.fetch_and_add (Domain.DLS.get local_credit_key) extra : int);
+                if not (Atomic.get has_credits) then Atomic.set has_credits true
+              end;
               true
             end
             else go ~flushed
@@ -119,7 +122,12 @@ let release n =
       let rec put () =
         let cur = Atomic.get c in
         if cur + n <= cap then
-          if Atomic.compare_and_set c cur (cur + n) then true else put ()
+          if Atomic.compare_and_set c cur (cur + n) then begin
+            if cur = 0 && not (Atomic.get has_credits) then
+              Atomic.set has_credits true;
+            true
+          end
+          else put ()
         else false
       in
       if not (put ()) then ignore (Atomic.fetch_and_add reserved (-n) : int)

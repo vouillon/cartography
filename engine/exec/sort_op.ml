@@ -816,10 +816,52 @@ let merge_single_pass ~batch_size ~scratch ~keys ~rows ~bytes types
       reserve w
   | _ -> serial ()
 
-(* Bounded fan-in multi-pass merge: when [Array.length runs] exceeds [fan_in] (8..64,
-   sized to keep merge cursors <= 1/8 of the memory budget), merges contiguous groups of
-   at most [fan_in] runs into temporary scratch stores, freeing consumed input stores
-   incrementally so peak disk usage stays near 1x and exact stability is preserved. *)
+(* Concatenate a small list of chunks (~1 MiB total) into one, preserving any dictionary
+   shared by all chunks (never mutating a shared dictionary). *)
+let concat_chunks (types : Type.any array) (chunks : Column.any array list) =
+  match chunks with
+  | [ c ] -> c
+  | _ ->
+      let chunks = Array.of_list chunks in
+      Array.mapi
+        (fun j (Type.Any ty) ->
+          let dicts =
+            Array.map
+              (fun (cols : Column.any array) ->
+                match cols.(j) with Column.Any c -> Column.dict c)
+              chunks
+          in
+          let dict =
+            if
+              Array.length dicts > 0
+              && Array.for_all
+                   (fun d ->
+                     match (d, dicts.(0)) with
+                     | Some a, Some b -> a == b
+                     | _ -> false)
+                   dicts
+            then dicts.(0)
+            else None
+          in
+          let total =
+            Array.fold_left (fun n c -> n + Store.columns_length c) 0 chunks
+          in
+          let b = Column.Builder.create ~capacity:total ?dict ty in
+          Array.iter
+            (fun (cols : Column.any array) ->
+              let c = Column.cast ty cols.(j) in
+              Column.Builder.append b c ~pos:0 ~len:(Column.length c))
+            chunks;
+          Column.Any (Column.Builder.finish b))
+        types
+
+(* Bounded fan-in multi-pass merge: when [Array.length runs] exceeds [fan_in] (8..256,
+   sized to keep [4 * (d + 1) * fan_in * avg_chunk_bytes <= budget]), iteratively merges
+   the smallest-row contiguous slice of runs needed to bring the count to a clean multiple
+   of [fan_in - 1] above [fan_in] (Knuth optimal partial first pass, preserving exact
+   stability). Emitted batches are coalesced to [Store.disk_chunk_bytes] and spilled in
+   parallel rather than written as tiny unbuffered chunks, and consumed input runs are
+   freed immediately to minimize peak scratch disk usage. *)
 let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes
     types (runs : Merge.run array) sources emit =
   let total_chunks =
@@ -828,84 +870,146 @@ let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes
   let avg_chunk_bytes =
     if total_chunks = 0 then 0 else max 4096 (bytes / total_chunks)
   in
+  let d = Engine_pool.Pool.domains () in
   let default_fan_in =
     match Settings.memory () with
-    | None -> 64
+    | None -> 256
     | Some m ->
-        if avg_chunk_bytes <= 0 then 64
-        else max 8 (min 64 (m / max 1 (8 * avg_chunk_bytes)))
+        if avg_chunk_bytes <= 0 then 256
+        else max 8 (min 256 (m / max 1 (4 * (d + 1) * avg_chunk_bytes)))
   in
   let fan_in = max 2 (Option.value max_fan_in ~default:default_fan_in) in
-  let rec multi_pass ~first_pass (cur_runs : Merge.run array)
-      (cur_stores : Store.t array option) cur_rows cur_bytes =
-    let nr = Array.length cur_runs in
-    if nr <= fan_in then begin
-      let srcs () =
-        if first_pass then sources ()
-        else Array.map Merge.source_of_run cur_runs
-      in
-      merge_single_pass ~batch_size ~scratch ~keys ~rows:cur_rows
-        ~bytes:cur_bytes types cur_runs srcs emit
-    end
-    else begin
-      let ng = (nr + fan_in - 1) / fan_in in
-      let next_stores = Array.make ng None in
-      let next_runs = ref [] in
-      let total_next_rows = ref 0 and total_next_bytes = ref 0 in
-      Fun.protect
-        ~finally:(fun () -> Array.iter (Option.iter Store.free) next_stores)
-        (fun () ->
-          for g = 0 to ng - 1 do
-            let lo = g * nr / ng and hi = (g + 1) * nr / ng in
-            let sub_runs = Array.sub cur_runs lo (hi - lo) in
-            let sub_rows =
-              Array.fold_left (fun acc r -> acc + Merge.run_rows r) 0 sub_runs
-            in
-            let sub_bytes =
-              if cur_rows > 0 then
-                max 1
-                  (Int64.to_int
-                     (Int64.div
-                        (Int64.mul (Int64.of_int cur_bytes)
-                           (Int64.of_int sub_rows))
-                        (Int64.of_int cur_rows)))
-              else max 1 (cur_bytes * (hi - lo) / nr)
-            in
-            let out_store = Store.create ~first_keys:keys scratch types in
-            next_stores.(g) <- Some out_store;
-            let sub_bytes_actual = ref 0 in
-            let sub_sources () = Array.map Merge.source_of_run sub_runs in
-            merge_single_pass ~batch_size ~scratch ~keys ~rows:sub_rows
-              ~bytes:sub_bytes types sub_runs sub_sources (fun (b : Batch.t) ->
-                sub_bytes_actual :=
-                  !sub_bytes_actual + Store.columns_bytes b.columns;
-                Store.add_to_disk out_store b.columns);
-            ignore (Store.chunk_count out_store : int);
-            total_next_rows := !total_next_rows + sub_rows;
-            total_next_bytes := !total_next_bytes + !sub_bytes_actual;
-            if first_pass then
-              Option.iter
-                (fun f ->
-                  for i = lo to hi - 1 do
-                    f i
-                  done)
-                on_run_done
-            else
-              Option.iter
-                (fun sts ->
-                  for i = lo to hi - 1 do
-                    Store.free sts.(i)
-                  done)
-                cur_stores;
-            next_runs := Merge.run_of_store ~keys out_store :: !next_runs
+  let nr0 = Array.length runs in
+  if nr0 <= fan_in then
+    merge_single_pass ~batch_size ~scratch ~keys ~rows ~bytes types runs sources
+      emit
+  else begin
+    let spill_thresh =
+      match Settings.memory () with
+      | Some m ->
+          min (64 lsl 20) (max (4 * Store.disk_chunk_bytes) (m / 16))
+      | None -> 64 lsl 20
+    in
+    let orig_idx = ref (Array.init nr0 (fun i -> i)) in
+    let owned : Store.t option array ref = ref (Array.make nr0 None) in
+    let cur_runs = ref runs in
+    let cur_rows = ref rows in
+    let cur_bytes = ref bytes in
+    let free_entry orig_i own_opt =
+      match own_opt with
+      | Some st -> Store.free st
+      | None ->
+          if orig_i >= 0 then Option.iter (fun f -> f orig_i) on_run_done
+    in
+    Fun.protect
+      ~finally:(fun () -> Array.iter (Option.iter Store.free) !owned)
+      (fun () ->
+        while Array.length !cur_runs > fan_in do
+          let rs = !cur_runs in
+          let nr = Array.length rs in
+          let excess = nr - fan_in in
+          let rem = excess mod (fan_in - 1) in
+          let k = if rem = 0 then fan_in else rem + 1 in
+          (* Pick the contiguous slice of length [k] with the fewest rows so we write
+             minimal intermediate data while keeping exact run-order stability. *)
+          let run_r = Array.map Merge.run_rows rs in
+          let win = ref 0 in
+          for i = 0 to k - 1 do
+            win := !win + Array.unsafe_get run_r i
           done;
-          let next_runs_arr = Array.of_list (List.rev !next_runs) in
-          let next_stores_arr = Array.map Option.get next_stores in
-          multi_pass ~first_pass:false next_runs_arr (Some next_stores_arr)
-            !total_next_rows !total_next_bytes)
-    end
-  in
-  multi_pass ~first_pass:true runs None rows bytes
+          let best_lo = ref 0 and best_rows = ref !win in
+          for lo = 1 to nr - k do
+            win :=
+              !win - Array.unsafe_get run_r (lo - 1)
+              + Array.unsafe_get run_r (lo + k - 1);
+            if !win < !best_rows then begin
+              best_rows := !win;
+              best_lo := lo
+            end
+          done;
+          let lo = !best_lo in
+          let sub_runs = Array.sub rs lo k in
+          let sub_rows = !best_rows in
+          let sub_bytes =
+            if !cur_rows > 0 then
+              max 1
+                (Int64.to_int
+                   (Int64.div
+                      (Int64.mul (Int64.of_int !cur_bytes)
+                         (Int64.of_int sub_rows))
+                      (Int64.of_int !cur_rows)))
+            else max 1 (!cur_bytes * k / nr)
+          in
+          let out_store = Store.create ~first_keys:keys scratch types in
+          let out_added = ref false in
+          let sub_bytes_actual = ref 0 in
+          Fun.protect
+            ~finally:(fun () -> if not !out_added then Store.free out_store)
+            (fun () ->
+              let buf = ref [] and buf_bytes = ref 0 in
+              let flush_buf () =
+                if not (List.is_empty !buf) then begin
+                  let chunk = concat_chunks types (List.rev !buf) in
+                  buf := [];
+                  buf_bytes := 0;
+                  Store.add_columns out_store chunk;
+                  if Store.memory_bytes out_store >= spill_thresh then
+                    Store.spill out_store
+                end
+              in
+              let sub_sources () = Array.map Merge.source_of_run sub_runs in
+              merge_single_pass ~batch_size ~scratch ~keys ~rows:sub_rows
+                ~bytes:sub_bytes types sub_runs sub_sources (fun (b : Batch.t) ->
+                  let cols = (Keys.compact b).columns in
+                  if Store.columns_length cols > 0 then begin
+                    let cb = Store.columns_bytes cols in
+                    sub_bytes_actual := !sub_bytes_actual + cb;
+                    buf := cols :: !buf;
+                    buf_bytes := !buf_bytes + cb;
+                    if !buf_bytes >= Store.disk_chunk_bytes then flush_buf ()
+                  end);
+              flush_buf ();
+              Store.spill out_store;
+              ignore (Store.chunk_count out_store : int);
+              let merged = Merge.run_of_store ~keys out_store in
+              let oi = !orig_idx and ow = !owned in
+              let new_nr = nr - k + 1 in
+              let next_rs =
+                Array.init new_nr (fun i ->
+                    if i < lo then rs.(i)
+                    else if i = lo then merged
+                    else rs.(i + k - 1))
+              in
+              let next_oi =
+                Array.init new_nr (fun i ->
+                    if i < lo then oi.(i)
+                    else if i = lo then -1
+                    else oi.(i + k - 1))
+              in
+              let next_ow =
+                Array.init new_nr (fun i ->
+                    if i < lo then ow.(i)
+                    else if i = lo then Some out_store
+                    else ow.(i + k - 1))
+              in
+              cur_runs := next_rs;
+              orig_idx := next_oi;
+              owned := next_ow;
+              out_added := true;
+              cur_bytes := max 1 (!cur_bytes - sub_bytes + !sub_bytes_actual);
+              for i = lo to lo + k - 1 do
+                free_entry oi.(i) ow.(i)
+              done)
+        done;
+        let final_rs = !cur_runs in
+        let final_sources () = Array.map Merge.source_of_run final_rs in
+        merge_single_pass ~batch_size ~scratch ~keys ~rows:!cur_rows
+          ~bytes:!cur_bytes types final_rs final_sources emit;
+        let oi = !orig_idx and ow = !owned in
+        for i = 0 to Array.length final_rs - 1 do
+          free_entry oi.(i) ow.(i)
+        done)
+  end
 
 let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
   (* [bytes]: reserved for the buffer and its sort; [data]: the buffer's own;

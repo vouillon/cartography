@@ -30,9 +30,10 @@ val merge_runs :
 (** [merge_runs ~batch_size ~scratch ~keys ~rows ~bytes types runs sources emit]:
     the sorted runs merged in order and passed to [emit] (stable: the earlier
     run first on equal keys). When [Array.length runs] exceeds the bounded
-    fan-in cap (default 8..64 chosen from the memory budget, or [max_fan_in]
+    fan-in cap (default 8..256 chosen from the memory budget, or [max_fan_in]
     when provided), runs are merged in contiguous stable multi-pass groups into
-    temporary scratch stores (invoking [on_run_done i] as soon as input run [i]
-    is consumed so its disk space can be freed incrementally). Each pass uses
+    temporary scratch stores (coalesced to [Store.disk_chunk_bytes], invoking
+    [on_run_done i] as soon as input run [i] is consumed so its disk space can
+    be freed incrementally). Each pass uses
     {!Merge.parallel_merge} when there are several ranges' worth of rows within
     the budget, else one loser tree. Same rows in the same order either way. *)
