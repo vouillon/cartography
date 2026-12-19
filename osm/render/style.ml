@@ -747,22 +747,24 @@ let class_defs =
         pattern ~min_zoom:14. ~z:10 (hex ~a:0.6 0x5e9a52)
           (grid Dots ~spacing:5. ~row:8. 2.);
       ];
-    (* Nature reserves and national parks (December 2026): a green band 6 px wide
+    (* Nature reserves and national parks (December 2026): a translucent green band
        inside their boundary (the rings' inside is on their left: outer rings
-       counter-clockwise, holes clockwise), from zoom 8, without a fill. Not
-       boundary=protected_area alone: it also marks cultural heritage (protect_class
-       22: the old town of Luxembourg), and the fast area classifier cannot exclude
-       values of a second key. *)
-    area "protected_area"
-      (any
-         [
-           is "boundary" [ "national_park" ]; is "leisure" [ "nature_reserve" ];
-         ])
-      [
-        stroke ~pass:Outline ~min_zoom:8. ~z:139
-          ~offset:{ ref_width = no_width; ref_k = 0.; px = 3. }
-          (hex ~a:0.3 0x3f8f45) (pixels 6.);
-      ];
+       counter-clockwise, holes clockwise), from zoom 8, without a fill. Width scales
+       with zoom (1.5 px at z8-10, ~3 px at z12, 6 px from z13) with offset = width/2
+       so small reserves stay crisp at low zoom. Not boundary=protected_area alone:
+       it also marks cultural heritage (protect_class 22: the old town of Luxembourg),
+       and the fast area classifier cannot exclude values of a second key. *)
+    (let w = { Map_pack.metres = 120.; min_px = 1.5; max_px = 6. } in
+     area "protected_area"
+       (any
+          [
+            is "boundary" [ "national_park" ]; is "leisure" [ "nature_reserve" ];
+          ])
+       [
+         stroke ~pass:Outline ~min_zoom:8. ~z:139
+           ~offset:{ ref_width = w; ref_k = 0.5; px = 0. }
+           (hex ~a:0.3 0x3f8f45) w;
+       ]);
   |]
   (* Roads with cycle lanes: classes of their own, last. *)
   |> Fun.flip Array.append

@@ -117,6 +117,41 @@ type fill_program = {
   f_depth : Js.number_t WebGL.uniformLocation Js.t;
 }
 
+let cov_vertex =
+  {|#version 300 es
+uniform float u_depth;
+void main() {
+  vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+  gl_Position = vec4(p, u_depth, 1.0);
+}
+|}
+
+let cov_fragment =
+  {|#version 300 es
+precision mediump float;
+uniform sampler2D u_cov;
+uniform vec4 u_colour;  // premultiplied
+out vec4 o_colour;
+void main() {
+  float c = texelFetch(u_cov, ivec2(gl_FragCoord.xy), 0).r;
+  if (c <= 0.0) discard;
+  o_colour = u_colour * c;
+}
+|}
+
+type cov_program = {
+  cp : WebGL.program Js.t;
+  c_depth : WebGL.clampf WebGL.uniformLocation Js.t;
+  c_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+}
+
+type cov_target = {
+  fbo : WebGL.framebuffer Js.t;
+  tex : WebGL.texture Js.t;
+  w : int;
+  h : int;
+}
+
 type multi_draw = {
   ext : Js.Unsafe.any;
   mp : WebGL.program Js.t;
@@ -192,6 +227,9 @@ type t = {
   manifest : Map_manifest.t;
   fp : fill_program;
   pat : pattern_program;
+  cov : cov_program;
+  blend_max : WebGL.blendMode;
+  mutable cov_target : cov_target option;
   depth : bool;
   multi_draw : multi_draw option;
   patterns : bool;  (** Pattern layers drawn (else left out). *)
@@ -332,6 +370,19 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       p_step1 = Gl.uniform gl pp.fp "u_step1";
     }
   in
+  let cov =
+    let cp =
+      Gl.program gl ~name:"chunk cov" ~vertex:cov_vertex ~fragment:cov_fragment
+    in
+    gl##useProgram cp;
+    gl##uniform1i (Gl.uniform gl cp "u_cov") 0;
+    {
+      cp;
+      c_depth = Gl.uniform gl cp "u_depth";
+      c_colour = Gl.uniform gl cp "u_colour";
+    }
+  in
+  let blend_max : WebGL.blendMode = Js.Unsafe.get gl "MAX" in
   (* Layering off is M6a's drawing: no bridge levels, and no arrows (a pack has none). *)
   let flat_layers =
     Array.to_list m.layers
@@ -413,6 +464,9 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     manifest = m;
     fp;
     pat;
+    cov;
+    blend_max;
+    cov_target = None;
     depth;
     multi_draw;
     patterns;
@@ -1013,6 +1067,51 @@ let free t c =
    road. *)
 let arrow_min_px ~dpr = if dpr >=. 2. then 4. else 5.
 
+let cov_white : Map_pack.colour = { r = 1.; g = 1.; b = 1.; a = 1. }
+
+let ensure_cov t bw bh =
+  match t.cov_target with
+  | Some ct when ct.w = bw && ct.h = bh -> Some ct
+  | prev ->
+      let gl = t.gl in
+      let fbo =
+        match prev with
+        | Some ct ->
+            gl##deleteTexture ct.tex;
+            ct.fbo
+        | None -> gl##createFramebuffer
+      in
+      let tex = gl##createTexture in
+      gl##activeTexture gl##._TEXTURE0;
+      gl##bindTexture gl##._TEXTURE_2D_ tex;
+      gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_MIN_FILTER_ gl##._NEAREST;
+      gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_MAG_FILTER_ gl##._NEAREST;
+      gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_WRAP_S_
+        gl##._CLAMP_TO_EDGE_;
+      gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_WRAP_T_
+        gl##._CLAMP_TO_EDGE_;
+      gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._R8_ bw bh;
+      gl##bindFramebuffer gl##._FRAMEBUFFER fbo;
+      gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
+        gl##._TEXTURE_2D_ tex 0;
+      let ok =
+        gl##checkFramebufferStatus gl##._FRAMEBUFFER
+        == gl##._FRAMEBUFFER_COMPLETE_
+      in
+      gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
+      gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
+      if ok then begin
+        let ct = { fbo; tex; w = bw; h = bh } in
+        t.cov_target <- Some ct;
+        Some ct
+      end
+      else begin
+        gl##deleteTexture tex;
+        gl##deleteFramebuffer fbo;
+        t.cov_target <- None;
+        None
+      end
+
 let draw ?labels ?relief t (cam : Camera.t) passes =
   let gl = t.gl and m = t.manifest in
   let bw = gl##.drawingBufferWidth and bh = gl##.drawingBufferHeight in
@@ -1393,6 +1492,30 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
                     *. cam.dpr /. 2.
                   in
+                  (* Translucent strokes (e.g. protected_area, fading strokes): accumulate
+                     union SDF coverage in an R8 FBO with gl.MAX so overlapping segments
+                     and vertex joins never stack alpha, then composite once at [z]. *)
+                  let translucent = colour.a <. 0.999 in
+                  let cov_ct = ref None in
+                  let begin_cov () =
+                    if translucent && Option.is_none !cov_ct then
+                      match ensure_cov t bw bh with
+                      | None -> ()
+                      | Some ct ->
+                          cov_ct := Some ct;
+                          current := `None;
+                          if n_opaque > 0 then gl##disable gl##._DEPTH_TEST_;
+                          gl##bindFramebuffer gl##._FRAMEBUFFER ct.fbo;
+                          gl##clearColor (Js.float 0.) (Js.float 0.)
+                            (Js.float 0.) (Js.float 0.);
+                          gl##clear gl##._COLOR_BUFFER_BIT_;
+                          gl##blendEquation t.blend_max
+                  in
+                  let seg_colour () =
+                    if Option.is_some !cov_ct then cov_white else colour
+                  and seg_depth () =
+                    if Option.is_some !cov_ct then 0. else z
+                  in
                   (* Beside the line (a cycle lane at a road's edge): device pixels to
                      its left. *)
                   let offset =
@@ -1435,12 +1558,14 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     match c.offset_tex with
                     | None -> ()
                     | Some (otex, owidth) ->
+                        begin_cov ();
                         use `Line;
                         Line_program.set_centre t.line cx cy;
                         (match (dash, c.distances) with
                         | Some _, Some (texture, width) ->
                             Line_program.bind_distances t.line ~texture ~width
                         | _ -> ());
+                        let sc = seg_colour () and sd = seg_depth () in
                         List.iter
                           (fun s ->
                             if s.s_wrapped then
@@ -1463,8 +1588,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                             in
                             Line_program.draw t.line ~butt:(butt l)
                               ~wrapped:s.s_wrapped ?arrows:(arrows l) ?dash
-                              ?offset ~depth:z ~first:s.s_first ~count:s.s_count
-                              ~colour ~half_width:half;
+                              ?offset ~depth:sd ~first:s.s_first
+                              ~count:s.s_count ~colour:sc ~half_width:half;
                             incr calls;
                             segments := !segments + s.s_count - 1)
                           slices
@@ -1487,6 +1612,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                               | Some _, Some slices ->
                                   draw_offset_slices c cx cy key slices
                               | _ ->
+                                  begin_cov ();
                                   use `Line;
                                   Line_program.bind_points t.line
                                     ~texture:c.texture ~width:c.width;
@@ -1503,9 +1629,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                     | _ -> None
                                   in
                                   Line_program.draw t.line ~butt:(butt l)
-                                    ?arrows:(arrows l) ?dash ?offset ~depth:z
-                                    ~first:gr.point_first ~count:gr.point_count
-                                    ~colour ~half_width:half;
+                                    ?arrows:(arrows l) ?dash ?offset
+                                    ~depth:(seg_depth ()) ~first:gr.point_first
+                                    ~count:gr.point_count ~colour:(seg_colour ())
+                                    ~half_width:half;
                                   incr calls;
                                   segments := !segments + gr.point_count - 1)
                           | _ -> ()
@@ -1540,6 +1667,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                             | _ -> ()
                           done;
                           if not (List.is_empty !ranges) then begin
+                            begin_cov ();
                             use `Line;
                             Line_program.bind_points t.line ~texture:c.texture
                               ~width:c.width;
@@ -1549,6 +1677,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                 Line_program.bind_distances t.line ~texture
                                   ~width
                             | _ -> ());
+                            let sc = seg_colour () and sd = seg_depth () in
                             List.iter
                               (fun (first, count, key) ->
                                 let dash =
@@ -1560,15 +1689,31 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                 (* Bridges end square, so that their casing does not cut
                                    across the road they continue. *)
                                 Line_program.draw t.line ~butt:(butt l)
-                                  ?arrows:(arrows l) ?dash ?offset ~depth:z
-                                  ~first ~count ~colour ~half_width:half;
+                                  ?arrows:(arrows l) ?dash ?offset ~depth:sd
+                                  ~first ~count ~colour:sc ~half_width:half;
                                 incr calls;
                                 segments := !segments + count - 1)
                               (List.rev !ranges)
                           end
                         end
                       end)
-                    chunks
+                    chunks;
+                  (match !cov_ct with
+                  | None -> ()
+                  | Some ct ->
+                      gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
+                      gl##blendEquation gl##._FUNC_ADD_;
+                      if n_opaque > 0 then gl##enable gl##._DEPTH_TEST_;
+                      gl##useProgram t.cov.cp;
+                      gl##bindVertexArray t.vao;
+                      gl##activeTexture gl##._TEXTURE0;
+                      gl##bindTexture gl##._TEXTURE_2D_ ct.tex;
+                      gl##uniform1f t.cov.c_depth (Js.float z);
+                      Line_program.set_colour gl t.cov.c_colour colour;
+                      gl##drawArrays gl##._TRIANGLES 0 3;
+                      gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
+                      current := `None;
+                      incr calls)
             end
           end
         done;
