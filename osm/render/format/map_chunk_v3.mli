@@ -85,6 +85,25 @@ val to_bytes_with : encode_rice_zigzag:(int array -> string) -> t -> bytes
 (** Like {!to_bytes}, using [encode_rice_zigzag] in place of
     {!Rice32.encode_zigzag} for the anchor and delta streams. *)
 
+val to_bytes_sub :
+  encode_rice_zigzag:(int array -> int -> string) ->
+  head:head ->
+  part_lens:int array ->
+  part_lens_len:int ->
+  multi_parts:(int * int) array ->
+  multi_parts_len:int ->
+  anchors:int array ->
+  anchors_len:int ->
+  deltas:int array ->
+  deltas_len:int ->
+  coded:coded ->
+  feat_info:int array ->
+  feat_id:int64 array ->
+  nf:int ->
+  bytes
+(** Like {!to_bytes_with}, encoding prefix slices of caller-owned reusable
+    arrays without allocating exact-sized intermediate copies. *)
+
 val read : Container.source -> t
 (** The whole chunk (prefix and tail, exactly) decoded, every check of §4.7
     made.

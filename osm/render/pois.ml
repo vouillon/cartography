@@ -722,14 +722,16 @@ let materialize ?(sort = true) db (t : Build.tables) =
   Q.scan table
   |> Q.select [ L.cls; L.text; L.osm_type ]
   |> Q.iter_batches (fun b ->
-      let cls = Batch.column b L.cls
-      and tx = Batch.column b L.text
-      and ty = Batch.column b L.osm_type in
+      let cls_v = Slice.Int.of_slice (Batch.column b L.cls)
+      and tx_c = Slice.String_codes.of_slice (Batch.column b L.text)
+      and ty_v = Slice.Int.of_slice (Batch.column b L.osm_type) in
+      let empty_code = Slice.String_codes.find_code tx_c "" in
       for i = 0 to Batch.length b - 1 do
-        let c = Slice.get cls i - Label_style.count in
+        let c = Slice.Int.get cls_v i - Label_style.count in
         per_r.(c) <- per_r.(c) + 1;
-        if String.length (Slice.get tx i) > 0 then per_nm.(c) <- per_nm.(c) + 1;
-        if Slice.get ty i <> 0 then per_ar.(c) <- per_ar.(c) + 1
+        if Slice.String_codes.code tx_c i <> empty_code then
+          per_nm.(c) <- per_nm.(c) + 1;
+        if Slice.Int.get ty_v i <> 0 then per_ar.(c) <- per_ar.(c) + 1
       done);
   let per =
     Array.init Poi_style.count (fun c -> (per_r.(c), per_nm.(c), per_ar.(c)))

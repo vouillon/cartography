@@ -384,6 +384,13 @@ let destroy_v3_slice (s : v3_slice) =
   if Bigarray.Array1.dim s.s_tris > 0 then
     ignore (Engine_buffer.try_destroy s.s_tris)
 
+type v3_slice_ref = { s : v3_slice; refs : int Atomic.t }
+
+let[@inline] retain_v3_slice (sr : v3_slice_ref) = Atomic.incr sr.refs
+
+let[@inline] release_v3_slice (sr : v3_slice_ref) =
+  if Atomic.fetch_and_add sr.refs (-1) = 1 then destroy_v3_slice sr.s
+
 let grow_i32_buf (a : Engine_buffer.int32s) used need =
   let cap = ref (max 16 (Bigarray.Array1.dim a)) in
   while !cap < need do
@@ -593,6 +600,13 @@ external rust_v3_pack_group_points_i32 :
 [@@noalloc]
 
 type encode_v3_scratch = {
+  mutable order : int array;
+  mutable anchors : int array;
+  mutable feat_info : int array;
+  mutable feat_id : int64 array;
+  mutable part_lens : int array;
+  mutable deltas : int array;
+  mutable multi_parts : (int * int) array;
   mutable at_buf : int array;
   mutable remap_buf : int array;
   pack_state : int array;
@@ -600,10 +614,33 @@ type encode_v3_scratch = {
 
 let encode_v3_scratch_key =
   Domain.DLS.new_key (fun () ->
-      { at_buf = [||]; remap_buf = [||]; pack_state = Array.make 3 0 })
+      {
+        order = [||];
+        anchors = [||];
+        feat_info = [||];
+        feat_id = [||];
+        part_lens = [||];
+        deltas = [||];
+        multi_parts = [||];
+        at_buf = [||];
+        remap_buf = [||];
+        pack_state = Array.make 3 0;
+      })
 
-let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats
-    (c : v3_chunk_buf) : Map_chunk_v3.t =
+let[@inline] ensure_int_scratch cur need =
+  if Array.length cur >= need then cur
+  else Array.make (max need (max 64 (2 * Array.length cur))) 0
+
+let[@inline] ensure_i64_scratch cur need =
+  if Array.length cur >= need then cur
+  else Array.make (max need (max 64 (2 * Array.length cur))) 0L
+
+let[@inline] ensure_mp_scratch cur need =
+  if Array.length cur >= need then cur
+  else Array.make (max need (max 16 (2 * Array.length cur))) (0, 0)
+
+let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
+    ~coded_stats (c : v3_chunk_buf) : Map_chunk_v3.head * int * bytes =
   let x0 = int_of_float bx0
   and y0 = int_of_float by0
   and x1 = int_of_float bx1
@@ -640,17 +677,26 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats
         sorted := false
     end
   done;
+  let scratch = Domain.DLS.get encode_v3_scratch_key in
   let order =
-    if !sorted then Array.init nf Fun.id
+    if !sorted then begin
+      let a = ensure_int_scratch scratch.order nf in
+      scratch.order <- a;
+      for i = 0 to nf - 1 do
+        Array.unsafe_set a i i
+      done;
+      a
+    end
     else if !can_pack then begin
-      let a = Array.make nf 0 in
+      let a = ensure_int_scratch scratch.order nf in
+      scratch.order <- a;
       for i = 0 to nf - 1 do
         Array.unsafe_set a i
           ((i32_get cm (o_cls + i) lsl 40)
           lor (i32_get cm (o_bucket + i) lsl 24)
           lor i)
       done;
-      Int_sort.sort a;
+      Int_sort.sort_range a 0 nf;
       for i = 0 to nf - 1 do
         Array.unsafe_set a i (Array.unsafe_get a i land 0xffffff)
       done;
@@ -742,12 +788,22 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats
     gi := g1
   done;
   let group_runs = List.rev !group_runs in
-  let anchors = Array.make (2 * nf) 0
-  and feat_info = Array.make nf 0
-  and feat_id = Array.make nf 0L in
-  let part_lens = Array.make !n_parts_tot 0 in
-  let deltas = Array.make (2 * (!n_stored_tot - nf)) 0 in
-  let multi_parts = Array.make !n_multi (0, 0) in
+  let anchors_len = 2 * nf in
+  let part_lens_len = !n_parts_tot in
+  let deltas_len = 2 * (!n_stored_tot - nf) in
+  let multi_parts_len = !n_multi in
+  let anchors = ensure_int_scratch scratch.anchors anchors_len in
+  scratch.anchors <- anchors;
+  let feat_info = ensure_int_scratch scratch.feat_info nf in
+  scratch.feat_info <- feat_info;
+  let feat_id = ensure_i64_scratch scratch.feat_id nf in
+  scratch.feat_id <- feat_id;
+  let part_lens = ensure_int_scratch scratch.part_lens part_lens_len in
+  scratch.part_lens <- part_lens;
+  let deltas = ensure_int_scratch scratch.deltas deltas_len in
+  scratch.deltas <- deltas;
+  let multi_parts = ensure_mp_scratch scratch.multi_parts multi_parts_len in
+  scratch.multi_parts <- multi_parts;
   let writer =
     Tri_codec.writer ~fast_walk_i32:rust_tri_fast_walk_i32
       ~encode_general_i32:rust_tri_encode_general_i32
@@ -755,7 +811,6 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats
   in
   let n_points = ref 0 and n_indices = ref 0 and fidx = ref 0 in
   let pl_idx = ref 0 and dl_idx = ref 0 and mp_idx = ref 0 in
-  let scratch = Domain.DLS.get encode_v3_scratch_key in
   let pack_state = scratch.pack_state in
   let groups =
     List.map
@@ -1057,27 +1112,36 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats
       group_runs
   in
   assert (!n_points = !total_points);
+  let head : Map_chunk_v3.head =
+    {
+      tier;
+      origin_x = float oxq *. quantum;
+      origin_y = float oyq *. quantum;
+      box;
+      quantum;
+      groups = Array.of_list groups;
+    }
+  in
+  let coded : Map_chunk_v3.coded =
+    { topology = Tri_codec.topology writer; bits = Tri_codec.bits writer }
+  in
+  let coded_bytes = String.length coded.topology + String.length coded.bits in
+  let bytes =
+    Map_chunk_v3.to_bytes_sub
+      ~encode_rice_zigzag:Engine_kernels.Active.rice32_encode_zigzag_len ~head
+      ~part_lens ~part_lens_len ~multi_parts ~multi_parts_len ~anchors
+      ~anchors_len ~deltas ~deltas_len ~coded ~feat_info ~feat_id ~nf
+  in
+  if Array.length scratch.order > 65536 then scratch.order <- [||];
+  if Array.length scratch.anchors > 131072 then scratch.anchors <- [||];
+  if Array.length scratch.feat_info > 65536 then scratch.feat_info <- [||];
+  if Array.length scratch.feat_id > 65536 then scratch.feat_id <- [||];
+  if Array.length scratch.part_lens > 65536 then scratch.part_lens <- [||];
+  if Array.length scratch.deltas > 131072 then scratch.deltas <- [||];
+  if Array.length scratch.multi_parts > 32768 then scratch.multi_parts <- [||];
   if Array.length scratch.at_buf > 65536 then scratch.at_buf <- [||];
   if Array.length scratch.remap_buf > 65536 then scratch.remap_buf <- [||];
-  {
-    Map_chunk_v3.head =
-      {
-        tier;
-        origin_x = float oxq *. quantum;
-        origin_y = float oyq *. quantum;
-        box;
-        quantum;
-        groups = Array.of_list groups;
-      };
-    part_lens;
-    multi_parts;
-    anchors;
-    deltas;
-    coded =
-      { topology = Tri_codec.topology writer; bits = Tri_codec.bits writer };
-    feat_info;
-    feat_id;
-  }
+  (head, coded_bytes, bytes)
 
 let encode ~tier ~bounds:(bx0, by0, bx1, by1) ~coded_stats features :
     Map_chunk.t =
@@ -2028,14 +2092,10 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 finish ())
           in
           if format_v3 then begin
-            let est_nf = ref 256
-            and est_v = ref 2048
-            and est_p = ref 512
-            and est_t = ref 2048 in
             let chunk_pool_lock = Mutex.create () in
             let chunk_buf_pool : v3_chunk_buf Stack.t = Stack.create () in
             let max_chunk_pool = (2 * Engine_pool.Pool.domains ()) + 2 in
-            let acquire_chunk_buf () =
+            let acquire_chunk_buf ~nf ~v ~p ~t =
               match
                 Mutex.protect chunk_pool_lock (fun () ->
                     if Stack.is_empty chunk_buf_pool then None
@@ -2043,8 +2103,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
               with
               | Some c -> c
               | None ->
-                  new_v3_chunk_buf ~nf_cap:!est_nf ~v_cap:!est_v ~p_cap:!est_p
-                    ~t_cap:!est_t
+                  new_v3_chunk_buf ~nf_cap:(max 256 nf) ~v_cap:(max 2048 v)
+                    ~p_cap:(max 512 p) ~t_cap:(max 2048 t)
             in
             let release_chunk_buf (c : v3_chunk_buf) =
               if
@@ -2066,79 +2126,102 @@ let build ?(options = default_options) db tables ~manifest ~data =
               end
               else destroy_v3_chunk_buf c
             in
-            let cur_chunk = ref (acquire_chunk_buf ()) in
+            let pending_runs : (v3_slice_ref * int * int) list ref = ref [] in
             let pending_nf = ref 0 in
             let emit_v3 () =
               if !pending_nf > 0 then begin
-                let chunk_buf = !cur_chunk in
+                let runs = List.rev !pending_runs in
                 let bounds = !pending_box in
-                est_nf :=
-                  max 256
-                    (min 32768 (chunk_buf.c_nf + (chunk_buf.c_nf lsr 3) + 16));
-                est_v :=
-                  max 2048
-                    (min 131072
-                       (chunk_buf.c_v_len + (chunk_buf.c_v_len lsr 3) + 64));
-                est_p :=
-                  max 512
-                    (min 65536
-                       (chunk_buf.c_p_len + (chunk_buf.c_p_len lsr 3) + 32));
-                est_t :=
-                  max 2048
-                    (min 262144
-                       (chunk_buf.c_t_len + (chunk_buf.c_t_len lsr 3) + 64));
-                cur_chunk := acquire_chunk_buf ();
+                let p =
+                  Engine_pool.Pool.async (fun () ->
+                      let cs =
+                        {
+                          coded = 0;
+                          explicit =
+                            Array.make (List.length Tri_codec.failures) 0;
+                        }
+                      in
+                      let chunk_buf =
+                        Fun.protect
+                          ~finally:(fun () ->
+                            List.iter
+                              (fun (sr, _, _) -> release_v3_slice sr)
+                              runs)
+                          (fun () ->
+                            let tot_nf = ref 0
+                            and tot_v = ref 0
+                            and tot_p = ref 0
+                            and tot_t = ref 0 in
+                            List.iter
+                              (fun (sr, k0, k1) ->
+                                let s = sr.s in
+                                let ss = s.s_stride and sm = s.s_meta in
+                                tot_nf := !tot_nf + (k1 - k0);
+                                tot_v :=
+                                  !tot_v
+                                  + (i32_get sm ((5 * ss) + k1)
+                                    - i32_get sm ((5 * ss) + k0));
+                                tot_p :=
+                                  !tot_p
+                                  + (i32_get sm ((6 * ss) + k1)
+                                    - i32_get sm ((6 * ss) + k0));
+                                tot_t :=
+                                  !tot_t
+                                  + (i32_get sm ((7 * ss) + k1)
+                                    - i32_get sm ((7 * ss) + k0)))
+                              runs;
+                            let buf =
+                              acquire_chunk_buf ~nf:!tot_nf ~v:!tot_v ~p:!tot_p
+                                ~t:!tot_t
+                            in
+                            try
+                              List.iter
+                                (fun (sr, k0, k1) ->
+                                  append_slice_run buf sr.s k0 k1)
+                                runs;
+                              buf
+                            with exn ->
+                              release_chunk_buf buf;
+                              raise exn)
+                      in
+                      let h, coded_bytes, bytes =
+                        Fun.protect
+                          ~finally:(fun () -> release_chunk_buf chunk_buf)
+                          (fun () ->
+                            encode_v3_flat_to_bytes ~tier:index
+                              ~quantum:(v3_quantum index) ~bounds
+                              ~coded_stats:cs chunk_buf)
+                      in
+                      let counts =
+                        ( Map_chunk_v3.points h,
+                          Map_chunk_v3.features h,
+                          Map_chunk_v3.index_count h / 3,
+                          coded_bytes )
+                      in
+                      let s = Bytes.unsafe_to_string bytes in
+                      let prefix =
+                        Map_chunk_v3.geometry_length
+                          (Map_format.Container.source_of_string s)
+                      in
+                      let hashes =
+                        ( Map_digest.substring content_hash s ~pos:0 ~len:prefix,
+                          Map_digest.substring content_hash s ~pos:prefix
+                            ~len:(String.length s - prefix) )
+                      in
+                      (counts, bytes, prefix, h.box, hashes, cs))
+                in
+                Queue.push p in_flight;
+                pending_runs := [];
                 pending_nf := 0;
                 pending_bytes := 0;
                 pending_points := 0;
-                Queue.push
-                  (Engine_pool.Pool.async (fun () ->
-                       let cs =
-                         {
-                           coded = 0;
-                           explicit =
-                             Array.make (List.length Tri_codec.failures) 0;
-                         }
-                       in
-                       let v3 =
-                         Fun.protect
-                           ~finally:(fun () -> release_chunk_buf chunk_buf)
-                           (fun () ->
-                             encode_v3_flat ~tier:index
-                               ~quantum:(v3_quantum index) ~bounds
-                               ~coded_stats:cs chunk_buf)
-                       in
-                       let h = v3.head in
-                       let counts =
-                         ( Map_chunk_v3.points h,
-                           Map_chunk_v3.features h,
-                           Map_chunk_v3.index_count h / 3,
-                           String.length v3.coded.topology
-                           + String.length v3.coded.bits )
-                       in
-                       let bytes =
-                         Map_chunk_v3.to_bytes_with
-                           ~encode_rice_zigzag:
-                             Engine_kernels.Active.rice32_encode_zigzag v3
-                       in
-                       let s = Bytes.unsafe_to_string bytes in
-                       let prefix =
-                         Map_chunk_v3.geometry_length
-                           (Map_format.Container.source_of_string s)
-                       in
-                       let hashes =
-                         ( Map_digest.substring content_hash s ~pos:0 ~len:prefix,
-                           Map_digest.substring content_hash s ~pos:prefix
-                             ~len:(String.length s - prefix) )
-                       in
-                       (counts, bytes, prefix, h.box, hashes, cs)))
-                  in_flight;
                 drain_to (2 * Engine_pool.Pool.domains ())
               end
             in
             let consume_slice_v3 (s : v3_slice) =
+              let sr = { s; refs = Atomic.make 1 } in
               Fun.protect
-                ~finally:(fun () -> destroy_v3_slice s)
+                ~finally:(fun () -> release_v3_slice sr)
                 (fun () ->
                   let sn = s.sn and ss = s.s_stride and sm = s.s_meta in
                   let o_pts = 3 * ss and o_bytes = 4 * ss in
@@ -2170,8 +2253,10 @@ let build ?(options = default_options) db tables ~manifest ~data =
                           else false
                       in
                       if cut then begin
-                        if k > !run_start then
-                          append_slice_run !cur_chunk s !run_start k;
+                        if k > !run_start then begin
+                          retain_v3_slice sr;
+                          pending_runs := (sr, !run_start, k) :: !pending_runs
+                        end;
                         emit_v3 ();
                         run_start := k
                       end
@@ -2185,8 +2270,10 @@ let build ?(options = default_options) db tables ~manifest ~data =
                     pending_bytes := !pending_bytes + fb;
                     pending_points := !pending_points + pts
                   done;
-                  if sn > !run_start then
-                    append_slice_run !cur_chunk s !run_start sn)
+                  if sn > !run_start then begin
+                    retain_v3_slice sr;
+                    pending_runs := (sr, !run_start, sn) :: !pending_runs
+                  end)
             in
             Fun.protect
               ~finally:(fun () ->
@@ -2194,7 +2281,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   let p = Queue.pop in_flight in
                   try ignore (Engine_pool.Pool.await p) with _ -> ()
                 done;
-                destroy_v3_chunk_buf !cur_chunk;
+                List.iter (fun (sr, _, _) -> release_v3_slice sr) !pending_runs;
+                pending_runs := [];
                 Mutex.protect chunk_pool_lock (fun () ->
                     while not (Stack.is_empty chunk_buf_pool) do
                       destroy_v3_chunk_buf (Stack.pop chunk_buf_pool)

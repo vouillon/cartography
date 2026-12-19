@@ -2605,6 +2605,21 @@ value caml_osmk_rice32_encode_zigzag(value values)
   return res;
 }
 
+value caml_osmk_rice32_encode_zigzag_len(value values, value v_len)
+{
+  intnat n = Long_val(v_len);
+  if (n < 0 || (uintptr_t)n > Wosize_val(values))
+    caml_invalid_argument("rice32_encode_zigzag_len");
+  const uint8_t *ptr = NULL;
+  intptr_t out_len = osmk_rice32_encode_zigzag((const int64_t *)Op_val(values), (uintptr_t)n, &ptr);
+  if (out_len == -2)
+    caml_invalid_argument("Bp32.zigzag32: outside the i32 range");
+  value res = caml_alloc_string((mlsize_t)out_len);
+  if (out_len > 0)
+    memcpy(Bytes_val(res), ptr, (size_t)out_len);
+  return res;
+}
+
 extern void osmk_dict_probe_batch(
     const uint8_t *base_data, const int64_t *base_ends, uintptr_t base_n,
     const uint8_t *tail_data, const int64_t *tail_ends,

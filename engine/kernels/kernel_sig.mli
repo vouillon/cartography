@@ -1129,6 +1129,9 @@ module type S = sig
   (** Zigzag + blocked Rice32 encoder bit-exact with
       [Map_format.Rice32.encode_zigzag]. *)
 
+  val rice32_encode_zigzag_len : int array -> int -> string
+  (** Like {!rice32_encode_zigzag}, encoding [values.(0 .. len - 1)]. *)
+
   val dict_probe_batch :
     base_data:
       (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->

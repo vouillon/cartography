@@ -35,8 +35,8 @@ let check_value v =
   if v < 0 || (wide_ints && v lsr 32 <> 0) then
     invalid_arg "Bp32.encode: value outside 0 .. 2^32 - 1"
 
-let encode values =
-  let n = Array.length values in
+let encode_len values n =
+  if n < 0 || n > Array.length values then invalid_arg "Bp32.encode_len";
   (* At most a header byte per block and 4 bytes per value. *)
   let out = Bytes.create ((4 * n) + ((n + 31) / 32)) in
   let pos = ref 0 in
@@ -91,6 +91,8 @@ let encode values =
     first := !first + m
   done;
   Bytes.sub_string out 0 !pos
+
+let encode values = encode_len values (Array.length values)
 
 (* Unpacks [n] values of width [bw] from [s] at [src] into [out] from [dst], with the
    int accumulator ([bw <= fast_bits]); checks the padding bits. *)
@@ -246,20 +248,23 @@ let get_uleb_int s ~pos =
     fail "uleb128 value %Lu too large" v;
   Int64.to_int v
 
-let encode_rle3 values =
-  let out = Buffer.create (Array.length values) in
+let encode_rle3_len values n =
+  if n < 0 || n > Array.length values then invalid_arg "Bp32.encode_rle3_len";
+  let out = Buffer.create n in
   let i = ref 0 in
-  while !i < Array.length values do
-    let v = values.(!i) in
+  while !i < n do
+    let v = Array.unsafe_get values !i in
     if v < 0 || v > 7 then invalid_arg "Bp32.encode_rle3: value outside 0..7";
     let j = ref (!i + 1) in
-    while !j < Array.length values && values.(!j) = v && !j - !i < 32 do
+    while !j < n && Array.unsafe_get values !j = v && !j - !i < 32 do
       incr j
     done;
     Buffer.add_char out (Char.chr ((v lsl 5) lor (!j - !i - 1)));
     i := !j
   done;
   Buffer.contents out
+
+let encode_rle3 values = encode_rle3_len values (Array.length values)
 
 let decode_rle3 s ~count =
   if count < 0 then invalid_arg "Bp32.decode_rle3: negative count";
@@ -281,15 +286,19 @@ let zigzag64 d = Int64.logxor (Int64.shift_left d 1) (Int64.shift_right d 63)
 let unzigzag64 z =
   Int64.logxor (Int64.shift_right_logical z 1) (Int64.neg (Int64.logand z 1L))
 
-let encode_deltas64 values =
-  let out = Buffer.create (Array.length values * 2) in
+let encode_deltas64_len values n =
+  if n < 0 || n > Array.length values then
+    invalid_arg "Bp32.encode_deltas64_len";
+  let out = Buffer.create (n * 2) in
   let last = ref 0L in
-  Array.iter
-    (fun id ->
-      put_uleb128 out (zigzag64 (Int64.sub id !last));
-      last := id)
-    values;
+  for i = 0 to n - 1 do
+    let id = Array.unsafe_get values i in
+    put_uleb128 out (zigzag64 (Int64.sub id !last));
+    last := id
+  done;
   Buffer.contents out
+
+let encode_deltas64 values = encode_deltas64_len values (Array.length values)
 
 let decode_deltas64 s ~count =
   if count < 0 then invalid_arg "Bp32.decode_deltas64: negative count";
@@ -307,17 +316,22 @@ let decode_deltas64 s ~count =
   if !pos <> String.length s then fail "trailing feature id bytes";
   out
 
-let encode_multi_parts entries =
-  let out = Buffer.create (Array.length entries * 2) and previous = ref 0 in
-  Array.iteri
-    (fun k (feature, extra) ->
-      if feature < 0 || (k > 0 && feature <= !previous) || extra < 1 then
-        invalid_arg "Bp32.encode_multi_parts: invalid entry";
-      put_uleb_int out (feature - !previous);
-      put_uleb_int out extra;
-      previous := feature)
-    entries;
+let encode_multi_parts_len entries n =
+  if n < 0 || n > Array.length entries then
+    invalid_arg "Bp32.encode_multi_parts_len";
+  let out = Buffer.create (n * 2) and previous = ref 0 in
+  for k = 0 to n - 1 do
+    let feature, extra = Array.unsafe_get entries k in
+    if feature < 0 || (k > 0 && feature <= !previous) || extra < 1 then
+      invalid_arg "Bp32.encode_multi_parts: invalid entry";
+    put_uleb_int out (feature - !previous);
+    put_uleb_int out extra;
+    previous := feature
+  done;
   Buffer.contents out
+
+let encode_multi_parts entries =
+  encode_multi_parts_len entries (Array.length entries)
 
 let decode_multi_parts s =
   let pos = ref 0 and previous = ref 0 and first = ref true and out = ref [] in

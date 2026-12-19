@@ -129,33 +129,32 @@ let check_groups groups =
       add nf g.feature_count)
     groups
 
-(* Per feature, its extra parts (§4.7.4). *)
-let extra_parts multi_parts nf =
+(* Per feature, its extra parts (§4.7.4), over [multi_parts.(0 .. mp_len - 1)]. *)
+let extra_parts_len multi_parts mp_len nf =
   let a = Array.make nf 0 and previous = ref (-1) in
-  Array.iter
-    (fun (i, extra) ->
-      if i <= !previous || i >= nf || extra < 1 then
-        fail "invalid multi_parts entry (%d, %d)" i extra;
-      a.(i) <- extra;
-      previous := i)
-    multi_parts;
+  for k = 0 to mp_len - 1 do
+    let i, extra = Array.unsafe_get multi_parts k in
+    if i <= !previous || i >= nf || extra < 1 then
+      fail "invalid multi_parts entry (%d, %d)" i extra;
+    a.(i) <- extra;
+    previous := i
+  done;
   a
 
 (* §4.7.5: the parts of every group, their lengths and the unpacked point counts. The
    number of stored vertices. *)
-let check_parts groups extra part_lens =
+let check_parts_len groups extra part_lens np =
   let part = ref 0 and stored = ref 0 in
-  let np = Array.length part_lens in
   Array.iteri
     (fun k g ->
       let unpacked = ref 0
       and min_len = min_part g.layout
       and add = layout_extra g.layout in
       for f = g.feature_first to g.feature_first + g.feature_count - 1 do
-        let n = 1 + extra.(f) in
+        let n = match extra with None -> 1 | Some e -> 1 + e.(f) in
         if n > np - !part then fail "group %d: parts beyond part_lens" k;
         for p = !part to !part + n - 1 do
-          let l = part_lens.(p) in
+          let l = Array.unsafe_get part_lens p in
           if l < min_len then fail "feature %d: part of %d vertices" f l;
           unpacked := !unpacked + l + add;
           stored := !stored + l
@@ -175,35 +174,61 @@ let has_metadata t =
   || Array.length t.feat_id > 0
   || features t.head = 0
 
+let check_geometry_sub ~head ~part_lens ~part_lens_len ~multi_parts
+    ~multi_parts_len ~anchors_len ~deltas_len =
+  check_header head;
+  check_groups head.groups;
+  let nf = features head in
+  if anchors_len <> 2 * nf then
+    fail "anchors: %d values for %d features" anchors_len nf;
+  let extra, parts =
+    if multi_parts_len = 0 then (None, nf)
+    else
+      let e = extra_parts_len multi_parts multi_parts_len nf in
+      (Some e, Array.fold_left ( + ) nf e)
+  in
+  if part_lens_len <> parts then
+    fail "part_lens: %d values for %d parts" part_lens_len parts;
+  let stored = check_parts_len head.groups extra part_lens part_lens_len in
+  if deltas_len <> 2 * (stored - nf) then
+    fail "deltas: %d values for %d" deltas_len (2 * (stored - nf))
+
 let check_geometry t =
-  let h = t.head in
-  check_header h;
-  check_groups h.groups;
-  let nf = features h in
-  if Array.length t.anchors <> 2 * nf then
-    fail "anchors: %d values for %d features" (Array.length t.anchors) nf;
-  let extra = extra_parts t.multi_parts nf in
-  let parts = Array.fold_left ( + ) nf extra in
-  if Array.length t.part_lens <> parts then
-    fail "part_lens: %d values for %d parts" (Array.length t.part_lens) parts;
-  let stored = check_parts h.groups extra t.part_lens in
-  if Array.length t.deltas <> 2 * (stored - nf) then
-    fail "deltas: %d values for %d" (Array.length t.deltas) (2 * (stored - nf))
+  check_geometry_sub ~head:t.head ~part_lens:t.part_lens
+    ~part_lens_len:(Array.length t.part_lens) ~multi_parts:t.multi_parts
+    ~multi_parts_len:(Array.length t.multi_parts)
+    ~anchors_len:(Array.length t.anchors) ~deltas_len:(Array.length t.deltas)
+
+let check_sub ~head ~part_lens ~part_lens_len ~multi_parts ~multi_parts_len
+    ~anchors_len ~deltas_len ~feat_info ~feat_id ~nf =
+  check_geometry_sub ~head ~part_lens ~part_lens_len ~multi_parts
+    ~multi_parts_len ~anchors_len ~deltas_len;
+  let h_nf = features head in
+  if nf <> h_nf || Array.length feat_info < nf || Array.length feat_id < nf then
+    fail "feature metadata: %d features" h_nf;
+  for i = 0 to nf - 1 do
+    let v = Array.unsafe_get feat_info i in
+    if v < 0 || v > 7 then fail "feature info %d outside 3 bits" i
+  done
 
 let check t =
-  check_geometry t;
   let nf = features t.head in
   if Array.length t.feat_info <> nf || Array.length t.feat_id <> nf then
     fail "feature metadata: %d features" nf;
-  Array.iteri
-    (fun i v -> if v < 0 || v > 7 then fail "feature info %d outside 3 bits" i)
-    t.feat_info
+  check_sub ~head:t.head ~part_lens:t.part_lens
+    ~part_lens_len:(Array.length t.part_lens) ~multi_parts:t.multi_parts
+    ~multi_parts_len:(Array.length t.multi_parts)
+    ~anchors_len:(Array.length t.anchors) ~deltas_len:(Array.length t.deltas)
+    ~feat_info:t.feat_info ~feat_id:t.feat_id ~nf
 
 (* ---- Writing ---- *)
 
-let to_bytes_with ~encode_rice_zigzag t =
-  check t;
-  let h = t.head in
+let to_bytes_sub ~encode_rice_zigzag ~head ~part_lens ~part_lens_len
+    ~multi_parts ~multi_parts_len ~anchors ~anchors_len ~deltas ~deltas_len
+    ~coded ~feat_info ~feat_id ~nf =
+  check_sub ~head ~part_lens ~part_lens_len ~multi_parts ~multi_parts_len
+    ~anchors_len ~deltas_len ~feat_info ~feat_id ~nf;
+  let h = head in
   let b = Buffer.create 4096 in
   Buffer.add_string b magic;
   Buffer.add_int32_le b (Int32.of_int version);
@@ -230,21 +255,31 @@ let to_bytes_with ~encode_rice_zigzag t =
     h.groups;
   let sections =
     [
-      Bp32.encode t.part_lens;
-      Bp32.encode_multi_parts t.multi_parts;
-      encode_rice_zigzag t.anchors;
-      encode_rice_zigzag t.deltas;
-      t.coded.topology;
-      t.coded.bits;
+      Bp32.encode_len part_lens part_lens_len;
+      Bp32.encode_multi_parts_len multi_parts multi_parts_len;
+      encode_rice_zigzag anchors anchors_len;
+      encode_rice_zigzag deltas deltas_len;
+      coded.topology;
+      coded.bits;
     ]
   in
   List.iter (fun s -> Bp32.put_uleb_int b (String.length s)) sections;
   List.iter (Buffer.add_string b) sections;
-  let info = Bp32.encode_rle3 t.feat_info in
+  let info = Bp32.encode_rle3_len feat_info nf in
   Bp32.put_uleb_int b (String.length info);
   Buffer.add_string b info;
-  Buffer.add_string b (Bp32.encode_deltas64 t.feat_id);
+  Buffer.add_string b (Bp32.encode_deltas64_len feat_id nf);
   Buffer.to_bytes b
+
+let to_bytes_with ~encode_rice_zigzag t =
+  to_bytes_sub
+    ~encode_rice_zigzag:(fun a _ -> encode_rice_zigzag a)
+    ~head:t.head ~part_lens:t.part_lens
+    ~part_lens_len:(Array.length t.part_lens) ~multi_parts:t.multi_parts
+    ~multi_parts_len:(Array.length t.multi_parts) ~anchors:t.anchors
+    ~anchors_len:(Array.length t.anchors) ~deltas:t.deltas
+    ~deltas_len:(Array.length t.deltas) ~coded:t.coded ~feat_info:t.feat_info
+    ~feat_id:t.feat_id ~nf:(Array.length t.feat_info)
 
 let to_bytes t = to_bytes_with ~encode_rice_zigzag:Rice32.encode_zigzag t
 
@@ -405,10 +440,15 @@ let geometry src p =
       (* The anchors first (their count is bounded by the section, above). *)
       let anchors = Rice32.decode_zigzag (section src p 2) ~count:(2 * nf) in
       let multi_parts = Bp32.decode_multi_parts (section src p 1) in
-      let extra = extra_parts multi_parts nf in
-      let parts = Array.fold_left ( + ) nf extra in
+      let extra, parts =
+        let mp_len = Array.length multi_parts in
+        if mp_len = 0 then (None, nf)
+        else
+          let e = extra_parts_len multi_parts mp_len nf in
+          (Some e, Array.fold_left ( + ) nf e)
+      in
       let part_lens = Bp32.decode (section src p 0) ~count:parts in
-      let stored = check_parts head.groups extra part_lens in
+      let stored = check_parts_len head.groups extra part_lens parts in
       let deltas =
         Rice32.decode_zigzag (section src p 3) ~count:(2 * (stored - nf))
       in
@@ -712,7 +752,7 @@ let to_chunk (t : t) =
   let feat_point = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout nf in
   let feat_info = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout nf in
   let feat_id = Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout nf in
-  let extra = extra_parts t.multi_parts nf in
+  let extra = extra_parts_len t.multi_parts (Array.length t.multi_parts) nf in
   let point = ref 0 and delta = ref 0 and part = ref 0 in
   let emit x y =
     Bigarray.Array1.unsafe_set pts (2 * !point) (float x *. q);

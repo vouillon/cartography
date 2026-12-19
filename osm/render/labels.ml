@@ -97,16 +97,6 @@ let hilbert_of_slice lons_v lats_v row =
   let x0, y0, x1, y1 = bounds_slice lons_v lats_v row in
   Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2)
 
-(* Length of a polyline in projected units. *)
-let length px py =
-  let l = ref 0. in
-  for i = 1 to Array.length px - 1 do
-    l :=
-      !l
-      +. Float.hypot (float (px.(i) - px.(i - 1))) (float (py.(i) - py.(i - 1)))
-  done;
-  !l
-
 (* Projected length directly from Slice.Int_list lon/lat columns, using AVX2 batch
    projection into per-domain scratch buffers with zero per-row array allocation. *)
 let length_lon_lat_slice lons_v lats_v row =
@@ -1593,9 +1583,9 @@ let materialize ?(sort = true) ?(keep_cache = false) db (t : Build.tables) =
   let np = ref 0 and na = ref 0 and nl = ref 0 in
   Q.scan table |> Q.select [ Label.cls ]
   |> Q.iter_batches (fun b ->
-      let cls_c = Batch.column b Label.cls in
+      let cls_v = Slice.Int.of_slice (Batch.column b Label.cls) in
       for i = 0 to Batch.length b - 1 do
-        match Label_style.classes.(Slice.get cls_c i).kind with
+        match Label_style.classes.(Slice.Int.get cls_v i).kind with
         | Place -> incr np
         | Area -> incr na
         | Road | Waterway -> incr nl
@@ -1651,19 +1641,34 @@ let utf8_length s =
   String.iter (fun c -> if Char.code c land 0xc0 <> 0x80 then incr n) s;
   !n
 
+let cut_cum_key = Domain.DLS.new_key (fun () -> ref (Array.make 64 0.))
+
 (* A path cut into [n] pieces of equal length, at interpolated points (shared by the
    pieces they separate). *)
 let cut px py n =
   if n <= 1 then [ (px, py) ]
   else begin
     let m = Array.length px in
-    let cum = Array.make m 0. in
+    let cum =
+      if m <= 65_536 then begin
+        let r = Domain.DLS.get cut_cum_key in
+        let cur = !r in
+        if Array.length cur >= m then cur
+        else begin
+          let next = Array.make (max m (2 * Array.length cur)) 0. in
+          r := next;
+          next
+        end
+      end
+      else Array.make m 0.
+    in
+    Array.unsafe_set cum 0 0.;
     for i = 1 to m - 1 do
       Array.unsafe_set cum i
         (Array.unsafe_get cum (i - 1)
         +. Float.hypot
-             (float (px.(i) - px.(i - 1)))
-             (float (py.(i) - py.(i - 1))))
+             (float (Array.unsafe_get px i - Array.unsafe_get px (i - 1)))
+             (float (Array.unsafe_get py i - Array.unsafe_get py (i - 1))))
     done;
     let total = Array.unsafe_get cum (m - 1) in
     let cur_i = ref 1 in
@@ -1746,28 +1751,39 @@ let tier_pieces_line_n (tr : Tiers.tier) ~cls ~text px_in lats_in n_in =
   let nk = Array.length kept in
   if nk < 2 then []
   else begin
-    let px = Array.make nk 0 and py = Array.make nk 0 in
-    for j = 0 to nk - 1 do
-      let idx = Array.unsafe_get kept j in
-      Array.unsafe_set px j (Array.unsafe_get px_in idx);
-      Array.unsafe_set py j (Array.unsafe_get py_in idx)
+    let total_len = ref 0. in
+    let prev = ref (Array.unsafe_get kept 0) in
+    for j = 1 to nk - 1 do
+      let cur = Array.unsafe_get kept j in
+      total_len :=
+        !total_len
+        +. Float.hypot
+             (float (Array.unsafe_get px_in cur - Array.unsafe_get px_in !prev))
+             (float (Array.unsafe_get py_in cur - Array.unsafe_get py_in !prev));
+      prev := cur
     done;
-    let len_m = length px py *. unit_m in
+    let len_m = !total_len *. unit_m in
     let zmax = Float.min 19. (tr.max_zoom +. margin) in
     let text_px =
       (0.55 *. c.style.size_px *. float (utf8_length text)) +. 8.
     in
     if len_m /. pixel_m zmax <. text_px then []
-    else
+    else begin
+      let px = Array.make nk 0 and py = Array.make nk 0 in
+      for j = 0 to nk - 1 do
+        let idx = Array.unsafe_get kept j in
+        Array.unsafe_set px j (Array.unsafe_get px_in idx);
+        Array.unsafe_set py j (Array.unsafe_get py_in idx)
+      done;
       let piece_m = 1024. *. pixel_m tr.detail_zoom in
       let n = max 1 (int_of_float (Float.ceil (len_m /. piece_m))) in
       let unproj_piece (xs, ys) =
-        let out = Array.make (Array.length ys) 0 in
-        rust_unproj_y_tagged ys out;
-        (xs, out)
+        rust_unproj_y_tagged ys ys;
+        (xs, ys)
       in
       if n <= 1 then [ unproj_piece (px, py) ]
       else List.map unproj_piece (cut px py n)
+    end
   end
 
 let tier_pieces (tr : Tiers.tier) ~cls ~text lons lats =

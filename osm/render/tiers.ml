@@ -1235,9 +1235,8 @@ let simplify_fixes ?on_grid ?on_clean_grid ?topo ~tolerance ~snap
           | None -> None
           | Some (px, qy) ->
               let m = Array.length px in
-              let oy = Array.make m 0 in
-              rust_unproj_y_tagged qy oy;
-              Some ((true, px, oy, [| 0; m |], [| 0; 1 |]), []))
+              rust_unproj_y_tagged qy qy;
+              Some ((true, px, qy, [| 0; m |], [| 0; 1 |]), []))
   end
   else if (not closed) && n_parts = 1 then begin
     let a = Array.unsafe_get parts 0 and e = Array.unsafe_get parts 1 in
@@ -1247,9 +1246,8 @@ let simplify_fixes ?on_grid ?on_clean_grid ?topo ~tolerance ~snap
       | None -> None
       | Some (px, qy) ->
           let m = Array.length px in
-          let oy = Array.make m 0 in
-          rust_unproj_y_tagged qy oy;
-          Some ((false, px, oy, [| 0; m |], [| 0 |]), [])
+          rust_unproj_y_tagged qy qy;
+          Some ((false, px, qy, [| 0; m |], [| 0 |]), [])
   end
   else begin
     let fixes = ref [] in

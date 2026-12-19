@@ -3345,7 +3345,9 @@ let widen_i32_to_i64 ~(src : Engine_buffer.int32s) ~pos
     A.unsafe_set dst (dpos + k) (Int64.of_int32 (A.unsafe_get src (pos + k)))
   done
 
-let rice32_encode_zigzag (values : int array) : string =
+let rice32_encode_zigzag_len (values : int array) (n : int) : string =
+  if n < 0 || n > Array.length values then
+    invalid_arg "rice32_encode_zigzag_len";
   let cap = 16 in
   let bit_length_loop v =
     let n = ref 0 and x = ref v in
@@ -3393,7 +3395,6 @@ let rice32_encode_zigzag (values : int array) : string =
       nbits := 0
     end
   in
-  let n = Array.length values in
   let unary = Buffer.create ((n / 2) + 16) in
   let blocks = Buffer.create ((2 * n) + 16) in
   let esc = Buffer.create 16 in
@@ -3462,6 +3463,9 @@ let rice32_encode_zigzag (values : int array) : string =
   Buffer.add_buffer out blocks;
   Buffer.add_buffer out esc;
   Buffer.contents out
+
+let rice32_encode_zigzag values =
+  rice32_encode_zigzag_len values (Array.length values)
 
 let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots
     ~src_data ~src_ends ~src_ids ~len ~out_codes =

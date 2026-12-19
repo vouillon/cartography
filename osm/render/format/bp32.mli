@@ -13,6 +13,9 @@ exception Format_error of string
 val encode : int array -> string
 (** Values must be in [0 .. 2{^32} - 1]. @raise Invalid_argument otherwise *)
 
+val encode_len : int array -> int -> string
+(** Like {!encode}, encoding [values.(0 .. len - 1)]. *)
+
 val decode : string -> count:int -> int array
 (** Decodes exactly [count] values from the whole string. Trailing bytes,
     non-zero padding bits, truncated blocks, and invalid bit widths raise
@@ -57,17 +60,26 @@ val encode_rle3 : int array -> string
 (** Encodes values in [0..7] as a three-bit value and a run length in [1..32].
     Adjacent equal values are coalesced. *)
 
+val encode_rle3_len : int array -> int -> string
+(** Like {!encode_rle3}, encoding [values.(0 .. len - 1)]. *)
+
 val decode_rle3 : string -> count:int -> int array
 
 val encode_deltas64 : int64 array -> string
 (** Encodes signed values as zigzag-encoded unsigned LEB128 deltas (two's
     complement, wrapping: every [int64] sequence round-trips). *)
 
+val encode_deltas64_len : int64 array -> int -> string
+(** Like {!encode_deltas64}, encoding [values.(0 .. len - 1)]. *)
+
 val decode_deltas64 : string -> count:int -> int64 array
 
 val encode_multi_parts : (int * int) array -> string
 (** Encodes ascending feature indices and positive extra-part counts: pairs
     [(index delta, extra)], the first delta from 0. *)
+
+val encode_multi_parts_len : (int * int) array -> int -> string
+(** Like {!encode_multi_parts}, encoding [entries.(0 .. len - 1)]. *)
 
 val decode_multi_parts : string -> (int * int) array
 (** The entries, in order; checks that indices increase and extras are positive

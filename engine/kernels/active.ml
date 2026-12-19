@@ -859,6 +859,11 @@ let rice32_encode_zigzag values =
   | Ocaml -> Reference.rice32_encode_zigzag values
   | Rust -> Rust.rice32_encode_zigzag values
 
+let rice32_encode_zigzag_len values len =
+  match !impl with
+  | Ocaml -> Reference.rice32_encode_zigzag_len values len
+  | Rust -> Rust.rice32_encode_zigzag_len values len
+
 let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots
     ~src_data ~src_ends ~src_ids ~len ~out_codes =
   match !impl with

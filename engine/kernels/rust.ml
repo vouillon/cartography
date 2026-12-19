@@ -2513,6 +2513,9 @@ let widen_i32_to_i64 ~src ~pos ~dst ~dpos ~len =
 external rice32_encode_zigzag : int array -> string
   = "caml_osmk_rice32_encode_zigzag"
 
+external rice32_encode_zigzag_len : int array -> int -> string
+  = "caml_osmk_rice32_encode_zigzag_len"
+
 external dict_probe_batch_unsafe :
   (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
   Engine_buffer.int64s ->
