@@ -224,6 +224,7 @@ type contour = {
   span : float;  (** Straight half-span in CSS pixels. *)
   priority : int;
   blended : bool;
+  major : bool;
 }
 
 type layer = {
@@ -709,7 +710,8 @@ let in_transition (b : Dem_stack.blend) x y =
 (* A coarse base tile can fill several cells beside an overlay. Assign
    anchors to their owning cell and omit temporary fallback labels. *)
 let contours t (frame : Map_pack.frame) (cam : Camera.t) =
-  let interval = int_of_float (5. *. snd (style cam)) in
+  let minor = int_of_float (snd (style cam)) in
+  let interval = 5 * minor in
   match t.state with
   | Loaded { cached = Some (c, items); _ } when same_view c cam -> items
   | Loaded ({ visible = _ :: _; _ } as l) when interval > 0 ->
@@ -760,8 +762,16 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
                       let i = k * 7 in
                       let metres = int_of_float (get (i + 4)) in
                       let grad_per_texel = get (i + 5) in
-                      let density =
-                        grad_per_texel /. (cell *. ppu *. float interval)
+                      let major = metres mod interval = 0 in
+                      let keep =
+                        if major then
+                          grad_per_texel /. (cell *. ppu *. float interval)
+                          <. 0.075
+                        else
+                          minor <= 50
+                          && metres mod minor = 0
+                          && grad_per_texel /. (cell *. ppu *. float minor)
+                             <. 0.07
                       in
                       let blended =
                         match v.blend with
@@ -769,9 +779,7 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
                         | Some b -> in_transition b (get i) (get (i + 1))
                       in
                       if
-                        metres <> 0
-                        && metres mod interval = 0
-                        && density <. 0.075
+                        metres <> 0 && keep
                         && owns ax v.x (get i)
                         && owns ay v.y (get (i + 1))
                         && (corrected || not blended)
@@ -802,19 +810,23 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
                               span = get (i + 6) *. cell *. ppu;
                               priority;
                               blended;
+                              major;
                             }
                             :: !labels
                     done
                 | _ -> ())
               l.visible;
             let sorted =
-              (* Give longer straight sections first choice. Cap the preference
-                 once both sides comfortably fit a number. *)
+              (* Index contours always take priority over minor fallbacks;
+                 within each tier, give longer straight sections first choice. *)
               List.sort
                 (fun a b ->
-                  let rank c = Float.min 30. c.span in
-                  let order = Float.compare (rank b) (rank a) in
-                  if order = 0 then compare a.priority b.priority else order)
+                  let tier = Bool.compare b.major a.major in
+                  if tier <> 0 then tier
+                  else
+                    let rank c = Float.min 30. c.span in
+                    let order = Float.compare (rank b) (rank a) in
+                    if order = 0 then compare a.priority b.priority else order)
                 !labels
             in
             l.tile_cached <- Some (cam.zoom, l.visible, sorted);

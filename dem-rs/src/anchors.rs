@@ -1,5 +1,6 @@
 //! Sparse contour seeds reused across zooms. Intersect two offset
-//! transects of each 8x8 patch with the 50 m family of index contours.
+//! transects of each 8x8 patch with the 50 m family of index contours,
+//! falling back to 10 m minor contours when a patch has no index crossing.
 //! No vector line geometry or per-tile heap allocations.
 use super::{N, SIZE};
 
@@ -149,7 +150,7 @@ impl Terrain<'_> {
 fn snap(terrain: &Terrain<'_>, mut x: f32, mut y: f32, elevation: f32) -> Option<(Anchor, f32)> {
     let step = terrain.step;
     let target = (elevation - terrain.base) / step;
-    for _ in 0..2 {
+    for _ in 0..4 {
         if !(4.0..252.).contains(&x) || !(4.0..252.).contains(&y) {
             return None;
         }
@@ -171,11 +172,12 @@ fn snap(terrain: &Terrain<'_>, mut x: f32, mut y: f32, elevation: f32) -> Option
         return None;
     }
     // Flip the tangent for upright text. Check both ends of a short chord
-    // for bends and steep changes of slope, including near saddles.
+    // for bends and steep changes of slope, including near saddles; longer
+    // straightness requirements are enforced later in CSS pixels via straight_span.
     let sign = if gy < 0. { -1. } else { 1. };
     let (tx, ty) = (sign * gy / g, -sign * gx / g);
     let mut cost: f32 = 0.;
-    for d in [-3., 3.] {
+    for d in [-1.5, 1.5] {
         let (z, u, v) = terrain.sample(x + d * tx, y + d * ty);
         if u * gx + v * gy < 0.4 * g * g {
             return None;
@@ -206,7 +208,7 @@ fn straight_span(terrain: &Terrain<'_>, a: Anchor) -> f32 {
         let mut offset = 0.;
         let mut slope = 0.;
         let mut reached = 0.;
-        for distance in [1.5, 3., 5., 7., 9., 12., 15., 18., 20.] {
+        for distance in [0.75, 1.5, 3., 5., 7., 9., 12., 15., 18., 20.] {
             if distance > span {
                 break;
             }
@@ -283,32 +285,56 @@ pub fn extract_surface(
                     let b = terrain.seed(x + dx, y + dy);
                     last = b;
                     // Half-open segments count an exact vertex once. Ignore
-                    // sea level (0 m) and cliffs spanning more than one index interval.
-                    let level = (a.max(b) / 50.).floor() * 50.;
-                    if a.min(b) >= level
-                        || (b - a).abs() > 50.
-                        || level == 0.
-                        || level.abs() > 20000.
+                    // sea level (0 m) and cliffs spanning more than one interval.
+                    // Index contours (50 m family, score < 1) always beat minor
+                    // contours (20 m at 1+, odd 10 m at 2+) in the same patch.
+                    let level50 = (a.max(b) / 50.).floor() * 50.;
+                    if a.min(b) < level50
+                        && (b - a).abs() <= 50.
+                        && level50 != 0.
+                        && level50.abs() <= 20000.
                     {
-                        continue;
-                    }
-                    let f = (level - a) / (b - a);
-                    if let Some((anchor, cost)) = snap(
-                        &terrain,
-                        x as f32 + f * dx as f32,
-                        y as f32 + f * dy as f32,
-                        level,
-                    ) {
-                        let penalty = if level % 250. == 0. {
+                        let penalty = if level50 % 250. == 0. {
                             0.
-                        } else if level % 100. == 0. {
+                        } else if level50 % 100. == 0. {
                             0.08
                         } else {
                             0.16
                         };
-                        if cost + penalty < best {
-                            out[count] = anchor;
-                            best = cost + penalty;
+                        if penalty < best {
+                            let f = (level50 - a) / (b - a);
+                            if let Some((anchor, cost)) = snap(
+                                &terrain,
+                                x as f32 + f * dx as f32,
+                                y as f32 + f * dy as f32,
+                                level50,
+                            ) && cost + penalty < best
+                            {
+                                out[count] = anchor;
+                                best = cost + penalty;
+                            }
+                        }
+                    } else if best >= 1. && (b - a).abs() <= 10. {
+                        let level10 = (a.max(b) / 10.).floor() * 10.;
+                        if a.min(b) < level10
+                            && level10 != 0.
+                            && level10 % 50. != 0.
+                            && level10.abs() <= 20000.
+                        {
+                            let penalty = if level10 % 20. == 0. { 1. } else { 2. };
+                            if penalty < best {
+                                let f = (level10 - a) / (b - a);
+                                if let Some((anchor, cost)) = snap(
+                                    &terrain,
+                                    x as f32 + f * dx as f32,
+                                    y as f32 + f * dy as f32,
+                                    level10,
+                                ) && cost + penalty < best
+                                {
+                                    out[count] = anchor;
+                                    best = cost + penalty;
+                                }
+                            }
                         }
                     }
                 }
@@ -338,11 +364,15 @@ mod tests {
         }
         let mut out = [[0.; 7]; PATCHES];
         let count = extract(&q, 0., 0.25, &mut out);
-        assert!(count >= 30);
-        for &[x, _, _, _, z, _, _] in &out[..count] {
+        let fifties: Vec<_> = out[..count].iter().filter(|a| a[4] == 50.).collect();
+        assert!(fifties.len() >= 30);
+        for &&[x, _, _, _, z, _, _] in &fifties {
             assert!((x - 198.).abs() < 0.001);
             assert_eq!(z, 50.);
         }
+        // Minor contours fill other patches without displacing the 50 m line.
+        assert!(out[..count].iter().any(|a| a[4] == 20.));
+        assert!(out[..count].iter().all(|a| a[4] != 0. && a[4] % 10. == 0.));
     }
 
     #[test]
@@ -440,11 +470,30 @@ mod tests {
         assert!(out[..count].iter().any(|a| a[4] == -50.));
         assert!(out[..count].iter().any(|a| a[4] == 50.));
         for &[x, y, tx, ty, z, g, _] in &out[..count] {
-            assert!(z != 0. && z % 50. == 0.);
+            assert!(z != 0. && z % 10. == 0.);
             assert!((x + 2. * y - 200. - z).abs() < 0.001);
             assert!(tx >= 0. && (tx + 2. * ty).abs() < 0.001);
             assert!((g - 5f32.sqrt()).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn index_contours_beat_minor_contours_in_same_patch() {
+        // Gentle ramp crossing both 40 m and 50 m inside the same 8x8 patch.
+        let mut q = [0; SIZE];
+        for (i, h) in q.iter_mut().enumerate() {
+            *h = ((i % N) * 10) as u16;
+        }
+        let mut out = [[0.; 7]; PATCHES];
+        let count = extract(&q, 0., 0.25, &mut out);
+        // x = 18 -> 50 m, x = 14 -> 40 m (both in patch col 2, x in 16..24? Use x in 16..24).
+        // At step 0.25 * 10 = 2.5 m/texel: 40 m at x=14, 50 m at x=18; 100 m at x=38, 90 m at x=34 (both in col 4, x in 32..40).
+        let col4: Vec<_> = out[..count]
+            .iter()
+            .filter(|a| (32.0..40.0).contains(&a[0]))
+            .collect();
+        assert!(col4.len() >= 25);
+        assert!(col4.iter().all(|a| a[4] == 100.));
     }
 
     #[test]

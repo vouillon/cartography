@@ -1666,7 +1666,11 @@ let set_contours t cam candidates =
       else
         let close (b : Relief.contour) =
           let d =
-            if a.metres = b.metres then contour_style.repeat_px else 110.
+            if not a.major then
+              if a.metres = b.metres then contour_style.repeat_px *. 1.4
+              else 190.
+            else if a.metres = b.metres then contour_style.repeat_px
+            else 110.
           in
           let dx = (a.x -. b.x) *. ppu and dy = (a.y -. b.y) *. ppu in
           (dx *. dx) +. (dy *. dy) <. d *. d
