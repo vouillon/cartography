@@ -17,7 +17,8 @@ from threading import local
 import numpy as np
 from osgeo import gdal
 
-from dempack import LATITUDE_CAPS, MAX_LAT, archive, extent, region_bounds, tile_id, write_archive
+from dempack import (LATITUDE_CAPS, MAX_LAT, archive, extent, region_bounds,
+                     tile_id, write_archive, write_flat_archive)
 import shards
 
 WORLD = 2 * math.pi * 6378137
@@ -787,6 +788,19 @@ def build_region(args, encoder, *, bounds=None):
 
     if bounds is None:
         bounds = region_bounds(args.bbox, args.min_zoom, args.max_zoom, latitude_caps=caps)
+    sources = getattr(args, "sources", None)
+    if sources is not None and not sources and fill is not None and math.isfinite(fill) and not args.shard_dir:
+        step_val = float(args.step) if isinstance(args.step, (int, float)) else 0.25
+        fill_f32 = float(np.float32(fill))
+        if fill_f32 == 0.0 or (fill_f32 / step_val).is_integer():
+            with tempfile.TemporaryDirectory(dir=args.out.parent) as scratch:
+                tmp = Path(scratch) / args.out.name
+                with tmp.open("wb") as out:
+                    count = write_flat_archive(out, bounds, fill_f32)
+                    size = out.tell()
+                tmp.replace(args.out)
+            per_tile = 16 if args.step in ("blocks", "blocks2", "hybrid", "hybrid2", "rough") else 1
+            return count, size, Counter({step_val: count * per_tile}), 0
     records = checkpointed(bounds) if args.shard_dir else encode(bounds)
     counts = Counter()
     count = split = 0

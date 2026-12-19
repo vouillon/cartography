@@ -206,3 +206,67 @@ def archive(blobs, lo, hi, *, footprint=None):
     out = io.BytesIO()
     write_archive(out, blobs, lo, hi, footprint=footprint)
     return out.getvalue()
+
+
+def hilbert_runs(z, left, top, right, bottom):
+    """Return sorted, merged (start, count) Hilbert tile ID runs for [left, right) x [top, bottom)."""
+    if left >= right or top >= bottom:
+        return []
+    n = 1 << z
+    if not (0 <= left < right <= n and 0 <= top < bottom <= n):
+        raise ValueError(f"rectangle out of range for z{z}")
+    zoom_base = (4**z - 1) // 3
+    spans = []
+
+    def visit(cx, cy, k):
+        size = 1 << k
+        x0, y0 = cx << k, cy << k
+        x1, y1 = x0 + size, y0 + size
+        if x1 <= left or x0 >= right or y1 <= top or y0 >= bottom:
+            return
+        if left <= x0 and x1 <= right and top <= y0 and y1 <= bottom:
+            parent_z = z - k
+            parent_local = tile_id(parent_z, cx, cy) - (4**parent_z - 1) // 3
+            spans.append((zoom_base + (parent_local << (2 * k)), 1 << (2 * k)))
+            return
+        nk = k - 1
+        cx2, cy2 = cx << 1, cy << 1
+        visit(cx2, cy2, nk)
+        visit(cx2, cy2 + 1, nk)
+        visit(cx2 + 1, cy2, nk)
+        visit(cx2 + 1, cy2 + 1, nk)
+
+    visit(0, 0, z)
+    spans.sort()
+    merged = []
+    for start, count in spans:
+        if merged and merged[-1][0] + merged[-1][1] == start:
+            merged[-1][1] += count
+        else:
+            merged.append([start, count])
+    return [(s, c) for s, c in merged]
+
+
+def write_flat_archive(out, bounds, value=0.0, *, footprint=None):
+    """Write a canonical DEMPACK2 whose every tile is constant `value` in O(perimeter) time."""
+    non_empty = sorted(z for z, (l, t, r, b) in bounds.items() if l < r and t < b)
+    if not non_empty:
+        raise ValueError("empty DEM pack")
+    val = 0.0 if value == 0.0 else float(value)
+    if not math.isfinite(val):
+        raise ValueError("flat fill value must be finite")
+    ref = (1 << 63) | struct.unpack("<I", struct.pack("<f", val))[0]
+    entries = []
+    count = 0
+    for z in non_empty:
+        l, t, r, b = bounds[z]
+        for start, run in hilbert_runs(z, l, t, r, b):
+            if entries and entries[-1][0] + entries[-1][1] == start and entries[-1][2] == ref:
+                entries[-1][1] += run
+            else:
+                entries.append([start, run, ref, None])
+            count += run
+    if count > LIMIT:
+        raise ValueError(f"region exceeds {LIMIT} tiles")
+    write_directory(out, non_empty[0], non_empty[-1], count, entries, b"", 0, footprint=footprint)
+    return count
