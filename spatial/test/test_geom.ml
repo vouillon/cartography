@@ -1351,7 +1351,31 @@ let polylabel_fixed =
       check "C: inside" (P.point_in_polygon c l.x l.y = P.Inside);
       (* degenerate: zero area *)
       let l = Polylabel.polygon (poly [ [ (0, 0); (10, 0); (20, 0) ] ]) in
-      check "degenerate: distance 0" (l.distance = 0.))
+      check "degenerate: distance 0" (l.distance = 0.);
+      (* unequal-capacity scratch arrays (xs longer than ys, both >= v1) *)
+      let xs_big = Array.make 64 0 and ys_small = Array.make 16 0 in
+      let sq_pts = [| (1000, 2000); (1100, 2000); (1100, 2100); (1000, 2100) |] in
+      Array.iteri
+        (fun i (x, y) ->
+          xs_big.(i) <- x;
+          ys_small.(i) <- y)
+        sq_pts;
+      let l1 = Polylabel.polygon_tagged xs_big ys_small [| 0; 4 |] ~r0:0 ~r1:1 in
+      check "unequal scratch small (xs > ys)"
+        (abs (l1.x - 1050) <= 1 && abs (l1.y - 2050) <= 1);
+      (* >= 256 vertices (_rel path) with xs longer than ys *)
+      let n_big = 300 in
+      let xs_rel = Array.make 512 0 and ys_rel = Array.make 320 0 in
+      for i = 0 to n_big - 1 do
+        let a = 2. *. Float.pi *. float i /. float n_big in
+        xs_rel.(i) <- 10_000 + int_of_float (Float.round (1000. *. cos a));
+        ys_rel.(i) <- 20_000 + int_of_float (Float.round (1000. *. sin a))
+      done;
+      let l2 =
+        Polylabel.polygon_tagged xs_rel ys_rel [| 0; n_big |] ~r0:0 ~r1:1
+      in
+      check "unequal scratch large _rel (xs > ys)"
+        (abs (l2.x - 10_000) <= 10 && abs (l2.y - 20_000) <= 10))
 
 let () =
   let tests =

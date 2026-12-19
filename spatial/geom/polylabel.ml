@@ -126,6 +126,8 @@ let polygon_tagged ?precision (xs : int array) (ys : int array)
   let v0 = Array.unsafe_get rings r0 and v1 = Array.unsafe_get rings r1 in
   let n = v1 - v0 in
   if n <= 0 then invalid_arg "Polylabel.polygon_tagged: empty polygon";
+  if v0 < 0 || v1 > Array.length xs || v1 > Array.length ys then
+    invalid_arg "Polylabel.polygon_tagged: vertex range out of bounds";
   let prec = match precision with Some e -> Float.max e 1e-3 | None -> -1. in
   let out_xy = [| 0; 0 |] and out_d = [| 0. |] in
   if n >= 256 then

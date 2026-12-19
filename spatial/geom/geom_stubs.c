@@ -499,11 +499,13 @@ value caml_osmg_polylabel_tagged(
     value xs, value ys, value rings, intnat r0, intnat r1,
     double precision, value out_xy, value out_dist)
 {
-  mlsize_t n_verts = Wosize_val(xs);
+  mlsize_t n_xs = Wosize_val(xs);
+  mlsize_t n_ys = Wosize_val(ys);
+  mlsize_t n_verts = n_xs < n_ys ? n_xs : n_ys;
   mlsize_t n_rings_p1 = Wosize_val(rings);
   int64_t res_xy[2] = { 0, 0 };
   double res_d = 0.0;
-  if (n_verts > 0 && Wosize_val(ys) >= n_verts && r0 >= 0 && r1 > r0
+  if (n_verts > 0 && r0 >= 0 && r1 > r0
       && (mlsize_t)r1 < n_rings_p1) {
     osmk_polylabel_tagged(
         int_array_cptr(xs, 0), int_array_cptr(ys, 0), (uintptr_t)n_verts,
@@ -1058,14 +1060,16 @@ value caml_osmg_polylabel_tagged_rel(
     value v_precision, value out_xy, value out_dist)
 {
   CAMLparam5(xs, ys, rings, out_xy, out_dist);
-  mlsize_t n_verts = Wosize_val(xs);
+  mlsize_t n_xs = Wosize_val(xs);
+  mlsize_t n_ys = Wosize_val(ys);
+  mlsize_t n_verts = n_xs < n_ys ? n_xs : n_ys;
   mlsize_t n_rings_p1 = Wosize_val(rings);
   intnat r0 = Long_val(v_r0);
   intnat r1 = Long_val(v_r1);
   double precision = Double_val(v_precision);
   int64_t res_xy[2] = { 0, 0 };
   double res_d = 0.0;
-  if (n_verts > 0 && Wosize_val(ys) >= n_verts && r0 >= 0 && r1 > r0
+  if (n_verts > 0 && r0 >= 0 && r1 > r0
       && (mlsize_t)r1 < n_rings_p1) {
     intnat v0 = Long_val(Field(rings, r0));
     intnat v1 = Long_val(Field(rings, r1));
