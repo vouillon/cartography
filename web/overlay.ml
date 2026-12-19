@@ -20,7 +20,9 @@ let create gl = { gl; layers = [] }
 
 let layer t ~capacity =
   let gl = t.gl in
+  let capacity = max 1 capacity in
   let width = Line_program.max_width gl in
+  gl##activeTexture gl##._TEXTURE0;
   let l =
     {
       texture = Line_program.storage gl ~width ~capacity;
@@ -37,17 +39,18 @@ let layer t ~capacity =
    possible route from the start, France's (126 million shape points) asked for a texture
    larger than WebGL allows, and no route was drawn. *)
 let set_points t l view ~points =
-  let gl = t.gl in
-  if points > l.capacity then begin
-    let capacity = max points (2 * l.capacity) in
-    gl##deleteTexture l.texture;
-    l.texture <- Line_program.storage gl ~width:l.width ~capacity;
-    l.capacity <- capacity;
-    Gl.check gl "growing an overlay"
-  end;
-  gl##bindTexture gl##._TEXTURE_2D_ l.texture;
-  Line_program.upload gl ~width:l.width view points;
-  Gl.check gl "uploading overlay points"
+  if points > 0 then begin
+    let gl = t.gl in
+    gl##activeTexture gl##._TEXTURE0;
+    if points > l.capacity then begin
+      let capacity = max points (2 * l.capacity) in
+      gl##deleteTexture l.texture;
+      l.texture <- Line_program.storage gl ~width:l.width ~capacity;
+      l.capacity <- capacity
+    end;
+    gl##bindTexture gl##._TEXTURE_2D_ l.texture;
+    Line_program.upload gl ~width:l.width view points
+  end
 
 let set_batches l b = l.batches <- b
 

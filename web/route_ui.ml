@@ -22,8 +22,11 @@ type point = { qx : float; qy : float }
 type t = {
   overlays : Overlay.t;
   routing : Routing.t;
+  on_change : unit -> unit;
   mutable profile : int;
   points : point option array;  (** Query points of slots 0 and 1. *)
+  snapped : bool array;
+      (** Whether the runtime's snap record matches [points.(i)] and [profile]. *)
   route_layer : Overlay.layer;
   marker_layer : Overlay.layer;
   markers : Typed_array.float32Array Js.t;  (** o, o, break, d, d, break *)
@@ -64,14 +67,16 @@ let report_fetch_error e =
   in
   Gl.report ("routing: fetching routing data: " ^ Js.to_string text)
 
-let create ?(prefetch = false) overlays routing ~profile =
+let create ?(prefetch = false) ?(on_change = Fun.id) overlays routing ~profile =
   let markers = new%js Typed_array.float32Array 12 in
   let t =
     {
       overlays;
       routing;
+      on_change;
       profile;
       points = [| None; None |];
+      snapped = [| false; false |];
       (* The texture grows with the routes (Overlay.set_points): the bound on a route's
          points, all of the pack's shape points, is too large a texture for a country. *)
       route_layer =
@@ -107,10 +112,14 @@ let create ?(prefetch = false) overlays routing ~profile =
         (Routing.fetch_group routing c.manifest.c_metric_group.(profile)
         |> Promise.map (fun () ->
             t.pending <- t.pending - 1;
-            customize t t.profile)
+            (match customize t t.profile with
+            | () -> ()
+            | exception Failure msg -> Gl.report msg);
+            t.on_change ())
         |> Promise.catch (fun e ->
             t.pending <- t.pending - 1;
             report_fetch_error e;
+            t.on_change ();
             Promise.resolve ()))
   | _ -> customize t profile);
   (* Test hooks of cell packs: load every cell of every group (a promise), the hybrid
@@ -125,7 +134,9 @@ let create ?(prefetch = false) overlays routing ~profile =
                 Promise.to_any
                   (Routing.fetch_cells routing
                      (List.init c.manifest.c_cells Fun.id)
-                  |> Promise.map (fun () -> customize t t.profile)))));
+                  |> Promise.map (fun () ->
+                      customize t t.profile;
+                      t.on_change ())))));
       Js.Unsafe.set hook (Js.string "routeHybrid")
         (Js.Unsafe.inject
            (Js.wrap_callback (fun on ->
@@ -134,8 +145,13 @@ let create ?(prefetch = false) overlays routing ~profile =
 
 (* ---- Overlays ---- *)
 
+let snapped_for t slot (p : point) =
+  if not t.snapped.(slot) then None
+  else
+    let s = Routing.snapped t.routing slot in
+    if s.found && s.qx =. p.qx && s.qy =. p.qy then Some s else None
+
 let update_markers t =
-  let r = t.routing in
   let set i x y =
     Typed_array.set t.markers (2 * i) (Js.number_of_float x);
     Typed_array.set t.markers ((2 * i) + 1) (Js.number_of_float y)
@@ -145,8 +161,11 @@ let update_markers t =
     (fun slot p ->
       Option.iter
         (fun (p : point) ->
-          let s = Routing.snapped r slot in
-          let x, y = if s.found then (s.x, s.y) else (p.qx, p.qy) in
+          let x, y =
+            match snapped_for t slot p with
+            | Some s -> (s.x, s.y)
+            | None -> (p.qx, p.qy)
+          in
           set (3 * slot) x y;
           set ((3 * slot) + 1) x y;
           set ((3 * slot) + 2) Map_pack.break Map_pack.break;
@@ -191,6 +210,11 @@ let update_route t =
   end
   else Overlay.set_batches t.route_layer []
 
+let finish ~notify t =
+  update_route t;
+  update_markers t;
+  if notify then t.on_change ()
+
 (* ---- Snapping and routing ---- *)
 
 let log_entry t =
@@ -230,24 +254,38 @@ let log_entry t =
 
 (* Runs [step] until it is done; [`Fetch f] fetches what [f] says (a cell, or the
    skeleton of the profile's group), customises the profile and tries again (unless a
-   newer request came meanwhile). *)
-let rec drive t gen step k =
-  match step () with
-  | `Done -> k ()
-  | `Fetch f ->
-      t.pending <- t.pending + 1;
-      ignore
-        (f ()
-        |> Promise.map (fun () ->
-            t.pending <- t.pending - 1;
-            if gen = t.gen then begin
-              customize t t.profile;
-              drive t gen step k
-            end)
-        |> Promise.catch (fun e ->
-            t.pending <- t.pending - 1;
-            report_fetch_error e;
-            Promise.resolve ()))
+   newer request came meanwhile). Bounded to avoid looping forever if the runtime keeps
+   asking for cells already loaded. *)
+let max_drive_steps = 64
+
+let drive t gen step k =
+  let rec loop async n =
+    match step () with
+    | `Done -> k async
+    | `Fetch _ when n >= max_drive_steps ->
+        Gl.report "routing: exceeded cell fetch limit while resolving route";
+        t.status <- -1;
+        finish ~notify:async t
+    | `Fetch f ->
+        t.pending <- t.pending + 1;
+        ignore
+          (f ()
+          |> Promise.map (fun () ->
+              t.pending <- t.pending - 1;
+              if gen = t.gen then
+                match customize t t.profile with
+                | () -> loop true (n + 1)
+                | exception Failure msg ->
+                    Gl.report msg;
+                    t.status <- -1;
+                    finish ~notify:true t)
+          |> Promise.catch (fun e ->
+              t.pending <- t.pending - 1;
+              report_fetch_error e;
+              t.on_change ();
+              Promise.resolve ()))
+  in
+  loop false 0
 
 let need_cell t () =
   Routing.fetch_cells t.routing [ Routing.need_cell t.routing ]
@@ -273,6 +311,7 @@ let snap_step t slot () =
       t.snap_ms <- now () -. t0;
       if s = 2 then `Fetch (need_cell t)
       else begin
+        t.snapped.(slot) <- true;
         if s < 0 then Gl.report (Printf.sprintf "routing: rt_snap error %d" s);
         `Done
       end
@@ -280,8 +319,9 @@ let snap_step t slot () =
 let route_step t () =
   let r = t.routing in
   match t.points with
-  | [| Some _; Some _ |]
-    when (Routing.snapped r 0).found && (Routing.snapped r 1).found ->
+  | [| Some p0; Some p1 |]
+    when Option.is_some (snapped_for t 0 p0)
+         && Option.is_some (snapped_for t 1 p1) ->
       customize t t.profile;
       let t0 = now () in
       t.status <- Routing.route r ~metric:t.profile;
@@ -301,33 +341,26 @@ let route_step t () =
    quarter of its diagonal and 500 m) are fetched, so that the route can use them: those
    with a segment box (a k-d split of the cell's snappable segments) meeting it. *)
 let around_endpoints t =
-  match Routing.cells t.routing with
-  (* Both points set: the runtime keeps the last snap of a slot cleared since (a stale
-     endpoint would fetch the cells towards it). *)
-  | Some c
-    when (not c.hybrid)
-         && Option.is_some t.points.(0)
-         && Option.is_some t.points.(1)
-         && (Routing.snapped t.routing 0).found
-         && (Routing.snapped t.routing 1).found ->
-      let a = Routing.snapped t.routing 0 and b = Routing.snapped t.routing 1 in
-      let m = 500. +. (0.25 *. Float.hypot (a.x -. b.x) (a.y -. b.y)) in
-      List.filter
-        (fun cell ->
-          not
-            (Routing.part_loaded t.routing
-               (Route_pack.cell_part c.manifest cell)))
-        (Route_pack.cells_in_box c.manifest
-           c.manifest.c_metric_group.(t.profile)
-           (Float.min a.x b.x -. m)
-           (Float.min a.y b.y -. m)
-           (Float.max a.x b.x +. m)
-           (Float.max a.y b.y +. m))
+  match (Routing.cells t.routing, t.points) with
+  (* Both points set and freshly snapped: the runtime keeps the last snap of a slot
+     cleared since (a stale endpoint would fetch the cells towards it). *)
+  | Some c, [| Some p0; Some p1 |] when not c.hybrid -> (
+      match (snapped_for t 0 p0, snapped_for t 1 p1) with
+      | Some a, Some b ->
+          let m = 500. +. (0.25 *. Float.hypot (a.x -. b.x) (a.y -. b.y)) in
+          List.filter
+            (fun cell ->
+              not
+                (Routing.part_loaded t.routing
+                   (Route_pack.cell_part c.manifest cell)))
+            (Route_pack.cells_in_box c.manifest
+               c.manifest.c_metric_group.(t.profile)
+               (Float.min a.x b.x -. m)
+               (Float.min a.y b.y -. m)
+               (Float.max a.x b.x +. m)
+               (Float.max a.y b.y +. m))
+      | _ -> [])
   | _ -> []
-
-let finish t =
-  update_route t;
-  update_markers t
 
 (* Hybrid mode: the defaults of the profile's metric, before routing. *)
 let defaults_needed t =
@@ -341,24 +374,26 @@ let defaults_needed t =
 (* A fetch before routing that fails (offline, outside what is stored) does not stop
    the route: it runs on what is loaded (strict mode: a route within the loaded cells;
    hybrid: a route that needs a missing cell then fails to unpack, reported). *)
-let reroute_gen t gen =
-  let go () = drive t gen (route_step t) (fun () -> finish t) in
+let reroute_gen ?(async = false) t gen =
+  let go async =
+    drive t gen (route_step t) (fun a -> finish ~notify:(async || a) t)
+  in
   let after p =
     t.pending <- t.pending + 1;
     ignore
       (p
       |> Promise.map (fun () ->
           t.pending <- t.pending - 1;
-          if gen = t.gen then go ())
+          if gen = t.gen then go true)
       |> Promise.catch (fun e ->
           t.pending <- t.pending - 1;
           report_fetch_error e;
-          if gen = t.gen then go ();
+          if gen = t.gen then go true else t.on_change ();
           Promise.resolve ()))
   in
   match (defaults_needed t, around_endpoints t) with
   | Some k, _ -> after (Routing.fetch_defaults t.routing k)
-  | None, [] -> go ()
+  | None, [] -> go async
   | None, cells -> after (Routing.fetch_cells t.routing cells)
 
 let reroute t =
@@ -370,15 +405,20 @@ let snap_slot t slot = ignore (snap_step t slot ())
 
 let set_point t slot x y =
   t.points.(slot) <- Some { qx = x; qy = y };
+  t.snapped.(slot) <- false;
   t.gen <- t.gen + 1;
   let gen = t.gen in
   t.status <- 2;
   (* The other slot is snapped again too: a request it started may have been
      superseded by this one while fetching a cell. *)
-  drive t gen (snap_step t slot) (fun () ->
-      drive t gen (snap_step t (1 - slot)) (fun () -> reroute_gen t gen));
-  (* Markers show the query point until the snap is done. *)
-  update_markers t
+  drive t gen (snap_step t slot) (fun a0 ->
+      drive t gen (snap_step t (1 - slot)) (fun a1 ->
+          reroute_gen ~async:(a0 || a1) t gen));
+  (* While async work is pending, clear any previous route and show the query point. *)
+  if t.status = 2 then begin
+    update_route t;
+    update_markers t
+  end
 
 let click t x y = set_point t (if Option.is_none t.points.(0) then 0 else 1) x y
 
@@ -388,13 +428,24 @@ let set_profile t k =
     t.profile <- k;
     t.gen <- t.gen + 1;
     let gen = t.gen in
-    drive t gen (snap_step t 0) (fun () ->
-        drive t gen (snap_step t 1) (fun () -> reroute_gen t gen))
+    t.snapped.(0) <- false;
+    t.snapped.(1) <- false;
+    t.status <- 2;
+    drive t gen (snap_step t 0) (fun a0 ->
+        drive t gen (snap_step t 1) (fun a1 ->
+            reroute_gen ~async:(a0 || a1) t gen));
+    if t.status = 2 then begin
+      update_route t;
+      update_markers t
+    end
   end
 
 let clear t =
+  t.gen <- t.gen + 1;
   t.points.(0) <- None;
   t.points.(1) <- None;
+  t.snapped.(0) <- false;
+  t.snapped.(1) <- false;
   t.status <- 2;
   update_route t;
   update_markers t
@@ -404,8 +455,11 @@ let marker_at t cam (px, py) =
     match t.points.(slot) with
     | None -> false
     | Some p ->
-        let s = Routing.snapped t.routing slot in
-        let x, y = if s.found then (s.x, s.y) else (p.qx, p.qy) in
+        let x, y =
+          match snapped_for t slot p with
+          | Some s -> (s.x, s.y)
+          | None -> (p.qx, p.qy)
+        in
         let sx, sy = Camera.to_screen cam (x, y) in
         Float.hypot (sx -. px) (sy -. py) <=. marker_radius +. 6.
   in
@@ -433,16 +487,14 @@ let loaded_cells t g =
       !n
 
 let duration ds =
-  let s = Float.round (ds /. 10.) in
-  if s <. 60. then Printf.sprintf "%.0f s" s
-  else if s <. 3600. then
-    Printf.sprintf "%.0f min %02.0f s"
-      (Float.of_int (truncate (s /. 60.)))
-      (Float.rem s 60.)
+  if (not (Float.is_finite ds)) || ds <. 0. then "-"
   else
-    Printf.sprintf "%.0f h %02.0f min"
-      (Float.of_int (truncate (s /. 3600.)))
-      (Float.rem (s /. 60.) 60.)
+    let s = int_of_float (Float.round (ds /. 10.)) in
+    if s < 60 then Printf.sprintf "%d s" s
+    else if s < 3600 then Printf.sprintf "%d min %02d s" (s / 60) (s mod 60)
+    else
+      let mins = (s + 30) / 60 in
+      Printf.sprintf "%d h %02d min" (mins / 60) (mins mod 60)
 
 let hud_lines t =
   let r = t.routing in
@@ -537,17 +589,18 @@ let state t =
     match t.points.(i) with
     | None -> inj Js.null
     | Some p ->
-        let s = Routing.snapped r i in
+        let s = snapped_for t i p in
         inj
           (Js.Unsafe.obj
              [|
                ("qx", jfloat p.qx);
                ("qy", jfloat p.qy);
-               ("found", inj (Js.bool s.found));
-               ("x", jfloat s.x);
-               ("y", jfloat s.y);
-               ("edge", jfloat (float s.edge));
-               ("dist", jfloat s.dist);
+               ("found", inj (Js.bool (Option.is_some s)));
+               ("x", jfloat (match s with Some s -> s.x | None -> nan));
+               ("y", jfloat (match s with Some s -> s.y | None -> nan));
+               ( "edge",
+                 jfloat (match s with Some s -> float s.edge | None -> 0.) );
+               ("dist", jfloat (match s with Some s -> s.dist | None -> nan));
              |])
   in
   inj
@@ -628,7 +681,8 @@ let route_many t (queries : Js.Unsafe.any) =
   for i = 0 to n - 1 do
     let q : Js.number Js.t Js.js_array Js.t =
       Js.Unsafe.coerce
-        (Js.Optdef.get (Js.array_get qs i) (fun () -> assert false))
+        (Js.Optdef.get (Js.array_get qs i) (fun () ->
+             invalid_arg "Route_ui.route_many: missing query"))
     in
     let f j =
       Js.float_of_number
@@ -684,6 +738,8 @@ let route_many t (queries : Js.Unsafe.any) =
       ]
   done;
   (* The markers' snaps were overwritten: restore them. *)
+  t.snapped.(0) <- false;
+  t.snapped.(1) <- false;
   snap_slot t 0;
   snap_slot t 1;
   reroute t;
@@ -710,7 +766,8 @@ let timings t (queries : Js.Unsafe.any) ~runs =
     Array.init n (fun i ->
         let q : Js.number Js.t Js.js_array Js.t =
           Js.Unsafe.coerce
-            (Js.Optdef.get (Js.array_get qs i) (fun () -> assert false))
+            (Js.Optdef.get (Js.array_get qs i) (fun () ->
+                 invalid_arg "Route_ui.timings: missing query"))
         in
         Array.init 6 (fun j ->
             Js.float_of_number
@@ -761,6 +818,8 @@ let timings t (queries : Js.Unsafe.any) ~runs =
         done;
         !best)
   in
+  t.snapped.(0) <- false;
+  t.snapped.(1) <- false;
   snap_slot t 0;
   snap_slot t 1;
   reroute t;

@@ -1209,6 +1209,7 @@ let start ?labels ?relief hud ~url ~scene ~gl ~canvas ~frame ~background ~info
           Route_ui.create
             ~prefetch:
               (match param "routeprefetch" with Some "1" -> true | _ -> false)
+            ~on_change:(fun () -> request app)
             overlays r ~profile
         in
         app.route <- Some ru;
