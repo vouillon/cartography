@@ -1556,14 +1556,16 @@ let cache_grid c d g =
 (* Step [k]'s candidates, in the order they are tried, by band: the labels with an icon
    (points of interest), then those without.
 
-   Without an icon (the first chain, the house numbers of the second): the point labels
-   placed at step [k - 1] (by priority), then all the others by priority. Kept points
-   first, because they surely fit again (their anchors only move apart). Kept line
-   labels are not ahead of the rest: a place becoming eligible must not lose to a road
-   name placed before it was (a village at its latest zoom hidden by a street at every
-   step above). A line label tries first the places it had (their arc lengths in
-   metres), then the usual ones: zooming in, it stays where it was unless a label of
-   higher priority now needs the room.
+   Without an icon (the first chain, the house numbers of the second): kept point
+   labels stay ahead of line labels and ahead of unkept point labels within
+   [kept_boost] priority points (hysteresis between comparable neighbours without
+   letting a lower class or non-capital suburb suppress a much higher-priority place
+   such as a capital city for several zoom levels after a temporary blocker clears).
+   Kept line labels are not ahead of the rest: a place becoming eligible must not
+   lose to a road name placed before it was (a village at its latest zoom hidden by
+   a street at every step above). A line label tries first the places it had (their
+   arc lengths in metres), then the usual ones: zooming in, it stays where it was
+   unless a label of higher priority now needs the room.
 
    With an icon (December 15, 2026, second rule): by priority, but a point label kept
    from step [k - 1] is tried ahead of the labels of its class not kept (one class a
@@ -1597,6 +1599,8 @@ let cache_grid c d g =
    (all kept points): placed together at step [k - 1], they fit again together. One
    tried after a label not kept may not fit (that one took its room). In the first
    chain, every kept point label is in that prefix, as before. *)
+let kept_boost = 10_000
+
 let step_order c k =
   let n = Array.length c.all in
   let z = step_zoom ~base:c.base k in
@@ -1622,12 +1626,14 @@ let step_order c k =
     | None -> ()
   end;
   (* One pass: the labels with an icon, kept or not, by priority from the start of
-     [order_buf]; the others from the end of the buffers (in reverse order), the kept
-     points in [order_buf], the rest in [rest_buf]. *)
+     [order_buf]; the kept non-icon points from the end of [order_buf] (reversed);
+     non-icon lines from the start of [rest_buf] and unkept non-icon points from the
+     end of [rest_buf] (reversed). The four sets partition the eligible candidates,
+     so neither buffer overlaps. *)
   let order_buf = c.order_buf and rest_buf = c.rest_buf in
   let by_rank = c.by_rank and zooms = c.zooms and all = c.all in
   let kept_point i = before.(i) > 0 && not all.(i).line in
-  let ni = ref 0 and nk = ref 0 and kp = ref n and kr = ref n in
+  let ni = ref 0 and nk = ref 0 and kp = ref n and nl = ref 0 and ku = ref n in
   for idx = 0 to n - 1 do
     let i = by_rank.(idx) in
     let lo, hi = zooms.(i) in
@@ -1641,14 +1647,18 @@ let step_order c k =
         decr kp;
         order_buf.(!kp) <- i
       end
+      else if all.(i).line then begin
+        rest_buf.(!nl) <- i;
+        incr nl
+      end
       else begin
-        decr kr;
-        rest_buf.(!kr) <- i
+        decr ku;
+        rest_buf.(!ku) <- i
       end
       end
   done;
-  let ni = !ni and mp = n - !kp and mr = n - !kr in
-  let total = ni + mp + mr in
+  let ni = !ni and mp = n - !kp and nl = !nl and mu = n - !ku in
+  let total = ni + mp + mu + nl in
   let order =
     if total = 0 then [||]
     else begin
@@ -1695,12 +1705,32 @@ let step_order c k =
           end
         done
       end;
-      for j = 0 to mp - 1 do
-        a.(ni + j) <- order_buf.(n - 1 - j)
-      done;
-      let o = ni + mp in
-      for j = 0 to mr - 1 do
-        a.(o + j) <- rest_buf.(n - 1 - j)
+      let jp = ref 0 and ju = ref 0 and jl = ref 0 and o = ref ni in
+      while !jp < mp || !ju < mu || !jl < nl do
+        let p, is_kept =
+          if !jp < mp && !ju < mu then
+            let ip = order_buf.(n - 1 - !jp)
+            and iu = rest_buf.(n - 1 - !ju) in
+            if all.(ip).priority + kept_boost >= all.(iu).priority then
+              (ip, true)
+            else (iu, false)
+          else if !jp < mp then (order_buf.(n - 1 - !jp), true)
+          else if !ju < mu then (rest_buf.(n - 1 - !ju), false)
+          else (-1, false)
+        in
+        if
+          p >= 0
+          && (!jl >= nl || is_kept
+             || all.(p).priority >= all.(rest_buf.(!jl)).priority)
+        then begin
+          a.(!o) <- p;
+          if is_kept then incr jp else incr ju
+        end
+        else begin
+          a.(!o) <- rest_buf.(!jl);
+          incr jl
+        end;
+        incr o
       done;
       a
     end

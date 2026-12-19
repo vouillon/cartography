@@ -81,11 +81,11 @@ let classes =
     place "ocean" water_blue ~size:14. ~italic:true ~uppercase:true
       ~tracking_px:2.5 ~min_zoom:2. ~max_zoom:7. ~base:920_000;
     place "state" (hex 0x6d3e6d) ~size:13. ~uppercase:true ~tracking_px:2.0
-      ~min_zoom:5. ~max_zoom:10. ~base:900_000;
+      ~min_zoom:5. ~max_zoom:10. ~base:780_000;
     place "sea" water_blue ~size:13. ~italic:true ~uppercase:true
-      ~tracking_px:1.8 ~min_zoom:4. ~max_zoom:10. ~base:850_000;
+      ~tracking_px:1.8 ~min_zoom:4. ~max_zoom:10. ~base:830_000;
     place "city" dark ~size:15. ~bold:true ~floor:4. ~min_zoom:6. ~max_zoom:15.
-      ~base:800_000;
+      ~base:850_000;
     place "town" dark ~size:13. ~bold:true ~floor:7. ~min_zoom:9. ~max_zoom:16.
       ~base:700_000;
     place "village" (hex 0x333333) ~size:12. ~wrap_chars:14 ~floor:9.

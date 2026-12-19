@@ -776,7 +776,10 @@ let test_style () =
   check "larger population, higher priority; capitals higher"
     (p "100000" > p "1000"
     && p "x" = p "0"
-    && Label_style.place_priority ~cls:city [ ("capital", "yes") ] > p "0")
+    && Label_style.place_priority ~cls:city [ ("capital", "yes") ] > p "0"
+    && Label_style.place_priority ~cls:city [ ("population", "100000") ]
+       > Label_style.place_priority ~cls:(Label_style.index "state")
+           [ ("population", "12000000") ])
     "";
   check "capital cities from zoom 4"
     (Label_style.place_min_zoom ~cls:city [ ("capital", "yes") ] = 4.
@@ -1962,6 +1965,61 @@ let test_primitives () =
   let po2 = P.place ~ppu [| on_path; r_off |] in
   check "offset line label clears blocker seated on the path itself"
     (Array.length po2 = 2 && no_overlaps po2)
+    "";
+  (* 4. Priority-capped hysteresis: a kept non-capital city does not block a
+     capital city (+56k priority) once a temporary blocker clears, while a
+     comparable neighbour (+3k) and a newly eligible higher-priority road line
+     still respect kept points. *)
+  let base = 7. in
+  let ppu7 = Mercator.pixels_per_unit ~zoom:base in
+  let m px = px /. ppu7 in
+  let step c k = Option.get (P.advance c k ~continue:(fun () -> true)) in
+  let has a idx = Array.exists (fun (q : P.placed) -> q.cand = idx) a in
+  let blocker =
+    cand ~id:1 ~cls:2 ~priority:935_000 ~width:80. ~height:24. [ 0. ] [ 0. ]
+  and capital =
+    cand ~id:2 ~cls:4 ~priority:881_000 ~width:50. ~height:24. [ m 20. ] [ 0. ]
+  and suburb_city =
+    cand ~id:3 ~cls:4 ~priority:825_000 ~width:90. ~height:24. [ m 55. ]
+      [ m 28. ]
+  in
+  let ch =
+    P.chain ~base
+      [| blocker; capital; suburb_city |]
+      [| (base, base +. P.step); (base, infinity); (base, infinity) |]
+  in
+  let s0 = step ch 0 and s1 = step ch 1 in
+  (* At step 0: blocker wins over capital; suburb_city clears blocker and is kept.
+     At step 1: blocker is gone; capital (+56k) overtakes kept suburb_city. *)
+  let near_city =
+    cand ~id:4 ~cls:4 ~priority:828_000 ~width:60. ~height:24. [ m 55. ]
+      [ m 28. ]
+  in
+  let ch2 =
+    P.chain ~base
+      [| suburb_city; near_city |]
+      [| (base, infinity); (base +. P.step, infinity) |]
+  in
+  let t0 = step ch2 0 and t1 = step ch2 1 in
+  let village =
+    cand ~id:5 ~cls:6 ~priority:500_000 ~width:60. ~height:16. [ 0. ] [ 0. ]
+  and road =
+    cand ~id:6 ~cls:20 ~line:true ~priority:560_000 ~width:60. ~height:14.
+      [ m (-80.); m 80. ]
+      [ 0.; 0. ]
+  in
+  let ch3 =
+    P.chain ~base
+      [| village; road |]
+      [| (base, infinity); (base +. P.step, infinity) |]
+  in
+  let u0 = step ch3 0 and u1 = step ch3 1 in
+  check
+    "priority-capped hysteresis: capital overtakes kept minor city, close \
+     neighbour and new road do not displace kept points"
+    (has s0 0 && (not (has s0 1)) && has s0 2 && has s1 1 && no_overlaps s1
+    && has t0 0 && has t1 0 && (not (has t1 1))
+    && has u0 0 && has u1 0 && no_overlaps u1)
     ""
 
 let () =

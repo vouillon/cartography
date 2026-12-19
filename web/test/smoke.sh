@@ -160,17 +160,18 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     # interest below their icons on up to three lines (December 17, 2026), images of
     # more heights, so more shelves: the views alone take 111 to 161 rows, together 298;
     # 200 to 264 rows empty the atlas twice, 272 to 288 evict once and never empty it:
-    # 280.
+    # 280. With priority-capped hysteresis (December 19, 2026), the four views take 273
+    # rows together: 256 to 268 evict twice and never empty it: 264.
     evict = ("(async () => { await __map.settled(60000); for (const [lon, lat] of [[6.1100, 49.6000], [6.1500, 49.6200], "
              "[6.0900, 49.6250], [6.1290, 49.6105]]) { __map.setView(lon, lat, 16.6); await __map.settled(60000); } "
              "const s = __map.labelStats(); const k = __map.labels().filter(l => l[2] > 0 && l[3] > 0 && l[2] < innerWidth && "
              "l[3] < innerHeight).map(l => l[0]); const w = __map.labelWorker ? __map.labelWorker() : null; "
              "return [s.atlasEvictions, s.atlasResets, s.dropped, k.includes('Boulevard Royal'), w ? [w.drawn, w.fallback] : null]; })()")
-    shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=280&labelworker=0', 'width': 800,
+    shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=264&labelworker=0', 'width': 800,
                   'height': 600, 'evals': [evict]})
     # The same with the label worker (default), which draws the atlas's images (the page packs
     # and evicts): its images drawn, no fallback.
-    shots.append({'name': 'luxembourg-m9-evict-worker', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=280',
+    shots.append({'name': 'luxembourg-m9-evict-worker', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=264',
                   'width': 800, 'height': 600, 'evals': [evict]})
     # A zoom-out of two levels in one frame, two frames later: no two labels drawn
     # overlapping (Label_layer.set_hide). Not a regression test of the hiding: both
@@ -315,7 +316,7 @@ for r in d['results']:
                 problems.append(f'atlas eviction: [evictions, resets, dropped, expected label drawn] = {v}')
             if n.endswith('-worker') and not (isinstance(v, list) and v[4] and v[4][0] > 0 and v[4][1] is None):
                 problems.append(f'atlas eviction with the worker: [images it drew, fallback] = {v[4] if isinstance(v, list) else v}')
-            print(f'     atlas of 280 rows: [evictions, resets, dropped, expected label drawn, worker] = {v}')
+            print(f'     atlas of 264 rows: [evictions, resets, dropped, expected label drawn, worker] = {v}')
         elif n.endswith('-edge'):
             if not v: problems.append('no label centred just outside the view')
             print(f'     labels centred just outside the view: {v}')
