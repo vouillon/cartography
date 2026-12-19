@@ -17,34 +17,34 @@
 #include <caml/custom.h>
 #include <caml/bigarray.h>
 
-/* Bounded, lock-avoiding size-classed buffer cache for 4 KiB .. 4 MiB managed
-   Bigarray buffers. Eliminates glibc _int_malloc arena lock contention on
-   cross-domain producer/consumer churn and repeated mmap/minor-fault overhead.
-   Contended trylock calls fall straight through to malloc/free with zero wait. */
+/* Bounded, lock-avoiding size-classed buffer cache for 4 KiB .. 1 MiB managed
+   Bigarray buffers (quarter-power-of-2 classes: max 14% internal slack, leaving
+   > 1 MiB long-lived column buffers exact-sized). Eliminates glibc _int_malloc
+   arena lock contention on cross-domain producer/consumer churn. Contended
+   trylock calls fall straight through to malloc/free with zero wait. */
 
 #define EBUF_POOL_MIN ((size_t)4096)
-#define EBUF_POOL_MAX ((size_t)(4u << 20))
-#define EBUF_NUM_CLASSES 21
-#define EBUF_MAX_SLOTS 16
-#define EBUF_POOL_MAX_BYTES ((size_t)(48u << 20))
+#define EBUF_POOL_MAX ((size_t)(1u << 20))
+#define EBUF_NUM_CLASSES 33
+#define EBUF_MAX_SLOTS 12
+#define EBUF_POOL_MAX_BYTES ((size_t)(24u << 20))
 
 static const size_t ebuf_class_sizes[EBUF_NUM_CLASSES] = {
-  4u << 10,   6u << 10,
-  8u << 10,   12u << 10,
-  16u << 10,  24u << 10,
-  32u << 10,  48u << 10,
-  64u << 10,  96u << 10,
-  128u << 10, 192u << 10,
-  256u << 10, 384u << 10,
-  512u << 10, 768u << 10,
-  1u << 20,   1536u << 10,
-  2u << 20,   3u << 20,
-  4u << 20
+  4u << 10,   5u << 10,   6u << 10,   7u << 10,
+  8u << 10,   10u << 10,  12u << 10,  14u << 10,
+  16u << 10,  20u << 10,  24u << 10,  28u << 10,
+  32u << 10,  40u << 10,  48u << 10,  56u << 10,
+  64u << 10,  80u << 10,  96u << 10,  112u << 10,
+  128u << 10, 160u << 10, 192u << 10, 224u << 10,
+  256u << 10, 320u << 10, 384u << 10, 448u << 10,
+  512u << 10, 640u << 10, 768u << 10, 896u << 10,
+  1024u << 10
 };
 
 static const int ebuf_class_max_slots[EBUF_NUM_CLASSES] = {
-  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
-  8,  8,  8,  8,
+  12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+  12, 12, 12, 12, 12,
+  8,  8,  8,  8,  8,  8,  8,  8,
   4,  4,  4,  4
 };
 
@@ -66,26 +66,26 @@ static inline int ebuf_class_for_req(size_t req)
   size_t x = req - 1;
   int msb = 63 - __builtin_clzll((unsigned long long)x);
   size_t base = (size_t)1 << msb;
-  size_t mid = base + (base >> 1);
-  return 2 * (msb - 12) + (req <= mid ? 1 : 2);
+  int sub = (int)((x - base) >> (msb - 2)) + 1;
+  return 4 * (msb - 12) + sub;
 }
 
 #ifdef __GLIBC__
 static inline int ebuf_class_for_usable(size_t usable)
 {
-  if (usable < EBUF_POOL_MIN || usable > EBUF_POOL_MAX + (EBUF_POOL_MAX >> 2))
+  if (usable < EBUF_POOL_MIN || usable > EBUF_POOL_MAX + (EBUF_POOL_MAX >> 3))
     return -1;
   int msb = 63 - __builtin_clzll((unsigned long long)usable);
   int cls;
-  if (msb >= 22) {
+  if (msb >= 20) {
     cls = EBUF_NUM_CLASSES - 1;
   } else {
     size_t base = (size_t)1 << msb;
-    size_t mid = base + (base >> 1);
-    cls = 2 * (msb - 12) + (usable >= mid ? 1 : 0);
+    int sub = (int)((usable - base) >> (msb - 2));
+    cls = 4 * (msb - 12) + sub;
   }
   size_t csz = ebuf_class_sizes[cls];
-  if (usable >= csz && usable <= csz + (csz >> 2)) return cls;
+  if (usable >= csz && usable <= csz + (csz >> 3)) return cls;
   return -1;
 }
 #endif
