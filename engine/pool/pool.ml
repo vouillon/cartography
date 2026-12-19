@@ -2,12 +2,18 @@
    completion (avoiding completion mutex/broadcast contention when no caller is
    parked), and batch worker wakeup. *)
 
+let done_shards = 16
+let next_promise_id = Atomic.make 0
+
+type done_shard = { d_lock : Mutex.t; d_cond : Condition.t }
+
 type state = {
   lock : Mutex.t;
   work : Condition.t;
-  done_ : Condition.t;
+  done_ : done_shard array;
   urgent : (unit -> unit) Queue.t;
   queue : (unit -> unit) Queue.t;
+  pending_tasks : int Atomic.t;
   mutable idle_workers : int;  (** Guarded by [lock]. *)
   mutable stop : bool;
   mutable workers : unit Domain.t list;
@@ -17,9 +23,12 @@ let state =
   {
     lock = Mutex.create ();
     work = Condition.create ();
-    done_ = Condition.create ();
+    done_ =
+      Array.init done_shards (fun _ ->
+          { d_lock = Mutex.create (); d_cond = Condition.create () });
     urgent = Queue.create ();
     queue = Queue.create ();
+    pending_tasks = Atomic.make 0;
     idle_workers = 0;
     stop = false;
     workers = [];
@@ -36,8 +45,14 @@ let run_task task =
   Fun.protect ~finally:(fun () -> Domain.DLS.set in_task was) task
 
 let pop_locked () =
-  if not (Queue.is_empty state.urgent) then Some (Queue.pop state.urgent)
-  else if not (Queue.is_empty state.queue) then Some (Queue.pop state.queue)
+  if not (Queue.is_empty state.urgent) then begin
+    Atomic.decr state.pending_tasks;
+    Some (Queue.pop state.urgent)
+  end
+  else if not (Queue.is_empty state.queue) then begin
+    Atomic.decr state.pending_tasks;
+    Some (Queue.pop state.queue)
+  end
   else None
 
 let rec worker () =
@@ -52,6 +67,7 @@ let rec worker () =
   if state.stop then Mutex.unlock state.lock
   else begin
     let task =
+      Atomic.decr state.pending_tasks;
       if not (Queue.is_empty state.urgent) then Queue.pop state.urgent
       else Queue.pop state.queue
     in
@@ -97,12 +113,14 @@ let wake_locked count =
 let submit_one task =
   Mutex.lock state.lock;
   Queue.push task state.queue;
+  Atomic.incr state.pending_tasks;
   wake_locked 1;
   Mutex.unlock state.lock
 
 let submit_urgent task =
   Mutex.lock state.lock;
   Queue.push task state.urgent;
+  Atomic.incr state.pending_tasks;
   wake_locked 1;
   Mutex.unlock state.lock
 
@@ -111,6 +129,7 @@ let submit_batch nw task =
   for _ = 1 to nw do
     Queue.push task state.queue
   done;
+  ignore (Atomic.fetch_and_add state.pending_tasks nw : int);
   wake_locked nw;
   Mutex.unlock state.lock
 
@@ -119,6 +138,7 @@ let submit_many tasks =
   if k > 0 then begin
     Mutex.lock state.lock;
     List.iter (fun t -> Queue.push t state.queue) tasks;
+    ignore (Atomic.fetch_and_add state.pending_tasks k : int);
     wake_locked k;
     Mutex.unlock state.lock
   end
@@ -130,7 +150,18 @@ type 'a result =
   | Value of 'a
   | Raised of exn * Printexc.raw_backtrace
 
-type 'a promise = { result : 'a result Atomic.t; waiters : int Atomic.t }
+type 'a promise = {
+  result : 'a result Atomic.t;
+  waiters : int Atomic.t;
+  shard : int;
+}
+
+let make_promise () =
+  {
+    result = Atomic.make Pending;
+    waiters = Atomic.make 0;
+    shard = Atomic.fetch_and_add next_promise_id 1 land (done_shards - 1);
+  }
 
 let make_task p f () =
   let r =
@@ -140,14 +171,15 @@ let make_task p f () =
   in
   Atomic.set p.result r;
   if Atomic.get p.waiters > 0 then
-    Mutex.protect state.lock (fun () ->
-        if Atomic.get p.waiters > 0 then Condition.broadcast state.done_)
+    let sh = Array.unsafe_get state.done_ p.shard in
+    Mutex.protect sh.d_lock (fun () ->
+        if Atomic.get p.waiters > 0 then Condition.broadcast sh.d_cond)
 
 let submit p f = submit_one (make_task p f)
 
 let async f =
   if parallel () then begin
-    let p = { result = Atomic.make Pending; waiters = Atomic.make 0 } in
+    let p = make_promise () in
     ensure_workers ();
     submit p f;
     p
@@ -158,11 +190,11 @@ let async f =
       | v -> Value v
       | exception e -> Raised (e, Printexc.get_raw_backtrace ())
     in
-    { result = Atomic.make r; waiters = Atomic.make 0 }
+    { result = Atomic.make r; waiters = Atomic.make 0; shard = 0 }
 
 let async_urgent f =
   if parallel () then begin
-    let p = { result = Atomic.make Pending; waiters = Atomic.make 0 } in
+    let p = make_promise () in
     ensure_workers ();
     submit_urgent (make_task p f);
     p
@@ -173,31 +205,38 @@ let async_urgent f =
       | v -> Value v
       | exception e -> Raised (e, Printexc.get_raw_backtrace ())
     in
-    { result = Atomic.make r; waiters = Atomic.make 0 }
+    { result = Atomic.make r; waiters = Atomic.make 0; shard = 0 }
 
-(* Waits for [p], running queued tasks meanwhile (urgent queue first). *)
+(* Waits for [p], running queued tasks meanwhile (urgent queue first) and sleeping
+   on [p]'s sharded completion condvar (never acquiring global [state.lock] while
+   parked, avoiding 64-core completion herds). *)
 let wait p =
-  Mutex.lock state.lock;
+  let sh = Array.unsafe_get state.done_ p.shard in
   let rec loop () =
     match Atomic.get p.result with
-    | Pending -> (
-        match pop_locked () with
+    | Pending ->
+        let stolen =
+          if Atomic.get state.pending_tasks > 0 then
+            Mutex.protect state.lock pop_locked
+          else None
+        in
+        (match stolen with
         | Some task ->
-            Mutex.unlock state.lock;
             run_task task;
-            Mutex.lock state.lock;
             loop ()
         | None ->
+            Mutex.lock sh.d_lock;
             Atomic.incr p.waiters;
             (match Atomic.get p.result with
-            | Pending -> Condition.wait state.done_ state.lock
+            | Pending when Atomic.get state.pending_tasks = 0 ->
+                Condition.wait sh.d_cond sh.d_lock
             | _ -> ());
             Atomic.decr p.waiters;
+            Mutex.unlock sh.d_lock;
             loop ())
     | _ -> ()
   in
-  loop ();
-  Mutex.unlock state.lock
+  loop ()
 
 let await p =
   let r =
@@ -237,7 +276,7 @@ let map_ordered ~n ?window ?window_fn f consume =
       let batch = ref [] in
       while !started < limit do
         let i = !started in
-        let p = { result = Atomic.make Pending; waiters = Atomic.make 0 } in
+        let p = make_promise () in
         promises.(i) <- Some p;
         batch := make_task p (fun () -> f i) :: !batch;
         incr started
@@ -294,25 +333,35 @@ let iter ~n f =
     let done_lock = Mutex.create () in
     let done_cond = Condition.create () in
     let rec run_loop () =
-      let i = Atomic.fetch_and_add next 1 in
-      if i < n then begin
-        let skip =
-          match Atomic.get err with Some (j, _, _) -> i > j | None -> false
+      let cur = Atomic.get next in
+      if cur < n then begin
+        let step =
+          if nw >= 7 && n - cur >= 4 * (nw + 1) then
+            min 8 ((n - cur) / (4 * (nw + 1)))
+          else 1
         in
-        if not skip then
-          begin try f i
-          with e ->
-            let bt = Printexc.get_raw_backtrace () in
-            let rec record () =
-              match Atomic.get err with
-              | Some (j, _, _) when j <= i -> ()
-              | cur ->
-                  if not (Atomic.compare_and_set err cur (Some (i, e, bt))) then
-                    record ()
+        let i0 = Atomic.fetch_and_add next step in
+        if i0 < n then begin
+          let stop = min n (i0 + step) in
+          for i = i0 to stop - 1 do
+            let skip =
+              match Atomic.get err with Some (j, _, _) -> i > j | None -> false
             in
-            record ()
-          end;
-        run_loop ()
+            if not skip then
+              try f i
+              with e ->
+                let bt = Printexc.get_raw_backtrace () in
+                let rec record () =
+                  match Atomic.get err with
+                  | Some (j, _, _) when j <= i -> ()
+                  | cur ->
+                      if not (Atomic.compare_and_set err cur (Some (i, e, bt)))
+                      then record ()
+                in
+                record ()
+          done;
+          run_loop ()
+        end
       end
     in
     let worker_task () =
@@ -325,20 +374,20 @@ let iter ~n f =
     submit_batch nw worker_task;
     run_task run_loop;
     while Atomic.get remaining > 0 do
-      Mutex.lock state.lock;
-      if not (Queue.is_empty state.queue) then begin
-        let task = Queue.pop state.queue in
-        Mutex.unlock state.lock;
-        run_task task
-      end
-      else begin
-        Mutex.unlock state.lock;
-        Mutex.lock done_lock;
-        while Atomic.get remaining > 0 do
-          Condition.wait done_cond done_lock
-        done;
-        Mutex.unlock done_lock
-      end
+      let stolen =
+        if Atomic.get state.pending_tasks > 0 then
+          Mutex.protect state.lock pop_locked
+        else None
+      in
+      match stolen with
+      | Some task -> run_task task
+      | None ->
+          Mutex.lock done_lock;
+          while Atomic.get remaining > 0 && Atomic.get state.pending_tasks = 0
+          do
+            Condition.wait done_cond done_lock
+          done;
+          Mutex.unlock done_lock
     done;
     match Atomic.get err with
     | None -> ()

@@ -1,4 +1,3 @@
-open Engine
 open Bigarray
 module Map_pack = Map_format.Map_pack
 module Route_pack = Map_format.Route_pack
@@ -39,72 +38,113 @@ let hilbert_order xs ys =
    cell pack stores the integer, which gives back 0. *)
 let quantise v = (Float.round (v *. 10.) /. 10.) +. 0.
 
+module PT = Engine_plan.Table
+
+let col_pos tbl name =
+  let schema = PT.schema tbl in
+  let rec find i =
+    if i >= Array.length schema then
+      invalid_arg (Printf.sprintf "Routing_pack.shapes: missing column %s" name)
+    else if String.equal (fst schema.(i)) name then i
+    else find (i + 1)
+  in
+  find 0
+
+let int_list_view (col : Engine_core.Column.any) =
+  Engine_core.Slice.Int_list.of_slice
+    (Engine_core.Slice.of_column
+       (Engine_core.Column.cast
+          (Engine_core.Type.List Engine_core.Type.Int) col))
+
 (* The shapes of the kept rows ([edge_rows], increasing), projected and quantised:
-   [shape_first] (one offset per edge, then the total) and [shape_xy]. Two scans of
-   the edges, the first to count the points, so that the coordinates go straight into
-   float32 arrays. *)
+   [shape_first] (one offset per edge, then the total) and [shape_xy]. Two
+   parallel chunk scans of the edges, the first to count the points, so that the
+   coordinates go straight into float32 arrays. *)
 let shapes ~frame ~edges ~(edge_rows : Graph_file.int32s) =
   let ne = Array1.dim edge_rows in
   let first = Array1.create int32 c_layout (ne + 1) in
-  let points = ref 0 in
-  let row = ref 0 and e = ref 0 in
-  let edge_row i =
-    Int32.to_int (Array1.unsafe_get edge_rows i) land 0xFFFF_FFFF
-  in
-  Q.scan edges
-  |> Q.select [ Route_tables.Edges.lons ]
-  |> Q.iter_batches (fun b ->
-      let lons_v =
-        Slice.Int_list.of_slice (Batch.column b Route_tables.Edges.lons)
-      in
-      let len_b = Batch.length b in
-      for i = 0 to len_b - 1 do
-        if !e < ne && edge_row !e = !row then begin
-          first.{!e} <- Int32.of_int !points;
-          points :=
-            !points
-            + (Slice.Int_list.row_end lons_v i
-              - Slice.Int_list.row_start lons_v i);
-          incr e
-        end;
-        incr row
-      done);
-  if !points > 0xFFFF_FFFF then
-    invalid_arg
-      "Routing_pack.shapes: exceeds 2^32 - 1 shape points for OSMROUTE v3";
-  first.{ne} <- Int32.of_int !points;
-  let xy = Array1.create float32 c_layout (2 * !points) in
-  let k = ref 0 in
-  row := 0;
-  e := 0;
-  Q.scan edges
-  |> Q.select [ Route_tables.Edges.lons; Route_tables.Edges.lats ]
-  |> Q.iter_batches (fun b ->
-      let lons_v =
-        Slice.Int_list.of_slice (Batch.column b Route_tables.Edges.lons)
-      in
-      let lats_v =
-        Slice.Int_list.of_slice (Batch.column b Route_tables.Edges.lats)
-      in
-      let len_b = Batch.length b in
-      for i = 0 to len_b - 1 do
-        if !e < ne && edge_row !e = !row then begin
-          let x0 = Slice.Int_list.row_start lons_v i
-          and x1 = Slice.Int_list.row_end lons_v i in
-          let y0 = Slice.Int_list.row_start lats_v i in
-          for p = 0 to x1 - x0 - 1 do
-            let lon = Slice.Int_list.elem lons_v (x0 + p) in
-            let lat = Slice.Int_list.elem lats_v (y0 + p) in
-            let kk = !k in
-            xy.{2 * kk} <- quantise (Map_pack.x_of_lon frame lon);
-            xy.{(2 * kk) + 1} <- quantise (Map_pack.y_of_lat frame lat);
-            k := kk + 1
-          done;
-          incr e
-        end;
-        incr row
-      done);
-  (first, xy, !points)
+  if ne = 0 then begin
+    Array1.unsafe_set first 0 0l;
+    (first, Array1.create float32 c_layout 0, 0)
+  end
+  else begin
+    let nc = PT.chunk_count edges in
+    let lons_col = col_pos edges "lons" in
+    let lats_col = col_pos edges "lats" in
+    let[@inline] edge_row i =
+      Int32.to_int (Array1.unsafe_get edge_rows i) land 0xFFFF_FFFF
+    in
+    let lower_bound target =
+      let lo = ref 0 and hi = ref ne in
+      while !lo < !hi do
+        let mid = (!lo + !hi) lsr 1 in
+        if edge_row mid < target then lo := mid + 1 else hi := mid
+      done;
+      !lo
+    in
+    let chunk_e0 = Array.make (nc + 1) 0 in
+    for c = 0 to nc - 1 do
+      chunk_e0.(c) <- lower_bound (PT.chunk_start edges c)
+    done;
+    chunk_e0.(nc) <- lower_bound (PT.length edges);
+    if chunk_e0.(nc) <> ne then
+      invalid_arg "Routing_pack.shapes: edge_rows out of range";
+    (* Pass 1: count shape points per kept edge in parallel across chunks. *)
+    Engine_pool.Pool.iter ~n:nc (fun c ->
+        let e0 = chunk_e0.(c) and e1 = chunk_e0.(c + 1) in
+        if e0 < e1 then begin
+          let row0 = PT.chunk_start edges c in
+          let cols = PT.read_chunk ~columns:[ lons_col ] edges c in
+          let lons_v = int_list_view cols.(0) in
+          for e = e0 to e1 - 1 do
+            let i = edge_row e - row0 in
+            let len =
+              Engine_core.Slice.Int_list.row_end lons_v i
+              - Engine_core.Slice.Int_list.row_start lons_v i
+            in
+            Array1.unsafe_set first e (Int32.of_int len)
+          done
+        end);
+    (* Sequential exclusive prefix sum to compute per-edge offsets. *)
+    let points = ref 0 in
+    for e = 0 to ne - 1 do
+      let len = Int32.to_int (Array1.unsafe_get first e) land 0xFFFF_FFFF in
+      Array1.unsafe_set first e (Int32.of_int !points);
+      points := !points + len
+    done;
+    let total_points = !points in
+    if total_points > 0xFFFF_FFFF then
+      invalid_arg
+        "Routing_pack.shapes: exceeds 2^32 - 1 shape points for OSMROUTE v3";
+    Array1.unsafe_set first ne (Int32.of_int total_points);
+    (* Pass 2: project and quantise coordinates directly into disjoint ranges of [xy]. *)
+    let xy = Array1.create float32 c_layout (2 * total_points) in
+    Engine_pool.Pool.iter ~n:nc (fun c ->
+        let e0 = chunk_e0.(c) and e1 = chunk_e0.(c + 1) in
+        if e0 < e1 then begin
+          let row0 = PT.chunk_start edges c in
+          let cols = PT.read_chunk ~columns:[ lons_col; lats_col ] edges c in
+          let lons_v = int_list_view cols.(0) in
+          let lats_v = int_list_view cols.(1) in
+          for e = e0 to e1 - 1 do
+            let i = edge_row e - row0 in
+            let x0 = Engine_core.Slice.Int_list.row_start lons_v i
+            and x1 = Engine_core.Slice.Int_list.row_end lons_v i in
+            let y0 = Engine_core.Slice.Int_list.row_start lats_v i in
+            let k0 = Int32.to_int (Array1.unsafe_get first e) land 0xFFFF_FFFF in
+            for p = 0 to x1 - x0 - 1 do
+              let lon = Engine_core.Slice.Int_list.elem lons_v (x0 + p) in
+              let lat = Engine_core.Slice.Int_list.elem lats_v (y0 + p) in
+              let kk = k0 + p in
+              Array1.unsafe_set xy (2 * kk)
+                (quantise (Map_pack.x_of_lon frame lon));
+              Array1.unsafe_set xy ((2 * kk) + 1)
+                (quantise (Map_pack.y_of_lat frame lat))
+            done
+          done
+        end);
+    (first, xy, total_points)
+  end
 
 (* The segments (point [k] to [k + 1] within an edge), in Hilbert order of their
    midpoints computed on the float32 values: stably radix-sorted off-heap on the 32-bit
@@ -113,51 +153,101 @@ let shapes ~frame ~edges ~(edge_rows : Graph_file.int32s) =
 let snap_segments (first : (int32, int32_elt, c_layout) Array1.t)
     (xy : (float, float32_elt, c_layout) Array1.t) =
   let ne = Array1.dim first - 1 in
-  let get (a : (int32, int32_elt, c_layout) Array1.t) i =
-    Int32.to_int a.{i} land 0xFFFF_FFFF
-  in
-  let iter f =
-    for e = 0 to ne - 1 do
-      for k = get first e to get first (e + 1) - 2 do
-        f k
-      done
-    done
-  in
-  let mid c k = (xy.{(2 * k) + c} +. xy.{(2 * (k + 1)) + c}) /. 2. in
-  let n = ref 0
-  and x0 = ref infinity
-  and x1 = ref neg_infinity
-  and y0 = ref infinity
-  and y1 = ref neg_infinity in
-  iter (fun k ->
-      incr n;
-      x0 := Float.min !x0 (mid 0 k);
-      x1 := Float.max !x1 (mid 0 k);
-      y0 := Float.min !y0 (mid 1 k);
-      y1 := Float.max !y1 (mid 1 k));
-  let side = 65535. in
-  let q v lo hi =
-    if hi >. lo then int_of_float ((v -. lo) /. (hi -. lo) *. side) else 0
-  in
-  let n = !n in
-  let keys = Engine_buffer.create Engine_buffer.int64 n in
-  let segs = Engine_buffer.create Engine_buffer.int32 n in
-  let i = ref 0 in
-  iter (fun k ->
-      let key =
-        Spatial.Hilbert.key ~order:16
-          (q (mid 0 k) !x0 !x1)
-          (q (mid 1 k) !y0 !y1)
-      in
-      Array1.unsafe_set keys !i (Int64.of_int key);
-      Array1.unsafe_set segs !i (Int32.of_int k);
-      incr i);
-  if n > 1 then begin
-    let tmp_keys = Engine_buffer.create Engine_buffer.int64 n in
-    let tmp_idx = Engine_buffer.create Engine_buffer.int32 n in
-    Engine_kernels.Active.radix_sort keys segs tmp_keys tmp_idx ~len:n ~bits:32
-  end;
-  segs
+  if ne <= 0 then Engine_buffer.create Engine_buffer.int32 0
+  else begin
+    let[@inline] get (a : (int32, int32_elt, c_layout) Array1.t) i =
+      Int32.to_int (Array1.unsafe_get a i) land 0xFFFF_FFFF
+    in
+    let[@inline] mid c k =
+      (Array1.unsafe_get xy ((2 * k) + c)
+      +. Array1.unsafe_get xy ((2 * (k + 1)) + c))
+      /. 2.
+    in
+    let nd = Engine_pool.Pool.domains () in
+    let nt = if nd <= 1 || ne < 4096 then 1 else min ne (max 1 (8 * nd)) in
+    let tile_n = Array.make nt 0 in
+    let tile_x0 = Array.make nt infinity in
+    let tile_x1 = Array.make nt neg_infinity in
+    let tile_y0 = Array.make nt infinity in
+    let tile_y1 = Array.make nt neg_infinity in
+    Engine_pool.Pool.iter ~n:nt (fun t ->
+        let e0 = t * ne / nt and e1 = (t + 1) * ne / nt in
+        let cnt = ref 0
+        and lx0 = ref infinity
+        and lx1 = ref neg_infinity
+        and ly0 = ref infinity
+        and ly1 = ref neg_infinity in
+        for e = e0 to e1 - 1 do
+          let k0 = get first e and k1 = get first (e + 1) - 2 in
+          if k0 <= k1 then begin
+            cnt := !cnt + (k1 - k0 + 1);
+            for k = k0 to k1 do
+              let mx = mid 0 k and my = mid 1 k in
+              lx0 := Float.min !lx0 mx;
+              lx1 := Float.max !lx1 mx;
+              ly0 := Float.min !ly0 my;
+              ly1 := Float.max !ly1 my
+            done
+          end
+        done;
+        tile_n.(t) <- !cnt;
+        tile_x0.(t) <- !lx0;
+        tile_x1.(t) <- !lx1;
+        tile_y0.(t) <- !ly0;
+        tile_y1.(t) <- !ly1);
+    let tile_off = Array.make nt 0 in
+    let n = ref 0
+    and x0 = ref infinity
+    and x1 = ref neg_infinity
+    and y0 = ref infinity
+    and y1 = ref neg_infinity in
+    for t = 0 to nt - 1 do
+      tile_off.(t) <- !n;
+      n := !n + tile_n.(t);
+      x0 := Float.min !x0 tile_x0.(t);
+      x1 := Float.max !x1 tile_x1.(t);
+      y0 := Float.min !y0 tile_y0.(t);
+      y1 := Float.max !y1 tile_y1.(t)
+    done;
+    let n = !n and x0 = !x0 and x1 = !x1 and y0 = !y0 and y1 = !y1 in
+    let side = 65535. in
+    let[@inline] q v lo hi =
+      if hi >. lo then int_of_float ((v -. lo) /. (hi -. lo) *. side) else 0
+    in
+    let keys = Engine_buffer.create Engine_buffer.int64 n in
+    let segs = Engine_buffer.create Engine_buffer.int32 n in
+    Fun.protect
+      ~finally:(fun () -> ignore (Engine_buffer.try_destroy keys))
+      (fun () ->
+        Engine_pool.Pool.iter ~n:nt (fun t ->
+            let e0 = t * ne / nt and e1 = (t + 1) * ne / nt in
+            let i = ref tile_off.(t) in
+            for e = e0 to e1 - 1 do
+              let k0 = get first e and k1 = get first (e + 1) - 2 in
+              for k = k0 to k1 do
+                let key =
+                  Spatial.Hilbert.key ~order:16
+                    (q (mid 0 k) x0 x1)
+                    (q (mid 1 k) y0 y1)
+                in
+                Array1.unsafe_set keys !i (Int64.of_int key);
+                Array1.unsafe_set segs !i (Int32.of_int k);
+                incr i
+              done
+            done);
+        if n > 1 then begin
+          let tmp_keys = Engine_buffer.create Engine_buffer.int64 n in
+          let tmp_idx = Engine_buffer.create Engine_buffer.int32 n in
+          Fun.protect
+            ~finally:(fun () ->
+              ignore (Engine_buffer.try_destroy tmp_keys);
+              ignore (Engine_buffer.try_destroy tmp_idx))
+            (fun () ->
+              Engine_kernels.Active.radix_sort keys segs tmp_keys tmp_idx ~len:n
+                ~bits:32)
+        end);
+    segs
+  end
 
 let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
   let graph_file = tmp ^ ".graph" in
@@ -181,6 +271,7 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
         Graph_file.write_with_edge_map ~arc_edge_file ~vertices ~edges
           graph_file
       in
+      let n_edges = Array1.dim edge_rows in
       Gc.full_major ();
       for gi = 0 to ng - 1 do
         cch ~graph:graph_file
@@ -188,56 +279,73 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
             (List.filteri (fun k _ -> groups.(k) = gi) (Array.to_list profiles))
           (cch_file gi)
       done;
-      let shape_first, shape_xy, points = shapes ~frame ~edges ~edge_rows in
-      let snap_seg = snap_segments shape_first shape_xy in
-      let names =
-        String.concat ""
-          (Array.to_list (Array.map (fun s -> s ^ "\n") profiles))
+      let shape_first, shape_xy, points =
+        Fun.protect
+          ~finally:(fun () -> ignore (Engine_buffer.try_destroy edge_rows))
+          (fun () -> shapes ~frame ~edges ~edge_rows)
       in
-      let section name dtype count write =
-        { Flat_out.name; dtype; count; write }
-      in
-      let file name f =
-        section name 1 (Flat_out.file_length f) (Flat_out.file f)
-      in
-      let frame_floats = Map_pack.frame_floats frame in
-      (* The sections of {!Map_format.Route_pack.to_bytes}, in its order. *)
-      let sections =
-        [
-          section "frame" 7
-            (Array.length frame_floats)
-            (Flat_out.floats_f64 frame_floats);
-          section "profiles" 1 (String.length names) (Flat_out.string names);
-          file "graph" graph_file;
-          section "groups" 4 (Array.length groups) (Flat_out.ints_u32 groups);
-        ]
-        @ List.init ng (fun g -> file (Printf.sprintf "cch:%d" g) (cch_file g))
-        @ [
-            section "arc_edge" 4 n_arcs (Flat_out.file arc_edge_file);
-            section "shape_first" 4 (Array1.dim shape_first)
-              (Flat_out.int32s shape_first);
-            section "shape_xy" 6 (Array1.dim shape_xy)
-              (Flat_out.float32s shape_xy);
-            section "snap_seg" 4 (Array1.dim snap_seg)
-              (Flat_out.int32s snap_seg);
-          ]
-      in
-      let bytes =
-        Out_channel.with_open_bin out (fun oc ->
-            Flat_out.write oc ~magic:Route_pack.magic
-              ~version:Route_pack.version sections)
-      in
-      ( {
-          graph = gstats;
-          edges = Array1.dim edge_rows;
-          shape_points = points;
-          segments = Array1.dim snap_seg;
-        },
-        {
-          file_bytes = bytes;
-          graph_bytes = Flat_out.file_length graph_file;
-          cch_bytes = List.init ng (fun g -> Flat_out.file_length (cch_file g));
-        } ))
+      Fun.protect
+        ~finally:(fun () ->
+          ignore (Engine_buffer.try_destroy shape_first);
+          ignore (Engine_buffer.try_destroy shape_xy))
+        (fun () ->
+          let snap_seg = snap_segments shape_first shape_xy in
+          let n_segments = Array1.dim snap_seg in
+          Fun.protect
+            ~finally:(fun () -> ignore (Engine_buffer.try_destroy snap_seg))
+            (fun () ->
+              let names =
+                String.concat ""
+                  (Array.to_list (Array.map (fun s -> s ^ "\n") profiles))
+              in
+              let section name dtype count write =
+                { Flat_out.name; dtype; count; write }
+              in
+              let file name f =
+                section name 1 (Flat_out.file_length f) (Flat_out.file f)
+              in
+              let frame_floats = Map_pack.frame_floats frame in
+              (* The sections of {!Map_format.Route_pack.to_bytes}, in its order. *)
+              let sections =
+                [
+                  section "frame" 7
+                    (Array.length frame_floats)
+                    (Flat_out.floats_f64 frame_floats);
+                  section "profiles" 1 (String.length names)
+                    (Flat_out.string names);
+                  file "graph" graph_file;
+                  section "groups" 4 (Array.length groups)
+                    (Flat_out.ints_u32 groups);
+                ]
+                @ List.init ng (fun g ->
+                    file (Printf.sprintf "cch:%d" g) (cch_file g))
+                @ [
+                    section "arc_edge" 4 n_arcs (Flat_out.file arc_edge_file);
+                    section "shape_first" 4 (Array1.dim shape_first)
+                      (Flat_out.int32s shape_first);
+                    section "shape_xy" 6 (Array1.dim shape_xy)
+                      (Flat_out.float32s shape_xy);
+                    section "snap_seg" 4 (Array1.dim snap_seg)
+                      (Flat_out.int32s snap_seg);
+                  ]
+              in
+              let bytes =
+                Out_channel.with_open_bin out (fun oc ->
+                    Flat_out.write oc ~magic:Route_pack.magic
+                      ~version:Route_pack.version sections)
+              in
+              ( {
+                  graph = gstats;
+                  edges = n_edges;
+                  shape_points = points;
+                  segments = n_segments;
+                },
+                {
+                  file_bytes = bytes;
+                  graph_bytes = Flat_out.file_length graph_file;
+                  cch_bytes =
+                    List.init ng (fun g -> Flat_out.file_length (cch_file g));
+                } ))))
 
 let build ~frame ~groups ~cch ~vertices ~edges =
   let out = Filename.temp_file "osm-ng-routing-pack" ".routing" in

@@ -2633,6 +2633,56 @@ value caml_osmk_dict_probe_batch_byte(value *argv, int argn)
       argv[6], argv[7], argv[8], argv[9], argv[10]);
 }
 
+extern uintptr_t osmk_dict_collect_misses(
+    const int32_t *src_codes, const uint8_t *valid, uintptr_t len,
+    int32_t *remap, uintptr_t remap_len, int32_t *out_uniq);
+
+extern uintptr_t osmk_dict_remap_codes(
+    const int32_t *src_codes, const uint8_t *valid, int32_t *dst_codes,
+    uintptr_t len, const int32_t *remap, uintptr_t remap_len);
+
+intnat caml_osmk_dict_collect_misses(
+    value src_codes, value valid, intnat has_valid, intnat pos, intnat len,
+    value remap, value out_uniq)
+{
+  if (len <= 0) return 0;
+  const int32_t *sc = (const int32_t *)Caml_ba_data_val(src_codes) + pos;
+  const uint8_t *vp = has_valid ? ((const uint8_t *)Caml_ba_data_val(valid) + pos) : NULL;
+  int32_t *rm = (int32_t *)Caml_ba_data_val(remap);
+  uintptr_t rlen = (uintptr_t)Caml_ba_array_val(remap)->dim[0];
+  int32_t *uq = (int32_t *)Caml_ba_data_val(out_uniq);
+  return (intnat)osmk_dict_collect_misses(sc, vp, (uintptr_t)len, rm, rlen, uq);
+}
+
+value caml_osmk_dict_collect_misses_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_dict_collect_misses(
+      argv[0], argv[1], Long_val(argv[2]), Long_val(argv[3]), Long_val(argv[4]),
+      argv[5], argv[6]));
+}
+
+intnat caml_osmk_dict_remap_codes(
+    value src_codes, value valid, intnat has_valid, intnat pos,
+    value dst_codes, intnat dpos, intnat len, value remap)
+{
+  if (len <= 0) return 0;
+  const int32_t *sc = (const int32_t *)Caml_ba_data_val(src_codes) + pos;
+  const uint8_t *vp = has_valid ? ((const uint8_t *)Caml_ba_data_val(valid) + pos) : NULL;
+  int32_t *dc = (int32_t *)Caml_ba_data_val(dst_codes) + dpos;
+  const int32_t *rm = (const int32_t *)Caml_ba_data_val(remap);
+  uintptr_t rlen = (uintptr_t)Caml_ba_array_val(remap)->dim[0];
+  return (intnat)osmk_dict_remap_codes(sc, vp, dc, (uintptr_t)len, rm, rlen);
+}
+
+value caml_osmk_dict_remap_codes_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_dict_remap_codes(
+      argv[0], argv[1], Long_val(argv[2]), Long_val(argv[3]),
+      argv[4], Long_val(argv[5]), Long_val(argv[6]), argv[7]));
+}
+
 extern void osmk_csr_add_degrees(const int32_t *tails, uintptr_t len, int32_t *deg);
 extern void osmk_csr_scatter_arcs(
     const int32_t *tails, const int32_t *heads, const int32_t *lengths,

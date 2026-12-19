@@ -3478,6 +3478,74 @@ let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots
     A.unsafe_set out_codes k (Int32.of_int r)
   done
 
+let dict_collect_misses ~src_codes ~valid ~pos ~len ~remap ~out_uniq =
+  let rlen = A.dim remap in
+  let nu = ref 0 in
+  (match valid with
+  | None ->
+      for k = 0 to len - 1 do
+        let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+        if sc >= 0 && sc < rlen && Int32.equal (A.unsafe_get remap sc) (-1l)
+        then begin
+          A.unsafe_set remap sc (-2l);
+          A.unsafe_set out_uniq !nu (Int32.of_int sc);
+          incr nu
+        end
+      done
+  | Some v ->
+      for k = 0 to len - 1 do
+        if A.unsafe_get v (pos + k) <> 0 then begin
+          let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+          if sc >= 0 && sc < rlen && Int32.equal (A.unsafe_get remap sc) (-1l)
+          then begin
+            A.unsafe_set remap sc (-2l);
+            A.unsafe_set out_uniq !nu (Int32.of_int sc);
+            incr nu
+          end
+        end
+      done);
+  !nu
+
+let dict_remap_codes ~src_codes ~valid ~pos ~dst_codes ~dpos ~len ~remap =
+  let rlen = A.dim remap in
+  match valid with
+  | None ->
+      let rec loop k =
+        if k >= len then len
+        else
+          let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+          if sc >= 0 && sc < rlen then begin
+            let dc = A.unsafe_get remap sc in
+            if Int32.compare dc 0l >= 0 then begin
+              A.unsafe_set dst_codes (dpos + k) dc;
+              loop (k + 1)
+            end
+            else k
+          end
+          else k
+      in
+      loop 0
+  | Some v ->
+      let rec loop k =
+        if k >= len then len
+        else if A.unsafe_get v (pos + k) = 0 then begin
+          A.unsafe_set dst_codes (dpos + k) 0l;
+          loop (k + 1)
+        end
+        else
+          let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+          if sc >= 0 && sc < rlen then begin
+            let dc = A.unsafe_get remap sc in
+            if Int32.compare dc 0l >= 0 then begin
+              A.unsafe_set dst_codes (dpos + k) dc;
+              loop (k + 1)
+            end
+            else k
+          end
+          else k
+      in
+      loop 0
+
 let csr_add_degrees ~tails ~len ~deg =
   Engine_buffer.check_range tails ~pos:0 ~len;
   for i = 0 to len - 1 do

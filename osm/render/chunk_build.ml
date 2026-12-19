@@ -357,6 +357,33 @@ let new_v3_chunk_buf ~nf_cap ~v_cap ~p_cap ~t_cap =
     c_tris = Engine_buffer.create Engine_buffer.int32 t_cap;
   }
 
+let reset_v3_chunk_buf (c : v3_chunk_buf) =
+  let stride = c.c_cap + 1 in
+  c.c_nf <- 0;
+  c.c_v_len <- 0;
+  c.c_p_len <- 0;
+  c.c_t_len <- 0;
+  i32_set c.c_meta (4 * stride) 0;
+  i32_set c.c_meta (5 * stride) 0;
+  i32_set c.c_meta (6 * stride) 0
+
+let destroy_v3_chunk_buf (c : v3_chunk_buf) =
+  ignore (Engine_buffer.try_destroy c.c_meta);
+  ignore (Engine_buffer.try_destroy c.c_id);
+  ignore (Engine_buffer.try_destroy c.c_ixs);
+  ignore (Engine_buffer.try_destroy c.c_iys);
+  ignore (Engine_buffer.try_destroy c.c_parts);
+  ignore (Engine_buffer.try_destroy c.c_tris)
+
+let destroy_v3_slice (s : v3_slice) =
+  ignore (Engine_buffer.try_destroy s.s_meta);
+  ignore (Engine_buffer.try_destroy s.s_id);
+  ignore (Engine_buffer.try_destroy s.s_ixs);
+  ignore (Engine_buffer.try_destroy s.s_iys);
+  ignore (Engine_buffer.try_destroy s.s_parts);
+  if Bigarray.Array1.dim s.s_tris > 0 then
+    ignore (Engine_buffer.try_destroy s.s_tris)
+
 let grow_i32_buf (a : Engine_buffer.int32s) used need =
   let cap = ref (max 16 (Bigarray.Array1.dim a)) in
   while !cap < need do
@@ -364,6 +391,7 @@ let grow_i32_buf (a : Engine_buffer.int32s) used need =
   done;
   let b = Engine_buffer.create Engine_buffer.int32 !cap in
   if used > 0 then Engine_buffer.unsafe_blit_i32 a 0 b 0 used;
+  ignore (Engine_buffer.try_destroy a);
   b
 
 let append_slice_run (c : v3_chunk_buf) (s : v3_slice) k0 k1 =
@@ -395,11 +423,14 @@ let append_slice_run (c : v3_chunk_buf) (s : v3_slice) k0 k1 =
         (nf0 + 1);
       Engine_buffer.unsafe_blit_i32 old (6 * old_stride) nmeta (6 * nstride)
         (nf0 + 1);
+      let old_id = c.c_id in
       let nid = Engine_buffer.create Engine_buffer.int64 ncap in
-      if nf0 > 0 then Engine_buffer.unsafe_blit_i64 c.c_id 0 nid 0 nf0;
+      if nf0 > 0 then Engine_buffer.unsafe_blit_i64 old_id 0 nid 0 nf0;
       c.c_cap <- ncap;
       c.c_meta <- nmeta;
-      c.c_id <- nid
+      c.c_id <- nid;
+      ignore (Engine_buffer.try_destroy old);
+      ignore (Engine_buffer.try_destroy old_id)
     end;
     let cs = c.c_cap + 1 and ss = s.s_stride in
     let cm = c.c_meta and sm = s.s_meta in
@@ -561,6 +592,16 @@ external rust_v3_pack_group_points_i32 :
     "caml_osmg_v3_pack_group_points_i32"
 [@@noalloc]
 
+type encode_v3_scratch = {
+  mutable at_buf : int array;
+  mutable remap_buf : int array;
+  pack_state : int array;
+}
+
+let encode_v3_scratch_key =
+  Domain.DLS.new_key (fun () ->
+      { at_buf = [||]; remap_buf = [||]; pack_state = Array.make 3 0 })
+
 let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats
     (c : v3_chunk_buf) : Map_chunk_v3.t =
   let x0 = int_of_float bx0
@@ -714,9 +755,8 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats
   in
   let n_points = ref 0 and n_indices = ref 0 and fidx = ref 0 in
   let pl_idx = ref 0 and dl_idx = ref 0 and mp_idx = ref 0 in
-  let at_buf = ref [||]
-  and remap_buf = ref [||]
-  and pack_state = Array.make 3 0 in
+  let scratch = Domain.DLS.get encode_v3_scratch_key in
+  let pack_state = scratch.pack_state in
   let groups =
     List.map
       (fun (cls, bucket, layout, has_tris, g0, g1) ->
@@ -810,8 +850,10 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats
             in
             let at =
               if need_at then begin
-                if Array.length !at_buf < nv then at_buf := Array.make nv 0;
-                !at_buf
+                if Array.length scratch.at_buf < nv then
+                  scratch.at_buf <-
+                    Array.make (max nv (2 * Array.length scratch.at_buf)) 0;
+                scratch.at_buf
               end
               else [||]
             in
@@ -980,10 +1022,10 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats
                 else if not need_at then
                   Tri_codec.add_feature_i32_sub writer c_tris t0 nt
                 else begin
-                  if Array.length !remap_buf < nt then
-                    remap_buf :=
-                      Array.make (max nt (2 * Array.length !remap_buf)) 0;
-                  let rb = !remap_buf in
+                  if Array.length scratch.remap_buf < nt then
+                    scratch.remap_buf <-
+                      Array.make (max nt (2 * Array.length scratch.remap_buf)) 0;
+                  let rb = scratch.remap_buf in
                   for i = 0 to nt - 1 do
                     Array.unsafe_set rb i
                       (Array.unsafe_get at (i32_get c_tris (t0 + i))
@@ -1015,6 +1057,8 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats
       group_runs
   in
   assert (!n_points = !total_points);
+  if Array.length scratch.at_buf > 65536 then scratch.at_buf <- [||];
+  if Array.length scratch.remap_buf > 65536 then scratch.remap_buf <- [||];
   {
     Map_chunk_v3.head =
       {
@@ -1451,13 +1495,21 @@ type tri_local = {
   mutable ns : int;
   mutable oracle_ns : int;
   fills : fill_stats;
+  check_out : int array;
 }
 
 let tri_timer_counter = Atomic.make 0
 
 let tri_timer_dls : (int * tri_local) ref Domain.DLS.key =
   Domain.DLS.new_key (fun () ->
-      ref (-1, { ns = 0; oracle_ns = 0; fills = new_fill_stats () }))
+      ref
+        ( -1,
+          {
+            ns = 0;
+            oracle_ns = 0;
+            fills = new_fill_stats ();
+            check_out = Array.make 5 0;
+          } ))
 
 type tri_timer = {
   tid : int;
@@ -1477,7 +1529,14 @@ let tri_local (tm : tri_timer) =
   let id, r = !cell in
   if id = tm.tid then r
   else begin
-    let r = { ns = 0; oracle_ns = 0; fills = new_fill_stats () } in
+    let r =
+      {
+        ns = 0;
+        oracle_ns = 0;
+        fills = new_fill_stats ();
+        check_out = Array.make 5 0;
+      }
+    in
     cell := (tm.tid, r);
     Mutex.protect tm.tlock (fun () -> tm.tlocals <- r :: tm.tlocals);
     r
@@ -1973,11 +2032,41 @@ let build ?(options = default_options) db tables ~manifest ~data =
             and est_v = ref 2048
             and est_p = ref 512
             and est_t = ref 2048 in
-            let cur_chunk =
-              ref
-                (new_v3_chunk_buf ~nf_cap:!est_nf ~v_cap:!est_v ~p_cap:!est_p
-                   ~t_cap:!est_t)
+            let chunk_pool_lock = Mutex.create () in
+            let chunk_buf_pool : v3_chunk_buf Stack.t = Stack.create () in
+            let max_chunk_pool = (2 * Engine_pool.Pool.domains ()) + 2 in
+            let acquire_chunk_buf () =
+              match
+                Mutex.protect chunk_pool_lock (fun () ->
+                    if Stack.is_empty chunk_buf_pool then None
+                    else Some (Stack.pop chunk_buf_pool))
+              with
+              | Some c -> c
+              | None ->
+                  new_v3_chunk_buf ~nf_cap:!est_nf ~v_cap:!est_v ~p_cap:!est_p
+                    ~t_cap:!est_t
             in
+            let release_chunk_buf (c : v3_chunk_buf) =
+              if
+                c.c_cap <= 32768
+                && Bigarray.Array1.dim c.c_ixs <= 262144
+                && Bigarray.Array1.dim c.c_parts <= 131072
+                && Bigarray.Array1.dim c.c_tris <= 524288
+              then begin
+                let kept =
+                  Mutex.protect chunk_pool_lock (fun () ->
+                      if Stack.length chunk_buf_pool < max_chunk_pool then begin
+                        reset_v3_chunk_buf c;
+                        Stack.push c chunk_buf_pool;
+                        true
+                      end
+                      else false)
+                in
+                if not kept then destroy_v3_chunk_buf c
+              end
+              else destroy_v3_chunk_buf c
+            in
+            let cur_chunk = ref (acquire_chunk_buf ()) in
             let pending_nf = ref 0 in
             let emit_v3 () =
               if !pending_nf > 0 then begin
@@ -1998,9 +2087,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   max 2048
                     (min 262144
                        (chunk_buf.c_t_len + (chunk_buf.c_t_len lsr 3) + 64));
-                cur_chunk :=
-                  new_v3_chunk_buf ~nf_cap:!est_nf ~v_cap:!est_v ~p_cap:!est_p
-                    ~t_cap:!est_t;
+                cur_chunk := acquire_chunk_buf ();
                 pending_nf := 0;
                 pending_bytes := 0;
                 pending_points := 0;
@@ -2014,8 +2101,12 @@ let build ?(options = default_options) db tables ~manifest ~data =
                          }
                        in
                        let v3 =
-                         encode_v3_flat ~tier:index ~quantum:(v3_quantum index)
-                           ~bounds ~coded_stats:cs chunk_buf
+                         Fun.protect
+                           ~finally:(fun () -> release_chunk_buf chunk_buf)
+                           (fun () ->
+                             encode_v3_flat ~tier:index
+                               ~quantum:(v3_quantum index) ~bounds
+                               ~coded_stats:cs chunk_buf)
                        in
                        let h = v3.head in
                        let counts =
@@ -2046,54 +2137,71 @@ let build ?(options = default_options) db tables ~manifest ~data =
               end
             in
             let consume_slice_v3 (s : v3_slice) =
-              let sn = s.sn and ss = s.s_stride and sm = s.s_meta in
-              let o_pts = 3 * ss and o_bytes = 4 * ss in
-              let s_bx0 = s.s_bx0
-              and s_by0 = s.s_by0
-              and s_bx1 = s.s_bx1
-              and s_by1 = s.s_by1 in
-              let run_start = ref 0 in
-              for k = 0 to sn - 1 do
-                let fb = i32_get sm (o_bytes + k) in
-                let pts = i32_get sm (o_pts + k) in
-                let a0 = Array.unsafe_get s_bx0 k
-                and b0 = Array.unsafe_get s_by0 k
-                and a1 = Array.unsafe_get s_bx1 k
-                and b1 = Array.unsafe_get s_by1 k in
-                if !pending_nf > 0 then begin
-                  let cut =
-                    if
-                      !pending_bytes + fb > options.target_bytes
-                      || !pending_points + pts > Map_chunk.max_u16_points
-                    then true
-                    else
-                      let x0, y0, x1, y1 = !pending_box in
-                      if jump_coords ~margin x0 y0 x1 y1 a0 b0 a1 b1 then begin
-                        incr jump_cuts;
-                        true
+              Fun.protect
+                ~finally:(fun () -> destroy_v3_slice s)
+                (fun () ->
+                  let sn = s.sn and ss = s.s_stride and sm = s.s_meta in
+                  let o_pts = 3 * ss and o_bytes = 4 * ss in
+                  let s_bx0 = s.s_bx0
+                  and s_by0 = s.s_by0
+                  and s_bx1 = s.s_bx1
+                  and s_by1 = s.s_by1 in
+                  let run_start = ref 0 in
+                  for k = 0 to sn - 1 do
+                    let fb = i32_get sm (o_bytes + k) in
+                    let pts = i32_get sm (o_pts + k) in
+                    let a0 = Array.unsafe_get s_bx0 k
+                    and b0 = Array.unsafe_get s_by0 k
+                    and a1 = Array.unsafe_get s_bx1 k
+                    and b1 = Array.unsafe_get s_by1 k in
+                    if !pending_nf > 0 then begin
+                      let cut =
+                        if
+                          !pending_bytes + fb > options.target_bytes
+                          || !pending_points + pts > Map_chunk.max_u16_points
+                        then true
+                        else
+                          let x0, y0, x1, y1 = !pending_box in
+                          if jump_coords ~margin x0 y0 x1 y1 a0 b0 a1 b1 then
+                            begin
+                            incr jump_cuts;
+                            true
+                          end
+                          else false
+                      in
+                      if cut then begin
+                        if k > !run_start then
+                          append_slice_run !cur_chunk s !run_start k;
+                        emit_v3 ();
+                        run_start := k
                       end
-                      else false
-                  in
-                  if cut then begin
-                    if k > !run_start then
-                      append_slice_run !cur_chunk s !run_start k;
-                    emit_v3 ();
-                    run_start := k
-                  end
-                end;
-                (pending_box :=
-                   if !pending_nf = 0 then (a0, b0, a1, b1)
-                   else
-                     let x0, y0, x1, y1 = !pending_box in
-                     (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
-                pending_nf := !pending_nf + 1;
-                pending_bytes := !pending_bytes + fb;
-                pending_points := !pending_points + pts
-              done;
-              if sn > !run_start then
-                append_slice_run !cur_chunk s !run_start sn
+                    end;
+                    (pending_box :=
+                       if !pending_nf = 0 then (a0, b0, a1, b1)
+                       else
+                         let x0, y0, x1, y1 = !pending_box in
+                         (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
+                    pending_nf := !pending_nf + 1;
+                    pending_bytes := !pending_bytes + fb;
+                    pending_points := !pending_points + pts
+                  done;
+                  if sn > !run_start then
+                    append_slice_run !cur_chunk s !run_start sn)
             in
-            with_slice_pipeline ~consume:consume_slice_v3 (fun push_slices ->
+            Fun.protect
+              ~finally:(fun () ->
+                while not (Queue.is_empty in_flight) do
+                  let p = Queue.pop in_flight in
+                  try ignore (Engine_pool.Pool.await p) with _ -> ()
+                done;
+                destroy_v3_chunk_buf !cur_chunk;
+                Mutex.protect chunk_pool_lock (fun () ->
+                    while not (Stack.is_empty chunk_buf_pool) do
+                      destroy_v3_chunk_buf (Stack.pop chunk_buf_pool)
+                    done))
+              (fun () ->
+                with_slice_pipeline ~consume:consume_slice_v3
+                  (fun push_slices ->
                 Q.iter_batches
                   (fun b ->
                     let n = Batch.length b in
@@ -2415,7 +2523,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                         acc.ns <-
                           acc.ns + int_of_float ((t1_time -. t0_time) *. 1e9);
                         let tris_arr = !tris_out in
-                        let check_out = Array.make 5 0 in
+                        let check_out = acc.check_out in
                         let w_tris = ref 0 and any_dropped = ref false in
                         for k = 0 to len - 1 do
                           let t0 = i32_get sm (o_toff + k) in
@@ -2504,7 +2612,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   push_slices ~n ~row_weight ~prepare:prepare_slice_v3
                 end)
               (Q.scan table));
-            emit_v3 ()
+            emit_v3 ();
+            drain_to 0)
           end
           else begin
             let emit () =

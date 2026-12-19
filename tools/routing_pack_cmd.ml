@@ -96,7 +96,16 @@ let run_cells binary pack ~kib =
   | Unix.WEXITED 0 -> ()
   | _ -> failwith (Printf.sprintf "%s failed" cmd)
 
-let routing_pack dir out map cch cells groups reuse =
+let routing_pack memory domains dir out map cch cells groups reuse =
+  Option.iter Config.set_domains domains;
+  Option.iter
+    (fun m ->
+      match Config.parse_size m with
+      | Some b -> Config.set_memory_budget (Some b)
+      | None ->
+          prerr_endline ("osmq: invalid --memory " ^ m);
+          exit 2)
+    memory;
   guard (fun () ->
       let open Osm_routing in
       let db = Db.open_ dir in
@@ -193,6 +202,23 @@ let routing_pack_cmd =
              (default: the last group). $(b,car;bicycle;foot,length) gives one \
              topology per profile, $(b,car,bicycle,foot,length) a single one.")
   in
+  let memory =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "memory" ] ~docv:"SIZE"
+          ~doc:
+            "Memory budget of the query engine (e.g. 512M, 2G): sorts and \
+             joins beyond it spill to the database's .tmp/ directory. Default: \
+             no limit.")
+  in
+  let domains =
+    Arg.(
+      value
+      & opt (some int) None
+      & info [ "domains" ] ~docv:"N"
+          ~doc:"Domains running the queries and pack builders (default 1).")
+  in
   let reuse =
     Arg.(
       value & flag
@@ -212,7 +238,7 @@ let routing_pack_cmd =
           through temporary files next to the output (FILE.routing.tmp.*); the \
           pack is written as it is built (streamed).")
     Term.(
-      const routing_pack $ db_arg $ out $ map_pack $ cch $ cells $ groups
-      $ reuse)
+      const routing_pack $ memory $ domains $ db_arg $ out $ map_pack $ cch
+      $ cells $ groups $ reuse)
 
 let cmds = [ routing_pack_cmd ]

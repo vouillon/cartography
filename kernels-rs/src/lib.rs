@@ -4946,6 +4946,97 @@ pub unsafe extern "C" fn osmk_dict_probe_batch(
     }
 }
 
+/// Scans `src_codes[0..len]` (skipping rows where `valid` is non-null and 0), marking
+/// each first-seen unmapped code (`remap[sc] == -1`) as `-2` and appending `sc` to
+/// `out_uniq`. Returns the number of unique misses collected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_dict_collect_misses(
+    src_codes: *const i32,
+    valid: *const u8,
+    len: usize,
+    remap: *mut i32,
+    remap_len: usize,
+    out_uniq: *mut i32,
+) -> usize {
+    let mut nu = 0usize;
+    if valid.is_null() {
+        for k in 0..len {
+            let sc = unsafe { *src_codes.add(k) } as usize;
+            if sc < remap_len {
+                let r = unsafe { *remap.add(sc) };
+                if r == -1 {
+                    unsafe {
+                        *remap.add(sc) = -2;
+                        *out_uniq.add(nu) = sc as i32;
+                    }
+                    nu += 1;
+                }
+            }
+        }
+    } else {
+        for k in 0..len {
+            if unsafe { *valid.add(k) } != 0 {
+                let sc = unsafe { *src_codes.add(k) } as usize;
+                if sc < remap_len {
+                    let r = unsafe { *remap.add(sc) };
+                    if r == -1 {
+                        unsafe {
+                            *remap.add(sc) = -2;
+                            *out_uniq.add(nu) = sc as i32;
+                        }
+                        nu += 1;
+                    }
+                }
+            }
+        }
+    }
+    nu
+}
+
+/// Remaps `src_codes[0..len]` through `remap[0..remap_len]` into `dst_codes[0..len]`,
+/// writing `0` for null rows when `valid` is non-null. Stops at the first unmapped or
+/// out-of-range code and returns the number of elements remapped (`len` if all mapped).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_dict_remap_codes(
+    src_codes: *const i32,
+    valid: *const u8,
+    dst_codes: *mut i32,
+    len: usize,
+    remap: *const i32,
+    remap_len: usize,
+) -> usize {
+    if valid.is_null() {
+        for k in 0..len {
+            let sc = unsafe { *src_codes.add(k) } as usize;
+            if sc < remap_len {
+                let dc = unsafe { *remap.add(sc) };
+                if dc >= 0 {
+                    unsafe { *dst_codes.add(k) = dc };
+                    continue;
+                }
+            }
+            return k;
+        }
+    } else {
+        for k in 0..len {
+            if unsafe { *valid.add(k) } == 0 {
+                unsafe { *dst_codes.add(k) = 0 };
+            } else {
+                let sc = unsafe { *src_codes.add(k) } as usize;
+                if sc < remap_len {
+                    let dc = unsafe { *remap.add(sc) };
+                    if dc >= 0 {
+                        unsafe { *dst_codes.add(k) = dc };
+                        continue;
+                    }
+                }
+                return k;
+            }
+        }
+    }
+    len
+}
+
 /// Expands CSR `offsets[0..=n]` and `ids[0..n]` into flat `owner[0..total]`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_expand_owners(
@@ -8874,5 +8965,57 @@ mod item234_tests {
             )
         };
         assert_eq!(r_dense, -1);
+    }
+
+    #[test]
+    fn test_dict_collect_misses_and_remap() {
+        let src = [3i32, 1, 3, 0, 2, 1, 4];
+        let mut remap = [10i32, -1, -1, 30, -1];
+        let mut uniq = [0i32; 5];
+        let nu = unsafe {
+            osmk_dict_collect_misses(
+                src.as_ptr(),
+                std::ptr::null(),
+                src.len(),
+                remap.as_mut_ptr(),
+                remap.len(),
+                uniq.as_mut_ptr(),
+            )
+        };
+        assert_eq!(nu, 3);
+        assert_eq!(&uniq[..3], &[1, 2, 4]);
+        assert_eq!(remap, [10, -2, -2, 30, -2]);
+
+        // Now assign codes to 1 and 2, leave 4 unmapped -> remap stops at index 6.
+        remap[1] = 11;
+        remap[2] = 22;
+        let mut dst = [0i32; 7];
+        let done = unsafe {
+            osmk_dict_remap_codes(
+                src.as_ptr(),
+                std::ptr::null(),
+                dst.as_mut_ptr(),
+                src.len(),
+                remap.as_ptr(),
+                remap.len(),
+            )
+        };
+        assert_eq!(done, 6);
+        assert_eq!(&dst[..6], &[30, 11, 30, 10, 22, 11]);
+
+        // With validity masking index 6 as null -> completes all 7.
+        let valid = [1u8, 1, 0, 1, 1, 1, 0];
+        let done_v = unsafe {
+            osmk_dict_remap_codes(
+                src.as_ptr(),
+                valid.as_ptr(),
+                dst.as_mut_ptr(),
+                src.len(),
+                remap.as_ptr(),
+                remap.len(),
+            )
+        };
+        assert_eq!(done_v, 7);
+        assert_eq!(dst, [30, 11, 0, 10, 22, 11, 0]);
     }
 }

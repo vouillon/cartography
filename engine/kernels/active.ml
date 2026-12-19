@@ -869,6 +869,21 @@ let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots
       Rust.dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends
         ~slots ~src_data ~src_ends ~src_ids ~len ~out_codes
 
+let dict_collect_misses ~src_codes ~valid ~pos ~len ~remap ~out_uniq =
+  match !impl with
+  | Ocaml ->
+      Reference.dict_collect_misses ~src_codes ~valid ~pos ~len ~remap ~out_uniq
+  | Rust ->
+      Rust.dict_collect_misses ~src_codes ~valid ~pos ~len ~remap ~out_uniq
+
+let dict_remap_codes ~src_codes ~valid ~pos ~dst_codes ~dpos ~len ~remap =
+  match !impl with
+  | Ocaml ->
+      Reference.dict_remap_codes ~src_codes ~valid ~pos ~dst_codes ~dpos ~len
+        ~remap
+  | Rust ->
+      Rust.dict_remap_codes ~src_codes ~valid ~pos ~dst_codes ~dpos ~len ~remap
+
 let csr_add_degrees ~tails ~len ~deg =
   match !impl with
   | Ocaml -> Reference.csr_add_degrees ~tails ~len ~deg

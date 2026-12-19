@@ -1146,8 +1146,33 @@ module type S = sig
     out_codes:Engine_buffer.int32s ->
     unit
   (** Batch-probes [len] strings from [(src_data, src_ends)] at indices
-      [src_ids.{0..len-1}], writing matching destination codes ([>= 0]) or [-1l]
-      on miss into [out_codes]. *)
+      [src_ids.{0..len-1}], writing matching destination codes ([>= 0]) or
+      [-(slot + 1)] on miss into [out_codes]. *)
+
+  val dict_collect_misses :
+    src_codes:Engine_buffer.int32s ->
+    valid:Engine_buffer.uint8s option ->
+    pos:int ->
+    len:int ->
+    remap:Engine_buffer.int32s ->
+    out_uniq:Engine_buffer.int32s ->
+    int
+  (** Scans [src_codes.{pos..pos+len-1}], marking each first-seen unmapped code
+      ([remap.{sc} = -1l]) as [-2l] and appending it to [out_uniq]. Returns the
+      count collected. *)
+
+  val dict_remap_codes :
+    src_codes:Engine_buffer.int32s ->
+    valid:Engine_buffer.uint8s option ->
+    pos:int ->
+    dst_codes:Engine_buffer.int32s ->
+    dpos:int ->
+    len:int ->
+    remap:Engine_buffer.int32s ->
+    int
+  (** Remaps [src_codes.{pos..pos+len-1}] through [remap] into
+      [dst_codes.{dpos..}], stopping at the first unmapped code and returning
+      the count remapped. *)
 
   val csr_add_degrees :
     tails:Engine_buffer.int32s -> len:int -> deg:Engine_buffer.int32s -> unit

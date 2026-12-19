@@ -2534,6 +2534,58 @@ let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots
   dict_probe_batch_unsafe base_data base_ends base tail_data tail_ends slots
     src_data src_ends src_ids len out_codes
 
+external dict_collect_misses_unsafe :
+  Engine_buffer.int32s ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  (int[@untagged])
+  = "caml_osmk_dict_collect_misses_byte" "caml_osmk_dict_collect_misses"
+[@@noalloc]
+
+let empty_u8_dict = Engine_buffer.create Engine_buffer.uint8 0
+
+let dict_collect_misses ~src_codes ~valid ~pos ~len ~remap ~out_uniq =
+  Engine_buffer.check_range src_codes ~pos ~len;
+  let v, hv =
+    match valid with
+    | None -> (empty_u8_dict, 0)
+    | Some v ->
+        Engine_buffer.check_range v ~pos ~len;
+        (v, 1)
+  in
+  if Bigarray.Array1.dim out_uniq < Bigarray.Array1.dim remap then
+    invalid_arg "dict_collect_misses: out_uniq too small";
+  dict_collect_misses_unsafe src_codes v hv pos len remap out_uniq
+
+external dict_remap_codes_unsafe :
+  Engine_buffer.int32s ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged])
+  = "caml_osmk_dict_remap_codes_byte" "caml_osmk_dict_remap_codes"
+[@@noalloc]
+
+let dict_remap_codes ~src_codes ~valid ~pos ~dst_codes ~dpos ~len ~remap =
+  Engine_buffer.check_range src_codes ~pos ~len;
+  Engine_buffer.check_range dst_codes ~pos:dpos ~len;
+  let v, hv =
+    match valid with
+    | None -> (empty_u8_dict, 0)
+    | Some v ->
+        Engine_buffer.check_range v ~pos ~len;
+        (v, 1)
+  in
+  dict_remap_codes_unsafe src_codes v hv pos dst_codes dpos len remap
+
 external csr_add_degrees_unsafe :
   Engine_buffer.int32s -> int -> Engine_buffer.int32s -> unit
   = "caml_osmk_csr_add_degrees"
