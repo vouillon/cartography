@@ -49,6 +49,9 @@ val prestart : js:bool -> fail:string option -> pre option
     ["start"] starts a script that does not exist; the others go to the worker,
     see [label_worker.ml]). *)
 
+val discard_pre : pre -> unit
+(** Terminates a pre-started worker that will not be used. *)
+
 val create :
   ?pre:pre ->
   ?hold:float ->

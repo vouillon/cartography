@@ -501,6 +501,10 @@ let script ~js ~fail =
   | Some "start" -> "label_worker.missing.js"
   | _ -> if js then "label_worker.bc.js" else "label_worker.bc.wasm.js"
 
+let discard_pre p =
+  try ignore (Js.Unsafe.meth_call p.w "terminate" [||] : Js.Unsafe.any)
+  with _ -> ()
+
 let prestart ~js ~fail =
   match
     Js.Unsafe.new_obj Js.Unsafe.global##._Worker [| str (script ~js ~fail) |]

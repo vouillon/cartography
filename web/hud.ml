@@ -23,7 +23,12 @@ let frames t = t.n
 let average_ms t =
   let k = min t.n window in
   if k = 0 then 0.
-  else Array.fold_left ( +. ) 0. (Array.sub t.times 0 k) /. float k
+  else
+    let s = ref 0. in
+    for i = 0 to k - 1 do
+      s := !s +. t.times.(i)
+    done;
+    !s /. float k
 
 let kilo n =
   if n >= 10_000 then Printf.sprintf "%.0fk" (float n /. 1e3)

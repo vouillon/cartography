@@ -145,17 +145,22 @@ module Velocity = struct
           !s /. n
         in
         let tm = mean v.ts in
-        let slope a =
-          let am = mean a in
-          let num = ref 0. and den = ref 0. in
-          for i = 0 to v.n - 1 do
-            let dt = v.ts.(i) -. tm in
-            num := !num +. (dt *. (a.(i) -. am));
-            den := !den +. (dt *. dt)
-          done;
-          !num /. !den
-        in
-        Some (slope v.xs, slope v.ys, slope v.zs)
+        let den = ref 0. in
+        for i = 0 to v.n - 1 do
+          let dt = v.ts.(i) -. tm in
+          den := !den +. (dt *. dt)
+        done;
+        if !den <=. 0. then None
+        else
+          let slope a =
+            let am = mean a in
+            let num = ref 0. in
+            for i = 0 to v.n - 1 do
+              num := !num +. ((v.ts.(i) -. tm) *. (a.(i) -. am))
+            done;
+            !num /. !den
+          in
+          Some (slope v.xs, slope v.ys, slope v.zs)
       end
 end
 

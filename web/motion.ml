@@ -38,8 +38,6 @@ let finish m =
   m.fling <- None;
   end_ease m
 
-let start_clock m time = if not (active m) then m.last <- time
-
 let fling m ~time f ~anchor =
   end_ease m;
   m.last <- time;
@@ -47,16 +45,19 @@ let fling m ~time f ~anchor =
 
 let wheel_notch m ~time p dz =
   m.fling <- None;
-  start_clock m time;
   let c = m.cam in
-  let centre = (c.cx, c.cy) and anchor = Camera.of_screen c p in
   match m.ease with
   | Some e ->
-      e.centre <- centre;
-      e.anchor <- anchor;
+      let dt = Float.min I.max_step (Float.max 0. (time -. m.last)) in
+      m.last <- Float.max m.last time;
+      if dt >. 0. then apply_ease m e (I.Wheel.step e.e dt);
+      e.centre <- (c.cx, c.cy);
+      e.anchor <- Camera.of_screen c p;
       e.screen <- p;
       I.Wheel.retarget e.e (Camera.clamp_zoom (I.Wheel.target e.e +. dz))
   | None ->
+      m.last <- time;
+      let centre = (c.cx, c.cy) and anchor = Camera.of_screen c p in
       m.ease <-
         Some
           {

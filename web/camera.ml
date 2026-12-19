@@ -45,11 +45,14 @@ let zoom_at c p dz =
   zoom_to c ~centre:(c.cx, c.cy) ~anchor:(of_screen c p) p (c.zoom +. dz)
 
 let fit c ~min_x ~min_y ~max_x ~max_y =
-  c.cx <- (min_x +. max_x) /. 2.;
-  c.cy <- (min_y +. max_y) /. 2.;
-  let s =
-    Float.min (c.width /. (max_x -. min_x)) (c.height /. (max_y -. min_y))
-    *. 0.9
-  in
-  c.zoom <-
-    Float.min max_zoom (Float.max min_zoom (Mercator.zoom_of_pixels_per_unit s))
+  if
+    Float.is_finite min_x && Float.is_finite min_y && Float.is_finite max_x
+    && Float.is_finite max_y
+  then begin
+    c.cx <- (min_x +. max_x) /. 2.;
+    c.cy <- (min_y +. max_y) /. 2.;
+    let dx = max_x -. min_x and dy = max_y -. min_y in
+    if c.width >. 0. && c.height >. 0. && dx >. 0. && dy >. 0. then
+      let s = Float.min (c.width /. dx) (c.height /. dy) *. 0.9 in
+      c.zoom <- clamp_zoom (Mercator.zoom_of_pixels_per_unit s)
+  end

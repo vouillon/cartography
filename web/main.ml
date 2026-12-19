@@ -19,6 +19,13 @@ let window = Dom_html.window
 let document = Dom_html.document
 let now () = Js.to_float Performance.performance##now
 
+let reject_msg msg =
+  Promise.reject
+    (Promise.error_of_any
+       (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg))))
+
+let clamp_lat lat = Float.min 85.05112878 (Float.max (-85.05112878) lat)
+
 type scene =
   | Pack of Renderer.t * Map_pack.t
   | Chunked of Chunk_renderer.t * Chunk_loader.t
@@ -185,17 +192,17 @@ let rec render app =
    the camera is in motion (a fling, a wheel ease), it is advanced to the frame's
    time first and the next frame requested, until the motion ends. *)
 and request app =
-  if not (app.scheduled || app.held) then begin
+  if not (app.scheduled || app.held || app.context_lost) then begin
     app.scheduled <- true;
     ignore
       (window##requestAnimationFrame
          (Js.wrap_callback (fun ts ->
               app.scheduled <- false;
-              let moving =
-                (not app.held) && Motion.step app.motion (Js.to_float ts)
-              in
-              render app;
-              if moving then request app)))
+              if not (app.held || app.context_lost) then begin
+                let moving = Motion.step app.motion (Js.to_float ts) in
+                render app;
+                if moving then request app
+              end)))
   end
 
 (* ---- Interaction: drag to pan, wheel or pinch to zoom ---- *)
@@ -252,31 +259,44 @@ let install_input app =
     | _ -> ()
   in
   on Dom_html.Event.pointerdown (fun e ->
-      (* A press stops a fling or an ease where it is. *)
-      let was_moving = Motion.flinging motion in
-      Motion.stop motion;
-      canvas##setPointerCapture e##.pointerId;
-      let p = position app e in
-      if Int_tbl.length pointers = 0 then begin
-        down_at := p;
-        moved := 0.;
-        stopped := was_moving;
-        pinch_end := None
-      end;
-      (match app.route with
-      | Some r when Int_tbl.length pointers = 0 ->
-          dragging := Route_ui.marker_at r app.cam p
-      | _ -> dragging := None);
-      on_marker := Option.is_some !dragging;
-      Int_tbl.replace pointers e##.pointerId p;
-      restart (time e);
-      Js._false);
+      let is_mouse =
+        String.equal
+          (Js.to_string (Js.Unsafe.get e (Js.string "pointerType")))
+          "mouse"
+      in
+      if is_mouse && e##.button <> 0 then Js._true
+      else begin
+        (* A press stops a fling or an ease where it is. *)
+        let was_moving = Motion.flinging motion in
+        Motion.stop motion;
+        (try canvas##setPointerCapture e##.pointerId with _ -> ());
+        let p = position app e in
+        if Int_tbl.length pointers = 0 then begin
+          down_at := p;
+          moved := 0.;
+          stopped := was_moving;
+          pinch_end := None
+        end;
+        (match app.route with
+        | Some r when Int_tbl.length pointers = 0 ->
+            dragging := Route_ui.marker_at r app.cam p
+        | _ -> dragging := None);
+        on_marker := Option.is_some !dragging;
+        Int_tbl.replace pointers e##.pointerId p;
+        restart (time e);
+        Js._false
+      end);
   on Dom_html.Event.pointermove (fun e ->
       let id = e##.pointerId in
       (match Int_tbl.find_opt pointers id with
       | None -> ()
       | Some (x0, y0) ->
-          let ((x1, y1) as p1) = position app e in
+          let rect = app.canvas##getBoundingClientRect in
+          let left = Js.to_float rect##.left
+          and top = Js.to_float rect##.top in
+          let x1 = Js.to_float e##.clientX -. left
+          and y1 = Js.to_float e##.clientY -. top in
+          let p1 = (x1, y1) in
           moved :=
             Float.max !moved
               (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
@@ -294,9 +314,6 @@ let install_input app =
                   Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
                   (* Every position the pointer went through since the last
                      event, with its time. *)
-                  let r = app.canvas##getBoundingClientRect in
-                  let left = Js.to_float r##.left
-                  and top = Js.to_float r##.top in
                   let all =
                     if Js.Optdef.test (Js.Unsafe.coerce e)##.getCoalescedEvents
                     then e##getCoalescedEvents
@@ -312,10 +329,9 @@ let install_input app =
                             (Js.to_float c##.clientY -. top)
                             0.)
                     done
-              | (ox, oy) :: others -> (
-                  (* Pinch: the midpoint pans, the distance zooms. *)
-                  let mx0 = (x0 +. ox) /. 2.
-                  and my0 = (y0 +. oy) /. 2. in
+              | [ (ox, oy) ] ->
+                  (* Two-finger pinch: the midpoint pans, the distance zooms. *)
+                  let mx0 = (x0 +. ox) /. 2. and my0 = (y0 +. oy) /. 2. in
                   let mx1 = (x1 +. ox) /. 2. and my1 = (y1 +. oy) /. 2. in
                   Camera.pan app.cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
                   let d0 = Float.hypot (x0 -. ox) (y0 -. oy)
@@ -324,17 +340,14 @@ let install_input app =
                     if d0 >. 1. && d1 >. 1. then Float.log2 (d1 /. d0) else 0.
                   in
                   if dz <>. 0. then Camera.zoom_at app.cam (mx1, my1) dz;
-                  (* Two fingers: the pinch's samples (three or more: none). *)
-                  match others with
-                  | [] ->
-                      let px, py, pz = !pinch_pan in
-                      let px = px +. (mx1 -. mx0)
-                      and py = py +. (my1 -. my0)
-                      and pz = pz +. dz in
-                      pinch_pan := (px, py, pz);
-                      pinch_centre := (mx1, my1);
-                      Inertia.Velocity.add samples ~time:(time e) px py pz
-                  | _ -> ())));
+                  let px, py, pz = !pinch_pan in
+                  let px = px +. (mx1 -. mx0)
+                  and py = py +. (my1 -. my0)
+                  and pz = pz +. dz in
+                  pinch_pan := (px, py, pz);
+                  pinch_centre := (mx1, my1);
+                  Inertia.Velocity.add samples ~time:(time e) px py pz
+              | _ -> ()));
           Int_tbl.replace pointers id p1;
           request app);
       Js._false);
@@ -382,8 +395,15 @@ let install_input app =
     end;
     Js._false
   in
+  let clear_pointers () =
+    Int_tbl.clear pointers;
+    Inertia.Velocity.clear samples;
+    dragging := None;
+    pinch_end := None
+  in
   on Dom_html.Event.pointerup (release ~cancel:false);
   on Dom_html.Event.pointercancel (release ~cancel:true);
+  on (Dom_html.Event.make "lostpointercapture") (release ~cancel:true);
   on Dom_html.Event.click (fun e ->
       (match app.route with
       | Some r
@@ -469,12 +489,19 @@ let install_input app =
             window##.location##reload;
             Js._false))
        Js._false);
-  (* A hidden tab draws no frame: the motion ends rather than resumes later. *)
+  (* A hidden tab or unfocused window draws no frame: clear pointers and end motion. *)
+  ignore
+    (Dom_html.addEventListener window Dom_html.Event.blur
+       (Dom_html.handler (fun _ ->
+            clear_pointers ();
+            Js._true))
+       Js._false);
   ignore
     (Dom_html.addEventListener document
        (Dom_html.Event.make "visibilitychange")
        (Dom_html.handler (fun _ ->
             if Js.to_bool document##.hidden then begin
+              clear_pointers ();
               Motion.finish motion;
               request app
             end;
@@ -519,11 +546,13 @@ let install_panel app r =
 
 (* A scripted move: any motion in progress stops, the view is exactly the one set. *)
 let set_view app ~lon ~lat ~zoom =
-  Motion.stop app.motion;
-  let f = app.frame in
-  app.cam.cx <- Mercator.x_of_lon lon -. f.origin_x;
-  app.cam.cy <- Mercator.y_of_lat lat -. f.origin_y;
-  app.cam.zoom <- Float.min Camera.max_zoom (Float.max Camera.min_zoom zoom)
+  if Float.is_finite lon && Float.is_finite lat && Float.is_finite zoom then begin
+    Motion.stop app.motion;
+    let f = app.frame in
+    app.cam.cx <- Mercator.x_of_lon lon -. f.origin_x;
+    app.cam.cy <- Mercator.y_of_lat (clamp_lat lat) -. f.origin_y;
+    app.cam.zoom <- Camera.clamp_zoom zoom
+  end
 
 let project app lon lat =
   let f = app.frame in
@@ -541,29 +570,39 @@ let pixel_stats app =
   render app;
   let gl = app.gl in
   let w = app.canvas##.width and h = app.canvas##.height in
-  let px = new%js Typed_array.uint8Array (w * h * 4) in
-  gl##readPixels 0 0 w h gl##._RGBA gl##._UNSIGNED_BYTE_ px;
-  Gl.check gl "readPixels";
-  let a = Bigarray.array1_of_genarray (Typed_array.to_genarray px) in
-  let bg = app.background in
-  let b c = int_of_float (Float.round (c *. 255.)) in
-  let br = b bg.r and bgg = b bg.g and bb = b bg.b in
-  let differ = ref 0 and colours = Int_tbl.create 64 in
-  for i = 0 to (w * h) - 1 do
-    let r = a.{4 * i} and g = a.{(4 * i) + 1} and bl = a.{(4 * i) + 2} in
-    if abs (r - br) + abs (g - bgg) + abs (bl - bb) > 12 then incr differ;
-    Int_tbl.replace colours
-      ((r lsr 3) lor ((g lsr 3) lsl 5) lor ((bl lsr 3) lsl 10))
-      ()
-  done;
-  Js.Unsafe.obj
-    [|
-      ("width", Js.Unsafe.inject w);
-      ("height", Js.Unsafe.inject h);
-      ( "nonBackground",
-        Js.Unsafe.inject (Js.float (float !differ /. float (w * h))) );
-      ("colours", Js.Unsafe.inject (Int_tbl.length colours));
-    |]
+  if w <= 0 || h <= 0 then
+    Js.Unsafe.obj
+      [|
+        ("width", Js.Unsafe.inject 0);
+        ("height", Js.Unsafe.inject 0);
+        ("nonBackground", Js.Unsafe.inject (Js.float 0.));
+        ("colours", Js.Unsafe.inject 0);
+      |]
+  else begin
+    let px = new%js Typed_array.uint8Array (w * h * 4) in
+    gl##readPixels 0 0 w h gl##._RGBA gl##._UNSIGNED_BYTE_ px;
+    Gl.check gl "readPixels";
+    let a = Bigarray.array1_of_genarray (Typed_array.to_genarray px) in
+    let bg = app.background in
+    let b c = int_of_float (Float.round (c *. 255.)) in
+    let br = b bg.r and bgg = b bg.g and bb = b bg.b in
+    let differ = ref 0 and colours = Int_tbl.create 64 in
+    for i = 0 to (w * h) - 1 do
+      let r = a.{4 * i} and g = a.{(4 * i) + 1} and bl = a.{(4 * i) + 2} in
+      if abs (r - br) + abs (g - bgg) + abs (bl - bb) > 12 then incr differ;
+      Int_tbl.replace colours
+        ((r lsr 3) lor ((g lsr 3) lsl 5) lor ((bl lsr 3) lsl 10))
+        ()
+    done;
+    Js.Unsafe.obj
+      [|
+        ("width", Js.Unsafe.inject w);
+        ("height", Js.Unsafe.inject h);
+        ( "nonBackground",
+          Js.Unsafe.inject (Js.float (float !differ /. float (w * h))) );
+        ("colours", Js.Unsafe.inject (Int_tbl.length colours));
+      |]
+  end
 
 (* Draws, then reads the colours (r, g, b) at CSS positions [[x, y], ...]. *)
 let pixels app (points : Js.Unsafe.any) =
@@ -755,9 +794,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                   in
                   Promise.to_any
                     (Bench.run (bench_env app) ?mode ?frames ~detail path)
-              | Error e ->
-                  Promise.to_any
-                    (Promise.reject (Promise.error_of_exn (Failure e))))));
+              | Error e -> Promise.to_any (reject_msg e))));
   set "only"
     (f
        (Js.wrap_callback (fun kinds ->
@@ -1064,6 +1101,10 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
 
 (* ---- Start ---- *)
 
+let decode_param raw =
+  let plus = String.map (function '+' -> ' ' | c -> c) raw in
+  try Js.to_string (Js.decodeURIComponent (Js.string plus)) with _ -> raw
+
 let params name =
   let search = Js.to_string window##.location##.search in
   let search =
@@ -1075,21 +1116,23 @@ let params name =
     (fun kv ->
       match String.index_opt kv '=' with
       | Some i when String.equal (String.sub kv 0 i) name ->
-          Some
-            (Js.to_string
-               (Js.decodeURIComponent
-                  (Js.string (String.sub kv (i + 1) (String.length kv - i - 1)))))
+          Some (decode_param (String.sub kv (i + 1) (String.length kv - i - 1)))
       | _ -> None)
     (String.split_on_char '&' search)
 
 let param name = List.nth_opt (params name) 0
+
+let dpr_param () =
+  match Option.bind (param "dpr") float_of_string_opt with
+  | Some d when Float.is_finite d -> Some (Float.max 0.25 d)
+  | _ -> None
 
 (* inertia=0: none; flingdecay=MS, pinchdecay=MS, wheelease=MS (0: no easing): the
    time constants of flings and the wheel's ease, to try others without a rebuild. *)
 let inertia_config () : Inertia.config =
   let ms name default =
     match Option.bind (param name) float_of_string_opt with
-    | Some v when v >=. 0. -> v
+    | Some v when Float.is_finite v && v >=. 0. -> v
     | _ -> default
   in
   let d = Inertia.default in
@@ -1129,9 +1172,7 @@ let start ?labels ?relief hud ~url ~scene ~gl ~canvas ~frame ~background ~info
       context_lost = false;
       hud_hidden = Option.equal String.equal (param "hud") (Some "0");
       last_hud_ms = neg_infinity;
-      dpr_override =
-        Option.bind (param "dpr") float_of_string_opt
-        |> Option.map (Float.max 0.25);
+      dpr_override = dpr_param ();
       route = None;
       relief;
       labels;
@@ -1196,10 +1237,11 @@ let start ?labels ?relief hud ~url ~scene ~gl ~canvas ~frame ~background ~info
   | Some r, Some spec -> (
       let point s =
         match List.map float_of_string_opt (String.split_on_char ',' s) with
-        | [ Some lon; Some lat ] ->
+        | [ Some lon; Some lat ]
+          when Float.is_finite lon && Float.is_finite lat ->
             Some
               ( Mercator.x_of_lon lon -. f.origin_x,
-                Mercator.y_of_lat lat -. f.origin_y )
+                Mercator.y_of_lat (clamp_lat lat) -. f.origin_y )
         | _ -> None
       in
       match List.map point (String.split_on_char ';' spec) with
@@ -1241,10 +1283,7 @@ let new_canvas ?(depth = false) () =
   canvas##.id := Js.string "map";
   Dom.appendChild document##.body canvas;
   let dpr =
-    match
-      Option.bind (param "dpr") float_of_string_opt
-      |> Option.map (Float.max 0.25)
-    with
+    match dpr_param () with
     | Some d -> d
     | None -> Js.to_float window##.devicePixelRatio
   in
@@ -1303,7 +1342,9 @@ let decode_worker_count () =
         let nav = Js.Unsafe.get Js.Unsafe.global "navigator" in
         let c = Js.Unsafe.get nav "hardwareConcurrency" in
         if Js.Unsafe.equals c Js.null then 4
-        else int_of_float (Js.float_of_number (Js.Unsafe.coerce c))
+        else
+          let f = Js.float_of_number (Js.Unsafe.coerce c) in
+          if Float.is_finite f && f >=. 1. then int_of_float f else 4
       in
       min 3 (max 1 (cores / 2))
 
@@ -1323,6 +1364,12 @@ let worker_js =
    default for chunked maps; labelworker=0 disables it, labelworkerearly=0
    starts it when the map starts). *)
 let label_worker : Label_remote.pre option ref = ref None
+
+let discard_prestarted_workers () =
+  Option.iter Decode_worker.discard_prestarted !decode_prestarted;
+  decode_prestarted := None;
+  Option.iter Label_remote.discard_pre !label_worker;
+  label_worker := None
 
 let start_map hud url buf ~fetch_ms ~routing =
   let t0 = now () in
@@ -1435,7 +1482,9 @@ let start_map hud url buf ~fetch_ms ~routing =
      them itself if the worker fails); labelworkercheck=1: the widths it measured
      measured again here and compared. *)
   (match (param "labelworker", labels) with
-  | Some "0", _ | _, None -> ()
+  | Some "0", _ | _, None ->
+      Option.iter Label_remote.discard_pre !label_worker;
+      label_worker := None
   | _, Some ll ->
       Chunk_loader.set_remote_labels loader true;
       let r =
@@ -1507,9 +1556,7 @@ let fetch_buffer url =
   Fetch.fetch (Js.string url)
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       if not (Js.to_bool r##.ok) then
-        Promise.reject
-          (Promise.error_of_exn
-             (Failure (Printf.sprintf "%s: HTTP %d" url r##.status)))
+        reject_msg (Printf.sprintf "%s: HTTP %d" url r##.status)
       else r##arrayBuffer)
 
 let load_tricodec ~chunked =
@@ -1609,22 +1656,25 @@ let () =
   let t0 = now () in
   let guard f x =
     try f x with
-    | Container.Format_error m -> fail hud ("invalid pack: " ^ m)
-    | Failure m -> fail hud m
-    | e -> fail hud (Printf.sprintf "%s" (Printexc.to_string e))
+    | Container.Format_error m ->
+        discard_prestarted_workers ();
+        fail hud ("invalid pack: " ^ m)
+    | Failure m ->
+        discard_prestarted_workers ();
+        fail hud m
+    | e ->
+        discard_prestarted_workers ();
+        fail hud (Printf.sprintf "%s" (Printexc.to_string e))
   in
   (* Start OPFS store, manifest fetch, routing fetch, and tricodec compile all
      in parallel; Offline.fetch_manifest awaits Offline.start internally before
      writing/falling back to the store. *)
-  let store_ready = Offline.start param in
+  ignore (Offline.start param : unit Promise.t);
   let map =
     Offline.fetch_manifest url
     |> Promise.map (fun buf -> (buf, now () -. t0))
   in
-  let routing =
-    let r = load_routing ~pack:url in
-    store_ready |> Promise.then_ (fun () -> r)
-  in
+  let routing = load_routing ~pack:url in
   ignore
     (Promise.all
        [
@@ -1635,10 +1685,14 @@ let () =
     |> Promise.map
          (guard (function
            | [ `Map (buf, fetch_ms); `Routing routing; `Tricodec ] ->
-               (if chunked then start_map else start_pack)
-                 hud url buf ~fetch_ms ~routing
+               if chunked then start_map hud url buf ~fetch_ms ~routing
+               else begin
+                 discard_prestarted_workers ();
+                 start_pack hud url buf ~fetch_ms ~routing
+               end
            | _ -> assert false))
     |> Promise.catch (fun e ->
+        discard_prestarted_workers ();
         let text =
           Js.Unsafe.fun_call Js.Unsafe.global##._String
             [| Promise.error_to_any e |]
