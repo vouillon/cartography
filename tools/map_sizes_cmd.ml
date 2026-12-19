@@ -1009,6 +1009,16 @@ let map_index manifest out_dir name page_chunks =
     let root = M.to_bytes m in
     Out_channel.with_open_bin target (fun oc ->
         Out_channel.output_bytes oc root);
+    let src_regions = Filename.remove_extension manifest ^ ".regions.json" in
+    let dst_regions = Filename.concat out_dir (name ^ ".regions.json") in
+    if
+      Sys.file_exists src_regions
+      && not (String.equal src_regions dst_regions)
+    then begin
+      let body = In_channel.with_open_bin src_regions In_channel.input_all in
+      Out_channel.with_open_bin dst_regions (fun oc ->
+          Out_channel.output_string oc body)
+    end;
     Printf.printf
       "wrote %s (%d bytes, version %d, %s) and %s; data file %s (not \
        rewritten: it must be next to the manifest)\n"

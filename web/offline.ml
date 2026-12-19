@@ -388,6 +388,72 @@ let view_box (cam : Camera.t) =
   let hw = cam.width /. 2. /. s and hh = cam.height /. 2. /. s in
   (cam.cx -. hw, cam.cy -. hh, cam.cx +. hw, cam.cy +. hh)
 
+(* ---- Polygon containment & intersection (frame coordinates) ---- *)
+
+let point_in_ring x y (ring : (float * float) array) =
+  let n = Array.length ring in
+  if n < 3 then false
+  else
+    let inside = ref false in
+    let j = ref (n - 1) in
+    for i = 0 to n - 1 do
+      let xi, yi = ring.(i) and xj, yj = ring.(!j) in
+      if
+        not (Bool.equal (yi >. y) (yj >. y))
+        && x <. ((xj -. xi) *. (y -. yi) /. (yj -. yi)) +. xi
+      then inside := not !inside;
+      j := i
+    done;
+    !inside
+
+let point_in_rings x y rings = List.exists (point_in_ring x y) rings
+
+let seg_intersects_box x0 y0 x1 y1 ax ay bx by =
+  (* Liang-Barsky segment-box intersection. *)
+  let dx = bx -. ax and dy = by -. ay in
+  let t0 = ref 0. and t1 = ref 1. in
+  let clip p q =
+    if p =. 0. then q >=. 0.
+    else
+      let r = q /. p in
+      if p <. 0. then
+        if r >. !t1 then false
+        else (
+          if r >. !t0 then t0 := r;
+          true)
+      else if r <. !t0 then false
+      else (
+        if r <. !t1 then t1 := r;
+        true)
+  in
+  clip (-.dx) (ax -. x0)
+  && clip dx (x1 -. ax)
+  && clip (-.dy) (ay -. y0)
+  && clip dy (y1 -. ay)
+
+let box_intersects_ring (b : Map_chunk.box) (ring : (float * float) array) =
+  let x0 = b.min_x and y0 = b.min_y and x1 = b.max_x and y1 = b.max_y in
+  if
+    point_in_ring x0 y0 ring || point_in_ring x1 y0 ring
+    || point_in_ring x0 y1 ring || point_in_ring x1 y1 ring
+  then true
+  else
+    let n = Array.length ring in
+    let hit = ref false in
+    let i = ref 0 in
+    while !i < n && not !hit do
+      let ax, ay = ring.(!i) in
+      if ax >=. x0 && ax <=. x1 && ay >=. y0 && ay <=. y1 then hit := true
+      else
+        let bx, by = ring.((!i + 1) mod n) in
+        if seg_intersects_box x0 y0 x1 y1 ax ay bx by then hit := true;
+      incr i
+    done;
+    !hit
+
+let box_intersects_rings box rings =
+  List.exists (box_intersects_ring box) rings
+
 (* The pages of the box, of every tier (geometry) and label tier (the tiers' own and the
    label sets', points of interest included). *)
 let pages_of (m : Map_manifest.t) box =
@@ -398,9 +464,11 @@ let pages_of (m : Map_manifest.t) box =
         Map_manifest.pages_in m ~labels:true ~tier:j box))
   |> List.sort_uniq compare
 
-(* The pages of the view first (they name its chunks), then the plan. *)
-let rec plan store (cam : Camera.t) pages (routing : Routing.t option) dem =
-  let x0, y0, x1, y1 = view_box cam in
+(* The pages of a box first (they name its chunks), then the plan. When [rings]
+   is given, map/label chunks whose bounding box does not intersect the region's
+   polygon are omitted so curved regions don't pull neighbouring areas. *)
+let rec plan_box store ?rings (x0, y0, x1, y1) pages (routing : Routing.t option)
+    dem =
   let box = { Map_chunk.min_x = x0; min_y = y0; max_x = x1; max_y = y1 } in
   let m = Map_pages.manifest pages in
   let ps = pages_of m box in
@@ -411,10 +479,13 @@ let rec plan store (cam : Camera.t) pages (routing : Routing.t option) dem =
     | None -> Promise.resolve []
     | Some d -> Dem_stack.region d m.frame box)
   |> Promise.map (fun terrain ->
-      plan_loaded store m ps (x0, y0, x1, y1) box routing terrain)
+      plan_loaded store ?rings m ps (x0, y0, x1, y1) box routing terrain)
 
-and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing
-    terrain =
+and plan store (cam : Camera.t) pages routing dem =
+  plan_box store (view_box cam) pages routing dem
+
+and plan_loaded store ?rings (m : Map_manifest.t) ps (x0, y0, x1, y1) box
+    routing terrain =
   let page_items =
     List.map
       (fun p ->
@@ -429,6 +500,11 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing
       @ List.init (Array.length m.label_tiers) (fun j ->
           Map_manifest.search_labels m ~tier:j box))
     |> List.sort_uniq compare
+    |> fun ids ->
+    match rings with
+    | None -> ids
+    | Some rs ->
+        List.filter (fun i -> box_intersects_rings m.chunks.(i).box rs) ids
   in
   let map_items =
     (* The chunks' geometry prefixes (their hash; the metadata of format 3 is left out). *)
@@ -629,33 +705,183 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
                        Promise.resolve ()
                  end))
   in
-  Store.pin store ~tag keys
-  |> Promise.then_ (fun () -> pool ~aborted 4 (make_jobs ()))
-  |> Promise.then_ (fun () -> Store.idle store)
-  |> Promise.then_ (fun () ->
-      Store.commit_region store ~tag ~name ~box:p.box ~map:map_url
-        ~routing:(Option.value !routing_url ~default:"")
-        ~bytes:p.bytes keys)
-  |> Promise.then_ (function
-    | Ok () -> Promise.resolve (Ok (!fetched, now () -. t0))
-    | Error e -> Store.unpin store ~tag |> Promise.map (fun () -> Error e))
-  |> Promise.catch (fun e ->
-      abort_all ();
-      Store.unpin store ~tag
-      |> Promise.catch (fun _ -> Promise.resolve ())
-      |> Promise.map (fun () -> Error (error_text e)))
+  let p_done =
+    Store.pin store ~tag keys
+    |> Promise.then_ (fun () -> pool ~aborted 4 (make_jobs ()))
+    |> Promise.then_ (fun () ->
+        if !aborted then reject_msg "cancelled" else Store.idle store)
+    |> Promise.then_ (fun () ->
+        if !aborted then reject_msg "cancelled"
+        else
+          Store.commit_region store ~tag ~name ~box:p.box ~map:map_url
+            ~routing:(Option.value !routing_url ~default:"")
+            ~bytes:p.bytes keys)
+    |> Promise.then_ (function
+      | Ok () -> Promise.resolve (Ok (!fetched, now () -. t0))
+      | Error e -> Store.unpin store ~tag |> Promise.map (fun () -> Error e))
+    |> Promise.catch (fun e ->
+        abort_all ();
+        Store.unpin store ~tag
+        |> Promise.catch (fun _ -> Promise.resolve ())
+        |> Promise.map (fun () ->
+            if !aborted then Error "cancelled" else Error (error_text e)))
+  in
+  (p_done, abort_all)
 
-let install_regions ?container ~cam ~map_url ~data_url pages ~routing ~dem =
+(* ---- Named administrative regions (regions.json) ---- *)
+
+type named_region = {
+  id : int;
+  name : string;
+  level : int;
+  frame_box : float * float * float * float;
+  rings : (float * float) array list;  (** In frame coordinates. *)
+}
+
+type saved_region = {
+  s_name : string;
+  s_bytes : float;
+  s_box : float array;
+}
+
+let clamp_lat lat = Float.min 85.05112878 (Float.max (-85.05112878) lat)
+
+let is_array (v : Js.Unsafe.any) =
+  Js.to_bool
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.js_expr "Array.isArray")
+       [| v |])
+
+let parse_regions ~(frame : Map_pack.frame) (raw : Js.Unsafe.any) :
+    named_region list =
+  let arr_any : Js.Unsafe.any = Js.Unsafe.get raw (Js.string "regions") in
+  if not (is_array arr_any) then []
+  else
+    let arr : Js.Unsafe.any Js.js_array Js.t = Js.Unsafe.coerce arr_any in
+    let n = arr##.length in
+    let out = ref [] in
+    for i = 0 to n - 1 do
+      Js.Optdef.iter (Js.array_get arr i) (fun obj ->
+          let id =
+            int_of_float
+              (Js.float_of_number
+                 (Js.Unsafe.coerce (Js.Unsafe.get obj (Js.string "id"))))
+          and name =
+            Js.to_string
+              (Js.Unsafe.coerce (Js.Unsafe.get obj (Js.string "name")))
+          and level =
+            int_of_float
+              (Js.float_of_number
+                 (Js.Unsafe.coerce (Js.Unsafe.get obj (Js.string "level"))))
+          and box_js : Js.number Js.t Js.js_array Js.t =
+            Js.Unsafe.get obj (Js.string "box")
+          and rings_js :
+              Js.number Js.t Js.js_array Js.t Js.js_array Js.t Js.js_array Js.t =
+            Js.Unsafe.get obj (Js.string "rings")
+          in
+          let fget a k =
+            Js.float_of_number
+              (Js.Optdef.get (Js.array_get a k) (fun () ->
+                   Js.number_of_float 0.))
+          in
+          let min_lon = fget box_js 0
+          and min_lat = fget box_js 1
+          and max_lon = fget box_js 2
+          and max_lat = fget box_js 3 in
+          let fx0 = Mercator.x_of_lon min_lon -. frame.origin_x
+          and fy0 = Mercator.y_of_lat (clamp_lat min_lat) -. frame.origin_y
+          and fx1 = Mercator.x_of_lon max_lon -. frame.origin_x
+          and fy1 = Mercator.y_of_lat (clamp_lat max_lat) -. frame.origin_y in
+          let rings = ref [] in
+          for r = 0 to rings_js##.length - 1 do
+            Js.Optdef.iter (Js.array_get rings_js r) (fun ring_js ->
+                let len = ring_js##.length in
+                if len >= 3 then
+                  let pts =
+                    Array.init len (fun k ->
+                        let pt =
+                          Js.Optdef.get (Js.array_get ring_js k) (fun () ->
+                              Js.array [||])
+                        in
+                        let lon = fget pt 0 and lat = fget pt 1 in
+                        ( Mercator.x_of_lon lon -. frame.origin_x,
+                          Mercator.y_of_lat (clamp_lat lat) -. frame.origin_y ))
+                  in
+                  rings := pts :: !rings)
+          done;
+          if not (List.is_empty !rings) then
+            out :=
+              {
+                id;
+                name;
+                level;
+                frame_box = (fx0, fy0, fx1, fy1);
+                rings = List.rev !rings;
+              }
+              :: !out)
+    done;
+    List.rev !out
+
+let fetch_regions ~(frame : Map_pack.frame) ~map_url =
+  let url = Filename.remove_extension map_url ^ ".regions.json" in
+  Fetch.fetch (Js.string url)
+  |> Promise.then_ (fun (r : Fetch.response Js.t) ->
+      if Js.to_bool r##.ok then
+        (Js.Unsafe.meth_call r "json" [||] : Js.Unsafe.any Promise.t)
+        |> Promise.map (fun raw ->
+            try parse_regions ~frame raw with _ -> [])
+      else Promise.resolve [])
+  |> Promise.catch (fun _ -> Promise.resolve [])
+
+let parse_saved_regions (d : Js.Unsafe.any) : saved_region list =
+  let arr_any : Js.Unsafe.any = Js.Unsafe.get d (Js.string "regions") in
+  let out = ref [] in
+  if is_array arr_any then begin
+    let arr : Js.Unsafe.any Js.js_array Js.t = Js.Unsafe.coerce arr_any in
+    for i = 0 to arr##.length - 1 do
+      Js.Optdef.iter (Js.array_get arr i) (fun o ->
+          let s_name =
+            Js.to_string
+              (Js.Unsafe.coerce (Js.Unsafe.get o (Js.string "name")))
+          and s_bytes =
+            Js.float_of_number
+              (Js.Unsafe.coerce (Js.Unsafe.get o (Js.string "bytes")))
+          and box_any : Js.Unsafe.any = Js.Unsafe.get o (Js.string "box") in
+          let s_box =
+            if is_array box_any then
+              let box_js : Js.number Js.t Js.js_array Js.t =
+                Js.Unsafe.coerce box_any
+              in
+              if box_js##.length = 4 then
+                Array.init 4 (fun k ->
+                    Js.float_of_number
+                      (Js.Optdef.get (Js.array_get box_js k) (fun () ->
+                           Js.number_of_float 0.)))
+              else [||]
+            else [||]
+          in
+          out := { s_name; s_bytes; s_box } :: !out)
+    done
+  end;
+  List.rev !out
+
+let svg_download =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>|}
+
+let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
+    ~map_url ~data_url pages ~routing ~dem () =
   match !store with
-  | None -> ()
+  | None -> (ignore, ignore)
   | Some store ->
       let m = Map_pages.manifest pages in
       let index_url =
         Filename.concat (Filename.dirname map_url) m.paging.index
       in
       let document = Dom_html.document in
+      (* Hidden compatibility panel for web/test/offline.mjs. *)
       let panel = Dom_html.createDiv document in
       panel##.id := Js.string "offline";
+      panel##.style##.display := Js.string "none";
       let text = Dom_html.createSpan document in
       let button label =
         let b = Dom_html.createButton document in
@@ -720,12 +946,15 @@ let install_regions ?container ~cam ~map_url ~data_url pages ~routing ~dem =
                 Printf.sprintf "%.4f,%.4f,%.4f,%.4f" p.box.(0) p.box.(1)
                   p.box.(2) p.box.(3)
               in
+              let dl, _abort =
+                download store p ~name ~map_url ~data_url ~index_url
+                  ~routing:(routing ()) ~progress:(fun d ->
+                    set_text
+                      (Printf.sprintf "downloading: %.1f / %.1f MB" (mb d)
+                         (mb p.missing)))
+              in
               ignore
-                (download store p ~name ~map_url ~data_url ~index_url
-                   ~routing:(routing ()) ~progress:(fun d ->
-                     set_text
-                       (Printf.sprintf "downloading: %.1f / %.1f MB" (mb d)
-                          (mb p.missing)))
+                (dl
                 |> Promise.map (fun r ->
                     (match r with
                     | Ok (_, ms) ->
@@ -746,6 +975,361 @@ let install_regions ?container ~cam ~map_url ~data_url pages ~routing ~dem =
         | None -> (document##.body :> Dom.node Js.t)
       in
       Dom.appendChild host panel;
+
+      (* ---- Named regions state, floating Download CTA, and Offline Maps drawer ---- *)
+      let catalog : named_region list ref = ref [] in
+      let saved : saved_region list ref = ref [] in
+      let saved_names : unit String_tbl.t = String_tbl.create 16 in
+      let total_bytes = ref 0. and pinned_bytes = ref 0. in
+      let active_dl : (string * string * (unit -> unit)) option ref =
+        ref None
+      in
+      let drawer_open = ref false in
+      let last_cta_key = ref "" in
+
+      (* Floating Download <Region> pill at top-center *)
+      let cta = Dom_html.createDiv document in
+      cta##.id := Js.string "region-cta";
+      let cta_btn = Dom_html.createButton document in
+      cta_btn##.id := Js.string "region-cta-btn";
+      let cta_cancel = Dom_html.createButton document in
+      cta_cancel##.id := Js.string "region-cta-cancel";
+      cta_cancel##.textContent := Js.some (Js.string "×");
+      cta_cancel##.title := Js.string "Cancel download";
+      cta_cancel##setAttribute (Js.string "aria-label")
+        (Js.string "Cancel download");
+      Dom.appendChild cta cta_btn;
+      Dom.appendChild cta cta_cancel;
+      Dom.appendChild document##.body cta;
+
+      (* Dedicated Offline Maps & cache drawer *)
+      let backdrop = Dom_html.createDiv document in
+      backdrop##.id := Js.string "offline-backdrop";
+      let drawer = Dom_html.createDiv document in
+      drawer##.id := Js.string "offline-drawer";
+      let head = Dom_html.createDiv document in
+      head##.className := Js.string "drawer-head";
+      let htitle = Dom_html.createDiv document in
+      htitle##.className := Js.string "drawer-title";
+      htitle##.textContent := Js.some (Js.string "Offline maps");
+      let hclose = Dom_html.createButton document in
+      hclose##.className := Js.string "drawer-close";
+      hclose##.textContent := Js.some (Js.string "×");
+      hclose##setAttribute (Js.string "aria-label") (Js.string "Close");
+      Dom.appendChild head htitle;
+      Dom.appendChild head hclose;
+      let storage_bar = Dom_html.createDiv document in
+      storage_bar##.className := Js.string "drawer-storage";
+      let storage_text = Dom_html.createSpan document in
+      let clear_btn = Dom_html.createButton document in
+      clear_btn##.id := Js.string "btn-clear-cache";
+      clear_btn##.textContent := Js.some (Js.string "Clear cache");
+      Dom.appendChild storage_bar storage_text;
+      Dom.appendChild storage_bar clear_btn;
+      let body = Dom_html.createDiv document in
+      body##.className := Js.string "drawer-body";
+      Dom.appendChild drawer head;
+      Dom.appendChild drawer storage_bar;
+      Dom.appendChild drawer body;
+      Dom.appendChild document##.body backdrop;
+      Dom.appendChild document##.body drawer;
+
+      let suggested_region () =
+        let cx = cam.cx and cy = cam.cy in
+        let covering =
+          List.filter
+            (fun r ->
+              let x0, y0, x1, y1 = r.frame_box in
+              cx >=. x0 && cx <=. x1 && cy >=. y0 && cy <=. y1
+              && point_in_rings cx cy r.rings)
+            !catalog
+        in
+        match covering with
+        | [] -> None
+        | _ ->
+            (* If any covering region (either this department or its enclosing
+               parent region, e.g. Île-de-France) is already saved, hide CTA. *)
+            if
+              List.exists (fun r -> String_tbl.mem saved_names r.name) covering
+            then None
+            else
+              let want_fine = cam.zoom >=. 10.5 in
+              let by_level =
+                List.sort
+                  (fun a b ->
+                    if want_fine then Int.compare b.level a.level
+                    else Int.compare a.level b.level)
+                  covering
+              in
+              List.nth_opt by_level 0
+      in
+
+      let current_target : named_region option ref = ref None in
+
+      let rec refresh_cta () =
+        match !active_dl with
+        | Some (name, status, _) ->
+            let key = "dl:" ^ name ^ ":" ^ status in
+            if not (String.equal key !last_cta_key) then begin
+              last_cta_key := key;
+              cta##.className := Js.string "visible downloading";
+              cta_btn##.innerHTML := Js.string "";
+              let sp = Dom_html.createSpan document in
+              sp##.textContent := Js.some (Js.string status);
+              Dom.appendChild cta_btn sp;
+              cta_cancel##.style##.display := Js.string ""
+            end
+        | None -> (
+            match suggested_region () with
+            | None ->
+                current_target := None;
+                if not (String.equal "" !last_cta_key) then begin
+                  last_cta_key := "";
+                  cta##.className := Js.string ""
+                end
+            | Some r ->
+                current_target := Some r;
+                let key = "sug:" ^ r.name in
+                if not (String.equal key !last_cta_key) then begin
+                  last_cta_key := key;
+                  cta##.className := Js.string "visible";
+                  cta_btn##.innerHTML := Js.string svg_download;
+                  let sp = Dom_html.createSpan document in
+                  sp##.textContent := Js.some (Js.string ("Download " ^ r.name));
+                  Dom.appendChild cta_btn sp;
+                  cta_cancel##.style##.display := Js.string "none"
+                end)
+
+      and refresh_drawer () =
+        if !drawer_open then begin
+          let cache_b = Float.max 0. (!total_bytes -. !pinned_bytes) in
+          storage_text##.textContent :=
+            Js.some
+              (Js.string
+                 (Printf.sprintf "Saved: %.1f MB · Cache: %.1f MB"
+                    (mb !pinned_bytes) (mb cache_b)));
+          clear_btn##.disabled := Js.bool (cache_b <. 1024.);
+          body##.innerHTML := Js.string "";
+          (* Saved regions section *)
+          if not (List.is_empty !saved) then begin
+            let st = Dom_html.createDiv document in
+            st##.className := Js.string "drawer-section";
+            st##.textContent := Js.some (Js.string "Downloaded");
+            Dom.appendChild body st;
+            List.iter
+              (fun (sr : saved_region) ->
+                let row = Dom_html.createDiv document in
+                row##.className := Js.string "region-row";
+                let info = Dom_html.createDiv document in
+                info##.className := Js.string "region-info";
+                let nm = Dom_html.createDiv document in
+                nm##.className := Js.string "region-name";
+                nm##.textContent := Js.some (Js.string sr.s_name);
+                let sub = Dom_html.createDiv document in
+                sub##.className := Js.string "region-sub";
+                sub##.textContent :=
+                  Js.some (Js.string (Printf.sprintf "%.1f MB" (mb sr.s_bytes)));
+                Dom.appendChild info nm;
+                Dom.appendChild info sub;
+                let acts = Dom_html.createDiv document in
+                acts##.className := Js.string "region-actions";
+                if Array.length sr.s_box = 4 then begin
+                  let show_b = button "Show" in
+                  on show_b (fun () ->
+                      on_focus sr.s_box;
+                      set_drawer false);
+                  Dom.appendChild acts show_b
+                end;
+                let del_b = button "Delete" in
+                del_b##.className := Js.string "danger";
+                on del_b (fun () ->
+                    ignore
+                      (Store.delete_region store sr.s_name
+                      |> Promise.then_ (fun () -> sync_stats ())
+                      |> Promise.map (fun () ->
+                          on_toast (sr.s_name ^ " removed"))));
+                Dom.appendChild acts del_b;
+                Dom.appendChild row info;
+                Dom.appendChild row acts;
+                Dom.appendChild body row)
+              !saved
+          end;
+          (* Available named regions section *)
+          if not (List.is_empty !catalog) then begin
+            let st = Dom_html.createDiv document in
+            st##.className := Js.string "drawer-section";
+            st##.textContent := Js.some (Js.string "Available regions");
+            Dom.appendChild body st;
+            List.iter
+              (fun (r : named_region) ->
+                let row = Dom_html.createDiv document in
+                row##.className := Js.string "region-row";
+                let info = Dom_html.createDiv document in
+                info##.className := Js.string "region-info";
+                let nm = Dom_html.createDiv document in
+                nm##.className := Js.string "region-name";
+                nm##.textContent := Js.some (Js.string r.name);
+                let sub = Dom_html.createDiv document in
+                sub##.className := Js.string "region-sub";
+                let kind =
+                  match r.level with
+                  | 2 -> "Country"
+                  | 4 -> "Region"
+                  | 6 -> "Department"
+                  | l -> Printf.sprintf "Level %d" l
+                in
+                sub##.textContent := Js.some (Js.string kind);
+                Dom.appendChild info nm;
+                Dom.appendChild info sub;
+                let acts = Dom_html.createDiv document in
+                acts##.className := Js.string "region-actions";
+                (match !active_dl with
+                | Some (aname, astatus, abort)
+                  when String.equal aname r.name ->
+                    let prog = Dom_html.createSpan document in
+                    prog##.className := Js.string "region-progress";
+                    prog##.textContent := Js.some (Js.string astatus);
+                    let cb = button "Cancel" in
+                    on cb abort;
+                    Dom.appendChild acts prog;
+                    Dom.appendChild acts cb
+                | _ when String_tbl.mem saved_names r.name ->
+                    let badge = Dom_html.createSpan document in
+                    badge##.className := Js.string "region-saved";
+                    badge##.textContent := Js.some (Js.string "Saved ✓");
+                    Dom.appendChild acts badge
+                | _ ->
+                    let db = button "Download" in
+                    db##.className := Js.string "primary";
+                    db##.disabled := Js.bool (Option.is_some !active_dl);
+                    on db (fun () -> start_region_download r);
+                    Dom.appendChild acts db);
+                Dom.appendChild row info;
+                Dom.appendChild row acts;
+                Dom.appendChild body row)
+              !catalog
+          end
+          else if List.is_empty !saved then begin
+            let empty = Dom_html.createDiv document in
+            empty##.className := Js.string "drawer-empty";
+            empty##.textContent :=
+              Js.some (Js.string "No named regions available for this map.");
+            Dom.appendChild body empty
+          end
+        end
+
+      and sync_stats () =
+        Store.stats store
+        |> Promise.map (fun d ->
+            total_bytes :=
+              Js.float_of_number
+                (Js.Unsafe.coerce (Js.Unsafe.get d (Js.string "bytes")));
+            pinned_bytes :=
+              Js.float_of_number
+                (Js.Unsafe.coerce (Js.Unsafe.get d (Js.string "pinnedBytes")));
+            let rs = parse_saved_regions d in
+            saved := rs;
+            String_tbl.reset saved_names;
+            List.iter
+              (fun (sr : saved_region) ->
+                String_tbl.replace saved_names sr.s_name ())
+              rs;
+            refresh_cta ();
+            refresh_drawer ())
+
+      and start_region_download (r : named_region) =
+        if Option.is_none !active_dl then begin
+          let cancelled = ref false in
+          let abort_fn = ref (fun () -> cancelled := true) in
+          let set_status s =
+            active_dl := Some (r.name, s, fun () -> !abort_fn ());
+            refresh_cta ();
+            refresh_drawer ()
+          in
+          set_status ("Preparing " ^ r.name ^ "…");
+          ignore
+            (plan_box store ~rings:r.rings r.frame_box pages (routing ()) dem
+            |> Promise.then_ (fun p ->
+                if !cancelled then Promise.resolve (Error "cancelled")
+                else begin
+                  let total_mb = mb p.missing in
+                  let dl, abort =
+                    download store p ~name:r.name ~map_url ~data_url ~index_url
+                      ~routing:(routing ()) ~progress:(fun d ->
+                        set_status
+                          (Printf.sprintf "Downloading %s · %.1f / %.1f MB"
+                             r.name (mb d) total_mb))
+                  in
+                  abort_fn := (fun () ->
+                      cancelled := true;
+                      abort ());
+                  set_status
+                    (Printf.sprintf "Downloading %s · 0.0 / %.1f MB" r.name
+                       total_mb);
+                  dl
+                end)
+            |> Promise.then_ (fun res ->
+                active_dl := None;
+                sync_stats ()
+                |> Promise.map (fun () ->
+                    match res with
+                    | Ok _ -> on_toast (r.name ^ " saved for offline use")
+                    | Error "cancelled" -> on_toast "Download cancelled"
+                    | Error e -> on_toast ("Download failed: " ^ e)))
+            |> Promise.catch (fun e ->
+                active_dl := None;
+                refresh_cta ();
+                refresh_drawer ();
+                on_toast ("Download failed: " ^ error_text e);
+                Promise.resolve ()))
+        end
+
+      and set_drawer v =
+        drawer_open := v;
+        backdrop##.className := Js.string (if v then "open" else "");
+        drawer##.className := Js.string (if v then "open" else "");
+        if v then ignore (sync_stats () : unit Promise.t)
+      in
+
+      on cta_btn (fun () ->
+          match (!active_dl, !current_target) with
+          | None, Some r -> start_region_download r
+          | Some _, _ -> set_drawer true
+          | None, None -> ());
+      on cta_cancel (fun () ->
+          match !active_dl with Some (_, _, abort) -> abort () | None -> ());
+      on hclose (fun () -> set_drawer false);
+      ignore
+        (Dom_html.addEventListener backdrop Dom_html.Event.click
+           (Dom_html.handler (fun _ ->
+                set_drawer false;
+                Js._false))
+           Js._false);
+      ignore
+        (Dom_html.addEventListener document Dom_html.Event.keydown
+           (Dom_html.handler (fun e ->
+                if !drawer_open && e##.keyCode = 27 then set_drawer false;
+                Js._true))
+           Js._false);
+      on clear_btn (fun () ->
+          ignore
+            (Store.clear_cache store
+            |> Promise.then_ (fun () -> sync_stats ())
+            |> Promise.map (fun () -> on_toast "Browsing cache cleared")));
+
+      (* Initial async load of regions.json and existing Store regions. *)
+      ignore
+        (Promise.all
+           [
+             fetch_regions ~frame:m.frame ~map_url
+             |> Promise.map (fun rs -> catalog := rs);
+             sync_stats ();
+           ]
+        |> Promise.map (fun _ ->
+            refresh_cta ();
+            refresh_drawer ())
+        |> Promise.catch (fun _ -> Promise.resolve ()));
+
       set_hook "regionPlan"
         (inj
            (Js.wrap_callback (fun () ->
@@ -780,11 +1364,14 @@ let install_regions ?container ~cam ~map_url ~data_url pages ~routing ~dem =
                 Promise.to_any
                   (plan store cam pages (routing ()) dem
                   |> Promise.then_ (fun p ->
-                      download store p ~name:(Js.to_string name) ~map_url
-                        ~data_url ~index_url ~routing:(routing ())
-                        ~progress:ignore
-                      |> Promise.map (fun r -> (p, r)))
+                      let dl, _ =
+                        download store p ~name:(Js.to_string name) ~map_url
+                          ~data_url ~index_url ~routing:(routing ())
+                          ~progress:ignore
+                      in
+                      dl |> Promise.map (fun r -> (p, r)))
                   |> Promise.map (fun (p, r) ->
+                      ignore (sync_stats () : unit Promise.t);
                       inj
                         (Js.Unsafe.obj
                            (match r with
@@ -806,4 +1393,19 @@ let install_regions ?container ~cam ~map_url ~data_url pages ~routing ~dem =
            (Js.wrap_callback (fun () ->
                 Promise.to_any
                   (Store.stats store
-                  |> Promise.map (fun d -> Js.Unsafe.get d "regions")))))
+                  |> Promise.map (fun d -> Js.Unsafe.get d "regions")))));
+      set_hook "availableRegions"
+        (inj
+           (Js.wrap_callback (fun () ->
+                Js.array
+                  (Array.of_list
+                     (List.map
+                        (fun (r : named_region) ->
+                          Js.Unsafe.obj
+                            [|
+                              ("id", inj r.id);
+                              ("name", inj (Js.string r.name));
+                              ("level", inj r.level);
+                            |])
+                        !catalog)))));
+      (refresh_cta, fun () -> set_drawer (not !drawer_open))

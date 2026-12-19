@@ -96,16 +96,23 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
       (* The tier tables go to the database, or to --work (a read-only source). *)
       let work_db = match work with Some w -> Db.create w | None -> db in
+      let tables = Osm_render.Build.tables_of_db db in
       let m, stats =
-        Chunk_build.build ~options work_db
-          (Osm_render.Build.tables_of_db db)
-          ~manifest ~data
+        Chunk_build.build ~options work_db tables ~manifest ~data
+      in
+      let regions_path =
+        Filename.remove_extension manifest ^ ".regions.json"
+      in
+      let n_regions =
+        Osm_render.Regions.write_json ~frame:m.frame tables regions_path
       in
       let manifest_bytes = (Unix.stat manifest).st_size in
       Printf.printf
-        "wrote %s (%s, %d chunks) and %s (%s): %.2f s CPU, %.2f s wall\n"
+        "wrote %s (%s, %d chunks), %s (%s), and %s (%d regions): %.2f s CPU, \
+         %.2f s wall\n"
         manifest (kb manifest_bytes) (Array.length m.chunks) data
         (mb (int_of_float m.data_length))
+        regions_path n_regions
         (Sys.time () -. c0)
         (Unix.gettimeofday () -. t0);
       (match stats.lines with

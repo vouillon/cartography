@@ -454,6 +454,9 @@ let clear t =
   request t [ ("op", str "clear") ]
   |> Promise.map (fun _ -> String_tbl.reset t.keys)
 
+let clear_cache t =
+  request t [ ("op", str "clearCache") ] |> Promise.map ignore
+
 let set_cap t cap =
   ignore
     (request t [ ("op", str "cap"); ("cap", num cap) ]

@@ -77,19 +77,21 @@ val add_shell_urls : Js.Unsafe.any -> unit
 
 val install_regions :
   ?container:Js_of_ocaml.Dom.node Js_of_ocaml.Js.t ->
+  ?on_focus:(float array -> unit) ->
+  ?on_toast:(string -> unit) ->
   cam:Camera.t ->
   map_url:string ->
   data_url:string ->
   Map_pages.t ->
   routing:(unit -> Routing.t option) ->
   dem:Dem_stack.t option Promise.t option ->
-  unit
-(** The region panel and the hooks [__map.regionPlan()] (a promise of what a
-    download of the view would fetch:
-    [{ keys, bytes, missingBytes, pages, mapChunks, routingChunks, demChunks }];
-    the view's index pages, of every tier, are loaded first, and are part of the
-    region), [__map.downloadRegion(name)] (a promise of
-    [{ ok, error, bytes, fetched, ms }]) and [__map.regions()] (a promise of the
-    stored regions). Nothing without a store. [routing ()]: the router, if any
-    (a cell pack registered by {!register_routing}). With [dem], the plan
-    includes overlapping terrain blobs at all native zooms. *)
+  unit ->
+  (unit -> unit) * (unit -> unit)
+(** Installs the offline regions system: loads [<stem>.regions.json] if present,
+    installs the context-aware floating "Download <Region>" button (hidden once
+    that region or an enclosing region is saved) and the dedicated Offline Maps
+    & cache drawer, keeps the hidden [#offline] panel and test hooks
+    ([__map.regionPlan()], [__map.downloadRegion(name)], [__map.regions()]).
+    Returns [(update_cta, toggle_drawer)] where [update_cta ()] refreshes the
+    floating region button for the current camera and [toggle_drawer ()] opens
+    or closes the Offline Maps drawer. *)

@@ -172,6 +172,8 @@ val idle : t -> unit Promise.t
 (** Resolved once every write is on disk and the index written. *)
 
 val clear : t -> unit Promise.t
+val clear_cache : t -> unit Promise.t
+(** Removes all unpinned browsing-cache entries while keeping downloaded regions. *)
 val set_cap : t -> float -> unit
 
 val stats : ?keys:bool -> t -> Js.Unsafe.any Promise.t

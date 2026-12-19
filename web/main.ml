@@ -57,7 +57,10 @@ type app = {
   labels : Label_layer.t option;  (** Chunked maps (M9). *)
   motion : Motion.t;  (** Flings and wheel easing. *)
   location : Location.t;  (** Current GPS/compass location and follow mode. *)
-  mutable offline_host : Dom.node Js.t option;
+  toast : string -> unit;
+  mutable offline_btn : Dom_html.buttonElement Js.t option;
+  mutable update_offline_cta : unit -> unit;
+  mutable toggle_offline : unit -> unit;
   mutable update_scale : unit -> unit;
   mutable schedule_save : unit -> unit;
   mutable inspect_at : float * float -> bool;
@@ -182,6 +185,7 @@ let rec render app =
     app.stats <- draw_scene app;
     Location.update_overlay app.location;
     app.update_scale ();
+    app.update_offline_cta ();
     let t1 = now () in
     Hud.record_frame app.hud (t1 -. t0);
     let label_anim =
@@ -1601,6 +1605,9 @@ let svg_layers =
 let svg_locate =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>|}
 
+let svg_offline =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>|}
+
 let install_controls app =
   let bar = Dom_html.createDiv document in
   bar##.id := Js.string "controls";
@@ -1758,21 +1765,6 @@ let install_controls app =
         app.last_hud_ms <- neg_infinity;
         request app
       end);
-  (match app.scene with
-  | Pack _ -> ()
-  | Chunked _ ->
-      let off_wrap = Dom_html.createDiv document in
-      off_wrap##.id := Js.string "layers-offline";
-      let sep = Dom_html.createDiv document in
-      sep##.className := Js.string "layers-sep";
-      let title = Dom_html.createDiv document in
-      title##.className := Js.string "layers-title";
-      title##.textContent := Js.some (Js.string "Offline");
-      Dom.appendChild off_wrap sep;
-      Dom.appendChild off_wrap title;
-      off_wrap##.style##.display := Js.string "none";
-      Dom.appendChild pop off_wrap;
-      app.offline_host <- Some (off_wrap :> Dom.node Js.t));
   let layers_btn = Dom_html.createButton document in
   layers_btn##.id := Js.string "btn-layers";
   layers_btn##.className := Js.string "map-btn";
@@ -1816,6 +1808,24 @@ let install_controls app =
   Dom.appendChild wrap pop;
   Dom.appendChild wrap layers_btn;
   Dom.appendChild bar wrap;
+  (* Dedicated Offline maps & cache button (shown when OPFS store is active). *)
+  (match app.scene with
+  | Pack _ -> ()
+  | Chunked _ ->
+      let off_btn = Dom_html.createButton document in
+      off_btn##.id := Js.string "btn-offline";
+      off_btn##.className := Js.string "map-btn";
+      off_btn##.innerHTML := Js.string svg_offline;
+      off_btn##.title := Js.string "Offline maps & cache";
+      off_btn##setAttribute (Js.string "aria-label")
+        (Js.string "Offline maps & cache");
+      off_btn##.style##.display := Js.string "none";
+      off_btn##.onclick :=
+        Dom_html.handler (fun _ ->
+            app.toggle_offline ();
+            Js._false);
+      app.offline_btn <- Some off_btn;
+      Dom.appendChild bar off_btn);
   (* Recenter / current location button. *)
   let loc_btn = Dom_html.createButton document in
   loc_btn##.id := Js.string "btn-locate";
@@ -1881,7 +1891,10 @@ let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
       labels;
       motion;
       location;
-      offline_host = None;
+      toast;
+      offline_btn = None;
+      update_offline_cta = ignore;
+      toggle_offline = ignore;
       update_scale = (fun () -> ());
       schedule_save = (fun () -> ());
       inspect_at = (fun _ -> false);
@@ -2307,17 +2320,34 @@ let start_map hud url buf ~fetch_ms ~routing =
       ~info ~overlays:(Chunk_renderer.overlays renderer) ~zero_copy ~routing
   in
   app := Some a;
-  (* M8: the manifest's chunks for the offline store, the region download panel. *)
+  (* M8: the manifest's chunks for the offline store, named regions CTA and drawer. *)
   Offline.register_map ~url pages;
-  (match (!Offline.store, a.offline_host) with
-  | Some _, Some host ->
-      let el : Dom_html.element Js.t = Js.Unsafe.coerce host in
-      el##.style##.display := Js.string ""
+  let update_cta, toggle_drawer =
+    Offline.install_regions
+      ~on_toast:a.toast
+      ~on_focus:(fun box ->
+        if Array.length box = 4 then begin
+          Motion.stop a.motion;
+          Location.on_user_pan a.location;
+          let min_x = Mercator.x_of_lon box.(0) -. m.frame.origin_x
+          and min_y = Mercator.y_of_lat (clamp_lat box.(1)) -. m.frame.origin_y
+          and max_x = Mercator.x_of_lon box.(2) -. m.frame.origin_x
+          and max_y = Mercator.y_of_lat (clamp_lat box.(3)) -. m.frame.origin_y in
+          Camera.fit a.cam ~min_x ~min_y ~max_x ~max_y;
+          a.schedule_save ();
+          request a
+        end)
+      ~cam:a.cam ~map_url:url ~data_url pages
+      ~dem:(Option.map Relief.directory relief) ~routing:(fun () ->
+        Option.map Route_ui.routing a.route)
+      ()
+  in
+  a.update_offline_cta <- update_cta;
+  a.toggle_offline <- toggle_drawer;
+  (match (!Offline.store, a.offline_btn) with
+  | Some _, Some btn -> btn##.style##.display := Js.string ""
   | _ -> ());
-  Offline.install_regions ?container:a.offline_host ~cam:a.cam ~map_url:url
-    ~data_url pages
-    ~dem:(Option.map Relief.directory relief) ~routing:(fun () ->
-      Option.map Route_ui.routing a.route)
+  update_cta ()
 
 let fetch_buffer url =
   Fetch.fetch (Js.string url)

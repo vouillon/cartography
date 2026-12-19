@@ -1013,6 +1013,12 @@ onmessage = (ev) => {
           }));
         }
         case 'remove': remove(m.keys); return post({ id: m.id });
+        case 'clearCache': {
+          const unpinned = [];
+          for (const k of entries.keys()) if (!pinned(k)) unpinned.push(k);
+          if (unpinned.length) remove(unpinned);
+          return post({ id: m.id, removed: unpinned.length });
+        }
         case 'manifest': return manifest(m);
         case 'dataset': return dataset(m);
         case 'pin': {
