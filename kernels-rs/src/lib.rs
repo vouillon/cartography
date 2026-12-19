@@ -971,6 +971,249 @@ unsafe fn prefetch_bucket(keys: &[i64], rows: &[i32], lo: usize, hi: usize, size
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn search_bucket_pos_avx2(keys: &[i64], lo: usize, hi: usize, key: i64) -> i32 {
+    use core::arch::x86_64::*;
+    if lo >= hi || hi > keys.len() {
+        return -1;
+    }
+    let len = hi - lo;
+    if len == 1 {
+        return if unsafe { *keys.get_unchecked(lo) } == key {
+            lo as i32
+        } else {
+            -1
+        };
+    }
+    let n = keys.len();
+    if len <= 4 && lo + 4 <= n {
+        let vk = _mm256_set1_epi64x(key);
+        let v = unsafe { _mm256_loadu_si256(keys.as_ptr().add(lo) as *const __m256i) };
+        let eq = _mm256_cmpeq_epi64(v, vk);
+        let mask = (_mm256_movemask_pd(_mm256_castsi256_pd(eq)) as u32) & ((1u32 << len) - 1);
+        return if mask != 0 {
+            (lo + (31 - mask.leading_zeros()) as usize) as i32
+        } else {
+            -1
+        };
+    }
+    if len <= 8 && lo + 8 <= n {
+        let vk = _mm256_set1_epi64x(key);
+        let v0 = unsafe { _mm256_loadu_si256(keys.as_ptr().add(lo) as *const __m256i) };
+        let v1 = unsafe { _mm256_loadu_si256(keys.as_ptr().add(lo + 4) as *const __m256i) };
+        let m0 = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v0, vk))) as u32;
+        let m1 = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v1, vk))) as u32;
+        let mask = (m0 | (m1 << 4)) & ((1u32 << len) - 1);
+        return if mask != 0 {
+            (lo + (31 - mask.leading_zeros()) as usize) as i32
+        } else {
+            -1
+        };
+    }
+    let mut lo = lo;
+    let mut hi = hi;
+    while hi - lo > 4 {
+        let mid = (lo + hi) >> 1;
+        let le = unsafe { *keys.get_unchecked(mid) } <= key;
+        lo = if le { mid } else { lo };
+        hi = if le { hi } else { mid };
+    }
+    let rem = hi - lo;
+    if lo + 4 <= n {
+        let vk = _mm256_set1_epi64x(key);
+        let v = unsafe { _mm256_loadu_si256(keys.as_ptr().add(lo) as *const __m256i) };
+        let eq = _mm256_cmpeq_epi64(v, vk);
+        let mask = (_mm256_movemask_pd(_mm256_castsi256_pd(eq)) as u32) & ((1u32 << rem) - 1);
+        return if mask != 0 {
+            (lo + (31 - mask.leading_zeros()) as usize) as i32
+        } else {
+            -1
+        };
+    }
+    while hi - lo > 1 {
+        let mid = (lo + hi) >> 1;
+        let le = unsafe { *keys.get_unchecked(mid) } <= key;
+        lo = if le { mid } else { lo };
+        hi = if le { hi } else { mid };
+    }
+    if unsafe { *keys.get_unchecked(lo) } == key {
+        lo as i32
+    } else {
+        -1
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn key_index_probe_avx2(
+    keys: &[i64],
+    rows: *const i32,
+    dir: &[i32],
+    min: i64,
+    span_u: u64,
+    shift: usize,
+    size: usize,
+    probes: &[i64],
+    out: &mut [i32],
+) {
+    let len = probes.len();
+    const PF_KEY: usize = 32;
+    const PF_DIR: usize = 64;
+
+    if rows.is_null() {
+        if len < PF_KEY {
+            for i in 0..len {
+                let key = unsafe { *probes.get_unchecked(i) };
+                let diff = key.wrapping_sub(min) as u64;
+                if diff > span_u {
+                    unsafe { *out.get_unchecked_mut(i) = -1 };
+                } else {
+                    let b = (diff >> shift) as usize;
+                    let lo = unsafe { *dir.get_unchecked(b) } as usize;
+                    let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+                    unsafe { *out.get_unchecked_mut(i) = search_bucket_pos_avx2(keys, lo, hi, key) };
+                }
+            }
+            return;
+        }
+        let mut buf_lo = [0usize; PF_KEY];
+        let mut buf_hi = [0usize; PF_KEY];
+        for j in 0..len.min(PF_DIR) {
+            let diff = unsafe { *probes.get_unchecked(j) }.wrapping_sub(min) as u64;
+            if diff <= span_u {
+                let b = (diff >> shift) as usize;
+                unsafe { prefetch_t0(dir.as_ptr().add(b)) };
+            }
+        }
+        for j in 0..PF_KEY {
+            let diff = unsafe { *probes.get_unchecked(j) }.wrapping_sub(min) as u64;
+            if diff > span_u {
+                buf_lo[j] = usize::MAX;
+                buf_hi[j] = 0;
+            } else {
+                let b = (diff >> shift) as usize;
+                let lo = unsafe { *dir.get_unchecked(b) } as usize;
+                let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+                buf_lo[j] = lo;
+                buf_hi[j] = hi;
+                unsafe { prefetch_bucket_keys(keys, lo, hi, size) };
+            }
+        }
+        for i in 0..len {
+            let j_dir = i + PF_DIR;
+            if j_dir < len {
+                let diff = unsafe { *probes.get_unchecked(j_dir) }.wrapping_sub(min) as u64;
+                if diff <= span_u {
+                    let b = (diff >> shift) as usize;
+                    unsafe { prefetch_t0(dir.as_ptr().add(b)) };
+                }
+            }
+            let slot = i & (PF_KEY - 1);
+            let lo = buf_lo[slot];
+            let hi = buf_hi[slot];
+            let key = unsafe { *probes.get_unchecked(i) };
+            unsafe {
+                *out.get_unchecked_mut(i) = search_bucket_pos_avx2(keys, lo, hi, key);
+            }
+            let j_key = i + PF_KEY;
+            if j_key < len {
+                let diff = unsafe { *probes.get_unchecked(j_key) }.wrapping_sub(min) as u64;
+                if diff > span_u {
+                    buf_lo[slot] = usize::MAX;
+                    buf_hi[slot] = 0;
+                } else {
+                    let b = (diff >> shift) as usize;
+                    let lo = unsafe { *dir.get_unchecked(b) } as usize;
+                    let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+                    buf_lo[slot] = lo;
+                    buf_hi[slot] = hi;
+                    unsafe { prefetch_bucket_keys(keys, lo, hi, size) };
+                }
+            }
+        }
+        return;
+    }
+
+    let rows = unsafe { std::slice::from_raw_parts(rows, size) };
+    if len < PF_KEY {
+        for i in 0..len {
+            let key = unsafe { *probes.get_unchecked(i) };
+            let diff = key.wrapping_sub(min) as u64;
+            if diff > span_u {
+                unsafe { *out.get_unchecked_mut(i) = -1 };
+            } else {
+                let b = (diff >> shift) as usize;
+                let lo = unsafe { *dir.get_unchecked(b) } as usize;
+                let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+                let p = unsafe { search_bucket_pos_avx2(keys, lo, hi, key) };
+                unsafe {
+                    *out.get_unchecked_mut(i) = if p >= 0 { *rows.get_unchecked(p as usize) } else { -1 };
+                }
+            }
+        }
+        return;
+    }
+
+    let mut buf_lo = [0usize; PF_KEY];
+    let mut buf_hi = [0usize; PF_KEY];
+    for j in 0..len.min(PF_DIR) {
+        let diff = unsafe { *probes.get_unchecked(j) }.wrapping_sub(min) as u64;
+        if diff <= span_u {
+            let b = (diff >> shift) as usize;
+            unsafe { prefetch_t0(dir.as_ptr().add(b)) };
+        }
+    }
+    for j in 0..PF_KEY {
+        let diff = unsafe { *probes.get_unchecked(j) }.wrapping_sub(min) as u64;
+        if diff > span_u {
+            buf_lo[j] = usize::MAX;
+            buf_hi[j] = 0;
+        } else {
+            let b = (diff >> shift) as usize;
+            let lo = unsafe { *dir.get_unchecked(b) } as usize;
+            let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+            buf_lo[j] = lo;
+            buf_hi[j] = hi;
+            unsafe { prefetch_bucket(keys, rows, lo, hi, size) };
+        }
+    }
+    for i in 0..len {
+        let j_dir = i + PF_DIR;
+        if j_dir < len {
+            let diff = unsafe { *probes.get_unchecked(j_dir) }.wrapping_sub(min) as u64;
+            if diff <= span_u {
+                let b = (diff >> shift) as usize;
+                unsafe { prefetch_t0(dir.as_ptr().add(b)) };
+            }
+        }
+        let slot = i & (PF_KEY - 1);
+        let lo = buf_lo[slot];
+        let hi = buf_hi[slot];
+        let key = unsafe { *probes.get_unchecked(i) };
+        let p = unsafe { search_bucket_pos_avx2(keys, lo, hi, key) };
+        unsafe {
+            *out.get_unchecked_mut(i) = if p >= 0 { *rows.get_unchecked(p as usize) } else { -1 };
+        }
+        let j_key = i + PF_KEY;
+        if j_key < len {
+            let diff = unsafe { *probes.get_unchecked(j_key) }.wrapping_sub(min) as u64;
+            if diff > span_u {
+                buf_lo[slot] = usize::MAX;
+                buf_hi[slot] = 0;
+            } else {
+                let b = (diff >> shift) as usize;
+                let lo = unsafe { *dir.get_unchecked(b) } as usize;
+                let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+                buf_lo[slot] = lo;
+                buf_hi[slot] = hi;
+                unsafe { prefetch_bucket(keys, rows, lo, hi, size) };
+            }
+        }
+    }
+}
+
 /// Batch lookup of `len` int64 probe keys into a sorted Key_index directory.
 /// When `rows` is null, row mapping is identity (`rows[p] == p`), eliminating the
 /// third DRAM prefetch/load stream entirely.
@@ -1002,8 +1245,16 @@ pub unsafe extern "C" fn osmk_key_index_probe(
     let buckets = ((span_u >> shift) as usize) + 1;
     let dir = unsafe { std::slice::from_raw_parts(dir, buckets + 1) };
 
-    const PF_KEY: usize = 16;
-    const PF_DIR: usize = 32;
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        unsafe {
+            key_index_probe_avx2(keys, rows, dir, min, span_u, shift, size, probes, out);
+        }
+        return;
+    }
+
+    const PF_KEY: usize = 32;
+    const PF_DIR: usize = 64;
 
     if rows.is_null() {
         if len < PF_KEY {
@@ -2306,6 +2557,184 @@ pub unsafe extern "C" fn osmk_pbf_scan_way_group(
     0
 }
 
+#[inline(always)]
+unsafe fn read_str_id_fast(ptr: *const u8, i: &mut usize, nstrings: i64) -> i32 {
+    let b0 = unsafe { *ptr.add(*i) };
+    if b0 < 0x80 {
+        *i += 1;
+        let v = b0 as i64;
+        return if v < nstrings { v as i32 } else { -1 };
+    }
+    let b1 = unsafe { *ptr.add(*i + 1) };
+    if b1 < 0x80 {
+        *i += 2;
+        let v = ((b0 & 0x7f) as i64) | ((b1 as i64) << 7);
+        return if v < nstrings { v as i32 } else { -1 };
+    }
+    let Some(raw) = (unsafe { read_varint63(ptr, i) }) else {
+        return -1;
+    };
+    let v = ((raw << 1) as i64) >> 1;
+    if v < 0 || v >= nstrings {
+        -1
+    } else {
+        v as i32
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn pbf_fill_ways_bmi2(
+    src: *const u8,
+    src_len: usize,
+    way_buf: *const i64,
+    n_ways: usize,
+    nstrings: i64,
+    dst_ids: *mut i64,
+    dst_ref_offs: *mut i32,
+    dst_refs: *mut i64,
+    dst_refs_cap: usize,
+    dst_tag_offs: *mut i32,
+    dst_tag_keys: *mut i32,
+    dst_tag_vals: *mut i32,
+    dst_tags_cap: usize,
+    out_totals: *mut i64,
+) -> i64 {
+    use core::arch::x86_64::_pext_u64;
+    let mut ref_pos = 0usize;
+    let mut tag_pos = 0usize;
+
+    for w in 0..n_ways {
+        let base = w * 7;
+        let id = unsafe { *way_buf.add(base) };
+        let k_pos = unsafe { *way_buf.add(base + 1) };
+        let k_len = unsafe { *way_buf.add(base + 2) };
+        let v_pos = unsafe { *way_buf.add(base + 3) };
+        let v_len = unsafe { *way_buf.add(base + 4) };
+        let r_pos = unsafe { *way_buf.add(base + 5) };
+        let r_len = unsafe { *way_buf.add(base + 6) };
+
+        unsafe {
+            *dst_ids.add(w) = id;
+            *dst_ref_offs.add(w) = ref_pos as i32;
+        }
+
+        if r_pos >= 0 && r_len > 0 {
+            let rp = r_pos as usize;
+            let rl = r_len as usize;
+            if rp > src_len || rl > src_len - rp {
+                return -1;
+            }
+            let rptr = unsafe { src.add(rp) };
+            if unsafe { *rptr.add(rl - 1) } >= 0x80 {
+                return -1;
+            }
+            let mut i = 0usize;
+            let mut acc = 0i64;
+            let safe_end = rl.saturating_sub(8);
+            while i < safe_end {
+                if ref_pos >= dst_refs_cap {
+                    return -1;
+                }
+                let word = unsafe { rptr.add(i).cast::<u64>().read_unaligned() };
+                let term = (!word) & 0x8080_8080_8080_8080u64;
+                if term != 0 {
+                    let tz = term.trailing_zeros();
+                    let nbytes = ((tz >> 3) + 1) as usize;
+                    let mask = 0x7f7f_7f7f_7f7f_7f7fu64 >> (64 - (nbytes << 3));
+                    let v = _pext_u64(word, mask);
+                    i += nbytes;
+                    acc = wrap63(acc.wrapping_add(zigzag63(v)));
+                    unsafe { *dst_refs.add(ref_pos) = acc };
+                    ref_pos += 1;
+                } else {
+                    let Some(v) = (unsafe { read_varint63(rptr, &mut i) }) else {
+                        return -1;
+                    };
+                    acc = wrap63(acc.wrapping_add(zigzag63(v)));
+                    unsafe { *dst_refs.add(ref_pos) = acc };
+                    ref_pos += 1;
+                }
+            }
+            while i < rl {
+                if ref_pos >= dst_refs_cap {
+                    return -1;
+                }
+                let Some(v) = (unsafe { read_varint63(rptr, &mut i) }) else {
+                    return -1;
+                };
+                acc = wrap63(acc.wrapping_add(zigzag63(v)));
+                unsafe { *dst_refs.add(ref_pos) = acc };
+                ref_pos += 1;
+            }
+        }
+
+        unsafe {
+            *dst_tag_offs.add(w) = tag_pos as i32;
+        }
+
+        let mut nk = 0usize;
+        if k_pos >= 0 && k_len > 0 {
+            let kp = k_pos as usize;
+            let kl = k_len as usize;
+            if kp > src_len || kl > src_len - kp {
+                return -1;
+            }
+            let kptr = unsafe { src.add(kp) };
+            if unsafe { *kptr.add(kl - 1) } >= 0x80 {
+                return -1;
+            }
+            let mut i = 0usize;
+            while i < kl {
+                if tag_pos + nk >= dst_tags_cap {
+                    return -1;
+                }
+                let v = unsafe { read_str_id_fast(kptr, &mut i, nstrings) };
+                if v < 0 {
+                    return -1;
+                }
+                unsafe { *dst_tag_keys.add(tag_pos + nk) = v };
+                nk += 1;
+            }
+        }
+
+        let mut nv = 0usize;
+        if v_pos >= 0 && v_len > 0 {
+            let vp = v_pos as usize;
+            let vl = v_len as usize;
+            if vp > src_len || vl > src_len - vp {
+                return -1;
+            }
+            let vptr = unsafe { src.add(vp) };
+            if unsafe { *vptr.add(vl - 1) } >= 0x80 {
+                return -1;
+            }
+            let mut i = 0usize;
+            while i < vl {
+                if nv >= nk {
+                    return -1;
+                }
+                let v = unsafe { read_str_id_fast(vptr, &mut i, nstrings) };
+                if v < 0 {
+                    return -1;
+                }
+                unsafe { *dst_tag_vals.add(tag_pos + nv) = v };
+                nv += 1;
+            }
+        }
+        if nv != nk {
+            return -1;
+        }
+        tag_pos += nk;
+    }
+
+    unsafe {
+        *out_totals.add(0) = ref_pos as i64;
+        *out_totals.add(1) = tag_pos as i64;
+    }
+    0
+}
+
 /// Fills all Way columns for `n_ways` ways from `way_buf` (7 `i64`s per way).
 /// Writes `[total_refs, total_tags]` to `out_totals[0..2]` and returns `0` on success,
 /// or `-1` on any malformed varint, out-of-range string ID, or capacity overflow.
@@ -2326,6 +2755,28 @@ pub unsafe extern "C" fn osmk_pbf_fill_ways(
     dst_tags_cap: usize,
     out_totals: *mut i64,
 ) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    if n_ways > 0 && std::arch::is_x86_feature_detected!("bmi2") {
+        return unsafe {
+            pbf_fill_ways_bmi2(
+                src,
+                src_len,
+                way_buf,
+                n_ways,
+                nstrings,
+                dst_ids,
+                dst_ref_offs,
+                dst_refs,
+                dst_refs_cap,
+                dst_tag_offs,
+                dst_tag_keys,
+                dst_tag_vals,
+                dst_tags_cap,
+                out_totals,
+            )
+        };
+    }
+
     let mut ref_pos = 0usize;
     let mut tag_pos = 0usize;
 
@@ -2389,14 +2840,11 @@ pub unsafe extern "C" fn osmk_pbf_fill_ways(
                 if tag_pos + nk >= dst_tags_cap {
                     return -1;
                 }
-                let Some(raw) = (unsafe { read_varint63(kptr, &mut i) }) else {
-                    return -1;
-                };
-                let v = ((raw << 1) as i64) >> 1;
-                if v < 0 || v >= nstrings {
+                let v = unsafe { read_str_id_fast(kptr, &mut i, nstrings) };
+                if v < 0 {
                     return -1;
                 }
-                unsafe { *dst_tag_keys.add(tag_pos + nk) = v as i32 };
+                unsafe { *dst_tag_keys.add(tag_pos + nk) = v };
                 nk += 1;
             }
         }
@@ -2417,14 +2865,11 @@ pub unsafe extern "C" fn osmk_pbf_fill_ways(
                 if nv >= nk {
                     return -1;
                 }
-                let Some(raw) = (unsafe { read_varint63(vptr, &mut i) }) else {
-                    return -1;
-                };
-                let v = ((raw << 1) as i64) >> 1;
-                if v < 0 || v >= nstrings {
+                let v = unsafe { read_str_id_fast(vptr, &mut i, nstrings) };
+                if v < 0 {
                     return -1;
                 }
-                unsafe { *dst_tag_vals.add(tag_pos + nv) = v as i32 };
+                unsafe { *dst_tag_vals.add(tag_pos + nv) = v };
                 nv += 1;
             }
         }
@@ -2439,6 +2884,173 @@ pub unsafe extern "C" fn osmk_pbf_fill_ways(
         *out_totals.add(1) = tag_pos as i64;
     }
     0
+}
+
+struct TagSortScratch {
+    ranks: Vec<i32>,
+    uniq: Vec<(u64, u32)>,
+}
+
+thread_local! {
+    static TAG_SORT_SCRATCH: std::cell::RefCell<TagSortScratch> =
+        std::cell::RefCell::new(TagSortScratch {
+            ranks: vec![-1i32; 256],
+            uniq: Vec::with_capacity(64),
+        });
+}
+
+#[inline(always)]
+unsafe fn prefix8_be(sdata: *const u8, sdata_len: usize, a: usize, len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    if a + 8 <= sdata_len {
+        let w = u64::from_be(unsafe { sdata.add(a).cast::<u64>().read_unaligned() });
+        if len >= 8 {
+            w
+        } else {
+            w & (!0u64 << ((8 - len) << 3))
+        }
+    } else {
+        let mut w = 0u64;
+        let m = len.min(8);
+        for k in 0..m {
+            w |= (unsafe { *sdata.add(a + k) } as u64) << ((7 - k) << 3);
+        }
+        w
+    }
+}
+
+/// Sorts each entity's `(keys, vals)` slice in place by lexicographic order of the
+/// packed PBF string table `(sdata, soffs)`, preserving relative order on equal keys.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pbf_sort_tags(
+    sdata: *const u8,
+    sdata_len: usize,
+    soffs: *const i32,
+    ns: usize,
+    offsets: *const i32,
+    n_entities: usize,
+    keys: *mut i32,
+    vals: *mut i32,
+    total: usize,
+) {
+    if total <= 1 || n_entities == 0 || ns == 0 {
+        return;
+    }
+    let sdata_slice = unsafe { std::slice::from_raw_parts(sdata, sdata_len) };
+    TAG_SORT_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        if sc.ranks.len() < ns {
+            let cap = ns.next_power_of_two().max(256);
+            sc.ranks.resize(cap, -1);
+        }
+        let TagSortScratch { ranks, uniq } = &mut *sc;
+        uniq.clear();
+        for k in 0..total {
+            let kid = unsafe { *keys.add(k) } as usize;
+            if kid < ns && unsafe { *ranks.get_unchecked(kid) } < 0 {
+                unsafe { *ranks.get_unchecked_mut(kid) = 0 };
+                let a = unsafe { *soffs.add(kid) } as usize;
+                let b = unsafe { *soffs.add(kid + 1) } as usize;
+                let p = unsafe { prefix8_be(sdata, sdata_len, a, b.saturating_sub(a)) };
+                uniq.push((p, kid as u32));
+            }
+        }
+        let nk = uniq.len();
+        if nk > 1 {
+            uniq.sort_unstable_by(|&(p1, id1), &(p2, id2)| {
+                p1.cmp(&p2).then_with(|| {
+                    let a1 = unsafe { *soffs.add(id1 as usize) } as usize;
+                    let b1 = unsafe { *soffs.add(id1 as usize + 1) } as usize;
+                    let a2 = unsafe { *soffs.add(id2 as usize) } as usize;
+                    let b2 = unsafe { *soffs.add(id2 as usize + 1) } as usize;
+                    sdata_slice[a1..b1].cmp(&sdata_slice[a2..b2])
+                })
+            });
+            let mut r = 0i32;
+            let (mut prev_p, mut prev_id) = uniq[0];
+            unsafe { *ranks.get_unchecked_mut(prev_id as usize) = 0 };
+            for i in 1..nk {
+                let (p, id) = unsafe { *uniq.get_unchecked(i) };
+                let diff = if p != prev_p {
+                    true
+                } else {
+                    let a1 = unsafe { *soffs.add(id as usize) } as usize;
+                    let b1 = unsafe { *soffs.add(id as usize + 1) } as usize;
+                    let a2 = unsafe { *soffs.add(prev_id as usize) } as usize;
+                    let b2 = unsafe { *soffs.add(prev_id as usize + 1) } as usize;
+                    sdata_slice[a1..b1] != sdata_slice[a2..b2]
+                };
+                if diff {
+                    r += 1;
+                    prev_p = p;
+                    prev_id = id;
+                }
+                unsafe { *ranks.get_unchecked_mut(id as usize) = r };
+            }
+            if r > 0 {
+                let mut lo = unsafe { *offsets.add(0) } as usize;
+                for i in 0..n_entities {
+                    let hi = unsafe { *offsets.add(i + 1) } as usize;
+                    let len = hi.saturating_sub(lo);
+                    if len == 2 {
+                        let k0 = unsafe { *keys.add(lo) };
+                        let k1 = unsafe { *keys.add(lo + 1) };
+                        if unsafe { *ranks.get_unchecked(k0 as usize) }
+                            > unsafe { *ranks.get_unchecked(k1 as usize) }
+                        {
+                            unsafe {
+                                *keys.add(lo) = k1;
+                                *keys.add(lo + 1) = k0;
+                                let v0 = *vals.add(lo);
+                                *vals.add(lo) = *vals.add(lo + 1);
+                                *vals.add(lo + 1) = v0;
+                            }
+                        }
+                    } else if len > 2 {
+                        for a in (lo + 1)..hi {
+                            let ka = unsafe { *keys.add(a) };
+                            let ra = unsafe { *ranks.get_unchecked(ka as usize) };
+                            let kprev = unsafe { *keys.add(a - 1) };
+                            if unsafe { *ranks.get_unchecked(kprev as usize) } > ra {
+                                let va = unsafe { *vals.add(a) };
+                                unsafe {
+                                    *keys.add(a) = kprev;
+                                    *vals.add(a) = *vals.add(a - 1);
+                                }
+                                let mut j = a - 1;
+                                while j > lo {
+                                    let kj = unsafe { *keys.add(j - 1) };
+                                    if unsafe { *ranks.get_unchecked(kj as usize) } > ra {
+                                        unsafe {
+                                            *keys.add(j) = kj;
+                                            *vals.add(j) = *vals.add(j - 1);
+                                        }
+                                        j -= 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                unsafe {
+                                    *keys.add(j) = ka;
+                                    *vals.add(j) = va;
+                                }
+                            }
+                        }
+                    }
+                    lo = hi;
+                }
+            }
+        }
+        for &(_, id) in uniq.iter() {
+            unsafe { *ranks.get_unchecked_mut(id as usize) = -1 };
+        }
+        if ranks.len() > 262_144 {
+            ranks.truncate(4096);
+            ranks.shrink_to_fit();
+        }
+    });
 }
 
 /// Extracts RLE `(values, lengths)` for `src[0..len]` into pre-allocated `values[0..r]` and
@@ -2605,7 +3217,7 @@ unsafe fn gather_chunks_prim<S: Copy, D: Copy, F: Fn(S) -> D>(
     zero: D,
     map: F,
 ) {
-    const PF: usize = 32;
+    const PF: usize = 64;
     let len = ids.len();
     if len == 0 {
         return;
@@ -2620,7 +3232,46 @@ unsafe fn gather_chunks_prim<S: Copy, D: Copy, F: Fn(S) -> D>(
                 unsafe { prefetch_t0(p) };
                 ring[j] = p;
             }
-            for k in 0..len - PF {
+            let steady = len - PF;
+            let mut k = 0usize;
+            while k + 4 <= steady {
+                let slot = k & (PF - 1);
+                unsafe {
+                    *dst.add(k) = map(*ring[slot]);
+                    *dst.add(k + 1) = map(*ring[slot + 1]);
+                    *dst.add(k + 2) = map(*ring[slot + 2]);
+                    *dst.add(k + 3) = map(*ring[slot + 3]);
+                }
+                let nk = k + PF;
+                let p0 = unsafe {
+                    (*ptrs.add((*ids.get_unchecked(nk) >> 1) as usize) as *const S)
+                        .add((*offs.get_unchecked(nk) >> 1) as usize)
+                };
+                let p1 = unsafe {
+                    (*ptrs.add((*ids.get_unchecked(nk + 1) >> 1) as usize) as *const S)
+                        .add((*offs.get_unchecked(nk + 1) >> 1) as usize)
+                };
+                let p2 = unsafe {
+                    (*ptrs.add((*ids.get_unchecked(nk + 2) >> 1) as usize) as *const S)
+                        .add((*offs.get_unchecked(nk + 2) >> 1) as usize)
+                };
+                let p3 = unsafe {
+                    (*ptrs.add((*ids.get_unchecked(nk + 3) >> 1) as usize) as *const S)
+                        .add((*offs.get_unchecked(nk + 3) >> 1) as usize)
+                };
+                unsafe {
+                    prefetch_t0(p0);
+                    prefetch_t0(p1);
+                    prefetch_t0(p2);
+                    prefetch_t0(p3);
+                }
+                ring[slot] = p0;
+                ring[slot + 1] = p1;
+                ring[slot + 2] = p2;
+                ring[slot + 3] = p3;
+                k += 4;
+            }
+            while k < steady {
                 let slot = k & (PF - 1);
                 unsafe { *dst.add(k) = map(*ring[slot]) };
                 let nk = k + PF;
@@ -2629,8 +3280,9 @@ unsafe fn gather_chunks_prim<S: Copy, D: Copy, F: Fn(S) -> D>(
                 let np = unsafe { (*ptrs.add(c) as *const S).add(o) };
                 unsafe { prefetch_t0(np) };
                 ring[slot] = np;
+                k += 1;
             }
-            for k in len - PF..len {
+            for k in steady..len {
                 unsafe { *dst.add(k) = map(*ring[k & (PF - 1)]) };
             }
         } else {
@@ -3755,6 +4407,9 @@ pub unsafe extern "C" fn osmk_gather_list_chunks_u32(
                 let ns = (unsafe { *data_ptrs.add(c) } as *const u32).wrapping_add(lo);
                 if nm > 0 {
                     unsafe { prefetch_t0(ns) };
+                    if nm > 16 {
+                        unsafe { prefetch_t0(ns.add(16)) };
+                    }
                 }
                 ring_src[slot] = ns;
                 ring_m[slot] = nm;
@@ -3775,6 +4430,9 @@ pub unsafe extern "C" fn osmk_gather_list_chunks_u32(
                 let ns = (unsafe { *data_ptrs.add(c) } as *const u32).wrapping_add(lo);
                 if nm > 0 {
                     unsafe { prefetch_t0(ns) };
+                    if nm > 16 {
+                        unsafe { prefetch_t0(ns.add(16)) };
+                    }
                 }
                 ring_src[slot] = ns;
                 ring_m[slot] = nm;
@@ -9017,5 +9675,116 @@ mod item234_tests {
         };
         assert_eq!(done_v, 7);
         assert_eq!(dst, [30, 11, 0, 10, 22, 11, 0]);
+    }
+
+    #[test]
+    fn test_key_index_probe_avx2_matches_scalar() {
+        // Test various bucket sizes 1..16, edge positions near end of `keys`, and duplicates.
+        let mut keys = Vec::new();
+        let mut dir = vec![0i32];
+        let shift = 4usize; // bucket width = 16
+        let min = 100i64;
+        let max = 100 + 64 * 16 - 1;
+        for b in 0..64i64 {
+            let base = min + b * 16;
+            let count = (b as usize) % 13; // sizes 0..12
+            for j in 0..count {
+                keys.push(base + (j as i64));
+            }
+            dir.push(keys.len() as i32);
+        }
+        let rows: Vec<i32> = (0..keys.len() as i32).map(|i| i * 3 + 7).collect();
+        let mut probes = Vec::new();
+        for k in (min - 5)..=(max + 5) {
+            probes.push(k);
+        }
+        let mut out_id = vec![-99i32; probes.len()];
+        let mut out_rows = vec![-99i32; probes.len()];
+        unsafe {
+            osmk_key_index_probe(
+                keys.as_ptr(),
+                std::ptr::null(),
+                dir.as_ptr(),
+                min,
+                max,
+                shift,
+                keys.len(),
+                probes.as_ptr(),
+                probes.len(),
+                out_id.as_mut_ptr(),
+            );
+            osmk_key_index_probe(
+                keys.as_ptr(),
+                rows.as_ptr(),
+                dir.as_ptr(),
+                min,
+                max,
+                shift,
+                keys.len(),
+                probes.as_ptr(),
+                probes.len(),
+                out_rows.as_mut_ptr(),
+            );
+        }
+        for (i, &p) in probes.iter().enumerate() {
+            let expected_pos = match keys.binary_search(&p) {
+                Ok(idx) => idx as i32,
+                Err(_) => -1,
+            };
+            assert_eq!(out_id[i], expected_pos, "identity mismatch for key {}", p);
+            let expected_row = if expected_pos >= 0 {
+                rows[expected_pos as usize]
+            } else {
+                -1
+            };
+            assert_eq!(out_rows[i], expected_row, "rows mismatch for key {}", p);
+        }
+    }
+
+    #[test]
+    fn test_pbf_sort_tags_stability_and_long_prefixes() {
+        let strs = [
+            "",
+            "highway_long_prefix_b",
+            "highway_long_prefix_a",
+            "amenity",
+            "amenity", // duplicate string ID
+            "name",
+            "z",
+            "a",
+        ];
+        let mut sdata = Vec::new();
+        let mut soffs = vec![0i32];
+        for s in strs {
+            sdata.extend_from_slice(s.as_bytes());
+            soffs.push(sdata.len() as i32);
+        }
+        // 3 entities: len 2 (swap), len 1 (noop), len 5 (duplicates + long prefix)
+        let offsets = [0i32, 2, 3, 8];
+        let mut keys = [6i32, 7, 5, 1, 4, 2, 3, 0];
+        let mut vals = [100i32, 101, 102, 103, 104, 105, 106, 107];
+        unsafe {
+            osmk_pbf_sort_tags(
+                sdata.as_ptr(),
+                sdata.len(),
+                soffs.as_ptr(),
+                strs.len(),
+                offsets.as_ptr(),
+                offsets.len() - 1,
+                keys.as_mut_ptr(),
+                vals.as_mut_ptr(),
+                keys.len(),
+            );
+        }
+        // Entity 0: "a" (7,101), "z" (6,100)
+        assert_eq!(&keys[0..2], &[7, 6]);
+        assert_eq!(&vals[0..2], &[101, 100]);
+        // Entity 1: unchanged
+        assert_eq!(&keys[2..3], &[5]);
+        assert_eq!(&vals[2..3], &[102]);
+        // Entity 2: "" (0,107), "amenity" (4,104) before (3,106) preserving stability!,
+        //           "highway_long_prefix_a" (2,105), "highway_long_prefix_b" (1,103)
+        assert_eq!(&keys[3..8], &[0, 4, 3, 2, 1]);
+        assert_eq!(&vals[3..8], &[107, 104, 106, 105, 103]);
     }
 }

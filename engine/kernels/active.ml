@@ -910,3 +910,8 @@ let csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length
   | Rust ->
       Rust.csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length
         ~out_metrics
+
+let pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals =
+  match !impl with
+  | Ocaml -> Reference.pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals
+  | Rust -> Rust.pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals

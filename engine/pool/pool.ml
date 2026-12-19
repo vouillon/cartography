@@ -336,8 +336,8 @@ let iter ~n f =
       let cur = Atomic.get next in
       if cur < n then begin
         let step =
-          if nw >= 7 && n - cur >= 4 * (nw + 1) then
-            min 8 ((n - cur) / (4 * (nw + 1)))
+          if nw >= 15 && n - cur >= 8 * (nw + 1) then
+            min 8 ((n - cur) / (8 * (nw + 1)))
           else 1
         in
         let i0 = Atomic.fetch_and_add next step in

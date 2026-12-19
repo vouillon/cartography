@@ -1209,4 +1209,16 @@ module type S = sig
     unit
   (** Sorts each vertex [u] in [u_start..u_end-1]'s adjacency list by unsigned
       32-bit [arc_edge] ascending. *)
+
+  val pbf_sort_tags :
+    sdata:string ->
+    soffs:Engine_buffer.int32s ->
+    ns:int ->
+    offsets:Engine_buffer.int32s ->
+    keys:Engine_buffer.int32s ->
+    vals:Engine_buffer.int32s ->
+    unit
+  (** Sorts each entity's tag slice [(keys, vals)] in place by lexicographic
+      order of the packed PBF string table [(sdata, soffs)], preserving relative
+      order on equal keys. *)
 end

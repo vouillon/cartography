@@ -3612,3 +3612,72 @@ let csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length
       end
     done
   done
+
+let pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals =
+  let total = A.dim keys in
+  let n = A.dim offsets - 1 in
+  if total > 1 && n > 0 && ns > 0 then begin
+    let get32 a i = Int32.to_int (A.unsafe_get a i) in
+    let cmp_id a b =
+      let sa = get32 soffs a and la = get32 soffs (a + 1) - get32 soffs a in
+      let sb = get32 soffs b and lb = get32 soffs (b + 1) - get32 soffs b in
+      let m = min la lb in
+      let i = ref 0 in
+      while
+        !i < m
+        && Char.equal
+             (String.unsafe_get sdata (sa + !i))
+             (String.unsafe_get sdata (sb + !i))
+      do
+        incr i
+      done;
+      if !i = m then Int.compare la lb
+      else
+        Char.compare
+          (String.unsafe_get sdata (sa + !i))
+          (String.unsafe_get sdata (sb + !i))
+    in
+    let ranks = Array.make ns (-1) in
+    let uniq = ref [] in
+    for k = 0 to total - 1 do
+      let kid = get32 keys k in
+      if ranks.(kid) < 0 then begin
+        ranks.(kid) <- 0;
+        uniq := kid :: !uniq
+      end
+    done;
+    let sorted = Array.of_list !uniq in
+    let nk = Array.length sorted in
+    if nk > 1 then begin
+      Array.sort cmp_id sorted;
+      let r = ref 0 in
+      ranks.(sorted.(0)) <- 0;
+      for i = 1 to nk - 1 do
+        if cmp_id sorted.(i) sorted.(i - 1) <> 0 then incr r;
+        ranks.(sorted.(i)) <- !r
+      done;
+      if !r > 0 then
+        for i = 0 to n - 1 do
+          let lo = get32 offsets i and hi = get32 offsets (i + 1) in
+          for a = lo + 1 to hi - 1 do
+            let ka = A.unsafe_get keys a in
+            let ra = ranks.(Int32.to_int ka) in
+            let kprev = A.unsafe_get keys (a - 1) in
+            if ranks.(Int32.to_int kprev) > ra then begin
+              let va = A.unsafe_get vals a in
+              A.unsafe_set keys a kprev;
+              A.unsafe_set vals a (A.unsafe_get vals (a - 1));
+              let j = ref (a - 2) in
+              while !j >= lo && ranks.(Int32.to_int (A.unsafe_get keys !j)) > ra
+              do
+                A.unsafe_set keys (!j + 1) (A.unsafe_get keys !j);
+                A.unsafe_set vals (!j + 1) (A.unsafe_get vals !j);
+                decr j
+              done;
+              A.unsafe_set keys (!j + 1) ka;
+              A.unsafe_set vals (!j + 1) va
+            end
+          done
+        done
+    end
+  end

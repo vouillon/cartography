@@ -610,16 +610,13 @@ external rust_tier_snap_single_i32_rel :
   = "caml_osmg_tier_snap_single_i32_rel_byte"
     "caml_osmg_tier_snap_single_i32_rel"
 
-external rust_project_y_tagged : int array -> int array -> unit
-  = "caml_osmg_project_y_tagged"
-[@@noalloc]
-
 external rust_project_y_tagged_n :
   int array -> int array -> (int[@untagged]) -> unit
   = "caml_osmg_project_y_tagged_n_byte" "caml_osmg_project_y_tagged_n"
 [@@noalloc]
 
 let simplify_py_key = Domain.DLS.new_key (fun () -> ref (Array.make 64 0))
+let area_py_key = Domain.DLS.new_key (fun () -> ref (Array.make 64 0))
 
 let shatter_builder_key = Domain.DLS.new_key Geom.Builder.create
 
@@ -1392,8 +1389,22 @@ let apply_fixes ((closed, xs, ys, parts, polygons) as shape : shape) fixes :
 (* Area of a multipolygon in projected units squared: outer rings minus holes. *)
 let area ((_, xs, ys, parts, polygons) : shape) =
   let n = Array.length ys in
-  let py = Array.make n 0 in
-  rust_project_y_tagged ys py;
+  let py =
+    if n <= 65_536 then begin
+      let r = Domain.DLS.get area_py_key in
+      let cur = !r in
+      if Array.length cur >= n then cur
+      else begin
+        let next =
+          Array.make (max 64 (min 65_536 (max n (2 * Array.length cur)))) 0
+        in
+        r := next;
+        next
+      end
+    end
+    else Array.make n 0
+  in
+  rust_project_y_tagged_n ys py n;
   let total = ref 0. in
   for p = 0 to Array.length polygons - 2 do
     let r0 = Array.unsafe_get polygons p

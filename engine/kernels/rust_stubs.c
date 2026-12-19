@@ -89,6 +89,9 @@ extern int64_t osmk_pbf_fill_ways(const uint8_t *src, uintptr_t src_len,
                                   uintptr_t dst_refs_cap, int32_t *dst_tag_offs,
                                   int32_t *dst_tag_keys, int32_t *dst_tag_vals,
                                   uintptr_t dst_tags_cap, int64_t *out_totals);
+extern void osmk_pbf_sort_tags(const uint8_t *sdata, uintptr_t sdata_len, const int32_t *soffs,
+                               uintptr_t ns, const int32_t *offsets, uintptr_t n_entities,
+                               int32_t *keys, int32_t *vals, uintptr_t total);
 extern void osmk_runs_of_i64(const int64_t *src, uintptr_t len, int64_t *values,
                              int64_t *lengths);
 extern void osmk_runs_of_i32(const int32_t *src, uintptr_t len, int64_t *values,
@@ -908,6 +911,29 @@ value caml_osmk_pbf_fill_ways_byte(value *argv, int argn)
       argv[0], Long_val(argv[1]), argv[2], Long_val(argv[3]), Long_val(argv[4]), argv[5],
       argv[6], argv[7], Long_val(argv[8]), argv[9], argv[10], argv[11], Long_val(argv[12]),
       argv[13]));
+}
+
+value caml_osmk_pbf_sort_tags(value sdata, intnat sdata_len, value soffs, intnat ns,
+                              value offsets, intnat n_entities, value keys, value vals,
+                              intnat total)
+{
+  if (total > 1 && n_entities > 0 && ns > 0) {
+    const uint8_t *sd = (sdata_len == 0) ? NULL : (const uint8_t *)String_val(sdata);
+    osmk_pbf_sort_tags(
+        sd, (uintptr_t)sdata_len, (const int32_t *)Caml_ba_data_val(soffs), (uintptr_t)ns,
+        (const int32_t *)Caml_ba_data_val(offsets), (uintptr_t)n_entities,
+        (int32_t *)Caml_ba_data_val(keys), (int32_t *)Caml_ba_data_val(vals),
+        (uintptr_t)total);
+  }
+  return Val_unit;
+}
+
+value caml_osmk_pbf_sort_tags_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pbf_sort_tags(
+      argv[0], Long_val(argv[1]), argv[2], Long_val(argv[3]), argv[4], Long_val(argv[5]),
+      argv[6], argv[7], Long_val(argv[8]));
 }
 
 value caml_osmk_runs_of_int64(value src, intnat pos, intnat len, value values, value lengths)

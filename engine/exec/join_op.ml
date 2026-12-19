@@ -1893,15 +1893,15 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                   if Budget.available () < join_headroom then
                     if parts > 1 then Store.spill_destroy outputs.(p)
                     else Store.spill outputs.(p)));
-        (* If in-memory partition outputs consumed over half the budget, spill
-           just enough of them (in parallel when several) so [Sort_op.merge_runs] has
-           ample headroom for parallel merging without overshooting anon RSS. *)
+        (* If in-memory partition outputs consumed over 60% of the budget, spill
+           just enough of them (in parallel when several) to restore 60% headroom
+           for parallel merging without overshooting anon RSS or over-spilling. *)
         (match Settings.memory () with
         | Some m
           when Engine_pool.Pool.parallel ()
                && parts > 1
-               && Budget.available () < m / 2 ->
-            let need = ref ((m * 3 / 4) - Budget.available ()) in
+               && Budget.available () < m * 2 / 5 ->
+            let need = ref ((m * 3 / 5) - Budget.available ()) in
             let to_spill = ref [] in
             for p = 0 to parts - 1 do
               if !need > 0 then begin

@@ -2644,3 +2644,28 @@ let csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length
   csr_sort_tails_unsafe u_start u_end first_out arc_edge head length
     out_metrics.ptrs np;
   ignore (Sys.opaque_identity out_metrics.bufs)
+
+external pbf_sort_tags_unsafe :
+  string ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_pbf_sort_tags_byte" "caml_osmk_pbf_sort_tags"
+[@@noalloc]
+
+let pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals =
+  let total = Engine_buffer.length keys in
+  let n_entities = Engine_buffer.length offsets - 1 in
+  if total > 1 && n_entities > 0 && ns > 0 then begin
+    if Engine_buffer.length vals < total then
+      invalid_arg "pbf_sort_tags: vals";
+    if Engine_buffer.length soffs < ns + 1 then
+      invalid_arg "pbf_sort_tags: soffs";
+    pbf_sort_tags_unsafe sdata (String.length sdata) soffs ns offsets n_entities
+      keys vals total
+  end
