@@ -60,6 +60,10 @@ val lookup_prepare :
 val lookup_sink : lookup -> Logical.join_kind -> int -> Sink.t -> Sink.t
 (** [lookup_sink prepared kind left_key sink]: as {!lookup_join}. *)
 
+val lookup_free : lookup -> unit
+(** Frees the {!Key_index} backing [prepared]. Caller must ensure no probes are
+    active. *)
+
 val lookup_join :
   Logical.join_kind -> int -> int -> Column.any array array -> Sink.t -> Sink.t
 (** [lookup_join kind left_key right_key chunks sink]: one [int] key; the right

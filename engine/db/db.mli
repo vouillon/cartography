@@ -64,6 +64,7 @@ module Writer : sig
   val create :
     ?sorted_by:Exprs.t ->
     ?unique:Exprs.t ->
+    ?trusted_order:bool ->
     ?row_group_size:int ->
     db ->
     string ->
@@ -73,6 +74,7 @@ module Writer : sig
 
   val create_columns :
     ?row_group_size:int ->
+    ?trusted_order:bool ->
     ?trusted_unique:int list list ->
     sorted_by:int list ->
     unique:int list list ->

@@ -252,7 +252,8 @@ let key_index_probe ~(keys : Engine_buffer.int64s)
   if size < 0 || shift < 0 || shift >= 64 then
     invalid_arg "key_index_probe: args";
   Engine_buffer.check_range keys ~pos:0 ~len:size;
-  Engine_buffer.check_range rows ~pos:0 ~len:size;
+  let identity = A.dim rows = 0 in
+  if not identity then Engine_buffer.check_range rows ~pos:0 ~len:size;
   if size > 0 then begin
     let buckets = ((max - min) lsr shift) + 1 in
     Engine_buffer.check_range dir ~pos:0 ~len:(buckets + 1)
@@ -277,7 +278,7 @@ let key_index_probe ~(keys : Engine_buffer.int64s)
             while !p < hi do
               let k = Int64.to_int (A.unsafe_get keys !p) in
               if k = key then begin
-                r := A.unsafe_get rows !p;
+                r := if identity then Int32.of_int !p else A.unsafe_get rows !p;
                 p := hi
               end
               else if k > key then p := hi
@@ -293,7 +294,7 @@ let key_index_probe ~(keys : Engine_buffer.int64s)
               else hi := mid
             done;
             if Int64.to_int (A.unsafe_get keys !lo) = key then
-              A.unsafe_get rows !lo
+              if identity then Int32.of_int !lo else A.unsafe_get rows !lo
             else -1l
           end
       in

@@ -683,9 +683,11 @@ module Db = struct
   module Writer = struct
     type t = { w : Db.Writer.t; def : P.Table.def; name : string }
 
-    let create ?sorted_by ?unique ?row_group_size db name def =
+    let create ?sorted_by ?unique ?trusted_order ?row_group_size db name def =
       {
-        w = Db.Writer.create ?sorted_by ?unique ?row_group_size db name def;
+        w =
+          Db.Writer.create ?sorted_by ?unique ?trusted_order ?row_group_size db
+            name def;
         def;
         name;
       }

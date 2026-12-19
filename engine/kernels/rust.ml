@@ -483,7 +483,8 @@ let key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos ~len
   if size < 0 || shift < 0 || shift >= 64 then
     invalid_arg "key_index_probe: args";
   Engine_buffer.check_range keys ~pos:0 ~len:size;
-  Engine_buffer.check_range rows ~pos:0 ~len:size;
+  if Bigarray.Array1.dim rows <> 0 then
+    Engine_buffer.check_range rows ~pos:0 ~len:size;
   if size > 0 then begin
     let buckets = ((max - min) lsr shift) + 1 in
     Engine_buffer.check_range dir ~pos:0 ~len:(buckets + 1)

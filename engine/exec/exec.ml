@@ -781,6 +781,7 @@ and gather ctx cleanups (p : Physical.t) stages =
                 | n -> Array.init n (Store.read store)
               in
               let prepared = Join_op.lookup_prepare kind right_key chunks in
+              cleanups := (fun () -> Join_op.lookup_free prepared) :: !cleanups;
               gather ctx cleanups left
                 (Lookup { kind; left_key; prepared } :: stages)))
   | _ -> (Plan p, stages)
@@ -873,9 +874,13 @@ and run_sequential ctx (p : Physical.t) sink =
                     | 0 -> [| Store.to_columns store |]
                     | n -> Array.init n (Store.read store)
                   in
-                  run_ctx ctx left
-                    (Join_op.lookup_join kind left_key right_key chunks
-                       { sink with finish = ignore }));
+                  let prepared = Join_op.lookup_prepare kind right_key chunks in
+                  Fun.protect
+                    ~finally:(fun () -> Join_op.lookup_free prepared)
+                    (fun () ->
+                      run_ctx ctx left
+                        (Join_op.lookup_sink prepared kind left_key
+                           { sink with finish = ignore })));
               sink.finish ()))
   | ( Physical.Group_by { keys; aggs },
       [
@@ -1159,22 +1164,22 @@ let gc_params_for mem =
   | Some m when m < 64 lsl 20 -> (262_144, 100, 100, 70_000, 120)
   | Some m when m < 256 lsl 20 ->
       let dead_target = min (128 lsl 20) (max (48 lsl 20) (m / 8)) in
-      let maj_r = max 80 (min 800 (dead_target * 100 / heap_bytes)) in
+      let maj_r = max 80 (min 500 (dead_target * 100 / heap_bytes)) in
       let min_max = min 524_288 (max 262_144 (m / 512)) in
       (1_048_576, maj_r, 150, min_max, 120)
   | Some m when m < 2 lsl 30 ->
       let dead_target = min (256 lsl 20) (max (64 lsl 20) (m / 8)) in
-      let maj_r = max 80 (min 1200 (dead_target * 100 / heap_bytes)) in
+      let maj_r = max 80 (min 700 (dead_target * 100 / heap_bytes)) in
       let min_max = min 1_048_576 (max 262_144 (m / 256)) in
       (1_048_576, maj_r, 250, min_max, 120)
   | Some m ->
       let dead_target = min (512 lsl 20) (max (192 lsl 20) (m / 8)) in
-      let maj_r = max 150 (min 2000 (dead_target * 100 / heap_bytes)) in
+      let maj_r = max 150 (min 900 (dead_target * 100 / heap_bytes)) in
       let min_max = min (4 lsl 20) (max (512 lsl 10) (m / 1024)) in
       (2_097_152, maj_r, 400, min_max, 200)
   | None ->
       let dead_target = 512 lsl 20 in
-      let maj_r = max 150 (min 2000 (dead_target * 100 / heap_bytes)) in
+      let maj_r = max 150 (min 900 (dead_target * 100 / heap_bytes)) in
       (2_097_152, maj_r, 500, 4 lsl 20, 200)
 
 let tune_gc () =
@@ -1221,6 +1226,8 @@ let tune_gc () =
       ignore (set_mmap_threshold thresh : bool)
     end
   end
+
+let () = Store.set_on_spill tune_gc
 
 let with_ctx ?(batch_size = default_batch_size) (p : Physical.t) f =
   tune_gc ();

@@ -36,12 +36,12 @@ type writers = {
 let staging = "load-staging"
 let staged_path path = staging ^ "/" ^ Filename.basename path
 
-let create_writers ?(staged = false) db =
+let create_writers ?(staged = false) ?(trusted_order = false) db =
   let created = ref [] in
   let w ~sorted_by ?unique path def =
     let w =
       if staged then Db.Writer.create db (staged_path path) def
-      else Db.Writer.create ~sorted_by ?unique db path def
+      else Db.Writer.create ~sorted_by ?unique ~trusted_order db path def
     in
     created := w :: !created;
     w
@@ -421,14 +421,15 @@ let member_types = Column.dictionary [| "node"; "way"; "relation" |]
 let empty_dict = Column.dictionary [||]
 
 type prepared = {
-  block : Block.t;
+  order_check : Osm_pbf.Order.block_check option;
   p_nodes : (Table.values list * Table.values list) option;
   p_ways : (Table.values list * Table.values list * Table.values list) option;
   p_relations :
     (Table.values list * Table.values list * Table.values list) option;
 }
 
-let prepare_block ?pre_intern (b : Block.t) =
+let prepare_block ?pre_intern ~check (b : Block.t) =
+  let order_check = if check then Some (Osm_pbf.Order.check_block b) else None in
   let has_strings =
     A.dim b.nodes.tags.keys > 0
     || A.dim b.ways.tags.keys > 0
@@ -509,7 +510,7 @@ let prepare_block ?pre_intern (b : Block.t) =
           ] ))
     else None
   in
-  { block = b; p_nodes; p_ways; p_relations }
+  { order_check; p_nodes; p_ways; p_relations }
 
 let write_prepared (w : writers) (p : prepared) =
   (match p.p_nodes with
@@ -642,7 +643,7 @@ let read_blocks ?domains ~db ~check file w =
           let str_not_empty = Condition.create () in
           let str_not_full = Condition.create () in
           let str_queue : (unit -> unit) Queue.t = Queue.create () in
-          let str_cap = max 16 (2 * d) in
+          let str_cap = max 32 (4 * d) in
           let str_done = ref false in
           let str_err : (exn * Printexc.raw_backtrace) option ref = ref None in
           let str_worker () =
@@ -724,12 +725,13 @@ let read_blocks ?domains ~db ~check file w =
                 Db.Writer.add w.relations rs
           in
           let consume (p : prepared) =
-            if check then begin
-              Osm_pbf.Order.add order p.block;
-              match Osm_pbf.Order.violation order with
-              | Some v -> raise (Unsorted (Osm_pbf.Order.to_string v))
-              | None -> ()
-            end;
+            (match p.order_check with
+            | Some oc -> (
+                Osm_pbf.Order.add_checked order oc;
+                match Osm_pbf.Order.violation order with
+                | Some v -> raise (Unsorted (Osm_pbf.Order.to_string v))
+                | None -> ())
+            | None -> ());
             incr blocks;
             if use_pool then write_overlapped p else write_prepared w p
           in
@@ -738,9 +740,9 @@ let read_blocks ?domains ~db ~check file w =
               let pre_intern = Db.pre_intern db in
               (try
                  Osm_pbf.Reader.map_with
-                   ~window:((2 * pool_d) + 2)
+                   ~window:((4 * pool_d) + 4)
                    ~async:Engine_pool.Pool.async ~await:Engine_pool.Pool.await
-                   reader (prepare_block ~pre_intern) consume
+                   reader (prepare_block ~pre_intern ~check) consume
                with e ->
                  let bt = Printexc.get_raw_backtrace () in
                  finish_str ~abort:true;
@@ -749,10 +751,10 @@ let read_blocks ?domains ~db ~check file w =
             end
             else if d > 1 then
               Osm_pbf.Reader.iter ~domains:d reader (fun b ->
-                  consume (prepare_block b))
+                  consume (prepare_block ~check b))
             else
               Osm_pbf.Reader.iter ~domains:1 reader (fun b ->
-                  consume (prepare_block b));
+                  consume (prepare_block ~check b));
             List.iter Db.Writer.commit (all w)
           with e ->
             List.iter Db.Writer.abort (all w);
@@ -815,7 +817,7 @@ let load_unsorted ?domains db file =
 
 let load ?domains db file =
   Config.set_memory_budget (Config.memory_budget ());
-  let w = create_writers db in
+  let w = create_writers ~trusted_order:true db in
   match read_blocks ?domains ~db ~check:true file w with
   | header, blocks ->
       write_header db header;

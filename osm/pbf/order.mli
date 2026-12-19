@@ -14,8 +14,16 @@ type violation = {
 }
 
 type t
+type block_check
 
 val create : unit -> t
+
+val check_block : Block.t -> block_check
+(** Verifies intra-block order (safe to run concurrently on worker domains). *)
+
+val add_checked : t -> block_check -> unit
+(** Applies a pre-checked block in file order, verifying cross-block boundaries. *)
+
 val add : t -> Block.t -> unit
 
 val violation : t -> violation option

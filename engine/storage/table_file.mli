@@ -14,6 +14,7 @@ val default_row_group_size : int
 type writer
 
 val create :
+  trusted_order:bool ->
   trusted_unique:int list list ->
   dir:string ->
   name:string ->

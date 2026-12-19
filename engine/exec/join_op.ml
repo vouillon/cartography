@@ -1260,6 +1260,8 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
   in
   { sink with push }
 
+let lookup_free l = Key_index.free l.index
+
 let lookup_join kind left_key right_key chunks sink =
   lookup_sink (lookup_prepare kind right_key chunks) kind left_key sink
 
@@ -1822,11 +1824,14 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                       else Store.add_columns outputs.(p) chunk
                     end
                   in
+                  let prep = lookup_prepare kind right_key right in
                   Fun.protect
-                    ~finally:(fun () -> Scratch.release scratch bytes)
+                    ~finally:(fun () ->
+                      lookup_free prep;
+                      Scratch.release scratch bytes)
                     (fun () ->
                       let join =
-                        lookup_join kind left_key right_key right
+                        lookup_sink prep kind left_key
                           {
                             push =
                               (fun (o : Batch.t) ->
@@ -1893,11 +1898,13 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
         let sources () =
           Array.map
             (fun st ->
-              let i = ref 0 in
+              let i = ref 0 and last_advised = ref 0 in
               Merge.source (fun () ->
-                  if !i < Store.chunk_count st then begin
+                  let cur = !i in
+                  if cur > 0 then Store.advise_before st cur last_advised;
+                  if cur < Store.chunk_count st then begin
                     incr i;
-                    Some (Store.read st (!i - 1))
+                    Some (Store.read st cur)
                   end
                   else None))
             outputs

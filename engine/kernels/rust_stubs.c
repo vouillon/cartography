@@ -537,7 +537,10 @@ value caml_osmk_key_index_probe(value keys, value rows, value dir, value v_min_k
     intnat pos = Long_val(v_pos);
     intnat dst = Long_val(v_dst);
     const int64_t *k = (size == 0) ? NULL : (const int64_t *)Caml_ba_data_val(keys);
-    const int32_t *r = (size == 0) ? NULL : (const int32_t *)Caml_ba_data_val(rows);
+    const int32_t *r =
+      (size == 0 || Caml_ba_array_val(rows)->dim[0] == 0)
+        ? NULL
+        : (const int32_t *)Caml_ba_data_val(rows);
     const int32_t *d = (size == 0) ? NULL : (const int32_t *)Caml_ba_data_val(dir);
     const int64_t *p = (const int64_t *)Caml_ba_data_val(probes) + pos;
     int32_t *o = (int32_t *)Caml_ba_data_val(out) + dst;

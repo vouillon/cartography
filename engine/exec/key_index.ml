@@ -20,6 +20,12 @@ let length t = t.size
 let bytes t = (8 * A.dim t.keys) + (4 * A.dim t.rows) + (4 * A.dim t.dir)
 let bytes_per_row = 16
 let max_rows = Int32.to_int Int32.max_int
+let empty_i32 = B.create B.int32 0
+
+let free t =
+  ignore (B.try_destroy t.keys : bool);
+  ignore (B.try_destroy t.rows : bool);
+  ignore (B.try_destroy t.dir : bool)
 
 let build_chunks ?(unique = true) (chunks : int Column.t array) =
   let nchunks = Array.length chunks in
@@ -89,15 +95,19 @@ let build_chunks ?(unique = true) (chunks : int Column.t array) =
       have_prev := true
     end
   done;
-  if not !sorted then begin
+  let raw_size = size in
+  let was_sorted = !sorted in
+  if not was_sorted then begin
     (* Radix sort of (key - min) with the rows. *)
     let base = !mn in
     let base64 = Int64.of_int base in
     Engine_kernels.Active.add_const_i64 keys ~pos:0 ~len:size
       ~delta:(Int64.neg base64);
     let bits = Permutation.bit_width (Int64.sub (Int64.of_int !mx) base64) in
-    Engine_kernels.Active.radix_sort keys rows (B.create B.int64 size)
-      (B.create B.int32 size) ~len:size ~bits;
+    let tk = B.create B.int64 size and ti = B.create B.int32 size in
+    Engine_kernels.Active.radix_sort keys rows tk ti ~len:size ~bits;
+    ignore (B.try_destroy tk : bool);
+    ignore (B.try_destroy ti : bool);
     Engine_kernels.Active.add_const_i64 keys ~pos:0 ~len:size ~delta:base64
   end;
   (* Duplicates: an error, or the first row of each key is kept (the sort is stable). *)
@@ -107,6 +117,16 @@ let build_chunks ?(unique = true) (chunks : int Column.t array) =
     in
     if w < 0 then invalid_arg "Key_index.build: duplicate key";
     w
+  in
+  (* When input was already sorted with no nulls and no duplicates removed,
+     rows[p] == p for every position: release [rows] immediately so probes
+     skip the third DRAM stream and avoid 25% index memory overhead. *)
+  let rows =
+    if was_sorted && raw_size = row_starts.(nchunks) && size = raw_size then begin
+      ignore (B.try_destroy rows : bool);
+      empty_i32
+    end
+    else rows
   in
   (* About one bucket per key: a direct array when keys are dense. *)
   let mn = !mn and mx = !mx in
@@ -136,12 +156,13 @@ let find t key =
     let b = (key - t.min) lsr t.shift in
     let lo = Int32.to_int (A.unsafe_get t.dir b)
     and hi = Int32.to_int (A.unsafe_get t.dir (b + 1)) in
+    let identity = A.dim t.rows = 0 in
     if hi - lo <= 8 then begin
       let r = ref (-1) and p = ref lo in
       while !p < hi do
         let k = Int64.to_int (A.unsafe_get t.keys !p) in
         if k = key then begin
-          r := Int32.to_int (A.unsafe_get t.rows !p);
+          r := if identity then !p else Int32.to_int (A.unsafe_get t.rows !p);
           p := hi
         end
         else if k > key then p := hi
@@ -157,7 +178,7 @@ let find t key =
         else hi := mid
       done;
       if Int64.to_int (A.unsafe_get t.keys !lo) = key then
-        Int32.to_int (A.unsafe_get t.rows !lo)
+        if identity then !lo else Int32.to_int (A.unsafe_get t.rows !lo)
       else -1
     end
 

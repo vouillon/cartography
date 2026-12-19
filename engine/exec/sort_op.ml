@@ -1177,11 +1177,13 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
             let sources () =
               Array.map
                 (fun r ->
-                  let i = ref 0 in
+                  let i = ref 0 and last_advised = ref 0 in
                   Merge.source (fun () ->
-                      if !i < Store.chunk_count r then begin
+                      let cur = !i in
+                      if cur > 0 then Store.advise_before r cur last_advised;
+                      if cur < Store.chunk_count r then begin
                         incr i;
-                        Some (Store.read r (!i - 1))
+                        Some (Store.read r cur)
                       end
                       else None))
                 runs

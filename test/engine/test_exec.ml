@@ -354,14 +354,39 @@ let key_index_test =
         List.length (List.sort_uniq compare present) = List.length present
       in
       let lookup = X.Key_index.build ~unique:false c in
-      List.for_all
-        (fun k -> X.Key_index.find lookup k = first k)
-        (probes @ List.filter_map Fun.id keys)
+      let check_batch idx ps =
+        let n = List.length ps in
+        let pb = Engine_buffer.create Engine_buffer.int64 n in
+        let out = Engine_buffer.create Engine_buffer.int32 n in
+        List.iteri
+          (fun i k -> Bigarray.Array1.set pb i (Int64.of_int k))
+          ps;
+        X.Key_index.find_batch idx pb ~pos:0 ~len:n ~out ~dst:0;
+        let ok = ref true in
+        List.iteri
+          (fun i k ->
+            if Int32.to_int (Bigarray.Array1.get out i) <> first k then
+              ok := false)
+          ps;
+        !ok
+      in
+      let all_probes = probes @ List.filter_map Fun.id keys in
+      let ok_nonuniq =
+        List.for_all (fun k -> X.Key_index.find lookup k = first k) all_probes
+        && check_batch lookup all_probes
+      in
+      X.Key_index.free lookup;
+      ok_nonuniq
       &&
       match X.Key_index.build c with
       | idx ->
-          unique
-          && List.for_all (fun k -> X.Key_index.find idx k = first k) probes
+          let ok_uniq =
+            unique
+            && List.for_all (fun k -> X.Key_index.find idx k = first k) probes
+            && check_batch idx all_probes
+          in
+          X.Key_index.free idx;
+          ok_uniq
       | exception Invalid_argument _ -> not unique)
 
 (* ---- Domain pool ---- *)

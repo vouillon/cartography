@@ -1119,6 +1119,7 @@ module Db : sig
     val create :
       ?sorted_by:Exprs.t ->
       ?unique:Exprs.t ->
+      ?trusted_order:bool ->
       ?row_group_size:int ->
       db ->
       string ->

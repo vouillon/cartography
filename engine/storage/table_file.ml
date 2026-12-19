@@ -14,7 +14,7 @@ type writer = {
   mutable staged_rows : int;
   mutable rows : int;
   mutable groups : int;
-  check : Order_check.t;
+  check : Order_check.t option;
   pending :
     (Column_file.encoded_page Engine_pool.Pool.promise array * Words.t array)
     Queue.t;
@@ -22,8 +22,8 @@ type writer = {
   max_in_flight : int;
 }
 
-let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique
-    ~row_group_size =
+let create ~trusted_order ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by
+    ~unique ~row_group_size =
   if row_group_size < 1 then invalid_arg "Table_file.create: row_group_size";
   let columns = Array.of_list columns in
   let opened = ref [] in
@@ -55,8 +55,11 @@ let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique
     rows = 0;
     groups = 0;
     check =
-      Order_check.create ~table:name ~names:(Array.map fst columns) ~sorted_by
-        ~unique;
+      (if trusted_order then None
+       else
+         Some
+           (Order_check.create ~table:name ~names:(Array.map fst columns)
+              ~sorted_by ~unique));
     pending = Queue.create ();
     free_bufs = Queue.create ();
     max_in_flight =
@@ -65,7 +68,7 @@ let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique
        if d <= 1 then 1
        else
          let by_cores = ((d + ncols - 1) / ncols) + 1 in
-         max 3 (min (max 5 (d / 2)) (max 4 by_cores)));
+         max 4 (min (max 6 ((d / 2) + 2)) (max 4 by_cores)));
   }
 
 let rows w = w.rows
@@ -274,7 +277,7 @@ let add w (cols : Column.any array) =
           (fst w.columns.(0))
           n)
     cols;
-  Order_check.add w.check cols;
+  Option.iter (fun chk -> Order_check.add chk cols) w.check;
   let pos = ref 0 in
   while !pos < n do
     let rem = n - !pos in

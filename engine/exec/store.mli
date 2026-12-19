@@ -71,6 +71,15 @@ val spill : t -> unit
 (** Moves the chunks held in memory to the scratch files, releasing their
     reservation. *)
 
+val advise_before : t -> int -> int ref -> unit
+(** [advise_before t chunk last_byte]: advises the OS ([MADV_DONTNEED]) on
+    disk chunks strictly before [chunk] in batches of 16 MiB, advancing
+    [last_byte]. Safe for sequential single-pass consumers like merge runs. *)
+
+val set_on_spill : (unit -> unit) -> unit
+(** Registers a hook invoked when a store spills to disk (used by {!Exec} to
+    re-tune GC custom-memory pacing mid-query). *)
+
 val disk_chunk_bytes : int
 (** Target byte size of a chunk written to disk. *)
 

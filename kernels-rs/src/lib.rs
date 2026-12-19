@@ -735,14 +735,14 @@ unsafe fn prefetch_t0<T>(p: *const T) {
 }
 
 #[inline(always)]
-fn search_bucket(keys: &[i64], rows: &[i32], lo: usize, hi: usize, key: i64) -> i32 {
+fn search_bucket_pos(keys: &[i64], lo: usize, hi: usize, key: i64) -> i32 {
     if lo >= hi || hi > keys.len() {
         return -1;
     }
     let len = hi - lo;
     if len == 1 {
         return if unsafe { *keys.get_unchecked(lo) } == key {
-            unsafe { *rows.get_unchecked(lo) }
+            lo as i32
         } else {
             -1
         };
@@ -756,11 +756,47 @@ fn search_bucket(keys: &[i64], rows: &[i32], lo: usize, hi: usize, key: i64) -> 
         lo = if le { mid } else { lo };
         hi = if le { hi } else { mid };
     }
-    // SAFETY: lo < hi <= keys.len() == rows.len()
+    // SAFETY: lo < hi <= keys.len()
     if unsafe { *keys.get_unchecked(lo) } == key {
-        unsafe { *rows.get_unchecked(lo) }
+        lo as i32
     } else {
         -1
+    }
+}
+
+#[inline(always)]
+fn search_bucket(keys: &[i64], rows: &[i32], lo: usize, hi: usize, key: i64) -> i32 {
+    let p = search_bucket_pos(keys, lo, hi, key);
+    if p >= 0 {
+        unsafe { *rows.get_unchecked(p as usize) }
+    } else {
+        -1
+    }
+}
+
+#[inline(always)]
+unsafe fn prefetch_bucket_keys(keys: &[i64], lo: usize, hi: usize, size: usize) {
+    if lo < hi && hi <= size {
+        let len = hi - lo;
+        if len <= 16 {
+            let k0 = unsafe { keys.as_ptr().add(lo) };
+            unsafe { prefetch_t0(k0) };
+            if len > 1 {
+                let k1 = unsafe { keys.as_ptr().add(hi - 1) };
+                if ((k0 as usize) ^ (k1 as usize)) >= 64 {
+                    unsafe { prefetch_t0(k1) };
+                }
+            }
+        } else {
+            let mid = (lo + hi) >> 1;
+            let lmid = (lo + mid) >> 1;
+            let rmid = (mid + hi) >> 1;
+            unsafe {
+                prefetch_t0(keys.as_ptr().add(mid));
+                prefetch_t0(keys.as_ptr().add(lmid));
+                prefetch_t0(keys.as_ptr().add(rmid));
+            }
+        }
     }
 }
 
@@ -799,6 +835,8 @@ unsafe fn prefetch_bucket(keys: &[i64], rows: &[i32], lo: usize, hi: usize, size
 }
 
 /// Batch lookup of `len` int64 probe keys into a sorted Key_index directory.
+/// When `rows` is null, row mapping is identity (`rows[p] == p`), eliminating the
+/// third DRAM prefetch/load stream entirely.
 /// Writes the matched row index (or -1 if not found) into `out[0..len]`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_key_index_probe(
@@ -823,13 +861,88 @@ pub unsafe extern "C" fn osmk_key_index_probe(
     }
     let probes = unsafe { std::slice::from_raw_parts(probes, len) };
     let keys = unsafe { std::slice::from_raw_parts(keys, size) };
-    let rows = unsafe { std::slice::from_raw_parts(rows, size) };
     let span_u = max.wrapping_sub(min) as u64;
     let buckets = ((span_u >> shift) as usize) + 1;
     let dir = unsafe { std::slice::from_raw_parts(dir, buckets + 1) };
 
     const PF_KEY: usize = 16;
     const PF_DIR: usize = 32;
+
+    if rows.is_null() {
+        if len < PF_KEY {
+            for i in 0..len {
+                let key = probes[i];
+                let diff = key.wrapping_sub(min) as u64;
+                if diff > span_u {
+                    out[i] = -1;
+                } else {
+                    let b = (diff >> shift) as usize;
+                    let lo = dir[b] as usize;
+                    let hi = dir[b + 1] as usize;
+                    out[i] = search_bucket_pos(keys, lo, hi, key);
+                }
+            }
+            return;
+        }
+        let mut buf_lo = [0usize; PF_KEY];
+        let mut buf_hi = [0usize; PF_KEY];
+        for j in 0..len.min(PF_DIR) {
+            let diff = unsafe { *probes.get_unchecked(j) }.wrapping_sub(min) as u64;
+            if diff <= span_u {
+                let b = (diff >> shift) as usize;
+                unsafe { prefetch_t0(dir.as_ptr().add(b)) };
+            }
+        }
+        for j in 0..PF_KEY {
+            let diff = unsafe { *probes.get_unchecked(j) }.wrapping_sub(min) as u64;
+            if diff > span_u {
+                buf_lo[j] = usize::MAX;
+                buf_hi[j] = 0;
+            } else {
+                let b = (diff >> shift) as usize;
+                let lo = unsafe { *dir.get_unchecked(b) } as usize;
+                let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+                buf_lo[j] = lo;
+                buf_hi[j] = hi;
+                unsafe { prefetch_bucket_keys(keys, lo, hi, size) };
+            }
+        }
+        for i in 0..len {
+            let j_dir = i + PF_DIR;
+            if j_dir < len {
+                let diff = unsafe { *probes.get_unchecked(j_dir) }.wrapping_sub(min) as u64;
+                if diff <= span_u {
+                    let b = (diff >> shift) as usize;
+                    unsafe { prefetch_t0(dir.as_ptr().add(b)) };
+                }
+            }
+            let slot = i & (PF_KEY - 1);
+            let lo = buf_lo[slot];
+            let hi = buf_hi[slot];
+            let key = unsafe { *probes.get_unchecked(i) };
+            unsafe {
+                *out.get_unchecked_mut(i) = search_bucket_pos(keys, lo, hi, key);
+            }
+            let j_key = i + PF_KEY;
+            if j_key < len {
+                let diff = unsafe { *probes.get_unchecked(j_key) }.wrapping_sub(min) as u64;
+                if diff > span_u {
+                    buf_lo[slot] = usize::MAX;
+                    buf_hi[slot] = 0;
+                } else {
+                    let b = (diff >> shift) as usize;
+                    let lo = unsafe { *dir.get_unchecked(b) } as usize;
+                    let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+                    buf_lo[slot] = lo;
+                    buf_hi[slot] = hi;
+                    unsafe { prefetch_bucket_keys(keys, lo, hi, size) };
+                }
+            }
+        }
+        return;
+    }
+
+    let rows = unsafe { std::slice::from_raw_parts(rows, size) };
 
     if len < PF_KEY {
         for i in 0..len {
@@ -1391,9 +1504,39 @@ pub unsafe extern "C" fn osmk_check_sorted_i32_i32(
     0
 }
 
-/// Counts varints in `ptr[0..len]` (bytes with bit 7 clear), using 8-byte SWAR + POPCNT.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pbf_packed_count_avx2(ptr: *const u8, len: usize) -> usize {
+    use std::arch::x86_64::*;
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let mask = _mm256_movemask_epi8(v) as u32;
+        n += (!mask).count_ones() as usize;
+        i += 32;
+    }
+    while i + 8 <= len {
+        let w = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
+        n += ((!w) & 0x8080_8080_8080_8080u64).count_ones() as usize;
+        i += 8;
+    }
+    while i < len {
+        if unsafe { *ptr.add(i) } < 0x80 {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Counts varints in `ptr[0..len]` (bytes with bit 7 clear), using AVX2 / 8-byte SWAR + POPCNT.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_pbf_packed_count(ptr: *const u8, len: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { pbf_packed_count_avx2(ptr, len) };
+    }
     let mut n = 0usize;
     let mut i = 0usize;
     while i + 8 <= len {
@@ -1462,6 +1605,45 @@ fn wrap63(v: i64) -> i64 {
     (v << 1) >> 1
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn pbf_delta_zigzag_bmi2(src: *const u8, len: usize, dst: *mut i64, cap: usize) -> i64 {
+    use std::arch::x86_64::_pext_u64;
+    let mut i = 0usize;
+    let mut k = 0usize;
+    let mut acc = 0i64;
+    while i + 8 <= len && k < cap {
+        let w = unsafe { src.add(i).cast::<u64>().read_unaligned() }.to_le();
+        let term = (!w) & 0x8080_8080_8080_8080u64;
+        let v = if term != 0 {
+            let tz = term.trailing_zeros();
+            let payload_mask = 0x7f7f_7f7f_7f7f_7f7fu64 & ((1u64 << tz) - 1);
+            i += ((tz + 1) >> 3) as usize;
+            _pext_u64(w, payload_mask)
+        } else {
+            let Some(v) = (unsafe { read_varint63(src, &mut i) }) else {
+                return -1;
+            };
+            v
+        };
+        acc = wrap63(acc.wrapping_add(zigzag63(v)));
+        unsafe { *dst.add(k) = acc };
+        k += 1;
+    }
+    while i < len {
+        if k >= cap {
+            return -1;
+        }
+        let Some(v) = (unsafe { read_varint63(src, &mut i) }) else {
+            return -1;
+        };
+        acc = wrap63(acc.wrapping_add(zigzag63(v)));
+        unsafe { *dst.add(k) = acc };
+        k += 1;
+    }
+    k as i64
+}
+
 /// Decodes delta-encoded zigzag varints into `dst[0..cap]`.
 /// Returns number of decoded values (>= 0), or -1 on malformed varint / capacity overflow.
 #[unsafe(no_mangle)]
@@ -1471,6 +1653,10 @@ pub unsafe extern "C" fn osmk_pbf_delta_zigzag(
     dst: *mut i64,
     cap: usize,
 ) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 && std::arch::is_x86_feature_detected!("bmi2") {
+        return unsafe { pbf_delta_zigzag_bmi2(src, len, dst, cap) };
+    }
     let mut i = 0usize;
     let mut k = 0usize;
     let mut acc = 0i64;
@@ -1488,6 +1674,58 @@ pub unsafe extern "C" fn osmk_pbf_delta_zigzag(
     k as i64
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn pbf_delta_coords_unit_bmi2(
+    src: *const u8,
+    len: usize,
+    dst: *mut i32,
+    cap: usize,
+) -> i64 {
+    use std::arch::x86_64::_pext_u64;
+    let mut i = 0usize;
+    let mut k = 0usize;
+    let mut raw = 0i64;
+    let mut bad = 0i64;
+    while i + 8 <= len && k < cap {
+        let w = unsafe { src.add(i).cast::<u64>().read_unaligned() }.to_le();
+        let term = (!w) & 0x8080_8080_8080_8080u64;
+        let v = if term != 0 {
+            let tz = term.trailing_zeros();
+            let payload_mask = 0x7f7f_7f7f_7f7f_7f7fu64 & ((1u64 << tz) - 1);
+            i += ((tz + 1) >> 3) as usize;
+            _pext_u64(w, payload_mask)
+        } else {
+            let Some(v) = (unsafe { read_varint63(src, &mut i) }) else {
+                return -1;
+            };
+            v
+        };
+        raw = wrap63(raw.wrapping_add(zigzag63(v)));
+        let c = raw as i32;
+        bad |= raw ^ (c as i64);
+        unsafe { *dst.add(k) = c };
+        k += 1;
+    }
+    while i < len {
+        if k >= cap {
+            return -1;
+        }
+        let Some(v) = (unsafe { read_varint63(src, &mut i) }) else {
+            return -1;
+        };
+        raw = wrap63(raw.wrapping_add(zigzag63(v)));
+        let c = raw as i32;
+        bad |= raw ^ (c as i64);
+        unsafe { *dst.add(k) = c };
+        k += 1;
+    }
+    if bad != 0 {
+        return -1;
+    }
+    k as i64
+}
+
 /// Decodes delta-encoded zigzag coordinates (with `granularity > 0`, `granularity % 100 == 0`,
 /// `offset % 100 == 0`) into 1e-7 degree int32s. Returns count (>= 0) or -1 on any error.
 #[unsafe(no_mangle)]
@@ -1501,6 +1739,33 @@ pub unsafe extern "C" fn osmk_pbf_delta_coords(
 ) -> i64 {
     if granularity <= 0 || granularity % 100 != 0 || offset % 100 != 0 {
         return -1;
+    }
+    if granularity == 100 && offset == 0 {
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 && std::arch::is_x86_feature_detected!("bmi2") {
+            return unsafe { pbf_delta_coords_unit_bmi2(src, len, dst, cap) };
+        }
+        let mut i = 0usize;
+        let mut k = 0usize;
+        let mut raw = 0i64;
+        let mut bad = 0i64;
+        while i < len {
+            if k >= cap {
+                return -1;
+            }
+            let Some(v) = (unsafe { read_varint63(src, &mut i) }) else {
+                return -1;
+            };
+            raw = wrap63(raw.wrapping_add(zigzag63(v)));
+            let c = raw as i32;
+            bad |= raw ^ (c as i64);
+            unsafe { *dst.add(k) = c };
+            k += 1;
+        }
+        if bad != 0 {
+            return -1;
+        }
+        return k as i64;
     }
     let bound = (1i64 << 61) / granularity;
     let g = granularity / 100;
@@ -1787,7 +2052,7 @@ unsafe fn gather_chunks_prim<S: Copy, D: Copy, F: Fn(S) -> D>(
     zero: D,
     map: F,
 ) {
-    const PF: usize = 16;
+    const PF: usize = 32;
     let len = ids.len();
     if len == 0 {
         return;
@@ -2888,16 +3153,16 @@ pub unsafe extern "C" fn osmk_gather_list_chunks_u32(
     if len == 0 {
         return;
     }
-    const PF_DATA: usize = 16;
-    const PF_OFF: usize = 32;
+    const PF_DATA: usize = 32;
+    const PF_OFF: usize = 64;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
     let mut pos = 0usize;
     if no_validity != 0 && nulls == 0 {
-        if len >= PF_DATA {
+        if len >= PF_OFF {
             let mut ring_src = [std::ptr::null::<u32>(); PF_DATA];
             let mut ring_m = [0usize; PF_DATA];
-            for j in 0..len.min(PF_OFF) {
+            for j in 0..PF_OFF {
                 let c = (unsafe { *ids.get_unchecked(j) } >> 1) as usize;
                 let row = (unsafe { *offs.get_unchecked(j) } >> 1) as usize;
                 let co = unsafe { *off_ptrs.add(c) } as *const i64;
@@ -2917,32 +3182,56 @@ pub unsafe extern "C" fn osmk_gather_list_chunks_u32(
                 ring_src[j] = s;
                 ring_m[j] = m;
             }
-            for k in 0..len {
-                if k + PF_OFF < len {
-                    let c = (unsafe { *ids.get_unchecked(k + PF_OFF) } >> 1) as usize;
-                    let row = (unsafe { *offs.get_unchecked(k + PF_OFF) } >> 1) as usize;
-                    let co = unsafe { *off_ptrs.add(c) } as *const i64;
-                    unsafe { prefetch_t0(co.add(row)) };
-                }
+            for k in 0..len - PF_OFF {
+                let c_pf = (unsafe { *ids.get_unchecked(k + PF_OFF) } >> 1) as usize;
+                let row_pf = (unsafe { *offs.get_unchecked(k + PF_OFF) } >> 1) as usize;
+                let co_pf = unsafe { *off_ptrs.add(c_pf) } as *const i64;
+                unsafe { prefetch_t0(co_pf.add(row_pf)) };
                 let slot = k & (PF_DATA - 1);
                 let m = ring_m[slot];
                 if m > 0 {
                     unsafe { copy_small_u32(ring_src[slot], dst.add(pos), m) };
                     pos += m;
                 }
-                if k + PF_DATA < len {
-                    let c = (unsafe { *ids.get_unchecked(k + PF_DATA) } >> 1) as usize;
-                    let row = (unsafe { *offs.get_unchecked(k + PF_DATA) } >> 1) as usize;
-                    let co = unsafe { *off_ptrs.add(c) } as *const i64;
-                    let lo = unsafe { *co.add(row) } as usize;
-                    let hi = unsafe { *co.add(row + 1) } as usize;
-                    let nm = hi - lo;
-                    let ns = (unsafe { *data_ptrs.add(c) } as *const u32).wrapping_add(lo);
-                    if nm > 0 {
-                        unsafe { prefetch_t0(ns) };
-                    }
-                    ring_src[slot] = ns;
-                    ring_m[slot] = nm;
+                let c = (unsafe { *ids.get_unchecked(k + PF_DATA) } >> 1) as usize;
+                let row = (unsafe { *offs.get_unchecked(k + PF_DATA) } >> 1) as usize;
+                let co = unsafe { *off_ptrs.add(c) } as *const i64;
+                let lo = unsafe { *co.add(row) } as usize;
+                let hi = unsafe { *co.add(row + 1) } as usize;
+                let nm = hi - lo;
+                let ns = (unsafe { *data_ptrs.add(c) } as *const u32).wrapping_add(lo);
+                if nm > 0 {
+                    unsafe { prefetch_t0(ns) };
+                }
+                ring_src[slot] = ns;
+                ring_m[slot] = nm;
+            }
+            for k in len - PF_OFF..len - PF_DATA {
+                let slot = k & (PF_DATA - 1);
+                let m = ring_m[slot];
+                if m > 0 {
+                    unsafe { copy_small_u32(ring_src[slot], dst.add(pos), m) };
+                    pos += m;
+                }
+                let c = (unsafe { *ids.get_unchecked(k + PF_DATA) } >> 1) as usize;
+                let row = (unsafe { *offs.get_unchecked(k + PF_DATA) } >> 1) as usize;
+                let co = unsafe { *off_ptrs.add(c) } as *const i64;
+                let lo = unsafe { *co.add(row) } as usize;
+                let hi = unsafe { *co.add(row + 1) } as usize;
+                let nm = hi - lo;
+                let ns = (unsafe { *data_ptrs.add(c) } as *const u32).wrapping_add(lo);
+                if nm > 0 {
+                    unsafe { prefetch_t0(ns) };
+                }
+                ring_src[slot] = ns;
+                ring_m[slot] = nm;
+            }
+            for k in len - PF_DATA..len {
+                let slot = k & (PF_DATA - 1);
+                let m = ring_m[slot];
+                if m > 0 {
+                    unsafe { copy_small_u32(ring_src[slot], dst.add(pos), m) };
+                    pos += m;
                 }
             }
             return;
@@ -7026,11 +7315,35 @@ fn rice_bit_len32(v: u32) -> usize {
     (32 - v.leading_zeros()) as usize
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rice_qsum_32_avx2(blk: &[u32; 32], sh: i32) -> u32 {
+    use std::arch::x86_64::*;
+    let s = _mm_cvtsi32_si128(sh);
+    let p = blk.as_ptr() as *const __m256i;
+    let v0 = _mm256_srl_epi32(unsafe { _mm256_loadu_si256(p) }, s);
+    let v1 = _mm256_srl_epi32(unsafe { _mm256_loadu_si256(p.add(1)) }, s);
+    let v2 = _mm256_srl_epi32(unsafe { _mm256_loadu_si256(p.add(2)) }, s);
+    let v3 = _mm256_srl_epi32(unsafe { _mm256_loadu_si256(p.add(3)) }, s);
+    let sum = _mm256_add_epi32(_mm256_add_epi32(v0, v1), _mm256_add_epi32(v2, v3));
+    let hi = _mm256_extracti128_si256::<1>(sum);
+    let lo = _mm256_castsi256_si128(sum);
+    let s128 = _mm_add_epi32(lo, hi);
+    let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
+    let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
+    _mm_cvtsi128_si32(s32) as u32
+}
+
 #[inline(always)]
-fn rice_cost_no_esc(blk: &[u32; 32], m: usize, k: usize) -> u32 {
+fn rice_cost_no_esc(blk: &[u32; 32], m: usize, k: usize, use_avx2: bool) -> u32 {
     let mut qsum = 0u32;
     let sh = k as u32;
     if m == 32 {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            qsum = unsafe { rice_qsum_32_avx2(blk, sh as i32) };
+            return (((m * k + 7) & !7) + m) as u32 + qsum;
+        }
         for i in 0..32 {
             qsum += blk[i] >> sh;
         }
@@ -7043,12 +7356,12 @@ fn rice_cost_no_esc(blk: &[u32; 32], m: usize, k: usize) -> u32 {
 }
 
 #[inline(always)]
-fn rice_cost(blk: &[u32; 32], m: usize, o: u32, k: usize, limit: u32) -> u32 {
+fn rice_cost(blk: &[u32; 32], m: usize, o: u32, k: usize, limit: u32, use_avx2: bool) -> u32 {
     if k >= 32 {
         return (((m * k + 7) & !7) + m) as u32;
     }
     if (o >> k) < 16 {
-        return rice_cost_no_esc(blk, m, k);
+        return rice_cost_no_esc(blk, m, k, use_avx2);
     }
     let mut bits = ((m * k + 7) & !7) as u32;
     let mut i = 0usize;
@@ -7065,7 +7378,14 @@ fn rice_cost(blk: &[u32; 32], m: usize, o: u32, k: usize, limit: u32) -> u32 {
 }
 
 #[inline(always)]
-fn rice_choose_k(blk: &[u32; 32], m: usize, o: u32, sum: u32, cnt: &[u32; 38]) -> usize {
+fn rice_choose_k(
+    blk: &[u32; 32],
+    m: usize,
+    o: u32,
+    sum: u32,
+    cnt: &[u32; 38],
+    use_avx2: bool,
+) -> usize {
     let w = rice_bit_len32(o);
     if w == 0 {
         return 0;
@@ -7083,7 +7403,7 @@ fn rice_choose_k(blk: &[u32; 32], m: usize, o: u32, sum: u32, cnt: &[u32; 38]) -
     }
     let guess = w.min(rice_bit_len32(sum));
     let mut best = guess;
-    let mut best_bits = rice_cost(blk, m, o, guess, u32::MAX);
+    let mut best_bits = rice_cost(blk, m, o, guess, u32::MAX, use_avx2);
 
     let try_k = |k: usize, best: &mut usize, best_bits: &mut u32| {
         let limit = if k < *best {
@@ -7103,7 +7423,7 @@ fn rice_choose_k(blk: &[u32; 32], m: usize, o: u32, sum: u32, cnt: &[u32; 38]) -
             let c = if k + 1 >= w {
                 lb
             } else {
-                rice_cost(blk, m, o, k, limit)
+                rice_cost(blk, m, o, k, limit, use_avx2)
             };
             if c <= limit {
                 *best = k;
@@ -7165,6 +7485,11 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
             sc.blocks.reserve((len * 2) + 144);
         }
 
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+
         let mut u_acc: u64 = 0;
         let mut u_bits: usize = 0;
         let mut e_acc: u64 = 0;
@@ -7190,11 +7515,11 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
             if bad != 0 {
                 return -2;
             }
-            let k = rice_choose_k(&blk, m, o, sum, &cnt);
+            let k = rice_choose_k(&blk, m, o, sum, &cnt, use_avx2);
 
-            // Reserve exact per-block upper bounds once so inner loops write without Vec checks.
-            sc.unary.reserve(80);
-            sc.blocks.reserve(140);
+            // Reserve exact per-block upper bounds (+8 bytes for branchless u64 writes).
+            sc.unary.reserve(88);
+            sc.blocks.reserve(148);
             let mut u_len = sc.unary.len();
             let u_ptr = sc.unary.as_mut_ptr();
             let mut b_len = sc.blocks.len();
@@ -7206,18 +7531,36 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
 
             if k == 0 {
                 if o < 16 {
-                    for j in 0..m {
-                        let c = blk[j] as usize;
-                        u_acc |= 1u64 << (u_bits + c);
-                        u_bits += c + 1;
-                        if u_bits >= 32 {
+                    if m == 32 {
+                        let mut j = 0usize;
+                        while j < 32 {
+                            let c0 = blk[j] as usize;
+                            u_acc |= 1u64 << (u_bits + c0);
+                            u_bits += c0 + 1;
+                            let c1 = blk[j + 1] as usize;
+                            u_acc |= 1u64 << (u_bits + c1);
+                            u_bits += c1 + 1;
                             unsafe {
-                                (u_ptr.add(u_len) as *mut u32)
-                                    .write_unaligned((u_acc as u32).to_le());
+                                (u_ptr.add(u_len) as *mut u64).write_unaligned(u_acc.to_le());
                             }
-                            u_len += 4;
-                            u_acc >>= 32;
-                            u_bits -= 32;
+                            let adv = u_bits >> 3;
+                            u_len += adv;
+                            u_acc >>= adv << 3;
+                            u_bits &= 7;
+                            j += 2;
+                        }
+                    } else {
+                        for j in 0..m {
+                            let c = blk[j] as usize;
+                            u_acc |= 1u64 << (u_bits + c);
+                            u_bits += c + 1;
+                            unsafe {
+                                (u_ptr.add(u_len) as *mut u64).write_unaligned(u_acc.to_le());
+                            }
+                            let adv = u_bits >> 3;
+                            u_len += adv;
+                            u_acc >>= adv << 3;
+                            u_bits &= 7;
                         }
                     }
                 } else {
@@ -7226,15 +7569,13 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                         let c = q.min(16) as usize;
                         u_acc |= 1u64 << (u_bits + c);
                         u_bits += c + 1;
-                        if u_bits >= 32 {
-                            unsafe {
-                                (u_ptr.add(u_len) as *mut u32)
-                                    .write_unaligned((u_acc as u32).to_le());
-                            }
-                            u_len += 4;
-                            u_acc >>= 32;
-                            u_bits -= 32;
+                        unsafe {
+                            (u_ptr.add(u_len) as *mut u64).write_unaligned(u_acc.to_le());
                         }
+                        let adv = u_bits >> 3;
+                        u_len += adv;
+                        u_acc >>= adv << 3;
+                        u_bits &= 7;
                         if q >= 16 {
                             let d = q - 16;
                             let l = rice_bit_len32(d);
@@ -7266,14 +7607,13 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                 };
                 u_acc |= ones << u_bits;
                 u_bits += m;
-                if u_bits >= 32 {
-                    unsafe {
-                        (u_ptr.add(u_len) as *mut u32).write_unaligned((u_acc as u32).to_le());
-                    }
-                    u_len += 4;
-                    u_acc >>= 32;
-                    u_bits -= 32;
+                unsafe {
+                    (u_ptr.add(u_len) as *mut u64).write_unaligned(u_acc.to_le());
                 }
+                let adv = u_bits >> 3;
+                u_len += adv;
+                u_acc >>= adv << 3;
+                u_bits &= 7;
                 for j in 0..m {
                     unsafe {
                         (b_ptr.add(b_len) as *mut u32).write_unaligned(blk[j].to_le());
@@ -7285,30 +7625,61 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                 let mut b_acc: u64 = 0;
                 let mut b_bits: usize = 0;
                 if (o >> k) < 16 {
-                    for j in 0..m {
-                        let v = blk[j];
-                        let c = (v >> k) as usize;
-                        b_acc |= ((v as u64) & mask) << b_bits;
-                        b_bits += k;
-                        if b_bits >= 32 {
+                    if m == 32 && k <= 28 {
+                        let mut j = 0usize;
+                        while j < 32 {
+                            let v0 = blk[j];
+                            let v1 = blk[j + 1];
+                            let c0 = (v0 >> k) as usize;
+                            let c1 = (v1 >> k) as usize;
+                            b_acc |= ((v0 as u64) & mask) << b_bits;
+                            b_bits += k;
+                            b_acc |= ((v1 as u64) & mask) << b_bits;
+                            b_bits += k;
                             unsafe {
-                                (b_ptr.add(b_len) as *mut u32)
-                                    .write_unaligned((b_acc as u32).to_le());
+                                (b_ptr.add(b_len) as *mut u64).write_unaligned(b_acc.to_le());
                             }
-                            b_len += 4;
-                            b_acc >>= 32;
-                            b_bits -= 32;
+                            let b_adv = b_bits >> 3;
+                            b_len += b_adv;
+                            b_acc >>= b_adv << 3;
+                            b_bits &= 7;
+
+                            u_acc |= 1u64 << (u_bits + c0);
+                            u_bits += c0 + 1;
+                            u_acc |= 1u64 << (u_bits + c1);
+                            u_bits += c1 + 1;
+                            unsafe {
+                                (u_ptr.add(u_len) as *mut u64).write_unaligned(u_acc.to_le());
+                            }
+                            let u_adv = u_bits >> 3;
+                            u_len += u_adv;
+                            u_acc >>= u_adv << 3;
+                            u_bits &= 7;
+                            j += 2;
                         }
-                        u_acc |= 1u64 << (u_bits + c);
-                        u_bits += c + 1;
-                        if u_bits >= 32 {
+                    } else {
+                        for j in 0..m {
+                            let v = blk[j];
+                            let c = (v >> k) as usize;
+                            b_acc |= ((v as u64) & mask) << b_bits;
+                            b_bits += k;
                             unsafe {
-                                (u_ptr.add(u_len) as *mut u32)
-                                    .write_unaligned((u_acc as u32).to_le());
+                                (b_ptr.add(b_len) as *mut u64).write_unaligned(b_acc.to_le());
                             }
-                            u_len += 4;
-                            u_acc >>= 32;
-                            u_bits -= 32;
+                            let b_adv = b_bits >> 3;
+                            b_len += b_adv;
+                            b_acc >>= b_adv << 3;
+                            b_bits &= 7;
+
+                            u_acc |= 1u64 << (u_bits + c);
+                            u_bits += c + 1;
+                            unsafe {
+                                (u_ptr.add(u_len) as *mut u64).write_unaligned(u_acc.to_le());
+                            }
+                            let u_adv = u_bits >> 3;
+                            u_len += u_adv;
+                            u_acc >>= u_adv << 3;
+                            u_bits &= 7;
                         }
                     }
                 } else {
@@ -7317,27 +7688,24 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                         let q = v >> k;
                         b_acc |= ((v as u64) & mask) << b_bits;
                         b_bits += k;
-                        if b_bits >= 32 {
-                            unsafe {
-                                (b_ptr.add(b_len) as *mut u32)
-                                    .write_unaligned((b_acc as u32).to_le());
-                            }
-                            b_len += 4;
-                            b_acc >>= 32;
-                            b_bits -= 32;
+                        unsafe {
+                            (b_ptr.add(b_len) as *mut u64).write_unaligned(b_acc.to_le());
                         }
+                        let b_adv = b_bits >> 3;
+                        b_len += b_adv;
+                        b_acc >>= b_adv << 3;
+                        b_bits &= 7;
+
                         let c = q.min(16) as usize;
                         u_acc |= 1u64 << (u_bits + c);
                         u_bits += c + 1;
-                        if u_bits >= 32 {
-                            unsafe {
-                                (u_ptr.add(u_len) as *mut u32)
-                                    .write_unaligned((u_acc as u32).to_le());
-                            }
-                            u_len += 4;
-                            u_acc >>= 32;
-                            u_bits -= 32;
+                        unsafe {
+                            (u_ptr.add(u_len) as *mut u64).write_unaligned(u_acc.to_le());
                         }
+                        let u_adv = u_bits >> 3;
+                        u_len += u_adv;
+                        u_acc >>= u_adv << 3;
+                        u_bits &= 7;
                         if q >= 16 {
                             let d = q - 16;
                             let l = rice_bit_len32(d);
@@ -7359,14 +7727,6 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                             }
                         }
                     }
-                }
-                while b_bits >= 8 {
-                    unsafe {
-                        *b_ptr.add(b_len) = (b_acc & 0xff) as u8;
-                    }
-                    b_len += 1;
-                    b_acc >>= 8;
-                    b_bits -= 8;
                 }
                 if b_bits > 0 {
                     unsafe {
@@ -7643,6 +8003,99 @@ mod item234_tests {
                 )
             },
             0
+        );
+    }
+
+    #[test]
+    fn test_pbf_packed_and_delta_varint_bmi2_matches_scalar() {
+        fn enc_varint(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    out.push(b);
+                    break;
+                }
+                out.push(b | 0x80);
+            }
+        }
+        fn enc_zigzag(d: i64) -> u64 {
+            ((d << 1) ^ (d >> 63)) as u64
+        }
+
+        // Mixed 1..=9-byte deltas including negatives and zero.
+        let deltas: Vec<i64> = vec![
+            0, 1, -1, 63, -64, 64, -65, 8191, -8192, 123_456, -987_654,
+            10_000_000, -20_000_000, 1_000_000_000, -1_000_000_000,
+            1i64 << 40, -(1i64 << 40), 1i64 << 55, -(1i64 << 55),
+            7, -3, 0, 42, -99, 1024, -2048, 5, 6, 7, 8, 9, 10,
+        ];
+        let mut buf = Vec::new();
+        let mut expected = Vec::new();
+        let mut acc = 0i64;
+        for &d in &deltas {
+            enc_varint(&mut buf, enc_zigzag(d));
+            acc = wrap63(acc.wrapping_add(d));
+            expected.push(acc);
+        }
+        assert_eq!(
+            unsafe { osmk_pbf_packed_count(buf.as_ptr(), buf.len()) },
+            deltas.len()
+        );
+        let mut out_i64 = vec![0i64; deltas.len()];
+        let got = unsafe {
+            osmk_pbf_delta_zigzag(buf.as_ptr(), buf.len(), out_i64.as_mut_ptr(), out_i64.len())
+        };
+        assert_eq!(got, deltas.len() as i64);
+        assert_eq!(out_i64, expected);
+        // Cap too small -> -1.
+        assert_eq!(
+            unsafe {
+                osmk_pbf_delta_zigzag(buf.as_ptr(), buf.len(), out_i64.as_mut_ptr(), deltas.len() - 1)
+            },
+            -1
+        );
+
+        // Coords: fit in i32.
+        let coord_deltas: Vec<i64> = vec![
+            488_566_140, 123, -456, 7890, -12345, 0, 1, -1, 500_000, -250_000,
+            -488_566_140, -1_800_000_000, 1_800_000_000, 23_495_000, -12, 34,
+            -56, 78, 99999, -88888, 1, 2, 3, 4,
+        ];
+        let mut cbuf = Vec::new();
+        let mut cexp = Vec::new();
+        let mut cacc = 0i64;
+        for &d in &coord_deltas {
+            enc_varint(&mut cbuf, enc_zigzag(d));
+            cacc += d;
+            cexp.push(cacc as i32);
+        }
+        let mut out_i32 = vec![0i32; coord_deltas.len()];
+        let cg = unsafe {
+            osmk_pbf_delta_coords(
+                cbuf.as_ptr(),
+                cbuf.len(),
+                out_i32.as_mut_ptr(),
+                out_i32.len(),
+                0,
+                100,
+            )
+        };
+        assert_eq!(cg, coord_deltas.len() as i64);
+        assert_eq!(out_i32, cexp);
+
+        // Overflowing i32 coordinate -> -1.
+        let mut obuf = Vec::new();
+        enc_varint(&mut obuf, enc_zigzag(3_000_000_000i64));
+        for _ in 0..16 {
+            enc_varint(&mut obuf, 0);
+        }
+        let mut oout = vec![0i32; 20];
+        assert_eq!(
+            unsafe {
+                osmk_pbf_delta_coords(obuf.as_ptr(), obuf.len(), oout.as_mut_ptr(), 20, 0, 100)
+            },
+            -1
         );
     }
 }

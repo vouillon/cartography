@@ -63,6 +63,49 @@ fn turn_nonpos_safe64(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> b
 }
 
 #[inline(always)]
+fn orient_safe64(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i32 {
+    let p = (bx - ax) * (cy - ay);
+    let q = (by - ay) * (cx - ax);
+    if p < q {
+        -1
+    } else if p > q {
+        1
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn segments_intersect_no_bbox_safe64(
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    cx: i64,
+    cy: i64,
+    dx: i64,
+    dy: i64,
+) -> bool {
+    let o1 = orient_safe64(ax, ay, bx, by, cx, cy);
+    let o2 = orient_safe64(ax, ay, bx, by, dx, dy);
+    if (o1 > 0 && o2 > 0) || (o1 < 0 && o2 < 0) {
+        return false;
+    }
+    let o3 = orient_safe64(cx, cy, dx, dy, ax, ay);
+    let o4 = orient_safe64(cx, cy, dx, dy, bx, by);
+    if (o3 > 0 && o4 > 0) || (o3 < 0 && o4 < 0) {
+        return false;
+    }
+    if o1 * o2 < 0 && o3 * o4 < 0 {
+        return true;
+    }
+    (o1 == 0 && between(ax, bx, cx) && between(ay, by, cy))
+        || (o2 == 0 && between(ax, bx, dx) && between(ay, by, dy))
+        || (o3 == 0 && between(cx, dx, ax) && between(cy, dy, ay))
+        || (o4 == 0 && between(cx, dx, bx) && between(cy, dy, by))
+}
+
+#[inline(always)]
 fn segments_intersect_no_bbox(
     ax: i64,
     ay: i64,
@@ -114,6 +157,75 @@ fn segments_intersect(
         return false;
     }
     segments_intersect_no_bbox(ax, ay, bx, by, cx, cy, dx, dy)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bbox_mask_8_avx2(
+    xs: *const i32,
+    ys: *const i32,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+) -> u32 {
+    use std::arch::x86_64::*;
+    let px = unsafe { _mm256_loadu_si256(xs as *const __m256i) };
+    let py = unsafe { _mm256_loadu_si256(ys as *const __m256i) };
+    let vx0 = _mm256_set1_epi32(x0);
+    let vx1 = _mm256_set1_epi32(x1);
+    let vy0 = _mm256_set1_epi32(y0);
+    let vy1 = _mm256_set1_epi32(y1);
+    let out_x = _mm256_or_si256(_mm256_cmpgt_epi32(vx0, px), _mm256_cmpgt_epi32(px, vx1));
+    let out_y = _mm256_or_si256(_mm256_cmpgt_epi32(vy0, py), _mm256_cmpgt_epi32(py, vy1));
+    let out = _mm256_or_si256(out_x, out_y);
+    (!_mm256_movemask_ps(_mm256_castsi256_ps(out)) as u32) & 0xff
+}
+
+#[inline(always)]
+fn ring_sign_and_bbox_i32(xs: &[i32], ys: &[i32]) -> (i32, i32, i32, i32, i32) {
+    let n = xs.len();
+    if n < 3 {
+        return (0, 0, 0, 0, 0);
+    }
+    let x0_32 = unsafe { *xs.get_unchecked(0) };
+    let y0_32 = unsafe { *ys.get_unchecked(0) };
+    let x0 = x0_32 as i64;
+    let y0 = y0_32 as i64;
+    let mut xmin = x0_32;
+    let mut xmax = x0_32;
+    let mut ymin = y0_32;
+    let mut ymax = y0_32;
+    let mut sum: i128 = 0;
+    let prev_x32 = unsafe { *xs.get_unchecked(1) };
+    let prev_y32 = unsafe { *ys.get_unchecked(1) };
+    xmin = xmin.min(prev_x32);
+    xmax = xmax.max(prev_x32);
+    ymin = ymin.min(prev_y32);
+    ymax = ymax.max(prev_y32);
+    let mut ax = (prev_x32 as i64 - x0) as i128;
+    let mut ay = (prev_y32 as i64 - y0) as i128;
+    for i in 2..n {
+        let cur_x32 = unsafe { *xs.get_unchecked(i) };
+        let cur_y32 = unsafe { *ys.get_unchecked(i) };
+        xmin = xmin.min(cur_x32);
+        xmax = xmax.max(cur_x32);
+        ymin = ymin.min(cur_y32);
+        ymax = ymax.max(cur_y32);
+        let bx = (cur_x32 as i64 - x0) as i128;
+        let by = (cur_y32 as i64 - y0) as i128;
+        sum += ax * by - ay * bx;
+        ax = bx;
+        ay = by;
+    }
+    let sign = if sum > 0 {
+        1
+    } else if sum < 0 {
+        -1
+    } else {
+        0
+    };
+    (sign, xmin, xmax, ymin, ymax)
 }
 
 #[inline(always)]
@@ -752,34 +864,81 @@ impl EarcutState {
         let x1 = ax.max(bx.max(cx));
         let y0 = ay.min(by.min(cy));
         let y1 = ay.max(by.max(cy));
+        let dx_box = x1.wrapping_sub(x0) as u32;
+        let dy_box = y1.wrapping_sub(y0) as u32;
         let (ax64, ay64) = (ax as i64, ay as i64);
         let (bx64, by64) = (bx as i64, by as i64);
         let (cx64, cy64) = (cx as i64, cy as i64);
+        let (abx, aby) = (bx64 - ax64, by64 - ay64);
+        let (bcx, bcy) = (cx64 - bx64, cy64 - by64);
+        let (cax, cay) = (ax64 - cx64, ay64 - cy64);
         let len = self.reflex_node.len();
         let use_i64 = self.use_i64;
-        for i in 0..len {
-            let px = unsafe { *self.reflex_x.get_unchecked(i) };
-            if px >= x0 && px <= x1 {
-                let py = unsafe { *self.reflex_y.get_unchecked(i) };
-                if py >= y0 && py <= y1 {
-                    let p = unsafe { *self.reflex_node.get_unchecked(i) };
-                    if p != a && p != c && !(ax == px && ay == py) {
-                        let (px64, py64) = (px as i64, py as i64);
-                        let hit = if use_i64 {
-                            turn_nonneg_safe64(ax64, ay64, bx64, by64, px64, py64)
-                                && turn_nonneg_safe64(bx64, by64, cx64, cy64, px64, py64)
-                                && turn_nonneg_safe64(cx64, cy64, ax64, ay64, px64, py64)
-                        } else {
-                            turn_nonneg_i64(ax64, ay64, bx64, by64, px64, py64)
-                                && turn_nonneg_i64(bx64, by64, cx64, cy64, px64, py64)
-                                && turn_nonneg_i64(cx64, cy64, ax64, ay64, px64, py64)
-                        };
-                        if hit {
-                            return false;
+        let mut i = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            let rx_ptr = self.reflex_x.as_ptr();
+            let ry_ptr = self.reflex_y.as_ptr();
+            while i + 8 <= len {
+                let mut mask = unsafe {
+                    bbox_mask_8_avx2(rx_ptr.add(i), ry_ptr.add(i), x0, x1, y0, y1)
+                };
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let idx = i + lane;
+                    let p = unsafe { *self.reflex_node.get_unchecked(idx) };
+                    if p != a && p != c {
+                        let px = unsafe { *rx_ptr.add(idx) };
+                        let py = unsafe { *ry_ptr.add(idx) };
+                        if !(ax == px && ay == py) {
+                            let (px64, py64) = (px as i64, py as i64);
+                            let hit = if use_i64 {
+                                abx * (py64 - ay64) >= aby * (px64 - ax64)
+                                    && bcx * (py64 - by64) >= bcy * (px64 - bx64)
+                                    && cax * (py64 - cy64) >= cay * (px64 - cx64)
+                            } else {
+                                (abx as i128) * ((py64 - ay64) as i128)
+                                    >= (aby as i128) * ((px64 - ax64) as i128)
+                                    && (bcx as i128) * ((py64 - by64) as i128)
+                                        >= (bcy as i128) * ((px64 - bx64) as i128)
+                                    && (cax as i128) * ((py64 - cy64) as i128)
+                                        >= (cay as i128) * ((px64 - cx64) as i128)
+                            };
+                            if hit {
+                                return false;
+                            }
                         }
                     }
                 }
+                i += 8;
             }
+        }
+        while i < len {
+            let px = unsafe { *self.reflex_x.get_unchecked(i) };
+            let py = unsafe { *self.reflex_y.get_unchecked(i) };
+            if ((px.wrapping_sub(x0) as u32) <= dx_box) & ((py.wrapping_sub(y0) as u32) <= dy_box) {
+                let p = unsafe { *self.reflex_node.get_unchecked(i) };
+                if p != a && p != c && !(ax == px && ay == py) {
+                    let (px64, py64) = (px as i64, py as i64);
+                    let hit = if use_i64 {
+                        abx * (py64 - ay64) >= aby * (px64 - ax64)
+                            && bcx * (py64 - by64) >= bcy * (px64 - bx64)
+                            && cax * (py64 - cy64) >= cay * (px64 - cx64)
+                    } else {
+                        (abx as i128) * ((py64 - ay64) as i128)
+                            >= (aby as i128) * ((px64 - ax64) as i128)
+                            && (bcx as i128) * ((py64 - by64) as i128)
+                                >= (bcy as i128) * ((px64 - bx64) as i128)
+                            && (cax as i128) * ((py64 - cy64) as i128)
+                                >= (cay as i128) * ((px64 - cx64) as i128)
+                    };
+                    if hit {
+                        return false;
+                    }
+                }
+            }
+            i += 1;
         }
         true
     }
@@ -796,6 +955,8 @@ impl EarcutState {
         let x1 = ax.max(bx.max(cx));
         let y0 = ay.min(by.min(cy));
         let y1 = ay.max(by.max(cy));
+        let dx_box = x1.wrapping_sub(x0) as u32;
+        let dy_box = y1.wrapping_sub(y0) as u32;
         let gx0 = self.cell_x(x0);
         let gx1 = self.cell_x(x1);
         let gy0 = self.cell_y(y0);
@@ -809,6 +970,9 @@ impl EarcutState {
         let (ax64, ay64) = (ax as i64, ay as i64);
         let (bx64, by64) = (bx as i64, by as i64);
         let (cx64, cy64) = (cx as i64, cy as i64);
+        let (abx, aby) = (bx64 - ax64, by64 - ay64);
+        let (bcx, bcy) = (cx64 - bx64, cy64 - by64);
+        let (cax, cay) = (ax64 - cx64, ay64 - cy64);
         let shift = self.grid_shift;
         for gy in gy0..=gy1 {
             let mut m = unsafe { *self.grid_row_mask.get_unchecked(gy) } & col_mask;
@@ -824,22 +988,26 @@ impl EarcutState {
                     if p != a && p != c {
                         let np = unsafe { *self.nodes.get_unchecked(p as usize) };
                         let px = np.x;
-                        if px >= x0 && px <= x1 {
-                            let py = np.y;
-                            if py >= y0 && py <= y1 && !(ax == px && ay == py) {
-                                let (px64, py64) = (px as i64, py as i64);
-                                let hit = if USE_I64 {
-                                    turn_nonneg_safe64(ax64, ay64, bx64, by64, px64, py64)
-                                        && turn_nonneg_safe64(bx64, by64, cx64, cy64, px64, py64)
-                                        && turn_nonneg_safe64(cx64, cy64, ax64, ay64, px64, py64)
-                                } else {
-                                    turn_nonneg_i64(ax64, ay64, bx64, by64, px64, py64)
-                                        && turn_nonneg_i64(bx64, by64, cx64, cy64, px64, py64)
-                                        && turn_nonneg_i64(cx64, cy64, ax64, ay64, px64, py64)
-                                };
-                                if hit {
-                                    return false;
-                                }
+                        let py = np.y;
+                        if ((px.wrapping_sub(x0) as u32) <= dx_box)
+                            & ((py.wrapping_sub(y0) as u32) <= dy_box)
+                            && !(ax == px && ay == py)
+                        {
+                            let (px64, py64) = (px as i64, py as i64);
+                            let hit = if USE_I64 {
+                                abx * (py64 - ay64) >= aby * (px64 - ax64)
+                                    && bcx * (py64 - by64) >= bcy * (px64 - bx64)
+                                    && cax * (py64 - cy64) >= cay * (px64 - cx64)
+                            } else {
+                                (abx as i128) * ((py64 - ay64) as i128)
+                                    >= (aby as i128) * ((px64 - ax64) as i128)
+                                    && (bcx as i128) * ((py64 - by64) as i128)
+                                        >= (bcy as i128) * ((px64 - bx64) as i128)
+                                    && (cax as i128) * ((py64 - cy64) as i128)
+                                        >= (cay as i128) * ((px64 - cx64) as i128)
+                            };
+                            if hit {
+                                return false;
                             }
                         }
                     }
@@ -1052,32 +1220,41 @@ impl EarcutState {
                         let x1 = ax.max(bx.max(cx));
                         let y0 = ay.min(by.min(cy));
                         let y1 = ay.max(by.max(cy));
+                        let dx_box = x1.wrapping_sub(x0) as u32;
+                        let dy_box = y1.wrapping_sub(y0) as u32;
                         let (ax64, ay64) = (ax as i64, ay as i64);
                         let (bx64, by64) = (bx as i64, by as i64);
                         let (cx64, cy64) = (cx as i64, cy as i64);
+                        let (abx, aby) = (bx64 - ax64, by64 - ay64);
+                        let (bcx, bcy) = (cx64 - bx64, cy64 - by64);
+                        let (cax, cay) = (ax64 - cx64, ay64 - cy64);
                         let mut good = true;
                         while cand != 0 {
                             let p = cand.trailing_zeros() as usize;
                             cand &= cand - 1;
                             let np = unsafe { *self.nodes.get_unchecked(p) };
                             let px = np.x;
-                            if px >= x0 && px <= x1 {
-                                let py = np.y;
-                                if py >= y0 && py <= y1 && !(ax == px && ay == py) {
-                                    let (px64, py64) = (px as i64, py as i64);
-                                    let hit = if use_i64 {
-                                        turn_nonneg_safe64(ax64, ay64, bx64, by64, px64, py64)
-                                            && turn_nonneg_safe64(bx64, by64, cx64, cy64, px64, py64)
-                                            && turn_nonneg_safe64(cx64, cy64, ax64, ay64, px64, py64)
-                                    } else {
-                                        turn_nonneg_i64(ax64, ay64, bx64, by64, px64, py64)
-                                            && turn_nonneg_i64(bx64, by64, cx64, cy64, px64, py64)
-                                            && turn_nonneg_i64(cx64, cy64, ax64, ay64, px64, py64)
-                                    };
-                                    if hit {
-                                        good = false;
-                                        break;
-                                    }
+                            let py = np.y;
+                            if ((px.wrapping_sub(x0) as u32) <= dx_box)
+                                & ((py.wrapping_sub(y0) as u32) <= dy_box)
+                                && !(ax == px && ay == py)
+                            {
+                                let (px64, py64) = (px as i64, py as i64);
+                                let hit = if use_i64 {
+                                    abx * (py64 - ay64) >= aby * (px64 - ax64)
+                                        && bcx * (py64 - by64) >= bcy * (px64 - bx64)
+                                        && cax * (py64 - cy64) >= cay * (px64 - cx64)
+                                } else {
+                                    (abx as i128) * ((py64 - ay64) as i128)
+                                        >= (aby as i128) * ((px64 - ax64) as i128)
+                                        && (bcx as i128) * ((py64 - by64) as i128)
+                                            >= (bcy as i128) * ((px64 - bx64) as i128)
+                                        && (cax as i128) * ((py64 - cy64) as i128)
+                                            >= (cay as i128) * ((px64 - cx64) as i128)
+                                };
+                                if hit {
+                                    good = false;
+                                    break;
                                 }
                             }
                         }
@@ -1875,7 +2052,7 @@ fn try_triangulate_small_single_ring<O: TriOut>(
             }
         }
     }
-    let s = ring_sign_i32(rxs, rys);
+    let (s, xmin, xmax, ymin, ymax) = ring_sign_and_bbox_i32(rxs, rys);
     let forward = s > 0;
     let mut px_u = [MaybeUninit::<i32>::uninit(); 64];
     let mut py_u = [MaybeUninit::<i32>::uninit(); 64];
@@ -1891,8 +2068,8 @@ fn try_triangulate_small_single_ring<O: TriOut>(
     } else {
         for k in 0..len {
             let j = len - 1 - k;
-            px_u[k].write(rxs[j]);
-            py_u[k].write(rys[j]);
+            px_u[k].write(unsafe { *rxs.get_unchecked(j) });
+            py_u[k].write(unsafe { *rys.get_unchecked(j) });
             prev_u[k].write(if k == 0 { last_idx } else { (k - 1) as u8 });
             next_u[k].write(if k + 1 == len { 0 } else { (k + 1) as u8 });
         }
@@ -1913,35 +2090,17 @@ fn try_triangulate_small_single_ring<O: TriOut>(
         }
     };
     let mut last = len - 1;
-    if px[last] == px[0] && py[last] == py[0] {
-        let pv = prev[last] as usize;
-        let nx = next[last] as usize;
-        next[pv] = nx as u8;
-        prev[nx] = pv as u8;
+    if unsafe { *px.get_unchecked(last) == *px.get_unchecked(0) && *py.get_unchecked(last) == *py.get_unchecked(0) } {
+        let pv = unsafe { *prev.get_unchecked(last) } as usize;
+        let nx = unsafe { *next.get_unchecked(last) } as usize;
+        unsafe {
+            *next.get_unchecked_mut(pv) = nx as u8;
+            *prev.get_unchecked_mut(nx) = pv as u8;
+        }
         last = nx;
     }
-    if prev[last] == next[last] {
+    if unsafe { *prev.get_unchecked(last) == *next.get_unchecked(last) } {
         return Some(0);
-    }
-    let mut xmin = px[0];
-    let mut xmax = px[0];
-    let mut ymin = py[0];
-    let mut ymax = py[0];
-    for k in 1..len {
-        let vx = unsafe { *px.get_unchecked(k) };
-        let vy = unsafe { *py.get_unchecked(k) };
-        if vx < xmin {
-            xmin = vx;
-        }
-        if vx > xmax {
-            xmax = vx;
-        }
-        if vy < ymin {
-            ymin = vy;
-        }
-        if vy > ymax {
-            ymax = vy;
-        }
     }
     let sx = xmax as i64 - xmin as i64;
     let sy = ymax as i64 - ymin as i64;
@@ -1953,16 +2112,18 @@ fn try_triangulate_small_single_ring<O: TriOut>(
     let mut first_dx_sign: i32 = 0;
     let mut u = last;
     loop {
-        let pv = prev[u] as usize;
-        let nx = next[u] as usize;
-        let ux = px[u] as i64;
-        let uy = py[u] as i64;
-        let nxx = px[nx] as i64;
-        let nxy = py[nx] as i64;
+        let pv = unsafe { *prev.get_unchecked(u) } as usize;
+        let nx = unsafe { *next.get_unchecked(u) } as usize;
+        let ux = unsafe { *px.get_unchecked(u) } as i64;
+        let uy = unsafe { *py.get_unchecked(u) } as i64;
+        let nxx = unsafe { *px.get_unchecked(nx) } as i64;
+        let nxy = unsafe { *py.get_unchecked(nx) } as i64;
+        let pvx = unsafe { *px.get_unchecked(pv) } as i64;
+        let pvy = unsafe { *py.get_unchecked(pv) } as i64;
         let is_ref = if use_i64 {
-            turn_nonpos_safe64(px[pv] as i64, py[pv] as i64, ux, uy, nxx, nxy)
+            turn_nonpos_safe64(pvx, pvy, ux, uy, nxx, nxy)
         } else {
-            turn_nonpos_i64(px[pv] as i64, py[pv] as i64, ux, uy, nxx, nxy)
+            turn_nonpos_i64(pvx, pvy, ux, uy, nxx, nxy)
         };
         if is_ref {
             reflex_mask |= 1u64 << u;
@@ -1996,16 +2157,18 @@ fn try_triangulate_small_single_ring<O: TriOut>(
     // winding number == 1): every clipped vertex preserves strict convexity, avoiding
     // all per-clip turn re-checks while emitting the exact same earcut order.
     if reflex_mask == 0 && x_reversals <= 2 {
-        while prev[ear] != next[ear] {
-            let pv = prev[ear] as usize;
-            let nx = next[ear] as usize;
+        while unsafe { *prev.get_unchecked(ear) != *next.get_unchecked(ear) } {
+            let pv = unsafe { *prev.get_unchecked(ear) } as usize;
+            let nx = unsafe { *next.get_unchecked(ear) } as usize;
             unsafe {
                 dst.write_tri(out_pos, v_of(pv), v_of(ear), v_of(nx));
             }
             out_pos += 3;
-            let nx_next = next[nx] as usize;
-            next[pv] = nx as u8;
-            prev[nx] = pv as u8;
+            let nx_next = unsafe { *next.get_unchecked(nx) } as usize;
+            unsafe {
+                *next.get_unchecked_mut(pv) = nx as u8;
+                *prev.get_unchecked_mut(nx) = pv as u8;
+            }
             if pv == nx_next {
                 break;
             }
@@ -2015,9 +2178,9 @@ fn try_triangulate_small_single_ring<O: TriOut>(
     }
     let mut stop = last;
     if use_i64 {
-        while prev[ear] != next[ear] {
-            let pv = prev[ear] as usize;
-            let nx = next[ear] as usize;
+        while unsafe { *prev.get_unchecked(ear) != *next.get_unchecked(ear) } {
+            let pv = unsafe { *prev.get_unchecked(ear) } as usize;
+            let nx = unsafe { *next.get_unchecked(ear) } as usize;
             let ok = if (reflex_mask & (1u64 << ear)) != 0 {
                 false
             } else {
@@ -2025,32 +2188,38 @@ fn try_triangulate_small_single_ring<O: TriOut>(
                 if cand == 0 {
                     true
                 } else {
-                    let (ax, ay) = (px[pv], py[pv]);
-                    let (bx, by) = (px[ear], py[ear]);
-                    let (cx, cy) = (px[nx], py[nx]);
+                    let (ax, ay) = unsafe { (*px.get_unchecked(pv), *py.get_unchecked(pv)) };
+                    let (bx, by) = unsafe { (*px.get_unchecked(ear), *py.get_unchecked(ear)) };
+                    let (cx, cy) = unsafe { (*px.get_unchecked(nx), *py.get_unchecked(nx)) };
                     let x0 = ax.min(bx.min(cx));
                     let x1 = ax.max(bx.max(cx));
                     let y0 = ay.min(by.min(cy));
                     let y1 = ay.max(by.max(cy));
+                    let dx_box = x1.wrapping_sub(x0) as u32;
+                    let dy_box = y1.wrapping_sub(y0) as u32;
                     let (ax64, ay64) = (ax as i64, ay as i64);
                     let (bx64, by64) = (bx as i64, by as i64);
                     let (cx64, cy64) = (cx as i64, cy as i64);
+                    let (abx, aby) = (bx64 - ax64, by64 - ay64);
+                    let (bcx, bcy) = (cx64 - bx64, cy64 - by64);
+                    let (cax, cay) = (ax64 - cx64, ay64 - cy64);
                     let mut good = true;
                     while cand != 0 {
                         let p = cand.trailing_zeros() as usize;
                         cand &= cand - 1;
-                        let qx = px[p];
-                        if qx >= x0 && qx <= x1 {
-                            let qy = py[p];
-                            if qy >= y0 && qy <= y1 && !(ax == qx && ay == qy) {
-                                let (px64, py64) = (qx as i64, qy as i64);
-                                if turn_nonneg_safe64(ax64, ay64, bx64, by64, px64, py64)
-                                    && turn_nonneg_safe64(bx64, by64, cx64, cy64, px64, py64)
-                                    && turn_nonneg_safe64(cx64, cy64, ax64, ay64, px64, py64)
-                                {
-                                    good = false;
-                                    break;
-                                }
+                        let qx = unsafe { *px.get_unchecked(p) };
+                        let qy = unsafe { *py.get_unchecked(p) };
+                        if ((qx.wrapping_sub(x0) as u32) <= dx_box)
+                            & ((qy.wrapping_sub(y0) as u32) <= dy_box)
+                            && !(ax == qx && ay == qy)
+                        {
+                            let (px64, py64) = (qx as i64, qy as i64);
+                            if abx * (py64 - ay64) >= aby * (px64 - ax64)
+                                && bcx * (py64 - by64) >= bcy * (px64 - bx64)
+                                && cax * (py64 - cy64) >= cay * (px64 - cx64)
+                            {
+                                good = false;
+                                break;
                             }
                         }
                     }
@@ -2062,32 +2231,38 @@ fn try_triangulate_small_single_ring<O: TriOut>(
                     dst.write_tri(out_pos, v_of(pv), v_of(ear), v_of(nx));
                 }
                 out_pos += 3;
-                let nx_next = next[nx] as usize;
-                next[pv] = nx as u8;
-                prev[nx] = pv as u8;
+                let nx_next = unsafe { *next.get_unchecked(nx) } as usize;
+                unsafe {
+                    *next.get_unchecked_mut(pv) = nx as u8;
+                    *prev.get_unchecked_mut(nx) = pv as u8;
+                }
                 if pv == nx_next {
                     break;
                 }
-                let pv_prev = prev[pv] as usize;
+                let pv_prev = unsafe { *prev.get_unchecked(pv) } as usize;
+                let pvx = unsafe { *px.get_unchecked(pv) } as i64;
+                let pvy = unsafe { *py.get_unchecked(pv) } as i64;
+                let nxx = unsafe { *px.get_unchecked(nx) } as i64;
+                let nxy = unsafe { *py.get_unchecked(nx) } as i64;
                 if turn_nonpos_safe64(
-                    px[pv_prev] as i64,
-                    py[pv_prev] as i64,
-                    px[pv] as i64,
-                    py[pv] as i64,
-                    px[nx] as i64,
-                    py[nx] as i64,
+                    unsafe { *px.get_unchecked(pv_prev) } as i64,
+                    unsafe { *py.get_unchecked(pv_prev) } as i64,
+                    pvx,
+                    pvy,
+                    nxx,
+                    nxy,
                 ) {
                     reflex_mask |= 1u64 << pv;
                 } else {
                     reflex_mask &= !(1u64 << pv);
                 }
                 if turn_nonpos_safe64(
-                    px[pv] as i64,
-                    py[pv] as i64,
-                    px[nx] as i64,
-                    py[nx] as i64,
-                    px[nx_next] as i64,
-                    py[nx_next] as i64,
+                    pvx,
+                    pvy,
+                    nxx,
+                    nxy,
+                    unsafe { *px.get_unchecked(nx_next) } as i64,
+                    unsafe { *py.get_unchecked(nx_next) } as i64,
                 ) {
                     reflex_mask |= 1u64 << nx;
                 } else {
@@ -2103,9 +2278,9 @@ fn try_triangulate_small_single_ring<O: TriOut>(
             }
         }
     } else {
-        while prev[ear] != next[ear] {
-            let pv = prev[ear] as usize;
-            let nx = next[ear] as usize;
+        while unsafe { *prev.get_unchecked(ear) != *next.get_unchecked(ear) } {
+            let pv = unsafe { *prev.get_unchecked(ear) } as usize;
+            let nx = unsafe { *next.get_unchecked(ear) } as usize;
             let ok = if (reflex_mask & (1u64 << ear)) != 0 {
                 false
             } else {
@@ -2113,32 +2288,38 @@ fn try_triangulate_small_single_ring<O: TriOut>(
                 if cand == 0 {
                     true
                 } else {
-                    let (ax, ay) = (px[pv], py[pv]);
-                    let (bx, by) = (px[ear], py[ear]);
-                    let (cx, cy) = (px[nx], py[nx]);
+                    let (ax, ay) = unsafe { (*px.get_unchecked(pv), *py.get_unchecked(pv)) };
+                    let (bx, by) = unsafe { (*px.get_unchecked(ear), *py.get_unchecked(ear)) };
+                    let (cx, cy) = unsafe { (*px.get_unchecked(nx), *py.get_unchecked(nx)) };
                     let x0 = ax.min(bx.min(cx));
                     let x1 = ax.max(bx.max(cx));
                     let y0 = ay.min(by.min(cy));
                     let y1 = ay.max(by.max(cy));
+                    let dx_box = x1.wrapping_sub(x0) as u32;
+                    let dy_box = y1.wrapping_sub(y0) as u32;
                     let (ax64, ay64) = (ax as i64, ay as i64);
                     let (bx64, by64) = (bx as i64, by as i64);
                     let (cx64, cy64) = (cx as i64, cy as i64);
+                    let (abx, aby) = ((bx64 - ax64) as i128, (by64 - ay64) as i128);
+                    let (bcx, bcy) = ((cx64 - bx64) as i128, (cy64 - by64) as i128);
+                    let (cax, cay) = ((ax64 - cx64) as i128, (ay64 - cy64) as i128);
                     let mut good = true;
                     while cand != 0 {
                         let p = cand.trailing_zeros() as usize;
                         cand &= cand - 1;
-                        let qx = px[p];
-                        if qx >= x0 && qx <= x1 {
-                            let qy = py[p];
-                            if qy >= y0 && qy <= y1 && !(ax == qx && ay == qy) {
-                                let (px64, py64) = (qx as i64, qy as i64);
-                                if turn_nonneg_i64(ax64, ay64, bx64, by64, px64, py64)
-                                    && turn_nonneg_i64(bx64, by64, cx64, cy64, px64, py64)
-                                    && turn_nonneg_i64(cx64, cy64, ax64, ay64, px64, py64)
-                                {
-                                    good = false;
-                                    break;
-                                }
+                        let qx = unsafe { *px.get_unchecked(p) };
+                        let qy = unsafe { *py.get_unchecked(p) };
+                        if ((qx.wrapping_sub(x0) as u32) <= dx_box)
+                            & ((qy.wrapping_sub(y0) as u32) <= dy_box)
+                            && !(ax == qx && ay == qy)
+                        {
+                            let (px64, py64) = (qx as i64, qy as i64);
+                            if abx * ((py64 - ay64) as i128) >= aby * ((px64 - ax64) as i128)
+                                && bcx * ((py64 - by64) as i128) >= bcy * ((px64 - bx64) as i128)
+                                && cax * ((py64 - cy64) as i128) >= cay * ((px64 - cx64) as i128)
+                            {
+                                good = false;
+                                break;
                             }
                         }
                     }
@@ -2150,32 +2331,38 @@ fn try_triangulate_small_single_ring<O: TriOut>(
                     dst.write_tri(out_pos, v_of(pv), v_of(ear), v_of(nx));
                 }
                 out_pos += 3;
-                let nx_next = next[nx] as usize;
-                next[pv] = nx as u8;
-                prev[nx] = pv as u8;
+                let nx_next = unsafe { *next.get_unchecked(nx) } as usize;
+                unsafe {
+                    *next.get_unchecked_mut(pv) = nx as u8;
+                    *prev.get_unchecked_mut(nx) = pv as u8;
+                }
                 if pv == nx_next {
                     break;
                 }
-                let pv_prev = prev[pv] as usize;
+                let pv_prev = unsafe { *prev.get_unchecked(pv) } as usize;
+                let pvx = unsafe { *px.get_unchecked(pv) } as i64;
+                let pvy = unsafe { *py.get_unchecked(pv) } as i64;
+                let nxx = unsafe { *px.get_unchecked(nx) } as i64;
+                let nxy = unsafe { *py.get_unchecked(nx) } as i64;
                 if turn_nonpos_i64(
-                    px[pv_prev] as i64,
-                    py[pv_prev] as i64,
-                    px[pv] as i64,
-                    py[pv] as i64,
-                    px[nx] as i64,
-                    py[nx] as i64,
+                    unsafe { *px.get_unchecked(pv_prev) } as i64,
+                    unsafe { *py.get_unchecked(pv_prev) } as i64,
+                    pvx,
+                    pvy,
+                    nxx,
+                    nxy,
                 ) {
                     reflex_mask |= 1u64 << pv;
                 } else {
                     reflex_mask &= !(1u64 << pv);
                 }
                 if turn_nonpos_i64(
-                    px[pv] as i64,
-                    py[pv] as i64,
-                    px[nx] as i64,
-                    py[nx] as i64,
-                    px[nx_next] as i64,
-                    py[nx_next] as i64,
+                    pvx,
+                    pvy,
+                    nxx,
+                    nxy,
+                    unsafe { *px.get_unchecked(nx_next) } as i64,
+                    unsafe { *py.get_unchecked(nx_next) } as i64,
                 ) {
                     reflex_mask |= 1u64 << nx;
                 } else {
@@ -2531,11 +2718,37 @@ fn check_n3_n4_fast(x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, x3: i6
 
 const SMALL_SELF_INTERSECT_MAX: usize = 16;
 
-/// Stack-based pairwise self-intersection check for small rings (`5 <= n <= 16`)
-/// whose adjacent spikes have already been ruled out and whose default budget
-/// (`64*n + 1024`) cannot be exceeded.
+#[derive(Clone, Copy)]
+struct SweepEdge32 {
+    xmin: i32,
+    xmax: i32,
+    ymin: i32,
+    ymax: i32,
+    flags_and_idx: u32, // bit 0: ax > bx, bit 1: ay > by, bits 2..: edge idx
+}
+
+#[inline(always)]
+fn make_sweep_edge32(ax: i32, ay: i32, bx: i32, by: i32, idx: usize) -> SweepEdge32 {
+    let (xmin, xmax, fx) = if ax <= bx { (ax, bx, 0u32) } else { (bx, ax, 1u32) };
+    let (ymin, ymax, fy) = if ay <= by { (ay, by, 0u32) } else { (by, ay, 2u32) };
+    SweepEdge32 {
+        xmin,
+        xmax,
+        ymin,
+        ymax,
+        flags_and_idx: ((idx as u32) << 2) | fx | fy,
+    }
+}
+
+#[inline(always)]
+fn is_safe64_bbox(xmin: i64, xmax: i64, ymin: i64, ymax: i64) -> bool {
+    let sx = (xmax as i128 - xmin as i128) as u128;
+    let sy = (ymax as i128 - ymin as i128) as u128;
+    sx.checked_mul(sy).is_some_and(|p| p <= i64::MAX as u128)
+}
+
 #[inline]
-fn check_small_nonconvex(xs: &[i64], ys: &[i64]) -> i32 {
+fn check_small_nonconvex_impl<const SAFE64: bool>(xs: &[i64], ys: &[i64]) -> i32 {
     let n = xs.len();
     debug_assert!(n >= 5 && n <= SMALL_SELF_INTERSECT_MAX);
     let mut xmin = [0i64; SMALL_SELF_INTERSECT_MAX];
@@ -2544,10 +2757,10 @@ fn check_small_nonconvex(xs: &[i64], ys: &[i64]) -> i32 {
     let mut ymax = [0i64; SMALL_SELF_INTERSECT_MAX];
     for e in 0..n {
         let e1 = if e + 1 < n { e + 1 } else { 0 };
-        let ax = xs[e];
-        let ay = ys[e];
-        let bx = xs[e1];
-        let by = ys[e1];
+        let ax = unsafe { *xs.get_unchecked(e) };
+        let ay = unsafe { *ys.get_unchecked(e) };
+        let bx = unsafe { *xs.get_unchecked(e1) };
+        let by = unsafe { *ys.get_unchecked(e1) };
         if ax <= bx {
             xmin[e] = ax;
             xmax[e] = bx;
@@ -2568,21 +2781,39 @@ fn check_small_nonconvex(xs: &[i64], ys: &[i64]) -> i32 {
         let ex1 = xmax[e];
         let ey0 = ymin[e];
         let ey1 = ymax[e];
-        let ax = xs[e];
-        let ay = ys[e];
-        let bx = xs[e + 1];
-        let by = ys[e + 1];
+        let ax = unsafe { *xs.get_unchecked(e) };
+        let ay = unsafe { *ys.get_unchecked(e) };
+        let bx = unsafe { *xs.get_unchecked(e + 1) };
+        let by = unsafe { *ys.get_unchecked(e + 1) };
         let f_end = if e == 0 { n - 1 } else { n };
         for f in e + 2..f_end {
             if ex0 <= xmax[f] && xmin[f] <= ex1 && ey0 <= ymax[f] && ymin[f] <= ey1 {
                 let f1 = if f + 1 < n { f + 1 } else { 0 };
-                if segments_intersect_no_bbox(ax, ay, bx, by, xs[f], ys[f], xs[f1], ys[f1]) {
+                let cx = unsafe { *xs.get_unchecked(f) };
+                let cy = unsafe { *ys.get_unchecked(f) };
+                let dx = unsafe { *xs.get_unchecked(f1) };
+                let dy = unsafe { *ys.get_unchecked(f1) };
+                let hit = if SAFE64 {
+                    segments_intersect_no_bbox_safe64(ax, ay, bx, by, cx, cy, dx, dy)
+                } else {
+                    segments_intersect_no_bbox(ax, ay, bx, by, cx, cy, dx, dy)
+                };
+                if hit {
                     return 1;
                 }
             }
         }
     }
     0
+}
+
+#[inline]
+fn check_small_nonconvex(xs: &[i64], ys: &[i64], safe64: bool) -> i32 {
+    if safe64 {
+        check_small_nonconvex_impl::<true>(xs, ys)
+    } else {
+        check_small_nonconvex_impl::<false>(xs, ys)
+    }
 }
 
 #[inline]
@@ -2603,6 +2834,19 @@ fn check_ring_i64_small(xs: &[i64], ys: &[i64], budget: i64) -> Option<i32> {
             xs[0], ys[0], xs[1], ys[1], xs[2], ys[2], xs[3], ys[3],
         ));
     }
+    let mut xmin = xs[0];
+    let mut xmax = xs[0];
+    let mut ymin = ys[0];
+    let mut ymax = ys[0];
+    for i in 1..n {
+        let x = unsafe { *xs.get_unchecked(i) };
+        let y = unsafe { *ys.get_unchecked(i) };
+        xmin = xmin.min(x);
+        xmax = xmax.max(x);
+        ymin = ymin.min(y);
+        ymax = ymax.max(y);
+    }
+    let safe64 = is_safe64_bbox(xmin, xmax, ymin, ymax);
     let mut ax = xs[0];
     let mut ay = ys[0];
     let mut bx = xs[1];
@@ -2615,9 +2859,13 @@ fn check_ring_i64_small(xs: &[i64], ys: &[i64], budget: i64) -> Option<i32> {
     let mut reversals: u32 = 0;
     for e in 0..n {
         let c_idx = if e + 2 < n { e + 2 } else { e + 2 - n };
-        let cx = xs[c_idx];
-        let cy = ys[c_idx];
-        let o = orient(ax, ay, bx, by, cx, cy);
+        let cx = unsafe { *xs.get_unchecked(c_idx) };
+        let cy = unsafe { *ys.get_unchecked(c_idx) };
+        let o = if safe64 {
+            orient_safe64(ax, ay, bx, by, cx, cy)
+        } else {
+            orient(ax, ay, bx, by, cx, cy)
+        };
         if adj_spike(ax, ay, bx, by, cx, cy, o) {
             return Some(1);
         }
@@ -2638,7 +2886,7 @@ fn check_ring_i64_small(xs: &[i64], ys: &[i64], budget: i64) -> Option<i32> {
             return Some(0);
         }
         if n <= SMALL_SELF_INTERSECT_MAX {
-            return Some(check_small_nonconvex(xs, ys));
+            return Some(check_small_nonconvex(xs, ys, safe64));
         }
     }
     None
@@ -2647,7 +2895,10 @@ fn check_ring_i64_small(xs: &[i64], ys: &[i64], budget: i64) -> Option<i32> {
 struct SweepState {
     xs: Vec<i64>,
     ys: Vec<i64>,
+    xs32: Vec<i32>,
+    ys32: Vec<i32>,
     edges: Vec<SweepEdge>,
+    edges32: Vec<SweepEdge32>,
 }
 
 impl SweepState {
@@ -2655,13 +2906,15 @@ impl SweepState {
         Self {
             xs: Vec::with_capacity(64),
             ys: Vec::with_capacity(64),
+            xs32: Vec::with_capacity(64),
+            ys32: Vec::with_capacity(64),
             edges: Vec::with_capacity(32),
+            edges32: Vec::with_capacity(32),
         }
     }
 
-    /// Runs the sorted x-interval sweep on `self.edges[0..n]`.
-    /// Returns: 0 = false, 1 = true, -1 = budget exceeded (None).
-    fn run_sweep_edges(&mut self, n: usize, budget_in: i64) -> i32 {
+    #[inline(always)]
+    fn run_sweep_edges_impl<const SAFE64: bool>(&mut self, n: usize, budget_in: i64) -> i32 {
         let budget = if budget_in < 0 {
             (64 * n as i64) + 1024
         } else {
@@ -2683,38 +2936,36 @@ impl SweepState {
         }
 
         let edges = self.edges.as_slice();
+        let n_m1 = n - 1;
         let mut work: i64 = 0;
         for i in 0..n {
             let ei = unsafe { *edges.get_unchecked(i) };
             let xmax = ei.xmax;
+            let ymin_i = ei.ymin;
+            let ymax_i = ei.ymax;
             let e = ei.flags_and_idx >> 2;
+            let (ax, bx) = if (ei.flags_and_idx & 1) == 0 {
+                (ei.xmin, xmax)
+            } else {
+                (xmax, ei.xmin)
+            };
+            let (ay, by) = if (ei.flags_and_idx & 2) == 0 {
+                (ymin_i, ymax_i)
+            } else {
+                (ymax_i, ymin_i)
+            };
+            let rem = (budget - work).max(0) as usize;
+            let end = n.min((i + 1).saturating_add(rem));
             let mut j = i + 1;
-            while j < n {
+            while j < end {
                 let ej = unsafe { *edges.get_unchecked(j) };
                 if ej.xmin > xmax {
                     break;
                 }
-                work += 1;
-                if work > budget {
-                    return -1;
-                }
-                if !(ei.ymax < ej.ymin || ej.ymax < ei.ymin) {
+                if !(ymax_i < ej.ymin || ej.ymax < ymin_i) {
                     let f = ej.flags_and_idx >> 2;
-                    let adjacent = (e + 1 == f)
-                        || (f + 1 == e)
-                        || (e == 0 && f == n - 1)
-                        || (f == 0 && e == n - 1);
-                    if !adjacent {
-                        let (ax, bx) = if (ei.flags_and_idx & 1) == 0 {
-                            (ei.xmin, ei.xmax)
-                        } else {
-                            (ei.xmax, ei.xmin)
-                        };
-                        let (ay, by) = if (ei.flags_and_idx & 2) == 0 {
-                            (ei.ymin, ei.ymax)
-                        } else {
-                            (ei.ymax, ei.ymin)
-                        };
+                    let diff = e.abs_diff(f);
+                    if diff != 1 && diff != n_m1 {
                         let (cx, dx) = if (ej.flags_and_idx & 1) == 0 {
                             (ej.xmin, ej.xmax)
                         } else {
@@ -2725,15 +2976,125 @@ impl SweepState {
                         } else {
                             (ej.ymax, ej.ymin)
                         };
-                        if segments_intersect_no_bbox(ax, ay, bx, by, cx, cy, dx, dy) {
+                        let hit = if SAFE64 {
+                            segments_intersect_no_bbox_safe64(ax, ay, bx, by, cx, cy, dx, dy)
+                        } else {
+                            segments_intersect_no_bbox(ax, ay, bx, by, cx, cy, dx, dy)
+                        };
+                        if hit {
                             return 1;
                         }
                     }
                 }
                 j += 1;
             }
+            work += (j - (i + 1)) as i64;
+            if j == end && end < n && unsafe { edges.get_unchecked(end).xmin } <= xmax {
+                return -1;
+            }
         }
         0
+    }
+
+    /// Runs the sorted x-interval sweep on `self.edges[0..n]`.
+    /// Returns: 0 = false, 1 = true, -1 = budget exceeded (None).
+    fn run_sweep_edges(&mut self, n: usize, budget_in: i64, safe64: bool) -> i32 {
+        if safe64 {
+            self.run_sweep_edges_impl::<true>(n, budget_in)
+        } else {
+            self.run_sweep_edges_impl::<false>(n, budget_in)
+        }
+    }
+
+    #[inline(always)]
+    fn run_sweep_edges32_impl<const SAFE64: bool>(&mut self, n: usize, budget_in: i64) -> i32 {
+        let budget = if budget_in < 0 {
+            (64 * n as i64) + 1024
+        } else {
+            budget_in
+        };
+        if n <= 24 {
+            for i in 1..n {
+                let key = self.edges32[i];
+                let kmin = key.xmin;
+                let mut j = i;
+                while j > 0 && self.edges32[j - 1].xmin > kmin {
+                    self.edges32[j] = self.edges32[j - 1];
+                    j -= 1;
+                }
+                self.edges32[j] = key;
+            }
+        } else {
+            self.edges32.sort_unstable_by_key(|e| e.xmin);
+        }
+
+        let edges = self.edges32.as_slice();
+        let n_m1 = (n - 1) as u32;
+        let mut work: i64 = 0;
+        for i in 0..n {
+            let ei = unsafe { *edges.get_unchecked(i) };
+            let xmax = ei.xmax;
+            let ymin_i = ei.ymin;
+            let ymax_i = ei.ymax;
+            let e = ei.flags_and_idx >> 2;
+            let (ax, bx) = if (ei.flags_and_idx & 1) == 0 {
+                (ei.xmin as i64, xmax as i64)
+            } else {
+                (xmax as i64, ei.xmin as i64)
+            };
+            let (ay, by) = if (ei.flags_and_idx & 2) == 0 {
+                (ymin_i as i64, ymax_i as i64)
+            } else {
+                (ymax_i as i64, ymin_i as i64)
+            };
+            let rem = (budget - work).max(0) as usize;
+            let end = n.min((i + 1).saturating_add(rem));
+            let mut j = i + 1;
+            while j < end {
+                let ej = unsafe { *edges.get_unchecked(j) };
+                if ej.xmin > xmax {
+                    break;
+                }
+                if !(ymax_i < ej.ymin || ej.ymax < ymin_i) {
+                    let f = ej.flags_and_idx >> 2;
+                    let diff = e.abs_diff(f);
+                    if diff != 1 && diff != n_m1 {
+                        let (cx, dx) = if (ej.flags_and_idx & 1) == 0 {
+                            (ej.xmin as i64, ej.xmax as i64)
+                        } else {
+                            (ej.xmax as i64, ej.xmin as i64)
+                        };
+                        let (cy, dy) = if (ej.flags_and_idx & 2) == 0 {
+                            (ej.ymin as i64, ej.ymax as i64)
+                        } else {
+                            (ej.ymax as i64, ej.ymin as i64)
+                        };
+                        let hit = if SAFE64 {
+                            segments_intersect_no_bbox_safe64(ax, ay, bx, by, cx, cy, dx, dy)
+                        } else {
+                            segments_intersect_no_bbox(ax, ay, bx, by, cx, cy, dx, dy)
+                        };
+                        if hit {
+                            return 1;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            work += (j - (i + 1)) as i64;
+            if j == end && end < n && unsafe { edges.get_unchecked(end).xmin } <= xmax {
+                return -1;
+            }
+        }
+        0
+    }
+
+    fn run_sweep_edges32(&mut self, n: usize, budget_in: i64, safe64: bool) -> i32 {
+        if safe64 {
+            self.run_sweep_edges32_impl::<true>(n, budget_in)
+        } else {
+            self.run_sweep_edges32_impl::<false>(n, budget_in)
+        }
     }
 }
 
@@ -2931,21 +3292,29 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_tagged(
         }
     }
 
-    // Single-pass adjacent-spike + strict convexity check directly on input slices.
+    // Single-pass adjacent-spike + strict convexity + bbox check directly on input slices.
     let x_last = (xs_in[n - 1] >> 1) as i64;
     let y_last = (ys_in[n - 1] >> 1) as i64;
     let mut ax = (xs_in[0] >> 1) as i64;
     let mut ay = (ys_in[0] >> 1) as i64;
     let mut bx = (xs_in[1] >> 1) as i64;
     let mut by = (ys_in[1] >> 1) as i64;
+    let mut xmin = ax.min(bx);
+    let mut xmax = ax.max(bx);
+    let mut ymin = ay.min(by);
+    let mut ymax = ay.max(by);
     let mut prev_dir = (ax > x_last) || (ax == x_last && ay > y_last);
     let mut all_pos = true;
     let mut all_neg = true;
     let mut reversals: u32 = 0;
     for e in 0..n {
         let c_idx = if e + 2 < n { e + 2 } else { e + 2 - n };
-        let cx = (xs_in[c_idx] >> 1) as i64;
-        let cy = (ys_in[c_idx] >> 1) as i64;
+        let cx = (unsafe { *xs_in.get_unchecked(c_idx) } >> 1) as i64;
+        let cy = (unsafe { *ys_in.get_unchecked(c_idx) } >> 1) as i64;
+        xmin = xmin.min(cx);
+        xmax = xmax.max(cx);
+        ymin = ymin.min(cy);
+        ymax = ymax.max(cy);
         let o = orient(ax, ay, bx, by, cx, cy);
         if adj_spike(ax, ay, bx, by, cx, cy, o) {
             return 1;
@@ -2965,6 +3334,7 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_tagged(
     if budget < 0 && (all_pos || all_neg) && reversals == 2 {
         return 0;
     }
+    let safe64 = is_safe64_bbox(xmin, xmax, ymin, ymax);
 
     SWEEP.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -2975,15 +3345,15 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_tagged(
         let first_x = px;
         let first_y = py;
         for e in 0..n - 1 {
-            let nx = (xs_in[e + 1] >> 1) as i64;
-            let ny = (ys_in[e + 1] >> 1) as i64;
+            let nx = (unsafe { *xs_in.get_unchecked(e + 1) } >> 1) as i64;
+            let ny = (unsafe { *ys_in.get_unchecked(e + 1) } >> 1) as i64;
             st.edges.push(make_sweep_edge(px, py, nx, ny, e));
             px = nx;
             py = ny;
         }
         st.edges
             .push(make_sweep_edge(px, py, first_x, first_y, n - 1));
-        st.run_sweep_edges(n, budget)
+        st.run_sweep_edges(n, budget, safe64)
     })
 }
 
@@ -3005,12 +3375,20 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_i32(
         let mut xs_buf = [0i64; SMALL_SELF_INTERSECT_MAX + 1];
         let mut ys_buf = [0i64; SMALL_SELF_INTERSECT_MAX + 1];
         let mut n = 0usize;
+        let mut xmin = i64::MAX;
+        let mut xmax = i64::MIN;
+        let mut ymin = i64::MAX;
+        let mut ymax = i64::MIN;
         for i in 0..n0 {
             let x = xs_in[i] as i64;
             let y = ys_in[i] as i64;
             if n == 0 || xs_buf[n - 1] != x || ys_buf[n - 1] != y {
                 xs_buf[n] = x;
                 ys_buf[n] = y;
+                xmin = xmin.min(x);
+                xmax = xmax.max(x);
+                ymin = ymin.min(y);
+                ymax = ymax.max(y);
                 n += 1;
             }
         }
@@ -3020,6 +3398,7 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_i32(
         if let Some(res) = check_ring_i64_small(&xs_buf[..n], &ys_buf[..n], budget) {
             return res;
         }
+        let safe64 = is_safe64_bbox(xmin, xmax, ymin, ymax);
         return SWEEP.with(|cell| {
             let mut st = cell.borrow_mut();
             st.edges.clear();
@@ -3040,37 +3419,53 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_i32(
                 ys_buf[0],
                 n - 1,
             ));
-            st.run_sweep_edges(n, budget)
+            st.run_sweep_edges(n, budget, safe64)
         });
     }
     SWEEP.with(|cell| {
         let mut st = cell.borrow_mut();
-        st.xs.clear();
-        st.ys.clear();
+        st.xs32.clear();
+        st.ys32.clear();
+        let mut xmin = i32::MAX;
+        let mut xmax = i32::MIN;
+        let mut ymin = i32::MAX;
+        let mut ymax = i32::MIN;
         for i in 0..n0 {
-            let x = xs_in[i] as i64;
-            let y = ys_in[i] as i64;
-            let l = st.xs.len();
-            if l == 0 || st.xs[l - 1] != x || st.ys[l - 1] != y {
-                st.xs.push(x);
-                st.ys.push(y);
+            let x = unsafe { *xs_in.get_unchecked(i) };
+            let y = unsafe { *ys_in.get_unchecked(i) };
+            let l = st.xs32.len();
+            if l == 0 || st.xs32[l - 1] != x || st.ys32[l - 1] != y {
+                st.xs32.push(x);
+                st.ys32.push(y);
+                xmin = xmin.min(x);
+                xmax = xmax.max(x);
+                ymin = ymin.min(y);
+                ymax = ymax.max(y);
             }
         }
-        while st.xs.len() > 1 {
-            let last = st.xs.len() - 1;
-            if st.xs[0] == st.xs[last] && st.ys[0] == st.ys[last] {
-                st.xs.pop();
-                st.ys.pop();
+        while st.xs32.len() > 1 {
+            let last = st.xs32.len() - 1;
+            if st.xs32[0] == st.xs32[last] && st.ys32[0] == st.ys32[last] {
+                st.xs32.pop();
+                st.ys32.pop();
             } else {
                 break;
             }
         }
-        let n = st.xs.len();
+        let n = st.xs32.len();
         if n < 3 {
             return 0;
         }
         if budget < 0 && n == 3 {
-            return if orient(st.xs[0], st.ys[0], st.xs[1], st.ys[1], st.xs[2], st.ys[2]) == 0 {
+            return if orient(
+                st.xs32[0] as i64,
+                st.ys32[0] as i64,
+                st.xs32[1] as i64,
+                st.ys32[1] as i64,
+                st.xs32[2] as i64,
+                st.ys32[2] as i64,
+            ) == 0
+            {
                 1
             } else {
                 0
@@ -3078,26 +3473,38 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_i32(
         }
         if budget < 0 && n == 4 {
             return check_n3_n4_fast(
-                st.xs[0], st.ys[0], st.xs[1], st.ys[1], st.xs[2], st.ys[2], st.xs[3], st.ys[3],
+                st.xs32[0] as i64,
+                st.ys32[0] as i64,
+                st.xs32[1] as i64,
+                st.ys32[1] as i64,
+                st.xs32[2] as i64,
+                st.ys32[2] as i64,
+                st.xs32[3] as i64,
+                st.ys32[3] as i64,
             );
         }
 
+        let safe64 = is_safe64_bbox(xmin as i64, xmax as i64, ymin as i64, ymax as i64);
         // Single-pass adjacent-spike + strict convexity check.
-        let mut ax = st.xs[0];
-        let mut ay = st.ys[0];
-        let mut bx = st.xs[1];
-        let mut by = st.ys[1];
-        let x_last = st.xs[n - 1];
-        let y_last = st.ys[n - 1];
+        let mut ax = st.xs32[0] as i64;
+        let mut ay = st.ys32[0] as i64;
+        let mut bx = st.xs32[1] as i64;
+        let mut by = st.ys32[1] as i64;
+        let x_last = st.xs32[n - 1] as i64;
+        let y_last = st.ys32[n - 1] as i64;
         let mut prev_dir = (ax > x_last) || (ax == x_last && ay > y_last);
         let mut all_pos = true;
         let mut all_neg = true;
         let mut reversals: u32 = 0;
         for e in 0..n {
             let c_idx = if e + 2 < n { e + 2 } else { e + 2 - n };
-            let cx = st.xs[c_idx];
-            let cy = st.ys[c_idx];
-            let o = orient(ax, ay, bx, by, cx, cy);
+            let cx = unsafe { *st.xs32.get_unchecked(c_idx) } as i64;
+            let cy = unsafe { *st.ys32.get_unchecked(c_idx) } as i64;
+            let o = if safe64 {
+                orient_safe64(ax, ay, bx, by, cx, cy)
+            } else {
+                orient(ax, ay, bx, by, cx, cy)
+            };
             if adj_spike(ax, ay, bx, by, cx, cy, o) {
                 return 1;
             }
@@ -3117,18 +3524,60 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_i32(
             return 0;
         }
         if budget < 0 && n <= SMALL_SELF_INTERSECT_MAX {
-            return check_small_nonconvex(&st.xs[..n], &st.ys[..n]);
+            let mut xs_buf = [0i64; SMALL_SELF_INTERSECT_MAX];
+            let mut ys_buf = [0i64; SMALL_SELF_INTERSECT_MAX];
+            for i in 0..n {
+                xs_buf[i] = st.xs32[i] as i64;
+                ys_buf[i] = st.ys32[i] as i64;
+            }
+            return check_small_nonconvex(&xs_buf[..n], &ys_buf[..n], safe64);
         }
 
-        st.edges.clear();
-        st.edges.reserve(n);
-        for e in 0..n - 1 {
-            let edge = make_sweep_edge(st.xs[e], st.ys[e], st.xs[e + 1], st.ys[e + 1], e);
-            st.edges.push(edge);
+        if n < (1usize << 30) {
+            st.edges32.clear();
+            st.edges32.reserve(n);
+            for e in 0..n - 1 {
+                let edge = make_sweep_edge32(
+                    unsafe { *st.xs32.get_unchecked(e) },
+                    unsafe { *st.ys32.get_unchecked(e) },
+                    unsafe { *st.xs32.get_unchecked(e + 1) },
+                    unsafe { *st.ys32.get_unchecked(e + 1) },
+                    e,
+                );
+                st.edges32.push(edge);
+            }
+            let last_edge = make_sweep_edge32(
+                st.xs32[n - 1],
+                st.ys32[n - 1],
+                st.xs32[0],
+                st.ys32[0],
+                n - 1,
+            );
+            st.edges32.push(last_edge);
+            st.run_sweep_edges32(n, budget, safe64)
+        } else {
+            st.edges.clear();
+            st.edges.reserve(n);
+            for e in 0..n - 1 {
+                let edge = make_sweep_edge(
+                    st.xs32[e] as i64,
+                    st.ys32[e] as i64,
+                    st.xs32[e + 1] as i64,
+                    st.ys32[e + 1] as i64,
+                    e,
+                );
+                st.edges.push(edge);
+            }
+            let last_edge = make_sweep_edge(
+                st.xs32[n - 1] as i64,
+                st.ys32[n - 1] as i64,
+                st.xs32[0] as i64,
+                st.ys32[0] as i64,
+                n - 1,
+            );
+            st.edges.push(last_edge);
+            st.run_sweep_edges(n, budget, safe64)
         }
-        let last_edge = make_sweep_edge(st.xs[n - 1], st.ys[n - 1], st.xs[0], st.ys[0], n - 1);
-        st.edges.push(last_edge);
-        st.run_sweep_edges(n, budget)
     })
 }
 
@@ -3352,7 +3801,131 @@ impl SimplifyState {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn dp_scan_avx2(
+        xs: &[i32],
+        ys: &[i32],
+        a: usize,
+        b: usize,
+        ax: i64,
+        ay: i64,
+        dx: f64,
+        dy: f64,
+        d2: f64,
+        tol2: f64,
+    ) -> isize {
+        use std::arch::x86_64::*;
+        const GUARD: f64 = 1.0 - 1e-12;
+        let mut best: isize = -1;
+        let mut best_d: f64 = -1.0;
+        let mut thresh_cr2 = tol2 * d2 * GUARD;
+        let ax_v = _mm256_set1_pd(ax as f64);
+        let ay_v = _mm256_set1_pd(ay as f64);
+        let dx_v = _mm256_set1_pd(dx);
+        let dy_v = _mm256_set1_pd(dy);
+        let d2_v = _mm256_set1_pd(d2);
+        let zero_v = _mm256_setzero_pd();
+        let mut thr_v = _mm256_set1_pd(thresh_cr2);
+        let xs_ptr = xs.as_ptr();
+        let ys_ptr = ys.as_ptr();
+        let mut i = a + 1;
+        while i + 4 <= b {
+            let xv = unsafe { _mm256_cvtepi32_pd(_mm_loadu_si128(xs_ptr.add(i) as *const __m128i)) };
+            let yv = unsafe { _mm256_cvtepi32_pd(_mm_loadu_si128(ys_ptr.add(i) as *const __m128i)) };
+            let px = _mm256_sub_pd(xv, ax_v);
+            let py = _mm256_sub_pd(yv, ay_v);
+            let t = _mm256_add_pd(_mm256_mul_pd(dx_v, px), _mm256_mul_pd(dy_v, py));
+            let out_seg = _mm256_or_pd(
+                _mm256_cmp_pd::<_CMP_LE_OQ>(t, zero_v),
+                _mm256_cmp_pd::<_CMP_GE_OQ>(t, d2_v),
+            );
+            let cr = _mm256_sub_pd(_mm256_mul_pd(dx_v, py), _mm256_mul_pd(dy_v, px));
+            let cr2 = _mm256_mul_pd(cr, cr);
+            let cand = _mm256_or_pd(out_seg, _mm256_cmp_pd::<_CMP_GE_OQ>(cr2, thr_v));
+            let mut mask = _mm256_movemask_pd(cand) as u32;
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let idx = i + lane;
+                let spx = (unsafe { *xs.get_unchecked(idx) } as i64 - ax) as f64;
+                let spy = (unsafe { *ys.get_unchecked(idx) } as i64 - ay) as f64;
+                let st = dx * spx + dy * spy;
+                if st <= 0.0 {
+                    let d = spx * spx + spy * spy;
+                    if d > tol2 && d > best_d {
+                        best_d = d;
+                        best = idx as isize;
+                        thresh_cr2 = best_d * d2 * GUARD;
+                        thr_v = _mm256_set1_pd(thresh_cr2);
+                    }
+                } else if st >= d2 {
+                    let qx = spx - dx;
+                    let qy = spy - dy;
+                    let d = qx * qx + qy * qy;
+                    if d > tol2 && d > best_d {
+                        best_d = d;
+                        best = idx as isize;
+                        thresh_cr2 = best_d * d2 * GUARD;
+                        thr_v = _mm256_set1_pd(thresh_cr2);
+                    }
+                } else {
+                    let scr = dx * spy - dy * spx;
+                    let scr2 = scr * scr;
+                    if scr2 >= thresh_cr2 {
+                        let d = scr2 / d2;
+                        if d > tol2 && d > best_d {
+                            best_d = d;
+                            best = idx as isize;
+                            thresh_cr2 = best_d * d2 * GUARD;
+                            thr_v = _mm256_set1_pd(thresh_cr2);
+                        }
+                    }
+                }
+            }
+            i += 4;
+        }
+        while i < b {
+            let spx = (unsafe { *xs.get_unchecked(i) } as i64 - ax) as f64;
+            let spy = (unsafe { *ys.get_unchecked(i) } as i64 - ay) as f64;
+            let st = dx * spx + dy * spy;
+            if st <= 0.0 {
+                let d = spx * spx + spy * spy;
+                if d > tol2 && d > best_d {
+                    best_d = d;
+                    best = i as isize;
+                    thresh_cr2 = best_d * d2 * GUARD;
+                }
+            } else if st >= d2 {
+                let qx = spx - dx;
+                let qy = spy - dy;
+                let d = qx * qx + qy * qy;
+                if d > tol2 && d > best_d {
+                    best_d = d;
+                    best = i as isize;
+                    thresh_cr2 = best_d * d2 * GUARD;
+                }
+            } else {
+                let scr = dx * spy - dy * spx;
+                let scr2 = scr * scr;
+                if scr2 >= thresh_cr2 {
+                    let d = scr2 / d2;
+                    if d > tol2 && d > best_d {
+                        best_d = d;
+                        best = i as isize;
+                        thresh_cr2 = best_d * d2 * GUARD;
+                    }
+                }
+            }
+            i += 1;
+        }
+        best
+    }
+
     fn dp(&mut self, tol2: f64, xs: &[i32], ys: &[i32], n_wrap: usize, i0: usize, i1: usize) {
+        debug_assert!(i1 <= n_wrap && i1 <= xs.len());
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
         self.stack.clear();
         self.stack.push((i0, i1));
         while let Some((a, b)) = self.stack.pop() {
@@ -3371,9 +3944,8 @@ impl SimplifyState {
                 let d2 = dx * dx + dy * dy;
                 if d2 == 0.0 {
                     for i in (a + 1)..b {
-                        let ii = if i == n_wrap { 0 } else { i };
-                        let px = (unsafe { *xs.get_unchecked(ii) } as i64 - ax) as f64;
-                        let py = (unsafe { *ys.get_unchecked(ii) } as i64 - ay) as f64;
+                        let px = (unsafe { *xs.get_unchecked(i) } as i64 - ax) as f64;
+                        let py = (unsafe { *ys.get_unchecked(i) } as i64 - ay) as f64;
                         let d = px * px + py * py;
                         if d > tol2 && d > best_d {
                             best_d = d;
@@ -3381,41 +3953,51 @@ impl SimplifyState {
                         }
                     }
                 } else {
-                    // Guarded fdiv: skip cr*cr/d2 whenever cr*cr is strictly below
-                    // (1 - 1e-12) * max(tol2, best_d) * d2; exact fdiv on candidates
-                    // preserves 100% IEEE-754 bit-exact winner selection.
-                    const GUARD: f64 = 1.0 - 1e-12;
-                    let mut thresh_cr2 = tol2 * d2 * GUARD;
-                    for i in (a + 1)..b {
-                        let ii = if i == n_wrap { 0 } else { i };
-                        let px = (unsafe { *xs.get_unchecked(ii) } as i64 - ax) as f64;
-                        let py = (unsafe { *ys.get_unchecked(ii) } as i64 - ay) as f64;
-                        let t = dx * px + dy * py;
-                        if t <= 0.0 {
-                            let d = px * px + py * py;
-                            if d > tol2 && d > best_d {
-                                best_d = d;
-                                best = i as isize;
-                                thresh_cr2 = best_d * d2 * GUARD;
-                            }
-                        } else if t >= d2 {
-                            let qx = px - dx;
-                            let qy = py - dy;
-                            let d = qx * qx + qy * qy;
-                            if d > tol2 && d > best_d {
-                                best_d = d;
-                                best = i as isize;
-                                thresh_cr2 = best_d * d2 * GUARD;
-                            }
-                        } else {
-                            let cr = dx * py - dy * px;
-                            let cr2 = cr * cr;
-                            if cr2 >= thresh_cr2 {
-                                let d = cr2 / d2;
+                    #[cfg(target_arch = "x86_64")]
+                    let did_avx2 = if use_avx2 && b - (a + 1) >= 8 {
+                        best = unsafe { Self::dp_scan_avx2(xs, ys, a, b, ax, ay, dx, dy, d2, tol2) };
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let did_avx2 = false;
+                    if !did_avx2 {
+                        // Guarded fdiv: skip cr*cr/d2 whenever cr*cr is strictly below
+                        // (1 - 1e-12) * max(tol2, best_d) * d2; exact fdiv on candidates
+                        // preserves 100% IEEE-754 bit-exact winner selection.
+                        const GUARD: f64 = 1.0 - 1e-12;
+                        let mut thresh_cr2 = tol2 * d2 * GUARD;
+                        for i in (a + 1)..b {
+                            let px = (unsafe { *xs.get_unchecked(i) } as i64 - ax) as f64;
+                            let py = (unsafe { *ys.get_unchecked(i) } as i64 - ay) as f64;
+                            let t = dx * px + dy * py;
+                            if t <= 0.0 {
+                                let d = px * px + py * py;
                                 if d > tol2 && d > best_d {
                                     best_d = d;
                                     best = i as isize;
                                     thresh_cr2 = best_d * d2 * GUARD;
+                                }
+                            } else if t >= d2 {
+                                let qx = px - dx;
+                                let qy = py - dy;
+                                let d = qx * qx + qy * qy;
+                                if d > tol2 && d > best_d {
+                                    best_d = d;
+                                    best = i as isize;
+                                    thresh_cr2 = best_d * d2 * GUARD;
+                                }
+                            } else {
+                                let cr = dx * py - dy * px;
+                                let cr2 = cr * cr;
+                                if cr2 >= thresh_cr2 {
+                                    let d = cr2 / d2;
+                                    if d > tol2 && d > best_d {
+                                        best_d = d;
+                                        best = i as isize;
+                                        thresh_cr2 = best_d * d2 * GUARD;
+                                    }
                                 }
                             }
                         }
@@ -3423,8 +4005,7 @@ impl SimplifyState {
                 }
             } else {
                 for i in (a + 1)..b {
-                    let ii = if i == n_wrap { 0 } else { i };
-                    let d = Self::badness(tol2, xs, ys, ii, ia, ib);
+                    let d = Self::badness(tol2, xs, ys, i, ia, ib);
                     if d > best_d {
                         best_d = d;
                         best = i as isize;
@@ -8483,7 +9064,7 @@ mod small_self_intersect_tests {
                         st.edges
                             .push(make_sweep_edge(st.xs[e], st.ys[e], st.xs[e1], st.ys[e1], e));
                     }
-                    st.run_sweep_edges(m, -1)
+                    st.run_sweep_edges(m, -1, false)
                 }
             };
             let got_i32 = unsafe {

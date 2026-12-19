@@ -210,7 +210,8 @@ module Writer = struct
   }
 
   let start ?def ?(row_group_size = Table_file.default_row_group_size)
-      ?(trusted_unique = []) ~sorted_by ~unique db name columns =
+      ?(trusted_order = false) ?(trusted_unique = []) ~sorted_by ~unique db name
+      columns =
     let target = table_dir db name in
     (* Tables do not nest: replacing one moves its whole directory. *)
     let segments = String.split_on_char '/' name in
@@ -240,8 +241,8 @@ module Writer = struct
     Unix.mkdir tmp 0o755;
     let file =
       try
-        Table_file.create ~trusted_unique ~dir:tmp ~name ~dict:(dict db)
-          ~columns ~sorted_by ~unique ~row_group_size
+        Table_file.create ~trusted_order ~trusted_unique ~dir:tmp ~name
+          ~dict:(dict db) ~columns ~sorted_by ~unique ~row_group_size
       with e ->
         remove_tree tmp;
         raise e
@@ -250,8 +251,8 @@ module Writer = struct
 
   let create_columns = start ?def:None
 
-  let create ?(sorted_by = Exprs.[]) ?(unique = Exprs.[]) ?row_group_size db
-      name def =
+  let create ?(sorted_by = Exprs.[]) ?(unique = Exprs.[])
+      ?(trusted_order = false) ?row_group_size db name def =
     let what = "Db.Writer.create " ^ name in
     let sorted_by =
       Table.key_positions ~what:(what ^ " ~sorted_by") def sorted_by
@@ -261,7 +262,8 @@ module Writer = struct
       | [] -> []
       | key -> [ key ]
     in
-    start ~def ?row_group_size ~sorted_by ~unique db name (Table.declared def)
+    start ~def ?row_group_size ~trusted_order ~sorted_by ~unique db name
+      (Table.declared def)
 
   let check_open w =
     match w.state with

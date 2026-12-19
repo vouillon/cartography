@@ -232,6 +232,8 @@ let write_chunk t (cols : Column.any array) =
 external malloc_trim : unit -> bool = "osmng_malloc_trim"
 
 let spill_trim_counter = Atomic.make 0
+let on_spill_hook : (unit -> unit) Atomic.t = Atomic.make ignore
+let set_on_spill f = Atomic.set on_spill_hook f
 
 (* Moves the chunks held in memory to disk, freeing their reservation. When several
    pieces are spilled on the calling domain, encodes their pages in parallel across the
@@ -291,6 +293,9 @@ let spill t =
     else List.iter (write_chunk t) chunks;
     Scratch.release t.scratch t.mem_bytes;
     t.mem_bytes <- 0;
+    (* Re-tune GC custom-memory pacing if OCaml heap grew mid-query so dead
+       Bigarrays do not overshoot the budget. *)
+    (Atomic.get on_spill_hook) ();
     match Settings.memory () with
     | Some m
       when Budget.available () < m / 4
@@ -459,6 +464,29 @@ let read_columns t i positions =
       else
         let cols = t.mem_arr.(i - disk) in
         Array.map (fun j -> cols.(j)) positions
+
+let advise_before t chunk last_byte =
+  if chunk > 0 then
+    match t.disk with
+    | Some d when d.bytes >= 64 lsl 20 && chunk <= d.count -> (
+        match d.words with
+        | Some w ->
+            let meta = Array.unsafe_get d.chunks_arr (chunk - 1) in
+            let k = Array.length meta.offsets in
+            if k > 0 then begin
+              let end_byte =
+                (Array.unsafe_get meta.offsets (k - 1)
+                + Array.unsafe_get meta.word_lens (k - 1))
+                lsl 3
+              in
+              if end_byte - !last_byte >= 16 lsl 20 then begin
+                Engine_buffer.madvise_dontneed w !last_byte
+                  (end_byte - !last_byte);
+                last_byte := end_byte
+              end
+            end
+        | None -> ())
+    | _ -> ()
 
 let iter t f =
   let n = chunk_count t in

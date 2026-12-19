@@ -32,6 +32,10 @@ val find_batch :
 val length : t -> int
 val bytes : t -> int
 
+val free : t -> unit
+(** Immediately frees the off-heap buffers backing the index. Caller must not
+    probe the index afterwards. *)
+
 val build_chunks : ?unique:bool -> int Column.t array -> t
 (** The same over the rows of several chunks, numbered in order across them. *)
 
