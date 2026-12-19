@@ -20,8 +20,7 @@ export function inspect(path) {
     const h = new DataView(range(fd,0,64).buffer);
     const data = Number(h.getBigUint64(32,true));
     assert.equal(data + Number(h.getBigUint64(40,true)), size);
-    // The hashless legacy reader requires the entire pack.
-    const bytes = range(fd, 0, h.getUint8(13) === 0 ? size : data);
+    const bytes = range(fd, 0, data);
     return {size,bytes};
   } finally {
     closeSync(fd);

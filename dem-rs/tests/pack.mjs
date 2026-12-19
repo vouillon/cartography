@@ -31,10 +31,8 @@ function checkAnchors(tile) {
 function read(b) {
   const {tiles, blobs, whole} = directory(b.buffer);
   assert(whole);
-  if (b[13] & 2) {
-    const prefix = b.slice(0, new DataView(b.buffer).getUint32(32, true));
-    assert.deepEqual(directory(prefix.buffer).blobs, blobs);
-  }
+  const prefix = b.slice(0, Number(new DataView(b.buffer).getBigUint64(32, true)));
+  assert.deepEqual(directory(prefix.buffer).blobs, blobs);
   const slices = blobs.map(({offset, len, key}) => {
     const blob = b.subarray(offset, offset+len);
     if (key) assert.equal(key, 's' + createHash('sha256').update(blob).digest('hex').slice(0, 32));
@@ -112,9 +110,9 @@ for (const a of tiles) {
 assert(edges > 0, 'expected at least one pair of adjacent non-flat tiles');
 assert.throws(() => read(bytes.slice(0, -1)));
 const header = new DataView(bytes.buffer);
-const pages = header.getUint16(14, true);
-const corrupt = [0, 9, 13, 14, 32, 48, 64, header.getUint32(24, true)+4, header.getUint32(32, true)];
-if (pages > 1) corrupt.push(80, 84, 88, 92);
+const pages = header.getUint32(16, true);
+const corrupt = [0, 9, 13, 14, 16, 20, 32, 48, 64, Number(header.getBigUint64(24, true)) + 4, Number(header.getBigUint64(32, true))];
+if (pages > 1) corrupt.push(96, 100, 104, 108);
 for (const index of corrupt) {
   const bad = bytes.slice();
   bad[index] ^= 0xff;

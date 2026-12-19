@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 import numpy as np
-from osgeo import gdal
+from osgeo import gdal, osr
 
 from build import WARP_PAD, common_edges, encoded_tiles, plan_steps, reduce_axis, window_reader
 from dempack import region_bounds, tile_id, write_archive
@@ -71,7 +71,7 @@ def masked_steps(a, weight, z):
     steps = plan_steps(a, "rough", z=z)
     minimum = weight.reshape(4, 65, 4, 65).min(axis=(1, 3))
     steps[minimum < 1] = 0.25
-    if np.ptp(a) < 8191 and np.any(minimum == 0):
+    if np.ptp(a) < 8188 and np.any(minimum == 0):
         steps[minimum == 0] = 0.125
         # The block format holds at most three doublings from the finest grid.
         np.minimum(steps, 1., out=steps)
@@ -90,7 +90,7 @@ def patch(read, first, hi, x, y, width, encoder=None):
     crop = np.s_[radius:-radius, radius:-radius]
     weight = feather(valid, radius, encoder)[crop]
     mass = valid[crop].astype(np.float32)
-    numerator = np.where(valid[crop], source[crop], 0.)
+    numerator = np.where(valid[crop], source[crop], np.float32(0.))
     for z in range(hi, first-1, -1):
         for j in range(scale):
             for i in range(scale):
@@ -139,7 +139,7 @@ def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False,
                 if xyz[0] == first:
                     # Even an empty tile can supply a parent's filter margins.
                     fields = np.stack((num, mass, w))
-                if w[2:258, 2:258].any():
+                if w[1:, 1:].any():
                     covered = True
                 elif sparse:
                     continue
@@ -164,10 +164,10 @@ def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False,
                             result = plan_patch(read, x, y)
                         present, inputs, tiles = result
                         covered |= present
-                        components.write(inputs.tobytes())
+                        components.write(inputs.astype("<f4", copy=False).tobytes())
                         for xyz, a, step in tiles:
                             steps[xyz] = step
-                            samples.write(a.tobytes())
+                            samples.write(a.astype("<f4", copy=False).tobytes())
             if not covered:
                 raise ValueError("no valid detail in the requested region")
 
@@ -175,7 +175,7 @@ def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False,
             def fields(i, j):
                 size = 3*260*260*4
                 components.seek(((j-top)*(right-left)+i-left)*size)
-                return np.frombuffer(components.read(size), np.float32).reshape(3, 260, 260)
+                return np.frombuffer(components.read(size), "<f4").reshape(3, 260, 260)
 
             def override(z, x, y):
                 scale = 1 << (first-z)
@@ -209,7 +209,7 @@ def build(base, sources, out, bbox, levels, hi, width, encoder, *, sparse=False,
                             yield (z, x, y), a, np.array([[0.25]])
             samples.seek(0)
             for xyz, plan in steps.items():
-                a = np.frombuffer(samples.read(260*260*4), np.float32).reshape(260, 260)
+                a = np.frombuffer(samples.read(260*260*4), "<f4").reshape(260, 260)
                 yield xyz, common_edges(a, xyz, steps), plan
 
         tmp = Path(scratch)/out.name
@@ -242,10 +242,14 @@ def main():
     parser.add_argument("--feather", type=int, default=24, help="gap fade in first-detail texels (1–32)")
     args = parser.parse_args()
     gdal.UseExceptions()
+    osr.UseExceptions()
     target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).parent/"target"))
+    encoder = target/"release"/"dem"
+    if not encoder.is_file():
+        parser.error("first run cargo build --offline --release --manifest-path dem-rs/Cargo.toml")
     try:
         build(args.base, args.sources, args.out, args.bbox, args.levels, args.max_zoom,
-              args.feather, target/"release"/"dem", sparse=args.sparse,
+              args.feather, encoder, sparse=args.sparse,
               jobs=args.jobs, warp_jobs=args.warp_jobs, shard_dir=args.shard_dir)
     except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

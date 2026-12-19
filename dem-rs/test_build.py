@@ -14,9 +14,9 @@ from osgeo import gdal
 
 import shards
 from build import (WORLD, WARP_PAD, ShardCache, archive, build_region, common_edges,
-                   glo30_grid, gradient_squared, hybrid_steps, mosaic, plan_steps, planned_tiles,
-                   read_blocks, region_bounds, stage_grid, tile_id, tiles, vertical_step, window_reader,
-                   write_archive)
+                   glo30_grid, gradient_squared, hybrid_steps, mosaic, parameters, plan_steps,
+                   planned_tiles, read_blocks, region_bounds, stage_grid, tile_id, tiles,
+                   vertical_step, window_reader, write_archive)
 from compare import contour_bands, lowland_steps, shape, spline
 
 
@@ -359,6 +359,35 @@ class Builder(unittest.TestCase):
                     # Compare on the stored grid. GDAL approximates the Lanczos kernel.
                     np.testing.assert_array_equal(np.rint(tile * 4), expected * 4)
 
+    def test_clamped_lanczos_no_coastal_ringing(self):
+        # A 200 m cliff plunging into 0 m sea, upsampled 2x to z10.
+        # Clamped Lanczos must not ring below 0 m or overshoot above 200 m,
+        # and must stay bit-exact across warp_jobs and window splits.
+        gdal.UseExceptions()
+        path = "/vsimem/cliff.tif"
+        raster = gdal.GetDriverByName("GTiff").Create(path, 600, 600, 1, gdal.GDT_Float32)
+        step = 2 * WORLD / (256 * 2**10)
+        raster.SetGeoTransform((-300*step, step, 0, 300*step, 0, -step))
+        raster.SetProjection("EPSG:3857")
+        data = np.zeros((600, 600), dtype=np.float32)
+        data[:, 300:] = 200.
+        raster.GetRasterBand(1).WriteArray(data)
+        raster = None
+        try:
+            ref = dict(tiles([path], (-0.01, -0.01, 0.01, 0.01), 9, 10, warp_jobs=1))
+            with patch("build.MAX_SAMPLES", 600**2):
+                split = dict(tiles([path], (-0.01, -0.01, 0.01, 0.01), 9, 10, warp_jobs=2))
+            self.assertEqual(ref.keys(), split.keys())
+            for key, grid in ref.items():
+                np.testing.assert_array_equal(grid, split[key])
+                self.assertGreaterEqual(float(grid.min()), 0.)
+                self.assertLessEqual(float(grid.max()), 200.)
+            # Pure sea west of the cliff stays flat 0 m rather than ringing.
+            west = ref[10, 511, 511]
+            np.testing.assert_array_equal(west[:, :-8], 0.)
+        finally:
+            gdal.Unlink(path)
+
     def test_staged_pyramid(self):
         # Force two stages on a small pyramid and compare every float32
         # sample with a single reduction of the entire region. Missing
@@ -584,37 +613,40 @@ class Builder(unittest.TestCase):
 
     def test_pages(self):
         blob = bytes([0xd1, 0x40]) + bytes(50)
-        pack = archive([(i*2, blob) for i in range(513)], 0, 5)
-        self.assertEqual(struct.unpack_from("<H", pack, 14), (3,))
-        self.assertEqual(struct.unpack_from("<II", pack, 48), (513, 1))
-        self.assertEqual(struct.unpack_from("<IIII", pack, 80), (512, 4096, 4096, 256))
-        self.assertEqual(struct.unpack_from("<IIII", pack, 96), (1024, 8192, 16, 1))
-        self.assertEqual(pack[120:128], pack[120+8192:128+8192])
-        self.assertEqual(pack[112+513*16+16:], blob)
+        pack = archive([(i*2, blob) for i in range(2049)], 0, 6)
+        self.assertEqual(pack[:8], b"DEMPACK2")
+        self.assertEqual(struct.unpack_from("<BHII", pack, 13), (0, 1024, 3, 2049))
+        self.assertEqual(struct.unpack_from("<II", pack, 48), (2049, 1))
+        self.assertEqual(struct.unpack_from("<IIII", pack, 64), (0, 2047, 0, 1024))
+        self.assertEqual(struct.unpack_from("<IIII", pack, 96), (2048, 4095, 1024, 1024))
+        self.assertEqual(struct.unpack_from("<IIII", pack, 128), (4096, 4097, 2048, 1))
+        leaves, start = struct.unpack_from("<QQ", pack, 24)
+        self.assertEqual(leaves, 64 + 3*32)
+        self.assertEqual(start, leaves + 2049*36)
+        self.assertEqual(pack[start:], blob)
 
     def test_paged_directory(self):
         a = bytes([0xd1, 0x40]) + bytes(18)
         b = a[:-1] + b"b"
         flat = struct.pack("<BB6xf8x", 0xd1, 0x41, -5.0)
-        records = [(i, (a, b)[i % 2]) for i in range(16384)]
-        self.assertEqual(archive(records, 0, 7)[13], 2)
+        records = [(i, (a, b)[i % 2]) for i in range(2048)]
         records[255] = (255, flat)
         # Last two entries are the same payload. Keep them disjoint to
         # exercise a final one-record leaf referencing a previous blob.
-        records.append((16386, b))
-        pack = archive(reversed(records), 0, 7)
-        self.assertEqual(struct.unpack_from("<BH", pack, 13), (6, 65))
-        self.assertEqual(struct.unpack_from("<II", pack, 48), (16385, 2))
+        records.append((2050, b))
+        pack = archive(reversed(records), 0, 6)
+        self.assertEqual(struct.unpack_from("<BHII", pack, 13), (0, 1024, 3, 2049))
+        self.assertEqual(struct.unpack_from("<II", pack, 48), (2049, 2))
         leaves, start = struct.unpack_from("<QQ", pack, 24)
-        self.assertEqual(leaves, 64+65*32)
-        self.assertEqual(start, leaves+16385*36)
+        self.assertEqual(leaves, 64+3*32)
+        self.assertEqual(start, leaves+2049*36)
         self.assertEqual(pack[start:], a+b)
-        for i in range(65):
-            first, stop, offset, length, digest = struct.unpack_from("<IIII16s", pack, 64+i*32)
-            rows = records[i*256:i*256+256]
+        for i in range(3):
+            first, stop, run_offset, run_count, digest = struct.unpack_from("<IIII16s", pack, 64+i*32)
+            rows = records[i*1024:i*1024+1024]
             self.assertEqual((first, stop), (rows[0][0], rows[-1][0]+1))
-            self.assertEqual((offset, length), (i*256*36, len(rows)*36))
-            page = pack[leaves+offset:leaves+offset+length]
+            self.assertEqual((run_offset, run_count), (i*1024, len(rows)))
+            page = pack[leaves+run_offset*36:leaves+(run_offset+run_count)*36]
             self.assertEqual(digest, hashlib.sha256(page).digest()[:16])
             for (key, blob), row in zip(rows, struct.iter_unpack("<IIQI16s", page), strict=True):
                 if blob == flat:
@@ -635,16 +667,20 @@ class Builder(unittest.TestCase):
         write_archive(out, iter(records), 1, 2)
         pack = out.getvalue()
         self.assertEqual(struct.unpack_from("<II", pack, 48), (6, 3))
-        self.assertEqual(struct.unpack_from("<IIII", pack, 64), (1, 0, 64, 4))
+        self.assertEqual(struct.unpack_from("<IIII", pack, 64), (1, 7, 0, 4))
+        leaves, start = struct.unpack_from("<QQ", pack, 24)
+        self.assertEqual((leaves, start), (96, 96 + 4*36))
         ref = len(a) << 44
-        self.assertEqual(list(struct.iter_unpack("<IIQ", pack[80:144])),
-                         [(1, 2, ref), (3, 2, ref+len(a)), (5, 1, ref), (6, 1, ref+2*len(a))])
-        self.assertEqual(pack[144:192], b"".join(hashlib.sha256(v).digest()[:16] for v in (a, b, c)))
-        self.assertEqual(pack[192:], a+b+c)
+        digests = [hashlib.sha256(v).digest()[:16] for v in (a, b, c)]
+        self.assertEqual(
+            list(struct.iter_unpack("<IIQI16s", pack[leaves:start])),
+            [(1, 2, ref, 0, digests[0]), (3, 2, ref+len(a), 1, digests[1]),
+             (5, 1, ref, 0, digests[0]), (6, 1, ref+2*len(a), 2, digests[2])])
+        self.assertEqual(pack[start:], a+b+c)
         # Even equal store keys cannot merge distinct bytes.
         with patch("dempack.hashlib.sha256") as digest:
             digest.return_value.digest.return_value = bytes(32)
-            self.assertEqual(archive(records, 1, 2)[192:], a+b+c)
+            self.assertEqual(archive(records, 1, 2)[start:], a+b+c)
         with self.assertRaisesRegex(ValueError, "duplicate DEM tile"):
             archive([(1, a), (1, b)], 1, 1)
 
@@ -669,14 +705,33 @@ class Builder(unittest.TestCase):
         flat = bytes([0xd1, 0x41]) + bytes(6) + struct.pack("<f", -10.5) + bytes(8)
         blob = bytes([0xd1, 0x40]) + bytes(50)
         pack = archive([(4, blob), (2, flat), (3, flat), (1, blob)], 1, 1)
+        self.assertEqual(pack[:8], b"DEMPACK2")
+        self.assertEqual(struct.unpack_from("<BHII", pack, 13), (0, 1024, 1, 3))
         self.assertEqual(struct.unpack_from("<II", pack, 48), (4, 1))
-        self.assertEqual(struct.unpack_from("<IIII", pack, 64), (1, 0, 48, 3))
-        self.assertEqual(struct.unpack_from("<IIfI", pack, 96), (2, 2, -10.5, 1 << 31))
-        self.assertEqual(pack[88:96], pack[120:128])
-        self.assertEqual(pack[13], 2)
-        self.assertEqual(struct.unpack_from("<Q", pack, 32), (144,))
-        self.assertEqual(pack[128:144], hashlib.sha256(blob).digest()[:16])
-        self.assertEqual(pack[144:], blob)
+        self.assertEqual(struct.unpack_from("<IIII", pack, 64), (1, 5, 0, 3))
+        leaves, start = struct.unpack_from("<QQ", pack, 24)
+        self.assertEqual((leaves, start), (96, 96 + 3*36))
+        rows = list(struct.iter_unpack("<IIQI16s", pack[leaves:start]))
+        self.assertEqual(rows[0][2], rows[2][2])
+        self.assertEqual(rows[0][4], hashlib.sha256(blob).digest()[:16])
+        self.assertEqual(rows[1], (2, 2, (1 << 63) | int.from_bytes(flat[8:12], "little"), 0, bytes(16)))
+        self.assertEqual(pack[start:], blob)
+
+    def test_bounds_parameters_and_empty_archive(self):
+        with self.assertRaisesRegex(ValueError, "bounds"):
+            region_bounds((-180, -85.0511287799, 180, 85.0511287799), 10, 12)
+        with self.assertRaisesRegex(ValueError, "empty"):
+            archive([], 0, 0)
+        bad_steps = [
+            np.array([0.25, 0.25]),
+            np.array([[0.]]),
+            np.full((4, 4), 0.25) * np.eye(4, dtype=float),
+            np.array([[0.25, 0.75, 0.25, 0.25]] * 4),
+            np.array([[0.125, 2., 0.25, 0.25]] * 4),
+        ]
+        for steps in bad_steps:
+            with self.assertRaises(ValueError):
+                parameters(steps)
 
 
 if __name__ == "__main__":

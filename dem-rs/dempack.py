@@ -1,4 +1,4 @@
-"""Shared Web Mercator tile addressing and DEMPACK1 assembly."""
+"""Shared Web Mercator tile addressing and DEMPACK2 assembly."""
 
 import hashlib
 import io
@@ -7,10 +7,10 @@ import os
 import struct
 import tempfile
 
-HEADER = struct.Struct("<8sBBHBBHQQQQIIQ")
-PAGE = 256
-RESIDENT_LIMIT = 16384
-LIMIT = 65535 * PAGE  # u16 root count, at most one run per tile
+HEADER = struct.Struct("<8sBBHBBHIIQQQIIQ")
+PAGE = 1024
+LIMIT = (4**16 - 1) // 3  # all possible z0..z15 Web Mercator tiles (< 2^32)
+MAX_LAT = math.degrees(math.atan(math.sinh(math.pi)))
 
 
 def tile_id(z, x, y):
@@ -40,7 +40,7 @@ def extent(bbox, z):
 
 def region_bounds(bbox, lo, hi):
     w, s, e, n = bbox
-    if not (-180 <= w < e <= 180 and -85.05112878 < s < n < 85.05112878):
+    if not (-180 <= w < e <= 180 and -MAX_LAT < s < n < MAX_LAT):
         raise ValueError("invalid Web Mercator bounds")
     if not 0 <= lo <= hi <= 15:
         raise ValueError("expected 0 <= min-zoom <= max-zoom <= 15")
@@ -80,12 +80,13 @@ def stage_tiles(data, blobs):
     return index
 
 
-def directory_layout(count, runs, unique):
+def directory_layout(runs, page_size=None):
     """Return the number of pages and the starts of the leaves and payloads."""
-    pages = (runs+PAGE-1)//PAGE
-    paged = count > RESIDENT_LIMIT
-    leaves = HEADER.size + pages * (32 if paged else 16)
-    start = leaves + (runs*36 if paged else (runs+unique)*16)
+    if page_size is None:
+        page_size = PAGE
+    pages = (runs+page_size-1)//page_size
+    leaves = HEADER.size + pages * 32
+    start = leaves + runs * 36
     return pages, leaves, start
 
 
@@ -100,20 +101,15 @@ def footprint_field(bounds, hi):
 
 
 def write_directory(out, lo, hi, count, entries, hashes, length, footprint=None):
-    """Keep small packs compatible. Larger packs have independently verifiable leaves."""
-    pages, leaves, start = directory_layout(count, len(entries), len(hashes)//16)
-    paged = count > RESIDENT_LIMIT
-    out.write(HEADER.pack(b"DEMPACK1", lo, hi, 256, 2, 6 if paged else 2,
-                          pages, 64, leaves, start, length, count, len(hashes)//16,
+    """Write a unified paged DEMPACK2 directory with self-verifying leaves."""
+    if not count or not entries:
+        raise ValueError("empty DEM pack")
+    page_size = PAGE
+    runs = len(entries)
+    pages, leaves, start = directory_layout(runs, page_size)
+    out.write(HEADER.pack(b"DEMPACK2", lo, hi, 256, 2, 0, page_size,
+                          pages, runs, leaves, start, length, count, len(hashes)//16,
                           footprint_field(footprint, hi)))
-    if not paged:
-        for i in range(0, len(entries), PAGE):
-            n = min(PAGE, len(entries)-i)
-            out.write(struct.pack("<IIII", entries[i][0], i*16, n*16, n))
-        for key, run, ref, _ in entries:
-            out.write(struct.pack("<IIQ", key, run, ref))
-        out.write(hashes)
-        return
 
     # Each leaf carries the global blob index and content key, including
     # references to payloads first encountered in a different leaf.
@@ -124,18 +120,18 @@ def write_directory(out, lo, hi, count, entries, hashes, length, footprint=None)
             buf.extend(struct.pack("<IIQI16s", key, run, ref, index or 0, digest))
         return buf
 
-    for i in range(0, len(entries), PAGE):
-        rows = entries[i:i+PAGE]
+    for i in range(0, runs, page_size):
+        rows = entries[i:i+page_size]
         buf = leaf(rows)
         end = rows[-1][0] + rows[-1][1]
-        out.write(struct.pack("<IIII16s", rows[0][0], end, i*36, len(buf),
+        out.write(struct.pack("<IIII16s", rows[0][0], end, i, len(rows),
                               hashlib.sha256(buf).digest()[:16]))
-    for i in range(0, len(entries), PAGE):
-        out.write(leaf(entries[i:i+PAGE]))
+    for i in range(0, runs, page_size):
+        out.write(leaf(entries[i:i+page_size]))
 
 
 def write_archive(out, blobs, lo, hi, *, scratch=None, footprint=None):
-    """Assemble DEMPACK1 in Hilbert order from a single pass over arbitrary input."""
+    """Assemble DEMPACK2 in Hilbert order from a single pass over arbitrary input."""
     with tempfile.TemporaryFile(dir=scratch) as data:
         index = stage_tiles(data, blobs)
         write_indexed(out, data, index, lo, hi, footprint=footprint)
@@ -176,6 +172,8 @@ class Layout:
 
 def write_indexed(out, data, index, lo, hi, *, verify=False, footprint=None):
     """Copy unique payloads from a staging file or an existing pack."""
+    if not index:
+        raise ValueError("empty DEM pack")
     layout = Layout()
     for key in sorted(index):
         layout.add(key, index[key])

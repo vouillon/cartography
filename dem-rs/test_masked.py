@@ -149,3 +149,32 @@ class Masked(unittest.TestCase):
         self.assertEqual(steps[1, 2], 0.125)
         self.assertEqual(steps[1, 1], 0.25)
         self.assertEqual(np.count_nonzero(steps == 0.125), 1)
+        # Near the u16 span limit, keep 0.25 m so base alignment and block rounding cannot overflow.
+        y, x = np.indices((260, 260), dtype=np.float32)
+        steep = np.full((260, 260), 0.875, dtype=np.float32)
+        steep[:, 195:] = 0.875 + (x[:, 195:] - 195) * 120.
+        steep[0, 259] = 8191.775
+        self.assertEqual(masked_steps(steep, w, 15)[1, 2], 0.25)
+
+    def test_sparse_retains_tile_with_east_spline_support(self):
+        # Valid data starts at u=256 (index 258 of tile 1/0/0, index 2 of tile 1/1/0).
+        # The west tile's rendered cubic B-spline reads indices 258 and 259, so it must stay.
+        def read(x, y, w, h):
+            u = np.arange(w)+x-WARP_PAD
+            v = np.arange(h)[:, None]+y-WARP_PAD
+            return np.where((u >= 256) & (v >= 100) & (v < 150), 10., np.nan).astype(np.float32)
+
+        with tempfile.TemporaryDirectory() as folder:
+            base, out = (Path(folder)/p for p in ("base", "out"))
+            base.write_bytes(archive([(0, payload(None, 1 << 63))], 0, 0))
+            bbox = (-179, -84, 179, 84)
+            with mock_patch("masked.window_reader", return_value=nullcontext(read)), \
+                    mock_patch("masked.grid", return_value=np.zeros((260, 260))), \
+                    mock_patch("masked.encoded_tiles", flat_tiles):
+                build(base, [], out, bbox, 1, 1, 1, None, sparse=True)
+            with out.open("rb") as f:
+                index, _, _ = Directory(f).select(bbox, 0, 1, allow_sparse=True)
+                self.assertIn(tile_id(1, 0, 0), index)
+                self.assertIn(tile_id(1, 1, 0), index)
+                self.assertNotIn(tile_id(1, 0, 1), index)
+                self.assertNotIn(tile_id(1, 1, 1), index)

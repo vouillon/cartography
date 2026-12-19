@@ -17,7 +17,7 @@ const file = process.argv[3] || 'data/liechtenstein.dempack';
 // Inspect the prefix only. The server supplies the real payloads to Chrome.
 const {size,bytes} = inspect(join(site, file));
 const {tiles, blobs, min} = directory(bytes.buffer);
-const root = bytes[13] === 6 ? pagedRoot(bytes.buffer) : null;
+const root = pagedRoot(bytes.buffer);
 const work = mkdtempSync(join(tmpdir(), 'osm-ng-dem-'));
 const log = join(work, 'http.log');
 const server = spawn('python3', ['web/serve.py', site, '--port', port, '--log', log], {stdio: 'inherit'});
@@ -66,33 +66,29 @@ try {
       assert.equal(stats.resident, 2);
       const initial = requests();
       const home = new Set();
-      if (bytes[13] & 2) {
-        const first = tiles.filter(t => t.z === 12 && (t.x === 2156 || t.x === 2157) && t.y === 1438);
-        const ranges = initial.map(line => {
-          const [, , range, status, sent] = line.split(' ');
-          assert.equal(status, '206');
-          const start = Number(range.match(/^bytes=(\d+)-/)[1]);
-          return [start, start + Number(sent)];
-        });
-        const prefix = new DataView(bytes.buffer).getUint32(32, true);
-        const expected = first.map(t => blobs[t.index]);
-        const payload = ranges.filter(([start]) => start >= prefix);
-        for (const {offset, len} of expected)
-          assert(payload.some(([start,end]) => start <= offset && end >= offset + len));
-        const total = ranges.reduce((sum,[a,b]) => sum + b - a, 0);
-        let metadata = prefix;
-        if (root) {
-          const get = pager(root, async p => bytes.buffer.slice(p.offset, p.offset + p.len));
-          const {pages} = await get([{z:12, left:2156, right:2158, top:1438, bottom:1439}]);
-          for (const p of pages) home.add(p.key);
-          assert.equal(stats.pageRequests, pages.length);
-          assert.equal(stats.directoryPages, pages.length);
-          metadata = root.pages[0].offset + pages.reduce((sum,p) => sum + p.len, 0);
-          assert(metadata < prefix);
-        }
-        assert.equal(total, 64 + metadata + expected.reduce((sum,b) => sum + b.len, 0));
-        console.log('Initial DEM bytes:', total, 'of', size, 'in', initial.length, 'ranges');
-      }
+      const first = tiles.filter(t => t.z === 12 && (t.x === 2156 || t.x === 2157) && t.y === 1438);
+      const ranges = initial.map(line => {
+        const [, , range, status, sent] = line.split(' ');
+        assert.equal(status, '206');
+        const start = Number(range.match(/^bytes=(\d+)-/)[1]);
+        return [start, start + Number(sent)];
+      });
+      const prefix = Number(new DataView(bytes.buffer).getBigUint64(32, true));
+      const expected = first.map(t => blobs[t.index]);
+      const payload = ranges.filter(([start]) => start >= prefix);
+      for (const {offset, len} of expected)
+        assert(payload.some(([start,end]) => start <= offset && end >= offset + len));
+      const total = ranges.reduce((sum,[a,b]) => sum + b - a, 0);
+      const get = pager(root, async p => bytes.buffer.slice(p.offset, p.offset + p.len));
+      const {pages} = await get([{z:12, left:2156, right:2158, top:1438, bottom:1439}], false, true);
+      for (const p of pages) home.add(p.key);
+      assert.equal(stats.pageRequests, pages.length);
+      assert.equal(stats.directoryPages, pages.length);
+      const probe = Math.min(262144, size);
+      const openBytes = root.leaves <= probe ? probe : probe + root.leaves;
+      const leafBytes = pages.reduce((sum,p) => sum + p.len, 0);
+      assert.equal(total, openBytes + leafBytes + expected.reduce((sum,b) => sum + b.len, 0));
+      console.log('Initial DEM bytes:', total, 'of', size, 'in', initial.length, 'ranges');
       const move = async (lon, lat) => {
         await ev(`__map.setView(${lon},${lat},14.4)`);
         assert(await ev('__map.settled(15000)'));
@@ -142,21 +138,19 @@ try {
       if (tour.length === 36) assert((await ev('__map.demStats().pageRequests')) > loads);
       assert.equal(await pixels(), hash);
       assert.equal(requests().length, before, 'evicted tiles should come from OPFS');
-      if (bytes[13] & 2) {
-        const plan = await ev('__map.regionPlan()');
-        // Two adjacent Steg tiles at z12 share one parent at each lower zoom.
-        assert.equal(plan.demChunks, 2 + 12 - min);
-        if (root) assert(plan.demPages > 0 && plan.demPages < root.pages.length);
-        const result = await ev('__map.downloadRegion("Steg")');
-        assert(result.ok, result.error);
-        await ev('__map.storeCap(0); __map.storeIdle()');
-        const stored = await ev('__map.store(true)');
-        const keys = new Set(stored.keys);
-        if (root) assert.equal(root.pages.filter(p => keys.has(p.key)).length, plan.demPages);
-        assert.equal(blobs.filter(b => keys.has(b.key)).length, plan.demChunks);
-        assert.equal((await ev('__map.regionPlan()')).missingBytes, 0);
-        console.log('Zero cache budget kept', plan.demChunks, 'DEM blobs and', plan.demPages, 'pages.');
-      }
+      const plan = await ev('__map.regionPlan()');
+      // Two adjacent Steg tiles at z12 share one parent at each lower zoom.
+      assert.equal(plan.demChunks, 2 + 12 - min);
+      if (root.pages.length > 1) assert(plan.demPages > 0 && plan.demPages < root.pages.length);
+      const result = await ev('__map.downloadRegion("Steg")');
+      assert(result.ok, result.error);
+      await ev('__map.storeCap(0); __map.storeIdle()');
+      const stored = await ev('__map.store(true)');
+      const keys = new Set(stored.keys);
+      assert.equal(root.pages.filter(p => keys.has(p.key)).length, plan.demPages);
+      assert.equal(blobs.filter(b => keys.has(b.key)).length, plan.demChunks);
+      assert.equal((await ev('__map.regionPlan()')).missingBytes, 0);
+      console.log('Zero cache budget kept', plan.demChunks, 'DEM blobs and', plan.demPages, 'pages.');
     }
     if (pan) {
       // Removing all labels must restore continuous contours immediately.

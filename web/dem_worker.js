@@ -1,5 +1,4 @@
-// Regional DEMPACK1. Large directories load on demand. A legacy pack
-// (no hashes) or an HTTP server ignoring Range supplies the whole file.
+// DEMPACK2 directory reader, on-demand leaf pager, and Wasm tile decoder.
 'use strict';
 
 function xyz(id, z) {
@@ -19,13 +18,12 @@ function xyz(id, z) {
 }
 
 function check(ok) {
-  if (!ok) throw Error('Invalid or unsupported regional DEMPACK1');
+  if (!ok) throw Error('Invalid or unsupported DEMPACK2');
 }
 
 const HEX = Array.from({length: 256}, (_, i) => i.toString(16).padStart(2, '0'));
+const MAX_TILES = (4 ** 16 - 1) / 3;
 
-// Flag 6: only this root needs to be present at open. Each root record
-// describes a disjoint Hilbert interval and authenticates one leaf.
 function storeKey(buffer, pos) {
   const b = new Uint8Array(buffer, pos, 16);
   let s = 's';
@@ -36,36 +34,43 @@ function storeKey(buffer, pos) {
 // Sparse overlays already fade to the base inside their original rectangle.
 // Store its half-open bounds at maximum zoom in the last eight header bytes.
 function footprint(view, max) {
-  if (view.getBigUint64(56,true) === 0n) return null;
-  const [left,top,right,bottom] = [56,58,60,62].map(p => view.getUint16(p,true));
-  check(view.getUint8(13) !== 0 && left<right && top<bottom && right<=2**max && bottom<=2**max);
-  return {left,top,right,bottom};
+  if (view.getBigUint64(56, true) === 0n) return null;
+  const [left, top, right, bottom] = [56, 58, 60, 62].map(p => view.getUint16(p, true));
+  check(left < right && top < bottom && right <= 2 ** max && bottom <= 2 ** max);
+  return {left, top, right, bottom};
 }
 
+// Only this root needs to be present at open. Each root record describes a
+// disjoint Hilbert interval and authenticates one leaf of up to pageSize runs.
 function pagedRoot(buffer) {
   const v = new DataView(buffer);
-  check(buffer.byteLength >= 96 && new TextDecoder().decode(new Uint8Array(buffer, 0, 8)) === 'DEMPACK1');
-  const min = v.getUint8(8), max = v.getUint8(9), n = v.getUint16(14, true);
+  check(buffer.byteLength >= 96 && new TextDecoder().decode(new Uint8Array(buffer, 0, 8)) === 'DEMPACK2');
+  const min = v.getUint8(8), max = v.getUint8(9);
+  const pageSize = v.getUint16(14, true);
+  const n = v.getUint32(16, true), runs = v.getUint32(20, true);
   const u64 = i => Number(v.getBigUint64(i, true));
-  const leaves = u64(24), data = u64(32), size = data + u64(40);
+  const leaves = u64(24), data = u64(32), length = u64(40), size = data + length;
   const count = v.getUint32(48, true), unique = v.getUint32(52, true);
-  check(min <= max && max <= 15 && v.getUint16(10,true) === 256 && v.getUint8(12) === 2);
-  check(v.getUint8(13) === 6 && n > 0 && u64(16) === 64 && leaves === 64 + n*32);
-  check(count > 0 && count <= 65535*256 && unique <= count && leaves <= buffer.byteLength);
-  check(buffer.byteLength === leaves || buffer.byteLength === size || buffer.byteLength === data);
-  check(data <= leaves + count*36 && size >= data + 20*unique && size <= data + 524287*unique);
-  let end = (4**min-1)/3, offset = leaves;
+  check(min <= max && max <= 15 && v.getUint16(10, true) === 256 && v.getUint8(12) === 2);
+  check(v.getUint8(13) === 0 && pageSize > 0 && n > 0 && n <= runs && runs <= count);
+  check(runs > (n - 1) * pageSize && runs <= n * pageSize && count <= MAX_TILES && unique <= runs);
+  check(leaves === 64 + n * 32 && data === leaves + runs * 36 && leaves <= buffer.byteLength);
+  check(buffer.byteLength === leaves || buffer.byteLength === data || buffer.byteLength === size);
+  check(length >= 20 * unique && length <= 524287 * unique);
+  let end = (4 ** min - 1) / 3, cursor = 0;
   const pages = [];
   for (let p = 64; p < leaves; p += 32) {
-    const first = v.getUint32(p,true), stop = v.getUint32(p+4,true), len = v.getUint32(p+12,true);
-    check(first >= end && first < stop && stop <= (4**(max+1)-1)/3);
-    check(v.getUint32(p+8,true) === offset-leaves && len > 0 && len <= 256*36 && len%36 === 0);
-    pages.push({first,stop,offset,len,key:storeKey(buffer,p+16)});
+    const first = v.getUint32(p, true), stop = v.getUint32(p + 4, true);
+    const runOffset = v.getUint32(p + 8, true), runCount = v.getUint32(p + 12, true);
+    check(first >= end && first < stop && stop <= (4 ** (max + 1) - 1) / 3);
+    check(runOffset === cursor && (p + 32 < leaves ? runCount === pageSize : runCount > 0 && runCount <= pageSize));
+    pages.push({first, stop, offset: leaves + runOffset * 36, len: runCount * 36, key: storeKey(buffer, p + 16)});
     end = stop;
-    offset += len;
+    cursor += runCount;
   }
-  check(offset === data);
-  return {min,max,data,size,count,unique,pages,footprint:footprint(v,max),whole:buffer.byteLength === size};
+  check(cursor === runs);
+  return {min, max, pageSize, runs, leaves, data, size, count, unique, pages,
+          footprint: footprint(v, max), whole: buffer.byteLength === size};
 }
 
 function readLeaf(root, page, buffer) {
@@ -73,18 +78,19 @@ function readLeaf(root, page, buffer) {
   const v = new DataView(buffer), rows = [];
   let end = page.first;
   for (let p = 0; p < page.len; p += 36) {
-    const first = v.getUint32(p,true), run = v.getUint32(p+4,true);
-    const hi = v.getUint32(p+12,true), index = v.getUint32(p+16,true);
+    const first = v.getUint32(p, true), run = v.getUint32(p + 4, true);
+    const hi = v.getUint32(p + 12, true), index = v.getUint32(p + 16, true);
     check(first >= end && (p || first === page.first) && run > 0 && run <= root.count);
     end = first + run;
     check(end <= page.stop);
     if (hi >>> 31) {
-      check(hi === 0x80000000 && Number.isFinite(v.getFloat32(p+8,true)) && index === 0);
-      rows.push({first,end,height:v.getFloat32(p+8,true)});
+      check(hi === 0x80000000 && Number.isFinite(v.getFloat32(p + 8, true)) && index === 0);
+      check((v.getUint32(p + 20) | v.getUint32(p + 24) | v.getUint32(p + 28) | v.getUint32(p + 32)) === 0);
+      rows.push({first, end, height: v.getFloat32(p + 8, true)});
     } else {
-      const offset = root.data + v.getUint32(p+8,true) + (hi & 4095)*2**32, len = hi >>> 12;
+      const offset = root.data + v.getUint32(p + 8, true) + (hi & 4095) * 2 ** 32, len = hi >>> 12;
       check(index < root.unique && len >= 20 && offset + len <= root.size);
-      rows.push({first,end,blob:{index,offset,len,key:storeKey(buffer,p+20)}});
+      rows.push({first, end, blob: {index, offset, len, key: storeKey(buffer, p + 20)}});
     }
   }
   check(end === page.stop);
@@ -95,23 +101,23 @@ function readLeaf(root, page, buffer) {
 // A completely covered quadrant contributes one interval at any scale.
 function intervals(boxes) {
   const ranges = [];
-  for (const {z,left,top,right,bottom} of boxes) {
-    check([z,left,top,right,bottom].every(Number.isInteger) && z >= 0 && z <= 15);
+  for (const {z, left, top, right, bottom} of boxes) {
+    check([z, left, top, right, bottom].every(Number.isInteger) && z >= 0 && z <= 15);
     if (left >= right || top >= bottom) continue;
     function visit(first, width) {
-      const {x,y} = xyz(first,z);
+      const {x, y} = xyz(first, z);
       const l = x & -width, t = y & -width;
-      if (l >= right || t >= bottom || l+width <= left || t+width <= top) return;
-      if (left <= l && top <= t && l+width <= right && t+width <= bottom) {
-        const last = ranges.at(-1), end = first+width*width;
+      if (l >= right || t >= bottom || l + width <= left || t + width <= top) return;
+      if (left <= l && top <= t && l + width <= right && t + width <= bottom) {
+        const last = ranges.at(-1), end = first + width * width;
         if (last && last.end === first) last.end = end;
-        else ranges.push({first,end});
+        else ranges.push({first, end});
       } else {
-        const half = width/2;
-        for (let i=0; i<4; i++) visit(first+i*half*half,half);
+        const half = width / 2;
+        for (let i = 0; i < 4; i++) visit(first + i * half * half, half);
       }
     }
-    visit((4**z-1)/3,2**z);
+    visit((4 ** z - 1) / 3, 2 ** z);
   }
   return ranges;
 }
@@ -126,14 +132,14 @@ function pager(root, load, includeFlat = false) {
       requests++;
       promise = load(page).then(async buf => {
         if (globalThis.crypto?.subtle)
-          check(storeKey(await crypto.subtle.digest('SHA-256',buf),0) === page.key);
-        return readLeaf(root,page,buf);
+          check(storeKey(await crypto.subtle.digest('SHA-256', buf), 0) === page.key);
+        return readLeaf(root, page, buf);
       }).catch(error => {
         if (cache.get(page) === promise) cache.delete(page);
         throw error;
       });
     }
-    cache.set(page,promise);
+    cache.set(page, promise);
     if (cache.size > 32) cache.delete(cache.keys().next().value);
     return promise;
   }
@@ -141,15 +147,15 @@ function pager(root, load, includeFlat = false) {
     const ranges = intervals(boxes), pages = [];
     // Pin the neighbour directory pages needed to reconstruct blend masks
     // offline, but keep the payload filter on the original region.
-    const pageRanges = halo ? intervals(boxes.map(({z,left,top,right,bottom}) =>
-      ({z,left:left-1,top:top-1,right:right+1,bottom:bottom+1}))) : ranges;
+    const pageRanges = halo ? intervals(boxes.map(({z, left, top, right, bottom}) =>
+      ({z, left: left - 1, top: top - 1, right: right + 1, bottom: bottom + 1}))) : ranges;
     let cursor = 0;
     for (const r of pageRanges) {
       // Binary search past gaps, even on near-world archives.
       let hi = root.pages.length;
       while (cursor < hi) {
-        const mid = (cursor+hi) >>> 1;
-        if (root.pages[mid].stop <= r.first) cursor = mid+1;
+        const mid = (cursor + hi) >>> 1;
+        if (root.pages[mid].stop <= r.first) cursor = mid + 1;
         else hi = mid;
       }
       while (cursor < root.pages.length && root.pages[cursor].first < r.end)
@@ -157,132 +163,62 @@ function pager(root, load, includeFlat = false) {
     }
     const blobs = new Map(), tiles = [];
     let j = 0, z = root.min;
-    for (let i=0; i<pages.length; i+=6) {
-      const batch = await Promise.all(pages.slice(i,i+6).map(get));
-      for (const rows of batch) for (const {first,end,blob} of rows) {
+    for (let i = 0; i < pages.length; i += 6) {
+      const batch = await Promise.all(pages.slice(i, i + 6).map(get));
+      for (const rows of batch) for (const {first, end, blob} of rows) {
         if (!blob && (region || !includeFlat)) continue;
         while (j < ranges.length && ranges[j].end <= first) j++;
-        for (let k=j; k<ranges.length && ranges[k].first<end; k++) {
+        for (let k = j; k < ranges.length && ranges[k].first < end; k++) {
           const r = ranges[k];
-          if (blob) blobs.set(blob.index,blob);
+          if (blob) blobs.set(blob.index, blob);
           if (region) break;
-          for (let id=Math.max(first,r.first); id<Math.min(end,r.end); id++) {
-            while (id >= (4**(z+1)-1)/3) z++;
-            tiles.push({...xyz(id,z),index:blob ? blob.index : -1});
+          for (let id = Math.max(first, r.first); id < Math.min(end, r.end); id++) {
+            while (id >= (4 ** (z + 1) - 1) / 3) z++;
+            tiles.push({...xyz(id, z), index: blob ? blob.index : -1});
           }
         }
       }
     }
-    return {tiles,blobs:[...blobs.values()],pages,cached:cache.size,requests};
+    return {tiles, blobs: [...blobs.values()], pages, cached: cache.size, requests};
   };
 }
 
 // Full-file inspection for command-line checks. The browser uses pager().
-function fullPaged(buffer, includeFlat) {
+function directory(buffer, includeFlat = false) {
   const root = pagedRoot(buffer);
   check(buffer.byteLength === root.size || buffer.byteLength === root.data);
   const tiles = [], blobs = [];
   let next = root.data, z = root.min, total = 0;
   for (const page of root.pages) {
-    const bytes = buffer.slice(page.offset,page.offset+page.len);
+    const bytes = buffer.slice(page.offset, page.offset + page.len);
     const hash = require('node:crypto').createHash('sha256').update(new Uint8Array(bytes));
-    check('s' + hash.digest('hex').slice(0,32) === page.key);
-    for (const {first,end,blob} of readLeaf(root,page,bytes)) {
-      total += end-first;
+    check('s' + hash.digest('hex').slice(0, 32) === page.key);
+    for (const {first, end, blob} of readLeaf(root, page, bytes)) {
+      total += end - first;
       check(total <= root.count);
       if (!blob) {
-        if (includeFlat) for (let id=first; id<end; id++) {
-          while (id >= (4**(z+1)-1)/3) z++;
-          tiles.push({...xyz(id,z),index:-1});
+        if (includeFlat) for (let id = first; id < end; id++) {
+          while (id >= (4 ** (z + 1) - 1) / 3) z++;
+          tiles.push({...xyz(id, z), index: -1});
         }
         continue;
       }
-      const {index,offset,len,key} = blob;
+      const {index, offset, len, key} = blob;
       if (index === blobs.length) {
         check(offset === next);
         next += len;
-        blobs.push({offset,len,key});
+        blobs.push({offset, len, key});
       }
       const b = blobs[index];
       check(b && b.offset === offset && b.len === len && b.key === key);
-      for (let id=first; id<end; id++) {
-        while (id >= (4**(z+1)-1)/3) z++;
-        tiles.push({...xyz(id,z),index});
+      for (let id = first; id < end; id++) {
+        while (id >= (4 ** (z + 1) - 1) / 3) z++;
+        tiles.push({...xyz(id, z), index});
       }
     }
   }
   check(total === root.count && blobs.length === root.unique && next === root.size);
-  return {min:root.min,max:root.max,footprint:root.footprint,whole:root.whole,tiles,blobs};
-}
-
-function directory(buffer, includeFlat = false) {
-  if (buffer.byteLength >= 64 && new DataView(buffer).getUint8(13) === 6) return fullPaged(buffer, includeFlat);
-  const view = new DataView(buffer);
-  const u16 = i => view.getUint16(i, true);
-  const u32 = i => view.getUint32(i, true);
-  const u64 = i => Number(view.getBigUint64(i, true));
-  const f32 = i => view.getFloat32(i, true);
-  check(buffer.byteLength >= 96 && new TextDecoder().decode(new Uint8Array(buffer, 0, 8)) === 'DEMPACK1');
-  const min = view.getUint8(8), max = view.getUint8(9);
-  const data = u64(32), count = u32(48), unique = u32(52);
-  const flags = view.getUint8(13), hashed = flags === 2;
-  const pages = u16(14), leaves = u64(24), size = data + u64(40);
-  const whole = size === buffer.byteLength;
-  check((flags === 0 || hashed) && (whole || (hashed && data === buffer.byteLength)));
-  check(min <= max && max <= 15 && u16(10) === 256 && view.getUint8(12) === 2);
-  check(count > 0 && count <= 16384 && unique <= count && pages > 0 && pages <= 64);
-  check(u64(16) === 64 && leaves === 64 + 16 * pages);
-  const hashes = data - (hashed ? 16 * unique : 0);
-  let cursor = leaves;
-  for (let r = 64; r < leaves; r += 16) {
-    const n = u32(r + 12);
-    // Older single-page packs can have up to 1024 entries per leaf.
-    check(n > 0 && n <= 1024 && cursor + 16 * n <= hashes);
-    check(u32(r + 4) === cursor - leaves && u32(r + 8) === 16 * n && u32(r) === u32(cursor));
-    cursor += 16 * n;
-  }
-  check(cursor === hashes && hashes - leaves <= 16 * count);
-
-  const tiles = [], blobs = [], seen = new Map();
-  let end = (4 ** min - 1) / 3, total = 0, next = data, z = min;
-  for (let p = leaves; p < hashes; p += 16) {
-    const first = u32(p), run = u32(p + 4), hi = u32(p + 12);
-    check(first >= end && run > 0);
-    end = first + run;
-    total += run;
-    check(total <= count && end <= (4 ** (max + 1) - 1) / 3);
-    if (hi >>> 31) {
-      check(hi === 0x80000000 && Number.isFinite(f32(p + 8)));
-      // In an overlay a constant tile masks lower-priority relief.
-      if (includeFlat) for (let id=first; id<end; id++) {
-        while (id >= (4 ** (z + 1) - 1) / 3) z++;
-        tiles.push({...xyz(id, z), index:-1});
-      }
-      continue;
-    }
-    const offset = data + u32(p + 8) + (hi & 4095) * 2 ** 32, len = hi >>> 12;
-    check(len >= 20 && offset + len <= size);
-    let index = seen.get(offset);
-    if (index === undefined) {
-      index = blobs.length;
-      check(offset === next && index < unique);
-      next += len;
-      let key = '';
-      if (hashed) {
-        const bytes = new Uint8Array(buffer, hashes + index * 16, 16);
-        key = 's' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
-      }
-      seen.set(offset, index);
-      blobs.push({offset, len, key});
-    }
-    check(blobs[index].len === len);
-    for (let id = first; id < end; id++) {
-      while (id >= (4 ** (z + 1) - 1) / 3) z++;
-      tiles.push({...xyz(id, z), index});
-    }
-  }
-  check(total === count && blobs.length === unique && next === size);
-  return {min, max, tiles, blobs, whole, footprint:footprint(view,max)};
+  return {min: root.min, max: root.max, footprint: root.footprint, whole: root.whole, tiles, blobs};
 }
 
 function unpack(bytes, wasm) {
@@ -312,7 +248,7 @@ function blendedAnchors({detail, parent, x, y, scale, mask, width}, wasm) {
   wasm.dem_save_parent();
   const fine = unpack(new Uint8Array(detail), wasm);
   const count = wasm.dem_blended_labels(fine.base, fine.step, coarse.base, coarse.step,
-                                       scale, 256*x, 256*y, mask, width);
+                                       scale, 256 * x, 256 * y, mask, width);
   return copyAnchors(wasm, count);
 }
 
@@ -326,23 +262,21 @@ else {
   const waiting = new Map();
   let serial = 0;
   async function load(page) {
-    if (file) return file.slice(page.offset,page.offset+page.len);
+    if (file) return file.slice(page.offset, page.offset + page.len);
     const id = ++serial;
-    return new Promise((resolve,reject) => {
-      waiting.set(id,{resolve,reject});
-      self.postMessage({page:id,...page});
+    return new Promise((resolve, reject) => {
+      waiting.set(id, {resolve, reject});
+      self.postMessage({page: id, ...page});
     });
   }
   self.onmessage = async ({data}) => {
     try {
       if (data.open) {
         label = data.labels;
-        if (data.open.byteLength >= 14 && new Uint8Array(data.open)[13] === 6) {
-          const root = pagedRoot(data.open);
-          query = pager(root,load,data.includeFlat);
-          pack = {min:root.min,max:root.max,footprint:root.footprint,whole:root.whole,unique:root.unique,
-                  paged:true,tiles:[],blobs:[]};
-        } else pack = directory(data.open,data.includeFlat);
+        const root = pagedRoot(data.open);
+        query = pager(root, load, data.includeFlat);
+        pack = {min: root.min, max: root.max, footprint: root.footprint, whole: root.whole,
+                unique: root.unique, paged: true, tiles: [], blobs: []};
         if (pack.whole) file = data.open;
         const response = await fetch('data/dem.wasm');
         if (!response.ok) throw Error('dem.wasm HTTP ' + response.status);
@@ -358,21 +292,19 @@ else {
       } else if (data.detail) {
         if (!wasm) throw Error('DEM worker not ready');
         const labels = blendedAnchors(data, wasm);
-        self.postMessage({query:data.query, labels}, [labels.buffer]);
+        self.postMessage({query: data.query, labels}, [labels.buffer]);
       } else if (data.query) {
         if (!query) throw Error('DEM worker not ready');
-        self.postMessage({query:data.query,...await query(data.boxes,data.region,data.halo)});
+        self.postMessage({query: data.query, ...await query(data.boxes, data.region, data.halo)});
       } else {
         if (!wasm || !pack) throw Error('DEM worker not ready');
-        const {index, buffer} = data;
-        const desc = query ? data : pack.blobs[index];
-        check(desc && (file || buffer));
-        const {offset, len} = desc;
+        const {index, buffer, offset, len} = data;
+        check(file || buffer);
         const bytes = file ? new Uint8Array(file, offset, len) : new Uint8Array(buffer);
         check(bytes.length === len);
         const tile = decode(bytes, wasm);
         const labels = label ? anchors(tile, wasm) : new Float32Array();
-        // Keep compressed inputs only for stacks needing cross-pack labels.
+        // Keep compressed inputs only for stacks needing cross-pack or cross-zoom labels.
         // Never transfer the worker's entire archive for a whole-file read.
         const payload = data.retain ? (file ? bytes.slice().buffer : buffer) : null;
         const transfers = [tile.samples.buffer, labels.buffer];
@@ -380,7 +312,7 @@ else {
         self.postMessage({index, ...tile, labels, payload}, transfers);
       }
     } catch (e) {
-      self.postMessage({error: String(e), index: data.index, query:data.query});
+      self.postMessage({error: String(e), index: data.index, query: data.query});
     }
   };
 }

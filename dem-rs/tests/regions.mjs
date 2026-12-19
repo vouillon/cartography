@@ -15,8 +15,8 @@ function payloads(path) {
   // The viewer omits inline constant tiles. Include them by Hilbert ID
   // and compare their float32 heights bit for bit, even across run splits.
   const leaves = Number(file.readBigUInt64LE(24));
-  const end = Number(file.readBigUInt64LE(32)) - (file[13] === 2 ? 16*blobs.length : 0);
-  for (let p = leaves; p < end; p += file[13] === 6 ? 36 : 16) {
+  const end = Number(file.readBigUInt64LE(32));
+  for (let p = leaves; p < end; p += 36) {
     if (file.readUInt32LE(p+12) !== 0x80000000) continue;
     const first = file.readUInt32LE(p), run = file.readUInt32LE(p+4);
     for (let i = 0; i < run; i++) entries.set(first+i, file.subarray(p+8, p+12));

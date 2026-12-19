@@ -769,7 +769,8 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
                         | Some b -> in_transition b (get i) (get (i + 1))
                       in
                       if
-                        metres mod interval = 0
+                        metres <> 0
+                        && metres mod interval = 0
                         && density <. 0.075
                         && owns ax v.x (get i)
                         && owns ay v.y (get (i + 1))

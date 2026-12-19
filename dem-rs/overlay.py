@@ -138,8 +138,11 @@ def main():
     parser.add_argument("--levels", type=int, choices=(1, 2, 3), default=3)
     args = parser.parse_args()
     target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).parent / "target"))
+    encoder = target / "release" / "dem"
+    if not encoder.is_file():
+        parser.error("first run cargo build --offline --release --manifest-path dem-rs/Cargo.toml")
     try:
-        counts = extend(args.base, args.detail, args.out, args.bbox, args.levels, target / "release" / "dem")
+        counts = extend(args.base, args.detail, args.out, args.bbox, args.levels, encoder)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     print(f"{args.out}: {counts[0]} overrides, {counts[1]} detail tiles, {args.out.stat().st_size:,} bytes")

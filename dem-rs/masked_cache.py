@@ -51,6 +51,7 @@ def dependencies(sources, first, hi, width, footprint):
         srs = ds.GetSpatialRef()
         x, dx, rx, y, ry, dy = ds.GetGeoTransform()
         if (ds.GetDriver().ShortName != "GTiff" or not srs or ds.RasterCount != 1
+                or srs.GetAuthorityName(None) != "EPSG"
                 or srs.GetAuthorityCode(None) not in ("3857", "2056", "4326")
                 or rx or ry or dx <= 0 or dy >= 0):
             local = False

@@ -42,7 +42,9 @@ let add p (v : Dem_source.tile) =
   Int_tbl.replace p.lookup.(v.z) (key v.x v.y) index
 
 let open_packs ~labels ~store ~urls ~on_ready ~on_tile ~on_failure ~on_error =
-  let include_flat = List.length urls > 1 in
+  (* Always track inline flat tiles so same-pack ancestor fallback does not fall
+     through flat oceans or lakes to coarser zooms. *)
+  let include_flat = true in
   let open_one url =
     let ready, resolve, _ = Promise.with_resolvers () in
     (* Bind worker callbacks to the same disjoint range as the directory.
@@ -86,7 +88,9 @@ let open_packs ~labels ~store ~urls ~on_ready ~on_tile ~on_failure ~on_error =
           let retain =
             labels
             && List.exists
-                 (fun p -> snd (Dem_source.levels p.source) < !hi)
+                 (fun p ->
+                   let l, h = Dem_source.levels p.source in
+                   l < h || h < !hi)
                  packs
           in
           on_ready { retain; packs; lo = !lo; hi = !hi; count = !next })
@@ -160,80 +164,128 @@ type window = Pending | Too_many | Ready of tile list
 
 let window t z left top right bottom ~capacity ~on_change =
   if z < 0 || z >= 16 || left >= right || top >= bottom then Ready []
-  else begin
-  let cells = float (right - left) *. float (bottom - top) in
-  let hits = ref [] and distinct = Int_tbl.create 16 in
-  let add_hit level x y index blend =
-    if index >= 0 then (
-      Int_tbl.replace distinct index ();
-      Option.iter (fun b -> Int_tbl.replace distinct b.parent ()) blend;
-      hits := { z; x; y; level; index; blend } :: !hits)
-  in
-  let result () =
-    if Int_tbl.length distinct > capacity then Too_many else Ready !hits
-  in
-  match t.packs with
-  | [ p ]
-    when (not (Dem_source.paged p.source))
-         && cells >. float (Int_tbl.length p.lookup.(z)) ->
-      (* Even far below the minimum zoom, a small resident pack can fit. *)
-      Int_tbl.iter
-        (fun k i ->
-          let x = k land 32767 and y = k lsr 15 in
-          if left <= x && x < right && top <= y && y < bottom then
-            add_hit z x y i None)
-        p.lookup.(z);
-      result ()
-  | _ when cells >. 1024. -> Too_many
-  | _ ->
-      let candidates =
-        List.filter_map
-          (fun p ->
-            let lo, hi = Dem_source.levels p.source in
-            if lo > z then None else Some (min hi z, p))
-          t.packs
-        |> List.stable_sort (fun (a, _) (b, _) -> Int.compare b a)
-      in
-      let mixed =
-        match candidates with
-        | [] -> false
-        | (first, _) :: rest ->
-            List.exists (fun (level, _) -> level <> first) rest
-      in
-      (* One directory cell of context keeps masks stable across pans. Only
-         visible surfaces and their actual blend partners need payloads. *)
-      let halo = if mixed then 1 else 0 in
-      let ready (level, p) =
-        let dz = z - level and n = 1 lsl level in
-        let down v = max 0 ((v lsr dz) - halo)
-        and up v = min n (((v - 1) lsr dz) + 1 + halo) in
-        prepare p level (down left) (down top) (up right) (up bottom) ~on_change
-      in
-      let all_ready =
-        List.fold_left
-          (fun ok cand ->
-            let r = ready cand in
-            ok && r)
-          true candidates
-      in
-      if not all_ready then Pending
-      else (
-        for y = top to bottom - 1 do
-          for x = left to right - 1 do
-            match lookup candidates z x y with
-            | Some (level, index, source) when index >= 0 ->
-                let dz = z - level in
-                let blend =
-                  if mixed then
-                    transition candidates source level (x lsr dz) (y lsr dz)
-                  else None
+  else if float (right - left) *. float (bottom - top) >. 1024. then Too_many
+  else
+    let avail =
+      List.filter (fun p -> fst (Dem_source.levels p.source) <= z) t.packs
+    in
+    match avail with
+    | [] -> Ready []
+    | _ ->
+        let min_lo =
+          List.fold_left
+            (fun acc p -> min acc (fst (Dem_source.levels p.source)))
+            z avail
+        in
+        let multi_level =
+          min_lo < z
+          || List.exists (fun p -> snd (Dem_source.levels p.source) < z) avail
+        in
+        (* One directory cell of context keeps masks stable across pans and
+           detects missing neighbours for same-pack or cross-pack fallback. *)
+        let halo = if multi_level then 1 else 0 in
+        let prepare_level lvl p =
+          let dz = z - lvl and n = 1 lsl lvl in
+          let down v = max 0 ((v lsr dz) - halo)
+          and up v = min n (((v - 1) lsr dz) + 1 + halo) in
+          prepare p lvl (down left) (down top) (up right) (up bottom) ~on_change
+        in
+        let needs_more candidates =
+          let missing = ref false in
+          for y = top to bottom - 1 do
+            for x = left to right - 1 do
+              if not !missing then
+                match lookup candidates z x y with
+                | None -> missing := true
+                | Some (lvl, index, _) when index >= 0 && lvl > min_lo ->
+                    let dz = z - lvl in
+                    let cx = x lsr dz and cy = y lsr dz and n = 1 lsl lvl in
+                    let exposed = ref false in
+                    for dy = -1 to 1 do
+                      for dx = -1 to 1 do
+                        if (dx <> 0 || dy <> 0) && not !exposed then
+                          let nx = cx + dx and ny = cy + dy in
+                          if nx >= 0 && ny >= 0 && nx < n && ny < n then
+                            match lookup candidates lvl nx ny with
+                            | Some (nlvl, _, _) when nlvl = lvl -> ()
+                            | _ -> exposed := true
+                      done
+                    done;
+                    if !exposed then (
+                      match
+                        lookup candidates (lvl - 1) (cx lsr 1) (cy lsr 1)
+                      with
+                      | Some _ -> ()
+                      | None -> missing := true)
+                | Some _ -> ()
+            done
+          done;
+          !missing
+        in
+        (* Prepare levels top-down on demand: stop as soon as every visible cell
+           and any boundary tile's blend parent are covered. *)
+        let rec gather lvl acc =
+          if lvl < min_lo then Some (List.rev acc)
+          else
+            let at_lvl =
+              List.filter
+                (fun p ->
+                  let lo, hi = Dem_source.levels p.source in
+                  lo <= lvl && lvl <= hi)
+                avail
+            in
+            if List.is_empty at_lvl then gather (lvl - 1) acc
+            else
+              let ready =
+                List.fold_left
+                  (fun ok p ->
+                    let r = prepare_level lvl p in
+                    ok && r)
+                  true at_lvl
+              in
+              if not ready then None
+              else
+                let acc =
+                  List.fold_left (fun a p -> (lvl, p) :: a) acc at_lvl
                 in
-                add_hit level x y index blend
-            | _ -> ()
-          done
-        done;
-        result ())
-  end
+                let candidates = List.rev acc in
+                if lvl > min_lo && needs_more candidates then
+                  gather (lvl - 1) acc
+                else Some candidates
+        in
+        match gather z [] with
+        | None -> Pending
+        | Some candidates ->
+            let mixed =
+              match candidates with
+              | [] -> false
+              | (first, _) :: rest ->
+                  List.exists (fun (lvl, _) -> lvl <> first) rest
+            in
+            let hits = ref [] and distinct = Int_tbl.create 16 in
+            let add_hit level x y index blend =
+              if index >= 0 then (
+                Int_tbl.replace distinct index ();
+                Option.iter
+                  (fun b -> Int_tbl.replace distinct b.parent ())
+                  blend;
+                hits := { z; x; y; level; index; blend } :: !hits)
+            in
+            for y = top to bottom - 1 do
+              for x = left to right - 1 do
+                match lookup candidates z x y with
+                | Some (level, index, source) when index >= 0 ->
+                    let dz = z - level in
+                    let blend =
+                      if mixed then
+                        transition candidates source level (x lsr dz) (y lsr dz)
+                      else None
+                    in
+                    add_hit level x y index blend
+                | _ -> ()
+              done
+            done;
+            if Int_tbl.length distinct > capacity then Too_many else Ready !hits
 
 let request t ~wanted indices =
   List.iter
@@ -262,7 +314,11 @@ let blended_labels t index b ~detail ~parent ~width =
 
 let region t frame bounds =
   let halo =
-    List.exists (fun p -> snd (Dem_source.levels p.source) < t.hi) t.packs
+    List.exists
+      (fun p ->
+        let l, h = Dem_source.levels p.source in
+        l < h || h < t.hi)
+      t.packs
   in
   Promise.all
     (List.map (fun p -> Dem_source.region p.source ~halo frame bounds) t.packs)

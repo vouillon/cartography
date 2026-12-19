@@ -7,7 +7,7 @@ import struct
 import tempfile
 
 import numpy as np
-from osgeo import gdal
+from osgeo import gdal, osr
 
 import dempack
 
@@ -16,6 +16,7 @@ def build_key(args, encoder, builder):
     """Include input order, GDAL sidecars, planner and codec, independent of job count."""
     digest = hashlib.sha256()
     settings = [args.step, args.hybrid_policy, gdal.VersionInfo(), np.__version__,
+                osr.GetPROJVersionMajor(), osr.GetPROJVersionMinor(), osr.GetPROJVersionMicro(),
                 list(map(str, args.sources))]
     digest.update(json.dumps(settings).encode())
     paths = [builder, Path(__file__), Path(dempack.__file__), encoder]

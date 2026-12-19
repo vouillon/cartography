@@ -3,16 +3,16 @@ import struct
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build import tile_id, write_archive
 
 
 def expand(source, target):
     raw = Path(source).read_bytes()
-    assert raw[:8] == b"DEMPACK1" and raw[8:10] == bytes([10, 12]) and raw[13] == 2
+    assert raw[:8] == b"DEMPACK2" and raw[8:10] == bytes([10, 12]) and raw[13] == 0
     leaves, start = struct.unpack_from("<QQ", raw, 24)
-    unique, = struct.unpack_from("<I", raw, 52)
     records = {}
-    for p in range(leaves, start-16*unique, 16):
+    for p in range(leaves, start, 36):
         first, run, ref = struct.unpack_from("<IIQ", raw, p)
         assert not ref >> 63
         pos = start + (ref & ((1 << 44)-1))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a regional DEMPACK1 from local, datum-matched DEMs in metres."""
+"""Build a regional DEMPACK2 from local, datum-matched DEMs in metres."""
 
 import argparse
 from collections import Counter, deque
@@ -102,12 +102,46 @@ def warp(paths, hi):
     start = -WORLD/2 - (pad+0.5)*step
     end = WORLD/2 + (pad-0.5)*step
     src = mosaic(paths)
-    warped = gdal.Warp("", src, format="VRT", dstSRS="EPSG:3857",
-                       outputBounds=(start, -end, end, -start),
-                       width=n+2*pad, height=n+2*pad, errorThreshold=0,
-                       outputType=gdal.GDT_Float32, dstNodata=float("nan"),
-                       resampleAlg="lanczos", overviewLevel="NONE")
-    return warped
+
+    def make(alg):
+        return gdal.Warp("", src, format="VRT", dstSRS="EPSG:3857",
+                         outputBounds=(start, -end, end, -start),
+                         width=n+2*pad, height=n+2*pad, errorThreshold=0,
+                         outputType=gdal.GDT_Float32, dstNodata=float("nan"),
+                         resampleAlg=alg, overviewLevel="NONE")
+
+    # Pair Lanczos with a bilinear VRT on the same grid so read_blocks can
+    # clamp ringing (e.g. coastal cliffs overshooting below 0 m sea) to the
+    # local 3x3 bilinear envelope without softening smooth slopes.
+    return make("lanczos"), make("bilinear")
+
+
+def _read_band(band, x0, y0, grid, start_row, stop_row):
+    bw, bh = band.GetBlockSize()
+    height, width = grid.shape
+    for y in range(start_row*bh, stop_row*bh, bh):
+        top, bottom = max(y, y0), min(y+bh, y0+height)
+        for x in range(x0//bw*bw, x0+width, bw):
+            left, right = max(x, x0), min(x+bw, x0+width)
+            block = band.ReadAsArray(x, y, min(bw, band.XSize-x), min(bh, band.YSize-y))
+            grid[top-y0:bottom-y0, left-x0:right-x0] = block[top-y:bottom-y, left-x:right-x]
+
+
+def _clamp_stripe(band, x0, y0, sub):
+    height, width = sub.shape
+    env = np.full((height+2, width+2), np.nan, dtype=np.float32)
+    l, t = max(x0-1, 0), max(y0-1, 0)
+    r, b = min(x0+width+1, band.XSize), min(y0+height+1, band.YSize)
+    if l < r and t < b:
+        _, bh = band.GetBlockSize()
+        _read_band(band, l, t, env[t-(y0-1):b-(y0-1), l-(x0-1):r-(x0-1)],
+                   t//bh, (b+bh-1)//bh)
+    lo = np.fmin(np.fmin(env[:-2], env[1:-1]), env[2:])
+    lo = np.fmin(np.fmin(lo[:, :-2], lo[:, 1:-1]), lo[:, 2:])
+    hi = np.fmax(np.fmax(env[:-2], env[1:-1]), env[2:])
+    hi = np.fmax(np.fmax(hi[:, :-2], hi[:, 1:-1]), hi[:, 2:])
+    valid = np.isfinite(sub) & np.isfinite(lo)
+    np.clip(sub, lo, hi, out=sub, where=valid)
 
 
 def read_blocks(warped, x0, y0, grid, stripe=0, stripes=1):
@@ -117,19 +151,21 @@ def read_blocks(warped, x0, y0, grid, stripe=0, stripes=1):
     Lanczos values can differ by a few float32 ULPs between windows,
     enough to round shared heights to opposite sides of a half step.
     """
+    warped, envelope = warped if isinstance(warped, tuple) else (warped, None)
     band = warped.GetRasterBand(1)
-    bw, bh = band.GetBlockSize()
-    height, width = grid.shape
+    _, bh = band.GetBlockSize()
+    height = grid.shape[0]
     first = y0//bh
     rows = (y0+height+bh-1)//bh - first
     start = first + rows*stripe//stripes
     stop = first + rows*(stripe+1)//stripes
-    for y in range(start*bh, stop*bh, bh):
-        top, bottom = max(y, y0), min(y+bh, y0+height)
-        for x in range(x0//bw*bw, x0+width, bw):
-            left, right = max(x, x0), min(x+bw, x0+width)
-            block = band.ReadAsArray(x, y, min(bw, band.XSize-x), min(bh, band.YSize-y))
-            grid[top-y0:bottom-y0, left-x0:right-x0] = block[top-y:bottom-y, left-x:right-x]
+    if start >= stop:
+        return
+    _read_band(band, x0, y0, grid, start, stop)
+    if envelope is not None:
+        r0 = max(start*bh, y0) - y0
+        r1 = min(stop*bh, y0+height) - y0
+        _clamp_stripe(envelope.GetRasterBand(1), x0, y0+r0, grid[r0:r1])
 
 
 @contextmanager
@@ -516,8 +552,18 @@ def planned_tiles(args, step, *, bounds=None, cache=None):
 
 
 def parameters(steps):
-    finest = steps.min()
-    shifts = sum(int(math.log2(s/finest)) << (2*i) for i, s in enumerate(steps.flat))
+    if steps.size not in (1, 16):
+        raise ValueError("expected 1 or 16 step values")
+    finest = float(steps.min())
+    if not finest > 0:
+        raise ValueError("step must be positive")
+    shifts = 0
+    for i, s in enumerate(steps.flat):
+        ratio = float(s) / finest
+        shift = round(math.log2(ratio)) if ratio > 0 else -1
+        if not 0 <= shift <= 3 or ratio != 1 << shift:
+            raise ValueError("block steps must be power-of-two multiples within 1–8x of the finest step")
+        shifts |= shift << (2*i)
     return finest, shifts
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract a rectangular offline region from a local DEMPACK1 without re-encoding."""
+"""Extract a rectangular offline region from a local DEMPACK2 without re-encoding."""
 
 import argparse
 from bisect import bisect_left
@@ -8,103 +8,73 @@ from pathlib import Path
 import struct
 import tempfile
 
-from dempack import (HEADER, LIMIT, PAGE, RESIDENT_LIMIT, Layout, directory_layout,
+from dempack import (HEADER, LIMIT, Layout, directory_layout,
                      footprint_field, region_bounds, tile_id, write_indexed)
 
 
 def check(ok):
     if not ok:
-        raise ValueError("invalid or unsupported DEMPACK1 directory")
+        raise ValueError("invalid or unsupported DEMPACK2 directory")
 
 
 def read(f, pos, size):
     f.seek(pos)
     data = f.read(size)
     if len(data) != size:
-        raise ValueError("truncated DEMPACK1")
+        raise ValueError("truncated DEMPACK2")
     return data
 
 
 class Directory:
-    """Read a small directory in full or only the pages covering the crop."""
+    """Read only the DEMPACK2 directory pages covering the requested crop."""
 
     def __init__(self, f):
         self.f = f
-        (magic, self.minimum, self.maximum, pitch, gutter, self.flags, pages, root, self.leaves,
-         self.data, self.length, self.count, self.unique, rect) = HEADER.unpack(read(f, 0, HEADER.size))
-        check(magic == b"DEMPACK1" and pitch == 256 and gutter == 2 and self.flags in (2, 6))
-        check(self.minimum <= self.maximum <= 15 and root == HEADER.size)
+        (magic, self.minimum, self.maximum, pitch, gutter, self.flags, self.page_size,
+         self.pages, self.runs, self.leaves, self.data, self.length, self.count,
+         self.unique, rect) = HEADER.unpack(read(f, 0, HEADER.size))
+        check(magic == b"DEMPACK2" and pitch == 256 and gutter == 2 and self.flags == 0)
+        check(self.minimum <= self.maximum <= 15 and 1 <= self.page_size <= 65535)
         self.footprint = None
         if rect:
             self.footprint = tuple((rect >> bit) & 65535 for bit in (0, 16, 32, 48))
             footprint_field(self.footprint, self.maximum)
-        check(0 < self.count <= LIMIT and self.unique <= self.count and 0 < pages <= self.count)
-        check(self.data+self.length == f.seek(0, 2))
-        check(20*self.unique <= self.length <= ((1 << 19)-1)*self.unique)
-        if self.flags == 2:
-            check(self.count <= RESIDENT_LIMIT and pages <= 64 and self.leaves == root+16*pages)
-            runs = self.data-self.leaves-16*self.unique
-            check(16*pages <= runs <= 16*self.count)
-        else:
-            check(self.leaves == root+32*pages)
-            check(36*pages <= self.data-self.leaves <= 36*self.count)
+        check(0 < self.pages <= self.runs <= self.count <= LIMIT)
+        check((self.pages - 1) * self.page_size < self.runs <= self.pages * self.page_size)
+        check(self.unique <= self.runs)
+        check(self.leaves == HEADER.size + 32 * self.pages)
+        check(self.data == self.leaves + 36 * self.runs)
+        check(self.data + self.length == f.seek(0, 2))
+        check(20 * self.unique <= self.length <= ((1 << 19) - 1) * self.unique)
 
         self.low, self.high = (4**self.minimum-1)//3, (4**(self.maximum+1)-1)//3
-        self.prefix = read(f, root, self.leaves-root)
-
-    def small_runs(self):
-        # Small directories assign content keys in first-reference order.
-        # Scan all their runs, even if the first use lies outside the crop.
-        keys = read(self.f, self.data-16*self.unique, 16*self.unique)
-        seen = {}
-        cursor = total = next_offset = 0
-        for first, offset, length, n in struct.iter_unpack("<IIII", self.prefix):
-            check(offset == cursor and 0 < n <= 1024 and length == n*16)
-            cursor += length
-            check(self.leaves+cursor <= self.data-16*self.unique)
-            page = read(self.f, self.leaves+offset, length)
-            for i, (start, run, ref) in enumerate(struct.iter_unpack("<IIQ", page)):
-                check(i or start == first)
-                total += run
-                digest = None
-                if not ref >> 63:
-                    pos, size = ref & ((1 << 44)-1), ref >> 44
-                    if pos not in seen:
-                        check(pos == next_offset and len(seen) < self.unique)
-                        next_offset += size
-                        seen[pos] = size, len(seen)
-                    stored, index = seen[pos]
-                    check(stored == size)
-                    digest = keys[16*index:16*index+16]
-                yield start, run, ref, digest
-        check(self.leaves+cursor == self.data-16*self.unique and total == self.count)
-        check(next_offset == self.length and len(seen) == self.unique)
+        self.prefix = read(f, HEADER.size, self.leaves - HEADER.size)
 
     def paged_runs(self, wanted):
-        # The paged directory carries content keys in each leaf, so unrelated
-        # pages need no I/O, even when two pages share the same payload.
+        # Each leaf carries content keys, so unrelated pages need no I/O,
+        # even when two pages share the same payload.
         low = self.low
         cursor = 0
-        for first, stop, offset, size, key in struct.iter_unpack("<IIII16s", self.prefix):
-            check(low <= first < stop <= self.high and offset == cursor)
-            check(0 < size <= PAGE*36 and size % 36 == 0)
+        for idx, (first, stop, run_offset, run_count, key) in enumerate(struct.iter_unpack("<IIII16s", self.prefix)):
+            check(low <= first < stop <= self.high and run_offset == cursor)
+            check(run_count == self.page_size if idx + 1 < self.pages else 0 < run_count <= self.page_size)
             low = stop
-            cursor += size
-            check(self.leaves+cursor <= self.data)
+            cursor += run_count
+            check(cursor <= self.runs)
             i = bisect_left(wanted, first)
             if i == len(wanted) or wanted[i] >= stop:
                 continue
-            page = read(self.f, self.leaves+offset, size)
+            page = read(self.f, self.leaves + run_offset * 36, run_count * 36)
             if hashlib.sha256(page).digest()[:16] != key:
                 raise ValueError("DEM page checksum mismatch")
             end = first
             for i, (start, run, ref, index, digest) in enumerate(struct.iter_unpack("<IIQI16s", page)):
                 check((i or start == first) and start >= end and start+run <= stop and run <= self.count)
-                check(index == 0 if ref >> 63 else index < self.unique)
+                check((index == 0 and digest == bytes(16)) if ref >> 63 else index < self.unique)
                 end = start+run
                 yield start, run, ref, digest
             check(end == stop)
-        check(self.leaves+cursor == self.data)
+        check(cursor == self.runs)
 
     def crop_footprint(self, bbox, hi):
         if self.footprint is None:
@@ -131,10 +101,9 @@ class Directory:
             raise ValueError("source pack does not cover the requested region")
         wanted = sorted(tile_id(z, x, y) for z, (l, t, r, b) in bounds.items()
                         for y in range(t, b) for x in range(l, r))
-        runs = self.small_runs() if self.flags == 2 else self.paged_runs(wanted)
         low = self.low
         index = {}
-        for first, run, ref, digest in runs:
+        for first, run, ref, digest in self.paged_runs(wanted):
             check(low <= first and 0 < run and first+run <= self.high)
             low = first+run
             if ref >> 63:
@@ -173,7 +142,7 @@ def sizes(source, bbox, lo=None, hi=None):
         if not layout.count:
             continue
         unique = len(layout.offsets)
-        _, _, directory = directory_layout(layout.count, len(layout.entries), unique)
+        _, _, directory = directory_layout(len(layout.entries))
         yield lo, z, layout.count, unique, directory, layout.length
 
 

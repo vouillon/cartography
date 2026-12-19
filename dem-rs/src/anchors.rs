@@ -70,6 +70,9 @@ impl Blend<'_> {
     }
 
     fn edge_weight(mask: u8, width: f32, x: f32, y: f32) -> (f32, f32, f32) {
+        if mask == 0 {
+            return (1., 0., 0.);
+        }
         let east = u8::from(x > 128.);
         let south = u8::from(y > 128.);
         let ramp = |v: f32| {
@@ -242,6 +245,19 @@ pub fn extract_surface(
     blend: Option<Blend<'_>>,
     out: &mut [Anchor; PATCHES],
 ) -> usize {
+    if !base.is_finite() || !(step > 0. && step.is_finite()) {
+        return 0;
+    }
+    if let Some(b) = &blend
+        && (!b.base.is_finite()
+            || !(b.step > 0. && b.step.is_finite())
+            || !(b.scale > 0. && b.scale.is_finite())
+            || !b.offset[0].is_finite()
+            || !b.offset[1].is_finite()
+            || (b.mask as u8 != 0 && !(b.width > 0. && b.width <= 128.)))
+    {
+        return 0;
+    }
     let terrain = Terrain {
         q,
         base,
@@ -267,9 +283,13 @@ pub fn extract_surface(
                     let b = terrain.seed(x + dx, y + dy);
                     last = b;
                     // Half-open segments count an exact vertex once. Ignore
-                    // cliffs spanning more than one index interval per sample.
+                    // sea level (0 m) and cliffs spanning more than one index interval.
                     let level = (a.max(b) / 50.).floor() * 50.;
-                    if a.min(b) >= level || (b - a).abs() > 50. || level.abs() > 20000. {
+                    if a.min(b) >= level
+                        || (b - a).abs() > 50.
+                        || level == 0.
+                        || level.abs() > 20000.
+                    {
                         continue;
                     }
                     let f = (level - a) / (b - a);
@@ -417,11 +437,56 @@ mod tests {
         }
         let count = extract(&q, -206., 0.25, &mut out);
         assert!(count > 50);
+        assert!(out[..count].iter().any(|a| a[4] == -50.));
+        assert!(out[..count].iter().any(|a| a[4] == 50.));
         for &[x, y, tx, ty, z, g, _] in &out[..count] {
-            assert_eq!(z % 50., 0.);
+            assert!(z != 0. && z % 50. == 0.);
             assert!((x + 2. * y - 200. - z).abs() < 0.001);
             assert!(tx >= 0. && (tx + 2. * ty).abs() < 0.001);
             assert!((g - 5f32.sqrt()).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn invalid_surface_parameters_return_empty() {
+        let mut q = [0; SIZE];
+        for (i, h) in q.iter_mut().enumerate() {
+            *h = (i % N) as u16;
+        }
+        let mut out = [[0.; 7]; PATCHES];
+        assert_eq!(extract(&q, f32::NAN, 0.25, &mut out), 0);
+        assert_eq!(extract(&q, 0., 0., &mut out), 0);
+        assert_eq!(extract(&q, 0., -0.25, &mut out), 0);
+        let valid = Blend {
+            parent: &q,
+            base: 0.,
+            step: 0.25,
+            scale: 0.5,
+            offset: [0., 0.],
+            mask: 1,
+            width: 24.,
+        };
+        for bad in [
+            Blend { width: 0., ..valid },
+            Blend {
+                width: 129.,
+                ..valid
+            },
+            Blend {
+                width: f32::NAN,
+                ..valid
+            },
+            Blend { scale: 0., ..valid },
+            Blend { step: 0., ..valid },
+        ] {
+            assert_eq!(extract_surface(&q, 0., 0.25, Some(bad), &mut out), 0);
+        }
+        // High-byte sparse seam mask does not use width.
+        let seam_only = Blend {
+            mask: 1 << 8,
+            width: 0.,
+            ..valid
+        };
+        assert!(extract_surface(&q, 0., 0.25, Some(seam_only), &mut out) > 0);
     }
 }

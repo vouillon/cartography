@@ -109,43 +109,52 @@ let range url first last =
         reject_msg "DEM range request failed"
       else Promise.map (fun b -> (b, r##.status = 200)) r##arrayBuffer)
 
-(* A range server supplies the header, then the resident directory
-   (only the root for paged packs). Re-read the 64 bytes with the directory so a rebuild cannot
-   splice two different headers. Cache the resulting prefix as one manifest.
-   Without content keys, keep the original whole-file offline behaviour. *)
+(* Speculatively read up to 256 KiB on open so packs with up to ~8,190 pages
+   (8.38M runs at PAGE=1024, covering a latitude-capped planet) open in 1 RTT.
+   Only larger roots issue a second range fetch for bytes 0..root-1. *)
+let initial_probe = 262144.
+
+let u32_le s i =
+  Int64.to_float
+    (Int64.logand (Int64.of_int32 (String.get_int32_le s i)) 0xffffffffL)
+
 let load url =
-  (* Small packs have a 64-byte header + up to 64 roots, then at most 16384 pairs of 16-byte
-     entries and hashes. Each data length occupies 19 bits. *)
-  let max_prefix = 64. +. (64. *. 16.) +. (16384. *. 32.) in
-  let max_size = max_prefix +. (16384. *. 524287.) in
-  range url 0. 63.
+  range url 0. (initial_probe -. 1.)
   |> Promise.then_ (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
-      if whole then Promise.resolve buf
-      else if buf##.byteLength < 64 then reject_msg "invalid DEM header"
+      let got = float buf##.byteLength in
+      if got <. 64. then reject_msg "invalid DEM header"
       else
         let h = (Pack_source.of_array_buffer buf).sub_string ~pos:0 ~len:64 in
-        let data = Int64.to_float (String.get_int64_le h 32) in
-        let size = data +. Int64.to_float (String.get_int64_le h 40) in
-        let flags = Char.code h.[13] in
+        let min_z = Char.code h.[8] and max_z = Char.code h.[9] in
+        let pitch = String.get_uint16_le h 10 in
+        let gutter = Char.code h.[12] and flags = Char.code h.[13] in
+        let page_size = String.get_uint16_le h 14 in
+        let pages = u32_le h 16 and runs = u32_le h 20 in
         let root = Int64.to_float (String.get_int64_le h 24) in
+        let data = Int64.to_float (String.get_int64_le h 32) in
+        let length = Int64.to_float (String.get_int64_le h 40) in
+        let size = data +. length in
+        let count = u32_le h 48 and unique = u32_le h 52 in
         let valid =
-          if flags = 6 then
-            root =. 64. +. (32. *. float (String.get_uint16_le h 14))
-            && root >=. 96. && data >=. root
-            && data <=. root +. (65535. *. 256. *. 36.)
-          else
-            (flags = 0 || flags = 2) && data <=. max_prefix && size <=. max_size
+          String.starts_with ~prefix:"DEMPACK2" h
+          && min_z <= max_z && max_z <= 15 && pitch = 256 && gutter = 2
+          && flags = 0 && page_size > 0 && pages >=. 1. && runs >=. pages
+          && count >=. runs
+          && runs >. (pages -. 1.) *. float page_size
+          && runs <=. pages *. float page_size
+          && unique <=. runs
+          && root =. 64. +. (32. *. pages)
+          && data =. root +. (36. *. runs)
+          && length >=. 20. *. unique
+          && length <=. 524287. *. unique
         in
-        if
-          not
-            (String.starts_with ~prefix:"DEMPACK1" h
-            && valid && data >=. 96. && size >=. data)
-        then reject_msg "invalid DEM header"
-        else
-          let length =
-            if flags = 0 then size else if flags = 6 then root else data
-          in
-          range url 0. (length -. 1.) |> Promise.map fst)
+        if not valid then reject_msg "invalid DEM header"
+        else if whole || got =. size then Promise.resolve buf
+        else if got >=. root then
+          match slice_checked buf ~offset:0. ~len:(int_of_float root) with
+          | Some prefix -> Promise.resolve prefix
+          | None -> reject_msg "invalid DEM header"
+        else range url 0. (root -. 1.) |> Promise.map fst)
 
 let blob v =
   {

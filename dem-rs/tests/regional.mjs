@@ -1,4 +1,4 @@
-// Scan a rectangular paged DEMPACK1 without retaining its payloads or decoded grids.
+// Scan a rectangular DEMPACK2 without retaining its payloads or decoded grids.
 // node dem-rs/tests/regional.mjs web/data/swiss-region.dempack
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -13,7 +13,7 @@ function read(offset, len, key) {
   return b;
 }
 const {instance} = await WebAssembly.instantiate(readFileSync(new URL('../../web/data/dem.wasm', import.meta.url)));
-const root = pagedRoot(read(0, new DataView(read(0,64).buffer).getUint32(24,true)).buffer);
+const root = pagedRoot(read(0, Number(new DataView(read(0,64).buffer).getBigUint64(24,true))).buffer);
 assert.equal(root.size, fstatSync(fd).size);
 const times = [], labelTimes = [], blobs = [], levels = new Map(), pending = new Map();
 let next = root.data, z = root.min, total = 0, matched = 0;

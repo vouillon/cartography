@@ -22,15 +22,25 @@ GRIDS = {
 }
 
 
+def verify(path, checksum):
+    with path.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != checksum:
+            raise ValueError(f"checksum mismatch for {path}")
+
+
 def fetch(path, url, checksum=None):
     if not path.exists():
         tmp = path.with_suffix(path.suffix + ".part")
         subprocess.run(["curl", "-fsSL", "--retry", "2", "--max-time", "300", url, "-o", tmp], check=True)
+        if checksum:
+            try:
+                verify(tmp, checksum)
+            except ValueError:
+                tmp.unlink(missing_ok=True)
+                raise
         tmp.replace(path)
-    if checksum:
-        with path.open("rb") as f:
-            if hashlib.file_digest(f, "sha256").hexdigest() != checksum:
-                raise ValueError(f"checksum mismatch for {path}")
+    elif checksum:
+        verify(path, checksum)
     return path
 
 
