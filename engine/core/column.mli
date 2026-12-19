@@ -127,6 +127,11 @@ val with_dict : Dict.t -> 'a t -> 'a t
     given dictionary, adding strings to it as needed. Returns the column itself
     when it already uses that dictionary. *)
 
+val try_destroy : 'a t -> unit
+(** Immediately frees uniquely-owned, non-proxied off-heap buffers backing the
+    column (leaving shared dictionaries untouched). Caller must guarantee no
+    other live reference reads from the column afterwards. *)
+
 val of_list : 'a Type.t -> 'a list -> 'a t
 val of_options : 'a Type.t -> 'a option list -> 'a t
 

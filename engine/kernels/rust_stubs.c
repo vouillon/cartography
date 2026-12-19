@@ -80,6 +80,15 @@ extern int64_t osmk_pbf_dense_tags(const uint8_t *src, uintptr_t len, uintptr_t 
                                    int32_t *offsets, uintptr_t offsets_cap, int32_t *keys,
                                    int32_t *values, uintptr_t tags_pos, uintptr_t tags_cap,
                                    int64_t strings);
+extern int64_t osmk_pbf_scan_way_group(const uint8_t *src, uintptr_t gpos, uintptr_t glen,
+                                       int64_t *out_way_buf, uintptr_t way_off,
+                                       uintptr_t out_cap_ways, int64_t *out_stats);
+extern int64_t osmk_pbf_fill_ways(const uint8_t *src, uintptr_t src_len,
+                                  const int64_t *way_buf, uintptr_t n_ways, int64_t nstrings,
+                                  int64_t *dst_ids, int32_t *dst_ref_offs, int64_t *dst_refs,
+                                  uintptr_t dst_refs_cap, int32_t *dst_tag_offs,
+                                  int32_t *dst_tag_keys, int32_t *dst_tag_vals,
+                                  uintptr_t dst_tags_cap, int64_t *out_totals);
 extern void osmk_runs_of_i64(const int64_t *src, uintptr_t len, int64_t *values,
                              int64_t *lengths);
 extern void osmk_runs_of_i32(const int32_t *src, uintptr_t len, int64_t *values,
@@ -848,6 +857,57 @@ value caml_osmk_pbf_dense_tags_byte(value *argv, int argn)
       argv[0], Long_val(argv[1]), Long_val(argv[2]), Long_val(argv[3]), argv[4],
       Long_val(argv[5]), Long_val(argv[6]), argv[7], argv[8], Long_val(argv[9]),
       Long_val(argv[10]), Long_val(argv[11])));
+}
+
+intnat caml_osmk_pbf_scan_way_group(value s, intnat gpos, intnat glen, value way_buf,
+                                    intnat way_off, intnat out_cap_ways, value stats)
+{
+  const uint8_t *sp = (glen == 0) ? NULL : (const uint8_t *)String_val(s);
+  int64_t *wb = (out_cap_ways == 0) ? NULL : (int64_t *)Caml_ba_data_val(way_buf);
+  return (intnat)osmk_pbf_scan_way_group(sp, (uintptr_t)gpos, (uintptr_t)glen, wb,
+                                         (uintptr_t)way_off, (uintptr_t)out_cap_ways,
+                                         (int64_t *)Caml_ba_data_val(stats));
+}
+
+value caml_osmk_pbf_scan_way_group_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_pbf_scan_way_group(
+      argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3], Long_val(argv[4]),
+      Long_val(argv[5]), argv[6]));
+}
+
+intnat caml_osmk_pbf_fill_ways(value s, intnat src_len, value way_buf, intnat n_ways,
+                               intnat nstrings, value dst_ids, value dst_ref_offs,
+                               value dst_refs, intnat dst_refs_cap, value dst_tag_offs,
+                               value dst_tag_keys, value dst_tag_vals, intnat dst_tags_cap,
+                               value out_totals)
+{
+  if (n_ways == 0) {
+    int64_t *t = (int64_t *)Caml_ba_data_val(out_totals);
+    t[0] = 0;
+    t[1] = 0;
+    return 0;
+  }
+  const uint8_t *sp = (src_len == 0) ? NULL : (const uint8_t *)String_val(s);
+  int64_t *rp = (dst_refs_cap == 0) ? NULL : (int64_t *)Caml_ba_data_val(dst_refs);
+  int32_t *kp = (dst_tags_cap == 0) ? NULL : (int32_t *)Caml_ba_data_val(dst_tag_keys);
+  int32_t *vp = (dst_tags_cap == 0) ? NULL : (int32_t *)Caml_ba_data_val(dst_tag_vals);
+  return (intnat)osmk_pbf_fill_ways(
+      sp, (uintptr_t)src_len, (const int64_t *)Caml_ba_data_val(way_buf), (uintptr_t)n_ways,
+      (int64_t)nstrings, (int64_t *)Caml_ba_data_val(dst_ids),
+      (int32_t *)Caml_ba_data_val(dst_ref_offs), rp, (uintptr_t)dst_refs_cap,
+      (int32_t *)Caml_ba_data_val(dst_tag_offs), kp, vp, (uintptr_t)dst_tags_cap,
+      (int64_t *)Caml_ba_data_val(out_totals));
+}
+
+value caml_osmk_pbf_fill_ways_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_pbf_fill_ways(
+      argv[0], Long_val(argv[1]), argv[2], Long_val(argv[3]), Long_val(argv[4]), argv[5],
+      argv[6], argv[7], Long_val(argv[8]), argv[9], argv[10], argv[11], Long_val(argv[12]),
+      argv[13]));
 }
 
 value caml_osmk_runs_of_int64(value src, intnat pos, intnat len, value values, value lengths)

@@ -692,21 +692,35 @@ type run = {
   read_first : (int -> Column.any array) option;
       (** Optional cached 1-row key snapshot of row 0 of chunk [c] (no disk
           decode). *)
+  advise_before : (int -> int ref -> unit) option;
+      (** Optional MADV_DONTNEED callback for chunks strictly before [c]. *)
 }
 
 (* The non-empty chunks of [lengths], numbered anew. *)
-let non_empty lengths read read_keys read_first =
+let non_empty ?advise_before lengths read read_keys read_first =
   let ids =
     Array.of_list
       (List.filter
          (fun c -> lengths.(c) > 0)
          (List.init (Array.length lengths) Fun.id))
   in
+  let advise_before =
+    Option.map
+      (fun adv c last_advised ->
+        let orig =
+          if c <= 0 then 0
+          else if c < Array.length ids then ids.(c)
+          else Array.length lengths
+        in
+        adv orig last_advised)
+      advise_before
+  in
   {
     lengths = Array.map (fun c -> lengths.(c)) ids;
     read = (fun c -> read ids.(c));
     read_keys = (fun c -> read_keys ids.(c));
     read_first = Option.map (fun rf c -> rf ids.(c)) read_first;
+    advise_before;
   }
 
 let run_chunks r = Array.length r.lengths
@@ -730,7 +744,8 @@ let run_of_chunks (cs : Column.any array array) =
 
 let run_of_store ~keys st =
   let width = Array.length (Store.types st) in
-  non_empty (Store.chunk_lengths st) (Store.read st)
+  non_empty ~advise_before:(Store.advise_before st) (Store.chunk_lengths st)
+    (Store.read st)
     (fun c ->
       let cols = Store.read_columns st c keys in
       (* Only the key positions are compared. *)
@@ -908,6 +923,31 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows
       forced.(p) <- 0
     done
   in
+  let last_advised = Array.init nr (fun _ -> ref 0) in
+  let advise_range_done p =
+    for r = 0 to nr - 1 do
+      match runs.(r).advise_before with
+      | None -> ()
+      | Some adv ->
+          let pos = bounds.(p + 1).(r) in
+          let st = starts.(r) in
+          let nc = Array.length st - 1 in
+          if nc > 0 && pos > 0 then begin
+            let c =
+              if pos >= st.(nc) then nc
+              else begin
+                let lo = ref 0 and hi = ref (nc - 1) in
+                while !lo < !hi do
+                  let mid = (!lo + !hi + 1) / 2 in
+                  if st.(mid) <= pos then lo := mid else hi := mid - 1
+                done;
+                !lo
+              end
+            in
+            if c > 0 then adv c last_advised.(r)
+          end
+    done
+  in
   let window =
     max 1 (Option.value window ~default:(Engine_pool.Pool.domains () + 1))
   in
@@ -928,7 +968,9 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows
         forced.(p) <- 0;
         emitted := p + 1;
         Fun.protect
-          ~finally:(fun () -> release bytes)
+          ~finally:(fun () ->
+            release bytes;
+            advise_range_done p)
           (fun () -> List.iter emit batches))
   with
   | () -> ()

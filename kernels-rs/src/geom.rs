@@ -196,15 +196,15 @@ fn ring_sign_and_bbox_i32(xs: &[i32], ys: &[i32]) -> (i32, i32, i32, i32, i32) {
     let mut xmax = x0_32;
     let mut ymin = y0_32;
     let mut ymax = y0_32;
-    let mut sum: i128 = 0;
     let prev_x32 = unsafe { *xs.get_unchecked(1) };
     let prev_y32 = unsafe { *ys.get_unchecked(1) };
     xmin = xmin.min(prev_x32);
     xmax = xmax.max(prev_x32);
     ymin = ymin.min(prev_y32);
     ymax = ymax.max(prev_y32);
-    let mut ax = (prev_x32 as i64 - x0) as i128;
-    let mut ay = (prev_y32 as i64 - y0) as i128;
+    let mut ax = prev_x32 as i64 - x0;
+    let mut ay = prev_y32 as i64 - y0;
+    let mut sum64: i64 = 0;
     for i in 2..n {
         let cur_x32 = unsafe { *xs.get_unchecked(i) };
         let cur_y32 = unsafe { *ys.get_unchecked(i) };
@@ -212,18 +212,26 @@ fn ring_sign_and_bbox_i32(xs: &[i32], ys: &[i32]) -> (i32, i32, i32, i32, i32) {
         xmax = xmax.max(cur_x32);
         ymin = ymin.min(cur_y32);
         ymax = ymax.max(cur_y32);
-        let bx = (cur_x32 as i64 - x0) as i128;
-        let by = (cur_y32 as i64 - y0) as i128;
-        sum += ax * by - ay * bx;
+        let bx = cur_x32 as i64 - x0;
+        let by = cur_y32 as i64 - y0;
+        sum64 = sum64.wrapping_add(ax.wrapping_mul(by).wrapping_sub(ay.wrapping_mul(bx)));
         ax = bx;
         ay = by;
     }
-    let sign = if sum > 0 {
-        1
-    } else if sum < 0 {
-        -1
+    let sx = xmax as i64 - xmin as i64;
+    let sy = ymax as i64 - ymin as i64;
+    // Exact in i64 whenever (n - 2) * sx * sy <= i64::MAX (for n <= 64, sx, sy < 2^27
+    // guarantees 62 * 2^54 < 2^60 << i64::MAX).
+    let sign = if n <= 64 && ((sx | sy) >> 27) == 0 {
+        if sum64 > 0 {
+            1
+        } else if sum64 < 0 {
+            -1
+        } else {
+            0
+        }
     } else {
-        0
+        ring_sign_i32(xs, ys)
     };
     (sign, xmin, xmax, ymin, ymax)
 }
@@ -674,7 +682,7 @@ impl EarcutState {
         let allow_grid = !self.force_linear;
         #[cfg(not(test))]
         let allow_grid = true;
-        if allow_grid && n_ref >= 32 && (self.sx > 0 || self.sy > 0) {
+        if allow_grid && n_ref >= 96 && (self.sx > 0 || self.sy > 0) {
             let shift = if n_ref <= 128 {
                 3u32
             } else if n_ref <= 512 {
@@ -1316,7 +1324,7 @@ impl EarcutState {
                 false
             } else if self.reflex_node.is_empty() {
                 true
-            } else if self.grid_active && self.reflex_node.len() >= 16 {
+            } else if self.grid_active && self.reflex_node.len() >= 64 {
                 self.is_ear_grid(ear, pv, nx)
             } else {
                 self.is_ear_reflex(ear, pv, nx)
@@ -2011,12 +2019,18 @@ fn try_triangulate_small_single_ring<O: TriOut>(
         if x2 == x0 && y2 == y0 {
             return Some(0);
         }
-        let cross =
-            ((x1 - x0) as i128) * ((y2 - y0) as i128) - ((y1 - y0) as i128) * ((x2 - x0) as i128);
-        if cross > 0 {
+        let sign = if ((x0 | x1 | x2 | y0 | y1 | y2) as u64) <= 0x3fff_ffff {
+            let c = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+            if c > 0 { 1 } else if c < 0 { -1 } else { 0 }
+        } else {
+            let c = ((x1 - x0) as i128) * ((y2 - y0) as i128)
+                - ((y1 - y0) as i128) * ((x2 - x0) as i128);
+            if c > 0 { 1 } else if c < 0 { -1 } else { 0 }
+        };
+        if sign > 0 {
             unsafe { dst.write_tri(0, base_v + 1, base_v + 2, base_v) };
             return Some(3);
-        } else if cross < 0 {
+        } else if sign < 0 {
             unsafe { dst.write_tri(0, base_v + 1, base_v, base_v + 2) };
             return Some(3);
         } else {
@@ -2029,21 +2043,37 @@ fn try_triangulate_small_single_ring<O: TriOut>(
         if !(x3 == x0 && y3 == y0) {
             let (x1, y1) = (rxs[1] as i64, rys[1] as i64);
             let (x2, y2) = (rxs[2] as i64, rys[2] as i64);
-            let t0 = ((x0 - x3) as i128) * ((y1 - y0) as i128)
-                - ((y0 - y3) as i128) * ((x1 - x0) as i128);
-            let t1 = ((x1 - x0) as i128) * ((y2 - y1) as i128)
-                - ((y1 - y0) as i128) * ((x2 - x1) as i128);
-            let t2 = ((x2 - x1) as i128) * ((y3 - y2) as i128)
-                - ((y2 - y1) as i128) * ((x3 - x2) as i128);
-            let t3 = ((x3 - x2) as i128) * ((y0 - y3) as i128)
-                - ((y3 - y2) as i128) * ((x0 - x3) as i128);
-            if t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0 {
+            let (all_pos, all_neg) =
+                if ((x0 | x1 | x2 | x3 | y0 | y1 | y2 | y3) as u64) <= 0x3fff_ffff {
+                    let t0 = (x0 - x3) * (y1 - y0) - (y0 - y3) * (x1 - x0);
+                    let t1 = (x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1);
+                    let t2 = (x2 - x1) * (y3 - y2) - (y2 - y1) * (x3 - x2);
+                    let t3 = (x3 - x2) * (y0 - y3) - (y3 - y2) * (x0 - x3);
+                    (
+                        t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0,
+                        t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0,
+                    )
+                } else {
+                    let t0 = ((x0 - x3) as i128) * ((y1 - y0) as i128)
+                        - ((y0 - y3) as i128) * ((x1 - x0) as i128);
+                    let t1 = ((x1 - x0) as i128) * ((y2 - y1) as i128)
+                        - ((y1 - y0) as i128) * ((x2 - x1) as i128);
+                    let t2 = ((x2 - x1) as i128) * ((y3 - y2) as i128)
+                        - ((y2 - y1) as i128) * ((x3 - x2) as i128);
+                    let t3 = ((x3 - x2) as i128) * ((y0 - y3) as i128)
+                        - ((y3 - y2) as i128) * ((x0 - x3) as i128);
+                    (
+                        t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0,
+                        t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0,
+                    )
+                };
+            if all_pos {
                 unsafe {
                     dst.write_tri(0, base_v + 2, base_v + 3, base_v);
                     dst.write_tri(3, base_v, base_v + 1, base_v + 2);
                 }
                 return Some(6);
-            } else if t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0 {
+            } else if all_neg {
                 unsafe {
                     dst.write_tri(0, base_v + 1, base_v, base_v + 3);
                     dst.write_tri(3, base_v + 3, base_v + 2, base_v + 1);

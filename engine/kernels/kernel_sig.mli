@@ -243,6 +243,29 @@ module type S = sig
     strings:int ->
     int
 
+  val pbf_scan_way_group :
+    string ->
+    pos:int ->
+    len:int ->
+    way_buf:Engine_buffer.int64s ->
+    way_off:int ->
+    stats:Engine_buffer.int64s ->
+    int
+
+  val pbf_fill_ways :
+    string ->
+    way_buf:Engine_buffer.int64s ->
+    n_ways:int ->
+    nstrings:int ->
+    ids:Engine_buffer.int64s ->
+    ref_offsets:Engine_buffer.int32s ->
+    refs:Engine_buffer.int64s ->
+    tag_offsets:Engine_buffer.int32s ->
+    tag_keys:Engine_buffer.int32s ->
+    tag_vals:Engine_buffer.int32s ->
+    totals:Engine_buffer.int64s ->
+    int
+
   val runs_of_int64 :
     Engine_buffer.int64s ->
     pos:int ->

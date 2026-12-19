@@ -299,7 +299,7 @@ let spill t =
     match Settings.memory () with
     | Some m
       when Budget.available () < m / 4
-           && Atomic.fetch_and_add spill_trim_counter 1 land 255 = 255 ->
+           && Atomic.fetch_and_add spill_trim_counter 1 land 31 = 31 ->
         ignore (malloc_trim () : bool)
     | _ -> ()
   end

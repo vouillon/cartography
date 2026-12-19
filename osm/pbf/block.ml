@@ -157,47 +157,14 @@ let parse_element c sc element =
     | _ -> Wire.skip c k
   done
 
-(* Calls [f] on each element of the groups, in file order, reusing a single element cursor. *)
-let iter_elements s groups sc f =
-  let elt_c = Wire.cursor ~pos:0 ~len:0 s in
-  List.iter
-    (fun (gpos, glen) ->
-      let c = Wire.cursor ~pos:gpos ~len:glen s in
-      while not (Wire.at_end c) do
-        let k = Wire.key c in
-        let element =
-          match Wire.field_number k with
-          | 1 -> Some Plain_node
-          | 2 -> Some Dense
-          | 3 -> Some Way_elt
-          | 4 -> Some Relation_elt
-          | _ -> None
-        in
-        match element with
-        | None -> Wire.skip c k
-        | Some e ->
-            Wire.expect k Wire.wt_length_delimited;
-            let pos = Wire.length_delimited c in
-            Wire.reset elt_c ~pos ~len:(c.pos - pos);
-            parse_element elt_c sc e;
-            f sc
-      done)
-    groups
-
-let count s r =
-  if r.pos < 0 then 0 else Wire.packed_count s ~pos:r.pos ~len:r.len
-
-let required sc bit what =
-  if sc.present land bit = 0 then
-    Wire.malformed "%s: missing required field" what
-
-let kind_of_element = function
-  | Dense | Plain_node -> Node
-  | Way_elt -> Way
-  | Relation_elt -> Relation
-
 (* ------------------------------------------------------------------------ *)
 (* Pass 1: validation and counts. *)
+
+type way_scratch = { mutable way_buf : int64s; stats : int64s }
+
+let way_scratch_key =
+  Domain.DLS.new_key (fun () ->
+      { way_buf = create int64 (8192 * 7); stats = create int64 3 })
 
 (* Parsed elements recorded during Pass 1 so Pass 2 never re-parses the protobuf stream. *)
 type parsed_node =
@@ -244,10 +211,10 @@ type counts = {
   mutable relations : int;
   mutable members : int;
   mutable relation_tags : int;
-  (* Recorded parsed elements (Pass 1 -> Pass 2). Ways use a flat int array
-     of 7 ints per way: [id; k_pos; k_len; v_pos; v_len; r_pos; r_len]. *)
+  (* Recorded parsed elements (Pass 1 -> Pass 2). Ways use a flat int64 buffer
+     of 7 int64s per way: [id; k_pos; k_len; v_pos; v_len; r_pos; r_len]. *)
   mutable node_elts : parsed_node list;
-  mutable way_buf : int array;
+  mutable way_buf : int64s;
   mutable rel_elts : parsed_rel list;
   (* Completed segments, most recent first, and the current one. *)
   mutable segments : segment list;
@@ -256,29 +223,69 @@ type counts = {
   mutable seg_count : int;
 }
 
+let count s r =
+  if r.pos < 0 then 0 else Wire.packed_count s ~pos:r.pos ~len:r.len
+
+let required sc bit what =
+  if sc.present land bit = 0 then
+    Wire.malformed "%s: missing required field" what
+
+let kind_of_element = function
+  | Dense | Plain_node -> Node
+  | Way_elt -> Way
+  | Relation_elt -> Relation
+
+let grow_way_buf n min_ways =
+  let cur_cap = A.dim n.way_buf / 7 in
+  let cap' = ref (max 512 cur_cap) in
+  while !cap' < min_ways do
+    cap' := !cap' * 2
+  done;
+  let a = create int64 (!cap' * 7) in
+  if n.ways > 0 then
+    A.blit (A.sub n.way_buf 0 (n.ways * 7)) (A.sub a 0 (n.ways * 7));
+  n.way_buf <- a
+
 let push_way n (sc : scratch) =
   let idx = n.ways * 7 in
-  let cap = Array.length n.way_buf in
-  if idx + 7 > cap then begin
-    let cap' = if cap = 0 then 512 * 7 else cap * 2 in
-    let a = Array.make cap' 0 in
-    if idx > 0 then Array.blit n.way_buf 0 a 0 idx;
-    n.way_buf <- a
-  end;
+  let cap = A.dim n.way_buf in
+  if idx + 7 > cap then grow_way_buf n (n.ways + 1);
   let a = n.way_buf in
-  Array.unsafe_set a idx sc.id;
-  Array.unsafe_set a (idx + 1) sc.keys.pos;
-  Array.unsafe_set a (idx + 2) sc.keys.len;
-  Array.unsafe_set a (idx + 3) sc.vals.pos;
-  Array.unsafe_set a (idx + 4) sc.vals.len;
-  Array.unsafe_set a (idx + 5) sc.refs.pos;
-  Array.unsafe_set a (idx + 6) sc.refs.len
+  A.unsafe_set a idx (Int64.of_int sc.id);
+  A.unsafe_set a (idx + 1) (Int64.of_int sc.keys.pos);
+  A.unsafe_set a (idx + 2) (Int64.of_int sc.keys.len);
+  A.unsafe_set a (idx + 3) (Int64.of_int sc.vals.pos);
+  A.unsafe_set a (idx + 4) (Int64.of_int sc.vals.len);
+  A.unsafe_set a (idx + 5) (Int64.of_int sc.refs.pos);
+  A.unsafe_set a (idx + 6) (Int64.of_int sc.refs.len)
 
 let close_segment n =
   if n.seg_count > 0 then
     n.segments <-
       { kind = n.seg_kind; first = n.seg_first; count = n.seg_count }
       :: n.segments
+
+let kind_equal a b =
+  match (a, b) with
+  | Node, Node | Way, Way | Relation, Relation -> true
+  | _ -> false
+
+let record_segment n kind elements =
+  if elements > 0 then
+    if n.seg_count > 0 && kind_equal n.seg_kind kind then
+      n.seg_count <- n.seg_count + elements
+    else begin
+      close_segment n;
+      n.seg_kind <- kind;
+      (* Index of the first new element in its kind's columns. *)
+      n.seg_first <-
+        (match kind with
+          | Node -> n.nodes
+          | Way -> n.ways
+          | Relation -> n.relations)
+        - elements;
+      n.seg_count <- elements
+    end
 
 let tag_count s sc what =
   let n = count s sc.keys in
@@ -375,27 +382,58 @@ let count_element s n sc =
         n.members <- n.members + m;
         1
   in
-  let kind_equal a b =
-    match (a, b) with
-    | Node, Node | Way, Way | Relation, Relation -> true
-    | _ -> false
-  in
-  let kind = kind_of_element sc.element in
-  if elements > 0 then
-    if n.seg_count > 0 && kind_equal n.seg_kind kind then
-      n.seg_count <- n.seg_count + elements
-    else begin
-      close_segment n;
-      n.seg_kind <- kind;
-      (* Index of the first new element in its kind's columns. *)
-      n.seg_first <-
-        (match kind with
-          | Node -> n.nodes
-          | Way -> n.ways
-          | Relation -> n.relations)
-        - elements;
-      n.seg_count <- elements
-    end
+  record_segment n (kind_of_element sc.element) elements
+
+(* Scans all groups in file order, using the batched Rust Way scanner for pure-Way
+   groups and falling back to the element-by-element OCaml parser otherwise. *)
+let scan_groups s groups sc n stats =
+  let elt_c = Wire.cursor ~pos:0 ~len:0 s in
+  List.iter
+    (fun (gpos, glen) ->
+      let rec try_way_group () =
+        let r =
+          Engine_kernels.Active.pbf_scan_way_group s ~pos:gpos ~len:glen
+            ~way_buf:n.way_buf ~way_off:n.ways ~stats
+        in
+        if r > 0 then begin
+          let cur_cap = A.dim n.way_buf / 7 in
+          grow_way_buf n (max (n.ways + 1) (cur_cap * 2));
+          try_way_group ()
+        end
+        else r
+      in
+      if glen > 0 && try_way_group () = 0 then begin
+        let nw = Int64.to_int (A.unsafe_get stats 0) in
+        let nt = Int64.to_int (A.unsafe_get stats 1) in
+        let nr = Int64.to_int (A.unsafe_get stats 2) in
+        n.ways <- n.ways + nw;
+        n.way_tags <- n.way_tags + nt;
+        n.way_refs <- n.way_refs + nr;
+        record_segment n Way nw
+      end
+      else begin
+        let c = Wire.cursor ~pos:gpos ~len:glen s in
+        while not (Wire.at_end c) do
+          let k = Wire.key c in
+          let element =
+            match Wire.field_number k with
+            | 1 -> Some Plain_node
+            | 2 -> Some Dense
+            | 3 -> Some Way_elt
+            | 4 -> Some Relation_elt
+            | _ -> None
+          in
+          match element with
+          | None -> Wire.skip c k
+          | Some e ->
+              Wire.expect k Wire.wt_length_delimited;
+              let pos = Wire.length_delimited c in
+              Wire.reset elt_c ~pos ~len:(c.pos - pos);
+              parse_element elt_c sc e;
+              count_element s n sc
+        done
+      end)
+    groups
 
 (* ------------------------------------------------------------------------ *)
 (* Pass 2: filling the columns directly from Pass 1's parsed records. *)
@@ -489,27 +527,40 @@ let fill_node s f = function
             ~v_len;
       f.node <- i + 1
 
-let fill_ways s f (way_buf : int array) n_ways =
+let fill_ways s f (way_buf : int64s) n_ways stats =
   let ways = f.b.ways in
-  for i = 0 to n_ways - 1 do
-    let idx = i * 7 in
-    let id = Array.unsafe_get way_buf idx in
-    let k_pos = Array.unsafe_get way_buf (idx + 1) in
-    let k_len = Array.unsafe_get way_buf (idx + 2) in
-    let v_pos = Array.unsafe_get way_buf (idx + 3) in
-    let v_len = Array.unsafe_get way_buf (idx + 4) in
-    let r_pos = Array.unsafe_get way_buf (idx + 5) in
-    let r_len = Array.unsafe_get way_buf (idx + 6) in
-    A.unsafe_set ways.ids i (Int64.of_int id);
-    A.unsafe_set ways.ref_offsets i (Int32.of_int f.way_ref);
-    f.way_ref <-
-      f.way_ref
-      + delta_zigzag_range s ~pos:r_pos ~len:r_len ways.refs ~dst_pos:f.way_ref;
-    f.way_tag <-
-      f.way_tag
-      + fill_tags_range s f ways.tags i f.way_tag ~k_pos ~k_len ~v_pos ~v_len
-  done;
-  f.way <- n_ways
+  if
+    Engine_kernels.Active.pbf_fill_ways s ~way_buf ~n_ways ~nstrings:f.nstrings
+      ~ids:ways.ids ~ref_offsets:ways.ref_offsets ~refs:ways.refs
+      ~tag_offsets:ways.tags.offsets ~tag_keys:ways.tags.keys
+      ~tag_vals:ways.tags.values ~totals:stats
+    = 0
+  then begin
+    f.way <- n_ways;
+    f.way_ref <- Int64.to_int (A.unsafe_get stats 0);
+    f.way_tag <- Int64.to_int (A.unsafe_get stats 1)
+  end
+  else begin
+    for i = 0 to n_ways - 1 do
+      let idx = i * 7 in
+      let id = Int64.to_int (A.unsafe_get way_buf idx) in
+      let k_pos = Int64.to_int (A.unsafe_get way_buf (idx + 1)) in
+      let k_len = Int64.to_int (A.unsafe_get way_buf (idx + 2)) in
+      let v_pos = Int64.to_int (A.unsafe_get way_buf (idx + 3)) in
+      let v_len = Int64.to_int (A.unsafe_get way_buf (idx + 4)) in
+      let r_pos = Int64.to_int (A.unsafe_get way_buf (idx + 5)) in
+      let r_len = Int64.to_int (A.unsafe_get way_buf (idx + 6)) in
+      A.unsafe_set ways.ids i (Int64.of_int id);
+      A.unsafe_set ways.ref_offsets i (Int32.of_int f.way_ref);
+      f.way_ref <-
+        f.way_ref
+        + delta_zigzag_range s ~pos:r_pos ~len:r_len ways.refs ~dst_pos:f.way_ref;
+      f.way_tag <-
+        f.way_tag
+        + fill_tags_range s f ways.tags i f.way_tag ~k_pos ~k_len ~v_pos ~v_len
+    done;
+    f.way <- n_ways
+  end
 
 let fill_rel s f (r : parsed_rel) =
   let rels = f.b.relations and i = f.relation in
@@ -608,6 +659,7 @@ let decode s =
   if abs !lat_offset > max_offset || abs !lon_offset > max_offset then
     Wire.malformed "coordinate offset out of range";
   (* Pass 1. *)
+  let ws = Domain.DLS.get way_scratch_key in
   let sc = scratch () in
   let n =
     {
@@ -620,7 +672,7 @@ let decode s =
       members = 0;
       relation_tags = 0;
       node_elts = [];
-      way_buf = [||];
+      way_buf = ws.way_buf;
       rel_elts = [];
       segments = [];
       seg_kind = Node;
@@ -628,7 +680,7 @@ let decode s =
       seg_count = 0;
     }
   in
-  iter_elements s groups sc (count_element s n);
+  scan_groups s groups sc n ws.stats;
   close_segment n;
   (* Pass 2. *)
   let b =
@@ -679,7 +731,9 @@ let decode s =
   in
   if not (List.is_empty n.node_elts) then
     List.iter (fill_node s f) (List.rev n.node_elts);
-  if n.ways > 0 then fill_ways s f n.way_buf n.ways;
+  if n.ways > 0 then fill_ways s f n.way_buf n.ways ws.stats;
+  if A.dim n.way_buf > A.dim ws.way_buf && A.dim n.way_buf <= 32768 * 7 then
+    ws.way_buf <- n.way_buf;
   if not (List.is_empty n.rel_elts) then
     List.iter (fill_rel s f) (List.rev n.rel_elts);
   A.set b.nodes.tags.offsets n.nodes (Int32.of_int f.node_tag);

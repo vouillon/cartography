@@ -3,18 +3,22 @@ module C = Geom.Coords
 let fast_bound = 0x4000_0000 (* 2^30 *)
 let float_bound = 0x1p61
 
-let det_sign a b c d =
+let[@inline] det_sign a b c d =
   if abs a lor abs b lor abs c lor abs d < fast_bound then
-    Int.compare (a * b) (c * d)
+    let p = a * b and q = c * d in
+    if p < q then -1 else if p > q then 1 else 0
   else
     let f =
       (float_of_int a *. float_of_int b) -. (float_of_int c *. float_of_int d)
     in
-    if Float.abs f <. float_bound then Int.compare ((a * b) - (c * d)) 0
+    if Float.abs f <. float_bound then
+      let diff = (a * b) - (c * d) in
+      if diff < 0 then -1 else if diff > 0 then 1 else 0
     else if f >. 0. then 1
     else -1
 
-let orient ax ay bx by cx cy = det_sign (bx - ax) (cy - ay) (by - ay) (cx - ax)
+let[@inline] orient ax ay bx by cx cy =
+  det_sign (bx - ax) (cy - ay) (by - ay) (cx - ax)
 
 (* Shoelace relative to the first vertex. Native ints wrap modulo 2^63, so
    [w] is the true doubled area modulo 2^63; [f] estimates it with an error

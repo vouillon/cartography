@@ -1220,8 +1220,8 @@ let tune_gc () =
     if Option.is_none (Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_") then begin
       let thresh =
         match mem with
-        | Some m -> min (8 lsl 20) (max (256 lsl 10) (m / 512))
-        | None -> 8 lsl 20
+        | Some m -> min (1 lsl 20) (max (256 lsl 10) (m / 4096))
+        | None -> 1 lsl 20
       in
       ignore (set_mmap_threshold thresh : bool)
     end
@@ -1252,6 +1252,8 @@ let with_ctx ?(batch_size = default_batch_size) (p : Physical.t) f =
             else if anon >= m / 2 then Gc.major ();
             ignore (malloc_trim () : bool)
           end
+          else if (Memstat.current ()).anon >= m / 2 then
+            ignore (malloc_trim () : bool)
       | None -> ())
     (fun () ->
       Scratch.with_scratch root (fun scratch ->

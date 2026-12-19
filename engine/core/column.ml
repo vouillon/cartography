@@ -2173,6 +2173,21 @@ let with_dict d c =
       Builder.append b c ~pos:0 ~len:c.length;
       Builder.finish b
 
+let rec try_destroy : type a. a t -> unit =
+ fun c ->
+  (match c.validity with
+  | Some v -> ignore (B.try_destroy v : bool)
+  | None -> ());
+  match c.data with
+  | Ints b -> ignore (B.try_destroy b : bool)
+  | Ints32 b -> ignore (B.try_destroy b : bool)
+  | Floats b -> ignore (B.try_destroy b : bool)
+  | Bools b -> ignore (B.try_destroy b : bool)
+  | Strings { codes; _ } -> ignore (B.try_destroy codes : bool)
+  | Lists { offsets; values } ->
+      ignore (B.try_destroy offsets : bool);
+      try_destroy values
+
 let of_list ty l =
   let b = Builder.create ty in
   List.iter (Builder.add b) l;

@@ -370,47 +370,52 @@ let tags dict (b : Block.t) ids (t : Block.tags) =
         Array.unsafe_set ranks id !r
       done
     end;
-    let n = A.dim t.offsets - 1 in
-    for i = 0 to n - 1 do
-      let lo = int32 t.offsets i and hi = int32 t.offsets (i + 1) in
-      let len = hi - lo in
-      if len = 2 then begin
-        let k0 = A.unsafe_get keys lo and k1 = A.unsafe_get keys (lo + 1) in
-        if
-          Array.unsafe_get ranks (Int32.to_int k0)
-          > Array.unsafe_get ranks (Int32.to_int k1)
-        then begin
-          A.unsafe_set keys lo k1;
-          A.unsafe_set keys (lo + 1) k0;
-          let v0 = A.unsafe_get vals lo in
-          A.unsafe_set vals lo (A.unsafe_get vals (lo + 1));
-          A.unsafe_set vals (lo + 1) v0
-        end
-      end
-      else if len > 2 then
-        for a = lo + 1 to hi - 1 do
-          let ka = A.unsafe_get keys a in
-          let ra = Array.unsafe_get ranks (Int32.to_int ka) in
-          let kprev = A.unsafe_get keys (a - 1) in
-          if Array.unsafe_get ranks (Int32.to_int kprev) > ra then begin
-            let va = A.unsafe_get vals a in
-            A.unsafe_set keys a kprev;
-            A.unsafe_set vals a (A.unsafe_get vals (a - 1));
-            let j = ref (a - 2) in
-            while
-              !j >= lo
-              && Array.unsafe_get ranks (Int32.to_int (A.unsafe_get keys !j))
-                 > ra
-            do
-              A.unsafe_set keys (!j + 1) (A.unsafe_get keys !j);
-              A.unsafe_set vals (!j + 1) (A.unsafe_get vals !j);
-              decr j
-            done;
-            A.unsafe_set keys (!j + 1) ka;
-            A.unsafe_set vals (!j + 1) va
+    if nk > 1 then begin
+      let n = A.dim t.offsets - 1 in
+      let lo = ref (int32 t.offsets 0) in
+      for i = 0 to n - 1 do
+        let lo_i = !lo in
+        let hi = int32 t.offsets (i + 1) in
+        lo := hi;
+        let len = hi - lo_i in
+        if len = 2 then begin
+          let k0 = A.unsafe_get keys lo_i and k1 = A.unsafe_get keys (lo_i + 1) in
+          if
+            Array.unsafe_get ranks (Int32.to_int k0)
+            > Array.unsafe_get ranks (Int32.to_int k1)
+          then begin
+            A.unsafe_set keys lo_i k1;
+            A.unsafe_set keys (lo_i + 1) k0;
+            let v0 = A.unsafe_get vals lo_i in
+            A.unsafe_set vals lo_i (A.unsafe_get vals (lo_i + 1));
+            A.unsafe_set vals (lo_i + 1) v0
           end
-        done
-    done;
+        end
+        else if len > 2 then
+          for a = lo_i + 1 to hi - 1 do
+            let ka = A.unsafe_get keys a in
+            let ra = Array.unsafe_get ranks (Int32.to_int ka) in
+            let kprev = A.unsafe_get keys (a - 1) in
+            if Array.unsafe_get ranks (Int32.to_int kprev) > ra then begin
+              let va = A.unsafe_get vals a in
+              A.unsafe_set keys a kprev;
+              A.unsafe_set vals a (A.unsafe_get vals (a - 1));
+              let j = ref (a - 2) in
+              while
+                !j >= lo_i
+                && Array.unsafe_get ranks (Int32.to_int (A.unsafe_get keys !j))
+                   > ra
+              do
+                A.unsafe_set keys (!j + 1) (A.unsafe_get keys !j);
+                A.unsafe_set vals (!j + 1) (A.unsafe_get vals !j);
+                decr j
+              done;
+              A.unsafe_set keys (!j + 1) ka;
+              A.unsafe_set vals (!j + 1) va
+            end
+          done
+      done
+    end;
     for i = 0 to nk - 1 do
       Array.unsafe_set ranks (Array.unsafe_get sorted i) (-1)
     done;

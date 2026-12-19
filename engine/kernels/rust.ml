@@ -348,6 +348,36 @@ external pbf_dense_tags_unsafe :
   (int[@untagged]) = "caml_osmk_pbf_dense_tags_byte" "caml_osmk_pbf_dense_tags"
 [@@noalloc]
 
+external pbf_scan_way_group_unsafe :
+  string ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged])
+  = "caml_osmk_pbf_scan_way_group_byte" "caml_osmk_pbf_scan_way_group"
+[@@noalloc]
+
+external pbf_fill_ways_unsafe :
+  string ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) = "caml_osmk_pbf_fill_ways_byte" "caml_osmk_pbf_fill_ways"
+[@@noalloc]
+
 external runs_of_int64_unsafe :
   Engine_buffer.int64s ->
   (int[@untagged]) ->
@@ -578,6 +608,35 @@ let pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values
     else
       pbf_dense_tags_unsafe s pos len nodes offsets offsets_pos
         (odim - offsets_pos) keys values tags_pos (tdim - tags_pos) strings
+
+let pbf_scan_way_group s ~pos ~len ~way_buf ~way_off ~stats =
+  check_str s ~pos ~len;
+  if way_off < 0 || Bigarray.Array1.dim stats < 3 then -1
+  else
+    let cap_ways = Bigarray.Array1.dim way_buf / 7 in
+    pbf_scan_way_group_unsafe s pos len way_buf way_off cap_ways stats
+
+let pbf_fill_ways s ~way_buf ~n_ways ~nstrings ~ids ~ref_offsets ~refs
+    ~tag_offsets ~tag_keys ~tag_vals ~totals =
+  if n_ways < 0 || Bigarray.Array1.dim totals < 2 then -1
+  else if n_ways = 0 then begin
+    Bigarray.Array1.unsafe_set totals 0 0L;
+    Bigarray.Array1.unsafe_set totals 1 0L;
+    0
+  end
+  else if
+    Bigarray.Array1.dim way_buf < n_ways * 7
+    || Bigarray.Array1.dim ids < n_ways
+    || Bigarray.Array1.dim ref_offsets < n_ways
+    || Bigarray.Array1.dim tag_offsets < n_ways
+  then -1
+  else
+    let refs_cap = Bigarray.Array1.dim refs in
+    let tags_cap =
+      min (Bigarray.Array1.dim tag_keys) (Bigarray.Array1.dim tag_vals)
+    in
+    pbf_fill_ways_unsafe s (String.length s) way_buf n_ways nstrings ids
+      ref_offsets refs refs_cap tag_offsets tag_keys tag_vals tags_cap totals
 
 let runs_of_int64 x ~pos ~len ~values ~lengths ~r =
   Engine_buffer.check_range x ~pos ~len;

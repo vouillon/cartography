@@ -1793,15 +1793,29 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                   (* The partition's chunks as they are (lookup_join gathers from several): a
                concatenated copy doubled the memory of each partition joined. Its rows
                and their index are counted. *)
-                  let right =
+                  let right, right_owned =
                     if chunks = 0 then
                       (* An empty right side (partitioned only because other operators held
                    more than the budget): one empty chunk, as when not partitioned. *)
-                      [| Store.to_columns build |]
+                      ([| Store.to_columns build |], [| false |])
                     else
-                      Array.init
-                        (stop - cuts.(p))
-                        (fun k -> Store.read build (cuts.(p) + k))
+                      let len = stop - cuts.(p) in
+                      let owned = Array.make len false in
+                      let arr =
+                        Array.init len (fun k ->
+                            let ci = cuts.(p) + k in
+                            owned.(k) <- not (Store.resident build ci);
+                            Store.read build ci)
+                      in
+                      (arr, owned)
+                  in
+                  let destroy_right () =
+                    for k = 0 to Array.length right - 1 do
+                      if right_owned.(k) then
+                        Array.iter
+                          (fun (Column.Any c) -> Column.try_destroy c)
+                          right.(k)
+                    done
                   in
                   let bytes =
                     Array.fold_left
@@ -1828,6 +1842,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                   Fun.protect
                     ~finally:(fun () ->
                       lookup_free prep;
+                      destroy_right ();
                       Scratch.release scratch bytes)
                     (fun () ->
                       let join =

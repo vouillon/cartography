@@ -65,6 +65,7 @@ const RADIX_BUCKETS: usize = 1 << RADIX_BITS;
 const RADIX_MASK: usize = RADIX_BUCKETS - 1;
 const RADIX_BUF_LEN: usize = 8;
 
+#[repr(align(32))]
 struct RadixBufs {
     keys: [[u64; RADIX_BUF_LEN]; RADIX_BUCKETS],
     idx: [[u32; RADIX_BUF_LEN]; RADIX_BUCKETS],
@@ -77,6 +78,96 @@ thread_local! {
             idx: [[0u32; RADIX_BUF_LEN]; RADIX_BUCKETS],
         })
     );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn radix_scatter_buffered_nt_avx2(
+    sk: &[u64],
+    si: &[u32],
+    dk: &mut [u64],
+    di: &mut [u32],
+    count: &mut [usize; RADIX_BUCKETS],
+    shift: usize,
+) {
+    use std::arch::x86_64::*;
+    let len = sk.len();
+    let skp = sk.as_ptr();
+    let sip = si.as_ptr();
+    let dkp = dk.as_mut_ptr();
+    let dip = di.as_mut_ptr();
+    let mut bpos = [0u8; RADIX_BUCKETS];
+    for d in 0..RADIX_BUCKETS {
+        bpos[d] = (count[d] & (RADIX_BUF_LEN - 1)) as u8;
+    }
+
+    RADIX_BUFS.with(|cell| {
+        let bufs = unsafe { &mut *cell.get() };
+        for i in 0..len {
+            unsafe {
+                let k = *skp.add(i);
+                let v = *sip.add(i);
+                let d = ((k >> shift) as usize) & RADIX_MASK;
+                let n = *bpos.get_unchecked(d) as usize;
+                *bufs.keys.get_unchecked_mut(d).get_unchecked_mut(n) = k;
+                *bufs.idx.get_unchecked_mut(d).get_unchecked_mut(n) = v;
+                let n1 = n + 1;
+                if n1 == RADIX_BUF_LEN {
+                    let cptr = count.get_unchecked_mut(d);
+                    let pos = *cptr;
+                    let s = pos & (RADIX_BUF_LEN - 1);
+                    if s == 0 {
+                        let kp = bufs.keys.get_unchecked(d).as_ptr() as *const __m256i;
+                        let dp = dkp.add(pos) as *mut __m256i;
+                        _mm256_stream_si256(dp, _mm256_load_si256(kp));
+                        _mm256_stream_si256(dp.add(1), _mm256_load_si256(kp.add(1)));
+                        let ip = bufs.idx.get_unchecked(d).as_ptr() as *const __m256i;
+                        _mm256_stream_si256(dip.add(pos) as *mut __m256i, _mm256_load_si256(ip));
+                        *cptr = pos + RADIX_BUF_LEN;
+                    } else {
+                        let cnt = RADIX_BUF_LEN - s;
+                        std::ptr::copy_nonoverlapping(
+                            bufs.keys.get_unchecked(d).as_ptr().add(s),
+                            dkp.add(pos),
+                            cnt,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            bufs.idx.get_unchecked(d).as_ptr().add(s),
+                            dip.add(pos),
+                            cnt,
+                        );
+                        *cptr = pos + cnt;
+                    }
+                    *bpos.get_unchecked_mut(d) = 0;
+                } else {
+                    *bpos.get_unchecked_mut(d) = n1 as u8;
+                }
+            }
+        }
+        for d in 0..RADIX_BUCKETS {
+            unsafe {
+                let cptr = count.get_unchecked_mut(d);
+                let pos = *cptr;
+                let s = pos & (RADIX_BUF_LEN - 1);
+                let end = *bpos.get_unchecked(d) as usize;
+                if end > s {
+                    let cnt = end - s;
+                    std::ptr::copy_nonoverlapping(
+                        bufs.keys.get_unchecked(d).as_ptr().add(s),
+                        dkp.add(pos),
+                        cnt,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        bufs.idx.get_unchecked(d).as_ptr().add(s),
+                        dip.add(pos),
+                        cnt,
+                    );
+                    *cptr = pos + cnt;
+                }
+            }
+        }
+        _mm_sfence();
+    });
 }
 
 #[inline(never)]
@@ -241,6 +332,16 @@ fn radix_sort(
             (&*keys, &*idx, &mut *tmp_keys, &mut *tmp_idx)
         };
         if len >= 4096 {
+            #[cfg(target_arch = "x86_64")]
+            if len >= 131_072
+                && (((dk.as_ptr() as usize) | (di.as_ptr() as usize)) & 31) == 0
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                unsafe { radix_scatter_buffered_nt_avx2(sk, si, dk, di, count, shift) };
+            } else {
+                radix_scatter_buffered(sk, si, dk, di, count, shift);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             radix_scatter_buffered(sk, si, dk, di, count, shift);
         } else {
             radix_scatter_direct(sk, si, dk, di, count, shift);
@@ -1891,6 +1992,417 @@ pub unsafe extern "C" fn osmk_pbf_dense_tags(
         return -1;
     }
     t as i64
+}
+
+/// Reads a bounded 63-bit varint from `src[pos..limit]`, matching OCaml `Wire.varint`.
+#[inline(always)]
+unsafe fn read_varint63_checked(src: *const u8, pos: &mut usize, limit: usize) -> Option<u64> {
+    let mut p = *pos;
+    if p >= limit {
+        return None;
+    }
+    let b0 = unsafe { *src.add(p) };
+    if b0 < 0x80 {
+        *pos = p + 1;
+        return Some(b0 as u64);
+    }
+    let mut acc = (b0 & 0x7f) as u64;
+    p += 1;
+    let mut shift = 7u32;
+    loop {
+        if p >= limit {
+            return None;
+        }
+        let b = unsafe { *src.add(p) };
+        p += 1;
+        if shift < 63 {
+            acc |= ((b & 0x7f) as u64) << shift;
+        }
+        if b < 0x80 {
+            *pos = p;
+            return Some(acc & 0x7fff_ffff_ffff_ffff);
+        }
+        if shift >= 63 {
+            return None;
+        }
+        shift += 7;
+    }
+}
+
+/// Counts varints in a small packed slice `ptr[0..len]`, returning -1 if truncated.
+#[inline(always)]
+unsafe fn pbf_count_packed_checked(ptr: *const u8, len: usize) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    if unsafe { *ptr.add(len - 1) } >= 0x80 {
+        return -1;
+    }
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let w = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
+        n += ((!w) & 0x8080_8080_8080_8080u64).count_ones() as usize;
+        i += 8;
+    }
+    while i < len {
+        if unsafe { *ptr.add(i) } < 0x80 {
+            n += 1;
+        }
+        i += 1;
+    }
+    n as i64
+}
+
+/// Scans a PrimitiveGroup consisting solely of Way messages (field 3) in `src[gpos..gpos+glen]`.
+/// Writes 7 `i64`s per way `[id, k_pos, k_len, v_pos, v_len, r_pos, r_len]` starting at
+/// `out_way_buf[way_off * 7 ..]` and writes `[n_ways, total_tags, total_refs]` into `out_stats`.
+/// Returns:
+/// - `0` on success,
+/// - `1` if `out_way_buf` needs more capacity (`way_off + n_ways >= out_cap_ways`),
+/// - `-1` on any non-Way element, malformed protobuf, or unsupported encoding (caller falls back).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pbf_scan_way_group(
+    src: *const u8,
+    gpos: usize,
+    glen: usize,
+    out_way_buf: *mut i64,
+    way_off: usize,
+    out_cap_ways: usize,
+    out_stats: *mut i64,
+) -> i64 {
+    let mut pos = gpos;
+    let limit = gpos + glen;
+    let mut n_ways = 0usize;
+    let mut total_tags = 0usize;
+    let mut total_refs = 0usize;
+
+    while pos < limit {
+        let Some(k) = (unsafe { read_varint63_checked(src, &mut pos, limit) }) else {
+            return -1;
+        };
+        if (k & 7) != 2 || (k >> 3) != 3 {
+            return -1;
+        }
+        let Some(raw_len) = (unsafe { read_varint63_checked(src, &mut pos, limit) }) else {
+            return -1;
+        };
+        let elt_len_i = wrap63(raw_len as i64);
+        if elt_len_i < 0 || (elt_len_i as usize) > limit - pos {
+            return -1;
+        }
+        let elt_len = elt_len_i as usize;
+        let mut ep = pos;
+        let elt_limit = pos + elt_len;
+        pos = elt_limit;
+
+        if way_off + n_ways >= out_cap_ways {
+            return 1;
+        }
+
+        let mut has_id = false;
+        let mut id = 0i64;
+        let mut k_pos = -1i64;
+        let mut k_len = 0i64;
+        let mut v_pos = -1i64;
+        let mut v_len = 0i64;
+        let mut r_pos = -1i64;
+        let mut r_len = 0i64;
+
+        while ep < elt_limit {
+            let Some(fk) = (unsafe { read_varint63_checked(src, &mut ep, elt_limit) }) else {
+                return -1;
+            };
+            let fwt = fk & 7;
+            let ffn = fk >> 3;
+            if ffn == 0 {
+                return -1;
+            }
+            match ffn {
+                1 => {
+                    if fwt != 0 {
+                        return -1;
+                    }
+                    let Some(v) = (unsafe { read_varint63_checked(src, &mut ep, elt_limit) })
+                    else {
+                        return -1;
+                    };
+                    id = wrap63(v as i64);
+                    has_id = true;
+                }
+                2 => {
+                    if fwt != 2 || k_pos >= 0 {
+                        return -1;
+                    }
+                    let Some(rl) = (unsafe { read_varint63_checked(src, &mut ep, elt_limit) })
+                    else {
+                        return -1;
+                    };
+                    let l = wrap63(rl as i64);
+                    if l < 0 || (l as usize) > elt_limit - ep {
+                        return -1;
+                    }
+                    k_pos = ep as i64;
+                    k_len = l;
+                    ep += l as usize;
+                }
+                3 => {
+                    if fwt != 2 || v_pos >= 0 {
+                        return -1;
+                    }
+                    let Some(rl) = (unsafe { read_varint63_checked(src, &mut ep, elt_limit) })
+                    else {
+                        return -1;
+                    };
+                    let l = wrap63(rl as i64);
+                    if l < 0 || (l as usize) > elt_limit - ep {
+                        return -1;
+                    }
+                    v_pos = ep as i64;
+                    v_len = l;
+                    ep += l as usize;
+                }
+                8 => {
+                    if fwt != 2 || r_pos >= 0 {
+                        return -1;
+                    }
+                    let Some(rl) = (unsafe { read_varint63_checked(src, &mut ep, elt_limit) })
+                    else {
+                        return -1;
+                    };
+                    let l = wrap63(rl as i64);
+                    if l < 0 || (l as usize) > elt_limit - ep {
+                        return -1;
+                    }
+                    r_pos = ep as i64;
+                    r_len = l;
+                    ep += l as usize;
+                }
+                _ => match fwt {
+                    0 => {
+                        if unsafe { read_varint63_checked(src, &mut ep, elt_limit) }.is_none() {
+                            return -1;
+                        }
+                    }
+                    1 => {
+                        if elt_limit - ep < 8 {
+                            return -1;
+                        }
+                        ep += 8;
+                    }
+                    2 => {
+                        let Some(rl) =
+                            (unsafe { read_varint63_checked(src, &mut ep, elt_limit) })
+                        else {
+                            return -1;
+                        };
+                        let l = wrap63(rl as i64);
+                        if l < 0 || (l as usize) > elt_limit - ep {
+                            return -1;
+                        }
+                        ep += l as usize;
+                    }
+                    5 => {
+                        if elt_limit - ep < 4 {
+                            return -1;
+                        }
+                        ep += 4;
+                    }
+                    _ => return -1,
+                },
+            }
+        }
+
+        if !has_id {
+            return -1;
+        }
+        let nk = if k_pos >= 0 {
+            let c = unsafe { pbf_count_packed_checked(src.add(k_pos as usize), k_len as usize) };
+            if c < 0 {
+                return -1;
+            }
+            c
+        } else {
+            0
+        };
+        let nv = if v_pos >= 0 {
+            let c = unsafe { pbf_count_packed_checked(src.add(v_pos as usize), v_len as usize) };
+            if c < 0 {
+                return -1;
+            }
+            c
+        } else {
+            0
+        };
+        if nk != nv {
+            return -1;
+        }
+        let nr = if r_pos >= 0 {
+            let c = unsafe { pbf_count_packed_checked(src.add(r_pos as usize), r_len as usize) };
+            if c < 0 {
+                return -1;
+            }
+            c
+        } else {
+            0
+        };
+
+        let base = (way_off + n_ways) * 7;
+        unsafe {
+            *out_way_buf.add(base) = id;
+            *out_way_buf.add(base + 1) = k_pos;
+            *out_way_buf.add(base + 2) = k_len;
+            *out_way_buf.add(base + 3) = v_pos;
+            *out_way_buf.add(base + 4) = v_len;
+            *out_way_buf.add(base + 5) = r_pos;
+            *out_way_buf.add(base + 6) = r_len;
+        }
+        n_ways += 1;
+        total_tags += nk as usize;
+        total_refs += nr as usize;
+    }
+
+    unsafe {
+        *out_stats.add(0) = n_ways as i64;
+        *out_stats.add(1) = total_tags as i64;
+        *out_stats.add(2) = total_refs as i64;
+    }
+    0
+}
+
+/// Fills all Way columns for `n_ways` ways from `way_buf` (7 `i64`s per way).
+/// Writes `[total_refs, total_tags]` to `out_totals[0..2]` and returns `0` on success,
+/// or `-1` on any malformed varint, out-of-range string ID, or capacity overflow.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pbf_fill_ways(
+    src: *const u8,
+    src_len: usize,
+    way_buf: *const i64,
+    n_ways: usize,
+    nstrings: i64,
+    dst_ids: *mut i64,
+    dst_ref_offs: *mut i32,
+    dst_refs: *mut i64,
+    dst_refs_cap: usize,
+    dst_tag_offs: *mut i32,
+    dst_tag_keys: *mut i32,
+    dst_tag_vals: *mut i32,
+    dst_tags_cap: usize,
+    out_totals: *mut i64,
+) -> i64 {
+    let mut ref_pos = 0usize;
+    let mut tag_pos = 0usize;
+
+    for w in 0..n_ways {
+        let base = w * 7;
+        let id = unsafe { *way_buf.add(base) };
+        let k_pos = unsafe { *way_buf.add(base + 1) };
+        let k_len = unsafe { *way_buf.add(base + 2) };
+        let v_pos = unsafe { *way_buf.add(base + 3) };
+        let v_len = unsafe { *way_buf.add(base + 4) };
+        let r_pos = unsafe { *way_buf.add(base + 5) };
+        let r_len = unsafe { *way_buf.add(base + 6) };
+
+        unsafe {
+            *dst_ids.add(w) = id;
+            *dst_ref_offs.add(w) = ref_pos as i32;
+        }
+
+        if r_pos >= 0 && r_len > 0 {
+            let rp = r_pos as usize;
+            let rl = r_len as usize;
+            if rp > src_len || rl > src_len - rp {
+                return -1;
+            }
+            let rptr = unsafe { src.add(rp) };
+            if unsafe { *rptr.add(rl - 1) } >= 0x80 {
+                return -1;
+            }
+            let mut i = 0usize;
+            let mut acc = 0i64;
+            while i < rl {
+                if ref_pos >= dst_refs_cap {
+                    return -1;
+                }
+                let Some(v) = (unsafe { read_varint63(rptr, &mut i) }) else {
+                    return -1;
+                };
+                acc = wrap63(acc.wrapping_add(zigzag63(v)));
+                unsafe { *dst_refs.add(ref_pos) = acc };
+                ref_pos += 1;
+            }
+        }
+
+        unsafe {
+            *dst_tag_offs.add(w) = tag_pos as i32;
+        }
+
+        let mut nk = 0usize;
+        if k_pos >= 0 && k_len > 0 {
+            let kp = k_pos as usize;
+            let kl = k_len as usize;
+            if kp > src_len || kl > src_len - kp {
+                return -1;
+            }
+            let kptr = unsafe { src.add(kp) };
+            if unsafe { *kptr.add(kl - 1) } >= 0x80 {
+                return -1;
+            }
+            let mut i = 0usize;
+            while i < kl {
+                if tag_pos + nk >= dst_tags_cap {
+                    return -1;
+                }
+                let Some(raw) = (unsafe { read_varint63(kptr, &mut i) }) else {
+                    return -1;
+                };
+                let v = ((raw << 1) as i64) >> 1;
+                if v < 0 || v >= nstrings {
+                    return -1;
+                }
+                unsafe { *dst_tag_keys.add(tag_pos + nk) = v as i32 };
+                nk += 1;
+            }
+        }
+
+        let mut nv = 0usize;
+        if v_pos >= 0 && v_len > 0 {
+            let vp = v_pos as usize;
+            let vl = v_len as usize;
+            if vp > src_len || vl > src_len - vp {
+                return -1;
+            }
+            let vptr = unsafe { src.add(vp) };
+            if unsafe { *vptr.add(vl - 1) } >= 0x80 {
+                return -1;
+            }
+            let mut i = 0usize;
+            while i < vl {
+                if nv >= nk {
+                    return -1;
+                }
+                let Some(raw) = (unsafe { read_varint63(vptr, &mut i) }) else {
+                    return -1;
+                };
+                let v = ((raw << 1) as i64) >> 1;
+                if v < 0 || v >= nstrings {
+                    return -1;
+                }
+                unsafe { *dst_tag_vals.add(tag_pos + nv) = v as i32 };
+                nv += 1;
+            }
+        }
+        if nv != nk {
+            return -1;
+        }
+        tag_pos += nk;
+    }
+
+    unsafe {
+        *out_totals.add(0) = ref_pos as i64;
+        *out_totals.add(1) = tag_pos as i64;
+    }
+    0
 }
 
 /// Extracts RLE `(values, lengths)` for `src[0..len]` into pre-allocated `values[0..r]` and
@@ -8102,5 +8614,228 @@ mod item234_tests {
             },
             -1
         );
+    }
+
+    #[test]
+    fn test_radix_sort_large_aligned_nt() {
+        // Exercise the 32-byte aligned AVX2 non-temporal scatter path (len >= 131_072).
+        const N: usize = 160_000;
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut keys = Vec::with_capacity(N + 4);
+        let mut idx = Vec::with_capacity(N + 8);
+        let mut tk = Vec::with_capacity(N + 4);
+        let mut ti = Vec::with_capacity(N + 8);
+        keys.resize(N + 4, 0u64);
+        idx.resize(N + 8, 0u32);
+        tk.resize(N + 4, 0u64);
+        ti.resize(N + 8, 0u32);
+
+        // Slice starting at 32-byte aligned offsets.
+        let k_off = ((32 - (keys.as_ptr() as usize & 31)) & 31) / 8;
+        let i_off = ((32 - (idx.as_ptr() as usize & 31)) & 31) / 4;
+        let tk_off = ((32 - (tk.as_ptr() as usize & 31)) & 31) / 8;
+        let ti_off = ((32 - (ti.as_ptr() as usize & 31)) & 31) / 4;
+
+        let keys_s = &mut keys[k_off..k_off + N];
+        let idx_s = &mut idx[i_off..i_off + N];
+        let tk_s = &mut tk[tk_off..tk_off + N];
+        let ti_s = &mut ti[ti_off..ti_off + N];
+
+        let mut expected = Vec::with_capacity(N);
+        for i in 0..N {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            // Mix low-entropy duplicates and full 64-bit spread.
+            let k = if (i & 7) == 0 {
+                (rng & 0xff) << 24
+            } else {
+                rng
+            };
+            keys_s[i] = k;
+            idx_s[i] = i as u32;
+            expected.push((k, i as u32));
+        }
+
+        radix_sort(keys_s, idx_s, tk_s, ti_s, 64);
+        expected.sort_by_key(|&(k, _)| k);
+        for i in 0..N {
+            assert_eq!((keys_s[i], idx_s[i]), expected[i], "mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn test_pbf_way_group_scan_and_fill() {
+        fn enc_varint(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    out.push(b);
+                    break;
+                }
+                out.push(b | 0x80);
+            }
+        }
+        fn enc_zigzag(d: i64) -> u64 {
+            ((d << 1) ^ (d >> 63)) as u64
+        }
+        fn enc_ld(out: &mut Vec<u8>, field: u64, payload: &[u8]) {
+            enc_varint(out, (field << 3) | 2);
+            enc_varint(out, payload.len() as u64);
+            out.extend_from_slice(payload);
+        }
+
+        // Build a PrimitiveGroup with 3 Ways:
+        // Way 0: id=100, keys=[1,2], vals=[3,4], refs=[10, 15, 12], plus an Info (field 4) skipped.
+        // Way 1: id=200, no tags, refs=[500].
+        // Way 2: id=300, keys=[5], vals=[6], no refs.
+        let mut group = Vec::new();
+        {
+            let mut w = Vec::new();
+            enc_varint(&mut w, (1 << 3) | 0);
+            enc_varint(&mut w, 100);
+            let mut ks = Vec::new();
+            enc_varint(&mut ks, 1);
+            enc_varint(&mut ks, 2);
+            enc_ld(&mut w, 2, &ks);
+            let mut vs = Vec::new();
+            enc_varint(&mut vs, 3);
+            enc_varint(&mut vs, 4);
+            enc_ld(&mut w, 3, &vs);
+            // Info field (field 4, length-delimited) to test skipping.
+            enc_ld(&mut w, 4, &[0x08, 0x01]);
+            let mut rs = Vec::new();
+            enc_varint(&mut rs, enc_zigzag(10));
+            enc_varint(&mut rs, enc_zigzag(5));
+            enc_varint(&mut rs, enc_zigzag(-3));
+            enc_ld(&mut w, 8, &rs);
+            enc_ld(&mut group, 3, &w);
+        }
+        {
+            let mut w = Vec::new();
+            enc_varint(&mut w, (1 << 3) | 0);
+            enc_varint(&mut w, 200);
+            let mut rs = Vec::new();
+            enc_varint(&mut rs, enc_zigzag(500));
+            enc_ld(&mut w, 8, &rs);
+            enc_ld(&mut group, 3, &w);
+        }
+        {
+            let mut w = Vec::new();
+            enc_varint(&mut w, (1 << 3) | 0);
+            enc_varint(&mut w, 300);
+            let mut ks = Vec::new();
+            enc_varint(&mut ks, 5);
+            enc_ld(&mut w, 2, &ks);
+            let mut vs = Vec::new();
+            enc_varint(&mut vs, 6);
+            enc_ld(&mut w, 3, &vs);
+            enc_ld(&mut group, 3, &w);
+        }
+
+        // Capacity too small -> returns 1.
+        let mut way_buf = vec![0i64; 2 * 7];
+        let mut stats = [0i64; 3];
+        let r_small = unsafe {
+            osmk_pbf_scan_way_group(
+                group.as_ptr(),
+                0,
+                group.len(),
+                way_buf.as_mut_ptr(),
+                0,
+                2,
+                stats.as_mut_ptr(),
+            )
+        };
+        assert_eq!(r_small, 1);
+
+        // Exact capacity -> returns 0 with exact stats.
+        let mut way_buf = vec![0i64; 3 * 7];
+        let r = unsafe {
+            osmk_pbf_scan_way_group(
+                group.as_ptr(),
+                0,
+                group.len(),
+                way_buf.as_mut_ptr(),
+                0,
+                3,
+                stats.as_mut_ptr(),
+            )
+        };
+        assert_eq!(r, 0);
+        assert_eq!(stats, [3, 3, 4]);
+
+        // Fill ways.
+        let mut ids = vec![0i64; 3];
+        let mut ref_offs = vec![0i32; 3];
+        let mut refs = vec![0i64; 4];
+        let mut tag_offs = vec![0i32; 3];
+        let mut tag_keys = vec![0i32; 3];
+        let mut tag_vals = vec![0i32; 3];
+        let mut totals = [0i64; 2];
+        let rf = unsafe {
+            osmk_pbf_fill_ways(
+                group.as_ptr(),
+                group.len(),
+                way_buf.as_ptr(),
+                3,
+                10,
+                ids.as_mut_ptr(),
+                ref_offs.as_mut_ptr(),
+                refs.as_mut_ptr(),
+                refs.len(),
+                tag_offs.as_mut_ptr(),
+                tag_keys.as_mut_ptr(),
+                tag_vals.as_mut_ptr(),
+                tag_keys.len(),
+                totals.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rf, 0);
+        assert_eq!(totals, [4, 3]);
+        assert_eq!(ids, [100, 200, 300]);
+        assert_eq!(ref_offs, [0, 3, 4]);
+        assert_eq!(refs, [10, 15, 12, 500]);
+        assert_eq!(tag_offs, [0, 2, 2]);
+        assert_eq!(tag_keys, [1, 2, 5]);
+        assert_eq!(tag_vals, [3, 4, 6]);
+
+        // Out-of-range string ID -> fill returns -1.
+        let rf_bad = unsafe {
+            osmk_pbf_fill_ways(
+                group.as_ptr(),
+                group.len(),
+                way_buf.as_ptr(),
+                3,
+                6, // val 6 is out of range [0..6)
+                ids.as_mut_ptr(),
+                ref_offs.as_mut_ptr(),
+                refs.as_mut_ptr(),
+                refs.len(),
+                tag_offs.as_mut_ptr(),
+                tag_keys.as_mut_ptr(),
+                tag_vals.as_mut_ptr(),
+                tag_keys.len(),
+                totals.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rf_bad, -1);
+
+        // Non-way element (field 2 = DenseNodes) -> scan returns -1.
+        let mut dense_grp = Vec::new();
+        enc_ld(&mut dense_grp, 2, &[0x0a, 0x01, 0x00]);
+        let r_dense = unsafe {
+            osmk_pbf_scan_way_group(
+                dense_grp.as_ptr(),
+                0,
+                dense_grp.len(),
+                way_buf.as_mut_ptr(),
+                0,
+                3,
+                stats.as_mut_ptr(),
+            )
+        };
+        assert_eq!(r_dense, -1);
     }
 }

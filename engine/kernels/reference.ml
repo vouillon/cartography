@@ -679,6 +679,12 @@ let pbf_dense_tags _s ~pos:_ ~len:_ ~nodes:_ ~offsets:_ ~offsets_pos:_ ~keys:_
     ~values:_ ~tags_pos:_ ~strings:_ =
   -1
 
+let pbf_scan_way_group _s ~pos:_ ~len:_ ~way_buf:_ ~way_off:_ ~stats:_ = -1
+
+let pbf_fill_ways _s ~way_buf:_ ~n_ways:_ ~nstrings:_ ~ids:_ ~ref_offsets:_
+    ~refs:_ ~tag_offsets:_ ~tag_keys:_ ~tag_vals:_ ~totals:_ =
+  -1
+
 let runs_of_int64 (x : Engine_buffer.int64s) ~pos ~len
     ~(values : Engine_buffer.int64s) ~(lengths : Engine_buffer.int64s) ~r =
   Engine_buffer.check_range x ~pos ~len;

@@ -199,6 +199,22 @@ let pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values
       Rust.pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values
         ~tags_pos ~strings
 
+let pbf_scan_way_group s ~pos ~len ~way_buf ~way_off ~stats =
+  match !impl with
+  | Ocaml ->
+      Reference.pbf_scan_way_group s ~pos ~len ~way_buf ~way_off ~stats
+  | Rust -> Rust.pbf_scan_way_group s ~pos ~len ~way_buf ~way_off ~stats
+
+let pbf_fill_ways s ~way_buf ~n_ways ~nstrings ~ids ~ref_offsets ~refs
+    ~tag_offsets ~tag_keys ~tag_vals ~totals =
+  match !impl with
+  | Ocaml ->
+      Reference.pbf_fill_ways s ~way_buf ~n_ways ~nstrings ~ids ~ref_offsets
+        ~refs ~tag_offsets ~tag_keys ~tag_vals ~totals
+  | Rust ->
+      Rust.pbf_fill_ways s ~way_buf ~n_ways ~nstrings ~ids ~ref_offsets ~refs
+        ~tag_offsets ~tag_keys ~tag_vals ~totals
+
 let runs_of_int64 x ~pos ~len ~values ~lengths ~r =
   match !impl with
   | Ocaml -> Reference.runs_of_int64 x ~pos ~len ~values ~lengths ~r
