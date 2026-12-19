@@ -67,17 +67,27 @@ let create ~trusted_order ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by
     max_in_flight =
       (let d = Engine_pool.Pool.domains () in
        let ncols = max 1 (Array.length columns) in
+       let has_list =
+         Array.exists
+           (fun (_, Type.Any ty) ->
+             match ty with Type.List _ -> true | _ -> false)
+           columns
+       in
        if d <= 1 then 1
+       else if has_list then
+         (* Wide list-column row groups (polygons, way_shapes, render tiers) can
+            hold 50-200 MB each and already fan out across columns per group. *)
+         min 3 (max 2 (d / 4))
        else
          let by_cores = ((d + ncols - 1) / ncols) + 1 in
-         max 3 (min (max 5 (d / 2)) (max 4 by_cores)));
+         min 8 (max 3 (min (max 5 (d / 2)) (max 4 by_cores))));
   }
 
 let rows w = w.rows
 
-(* Cap per-column reusable Words.t buffers at 8 MiB (1M words) so a single giant
+(* Cap per-column reusable Words.t buffers at 2 MiB (256K words) so a single giant
    multipolygon row group does not pin multi-tens-of-MB scratch buffers across the write. *)
-let max_retained_words = 1 lsl 20
+let max_retained_words = 256 * 1024
 
 let recycle_bufs w bufs =
   for i = 0 to Array.length bufs - 1 do

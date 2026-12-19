@@ -245,10 +245,7 @@ let stored_version src =
   (* An unsigned u32: any version not 1 or 2 is refused, a negative one too. *)
   Int32.to_int (String.get_int32_le h 8)
 
-let put_f64 b v =
-  let s = Bytes.create 8 in
-  Bytes.set_int64_le s 0 (Int64.bits_of_float v);
-  Buffer.add_bytes b s
+let put_f64 b v = Buffer.add_int64_le b (Int64.bits_of_float v)
 
 let body_v2_with ?icons ~encode_rice_zigzag ~tier ~quantum labels ~xs ~ys =
   let np = Array.length xs in

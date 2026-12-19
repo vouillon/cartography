@@ -141,6 +141,17 @@ let extra_parts_len multi_parts mp_len nf =
   done;
   a
 
+let extra_parts_flat mp_feat mp_extra mp_len nf =
+  let a = Array.make nf 0 and previous = ref (-1) in
+  for k = 0 to mp_len - 1 do
+    let i = Array.unsafe_get mp_feat k and extra = Array.unsafe_get mp_extra k in
+    if i <= !previous || i >= nf || extra < 1 then
+      fail "invalid multi_parts entry (%d, %d)" i extra;
+    a.(i) <- extra;
+    previous := i
+  done;
+  a
+
 (* §4.7.5: the parts of every group, their lengths and the unpacked point counts. The
    number of stored vertices. *)
 let check_parts_len groups extra part_lens np =
@@ -269,6 +280,76 @@ let to_bytes_sub ~encode_rice_zigzag ~head ~part_lens ~part_lens_len
   Bp32.put_uleb_int b (String.length info);
   Buffer.add_string b info;
   Buffer.add_string b (Bp32.encode_deltas64_len feat_id nf);
+  Buffer.to_bytes b
+
+let to_bytes_flat ~encode_rice_zigzag ~head ~part_lens ~part_lens_len ~mp_feat
+    ~mp_extra ~multi_parts_len ~anchors ~anchors_len ~deltas ~deltas_len ~coded
+    ~feat_info ~feat_id ~nf =
+  check_header head;
+  check_groups head.groups;
+  let h_nf = features head in
+  if anchors_len <> 2 * h_nf then
+    fail "anchors: %d values for %d features" anchors_len h_nf;
+  let extra, parts =
+    if multi_parts_len = 0 then (None, h_nf)
+    else
+      let e = extra_parts_flat mp_feat mp_extra multi_parts_len h_nf in
+      (Some e, Array.fold_left ( + ) h_nf e)
+  in
+  if part_lens_len <> parts then
+    fail "part_lens: %d values for %d parts" part_lens_len parts;
+  let stored = check_parts_len head.groups extra part_lens part_lens_len in
+  if deltas_len <> 2 * (stored - h_nf) then
+    fail "deltas: %d values for %d" deltas_len (2 * (stored - h_nf));
+  if
+    nf <> h_nf || Array.length feat_info < nf
+    || Bigarray.Array1.dim feat_id < nf
+  then fail "feature metadata: %d features" h_nf;
+  for i = 0 to nf - 1 do
+    let v = Array.unsafe_get feat_info i in
+    if v < 0 || v > 7 then fail "feature info %d outside 3 bits" i
+  done;
+  let h = head in
+  let b = Buffer.create 4096 in
+  Buffer.add_string b magic;
+  Buffer.add_int32_le b (Int32.of_int version);
+  List.iter
+    (fun v -> Buffer.add_int64_le b (Int64.bits_of_float v))
+    [
+      float h.tier;
+      h.origin_x;
+      h.origin_y;
+      h.box.min_x;
+      h.box.min_y;
+      h.box.max_x;
+      h.box.max_y;
+      h.quantum;
+    ];
+  Bp32.put_uleb_int b (Array.length h.groups);
+  Array.iter
+    (fun g ->
+      Bp32.put_uleb_int b g.cls;
+      Buffer.add_uint8 b (g.bucket lor (layout_code g.layout lsl 4));
+      Bp32.put_uleb_int b g.point_count;
+      Bp32.put_uleb_int b g.index_count;
+      Bp32.put_uleb_int b g.feature_count)
+    h.groups;
+  let sections =
+    [
+      Bp32.encode_len part_lens part_lens_len;
+      Bp32.encode_multi_parts_flat mp_feat mp_extra multi_parts_len;
+      encode_rice_zigzag anchors anchors_len;
+      encode_rice_zigzag deltas deltas_len;
+      coded.topology;
+      coded.bits;
+    ]
+  in
+  List.iter (fun s -> Bp32.put_uleb_int b (String.length s)) sections;
+  List.iter (Buffer.add_string b) sections;
+  let info = Bp32.encode_rle3_len feat_info nf in
+  Bp32.put_uleb_int b (String.length info);
+  Buffer.add_string b info;
+  Buffer.add_string b (Bp32.encode_deltas64_ba feat_id nf);
   Buffer.to_bytes b
 
 let to_bytes_with ~encode_rice_zigzag t =

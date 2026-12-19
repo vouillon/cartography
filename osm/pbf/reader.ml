@@ -21,7 +21,7 @@ let with_file path f =
   let r = open_file path in
   Fun.protect ~finally:(fun () -> close r) (fun () -> f r)
 
-let default_domains () = max 1 (Domain.recommended_domain_count () - 1)
+let default_domains () = max 1 (Domain.recommended_domain_count ())
 let decode_blob (blob : File.blob) = Block.decode (File.decompress blob.data)
 
 (* Blob [index] (0-based among the OSMData blobs). *)

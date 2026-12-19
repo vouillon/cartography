@@ -855,6 +855,7 @@ let ensure_i32_out (out : Engine_buffer.int32s ref) used need =
     done;
     let next = Engine_buffer.create Engine_buffer.int32 !ncap in
     if used > 0 then Engine_buffer.unsafe_blit_i32 cur 0 next 0 used;
+    ignore (Engine_buffer.try_destroy cur);
     out := next;
     next
   end

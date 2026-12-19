@@ -72,6 +72,12 @@ val encode_deltas64 : int64 array -> string
 val encode_deltas64_len : int64 array -> int -> string
 (** Like {!encode_deltas64}, encoding [values.(0 .. len - 1)]. *)
 
+val encode_deltas64_ba :
+  (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  int ->
+  string
+(** Like {!encode_deltas64_len}, reading from an unboxed [int64] bigarray. *)
+
 val decode_deltas64 : string -> count:int -> int64 array
 
 val encode_multi_parts : (int * int) array -> string
@@ -80,6 +86,9 @@ val encode_multi_parts : (int * int) array -> string
 
 val encode_multi_parts_len : (int * int) array -> int -> string
 (** Like {!encode_multi_parts}, encoding [entries.(0 .. len - 1)]. *)
+
+val encode_multi_parts_flat : int array -> int array -> int -> string
+(** Like {!encode_multi_parts_len}, taking parallel [feature] and [extra] arrays. *)
 
 val decode_multi_parts : string -> (int * int) array
 (** The entries, in order; checks that indices increase and extras are positive

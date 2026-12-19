@@ -1,21 +1,6 @@
-let deflate_raw ~level s =
-  let zs = Zlib.deflate_init level false in
-  Fun.protect
-    ~finally:(fun () -> Zlib.deflate_end zs)
-    (fun () ->
-      let out = Buffer.create ((String.length s / 2) + 64) in
-      let buf = Bytes.create 65536 in
-      let rec go pos =
-        let finished, used_in, used_out =
-          Zlib.deflate_string zs s pos
-            (String.length s - pos)
-            buf 0 (Bytes.length buf) Zlib.Z_FINISH
-        in
-        Buffer.add_subbytes out buf 0 used_out;
-        if not finished then go (pos + used_in)
-      in
-      go 0;
-      Buffer.contents out)
+external deflate_raw_c : int -> string -> string = "caml_osm_render_deflate_raw"
+
+let deflate_raw ~level s = deflate_raw_c level s
 
 let fail fmt =
   Printf.ksprintf (fun s -> raise (Map_format.Container.Format_error s)) fmt

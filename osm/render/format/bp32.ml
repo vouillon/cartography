@@ -298,6 +298,20 @@ let encode_deltas64_len values n =
   done;
   Buffer.contents out
 
+let encode_deltas64_ba
+    (values : (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Array1.t)
+    n =
+  if n < 0 || n > Bigarray.Array1.dim values then
+    invalid_arg "Bp32.encode_deltas64_ba";
+  let out = Buffer.create (n * 2) in
+  let last = ref 0L in
+  for i = 0 to n - 1 do
+    let id = Bigarray.Array1.unsafe_get values i in
+    put_uleb128 out (zigzag64 (Int64.sub id !last));
+    last := id
+  done;
+  Buffer.contents out
+
 let encode_deltas64 values = encode_deltas64_len values (Array.length values)
 
 let decode_deltas64 s ~count =
@@ -322,6 +336,21 @@ let encode_multi_parts_len entries n =
   let out = Buffer.create (n * 2) and previous = ref 0 in
   for k = 0 to n - 1 do
     let feature, extra = Array.unsafe_get entries k in
+    if feature < 0 || (k > 0 && feature <= !previous) || extra < 1 then
+      invalid_arg "Bp32.encode_multi_parts: invalid entry";
+    put_uleb_int out (feature - !previous);
+    put_uleb_int out extra;
+    previous := feature
+  done;
+  Buffer.contents out
+
+let encode_multi_parts_flat feats extras n =
+  if n < 0 || n > Array.length feats || n > Array.length extras then
+    invalid_arg "Bp32.encode_multi_parts_flat";
+  let out = Buffer.create (n * 2) and previous = ref 0 in
+  for k = 0 to n - 1 do
+    let feature = Array.unsafe_get feats k
+    and extra = Array.unsafe_get extras k in
     if feature < 0 || (k > 0 && feature <= !previous) || extra < 1 then
       invalid_arg "Bp32.encode_multi_parts: invalid entry";
     put_uleb_int out (feature - !previous);

@@ -1393,9 +1393,15 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
          width (e.g. Ints32 coordinates without validity), then read partition boundaries
          from column-file zone maps without decoding further pages from disk. *)
       let row_bytes =
-        if chunks > 0 && chunk_lens.(0) > 0 then
+        if chunks > 0 && chunk_lens.(0) > 0 then begin
           let c0 = Store.read build 0 in
-          max 1 ((Store.columns_bytes c0 + chunk_lens.(0) - 1) / chunk_lens.(0))
+          let b =
+            max 1 ((Store.columns_bytes c0 + chunk_lens.(0) - 1) / chunk_lens.(0))
+          in
+          if not (Store.resident build 0) then
+            Array.iter (fun (Column.Any col) -> Column.try_destroy col) c0;
+          b
+        end
         else est_row_bytes
       in
       let zones = Array.init chunks zone_of in
@@ -1413,6 +1419,8 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
             let c = Array.unsafe_get unknown_arr k in
             let cols = Store.read_columns build c [ right_key ] in
             let a, b = key_range cols 0 in
+            if not (Store.resident build c) then
+              Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols;
             firsts.(c) <- a;
             lasts.(c) <- b)
       else
@@ -1420,6 +1428,8 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
           let c = Array.unsafe_get unknown_arr k in
           let cols = Store.read_columns build c [ right_key ] in
           let a, b = key_range cols 0 in
+          if not (Store.resident build c) then
+            Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols;
           firsts.(c) <- a;
           lasts.(c) <- b
         done;
@@ -1441,6 +1451,8 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
             else begin
               let cols = Store.read_columns build c [ right_key ] in
               let a, b = key_range cols 0 in
+              if not (Store.resident build c) then
+                Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols;
               firsts.(c) <- a;
               lasts.(c) <- b
             end;
@@ -1455,7 +1467,9 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
           lasts.(c) <- b;
           sizes.(c) <-
             Store.columns_bytes cols
-            + (Key_index.bytes_per_row * Store.columns_length cols)));
+            + (Key_index.bytes_per_row * Store.columns_length cols);
+          if not (Store.resident build c) then
+            Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols));
   let d = Engine_pool.Pool.domains () in
   let total_build = Array.fold_left ( + ) 0 sizes in
   let target_by_d = max 1 (budget * 2 / (5 * d)) in
@@ -1919,15 +1933,16 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                   if Budget.available () < join_headroom then
                     if parts > 1 then Store.spill_destroy outputs.(p)
                     else Store.spill outputs.(p)));
-        (* If in-memory partition outputs consumed over 60% of the budget, spill
-           just enough of them (in parallel when several) to restore 60% headroom
-           for parallel merging without overshooting anon RSS or over-spilling. *)
+        (* If in-memory partition outputs consumed over 40% of the budget, spill
+           enough of them (in parallel when several) to restore 75% headroom
+           for parallel merging and downstream table writers without overshooting
+           anon RSS. *)
         (match Settings.memory () with
         | Some m
           when Engine_pool.Pool.parallel ()
                && parts > 1
-               && Budget.available () < m * 2 / 5 ->
-            let need = ref ((m * 3 / 5) - Budget.available ()) in
+               && Budget.available () < m * 3 / 5 ->
+            let need = ref ((m * 3 / 4) - Budget.available ()) in
             let to_spill = ref [] in
             for p = 0 to parts - 1 do
               if !need > 0 then begin

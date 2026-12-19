@@ -1164,27 +1164,37 @@ let gc_params_for mem =
   let heap_bytes =
     max (12 lsl 20) ((Gc.quick_stat ()).heap_words * (Sys.word_size / 8))
   in
+  let d = max 1 (Engine_pool.Pool.domains ()) in
+  let word_bytes = Sys.word_size / 8 in
+  let cap_minor base =
+    let total_cap_bytes =
+      match mem with
+      | Some m -> min (128 lsl 20) (max (16 lsl 20) (m / 32))
+      | None -> 128 lsl 20
+    in
+    min base (max 262_144 (total_cap_bytes / (d * word_bytes)))
+  in
   match mem with
   | Some m when m < 64 lsl 20 -> (262_144, 100, 100, 70_000, 120)
   | Some m when m < 256 lsl 20 ->
       let dead_target = min (128 lsl 20) (max (48 lsl 20) (m / 8)) in
       let maj_r = max 80 (min 800 (dead_target * 100 / heap_bytes)) in
       let min_max = min 524_288 (max 262_144 (m / 512)) in
-      (1_048_576, maj_r, 150, min_max, 120)
+      (cap_minor 1_048_576, maj_r, 150, min_max, 120)
   | Some m when m < 2 lsl 30 ->
       let dead_target = min (256 lsl 20) (max (64 lsl 20) (m / 8)) in
       let maj_r = max 80 (min 1200 (dead_target * 100 / heap_bytes)) in
       let min_max = min 1_048_576 (max 262_144 (m / 256)) in
-      (1_048_576, maj_r, 250, min_max, 120)
+      (cap_minor 1_048_576, maj_r, 250, min_max, 120)
   | Some m ->
       let dead_target = min (512 lsl 20) (max (192 lsl 20) (m / 8)) in
       let maj_r = max 150 (min 2000 (dead_target * 100 / heap_bytes)) in
       let min_max = min (4 lsl 20) (max (512 lsl 10) (m / 1024)) in
-      (2_097_152, maj_r, 400, min_max, 200)
+      (cap_minor 2_097_152, maj_r, 400, min_max, 200)
   | None ->
       let dead_target = 512 lsl 20 in
       let maj_r = max 150 (min 2000 (dead_target * 100 / heap_bytes)) in
-      (2_097_152, maj_r, 500, 4 lsl 20, 200)
+      (cap_minor 2_097_152, maj_r, 500, 4 lsl 20, 200)
 
 let tune_gc () =
   let mem = Settings.memory () in
@@ -1224,8 +1234,8 @@ let tune_gc () =
     if Option.is_none (Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_") then begin
       let thresh =
         match mem with
-        | Some m -> min (8 lsl 20) (max (256 lsl 10) (m / 512))
-        | None -> 8 lsl 20
+        | Some m -> min (2 lsl 20) (max (256 lsl 10) (m / 2048))
+        | None -> 2 lsl 20
       in
       ignore (set_mmap_threshold thresh : bool)
     end

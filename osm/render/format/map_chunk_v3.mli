@@ -104,6 +104,26 @@ val to_bytes_sub :
 (** Like {!to_bytes_with}, encoding prefix slices of caller-owned reusable
     arrays without allocating exact-sized intermediate copies. *)
 
+val to_bytes_flat :
+  encode_rice_zigzag:(int array -> int -> string) ->
+  head:head ->
+  part_lens:int array ->
+  part_lens_len:int ->
+  mp_feat:int array ->
+  mp_extra:int array ->
+  multi_parts_len:int ->
+  anchors:int array ->
+  anchors_len:int ->
+  deltas:int array ->
+  deltas_len:int ->
+  coded:coded ->
+  feat_info:int array ->
+  feat_id:(int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  nf:int ->
+  bytes
+(** Like {!to_bytes_sub}, with unboxed [feat_id] bigarray and flat [mp_feat] /
+    [mp_extra] arrays to avoid per-feature heap boxing. *)
+
 val read : Container.source -> t
 (** The whole chunk (prefix and tail, exactly) decoded, every check of §4.7
     made.

@@ -302,8 +302,8 @@ let spill_impl ~destroy t =
     (Atomic.get on_spill_hook) ();
     match Settings.memory () with
     | Some m
-      when Budget.available () < m / 4
-           && Atomic.fetch_and_add spill_trim_counter 1 land 31 = 31 ->
+      when Budget.available () < m / 3
+           && Atomic.fetch_and_add spill_trim_counter 1 land 7 = 7 ->
         ignore (malloc_trim () : bool)
     | _ -> ()
   end

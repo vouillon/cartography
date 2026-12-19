@@ -869,7 +869,7 @@ let probe_scratch_dls =
 
 let maybe_publish_hot_snap d =
   if
-    d.offheap_tail && d.persistent && d.hot_snap_next <= 1_048_576
+    d.offheap_tail && d.persistent && d.hot_snap_next <= 4_194_304
     && size d >= d.hot_snap_next
   then
     match d.index with

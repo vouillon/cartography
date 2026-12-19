@@ -3,6 +3,10 @@
 
 (library
  (name osm_render)
+ (foreign_stubs
+  (language c)
+  (names deflate_stubs))
+ (c_library_flags (-lz))
  (libraries
   prelude
   unix

@@ -599,14 +599,18 @@ external rust_v3_pack_group_points_i32 :
     "caml_osmg_v3_pack_group_points_i32"
 [@@noalloc]
 
+let empty_i64_ba : Engine_buffer.int64s =
+  Bigarray.Array1.create Bigarray.int64 Bigarray.c_layout 0
+
 type encode_v3_scratch = {
   mutable order : int array;
   mutable anchors : int array;
   mutable feat_info : int array;
-  mutable feat_id : int64 array;
+  mutable feat_id : Engine_buffer.int64s;
   mutable part_lens : int array;
   mutable deltas : int array;
-  mutable multi_parts : (int * int) array;
+  mutable mp_feat : int array;
+  mutable mp_extra : int array;
   mutable at_buf : int array;
   mutable remap_buf : int array;
   pack_state : int array;
@@ -618,10 +622,11 @@ let encode_v3_scratch_key =
         order = [||];
         anchors = [||];
         feat_info = [||];
-        feat_id = [||];
+        feat_id = empty_i64_ba;
         part_lens = [||];
         deltas = [||];
-        multi_parts = [||];
+        mp_feat = [||];
+        mp_extra = [||];
         at_buf = [||];
         remap_buf = [||];
         pack_state = Array.make 3 0;
@@ -631,13 +636,16 @@ let[@inline] ensure_int_scratch cur need =
   if Array.length cur >= need then cur
   else Array.make (max need (max 64 (2 * Array.length cur))) 0
 
-let[@inline] ensure_i64_scratch cur need =
-  if Array.length cur >= need then cur
-  else Array.make (max need (max 64 (2 * Array.length cur))) 0L
-
-let[@inline] ensure_mp_scratch cur need =
-  if Array.length cur >= need then cur
-  else Array.make (max need (max 16 (2 * Array.length cur))) (0, 0)
+let[@inline] ensure_i64_ba_scratch (cur : Engine_buffer.int64s) need =
+  let dim = Bigarray.Array1.dim cur in
+  if dim >= need then cur
+  else begin
+    let next =
+      Engine_buffer.create Engine_buffer.int64 (max need (max 64 (2 * dim)))
+    in
+    if dim > 0 then ignore (Engine_buffer.try_destroy cur);
+    next
+  end
 
 let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
     ~coded_stats (c : v3_chunk_buf) : Map_chunk_v3.head * int * bytes =
@@ -796,14 +804,16 @@ let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
   scratch.anchors <- anchors;
   let feat_info = ensure_int_scratch scratch.feat_info nf in
   scratch.feat_info <- feat_info;
-  let feat_id = ensure_i64_scratch scratch.feat_id nf in
+  let feat_id = ensure_i64_ba_scratch scratch.feat_id nf in
   scratch.feat_id <- feat_id;
   let part_lens = ensure_int_scratch scratch.part_lens part_lens_len in
   scratch.part_lens <- part_lens;
   let deltas = ensure_int_scratch scratch.deltas deltas_len in
   scratch.deltas <- deltas;
-  let multi_parts = ensure_mp_scratch scratch.multi_parts multi_parts_len in
-  scratch.multi_parts <- multi_parts;
+  let mp_feat = ensure_int_scratch scratch.mp_feat multi_parts_len in
+  scratch.mp_feat <- mp_feat;
+  let mp_extra = ensure_int_scratch scratch.mp_extra multi_parts_len in
+  scratch.mp_extra <- mp_extra;
   let writer =
     Tri_codec.writer ~fast_walk_i32:rust_tri_fast_walk_i32
       ~encode_general_i32:rust_tri_encode_general_i32
@@ -857,13 +867,16 @@ let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
             let k = f0_grp + (idx - g0) in
             let flags = i32_get cm (o_flags + fi) in
             Array.unsafe_set feat_info k (flags lsr 1);
-            Array.unsafe_set feat_id k (Bigarray.Array1.unsafe_get c_id fi);
+            Bigarray.Array1.unsafe_set feat_id k
+              (Bigarray.Array1.unsafe_get c_id fi);
             let p0 = i32_get cm (o_poff + fi) in
             let np = i32_get cm (o_poff + fi + 1) - p0 - 1 in
             let nparts = if is_raw && not raw_ring_parts then 1 else np in
             if nparts > 1 then begin
-              Array.unsafe_set multi_parts !mp_idx (k, nparts - 1);
-              mp_idx := !mp_idx + 1
+              let mi = !mp_idx in
+              Array.unsafe_set mp_feat mi k;
+              Array.unsafe_set mp_extra mi (nparts - 1);
+              mp_idx := mi + 1
             end;
             if has_tris then begin
               let t0 = i32_get cm (o_toff + fi) in
@@ -891,7 +904,8 @@ let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
             let flags = i32_get cm (o_flags + fi) in
             let closed = flags land 1 <> 0 in
             Array.unsafe_set feat_info k (flags lsr 1);
-            Array.unsafe_set feat_id k (Bigarray.Array1.unsafe_get c_id fi);
+            Bigarray.Array1.unsafe_set feat_id k
+              (Bigarray.Array1.unsafe_get c_id fi);
             let first_point = !n_points in
             let v0 = i32_get cm (o_voff + fi) in
             let nv = i32_get cm (o_voff + fi + 1) - v0 in
@@ -1067,8 +1081,10 @@ let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
             dl_idx := !cur_dl;
             pl_idx := !cur_pl;
             if !nparts > 1 then begin
-              Array.unsafe_set multi_parts !mp_idx (k, !nparts - 1);
-              mp_idx := !mp_idx + 1
+              let mi = !mp_idx in
+              Array.unsafe_set mp_feat mi k;
+              Array.unsafe_set mp_extra mi (!nparts - 1);
+              mp_idx := mi + 1
             end;
             n_indices := !n_indices + nt;
             if has_tris then begin
@@ -1127,18 +1143,24 @@ let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
   in
   let coded_bytes = String.length coded.topology + String.length coded.bits in
   let bytes =
-    Map_chunk_v3.to_bytes_sub
+    Map_chunk_v3.to_bytes_flat
       ~encode_rice_zigzag:Engine_kernels.Active.rice32_encode_zigzag_len ~head
-      ~part_lens ~part_lens_len ~multi_parts ~multi_parts_len ~anchors
+      ~part_lens ~part_lens_len ~mp_feat ~mp_extra ~multi_parts_len ~anchors
       ~anchors_len ~deltas ~deltas_len ~coded ~feat_info ~feat_id ~nf
   in
   if Array.length scratch.order > 65536 then scratch.order <- [||];
   if Array.length scratch.anchors > 131072 then scratch.anchors <- [||];
   if Array.length scratch.feat_info > 65536 then scratch.feat_info <- [||];
-  if Array.length scratch.feat_id > 65536 then scratch.feat_id <- [||];
+  if Bigarray.Array1.dim scratch.feat_id > 65536 then begin
+    ignore (Engine_buffer.try_destroy scratch.feat_id);
+    scratch.feat_id <- empty_i64_ba
+  end;
   if Array.length scratch.part_lens > 65536 then scratch.part_lens <- [||];
   if Array.length scratch.deltas > 131072 then scratch.deltas <- [||];
-  if Array.length scratch.multi_parts > 32768 then scratch.multi_parts <- [||];
+  if Array.length scratch.mp_feat > 32768 then begin
+    scratch.mp_feat <- [||];
+    scratch.mp_extra <- [||]
+  end;
   if Array.length scratch.at_buf > 65536 then scratch.at_buf <- [||];
   if Array.length scratch.remap_buf > 65536 then scratch.remap_buf <- [||];
   (head, coded_bytes, bytes)
@@ -2006,7 +2028,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
               | Some m -> min base (max 250_000 (m / 32))
               | None -> base
             in
-            let max_q_slices = max 16 (8 * n_workers) in
+            let max_q_slices = min 64 (max 16 (8 * n_workers)) in
             let drain_to ~max_slices ~max_weight =
               while Queue.length q > max_slices || !q_weight > max_weight do
                 let p, w = Queue.pop q in
@@ -3482,7 +3504,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                                        Array.init len (fun k ->
                                            prep_row (start + k))))
                                   prep_q;
-                                drain_prep (4 * l_workers)
+                                drain_prep (min 32 (4 * l_workers))
                               done
                             end
                           end))
