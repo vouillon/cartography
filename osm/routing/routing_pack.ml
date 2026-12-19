@@ -273,12 +273,45 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
       in
       let n_edges = Array1.dim edge_rows in
       Gc.full_major ();
-      for gi = 0 to ng - 1 do
+      let profile_list = Array.to_list profiles in
+      let build_group gi =
         cch ~graph:graph_file
-          ~open_:
-            (List.filteri (fun k _ -> groups.(k) = gi) (Array.to_list profiles))
+          ~open_:(List.filteri (fun k _ -> groups.(k) = gi) profile_list)
           (cch_file gi)
-      done;
+      in
+      let parallel_groups =
+        ng > 1
+        && Engine.Config.domains () >= 8
+        &&
+        match Engine.Config.memory_budget () with
+        | None -> true
+        | Some b -> b >= 8 * 1024 * 1024 * 1024
+      in
+      if parallel_groups then begin
+        let handles =
+          List.init (ng - 1) (fun gi ->
+              Domain.spawn (fun () -> build_group (gi + 1)))
+        in
+        let err =
+          try
+            build_group 0;
+            None
+          with exn -> Some exn
+        in
+        let err =
+          List.fold_left
+            (fun acc h ->
+              match Domain.join h with
+              | () -> acc
+              | exception exn -> (match acc with None -> Some exn | some -> some))
+            err handles
+        in
+        Option.iter raise err
+      end
+      else
+        for gi = 0 to ng - 1 do
+          build_group gi
+        done;
       let shape_first, shape_xy, points =
         Fun.protect
           ~finally:(fun () -> ignore (Engine_buffer.try_destroy edge_rows))

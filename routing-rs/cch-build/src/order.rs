@@ -39,7 +39,7 @@
 //! there is no hashing and no randomness, and parallel results are stitched
 //! in child order.
 
-use crate::cutter::{FlowCutter, LocalGraph};
+use crate::cutter::{FlowCutter, FlowCutterScratch, LocalGraph};
 use crate::flow::{self, FREE, FlowGraph, SINK, SOURCE};
 use crate::reduce::{Reduced, bisection_order};
 use crate::undirected::SymGraph;
@@ -78,7 +78,7 @@ pub struct OrderConfig {
     pub min_balance: f64,
     /// [`Cutter::FlowCutter`]: initial share of each terminal set.
     pub init_fraction: f64,
-    /// Threads (0: the machine's parallelism, at most 8).
+    /// Threads (0: the machine's available parallelism).
     pub threads: usize,
 }
 
@@ -206,9 +206,7 @@ pub fn nested_dissection(
     cfg.directions = cfg.directions.clamp(1, 16);
     cfg.min_balance = cfg.min_balance.clamp(0.0, 0.5);
     if cfg.threads == 0 {
-        cfg.threads = std::thread::available_parallelism()
-            .map_or(1, |p| p.get())
-            .min(8);
+        cfg.threads = std::thread::available_parallelism().map_or(1, |p| p.get());
     }
     let red = if cfg.reduce {
         Reduced::new(g)
@@ -251,6 +249,16 @@ pub fn nested_dissection(
     assemble(g, &red, core_tree, &cfg)
 }
 
+/// Per-worker reusable scratch allocations (zero mmap/munmap churn across subgraphs).
+#[derive(Default)]
+struct WorkerScratch {
+    fc: FlowCutterScratch,
+    pairs: Vec<(u64, u32)>,
+    tmp: Vec<(u64, u32)>,
+    order: Vec<u32>,
+    sub: Vec<u32>,
+}
+
 /// Dissects a part: sequentially for 1 thread or small inputs, otherwise on a
 /// shared priority work pool (largest parts first) so imbalanced splits and
 /// parallel FlowCutter directions keep all worker threads saturated.
@@ -258,7 +266,8 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
     const PARALLEL_MIN: usize = 2_000;
     const PARALLEL_CUT_MIN: usize = 8_000;
     if threads <= 1 || part.n() < PARALLEL_MIN {
-        return dissect_seq(ctx, part);
+        let mut ws = WorkerScratch::default();
+        return dissect_seq(ctx, part, &mut ws);
     }
 
     enum ParNode {
@@ -276,6 +285,7 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
 
     enum Task {
         Dissect { node_id: usize, part: Part },
+        DissectBatch(Vec<(usize, Part)>),
         CutDir { job: Arc<CutJob>, dir: usize },
     }
 
@@ -328,40 +338,76 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
                 };
                 ids
             };
-            if !children.is_empty() {
-                let mut st = self.state.lock().unwrap();
-                let count = children.len();
-                for (part, cid) in children.into_iter().zip(child_ids) {
-                    let seq = st.next_seq;
-                    st.next_seq += 1;
-                    st.heap.push(WorkItem {
-                        priority: part.n(),
-                        seq,
-                        task: Task::Dissect { node_id: cid, part },
-                    });
-                }
-                st.active += count;
-                if count == 1 {
-                    self.cvar.notify_one();
+            if children.is_empty() {
+                return;
+            }
+            // Push large children individually (largest-first priority) and
+            // batch small children (< PARALLEL_MIN) to avoid lock contention on
+            // thousands of tiny disconnected leaf components.
+            let mut items: Vec<(usize, Task)> = Vec::new();
+            let mut batch: Vec<(usize, Part)> = Vec::new();
+            let mut batch_nodes = 0usize;
+            for (part, cid) in children.into_iter().zip(child_ids) {
+                let n = part.n();
+                if n >= PARALLEL_MIN {
+                    items.push((n, Task::Dissect { node_id: cid, part }));
                 } else {
-                    self.cvar.notify_all();
+                    batch_nodes += n;
+                    batch.push((cid, part));
+                    if batch_nodes >= PARALLEL_MIN || batch.len() >= 64 {
+                        items.push((batch_nodes, Task::DissectBatch(std::mem::take(&mut batch))));
+                        batch_nodes = 0;
+                    }
                 }
+            }
+            if !batch.is_empty() {
+                items.push((batch_nodes, Task::DissectBatch(batch)));
+            }
+            let count = items.len();
+            let mut st = self.state.lock().unwrap();
+            for (priority, task) in items {
+                let seq = st.next_seq;
+                st.next_seq += 1;
+                st.heap.push(WorkItem {
+                    priority,
+                    seq,
+                    task,
+                });
+            }
+            st.active += count;
+            if count == 1 {
+                self.cvar.notify_one();
+            } else {
+                self.cvar.notify_all();
             }
         }
     }
 
-    fn finish_cut(pool: &Pool, p: &Part, node_id: usize, sep: Vec<u32>, a: Vec<u32>, b: Vec<u32>) {
-        let mut scratch = Vec::new();
+    fn finish_cut(
+        pool: &Pool,
+        p: &Part,
+        node_id: usize,
+        sep: Vec<u32>,
+        a: Vec<u32>,
+        b: Vec<u32>,
+        ws: &mut WorkerScratch,
+    ) {
         let children: Vec<Part> = [a, b]
             .into_iter()
             .filter(|s| !s.is_empty())
-            .map(|s| p.sub(&s, &mut scratch))
+            .map(|s| p.sub(&s, &mut ws.sub))
             .collect();
         let own = sep.into_iter().map(|i| p.ids[i as usize]).collect();
         pool.push_children(node_id, own, children);
     }
 
-    fn run_cut_dir(ctx: &Ctx, pool: &Pool, job: Arc<CutJob>, dir: usize) {
+    fn run_cut_dir(
+        ctx: &Ctx,
+        pool: &Pool,
+        job: Arc<CutJob>,
+        dir: usize,
+        ws: &mut WorkerScratch,
+    ) {
         let cfg = ctx.cfg;
         let k = cfg.directions;
         let g = LocalGraph {
@@ -369,8 +415,10 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
             head: &job.part.head,
         };
         let init = ((job.part.n() as f64 * cfg.init_fraction) as usize).max(1);
-        let order = inertial_order(ctx, &job.part, dir, k);
-        let res = FlowCutter::new(&g).run(&order, init, cfg.min_balance);
+        inertial_order_into(ctx, &job.part, dir, k, &mut ws.pairs, &mut ws.tmp, &mut ws.order);
+        let mut fc = FlowCutter::with_scratch(&g, std::mem::take(&mut ws.fc));
+        let res = fc.run(&ws.order, init, cfg.min_balance);
+        ws.fc = fc.into_scratch();
         {
             job.results.lock().unwrap()[dir] = res;
         }
@@ -380,7 +428,7 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
                 Some(c) => (c.sep, c.a, c.b),
                 None => inertial_flow_cut(ctx, &job.part),
             };
-            finish_cut(pool, &job.part, job.node_id, sep, a, b);
+            finish_cut(pool, &job.part, job.node_id, sep, a, b, ws);
         }
     }
 
@@ -401,6 +449,7 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
+                let mut ws = WorkerScratch::default();
                 loop {
                     let item = {
                         let mut st = pool.state.lock().unwrap();
@@ -419,12 +468,13 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
                         Task::Dissect { node_id, part } => {
                             let n = part.n();
                             if n < PARALLEL_MIN {
-                                let sub = dissect_seq(ctx, part);
+                                let sub = dissect_seq(ctx, part, &mut ws);
                                 pool.nodes.lock().unwrap()[node_id] = ParNode::Subtree(sub);
                             } else {
                                 let comps = components(&part.first_out, &part.head);
                                 if comps.len() > 1 {
-                                    let children = split_components(&part, comps, ctx.cfg.leaf_size);
+                                    let children =
+                                        split_components(&part, comps, ctx.cfg.leaf_size, &mut ws.sub);
                                     pool.push_children(node_id, Vec::new(), children);
                                 } else if ctx.cfg.cutter == Cutter::FlowCutter
                                     && ctx.cfg.directions > 1
@@ -454,15 +504,25 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
                                         st.active += k - 1;
                                         pool.cvar.notify_all();
                                     }
-                                    run_cut_dir(ctx, &pool, job, 0);
+                                    run_cut_dir(ctx, &pool, job, 0, &mut ws);
                                 } else {
-                                    let (sep, a, b) = cut(ctx, &part, 1);
-                                    finish_cut(&pool, &part, node_id, sep, a, b);
+                                    let (sep, a, b) = cut_seq(ctx, &part, &mut ws);
+                                    finish_cut(&pool, &part, node_id, sep, a, b, &mut ws);
                                 }
                             }
                         }
+                        Task::DissectBatch(batch) => {
+                            let mut done: Vec<(usize, Tree)> = Vec::with_capacity(batch.len());
+                            for (node_id, part) in batch {
+                                done.push((node_id, dissect_seq(ctx, part, &mut ws)));
+                            }
+                            let mut nodes = pool.nodes.lock().unwrap();
+                            for (node_id, sub) in done {
+                                nodes[node_id] = ParNode::Subtree(sub);
+                            }
+                        }
                         Task::CutDir { job, dir } => {
-                            run_cut_dir(ctx, &pool, job, dir);
+                            run_cut_dir(ctx, &pool, job, dir, &mut ws);
                         }
                     }
                     let mut st = pool.state.lock().unwrap();
@@ -502,8 +562,12 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
 }
 
 /// Packs connected components into child parts (small components grouped into leaf cells).
-fn split_components(p: &Part, comps: Vec<Vec<u32>>, leaf: usize) -> Vec<Part> {
-    let mut scratch = Vec::new();
+fn split_components(
+    p: &Part,
+    comps: Vec<Vec<u32>>,
+    leaf: usize,
+    scratch: &mut Vec<u32>,
+) -> Vec<Part> {
     let mut groups: Vec<Vec<u32>> = Vec::new();
     let mut pack: Vec<u32> = Vec::new();
     for c in comps {
@@ -523,7 +587,7 @@ fn split_components(p: &Part, comps: Vec<Vec<u32>>, leaf: usize) -> Vec<Part> {
         .into_iter()
         .map(|mut g| {
             g.sort_unstable();
-            p.sub(&g, &mut scratch)
+            p.sub(&g, scratch)
         })
         .collect()
 }
@@ -551,12 +615,12 @@ fn pick_best_cut(results: Vec<Option<crate::cutter::Cut>>) -> Option<crate::cutt
     best
 }
 
-fn dissect_seq(ctx: &Ctx, part: Part) -> Tree {
+fn dissect_seq(ctx: &Ctx, part: Part, ws: &mut WorkerScratch) -> Tree {
     let mut t = Tree::default();
     let mut stack: Vec<(Part, u32)> = vec![(part, INVALID)];
     while let Some((p, parent)) = stack.pop() {
         let id = t.parent.len() as u32;
-        let (own, children) = split(ctx, &p, 1);
+        let (own, children) = split_seq(ctx, &p, ws);
         t.parent.push(parent);
         t.own.push(own);
         // Reverse, so that the first child is numbered first (pre-order).
@@ -567,8 +631,8 @@ fn dissect_seq(ctx: &Ctx, part: Part) -> Tree {
     t
 }
 
-/// Splits a part: its own nodes (core ids, rank order) and its children.
-fn split(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<Part>) {
+/// Splits a part sequentially using reusable scratch.
+fn split_seq(ctx: &Ctx, p: &Part, ws: &mut WorkerScratch) -> (Vec<u32>, Vec<Part>) {
     let n = p.n();
     let leaf = ctx.cfg.leaf_size;
     if n <= leaf {
@@ -580,14 +644,13 @@ fn split(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<Part>) {
     }
     let comps = components(&p.first_out, &p.head);
     if comps.len() > 1 {
-        return (Vec::new(), split_components(p, comps, leaf));
+        return (Vec::new(), split_components(p, comps, leaf, &mut ws.sub));
     }
-    let mut scratch = Vec::new();
-    let (sep, a, b) = cut(ctx, p, threads);
+    let (sep, a, b) = cut_seq(ctx, p, ws);
     let children: Vec<Part> = [a, b]
         .into_iter()
         .filter(|s| !s.is_empty())
-        .map(|s| p.sub(&s, &mut scratch))
+        .map(|s| p.sub(&s, &mut ws.sub))
         .collect();
     (
         sep.into_iter().map(|i| p.ids[i as usize]).collect(),
@@ -603,24 +666,40 @@ fn f64_order_key(x: f64) -> u64 {
     b ^ mask
 }
 
-/// The inertial order of a part for direction `d` of `k`.
-fn inertial_order(ctx: &Ctx, p: &Part, d: usize, k: usize) -> Vec<u32> {
+/// The inertial order of a part for direction `d` of `k`, reusing scratch buffers.
+fn inertial_order_into(
+    ctx: &Ctx,
+    p: &Part,
+    d: usize,
+    k: usize,
+    pairs: &mut Vec<(u64, u32)>,
+    tmp: &mut Vec<(u64, u32)>,
+    out: &mut Vec<u32>,
+) {
     let a = std::f64::consts::PI * d as f64 / k as f64;
     let (dx, dy) = (a.cos(), a.sin());
     let n = p.n();
-    let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(n);
+    if pairs.capacity() > 4_000_000 && n < pairs.capacity() / 8 {
+        *pairs = Vec::new();
+        *tmp = Vec::new();
+        *out = Vec::new();
+    }
+    pairs.clear();
+    pairs.reserve(n);
     for (i, &u) in p.ids.iter().enumerate() {
         let ui = u as usize;
         let proj = dx * unsafe { *ctx.x.get_unchecked(ui) }
             + dy * unsafe { *ctx.y.get_unchecked(ui) };
         pairs.push((f64_order_key(proj), i as u32));
     }
+    out.clear();
+    out.reserve(n);
     if n >= 4096 {
         // Stable 8-bit LSD radix sort over the 64-bit key; since initial `i` is
         // strictly ascending `0..n`, equal keys stay in ascending `i` order.
-        let mut tmp = vec![(0u64, 0u32); n];
-        let mut src = &mut pairs;
-        let mut dst = &mut tmp;
+        tmp.resize(n, (0u64, 0u32));
+        let mut src = pairs;
+        let mut dst = tmp;
         for pass in 0..8u32 {
             let shift = pass * 8;
             let mut cnt = [0usize; 256];
@@ -645,15 +724,15 @@ fn inertial_order(ctx: &Ctx, p: &Part, d: usize, k: usize) -> Vec<u32> {
             }
             std::mem::swap(&mut src, &mut dst);
         }
-        src.iter().map(|&(_, i)| i).collect()
+        out.extend(src.iter().map(|&(_, i)| i));
     } else {
         pairs.sort_unstable();
-        pairs.into_iter().map(|(_, i)| i).collect()
+        out.extend(pairs.iter().map(|&(_, i)| i));
     }
 }
 
-/// Best separator of a connected part: (separator, side A, side B), local ids.
-fn cut(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+/// Best separator of a connected part sequentially, reusing `ws`.
+fn cut_seq(ctx: &Ctx, p: &Part, ws: &mut WorkerScratch) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let cfg = ctx.cfg;
     let k = cfg.directions;
     if cfg.cutter == Cutter::FlowCutter {
@@ -662,30 +741,13 @@ fn cut(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
             head: &p.head,
         };
         let init = ((p.n() as f64 * cfg.init_fraction) as usize).max(1);
-        let g_ref = &g;
-        let results: Vec<Option<crate::cutter::Cut>> = if threads > 1 && k > 1 {
-            std::thread::scope(|s| {
-                let hs: Vec<_> = (0..k)
-                    .map(|d| {
-                        s.spawn(move || {
-                            let order = inertial_order(ctx, p, d, k);
-                            FlowCutter::new(g_ref).run(&order, init, cfg.min_balance)
-                        })
-                    })
-                    .collect();
-                hs.into_iter()
-                    .map(|h| h.join().expect("cutter thread"))
-                    .collect()
-            })
-        } else {
-            let mut fc = FlowCutter::new(&g);
-            (0..k)
-                .map(|d| {
-                    let order = inertial_order(ctx, p, d, k);
-                    fc.run(&order, init, cfg.min_balance)
-                })
-                .collect()
-        };
+        let mut fc = FlowCutter::with_scratch(&g, std::mem::take(&mut ws.fc));
+        let mut results: Vec<Option<crate::cutter::Cut>> = Vec::with_capacity(k);
+        for d in 0..k {
+            inertial_order_into(ctx, p, d, k, &mut ws.pairs, &mut ws.tmp, &mut ws.order);
+            results.push(fc.run(&ws.order, init, cfg.min_balance));
+        }
+        ws.fc = fc.into_scratch();
         if let Some(c) = pick_best_cut(results) {
             return (c.sep, c.a, c.b);
         }

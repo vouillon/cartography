@@ -114,6 +114,37 @@ impl Side {
     }
 }
 
+/// Reusable allocations for [`FlowCutter`] across subgraphs of varying sizes.
+pub struct FlowCutterScratch {
+    flags: Vec<u8>,
+    join: Vec<u32>,
+    flow_in: Vec<u32>,
+    flow_out: Vec<u32>,
+    act: Side,
+    oth: Side,
+    dfs_stack: Vec<(u32, u32)>,
+    queue: Vec<u32>,
+    visited: Vec<u32>,
+    pos: Vec<u32>,
+}
+
+impl Default for FlowCutterScratch {
+    fn default() -> Self {
+        FlowCutterScratch {
+            flags: Vec::new(),
+            join: Vec::new(),
+            flow_in: Vec::new(),
+            flow_out: Vec::new(),
+            act: Side::new(1, R1_IN, R1_OUT, false),
+            oth: Side::new(2, R2_IN, R2_OUT, true),
+            dfs_stack: Vec::new(),
+            queue: Vec::new(),
+            visited: Vec::new(),
+            pos: Vec::new(),
+        }
+    }
+}
+
 /// Scratch for one direction.
 pub struct FlowCutter<'g> {
     g: &'g LocalGraph<'g>,
@@ -159,22 +190,54 @@ fn better(flow: u32, small: u32, b: &Option<Best>) -> bool {
 impl<'g> FlowCutter<'g> {
     /// Scratch for `g`.
     pub fn new(g: &'g LocalGraph<'g>) -> Self {
+        Self::with_scratch(g, FlowCutterScratch::default())
+    }
+
+    /// Reuses allocations from `scratch` for `g`.
+    pub fn with_scratch(g: &'g LocalGraph<'g>, mut s: FlowCutterScratch) -> Self {
         let n = g.n();
+        // Release oversized top-level slabs once a worker drops to much smaller
+        // subgraphs so peak RSS stays bounded on high-core-count machines, while
+        // avoiding mmap/munmap churn on all typical subgraphs.
+        if s.flags.capacity() > 4_000_000 && n < s.flags.capacity() / 8 {
+            s = FlowCutterScratch::default();
+        }
+        s.flags.resize(n, 0);
+        s.join.resize(n, 0);
+        s.flow_in.resize(n, NONE);
+        s.flow_out.resize(n, NONE);
+        s.pos.resize(n, 0);
         FlowCutter {
             g,
             n,
-            flags: vec![0; n],
-            join: vec![0; n],
-            flow_in: vec![NONE; n],
-            flow_out: vec![NONE; n],
+            flags: s.flags,
+            join: s.join,
+            flow_in: s.flow_in,
+            flow_out: s.flow_out,
             flow: 0,
-            act: Side::new(1, R1_IN, R1_OUT, false),
-            oth: Side::new(2, R2_IN, R2_OUT, true),
-            dfs_stack: Vec::new(),
-            queue: Vec::new(),
-            visited: Vec::new(),
-            pos: vec![0; n],
+            act: s.act,
+            oth: s.oth,
+            dfs_stack: s.dfs_stack,
+            queue: s.queue,
+            visited: s.visited,
+            pos: s.pos,
             stats: [0; 4],
+        }
+    }
+
+    /// Extracts the backing allocations for reuse on another subgraph.
+    pub fn into_scratch(self) -> FlowCutterScratch {
+        FlowCutterScratch {
+            flags: self.flags,
+            join: self.join,
+            flow_in: self.flow_in,
+            flow_out: self.flow_out,
+            act: self.act,
+            oth: self.oth,
+            dfs_stack: self.dfs_stack,
+            queue: self.queue,
+            visited: self.visited,
+            pos: self.pos,
         }
     }
 

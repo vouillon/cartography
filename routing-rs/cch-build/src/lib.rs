@@ -85,24 +85,11 @@ pub fn trim() {
     }
 }
 
-/// Makes every thread allocate from the one main heap (glibc's
-/// `M_ARENA_MAX` = 1). With an arena per thread, the memory freed by the
-/// parallel ordering stays in the threads' arenas, out of reach of the
-/// contraction that follows on the main thread: the peak of a build (IdF,
-/// `--open bicycle,foot`) goes from 0.75 GB to 0.5 GB with one arena, and
-/// the ordering is not slower (its threads allocate little once started).
-pub fn single_arena() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        const M_ARENA_MAX: i32 = -8;
-        unsafe extern "C" {
-            fn mallopt(param: i32, value: i32) -> i32;
-        }
-        unsafe {
-            mallopt(M_ARENA_MAX, 1);
-        }
-    }
-}
+/// Previously forced glibc `M_ARENA_MAX = 1`, which serialized parallel ordering
+/// allocations onto one global mutex across 8+ threads (causing millions of futex
+/// context switches on full-country graphs). Now a no-op: [`build`] calls [`trim`]
+/// after ordering to release per-thread arena pages before contraction.
+pub fn single_arena() {}
 
 /// A file mapped in memory, read-only. Its pages are the system's file
 /// cache, not the process's own memory: a pack or a graph of a country is

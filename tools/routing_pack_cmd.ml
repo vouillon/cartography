@@ -43,11 +43,19 @@ let cch_binary given =
 
 let read_file f = In_channel.with_open_bin f In_channel.input_all
 
-(* [cch build GRAPH OUT --open P,..]: one topology. *)
-let run_cch binary ~graph ~open_ out =
+(* [cch build GRAPH OUT --open P,.. --threads T]: one topology. *)
+let run_cch binary ~threads ~graph ~open_ out =
   let cmd =
     Filename.quote_command binary
-      [ "build"; graph; out; "--open"; String.concat "," open_ ]
+      [
+        "build";
+        graph;
+        out;
+        "--open";
+        String.concat "," open_;
+        "--threads";
+        string_of_int threads;
+      ]
   in
   Printf.printf "running %s\n%!" cmd;
   match Unix.system cmd with
@@ -120,7 +128,7 @@ let routing_pack memory domains dir out map cch cells groups reuse =
       let frame = frame_of db map in
       let s, sizes =
         Routing_pack.write ~frame ~groups
-          ~cch:(run_cch (cch_binary cch))
+          ~cch:(run_cch (cch_binary cch) ~threads:(Config.domains ()))
           ~vertices ~edges ~tmp:(out ^ ".tmp") out
       in
       Printf.printf "wrote %s: %d bytes, %.2f s CPU (osmq), %.2f s wall\n" out
