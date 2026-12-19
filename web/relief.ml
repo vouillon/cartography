@@ -171,11 +171,11 @@ void main() {
       float grad = length(h.yz) * u_texelsPerPx;
       // Thin out minor strokes as spacing falls from 8 to 4 CSS px.
       // The heavier fifth line survives until it too is crowded (6 to 3 px).
-      float major = line(h0, h.x, grad, worldSlope, 5.*u_style.y, u_phase.y, u_stepSplit.zw, 1.45, vec2(1./6., 1./3.));
-      float minor = line(h0, h.x, grad, worldSlope,    u_style.y, u_phase.x, u_stepSplit.xy, 0.85, vec2(1./8., 1./4.));
-      float a = major*0.66 + (1.-major)*minor*0.40;
+      float major = line(h0, h.x, grad, worldSlope, 5.*u_style.y, u_phase.y, u_stepSplit.zw, 1.25, vec2(1./6., 1./3.));
+      float minor = line(h0, h.x, grad, worldSlope,    u_style.y, u_phase.x, u_stepSplit.xy, 0.80, vec2(1./8., 1./4.));
+      float a = major*0.44 + (1.-major)*minor*0.28;
       if (u_hasGaps != 0 && a > 0.) a *= inkMask();
-      colour = vec4(vec3(0.43, 0.26, 0.13)*a, a) + (1.-a)*colour;
+      colour = vec4(vec3(0.54, 0.34, 0.18)*a, a) + (1.-a)*colour;
     }
   }
 }

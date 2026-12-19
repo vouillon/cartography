@@ -85,7 +85,7 @@ let categories =
     c 2 "waterfall" water "waterfall";
     c 2 "spring" water "water";
     c 2 "ford" ~unnamed:true ~icon_px:11.5 water "water";
-    c 2 "cave" landform "tunnel";
+    c 2 "cave" landform "cave";
     c 2 "shelter" brown "shelter";
     c 3 "restaurant" food "restaurant";
     c 3 "cafe" food "cafe";

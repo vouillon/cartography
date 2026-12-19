@@ -386,7 +386,7 @@ let contour_style : Map_labels.style =
     size_px = 11.;
     bold = true;
     italic = false;
-    colour = { r = 0.39; g = 0.23; b = 0.11; a = 0.94 };
+    colour = { r = 0.48; g = 0.29; b = 0.14; a = 0.88 };
     halo = { r = 1.; g = 0.98; b = 0.91; a = 0.93 };
     halo_px = 1.6;
     repeat_px = 250.;

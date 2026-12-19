@@ -30,16 +30,18 @@ ICONS = [
     ('drinking-water', 'maki', 'drinking-water'), ('bicycle-share', 'maki', 'bicycle-share'),
     ('car-rental', 'maki', 'car-rental'), ('charging-station', 'maki', 'charging-station'), ('shop', 'maki', 'shop'),
     ('water', 'maki', 'water'), ('saddle', 'temaki', 'saddle'),
-    ('tunnel', 'maki', 'tunnel'),
+    ('cave', 'osm-carto', 'cave'),
     ('bakery', 'maki', 'bakery'), ('bicycle', 'maki', 'bicycle'),
     ('bicycle-parking', 'temaki', 'bicycle_parked'), ('alpine-hut', 'temaki', 'cabin'),
     ('gate', 'temaki', 'gate'), ('bollard', 'temaki', 'bollard'),
     ('power-tower', 'temaki', 'power_tower')
 ]
 REPO = {'maki': 'https://github.com/mapbox/maki (branch main), icons/{}.svg',
-        'temaki': 'https://github.com/rapideditor/temaki (branch main), icons/{}.svg'}
+        'temaki': 'https://github.com/rapideditor/temaki (branch main), icons/{}.svg',
+        'osm-carto': 'https://github.com/gravitystorm/openstreetmap-carto (branch master), symbols/natural/{}.svg'}
 LICENCE = {'maki': 'CC0 1.0 Universal (LICENSE.txt of the repository)',
-           'temaki': 'CC0 1.0 Universal (LICENSE.md of the repository)'}
+           'temaki': 'CC0 1.0 Universal (LICENSE.md of the repository)',
+           'osm-carto': 'CC0 1.0 Universal (LICENSE.txt of the repository)'}
 TOKEN = re.compile(r'([MmLlHhVvCcSsQqTtAaZz])|([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)|([\s,]+)')
 ARGS = {'m': 2, 'l': 2, 'h': 1, 'v': 1, 'c': 6, 's': 4, 'q': 4, 't': 2, 'a': 7, 'z': 0}
 
