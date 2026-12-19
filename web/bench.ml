@@ -114,6 +114,7 @@ type timer = {
   begin_ : unit -> unit;
   end_ : unit -> unit;
   poll : unit -> Js.Unsafe.any Js.Opt.t;
+  dispose : unit -> unit;
 }
 
 let timer gl =
@@ -124,6 +125,10 @@ let timer gl =
              var ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
              var qs = [], disjoint = false;
              if (ext) gl.getParameter(ext.GPU_DISJOINT_EXT);
+             function clear() {
+               qs.forEach(function (q) { gl.deleteQuery(q); });
+               qs = [];
+             }
              return {
                available: !!ext,
                begin: function () { if (!ext) return; var q = gl.createQuery(); gl.beginQuery(ext.TIME_ELAPSED_EXT, q); qs.push(q); },
@@ -133,9 +138,10 @@ let timer gl =
                  if (gl.getParameter(ext.GPU_DISJOINT_EXT)) disjoint = true;
                  for (var i = 0; i < qs.length; i++) if (!gl.getQueryParameter(qs[i], gl.QUERY_RESULT_AVAILABLE)) return null;
                  var ms = qs.map(function (q) { return gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6; });
-                 qs.forEach(function (q) { gl.deleteQuery(q); }); qs = [];
+                 clear();
                  return { ms: ms, disjoint: disjoint };
-               }
+               },
+               dispose: clear
              }; })|})
       [| Js.Unsafe.inject gl |]
   in
@@ -145,6 +151,8 @@ let timer gl =
       (fun () -> ignore (Js.Unsafe.meth_call o "begin" [||] : Js.Unsafe.any));
     end_ = (fun () -> ignore (Js.Unsafe.meth_call o "end" [||] : Js.Unsafe.any));
     poll = (fun () -> Js.Unsafe.meth_call o "poll" [||]);
+    dispose =
+      (fun () -> ignore (Js.Unsafe.meth_call o "dispose" [||] : Js.Unsafe.any));
   }
 
 (* ---- Statistics ---- *)
@@ -217,15 +225,17 @@ let of_spec (spec : Js.Unsafe.any) =
       match find name with
       | Some p -> Ok (p, None, None)
       | None -> Error ("bench: no path named " ^ name))
+  | "object" when Js.Unsafe.equals spec Js.null ->
+      Error "bench: argument is null"
   | "object" -> (
       let field f = Js.Optdef.to_option (Js.Unsafe.get spec (Js.string f)) in
       let string_field f =
         Option.map (fun v -> Js.to_string (Js.Unsafe.coerce v)) (field f)
       in
       let int_field f =
-        Option.map
-          (fun v -> int_of_float (Js.float_of_number (Js.Unsafe.coerce v)))
-          (field f)
+        Option.bind (field f) (fun v ->
+            let x = Js.float_of_number (Js.Unsafe.coerce v) in
+            if Float.is_finite x then Some (int_of_float x) else None)
       in
       let name = Option.value (string_field "name") ~default:"custom" in
       let frames = int_field "frames" in
@@ -234,39 +244,49 @@ let of_spec (spec : Js.Unsafe.any) =
       | Ok mode -> (
           match field "path" with
           | Some p ->
-              let a : Js.number Js.t Js.js_array Js.t Js.js_array Js.t =
-                Js.Unsafe.coerce p
+              let is_array =
+                Js.to_bool
+                  (Js.Unsafe.meth_call Js.Unsafe.global##._Array "isArray"
+                     [| p |])
               in
-              let keys =
-                List.init a##.length (fun i ->
-                    let e =
-                      Js.Optdef.get (Js.array_get a i) (fun () -> Js.array [||])
-                    in
-                    let c j =
-                      Js.float_of_number
-                        (Js.Optdef.get (Js.array_get e j) (fun () ->
-                             Js.number_of_float nan))
-                    in
-                    { lon = c 0; lat = c 1; zoom = c 2 })
-              in
-              if
-                List.is_empty keys
-                || List.exists
-                     (fun k ->
-                       Float.is_nan k.lon || Float.is_nan k.lat
-                       || Float.is_nan k.zoom)
-                     keys
-              then Error "bench: path must be [[lon, lat, zoom], ...]"
+              if not is_array then
+                Error "bench: path must be [[lon, lat, zoom], ...]"
               else
-                Ok
-                  ( {
-                      name;
-                      keys;
-                      frames = Option.value frames ~default:240;
-                      doc = "custom";
-                    },
-                    mode,
-                    frames )
+                let a : Js.number Js.t Js.js_array Js.t Js.js_array Js.t =
+                  Js.Unsafe.coerce p
+                in
+                let keys =
+                  List.init a##.length (fun i ->
+                      let e =
+                        Js.Optdef.get (Js.array_get a i) (fun () ->
+                            Js.array [||])
+                      in
+                      let c j =
+                        Js.float_of_number
+                          (Js.Optdef.get (Js.array_get e j) (fun () ->
+                               Js.number_of_float nan))
+                      in
+                      { lon = c 0; lat = c 1; zoom = c 2 })
+                in
+                if
+                  List.is_empty keys
+                  || List.exists
+                       (fun k ->
+                         (not (Float.is_finite k.lon))
+                         || (not (Float.is_finite k.lat))
+                         || not (Float.is_finite k.zoom))
+                       keys
+                then Error "bench: path must be [[lon, lat, zoom], ...]"
+                else
+                  Ok
+                    ( {
+                        name;
+                        keys;
+                        frames = Option.value frames ~default:240;
+                        doc = "custom";
+                      },
+                      mode,
+                      frames )
           | None -> (
               match find name with
               | Some p -> Ok (p, mode, frames)
@@ -307,18 +327,40 @@ let observe_long_frames () =
 let visibility () =
   Js.to_string (Js.Unsafe.get Dom_html.document (Js.string "visibilityState"))
 
+let js_error msg =
+  Promise.error_of_any
+    (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg)))
+
 let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
-  if !running then
-    Promise.reject
-      (Promise.error_of_exn (Failure "a benchmark is already running"))
+  if !running then Promise.reject (js_error "a benchmark is already running")
   else begin
     running := true;
-    let promise, resolve, _reject = Promise.with_resolvers () in
+    let promise, resolve, reject = Promise.with_resolvers () in
     let frames = max 1 (Option.value frames ~default:path.frames) in
     let started = now () and visibility_before = visibility () in
     env.hold true;
     let old_limit =
       Option.map (fun l -> (Chunk_loader.stats l).limit_bytes) env.loader
+    in
+    let dispose_timer = ref ignore in
+    let cleaned = ref false in
+    let cleanup () =
+      if not !cleaned then begin
+        cleaned := true;
+        !dispose_timer ();
+        (match (env.loader, old_limit) with
+        | Some l, Some lim -> Chunk_loader.set_limit l lim
+        | _ -> ());
+        env.hold false;
+        running := false
+      end
+    in
+    let safe_raf f =
+      raf (fun ts ->
+          try f ts
+          with exn ->
+            cleanup ();
+            reject (js_error ("bench: " ^ Printexc.to_string exn)))
     in
     (* At most 1000 MB: an int holds 31 bits under wasm_of_ocaml. *)
     Option.iter
@@ -347,7 +389,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
     let stamps = ref [] in
     let rec calibrate k ts =
       stamps := ts :: !stamps;
-      if k < 40 then raf (calibrate (k + 1)) else warm_up ()
+      if k < 40 then safe_raf (calibrate (k + 1)) else warm_up ()
     (* 2. Warm: every frame of the path, loaded and drawn once. *)
     and warm_up () =
       let t0 = now () in
@@ -373,9 +415,10 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
               end
               else waiting := true
             done;
-            if !i < frames then raf tick else measure ~warm_ms:(now () -. t0)
+            if !i < frames then safe_raf tick
+            else measure ~warm_ms:(now () -. t0)
           in
-          raf tick
+          safe_raf tick
       | Cold, Some l ->
           Chunk_loader.reset l;
           measure ~warm_ms:0.
@@ -384,6 +427,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
     and measure ~warm_ms =
       Option.iter Chunk_loader.forget_tier env.loader;
       let timer = timer env.gl in
+      dispose_timer := timer.dispose;
       let fetched0 = fetched () and uploads0 = uploads () in
       let ts = Array.make frames 0.
       and cpu = Array.make frames 0.
@@ -453,7 +497,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
         (match env.loader with
         | Some l when not (Chunk_loader.stats l).complete -> incr incomplete
         | _ -> ());
-        if i + 1 < frames then raf (frame (i + 1))
+        if i + 1 < frames then safe_raf (frame (i + 1))
         else begin
           let path_end = now () in
           let fetched_run = fetched () -. fetched0
@@ -466,16 +510,17 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
               (* 5. The GPU times, once available. *)
               let rec gpu _ =
                 match Js.Opt.to_option (timer.poll ()) with
-                | None when now () -. t_poll <. 5000. -> raf gpu
+                | None when now () -. t_poll <. 5000. -> safe_raf gpu
                 | r ->
+                    if Option.is_none r then timer.dispose ();
                     finish ~warm_ms ~path_ms:(path_end -. !t_start) ~settle_ms
                       ~fetched_run ~uploads_run r
               in
-              raf gpu
+              safe_raf gpu
             end
             else begin
               ignore (env.render () : Renderer.stats);
-              raf settle
+              safe_raf settle
             end
           in
           settle 0.
@@ -494,19 +539,23 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
           List.init (frames - 1) (fun i -> ts.(i + 1) -. ts.(i))
         in
         let dropped =
-          List.fold_left
-            (fun a iv ->
-              if iv >. 1.5 *. period then
-                a + int_of_float (Float.round (iv /. period)) - 1
-              else a)
-            0 intervals
+          if not (period >. 0.) then 0
+          else
+            List.fold_left
+              (fun a iv ->
+                if iv >. 1.5 *. period then
+                  a + int_of_float (Float.round (iv /. period)) - 1
+                else a)
+              0 intervals
         in
         let frame_s, frame_q = summary intervals in
         let cpu_s, cpu_q = summary (Array.to_list cpu) in
         (* Frames over 16 ms: intervals longer than 16.7 ms by more than a twentieth
            of a frame (the timestamps' jitter), and main-thread CPU over 16 ms. *)
         let frames_over =
-          List.length (List.filter (fun iv -> iv >. period *. 1.05) intervals)
+          if not (period >. 0.) then 0
+          else
+            List.length (List.filter (fun iv -> iv >. period *. 1.05) intervals)
         and cpu_over_16 =
           Array.fold_left (fun a c -> if c >. 16. then a + 1 else a) 0 cpu
         in
@@ -826,15 +875,11 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
         Js.Unsafe.set
           (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
           (Js.string "benchResult") result;
-        (match (env.loader, old_limit) with
-        | Some l, Some lim -> Chunk_loader.set_limit l lim
-        | _ -> ());
-        env.hold false;
-        running := false;
+        cleanup ();
         resolve result
       in
-      raf (frame 0)
+      safe_raf (frame 0)
     in
-    raf (calibrate 0);
+    safe_raf (calibrate 0);
     promise
   end

@@ -81,17 +81,22 @@ let open_packs ~labels ~store ~urls ~on_ready ~on_tile ~on_failure ~on_error =
           p
         in
         let packs = List.map mount (List.filter_map Fun.id results) in
-        let retain =
-          labels
-          && List.exists (fun p -> snd (Dem_source.levels p.source) < !hi) packs
-        in
-        on_ready { retain; packs; lo = !lo; hi = !hi; count = !next })
+        if List.is_empty packs then on_error "could not mount terrain"
+        else
+          let retain =
+            labels
+            && List.exists
+                 (fun p -> snd (Dem_source.levels p.source) < !hi)
+                 packs
+          in
+          on_ready { retain; packs; lo = !lo; hi = !hi; count = !next })
     |> Promise.catch (fun _ ->
         on_error "could not mount terrain";
         Promise.resolve ()))
 
 let find t z x y =
-  List.find_map (fun p -> Int_tbl.find_opt p.lookup.(z) (key x y)) t.packs
+  if z < 0 || z >= 16 then None
+  else List.find_map (fun p -> Int_tbl.find_opt p.lookup.(z) (key x y)) t.packs
 
 let prepare p level left top right bottom ~on_change =
   if not (Dem_source.paged p.source) then true
@@ -154,6 +159,8 @@ let transition candidates source level x y =
 type window = Pending | Too_many | Ready of tile list
 
 let window t z left top right bottom ~capacity ~on_change =
+  if z < 0 || z >= 16 || left >= right || top >= bottom then Ready []
+  else begin
   let cells = float (right - left) *. float (bottom - top) in
   let hits = ref [] and distinct = Int_tbl.create 16 in
   let add_hit level x y index blend =
@@ -202,7 +209,14 @@ let window t z left top right bottom ~capacity ~on_change =
         and up v = min n (((v - 1) lsr dz) + 1 + halo) in
         prepare p level (down left) (down top) (up right) (up bottom) ~on_change
       in
-      if not (List.for_all ready candidates) then Pending
+      let all_ready =
+        List.fold_left
+          (fun ok cand ->
+            let r = ready cand in
+            ok && r)
+          true candidates
+      in
+      if not all_ready then Pending
       else (
         for y = top to bottom - 1 do
           for x = left to right - 1 do
@@ -219,6 +233,7 @@ let window t z left top right bottom ~capacity ~on_change =
           done
         done;
         result ())
+  end
 
 let request t ~wanted indices =
   List.iter

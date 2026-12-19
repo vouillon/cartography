@@ -2,13 +2,22 @@ open Js_of_ocaml
 
 type ctx = WebGL2.renderingContext Js.t
 
+let max_recorded = 256
 let recorded = ref []
+let recorded_count = ref 0
 
 let report msg =
-  recorded := msg :: !recorded;
+  if !recorded_count < max_recorded then begin
+    recorded := msg :: !recorded;
+    incr recorded_count
+  end;
   Console.console##error (Js.string msg)
 
 let errors () = List.rev !recorded
+
+let nullable_string (v : Js.Unsafe.any) ~default =
+  if Js.Unsafe.equals v Js.null || Js.Unsafe.equals v Js.undefined then default
+  else Js.to_string (Js.Unsafe.coerce v)
 
 let create ?(msaa = true) ?(depth = false) canvas =
   let attrs = WebGL.defaultContextAttributes in
@@ -25,8 +34,15 @@ let error_name (gl : ctx) e =
   if e == gl##._INVALID_ENUM_ then "INVALID_ENUM"
   else if e == gl##._INVALID_VALUE_ then "INVALID_VALUE"
   else if e == gl##._INVALID_OPERATION_ then "INVALID_OPERATION"
+  else if e == gl##._INVALID_FRAMEBUFFER_OPERATION_ then
+    "INVALID_FRAMEBUFFER_OPERATION"
   else if e == gl##._OUT_OF_MEMORY_ then "OUT_OF_MEMORY"
-  else "GL error"
+  else if e == gl##._CONTEXT_LOST_WEBGL_ then "CONTEXT_LOST_WEBGL"
+  else
+    Printf.sprintf "GL error %s"
+      (Js.to_string
+         (Js.Unsafe.fun_call Js.Unsafe.global##._String
+            [| Js.Unsafe.inject e |]))
 
 let check (gl : ctx) where =
   let e = gl##getError in
@@ -55,7 +71,9 @@ let program (gl : ctx) ~name ~vertex ~fragment =
         else
           Some
             (Printf.sprintf "shader %s (%s): %s" name tag
-               (Js.to_string (gl##getShaderInfoLog s)))
+               (nullable_string
+                  (Js.Unsafe.inject (gl##getShaderInfoLog s))
+                  ~default:"(context lost)"))
       in
       match shader_err "vertex" vs with
       | Some e -> Some e
@@ -65,7 +83,9 @@ let program (gl : ctx) ~name ~vertex ~fragment =
           | None ->
               Some
                 (Printf.sprintf "program %s: %s" name
-                   (Js.to_string (gl##getProgramInfoLog p))))
+                   (nullable_string
+                      (Js.Unsafe.inject (gl##getProgramInfoLog p))
+                      ~default:"(context lost)")))
   in
   gl##detachShader p vs;
   gl##detachShader p fs;
@@ -106,9 +126,11 @@ let renderer_name (gl : ctx) =
       let code : int =
         Js.Unsafe.get ext (Js.string "UNMASKED_RENDERER_WEBGL")
       in
-      Js.to_string
+      nullable_string
         (Js.Unsafe.meth_call gl "getParameter" [| Js.Unsafe.inject code |])
+        ~default:"unknown"
   | None ->
-      Js.to_string
+      nullable_string
         (Js.Unsafe.meth_call gl "getParameter"
            [| Js.Unsafe.inject gl##._RENDERER |])
+        ~default:"unknown"

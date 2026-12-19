@@ -655,11 +655,6 @@ let install_regions ~cam ~map_url ~data_url pages ~routing ~dem =
       let document = Dom_html.document in
       let panel = Dom_html.createDiv document in
       panel##.id := Js.string "offline";
-      panel##setAttribute (Js.string "style")
-        (Js.string
-           "position:fixed;left:8px;bottom:8px;z-index:1;padding:4px \
-            6px;display:flex;gap:6px;align-items:center;font:13px \
-            ui-sans-serif,sans-serif;background:rgba(255,255,255,0.85)");
       let text = Dom_html.createSpan document in
       let button label =
         let b = Dom_html.createButton document in

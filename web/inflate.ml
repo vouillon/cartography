@@ -4,6 +4,7 @@ let inflate_js =
   lazy
     (Js.Unsafe.js_expr
        {|(function (u8, length) {
+           if (length < 0) return Promise.reject(new RangeError('deflate: negative length ' + length));
            var ds;
            try { ds = new DecompressionStream('deflate-raw'); } catch (e) { return Promise.reject(e); }
            var w = ds.writable.getWriter();
