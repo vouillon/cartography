@@ -58,3 +58,7 @@ val zone : t -> int -> (int64 * int64) option
 val read : t -> 'a Type.t -> dict:Dict.t -> int -> 'a Column.t
 (** Decodes row group [i]. The column may share memory with the mapped file.
     @raise Storage_error.Error if the page is corrupted. *)
+
+val release : t -> unit
+(** Immediately releases the mapped file's page-cache pages and unmaps it.
+    Caller must not read from [t] afterwards. *)

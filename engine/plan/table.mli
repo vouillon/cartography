@@ -105,6 +105,7 @@ val chunked :
   ?zone:(int -> int -> zone) ->
   ?dict:Dict.t ->
   ?scratch:string ->
+  ?release:(unit -> unit) ->
   sorted_by:int list ->
   unique:int list list ->
   unit ->
@@ -155,6 +156,10 @@ val zone : t -> chunk:int -> column:int -> zone
 val dict : t -> Dict.t option
 (** Shared dictionary backing string columns of a stored table (for string-code
     zone-map pruning), if any. *)
+
+val release : t -> unit
+(** Releases any backing file mappings held by a stored table. Idempotent and a
+    no-op for in-memory tables. Caller must not read the table afterwards. *)
 
 val slice : t -> (int * int) list -> t
 (** [slice t [ (a1, b1); (a2, b2); ... ]]: the rows [\[a1, b1)], then

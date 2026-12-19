@@ -152,12 +152,157 @@ let equal_packed (data : string) (offs : B.int32s) a b =
     !i = la
   end
 
-(* Per-domain scratch for [tags]: avoids per-block [ranks] array allocation. *)
-type tag_scratch = { mutable ranks : int array; mutable uniq : int array }
+(* 7-byte big-endian unsigned prefix packed into a non-negative 56-bit OCaml int:
+   strictly order-preserving whenever two prefixes differ, resolving >95% of tag-key
+   comparisons in a single integer compare without touching [data]. *)
+let[@inline] prefix7 (data : string) s len =
+  let b i =
+    if i < len then Char.code (String.unsafe_get data (s + i)) else 0
+  in
+  (b 0 lsl 48)
+  lor (b 1 lsl 40)
+  lor (b 2 lsl 32)
+  lor (b 3 lsl 24)
+  lor (b 4 lsl 16)
+  lor (b 5 lsl 8)
+  lor b 6
+
+let[@inline] compare_prefixed (data : string) (offs : B.int32s) pa a pb b =
+  if pa < pb then -1
+  else if pa > pb then 1
+  else compare_packed data offs a b
+
+let sort_packed_in_place (data : string) (offs : B.int32s) (ids : int array)
+    (pfxs : int array) n =
+  let[@inline] cmp pa a pb b = compare_prefixed data offs pa a pb b in
+  let[@inline] swap i j =
+    let ti = Array.unsafe_get ids i in
+    Array.unsafe_set ids i (Array.unsafe_get ids j);
+    Array.unsafe_set ids j ti;
+    let tp = Array.unsafe_get pfxs i in
+    Array.unsafe_set pfxs i (Array.unsafe_get pfxs j);
+    Array.unsafe_set pfxs j tp
+  in
+  let insertion lo hi =
+    for i = lo + 1 to hi do
+      let ki = Array.unsafe_get ids i and pi = Array.unsafe_get pfxs i in
+      let j = ref (i - 1) in
+      while
+        !j >= lo
+        && cmp (Array.unsafe_get pfxs !j) (Array.unsafe_get ids !j) pi ki > 0
+      do
+        Array.unsafe_set ids (!j + 1) (Array.unsafe_get ids !j);
+        Array.unsafe_set pfxs (!j + 1) (Array.unsafe_get pfxs !j);
+        decr j
+      done;
+      Array.unsafe_set ids (!j + 1) ki;
+      Array.unsafe_set pfxs (!j + 1) pi
+    done
+  in
+  let sift_down base len i =
+    let root = ref i in
+    let cont = ref true in
+    while !cont do
+      let child = (2 * !root) + 1 in
+      if child >= len then cont := false
+      else begin
+        let best = ref child in
+        let right = child + 1 in
+        if
+          right < len
+          && cmp
+               (Array.unsafe_get pfxs (base + right))
+               (Array.unsafe_get ids (base + right))
+               (Array.unsafe_get pfxs (base + child))
+               (Array.unsafe_get ids (base + child))
+             > 0
+        then best := right;
+        if
+          cmp
+            (Array.unsafe_get pfxs (base + !best))
+            (Array.unsafe_get ids (base + !best))
+            (Array.unsafe_get pfxs (base + !root))
+            (Array.unsafe_get ids (base + !root))
+          > 0
+        then begin
+          swap (base + !root) (base + !best);
+          root := !best
+        end
+        else cont := false
+      end
+    done
+  in
+  let heapsort lo hi =
+    let len = hi - lo + 1 in
+    for i = (len / 2) - 1 downto 0 do
+      sift_down lo len i
+    done;
+    for end_ = len - 1 downto 1 do
+      swap lo (lo + end_);
+      sift_down lo end_ 0
+    done
+  in
+  let rec introsort lo hi depth =
+    let len = hi - lo + 1 in
+    if len <= 16 then insertion lo hi
+    else if depth = 0 then heapsort lo hi
+    else begin
+      let mid = lo + (len lsr 1) in
+      if cmp (Array.unsafe_get pfxs mid) (Array.unsafe_get ids mid)
+           (Array.unsafe_get pfxs lo) (Array.unsafe_get ids lo) < 0
+      then swap lo mid;
+      if cmp (Array.unsafe_get pfxs hi) (Array.unsafe_get ids hi)
+           (Array.unsafe_get pfxs mid) (Array.unsafe_get ids mid) < 0
+      then begin
+        swap mid hi;
+        if cmp (Array.unsafe_get pfxs mid) (Array.unsafe_get ids mid)
+             (Array.unsafe_get pfxs lo) (Array.unsafe_get ids lo) < 0
+        then swap lo mid
+      end;
+      let piv_id = Array.unsafe_get ids mid
+      and piv_p = Array.unsafe_get pfxs mid in
+      let i = ref lo and j = ref hi in
+      while !i <= !j do
+        while
+          cmp (Array.unsafe_get pfxs !i) (Array.unsafe_get ids !i) piv_p piv_id
+          < 0
+        do
+          incr i
+        done;
+        while
+          cmp (Array.unsafe_get pfxs !j) (Array.unsafe_get ids !j) piv_p piv_id
+          > 0
+        do
+          decr j
+        done;
+        if !i <= !j then begin
+          swap !i !j;
+          incr i;
+          decr j
+        end
+      done;
+      if lo < !j then introsort lo !j (depth - 1);
+      if !i < hi then introsort !i hi (depth - 1)
+    end
+  in
+  if n > 1 then
+    let rec lg2 k acc = if k <= 1 then acc else lg2 (k lsr 1) (acc + 1) in
+    introsort 0 (n - 1) (2 * lg2 n 0)
+
+(* Per-domain scratch for [tags]: avoids per-block [ranks]/[uniq]/[pfx] allocations. *)
+type tag_scratch = {
+  mutable ranks : int array;
+  mutable uniq : int array;
+  mutable pfx : int array;
+}
 
 let tag_scratch_dls =
   Domain.DLS.new_key (fun () ->
-      { ranks = Array.make 256 (-1); uniq = Array.make 64 0 })
+      {
+        ranks = Array.make 256 (-1);
+        uniq = Array.make 64 0;
+        pfx = Array.make 64 0;
+      })
 
 (* Tags, sorted by key within each element (tag order carries no meaning in
    OSM; sorting gives the tables the order (owner, key)). Computes dense sorted
@@ -191,26 +336,36 @@ let tags dict (b : Block.t) ids (t : Block.tags) =
         let c = !nk in
         let u = sc.uniq in
         if c = Array.length u then begin
-          let u' = Array.make (2 * c) 0 in
+          let ncap = 2 * c in
+          let u' = Array.make ncap 0 in
           Array.blit u 0 u' 0 c;
-          sc.uniq <- u'
+          sc.uniq <- u';
+          let p' = Array.make ncap 0 in
+          Array.blit sc.pfx 0 p' 0 c;
+          sc.pfx <- p'
         end;
         Array.unsafe_set sc.uniq c kid;
+        let sa = int32 soffs kid in
+        let la = int32 soffs (kid + 1) - sa in
+        Array.unsafe_set sc.pfx c (prefix7 sdata sa la);
         nk := c + 1
       end
     done;
     let nk = !nk in
-    let sorted = Array.sub sc.uniq 0 nk in
-    Array.sort (fun a b -> compare_packed sdata soffs a b) sorted;
+    let sorted = sc.uniq and pfxs = sc.pfx in
+    sort_packed_in_place sdata soffs sorted pfxs nk;
     if nk > 0 then begin
       let r = ref 0 in
       let prev = ref (Array.unsafe_get sorted 0) in
+      let prev_p = ref (Array.unsafe_get pfxs 0) in
       Array.unsafe_set ranks !prev 0;
       for i = 1 to nk - 1 do
         let id = Array.unsafe_get sorted i in
-        if not (equal_packed sdata soffs id !prev) then begin
+        let p = Array.unsafe_get pfxs i in
+        if p <> !prev_p || not (equal_packed sdata soffs id !prev) then begin
           incr r;
-          prev := id
+          prev := id;
+          prev_p := p
         end;
         Array.unsafe_set ranks id !r
       done

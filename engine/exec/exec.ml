@@ -1159,22 +1159,22 @@ let gc_params_for mem =
   | Some m when m < 64 lsl 20 -> (262_144, 100, 100, 70_000, 120)
   | Some m when m < 256 lsl 20 ->
       let dead_target = min (128 lsl 20) (max (48 lsl 20) (m / 8)) in
-      let maj_r = max 80 (min 350 (dead_target * 100 / heap_bytes)) in
+      let maj_r = max 80 (min 800 (dead_target * 100 / heap_bytes)) in
       let min_max = min 524_288 (max 262_144 (m / 512)) in
       (1_048_576, maj_r, 150, min_max, 120)
   | Some m when m < 2 lsl 30 ->
       let dead_target = min (256 lsl 20) (max (64 lsl 20) (m / 8)) in
-      let maj_r = max 80 (min 350 (dead_target * 100 / heap_bytes)) in
+      let maj_r = max 80 (min 1200 (dead_target * 100 / heap_bytes)) in
       let min_max = min 1_048_576 (max 262_144 (m / 256)) in
       (1_048_576, maj_r, 250, min_max, 120)
   | Some m ->
       let dead_target = min (512 lsl 20) (max (192 lsl 20) (m / 8)) in
-      let maj_r = max 150 (min 500 (dead_target * 100 / heap_bytes)) in
+      let maj_r = max 150 (min 2000 (dead_target * 100 / heap_bytes)) in
       let min_max = min (4 lsl 20) (max (512 lsl 10) (m / 1024)) in
       (2_097_152, maj_r, 400, min_max, 200)
   | None ->
       let dead_target = 512 lsl 20 in
-      let maj_r = max 150 (min 500 (dead_target * 100 / heap_bytes)) in
+      let maj_r = max 150 (min 2000 (dead_target * 100 / heap_bytes)) in
       (2_097_152, maj_r, 500, 4 lsl 20, 200)
 
 let tune_gc () =
@@ -1227,23 +1227,30 @@ let with_ctx ?(batch_size = default_batch_size) (p : Physical.t) f =
   let root =
     match scratch_root p with Some r -> r | None -> default_scratch ()
   in
-  let peak_before = Budget.peak () in
+  let query_peak = ref 0 in
   Fun.protect
     ~finally:(fun () ->
       match Settings.memory () with
       | Some m ->
-          (* If this query moved substantial off-heap memory, run a major GC before
-             malloc_trim so dead Bigarrays and unlinked Store mmaps are released
-             promptly instead of lingering into the next stage. *)
-          if Budget.peak () >= m / 2 then begin
+          (* Only collect and trim when THIS query actually moved substantial
+             budgeted memory (never on tiny follow-up scans after a previous
+             heavy query raised the process-wide [Budget.peak]), and only pay
+             for a full double-cycle [Gc.full_major] when actual anonymous RSS
+             is approaching the budget. *)
+          let qp = !query_peak in
+          if qp >= m / 4 then begin
             Engine_storage.Words.trim_pool ();
-            Gc.full_major ()
+            let anon = (Memstat.current ()).anon in
+            if qp >= m / 2 && anon >= m * 3 / 4 then Gc.full_major ()
+            else if anon >= m / 2 then Gc.major ();
+            ignore (malloc_trim () : bool)
           end
-          else if Budget.peak () > peak_before then Gc.major ();
-          ignore (malloc_trim () : bool)
       | None -> ())
     (fun () ->
-      Scratch.with_scratch root (fun scratch -> f { batch_size; scratch }))
+      Scratch.with_scratch root (fun scratch ->
+          Fun.protect
+            ~finally:(fun () -> query_peak := Scratch.reserved_peak scratch)
+            (fun () -> f { batch_size; scratch })))
 
 let run ?batch_size (p : Physical.t) sink =
   with_ctx ?batch_size p (fun ctx -> run_ctx ctx p sink)

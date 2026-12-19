@@ -172,6 +172,7 @@ let table ?def db name =
   Table.chunked def ~length:m.rows ~chunk_rows:m.row_group_size ~read ~zone
     ~dict:(dict db)
     ~scratch:(Filename.concat db.path ".tmp")
+    ~release:(fun () -> Table_file.release tf)
     ~sorted_by:(List.map declared_position m.sorted_by)
     ~unique:(List.map (List.map declared_position) m.unique)
     ()

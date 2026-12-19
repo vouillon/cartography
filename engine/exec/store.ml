@@ -340,8 +340,13 @@ let map_run path nwords =
     Fun.protect
       ~finally:(fun () -> Unix.close fd)
       (fun () ->
-        Bigarray.array1_of_genarray
-          (Unix.map_file fd Bigarray.int64 Bigarray.c_layout false [| nwords |]))
+        let w =
+          Bigarray.array1_of_genarray
+            (Unix.map_file fd Bigarray.int64 Bigarray.c_layout false
+               [| nwords |])
+        in
+        Engine_buffer.madvise_sequential w;
+        w)
 
 (* Once closed, a store is only read: several domains may read it at once (the chunks
    in memory are an array, the single multiplexed run file is mapped and its FD closed). *)
@@ -473,18 +478,46 @@ let iter t f =
           | None -> target
         else 1
       in
+      let advise_done =
+        match t.disk with
+        | Some d when d.bytes >= 64 lsl 20 -> (
+            match d.words with
+            | Some w ->
+                let last_byte = ref 0 in
+                let step = 16 lsl 20 in
+                fun i ->
+                  let meta = Array.unsafe_get d.chunks_arr i in
+                  let k = Array.length meta.offsets in
+                  if k > 0 then begin
+                    let end_byte =
+                      (Array.unsafe_get meta.offsets (k - 1)
+                      + Array.unsafe_get meta.word_lens (k - 1))
+                      lsl 3
+                    in
+                    if end_byte - !last_byte >= step then begin
+                      Engine_buffer.madvise_dontneed w !last_byte
+                        (end_byte - !last_byte);
+                      last_byte := end_byte
+                    end
+                  end
+            | None -> fun _ -> ())
+        | _ -> fun _ -> ()
+      in
       if window > 1 then begin
         let d = Option.get t.disk in
         Engine_pool.Pool.map_ordered ~n:n_disk ~window
           (fun i -> read_disk t d i)
-          (fun _ cols -> f cols);
+          (fun i cols ->
+            f cols;
+            advise_done i);
         for i = 0 to Array.length t.mem_arr - 1 do
           f (Array.unsafe_get t.mem_arr i)
         done
       end
       else
         for i = 0 to n - 1 do
-          f (read t i)
+          f (read t i);
+          if i < n_disk then advise_done i
         done
 
 (* All the rows as one chunk. *)

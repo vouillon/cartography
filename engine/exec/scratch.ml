@@ -33,6 +33,7 @@ type t = {
       (** All currently open writers (active + inactive). *)
   mutable open_count : int;
   reserved : int Atomic.t;  (** Of the memory budget, by this query. *)
+  reserved_peak : int Atomic.t;
   mutable cleanups : (unit -> unit) list;
 }
 
@@ -62,23 +63,33 @@ let create root =
     open_head = None;
     open_count = 0;
     reserved = Atomic.make 0;
+    reserved_peak = Atomic.make 0;
     cleanups = [];
   }
+
+let rec raise_reserved_peak t v =
+  let p = Atomic.get t.reserved_peak in
+  if v > p && not (Atomic.compare_and_set t.reserved_peak p v) then
+    raise_reserved_peak t v
 
 let try_reserve t n =
   Budget.try_reserve n
   && begin
-    ignore (Atomic.fetch_and_add t.reserved n : int);
+    let cur = Atomic.fetch_and_add t.reserved n + n in
+    raise_reserved_peak t cur;
     true
   end
 
 let force ?site t n =
   Budget.force ?site n;
-  ignore (Atomic.fetch_and_add t.reserved n : int)
+  let cur = Atomic.fetch_and_add t.reserved n + n in
+  raise_reserved_peak t cur
 
 let release t n =
   Budget.release n;
   ignore (Atomic.fetch_and_add t.reserved (-n) : int)
+
+let reserved_peak t = Atomic.get t.reserved_peak
 
 let on_cleanup t f =
   Mutex.protect t.lock (fun () -> t.cleanups <- f :: t.cleanups)

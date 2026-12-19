@@ -1,6 +1,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <caml/mlvalues.h>
 #include <caml/memory.h>
 #include <caml/fail.h>
@@ -185,4 +189,57 @@ value caml_ebuf_unsafe_realloc(value v_ba, value v_new_len)
     b->dim[0] = 0;
   }
   CAMLreturn(v_out);
+}
+
+value caml_ebuf_madvise_sequential(value v_ba)
+{
+#ifdef __linux__
+  struct caml_ba_array *b = Caml_ba_array_val(v_ba);
+  if (b->num_dims != 1 || b->dim[0] <= 0 || b->data == NULL) return Val_unit;
+  if ((b->flags & CAML_BA_MANAGED_MASK) != CAML_BA_MAPPED_FILE) return Val_unit;
+  size_t elt_size = ba_elt_size(b->flags);
+  if (elt_size == 0) return Val_unit;
+  size_t total = (size_t)b->dim[0] * elt_size;
+  (void)madvise(b->data, total, MADV_SEQUENTIAL);
+#else
+  (void)v_ba;
+#endif
+  return Val_unit;
+}
+
+value caml_ebuf_madvise_dontneed(value v_ba, intnat byte_off, intnat byte_len)
+{
+#ifdef __linux__
+  struct caml_ba_array *b = Caml_ba_array_val(v_ba);
+  if (b->num_dims != 1 || b->dim[0] <= 0 || b->data == NULL) return Val_unit;
+  if ((b->flags & CAML_BA_MANAGED_MASK) != CAML_BA_MAPPED_FILE) return Val_unit;
+  if (byte_off < 0 || byte_len <= 0) return Val_unit;
+  size_t elt_size = ba_elt_size(b->flags);
+  if (elt_size == 0) return Val_unit;
+  size_t total = (size_t)b->dim[0] * elt_size;
+  if ((size_t)byte_off >= total) return Val_unit;
+  size_t end = (size_t)byte_off + (size_t)byte_len;
+  if (end > total) end = total;
+  long pg = sysconf(_SC_PAGESIZE);
+  if (pg <= 0) return Val_unit;
+  uintptr_t base = (uintptr_t)b->data;
+  uintptr_t lo = base + (size_t)byte_off;
+  uintptr_t hi = base + end;
+  /* Page-align inward so adjacent unconsumed pages are never dropped, except
+     when releasing the entire mapping [0, total) from its page-aligned base. */
+  uintptr_t mask = (uintptr_t)pg - 1;
+  uintptr_t alo = (byte_off == 0) ? (lo & ~mask) : ((lo + mask) & ~mask);
+  uintptr_t ahi = (end == total) ? hi : (hi & ~mask);
+  if (ahi > alo) {
+    (void)madvise((void *)alo, (size_t)(ahi - alo), MADV_DONTNEED);
+  }
+#else
+  (void)v_ba; (void)byte_off; (void)byte_len;
+#endif
+  return Val_unit;
+}
+
+value caml_ebuf_madvise_dontneed_byte(value v_ba, value v_off, value v_len)
+{
+  return caml_ebuf_madvise_dontneed(v_ba, Long_val(v_off), Long_val(v_len));
 }

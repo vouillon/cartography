@@ -2748,6 +2748,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
             emit ()
           end;
           drain_to 0;
+          if options.drop_intermediate then Table.release table;
           drop_if (Printf.sprintf "render/tier%d" index);
           if options.join_lines then begin
             let more_with pred =
@@ -2759,10 +2760,13 @@ let build ?(options = default_options) db tables ~manifest ~data =
             in
             if undirected && not (more_with (fun t -> not (Tiers.directed t)))
             then begin
+              if options.drop_intermediate then
+                Option.iter Table.release coarse_lines;
               drop_if "render/lines_undirected";
               drop_if "render/line_chains_undirected"
             end;
             if directed && not (more_with Tiers.directed) then begin
+              if options.drop_intermediate then Option.iter Table.release lines;
               drop_if "render/lines";
               drop_if "render/line_chains"
             end
@@ -2853,7 +2857,10 @@ let build ?(options = default_options) db tables ~manifest ~data =
               Printf.sprintf "render/labels%d" index ))
           options.tiers
       in
-      if not options.pois then drop_if "render/labels";
+      if not options.pois then begin
+        if options.drop_intermediate then Table.release table;
+        drop_if "render/labels"
+      end;
       (Some s, tbls, Some table))
     else (None, Array.map (fun _ -> (None, "")) options.tiers, None)
   in
@@ -2882,6 +2889,10 @@ let build ?(options = default_options) db tables ~manifest ~data =
                    ~also db table ~index:last options.tiers.(last)),
               path ))
       in
+      if options.drop_intermediate then begin
+        Table.release table;
+        Option.iter Table.release labels_table
+      end;
       drop_if "render/pois";
       drop_if "render/labels";
       (Some s, tbls)
@@ -3295,6 +3306,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
               drain_labels 0;
               flush_group ~next:0 ~barrier:false;
               drain_out 0);
+          if options.drop_intermediate then Option.iter Table.release table;
           if not (String.equal path "") then drop_if path;
           let count = Grow.length entries - first in
           let all = Grow.to_array entries in

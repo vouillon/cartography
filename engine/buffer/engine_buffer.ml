@@ -122,3 +122,11 @@ external unsafe_destroy : (_, _) t -> unit = "caml_ebuf_unsafe_destroy"
 
 external unsafe_realloc : ('a, 'b) t -> int -> ('a, 'b) t
   = "caml_ebuf_unsafe_realloc"
+
+external madvise_sequential : (_, _) t -> unit
+  = "caml_ebuf_madvise_sequential"
+[@@noalloc]
+
+external madvise_dontneed : (_, _) t -> (int[@untagged]) -> (int[@untagged]) -> unit
+  = "caml_ebuf_madvise_dontneed_byte" "caml_ebuf_madvise_dontneed"
+[@@noalloc]

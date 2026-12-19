@@ -538,28 +538,31 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                  and lats = Slice.get_int_array lats_c row in
                  rev_in_place lons;
                  rev_in_place lats;
-                 Rows.add out (fun o ->
-                     Record.set o Line.osm_id (Slice.get osm_id_c row);
-                     Record.set o Line.cls c;
-                     Record.set o Line.bucket b;
-                     Record.set o Line.state st;
-                     Record.set_int_array o Line.lons lons;
-                     Record.set_int_array o Line.lats lats;
-                     Record.set o Line.first_node l;
-                     Record.set o Line.last_node f;
-                     Record.set o Line.complete (Slice.get complete_c row))
+                 let o = Rows.record out in
+                 Record.set_int o Line.osm_id (Slice.get osm_id_c row);
+                 Record.set_int o Line.cls c;
+                 Record.set_int o Line.bucket b;
+                 Record.set_int o Line.state st;
+                 Record.set_int_array o Line.lons lons;
+                 Record.set_int_array o Line.lats lats;
+                 Record.set_int o Line.first_node l;
+                 Record.set_int o Line.last_node f;
+                 Record.set_bool o Line.complete (Slice.get complete_c row);
+                 Rows.commit out
                end
-               else
-                 Rows.add out (fun o ->
-                     Record.set o Line.osm_id (Slice.get osm_id_c row);
-                     Record.set o Line.cls c;
-                     Record.set o Line.bucket b;
-                     Record.set o Line.state st;
-                     Record.copy_from o Line.lons lons_c row;
-                     Record.copy_from o Line.lats lats_c row;
-                     Record.set o Line.first_node f;
-                     Record.set o Line.last_node l;
-                     Record.set o Line.complete (Slice.get complete_c row))
+               else begin
+                 let o = Rows.record out in
+                 Record.set_int o Line.osm_id (Slice.get osm_id_c row);
+                 Record.set_int o Line.cls c;
+                 Record.set_int o Line.bucket b;
+                 Record.set_int o Line.state st;
+                 Record.copy_from o Line.lons lons_c row;
+                 Record.copy_from o Line.lats lats_c row;
+                 Record.set_int o Line.first_node f;
+                 Record.set_int o Line.last_node l;
+                 Record.set_bool o Line.complete (Slice.get complete_c row);
+                 Rows.commit out
+               end
              end)
     |> Q.select
          [
@@ -733,21 +736,23 @@ let ends lines =
                else 2
              in
              let dx0, dy0 = direction_view xs ys lo hi lo 1 in
-             Rows.add out (fun o ->
-                 Record.set o End.node (Slice.get first_c row);
-                 Record.set o End.code (code way false);
-                 Record.set o End.dx dx0;
-                 Record.set o End.dy dy0;
-                 Record.set o End.cell c0;
-                 Record.set o End.bridge bridge);
+             let o = Rows.record out in
+             Record.set_int o End.node (Slice.get first_c row);
+             Record.set_int o End.code (code way false);
+             Record.set_float o End.dx dx0;
+             Record.set_float o End.dy dy0;
+             Record.set_int o End.cell c0;
+             Record.set_int o End.bridge bridge;
+             Rows.commit out;
              let dx1, dy1 = direction_view xs ys lo hi (hi - 1) (-1) in
-             Rows.add out (fun o ->
-                 Record.set o End.node (Slice.get last_c row);
-                 Record.set o End.code (code way true);
-                 Record.set o End.dx dx1;
-                 Record.set o End.dy dy1;
-                 Record.set o End.cell c1;
-                 Record.set o End.bridge bridge)
+             let o = Rows.record out in
+             Record.set_int o End.node (Slice.get last_c row);
+             Record.set_int o End.code (code way true);
+             Record.set_float o End.dx dx1;
+             Record.set_float o End.dy dy1;
+             Record.set_int o End.cell c1;
+             Record.set_int o End.bridge bridge;
+             Rows.commit out
            end)
 
 let empty_ints : int array = [||]
@@ -1825,10 +1830,13 @@ let materialize ?(directed = true) db (tables : Build.tables) =
     and lines_path = lines_path ^ suffix in
     let tmp_path = "render/line_classified_tmp" ^ suffix in
     Db.materialize db tmp_path (classified ~directed tables);
+    let tmp_tbl = Db.table db tmp_path ~def:Line.def in
     Fun.protect
-      ~finally:(fun () -> Db.drop db tmp_path)
+      ~finally:(fun () ->
+        Table.release tmp_tbl;
+        Db.drop db tmp_path)
       (fun () ->
-        let lines = Q.scan (Db.table db tmp_path ~def:Line.def) in
+        let lines = Q.scan tmp_tbl in
         Db.materialize ~unique:[ Place.way ] db chains_path
           (places lines |> Q.order_by [ Place.way ]);
         let places = Db.table db chains_path ~def:Place.def in

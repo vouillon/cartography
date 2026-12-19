@@ -18,6 +18,9 @@ val release : t -> int -> unit
 (** {!Budget.try_reserve}, {!Budget.force}, {!Budget.release}, recorded for the
     query. *)
 
+val reserved_peak : t -> int
+(** Peak budget bytes concurrently held by this query. *)
+
 val on_cleanup : t -> (unit -> unit) -> unit
 
 val path : t -> string -> string

@@ -62,3 +62,13 @@ val unsafe_realloc : ('a, 'b) t -> int -> ('a, 'b) t
 (** Resizes a uniquely-owned managed buffer in place via [realloc] (detaching
     the old handle with length 0). Falls back to allocating and copying if the
     buffer is empty, external, or proxied. *)
+
+val madvise_sequential : (_, _) t -> unit
+(** Advises the OS ([MADV_SEQUENTIAL]) on a file-backed mapped buffer. No-op on
+    non-mapped buffers or non-Linux platforms. *)
+
+val madvise_dontneed : (_, _) t -> int -> int -> unit
+(** [madvise_dontneed buf byte_off byte_len]: advises the OS ([MADV_DONTNEED])
+    on the page-aligned subrange of a file-backed mapped buffer so clean pages
+    can be reclaimed immediately without discarding data. No-op on non-mapped
+    buffers or non-Linux platforms. *)

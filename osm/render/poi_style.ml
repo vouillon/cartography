@@ -386,14 +386,55 @@ let classify ~named tags =
 
 module C = Engine.Slice.String_list_codes
 
+(* Compact open-addressing int set for O(1) memory (independent of dictionary size)
+   and L1-resident tag checks on every domain. *)
+type int_set = { is_keys : int array; is_mask : int }
+
+let empty_int_set = { is_keys = [| -1 |]; is_mask = 0 }
+
+let make_int_set xs =
+  let n = List.length xs in
+  if n = 0 then empty_int_set
+  else
+    let cap =
+      let rec go c = if c >= max 16 (n * 4) then c else go (c lsl 1) in
+      go 16
+    in
+    let mask = cap - 1 in
+    let keys = Array.make cap (-1) in
+    List.iter
+      (fun k ->
+        if k >= 0 then
+          let h = ((k lxor (k lsr 16)) * 0x45d9f3b) lsr 12 in
+          let rec ins slot =
+            let cur = Array.unsafe_get keys slot in
+            if cur = -1 then Array.unsafe_set keys slot k
+            else if cur = k then ()
+            else ins ((slot + 1) land mask)
+          in
+          ins (h land mask))
+      xs;
+    { is_keys = keys; is_mask = mask }
+
+let[@inline always] int_set_mem s k =
+  let keys = s.is_keys and mask = s.is_mask in
+  let h = ((k lxor (k lsr 16)) * 0x45d9f3b) lsr 12 in
+  let rec go slot =
+    let cur = Array.unsafe_get keys slot in
+    if cur = k then true
+    else if cur = -1 then false
+    else go ((slot + 1) land mask)
+  in
+  go (h land mask)
+
 type compiled_poi = {
   k_dict : C.dict_key;
   k_size : int;
   v_dict : C.dict_key;
   v_size : int;
   k_shop : int;
-  key_mask : bool array;
-  pairs : unit Int_tbl.t;
+  key_set : int_set;
+  pair_set : int_set;
 }
 
 let compile_cache : compiled_poi option Domain.DLS.key =
@@ -410,14 +451,13 @@ let compile ~keys:kc ~values:vc =
         d
     | _ ->
         let k_size = C.dict_size kc in
-        let key_mask = Array.make k_size false in
-        let pairs = Int_tbl.create 256 in
+        let ks = ref [] and ps = ref [] in
         List.iter
           (fun (k, v, _) ->
             let a = C.find_code kc k and b = C.find_code vc v in
             if a >= 0 && b >= 0 then begin
-              if a < k_size then Array.unsafe_set key_mask a true;
-              Int_tbl.replace pairs ((a lsl 31) lor b) ()
+              ks := a :: !ks;
+              ps := ((a lsl 31) lor b) :: !ps
             end)
           table;
         let k_shop = C.find_code kc "shop" in
@@ -428,15 +468,14 @@ let compile ~keys:kc ~values:vc =
             v_dict = C.dict_key vc;
             v_size = C.dict_size vc;
             k_shop;
-            key_mask;
-            pairs;
+            key_set = make_int_set !ks;
+            pair_set = make_int_set !ps;
           }
         in
         Domain.DLS.set compile_cache (Some d);
         d
   in
-  let k_shop = d.k_shop and key_mask = d.key_mask and pairs = d.pairs in
-  let km_len = Array.length key_mask in
+  let k_shop = d.k_shop and key_set = d.key_set and pair_set = d.pair_set in
   fun row ->
     let k0 = C.row_start kc row
     and k1 = C.row_end kc row
@@ -447,8 +486,8 @@ let compile ~keys:kc ~values:vc =
         let k = C.code kc j in
         if k = k_shop && k_shop >= 0 then true
         else if
-          k >= 0 && k < km_len && Array.unsafe_get key_mask k
-          && Int_tbl.mem pairs ((k lsl 31) lor C.code vc (v0 + (j - k0)))
+          k >= 0 && int_set_mem key_set k
+          && int_set_mem pair_set ((k lsl 31) lor C.code vc (v0 + (j - k0)))
         then true
         else go (j + 1)
     in

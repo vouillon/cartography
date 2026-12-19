@@ -107,7 +107,9 @@ let ways base ~shapes =
          let kind_of = Rules.compile_way_kind ~keys:kc ~values:vc in
          fun row out ->
            let k = kind_of row ~closed:(Slice.get closed_c row) in
-           Rows.add out (fun o -> Record.set o Way_kind_out.kind k))
+           let o = Rows.record out in
+           Record.set_string o Way_kind_out.kind k;
+           Rows.commit out)
   |> Q.select
        [
          Way_tags.way;
@@ -412,8 +414,15 @@ type result = {
   points : Table.t;
 }
 
-let run ?(stage = fun _ f -> f ()) ?(drop = fun _ -> ()) ?extract ?sea_cell
-    (store : store) base =
+let run ?(stage = fun _ f -> f ()) ?drop ?extract ?sea_cell (store : store) base
+    =
+  let drop_and_release path tbl =
+    match drop with
+    | Some f ->
+        f path;
+        Table.release tbl
+    | None -> ()
+  in
   let step name path def q = stage name (fun () -> store ~path def (q ())) in
   let shapes =
     step "way_shapes" Way_shapes.path Way_shapes.def (fun () -> way_shapes base)
@@ -426,7 +435,7 @@ let run ?(stage = fun _ f -> f ()) ?(drop = fun _ -> ()) ?extract ?sea_cell
   let areas =
     step "areas" Areas.path Areas.def (fun () -> areas base ~shapes ~ways)
   in
-  drop Way_shapes.path;
+  drop_and_release Way_shapes.path shapes;
   let absorbed =
     step "absorbed" Absorbed.path Absorbed.def (fun () ->
         absorbed base ~ways ~relations ~areas)
@@ -435,7 +444,7 @@ let run ?(stage = fun _ f -> f ()) ?(drop = fun _ -> ()) ?extract ?sea_cell
     step "polygons" Polygons.path Polygons.def (fun () ->
         polygons ~areas ~ways ~relations ~absorbed)
   in
-  drop Areas.path;
+  drop_and_release Areas.path areas;
   let lines =
     step "lines" Lines.path Lines.def (fun () -> lines ~ways ~absorbed)
   in
@@ -443,7 +452,7 @@ let run ?(stage = fun _ f -> f ()) ?(drop = fun _ -> ()) ?extract ?sea_cell
     step "coastlines" Coastlines.path Coastlines.def (fun () ->
         coastlines ~ways)
   in
-  drop Ways.path;
+  drop_and_release Ways.path ways;
   (* The global step of the sea runs inside the sea_cells stage (timed with it). *)
   let ends = lazy (Coast.ends ?extract ?cell:sea_cell ~coastlines ()) in
   let sea_cells =
@@ -458,7 +467,7 @@ let run ?(stage = fun _ f -> f ()) ?(drop = fun _ -> ()) ?extract ?sea_cell
     step "sea" Sea.path Sea.def (fun () ->
         Coast.pieces (Lazy.force ends) ~cells:sea_cells ~assembly:sea_assembly)
   in
-  drop Sea_cells.path;
+  drop_and_release Sea_cells.path sea_cells;
   let points = step "points" Points.path Points.def (fun () -> points base) in
   {
     way_shapes = shapes;

@@ -228,6 +228,13 @@ let rows t i = (entry t i).rows
 let null_count t i = (entry t i).nulls
 let zone t i = (entry t i).zone
 
+let release t =
+  let n = A.dim t.words in
+  if n > 0 then begin
+    B.madvise_dontneed t.words 0 (n lsl 3);
+    ignore (B.try_destroy t.words : bool)
+  end
+
 let read t ty ~dict i =
   let e = entry t i in
   if t.verify then begin

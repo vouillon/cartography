@@ -699,6 +699,11 @@ module Table : sig
   val name : t -> string
   val length : t -> int
   val column_names : t -> string list
+
+  val release : t -> unit
+  (** Releases backing file mappings of a stored table (no-op for in-memory
+      tables). Caller must not read from the table afterwards. *)
+
   val to_rows : t -> Value.t list list
 
   val to_string : ?max_rows:int -> t -> string

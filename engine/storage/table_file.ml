@@ -377,6 +377,7 @@ let read_column t i j =
 
 let zone t i j = Column_file.zone t.files.(j) i
 let read t i = Array.init (Array.length t.files) (read_column t i)
+let release t = Array.iter Column_file.release t.files
 
 let column_bytes dir (m : Manifest.t) =
   List.mapi

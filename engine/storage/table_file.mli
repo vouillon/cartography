@@ -70,3 +70,7 @@ val zone : t -> int -> int -> (int64 * int64) option
 
 val column_bytes : string -> Manifest.t -> int list
 (** Size on disk of each column file of the table in this directory. *)
+
+val release : t -> unit
+(** Immediately releases and unmaps all column files backing [t]. Caller must
+    not read from [t] afterwards. *)

@@ -26,6 +26,7 @@ type t = {
   unique : int list list;
   dict : Dict.t option;
   scratch : string option;
+  release_fn : (unit -> unit) option;
 }
 
 let next_id = ref 0
@@ -218,6 +219,7 @@ let build ?(sorted_by = Exprs.[]) ?(unique = Exprs.[]) def values =
       unique;
       dict = None;
       scratch = None;
+      release_fn = None;
     }
   in
   verify_sorted t;
@@ -240,6 +242,7 @@ let of_columns def columns ~sorted_by ~unique =
     unique;
     dict = None;
     scratch = None;
+    release_fn = None;
   }
 
 let make ?(sorted_by = []) ?(unique = []) ~name columns =
@@ -263,10 +266,11 @@ let make ?(sorted_by = []) ?(unique = []) ~name columns =
     unique;
     dict = None;
     scratch = None;
+    release_fn = None;
   }
 
 let chunked def ~length ~chunk_rows ~read ?(zone = fun _ _ -> Unknown) ?dict
-    ?scratch ~sorted_by ~unique () =
+    ?scratch ?release ~sorted_by ~unique () =
   if chunk_rows < 1 then invalid_arg "Table.chunked: chunk_rows";
   let count = (length + chunk_rows - 1) / chunk_rows in
   let starts = Array.init (count + 1) (fun i -> min length (i * chunk_rows)) in
@@ -279,6 +283,7 @@ let chunked def ~length ~chunk_rows ~read ?(zone = fun _ _ -> Unknown) ?dict
     unique;
     dict;
     scratch;
+    release_fn = release;
   }
 
 let define_like name columns =
@@ -297,6 +302,7 @@ let sorted_by t = t.sorted_by
 let unique t = t.unique
 let dict t = t.dict
 let scratch t = t.scratch
+let release t = match t.release_fn with Some f -> f () | None -> ()
 
 (* Chunk boundaries, reader and zones, of any table (an in-memory one is a single
    chunk, without zones). *)

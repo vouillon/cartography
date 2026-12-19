@@ -23,31 +23,58 @@ let add t (b : Block.t) =
   if Option.is_none t.violation then
     Array.iter
       (fun (seg : Block.segment) ->
-        let ids =
-          match seg.kind with
-          | Node -> b.nodes.ids
-          | Way -> b.ways.ids
-          | Relation -> b.relations.ids
-        in
-        let i = ref seg.first and stop = seg.first + seg.count in
-        while !i < stop && Option.is_none t.violation do
-          let id = Int64.to_int ids.{!i} in
-          let r_seg = rank seg.kind and r_cur = rank t.kind in
-          if t.started && (r_seg < r_cur || (r_seg = r_cur && id <= t.id)) then
+        if seg.count > 0 && Option.is_none t.violation then begin
+          let ids =
+            match seg.kind with
+            | Node -> b.nodes.ids
+            | Way -> b.ways.ids
+            | Relation -> b.relations.ids
+          in
+          let r_seg = rank seg.kind in
+          let first_id = Int64.to_int (Bigarray.Array1.unsafe_get ids seg.first) in
+          if
+            t.started
+            && (let r_cur = rank t.kind in
+                r_seg < r_cur || (r_seg = r_cur && first_id <= t.id))
+          then
             t.violation <-
               Some
                 {
                   block = t.block;
                   kind = seg.kind;
-                  id;
+                  id = first_id;
                   previous_kind = t.kind;
                   previous_id = t.id;
-                };
-          t.started <- true;
-          t.kind <- seg.kind;
-          t.id <- id;
-          incr i
-        done)
+                }
+          else begin
+            let r =
+              if seg.count <= 1 then 0
+              else
+                Engine_kernels.Active.check_sorted_int64 ids ~pos:seg.first
+                  ~len:seg.count ~strict:true
+            in
+            if r <> 0 then begin
+              let idx = seg.first + abs r in
+              t.violation <-
+                Some
+                  {
+                    block = t.block;
+                    kind = seg.kind;
+                    id = Int64.to_int (Bigarray.Array1.unsafe_get ids idx);
+                    previous_kind = seg.kind;
+                    previous_id =
+                      Int64.to_int (Bigarray.Array1.unsafe_get ids (idx - 1));
+                  }
+            end
+            else begin
+              t.started <- true;
+              t.kind <- seg.kind;
+              t.id <-
+                Int64.to_int
+                  (Bigarray.Array1.unsafe_get ids (seg.first + seg.count - 1))
+            end
+          end
+        end)
       b.segments;
   t.block <- t.block + 1
 

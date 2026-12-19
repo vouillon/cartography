@@ -120,90 +120,91 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
            Record.set_int_array o Assembled.lats empty_ints;
            Record.set_int_array o Assembled.rings empty_zero;
            Record.set_int_array o Assembled.polygons empty_zero;
-           Record.set o Assembled.complete complete;
-           Record.set o Assembled.diagnostics diag
+           Record.set_bool o Assembled.complete complete;
+           Record.set_string o Assembled.diagnostics diag
          in
          fun row out ->
-           Rows.add out (fun o ->
-               if
-                 Slice.Bool.is_null complete_v row
-                 || (not (Slice.Bool.get complete_v row))
-                 || Slice.is_null lons_c row
-               then emit_empty o ~complete:false ~diag:""
-               else
-                 let lo = Slice.Int_list.row_start lons_v row
-                 and hi = Slice.Int_list.row_end lons_v row in
-                 let len = hi - lo in
-                 if len = 0 then emit_empty o ~complete:false ~diag:""
-                 else if len < 2 then
-                   emit_empty o ~complete:true ~diag:"empty-member"
-                 else if Slice.Int.get first_v row <> Slice.Int.get last_v row
-                 then emit_empty o ~complete:true ~diag:"unclosed"
-                 else begin
-                   (* Single closed way: deduplicate directly from Bigarray into reusable
-                      batch scratch arrays with zero per-row array allocations. *)
-                   let x0 = Slice.Int_list.elem lons_v lo
-                   and y0 = Slice.Int_list.elem lats_v lo in
-                   let stop = ref (hi - 1) in
-                   while
-                     !stop > lo
-                     && Slice.Int_list.elem lons_v !stop = x0
-                     && Slice.Int_list.elem lats_v !stop = y0
-                   do
-                     decr stop
-                   done;
-                   let cap = !stop - lo + 1 in
-                   if cap > Array.length !xs_buf then begin
-                     let ncap = ref (max 64 (Array.length !xs_buf)) in
-                     while !ncap < cap do
-                       ncap := 2 * !ncap
-                     done;
-                     xs_buf := Array.make !ncap 0;
-                     ys_buf := Array.make !ncap 0
-                   end;
-                   let xs = !xs_buf and ys = !ys_buf in
-                   Array.unsafe_set xs 0 x0;
-                   Array.unsafe_set ys 0 y0;
-                   let m = ref 1 in
-                   for k = lo + 1 to !stop do
-                     let x = Slice.Int_list.elem lons_v k
-                     and y = Slice.Int_list.elem lats_v k in
-                     let prev = !m - 1 in
-                     if
-                       x <> Array.unsafe_get xs prev
-                       || y <> Array.unsafe_get ys prev
-                     then begin
-                       Array.unsafe_set xs !m x;
-                       Array.unsafe_set ys !m y;
-                       incr m
-                     end
-                   done;
-                   let m = !m in
-                   let sign =
-                     if m < 3 then 0 else Predicates.ring_sign_arrays xs ys m
-                   in
-                   if sign = 0 then
-                     emit_empty o ~complete:true ~diag:"degenerate"
-                   else begin
-                     let self_int =
-                       match Predicates.ring_self_intersects_arrays xs ys m with
-                       | Some true -> true
-                       | _ -> false
-                     in
-                     if sign < 0 then begin
-                       rev_in_place xs m;
-                       rev_in_place ys m
-                     end;
-                     Array.unsafe_set ring2 1 m;
-                     Record.set_int_subarray o Assembled.lons xs 0 m;
-                     Record.set_int_subarray o Assembled.lats ys 0 m;
-                     Record.set_int_subarray o Assembled.rings ring2 0 2;
-                     Record.set_int_array o Assembled.polygons one_poly;
-                     Record.set o Assembled.complete true;
-                     Record.set o Assembled.diagnostics
-                       (if self_int then "self-intersection" else "")
-                   end
-                 end))
+           let o = Rows.record out in
+           if
+             Slice.Bool.is_null complete_v row
+             || (not (Slice.Bool.get complete_v row))
+             || Slice.is_null lons_c row
+           then emit_empty o ~complete:false ~diag:""
+           else
+             let lo = Slice.Int_list.row_start lons_v row
+             and hi = Slice.Int_list.row_end lons_v row in
+             let len = hi - lo in
+             if len = 0 then emit_empty o ~complete:false ~diag:""
+             else if len < 2 then
+               emit_empty o ~complete:true ~diag:"empty-member"
+             else if Slice.Int.get first_v row <> Slice.Int.get last_v row
+             then emit_empty o ~complete:true ~diag:"unclosed"
+             else begin
+               (* Single closed way: deduplicate directly from Bigarray into reusable
+                  batch scratch arrays with zero per-row array allocations. *)
+               let x0 = Slice.Int_list.elem lons_v lo
+               and y0 = Slice.Int_list.elem lats_v lo in
+               let stop = ref (hi - 1) in
+               while
+                 !stop > lo
+                 && Slice.Int_list.elem lons_v !stop = x0
+                 && Slice.Int_list.elem lats_v !stop = y0
+               do
+                 decr stop
+               done;
+               let cap = !stop - lo + 1 in
+               if cap > Array.length !xs_buf then begin
+                 let ncap = ref (max 64 (Array.length !xs_buf)) in
+                 while !ncap < cap do
+                   ncap := 2 * !ncap
+                 done;
+                 xs_buf := Array.make !ncap 0;
+                 ys_buf := Array.make !ncap 0
+               end;
+               let xs = !xs_buf and ys = !ys_buf in
+               Array.unsafe_set xs 0 x0;
+               Array.unsafe_set ys 0 y0;
+               let m = ref 1 in
+               for k = lo + 1 to !stop do
+                 let x = Slice.Int_list.elem lons_v k
+                 and y = Slice.Int_list.elem lats_v k in
+                 let prev = !m - 1 in
+                 if
+                   x <> Array.unsafe_get xs prev
+                   || y <> Array.unsafe_get ys prev
+                 then begin
+                   Array.unsafe_set xs !m x;
+                   Array.unsafe_set ys !m y;
+                   incr m
+                 end
+               done;
+               let m = !m in
+               let sign =
+                 if m < 3 then 0 else Predicates.ring_sign_arrays xs ys m
+               in
+               if sign = 0 then
+                 emit_empty o ~complete:true ~diag:"degenerate"
+               else begin
+                 let self_int =
+                   match Predicates.ring_self_intersects_arrays xs ys m with
+                   | Some true -> true
+                   | _ -> false
+                 in
+                 if sign < 0 then begin
+                   rev_in_place xs m;
+                   rev_in_place ys m
+                 end;
+                 Array.unsafe_set ring2 1 m;
+                 Record.set_int_subarray o Assembled.lons xs 0 m;
+                 Record.set_int_subarray o Assembled.lats ys 0 m;
+                 Record.set_int_subarray o Assembled.rings ring2 0 2;
+                 Record.set_int_array o Assembled.polygons one_poly;
+                 Record.set_bool o Assembled.complete true;
+                 Record.set_string o Assembled.diagnostics
+                   (if self_int then "self-intersection" else "")
+               end
+             end;
+           Rows.commit out)
 
 (* ---- Measures ---- *)
 
@@ -278,25 +279,26 @@ let with_bbox ~lons ~lats q =
               true
       in
       fun row out ->
-        Rows.add out (fun o ->
-            let has_x = row_min_max lons_c lons_v lons_e row x0 x1 in
-            let has_y = row_min_max lats_c lats_v lats_e row y0 y1 in
-            if has_x && has_y then begin
-              let mn_x = !x0 and mx_x = !x1 and mn_y = !y0 and mx_y = !y1 in
-              Record.set o Bbox.min_lon mn_x;
-              Record.set o Bbox.min_lat mn_y;
-              Record.set o Bbox.max_lon mx_x;
-              Record.set o Bbox.max_lat mx_y;
-              Record.set o Bbox.hilbert
-                (Spatial.Hilbert.of_lon_lat
-                   ((mn_x + mx_x) / 2)
-                   ((mn_y + mx_y) / 2))
-            end
-            else if has_x then begin
-              Record.set o Bbox.min_lon !x0;
-              Record.set o Bbox.max_lon !x1
-            end
-            else if has_y then begin
-              Record.set o Bbox.min_lat !y0;
-              Record.set o Bbox.max_lat !y1
-            end))
+        let o = Rows.record out in
+        let has_x = row_min_max lons_c lons_v lons_e row x0 x1 in
+        let has_y = row_min_max lats_c lats_v lats_e row y0 y1 in
+        if has_x && has_y then begin
+          let mn_x = !x0 and mx_x = !x1 and mn_y = !y0 and mx_y = !y1 in
+          Record.set_int o Bbox.min_lon mn_x;
+          Record.set_int o Bbox.min_lat mn_y;
+          Record.set_int o Bbox.max_lon mx_x;
+          Record.set_int o Bbox.max_lat mx_y;
+          Record.set_int o Bbox.hilbert
+            (Spatial.Hilbert.of_lon_lat
+               ((mn_x + mx_x) / 2)
+               ((mn_y + mx_y) / 2))
+        end
+        else if has_x then begin
+          Record.set_int o Bbox.min_lon !x0;
+          Record.set_int o Bbox.max_lon !x1
+        end
+        else if has_y then begin
+          Record.set_int o Bbox.min_lat !y0;
+          Record.set_int o Bbox.max_lat !y1
+        end;
+        Rows.commit out)
