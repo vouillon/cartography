@@ -22,10 +22,15 @@ function check(ok) {
   if (!ok) throw Error('Invalid or unsupported regional DEMPACK1');
 }
 
+const HEX = Array.from({length: 256}, (_, i) => i.toString(16).padStart(2, '0'));
+
 // Flag 6: only this root needs to be present at open. Each root record
 // describes a disjoint Hilbert interval and authenticates one leaf.
 function storeKey(buffer, pos) {
-  return 's' + Array.from(new Uint8Array(buffer, pos, 16), b => b.toString(16).padStart(2, '0')).join('');
+  const b = new Uint8Array(buffer, pos, 16);
+  let s = 's';
+  for (let i = 0; i < 16; i++) s += HEX[b[i]];
+  return s;
 }
 
 // Sparse overlays already fade to the base inside their original rectangle.
@@ -281,6 +286,7 @@ function directory(buffer, includeFlat = false) {
 }
 
 function unpack(bytes, wasm) {
+  check(bytes.length >= 20 && bytes.length <= 524287);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
   const input = wasm.dem_input();
   new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);
@@ -331,7 +337,7 @@ else {
     try {
       if (data.open) {
         label = data.labels;
-        if (new Uint8Array(data.open)[13] === 6) {
+        if (data.open.byteLength >= 14 && new Uint8Array(data.open)[13] === 6) {
           const root = pagedRoot(data.open);
           query = pager(root,load,data.includeFlat);
           pack = {min:root.min,max:root.max,footprint:root.footprint,whole:root.whole,unique:root.unique,
@@ -345,17 +351,23 @@ else {
         self.postMessage(pack);
       } else if (data.page) {
         const job = waiting.get(data.page);
+        if (!job) return;
         waiting.delete(data.page);
         if (data.buffer) job.resolve(data.buffer);
         else job.reject(Error('DEM directory page unavailable'));
       } else if (data.detail) {
+        if (!wasm) throw Error('DEM worker not ready');
         const labels = blendedAnchors(data, wasm);
         self.postMessage({query:data.query, labels}, [labels.buffer]);
       } else if (data.query) {
+        if (!query) throw Error('DEM worker not ready');
         self.postMessage({query:data.query,...await query(data.boxes,data.region,data.halo)});
       } else {
+        if (!wasm || !pack) throw Error('DEM worker not ready');
         const {index, buffer} = data;
-        const {offset, len} = query ? data : pack.blobs[index];
+        const desc = query ? data : pack.blobs[index];
+        check(desc && (file || buffer));
+        const {offset, len} = desc;
         const bytes = file ? new Uint8Array(file, offset, len) : new Uint8Array(buffer);
         check(bytes.length === len);
         const tile = decode(bytes, wasm);

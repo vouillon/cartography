@@ -135,7 +135,7 @@ float line(float h0, float relH, float grad, float worldSlope,
 // only affects ink, leaving relief, landcover and vector overlays intact.
 float inkMask() {
   vec2 p = gl_FragCoord.xy / u_style.z;
-  ivec2 cell = ivec2(p / 32.);
+  ivec2 cell = clamp(ivec2(p / 32.), ivec2(0), textureSize(u_gaps, 0) - 1);
   vec4 gap = texelFetch(u_gaps, cell, 0);
   float len2 = dot(gap.zw, gap.zw);
   if (len2 == 0.) return 1.;
@@ -194,10 +194,10 @@ type resident = {
 
 type status =
   | Missing
-  | Pending
+  | Pending of int
   | Queued of Dem_source.decoded
   | Resident of resident
-  | Failed
+  | Failed of { until : float; attempt : int }
 
 (* Shared payloads can appear in several quadrants with different masks.
    Include the parent transform and mask in the key, independent of GPU slots. *)
@@ -232,7 +232,9 @@ type layer = {
   texture : WebGL.texture Js.t;
   mask : WebGL.texture Js.t;
   mutable gaps : (contour * float) list;
-  mutable mask_view : Camera.t option;
+  mutable mask_view : (Camera.t * float * float) option;
+  mutable last_view : Camera.t option;
+  mutable retry_timer : bool;
   bounds : [ `vec4 ] WebGL.uniformLocation Js.t;
   uv : [ `vec3 ] WebGL.uniformLocation Js.t;
   step : Js.number_t WebGL.uniformLocation Js.t;
@@ -284,6 +286,7 @@ let settled t = t.settled
 let ready t =
   match t.state with Loaded l -> not (List.is_empty l.visible) | _ -> false
 
+let now () = Js.to_float Performance.performance##now
 let fract x = x -. Float.floor x
 
 let split_step step interval =
@@ -295,6 +298,7 @@ let make_layer (gl : Gl.ctx) source capacity =
   let count = Dem_stack.count source in
   let max_layers = gl##getParameter gl##._MAX_ARRAY_TEXTURE_LAYERS_ in
   let capacity = min count (min capacity max_layers) in
+  if capacity <= 0 then failwith "insufficient array texture layers";
   let program = Gl.program gl ~name:"relief" ~vertex ~fragment in
   let uniform name = Gl.uniform gl program name in
   gl##useProgram program;
@@ -329,6 +333,8 @@ let make_layer (gl : Gl.ctx) source capacity =
     mask;
     gaps = [];
     mask_view = None;
+    last_view = None;
+    retry_timer = false;
     texture;
     source;
     bounds = uniform "u_bounds";
@@ -395,16 +401,35 @@ let create gl ~labels ~store ~urls ~capacity ~on_change =
   in
   let finish index result =
     match t.state with
-    | Loaded l ->
-        l.pending <- l.pending - 1;
-        if wanted l index then Int_tbl.replace l.states index result
-        else Int_tbl.remove l.states index;
-        on_change ()
+    | Loaded l -> (
+        match status l index with
+        | Pending attempt ->
+            let was_full = l.pending >= 12 in
+            l.pending <- max 0 (l.pending - 1);
+            let needed = wanted l index in
+            if needed then
+              let next =
+                match result with
+                | Some d -> Queued d
+                | None ->
+                    let next_attempt = min 5 (attempt + 1) in
+                    let delay =
+                      Float.min 30000.
+                        (1000. *. Float.ldexp 1. (next_attempt - 1))
+                    in
+                    Failed { until = now () +. delay; attempt = next_attempt }
+              in
+              Int_tbl.replace l.states index next
+            else Int_tbl.remove l.states index;
+            if needed || was_full then (
+              l.last_view <- None;
+              on_change ())
+        | _ -> ())
     | _ -> ()
   in
   Dem_stack.open_packs ~labels ~store ~urls ~on_ready ~on_error
-    ~on_tile:(fun d -> finish d.index (Queued d))
-    ~on_failure:(fun i -> finish i Failed);
+    ~on_tile:(fun d -> finish d.index (Some d))
+    ~on_failure:(fun i -> finish i None);
   t
 
 let geometry (frame : Map_pack.frame) (cam : Camera.t) z =
@@ -427,7 +452,9 @@ let geometry (frame : Map_pack.frame) (cam : Camera.t) z =
 (* Choose a uniform zoom that fits the cache, even on a large display.
    A pack with no sufficiently coarse overview stays hidden at that scale. *)
 let visible l frame (cam : Camera.t) ~on_change =
-  let lo, hi = Dem_stack.levels l.source in
+  if cam.width <=. 0. || cam.height <=. 0. || cam.dpr <=. 0. then ([], true)
+  else
+    let lo, hi = Dem_stack.levels l.source in
   let rec select z =
     if z < lo then ([], true)
     else
@@ -458,7 +485,7 @@ let visible l frame (cam : Camera.t) ~on_change =
 
 let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
   let slot =
-    if Lru.length l.lru < l.capacity then Lru.length l.lru
+    if Lru.length l.lru < l.capacity then Some (Lru.length l.lru)
     else
       match Lru.victims l.lru ~limit:(l.capacity - 1) ~keep:(wanted l) with
       | i :: _ -> (
@@ -467,30 +494,33 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
               Lru.remove l.lru i;
               Int_tbl.remove l.states i;
               l.evictions <- l.evictions + 1;
-              r.slot
-          | _ -> assert false)
-      | [] -> assert false
+              Some r.slot
+          | _ -> None)
+      | [] -> None
   in
-  let target = gl##._TEXTURE_2D_ARRAY_ in
-  gl##activeTexture gl##._TEXTURE0;
-  gl##bindTexture target l.texture;
-  let ushort : WebGL.pixelType =
-    Js.Unsafe.get gl (Js.string "UNSIGNED_SHORT")
-  in
-  gl##texSubImage3D_fromView target 0 0 0 slot 260 260 1 gl##._RED_INTEGER_
-    ushort d.samples;
-  l.cached <- None;
-  l.tile_cached <- None;
-  Lru.add l.lru d.index ~bytes:1;
-  Int_tbl.replace l.states d.index
-    (Resident
-       {
-         slot;
-         base = d.base;
-         step = d.step;
-         anchors = d.labels;
-         payload = d.payload;
-       })
+  match slot with
+  | None -> ()
+  | Some slot ->
+      let target = gl##._TEXTURE_2D_ARRAY_ in
+      gl##activeTexture gl##._TEXTURE0;
+      gl##bindTexture target l.texture;
+      let ushort : WebGL.pixelType =
+        Js.Unsafe.get gl (Js.string "UNSIGNED_SHORT")
+      in
+      gl##texSubImage3D_fromView target 0 0 0 slot 260 260 1 gl##._RED_INTEGER_
+        ushort d.samples;
+      l.cached <- None;
+      l.tile_cached <- None;
+      Lru.add l.lru d.index ~bytes:1;
+      Int_tbl.replace l.states d.index
+        (Resident
+           {
+             slot;
+             base = d.base;
+             step = d.step;
+             anchors = d.labels;
+             payload = d.payload;
+           })
 
 let iter_indices f tiles =
   List.iter
@@ -521,6 +551,7 @@ let prepare_labels t l =
             l.computing <- l.computing - 1;
             l.cached <- None;
             l.tile_cached <- None;
+            l.last_view <- None;
             t.on_change ()
           in
           ignore
@@ -547,48 +578,84 @@ let prepare_labels t l =
       (fun _ job -> if job.seen = l.generation then Some job else None)
       l.variants
 
+let same_view (a : Camera.t) (b : Camera.t) =
+  a.cx =. b.cx && a.cy =. b.cy && a.zoom =. b.zoom && a.dpr =. b.dpr
+  && a.width =. b.width && a.height =. b.height
+
 (* A frame first protects its entire target set, then uploads, then resolves
    fallbacks. No asynchronous callback changes texture contents during drawing. *)
 let update t frame cam =
   match t.state with
   | Loading | Empty -> ()
   | Loaded l ->
-      let previous = l.visible in
-      let tiles, ready = visible l frame cam ~on_change:t.on_change in
-      l.visible <- tiles;
-      Int_tbl.clear l.wanted;
-      iter_indices (fun i -> Int_tbl.replace l.wanted i ()) tiles;
-      iter_indices
-        (fun i ->
-          if not (wanted l i) then
-            match status l i with
-            | Queued _ | Failed -> Int_tbl.remove l.states i
-            | _ -> ())
-        previous;
-      let budget = ref 4 and missing = ref [] in
-      t.settled <- ready;
-      if ready then
+      if
+        t.settled
+        && Option.fold ~none:false ~some:(same_view cam) l.last_view
+      then ()
+      else begin
+        let on_window () =
+          l.last_view <- None;
+          t.on_change ()
+        in
+        let previous = l.visible in
+        let tiles, ready = visible l frame cam ~on_change:on_window in
+        l.visible <- tiles;
+        Int_tbl.clear l.wanted;
+        iter_indices (fun i -> Int_tbl.replace l.wanted i ()) tiles;
         iter_indices
           (fun i ->
-            match status l i with
-            | Queued d when !budget > 0 ->
-                decr budget;
-                upload t.gl l d
-            | Queued _ ->
-                t.settled <- false;
-                t.on_change ()
-            | Pending -> t.settled <- false
-            | Missing ->
-                t.settled <- false;
-                if l.pending < 12 then (
-                  Int_tbl.replace l.states i Pending;
-                  l.pending <- l.pending + 1;
-                  missing := i :: !missing)
-            | Resident _ | Failed -> ())
-          l.visible;
-      if not (List.is_empty !missing) then
-        Dem_stack.request l.source ~wanted:(wanted l) !missing;
-      if ready && cam.zoom >=. 9. then prepare_labels t l
+            if not (wanted l i) then
+              match status l i with
+              | Queued _ | Failed _ -> Int_tbl.remove l.states i
+              | _ -> ())
+          previous;
+        let budget = ref 4
+        and missing = ref []
+        and next_retry = ref Float.infinity
+        and time = now () in
+        t.settled <- ready;
+        if ready then
+          iter_indices
+            (fun i ->
+              match status l i with
+              | Queued d when !budget > 0 ->
+                  decr budget;
+                  upload t.gl l d
+              | Queued _ ->
+                  t.settled <- false;
+                  t.on_change ()
+              | Pending _ -> t.settled <- false
+              | Missing ->
+                  t.settled <- false;
+                  if l.pending < 12 then (
+                    Int_tbl.replace l.states i (Pending 0);
+                    l.pending <- l.pending + 1;
+                    missing := i :: !missing)
+              | Failed { until; attempt } ->
+                  if time >=. until then (
+                    t.settled <- false;
+                    if l.pending < 12 then (
+                      Int_tbl.replace l.states i (Pending attempt);
+                      l.pending <- l.pending + 1;
+                      missing := i :: !missing))
+                  else next_retry := Float.min !next_retry until
+              | Resident _ -> ())
+            l.visible;
+        if not (List.is_empty !missing) then
+          Dem_stack.request l.source ~wanted:(wanted l) !missing;
+        if !next_retry <. Float.infinity && not l.retry_timer then (
+          l.retry_timer <- true;
+          let delay = Float.max 10. (!next_retry -. time +. 5.) in
+          ignore
+            (Dom_html.window##setTimeout
+               (Js.wrap_callback (fun () ->
+                    l.retry_timer <- false;
+                    l.last_view <- None;
+                    t.on_change ()))
+               (Js.float delay)));
+        if ready && cam.zoom >=. 9. then prepare_labels t l;
+        l.last_view <- (if t.settled then Some { cam with cx = cam.cx } else None)
+      end
 
 let resolve l (tile : Dem_stack.tile) =
   let lo, _ = Dem_stack.levels l.source in
@@ -614,10 +681,6 @@ let style (cam : Camera.t) =
   | 11 | 12 -> (1.3, 50.)
   | 13 | 14 -> (1.15, 20.)
   | _ -> (1., 10.)
-
-let same_view (a : Camera.t) (b : Camera.t) =
-  a.cx =. b.cx && a.cy =. b.cy && a.zoom =. b.zoom && a.dpr =. b.dpr
-  && a.width =. b.width && a.height =. b.height
 
 let same_blend (a : Dem_stack.blend) (b : Dem_stack.blend) =
   a.parent = b.parent && a.mask = b.mask && a.u =. b.u && a.v =. b.v
@@ -784,10 +847,17 @@ let set_gaps t gaps =
 let bind_mask (gl : Gl.ctx) l (cam : Camera.t) =
   gl##activeTexture gl##._TEXTURE1;
   gl##bindTexture gl##._TEXTURE_2D_ l.mask;
-  if not (Option.fold ~none:false ~some:(same_view cam) l.mask_view) then begin
-    let dpr = cam.dpr in
-    let w = Float.round (cam.width *. dpr) /. dpr
-    and h = Float.round (cam.height *. dpr) /. dpr in
+  let dpr = cam.dpr in
+  let bw = float gl##.drawingBufferWidth
+  and bh = float gl##.drawingBufferHeight in
+  let w = (if bw >. 0. then bw else Float.round (cam.width *. dpr)) /. dpr
+  and h = (if bh >. 0. then bh else Float.round (cam.height *. dpr)) /. dpr in
+  let unchanged =
+    match l.mask_view with
+    | Some (c, w0, h0) -> same_view cam c && w0 =. w && h0 =. h
+    | None -> false
+  in
+  if not unchanged then begin
     let cells n = max 1 (int_of_float (ceil (n /. 32.))) in
     let cols = cells w and rows = cells h in
     let resized = cols <> l.mask_cols || rows <> l.mask_rows in
@@ -830,72 +900,70 @@ let bind_mask (gl : Gl.ctx) l (cam : Camera.t) =
     else
       gl##texSubImage2D_fromView gl##._TEXTURE_2D_ 0 0 0 cols rows gl##._RGBA
         float_texels data;
-    l.mask_view <- Some { cam with cx = cam.cx }
+    l.mask_view <- Some ({ cam with cx = cam.cx }, w, h)
   end
 
 let draw t frame (cam : Camera.t) =
-  match t.state with
-  | Loaded ({ visible = first :: _; _ } as l) ->
-      let gl = t.gl in
-      let x, y, _, _ = geometry frame cam first.z in
-      let ex, interval = style cam in
-      let dev_ppu = Camera.pixels_per_unit cam *. cam.dpr in
-      gl##useProgram l.program;
-      gl##bindVertexArray_ Js.null;
-      let has_gaps = not (List.is_empty l.gaps) in
-      gl##uniform1i l.has_gaps (if has_gaps then 1 else 0);
-      if has_gaps then bind_mask gl l cam
-      else begin
-        gl##activeTexture gl##._TEXTURE1;
-        gl##bindTexture gl##._TEXTURE_2D_ l.mask
-      end;
-      gl##activeTexture gl##._TEXTURE0;
-      gl##bindTexture gl##._TEXTURE_2D_ARRAY_ l.texture;
-      gl##uniform3f l.style (Js.float ex) (Js.float interval) (Js.float cam.dpr);
-      l.fallbacks <- 0;
-      l.blended <- 0;
-      let calls = ref 0 in
-      List.iter
-        (fun (tile : Dem_stack.tile) ->
-          match resolve l tile with
-          | None -> ()
-          | Some (r, z, ax, ay) ->
-              let span = 2. *. Float.pi /. float (1 lsl z) in
-              let dz = tile.z - z in
-              if z < tile.level then l.fallbacks <- l.fallbacks + 1;
-              let scale = 1. /. float (1 lsl dz) in
-              let offset v a = Js.float (float (v - (a lsl dz)) *. scale) in
-              let texels_per_m = 256. /. (Mercator.radius *. span) in
-              let texels_per_px = texels_per_m /. dev_ppu in
-              let phase_x, phase_y, min_hi, min_lo, maj_hi, maj_lo =
-                if interval >. 0. then
+  if cam.width <=. 0. || cam.height <=. 0. || cam.dpr <=. 0. then 0
+  else
+    match t.state with
+    | Loaded ({ visible = first :: _; _ } as l) ->
+        let gl = t.gl in
+        let x, y, _, _ = geometry frame cam first.z in
+        let ex, interval = style cam in
+        let dev_ppu = Camera.pixels_per_unit cam *. cam.dpr in
+        gl##useProgram l.program;
+        gl##bindVertexArray_ Js.null;
+        let has_gaps = not (List.is_empty l.gaps) in
+        gl##uniform1i l.has_gaps (if has_gaps then 1 else 0);
+        if has_gaps then bind_mask gl l cam
+        else begin
+          gl##activeTexture gl##._TEXTURE1;
+          gl##bindTexture gl##._TEXTURE_2D_ l.mask
+        end;
+        gl##activeTexture gl##._TEXTURE0;
+        gl##bindTexture gl##._TEXTURE_2D_ARRAY_ l.texture;
+        gl##uniform3f l.style (Js.float ex) (Js.float interval)
+          (Js.float cam.dpr);
+        l.fallbacks <- 0;
+        l.blended <- 0;
+        let calls = ref 0 and last_tpp_z = ref (-1) in
+        List.iter
+          (fun (tile : Dem_stack.tile) ->
+            match resolve l tile with
+            | None -> ()
+            | Some (r, z, ax, ay) ->
+                let span = 2. *. Float.pi /. float (1 lsl z) in
+                let dz = tile.z - z in
+                if z < tile.level then l.fallbacks <- l.fallbacks + 1;
+                let scale = 1. /. float (1 lsl dz) in
+                let offset v a = Js.float (float (v - (a lsl dz)) *. scale) in
+                let texels_per_m = 256. /. (Mercator.radius *. span) in
+                gl##uniform3f l.uv (offset tile.x ax) (offset tile.y ay)
+                  (Js.float scale);
+                gl##uniform4f l.bounds
+                  (Js.float (x tile.x))
+                  (Js.float (y tile.y))
+                  (Js.float (x (tile.x + 1)))
+                  (Js.float (y (tile.y + 1)));
+                gl##uniform1f l.step (Js.float r.step);
+                gl##uniform3f l.scale
+                  (Js.float (Float.pi -. (float ay *. span)))
+                  (Js.float span) (Js.float texels_per_m);
+                if z <> !last_tpp_z then (
+                  last_tpp_z := z;
+                  gl##uniform1f l.texels_per_px
+                    (Js.float (texels_per_m /. dev_ppu)));
+                if interval >. 0. then (
                   let major = 5. *. interval in
                   let min_hi, min_lo = split_step r.step interval in
                   let maj_hi, maj_lo = split_step r.step major in
-                  ( fract (r.base /. interval),
-                    fract (r.base /. major),
-                    min_hi,
-                    min_lo,
-                    maj_hi,
-                    maj_lo )
-                else (0., 0., 0., 0., 0., 0.)
-              in
-              gl##uniform3f l.uv (offset tile.x ax) (offset tile.y ay)
-                (Js.float scale);
-              gl##uniform4f l.bounds
-                (Js.float (x tile.x))
-                (Js.float (y tile.y))
-                (Js.float (x (tile.x + 1)))
-                (Js.float (y (tile.y + 1)));
-              gl##uniform1f l.step (Js.float r.step);
-              gl##uniform3f l.scale
-                (Js.float (Float.pi -. (float ay *. span)))
-                (Js.float span) (Js.float texels_per_m);
-              gl##uniform1f l.texels_per_px (Js.float texels_per_px);
-              gl##uniform2f l.phase (Js.float phase_x) (Js.float phase_y);
-              gl##uniform4f l.step_split (Js.float min_hi) (Js.float min_lo)
-                (Js.float maj_hi) (Js.float maj_lo);
-              gl##uniform1i l.slot r.slot;
+                  gl##uniform2f l.phase
+                    (Js.float (fract (r.base /. interval)))
+                    (Js.float (fract (r.base /. major)));
+                  gl##uniform4f l.step_split (Js.float min_hi) (Js.float min_lo)
+                    (Js.float maj_hi) (Js.float maj_lo));
+                gl##uniform1i l.slot r.slot;
               let edges =
                 match tile.blend with
                 | Some b when z = tile.level -> (

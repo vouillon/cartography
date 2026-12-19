@@ -15,7 +15,6 @@ Tracking list of remaining rendering, shader, performance, and test-coverage ite
 
 ## 2. Low-Priority / Keep in Mind
 
-- **`Relief.update` steady-state fast path** (`web/relief.ml`): Currently `Relief.update` re-runs `visible`, clears `l.wanted`, and scans `prepare_labels` on every frame even when the camera hasn't moved and `t.settled` is true (e.g. during label fades). Low cost today (typically 4–9 tiles), so only worth adding if carefully tied to tile/blend/eviction invalidation.
 - **Sea vs. landcover layering with relief** (`web/chunk_renderer.ml`): `sea` (`z = 5`) is intentionally drawn after `Relief.draw` alongside `water` (`z = 20`) so hillshading doesn't darken the sea. Revisit only if coastal landcover overlaps `sea` polygons.
 - **Viewer style & Outdoor theme roadmap:** Tracked separately in `OSM Map Style — Remaining Improvements.md` (road `ref` shields, offset text, multi-line wrapping, uppercase/tracking, icon-only POI fallback, 2D road-label dedup, Outdoor/Cycling themes).
 

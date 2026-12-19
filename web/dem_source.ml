@@ -15,6 +15,7 @@ type decoded = {
 type blob = { offset : float; len : int; key : string }
 
 module Int_tbl = Hashtbl.Make (Int)
+module String_tbl = Hashtbl.Make (String)
 
 type view = {
   bounds : int * int * int * int;
@@ -26,11 +27,18 @@ type t = {
   identity : string;
   paged : bool;
   unique : int;
-  waiting : (Js.Unsafe.any -> unit) Int_tbl.t;
+  waiting : ((Js.Unsafe.any -> unit) * (Promise.error -> unit)) Int_tbl.t;
+  inflight : unit Int_tbl.t;
+  dead : bool ref;
+  registered : unit String_tbl.t;
   mutable next : int;
   mutable cached : int;
   mutable requests : int;
   mutable loading : bool;
+  mutable fail_bounds : (int * (int * int * int * int)) option;
+  mutable fail_until : float;
+  mutable fail_attempts : int;
+  mutable retry_timer : bool;
   views : view option array;
   mutable descriptors : blob Int_tbl.t;
   worker : Js.Unsafe.any;
@@ -65,6 +73,24 @@ let number o name = Js.float_of_number (field o name)
 let int o name = int_of_float (number o name)
 let inj = Js.Unsafe.inject
 
+let now () = Js.to_float Performance.performance##now
+
+let js_error msg =
+  Promise.error_of_any
+    (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg)))
+
+let reject_msg msg = Promise.reject (js_error msg)
+
+let slice_checked (buf : Typed_array.arrayBuffer Js.t) ~offset ~len =
+  let total = float buf##.byteLength in
+  let stop = offset +. float len in
+  if offset <. 0. || len < 0 || stop >. total then None
+  else
+    Some
+      (Js.Unsafe.meth_call buf "slice"
+         [| inj (Js.number_of_float offset); inj (Js.number_of_float stop) |]
+        : Typed_array.arrayBuffer Js.t)
+
 let post worker fields buffers =
   ignore
     (Js.Unsafe.meth_call worker "postMessage"
@@ -80,8 +106,7 @@ let range url first last =
   Fetch.fetch_with_init (Js.string url) init
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       if r##.status <> 200 && r##.status <> 206 then
-        Promise.reject
-          (Promise.error_of_exn (Failure "DEM range request failed"))
+        reject_msg "DEM range request failed"
       else Promise.map (fun b -> (b, r##.status = 200)) r##arrayBuffer)
 
 (* A range server supplies the header, then the resident directory
@@ -96,6 +121,7 @@ let load url =
   range url 0. 63.
   |> Promise.then_ (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
       if whole then Promise.resolve buf
+      else if buf##.byteLength < 64 then reject_msg "invalid DEM header"
       else
         let h = (Pack_source.of_array_buffer buf).sub_string ~pos:0 ~len:64 in
         let data = Int64.to_float (String.get_int64_le h 32) in
@@ -114,8 +140,7 @@ let load url =
           not
             (String.starts_with ~prefix:"DEMPACK1" h
             && valid && data >=. 96. && size >=. data)
-        then
-          Promise.reject (Promise.error_of_exn (Failure "invalid DEM header"))
+        then reject_msg "invalid DEM header"
         else
           let length =
             if flags = 0 then size else if flags = 6 then root else data
@@ -132,18 +157,19 @@ let blob v =
 let tile v =
   { z = int v "z"; x = int v "x"; y = int v "y"; index = int v "index" }
 
-let page_request worker store url msg =
+let page_request worker dead store url msg =
   let b = blob msg in
   let last = b.offset +. float b.len -. 1. in
   let page = ("page", field msg "page") in
-  let missing () = post worker [| page |] [||] in
+  let missing () = if not !dead then post worker [| page |] [||] in
   let read =
     match store with
     | None ->
         range url b.offset last
         |> Promise.map (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
-            let pos = int_of_float b.offset in
-            Some (if whole then buf##slice pos (pos + b.len) else buf))
+            if whole then slice_checked buf ~offset:b.offset ~len:b.len
+            else if buf##.byteLength = b.len then Some buf
+            else None)
     | Some s ->
         let fetch () =
           fst
@@ -162,7 +188,8 @@ let page_request worker store url msg =
     (read
     |> Promise.map (function
       | None -> missing ()
-      | Some buf -> post worker [| page; ("buffer", inj buf) |] [| buf |])
+      | Some buf ->
+          if not !dead then post worker [| page; ("buffer", inj buf) |] [| buf |])
     |> Promise.catch (fun _ ->
         missing ();
         Promise.resolve ()))
@@ -179,19 +206,20 @@ let box z left top right bottom =
     |]
 
 let ask t fields =
-  let id = t.next in
-  t.next <- id + 1;
-  let p, resolve, _ = Promise.with_resolvers () in
-  Int_tbl.add t.waiting id resolve;
-  post t.worker
-    (Array.append [| ("query", inj (Js.number_of_float (float id))) |] fields)
-    [||];
-  p
-  |> Promise.then_ (fun msg ->
-      if not (Js.Unsafe.equals (field msg "error") Js.null) then
-        Promise.reject
-          (Promise.error_of_exn (Failure (Js.to_string (field msg "error"))))
-      else Promise.resolve msg)
+  if !(t.dead) then reject_msg "DEM worker unavailable"
+  else
+    let id = t.next in
+    t.next <- id + 1;
+    let p, resolve, reject = Promise.with_resolvers () in
+    Int_tbl.add t.waiting id (resolve, reject);
+    post t.worker
+      (Array.append [| ("query", inj (Js.number_of_float (float id))) |] fields)
+      [||];
+    p
+    |> Promise.then_ (fun msg ->
+        if not (Js.Unsafe.equals (field msg "error") Js.null) then
+          reject_msg (Js.to_string (field msg "error"))
+        else Promise.resolve msg)
 
 let blended_labels t ~detail ~parent ~x ~y ~scale ~mask ~width =
   let n f = inj (Js.number_of_float f) in
@@ -226,13 +254,32 @@ let query t ~region ?(halo = false) boxes =
       if not t.whole then
         Option.iter
           (fun s ->
-            let keys = Array.fold_left (fun l (_, b) -> b.key :: l) [] blobs in
-            let keys = Array.fold_left (fun l b -> b.key :: l) keys pages in
-            ignore (Store.dataset s ~url:t.url ~identity:t.identity keys))
+            let add l k =
+              if String_tbl.mem t.registered k then l
+              else (
+                String_tbl.add t.registered k ();
+                k :: l)
+            in
+            let keys =
+              Array.fold_left (fun l (_, b) -> add l b.key) [] blobs
+            in
+            let keys = Array.fold_left (fun l b -> add l b.key) keys pages in
+            if not (List.is_empty keys) then
+              ignore (Store.dataset s ~url:t.url ~identity:t.identity keys))
           t.store;
       ( List.map tile (Js.to_array (field msg "tiles") |> Array.to_list),
         blobs,
         pages ))
+
+let schedule_retry t ~on_change delay =
+  if not t.retry_timer then (
+    t.retry_timer <- true;
+    ignore
+      (Dom_html.window##setTimeout
+         (Js.wrap_callback (fun () ->
+              t.retry_timer <- false;
+              if not !(t.dead) then on_change ()))
+         (Js.float (Float.max 10. delay))))
 
 (* Only one viewport query at a time. If the camera moved while waiting,
    the next frame asks for the latest rectangle. Region downloads use a
@@ -242,22 +289,38 @@ let window t z left top right bottom ~on_change =
   match t.views.(z) with
   | Some v when Poly.(v.bounds = bounds) ->
       t.descriptors <- v.payloads;
+      t.fail_bounds <- None;
+      t.fail_attempts <- 0;
       Some (v.hits, Int_tbl.length v.payloads)
   | _ when t.loading -> None
+  | _ when !(t.dead) -> Some ([], 0)
+  | _
+    when Poly.(t.fail_bounds = Some (z, bounds)) && now () <. t.fail_until ->
+      schedule_retry t ~on_change (t.fail_until -. now () +. 5.);
+      Some ([], 0)
   | _ ->
       t.loading <- true;
-      let done_ tiles blobs =
-        t.loading <- false;
-        let payloads = Int_tbl.of_seq (Array.to_seq blobs) in
-        t.views.(z) <- Some { bounds; hits = tiles; payloads };
-        on_change ()
-      in
       ignore
         (query t ~region:false [| box z left top right bottom |]
-        |> Promise.map (fun (tiles, blobs, _) -> done_ tiles blobs)
+        |> Promise.map (fun (tiles, blobs, _) ->
+            t.loading <- false;
+            t.fail_bounds <- None;
+            t.fail_attempts <- 0;
+            let payloads = Int_tbl.of_seq (Array.to_seq blobs) in
+            t.views.(z) <- Some { bounds; hits = tiles; payloads };
+            on_change ())
         |> Promise.catch (fun _ ->
             Gl.report "DEM directory page unavailable";
-            done_ [] [||];
+            t.loading <- false;
+            let attempts = min 5 (t.fail_attempts + 1) in
+            t.fail_attempts <- attempts;
+            let delay =
+              Float.min 30000. (1000. *. Float.ldexp 1. (attempts - 1))
+            in
+            t.fail_bounds <- Some (z, bounds);
+            t.fail_until <- now () +. delay;
+            schedule_retry t ~on_change (delay +. 5.);
+            on_change ();
             Promise.resolve ()));
       None
 
@@ -271,82 +334,118 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
             (field Js.Unsafe.global "Worker")
             [| inj (Js.string "dem_worker.js") |]
         in
-        let fail reason =
-          ignore (Js.Unsafe.meth_call worker "terminate" [||]);
-          on_error reason
-        in
         let waiting = Int_tbl.create 4 in
-        let message ev =
-          let msg = field ev "data" in
-          let error = field msg "error" in
-          if not (Js.Unsafe.equals (field msg "page") Js.null) then
-            page_request worker store url msg
-          else if not (Js.Unsafe.equals (field msg "query") Js.null) then (
-            let id = int msg "query" in
-            let resolve = Int_tbl.find waiting id in
-            Int_tbl.remove waiting id;
-            resolve msg)
-          else if not (Js.Unsafe.equals error Js.null) then
-            if Js.Unsafe.equals (field msg "index") Js.null then
-              fail (Js.to_string error)
-            else (
-              Gl.report (Js.to_string error);
-              on_failure (int msg "index"))
-          else if not (Js.Unsafe.equals (field msg "samples") Js.null) then
-            on_tile
-              {
-                index = int msg "index";
-                base = number msg "base";
-                step = number msg "step";
-                samples = field msg "samples";
-                labels = field msg "labels";
-                payload = Js.Opt.to_option (field msg "payload");
-              }
-          else begin
-            let tiles = Array.map tile (Js.to_array (field msg "tiles")) in
-            let blobs = Array.map blob (Js.to_array (field msg "blobs")) in
-            let paged = Js.strict_equals (field msg "paged") Js._true in
-            let whole = Js.to_bool (field msg "whole") in
-            Option.iter
-              (fun s ->
-                let keys =
-                  if whole then []
-                  else Array.to_list (Array.map (fun b -> b.key) blobs)
-                in
-                ignore (Store.dataset s ~url ~identity:m.identity keys))
-              store;
-            on_ready
-              {
-                identity = m.identity;
-                paged;
-                waiting;
-                next = 1;
-                cached = 0;
-                requests = 0;
-                loading = false;
-                views = Array.make 16 None;
-                descriptors = Int_tbl.create 8;
-                unique =
-                  (if paged then int msg "unique" else Array.length blobs);
-                worker;
-                store;
-                url;
-                whole;
-                tiles;
-                levels = (int msg "min", int msg "max");
-                footprint =
-                  Option.map
-                    (fun v ->
-                      (int v "left", int v "top", int v "right", int v "bottom"))
-                    (Js.Opt.to_option (field msg "footprint"));
-                blobs;
-                on_failure;
-              }
-          end
+        let inflight = Int_tbl.create 16 in
+        let dead = ref false in
+        let fail reason =
+          if not !dead then (
+            dead := true;
+            ignore (Js.Unsafe.meth_call worker "terminate" [||]);
+            let err = js_error reason in
+            let rpcs =
+              Int_tbl.fold (fun _ (_, reject) acc -> reject :: acc) waiting []
+            in
+            Int_tbl.clear waiting;
+            List.iter (fun reject -> reject err) rpcs;
+            let tiles = Int_tbl.fold (fun i () acc -> i :: acc) inflight [] in
+            Int_tbl.clear inflight;
+            List.iter on_failure tiles;
+            on_error reason)
         in
-        Js.Unsafe.set worker "onmessage" (Js.wrap_callback message);
-        Js.Unsafe.set worker "onerror"
+        let message ev =
+          if !dead then ()
+          else
+            let msg = field ev "data" in
+            let error = field msg "error" in
+            if not (Js.Unsafe.equals (field msg "page") Js.null) then
+              page_request worker dead store url msg
+            else if not (Js.Unsafe.equals (field msg "query") Js.null) then (
+              let id = int msg "query" in
+              match Int_tbl.find_opt waiting id with
+              | Some (resolve, _) ->
+                  Int_tbl.remove waiting id;
+                  resolve msg
+              | None -> ())
+            else if not (Js.Unsafe.equals error Js.null) then
+              if Js.Unsafe.equals (field msg "index") Js.null then
+                fail (Js.to_string error)
+              else (
+                let i = int msg "index" in
+                Gl.report (Js.to_string error);
+                if Int_tbl.mem inflight i then (
+                  Int_tbl.remove inflight i;
+                  on_failure i))
+            else if not (Js.Unsafe.equals (field msg "samples") Js.null) then (
+              let i = int msg "index" in
+              Int_tbl.remove inflight i;
+              on_tile
+                {
+                  index = i;
+                  base = number msg "base";
+                  step = number msg "step";
+                  samples = field msg "samples";
+                  labels = field msg "labels";
+                  payload = Js.Opt.to_option (field msg "payload");
+                })
+            else begin
+              let tiles = Array.map tile (Js.to_array (field msg "tiles")) in
+              let blobs = Array.map blob (Js.to_array (field msg "blobs")) in
+              let paged = Js.strict_equals (field msg "paged") Js._true in
+              let whole = Js.to_bool (field msg "whole") in
+              let registered = String_tbl.create 64 in
+              Option.iter
+                (fun s ->
+                  let keys =
+                    if whole then []
+                    else Array.to_list (Array.map (fun b -> b.key) blobs)
+                  in
+                  List.iter (fun k -> String_tbl.replace registered k ()) keys;
+                  ignore (Store.dataset s ~url ~identity:m.identity keys))
+                store;
+              on_ready
+                {
+                  identity = m.identity;
+                  paged;
+                  waiting;
+                  inflight;
+                  dead;
+                  registered;
+                  next = 1;
+                  cached = 0;
+                  requests = 0;
+                  loading = false;
+                  fail_bounds = None;
+                  fail_until = 0.;
+                  fail_attempts = 0;
+                  retry_timer = false;
+                  views = Array.make 16 None;
+                  descriptors = Int_tbl.create 8;
+                  unique =
+                    (if paged then int msg "unique" else Array.length blobs);
+                  worker;
+                  store;
+                  url;
+                  whole;
+                  tiles;
+                  levels = (int msg "min", int msg "max");
+                  footprint =
+                    Option.map
+                      (fun v ->
+                        ( int v "left",
+                          int v "top",
+                          int v "right",
+                          int v "bottom" ))
+                      (Js.Opt.to_option (field msg "footprint"));
+                  blobs;
+                  on_failure;
+                }
+            end
+        in
+        Js.Unsafe.set worker (Js.string "onmessage") (Js.wrap_callback message);
+        Js.Unsafe.set worker (Js.string "onerror")
           (Js.wrap_callback (fun _ -> fail "worker failed"));
+        Js.Unsafe.set worker (Js.string "onmessageerror")
+          (Js.wrap_callback (fun _ -> fail "worker message error"));
         post worker
           [|
             ("open", inj m.buf);
@@ -359,94 +458,125 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
         Promise.resolve ()))
 
 let request t ~retain ~wanted indices =
-  let descriptors = t.descriptors in
-  let lookup i = if t.paged then Int_tbl.find descriptors i else t.blobs.(i) in
-  let deliver i buf =
-    if wanted i then
-      let index = ("index", inj (Js.number_of_float (float i))) in
-      let b = lookup i in
-      let info =
-        [|
-          index;
-          ("retain", inj (Js.bool retain));
-          ("offset", inj (Js.number_of_float b.offset));
-          ("len", inj (Js.number_of_float (float b.len)));
-        |]
-      in
-      match buf with
-      | None -> post t.worker info [||]
-      | Some b ->
-          post t.worker (Array.append info [| ("buffer", inj b) |]) [| b |]
-    else t.on_failure i
-  in
-  let fetch (r : int Chunk_policy.range) =
-    let result =
-      match t.store with
-      | Some s ->
-          let items =
-            List.map
-              (fun i ->
-                let b = lookup i in
-                (b.key, b.offset, b.len))
-              r.items
-          in
-          fst (Store.fetch s ~url:t.url ~first:r.first ~last:r.last items)
-          |> Promise.map (fun (res : Store.fetched) -> List.map snd res.chunks)
-      | None ->
-          range t.url r.first r.last
-          |> Promise.map (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
-              List.map
-                (fun i ->
-                  let b = lookup i in
-                  let pos =
-                    int_of_float (b.offset -. if whole then 0. else r.first)
-                  in
-                  Some (buf##slice pos (pos + b.len)))
-                r.items)
+  if !(t.dead) then List.iter t.on_failure indices
+  else begin
+    let descriptors = t.descriptors in
+    let lookup_opt i =
+      if not t.paged then
+        if i >= 0 && i < Array.length t.blobs then Some t.blobs.(i) else None
+      else
+        match Int_tbl.find_opt descriptors i with
+        | Some _ as hit -> hit
+        | None ->
+            let rec scan z =
+              if z < 0 then None
+              else
+                match t.views.(z) with
+                | Some v -> (
+                    match Int_tbl.find_opt v.payloads i with
+                    | Some _ as hit -> hit
+                    | None -> scan (z - 1))
+                | None -> scan (z - 1)
+            in
+            scan (Array.length t.views - 1)
     in
-    ignore
-      (result
-      |> Promise.then_
-           ~on_error:(fun _ ->
-             List.iter t.on_failure r.items;
-             Promise.resolve ())
-           (fun chunks ->
-             List.iter2
-               (fun i -> function
-                 | None ->
-                     Gl.report "DEM blob differs from directory";
-                     t.on_failure i
-                 | Some _ as buf -> deliver i buf)
-               r.items chunks;
-             Promise.resolve ()))
-  in
-  let network ids =
-    List.map
-      (fun i ->
-        let b = lookup i in
-        (b.offset, b.len, i))
-      ids
-    |> Chunk_policy.coalesce ~max_length:1048576 ~max_gap:0
-    |> List.iter fetch
-  in
-  if t.whole then List.iter (fun i -> deliver i None) indices
-  else
-    match t.store with
-    | None -> network indices
-    | Some s ->
-        let local, remote =
-          List.partition (fun i -> Store.has s (lookup i).key) indices
+    List.iter (fun i -> Int_tbl.replace t.inflight i ()) indices;
+    let fail_tile i =
+      if Int_tbl.mem t.inflight i then (
+        Int_tbl.remove t.inflight i;
+        t.on_failure i)
+    in
+    let valid =
+      List.filter_map
+        (fun i ->
+          match lookup_opt i with
+          | Some b -> Some (i, b)
+          | None ->
+              fail_tile i;
+              None)
+        indices
+    in
+    let deliver i b buf =
+      if !(t.dead) || not (Int_tbl.mem t.inflight i) then ()
+      else if wanted i then
+        let index = ("index", inj (Js.number_of_float (float i))) in
+        let info =
+          [|
+            index;
+            ("retain", inj (Js.bool retain));
+            ("offset", inj (Js.number_of_float b.offset));
+            ("len", inj (Js.number_of_float (float b.len)));
+          |]
         in
-        network remote;
-        List.iter
-          (fun i ->
-            let b = lookup i in
-            ignore
-              (Store.get s b.key ~length:b.len
-              |> Promise.map (function
-                | None when wanted i -> network [ i ]
-                | buf -> deliver i buf)))
-          local
+        match buf with
+        | None -> post t.worker info [||]
+        | Some buf ->
+            post t.worker
+              (Array.append info [| ("buffer", inj buf) |])
+              [| buf |]
+      else fail_tile i
+    in
+    let fetch (r : (int * blob) Chunk_policy.range) =
+      let result =
+        match t.store with
+        | Some s ->
+            let items =
+              List.map (fun (_, b) -> (b.key, b.offset, b.len)) r.items
+            in
+            fst (Store.fetch s ~url:t.url ~first:r.first ~last:r.last items)
+            |> Promise.map (fun (res : Store.fetched) -> List.map snd res.chunks)
+        | None ->
+            range t.url r.first r.last
+            |> Promise.map (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
+                List.map
+                  (fun (_, b) ->
+                    let offset = b.offset -. if whole then 0. else r.first in
+                    slice_checked buf ~offset ~len:b.len)
+                  r.items)
+      in
+      ignore
+        (result
+        |> Promise.then_
+             ~on_error:(fun _ ->
+               List.iter (fun (i, _) -> fail_tile i) r.items;
+               Promise.resolve ())
+             (fun chunks ->
+               List.iter2
+                 (fun (i, b) -> function
+                   | None ->
+                       Gl.report "DEM blob differs from directory";
+                       fail_tile i
+                   | Some _ as buf -> deliver i b buf)
+                 r.items chunks;
+               Promise.resolve ()))
+    in
+    let network items =
+      List.map (fun ((_, b) as item) -> (b.offset, b.len, item)) items
+      |> Chunk_policy.coalesce ~max_length:1048576 ~max_gap:0
+      |> List.iter fetch
+    in
+    if t.whole then List.iter (fun (i, b) -> deliver i b None) valid
+    else
+      match t.store with
+      | None -> network valid
+      | Some s ->
+          let local, remote =
+            List.partition (fun (_, b) -> Store.has s b.key) valid
+          in
+          network remote;
+          List.iter
+            (fun (i, b) ->
+              ignore
+                (Store.get s b.key ~length:b.len
+                |> Promise.map (function
+                  | None when wanted i && not !(t.dead) -> network [ (i, b) ]
+                  | None -> fail_tile i
+                  | Some _ as buf -> deliver i b buf)
+                |> Promise.catch (fun _ ->
+                    fail_tile i;
+                    Promise.resolve ())))
+            local
+  end
 
 let region t ~halo (frame : Map_pack.frame) (bounds : Map_chunk.box) =
   if t.whole then Promise.resolve (t.url, [], [])
