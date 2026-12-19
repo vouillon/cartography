@@ -1523,8 +1523,27 @@ let start_map hud url buf ~fetch_ms ~routing =
       (Js.wrap_callback (fun () ->
            Js.bool (Chunk_loader.stats loader).zero_copy))
   in
-  let relief =
+  let default_dem_urls () =
+    match
+      Dom_html.document##querySelector (Js.string "meta[name=\"dem-urls\"]")
+      |> Js.Opt.to_option
+    with
+    | None -> []
+    | Some el -> (
+        match el##getAttribute (Js.string "content") |> Js.Opt.to_option with
+        | None -> []
+        | Some s ->
+            Js.to_string s |> String.split_on_char ' '
+            |> List.filter (fun u -> String.length (String.trim u) > 0))
+  in
+  let dem_urls =
     match params "dem" with
+    | [ "0" ] -> []
+    | [] -> default_dem_urls ()
+    | urls -> urls
+  in
+  let relief =
+    match dem_urls with
     | [] -> None
     | urls ->
         let capacity =

@@ -97,9 +97,7 @@ let post worker fields buffers =
        [| inj (Js.Unsafe.obj fields); inj (Js.array buffers) |])
 
 let range url first last =
-  let init : Fetch.requestInit Js.t =
-    Js.Unsafe.obj [| ("cache", inj (Js.string "no-store")) |]
-  in
+  let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
   init##.headers :=
     Fetch.headers_of_list
       [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" first last) ];

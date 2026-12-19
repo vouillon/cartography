@@ -656,7 +656,7 @@ async function fetchRange(m) {
   const ak = abortKey(m, m.id);
   aborts.set(ak, controller);
   try {
-    const resp = await fetch(m.url, { headers: { Range: `bytes=${m.first}-${m.last}` }, signal: controller.signal, cache: 'no-store' });
+    const resp = await fetch(m.url, { headers: { Range: `bytes=${m.first}-${m.last}` }, signal: controller.signal });
     if (resp.status !== 206 && resp.status !== 200) throw new Error(`${m.url}: HTTP ${resp.status}`);
     const buf = await resp.arrayBuffer();
     if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
