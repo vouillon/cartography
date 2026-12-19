@@ -419,6 +419,14 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
         let mut fc = FlowCutter::with_scratch(&g, std::mem::take(&mut ws.fc));
         let res = fc.run(&ws.order, init, cfg.min_balance);
         ws.fc = fc.into_scratch();
+        if ws.pairs.capacity() > 524_288 {
+            ws.pairs = Vec::new();
+            ws.tmp = Vec::new();
+            ws.order = Vec::new();
+        }
+        if ws.sub.capacity() > 524_288 {
+            ws.sub = Vec::new();
+        }
         {
             job.results.lock().unwrap()[dir] = res;
         }
@@ -679,7 +687,7 @@ fn inertial_order_into(
     let a = std::f64::consts::PI * d as f64 / k as f64;
     let (dx, dy) = (a.cos(), a.sin());
     let n = p.n();
-    if pairs.capacity() > 4_000_000 && n < pairs.capacity() / 8 {
+    if pairs.capacity() > 524_288 && n < pairs.capacity() / 2 {
         *pairs = Vec::new();
         *tmp = Vec::new();
         *out = Vec::new();

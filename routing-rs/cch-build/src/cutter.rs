@@ -196,10 +196,10 @@ impl<'g> FlowCutter<'g> {
     /// Reuses allocations from `scratch` for `g`.
     pub fn with_scratch(g: &'g LocalGraph<'g>, mut s: FlowCutterScratch) -> Self {
         let n = g.n();
-        // Release oversized top-level slabs once a worker drops to much smaller
-        // subgraphs so peak RSS stays bounded on high-core-count machines, while
-        // avoiding mmap/munmap churn on all typical subgraphs.
-        if s.flags.capacity() > 4_000_000 && n < s.flags.capacity() / 8 {
+        // Release oversized top-level slabs (>512K nodes) once a worker finishes
+        // a large cut so peak RSS stays bounded on 8–64 core machines, while
+        // avoiding mmap/munmap churn on all mid/small subgraphs.
+        if s.flags.capacity() > 524_288 && n < s.flags.capacity() / 2 {
             s = FlowCutterScratch::default();
         }
         s.flags.resize(n, 0);
