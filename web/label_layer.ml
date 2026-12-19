@@ -161,10 +161,6 @@ type item = {
   mutable awaited : bool;
       (** [true] while waiting for the remote drawer to upload this item's
           image; {!layout} stamps [t0] when it first becomes ready. *)
-  mutable entered : bool;
-      (** [true] for items newly entering via {!rebuild} until their first
-          {!declutter} pass (so occluded entering items start hidden rather than
-          flashing and fading out). *)
 }
 
 (* Items by label instance (the fades kept from one step to the next). *)
@@ -374,6 +370,8 @@ and remote = {
 
 let now () = Js.to_float Performance.performance##now
 let fade_out_ms = 150.
+let hidden_now = -.fade_out_ms -. 1.
+let hide_margin = 0.02
 let fade_in_ms = 200.
 let floats = 10
 
@@ -836,7 +834,7 @@ let iter_near ~ppu box (s : step) f =
 (* The items of the labels of [s] near [box]: those of [items] (of [s]) kept, with their
    fade; the others shown from [s.at] (they were placed all along, outside the box:
    off-screen). *)
-let near_items ~entered ~ppu box (s : step) items =
+let near_items ~ppu box (s : step) items =
   let old = Int_tbl.create 64 in
   List.iter
     (fun it -> if it.dir >. 0. then Int_tbl.replace old it.rank it)
@@ -857,7 +855,6 @@ let near_items ~entered ~ppu box (s : step) items =
               hid = Float.nan;
               plen = Float.nan;
               awaited = false;
-              entered;
             })
         :: !out);
   List.rev !out
@@ -871,13 +868,30 @@ let rebuild t (cam : Camera.t) =
   | Some s ->
       let ppu = Camera.pixels_per_unit cam in
       let items =
-        near_items ~entered:true ~ppu t.raster_box s t.items
+        near_items ~ppu t.raster_box s t.items
         @ List.filter (fun it -> it.dir <. 0.) t.items
       in
       t.items <- items;
       t.has_lines <-
         List.exists (fun it -> it.c.line && not it.c.shield) items
   | None -> ()
+
+(* The base zoom of the chains of a set (as {!start_prep}). *)
+let base_of t key =
+  let m = t.manifest in
+  match key with
+  | i :: _ -> m.tiers.(Map_manifest.tier_of_chunk m i).min_zoom -. 0.5
+  | [] -> 0.
+
+(* Whether the view is zoomed out below the shown step's zoom (including below step 0
+   when zooming out across a tier boundary while the coarser tier is still loading). *)
+let is_below t (cam : Camera.t) =
+  t.hide
+  &&
+  match t.shown with
+  | Some (key, k) ->
+      cam.zoom <. P.step_zoom ~base:(base_of t key) k -. hide_margin
+  | None -> false
 
 (* The labels of step [k] of the job replace those shown: kept ones keep their fade,
    new ones fade in, the others fade out; near a new box around the view (as the
@@ -887,6 +901,13 @@ let apply_step t (cam : Camera.t) ~key ~k ~cand ~reach
   let time = now () -. t.base in
   let ppu = Camera.pixels_per_unit cam in
   let box = view_box cam 0.25 in
+  let new_zoom = P.step_zoom ~base:(base_of t key) k in
+  let below_new = t.hide && cam.zoom <. new_zoom -. hide_margin in
+  let stepping_down =
+    match t.shown with
+    | Some (pk, pk_step) -> new_zoom <. P.step_zoom ~base:(base_of t pk) pk_step
+    | None -> false
+  in
   (* Track which ranks were actually in the old [t.items] so labels that were
      off-screen outside the old box do not enter [dying] and flash on exit. *)
   let was_active = Int_tbl.create 64 in
@@ -895,7 +916,7 @@ let apply_step t (cam : Camera.t) ~key ~k ~cand ~reach
     t.items;
   let prev =
     match t.step with
-    | Some s -> Array.of_list (near_items ~entered:false ~ppu box s t.items)
+    | Some s -> Array.of_list (near_items ~ppu box s t.items)
     | None -> [||]
   in
   let old = Item_tbl.create (2 * Array.length prev) in
@@ -915,38 +936,45 @@ let apply_step t (cam : Camera.t) ~key ~k ~cand ~reach
           hid = Float.nan;
           plen = Float.nan;
           awaited = false;
-          entered = false;
         }
       in
       (match Item_tbl.find_opt old it with
       | Some i ->
           Item_tbl.remove old it;
           kept.(i) <- true;
-          (* One hidden ({!declutter}) fades in again. *)
           if Float.is_nan prev.(i).hid then it.t0 <- prev.(i).t0
+          else if below_new then
+            (* Still zoomed out below the arriving step: keep hidden so an
+               intermediate step never flashes occluded labels back in. *)
+            it.hid <- prev.(i).hid
+          (* Else: back at or above the step's zoom; fade in again. *)
       | None -> ());
       fresh := it :: !fresh);
   let dying = ref [] in
-  Array.iteri
-    (fun i it ->
-      if (not kept.(i)) && Int_tbl.mem was_active it.rank then begin
-        let t0 = if Float.is_nan it.hid then time else it.hid in
-        if time -. t0 <. fade_out_ms then
-          dying :=
-            {
-              it with
-              rank = -1;
-              t0;
-              dir = -1.;
-              hid = Float.nan;
-              awaited = false;
-              entered = false;
-            }
-            :: !dying
-      end)
-    prev;
+  if not (stepping_down || below_new) then
+    Array.iteri
+      (fun i it ->
+        if (not kept.(i)) && Int_tbl.mem was_active it.rank then begin
+          let t0 = if Float.is_nan it.hid then time else it.hid in
+          if time -. t0 <. fade_out_ms then
+            dying :=
+              {
+                it with
+                rank = -1;
+                t0;
+                dir = -1.;
+                hid = Float.nan;
+                awaited = false;
+              }
+              :: !dying
+        end)
+      prev;
   let fading =
-    List.filter (fun it -> it.dir <. 0. && time -. it.t0 <. fade_out_ms) t.items
+    if stepping_down || below_new then []
+    else
+      List.filter
+        (fun it -> it.dir <. 0. && time -. it.t0 <. fade_out_ms)
+        t.items
   in
   let items = List.rev_append !fresh (List.rev_append !dying fading) in
   t.items <- items;
@@ -1248,9 +1276,12 @@ let prepare t (p : prep) ~deadline =
 
 (* After a placement step (either kind): the box, the images, the fades. *)
 let tidy t (cam : Camera.t) ~raster t_start =
-  let moved = leaves t cam in
+  (* While zooming out below the shown step with a coarser step pending, do not
+     pull in and rasterise off-screen labels from the outdated dense step. *)
+  let skip_grow = is_below t cam && t.pending in
+  let moved = (not skip_grow) && leaves t cam in
   if moved then rebuild t cam;
-  if moved || raster then rasterise t cam ~moved ~force:false;
+  if moved || (raster && not skip_grow) then rasterise t cam ~moved ~force:false;
   (* Drop finished fade-outs. *)
   let time = now () -. t.base in
   if
@@ -1268,13 +1299,6 @@ let tidy t (cam : Camera.t) ~raster t_start =
     t.dirty <- true
   end;
   t.update_ms <- now () -. t_start
-
-(* The base zoom of the chains of a set (as {!start_prep}). *)
-let base_of t key =
-  let m = t.manifest in
-  match key with
-  | i :: _ -> m.tiers.(Map_manifest.tier_of_chunk m i).min_zoom -. 0.5
-  | [] -> 0.
 
 (* The step of the view's set shown (with the worker). *)
 let remote_shown t (cam : Camera.t) =
@@ -1633,12 +1657,12 @@ let grow t ~vertices ~indices =
    until the step of the view is shown, their anchors converge while their size stays:
    they would pile up. So below the step's zoom (by more than [hide_margin]), each
    layout takes the labels shown in the step's order (its own labels, then points of
-   interest) and hides one that meets a label taken before it (their boxes as placed:
-   with their padding), or a line label whose path became shorter than its text; one
-   hidden fades out and stays so until the zoom is back above the step's (then fades
-   in) or the next step replaces it. Nothing changes at or above the step's zoom, so
-   what a step shows settled is as before. *)
-let hide_margin = 0.02
+   interest) and immediately hides any label that meets one taken before it (their
+   boxes as placed: with their padding), or a line label whose path became shorter
+   than its text; dying fade-out items that collide are dropped immediately too.
+   Hidden labels stay hidden until the zoom is back above the step's (then fade in)
+   or a new step replaces them. Nothing changes at or above the step's zoom, so what
+   a step shows settled is as before. *)
 
 (* [f x0 y0 x1 y1] for the boxes of an item (CSS pixels from the view's centre, y up), with
    [pad] times its padding: an icon's and text's, a text's, or along a line label's
@@ -1682,18 +1706,6 @@ let path_length it =
   it.plen
 
 let dc_cell = 64.
-
-let is_below t (cam : Camera.t) =
-  t.hide
-  &&
-  match t.shown with
-  | Some (key, k) ->
-      (* The view's step below the one shown (not the same step: below the least
-         zoom of the tier, the step is 0). *)
-      let base = base_of t key in
-      P.level ~base cam.zoom < k
-      && cam.zoom <. P.step_zoom ~base k -. hide_margin
-  | None -> false
 
 let declutter t (cam : Camera.t) ~below entries =
   let time = now () -. t.base in
@@ -1758,28 +1770,31 @@ let declutter t (cam : Camera.t) ~below entries =
             t.dc_cells.(key) <- i :: t.dc_cells.(key))
       in
       let hidden = ref 0 in
+      let collides it strips =
+        (it.c.line && path_length it *. ppu <. it.c.width)
+        ||
+        let hit = ref false in
+        item_boxes ~ppu ~cx ~cy ~pad:1. it strips (fun x0 y0 x1 y1 ->
+            if not !hit then hit := meets x0 y0 x1 y1);
+        !hit
+      in
       List.iter
         (fun (it, _, _, strips) ->
           if it.dir >. 0. && it.rank >= 0 then
             if not (Float.is_nan it.hid) then incr hidden
-            else begin
-              let hide =
-                (it.c.line && path_length it *. ppu <. it.c.width)
-                ||
-                let hit = ref false in
-                item_boxes ~ppu ~cx ~cy ~pad:1. it strips (fun x0 y0 x1 y1 ->
-                    if not !hit then hit := meets x0 y0 x1 y1);
-                !hit
-              in
-              if hide then begin
-                (* Newly entering occluded items start already hidden rather
-                   than flashing at full opacity and fading out. *)
-                it.hid <- (if it.entered then -.fade_out_ms else time);
-                incr hidden
-              end
-              else item_boxes ~ppu ~cx ~cy ~pad:1. it strips add
-            end;
-          it.entered <- false)
+            else if collides it strips then begin
+              (* Hide immediately rather than fading over 150 ms while converging. *)
+              it.hid <- hidden_now;
+              incr hidden
+            end
+            else item_boxes ~ppu ~cx ~cy ~pad:1. it strips add
+          else if it.dir <. 0. then
+            if not (Float.is_nan it.hid) then ()
+            else if collides it strips then begin
+              it.hid <- hidden_now;
+              it.t0 <- hidden_now
+            end
+            else item_boxes ~ppu ~cx ~cy ~pad:1. it strips add)
         entries;
       t.hidden <- !hidden;
       let dt = now () -. t0 in
@@ -1793,8 +1808,7 @@ let declutter t (cam : Camera.t) ~below entries =
     t.hidden <- 0;
     List.iter
       (fun it ->
-        it.entered <- false;
-        if not (Float.is_nan it.hid) then begin
+        if it.dir >. 0. && not (Float.is_nan it.hid) then begin
           it.hid <- Float.nan;
           it.t0 <- time
         end)
@@ -1814,7 +1828,7 @@ let layout t (cam : Camera.t) =
           (if it.dir >. 0. && shifted <. -.fade_in_ms then -.fade_in_ms
            else shifted);
         if not (Float.is_nan it.hid) then
-          it.hid <- Float.max (-.fade_out_ms) (it.hid -. elapsed))
+          it.hid <- Float.max hidden_now (it.hid -. elapsed))
       t.items;
     Option.iter
       (fun s -> s.at <- Float.max (-.fade_in_ms) (s.at -. elapsed))
