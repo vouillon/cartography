@@ -224,7 +224,8 @@ type chunk = {
 type t = {
   id : int;
   gl : Gl.ctx;
-  manifest : Map_manifest.t;
+  base_manifest : Map_manifest.t;
+  mutable manifest : Map_manifest.t;
   fp : fill_program;
   pat : pattern_program;
   cov : cov_program;
@@ -246,7 +247,8 @@ type t = {
   mutable check_uploads : bool;
   mutable last_check_ms : float;
   mutable draws : int;
-  flat_layers : Map_manifest.layer array;
+  base_flat_layers : Map_manifest.layer array;
+  mutable flat_layers : Map_manifest.layer array;
       (** Sorted by style z: layering off. *)
   layered_runs : (int * int) array;
       (** Merged [(first, last)] runs of [manifest.layers] (layering on). *)
@@ -461,6 +463,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
   {
     id;
     gl;
+    base_manifest = m;
     manifest = m;
     fp;
     pat;
@@ -483,6 +486,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     check_uploads = false;
     last_check_ms = 0.;
     draws = 0;
+    base_flat_layers = flat_layers;
     flat_layers;
     layered_runs;
     flat_runs;
@@ -510,6 +514,13 @@ let decoder_name t =
 let overlays t = t.overlays
 let set_kinds t k = t.kinds <- k
 let set_layering t b = t.layering <- b
+
+let set_theme t theme =
+  t.manifest <- Map_theme.apply_manifest theme t.base_manifest;
+  t.flat_layers <-
+    Map_theme.apply_layers theme t.base_manifest.classes t.base_flat_layers
+
+let background t = t.manifest.background
 let set_casing t b = t.casing <- b
 let bytes c = c.bytes
 let index c = c.index

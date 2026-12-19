@@ -218,8 +218,10 @@ let line_class cls =
   | "tertiary" | "tertiary_link" -> Some (index "road_tertiary")
   | "minor" | "minor_unpaved" | "minor_private" | "living_street" ->
       Some (index "road_minor")
-  | "track" | "track_paved" | "cycleway" -> Some (index "road_track")
-  | "pedestrian" | "footway" | "steps" | "service" | "service_private" ->
+  | "track" | "track_paved" | "cycleway" | "cycle_path" | "ford" ->
+      Some (index "road_track")
+  | "pedestrian" | "footway" | "alpine_path" | "steps" | "service"
+  | "service_private" ->
       Some (index "road_path")
   (* Pavements ("sidewalk") are drawn from zoom 18 only, beside a street carrying the
      name: no label. *)

@@ -94,6 +94,30 @@ let paved_track =
 
 let intermittent = is "intermittent" [ "yes" ]
 
+let alpine_sac_values =
+  [
+    "demanding_mountain_hiking";
+    "alpine_hiking";
+    "demanding_alpine_hiking";
+    "difficult_alpine_hiking";
+  ]
+
+let alpine_sac = is "sac_scale" alpine_sac_values
+let bicycle_designated = is "bicycle" [ "designated" ]
+let is_ford = is "ford" [ "yes"; "stepping_stones" ]
+
+let ford_highways =
+  [
+    "residential";
+    "unclassified";
+    "road";
+    "service";
+    "track";
+    "path";
+    "footway";
+    "bridleway";
+  ]
+
 let platform_pred =
   any
     [
@@ -738,6 +762,12 @@ let class_defs =
     @@ road "tertiary_link" ~rank:2 ~values:[ "tertiary_link" ] ~m:6.
          ~min_px:0.8 ~max_px:17. ~min_zoom:11. ~colour:(hex 0xffffff)
          ~casing:(hex 0x8f8f8f) ();
+    line "ford"
+      (all [ is "highway" ford_highways; is_ford; not_ in_tunnel ])
+      [
+        stroke ~min_zoom:14. ~z:52 ~dash:(dashes 3. 2.) (hex 0x4a90d9)
+          (metres 3. ~min_px:1.5 ~max_px:6.);
+      ];
     line "minor_unpaved"
       (all
          [
@@ -829,6 +859,34 @@ let class_defs =
           ~dash:(dashes ~widths:(3.5, 2.) 3. 2.)
           (hex 0xfa8072)
           (metres 1.5 ~min_px:0.8 ~max_px:2.2);
+      ];
+    line "alpine_path"
+      (all
+         [
+           any
+             [
+               is "highway" [ "via_ferrata" ];
+               all [ is "highway" [ "path"; "footway" ]; alpine_sac ];
+             ];
+           not_ in_tunnel;
+         ])
+      [
+        stroke ~min_zoom:13. ~z:50 ~dash:(dashes ~round:true 1.5 3.5)
+          (hex 0xa82424)
+          (metres 1.6 ~min_px:1. ~max_px:2.6);
+      ];
+    line "cycle_path"
+      (all
+         [
+           is "highway" [ "path"; "footway" ];
+           bicycle_designated;
+           not_ in_tunnel;
+         ])
+      [
+        stroke ~min_zoom:13. ~z:51
+          ~dash:(dashes ~widths:(3., 1.8) 4. 2.5)
+          (hex 0x3355ff)
+          (metres 1.6 ~min_px:0.9 ~max_px:2.5);
       ];
     line "footway"
       (all
@@ -1213,9 +1271,14 @@ let build_line_classifier kc vc =
   let k_surf = C.find_code kc "surface" in
   let k_tt = C.find_code kc "tracktype" in
   let k_int = C.find_code kc "intermittent" in
+  let k_sac = C.find_code kc "sac_scale" in
+  let k_bic = C.find_code kc "bicycle" in
+  let k_ford = C.find_code kc "ford" in
   let v_yes = C.find_code vc "yes" in
   let v_no = C.find_code vc "no" in
   let v_private = C.find_code vc "private" in
+  let v_designated = C.find_code vc "designated" in
+  let v_stepping_stones = C.find_code vc "stepping_stones" in
   let v_culvert = C.find_code vc "culvert" in
   let v_bldg_pass = C.find_code vc "building_passage" in
   let v_parking_aisle = C.find_code vc "parking_aisle" in
@@ -1239,6 +1302,7 @@ let build_line_classifier kc vc =
   in
   let unpaved_surf = make_code_set unpaved_surface_values in
   let paved_surf = make_code_set paved_surface_values in
+  let alpine_sac_set = make_code_set alpine_sac_values in
   let make_val_map key extra =
     let vals = collect_values Line key in
     let pairs =
@@ -1307,7 +1371,8 @@ let build_line_classifier kc vc =
     let v_pow = ref (-1) and v_leis = ref (-1) and v_tun = ref (-1) in
     let v_svc = ref (-1) and v_fw = ref (-1) in
     let v_acc = ref (-1) and v_surf = ref (-1) and v_tt = ref (-1) in
-    let v_int = ref (-1) in
+    let v_int = ref (-1) and v_sac = ref (-1) and v_bic = ref (-1) in
+    let v_ford = ref (-1) in
     for j = 0 to len - 1 do
       let k = C.code kc (k0 + j) in
       if k = k_hw then (if !v_hw < 0 then v_hw := C.code vc (v0 + j))
@@ -1331,6 +1396,9 @@ let build_line_classifier kc vc =
       else if k = k_surf then (if !v_surf < 0 then v_surf := C.code vc (v0 + j))
       else if k = k_tt then (if !v_tt < 0 then v_tt := C.code vc (v0 + j))
       else if k = k_int then (if !v_int < 0 then v_int := C.code vc (v0 + j))
+      else if k = k_sac then (if !v_sac < 0 then v_sac := C.code vc (v0 + j))
+      else if k = k_bic then (if !v_bic < 0 then v_bic := C.code vc (v0 + j))
+      else if k = k_ford then (if !v_ford < 0 then v_ford := C.code vc (v0 + j))
       else if Array.exists (fun c -> c = k) k_cycle then cycle := true
     done;
     let needs_slow =
@@ -1341,6 +1409,9 @@ let build_line_classifier kc vc =
                && map_find paved_surf !v_surf >= 0)
       || (!v_tt >= 0 && !v_tt = v_grade1)
       || (!v_int >= 0 && !v_int = v_yes)
+      || (!v_sac >= 0 && map_find alpine_sac_set !v_sac >= 0)
+      || (!v_bic >= 0 && !v_bic = v_designated)
+      || (!v_ford >= 0 && (!v_ford = v_yes || !v_ford = v_stepping_stones))
       || !v_rw >= 0 && !v_svc >= 0
          && (!v_svc = v_spur || !v_svc = v_siding || !v_svc = v_yard
            || !v_svc = v_crossover)

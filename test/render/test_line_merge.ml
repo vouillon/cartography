@@ -595,6 +595,17 @@ let test_classifier () =
       [ ("power", "line") ];
       [ ("power", "minor_line") ];
       [ ("leisure", "track") ];
+      [ ("highway", "via_ferrata") ];
+      [ ("highway", "path"); ("sac_scale", "alpine_hiking") ];
+      [ ("highway", "path"); ("sac_scale", "hiking") ];
+      [ ("highway", "path"); ("bicycle", "designated") ];
+      [
+        ("highway", "footway");
+        ("footway", "sidewalk");
+        ("bicycle", "designated");
+      ];
+      [ ("highway", "track"); ("ford", "yes") ];
+      [ ("highway", "path"); ("ford", "stepping_stones") ];
     ]
   in
   let ways =
@@ -729,6 +740,8 @@ let test_classifier () =
          (true, [ ("tourism", "alpine_hut") ]);
          (false, [ ("barrier", "gate") ]);
          (false, [ ("barrier", "bollard") ]);
+         (false, [ ("ford", "yes") ]);
+         (false, [ ("power", "tower") ]);
        ]
     = [
         "bakery";
@@ -739,6 +752,8 @@ let test_classifier () =
         "alpine_hut";
         "barrier_gate";
         "barrier_bollard";
+        "ford";
+        "power_tower";
       ])
     "";
   let micons, cicons = P.manifest_icons () in
@@ -746,7 +761,29 @@ let test_classifier () =
   and bus_stop_px = micons.(cicons.(P.index "bus_stop")).icon_px in
   check "compact POI icon_px distinct from major icon_px"
     (bus_station_px = 15. && bus_stop_px < bus_station_px)
-    (Printf.sprintf "bus_station=%g bus_stop=%g" bus_station_px bus_stop_px)
+    (Printf.sprintf "bus_station=%g bus_stop=%g" bus_station_px bus_stop_px);
+  let module T = Map_format.Map_theme in
+  let classes = Array.map (fun (c : Style.style_class) -> c.name) Style.classes in
+  let layers = Osm_render.Layering.layers () in
+  let check_theme th =
+    let tl = T.apply_layers th classes layers in
+    Array.length tl = Array.length layers
+    && Array.for_all2
+         (fun (a : Map_format.Map_manifest.layer)
+              (b : Map_format.Map_manifest.layer) ->
+           Option.is_some a.paint.dash = Option.is_some b.paint.dash
+           && Option.is_some a.paint.offset = Option.is_some b.paint.offset)
+         layers tl
+  in
+  check "Map_theme preserves dash/offset masks"
+    (check_theme T.General && check_theme T.Outdoor && check_theme T.Cycling)
+    "";
+  check "Map_theme POI zoom promotion/demotion"
+    (T.label_zoom T.Outdoor "poi_peak" 14. < 14.
+    && T.label_zoom T.Outdoor "poi_restaurant" 17. > 17.
+    && T.label_zoom T.Cycling "poi_bicycle_shop" 15.5 < 15.5
+    && T.label_zoom T.Cycling "poi_fuel" 15.5 > 15.5)
+    ""
 
 let () =
   test_classifier ();

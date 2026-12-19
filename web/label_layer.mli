@@ -128,6 +128,10 @@ val complete : t -> Camera.t -> bool
 
 val set_enabled : t -> bool -> unit
 
+val set_theme : t -> Map_format.Map_theme.t -> unit
+(** Sets the active runtime theme for label/POI zoom filtering (locally and in
+    the worker, if attached), resetting placement chains cleanly. *)
+
 type stats = {
   candidates : int;
       (** Labels of the set eligible at the step shown (points of interest

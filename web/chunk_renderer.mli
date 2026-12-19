@@ -163,6 +163,13 @@ val set_layering : t -> bool -> unit
     [z], and no one-way arrows (M6a's drawing, which the equivalence test of
     [web/test/chunks.sh] compares with a pack); default [true]. *)
 
+val set_theme : t -> Map_format.Map_theme.t -> unit
+(** Applies a runtime theme ({!Map_format.Map_theme}) to the renderer's layers
+    and background without re-uploading chunks. *)
+
+val background : t -> Map_format.Map_pack.colour
+(** Current themed background colour. *)
+
 val draw :
   ?labels:(unit -> int) ->
   ?relief:Relief.t ->

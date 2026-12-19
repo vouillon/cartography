@@ -119,6 +119,9 @@ val set_images :
   ppu:float ->
   atlas_gen:int ->
   unit
+
+val set_theme : t -> Map_theme.t -> unit
+(** Sets the active runtime theme for label/POI zoom filtering in the worker. *)
 (** Each frame, before {!view}: the view's box grown as the page's labels are
     ([x0; y0; x1; y1], map units), the view's own, the pixels per unit, and
     {!Text_atlas.generation}. Sent with {!view}'s message, and when the view

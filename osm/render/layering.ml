@@ -28,10 +28,13 @@ let layered_names =
     "service_minor";
     "service_private";
     "sidewalk";
+    "alpine_path";
+    "cycle_path";
     "footway";
     "cycleway";
     "track";
     "track_paved";
+    "ford";
     "steps";
     "platform_line";
     "rail";

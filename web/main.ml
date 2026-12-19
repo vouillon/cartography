@@ -36,7 +36,9 @@ type app = {
   scene : scene;
   gl : Gl.ctx;
   frame : Map_pack.frame;
-  background : Map_pack.colour;
+  mutable background : Map_pack.colour;
+  mutable theme : Map_theme.t;
+  mutable theme_buttons : (Map_theme.t * Dom_html.buttonElement Js.t) list;
   hud : Hud.t;
   info : string;
   info_url : string;
@@ -692,6 +694,24 @@ let bench_env app =
     map = app.info_url;
   }
 
+let apply_theme app th =
+  app.theme <- th;
+  (match app.scene with
+  | Chunked (r, _) ->
+      Chunk_renderer.set_theme r th;
+      app.background <- Chunk_renderer.background r
+  | Pack _ -> ());
+  Option.iter (fun ll -> Label_layer.set_theme ll th) app.labels;
+  List.iter
+    (fun (t, btn) ->
+      btn##.className := Js.string (if t == th then "active" else ""))
+    app.theme_buttons;
+  Js.Unsafe.set
+    (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
+    (Js.string "theme")
+    (Js.Unsafe.inject (Js.string (Map_theme.to_string th)));
+  request app
+
 let install_hook app ~(zero_copy : Js.Unsafe.any) =
   let f = Js.Unsafe.inject in
   let hook = Js.Unsafe.get Js.Unsafe.global (Js.string "__map") in
@@ -712,6 +732,15 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             set_view app ~lon:(Js.to_float lon) ~lat:(Js.to_float lat)
               ~zoom:(Js.to_float zoom);
             render app)));
+  set "theme" (f (Js.string (Map_theme.to_string app.theme)));
+  set "setTheme"
+    (f
+       (Js.wrap_callback (fun name ->
+            match Map_theme.of_string (Js.to_string name) with
+            | None -> Js._false
+            | Some th ->
+                apply_theme app th;
+                Js._true)));
   set "stats"
     (f
        (Js.wrap_callback (fun () ->
@@ -1151,8 +1180,32 @@ let fail hud msg =
     (Js.string "failed")
     (Js.Unsafe.inject (Js.string msg))
 
-let start ?labels ?relief hud ~url ~scene ~gl ~canvas ~frame ~background ~info
-    ~overlays ~zero_copy ~routing =
+let install_theme_panel app =
+  match app.scene with
+  | Pack _ -> ()
+  | Chunked _ ->
+      let bar = Dom_html.createDiv document in
+      bar##.id := Js.string "theme";
+      let btns =
+        List.map
+          (fun th ->
+            let btn = Dom_html.createButton document in
+            btn##.textContent := Js.some (Js.string (Map_theme.label th));
+            btn##.className :=
+              Js.string (if th == app.theme then "active" else "");
+            btn##.onclick :=
+              Dom_html.handler (fun _ ->
+                  apply_theme app th;
+                  Js._false);
+            Dom.appendChild bar btn;
+            (th, btn))
+          Map_theme.all
+      in
+      app.theme_buttons <- btns;
+      Dom.appendChild document##.body bar
+
+let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
+    ~canvas ~frame ~background ~info ~overlays ~zero_copy ~routing =
   let cam = Camera.create () in
   let app =
     {
@@ -1162,6 +1215,8 @@ let start ?labels ?relief hud ~url ~scene ~gl ~canvas ~frame ~background ~info
       gl;
       frame;
       background;
+      theme;
+      theme_buttons = [];
       hud;
       info;
       info_url = url;
@@ -1233,6 +1288,7 @@ let start ?labels ?relief hud ~url ~scene ~gl ~canvas ~frame ~background ~info
       | _ -> ())
   | _ -> ());
   install_input app;
+  install_theme_panel app;
   (* route=lon,lat;lon,lat *)
   (match (app.route, param "route") with
   | Some r, Some spec -> (
@@ -1399,6 +1455,11 @@ let start_map hud url buf ~fetch_ms ~routing =
       ~offsets:(match param "offset" with Some "0" -> false | _ -> true)
       ~depth ~multidraw gl m
   in
+  let theme =
+    Option.bind (param "theme") Map_theme.of_string
+    |> Option.value ~default:Map_theme.General
+  in
+  if theme != Map_theme.General then Chunk_renderer.set_theme renderer theme;
   (* M9: [casing=0] leaves road casings out (to measure their cost). *)
   (match param "casing" with
   | Some "0" -> Chunk_renderer.set_casing renderer false
@@ -1466,10 +1527,13 @@ let start_map hud url buf ~fetch_ms ~routing =
     match param "labels" with
     | Some "0" -> None
     | _ ->
-        Some
-          (Label_layer.create
-             ?atlas_rows:(Option.bind (param "labelatlas") int_of_string_opt)
-             gl m)
+        let ll =
+          Label_layer.create
+            ?atlas_rows:(Option.bind (param "labelatlas") int_of_string_opt)
+            gl m
+        in
+        if theme != Map_theme.General then Label_layer.set_theme ll theme;
+        Some ll
   in
   if Option.is_none labels then Chunk_loader.set_labels loader false;
   (* labelhide=0: the labels not hidden when they come too close while zooming out
@@ -1559,11 +1623,10 @@ let start_map hud url buf ~fetch_ms ~routing =
              ~on_change)
   in
   let a =
-    start ?labels ?relief hud ~url
+    start ~theme ?labels ?relief hud ~url
       ~scene:(Chunked (renderer, loader))
-      ~gl ~canvas ~frame:m.frame ~background:m.background ~info
-      ~overlays:(Chunk_renderer.overlays renderer)
-      ~zero_copy ~routing
+      ~gl ~canvas ~frame:m.frame ~background:(Chunk_renderer.background renderer)
+      ~info ~overlays:(Chunk_renderer.overlays renderer) ~zero_copy ~routing
   in
   app := Some a;
   (* M8: the manifest's chunks for the offline store, the region download panel. *)

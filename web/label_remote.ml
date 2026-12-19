@@ -76,6 +76,8 @@ type t = {
   mutable zoom : float;
   mutable dpr : float;
   mutable ah : int;
+  mutable theme : Map_theme.t;
+  mutable theme_sent : Map_theme.t;
   mutable pages_ok : bool;
   mutable map_ok : bool;
   mutable want : (int list * bool * bool * float * float * int) option;
@@ -225,6 +227,8 @@ let set_images t ~box ~inner ~ppu ~atlas_gen =
   t.ppu <- ppu;
   t.atlas_gen <- atlas_gen
 
+let set_theme t theme = t.theme <- theme
+
 (* The view left the box last sent, or the atlas was emptied: sent again. *)
 let images_moved t =
   t.atlas_gen <> t.atlas_gen_sent
@@ -291,7 +295,8 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
         key_changed || zoom <>. t.zoom
         || (not (Bool.equal pages_ok t.pages_ok))
         || (not (Bool.equal map_ok t.map_ok))
-        || dpr <>. t.dpr || ah <> t.ah || images_moved t
+        || dpr <>. t.dpr || ah <> t.ah || t.theme != t.theme_sent
+        || images_moved t
       then begin
         let box =
           if Array.length t.img_box = 4 then begin
@@ -316,6 +321,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
             ("zoom", num zoom);
             ("dpr", num dpr);
             ("ah", inj ah);
+            ("theme", str (Map_theme.to_string t.theme));
           ]
         in
         let fields, transfer =
@@ -361,13 +367,15 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
             )
           end
         in
-        if dpr <>. t.dpr || ah <> t.ah then t.reset_gen <- t.gen + 1;
+        if dpr <>. t.dpr || ah <> t.ah || t.theme != t.theme_sent then
+          t.reset_gen <- t.gen + 1;
         t.key <- Some key;
         t.zoom <- zoom;
         t.pages_ok <- pages_ok;
         t.map_ok <- map_ok;
         t.dpr <- dpr;
         t.ah <- ah;
+        t.theme_sent <- t.theme;
         t.views <- t.views + 1;
         t.gen <- t.gen + 1;
         post ~transfer t fields
@@ -585,6 +593,8 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
       zoom = nan;
       dpr = nan;
       ah = 0;
+      theme = Map_theme.General;
+      theme_sent = Map_theme.General;
       pages_ok = false;
       map_ok = false;
       want = None;

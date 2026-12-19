@@ -75,6 +75,8 @@ let categories =
     c 2 "subway_entrance" transport "rail-metro";
     c 2 "memorial" brown "monument";
     c 2 "fuel" brown "fuel";
+    c 2 "bicycle_shop" shop "bicycle";
+    c 2 "bicycle_repair" ~unnamed:true ~icon_px:12. transport "bicycle";
     c 2 "alpine_hut" transport "alpine-hut";
     c 2 "camp_site" transport "campsite";
     c 2 "parking" ~unnamed:true ~icon_px:12. transport "parking";
@@ -82,6 +84,7 @@ let categories =
     c 2 "saddle" landform "saddle";
     c 2 "waterfall" water "waterfall";
     c 2 "spring" water "water";
+    c 2 "ford" ~unnamed:true ~icon_px:11.5 water "water";
     c 2 "cave" landform "tunnel";
     c 2 "shelter" brown "shelter";
     c 3 "restaurant" food "restaurant";
@@ -90,7 +93,6 @@ let categories =
     c 3 "bar" food "bar";
     c 3 "bakery" shop "bakery";
     c 3 "food_shop" shop "shop";
-    c 3 "bicycle_shop" shop "bicycle";
     c 3 "bank" brown "bank";
     c 3 "atm" ~unnamed:true ~icon_px:12. brown "atm";
     c 3 "doctor" health "doctor";
@@ -101,13 +103,13 @@ let categories =
     c 3 "bicycle_rental" transport "bicycle-share";
     c 3 "bicycle_parking" ~unnamed:true ~icon_px:11.5 transport
       "bicycle-parking";
-    c 3 "bicycle_repair" ~unnamed:true ~icon_px:12. transport "bicycle";
     c 3 "car_rental" transport "car-rental";
     c 3 "charging_station" transport "charging-station";
     c 3 "holiday_rental" transport "lodging";
     c 3 "fitness" leisure "pitch";
     c 3 "artwork" brown "art-gallery";
     c 3 "picnic_site" leisure "campsite";
+    c 3 "power_tower" ~unnamed:true ~icon_px:10. grey "power-tower";
     c 3 "barrier_gate" ~unnamed:true ~icon_px:11. grey "gate";
     c 3 "barrier_bollard" ~unnamed:true ~icon_px:8.5 grey "bollard";
   |]
@@ -218,6 +220,8 @@ let table =
       t "saddle" [ ("natural", "saddle"); ("mountain_pass", "yes") ];
       t "waterfall" [ ("natural", "waterfall"); ("waterway", "waterfall") ];
       t "spring" [ ("natural", "spring") ];
+      t "ford"
+        [ ("ford", "yes"); ("ford", "stepping_stones"); ("highway", "ford") ];
       t "cave" [ ("natural", "cave_entrance") ];
       t "picnic_site" [ ("tourism", "picnic_site") ];
       t "shelter" [ ("amenity", "shelter") ];
@@ -254,6 +258,7 @@ let table =
       t "holiday_rental" [ ("tourism", "apartment"); ("tourism", "chalet") ];
       t "fitness" [ ("leisure", "fitness_centre") ];
       t "artwork" [ ("tourism", "artwork") ];
+      t "power_tower" [ ("power", "tower") ];
       t "barrier_gate"
         [
           ("barrier", "gate");

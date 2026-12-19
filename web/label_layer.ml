@@ -241,6 +241,7 @@ type t = {
   vbuf : WebGL.buffer Js.t;
   mutable base : float;
   mutable enabled : bool;
+  mutable theme : Map_theme.t;
   mutable job : job option;
   mutable prep : prep option;
   chunks : chunk Int_tbl.t;  (** Decoded, by number. *)
@@ -472,6 +473,7 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     vbuf;
     base = now ();
     enabled = true;
+    theme = Map_theme.General;
     job = None;
     prep = None;
     chunks = Int_tbl.create 512;
@@ -568,6 +570,21 @@ let set_enabled t b =
   t.enabled <- b;
   t.dirty <- true
 
+let set_theme t theme =
+  if t.theme != theme then begin
+    t.theme <- theme;
+    Int_tbl.reset t.chunks;
+    t.job <- None;
+    t.prep <- None;
+    t.last_own <- None;
+    t.last_pois <- None;
+    t.shown <- None;
+    t.step <- None;
+    t.pending <- true;
+    t.dirty <- true;
+    Option.iter (fun rem -> Label_remote.set_theme rem.r theme) t.remote
+  end
+
 (* ---- Candidates ---- *)
 
 (* The candidates of a chunk of the classes of a pass (the second: points of interest),
@@ -627,7 +644,8 @@ let decode t ~pass i (ch : Map_labels.t) =
             ys;
           }
         in
-        out := (c, (l.min_zoom, l.max_zoom)) :: !out
+        let min_zoom = Map_theme.label_zoom t.theme s.name l.min_zoom in
+        out := (c, (min_zoom, l.max_zoom)) :: !out
       end)
     ch.labels;
   let a = Array.of_list (List.rev !out) in
@@ -2279,6 +2297,7 @@ let note_contour_ms t dt =
 let set_remote t r ~source ~on_fallback =
   t.remote <- Some { r; source; on_fallback };
   t.worker <- Some r;
+  Label_remote.set_theme r t.theme;
   if t.remote_draw then begin
     Text_atlas.set_drawer t.atlas (Some (Label_remote.draw r));
     Label_remote.set_on_drawn r (Text_atlas.receive t.atlas);

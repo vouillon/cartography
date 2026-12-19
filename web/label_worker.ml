@@ -357,6 +357,7 @@ type st = {
   mutable want : int list;
   mutable pages_ok : bool;
   mutable zoom : float;
+  mutable theme : Map_theme.t;
   mutable job : job option;
   mutable prep : prep option;
   mutable last_own : P.ranking option;
@@ -1004,7 +1005,8 @@ and decode st ~pass i (ch : Map_labels.t) =
             xs;
             ys;
           };
-        chunk_zooms.(q) <- (l.min_zoom, l.max_zoom);
+        let min_zoom = Map_theme.label_zoom st.theme s.name l.min_zoom in
+        chunk_zooms.(q) <- (min_zoom, l.max_zoom);
         incr idx
       end)
     ch.labels;
@@ -1628,15 +1630,33 @@ let hold_ms = ref 500.
 let on_view st (d : Js.Unsafe.any) =
   st.gen <- st.gen + 1;
   let dpr = to_float (field d "dpr") and ah = to_int (field d "ah") in
+  let theme =
+    let tf = field d "theme" in
+    if present tf then
+      Option.value (Map_theme.of_string (to_string tf)) ~default:Map_theme.General
+    else st.theme
+  in
   if dpr <>. st.ms.dpr || ah <> st.ms.ah then begin
     (* Every width changes: everything placed is dropped. *)
     st.ms.dpr <- dpr;
     st.ms.ah <- ah;
+    st.theme <- theme;
     st.ms.font <- "";
     st.ms.tracking <- nan;
     Array.fill st.ms.font_cache 0 (Array.length st.ms.font_cache) "";
     Pair_tbl.reset st.ms.widths;
     Pair_tbl.reset st.ms.widths_old;
+    st.img_queue <- [];
+    st.job <- None;
+    st.prep <- None;
+    st.shown <- None;
+    st.last_own <- None;
+    st.last_pois <- None;
+    drop_chunks st (Int_tbl.create 1)
+  end
+  else if theme != st.theme then begin
+    (* Theme changed: keep decoded label chunks & measured widths, rebuild zooms/chains. *)
+    st.theme <- theme;
     st.img_queue <- [];
     st.job <- None;
     st.prep <- None;
@@ -1811,6 +1831,7 @@ let on_init (d : Js.Unsafe.any) =
       want = [];
       pages_ok = false;
       zoom = 0.;
+      theme = Map_theme.General;
       job = None;
       prep = None;
       last_own = None;

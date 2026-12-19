@@ -16,6 +16,10 @@
              font: 13px ui-sans-serif, sans-serif; background: rgba(255, 255, 255, 0.85); }
   #offline { position: fixed; left: 8px; bottom: 8px; z-index: 1; padding: 4px 6px; display: flex; gap: 6px;
              align-items: center; font: 13px ui-sans-serif, sans-serif; background: rgba(255, 255, 255, 0.85); }
+  #theme { position: fixed; right: 8px; bottom: 8px; z-index: 1; padding: 3px; display: flex; gap: 2px;
+           font: 12px ui-sans-serif, sans-serif; background: rgba(255, 255, 255, 0.85); border-radius: 4px; }
+  #theme button { border: 1px solid #bbb; background: #fff; color: #333; padding: 2px 7px; cursor: pointer; border-radius: 3px; font: inherit; }
+  #theme button.active { background: #2c6bb2; color: #fff; border-color: #2c6bb2; }
 </style>
 </head>
 <body>
@@ -23,7 +27,7 @@
   // ?target=js loads the js_of_ocaml build of the same OCaml code instead of the
   // wasm_of_ocaml one; ?hud=0 hides the overlay (screenshots).
   const params = new URLSearchParams(location.search);
-  if (params.get('hud') === '0') document.head.insertAdjacentHTML('beforeend', '<style>#hud,#routing,#offline{display:none}</style>');
+  if (params.get('hud') === '0') document.head.insertAdjacentHTML('beforeend', '<style>#hud,#routing,#offline,#theme{display:none}</style>');
   const script = document.createElement('script');
   script.src = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';
   document.body.appendChild(script);
