@@ -1220,8 +1220,8 @@ let tune_gc () =
     if Option.is_none (Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_") then begin
       let thresh =
         match mem with
-        | Some m -> min (1 lsl 20) (max (256 lsl 10) (m / 4096))
-        | None -> 1 lsl 20
+        | Some m -> min (8 lsl 20) (max (256 lsl 10) (m / 512))
+        | None -> 8 lsl 20
       in
       ignore (set_mmap_threshold thresh : bool)
     end

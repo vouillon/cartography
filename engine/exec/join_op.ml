@@ -1524,8 +1524,10 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
         in
         Array.unsafe_set part_builders p None;
         Array.unsafe_set pending_rows p 0;
-        if Budget.available () < join_headroom then
-          Store.add_to_disk probes.(p) chunk
+        if Budget.available () < join_headroom then begin
+          Store.spill_destroy probes.(p);
+          Store.add_to_disk_destroy probes.(p) chunk
+        end
         else Store.add_columns probes.(p) chunk
     | _ -> ()
   in
@@ -1773,7 +1775,9 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
            go to disk when the partitions joined at once ([domains] of them, each forced
            in the budget) would not fit beside them. *)
         if Budget.available () < join_headroom then
-          Engine_pool.Pool.iter ~n:parts (fun p -> Store.spill probes.(p));
+          Engine_pool.Pool.iter ~n:parts (fun p ->
+              if parts > 1 then Store.spill_destroy probes.(p)
+              else Store.spill probes.(p));
         Engine_pool.Pool.iter ~n:parts (fun p ->
             ignore (Store.chunk_count probes.(p) : int));
         (* Partitions are independent: schedule largest probe partitions first (LPT) so
@@ -1828,13 +1832,18 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                   let out_buf = ref [] and out_bytes = ref 0 in
                   let flush_out () =
                     if not (List.is_empty !out_buf) then begin
+                      let multi =
+                        match !out_buf with _ :: _ :: _ -> true | _ -> false
+                      in
                       let chunk = concat_chunks out_types (List.rev !out_buf) in
                       let cb = Store.columns_bytes chunk in
                       ignore (Atomic.fetch_and_add total_out_bytes cb : int);
                       out_buf := [];
                       out_bytes := 0;
                       if Budget.available () < join_headroom then
-                        Store.add_to_disk outputs.(p) chunk
+                        if multi then
+                          Store.add_to_disk_destroy outputs.(p) chunk
+                        else Store.add_to_disk outputs.(p) chunk
                       else Store.add_columns outputs.(p) chunk
                     end
                   in
@@ -1871,7 +1880,8 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                             finish = ignore;
                           }
                       in
-                      Store.iter probes.(p) (fun cols ->
+                      (if parts > 1 then Store.iter_seq else Store.iter)
+                        probes.(p) (fun cols ->
                           join.push
                             {
                               Batch.length = Store.columns_length cols;
@@ -1881,7 +1891,8 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                       flush_out ();
                       Store.free probes.(p));
                   if Budget.available () < join_headroom then
-                    Store.spill outputs.(p)));
+                    if parts > 1 then Store.spill_destroy outputs.(p)
+                    else Store.spill outputs.(p)));
         (* If in-memory partition outputs consumed over two-thirds of the budget, spill
            just enough of them (in parallel when several) so [Sort_op.merge_runs] has
            headroom for parallel merging. *)
@@ -1902,10 +1913,10 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
               end
             done;
             let ps = Array.of_list (List.rev !to_spill) in
-            if Array.length ps = 1 then Store.spill outputs.(ps.(0))
+            if Array.length ps = 1 then Store.spill_destroy outputs.(ps.(0))
             else if Array.length ps > 1 then
               Engine_pool.Pool.iter ~n:(Array.length ps) (fun i ->
-                  Store.spill outputs.(ps.(i)))
+                  Store.spill_destroy outputs.(ps.(i)))
         | _ -> ());
         Engine_pool.Pool.iter ~n:parts (fun p ->
             ignore (Store.chunk_count outputs.(p) : int));

@@ -1044,7 +1044,7 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
             ~finally:(fun () -> Scratch.release scratch reserved)
             (fun () ->
               emit_sorted ~batch_size cs (permutation cs keys)
-                (Store.add_to_disk run);
+                (Store.add_to_disk_destroy run);
               ignore (Store.chunk_count run : int);
               run))
     in

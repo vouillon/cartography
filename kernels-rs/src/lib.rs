@@ -82,7 +82,7 @@ thread_local! {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn radix_scatter_buffered_nt_avx2(
+unsafe fn radix_scatter_buffered_nt_avx2<const K32: bool, const I32: bool>(
     sk: &[u64],
     si: &[u32],
     dk: &mut [u64],
@@ -117,12 +117,31 @@ unsafe fn radix_scatter_buffered_nt_avx2(
                     let pos = *cptr;
                     let s = pos & (RADIX_BUF_LEN - 1);
                     if s == 0 {
-                        let kp = bufs.keys.get_unchecked(d).as_ptr() as *const __m256i;
-                        let dp = dkp.add(pos) as *mut __m256i;
-                        _mm256_stream_si256(dp, _mm256_load_si256(kp));
-                        _mm256_stream_si256(dp.add(1), _mm256_load_si256(kp.add(1)));
-                        let ip = bufs.idx.get_unchecked(d).as_ptr() as *const __m256i;
-                        _mm256_stream_si256(dip.add(pos) as *mut __m256i, _mm256_load_si256(ip));
+                        if K32 {
+                            let kp = bufs.keys.get_unchecked(d).as_ptr() as *const __m256i;
+                            let dp = dkp.add(pos) as *mut __m256i;
+                            _mm256_stream_si256(dp, _mm256_load_si256(kp));
+                            _mm256_stream_si256(dp.add(1), _mm256_load_si256(kp.add(1)));
+                        } else {
+                            let kp = bufs.keys.get_unchecked(d).as_ptr() as *const __m128i;
+                            let dp = dkp.add(pos) as *mut __m128i;
+                            _mm_stream_si128(dp, _mm_load_si128(kp));
+                            _mm_stream_si128(dp.add(1), _mm_load_si128(kp.add(1)));
+                            _mm_stream_si128(dp.add(2), _mm_load_si128(kp.add(2)));
+                            _mm_stream_si128(dp.add(3), _mm_load_si128(kp.add(3)));
+                        }
+                        if I32 {
+                            let ip = bufs.idx.get_unchecked(d).as_ptr() as *const __m256i;
+                            _mm256_stream_si256(
+                                dip.add(pos) as *mut __m256i,
+                                _mm256_load_si256(ip),
+                            );
+                        } else {
+                            let ip = bufs.idx.get_unchecked(d).as_ptr() as *const __m128i;
+                            let dp = dip.add(pos) as *mut __m128i;
+                            _mm_stream_si128(dp, _mm_load_si128(ip));
+                            _mm_stream_si128(dp.add(1), _mm_load_si128(ip.add(1)));
+                        }
                         *cptr = pos + RADIX_BUF_LEN;
                     } else {
                         let cnt = RADIX_BUF_LEN - s;
@@ -334,10 +353,27 @@ fn radix_sort(
         if len >= 4096 {
             #[cfg(target_arch = "x86_64")]
             if len >= 131_072
-                && (((dk.as_ptr() as usize) | (di.as_ptr() as usize)) & 31) == 0
+                && (((dk.as_ptr() as usize) | (di.as_ptr() as usize)) & 15) == 0
                 && std::arch::is_x86_feature_detected!("avx2")
             {
-                unsafe { radix_scatter_buffered_nt_avx2(sk, si, dk, di, count, shift) };
+                let k32 = ((dk.as_ptr() as usize) & 31) == 0;
+                let i32 = ((di.as_ptr() as usize) & 31) == 0;
+                unsafe {
+                    match (k32, i32) {
+                        (true, true) => {
+                            radix_scatter_buffered_nt_avx2::<true, true>(sk, si, dk, di, count, shift)
+                        }
+                        (true, false) => {
+                            radix_scatter_buffered_nt_avx2::<true, false>(sk, si, dk, di, count, shift)
+                        }
+                        (false, true) => {
+                            radix_scatter_buffered_nt_avx2::<false, true>(sk, si, dk, di, count, shift)
+                        }
+                        (false, false) => {
+                            radix_scatter_buffered_nt_avx2::<false, false>(sk, si, dk, di, count, shift)
+                        }
+                    }
+                }
             } else {
                 radix_scatter_buffered(sk, si, dk, di, count, shift);
             }
@@ -8618,49 +8654,52 @@ mod item234_tests {
 
     #[test]
     fn test_radix_sort_large_aligned_nt() {
-        // Exercise the 32-byte aligned AVX2 non-temporal scatter path (len >= 131_072).
-        const N: usize = 160_000;
+        // Exercise all 4 (K32, I32) non-temporal scatter paths (32B and 16B-only glibc alignments).
+        const N: usize = 140_000;
         let mut rng = 0x1234_5678_9abc_def0u64;
-        let mut keys = Vec::with_capacity(N + 4);
-        let mut idx = Vec::with_capacity(N + 8);
-        let mut tk = Vec::with_capacity(N + 4);
-        let mut ti = Vec::with_capacity(N + 8);
-        keys.resize(N + 4, 0u64);
-        idx.resize(N + 8, 0u32);
-        tk.resize(N + 4, 0u64);
-        ti.resize(N + 8, 0u32);
-
-        // Slice starting at 32-byte aligned offsets.
-        let k_off = ((32 - (keys.as_ptr() as usize & 31)) & 31) / 8;
-        let i_off = ((32 - (idx.as_ptr() as usize & 31)) & 31) / 4;
-        let tk_off = ((32 - (tk.as_ptr() as usize & 31)) & 31) / 8;
-        let ti_off = ((32 - (ti.as_ptr() as usize & 31)) & 31) / 4;
-
-        let keys_s = &mut keys[k_off..k_off + N];
-        let idx_s = &mut idx[i_off..i_off + N];
-        let tk_s = &mut tk[tk_off..tk_off + N];
-        let ti_s = &mut ti[ti_off..ti_off + N];
-
+        let mut base_keys = Vec::with_capacity(N);
         let mut expected = Vec::with_capacity(N);
         for i in 0..N {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
-            // Mix low-entropy duplicates and full 64-bit spread.
             let k = if (i & 7) == 0 {
                 (rng & 0xff) << 24
             } else {
                 rng
             };
-            keys_s[i] = k;
-            idx_s[i] = i as u32;
+            base_keys.push(k);
             expected.push((k, i as u32));
         }
-
-        radix_sort(keys_s, idx_s, tk_s, ti_s, 64);
         expected.sort_by_key(|&(k, _)| k);
-        for i in 0..N {
-            assert_eq!((keys_s[i], idx_s[i]), expected[i], "mismatch at {i}");
+
+        let mut keys = vec![0u64; N + 8];
+        let mut idx = vec![0u32; N + 16];
+        let mut tk = vec![0u64; N + 8];
+        let mut ti = vec![0u32; N + 16];
+
+        let k_base = ((32 - (keys.as_ptr() as usize & 31)) & 31) / 8;
+        let i_base = ((32 - (idx.as_ptr() as usize & 31)) & 31) / 4;
+        let tk_base = ((32 - (tk.as_ptr() as usize & 31)) & 31) / 8;
+        let ti_base = ((32 - (ti.as_ptr() as usize & 31)) & 31) / 4;
+
+        for &(k_shift, i_shift) in &[(0usize, 0usize), (0, 4), (2, 0), (2, 4)] {
+            let ks = &mut keys[k_base + k_shift..k_base + k_shift + N];
+            let is = &mut idx[i_base + i_shift..i_base + i_shift + N];
+            let tks = &mut tk[tk_base + k_shift..tk_base + k_shift + N];
+            let tis = &mut ti[ti_base + i_shift..ti_base + i_shift + N];
+            ks.copy_from_slice(&base_keys);
+            for (i, slot) in is.iter_mut().enumerate() {
+                *slot = i as u32;
+            }
+            radix_sort(ks, is, tks, tis, 64);
+            for i in 0..N {
+                assert_eq!(
+                    (ks[i], is[i]),
+                    expected[i],
+                    "mismatch at {i} for align shifts ({k_shift},{i_shift})"
+                );
+            }
         }
     }
 

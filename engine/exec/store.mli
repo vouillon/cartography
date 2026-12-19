@@ -30,6 +30,10 @@ val add_to_disk : t -> Column.any array -> unit
 (** Appends a chunk directly to disk (for runs that are written once and read
     later). *)
 
+val add_to_disk_destroy : t -> Column.any array -> unit
+(** Like {!add_to_disk}, but synchronously releases the chunk's backing buffers
+    via {!Column.try_destroy} after writing. Caller must exclusively own [cols]. *)
+
 val types : t -> Type.any array
 
 val length : t -> int
@@ -58,6 +62,10 @@ val resident : t -> int -> bool
 
 val iter : t -> (Column.any array -> unit) -> unit
 
+val iter_seq : t -> (Column.any array -> unit) -> unit
+(** Like {!iter}, but always decodes disk chunks sequentially on the calling
+    domain (avoiding nested pool prefetching when called inside parallel tasks). *)
+
 val to_columns : t -> Column.any array
 (** All the rows, as one chunk in memory (outside the budget). *)
 
@@ -70,6 +78,11 @@ val columns_length : Column.any array -> int
 val spill : t -> unit
 (** Moves the chunks held in memory to the scratch files, releasing their
     reservation. *)
+
+val spill_destroy : t -> unit
+(** Like {!spill}, but synchronously releases every spilled chunk's backing
+    buffers via {!Column.try_destroy} after encoding and writing. Caller must
+    exclusively own all chunks stored in [t]. *)
 
 val advise_before : t -> int -> int ref -> unit
 (** [advise_before t chunk last_byte]: advises the OS ([MADV_DONTNEED]) on

@@ -235,11 +235,14 @@ let spill_trim_counter = Atomic.make 0
 let on_spill_hook : (unit -> unit) Atomic.t = Atomic.make ignore
 let set_on_spill f = Atomic.set on_spill_hook f
 
+let destroy_cols (cols : Column.any array) =
+  Array.iter (fun (Column.Any c) -> Column.try_destroy c) cols
+
 (* Moves the chunks held in memory to disk, freeing their reservation. When several
    pieces are spilled on the calling domain, encodes their pages in parallel across the
    domain pool using a spill-scoped buffer queue and writes them in strict FIFO order,
    dropping each piece reference immediately after writing so its Bigarrays can be freed. *)
-let spill t =
+let spill_impl ~destroy t =
   if not (List.is_empty t.mem) then begin
     let chunks = List.rev t.mem in
     t.mem <- [];
@@ -291,6 +294,7 @@ let spill t =
       else if np = 1 then write_piece t d (Array.unsafe_get pieces 0)
     end
     else List.iter (write_chunk t) chunks;
+    if destroy then List.iter destroy_cols chunks;
     Scratch.release t.scratch t.mem_bytes;
     t.mem_bytes <- 0;
     (* Re-tune GC custom-memory pacing if OCaml heap grew mid-query so dead
@@ -303,6 +307,9 @@ let spill t =
         ignore (malloc_trim () : bool)
     | _ -> ()
   end
+
+let spill t = spill_impl ~destroy:false t
+let spill_destroy t = spill_impl ~destroy:true t
 
 let push_mem t cols bytes n =
   t.mem <- cols :: t.mem;
@@ -335,6 +342,16 @@ let add_to_disk t (cols : Column.any array) =
   if n > 0 then begin
     spill t;
     write_chunk t cols;
+    t.rows <- t.rows + n
+  end
+
+let add_to_disk_destroy t (cols : Column.any array) =
+  if t.closed then invalid_arg "Store.add_to_disk_destroy: closed";
+  let n = columns_length cols in
+  if n > 0 then begin
+    spill t;
+    write_chunk t cols;
+    destroy_cols cols;
     t.rows <- t.rows + n
   end
 
@@ -488,7 +505,7 @@ let advise_before t chunk last_byte =
         | None -> ())
     | _ -> ()
 
-let iter t f =
+let iter_impl ~parallel t f =
   let n = chunk_count t in
   match t.source with
   | Some _ ->
@@ -498,7 +515,7 @@ let iter t f =
   | None ->
       let n_disk = disk_chunks t in
       let window =
-        if Engine_pool.Pool.parallel () && n_disk > 1 then
+        if parallel && Engine_pool.Pool.parallel () && n_disk > 1 then
           let target = min 16 (max 2 (Engine_pool.Pool.domains () / 2)) in
           match Settings.memory () with
           | Some m when m < 32 * disk_chunk_bytes -> 1
@@ -547,6 +564,9 @@ let iter t f =
           f (read t i);
           if i < n_disk then advise_done i
         done
+
+let iter t f = iter_impl ~parallel:true t f
+let iter_seq t f = iter_impl ~parallel:false t f
 
 (* All the rows as one chunk. *)
 let to_columns t =
