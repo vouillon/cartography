@@ -31,6 +31,17 @@
 const NONE: u32 = u32::MAX;
 const FREE: u8 = 0;
 
+// Packed 1-byte per-node state: fits all hot search & reachability flags in L3
+// (~13.5 MB for France vs ~200+ MB across separate side/reach/stamp arrays).
+const SIDE_MASK: u8 = 0b0000_0011; // 0 = FREE, 1 = term 1, 2 = term 2
+const R1_IN: u8 = 0b0000_0100;
+const R1_OUT: u8 = 0b0000_1000;
+const R2_IN: u8 = 0b0001_0000;
+const R2_OUT: u8 = 0b0010_0000;
+const VIS_IN: u8 = 0b0100_0000;
+const VIS_OUT: u8 = 0b1000_0000;
+const VIS_MASK: u8 = VIS_IN | VIS_OUT;
+
 /// A local undirected graph: CSR, sorted, symmetric, no loops.
 pub struct LocalGraph<'a> {
     /// Offsets, length n + 1.
@@ -45,7 +56,12 @@ impl LocalGraph<'_> {
     }
     #[inline]
     fn nb(&self, v: u32) -> &[u32] {
-        &self.head[self.first_out[v as usize] as usize..self.first_out[v as usize + 1] as usize]
+        let i = v as usize;
+        unsafe {
+            let b = *self.first_out.get_unchecked(i) as usize;
+            let e = *self.first_out.get_unchecked(i + 1) as usize;
+            self.head.get_unchecked(b..e)
+        }
     }
 }
 
@@ -64,28 +80,35 @@ pub struct Cut {
 /// sources).
 struct Side {
     term: u8,
-    reach_in: Vec<bool>,
-    reach_out: Vec<bool>,
-    frontier: Vec<u32>,
-    /// Reached (out-state) free nodes not yet made terminals.
-    pending: Vec<u32>,
+    ri_bit: u8,
+    ro_bit: u8,
+    /// Terminal nodes that still have (or recently had) a non-terminal neighbour.
+    boundary: Vec<u32>,
+    /// Free nodes whose `ri_bit` or `ro_bit` is currently set (each at most once).
+    /// After `assimilate`, every remaining entry is a frontier node (`ri` set, `ro` clear).
+    reached: Vec<u32>,
+    /// Number of terminals belonging to this side.
+    term_count: usize,
     /// Nodes whose out-state is reachable (terminals included).
     count: usize,
     dirty: bool,
+    boundary_dirty: bool,
     /// Projection key: smaller is closer to this side's end.
     key_flip: bool,
 }
 
 impl Side {
-    fn new(term: u8, n: usize, key_flip: bool) -> Self {
+    fn new(term: u8, ri_bit: u8, ro_bit: u8, key_flip: bool) -> Self {
         Side {
             term,
-            reach_in: vec![false; n],
-            reach_out: vec![false; n],
-            frontier: Vec::new(),
-            pending: Vec::new(),
+            ri_bit,
+            ro_bit,
+            boundary: Vec::new(),
+            reached: Vec::new(),
+            term_count: 0,
             count: 0,
             dirty: false,
+            boundary_dirty: false,
             key_flip,
         }
     }
@@ -95,7 +118,7 @@ impl Side {
 pub struct FlowCutter<'g> {
     g: &'g LocalGraph<'g>,
     n: usize,
-    side: Vec<u8>,
+    flags: Vec<u8>,
     join: Vec<u32>,
     flow_in: Vec<u32>,
     flow_out: Vec<u32>,
@@ -103,10 +126,8 @@ pub struct FlowCutter<'g> {
     /// The side currently in the source role, and the other.
     act: Side,
     oth: Side,
-    // Search scratch: per state stamps and predecessors (state = 2 v + out).
-    stamp: Vec<u32>,
-    pred: Vec<u32>,
-    cur_stamp: u32,
+    // Search scratch: explicit DFS path stack (state, next_edge_idx) and visited states.
+    dfs_stack: Vec<(u32, u32)>,
     queue: Vec<u32>,
     visited: Vec<u32>,
     pos: Vec<u32>,
@@ -142,16 +163,14 @@ impl<'g> FlowCutter<'g> {
         FlowCutter {
             g,
             n,
-            side: vec![FREE; n],
+            flags: vec![0; n],
             join: vec![0; n],
             flow_in: vec![NONE; n],
             flow_out: vec![NONE; n],
             flow: 0,
-            act: Side::new(1, n, false),
-            oth: Side::new(2, n, true),
-            stamp: vec![0; 2 * n],
-            pred: vec![NONE; 2 * n],
-            cur_stamp: 0,
+            act: Side::new(1, R1_IN, R1_OUT, false),
+            oth: Side::new(2, R2_IN, R2_OUT, true),
+            dfs_stack: Vec::new(),
             queue: Vec::new(),
             visited: Vec::new(),
             pos: vec![0; n],
@@ -160,18 +179,18 @@ impl<'g> FlowCutter<'g> {
     }
 
     fn reset(&mut self) {
-        self.side.fill(FREE);
+        self.flags.fill(0);
         self.join.fill(0);
         self.flow_in.fill(NONE);
         self.flow_out.fill(NONE);
         self.flow = 0;
         for s in [&mut self.act, &mut self.oth] {
-            s.reach_in.fill(false);
-            s.reach_out.fill(false);
-            s.frontier.clear();
-            s.pending.clear();
+            s.boundary.clear();
+            s.reached.clear();
+            s.term_count = 0;
             s.count = 0;
             s.dirty = false;
+            s.boundary_dirty = false;
         }
         if self.act.term != 1 {
             self.swap_roles();
@@ -184,209 +203,523 @@ impl<'g> FlowCutter<'g> {
         std::mem::swap(&mut self.flow_in, &mut self.flow_out);
     }
 
+    #[inline(always)]
     fn key(&self, side: &Side, v: u32) -> u32 {
+        let p = unsafe { *self.pos.get_unchecked(v as usize) };
         if side.key_flip {
-            (self.n as u32 - 1) - self.pos[v as usize]
+            (self.n as u32 - 1) - p
         } else {
-            self.pos[v as usize]
+            p
         }
     }
 
-    /// Search in the residual network (active side as source)
-    /// from the out-states of `starts`, skipping states already known
-    /// reachable. Returns the state of the other side's terminal reached, if
-    /// any; the states visited are in `self.visited`.
-    fn search(&mut self, starts: &[u32]) -> Option<u32> {
-        self.cur_stamp = self.cur_stamp.wrapping_add(1);
-        if self.cur_stamp == 0 {
-            self.stamp.fill(0);
-            self.cur_stamp = 1;
-        }
-        let st = self.cur_stamp;
-        self.queue.clear();
-        self.visited.clear();
-        for &s in starts {
-            let o = 2 * s + 1;
-            if self.stamp[o as usize] != st {
-                self.stamp[o as usize] = st;
-                self.pred[o as usize] = NONE;
-                self.queue.push(o);
-            }
-        }
-        self.stats[0] += 1;
-        // Depth first: any augmenting path will do (the reachable set at
-        // maximum flow does not depend on which paths were used), and a deep
-        // search reaches the other side sooner than a breadth-first one.
-        while let Some(s) = self.queue.pop() {
-            self.stats[1] += 1;
-            self.visited.push(s);
-            let v = (s / 2) as usize;
-            if s & 1 == 1 {
-                // out-state: to the in-state of every neighbour.
-                let (b, e) = (
-                    self.g.first_out[v] as usize,
-                    self.g.first_out[v + 1] as usize,
-                );
-                for i in b..e {
-                    let w = self.g.head[i];
-                    if let Some(t) = self.visit(2 * w, s, st) {
-                        return Some(t);
-                    }
-                }
-                // Reverse node arc when v carries flow.
-                if self.side[v] == FREE && self.flow_in[v] != NONE {
-                    if let Some(t) = self.visit(2 * v as u32, s, st) {
-                        return Some(t);
-                    }
-                }
-            } else {
-                // in-state of a free node: through it if it is free of flow,
-                // else back along the edge that brings its flow.
-                let f = self.flow_in[v];
-                let t = if f == NONE {
-                    2 * v as u32 + 1
-                } else {
-                    2 * f + 1
-                };
-                if let Some(t) = self.visit(t, s, st) {
-                    return Some(t);
-                }
-            }
-        }
-        None
-    }
-
+    /// Clears `VIS_IN | VIS_OUT` bits set during DFS.
     #[inline]
-    fn visit(&mut self, t: u32, from: u32, st: u32) -> Option<u32> {
-        let ti = t as usize;
-        let w = ti / 2;
-        let side = self.side[w];
-        if side == self.oth.term {
-            self.stamp[ti] = st;
-            self.pred[ti] = from;
-            return Some(t);
+    fn clear_vis(&mut self) {
+        let flags = self.flags.as_mut_ptr();
+        for &s in &self.visited {
+            unsafe {
+                *flags.add((s >> 1) as usize) &= !VIS_MASK;
+            }
         }
-        if side != FREE || self.stamp[ti] == st {
-            return None;
-        }
-        let known = if t & 1 == 1 {
-            self.act.reach_out[w]
-        } else {
-            self.act.reach_in[w]
-        };
-        if known {
-            return None;
-        }
-        self.stamp[ti] = st;
-        self.pred[ti] = from;
-        self.queue.push(t);
-        None
     }
 
-    /// Augments along the path ending at sink in-state `t`.
-    fn augment(&mut self, t: u32) {
-        // Collect the path (from the sink back), then apply forward.
-        let mut path = std::mem::take(&mut self.queue);
-        path.clear();
-        let mut s = t;
-        while s != NONE {
-            path.push(s);
-            s = self.pred[s as usize];
-        }
-        path.reverse();
-        for w in path.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            let (u, v) = (a / 2, b / 2);
-            match (a & 1, b & 1) {
-                (1, 0) if u != v => {
-                    // edge u -> v forward
-                    if self.side[u as usize] == FREE {
-                        self.flow_out[u as usize] = v;
+    /// Augments along the current `dfs_stack` ending at `sink_t` and marks all
+    /// intermediate free vertices dead (`VIS_IN | VIS_OUT`) for the rest of the
+    /// current multi-path DFS pass.
+    #[inline]
+    fn augment_stack(&mut self, sink_t: u32) {
+        let flags = self.flags.as_ptr();
+        let flow_in = self.flow_in.as_mut_ptr();
+        let flow_out = self.flow_out.as_mut_ptr();
+        let len = self.dfs_stack.len();
+        let mut prev = unsafe { self.dfs_stack.get_unchecked(0).0 };
+        for idx in 1..=len {
+            let cur = if idx < len {
+                unsafe { self.dfs_stack.get_unchecked(idx).0 }
+            } else {
+                sink_t
+            };
+            let u = prev >> 1;
+            let v = cur >> 1;
+            if (prev & 1) == 1 {
+                if (cur & 1) == 1 || u != v {
+                    // Forward edge u_out -> v_in (and when cur & 1 == 1, straight
+                    // through flow-free v_in -> v_out).
+                    if (unsafe { *flags.add(u as usize) } & SIDE_MASK) == FREE {
+                        unsafe { *flow_out.add(u as usize) = v };
                     }
-                    if self.side[v as usize] == FREE {
-                        self.flow_in[v as usize] = u;
+                    if (unsafe { *flags.add(v as usize) } & SIDE_MASK) == FREE {
+                        unsafe { *flow_in.add(v as usize) = u };
+                    }
+                } else {
+                    // Reverse node arc v_out -> v_in: v loses its flow path.
+                    unsafe {
+                        *flow_in.add(v as usize) = NONE;
+                        *flow_out.add(v as usize) = NONE;
                     }
                 }
-                (1, 0) => {
-                    // reverse node arc: v loses its path
-                    self.flow_in[v as usize] = NONE;
-                    self.flow_out[v as usize] = NONE;
-                }
-                _ => {} // node forward, or edge reverse
             }
+            prev = cur;
         }
         self.flow += 1;
-        self.queue = path;
+        self.oth.dirty = true;
+        let flags_mut = self.flags.as_mut_ptr();
+        for idx in 1..len {
+            let v = (unsafe { self.dfs_stack.get_unchecked(idx).0 } >> 1) as usize;
+            unsafe {
+                *flags_mut.add(v) |= VIS_MASK;
+            }
+        }
     }
 
     /// Commits the states of the last (failed) search as reachable.
     fn commit(&mut self) {
+        let ri = self.act.ri_bit;
+        let ro = self.act.ro_bit;
+        let rmask = ri | ro;
+        let flags = self.flags.as_mut_ptr();
         for i in 0..self.visited.len() {
-            let s = self.visited[i];
-            let v = (s / 2) as usize;
+            let s = unsafe { *self.visited.get_unchecked(i) };
+            let v = (s >> 1) as usize;
+            let f = unsafe { *flags.add(v) };
+            if (f & SIDE_MASK) != FREE {
+                continue;
+            }
             if s & 1 == 1 {
-                if !self.act.reach_out[v] {
-                    self.act.reach_out[v] = true;
+                if (f & ro) == 0 {
+                    if (f & ri) == 0 {
+                        self.act.reached.push(v as u32);
+                    }
+                    unsafe {
+                        *flags.add(v) = f | rmask;
+                    }
                     self.act.count += 1;
-                    if self.side[v] == FREE {
-                        self.act.pending.push(v as u32);
+                } else if (f & ri) == 0 {
+                    unsafe {
+                        *flags.add(v) = f | ri;
                     }
                 }
-                self.act.reach_in[v] = true;
-            } else {
-                self.act.reach_in[v] = true;
-            }
-        }
-        for i in 0..self.visited.len() {
-            let s = self.visited[i];
-            if s & 1 == 0 && !self.act.reach_out[(s / 2) as usize] {
-                self.act.frontier.push(s / 2);
+            } else if (f & ri) == 0 {
+                if (f & ro) == 0 {
+                    self.act.reached.push(v as u32);
+                }
+                unsafe {
+                    *flags.add(v) = f | ri;
+                }
             }
         }
     }
 
-    /// Makes the reachable set of the active side its terminals.
+    /// Makes the reachable (`ro`) set of the active side its terminals,
+    /// compacting `act.reached` in place to hold only the remaining frontier.
     fn assimilate(&mut self, time: u32) {
         let term = self.act.term;
-        for i in 0..self.act.pending.len() {
-            let v = self.act.pending[i] as usize;
-            if self.side[v] == FREE && self.act.reach_out[v] {
-                self.side[v] = term;
-                self.join[v] = time;
+        let clear = !(SIDE_MASK | self.act.ri_bit | self.act.ro_bit);
+        let ro = self.act.ro_bit;
+        let mut keep = 0usize;
+        let mut added = false;
+        let len = self.act.reached.len();
+        for i in 0..len {
+            let v = unsafe { *self.act.reached.get_unchecked(i) };
+            let vi = v as usize;
+            let f = unsafe { *self.flags.get_unchecked(vi) };
+            if (f & SIDE_MASK) != FREE {
+                continue;
+            }
+            if (f & ro) != 0 {
+                unsafe {
+                    *self.flags.get_unchecked_mut(vi) = (f & clear) | term;
+                    *self.join.get_unchecked_mut(vi) = time;
+                }
+                self.act.term_count += 1;
+                self.act.boundary.push(v);
+                added = true;
+            } else {
+                unsafe { *self.act.reached.get_unchecked_mut(keep) = v };
+                keep += 1;
             }
         }
-        self.act.pending.clear();
+        self.act.reached.truncate(keep);
+        if added {
+            self.act.boundary_dirty = true;
+        }
     }
 
-    /// Maximum flow from the active terminals, then their reachable set.
-    fn saturate_from_all(&mut self) {
-        self.stats[2] += 1;
-        let term = self.act.term;
-        let starts: Vec<u32> = (0..self.n as u32)
-            .filter(|&v| {
-                self.side[v as usize] == term
-                    && self.g.nb(v).iter().any(|&w| self.side[w as usize] != term)
-            })
-            .collect();
-        self.act.reach_in.fill(false);
-        self.act.reach_out.fill(false);
-        self.act.frontier.clear();
-        self.act.pending.clear();
-        self.act.count = 0;
-        for v in 0..self.n {
-            if self.side[v] == term {
-                self.act.reach_in[v] = true;
-                self.act.reach_out[v] = true;
-                self.act.count += 1;
+    /// Clears the active side's reachability bits in O(|reached|) and prunes
+    /// interior nodes from `act.boundary` if new terminals were added.
+    fn clear_active_reach_and_prune_boundary(&mut self) {
+        let clear = !(self.act.ri_bit | self.act.ro_bit);
+        let flags = self.flags.as_mut_ptr();
+        for &v in &self.act.reached {
+            unsafe {
+                *flags.add(v as usize) &= clear;
             }
         }
-        // The search starts from the terminals' out-states even though they
-        // are marked (marks only stop the search at targets).
-        while let Some(t) = self.search(&starts) {
-            self.augment(t);
-            self.oth.dirty = true;
+        self.act.reached.clear();
+        self.act.count = self.act.term_count;
+        if self.act.boundary_dirty {
+            let term = self.act.term;
+            let g = self.g;
+            let flags_ref = &self.flags;
+            self.act.boundary.retain(|&v| {
+                g.nb(v)
+                    .iter()
+                    .any(|&w| (unsafe { *flags_ref.get_unchecked(w as usize) } & SIDE_MASK) != term)
+            });
+            self.act.boundary_dirty = false;
         }
-        self.commit();
+    }
+
+    /// Multi-path residual DFS from `starts` (skipping states already marked
+    /// reachable for `act`), augmenting all vertex-disjoint paths found in each
+    /// O(n + m) pass without resetting `VIS`, then committing the final failed
+    /// pass directly.
+    ///
+    /// At low-degree branch points (`deg <= 8` with `>= 2` unvisited neighbours),
+    /// chooses the neighbour closest to the sink along the inertial projection
+    /// (`pos[w] ^ flip_mask`) so augmenting paths stay short and parallel rather
+    /// than snaking across the 2D graph.
+    fn saturate_from(&mut self, starts: &[u32]) {
+        let oth_term = self.oth.term;
+        let in_reject = SIDE_MASK | self.act.ri_bit | VIS_IN;
+        let out_reject = SIDE_MASK | self.act.ro_bit | VIS_OUT;
+        let flip_mask = if self.act.key_flip { u32::MAX } else { 0 };
+        let first_out = self.g.first_out.as_ptr();
+        let head = self.g.head.as_ptr();
+        let pos = self.pos.as_ptr();
+        let single_start = starts.len() == 1;
+        loop {
+            self.visited.clear();
+            self.stats[0] += 1;
+            let mut augmented = 0u32;
+            let mut states_visited = 0u64;
+            for &start_v in starts {
+                let start_b = unsafe { *first_out.add(start_v as usize) };
+                self.dfs_stack.clear();
+                self.dfs_stack.push(((start_v << 1) | 1, start_b));
+                while let Some(&(s, mut edge_i)) = self.dfs_stack.last() {
+                    if (s & 1) == 0 {
+                        // Passive in-state breadcrumb for augment_stack.
+                        self.dfs_stack.pop();
+                        continue;
+                    }
+                    let v = (s >> 1) as usize;
+                    let b = unsafe { *first_out.add(v) };
+                    let e = unsafe { *first_out.add(v + 1) };
+                    let flags = self.flags.as_mut_ptr();
+                    let flow_in = self.flow_in.as_ptr();
+                    let mut pushed = false;
+                    let mut sink_t: Option<u32> = None;
+                    if edge_i < e && (e - b) <= 8 {
+                        // Guided selection on low-degree vertices: check for an
+                        // immediate sink, else pick the unvisited neighbour
+                        // closest to the sink side.
+                        let mut best_w = 0u32;
+                        let mut best_key = 0u32;
+                        let mut cands = 0u32;
+                        for i in b..e {
+                            let w = unsafe { *head.add(i as usize) };
+                            let fw = unsafe { *flags.add(w as usize) };
+                            if (fw & in_reject) == 0 {
+                                if cands == 0 {
+                                    best_w = w;
+                                    cands = 1;
+                                } else {
+                                    if cands == 1 {
+                                        best_key =
+                                            unsafe { *pos.add(best_w as usize) } ^ flip_mask;
+                                    }
+                                    let k = unsafe { *pos.add(w as usize) } ^ flip_mask;
+                                    if k > best_key {
+                                        best_key = k;
+                                        best_w = w;
+                                    }
+                                    cands += 1;
+                                }
+                            } else if (fw & SIDE_MASK) == oth_term {
+                                sink_t = Some(w << 1);
+                                break;
+                            }
+                        }
+                        if sink_t.is_none() {
+                            if cands > 0 {
+                                let w = best_w;
+                                let wi = w as usize;
+                                let fw = unsafe { *flags.add(wi) };
+                                states_visited += 1;
+                                let f = unsafe { *flow_in.add(wi) };
+                                if f == NONE {
+                                    if (fw & out_reject) == 0 {
+                                        unsafe { *flags.add(wi) = fw | VIS_IN | VIS_OUT };
+                                        let wo = (w << 1) | 1;
+                                        self.visited.push(wo);
+                                        self.dfs_stack.push((wo, unsafe { *first_out.add(wi) }));
+                                        pushed = true;
+                                    } else {
+                                        unsafe { *flags.add(wi) = fw | VIS_IN };
+                                        self.visited.push(w << 1);
+                                        pushed = true; // Re-scan v for remaining candidates.
+                                    }
+                                } else {
+                                    unsafe { *flags.add(wi) = fw | VIS_IN };
+                                    self.visited.push(w << 1);
+                                    let fi = f as usize;
+                                    let ff = unsafe { *flags.add(fi) };
+                                    if (ff & out_reject) == 0 {
+                                        unsafe { *flags.add(fi) = ff | VIS_OUT };
+                                        let uo = (f << 1) | 1;
+                                        self.visited.push(uo);
+                                        self.dfs_stack.push((w << 1, u32::MAX));
+                                        self.dfs_stack.push((uo, unsafe { *first_out.add(fi) }));
+                                        pushed = true;
+                                    } else if (ff & SIDE_MASK) == oth_term {
+                                        self.dfs_stack.push((w << 1, u32::MAX));
+                                        sink_t = Some((f << 1) | 1);
+                                    } else {
+                                        pushed = true; // Re-scan v for remaining candidates.
+                                    }
+                                }
+                            } else {
+                                edge_i = e;
+                            }
+                        }
+                    } else {
+                        while edge_i < e {
+                            let w = unsafe { *head.add(edge_i as usize) };
+                            edge_i += 1;
+                            let wi = w as usize;
+                            let fw = unsafe { *flags.add(wi) };
+                            if (fw & in_reject) == 0 {
+                                states_visited += 1;
+                                let f = unsafe { *flow_in.add(wi) };
+                                if f == NONE {
+                                    if (fw & out_reject) == 0 {
+                                        unsafe { *flags.add(wi) = fw | VIS_IN | VIS_OUT };
+                                        let wo = (w << 1) | 1;
+                                        self.visited.push(wo);
+                                        unsafe {
+                                            self.dfs_stack.last_mut().unwrap_unchecked().1 = edge_i;
+                                        }
+                                        self.dfs_stack.push((wo, unsafe { *first_out.add(wi) }));
+                                        pushed = true;
+                                        break;
+                                    } else {
+                                        unsafe { *flags.add(wi) = fw | VIS_IN };
+                                        self.visited.push(w << 1);
+                                    }
+                                } else {
+                                    unsafe { *flags.add(wi) = fw | VIS_IN };
+                                    self.visited.push(w << 1);
+                                    let fi = f as usize;
+                                    let ff = unsafe { *flags.add(fi) };
+                                    if (ff & out_reject) == 0 {
+                                        unsafe { *flags.add(fi) = ff | VIS_OUT };
+                                        let uo = (f << 1) | 1;
+                                        self.visited.push(uo);
+                                        unsafe {
+                                            self.dfs_stack.last_mut().unwrap_unchecked().1 = edge_i;
+                                        }
+                                        self.dfs_stack.push((w << 1, u32::MAX));
+                                        self.dfs_stack.push((uo, unsafe { *first_out.add(fi) }));
+                                        pushed = true;
+                                        break;
+                                    } else if (ff & SIDE_MASK) == oth_term {
+                                        unsafe {
+                                            self.dfs_stack.last_mut().unwrap_unchecked().1 = edge_i;
+                                        }
+                                        self.dfs_stack.push((w << 1, u32::MAX));
+                                        sink_t = Some((f << 1) | 1);
+                                        break;
+                                    }
+                                }
+                            } else if (fw & SIDE_MASK) == oth_term {
+                                unsafe {
+                                    self.dfs_stack.last_mut().unwrap_unchecked().1 = edge_i;
+                                }
+                                sink_t = Some(w << 1);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(t) = sink_t {
+                        self.augment_stack(t);
+                        augmented += 1;
+                        if single_start {
+                            break;
+                        }
+                        self.dfs_stack.truncate(1);
+                        continue;
+                    }
+                    if pushed {
+                        continue;
+                    }
+                    // All outgoing edges tried; try reverse node arc v_out -> v_in once.
+                    if edge_i == e {
+                        unsafe { self.dfs_stack.last_mut().unwrap_unchecked().1 = u32::MAX };
+                        let fv = unsafe { *flags.add(v) };
+                        if (fv & in_reject) == 0 {
+                            let f = unsafe { *flow_in.add(v) };
+                            if f != NONE {
+                                states_visited += 1;
+                                unsafe { *flags.add(v) = fv | VIS_IN };
+                                self.visited.push((v as u32) << 1);
+                                let fi = f as usize;
+                                let ff = unsafe { *flags.add(fi) };
+                                if (ff & out_reject) == 0 {
+                                    unsafe { *flags.add(fi) = ff | VIS_OUT };
+                                    let uo = (f << 1) | 1;
+                                    self.visited.push(uo);
+                                    self.dfs_stack.push(((v as u32) << 1, u32::MAX));
+                                    self.dfs_stack.push((uo, unsafe { *first_out.add(fi) }));
+                                    continue;
+                                } else if (ff & SIDE_MASK) == oth_term {
+                                    self.dfs_stack.push(((v as u32) << 1, u32::MAX));
+                                    self.augment_stack((f << 1) | 1);
+                                    augmented += 1;
+                                    if single_start {
+                                        break;
+                                    }
+                                    self.dfs_stack.truncate(1);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    self.dfs_stack.pop();
+                }
+            }
+            self.stats[1] += states_visited;
+            self.clear_vis();
+            if augmented == 0 {
+                self.commit();
+                return;
+            }
+        }
+    }
+
+    /// Maximum flow from all active terminals, then commits their reachable set.
+    fn saturate_from_all(&mut self) {
+        self.stats[2] += 1;
+        self.clear_active_reach_and_prune_boundary();
+        self.act.boundary.sort_unstable();
+        self.act.boundary.dedup();
+        let starts = std::mem::take(&mut self.act.boundary);
+        self.saturate_from(&starts);
+        self.act.boundary = starts;
+        self.act.dirty = false;
+    }
+
+    /// Traverses the active side's residual network from `self.queue` when the
+    /// flow is already maximum (no augmenting path exists): zero `visited`,
+    /// zero `VIS` cleanup, direct `in -> out` stepping.
+    fn traverse_reach_max_flow(&mut self) {
+        let ri = self.act.ri_bit;
+        let ro = self.act.ro_bit;
+        let oth_term = self.oth.term;
+        let in_mask = SIDE_MASK | ri;
+        let out_mask = SIDE_MASK | ro;
+        let flags = self.flags.as_mut_ptr();
+        let first_out = self.g.first_out.as_ptr();
+        let head = self.g.head.as_ptr();
+        let flow_in = self.flow_in.as_ptr();
+        let mut states = 0u64;
+        while let Some(v) = self.queue.pop() {
+            states += 1;
+            let vi = v as usize;
+            let b = unsafe { *first_out.add(vi) } as usize;
+            let e = unsafe { *first_out.add(vi + 1) } as usize;
+            for i in b..e {
+                let w = unsafe { *head.add(i) };
+                let wi = w as usize;
+                let fw = unsafe { *flags.add(wi) };
+                debug_assert_ne!(fw & SIDE_MASK, oth_term);
+                if (fw & in_mask) == 0 {
+                    states += 1;
+                    let f = unsafe { *flow_in.add(wi) };
+                    if f == NONE {
+                        if (fw & ro) == 0 {
+                            self.act.reached.push(w);
+                            unsafe {
+                                *flags.add(wi) = fw | ri | ro;
+                            }
+                            self.act.count += 1;
+                            self.queue.push(w);
+                        } else {
+                            unsafe {
+                                *flags.add(wi) = fw | ri;
+                            }
+                        }
+                    } else {
+                        if (fw & ro) == 0 {
+                            self.act.reached.push(w);
+                        }
+                        unsafe {
+                            *flags.add(wi) = fw | ri;
+                        }
+                        let fi = f as usize;
+                        let ff = unsafe { *flags.add(fi) };
+                        debug_assert_ne!(ff & SIDE_MASK, oth_term);
+                        if (ff & out_mask) == 0 {
+                            if (ff & ri) == 0 {
+                                self.act.reached.push(f);
+                            }
+                            unsafe {
+                                *flags.add(fi) = ff | ro;
+                            }
+                            self.act.count += 1;
+                            self.queue.push(f);
+                        }
+                    }
+                }
+            }
+            // Reverse node arc when v is free, carries flow, and v_in not yet reached.
+            let fv = unsafe { *flags.add(vi) };
+            if (fv & in_mask) == 0 {
+                let f = unsafe { *flow_in.add(vi) };
+                if f != NONE {
+                    states += 1;
+                    unsafe {
+                        *flags.add(vi) = fv | ri;
+                    }
+                    let fi = f as usize;
+                    let ff = unsafe { *flags.add(fi) };
+                    debug_assert_ne!(ff & SIDE_MASK, oth_term);
+                    if (ff & out_mask) == 0 {
+                        if (ff & ri) == 0 {
+                            self.act.reached.push(f);
+                        }
+                        unsafe {
+                            *flags.add(fi) = ff | ro;
+                        }
+                        self.act.count += 1;
+                        self.queue.push(f);
+                    }
+                }
+            }
+        }
+        self.stats[1] += states;
+    }
+
+    /// Incrementally extends the active side's reachable set from a newly pierced
+    /// non-augmenting terminal `x` (where `oth.reach_in[x] == false`, so no
+    /// augmenting path can exist).
+    fn extend_reachability_from(&mut self, x: u32) {
+        self.stats[0] += 1;
+        self.queue.clear();
+        self.queue.push(x);
+        self.traverse_reach_max_flow();
+    }
+
+    /// Recomputes the active side's reachable set when the flow is already
+    /// maximum (no augmenting path exists).
+    fn recompute_reachability_max_flow(&mut self) {
+        self.stats[2] += 1;
+        self.stats[0] += 1;
+        self.clear_active_reach_and_prune_boundary();
+        self.queue.clear();
+        self.queue.extend_from_slice(&self.act.boundary);
+        self.traverse_reach_max_flow();
         self.act.dirty = false;
     }
 
@@ -394,7 +727,11 @@ impl<'g> FlowCutter<'g> {
     fn refresh_other(&mut self) {
         if self.oth.dirty {
             self.swap_roles();
-            self.saturate_from_all();
+            if self.oth.dirty {
+                self.saturate_from_all();
+            } else {
+                self.recompute_reachability_max_flow();
+            }
             self.swap_roles();
         }
     }
@@ -407,26 +744,36 @@ impl<'g> FlowCutter<'g> {
 
     /// A node to pierce on the active side: a frontier node not adjacent to
     /// the other terminals; non-augmenting first, then by inertial key.
-    fn pick(&mut self) -> Option<u32> {
+    /// Returns `(node, may_augment)`.
+    ///
+    /// Precondition: `assimilate` has just run on `act`, so `act.reached`
+    /// contains exactly the unique frontier nodes (`FREE`, `ri` set, `ro` clear).
+    fn pick(&mut self) -> Option<(u32, bool)> {
         self.refresh_other();
         let oterm = self.oth.term;
+        let ori = self.oth.ri_bit;
+        let ari = self.act.ri_bit;
+        let check = SIDE_MASK | ari | self.act.ro_bit;
         let mut pick: Option<(bool, u32, u32)> = None;
-        let mut fr = std::mem::take(&mut self.act.frontier);
-        fr.retain(|&v| self.side[v as usize] == FREE && !self.act.reach_out[v as usize]);
-        fr.sort_unstable();
-        fr.dedup();
-        for &v in &fr {
-            if self.g.nb(v).iter().any(|&w| self.side[w as usize] == oterm) {
+        for i in 0..self.act.reached.len() {
+            let v = unsafe { *self.act.reached.get_unchecked(i) };
+            let fv = unsafe { *self.flags.get_unchecked(v as usize) };
+            debug_assert_eq!(fv & check, ari);
+            if self
+                .g
+                .nb(v)
+                .iter()
+                .any(|&w| (unsafe { *self.flags.get_unchecked(w as usize) } & SIDE_MASK) == oterm)
+            {
                 continue;
             }
-            let aug = self.oth.reach_in[v as usize];
+            let aug = (fv & ori) != 0;
             let c = (aug, self.key(&self.act, v), v);
             if pick.is_none_or(|p| c < p) {
                 pick = Some(c);
             }
         }
-        self.act.frontier = fr;
-        pick.map(|p| p.2)
+        pick.map(|p| (p.2, p.0))
     }
 
     /// Runs one direction. `order` is the inertial order (local ids).
@@ -438,21 +785,51 @@ impl<'g> FlowCutter<'g> {
         }
         self.reset();
         for (i, &v) in order.iter().enumerate() {
-            self.pos[v as usize] = i as u32;
+            unsafe { *self.pos.get_unchecked_mut(v as usize) = i as u32 };
         }
         let k = init.clamp(1, n / 3);
         for &v in &order[..k] {
-            self.side[v as usize] = 1;
+            unsafe { *self.flags.get_unchecked_mut(v as usize) = 1 };
         }
+        self.act.term_count = k;
         // Sinks: the last k, minus those adjacent to a source (an edge
         // between terminals would carry unbounded flow).
+        let mut oth_k = 0usize;
         for &v in &order[n - k..] {
-            if self.g.nb(v).iter().all(|&w| self.side[w as usize] != 1) {
-                self.side[v as usize] = 2;
+            if self
+                .g
+                .nb(v)
+                .iter()
+                .all(|&w| (unsafe { *self.flags.get_unchecked(w as usize) } & SIDE_MASK) != 1)
+            {
+                unsafe { *self.flags.get_unchecked_mut(v as usize) = 2 };
+                oth_k += 1;
             }
         }
-        if !(0..n).any(|v| self.side[v] == 2) {
+        if oth_k == 0 {
             return None;
+        }
+        self.oth.term_count = oth_k;
+        for &v in &order[..k] {
+            if self
+                .g
+                .nb(v)
+                .iter()
+                .any(|&w| (unsafe { *self.flags.get_unchecked(w as usize) } & SIDE_MASK) != 1)
+            {
+                self.act.boundary.push(v);
+            }
+        }
+        for &v in &order[n - k..] {
+            if (unsafe { *self.flags.get_unchecked(v as usize) } & SIDE_MASK) == 2
+                && self
+                    .g
+                    .nb(v)
+                    .iter()
+                    .any(|&w| (unsafe { *self.flags.get_unchecked(w as usize) } & SIDE_MASK) != 2)
+            {
+                self.oth.boundary.push(v);
+            }
         }
         self.act.dirty = true;
         self.oth.dirty = true;
@@ -488,62 +865,64 @@ impl<'g> FlowCutter<'g> {
                 break;
             }
             // Pierce the smaller side, else the other one.
-            let x = match self.pick() {
-                Some(x) => x,
+            let (x, may_aug) = match self.pick() {
+                Some(p) => p,
                 None => {
                     self.swap_roles();
                     self.refresh_active();
                     self.assimilate(time);
                     match self.pick() {
-                        Some(x) => x,
+                        Some(p) => p,
                         None => break,
                     }
                 }
             };
             self.stats[3] += 1;
-            self.side[x as usize] = self.act.term;
-            self.join[x as usize] = time + 1;
-            if !self.act.reach_out[x as usize] {
+            let xi = x as usize;
+            let fx = unsafe { *self.flags.get_unchecked(xi) };
+            let clear = !(SIDE_MASK | self.act.ri_bit | self.act.ro_bit);
+            unsafe {
+                *self.flags.get_unchecked_mut(xi) = (fx & clear) | self.act.term;
+                *self.join.get_unchecked_mut(xi) = time + 1;
+            }
+            self.act.term_count += 1;
+            self.act.boundary.push(x);
+            self.act.boundary_dirty = true;
+            if (fx & self.act.ro_bit) == 0 {
                 self.act.count += 1;
             }
-            self.act.reach_in[x as usize] = true;
-            self.act.reach_out[x as usize] = true;
-            loop {
-                match self.search(&[x]) {
-                    Some(t) => {
-                        self.augment(t);
-                        self.oth.dirty = true;
-                    }
-                    None => {
-                        self.commit();
-                        break;
-                    }
-                }
+            if !may_aug {
+                self.extend_reachability_from(x);
+            } else {
+                self.saturate_from(&[x]);
             }
         }
         let bb = best?;
         // Rebuild: the side is the terminals of `bb.term` joined by `bb.time`.
-        let in_a = |v: usize| self.side[v] == bb.term && self.join[v] <= bb.time;
+        // Reuse VIS_IN (side A) and VIS_OUT (sep) bits in `flags` (both 0 after search).
         let mut cut = Cut::default();
-        let mut mark = vec![0u8; n];
         for v in 0..n {
-            if in_a(v) {
-                mark[v] = 1;
+            let f = unsafe { *self.flags.get_unchecked(v) };
+            if (f & SIDE_MASK) == bb.term && unsafe { *self.join.get_unchecked(v) } <= bb.time {
+                unsafe { *self.flags.get_unchecked_mut(v) = f | VIS_IN };
             }
         }
         for v in 0..n {
-            if mark[v] == 1 {
+            if (unsafe { *self.flags.get_unchecked(v) } & VIS_IN) != 0 {
                 for &w in self.g.nb(v as u32) {
-                    if mark[w as usize] == 0 {
-                        mark[w as usize] = 2;
+                    let wi = w as usize;
+                    let fw = unsafe { *self.flags.get_unchecked(wi) };
+                    if (fw & VIS_MASK) == 0 {
+                        unsafe { *self.flags.get_unchecked_mut(wi) = fw | VIS_OUT };
                     }
                 }
             }
         }
-        for (v, &m) in mark.iter().enumerate() {
+        for v in 0..n {
+            let m = unsafe { *self.flags.get_unchecked(v) } & VIS_MASK;
             match m {
-                1 => cut.a.push(v as u32),
-                2 => cut.sep.push(v as u32),
+                VIS_IN => cut.a.push(v as u32),
+                VIS_OUT => cut.sep.push(v as u32),
                 _ => cut.b.push(v as u32),
             }
         }
