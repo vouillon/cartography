@@ -82,6 +82,7 @@ let writesPending = 0;
 let persistTimer = null;
 let persistAt = Infinity;
 let ready = null;
+let initError = null;
 
 const now = () => Date.now();
 const post = (msg, transfer) => postMessage(msg, transfer || []);
@@ -142,11 +143,11 @@ function pin(keys, d) {
 
 function enqueue(f) {
   writesPending++;
-  const p = queue.then(f).catch((e) => {
+  const p = queue.then(f);
+  queue = p.catch((e) => {
     counters.failedWrites++;
     console.warn('store: ' + e);
   }).finally(() => writesPending--);
-  queue = p;
   return p;
 }
 
@@ -155,26 +156,35 @@ let tmpSeq = 0;
 async function writeAtomic(dir, name, bytes) {
   const tmp = `${name}.${now()}.${tmpSeq++}`;
   const fh = await tdir.getFileHandle(tmp, { create: true });
-  const h = await fh.createSyncAccessHandle();
   try {
-    h.truncate(0);
-    let at = 0;
-    while (at < bytes.length) at += h.write(bytes.subarray(at), { at });
-    h.flush();
-  } finally {
-    h.close();
+    const h = await fh.createSyncAccessHandle();
+    try {
+      h.truncate(0);
+      let at = 0;
+      while (at < bytes.length) {
+        const n = h.write(bytes.subarray(at), { at });
+        if (n <= 0) throw new Error('short write');
+        at += n;
+      }
+      h.flush();
+    } finally {
+      h.close();
+    }
+    await fh.move(dir, name);
+  } catch (e) {
+    await tdir.removeEntry(tmp).catch(() => {});
+    throw e;
   }
-  await fh.move(dir, name);
 }
 
 function store(key, bytes) {
   if (entries.has(key)) {
     entries.get(key).atime = now();
     schedulePersist(15000);
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
   return enqueue(async () => {
-    if (entries.has(key)) return;
+    if (entries.has(key)) return true;
     const t0 = performance.now();
     await writeAtomic(cdir, key, bytes);
     counters.writeMs += performance.now() - t0;
@@ -186,7 +196,8 @@ function store(key, bytes) {
     post({ ev: 'stored', key });
     evict();
     schedulePersist(1000);
-  });
+    return true;
+  }).catch(() => false);
 }
 
 function remove(keys) {
@@ -203,7 +214,7 @@ function remove(keys) {
     post({ ev: 'removed', keys: gone });
     enqueue(async () => {
       for (const k of gone) await cdir.removeEntry(k).catch(() => {});
-    });
+    }).catch(() => {});
     schedulePersist(1000);
   }
   return gone;
@@ -238,7 +249,7 @@ function schedulePersist(delay = 1000) {
   persistTimer = setTimeout(() => {
     persistTimer = null;
     persistAt = Infinity;
-    enqueue(persist);
+    enqueue(persist).catch(() => {});
   }, delay);
 }
 
@@ -265,7 +276,7 @@ async function readIndex() {
   try {
     const f = await (await root.getFileHandle('index.json')).getFile();
     const index = JSON.parse(await f.text());
-    if (index.version !== 1) return null;
+    if (!index || typeof index !== 'object' || index.version !== 1 || !Array.isArray(index.entries)) return null;
     return index;
   } catch {
     return null;
@@ -282,7 +293,19 @@ async function open(clear) {
   await root.removeEntry('t', { recursive: true }).catch(() => {});
   tdir = await root.getDirectoryHandle('t', { create: true });
   const index = (await readIndex()) || { entries: [], datasets: {}, regions: {} };
-  const known = new Map(index.entries.map(([k, size, atime]) => [k, { size, atime }]));
+  const known = new Map();
+  for (const row of index.entries) {
+    if (
+      Array.isArray(row) &&
+      typeof row[0] === 'string' &&
+      typeof row[1] === 'number' &&
+      Number.isFinite(row[1]) &&
+      row[1] >= 0
+    ) {
+      const atime = typeof row[2] === 'number' && Number.isFinite(row[2]) ? row[2] : 0;
+      known.set(row[0], { size: row[1], atime });
+    }
+  }
   entries.clear();
   totalBytes = 0;
   for await (const [name, handle] of cdir.entries()) {
@@ -298,8 +321,22 @@ async function open(clear) {
     entries.set(name, e);
     totalBytes += e.size;
   }
-  datasets = index.datasets || {};
-  regions = index.regions || {};
+  datasets = {};
+  if (index.datasets && typeof index.datasets === 'object' && !Array.isArray(index.datasets)) {
+    for (const [u, d] of Object.entries(index.datasets)) {
+      if (d && typeof d === 'object' && typeof d.identity === 'string' && Array.isArray(d.keys)) {
+        datasets[u] = d;
+      }
+    }
+  }
+  regions = {};
+  if (index.regions && typeof index.regions === 'object' && !Array.isArray(index.regions)) {
+    for (const [n, r] of Object.entries(index.regions)) {
+      if (r && typeof r === 'object' && Array.isArray(r.keys)) {
+        regions[n] = r;
+      }
+    }
+  }
   pins.clear();
   pinnedTotalBytes = 0;
   for (const r of Object.values(regions)) pin(r.keys, 1);
@@ -317,18 +354,22 @@ async function fetchRange(m) {
     const resp = await fetch(m.url, { headers: { Range: `bytes=${m.first}-${m.last}` }, signal: controller.signal, cache: 'no-store' });
     if (resp.status !== 206 && resp.status !== 200) throw new Error(`${m.url}: HTTP ${resp.status}`);
     const buf = await resp.arrayBuffer();
+    if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
     counters.fetches++;
     counters.fetchedBytes += buf.byteLength;
     const base = resp.status === 200 ? 0 : m.first;
     const items = m.items.map(([key, offset, length]) => {
       const pos = offset - base;
-      if (pos < 0 || pos + length > buf.byteLength) throw new Error(`${m.url}: answer of ${buf.byteLength} bytes misses ${offset}+${length}`);
+      if (length < 0 || pos < 0 || pos + length > buf.byteLength) {
+        throw new Error(`${m.url}: answer of ${buf.byteLength} bytes misses ${offset}+${length}`);
+      }
       return [key, new Uint8Array(buf, pos, length)];
     });
     // Every item checked against its key before any reaches the page or the disk.
     const chunks = [];
     const transfer = [];
     await tracked(verifyAll(items).then((ok) => {
+      if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       let keptBytes = 0;
       if (m.store) {
         items.forEach(([, bytes], i) => { if (ok[i]) keptBytes += bytes.length; });
@@ -383,6 +424,7 @@ async function get(m) {
         if (pinned(m.key)) pinnedTotalBytes -= lost.size;
         entries.delete(m.key);
         post({ ev: 'removed', keys: [m.key] });
+        schedulePersist(1000);
       }
     } else {
       counters.corrupt++;
@@ -416,9 +458,16 @@ async function manifest(m) {
     const identity = await identityOf(bytes);
     const changed = !old || old.identity !== identity;
     if (changed) {
-      await enqueue(() => writeAtomic(ddir, datasetFile(m.url), bytes));
-      datasets[m.url] = { identity, keys: old ? old.keys : [], previous: old ? old.identity : null };
-      await persistNow();
+      try {
+        await enqueue(() => writeAtomic(ddir, datasetFile(m.url), bytes));
+        datasets[m.url] = { identity, keys: old ? old.keys : [], previous: old ? old.identity : null };
+        await persistNow();
+      } catch (e) {
+        if (old) datasets[m.url] = old;
+        else delete datasets[m.url];
+        post({ id: m.id, error: String(e && e.message ? e.message : e) });
+        return;
+      }
     }
     post({ id: m.id, identity, previous: old ? old.identity : null, changed });
     return;
@@ -440,24 +489,33 @@ async function manifest(m) {
 // are added to those recorded: a map manifest with pages (format 5) names the keys of
 // its chunks as its pages load, over several visits.
 function dataset(m) {
-  const d = datasets[m.url] || (datasets[m.url] = { identity: m.identity, keys: [] });
+  const existing = datasets[m.url];
+  const d = existing || (datasets[m.url] = { identity: m.identity, keys: [] });
   const before = d.keys;
-  const replace = d.identity !== m.identity || (d.previous && d.previous !== m.identity);
-  if (replace) d.keys = m.keys;
-  else {
+  const replace = !existing || d.identity !== m.identity || (d.previous && d.previous !== m.identity);
+  let changed = !existing || d.identity !== m.identity || !!d.previous;
+  if (replace) {
+    d.keys = m.keys;
+    changed = true;
+  } else {
     const have = new Set(before);
-    d.keys = before.concat(m.keys.filter((k) => !have.has(k) && (have.add(k), true)));
+    const added = m.keys.filter((k) => !have.has(k) && (have.add(k), true));
+    if (added.length) {
+      d.keys = before.concat(added);
+      changed = true;
+    }
   }
+  const prevId = d.previous || (existing ? existing.identity : null);
   d.identity = m.identity;
   let dropped = 0;
-  if (before.length && d.previous && d.previous !== m.identity) {
+  if (before.length && prevId && prevId !== m.identity) {
     const live = new Set(m.keys);
     for (const [u, o] of Object.entries(datasets)) if (u !== m.url) for (const k of o.keys) live.add(k);
     for (const r of Object.values(regions)) for (const k of r.keys) live.add(k);
     dropped = remove(before.filter((k) => !live.has(k))).length;
   }
   delete d.previous;
-  schedulePersist();
+  if (changed) schedulePersist();
   post({ id: m.id, dropped });
 }
 
@@ -469,6 +527,7 @@ async function regionCommit(m) {
     post({ id: m.id, error: `${missing.length} chunks missing`, missing: missing.slice(0, 20) });
     return;
   }
+  const hadPending = pending.has(m.tag);
   const keys = pending.get(m.tag) || [];
   pending.delete(m.tag);
   const old = regions[m.name];
@@ -476,8 +535,23 @@ async function regionCommit(m) {
   pin(m.keys, 1);
   pin(keys, -1);
   if (old) pin(old.keys, -1);
-  await persistNow(); // the commit: the region exists once index.json says so
-  post({ id: m.id, ok: true });
+  try {
+    await persistNow(); // the commit: the region exists once index.json says so
+    post({ id: m.id, ok: true });
+  } catch (e) {
+    if (old) {
+      regions[m.name] = old;
+      pin(old.keys, 1);
+    } else {
+      delete regions[m.name];
+    }
+    pin(m.keys, -1);
+    if (hadPending) {
+      pending.set(m.tag, keys);
+      pin(keys, 1);
+    }
+    post({ id: m.id, error: String(e && e.message ? e.message : e) });
+  }
 }
 
 function regionDelete(m) {
@@ -520,14 +594,19 @@ onmessage = (ev) => {
   const m = ev.data;
   if (m.op === 'init') {
     cap = m.cap >= 0 ? m.cap : Infinity;
+    initError = null;
     // Writes need sync access handles (workers only, hence tested here, not on the page).
     if (typeof FileSystemSyncAccessHandle === 'undefined' || !navigator.storage || !navigator.storage.getDirectory) {
-      post({ id: m.id, error: 'no OPFS sync access handles in workers' });
+      initError = 'no OPFS sync access handles in workers';
+      ready = Promise.resolve();
+      post({ id: m.id, error: initError });
       return;
     }
     // SHA-256 of the maps of manifest version 8 (secure contexts only, as OPFS).
     if (!self.crypto || !crypto.subtle || typeof crypto.subtle.digest !== 'function') {
-      post({ id: m.id, error: 'no crypto.subtle in workers (not a secure context?)' });
+      initError = 'no crypto.subtle in workers (not a secure context?)';
+      ready = Promise.resolve();
+      post({ id: m.id, error: initError });
       return;
     }
     ready = open(!!m.clear).then(
@@ -535,7 +614,10 @@ onmessage = (ev) => {
         evict();
         post({ id: m.id, keys: [...entries.keys()], bytes: totalBytes, datasets: Object.fromEntries(Object.entries(datasets).map(([u, d]) => [u, d.identity])) });
       },
-      (e) => post({ id: m.id, error: String(e && e.message ? e.message : e) }),
+      (e) => {
+        initError = String(e && e.message ? e.message : e);
+        post({ id: m.id, error: initError });
+      },
     );
     return;
   }
@@ -553,51 +635,18 @@ onmessage = (ev) => {
     };
     return;
   }
-  ready.then(() => {
-    switch (m.op) {
-      case 'get': return get(m);
-      case 'fetch': return fetchRange(m);
-      case 'abort': {
-        const c = aborts.get(abortKey(m, m.fetch));
-        if (c) c.abort();
+  if (!ready) {
+    if (m.op !== 'abort') reply(m, { id: m.id, error: 'store not initialized' });
+    return;
+  }
+  if (m.op === 'clear') {
+    const prev = ready;
+    ready = prev.then(async () => {
+      if (initError) {
+        post({ id: m.id, error: initError });
         return;
       }
-      case 'put': {
-        const bytes = new Uint8Array(m.buf);
-        return tracked(verify(m.key, bytes).then((ok) => {
-          if (!ok) {
-            counters.stale++;
-            return post({ id: m.id, ok: false });
-          }
-          return store(m.key, bytes).then(() => post({ id: m.id, ok: true }));
-        }));
-      }
-      case 'remove': remove(m.keys); return post({ id: m.id });
-      case 'manifest': return manifest(m);
-      case 'dataset': return dataset(m);
-      case 'pin': {
-        pending.set(m.tag, (pending.get(m.tag) || []).concat(m.keys));
-        pin(m.keys, 1);
-        return post({ id: m.id });
-      }
-      case 'unpin': {
-        pin(pending.get(m.tag) || [], -1);
-        pending.delete(m.tag);
-        evict();
-        return post({ id: m.id });
-      }
-      case 'region': return regionCommit(m);
-      case 'regionDelete': return regionDelete(m);
-      case 'cap': cap = m.cap >= 0 ? m.cap : Infinity; evict(); return post({ id: m.id });
-      case 'stats': return stats(m);
-      case 'idle': return (async () => {
-        await checked();
-        await queue;
-        await persistNow();
-        await queue;
-        post({ id: m.id });
-      })();
-      case 'clear': return (async () => {
+      try {
         for (const c of aborts.values()) c.abort();
         await checked();
         await queue;
@@ -609,11 +658,68 @@ onmessage = (ev) => {
         pinnedTotalBytes = 0;
         pending.clear();
         post({ ev: 'removed', keys });
-        await persistNow();
+        await persistNow().catch(() => {});
         post({ id: m.id });
-      })();
-      default:
-        post({ id: m.id, error: 'unknown op ' + m.op });
+      } catch (e) {
+        post({ id: m.id, error: String(e && e.message ? e.message : e) });
+      }
+    });
+    return;
+  }
+  ready.then(() => {
+    if (initError) {
+      if (m.op !== 'abort') reply(m, { id: m.id, error: initError });
+      return;
     }
+    return Promise.resolve().then(() => {
+      switch (m.op) {
+        case 'get': return get(m);
+        case 'fetch': return fetchRange(m);
+        case 'abort': {
+          const c = aborts.get(abortKey(m, m.fetch));
+          if (c) c.abort();
+          return;
+        }
+        case 'put': {
+          const bytes = new Uint8Array(m.buf);
+          return tracked(verify(m.key, bytes).then((ok) => {
+            if (!ok) {
+              counters.stale++;
+              return post({ id: m.id, ok: false });
+            }
+            return store(m.key, bytes).then((saved) => post({ id: m.id, ok: saved }));
+          }));
+        }
+        case 'remove': remove(m.keys); return post({ id: m.id });
+        case 'manifest': return manifest(m);
+        case 'dataset': return dataset(m);
+        case 'pin': {
+          pending.set(m.tag, (pending.get(m.tag) || []).concat(m.keys));
+          pin(m.keys, 1);
+          return post({ id: m.id });
+        }
+        case 'unpin': {
+          pin(pending.get(m.tag) || [], -1);
+          pending.delete(m.tag);
+          evict();
+          return post({ id: m.id });
+        }
+        case 'region': return regionCommit(m);
+        case 'regionDelete': return regionDelete(m);
+        case 'cap': cap = m.cap >= 0 ? m.cap : Infinity; evict(); return post({ id: m.id });
+        case 'stats': return stats(m);
+        case 'idle': return (async () => {
+          await checked();
+          await queue;
+          await persistNow().catch(() => {});
+          await queue;
+          post({ id: m.id });
+        })();
+        default:
+          reply(m, { id: m.id, error: 'unknown op ' + m.op });
+      }
+    }).catch((e) => {
+      if (m.op !== 'abort') reply(m, { id: m.id, error: String(e && e.message ? e.message : e) });
+    });
   });
 };

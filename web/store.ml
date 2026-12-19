@@ -4,7 +4,8 @@ module String_tbl = Hashtbl.Make (String)
 
 type t = {
   worker : Js.Unsafe.any;
-  waiting : (Js.Unsafe.any -> unit) Int_tbl.t;
+  waiting : ((Js.Unsafe.any -> unit) * (Promise.error -> unit)) Int_tbl.t;
+  dead : bool ref;
   mutable next : int;
   keys : unit String_tbl.t;  (** The keys present, as the worker last said. *)
   mutable persisted : bool option;
@@ -33,34 +34,46 @@ let strings (a : Js.Unsafe.any) =
 
 let js_strings l = inj (Js.array (Array.of_list (List.map Js.string l)))
 
+(* A JS Error: its message survives String () under wasm_of_ocaml (an OCaml
+   exception shows as "[object WebAssembly.Exception]"). *)
+let js_error msg =
+  Promise.error_of_any
+    (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg)))
+
+let reject_msg msg = Promise.reject (js_error msg)
+
 (* Posts a message with an id; the promise of the worker's answer. *)
 let request ?(transfer = [||]) t (fields : (string * Js.Unsafe.any) list) :
     Js.Unsafe.any Promise.t =
-  let id = t.next in
-  t.next <- id + 1;
-  let p, resolve, _ = Promise.with_resolvers () in
-  Int_tbl.replace t.waiting id resolve;
-  let msg = Js.Unsafe.obj (Array.of_list (("id", inj id) :: fields)) in
-  ignore
-    (Js.Unsafe.meth_call t.worker "postMessage"
-       [| inj msg; inj (Js.array transfer) |]);
-  p
+  if !(t.dead) then reject_msg "store worker unavailable"
+  else
+    let id = t.next in
+    t.next <- id + 1;
+    let p, resolve, reject = Promise.with_resolvers () in
+    Int_tbl.replace t.waiting id (resolve, reject);
+    let msg = Js.Unsafe.obj (Array.of_list (("id", inj id) :: fields)) in
+    ignore
+      (Js.Unsafe.meth_call t.worker "postMessage"
+         [| inj msg; inj (Js.array transfer) |]);
+    p
 
 let on_message t (ev : Js.Unsafe.any) =
-  let d = get_field ev "data" in
-  if defined d "ev" then
-    match to_string (get_field d "ev") with
-    | "stored" -> String_tbl.replace t.keys (to_string (get_field d "key")) ()
-    | "removed" ->
-        List.iter (String_tbl.remove t.keys) (strings (get_field d "keys"))
-    | _ -> ()
+  if !(t.dead) then ()
   else
-    let id = int_of_float (to_float (get_field d "id")) in
-    match Int_tbl.find_opt t.waiting id with
-    | Some k ->
-        Int_tbl.remove t.waiting id;
-        k d
-    | None -> ()
+    let d = get_field ev "data" in
+    if defined d "ev" then
+      match to_string (get_field d "ev") with
+      | "stored" -> String_tbl.replace t.keys (to_string (get_field d "key")) ()
+      | "removed" ->
+          List.iter (String_tbl.remove t.keys) (strings (get_field d "keys"))
+      | _ -> ()
+    else
+      let id = int_of_float (to_float (get_field d "id")) in
+      match Int_tbl.find_opt t.waiting id with
+      | Some (k, _) ->
+          Int_tbl.remove t.waiting id;
+          k d
+      | None -> ()
 
 let hex_digits = "0123456789abcdef"
 
@@ -76,13 +89,6 @@ let map_key (kind : Map_format.Map_manifest.content_hash) hash =
     Bytes.unsafe_set b (2 + (2 * i)) (String.unsafe_get hex_digits (c land 0xf))
   done;
   Bytes.unsafe_to_string b
-
-(* A JS Error: its message survives String () under wasm_of_ocaml (an OCaml
-   exception shows as "[object WebAssembly.Exception]"). *)
-let reject_msg msg =
-  Promise.reject
-    (Promise.error_of_any
-       (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg))))
 
 let routing_key ~lo ~hi = Printf.sprintf "r%08lx%08lx" hi lo
 
@@ -114,10 +120,12 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
     match Js.Unsafe.new_obj (Js.Unsafe.get g "Worker") [| str script |] with
     | exception _ -> Promise.resolve None
     | worker ->
+        let dead = ref false in
         let t =
           {
             worker;
             waiting = Int_tbl.create 64;
+            dead;
             next = 1;
             keys = String_tbl.create 4096;
             persisted = None;
@@ -125,6 +133,20 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
           }
         in
         let failed, fail_init, _ = Promise.with_resolvers () in
+        let fail_worker msg =
+          if not !dead then begin
+            dead := true;
+            ignore (Js.Unsafe.meth_call worker "terminate" [||]);
+            String_tbl.reset t.keys;
+            let err = js_error msg in
+            let pending =
+              Int_tbl.fold (fun _ (_, reject) acc -> reject :: acc) t.waiting []
+            in
+            Int_tbl.clear t.waiting;
+            List.iter (fun reject -> reject err) pending;
+            fail_init None
+          end
+        in
         Js.Unsafe.set worker (Js.string "onmessage")
           (inj (Js.wrap_callback (fun ev -> on_message t ev)));
         Js.Unsafe.set worker (Js.string "onerror")
@@ -136,9 +158,12 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
                     else "worker failed to load"
                   in
                   Console.console##warn (Js.string ("store: " ^ msg));
-                  fail_init None)));
+                  fail_worker msg)));
         Js.Unsafe.set worker (Js.string "onmessageerror")
-          (inj (Js.wrap_callback (fun _ -> fail_init None)));
+          (inj
+             (Js.wrap_callback (fun _ ->
+                  Console.console##warn (Js.string "store: worker message error");
+                  fail_worker "worker message error")));
         let init =
           request t
             [
@@ -159,6 +184,7 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
                 ask_persist t;
                 Some t
               end)
+          |> Promise.catch (fun _ -> Promise.resolve None)
         in
         (* A worker that never answers (it failed to load): run without it. *)
         let timer = ref None in
@@ -173,8 +199,7 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
         Promise.race [ init; failed; timeout ]
         |> Promise.map (fun r ->
             Option.iter (fun id -> Dom_html.window##clearTimeout id) !timer;
-            if Option.is_none r then
-              ignore (Js.Unsafe.meth_call worker "terminate" [||]);
+            if Option.is_none r then fail_worker "store init failed";
             r)
 
 let has t k = String_tbl.mem t.keys k
@@ -191,7 +216,7 @@ let get t key ~length =
       ("verify", inj (Js.bool t.verify));
     ]
   |> Promise.map (fun d ->
-      if defined d "miss" then begin
+      if defined d "miss" || defined d "error" then begin
         String_tbl.remove t.keys key;
         None
       end
@@ -237,65 +262,81 @@ let fetch t ~url ~first ~last ?(store = true) items =
     |> Promise.then_ (fun d ->
         if defined d "error" then reject_msg (to_string (get_field d "error"))
         else
-          let chunks : Js.Unsafe.any Js.js_array Js.t =
-            Js.Unsafe.coerce (get_field d "chunks")
-          in
-          Promise.resolve
-            {
-              status = int_of_float (to_float (get_field d "status"));
-              bytes = int_of_float (to_float (get_field d "bytes"));
-              chunks =
-                List.init chunks##.length (fun i ->
+          let chunks_raw = get_field d "chunks" in
+          if not (present chunks_raw) then
+            reject_msg "malformed store fetch response"
+          else
+            let chunks : Js.Unsafe.any Js.js_array Js.t =
+              Js.Unsafe.coerce chunks_raw
+            in
+            let rec parse i acc =
+              if i < 0 then Promise.resolve acc
+              else
+                match Js.Optdef.to_option (Js.array_get chunks i) with
+                | None -> reject_msg "malformed store fetch response"
+                | Some entry -> (
                     let c : Js.Unsafe.any Js.js_array Js.t =
-                      Js.Unsafe.coerce
-                        (Js.Optdef.get (Js.array_get chunks i) (fun () ->
-                             assert false))
+                      Js.Unsafe.coerce entry
                     in
-                    let k =
-                      to_string
-                        (Js.Optdef.get (Js.array_get c 0) (fun () ->
-                             assert false))
-                    in
-                    let b : Js.Unsafe.any =
-                      Js.Optdef.get (Js.array_get c 1) (fun () -> assert false)
-                    in
-                    (k, if present b then Some (Js.Unsafe.coerce b) else None));
-            })
+                    match
+                      ( Js.Optdef.to_option (Js.array_get c 0),
+                        Js.Optdef.to_option (Js.array_get c 1) )
+                    with
+                    | Some k, Some b ->
+                        let buf =
+                          if present b then Some (Js.Unsafe.coerce b) else None
+                        in
+                        parse (i - 1) ((to_string k, buf) :: acc)
+                    | _ -> reject_msg "malformed store fetch response")
+            in
+            parse (chunks##.length - 1) []
+            |> Promise.map (fun chunks ->
+                {
+                  status = int_of_float (to_float (get_field d "status"));
+                  bytes = int_of_float (to_float (get_field d "bytes"));
+                  chunks;
+                }))
   in
   let abort () =
+    if not !(t.dead) then
+      ignore
+        (Js.Unsafe.meth_call t.worker "postMessage"
+           [|
+             inj
+               (Js.Unsafe.obj
+                  [| ("op", str "abort"); ("fetch", inj id); ("id", inj (-1)) |]);
+           |])
+  in
+  (p, abort)
+
+let port t =
+  if !(t.dead) then None
+  else
+    let ch = Js.Unsafe.new_obj Js.Unsafe.global##._MessageChannel [||] in
+    let p1 = get_field ch "port1" and p2 = get_field ch "port2" in
     ignore
       (Js.Unsafe.meth_call t.worker "postMessage"
          [|
            inj
              (Js.Unsafe.obj
-                [| ("op", str "abort"); ("fetch", inj id); ("id", inj (-1)) |]);
-         |])
-  in
-  (p, abort)
-
-let port t =
-  let ch = Js.Unsafe.new_obj Js.Unsafe.global##._MessageChannel [||] in
-  let p1 = get_field ch "port1" and p2 = get_field ch "port2" in
-  ignore
-    (Js.Unsafe.meth_call t.worker "postMessage"
-       [|
-         inj
-           (Js.Unsafe.obj
-              [| ("op", str "port"); ("id", inj (-1)); ("port", p1) |]);
-         inj (Js.array [| p1 |]);
-       |]
-      : Js.Unsafe.any);
-  Some p2
+                [| ("op", str "port"); ("id", inj (-1)); ("port", p1) |]);
+           inj (Js.array [| p1 |]);
+         |]
+        : Js.Unsafe.any);
+    Some p2
 
 let put t key (buf : Typed_array.arrayBuffer Js.t) =
   ignore
     (request t
        ~transfer:[| inj buf |]
-       [ ("op", str "put"); ("key", str key); ("buf", inj buf) ])
+       [ ("op", str "put"); ("key", str key); ("buf", inj buf) ]
+    |> Promise.catch (fun _ -> Promise.resolve (inj Js.null)))
 
 let remove t keys =
   List.iter (String_tbl.remove t.keys) keys;
-  ignore (request t [ ("op", str "remove"); ("keys", js_strings keys) ])
+  ignore
+    (request t [ ("op", str "remove"); ("keys", js_strings keys) ]
+    |> Promise.catch (fun _ -> Promise.resolve (inj Js.null)))
 
 (* ---- Manifests ---- *)
 
@@ -334,7 +375,7 @@ let fetch_manifest ?(load = fetch_network) store url =
            ~on_error:(fun e ->
              request t [ ("op", str "manifest"); ("url", str key) ]
              |> Promise.then_ (fun d ->
-                 if defined d "miss" then Promise.reject e
+                 if defined d "miss" || defined d "error" then Promise.reject e
                  else
                    Promise.resolve
                      {
@@ -342,21 +383,28 @@ let fetch_manifest ?(load = fetch_network) store url =
                        origin = Stored;
                        identity = to_string (get_field d "identity");
                        previous = None;
-                     }))
+                     })
+             |> Promise.catch (fun _ -> Promise.reject e))
            (fun (buf : Typed_array.arrayBuffer Js.t) ->
              (* The worker gets a copy: the page keeps reading this buffer in place. *)
              let copy = buf##slice 0 buf##.byteLength in
+             let fallback =
+               { buf; origin = Network; identity = ""; previous = None }
+             in
              request t
                ~transfer:[| inj copy |]
                [ ("op", str "manifest"); ("url", str key); ("bytes", inj copy) ]
              |> Promise.map (fun d ->
-                 let identity = to_string (get_field d "identity") in
-                 let previous =
-                   match opt_string d "previous" with
-                   | Some p when not (String.equal p identity) -> Some p
-                   | _ -> None
-                 in
-                 { buf; origin = Network; identity; previous }))
+                 if defined d "error" then fallback
+                 else
+                   let identity = to_string (get_field d "identity") in
+                   let previous =
+                     match opt_string d "previous" with
+                     | Some p when not (String.equal p identity) -> Some p
+                     | _ -> None
+                   in
+                   { buf; origin = Network; identity; previous })
+             |> Promise.catch (fun _ -> Promise.resolve fallback))
 
 let dataset t ~url ~identity keys =
   request t
@@ -366,7 +414,8 @@ let dataset t ~url ~identity keys =
       ("identity", str identity);
       ("keys", js_strings keys);
     ]
-  |> Promise.map (fun d -> int_of_float (to_float (get_field d "dropped")))
+  |> Promise.map (fun d ->
+      if defined d "error" then 0 else int_of_float (to_float (get_field d "dropped")))
 
 (* ---- Regions ---- *)
 
@@ -405,7 +454,10 @@ let clear t =
   request t [ ("op", str "clear") ]
   |> Promise.map (fun _ -> String_tbl.reset t.keys)
 
-let set_cap t cap = ignore (request t [ ("op", str "cap"); ("cap", num cap) ])
+let set_cap t cap =
+  ignore
+    (request t [ ("op", str "cap"); ("cap", num cap) ]
+    |> Promise.catch (fun _ -> Promise.resolve (inj Js.null)))
 
 let stats ?(keys = false) t =
   request t [ ("op", str "stats"); ("keys", inj (Js.bool keys)) ]

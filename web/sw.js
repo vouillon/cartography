@@ -17,28 +17,55 @@ const CACHE = 'osm-ng-shell-v1';
 const DATA = /\.(map|mapidx|chunks|rcells|rchunks|routing|pack|dempack)$/;
 
 self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener('activate', (event) =>
+  event.waitUntil(
+    caches
+      .keys()
+      .then((names) =>
+        Promise.all(
+          names
+            .filter((n) => n.startsWith('osm-ng-shell-') && n !== CACHE)
+            .map((n) => caches.delete(n)),
+        ),
+      )
+      .catch(() => {})
+      .then(() => self.clients.claim()),
+  ),
+);
 
 self.addEventListener('message', (event) => {
   const m = event.data;
   if (!m || m.op !== 'cache') return;
+  const urls = Array.isArray(m.urls) ? m.urls : [];
   const reply = (r) => event.ports[0] && event.ports[0].postMessage(r);
   event.waitUntil(
-    caches.open(CACHE).then((cache) =>
-      Promise.all(
-        // Only what is not cached yet: the fetch handler keeps the rest up to date.
-        m.urls.map((u) =>
-          cache.match(u).then((hit) =>
-            hit
-              ? 1
-              : fetch(u, { cache: 'no-store' }).then(
-                  (resp) => (resp.ok ? cache.put(u, resp).then(() => 1) : 0),
-                  () => 0,
-                ),
+    caches
+      .open(CACHE)
+      .then((cache) =>
+        Promise.all(
+          // Only what is not cached yet: the fetch handler keeps the rest up to date.
+          urls.map((u) =>
+            cache
+              .match(u)
+              .then((hit) =>
+                hit
+                  ? 1
+                  : fetch(u, { cache: 'no-store' }).then(
+                      (resp) =>
+                        resp.status === 200
+                          ? cache.put(u, resp).then(
+                              () => 1,
+                              () => 0,
+                            )
+                          : 0,
+                      () => 0,
+                    ),
+              )
+              .catch(() => 0),
           ),
-        ),
-      ).then((ok) => reply({ cached: ok.reduce((a, b) => a + b, 0), of: m.urls.length })),
-    ),
+        ).then((ok) => reply({ cached: ok.reduce((a, b) => a + b, 0), of: urls.length })),
+      )
+      .catch(() => reply({ cached: 0, of: urls.length })),
   );
 });
 

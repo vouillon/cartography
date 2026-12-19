@@ -13,6 +13,20 @@ let error_text e : string =
   Js.to_string
     (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
 
+let reject_msg msg =
+  Promise.reject
+    (Promise.error_of_any
+       (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg))))
+
+let strip_query url =
+  let stop =
+    match (String.index_opt url '?', String.index_opt url '#') with
+    | Some a, Some b -> min a b
+    | Some a, None | None, Some a -> a
+    | None, None -> String.length url
+  in
+  String.sub url 0 stop
+
 (* ---- The store and the manifests ---- *)
 
 let store : Store.t option ref = ref None
@@ -49,8 +63,9 @@ let manifests : Store.manifest String_tbl.t = String_tbl.create 4
 let routing_url = ref None
 
 let fetch_manifest url =
+  let base = strip_query url in
   let is_manifest =
-    Filename.check_suffix url ".map" || Filename.check_suffix url ".rcells"
+    Filename.check_suffix base ".map" || Filename.check_suffix base ".rcells"
   in
   Store.fetch_manifest (if is_manifest then !store else None) url
   |> Promise.map (fun (m : Store.manifest) ->
@@ -307,14 +322,17 @@ let register_shell param =
               (* The page's resources (and those reported meanwhile), cached by the
                  worker. *)
               let active = Js.Unsafe.get reg "active" in
-              shell_active := Some active;
-              let urls =
-                List.fold_left
-                  (fun acc u -> Js.Unsafe.meth_call acc "concat" [| u |])
-                  (shell_urls ()) (List.rev !shell_extra)
-              in
-              shell_extra := [];
-              send_shell active urls)
+              if Js.Unsafe.equals active Js.null then Promise.resolve ()
+              else begin
+                shell_active := Some active;
+                let urls =
+                  List.fold_left
+                    (fun acc u -> Js.Unsafe.meth_call acc "concat" [| u |])
+                    (shell_urls ()) (List.rev !shell_extra)
+                in
+                shell_extra := [];
+                send_shell active urls
+              end)
           |> Promise.catch (fun e ->
               Console.console##warn
                 (Js.string ("service worker: " ^ error_text e));
@@ -445,7 +463,19 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing
   in
   let dem_items = List.concat_map (fun (_, b, _) -> b) parts in
   let dem_pages = List.concat_map (fun (_, _, p) -> p) parts in
-  let all = page_items @ map_items @ routing_items @ dem_items @ dem_pages in
+  let dedup l =
+    let seen = String_tbl.create 64 in
+    List.filter
+      (fun (it : item) ->
+        if String_tbl.mem seen it.key then false
+        else (
+          String_tbl.add seen it.key ();
+          true))
+      l
+  in
+  let all =
+    dedup (page_items @ map_items @ routing_items @ dem_items @ dem_pages)
+  in
   let sum l = List.fold_left (fun a it -> a +. float it.length) 0. l in
   let f = m.frame in
   let lon x = Mercator.lon_of_x (x +. f.origin_x)
@@ -465,26 +495,31 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing
     missing = sum (List.filter (fun it -> not (Store.has store it.key)) all);
   }
 
-(* Runs the thunks, [n] at a time; rejected at the first failure. *)
-let pool n (jobs : (unit -> unit Promise.t) list) =
+(* Runs the thunks, [n] at a time; stops dequeuing and rejects at the first failure. *)
+let pool ~aborted n (jobs : (unit -> unit Promise.t) list) =
   let queue = ref jobs in
   let rec lane () =
-    match !queue with
-    | [] -> Promise.resolve ()
-    | j :: rest ->
-        queue := rest;
-        j () |> Promise.then_ lane
+    if !aborted then Promise.resolve ()
+    else
+      match !queue with
+      | [] -> Promise.resolve ()
+      | j :: rest ->
+          queue := rest;
+          j () |> Promise.then_ lane
   in
   Promise.all (List.init n (fun _ -> lane ())) |> Promise.map ignore
 
 (* Requests for the items not stored: spans at most [gap] bytes apart, up to 4 MB. *)
-let requests store ~url ~gap items =
+let requests store ~seen ~url ~gap items =
   Chunk_policy.coalesce
     ~max_length:(4 * 1024 * 1024)
     ~max_gap:gap
     (List.filter_map
        (fun it ->
-         if Store.has store it.key then None else Some (it.offset, it.length, it))
+         if Store.has store it.key || String_tbl.mem seen it.key then None
+         else (
+           String_tbl.add seen it.key ();
+           Some (it.offset, it.length, it)))
        items)
   |> List.map (fun (r : item Chunk_policy.range) -> (url, r))
 
@@ -492,45 +527,81 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
   let t0 = now () in
   let tag = Printf.sprintf "download-%s-%.0f" name t0 in
   let keys =
-    List.map
-      (fun it -> it.key)
+    let seen = String_tbl.create 64 in
+    List.filter_map
+      (fun (it : item) ->
+        if String_tbl.mem seen it.key then None
+        else (
+          String_tbl.add seen it.key ();
+          Some it.key))
       (p.page_items @ p.map_items @ p.routing_items @ p.dem_items @ p.dem_pages)
   in
   let done_bytes = ref 0. and fetched = ref 0. in
-  let jobs =
-    (* The pages were loaded for the plan, through the store: normally there already. *)
-    (requests store ~url:index_url ~gap:4096 p.page_items
-    @ requests store ~url:data_url ~gap:(32 * 1024) p.map_items
+  let aborted = ref false and next_job = ref 0 in
+  let active : (int * (unit -> unit)) list ref = ref [] in
+  let abort_all () =
+    aborted := true;
+    let live = !active in
+    active := [];
+    List.iter (fun (_, f) -> f ()) live
+  in
+  let make_jobs () =
+    let seen = String_tbl.create 64 in
+    (* Built after Store.pin so every prior eviction event is reflected in Store.has
+       and pinned entries cannot be evicted before commit. *)
+    (requests store ~seen ~url:index_url ~gap:4096 p.page_items
+    @ requests store ~seen ~url:data_url ~gap:(32 * 1024) p.map_items
     @ List.concat_map
-        (fun (url, items) -> requests store ~url ~gap:0 items)
+        (fun (url, items) -> requests store ~seen ~url ~gap:0 items)
         p.dem_sources
     @
     match Option.bind routing Routing.cells with
-    | Some c -> requests store ~url:c.chunks_url ~gap:16384 p.routing_items
+    | Some c -> requests store ~seen ~url:c.chunks_url ~gap:16384 p.routing_items
     | None -> [])
     |> List.map (fun (url, (r : item Chunk_policy.range)) () ->
-        let items =
-          List.map (fun it -> (it.key, it.offset, it.length)) r.items
-        in
-        fst (Store.fetch store ~url ~first:r.first ~last:r.last items)
-        |> Promise.map (fun (res : Store.fetched) ->
-            fetched := !fetched +. float res.bytes;
-            List.iter
-              (fun (k, b) ->
-                if Option.is_none b then
-                  failwith
-                    (Printf.sprintf
-                       "%s: chunk %s differs from its manifest (rebuilt on the \
-                        server: reload)"
-                       url k))
-              res.chunks;
-            done_bytes :=
-              !done_bytes
-              +. List.fold_left (fun a it -> a +. float it.length) 0. r.items;
-            progress !done_bytes))
+        if !aborted then Promise.resolve ()
+        else
+          let items =
+            List.map (fun it -> (it.key, it.offset, it.length)) r.items
+          in
+          let jid = !next_job in
+          incr next_job;
+          let req, abort =
+            Store.fetch store ~url ~first:r.first ~last:r.last items
+          in
+          active := (jid, abort) :: !active;
+          let drop () = active := List.filter (fun (id, _) -> id <> jid) !active in
+          req
+          |> Promise.then_
+               ~on_error:(fun e ->
+                 drop ();
+                 abort_all ();
+                 Promise.reject e)
+               (fun (res : Store.fetched) ->
+                 drop ();
+                 if !aborted then Promise.resolve ()
+                 else begin
+                   fetched := !fetched +. float res.bytes;
+                   match List.find_opt (fun (_, b) -> Option.is_none b) res.chunks with
+                   | Some (k, _) ->
+                       abort_all ();
+                       reject_msg
+                         (Printf.sprintf
+                            "%s: chunk %s differs from its manifest (rebuilt on \
+                             the server: reload)"
+                            url k)
+                   | None ->
+                       done_bytes :=
+                         !done_bytes
+                         +. List.fold_left
+                              (fun a it -> a +. float it.length)
+                              0. r.items;
+                       progress !done_bytes;
+                       Promise.resolve ()
+                 end))
   in
   Store.pin store ~tag keys
-  |> Promise.then_ (fun () -> pool 4 jobs)
+  |> Promise.then_ (fun () -> pool ~aborted 4 (make_jobs ()))
   |> Promise.then_ (fun () -> Store.idle store)
   |> Promise.then_ (fun () ->
       Store.commit_region store ~tag ~name ~box:p.box ~map:map_url
@@ -540,7 +611,10 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
     | Ok () -> Promise.resolve (Ok (!fetched, now () -. t0))
     | Error e -> Store.unpin store ~tag |> Promise.map (fun () -> Error e))
   |> Promise.catch (fun e ->
-      Store.unpin store ~tag |> Promise.map (fun () -> Error (error_text e)))
+      abort_all ();
+      Store.unpin store ~tag
+      |> Promise.catch (fun _ -> Promise.resolve ())
+      |> Promise.map (fun () -> Error (error_text e)))
 
 let install_regions ~cam ~map_url ~data_url pages ~routing ~dem =
   match !store with

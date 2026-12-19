@@ -170,8 +170,13 @@
     h[12] ^= v12 ^ v28; h[13] ^= v13 ^ v29; h[14] ^= v14 ^ v30; h[15] ^= v15 ^ v31;
   }
 
+  const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
   const hex = (x) => (x >>> 0).toString(16).padStart(8, '0');
-  const hexBytes = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
+  function hexBytes(u8) {
+    let s = '';
+    for (let i = 0; i < u8.length; i++) s += HEX[u8[i]];
+    return s;
+  }
 
   // BLAKE2b-128 of a Uint8Array, as 32 hex digits (the digest's bytes in order).
   function blake2b128(bytes) {
@@ -211,6 +216,9 @@
     r[1] = lo >>> 0;
   }
 
+  const lastBuf = new Uint8Array(8);
+  const lastDv = new DataView(lastBuf.buffer);
+
   function hash64(bytes) {
     const n = bytes.length;
     const dv = new DataView(bytes.buffer, bytes.byteOffset, n);
@@ -227,10 +235,9 @@
     const full = n - (n % 8);
     for (let p = 0; p < full; p += 8) word(dv.getUint32(p, true), dv.getUint32(p + 4, true));
     if (full < n) {
-      const last = new Uint8Array(8);
-      last.set(bytes.subarray(full, n));
-      const ld = new DataView(last.buffer);
-      word(ld.getUint32(0, true), ld.getUint32(4, true));
+      lastBuf.fill(0);
+      lastBuf.set(bytes.subarray(full, n));
+      word(lastDv.getUint32(0, true), lastDv.getUint32(4, true));
     }
     // h ^= h >> s, for s < 32.
     const xs = (s) => {
