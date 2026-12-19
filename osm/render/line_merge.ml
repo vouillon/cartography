@@ -434,7 +434,8 @@ let oriented name cls (keys : string list E.t) values (l : int list E.t) =
     ]
     (fun c k v l -> reverse_if_backward ~cls:c (Rules.zip k v) l)
 
-let directed_bucket b = b land (Layering.oneway_bit lor Layering.sided_bit) <> 0
+let directed_bucket ~cls b =
+  (b land Layering.oneway_bit <> 0) || Layering.sided cls
 
 (* ---- The queries ---- *)
 
@@ -534,7 +535,9 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                let b =
                  lay.level_row c row
                  + (if directed && ow <> 0 then Layering.oneway_bit else 0)
-                 + if Layering.sided c then Layering.sided_bit else 0
+                 + if directed && ow <> 0 && lay.contraflow_row c row then
+                     Layering.contraflow_bit
+                   else 0
                in
                let st = state_row row in
                let back = ow < 0 in
@@ -789,7 +792,7 @@ let empty_ints : int array = [||]
 let links lines =
   let pair_udf =
     Agg.udf_record "pair" Link.def
-      [ End.code; End.dx; End.dy; End.cell; End.bridge; Line.bucket ]
+      [ End.code; End.dx; End.dy; End.cell; End.bridge; Line.cls; Line.bucket ]
       (fun g o ->
         let ng = Group.length g in
         if ng < 2 then begin
@@ -804,7 +807,9 @@ let links lines =
           let codes = Group.column g End.code
           and bridges = Group.column g End.bridge in
           let directed =
-            directed_bucket (Slice.get (Group.column g Line.bucket) 0)
+            directed_bucket
+              ~cls:(Slice.get (Group.column g Line.cls) 0)
+              (Slice.get (Group.column g Line.bucket) 0)
           in
           let e0 = Slice.get codes 0 and e1 = Slice.get codes 1 in
           let w0 = way_of e0 and w1 = way_of e1 in
@@ -843,7 +848,9 @@ let links lines =
           and dy = Group.column g End.dy
           and bridges = Group.column g End.bridge in
           let directed =
-            directed_bucket (Slice.get (Group.column g Line.bucket) 0)
+            directed_bucket
+              ~cls:(Slice.get (Group.column g Line.cls) 0)
+              (Slice.get (Group.column g Line.bucket) 0)
           in
           let cell_mismatch = ref 0 in
           let super0 = super_of cell0 in
@@ -912,10 +919,15 @@ let places lines =
   and b = col ~ty:Type.int "b"
   and br = col ~ty:Type.int "bridge" in
   let cell_chains_udf =
-    Agg.udf_record "cell_chains" Pass1.def [ a; b; br; Line.bucket ] (fun g o ->
+    Agg.udf_record "cell_chains" Pass1.def
+      [ a; b; br; Line.cls; Line.bucket ]
+      (fun g o ->
         let ng = Group.length g in
         let directed =
-          ng > 0 && directed_bucket (Slice.get (Group.column g Line.bucket) 0)
+          ng > 0
+          && directed_bucket
+               ~cls:(Slice.get (Group.column g Line.cls) 0)
+               (Slice.get (Group.column g Line.bucket) 0)
         in
         let a_c = Group.column g a
         and b_c = Group.column g b
@@ -1024,6 +1036,7 @@ let places lines =
         Pass2_in.d_a;
         Pass2_in.d_b;
         Pass2_in.d_br;
+        Line.cls;
         Line.bucket;
       ] (fun g o ->
         let ng = Group.length g in
@@ -1052,7 +1065,9 @@ let places lines =
           (* Deferred cell-crossing links within one 4-deg super-cell: stitch locally
              and defer only components touching a super-cell boundary to Pass 3. *)
           let directed =
-            directed_bucket (Slice.get (Group.column g Line.bucket) 0)
+            directed_bucket
+              ~cls:(Slice.get (Group.column g Line.cls) 0)
+              (Slice.get (Group.column g Line.bucket) 0)
           in
           let da_v = Slice.Int_list.of_slice (Group.column g Pass2_in.d_a) in
           let db_v = Slice.Int_list.of_slice (Group.column g Pass2_in.d_b) in
@@ -1168,6 +1183,7 @@ let places lines =
         Pass3_in.f_cycle;
         Pass3_in.d_a;
         Pass3_in.d_b;
+        Line.cls;
         Line.bucket;
       ] (fun g o ->
         let ng = Group.length g in
@@ -1191,7 +1207,9 @@ let places lines =
         else begin
           (* Deferred super-cell-crossing links: global stitch. *)
           let directed =
-            directed_bucket (Slice.get (Group.column g Line.bucket) 0)
+            directed_bucket
+              ~cls:(Slice.get (Group.column g Line.cls) 0)
+              (Slice.get (Group.column g Line.bucket) 0)
           in
           let da_v = Slice.Int_list.of_slice (Group.column g Pass3_in.d_a) in
           let db_v = Slice.Int_list.of_slice (Group.column g Pass3_in.d_b) in
@@ -1799,11 +1817,8 @@ let materialize_undirected_from_directed db tables =
              [
                Line.osm_id;
                Line.cls;
-               (* Without the one-way bit (the level, and the sided bit, kept). *)
-               E.(
-                 (Line.bucket mod int 4)
-                 + Line.bucket / int Layering.sided_bit * int Layering.sided_bit)
-               |> as_ "bucket";
+               (* Without the one-way and contraflow bits (level kept). *)
+               E.(Line.bucket mod int 4) |> as_ "bucket";
                Line.state;
                Line.lons;
                Line.lats;

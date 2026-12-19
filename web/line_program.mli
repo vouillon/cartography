@@ -53,6 +53,7 @@ val draw :
   ?butt:bool ->
   ?wrapped:bool ->
   ?arrows:float * float ->
+  ?double_arrows:bool ->
   ?dash:dash * int ->
   ?offset:float ->
   ?depth:float ->

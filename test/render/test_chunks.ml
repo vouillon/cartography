@@ -2191,7 +2191,7 @@ let test_lanes () =
   check "lanes: minor roads, cliffs sided, roads and lanes on both sides not"
     (named minor_right = "minor_lane_right"
     && Layering.sided (cls "cliff")
-    && Layering.bucket (cls "cliff") [] = Layering.sided_bit
+    && Layering.bucket (cls "cliff") [] = 0
     && Layering.sided (cls "minor_lane_left")
     && Layering.directed (cls "minor_lane_left")
     && Layering.layered (cls "secondary_lanes")
@@ -2199,10 +2199,20 @@ let test_lanes () =
     && (not (Layering.sided (cls "minor_lanes")))
     && not (Layering.sided (cls "protected_area")))
     "";
-  check "lanes: the sided bit in every tier, the one-way bit where arrows are"
-    (Layering.tier_bucket ~max_zoom:infinity 13 = 13
-    && Layering.tier_bucket ~max_zoom:14. 13 = 9
-    && Layering.tier_bucket ~max_zoom:14. 8 = 8
+  check "oneway: contraflow bit for two-way cycling on one-way roads"
+    (Layering.bucket (cls "minor") [ ("oneway", "yes") ] = Layering.oneway_bit
+    && Layering.bucket (cls "minor")
+         [ ("oneway", "yes"); ("oneway:bicycle", "no") ]
+       = Layering.oneway_bit + Layering.contraflow_bit
+    && Layering.bucket (cls "minor_lane_left")
+         [ ("oneway", "yes"); ("cycleway", "opposite_lane") ]
+       = Layering.oneway_bit + Layering.contraflow_bit
+    && Layering.bucket (cls "minor")
+         [ ("oneway", "yes"); ("oneway:bicycle", "yes"); ("cycleway", "opposite") ]
+       = Layering.oneway_bit
+    && Layering.bucket (cls "minor") [ ("oneway:bicycle", "no") ] = 0
+    && Layering.tier_bucket ~max_zoom:infinity 13 = 13
+    && Layering.tier_bucket ~max_zoom:14. 13 = 1
     && Layering.tier_bucket ~max_zoom:14. 5 = 1)
     "";
   check "lanes: labelled as their roads"

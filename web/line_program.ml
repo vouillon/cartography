@@ -93,7 +93,7 @@ uniform float u_ppu;           // device pixels per Mercator metre
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
 uniform float u_half_width;    // device pixels
 uniform int u_butt;            // 1: butt caps at polyline ends; 2: wrapped closed ring (ghosts at u_first-1, u_last+1)
-uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule
+uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows
 uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel)
 uniform highp sampler2D u_dist; // mode 2: (distance along the polyline, its length) per point
 uniform int u_dist_shift;      // mode 2: the texel of point i is i + u_dist_shift
@@ -170,12 +170,14 @@ void main() {
   vec2 t0 = t;  // the segment's direction on the line (the joins' bisectors)
   bool at_b = (corner & 1) == 1;
   float side = (corner & 2) == 2 ? 1.0 : -1.0;
-  if (u_mode == 1) {
+  if (u_mode == 1 || u_mode == 3) {
+    bool dbl = u_mode == 3;
     float hw = u_half_width;
     float k = u_arrow.y;
-    float L = clamp(10.0 + 0.25 * (2.0 * hw / k - 4.0), 10.0, 15.0) * k;
-    float spacing = max(u_arrow.x, 8.0 * L);
-    float hh = min(0.32 * L, hw - 0.5 * k);
+    float baseL = clamp(10.0 + 0.25 * (2.0 * hw / k - 4.0), 10.0, 15.0) * k;
+    float L = dbl ? 1.35 * baseL : baseL;
+    float spacing = max(u_arrow.x, 8.0 * baseL);
+    float hh = min((dbl ? 0.27 : 0.32) * L, hw - 0.5 * k);
     if (hh <= 0.0 || len < max(L + 4.0 * k, 0.4 * spacing)) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       v_pos = vec2(0.0);
@@ -185,8 +187,8 @@ void main() {
       v_dash = vec2(0.0, 1.0);
       return;
     }
-    float hl = 0.42 * L;
-    float sh = clamp(0.08 * L, 0.8 * k, 1.1 * k);
+    float hl = (dbl ? 0.29 : 0.42) * L;
+    float sh = clamp(0.08 * baseL, 0.8 * k, 1.1 * k);
     float n_arrows = max(1.0, floor(len / spacing));
     float period = len / n_arrows;
     float ry = hh + 1.5;
@@ -318,17 +320,27 @@ uniform vec4 u_dash;
 uniform float u_offset;
 out vec4 o_colour;
 void main() {
-  if (u_mode == 1) {
+  if (u_mode == 1 || u_mode == 3) {
     float period = v_len;
     float u = v_pos.x - (floor(v_pos.x / period) + 0.5) * period;
     float v = abs(v_pos.y);
     float tip = v_butt.x, sh = v_butt.y;
     float u0 = v_arrow.x, hh = v_arrow.y, hl = v_arrow.z, inv_hyp = v_arrow.w;
-    float d_tri = max(u0 - u, (v * hl - (tip - u) * hh) * inv_hyp);
-    float d_shaft = max(v - sh, max(-tip - u, u - u0 - 0.5));
+    float ua = u_mode == 3 ? abs(u) : u;
+    float d_tri = max(u0 - ua, (v * hl - (tip - ua) * hh) * inv_hyp);
+    float d_shaft = u_mode == 3
+      ? max(v - sh, ua - u0 - 0.5)
+      : max(v - sh, max(-tip - u, u - u0 - 0.5));
     float alpha = clamp(0.5 - min(d_tri, d_shaft), 0.0, 1.0);
     if (alpha <= 0.0) discard;
-    o_colour = u_colour * alpha;
+    vec4 col = u_colour;
+    if (u_mode == 3) {
+      // +u points in motor-vehicle one-way direction (u_colour, black);
+      // -u points in the bicycle-only contraflow direction (cycling blue).
+      vec4 bike = vec4(0.071, 0.251, 0.902, 1.0);
+      col = mix(bike, u_colour, smoothstep(-0.5, 0.5, u));
+    }
+    o_colour = col * alpha;
     return;
   }
   bool full_clip = u_offset != 0.0;
@@ -633,8 +645,8 @@ let set_centre t x y =
 
 type dash = { period : float; fraction : float; round : bool; fit : bool }
 
-let draw ?(butt = false) ?(wrapped = false) ?arrows ?dash ?(offset = 0.)
-    ?(depth = 0.) t ~first ~count ~colour ~half_width =
+let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
+    ?dash ?(offset = 0.) ?(depth = 0.) t ~first ~count ~colour ~half_width =
   let gl = t.gl in
   if
     (not butt) && (not wrapped) && Option.is_none arrows && Option.is_none dash
@@ -739,9 +751,10 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?dash ?(offset = 0.)
     end;
     (match (arrows, dash) with
     | Some (spacing, dpr), _ ->
-        if t.last_mode <> 1 then begin
-          gl##uniform1i t.mode 1;
-          t.last_mode <- 1
+        let mode = if double_arrows then 3 else 1 in
+        if t.last_mode <> mode then begin
+          gl##uniform1i t.mode mode;
+          t.last_mode <- mode
         end;
         if spacing <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
           gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr);

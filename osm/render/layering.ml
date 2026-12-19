@@ -2,7 +2,7 @@ let min (a : int) (b : int) = if a <= b then a else b
 let levels = 4
 let underpass_level = 3
 let oneway_bit = 4
-let sided_bit = 8
+let contraflow_bit = 8
 let buckets = 16
 let step = 50
 
@@ -117,8 +117,17 @@ let directed_table =
         (String.equal (Style.road_of_lanes (Style.name c)))
         directed_names)
 
+let arrows_table =
+  Array.init Style.count (fun c ->
+      directed_table.(c)
+      && List.exists
+           (fun (l : Style.layer) ->
+             match l.pass with Arrows -> true | _ -> false)
+           Style.classes.(c).layers)
+
 let layered c = c >= 0 && c < Style.count && layered_table.(c)
 let directed c = c >= 0 && c < Style.count && directed_table.(c)
+let has_arrows c = c >= 0 && c < Style.count && arrows_table.(c)
 let sided c = c >= 0 && c < Style.count && sided_table.(c)
 let beside c = c >= 0 && c < Style.count && beside_table.(c)
 
@@ -140,6 +149,30 @@ let oneway c tags =
         | _, Some ("motorway" | "motorway_link") -> 1
         | _ -> 0)
 
+let is_opposite_cycleway = function
+  | Some ("opposite" | "opposite_lane" | "opposite_track" | "opposite_share_busway") ->
+      true
+  | _ -> false
+
+let is_contraflow_oneway = function
+  | Some ("-1" | "reverse" | "no" | "false" | "0") -> true
+  | _ -> false
+
+let bicycle_contraflow c tags =
+  if not (has_arrows c) then false
+  else if oneway c tags = 0 then false
+  else
+    let get k = assoc_str k tags in
+    match get "oneway:bicycle" with
+    | Some ("yes" | "true" | "1" | "-1" | "reverse") -> false
+    | Some ("no" | "false" | "0") -> true
+    | _ ->
+        is_opposite_cycleway (get "cycleway")
+        || is_opposite_cycleway (get "cycleway:left")
+        || is_opposite_cycleway (get "cycleway:right")
+        || is_contraflow_oneway (get "cycleway:left:oneway")
+        || is_contraflow_oneway (get "cycleway:right:oneway")
+
 let level c tags =
   if not (layered c) then 0
   else
@@ -153,14 +186,16 @@ let level c tags =
     if l < 0 then underpass_level else min 2 l
 
 let bucket c tags =
+  let ow = oneway c tags <> 0 in
   level c tags
-  + (if oneway c tags <> 0 then oneway_bit else 0)
-  + if sided c then sided_bit else 0
+  + (if ow then oneway_bit else 0)
+  + if ow && bicycle_contraflow c tags then contraflow_bit else 0
 
 module C = Engine.Slice.String_list_codes
 
 type compiled = {
   oneway_row : int -> int -> int;
+  contraflow_row : int -> int -> bool;
   level_row : int -> int -> int;
   bucket_row : int -> int -> int;
 }
@@ -171,6 +206,12 @@ type cached_codes = {
   v_dict : C.dict_key;
   v_size : int;
   k_oneway : int;
+  k_oneway_bicycle : int;
+  k_cycleway : int;
+  k_cycleway_left : int;
+  k_cycleway_right : int;
+  k_cycleway_left_ow : int;
+  k_cycleway_right_ow : int;
   k_junction : int;
   k_highway : int;
   k_layer : int;
@@ -189,6 +230,10 @@ type cached_codes = {
   v_circular : int;
   v_motorway : int;
   v_motorway_link : int;
+  v_opposite : int;
+  v_opposite_lane : int;
+  v_opposite_track : int;
+  v_opposite_share_busway : int;
 }
 
 let layering_cache : cached_codes option Domain.DLS.key =
@@ -211,6 +256,12 @@ let compile ~keys:kc ~values:vc =
             v_dict = C.dict_key vc;
             v_size = C.dict_size vc;
             k_oneway = C.find_code kc "oneway";
+            k_oneway_bicycle = C.find_code kc "oneway:bicycle";
+            k_cycleway = C.find_code kc "cycleway";
+            k_cycleway_left = C.find_code kc "cycleway:left";
+            k_cycleway_right = C.find_code kc "cycleway:right";
+            k_cycleway_left_ow = C.find_code kc "cycleway:left:oneway";
+            k_cycleway_right_ow = C.find_code kc "cycleway:right:oneway";
             k_junction = C.find_code kc "junction";
             k_highway = C.find_code kc "highway";
             k_layer = C.find_code kc "layer";
@@ -229,6 +280,10 @@ let compile ~keys:kc ~values:vc =
             v_circular = C.find_code vc "circular";
             v_motorway = C.find_code vc "motorway";
             v_motorway_link = C.find_code vc "motorway_link";
+            v_opposite = C.find_code vc "opposite";
+            v_opposite_lane = C.find_code vc "opposite_lane";
+            v_opposite_track = C.find_code vc "opposite_track";
+            v_opposite_share_busway = C.find_code vc "opposite_share_busway";
           }
         in
         Domain.DLS.set layering_cache (Some d);
@@ -285,12 +340,62 @@ let compile ~keys:kc ~values:vc =
       in
       if l < 0 then underpass_level else min 2 l
   in
-  let bucket_row c row =
-    level_row c row
-    + (if oneway_row c row <> 0 then oneway_bit else 0)
-    + if sided c then sided_bit else 0
+  let is_opp v =
+    v >= 0
+    && (v = d.v_opposite || v = d.v_opposite_lane || v = d.v_opposite_track
+       || v = d.v_opposite_share_busway)
   in
-  { oneway_row; level_row; bucket_row }
+  let is_cf_ow v =
+    v >= 0
+    && (v = d.v_m1 || v = d.v_reverse || v = d.v_no || v = d.v_false
+       || v = d.v_0)
+  in
+  let contraflow_row c row =
+    if not (has_arrows c) then false
+    else
+      let k0 = C.row_start kc row and k1 = C.row_end kc row in
+      let v0 = C.row_start vc row in
+      let len = k1 - k0 in
+      let owb = ref (-1)
+      and cw = ref (-1)
+      and cwl = ref (-1)
+      and cwr = ref (-1)
+      and cwlo = ref (-1)
+      and cwro = ref (-1) in
+      for j = 0 to len - 1 do
+        let k = C.code kc (k0 + j) in
+        if k = d.k_oneway_bicycle then (if !owb < 0 then owb := C.code vc (v0 + j))
+        else if k = d.k_cycleway then (if !cw < 0 then cw := C.code vc (v0 + j))
+        else if k = d.k_cycleway_left then
+          (if !cwl < 0 then cwl := C.code vc (v0 + j))
+        else if k = d.k_cycleway_right then
+          (if !cwr < 0 then cwr := C.code vc (v0 + j))
+        else if k = d.k_cycleway_left_ow then
+          (if !cwlo < 0 then cwlo := C.code vc (v0 + j))
+        else if k = d.k_cycleway_right_ow then
+          if !cwro < 0 then cwro := C.code vc (v0 + j)
+      done;
+      let owb = !owb in
+      if owb >= 0 then
+        if
+          owb = d.v_yes || owb = d.v_true || owb = d.v_1 || owb = d.v_m1
+          || owb = d.v_reverse
+        then false
+        else if owb = d.v_no || owb = d.v_false || owb = d.v_0 then true
+        else
+          is_opp !cw || is_opp !cwl || is_opp !cwr || is_cf_ow !cwlo
+          || is_cf_ow !cwro
+      else
+        is_opp !cw || is_opp !cwl || is_opp !cwr || is_cf_ow !cwlo
+        || is_cf_ow !cwro
+  in
+  let bucket_row c row =
+    let ow = oneway_row c row <> 0 in
+    level_row c row
+    + (if ow then oneway_bit else 0)
+    + if ow && contraflow_row c row then contraflow_bit else 0
+  in
+  { oneway_row; contraflow_row; level_row; bucket_row }
 
 (* The least zooms of the arrows and of the casings of layered classes: below them, a
    tier needs neither the one-way bit nor the levels (see the mli). *)
@@ -315,8 +420,7 @@ let stack_zoom = 14.
 
 let tier_bucket ~max_zoom b =
   let oneway =
-    (if max_zoom >. arrow_zoom then b land oneway_bit else 0)
-    lor (b land sided_bit)
+    if max_zoom >. arrow_zoom then b land (oneway_bit lor contraflow_bit) else 0
   in
   let level = b land 3 in
   let level =
@@ -365,10 +469,12 @@ let layers ?(dashes = true) () =
       in
       let bs =
         let ls = if layered c then List.init levels Fun.id else [ 0 ] in
-        let ls =
-          if directed c then ls @ List.map (fun l -> l + oneway_bit) ls else ls
-        in
-        if sided c then List.map (fun b -> b + sided_bit) ls else ls
+        if directed c then
+          let ow = List.map (fun l -> l + oneway_bit) ls in
+          if has_arrows c then
+            ls @ ow @ List.map (fun l -> l + oneway_bit + contraflow_bit) ls
+          else ls @ ow
+        else ls
       in
       List.concat_map
         (fun b ->

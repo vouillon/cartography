@@ -262,6 +262,10 @@ type t = {
       (** By key: the group has a dashed layer (none with dashes off). *)
   has_offset : bool array;
       (** By key: the group has an offset stroke layer (none with offsets off). *)
+  contraflow : bool array;
+      (** By key: the group is a one-way road allowing two-way cycling
+          (bucket bit 8, confirmed by a matching non-contraflow arrows layer
+          for backward compatibility with older manifests). *)
   dash_fit : bool;
   mutable dash_ms : float;
   mutable dash_points : int;
@@ -459,6 +463,24 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
             o.((l.cls * m.buckets) + l.bucket) <- true)
         m.layers;
     o
+  and contraflow =
+    let n = Array.length m.classes * m.buckets in
+    let has_arrow = Array.make n false in
+    Array.iter
+      (fun (l : Map_manifest.layer) ->
+        if l.pass == Arrows then
+          has_arrow.((l.cls * m.buckets) + l.bucket) <- true)
+      m.layers;
+    let cf = Array.make n false in
+    Array.iter
+      (fun (l : Map_manifest.layer) ->
+        if
+          l.pass == Arrows && l.bucket land 8 <> 0
+          && l.bucket lxor 8 < m.buckets
+          && has_arrow.((l.cls * m.buckets) + (l.bucket lxor 8))
+        then cf.((l.cls * m.buckets) + l.bucket) <- true)
+      m.layers;
+    cf
   in
   (match decoder with
   | Wasm w -> Tri_wasm.set_masks w ~owner:id ~buckets:m.buckets ~dashed ~has_offset
@@ -498,6 +520,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     pass_mask;
     dashed;
     has_offset;
+    contraflow;
     dash_fit;
     dash_ms = 0.;
     dash_points = 0;
@@ -1244,6 +1267,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   let arrows (l : Map_manifest.layer) =
     if l.pass == Arrows then Some (100. *. cam.dpr, cam.dpr) else None
   in
+  let double_arrows (l : Map_manifest.layer) =
+    l.pass == Arrows && t.theme == Map_theme.Cycling
+    && t.contraflow.((l.cls * m.buckets) + l.bucket)
+  in
   let arrows_drawn (l : Map_manifest.layer) =
     l.pass != Arrows
     || Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
@@ -1599,7 +1626,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   (* Translucent strokes (e.g. protected_area, fading strokes): accumulate
                      union SDF coverage in an R8 FBO with gl.MAX so overlapping segments
                      and vertex joins never stack alpha, then composite once at [z]. *)
-                  let translucent = colour.a <. 0.999 in
+                  let translucent = colour.a <. 0.999 && not (double_arrows l) in
                   let cov_ct = ref None in
                   let begin_cov () =
                     if translucent && Option.is_none !cov_ct then
@@ -1691,9 +1718,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                               | _ -> None
                             in
                             Line_program.draw t.line ~butt:(butt l)
-                              ~wrapped:s.s_wrapped ?arrows:(arrows l) ?dash
-                              ?offset ~depth:sd ~first:s.s_first
-                              ~count:s.s_count ~colour:sc ~half_width:half;
+                              ~wrapped:s.s_wrapped ?arrows:(arrows l)
+                              ~double_arrows:(double_arrows l) ?dash ?offset
+                              ~depth:sd ~first:s.s_first ~count:s.s_count
+                              ~colour:sc ~half_width:half;
                             incr calls;
                             segments := !segments + s.s_count - 1)
                           slices
@@ -1733,10 +1761,11 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                     | _ -> None
                                   in
                                   Line_program.draw t.line ~butt:(butt l)
-                                    ?arrows:(arrows l) ?dash ?offset
-                                    ~depth:(seg_depth ()) ~first:gr.point_first
-                                    ~count:gr.point_count ~colour:(seg_colour ())
-                                    ~half_width:half;
+                                    ?arrows:(arrows l)
+                                    ~double_arrows:(double_arrows l) ?dash
+                                    ?offset ~depth:(seg_depth ())
+                                    ~first:gr.point_first ~count:gr.point_count
+                                    ~colour:(seg_colour ()) ~half_width:half;
                                   incr calls;
                                   segments := !segments + gr.point_count - 1)
                           | _ -> ()
@@ -1793,8 +1822,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                 (* Bridges end square, so that their casing does not cut
                                    across the road they continue. *)
                                 Line_program.draw t.line ~butt:(butt l)
-                                  ?arrows:(arrows l) ?dash ?offset ~depth:sd
-                                  ~first ~count ~colour:sc ~half_width:half;
+                                  ?arrows:(arrows l)
+                                  ~double_arrows:(double_arrows l) ?dash ?offset
+                                  ~depth:sd ~first ~count ~colour:sc
+                                  ~half_width:half;
                                 incr calls;
                                 segments := !segments + count - 1)
                               (List.rev !ranges)

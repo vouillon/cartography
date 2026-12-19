@@ -146,6 +146,7 @@ let cycling_paint cls (l : Map_manifest.layer) =
   let is_outline = match l.pass with Outline -> true | _ -> false in
   let is_casing = match l.pass with Casing -> true | _ -> false in
   let is_inline = match l.pass with Inline -> true | _ -> false in
+  let is_arrows = match l.pass with Arrows -> true | _ -> false in
   let is_offset_lane = is_inline && Option.is_some p.offset && is_lane_class cls in
   if is_offset_lane then
     {
@@ -155,6 +156,7 @@ let cycling_paint cls (l : Map_manifest.layer) =
       min_zoom = 13.5;
       fade_zoom = 14.;
     }
+  else if is_arrows then { p with colour = hex 0x262930 }
   else
     let base_cls =
       let strip sfx =

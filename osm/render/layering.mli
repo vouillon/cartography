@@ -37,12 +37,13 @@ val underpass_level : int
 val oneway_bit : int
 (** 4. *)
 
-val sided_bit : int
-(** 8. *)
+val contraflow_bit : int
+(** 8: set alongside {!oneway_bit} when a one-way road allows two-way cycling
+    ([oneway:bicycle=no] or an opposite cycleway). *)
 
 val buckets : int
-(** 16: levels [0 .. 3], [4 .. 7] (one-way), and those plus 8 (sided): a sided
-    class has only the latter, so its layers are as many as another's. *)
+(** 16: levels [0 .. 3], [4 .. 7] (one-way), and [12 .. 15] (one-way with
+    two-way cycling). *)
 
 val step : int
 (** 50: more than the span of the z's of the layers of the layered classes (48
@@ -63,9 +64,8 @@ val sided : int -> bool
 (** The class is a line class with a stroke beside its line, on one side
     ({!Map_format.Map_pack.offset}: a cycle lane on the right or left of a road,
     a cliff's ticks), not mirrored by the same stroke on the other side (lanes
-    on both sides): its features get the sided bit (8) in every tier, and keep
-    their direction ({!Line_merge} joins them head to tail only), as one-way
-    roads, but without arrows. *)
+    on both sides): its lines keep their direction ({!Line_merge} joins them
+    head to tail only), as one-way roads, in every tier. *)
 
 val oneway : int -> Style.tags -> int
 (** [oneway cls tags]: 1 when the way is one-way in its direction, -1 against
@@ -74,14 +74,20 @@ val oneway : int -> Style.tags -> int
     without the tag, implied by [junction=roundabout] or [circular] and by
     [highway=motorway] or [motorway_link] (1). *)
 
+val bicycle_contraflow : int -> Style.tags -> bool
+(** [bicycle_contraflow cls tags]: [true] when a directed road with arrows is
+    one-way for motor vehicles but two-way for bicycles ([oneway:bicycle=no] or
+    an opposite cycleway tag). *)
+
 val level : int -> Style.tags -> int
 
 val bucket : int -> Style.tags -> int
 (** [bucket cls tags]: [level], plus {!oneway_bit} when {!oneway} is not 0, plus
-    {!sided_bit} when the class is {!sided}. *)
+    {!contraflow_bit} when {!bicycle_contraflow} also holds. *)
 
 type compiled = {
   oneway_row : int -> int -> int;
+  contraflow_row : int -> int -> bool;
   level_row : int -> int -> int;
   bucket_row : int -> int -> int;
 }
@@ -104,9 +110,9 @@ val stack_zoom : float
 
 val tier_bucket : max_zoom:float -> int -> int
 (** The bucket a feature gets in a tier drawn below [max_zoom]:
-    - without the one-way bit when the tier draws no arrows
-      ([max_zoom <= arrow_zoom]: its lines are joined without direction, but
-      those of {!sided} classes, which keep the sided bit in every tier);
+    - without the one-way and contraflow bits when the tier draws no arrows
+      ([max_zoom <= arrow_zoom]: its lines are joined without direction, except
+      those of {!sided} classes);
     - at level 0 when it draws no casing ([max_zoom <= casing_zoom]): a bridge
       is then a line among others, drawn in the style's order, which changes
       only the order at a crossing, a pixel or two;
