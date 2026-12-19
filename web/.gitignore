@@ -12,8 +12,9 @@ data/*.chunks
 # Larger chunked maps kept out of the site's data/ (not copied into the build): e.g.
 # web/data/idf/ (Ile-de-France), linked in by EXTRA_DATA=web/data/idf web/test/phone.sh
 data/*/
-# Routing cell packs: osmq routing-pack ... --cells N (NAME.rcells, NAME.rchunks)
+# Routing cell packs: osmq routing-pack ... --cells N (NAME.rcells, NAME.rcellsidx, NAME.rchunks)
 data/*.rcells
+data/*.rcellsidx
 data/*.rchunks
 # Regional terrain packs built by dem-rs/build.py
 data/*.dempack

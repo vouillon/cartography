@@ -301,7 +301,8 @@ async function cellsRegion(cdp, r, target) {
   await click(cdp, s, p1);
   st = await waitSettled(cdp, s, 1);
   onlyGroup(st, st.cells.group, 'short route');
-  if (!st.cells.groups[st.cells.group].skeleton) fail(`${r.name} cells short: the profile's T not loaded after the route`);
+  if (st.cells.groups[st.cells.group].pieces > 0 && !st.cells.groups[st.cells.group].skeleton)
+    fail(`${r.name} cells short: the profile's pieces not loaded after the route`);
   const log = await routeLog(cdp, s);
   if (log.length !== 1) fail(`${r.name} cells short: ${log.length} routes logged`);
   else {
@@ -310,7 +311,7 @@ async function cellsRegion(cdp, r, target) {
     if (e[7] !== 0) fail(`${r.name} cells short: no route (status ${e[7]})`);
     note(`short route (strict, ${sh.profile}): ${(e[9] / 1e4).toFixed(3)} km, = native monolithic: ${bad === 0 ? 'yes' : 'NO'}; ` +
       `${st.cells.loaded} of ${st.cells.count} cells loaded, ${kB(st.cells.fetched)} fetched in ${st.cells.fetches} requests ` +
-      `(${(100 * st.cells.fetched / st.cells.total).toFixed(1)}% of the chunks); last customisation ${st.cells.customCells} cells ${st.cells.cellMs.toFixed(1)} ms, T ${st.cells.tMs.toFixed(1)} ms`);
+      `(${(100 * st.cells.fetched / st.cells.total).toFixed(1)}% of the chunks); last customisation ${st.cells.customCells} cells ${(st.cells.cellMs ?? 0).toFixed(1)} ms, T ${(st.cells.tMs ?? 0).toFixed(1)} ms`);
   }
   // Drag the destination.
   {
@@ -416,9 +417,8 @@ async function cellsBytes(cdp, r) {
   const c = r.cells;
   const pack = join(r.data || plan.data, `${r.name}.routing`);
   for (const profile of ['car', 'bicycle', 'foot']) {
-    // routeprefetch=1: the start (manifest and T) is fetched before any point, so that it is measured apart.
-    const query = `map=data/${r.name}.map&routing=data/${r.name}.rcells&view=${c.view.join(',')}&profile=${profile}&routeprefetch=1`;
-    const phase = async (hybrid, ends, what) => {
+    const query = `map=data/${r.name}.map&routing=data/${r.name}.rcells&view=${c.view.join(',')}&profile=${profile}`;
+    const phase = async (ends, what) => {
       const page = await openPage(cdp, `${plan.base}?${query}`, { width: r.width, height: r.height, timeout_ms: plan.timeout_ms || 120000 });
       const s = page.sessionId;
       if (page.state !== 'ready') {
@@ -426,14 +426,8 @@ async function cellsBytes(cdp, r) {
         await page.detach();
         return null;
       }
-      let st0 = await waitSettled(cdp, s, 0);
-      for (let i = 0; i < 2400 && !(st0.cells && st0.cells.groups[st0.cells.group].skeleton && st0.pending === 0); i++) {
-        await sleep(50);
-        st0 = await evaluate(cdp, s, '__map.routeState()');
-      }
-      if (!st0.cells.groups[st0.cells.group].skeleton) fail(`${r.name} bytes ${profile} ${what}: T not prefetched`);
+      const st0 = await waitSettled(cdp, s, 0);
       const g = st0.cells.group;
-      if (hybrid) await evaluate(cdp, s, '__map.routeHybrid(true)');
       const q0 = await toFrame(cdp, s, await px(cdp, s, ends.from));
       const q1 = await toFrame(cdp, s, await px(cdp, s, ends.to));
       await evaluate(cdp, s, `__map.clearRouteLog(); __map.setRoute(${q0[0]}, ${q0[1]}, ${q1[0]}, ${q1[1]}) || 0`);
@@ -450,12 +444,12 @@ async function cellsBytes(cdp, r) {
       return { g, cells: st.cells.groups[g].cells, start: st0.cells.fetched, startReq: st0.cells.fetches, bytes: st.cells.fetched - st0.cells.fetched,
                req: st.cells.fetches - st0.cells.fetches, loaded: st.cells.groups[g].loaded, same: cmp.bad === 0, km: lg.length ? lg[lg.length - 1][9] / 1e4 : 0 };
     };
-    const sh = await phase(false, c.short, 'short');
-    const lo = await phase(true, c.long, 'long');
+    const sh = await phase(c.short, 'short');
+    const lo = await phase(c.long, 'long');
     if (!sh || !lo) continue;
-    note(`bytes ${profile} (group ${sh.g}, ${sh.cells} cells): start ${kB(sh.start)} (manifest included) in ${sh.startReq} range requests; ` +
-      `short route (strict, ${sh.km.toFixed(2)} km) +${kB(sh.bytes)} in ${sh.req} requests, ${sh.loaded} cells, = native: ${sh.same ? 'yes' : 'NO'}; ` +
-      `long route from a fresh start (hybrid, ${lo.km.toFixed(2)} km) +${kB(lo.bytes)} in ${lo.req} requests, ${lo.loaded} cells, = native: ${lo.same ? 'yes' : 'NO'}`);
+    note(`bytes ${profile} (group ${sh.g}, ${sh.cells} cells): manifest ${kB(sh.start)}; ` +
+      `short route (${sh.km.toFixed(2)} km) +${kB(sh.bytes)} in ${sh.req} requests, ${sh.loaded} cells, = native: ${sh.same ? 'yes' : 'NO'}; ` +
+      `long route from cold start (${lo.km.toFixed(2)} km) +${kB(lo.bytes)} in ${lo.req} requests, ${lo.loaded} cells, = native: ${lo.same ? 'yes' : 'NO'}`);
   }
 }
 

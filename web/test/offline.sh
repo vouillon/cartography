@@ -84,11 +84,11 @@ link() { [ -f "$1" ] && ln -sfn "$1" "$WORK/site/data/$2"; return 0; }
 rm -f "$WORK/site/data/luxembourg".* "$WORK/site/data/regen".*
 if has "$ready" luxembourg; then
   link "$DATA/maps/luxembourg.map" luxembourg.map; link "$DATA/maps/luxembourg.mapidx" luxembourg.mapidx; link "$DATA/maps/luxembourg.chunks" luxembourg.chunks
-  link "$PACKS/luxembourg.rcells" luxembourg.rcells; link "$PACKS/luxembourg.rchunks" luxembourg.rchunks
+  link "$PACKS/luxembourg.rcells" luxembourg.rcells; link "$PACKS/luxembourg.rcellsidx" luxembourg.rcellsidx; link "$PACKS/luxembourg.rchunks" luxembourg.rchunks
 fi
 if has "$ready" paris; then
   link "$DATA/maps/idf/paris.map" idf/paris.map; link "$DATA/maps/idf/paris.mapidx" idf/paris.mapidx; link "$DATA/maps/idf/paris.chunks" idf/paris.chunks
-  link "$PACKS/idf.rcells" idf/paris.rcells; link "$PACKS/idf.rchunks" idf/paris.rchunks
+  link "$PACKS/idf.rcells" idf/paris.rcells; link "$PACKS/idf.rcellsidx" idf/paris.rcellsidx; link "$PACKS/idf.rchunks" idf/paris.rchunks
 fi
 REGEN=
 has "$ready" regen && REGEN=$DATA/regen

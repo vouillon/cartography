@@ -6,9 +6,9 @@
     {b Keys.} A map or label chunk (or a page of a map's index file) is ["m"]
     followed by the BLAKE2b-128 of its bytes in hex (manifest versions 6 and 7),
     or ["s"] followed by their SHA-256/128 (version 8, December 11, 2026), as
-    its manifest gives it ({!map_key}). Terrain blobs use ["s"] with the same
-    SHA-256/128 scheme. A routing chunk is ["r"] followed by the hash64 of its
-    bytes ({!routing_key}). The first letter names the hash function the worker
+    its manifest gives it ({!map_key}). Terrain blobs and routing cell-pack
+    chunks and index pages (format 7) use ["s"] with the same SHA-256/128
+    scheme ({!routing_key}). The first letter names the hash function the worker
     checks the bytes with. A key names exactly one content: a cached chunk is
     valid for every manifest naming its key, and a regenerated map, whose
     manifest names other keys, can never be drawn with old chunks. A map rebuilt
@@ -57,9 +57,9 @@ val map_key : Map_format.Map_manifest.content_hash -> string -> string
 (** The key of a map or label chunk (or of an index page) from the map's hash
     function and its 16-byte hash (the manifest's). *)
 
-val routing_key : lo:int32 -> hi:int32 -> string
-(** The key of a routing chunk from its hash64 (the two words of the [.rcells]
-    manifest's [chunk_hash] section, low first). *)
+val routing_key : string -> string
+(** The key of a format-7 routing chunk or index page from its 16-byte
+    SHA-256/128 digest (["s"] followed by 32 lowercase hex digits). *)
 
 val has : t -> string -> bool
 val forget : t -> string -> unit

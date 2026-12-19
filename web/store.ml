@@ -90,7 +90,7 @@ let map_key (kind : Map_format.Map_manifest.content_hash) hash =
   done;
   Bytes.unsafe_to_string b
 
-let routing_key ~lo ~hi = Printf.sprintf "r%08lx%08lx" hi lo
+let routing_key hash = map_key Map_format.Map_manifest.Sha256_128 hash
 
 let ask_persist t =
   (* Window only (not in workers): asks the browser not to evict the origin's storage

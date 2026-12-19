@@ -1,27 +1,39 @@
-//! Writer of the cell pack ([`cch::cells`], format 6) from a monolithic
+//! Writer of the cell pack ([`cch::cells`], format 7) from a monolithic
 //! routing pack: per profile group, the cut of its separator tree into
-//! cells (at most so many vertices and bytes each: the depth of the cut is
-//! chosen per group), the skeleton T and the hybrid defaults (optional); the
-//! geometry chunks (each stored once, its edges in Hilbert order, its
-//! shapes as BP32 deltas on the 0.1 grid); the manifest.
+//! self-contained cells (`OSMRCELL`) and path-wise precomputed separator
+//! pieces (`OSMRSEPP` + per-metric `OSMRSEPM`), shared geometry chunks
+//! (`OSMRGEOM` in Hilbert order with BP32 0.1-grid shapes), a small root
+//! manifest (`NAME.rcells`) and optional spatial index pages
+//! (`NAME.rcellsidx`, `OSMRCPAG`), all content-hashed with `SHA-256/128`.
 
 use cch::bp32::{self, zigzag32};
 use cch::cells::{
-    CELL_MAGIC, DEFAULTS_MAGIC, E_BWD, E_FWD, E_SOURCE_LOW, GEOM_MAGIC, GEOM_VERSION,
-    MANIFEST_MAGIC, MANIFEST_REVISION, MANIFEST_VERSION, QUANTUM_MM, SIZE_CELLS, SIZE_CHUNKS,
-    SIZE_EDGES, SIZE_GEOM_VERSION, SIZE_GEOMS, SIZE_GROUPS, SIZE_HYBRID, SIZE_MANIFEST_REVISION,
-    SIZE_MAX_EDGE_POINTS, SIZE_METRICS, SIZE_PART_VERSION, SIZE_POINTS, SIZE_SEGMENTS, SIZES,
-    SKELETON_MAGIC, VERSION, gaps, grid_of, hash64, up_deltas,
+    CELL_MAGIC, CHUNK_CELL, CHUNK_GEOM, CHUNK_PIECE, CHUNK_PIECE_METRIC, E_BWD, E_FWD,
+    E_SOURCE_LOW, GEOM_MAGIC, HASH_BYTES, MANIFEST_MAGIC, PAGE_MAGIC, PIECE_LEAF, PIECE_MAGIC,
+    PIECE_METRIC_MAGIC, QUANTUM_MM, SIZE_CELLS, SIZE_CHUNKS, SIZE_CHUNKS_BYTES_HI,
+    SIZE_CHUNKS_BYTES_LO, SIZE_EDGES, SIZE_GEOMS, SIZE_GROUPS, SIZE_INDEX_BYTES_HI,
+    SIZE_INDEX_BYTES_LO, SIZE_MAX_EDGE_POINTS, SIZE_METRICS, SIZE_PAGES, SIZE_PIECES, SIZE_POINTS,
+    SIZE_ROOT_CHUNKS, SIZE_SEGMENTS, SIZES, VERSION, encode_piece_how, gaps, gaps_from, grid_of,
+    up_deltas,
 };
+use cch::customize::{EDGE, NO_HOW};
 use cch::flat::Writer;
 use cch::pack::Pack;
+use cch::sha256::sha256_128;
 use cch::{Cch, INF, INVALID, Metric, SeparatorTree};
 use std::collections::BTreeMap;
 use std::io::Write;
 
+/// Default maximum upward arcs coalesced into a leaf separator piece.
+pub const DEFAULT_PIECE_MAX_ARCS: usize = 65_536;
+
+/// Default cells per manifest index page (`OSMRCPAG` in `NAME.rcellsidx`).
+pub const DEFAULT_PAGE_CELLS: usize = 32;
+
 /// Cells: rank ranges made of whole consecutive sibling subtrees of at most
 /// `max` ranks in total (a single subtree may be larger only if it is a
-/// leaf of the tree). Ascending, disjoint; the other ranks are T.
+/// leaf of the tree). Ascending, disjoint; the other ranks are separator
+/// pieces.
 pub fn choose_cells(tree: &SeparatorTree, max: u32) -> Vec<(u32, u32)> {
     choose_cells_by(tree, |b, e| e - b <= max)
 }
@@ -43,7 +55,6 @@ pub fn choose_cells_by(tree: &SeparatorTree, fits: impl Fn(u32, u32) -> bool) ->
         out.push((tree.begin[0], tree.end[0]));
         return out;
     }
-    // Tree nodes too large to be in a cell: their own ranks go to T.
     let mut stack = vec![0u32];
     let mut found: Vec<(u32, u32)> = Vec::new();
     while let Some(i) = stack.pop() {
@@ -85,26 +96,25 @@ pub struct GroupStats {
     pub nodes: usize,
     /// Cell count.
     pub cells: usize,
-    /// T vertices and arcs.
+    /// Separator piece count.
+    pub pieces: usize,
+    /// Manifest page count (0 when unpaged).
+    pub pages: usize,
+    /// Total separator vertices and upward arcs across all pieces.
     pub t_nodes: usize,
     /// See `t_nodes`.
     pub t_arcs: usize,
-    /// T chunk bytes.
-    pub t_bytes: usize,
-    /// Bytes of T's geometry chunks.
-    pub t_geom_bytes: usize,
-    /// Bytes of the hybrid defaults (its metrics; one chunk each).
-    pub ext_bytes: usize,
-    /// Directions of T arcs with a default (not infinite), all its metrics,
-    /// and of all its T arcs (2 per arc and metric).
-    pub ext_set: usize,
-    /// See `ext_set`.
-    pub ext_all: usize,
+    /// Total `OSMRSEPP` bytes across all pieces.
+    pub piece_bytes: usize,
+    /// Total geometry bytes of all pieces.
+    pub piece_geom_bytes: usize,
+    /// Total `OSMRSEPM` bytes across all pieces and metrics of the group.
+    pub piece_metric_bytes: usize,
     /// Cell boxes.
     pub boxes: usize,
-    /// Per cell: vertices, boundary vertices, arcs, bytes, contribution
-    /// pairs, bytes with its geometry chunks.
-    pub per_cell: Vec<[usize; 6]>,
+    /// Per cell: vertices, boundary vertices, arcs, cell bytes, bytes with its
+    /// geometry chunks.
+    pub per_cell: Vec<[usize; 5]>,
 }
 
 /// Figures of a cut, for the reports.
@@ -112,25 +122,28 @@ pub struct GroupStats {
 pub struct CellStats {
     /// Per group.
     pub groups: Vec<GroupStats>,
-    /// Geometry chunks and their bytes.
+    /// Geometry chunks and their unique bytes.
     pub geoms: usize,
     /// See `geoms`.
     pub geom_bytes: usize,
-    /// Geometry bytes a part of a later group shares with an earlier one
-    /// (each chunk is stored once: format 5; format 4 had a copy per group).
+    /// Geometry bytes a part of a later group shares with an earlier one.
     pub geom_shared_bytes: usize,
-    /// Bytes of the copies made for the T of a later group, and of small
-    /// shared chunks (under `SHARE_MIN`).
+    /// Bytes of the copies made for pieces of a later group and small shared
+    /// chunks (under `SHARE_MIN`).
     pub geom_copy_bytes: usize,
-    /// Manifest bytes.
+    /// Root manifest bytes (`NAME.rcells`).
     pub manifest_bytes: usize,
+    /// Index pages file bytes (`NAME.rcellsidx`, 0 when unpaged).
+    pub index_bytes: usize,
 }
 
 /// The written files.
 pub struct CellPack {
-    /// The manifest file.
+    /// The root manifest file (`NAME.rcells`).
     pub manifest: Vec<u8>,
-    /// The chunks file.
+    /// The manifest index pages file (`NAME.rcellsidx`; empty when unpaged).
+    pub index: Vec<u8>,
+    /// The chunks file (`NAME.rchunks`).
     pub chunks: Vec<u8>,
     /// Figures.
     pub stats: CellStats,
@@ -153,11 +166,7 @@ fn bp(v: &[u32]) -> Vec<u8> {
 }
 
 impl EdgeData {
-    /// The edge sections (format 6 of the parts): the arcs (BP32 of `arc +
-    /// 1`, 0 for a loop) and the loops' vertices (the ends of the other
-    /// edges are their arc's), the flags, the weights.
-    /// `first_out`, `head`: the part's upward CSR, against which the ends
-    /// derived at load are checked here.
+    /// Writes edge sections (`e_arc`, `e_loop`, `e_flags`, `e_w:<profile>`).
     fn write(&self, w: &mut Writer, profiles: &[&str], first_out: &[u32], head: &[u32]) {
         for (i, &a) in self.arc.iter().enumerate() {
             let (s, t) = (self.end[2 * i], self.end[2 * i + 1]);
@@ -196,30 +205,68 @@ fn svb_bytes(v: &[u32]) -> Vec<u8> {
     s
 }
 
-/// Geometry chunks shared between groups are stored once from this size up
-/// (format 5); smaller ones get a copy next to each part needing them. 32
-/// kB since format 6's geometry (16 kB before, on chunks about 4 times
-/// larger): the copies cost file size, not route bytes, and save requests
-/// (Île-de-France bicycle long, hybrid: 51 requests at 16 kB, 39 at 32 kB,
-/// 85 with no copy; +1.5% of the file).
-pub const SHARE_MIN: usize = 32768;
+/// Geometry chunks shared between groups are stored once from this size up;
+/// smaller ones get a copy next to each part needing them.
+pub const SHARE_MIN: usize = 16384;
 
-/// The cut of one group's topology.
+/// One separator piece being built for a group.
+struct PieceBuild {
+    /// Local parent piece index within the group, or [`INVALID`] for a root piece.
+    parent: u32,
+    begin: u32,
+    own_begin: u32,
+    end: u32,
+    flags: u8,
+    /// Global ranks owned by this piece (strictly ascending).
+    ranks: Vec<u32>,
+    /// Upward CSR offsets (`ranks.len() + 1`).
+    first: Vec<u32>,
+    /// Upward heads in dense ancestor-local ID space.
+    head: Vec<u32>,
+    /// Global CCH upward arc index for each local upward arc.
+    global_arc: Vec<u32>,
+    /// Ancestor chain `[lp, parent(lp), ..., root]` (local piece indices).
+    anc_pieces: Vec<u32>,
+    /// Cumulative vertex offsets along `anc_pieces`.
+    anc_voff: Vec<u32>,
+}
+
+/// The cut of one group's topology into separator pieces and cells.
 struct GroupCut<'c> {
     cch: &'c Cch<'c>,
     cells: Vec<(u32, u32)>,
     cell_of: Vec<u32>,
-    t_ranks: Vec<u32>,
-    t_local: Vec<u32>,
-    t_first: Vec<u32>,
-    t_head: Vec<u32>,
-    /// Per cell: upward CSR (local handles) and boundary (T-local).
+    cell_parent_piece: Vec<u32>,
+    pieces: Vec<PieceBuild>,
+    piece_of: Vec<u32>,
+    piece_local: Vec<u32>,
+    /// Per cell: upward CSR (local handles) and boundary (ancestor-local IDs
+    /// in `cell_parent_piece[c]`'s ancestor chain).
     c_first: Vec<Vec<u32>>,
     c_head: Vec<Vec<u32>>,
     boundary: Vec<Vec<u32>>,
 }
 
-fn cut<'c>(cch: &'c Cch<'c>, cells: Vec<(u32, u32)>) -> GroupCut<'c> {
+/// Assigns `piece_id` as `cell_parent_piece` for all cells starting inside
+/// rank range `[b, e)`, verifying they stay within `bound`.
+fn assign_cells_parent(
+    cells: &[(u32, u32)],
+    b: u32,
+    e: u32,
+    bound: u32,
+    piece_id: u32,
+    out: &mut [u32],
+) {
+    let lo = cells.partition_point(|&(cb, _)| cb < b);
+    let mut c = lo;
+    while c < cells.len() && cells[c].0 < e {
+        assert!(cells[c].1 <= bound, "cell crosses separator node boundary");
+        out[c] = piece_id;
+        c += 1;
+    }
+}
+
+fn cut<'c>(cch: &'c Cch<'c>, cells: Vec<(u32, u32)>, piece_max_arcs: usize) -> GroupCut<'c> {
     let n = cch.node_count();
     let mut cell_of = vec![INVALID; n];
     for (c, &(b, e)) in cells.iter().enumerate() {
@@ -227,40 +274,258 @@ fn cut<'c>(cch: &'c Cch<'c>, cells: Vec<(u32, u32)>) -> GroupCut<'c> {
             cell_of[r as usize] = c as u32;
         }
     }
-    let t_ranks: Vec<u32> = (0..n as u32)
-        .filter(|&r| cell_of[r as usize] == INVALID)
-        .collect();
-    let mut t_local = vec![INVALID; n];
-    for (i, &r) in t_ranks.iter().enumerate() {
-        t_local[r as usize] = i as u32;
+    let tree = &cch.tree;
+    let k_tree = tree.len();
+    let mut children: Vec<Vec<u32>> = vec![Vec::new(); k_tree];
+    for i in 1..k_tree {
+        children[tree.parent[i] as usize].push(i as u32);
     }
-    let mut t_first = vec![0u32];
-    let mut t_head = Vec::new();
-    for &r in &t_ranks {
-        for a in cch.up_arcs(r) {
-            let h = cch.up_head[a];
-            assert!(t_local[h as usize] != INVALID, "an arc of T leaves T");
-            t_head.push(t_local[h as usize]);
+    let mut own_nodes = vec![0usize; k_tree];
+    let mut sub_nodes = vec![0usize; k_tree];
+    let mut sub_arcs = vec![0usize; k_tree];
+    for i in (0..k_tree).rev() {
+        let mut on = 0usize;
+        let mut oa = 0usize;
+        for r in tree.own_begin[i]..tree.end[i] {
+            if cell_of[r as usize] == INVALID {
+                on += 1;
+                oa += cch.up_arcs(r).len();
+            }
         }
-        t_first.push(t_head.len() as u32);
+        own_nodes[i] = on;
+        let mut sn = on;
+        let mut sa = oa;
+        for &ch in &children[i] {
+            sn += sub_nodes[ch as usize];
+            sa += sub_arcs[ch as usize];
+        }
+        sub_nodes[i] = sn;
+        sub_arcs[i] = sa;
     }
-    let (mut c_first, mut c_head, mut bounds) = (Vec::new(), Vec::new(), Vec::new());
+
+    let mut pieces: Vec<PieceBuild> = Vec::new();
+    let mut cell_parent_piece = vec![INVALID; cells.len()];
+    #[allow(clippy::too_many_arguments)]
+    fn emit_pieces(
+        i: usize,
+        parent_piece: u32,
+        parent_bound: u32,
+        tree: &SeparatorTree,
+        children: &[Vec<u32>],
+        own_nodes: &[usize],
+        sub_nodes: &[usize],
+        sub_arcs: &[usize],
+        cell_of: &[u32],
+        cells: &[(u32, u32)],
+        piece_max_arcs: usize,
+        pieces: &mut Vec<PieceBuild>,
+        cell_parent_piece: &mut [u32],
+    ) {
+        if sub_nodes[i] == 0 {
+            assign_cells_parent(
+                cells,
+                tree.begin[i],
+                tree.end[i],
+                parent_bound,
+                parent_piece,
+                cell_parent_piece,
+            );
+            return;
+        }
+        if sub_arcs[i] <= piece_max_arcs {
+            let has_desc_t = sub_nodes[i] > own_nodes[i];
+            let flags = if has_desc_t { PIECE_LEAF } else { 0 };
+            let scan_start = if has_desc_t {
+                tree.begin[i]
+            } else {
+                tree.own_begin[i]
+            };
+            let ranks: Vec<u32> = (scan_start..tree.end[i])
+                .filter(|&r| cell_of[r as usize] == INVALID)
+                .collect();
+            debug_assert_eq!(ranks.len(), sub_nodes[i]);
+            let lp = pieces.len() as u32;
+            pieces.push(PieceBuild {
+                parent: parent_piece,
+                begin: tree.begin[i],
+                own_begin: tree.own_begin[i],
+                end: tree.end[i],
+                flags,
+                ranks,
+                first: Vec::new(),
+                head: Vec::new(),
+                global_arc: Vec::new(),
+                anc_pieces: Vec::new(),
+                anc_voff: Vec::new(),
+            });
+            assign_cells_parent(
+                cells,
+                tree.begin[i],
+                tree.end[i],
+                tree.end[i],
+                lp,
+                cell_parent_piece,
+            );
+            return;
+        }
+        let next_parent = if own_nodes[i] == 0 {
+            parent_piece
+        } else {
+            let ranks: Vec<u32> = (tree.own_begin[i]..tree.end[i])
+                .filter(|&r| cell_of[r as usize] == INVALID)
+                .collect();
+            debug_assert_eq!(ranks.len(), own_nodes[i]);
+            let lp = pieces.len() as u32;
+            pieces.push(PieceBuild {
+                parent: parent_piece,
+                begin: tree.begin[i],
+                own_begin: tree.own_begin[i],
+                end: tree.end[i],
+                flags: 0,
+                ranks,
+                first: Vec::new(),
+                head: Vec::new(),
+                global_arc: Vec::new(),
+                anc_pieces: Vec::new(),
+                anc_voff: Vec::new(),
+            });
+            lp
+        };
+        for &ch in &children[i] {
+            emit_pieces(
+                ch as usize,
+                next_parent,
+                tree.own_begin[i],
+                tree,
+                children,
+                own_nodes,
+                sub_nodes,
+                sub_arcs,
+                cell_of,
+                cells,
+                piece_max_arcs,
+                pieces,
+                cell_parent_piece,
+            );
+        }
+    }
+
+    if k_tree > 0 {
+        emit_pieces(
+            0,
+            INVALID,
+            tree.end[0],
+            tree,
+            &children,
+            &own_nodes,
+            &sub_nodes,
+            &sub_arcs,
+            &cell_of,
+            &cells,
+            piece_max_arcs,
+            &mut pieces,
+            &mut cell_parent_piece,
+        );
+    }
+
+    // Build rank -> (piece, local_idx) map and ancestor chains.
+    let mut piece_of = vec![INVALID; n];
+    let mut piece_local = vec![INVALID; n];
+    for (lp, pb) in pieces.iter().enumerate() {
+        for (li, &r) in pb.ranks.iter().enumerate() {
+            assert_eq!(piece_of[r as usize], INVALID, "rank in two pieces");
+            piece_of[r as usize] = lp as u32;
+            piece_local[r as usize] = li as u32;
+        }
+    }
+    for r in 0..n {
+        assert!(
+            (cell_of[r] == INVALID) != (piece_of[r] == INVALID),
+            "rank {r} must be in exactly one cell or piece"
+        );
+    }
+
+    let np = pieces.len();
+    for lp in 0..np {
+        let mut ancs = Vec::new();
+        let mut voff = Vec::new();
+        let mut cur = lp as u32;
+        let mut off = 0u32;
+        while cur != INVALID {
+            ancs.push(cur);
+            voff.push(off);
+            off += pieces[cur as usize].ranks.len() as u32;
+            cur = pieces[cur as usize].parent;
+        }
+        voff.push(off);
+        pieces[lp].anc_pieces = ancs;
+        pieces[lp].anc_voff = voff;
+    }
+
+    let to_anc = |pieces: &[PieceBuild], lp: usize, target_rank: u32| -> u32 {
+        let tp = piece_of[target_rank as usize];
+        assert!(tp != INVALID, "target rank {target_rank} not in any piece");
+        let tl = piece_local[target_rank as usize];
+        let pb = &pieces[lp];
+        let j = pb
+            .anc_pieces
+            .iter()
+            .position(|&ap| ap == tp)
+            .expect("target piece is an ancestor");
+        pb.anc_voff[j] + tl
+    };
+
+    // Build each piece's upward CSR in dense ancestor-local ID space.
+    for lp in 0..np {
+        let mut first = Vec::with_capacity(pieces[lp].ranks.len() + 1);
+        first.push(0u32);
+        let mut head = Vec::new();
+        let mut global_arc = Vec::new();
+        for (u, &r) in pieces[lp].ranks.iter().enumerate() {
+            let mut prev: Option<u32> = None;
+            for a in cch.up_arcs(r) {
+                let h = cch.up_head[a];
+                let ah = to_anc(&pieces, lp, h);
+                assert!(ah > u as u32, "piece upward head not strictly above tail");
+                if let Some(p) = prev {
+                    assert!(ah > p, "piece upward heads not strictly ascending");
+                }
+                prev = Some(ah);
+                head.push(ah);
+                global_arc.push(a as u32);
+            }
+            first.push(head.len() as u32);
+        }
+        pieces[lp].first = first;
+        pieces[lp].head = head;
+        pieces[lp].global_arc = global_arc;
+    }
+
+    // Build each cell's upward CSR and ancestor-local boundary list.
+    let (mut c_first, mut c_head, mut bounds) = (
+        Vec::with_capacity(cells.len()),
+        Vec::with_capacity(cells.len()),
+        Vec::with_capacity(cells.len()),
+    );
     for (c, &(b, e)) in cells.iter().enumerate() {
         let k = e - b;
+        let pp = cell_parent_piece[c];
         let mut boundary: Vec<u32> = Vec::new();
         for r in b..e {
             for a in cch.up_arcs(r) {
                 let h = cch.up_head[a];
                 if cell_of[h as usize] != c as u32 {
-                    assert!(t_local[h as usize] != INVALID, "an arc joins two cells");
+                    assert!(piece_of[h as usize] != INVALID, "an arc joins two cells");
                     assert!(h >= e, "a boundary vertex below its cell");
-                    boundary.push(t_local[h as usize]);
+                    assert!(pp != INVALID, "cell with boundary has no parent piece");
+                    boundary.push(to_anc(&pieces, pp as usize, h));
                 }
             }
         }
         boundary.sort_unstable();
         boundary.dedup();
-        let mut first = vec![0u32];
+        let mut first = Vec::with_capacity(k as usize + 1);
+        first.push(0u32);
         let mut head = Vec::new();
         for r in b..e {
             for a in cch.up_arcs(r) {
@@ -268,7 +533,8 @@ fn cut<'c>(cch: &'c Cch<'c>, cells: Vec<(u32, u32)>) -> GroupCut<'c> {
                 head.push(if cell_of[h as usize] == c as u32 {
                     h - b
                 } else {
-                    k + boundary.binary_search(&t_local[h as usize]).unwrap() as u32
+                    let ah = to_anc(&pieces, pp as usize, h);
+                    k + boundary.binary_search(&ah).unwrap() as u32
                 });
             }
             first.push(head.len() as u32);
@@ -277,14 +543,15 @@ fn cut<'c>(cch: &'c Cch<'c>, cells: Vec<(u32, u32)>) -> GroupCut<'c> {
         c_head.push(head);
         bounds.push(boundary);
     }
+
     GroupCut {
         cch,
         cells,
         cell_of,
-        t_ranks,
-        t_local,
-        t_first,
-        t_head,
+        cell_parent_piece,
+        pieces,
+        piece_of,
+        piece_local,
         c_first,
         c_head,
         boundary: bounds,
@@ -292,7 +559,26 @@ fn cut<'c>(cch: &'c Cch<'c>, cells: Vec<(u32, u32)>) -> GroupCut<'c> {
 }
 
 impl GroupCut<'_> {
-    /// The part (0: T, `c + 1`: cell `c`) of rank pair `(ru, rv)` of an edge.
+    fn to_anc(&self, lp: usize, target_rank: u32) -> u32 {
+        let tp = self.piece_of[target_rank as usize];
+        assert!(tp != INVALID, "target rank not in any piece");
+        let tl = self.piece_local[target_rank as usize];
+        let pb = &self.pieces[lp];
+        let j = pb
+            .anc_pieces
+            .iter()
+            .position(|&ap| ap == tp)
+            .expect("target piece is an ancestor");
+        pb.anc_voff[j] + tl
+    }
+
+    /// Number of parts (`pieces + cells`) in this group.
+    fn part_count(&self) -> usize {
+        self.pieces.len() + self.cells.len()
+    }
+
+    /// Local part index (`0..S_g` for pieces, `S_g..S_g+M_g` for cells) of an
+    /// original edge with endpoint ranks `(ru, rv)`.
     fn part_of(&self, ru: u32, rv: u32) -> u32 {
         let (cu, cv) = (self.cell_of[ru as usize], self.cell_of[rv as usize]);
         assert!(
@@ -300,35 +586,41 @@ impl GroupCut<'_> {
             "an edge joins two cells"
         );
         let c = if cu != INVALID { cu } else { cv };
-        if c == INVALID { 0 } else { c + 1 }
+        if c != INVALID {
+            return self.pieces.len() as u32 + c;
+        }
+        let lo = ru.min(rv);
+        let lp = self.piece_of[lo as usize];
+        assert!(lp != INVALID, "edge rank not in any piece");
+        lp
     }
 
-    /// Local handle of rank `r` in part `part`.
-    fn local(&self, part: u32, r: u32) -> u32 {
-        if part == 0 {
-            return self.t_local[r as usize];
+    /// Local handle of rank `r` in local part `lp`.
+    fn local(&self, lp: u32, r: u32) -> u32 {
+        let ns = self.pieces.len() as u32;
+        if lp < ns {
+            return self.to_anc(lp as usize, r);
         }
-        let c = part as usize - 1;
+        let c = (lp - ns) as usize;
         let (b, e) = self.cells[c];
         if r >= b && r < e {
             r - b
         } else {
-            (e - b)
-                + self.boundary[c]
-                    .binary_search(&self.t_local[r as usize])
-                    .unwrap() as u32
+            let pp = self.cell_parent_piece[c];
+            let ah = self.to_anc(pp as usize, r);
+            (e - b) + self.boundary[c].binary_search(&ah).unwrap() as u32
         }
     }
 
-    /// The local arc of part `part` joining local handles `lo < hi`.
-    fn arc(&self, part: u32, lo: u32, hi: u32) -> u32 {
-        let (first, head) = if part == 0 {
-            (&self.t_first, &self.t_head)
+    /// The local arc of local part `lp` joining local handles `lo < hi`.
+    fn arc(&self, lp: u32, lo: u32, hi: u32) -> u32 {
+        let ns = self.pieces.len() as u32;
+        let (first, head) = if lp < ns {
+            let pb = &self.pieces[lp as usize];
+            (&pb.first, &pb.head)
         } else {
-            (
-                &self.c_first[part as usize - 1],
-                &self.c_head[part as usize - 1],
-            )
+            let c = (lp - ns) as usize;
+            (&self.c_first[c], &self.c_head[c])
         };
         let r = first[lo as usize] as usize..first[lo as usize + 1] as usize;
         let i = head[r.clone()]
@@ -336,68 +628,22 @@ impl GroupCut<'_> {
             .expect("edge arc in its part");
         (r.start + i) as u32
     }
-
-    /// Per metric of the group, the hybrid defaults: for each T arc, the
-    /// best weight up and down through the cells' lower triangles.
-    fn defaults(&self, weights: &[u32]) -> Vec<u32> {
-        let cch = self.cch;
-        let mut metric = Metric::new(cch);
-        metric
-            .customize(cch, weights)
-            .expect("customisation of the pack");
-        let (t_first, t_head) = (&self.t_first, &self.t_head);
-        let mut x = [INF, INF, INVALID, INVALID].repeat(t_head.len());
-        for &(b, e) in &self.cells {
-            for z in b..e {
-                let arcs = cch.up_arcs(z);
-                let from = cch.up_head[arcs.clone()].partition_point(|&h| h < e);
-                let bs: Vec<(u32, usize)> = arcs
-                    .clone()
-                    .skip(from)
-                    .map(|a| (self.t_local[cch.up_head[a] as usize], a))
-                    .collect();
-                for i in 0..bs.len() {
-                    for j in i + 1..bs.len() {
-                        let ((u, au), (v, av)) = (bs[i], bs[j]);
-                        let r = t_first[u as usize] as usize..t_first[u as usize + 1] as usize;
-                        let ta = r.start + t_head[r].binary_search(&v).expect("chordal T");
-                        let (wu, wv) = (metric.w[au], metric.w[av]);
-                        let up = wu[1].saturating_add(wv[0]);
-                        let down = wv[1].saturating_add(wu[0]);
-                        let s = &mut x[4 * ta..4 * ta + 4];
-                        if up < s[0] {
-                            s[0] = up;
-                            s[2] = z;
-                        }
-                        if down < s[1] {
-                            s[1] = down;
-                            s[3] = z;
-                        }
-                    }
-                }
-            }
-        }
-        x
-    }
 }
 
 /// The byte estimate of the cut: the bytes of a cell with its geometry
 /// chunks, from its vertices, arcs and edges (an edge counts in the cell of
-/// its lower end), in bytes per unit. The defaults are measured on the
-/// chunks of the current format (Luxembourg and Île-de-France: see
-/// `bench/m10-france.md`); [`Estimate::FORMAT5`] counted format 5's.
+/// its lower end), in bytes per unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Estimate {
     /// Per vertex (`up_first_out`).
     pub vertex: f64,
     /// Per upward arc (`up_head`).
     pub arc: f64,
-    /// Per edge, its routing data (`e_end`, `e_arc`, `e_flags`)...
+    /// Per edge, its routing data (`e_arc`, `e_flags`)...
     pub edge: f64,
     /// ... and per profile of the group (`e_w:<profile>`).
     pub profile: f64,
-    /// Per edge, its geometry (lengths, ids, masks, point counts, anchors,
-    /// the chunk's header shared out)...
+    /// Per edge, its geometry...
     pub geom_edge: f64,
     /// ... per shape point...
     pub geom_point: f64,
@@ -406,8 +652,7 @@ pub struct Estimate {
 }
 
 impl Estimate {
-    /// Format 5's sizes (the estimate of format 5 and of format 6's first
-    /// phase): geometry at 20 bytes per edge, 8 per point and 4 per segment.
+    /// Format 5's sizes.
     pub const FORMAT5: Estimate = Estimate {
         vertex: 4.0,
         arc: 4.0,
@@ -417,13 +662,8 @@ impl Estimate {
         geom_point: 8.0,
         geom_seg: 4.0,
     };
-}
 
-impl Estimate {
-    /// Format 6 before its phase 2: geometry about 7.8 bytes per edge and
-    /// 2.85 per point after its first (Île-de-France: 7.3 in the edges'
-    /// sections, 0.45 of chunk headers; Luxembourg 8.9), the routing data
-    /// as format 5's `u32` arrays.
+    /// Format 6 phase 1 sizes.
     pub const PHASE1: Estimate = Estimate {
         geom_edge: 5.0,
         geom_point: 2.85,
@@ -433,11 +673,7 @@ impl Estimate {
 }
 
 impl Default for Estimate {
-    /// The chunks of format 6 since its phase 2: the geometry as
-    /// [`Estimate::PHASE1`]; the routing data compact (`cch part-sizes` on
-    /// Luxembourg, Île-de-France and France: degrees 0.37 to 0.51 bytes per
-    /// vertex, StreamVByte heads 0.77 to 0.90 per arc, arcs and flags about
-    /// 2 per edge, BP32 weights 1.7 to 2.2 per edge and profile).
+    /// Format 6/7 compact chunk sizes.
     fn default() -> Self {
         Estimate {
             vertex: 0.45,
@@ -454,22 +690,22 @@ impl Default for Estimate {
 pub struct CutOptions {
     /// Most vertices of a cell.
     pub max_vertices: u32,
-    /// Most bytes of a cell with its geometry (an estimate: the chunks'
-    /// arrays, not their headers), whatever its group: so the cut is deeper
-    /// in a group whose vertices weigh more...
+    /// Most bytes of a cell with its geometry (an estimate).
     pub max_bytes: u64,
-    /// ... or, when larger, the group's bytes over this many cells (0: no
-    /// such bound): a cap on the cells of a group, hence on the size of its
-    /// T and defaults in a large region.
+    /// Optional cap on the cells of a group (0: no cap).
     pub cells: u32,
-    /// Writes the hybrid defaults.
-    pub hybrid: bool,
+    /// Most upward arcs coalesced into a leaf separator piece (default
+    /// [`DEFAULT_PIECE_MAX_ARCS`]).
+    pub piece_max_arcs: usize,
+    /// Cells per `OSMRCPAG` manifest page in `NAME.rcellsidx` (0: inline all
+    /// cells in `NAME.rcells`; default [`DEFAULT_PAGE_CELLS`]).
+    pub page_cells: usize,
     /// Most boxes per cell covering its segments (rounded down to a power of
     /// two: the leaves of a k-d split).
     pub boxes: u32,
-    /// A geometry chunk shared with a part of an earlier group is stored
-    /// once from this size up; smaller ones get a copy next to each part
-    /// needing them (default [`SHARE_MIN`]).
+    /// A geometry chunk shared with a part of an earlier group is stored once
+    /// from this size up; smaller ones get a copy next to each part needing
+    /// them (default [`SHARE_MIN`]).
     pub share_min: usize,
     /// The byte estimate of the cut.
     pub estimate: Estimate,
@@ -480,8 +716,9 @@ impl Default for CutOptions {
         CutOptions {
             max_vertices: u32::MAX,
             max_bytes: 128 << 10,
-            cells: 100,
-            hybrid: true,
+            cells: 0,
+            piece_max_arcs: DEFAULT_PIECE_MAX_ARCS,
+            page_cells: DEFAULT_PAGE_CELLS,
             boxes: 16,
             share_min: SHARE_MIN,
             estimate: Estimate::default(),
@@ -490,23 +727,21 @@ impl Default for CutOptions {
 }
 
 /// Splits a monolithic pack into cells of at most `max_cell` vertices per
-/// group; with `hybrid`, the default contributions of the cells per metric.
-pub fn split(pack: &Pack, max_cell: u32, hybrid: bool) -> CellPack {
+/// group.
+pub fn split(pack: &Pack, max_cell: u32) -> CellPack {
     split_with(
         pack,
         &CutOptions {
             max_vertices: max_cell,
             max_bytes: u64::MAX,
             cells: 0,
-            hybrid,
             ..Default::default()
         },
     )
 }
 
-/// Boxes covering segments (`[min x, min y, max x, max y]` each): the
-/// leaves of a k-d split of depth `depth` (each node cut at the median of
-/// its segments' centres along its box's longer side).
+/// Boxes covering segments (`[min x, min y, max x, max y]` each): the leaves
+/// of a k-d split of depth `depth`.
 fn kd_boxes(segs: &mut [[f32; 4]], depth: u32, out: &mut Vec<[f32; 4]>) {
     let mut b = [
         f32::INFINITY,
@@ -557,8 +792,7 @@ pub fn hilbert_key(mut x: u32, mut y: u32) -> u32 {
     d
 }
 
-/// Sorts edges by the Hilbert key of the centre of their points' extent,
-/// over the extent of all their points (ties: by id).
+/// Sorts edges by the Hilbert key of the centre of their points' extent.
 fn hilbert_sort(pack: &Pack, es: &mut [u32]) {
     let ext = |e: u32| {
         pack.points(e).fold(
@@ -611,49 +845,150 @@ fn hilbert_sort(pack: &Pack, es: &mut [u32]) {
 /// Splits a monolithic pack into cells (see [`CutOptions`]).
 pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
     let mut chunks = Vec::new();
-    let (manifest, stats) = split_into(pack, opt, &mut chunks).expect("writing to memory");
+    let (manifest, index, stats) = split_into(pack, opt, &mut chunks).expect("writing to memory");
     CellPack {
         manifest,
+        index,
         chunks,
         stats,
     }
 }
 
-/// The chunks file being written: each chunk's offset and hash, for the
-/// manifest.
+/// Metadata recorded for each chunk appended to `NAME.rchunks`.
+struct ChunkRecord {
+    kind: u8,
+    arg0: u32,
+    arg1: u32,
+    offset: u64,
+    length: u32,
+    hash: [u8; HASH_BYTES],
+}
+
+/// The chunks file being written: each chunk's metadata and SHA-256/128 hash.
 struct ChunkSink<'w, W: Write> {
     w: &'w mut W,
-    offsets: Vec<f64>,
-    hashes: Vec<u32>,
+    records: Vec<ChunkRecord>,
     len: u64,
 }
 
 impl<W: Write> ChunkSink<'_, W> {
-    /// Appends a chunk; its index.
-    fn push(&mut self, ch: &[u8]) -> std::io::Result<u32> {
-        let k = self.offsets.len() as u32;
-        self.offsets.push(self.len as f64);
-        let h = hash64(ch);
-        self.hashes.extend_from_slice(&[h as u32, (h >> 32) as u32]);
+    /// Appends a chunk; returns its global chunk id.
+    fn push(&mut self, kind: u8, arg0: u32, arg1: u32, ch: &[u8]) -> std::io::Result<u32> {
+        let id = self.records.len() as u32;
+        let hash = sha256_128(ch);
+        let length = u32::try_from(ch.len()).expect("chunk fits in u32");
+        self.records.push(ChunkRecord {
+            kind,
+            arg0,
+            arg1,
+            offset: self.len,
+            length,
+            hash,
+        });
         self.w.write_all(ch)?;
         self.len += ch.len() as u64;
-        Ok(k)
+        Ok(id)
     }
 
     fn count(&self) -> u32 {
-        self.offsets.len() as u32
+        self.records.len() as u32
     }
 }
 
-/// [`split_with`], the chunks file written to `out` as the chunks are made
-/// (at the scale of a country it is several gigabytes); returns the manifest
-/// and the figures.
+/// Writes the chunk table sections for the given chunk ids into `w`.
+fn write_chunk_table(w: &mut Writer, ids: &[u32], records: &[ChunkRecord]) {
+    let n = ids.len();
+    let mut kinds = Vec::with_capacity(n);
+    let mut arg0 = Vec::with_capacity(n);
+    let mut arg1 = Vec::with_capacity(n);
+    let mut offsets = Vec::with_capacity(n);
+    let mut lens = Vec::with_capacity(n);
+    let mut hashes = Vec::with_capacity(HASH_BYTES * n);
+    for &id in ids {
+        let r = &records[id as usize];
+        kinds.push(r.kind);
+        arg0.push(r.arg0);
+        arg1.push(r.arg1);
+        offsets.push(r.offset as f64);
+        lens.push(r.length);
+        hashes.extend_from_slice(&r.hash);
+    }
+    w.u32s("chunk_id", ids)
+        .u8s("chunk_kind", &kinds)
+        .u32s("chunk_arg0", &arg0)
+        .u32s("chunk_arg1", &arg1)
+        .f64s("chunk_offset", &offsets)
+        .u32s("chunk_len", &lens)
+        .u8s("chunk_hash", &hashes);
+}
+
+/// Cell metadata collected before emitting `OSMRCPAG` pages or inline sections.
+struct CellMetaArrays {
+    rank: Vec<[u32; 2]>,
+    parent_piece: Vec<u32>,
+    bbox: Vec<[f32; 4]>,
+    box_first: Vec<u32>,
+    boxes: Vec<[f32; 4]>,
+    mask: Vec<u32>,
+    stats: Vec<[u32; 4]>,
+    chunk: Vec<u32>,
+    geoms: Vec<Vec<u32>>,
+    geom_chunks: Vec<Vec<u32>>,
+}
+
+/// Writes the cell sections for cells `range` (rebasing `cell_box_first` and
+/// `cell_geom_first` to 0).
+fn write_cells_sections(w: &mut Writer, cm: &CellMetaArrays, range: std::ops::Range<usize>) {
+    let m = range.len();
+    let mut ranks = Vec::with_capacity(2 * m);
+    let mut parent_piece = Vec::with_capacity(m);
+    let mut bbox = Vec::with_capacity(4 * m);
+    let mut box_first = Vec::with_capacity(m + 1);
+    let mut boxes = Vec::new();
+    let mut mask = Vec::with_capacity(m);
+    let mut stats = Vec::with_capacity(4 * m);
+    let mut cell_chunk = Vec::with_capacity(m);
+    let mut geom_first = Vec::with_capacity(m + 1);
+    let mut geoms = Vec::new();
+    let mut geom_chunks = Vec::new();
+    box_first.push(0u32);
+    geom_first.push(0u32);
+    for c in range {
+        ranks.extend_from_slice(&cm.rank[c]);
+        parent_piece.push(cm.parent_piece[c]);
+        bbox.extend_from_slice(&cm.bbox[c]);
+        let (b0, b1) = (cm.box_first[c] as usize, cm.box_first[c + 1] as usize);
+        for b in &cm.boxes[b0..b1] {
+            boxes.extend_from_slice(b);
+        }
+        box_first.push((boxes.len() / 4) as u32);
+        mask.push(cm.mask[c]);
+        stats.extend_from_slice(&cm.stats[c]);
+        cell_chunk.push(cm.chunk[c]);
+        geoms.extend_from_slice(&cm.geoms[c]);
+        geom_chunks.extend_from_slice(&cm.geom_chunks[c]);
+        geom_first.push(geoms.len() as u32);
+    }
+    w.u32s("cell_rank", &ranks)
+        .u32s("cell_parent_piece", &parent_piece)
+        .f32s("cell_bbox", &bbox)
+        .u32s("cell_box_first", &box_first)
+        .f32s("cell_boxes", &boxes)
+        .u32s("cell_mask", &mask)
+        .u32s("cell_stats", &stats)
+        .u32s("cell_chunk", &cell_chunk)
+        .u32s("cell_geom_first", &geom_first)
+        .u32s("cell_geom", &geoms)
+        .u32s("cell_geom_chunk", &geom_chunks);
+}
+
+/// [`split_with`], the chunks file written to `out` as the chunks are made;
+/// returns `(manifest, index, stats)` where `index` is empty when unpaged.
 pub fn split_into<W: Write>(
     pack: &Pack,
     opt: &CutOptions,
     out: &mut W,
-) -> std::io::Result<(Vec<u8>, CellStats)> {
-    let hybrid = opt.hybrid;
+) -> std::io::Result<(Vec<u8>, Vec<u8>, CellStats)> {
     let ng = pack.group_count();
     let nk = pack.metric_count();
     let ne = pack.edge_count();
@@ -665,12 +1000,11 @@ pub fn split_into<W: Write>(
                 .collect()
         })
         .collect();
+    let group_metrics: Vec<Vec<usize>> = (0..ng)
+        .map(|g| (0..nk).filter(|&k| pack.metric_group[k] == g).collect())
+        .collect();
     let group_mask: Vec<u32> = (0..ng)
-        .map(|g| {
-            (0..nk)
-                .filter(|&k| pack.metric_group[k] == g)
-                .fold(0, |m, k| m | 1 << k)
-        })
+        .map(|g| group_metrics[g].iter().fold(0, |m, &k| m | 1 << k))
         .collect();
     let open_in = |g: usize, a: u32| {
         a != INVALID
@@ -678,9 +1012,6 @@ pub fn split_into<W: Write>(
                 .iter()
                 .any(|&k| pack.weights(k)[a as usize] != INF)
     };
-    // Format 6 stores the coordinates on the 0.1 grid: so must the
-    // monolithic pack (osmq routing-pack rounds them), for the cell pack to
-    // give back its float32 values bit for bit.
     if let Some(v) = pack.shape_xy.iter().find(|&&v| grid_of(v).is_none()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -694,9 +1025,6 @@ pub fn split_into<W: Write>(
     for &e in pack.seg_edge.iter() {
         segs_of[e as usize] += 1;
     }
-    // The cell pack snaps to every segment of every edge (its snapping trees
-    // are over edges): so must the monolithic pack, the oracle. Its
-    // `snap_seg` names each segment once (as `osmq routing-pack` writes it).
     {
         let mut seen = vec![0u64; (pack.shape_xy.len() / 2).div_ceil(64)];
         for &p in pack.snap_seg.iter() {
@@ -711,9 +1039,8 @@ pub fn split_into<W: Write>(
             "snap_seg leaves out segments: the cell pack snaps to every segment"
         );
     }
-    // Bytes of each rank of each group (its arcs; the routing data and the
-    // geometry of the edges whose lower end it is), for the cut
-    // ([`Estimate`]).
+
+    // Cut each group's separator tree into cells and separator pieces.
     let est = &opt.estimate;
     let cuts: Vec<GroupCut> = pack
         .cchs
@@ -755,24 +1082,36 @@ pub fn split_into<W: Write>(
                 e - b <= opt.max_vertices.max(1)
                     && prefix[e as usize] - prefix[b as usize] <= max_bytes
             });
-            cut(cch, cells)
+            cut(cch, cells, opt.piece_max_arcs)
         })
         .collect();
     crate::memtrace("cuts");
-    // Parts: per group, T then its cells.
+
+    // Global offsets of pieces, cells, and parts (per group: pieces then cells).
+    let mut first_piece = Vec::with_capacity(ng);
+    let mut first_cell = Vec::with_capacity(ng);
     let mut first_part = Vec::with_capacity(ng);
-    let mut np = 0u32;
+    let (mut total_pieces, mut total_cells, mut np) = (0usize, 0usize, 0u32);
     for c in &cuts {
+        first_piece.push(total_pieces);
+        first_cell.push(total_cells);
         first_part.push(np);
-        np += 1 + c.cells.len() as u32;
+        total_pieces += c.pieces.len();
+        total_cells += c.cells.len();
+        np += c.part_count() as u32;
     }
-    // Each edge's key: its part in each group, or INVALID (`ng` values per
-    // edge, in one array: a vector per edge would be several times larger).
+
+    // Assign each edge its owning part in each group.
+    // Separator pieces each receive at most one dedicated (unshared) geometry
+    // chunk so piece geometry is never fragmented across hundreds of cells of
+    // another group; cell edges continue to share geometry chunks across groups.
+    let mut piece_edge_lists: Vec<Vec<u32>> = vec![Vec::new(); total_pieces];
     let mut keys_flat: Vec<u32> = vec![INVALID; ne * ng];
     for e in 0..ne {
         let [u, v] = pack.edge_ends[e];
         let [fa, ba] = pack.edge_arcs[e];
         let key = &mut keys_flat[e * ng..(e + 1) * ng];
+        let mut in_any = false;
         for g in 0..ng {
             if open_in(g, fa) || open_in(g, ba) {
                 let cch = &pack.cchs[g];
@@ -781,41 +1120,60 @@ pub fn split_into<W: Write>(
                     ru != INVALID && rv != INVALID,
                     "an edge of a group outside its topology"
                 );
-                key[g] = first_part[g] + cuts[g].part_of(ru, rv);
+                let lp = cuts[g].part_of(ru, rv);
+                let ns_g = cuts[g].pieces.len() as u32;
+                if lp < ns_g {
+                    piece_edge_lists[first_piece[g] + lp as usize].push(e as u32);
+                } else {
+                    key[g] = first_part[g] + lp;
+                }
+                in_any = true;
             }
         }
-        assert!(key.iter().any(|&p| p != INVALID), "an edge in no group");
+        assert!(in_any, "an edge in no group");
     }
-    // (A slice per edge would cost 16 bytes an edge: computed when needed.)
     let key_of = |e: usize| &keys_flat[e * ng..(e + 1) * ng];
     crate::memtrace("keys");
-    // Geometry chunks: one per key, ordered by the first part needing them.
+
+    // Geometry chunks: first one dedicated chunk per piece that owns edges,
+    // then one per unique cell-part edge key ordered by the first cell needing it.
+    let mut geom_edges: Vec<Vec<u32>> = Vec::new();
+    let mut part_geom: Vec<Vec<u32>> = vec![Vec::new(); np as usize];
+    for g in 0..ng {
+        let ns_g = cuts[g].pieces.len();
+        for lp in 0..ns_g {
+            let p_global = first_piece[g] + lp;
+            let es = std::mem::take(&mut piece_edge_lists[p_global]);
+            if !es.is_empty() {
+                let q = geom_edges.len() as u32;
+                geom_edges.push(es);
+                part_geom[first_part[g] as usize + lp].push(q);
+            }
+        }
+    }
+    drop(piece_edge_lists);
+
     let mut by_key: BTreeMap<(u32, &[u32]), Vec<u32>> = BTreeMap::new();
     for e in 0..ne {
         let key = key_of(e);
-        let first = key.iter().copied().filter(|&p| p != INVALID).min().unwrap();
-        by_key.entry((first, key)).or_default().push(e as u32);
+        if let Some(first) = key.iter().copied().filter(|&p| p != INVALID).min() {
+            by_key.entry((first, key)).or_default().push(e as u32);
+        }
     }
-    let (geom_keys, mut geom_edges): (Vec<&[u32]>, Vec<Vec<u32>>) =
-        by_key.into_iter().map(|(k, es)| (k.1, es)).unzip();
+    for ((_, key), es) in by_key {
+        let q = geom_edges.len() as u32;
+        geom_edges.push(es);
+        for &p in key.iter().filter(|&&p| p != INVALID) {
+            part_geom[p as usize].push(q);
+        }
+    }
     let nq = geom_edges.len();
-    // The edges of each chunk in Hilbert order of their midpoints (the
-    // snapping tree's leaves are runs of 16 edges in this order; and the
-    // anchors' deltas are short).
     for es in geom_edges.iter_mut() {
         hilbert_sort(pack, es);
     }
     crate::memtrace("geom_edges");
-    // Geometry of each part, and the local index of each edge in it.
-    let mut part_geom: Vec<Vec<u32>> = vec![Vec::new(); np as usize];
-    for (q, key) in geom_keys.iter().enumerate() {
-        for &p in key.iter().filter(|&&p| p != INVALID) {
-            part_geom[p as usize].push(q as u32);
-        }
-    }
-    // The snapping segments of each edge (CSR, in segment order): the
-    // geometry chunks and the cells' boxes are made from them one at a time,
-    // so that the geometry is never held whole (about 2 GB for France).
+
+    // Snapping segments per edge (CSR).
     let nseg = pack.snap_seg.len();
     let mut eseg_first = Vec::with_capacity(ne + 1);
     eseg_first.push(0u32);
@@ -837,20 +1195,19 @@ pub fn split_into<W: Write>(
         .map(|e| pack.points(e).len() as u32)
         .max()
         .unwrap_or(0);
-    // The bytes of geometry chunk `q` (format 6): its edges' geometry (in the
-    // chunk's order), the points on the 0.1 grid (checked above).
+
     let mask_bytes = cch::cells::mask_bytes(nk);
     let geom_bytes = |q: usize| -> Vec<u8> {
         let es = &geom_edges[q];
         let grid = |v: f64| grid_of(v as f32).expect("checked");
         let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-        let mut np = 0usize;
+        let mut npts = 0usize;
         for &e in es {
             for p in pack.points(e) {
                 let (x, y) = pack.point(p);
                 let (x, y) = (grid(x), grid(y));
                 b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
-                np += 1;
+                npts += 1;
             }
         }
         if es.is_empty() {
@@ -879,24 +1236,18 @@ pub fn split_into<W: Write>(
                 }
                 (px, py) = (x, y);
             }
-            // The next anchor is from this edge's first point.
             let (x, y) = pack.point(pack.points(e).start);
             (px, py) = (grid(x), grid(y));
         }
-        let enc = |v: &[u32]| {
-            let mut s = Vec::new();
-            bp32::encode(v, &mut s);
-            s
-        };
         let mut ids = Vec::new();
         bp32::encode_deltas(&id, &mut ids);
-        let mut w = Writer::new(GEOM_MAGIC, GEOM_VERSION);
+        let mut w = Writer::new(GEOM_MAGIC, VERSION);
         w.u32s(
             "head",
             &[
                 q as u32,
                 es.len() as u32,
-                np as u32,
+                npts as u32,
                 QUANTUM_MM,
                 b[0] as u32,
                 b[1] as u32,
@@ -905,32 +1256,25 @@ pub fn split_into<W: Write>(
             ],
         )
         .u8s("e_mask", &mask)
-        .u8s("e_len", &enc(&len))
+        .u8s("e_len", &bp(&len))
         .u8s("e_id", &ids)
-        .u8s("shape_counts", &enc(&counts))
-        .u8s("pt_anchors", &enc(&anchors))
-        .u8s("pt_deltas", &enc(&deltas));
+        .u8s("shape_counts", &bp(&counts))
+        .u8s("pt_anchors", &bp(&anchors))
+        .u8s("pt_deltas", &bp(&deltas));
         w.finish()
     };
-    // Boxes and masks of cells, from their segments (those of the edges of
-    // their geometry chunks), in the pack's order.
-    let total_cells: usize = cuts.iter().map(|c| c.cells.len()).sum();
-    let mut bbox = vec![
-        [
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY
-        ];
-        total_cells
+
+    // Bounding boxes and snapping masks of pieces and cells.
+    let empty_box = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
     ];
-    let mut cmask = vec![0u32; total_cells];
-    let mut first_cell = Vec::with_capacity(ng);
-    let mut acc = 0usize;
-    for c in &cuts {
-        first_cell.push(acc);
-        acc += c.cells.len();
-    }
+    let mut piece_bbox = vec![empty_box; total_pieces];
+    let mut piece_mask = vec![0u32; total_pieces];
+    let mut cell_bbox = vec![empty_box; total_cells];
+    let mut cell_mask = vec![0u32; total_cells];
     let depth = 31 - opt.boxes.max(1).leading_zeros();
     let mut box_first = vec![0u32];
     let mut boxes: Vec<[f32; 4]> = Vec::new();
@@ -948,15 +1292,38 @@ pub fn split_into<W: Write>(
     let mut segs: Vec<[f32; 4]> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
     for g in 0..ng {
-        for lc in 0..cuts[g].cells.len() {
-            let c = first_cell[g] + lc;
-            let p = first_part[g] as usize + 1 + lc;
-            ids.clear();
-            for &q in &part_geom[p] {
+        let ns_g = cuts[g].pieces.len();
+        for lp in 0..ns_g {
+            let p_global = first_piece[g] + lp;
+            let part = first_part[g] as usize + lp;
+            for &q in &part_geom[part] {
                 for &e in &geom_edges[q as usize] {
                     let ss = segs_of_edge(e);
                     if !ss.is_empty() {
-                        cmask[c] |= pack.edge_mask[e as usize] & group_mask[g];
+                        piece_mask[p_global] |= pack.edge_mask[e as usize] & group_mask[g];
+                        for &i in ss {
+                            let sb = seg_box(i);
+                            let b = &mut piece_bbox[p_global];
+                            *b = [
+                                b[0].min(sb[0]),
+                                b[1].min(sb[1]),
+                                b[2].max(sb[2]),
+                                b[3].max(sb[3]),
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+        for lc in 0..cuts[g].cells.len() {
+            let c_global = first_cell[g] + lc;
+            let part = first_part[g] as usize + ns_g + lc;
+            ids.clear();
+            for &q in &part_geom[part] {
+                for &e in &geom_edges[q as usize] {
+                    let ss = segs_of_edge(e);
+                    if !ss.is_empty() {
+                        cell_mask[c_global] |= pack.edge_mask[e as usize] & group_mask[g];
                     }
                     ids.extend_from_slice(ss);
                 }
@@ -965,7 +1332,7 @@ pub fn split_into<W: Write>(
             segs.clear();
             for &i in &ids {
                 let sb = seg_box(i);
-                let b = &mut bbox[c];
+                let b = &mut cell_bbox[c_global];
                 *b = [
                     b[0].min(sb[0]),
                     b[1].min(sb[1]),
@@ -981,18 +1348,18 @@ pub fn split_into<W: Write>(
     drop(segs);
     drop(ids);
     crate::memtrace("boxes");
-    // Routing data of a part's edges, in the part's edge order (made when
-    // its chunk is written).
-    let edata_of = |p: usize| -> EdgeData {
-        let g = first_part.iter().rposition(|&f| f as usize <= p).unwrap();
+
+    // Routing data of a part's edges, in the part's edge order.
+    let edata_of = |part: usize| -> EdgeData {
+        let g = first_part.iter().rposition(|&f| f as usize <= part).unwrap();
         let mut ed = EdgeData {
             w: vec![Vec::new(); group_profiles[g].len()],
             ..Default::default()
         };
         let cutg = &cuts[g];
         let cch = &pack.cchs[g];
-        let lp = p as u32 - first_part[g];
-        for &q in &part_geom[p] {
+        let lp = part as u32 - first_part[g];
+        for &q in &part_geom[part] {
             for &e in &geom_edges[q as usize] {
                 let [u, v] = pack.edge_ends[e as usize];
                 let (ru, rv) = (cch.rank[u as usize], cch.rank[v as usize]);
@@ -1028,18 +1395,14 @@ pub fn split_into<W: Write>(
         ed
     };
     crate::memtrace("edata");
-    // Chunks: per group, per part (T, then cells), its geometry chunks not
-    // written yet (format 5: one copy, shared by the groups, next to the
-    // first part needing it), then its routing chunk; after T, the group's
-    // defaults.
+
+    // Emit chunks: per group, pieces (with geoms + OSMRSEPP + OSMRSEPMs), then
+    // cells (with geoms + OSMRCELL).
     let mut chunks = ChunkSink {
         w: out,
-        offsets: Vec::new(),
-        hashes: Vec::new(),
+        records: Vec::new(),
         len: 0,
     };
-    let mut part_chunk = vec![0u32; np as usize];
-    let mut geom_chunk = vec![INVALID; nq * ng];
     let mut geom_written = vec![INVALID; nq];
     let mut geom_size = vec![0usize; nq];
     let mut stats = CellStats {
@@ -1051,192 +1414,384 @@ pub fn split_into<W: Write>(
         .map(|s| s.to_string())
         .chain(std::iter::once("length_dm".into()))
         .collect();
-    let mut defaults_chunk = vec![INVALID; nk];
-    let mut cell_stats: Vec<u32> = Vec::with_capacity(4 * total_cells);
+
+    let mut piece_chunk = vec![0u32; total_pieces];
+    let mut piece_edges_count = vec![0u32; total_pieces];
+    let mut piece_metric_chunks: Vec<Vec<u32>> = vec![Vec::new(); total_pieces];
+    let mut piece_geom_chunks: Vec<Vec<u32>> = vec![Vec::new(); total_pieces];
+    let mut cell_chunk = vec![0u32; total_cells];
+    let mut cell_geom_chunks: Vec<Vec<u32>> = vec![Vec::new(); total_cells];
+    let mut cell_stats = vec![[0u32; 4]; total_cells];
+
+    // Reusable map from global edge id -> piece-local edge index for OSMRSEPM.
+    let mut edge_local = vec![INVALID; ne];
+
     for g in 0..ng {
         let cutg = &cuts[g];
+        let cch = cutg.cch;
+        let ns_g = cutg.pieces.len();
+        let nm_g = cutg.cells.len();
         let gprof: Vec<&str> = group_profiles[g].iter().map(|&k| profiles[k]).collect();
+        let gmetrics = &group_metrics[g];
+
         let mut gs = GroupStats {
-            metrics: (0..nk)
-                .filter(|&k| pack.metric_group[k] == g)
-                .map(|k| metric_names[k].clone())
-                .collect(),
-            nodes: cutg.cch.node_count(),
-            cells: cutg.cells.len(),
-            t_nodes: cutg.t_ranks.len(),
-            t_arcs: cutg.t_head.len(),
-            boxes: (box_first[first_cell[g] + cutg.cells.len()] - box_first[first_cell[g]])
-                as usize,
+            metrics: gmetrics.iter().map(|&k| metric_names[k].clone()).collect(),
+            nodes: cch.node_count(),
+            cells: nm_g,
+            pieces: ns_g,
+            t_nodes: cutg.pieces.iter().map(|p| p.ranks.len()).sum(),
+            t_arcs: cutg.pieces.iter().map(|p| p.head.len()).sum(),
+            boxes: (box_first[first_cell[g] + nm_g] - box_first[first_cell[g]]) as usize,
             ..Default::default()
         };
-        for lp in 0..=cutg.cells.len() {
-            let p = first_part[g] as usize + lp;
-            for &q in &part_geom[p] {
-                let q = q as usize;
-                if geom_written[q] == INVALID {
-                    let b = geom_bytes(q);
-                    geom_size[q] = b.len();
-                    stats.geom_bytes += b.len();
-                    geom_written[q] = chunks.push(&b)?;
-                    geom_chunk[q * ng + g] = geom_written[q];
-                } else if lp == 0 || geom_size[q] < opt.share_min {
-                    // A later group's T: a copy of its own, so that T and its
-                    // geometry stay one range (the first fetch of any route;
-                    // shared with the cells of an earlier group, it would be
-                    // hundreds of requests: 984 for France's bicycle T). And
-                    // small chunks: a request each saves little (format 5,
-                    // France, 1 MB cells: half of the shared chunks were
-                    // under 4 kB, 60% under 16 kB, 33 MB in all).
-                    let b = geom_bytes(q);
-                    stats.geom_copy_bytes += b.len();
-                    geom_chunk[q * ng + g] = chunks.push(&b)?;
-                } else {
-                    // Shared with a part of an earlier group: stored once.
-                    stats.geom_shared_bytes += geom_size[q];
-                    geom_chunk[q * ng + g] = geom_written[q];
-                }
+
+        // Pass 1: emit each piece's dedicated geometry chunk and `OSMRSEPP`
+        // contiguously in BFS piece order so root-path topology loads coalesce.
+        for lp in 0..ns_g {
+            let p_global = first_piece[g] + lp;
+            let part = first_part[g] as usize + lp;
+            let pb = &cutg.pieces[lp];
+
+            let mut gcs = Vec::with_capacity(part_geom[part].len());
+            let mut geom_all = 0usize;
+            for &q in &part_geom[part] {
+                let q_idx = q as usize;
+                let b = geom_bytes(q_idx);
+                geom_size[q_idx] = b.len();
+                stats.geom_bytes += b.len();
+                let ch = chunks.push(CHUNK_GEOM, q, geom_edges[q_idx].len() as u32, &b)?;
+                geom_written[q_idx] = ch;
+                geom_all += geom_size[q_idx];
+                gcs.push(ch);
             }
-            let geom_all: usize = part_geom[p].iter().map(|&q| geom_size[q as usize]).sum();
-            let ed = &edata_of(p);
+            piece_geom_chunks[p_global] = gcs;
+            gs.piece_geom_bytes += geom_all;
+
+            let ed = edata_of(part);
             let ne_p = ed.arc.len() as u32;
-            let bytes = if lp == 0 {
-                let mut w = Writer::new(SKELETON_MAGIC, VERSION);
-                let (deg, d) = up_deltas(&cutg.t_first, &cutg.t_head);
-                let (counts, bgaps): (Vec<u32>, Vec<u32>) = (
-                    cutg.boundary.iter().map(|b| b.len() as u32).collect(),
-                    cutg.boundary.iter().flat_map(|b| gaps(b)).collect(),
-                );
-                w.u32s("head", &[g as u32, ne_p])
-                    .u8s("rank", &bp(&gaps(&cutg.t_ranks)))
-                    .u8s("up_degree", &bp(&deg))
-                    .u8s("up_head", &svb_bytes(&d))
-                    .u8s("boundary_count", &bp(&counts))
-                    .u8s("boundary", &bp(&bgaps));
-                ed.write(&mut w, &gprof, &cutg.t_first, &cutg.t_head);
-                let b = w.finish();
-                gs.t_bytes = b.len();
-                gs.t_geom_bytes = geom_all;
-                b
+            piece_edges_count[p_global] = ne_p;
+
+            // OSMRSEPP.
+            let rank_base = if pb.flags & PIECE_LEAF == 0 {
+                pb.own_begin
             } else {
-                let c = lp - 1;
-                let (b, e) = cutg.cells[c];
-                let k = e - b;
-                let (first, head) = (&cutg.c_first[c], &cutg.c_head[c]);
-                let mut w = Writer::new(CELL_MAGIC, VERSION);
-                w.u32s(
-                    "head",
-                    &[
-                        g as u32,
-                        c as u32,
-                        b,
-                        k,
-                        cutg.boundary[c].len() as u32,
-                        ne_p,
-                    ],
-                )
-                .u8s("up_degree", &bp(&up_deltas(first, head).0))
-                .u8s("up_head", &svb_bytes(&up_deltas(first, head).1));
-                ed.write(&mut w, &gprof, first, head);
-                let bytes = w.finish();
-                // Contribution pairs (as the runtime derives them), for the report.
-                let mut pairs: Vec<(u32, u32)> = Vec::new();
-                for x in 0..k as usize {
-                    let bs: Vec<u32> = head[first[x] as usize..first[x + 1] as usize]
-                        .iter()
-                        .copied()
-                        .filter(|&h| h >= k)
-                        .collect();
-                    for i in 0..bs.len() {
-                        for j in i + 1..bs.len() {
-                            pairs.push((bs[i], bs[j]));
-                        }
-                    }
-                }
-                pairs.sort_unstable();
-                pairs.dedup();
-                gs.per_cell.push([
-                    k as usize,
-                    cutg.boundary[c].len(),
-                    head.len(),
-                    bytes.len(),
-                    pairs.len(),
-                    bytes.len() + geom_all,
-                ]);
-                cell_stats.extend_from_slice(&[
-                    k,
-                    cutg.boundary[c].len() as u32,
-                    head.len() as u32,
-                    ne_p,
-                ]);
-                bytes
+                pb.begin
             };
-            part_chunk[p] = chunks.push(&bytes)?;
-            if lp == 0 && hybrid {
-                for k in (0..nk).filter(|&k| pack.metric_group[k] == g) {
-                    let x = cutg.defaults(pack.weights(k));
-                    gs.ext_set += x
-                        .chunks_exact(4)
-                        .map(|e| (e[2] != INVALID) as usize + (e[3] != INVALID) as usize)
-                        .sum::<usize>();
-                    gs.ext_all += x.len() / 2;
-                    // Sparse: a bit per arc direction, then the weights and
-                    // middle vertices of the directions set.
-                    // (format 6: the weights in BP32, the middle vertices
-                    // as BP32 of their rank below the arc's tail).
-                    let mut set = vec![0u32; (x.len() / 2).div_ceil(32)];
-                    let (mut dw, mut dm) = (Vec::new(), Vec::new());
-                    for (u, &ru) in cutg.t_ranks.iter().enumerate() {
-                        let arcs = cutg.t_first[u] as usize..cutg.t_first[u + 1] as usize;
-                        for (i, e) in arcs
-                            .clone()
-                            .zip(x[4 * arcs.start..4 * arcs.end].as_chunks::<4>().0)
-                        {
-                            for d in 0..2 {
-                                if e[2 + d] != INVALID {
-                                    assert!(e[2 + d] < ru && e[d] < INF, "default of T arc {i}");
-                                    set[(2 * i + d) / 32] |= 1 << ((2 * i + d) % 32);
-                                    dw.push(e[d]);
-                                    dm.push(ru - 1 - e[2 + d]);
-                                }
-                            }
+            let (deg, hd) = up_deltas(&pb.first, &pb.head);
+            let mut w = Writer::new(PIECE_MAGIC, VERSION);
+            w.u32s("head", &[g as u32, p_global as u32, pb.ranks.len() as u32, ne_p])
+                .u8s("rank", &bp(&gaps_from(&pb.ranks, rank_base)))
+                .u8s("up_degree", &bp(&deg))
+                .u8s("up_head", &svb_bytes(&hd));
+            ed.write(&mut w, &gprof, &pb.first, &pb.head);
+            let p_bytes = w.finish();
+            gs.piece_bytes += p_bytes.len();
+            piece_chunk[p_global] = chunks.push(CHUNK_PIECE, p_global as u32, 0, &p_bytes)?;
+            piece_metric_chunks[p_global] = vec![0u32; gmetrics.len()];
+        }
+
+        // Pass 2: emit `OSMRSEPM` grouped by metric (in BFS piece order) so
+        // root-path piece metrics coalesce per profile and only one monolithic
+        // `Metric` needs to live in RAM at a time.
+        if ns_g > 0 {
+            let mut metric = Metric::new(cch);
+            for (mi, &k) in gmetrics.iter().enumerate() {
+                metric
+                    .customize(cch, pack.weights(k))
+                    .expect("customisation of the pack");
+                for lp in 0..ns_g {
+                    let p_global = first_piece[g] + lp;
+                    let part = first_part[g] as usize + lp;
+                    let pb = &cutg.pieces[lp];
+
+                    let mut le = 0u32;
+                    for &q in &part_geom[part] {
+                        for &e in &geom_edges[q as usize] {
+                            edge_local[e as usize] = le;
+                            le += 1;
                         }
                     }
-                    let mut w = Writer::new(DEFAULTS_MAGIC, VERSION);
-                    w.u32s("set", &set).u8s("w", &bp(&dw)).u8s("mid", &bp(&dm));
-                    let b = w.finish();
-                    gs.ext_bytes += b.len();
-                    defaults_chunk[k] = chunks.push(&b)?;
+
+                    let a_p = pb.head.len();
+                    let mut w_up = Vec::with_capacity(a_p);
+                    let mut w_down = Vec::with_capacity(a_p);
+                    let mut how_up = Vec::with_capacity(a_p);
+                    let mut how_down = Vec::with_capacity(a_p);
+                    for (u, &tail_rank) in pb.ranks.iter().enumerate() {
+                        let arcs = pb.first[u] as usize..pb.first[u + 1] as usize;
+                        for la in arcs {
+                            let ga = pb.global_arc[la] as usize;
+                            let [wu, wd] = metric.w[ga];
+                            w_up.push(wu.wrapping_add(1));
+                            w_down.push(wd.wrapping_add(1));
+                            let [hu, hd] = metric.how[ga];
+                            let map_how = |h: u32| -> u32 {
+                                if h == NO_HOW {
+                                    NO_HOW
+                                } else if h & EDGE != 0 {
+                                    let g_arc = (h & !EDGE) as usize;
+                                    let orig_e = (pack.arc_edge[g_arc] >> 1) as usize;
+                                    let local_e = edge_local[orig_e];
+                                    assert!(
+                                        local_e != INVALID,
+                                        "piece {p_global} arc {la} references edge {orig_e} not in piece"
+                                    );
+                                    EDGE | local_e
+                                } else {
+                                    assert!(h < tail_rank, "piece mid rank not below tail");
+                                    h
+                                }
+                            };
+                            how_up.push(encode_piece_how(map_how(hu), tail_rank));
+                            how_down.push(encode_piece_how(map_how(hd), tail_rank));
+                        }
+                    }
+                    let mut mw = Writer::new(PIECE_METRIC_MAGIC, VERSION);
+                    mw.u32s("head", &[p_global as u32, k as u32, a_p as u32])
+                        .u8s("w_up", &bp(&w_up))
+                        .u8s("w_down", &bp(&w_down))
+                        .u8s("how_up", &bp(&how_up))
+                        .u8s("how_down", &bp(&how_down));
+                    let mb = mw.finish();
+                    gs.piece_metric_bytes += mb.len();
+                    piece_metric_chunks[p_global][mi] =
+                        chunks.push(CHUNK_PIECE_METRIC, p_global as u32, k as u32, &mb)?;
+
+                    for &q in &part_geom[part] {
+                        for &e in &geom_edges[q as usize] {
+                            edge_local[e as usize] = INVALID;
+                        }
+                    }
                 }
             }
         }
+
+        // Emit cells.
+        for lc in 0..nm_g {
+            let c_global = first_cell[g] + lc;
+            let part = first_part[g] as usize + ns_g + lc;
+            let mut gcs = Vec::with_capacity(part_geom[part].len());
+            let mut geom_all = 0usize;
+            for &q in &part_geom[part] {
+                let q_idx = q as usize;
+                let ch = if geom_written[q_idx] == INVALID {
+                    let b = geom_bytes(q_idx);
+                    geom_size[q_idx] = b.len();
+                    stats.geom_bytes += b.len();
+                    let ch = chunks.push(CHUNK_GEOM, q, geom_edges[q_idx].len() as u32, &b)?;
+                    geom_written[q_idx] = ch;
+                    ch
+                } else if geom_size[q_idx] < opt.share_min {
+                    let b = geom_bytes(q_idx);
+                    stats.geom_copy_bytes += b.len();
+                    chunks.push(CHUNK_GEOM, q, geom_edges[q_idx].len() as u32, &b)?
+                } else {
+                    stats.geom_shared_bytes += geom_size[q_idx];
+                    geom_written[q_idx]
+                };
+                geom_all += geom_size[q_idx];
+                gcs.push(ch);
+            }
+            cell_geom_chunks[c_global] = gcs;
+
+            let ed = edata_of(part);
+            let ne_p = ed.arc.len() as u32;
+            let (b, e) = cutg.cells[lc];
+            let k = e - b;
+            let (first, head) = (&cutg.c_first[lc], &cutg.c_head[lc]);
+            let (deg, hd) = up_deltas(first, head);
+            let mut w = Writer::new(CELL_MAGIC, VERSION);
+            w.u32s(
+                "head",
+                &[
+                    g as u32,
+                    lc as u32,
+                    b,
+                    k,
+                    cutg.boundary[lc].len() as u32,
+                    ne_p,
+                ],
+            )
+            .u8s("boundary", &bp(&gaps(&cutg.boundary[lc])))
+            .u8s("up_degree", &bp(&deg))
+            .u8s("up_head", &svb_bytes(&hd));
+            ed.write(&mut w, &gprof, first, head);
+            let bytes = w.finish();
+            gs.per_cell.push([
+                k as usize,
+                cutg.boundary[lc].len(),
+                head.len(),
+                bytes.len(),
+                bytes.len() + geom_all,
+            ]);
+            cell_stats[c_global] = [
+                k,
+                cutg.boundary[lc].len() as u32,
+                head.len() as u32,
+                ne_p,
+            ];
+            cell_chunk[c_global] = chunks.push(CHUNK_CELL, c_global as u32, 0, &bytes)?;
+        }
+
         stats.groups.push(gs);
     }
     crate::memtrace("chunks");
-    // Chunks file: the chunks one after the other (each is copied into an
-    // aligned buffer when loaded), written as they were made.
+
     let nchunks = chunks.count();
-    let ChunkSink {
-        mut offsets,
-        hashes,
-        len,
-        ..
-    } = chunks;
-    offsets.push(len as f64);
-    // Manifest.
+    let chunks_bytes = chunks.len;
+    let records = chunks.records;
+
+    // Collect cell metadata arrays.
+    let mut cm_rank = Vec::with_capacity(total_cells);
+    let mut cm_parent_piece = Vec::with_capacity(total_cells);
+    let mut cm_geoms = Vec::with_capacity(total_cells);
+    for g in 0..ng {
+        let cutg = &cuts[g];
+        let ns_g = cutg.pieces.len();
+        for lc in 0..cutg.cells.len() {
+            let (b, e) = cutg.cells[lc];
+            cm_rank.push([b, e]);
+            let lp = cutg.cell_parent_piece[lc];
+            cm_parent_piece.push(if lp == INVALID {
+                INVALID
+            } else {
+                first_piece[g] as u32 + lp
+            });
+            let part = first_part[g] as usize + ns_g + lc;
+            cm_geoms.push(part_geom[part].clone());
+        }
+    }
+    let cm = CellMetaArrays {
+        rank: cm_rank,
+        parent_piece: cm_parent_piece,
+        bbox: cell_bbox,
+        box_first,
+        boxes,
+        mask: cell_mask,
+        stats: cell_stats,
+        chunk: cell_chunk,
+        geoms: cm_geoms,
+        geom_chunks: cell_geom_chunks,
+    };
+
+    // Build optional manifest index pages (`OSMRCPAG` in `NAME.rcellsidx`).
+    let paged = opt.page_cells > 0 && total_cells > opt.page_cells;
+    let mut index_bytes_buf: Vec<u8> = Vec::new();
+    let mut first_page = Vec::with_capacity(ng);
+    let mut group_pages = Vec::with_capacity(ng);
+    let mut pg_group = Vec::new();
+    let mut pg_cells = Vec::new();
+    let mut pg_rank = Vec::new();
+    let mut pg_bbox = Vec::new();
+    let mut pg_box_first = vec![0u32];
+    let mut pg_boxes: Vec<[f32; 4]> = Vec::new();
+    let mut pg_mask = Vec::new();
+    let mut pg_offset = Vec::new();
+    let mut pg_len = Vec::new();
+    let mut pg_hash = Vec::new();
+
+    if paged {
+        let mut cell_bxs: Vec<[f32; 4]> = Vec::new();
+        for g in 0..ng {
+            first_page.push(pg_group.len() as u32);
+            let c0 = first_cell[g];
+            let nm_g = cuts[g].cells.len();
+            let mut c = c0;
+            while c < c0 + nm_g {
+                let cc = opt.page_cells.min(c0 + nm_g - c);
+                let pg_id = pg_group.len() as u32;
+                let mut ch_ids = Vec::new();
+                let mut bb = empty_box;
+                let mut mask = 0u32;
+                cell_bxs.clear();
+                for ci in c..c + cc {
+                    ch_ids.push(cm.chunk[ci]);
+                    ch_ids.extend_from_slice(&cm.geom_chunks[ci]);
+                    let cb = cm.bbox[ci];
+                    if cb[0].is_finite() {
+                        bb = [
+                            bb[0].min(cb[0]),
+                            bb[1].min(cb[1]),
+                            bb[2].max(cb[2]),
+                            bb[3].max(cb[3]),
+                        ];
+                    }
+                    let (b0, b1) = (cm.box_first[ci] as usize, cm.box_first[ci + 1] as usize);
+                    cell_bxs.extend_from_slice(&cm.boxes[b0..b1]);
+                    mask |= cm.mask[ci];
+                }
+                kd_boxes(&mut cell_bxs, 2, &mut pg_boxes);
+                pg_box_first.push(pg_boxes.len() as u32);
+                ch_ids.sort_unstable();
+                ch_ids.dedup();
+                let mut pw = Writer::new(PAGE_MAGIC, VERSION);
+                pw.u32s("head", &[pg_id, g as u32, c as u32, cc as u32]);
+                write_chunk_table(&mut pw, &ch_ids, &records);
+                write_cells_sections(&mut pw, &cm, c..c + cc);
+                let pbytes = pw.finish();
+                let off = index_bytes_buf.len() as u64;
+                let len = u32::try_from(pbytes.len()).expect("page fits in u32");
+                let h = sha256_128(&pbytes);
+                index_bytes_buf.extend_from_slice(&pbytes);
+
+                pg_group.push(g as u32);
+                pg_cells.extend_from_slice(&[c as u32, cc as u32]);
+                pg_rank.extend_from_slice(&[cm.rank[c][0], cm.rank[c + cc - 1][1]]);
+                pg_bbox.extend_from_slice(&bb);
+                pg_mask.push(mask);
+                pg_offset.push(off as f64);
+                pg_len.push(len);
+                pg_hash.extend_from_slice(&h);
+                c += cc;
+            }
+            let npg_g = pg_group.len() as u32 - first_page[g];
+            group_pages.push(npg_g);
+            stats.groups[g].pages = npg_g as usize;
+        }
+    } else {
+        for _ in 0..ng {
+            first_page.push(0u32);
+            group_pages.push(0u32);
+        }
+    }
+    let npg = pg_group.len();
+    let index_bytes = index_bytes_buf.len() as u64;
+
+    // Root chunk list: all chunks when unpaged, or all piece/piece-metric/piece-geom
+    // chunks when paged.
+    let root_chunk_ids: Vec<u32> = if !paged {
+        (0..nchunks).collect()
+    } else {
+        let mut ids = Vec::new();
+        for p in 0..total_pieces {
+            ids.push(piece_chunk[p]);
+            ids.extend_from_slice(&piece_metric_chunks[p]);
+            ids.extend_from_slice(&piece_geom_chunks[p]);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+
+    // Build root manifest (`OSMRCMAN`, version 7).
     let mut sizes = vec![0u32; SIZES];
-    sizes[SIZE_GEOM_VERSION] = GEOM_VERSION;
-    sizes[SIZE_PART_VERSION] = VERSION;
-    sizes[SIZE_MANIFEST_REVISION] = MANIFEST_REVISION;
     sizes[SIZE_EDGES] = ne as u32;
     sizes[SIZE_POINTS] = (pack.shape_xy.len() / 2) as u32;
     sizes[SIZE_SEGMENTS] = pack.snap_seg.len() as u32;
     sizes[SIZE_METRICS] = nk as u32;
-    sizes[SIZE_HYBRID] = hybrid as u32;
     sizes[SIZE_MAX_EDGE_POINTS] = max_points;
     sizes[SIZE_GROUPS] = ng as u32;
+    sizes[SIZE_PIECES] = total_pieces as u32;
     sizes[SIZE_CELLS] = total_cells as u32;
     sizes[SIZE_GEOMS] = nq as u32;
     sizes[SIZE_CHUNKS] = nchunks;
+    sizes[SIZE_ROOT_CHUNKS] = root_chunk_ids.len() as u32;
+    sizes[SIZE_PAGES] = npg as u32;
+    sizes[SIZE_INDEX_BYTES_LO] = index_bytes as u32;
+    sizes[SIZE_INDEX_BYTES_HI] = (index_bytes >> 32) as u32;
+    sizes[SIZE_CHUNKS_BYTES_LO] = chunks_bytes as u32;
+    sizes[SIZE_CHUNKS_BYTES_HI] = (chunks_bytes >> 32) as u32;
+
     let mut names = Vec::new();
     for p in &profiles {
         names.extend_from_slice(p.as_bytes());
@@ -1247,48 +1802,90 @@ pub fn split_into<W: Write>(
         .flat_map(|g| {
             [
                 cuts[g].cch.node_count() as u32,
-                cuts[g].t_ranks.len() as u32,
-                cuts[g].t_head.len() as u32,
+                first_piece[g] as u32,
+                cuts[g].pieces.len() as u32,
                 first_cell[g] as u32,
                 cuts[g].cells.len() as u32,
-                first_part[g],
+                first_page[g],
+                group_pages[g],
+                group_metrics[g].len() as u32,
             ]
         })
         .collect();
-    let cell_rank: Vec<u32> = cuts
-        .iter()
-        .flat_map(|c| c.cells.iter().flat_map(|&(b, e)| [b, e]))
-        .collect();
-    let cell_bbox: Vec<f32> = bbox.iter().flatten().copied().collect();
-    let cell_boxes: Vec<f32> = boxes.iter().flatten().copied().collect();
-    let mut pg_first = vec![0u32];
-    let mut pg = Vec::new();
-    for p in &part_geom {
-        pg.extend_from_slice(p);
-        pg_first.push(pg.len() as u32);
+
+    // Piece sections.
+    let mut p_parent = Vec::with_capacity(total_pieces);
+    let mut p_range = Vec::with_capacity(3 * total_pieces);
+    let mut p_flags = Vec::with_capacity(total_pieces);
+    let mut p_nodes = Vec::with_capacity(total_pieces);
+    let mut p_arcs = Vec::with_capacity(total_pieces);
+    let mut pm_first = Vec::with_capacity(total_pieces + 1);
+    let mut pm_chunk = Vec::new();
+    let mut pgeom_first = Vec::with_capacity(total_pieces + 1);
+    let mut pgeom = Vec::new();
+    let mut pgeom_chunk = Vec::new();
+    pm_first.push(0u32);
+    pgeom_first.push(0u32);
+    for g in 0..ng {
+        for (lp, pb) in cuts[g].pieces.iter().enumerate() {
+            let p_global = first_piece[g] + lp;
+            let part = first_part[g] as usize + lp;
+            p_parent.push(if pb.parent == INVALID {
+                INVALID
+            } else {
+                first_piece[g] as u32 + pb.parent
+            });
+            p_range.extend_from_slice(&[pb.begin, pb.own_begin, pb.end]);
+            p_flags.push(pb.flags);
+            p_nodes.push(pb.ranks.len() as u32);
+            p_arcs.push(pb.head.len() as u32);
+            pm_chunk.extend_from_slice(&piece_metric_chunks[p_global]);
+            pm_first.push(pm_chunk.len() as u32);
+            pgeom.extend_from_slice(&part_geom[part]);
+            pgeom_chunk.extend_from_slice(&piece_geom_chunks[p_global]);
+            pgeom_first.push(pgeom.len() as u32);
+        }
     }
-    let geom_n: Vec<u32> = geom_edges.iter().map(|e| e.len() as u32).collect();
-    let mut w = Writer::new(MANIFEST_MAGIC, MANIFEST_VERSION);
+    let p_bbox_flat: Vec<f32> = piece_bbox.iter().flatten().copied().collect();
+
+    let mut w = Writer::new(MANIFEST_MAGIC, VERSION);
     w.f64s("frame", &pack.frame)
         .u8s("profiles", &names)
         .u32s("sizes", &sizes)
         .u32s("metric_group", &metric_group)
         .u32s("group", &group)
-        .u32s("cell_rank", &cell_rank)
-        .f32s("cell_bbox", &cell_bbox)
-        .u32s("cell_box_first", &box_first)
-        .f32s("cell_boxes", &cell_boxes)
-        .u32s("cell_mask", &cmask)
-        .u32s("cell_stats", &cell_stats)
-        .u32s("part_chunk", &part_chunk)
-        .u32s("part_geom_first", &pg_first)
-        .u32s("part_geom", &pg)
-        .u32s("geom_chunk", &geom_chunk)
-        .u32s("geom_edges", &geom_n)
-        .u32s("defaults_chunk", &defaults_chunk)
-        .f64s("chunk_offset", &offsets)
-        .u32s("chunk_hash", &hashes);
+        .u32s("piece_parent", &p_parent)
+        .u32s("piece_range", &p_range)
+        .u8s("piece_flags", &p_flags)
+        .u32s("piece_nodes", &p_nodes)
+        .u32s("piece_arcs", &p_arcs)
+        .u32s("piece_edges", &piece_edges_count)
+        .f32s("piece_bbox", &p_bbox_flat)
+        .u32s("piece_mask", &piece_mask)
+        .u32s("piece_chunk", &piece_chunk)
+        .u32s("piece_metric_first", &pm_first)
+        .u32s("piece_metric_chunk", &pm_chunk)
+        .u32s("piece_geom_first", &pgeom_first)
+        .u32s("piece_geom", &pgeom)
+        .u32s("piece_geom_chunk", &pgeom_chunk);
+    write_chunk_table(&mut w, &root_chunk_ids, &records);
+    if paged {
+        let pg_boxes_flat: Vec<f32> = pg_boxes.iter().flatten().copied().collect();
+        w.u32s("page_group", &pg_group)
+            .u32s("page_cells", &pg_cells)
+            .u32s("page_rank", &pg_rank)
+            .f32s("page_bbox", &pg_bbox)
+            .u32s("page_box_first", &pg_box_first)
+            .f32s("page_boxes", &pg_boxes_flat)
+            .u32s("page_mask", &pg_mask)
+            .f64s("page_offset", &pg_offset)
+            .u32s("page_len", &pg_len)
+            .u8s("page_hash", &pg_hash);
+    } else if total_cells > 0 {
+        write_cells_sections(&mut w, &cm, 0..total_cells);
+    }
     let manifest = w.finish();
     stats.manifest_bytes = manifest.len();
-    Ok((manifest, stats))
+    stats.index_bytes = index_bytes_buf.len();
+    Ok((manifest, index_bytes_buf, stats))
 }

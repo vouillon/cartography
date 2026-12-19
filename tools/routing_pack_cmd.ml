@@ -193,11 +193,11 @@ let routing_pack_cmd =
       & opt ~vopt:(Some 0) (some int) None
       & info [ "cells" ] ~docv:"KIB"
           ~doc:
-            "Also write the pack in cells (format 6, M8): FILE.rcells \
-             (manifest) and FILE.rchunks, next to FILE.routing. Cells of at \
-             most about $(docv) KiB each (routing data and geometry); without \
-             a value, the tool's default (128 KiB, or a hundredth of the group \
-             when larger).")
+            "Also write the pack in cells (format 7, M10): FILE.rcells \
+             (manifest), optional FILE.rcellsidx (spatial index pages) and \
+             FILE.rchunks, next to FILE.routing. Cells of at most about \
+             $(docv) KiB each (routing data and geometry); without a value, \
+             the tool's default (128 KiB).")
   in
   let groups =
     Arg.(

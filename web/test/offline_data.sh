@@ -36,7 +36,7 @@ WHAT=${*:-luxembourg paris regen}
 # packs (pack.rs VERSION) and cell pack manifests (cells.rs MANIFEST_VERSION).
 MAP_V=$(sed -n 's/^let version = \([0-9]*\)$/\1/p' osm/render/format/map_manifest.ml)
 ROUTING_V=$(sed -n 's/^pub const VERSION: u32 = \([0-9]*\);$/\1/p' routing-rs/cch/src/pack.rs)
-CELLS_V=$(sed -n 's/^pub const MANIFEST_VERSION: u32 = \([0-9]*\);$/\1/p' routing-rs/cch/src/cells.rs)
+CELLS_V=$(sed -n 's/^pub const VERSION: u32 = \([0-9]*\);$/\1/p' routing-rs/cch/src/cells.rs)
 # version FILE MAGIC: the version of a container file (u32 after its 8-byte magic), or
 # nothing when the file is missing or of another magic.
 version() {

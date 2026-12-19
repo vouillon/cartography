@@ -929,7 +929,7 @@ let group_tests () =
   old 1 Route_pack.magic (fun s -> ignore (Route_pack.read_header s));
   old 2 Route_pack.cells_magic (fun s ->
       ignore (Route_pack.read_cells_manifest s));
-  old 3 Route_pack.cells_magic (fun s ->
+  old 6 Route_pack.cells_magic (fun s ->
       ignore (Route_pack.read_cells_manifest s))
 
 (* Chunk offsets past 2 GiB and 4 GiB (France's chunks file: 4.4 GB) come out exact. The
@@ -950,31 +950,42 @@ let chunk_range_tests () =
   let offsets =
     [| 0.; 2147483000.; 2147484000.; 4294967000.; 4412270000.; 4412270972. |]
   in
+  let chunks =
+    Array.init 5 (fun i ->
+        Some
+          {
+            Route_pack.ck_kind = 3;
+            ck_arg0 = i;
+            ck_arg1 = 0;
+            ck_offset = offsets.(i);
+            ck_length = int_of_float (offsets.(i + 1) -. offsets.(i));
+            ck_hash = String.make 16 '\000';
+          })
+  in
   let m : Route_pack.cells_manifest =
     {
       c_frame = frame;
       c_profiles = [||];
       c_metric_group = [||];
       c_groups = 0;
-      c_group_t_part = [||];
+      c_group_first_piece = [||];
+      c_group_pieces = [||];
       c_group_first_cell = [||];
       c_group_cells = [||];
+      c_group_first_page = [||];
+      c_group_pages = [||];
+      c_pieces_arr = [||];
+      c_cells_arr = [||];
+      c_pages = [||];
+      c_page_loaded = [||];
+      c_chunks = chunks;
+      c_pieces = 0;
       c_cells = 0;
       c_edges = 0;
       c_points = 0;
       c_max_edge_points = 0;
-      c_hybrid = false;
-      c_offsets = offsets;
-      c_part_chunk = [||];
-      c_part_geom = [||];
-      c_geom_chunk = [||];
-      c_defaults_chunk = [||];
-      c_bbox = [||];
-      c_box_first = [||];
-      c_boxes = [||];
-      c_mask = [||];
-      c_cell_nodes = [||];
-      c_cell_boundary = [||];
+      c_chunks_bytes = offsets.(5);
+      c_index_bytes = 0.;
       c_bytes = 0;
     }
   in

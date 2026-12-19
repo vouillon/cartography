@@ -3,8 +3,8 @@ module Route_pack = Map_format.Route_pack
 
 type exports = Js.Unsafe.any
 
-(* Indices of the result record: mirrors of routing-rs/cch/src/ffi.rs. *)
-let abi_version = 3
+(* Indices of the result record: mirrors of routing-rs/cch/src/ffi.rs (ABI 4). *)
+let abi_version = 4
 let out_len = 64
 let out_version = 0
 let out_poly_capacity = 2
@@ -17,7 +17,6 @@ let out_kind = 13
 let out_queries = 14
 let out_snap = 16
 let snap_len = 16
-let out_need_cell = 49
 let out_custom_cells = 52
 let out_need_count = 57
 
@@ -26,22 +25,24 @@ type float64s =
 
 module Int_tbl = Hashtbl.Make (Int)
 
+type need = Need_page of int | Need_chunk of int
+
 type cells = {
   manifest : Route_pack.cells_manifest;
+  index_url : string;
   chunks_url : string;
-  loaded : bool array;  (** Per chunk. *)
-  kind : int array;
-      (** Per chunk, its loading rank: 0 geometry, 1 a T, 2 a cell, 3 defaults.
-      *)
+  loaded : bool array;
+  page_loaded : bool array;
   pending : unit Promise.t Int_tbl.t;
-  mutable fetched : float;  (** Bytes fetched (manifest included). *)
-  mutable fetches : int;  (** HTTP requests. *)
-  mutable cell_ms : float;  (** Last customisation: the cells' step. *)
-  mutable t_ms : float;  (** ... and T's. *)
+  pending_pages : unit Promise.t Int_tbl.t;
+  mutable on_page_load : (int list -> unit) list;
+  mutable fetched : float;
+  mutable fetches : int;
+  mutable cell_ms : float;
   mutable custom_cells : int;
-  mutable hybrid : bool;
   store : Store.t option;
-  keys : string array;  (** Store keys of the chunks ({!Store.routing_key}). *)
+  page_keys : string array;
+  keys : string option array;
   mutable store_hits : int;
   mutable store_bytes : float;
 }
@@ -50,10 +51,9 @@ type t = {
   exports : exports;
   header : Route_pack.header;
   cells : cells option;
-  handle : float;  (** A pointer into the module's memory (a JS number). *)
+  handle : float;
   mutable closed : bool;
   mutable buffer : Typed_array.arrayBuffer Js.t;
-      (** The memory the views are on. *)
   mutable out : float64s;
   mutable poly : Typed_array.float32Array Js.t;
   mutable poly_xy :
@@ -78,7 +78,6 @@ let instantiate (bytes : Typed_array.arrayBuffer Js.t) : exports Promise.t =
        [| Js.Unsafe.inject bytes; Js.Unsafe.inject (Js.Unsafe.obj [||]) |])
   |> Promise.map (fun r -> Js.Unsafe.get (Js.Unsafe.get r "instance") "exports")
 
-(* The views, after rt_open, and again only if the memory was replaced. *)
 let make_views t =
   let buf = memory t.exports in
   let out_ptr = int_of_float (call t.exports "rt_out" [| num t.handle |]) in
@@ -95,8 +94,6 @@ let make_views t =
   t.poly_xy <- Bigarray.array1_of_genarray (Typed_array.to_genarray t.poly);
   t.views <- t.views + 1
 
-(* Also when the polyline arena moved: rt_route grows it on a cell handle (ABI 3), and
-   then its capacity in the record changes. *)
 let check_views t =
   if
     (not (Js.strict_equals (memory t.exports) t.buffer))
@@ -105,7 +102,6 @@ let check_views t =
 
 let now () = Js.to_float Performance.performance##now
 
-(* Copies a buffer into the module (rt_alloc may grow the memory). *)
 let copy_in exports (buf : Typed_array.arrayBuffer Js.t) =
   let len = buf##.byteLength in
   let ptr = call exports "rt_alloc" [| int len |] in
@@ -151,35 +147,26 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
   end;
   t
 
-(* ---- Cell packs (M8) ---- *)
-
-let chunk_kinds (m : Route_pack.cells_manifest) =
-  let k = Array.make (Route_pack.chunk_count m) 0 in
-  Array.iteri
-    (fun p ch -> k.(ch) <- (if Array.memq p m.c_group_t_part then 1 else 2))
-    m.c_part_chunk;
-  Array.iter (fun ch -> if ch >= 0 then k.(ch) <- 3) m.c_defaults_chunk;
-  k
-
-(* The hash64 of every chunk (section chunk_hash, low word first), as store keys. *)
-let chunk_keys (src : Map_format.Container.source) n =
-  let c =
-    Map_format.Container.read ~magic:Route_pack.cells_magic
-      ~version:Route_pack.cells_version src
-  in
-  let h = Map_format.Container.u32s c "chunk_hash" in
-  if Bigarray.Array1.dim h <> 2 * n then
-    raise (Map_format.Container.Format_error "chunk_hash: wrong size");
-  Array.init n (fun i -> Store.routing_key ~lo:h.{2 * i} ~hi:h.{(2 * i) + 1})
+(* ---- Cell packs (format 7) ---- *)
 
 let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t)
-    ~chunks_url =
+    ~index_url ~chunks_url =
   let src = Pack_source.of_array_buffer manifest in
   let m = Route_pack.read_cells_manifest src in
-  let keys =
+  let page_keys =
     match store with
-    | Some _ -> chunk_keys src (Route_pack.chunk_count m)
+    | Some _ ->
+        Array.map (fun (pd : Route_pack.page_dir) -> Store.routing_key pd.pg_hash)
+          m.c_pages
     | None -> [||]
+  in
+  let keys =
+    Array.map
+      (function
+        | Some (ck : Route_pack.chunk_meta) when Option.is_some store ->
+            Some (Store.routing_key ck.ck_hash)
+        | _ -> None)
+      m.c_chunks
   in
   let header : Route_pack.header =
     {
@@ -208,17 +195,19 @@ let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t)
         Some
           {
             manifest = m;
+            index_url;
             chunks_url;
             loaded = Array.make (Route_pack.chunk_count m) false;
-            kind = chunk_kinds m;
+            page_loaded = Array.make (Array.length m.c_pages) false;
             pending = Int_tbl.create 16;
+            pending_pages = Int_tbl.create 8;
+            on_page_load = [];
             fetched = float len;
             fetches = 0;
-            cell_ms = nan;
-            t_ms = nan;
+            cell_ms = 0.;
             custom_cells = 0;
-            hybrid = false;
             store;
+            page_keys;
             keys;
             store_hits = 0;
             store_bytes = 0.;
@@ -250,29 +239,56 @@ let cells_exn t =
   | Some c -> c
   | None -> invalid_arg "Routing: not a cell pack"
 
-(* A load may grow the memory: views again (the polyline arena moves only in rt_route,
-   ABI 3). *)
-let load_chunk t chunk (buf : Typed_array.arrayBuffer Js.t) =
+let on_page_load t f =
+  match t.cells with
+  | Some c -> c.on_page_load <- f :: c.on_page_load
+  | None -> ()
+
+let load_page_buf t pg (buf : Typed_array.arrayBuffer Js.t) ~verified =
+  let c = cells_exn t in
+  let ptr, len = copy_in t.exports buf in
+  let s =
+    int_of_float
+      (call t.exports "rt_cells_load_page"
+         [| num t.handle; int pg; num ptr; int len; int (if verified then 1 else 0) |])
+  in
+  make_views t;
+  if s <> 0 then
+    failwith (Printf.sprintf "routing: page %d rejected (%d)" pg s);
+  let ids =
+    Route_pack.load_cells_page c.manifest pg (Pack_source.of_array_buffer buf)
+  in
+  if Option.is_some c.store then
+    List.iter
+      (fun ch ->
+        match c.manifest.c_chunks.(ch) with
+        | Some ck -> c.keys.(ch) <- Some (Store.routing_key ck.ck_hash)
+        | None -> ())
+      ids;
+  c.page_loaded.(pg) <- true;
+  ids
+
+let load_chunk t chunk (buf : Typed_array.arrayBuffer Js.t) ~verified =
   let c = cells_exn t in
   let ptr, len = copy_in t.exports buf in
   let s =
     int_of_float
       (call t.exports "rt_cells_load"
-         [| num t.handle; int chunk; num ptr; int len |])
+         [|
+           num t.handle;
+           int chunk;
+           num ptr;
+           int len;
+           int (if verified then 1 else 0);
+         |])
   in
   make_views t;
   if s <> 0 then
     failwith (Printf.sprintf "routing: chunk %d rejected (%d)" chunk s);
-  c.loaded.(chunk) <- true;
-  Array.fill t.customized 0 (Array.length t.customized) false
+  c.loaded.(chunk) <- true
 
 let is_loaded t chunk =
   match t.cells with Some c -> c.loaded.(chunk) | None -> true
-
-let part_loaded t p =
-  match t.cells with
-  | Some c -> c.loaded.(c.manifest.c_part_chunk.(p))
-  | None -> true
 
 let group_of_metric t k =
   match t.cells with Some c -> c.manifest.c_metric_group.(k) | None -> 0
@@ -292,9 +308,6 @@ let slice_checked (buf : Typed_array.arrayBuffer Js.t) ~offset ~len =
       (Js.Unsafe.meth_call buf "slice" [| num offset; num stop |]
         : Typed_array.arrayBuffer Js.t)
 
-(* [offset] is a float: the chunks file may pass 2 GiB, and ints are 32 bits here (France's
-   offsets wrapped around, and the Range header became invalid: the whole 4.4 GB file was
-   requested). *)
 let fetch_range url (offset, len) =
   if len <= 0 then Promise.resolve (new%js Typed_array.arrayBuffer 0)
   else
@@ -327,35 +340,192 @@ let fetch_range url (offset, len) =
                b##.byteLength len)
         else Promise.resolve b)
 
-(* Chunks closer than this in the file share a request (the bytes between them are
-   fetched and dropped). Measured on Luxembourg (cch cell-fetch --gap): from 0 to 64 KiB,
-   requests and bytes barely move, the related chunks being adjacent already. *)
 let gap = 16384
 let max_run = 4 * 1024 * 1024
 
-(* Runs of chunks (sorted by offset) at most [gap] bytes apart and within [max_run]
-   bytes total: one request each. *)
-let runs m chunks =
-  let range = Route_pack.chunk_range m in
+let runs ~gap ~range ids =
   List.fold_left
-    (fun acc ch ->
-      let o, len = range ch in
+    (fun acc id ->
+      let o, len = range id in
       match acc with
       | (a, b, l) :: rest
         when o -. (fst (range b) +. float (snd (range b))) <=. float gap
              && o +. float len -. fst (range a) <=. float max_run ->
-          (a, ch, ch :: l) :: rest
-      | _ -> (ch, ch, [ ch ]) :: acc)
+          (a, id, id :: l) :: rest
+      | _ -> (id, id, [ id ]) :: acc)
     []
-    (List.sort
-       (fun a b -> Float.compare (fst (range a)) (fst (range b)))
-       chunks)
+    (List.sort (fun a b -> Float.compare (fst (range a)) (fst (range b))) ids)
   |> List.rev_map (fun (a, b, l) -> (a, b, List.rev l))
 
-(* Fetches and loads chunks, from the offline store when it has them (a chunk the
-   runtime then refuses is removed from the store and fetched from the network), else by
-   range: through the store's worker, which checks each chunk's hash before keeping it,
-   or directly without a store. *)
+let rec fetch_pages t pages =
+  let c = cells_exn t in
+  let pages = List.sort_uniq compare pages in
+  let todo =
+    List.filter
+      (fun pg -> not (c.page_loaded.(pg) || Int_tbl.mem c.pending_pages pg))
+      pages
+  in
+  let waits =
+    List.filter_map (fun pg -> Int_tbl.find_opt c.pending_pages pg) pages
+  in
+  if List.is_empty todo then Promise.all waits |> Promise.map ignore
+  else begin
+    let range pg =
+      let pd = c.manifest.c_pages.(pg) in
+      (pd.pg_offset, pd.pg_length)
+    in
+    let fetch_run (a, b, l) =
+      let o = fst (range a) in
+      let e = fst (range b) +. float (snd (range b)) in
+      match c.store with
+      | None ->
+          fetch_range c.index_url (o, int_of_float (e -. o))
+          |> Promise.then_ (fun (buf : Typed_array.arrayBuffer Js.t) ->
+              c.fetched <- c.fetched +. float buf##.byteLength;
+              c.fetches <- c.fetches + 1;
+              let rec slice_all acc = function
+                | [] -> Promise.resolve (List.rev acc)
+                | pg :: rest -> (
+                    let off, len = range pg in
+                    match slice_checked buf ~offset:(off -. o) ~len with
+                    | Some s -> slice_all ((pg, s, false, false) :: acc) rest
+                    | None ->
+                        reject_msg
+                          (Printf.sprintf
+                             "routing: page %d range out of bounds" pg))
+              in
+              slice_all [] l)
+      | Some s ->
+          let items =
+            List.map
+              (fun pg -> (c.page_keys.(pg), fst (range pg), snd (range pg)))
+              l
+          in
+          fst (Store.fetch s ~url:c.index_url ~first:o ~last:(e -. 1.) items)
+          |> Promise.then_ (fun (r : Store.fetched) ->
+              c.fetched <- c.fetched +. float r.bytes;
+              c.fetches <- c.fetches + 1;
+              let rec collect acc l_pg l_buf =
+                match (l_pg, l_buf) with
+                | [], [] -> Promise.resolve (List.rev acc)
+                | pg :: rest_pg, (_, Some buf) :: rest_buf ->
+                    (* Verified by Web Crypto in store_worker.js. *)
+                    collect ((pg, buf, false, true) :: acc) rest_pg rest_buf
+                | pg :: _, (_, None) :: _ ->
+                    reject_msg
+                      (Printf.sprintf
+                         "routing: page %d differs from the manifest on the \
+                          server (the pack was rebuilt: reload the page)"
+                         pg)
+                | _ -> reject_msg "routing: unexpected page count from store"
+              in
+              collect [] l r.chunks)
+    in
+    let stored, net =
+      match c.store with
+      | Some s -> List.partition (fun pg -> Store.has s c.page_keys.(pg)) todo
+      | None -> ([], todo)
+    in
+    let from_store =
+      match c.store with
+      | None -> Promise.resolve []
+      | Some s ->
+          let ver = Store.verify s in
+          Promise.all
+            (List.map
+               (fun pg ->
+                 Store.get s c.page_keys.(pg) ~length:(snd (range pg))
+                 |> Promise.map (fun b -> (pg, b, ver)))
+               stored)
+    in
+    let p =
+      from_store
+      |> Promise.then_ (fun hits ->
+          let found =
+            List.filter_map
+              (fun (pg, b, ver) ->
+                Option.map (fun b -> (pg, b, true, ver)) b)
+              hits
+          in
+          let missed =
+            List.filter_map
+              (fun (pg, b, _) -> if Option.is_none b then Some pg else None)
+              hits
+          in
+          Promise.all
+            (List.map fetch_run
+               (runs ~gap:4096 ~range (List.sort compare (net @ missed))))
+          |> Promise.map (fun l -> found @ List.concat l))
+      |> Promise.then_ (fun l -> Promise.all waits |> Promise.map (fun _ -> l))
+      |> Promise.then_ (fun bufs ->
+          let retry = ref [] in
+          let loaded_ids = ref [] in
+          let error = ref None in
+          List.iter
+            (fun (pg, buf, from_store, verified) ->
+              if Option.is_some !error then ()
+              else begin
+                Int_tbl.remove c.pending_pages pg;
+                if not c.page_loaded.(pg) then
+                  if not from_store then begin
+                    match load_page_buf t pg buf ~verified with
+                    | ids -> loaded_ids := ids @ !loaded_ids
+                    | exception Failure msg -> error := Some msg
+                  end
+                  else
+                    match load_page_buf t pg buf ~verified with
+                    | ids ->
+                        c.store_hits <- c.store_hits + 1;
+                        c.store_bytes <- c.store_bytes +. float buf##.byteLength;
+                        loaded_ids := ids @ !loaded_ids
+                    | exception Failure msg ->
+                        Console.console##warn
+                          (Js.string
+                             (Printf.sprintf
+                                "routing: stored %s, fetching it again" msg));
+                        Option.iter
+                          (fun s -> Store.remove s [ c.page_keys.(pg) ])
+                          c.store;
+                        retry := pg :: !retry
+              end)
+            bufs;
+          let notify () =
+            if not (List.is_empty !loaded_ids) then
+              let ids = List.sort_uniq compare !loaded_ids in
+              List.iter (fun f -> f ids) c.on_page_load
+          in
+          match !error with
+          | Some msg ->
+              notify ();
+              reject_msg msg
+          | None ->
+              notify ();
+              if List.is_empty !retry then Promise.resolve ()
+              else fetch_pages t !retry)
+    in
+    List.iter (fun pg -> Int_tbl.replace c.pending_pages pg p) todo;
+    ignore
+      (Promise.catch
+         (fun _ ->
+           List.iter
+             (fun pg ->
+               match Int_tbl.find_opt c.pending_pages pg with
+               | Some q when q == p -> Int_tbl.remove c.pending_pages pg
+               | _ -> ())
+             todo;
+           Promise.resolve ())
+         p);
+    p
+  end
+
+let chunk_kind c ch =
+  match c.manifest.c_chunks.(ch) with Some ck -> ck.ck_kind | None -> 3
+
+let chunk_key c ch =
+  match c.keys.(ch) with
+  | Some k -> k
+  | None -> failwith (Printf.sprintf "routing: chunk %d key not loaded" ch)
+
 let rec fetch_chunks t chunks =
   let c = cells_exn t in
   let chunks = List.sort_uniq compare chunks in
@@ -370,7 +540,7 @@ let rec fetch_chunks t chunks =
   if List.is_empty todo then Promise.all waits |> Promise.map ignore
   else begin
     let range = Route_pack.chunk_range c.manifest in
-    let fetch (a, b, l) =
+    let fetch_run (a, b, l) =
       let o = fst (range a) in
       let e = fst (range b) +. float (snd (range b)) in
       match c.store with
@@ -384,7 +554,7 @@ let rec fetch_chunks t chunks =
                 | ch :: rest -> (
                     let off, len = range ch in
                     match slice_checked buf ~offset:(off -. o) ~len with
-                    | Some s -> slice_all ((ch, s, false) :: acc) rest
+                    | Some s -> slice_all ((ch, s, false, false) :: acc) rest
                     | None ->
                         reject_msg
                           (Printf.sprintf
@@ -394,7 +564,9 @@ let rec fetch_chunks t chunks =
               slice_all [] l)
       | Some s ->
           let items =
-            List.map (fun ch -> (c.keys.(ch), fst (range ch), snd (range ch))) l
+            List.map
+              (fun ch -> (chunk_key c ch, fst (range ch), snd (range ch)))
+              l
           in
           fst (Store.fetch s ~url:c.chunks_url ~first:o ~last:(e -. 1.) items)
           |> Promise.then_ (fun (r : Store.fetched) ->
@@ -404,7 +576,8 @@ let rec fetch_chunks t chunks =
                 match (l_ch, l_buf) with
                 | [], [] -> Promise.resolve (List.rev acc)
                 | ch :: rest_ch, (_, Some buf) :: rest_buf ->
-                    collect ((ch, buf, false) :: acc) rest_ch rest_buf
+                    (* Verified by Web Crypto in store_worker.js. *)
+                    collect ((ch, buf, false, true) :: acc) rest_ch rest_buf
                 | ch :: _, (_, None) :: _ ->
                     reject_msg
                       (Printf.sprintf
@@ -415,46 +588,42 @@ let rec fetch_chunks t chunks =
               in
               collect [] l r.chunks)
     in
-    (* From the store first (a miss, evicted meanwhile, goes to the network). *)
     let stored, net =
       match c.store with
-      | Some s -> List.partition (fun ch -> Store.has s c.keys.(ch)) todo
+      | Some s -> List.partition (fun ch -> Store.has s (chunk_key c ch)) todo
       | None -> ([], todo)
     in
     let from_store =
       match c.store with
       | None -> Promise.resolve []
       | Some s ->
+          let ver = Store.verify s in
           Promise.all
             (List.map
                (fun ch ->
-                 Store.get s c.keys.(ch) ~length:(snd (range ch))
-                 |> Promise.map (fun b -> (ch, b)))
+                 Store.get s (chunk_key c ch) ~length:(snd (range ch))
+                 |> Promise.map (fun b -> (ch, b, ver)))
                stored)
     in
-    (* Load in dependency order (geometry -> T -> cells -> defaults). If a stored chunk
-       fails to load, remove it from the store, defer any higher-kind chunks that may
-       depend on it, refetch the bad chunk(s) from the network, then load the deferred
-       chunks. *)
     let rec load_sorted sorted =
       let retry = ref [] in
       let deferred = ref [] in
       let failed_kind = ref max_int in
       let error = ref None in
       List.iter
-        (fun ((ch, buf, from_store) as item) ->
+        (fun ((ch, buf, from_store, verified) as item) ->
           if Option.is_some !error then ()
-          else if c.kind.(ch) > !failed_kind then deferred := item :: !deferred
+          else if chunk_kind c ch > !failed_kind then deferred := item :: !deferred
           else begin
             Int_tbl.remove c.pending ch;
             if not c.loaded.(ch) then
               if not from_store then begin
-                match load_chunk t ch buf with
+                match load_chunk t ch buf ~verified with
                 | () -> ()
                 | exception Failure msg -> error := Some msg
               end
               else
-                match load_chunk t ch buf with
+                match load_chunk t ch buf ~verified with
                 | () ->
                     c.store_hits <- c.store_hits + 1;
                     c.store_bytes <- c.store_bytes +. float buf##.byteLength
@@ -464,10 +633,10 @@ let rec fetch_chunks t chunks =
                          (Printf.sprintf
                             "routing: stored %s, fetching it again" msg));
                     Option.iter
-                      (fun s -> Store.remove s [ c.keys.(ch) ])
+                      (fun s -> Store.remove s [ chunk_key c ch ])
                       c.store;
-                    if c.kind.(ch) < !failed_kind then
-                      failed_kind := c.kind.(ch);
+                    if chunk_kind c ch < !failed_kind then
+                      failed_kind := chunk_kind c ch;
                     retry := ch :: !retry
           end)
         sorted;
@@ -487,29 +656,29 @@ let rec fetch_chunks t chunks =
       |> Promise.then_ (fun hits ->
           let found =
             List.filter_map
-              (fun (ch, b) -> Option.map (fun b -> (ch, b, true)) b)
+              (fun (ch, b, ver) ->
+                Option.map (fun b -> (ch, b, true, ver)) b)
               hits
           in
           let missed =
             List.filter_map
-              (fun (ch, b) -> if Option.is_none b then Some ch else None)
+              (fun (ch, b, _) -> if Option.is_none b then Some ch else None)
               hits
           in
           Promise.all
-            (List.map fetch
-               (runs c.manifest (List.sort compare (net @ missed))))
+            (List.map fetch_run
+               (runs ~gap ~range (List.sort compare (net @ missed))))
           |> Promise.map (fun l -> found @ List.concat l))
       |> Promise.then_ (fun l -> Promise.all waits |> Promise.map (fun _ -> l))
       |> Promise.then_ (fun bufs ->
           load_sorted
             (List.sort
-               (fun (a, _, _) (b, _, _) ->
-                 let d = compare c.kind.(a) c.kind.(b) in
+               (fun (a, _, _, _) (b, _, _, _) ->
+                 let d = compare (chunk_kind c a) (chunk_kind c b) in
                  if d <> 0 then d else compare a b)
                bufs))
     in
     List.iter (fun ch -> Int_tbl.replace c.pending ch p) todo;
-    (* A failure (offline, a refused chunk) must not leave the chunks pending forever. *)
     ignore
       (Promise.catch
          (fun _ ->
@@ -524,72 +693,80 @@ let rec fetch_chunks t chunks =
     p
   end
 
-(* The chunks part [p] needs: its group's T (for a cell) and their geometry. *)
-let part_needs m p =
-  let g =
-    let rec find g =
-      if g + 1 < m.Route_pack.c_groups && m.c_group_t_part.(g + 1) <= p then
-        find (g + 1)
-      else g
-    in
-    find 0
+let fetch_needed t items =
+  let pages =
+    List.filter_map (function Need_page pg -> Some pg | Need_chunk _ -> None) items
   in
-  let t = Route_pack.t_part m g in
-  (if t <> p then Route_pack.part_chunks m t else [])
-  @ Route_pack.part_chunks m p
+  let chunks =
+    List.filter_map (function Need_chunk ch -> Some ch | Need_page _ -> None) items
+  in
+  let p_pages =
+    if List.is_empty pages then Promise.resolve () else fetch_pages t pages
+  in
+  let p_chunks =
+    if List.is_empty chunks then Promise.resolve () else fetch_chunks t chunks
+  in
+  Promise.all [ p_pages; p_chunks ] |> Promise.map ignore
 
-let fetch_part t p =
+let fetch_all t =
   let c = cells_exn t in
-  fetch_chunks t (part_needs c.manifest p)
+  let all_pages = List.init (Array.length c.manifest.c_pages) Fun.id in
+  fetch_pages t all_pages
+  |> Promise.then_ (fun () ->
+      fetch_chunks t (List.init (Route_pack.chunk_count c.manifest) Fun.id))
 
-let fetch_group t g = fetch_part t (Route_pack.t_part (cells_exn t).manifest g)
-
-let fetch_cells t cells =
-  let c = cells_exn t in
-  fetch_chunks t
-    (List.concat_map
-       (fun cell ->
-         part_needs c.manifest (Route_pack.cell_part c.manifest cell))
-       cells)
-
-let fetch_defaults t k =
-  let c = cells_exn t in
-  match Route_pack.defaults_chunk c.manifest k with
-  | None -> Promise.resolve ()
-  | Some d ->
-      fetch_chunks t
-        (part_needs c.manifest
-           (Route_pack.t_part c.manifest c.manifest.c_metric_group.(k))
-        @ [ d ])
-
-let need_cell t = int_of_float t.out.{out_need_cell}
-
-let need_cells t =
+let needed t =
   let n = int_of_float t.out.{out_need_count} in
-  if n = 0 then [ need_cell t ]
+  if n <= 0 then []
   else begin
     let ptr =
       int_of_float (call t.exports "rt_cells_needed" [| num t.handle |])
     in
     check_views t;
-    let a = new%js Typed_array.uint32Array_inBuffer (memory t.exports) ptr n in
+    let a =
+      new%js Typed_array.uint32Array_inBuffer (memory t.exports) ptr (2 * n)
+    in
     List.init n (fun i ->
-        int_of_float (Js.float_of_number (Typed_array.unsafe_get a i)))
+        let kind =
+          int_of_float (Js.float_of_number (Typed_array.unsafe_get a (2 * i)))
+        and id =
+          int_of_float
+            (Js.float_of_number (Typed_array.unsafe_get a ((2 * i) + 1)))
+        in
+        if kind = 0 then Need_page id else Need_chunk id)
   end
 
-let set_hybrid t on =
-  let c = cells_exn t in
-  let s =
-    int_of_float
-      (call t.exports "rt_cells_hybrid"
-         [| num t.handle; int (if on then 1 else 0) |])
-  in
-  check_views t;
-  if s = 0 then begin
-    c.hybrid <- on;
-    Array.fill t.customized 0 (Array.length t.customized) false
-  end;
-  s = 0
+let loaded_cells t g =
+  match t.cells with
+  | None -> 0
+  | Some c ->
+      let m = c.manifest in
+      let c0, nm =
+        if g < 0 then (0, m.c_cells)
+        else (m.c_group_first_cell.(g), m.c_group_cells.(g))
+      in
+      let n = ref 0 in
+      for cell = c0 to c0 + nm - 1 do
+        match m.c_cells_arr.(cell) with
+        | Some ci when c.loaded.(ci.cl_chunk) -> incr n
+        | _ -> ()
+      done;
+      !n
+
+let loaded_pieces t g =
+  match t.cells with
+  | None -> 0
+  | Some c ->
+      let m = c.manifest in
+      let p0, np =
+        if g < 0 then (0, m.c_pieces)
+        else (m.c_group_first_piece.(g), m.c_group_pieces.(g))
+      in
+      let n = ref 0 in
+      for p = p0 to p0 + np - 1 do
+        if c.loaded.(m.c_pieces_arr.(p).p_chunk) then incr n
+      done;
+      !n
 
 let header t = t.header
 let metric_count t = Array.length t.customized
@@ -599,7 +776,9 @@ let memory_bytes t = (memory t.exports)##.byteLength
 let views_made t = t.views
 
 let is_customized t k =
-  k >= 0 && k < Array.length t.customized && t.customized.(k)
+  match t.cells with
+  | Some _ -> true
+  | None -> k >= 0 && k < Array.length t.customized && t.customized.(k)
 
 let status t name args =
   let s = int_of_float (call t.exports name args) in
@@ -607,36 +786,35 @@ let status t name args =
   s
 
 let customize t k =
-  (match t.cells with
+  match t.cells with
   | None ->
       let s = status t "rt_customize" [| num t.handle; int k |] in
       if s <> 0 then
         failwith
-          (Printf.sprintf "routing: customisation of metric %d failed (%d)" k s)
+          (Printf.sprintf "routing: customisation of metric %d failed (%d)" k s);
+      t.customized.(k) <- true
   | Some c ->
-      let step i =
-        let t0 = now () in
-        let s =
-          status t "rt_cells_customize" [| num t.handle; int k; int i |]
-        in
-        if s <> 0 then
-          failwith
-            (Printf.sprintf
-               "routing: customisation of metric %d failed (%d, step %d)" k s i);
-        now () -. t0
-      in
-      c.cell_ms <- step 1;
+      let t0 = now () in
+      let s = status t "rt_customize" [| num t.handle; int k |] in
+      c.cell_ms <- now () -. t0;
       c.custom_cells <- int_of_float t.out.{out_custom_cells};
-      c.t_ms <- step 2);
-  t.customized.(k) <- true
+      if s <> 0 then
+        failwith
+          (Printf.sprintf "routing: customisation of metric %d failed (%d)" k s)
 
 let snap t ~slot ~metric ~x ~y ~max_dist =
   status t "rt_snap"
     [| num t.handle; int slot; int metric; num x; num y; num max_dist |]
 
 let route ?(cost_only = false) t ~metric =
-  status t "rt_route"
-    [| num t.handle; int metric; int (if cost_only then 1 else 0) |]
+  let s =
+    status t "rt_route"
+      [| num t.handle; int metric; int (if cost_only then 1 else 0) |]
+  in
+  (match t.cells with
+  | Some c -> c.custom_cells <- int_of_float t.out.{out_custom_cells}
+  | None -> ());
+  s
 
 let record t i = t.out.{i}
 let cost t = t.out.{out_cost}
@@ -696,7 +874,7 @@ let replace_ext url ext =
       let suffix = String.sub url i (String.length url - i) in
       Filename.remove_extension base ^ ext ^ suffix
 
-let open_any ?store exports (buf : Typed_array.arrayBuffer Js.t) ~url ~hybrid =
+let open_any ?store exports (buf : Typed_array.arrayBuffer Js.t) ~url =
   let magic =
     Js.to_string
       (Js.Unsafe.fun_call
@@ -707,13 +885,8 @@ let open_any ?store exports (buf : Typed_array.arrayBuffer Js.t) ~url ~hybrid =
   in
   if not (String.equal magic Route_pack.cells_magic) then
     Promise.resolve (open_ exports buf)
-  else begin
-    let t =
-      open_cells ?store exports buf ~chunks_url:(replace_ext url ".rchunks")
-    in
-    if hybrid && not (set_hybrid t true) then begin
-      close t;
-      reject_msg "routing: this cell pack has no hybrid defaults"
-    end
-    else Promise.resolve t
-  end
+  else
+    Promise.resolve
+      (open_cells ?store exports buf
+         ~index_url:(replace_ext url ".rcellsidx")
+         ~chunks_url:(replace_ext url ".rchunks"))

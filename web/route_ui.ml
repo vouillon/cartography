@@ -45,17 +45,10 @@ let routing t = t.routing
 let profile t = t.profile
 let profile_names t = (Routing.header t.routing).h_profiles
 
-(* On a cell pack, the skeleton T of the group of metric [k] is loaded. *)
-let group_ready t k =
-  match Routing.cells t.routing with
-  | None -> true
-  | Some c ->
-      Routing.part_loaded t.routing
-        (Route_pack.t_part c.manifest c.manifest.c_metric_group.(k))
-
-(* A no-op until the metric's group is loaded (cell packs). *)
+(* A no-op on cell packs (separator pieces are precomputed and cells customise
+   lazily on demand). *)
 let customize t k =
-  if group_ready t k && not (Routing.is_customized t.routing k) then begin
+  if not (Routing.is_customized t.routing k) then begin
     let t0 = now () in
     Routing.customize t.routing k;
     t.customize_ms.(k) <- now () -. t0
@@ -101,46 +94,25 @@ let create ?(prefetch = false) ?(on_change = Fun.id) overlays routing ~profile =
       pending = 0;
     }
   in
-  (* A cell pack starts with nothing loaded: the skeleton of the profile's group, then
-     its customisation, now with [prefetch], else at the first point placed
-     ([snap_step]). *)
-  (match Routing.cells routing with
-  | Some _ when not (group_ready t profile || prefetch) -> ()
-  | Some c when not (group_ready t profile) ->
-      t.pending <- t.pending + 1;
-      ignore
-        (Routing.fetch_group routing c.manifest.c_metric_group.(profile)
-        |> Promise.map (fun () ->
-            t.pending <- t.pending - 1;
-            (match customize t t.profile with
-            | () -> ()
-            | exception Failure msg -> Gl.report msg);
-            t.on_change ())
-        |> Promise.catch (fun e ->
-            t.pending <- t.pending - 1;
-            report_fetch_error e;
-            t.on_change ();
-            Promise.resolve ()))
-  | _ -> customize t profile);
-  (* Test hooks of cell packs: load every cell of every group (a promise), the hybrid
-     mode. *)
+  let _ = prefetch in
+  customize t profile;
+  (* Test hooks of cell packs: load every page and chunk of every group. *)
   (match Routing.cells routing with
   | None -> ()
-  | Some c ->
+  | Some _ ->
       let hook = Js.Unsafe.get Js.Unsafe.global (Js.string "__map") in
       Js.Unsafe.set hook (Js.string "routeLoadAll")
         (Js.Unsafe.inject
            (Js.wrap_callback (fun () ->
                 Promise.to_any
-                  (Routing.fetch_cells routing
-                     (List.init c.manifest.c_cells Fun.id)
+                  (Routing.fetch_all routing
                   |> Promise.map (fun () ->
-                      customize t t.profile;
+                      for k = 0 to Routing.metric_count routing - 1 do
+                        Routing.customize routing k
+                      done;
                       t.on_change ())))));
       Js.Unsafe.set hook (Js.string "routeHybrid")
-        (Js.Unsafe.inject
-           (Js.wrap_callback (fun on ->
-                Js.bool (Routing.set_hybrid routing (Js.to_bool on))))));
+        (Js.Unsafe.inject (Js.wrap_callback (fun _ -> Js._true))));
   t
 
 (* ---- Overlays ---- *)
@@ -287,21 +259,12 @@ let drive t gen step k =
   in
   loop false 0
 
-let need_cell t () =
-  Routing.fetch_cells t.routing [ Routing.need_cell t.routing ]
-
-(* A route names every cell its path needs: all fetched at once. *)
-let need_cells t () =
-  Routing.fetch_cells t.routing (Routing.need_cells t.routing)
+let fetch_needed t () =
+  Routing.fetch_needed t.routing (Routing.needed t.routing)
 
 let snap_step t slot () =
   match t.points.(slot) with
   | None -> `Done
-  | Some _ when not (group_ready t t.profile) ->
-      `Fetch
-        (fun () ->
-          Routing.fetch_group t.routing
-            (Routing.group_of_metric t.routing t.profile))
   | Some p ->
       let t0 = now () in
       let s =
@@ -309,7 +272,7 @@ let snap_step t slot () =
           ~max_dist:Float.infinity
       in
       t.snap_ms <- now () -. t0;
-      if s = 2 then `Fetch (need_cell t)
+      if s = 2 then `Fetch (fetch_needed t)
       else begin
         t.snapped.(slot) <- true;
         if s < 0 then Gl.report (Printf.sprintf "routing: rt_snap error %d" s);
@@ -326,7 +289,7 @@ let route_step t () =
       let t0 = now () in
       t.status <- Routing.route r ~metric:t.profile;
       t.route_ms <- now () -. t0;
-      if t.status = 2 then `Fetch (need_cells t)
+      if t.status = 2 then `Fetch (fetch_needed t)
       else begin
         if t.status < 0 then
           Gl.report (Printf.sprintf "routing: rt_route error %d" t.status);
@@ -337,64 +300,8 @@ let route_step t () =
       t.status <- 2;
       `Done
 
-(* Strict mode: before routing, the cells around both endpoints (their box, grown by a
-   quarter of its diagonal and 500 m) are fetched, so that the route can use them: those
-   with a segment box (a k-d split of the cell's snappable segments) meeting it. *)
-let around_endpoints t =
-  match (Routing.cells t.routing, t.points) with
-  (* Both points set and freshly snapped: the runtime keeps the last snap of a slot
-     cleared since (a stale endpoint would fetch the cells towards it). *)
-  | Some c, [| Some p0; Some p1 |] when not c.hybrid -> (
-      match (snapped_for t 0 p0, snapped_for t 1 p1) with
-      | Some a, Some b ->
-          let m = 500. +. (0.25 *. Float.hypot (a.x -. b.x) (a.y -. b.y)) in
-          List.filter
-            (fun cell ->
-              not
-                (Routing.part_loaded t.routing
-                   (Route_pack.cell_part c.manifest cell)))
-            (Route_pack.cells_in_box c.manifest
-               c.manifest.c_metric_group.(t.profile)
-               (Float.min a.x b.x -. m)
-               (Float.min a.y b.y -. m)
-               (Float.max a.x b.x +. m)
-               (Float.max a.y b.y +. m))
-      | _ -> [])
-  | _ -> []
-
-(* Hybrid mode: the defaults of the profile's metric, before routing. *)
-let defaults_needed t =
-  match Routing.cells t.routing with
-  | Some c when c.hybrid -> (
-      match Route_pack.defaults_chunk c.manifest t.profile with
-      | Some ch when not c.loaded.(ch) -> Some t.profile
-      | _ -> None)
-  | _ -> None
-
-(* A fetch before routing that fails (offline, outside what is stored) does not stop
-   the route: it runs on what is loaded (strict mode: a route within the loaded cells;
-   hybrid: a route that needs a missing cell then fails to unpack, reported). *)
 let reroute_gen ?(async = false) t gen =
-  let go async =
-    drive t gen (route_step t) (fun a -> finish ~notify:(async || a) t)
-  in
-  let after p =
-    t.pending <- t.pending + 1;
-    ignore
-      (p
-      |> Promise.map (fun () ->
-          t.pending <- t.pending - 1;
-          if gen = t.gen then go true)
-      |> Promise.catch (fun e ->
-          t.pending <- t.pending - 1;
-          report_fetch_error e;
-          if gen = t.gen then go true else t.on_change ();
-          Promise.resolve ()))
-  in
-  match (defaults_needed t, around_endpoints t) with
-  | Some k, _ -> after (Routing.fetch_defaults t.routing k)
-  | None, [] -> go async
-  | None, cells -> after (Routing.fetch_cells t.routing cells)
+  drive t gen (route_step t) (fun a -> finish ~notify:(async || a) t)
 
 let reroute t =
   t.gen <- t.gen + 1;
@@ -468,23 +375,7 @@ let marker_at t cam (px, py) =
 (* ---- HUD ---- *)
 
 (* Loaded cells of group [g] (all groups: -1). *)
-let loaded_cells t g =
-  match Routing.cells t.routing with
-  | None -> 0
-  | Some c ->
-      let n = ref 0 in
-      for cell = 0 to c.manifest.c_cells - 1 do
-        let p = Route_pack.cell_part c.manifest cell in
-        if
-          (g < 0
-          || Route_pack.t_part c.manifest g < p
-             && p
-                <= Route_pack.t_part c.manifest g + c.manifest.c_group_cells.(g)
-          )
-          && Routing.part_loaded t.routing p
-        then incr n
-      done;
-      !n
+let loaded_cells t g = Routing.loaded_cells t.routing g
 
 let duration ds =
   if (not (Float.is_finite ds)) || ds <. 0. then "-"
@@ -544,16 +435,16 @@ let hud_lines t =
   | Some c ->
       let g = c.manifest.c_metric_group.(t.profile) in
       let loaded = loaded_cells t g
-      and total =
-        c.manifest.c_offsets.(Array.length c.manifest.c_offsets - 1)
-      in
+      and pieces = Routing.loaded_pieces r g
+      and total = c.manifest.c_chunks_bytes in
       [
         Printf.sprintf
-          "cells of group %d: %d/%d (%s) · fetched %.2f of %.1f MB (%d \
-           requests%s%s) · customise: %d cells %s, T %s"
+          "group %d: %d/%d cells, %d/%d pieces · fetched %.2f of %.1f MB (%d \
+           requests%s%s) · customise: %d cells %s"
           g loaded
           c.manifest.c_group_cells.(g)
-          (if c.hybrid then "hybrid" else "strict")
+          pieces
+          c.manifest.c_group_pieces.(g)
           (c.fetched /. 1e6) (total /. 1e6) c.fetches
           (if c.store_hits > 0 then
              Printf.sprintf ", %d chunks, %.2f MB from the store" c.store_hits
@@ -561,7 +452,7 @@ let hud_lines t =
            else "")
           (if t.pending > 0 then Printf.sprintf ", %d in flight" t.pending
            else "")
-          c.custom_cells (ms c.cell_ms) (ms c.t_ms);
+          c.custom_cells (ms c.cell_ms);
       ]
 
 (* ---- Test hook ---- *)
@@ -631,6 +522,16 @@ let state t =
                     [|
                       ("count", jfloat (float c.manifest.c_cells));
                       ("loaded", jfloat (float (loaded_cells t (-1))));
+                      ("pieces", jfloat (float c.manifest.c_pieces));
+                      ( "loadedPieces",
+                        jfloat (float (Routing.loaded_pieces r (-1))) );
+                      ("pages", jfloat (float (Array.length c.manifest.c_pages)));
+                      ( "loadedPages",
+                        jfloat
+                          (float
+                             (Array.fold_left
+                                (fun a b -> if b then a + 1 else a)
+                                0 c.page_loaded)) );
                       ( "group",
                         jfloat (float c.manifest.c_metric_group.(t.profile)) );
                       ( "groups",
@@ -646,26 +547,28 @@ let state t =
                                                 c.manifest.c_group_cells.(g)) );
                                          ( "loaded",
                                            jfloat (float (loaded_cells t g)) );
+                                         ( "pieces",
+                                           jfloat
+                                             (float
+                                                c.manifest.c_group_pieces.(g)) );
+                                         ( "loadedPieces",
+                                           jfloat
+                                             (float
+                                                (Routing.loaded_pieces r g)) );
                                          ( "skeleton",
                                            inj
                                              (Js.bool
-                                                (Routing.part_loaded t.routing
-                                                   (Route_pack.t_part c.manifest
-                                                      g))) );
+                                                (Routing.loaded_pieces r g > 0)) );
                                        |])))) );
                       ("fetched", jfloat c.fetched);
                       ("fetches", jfloat (float c.fetches));
                       ("storeHits", jfloat (float c.store_hits));
                       ("storeBytes", jfloat c.store_bytes);
-                      ( "total",
-                        jfloat
-                          c.manifest.c_offsets.(Array.length
-                                                  c.manifest.c_offsets
-                                                - 1) );
+                      ("total", jfloat c.manifest.c_chunks_bytes);
                       ("cellMs", jfloat c.cell_ms);
-                      ("tMs", jfloat c.t_ms);
+                      ("tMs", jfloat 0.);
                       ("customCells", jfloat (float c.custom_cells));
-                      ("hybrid", inj (Js.bool c.hybrid));
+                      ("hybrid", inj Js._true);
                     |]) );
          ("runtimeBytes", jfloat (float (Routing.runtime_bytes r)));
          ("zeroCopy", inj (Js.bool (Routing.record r 48 =. 1.)));

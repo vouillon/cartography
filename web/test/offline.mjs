@@ -283,26 +283,33 @@ function manifestKeys(file) {
   const buf = new Uint8Array(readFileSync(file));
   const { dv, out } = sections(buf);
   const keys = [];
-  // A map manifest of version 8: SHA-256/128 keys ("s") and identity; older: BLAKE2b-128 ("m").
-  const v8 = file.endsWith('.map') && dv.getUint32(8, true) >= 8;
+  const ver = dv.getUint32(8, true);
+  // Map v8+ and routing cell pack v7+: SHA-256/128 keys ("s") and identity.
+  const sha = (file.endsWith('.map') && ver >= 8) || (file.endsWith('.rcells') && ver >= 7);
+  const hexKeys = (b, h, pfx) => {
+    for (let i = 0; i < h.count / 16; i++)
+      keys.push(pfx + Array.from(b.subarray(h.offset + 16 * i, h.offset + 16 * i + 16), (x) => x.toString(16).padStart(2, '0')).join(''));
+  };
   if (file.endsWith('.map')) {
-    const hexKeys = (b, h) => { for (let i = 0; i < h.count / 16; i++) keys.push((v8 ? 's' : 'm') + Array.from(b.subarray(h.offset + 16 * i, h.offset + 16 * i + 16), (x) => x.toString(16).padStart(2, '0')).join('')); };
-    hexKeys(buf, out.chunk_hash);
-    // Format 5: the index file's pages and their chunks.
+    hexKeys(buf, out.chunk_hash, sha ? 's' : 'm');
+    // Format 5+: the index file's pages and their chunks.
     if (out.index_file && out.index_file.count > 0) {
-      hexKeys(buf, out.page_hash);
+      hexKeys(buf, out.page_hash, sha ? 's' : 'm');
       const index = new Uint8Array(readFileSync(join(dirname(file), new TextDecoder().decode(buf.subarray(out.index_file.offset, out.index_file.offset + out.index_file.count)))));
       for (let j = 0; j < out.pages.count / 4; j++) {
         const off = dv.getFloat64(out.pages.offset + 32 * j, true), len = dv.getFloat64(out.pages.offset + 32 * j + 8, true);
         const page = index.subarray(off, off + len);
-        hexKeys(page, sections(page).out.chunk_hash);
+        hexKeys(page, sections(page).out.chunk_hash, sha ? 's' : 'm');
       }
     }
+  } else if (sha) {
+    hexKeys(buf, out.chunk_hash, 's');
+    if (out.page_hash && out.page_hash.count > 0) hexKeys(buf, out.page_hash, 's');
   } else {
     const h = out.chunk_hash;
     for (let i = 0; i < h.count / 2; i++) keys.push('r' + dv.getUint32(h.offset + 8 * i + 4, true).toString(16).padStart(8, '0') + dv.getUint32(h.offset + 8 * i, true).toString(16).padStart(8, '0'));
   }
-  return { keys, identity: v8 ? createHash('sha256').update(buf).digest('hex').slice(0, 32) : globalThis.StoreHash.blake2b128(buf) };
+  return { keys, identity: sha ? createHash('sha256').update(buf).digest('hex').slice(0, 32) : globalThis.StoreHash.blake2b128(buf) };
 }
 
 // ---- Checks ----
@@ -342,8 +349,9 @@ async function warmAndOffline(r) {
   const warm = await load(b, q, { route: true });
   const warmReq = requestsSince(mark);
   const ws = await warm.ev('__map.store()');
-  // Map chunks and index pages (format 5) alike: from the store.
-  const mr = rangeRequests(warmReq, '.chunks').concat(rangeRequests(warmReq, '.mapidx')), rr = rangeRequests(warmReq, '.rchunks');
+  // Map chunks and index pages alike: from the store.
+  const mr = rangeRequests(warmReq, '.chunks').concat(rangeRequests(warmReq, '.mapidx'));
+  const rr = rangeRequests(warmReq, '.rchunks').concat(rangeRequests(warmReq, '.rcellsidx'));
   if (mr.length || rr.length) fail(`${r.name} a: warm reload made ${mr.length} map and ${rr.length} routing range requests: ${JSON.stringify(mr.concat(rr).slice(0, 5))}`);
   if (!warm.settled) fail(`${r.name} a: warm page not settled`);
   if (!sameRoute(warm.route, cold.route)) fail(`${r.name} a: warm route ${routeText(warm.route)} != cold ${routeText(cold.route)}`);
@@ -440,7 +448,7 @@ async function regenerated() {
   const profile = join(plan.work, 'profile-regen');
   rmSync(profile, { recursive: true, force: true });
   const use = (v) => {
-    for (const f of ['regen.map', 'regen.mapidx', 'regen.chunks', 'regen.rcells', 'regen.rchunks']) {
+    for (const f of ['regen.map', 'regen.mapidx', 'regen.chunks', 'regen.rcells', 'regen.rcellsidx', 'regen.rchunks']) {
       const link = join(plan.site, 'data', f);
       const tmp = link + '.new';
       try { unlinkSync(tmp); } catch {}
@@ -596,7 +604,7 @@ async function smallCap() {
     // Cleared first: setRoute moves one point then the other, and the route between the
     // new origin and the old destination would fetch cells of its own.
     const e = await setRoute1();
-    const rr = rangeRequests(requestsSince(m0), '.rchunks').length;
+    const rr = rangeRequests(requestsSince(m0), '.rchunks').length + rangeRequests(requestsSince(m0), '.rcellsidx').length;
     // The query points went through the screen: compare the route, not the query.
     const same = e && ['route', 'cost', 'length_dm', 'points', 'arcs'].every((n) => e[5 + FIELDS.indexOf(n)] === ref.route[5 + FIELDS.indexOf(n)]);
     if (!same) fail(`d: the first route again on the same page: ${routeText(e)} != ${routeText(ref.route)}`);

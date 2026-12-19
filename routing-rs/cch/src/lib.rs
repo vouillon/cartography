@@ -63,6 +63,7 @@ pub mod graph;
 pub mod pack;
 pub mod query;
 pub mod route;
+pub mod sha256;
 pub mod snap;
 pub mod svb;
 pub mod topology;

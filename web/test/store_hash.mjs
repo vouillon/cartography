@@ -125,20 +125,43 @@ for (const file of process.argv.slice(2)) {
     console.log(`${file}: version ${version}, ${n} chunks${pages ? ` and ${pages} index pages` : ''}, ${v8 ? 'SHA-256/128' : 'BLAKE2b-128'} equal to the manifest's: ${failures === 0}; ${(bytes / 1048576 / (ms / 1000)).toFixed(0)} MB/s`);
   } else {
     const fd = openSync(file.replace(/\.rcells$/, '.rchunks'), 'r');
-    const chunks = out.chunk_offset.count - 1;
-    for (let i = 0; i < chunks; i++) {
-      const off = dv.getFloat64(out.chunk_offset.offset + 8 * i, true), end = dv.getFloat64(out.chunk_offset.offset + 8 * i + 8, true);
-      const lo = dv.getUint32(out.chunk_hash.offset + 8 * i, true), hi = dv.getUint32(out.chunk_hash.offset + 8 * i + 4, true);
-      const want = hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
-      const b = readRange(fd, off, end - off);
-      const t0 = performance.now();
-      const got = hash64(b);
-      ms += performance.now() - t0;
-      n++; bytes += end - off;
-      if (got !== want) fail(`${file} chunk ${i}: ${got} != ${want}`);
+    const hex = (buf, o) => Array.from(buf.subarray(o, o + 16), (b) => b.toString(16).padStart(2, '0')).join('');
+    const version = dv.getUint32(8, true);
+    const checkChunks = async (buf, dv, out, where) => {
+      const count = out.chunk_id.count;
+      for (let i = 0; i < count; i++) {
+        const off = dv.getFloat64(out.chunk_offset.offset + 8 * i, true);
+        const len = dv.getUint32(out.chunk_len.offset + 4 * i, true);
+        const want = hex(buf, out.chunk_hash.offset + 16 * i);
+        const b = readRange(fd, off, len);
+        const t0 = performance.now();
+        const got = await sha128(b);
+        ms += performance.now() - t0;
+        n++; bytes += len;
+        if (got !== want) fail(`${where} chunk ${i}: ${got} != ${want}`);
+      }
+    };
+    await checkChunks(man, dv, out, file);
+    let pages = 0;
+    if (out.page_offset && out.page_offset.count > 0) {
+      const ifd = openSync(file.replace(/\.rcells$/, '.rcellsidx'), 'r');
+      for (let j = 0; j < out.page_offset.count; j++) {
+        const off = dv.getFloat64(out.page_offset.offset + 8 * j, true);
+        const len = dv.getUint32(out.page_len.offset + 4 * j, true);
+        const page = readRange(ifd, off, len);
+        const t0 = performance.now();
+        const got = await sha128(page);
+        ms += performance.now() - t0;
+        bytes += len;
+        if (got !== hex(man, out.page_hash.offset + 16 * j)) fail(`${file} page ${j}: ${got} != the manifest's`);
+        const ps = sections(page);
+        await checkChunks(page, ps.dv, ps.out, `${file} page ${j}`);
+        pages++;
+      }
+      closeSync(ifd);
     }
     closeSync(fd);
-    console.log(`${file}: ${n} chunks, hash64 equal to the manifest's: ${failures === 0}; ${(bytes / 1048576 / (ms / 1000)).toFixed(0)} MB/s`);
+    console.log(`${file}: version ${version}, ${n} chunks${pages ? ` and ${pages} index pages` : ''}, SHA-256/128 equal to the manifest's: ${failures === 0}; ${(bytes / 1048576 / (ms / 1000)).toFixed(0)} MB/s`);
   }
 }
 console.log(failures ? `FAILED: ${failures}` : 'ok');

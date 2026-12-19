@@ -2398,10 +2398,6 @@ and load_routing_from url =
                    the page's handler can only show as "[object WebAssembly.Exception]". *)
             (match
                Routing.open_any ?store:!Offline.store exports p ~url
-                 ~hybrid:
-                   (match param "routemode" with
-                   | Some "hybrid" -> true
-                   | _ -> false)
              with
               | r -> r
               | exception (Container.Format_error m | Failure m) ->

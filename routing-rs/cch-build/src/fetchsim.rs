@@ -1,51 +1,42 @@
-//! A native model of the browser's fetching of a cell pack (`web/routing.ml`
-//! and `web/route_ui.ml`), for tuning the cut and the file layout without a
-//! browser: the same requests (byte ranges merged when at most `gap` bytes
-//! apart, the gap counted as fetched), the same policy (the profile's T at
-//! start; the cells a snap asks for; in strict mode, the cells with a box
-//! of their segments meeting the endpoints' box grown by a quarter of its
-//! diagonal and 500 units; in hybrid mode, the profile's defaults, then the
-//! cells unpacking asks for, all at once), and the cause of each cell
-//! fetched. The browser test
-//! (`web/test/route.sh`) gives the reference figures.
+//! A native model of the browser's fetching of a format-7 cell pack
+//! (`web/routing.ml` and `web/route_ui.ml`): byte ranges merged when at most
+//! `gap` bytes apart, fetching manifest index pages from `NAME.rcellsidx` and
+//! chunks (geometry, separator pieces, precomputed piece metrics, cells) from
+//! `NAME.rchunks` on demand.
 
-use cch::cellrt::{CellError, CellRouter, SnapResult};
-use cch::cells::{Chunk, GROUP_CELLS, GROUP_FIRST_CELL, Manifest};
+use cch::cellrt::{CellError, CellRouter, Need, SnapResult};
+use cch::cells::{Chunk, Manifest};
 
 /// Why a cell was fetched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
     /// A snap asked for it.
     Snap,
-    /// The strict mode's box around the endpoints.
-    Box,
-    /// Unpacking asked for it (hybrid mode).
-    Unpack,
+    /// Route query / unpacking asked for it.
+    Route,
 }
 
 /// The state of a simulated client.
 pub struct Sim<'a> {
+    index: &'a [u8],
     chunks: &'a [u8],
     /// The runtime.
     pub r: CellRouter,
     /// Ranges at most this many bytes apart are fetched in one request.
     pub gap: u64,
-    /// Requests made (the manifest excluded).
+    /// Requests made (the root manifest excluded).
     pub requests: u64,
-    /// Bytes fetched (the manifest included, and the gaps).
+    /// Bytes fetched (the root manifest included, plus pages, chunks, and gaps).
     pub bytes: u64,
-    /// Bytes fetched by kind: geometry, skeletons, cells, defaults (the
-    /// chunks' own bytes), the gaps between merged ranges.
-    pub by_kind: [u64; 5],
+    /// Bytes fetched by kind: `[geom, piece, piece_metric, cell, page, gaps]`.
+    pub by_kind: [u64; 6],
     /// Per cell (over all groups): why it was fetched, if it was.
     pub cause: Vec<Option<Cause>>,
     /// The last route found: cost, length (dm), polyline points, path arcs.
     pub last: Option<[u32; 4]>,
-    /// Time spent customising (the cells' step and T's), seconds, since
-    /// the start.
-    pub custom_s: f64,
-    /// Most bytes the runtime held ([`CellRouter::bytes`]), sampled after
-    /// each customisation.
+    /// Time spent in route/customisation calls, seconds.
+    pub route_s: f64,
+    /// Most bytes the runtime held ([`CellRouter::bytes`]).
     pub peak_bytes: usize,
 }
 
@@ -70,58 +61,51 @@ pub fn project(mf: &Manifest, lon: f64, lat: f64) -> (f64, f64) {
 }
 
 impl<'a> Sim<'a> {
-    /// Opens a manifest; nothing loaded.
-    pub fn new(manifest: &[u8], chunks: &'a [u8], gap: u64) -> Self {
-        let (b, l) = boxed(manifest);
-        let r = CellRouter::new(b, l).expect("manifest");
-        let cells = r.manifest().cells();
+    /// Opens a root manifest; nothing loaded yet.
+    pub fn new(manifest: &[u8], index: &'a [u8], chunks: &'a [u8], gap: u64) -> Self {
+        let r = CellRouter::from_bytes(manifest).expect("manifest");
+        let cells = r.manifest().cell_count();
+        let peak_bytes = r.bytes();
         Sim {
+            index,
             chunks,
             r,
             gap,
             requests: 0,
             bytes: manifest.len() as u64,
-            by_kind: [0; 5],
+            by_kind: [0; 6],
             cause: vec![None; cells],
             last: None,
-            custom_s: 0.0,
-            peak_bytes: 0,
+            route_s: 0.0,
+            peak_bytes,
         }
     }
 
-    /// Customises metric `k`, timed.
-    pub fn customize(&mut self, k: usize) {
-        let t = std::time::Instant::now();
-        self.r.customize(k).unwrap();
-        self.custom_s += t.elapsed().as_secs_f64();
-        self.peak_bytes = self.peak_bytes.max(self.r.bytes());
-    }
+    /// Fetches and loads a batch of [`Need`] items (pages from `index`, chunks
+    /// from `chunks`), coalescing byte ranges within `self.gap`.
+    pub fn fetch_needed(&mut self, items: &[Need], cause: Cause) {
+        let mut pages: Vec<u32> = Vec::new();
+        let mut chs: Vec<u32> = Vec::new();
+        for &item in items {
+            match item {
+                Need::Page(pg) if !self.r.page_loaded(pg as usize) => pages.push(pg),
+                Need::Chunk(ch) if !self.r.is_loaded(ch as usize) => chs.push(ch),
+                _ => {}
+            }
+        }
 
-    /// Fetches and loads chunks not loaded yet: their byte ranges merged
-    /// when at most `gap` apart; loaded geometry first, then skeletons,
-    /// cells, defaults.
-    pub fn fetch(&mut self, chunks: &[u32]) {
-        let mut todo: Vec<u32> = chunks
-            .iter()
-            .copied()
-            .filter(|&c| !self.r.is_loaded(c as usize))
-            .collect();
-        todo.sort_unstable_by_key(|&c| self.r.manifest().range(c as usize).0);
-        todo.dedup();
+        // Pages from `NAME.rcellsidx`.
+        pages.sort_unstable_by_key(|&pg| self.r.manifest().pages[pg as usize].offset);
+        pages.dedup();
         let mut end = None::<u64>;
-        for &c in &todo {
-            let (b, e) = self.r.manifest().range(c as usize);
-            let kind = match self.r.manifest().chunk_kind[c as usize] {
-                Chunk::Geom(_) => 0,
-                Chunk::Part(p) if self.r.manifest().part_cell(p as usize).is_none() => 1,
-                Chunk::Part(_) => 2,
-                Chunk::Defaults(_) => 3,
-            };
-            self.by_kind[kind] += e - b;
+        for &pg in &pages {
+            let pd = self.r.manifest().pages[pg as usize];
+            let (b, e) = (pd.offset, pd.offset + pd.length as u64);
+            self.by_kind[4] += e - b;
             match end {
                 Some(x) if b <= x + self.gap => {
                     self.bytes += e.saturating_sub(x);
-                    self.by_kind[4] += b.saturating_sub(x);
+                    self.by_kind[5] += b.saturating_sub(x);
                     end = Some(x.max(e));
                 }
                 _ => {
@@ -131,121 +115,86 @@ impl<'a> Sim<'a> {
                 }
             }
         }
-        let rank = |mf: &Manifest, c: u32| match mf.chunk_kind[c as usize] {
+        for pg in pages {
+            let pd = self.r.manifest().pages[pg as usize];
+            let (b, e) = (pd.offset as usize, (pd.offset + pd.length as u64) as usize);
+            self.r
+                .load_page(pg as usize, &self.index[b..e], false)
+                .expect("page loads");
+        }
+
+        // Chunks from `NAME.rchunks`.
+        chs.sort_unstable_by_key(|&c| self.r.manifest().range(c as usize).expect("chunk").0);
+        chs.dedup();
+        let mut end = None::<u64>;
+        for &c in &chs {
+            let meta = self.r.manifest().chunk(c as usize).expect("chunk");
+            let (b, e) = (meta.offset, meta.offset + meta.length as u64);
+            let kind = match meta.kind {
+                Chunk::Geom(_) => 0,
+                Chunk::Piece(_) => 1,
+                Chunk::PieceMetric(_, _) => 2,
+                Chunk::Cell(cell_id) => {
+                    self.cause[cell_id as usize].get_or_insert(cause);
+                    3
+                }
+            };
+            self.by_kind[kind] += e - b;
+            match end {
+                Some(x) if b <= x + self.gap => {
+                    self.bytes += e.saturating_sub(x);
+                    self.by_kind[5] += b.saturating_sub(x);
+                    end = Some(x.max(e));
+                }
+                _ => {
+                    self.requests += 1;
+                    self.bytes += e - b;
+                    end = Some(e);
+                }
+            }
+        }
+        let load_order = |mf: &Manifest, c: u32| match mf.chunk(c as usize).expect("chunk").kind {
             Chunk::Geom(_) => 0,
-            Chunk::Part(p) if mf.part_cell(p as usize).is_none() => 1,
-            Chunk::Part(_) => 2,
-            Chunk::Defaults(_) => 3,
+            Chunk::Piece(_) => 1,
+            Chunk::PieceMetric(_, _) => 2,
+            Chunk::Cell(_) => 3,
         };
-        todo.sort_unstable_by_key(|&c| (rank(self.r.manifest(), c), c));
-        for c in todo {
-            let (b, e) = self.r.manifest().range(c as usize);
+        chs.sort_unstable_by_key(|&c| (load_order(self.r.manifest(), c), c));
+        for c in chs {
+            let (b, e) = self.r.manifest().range(c as usize).expect("chunk");
             let (buf, l) = boxed(&self.chunks[b as usize..e as usize]);
-            self.r.load(c as usize, buf, l).expect("chunk loads");
+            self.r.load(c as usize, buf, l, false).expect("chunk loads");
         }
+        self.peak_bytes = self.peak_bytes.max(self.r.bytes());
     }
 
-    /// Fetches parts and what they need, in one batch.
-    pub fn fetch_parts(&mut self, parts: &[usize]) {
-        let mut all = Vec::new();
-        for &p in parts {
-            all.extend(self.r.missing(p));
-        }
-        self.fetch(&all);
-    }
-
-    /// Fetches cells (over all groups) for `cause`.
-    pub fn fetch_cells(&mut self, cells: &[u32], cause: Cause) {
-        for &c in cells {
-            self.cause[c as usize].get_or_insert(cause);
-        }
-        let parts: Vec<usize> = cells
-            .iter()
-            .map(|&c| self.r.manifest().cell_part(c as usize))
-            .collect();
-        self.fetch_parts(&parts);
-    }
-
-    /// The start: the T of metric `k`'s group.
-    pub fn start(&mut self, k: usize) {
-        let t = self.r.manifest().t_part(self.r.group_of(k));
-        self.fetch_parts(&[t]);
-        self.customize(k);
-    }
-
-    /// Snaps, fetching the cells asked for.
+    /// Snaps, fetching any needed pages, cells, or pieces.
     pub fn snap(&mut self, slot: usize, k: usize, (x, y): (f64, f64)) -> SnapResult {
         loop {
             match self.r.snap(slot, k, x, y, f64::INFINITY).unwrap() {
-                SnapResult::NeedCell(c) => {
-                    self.fetch_cells(&[c], Cause::Snap);
-                    self.customize(k);
+                SnapResult::Need => {
+                    let items = self.r.needed();
+                    self.fetch_needed(&items, Cause::Snap);
                 }
                 s => return s,
             }
         }
     }
 
-    /// The cells of the group of `k` whose box meets the endpoints' box
-    /// grown by a quarter of its diagonal and 500 units (strict mode).
-    pub fn around_endpoints(&self, k: usize) -> Vec<u32> {
-        let (Some(a), Some(b)) = (self.r.endpoints[0], self.r.endpoints[1]) else {
-            return Vec::new();
-        };
-        let (ax, ay, bx, by) = (a.snap.x, a.snap.y, b.snap.x, b.snap.y);
-        let m = 500.0 + 0.25 * (ax - bx).hypot(ay - by);
-        let (x0, y0, x1, y1) = (
-            ax.min(bx) - m,
-            ay.min(by) - m,
-            ax.max(bx) + m,
-            ay.max(by) + m,
-        );
-        let mf = self.r.manifest();
-        let g = self.r.group_of(k);
-        let first = mf.group_info(g, GROUP_FIRST_CELL) as usize;
-        (first..first + mf.group_info(g, GROUP_CELLS) as usize)
-            .filter(|&c| {
-                let meets = |bb: &[f32]| {
-                    let (b0, b1, b2, b3) = (bb[0] as f64, bb[1] as f64, bb[2] as f64, bb[3] as f64);
-                    b0 <= b2 && b0 <= x1 && b2 >= x0 && b1 <= y1 && b3 >= y0
-                };
-                !self.r.part_loaded(mf.cell_part(c))
-                    && meets(&mf.cell_bbox[4 * c..4 * c + 4])
-                    && mf.boxes_of(c).chunks_exact(4).any(meets)
-            })
-            .map(|c| c as u32)
-            .collect()
-    }
-
-    /// A route from `a` to `b` with metric `k` as the client makes it:
-    /// snaps, then (strict) the box's cells or (hybrid) the defaults, then
-    /// the route, fetching the cells unpacking asks for. Returns the parts
-    /// the path's edges (and the endpoints) lie in, or None without a route.
+    /// Routes from `a` to `b` with metric `k`, fetching any needed pages,
+    /// root-path pieces/metrics, and corridor pieces/cells on demand.
     pub fn route(&mut self, k: usize, a: (f64, f64), b: (f64, f64)) -> Option<Vec<u32>> {
         self.snap(0, k, a);
         self.snap(1, k, b);
         if self.r.endpoints[0].is_none() || self.r.endpoints[1].is_none() {
             return None;
         }
-        if self.r.hybrid() {
-            if let Some(d) = self.r.manifest().defaults_of(k) {
-                self.fetch(&[d as u32]);
-            }
-        } else {
-            let cells = self.around_endpoints(k);
-            self.fetch_cells(&cells, Cause::Box);
-        }
         loop {
-            self.customize(k);
-            // The snaps survive loads elsewhere; a load into their part
-            // drops them: snap again (the cells are loaded by now).
-            if self.r.endpoints[0].is_none() {
-                self.snap(0, k, a);
-            }
-            if self.r.endpoints[1].is_none() {
-                self.snap(1, k, b);
-            }
-            match self.r.route(k, true) {
+            let t = std::time::Instant::now();
+            let res = self.r.route(k, true);
+            self.route_s += t.elapsed().as_secs_f64();
+            self.peak_bytes = self.peak_bytes.max(self.r.bytes());
+            match res {
                 Ok(route) => {
                     self.last = Some([route.cost, route.length_dm, route.points, route.arcs]);
                     let mut parts: Vec<u32> = self.r.path_parts(route.arcs as usize).collect();
@@ -254,28 +203,18 @@ impl<'a> Sim<'a> {
                     parts.dedup();
                     return Some(parts);
                 }
-                Err(CellError::NeedCell(_)) => {
-                    let cells = self.r.needed_cells().to_vec();
-                    self.fetch_cells(&cells, Cause::Unpack)
+                Err(CellError::Need) => {
+                    let items = self.r.needed();
+                    self.fetch_needed(&items, Cause::Route);
+                    if self.r.endpoints[0].is_none() {
+                        self.snap(0, k, a);
+                    }
+                    if self.r.endpoints[1].is_none() {
+                        self.snap(1, k, b);
+                    }
                 }
                 Err(e) => panic!("route: {e:?}"),
             }
         }
-    }
-
-    /// Bytes of a part with its geometry chunks.
-    pub fn part_bytes(&self, p: usize) -> u64 {
-        let mf = self.r.manifest();
-        let (b, e) = mf.range(mf.part_chunk[p] as usize);
-        let grp = mf.part_group[p] as usize;
-        let g: u64 = mf
-            .geoms_of(p)
-            .iter()
-            .map(|&q| {
-                let (b, e) = mf.range(mf.geom_chunk_of(q as usize, grp).expect("copy"));
-                e - b
-            })
-            .sum();
-        e - b + g
     }
 }

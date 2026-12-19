@@ -762,13 +762,16 @@ async function get(m) {
 const datasetFile = (url) => 'd' + blake2b128(new TextEncoder().encode(url));
 
 // The identity of a manifest: SHA-256/128 of its bytes for a map manifest of version 8
-// or later (magic "OSMMAP\0\0", version at byte 8), BLAKE2b-128 for the others (older
-// map manifests, .rcells), so that a file unchanged since an older store keeps its
-// identity (and its dataset its keys).
+// or later (magic "OSMMAP\0\0", version at byte 8) and a routing cell manifest of version 7
+// or later (magic "OSMRCMAN"), BLAKE2b-128 for older manifests.
 const MAP_MAGIC = [79, 83, 77, 77, 65, 80, 0, 0];
+const RCELLS_MAGIC = [79, 83, 77, 82, 67, 77, 65, 78];
 function identityOf(bytes) {
-  const v8 = bytes.length >= 12 && MAP_MAGIC.every((c, i) => bytes[i] === c) && new DataView(bytes.buffer, bytes.byteOffset, 12).getUint32(8, true) >= 8;
-  return v8 ? sha128(bytes) : Promise.resolve(blake2b128(bytes));
+  const v = bytes.length >= 12 ? new DataView(bytes.buffer, bytes.byteOffset, 12).getUint32(8, true) : 0;
+  const sha =
+    (bytes.length >= 12 && MAP_MAGIC.every((c, i) => bytes[i] === c) && v >= 8) ||
+    (bytes.length >= 12 && RCELLS_MAGIC.every((c, i) => bytes[i] === c) && v >= 7);
+  return sha ? sha128(bytes) : Promise.resolve(blake2b128(bytes));
 }
 
 async function manifest(m) {

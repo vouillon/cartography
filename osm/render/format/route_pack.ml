@@ -183,49 +183,177 @@ let parse_groups spec profiles =
     parts;
   groups
 
-(* ---- The pack in cells ---- *)
+(* ---- The pack in cells (format 7) ---- *)
 
 let cells_magic = "OSMRCMAN"
-let cells_version = 6
+let page_magic = "OSMRCPAG"
+let cells_version = 7
+let hash_bytes = 16
 
 let cells_older =
-  "an older routing pack in cells (format 2: one topology for every profile; \
-   3: geometry shared between groups, no cell boxes; 4: a copy of each \
-   geometry chunk per group; 5: float32 shapes and a segment index in each \
-   geometry chunk); rebuild it with osmq routing-pack --cells, or osmq \
-   routing-pack then cch cells (format 6)"
+  "an older routing pack in cells (formats 2 to 6); rebuild it with osmq \
+   routing-pack --cells, or osmq routing-pack then cch cells (format 7)"
 
-(* The versions of the chunks a format 6 manifest names (its [sizes] 10 to 12):
-   geometry chunks 6, cells, skeletons and defaults 6 (compact sections: 5
-   before), manifest revision 1. *)
-let cells_chunk_versions = [| 6; 6; 1 |]
+type chunk_meta = {
+  ck_kind : int;
+  ck_arg0 : int;
+  ck_arg1 : int;
+  ck_offset : float;
+  ck_length : int;
+  ck_hash : string;
+}
+
+type piece_info = {
+  p_group : int;
+  p_parent : int;
+  p_chunk : int;
+  p_metric_chunks : int array;
+  p_geom_chunks : int array;
+  p_nodes : int;
+  p_arcs : int;
+}
+
+type cell_info = {
+  cl_rank_begin : int;
+  cl_rank_end : int;
+  cl_parent_piece : int;
+  cl_bbox : float array;
+  cl_boxes : float array;
+  cl_mask : int;
+  cl_nodes : int;
+  cl_boundary : int;
+  cl_chunk : int;
+  cl_geom_chunks : int array;
+}
+
+type page_dir = {
+  pg_group : int;
+  pg_first_cell : int;
+  pg_cell_count : int;
+  pg_bbox : float array;
+  pg_boxes : float array;
+  pg_mask : int;
+  pg_offset : float;
+  pg_length : int;
+  pg_hash : string;
+}
 
 type cells_manifest = {
   c_frame : Map_pack.frame;
   c_profiles : string array;
   c_metric_group : int array;
   c_groups : int;
-  c_group_t_part : int array;
+  c_group_first_piece : int array;
+  c_group_pieces : int array;
   c_group_first_cell : int array;
   c_group_cells : int array;
+  c_group_first_page : int array;
+  c_group_pages : int array;
+  c_pieces_arr : piece_info array;
+  c_cells_arr : cell_info option array;
+  c_pages : page_dir array;
+  c_page_loaded : bool array;
+  c_chunks : chunk_meta option array;
+  c_pieces : int;
   c_cells : int;
   c_edges : int;
   c_points : int;
   c_max_edge_points : int;
-  c_hybrid : bool;
-  c_offsets : float array;
-  c_part_chunk : int array;
-  c_part_geom : int array array;
-  c_geom_chunk : int array;
-  c_defaults_chunk : int array;
-  c_bbox : float array;
-  c_box_first : int array;
-  c_boxes : float array;
-  c_mask : int array;
-  c_cell_nodes : int array;
-  c_cell_boundary : int array;
+  c_chunks_bytes : float;
+  c_index_bytes : float;
   c_bytes : int;
 }
+
+let get_u32 c name n =
+  let a = Container.u32s c name in
+  if n >= 0 && Array1.dim a <> n then
+    fail "section %s: %d elements, expected %d" name (Array1.dim a) n;
+  Array.init (Array1.dim a) (fun i -> Container.to_u32 a.{i})
+
+let get_u32_opt c name n =
+  let a = Container.u32s c name in
+  if n >= 0 && Array1.dim a <> n then
+    fail "section %s: %d elements, expected %d" name (Array1.dim a) n;
+  Array.init (Array1.dim a) (fun i ->
+      if Int32.equal a.{i} (-1l) then -1 else Container.to_u32 a.{i})
+
+let u64_of_lo_hi lo hi =
+  let u32_f x =
+    let f = float_of_int x in
+    if f <. 0. then f +. 4294967296. else f
+  in
+  u32_f lo +. (u32_f hi *. 4294967296.)
+
+let parse_chunk_table c ~total_chunks ~chunks_bytes =
+  let ids = get_u32 c "chunk_id" (-1) in
+  let n = Array.length ids in
+  let kinds = Container.bytes c "chunk_kind" in
+  if String.length kinds <> n then fail "chunk_kind: wrong length";
+  let arg0 = get_u32 c "chunk_arg0" n in
+  let arg1 = get_u32 c "chunk_arg1" n in
+  let offsets = Container.f64s c "chunk_offset" in
+  if Array1.dim offsets <> n then fail "chunk_offset: wrong length";
+  let lens = get_u32 c "chunk_len" n in
+  let hashes = Container.bytes c "chunk_hash" in
+  if String.length hashes <> hash_bytes * n then
+    fail "chunk_hash: wrong length";
+  Array.init n (fun i ->
+      let id = ids.(i) in
+      if id < 0 || id >= total_chunks then fail "chunk_id %d out of range" id;
+      let off = offsets.{i} and len = lens.(i) in
+      if off <. 0. || off +. float len >. chunks_bytes then
+        fail "chunk %d past chunks file" id;
+      ( id,
+        {
+          ck_kind = Char.code kinds.[i];
+          ck_arg0 = arg0.(i);
+          ck_arg1 = arg1.(i);
+          ck_offset = off;
+          ck_length = len;
+          ck_hash = String.sub hashes (hash_bytes * i) hash_bytes;
+        } ))
+
+let parse_cells_sections c m ~total_chunks =
+  let ranks = get_u32 c "cell_rank" (2 * m) in
+  let parent_piece = get_u32_opt c "cell_parent_piece" m in
+  let bbox = Container.f32s c "cell_bbox" in
+  if Array1.dim bbox <> 4 * m then fail "cell_bbox: wrong length";
+  let box_first = get_u32 c "cell_box_first" (m + 1) in
+  let boxes = Container.f32s c "cell_boxes" in
+  if Array1.dim boxes <> 4 * box_first.(m) then
+    fail "cell_box_first: does not span cell_boxes";
+  let mask = get_u32 c "cell_mask" m in
+  let stats = get_u32 c "cell_stats" (4 * m) in
+  let cell_chunk = get_u32 c "cell_chunk" m in
+  let geom_first = get_u32 c "cell_geom_first" (m + 1) in
+  let geom_chunks = get_u32 c "cell_geom_chunk" (-1) in
+  if geom_first.(m) <> Array.length geom_chunks then
+    fail "cell_geom_first: does not span cell_geom_chunk";
+  Array.init m (fun i ->
+      let ch = cell_chunk.(i) in
+      if ch < 0 || ch >= total_chunks then fail "cell_chunk %d out of range" ch;
+      let b0 = box_first.(i) and b1 = box_first.(i + 1) in
+      if b0 > b1 then fail "cell_box_first: decreasing";
+      let g0 = geom_first.(i) and g1 = geom_first.(i + 1) in
+      if g0 > g1 then fail "cell_geom_first: decreasing";
+      let gcs = Array.sub geom_chunks g0 (g1 - g0) in
+      Array.iter
+        (fun gc ->
+          if gc < 0 || gc >= total_chunks then
+            fail "cell_geom_chunk %d out of range" gc)
+        gcs;
+      {
+        cl_rank_begin = ranks.(2 * i);
+        cl_rank_end = ranks.((2 * i) + 1);
+        cl_parent_piece = parent_piece.(i);
+        cl_bbox = Array.init 4 (fun j -> bbox.{(4 * i) + j});
+        cl_boxes = Array.init (4 * (b1 - b0)) (fun j -> boxes.{(4 * b0) + j});
+        cl_mask = mask.(i);
+        cl_nodes = stats.(4 * i);
+        cl_boundary = stats.((4 * i) + 1);
+        cl_chunk = ch;
+        cl_geom_chunks = gcs;
+      })
 
 let read_cells_manifest (src : Container.source) =
   let c =
@@ -234,182 +362,229 @@ let read_cells_manifest (src : Container.source) =
   in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let profiles = profiles_of c in
-  let get_u32 name n =
-    let a = Container.u32s c name in
-    if n >= 0 && Array1.dim a <> n then
-      fail "section %s: %d elements, expected %d" name (Array1.dim a) n;
-    Array.init (Array1.dim a) (fun i -> Container.to_u32 a.{i})
-  in
-  let sizes = get_u32 "sizes" 16 in
-  Array.iteri
-    (fun i v ->
-      if sizes.(10 + i) <> v then
-        fail "sizes: %s version %d, expected %d (%s)"
-          [| "geometry chunk"; "cell chunk"; "manifest revision" |].(i)
-          sizes.(10 + i)
-          v
-          (if sizes.(10 + i) < v then
-             "an older cell pack: cut it again with cch cells"
-           else "a newer cell pack: update the viewer"))
-    cells_chunk_versions;
-  let ng = sizes.(6) and m = sizes.(7) and nq = sizes.(8) and nc = sizes.(9) in
+  let sizes = get_u32 c "sizes" 16 in
   let metrics = Array.length profiles + 1 in
   if sizes.(3) <> metrics then fail "sizes: metric count";
-  let metric_group = get_u32 "metric_group" metrics in
-  let group = get_u32 "group" (6 * ng) in
-  let np = ng + m in
-  let part_chunk = get_u32 "part_chunk" np in
-  let pg_first = get_u32 "part_geom_first" (np + 1)
-  and pg = get_u32 "part_geom" (-1) in
-  if pg_first.(np) <> Array.length pg then
-    fail "part_geom_first: does not span part_geom";
-  let part_geom =
-    Array.init np (fun p ->
-        if pg_first.(p) > pg_first.(p + 1) then
-          fail "part_geom_first: decreasing";
-        Array.sub pg pg_first.(p) (pg_first.(p + 1) - pg_first.(p)))
-  in
-  (* Per geometry chunk and group, its chunk (-1: the group does not need it; format 5: the
-     same chunk for every group needing it). *)
-  let geom_chunk =
-    let a = Container.u32s c "geom_chunk" in
-    if Array1.dim a <> nq * ng then
-      fail "section geom_chunk: %d elements, expected %d" (Array1.dim a)
-        (nq * ng);
-    Array.init (nq * ng) (fun i ->
-        if Int32.equal a.{i} (-1l) then -1 else Container.to_u32 a.{i})
-  in
-  let offsets = Container.f64s c "chunk_offset" in
-  if Array1.dim offsets <> nc + 1 then fail "chunk_offset: wrong length";
-  let check_chunk name x =
-    if x < 0 || x >= nc then fail "%s: no chunk %d" name x
-  in
-  Array.iter (check_chunk "part_chunk") part_chunk;
-  Array.iter (fun x -> if x >= 0 then check_chunk "geom_chunk" x) geom_chunk;
-  for q = 0 to nq - 1 do
-    if
-      not
-        (Array.exists
-           (fun g -> geom_chunk.((q * ng) + g) >= 0)
-           (Array.init ng Fun.id))
-    then fail "geom_chunk: geometry chunk %d in no group" q
-  done;
-  (* Per group, its T part then its cells' parts. *)
-  let part_group p =
-    let g = ref (-1) in
+  let ng = sizes.(5)
+  and ns = sizes.(6)
+  and nm = sizes.(7)
+  and nc = sizes.(9)
+  and nrc = sizes.(10)
+  and npg = sizes.(11) in
+  let index_bytes = u64_of_lo_hi sizes.(12) sizes.(13)
+  and chunks_bytes = u64_of_lo_hi sizes.(14) sizes.(15) in
+  let metric_group = get_u32 c "metric_group" metrics in
+  let group = get_u32 c "group" (8 * ng) in
+  let g_first_piece = Array.init ng (fun g -> group.((8 * g) + 1))
+  and g_pieces = Array.init ng (fun g -> group.((8 * g) + 2))
+  and g_first_cell = Array.init ng (fun g -> group.((8 * g) + 3))
+  and g_cells = Array.init ng (fun g -> group.((8 * g) + 4))
+  and g_first_page = Array.init ng (fun g -> group.((8 * g) + 5))
+  and g_pages = Array.init ng (fun g -> group.((8 * g) + 6)) in
+  let p_parent = get_u32_opt c "piece_parent" ns in
+  let p_nodes = get_u32 c "piece_nodes" ns in
+  let p_arcs = get_u32 c "piece_arcs" ns in
+  let p_chunk = get_u32 c "piece_chunk" ns in
+  let pm_first = get_u32 c "piece_metric_first" (ns + 1) in
+  let pm_chunk = get_u32 c "piece_metric_chunk" (-1) in
+  if pm_first.(ns) <> Array.length pm_chunk then
+    fail "piece_metric_first: wrong length";
+  let pg_first = get_u32 c "piece_geom_first" (ns + 1) in
+  let pg_chunk = get_u32 c "piece_geom_chunk" (-1) in
+  if pg_first.(ns) <> Array.length pg_chunk then
+    fail "piece_geom_first: wrong length";
+  let piece_group p =
+    let g = ref 0 in
     for i = 0 to ng - 1 do
-      let t = group.((6 * i) + 5) in
-      if t <= p && p <= t + group.((6 * i) + 4) then g := i
+      if g_first_piece.(i) <= p && p < g_first_piece.(i) + g_pieces.(i) then
+        g := i
     done;
     !g
   in
-  Array.iteri
-    (fun p qs ->
-      let g = part_group p in
-      Array.iter
-        (fun q ->
-          if q >= nq then fail "part_geom: no geometry chunk %d" q;
-          if g < 0 || geom_chunk.((q * ng) + g) < 0 then
-            fail "part_geom: part %d without its copy of %d" p q)
-        qs)
-    part_geom;
-  let defaults =
-    (* 0xFFFFFFFF: none (read as an int32, which fits on every platform). *)
-    let a = Container.u32s c "defaults_chunk" in
-    if Array1.dim a <> metrics then
-      fail "section defaults_chunk: %d elements, expected %d" (Array1.dim a)
-        metrics;
-    Array.init metrics (fun i ->
-        if Int32.equal a.{i} (-1l) then -1 else Container.to_u32 a.{i})
+  let pieces_arr =
+    Array.init ns (fun p ->
+        {
+          p_group = piece_group p;
+          p_parent = p_parent.(p);
+          p_chunk = p_chunk.(p);
+          p_metric_chunks =
+            Array.sub pm_chunk pm_first.(p) (pm_first.(p + 1) - pm_first.(p));
+          p_geom_chunks =
+            Array.sub pg_chunk pg_first.(p) (pg_first.(p + 1) - pg_first.(p));
+          p_nodes = p_nodes.(p);
+          p_arcs = p_arcs.(p);
+        })
   in
-  Array.iter (fun x -> if x >= 0 then check_chunk "defaults_chunk" x) defaults;
-  let bbox = Container.f32s c "cell_bbox" in
-  if Array1.dim bbox <> 4 * m then fail "cell_bbox: wrong length";
-  let stats = get_u32 "cell_stats" (4 * m) in
-  let box_first = get_u32 "cell_box_first" (m + 1) in
-  let boxes = Container.f32s c "cell_boxes" in
-  if Array1.dim boxes <> 4 * box_first.(m) then
-    fail "cell_box_first: does not span cell_boxes";
-  for i = 0 to m - 1 do
-    if box_first.(i) > box_first.(i + 1) then fail "cell_box_first: decreasing"
-  done;
+  let chunks = Array.make nc None in
+  let root_entries = parse_chunk_table c ~total_chunks:nc ~chunks_bytes in
+  if Array.length root_entries <> nrc then
+    fail "chunk_id: %d root chunks, expected %d" (Array.length root_entries) nrc;
+  Array.iter (fun (id, meta) -> chunks.(id) <- Some meta) root_entries;
+  let pages =
+    if npg = 0 then [||]
+    else
+      let pg_group = get_u32 c "page_group" npg in
+      let pg_cells = get_u32 c "page_cells" (2 * npg) in
+      let pg_bbox = Container.f32s c "page_bbox" in
+      if Array1.dim pg_bbox <> 4 * npg then fail "page_bbox: wrong length";
+      let pg_box_opt =
+        match Container.find c "page_box_first" with
+        | None -> None
+        | Some _ ->
+            let bf = get_u32 c "page_box_first" (npg + 1) in
+            let bx = Container.f32s c "page_boxes" in
+            if Array1.dim bx <> 4 * bf.(npg) then
+              fail "page_boxes: wrong length";
+            Some (bf, bx)
+      in
+      let pg_mask = get_u32 c "page_mask" npg in
+      let pg_off = Container.f64s c "page_offset" in
+      if Array1.dim pg_off <> npg then fail "page_offset: wrong length";
+      let pg_len = get_u32 c "page_len" npg in
+      let pg_hash = Container.bytes c "page_hash" in
+      if String.length pg_hash <> hash_bytes * npg then
+        fail "page_hash: wrong length";
+      Array.init npg (fun i ->
+          let off = pg_off.{i} and len = pg_len.(i) in
+          if off <. 0. || off +. float len >. index_bytes then
+            fail "page %d past index file" i;
+          let bbox = Array.init 4 (fun j -> pg_bbox.{(4 * i) + j}) in
+          let boxes =
+            match pg_box_opt with
+            | Some (bf, bx) ->
+                let b0 = bf.(i) and b1 = bf.(i + 1) in
+                Array.init (4 * (b1 - b0)) (fun j -> bx.{(4 * b0) + j})
+            | None -> if bbox.(0) <=. bbox.(2) then bbox else [||]
+          in
+          {
+            pg_group = pg_group.(i);
+            pg_first_cell = pg_cells.(2 * i);
+            pg_cell_count = pg_cells.((2 * i) + 1);
+            pg_bbox = bbox;
+            pg_boxes = boxes;
+            pg_mask = pg_mask.(i);
+            pg_offset = off;
+            pg_length = len;
+            pg_hash = String.sub pg_hash (hash_bytes * i) hash_bytes;
+          })
+  in
+  let cells_arr = Array.make nm None in
+  if npg = 0 && nm > 0 then begin
+    let inline = parse_cells_sections c nm ~total_chunks:nc in
+    Array.iteri (fun i ci -> cells_arr.(i) <- Some ci) inline
+  end;
   {
     c_frame = frame;
     c_profiles = profiles;
     c_metric_group = metric_group;
     c_groups = ng;
-    c_group_t_part = Array.init ng (fun g -> group.((6 * g) + 5));
-    c_group_first_cell = Array.init ng (fun g -> group.((6 * g) + 3));
-    c_group_cells = Array.init ng (fun g -> group.((6 * g) + 4));
-    c_cells = m;
+    c_group_first_piece = g_first_piece;
+    c_group_pieces = g_pieces;
+    c_group_first_cell = g_first_cell;
+    c_group_cells = g_cells;
+    c_group_first_page = g_first_page;
+    c_group_pages = g_pages;
+    c_pieces_arr = pieces_arr;
+    c_cells_arr = cells_arr;
+    c_pages = pages;
+    c_page_loaded = Array.make npg false;
+    c_chunks = chunks;
+    c_pieces = ns;
+    c_cells = nm;
     c_edges = sizes.(0);
     c_points = sizes.(1);
-    c_max_edge_points = sizes.(5);
-    c_hybrid = sizes.(4) = 1;
-    c_offsets = Array.init (nc + 1) (fun i -> offsets.{i});
-    c_part_chunk = part_chunk;
-    c_part_geom = part_geom;
-    c_geom_chunk = geom_chunk;
-    c_defaults_chunk = defaults;
-    c_bbox = Array.init (4 * m) (fun i -> bbox.{i});
-    c_box_first = box_first;
-    c_boxes = Array.init (Array1.dim boxes) (fun i -> boxes.{i});
-    c_mask = get_u32 "cell_mask" m;
-    c_cell_nodes = Array.init m (fun i -> stats.(4 * i));
-    c_cell_boundary = Array.init m (fun i -> stats.((4 * i) + 1));
+    c_max_edge_points = sizes.(4);
+    c_chunks_bytes = chunks_bytes;
+    c_index_bytes = index_bytes;
     c_bytes = src.length;
   }
 
-let chunk_count m = Array.length m.c_offsets - 1
+let load_cells_page m pg (src : Container.source) =
+  if pg < 0 || pg >= Array.length m.c_pages then fail "no such page %d" pg;
+  let pd = m.c_pages.(pg) in
+  let c = Container.read ~magic:page_magic ~version:cells_version src in
+  let head = get_u32 c "head" 4 in
+  if
+    head.(0) <> pg
+    || head.(1) <> pd.pg_group
+    || head.(2) <> pd.pg_first_cell
+    || head.(3) <> pd.pg_cell_count
+  then fail "page %d header mismatch" pg;
+  let entries =
+    parse_chunk_table c
+      ~total_chunks:(Array.length m.c_chunks)
+      ~chunks_bytes:m.c_chunks_bytes
+  in
+  let cells =
+    parse_cells_sections c pd.pg_cell_count
+      ~total_chunks:(Array.length m.c_chunks)
+  in
+  Array.iter (fun (id, meta) -> m.c_chunks.(id) <- Some meta) entries;
+  Array.iteri
+    (fun i ci -> m.c_cells_arr.(pd.pg_first_cell + i) <- Some ci)
+    cells;
+  m.c_page_loaded.(pg) <- true;
+  Array.to_list (Array.map fst entries)
 
-let chunk_range m chunk =
-  let b = m.c_offsets.(chunk) and e = m.c_offsets.(chunk + 1) in
-  (b, int_of_float (e -. b))
+let chunk_count m = Array.length m.c_chunks
+let chunk_meta m ch = m.c_chunks.(ch)
 
-let t_part m g = m.c_group_t_part.(g)
+let chunk_range m ch =
+  match m.c_chunks.(ch) with
+  | Some ck -> (ck.ck_offset, ck.ck_length)
+  | None -> fail "chunk %d metadata not loaded" ch
 
-let cell_group m c =
-  let g = ref 0 in
-  for i = 0 to m.c_groups - 1 do
-    if m.c_group_first_cell.(i) <= c then g := i
-  done;
-  !g
+let piece_ancestors m p =
+  let rec go acc cur =
+    if cur < 0 then List.rev acc
+    else go (cur :: acc) m.c_pieces_arr.(cur).p_parent
+  in
+  go [] p
 
-let cell_part m c =
-  let g = cell_group m c in
-  m.c_group_t_part.(g) + 1 + c - m.c_group_first_cell.(g)
+let piece_chunks m p =
+  let pi = m.c_pieces_arr.(p) in
+  Array.to_list pi.p_geom_chunks
+  @ [ pi.p_chunk ]
+  @ Array.to_list pi.p_metric_chunks
 
-let part_group m p =
-  let g = ref 0 in
-  for i = 0 to m.c_groups - 1 do
-    if m.c_group_t_part.(i) <= p then g := i
-  done;
-  !g
+let cell_chunks m c =
+  match m.c_cells_arr.(c) with
+  | Some ci -> Array.to_list ci.cl_geom_chunks @ [ ci.cl_chunk ]
+  | None -> []
 
-let part_chunks m p =
-  let g = part_group m p in
-  Array.to_list
-    (Array.map
-       (fun q -> m.c_geom_chunk.((q * m.c_groups) + g))
-       m.c_part_geom.(p))
-  @ [ m.c_part_chunk.(p) ]
+let box_meets a i x0 y0 x1 y1 =
+  a.(i) <=. a.(i + 2)
+  && a.(i) <=. x1
+  && a.(i + 2) >=. x0
+  && a.(i + 1) <=. y1
+  && a.(i + 3) >=. y0
 
-let defaults_chunk m k =
-  let c = m.c_defaults_chunk.(k) in
-  if m.c_hybrid && c >= 0 then Some c else None
+let pages_in_box m g x0 y0 x1 y1 =
+  let p0 = m.c_group_first_page.(g) and np = m.c_group_pages.(g) in
+  List.filter
+    (fun pg ->
+      let pd = m.c_pages.(pg) in
+      box_meets pd.pg_bbox 0 x0 y0 x1 y1
+      &&
+      let nb = Array.length pd.pg_boxes / 4 in
+      let rec any b =
+        b < nb && (box_meets pd.pg_boxes (4 * b) x0 y0 x1 y1 || any (b + 1))
+      in
+      any 0)
+    (List.init np (fun i -> p0 + i))
 
 let cells_in_box m g x0 y0 x1 y1 =
-  let meets a i =
-    a.(i) <=. x1 && a.(i + 2) >=. x0 && a.(i + 1) <=. y1 && a.(i + 3) >=. y0
-  in
+  let c0 = m.c_group_first_cell.(g) and nm = m.c_group_cells.(g) in
   List.filter
     (fun c ->
-      (* Its bounding box, then one of its leaf boxes. *)
-      m.c_bbox.(4 * c) <=. m.c_bbox.((4 * c) + 2)
-      && meets m.c_bbox (4 * c)
-      &&
-      let rec any b =
-        b < m.c_box_first.(c + 1) && (meets m.c_boxes (4 * b) || any (b + 1))
-      in
-      any m.c_box_first.(c))
-    (List.init m.c_group_cells.(g) (fun i -> m.c_group_first_cell.(g) + i))
+      match m.c_cells_arr.(c) with
+      | None -> false
+      | Some ci ->
+          box_meets ci.cl_bbox 0 x0 y0 x1 y1
+          &&
+          let nb = Array.length ci.cl_boxes / 4 in
+          let rec any b =
+            b < nb && (box_meets ci.cl_boxes (4 * b) x0 y0 x1 y1 || any (b + 1))
+          in
+          any 0)
+    (List.init nm (fun i -> c0 + i))

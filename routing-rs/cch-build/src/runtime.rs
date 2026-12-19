@@ -51,7 +51,7 @@ impl Runtime {
         }
     }
 
-    /// Opens a cell pack's manifest (`rt_cells_open`).
+    /// Opens a cell pack's root manifest (`rt_cells_open`).
     pub fn open_cells(manifest: &[u8]) -> Result<Self, i32> {
         let p = copy_in(manifest);
         if p.is_null() {
@@ -66,34 +66,48 @@ impl Runtime {
         }
     }
 
-    /// `rt_cells_load` of a chunk.
-    pub fn load(&mut self, part: u32, bytes: &[u8]) -> i32 {
+    /// `rt_cells_load_page` of a manifest index page (with Rust SHA-256 verification).
+    pub fn load_page(&mut self, page: u32, bytes: &[u8]) -> i32 {
+        self.load_page_with(page, bytes, false)
+    }
+
+    /// `rt_cells_load_page` with explicit `verified` flag.
+    pub fn load_page_with(&mut self, page: u32, bytes: &[u8], verified: bool) -> i32 {
         let p = copy_in(bytes);
         // SAFETY: open handle; `p` holds the bytes and is taken.
-        unsafe { ffi::rt_cells_load(self.h, part, p, bytes.len()) }
+        unsafe { ffi::rt_cells_load_page(self.h, page, p, bytes.len(), verified as u32) }
+    }
+
+    /// `rt_cells_load` of a chunk (with Rust SHA-256 verification).
+    pub fn load(&mut self, chunk: u32, bytes: &[u8]) -> i32 {
+        self.load_with(chunk, bytes, false)
+    }
+
+    /// `rt_cells_load` with explicit `verified` flag.
+    pub fn load_with(&mut self, chunk: u32, bytes: &[u8], verified: bool) -> i32 {
+        let p = copy_in(bytes);
+        // SAFETY: open handle; `p` holds the bytes and is taken.
+        unsafe { ffi::rt_cells_load(self.h, chunk, p, bytes.len(), verified as u32) }
     }
 
     /// `rt_cells_unload`.
-    pub fn unload(&mut self, part: u32) -> i32 {
+    pub fn unload(&mut self, chunk: u32) -> i32 {
         // SAFETY: open handle.
-        unsafe { ffi::rt_cells_unload(self.h, part) }
+        unsafe { ffi::rt_cells_unload(self.h, chunk) }
     }
 
-    /// `rt_cells_hybrid`.
-    pub fn hybrid(&mut self, on: bool) -> i32 {
-        // SAFETY: open handle.
-        unsafe { ffi::rt_cells_hybrid(self.h, on as u32) }
-    }
-
-    /// The cells the last route needs (`rt_cells_needed`).
-    pub fn needed(&self) -> Vec<u32> {
+    /// The `(kind, id)` pairs needed by the last `NEEDS_DATA` call (`rt_cells_needed`).
+    pub fn needed(&self) -> Vec<(u32, u32)> {
         let n = self.out()[ffi::OUT_NEED_COUNT] as usize;
-        // SAFETY: open cell handle; the list has at least `n` entries.
+        // SAFETY: open cell handle; the list has `2 * n` entries.
         let p = unsafe { ffi::rt_cells_needed(self.h) };
         if p.is_null() || n == 0 {
             Vec::new()
         } else {
-            unsafe { core::slice::from_raw_parts(p, n) }.to_vec()
+            unsafe { core::slice::from_raw_parts(p, 2 * n) }
+                .chunks_exact(2)
+                .map(|pair| (pair[0], pair[1]))
+                .collect()
         }
     }
 

@@ -144,10 +144,20 @@ let register_routing ~url r =
   match (!store, Routing.cells r) with
   | Some s, Some c ->
       routing_url := Some url;
-      if not (String.equal (identity url) "") then
+      let id = identity url in
+      if not (String.equal id "") then begin
+        let root_keys =
+          Array.to_list c.page_keys
+          @ List.filter_map Fun.id (Array.to_list c.keys)
+        in
         ignore
-          (Store.dataset s ~url ~identity:(identity url) (Array.to_list c.keys)
-          |> Promise.map (warn_dropped url))
+          (Store.dataset s ~url ~identity:id root_keys
+          |> Promise.map (warn_dropped url));
+        Routing.on_page_load r (fun ids ->
+            let ks = List.filter_map (fun ch -> c.keys.(ch)) ids in
+            if not (List.is_empty ks) then
+              ignore (Store.dataset s ~url ~identity:id ks))
+      end
   | _ -> ()
 
 let hud_line (s : Chunk_loader.stats) =
@@ -372,8 +382,9 @@ let register_shell param =
 type item = { key : string; offset : float; length : int }
 
 type plan = {
-  page_items : item list;  (** Pages of the index file (M10). *)
+  page_items : item list;  (** Pages of the map index file (M10). *)
   map_items : item list;
+  routing_page_items : item list;  (** Pages of the routing index file (format 7). *)
   routing_items : item list;
   dem_sources : (string * item list) list;
   dem_items : item list;
@@ -472,20 +483,37 @@ let rec plan_box store ?rings (x0, y0, x1, y1) pages (routing : Routing.t option
   let box = { Map_chunk.min_x = x0; min_y = y0; max_x = x1; max_y = y1 } in
   let m = Map_pages.manifest pages in
   let ps = pages_of m box in
-  Map_pages.load pages ps
-  |> Promise.then_ (fun () ->
+  let margin = 500. +. (0.25 *. Float.hypot (x1 -. x0) (y1 -. y0)) in
+  let r_pages =
+    match Option.bind routing Routing.cells with
+    | None -> []
+    | Some c ->
+        let cm = c.manifest in
+        List.concat
+          (List.init cm.c_groups (fun g ->
+               Route_pack.pages_in_box cm g (x0 -. margin) (y0 -. margin)
+                 (x1 +. margin) (y1 +. margin)))
+        |> List.sort_uniq compare
+  in
+  let load_r_pages =
+    match (routing, r_pages) with
+    | Some r, _ :: _ -> Routing.fetch_pages r r_pages
+    | _ -> Promise.resolve ()
+  in
+  Promise.all [ Map_pages.load pages ps; load_r_pages ]
+  |> Promise.then_ (fun _ ->
       match dem with None -> Promise.resolve None | Some p -> p)
   |> Promise.then_ (function
     | None -> Promise.resolve []
     | Some d -> Dem_stack.region d m.frame box)
   |> Promise.map (fun terrain ->
-      plan_loaded store ?rings m ps (x0, y0, x1, y1) box routing terrain)
+      plan_loaded store ?rings m ps r_pages (x0, y0, x1, y1) box routing terrain)
 
 and plan store (cam : Camera.t) pages routing dem =
   plan_box store (view_box cam) pages routing dem
 
-and plan_loaded store ?rings (m : Map_manifest.t) ps (x0, y0, x1, y1) box
-    routing terrain =
+and plan_loaded store ?rings (m : Map_manifest.t) ps r_pages (x0, y0, x1, y1)
+    box routing terrain =
   let page_items =
     List.map
       (fun p ->
@@ -518,33 +546,57 @@ and plan_loaded store ?rings (m : Map_manifest.t) ps (x0, y0, x1, y1) box
         })
       map_chunks
   in
-  let routing_items =
+  let routing_page_items, routing_items =
     match routing with
     | Some r -> (
         match Routing.cells r with
-        | None -> []
+        | None -> ([], [])
         | Some c ->
             let cm = c.manifest in
             let margin = 500. +. (0.25 *. Float.hypot (x1 -. x0) (y1 -. y0)) in
-            let parts =
+            let r_pg_items =
+              List.map
+                (fun pg ->
+                  let pd = cm.c_pages.(pg) in
+                  {
+                    key = c.page_keys.(pg);
+                    offset = pd.pg_offset;
+                    length = pd.pg_length;
+                  })
+                r_pages
+            in
+            let ch_ids =
               List.concat
                 (List.init cm.c_groups (fun g ->
-                     Route_pack.t_part cm g
-                     :: List.map (Route_pack.cell_part cm)
-                          (Route_pack.cells_in_box cm g (x0 -. margin)
-                             (y0 -. margin) (x1 +. margin) (y1 +. margin))))
+                     let cs =
+                       Route_pack.cells_in_box cm g (x0 -. margin)
+                         (y0 -. margin) (x1 +. margin) (y1 +. margin)
+                     in
+                     let ancs =
+                       List.concat_map
+                         (fun cell ->
+                           match cm.c_cells_arr.(cell) with
+                           | Some ci when ci.cl_parent_piece >= 0 ->
+                               Route_pack.piece_ancestors cm ci.cl_parent_piece
+                           | _ -> [])
+                         cs
+                       |> List.sort_uniq compare
+                     in
+                     List.concat_map (Route_pack.piece_chunks cm) ancs
+                     @ List.concat_map (Route_pack.cell_chunks cm) cs))
+              |> List.sort_uniq compare
             in
-            let defaults =
+            let r_ch_items =
               List.filter_map
-                (Route_pack.defaults_chunk cm)
-                (List.init (Array.length cm.c_metric_group) Fun.id)
+                (fun ch ->
+                  match (cm.c_chunks.(ch), c.keys.(ch)) with
+                  | Some ck, Some key ->
+                      Some { key; offset = ck.ck_offset; length = ck.ck_length }
+                  | _ -> None)
+                ch_ids
             in
-            List.concat_map (Route_pack.part_chunks cm) parts @ defaults
-            |> List.sort_uniq compare
-            |> List.map (fun ch ->
-                let off, len = Route_pack.chunk_range cm ch in
-                { key = c.keys.(ch); offset = off; length = len }))
-    | None -> []
+            (r_pg_items, r_ch_items))
+    | None -> ([], [])
   in
   (* Content keys are shared across packs, offsets belong to one URL.
      Pin each key once and fetch it from the first archive that has it. *)
@@ -579,7 +631,9 @@ and plan_loaded store ?rings (m : Map_manifest.t) ps (x0, y0, x1, y1) box
       l
   in
   let all =
-    dedup (page_items @ map_items @ routing_items @ dem_items @ dem_pages)
+    dedup
+      (page_items @ map_items @ routing_page_items @ routing_items @ dem_items
+     @ dem_pages)
   in
   let sum l = List.fold_left (fun a it -> a +. float it.length) 0. l in
   let f = m.frame in
@@ -588,6 +642,7 @@ and plan_loaded store ?rings (m : Map_manifest.t) ps (x0, y0, x1, y1) box
   {
     page_items;
     map_items;
+    routing_page_items;
     routing_items;
     dem_sources;
     dem_items;
@@ -639,7 +694,8 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
         else (
           String_tbl.add seen it.key ();
           Some it.key))
-      (p.page_items @ p.map_items @ p.routing_items @ p.dem_items @ p.dem_pages)
+      (p.page_items @ p.map_items @ p.routing_page_items @ p.routing_items
+     @ p.dem_items @ p.dem_pages)
   in
   let done_bytes = ref 0. and fetched = ref 0. in
   let aborted = ref false and next_job = ref 0 in
@@ -661,7 +717,9 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
         p.dem_sources
     @
     match Option.bind routing Routing.cells with
-    | Some c -> requests store ~seen ~url:c.chunks_url ~gap:16384 p.routing_items
+    | Some c ->
+        requests store ~seen ~url:c.index_url ~gap:4096 p.routing_page_items
+        @ requests store ~seen ~url:c.chunks_url ~gap:16384 p.routing_items
     | None -> [])
     |> List.map (fun (url, (r : item Chunk_policy.range)) () ->
         if !aborted then Promise.resolve ()
