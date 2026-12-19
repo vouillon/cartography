@@ -18,19 +18,15 @@
 // page runs from the network only, as without OPFS.
 //
 // Layout, under the OPFS directory "osm-ng-store":
-//   c/KEY        one file per content unit, named by its content hash: "s" + the
-//                SHA-256/128 (the first 16 bytes of SHA-256) of a map or label chunk or
-//                index page of a map manifest of version 8, "m" + the BLAKE2b-128 of
-//                one of an older manifest (6, 7), as their manifest gives them; "r" + the
-//                hash64 of a routing chunk (in its .rcells manifest). The first letter
-//                names the hash the bytes are checked with. The same key always names
-//                the same bytes, so a regenerated map can never be mixed with old
-//                chunks: its manifest names other keys (a map rebuilt with the other
-//                hash, keys of the other letter).
+//   s/SLAB       append-only binary slab files (up to 4 MiB each, kept open via
+//                FileSystemSyncAccessHandle for ~15 us synchronous reads and batched
+//                flushes before index.json writes; secondary tabs fall back to
+//                getFile().slice().arrayBuffer() read-only).
+//   c/KEY        legacy per-file entries (read transparently if upgrading from index v1).
 //   d/ID         the last manifest seen for a URL (ID: BLAKE2b-128 of the URL).
 //   t/           files being written; emptied at start.
-//   index.json   sizes and last-use times of the files, the datasets (URL -> manifest
-//                identity and the keys it names), the downloaded regions.
+//   index.json   version 2: sizes, atimes, slab name & offset of every entry, the
+//                datasets (URL -> manifest identity and keys), and downloaded regions.
 //
 // Crash safety: a file is written under t/, flushed, then moved into c/ or d/ (an
 // atomic rename), so c/KEY is either absent or complete; index.json is written the same
@@ -62,9 +58,13 @@ async function sha128(bytes) {
 }
 
 const ROOT = 'osm-ng-store';
-let root, cdir, ddir, tdir;
+let root, cdir, ddir, sdir, tdir;
 let cap = Infinity;
-const entries = new Map(); // key -> { size, atime }
+const entries = new Map(); // key -> { size, atime, slab, offset }
+const slabs = new Map(); // slabName -> { name, fh, handle, size, liveBytes, dirty, closed }
+let activeSlab = null;
+let slabSeq = 0;
+let compactScheduled = false;
 let datasets = {}; // url -> { identity, keys: [key] }
 let regions = {}; // name -> { name, box, map, routing, keys, bytes, created }
 const pins = new Map(); // key -> count (regions, downloads in progress)
@@ -177,6 +177,140 @@ async function writeAtomic(dir, name, bytes) {
   }
 }
 
+function slabMax() {
+  return Number.isFinite(cap) && cap > 0
+    ? Math.min(4 * 1024 * 1024, Math.max(256 * 1024, Math.floor(cap / 4)))
+    : 4 * 1024 * 1024;
+}
+
+function closeAllSlabs() {
+  for (const slab of slabs.values()) {
+    slab.closed = true;
+    if (slab.handle) {
+      try { slab.handle.close(); } catch {}
+      slab.handle = null;
+    }
+  }
+  slabs.clear();
+  activeSlab = null;
+}
+
+function flushDirtySlabs() {
+  for (const slab of slabs.values()) {
+    if (slab.dirty && slab.handle && !slab.closed) {
+      slab.handle.flush();
+      slab.dirty = false;
+    }
+  }
+}
+
+async function ensureActiveSlab(needBytes) {
+  const limit = slabMax();
+  if (
+    activeSlab &&
+    !activeSlab.closed &&
+    activeSlab.handle &&
+    (activeSlab.size === 0 || activeSlab.size + needBytes <= limit)
+  ) {
+    return activeSlab;
+  }
+  const name = `s_${now().toString(36)}_${slabSeq++}`;
+  const fh = await sdir.getFileHandle(name, { create: true });
+  const handle = await fh.createSyncAccessHandle();
+  handle.truncate(0);
+  const slab = { name, fh, handle, size: 0, liveBytes: 0, dirty: false, closed: false };
+  slabs.set(name, slab);
+  activeSlab = slab;
+  return slab;
+}
+
+function writeToSlab(slab, bytes) {
+  const offset = slab.size;
+  try {
+    let at = 0;
+    while (at < bytes.length) {
+      const n = slab.handle.write(bytes.subarray(at), { at: offset + at });
+      if (n <= 0) throw new Error('short write');
+      at += n;
+    }
+  } catch (e) {
+    try { slab.handle.truncate(offset); } catch {}
+    throw e;
+  }
+  slab.size = offset + bytes.length;
+  slab.liveBytes += bytes.length;
+  slab.dirty = true;
+  return offset;
+}
+
+function readFromSlabSync(slab, offset, size) {
+  const out = new Uint8Array(size);
+  let at = 0;
+  while (at < size) {
+    const n = slab.handle.read(out.subarray(at), { at: offset + at });
+    if (n <= 0) throw new Error('eof');
+    at += n;
+  }
+  return out;
+}
+
+function scheduleCompact() {
+  if (compactScheduled) return;
+  compactScheduled = true;
+  enqueue(async () => {
+    compactScheduled = false;
+    const toCompact = [];
+    for (const slab of slabs.values()) {
+      if (
+        !slab.closed &&
+        slab.handle &&
+        slab !== activeSlab &&
+        slab.size >= 512 * 1024 &&
+        slab.liveBytes > 0 &&
+        slab.liveBytes < slab.size * 0.4
+      ) {
+        toCompact.push(slab);
+      }
+    }
+    if (!toCompact.length) return;
+    const retired = [];
+    for (const old of toCompact) {
+      const moved = [];
+      for (const [k, e] of entries) {
+        if (e.slab === old.name) moved.push([k, e]);
+      }
+      if (!moved.length) {
+        old.closed = true;
+        slabs.delete(old.name);
+        retired.push(old);
+        continue;
+      }
+      for (const [, e] of moved) {
+        const bytes = readFromSlabSync(old, e.offset, e.size);
+        const dst = await ensureActiveSlab(bytes.length);
+        const newOff = writeToSlab(dst, bytes);
+        e.slab = dst.name;
+        e.offset = newOff;
+      }
+      old.liveBytes = 0;
+      old.closed = true;
+      slabs.delete(old.name);
+      retired.push(old);
+    }
+    if (retired.length) {
+      // Flush new slabs and atomically persist index.json BEFORE deleting retired slabs.
+      await persist();
+      for (const old of retired) {
+        if (old.handle) {
+          try { old.handle.close(); } catch {}
+          old.handle = null;
+        }
+        await sdir.removeEntry(old.name).catch(() => {});
+      }
+    }
+  }).catch(() => {});
+}
+
 function store(key, bytes) {
   if (entries.has(key)) {
     entries.get(key).atime = now();
@@ -186,9 +320,10 @@ function store(key, bytes) {
   return enqueue(async () => {
     if (entries.has(key)) return true;
     const t0 = performance.now();
-    await writeAtomic(cdir, key, bytes);
+    const slab = await ensureActiveSlab(bytes.length);
+    const offset = writeToSlab(slab, bytes);
     counters.writeMs += performance.now() - t0;
-    entries.set(key, { size: bytes.length, atime: now() });
+    entries.set(key, { size: bytes.length, atime: now(), slab: slab.name, offset });
     totalBytes += bytes.length;
     if (pinned(key)) pinnedTotalBytes += bytes.length;
     counters.puts++;
@@ -202,6 +337,9 @@ function store(key, bytes) {
 
 function remove(keys) {
   const gone = [];
+  const legacyGone = [];
+  const deadSlabs = [];
+  let needCompact = false;
   for (const k of keys) {
     const e = entries.get(k);
     if (!e) continue;
@@ -209,12 +347,38 @@ function remove(keys) {
     totalBytes -= e.size;
     if (pinned(k)) pinnedTotalBytes -= e.size;
     gone.push(k);
+    if (e.slab) {
+      const slab = slabs.get(e.slab);
+      if (slab && !slab.closed) {
+        slab.liveBytes = Math.max(0, slab.liveBytes - e.size);
+        if (slab.liveBytes === 0) {
+          slab.closed = true;
+          slabs.delete(slab.name);
+          if (activeSlab === slab) activeSlab = null;
+          deadSlabs.push(slab);
+        } else if (slab.handle && slab !== activeSlab && slab.size >= 512 * 1024 && slab.liveBytes < slab.size * 0.4) {
+          needCompact = true;
+        }
+      }
+    } else {
+      legacyGone.push(k);
+    }
   }
   if (gone.length) {
     post({ ev: 'removed', keys: gone });
-    enqueue(async () => {
-      for (const k of gone) await cdir.removeEntry(k).catch(() => {});
-    }).catch(() => {});
+    if (legacyGone.length || deadSlabs.length) {
+      enqueue(async () => {
+        for (const k of legacyGone) await cdir.removeEntry(k).catch(() => {});
+        for (const slab of deadSlabs) {
+          if (slab.handle) {
+            try { slab.handle.close(); } catch {}
+            slab.handle = null;
+          }
+          await sdir.removeEntry(slab.name).catch(() => {});
+        }
+      }).catch(() => {});
+    }
+    if (needCompact) scheduleCompact();
     schedulePersist(1000);
   }
   return gone;
@@ -254,9 +418,10 @@ function schedulePersist(delay = 1000) {
 }
 
 async function persist() {
+  flushDirtySlabs();
   const index = {
-    version: 1,
-    entries: [...entries].map(([k, e]) => [k, e.size, e.atime]),
+    version: 2,
+    entries: [...entries].map(([k, e]) => [k, e.size, e.atime, e.slab, e.offset]),
     datasets,
     regions,
   };
@@ -276,7 +441,14 @@ async function readIndex() {
   try {
     const f = await (await root.getFileHandle('index.json')).getFile();
     const index = JSON.parse(await f.text());
-    if (!index || typeof index !== 'object' || index.version !== 1 || !Array.isArray(index.entries)) return null;
+    if (
+      !index ||
+      typeof index !== 'object' ||
+      (index.version !== 1 && index.version !== 2) ||
+      !Array.isArray(index.entries)
+    ) {
+      return null;
+    }
     return index;
   } catch {
     return null;
@@ -284,45 +456,170 @@ async function readIndex() {
 }
 
 async function open(clear) {
+  closeAllSlabs();
+  compactScheduled = false;
   const opfs = await navigator.storage.getDirectory();
   if (clear) await opfs.removeEntry(ROOT, { recursive: true }).catch(() => {});
   root = await opfs.getDirectoryHandle(ROOT, { create: true });
   cdir = await root.getDirectoryHandle('c', { create: true });
   ddir = await root.getDirectoryHandle('d', { create: true });
+  sdir = await root.getDirectoryHandle('s', { create: true });
   // Leftovers of interrupted writes.
   await root.removeEntry('t', { recursive: true }).catch(() => {});
   tdir = await root.getDirectoryHandle('t', { create: true });
-  const index = (await readIndex()) || { entries: [], datasets: {}, regions: {} };
-  const known = new Map();
-  for (const row of index.entries) {
-    if (
-      Array.isArray(row) &&
-      typeof row[0] === 'string' &&
-      typeof row[1] === 'number' &&
-      Number.isFinite(row[1]) &&
-      row[1] >= 0
-    ) {
-      const atime = typeof row[2] === 'number' && Number.isFinite(row[2]) ? row[2] : 0;
-      known.set(row[0], { size: row[1], atime });
-    }
-  }
+  const index = await readIndex();
   entries.clear();
   totalBytes = 0;
-  for await (const [name, handle] of cdir.entries()) {
-    let e = known.get(name);
-    if (!e) {
-      // Written after the last index: keep it (it is whole: see writeAtomic).
-      try {
-        e = { size: (await handle.getFile()).size, atime: 0 };
-      } catch {
+
+  if (index && index.version === 2) {
+    const bySlab = new Map();
+    const legacyKnown = new Map();
+    for (const row of index.entries) {
+      if (
+        !Array.isArray(row) ||
+        typeof row[0] !== 'string' ||
+        typeof row[1] !== 'number' ||
+        !Number.isFinite(row[1]) ||
+        row[1] < 0
+      ) {
         continue;
       }
+      const key = row[0];
+      const size = row[1];
+      const atime = typeof row[2] === 'number' && Number.isFinite(row[2]) ? row[2] : 0;
+      const slabName = typeof row[3] === 'string' ? row[3] : '';
+      const offset = typeof row[4] === 'number' && Number.isFinite(row[4]) && row[4] >= 0 ? row[4] : 0;
+      if (slabName) {
+        let list = bySlab.get(slabName);
+        if (!list) {
+          list = [];
+          bySlab.set(slabName, list);
+        }
+        list.push({ key, size, atime, offset });
+      } else {
+        legacyKnown.set(key, { size, atime });
+      }
     }
-    entries.set(name, e);
-    totalBytes += e.size;
+    // Open referenced slabs in parallel.
+    await Promise.all(
+      [...bySlab.entries()].map(async ([slabName, rows]) => {
+        let fh;
+        try {
+          fh = await sdir.getFileHandle(slabName);
+        } catch {
+          return;
+        }
+        let handle = null;
+        try {
+          handle = await fh.createSyncAccessHandle();
+        } catch {
+          // Another tab holds the exclusive handle: fall back to read-only getFile().slice().
+          handle = null;
+        }
+        let fileSize;
+        try {
+          fileSize = handle ? handle.getSize() : (await fh.getFile()).size;
+        } catch {
+          if (handle) { try { handle.close(); } catch {} }
+          return;
+        }
+        let maxEnd = 0;
+        let liveBytes = 0;
+        const valid = [];
+        for (const r of rows) {
+          const end = r.offset + r.size;
+          if (end <= fileSize) {
+            valid.push(r);
+            if (end > maxEnd) maxEnd = end;
+            liveBytes += r.size;
+          }
+        }
+        if (!valid.length) {
+          if (handle) { try { handle.close(); } catch {} }
+          await sdir.removeEntry(slabName).catch(() => {});
+          return;
+        }
+        if (handle && maxEnd < fileSize) {
+          try {
+            handle.truncate(maxEnd);
+            handle.flush();
+          } catch {}
+        }
+        const slab = {
+          name: slabName,
+          fh,
+          handle,
+          size: handle ? maxEnd : fileSize,
+          liveBytes,
+          dirty: false,
+          closed: false,
+        };
+        slabs.set(slabName, slab);
+        for (const r of valid) {
+          entries.set(r.key, { size: r.size, atime: r.atime, slab: slabName, offset: r.offset });
+          totalBytes += r.size;
+        }
+      }),
+    );
+    // Pick a partially-filled owned slab as activeSlab to avoid slab proliferation across reloads.
+    const limit = slabMax();
+    for (const slab of slabs.values()) {
+      if (slab.handle && slab.size < limit && (!activeSlab || slab.size < activeSlab.size)) {
+        activeSlab = slab;
+      }
+    }
+    // Remove orphan slab files not referenced by index.json (e.g. from a crash before persist).
+    const orphans = [];
+    for await (const [name] of sdir.entries()) {
+      if (!slabs.has(name)) orphans.push(name);
+    }
+    for (const name of orphans) await sdir.removeEntry(name).catch(() => {});
+    // Only scan legacy c/ if index.json referenced legacy entries.
+    if (legacyKnown.size > 0) {
+      for await (const [name, handle] of cdir.entries()) {
+        const e = legacyKnown.get(name);
+        if (!e) continue;
+        entries.set(name, { size: e.size, atime: e.atime, slab: '', offset: 0 });
+        totalBytes += e.size;
+      }
+    }
+  } else {
+    // No index or legacy version 1: remove unreferenced slabs and reconcile c/.
+    const orphans = [];
+    for await (const [name] of sdir.entries()) orphans.push(name);
+    for (const name of orphans) await sdir.removeEntry(name).catch(() => {});
+    const known = new Map();
+    if (index) {
+      for (const row of index.entries) {
+        if (
+          Array.isArray(row) &&
+          typeof row[0] === 'string' &&
+          typeof row[1] === 'number' &&
+          Number.isFinite(row[1]) &&
+          row[1] >= 0
+        ) {
+          const atime = typeof row[2] === 'number' && Number.isFinite(row[2]) ? row[2] : 0;
+          known.set(row[0], { size: row[1], atime });
+        }
+      }
+    }
+    for await (const [name, handle] of cdir.entries()) {
+      let e = known.get(name);
+      if (!e) {
+        // Written after the last index: keep it (it is whole: see writeAtomic).
+        try {
+          e = { size: (await handle.getFile()).size, atime: 0 };
+        } catch {
+          continue;
+        }
+      }
+      entries.set(name, { size: e.size, atime: e.atime, slab: '', offset: 0 });
+      totalBytes += e.size;
+    }
   }
+
   datasets = {};
-  if (index.datasets && typeof index.datasets === 'object' && !Array.isArray(index.datasets)) {
+  if (index && index.datasets && typeof index.datasets === 'object' && !Array.isArray(index.datasets)) {
     for (const [u, d] of Object.entries(index.datasets)) {
       if (d && typeof d === 'object' && typeof d.identity === 'string' && Array.isArray(d.keys)) {
         datasets[u] = d;
@@ -330,7 +627,7 @@ async function open(clear) {
     }
   }
   regions = {};
-  if (index.regions && typeof index.regions === 'object' && !Array.isArray(index.regions)) {
+  if (index && index.regions && typeof index.regions === 'object' && !Array.isArray(index.regions)) {
     for (const [n, r] of Object.entries(index.regions)) {
       if (r && typeof r === 'object' && Array.isArray(r.keys)) {
         regions[n] = r;
@@ -405,9 +702,22 @@ async function get(m) {
   }
   const t0 = performance.now();
   try {
-    const f = await (await cdir.getFileHandle(m.key)).getFile();
-    if (m.length >= 0 && f.size !== m.length) throw new Error('size');
-    const buf = await f.arrayBuffer();
+    let buf;
+    if (e.slab) {
+      const slab = slabs.get(e.slab);
+      if (!slab || slab.closed) throw new Error('missing');
+      if (slab.handle) {
+        buf = readFromSlabSync(slab, e.offset, e.size).buffer;
+      } else {
+        const f = await slab.fh.getFile();
+        if (e.offset + e.size > f.size) throw new Error('size');
+        buf = await f.slice(e.offset, e.offset + e.size).arrayBuffer();
+      }
+    } else {
+      const f = await (await cdir.getFileHandle(m.key)).getFile();
+      if (m.length >= 0 && f.size !== m.length) throw new Error('size');
+      buf = await f.arrayBuffer();
+    }
     if (m.verify && !(await verify(m.key, new Uint8Array(buf)))) throw new Error('hash');
     e.atime = now();
     counters.hits++;
@@ -422,6 +732,10 @@ async function get(m) {
         const lost = entries.get(m.key);
         totalBytes -= lost.size;
         if (pinned(m.key)) pinnedTotalBytes -= lost.size;
+        if (lost.slab) {
+          const slab = slabs.get(lost.slab);
+          if (slab && !slab.closed) slab.liveBytes = Math.max(0, slab.liveBytes - lost.size);
+        }
         entries.delete(m.key);
         post({ ev: 'removed', keys: [m.key] });
         schedulePersist(1000);

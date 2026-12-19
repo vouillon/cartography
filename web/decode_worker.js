@@ -25,6 +25,31 @@ let nextStoreId = 1;
 const storeJobs = new Map(); // storeId -> { kind: 'get'|'fetch', ... }
 const storeReqToId = new Map(); // main id -> storeId (for abort)
 
+// Recycled packBuf pool returned by the main thread after WebGL upload,
+// avoiding repeated multi-hundred-KiB ArrayBuffer allocations during pans.
+const bufPool = [];
+const MAX_POOL = 4;
+const MAX_POOL_BYTES = 4 * 1024 * 1024;
+
+function acquireBuf(total) {
+  let best = -1;
+  let bestLen = Infinity;
+  const maxReuse = Math.max(total * 4, 256 * 1024);
+  for (let i = 0; i < bufPool.length; i++) {
+    const len = bufPool[i].byteLength;
+    if (len >= total && len <= maxReuse && len < bestLen) {
+      best = i;
+      bestLen = len;
+    }
+  }
+  if (best >= 0) {
+    const buf = bufPool[best];
+    bufPool.splice(best, 1);
+    return buf;
+  }
+  return new ArrayBuffer(total);
+}
+
 function padRow(n, rowW) {
   return n <= 0 ? 0 : Math.ceil(n / rowW) * rowW;
 }
@@ -154,7 +179,7 @@ function handleDecode(msg) {
     const oOffsetPoints = total; total += align4(offsetPointsLen);
     const oOffsetSlices = total; total += align4(offsetSlicesLen);
 
-    const packBuf = new ArrayBuffer(total);
+    const packBuf = acquireBuf(total);
     const dst = new Uint8Array(packBuf);
     const copy = (ptr, byteLen, off) => {
       if (byteLen > 0) dst.set(new Uint8Array(mem, ptr, byteLen), off);
@@ -231,7 +256,7 @@ function onStoreMessage(ev) {
   if (failed || job.aborted || job.gen < minGen) return;
 
   if (job.kind === 'get') {
-    if (d.miss || !d.buf) {
+    if (d.miss || d.error || !d.buf) {
       self.postMessage({ op: 'miss', id: job.id, gen: job.gen, chunk: job.chunk });
       return;
     }
@@ -305,8 +330,11 @@ self.onmessage = (ev) => {
       storePort = msg.storePort;
       storePort.onmessage = onStoreMessage;
     }
-    WebAssembly.instantiate(msg.wasm, {})
-      .then(({ instance }) => {
+    const instP = msg.module
+      ? WebAssembly.instantiate(msg.module, {})
+      : WebAssembly.instantiate(msg.wasm, {}).then((r) => r.instance);
+    instP
+      .then((instance) => {
         const e = instance.exports;
         const v = e.td_version();
         if (v !== ABI_VERSION) {
@@ -336,6 +364,13 @@ self.onmessage = (ev) => {
     return;
   }
   if (failed) return;
+  if (msg.op === 'recycle') {
+    const b = msg.buf;
+    if (b && b.byteLength > 0 && b.byteLength <= MAX_POOL_BYTES && bufPool.length < MAX_POOL) {
+      bufPool.push(b);
+    }
+    return;
+  }
   if (msg.op === 'cancel') {
     minGen = Math.max(minGen, msg.gen);
     if (!exports_) {

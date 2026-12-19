@@ -9,6 +9,8 @@ type t = {
   mutable masks_owner : int;
 }
 
+type module_ = Js.Unsafe.any
+
 let abi_version = 4
 let need_reserve = -12
 let num i = Js.Unsafe.inject (Js.number_of_float (float_of_int i))
@@ -23,26 +25,40 @@ let call_f64 (e : Js.Unsafe.any) name args : float =
 let memory e : Typed_array.arrayBuffer Js.t =
   Js.Unsafe.get (Js.Unsafe.get e "memory") "buffer"
 
+let make_instance (instance : Js.Unsafe.any) =
+  let exports = Js.Unsafe.get instance "exports" in
+  let v = call exports "td_version" [||] in
+  if v <> abi_version then
+    failwith
+      (Printf.sprintf "tricodec.wasm: interface version %d, expected %d" v
+         abi_version);
+  {
+    exports;
+    in_bytes = 0;
+    max_points = 0;
+    max_indices = 0;
+    max_features = 0;
+    masks_owner = -1;
+  }
+
+let compile (bytes : Typed_array.arrayBuffer Js.t) : module_ Promise.t =
+  let wasm = Js.Unsafe.get Js.Unsafe.global "WebAssembly" in
+  Promise.of_any
+    (Js.Unsafe.meth_call wasm "compile" [| Js.Unsafe.inject bytes |])
+
+let instantiate_module (m : module_) =
+  let wasm = Js.Unsafe.get Js.Unsafe.global "WebAssembly" in
+  Promise.of_any
+    (Js.Unsafe.meth_call wasm "instantiate"
+       [| m; Js.Unsafe.inject (Js.Unsafe.obj [||]) |])
+  |> Promise.map make_instance
+
 let instantiate (bytes : Typed_array.arrayBuffer Js.t) =
   let wasm = Js.Unsafe.get Js.Unsafe.global "WebAssembly" in
   Promise.of_any
     (Js.Unsafe.meth_call wasm "instantiate"
        [| Js.Unsafe.inject bytes; Js.Unsafe.inject (Js.Unsafe.obj [||]) |])
-  |> Promise.map (fun r ->
-      let exports = Js.Unsafe.get (Js.Unsafe.get r "instance") "exports" in
-      let v = call exports "td_version" [||] in
-      if v <> abi_version then
-        failwith
-          (Printf.sprintf "tricodec.wasm: interface version %d, expected %d" v
-             abi_version);
-      {
-        exports;
-        in_bytes = 0;
-        max_points = 0;
-        max_indices = 0;
-        max_features = 0;
-        masks_owner = -1;
-      })
+  |> Promise.map (fun r -> make_instance (Js.Unsafe.get r "instance"))
 
 let set_masks t ~owner ~buckets ~dashed ~has_offset =
   if t.masks_owner <> owner then begin

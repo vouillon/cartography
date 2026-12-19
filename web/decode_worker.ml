@@ -3,7 +3,7 @@ module Int_tbl = Hashtbl.Make (Int)
 
 type job = {
   gen : int;
-  on_result : Tri_wasm.decoded -> float -> unit;
+  on_result : Tri_wasm.decoded -> float -> (unit -> unit) -> unit;
   on_miss : unit -> unit;
   on_error : string -> unit;
   on_dead : unit -> unit;
@@ -12,22 +12,31 @@ type job = {
 type fetch_job = {
   f_gen : int;
   mutable f_fetched : bool;
+  mutable f_weight : int;
   f_remaining : unit Int_tbl.t;
   f_on_done : bytes:int -> ok_chunks:int list -> stale_chunks:int list -> unit;
-  f_on_result : int -> Tri_wasm.decoded -> float -> unit;
+  f_on_result : int -> Tri_wasm.decoded -> float -> (unit -> unit) -> unit;
   f_on_error : int -> string -> unit;
   f_on_fetch_error : string -> unit;
   f_on_dead : fetched:bool -> remaining_chunks:int list -> unit;
 }
 
-type t = {
+type slot = {
   worker : Js.Unsafe.any;
   waiting : job Int_tbl.t;
   fetches : fetch_job Int_tbl.t;
-  mutable next : int;
   mutable alive : bool;
+  mutable in_flight : int;
   has_store : bool;
 }
+
+type t = {
+  slots : slot array;
+  mutable next : int;
+  mutable rr : int;
+}
+
+type prestarted = Js.Unsafe.any array
 
 let get (o : Js.Unsafe.any) name : Js.Unsafe.any =
   Js.Unsafe.get o (Js.string name)
@@ -63,18 +72,22 @@ let absolute url : string =
           [| str url; Js.Unsafe.get Dom_html.document "baseURI" |])
        "href")
 
-let alive t = t.alive
-let has_store_port t = t.alive && t.has_store
+let alive t = Array.exists (fun s -> s.alive) t.slots
+let has_store_port t = Array.exists (fun s -> s.alive && s.has_store) t.slots
 
-let die t =
-  if t.alive then begin
-    t.alive <- false;
-    (try ignore (Js.Unsafe.meth_call t.worker "terminate" [||] : Js.Unsafe.any)
-     with _ -> ());
-    let jobs = Int_tbl.fold (fun _ j acc -> j :: acc) t.waiting [] in
-    let fetches = Int_tbl.fold (fun _ f acc -> f :: acc) t.fetches [] in
-    Int_tbl.clear t.waiting;
-    Int_tbl.clear t.fetches;
+let terminate_worker w =
+  try ignore (Js.Unsafe.meth_call w "terminate" [||] : Js.Unsafe.any)
+  with _ -> ()
+
+let die_slot s =
+  if s.alive then begin
+    s.alive <- false;
+    s.in_flight <- 0;
+    terminate_worker s.worker;
+    let jobs = Int_tbl.fold (fun _ j acc -> j :: acc) s.waiting [] in
+    let fetches = Int_tbl.fold (fun _ f acc -> f :: acc) s.fetches [] in
+    Int_tbl.clear s.waiting;
+    Int_tbl.clear s.fetches;
     List.iter (fun j -> j.on_dead ()) jobs;
     List.iter
       (fun f ->
@@ -83,7 +96,21 @@ let die t =
       fetches
   end
 
-let decode_reply (d : Js.Unsafe.any) : Tri_wasm.decoded =
+let make_recycler s (buf : Typed_array.arrayBuffer Js.t) =
+  let used = ref false in
+  fun () ->
+    if (not !used) && s.alive then begin
+      used := true;
+      let msg = Js.Unsafe.obj [| ("op", str "recycle"); ("buf", inj buf) |] in
+      try
+        ignore
+          (Js.Unsafe.meth_call s.worker "postMessage"
+             [| inj msg; inj (Js.array [| inj buf |]) |]
+            : Js.Unsafe.any)
+      with _ -> ()
+    end
+
+let decode_reply s (d : Js.Unsafe.any) : Tri_wasm.decoded * (unit -> unit) =
   let buf = to_buf (get d "packBuf") in
   let padded_points = to_int (get d "paddedPoints") in
   let index_count = to_int (get d "indexCount") in
@@ -134,120 +161,135 @@ let decode_reply (d : Js.Unsafe.any) : Tri_wasm.decoded =
            (to_int (get d "oOffsetSlices"))
            (4 * slice_count))
   in
-  {
-    Tri_wasm.tier = to_int (get d "tier");
-    origin_x = to_float (get d "originX");
-    origin_y = to_float (get d "originY");
-    points =
-      new%js Typed_array.float32Array_inBuffer
-        buf
-        (to_int (get d "oPoints"))
-        (2 * padded_points);
-    point_count = to_int (get d "pointCount");
-    padded_points;
-    indices;
-    index_count;
-    wide;
-    group_count;
-    groups =
-      new%js Typed_array.int32Array_inBuffer
-        buf
-        (to_int (get d "oGroups"))
-        (9 * group_count);
-    group_boxes =
-      new%js Typed_array.float32Array_inBuffer
-        buf
-        (to_int (get d "oGroupBoxes"))
-        (4 * group_count);
-    group_dist_shifts =
-      new%js Typed_array.int32Array_inBuffer
-        buf
-        (to_int (get d "oGroupDistShifts"))
-        group_count;
-    group_offset_ranges =
-      new%js Typed_array.int32Array_inBuffer
-        buf
-        (to_int (get d "oGroupOffsetRanges"))
-        (2 * group_count);
-    distances;
-    offset_points;
-    offset_slices;
-  }
+  ( {
+      Tri_wasm.tier = to_int (get d "tier");
+      origin_x = to_float (get d "originX");
+      origin_y = to_float (get d "originY");
+      points =
+        new%js Typed_array.float32Array_inBuffer
+          buf
+          (to_int (get d "oPoints"))
+          (2 * padded_points);
+      point_count = to_int (get d "pointCount");
+      padded_points;
+      indices;
+      index_count;
+      wide;
+      group_count;
+      groups =
+        new%js Typed_array.int32Array_inBuffer
+          buf
+          (to_int (get d "oGroups"))
+          (9 * group_count);
+      group_boxes =
+        new%js Typed_array.float32Array_inBuffer
+          buf
+          (to_int (get d "oGroupBoxes"))
+          (4 * group_count);
+      group_dist_shifts =
+        new%js Typed_array.int32Array_inBuffer
+          buf
+          (to_int (get d "oGroupDistShifts"))
+          group_count;
+      group_offset_ranges =
+        new%js Typed_array.int32Array_inBuffer
+          buf
+          (to_int (get d "oGroupOffsetRanges"))
+          (2 * group_count);
+      distances;
+      offset_points;
+      offset_slices;
+    },
+    make_recycler s buf )
 
-let finish_fetch_chunk t id f chunk =
+let finish_fetch_chunk s id f chunk =
   Int_tbl.remove f.f_remaining chunk;
-  if Int_tbl.length f.f_remaining = 0 then Int_tbl.remove t.fetches id
+  f.f_weight <- max 0 (f.f_weight - 1);
+  s.in_flight <- max 0 (s.in_flight - 1);
+  if Int_tbl.length f.f_remaining = 0 then Int_tbl.remove s.fetches id
 
-let on_message t (ev : Js.Unsafe.any) =
+let on_message s (ev : Js.Unsafe.any) =
   let d = get ev "data" in
   if present d then
     match to_string (get d "op") with
     | "decoded" ->
         let id = to_int (get d "id") in
         if to_bool (get d "fetchChunk") then begin
-          match Int_tbl.find_opt t.fetches id with
-          | None -> ()
+          match Int_tbl.find_opt s.fetches id with
+          | None -> (make_recycler s (to_buf (get d "packBuf"))) ()
           | Some f ->
               let chunk = to_int (get d "chunk") in
               if Int_tbl.mem f.f_remaining chunk then begin
-                finish_fetch_chunk t id f chunk;
-                f.f_on_result chunk (decode_reply d) (to_float (get d "decodeMs"))
+                finish_fetch_chunk s id f chunk;
+                let decoded, recycle = decode_reply s d in
+                f.f_on_result chunk decoded (to_float (get d "decodeMs")) recycle
               end
+              else (make_recycler s (to_buf (get d "packBuf"))) ()
         end
         else begin
-          match Int_tbl.find_opt t.waiting id with
-          | None -> ()
+          match Int_tbl.find_opt s.waiting id with
+          | None -> (make_recycler s (to_buf (get d "packBuf"))) ()
           | Some job ->
-              Int_tbl.remove t.waiting id;
-              job.on_result (decode_reply d) (to_float (get d "decodeMs"))
+              Int_tbl.remove s.waiting id;
+              s.in_flight <- max 0 (s.in_flight - 1);
+              let decoded, recycle = decode_reply s d in
+              job.on_result decoded (to_float (get d "decodeMs")) recycle
         end
     | "error" ->
         let id = to_int (get d "id") in
         if to_bool (get d "fetchChunk") then begin
-          match Int_tbl.find_opt t.fetches id with
+          match Int_tbl.find_opt s.fetches id with
           | None -> ()
           | Some f ->
               let chunk = to_int (get d "chunk") in
               if Int_tbl.mem f.f_remaining chunk then begin
-                finish_fetch_chunk t id f chunk;
+                finish_fetch_chunk s id f chunk;
                 f.f_on_error chunk (to_string (get d "msg"))
               end
         end
         else begin
-          match Int_tbl.find_opt t.waiting id with
+          match Int_tbl.find_opt s.waiting id with
           | None -> ()
           | Some job ->
-              Int_tbl.remove t.waiting id;
+              Int_tbl.remove s.waiting id;
+              s.in_flight <- max 0 (s.in_flight - 1);
               job.on_error (to_string (get d "msg"))
         end
     | "miss" -> (
         let id = to_int (get d "id") in
-        match Int_tbl.find_opt t.waiting id with
+        match Int_tbl.find_opt s.waiting id with
         | None -> ()
         | Some job ->
-            Int_tbl.remove t.waiting id;
+            Int_tbl.remove s.waiting id;
+            s.in_flight <- max 0 (s.in_flight - 1);
             job.on_miss ())
     | "fetchDone" -> (
         let id = to_int (get d "id") in
-        match Int_tbl.find_opt t.fetches id with
+        match Int_tbl.find_opt s.fetches id with
         | None -> ()
         | Some f ->
             let ok_chunks = to_int_list (get d "okChunks")
             and stale_chunks = to_int_list (get d "staleChunks")
             and bytes = to_int (get d "bytes") in
+            let n_ok = List.length ok_chunks in
+            let delta = f.f_weight - n_ok in
+            if delta > 0 then s.in_flight <- max 0 (s.in_flight - delta);
+            f.f_weight <- n_ok;
             f.f_fetched <- true;
             Int_tbl.clear f.f_remaining;
             List.iter (fun c -> Int_tbl.replace f.f_remaining c ()) ok_chunks;
-            if List.is_empty ok_chunks then Int_tbl.remove t.fetches id;
+            if List.is_empty ok_chunks then Int_tbl.remove s.fetches id;
             f.f_on_done ~bytes ~ok_chunks ~stale_chunks)
     | "fetchError" -> (
         let id = to_int (get d "id") in
-        match Int_tbl.find_opt t.fetches id with
+        match Int_tbl.find_opt s.fetches id with
         | None -> ()
         | Some f ->
-            Int_tbl.remove t.fetches id;
+            Int_tbl.remove s.fetches id;
+            s.in_flight <- max 0 (s.in_flight - f.f_weight);
+            f.f_weight <- 0;
             f.f_on_fetch_error (to_string (get d "msg")))
-    | "failed" -> die t
+    | "failed" -> die_slot s
     | _ -> ()
 
 let mask_pairs ~buckets (flags : bool array) =
@@ -267,246 +309,328 @@ let mask_pairs ~buckets (flags : bool array) =
   done;
   a
 
-let create ?(script = "decode_worker.js") ?store_port ~wasm ~buckets ~dashed
-    ~has_offset () =
+let spawn_workers ~script count =
   let g = Js.Unsafe.global in
   let worker_ctor : Js.Unsafe.any = Js.Unsafe.get g "Worker" in
-  if not (present worker_ctor) then None
+  if not (present worker_ctor) then [||]
   else
-    match Js.Unsafe.new_obj worker_ctor [| str script |] with
-    | exception _ -> None
-    | worker ->
-        let t =
-          {
-            worker;
-            waiting = Int_tbl.create 32;
-            fetches = Int_tbl.create 16;
-            next = 1;
-            alive = true;
-            has_store = Option.is_some store_port;
-          }
-        in
-        Js.Unsafe.set worker (Js.string "onmessage")
-          (inj (Js.wrap_callback (fun ev -> on_message t ev)));
-        Js.Unsafe.set worker (Js.string "onerror")
-          (inj (Js.wrap_callback (fun _ -> die t)));
-        Js.Unsafe.set worker (Js.string "onmessageerror")
-          (inj (Js.wrap_callback (fun _ -> die t)));
-        let wasm_copy = wasm##slice 0 wasm##.byteLength in
-        let dashed_a = mask_pairs ~buckets dashed in
-        let offset_a = mask_pairs ~buckets has_offset in
-        let msg =
-          Js.Unsafe.obj
-            (Array.of_list
-               ([
-                  ("op", str "init");
-                  ("wasm", inj wasm_copy);
-                  ("dashed", inj dashed_a);
-                  ("offset", inj offset_a);
-                ]
-               @
-               match store_port with
-               | Some p -> [ ("storePort", p) ]
-               | None -> []))
-        in
-        let transfer =
-          Js.array
-            (Array.of_list
-               ([
-                  inj wasm_copy;
-                  inj dashed_a##.buffer;
-                  inj offset_a##.buffer;
-                ]
-               @ match store_port with Some p -> [ p ] | None -> []))
-        in
-        (try
-           ignore
-             (Js.Unsafe.meth_call worker "postMessage"
-                [| inj msg; inj transfer |]
-               : Js.Unsafe.any);
-           Some t
-         with _ ->
-           die t;
-           None)
+    let rec go acc n =
+      if n <= 0 then Array.of_list (List.rev acc)
+      else
+        match Js.Unsafe.new_obj worker_ctor [| str script |] with
+        | exception _ -> Array.of_list (List.rev acc)
+        | w -> go (w :: acc) (n - 1)
+    in
+    go [] (max 1 count)
+
+let prestart ?(script = "decode_worker.js") ~count () =
+  let ws = spawn_workers ~script count in
+  if Array.length ws = 0 then None else Some ws
+
+let discard_prestarted ws = Array.iter terminate_worker ws
+
+let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
+    ?make_store_port ~(wasm_module : Tri_wasm.module_) ~buckets ~dashed
+    ~has_offset () =
+  let count = max 1 count in
+  let workers =
+    match prestarted with
+    | Some ws ->
+        let have = Array.length ws in
+        if have >= count then begin
+          for i = count to have - 1 do
+            terminate_worker ws.(i)
+          done;
+          Array.sub ws 0 count
+        end
+        else Array.append ws (spawn_workers ~script (count - have))
+    | None -> spawn_workers ~script count
+  in
+  if Array.length workers = 0 then None
+  else
+    let dashed_a = mask_pairs ~buckets dashed in
+    let offset_a = mask_pairs ~buckets has_offset in
+    let init_slot worker =
+      let store_port = Option.bind make_store_port (fun f -> f ()) in
+      let s =
+        {
+          worker;
+          waiting = Int_tbl.create 32;
+          fetches = Int_tbl.create 16;
+          alive = true;
+          in_flight = 0;
+          has_store = Option.is_some store_port;
+        }
+      in
+      Js.Unsafe.set worker (Js.string "onmessage")
+        (inj (Js.wrap_callback (fun ev -> on_message s ev)));
+      Js.Unsafe.set worker (Js.string "onerror")
+        (inj (Js.wrap_callback (fun _ -> die_slot s)));
+      Js.Unsafe.set worker (Js.string "onmessageerror")
+        (inj (Js.wrap_callback (fun _ -> die_slot s)));
+      let d_buf = dashed_a##.buffer##slice 0 dashed_a##.byteLength in
+      let o_buf = offset_a##.buffer##slice 0 offset_a##.byteLength in
+      let d_view =
+        new%js Typed_array.int32Array_fromBuffer d_buf
+      and o_view =
+        new%js Typed_array.int32Array_fromBuffer o_buf
+      in
+      let msg =
+        Js.Unsafe.obj
+          (Array.of_list
+             ([
+                ("op", str "init");
+                ("module", (wasm_module : Js.Unsafe.any));
+                ("dashed", inj d_view);
+                ("offset", inj o_view);
+              ]
+             @
+             match store_port with
+             | Some p -> [ ("storePort", p) ]
+             | None -> []))
+      in
+      let transfer =
+        Js.array
+          (Array.of_list
+             ([ inj d_buf; inj o_buf ]
+             @ match store_port with Some p -> [ p ] | None -> []))
+      in
+      try
+        ignore
+          (Js.Unsafe.meth_call worker "postMessage" [| inj msg; inj transfer |]
+            : Js.Unsafe.any);
+        Some s
+      with _ ->
+        die_slot s;
+        None
+    in
+    let slots =
+      Array.to_list workers |> List.filter_map init_slot |> Array.of_list
+    in
+    if Array.length slots = 0 then None else Some { slots; next = 1; rr = 0 }
+
+let pick_slot t ~need_store =
+  let n = Array.length t.slots in
+  let best = ref (-1) and best_load = ref max_int in
+  for k = 0 to n - 1 do
+    let idx = (t.rr + k) mod n in
+    let s = t.slots.(idx) in
+    if s.alive && ((not need_store) || s.has_store) && s.in_flight < !best_load
+    then begin
+      best := idx;
+      best_load := s.in_flight
+    end
+  done;
+  if !best < 0 then None
+  else begin
+    t.rr <- (!best + 1) mod n;
+    Some t.slots.(!best)
+  end
 
 let cancel t ~generation =
-  let stale_jobs =
-    Int_tbl.fold
-      (fun id j acc -> if j.gen < generation then id :: acc else acc)
-      t.waiting []
-  in
-  List.iter (Int_tbl.remove t.waiting) stale_jobs;
-  let stale_fetches =
-    Int_tbl.fold
-      (fun id f acc -> if f.f_gen < generation then id :: acc else acc)
-      t.fetches []
-  in
-  List.iter (Int_tbl.remove t.fetches) stale_fetches;
-  if t.alive then
-    let msg =
-      Js.Unsafe.obj [| ("op", str "cancel"); ("gen", num_i generation) |]
-    in
-    try
-      ignore
-        (Js.Unsafe.meth_call t.worker "postMessage" [| inj msg |]
-          : Js.Unsafe.any)
-    with _ -> die t
+  Array.iter
+    (fun s ->
+      let stale_jobs =
+        Int_tbl.fold
+          (fun id j acc -> if j.gen < generation then id :: acc else acc)
+          s.waiting []
+      in
+      List.iter
+        (fun id ->
+          Int_tbl.remove s.waiting id;
+          s.in_flight <- max 0 (s.in_flight - 1))
+        stale_jobs;
+      let stale_fetches =
+        Int_tbl.fold
+          (fun id f acc -> if f.f_gen < generation then (id, f) :: acc else acc)
+          s.fetches []
+      in
+      List.iter
+        (fun (id, f) ->
+          Int_tbl.remove s.fetches id;
+          s.in_flight <- max 0 (s.in_flight - f.f_weight);
+          f.f_weight <- 0)
+        stale_fetches;
+      if s.alive then
+        let msg =
+          Js.Unsafe.obj [| ("op", str "cancel"); ("gen", num_i generation) |]
+        in
+        try
+          ignore
+            (Js.Unsafe.meth_call s.worker "postMessage" [| inj msg |]
+              : Js.Unsafe.any)
+        with _ -> die_slot s)
+    t.slots
 
 let decode t ~generation ~chunk ~buf ~pos ~len ~transfer ~points ~features
     ~on_result ~on_error ~on_dead =
-  if not t.alive then on_dead ()
-  else begin
-    let id = t.next in
-    t.next <- id + 1;
-    let send_buf, send_pos =
-      if transfer && pos = 0 && len = buf##.byteLength then (buf, 0)
-      else (buf##slice pos (pos + len), 0)
-    in
-    Int_tbl.replace t.waiting id
-      { gen = generation; on_result; on_miss = ignore; on_error; on_dead };
-    let msg =
-      Js.Unsafe.obj
-        [|
-          ("op", str "decode");
-          ("id", num_i id);
-          ("gen", num_i generation);
-          ("chunk", num_i chunk);
-          ("buf", inj send_buf);
-          ("pos", num_i send_pos);
-          ("len", num_i len);
-          ("points", num_i points);
-          ("features", num_i features);
-        |]
-    in
-    try
-      ignore
-        (Js.Unsafe.meth_call t.worker "postMessage"
-           [| inj msg; inj (Js.array [| inj send_buf |]) |]
-          : Js.Unsafe.any)
-    with _ ->
-      Int_tbl.remove t.waiting id;
-      die t;
-      on_dead ()
-  end
+  match pick_slot t ~need_store:false with
+  | None -> on_dead ()
+  | Some s ->
+      let id = t.next in
+      t.next <- id + 1;
+      let send_buf, send_pos =
+        if transfer && pos = 0 && len = buf##.byteLength then (buf, 0)
+        else (buf##slice pos (pos + len), 0)
+      in
+      Int_tbl.replace s.waiting id
+        { gen = generation; on_result; on_miss = ignore; on_error; on_dead };
+      s.in_flight <- s.in_flight + 1;
+      let msg =
+        Js.Unsafe.obj
+          [|
+            ("op", str "decode");
+            ("id", num_i id);
+            ("gen", num_i generation);
+            ("chunk", num_i chunk);
+            ("buf", inj send_buf);
+            ("pos", num_i send_pos);
+            ("len", num_i len);
+            ("points", num_i points);
+            ("features", num_i features);
+          |]
+      in
+      try
+        ignore
+          (Js.Unsafe.meth_call s.worker "postMessage"
+             [| inj msg; inj (Js.array [| inj send_buf |]) |]
+            : Js.Unsafe.any)
+      with _ ->
+        Int_tbl.remove s.waiting id;
+        s.in_flight <- max 0 (s.in_flight - 1);
+        die_slot s;
+        on_dead ()
 
 let decode_store t ~generation ~chunk ~key ~len ~points ~features ~verify
     ~on_result ~on_miss ~on_error ~on_dead =
-  if not (has_store_port t) then begin
-    on_dead ();
-    ignore
-  end
-  else begin
-    let id = t.next in
-    t.next <- id + 1;
-    Int_tbl.replace t.waiting id
-      { gen = generation; on_result; on_miss; on_error; on_dead };
-    let msg =
-      Js.Unsafe.obj
-        [|
-          ("op", str "decodeStore");
-          ("id", num_i id);
-          ("gen", num_i generation);
-          ("chunk", num_i chunk);
-          ("key", str key);
-          ("len", num_i len);
-          ("points", num_i points);
-          ("features", num_i features);
-          ("verify", inj (Js.bool verify));
-        |]
-    in
-    let abort () =
-      Int_tbl.remove t.waiting id;
-      if t.alive then
-        let m =
-          Js.Unsafe.obj [| ("op", str "abortStore"); ("id", num_i id) |]
-        in
-        try
-          ignore
-            (Js.Unsafe.meth_call t.worker "postMessage" [| inj m |]
-              : Js.Unsafe.any)
-        with _ -> die t
-    in
-    try
-      ignore
-        (Js.Unsafe.meth_call t.worker "postMessage" [| inj msg |]
-          : Js.Unsafe.any);
-      abort
-    with _ ->
-      Int_tbl.remove t.waiting id;
-      die t;
+  match pick_slot t ~need_store:true with
+  | None ->
       on_dead ();
       ignore
-  end
+  | Some s ->
+      let id = t.next in
+      t.next <- id + 1;
+      Int_tbl.replace s.waiting id
+        { gen = generation; on_result; on_miss; on_error; on_dead };
+      s.in_flight <- s.in_flight + 1;
+      let msg =
+        Js.Unsafe.obj
+          [|
+            ("op", str "decodeStore");
+            ("id", num_i id);
+            ("gen", num_i generation);
+            ("chunk", num_i chunk);
+            ("key", str key);
+            ("len", num_i len);
+            ("points", num_i points);
+            ("features", num_i features);
+            ("verify", inj (Js.bool verify));
+          |]
+      in
+      let abort () =
+        if Int_tbl.mem s.waiting id then begin
+          Int_tbl.remove s.waiting id;
+          s.in_flight <- max 0 (s.in_flight - 1)
+        end;
+        if s.alive then
+          let m =
+            Js.Unsafe.obj [| ("op", str "abortStore"); ("id", num_i id) |]
+          in
+          try
+            ignore
+              (Js.Unsafe.meth_call s.worker "postMessage" [| inj m |]
+                : Js.Unsafe.any)
+          with _ -> die_slot s
+      in
+      try
+        ignore
+          (Js.Unsafe.meth_call s.worker "postMessage" [| inj msg |]
+            : Js.Unsafe.any);
+        abort
+      with _ ->
+        Int_tbl.remove s.waiting id;
+        s.in_flight <- max 0 (s.in_flight - 1);
+        die_slot s;
+        on_dead ();
+        ignore
 
 let fetch_decode t ~generation ~url ~first ~last ~items ~on_fetch_done
     ~on_chunk_result ~on_chunk_error ~on_fetch_error ~on_dead =
-  if not (has_store_port t) then begin
-    on_dead ~fetched:false ~remaining_chunks:[];
-    ignore
-  end
-  else begin
-    let id = t.next in
-    t.next <- id + 1;
-    let remaining = Int_tbl.create (List.length items) in
-    Int_tbl.replace t.fetches id
-      {
-        f_gen = generation;
-        f_fetched = false;
-        f_remaining = remaining;
-        f_on_done = on_fetch_done;
-        f_on_result = on_chunk_result;
-        f_on_error = on_chunk_error;
-        f_on_fetch_error = on_fetch_error;
-        f_on_dead = on_dead;
-      };
-    let js_items =
-      Js.array
-        (Array.of_list
-           (List.map
-              (fun (chunk, key, offset, len, points, features) ->
-                Js.array
-                  [|
-                    num_i chunk;
-                    str key;
-                    num offset;
-                    num_i len;
-                    num_i points;
-                    num_i features;
-                  |])
-              items))
-    in
-    let msg =
-      Js.Unsafe.obj
-        [|
-          ("op", str "fetchDecode");
-          ("id", num_i id);
-          ("gen", num_i generation);
-          ("url", str (absolute url));
-          ("first", num first);
-          ("last", num last);
-          ("items", inj js_items);
-        |]
-    in
-    let abort () =
-      Int_tbl.remove t.fetches id;
-      if t.alive then
-        let m =
-          Js.Unsafe.obj [| ("op", str "abortFetch"); ("id", num_i id) |]
-        in
-        try
-          ignore
-            (Js.Unsafe.meth_call t.worker "postMessage" [| inj m |]
-              : Js.Unsafe.any)
-        with _ -> die t
-    in
-    try
-      ignore
-        (Js.Unsafe.meth_call t.worker "postMessage" [| inj msg |]
-          : Js.Unsafe.any);
-      abort
-    with _ ->
-      Int_tbl.remove t.fetches id;
-      die t;
+  match pick_slot t ~need_store:true with
+  | None ->
       on_dead ~fetched:false ~remaining_chunks:[];
       ignore
-  end
+  | Some s ->
+      let id = t.next in
+      t.next <- id + 1;
+      let weight = List.length items in
+      let remaining = Int_tbl.create weight in
+      Int_tbl.replace s.fetches id
+        {
+          f_gen = generation;
+          f_fetched = false;
+          f_weight = weight;
+          f_remaining = remaining;
+          f_on_done = on_fetch_done;
+          f_on_result = on_chunk_result;
+          f_on_error = on_chunk_error;
+          f_on_fetch_error = on_fetch_error;
+          f_on_dead = on_dead;
+        };
+      s.in_flight <- s.in_flight + weight;
+      let js_items =
+        Js.array
+          (Array.of_list
+             (List.map
+                (fun (chunk, key, offset, len, points, features) ->
+                  Js.array
+                    [|
+                      num_i chunk;
+                      str key;
+                      num offset;
+                      num_i len;
+                      num_i points;
+                      num_i features;
+                    |])
+                items))
+      in
+      let msg =
+        Js.Unsafe.obj
+          [|
+            ("op", str "fetchDecode");
+            ("id", num_i id);
+            ("gen", num_i generation);
+            ("url", str (absolute url));
+            ("first", num first);
+            ("last", num last);
+            ("items", inj js_items);
+          |]
+      in
+      let abort () =
+        (match Int_tbl.find_opt s.fetches id with
+        | Some f ->
+            Int_tbl.remove s.fetches id;
+            s.in_flight <- max 0 (s.in_flight - f.f_weight);
+            f.f_weight <- 0
+        | None -> ());
+        if s.alive then
+          let m =
+            Js.Unsafe.obj [| ("op", str "abortFetch"); ("id", num_i id) |]
+          in
+          try
+            ignore
+              (Js.Unsafe.meth_call s.worker "postMessage" [| inj m |]
+                : Js.Unsafe.any)
+          with _ -> die_slot s
+      in
+      try
+        ignore
+          (Js.Unsafe.meth_call s.worker "postMessage" [| inj msg |]
+            : Js.Unsafe.any);
+        abort
+      with _ ->
+        Int_tbl.remove s.fetches id;
+        s.in_flight <- max 0 (s.in_flight - weight);
+        die_slot s;
+        on_dead ~fetched:false ~remaining_chunks:[];
+        ignore

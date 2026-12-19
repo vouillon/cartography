@@ -99,6 +99,7 @@ type payload =
   | Decoded of {
       p_decoded : Tri_wasm.decoded;
       p_decode_ms : float;
+      p_recycle : unit -> unit;
     }
 
 type pending = {
@@ -659,14 +660,17 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
 (* Uploads a format-3 geometry chunk already decoded by [decode_worker].
    Only the WebGL texture/buffer upload runs on the main thread; [decode_ms]
    is recorded from the worker without being subtracted from main-thread [dt]. *)
-let receive_decoded t i decoded decode_ms ~nth =
+let receive_decoded t i decoded decode_ms ~recycle ~nth =
   let e = t.m.chunks.(i) in
   let len = e.prefix in
   let t0 = now () in
   t.touched <- t.touched + 1;
   t.zero_copy <- true;
   let triangles = ref 0 and check_ms = ref 0. in
-  (match Chunk_renderer.upload_v3_decoded t.renderer ~index:i decoded with
+  (match
+     Fun.protect ~finally:recycle (fun () ->
+         Chunk_renderer.upload_v3_decoded t.renderer ~index:i decoded)
+   with
   | g, nt ->
       triangles := nt;
       check_ms := Chunk_renderer.last_check_ms t.renderer;
@@ -740,6 +744,10 @@ let take t =
 (* Drops chunks no longer wanted from the upload queue and re-buckets surviving
    wanted chunks using their current view rank so panning keeps queue order fresh
    and immediately releases unneeded buffers. *)
+let drop_payload = function
+  | Raw _ -> ()
+  | Decoded { p_recycle; _ } -> p_recycle ()
+
 let refresh_queue t =
   if t.queue_len > 0 then begin
     let kept = ref [] in
@@ -749,7 +757,11 @@ let refresh_queue t =
         let p = Queue.take q in
         if t.states.(p.p_chunk) == Loading then
           if is_wanted t p.p_chunk then kept := p :: !kept
-          else t.states.(p.p_chunk) <- Absent
+          else begin
+            drop_payload p.p_payload;
+            t.states.(p.p_chunk) <- Absent
+          end
+        else drop_payload p.p_payload
       done
     done;
     t.queue_len <- 0;
@@ -780,13 +792,18 @@ let drain t =
                 (match p.p_payload with
                 | Raw { p_buf; p_src; p_pos } ->
                     receive_chunk t p.p_chunk p_buf p_src ~pos:p_pos ~nth:!n
-                | Decoded { p_decoded; p_decode_ms } ->
-                    receive_decoded t p.p_chunk p_decoded p_decode_ms ~nth:!n);
+                | Decoded { p_decoded; p_decode_ms; p_recycle } ->
+                    receive_decoded t p.p_chunk p_decoded p_decode_ms
+                      ~recycle:p_recycle ~nth:!n);
                 incr n;
                 if Option.is_some t.budget then
                   t.spent <- t.spent +. (now () -. t0)
               end
-              else t.states.(p.p_chunk) <- Absent;
+              else begin
+                drop_payload p.p_payload;
+                t.states.(p.p_chunk) <- Absent
+              end
+            else drop_payload p.p_payload;
             go ())
   in
   go ();
@@ -799,12 +816,18 @@ let enqueue_raw t i buf src ~pos =
     t.queue.(r);
   t.queue_len <- t.queue_len + 1
 
-let enqueue_decoded t i decoded decode_ms =
+let enqueue_decoded t i decoded decode_ms recycle =
   let r = if Option.is_none t.budget then 0 else rank t i in
   Queue.add
     {
       p_chunk = i;
-      p_payload = Decoded { p_decoded = decoded; p_decode_ms = decode_ms };
+      p_payload =
+        Decoded
+          {
+            p_decoded = decoded;
+            p_decode_ms = decode_ms;
+            p_recycle = recycle;
+          };
     }
     t.queue.(r);
   t.queue_len <- t.queue_len + 1
@@ -832,18 +855,21 @@ let rec dispatch_decode t i buf ~pos ~transfer =
       t.decoding <- t.decoding + 1;
       Decode_worker.decode dw ~generation:gen ~chunk:i ~buf ~pos ~len:e.prefix
         ~transfer ~points:e.points ~features:e.features
-        ~on_result:(fun decoded decode_ms ->
+        ~on_result:(fun decoded decode_ms recycle ->
           if gen = t.generation then begin
             t.decoding <- t.decoding - 1;
             if t.states.(i) == Loading then
               if is_wanted t i then
                 deliver t ~source:Queue ~bytes:0 (fun () ->
-                    enqueue_decoded t i decoded decode_ms)
+                    enqueue_decoded t i decoded decode_ms recycle)
               else begin
+                recycle ();
                 t.states.(i) <- Absent;
                 refill t
               end
-          end)
+            else recycle ()
+          end
+          else recycle ())
         ~on_error:(fun msg ->
           if gen = t.generation then begin
             t.decoding <- t.decoding - 1;
@@ -973,18 +999,21 @@ and start_checked t store (range : int Chunk_policy.range) =
                            i))
                     stale_chunks)
             end)
-          ~on_chunk_result:(fun i decoded decode_ms ->
+          ~on_chunk_result:(fun i decoded decode_ms recycle ->
             if gen = t.generation then begin
               t.decoding <- t.decoding - 1;
               if t.states.(i) == Loading then
                 if is_wanted t i then
                   deliver t ~source:Queue ~bytes:0 (fun () ->
-                      enqueue_decoded t i decoded decode_ms)
+                      enqueue_decoded t i decoded decode_ms recycle)
                 else begin
+                  recycle ();
                   t.states.(i) <- Absent;
                   refill t
                 end
-            end)
+              else recycle ()
+            end
+            else recycle ())
           ~on_chunk_error:(fun i msg ->
             if gen = t.generation then begin
               t.decoding <- t.decoding - 1;
@@ -1143,7 +1172,7 @@ and start_stored t store i =
         Decode_worker.decode_store dw ~generation:gen ~chunk:i ~key:k
           ~len:e.prefix ~points:e.points ~features:e.features
           ~verify:(Store.verify store)
-          ~on_result:(fun decoded decode_ms ->
+          ~on_result:(fun decoded decode_ms recycle ->
             if gen = t.generation && r.status = 0 then begin
               finish t r 1;
               t.store_hits <- t.store_hits + 1;
@@ -1151,9 +1180,15 @@ and start_stored t store i =
               t.fetched <- t.fetched +. float e.prefix;
               deliver t ~source:Store ~bytes:e.prefix (fun () ->
                   if t.states.(i) == Loading then
-                    if is_wanted t i then enqueue_decoded t i decoded decode_ms
-                    else t.states.(i) <- Absent)
-            end)
+                    if is_wanted t i then
+                      enqueue_decoded t i decoded decode_ms recycle
+                    else begin
+                      recycle ();
+                      t.states.(i) <- Absent
+                    end
+                  else recycle ())
+            end
+            else recycle ())
           ~on_miss:(fun () ->
             if gen = t.generation && r.status = 0 then begin
               finish t r 1;
@@ -1593,7 +1628,12 @@ let reset t =
   t.unloaded_at <- 0.;
   Array.fill t.retry_at 0 (Array.length t.retry_at) 0.;
   Array.fill t.failures 0 (Array.length t.failures) 0;
-  Array.iter Queue.clear t.queue;
+  Array.iter
+    (fun q ->
+      while not (Queue.is_empty q) do
+        drop_payload (Queue.take q).p_payload
+      done)
+    t.queue;
   t.queue_len <- 0;
   List.iter
     (fun r ->

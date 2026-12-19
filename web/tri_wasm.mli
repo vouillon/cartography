@@ -9,6 +9,16 @@
 open Js_of_ocaml
 
 type t
+type module_ = Js.Unsafe.any
+
+val compile : Typed_array.arrayBuffer Js.t -> module_ Promise.t
+(** Compiles [data/tricodec.wasm] once into a [WebAssembly.Module] that can be
+    instantiated on the main thread and structured-cloned to decode workers
+    without recompiling. *)
+
+val instantiate_module : module_ -> t Promise.t
+(** Instantiates a pre-compiled [module_].
+    @raise Failure (in the promise) if the module's interface version differs. *)
 
 val instantiate : Typed_array.arrayBuffer Js.t -> t Promise.t
 (** @raise Failure (in the promise) if the module's interface version differs.

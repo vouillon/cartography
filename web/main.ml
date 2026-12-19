@@ -1290,10 +1290,24 @@ let start_pack hud url buf ~fetch_ms ~routing =
       : app)
 
 (* The Rust decoder of coded triangles (data/tricodec.wasm, decoder=wasm, the default when
-   it loads), for chunked maps; decoder=ocaml or bytes: the OCaml one. The raw wasm bytes
-   are kept so the off-main-thread decode worker can instantiate the same module without
-   a second fetch. *)
-let tricodec : (Tri_wasm.t * Typed_array.arrayBuffer Js.t) option ref = ref None
+   it loads), for chunked maps; decoder=ocaml or bytes: the OCaml one. The compiled
+   WebAssembly.Module is kept so decode workers instantiate it without recompiling. *)
+let tricodec : (Tri_wasm.t * Tri_wasm.module_) option ref = ref None
+
+let decode_worker_count () =
+  match param "decodeworkers" with
+  | Some s -> (
+      match int_of_string_opt s with Some n -> max 1 (min 8 n) | None -> 2)
+  | None ->
+      let cores =
+        let nav = Js.Unsafe.get Js.Unsafe.global "navigator" in
+        let c = Js.Unsafe.get nav "hardwareConcurrency" in
+        if Js.Unsafe.equals c Js.null then 4
+        else int_of_float (Js.float_of_number (Js.Unsafe.coerce c))
+      in
+      min 3 (max 1 (cores / 2))
+
+let decode_prestarted : Decode_worker.prestarted option ref = ref None
 
 let js_build =
   match Sys.backend_type with
@@ -1371,14 +1385,25 @@ let start_map hud url buf ~fetch_ms ~routing =
      a direct MessagePort between store_worker and decode_worker so cached OPFS
      reads and verified range fetches skip the intermediate main-thread hop. *)
   let decode_worker =
-    match (param "decodeworker", Chunk_renderer.wasm renderer, !tricodec, m.chunk_format) with
-    | Some "0", _, _, _ | _, None, _, _ | _, _, None, _ -> None
-    | _, Some _, Some (_, wasm_buf), 3 ->
+    let pre = !decode_prestarted in
+    decode_prestarted := None;
+    match
+      ( param "decodeworker",
+        Chunk_renderer.wasm renderer,
+        !tricodec,
+        m.chunk_format )
+    with
+    | Some "0", _, _, _ | _, None, _, _ | _, _, None, _ ->
+        Option.iter Decode_worker.discard_prestarted pre;
+        None
+    | _, Some _, Some (_, wasm_module), 3 ->
         let buckets, dashed, has_offset = Chunk_renderer.masks renderer in
-        let store_port = Option.bind !Offline.store Store.port in
-        Decode_worker.create ?store_port ~wasm:wasm_buf ~buckets ~dashed
-          ~has_offset ()
-    | _ -> None
+        let make_store_port () = Option.bind !Offline.store Store.port in
+        Decode_worker.create ?prestarted:pre ~count:(decode_worker_count ())
+          ~make_store_port ~wasm_module ~buckets ~dashed ~has_offset ()
+    | _ ->
+        Option.iter Decode_worker.discard_prestarted pre;
+        None
   in
   let loader =
     Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages ?limit ?budget
@@ -1494,7 +1519,9 @@ let load_tricodec ~chunked =
       fetch_buffer
         (Option.value (param "tricodec") ~default:"data/tricodec.wasm")
       |> Promise.then_ (fun buf ->
-          Tri_wasm.instantiate buf |> Promise.map (fun t -> (t, buf)))
+          Tri_wasm.compile buf
+          |> Promise.then_ (fun m ->
+              Tri_wasm.instantiate_module m |> Promise.map (fun t -> (t, m))))
       |> Promise.map (fun pair -> tricodec := Some pair)
       |> Promise.catch (fun _ -> Promise.resolve ())
 
@@ -1571,6 +1598,14 @@ let () =
   then
     label_worker :=
       Label_remote.prestart ~js:worker_js ~fail:(param "labelworkerfail");
+  if
+    chunked
+    && (not (is "decodeworker" "0"))
+    && (not (is "decoder" "ocaml"))
+    && not (is "decoder" "bytes")
+  then
+    decode_prestarted :=
+      Decode_worker.prestart ~count:(decode_worker_count ()) ();
   let t0 = now () in
   let guard f x =
     try f x with
