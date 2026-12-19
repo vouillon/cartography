@@ -566,6 +566,17 @@ let test_classifier () =
       [ ("railway", "platform") ];
       [ ("public_transport", "platform") ];
       [ ("highway", "platform") ];
+      [
+        ("public_transport", "platform");
+        ("railway", "platform");
+        ("location", "underground");
+        ("level", "-1");
+      ];
+      [ ("railway", "platform"); ("layer", "-1") ];
+      [ ("railway", "platform"); ("indoor", "yes") ];
+      [ ("highway", "pedestrian"); ("location", "underground") ];
+      [ ("highway", "pedestrian"); ("level", "-1") ];
+      [ ("highway", "pedestrian"); ("level", "0") ];
       [ ("public_transport", "platform"); ("tunnel", "yes") ];
       [ ("highway", "footway"); ("public_transport", "platform") ];
       [ ("highway", "motorway_link") ];
@@ -653,6 +664,17 @@ let test_classifier () =
       [ ("railway", "platform") ];
       [ ("public_transport", "platform") ];
       [ ("highway", "platform") ];
+      [
+        ("public_transport", "platform");
+        ("railway", "platform");
+        ("location", "underground");
+        ("level", "-1");
+      ];
+      [ ("railway", "platform"); ("layer", "-1") ];
+      [ ("railway", "platform"); ("indoor", "yes") ];
+      [ ("highway", "pedestrian"); ("location", "underground") ];
+      [ ("highway", "pedestrian"); ("level", "-1") ];
+      [ ("highway", "pedestrian"); ("level", "0") ];
       [ ("leisure", "swimming_pool") ];
       [ ("leisure", "track") ];
       [ ("natural", "water"); ("intermittent", "yes") ];
@@ -707,6 +729,12 @@ let test_classifier () =
       "platform";
       "platform";
       "platform";
+      "-";
+      "-";
+      "-";
+      "-";
+      "-";
+      "pedestrian_area";
       "swimming_pool";
       "running_track";
       "water_intermittent";

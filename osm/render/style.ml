@@ -136,6 +136,18 @@ let water_pred =
       is "waterway" [ "riverbank"; "dock"; "canal" ];
     ]
 
+let not_underground =
+  all
+    [
+      not_ (is "location" [ "underground" ]);
+      not_ in_tunnel;
+      not_ (int_tag "layer" ~low:min_int ~high:(-1));
+      not_ (int_tag "level" ~low:min_int ~high:(-1));
+      not_ (is "indoor" [ "yes" ]);
+    ]
+
+let above_ground pred = all [ pred; not_underground ]
+
 let above_ground_building pred =
   all
     [
@@ -554,18 +566,19 @@ let class_defs =
         fill ~min_zoom:13. ~z:35 (hex 0xb8b8b8);
         stroke ~pass:Outline ~min_zoom:15. ~z:36 (hex 0x777777) (pixels 1.);
       ];
-    area "platform" platform_pred
+    area "platform" (above_ground platform_pred)
       [
         fill ~min_zoom:15. ~z:31 (hex 0xbbbbbb);
         stroke ~pass:Outline ~min_zoom:16. ~z:31 (hex 0x8c8c8c) (pixels 1.);
       ];
     area "pedestrian_area"
-      (any
-         [
-           is "highway" [ "pedestrian"; "footway"; "living_street" ];
-           has "area:highway";
-           is "place" [ "square" ];
-         ])
+      (above_ground
+         (any
+            [
+              is "highway" [ "pedestrian"; "footway"; "living_street" ];
+              has "area:highway";
+              is "place" [ "square" ];
+            ]))
       [ fill ~min_zoom:13. ~z:30 (hex 0xdddde8) ];
     area "running_track" (is "leisure" [ "track" ])
       [
@@ -957,8 +970,7 @@ let class_defs =
         stroke ~min_zoom:15. ~z:53 ~dash:(dashes 2. 1.5) (hex 0xe0604f)
           (metres 2. ~min_px:1.5 ~max_px:6.);
       ];
-    line "platform_line"
-      (all [ platform_pred; not_ in_tunnel ])
+    line "platform_line" (above_ground platform_pred)
       [
         stroke ~pass:Casing ~min_zoom:15. ~extra_px:1.6 ~z:52 (hex 0x8c8c8c)
           (metres 2.5 ~min_px:1.4 ~max_px:7.);
@@ -1321,8 +1333,14 @@ let build_line_classifier kc vc =
   let k_ford = C.find_code kc "ford" in
   let k_cs = C.find_code kc "cyclestreet" in
   let k_br = C.find_code kc "bicycle_road" in
+  let k_loc = C.find_code kc "location" in
+  let k_layer = C.find_code kc "layer" in
+  let k_level = C.find_code kc "level" in
+  let k_indoor = C.find_code kc "indoor" in
   let v_yes = C.find_code vc "yes" in
   let v_no = C.find_code vc "no" in
+  let v_platform = C.find_code vc "platform" in
+  let v_underground = C.find_code vc "underground" in
   let v_private = C.find_code vc "private" in
   let v_designated = C.find_code vc "designated" in
   let v_stepping_stones = C.find_code vc "stepping_stones" in
@@ -1420,6 +1438,7 @@ let build_line_classifier kc vc =
     let v_acc = ref (-1) and v_surf = ref (-1) and v_tt = ref (-1) in
     let v_int = ref (-1) and v_sac = ref (-1) and v_bic = ref (-1) in
     let v_ford = ref (-1) and v_cs = ref (-1) and v_br = ref (-1) in
+    let has_subsurface = ref false in
     for j = 0 to len - 1 do
       let k = C.code kc (k0 + j) in
       if k = k_hw then (if !v_hw < 0 then v_hw := C.code vc (v0 + j))
@@ -1448,10 +1467,21 @@ let build_line_classifier kc vc =
       else if k = k_ford then (if !v_ford < 0 then v_ford := C.code vc (v0 + j))
       else if k = k_cs then (if !v_cs < 0 then v_cs := C.code vc (v0 + j))
       else if k = k_br then (if !v_br < 0 then v_br := C.code vc (v0 + j))
+      else if
+        (k = k_loc && C.code vc (v0 + j) = v_underground)
+        || (k = k_indoor && C.code vc (v0 + j) = v_yes)
+        || k = k_layer || k = k_level
+      then has_subsurface := true
       else if Array.exists (fun c -> c = k) k_cycle then cycle := true
     done;
+    let is_platform_cand =
+      (!v_pt >= 0 && !v_pt = v_platform)
+      || (!v_rw >= 0 && !v_rw = v_platform)
+      || (!v_hw >= 0 && !v_hw = v_platform)
+    in
     let needs_slow =
       (!v_acc >= 0 && (!v_acc = v_private || !v_acc = v_no))
+      || (!has_subsurface && is_platform_cand)
       || !v_surf >= 0
          && (map_find unpaved_surf !v_surf >= 0
             || !v_hw >= 0 && !v_hw = v_track
@@ -1560,6 +1590,11 @@ let build_area_classifier kc vc =
   let k_location = C.find_code kc "location" in
   let v_underground = C.find_code vc "underground" in
   let k_layer = C.find_code kc "layer" in
+  let k_level = C.find_code kc "level" in
+  let k_tunnel = C.find_code kc "tunnel" in
+  let v_culvert = C.find_code vc "culvert" in
+  let v_bldg_pass = C.find_code vc "building_passage" in
+  let k_indoor = C.find_code kc "indoor" in
   let k_intermittent = C.find_code kc "intermittent" in
   let v_admin = C.find_code vc "administrative" in
   let key_info : (int ref * int Int_tbl.t) String_tbl.t =
@@ -1612,6 +1647,19 @@ let build_area_classifier kc vc =
           Not (Int_tag ("layer", _, -1));
         ] ->
         register cls (Is ("building", vs))
+    | All
+        [
+          p;
+          All
+            [
+              Not (Is ("location", [ "underground" ]));
+              Not (Is ("tunnel", _));
+              Not (Int_tag ("layer", _, -1));
+              Not (Int_tag ("level", _, -1));
+              Not (Is ("indoor", [ "yes" ]));
+            ];
+        ] ->
+        register cls p
     | All [ _; Is ("intermittent", [ "yes" ]) ] ->
         (* Handled via exact fallback whenever intermittent=yes is present. *)
         ()
@@ -1696,6 +1744,7 @@ let build_area_classifier kc vc =
     let building_val = ref (-1) in
     let underground = ref false in
     let layer_code = ref (-1) in
+    let has_subsurface = ref false in
     let has_intermittent = ref false in
     let has_admin = ref false in
     let admin_lv_code = ref (-1) in
@@ -1709,10 +1758,24 @@ let build_area_classifier kc vc =
         end
         end
       else if k = k_location then
-        begin if C.code vc (v0 + idx) = v_underground then underground := true
+        begin
+          if C.code vc (v0 + idx) = v_underground then begin
+            underground := true;
+            has_subsurface := true
+          end
         end
       else if k = k_layer then
         begin if !layer_code < 0 then layer_code := C.code vc (v0 + idx)
+        end
+      else if k = k_level then has_subsurface := true
+      else if k = k_tunnel then
+        begin
+          let v = C.code vc (v0 + idx) in
+          if v = v_yes || v = v_culvert || v = v_bldg_pass then
+            has_subsurface := true
+        end
+      else if k = k_indoor then
+        begin if C.code vc (v0 + idx) = v_yes then has_subsurface := true
         end
       else if k = k_intermittent then
         begin if C.code vc (v0 + idx) = v_yes then has_intermittent := true
@@ -1738,7 +1801,10 @@ let build_area_classifier kc vc =
         end
       end
     done;
-    if !has_intermittent then classify Area (row_tags kc vc k0 v0 len)
+    if
+      !has_intermittent || !has_subsurface
+      || (!layer_code >= 0 && !building_val < 0)
+    then classify Area (row_tags kc vc k0 v0 len)
     else begin
       (if !building_val >= 0 && not !underground then
          let bcls =
