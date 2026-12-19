@@ -15,6 +15,7 @@ type writer = {
   mutable rows : int;
   mutable groups : int;
   check : Order_check.t option;
+  pending_checks : unit Engine_pool.Pool.promise Queue.t;
   pending :
     (Column_file.encoded_page Engine_pool.Pool.promise array * Words.t array)
     Queue.t;
@@ -60,6 +61,7 @@ let create ~trusted_order ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by
          Some
            (Order_check.create ~table:name ~names:(Array.map fst columns)
               ~sorted_by ~unique));
+    pending_checks = Queue.create ();
     pending = Queue.create ();
     free_bufs = Queue.create ();
     max_in_flight =
@@ -101,7 +103,13 @@ let drain_one w =
           Column_file.write_encoded w.files.(i) page)
         rg)
 
+let drain_checks w ~max_keep =
+  while Queue.length w.pending_checks > max_keep do
+    Engine_pool.Pool.await (Queue.pop w.pending_checks)
+  done
+
 let wait w =
+  drain_checks w ~max_keep:0;
   while not (Queue.is_empty w.pending) do
     drain_one w
   done
@@ -282,7 +290,19 @@ let add w (cols : Column.any array) =
           (fst w.columns.(0))
           n)
     cols;
-  Option.iter (fun chk -> Order_check.add chk cols) w.check;
+  (match w.check with
+  | None -> ()
+  | Some chk ->
+      if n >= 2048 && Order_check.can_parallel chk && Engine_pool.Pool.parallel ()
+      then begin
+        let thunk = Order_check.prepare_chunk chk cols in
+        Queue.push (Engine_pool.Pool.async_urgent thunk) w.pending_checks;
+        drain_checks w ~max_keep:w.max_in_flight
+      end
+      else begin
+        drain_checks w ~max_keep:0;
+        Order_check.add chk cols
+      end);
   let pos = ref 0 in
   while !pos < n do
     let rem = n - !pos in
@@ -329,6 +349,10 @@ let finish w =
   m
 
 let abort w =
+  while not (Queue.is_empty w.pending_checks) do
+    let p = Queue.pop w.pending_checks in
+    try Engine_pool.Pool.await p with _ -> ()
+  done;
   while not (Queue.is_empty w.pending) do
     let rg, _ = Queue.pop w.pending in
     Array.iter

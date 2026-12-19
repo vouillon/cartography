@@ -899,8 +899,8 @@ and run_sequential ctx (p : Physical.t) sink =
           Group_op.hash_partial_spec sort_schema keys aggs
         in
         let final_sink =
-          Group_op.hash_group_by ~scratch:ctx.scratch ~batch_size partial_schema
-            [ 0 ] final_aggs sink
+          Group_op.parallel_hash_group_by ~scratch:ctx.scratch ~batch_size
+            partial_schema [ 0 ] final_aggs sink
         in
         let make_partial s =
           ( Group_op.partial_hash_group_by ~batch_size sort_schema keys aggs s,

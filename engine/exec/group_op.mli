@@ -49,3 +49,17 @@ val hash_group_by :
     order without sorting the input rows when cardinality fits, and flushing
     partial aggregates into {!Sort_op.sort} + {!Chunked.sink}/{!group_by}
     otherwise. *)
+
+val parallel_hash_group_by :
+  scratch:Scratch.t ->
+  batch_size:int ->
+  Schema.t ->
+  int list ->
+  Rexpr.any_agg array ->
+  Sink.t ->
+  Sink.t
+(** Parallel final hash aggregation for multi-domain pipelines: buffers small
+    inputs without overhead, and for larger int-key inputs hash-partitions
+    macro-batches across [P] independent per-partition hash tables updated and
+    sorted in parallel before k-way merging into exact sorted key order (falling
+    back to {!Sort_op.sort} on overflow). *)

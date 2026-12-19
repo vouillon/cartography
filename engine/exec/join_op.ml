@@ -1398,10 +1398,34 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
           max 1 ((Store.columns_bytes c0 + chunk_lens.(0) - 1) / chunk_lens.(0))
         else est_row_bytes
       in
-      let prev_all_null = ref true in
+      let zones = Array.init chunks zone_of in
+      let unknown_ids = ref [] in
       for c = 0 to chunks - 1 do
         sizes.(c) <- chunk_lens.(c) * (row_bytes + Key_index.bytes_per_row);
-        match zone_of c with
+        match Array.unsafe_get zones c with
+        | Table.Unknown -> unknown_ids := c :: !unknown_ids
+        | _ -> ()
+      done;
+      let unknown_arr = Array.of_list (List.rev !unknown_ids) in
+      let nu = Array.length unknown_arr in
+      if nu > 1 && Engine_pool.Pool.parallel () then
+        Engine_pool.Pool.iter ~n:nu (fun k ->
+            let c = Array.unsafe_get unknown_arr k in
+            let cols = Store.read_columns build c [ right_key ] in
+            let a, b = key_range cols 0 in
+            firsts.(c) <- a;
+            lasts.(c) <- b)
+      else
+        for k = 0 to nu - 1 do
+          let c = Array.unsafe_get unknown_arr k in
+          let cols = Store.read_columns build c [ right_key ] in
+          let a, b = key_range cols 0 in
+          firsts.(c) <- a;
+          lasts.(c) <- b
+        done;
+      let prev_all_null = ref true in
+      for c = 0 to chunks - 1 do
+        match Array.unsafe_get zones c with
         | Table.No_value ->
             firsts.(c) <- min_int;
             lasts.(c) <- min_int
@@ -1421,12 +1445,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
               lasts.(c) <- b
             end;
             prev_all_null := false
-        | Table.Unknown ->
-            let cols = Store.read_columns build c [ right_key ] in
-            let a, b = key_range cols 0 in
-            firsts.(c) <- a;
-            lasts.(c) <- b;
-            if b > min_int then prev_all_null := false
+        | Table.Unknown -> if lasts.(c) > min_int then prev_all_null := false
       done
   | _ ->
       Engine_pool.Pool.iter ~n:chunks (fun c ->
@@ -1439,8 +1458,15 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
             + (Key_index.bytes_per_row * Store.columns_length cols)));
   let d = Engine_pool.Pool.domains () in
   let total_build = Array.fold_left ( + ) 0 sizes in
-  let max_parts = 256 in
   let target_by_d = max 1 (budget * 2 / (5 * d)) in
+  (* Scale [max_parts] up to 2048 for Planet-scale builds and 32-64+ core servers
+     (safe because Scratch.writer pools FDs) so partitions still fit [target_by_d]
+     without throttling [max_conc]. *)
+  let max_parts =
+    max 256
+      (min 2048
+         (max (4 * d) ((total_build + target_by_d - 1) / target_by_d)))
+  in
   (* Aim for at least ~2 * d partitions when partitioning so LPT scheduling avoids
      single-wave tail stragglers across domains while staying below [max_parts]. *)
   let target_bal =

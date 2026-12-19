@@ -1,36 +1,53 @@
-(* Fixed pool of worker domains with lock-free atomic [iter], atomic promise
-   completion (avoiding completion mutex/broadcast contention when no caller is
-   parked), and batch worker wakeup. *)
+(* Fixed pool of worker domains with sharded work queues (eliminating global
+   queue-mutex contention on 32-64+ cores), sharded promise completion condvars,
+   lock-free atomic [iter], and batch worker wakeup. *)
 
 let done_shards = 16
+let queue_shards = 8
+let queue_mask = queue_shards - 1
 let next_promise_id = Atomic.make 0
+let next_submit_shard = Atomic.make 0
 
 type done_shard = { d_lock : Mutex.t; d_cond : Condition.t }
 
-type state = {
-  lock : Mutex.t;
-  work : Condition.t;
-  done_ : done_shard array;
+type work_shard = {
+  q_lock : Mutex.t;
   urgent : (unit -> unit) Queue.t;
   queue : (unit -> unit) Queue.t;
+  q_urgent : int Atomic.t;
+  q_normal : int Atomic.t;
+}
+
+type state = {
+  idle_lock : Mutex.t;
+  work : Condition.t;
+  shards : work_shard array;
+  done_ : done_shard array;
   pending_tasks : int Atomic.t;
-  mutable idle_workers : int;  (** Guarded by [lock]. *)
-  mutable stop : bool;
+  idle_workers : int Atomic.t;
+  stop : bool Atomic.t;
   mutable workers : unit Domain.t list;
 }
 
 let state =
   {
-    lock = Mutex.create ();
+    idle_lock = Mutex.create ();
     work = Condition.create ();
+    shards =
+      Array.init queue_shards (fun _ ->
+          {
+            q_lock = Mutex.create ();
+            urgent = Queue.create ();
+            queue = Queue.create ();
+            q_urgent = Atomic.make 0;
+            q_normal = Atomic.make 0;
+          });
     done_ =
       Array.init done_shards (fun _ ->
           { d_lock = Mutex.create (); d_cond = Condition.create () });
-    urgent = Queue.create ();
-    queue = Queue.create ();
     pending_tasks = Atomic.make 0;
-    idle_workers = 0;
-    stop = false;
+    idle_workers = Atomic.make 0;
+    stop = Atomic.make false;
     workers = [];
   }
 
@@ -44,45 +61,91 @@ let run_task task =
   Domain.DLS.set in_task true;
   Fun.protect ~finally:(fun () -> Domain.DLS.set in_task was) task
 
-let pop_locked () =
-  if not (Queue.is_empty state.urgent) then begin
-    Atomic.decr state.pending_tasks;
-    Some (Queue.pop state.urgent)
-  end
-  else if not (Queue.is_empty state.queue) then begin
-    Atomic.decr state.pending_tasks;
-    Some (Queue.pop state.queue)
-  end
-  else None
-
-let rec worker () =
-  Mutex.lock state.lock;
-  while
-    Queue.is_empty state.urgent && Queue.is_empty state.queue && not state.stop
-  do
-    state.idle_workers <- state.idle_workers + 1;
-    Condition.wait state.work state.lock;
-    state.idle_workers <- state.idle_workers - 1
-  done;
-  if state.stop then Mutex.unlock state.lock
+let try_pop_urgent_shard (sh : work_shard) =
+  if Atomic.get sh.q_urgent = 0 then None
   else begin
-    let task =
-      Atomic.decr state.pending_tasks;
-      if not (Queue.is_empty state.urgent) then Queue.pop state.urgent
-      else Queue.pop state.queue
+    Mutex.lock sh.q_lock;
+    let res =
+      if Queue.is_empty sh.urgent then None
+      else begin
+        let task = Queue.pop sh.urgent in
+        Atomic.decr state.pending_tasks;
+        Atomic.decr sh.q_urgent;
+        Some task
+      end
     in
-    Mutex.unlock state.lock;
-    run_task task;
-    worker ()
+    Mutex.unlock sh.q_lock;
+    res
   end
+
+let try_pop_normal_shard (sh : work_shard) =
+  if Atomic.get sh.q_normal = 0 then None
+  else begin
+    Mutex.lock sh.q_lock;
+    let res =
+      if Queue.is_empty sh.queue then None
+      else begin
+        let task = Queue.pop sh.queue in
+        Atomic.decr state.pending_tasks;
+        Atomic.decr sh.q_normal;
+        Some task
+      end
+    in
+    Mutex.unlock sh.q_lock;
+    res
+  end
+
+let try_pop ~start =
+  if Atomic.get state.pending_tasks = 0 then None
+  else begin
+    let rec scan_urgent i =
+      if i = queue_shards then None
+      else
+        let sh = Array.unsafe_get state.shards ((start + i) land queue_mask) in
+        match try_pop_urgent_shard sh with
+        | Some _ as r -> r
+        | None -> scan_urgent (i + 1)
+    in
+    match scan_urgent 0 with
+    | Some _ as r -> r
+    | None ->
+        let rec scan_normal i =
+          if i = queue_shards then None
+          else
+            let sh =
+              Array.unsafe_get state.shards ((start + i) land queue_mask)
+            in
+            match try_pop_normal_shard sh with
+            | Some _ as r -> r
+            | None -> scan_normal (i + 1)
+        in
+        scan_normal 0
+  end
+
+let rec worker home =
+  match try_pop ~start:home with
+  | Some task ->
+      run_task task;
+      worker home
+  | None ->
+      Mutex.lock state.idle_lock;
+      Atomic.incr state.idle_workers;
+      if Atomic.get state.pending_tasks = 0 && not (Atomic.get state.stop) then
+        Condition.wait state.work state.idle_lock;
+      Atomic.decr state.idle_workers;
+      let stopping =
+        Atomic.get state.stop && Atomic.get state.pending_tasks = 0
+      in
+      Mutex.unlock state.idle_lock;
+      if not stopping then worker home
 
 let stop_workers () =
-  Mutex.protect state.lock (fun () ->
-      state.stop <- true;
+  Mutex.protect state.idle_lock (fun () ->
+      Atomic.set state.stop true;
       Condition.broadcast state.work);
   List.iter Domain.join state.workers;
-  Mutex.protect state.lock (fun () ->
-      state.stop <- false;
+  Mutex.protect state.idle_lock (fun () ->
+      Atomic.set state.stop false;
       state.workers <- [])
 
 let () = at_exit stop_workers
@@ -97,50 +160,108 @@ let set_domains n =
 let ensure_workers () =
   let n = Atomic.get wanted - 1 in
   if List.length state.workers <> n then
-    Mutex.protect state.lock (fun () ->
+    Mutex.protect state.idle_lock (fun () ->
         if List.length state.workers <> n then
-          state.workers <- List.init n (fun _ -> Domain.spawn worker))
+          state.workers <-
+            List.init n (fun i -> Domain.spawn (fun () -> worker (i land queue_mask))))
 
-let wake_locked count =
-  let idle = state.idle_workers in
-  if idle > 0 then
-    if count >= idle then Condition.broadcast state.work
-    else
-      for _ = 1 to count do
-        Condition.signal state.work
-      done
+let wake_workers count =
+  if Atomic.get state.idle_workers > 0 then
+    Mutex.protect state.idle_lock (fun () ->
+        let idle = Atomic.get state.idle_workers in
+        if idle > 0 then
+          if count >= idle then Condition.broadcast state.work
+          else
+            for _ = 1 to count do
+              Condition.signal state.work
+            done)
 
 let submit_one task =
-  Mutex.lock state.lock;
-  Queue.push task state.queue;
+  let s = Atomic.fetch_and_add next_submit_shard 1 land queue_mask in
+  let sh = Array.unsafe_get state.shards s in
+  Mutex.lock sh.q_lock;
+  Queue.push task sh.queue;
+  Atomic.incr sh.q_normal;
   Atomic.incr state.pending_tasks;
-  wake_locked 1;
-  Mutex.unlock state.lock
+  Mutex.unlock sh.q_lock;
+  wake_workers 1
 
 let submit_urgent task =
-  Mutex.lock state.lock;
-  Queue.push task state.urgent;
+  let s = Atomic.fetch_and_add next_submit_shard 1 land queue_mask in
+  let sh = Array.unsafe_get state.shards s in
+  Mutex.lock sh.q_lock;
+  Queue.push task sh.urgent;
+  Atomic.incr sh.q_urgent;
   Atomic.incr state.pending_tasks;
-  wake_locked 1;
-  Mutex.unlock state.lock
+  Mutex.unlock sh.q_lock;
+  wake_workers 1
 
 let submit_batch nw task =
-  Mutex.lock state.lock;
-  for _ = 1 to nw do
-    Queue.push task state.queue
-  done;
-  ignore (Atomic.fetch_and_add state.pending_tasks nw : int);
-  wake_locked nw;
-  Mutex.unlock state.lock
+  let base = Atomic.fetch_and_add next_submit_shard nw in
+  if nw <= queue_shards then begin
+    for i = 0 to nw - 1 do
+      let sh = Array.unsafe_get state.shards ((base + i) land queue_mask) in
+      Mutex.lock sh.q_lock;
+      Queue.push task sh.queue;
+      Atomic.incr sh.q_normal;
+      Atomic.incr state.pending_tasks;
+      Mutex.unlock sh.q_lock
+    done
+  end
+  else begin
+    let per = nw / queue_shards and rem = nw mod queue_shards in
+    for s = 0 to queue_shards - 1 do
+      let cnt = per + if s < rem then 1 else 0 in
+      let sh = Array.unsafe_get state.shards ((base + s) land queue_mask) in
+      Mutex.lock sh.q_lock;
+      for _ = 1 to cnt do
+        Queue.push task sh.queue
+      done;
+      ignore (Atomic.fetch_and_add sh.q_normal cnt : int);
+      ignore (Atomic.fetch_and_add state.pending_tasks cnt : int);
+      Mutex.unlock sh.q_lock
+    done
+  end;
+  wake_workers nw
 
 let submit_many tasks =
   let k = List.length tasks in
   if k > 0 then begin
-    Mutex.lock state.lock;
-    List.iter (fun t -> Queue.push t state.queue) tasks;
-    ignore (Atomic.fetch_and_add state.pending_tasks k : int);
-    wake_locked k;
-    Mutex.unlock state.lock
+    let base = Atomic.fetch_and_add next_submit_shard k in
+    if k <= 2 then
+      List.iteri
+        (fun i t ->
+          let sh = Array.unsafe_get state.shards ((base + i) land queue_mask) in
+          Mutex.lock sh.q_lock;
+          Queue.push t sh.queue;
+          Atomic.incr sh.q_normal;
+          Atomic.incr state.pending_tasks;
+          Mutex.unlock sh.q_lock)
+        tasks
+    else begin
+      let buckets = Array.make queue_shards [] in
+      let counts = Array.make queue_shards 0 in
+      let i = ref 0 in
+      List.iter
+        (fun t ->
+          let s = (base + !i) land queue_mask in
+          buckets.(s) <- t :: buckets.(s);
+          counts.(s) <- counts.(s) + 1;
+          incr i)
+        tasks;
+      for s = 0 to queue_shards - 1 do
+        let cnt = counts.(s) in
+        if cnt > 0 then begin
+          let sh = Array.unsafe_get state.shards s in
+          Mutex.lock sh.q_lock;
+          List.iter (fun t -> Queue.push t sh.queue) (List.rev buckets.(s));
+          ignore (Atomic.fetch_and_add sh.q_normal cnt : int);
+          ignore (Atomic.fetch_and_add state.pending_tasks cnt : int);
+          Mutex.unlock sh.q_lock
+        end
+      done
+    end;
+    wake_workers k
   end
 
 (* ---- Promises ---- *)
@@ -212,15 +333,11 @@ let async_urgent f =
    parked, avoiding 64-core completion herds). *)
 let wait p =
   let sh = Array.unsafe_get state.done_ p.shard in
+  let start = p.shard land queue_mask in
   let rec loop () =
     match Atomic.get p.result with
-    | Pending ->
-        let stolen =
-          if Atomic.get state.pending_tasks > 0 then
-            Mutex.protect state.lock pop_locked
-          else None
-        in
-        (match stolen with
+    | Pending -> (
+        match try_pop ~start with
         | Some task ->
             run_task task;
             loop ()
@@ -374,12 +491,7 @@ let iter ~n f =
     submit_batch nw worker_task;
     run_task run_loop;
     while Atomic.get remaining > 0 do
-      let stolen =
-        if Atomic.get state.pending_tasks > 0 then
-          Mutex.protect state.lock pop_locked
-        else None
-      in
-      match stolen with
+      match try_pop ~start:0 with
       | Some task -> run_task task
       | None ->
           Mutex.lock done_lock;

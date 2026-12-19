@@ -169,6 +169,286 @@ let non_null_strings (cols : Column.any array) k =
   | Column.Strings { codes; dict }, None -> Some (codes, dict)
   | _ -> None
 
+let can_parallel t =
+  (not (List.is_empty t.sorted_by))
+  && List.for_all (fun kc -> List.is_empty kc.rest) t.keys
+
+(* Pure adjacent-row check over [cols] starting at [start_row] against optional
+   previous row [prev]; touches no mutable fields of [t] when [can_parallel t]. *)
+let check_adjacent t ~prev ~start_row (cols : Column.any array) n =
+  let check_boundary is_unique =
+    match prev with
+    | None -> ()
+    | Some (pc, pi) ->
+        let c = comparator t.sorted_by pc cols pi 0 in
+        if c > 0 then
+          fail
+            "table %s is declared sorted by (%s), but row %d %s comes after \
+             row %d %s"
+            t.table (names t t.sorted_by) start_row
+            (show t cols t.sorted_by 0)
+            (start_row - 1) (show t pc t.sorted_by pi);
+        if is_unique && c = 0 then
+          duplicate t (List.hd t.keys) cols 0 (start_row - 1) start_row
+  in
+  let fail_order i =
+    fail
+      "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
+      t.table (names t t.sorted_by) (start_row + i)
+      (show t cols t.sorted_by i)
+      (start_row + i - 1)
+      (show t cols t.sorted_by (i - 1))
+  in
+  let handle_res r =
+    if r > 0 then fail_order r
+    else if r < 0 then
+      let i = -r in
+      duplicate t (List.hd t.keys) cols i (start_row + i - 1) (start_row + i)
+  in
+  let fast_handled =
+    match (t.sorted_by, t.keys) with
+    | [ k0 ], ([] | [ { key = [ _ ]; rest = []; _ } ])
+      when List.is_empty t.keys
+           || List.equal Int.equal (List.hd t.keys).key [ k0 ] -> (
+        match non_null_ints cols k0 with
+        | None -> false
+        | Some col0 ->
+            let is_unique = not (List.is_empty t.keys) in
+            check_boundary is_unique;
+            let r =
+              match col0 with
+              | I64 x ->
+                  Engine_kernels.Active.check_sorted_int64 x ~pos:0 ~len:n
+                    ~strict:is_unique
+              | I32 x ->
+                  Engine_kernels.Active.check_sorted_int32 x ~pos:0 ~len:n
+                    ~strict:is_unique
+            in
+            handle_res r;
+            true)
+    | [ k0; k1 ], ([] | [ { key = [ _; _ ]; rest = []; _ } ])
+      when List.is_empty t.keys
+           || List.equal Int.equal (List.hd t.keys).key [ k0; k1 ] -> (
+        match (non_null_ints cols k0, non_null_ints cols k1) with
+        | Some (I64 x0), Some (I64 x1) ->
+            let is_unique = not (List.is_empty t.keys) in
+            check_boundary is_unique;
+            handle_res
+              (Engine_kernels.Active.check_sorted_int64_int64 x0 x1 ~pos:0
+                 ~len:n ~strict:is_unique);
+            true
+        | Some (I64 x0), Some (I32 x1) ->
+            let is_unique = not (List.is_empty t.keys) in
+            check_boundary is_unique;
+            handle_res
+              (Engine_kernels.Active.check_sorted_int64_int32 x0 x1 ~pos:0
+                 ~len:n ~strict:is_unique);
+            true
+        | Some (I32 x0), Some (I32 x1) ->
+            let is_unique = not (List.is_empty t.keys) in
+            check_boundary is_unique;
+            handle_res
+              (Engine_kernels.Active.check_sorted_int32_int32 x0 x1 ~pos:0
+                 ~len:n ~strict:is_unique);
+            true
+        | Some (I64 x0), None -> (
+            match non_null_strings cols k1 with
+            | Some (codes, dict) ->
+                let is_unique = not (List.is_empty t.keys) in
+                check_boundary is_unique;
+                handle_res
+                  (Dict.check_sorted_i64 x0 codes dict ~pos:0 ~len:n
+                     ~strict:is_unique);
+                true
+            | None -> false)
+        | Some (I32 x0), None -> (
+            match non_null_strings cols k1 with
+            | Some (codes, dict) ->
+                let is_unique = not (List.is_empty t.keys) in
+                check_boundary is_unique;
+                handle_res
+                  (Dict.check_sorted_i32 x0 codes dict ~pos:0 ~len:n
+                     ~strict:is_unique);
+                true
+            | None -> false)
+        | None, Some col1 -> (
+            match non_null_strings cols k0 with
+            | Some (codes, dict) ->
+                let is_unique = not (List.is_empty t.keys) in
+                check_boundary is_unique;
+                let module A = Bigarray.Array1 in
+                let res = ref 0 in
+                let check_loop get1 =
+                  let prev_c = ref (Int32.to_int (A.unsafe_get codes 0)) in
+                  let prev_x = ref (get1 0) in
+                  let i = ref 1 in
+                  while !i < n && !res = 0 do
+                    let k = !i in
+                    let c = Int32.to_int (A.unsafe_get codes k) in
+                    let x = get1 k in
+                    if c = !prev_c then
+                      begin if x < !prev_x then res := k
+                      else if is_unique && x = !prev_x then res := -k
+                      end
+                    else begin
+                      let cmp = Dict.compare dict !prev_c dict c in
+                      if cmp > 0 then res := k
+                      else if cmp = 0 then
+                        begin if x < !prev_x then res := k
+                        else if is_unique && x = !prev_x then res := -k
+                        end
+                    end;
+                    prev_c := c;
+                    prev_x := x;
+                    incr i
+                  done
+                in
+                (match col1 with
+                | I64 x1 ->
+                    check_loop (fun k -> Int64.to_int (A.unsafe_get x1 k))
+                | I32 x1 ->
+                    check_loop (fun k -> Int32.to_int (A.unsafe_get x1 k)));
+                handle_res !res;
+                true
+            | None -> false)
+        | _ -> false)
+    | [ k0; k1; k2 ], ([] | [ { key = [ _; _; _ ]; rest = []; _ } ])
+      when List.is_empty t.keys
+           || List.equal Int.equal (List.hd t.keys).key [ k0; k1; k2 ] -> (
+        match
+          ( non_null_ints cols k0,
+            non_null_strings cols k1,
+            non_null_ints cols k2 )
+        with
+        | Some col0, Some (codes, dict), Some col2 ->
+            let is_unique = not (List.is_empty t.keys) in
+            check_boundary is_unique;
+            let module A = Bigarray.Array1 in
+            let res = ref 0 in
+            let check_loop get0 get2 =
+              let prev_x0 = ref (get0 0) in
+              let prev_c1 = ref (Int32.to_int (A.unsafe_get codes 0)) in
+              let prev_x2 = ref (get2 0) in
+              let i = ref 1 in
+              while !i < n && !res = 0 do
+                let k = !i in
+                let x0 = get0 k in
+                if x0 > !prev_x0 then begin
+                  prev_x0 := x0;
+                  prev_c1 := Int32.to_int (A.unsafe_get codes k);
+                  prev_x2 := get2 k
+                end
+                else if x0 < !prev_x0 then res := k
+                else begin
+                  let c1 = Int32.to_int (A.unsafe_get codes k) in
+                  let x2 = get2 k in
+                  if c1 = !prev_c1 then
+                    begin if x2 < !prev_x2 then res := k
+                    else if is_unique && x2 = !prev_x2 then res := -k
+                    end
+                  else begin
+                    let cmp = Dict.compare dict !prev_c1 dict c1 in
+                    if cmp > 0 then res := k
+                    else if cmp = 0 then
+                      begin if x2 < !prev_x2 then res := k
+                      else if is_unique && x2 = !prev_x2 then res := -k
+                      end
+                  end;
+                  prev_c1 := c1;
+                  prev_x2 := x2
+                end;
+                incr i
+              done
+            in
+            (match (col0, col2) with
+            | I64 x0, I64 x2 ->
+                check_loop
+                  (fun k -> Int64.to_int (A.unsafe_get x0 k))
+                  (fun k -> Int64.to_int (A.unsafe_get x2 k))
+            | I64 x0, I32 x2 ->
+                check_loop
+                  (fun k -> Int64.to_int (A.unsafe_get x0 k))
+                  (fun k -> Int32.to_int (A.unsafe_get x2 k))
+            | I32 x0, I64 x2 ->
+                check_loop
+                  (fun k -> Int32.to_int (A.unsafe_get x0 k))
+                  (fun k -> Int64.to_int (A.unsafe_get x2 k))
+            | I32 x0, I32 x2 ->
+                check_loop
+                  (fun k -> Int32.to_int (A.unsafe_get x0 k))
+                  (fun k -> Int32.to_int (A.unsafe_get x2 k)));
+            handle_res !res;
+            true
+        | _ -> false)
+    | [], [] -> true
+    | _ -> false
+  in
+  if not fast_handled then begin
+    let within_sorted = comparator t.sorted_by cols cols in
+    let across_sorted =
+      match prev with
+      | Some (pc, _) -> comparator t.sorted_by pc cols
+      | None -> fun _ _ -> 0
+    in
+    let prefixes =
+      List.map
+        (fun kc ->
+          ( comparator kc.prefix cols cols,
+            match prev with
+            | Some (pc, _) -> comparator kc.prefix pc cols
+            | None -> fun _ _ -> 0 ))
+        t.keys
+    in
+    (match prev with
+    | None -> ()
+    | Some (pc, pi) ->
+        let c = across_sorted pi 0 in
+        if (not (List.is_empty t.sorted_by)) && c > 0 then
+          fail
+            "table %s is declared sorted by (%s), but row %d %s comes after \
+             row %d %s"
+            t.table (names t t.sorted_by) start_row
+            (show t cols t.sorted_by 0)
+            (start_row - 1) (show t pc t.sorted_by pi);
+        List.iter2
+          (fun kc (_, across) ->
+            if across pi 0 = 0 then
+              duplicate t kc cols 0 (start_row - 1) start_row)
+          t.keys prefixes);
+    for i = 1 to n - 1 do
+      let row = start_row + i in
+      let c = within_sorted (i - 1) i in
+      if (not (List.is_empty t.sorted_by)) && c > 0 then
+        fail
+          "table %s is declared sorted by (%s), but row %d %s comes after row \
+           %d %s"
+          t.table (names t t.sorted_by) row
+          (show t cols t.sorted_by i)
+          (row - 1)
+          (show t cols t.sorted_by (i - 1));
+      List.iter2
+        (fun kc (within, _) ->
+          if within (i - 1) i = 0 then duplicate t kc cols i (row - 1) row)
+        t.keys prefixes
+    done
+  end
+
+let prepare_chunk t (cols : Column.any array) =
+  if not (can_parallel t) then invalid_arg "Order_check.prepare_chunk";
+  let n =
+    if Array.length cols = 0 then 0
+    else
+      let (Column.Any c) = cols.(0) in
+      Column.length c
+  in
+  if n = 0 then fun () -> ()
+  else begin
+    let prev = t.previous and start_row = t.row in
+    t.previous <- Some (cols, n - 1);
+    t.row <- start_row + n;
+    fun () -> check_adjacent t ~prev ~start_row cols n
+  end
+
 let add t (cols : Column.any array) =
   let n =
     if Array.length cols = 0 then 0
@@ -177,215 +457,9 @@ let add t (cols : Column.any array) =
       Column.length c
   in
   if n > 0 then begin
-    let check_boundary is_unique =
-      match t.previous with
-      | None -> ()
-      | Some (pc, pi) ->
-          let c = comparator t.sorted_by pc cols pi 0 in
-          if c > 0 then
-            fail
-              "table %s is declared sorted by (%s), but row %d %s comes after \
-               row %d %s"
-              t.table (names t t.sorted_by) t.row
-              (show t cols t.sorted_by 0)
-              (t.row - 1) (show t pc t.sorted_by pi);
-          if is_unique && c = 0 then
-            duplicate t (List.hd t.keys) cols 0 (t.row - 1) t.row
-    in
-    let fail_order i =
-      fail
-        "table %s is declared sorted by (%s), but row %d %s comes after row %d \
-         %s"
-        t.table (names t t.sorted_by) (t.row + i)
-        (show t cols t.sorted_by i)
-        (t.row + i - 1)
-        (show t cols t.sorted_by (i - 1))
-    in
-    let handle_res r =
-      if r > 0 then fail_order r
-      else if r < 0 then
-        let i = -r in
-        duplicate t (List.hd t.keys) cols i (t.row + i - 1) (t.row + i)
-    in
-    let fast_handled =
-      match (t.sorted_by, t.keys) with
-      | [ k0 ], ([] | [ { key = [ _ ]; rest = []; _ } ])
-        when List.is_empty t.keys
-             || List.equal Int.equal (List.hd t.keys).key [ k0 ] -> (
-          match non_null_ints cols k0 with
-          | None -> false
-          | Some col0 ->
-              let is_unique = not (List.is_empty t.keys) in
-              check_boundary is_unique;
-              let r =
-                match col0 with
-                | I64 x ->
-                    Engine_kernels.Active.check_sorted_int64 x ~pos:0 ~len:n
-                      ~strict:is_unique
-                | I32 x ->
-                    Engine_kernels.Active.check_sorted_int32 x ~pos:0 ~len:n
-                      ~strict:is_unique
-              in
-              handle_res r;
-              true)
-      | [ k0; k1 ], ([] | [ { key = [ _; _ ]; rest = []; _ } ])
-        when List.is_empty t.keys
-             || List.equal Int.equal (List.hd t.keys).key [ k0; k1 ] -> (
-          match (non_null_ints cols k0, non_null_ints cols k1) with
-          | Some (I64 x0), Some (I64 x1) ->
-              let is_unique = not (List.is_empty t.keys) in
-              check_boundary is_unique;
-              handle_res
-                (Engine_kernels.Active.check_sorted_int64_int64 x0 x1 ~pos:0
-                   ~len:n ~strict:is_unique);
-              true
-          | Some (I64 x0), Some (I32 x1) ->
-              let is_unique = not (List.is_empty t.keys) in
-              check_boundary is_unique;
-              handle_res
-                (Engine_kernels.Active.check_sorted_int64_int32 x0 x1 ~pos:0
-                   ~len:n ~strict:is_unique);
-              true
-          | Some (I32 x0), Some (I32 x1) ->
-              let is_unique = not (List.is_empty t.keys) in
-              check_boundary is_unique;
-              handle_res
-                (Engine_kernels.Active.check_sorted_int32_int32 x0 x1 ~pos:0
-                   ~len:n ~strict:is_unique);
-              true
-          | Some (I64 x0), None -> (
-              match non_null_strings cols k1 with
-              | Some (codes, dict) ->
-                  let is_unique = not (List.is_empty t.keys) in
-                  check_boundary is_unique;
-                  handle_res
-                    (Dict.check_sorted_i64 x0 codes dict ~pos:0 ~len:n
-                       ~strict:is_unique);
-                  true
-              | None -> false)
-          | Some (I32 x0), None -> (
-              match non_null_strings cols k1 with
-              | Some (codes, dict) ->
-                  let is_unique = not (List.is_empty t.keys) in
-                  check_boundary is_unique;
-                  handle_res
-                    (Dict.check_sorted_i32 x0 codes dict ~pos:0 ~len:n
-                       ~strict:is_unique);
-                  true
-              | None -> false)
-          | None, Some col1 -> (
-              match non_null_strings cols k0 with
-              | Some (codes, dict) ->
-                  let is_unique = not (List.is_empty t.keys) in
-                  check_boundary is_unique;
-                  let module A = Bigarray.Array1 in
-                  let res = ref 0 in
-                  let check_loop get1 =
-                    let prev_c = ref (Int32.to_int (A.unsafe_get codes 0)) in
-                    let prev_x = ref (get1 0) in
-                    let i = ref 1 in
-                    while !i < n && !res = 0 do
-                      let k = !i in
-                      let c = Int32.to_int (A.unsafe_get codes k) in
-                      let x = get1 k in
-                      if c = !prev_c then
-                        begin if x < !prev_x then res := k
-                        else if is_unique && x = !prev_x then res := -k
-                        end
-                      else begin
-                        let cmp = Dict.compare dict !prev_c dict c in
-                        if cmp > 0 then res := k
-                        else if cmp = 0 then
-                          begin if x < !prev_x then res := k
-                          else if is_unique && x = !prev_x then res := -k
-                          end
-                      end;
-                      prev_c := c;
-                      prev_x := x;
-                      incr i
-                    done
-                  in
-                  (match col1 with
-                  | I64 x1 ->
-                      check_loop (fun k -> Int64.to_int (A.unsafe_get x1 k))
-                  | I32 x1 ->
-                      check_loop (fun k -> Int32.to_int (A.unsafe_get x1 k)));
-                  handle_res !res;
-                  true
-              | None -> false)
-          | _ -> false)
-      | [ k0; k1; k2 ], ([] | [ { key = [ _; _; _ ]; rest = []; _ } ])
-        when List.is_empty t.keys
-             || List.equal Int.equal (List.hd t.keys).key [ k0; k1; k2 ] -> (
-          match
-            ( non_null_ints cols k0,
-              non_null_strings cols k1,
-              non_null_ints cols k2 )
-          with
-          | Some col0, Some (codes, dict), Some col2 ->
-              let is_unique = not (List.is_empty t.keys) in
-              check_boundary is_unique;
-              let module A = Bigarray.Array1 in
-              let res = ref 0 in
-              let check_loop get0 get2 =
-                let prev_x0 = ref (get0 0) in
-                let prev_c1 = ref (Int32.to_int (A.unsafe_get codes 0)) in
-                let prev_x2 = ref (get2 0) in
-                let i = ref 1 in
-                while !i < n && !res = 0 do
-                  let k = !i in
-                  let x0 = get0 k in
-                  if x0 > !prev_x0 then begin
-                    prev_x0 := x0;
-                    prev_c1 := Int32.to_int (A.unsafe_get codes k);
-                    prev_x2 := get2 k
-                  end
-                  else if x0 < !prev_x0 then res := k
-                  else begin
-                    let c1 = Int32.to_int (A.unsafe_get codes k) in
-                    let x2 = get2 k in
-                    if c1 = !prev_c1 then
-                      begin if x2 < !prev_x2 then res := k
-                      else if is_unique && x2 = !prev_x2 then res := -k
-                      end
-                    else begin
-                      let cmp = Dict.compare dict !prev_c1 dict c1 in
-                      if cmp > 0 then res := k
-                      else if cmp = 0 then
-                        begin if x2 < !prev_x2 then res := k
-                        else if is_unique && x2 = !prev_x2 then res := -k
-                        end
-                    end;
-                    prev_c1 := c1;
-                    prev_x2 := x2
-                  end;
-                  incr i
-                done
-              in
-              (match (col0, col2) with
-              | I64 x0, I64 x2 ->
-                  check_loop
-                    (fun k -> Int64.to_int (A.unsafe_get x0 k))
-                    (fun k -> Int64.to_int (A.unsafe_get x2 k))
-              | I64 x0, I32 x2 ->
-                  check_loop
-                    (fun k -> Int64.to_int (A.unsafe_get x0 k))
-                    (fun k -> Int32.to_int (A.unsafe_get x2 k))
-              | I32 x0, I64 x2 ->
-                  check_loop
-                    (fun k -> Int32.to_int (A.unsafe_get x0 k))
-                    (fun k -> Int64.to_int (A.unsafe_get x2 k))
-              | I32 x0, I32 x2 ->
-                  check_loop
-                    (fun k -> Int32.to_int (A.unsafe_get x0 k))
-                    (fun k -> Int32.to_int (A.unsafe_get x2 k)));
-              handle_res !res;
-              true
-          | _ -> false)
-      | [], [] -> true
-      | _ -> false
-    in
-    if not fast_handled then begin
+    if can_parallel t then
+      check_adjacent t ~prev:t.previous ~start_row:t.row cols n
+    else if not (List.is_empty t.sorted_by && List.is_empty t.keys) then begin
       (* Comparisons with the previous row: within the chunk, or the last of the previous
          chunk for the first row. *)
       let within_sorted = comparator t.sorted_by cols cols in

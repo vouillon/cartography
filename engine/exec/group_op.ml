@@ -1100,8 +1100,8 @@ let hash_partial_spec (schema : Schema.t) keys aggs =
   in
   (partial_schema, final_aggs)
 
-let hash_group_by_impl ?scratch ~partial_only ~batch_size (schema : Schema.t)
-    keys aggs (sink : Sink.t) =
+let hash_group_by_impl ?scratch ?max_groups:max_groups_opt ?on_overflow
+    ~partial_only ~batch_size (schema : Schema.t) keys aggs (sink : Sink.t) =
   let key_col = List.hd keys in
   let key_ty = schema.(key_col).Schema.ty in
   let is_string_key =
@@ -1110,10 +1110,13 @@ let hash_group_by_impl ?scratch ~partial_only ~batch_size (schema : Schema.t)
   let kinds = Array.map (fun a -> Option.get (classify_agg a)) aggs in
   let naggs = Array.length kinds in
   let max_groups =
-    if partial_only then
-      if Budget.available () < 4 * 1024 * 1024 then 2048 else 16_384
-    else if Budget.available () < 4 * 1024 * 1024 then 4096
-    else 65_536
+    match max_groups_opt with
+    | Some mg -> mg
+    | None ->
+        if partial_only then
+          if Budget.available () < 4 * 1024 * 1024 then 2048 else 16_384
+        else if Budget.available () < 4 * 1024 * 1024 then 4096
+        else 65_536
   in
   let init_cap = 256 in
   let cap = ref init_cap in
@@ -1221,29 +1224,34 @@ let hash_group_by_impl ?scratch ~partial_only ~batch_size (schema : Schema.t)
     else
       match !fallback with
       | Some s -> s
-      | None ->
-          let scratch = Option.get scratch in
-          let partial_schema, final_aggs =
-            hash_partial_spec schema keys aggs
-          in
-          let partial_types =
-            Array.map (fun (e : Schema.entry) -> e.ty) partial_schema
-          in
-          let make ~prime s =
-            group_by ~scratch ?prime ~batch_size partial_schema [ 0 ]
-              final_aggs s
-          in
-          let final_gb =
-            if Engine_pool.Pool.parallel () then
-              Chunked.sink ~scratch ~keys:[ 0 ] ~columns:[ 0 ] ~make sink
-            else make ~prime:None sink
-          in
-          let s =
-            Sort_op.sort ~batch_size ~scratch ~keys:[ 0 ] partial_types
-              final_gb
-          in
-          fallback := Some s;
-          s
+      | None -> (
+          match on_overflow with
+          | Some ov ->
+              fallback := Some ov;
+              ov
+          | None ->
+              let scratch = Option.get scratch in
+              let partial_schema, final_aggs =
+                hash_partial_spec schema keys aggs
+              in
+              let partial_types =
+                Array.map (fun (e : Schema.entry) -> e.ty) partial_schema
+              in
+              let make ~prime s =
+                group_by ~scratch ?prime ~batch_size partial_schema [ 0 ]
+                  final_aggs s
+              in
+              let final_gb =
+                if Engine_pool.Pool.parallel () then
+                  Chunked.sink ~scratch ~keys:[ 0 ] ~columns:[ 0 ] ~make sink
+                else make ~prime:None sink
+              in
+              let s =
+                Sort_op.sort ~batch_size ~scratch ~keys:[ 0 ] partial_types
+                  final_gb
+              in
+              fallback := Some s;
+              s)
   in
   let emit_gids (order : int array) (target : Sink.t) =
     let total = Array.length order in
@@ -1688,3 +1696,234 @@ let partial_hash_group_by ~batch_size schema keys aggs sink =
 let hash_group_by ~scratch ~batch_size schema keys aggs sink =
   hash_group_by_impl ~scratch ~partial_only:false ~batch_size schema keys aggs
     sink
+
+let parallel_hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs
+    (sink : Sink.t) =
+  let key_col = List.hd keys in
+  let is_string_key =
+    match schema.(key_col).Schema.ty with Type.Any Type.String -> true | _ -> false
+  in
+  if is_string_key || not (Engine_pool.Pool.parallel ()) then
+    hash_group_by ~scratch ~batch_size schema keys aggs sink
+  else begin
+    let d = Engine_pool.Pool.domains () in
+    let rec next_pow2 x target =
+      if x >= target then x else next_pow2 (2 * x) target
+    in
+    let p_count = next_pow2 4 (min 64 (max 4 (2 * d))) in
+    let p_mask = p_count - 1 in
+    let per_part_cap =
+      if Budget.available () < 4 * 1024 * 1024 then max 512 (4096 / p_count)
+      else max 4096 (262_144 / p_count)
+    in
+    let kinds = Array.map (fun a -> Option.get (classify_agg a)) aggs in
+    let naggs = Array.length kinds in
+    let partial_schema, final_aggs = hash_partial_spec schema keys aggs in
+    let partial_types =
+      Array.map (fun (e : Schema.entry) -> e.ty) partial_schema
+    in
+    let make_sort_fallback () =
+      let make ~prime s =
+        group_by ~scratch ?prime ~batch_size partial_schema [ 0 ] final_aggs s
+      in
+      let final_gb =
+        if Engine_pool.Pool.parallel () then
+          Chunked.sink ~scratch ~keys:[ 0 ] ~columns:[ 0 ] ~make sink
+        else make ~prime:None sink
+      in
+      Sort_op.sort ~batch_size ~scratch ~keys:[ 0 ] partial_types final_gb
+    in
+    let project_to_partial (b : Batch.t) =
+      let b = Keys.compact b in
+      let n = b.length in
+      let cols = Array.make (1 + naggs) b.columns.(key_col) in
+      for j = 0 to naggs - 1 do
+        cols.(1 + j) <-
+          (match Array.unsafe_get kinds j with
+          | HCount ->
+              let ones = B.create B.int64 n in
+              for i = 0 to n - 1 do
+                A.unsafe_set ones i 1L
+              done;
+              Column.Any (Column.of_ints ones)
+          | HSum e | HXor e | HMin e | HMax e -> Column.Any (Eval.eval e b))
+      done;
+      { Batch.length = n; columns = cols; selection = None }
+    in
+    let pending : Batch.t list ref = ref [] in
+    let pending_rows = ref 0 in
+    let parallel_state = ref None in
+    let sort_fallback : Sink.t option ref = ref None in
+    let any_overflow = Atomic.make false in
+    let init_parallel () =
+      match !parallel_state with
+      | Some st -> st
+      | None ->
+          let out_batches = Array.init p_count (fun _ -> ref []) in
+          let ov_batches = Array.init p_count (fun _ -> ref []) in
+          let part_sinks =
+            Array.init p_count (fun p ->
+                let ob = out_batches.(p) and ov = ov_batches.(p) in
+                let ov_sink =
+                  {
+                    Sink.push =
+                      (fun b ->
+                        Atomic.set any_overflow true;
+                        ov := b :: !ov);
+                    finish = ignore;
+                  }
+                in
+                let out_sink =
+                  {
+                    Sink.push = (fun b -> ob := b :: !ob);
+                    finish = ignore;
+                  }
+                in
+                hash_group_by_impl ~partial_only:false ~max_groups:per_part_cap
+                  ~on_overflow:ov_sink ~batch_size schema keys aggs out_sink)
+          in
+          let st = (part_sinks, out_batches, ov_batches) in
+          parallel_state := Some st;
+          st
+    in
+    let ensure_sort () =
+      match !sort_fallback with
+      | Some s -> s
+      | None ->
+          let s = make_sort_fallback () in
+          sort_fallback := Some s;
+          s
+    in
+    let flush_macro () =
+      let batches = Array.of_list (List.rev !pending) in
+      pending := [];
+      pending_rows := 0;
+      let nb = Array.length batches in
+      if nb > 0 then begin
+        match !sort_fallback with
+        | Some ss ->
+            for bi = 0 to nb - 1 do
+              ss.push (project_to_partial (Array.unsafe_get batches bi))
+            done
+        | None ->
+            let part_sinks, _, ov_batches = init_parallel () in
+            let scattered = Array.make nb [||] in
+            Engine_pool.Pool.iter ~n:nb (fun bi ->
+                let b = Keys.compact (Array.unsafe_get batches bi) in
+                let n = b.length in
+                if n = 0 then scattered.(bi) <- Array.make p_count None
+                else begin
+                  let kc = Column.cast Type.Int b.columns.(key_col) in
+                  let xs = Column.to_int64s kc in
+                  let kval = Column.validity kc in
+                  let counts = Array.make p_count 0 in
+                  let pids = Array.make n 0 in
+                  for i = 0 to n - 1 do
+                    let p =
+                      match kval with
+                      | Some v when A.unsafe_get v i = 0 -> 0
+                      | _ ->
+                          hash_int (Int64.to_int (A.unsafe_get xs i))
+                          land p_mask
+                    in
+                    Array.unsafe_set pids i p;
+                    Array.unsafe_set counts p (Array.unsafe_get counts p + 1)
+                  done;
+                  let row_lists =
+                    Array.init p_count (fun p ->
+                        let c = Array.unsafe_get counts p in
+                        if c = 0 then [||] else Array.make c 0)
+                  in
+                  let curs = Array.make p_count 0 in
+                  for i = 0 to n - 1 do
+                    let p = Array.unsafe_get pids i in
+                    let pos = Array.unsafe_get curs p in
+                    Array.unsafe_set (Array.unsafe_get row_lists p) pos i;
+                    Array.unsafe_set curs p (pos + 1)
+                  done;
+                  scattered.(bi) <-
+                    Array.init p_count (fun p ->
+                        let rows = Array.unsafe_get row_lists p in
+                        let m = Array.length rows in
+                        if m = 0 then None
+                        else
+                          let cols =
+                            Array.map
+                              (fun (Column.Any col) ->
+                                Column.Any
+                                  (Column.gather_unchecked ~missing:false ~len:m
+                                     col rows))
+                              b.columns
+                          in
+                          Some { Batch.length = m; columns = cols; selection = None })
+                end);
+            Engine_pool.Pool.iter ~n:p_count (fun p ->
+                let ps = Array.unsafe_get part_sinks p in
+                for bi = 0 to nb - 1 do
+                  match Array.unsafe_get (Array.unsafe_get scattered bi) p with
+                  | Some b -> ps.push b
+                  | None -> ()
+                done);
+            if Atomic.get any_overflow then begin
+              let ss = ensure_sort () in
+              for p = 0 to p_count - 1 do
+                let ov = ov_batches.(p) in
+                List.iter ss.push (List.rev !ov);
+                ov := []
+              done
+            end
+      end
+    in
+    let macro_rows = max 16_384 (min 65_536 (4096 * d)) in
+    let push (b : Batch.t) =
+      let n = b.length in
+      if n > 0 then begin
+        match !sort_fallback with
+        | Some ss -> ss.push (project_to_partial b)
+        | None ->
+            pending := b :: !pending;
+            pending_rows := !pending_rows + n;
+            if !pending_rows >= macro_rows then flush_macro ()
+      end
+    in
+    let finish () =
+      match !parallel_state with
+      | None ->
+          (* Small input: bypass partitioning completely and run single hash_group_by. *)
+          let seq = hash_group_by ~scratch ~batch_size schema keys aggs sink in
+          List.iter seq.push (List.rev !pending);
+          pending := [];
+          pending_rows := 0;
+          seq.finish ()
+      | Some (part_sinks, out_batches, ov_batches) ->
+          if !pending_rows > 0 then flush_macro ();
+          Engine_pool.Pool.iter ~n:p_count (fun p -> part_sinks.(p).finish ());
+          if Atomic.get any_overflow || Option.is_some !sort_fallback then begin
+            let ss = ensure_sort () in
+            for p = 0 to p_count - 1 do
+              let ov = ov_batches.(p) and ob = out_batches.(p) in
+              List.iter ss.push (List.rev !ov);
+              List.iter ss.push (List.rev !ob);
+              ov := [];
+              ob := []
+            done;
+            ss.finish ()
+          end
+          else begin
+            let sources =
+              Array.init p_count (fun p ->
+                  let l = ref (List.rev !(out_batches.(p))) in
+                  out_batches.(p) := [];
+                  Merge.source (fun () ->
+                      match !l with
+                      | [] -> None
+                      | b :: rest ->
+                          l := rest;
+                          Some b.Batch.columns))
+            in
+            Merge.merge ~batch_size ~keys:[ 0 ] partial_types sources sink.push;
+            sink.finish ()
+          end
+    in
+    { Sink.push; finish }
+  end

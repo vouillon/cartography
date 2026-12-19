@@ -25,3 +25,15 @@ val add : t -> Column.any array -> unit
 (** The next rows.
     @raise Storage_error.Error
       naming the table, the columns and the offending rows. *)
+
+val can_parallel : t -> bool
+(** True when every declared constraint is purely adjacent-row (sorted order and
+    unique keys covered by a prefix of [sorted_by]), so intra-chunk and boundary
+    verification can run asynchronously on a worker domain via {!prepare_chunk}. *)
+
+val prepare_chunk : t -> Column.any array -> unit -> unit
+(** Advances [t]'s row cursor and previous-row reference synchronously and
+    returns a pure, thread-safe verification thunk checking the boundary against
+    the previous chunk and all rows within the chunk. Caller must only invoke
+    when {!can_parallel} is true, and must await thunks in FIFO order to
+    preserve exact first-error reporting. *)
