@@ -283,6 +283,7 @@ let parallel_chunks ?(finish_piece = false) ~batch_size ~scratch ~preds table
   Engine_pool.Pool.map_ordered ~n:(Array.length chunks) ~window_fn
     (fun k ->
       let cols = Table.read_chunk ~columns table chunks.(k) in
+      let in_bytes = Store.columns_bytes cols in
       let n = if Array.length cols = 0 then 0 else column_length cols.(0) in
       let out = ref [] and pos = ref 0 in
       let local, release =
@@ -299,16 +300,17 @@ let parallel_chunks ?(finish_piece = false) ~batch_size ~scratch ~preds table
           done;
           if finish_piece then local.finish ());
       (* Results waiting to be pushed are counted in the budget; [window_fn] caps
-         the number of in-flight row groups to stay within ~1/3 of the budget. *)
+         the number of in-flight row groups using both input and output chunk bytes
+         to stay within ~1/3 of the budget. *)
       let bytes =
         List.fold_left
           (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns)
           0 !out
       in
       Scratch.force ~site:"parallel scan output" scratch bytes;
-      (List.rev !out, bytes))
-    (fun _ (batches, bytes) ->
-      let b = max 1 bytes in
+      (List.rev !out, bytes, in_bytes + bytes))
+    (fun _ (batches, bytes, foot_bytes) ->
+      let b = max 1 foot_bytes in
       (* Jump up immediately on larger chunks (e.g. relation multipolygons), decay
          smoothly on smaller chunks so one outlier chunk does not lock the rest of the
          scan to window = 1. *)

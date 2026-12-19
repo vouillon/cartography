@@ -3475,7 +3475,7 @@ let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots
       dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots
         src_data ~pos:o ~len:(e - o)
     in
-    A.unsafe_set out_codes k (if r >= 0 then Int32.of_int r else -1l)
+    A.unsafe_set out_codes k (Int32.of_int r)
   done
 
 let csr_add_degrees ~tails ~len ~deg =

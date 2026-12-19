@@ -855,7 +855,7 @@ let probe_scratch_dls =
 
 let maybe_publish_hot_snap d =
   if
-    d.offheap_tail && d.persistent && d.hot_snap_next <= 262_144
+    d.offheap_tail && d.persistent && d.hot_snap_next <= 1_048_576
     && size d >= d.hot_snap_next
   then
     match d.index with
@@ -978,9 +978,11 @@ let intern_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos ~len
           let sdata = src.data and sends = src.ends in
           if n_uniq >= 4 then begin
             let tb = dst.tail_buf in
+            let orig_slots = ix.slots in
+            let orig_cap = A.dim orig_slots in
             Engine_kernels.Active.dict_probe_batch ~base_data:dst.data
               ~base_ends:dst.ends ~base:dst.base ~tail_data:tb.tdata
-              ~tail_ends:tb.tends ~slots:ix.slots ~src_data:sdata
+              ~tail_ends:tb.tends ~slots:orig_slots ~src_data:sdata
               ~src_ends:sends ~src_ids:uniq ~len:n_uniq ~out_codes:out;
             for i = 0 to n_uniq - 1 do
               let sc = Int32.to_int (A.unsafe_get uniq i) in
@@ -988,9 +990,26 @@ let intern_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos ~len
               if dc >= 0 then Array.unsafe_set remap sc dc
               else begin
                 let o = start_in sends sc in
+                let slen = stop_in sends sc - o in
+                let slot = -dc - 1 in
                 let c =
-                  add_chars_unlocked dst ix sdata ~pos:o
-                    ~len:(stop_in sends sc - o)
+                  if
+                    ix.slots == orig_slots
+                    && Int32.equal (A.unsafe_get orig_slots slot) empty_slot
+                    && 2 * (ix.count + 1) <= orig_cap
+                  then begin
+                    (* Fast path: [slot] is still empty and no rehash occurred, so
+                       linear probing guarantees no earlier insert in this batch
+                       collided with or duplicated this string. *)
+                    let code = size dst in
+                    if code > Int32.to_int Int32.max_int then
+                      failwith "Dict.add: too many strings";
+                    append_offheap_chars dst sdata ~pos:o ~len:slen;
+                    A.unsafe_set orig_slots slot (Int32.of_int code);
+                    ix.count <- ix.count + 1;
+                    code
+                  end
+                  else add_chars_unlocked dst ix sdata ~pos:o ~len:slen
                 in
                 Array.unsafe_set remap sc c
               end

@@ -45,13 +45,16 @@ type source = {
       (** The next chunk, or [None] at the end. *)
   mutable cols : Column.any array;
   mutable len : int;
+  mutable borrowed : bool;
 }
 
-let source next = { next; cols = [||]; len = 0 }
+let source next = { next; cols = [||]; len = 0; borrowed = false }
 
 (* Moves to the next non-empty chunk; false at the end. *)
 let rec refill s =
-  match s.next () with
+  let next = s.next () in
+  s.borrowed <- false;
+  match next with
   | None ->
       s.len <- 0;
       false
@@ -306,6 +309,7 @@ let setup_cols st i cols len =
   recompute_modes st
 
 let refill_i st i =
+  st.gatherers <- None;
   let s = Array.unsafe_get st.sources i in
   let ok = refill s in
   if ok then setup_cols st i s.cols s.len
@@ -469,7 +473,10 @@ let flush_buf st =
       let sw = Array.unsafe_get st.sources bsrc in
       let start = Array.unsafe_get st.buf_row 0 in
       let columns =
-        if start = 0 && n = sw.len then sw.cols
+        if start = 0 && n = sw.len then begin
+          sw.borrowed <- true;
+          sw.cols
+        end
         else copy_slice st.types sw.cols ~pos:start ~len:n
       in
       st.emit { Batch.length = n; columns; selection = None }
@@ -508,7 +515,10 @@ let drain_until st ~stream_idx =
       if p < len then begin
         let n = min batch_size (len - p) in
         let columns =
-          if p = 0 && n = len then s.cols
+          if p = 0 && n = len then begin
+            s.borrowed <- true;
+            s.cols
+          end
           else copy_slice st.types s.cols ~pos:p ~len:n
         in
         st.emit { Batch.length = n; columns; selection = None };
@@ -694,10 +704,16 @@ type run = {
           decode). *)
   advise_before : (int -> int ref -> unit) option;
       (** Optional MADV_DONTNEED callback for chunks strictly before [c]. *)
+  resident : int -> bool;
+      (** Whether chunk [c] is resident in memory (must not be destroyed). *)
 }
 
+let destroy_cols (cols : Column.any array) =
+  Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols
+
 (* The non-empty chunks of [lengths], numbered anew. *)
-let non_empty ?advise_before lengths read read_keys read_first =
+let non_empty ?advise_before ?(resident = fun _ -> true) lengths read read_keys
+    read_first =
   let ids =
     Array.of_list
       (List.filter
@@ -721,6 +737,7 @@ let non_empty ?advise_before lengths read read_keys read_first =
     read_keys = (fun c -> read_keys ids.(c));
     read_first = Option.map (fun rf c -> rf ids.(c)) read_first;
     advise_before;
+    resident = (fun c -> resident ids.(c));
   }
 
 let run_chunks r = Array.length r.lengths
@@ -728,12 +745,29 @@ let run_rows r = Array.fold_left ( + ) 0 r.lengths
 
 let source_of_run r =
   let n = Array.length r.lengths and i = ref 0 in
-  source (fun () ->
-      if !i < n then begin
-        incr i;
-        Some (r.read (!i - 1))
-      end
-      else None)
+  let prev_owned = ref None in
+  let rec s =
+    {
+      next =
+        (fun () ->
+          (match !prev_owned with
+          | Some prev when not s.borrowed -> destroy_cols prev
+          | _ -> ());
+          prev_owned := None;
+          if !i < n then begin
+            let c = !i in
+            incr i;
+            let cols = r.read c in
+            if not (r.resident c) then prev_owned := Some cols;
+            Some cols
+          end
+          else None);
+      cols = [||];
+      len = 0;
+      borrowed = false;
+    }
+  in
+  s
 
 let run_of_chunks (cs : Column.any array array) =
   non_empty
@@ -744,8 +778,8 @@ let run_of_chunks (cs : Column.any array array) =
 
 let run_of_store ~keys st =
   let width = Array.length (Store.types st) in
-  non_empty ~advise_before:(Store.advise_before st) (Store.chunk_lengths st)
-    (Store.read st)
+  non_empty ~advise_before:(Store.advise_before st) ~resident:(Store.resident st)
+    (Store.chunk_lengths st) (Store.read st)
     (fun c ->
       let cols = Store.read_columns st c keys in
       (* Only the key positions are compared. *)
@@ -879,36 +913,47 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows
              end)
         end
       done);
-  (* Rows [a, b) of run [r], chunk by chunk. *)
+  (* Rows [a, b) of run [r], chunk by chunk. Non-resident decoded disk chunks are
+     destroyed synchronously once [Merge] advances past them without zero-copy borrowing. *)
   let source r a b =
     let st = starts.(r) in
     let pos = ref a in
-    {
-      next =
-        (fun () ->
-          if !pos >= b then None
-          else begin
-            let lo = ref 0 and hi = ref (Array.length st - 2) in
-            while !lo < !hi do
-              let mid = (!lo + !hi + 1) / 2 in
-              if st.(mid) <= !pos then lo := mid else hi := mid - 1
-            done;
-            let c = !lo in
-            let cols = runs.(r).read c in
-            let off = !pos - st.(c) in
-            let len = min (b - !pos) (st.(c + 1) - !pos) in
-            pos := !pos + len;
-            if off = 0 && len = runs.(r).lengths.(c) then Some cols
-            else
-              Some
-                (Array.map
-                   (fun (Column.Any col) ->
-                     Column.Any (Column.sub col ~pos:off ~len))
-                   cols)
-          end);
-      cols = [||];
-      len = 0;
-    }
+    let prev_owned = ref None in
+    let rec s =
+      {
+        next =
+          (fun () ->
+            (match !prev_owned with
+            | Some prev when not s.borrowed -> destroy_cols prev
+            | _ -> ());
+            prev_owned := None;
+            if !pos >= b then None
+            else begin
+              let lo = ref 0 and hi = ref (Array.length st - 2) in
+              while !lo < !hi do
+                let mid = (!lo + !hi + 1) / 2 in
+                if st.(mid) <= !pos then lo := mid else hi := mid - 1
+              done;
+              let c = !lo in
+              let cols = runs.(r).read c in
+              if not (runs.(r).resident c) then prev_owned := Some cols;
+              let off = !pos - st.(c) in
+              let len = min (b - !pos) (st.(c + 1) - !pos) in
+              pos := !pos + len;
+              if off = 0 && len = runs.(r).lengths.(c) then Some cols
+              else
+                Some
+                  (Array.map
+                     (fun (Column.Any col) ->
+                       Column.Any (Column.sub col ~pos:off ~len))
+                     cols)
+            end);
+        cols = [||];
+        len = 0;
+        borrowed = false;
+      }
+    in
+    s
   in
   (* A range's output waits in memory until pushed (counted in the budget: [forced.(p)]
      until then). *)

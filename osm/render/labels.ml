@@ -209,204 +209,376 @@ type place_input = {
   y : float;  (** Mercator metres. *)
 }
 
+module Flat_grid = struct
+  module A = Bigarray.Array1
+  module B = Engine_buffer
+
+  let empty_key = Int64.min_int
+
+  type t = {
+    mutable keys : B.int64s;
+    mutable vals : B.int32s;
+    mutable count : int;
+    mutable mask : int;
+  }
+
+  let create cap =
+    let sz = ref 16 in
+    let need = max 16 (cap * 2) in
+    while !sz < need do
+      sz := !sz lsl 1
+    done;
+    let keys = B.create B.int64 !sz in
+    let vals = B.create B.int32 !sz in
+    A.fill keys empty_key;
+    A.fill vals (-1l);
+    { keys; vals; count = 0; mask = !sz - 1 }
+
+  let destroy g =
+    ignore (B.try_destroy g.keys : bool);
+    ignore (B.try_destroy g.vals : bool);
+    g.keys <- B.create B.int64 0;
+    g.vals <- B.create B.int32 0;
+    g.count <- 0;
+    g.mask <- 0
+
+  let[@inline always] mix k =
+    let x = k lxor (k lsr 30) in
+    let x = x * 0x3f58_476d_1ce4_e5b9 in
+    x lxor (x lsr 27)
+
+  let grow g =
+    let old_k = g.keys and old_v = g.vals in
+    let old_cap = A.dim old_k in
+    let new_cap = max 16 (old_cap lsl 1) in
+    let nk = B.create B.int64 new_cap in
+    let nv = B.create B.int32 new_cap in
+    A.fill nk empty_key;
+    A.fill nv (-1l);
+    let mask = new_cap - 1 in
+    for i = 0 to old_cap - 1 do
+      let k64 = A.unsafe_get old_k i in
+      if not (Int64.equal k64 empty_key) then begin
+        let k = Int64.to_int k64 in
+        let rec probe s =
+          if Int64.equal (A.unsafe_get nk s) empty_key then begin
+            A.unsafe_set nk s k64;
+            A.unsafe_set nv s (A.unsafe_get old_v i)
+          end
+          else probe ((s + 1) land mask)
+        in
+        probe (mix k land mask)
+      end
+    done;
+    g.keys <- nk;
+    g.vals <- nv;
+    g.mask <- mask;
+    ignore (B.try_destroy old_k : bool);
+    ignore (B.try_destroy old_v : bool)
+
+  let[@inline always] find g k =
+    let k64 = Int64.of_int k in
+    let keys = g.keys and vals = g.vals and mask = g.mask in
+    let rec probe s =
+      let cur = A.unsafe_get keys s in
+      if Int64.equal cur k64 then Int32.to_int (A.unsafe_get vals s)
+      else if Int64.equal cur empty_key then -1
+      else probe ((s + 1) land mask)
+    in
+    probe (mix k land mask)
+
+  let[@inline always] push g (next : B.int32s) k i =
+    if (g.count + 1) * 2 > g.mask + 1 then grow g;
+    let k64 = Int64.of_int k in
+    let keys = g.keys and vals = g.vals and mask = g.mask in
+    let rec probe s =
+      let cur = A.unsafe_get keys s in
+      if Int64.equal cur k64 then begin
+        A.unsafe_set next i (A.unsafe_get vals s);
+        A.unsafe_set vals s (Int32.of_int i)
+      end
+      else if Int64.equal cur empty_key then begin
+        A.unsafe_set keys s k64;
+        A.unsafe_set vals s (Int32.of_int i);
+        g.count <- g.count + 1
+      end
+      else probe ((s + 1) land mask)
+    in
+    probe (mix k land mask)
+end
+
 module Int_tbl = Hashtbl.Make (Int)
 
+let isolate_core ~n ~(ids : Engine_buffer.int64s)
+    ~(prio : Engine_buffer.int64s) ~(floor_arr : Engine_buffer.float64s)
+    ~(latest_arr : Engine_buffer.float64s)
+    ~(until_arr : Engine_buffer.float64s) ~(px_arr : Engine_buffer.float64s)
+    ~(py_arr : Engine_buffer.float64s) =
+  let module A = Bigarray.Array1 in
+  let module B = Engine_buffer in
+  if n = 0 then [||]
+  else
+    let order = B.create B.int32 n in
+    let vis_r2 = B.create B.float64 n in
+    let next_fine = B.create B.int32 n in
+    let next_coarse = B.create B.int32 n in
+    let grid_fine = Flat_grid.create (max 16 (n / 2)) in
+    let grid_coarse_ref = ref None in
+    Fun.protect
+      ~finally:(fun () ->
+        ignore (B.try_destroy order : bool);
+        ignore (B.try_destroy vis_r2 : bool);
+        ignore (B.try_destroy next_fine : bool);
+        ignore (B.try_destroy next_coarse : bool);
+        Flat_grid.destroy grid_fine;
+        Option.iter Flat_grid.destroy !grid_coarse_ref)
+      (fun () ->
+        for i = 0 to n - 1 do
+          A.unsafe_set order i (Int32.of_int i)
+        done;
+        (* Off-heap 2-pass stable radix sort: ascending [id], then descending [priority]. *)
+        if n > 1 then begin
+          let keys = B.create B.int64 n in
+          let tk = B.create B.int64 n in
+          let ti = B.create B.int32 n in
+          Fun.protect
+            ~finally:(fun () ->
+              ignore (B.try_destroy keys : bool);
+              ignore (B.try_destroy tk : bool);
+              ignore (B.try_destroy ti : bool))
+            (fun () ->
+              for i = 0 to n - 1 do
+                A.unsafe_set keys i
+                  (Int64.logxor (A.unsafe_get ids i) Int64.min_int)
+              done;
+              Engine_kernels.Active.radix_sort keys order tk ti ~len:n ~bits:64;
+              for j = 0 to n - 1 do
+                let i = Int32.to_int (A.unsafe_get order j) in
+                A.unsafe_set keys j
+                  (Int64.lognot
+                     (Int64.logxor (A.unsafe_get prio i) Int64.min_int))
+              done;
+              Engine_kernels.Active.radix_sort keys order tk ti ~len:n ~bits:64)
+        end;
+        let zoom = Array.make n nan in
+        A.fill vis_r2 0.;
+        A.fill next_fine (-1l);
+        A.fill next_coarse (-1l);
+        (* Two-level off-heap spatial grid of visible done (higher-priority) places:
+           a fine grid (zoom 13, ~1.95 km) for hamlets/neighbourhoods/localities (>90%
+           of places, floor >= 12) and a coarse grid (zoom 9, ~31 km) for wider-radius
+           places. Flat open-addressed Bigarray tables + intrusive int32 chains avoid
+           OCaml major-heap pressure at Planet scale (~20M places). *)
+        let iso_scale = isolation_px *. pixel0 in
+        let cell_fine = iso_scale /. (2. ** 13.) in
+        let cell_coarse = iso_scale /. (2. ** 9.) in
+        let fine_limit = 2. *. cell_fine in
+        let last_coarse = ref (-1) in
+        for idx = 0 to n - 1 do
+          let i = Int32.to_int (A.unsafe_get order idx) in
+          let fl = A.unsafe_get floor_arr i in
+          let lt = A.unsafe_get latest_arr i in
+          if fl <. lt && iso_scale /. (2. ** fl) >. fine_limit then
+            last_coarse := idx
+        done;
+        let grid_coarse =
+          Flat_grid.create (max 16 (min (n / 8) (!last_coarse + 1)))
+        in
+        grid_coarse_ref := Some grid_coarse;
+        let[@inline always] pack cx cy =
+          ((cx + 0x2000_0000) lsl 30) lor (cy + 0x2000_0000)
+        in
+        let[@inline always] cell_of c v = int_of_float (Float.floor (v /. c)) in
+        let compute_one i =
+          let fl = A.unsafe_get floor_arr i in
+          let latest = A.unsafe_get latest_arr i in
+          if fl >=. latest then latest
+          else begin
+            let radius = iso_scale /. (2. ** fl) in
+            let grid, next, cell =
+              if radius <=. fine_limit then (grid_fine, next_fine, cell_fine)
+              else (grid_coarse, next_coarse, cell_coarse)
+            in
+            let r0 = radius *. 1.000001 in
+            let k = ref (int_of_float (Float.ceil (r0 /. cell))) in
+            let px = A.unsafe_get px_arr i and py = A.unsafe_get py_arr i in
+            let cx = cell_of cell px and cy = cell_of cell py in
+            let z = ref fl in
+            let cur_r2 = ref (r0 *. r0) in
+            let scan_cell a b =
+              let head = Flat_grid.find grid (pack a b) in
+              if head >= 0 then begin
+                let j = ref head in
+                while !j >= 0 && !z <. latest do
+                  let jj = !j in
+                  let hu = A.unsafe_get until_arr jj in
+                  if hu >. !z then begin
+                    let dx = A.unsafe_get px_arr jj -. px in
+                    let dy = A.unsafe_get py_arr jj -. py in
+                    let d2 = (dx *. dx) +. (dy *. dy) in
+                    if d2 <=. !cur_r2 && d2 <=. A.unsafe_get vis_r2 jj then begin
+                      let d = Float.hypot dx dy in
+                      let sep =
+                        if d >. 0. then Float.log2 (iso_scale /. d)
+                        else infinity
+                      in
+                      let until = Float.min sep hu in
+                      if Array.unsafe_get zoom jj <. until && until >. !z then begin
+                        z := until;
+                        let r = iso_scale /. (2. ** until) *. 1.000001 in
+                        cur_r2 := r *. r;
+                        let k' = int_of_float (Float.ceil (r /. cell)) in
+                        if k' < !k then k := k'
+                      end
+                    end
+                  end;
+                  j := Int32.to_int (A.unsafe_get next jj)
+                done
+              end
+            in
+            scan_cell cx cy;
+            let ring = ref 1 in
+            while !ring <= !k && !z <. latest do
+              let r = !ring in
+              let a = ref (cx - r) and a_end = cx + r in
+              while !a <= a_end && !z <. latest do
+                scan_cell !a (cy - r);
+                if !z <. latest then scan_cell !a (cy + r);
+                incr a
+              done;
+              let b = ref (cy - r + 1) and b_end = cy + r - 1 in
+              while !b <= b_end && !z <. latest do
+                scan_cell (cx - r) !b;
+                if !z <. latest then scan_cell (cx + r) !b;
+                incr b
+              done;
+              incr ring
+            done;
+            Float.min latest (Float.ceil (!z *. 20.) /. 20.)
+          end
+        in
+        let commit_one idx i z =
+          Array.unsafe_set zoom i z;
+          if z <. A.unsafe_get until_arr i then begin
+            let vr = iso_scale /. (2. ** z) *. 1.000001 in
+            A.unsafe_set vis_r2 i (vr *. vr);
+            let px = A.unsafe_get px_arr i and py = A.unsafe_get py_arr i in
+            Flat_grid.push grid_fine next_fine
+              (pack (cell_of cell_fine px) (cell_of cell_fine py))
+              i;
+            if idx < !last_coarse then
+              Flat_grid.push grid_coarse next_coarse
+                (pack (cell_of cell_coarse px) (cell_of cell_coarse py))
+                i
+          end;
+          if idx = !last_coarse then Flat_grid.destroy grid_coarse
+        in
+        (* Once past [!last_coarse], every remaining place only queries [grid_fine] within
+           [fine_limit * 1.000001]. Partition batches into conflict-free spatial cells so
+           non-adjacent places evaluate in parallel while conflicting pairs run sequentially
+           in exact [(priority, -id)] order (bit-exact identical to sequential [isolate]). *)
+        let use_par = Engine_pool.Pool.parallel () && n >= 4096 in
+        let batch_cap = max 512 (32 * max 1 (Engine_pool.Pool.domains ())) in
+        let conflict_cell = fine_limit *. 1.000002 in
+        let seen_cells : unit Int_tbl.t =
+          Int_tbl.create (if use_par then batch_cap * 2 else 0)
+        in
+        let has_conflict =
+          if use_par then Array.make batch_cap false else [||]
+        in
+        let batch_z = if use_par then Array.create_float batch_cap else [||] in
+        let idx = ref 0 in
+        while !idx < n do
+          let cur = !idx in
+          if use_par && cur > !last_coarse && n - cur >= 256 then begin
+            let bn = min batch_cap (n - cur) in
+            Int_tbl.clear seen_cells;
+            let n_indep = ref 0 in
+            for k = 0 to bn - 1 do
+              let i = Int32.to_int (A.unsafe_get order (cur + k)) in
+              let bx = cell_of conflict_cell (A.unsafe_get px_arr i)
+              and by = cell_of conflict_cell (A.unsafe_get py_arr i) in
+              let conflict = ref false in
+              for dx = -1 to 1 do
+                if not !conflict then
+                  for dy = -1 to 1 do
+                    if
+                      (not !conflict)
+                      && Int_tbl.mem seen_cells (pack (bx + dx) (by + dy))
+                    then conflict := true
+                  done
+              done;
+              Array.unsafe_set has_conflict k !conflict;
+              if not !conflict then incr n_indep;
+              Int_tbl.replace seen_cells (pack bx by) ()
+            done;
+            if !n_indep >= 64 then begin
+              Engine_pool.Pool.iter ~n:bn (fun k ->
+                  if not (Array.unsafe_get has_conflict k) then
+                    Array.unsafe_set batch_z k
+                      (compute_one
+                         (Int32.to_int (A.unsafe_get order (cur + k)))));
+              for k = 0 to bn - 1 do
+                let idx_k = cur + k in
+                let i = Int32.to_int (A.unsafe_get order idx_k) in
+                let z =
+                  if Array.unsafe_get has_conflict k then compute_one i
+                  else Array.unsafe_get batch_z k
+                in
+                commit_one idx_k i z
+              done
+            end
+            else
+              for k = 0 to bn - 1 do
+                let idx_k = cur + k in
+                let i = Int32.to_int (A.unsafe_get order idx_k) in
+                commit_one idx_k i (compute_one i)
+              done;
+            idx := cur + bn
+          end
+          else begin
+            let i = Int32.to_int (A.unsafe_get order cur) in
+            commit_one cur i (compute_one i);
+            idx := cur + 1
+          end
+        done;
+        zoom)
+
 let isolate (ps : place_input array) =
+  let module A = Bigarray.Array1 in
+  let module B = Engine_buffer in
   let n = Array.length ps in
-  let order = Array.init n Fun.id in
-  Array.sort
-    (fun i j ->
-      let c = Int.compare ps.(j).priority ps.(i).priority in
-      if c <> 0 then c else Int.compare ps.(i).id ps.(j).id)
-    order;
-  let zoom = Array.make n nan in
-  let px_arr = Array.make n 0. in
-  let py_arr = Array.make n 0. in
-  let until_arr = Array.make n 0. in
-  let vis_r2 = Array.make n 0. in
-  for i = 0 to n - 1 do
-    let p = Array.unsafe_get ps i in
-    Array.unsafe_set px_arr i p.x;
-    Array.unsafe_set py_arr i p.y;
-    Array.unsafe_set until_arr i p.until
-  done;
-  (* Two-level spatial grid of visible done (higher-priority) places: a fine grid
-     (zoom 13, ~1.95 km) for hamlets/neighbourhoods/localities (>90% of places,
-     floor >= 12) and a coarse grid (zoom 9, ~31 km) for wider-radius places.
-     Packed 63-bit int keys + intrusive linked-list buckets avoid tuple/cons allocs;
-     [vis_r2] rejects neighbours whose own visibility radius cannot cover [d] before
-     calling [Float.hypot]/[Float.log2], and concentric ring scanning checks the
-     center cell first so nearby higher-priority places shrink [k] immediately. *)
-  let iso_scale = isolation_px *. pixel0 in
-  let cell_fine = iso_scale /. (2. ** 13.) in
-  let cell_coarse = iso_scale /. (2. ** 9.) in
-  let fine_limit = 2. *. cell_fine in
-  let last_coarse = ref (-1) in
-  for idx = 0 to n - 1 do
-    let p = Array.unsafe_get ps (Array.unsafe_get order idx) in
-    if p.floor <. p.latest && iso_scale /. (2. ** p.floor) >. fine_limit then
-      last_coarse := idx
-  done;
-  let next_fine = Array.make n (-1) in
-  let next_coarse = Array.make n (-1) in
-  let grid_fine : int Int_tbl.t = Int_tbl.create (max 16 (n / 2)) in
-  let grid_coarse : int Int_tbl.t =
-    Int_tbl.create (max 16 (min (n / 8) (!last_coarse + 1)))
-  in
-  let pack cx cy = ((cx + 0x2000_0000) lsl 30) lor (cy + 0x2000_0000) in
-  let cell_of c v = int_of_float (Float.floor (v /. c)) in
-  let push_grid g next k i =
-    match Int_tbl.find_opt g k with
-    | Some head ->
-        Array.unsafe_set next i head;
-        Int_tbl.replace g k i
-    | None -> Int_tbl.add g k i
-  in
-  let compute_one i =
-    let p = Array.unsafe_get ps i in
-    if p.floor >=. p.latest then p.latest
-    else begin
-      let radius = iso_scale /. (2. ** p.floor) in
-      let grid, next, cell =
-        if radius <=. fine_limit then (grid_fine, next_fine, cell_fine)
-        else (grid_coarse, next_coarse, cell_coarse)
-      in
-      let r0 = radius *. 1.000001 in
-      let k = ref (int_of_float (Float.ceil (r0 /. cell))) in
-      let cx = cell_of cell p.x and cy = cell_of cell p.y in
-      let px = p.x and py = p.y and latest = p.latest in
-      let z = ref p.floor in
-      let cur_r2 = ref (r0 *. r0) in
-      let scan_cell a b =
-        match Int_tbl.find_opt grid (pack a b) with
-        | None -> ()
-        | Some head ->
-            let j = ref head in
-            while !j >= 0 && !z <. latest do
-              let jj = !j in
-              let hu = Array.unsafe_get until_arr jj in
-              if hu >. !z then begin
-                let dx = Array.unsafe_get px_arr jj -. px in
-                let dy = Array.unsafe_get py_arr jj -. py in
-                let d2 = (dx *. dx) +. (dy *. dy) in
-                if d2 <=. !cur_r2 && d2 <=. Array.unsafe_get vis_r2 jj then begin
-                  let d = Float.hypot dx dy in
-                  let sep =
-                    if d >. 0. then Float.log2 (iso_scale /. d) else infinity
-                  in
-                  let until = Float.min sep hu in
-                  if Array.unsafe_get zoom jj <. until && until >. !z then begin
-                    z := until;
-                    let r = iso_scale /. (2. ** until) *. 1.000001 in
-                    cur_r2 := r *. r;
-                    let k' = int_of_float (Float.ceil (r /. cell)) in
-                    if k' < !k then k := k'
-                  end
-                end
-              end;
-              j := Array.unsafe_get next jj
-            done
-      in
-      scan_cell cx cy;
-      let ring = ref 1 in
-      while !ring <= !k && !z <. latest do
-        let r = !ring in
-        let a = ref (cx - r) and a_end = cx + r in
-        while !a <= a_end && !z <. latest do
-          scan_cell !a (cy - r);
-          if !z <. latest then scan_cell !a (cy + r);
-          incr a
+  if n = 0 then [||]
+  else
+    let ids = B.create B.int64 n in
+    let prio = B.create B.int64 n in
+    let floor_arr = B.create B.float64 n in
+    let latest_arr = B.create B.float64 n in
+    let until_arr = B.create B.float64 n in
+    let px_arr = B.create B.float64 n in
+    let py_arr = B.create B.float64 n in
+    Fun.protect
+      ~finally:(fun () ->
+        ignore (B.try_destroy ids : bool);
+        ignore (B.try_destroy prio : bool);
+        ignore (B.try_destroy floor_arr : bool);
+        ignore (B.try_destroy latest_arr : bool);
+        ignore (B.try_destroy until_arr : bool);
+        ignore (B.try_destroy px_arr : bool);
+        ignore (B.try_destroy py_arr : bool))
+      (fun () ->
+        for i = 0 to n - 1 do
+          let p = Array.unsafe_get ps i in
+          A.unsafe_set ids i (Int64.of_int p.id);
+          A.unsafe_set prio i (Int64.of_int p.priority);
+          A.unsafe_set floor_arr i p.floor;
+          A.unsafe_set latest_arr i p.latest;
+          A.unsafe_set until_arr i p.until;
+          A.unsafe_set px_arr i p.x;
+          A.unsafe_set py_arr i p.y
         done;
-        let b = ref (cy - r + 1) and b_end = cy + r - 1 in
-        while !b <= b_end && !z <. latest do
-          scan_cell (cx - r) !b;
-          if !z <. latest then scan_cell (cx + r) !b;
-          incr b
-        done;
-        incr ring
-      done;
-      Float.min latest (Float.ceil (!z *. 20.) /. 20.)
-    end
-  in
-  let commit_one idx i z =
-    let p = Array.unsafe_get ps i in
-    Array.unsafe_set zoom i z;
-    if z <. p.until then begin
-      let vr = iso_scale /. (2. ** z) *. 1.000001 in
-      Array.unsafe_set vis_r2 i (vr *. vr);
-      push_grid grid_fine next_fine
-        (pack (cell_of cell_fine p.x) (cell_of cell_fine p.y))
-        i;
-      if idx < !last_coarse then
-        push_grid grid_coarse next_coarse
-          (pack (cell_of cell_coarse p.x) (cell_of cell_coarse p.y))
-          i
-    end;
-    if idx = !last_coarse then Int_tbl.reset grid_coarse
-  in
-  (* Once past [!last_coarse], every remaining place only queries [grid_fine] within
-     [fine_limit * 1.000001]. Partition batches into conflict-free spatial cells so
-     non-adjacent places evaluate in parallel while conflicting pairs run sequentially
-     in exact [(priority, -id)] order (bit-exact identical to sequential [isolate]). *)
-  let use_par = Engine_pool.Pool.parallel () && n >= 4096 in
-  let batch_cap = max 512 (32 * max 1 (Engine_pool.Pool.domains ())) in
-  let conflict_cell = fine_limit *. 1.000002 in
-  let seen_cells : unit Int_tbl.t = Int_tbl.create (if use_par then batch_cap * 2 else 0) in
-  let has_conflict = if use_par then Array.make batch_cap false else [||] in
-  let batch_z = if use_par then Array.create_float batch_cap else [||] in
-  let idx = ref 0 in
-  while !idx < n do
-    let cur = !idx in
-    if use_par && cur > !last_coarse && n - cur >= 256 then begin
-      let bn = min batch_cap (n - cur) in
-      Int_tbl.clear seen_cells;
-      let n_indep = ref 0 in
-      for k = 0 to bn - 1 do
-        let i = Array.unsafe_get order (cur + k) in
-        let bx = cell_of conflict_cell (Array.unsafe_get px_arr i)
-        and by = cell_of conflict_cell (Array.unsafe_get py_arr i) in
-        let conflict = ref false in
-        for dx = -1 to 1 do
-          if not !conflict then
-            for dy = -1 to 1 do
-              if (not !conflict) && Int_tbl.mem seen_cells (pack (bx + dx) (by + dy))
-              then conflict := true
-            done
-        done;
-        Array.unsafe_set has_conflict k !conflict;
-        if not !conflict then incr n_indep;
-        Int_tbl.replace seen_cells (pack bx by) ()
-      done;
-      if !n_indep >= 64 then begin
-        Engine_pool.Pool.iter ~n:bn (fun k ->
-            if not (Array.unsafe_get has_conflict k) then
-              Array.unsafe_set batch_z k
-                (compute_one (Array.unsafe_get order (cur + k))));
-        for k = 0 to bn - 1 do
-          let idx_k = cur + k in
-          let i = Array.unsafe_get order idx_k in
-          let z =
-            if Array.unsafe_get has_conflict k then compute_one i
-            else Array.unsafe_get batch_z k
-          in
-          commit_one idx_k i z
-        done
-      end
-      else
-        for k = 0 to bn - 1 do
-          let idx_k = cur + k in
-          let i = Array.unsafe_get order idx_k in
-          commit_one idx_k i (compute_one i)
-        done;
-      idx := cur + bn
-    end
-    else begin
-      let i = Array.unsafe_get order cur in
-      commit_one cur i (compute_one i);
-      idx := cur + 1
-    end
-  done;
-  zoom
+        isolate_core ~n ~ids ~prio ~floor_arr ~latest_arr ~until_arr ~px_arr
+          ~py_arr)
 
 module Place_row = struct
   let def = Table.define "render_place_row"
@@ -537,19 +709,41 @@ let places (t : Build.tables) =
         and lon_c = c Place_row.lon
         and lat_c = c Place_row.lat in
         let ng = Group.length g in
-        let ps =
-          Array.init ng (fun i ->
-              {
-                id = Slice.get ids i;
-                priority = Slice.get pr i;
-                floor = Slice.get fl i;
-                latest = Slice.get mz i;
-                until = Slice.get xz i;
-                x = float (Slice.get lon_c i) *. unit_m;
-                y = Mercator.y_of_lat (deg (Slice.get lat_c i));
-              })
+        let z =
+          if ng = 0 then [||]
+          else
+            let module A = Bigarray.Array1 in
+            let module B = Engine_buffer in
+            let id_b = B.create B.int64 ng in
+            let pr_b = B.create B.int64 ng in
+            let fl_b = B.create B.float64 ng in
+            let mz_b = B.create B.float64 ng in
+            let xz_b = B.create B.float64 ng in
+            let px_b = B.create B.float64 ng in
+            let py_b = B.create B.float64 ng in
+            Fun.protect
+              ~finally:(fun () ->
+                ignore (B.try_destroy id_b : bool);
+                ignore (B.try_destroy pr_b : bool);
+                ignore (B.try_destroy fl_b : bool);
+                ignore (B.try_destroy mz_b : bool);
+                ignore (B.try_destroy xz_b : bool);
+                ignore (B.try_destroy px_b : bool);
+                ignore (B.try_destroy py_b : bool))
+              (fun () ->
+                for i = 0 to ng - 1 do
+                  A.unsafe_set id_b i (Int64.of_int (Slice.get ids i));
+                  A.unsafe_set pr_b i (Int64.of_int (Slice.get pr i));
+                  A.unsafe_set fl_b i (Slice.get fl i);
+                  A.unsafe_set mz_b i (Slice.get mz i);
+                  A.unsafe_set xz_b i (Slice.get xz i);
+                  A.unsafe_set px_b i (float (Slice.get lon_c i) *. unit_m);
+                  A.unsafe_set py_b i
+                    (Mercator.y_of_lat (deg (Slice.get lat_c i)))
+                done;
+                isolate_core ~n:ng ~ids:id_b ~prio:pr_b ~floor_arr:fl_b
+                  ~latest_arr:mz_b ~until_arr:xz_b ~px_arr:px_b ~py_arr:py_b)
         in
-        let z = isolate ps in
         Record.set_slice_as_list o Isolation.cls cls_c;
         Record.set_slice_as_list o Isolation.priority pr;
         Record.set_float_array o Isolation.min_zoom z;

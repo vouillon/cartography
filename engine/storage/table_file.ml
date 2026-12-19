@@ -148,8 +148,10 @@ let flush_columns w (cols : Column.any array) =
         let (Column.Any c) = prepared.(i) in
         let buf = bufs.(i) in
         Engine_pool.Pool.async_urgent (fun () ->
-            let c = Column.with_dict w.dict c in
-            Column_file.encode_page ~buf c))
+            let c' = Column.with_dict w.dict c in
+            let page = Column_file.encode_page ~buf c' in
+            if c' != c then Column.try_destroy c';
+            page))
   in
   Queue.push (rg, bufs) w.pending;
   w.groups <- w.groups + 1;
@@ -197,7 +199,10 @@ let flush_staged w =
                     (Column.cast ty (Array.unsafe_get cols i))
                     ~pos:p ~len
                 done;
-                Column_file.encode_page ~buf (Column.Builder.finish b)))
+                let col = Column.Builder.finish b in
+                let page = Column_file.encode_page ~buf col in
+                Column.try_destroy col;
+                page))
       in
       Queue.push (rg, bufs) w.pending;
       w.groups <- w.groups + 1;

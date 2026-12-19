@@ -101,7 +101,7 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
       let n = bytes chunk in
       Scratch.force ~site:"parallel group input" scratch n;
       let task =
-        Pool.async (fun () ->
+        Pool.async_urgent (fun () ->
             let out = ref [] in
             let op =
               make ~prime:None
@@ -114,7 +114,11 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
       Queue.push (task, n) in_flight;
       in_flight_bytes := !in_flight_bytes + n;
       let d = Pool.domains () in
-      let max_in_flight = max 2 (2 * d) in
+      let max_in_flight =
+        match Settings.memory () with
+        | Some m when Budget.available () < m / 2 -> max 2 d
+        | _ -> max 2 (2 * d)
+      in
       let mem_floor =
         match Settings.memory () with
         | Some m -> max (1 lsl 20) (min (m / 12) (d * (2 lsl 20)))

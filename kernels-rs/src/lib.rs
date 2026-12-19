@@ -4913,11 +4913,10 @@ pub unsafe extern "C" fn osmk_dict_probe_batch(
         let s = unsafe { src_slice(src_data, src_ends, sc) };
         let s_len = s.len();
         let mut i = ring[k & 15];
-        let mut found = -1i32;
-        loop {
+        let found = loop {
             let c = unsafe { *slots.add(i) };
             if c < 0 {
-                break;
+                break -(i as i32) - 1;
             }
             let cu = c as usize;
             let (ptr, len) = if cu < base_n {
@@ -4939,11 +4938,10 @@ pub unsafe extern "C" fn osmk_dict_probe_batch(
                 (tail_data.wrapping_add(o), e - o)
             };
             if len == s_len && (len == 0 || unsafe { std::slice::from_raw_parts(ptr, len) } == s) {
-                found = c;
-                break;
+                break c;
             }
             i = (i + 1) & mask;
-        }
+        };
         unsafe { *out_codes.add(k) = found };
     }
 }
