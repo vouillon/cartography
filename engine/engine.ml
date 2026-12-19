@@ -192,6 +192,10 @@ module Record = struct
 
   let set r e v = P.Expr.record_set_some r e v
   let set_opt r e v = P.Expr.record_set r e v
+  let set_int r e v = P.Expr.record_set_int r e v
+  let set_bool r e v = P.Expr.record_set_bool r e v
+  let set_float r e v = P.Expr.record_set_float r e v
+  let set_string r e v = P.Expr.record_set_string r e v
   let set_int_array r e arr = P.Expr.record_set_int_array r e arr
 
   let set_int_subarray r e arr pos len =
@@ -441,9 +445,14 @@ module Row = struct
 end
 
 module Rows = struct
-  type t = (P.Expr.record_out -> unit) -> unit
+  type t = P.Logical.row_emitter
 
-  let add (t : t) f = t f
+  let[@inline] record (t : t) = t.record
+  let[@inline] commit (t : t) = t.commit ()
+
+  let[@inline] add (t : t) f =
+    f t.record;
+    t.commit ()
 end
 
 module Q = struct
@@ -575,13 +584,14 @@ module Q = struct
                 if len > !n then n := len
               end
             done;
+            let r = emit.P.Logical.record in
             for k = 0 to !n - 1 do
-              emit (fun (r : P.Expr.record_out) ->
-                  for j = 0 to ncols - 1 do
-                    if k < Array.unsafe_get lens j then
-                      let _, _, set_elt = Array.unsafe_get cols j in
-                      set_elt r j (Array.unsafe_get los j + k)
-                  done)
+              for j = 0 to ncols - 1 do
+                if k < Array.unsafe_get lens j then
+                  let _, _, set_elt = Array.unsafe_get cols j in
+                  set_elt r j (Array.unsafe_get los j + k)
+              done;
+              emit.commit ()
             done)
         q
     in

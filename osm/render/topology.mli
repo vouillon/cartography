@@ -135,6 +135,15 @@ val valid_on_grid : ring array -> bool
     grid. A ring cleaned to fewer than 3 vertices or to no area is left out (the
     tiers drop it): not an error. *)
 
+val valid_on_grid_clean_defects : int array -> int array -> bool
+(** Grid-defect check for a single already-clean ring that failed the fast
+    non-self-intersecting test (avoids re-running {!is_clean_ring} and
+    {!Spatial_geom.Predicates.ring_self_intersects_arrays}). *)
+
+val valid_on_grid_unclean : int array -> int array -> bool
+(** Grid-validity check for a single ring already known to fail
+    {!is_clean_ring}. *)
+
 (** {1 Repairing a simplified polygon}
 
     A polygon simplified ring by ring (Douglas–Peucker) can come out invalid

@@ -450,6 +450,11 @@ module Record : sig
   val set_opt : t -> 'a E.t -> 'a option -> unit
   (** [None] is null. *)
 
+  val set_int : t -> int E.t -> int -> unit
+  val set_bool : t -> bool E.t -> bool -> unit
+  val set_float : t -> float E.t -> float -> unit
+  val set_string : t -> string E.t -> string -> unit
+
   val set_int_array : t -> int list E.t -> int array -> unit
 
   val set_int_subarray : t -> int list E.t -> int array -> int -> int -> unit
@@ -819,6 +824,13 @@ module Rows : sig
   val add : t -> (Record.t -> unit) -> unit
   (** [add out (fun r -> Record.set r Out.c v; ...)] emits one output row, its
       outputs set with {!Record.set} (outputs not set are null). *)
+
+  val record : t -> Record.t
+  (** Direct handle to the staging output record for zero-closure emission:
+      populate fields with {!Record} setters and finalize with {!commit}. *)
+
+  val commit : t -> unit
+  (** Emits the row currently staged in {!record} and resets its field tags. *)
 end
 
 (** Queries. *)

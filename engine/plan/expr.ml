@@ -404,6 +404,42 @@ let record_set_some : type a. record_out -> a t -> a -> unit =
                 out.out_name name (Type.to_string declared) (Type.to_string ty)
           | Some Equal -> write_val out k ty v))
 
+let record_set_int (out : record_out) (e : int t) (v : int) =
+  match e with
+  | Column c
+    when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
+      let idx = c.index in
+      Array.unsafe_set out.int_vals idx v;
+      Array.unsafe_set out.tags idx 1
+  | _ -> record_set_some out e v
+
+let record_set_bool (out : record_out) (e : bool t) (v : bool) =
+  match e with
+  | Column c
+    when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
+      let idx = c.index in
+      Array.unsafe_set out.int_vals idx (Bool.to_int v);
+      Array.unsafe_set out.tags idx 3
+  | _ -> record_set_some out e v
+
+let record_set_float (out : record_out) (e : float t) (v : float) =
+  match e with
+  | Column c
+    when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
+      let idx = c.index in
+      Array.unsafe_set out.float_vals idx v;
+      Array.unsafe_set out.tags idx 2
+  | _ -> record_set_some out e v
+
+let record_set_string (out : record_out) (e : string t) (v : string) =
+  match e with
+  | Column c
+    when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
+      let idx = c.index in
+      Array.unsafe_set out.str_vals idx v;
+      Array.unsafe_set out.tags idx 4
+  | _ -> record_set_some out e v
+
 let record_set : type a. record_out -> a t -> a option -> unit =
  fun out e v ->
   match e with

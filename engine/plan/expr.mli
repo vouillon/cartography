@@ -175,6 +175,11 @@ val clear_record_out_refs : record_out -> unit
 val record_set_some : record_out -> 'a t -> 'a -> unit
 (** Like {!record_set} with [Some v], avoiding an option allocation. *)
 
+val record_set_int : record_out -> int t -> int -> unit
+val record_set_bool : record_out -> bool t -> bool -> unit
+val record_set_float : record_out -> float t -> float -> unit
+val record_set_string : record_out -> string t -> string -> unit
+
 val record_set : record_out -> 'a t -> 'a option -> unit
 (** Sets a field, given by a descriptor of the output declaration or by
     [col ~ty "name"]; [None] makes it null.

@@ -85,7 +85,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
   let arr_len = r.arr_len in
   let slice_cols = r.slice_cols in
   let slice_rows = r.slice_rows in
-  let sources = Array.make batch_size 0 in
+  let sources = if npass > 0 then Array.make batch_size 0 else [||] in
   let ordinals = if ordinal then Array.make batch_size 0 else [||] in
   let caches = Array.init nkept (fun _ -> Any_cache (make_cache ())) in
   let est_cap = ref 64 in
@@ -177,9 +177,8 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
         end
       in
       let cur_row = ref 0 and cur_rank = ref 0 in
-      let emit set =
+      let commit () =
         if !count = 0 then init_builders ();
-        set r;
         let ws = !writers in
         for j = 0 to nkept - 1 do
           match Array.unsafe_get ws j with
@@ -235,20 +234,26 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
               else assert false
           | W_other fallback -> fallback ()
         done;
-        let c = !count and i = !cur_row in
-        if c = 0 then first_src := i
-        else if i <> !first_src + c then contig := false;
-        Array.unsafe_set sources c i;
-        if ordinal then Array.unsafe_set ordinals c !cur_rank;
-        incr cur_rank;
+        let c = !count in
+        if npass > 0 then begin
+          let i = !cur_row in
+          if c = 0 then first_src := i
+          else if i <> !first_src + c then contig := false;
+          Array.unsafe_set sources c i
+        end;
+        if ordinal then begin
+          Array.unsafe_set ordinals c !cur_rank;
+          incr cur_rank
+        end;
         count := c + 1;
         if c + 1 >= batch_size then flush ()
       in
+      let emitter = { Logical.record = r; commit } in
       Expr.reset_record_out r;
       for i = 0 to n - 1 do
         cur_row := i;
         cur_rank := 0;
-        call i emit
+        call i emitter
       done;
       flush ();
       Array.iter clear_cache caches;

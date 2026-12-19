@@ -4,7 +4,12 @@
 
 type join_kind = Inner | Left | Semi | Anti
 
-type row_fn = Batch.t -> int -> ((Expr.record_out -> unit) -> unit) -> unit
+type row_emitter = {
+  record : Expr.record_out;
+  commit : unit -> unit;
+}
+
+type row_fn = Batch.t -> int -> row_emitter -> unit
 (** A row function at run time: given a batch of the evaluated inputs (no
     selection) and a row, calls its last argument once per output row, with a
     setter of that row's outputs. *)

@@ -614,6 +614,17 @@ external rust_project_y_tagged : int array -> int array -> unit
   = "caml_osmg_project_y_tagged"
 [@@noalloc]
 
+external rust_project_y_tagged_n :
+  int array -> int array -> (int[@untagged]) -> unit
+  = "caml_osmg_project_y_tagged_n_byte" "caml_osmg_project_y_tagged_n"
+[@@noalloc]
+
+let simplify_py_key = Domain.DLS.new_key (fun () -> ref (Array.make 64 0))
+
+let shatter_builder_key = Domain.DLS.new_key Geom.Builder.create
+
+let const_poly2 = [| 0; 1 |]
+
 external rust_unproj_y_tagged : int array -> int array -> unit
   = "caml_osmg_unproj_y_tagged"
 [@@noalloc]
@@ -1105,22 +1116,23 @@ let simplify_polygon ?on_grid ?on_clean_grid (t : topo_stats) ~cls ~tolerance xs
               let lon, lat = Array.unsafe_get rings1 0 in
               let gx, gy = to_grid lon lat in
               let n = Array.length gx in
-              if
-                n >= 3
-                && Topology.is_clean_ring gx gy
-                && ring_area2 gx gy 0 n <> 0
-                && (n = 3
-                   ||
-                   match
-                     Spatial_geom.Predicates.ring_self_intersects_arrays gx gy n
-                   with
-                   | Some false -> true
-                   | _ -> false)
-              then begin
-                (match on_clean_grid with Some cb -> cb gx gy | None -> ());
-                true
-              end
-              else Topology.valid_on_grid [| (gx, gy) |]
+              if Topology.is_clean_ring gx gy then
+                if
+                  n >= 3
+                  && ring_area2 gx gy 0 n <> 0
+                  && (n = 3
+                     ||
+                     match
+                       Spatial_geom.Predicates.ring_self_intersects_arrays gx gy n
+                     with
+                     | Some false -> true
+                     | _ -> false)
+                then begin
+                  (match on_clean_grid with Some cb -> cb gx gy | None -> ());
+                  true
+                end
+                else Topology.valid_on_grid_clean_defects gx gy
+              else Topology.valid_on_grid_unclean gx gy
             end
             else
               Topology.valid_on_grid
@@ -1176,8 +1188,24 @@ let simplify_fixes ?on_grid ?on_clean_grid ?topo ~tolerance ~snap
     ((closed, xs, ys, parts, polygons) : shape) :
     (shape * (int * (unit -> Topology.ring array option)) list) option =
   let n_all = Array.length ys in
-  let py = Array.make n_all 0 in
-  rust_project_y_tagged ys py;
+  let py =
+    if n_all <= 65_536 then begin
+      let r = Domain.DLS.get simplify_py_key in
+      let cur = !r in
+      if Array.length cur >= n_all then cur
+      else begin
+        let next =
+          Array.make
+            (max 64 (min 65_536 (max n_all (2 * Array.length cur))))
+            0
+        in
+        r := next;
+        next
+      end
+    end
+    else Array.make n_all 0
+  in
+  rust_project_y_tagged_n ys py n_all;
   let part a e ~ring =
     simplify_part_sub ~tolerance ~snap ~ring xs py ~off:a ~len:(e - a)
   in
@@ -1528,7 +1556,11 @@ let shatter_lines_arrays ~cell ~ox ~oy ~i0 ~i1 ~j0 ~j1 closed xs ys parts =
   let range cell a b lo hi =
     (max lo (floor_div (a - 1) cell), min hi (floor_div b cell))
   in
-  let b = Geom.Builder.create () in
+  let b =
+    if Array.length xs <= 65_536 then Domain.DLS.get shatter_builder_key
+    else Geom.Builder.create ()
+  in
+  Geom.Builder.clear b;
   let emit_cell key segs_rev =
     let i = i0 + (key mod width) and j = j0 + (key / width) in
     let r =
@@ -1640,7 +1672,11 @@ let shatter_full ~cell ?(ox = 0) ?(oy = 0) ~outline_only
     let np = Geom.Multi_polygon.num_polygons mp in
     let nj = j1 - j0 + 1 and ni = i1 - i0 + 1 in
     let pieces = Array.make_matrix nj ni None in
-    let b = Geom.Builder.create () in
+    let b =
+      if Array.length xs <= 65_536 then Domain.DLS.get shatter_builder_key
+      else Geom.Builder.create ()
+    in
+    Geom.Builder.clear b;
     if np = 1 then begin
       let poly0 = Geom.Multi_polygon.polygon mp 0 in
       let src0 = [| 0 |] in
@@ -3269,7 +3305,6 @@ let transformed ?grid stats tier q =
                          if res land 1 = 0 then false
                          else begin
                            let n = res lsr 3 in
-                           let clean = (res lsr 2) land 1 <> 0 in
                            let undecided = (res lsr 1) land 1 <> 0 in
                            if not closed then begin
                              s.line_parts.(cls) <- s.line_parts.(cls) + 1;
@@ -3293,23 +3328,25 @@ let transformed ?grid stats tier q =
                            and y1 = Slice.Int.get max_lat_v row in
                            let h = box_key x0 y0 x1 y1 in
                            Array.unsafe_set st.l_part2 1 n;
-                           Rows.add out (fun o ->
-                               Record.set o Piece.piece 0;
-                               Record.set o Piece.closed closed;
-                               Record.set_int_subarray o Piece.lons gx 0 n;
-                               Record.set_int_subarray o Piece.lats gy 0 n;
-                               if clean then
-                                 Record.copy_from o Piece.parts parts_c row
-                               else
-                                 Record.set_int_subarray o Piece.parts
-                                   st.l_part2 0 2;
-                               Record.copy_from o Piece.polygons polygons_c row;
-                               Record.set o Piece.min_lon x0;
-                               Record.set o Piece.min_lat y0;
-                               Record.set o Piece.max_lon x1;
-                               Record.set o Piece.max_lat y1;
-                               Record.set o Piece.hilbert h;
-                               Record.set_int_array o Piece.fallback empty_ints);
+                           let o = Rows.record out in
+                           Record.set_int o Piece.piece 0;
+                           Record.set_bool o Piece.closed closed;
+                           Record.set_int_subarray o Piece.lons gx 0 n;
+                           Record.set_int_subarray o Piece.lats gy 0 n;
+                           Record.set_int_subarray o Piece.parts st.l_part2 0 2;
+                           if closed then
+                             Record.set_int_subarray o Piece.polygons
+                               const_poly2 0 2
+                           else
+                             Record.copy_from o Piece.polygons polygons_c row;
+                           Record.set_int o Piece.min_lon x0;
+                           Record.set_int o Piece.min_lat y0;
+                           Record.set_int o Piece.max_lon x1;
+                           Record.set_int o Piece.max_lat y1;
+                           Record.set_int o Piece.hilbert h;
+                           Record.set_int_subarray o Piece.fallback empty_ints 0
+                             0;
+                           Rows.commit out;
                            true
                          end
                      | _ ->
@@ -3362,25 +3399,22 @@ let transformed ?grid stats tier q =
                              and y1 = Slice.Int.get max_lat_v row in
                              let h = box_key x0 y0 x1 y1 in
                              Array.unsafe_set st.l_part2 1 n;
-                             Rows.add out (fun o ->
-                                 Record.set o Piece.piece 0;
-                                 Record.set o Piece.closed false;
-                                 Record.set_int_subarray o Piece.lons gx 0 n;
-                                 Record.set_int_subarray o Piece.lats gy 0 n;
-                                 if clean then
-                                   Record.copy_from o Piece.parts parts_c row
-                                 else
-                                   Record.set_int_subarray o Piece.parts
-                                     st.l_part2 0 2;
-                                 Record.copy_from o Piece.polygons polygons_c
-                                   row;
-                                 Record.set o Piece.min_lon x0;
-                                 Record.set o Piece.min_lat y0;
-                                 Record.set o Piece.max_lon x1;
-                                 Record.set o Piece.max_lat y1;
-                                 Record.set o Piece.hilbert h;
-                                 Record.set_int_array o Piece.fallback
-                                   empty_ints);
+                             let o = Rows.record out in
+                             Record.set_int o Piece.piece 0;
+                             Record.set_bool o Piece.closed false;
+                             Record.set_int_subarray o Piece.lons gx 0 n;
+                             Record.set_int_subarray o Piece.lats gy 0 n;
+                             Record.set_int_subarray o Piece.parts st.l_part2 0
+                               2;
+                             Record.copy_from o Piece.polygons polygons_c row;
+                             Record.set_int o Piece.min_lon x0;
+                             Record.set_int o Piece.min_lat y0;
+                             Record.set_int o Piece.max_lon x1;
+                             Record.set_int o Piece.max_lat y1;
+                             Record.set_int o Piece.hilbert h;
+                             Record.set_int_subarray o Piece.fallback empty_ints
+                               0 0;
+                             Rows.commit out;
                              true
                            end
                            else false
@@ -3446,25 +3480,23 @@ let transformed ?grid stats tier q =
                                and y1 = Slice.Int.get max_lat_v row in
                                let h = box_key x0 y0 x1 y1 in
                                Array.unsafe_set st.l_part2 1 n;
-                               Rows.add out (fun o ->
-                                   Record.set o Piece.piece 0;
-                                   Record.set o Piece.closed true;
-                                   Record.set_int_subarray o Piece.lons kx 0 n;
-                                   Record.set_int_subarray o Piece.lats ky 0 n;
-                                   if clean then
-                                     Record.copy_from o Piece.parts parts_c row
-                                   else
-                                     Record.set_int_subarray o Piece.parts
-                                       st.l_part2 0 2;
-                                   Record.copy_from o Piece.polygons polygons_c
-                                     row;
-                                   Record.set o Piece.min_lon x0;
-                                   Record.set o Piece.min_lat y0;
-                                   Record.set o Piece.max_lon x1;
-                                   Record.set o Piece.max_lat y1;
-                                   Record.set o Piece.hilbert h;
-                                   Record.set_int_array o Piece.fallback
-                                     empty_ints);
+                               let o = Rows.record out in
+                               Record.set_int o Piece.piece 0;
+                               Record.set_bool o Piece.closed true;
+                               Record.set_int_subarray o Piece.lons kx 0 n;
+                               Record.set_int_subarray o Piece.lats ky 0 n;
+                               Record.set_int_subarray o Piece.parts st.l_part2
+                                 0 2;
+                               Record.set_int_subarray o Piece.polygons
+                                 const_poly2 0 2;
+                               Record.set_int o Piece.min_lon x0;
+                               Record.set_int o Piece.min_lat y0;
+                               Record.set_int o Piece.max_lon x1;
+                               Record.set_int o Piece.max_lat y1;
+                               Record.set_int o Piece.hilbert h;
+                               Record.set_int_subarray o Piece.fallback
+                                 empty_ints 0 0;
+                               Rows.commit out;
                                true
                              end
                              else false
@@ -3519,19 +3551,20 @@ let transformed ?grid stats tier q =
                                lat_of_grid g y1 )
                          in
                          let h = box_key x0 y0 x1 y1 in
-                         Rows.add out (fun o ->
-                             Record.set o Piece.piece piece;
-                             Record.set o Piece.closed closed;
-                             Record.set_int_array o Piece.lons xs';
-                             Record.set_int_array o Piece.lats ys;
-                             Record.set_int_array o Piece.parts parts;
-                             Record.set_int_array o Piece.polygons polygons;
-                             Record.set o Piece.min_lon x0;
-                             Record.set o Piece.min_lat y0;
-                             Record.set o Piece.max_lon x1;
-                             Record.set o Piece.max_lat y1;
-                             Record.set o Piece.hilbert h;
-                             Record.set_int_array o Piece.fallback fallback))
+                         let o = Rows.record out in
+                         Record.set_int o Piece.piece piece;
+                         Record.set_bool o Piece.closed closed;
+                         Record.set_int_array o Piece.lons xs';
+                         Record.set_int_array o Piece.lats ys;
+                         Record.set_int_array o Piece.parts parts;
+                         Record.set_int_array o Piece.polygons polygons;
+                         Record.set_int o Piece.min_lon x0;
+                         Record.set_int o Piece.min_lat y0;
+                         Record.set_int o Piece.max_lon x1;
+                         Record.set_int o Piece.max_lat y1;
+                         Record.set_int o Piece.hilbert h;
+                         Record.set_int_array o Piece.fallback fallback;
+                         Rows.commit out)
                        pieces
                    end
                  end
@@ -3579,26 +3612,27 @@ let transformed ?grid stats tier q =
                    st.l_class_vertices.(cls) <-
                      st.l_class_vertices.(cls) + nv_out;
                    let h = box_key x0 y0 x1 y1 in
-                   Rows.add out (fun o ->
-                       Record.set o Piece.piece 0;
-                       Record.set o Piece.closed closed;
-                       (match merged with
-                       | None ->
-                           Record.copy_from o Piece.lons lons_c row;
-                           Record.copy_from o Piece.lats lats_c row;
-                           Record.copy_from o Piece.parts parts_c row;
-                           Record.copy_from o Piece.polygons polygons_c row
-                       | Some (_, xs, ys, parts, polygons) ->
-                           Record.set_int_array o Piece.lons xs;
-                           Record.set_int_array o Piece.lats ys;
-                           Record.set_int_array o Piece.parts parts;
-                           Record.set_int_array o Piece.polygons polygons);
-                       Record.set o Piece.min_lon x0;
-                       Record.set o Piece.min_lat y0;
-                       Record.set o Piece.max_lon x1;
-                       Record.set o Piece.max_lat y1;
-                       Record.set o Piece.hilbert h;
-                       Record.set_int_array o Piece.fallback empty_ints)
+                   let o = Rows.record out in
+                   Record.set_int o Piece.piece 0;
+                   Record.set_bool o Piece.closed closed;
+                   (match merged with
+                   | None ->
+                       Record.copy_from o Piece.lons lons_c row;
+                       Record.copy_from o Piece.lats lats_c row;
+                       Record.copy_from o Piece.parts parts_c row;
+                       Record.copy_from o Piece.polygons polygons_c row
+                   | Some (_, xs, ys, parts, polygons) ->
+                       Record.set_int_array o Piece.lons xs;
+                       Record.set_int_array o Piece.lats ys;
+                       Record.set_int_array o Piece.parts parts;
+                       Record.set_int_array o Piece.polygons polygons);
+                   Record.set_int o Piece.min_lon x0;
+                   Record.set_int o Piece.min_lat y0;
+                   Record.set_int o Piece.max_lon x1;
+                   Record.set_int o Piece.max_lat y1;
+                   Record.set_int o Piece.hilbert h;
+                   Record.set_int_subarray o Piece.fallback empty_ints 0 0;
+                   Rows.commit out
                  end
                  else begin
                    let xs = Slice.get_int_array lons_c row in
@@ -3630,19 +3664,20 @@ let transformed ?grid stats tier q =
                            st.l_class_vertices.(cls) + nv;
                          let x0, y0, x1, y1 = bounds xs' ys in
                          let h = box_key x0 y0 x1 y1 in
-                         Rows.add out (fun o ->
-                             Record.set o Piece.piece piece;
-                             Record.set o Piece.closed closed;
-                             Record.set_int_array o Piece.lons xs';
-                             Record.set_int_array o Piece.lats ys;
-                             Record.set_int_array o Piece.parts parts;
-                             Record.set_int_array o Piece.polygons polygons;
-                             Record.set o Piece.min_lon x0;
-                             Record.set o Piece.min_lat y0;
-                             Record.set o Piece.max_lon x1;
-                             Record.set o Piece.max_lat y1;
-                             Record.set o Piece.hilbert h;
-                             Record.set_int_array o Piece.fallback empty_ints))
+                         let o = Rows.record out in
+                         Record.set_int o Piece.piece piece;
+                         Record.set_bool o Piece.closed closed;
+                         Record.set_int_array o Piece.lons xs';
+                         Record.set_int_array o Piece.lats ys;
+                         Record.set_int_array o Piece.parts parts;
+                         Record.set_int_array o Piece.polygons polygons;
+                         Record.set_int o Piece.min_lon x0;
+                         Record.set_int o Piece.min_lat y0;
+                         Record.set_int o Piece.max_lon x1;
+                         Record.set_int o Piece.max_lat y1;
+                         Record.set_int o Piece.hilbert h;
+                         Record.set_int_subarray o Piece.fallback empty_ints 0 0;
+                         Rows.commit out)
                        pieces
                    end
                  end
@@ -3683,19 +3718,20 @@ let transformed ?grid stats tier q =
                            st.l_class_vertices.(cls) + nv;
                          let x0, y0, x1, y1 = bounds xs' ys in
                          let h = box_key x0 y0 x1 y1 in
-                         Rows.add out (fun o ->
-                             Record.set o Piece.piece piece;
-                             Record.set o Piece.closed closed;
-                             Record.set_int_array o Piece.lons xs';
-                             Record.set_int_array o Piece.lats ys;
-                             Record.set_int_array o Piece.parts parts;
-                             Record.set_int_array o Piece.polygons polygons;
-                             Record.set o Piece.min_lon x0;
-                             Record.set o Piece.min_lat y0;
-                             Record.set o Piece.max_lon x1;
-                             Record.set o Piece.max_lat y1;
-                             Record.set o Piece.hilbert h;
-                             Record.set_int_array o Piece.fallback empty_ints))
+                         let o = Rows.record out in
+                         Record.set_int o Piece.piece piece;
+                         Record.set_bool o Piece.closed closed;
+                         Record.set_int_array o Piece.lons xs';
+                         Record.set_int_array o Piece.lats ys;
+                         Record.set_int_array o Piece.parts parts;
+                         Record.set_int_array o Piece.polygons polygons;
+                         Record.set_int o Piece.min_lon x0;
+                         Record.set_int o Piece.min_lat y0;
+                         Record.set_int o Piece.max_lon x1;
+                         Record.set_int o Piece.max_lat y1;
+                         Record.set_int o Piece.hilbert h;
+                         Record.set_int_subarray o Piece.fallback empty_ints 0 0;
+                         Rows.commit out)
                        pieces
                    end
                  end

@@ -968,54 +968,57 @@ let cleaned (rings : ring array) =
   in
   (xs, ys, idx)
 
+let valid_on_grid_clean_defects rx ry =
+  let n = Array.length rx in
+  let exception Invalid in
+  let idx = [| Array.init n Fun.id |] in
+  try
+    grid_defects rx ry idx (function
+      | Contact _ | Degenerate _ -> ()
+      | _ -> raise Invalid);
+    true
+  with Invalid -> false
+
+let valid_on_grid_unclean rx ry =
+  let kept = clean rx ry in
+  let m = Array.length kept in
+  let kx =
+    Array.init m (fun i -> Array.unsafe_get rx (Array.unsafe_get kept i))
+  in
+  let ky =
+    Array.init m (fun i -> Array.unsafe_get ry (Array.unsafe_get kept i))
+  in
+  if
+    m >= 3
+    &&
+    match Pr.ring_self_intersects_arrays kx ky m with
+    | Some false -> true
+    | _ -> false
+  then true
+  else
+    let exception Invalid in
+    try
+      grid_defects rx ry [| kept |] (function
+        | Contact _ | Degenerate _ -> ()
+        | _ -> raise Invalid);
+      true
+    with Invalid -> false
+
 let valid_on_grid (rings : ring array) =
   (* Zero-allocation fast path for single-ring polygons (99%+ of calls). *)
   if Array.length rings = 1 then begin
     let rx, ry = Array.unsafe_get rings 0 in
     let n = Array.length rx in
     if is_clean_ring rx ry then
-      begin if
+      if
         n >= 3
         &&
         match Pr.ring_self_intersects_arrays rx ry n with
         | Some false -> true
         | _ -> false
       then true
-      else
-        let exception Invalid in
-        let idx = [| Array.init n Fun.id |] in
-        try
-          grid_defects rx ry idx (function
-            | Contact _ | Degenerate _ -> ()
-            | _ -> raise Invalid);
-          true
-        with Invalid -> false
-      end
-    else begin
-      let kept = clean rx ry in
-      let m = Array.length kept in
-      let kx =
-        Array.init m (fun i -> Array.unsafe_get rx (Array.unsafe_get kept i))
-      in
-      let ky =
-        Array.init m (fun i -> Array.unsafe_get ry (Array.unsafe_get kept i))
-      in
-      if
-        m >= 3
-        &&
-        match Pr.ring_self_intersects_arrays kx ky m with
-        | Some false -> true
-        | _ -> false
-      then true
-      else
-        let exception Invalid in
-        try
-          grid_defects rx ry [| kept |] (function
-            | Contact _ | Degenerate _ -> ()
-            | _ -> raise Invalid);
-          true
-        with Invalid -> false
-    end
+      else valid_on_grid_clean_defects rx ry
+    else valid_on_grid_unclean rx ry
   end
   else begin
     let xs, ys, idx = cleaned rings in

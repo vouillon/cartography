@@ -173,15 +173,16 @@ let polygon_classes_and_centres t =
            end;
            if maybe_poi row then flags := !flags lor poly_flag_maybe_poi;
            let packed = code lor !flags in
-           Rows.add out (fun o ->
-               Record.set o Cls_centre.cls packed;
-               if c >= 0 && Style.has_fill c && not (Slice.Int.is_null x0_v row)
-               then begin
-                 Record.set o Cls_centre.lon
-                   ((Slice.Int.get x0_v row + Slice.Int.get x1_v row) / 2);
-                 Record.set o Cls_centre.lat
-                   ((Slice.Int.get y0_v row + Slice.Int.get y1_v row) / 2)
-               end))
+           let o = Rows.record out in
+           Record.set_int o Cls_centre.cls packed;
+           if c >= 0 && Style.has_fill c && not (Slice.Int.is_null x0_v row) then
+             begin
+             Record.set_int o Cls_centre.lon
+               ((Slice.Int.get x0_v row + Slice.Int.get x1_v row) / 2);
+             Record.set_int o Cls_centre.lat
+               ((Slice.Int.get y0_v row + Slice.Int.get y1_v row) / 2)
+           end;
+           Rows.commit out)
   |> Q.select [ Cls_centre.cls; Cls_centre.lon; Cls_centre.lat ]
 
 (* The centres of the filled areas (streaming; [geometry/polygons] has one row per

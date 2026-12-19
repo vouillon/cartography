@@ -154,17 +154,18 @@ end
 
 let emit out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id ~lons
     ~lats =
-  Rows.add out (fun o ->
-      Record.set o Label.cls cls;
-      Record.set o Label.priority priority;
-      Record.set o Label.min_zoom min_zoom;
-      Record.set o Label.max_zoom max_zoom;
-      Record.set o Label.text text;
-      Record.set o Label.osm_type osm_type;
-      Record.set o Label.osm_id osm_id;
-      Record.set_int_array o Label.lons lons;
-      Record.set_int_array o Label.lats lats;
-      Record.set o Label.hilbert (hilbert_of lons lats))
+  let o = Rows.record out in
+  Record.set_int o Label.cls cls;
+  Record.set_int o Label.priority priority;
+  Record.set_float o Label.min_zoom min_zoom;
+  Record.set_float o Label.max_zoom max_zoom;
+  Record.set_string o Label.text text;
+  Record.set_int o Label.osm_type osm_type;
+  Record.set_int o Label.osm_id osm_id;
+  Record.set_int_array o Label.lons lons;
+  Record.set_int_array o Label.lats lats;
+  Record.set_int o Label.hilbert (hilbert_of lons lats);
+  Rows.commit out
 
 let emit_point out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id
     ~lon ~lat =
@@ -1579,10 +1580,11 @@ let build ?path ?where ?(also = []) db labels ~index (tr : Tiers.tier) =
                      let x0, y0, x1, y1 = bounds_slice lons_v lats_v row in
                      Tiers.box_key x0 y0 x1 y1
                  in
-                 Rows.add out (fun o ->
-                     Record.copy_from o Tier_label.lons lons_c row;
-                     Record.copy_from o Tier_label.lats lats_c row;
-                     Record.set o Tier_label.hilbert key)
+                 let o = Rows.record out in
+                 Record.copy_from o Tier_label.lons lons_c row;
+                 Record.copy_from o Tier_label.lats lats_c row;
+                 Record.set_int o Tier_label.hilbert key;
+                 Rows.commit out
              | Line ->
                  let sc = Domain.DLS.get area_scratch_key in
                  let px_in, n_in = copy_int_list_into lons_v row sc.px in
@@ -1593,11 +1595,12 @@ let build ?path ?where ?(also = []) db labels ~index (tr : Tiers.tier) =
                  List.iter
                    (fun (xs, ys) ->
                      let x0, y0, x1, y1 = bounds xs ys in
-                     Rows.add out (fun o ->
-                         Record.set_int_array o Tier_label.lons xs;
-                         Record.set_int_array o Tier_label.lats ys;
-                         Record.set o Tier_label.hilbert
-                           (Tiers.box_key x0 y0 x1 y1)))
+                     let o = Rows.record out in
+                     Record.set_int_array o Tier_label.lons xs;
+                     Record.set_int_array o Tier_label.lats ys;
+                     Record.set_int o Tier_label.hilbert
+                       (Tiers.box_key x0 y0 x1 y1);
+                     Rows.commit out)
                    (tier_pieces_line_n tr ~cls ~text:(Slice.get text_c row)
                       px_in lats_in n_in))
     |> Q.select
