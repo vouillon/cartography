@@ -292,6 +292,7 @@ let cleanup t =
   List.iter (fun f -> try f () with _ -> ()) (List.rev cleanups);
   close_all_writers t;
   Budget.release (Atomic.exchange t.reserved 0);
+  Engine_buffer.trim_cache ();
   Mutex.protect t.lock (fun () ->
       (try Option.iter remove_tree t.dir
        with Unix.Unix_error _ | Sys_error _ -> ());

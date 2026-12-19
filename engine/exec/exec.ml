@@ -280,8 +280,10 @@ let parallel_chunks ?(finish_piece = false) ~batch_size ~scratch ~preds table
           let allowance = max (m / 8) (min (m / 3) (avail / 2)) in
           max 1 (min budget_max_window (allowance / !est_chunk))
   in
-  Engine_pool.Pool.map_ordered ~n:(Array.length chunks) ~window_fn
+  let nk = Array.length chunks in
+  Engine_pool.Pool.map_ordered ~n:nk ~window_fn
     (fun k ->
+      if k + 2 < nk then Table.advise_chunk ~columns table chunks.(k + 2);
       let cols = Table.read_chunk ~columns table chunks.(k) in
       let in_bytes = Store.columns_bytes cols in
       let n = if Array.length cols = 0 then 0 else column_length cols.(0) in

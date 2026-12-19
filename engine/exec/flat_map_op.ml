@@ -34,6 +34,17 @@ let[@inline always] add_from_cached (type a) (ty : a Type.t) (bld : a Builder.t)
   in
   Builder.add_from bld col (Array.unsafe_get slice_rows k)
 
+type active_builders = {
+  mutable builders : Builder.any array;
+  mutable w_int_b : int Builder.t array;
+  mutable w_bool_b : bool Builder.t array;
+  mutable w_il_b : int list Builder.t array;
+  mutable w_il_fb : (unit -> unit) array;
+  mutable w_flt_b : float Builder.t array;
+  mutable w_str_b : string Builder.t array;
+  mutable w_other : (unit -> unit) array;
+}
+
 let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
     ~origin (f : Logical.row_fn) (sink : Sink.t) =
   let kept = Array.of_list kept and passthrough = Array.of_list passthrough in
@@ -146,14 +157,18 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
         }
       in
       let call = f args in
-      let builders = ref [||] in
-      let w_int_b : int Builder.t array ref = ref [||] in
-      let w_bool_b : bool Builder.t array ref = ref [||] in
-      let w_il_b : int list Builder.t array ref = ref [||] in
-      let w_il_fb : (unit -> unit) array ref = ref [||] in
-      let w_flt_b : float Builder.t array ref = ref [||] in
-      let w_str_b : string Builder.t array ref = ref [||] in
-      let w_other : (unit -> unit) array ref = ref [||] in
+      let ab =
+        {
+          builders = [||];
+          w_int_b = [||];
+          w_bool_b = [||];
+          w_il_b = [||];
+          w_il_fb = [||];
+          w_flt_b = [||];
+          w_str_b = [||];
+          w_other = [||];
+        }
+      in
       let init_builders () =
         let cap = max 16 (min batch_size (min n !est_cap)) in
         let bs =
@@ -163,16 +178,16 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
               Builder.Any (Builder.create ~capacity:cap ty))
             kept
         in
-        builders := bs;
+        ab.builders <- bs;
         if n_int > 0 then
-          w_int_b :=
+          ab.w_int_b <-
             Array.map
               (fun (j, _) ->
                 let (Builder.Any bld) = Array.unsafe_get bs j in
                 (Obj.magic bld : int Builder.t))
               int_slots;
         if n_bool > 0 then
-          w_bool_b :=
+          ab.w_bool_b <-
             Array.map
               (fun (j, _) ->
                 let (Builder.Any bld) = Array.unsafe_get bs j in
@@ -186,8 +201,8 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
                 (Obj.magic bld : int list Builder.t))
               il_slots
           in
-          w_il_b := blds;
-          w_il_fb :=
+          ab.w_il_b <- blds;
+          ab.w_il_fb <-
             Array.mapi
               (fun idx (_, k) ->
                 Expr.make_slot_writer ~clear_tag:true r k
@@ -195,21 +210,21 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
               il_slots
         end;
         if n_flt > 0 then
-          w_flt_b :=
+          ab.w_flt_b <-
             Array.map
               (fun (j, _) ->
                 let (Builder.Any bld) = Array.unsafe_get bs j in
                 (Obj.magic bld : float Builder.t))
               flt_slots;
         if n_str > 0 then
-          w_str_b :=
+          ab.w_str_b <-
             Array.map
               (fun (j, _) ->
                 let (Builder.Any bld) = Array.unsafe_get bs j in
                 (Obj.magic bld : string Builder.t))
               str_slots;
         if n_other > 0 then
-          w_other :=
+          ab.w_other <-
             Array.map
               (fun (j, k) ->
                 let (Builder.Any bld) = Array.unsafe_get bs j in
@@ -246,7 +261,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
           let outs =
             Array.map
               (fun (Builder.Any bld) -> Column.Any (Builder.finish bld))
-              !builders
+              ab.builders
           in
           let columns =
             if npass = 0 && not ordinal then outs
@@ -261,14 +276,14 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
                 [ pass; outs; [| Column.Any (Column.of_ints b_ord) |] ]
             end
           in
-          builders := [||];
-          w_int_b := [||];
-          w_bool_b := [||];
-          w_il_b := [||];
-          w_il_fb := [||];
-          w_flt_b := [||];
-          w_str_b := [||];
-          w_other := [||];
+          ab.builders <- [||];
+          ab.w_int_b <- [||];
+          ab.w_bool_b <- [||];
+          ab.w_il_b <- [||];
+          ab.w_il_fb <- [||];
+          ab.w_flt_b <- [||];
+          ab.w_str_b <- [||];
+          ab.w_other <- [||];
           count := 0;
           contig := true;
           Expr.clear_record_out_refs r;
@@ -279,7 +294,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
       let commit () =
         if !count = 0 then init_builders ();
         if n_int > 0 then begin
-          let blds = !w_int_b in
+          let blds = ab.w_int_b in
           for j = 0 to n_int - 1 do
             let k = Array.unsafe_get w_int_k j in
             let t = Array.unsafe_get tags k in
@@ -295,7 +310,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
           done
         end;
         if n_bool > 0 then begin
-          let blds = !w_bool_b in
+          let blds = ab.w_bool_b in
           for j = 0 to n_bool - 1 do
             let k = Array.unsafe_get w_bool_k j in
             let t = Array.unsafe_get tags k in
@@ -312,7 +327,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
           done
         end;
         if n_il > 0 then begin
-          let blds = !w_il_b and fbs = !w_il_fb in
+          let blds = ab.w_il_b and fbs = ab.w_il_fb in
           for j = 0 to n_il - 1 do
             let k = Array.unsafe_get w_il_k j in
             let t = Array.unsafe_get tags k in
@@ -334,7 +349,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
           done
         end;
         if n_flt > 0 then begin
-          let blds = !w_flt_b in
+          let blds = ab.w_flt_b in
           for j = 0 to n_flt - 1 do
             let k = Array.unsafe_get w_flt_k j in
             let t = Array.unsafe_get tags k in
@@ -350,7 +365,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
           done
         end;
         if n_str > 0 then begin
-          let blds = !w_str_b in
+          let blds = ab.w_str_b in
           for j = 0 to n_str - 1 do
             let k = Array.unsafe_get w_str_k j in
             let t = Array.unsafe_get tags k in
@@ -366,7 +381,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
           done
         end;
         if n_other > 0 then begin
-          let fbs = !w_other in
+          let fbs = ab.w_other in
           for j = 0 to n_other - 1 do
             (Array.unsafe_get fbs j) ()
           done

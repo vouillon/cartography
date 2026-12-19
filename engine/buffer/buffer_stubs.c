@@ -1,7 +1,13 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #ifdef __linux__
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -10,6 +16,200 @@
 #include <caml/fail.h>
 #include <caml/custom.h>
 #include <caml/bigarray.h>
+
+/* Bounded, lock-avoiding size-classed buffer cache for 4 KiB .. 4 MiB managed
+   Bigarray buffers. Eliminates glibc _int_malloc arena lock contention on
+   cross-domain producer/consumer churn and repeated mmap/minor-fault overhead.
+   Contended trylock calls fall straight through to malloc/free with zero wait. */
+
+#define EBUF_POOL_MIN ((size_t)4096)
+#define EBUF_POOL_MAX ((size_t)(4u << 20))
+#define EBUF_NUM_CLASSES 21
+#define EBUF_MAX_SLOTS 16
+#define EBUF_POOL_MAX_BYTES ((size_t)(48u << 20))
+
+static const size_t ebuf_class_sizes[EBUF_NUM_CLASSES] = {
+  4u << 10,   6u << 10,
+  8u << 10,   12u << 10,
+  16u << 10,  24u << 10,
+  32u << 10,  48u << 10,
+  64u << 10,  96u << 10,
+  128u << 10, 192u << 10,
+  256u << 10, 384u << 10,
+  512u << 10, 768u << 10,
+  1u << 20,   1536u << 10,
+  2u << 20,   3u << 20,
+  4u << 20
+};
+
+static const int ebuf_class_max_slots[EBUF_NUM_CLASSES] = {
+  16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+  8,  8,  8,  8,
+  4,  4,  4,  4
+};
+
+typedef struct __attribute__((aligned(64))) {
+  pthread_mutex_t lock;
+  _Atomic int count;
+  void *slots[EBUF_MAX_SLOTS];
+} ebuf_bucket;
+
+static ebuf_bucket ebuf_buckets[EBUF_NUM_CLASSES] = {
+  [0 ... EBUF_NUM_CLASSES - 1] = { PTHREAD_MUTEX_INITIALIZER, 0, { NULL } }
+};
+
+static _Atomic size_t ebuf_pool_bytes = 0;
+
+static inline int ebuf_class_for_req(size_t req)
+{
+  if (req <= EBUF_POOL_MIN) return 0;
+  size_t x = req - 1;
+  int msb = 63 - __builtin_clzll((unsigned long long)x);
+  size_t base = (size_t)1 << msb;
+  size_t mid = base + (base >> 1);
+  return 2 * (msb - 12) + (req <= mid ? 1 : 2);
+}
+
+#ifdef __GLIBC__
+static inline int ebuf_class_for_usable(size_t usable)
+{
+  if (usable < EBUF_POOL_MIN || usable > EBUF_POOL_MAX + (EBUF_POOL_MAX >> 2))
+    return -1;
+  int msb = 63 - __builtin_clzll((unsigned long long)usable);
+  int cls;
+  if (msb >= 22) {
+    cls = EBUF_NUM_CLASSES - 1;
+  } else {
+    size_t base = (size_t)1 << msb;
+    size_t mid = base + (base >> 1);
+    cls = 2 * (msb - 12) + (usable >= mid ? 1 : 0);
+  }
+  size_t csz = ebuf_class_sizes[cls];
+  if (usable >= csz && usable <= csz + (csz >> 2)) return cls;
+  return -1;
+}
+#endif
+
+static inline void *ebuf_pool_pop(int cls)
+{
+  ebuf_bucket *b = &ebuf_buckets[cls];
+  if (atomic_load_explicit(&b->count, memory_order_relaxed) == 0) return NULL;
+  if (pthread_mutex_trylock(&b->lock) != 0) return NULL;
+  int c = atomic_load_explicit(&b->count, memory_order_relaxed);
+  void *ptr = NULL;
+  if (c > 0) {
+    c--;
+    ptr = b->slots[c];
+    b->slots[c] = NULL;
+    atomic_store_explicit(&b->count, c, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&ebuf_pool_bytes, ebuf_class_sizes[cls],
+                              memory_order_relaxed);
+  }
+  pthread_mutex_unlock(&b->lock);
+  return ptr;
+}
+
+static inline void ebuf_pool_free(void *ptr)
+{
+  if (ptr == NULL) return;
+#ifdef __GLIBC__
+  size_t usable = malloc_usable_size(ptr);
+  int cls = ebuf_class_for_usable(usable);
+  if (cls >= 0) {
+    size_t csz = ebuf_class_sizes[cls];
+    ebuf_bucket *b = &ebuf_buckets[cls];
+    int max_s = ebuf_class_max_slots[cls];
+    if (atomic_load_explicit(&ebuf_pool_bytes, memory_order_relaxed) + csz <= EBUF_POOL_MAX_BYTES
+        && atomic_load_explicit(&b->count, memory_order_relaxed) < max_s
+        && pthread_mutex_trylock(&b->lock) == 0) {
+      int c = atomic_load_explicit(&b->count, memory_order_relaxed);
+      if (c < max_s) {
+        size_t prev = atomic_fetch_add_explicit(&ebuf_pool_bytes, csz,
+                                                memory_order_relaxed);
+        if (prev + csz <= EBUF_POOL_MAX_BYTES) {
+          b->slots[c] = ptr;
+          atomic_store_explicit(&b->count, c + 1, memory_order_relaxed);
+          pthread_mutex_unlock(&b->lock);
+          return;
+        }
+        atomic_fetch_sub_explicit(&ebuf_pool_bytes, csz, memory_order_relaxed);
+      }
+      pthread_mutex_unlock(&b->lock);
+    }
+  }
+#endif
+  free(ptr);
+}
+
+static value ebuf_create(int kind_flag, size_t elt_size, intnat n)
+{
+  if (n < 0) caml_invalid_argument("Engine_buffer.create: negative length");
+  if ((size_t)n > SIZE_MAX / elt_size) caml_raise_out_of_memory();
+  size_t req = (size_t)n * elt_size;
+  void *ptr = NULL;
+  if (req >= EBUF_POOL_MIN && req <= EBUF_POOL_MAX) {
+    int cls = ebuf_class_for_req(req);
+    ptr = ebuf_pool_pop(cls);
+    if (ptr == NULL) {
+      ptr = malloc(ebuf_class_sizes[cls]);
+      if (ptr == NULL) caml_raise_out_of_memory();
+    }
+  } else if (req > 0) {
+    ptr = malloc(req);
+    if (ptr == NULL) caml_raise_out_of_memory();
+  }
+  intnat dims[1] = { n };
+  return caml_ba_alloc(kind_flag | CAML_BA_C_LAYOUT | CAML_BA_MANAGED, 1, ptr, dims);
+}
+
+value caml_ebuf_create_i32(value v_n)
+{
+  return ebuf_create(CAML_BA_INT32, 4, Long_val(v_n));
+}
+
+value caml_ebuf_create_i64(value v_n)
+{
+  return ebuf_create(CAML_BA_INT64, 8, Long_val(v_n));
+}
+
+value caml_ebuf_create_u8(value v_n)
+{
+  return ebuf_create(CAML_BA_UINT8, 1, Long_val(v_n));
+}
+
+value caml_ebuf_create_f64(value v_n)
+{
+  return ebuf_create(CAML_BA_FLOAT64, 8, Long_val(v_n));
+}
+
+value caml_ebuf_trim_cache(value v_unit)
+{
+  (void)v_unit;
+  if (atomic_load_explicit(&ebuf_pool_bytes, memory_order_relaxed) == 0)
+    return Val_unit;
+  void *to_free[EBUF_MAX_SLOTS];
+  for (int cls = 0; cls < EBUF_NUM_CLASSES; cls++) {
+    ebuf_bucket *b = &ebuf_buckets[cls];
+    if (atomic_load_explicit(&b->count, memory_order_relaxed) == 0) continue;
+    pthread_mutex_lock(&b->lock);
+    int c = atomic_load_explicit(&b->count, memory_order_relaxed);
+    for (int i = 0; i < c; i++) {
+      to_free[i] = b->slots[i];
+      b->slots[i] = NULL;
+    }
+    atomic_store_explicit(&b->count, 0, memory_order_relaxed);
+    if (c > 0) {
+      atomic_fetch_sub_explicit(&ebuf_pool_bytes,
+                                (size_t)c * ebuf_class_sizes[cls],
+                                memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&b->lock);
+    for (int i = 0; i < c; i++) {
+      free(to_free[i]);
+    }
+  }
+  return Val_unit;
+}
 
 value caml_ebuf_blit_bytes(value src, intnat sbyte, value dst, intnat dbyte, intnat nbytes)
 {
@@ -95,7 +295,7 @@ value caml_ebuf_try_destroy(value v_ba)
   if (b->proxy != NULL) return Val_false;
   int managed = b->flags & CAML_BA_MANAGED_MASK;
   if (managed == CAML_BA_MANAGED) {
-    if (b->data != NULL) free(b->data);
+    if (b->data != NULL) ebuf_pool_free(b->data);
   } else if (managed == CAML_BA_MAPPED_FILE) {
     const struct custom_operations *ops = Custom_ops_val(v_ba);
     if (ops != NULL && ops->finalize != NULL) {
@@ -121,7 +321,7 @@ value caml_ebuf_unsafe_destroy(value v_ba)
   }
   int managed = b->flags & CAML_BA_MANAGED_MASK;
   if (managed == CAML_BA_MANAGED) {
-    if (b->data != NULL) free(b->data);
+    if (b->data != NULL) ebuf_pool_free(b->data);
   } else if (managed == CAML_BA_MAPPED_FILE) {
     const struct custom_operations *ops = Custom_ops_val(v_ba);
     if (ops != NULL && ops->finalize != NULL) {
@@ -157,8 +357,20 @@ value caml_ebuf_unsafe_realloc(value v_ba, value v_new_len)
   /* Fast path: uniquely-owned managed non-empty buffer -> in-place realloc. */
   if (managed == CAML_BA_MANAGED && b->proxy == NULL && old_len > 0 && new_len > 0) {
     if ((size_t)new_len > SIZE_MAX / elt_size) caml_raise_out_of_memory();
-    void *data = realloc(b->data, (size_t)new_len * elt_size);
-    if (data == NULL) caml_raise_out_of_memory();
+    size_t req = (size_t)new_len * elt_size;
+    void *data = b->data;
+#ifdef __GLIBC__
+    if (new_len >= old_len && req <= malloc_usable_size(data)) {
+      /* Already fits in the allocated capacity: zero-copy, zero-lock. */
+    } else
+#endif
+    {
+      size_t alloc_sz = (req >= EBUF_POOL_MIN && req <= EBUF_POOL_MAX)
+        ? ebuf_class_sizes[ebuf_class_for_req(req)]
+        : req;
+      data = realloc(b->data, alloc_sz);
+      if (data == NULL) caml_raise_out_of_memory();
+    }
     /* Update old descriptor before caml_ba_alloc so OOM in caml_ba_alloc stays sound. */
     b->data = data;
     b->dim[0] = new_len;
@@ -183,7 +395,7 @@ value caml_ebuf_unsafe_realloc(value v_ba, value v_new_len)
     memcpy(Caml_ba_data_val(v_out), b->data, (size_t)copy_len * elt_size);
   }
   if (managed == CAML_BA_MANAGED && b->proxy == NULL && old_len > 0) {
-    if (b->data != NULL) free(b->data);
+    if (b->data != NULL) ebuf_pool_free(b->data);
     b->data = NULL;
     b->flags = (b->flags & ~CAML_BA_MANAGED_MASK) | CAML_BA_EXTERNAL;
     b->dim[0] = 0;
@@ -205,6 +417,39 @@ value caml_ebuf_madvise_sequential(value v_ba)
   (void)v_ba;
 #endif
   return Val_unit;
+}
+
+value caml_ebuf_madvise_willneed(value v_ba, intnat byte_off, intnat byte_len)
+{
+#ifdef __linux__
+  struct caml_ba_array *b = Caml_ba_array_val(v_ba);
+  if (b->num_dims != 1 || b->dim[0] <= 0 || b->data == NULL) return Val_unit;
+  if ((b->flags & CAML_BA_MANAGED_MASK) != CAML_BA_MAPPED_FILE) return Val_unit;
+  if (byte_off < 0 || byte_len <= 0) return Val_unit;
+  size_t elt_size = ba_elt_size(b->flags);
+  if (elt_size == 0) return Val_unit;
+  size_t total = (size_t)b->dim[0] * elt_size;
+  if ((size_t)byte_off >= total) return Val_unit;
+  size_t end = (size_t)byte_off + (size_t)byte_len;
+  if (end > total) end = total;
+  long pg = sysconf(_SC_PAGESIZE);
+  if (pg <= 0) return Val_unit;
+  uintptr_t base = (uintptr_t)b->data;
+  uintptr_t mask = (uintptr_t)pg - 1;
+  uintptr_t alo = (base + (size_t)byte_off) & ~mask;
+  uintptr_t ahi = base + end;
+  if (ahi > alo) {
+    (void)madvise((void *)alo, (size_t)(ahi - alo), MADV_WILLNEED);
+  }
+#else
+  (void)v_ba; (void)byte_off; (void)byte_len;
+#endif
+  return Val_unit;
+}
+
+value caml_ebuf_madvise_willneed_byte(value v_ba, value v_off, value v_len)
+{
+  return caml_ebuf_madvise_willneed(v_ba, Long_val(v_off), Long_val(v_len));
 }
 
 value caml_ebuf_madvise_dontneed(value v_ba, intnat byte_off, intnat byte_len)
@@ -242,4 +487,32 @@ value caml_ebuf_madvise_dontneed(value v_ba, intnat byte_off, intnat byte_len)
 value caml_ebuf_madvise_dontneed_byte(value v_ba, value v_off, value v_len)
 {
   return caml_ebuf_madvise_dontneed(v_ba, Long_val(v_off), Long_val(v_len));
+}
+
+value caml_ebuf_fadvise_dontneed_path(value v_path, intnat byte_off, intnat byte_len)
+{
+#ifdef __linux__
+  if (byte_off < 0 || byte_len <= 0) return Val_unit;
+  long pg = sysconf(_SC_PAGESIZE);
+  if (pg <= 0) return Val_unit;
+  size_t mask = (size_t)pg - 1;
+  size_t lo = (size_t)byte_off;
+  size_t hi = lo + (size_t)byte_len;
+  size_t alo = (lo == 0) ? 0 : ((lo + mask) & ~mask);
+  size_t ahi = hi & ~mask;
+  if (ahi <= alo) return Val_unit;
+  int fd = open(String_val(v_path), O_RDONLY);
+  if (fd >= 0) {
+    (void)posix_fadvise(fd, (off_t)alo, (off_t)(ahi - alo), POSIX_FADV_DONTNEED);
+    close(fd);
+  }
+#else
+  (void)v_path; (void)byte_off; (void)byte_len;
+#endif
+  return Val_unit;
+}
+
+value caml_ebuf_fadvise_dontneed_path_byte(value v_path, value v_off, value v_len)
+{
+  return caml_ebuf_fadvise_dontneed_path(v_path, Long_val(v_off), Long_val(v_len));
 }

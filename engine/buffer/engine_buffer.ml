@@ -16,6 +16,11 @@ let empty_i64 : int64s = A.create Bigarray.int64 Bigarray.c_layout 0
 let empty_u8 : uint8s = A.create Bigarray.int8_unsigned Bigarray.c_layout 0
 let empty_f64 : float64s = A.create Bigarray.float64 Bigarray.c_layout 0
 
+external create_i32 : int -> int32s = "caml_ebuf_create_i32"
+external create_i64 : int -> int64s = "caml_ebuf_create_i64"
+external create_u8 : int -> uint8s = "caml_ebuf_create_u8"
+external create_f64 : int -> float64s = "caml_ebuf_create_f64"
+
 let create (type a b) (kind : (a, b) Bigarray.kind) n : (a, b) t =
   if n = 0 then
     match kind with
@@ -24,7 +29,13 @@ let create (type a b) (kind : (a, b) Bigarray.kind) n : (a, b) t =
     | Bigarray.Int8_unsigned -> empty_u8
     | Bigarray.Float64 -> empty_f64
     | _ -> A.create kind Bigarray.c_layout 0
-  else A.create kind Bigarray.c_layout n
+  else
+    match kind with
+    | Bigarray.Int32 -> create_i32 n
+    | Bigarray.Int64 -> create_i64 n
+    | Bigarray.Int8_unsigned -> create_u8 n
+    | Bigarray.Float64 -> create_f64 n
+    | _ -> A.create kind Bigarray.c_layout n
 
 (* One loop per kind of element, so that each is compiled with inline accesses (a
    loop polymorphic in the kind makes a C call and an allocation per element). *)
@@ -123,10 +134,21 @@ external unsafe_destroy : (_, _) t -> unit = "caml_ebuf_unsafe_destroy"
 external unsafe_realloc : ('a, 'b) t -> int -> ('a, 'b) t
   = "caml_ebuf_unsafe_realloc"
 
+external trim_cache : unit -> unit = "caml_ebuf_trim_cache" [@@noalloc]
+
 external madvise_sequential : (_, _) t -> unit
   = "caml_ebuf_madvise_sequential"
 [@@noalloc]
 
+external madvise_willneed : (_, _) t -> (int[@untagged]) -> (int[@untagged]) -> unit
+  = "caml_ebuf_madvise_willneed_byte" "caml_ebuf_madvise_willneed"
+[@@noalloc]
+
 external madvise_dontneed : (_, _) t -> (int[@untagged]) -> (int[@untagged]) -> unit
   = "caml_ebuf_madvise_dontneed_byte" "caml_ebuf_madvise_dontneed"
+[@@noalloc]
+
+external fadvise_dontneed_path :
+  string -> (int[@untagged]) -> (int[@untagged]) -> unit
+  = "caml_ebuf_fadvise_dontneed_path_byte" "caml_ebuf_fadvise_dontneed_path"
 [@@noalloc]

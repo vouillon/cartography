@@ -497,8 +497,9 @@ let advise_before t chunk last_byte =
                 lsl 3
               in
               if end_byte - !last_byte >= 16 lsl 20 then begin
-                Engine_buffer.madvise_dontneed w !last_byte
-                  (end_byte - !last_byte);
+                let len = end_byte - !last_byte in
+                Engine_buffer.madvise_dontneed w !last_byte len;
+                Engine_buffer.fadvise_dontneed_path d.path !last_byte len;
                 last_byte := end_byte
               end
             end
@@ -540,8 +541,9 @@ let iter_impl ~parallel t f =
                       lsl 3
                     in
                     if end_byte - !last_byte >= step then begin
-                      Engine_buffer.madvise_dontneed w !last_byte
-                        (end_byte - !last_byte);
+                      let len = end_byte - !last_byte in
+                      Engine_buffer.madvise_dontneed w !last_byte len;
+                      Engine_buffer.fadvise_dontneed_path d.path !last_byte len;
                       last_byte := end_byte
                     end
                   end

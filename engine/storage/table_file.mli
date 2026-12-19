@@ -65,6 +65,10 @@ val read : t -> int -> Column.any array
 val read_column : t -> int -> int -> Column.any
 (** [read_column t i j] decodes column [j] of row group [i]. *)
 
+val advise_column : t -> int -> int -> unit
+(** [advise_column t i j] initiates asynchronous readahead ([MADV_WILLNEED]) for
+    column [j] of row group [i]. *)
+
 val zone : t -> int -> int -> (int64 * int64) option
 (** [zone t i j]: the zone map of column [j] in row group [i] (see
     {!Page.zone}). *)

@@ -163,8 +163,13 @@ let map path =
         fail "%s: size %d is not a whole number of words" path size;
       if size < 8 * (header_words + trailer_words) then
         fail "%s: truncated (%d bytes)" path size;
-      Bigarray.array1_of_genarray
-        (Unix.map_file fd Bigarray.int64 Bigarray.c_layout false [| size / 8 |]))
+      let words =
+        Bigarray.array1_of_genarray
+          (Unix.map_file fd Bigarray.int64 Bigarray.c_layout false
+             [| size / 8 |])
+      in
+      B.madvise_sequential words;
+      words)
 
 let open_ ?(scratch = false) path =
   let words = map path in
@@ -227,6 +232,13 @@ let entry t i =
 let rows t i = (entry t i).rows
 let null_count t i = (entry t i).nulls
 let zone t i = (entry t i).zone
+
+let advise_willneed t i =
+  if i >= 0 && i < Array.length t.entries then begin
+    let e = Array.unsafe_get t.entries i in
+    if e.words >= 8192 then
+      B.madvise_willneed t.words (e.offset lsl 3) (e.words lsl 3)
+  end
 
 let release t =
   let n = A.dim t.words in

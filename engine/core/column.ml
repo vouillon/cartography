@@ -609,13 +609,21 @@ module Builder = struct
     end;
     b.length <- n + 1
 
-  let add_int (b : int t) (v : int) =
+  let[@inline] add_int (b : int t) (v : int) =
     let n = b.length in
     let (Ints s) = b.store in
-    if (not b.has_null) && s.is32 && fits_i32 v && n < s.cap32 then begin
-      A.unsafe_set s.buf32 n (Int32.of_int v);
-      b.length <- n + 1
-    end
+    if not b.has_null then
+      if s.is32 then
+        if fits_i32 v && n < s.cap32 then begin
+          A.unsafe_set s.buf32 n (Int32.of_int v);
+          b.length <- n + 1
+        end
+        else add_int_slow b s n v
+      else if n < s.cap64 then begin
+        A.unsafe_set s.buf64 n (Int64.of_int v);
+        b.length <- n + 1
+      end
+      else add_int_slow b s n v
     else add_int_slow b s n v
 
   let[@inline never] add_float_slow (b : float t) (s : float_store) (n : int)
@@ -625,7 +633,7 @@ module Builder = struct
     A.unsafe_set s.buf n v;
     b.length <- n + 1
 
-  let add_float (b : float t) (v : float) =
+  let[@inline] add_float (b : float t) (v : float) =
     let n = b.length in
     let (Floats s) = b.store in
     if (not b.has_null) && n < s.fcap then begin
@@ -641,7 +649,7 @@ module Builder = struct
     A.unsafe_set s.buf n (if v then 1 else 0);
     b.length <- n + 1
 
-  let add_bool (b : bool t) (v : bool) =
+  let[@inline] add_bool (b : bool t) (v : bool) =
     let n = b.length in
     let (Bools s) = b.store in
     if (not b.has_null) && n < s.bcap then begin
@@ -657,7 +665,7 @@ module Builder = struct
     A.unsafe_set s.codes n (Int32.of_int (Dict.add s.dict v));
     b.length <- n + 1
 
-  let add_string (b : string t) (v : string) =
+  let[@inline] add_string (b : string t) (v : string) =
     let n = b.length in
     let (Strings s) = b.store in
     if (not b.has_null) && n < s.scap then begin
@@ -847,23 +855,75 @@ module Builder = struct
     then begin
       let (Ints vs) = s.values.store in
       let base = s.values.length in
-      if vs.is32 && base + len <= vs.cap32 && len <= 16 then begin
+      if vs.is32 && base + len <= vs.cap32 then begin
         let buf32 = vs.buf32 in
-        let rec go k =
-          if k = len then begin
+        if len = 2 then begin
+          let x0 = Array.unsafe_get arr pos
+          and x1 = Array.unsafe_get arr (pos + 1) in
+          if (((x0 + 0x80000000) lor (x1 + 0x80000000)) land lnot 0xffffffff) = 0
+          then begin
+            A.unsafe_set buf32 base (Int32.of_int x0);
+            A.unsafe_set buf32 (base + 1) (Int32.of_int x1);
+            s.values.length <- base + 2;
+            A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + 2));
+            b.length <- n + 1
+          end
+          else add_int_subarray_slow b s arr pos 2
+        end
+        else if len = 4 then begin
+          let x0 = Array.unsafe_get arr pos
+          and x1 = Array.unsafe_get arr (pos + 1)
+          and x2 = Array.unsafe_get arr (pos + 2)
+          and x3 = Array.unsafe_get arr (pos + 3) in
+          if
+            (((x0 + 0x80000000) lor (x1 + 0x80000000) lor (x2 + 0x80000000)
+             lor (x3 + 0x80000000))
+            land lnot 0xffffffff)
+            = 0
+          then begin
+            A.unsafe_set buf32 base (Int32.of_int x0);
+            A.unsafe_set buf32 (base + 1) (Int32.of_int x1);
+            A.unsafe_set buf32 (base + 2) (Int32.of_int x2);
+            A.unsafe_set buf32 (base + 3) (Int32.of_int x3);
+            s.values.length <- base + 4;
+            A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + 4));
+            b.length <- n + 1
+          end
+          else add_int_subarray_slow b s arr pos 4
+        end
+        else if len <= 16 then begin
+          let k = ref 0 in
+          while
+            !k < len
+            &&
+            let x = Array.unsafe_get arr (pos + !k) in
+            if fits_i32 x then begin
+              A.unsafe_set buf32 (base + !k) (Int32.of_int x);
+              incr k;
+              true
+            end
+            else false
+          do
+            ()
+          done;
+          if !k = len then begin
             s.values.length <- base + len;
             A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + len));
             b.length <- n + 1
           end
-          else
-            let x = Array.unsafe_get arr (pos + k) in
-            if fits_i32 x then begin
-              A.unsafe_set buf32 (base + k) (Int32.of_int x);
-              go (k + 1)
-            end
-            else add_int_subarray_slow b s arr pos len
-        in
-        go 0
+          else add_int_subarray_slow b s arr pos len
+        end
+        else begin
+          let copied =
+            K.try_copy_int_array_to_i32 arr ~pos ~dst:buf32 ~dpos:base ~len
+          in
+          if copied = len then begin
+            s.values.length <- base + len;
+            A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + len));
+            b.length <- n + 1
+          end
+          else add_int_subarray_slow b s arr pos len
+        end
       end
       else add_int_subarray_slow b s arr pos len
     end

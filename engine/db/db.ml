@@ -169,8 +169,11 @@ let table ?def db name =
         | None -> Table.Unknown)
     | _ -> Table.Unknown
   in
+  let advise i columns =
+    List.iter (fun p -> Table_file.advise_column tf i order.(p)) columns
+  in
   Table.chunked def ~length:m.rows ~chunk_rows:m.row_group_size ~read ~zone
-    ~dict:(dict db)
+    ~advise ~dict:(dict db)
     ~scratch:(Filename.concat db.path ".tmp")
     ~release:(fun () -> Table_file.release tf)
     ~sorted_by:(List.map declared_position m.sorted_by)

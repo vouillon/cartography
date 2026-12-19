@@ -63,12 +63,26 @@ val unsafe_realloc : ('a, 'b) t -> int -> ('a, 'b) t
     the old handle with length 0). Falls back to allocating and copying if the
     buffer is empty, external, or proxied. *)
 
+val trim_cache : unit -> unit
+(** Releases all buffers currently held in the internal size-classed buffer
+    cache back to the C allocator. *)
+
 val madvise_sequential : (_, _) t -> unit
 (** Advises the OS ([MADV_SEQUENTIAL]) on a file-backed mapped buffer. No-op on
     non-mapped buffers or non-Linux platforms. *)
+
+val madvise_willneed : (_, _) t -> int -> int -> unit
+(** [madvise_willneed buf byte_off byte_len]: initiates asynchronous readahead
+    ([MADV_WILLNEED]) on a file-backed mapped buffer. No-op on non-mapped
+    buffers or non-Linux platforms. *)
 
 val madvise_dontneed : (_, _) t -> int -> int -> unit
 (** [madvise_dontneed buf byte_off byte_len]: advises the OS ([MADV_DONTNEED])
     on the page-aligned subrange of a file-backed mapped buffer so clean pages
     can be reclaimed immediately without discarding data. No-op on non-mapped
     buffers or non-Linux platforms. *)
+
+val fadvise_dontneed_path : string -> int -> int -> unit
+(** [fadvise_dontneed_path path byte_off byte_len]: advises the OS
+    ([POSIX_FADV_DONTNEED]) to evict the given page-aligned byte range of
+    [path] from the kernel page cache. No-op on non-Linux platforms. *)

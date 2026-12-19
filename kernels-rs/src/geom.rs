@@ -2043,30 +2043,37 @@ fn try_triangulate_small_single_ring<O: TriOut>(
         if !(x3 == x0 && y3 == y0) {
             let (x1, y1) = (rxs[1] as i64, rys[1] as i64);
             let (x2, y2) = (rxs[2] as i64, rys[2] as i64);
-            let (all_pos, all_neg) =
-                if ((x0 | x1 | x2 | x3 | y0 | y1 | y2 | y3) as u64) <= 0x3fff_ffff {
-                    let t0 = (x0 - x3) * (y1 - y0) - (y0 - y3) * (x1 - x0);
-                    let t1 = (x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1);
-                    let t2 = (x2 - x1) * (y3 - y2) - (y2 - y1) * (x3 - x2);
-                    let t3 = (x3 - x2) * (y0 - y3) - (y3 - y2) * (x0 - x3);
-                    (
-                        t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0,
-                        t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0,
-                    )
-                } else {
-                    let t0 = ((x0 - x3) as i128) * ((y1 - y0) as i128)
-                        - ((y0 - y3) as i128) * ((x1 - x0) as i128);
-                    let t1 = ((x1 - x0) as i128) * ((y2 - y1) as i128)
-                        - ((y1 - y0) as i128) * ((x2 - x1) as i128);
-                    let t2 = ((x2 - x1) as i128) * ((y3 - y2) as i128)
-                        - ((y2 - y1) as i128) * ((x3 - x2) as i128);
-                    let t3 = ((x3 - x2) as i128) * ((y0 - y3) as i128)
-                        - ((y3 - y2) as i128) * ((x0 - x3) as i128);
-                    (
-                        t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0,
-                        t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0,
-                    )
-                };
+            let (dx1, dy1) = (x1 - x0, y1 - y0);
+            let (dx2, dy2) = (x2 - x0, y2 - y0);
+            let (dx3, dy3) = (x3 - x0, y3 - y0);
+            let m = dx1.unsigned_abs()
+                | dy1.unsigned_abs()
+                | dx2.unsigned_abs()
+                | dy2.unsigned_abs()
+                | dx3.unsigned_abs()
+                | dy3.unsigned_abs();
+            let (all_pos, all_neg) = if m <= 0x1fff_ffff {
+                let t0 = dy3 * dx1 - dx3 * dy1;
+                let t1 = dx1 * (dy2 - dy1) - dy1 * (dx2 - dx1);
+                let t2 = (dx2 - dx1) * (dy3 - dy2) - (dy2 - dy1) * (dx3 - dx2);
+                let t3 = (dy3 - dy2) * dx3 - (dx3 - dx2) * dy3;
+                (
+                    t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0,
+                    t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0,
+                )
+            } else {
+                let t0 = (dy3 as i128) * (dx1 as i128) - (dx3 as i128) * (dy1 as i128);
+                let t1 = (dx1 as i128) * ((dy2 - dy1) as i128)
+                    - (dy1 as i128) * ((dx2 - dx1) as i128);
+                let t2 = ((dx2 - dx1) as i128) * ((dy3 - dy2) as i128)
+                    - ((dy2 - dy1) as i128) * ((dx3 - dx2) as i128);
+                let t3 = ((dy3 - dy2) as i128) * (dx3 as i128)
+                    - ((dx3 - dx2) as i128) * (dy3 as i128);
+                (
+                    t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0,
+                    t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0,
+                )
+            };
             if all_pos {
                 unsafe {
                     dst.write_tri(0, base_v + 2, base_v + 3, base_v);
@@ -7717,10 +7724,24 @@ pub extern "C" fn osmk_rings_meet_run() -> i32 {
 
 // ---- Fast triangulation walk encoder (Tri_codec.try_fast_walk_i32_sub) ----
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TriHtSlot {
+    key: u64,
+    val: i32,
+    tag: u32,
+}
+
+impl TriHtSlot {
+    const EMPTY: Self = Self {
+        key: 0,
+        val: 0,
+        tag: 0,
+    };
+}
+
 struct TriWalkState {
-    ht_key: Vec<u64>,
-    ht_val: Vec<u32>,
-    ht_gen: Vec<u32>,
+    ht: Vec<TriHtSlot>,
     epoch: u32,
     stack: Vec<u64>,
 }
@@ -7728,9 +7749,7 @@ struct TriWalkState {
 impl TriWalkState {
     fn new() -> Self {
         Self {
-            ht_key: vec![0; 64],
-            ht_val: vec![0; 64],
-            ht_gen: vec![0; 64],
+            ht: vec![TriHtSlot::EMPTY; 64],
             epoch: 0,
             stack: Vec::with_capacity(64),
         }
@@ -7738,24 +7757,22 @@ impl TriWalkState {
 
     #[inline]
     fn ht_reset(&mut self, min_cap: usize) -> usize {
-        if self.ht_gen.len() < min_cap {
+        if self.ht.len() < min_cap {
             let mut cap = 64usize;
             while cap < min_cap {
                 cap <<= 1;
             }
-            self.ht_key.resize(cap, 0);
-            self.ht_val.resize(cap, 0);
-            self.ht_gen.clear();
-            self.ht_gen.resize(cap, 0);
+            self.ht.clear();
+            self.ht.resize(cap, TriHtSlot::EMPTY);
             self.epoch = 1;
         } else {
             self.epoch = self.epoch.wrapping_add(1);
             if self.epoch == 0 {
-                self.ht_gen.fill(0);
+                self.ht.fill(TriHtSlot::EMPTY);
                 self.epoch = 1;
             }
         }
-        self.ht_gen.len() - 1
+        self.ht.len() - 1
     }
 }
 
@@ -7803,7 +7820,6 @@ pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
     };
     let rev = dir < 0;
     let m1 = mi - 1;
-    let m_u64 = m as u64;
 
     if nt <= 8 {
         let mut keys = [0u64; 8];
@@ -7828,13 +7844,7 @@ pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
             if !(i >= 0 && i < k && k < j && j < mi) {
                 return 0;
             }
-            let key = (i as u64) * m_u64 + (j as u64);
-            for p in 0..t {
-                if keys[p] == key {
-                    return 0;
-                }
-            }
-            keys[t] = key;
+            keys[t] = ((i as u64) << 32) | (j as u64);
             vals[t] = k as u32;
         }
         let mut stack = [0u64; 16];
@@ -7843,10 +7853,9 @@ pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
         let mut visited = 0usize;
         while sp > 0 {
             sp -= 1;
-            let packed = stack[sp];
-            let i = (packed >> 32) as u64;
-            let j = (packed & 0xffff_ffff) as u64;
-            let key = i * m_u64 + j;
+            let key = stack[sp];
+            let i = key >> 32;
+            let j = key & 0xffff_ffff;
             let mut k_opt = u32::MAX;
             for idx in 0..nt {
                 if keys[idx] == key {
@@ -7879,6 +7888,7 @@ pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
         let mut st = cell.borrow_mut();
         let mask = st.ht_reset(2 * nt);
         let epoch = st.epoch;
+        let ht = st.ht.as_mut_ptr();
         for t in 0..nt {
             let h0 = 3 * t;
             let mut a = unsafe { *tris_s.get_unchecked(h0) } as i64;
@@ -7899,18 +7909,17 @@ pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
             if !(i >= 0 && i < k && k < j && j < mi) {
                 return 0;
             }
-            let key = (i as u64) * m_u64 + (j as u64);
+            let key = ((i as u64) << 32) | (j as u64);
             let mut slot = tri_ht_hash(key) & mask;
             loop {
-                if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
-                    unsafe {
-                        *st.ht_gen.get_unchecked_mut(slot) = epoch;
-                        *st.ht_key.get_unchecked_mut(slot) = key;
-                        *st.ht_val.get_unchecked_mut(slot) = k as u32;
-                    }
+                let s = unsafe { &mut *ht.add(slot) };
+                if s.tag != epoch {
+                    s.tag = epoch;
+                    s.key = key;
+                    s.val = k as i32;
                     break;
                 }
-                if unsafe { *st.ht_key.get_unchecked(slot) } == key {
+                if s.key == key {
                     return 0;
                 }
                 slot = (slot + 1) & mask;
@@ -7919,17 +7928,17 @@ pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
         st.stack.clear();
         st.stack.push(m1 as u64);
         let mut visited = 0usize;
-        while let Some(packed) = st.stack.pop() {
-            let i = (packed >> 32) as u64;
-            let j = (packed & 0xffff_ffff) as u64;
-            let key = i * m_u64 + j;
+        while let Some(key) = st.stack.pop() {
+            let i = key >> 32;
+            let j = key & 0xffff_ffff;
             let mut slot = tri_ht_hash(key) & mask;
             let k_val = loop {
-                if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
+                let s = unsafe { &*ht.add(slot) };
+                if s.tag != epoch {
                     return 0;
                 }
-                if unsafe { *st.ht_key.get_unchecked(slot) } == key {
-                    break unsafe { *st.ht_val.get_unchecked(slot) } as u64;
+                if s.key == key {
+                    break s.val as u64;
                 }
                 slot = (slot + 1) & mask;
             };
@@ -7970,9 +7979,7 @@ struct TriGeneralState {
     by_comp_elems: Vec<i32>,
     comp_map: Vec<usize>,
     comp_count: Vec<usize>,
-    ht_key: Vec<u64>,
-    ht_val: Vec<i32>,
-    ht_gen: Vec<u32>,
+    ht: Vec<TriHtSlot>,
     epoch: u32,
     stack: Vec<u64>,
 }
@@ -7998,9 +8005,7 @@ impl TriGeneralState {
             by_comp_elems: Vec::new(),
             comp_map: Vec::new(),
             comp_count: Vec::new(),
-            ht_key: Vec::new(),
-            ht_val: Vec::new(),
-            ht_gen: Vec::new(),
+            ht: Vec::new(),
             epoch: 0,
             stack: Vec::new(),
         }
@@ -8011,14 +8016,12 @@ impl TriGeneralState {
         while sz < min_size {
             sz <<= 1;
         }
-        if self.ht_gen.len() < sz {
-            self.ht_key.resize(sz, 0);
-            self.ht_val.resize(sz, 0);
-            self.ht_gen.resize(sz, 0);
+        if self.ht.len() < sz {
+            self.ht.resize(sz, TriHtSlot::EMPTY);
         }
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.ht_gen.fill(0);
+            self.ht.fill(TriHtSlot::EMPTY);
             self.epoch = 1;
         }
         sz - 1
@@ -8211,15 +8214,9 @@ unsafe fn tri_encode_general_core(
             }
         }
     } else {
-        let mut max_v = 0i32;
-        for &v in &st.tris {
-            if v > max_v {
-                max_v = v;
-            }
-        }
-        let nv = (max_v as u64) + 1;
         let mask = st.ht_reset(4 * nt);
         let epoch = st.epoch;
+        let ht = st.ht.as_mut_ptr();
         for t in 0..nt {
             let h0 = 3 * t;
             let v0 = st.tris[h0];
@@ -8231,23 +8228,22 @@ unsafe fn tri_encode_general_core(
             let edges = [(h0, v0, v1), (h0 + 1, v1, v2), (h0 + 2, v2, v0)];
             for &(h, u, v) in &edges {
                 let (lo, hi) = if u < v {
-                    (u as u64, v as u64)
+                    (u as u32 as u64, v as u32 as u64)
                 } else {
-                    (v as u64, u as u64)
+                    (v as u32 as u64, u as u32 as u64)
                 };
-                let k = lo * nv + hi;
+                let k = (lo << 32) | hi;
                 let mut slot = tri_ht_hash(k) & mask;
                 loop {
-                    if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
-                        unsafe {
-                            *st.ht_gen.get_unchecked_mut(slot) = epoch;
-                            *st.ht_key.get_unchecked_mut(slot) = k;
-                            *st.ht_val.get_unchecked_mut(slot) = h as i32;
-                        }
+                    let s = unsafe { &mut *ht.add(slot) };
+                    if s.tag != epoch {
+                        s.tag = epoch;
+                        s.key = k;
+                        s.val = h as i32;
                         break;
                     }
-                    if unsafe { *st.ht_key.get_unchecked(slot) } == k {
-                        let prev = unsafe { *st.ht_val.get_unchecked(slot) } as usize;
+                    if s.key == k {
+                        let prev = s.val as usize;
                         if st.tris[prev] == u || st.twin[prev] >= 0 {
                             return -2;
                         }
@@ -8512,18 +8508,18 @@ unsafe fn tri_encode_general_core(
                 if !(i < k && k < j) {
                     return -6;
                 }
-                let key = (i as u64) * m_u64 + (j as u64);
+                let key = ((i as u64) << 32) | (j as u64);
                 let mut slot = tri_ht_hash(key) & mask;
+                let ht = st.ht.as_mut_ptr();
                 loop {
-                    if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
-                        unsafe {
-                            *st.ht_gen.get_unchecked_mut(slot) = epoch;
-                            *st.ht_key.get_unchecked_mut(slot) = key;
-                            *st.ht_val.get_unchecked_mut(slot) = k;
-                        }
+                    let s = unsafe { &mut *ht.add(slot) };
+                    if s.tag != epoch {
+                        s.tag = epoch;
+                        s.key = key;
+                        s.val = k;
                         break;
                     }
-                    if unsafe { *st.ht_key.get_unchecked(slot) } == key {
+                    if s.key == key {
                         return -6;
                     }
                     slot = (slot + 1) & mask;
@@ -8532,17 +8528,18 @@ unsafe fn tri_encode_general_core(
             st.stack.clear();
             st.stack.push((m - 1) as u64);
             let mut visited = 0usize;
-            while let Some(packed) = st.stack.pop() {
-                let i = packed >> 32;
-                let j = packed & 0xffff_ffff;
-                let key = i * m_u64 + j;
+            let ht = st.ht.as_ptr();
+            while let Some(key) = st.stack.pop() {
+                let i = key >> 32;
+                let j = key & 0xffff_ffff;
                 let mut slot = tri_ht_hash(key) & mask;
                 let k_val = loop {
-                    if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
+                    let s = unsafe { &*ht.add(slot) };
+                    if s.tag != epoch {
                         return -5;
                     }
-                    if unsafe { *st.ht_key.get_unchecked(slot) } == key {
-                        break unsafe { *st.ht_val.get_unchecked(slot) } as u64;
+                    if s.key == key {
+                        break s.val as u64;
                     }
                     slot = (slot + 1) & mask;
                 };
@@ -8565,9 +8562,9 @@ unsafe fn tri_encode_general_core(
     } else {
         // Multi-component: key by `(c, i, j)` using offset `base_c = by_comp_offs[c]` so
         // `(base_c + i, base_c + j)` is globally unique across all components.
-        let total_w = st.by_comp_elems.len() as u64;
         let mask = st.ht_reset(2 * nt);
         let epoch = st.epoch;
+        let ht = st.ht.as_mut_ptr();
         st.comp_count.clear();
         st.comp_count.resize(ncomp, 0);
         for t in 0..nt {
@@ -8591,18 +8588,17 @@ unsafe fn tri_encode_general_core(
                 return -6;
             }
             let base_c = st.by_comp_offs[c] as u64;
-            let key = (base_c + i as u64) * total_w + (base_c + j as u64);
+            let key = ((base_c + i as u64) << 32) | (base_c + j as u64);
             let mut slot = tri_ht_hash(key) & mask;
             loop {
-                if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
-                    unsafe {
-                        *st.ht_gen.get_unchecked_mut(slot) = epoch;
-                        *st.ht_key.get_unchecked_mut(slot) = key;
-                        *st.ht_val.get_unchecked_mut(slot) = k;
-                    }
+                let s = unsafe { &mut *ht.add(slot) };
+                if s.tag != epoch {
+                    s.tag = epoch;
+                    s.key = key;
+                    s.val = k;
                     break;
                 }
-                if unsafe { *st.ht_key.get_unchecked(slot) } == key {
+                if s.key == key {
                     return -6;
                 }
                 slot = (slot + 1) & mask;
@@ -8610,6 +8606,7 @@ unsafe fn tri_encode_general_core(
             st.comp_count[c] += 1;
         }
         let mut out_pos = 0usize;
+        let ht = st.ht.as_ptr();
         for c in 0..ncomp {
             let base_c = st.by_comp_offs[c] as u64;
             let m = st.by_comp_offs[c + 1] - st.by_comp_offs[c];
@@ -8622,14 +8619,15 @@ unsafe fn tri_encode_general_core(
             while let Some(packed) = st.stack.pop() {
                 let i = packed >> 32;
                 let j = packed & 0xffff_ffff;
-                let key = (base_c + i) * total_w + (base_c + j);
+                let key = ((base_c + i) << 32) | (base_c + j);
                 let mut slot = tri_ht_hash(key) & mask;
                 let k_val = loop {
-                    if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
+                    let s = unsafe { &*ht.add(slot) };
+                    if s.tag != epoch {
                         return -5;
                     }
-                    if unsafe { *st.ht_key.get_unchecked(slot) } == key {
-                        break unsafe { *st.ht_val.get_unchecked(slot) } as u64;
+                    if s.key == key {
+                        break s.val as u64;
                     }
                     slot = (slot + 1) & mask;
                 };

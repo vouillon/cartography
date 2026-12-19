@@ -103,6 +103,7 @@ val chunked :
   chunk_rows:int ->
   read:(int -> int list -> Column.any array) ->
   ?zone:(int -> int -> zone) ->
+  ?advise:(int -> int list -> unit) ->
   ?dict:Dict.t ->
   ?scratch:string ->
   ?release:(unit -> unit) ->
@@ -144,6 +145,10 @@ val iter_chunks :
 val read_chunk : ?columns:int list -> t -> int -> Column.any array
 (** [read_chunk t i]: chunk [i] (all columns, or those at the positions
     [columns]). *)
+
+val advise_chunk : ?columns:int list -> t -> int -> unit
+(** [advise_chunk t i]: advises the OS to prefetch chunk [i] (no-op for
+    in-memory tables). *)
 
 val chunk_count : t -> int
 

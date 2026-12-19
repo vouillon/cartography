@@ -15,6 +15,7 @@ type data =
               [starts.(i+1) - 1]. *)
       read : int -> int list -> Column.any array;
       zone : int -> int -> zone;
+      advise : int -> int list -> unit;
     }
 
 type t = {
@@ -269,15 +270,15 @@ let make ?(sorted_by = []) ?(unique = []) ~name columns =
     release_fn = None;
   }
 
-let chunked def ~length ~chunk_rows ~read ?(zone = fun _ _ -> Unknown) ?dict
-    ?scratch ?release ~sorted_by ~unique () =
+let chunked def ~length ~chunk_rows ~read ?(zone = fun _ _ -> Unknown)
+    ?(advise = fun _ _ -> ()) ?dict ?scratch ?release ~sorted_by ~unique () =
   if chunk_rows < 1 then invalid_arg "Table.chunked: chunk_rows";
   let count = (length + chunk_rows - 1) / chunk_rows in
   let starts = Array.init (count + 1) (fun i -> min length (i * chunk_rows)) in
   {
     id = def.def_id;
     schema = schema_of_def def;
-    data = Chunks { starts; read; zone };
+    data = Chunks { starts; read; zone; advise };
     length;
     sorted_by;
     unique;
@@ -308,7 +309,7 @@ let release t = match t.release_fn with Some f -> f () | None -> ()
    chunk, without zones). *)
 let chunk_view t =
   match t.data with
-  | Chunks { starts; read; zone } -> (starts, read, zone)
+  | Chunks { starts; read; zone; _ } -> (starts, read, zone)
   | Columns c ->
       ( (if t.length = 0 then [| 0 |] else [| 0; t.length |]),
         (fun _ columns -> Array.of_list (List.map (fun j -> c.(j)) columns)),
@@ -331,6 +332,18 @@ let read_chunk ?columns t i =
   let starts, read, _ = chunk_view t in
   if i < 0 || i >= Array.length starts - 1 then invalid_arg "Table.read_chunk";
   read i (Option.value columns ~default:all)
+
+let advise_chunk ?columns t i =
+  match t.data with
+  | Columns _ -> ()
+  | Chunks { starts; advise; _ } ->
+      if i >= 0 && i < Array.length starts - 1 then
+        let columns =
+          match columns with
+          | Some cols -> cols
+          | None -> List.init (Array.length t.schema) Fun.id
+        in
+        advise i columns
 
 (* The chunk holding row [row] (a row of the table). *)
 let chunk_of_row (starts : int array) (row : int) =
@@ -420,6 +433,7 @@ let slice t ranges =
           starts = new_starts;
           read;
           zone = (fun k j -> zone (fst groups.(k)) j);
+          advise = (fun k cols -> advise_chunk ~columns:cols t (fst groups.(k)));
         };
     length = new_starts.(n);
   }
@@ -540,7 +554,19 @@ let with_int8_column t ~name (vals : Engine_buffer.uint8s) ~decode ?keep () =
   ( {
       t with
       schema = Array.append t.schema [| (name, Type.Any Type.Int) |];
-      data = Chunks { starts = new_starts; read; zone };
+      data =
+        Chunks
+          {
+            starts = new_starts;
+            read;
+            zone;
+            advise =
+              (fun k cols ->
+                let c, _, _ = groups.(k) in
+                let base_cols = List.filter (fun j -> j <> new_idx) cols in
+                if not (List.is_empty base_cols) then
+                  advise_chunk ~columns:base_cols t c);
+          };
       length = new_starts.(n);
     },
     col_expr )

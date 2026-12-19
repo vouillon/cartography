@@ -8617,6 +8617,64 @@ fn rice_bit_len32(v: u32) -> usize {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+unsafe fn rice_load_block_32_avx2(
+    src_tagged: *const i64,
+    blk: &mut [u32; 32],
+) -> (u32, u32, bool) {
+    use std::arch::x86_64::*;
+    let sign_mask = _mm256_set1_epi64x(i64::MIN);
+    let bias_i32 = _mm256_set1_epi64x(0x8000_0000i64);
+    let hi32_mask = _mm256_set1_epi64x(-0x1_0000_0000i64);
+    let perm_idx = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+    let mut bad_v = _mm256_setzero_si256();
+    let mut o_v = _mm256_setzero_si256();
+    let mut sum_v = _mm256_setzero_si256();
+    let p = src_tagged as *const __m256i;
+    let out_p = blk.as_mut_ptr() as *mut __m256i;
+    let mut g = 0usize;
+    while g < 4 {
+        let v0 = unsafe { _mm256_loadu_si256(p.add(2 * g)) };
+        let v1 = unsafe { _mm256_loadu_si256(p.add(2 * g + 1)) };
+        let d0 = _mm256_or_si256(_mm256_srli_epi64::<1>(v0), _mm256_and_si256(v0, sign_mask));
+        let d1 = _mm256_or_si256(_mm256_srli_epi64::<1>(v1), _mm256_and_si256(v1, sign_mask));
+        bad_v = _mm256_or_si256(
+            bad_v,
+            _mm256_and_si256(_mm256_add_epi64(d0, bias_i32), hi32_mask),
+        );
+        bad_v = _mm256_or_si256(
+            bad_v,
+            _mm256_and_si256(_mm256_add_epi64(d1, bias_i32), hi32_mask),
+        );
+        let blended = _mm256_blend_epi32::<0xAA>(d0, _mm256_slli_epi64::<32>(d1));
+        let x32 = _mm256_permutevar8x32_epi32(blended, perm_idx);
+        let z = _mm256_xor_si256(_mm256_slli_epi32::<1>(x32), _mm256_srai_epi32::<31>(x32));
+        unsafe { _mm256_storeu_si256(out_p.add(g), z) };
+        o_v = _mm256_or_si256(o_v, z);
+        sum_v = _mm256_add_epi32(sum_v, _mm256_srli_epi32::<5>(z));
+        g += 1;
+    }
+    let bad = _mm256_testz_si256(bad_v, bad_v) == 0;
+    // Horizontal OR of o_v
+    let o128 = _mm_or_si128(
+        _mm256_castsi256_si128(o_v),
+        _mm256_extracti128_si256::<1>(o_v),
+    );
+    let o64 = _mm_or_si128(o128, _mm_srli_si128::<8>(o128));
+    let o32 = _mm_or_si128(o64, _mm_srli_si128::<4>(o64));
+    let o = _mm_cvtsi128_si32(o32) as u32;
+    // Horizontal sum of sum_v
+    let s128 = _mm_add_epi32(
+        _mm256_castsi256_si128(sum_v),
+        _mm256_extracti128_si256::<1>(sum_v),
+    );
+    let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
+    let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
+    let sum = _mm_cvtsi128_si32(s32) as u32;
+    (o, sum, bad)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 unsafe fn rice_qsum_32_avx2(blk: &[u32; 32], sh: i32) -> u32 {
     use std::arch::x86_64::*;
     let s = _mm_cvtsi32_si128(sh);
@@ -8801,21 +8859,51 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
             let m = 32usize.min(len - first);
             let mut o: u32 = 0;
             let mut sum: u32 = 0;
-            let mut bad: i64 = 0;
             let mut cnt = [0u32; 38];
-            for j in 0..m {
-                let d = unsafe { *src_tagged.add(first + j) } >> 1;
-                bad |= d ^ ((d as i32) as i64);
-                let z = ((d << 1) ^ (d >> 31)) as u32;
-                blk[j] = z;
-                o |= z;
-                sum += z >> 5;
-                cnt[rice_bit_len32(z)] += 1;
-            }
-            if bad != 0 {
-                return -2;
-            }
-            let k = rice_choose_k(&blk, m, o, sum, &cnt, use_avx2);
+            let k = if m == 32 && use_avx2 {
+                #[cfg(target_arch = "x86_64")]
+                let (o_v, sum_v, bad) =
+                    unsafe { rice_load_block_32_avx2(src_tagged.add(first), &mut blk) };
+                #[cfg(not(target_arch = "x86_64"))]
+                let (o_v, sum_v, bad) = (0u32, 0u32, false);
+                if bad {
+                    return -2;
+                }
+                o = o_v;
+                sum = sum_v;
+                if o == 0 {
+                    0
+                } else {
+                    let mut j = 0usize;
+                    while j < 32 {
+                        cnt[rice_bit_len32(blk[j])] += 1;
+                        cnt[rice_bit_len32(blk[j + 1])] += 1;
+                        cnt[rice_bit_len32(blk[j + 2])] += 1;
+                        cnt[rice_bit_len32(blk[j + 3])] += 1;
+                        j += 4;
+                    }
+                    rice_choose_k(&blk, 32, o, sum, &cnt, true)
+                }
+            } else {
+                let mut bad: i64 = 0;
+                for j in 0..m {
+                    let d = unsafe { *src_tagged.add(first + j) } >> 1;
+                    bad |= d ^ ((d as i32) as i64);
+                    let z = ((d << 1) ^ (d >> 31)) as u32;
+                    blk[j] = z;
+                    o |= z;
+                    sum += z >> 5;
+                    cnt[rice_bit_len32(z)] += 1;
+                }
+                if bad != 0 {
+                    return -2;
+                }
+                if o == 0 {
+                    0
+                } else {
+                    rice_choose_k(&blk, m, o, sum, &cnt, use_avx2)
+                }
+            };
 
             // Reserve exact per-block upper bounds (+8 bytes for branchless u64 writes).
             sc.unary.reserve(88);
@@ -8830,8 +8918,47 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
             b_len += 1;
 
             if k == 0 {
-                if o < 16 {
-                    if m == 32 {
+                if o == 0 {
+                    let ones = if m == 32 {
+                        0xffff_ffffu64
+                    } else {
+                        (1u64 << m) - 1
+                    };
+                    u_acc |= ones << u_bits;
+                    u_bits += m;
+                    unsafe {
+                        (u_ptr.add(u_len) as *mut u64).write_unaligned(u_acc.to_le());
+                    }
+                    let adv = u_bits >> 3;
+                    u_len += adv;
+                    u_acc >>= adv << 3;
+                    u_bits &= 7;
+                } else if o < 16 {
+                    if m == 32 && o <= 7 {
+                        let mut j = 0usize;
+                        while j < 32 {
+                            let c0 = blk[j] as usize;
+                            u_acc |= 1u64 << (u_bits + c0);
+                            u_bits += c0 + 1;
+                            let c1 = blk[j + 1] as usize;
+                            u_acc |= 1u64 << (u_bits + c1);
+                            u_bits += c1 + 1;
+                            let c2 = blk[j + 2] as usize;
+                            u_acc |= 1u64 << (u_bits + c2);
+                            u_bits += c2 + 1;
+                            let c3 = blk[j + 3] as usize;
+                            u_acc |= 1u64 << (u_bits + c3);
+                            u_bits += c3 + 1;
+                            unsafe {
+                                (u_ptr.add(u_len) as *mut u64).write_unaligned(u_acc.to_le());
+                            }
+                            let adv = u_bits >> 3;
+                            u_len += adv;
+                            u_acc >>= adv << 3;
+                            u_bits &= 7;
+                            j += 4;
+                        }
+                    } else if m == 32 {
                         let mut j = 0usize;
                         while j < 32 {
                             let c0 = blk[j] as usize;
@@ -8925,7 +9052,50 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                 let mut b_acc: u64 = 0;
                 let mut b_bits: usize = 0;
                 if (o >> k) < 16 {
-                    if m == 32 && k <= 28 {
+                    if m == 32 && k <= 14 && (o >> k) <= 7 {
+                        let mut j = 0usize;
+                        while j < 32 {
+                            let v0 = blk[j];
+                            let v1 = blk[j + 1];
+                            let v2 = blk[j + 2];
+                            let v3 = blk[j + 3];
+                            let c0 = (v0 >> k) as usize;
+                            let c1 = (v1 >> k) as usize;
+                            let c2 = (v2 >> k) as usize;
+                            let c3 = (v3 >> k) as usize;
+                            let r0 = (v0 as u64) & mask;
+                            let r1 = (v1 as u64) & mask;
+                            let r2 = (v2 as u64) & mask;
+                            let r3 = (v3 as u64) & mask;
+                            let packed = r0 | (r1 << k) | (r2 << (2 * k)) | (r3 << (3 * k));
+                            b_acc |= packed << b_bits;
+                            b_bits += 4 * k;
+                            unsafe {
+                                (b_ptr.add(b_len) as *mut u64).write_unaligned(b_acc.to_le());
+                            }
+                            let b_adv = b_bits >> 3;
+                            b_len += b_adv;
+                            b_acc >>= b_adv << 3;
+                            b_bits &= 7;
+
+                            u_acc |= 1u64 << (u_bits + c0);
+                            u_bits += c0 + 1;
+                            u_acc |= 1u64 << (u_bits + c1);
+                            u_bits += c1 + 1;
+                            u_acc |= 1u64 << (u_bits + c2);
+                            u_bits += c2 + 1;
+                            u_acc |= 1u64 << (u_bits + c3);
+                            u_bits += c3 + 1;
+                            unsafe {
+                                (u_ptr.add(u_len) as *mut u64).write_unaligned(u_acc.to_le());
+                            }
+                            let u_adv = u_bits >> 3;
+                            u_len += u_adv;
+                            u_acc >>= u_adv << 3;
+                            u_bits &= 7;
+                            j += 4;
+                        }
+                    } else if m == 32 && k <= 28 {
                         let mut j = 0usize;
                         while j < 32 {
                             let v0 = blk[j];

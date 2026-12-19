@@ -67,7 +67,10 @@ let try_reserve n =
                 flush_all ();
                 go ~flushed:true
               end
-              else false
+              else begin
+                Engine_buffer.trim_cache ();
+                false
+              end
             else if Atomic.compare_and_set reserved r (r + want) then begin
               raise_peak (r + want);
               let extra = want - n in
