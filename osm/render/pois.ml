@@ -10,7 +10,6 @@ type stats = {
   places : int;
   labelled_areas : int;
   dropped_nodes : int;
-  merged_stops : int;
   rows : int;
   per_category : (int * int * int) array;
   unnamed_parkings : int array;
@@ -92,20 +91,6 @@ module Row = struct
   let x1 = Table.int def "x1"
   let y1 = Table.int def "y1"
   let area = Table.float def "area"
-end
-
-module Step1 = struct
-  let def = Table.define "render_poi_step1"
-  let m_type = Table.list def Type.int "m_type"
-  let m_id = Table.list def Type.int "m_id"
-  let m_text = Table.list def Type.string "m_text"
-  let named = Table.list def Type.bool "named"
-  let text = Table.list def Type.string "text"
-  let osm_type = Table.list def Type.int "osm_type"
-  let osm_id = Table.list def Type.int "osm_id"
-  let lon = Table.list def Type.int "lon"
-  let lat = Table.list def Type.int "lat"
-  let area = Table.list def Type.float "area"
 end
 
 module Kept = struct
@@ -229,28 +214,6 @@ let nodes (t : Build.tables) =
                  ~box:(lon, lat, lon, lat) ~area:0.
            end)
   |> Q.select row_cols
-
-type step2_bufs = {
-  s_cls : int array;
-  s_prio : int array;
-  s_mz : float array;
-  s_type : int array;
-  s_id : int array;
-  s_lon : int array;
-  s_lat : int array;
-}
-
-let step2_bufs_key =
-  Domain.DLS.new_key (fun () ->
-      {
-        s_cls = [| 0 |];
-        s_prio = [| 0 |];
-        s_mz = [| 0. |];
-        s_type = [| 0 |];
-        s_id = [| 0 |];
-        s_lon = [| 0 |];
-        s_lat = [| 0 |];
-      })
 
 let point_buf_key = Domain.DLS.new_key (fun () -> ([| 0 |], [| 0 |]))
 
@@ -422,9 +385,6 @@ let areas (t : Build.tables) =
 
 (* ---- Duplicates ---- *)
 
-let bus_stop = Poi_style.index "bus_stop"
-let tram_stop = Poi_style.index "tram_stop"
-
 (* Metres to 1e-7 degrees: of latitude, and of longitude at a latitude. *)
 let lat_units m = m /. 111_195. *. 1e7
 
@@ -435,13 +395,6 @@ let lon_units m lat =
   *. 1e7
 
 module Int_tbl = Hashtbl.Make (Int)
-
-module Group_tbl = Hashtbl.Make (struct
-  type t = int * string
-
-  let equal (c1, s1) (c2, s2) = c1 = c2 && String.equal s1 s2
-  let hash (c, s) = c * 31 lxor String.hash s
-end)
 
 let dedup ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat ~box =
   let n = Array.length cat in
@@ -506,68 +459,9 @@ let dedup ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat ~box =
   let dropped_nodes =
     Array.fold_left (fun n d -> if d then n + 1 else n) 0 dropped
   in
-  (* Stops of one name within 100 m of a group's first stop. *)
-  let groups = Group_tbl.create 1024 in
-  (* (cat, text) -> groups: (first, members) list, newest first *)
-  let member = Array.make n (-1) in
-  let merged = ref 0 in
-  Array.iter
-    (fun i ->
-      if
-        (not dropped.(i))
-        && (cat.(i) = bus_stop || cat.(i) = tram_stop)
-        && named.(i)
-      then begin
-        let k = (cat.(i), text.(i)) in
-        let gs = Option.value (Group_tbl.find_opt groups k) ~default:[] in
-        let near (f, _) =
-          let dy = float (lat.(i) - lat.(f)) /. lat_units 1.
-          and dx = float (lon.(i) - lon.(f)) /. lon_units 1. lat.(f) in
-          Float.hypot dx dy <=. 100.
-        in
-        (* The first group (the oldest) whose first stop is near. *)
-        match List.find_opt near (List.rev gs) with
-        | Some (f, _) ->
-            member.(i) <- f;
-            incr merged
-        | None -> Group_tbl.replace groups k ((i, ()) :: gs)
-      end)
-    order;
-  let sx = Int_tbl.create 64
-  and sy = Int_tbl.create 64
-  and sn = Int_tbl.create 64 in
-  Array.iter
-    (fun i ->
-      if member.(i) >= 0 then begin
-        let f = member.(i) in
-        let add t v =
-          Int_tbl.replace t f
-            (Option.value (Int_tbl.find_opt t f) ~default:0 + v)
-        in
-        add sx lon.(i);
-        add sy lat.(i);
-        add sn 1
-      end)
-    order;
-  let kept =
-    List.filter
-      (fun i -> (not dropped.(i)) && member.(i) < 0)
-      (Array.to_list order)
-  in
-  let anchors =
-    List.map
-      (fun i ->
-        match Int_tbl.find_opt sn i with
-        | None -> (lon.(i), lat.(i))
-        | Some m ->
-            let mean s v =
-              int_of_float
-                (Float.round (float (Int_tbl.find s i + v) /. float (m + 1)))
-            in
-            (mean sx lon.(i), mean sy lat.(i)))
-      kept
-  in
-  (Array.of_list kept, Array.of_list anchors, dropped_nodes, !merged)
+  let kept = List.filter (fun i -> not dropped.(i)) (Array.to_list order) in
+  let anchors = List.map (fun i -> (lon.(i), lat.(i))) kept in
+  (Array.of_list kept, Array.of_list anchors, dropped_nodes, 0)
 
 (* ---- The table ---- *)
 
@@ -576,7 +470,6 @@ let counts_lock = Mutex.create ()
 let cnt_nodes = ref 0
 let cnt_areas = ref 0
 let cnt_dropped = ref 0
-let cnt_merged = ref 0
 let cnt_pk = ref [||]
 
 let reset_counts () =
@@ -584,7 +477,6 @@ let reset_counts () =
       cnt_nodes := 0;
       cnt_areas := 0;
       cnt_dropped := 0;
-      cnt_merged := 0;
       cnt_pk := Array.make (Array.length parking_sizes) 0)
 
 let add_step1_counts ~nodes ~areas ~dropped ~pk =
@@ -596,9 +488,6 @@ let add_step1_counts ~nodes ~areas ~dropped ~pk =
       for k = 0 to Array.length dst - 1 do
         dst.(k) <- dst.(k) + pk.(k)
       done)
-
-let add_merged_count m =
-  if m > 0 then Mutex.protect counts_lock (fun () -> cnt_merged := !cnt_merged + m)
 
 let step1_cols : Exprs.t =
   [
@@ -618,9 +507,9 @@ let step1_cols : Exprs.t =
   ]
 
 let materialize ?(sort = true) db (t : Build.tables) =
-  (* Stage 1: per (cat, 1-degree tile) node-in-area drop (parallel & out-of-core). *)
-  let step1_udf =
-    Agg.udf_record "poi_dedup_tile" Step1.def step1_cols (fun g o ->
+  (* Per (cat, 1-degree tile) node-in-area drop (parallel & out-of-core). *)
+  let dedup_udf =
+    Agg.udf_record "poi_dedup_tile" Kept.def step1_cols (fun g o ->
         let n = Group.length g in
         let col c = Group.column g c in
         let ints c =
@@ -740,209 +629,39 @@ let materialize ?(sort = true) db (t : Build.tables) =
           ~dropped:!dropped_nodes ~pk;
         let kept = Array.of_list (List.rev !kept_rev) in
         let klen = Array.length kept in
-        let is_stop_cat = cat_val = bus_stop || cat_val = tram_stop in
-        Record.set_int_array o Step1.m_type
-          (Array.init klen (fun k ->
-               let i = Array.unsafe_get kept k in
-               if is_stop_cat && Array.unsafe_get named i then -1
-               else Array.unsafe_get osm_type i));
-        Record.set_int_array o Step1.m_id
-          (Array.init klen (fun k ->
-               let i = Array.unsafe_get kept k in
-               if is_stop_cat && Array.unsafe_get named i then -1
-               else Array.unsafe_get osm_id i));
-        Record.set o Step1.m_text
-          (List.init klen (fun k ->
-               let i = Array.unsafe_get kept k in
-               if is_stop_cat && Array.unsafe_get named i then
-                 Array.unsafe_get text i
-               else ""));
-        Record.set o Step1.named
-          (List.init klen (fun k ->
-               Array.unsafe_get named (Array.unsafe_get kept k)));
-        Record.set o Step1.text
-          (List.init klen (fun k ->
-               Array.unsafe_get text (Array.unsafe_get kept k)));
-        Record.set_int_array o Step1.osm_type
-          (Array.init klen (fun k ->
-               Array.unsafe_get osm_type (Array.unsafe_get kept k)));
-        Record.set_int_array o Step1.osm_id
-          (Array.init klen (fun k ->
-               Array.unsafe_get osm_id (Array.unsafe_get kept k)));
-        Record.set_int_array o Step1.lon
-          (Array.init klen (fun k ->
-               Array.unsafe_get lon (Array.unsafe_get kept k)));
-        Record.set_int_array o Step1.lat
-          (Array.init klen (fun k ->
-               Array.unsafe_get lat (Array.unsafe_get kept k)));
-        Record.set_float_array o Step1.area
-          (Array.init klen (fun k ->
-               Array.unsafe_get area (Array.unsafe_get kept k))))
-  in
-  let s1_cat = col ~ty:Type.int "cat"
-  and s1_m_type = col ~ty:Type.int "m_type"
-  and s1_m_id = col ~ty:Type.int "m_id"
-  and s1_m_text = col ~ty:Type.string "m_text"
-  and s1_named = col ~ty:Type.bool "named"
-  and s1_text = col ~ty:Type.string "text"
-  and s1_osm_type = col ~ty:Type.int "osm_type"
-  and s1_osm_id = col ~ty:Type.int "osm_id"
-  and s1_lon = col ~ty:Type.int "lon"
-  and s1_lat = col ~ty:Type.int "lat"
-  and s1_area = col ~ty:Type.float "area" in
-  (* Stage 2: per (cat, text) 100 m greedy stop merge (non-stops are 1-row groups). *)
-  let step2_udf =
-    Agg.udf_record "poi_merge_stops" Kept.def
-      [
-        s1_cat;
-        s1_m_type;
-        s1_named;
-        s1_text;
-        s1_osm_type;
-        s1_osm_id;
-        s1_lon;
-        s1_lat;
-        s1_area;
-      ]
-      (fun g o ->
-        let n = Group.length g in
-        let col c = Group.column g c in
-        let cat_val = Slice.get (col s1_cat) 0 in
         let grp = Poi_style.categories.(cat_val).group in
         let cls_val = Label_style.count + cat_val in
         let mz_val = Poi_style.group_zoom grp in
-        let m_type_val = Slice.get (col s1_m_type) 0 in
-        let named_s = col s1_named
-        and text_s = col s1_text
-        and osm_type_s = col s1_osm_type
-        and osm_id_s = col s1_osm_id
-        and lon_s = col s1_lon
-        and lat_s = col s1_lat
-        and area_s = col s1_area in
-        let prio_of nm la ar =
-          let c = Float.cos (float la *. 1e-7 *. Float.pi /. 180.) in
-          Poi_style.priority ~cat:cat_val ~group:grp ~named:nm
-            ~ground_m2:(ar *. c *. c)
-        in
-        if n = 1 then begin
-          let la = Slice.get lat_s 0 in
-          let p = prio_of (Slice.get named_s 0) la (Slice.get area_s 0) in
-          let sb = Domain.DLS.get step2_bufs_key in
-          Array.unsafe_set sb.s_cls 0 cls_val;
-          Array.unsafe_set sb.s_prio 0 p;
-          Array.unsafe_set sb.s_mz 0 mz_val;
-          Array.unsafe_set sb.s_type 0 (Slice.get osm_type_s 0);
-          Array.unsafe_set sb.s_id 0 (Slice.get osm_id_s 0);
-          Array.unsafe_set sb.s_lon 0 (Slice.get lon_s 0);
-          Array.unsafe_set sb.s_lat 0 la;
-          Record.set_int_array o Kept.cls sb.s_cls;
-          Record.set_int_array o Kept.priority sb.s_prio;
-          Record.set_float_array o Kept.min_zoom sb.s_mz;
-          Record.set o Kept.text [ Slice.get text_s 0 ];
-          Record.set_int_array o Kept.osm_type sb.s_type;
-          Record.set_int_array o Kept.osm_id sb.s_id;
-          Record.set_int_array o Kept.lon sb.s_lon;
-          Record.set_int_array o Kept.lat sb.s_lat
-        end
-        else if m_type_val >= 0 then begin
-          Record.set_int_array o Kept.cls (Array.make n cls_val);
-          Record.set_int_array o Kept.priority
-            (Array.init n (fun i ->
-                 prio_of (Slice.get named_s i) (Slice.get lat_s i)
-                   (Slice.get area_s i)));
-          Record.set_float_array o Kept.min_zoom (Array.make n mz_val);
-          Record.set o Kept.text (List.init n (Slice.get text_s));
-          Record.set_int_array o Kept.osm_type
-            (Array.init n (Slice.get osm_type_s));
-          Record.set_int_array o Kept.osm_id (Array.init n (Slice.get osm_id_s));
-          Record.set_int_array o Kept.lon (Array.init n (Slice.get lon_s));
-          Record.set_int_array o Kept.lat (Array.init n (Slice.get lat_s))
-        end
-        else begin
-          let osm_type = Array.init n (Slice.get osm_type_s) in
-          let osm_id = Array.init n (Slice.get osm_id_s) in
-          let lon = Array.init n (Slice.get lon_s) in
-          let lat = Array.init n (Slice.get lat_s) in
-          let order = Array.init n Fun.id in
-          Array.sort
-            (fun i j ->
-              let c = Int.compare osm_type.(i) osm_type.(j) in
-              if c <> 0 then c else Int.compare osm_id.(i) osm_id.(j))
-            order;
-          (* Greedy 100 m clustering in ascending (osm_type, osm_id) order. *)
-          let heads = ref [] in
-          let sx = Array.make n 0
-          and sy = Array.make n 0
-          and sn = Array.make n 0 in
-          let merged = ref 0 in
-          for idx = 0 to n - 1 do
-            let i = order.(idx) in
-            let near f =
-              let dy = float (lat.(i) - lat.(f)) /. lat_units 1.
-              and dx = float (lon.(i) - lon.(f)) /. lon_units 1. lat.(f) in
-              Float.hypot dx dy <=. 100.
-            in
-            match List.find_opt near (List.rev !heads) with
-            | Some f ->
-                sx.(f) <- sx.(f) + lon.(i);
-                sy.(f) <- sy.(f) + lat.(i);
-                sn.(f) <- sn.(f) + 1;
-                incr merged
-            | None -> heads := i :: !heads
-          done;
-          add_merged_count !merged;
-          let kept = Array.of_list (List.rev !heads) in
-          let klen = Array.length kept in
-          Record.set_int_array o Kept.cls (Array.make klen cls_val);
-          Record.set_int_array o Kept.priority
-            (Array.map
-               (fun i -> prio_of true lat.(i) (Slice.get area_s i))
-               kept);
-          Record.set_float_array o Kept.min_zoom (Array.make klen mz_val);
-          Record.set o Kept.text
-            (List.init klen (fun _ -> Slice.get text_s 0));
-          Record.set_int_array o Kept.osm_type
-            (Array.map (fun i -> osm_type.(i)) kept);
-          Record.set_int_array o Kept.osm_id
-            (Array.map (fun i -> osm_id.(i)) kept);
-          Record.set_int_array o Kept.lon
-            (Array.map
-               (fun i ->
-                 let m = sn.(i) in
-                 if m = 0 then lon.(i)
-                 else
-                   int_of_float
-                     (Float.round (float (sx.(i) + lon.(i)) /. float (m + 1))))
-               kept);
-          Record.set_int_array o Kept.lat
-            (Array.map
-               (fun i ->
-                 let m = sn.(i) in
-                 if m = 0 then lat.(i)
-                 else
-                   int_of_float
-                     (Float.round (float (sy.(i) + lat.(i)) /. float (m + 1))))
-               kept)
-        end)
+        Record.set_int_array o Kept.cls (Array.make klen cls_val);
+        Record.set_int_array o Kept.priority
+          (Array.init klen (fun k ->
+               let i = Array.unsafe_get kept k in
+               let la = Array.unsafe_get lat i in
+               let c = Float.cos (float la *. 1e-7 *. Float.pi /. 180.) in
+               Poi_style.priority ~cat:cat_val ~group:grp
+                 ~named:(Array.unsafe_get named i)
+                 ~ground_m2:(Array.unsafe_get area i *. c *. c)));
+        Record.set_float_array o Kept.min_zoom (Array.make klen mz_val);
+        Record.set o Kept.text
+          (List.init klen (fun k ->
+               Array.unsafe_get text (Array.unsafe_get kept k)));
+        Record.set_int_array o Kept.osm_type
+          (Array.init klen (fun k ->
+               Array.unsafe_get osm_type (Array.unsafe_get kept k)));
+        Record.set_int_array o Kept.osm_id
+          (Array.init klen (fun k ->
+               Array.unsafe_get osm_id (Array.unsafe_get kept k)));
+        Record.set_int_array o Kept.lon
+          (Array.init klen (fun k ->
+               Array.unsafe_get lon (Array.unsafe_get kept k)));
+        Record.set_int_array o Kept.lat
+          (Array.init klen (fun k ->
+               Array.unsafe_get lat (Array.unsafe_get kept k))))
   in
   let u_lon = col ~ty:Type.int "lon" and u_lat = col ~ty:Type.int "lat" in
   let q =
     Q.union [ nodes t; areas t ]
-    |> Q.group_by [ Row.cat; Row.tile ] [ step1_udf ]
-    |> Q.unnest
-         [
-           Step1.m_type;
-           Step1.m_id;
-           Step1.m_text;
-           Step1.named;
-           Step1.text;
-           Step1.osm_type;
-           Step1.osm_id;
-           Step1.lon;
-           Step1.lat;
-           Step1.area;
-         ]
-    |> Q.group_by [ s1_cat; s1_m_type; s1_m_id; s1_m_text ] [ step2_udf ]
+    |> Q.group_by [ Row.cat; Row.tile ] [ dedup_udf ]
     |> Q.unnest
          [
            Kept.cls;
@@ -991,9 +710,9 @@ let materialize ?(sort = true) db (t : Build.tables) =
   reset_counts ();
   Db.materialize db path q;
   let table = Db.table db path ~def:Labels.Label.def in
-  let nn, na, dropped_nodes, merged_stops, unnamed_parkings =
+  let nn, na, dropped_nodes, unnamed_parkings =
     Mutex.protect counts_lock (fun () ->
-        (!cnt_nodes, !cnt_areas, !cnt_dropped, !cnt_merged, !cnt_pk))
+        (!cnt_nodes, !cnt_areas, !cnt_dropped, !cnt_pk))
   in
   let unnamed, places, labelled_areas = collect_local_counts gen in
   let per_r = Array.make Poi_style.count 0
@@ -1024,7 +743,6 @@ let materialize ?(sort = true) db (t : Build.tables) =
       places;
       labelled_areas;
       dropped_nodes;
-      merged_stops;
       rows = Table.length table;
       per_category = per;
       unnamed_parkings;

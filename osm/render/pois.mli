@@ -8,14 +8,10 @@
     water, a park or a wood, are left out. An area is anchored at the pole of
     inaccessibility of its largest polygon ({!Labels.area_anchor}).
 
-    {b Duplicates} (one aggregate over every point of interest, in the order of type and
-    id, so that the result does not depend on how the work is cut):
+    {b Duplicates} (in the order of type and id, so that the result does not depend on how
+    the work is cut):
     - a node lying in the box of an area of the same category, grown by 30 m, is dropped
-      when their names are equal or one of them has none;
-    - bus stops and tram stops of the same name within 100 m of each other are one: the
-      stops are taken by type and id, each joins the first group whose first stop is
-      within 100 m and has its name, else starts a group; a group is drawn at the mean of
-      its stops, under the id of its first.
+      when their names are equal or one of them has none.
 
     Row fields: [priority] {!Poi_style.priority}, [min_zoom] the group's zoom
     ({!Poi_style.group_zoom}), [max_zoom] none, [text] the name or [""] (an icon alone). *)
@@ -32,7 +28,6 @@ type stats = {
   labelled_areas : int;
       (** Areas of a category left out: labelled as water, a park or a wood. *)
   dropped_nodes : int;  (** Nodes in an area of their category. *)
-  merged_stops : int;  (** Stops merged into another. *)
   rows : int;
   per_category : (int * int * int) array;
       (** Per category: rows, named rows, rows from areas (after the
@@ -60,7 +55,6 @@ val dedup :
   box:(int * int * int * int) array ->
   int array * (int * int) array * int * int
 (** The pure core of the duplicates, for tests: the inputs in any order; the
-    indices kept, in the order of type and id, with their anchors (lon, lat; the
-    mean of a group of stops), the nodes dropped and the stops merged. [box]
-    (lon, lat, lon, lat, 1e-7 degrees) is the area's box, the point for a node
-    ([osm_type] 0). *)
+    indices kept, in the order of type and id, with their anchors (lon, lat),
+    the nodes dropped and 0 (no stops merged). [box] (lon, lat, lon, lat, 1e-7
+    degrees) is the area's box, the point for a node ([osm_type] 0). *)

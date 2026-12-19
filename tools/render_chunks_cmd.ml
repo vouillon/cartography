@@ -375,8 +375,8 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain
           let module PS = Osm_render.Poi_style in
           Printf.printf
             "points of interest: %d rows, from %d nodes and %d areas; %d nodes \
-             dropped in an area of their category, %d stops merged\n"
-            s.rows s.nodes s.areas s.dropped_nodes s.merged_stops;
+             dropped in an area of their category\n"
+            s.rows s.nodes s.areas s.dropped_nodes;
           Printf.printf
             "  left out: unnamed %d (group 1), %d (2), %d (3); %d place nodes, \
              %d areas labelled as water, parks or woods\n"
