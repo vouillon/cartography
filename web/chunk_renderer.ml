@@ -1484,7 +1484,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             in
             let z_shadow =
               if n_opaque > 0 then
-                0.99 -. (1.98 *. (float first_bldg_r -. 0.5) /. float n_runs)
+                1. -. (2. *. (float first_bldg_r +. 0.5) /. float (n_runs + 2))
               else 0.
             in
             let used_shadow = ref false in
