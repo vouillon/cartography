@@ -136,6 +136,10 @@ val end_frame : t -> unit
 val kill : t -> unit
 (** Terminates the worker without telling the page (a test of {!check}). *)
 
+val clear_rows : t -> unit
+(** Releases all cached candidate buffers held for the worker (called after
+    fallback once a local placement replaces the worker's step). *)
+
 val stats : t -> Js.Unsafe.any
 (** For the [__map.labelWorker()] hook: start-up, messages, main-thread time
     receiving them and reading candidates, and the worker's own counters (its

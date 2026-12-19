@@ -55,7 +55,10 @@ type t = {
   mutable ah : int;
   mutable dpr : float;
   entries : (entry * shelf) Pair_tbl.t;
-  widths : float Pair_tbl.t;  (** Text width, device pixels. *)
+  widths : float Pair_tbl.t;  (** Text width, device pixels (capped). *)
+  mutable widths_old : float Pair_tbl.t;
+  font_cache : string array;
+      (** Per-class CSS font string at current [dpr]. *)
   mutable shelves : shelf list;
   mutable bottom : int;
   mutable font : string;
@@ -103,7 +106,7 @@ and slot = {
   ch : int;  (** The rectangle cleared: the gutter and the shelf's height. *)
 }
 
-and pre = Coming | Drawn of int * int * Js.Unsafe.any
+and pre = Coming of float | Drawn of int * int * Js.Unsafe.any
 
 and request = {
   r_seq : int;
@@ -123,12 +126,20 @@ let atlas_w = 2048
 let fonts =
   {|"Noto Sans", "DejaVu Sans", Roboto, "Helvetica Neue", Arial, sans-serif|}
 
-let font t cls =
-  let s = t.styles.(cls) in
+let font_of_style (s : Map_labels.style) dpr =
   Printf.sprintf "%s%s%.2fpx %s"
     (if s.italic then "italic " else "")
     (if s.bold then "bold " else "")
-    (s.size_px *. t.dpr) fonts
+    (s.size_px *. dpr) fonts
+
+let font t cls =
+  let cached = t.font_cache.(cls) in
+  if not (String.equal cached "") then cached
+  else begin
+    let f = font_of_style t.styles.(cls) t.dpr in
+    t.font_cache.(cls) <- f;
+    f
+  end
 
 let set (o : Js.Unsafe.any) name v = Js.Unsafe.set o (Js.string name) v
 let str s = Js.Unsafe.inject (Js.string s)
@@ -136,6 +147,7 @@ let num f = Js.Unsafe.inject (Js.number_of_float f)
 
 let make_texture (gl : Gl.ctx) w h =
   let tex = gl##createTexture in
+  gl##activeTexture gl##._TEXTURE0;
   gl##bindTexture gl##._TEXTURE_2D_ tex;
   gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RGBA8_ w h;
   List.iter
@@ -186,6 +198,8 @@ let create ?rows ?(icons = [||]) gl styles =
     dpr = 1.;
     entries = Pair_tbl.create 1024;
     widths = Pair_tbl.create 4096;
+    widths_old = Pair_tbl.create 16;
+    font_cache = Array.make (Array.length styles) "";
     shelves = [];
     bottom = 0;
     rasterised = 0;
@@ -238,7 +252,7 @@ let clear t =
   t.requests <- [];
   t.shelves <- [];
   t.bottom <- 0;
-  clear_canvas t;
+  if Option.is_none t.drawer then clear_canvas t;
   t.gl##deleteTexture t.texture;
   t.texture <- make_texture t.gl t.aw t.ah;
   t.reset_ms <- t.reset_ms +. (now () -. t0)
@@ -252,10 +266,12 @@ let set_dpr t dpr =
   else begin
     t.dpr <- dpr;
     Pair_tbl.reset t.widths;
+    Pair_tbl.reset t.widths_old;
+    Array.fill t.font_cache 0 (Array.length t.font_cache) "";
+    t.font <- "";
     let h = atlas_height ?rows:t.rows dpr in
     if h <> t.ah then begin
       if Option.is_none t.drawer then t.canvas##.height := h;
-      t.font <- "";
       t.ah <- h
     end;
     Pair_tbl.reset t.pre;
@@ -313,19 +329,44 @@ let set_font t cls =
     t.font <- f
   end
 
+(* Two-generation cap on [t.widths] so long panning sessions do not grow
+   unboundedly while keeping hot texts cached. *)
+let widths_cap = 32768
+
+let widths_find t key =
+  match Pair_tbl.find_opt t.widths key with
+  | Some _ as r -> r
+  | None -> (
+      match Pair_tbl.find_opt t.widths_old key with
+      | Some w as r ->
+          Pair_tbl.replace t.widths key w;
+          r
+      | None -> None)
+
+let widths_put t key w =
+  if Pair_tbl.length t.widths >= widths_cap then begin
+    let prev = t.widths_old in
+    Pair_tbl.reset prev;
+    let cur = Pair_tbl.create 4096 in
+    Pair_tbl.iter (fun k v -> Pair_tbl.replace cur k v) t.widths;
+    t.widths_old <- cur;
+    Pair_tbl.reset t.widths
+  end;
+  Pair_tbl.replace t.widths key w
+
 let rec text_width t ~cls text =
-  match Pair_tbl.find_opt t.widths (cls, text) with
+  match widths_find t (cls, text) with
   | Some w -> w
   | None when String.contains text '\n' ->
       let w = widest (text_width t ~cls) text in
-      Pair_tbl.replace t.widths (cls, text) w;
+      widths_put t (cls, text) w;
       w
   | None ->
       let t0 = now () in
       set_font t cls;
       let m = Js.Unsafe.meth_call t.ctx "measureText" [| str text |] in
       let w = Js.float_of_number (Js.Unsafe.get m (Js.string "width")) in
-      Pair_tbl.replace t.widths (cls, text) w;
+      widths_put t (cls, text) w;
       t.measured <- t.measured + 1;
       t.measure_ms <- t.measure_ms +. (now () -. t0);
       w
@@ -336,8 +377,7 @@ let text_px t ~cls text =
     (text_width t ~cls text)
 
 let set_width t ~cls text w =
-  if not (Pair_tbl.mem t.widths (cls, text)) then
-    Pair_tbl.replace t.widths (cls, text) w
+  if Option.is_none (widths_find t (cls, text)) then widths_put t (cls, text) w
 
 let size t ~cls text =
   let w, h = text_px t ~cls text in
@@ -346,7 +386,7 @@ let size t ~cls text =
 let min_size t ~cls text =
   let lines = Label_place.line_count text in
   let tw =
-    match Pair_tbl.find_opt t.widths (cls, text) with
+    match widths_find t (cls, text) with
     | Some tw -> tw
     | None -> least_width t.styles.(cls) ~dpr:t.dpr text
   in
@@ -403,8 +443,16 @@ let alloc t w h =
           match lru with
           | None -> None
           | Some s ->
-              List.iter (Pair_tbl.remove t.entries) s.keys;
-              List.iter (Pair_tbl.remove t.waiting) s.keys;
+              List.iter
+                (fun k ->
+                  Pair_tbl.remove t.entries k;
+                  (match Pair_tbl.find_opt t.waiting k with
+                  | Some seq ->
+                      Int_tbl.remove t.sent seq;
+                      Pair_tbl.remove t.waiting k
+                  | None -> ());
+                  Pair_tbl.remove t.promised k)
+                s.keys;
               s.keys <- [];
               s.sx <- 0;
               t.evictions <- t.evictions + 1;
@@ -588,6 +636,10 @@ let request t (seq, sl) =
    height: it does not know the place). *)
 let fits_pre sl bw bh = bw = sl.iw + 1 && bh = sl.ih
 
+(* An announced [Coming] image that never arrived within [coming_max_ms] is
+   dropped so a cancelled pre-draw batch never stalls a future [obtain]. *)
+let coming_max_ms = 5000.
+
 (* The image of [key], given a place: drawn in advance (queued for upload), coming
    (waited for), else asked of the drawer. *)
 let obtain t key s ~x ~y ~w ~h =
@@ -598,9 +650,12 @@ let obtain t key s ~x ~y ~w ~h =
       t.pre_bytes <- t.pre_bytes - (4 * bw * bh);
       t.predrawn <- t.predrawn + 1;
       Queue.add (seq, bw, bh, buf) t.arrived
-  | Some Coming ->
+  | Some (Coming at) when now () -. at <=. coming_max_ms ->
       Pair_tbl.remove t.pre key;
       Pair_tbl.replace t.promised key (seq, now ())
+  | Some (Coming _) ->
+      Pair_tbl.remove t.pre key;
+      request t r
   | Some (Drawn (bw, bh, _)) ->
       Pair_tbl.remove t.pre key;
       t.pre_bytes <- t.pre_bytes - (4 * bw * bh);
@@ -715,7 +770,17 @@ let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
            else
              draw_text ctx ~font:(get_s fonts i) ~halo (get_s texts i) ~x0:0
                ~y0:0 ~w ~h ~cw ~ch
-         with _ -> ());
+         with _ ->
+           (* Clear to black so a failed draw never reads back stale pixels from
+              the previous label in the batch. *)
+           ignore (Js.Unsafe.meth_call ctx "save" [||] : Js.Unsafe.any);
+           set ctx "globalCompositeOperation" (str "source-over");
+           set ctx "fillStyle" (str "#000");
+           ignore
+             (Js.Unsafe.meth_call ctx "fillRect"
+                [| num 0.; num 0.; num (float cw); num (float ch) |]
+               : Js.Unsafe.any);
+           ignore (Js.Unsafe.meth_call ctx "restore" [||] : Js.Unsafe.any));
         let img =
           Js.Unsafe.meth_call ctx "getImageData"
             [| num 0.; num 0.; num (float cw); num (float ch) |]
@@ -757,11 +822,12 @@ let present (d : Js.Unsafe.any) f =
 let offer t (d : Js.Unsafe.any) =
   let matched = ref false in
   if Js.float_of_number (Js.Unsafe.get d (Js.string "dpr")) =. t.dpr then begin
+    let time = now () in
     if present d "ecls" then
       Array.iter
         (fun key ->
           if not (Pair_tbl.mem t.entries key || Pair_tbl.mem t.pre key) then
-            Pair_tbl.replace t.pre key Coming)
+            Pair_tbl.replace t.pre key (Coming time))
         (keys_of d "ecls" "etexts");
     if present d "icls" then begin
       let keys = keys_of d "icls" "itexts" in
@@ -804,11 +870,19 @@ let offer t (d : Js.Unsafe.any) =
                 t.pre_bytes <- t.pre_bytes + (4 * bw * bh)
               end)
         keys;
-      if t.pre_bytes > pre_max_bytes then begin
+      if t.pre_bytes > pre_max_bytes || Pair_tbl.length t.pre > 4096 then begin
+        let cutoff = time -. coming_max_ms in
+        let kept_bytes = ref 0 in
         Pair_tbl.filter_map_inplace
-          (fun _ p -> match p with Drawn _ -> None | Coming -> Some Coming)
+          (fun _ p ->
+            match p with
+            | Drawn (w, h, _) when t.pre_bytes <= pre_max_bytes ->
+                kept_bytes := !kept_bytes + (4 * w * h);
+                Some p
+            | Drawn _ -> None
+            | Coming at -> if at >=. cutoff then Some p else None)
           t.pre;
-        t.pre_bytes <- 0
+        t.pre_bytes <- !kept_bytes
       end
     end
   end;
@@ -850,7 +924,10 @@ let upload_arrived t ~max_bytes =
         | Some s when s = seq ->
             Pair_tbl.remove t.waiting sl.key;
             if cw > 0 && ch > 0 then begin
-              if !n = 0 then gl##bindTexture gl##._TEXTURE_2D_ t.texture;
+              if !n = 0 then begin
+                gl##activeTexture gl##._TEXTURE0;
+                gl##bindTexture gl##._TEXTURE_2D_ t.texture
+              end;
               let sub x y w h (px : Typed_array.uint8Array Js.t) =
                 ignore
                   (Js.Unsafe.meth_call gl "texSubImage2D"
@@ -1005,6 +1082,7 @@ let flush t =
         let data = Js.Unsafe.get img (Js.string "data") in
         t.readback_ms <- t.readback_ms +. (now () -. t0);
         if not !bound then begin
+          gl##activeTexture gl##._TEXTURE0;
           gl##bindTexture gl##._TEXTURE_2D_ t.texture;
           bound := true
         end;

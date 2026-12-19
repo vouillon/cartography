@@ -79,7 +79,9 @@ let fonts =
 type measurer = {
   ctx : Js.Unsafe.any;
   mutable font : string;
-  widths : float Pair_tbl.t;  (** Text width, device pixels. *)
+  widths : float Pair_tbl.t;  (** Text width, device pixels (capped). *)
+  mutable widths_old : float Pair_tbl.t;
+  font_cache : string array;
   mutable dpr : float;
   mutable ah : int;
       (** The page's atlas height (texts over a quarter never fit). *)
@@ -88,45 +90,79 @@ type measurer = {
 }
 
 let atlas_w = 2048
+let widths_cap = 32768
 
-let make_measurer () =
+let make_measurer nstyles =
   let canvas =
     Js.Unsafe.new_obj Js.Unsafe.global##._OffscreenCanvas [| inj 1; inj 1 |]
   in
+  let ctx = Js.Unsafe.meth_call canvas "getContext" [| str "2d" |] in
+  if not (present ctx) then failwith "OffscreenCanvas 2d context unavailable";
   {
-    ctx = Js.Unsafe.meth_call canvas "getContext" [| str "2d" |];
+    ctx;
     font = "";
     widths = Pair_tbl.create 4096;
+    widths_old = Pair_tbl.create 16;
+    font_cache = Array.make nstyles "";
     dpr = 1.;
     ah = 1024;
     measured = 0;
     measure_ms = 0.;
   }
 
-let font (styles : Map_labels.style array) dpr cls =
-  let s = styles.(cls) in
-  Printf.sprintf "%s%s%.2fpx %s"
-    (if s.italic then "italic " else "")
-    (if s.bold then "bold " else "")
-    (s.size_px *. dpr) fonts
+let font_cached ms (styles : Map_labels.style array) cls =
+  let cached = ms.font_cache.(cls) in
+  if not (String.equal cached "") then cached
+  else begin
+    let s = styles.(cls) in
+    let f =
+      Printf.sprintf "%s%s%.2fpx %s"
+        (if s.italic then "italic " else "")
+        (if s.bold then "bold " else "")
+        (s.size_px *. ms.dpr) fonts
+    in
+    ms.font_cache.(cls) <- f;
+    f
+  end
+
+let widths_find ms key =
+  match Pair_tbl.find_opt ms.widths key with
+  | Some _ as r -> r
+  | None -> (
+      match Pair_tbl.find_opt ms.widths_old key with
+      | Some w as r ->
+          Pair_tbl.replace ms.widths key w;
+          r
+      | None -> None)
+
+let widths_put ms key w =
+  if Pair_tbl.length ms.widths >= widths_cap then begin
+    let prev = ms.widths_old in
+    Pair_tbl.reset prev;
+    let cur = Pair_tbl.create 4096 in
+    Pair_tbl.iter (fun k v -> Pair_tbl.replace cur k v) ms.widths;
+    ms.widths_old <- cur;
+    Pair_tbl.reset ms.widths
+  end;
+  Pair_tbl.replace ms.widths key w
 
 let rec text_width ms styles ~cls text =
-  match Pair_tbl.find_opt ms.widths (cls, text) with
+  match widths_find ms (cls, text) with
   | Some w -> w
   | None when String.contains text '\n' ->
       let w = Text_atlas.widest (text_width ms styles ~cls) text in
-      Pair_tbl.replace ms.widths (cls, text) w;
+      widths_put ms (cls, text) w;
       w
   | None ->
       let t0 = now () in
-      let f = font styles ms.dpr cls in
+      let f = font_cached ms styles cls in
       if not (String.equal f ms.font) then begin
         Js.Unsafe.set ms.ctx (Js.string "font") (str f);
         ms.font <- f
       end;
       let m = Js.Unsafe.meth_call ms.ctx "measureText" [| str text |] in
       let w = Js.float_of_number (Js.Unsafe.get m (Js.string "width")) in
-      Pair_tbl.replace ms.widths (cls, text) w;
+      widths_put ms (cls, text) w;
       ms.measured <- ms.measured + 1;
       ms.measure_ms <- ms.measure_ms +. (now () -. t0);
       w
@@ -151,7 +187,7 @@ let min_size ms (styles : Map_labels.style array) _ (c : P.candidate) =
   else
     let cls = c.cls and text = c.text in
     let tw =
-      match Pair_tbl.find_opt ms.widths (cls, text) with
+      match widths_find ms (cls, text) with
       | Some tw -> tw
       | None -> Text_atlas.least_width styles.(cls) ~dpr:ms.dpr text
     in
@@ -162,36 +198,49 @@ let min_size ms (styles : Map_labels.style array) _ (c : P.candidate) =
 
 type port = {
   p : Js.Unsafe.any;
-  waiting : (Js.Unsafe.any -> unit) Int_tbl.t;
+  waiting : ((Js.Unsafe.any -> unit) * (string -> unit)) Int_tbl.t;
   mutable next : int;
 }
 
 let port_request ?(transfer = [||]) pt fields : Js.Unsafe.any Promise.t =
   let id = pt.next in
-  pt.next <- id + 1;
-  let p, resolve, _ = Promise.with_resolvers () in
-  Int_tbl.replace pt.waiting id resolve;
-  ignore
-    (Js.Unsafe.meth_call pt.p "postMessage"
-       [|
-         inj (Js.Unsafe.obj (Array.of_list (("id", inj id) :: fields)));
-         inj (Js.array transfer);
-       |]
-      : Js.Unsafe.any);
+  pt.next <- (if id >= max_int - 1 then 1 else id + 1);
+  let p, resolve, reject = Promise.with_resolvers () in
+  let fail msg =
+    reject
+      (Promise.error_of_any
+         (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg))))
+  in
+  Int_tbl.replace pt.waiting id (resolve, fail);
+  (try
+     ignore
+       (Js.Unsafe.meth_call pt.p "postMessage"
+          [|
+            inj (Js.Unsafe.obj (Array.of_list (("id", inj id) :: fields)));
+            inj (Js.array transfer);
+          |]
+         : Js.Unsafe.any)
+   with _ ->
+     Int_tbl.remove pt.waiting id;
+     fail "store port postMessage failed");
   p
 
 let make_port p =
-  (* Ids of their own range: the store worker keys its fetches by id. *)
-  let pt = { p; waiting = Int_tbl.create 16; next = 1_000_000_000 } in
+  let pt = { p; waiting = Int_tbl.create 16; next = 1 } in
   Js.Unsafe.set p (Js.string "onmessage")
     (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
          let d = field ev "data" in
          let id = to_int (field d "id") in
          match Int_tbl.find_opt pt.waiting id with
-         | Some k ->
+         | Some (k, _) ->
              Int_tbl.remove pt.waiting id;
              k d
          | None -> ()));
+  Js.Unsafe.set p (Js.string "onmessageerror")
+    (Js.wrap_callback (fun _ ->
+         let pending = Int_tbl.fold (fun _ (_, f) acc -> f :: acc) pt.waiting [] in
+         Int_tbl.clear pt.waiting;
+         List.iter (fun f -> f "store port message error") pending));
   pt
 
 (* ---- State ---- *)
@@ -270,21 +319,23 @@ let pen =
                 |]);
          |]
      in
+     if not (present ctx) then failwith "OffscreenCanvas 2d context unavailable";
      (canvas, ctx))
 
-let pen_paths = ref [||]
 let batch_bytes = 1 lsl 20
 
-let sync_paths (icons : Map_manifest.icon array) =
-  if Array.length !pen_paths <> Array.length icons then
-    pen_paths := Array.make (Array.length icons) None
+type img_item = (int * string) * int * float * int * int
 
 type st = {
   m : Map_manifest.t;
   styles : Map_labels.style array;
+  pen_paths : Js.Unsafe.any option array;
   data_url : string;
   port : port option;
+  verify : bool;
   ms : measurer;
+  tick_post : unit -> unit;
+  mutable retry_timer_at : float;
   records : record Int_tbl.t;
   labels : Map_labels.t Int_tbl.t;  (** Read, by chunk. *)
   stamps : int Int_tbl.t;
@@ -337,6 +388,8 @@ type st = {
      the view's box (grown by a quarter, as the page's [raster_box]), the pixels per
      unit, the page's atlas generation; the keys sent since it last changed. *)
   shipped : unit Pair_tbl.t;
+  mutable img_queue : img_item list list;
+      (** Pre-draw batches queued for time-sliced drawing in {!tick}. *)
   mutable img_box : (float * float * float * float) option;
   mutable ppu : float;
   mutable atlas_gen : int;
@@ -390,33 +443,42 @@ let evict st =
 let rec schedule st =
   if not st.scheduled then begin
     st.scheduled <- true;
-    (* A message to itself (not setTimeout, clamped to 4 ms when nested): messages from
-       the page queued meanwhile come first. *)
-    ignore
-      (Js.Unsafe.fun_call
-         (Js.Unsafe.js_expr
-            {|(function (f) { var c = new MessageChannel(); c.port1.onmessage = function () { c.port1.close(); f(); }; c.port2.postMessage(0); })|})
-         [| inj (Js.wrap_callback (fun () -> tick st)) |]
-        : Js.Unsafe.any)
+    (* A persistent MessageChannel (not setTimeout, clamped to 4 ms when nested):
+       messages from the page queued meanwhile come first, with zero per-tick
+       channel/closure allocation. *)
+    st.tick_post ()
   end
 
-(* Chunks that failed wait 1 s, then 2, 4... up to 30 s; one timer at the
-   shortest delay wakes the worker to ask again. *)
+(* Chunks that failed wait 1 s, then 2, 4... up to 30 s; one coalesced timer at
+   the earliest retry wakes the worker to ask again. *)
 and back_off_many st items =
+  let t0 = now () in
   let delay = ref 30000. and any = ref false in
   List.iter
     (fun i ->
       any := true;
       let _, n = Option.value ~default:(0., 0) (Int_tbl.find_opt st.retry i) in
       let d = Float.min 30000. (1000. *. (2. ** float n)) in
-      Int_tbl.replace st.retry i (now () +. d, n + 1);
+      Int_tbl.replace st.retry i (t0 +. d, n + 1);
       delay := Float.min !delay d)
     items;
-  if !any then
-    ignore
-      (Js.Unsafe.meth_call Js.Unsafe.global "setTimeout"
-         [| inj (Js.wrap_callback (fun () -> schedule st)); num (!delay +. 10.) |]
-        : Js.Unsafe.any)
+  if !any then begin
+    let wake = t0 +. !delay +. 10. in
+    if wake <. st.retry_timer_at then begin
+      st.retry_timer_at <- wake;
+      ignore
+        (Js.Unsafe.meth_call Js.Unsafe.global "setTimeout"
+           [|
+             inj
+               (Js.wrap_callback (fun () ->
+                    if st.retry_timer_at <=. now () +. 5. then
+                      st.retry_timer_at <- infinity;
+                    schedule st));
+             num (!delay +. 10.);
+           |]
+          : Js.Unsafe.any)
+    end
+  end
 
 and back_off st i = back_off_many st [ i ]
 
@@ -474,10 +536,13 @@ and receive st i (u8 : Typed_array.uint8Array Js.t) =
     if not st.map_ok then st.early <- st.early + 1;
     Int_tbl.remove st.loading i;
     Int_tbl.remove st.retry i;
+    let fresh = not (Int_tbl.mem st.labels i) in
     Int_tbl.replace st.labels i l;
     st.clock <- st.clock + 1;
     Int_tbl.replace st.stamps i st.clock;
-    st.label_bytes <- st.label_bytes + (2 * (Int_tbl.find st.records i).length);
+    if fresh then
+      st.label_bytes <-
+        st.label_bytes + (2 * (Int_tbl.find st.records i).length);
     evict st;
     schedule st
   in
@@ -503,7 +568,8 @@ and receive st i (u8 : Typed_array.uint8Array Js.t) =
                    l
                  with
                 | l -> keep l
-                | exception Container.Format_error msg -> failed msg);
+                | exception Container.Format_error msg -> failed msg
+                | exception e -> failed (Printexc.to_string e));
                 st.fetch_ms <- st.fetch_ms +. (now () -. t1))
             |> Promise.catch (fun e ->
                 failed ("inflating: " ^ error_text e);
@@ -515,7 +581,8 @@ and receive st i (u8 : Typed_array.uint8Array Js.t) =
         l
       with
       | l -> keep l
-      | exception Container.Format_error msg -> failed msg));
+      | exception Container.Format_error msg -> failed msg
+      | exception e -> failed (Printexc.to_string e)));
   st.fetch_ms <- st.fetch_ms +. (now () -. t0)
 
 and finish_live st r =
@@ -589,47 +656,65 @@ and fetch_net st (range : int Chunk_policy.range) =
               if present (field d "error") then
                 fail r ("fetching label chunks: " ^ to_string (field d "error"))
               else begin
-                finish_live st r;
-                st.fetched_bytes <-
-                  st.fetched_bytes +. to_float (field d "bytes");
                 let chunks : Js.Unsafe.any Js.js_array Js.t =
                   Js.Unsafe.coerce (field d "chunks")
                 in
-                List.iteri
-                  (fun k i ->
-                    let c : Js.Unsafe.any Js.js_array Js.t =
-                      Js.Unsafe.coerce
-                        (Js.Optdef.get (Js.array_get chunks k) (fun () ->
-                             assert false))
-                    in
-                    let b =
-                      Js.Optdef.get (Js.array_get c 1) (fun () -> inj Js.null)
-                    in
-                    if present b then begin
-                      (Int_tbl.find st.records i).stored <- true;
-                      receive st i
-                        (new%js Typed_array.uint8Array_fromBuffer
-                           (Js.Unsafe.coerce b))
-                    end
-                    else begin
-                      Int_tbl.remove st.loading i;
-                      st.stale <- st.stale + 1;
-                      (* Never asked again: the server's file is not the manifest's. *)
-                      Int_tbl.replace st.retry i (infinity, 0);
-                      post
-                        [
-                          ("op", str "error");
-                          ( "msg",
-                            str
-                              (Printf.sprintf
-                                 "label chunk %d: the bytes on the server \
-                                  differ from the manifest"
-                                 i) );
-                        ]
-                    end)
-                  range.items;
-                schedule st
-              end))
+                if chunks##.length <> List.length range.items then
+                  fail r
+                    (Printf.sprintf
+                       "fetching label chunks: got %d chunks, expected %d"
+                       chunks##.length (List.length range.items))
+                else begin
+                  finish_live st r;
+                  st.fetched_bytes <-
+                    st.fetched_bytes +. to_float (field d "bytes");
+                  let failed_items = ref [] in
+                  List.iteri
+                    (fun k i ->
+                      try
+                        let c : Js.Unsafe.any Js.js_array Js.t =
+                          Js.Unsafe.coerce
+                            (Js.Optdef.get (Js.array_get chunks k) (fun () ->
+                                 failwith "missing chunk entry"))
+                        in
+                        let b =
+                          Js.Optdef.get (Js.array_get c 1) (fun () ->
+                              inj Js.null)
+                        in
+                        if present b then begin
+                          (Int_tbl.find st.records i).stored <- true;
+                          receive st i
+                            (new%js Typed_array.uint8Array_fromBuffer
+                               (Js.Unsafe.coerce b))
+                        end
+                        else begin
+                          Int_tbl.remove st.loading i;
+                          st.stale <- st.stale + 1;
+                          (* Never asked again: the server's file is not the manifest's. *)
+                          Int_tbl.replace st.retry i (infinity, 0);
+                          post
+                            [
+                              ("op", str "error");
+                              ( "msg",
+                                str
+                                  (Printf.sprintf
+                                     "label chunk %d: the bytes on the server \
+                                      differ from the manifest"
+                                     i) );
+                            ]
+                        end
+                      with _ ->
+                        Int_tbl.remove st.loading i;
+                        failed_items := i :: !failed_items)
+                    range.items;
+                  if not (List.is_empty !failed_items) then
+                    back_off_many st !failed_items;
+                  schedule st
+                end
+              end)
+        |> Promise.catch (fun e ->
+            if not r.over then fail r ("fetching label chunks: " ^ error_text e);
+            Promise.resolve ()))
   | None ->
       let controller = new%js Abort.controller in
       let r =
@@ -656,21 +741,42 @@ and fetch_net st (range : int Chunk_policy.range) =
         |> Promise.map (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
             if not r.over then begin
               finish_live st r;
-              let blen = buf##.byteLength in
-              st.fetched_bytes <- st.fetched_bytes +. float blen;
+              (* Perform bounds checks in float so HTTP 200 files > 1 GiB cannot
+                 overflow 31-bit OCaml int under wasm_of_ocaml. *)
+              let blen_f = to_float (field (inj buf) "byteLength") in
+              st.fetched_bytes <- st.fetched_bytes +. blen_f;
               let base = if whole then 0. else range.first in
               let bad = ref [] in
               List.iter
                 (fun i ->
-                  let rc = Int_tbl.find st.records i in
-                  let pos = int_of_float (rc.offset -. base) in
-                  if pos < 0 || rc.length < 0 || pos + rc.length > blen then begin
+                  try
+                    let rc = Int_tbl.find st.records i in
+                    let pos_f = rc.offset -. base in
+                    let len_f = float rc.length in
+                    if
+                      pos_f <. 0. || rc.length < 0
+                      || pos_f +. len_f >. blen_f
+                      || pos_f +. len_f >. float max_int
+                    then begin
+                      Int_tbl.remove st.loading i;
+                      bad := i :: !bad
+                    end
+                    else
+                      let pos = int_of_float pos_f in
+                      (* Detach small chunks from a larger coalesced response so
+                         v1 label chunks never pin up to 1 MiB in st.labels. *)
+                      let u8 =
+                        if len_f *. 2. <. blen_f then
+                          new%js Typed_array.uint8Array_fromBuffer
+                            (buf##slice pos (pos + rc.length))
+                        else
+                          new%js Typed_array.uint8Array_inBuffer buf pos
+                            rc.length
+                      in
+                      receive st i u8
+                  with _ ->
                     Int_tbl.remove st.loading i;
-                    bad := i :: !bad
-                  end
-                  else
-                    receive st i
-                      (new%js Typed_array.uint8Array_inBuffer buf pos rc.length))
+                    bad := i :: !bad)
                 range.items;
               if not (List.is_empty !bad) then begin
                 back_off_many st !bad;
@@ -680,8 +786,8 @@ and fetch_net st (range : int Chunk_policy.range) =
                     ( "msg",
                       str
                         (Printf.sprintf
-                           "%s: answer of %d bytes misses %d label chunk(s)"
-                           st.data_url blen (List.length !bad)) );
+                           "%s: answer of %.0f bytes misses %d label chunk(s)"
+                           st.data_url blen_f (List.length !bad)) );
                   ]
               end;
               schedule st
@@ -702,6 +808,7 @@ and read_stored st pt i =
          ("op", str "get");
          ("key", str rc.key);
          ("length", num (float rc.length));
+         ("verify", inj (Js.bool st.verify));
        ]
     |> Promise.map (fun d ->
         if not r.over then begin
@@ -710,8 +817,12 @@ and read_stored st pt i =
           if present b then begin
             st.store_reads <- st.store_reads + 1;
             st.fetched_bytes <- st.fetched_bytes +. float rc.length;
-            receive st i
-              (new%js Typed_array.uint8Array_fromBuffer (Js.Unsafe.coerce b))
+            try
+              receive st i
+                (new%js Typed_array.uint8Array_fromBuffer (Js.Unsafe.coerce b))
+            with _ ->
+              Int_tbl.remove st.loading i;
+              back_off st i
           end
           else begin
             (* Gone from the store: from the network. *)
@@ -719,7 +830,20 @@ and read_stored st pt i =
             Int_tbl.remove st.loading i
           end;
           schedule st
-        end))
+        end)
+    |> Promise.catch (fun e ->
+        if not r.over then begin
+          finish_live st r;
+          Int_tbl.remove st.loading i;
+          back_off st i;
+          post
+            [
+              ("op", str "error");
+              ("msg", str ("store: reading label chunk: " ^ error_text e));
+            ];
+          schedule st
+        end;
+        Promise.resolve ()))
 
 (* Requests the chunks wanted, neither read nor being read: from the store if there,
    else by range (coalesced as the page's loader does); nearest to nothing in
@@ -794,31 +918,58 @@ and refill st =
 
 and decode st ~pass i (ch : Map_labels.t) =
   let m = st.m in
-  let out = ref [] in
+  let nstyles = Array.length st.styles in
+  let count = ref 0 in
   Array.iter
     (fun (l : Map_labels.label) ->
-      if
-        l.cls >= 0
-        && l.cls < Array.length st.styles
-        && Map_manifest.class_pass m l.cls = pass
+      if l.cls >= 0 && l.cls < nstyles && Map_manifest.class_pass m l.cls = pass
+      then incr count)
+    ch.labels;
+  let n = !count in
+  let dummy_cand =
+    {
+      P.priority = 0;
+      osm_type = 0;
+      id = 0.;
+      piece = 0;
+      cls = 0;
+      text = "";
+      line = false;
+      width = 0.;
+      height = 0.;
+      padding = 0.;
+      repeat = 0.;
+      max_angle = 0.;
+      icon = 0.;
+      xs = [||];
+      ys = [||];
+    }
+  in
+  let cands = Array.make n dummy_cand
+  and chunk_zooms = Array.make n (0., 0.) in
+  let idx = ref 0 in
+  Array.iter
+    (fun (l : Map_labels.label) ->
+      if l.cls >= 0 && l.cls < nstyles && Map_manifest.class_pass m l.cls = pass
       then begin
         let s = st.styles.(l.cls) in
         let line = s.placement == Line && l.point_count >= 2 in
-        let n = if line then l.point_count else 1 in
+        let np = if line then l.point_count else 1 in
         let xs =
-          Array.init n (fun k ->
+          Array.init np (fun k ->
               ch.origin_x +. ch.points.{2 * (l.point_first + k)})
         in
         let ys =
-          Array.init n (fun k ->
+          Array.init np (fun k ->
               ch.origin_y +. ch.points.{(2 * (l.point_first + k)) + 1})
         in
         let icon =
           match Map_manifest.class_icon m l.cls with
           | -1 -> 0.
-          | i -> m.extras.icons.(i).icon_px
+          | ic -> m.extras.icons.(ic).icon_px
         in
-        let c =
+        let q = !idx in
+        cands.(q) <-
           {
             P.priority = l.priority;
             osm_type = l.osm_type;
@@ -835,21 +986,19 @@ and decode st ~pass i (ch : Map_labels.t) =
             icon;
             xs;
             ys;
-          }
-        in
-        out := (c, (l.min_zoom, l.max_zoom)) :: !out
+          };
+        chunk_zooms.(q) <- (l.min_zoom, l.max_zoom);
+        incr idx
       end)
     ch.labels;
-  let a = Array.of_list (List.rev !out) in
-  let cands = Array.map fst a in
   let t0 = now () in
   let order = P.sorted cands in
   let sort_ms = now () -. t0 in
   ( {
       labels = ch;
       ranked = { P.chunk = i; cands; order };
-      chunk_zooms = Array.map snd a;
-      sent = Array.make (Array.length cands) false;
+      chunk_zooms;
+      sent = Array.make n false;
     },
     sort_ms )
 
@@ -1033,24 +1182,23 @@ and prepare st (p : prep) ~deadline =
 
 (* The labels of step [k]: per label placed, its chunk and row, x, y, s and reversed;
    the candidates the page does not hold yet (measured), their texts and paths. *)
-(* The keys of the images of the labels placed near the page's view that were not sent
-   yet ((cls, text), or (-1 - icon, "")), as Label_layer's [within] and [ready]: those
-   of the labels on screen first (the box is the view grown by a quarter on each side). *)
-and images_of st (j : job) own_placed poi_placed =
+(* Sized images of the labels placed near the page's view that were not sent yet:
+   single pass over the outer box, partitioning on-screen labels first and checking
+   [st.shipped] before computing dimensions so each image is sized once. *)
+and images_of st (j : job) own_placed poi_placed : img_item list =
   match st.img_box with
   | None -> []
   | Some (x0, y0, x1, y1) ->
       if Pair_tbl.length st.shipped > 16384 then Pair_tbl.reset st.shipped;
+      let dpr = st.ms.dpr and icons = st.m.extras.icons in
       let cx = (x0 +. x1) /. 2. and cy = (y0 +. y1) /. 2. in
       let hx = (x1 -. x0) /. 3. and hy = (y1 -. y0) /. 3. in
-      let out = ref [] in
-      let add key =
-        if not (Pair_tbl.mem st.shipped key) then begin
-          Pair_tbl.replace st.shipped key ();
-          out := key :: !out
-        end
+      let ix0 = cx -. hx and iy0 = cy -. hy and ix1 = cx +. hx and iy1 = cy +. hy in
+      let inner = ref [] and outer = ref [] in
+      let emit ~in_view item =
+        if in_view then inner := item :: !inner else outer := item :: !outer
       in
-      let go (a0, b0, a1, b1) cands (pl : P.placed array) =
+      let go cands (pl : P.placed array) =
         Array.iter
           (fun (p : P.placed) ->
             let c : P.candidate = cands.(p.cand) in
@@ -1058,32 +1206,46 @@ and images_of st (j : job) own_placed poi_placed =
               P.reach ~icon:c.icon ~width:c.width ~height:c.height /. st.ppu
             in
             if
-              p.x >=. a0 -. r
-              && p.x <=. a1 +. r
-              && p.y >=. b0 -. r
-              && p.y <=. b1 +. r
+              p.x >=. x0 -. r
+              && p.x <=. x1 +. r
+              && p.y >=. y0 -. r
+              && p.y <=. y1 +. r
             then begin
+              let in_view =
+                p.x >=. ix0 -. r
+                && p.x <=. ix1 +. r
+                && p.y >=. iy0 -. r
+                && p.y <=. iy1 +. r
+              in
               (if not (String.equal c.text "") then
-                 let w, h =
-                   pixel_size st.styles st.ms.dpr ~cls:c.cls ~text:c.text
-                     (text_width st.ms st.styles ~cls:c.cls c.text)
-                 in
-                 if w <= atlas_w && h <= st.ms.ah / 4 then add (c.cls, c.text));
+                 let key = (c.cls, c.text) in
+                 if not (Pair_tbl.mem st.shipped key) then begin
+                   let w, h =
+                     pixel_size st.styles dpr ~cls:c.cls ~text:c.text
+                       (text_width st.ms st.styles ~cls:c.cls c.text)
+                   in
+                   if w <= atlas_w && h <= st.ms.ah / 4 then begin
+                     Pair_tbl.replace st.shipped key ();
+                     emit ~in_view
+                       (key, -1, st.styles.(c.cls).halo_px *. dpr, w, h)
+                   end
+                 end);
               if c.icon >. 0. then
                 match Map_manifest.class_icon st.m c.cls with
                 | -1 -> ()
-                | i -> add (-1 - i, "")
+                | ic ->
+                    let key = (-1 - ic, "") in
+                    if not (Pair_tbl.mem st.shipped key) then begin
+                      Pair_tbl.replace st.shipped key ();
+                      let w, h = Text_atlas.icon_size ~dpr icons.(ic) in
+                      emit ~in_view (key, ic, 0., w, h)
+                    end
             end)
           pl
       in
-      List.iter
-        (fun box ->
-          go box (P.candidates j.chain) own_placed;
-          Option.iter
-            (fun pc -> go box (P.candidates pc) poi_placed)
-            j.poi_chain)
-        [ (cx -. hx, cy -. hy, cx +. hx, cy +. hy); (x0, y0, x1, y1) ];
-      List.rev !out
+      go (P.candidates j.chain) own_placed;
+      Option.iter (fun pc -> go (P.candidates pc) poi_placed) j.poi_chain;
+      List.rev_append !inner (List.rev !outer)
 
 and key_arrays keys =
   let cls = new%js Typed_array.int32Array (List.length keys) in
@@ -1092,25 +1254,10 @@ and key_arrays keys =
     keys;
   (cls, Js.array (Array.of_list (List.map (fun (_, x) -> Js.string x) keys)))
 
-(* Their images drawn ([w + 1] by [h]: the gutter; Text_atlas.offer) and sent in
-   batches of about [batch_bytes] (the first a quarter of it), as the page uploads at
-   most 1 MB a frame: the page uploads a batch while the next is drawn. *)
-and draw_images st keys =
-  let dpr = st.ms.dpr and icons = st.m.extras.icons in
-  let sized =
-    List.map
-      (fun (cls, text) ->
-        if cls < 0 then
-          let w, h = Text_atlas.icon_size ~dpr icons.(-1 - cls) in
-          ((cls, text), -1 - cls, 0., w, h)
-        else
-          let w, h =
-            pixel_size st.styles dpr ~cls ~text
-              (text_width st.ms st.styles ~cls text)
-          in
-          ((cls, text), -1, st.styles.(cls).halo_px *. dpr, w, h))
-      keys
-  in
+(* Queue pre-draw images in batches of about [batch_bytes] (the first a quarter of it)
+   so {!tick} draws at most one batch per slice instead of blocking the worker event
+   loop and starving pings, views, or urgent on-demand draws. *)
+and queue_images st (sized : img_item list) =
   let rec batches acc cur bytes limit = function
     | [] -> List.rev (if List.is_empty cur then acc else List.rev cur :: acc)
     | ((_, _, _, w, h) as x) :: rest ->
@@ -1119,9 +1266,10 @@ and draw_images st keys =
           batches (List.rev (x :: cur) :: acc) [] 0 batch_bytes rest
         else batches acc (x :: cur) b limit rest
   in
-  List.iter (draw_batch st) (batches [] [] 0 (batch_bytes / 4) sized)
+  let bs = batches [] [] 0 (batch_bytes / 4) sized in
+  if not (List.is_empty bs) then st.img_queue <- st.img_queue @ bs
 
-and draw_batch st batch =
+and draw_batch st (batch : img_item list) =
   let n = List.length batch in
   if n > 0 then begin
     let t0 = now () in
@@ -1129,17 +1277,21 @@ and draw_batch st batch =
     let reqs = new%js Typed_array.float64Array (7 * n) in
     let texts = Array.make n (Js.string "")
     and fonts = Array.make n (Js.string "") in
+    let set_r o v = Typed_array.set reqs o (Js.number_of_float v) in
     List.iteri
       (fun q ((cls, text), icon, halo, w, h) ->
         if cls >= 0 then begin
           texts.(q) <- Js.string text;
-          fonts.(q) <- Js.string (font st.styles dpr cls)
+          fonts.(q) <- Js.string (font_cached st.ms st.styles cls)
         end;
-        List.iteri
-          (fun f v -> Typed_array.set reqs ((7 * q) + f) (Js.number_of_float v))
-          [
-            float q; float icon; halo; float w; float h; float (w + 1); float h;
-          ])
+        let o = 7 * q in
+        set_r o (float q);
+        set_r (o + 1) (float icon);
+        set_r (o + 2) halo;
+        set_r (o + 3) (float w);
+        set_r (o + 4) (float h);
+        set_r (o + 5) (float (w + 1));
+        set_r (o + 6) (float h))
       batch;
     let d =
       Js.Unsafe.obj
@@ -1151,9 +1303,8 @@ and draw_batch st batch =
         |]
     in
     let canvas, ctx = Lazy.force pen in
-    sync_paths icons;
     let msg, transfer =
-      Text_atlas.draw_batch ~canvas ~ctx ~paths:!pen_paths ~icons d
+      Text_atlas.draw_batch ~canvas ~ctx ~paths:st.pen_paths ~icons d
     in
     let cls, txt = key_arrays (List.map (fun (k, _, _, _, _) -> k) batch) in
     let set f v = Js.Unsafe.set msg (Js.string f) v in
@@ -1177,11 +1328,12 @@ and draw_batch st batch =
 and send st (j : job) k own_placed poi_placed =
   let t0 = now () in
   let images = images_of st j own_placed poi_placed in
-  let ecls, etexts = key_arrays images in
+  let ecls, etexts =
+    key_arrays (List.map (fun (k, _, _, _, _) -> k) images)
+  in
   let n0 = Array.length own_placed and n1 = Array.length poi_placed in
   let placed = new%js Typed_array.float64Array (6 * (n0 + n1)) in
-  let meta = ref [] and texts = ref [] and xy = ref [] and n_new = ref 0 in
-  let n_xy = ref 0 in
+  let new_cands = ref [] and n_new = ref 0 and n_xy = ref 0 in
   let put o v = Typed_array.set placed o (Js.number_of_float v) in
   let go off (pass : pass) cands (pl : P.placed array) =
     Array.iteri
@@ -1199,32 +1351,8 @@ and send st (j : job) k own_placed poi_placed =
           ch.sent.(row) <- true;
           let c : P.candidate = cands.(p.cand) in
           incr n_new;
-          let np = Array.length c.xs in
-          meta :=
-            [|
-              float ci;
-              float row;
-              float c.priority;
-              float c.osm_type;
-              c.id;
-              float c.piece;
-              float c.cls;
-              (if c.line then 1. else 0.);
-              c.width;
-              c.height;
-              c.padding;
-              c.repeat;
-              c.max_angle;
-              c.icon;
-              (match Pair_tbl.find_opt st.ms.widths (c.cls, c.text) with
-              | Some w -> w
-              | None -> -1.);
-              float np;
-            |]
-            :: !meta;
-          texts := c.text :: !texts;
-          xy := (c.xs, c.ys) :: !xy;
-          n_xy := !n_xy + (2 * np)
+          new_cands := (ci, row, c) :: !new_cands;
+          n_xy := !n_xy + (2 * Array.length c.xs)
         end)
       pl
   in
@@ -1232,26 +1360,42 @@ and send st (j : job) k own_placed poi_placed =
   Option.iter (fun pc -> go n0 j.pois (P.candidates pc) poi_placed) j.poi_chain;
   let fields = 16 in
   let meta_a = new%js Typed_array.float64Array (fields * !n_new) in
-  List.iteri
-    (fun q a ->
-      let o = fields * (!n_new - 1 - q) in
-      Array.iteri
-        (fun f v -> Typed_array.set meta_a (o + f) (Js.number_of_float v))
-        a)
-    !meta;
   let xy_a = new%js Typed_array.float64Array !n_xy in
-  let o = ref !n_xy in
-  List.iter
-    (fun (xs, ys) ->
-      let np = Array.length xs in
-      o := !o - (2 * np);
-      Array.iteri
-        (fun q x ->
-          Typed_array.set xy_a (!o + (2 * q)) (Js.number_of_float x);
-          Typed_array.set xy_a (!o + (2 * q) + 1) (Js.number_of_float ys.(q)))
-        xs)
-    !xy;
-  let texts_a = Js.array (Array.of_list (List.rev_map Js.string !texts)) in
+  let texts_arr = Array.make !n_new (Js.string "") in
+  let put_m o v = Typed_array.set meta_a o (Js.number_of_float v) in
+  let o_xy = ref !n_xy in
+  List.iteri
+    (fun q (ci, row, (c : P.candidate)) ->
+      let idx = !n_new - 1 - q in
+      let o = fields * idx in
+      let np = Array.length c.xs in
+      put_m o (float ci);
+      put_m (o + 1) (float row);
+      put_m (o + 2) (float c.priority);
+      put_m (o + 3) (float c.osm_type);
+      put_m (o + 4) c.id;
+      put_m (o + 5) (float c.piece);
+      put_m (o + 6) (float c.cls);
+      put_m (o + 7) (if c.line then 1. else 0.);
+      put_m (o + 8) c.width;
+      put_m (o + 9) c.height;
+      put_m (o + 10) c.padding;
+      put_m (o + 11) c.repeat;
+      put_m (o + 12) c.max_angle;
+      put_m (o + 13) c.icon;
+      put_m (o + 14)
+        (match widths_find st.ms (c.cls, c.text) with
+        | Some w -> w
+        | None -> -1.);
+      put_m (o + 15) (float np);
+      texts_arr.(idx) <- Js.string c.text;
+      o_xy := !o_xy - (2 * np);
+      for p = 0 to np - 1 do
+        Typed_array.set xy_a (!o_xy + (2 * p)) (Js.number_of_float c.xs.(p));
+        Typed_array.set xy_a (!o_xy + (2 * p) + 1) (Js.number_of_float c.ys.(p))
+      done)
+    !new_cands;
+  let texts_a = Js.array texts_arr in
   let key_a = new%js Typed_array.int32Array (List.length j.key) in
   List.iteri
     (fun q i -> Typed_array.set key_a q (Js.number_of_float (float i)))
@@ -1364,8 +1508,7 @@ and send st (j : job) k own_placed poi_placed =
       ("etexts", inj etexts);
     ];
   mark "result";
-  draw_images st images;
-  if not (List.is_empty images) then mark "images"
+  queue_images st images
 
 and work st (j : job) ~deadline =
   let t0 = now () in
@@ -1397,6 +1540,7 @@ and work st (j : job) ~deadline =
 
 and pending st =
   Option.is_some st.prep
+  || (not (List.is_empty st.img_queue))
   ||
   match st.job with
   | Some j -> (
@@ -1436,6 +1580,14 @@ and tick st =
   (match st.job with
   | Some j when Option.is_none st.prep -> work st j ~deadline
   | _ -> ());
+  (* Draw at most one queued pre-draw batch per tick so pings, view updates, and
+     urgent on-demand draw requests interleave cleanly. *)
+  (match st.img_queue with
+  | batch :: rest when now () <. deadline || Option.is_none st.prep ->
+      st.img_queue <- rest;
+      draw_batch st batch;
+      mark "images"
+  | _ -> ());
   st.busy_ms <- st.busy_ms +. (now () -. t0);
   if pending st then schedule st
 
@@ -1457,7 +1609,10 @@ let on_view st (d : Js.Unsafe.any) =
     st.ms.dpr <- dpr;
     st.ms.ah <- ah;
     st.ms.font <- "";
+    Array.fill st.ms.font_cache 0 (Array.length st.ms.font_cache) "";
     Pair_tbl.reset st.ms.widths;
+    Pair_tbl.reset st.ms.widths_old;
+    st.img_queue <- [];
     st.job <- None;
     st.prep <- None;
     st.shown <- None;
@@ -1494,9 +1649,24 @@ let on_view st (d : Js.Unsafe.any) =
   if present (field d "key") then begin
     mark "view";
     let key : Typed_array.int32Array Js.t = Js.Unsafe.coerce (field d "key") in
-    st.want <-
+    let want =
       List.init key##.length (fun q ->
-          int_of_float (Js.float_of_number (Typed_array.unsafe_get key q)));
+          int_of_float (Js.float_of_number (Typed_array.unsafe_get key q)))
+    in
+    st.want <- want;
+    (* Refresh LRU stamps on cached chunks reused by the new view. *)
+    List.iter
+      (fun i ->
+        if Int_tbl.mem st.labels i then begin
+          st.clock <- st.clock + 1;
+          Int_tbl.replace st.stamps i st.clock
+        end)
+      want;
+    (* Cancel an obsolete prep so it does not keep decoding/merging for an old
+       view and blocking [work] while the new chunks are fetching. *)
+    (match st.prep with
+    | Some p when not (List.equal Int.equal p.set_key want) -> st.prep <- None
+    | _ -> ());
 
     (* Requests none of whose chunks is wanted any more are aborted. *)
     let w = wanted_tbl st in
@@ -1519,7 +1689,8 @@ let on_view st (d : Js.Unsafe.any) =
   (let g = field d "atlasGen" in
    if present g && to_int g <> st.atlas_gen then begin
      st.atlas_gen <- to_int g;
-     Pair_tbl.reset st.shipped
+     Pair_tbl.reset st.shipped;
+     st.img_queue <- []
    end);
   st.pages_ok <- to_bool (field d "pagesOk");
   let map_ok = to_bool (field d "mapOk") in
@@ -1533,11 +1704,12 @@ let state = ref None
 let on_draw st (d : Js.Unsafe.any) =
   let t0 = now () in
   let canvas, ctx = Lazy.force pen in
-  let icons = match st with Some st -> st.m.extras.icons | None -> [||] in
-  sync_paths icons;
-  let msg, transfer =
-    Text_atlas.draw_batch ~canvas ~ctx ~paths:!pen_paths ~icons d
+  let icons, paths =
+    match st with
+    | Some st -> (st.m.extras.icons, st.pen_paths)
+    | None -> ([||], [||])
   in
+  let msg, transfer = Text_atlas.draw_batch ~canvas ~ctx ~paths ~icons d in
   let n =
     (Js.Unsafe.coerce (Js.Unsafe.get msg (Js.string "bufs"))
       : Js.Unsafe.any Js.js_array Js.t)##.length
@@ -1572,21 +1744,33 @@ let on_init (d : Js.Unsafe.any) =
   let buf : Typed_array.arrayBuffer Js.t =
     Js.Unsafe.coerce (field d "manifest")
   in
-  let m =
-    Map_manifest.read
-      (Container.source_of_string (Typed_array.String.of_arrayBuffer buf))
-  in
+  let m = Map_manifest.read (Pack_source.of_array_buffer buf) in
   let port_v = field d "port" in
-  let ms = make_measurer () in
+  let verify =
+    let v = field d "verify" in
+    present v && to_bool v
+  in
+  let ms = make_measurer (Array.length m.label_classes) in
   ms.dpr <- to_float (field d "dpr");
   ms.ah <- to_int (field d "ah");
+  let ch =
+    Js.Unsafe.new_obj (Js.Unsafe.get Js.Unsafe.global "MessageChannel") [||]
+  in
+  let p1 = field ch "port1" and p2 = field ch "port2" in
+  let tick_post () =
+    ignore (Js.Unsafe.meth_call p2 "postMessage" [| inj 0 |] : Js.Unsafe.any)
+  in
   let st =
     {
       m;
       styles = m.label_classes;
+      pen_paths = Array.make (Array.length m.extras.icons) None;
       data_url = to_string (field d "url");
       port = (if present port_v then Some (make_port port_v) else None);
+      verify;
       ms;
+      tick_post;
+      retry_timer_at = infinity;
       records = Int_tbl.create 4096;
       labels = Int_tbl.create 1024;
       stamps = Int_tbl.create 1024;
@@ -1628,6 +1812,7 @@ let on_init (d : Js.Unsafe.any) =
       hold_until = 0.;
       hold_timer = false;
       shipped = Pair_tbl.create 1024;
+      img_queue = [];
       img_box = None;
       ppu = 1.;
       atlas_gen = -1;
@@ -1635,6 +1820,8 @@ let on_init (d : Js.Unsafe.any) =
       imgs = 0;
     }
   in
+  Js.Unsafe.set p1 (Js.string "onmessage")
+    (Js.wrap_callback (fun _ -> tick st));
   state := Some st;
   post [ ("op", str "inited"); ("ms", num (now () -. t0)) ]
 

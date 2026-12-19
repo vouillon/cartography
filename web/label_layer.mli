@@ -55,8 +55,8 @@
     labels of that step left, so the labels are placed exactly as without them.
     The first chain is kept when only the label sets change (the set of zoom
     16.5 arriving). A point of interest is drawn as its icon (an image of the
-    atlas, centred on its anchor) and its name on the right, if it has one: two
-    quads of the class's colours.
+    atlas, centred on its anchor) and its name centred below it, if it has one:
+    two quads of the class's colours.
 
     {b Images} ({!Text_atlas}): texts are measured when the chain first tries
     them (the labels eligible up to the step placed), and rasterised only for
@@ -93,7 +93,7 @@ type t
 val create : ?atlas_rows:int -> Gl.ctx -> Map_format.Map_manifest.t -> t
 (** [atlas_rows]: the atlas's height, instead of 1024 or 2048 (tests of a full
     atlas).
-    @raise Invalid_argument with more than 96 label classes. *)
+    @raise Invalid_argument with more than 512 label classes. *)
 
 val update :
   t -> Camera.t -> (int * Map_format.Map_labels.t) list option -> unit

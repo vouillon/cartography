@@ -11,7 +11,7 @@ type raw = {
 }
 
 type entry = {
-  raw : raw;
+  mutable raw : raw option;
   q : int;  (** Its index in [raw]. *)
   xy_at : int;  (** Its first coordinate in [raw.xy]. *)
   mutable cand : P.candidate option;  (** Once read. *)
@@ -149,7 +149,7 @@ let read t e =
   | Some c -> c
   | None ->
       let t0 = now () in
-      let r = e.raw in
+      let r = Option.get e.raw in
       let g f = f64 r.meta ((fields * e.q) + f) in
       let np = int_of_float (g 15) in
       let text =
@@ -180,6 +180,9 @@ let read t e =
       in
       if g 14 >=. 0. then t.on_width ~cls text (g 14);
       e.cand <- Some c;
+      (* Release the shared batch buffers once materialized so surviving chunks
+         do not keep dropped sibling chunks' TypedArrays alive. *)
+      e.raw <- None;
       t.read_cands <- t.read_cands + 1;
       let dt = now () -. t0 in
       t.read_ms <- t.read_ms +. dt;
@@ -192,7 +195,8 @@ let reach e =
   | Some (c : P.candidate) ->
       P.reach ~icon:c.icon ~width:c.width ~height:c.height
   | None ->
-      let g f = f64 e.raw.meta ((fields * e.q) + f) in
+      let r = Option.get e.raw in
+      let g f = f64 r.meta ((fields * e.q) + f) in
       P.reach ~icon:(g 13) ~width:(g 8) ~height:(g 9)
 
 let frame_read_ms t = t.read_frame_ms
@@ -386,7 +390,7 @@ let on_result t d =
     let ci = int_of_float (f64 raw.meta (fields * q))
     and row = int_of_float (f64 raw.meta ((fields * q) + 1)) in
     let np = int_of_float (f64 raw.meta ((fields * q) + 15)) in
-    let e = { raw; q; xy_at = !o_xy; cand = None } in
+    let e = { raw = Some raw; q; xy_at = !o_xy; cand = None } in
     o_xy := !o_xy + (2 * np);
     let tb =
       match !tbl with
@@ -601,7 +605,7 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
     to_string
       (field
          (Js.Unsafe.new_obj Js.Unsafe.global##._URL
-            [| str u; inj Dom_html.window##.location##.href |])
+            [| str u; Js.Unsafe.get Dom_html.document "baseURI" |])
          "href")
   in
   let init () =
@@ -611,6 +615,7 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
       Js.Unsafe.meth_call manifest "slice" [| inj 0 |]
     in
     let port = Option.bind store Store.port in
+    let verify = Option.fold ~none:false ~some:Store.verify store in
     post t
       ~transfer:
         (Array.append
@@ -623,6 +628,7 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
         ("dpr", num 1.);
         ("ah", inj 1024);
         ("port", match port with Some p -> p | None -> inj Js.null);
+        ("verify", inj (Js.bool verify));
         ("fail", match fail with Some f -> str f | None -> inj Js.null);
         ("hold", match hold with Some h -> num h | None -> inj Js.null);
       ]
@@ -691,6 +697,8 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
           Js.Unsafe.set t.worker (Js.string "onerror")
             (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
                  give_up t (message ev)));
+          Js.Unsafe.set t.worker (Js.string "onmessageerror")
+            (Js.wrap_callback (fun _ -> give_up t "message error"));
           (* Ready before {!create}: started at once. *)
           if not (Float.is_nan p.ready_at) then init ()));
   t
@@ -762,6 +770,8 @@ let take t =
 let kill t =
   try ignore (Js.Unsafe.meth_call t.worker "terminate" [||] : Js.Unsafe.any)
   with _ -> ()
+
+let clear_rows t = Int_tbl.reset t.rows
 
 let reset_max t =
   t.handle_max_ms <- 0.;
