@@ -11,6 +11,7 @@ HEADER = struct.Struct("<8sBBHBBHIIQQQIIQ")
 PAGE = 1024
 LIMIT = (4**16 - 1) // 3  # all possible z0..z15 Web Mercator tiles (< 2^32)
 MAX_LAT = math.degrees(math.atan(math.sinh(math.pi)))
+LATITUDE_CAPS = {11: 75.0, 12: 60.0}
 
 
 def tile_id(z, x, y):
@@ -38,13 +39,24 @@ def extent(bbox, z):
             math.ceil(n * (east + 180) / 360), math.ceil(row(south)))
 
 
-def region_bounds(bbox, lo, hi):
+def region_bounds(bbox, lo, hi, *, latitude_caps=None):
     w, s, e, n = bbox
     if not (-180 <= w < e <= 180 and -MAX_LAT < s < n < MAX_LAT):
         raise ValueError("invalid Web Mercator bounds")
     if not 0 <= lo <= hi <= 15:
         raise ValueError("expected 0 <= min-zoom <= max-zoom <= 15")
-    requested = {z: extent(bbox, z) for z in range(lo, hi + 1)}
+    requested = {}
+    for z in range(lo, hi + 1):
+        l, t, r, b = extent(bbox, z)
+        if latitude_caps and z in latitude_caps:
+            cap = latitude_caps[z]
+            _, ct, _, cb = extent((-180, -cap, 180, cap), z)
+            t, b = max(t, ct), min(b, cb)
+            if t >= b:
+                l = t = r = b = 0
+        requested[z] = (l, t, r, b)
+    if not any(l < r and t < b for l, t, r, b in requested.values()):
+        raise ValueError("region has no tiles within latitude caps")
     if sum((r-l)*(b-t) for l, t, r, b in requested.values()) > LIMIT:
         raise ValueError(f"region exceeds {LIMIT} tiles, reduce bounds or zoom")
     return requested

@@ -12,40 +12,62 @@ from osgeo import gdal, osr
 import dempack
 
 
-def build_key(args, encoder, builder):
+def build_key(args, encoder, builder, *, fast=False):
     """Include input order, GDAL sidecars, planner and codec, independent of job count."""
     digest = hashlib.sha256()
-    settings = [args.step, args.hybrid_policy, gdal.VersionInfo(), np.__version__,
+    caps = getattr(args, "latitude_caps", None)
+    settings = [args.step, args.hybrid_policy, getattr(args, "fill", None),
+                getattr(args, "wrap", False),
+                sorted(caps.items()) if caps else None,
+                gdal.VersionInfo(), np.__version__,
                 osr.GetPROJVersionMajor(), osr.GetPROJVersionMinor(), osr.GetPROJVersionMicro(),
                 list(map(str, args.sources))]
     digest.update(json.dumps(settings).encode())
-    paths = [builder, Path(__file__), Path(dempack.__file__), encoder]
+    code_paths = [builder, Path(__file__), Path(dempack.__file__), encoder]
+    source_paths = []
     for source in args.sources:
-        dataset = gdal.Open(str(source))
-        paths.extend(Path(p) for p in (dataset.GetFileList() or [source]))
-    for path in dict.fromkeys(paths):
+        if fast:
+            source_paths.append(Path(source))
+        else:
+            dataset = gdal.Open(str(source))
+            source_paths.extend(Path(p) for p in (dataset.GetFileList() or [source]))
+    for path in dict.fromkeys(code_paths):
         digest.update(str(path.resolve()).encode())
         with path.open("rb") as f:
-            content = hashlib.sha256()
-            for block in iter(lambda: f.read(1024*1024), b""):
-                content.update(block)
-            digest.update(content.digest())
+            digest.update(hashlib.file_digest(f, "sha256").digest())
+    for path in dict.fromkeys(source_paths):
+        resolved = path.resolve()
+        digest.update(str(resolved).encode())
+        if fast:
+            st = resolved.stat()
+            digest.update(struct.pack("<QQ", st.st_size, st.st_mtime_ns))
+        else:
+            with resolved.open("rb") as f:
+                digest.update(hashlib.file_digest(f, "sha256").digest())
     return digest.digest()
 
 
 def partitions(bounds):
     """Aim for 16 x 16 finest tiles, keeping each coarsest tile intact."""
-    lo, hi = min(bounds), max(bounds)
+    non_empty = {z: box for z, box in bounds.items() if box[0] < box[2] and box[1] < box[3]}
+    if not non_empty:
+        return
+    lo, hi = min(non_empty), max(non_empty)
     size = max(1, 16 >> (hi-lo))
-    west, north, east, south = bounds[lo]
+    west, north, east, south = non_empty[lo]
     for y in range(north // size * size, south, size):
         for x in range(west // size * size, east, size):
             part = {}
             for z, (l, t, r, b) in bounds.items():
-                scale = 1 << (z-lo)
-                part[z] = (max(l, x*scale), max(t, y*scale),
-                           min(r, (x+size)*scale), min(b, (y+size)*scale))
-            yield part
+                if l >= r or t >= b:
+                    part[z] = (0, 0, 0, 0)
+                else:
+                    scale = 1 << (z-lo)
+                    pl, pt = max(l, x*scale), max(t, y*scale)
+                    pr, pb = min(r, (x+size)*scale), min(b, (y+size)*scale)
+                    part[z] = (pl, pt, pr, pb) if pl < pr and pt < pb else (0, 0, 0, 0)
+            if any(l < r and t < b for l, t, r, b in part.values()):
+                yield part
 
 
 # Hilbert ID, D1 length, number of step values (one or sixteen).

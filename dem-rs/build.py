@@ -17,7 +17,7 @@ from threading import local
 import numpy as np
 from osgeo import gdal
 
-from dempack import archive, region_bounds, tile_id, write_archive
+from dempack import LATITUDE_CAPS, MAX_LAT, archive, extent, region_bounds, tile_id, write_archive
 import shards
 
 WORLD = 2 * math.pi * 6378137
@@ -53,20 +53,64 @@ def glo30_grid(path):
     return width, west, north
 
 
-def mosaic(paths):
+def _shift_vrt(path, delta_lon, *, strip_deg=None):
+    ds = gdal.Open(str(path))
+    x, dx, rx, y, ry, dy = ds.GetGeoTransform()
+    if strip_deg is not None and ds.RasterXSize * dx > strip_deg:
+        cols = max(16, math.ceil(strip_deg / dx))
+        if delta_lon > 0:
+            src_win = [0, 0, min(cols, ds.RasterXSize), ds.RasterYSize]
+            new_x = x + delta_lon
+        else:
+            start_col = max(0, ds.RasterXSize - cols)
+            src_win = [start_col, 0, ds.RasterXSize - start_col, ds.RasterYSize]
+            new_x = x + start_col * dx + delta_lon
+        vrt = gdal.Translate("", ds, format="VRT", srcWin=src_win)
+        vrt.SetGeoTransform((new_x, dx, rx, y, ry, dy))
+        return vrt
+    vrt = gdal.Translate("", ds, format="VRT")
+    vrt.SetGeoTransform((x + delta_lon, dx, rx, y, ry, dy))
+    return vrt
+
+
+def mosaic(paths, *, fill=None, wrap=False):
     """Avoid GDAL's average pixel width across GLO-30 latitude bands."""
-    def vrt(inputs):
-        return gdal.BuildVRT("", inputs, strict=True, VRTNodata="nan")
+    if not paths:
+        return None
+
+    def build_vrt(inputs):
+        if any(isinstance(p, gdal.Dataset) for p in inputs):
+            inputs = [p if isinstance(p, gdal.Dataset) else gdal.Open(str(p)) for p in inputs]
+        nodata = "nan" if fill is None else fill
+        ds = gdal.BuildVRT("", inputs, strict=True, VRTNodata=nodata)
+        if fill is not None:
+            ds.GetRasterBand(1).DeleteNoDataValue()
+        return ds
+
+    def with_wrapped(items):
+        if not wrap:
+            return items
+        extra = []
+        for p in items:
+            ds = gdal.Open(str(p))
+            srs = ds.GetSpatialRef()
+            x, dx, rx, y, ry, dy = ds.GetGeoTransform()
+            if srs and srs.GetAuthorityCode(None) == "4326" and rx == 0 and ry == 0 and dx > 0:
+                if x <= -180 + dx:
+                    extra.append(_shift_vrt(p, 360.0, strip_deg=2.0))
+                if x + ds.RasterXSize * dx >= 180 - dx:
+                    extra.append(_shift_vrt(p, -360.0, strip_deg=2.0))
+        return list(items) + extra if extra else items
 
     grids = []
     for path in paths:
         grid = glo30_grid(path)
         if grid is None:
-            return vrt(paths)
+            return build_vrt(with_wrapped(paths))
         grids.append(grid)
     widths = {width for width, _, _ in grids}
     if len(widths) <= 1:
-        return vrt(paths)
+        return build_vrt(with_wrapped(paths))
 
     # Keep the finest inputs untouched. Assemble each coarser row before
     # interpolating so Lanczos can read across longitude boundaries.
@@ -77,31 +121,44 @@ def mosaic(paths):
             fine.append(path)
         else:
             rows.setdefault(north, []).append((west, path))
-    sources = [vrt(fine)]
+    sources = [build_vrt(with_wrapped(fine))]
     for north, row in rows.items():
-        left = min(x for x, _ in row)
-        right = max(x for x, _ in row) + 1
+        expanded = list(row)
+        if wrap:
+            for west, path in row:
+                if west == -180:
+                    expanded.append((180, _shift_vrt(path, 360.0)))
+                elif west == 179:
+                    expanded.append((-181, _shift_vrt(path, -360.0)))
+        left = min(x for x, _ in expanded)
+        right = max(x for x, _ in expanded) + 1
         # The NW sample centre is on the integer meridian and parallel.
         x0, y0 = left-0.5/finest, north+0.5/3600
-        sources.append(gdal.Warp(
-            "", vrt([p for _, p in row]), format="VRT",
+        row_vrt = build_vrt([p for _, p in expanded])
+        warped_row = gdal.Warp(
+            "", row_vrt, format="VRT",
             outputBounds=(x0, y0-1, right-0.5/finest, y0),
             width=(right-left)*finest, height=3600, errorThreshold=0,
-            resampleAlg="lanczos", overviewLevel="NONE", dstNodata=float("nan")))
-    return vrt(sources)
+            resampleAlg="lanczos", overviewLevel="NONE", dstNodata=float("nan"))
+        if fill is not None:
+            warped_row = build_vrt([warped_row])
+        sources.append(warped_row)
+    return build_vrt(sources)
 
 
-def warp(paths, hi):
+def warp(paths, hi, *, fill=None, wrap=False):
     # Anchor the virtual warp AND its GDAL blocks to the world grid.
     # Changing the requested bounds must not change Lanczos sampling.
     # Pixel centres land on XYZ vertices. Pad beyond the outer vertices
     # for gutters and filter support. Only requested windows are read.
+    src = mosaic(paths, fill=fill, wrap=wrap)
+    if src is None:
+        return None
     n = 256 * 2**hi
     step = WORLD / n
     pad = WARP_PAD
     start = -WORLD/2 - (pad+0.5)*step
     end = WORLD/2 + (pad-0.5)*step
-    src = mosaic(paths)
 
     def make(alg):
         return gdal.Warp("", src, format="VRT", dstSRS="EPSG:3857",
@@ -169,48 +226,96 @@ def read_blocks(warped, x0, y0, grid, stripe=0, stripes=1):
 
 
 @contextmanager
-def window_reader(paths, hi, jobs):
+def window_reader(paths, hi, jobs, *, fill=None, wrap=False):
     """One private GDAL warp per reader, one shared output grid per window."""
+    if not paths and fill is not None:
+        yield lambda x, y, width, height: np.full((height, width), fill, dtype=np.float32)
+        return
     state = local()
+    n = 256 * (1 << hi)
 
-    def fill(x, y, grid, i):
+    def fill_stripe(x, y, grid, i):
         if not hasattr(state, "warped"):
-            state.warped = warp(paths, hi)
+            kwargs = {}
+            if fill is not None:
+                kwargs["fill"] = fill
+            if wrap:
+                kwargs["wrap"] = True
+            state.warped = warp(paths, hi, **kwargs)
         read_blocks(state.warped, x, y, grid, i, jobs)
 
-    def read(x, y, width, height):
+    def read_direct(x, y, width, height):
         grid = np.empty((height, width), dtype=np.float32)
+        if jobs == 1:
+            fill_stripe(x, y, grid, 0)
+        else:
+            pending = [pool.submit(fill_stripe, x, y, grid, i) for i in range(jobs)]
+            for task in pending:
+                task.result()
+        if fill is not None and not np.isfinite(grid).all():
+            grid = np.where(np.isfinite(grid), grid, np.float32(fill))
+        return grid
+
+    def read(x, y, width, height):
+        if wrap:
+            # Periodic horizontally across +-180 deg, clamped vertically at the poles.
+            u0, v0 = x - WARP_PAD, y - WARP_PAD
+            r_top = max(0, min(v0, n))
+            r_bot = max(r_top + 1, min(v0 + height, n + 1))
+            band = np.empty((r_bot - r_top, width), dtype=np.float32)
+            col = 0
+            while col < width:
+                u = (u0 + col) % n
+                chunk = min(width - col, n - u)
+                band[:, col:col+chunk] = read_direct(u + WARP_PAD, r_top + WARP_PAD, chunk, r_bot - r_top)
+                col += chunk
+            if v0 >= 0 and v0 + height <= n + 1:
+                return band
+            grid = np.empty((height, width), dtype=np.float32)
+            top_pad = max(0, -v0)
+            bot_pad = max(0, v0 + height - (n + 1))
+            if top_pad:
+                grid[:min(top_pad, height)] = band[0]
+            if bot_pad:
+                grid[max(0, height - bot_pad):] = band[-1]
+            mid_s, mid_e = max(0, top_pad), min(height, height - bot_pad)
+            if mid_s < mid_e:
+                grid[mid_s:mid_e] = band[:mid_e - mid_s]
+            return grid
         # Deep pyramids can extend past the padded world. Treat missing
         # support exactly like any other gap in the input mosaic.
-        end = 256*(1 << hi)+2*WARP_PAD
+        end = n + 2*WARP_PAD
         if x < 0 or y < 0 or x+width > end or y+height > end:
-            grid.fill(np.nan)
+            grid = np.full((height, width), np.nan if fill is None else fill, dtype=np.float32)
             l, t = max(x, 0), max(y, 0)
             r, b = min(x+width, end), min(y+height, end)
             if l < r and t < b:
                 grid[t-y:b-y, l-x:r-x] = read(l, t, r-l, b-t)
             return grid
-        if jobs == 1:
-            fill(x, y, grid, 0)
-        else:
-            pending = [pool.submit(fill, x, y, grid, i) for i in range(jobs)]
-            for task in pending:
-                task.result()
-        return grid
+        return read_direct(x, y, width, height)
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         yield read
 
 
-def planning_bounds(requested, known=None):
+def planning_bounds(requested, known=None, *, wrap=False, latitude_caps=None):
     """Omit a halo strip only if all its plans, including corners, are known."""
     result = {}
     for z, (l, t, r, b) in requested.items():
-        west, north = max(0, l-1), max(0, t-1)
-        east, south = min(2**z, r+1), min(2**z, b+1)
-        if known and all((z, west, y) in known for y in range(north, south)):
+        if l >= r or t >= b:
+            result[z] = (0, 0, 0, 0)
+            continue
+        n = 1 << z
+        if latitude_caps and z in latitude_caps:
+            _, y_min, _, y_max = extent((-180, -latitude_caps[z], 180, latitude_caps[z]), z)
+        else:
+            y_min, y_max = 0, n
+        west = l - 1 if wrap and r - l < n else max(0, l - 1)
+        east = r + 1 if wrap and r - l < n else min(n, r + 1)
+        north, south = max(y_min, t - 1), min(y_max, b + 1)
+        if known and all((z, west % n, y) in known for y in range(north, south)):
             west = l
-        if known and all((z, x, north) in known for x in range(west, east)):
+        if known and all((z, x % n, north) in known for x in range(west, east)):
             north = t
         result[z] = west, north, east, south
     return result
@@ -219,26 +324,33 @@ def planning_bounds(requested, known=None):
 class ShardCache:
     """Share the reader and border plans, never the source height grids."""
 
-    def __init__(self, read):
+    def __init__(self, read, *, wrap=False, latitude_caps=None):
         self.read = read
+        self.wrap = wrap
+        self.latitude_caps = latitude_caps
         self.row = None
         self.known = {}
 
     def begin(self, bounds):
         # Shards arrive west to east, then north to south. A resumed
         # build can skip whole shards, so only reuse observed coordinates.
-        top = bounds[min(bounds)][1]
+        non_empty = [z for z, (l, t, r, b) in bounds.items() if l < r and t < b]
+        top = bounds[min(non_empty)][1] if non_empty else 0
         if self.row != top:
-            self.known = {k: v for k, v in self.known.items() if k[2] >= bounds[k[0]][1]-1}
+            self.known = {
+                k: v for k, v in self.known.items()
+                if bounds[k[0]][0] < bounds[k[0]][2] and k[2] >= bounds[k[0]][1] - 1
+            }
             self.row = top
         return {key: self.known[key] for key in self.area(bounds) if self.known.get(key) is not None}
 
-    @staticmethod
-    def area(bounds):
-        for z, (l, t, r, b) in planning_bounds(bounds).items():
+    def area(self, bounds):
+        for z, (l, t, r, b) in planning_bounds(
+                bounds, wrap=self.wrap, latitude_caps=self.latitude_caps).items():
+            n = 1 << z
             for y in range(t, b):
                 for x in range(l, r):
-                    yield z, x, y
+                    yield z, x % n if self.wrap else x, y
 
     def finish(self, bounds, steps):
         # Keep the last core and first halo tiles on the east and south.
@@ -253,66 +365,72 @@ class ShardCache:
                 self.known.pop(key, None)
 
 
-def tiles(paths, bbox, lo, hi, *, planning=False, bounds=None, warp_jobs=1, cache=None):
-    requested = region_bounds(bbox, lo, hi) if bounds is None else bounds
+def tiles(paths, bbox, lo, hi, *, planning=False, bounds=None, warp_jobs=1, cache=None,
+          fill=None, wrap=False, latitude_caps=None):
+    requested = region_bounds(bbox, lo, hi, latitude_caps=latitude_caps) if bounds is None else bounds
     bounds = requested
     if planning:
-        bounds = planning_bounds(requested, cache.known if cache else None)
+        bounds = planning_bounds(requested, cache.known if cache else None,
+                                 wrap=wrap, latitude_caps=latitude_caps)
+    non_empty = {z: box for z, box in bounds.items() if box[0] < box[2] and box[1] < box[3]}
+    if not non_empty:
+        return
     # Include the complete coarsest tiles, two gutter samples, and the
     # support of every subsequent low-pass filter. Warp once, never per tile.
-    _, _, r, b = bounds[lo]
-    # A missing finer halo may still require a coarser tile whose own
-    # plan is cached. Read the union required by all zoom levels.
-    l = min(box[0] >> (z-lo) for z, box in bounds.items())
-    t = min(box[1] >> (z-lo) for z, box in bounds.items())
+    l = min(box[0] >> (z-lo) for z, box in non_empty.items())
+    t = min(box[1] >> (z-lo) for z, box in non_empty.items())
+    r = max((box[2] + (1 << (z-lo)) - 1) >> (z-lo) for z, box in non_empty.items())
+    b = max((box[3] + (1 << (z-lo)) - 1) >> (z-lo) for z, box in non_empty.items())
     scale = 2**(hi-lo)
     margin = 4 * scale - 2
     pitch = 256*scale
     block = (math.isqrt(MAX_SAMPLES) - 2*margin - 1) // pitch
-    reader = nullcontext(cache.read) if cache else window_reader(paths, hi, warp_jobs)
+    reader = nullcontext(cache.read) if cache else window_reader(paths, hi, warp_jobs, fill=fill, wrap=wrap)
     with reader as read:
         for top in range(t, b, max(1, block)):
             for left in range(l, r, max(1, block)):
                 if block < 1:
-                    yield from staged_tile(read, lo, hi, left, top, bounds, requested)
+                    yield from staged_tile(read, lo, hi, left, top, bounds, requested, wrap=wrap)
                     continue
                 width, height = min(block, r-left), min(block, b-top)
                 x0, y0 = left*pitch-margin, top*pitch-margin
                 grid = read(x0+WARP_PAD, y0+WARP_PAD,
                             width*pitch+2*margin+1, height*pitch+2*margin+1)
                 yield from pyramid(grid, x0, y0, bounds, lo, requested,
-                                   (left, top, left+width, top+height))
+                                   (left, top, left+width, top+height), wrap=wrap)
 
 
-def pyramid(grid, x0, y0, bounds, lo, requested, core):
+def pyramid(grid, x0, y0, bounds, lo, requested, core, *, wrap=False):
     """Emit the owned tiles, returning the unquantized grid for the parent."""
     if grid.ndim != 2:
         raise ValueError("expected single-band height rasters")
     left, top, right, bottom = core
     for z in reversed(bounds):
         l, t, r, b = bounds[z]
-        scale = 1 << (z-lo)
-        for y in range(max(t, top*scale), min(b, bottom*scale)):
-            for x in range(max(l, left*scale), min(r, right*scale)):
-                i, j = x*256-x0-2, y*256-y0-2
-                tile = grid[j:j+260, i:i+260]
-                if tile.shape != (260, 260) or not np.isfinite(tile).all():
-                    # The input mosaic can end inside the planning ring.
-                    west, north, east, south = requested[z]
-                    if not (west <= x < east and north <= y < south):
-                        continue
-                    raise ValueError(f"missing heights in {z}/{x}/{y}, supply neighbouring DEMs")
-                yield (z, x, y), tile
+        if l < r and t < b:
+            scale = 1 << (z-lo)
+            n = 1 << z
+            for y in range(max(t, top*scale), min(b, bottom*scale)):
+                for x in range(max(l, left*scale), min(r, right*scale)):
+                    i, j = x*256-x0-2, y*256-y0-2
+                    tile = grid[j:j+260, i:i+260]
+                    if tile.shape != (260, 260) or not np.isfinite(tile).all():
+                        # The input mosaic can end inside the planning ring.
+                        west, north, east, south = requested[z]
+                        if not (west <= x < east and north <= y < south):
+                            continue
+                        raise ValueError(f"missing heights in {z}/{x}/{y}, supply neighbouring DEMs")
+                    yield (z, x % n if wrap else x, y), tile
         if z > lo:
             grid = reduce_axis(reduce_axis(grid).T).T
             x0, y0 = (x0+2)//2, (y0+2)//2
     return grid
 
 
-def staged_tile(read, z, hi, x, y, bounds, requested):
+def staged_tile(read, z, hi, x, y, bounds, requested, *, wrap=False):
     """Check coarse coverage before reading a potentially large subtree."""
     l, t, r, b = bounds[z]
-    needed = l <= x < r and t <= y < b
+    needed = l < r and t < b and l <= x < r and t <= y < b
     if needed:
         # A missing extreme sample propagates through the binomial filter.
         # A complete set of corners still requires checking the interior.
@@ -325,21 +443,23 @@ def staged_tile(read, z, hi, x, y, bounds, requested):
         if all(np.isfinite(read(i+WARP_PAD, j+WARP_PAD, 1, 1)[0, 0])
                for i in ends(x) for j in ends(y)):
             support = (256*x-2, 256*y-2, 256*x+258, 256*y+258)
-            yield from stage_grid(read, z, hi, x, y, bounds, requested, support)
+            yield from stage_grid(read, z, hi, x, y, bounds, requested, support, wrap=wrap)
             return
         l, t, r, b = requested[z]
-        if l <= x < r and t <= y < b:
+        if l < r and t < b and l <= x < r and t <= y < b:
             raise ValueError(f"missing heights in {z}/{x}/{y}, supply neighbouring DEMs")
 
     # A missing or already planned neighbour can contain finer tiles
     # still needed for a shared edge.
     for k in range(z+1, hi+1):
         l, t, r, b = bounds[k]
+        if l >= r or t >= b:
+            continue
         factor = 1 << (k-z)
         if x*factor < r and (x+1)*factor > l and y*factor < b and (y+1)*factor > t:
             for cy in (2*y, 2*y+1):
                 for cx in (2*x, 2*x+1):
-                    yield from staged_tile(read, z+1, hi, cx, cy, bounds, requested)
+                    yield from staged_tile(read, z+1, hi, cx, cy, bounds, requested, wrap=wrap)
             break
 
 
@@ -353,7 +473,7 @@ def child_spans(k, start, end):
         yield i, start if i == first else 256*i-2, end if i == last else 256*i+258
 
 
-def stage_grid(read, z, hi, x, y, bounds, requested, support, *, emit=True):
+def stage_grid(read, z, hi, x, y, bounds, requested, support, *, emit=True, wrap=False):
     """Reduce depth first, assembling only one level of unrounded children.
 
     Support bounds are inclusive sample coordinates at z, independent of
@@ -368,7 +488,7 @@ def stage_grid(read, z, hi, x, y, bounds, requested, support, *, emit=True):
         x0, y0 = left*scale-pad, top*scale-pad
         grid = read(x0+WARP_PAD, y0+WARP_PAD, w, h)
         levels = {k: bounds[k] for k in range(z, hi+1)}
-        return (yield from pyramid(grid, x0, y0, levels, z, requested, core))
+        return (yield from pyramid(grid, x0, y0, levels, z, requested, core, wrap=wrap))
     if z == hi:
         raise ValueError("sample budget too small for a terrain tile and filter margins")
 
@@ -379,10 +499,10 @@ def stage_grid(read, z, hi, x, y, bounds, requested, support, *, emit=True):
         for cx, a, c in child_spans(x, x0, x1):
             owned = emit and cx//2 == x and cy//2 == y
             child = yield from stage_grid(read, z+1, hi, cx, cy, bounds, requested,
-                                          (a, b, c, d), emit=owned)
+                                          (a, b, c, d), emit=owned, wrap=wrap)
             joined[b-y0:d-y0+1, a-x0:c-x0+1] = child
     grid = reduce_axis(reduce_axis(joined).T).T
-    return (yield from pyramid(grid, left, top, {z: bounds[z]}, z, requested, core))
+    return (yield from pyramid(grid, left, top, {z: bounds[z]}, z, requested, core, wrap=wrap))
 
 
 def gradient_squared(grid):
@@ -440,7 +560,7 @@ def rough_steps(base, rough):
     return np.maximum(base, np.where(rough >= 0.375, 0.5, 0.25))
 
 
-def common_edges(grid, xyz, steps):
+def common_edges(grid, xyz, steps, *, wrap=False):
     """Round each overlap directly from source, including four-way corners.
 
     Split each axis into two gutters and the block interiors. Along a
@@ -450,6 +570,7 @@ def common_edges(grid, xyz, steps):
     z, x, y = xyz
     local = steps[xyz]
     n = len(local)
+    tiles_x = 1 << z
     width = 260//n
     strips = [(slice(4), [(0, 0), (-1, n-1)])]
     for i in range(n):
@@ -461,8 +582,11 @@ def common_edges(grid, xyz, steps):
         for cols, xs in strips:
             if len(xs) == len(ys) == 1:
                 continue
-            shared = max(steps[z, x+dx, y+dy][by, bx]
-                         for dy, by in ys for dx, bx in xs if (z, x+dx, y+dy) in steps)
+            shared = max(
+                steps[z, (x+dx) % tiles_x if wrap else x+dx, y+dy][by, bx]
+                for dy, by in ys for dx, bx in xs
+                if (z, (x+dx) % tiles_x if wrap else x+dx, y+dy) in steps
+            )
             if shared > local[ys[0][1], xs[0][1]]:
                 if result is grid:
                     result = grid.copy()
@@ -473,13 +597,17 @@ def common_edges(grid, xyz, steps):
 
 def source_tiles(args, *, planning=False, bounds=None, cache=None):
     return tiles(args.sources, args.bbox, args.min_zoom, args.max_zoom,
-                 planning=planning, bounds=bounds, warp_jobs=getattr(args, "warp_jobs", 1), cache=cache)
+                 planning=planning, bounds=bounds, warp_jobs=getattr(args, "warp_jobs", 1),
+                 cache=cache, fill=getattr(args, "fill", None),
+                 wrap=getattr(args, "wrap", False),
+                 latitude_caps=getattr(args, "latitude_caps", None))
 
 
 def planned_sources(args, plan, bounds=None, *, cache=None):
     """Plan through the halo once, then replay just the requested float32 tiles."""
     if bounds is None:
-        bounds = region_bounds(args.bbox, args.min_zoom, args.max_zoom)
+        bounds = region_bounds(args.bbox, args.min_zoom, args.max_zoom,
+                               latitude_caps=getattr(args, "latitude_caps", None))
     keys = []
     # Wide zoom spans can exceed the memory budget even in a single
     # checkpoint. Spill without retaining the original GDAL windows.
@@ -543,7 +671,7 @@ def planned_tiles(args, step, *, bounds=None, cache=None):
                 steps[xyz] = plan_steps(grid, step, args.hybrid_policy, z=xyz[0])
 
         for xyz, grid in planned_sources(args, plan, bounds, cache=cache):
-            yield xyz, common_edges(grid, xyz, steps), steps[xyz]
+            yield xyz, common_edges(grid, xyz, steps, wrap=getattr(args, "wrap", False)), steps[xyz]
         if cache:
             cache.finish(bounds, steps)
     else:
@@ -641,7 +769,11 @@ def vertical_step(value):
     return step
 
 
-def build_region(args, encoder):
+def build_region(args, encoder, *, bounds=None):
+    fill = getattr(args, "fill", None)
+    wrap = getattr(args, "wrap", False)
+    caps = getattr(args, "latitude_caps", None)
+
     def encode(bounds, cache=None):
         planned = planned_tiles(args, args.step, bounds=bounds, cache=cache)
         for xyz, blob, steps in encoded_tiles(encoder, args.jobs, planned):
@@ -649,11 +781,12 @@ def build_region(args, encoder):
 
     def checkpointed(bounds):
         key = shards.build_key(args, encoder, Path(__file__))
-        with window_reader(args.sources, args.max_zoom, args.warp_jobs) as read:
-            cache = ShardCache(read)
+        with window_reader(args.sources, args.max_zoom, args.warp_jobs, fill=fill, wrap=wrap) as read:
+            cache = ShardCache(read, wrap=wrap, latitude_caps=caps)
             yield from shards.resume(args.shard_dir, key, bounds, lambda part: encode(part, cache))
 
-    bounds = region_bounds(args.bbox, args.min_zoom, args.max_zoom)
+    if bounds is None:
+        bounds = region_bounds(args.bbox, args.min_zoom, args.max_zoom, latitude_caps=caps)
     records = checkpointed(bounds) if args.shard_dir else encode(bounds)
     counts = Counter()
     count = split = 0
@@ -666,10 +799,11 @@ def build_region(args, encoder):
             counts.update(steps.flat)
             yield key, blob
 
+    non_empty = [z for z, (l, t, r, b) in bounds.items() if l < r and t < b]
     with tempfile.TemporaryDirectory(dir=args.out.parent) as scratch:
         tmp = Path(scratch) / args.out.name
         with tmp.open("wb") as out:
-            write_archive(out, blobs(), args.min_zoom, args.max_zoom, scratch=scratch)
+            write_archive(out, blobs(), min(non_empty), max(non_empty), scratch=scratch)
             size = out.tell()
         tmp.replace(args.out)
     return count, size, counts, split
@@ -691,6 +825,12 @@ def main():
                              "hybrid2 (up to 2 m), or fixed metres in multiples of 1/64")
     parser.add_argument("--hybrid-policy", choices=POLICIES,
                         help="selection policy for hybrid and hybrid2 only (default: balanced)")
+    parser.add_argument("--fill", type=float,
+                        help="fill missing/NoData heights (e.g. 0 for open ocean) instead of failing")
+    parser.add_argument("--wrap", action="store_true",
+                        help="wrap horizontally across +-180 deg and clamp at the poles")
+    parser.add_argument("--latitude-caps", action="store_true",
+                        help="apply global 30 m latitude caps (z12 <= 60 deg, z11 <= 75 deg)")
     args, encoder = region_args(parser)
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -699,6 +839,7 @@ def main():
     if args.hybrid_policy and args.step not in HYBRIDS:
         parser.error("--hybrid-policy requires --step hybrid or hybrid2")
     args.hybrid_policy = args.hybrid_policy or "balanced"
+    args.latitude_caps = LATITUDE_CAPS if args.latitude_caps else None
     count, size, counts, split = build_region(args, encoder)
     print(f"{args.out}: {count} tiles, {size:,} bytes")
     label = "Block steps:" if sum(counts.values()) > count else "Tile steps:"

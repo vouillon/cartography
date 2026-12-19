@@ -18,6 +18,14 @@ fn main() -> io::Result<()> {
         input.take(1 << 19).read_to_end(&mut blob)?;
         return decode_heights(&blob, &mut out);
     }
+    if args.next_if(|s| s == "--decode-stream").is_some() {
+        if args.next().is_some() {
+            return Err(io::Error::other(
+                "unexpected arguments after --decode-stream",
+            ));
+        }
+        return decode_stream(&mut input, &mut out);
+    }
     if args.next_if(|s| s == "--stream").is_some() {
         if args.next().is_some() {
             return Err(io::Error::other("unexpected arguments after --stream"));
@@ -56,6 +64,24 @@ fn decode_heights(blob: &[u8], out: &mut impl Write) -> io::Result<()> {
         out.write_all(&(base + step * f32::from(v)).to_le_bytes())?;
     }
     out.flush()
+}
+
+// Each request is a little-endian u32 byte count and D1 bytes.
+// Reply with 260² f32 heights in metres before reading again.
+fn decode_stream(input: &mut impl BufRead, out: &mut impl Write) -> io::Result<()> {
+    let mut blob = Vec::new();
+    while !input.fill_buf()?.is_empty() {
+        let mut header = [0; 4];
+        input.read_exact(&mut header)?;
+        let len = u32::from_le_bytes(header) as usize;
+        if !(20..1 << 19).contains(&len) {
+            return Err(io::Error::other("invalid D1 length"));
+        }
+        blob.resize(len, 0);
+        input.read_exact(&mut blob)?;
+        decode_heights(&blob, out)?;
+    }
+    Ok(())
 }
 
 // Each request is a little-endian (f32 step, u32 shifts) and 260² f32
@@ -138,6 +164,25 @@ mod tests {
         decode_heights(&blob, &mut out).unwrap();
         assert_eq!(out, data);
         assert!(decode_heights(&blob[..19], &mut out).is_err());
+    }
+
+    #[test]
+    fn decode_stream_decodes_multiple_tiles() {
+        let data: Vec<_> = (0..SIZE)
+            .flat_map(|i| (0.25 * (i % 317) as f32 - 51.5).to_le_bytes())
+            .collect();
+        let blob = tile(&data, 0.25, 0, false).unwrap();
+        let mut input = Vec::new();
+        for _ in 0..2 {
+            input.extend((blob.len() as u32).to_le_bytes());
+            input.extend(&blob);
+        }
+        let mut out = Vec::new();
+        decode_stream(&mut input.as_slice(), &mut out).unwrap();
+        assert_eq!(out.len(), data.len() * 2);
+        assert_eq!(&out[..data.len()], data.as_slice());
+        assert_eq!(&out[data.len()..], data.as_slice());
+        assert!(decode_stream(&mut 19u32.to_le_bytes().as_slice(), &mut Vec::new()).is_err());
     }
 
     #[test]
