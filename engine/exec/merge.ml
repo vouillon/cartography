@@ -886,6 +886,7 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows
                  if compare_rows keys cols mid s 0 <= 0 then a := mid + 1
                  else b := mid
                done;
+               if not (runs.(r).resident c) then destroy_cols cols;
                starts.(r).(c) + !a
              end)
         end
@@ -909,6 +910,7 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows
                  if compare_rows keys cols mid s 0 < 0 then a := mid + 1
                  else b := mid
                done;
+               if not (runs.(r).resident c) then destroy_cols cols;
                starts.(r).(c) + !a
              end)
         end

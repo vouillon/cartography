@@ -352,7 +352,7 @@ let build_gen ~need_edge_map ~vertices ~edges =
 
 let build ~vertices ~edges = build_gen ~need_edge_map:true ~vertices ~edges
 
-let output oc g =
+let sections_of g =
   let n = A.dim g.lon in
   if Int64.compare (A.unsafe_get g.first_out n) 0xFFFF_FFFFL > 0 then
     invalid_arg "Graph_file.output: graph exceeds 2^32 - 1 arcs for OSMGRAPH v1";
@@ -363,17 +363,22 @@ let output oc g =
   let u32_i64 name a =
     { Flat_out.name; dtype = 4; count = A.dim a; write = Flat_out.int64s_u32 a }
   in
-  let sections =
-    [
-      u32_i64 "first_out" g.first_out;
-      u32_i32 "head" g.head;
-      i32_i32 "lon" g.lon;
-      i32_i32 "lat" g.lat;
-      u32_i32 "edge:length_dm" g.length;
-    ]
-    @ List.map (fun (name, a) -> u32_i32 ("edge:" ^ name) a) g.metrics
-  in
-  ignore (Flat_out.write oc ~magic:"OSMGRAPH" ~version:1 sections : int)
+  [
+    u32_i64 "first_out" g.first_out;
+    u32_i32 "head" g.head;
+    i32_i32 "lon" g.lon;
+    i32_i32 "lat" g.lat;
+    u32_i32 "edge:length_dm" g.length;
+  ]
+  @ List.map (fun (name, a) -> u32_i32 ("edge:" ^ name) a) g.metrics
+
+let output oc g =
+  ignore (Flat_out.write oc ~magic:"OSMGRAPH" ~version:1 (sections_of g) : int)
+
+let output_file path g =
+  ignore
+    (Flat_out.write_file path ~magic:"OSMGRAPH" ~version:1 (sections_of g)
+      : int)
 
 let stats g =
   let m = A.dim g.head in
@@ -384,11 +389,22 @@ let stats g =
     done;
     !c
   in
+  let metrics_arr = Array.of_list g.metrics in
+  let nm = Array.length metrics_arr in
+  let counts = Array.make nm 0 in
+  if Engine_pool.Pool.parallel () && nm > 1 && m >= 16_384 then
+    Engine_pool.Pool.iter ~n:nm (fun k ->
+        counts.(k) <- count_open (snd metrics_arr.(k)))
+  else
+    for k = 0 to nm - 1 do
+      counts.(k) <- count_open (snd metrics_arr.(k))
+    done;
   {
     nodes = A.dim g.lon;
     arcs = m;
     length_dm = g.total_length_dm;
-    open_arcs = List.map (fun (name, a) -> (name, count_open a)) g.metrics;
+    open_arcs =
+      List.init nm (fun k -> (fst metrics_arr.(k), counts.(k)));
   }
 
 (* Vertex-striped out-of-core CSR writer: produces byte-for-byte identical OSMGRAPH v1
@@ -446,7 +462,7 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
           ~edge_cols ~np ~n ~deg ~first_out ~m ~chunk_e0 ~kept_total
           ~total_length_dm
       in
-      Out_channel.with_open_bin graph_file (fun oc -> output oc g);
+      output_file graph_file g;
       Option.iter
         (fun f ->
           Out_channel.with_open_bin f (fun oc -> Flat_out.int32s g.arc_edge oc))

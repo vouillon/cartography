@@ -3643,7 +3643,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                                        Array.init len (fun k ->
                                            prep_row (start + k))))
                                   prep_q;
-                                drain_prep (min 32 (4 * l_workers))
+                                drain_prep (max 32 (min 128 (2 * l_workers)))
                               done
                             end
                           end))

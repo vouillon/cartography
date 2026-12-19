@@ -257,15 +257,49 @@ let chain ~batch_size ops (sink : Sink.t) =
 
 (* The row groups of [table] kept by the leading filters' zone maps, each read and run
    through the chain made by [make] (the chain's sink, and what to release when the
-   task ends) in a pool task. *)
-let parallel_chunks ?(finish_piece = false) ~batch_size ~scratch ~preds table
-    columns make sink =
+   task ends) in a pool task. When leading filters reference a strict subset of [columns],
+   late materialization reads only the filter columns first and skips reading wide payload
+   columns ([lons], [lats], [rings], [tag_keys], [text], etc.) on chunks where no row
+   passes the filters. *)
+let parallel_chunks ?(finish_piece = false) ?make_after_preds ~batch_size
+    ~scratch ~preds table columns make sink =
   let keep =
     Option.value (zone_filter table columns preds) ~default:(fun _ -> true)
   in
   let chunks =
     Array.of_list
       (List.filter keep (List.init (Table.chunk_count table) Fun.id))
+  in
+  let cols_arr = Array.of_list columns in
+  let n_cols = Array.length cols_arr in
+  let late =
+    if finish_piece || List.is_empty preds || n_cols <= 1 then None
+    else
+      let pred_pos =
+        Array.of_list
+          (List.sort_uniq Int.compare (List.concat_map Rexpr.inputs preds))
+      in
+      let np = Array.length pred_pos in
+      if np = 0 || np >= n_cols then None
+      else begin
+        let pos_map = Array.make n_cols (-1) in
+        Array.iteri (fun j p -> pos_map.(p) <- j) pred_pos;
+        let remapped_preds =
+          List.map (Rexpr.map_inputs (fun p -> pos_map.(p))) preds
+        in
+        let pred_table_cols =
+          List.init np (fun j -> cols_arr.(pred_pos.(j)))
+        in
+        let rest_pos_list = ref [] in
+        for p = n_cols - 1 downto 0 do
+          if pos_map.(p) < 0 then rest_pos_list := p :: !rest_pos_list
+        done;
+        let rest_pos = Array.of_list !rest_pos_list in
+        let rest_table_cols =
+          List.map (fun p -> cols_arr.(p)) !rest_pos_list
+        in
+        Some (pred_pos, pred_table_cols, rest_pos, rest_table_cols, remapped_preds)
+      end
   in
   let max_window = 2 * Engine_pool.Pool.domains () in
   let budget_max_window = Engine_pool.Pool.domains () + 1 in
@@ -283,34 +317,129 @@ let parallel_chunks ?(finish_piece = false) ~batch_size ~scratch ~preds table
   let nk = Array.length chunks in
   Engine_pool.Pool.map_ordered ~n:nk ~window_fn
     (fun k ->
-      if k + 2 < nk then Table.advise_chunk ~columns table chunks.(k + 2);
-      let cols = Table.read_chunk ~columns table chunks.(k) in
-      let in_bytes = Store.columns_bytes cols in
-      let n = if Array.length cols = 0 then 0 else column_length cols.(0) in
-      let out = ref [] and pos = ref 0 in
-      let local, release =
-        make
-          { push = (fun b -> out := Keys.compact b :: !out); finish = ignore }
-      in
-      Fun.protect ~finally:release (fun () ->
+      match late with
+      | Some
+          (pred_pos, pred_table_cols, rest_pos, rest_table_cols, remapped_preds)
+        ->
+          if k + 2 < nk then
+            Table.advise_chunk ~columns:pred_table_cols table chunks.(k + 2);
+          let pred_cols =
+            Table.read_chunk ~columns:pred_table_cols table chunks.(k)
+          in
+          let pred_bytes = Store.columns_bytes pred_cols in
+          let n = column_length pred_cols.(0) in
+          (* Evaluate leading filters per slice on filter columns only. *)
+          let kept_slices = ref [] and pos = ref 0 in
           while !pos < n do
             let len = min batch_size (n - !pos) in
             let sub (Column.Any c) = Column.Any (Column.sub c ~pos:!pos ~len) in
-            local.push
-              { length = len; columns = Array.map sub cols; selection = None };
+            let b0 =
+              {
+                Batch.length = len;
+                columns = Array.map sub pred_cols;
+                selection = None;
+              }
+            in
+            let rec apply b = function
+              | [] -> Some b
+              | p :: ps -> (
+                  match Eval.filter p b with
+                  | None -> None
+                  | Some b' -> apply b' ps)
+            in
+            (match apply b0 remapped_preds with
+            | None -> ()
+            | Some b' -> kept_slices := (!pos, len, b'.selection) :: !kept_slices);
             pos := !pos + len
           done;
-          if finish_piece then local.finish ());
-      (* Results waiting to be pushed are counted in the budget; [window_fn] caps
-         the number of in-flight row groups using buffered output bytes plus half
-         of transient input chunk bytes to balance parallelism and peak RSS. *)
-      let bytes =
-        List.fold_left
-          (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns)
-          0 !out
-      in
-      Scratch.force ~site:"parallel scan output" scratch bytes;
-      (List.rev !out, bytes, bytes + (in_bytes / 2)))
+          if List.is_empty !kept_slices then begin
+            Array.iter
+              (fun (Column.Any c) -> Column.try_destroy c)
+              pred_cols;
+            ([], 0, max 1 (pred_bytes / 2))
+          end
+          else begin
+            let rest_cols =
+              Table.read_chunk ~columns:rest_table_cols table chunks.(k)
+            in
+            let in_bytes = pred_bytes + Store.columns_bytes rest_cols in
+            let cols = Array.make n_cols pred_cols.(0) in
+            Array.iteri
+              (fun j p -> Array.unsafe_set cols p (Array.unsafe_get pred_cols j))
+              pred_pos;
+            Array.iteri
+              (fun j p -> Array.unsafe_set cols p (Array.unsafe_get rest_cols j))
+              rest_pos;
+            let out = ref [] in
+            let make_late = Option.value make_after_preds ~default:make in
+            let local, release =
+              make_late
+                {
+                  push = (fun b -> out := Keys.compact b :: !out);
+                  finish = ignore;
+                }
+            in
+            Fun.protect ~finally:release (fun () ->
+                List.iter
+                  (fun (p, len, sel) ->
+                    let sub (Column.Any c) =
+                      Column.Any (Column.sub c ~pos:p ~len)
+                    in
+                    local.push
+                      {
+                        length = len;
+                        columns = Array.map sub cols;
+                        selection = sel;
+                      })
+                  (List.rev !kept_slices));
+            let bytes =
+              List.fold_left
+                (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns)
+                0 !out
+            in
+            Scratch.force ~site:"parallel scan output" scratch bytes;
+            (List.rev !out, bytes, bytes + (in_bytes / 2))
+          end
+      | None ->
+          if k + 2 < nk then Table.advise_chunk ~columns table chunks.(k + 2);
+          let cols = Table.read_chunk ~columns table chunks.(k) in
+          let in_bytes = Store.columns_bytes cols in
+          let n =
+            if Array.length cols = 0 then 0 else column_length cols.(0)
+          in
+          let out = ref [] and pos = ref 0 in
+          let local, release =
+            make
+              {
+                push = (fun b -> out := Keys.compact b :: !out);
+                finish = ignore;
+              }
+          in
+          Fun.protect ~finally:release (fun () ->
+              while !pos < n do
+                let len = min batch_size (n - !pos) in
+                let sub (Column.Any c) =
+                  Column.Any (Column.sub c ~pos:!pos ~len)
+                in
+                local.push
+                  {
+                    length = len;
+                    columns = Array.map sub cols;
+                    selection = None;
+                  };
+                pos := !pos + len
+              done;
+              if finish_piece then local.finish ());
+          (* Results waiting to be pushed are counted in the budget; [window_fn] caps
+             the number of in-flight row groups using buffered output bytes plus half
+             of transient input chunk bytes to balance parallelism and peak RSS. *)
+          let bytes =
+            List.fold_left
+              (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns)
+              0 !out
+          in
+          Scratch.force ~site:"parallel scan output" scratch bytes;
+          (List.rev !out, bytes, bytes + (in_bytes / 2)))
     (fun _ (batches, bytes, foot_bytes) ->
       let b = max 1 foot_bytes in
       (* Jump up immediately on larger chunks (e.g. relation multipolygons), decay
@@ -322,12 +451,19 @@ let parallel_chunks ?(finish_piece = false) ~batch_size ~scratch ~preds table
         (fun () -> List.iter sink.push batches));
   sink.finish ()
 
-let rec leading = function
-  | Physical.Filter p :: rest -> p :: leading rest
-  | _ -> []
+let rec split_leading = function
+  | Physical.Filter p :: rest ->
+      let ps, tail = split_leading rest in
+      (p :: ps, tail)
+  | rest -> ([], rest)
+
+let leading ops = fst (split_leading ops)
 
 let parallel_scan ~batch_size ~scratch table columns ops sink =
-  parallel_chunks ~batch_size ~scratch ~preds:(leading ops) table columns
+  let preds, rest = split_leading ops in
+  parallel_chunks ~batch_size ~scratch ~preds
+    ~make_after_preds:(fun s -> (chain ~batch_size rest s, ignore))
+    table columns
     (fun s -> (chain ~batch_size ops s, ignore))
     sink
 
@@ -514,9 +650,11 @@ let stage_chain ~batch_size stages sink =
   in
   (s, fun () -> List.iter (fun f -> f ()) !releases)
 
-let rec leading_stages = function
-  | Row (Physical.Filter p) :: rest -> p :: leading_stages rest
-  | _ -> []
+let rec split_leading_stages = function
+  | Row (Physical.Filter p) :: rest ->
+      let ps, tail = split_leading_stages rest in
+      (p :: ps, tail)
+  | rest -> ([], rest)
 
 (* A join or compute-heavy stage ([Flat_map] or [Project] calling a user function such as
    [Spatial.Hilbert.expr]) among the streaming operators above the source of [p]. *)
@@ -708,8 +846,10 @@ and run_pipeline ctx p sink =
       match base with
       | Plan { op = Physical.Scan { table; columns }; inputs = []; _ }
         when Table.chunk_count table > 1 ->
-          parallel_chunks ~batch_size:ctx.batch_size ~scratch:ctx.scratch
-            ~preds:(leading_stages stages) table columns make feed
+          let preds, rest_stages = split_leading_stages stages in
+          parallel_chunks ~batch_size:ctx.batch_size ~scratch:ctx.scratch ~preds
+            ~make_after_preds:(stage_chain ~batch_size:ctx.batch_size rest_stages)
+            table columns make feed
       | Plan source -> (
           let s, abort = ordered_tasks ~scratch:ctx.scratch make feed in
           try run_ctx ctx source s

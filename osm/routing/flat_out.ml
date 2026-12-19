@@ -86,8 +86,47 @@ let write oc ~magic ~version sections =
     sections;
   p.file_len
 
-(* Elements go through a block buffer: one channel call per 64 KiB, not per value. *)
-let block = 65536
+let write_file path ~magic ~version sections =
+  let sec_arr = Array.of_list sections in
+  let n = Array.length sec_arr in
+  if n <= 1 || not (Engine_pool.Pool.parallel ()) then
+    Out_channel.with_open_bin path (fun oc -> write oc ~magic ~version sections)
+  else begin
+    let p =
+      plan ~magic ~version
+        (List.map (fun s -> (s.name, s.dtype, s.count)) sections)
+    in
+    Out_channel.with_open_bin path (fun oc ->
+        Out_channel.output_bytes oc p.header;
+        if p.file_len > Bytes.length p.header then begin
+          Out_channel.seek oc (Int64.of_int (p.file_len - 1));
+          Out_channel.output_char oc '\000'
+        end);
+    Engine_pool.Pool.iter ~n (fun k ->
+        let s = sec_arr.(k) in
+        let off = p.offsets.(k) and len = p.lengths.(k) in
+        if len > 0 then begin
+          let oc =
+            Out_channel.open_gen [ Open_wronly; Open_binary ] 0 path
+          in
+          Fun.protect
+            ~finally:(fun () -> Out_channel.close oc)
+            (fun () ->
+              Out_channel.seek oc (Int64.of_int off);
+              let start = Out_channel.pos oc in
+              s.write oc;
+              if Int64.to_int (Out_channel.pos oc) - Int64.to_int start <> len
+              then
+                invalid_arg
+                  (Printf.sprintf
+                     "Flat_out.write_file: section %s: wrong payload length"
+                     s.name))
+        end);
+    p.file_len
+  end
+
+(* Elements go through a 1 MiB block buffer to minimize write syscalls. *)
+let block = 1_048_576
 
 let encoded n ~size set oc =
   let b = Bytes.create block in

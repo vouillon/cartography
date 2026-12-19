@@ -1089,7 +1089,7 @@ let label_ways (t : Build.tables) =
            M.last_node;
            M.complete;
          ] (fun b ->
-           let osm_id_c = Batch.column b M.osm_id in
+           let osm_id_v = Slice.Int.of_slice (Batch.column b M.osm_id) in
            let kc =
              Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
            in
@@ -1098,9 +1098,9 @@ let label_ways (t : Build.tables) =
            in
            let lons_c = Batch.column b M.lons in
            let lats_c = Batch.column b M.lats in
-           let first_c = Batch.column b M.first_node in
-           let last_c = Batch.column b M.last_node in
-           let complete_c = Batch.column b M.complete in
+           let first_v = Slice.Int.of_slice (Batch.column b M.first_node) in
+           let last_v = Slice.Int.of_slice (Batch.column b M.last_node) in
+           let complete_v = Slice.Bool.of_slice (Batch.column b M.complete) in
            let k_name = Slice.String_list_codes.find_code kc "name" in
            let k_ref = Slice.String_list_codes.find_code kc "ref" in
            let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
@@ -1145,16 +1145,20 @@ let label_ways (t : Build.tables) =
                    | None -> ()
                    | Some text ->
                        Rows.add out (fun o ->
-                           Record.set o Way.osm_id (Slice.get osm_id_c row);
-                           Record.set o Way.cls cls;
-                           Record.set o Way.bucket 0;
-                           Record.set o Way.state (text_key text);
-                           Record.set o Way.text text;
+                           Record.set_int o Way.osm_id
+                             (Slice.Int.get osm_id_v row);
+                           Record.set_int o Way.cls cls;
+                           Record.set_int o Way.bucket 0;
+                           Record.set_int o Way.state (text_key text);
+                           Record.set_string o Way.text text;
                            Record.copy_from o Way.lons lons_c row;
                            Record.copy_from o Way.lats lats_c row;
-                           Record.set o Way.first_node (Slice.get first_c row);
-                           Record.set o Way.last_node (Slice.get last_c row);
-                           Record.set o Way.complete (Slice.get complete_c row)))
+                           Record.set_int o Way.first_node
+                             (Slice.Int.get first_v row);
+                           Record.set_int o Way.last_node
+                             (Slice.Int.get last_v row);
+                           Record.set_bool o Way.complete
+                             (Slice.Bool.get complete_v row)))
     |> Q.select
          [
            Way.osm_id;
@@ -1185,11 +1189,11 @@ let ref_ways (t : Build.tables) =
          M.last_node;
          M.complete;
        ] (fun b ->
-         let osm_id_c = Batch.column b M.osm_id in
+         let osm_id_v = Slice.Int.of_slice (Batch.column b M.osm_id) in
          let lons_c = Batch.column b M.lons and lats_c = Batch.column b M.lats in
-         let first_c = Batch.column b M.first_node
-         and last_c = Batch.column b M.last_node
-         and complete_c = Batch.column b M.complete in
+         let first_v = Slice.Int.of_slice (Batch.column b M.first_node)
+         and last_v = Slice.Int.of_slice (Batch.column b M.last_node)
+         and complete_v = Slice.Bool.of_slice (Batch.column b M.complete) in
          let kc =
            Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
          and vc =
@@ -1200,21 +1204,31 @@ let ref_ways (t : Build.tables) =
          let shield_of = Label_style.compile_shield ~keys:kc ~values:vc in
          fun row out ->
            if k_ref >= 0 then
-             let sc = classify row in
-             match shield_of sc row with
-             | None -> ()
-             | Some (cls, text) ->
-                 Rows.add out (fun o ->
-                     Record.set o Way.osm_id (Slice.get osm_id_c row);
-                     Record.set o Way.cls cls;
-                     Record.set o Way.bucket 0;
-                     Record.set o Way.state (text_key text);
-                     Record.set o Way.text text;
-                     Record.copy_from o Way.lons lons_c row;
-                     Record.copy_from o Way.lats lats_c row;
-                     Record.set o Way.first_node (Slice.get first_c row);
-                     Record.set o Way.last_node (Slice.get last_c row);
-                     Record.set o Way.complete (Slice.get complete_c row)))
+             let k0 = Slice.String_list_codes.row_start kc row
+             and k1 = Slice.String_list_codes.row_end kc row in
+             let rec has_ref j =
+               if j = k1 then false
+               else if Slice.String_list_codes.code kc j = k_ref then true
+               else has_ref (j + 1)
+             in
+             if has_ref k0 then
+               let sc = classify row in
+               match shield_of sc row with
+               | None -> ()
+               | Some (cls, text) ->
+                   Rows.add out (fun o ->
+                       Record.set_int o Way.osm_id (Slice.Int.get osm_id_v row);
+                       Record.set_int o Way.cls cls;
+                       Record.set_int o Way.bucket 0;
+                       Record.set_int o Way.state (text_key text);
+                       Record.set_string o Way.text text;
+                       Record.copy_from o Way.lons lons_c row;
+                       Record.copy_from o Way.lats lats_c row;
+                       Record.set_int o Way.first_node
+                         (Slice.Int.get first_v row);
+                       Record.set_int o Way.last_node (Slice.Int.get last_v row);
+                       Record.set_bool o Way.complete
+                         (Slice.Bool.get complete_v row)))
   |> Q.select
        [
          Way.osm_id;
@@ -1881,14 +1895,14 @@ let build ?path ?where ?(also = []) db labels ~index (tr : Tiers.tier) =
     (q
     |> Q.flat_map_batch ~ordinal:"piece" "label_pieces" Tier_label.def
          [ Label.cls; Label.text; Label.lons; Label.lats ] (fun b ->
-           let cls_c = Batch.column b Label.cls in
+           let cls_v = Slice.Int.of_slice (Batch.column b Label.cls) in
            let text_c = Batch.column b Label.text in
            let lons_c = Batch.column b Label.lons in
            let lats_c = Batch.column b Label.lats in
            let lons_v = Slice.Int_list.of_slice lons_c
            and lats_v = Slice.Int_list.of_slice lats_c in
            fun row out ->
-             let cls = Slice.get cls_c row in
+             let cls = Slice.Int.get cls_v row in
              (* The key of the label chunks' order: the tier tables' (Tiers.box_key, a
                 Hilbert curve in Web Mercator), of the box of the label's points. *)
              match placement cls with

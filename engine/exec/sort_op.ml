@@ -757,8 +757,16 @@ let sort_bytes_per_row keys = (16 * List.length keys) + 32
    rather than collapsing straight to serial. *)
 let range_plan ~avail ~rows ~bytes ~runs ~chunks =
   let d = Engine_pool.Pool.domains () in
-  let target = max 1 ((rows + (4 * d) - 1) / (4 * d)) in
   let row_bytes = max 1 (if rows > 0 then bytes / rows else 1) in
+  (* Aim for ~32 MiB ranges (at least [4 * d] ranges, capped so total splitter
+     key-chunk reads stay bounded at ~2048 across all cores) to minimize first-batch
+     latency, end-of-merge tail skew, and peak buffered merge memory. *)
+  let max_ranges_by_splits = max (4 * d) (min (16 * d) (2048 / max 1 runs)) in
+  let want_ranges =
+    let by_bytes = max (4 * d) (bytes / (32 lsl 20)) in
+    min max_ranges_by_splits by_bytes
+  in
+  let target = max 1 ((rows + want_ranges - 1) / want_ranges) in
   let avg_chunk_bytes = if chunks = 0 then 0 else max 4096 (bytes / chunks) in
   let cursor_per_w = min bytes (runs * avg_chunk_bytes) in
   (* Not ranges of a few rows: each costs a search in every run, without letting
@@ -876,7 +884,7 @@ let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes
     | None -> 256
     | Some m ->
         if avg_chunk_bytes <= 0 then 256
-        else max 8 (min 256 (m / max 1 (2 * (d + 1) * avg_chunk_bytes)))
+        else max 8 (min 256 (m / max 1 (4 * (d + 1) * avg_chunk_bytes)))
   in
   let fan_in = max 2 (Option.value max_fan_in ~default:default_fan_in) in
   let nr0 = Array.length runs in

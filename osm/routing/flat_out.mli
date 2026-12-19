@@ -38,6 +38,12 @@ val write : Out_channel.t -> magic:string -> version:int -> section list -> int
     @raise Invalid_argument
       on a bad magic or section name, or a payload of the wrong length. *)
 
+val write_file :
+  string -> magic:string -> version:int -> section list -> int
+(** Like {!write}, creating the file at the given path and writing its sections
+    in parallel across {!Engine_pool.Pool} at their planned offsets when
+    parallelism is enabled; output is byte-identical to {!write}. *)
+
 (** {1 Payloads} *)
 
 val ints_u32 : int array -> Out_channel.t -> unit

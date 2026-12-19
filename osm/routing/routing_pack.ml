@@ -363,9 +363,8 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
                   ]
               in
               let bytes =
-                Out_channel.with_open_bin out (fun oc ->
-                    Flat_out.write oc ~magic:Route_pack.magic
-                      ~version:Route_pack.version sections)
+                Flat_out.write_file out ~magic:Route_pack.magic
+                  ~version:Route_pack.version sections
               in
               ( {
                   graph = gstats;

@@ -209,7 +209,7 @@ pub fn nested_dissection(
         cfg.threads = std::thread::available_parallelism().map_or(1, |p| p.get());
     }
     let red = if cfg.reduce {
-        Reduced::new(g)
+        Reduced::new_with_threads(g, cfg.threads)
     } else {
         Reduced::identity(g)
     };
@@ -277,7 +277,7 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
     }
 
     struct CutJob {
-        part: Part,
+        part: Arc<Part>,
         node_id: usize,
         remaining: AtomicUsize,
         results: Mutex<Vec<Option<crate::cutter::Cut>>>,
@@ -287,6 +287,11 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
         Dissect { node_id: usize, part: Part },
         DissectBatch(Vec<(usize, Part)>),
         CutDir { job: Arc<CutJob>, dir: usize },
+        BuildSub {
+            node_id: usize,
+            parent: Arc<Part>,
+            subset: Vec<u32>,
+        },
     }
 
     struct WorkItem {
@@ -383,6 +388,71 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
         }
     }
 
+    fn push_single_part(pool: &Pool, node_id: usize, part: Part) {
+        let n = part.n();
+        let mut st = pool.state.lock().unwrap();
+        let seq = st.next_seq;
+        st.next_seq += 1;
+        st.heap.push(WorkItem {
+            priority: n,
+            seq,
+            task: Task::Dissect { node_id, part },
+        });
+        st.active += 1;
+        pool.cvar.notify_one();
+    }
+
+    fn finish_cut_arc(
+        pool: &Pool,
+        p: &Arc<Part>,
+        node_id: usize,
+        sep: Vec<u32>,
+        a: Vec<u32>,
+        b: Vec<u32>,
+        ws: &mut WorkerScratch,
+    ) {
+        const PARALLEL_SUB_MIN: usize = 65_536;
+        if p.n() >= PARALLEL_SUB_MIN && !a.is_empty() && !b.is_empty() {
+            let own = sep.into_iter().map(|i| p.ids[i as usize]).collect();
+            let (id_a, id_b) = {
+                let mut nodes = pool.nodes.lock().unwrap();
+                let base = nodes.len();
+                nodes.resize_with(base + 2, || ParNode::Pending);
+                nodes[node_id] = ParNode::Branch {
+                    own,
+                    children: vec![base, base + 1],
+                };
+                (base, base + 1)
+            };
+            // Offload building `b`'s subgraph to another worker while building `a` here,
+            // so upper-tree cuts overlap both subgraph extractions and start dissecting
+            // each half as soon as its own CSR is ready.
+            {
+                let mut st = pool.state.lock().unwrap();
+                let seq = st.next_seq;
+                st.next_seq += 1;
+                st.heap.push(WorkItem {
+                    priority: b.len(),
+                    seq,
+                    task: Task::BuildSub {
+                        node_id: id_b,
+                        parent: Arc::clone(p),
+                        subset: b,
+                    },
+                });
+                st.active += 1;
+                pool.cvar.notify_one();
+            }
+            let part_a = p.sub(&a, &mut ws.sub);
+            if ws.sub.capacity() > 524_288 {
+                ws.sub = Vec::new();
+            }
+            push_single_part(pool, id_a, part_a);
+        } else {
+            finish_cut(pool, p, node_id, sep, a, b, ws);
+        }
+    }
+
     fn finish_cut(
         pool: &Pool,
         p: &Part,
@@ -436,7 +506,7 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
                 Some(c) => (c.sep, c.a, c.b),
                 None => inertial_flow_cut(ctx, &job.part),
             };
-            finish_cut(pool, &job.part, job.node_id, sep, a, b, ws);
+            finish_cut_arc(pool, &job.part, job.node_id, sep, a, b, ws);
         }
     }
 
@@ -490,7 +560,7 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
                                 {
                                     let k = ctx.cfg.directions;
                                     let job = Arc::new(CutJob {
-                                        part,
+                                        part: Arc::new(part),
                                         node_id,
                                         remaining: AtomicUsize::new(k),
                                         results: Mutex::new(vec![None; k]),
@@ -531,6 +601,17 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
                         }
                         Task::CutDir { job, dir } => {
                             run_cut_dir(ctx, &pool, job, dir, &mut ws);
+                        }
+                        Task::BuildSub {
+                            node_id,
+                            parent,
+                            subset,
+                        } => {
+                            let part = parent.sub(&subset, &mut ws.sub);
+                            if ws.sub.capacity() > 524_288 {
+                                ws.sub = Vec::new();
+                            }
+                            push_single_part(&pool, node_id, part);
                         }
                     }
                     let mut st = pool.state.lock().unwrap();
@@ -703,29 +784,32 @@ fn inertial_order_into(
     out.clear();
     out.reserve(n);
     if n >= 4096 {
-        // Stable 8-bit LSD radix sort over the 64-bit key; since initial `i` is
-        // strictly ascending `0..n`, equal keys stay in ascending `i` order.
+        // Stable 11-bit LSD radix sort over the 64-bit key (6 passes max, skipping
+        // constant high passes; 2048-entry count array fits in L1 cache). Since initial
+        // `i` is strictly ascending `0..n`, equal keys stay in ascending `i` order.
         tmp.resize(n, (0u64, 0u32));
         let mut src = pairs;
         let mut dst = tmp;
-        for pass in 0..8u32 {
-            let shift = pass * 8;
-            let mut cnt = [0usize; 256];
+        for pass in 0..6u32 {
+            let shift = pass * 11;
+            let mask: u64 = if pass == 5 { 0x1ff } else { 0x7ff };
+            let buckets = (mask as usize) + 1;
+            let mut cnt = [0usize; 2048];
             for &(key, _) in src.iter() {
-                cnt[((key >> shift) & 0xff) as usize] += 1;
+                cnt[((key >> shift) & mask) as usize] += 1;
             }
-            // Skip pass if all keys share the same byte.
-            if cnt.iter().any(|&c| c == n) {
+            // Skip pass if all keys share the same digit.
+            if cnt[..buckets].iter().any(|&c| c == n) {
                 continue;
             }
             let mut sum = 0usize;
-            for c in &mut cnt {
+            for c in &mut cnt[..buckets] {
                 let v = *c;
                 *c = sum;
                 sum += v;
             }
             for &entry in src.iter() {
-                let b = ((entry.0 >> shift) & 0xff) as usize;
+                let b = ((entry.0 >> shift) & mask) as usize;
                 let pos = cnt[b];
                 cnt[b] = pos + 1;
                 unsafe { *dst.get_unchecked_mut(pos) = entry };

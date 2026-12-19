@@ -95,9 +95,10 @@ let create ~trusted_order ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by
        in
        if d <= 1 then 1
        else if has_list then
-         (* Wide list-column row groups (polygons, way_shapes, render tiers) can
-            hold 50-200 MB each and already fan out across columns per group. *)
-         min 3 (max 2 (d / 4))
+         (* Allow list tables to overlap encoding across cores when budget is
+            available; [drain_to_budget] still throttles back to 1 in-flight group
+            whenever the memory budget is exhausted. *)
+         min 6 (max 3 (d / 2))
        else
          let by_cores = ((d + ncols - 1) / ncols) + 1 in
          min 8 (max 3 (min (max 5 (d / 2)) (max 4 by_cores))));
@@ -141,7 +142,7 @@ let drain_one w =
 let drain_to_budget w =
   while
     Queue.length w.pending >= w.max_in_flight
-    || (Queue.length w.pending >= 1 && w.budget_available () <= 0)
+    || (Queue.length w.pending >= 2 && w.budget_available () <= 0)
   do
     drain_one w
   done

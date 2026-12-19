@@ -316,11 +316,71 @@ let stats_of header blocks w =
   }
 
 (* Every block into the writers; with [~check], stops at the first block out of order.
-   When running with multiple domains, offloads all string-bearing table writes
-   ([node_tags], [way_tags], [rel_members], [rel_tags]) to one dedicated FIFO writer
-   domain so dictionary interning and tag table encoding overlap with PBF reading,
-   decoding, and the int-only tables ([nodes], [ways], [way_nodes], [relations]) without
-   head-of-line blocking behind the PBF decode pool queue. *)
+   When running with multiple domains, offloads both string-bearing table writes
+   ([node_tags], [way_tags], [rel_members], [rel_tags]) and int-only table writes
+   ([nodes], [ways], [way_nodes], [relations]) to dedicated FIFO writer lanes so
+   dictionary interning and row-group disk flushes overlap with PBF reading and
+   parallel block decoding without stalling the coordinator. *)
+let make_lane ~cap =
+  let lock = Mutex.create () in
+  let not_empty = Condition.create () in
+  let not_full = Condition.create () in
+  let queue : (unit -> unit) Queue.t = Queue.create () in
+  let done_ = ref false in
+  let err : (exn * Printexc.raw_backtrace) option ref = ref None in
+  let worker () =
+    let rec loop () =
+      Mutex.lock lock;
+      while Queue.is_empty queue && not !done_ do
+        Condition.wait not_empty lock
+      done;
+      if Queue.is_empty queue then Mutex.unlock lock
+      else begin
+        let job = Queue.pop queue in
+        Condition.signal not_full;
+        Mutex.unlock lock;
+        (try job ()
+         with e ->
+           let bt = Printexc.get_raw_backtrace () in
+           Mutex.protect lock (fun () ->
+               if Option.is_none !err then err := Some (e, bt);
+               done_ := true;
+               Queue.clear queue;
+               Condition.broadcast not_full));
+        loop ()
+      end
+    in
+    loop ()
+  in
+  let dom = Domain.spawn worker in
+  let push job =
+    Mutex.lock lock;
+    while Queue.length queue >= cap && Option.is_none !err do
+      Condition.wait not_full lock
+    done;
+    match !err with
+    | Some (e, bt) ->
+        Mutex.unlock lock;
+        Printexc.raise_with_backtrace e bt
+    | None ->
+        Queue.push job queue;
+        Condition.signal not_empty;
+        Mutex.unlock lock
+  in
+  let finish ~abort =
+    Mutex.protect lock (fun () ->
+        done_ := true;
+        if abort then Queue.clear queue;
+        Condition.broadcast not_empty;
+        Condition.broadcast not_full);
+    Domain.join dom;
+    if not abort then
+      match !err with
+      | None -> ()
+      | Some (e, bt) -> Printexc.raise_with_backtrace e bt
+  in
+  (push, finish)
+
 let read_blocks ?domains ~db ~check file w =
   Osm_pbf.Reader.with_file file (fun reader ->
       let header = Osm_pbf.Reader.header reader in
@@ -331,9 +391,9 @@ let read_blocks ?domains ~db ~check file w =
         | None -> max 1 (Engine_pool.Pool.domains ())
       in
       let use_pool = d > 1 && Engine_pool.Pool.parallel () in
-      (* Reserve 1 domain from the pool budget for the dedicated string-writer lane when
-         [d] already saturates the machine's cores so total active OCaml domains stay at
-         [d] (avoiding [d + 1] STW barrier oversubscription). *)
+      (* Reserve 1 domain from the pool budget for the dedicated writer lanes when
+         [d] already saturates the machine's cores so total active OCaml domains stay
+         close to [d] (avoiding STW barrier oversubscription). *)
       let prev_pool_domains = Engine_pool.Pool.domains () in
       let pool_d =
         if use_pool && d >= 3 && d >= Domain.recommended_domain_count () then
@@ -347,90 +407,49 @@ let read_blocks ?domains ~db ~check file w =
           if use_pool && Engine_pool.Pool.domains () <> prev_pool_domains then
             Engine_pool.Pool.set_domains prev_pool_domains)
         (fun () ->
-          let str_lock = Mutex.create () in
-          let str_not_empty = Condition.create () in
-          let str_not_full = Condition.create () in
-          let str_queue : (unit -> unit) Queue.t = Queue.create () in
-          let str_cap = max 32 (4 * d) in
-          let str_done = ref false in
-          let str_err : (exn * Printexc.raw_backtrace) option ref = ref None in
-          let str_worker () =
-            let rec loop () =
-              Mutex.lock str_lock;
-              while Queue.is_empty str_queue && not !str_done do
-                Condition.wait str_not_empty str_lock
-              done;
-              if Queue.is_empty str_queue then Mutex.unlock str_lock
-              else begin
-                let job = Queue.pop str_queue in
-                Condition.signal str_not_full;
-                Mutex.unlock str_lock;
-                (try job ()
-                 with e ->
-                   let bt = Printexc.get_raw_backtrace () in
-                   Mutex.protect str_lock (fun () ->
-                       if Option.is_none !str_err then str_err := Some (e, bt);
-                       str_done := true;
-                       Queue.clear str_queue;
-                       Condition.broadcast str_not_full));
-                loop ()
-              end
-            in
-            loop ()
+          let lane_cap = max 32 (4 * d) in
+          let lanes =
+            if use_pool then
+              Some (make_lane ~cap:lane_cap, make_lane ~cap:lane_cap)
+            else None
           in
-          let str_dom =
-            if use_pool then Some (Domain.spawn str_worker) else None
-          in
-          let push_str job =
-            Mutex.lock str_lock;
-            while
-              Queue.length str_queue >= str_cap && Option.is_none !str_err
-            do
-              Condition.wait str_not_full str_lock
-            done;
-            match !str_err with
-            | Some (e, bt) ->
-                Mutex.unlock str_lock;
-                Printexc.raise_with_backtrace e bt
-            | None ->
-                Queue.push job str_queue;
-                Condition.signal str_not_empty;
-                Mutex.unlock str_lock
-          in
-          let finish_str ~abort =
-            match str_dom with
+          let finish_lanes ~abort =
+            match lanes with
             | None -> ()
-            | Some dom -> (
-                Mutex.protect str_lock (fun () ->
-                    str_done := true;
-                    if abort then Queue.clear str_queue;
-                    Condition.broadcast str_not_empty;
-                    Condition.broadcast str_not_full);
-                Domain.join dom;
+            | Some ((_, finish_int), (_, finish_str)) ->
+                let first_err = ref None in
+                (try finish_int ~abort
+                 with e ->
+                   first_err := Some (e, Printexc.get_raw_backtrace ()));
+                (try finish_str ~abort
+                 with e ->
+                   if Option.is_none !first_err then
+                     first_err := Some (e, Printexc.get_raw_backtrace ()));
                 if not abort then
-                  match !str_err with
+                  match !first_err with
                   | None -> ()
-                  | Some (e, bt) -> Printexc.raise_with_backtrace e bt)
+                  | Some (e, bt) -> Printexc.raise_with_backtrace e bt
           in
-          let write_overlapped (p : prepared) =
+          let write_overlapped push_int push_str (p : prepared) =
             (match p.p_nodes with
             | None -> ()
             | Some (ns, nts) ->
                 push_str (fun () -> Db.Writer.add w.node_tags nts);
-                Db.Writer.add w.nodes ns);
+                push_int (fun () -> Db.Writer.add w.nodes ns));
             (match p.p_ways with
             | None -> ()
             | Some (ws, wns, wts) ->
                 push_str (fun () -> Db.Writer.add w.way_tags wts);
-                Db.Writer.add w.ways ws;
-                Db.Writer.add w.way_nodes wns);
+                push_int (fun () ->
+                    Db.Writer.add w.ways ws;
+                    Db.Writer.add w.way_nodes wns));
             match p.p_relations with
             | None -> ()
             | Some (rs, rms, rts) ->
                 push_str (fun () ->
                     Db.Writer.add w.rel_members rms;
                     Db.Writer.add w.rel_tags rts);
-                Db.Writer.add w.relations rs
+                push_int (fun () -> Db.Writer.add w.relations rs)
           in
           let consume (p : prepared) =
             (match p.order_check with
@@ -441,7 +460,10 @@ let read_blocks ?domains ~db ~check file w =
                 | None -> ())
             | None -> ());
             incr blocks;
-            if use_pool then write_overlapped p else write_prepared w p
+            match lanes with
+            | Some ((push_int, _), (push_str, _)) ->
+                write_overlapped push_int push_str p
+            | None -> write_prepared w p
           in
           try
             if use_pool then begin
@@ -453,9 +475,9 @@ let read_blocks ?domains ~db ~check file w =
                    reader (prepare_block ~pre_intern ~check) consume
                with e ->
                  let bt = Printexc.get_raw_backtrace () in
-                 finish_str ~abort:true;
+                 finish_lanes ~abort:true;
                  Printexc.raise_with_backtrace e bt);
-              finish_str ~abort:false
+              finish_lanes ~abort:false
             end
             else if d > 1 then
               Osm_pbf.Reader.iter ~domains:d reader (fun b ->
