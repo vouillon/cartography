@@ -119,17 +119,19 @@ val upload_v3 :
   t ->
   Tri_wasm.t ->
   index:int ->
-  Map_format.Map_chunk_v3.head ->
+  expected_points:int ->
+  expected_features:int ->
   Js_of_ocaml.Typed_array.arrayBuffer Js_of_ocaml.Js.t ->
   pos:int ->
   len:int ->
-  chunk
-(** A chunk of format 3 (its head read, {!Map_format.Map_chunk_v3.read_head};
-    its geometry prefix at bytes [pos .. pos + len - 1] of the buffer): points
-    and triangles decoded by one call of the wasm decoder, then uploaded from
-    its memory (§5.3 of "Map Chunk Format v3"); the metadata, in the tail, is
-    not fetched. {!last_decode_ms}: that call.
-    @raise Map_format.Container.Format_error on a decoding error. *)
+  chunk * int
+(** A chunk of format 3 (its geometry prefix at bytes [pos .. pos + len - 1] of
+    the buffer, validated against [expected_points] and [expected_features] from
+    the manifest): parsed and decoded into points, indices, per-group bounding
+    boxes, dashed arc lengths, and wrapped closed offset rings in one call of
+    the wasm decoder, then uploaded from its memory. Returns the GPU chunk and
+    its triangle count. {!last_decode_ms}: that call.
+    @raise Map_format.Container.Format_error on a decoding or count mismatch. *)
 
 val free : t -> chunk -> unit
 

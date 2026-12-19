@@ -86,7 +86,15 @@ use crate::decode::scratch_len;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// Version of this interface.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
+
+/// Return code of [`td_decode_v3`] when the parsed chunk needs a larger reservation
+/// (call [`td_reserve`] using [`td_point_count`], [`td_index_count`], [`td_feature_count`]
+/// and call [`td_decode_v3`] again without re-copying the input).
+pub const NEED_RESERVE: i32 = -12;
+
+/// Texture row width (points) for single-call `texSubImage2D` padding.
+const ROW_PAD: u64 = 1024;
 
 /// Arena alignment in bytes.
 const ALIGN: u64 = 64;
@@ -100,9 +108,76 @@ static MAX_FEATURES: AtomicUsize = AtomicUsize::new(0);
 static POINT_COUNT: AtomicU32 = AtomicU32::new(0);
 static INDEX_COUNT: AtomicU32 = AtomicU32::new(0);
 static INDEX_BYTES: AtomicU32 = AtomicU32::new(0);
+static FEATURE_COUNT: AtomicU32 = AtomicU32::new(0);
+static GROUP_COUNT: AtomicU32 = AtomicU32::new(0);
+static PREFIX_LEN: AtomicU32 = AtomicU32::new(0);
+static TIER: AtomicU32 = AtomicU32::new(0);
+static ORIGIN_X_LO: AtomicU32 = AtomicU32::new(0);
+static ORIGIN_X_HI: AtomicU32 = AtomicU32::new(0);
+static ORIGIN_Y_LO: AtomicU32 = AtomicU32::new(0);
+static ORIGIN_Y_HI: AtomicU32 = AtomicU32::new(0);
+static DIST_COUNT: AtomicU32 = AtomicU32::new(0);
+static OFFSET_POINT_COUNT: AtomicU32 = AtomicU32::new(0);
+static OFFSET_SLICE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO_U32: AtomicU32 = AtomicU32::new(0);
+static DASHED_MASK: [AtomicU32; 128] = [ZERO_U32; 128];
+static OFFSET_MASK: [AtomicU32; 128] = [ZERO_U32; 128];
+
+fn store_f64(lo: &AtomicU32, hi: &AtomicU32, v: f64) {
+    let bits = v.to_bits();
+    lo.store(bits as u32, Ordering::Relaxed);
+    hi.store((bits >> 32) as u32, Ordering::Relaxed);
+}
+
+fn load_f64(lo: &AtomicU32, hi: &AtomicU32) -> f64 {
+    let bits = (lo.load(Ordering::Relaxed) as u64) | ((hi.load(Ordering::Relaxed) as u64) << 32);
+    f64::from_bits(bits)
+}
+
+fn load_mask(src: &[AtomicU32; 128]) -> [u32; 128] {
+    let mut out = [0u32; 128];
+    for (d, s) in out.iter_mut().zip(src.iter()) {
+        *d = s.load(Ordering::Relaxed);
+    }
+    out
+}
+
+fn distances_width(n: usize) -> usize {
+    let mut w = 1usize;
+    while w < 1024 && w * w < n {
+        w *= 2;
+    }
+    w
+}
+
+fn pad_rg32f(buf: &mut [f32], count: usize, row_w: usize) {
+    if count == 0 {
+        return;
+    }
+    let rem = count & (row_w - 1);
+    if rem != 0 {
+        let pad = row_w - rem;
+        let end = 2 * (count + pad);
+        if end <= buf.len() {
+            buf[2 * count..end].fill(0.0);
+        }
+    }
+}
 
 fn round(x: u64) -> u64 {
     x.div_ceil(ALIGN) * ALIGN
+}
+
+/// Capacity (in points) of the wrapped closed-ring offset arena.
+fn offset_points_cap(max_points: u64) -> u64 {
+    max_points + max_points.div_ceil(2) + ROW_PAD
+}
+
+/// Capacity (in slice records of 4 `u32`s) of the offset slice arena.
+fn offset_slices_cap(max_points: u64) -> u64 {
+    max_points / 2 + 2
 }
 
 /// Arena offsets from the region's start, and the region's length, in
@@ -121,14 +196,22 @@ struct Layout {
     walk: u64,
     stack: u64,
     groups: u64,
+    group_boxes: u64,
+    group_dist_shifts: u64,
+    group_offset_ranges: u64,
+    distances: u64,
+    offset_points: u64,
+    offset_slices: u64,
     end: u64,
     scratch: u64,
 }
 
 fn layout(in_bytes: u64, max_points: u64, max_indices: u64, max_features: u64) -> Layout {
     let scratch = scratch_len(max_indices as usize) as u64;
+    let gl = groups_len(in_bytes);
+    let max_groups = gl / 9;
     let points = round(in_bytes);
-    let indices = points + round(8 * max_points);
+    let indices = points + round(8 * (max_points + ROW_PAD));
     let feat_point = indices + round(4 * max_indices);
     let extra = feat_point + round(4 * max_features);
     let part_lens = extra + round(4 * max_features);
@@ -138,7 +221,13 @@ fn layout(in_bytes: u64, max_points: u64, max_indices: u64, max_features: u64) -
     let walk = escm + round(4 * escm_len(max_points));
     let stack = walk + round(4 * scratch);
     let groups = stack + round(4 * scratch);
-    let end = groups + round(4 * groups_len(in_bytes));
+    let group_boxes = groups + round(4 * gl);
+    let group_dist_shifts = group_boxes + round(16 * max_groups);
+    let group_offset_ranges = group_dist_shifts + round(4 * max_groups);
+    let distances = group_offset_ranges + round(8 * max_groups);
+    let offset_points = distances + round(8 * (max_points + ROW_PAD));
+    let offset_slices = offset_points + round(8 * offset_points_cap(max_points));
+    let end = offset_slices + round(16 * offset_slices_cap(max_points));
     Layout {
         points,
         indices,
@@ -151,6 +240,12 @@ fn layout(in_bytes: u64, max_points: u64, max_indices: u64, max_features: u64) -
         walk,
         stack,
         groups,
+        group_boxes,
+        group_dist_shifts,
+        group_offset_ranges,
+        distances,
+        offset_points,
+        offset_slices,
         end,
         scratch,
     }
@@ -223,6 +318,35 @@ pub extern "C" fn td_version() -> u32 {
     ABI_VERSION
 }
 
+/// Clears both dashed and offset key masks.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_clear_masks() {
+    for w in &DASHED_MASK {
+        w.store(0, Ordering::Relaxed);
+    }
+    for w in &OFFSET_MASK {
+        w.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Marks `(cls, bucket)` as having a dashed stroke layer (`cls < 256`, `bucket < 16`).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_set_dashed(cls: u32, bucket: u32) {
+    if cls < 256 && bucket < 16 {
+        let key = ((cls as usize) << 4) | (bucket as usize);
+        DASHED_MASK[key >> 5].fetch_or(1u32 << (key & 31), Ordering::Relaxed);
+    }
+}
+
+/// Marks `(cls, bucket)` as having an offset stroke layer (`cls < 256`, `bucket < 16`).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_set_offset(cls: u32, bucket: u32) {
+    if cls < 256 && bucket < 16 {
+        let key = ((cls as usize) << 4) | (bucket as usize);
+        OFFSET_MASK[key >> 5].fetch_or(1u32 << (key & 31), Ordering::Relaxed);
+    }
+}
+
 /// Makes sure the arenas hold a chunk of `chunk_bytes` bytes, `max_indices`
 /// indices and the scratch for them (module doc). The only call that grows
 /// memory. 1 on success, 0 if the counts are more than chunks of that many bytes
@@ -275,12 +399,10 @@ pub extern "C" fn td_input() -> *mut u8 {
     BASE.load(Ordering::Relaxed) as *mut u8
 }
 
-/// The point output arena (null before the first successful [`td_reserve`]).
-#[unsafe(no_mangle)]
-pub extern "C" fn td_points() -> *mut f32 {
+fn current_layout() -> Option<(usize, Layout)> {
     let base = BASE.load(Ordering::Relaxed);
     if base == 0 {
-        return core::ptr::null_mut::<f32>();
+        return None;
     }
     let l = layout(
         IN_BYTES.load(Ordering::Relaxed) as u64,
@@ -288,42 +410,173 @@ pub extern "C" fn td_points() -> *mut f32 {
         MAX_INDICES.load(Ordering::Relaxed) as u64,
         MAX_FEATURES.load(Ordering::Relaxed) as u64,
     );
-    (base + l.points as usize) as *mut f32
+    Some((base, l))
+}
+
+/// The point output arena (null before the first successful [`td_reserve`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_points() -> *mut f32 {
+    match current_layout() {
+        Some((base, l)) => (base + l.points as usize) as *mut f32,
+        None => core::ptr::null_mut(),
+    }
 }
 
 /// The index output arena.
 #[unsafe(no_mangle)]
 pub extern "C" fn td_indices() -> *mut u8 {
-    let base = BASE.load(Ordering::Relaxed);
-    if base == 0 {
-        return core::ptr::null_mut();
+    match current_layout() {
+        Some((base, l)) => (base + l.indices as usize) as *mut u8,
+        None => core::ptr::null_mut(),
     }
-    let l = layout(
-        IN_BYTES.load(Ordering::Relaxed) as u64,
-        MAX_POINTS.load(Ordering::Relaxed) as u64,
-        MAX_INDICES.load(Ordering::Relaxed) as u64,
-        MAX_FEATURES.load(Ordering::Relaxed) as u64,
-    );
-    (base + l.indices as usize) as *mut u8
 }
 
-/// Number of unpacked points from the last successful decode.
+/// The expanded v3 group records (`9 * td_group_count()` `u32`s).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_groups() -> *const u32 {
+    match current_layout() {
+        Some((base, l)) => (base + l.groups as usize) as *const u32,
+        None => core::ptr::null(),
+    }
+}
+
+/// Per-group tight bounding boxes (`4 * td_group_count()` `f32`s: min_x, min_y, max_x, max_y).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_group_boxes() -> *const f32 {
+    match current_layout() {
+        Some((base, l)) => (base + l.group_boxes as usize) as *const f32,
+        None => core::ptr::null(),
+    }
+}
+
+/// Per-group shifts into `td_distances()` (`i32::MIN` when not dashed).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_group_dist_shifts() -> *const i32 {
+    match current_layout() {
+        Some((base, l)) => (base + l.group_dist_shifts as usize) as *const i32,
+        None => core::ptr::null(),
+    }
+}
+
+/// Per-group `(slice_first, slice_count)` into `td_offset_slices()` (`2 * td_group_count()` `u32`s).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_group_offset_ranges() -> *const u32 {
+    match current_layout() {
+        Some((base, l)) => (base + l.group_offset_ranges as usize) as *const u32,
+        None => core::ptr::null(),
+    }
+}
+
+/// Packed `(s, total_len)` distances for dashed groups (`2 * td_dist_count()` `f32`s, row-padded).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_distances() -> *const f32 {
+    match current_layout() {
+        Some((base, l)) => (base + l.distances as usize) as *const f32,
+        None => core::ptr::null(),
+    }
+}
+
+/// Packed wrapped closed-ring points (`2 * td_offset_point_count()` `f32`s, row-padded).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_offset_points() -> *const f32 {
+    match current_layout() {
+        Some((base, l)) => (base + l.offset_points as usize) as *const f32,
+        None => core::ptr::null(),
+    }
+}
+
+/// Offset slice descriptors (`4 * td_offset_slice_count()` `u32`s: wrapped, first, count, orig_first).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_offset_slices() -> *const u32 {
+    match current_layout() {
+        Some((base, l)) => (base + l.offset_slices as usize) as *const u32,
+        None => core::ptr::null(),
+    }
+}
+
+/// Number of unpacked points from the last successful decode (or required points on `NEED_RESERVE`).
 #[unsafe(no_mangle)]
 pub extern "C" fn td_point_count() -> u32 {
     POINT_COUNT.load(Ordering::Relaxed)
 }
 
-/// Number of indices from the last successful decode.
+/// Number of indices from the last successful decode (or required indices on `NEED_RESERVE`).
 #[unsafe(no_mangle)]
 pub extern "C" fn td_index_count() -> u32 {
     INDEX_COUNT.load(Ordering::Relaxed)
 }
 
-/// Bytes per index of the last successful [`td_decode`]: 2 or 4 (0 after
-/// an error or before any decode).
+/// Bytes per index of the last successful decode: 2 or 4 (0 after an error or before any decode).
 #[unsafe(no_mangle)]
 pub extern "C" fn td_index_bytes() -> u32 {
     INDEX_BYTES.load(Ordering::Relaxed)
+}
+
+/// Number of features of the last decoded v3 chunk (or required features on `NEED_RESERVE`).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_feature_count() -> u32 {
+    FEATURE_COUNT.load(Ordering::Relaxed)
+}
+
+/// Number of groups of the last decoded v3 chunk.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_group_count() -> u32 {
+    GROUP_COUNT.load(Ordering::Relaxed)
+}
+
+/// Geometry prefix byte length of the last decoded v3 chunk.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_prefix_len() -> u32 {
+    PREFIX_LEN.load(Ordering::Relaxed)
+}
+
+/// Tier of the last decoded v3 chunk.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_tier() -> u32 {
+    TIER.load(Ordering::Relaxed)
+}
+
+/// X origin (Mercator metres) of the last decoded v3 chunk.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_origin_x() -> f64 {
+    load_f64(&ORIGIN_X_LO, &ORIGIN_X_HI)
+}
+
+/// Y origin (Mercator metres) of the last decoded v3 chunk.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_origin_y() -> f64 {
+    load_f64(&ORIGIN_Y_LO, &ORIGIN_Y_HI)
+}
+
+/// Number of distance texels written to `td_distances()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_dist_count() -> u32 {
+    DIST_COUNT.load(Ordering::Relaxed)
+}
+
+/// Number of wrapped closed-ring points written to `td_offset_points()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_offset_point_count() -> u32 {
+    OFFSET_POINT_COUNT.load(Ordering::Relaxed)
+}
+
+/// Number of slice records written to `td_offset_slices()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_offset_slice_count() -> u32 {
+    OFFSET_SLICE_COUNT.load(Ordering::Relaxed)
+}
+
+fn clear_outputs() {
+    POINT_COUNT.store(0, Ordering::Relaxed);
+    INDEX_COUNT.store(0, Ordering::Relaxed);
+    INDEX_BYTES.store(0, Ordering::Relaxed);
+    FEATURE_COUNT.store(0, Ordering::Relaxed);
+    GROUP_COUNT.store(0, Ordering::Relaxed);
+    PREFIX_LEN.store(0, Ordering::Relaxed);
+    TIER.store(0, Ordering::Relaxed);
+    DIST_COUNT.store(0, Ordering::Relaxed);
+    OFFSET_POINT_COUNT.store(0, Ordering::Relaxed);
+    OFFSET_SLICE_COUNT.store(0, Ordering::Relaxed);
 }
 
 /// Decodes the chunk in the first `chunk_len` bytes of the input arena into
@@ -331,28 +584,43 @@ pub extern "C" fn td_index_bytes() -> u32 {
 /// ([`crate::Error::code`]).
 #[unsafe(no_mangle)]
 pub extern "C" fn td_decode(chunk_len: u32) -> i32 {
-    POINT_COUNT.store(0, Ordering::Relaxed);
-    INDEX_COUNT.store(0, Ordering::Relaxed);
-    INDEX_BYTES.store(0, Ordering::Relaxed);
-    match decode_arenas(chunk_len as usize) {
-        Ok((points, n, size)) => {
-            POINT_COUNT.store(points as u32, Ordering::Relaxed);
-            INDEX_COUNT.store(n as u32, Ordering::Relaxed);
-            INDEX_BYTES.store(size as u32, Ordering::Relaxed);
-            n as i32
-        }
-        Err(e) => e.code(),
+    clear_outputs();
+    match decode_arenas(chunk_len as usize, None) {
+        Ok(n) => n as i32,
+        Err(code) => code,
     }
 }
 
-fn decode_arenas(chunk_len: usize) -> Result<(usize, usize, usize), Error> {
+/// Decodes a format-3 geometry prefix of `chunk_len` bytes, checking that its
+/// prefix length equals `chunk_len` and its point and feature counts match
+/// `expected_points` and `expected_features` (from the manifest). Returns the
+/// number of indices (`>= 0`), [`NEED_RESERVE`] (`-12`) if the chunk requires
+/// larger output arenas (with required counts stored in `td_point_count`,
+/// `td_index_count`, `td_feature_count`), or a negative [`crate::Error::code`].
+#[unsafe(no_mangle)]
+pub extern "C" fn td_decode_v3(
+    chunk_len: u32,
+    expected_points: u32,
+    expected_features: u32,
+) -> i32 {
+    clear_outputs();
+    match decode_arenas(
+        chunk_len as usize,
+        Some((expected_points as usize, expected_features as usize)),
+    ) {
+        Ok(n) => n as i32,
+        Err(code) => code,
+    }
+}
+
+fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<usize, i32> {
     let base = BASE.load(Ordering::Relaxed);
     let in_bytes = IN_BYTES.load(Ordering::Relaxed);
     let max_points = MAX_POINTS.load(Ordering::Relaxed);
     let max = MAX_INDICES.load(Ordering::Relaxed);
     let max_features = MAX_FEATURES.load(Ordering::Relaxed);
     if base == 0 || chunk_len > in_bytes {
-        return Err(Error::Arg);
+        return Err(Error::Arg.code());
     }
     let l = layout(
         in_bytes as u64,
@@ -360,15 +628,15 @@ fn decode_arenas(chunk_len: usize) -> Result<(usize, usize, usize), Error> {
         max as u64,
         max_features as u64,
     );
+    let gl = groups_len(in_bytes as u64) as usize;
+    let max_groups = gl / 9;
     let at = |off: u64| base + off as usize;
     // SAFETY: the region is `l.end` bytes from `base`, reserved by
     // `td_reserve` (and not freed or moved since: only `td_reserve` changes
     // it). The arenas are disjoint ranges of it (`layout`: each slice below is
     // at most its arena's length); the output and scratch ones start at
     // multiples of 64 from `base`, itself 8-aligned (natively) or 64
-    // KiB-aligned (wasm32), so the `u32` and `f32` views are aligned. The bytes
-    // are initialised (zeroed when grown, then written by us or the caller).
-    // The module is used by one thread at a time (module doc).
+    // KiB-aligned (wasm32), so the `u32` and `f32` views are aligned.
     let (
         input,
         points,
@@ -382,10 +650,19 @@ fn decode_arenas(chunk_len: usize) -> Result<(usize, usize, usize), Error> {
         walk,
         stack,
         groups,
+        group_boxes,
+        group_dist_shifts,
+        group_offset_ranges,
+        distances,
+        offset_points,
+        offset_slices,
     ) = unsafe {
         (
             core::slice::from_raw_parts(at(0) as *const u8, chunk_len),
-            core::slice::from_raw_parts_mut(at(l.points) as *mut f32, 2 * max_points),
+            core::slice::from_raw_parts_mut(
+                at(l.points) as *mut f32,
+                2 * (max_points + ROW_PAD as usize),
+            ),
             core::slice::from_raw_parts_mut(at(l.indices) as *mut u8, 4 * max),
             core::slice::from_raw_parts_mut(at(l.feat_point) as *mut u32, max_features),
             core::slice::from_raw_parts_mut(at(l.extra) as *mut u32, max_features),
@@ -401,27 +678,103 @@ fn decode_arenas(chunk_len: usize) -> Result<(usize, usize, usize), Error> {
             ),
             core::slice::from_raw_parts_mut(at(l.walk) as *mut u32, l.scratch as usize),
             core::slice::from_raw_parts_mut(at(l.stack) as *mut u32, l.scratch as usize),
+            core::slice::from_raw_parts_mut(at(l.groups) as *mut u32, gl),
+            core::slice::from_raw_parts_mut(at(l.group_boxes) as *mut f32, 4 * max_groups),
+            core::slice::from_raw_parts_mut(at(l.group_dist_shifts) as *mut i32, max_groups),
             core::slice::from_raw_parts_mut(
-                at(l.groups) as *mut u32,
-                groups_len(in_bytes as u64) as usize,
+                at(l.group_offset_ranges) as *mut u32,
+                2 * max_groups,
+            ),
+            core::slice::from_raw_parts_mut(
+                at(l.distances) as *mut f32,
+                2 * (max_points + ROW_PAD as usize),
+            ),
+            core::slice::from_raw_parts_mut(
+                at(l.offset_points) as *mut f32,
+                2 * offset_points_cap(max_points as u64) as usize,
+            ),
+            core::slice::from_raw_parts_mut(
+                at(l.offset_slices) as *mut u32,
+                4 * offset_slices_cap(max_points as u64) as usize,
             ),
         )
     };
     if input.len() < 12 {
-        return Err(Error::Arg);
+        return Err(Error::Arg.code());
     }
-    // Version 4: format 3 (its geometry prefix); otherwise format 2 (version 2, or
-    // refused: version 3 is format 3 in the shared container, of maps to rebuild).
-    if u32::from_le_bytes(input[8..12].try_into().unwrap()) == crate::chunk_v3::VERSION {
-        let chunk = crate::chunk_v3::ChunkV3::parse(input, groups)?;
-        let npoints =
-            chunk.decode_points(points, feat_point, part_lens, extra, values, quot, escm)?;
-        let n = chunk.decode_indices(feat_point, indices, walk, stack)?;
-        Ok((npoints, n, chunk.index_bytes()))
+    let is_v3 = u32::from_le_bytes(input[8..12].try_into().unwrap()) == crate::chunk_v3::VERSION;
+    if is_v3 {
+        let chunk = crate::chunk_v3::ChunkV3::parse(input, groups).map_err(Error::code)?;
+        if let Some((exp_pts, exp_feats)) = expect_v3 {
+            if chunk.prefix_len() != chunk_len
+                || chunk.points() != exp_pts
+                || chunk.feature_count() != exp_feats
+            {
+                return Err(Error::Mismatch.code());
+            }
+            if chunk.points() > max_points
+                || chunk.index_count() > max
+                || chunk.feature_count() > max_features
+            {
+                POINT_COUNT.store(chunk.points() as u32, Ordering::Relaxed);
+                INDEX_COUNT.store(chunk.index_count() as u32, Ordering::Relaxed);
+                FEATURE_COUNT.store(chunk.feature_count() as u32, Ordering::Relaxed);
+                return Err(NEED_RESERVE);
+            }
+        }
+        let dashed_mask = load_mask(&DASHED_MASK);
+        let offset_mask = load_mask(&OFFSET_MASK);
+        let mut aux = crate::chunk_v3::PointsAux {
+            group_boxes,
+            group_dist_shifts,
+            group_offset_ranges,
+            dashed_mask: &dashed_mask,
+            offset_mask: &offset_mask,
+            distances,
+            offset_points,
+            offset_slices,
+        };
+        let counts = chunk
+            .decode_points_ex(points, feat_point, part_lens, extra, values, quot, escm, &mut aux)
+            .map_err(Error::code)?;
+        pad_rg32f(points, counts.points, ROW_PAD as usize);
+        pad_rg32f(
+            aux.distances,
+            counts.dist_points,
+            distances_width(counts.dist_points),
+        );
+        pad_rg32f(
+            aux.offset_points,
+            counts.offset_points,
+            distances_width(counts.offset_points),
+        );
+        let n = chunk
+            .decode_indices(feat_point, indices, walk, stack)
+            .map_err(Error::code)?;
+        POINT_COUNT.store(counts.points as u32, Ordering::Relaxed);
+        INDEX_COUNT.store(n as u32, Ordering::Relaxed);
+        INDEX_BYTES.store(chunk.index_bytes() as u32, Ordering::Relaxed);
+        FEATURE_COUNT.store(chunk.feature_count() as u32, Ordering::Relaxed);
+        GROUP_COUNT.store(chunk.group_count() as u32, Ordering::Relaxed);
+        PREFIX_LEN.store(chunk.prefix_len() as u32, Ordering::Relaxed);
+        TIER.store(chunk.tier(), Ordering::Relaxed);
+        store_f64(&ORIGIN_X_LO, &ORIGIN_X_HI, chunk.origin_x());
+        store_f64(&ORIGIN_Y_LO, &ORIGIN_Y_HI, chunk.origin_y());
+        DIST_COUNT.store(counts.dist_points as u32, Ordering::Relaxed);
+        OFFSET_POINT_COUNT.store(counts.offset_points as u32, Ordering::Relaxed);
+        OFFSET_SLICE_COUNT.store(counts.offset_slices as u32, Ordering::Relaxed);
+        Ok(n)
+    } else if expect_v3.is_some() {
+        Err(Error::Container.code())
     } else {
-        let chunk = crate::Chunk::parse(input)?;
-        let n = chunk.decode_bytes(indices, walk, stack)?;
-        Ok((0, n, chunk.index_bytes()))
+        let chunk = crate::Chunk::parse(input).map_err(Error::code)?;
+        let n = chunk
+            .decode_bytes(indices, walk, stack)
+            .map_err(Error::code)?;
+        POINT_COUNT.store(0, Ordering::Relaxed);
+        INDEX_COUNT.store(n as u32, Ordering::Relaxed);
+        INDEX_BYTES.store(chunk.index_bytes() as u32, Ordering::Relaxed);
+        Ok(n)
     }
 }
 
@@ -561,9 +914,11 @@ mod tests {
         ] {
             let l = layout(i, p, n, f);
             let s = super::scratch_len(n as usize) as u64;
+            let gl = super::groups_len(i);
+            let mg = gl / 9;
             let arenas = [
                 (0, i),
-                (l.points, 8 * p),
+                (l.points, 8 * (p + super::ROW_PAD)),
                 (l.indices, 4 * n),
                 (l.feat_point, 4 * f),
                 (l.extra, 4 * f),
@@ -573,7 +928,13 @@ mod tests {
                 (l.escm, 4 * super::escm_len(p)),
                 (l.walk, 4 * s),
                 (l.stack, 4 * s),
-                (l.groups, 4 * super::groups_len(i)),
+                (l.groups, 4 * gl),
+                (l.group_boxes, 16 * mg),
+                (l.group_dist_shifts, 4 * mg),
+                (l.group_offset_ranges, 8 * mg),
+                (l.distances, 8 * (p + super::ROW_PAD)),
+                (l.offset_points, 8 * super::offset_points_cap(p)),
+                (l.offset_slices, 16 * super::offset_slices_cap(p)),
             ];
             for w in arenas.windows(2) {
                 assert!(w[0].0 + w[0].1 <= w[1].0, "{w:?}");

@@ -18,7 +18,7 @@ use tricodec::Error;
 use tricodec::chunk_v3::{ChunkV3, groups_len};
 use tricodec::ffi::{
     td_decode, td_index_bytes, td_index_count, td_indices, td_input, td_point_count, td_points,
-    td_reserve, td_version,
+    td_reserve,
 };
 
 /// The export table has one set of arenas per process: one test at a time.
@@ -358,20 +358,60 @@ fn decodes_sparse_multipart_feature() {
 }
 
 #[test]
-fn decodes_v3_through_abi_v3() {
+fn decodes_v3_through_abi_v4() {
+    use tricodec::ffi::*;
     let _lock = FFI.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = chunk(0, &[3], &[], &[20, 0, 0, 20]);
-    assert_eq!(td_version(), 3);
+    assert_eq!(td_version(), ABI_VERSION);
     let _ = (td_index_bytes, td_index_count);
+    td_clear_masks();
     assert_eq!(td_reserve(bytes.len() as u32, 3, 0, 1), 1);
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), td_input(), bytes.len());
     }
     assert_eq!(td_decode(bytes.len() as u32), 0);
     assert_eq!(td_point_count(), 3);
+    assert_eq!(td_group_count(), 1);
     let points = unsafe { std::slice::from_raw_parts(td_points(), 6) };
     assert_eq!(points, &[0., 0., 1., 0., 1., 1.]);
+    let boxes = unsafe { std::slice::from_raw_parts(td_group_boxes(), 4) };
+    assert_eq!(boxes, &[0., 0., 1., 1.]);
     assert!(!td_indices().is_null());
+
+    // Closed 3-4-5 right triangle (cls=1, bucket=0, quantum=0.1): (0,0)->(3,0)->(3,4)->(0,0), break.
+    // Deltas in 0.1m units: (+30, 0), (0, +40) -> zigzag(30)=60, zigzag(40)=80.
+    let closed_full = chunk(2, &[3], &[], &[60, 0, 0, 80]);
+    let mut g = vec![0u32; groups_len(closed_full.len())];
+    let plen = ChunkV3::parse(&closed_full, &mut g).unwrap().prefix_len();
+    let closed = &closed_full[..plen];
+    td_clear_masks();
+    td_set_dashed(1, 0);
+    td_set_offset(1, 0);
+    assert_eq!(td_reserve(closed.len() as u32, 5, 0, 1), 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(closed.as_ptr(), td_input(), closed.len());
+    }
+    // Wrong expected count -> Mismatch (-8)
+    assert_eq!(td_decode_v3(closed.len() as u32, 4, 1), Error::Mismatch.code());
+    assert_eq!(td_decode_v3(closed.len() as u32, 5, 1), 0);
+    assert_eq!(td_point_count(), 5);
+    assert_eq!(td_group_count(), 1);
+    let boxes = unsafe { std::slice::from_raw_parts(td_group_boxes(), 4) };
+    assert_eq!(boxes, &[0., 0., 3., 4.]);
+    assert_eq!(td_dist_count(), 5);
+    let dists = unsafe { std::slice::from_raw_parts(td_distances(), 10) };
+    assert_eq!(dists, &[0., 12., 3., 12., 7., 12., 12., 12., 0., 0.]);
+    let shifts = unsafe { std::slice::from_raw_parts(td_group_dist_shifts(), 1) };
+    assert_eq!(shifts, &[0]);
+    assert_eq!(td_offset_point_count(), 6);
+    assert_eq!(td_offset_slice_count(), 1);
+    let off_pts = unsafe { std::slice::from_raw_parts(td_offset_points(), 12) };
+    assert_eq!(off_pts, &[3., 4., 0., 0., 3., 0., 3., 4., 0., 0., 3., 0.]);
+    let slices = unsafe { std::slice::from_raw_parts(td_offset_slices(), 4) };
+    assert_eq!(slices, &[1, 1, 4, 0]);
+    let ranges = unsafe { std::slice::from_raw_parts(td_group_offset_ranges(), 2) };
+    assert_eq!(ranges, &[0, 1]);
+    td_clear_masks();
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {

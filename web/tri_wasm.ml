@@ -6,14 +6,19 @@ type t = {
   mutable max_points : int;
   mutable max_indices : int;
   mutable max_features : int;
+  mutable masks_owner : int;
 }
 
-let abi_version = 3
+let abi_version = 4
+let need_reserve = -12
 let num i = Js.Unsafe.inject (Js.number_of_float (float_of_int i))
 
 let call (e : Js.Unsafe.any) name args : int =
   int_of_float
     (Js.float_of_number (Js.Unsafe.meth_call e name args : Js.number Js.t))
+
+let call_f64 (e : Js.Unsafe.any) name args : float =
+  Js.float_of_number (Js.Unsafe.meth_call e name args : Js.number Js.t)
 
 let memory e : Typed_array.arrayBuffer Js.t =
   Js.Unsafe.get (Js.Unsafe.get e "memory") "buffer"
@@ -36,29 +41,37 @@ let instantiate (bytes : Typed_array.arrayBuffer Js.t) =
         max_points = 0;
         max_indices = 0;
         max_features = 0;
+        masks_owner = -1;
       })
+
+let set_masks t ~owner ~buckets ~dashed ~has_offset =
+  if t.masks_owner <> owner then begin
+    let e = t.exports in
+    ignore (Js.Unsafe.meth_call e "td_clear_masks" [||] : Js.Unsafe.any);
+    let n = Array.length dashed in
+    for key = 0 to n - 1 do
+      if dashed.(key) then
+        ignore
+          (Js.Unsafe.meth_call e "td_set_dashed"
+             [| num (key / buckets); num (key mod buckets) |]
+            : Js.Unsafe.any)
+    done;
+    let m = Array.length has_offset in
+    for key = 0 to m - 1 do
+      if has_offset.(key) then
+        ignore
+          (Js.Unsafe.meth_call e "td_set_offset"
+             [| num (key / buckets); num (key mod buckets) |]
+            : Js.Unsafe.any)
+    done;
+    t.masks_owner <- owner
+  end
 
 (* [n > k * l] without overflow (31-bit ints under wasm_of_ocaml). *)
 let over n k l = l < max_int / k && n > k * l
 
-(* Reserves, copies the chunk to the input arena and decodes it: the number of indices.
-   The counts (from the chunk's head and the manifest) are first bounded by what [len]
-   bytes can hold, whatever the format (at most 8 points, 4 features and 12 indices per
-   byte: [tricodec-rs/src/ffi.rs]), so that a hostile head cannot make the module
-   reserve gigabytes; [td_reserve] checks the same. *)
-let run t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features
-    ~indices =
+let ensure_reserved t ~len ~points ~features ~indices =
   let e = t.exports in
-  if
-    points < 0 || features < 0 || indices < 0 || over points 8 len
-    || over features 4 len || over indices 12 len
-  then
-    raise
-      (Map_format.Container.Format_error
-         (Printf.sprintf
-            "tricodec.wasm: %d points, %d features and %d indices for a chunk \
-             of %d bytes"
-            points features indices len));
   if
     len > t.in_bytes || points > t.max_points || indices > t.max_indices
     || features > t.max_features
@@ -86,17 +99,19 @@ let run t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features
     t.max_points <- max_points;
     t.max_indices <- max_indices;
     t.max_features <- max_features
-  end;
+  end
+
+let copy_input t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len =
+  if pos < 0 || len < 0 || pos + len > buf##.byteLength then
+    raise
+      (Map_format.Container.Format_error
+         (Printf.sprintf "tricodec.wasm: slice %d+%d out of %d bytes" pos len
+            buf##.byteLength));
+  let e = t.exports in
   let mem = memory e in
   let input = call e "td_input" [||] in
   let dst = new%js Typed_array.uint8Array_inBuffer mem input len in
-  dst##set_fromTypedArray (new%js Typed_array.uint8Array_inBuffer buf pos len) 0;
-  let n = call e "td_decode" [| num len |] in
-  if n < 0 then
-    raise
-      (Map_format.Container.Format_error
-         (Printf.sprintf "tricodec.wasm: decoding error %d" n));
-  (mem, n)
+  dst##set_fromTypedArray (new%js Typed_array.uint8Array_inBuffer buf pos len) 0
 
 let index_view t mem n : Typed_array.arrayBufferView Js.t * bool =
   let e = t.exports in
@@ -111,35 +126,172 @@ let index_view t mem n : Typed_array.arrayBufferView Js.t * bool =
       false )
 
 let decode t buf ~pos ~len ~points ~features ~indices =
-  let mem, n = run t buf ~pos ~len ~points ~features ~indices in
-  index_view t mem n
-
-type decoded = {
-  points : Typed_array.float32Array Js.t;
-  point_count : int;
-  indices : Typed_array.arrayBufferView Js.t;
-  index_count : int;
-  wide : bool;
-}
-
-let decode_v3 t buf ~pos ~len ~points ~features ~indices =
-  let mem, n = run t buf ~pos ~len ~points ~features ~indices in
-  let np = call t.exports "td_point_count" [||] in
-  if np <> points || n <> indices then
+  if
+    points < 0 || features < 0 || indices < 0 || over points 8 len
+    || over features 4 len || over indices 12 len
+  then
     raise
       (Map_format.Container.Format_error
          (Printf.sprintf
-            "tricodec.wasm: %d points and %d indices, expected %d and %d" np n
-            points indices));
+            "tricodec.wasm: %d points, %d features and %d indices for a chunk \
+             of %d bytes"
+            points features indices len));
+  ensure_reserved t ~len ~points ~features ~indices;
+  copy_input t buf ~pos ~len;
+  let e = t.exports in
+  let n = call e "td_decode" [| num len |] in
+  if n < 0 then
+    raise
+      (Map_format.Container.Format_error
+         (Printf.sprintf "tricodec.wasm: decoding error %d" n));
+  index_view t (memory e) n
+
+type decoded = {
+  tier : int;
+  origin_x : float;
+  origin_y : float;
+  points : Typed_array.float32Array Js.t;
+  point_count : int;
+  padded_points : int;
+  indices : Typed_array.arrayBufferView Js.t;
+  index_count : int;
+  wide : bool;
+  group_count : int;
+  groups : Typed_array.int32Array Js.t;
+  group_boxes : Typed_array.float32Array Js.t;
+  group_dist_shifts : Typed_array.int32Array Js.t;
+  group_offset_ranges : Typed_array.int32Array Js.t;
+  distances : (Typed_array.float32Array Js.t * int * int) option;
+  offset_points : (Typed_array.float32Array Js.t * int * int) option;
+  offset_slices : Typed_array.int32Array Js.t option;
+}
+
+let pad_row n row_w =
+  if n <= 0 then 0 else ((n + row_w - 1) / row_w) * row_w
+
+let dist_row_w n =
+  let rec go w = if w >= 1024 || w * w >= n then w else go (2 * w) in
+  go 1
+
+let decode_v3 t buf ~pos ~len ~points ~features =
+  if
+    points < 0 || features < 0 || over points 8 len || over features 4 len
+  then
+    raise
+      (Map_format.Container.Format_error
+         (Printf.sprintf
+            "tricodec.wasm: %d points and %d features for a chunk of %d bytes"
+            points features len));
+  (* Heuristic initial index capacity: triangulations almost always have
+     <= 3 * points indices. If a chunk exceeds this, td_decode_v3 returns
+     NEED_RESERVE (-12) and we re-reserve without re-copying the input. *)
+  let est_indices =
+    let cap = if len < max_int / 12 then 12 * len else max_int in
+    let tri = if points < max_int / 3 then 3 * points else cap in
+    max t.max_indices (min cap tri)
+  in
+  ensure_reserved t ~len ~points ~features ~indices:est_indices;
+  copy_input t buf ~pos ~len;
+  let e = t.exports in
+  let n =
+    let r = call e "td_decode_v3" [| num len; num points; num features |] in
+    if r = need_reserve then begin
+      let req_p = call e "td_point_count" [||]
+      and req_i = call e "td_index_count" [||]
+      and req_f = call e "td_feature_count" [||] in
+      if over req_p 8 len || over req_f 4 len || over req_i 12 len then
+        raise
+          (Map_format.Container.Format_error
+             (Printf.sprintf
+                "tricodec.wasm: implausible required counts %d/%d/%d for %d \
+                 bytes"
+                req_p req_f req_i len));
+      ensure_reserved t ~len ~points:req_p ~features:req_f ~indices:req_i;
+      call e "td_decode_v3" [| num len; num points; num features |]
+    end
+    else r
+  in
+  if n < 0 then
+    raise
+      (Map_format.Container.Format_error
+         (Printf.sprintf "tricodec.wasm: decoding error %d" n));
+  let mem = memory e in
+  let np = call e "td_point_count" [||] in
+  let padded_points = max 1024 (pad_row np 1024) in
+  let gc = call e "td_group_count" [||] in
   let view, wide = index_view t mem n in
+  let dist_count = call e "td_dist_count" [||] in
+  let distances =
+    if dist_count = 0 then None
+    else
+      let padded = pad_row dist_count (dist_row_w dist_count) in
+      Some
+        ( new%js Typed_array.float32Array_inBuffer
+            mem
+            (call e "td_distances" [||])
+            (2 * padded),
+          dist_count,
+          padded )
+  in
+  let off_count = call e "td_offset_point_count" [||] in
+  let offset_points =
+    if off_count = 0 then None
+    else
+      let padded = pad_row off_count (dist_row_w off_count) in
+      Some
+        ( new%js Typed_array.float32Array_inBuffer
+            mem
+            (call e "td_offset_points" [||])
+            (2 * padded),
+          off_count,
+          padded )
+  in
+  let slice_count = call e "td_offset_slice_count" [||] in
+  let offset_slices =
+    if slice_count = 0 then None
+    else
+      Some
+        (new%js Typed_array.int32Array_inBuffer
+           mem
+           (call e "td_offset_slices" [||])
+           (4 * slice_count))
+  in
   {
+    tier = call e "td_tier" [||];
+    origin_x = call_f64 e "td_origin_x" [||];
+    origin_y = call_f64 e "td_origin_y" [||];
     points =
       new%js Typed_array.float32Array_inBuffer
         mem
-        (call t.exports "td_points" [||])
-        (2 * np);
+        (call e "td_points" [||])
+        (2 * padded_points);
     point_count = np;
+    padded_points;
     indices = view;
     index_count = n;
     wide;
+    group_count = gc;
+    groups =
+      new%js Typed_array.int32Array_inBuffer
+        mem
+        (call e "td_groups" [||])
+        (9 * gc);
+    group_boxes =
+      new%js Typed_array.float32Array_inBuffer
+        mem
+        (call e "td_group_boxes" [||])
+        (4 * gc);
+    group_dist_shifts =
+      new%js Typed_array.int32Array_inBuffer
+        mem
+        (call e "td_group_dist_shifts" [||])
+        gc;
+    group_offset_ranges =
+      new%js Typed_array.int32Array_inBuffer
+        mem
+        (call e "td_group_offset_ranges" [||])
+        (2 * gc);
+    distances;
+    offset_points;
+    offset_slices;
   }

@@ -187,6 +187,7 @@ type chunk = {
 }
 
 type t = {
+  id : int;
   gl : Gl.ctx;
   manifest : Map_manifest.t;
   fp : fill_program;
@@ -281,9 +282,13 @@ let fill_program gl ~name ~fragment =
     f_depth = Gl.uniform gl p "u_depth";
   }
 
+let next_renderer_id = ref 0
+
 let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     ?(patterns = true) ?(pattern_band = Pattern.default_band) ?(offsets = true)
     ?(depth = true) ?(multidraw = true) (gl : Gl.ctx) (m : Map_manifest.t) =
+  incr next_renderer_id;
+  let id = !next_renderer_id in
   let fp = fill_program gl ~name:"chunk fill" ~fragment:fill_fragment in
   let multi_draw =
     if not (depth && multidraw) then None
@@ -380,7 +385,30 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
          (mask_words (Array.length flat_runs)))
       0
   in
+  let dashed =
+    let d = Array.make (Array.length m.classes * m.buckets) false in
+    if dashes then
+      Array.iter
+        (fun (l : Map_manifest.layer) ->
+          if Option.is_some l.paint.dash then
+            d.((l.cls * m.buckets) + l.bucket) <- true)
+        m.layers;
+    d
+  and has_offset =
+    let o = Array.make (Array.length m.classes * m.buckets) false in
+    if offsets then
+      Array.iter
+        (fun (l : Map_manifest.layer) ->
+          if Option.is_some l.paint.offset then
+            o.((l.cls * m.buckets) + l.bucket) <- true)
+        m.layers;
+    o
+  in
+  (match decoder with
+  | Wasm w -> Tri_wasm.set_masks w ~owner:id ~buckets:m.buckets ~dashed ~has_offset
+  | Direct | Via_bytes -> ());
   {
+    id;
     gl;
     manifest = m;
     fp;
@@ -405,24 +433,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     layered_runs;
     flat_runs;
     pass_mask;
-    dashed =
-      (let d = Array.make (Array.length m.classes * m.buckets) false in
-       if dashes then
-         Array.iter
-           (fun (l : Map_manifest.layer) ->
-             if Option.is_some l.paint.dash then
-               d.((l.cls * m.buckets) + l.bucket) <- true)
-           m.layers;
-       d);
-    has_offset =
-      (let o = Array.make (Array.length m.classes * m.buckets) false in
-       if offsets then
-         Array.iter
-           (fun (l : Map_manifest.layer) ->
-             if Option.is_some l.paint.offset then
-               o.((l.cls * m.buckets) + l.bucket) <- true)
-           m.layers;
-       o);
+    dashed;
+    has_offset;
     dash_fit;
     dash_ms = 0.;
     dash_points = 0;
@@ -831,26 +843,152 @@ let upload ?raw t ~index (c : Map_chunk.t) =
 let wasm t =
   match t.decoder with Wasm w -> Some w | Direct | Via_bytes -> None
 
-let upload_v3 t w ~index (h : Map_chunk_v3.head) buf ~pos ~len =
+let upload_v3 t w ~index ~expected_points ~expected_features buf ~pos ~len =
+  let m = t.manifest in
+  Tri_wasm.set_masks w ~owner:t.id ~buckets:m.buckets ~dashed:t.dashed
+    ~has_offset:t.has_offset;
   let t0 = now () in
-  let indices = Map_chunk_v3.index_count h in
   let d =
-    Tri_wasm.decode_v3 w buf ~pos ~len ~points:(Map_chunk_v3.points h)
-      ~features:(Map_chunk_v3.features h) ~indices
+    Tri_wasm.decode_v3 w buf ~pos ~len ~points:expected_points
+      ~features:expected_features
   in
   t.last_decode_ms <- now () -. t0;
-  (* Both straight from the module's memory. *)
+  (* Validate and unpack group metadata first so a malformed group never leaks GL objects. *)
+  let nclasses = Array.length m.classes and nbuckets = m.buckets in
+  let nkeys = nclasses * nbuckets in
+  let groups_arr = Array.make nkeys None in
+  let has_dist = Option.is_some d.distances in
+  let dist_shift = if has_dist then Array.make nkeys 0 else no_shift in
+  let get_i32 a i =
+    int_of_float (Js.float_of_number (Typed_array.unsafe_get a i))
+  in
+  let get_f32 a i = Js.float_of_number (Typed_array.unsafe_get a i) in
+  for k = 0 to d.group_count - 1 do
+    let o = 9 * k in
+    let cls = get_i32 d.groups o
+    and bucket = get_i32 d.groups (o + 1)
+    and point_first = get_i32 d.groups (o + 3)
+    and point_count = get_i32 d.groups (o + 4)
+    and index_first = get_i32 d.groups (o + 5)
+    and index_count = get_i32 d.groups (o + 6) in
+    if cls < 0 || cls >= nclasses || bucket < 0 || bucket >= nbuckets then
+      raise
+        (Container.Format_error
+           (Printf.sprintf "chunk group (%d, %d) out of manifest range" cls
+              bucket));
+    let key = (cls * nbuckets) + bucket in
+    if has_dist then begin
+      let sf =
+        Js.float_of_number (Typed_array.unsafe_get d.group_dist_shifts k)
+      in
+      if sf >. -2147483647. then dist_shift.(key) <- int_of_float sf
+    end;
+    let offset_slices =
+      let sc = get_i32 d.group_offset_ranges ((2 * k) + 1) in
+      if sc = 0 then None
+      else
+        match d.offset_slices with
+        | None -> None
+        | Some sa ->
+            let s0 = get_i32 d.group_offset_ranges (2 * k) in
+            Some
+              (List.init sc (fun j ->
+                   let p = 4 * (s0 + j) in
+                   {
+                     s_wrapped = get_i32 sa p <> 0;
+                     s_first = get_i32 sa (p + 1);
+                     s_count = get_i32 sa (p + 2);
+                     s_orig_first = get_i32 sa (p + 3);
+                   }))
+    in
+    let bo = 4 * k in
+    groups_arr.(key) <-
+      Some
+        {
+          point_first;
+          point_count;
+          index_first;
+          index_count;
+          min_x = get_f32 d.group_boxes bo;
+          min_y = get_f32 d.group_boxes (bo + 1);
+          max_x = get_f32 d.group_boxes (bo + 2);
+          max_y = get_f32 d.group_boxes (bo + 3);
+          offset_slices;
+        }
+  done;
+  (* Upload all textures and index buffer straight from Wasm memory (row-padded
+     for a single texSubImage2D call per texture). *)
+  t.gl##activeTexture t.gl##._TEXTURE0;
   let texture =
-    Line_program.texture_of_view t.gl ~width d.points d.point_count
+    Line_program.texture_of_view t.gl ~width d.points d.padded_points
   in
   let elements =
     if d.index_count = 0 then None
     else Some (element_buffer t (d.indices, d.wide))
   in
-  (* The distances from the same memory, before the next call of the decoder. *)
-  let xy = Bigarray.array1_of_genarray (Typed_array.to_genarray d.points) in
-  make t ~index ~tier:h.tier ~origin_x:h.origin_x ~origin_y:h.origin_y ~texture
-    ~points:d.point_count ~elements ~indices ~xy (Map_chunk_v3.v2_groups h)
+  let distances, dist_points =
+    match d.distances with
+    | None -> (None, 0)
+    | Some (view, dist_count, padded) ->
+        let dwidth = min width (Line_program.distances_width dist_count) in
+        t.gl##activeTexture t.gl##._TEXTURE0;
+        let tex = Line_program.texture_of_view t.gl ~width:dwidth view padded in
+        t.dash_points <- t.dash_points + dist_count;
+        t.dash_bytes <-
+          t.dash_bytes
+          + Line_program.texture_bytes ~width:dwidth ~points:dist_count;
+        (Some (tex, dwidth), dist_count)
+  in
+  let offset_tex, offset_points =
+    match d.offset_points with
+    | None -> (None, 0)
+    | Some (view, off_count, padded) ->
+        let owidth = min width (Line_program.distances_width off_count) in
+        t.gl##activeTexture t.gl##._TEXTURE0;
+        let tex = Line_program.texture_of_view t.gl ~width:owidth view padded in
+        (Some (tex, owidth), off_count)
+  in
+  if t.check_uploads then begin
+    let t0 = now () in
+    Gl.check t.gl "uploading a chunk";
+    t.last_check_ms <- now () -. t0
+  end
+  else t.last_check_ms <- 0.;
+  let has_elements = Option.is_some elements in
+  let layered_mask =
+    run_mask m m.layers t.layered_runs has_elements groups_arr
+  and flat_mask =
+    run_mask m t.flat_layers t.flat_runs has_elements groups_arr
+  in
+  let chunk =
+    {
+      index;
+      tier = d.tier;
+      origin_x = d.origin_x;
+      origin_y = d.origin_y;
+      texture;
+      width;
+      elements;
+      groups = groups_arr;
+      layered_mask;
+      flat_mask;
+      distances;
+      dist_shift;
+      offset_tex;
+      bytes =
+        (Line_program.texture_bytes ~width ~points:d.point_count
+        + (match distances with
+          | Some (_, dw) ->
+              Line_program.texture_bytes ~width:dw ~points:dist_points
+          | None -> 0)
+        + (match offset_tex with
+          | Some (_, ow) ->
+              Line_program.texture_bytes ~width:ow ~points:offset_points
+          | None -> 0)
+        + match elements with Some (_, _, s) -> s * d.index_count | None -> 0);
+    }
+  in
+  (chunk, d.index_count / 3)
 
 let free t c =
   let gl = t.gl in

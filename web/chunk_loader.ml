@@ -563,41 +563,24 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
              back_off t [ i ];
              Gl.report (Printf.sprintf "label chunk %d: %s" i msg))
    else
-     (* The chunk format is the manifest's: format 3 with the wasm decoder, its head
-        only, then points and triangles in one call (upload_v3); with the OCaml one
-        (decoder=ocaml, the fallback and the oracle), converted to format 2 (without its
-        metadata, not fetched). *)
+     (* The chunk format is the manifest's: format 3 with the wasm decoder parses
+        and decodes header, points, triangles, group bboxes, dash distances, and
+        closed offset rings in one Rust/Wasm call (upload_v3); with the OCaml one
+        (decoder=ocaml, the fallback and the oracle), converted to format 2. *)
      let wasm_v3 =
        if t.m.chunk_format = 3 then Chunk_renderer.wasm t.renderer else None
      in
-     match
-       match wasm_v3 with
-       | Some w -> `Head (head (sub ()), w)
-       | None when t.m.chunk_format = 3 ->
-           let s = sub () in
-           ignore (head s);
-           `Chunk (Map_chunk_v3.to_chunk (Map_chunk_v3.read_geometry s), false)
-       | None -> `Chunk (Map_chunk.read (sub ()), true)
-     with
-     | c -> (
-         read_ms := now () -. t0;
+     match wasm_v3 with
+     | Some w -> (
+         (* Points straight from the decoder's memory to the GPU. *)
+         t.zero_copy <- true;
          match
-           match c with
-           | `Head (h, w) ->
-               triangles := Map_chunk_v3.index_count h / 3;
-               (* Points straight from the decoder's memory to the GPU. *)
-               t.zero_copy <- true;
-               Chunk_renderer.upload_v3 t.renderer w ~index:i h buf ~pos ~len
-           | `Chunk (c, raw) ->
-               triangles := Map_chunk.triangle_count c;
-               (* Format 2: the points section viewed in the fetched bytes. *)
-               t.zero_copy <-
-                 Option.is_some (Pack_source.shares_buffer buf c.points);
-               Chunk_renderer.upload
-                 ?raw:(if raw then Some (buf, pos, len) else None)
-                 t.renderer ~index:i c
+           Chunk_renderer.upload_v3 t.renderer w ~index:i
+             ~expected_points:e.points ~expected_features:e.features buf ~pos
+             ~len
          with
-         | g ->
+         | g, nt ->
+             triangles := nt;
              decode_ms := Chunk_renderer.last_decode_ms t.renderer;
              check_ms := Chunk_renderer.last_check_ms t.renderer;
              t.failures.(i) <- 0;
@@ -606,9 +589,38 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
          | exception Container.Format_error msg ->
              back_off t [ i ];
              Gl.report (Printf.sprintf "chunk %d: %s" i msg))
-     | exception Container.Format_error msg ->
-         back_off t [ i ];
-         Gl.report (Printf.sprintf "chunk %d: %s" i msg));
+     | None -> (
+         match
+           if t.m.chunk_format = 3 then begin
+             let s = sub () in
+             ignore (head s);
+             (Map_chunk_v3.to_chunk (Map_chunk_v3.read_geometry s), false)
+           end
+           else (Map_chunk.read (sub ()), true)
+         with
+         | c, raw -> (
+             read_ms := now () -. t0;
+             triangles := Map_chunk.triangle_count c;
+             (* Format 2: the points section viewed in the fetched bytes. *)
+             t.zero_copy <-
+               Option.is_some (Pack_source.shares_buffer buf c.points);
+             match
+               Chunk_renderer.upload
+                 ?raw:(if raw then Some (buf, pos, len) else None)
+                 t.renderer ~index:i c
+             with
+             | g ->
+                 decode_ms := Chunk_renderer.last_decode_ms t.renderer;
+                 check_ms := Chunk_renderer.last_check_ms t.renderer;
+                 t.failures.(i) <- 0;
+                 t.states.(i) <- Loaded g;
+                 Lru.add t.lru i ~bytes:(Chunk_renderer.bytes g)
+             | exception Container.Format_error msg ->
+                 back_off t [ i ];
+                 Gl.report (Printf.sprintf "chunk %d: %s" i msg))
+         | exception Container.Format_error msg ->
+             back_off t [ i ];
+             Gl.report (Printf.sprintf "chunk %d: %s" i msg)));
   if !timed then begin
     let dt = now () -. t0 in
     t.uploads <- t.uploads + 1;

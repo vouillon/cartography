@@ -101,7 +101,76 @@ pub struct ChunkV3<'a, 'g> {
     features: usize,
     indices: usize,
     groups_count: usize,
+    tier: u32,
+    origin_x: f64,
+    origin_y: f64,
     quantum: f64,
+}
+
+/// Renderer-ready auxiliary buffers populated alongside unpacked points by
+/// [`ChunkV3::decode_points_ex`].
+pub struct PointsAux<'o> {
+    /// Per-group tight bounding boxes: `[min_x, min_y, max_x, max_y]` (4 `f32` per group).
+    pub group_boxes: &'o mut [f32],
+    /// Per-group shift into `distances` (`i32::MIN` when the group is not dashed).
+    pub group_dist_shifts: &'o mut [i32],
+    /// Per-group `(slice_first, slice_count)` into `offset_slices` (2 `u32` per group).
+    pub group_offset_ranges: &'o mut [u32],
+    /// Bitset of dashed `(cls << 4) | bucket` keys (4,096 bits).
+    pub dashed_mask: &'o [u32; 128],
+    /// Bitset of offset-stroke `(cls << 4) | bucket` keys (4,096 bits).
+    pub offset_mask: &'o [u32; 128],
+    /// Packed `(s, total_len)` pairs for dashed groups (2 `f32` per point).
+    pub distances: &'o mut [f32],
+    /// Packed `[P_prev, P_0..P_0, P_next]` points for closed offset rings (2 `f32` per point).
+    pub offset_points: &'o mut [f32],
+    /// Slice descriptors `[wrapped, first, count, orig_first]` (4 `u32` per slice).
+    pub offset_slices: &'o mut [u32],
+}
+
+/// Counts of outputs written by [`ChunkV3::decode_points_ex`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuxCounts {
+    /// Unpacked points written to `out`.
+    pub points: usize,
+    /// Distance texels written to `distances`.
+    pub dist_points: usize,
+    /// Wrapped closed-ring points written to `offset_points`.
+    pub offset_points: usize,
+    /// Offset slice descriptors written to `offset_slices`.
+    pub offset_slices: usize,
+}
+
+/// Exact `f64` square root in `no_std`: `std` natively, hardware `f64x2.sqrt`
+/// on `wasm32+simd128`, Newton-Raphson fallback on scalar `wasm32`.
+#[inline(always)]
+fn sqrt_f64(x: f64) -> f64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        x.sqrt()
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{f64x2_extract_lane, f64x2_splat, f64x2_sqrt};
+        f64x2_extract_lane::<0>(f64x2_sqrt(f64x2_splat(x)))
+    }
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+    {
+        if x <= 0.0 || !x.is_finite() {
+            return if x == 0.0 { 0.0 } else { f64::NAN };
+        }
+        let mut g = f64::from_bits((x.to_bits() >> 1) + (0x3ff0_0000_0000_0000 >> 1));
+        for _ in 0..6 {
+            g = 0.5 * (g + x / g);
+        }
+        g
+    }
+}
+
+#[inline(always)]
+fn mask_has(mask: &[u32; 128], cls: i64, bucket: i64) -> bool {
+    let key = ((cls as usize) << 4) | (bucket as usize);
+    ((mask[key >> 5] >> (key & 31)) & 1) != 0
 }
 
 fn f64_at(bytes: &[u8], index: usize) -> f64 {
@@ -159,6 +228,8 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         if !(tier >= 0.0 && tier < 256.0 && tier == (tier as u32) as f64) {
             return Err(Error::Container);
         }
+        let origin_x = f64_at(bytes, 1);
+        let origin_y = f64_at(bytes, 2);
         for i in 1..7 {
             if !f64_at(bytes, i).is_finite() {
                 return Err(Error::Container);
@@ -260,6 +331,9 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
             features: features as usize,
             indices: indices as usize,
             groups_count,
+            tier: tier as u32,
+            origin_x,
+            origin_y,
             quantum,
         })
     }
@@ -325,6 +399,18 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
     /// Group `index` (`< group_count()`).
     pub fn group(&self, index: usize) -> Group {
         Self::group_at(self.groups, index)
+    }
+    /// The tier of this chunk (`0..256`).
+    pub fn tier(&self) -> u32 {
+        self.tier
+    }
+    /// The chunk's X origin (Mercator metres in the map frame).
+    pub fn origin_x(&self) -> f64 {
+        self.origin_x
+    }
+    /// The chunk's Y origin (Mercator metres in the map frame).
+    pub fn origin_y(&self) -> f64 {
+        self.origin_y
     }
     /// The quantum, metres.
     pub fn quantum(&self) -> f64 {
@@ -441,6 +527,259 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
             return Err(Error::Groups);
         }
         Ok((parts, stored as usize))
+    }
+
+    /// Unpacks the points into `out` as [`Self::decode_points`] and, in the same pass,
+    /// populates renderer-ready auxiliary outputs in `aux`: per-group tight bounding
+    /// boxes, dashed polyline arc lengths (`Dash.arc_lengths`), and wrapped closed
+    /// offset rings (`[P_prev, P_0..P_0, P_next]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_points_ex(
+        &self,
+        out: &mut [f32],
+        feat_point: &mut [u32],
+        part_lens: &mut [u32],
+        extra: &mut [u32],
+        values: &mut [u32],
+        quot: &mut [u8],
+        escm: &mut [u32],
+        aux: &mut PointsAux<'_>,
+    ) -> Result<AuxCounts, Error> {
+        if out.len() < 2 * self.points {
+            return Err(Error::Output);
+        }
+        if aux.group_boxes.len() < 4 * self.groups_count
+            || aux.group_dist_shifts.len() < self.groups_count
+            || aux.group_offset_ranges.len() < 2 * self.groups_count
+            || aux.distances.len() < 2 * self.points
+        {
+            return Err(Error::Output);
+        }
+        let (_, stored) = self.topology_pass(feat_point, part_lens, extra)?;
+        let nf = self.features;
+        let na = 2 * nf;
+        let nv = 2 * stored;
+        if values.len() < nv {
+            return Err(Error::Scratch);
+        }
+        rice::decode(self.anchors, na, &mut values[..na], quot, escm)?;
+        rice::decode(self.deltas, nv - na, &mut values[na..nv], quot, escm)?;
+        let (anchors, deltas) = values[..nv].split_at(na);
+        let q = self.quantum;
+        let scale = |v: i32| (v as f64 * q) as f32;
+        let out = &mut out[..2 * self.points];
+        let mut point = 0usize;
+        let mut d = 0usize;
+        let mut part = 0usize;
+        let mut dist_pos = 0usize;
+        let mut off_pos = 0usize;
+        let mut slice_count = 0usize;
+        for k in 0..self.groups_count {
+            let g = self.group(k);
+            let layout = g.layout;
+            let is_dashed = g.point_count > 0 && mask_has(aux.dashed_mask, g.cls, g.bucket);
+            let is_offset = g.point_count > 3 && mask_has(aux.offset_mask, g.cls, g.bucket);
+            if is_dashed {
+                aux.group_dist_shifts[k] = (dist_pos as i32).wrapping_sub(g.point_first as i32);
+            } else {
+                aux.group_dist_shifts[k] = i32::MIN;
+            }
+            let slice_start = slice_count;
+            let mut has_closed = false;
+            let mut open_run: Option<(usize, usize)> = None;
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let (mut ax, mut ay) = (0i32, 0i32);
+            let f0 = g.feature_first as usize;
+            for f in f0..f0 + g.feature_count as usize {
+                ax = ax.wrapping_add(unzigzag32(anchors[2 * f]));
+                ay = ay.wrapping_add(unzigzag32(anchors[2 * f + 1]));
+                let (mut x, mut y) = (ax, ay);
+                for p in 0..=extra[f] as usize {
+                    let l = part_lens[part + p] as usize;
+                    let nd = if p == 0 { l - 1 } else { l };
+                    let src = &deltas[d..d + 2 * nd];
+                    d += 2 * nd;
+                    let total = l + layout_extra(layout);
+                    let part_point_first = point;
+                    let dst = &mut out[2 * point..2 * (point + total)];
+                    point += total;
+                    let (verts, tail) = dst.split_at_mut(2 * l);
+                    let mut o = verts.chunks_exact_mut(2);
+                    if p == 0 {
+                        let first = o.next().unwrap();
+                        let fx = scale(x);
+                        let fy = scale(y);
+                        first[0] = fx;
+                        first[1] = fy;
+                        if fx < min_x { min_x = fx; }
+                        if fx > max_x { max_x = fx; }
+                        if fy < min_y { min_y = fy; }
+                        if fy > max_y { max_y = fy; }
+                    }
+                    for (v, s) in o.zip(src.chunks_exact(2)) {
+                        x = x.wrapping_add(unzigzag32(s[0]));
+                        y = y.wrapping_add(unzigzag32(s[1]));
+                        let fx = scale(x);
+                        let fy = scale(y);
+                        v[0] = fx;
+                        v[1] = fy;
+                        if fx < min_x { min_x = fx; }
+                        if fx > max_x { max_x = fx; }
+                        if fy < min_y { min_y = fy; }
+                        if fy > max_y { max_y = fy; }
+                    }
+                    match layout {
+                        1 => {
+                            tail[0] = BREAK;
+                            tail[1] = BREAK;
+                        }
+                        2 => {
+                            tail[0] = verts[0];
+                            tail[1] = verts[1];
+                            tail[2] = BREAK;
+                            tail[3] = BREAK;
+                        }
+                        _ => {}
+                    }
+                    if is_dashed {
+                        let pstart = dist_pos;
+                        let mut s = 0.0_f64;
+                        let mut px = verts[0] as f64;
+                        let mut py = verts[1] as f64;
+                        aux.distances[2 * dist_pos] = 0.0;
+                        dist_pos += 1;
+                        for j in 1..l {
+                            let fx = verts[2 * j] as f64;
+                            let fy = verts[2 * j + 1] as f64;
+                            let dx = fx - px;
+                            let dy = fy - py;
+                            s += sqrt_f64(dx * dx + dy * dy);
+                            aux.distances[2 * dist_pos] = s as f32;
+                            px = fx;
+                            py = fy;
+                            dist_pos += 1;
+                        }
+                        if layout == 2 {
+                            let dx = verts[0] as f64 - px;
+                            let dy = verts[1] as f64 - py;
+                            s += sqrt_f64(dx * dx + dy * dy);
+                            aux.distances[2 * dist_pos] = s as f32;
+                            dist_pos += 1;
+                        }
+                        let total_s = s as f32;
+                        for q in pstart..dist_pos {
+                            aux.distances[2 * q + 1] = total_s;
+                        }
+                        if layout == 1 || layout == 2 {
+                            aux.distances[2 * dist_pos] = 0.0;
+                            aux.distances[2 * dist_pos + 1] = 0.0;
+                            dist_pos += 1;
+                        }
+                    }
+                    if is_offset {
+                        let s0 = part_point_first;
+                        let s1 = if layout == 2 { s0 + l } else { s0 + l - 1 };
+                        let x0 = out[2 * s0];
+                        let y0 = out[2 * s0 + 1];
+                        let x1 = out[2 * s1];
+                        let y1 = out[2 * s1 + 1];
+                        let mut closed_pair = None;
+                        if s1 - s0 >= 3 && x0 == x1 && y0 == y1 {
+                            let mut prev = None;
+                            let mut j = s1 - 1;
+                            while j > s0 {
+                                if out[2 * j] != x0 || out[2 * j + 1] != y0 {
+                                    prev = Some(j);
+                                    break;
+                                }
+                                j -= 1;
+                            }
+                            let mut next = None;
+                            let mut j = s0 + 1;
+                            while j < s1 {
+                                if out[2 * j] != x0 || out[2 * j + 1] != y0 {
+                                    next = Some(j);
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            if let (Some(pr), Some(nx)) = (prev, next) {
+                                closed_pair = Some((pr, nx));
+                            }
+                        }
+                        if let Some((prev, next)) = closed_pair {
+                            if let Some((a0, a1)) = open_run.take() {
+                                if 4 * (slice_count + 1) > aux.offset_slices.len() {
+                                    return Err(Error::Output);
+                                }
+                                aux.offset_slices[4 * slice_count] = 0;
+                                aux.offset_slices[4 * slice_count + 1] = a0 as u32;
+                                aux.offset_slices[4 * slice_count + 2] = (a1 - a0 + 1) as u32;
+                                aux.offset_slices[4 * slice_count + 3] = a0 as u32;
+                                slice_count += 1;
+                            }
+                            let ring_len = s1 - s0 + 1;
+                            if 2 * (off_pos + ring_len + 2) > aux.offset_points.len()
+                                || 4 * (slice_count + 1) > aux.offset_slices.len()
+                            {
+                                return Err(Error::Output);
+                            }
+                            aux.offset_points[2 * off_pos] = out[2 * prev];
+                            aux.offset_points[2 * off_pos + 1] = out[2 * prev + 1];
+                            aux.offset_points[2 * (off_pos + 1)..2 * (off_pos + 1 + ring_len)]
+                                .copy_from_slice(&out[2 * s0..2 * (s1 + 1)]);
+                            aux.offset_points[2 * (off_pos + 1 + ring_len)] = out[2 * next];
+                            aux.offset_points[2 * (off_pos + 1 + ring_len) + 1] =
+                                out[2 * next + 1];
+                            aux.offset_slices[4 * slice_count] = 1;
+                            aux.offset_slices[4 * slice_count + 1] = (off_pos + 1) as u32;
+                            aux.offset_slices[4 * slice_count + 2] = ring_len as u32;
+                            aux.offset_slices[4 * slice_count + 3] = s0 as u32;
+                            off_pos += ring_len + 2;
+                            slice_count += 1;
+                            has_closed = true;
+                        } else if s1 > s0 {
+                            open_run = match open_run {
+                                None => Some((s0, s1)),
+                                Some((a0, _)) => Some((a0, s1)),
+                            };
+                        }
+                    }
+                }
+                part += 1 + extra[f] as usize;
+            }
+            aux.group_boxes[4 * k] = min_x;
+            aux.group_boxes[4 * k + 1] = min_y;
+            aux.group_boxes[4 * k + 2] = max_x;
+            aux.group_boxes[4 * k + 3] = max_y;
+            if is_offset && has_closed {
+                if let Some((a0, a1)) = open_run {
+                    if 4 * (slice_count + 1) > aux.offset_slices.len() {
+                        return Err(Error::Output);
+                    }
+                    aux.offset_slices[4 * slice_count] = 0;
+                    aux.offset_slices[4 * slice_count + 1] = a0 as u32;
+                    aux.offset_slices[4 * slice_count + 2] = (a1 - a0 + 1) as u32;
+                    aux.offset_slices[4 * slice_count + 3] = a0 as u32;
+                    slice_count += 1;
+                }
+                aux.group_offset_ranges[2 * k] = slice_start as u32;
+                aux.group_offset_ranges[2 * k + 1] = (slice_count - slice_start) as u32;
+            } else {
+                aux.group_offset_ranges[2 * k] = 0;
+                aux.group_offset_ranges[2 * k + 1] = 0;
+            }
+        }
+        debug_assert!(point == self.points && d == nv - na);
+        Ok(AuxCounts {
+            points: point,
+            dist_points: dist_pos,
+            offset_points: off_pos,
+            offset_slices: slice_count,
+        })
     }
 
     /// Unpacks the points into `out` (2 `f32` per point: [`Self::points`]), the first
