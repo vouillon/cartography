@@ -1613,20 +1613,23 @@ let () =
     | Failure m -> fail hud m
     | e -> fail hud (Printf.sprintf "%s" (Printexc.to_string e))
   in
-  (* M8: the offline store opens first; the manifests come from it when offline. *)
+  (* Start OPFS store, manifest fetch, routing fetch, and tricodec compile all
+     in parallel; Offline.fetch_manifest awaits Offline.start internally before
+     writing/falling back to the store. *)
+  let store_ready = Offline.start param in
   let map =
-    Offline.start param
-    |> Promise.then_ (fun () -> Offline.fetch_manifest url)
+    Offline.fetch_manifest url
     |> Promise.map (fun buf -> (buf, now () -. t0))
+  in
+  let routing =
+    let r = load_routing ~pack:url in
+    store_ready |> Promise.then_ (fun () -> r)
   in
   ignore
     (Promise.all
        [
          Promise.map (fun m -> `Map m) map;
-         Promise.map
-           (fun r -> `Routing r)
-           (Offline.start param
-           |> Promise.then_ (fun () -> load_routing ~pack:url));
+         Promise.map (fun r -> `Routing r) routing;
          Promise.map (fun () -> `Tricodec) (load_tricodec ~chunked);
        ]
     |> Promise.map

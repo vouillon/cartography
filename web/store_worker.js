@@ -461,13 +461,19 @@ async function open(clear) {
   const opfs = await navigator.storage.getDirectory();
   if (clear) await opfs.removeEntry(ROOT, { recursive: true }).catch(() => {});
   root = await opfs.getDirectoryHandle(ROOT, { create: true });
-  cdir = await root.getDirectoryHandle('c', { create: true });
-  ddir = await root.getDirectoryHandle('d', { create: true });
-  sdir = await root.getDirectoryHandle('s', { create: true });
-  // Leftovers of interrupted writes.
-  await root.removeEntry('t', { recursive: true }).catch(() => {});
-  tdir = await root.getDirectoryHandle('t', { create: true });
-  const index = await readIndex();
+  const [cd, dd, sd, td, index] = await Promise.all([
+    root.getDirectoryHandle('c', { create: true }),
+    root.getDirectoryHandle('d', { create: true }),
+    root.getDirectoryHandle('s', { create: true }),
+    // Leftovers of interrupted writes.
+    root.removeEntry('t', { recursive: true }).catch(() => {})
+      .then(() => root.getDirectoryHandle('t', { create: true })),
+    readIndex(),
+  ]);
+  cdir = cd;
+  ddir = dd;
+  sdir = sd;
+  tdir = td;
   entries.clear();
   totalBytes = 0;
 
@@ -500,9 +506,13 @@ async function open(clear) {
         legacyKnown.set(key, { size, atime });
       }
     }
-    // Open referenced slabs in parallel.
-    await Promise.all(
-      [...bySlab.entries()].map(async ([slabName, rows]) => {
+    // Open referenced slabs and list s/ for orphans in parallel.
+    const sdirNames = [];
+    await Promise.all([
+      (async () => {
+        for await (const [name] of sdir.entries()) sdirNames.push(name);
+      })(),
+      ...[...bySlab.entries()].map(async ([slabName, rows]) => {
         let fh;
         try {
           fh = await sdir.getFileHandle(slabName);
@@ -560,7 +570,7 @@ async function open(clear) {
           totalBytes += r.size;
         }
       }),
-    );
+    ]);
     // Pick a partially-filled owned slab as activeSlab to avoid slab proliferation across reloads.
     const limit = slabMax();
     for (const slab of slabs.values()) {
@@ -569,11 +579,9 @@ async function open(clear) {
       }
     }
     // Remove orphan slab files not referenced by index.json (e.g. from a crash before persist).
-    const orphans = [];
-    for await (const [name] of sdir.entries()) {
-      if (!slabs.has(name)) orphans.push(name);
+    for (const name of sdirNames) {
+      if (!slabs.has(name)) await sdir.removeEntry(name).catch(() => {});
     }
-    for (const name of orphans) await sdir.removeEntry(name).catch(() => {});
     // Only scan legacy c/ if index.json referenced legacy entries.
     if (legacyKnown.size > 0) {
       for await (const [name, handle] of cdir.entries()) {

@@ -62,12 +62,40 @@ module String_tbl = Hashtbl.Make (String)
 let manifests : Store.manifest String_tbl.t = String_tbl.create 4
 let routing_url = ref None
 
+let fetch_network url =
+  let init : Fetch.requestInit Js.t =
+    Js.Unsafe.obj [| ("cache", inj (Js.string "no-store")) |]
+  in
+  Fetch.fetch_with_init (Js.string url) init
+  |> Promise.then_ (fun (r : Fetch.response Js.t) ->
+      if not (Js.to_bool r##.ok) then
+        reject_msg (Printf.sprintf "%s: HTTP %d" url r##.status)
+      else r##arrayBuffer)
+
 let fetch_manifest url =
   let base = strip_query url in
   let is_manifest =
     Filename.check_suffix base ".map" || Filename.check_suffix base ".rcells"
   in
-  Store.fetch_manifest (if is_manifest then !store else None) url
+  (* Start the HTTP fetch immediately so it overlaps with Store.create.
+     Wrap into a Result so an offline rejection never fires unhandledrejection
+     before the store opens and falls back to OPFS. *)
+  let net =
+    fetch_network url
+    |> Promise.then_
+         ~on_error:(fun e -> Promise.resolve (Error e))
+         (fun b -> Promise.resolve (Ok b))
+  in
+  let load _ =
+    net
+    |> Promise.then_ (function
+      | Ok b -> Promise.resolve b
+      | Error e -> Promise.reject e)
+  in
+  let ready = Option.value !started ~default:(Promise.resolve ()) in
+  ready
+  |> Promise.then_ (fun () ->
+      Store.fetch_manifest ~load (if is_manifest then !store else None) url)
   |> Promise.map (fun (m : Store.manifest) ->
       String_tbl.replace manifests url m;
       if m.origin == Stored then
