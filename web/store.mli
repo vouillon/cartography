@@ -62,6 +62,11 @@ val routing_key : lo:int32 -> hi:int32 -> string
     manifest's [chunk_hash] section, low first). *)
 
 val has : t -> string -> bool
+val forget : t -> string -> unit
+(** Removes [key] from the page's mirror (when a direct worker-port read missed). *)
+
+val verify : t -> bool
+(** Whether reads verify content hashes ([?verify] in {!create}). *)
 
 val get :
   t -> string -> length:int -> Typed_array.arrayBuffer Js.t option Promise.t

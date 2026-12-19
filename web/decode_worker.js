@@ -1,9 +1,11 @@
 // Off-main-thread v3 geometry chunk decoder (tricodec.wasm, ABI v4).
-// Receives compressed v3 geometry prefixes, decodes points (row-padded for
-// single-call texSubImage2D), triangle indices, per-group bounding boxes,
-// dashed polyline arc lengths, and wrapped closed offset rings inside Wasm
-// memory, and transfers standalone ArrayBuffers back to the main thread so
-// the UI thread only performs WebGL uploads.
+// Receives compressed v3 geometry prefixes directly from the main thread or
+// over a MessagePort connected to store_worker.js (skipping the intermediate
+// main-thread hop for both OPFS reads and verified HTTP range fetches).
+// Decodes points (row-padded for single-call texSubImage2D), triangle indices,
+// per-group bounding boxes, dashed polyline arc lengths, and wrapped closed
+// offset rings inside Wasm memory, and transfers standalone ArrayBuffers back
+// to the main thread so the UI thread only performs WebGL uploads.
 'use strict';
 
 const ABI_VERSION = 4;
@@ -17,6 +19,11 @@ let maxFeatures = 0;
 let minGen = 0;
 let failed = false;
 let pending = [];
+
+let storePort = null;
+let nextStoreId = 1;
+const storeJobs = new Map(); // storeId -> { kind: 'get'|'fetch', ... }
+const storeReqToId = new Map(); // main id -> storeId (for abort)
 
 function padRow(n, rowW) {
   return n <= 0 ? 0 : Math.ceil(n / rowW) * rowW;
@@ -74,7 +81,7 @@ function applyMasks(dashed, offset) {
 }
 
 function handleDecode(msg) {
-  const { id, gen, chunk, buf, pos, len, points, features } = msg;
+  const { id, gen, chunk, buf, pos, len, points, features, fetchChunk } = msg;
   if (gen < minGen) return;
   try {
     if (pos < 0 || len < 0 || pos + len > buf.byteLength) {
@@ -123,37 +130,44 @@ function handleDecode(msg) {
     const offPadded = offCount > 0 ? padRow(offCount, distRowW(offCount)) : 0;
     const sliceCount = exports_.td_offset_slice_count();
 
-    const transfer = [];
-    const sliceBuf = (ptr, byteLen) => {
-      const b = mem.slice(ptr, ptr + byteLen);
-      transfer.push(b);
-      return b;
-    };
+    const pointsLen = 2 * paddedPoints * 4;
+    const indicesLen = n * (wide ? 4 : 2);
+    const groupsLen = 9 * gc * 4;
+    const groupBoxesLen = 4 * gc * 4;
+    const groupDistShiftsLen = gc * 4;
+    const groupOffsetRangesLen = 2 * gc * 4;
+    const distancesLen = distCount > 0 ? 2 * distPadded * 4 : 0;
+    const offsetPointsLen = offCount > 0 ? 2 * offPadded * 4 : 0;
+    const offsetSlicesLen = sliceCount > 0 ? 4 * sliceCount * 4 : 0;
 
-    const pointsBuf = sliceBuf(exports_.td_points(), 2 * paddedPoints * 4);
-    const indicesBuf = sliceBuf(exports_.td_indices(), n * (wide ? 4 : 2));
-    const groupsBuf = sliceBuf(exports_.td_groups(), 9 * gc * 4);
-    const groupBoxesBuf = sliceBuf(exports_.td_group_boxes(), 4 * gc * 4);
-    const groupDistShiftsBuf = sliceBuf(
-      exports_.td_group_dist_shifts(),
-      gc * 4,
-    );
-    const groupOffsetRangesBuf = sliceBuf(
-      exports_.td_group_offset_ranges(),
-      2 * gc * 4,
-    );
-    const distancesBuf =
-      distCount > 0
-        ? sliceBuf(exports_.td_distances(), 2 * distPadded * 4)
-        : null;
-    const offsetPointsBuf =
-      offCount > 0
-        ? sliceBuf(exports_.td_offset_points(), 2 * offPadded * 4)
-        : null;
-    const offsetSlicesBuf =
-      sliceCount > 0
-        ? sliceBuf(exports_.td_offset_slices(), 4 * sliceCount * 4)
-        : null;
+    // Pack all output sections into a single 4-byte-aligned ArrayBuffer so
+    // postMessage transfers 1 buffer per chunk instead of up to 9.
+    const align4 = (x) => (x + 3) & ~3;
+    let total = 0;
+    const oPoints = total; total += align4(pointsLen);
+    const oIndices = total; total += align4(indicesLen);
+    const oGroups = total; total += align4(groupsLen);
+    const oGroupBoxes = total; total += align4(groupBoxesLen);
+    const oGroupDistShifts = total; total += align4(groupDistShiftsLen);
+    const oGroupOffsetRanges = total; total += align4(groupOffsetRangesLen);
+    const oDistances = total; total += align4(distancesLen);
+    const oOffsetPoints = total; total += align4(offsetPointsLen);
+    const oOffsetSlices = total; total += align4(offsetSlicesLen);
+
+    const packBuf = new ArrayBuffer(total);
+    const dst = new Uint8Array(packBuf);
+    const copy = (ptr, byteLen, off) => {
+      if (byteLen > 0) dst.set(new Uint8Array(mem, ptr, byteLen), off);
+    };
+    copy(exports_.td_points(), pointsLen, oPoints);
+    copy(exports_.td_indices(), indicesLen, oIndices);
+    copy(exports_.td_groups(), groupsLen, oGroups);
+    copy(exports_.td_group_boxes(), groupBoxesLen, oGroupBoxes);
+    copy(exports_.td_group_dist_shifts(), groupDistShiftsLen, oGroupDistShifts);
+    copy(exports_.td_group_offset_ranges(), groupOffsetRangesLen, oGroupOffsetRanges);
+    copy(exports_.td_distances(), distancesLen, oDistances);
+    copy(exports_.td_offset_points(), offsetPointsLen, oOffsetPoints);
+    copy(exports_.td_offset_slices(), offsetSlicesLen, oOffsetSlices);
     const decodeMs = performance.now() - t0;
 
     self.postMessage(
@@ -162,6 +176,7 @@ function handleDecode(msg) {
         id,
         gen,
         chunk,
+        fetchChunk: !!fetchChunk,
         tier: exports_.td_tier(),
         originX: exports_.td_origin_x(),
         originY: exports_.td_origin_y(),
@@ -176,17 +191,18 @@ function handleDecode(msg) {
         offPadded,
         sliceCount,
         decodeMs,
-        pointsBuf,
-        indicesBuf,
-        groupsBuf,
-        groupBoxesBuf,
-        groupDistShiftsBuf,
-        groupOffsetRangesBuf,
-        distancesBuf,
-        offsetPointsBuf,
-        offsetSlicesBuf,
+        packBuf,
+        oPoints,
+        oIndices,
+        oGroups,
+        oGroupBoxes,
+        oGroupDistShifts,
+        oGroupOffsetRanges,
+        oDistances,
+        oOffsetPoints,
+        oOffsetSlices,
       },
-      transfer,
+      [packBuf],
     );
   } catch (e) {
     self.postMessage({
@@ -194,8 +210,90 @@ function handleDecode(msg) {
       id,
       gen,
       chunk,
+      fetchChunk: !!fetchChunk,
       msg: String(e && e.message ? e.message : e),
     });
+  }
+}
+
+function enqueueOrDecode(msg) {
+  if (!exports_) pending.push(msg);
+  else handleDecode(msg);
+}
+
+function onStoreMessage(ev) {
+  const d = ev.data;
+  if (!d) return;
+  const job = storeJobs.get(d.id);
+  if (!job) return;
+  storeJobs.delete(d.id);
+  storeReqToId.delete(job.id);
+  if (failed || job.aborted || job.gen < minGen) return;
+
+  if (job.kind === 'get') {
+    if (d.miss || !d.buf) {
+      self.postMessage({ op: 'miss', id: job.id, gen: job.gen, chunk: job.chunk });
+      return;
+    }
+    enqueueOrDecode({
+      op: 'decode',
+      id: job.id,
+      gen: job.gen,
+      chunk: job.chunk,
+      buf: d.buf,
+      pos: 0,
+      len: job.len,
+      points: job.points,
+      features: job.features,
+      fetchChunk: false,
+    });
+    return;
+  }
+
+  if (job.kind === 'fetch') {
+    if (d.error) {
+      if (!d.aborted) {
+        self.postMessage({ op: 'fetchError', id: job.id, gen: job.gen, msg: d.error });
+      }
+      return;
+    }
+    const okItems = [];
+    const okChunks = [];
+    const staleChunks = [];
+    const chunks = d.chunks || [];
+    for (let k = 0; k < job.items.length; k++) {
+      const [chunk, , , len, points, features] = job.items[k];
+      const entry = chunks[k];
+      const buf = entry && entry[1];
+      if (buf) {
+        okChunks.push(chunk);
+        okItems.push({ chunk, buf, len, points, features });
+      } else {
+        staleChunks.push(chunk);
+      }
+    }
+    self.postMessage({
+      op: 'fetchDone',
+      id: job.id,
+      gen: job.gen,
+      bytes: d.bytes,
+      okChunks,
+      staleChunks,
+    });
+    for (const item of okItems) {
+      enqueueOrDecode({
+        op: 'decode',
+        id: job.id,
+        gen: job.gen,
+        chunk: item.chunk,
+        buf: item.buf,
+        pos: 0,
+        len: item.len,
+        points: item.points,
+        features: item.features,
+        fetchChunk: true,
+      });
+    }
   }
 }
 
@@ -203,6 +301,10 @@ self.onmessage = (ev) => {
   const msg = ev.data;
   if (!msg) return;
   if (msg.op === 'init') {
+    if (msg.storePort) {
+      storePort = msg.storePort;
+      storePort.onmessage = onStoreMessage;
+    }
     WebAssembly.instantiate(msg.wasm, {})
       .then(({ instance }) => {
         const e = instance.exports;
@@ -224,6 +326,8 @@ self.onmessage = (ev) => {
       .catch((err) => {
         failed = true;
         pending = [];
+        storeJobs.clear();
+        storeReqToId.clear();
         self.postMessage({
           op: 'failed',
           msg: String(err && err.message ? err.message : err),
@@ -237,10 +341,94 @@ self.onmessage = (ev) => {
     if (!exports_) {
       pending = pending.filter((m) => m.op !== 'decode' || m.gen >= minGen);
     }
+    for (const [sid, job] of storeJobs.entries()) {
+      if (job.gen < minGen) {
+        job.aborted = true;
+        if (job.kind === 'fetch' && storePort) {
+          storePort.postMessage({ op: 'abort', fetch: sid, id: -1 });
+        }
+      }
+    }
+    return;
+  }
+  if (msg.op === 'abortStore') {
+    const sid = storeReqToId.get(msg.id);
+    if (sid !== undefined) {
+      const job = storeJobs.get(sid);
+      if (job) job.aborted = true;
+      storeReqToId.delete(msg.id);
+    }
+    return;
+  }
+  if (msg.op === 'abortFetch') {
+    const sid = storeReqToId.get(msg.id);
+    if (sid !== undefined) {
+      const job = storeJobs.get(sid);
+      if (job) job.aborted = true;
+      storeReqToId.delete(msg.id);
+      if (storePort) storePort.postMessage({ op: 'abort', fetch: sid, id: -1 });
+    }
+    return;
+  }
+  if (msg.op === 'decodeStore') {
+    if (!storePort) {
+      self.postMessage({ op: 'miss', id: msg.id, gen: msg.gen, chunk: msg.chunk });
+      return;
+    }
+    if (msg.gen < minGen) return;
+    const sid = nextStoreId++;
+    storeJobs.set(sid, {
+      kind: 'get',
+      id: msg.id,
+      gen: msg.gen,
+      chunk: msg.chunk,
+      len: msg.len,
+      points: msg.points,
+      features: msg.features,
+      aborted: false,
+    });
+    storeReqToId.set(msg.id, sid);
+    storePort.postMessage({
+      op: 'get',
+      id: sid,
+      key: msg.key,
+      length: msg.len,
+      verify: !!msg.verify,
+    });
+    return;
+  }
+  if (msg.op === 'fetchDecode') {
+    if (!storePort) {
+      self.postMessage({
+        op: 'fetchError',
+        id: msg.id,
+        gen: msg.gen,
+        msg: 'decode_worker: no store port',
+      });
+      return;
+    }
+    if (msg.gen < minGen) return;
+    const sid = nextStoreId++;
+    storeJobs.set(sid, {
+      kind: 'fetch',
+      id: msg.id,
+      gen: msg.gen,
+      items: msg.items,
+      aborted: false,
+    });
+    storeReqToId.set(msg.id, sid);
+    storePort.postMessage({
+      op: 'fetch',
+      id: sid,
+      url: msg.url,
+      first: msg.first,
+      last: msg.last,
+      store: true,
+      items: msg.items.map(([, key, offset, len]) => [key, offset, len]),
+    });
     return;
   }
   if (msg.op === 'decode') {
-    if (!exports_) pending.push(msg);
-    else handleDecode(msg);
+    enqueueOrDecode(msg);
   }
 };

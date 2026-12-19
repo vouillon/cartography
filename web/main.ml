@@ -1367,13 +1367,17 @@ let start_map hud url buf ~fetch_ms ~routing =
      process, 2 ms per chunk on a phone; errors are still found, without the chunk). *)
   let check = match param "uploadcheck" with Some "1" -> true | _ -> false in
   (* decodeworker=0: decode v3 geometry chunks synchronously on the main thread
-     instead of in web/decode_worker.js. *)
+     instead of in web/decode_worker.js. When the offline store is active, wire
+     a direct MessagePort between store_worker and decode_worker so cached OPFS
+     reads and verified range fetches skip the intermediate main-thread hop. *)
   let decode_worker =
     match (param "decodeworker", Chunk_renderer.wasm renderer, !tricodec, m.chunk_format) with
     | Some "0", _, _, _ | _, None, _, _ | _, _, None, _ -> None
     | _, Some _, Some (_, wasm_buf), 3 ->
         let buckets, dashed, has_offset = Chunk_renderer.masks renderer in
-        Decode_worker.create ~wasm:wasm_buf ~buckets ~dashed ~has_offset ()
+        let store_port = Option.bind !Offline.store Store.port in
+        Decode_worker.create ?store_port ~wasm:wasm_buf ~buckets ~dashed
+          ~has_offset ()
     | _ -> None
   in
   let loader =

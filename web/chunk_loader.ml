@@ -817,6 +817,12 @@ let can_worker_decode t i =
       && Decode_worker.alive dw
   | None -> false
 
+let direct_store_worker t =
+  match t.decode_worker with
+  | Some dw when t.m.chunk_format = 3 && Decode_worker.has_store_port dw ->
+      Some dw
+  | _ -> None
+
 let rec dispatch_decode t i buf ~pos ~transfer =
   match t.decode_worker with
   | None -> assert false
@@ -920,34 +926,43 @@ and start t (range : int Chunk_policy.range) =
 
 (* With the store: the worker fetches the range, checks every chunk (its geometry
    prefix) against its hash in the manifest, stores it, and sends each one in a buffer
-   of its own. *)
+   of its own. For pure v3 geometry ranges when [decode_worker] holds a direct
+   [MessagePort] to [store_worker], the buffers stream straight between the two
+   workers without waking the main thread until decoded. *)
 and start_checked t store (range : int Chunk_policy.range) =
-  let items =
-    List.map
-      (fun i -> (key t i, t.m.chunks.(i).offset, t.m.chunks.(i).prefix))
-      range.items
-  in
-  let p, abort =
-    Store.fetch store ~url:t.data_url ~first:range.first ~last:range.last items
-  in
-  let r = { range; abort; stored = false; status = 0; started = now () } in
-  List.iter (fun i -> t.states.(i) <- Loading) range.items;
-  t.live <- r :: t.live;
-  t.requests <- t.requests + 1;
-  push_log t r;
-  ignore
-    (p
-    |> Promise.map (fun (res : Store.fetched) ->
-        if r.status = 0 then begin
-          finish t r 1;
-          t.fetched <- t.fetched +. float res.bytes;
-          deliver t ~source:Network ~bytes:res.bytes (fun () ->
-              List.iter2
-                (fun i (_, b) ->
-                  match b with
-                  | Some buf ->
-                      if t.states.(i) == Loading then receive_own t i buf
-                  | None ->
+  match
+    ( direct_store_worker t,
+      List.for_all
+        (fun i -> not (Map_manifest.is_label_chunk t.m i))
+        range.items )
+  with
+  | Some dw, true ->
+      let gen = t.generation in
+      let r =
+        { range; abort = ignore; stored = false; status = 0; started = now () }
+      in
+      List.iter (fun i -> t.states.(i) <- Loading) range.items;
+      t.live <- r :: t.live;
+      t.requests <- t.requests + 1;
+      push_log t r;
+      let items =
+        List.map
+          (fun i ->
+            let e = t.m.chunks.(i) in
+            (i, key t i, e.offset, e.prefix, e.points, e.features))
+          range.items
+      in
+      let abort =
+        Decode_worker.fetch_decode dw ~generation:gen ~url:t.data_url
+          ~first:range.first ~last:range.last ~items
+          ~on_fetch_done:(fun ~bytes ~ok_chunks ~stale_chunks ->
+            if gen = t.generation && r.status = 0 then begin
+              finish t r 1;
+              t.fetched <- t.fetched +. float bytes;
+              t.decoding <- t.decoding + List.length ok_chunks;
+              deliver t ~source:Network ~bytes (fun () ->
+                  List.iter
+                    (fun i ->
                       t.states.(i) <- Stale;
                       t.touched <- t.touched + 1;
                       t.stale <- t.stale + 1;
@@ -956,9 +971,100 @@ and start_checked t store (range : int Chunk_policy.range) =
                            "chunk %d: the bytes on the server differ from the \
                             manifest (the map was rebuilt: reload the page)"
                            i))
-                range.items res.chunks)
-        end)
-    |> Promise.catch (fun e -> failed t r e))
+                    stale_chunks)
+            end)
+          ~on_chunk_result:(fun i decoded decode_ms ->
+            if gen = t.generation then begin
+              t.decoding <- t.decoding - 1;
+              if t.states.(i) == Loading then
+                if is_wanted t i then
+                  deliver t ~source:Queue ~bytes:0 (fun () ->
+                      enqueue_decoded t i decoded decode_ms)
+                else begin
+                  t.states.(i) <- Absent;
+                  refill t
+                end
+            end)
+          ~on_chunk_error:(fun i msg ->
+            if gen = t.generation then begin
+              t.decoding <- t.decoding - 1;
+              if t.states.(i) == Loading then begin
+                back_off t [ i ];
+                Gl.report (Printf.sprintf "chunk %d: %s" i msg);
+                refill t
+              end
+            end)
+          ~on_fetch_error:(fun msg ->
+            if gen = t.generation && r.status = 0 then begin
+              finish t r 3;
+              back_off t r.range.items;
+              Gl.report
+                (Printf.sprintf "fetching chunks %.0f-%.0f: %s" r.range.first
+                   r.range.last msg)
+            end)
+          ~on_dead:(fun ~fetched ~remaining_chunks ->
+            if gen = t.generation then begin
+              if not fetched then begin
+                if r.status = 0 then begin
+                  finish t r 3;
+                  List.iter
+                    (fun i ->
+                      if t.states.(i) == Loading then t.states.(i) <- Absent)
+                    range.items
+                end
+              end
+              else begin
+                t.decoding <- t.decoding - List.length remaining_chunks;
+                List.iter
+                  (fun i ->
+                    if t.states.(i) == Loading then t.states.(i) <- Absent)
+                  remaining_chunks
+              end;
+              refill t;
+              t.on_change ()
+            end)
+      in
+      if r.status = 0 then r.abort <- abort
+  | _ ->
+      let items =
+        List.map
+          (fun i -> (key t i, t.m.chunks.(i).offset, t.m.chunks.(i).prefix))
+          range.items
+      in
+      let p, abort =
+        Store.fetch store ~url:t.data_url ~first:range.first ~last:range.last
+          items
+      in
+      let r = { range; abort; stored = false; status = 0; started = now () } in
+      List.iter (fun i -> t.states.(i) <- Loading) range.items;
+      t.live <- r :: t.live;
+      t.requests <- t.requests + 1;
+      push_log t r;
+      ignore
+        (p
+        |> Promise.map (fun (res : Store.fetched) ->
+            if r.status = 0 then begin
+              finish t r 1;
+              t.fetched <- t.fetched +. float res.bytes;
+              deliver t ~source:Network ~bytes:res.bytes (fun () ->
+                  List.iter2
+                    (fun i (_, b) ->
+                      match b with
+                      | Some buf ->
+                          if t.states.(i) == Loading then receive_own t i buf
+                      | None ->
+                          t.states.(i) <- Stale;
+                          t.touched <- t.touched + 1;
+                          t.stale <- t.stale + 1;
+                          Gl.report
+                            (Printf.sprintf
+                               "chunk %d: the bytes on the server differ from \
+                                the manifest (the map was rebuilt: reload the \
+                                page)"
+                               i))
+                    range.items res.chunks)
+            end)
+        |> Promise.catch (fun e -> failed t r e))
 
 and failed t r e =
   if r.status = 0 then begin
@@ -1005,7 +1111,10 @@ and deliver t ~source ~bytes receive =
       total_ms = now () -. t0;
     }
 
-(* A chunk from the offline store; a miss (evicted meanwhile) goes back to the network. *)
+(* A chunk from the offline store; a miss (evicted meanwhile) goes back to the network.
+   For v3 geometry chunks with a direct [store_worker <-> decode_worker] port, the OPFS
+   read streams straight to [decode_worker] so the main thread wakes once with decoded
+   buffers ready for WebGL upload. *)
 and start_stored t store i =
   let e = t.m.chunks.(i) in
   let r =
@@ -1024,28 +1133,73 @@ and start_stored t store i =
   in
   t.states.(i) <- Loading;
   t.live <- r :: t.live;
-  ignore
-    (Store.get store (key t i) ~length:e.prefix
-    |> Promise.map (fun b ->
-        if r.status = 0 then begin
-          finish t r 1;
-          deliver t ~source:Store ~bytes:e.prefix (fun () ->
-              match b with
-              | Some buf ->
-                  t.store_hits <- t.store_hits + 1;
-                  t.store_bytes <- t.store_bytes +. float e.prefix;
-                  t.fetched <- t.fetched +. float e.prefix;
-                  receive_own t i buf
-              | None -> t.states.(i) <- Absent)
-        end)
-    |> Promise.catch (fun e ->
-        if r.status = 0 then begin
-          finish t r 3;
-          back_off t [ i ];
-          Gl.report
-            (Printf.sprintf "store: reading chunk %d: %s" i (error_text e))
-        end;
-        Promise.resolve ()))
+  match
+    (direct_store_worker t, not (Map_manifest.is_label_chunk t.m i))
+  with
+  | Some dw, true ->
+      let gen = t.generation in
+      let k = key t i in
+      let abort =
+        Decode_worker.decode_store dw ~generation:gen ~chunk:i ~key:k
+          ~len:e.prefix ~points:e.points ~features:e.features
+          ~verify:(Store.verify store)
+          ~on_result:(fun decoded decode_ms ->
+            if gen = t.generation && r.status = 0 then begin
+              finish t r 1;
+              t.store_hits <- t.store_hits + 1;
+              t.store_bytes <- t.store_bytes +. float e.prefix;
+              t.fetched <- t.fetched +. float e.prefix;
+              deliver t ~source:Store ~bytes:e.prefix (fun () ->
+                  if t.states.(i) == Loading then
+                    if is_wanted t i then enqueue_decoded t i decoded decode_ms
+                    else t.states.(i) <- Absent)
+            end)
+          ~on_miss:(fun () ->
+            if gen = t.generation && r.status = 0 then begin
+              finish t r 1;
+              Store.forget store k;
+              deliver t ~source:Store ~bytes:e.prefix (fun () ->
+                  if t.states.(i) == Loading then t.states.(i) <- Absent)
+            end)
+          ~on_error:(fun msg ->
+            if gen = t.generation && r.status = 0 then begin
+              finish t r 3;
+              back_off t [ i ];
+              Gl.report (Printf.sprintf "chunk %d: %s" i msg);
+              refill t
+            end)
+          ~on_dead:(fun () ->
+            if gen = t.generation && r.status = 0 then begin
+              finish t r 3;
+              if t.states.(i) == Loading then t.states.(i) <- Absent;
+              refill t;
+              t.on_change ()
+            end)
+      in
+      if r.status = 0 then r.abort <- abort
+  | _ ->
+      ignore
+        (Store.get store (key t i) ~length:e.prefix
+        |> Promise.map (fun b ->
+            if r.status = 0 then begin
+              finish t r 1;
+              deliver t ~source:Store ~bytes:e.prefix (fun () ->
+                  match b with
+                  | Some buf ->
+                      t.store_hits <- t.store_hits + 1;
+                      t.store_bytes <- t.store_bytes +. float e.prefix;
+                      t.fetched <- t.fetched +. float e.prefix;
+                      receive_own t i buf
+                  | None -> t.states.(i) <- Absent)
+            end)
+        |> Promise.catch (fun e ->
+            if r.status = 0 then begin
+              finish t r 3;
+              back_off t [ i ];
+              Gl.report
+                (Printf.sprintf "store: reading chunk %d: %s" i (error_text e))
+            end;
+            Promise.resolve ()))
 
 (* Requests the wanted chunks not loaded nor loading, in priority order: those in the
    store from it (up to [store_reads] at a time), the others from the network. *)

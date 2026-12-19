@@ -178,6 +178,8 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
             r)
 
 let has t k = String_tbl.mem t.keys k
+let forget t k = String_tbl.remove t.keys k
+let verify t = t.verify
 let key_count t = String_tbl.length t.keys
 
 let get t key ~length =
