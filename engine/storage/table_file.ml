@@ -12,16 +12,35 @@ type writer = {
   files : Column_file.writer array;
   mutable staged : (Column.any array * int * int) list;
   mutable staged_rows : int;
+  mutable staged_bytes : int;
   mutable rows : int;
   mutable groups : int;
   check : Order_check.t option;
   pending_checks : unit Engine_pool.Pool.promise Queue.t;
   pending :
-    (Column_file.encoded_page Engine_pool.Pool.promise array * Words.t array)
+    (Column_file.encoded_page Engine_pool.Pool.promise array
+    * Words.t array
+    * int)
     Queue.t;
   free_bufs : Words.t array Queue.t;
   max_in_flight : int;
+  mutable budget_available : unit -> int;
+  mutable on_reserve : int -> unit;
+  mutable on_release : int -> unit;
 }
+
+let cols_bytes (cols : Column.any array) =
+  let s = ref 0 in
+  for i = 0 to Array.length cols - 1 do
+    let (Column.Any c) = Array.unsafe_get cols i in
+    s := !s + Column.bytes c
+  done;
+  !s
+
+let set_budget w ~available ~reserve ~release =
+  w.budget_available <- available;
+  w.on_reserve <- reserve;
+  w.on_release <- release
 
 let create ~trusted_order ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by
     ~unique ~row_group_size =
@@ -53,6 +72,7 @@ let create ~trusted_order ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by
     files;
     staged = [];
     staged_rows = 0;
+    staged_bytes = 0;
     rows = 0;
     groups = 0;
     check =
@@ -81,6 +101,9 @@ let create ~trusted_order ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by
        else
          let by_cores = ((d + ncols - 1) / ncols) + 1 in
          min 8 (max 3 (min (max 5 (d / 2)) (max 4 by_cores))));
+    budget_available = (fun () -> max_int);
+    on_reserve = ignore;
+    on_release = ignore;
   }
 
 let rows w = w.rows
@@ -103,15 +126,25 @@ let recycle_bufs w bufs =
    completed row groups are written to the column files in strict FIFO order so the
    on-disk layout is byte-identical. Each in-flight slot reuses its [Words.t] buffers. *)
 let drain_one w =
-  let rg, bufs = Queue.pop w.pending in
+  let rg, bufs, rg_bytes = Queue.pop w.pending in
   Fun.protect
-    ~finally:(fun () -> recycle_bufs w bufs)
+    ~finally:(fun () ->
+      recycle_bufs w bufs;
+      if rg_bytes > 0 then w.on_release rg_bytes)
     (fun () ->
       Array.iteri
         (fun i p ->
           let page = Engine_pool.Pool.await p in
           Column_file.write_encoded w.files.(i) page)
         rg)
+
+let drain_to_budget w =
+  while
+    Queue.length w.pending >= w.max_in_flight
+    || (Queue.length w.pending >= 1 && w.budget_available () <= 0)
+  do
+    drain_one w
+  done
 
 let drain_checks w ~max_keep =
   while Queue.length w.pending_checks > max_keep do
@@ -138,7 +171,15 @@ let dispatch_list_first columns f =
   done;
   Array.map Option.get rg
 
-let flush_columns w (cols : Column.any array) =
+let flush_columns ?reserved w (cols : Column.any array) =
+  let rg_bytes =
+    match reserved with
+    | Some b -> b
+    | None ->
+        let b = cols_bytes cols in
+        if b > 0 then w.on_reserve b;
+        b
+  in
   let bufs =
     if Queue.is_empty w.free_bufs then
       Array.map (fun _ -> Words.acquire ()) w.columns
@@ -171,17 +212,18 @@ let flush_columns w (cols : Column.any array) =
             if c' != c then Column.try_destroy c';
             page))
   in
-  Queue.push (rg, bufs) w.pending;
+  Queue.push (rg, bufs, rg_bytes) w.pending;
   w.groups <- w.groups + 1;
-  while Queue.length w.pending >= w.max_in_flight do
-    drain_one w
-  done
+  drain_to_budget w
 
 let flush_staged w =
   if w.staged_rows > 0 then begin
-    let slices = Array.of_list (List.rev w.staged) and nrows = w.staged_rows in
+    let slices = Array.of_list (List.rev w.staged)
+    and nrows = w.staged_rows
+    and sb = w.staged_bytes in
     w.staged <- [];
     w.staged_rows <- 0;
+    w.staged_bytes <- 0;
     if Array.length slices = 1 then begin
       let cols, p, len = slices.(0) in
       let rg_cols =
@@ -197,7 +239,7 @@ let flush_staged w =
             (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:p ~len))
             cols
       in
-      flush_columns w rg_cols
+      flush_columns ~reserved:sb w rg_cols
     end
     else begin
       let bufs =
@@ -222,15 +264,24 @@ let flush_staged w =
                 Column.try_destroy col;
                 page))
       in
-      Queue.push (rg, bufs) w.pending;
+      Queue.push (rg, bufs, sb) w.pending;
       w.groups <- w.groups + 1;
-      while Queue.length w.pending >= w.max_in_flight do
-        drain_one w
-      done
+      drain_to_budget w
     end
   end
 
 let stage_slice w (cols : Column.any array) ~pos ~len =
+  let slice_bytes =
+    let total =
+      if Array.length cols = 0 then 0
+      else match cols.(0) with Column.Any c -> Column.length c
+    in
+    if total = 0 then 0 else (cols_bytes cols * len) / total
+  in
+  if slice_bytes > 0 then begin
+    w.on_reserve slice_bytes;
+    w.staged_bytes <- w.staged_bytes + slice_bytes
+  end;
   (* Intern any foreign-dictionary strings synchronously in strict row/column order before
      staging for parallel per-column concatenation and encoding. When every foreign
      dictionary can be pre-interned, only populate its code map here so all code rewriting
@@ -364,14 +415,25 @@ let abort w =
     try Engine_pool.Pool.await p with _ -> ()
   done;
   while not (Queue.is_empty w.pending) do
-    let rg, _ = Queue.pop w.pending in
+    let rg, bufs, rg_bytes = Queue.pop w.pending in
     Array.iter
       (fun p ->
         try ignore (Engine_pool.Pool.await p : Column_file.encoded_page)
         with _ -> ())
-      rg
+      rg;
+    Array.iter Words.release bufs;
+    if rg_bytes > 0 then w.on_release rg_bytes
   done;
-  Queue.clear w.free_bufs;
+  if w.staged_bytes > 0 then begin
+    let sb = w.staged_bytes in
+    w.staged_bytes <- 0;
+    w.on_release sb
+  end;
+  w.staged <- [];
+  w.staged_rows <- 0;
+  while not (Queue.is_empty w.free_bufs) do
+    Array.iter Words.release (Queue.pop w.free_bufs)
+  done;
   Array.iter Column_file.abort w.files
 
 (* ---- Reading ---- *)

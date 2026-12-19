@@ -1369,14 +1369,25 @@ let encode ~tier ~bounds:(bx0, by0, bx1, by1) ~coded_stats features :
 
 (* ---- Label chunks ---- *)
 
+let empty_floats : float array = [||]
+
 type pending_label = {
   label : Map_labels.label;
+  px : float;
+  py : float;
+  (* Empty when the label is a single point (stored in [px]/[py]); otherwise the
+     full polyline coordinates (length >= 2). *)
   lxs : float array;
   lys : float array;
 }
 
+let[@inline] pending_point_count l =
+  let n = Array.length l.lxs in
+  if n = 0 then 1 else n
+
 (* The bytes a label adds to a label chunk. *)
-let label_bytes l = 48 + String.length l.label.text + (8 * Array.length l.lxs)
+let[@inline] label_bytes l =
+  48 + String.length l.label.text + (8 * pending_point_count l)
 
 let encode_labels ~tier labels : Map_labels.t =
   let x0 = ref infinity
@@ -1389,15 +1400,25 @@ let encode_labels ~tier labels : Map_labels.t =
     | l :: rest ->
         let xs = l.lxs and ys = l.lys in
         let n = Array.length xs in
-        total_points := !total_points + n;
         incr nl;
-        for i = 0 to n - 1 do
-          let x = Array.unsafe_get xs i and y = Array.unsafe_get ys i in
+        if n = 0 then begin
+          incr total_points;
+          let x = l.px and y = l.py in
           if x <. !x0 then x0 := x;
           if x >. !x1 then x1 := x;
           if y <. !y0 then y0 := y;
           if y >. !y1 then y1 := y
-        done;
+        end
+        else begin
+          total_points := !total_points + n;
+          for i = 0 to n - 1 do
+            let x = Array.unsafe_get xs i and y = Array.unsafe_get ys i in
+            if x <. !x0 then x0 := x;
+            if x >. !x1 then x1 := x;
+            if y <. !y0 then y0 := y;
+            if y >. !y1 then y1 := y
+          done
+        end;
         scan rest
   in
   scan labels;
@@ -1413,24 +1434,44 @@ let encode_labels ~tier labels : Map_labels.t =
     | [] -> List.rev acc
     | l :: rest ->
         let xs = l.lxs and ys = l.lys in
-        let n = Array.length xs in
+        let n_arr = Array.length xs in
         let first = !p_idx in
-        let p = ref first in
-        for i = 0 to n - 1 do
-          let cur = !p in
-          let j = cur lsl 1 in
-          Bigarray.Array1.unsafe_set points j (Array.unsafe_get xs i -. ox);
-          Bigarray.Array1.unsafe_set points (j + 1) (Array.unsafe_get ys i -. oy);
-          let gx = Bigarray.Array1.unsafe_get points j +. ox
-          and gy = Bigarray.Array1.unsafe_get points (j + 1) +. oy in
-          if gx <. !b_min_x then b_min_x := gx;
-          if gx >. !b_max_x then b_max_x := gx;
-          if gy <. !b_min_y then b_min_y := gy;
-          if gy >. !b_max_y then b_max_y := gy;
-          p := cur + 1
-        done;
-        p_idx := !p;
-        fill ({ l.label with point_first = first; point_count = n } :: acc) rest
+        let pc =
+          if n_arr = 0 then begin
+            let j = first lsl 1 in
+            Bigarray.Array1.unsafe_set points j (l.px -. ox);
+            Bigarray.Array1.unsafe_set points (j + 1) (l.py -. oy);
+            let gx = Bigarray.Array1.unsafe_get points j +. ox
+            and gy = Bigarray.Array1.unsafe_get points (j + 1) +. oy in
+            if gx <. !b_min_x then b_min_x := gx;
+            if gx >. !b_max_x then b_max_x := gx;
+            if gy <. !b_min_y then b_min_y := gy;
+            if gy >. !b_max_y then b_max_y := gy;
+            p_idx := first + 1;
+            1
+          end
+          else begin
+            let p = ref first in
+            for i = 0 to n_arr - 1 do
+              let cur = !p in
+              let j = cur lsl 1 in
+              Bigarray.Array1.unsafe_set points j (Array.unsafe_get xs i -. ox);
+              Bigarray.Array1.unsafe_set points (j + 1)
+                (Array.unsafe_get ys i -. oy);
+              let gx = Bigarray.Array1.unsafe_get points j +. ox
+              and gy = Bigarray.Array1.unsafe_get points (j + 1) +. oy in
+              if gx <. !b_min_x then b_min_x := gx;
+              if gx >. !b_max_x then b_max_x := gx;
+              if gy <. !b_min_y then b_min_y := gy;
+              if gy >. !b_max_y then b_max_y := gy;
+              p := cur + 1
+            done;
+            p_idx := !p;
+            n_arr
+          end
+        in
+        fill ({ l.label with point_first = first; point_count = pc } :: acc)
+          rest
   in
   let labels = Array.of_list (fill [] labels) in
   {
@@ -1469,18 +1510,76 @@ let label_meta_of_chunk (chunk : Map_labels.t) =
     n_text = !nt;
   }
 
-let encode_labels_v2 ?classes ?icons ~tier ~quantum labels =
+let dummy_label : Map_labels.label =
+  {
+    Map_labels.cls = 0;
+    priority = 0;
+    min_zoom = 0.;
+    max_zoom = infinity;
+    text = "";
+    osm_type = 0;
+    id = 0.;
+    piece = 0;
+    point_first = 0;
+    point_count = 0;
+  }
+
+type encode_labels_v2_scratch = {
+  mutable l_xs : int array;
+  mutable l_ys : int array;
+  mutable l_anchors : int array;
+  mutable l_deltas : int array;
+  mutable l_pfirst : int array;
+  mutable l_pcount : int array;
+  mutable l_arr : Map_labels.label array;
+}
+
+let encode_labels_v2_scratch_key =
+  Domain.DLS.new_key (fun () ->
+      {
+        l_xs = [||];
+        l_ys = [||];
+        l_anchors = [||];
+        l_deltas = [||];
+        l_pfirst = [||];
+        l_pcount = [||];
+        l_arr = [||];
+      })
+
+let encode_labels_v2_pieces ?classes ?icons ~tier ~quantum
+    (pieces : pending_label list list) =
   let n = ref 0 and nl = ref 0 in
-  let rec count = function
+  let rec count_list = function
     | [] -> ()
     | l :: rest ->
-        n := !n + Array.length l.lxs;
+        n := !n + pending_point_count l;
         incr nl;
-        count rest
+        count_list rest
   in
-  count labels;
+  List.iter count_list pieces;
   let n = !n and nl = !nl in
-  let xs = Array.make n 0 and ys = Array.make n 0 in
+  let sc = Domain.DLS.get encode_labels_v2_scratch_key in
+  let xs = ensure_int_scratch sc.l_xs n in
+  sc.l_xs <- xs;
+  let ys = ensure_int_scratch sc.l_ys n in
+  sc.l_ys <- ys;
+  let anchors = ensure_int_scratch sc.l_anchors (2 * nl) in
+  sc.l_anchors <- anchors;
+  let deltas = ensure_int_scratch sc.l_deltas (2 * (n - nl)) in
+  sc.l_deltas <- deltas;
+  let pfirst = ensure_int_scratch sc.l_pfirst nl in
+  sc.l_pfirst <- pfirst;
+  let pcount = ensure_int_scratch sc.l_pcount nl in
+  sc.l_pcount <- pcount;
+  let arr =
+    if Array.length sc.l_arr >= nl then sc.l_arr
+    else
+      let a =
+        Array.make (max nl (max 64 (2 * Array.length sc.l_arr))) dummy_label
+      in
+      sc.l_arr <- a;
+      a
+  in
   let inv_check =
     match icons with
     | Some a -> fun cls -> cls >= 0 && cls < Array.length a && a.(cls) >= 0
@@ -1494,41 +1593,49 @@ let encode_labels_v2 ?classes ?icons ~tier ~quantum labels =
   and max_x = ref min_int
   and min_y = ref max_int
   and max_y = ref min_int in
-  let n_text = ref 0 in
-  let arr =
-    if nl = 0 then [||]
-    else begin
-      let first_l = (List.hd labels).label in
-      let arr = Array.make nl first_l in
-      let first = ref 0 and idx = ref 0 in
-      let rec fill = function
-        | [] -> ()
-        | l :: rest ->
-            let lxs = l.lxs and lys = l.lys in
-            let pc = Array.length lxs in
-            let lb = l.label in
-            if pc < 1 then
-              raise (Container.Format_error "label: empty point list");
-            if lb.cls < 0 then
-              raise (Container.Format_error "label: negative class");
-            (match classes with
-            | Some nc when lb.cls >= nc ->
-                raise (Container.Format_error "label: class out of range")
-            | _ -> ());
-            let tl = String.length lb.text in
-            if tl = 0 && not (inv_check lb.cls) then
-              raise (Container.Format_error "label: empty text");
-            if not (String.is_valid_utf_8 lb.text) then
-              raise (Container.Format_error "label: text not UTF-8");
-            let z0 = zoom_code lb.min_zoom and z1 = zoom_code lb.max_zoom in
-            if z0 < 0 || z0 >= no_zoom || z1 > no_zoom || z0 >= z1 then
-              raise (Container.Format_error "label: invalid zooms");
-            if lb.osm_type < 0 || lb.osm_type > 2 || lb.piece < 0 then
-              raise (Container.Format_error "label: invalid type or piece");
-            let f = !first in
-            for i = 0 to pc - 1 do
-              let gx = Float.to_int (Float.round (Array.unsafe_get lxs i /. quantum))
-              and gy = Float.to_int (Float.round (Array.unsafe_get lys i /. quantum)) in
+  let n_text = ref 0 and first = ref 0 and idx = ref 0 in
+  let rec fill = function
+    | [] -> ()
+    | l :: rest ->
+        let lxs = l.lxs and lys = l.lys in
+        let n_arr = Array.length lxs in
+        let lb = l.label in
+        if lb.cls < 0 then
+          raise (Container.Format_error "label: negative class");
+        (match classes with
+        | Some nc when lb.cls >= nc ->
+            raise (Container.Format_error "label: class out of range")
+        | _ -> ());
+        let tl = String.length lb.text in
+        if tl = 0 && not (inv_check lb.cls) then
+          raise (Container.Format_error "label: empty text");
+        if not (String.is_valid_utf_8 lb.text) then
+          raise (Container.Format_error "label: text not UTF-8");
+        let z0 = zoom_code lb.min_zoom and z1 = zoom_code lb.max_zoom in
+        if z0 < 0 || z0 >= no_zoom || z1 > no_zoom || z0 >= z1 then
+          raise (Container.Format_error "label: invalid zooms");
+        if lb.osm_type < 0 || lb.osm_type > 2 || lb.piece < 0 then
+          raise (Container.Format_error "label: invalid type or piece");
+        let f = !first in
+        let pc =
+          if n_arr = 0 then begin
+            let gx = Float.to_int (Float.round (l.px /. quantum))
+            and gy = Float.to_int (Float.round (l.py /. quantum)) in
+            Array.unsafe_set xs f gx;
+            Array.unsafe_set ys f gy;
+            if gx < !min_x then min_x := gx;
+            if gx > !max_x then max_x := gx;
+            if gy < !min_y then min_y := gy;
+            if gy > !max_y then max_y := gy;
+            1
+          end
+          else begin
+            for i = 0 to n_arr - 1 do
+              let gx =
+                Float.to_int (Float.round (Array.unsafe_get lxs i /. quantum))
+              and gy =
+                Float.to_int (Float.round (Array.unsafe_get lys i /. quantum))
+              in
               Array.unsafe_set xs (f + i) gx;
               Array.unsafe_set ys (f + i) gy;
               if gx < !min_x then min_x := gx;
@@ -1536,22 +1643,36 @@ let encode_labels_v2 ?classes ?icons ~tier ~quantum labels =
               if gy < !min_y then min_y := gy;
               if gy > !max_y then max_y := gy
             done;
-            Array.unsafe_set arr !idx
-              { lb with point_first = f; point_count = pc };
-            first := f + pc;
-            n_text := !n_text + tl;
-            incr idx;
-            fill rest
-      in
-      fill labels;
-      arr
-    end
+            n_arr
+          end
+        in
+        let k = !idx in
+        Array.unsafe_set arr k lb;
+        Array.unsafe_set pfirst k f;
+        Array.unsafe_set pcount k pc;
+        first := f + pc;
+        n_text := !n_text + tl;
+        idx := k + 1;
+        fill rest
   in
+  List.iter fill pieces;
   let body =
-    Map_labels.body_v2_with ?icons
-      ~encode_rice_zigzag:Engine_kernels.Active.rice32_encode_zigzag ~tier
-      ~quantum arr ~xs ~ys
+    Map_labels.body_v2_sub ?icons
+      ~encode_rice_zigzag:Engine_kernels.Active.rice32_encode_zigzag_len ~tier
+      ~quantum arr ~point_firsts:pfirst ~point_counts:pcount ~nl ~xs ~ys ~np:n
+      ~anchors ~deltas
   in
+  (* Clear retained references to label records so major GC doesn't hold them. *)
+  for i = 0 to nl - 1 do
+    Array.unsafe_set arr i dummy_label
+  done;
+  if Array.length sc.l_xs > 65536 then sc.l_xs <- [||];
+  if Array.length sc.l_ys > 65536 then sc.l_ys <- [||];
+  if Array.length sc.l_anchors > 65536 then sc.l_anchors <- [||];
+  if Array.length sc.l_deltas > 65536 then sc.l_deltas <- [||];
+  if Array.length sc.l_pfirst > 32768 then sc.l_pfirst <- [||];
+  if Array.length sc.l_pcount > 32768 then sc.l_pcount <- [||];
+  if Array.length sc.l_arr > 32768 then sc.l_arr <- [||];
   let ox = if n = 0 then 0 else (!min_x + !max_x) asr 1
   and oy = if n = 0 then 0 else (!min_y + !max_y) asr 1 in
   let origin_x = float ox *. quantum and origin_y = float oy *. quantum in
@@ -3215,15 +3336,18 @@ let build ?(options = default_options) db tables ~manifest ~data =
           let hash_bytes bytes =
             Map_digest.digest content_hash (Bytes.unsafe_to_string bytes)
           in
-          let encode ~need_hash items =
+          let encode_pieces ~need_hash pieces =
             let meta, bytes =
               if options.format_v3 then
                 let meta, s =
-                  encode_labels_v2 ~classes:n_label_classes ?icons
-                    ~tier:tier_index ~quantum:(v3_quantum tier_index) items
+                  encode_labels_v2_pieces ~classes:n_label_classes ?icons
+                    ~tier:tier_index ~quantum:(v3_quantum tier_index) pieces
                 in
                 (meta, Bytes.unsafe_of_string s)
               else
+                let items =
+                  match pieces with [ xs ] -> xs | _ -> List.concat pieces
+                in
                 let chunk = encode_labels ~tier:tier_index items in
                 Map_labels.check ~classes:n_label_classes ?icons chunk;
                 ( label_meta_of_chunk chunk,
@@ -3232,6 +3356,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
             let hash = if need_hash then hash_bytes bytes else "" in
             (meta, bytes, hash)
           in
+          let encode ~need_hash items = encode_pieces ~need_hash [ items ] in
           let union (x0, y0, x1, y1) (a0, b0, a1, b1) =
             (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1)
           in
@@ -3293,11 +3418,11 @@ let build ?(options = default_options) db tables ~manifest ~data =
                        match ps with
                        | [ (_, w, _) ] -> [ (with_hash w, cut) ]
                        | _ ->
-                           let items =
-                             List.concat_map (fun (items, _, _) -> items) ps
+                           let pieces =
+                             List.map (fun (items, _, _) -> items) ps
                            in
                            let meta, bytes, hash =
-                             encode ~need_hash:true items
+                             encode_pieces ~need_hash:true pieces
                            in
                            if Bytes.length bytes <= Option.get merge then
                              [ ((meta, bytes, box, hash), cut) ]
@@ -3403,15 +3528,20 @@ let build ?(options = default_options) db tables ~manifest ~data =
                       |> Q.iter_batches (fun b ->
                           let n = Batch.length b in
                           if n > 0 then begin
-                            let cls_c = Batch.column b L.cls in
-                            let priority_c = Batch.column b L.priority in
-                            let min_zoom_c = Batch.column b L.min_zoom in
-                            let max_zoom_c = Batch.column b L.max_zoom in
-                            let text_c = Batch.column b L.text in
-                            let osm_type_c = Batch.column b L.osm_type in
-                            let osm_id_c = Batch.column b L.osm_id in
-                            let piece_c = Batch.column b L.piece in
-                            let lons_v =
+                            let cls_v =
+                              Slice.Int.of_slice (Batch.column b L.cls)
+                            and priority_v =
+                              Slice.Int.of_slice (Batch.column b L.priority)
+                            and min_zoom_c = Batch.column b L.min_zoom
+                            and max_zoom_c = Batch.column b L.max_zoom
+                            and text_c = Batch.column b L.text
+                            and osm_type_v =
+                              Slice.Int.of_slice (Batch.column b L.osm_type)
+                            and osm_id_v =
+                              Slice.Int.of_slice (Batch.column b L.osm_id)
+                            and piece_v =
+                              Slice.Int.of_slice (Batch.column b L.piece)
+                            and lons_v =
                               Slice.Int_list.of_slice (Batch.column b T.lons)
                             and lats_v =
                               Slice.Int_list.of_slice (Batch.column b T.lats)
@@ -3421,7 +3551,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                               and e = Slice.Int_list.row_end lons_v row
                               and la = Slice.Int_list.row_start lats_v row in
                               let np = e - a in
-                              let lxs, lys, lx0, ly0, lx1, ly1 =
+                              let px, py, lxs, lys, lx0, ly0, lx1, ly1 =
                                 if np = 1 then begin
                                   let fx =
                                     Map_pack.x_of_lon frame
@@ -3430,7 +3560,14 @@ let build ?(options = default_options) db tables ~manifest ~data =
                                     Map_pack.y_of_lat frame
                                       (Slice.Int_list.elem lats_v la)
                                   in
-                                  ([| fx |], [| fy |], fx, fy, fx, fy)
+                                  ( fx,
+                                    fy,
+                                    empty_floats,
+                                    empty_floats,
+                                    fx,
+                                    fy,
+                                    fx,
+                                    fy )
                                 end
                                 else begin
                                   let xs = Array.create_float np
@@ -3454,24 +3591,26 @@ let build ?(options = default_options) db tables ~manifest ~data =
                                     if fy <. !y0 then y0 := fy;
                                     if fy >. !y1 then y1 := fy
                                   done;
-                                  (xs, ys, !x0, !y0, !x1, !y1)
+                                  (0., 0., xs, ys, !x0, !y0, !x1, !y1)
                                 end
                               in
                               let l =
                                 {
                                   label =
                                     {
-                                      Map_labels.cls = Slice.get cls_c row;
-                                      priority = Slice.get priority_c row;
+                                      Map_labels.cls = Slice.Int.get cls_v row;
+                                      priority = Slice.Int.get priority_v row;
                                       min_zoom = Slice.get min_zoom_c row;
                                       max_zoom = Slice.get max_zoom_c row;
                                       text = Slice.get text_c row;
-                                      osm_type = Slice.get osm_type_c row;
-                                      id = float (Slice.get osm_id_c row);
-                                      piece = Slice.get piece_c row;
+                                      osm_type = Slice.Int.get osm_type_v row;
+                                      id = float (Slice.Int.get osm_id_v row);
+                                      piece = Slice.Int.get piece_v row;
                                       point_first = 0;
                                       point_count = 0;
                                     };
+                                  px;
+                                  py;
                                   lxs;
                                   lys;
                                 }

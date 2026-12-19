@@ -827,14 +827,14 @@ let share ~scratch store right_keys =
 
 (* Released chunks kept decoded, besides those held. Capped by both chunk count and
    available budget so wide List-column tables do not pin multi-GB idle chunks. *)
-let idle_kept () = 2 * Engine_pool.Pool.domains ()
+let idle_kept () = min 8 (2 * Engine_pool.Pool.domains ())
 
 let idle_byte_cap () =
   match Settings.memory () with
   | None -> max_int
   | Some m ->
       let avail = Budget.available () in
-      max (4 lsl 20) (min (m / 8) (avail / 2))
+      max (4 lsl 20) (min (m / 12) (avail / 3))
 
 let acquire sh c =
   if Store.resident sh.store c then Store.read sh.store c
@@ -903,10 +903,11 @@ let release_chunk sh c =
             let s = sh.slots.(c') in
             if s.refs = 0 && s.stamp = stamp then
               match s.state with
-              | Ready (_, bytes) ->
+              | Ready (cols, bytes) ->
                   s.state <- Empty;
                   sh.idle_count <- sh.idle_count - 1;
                   sh.idle_bytes <- sh.idle_bytes - bytes;
+                  Array.iter (fun (Column.Any c) -> Column.try_destroy c) cols;
                   Scratch.release sh.scratch bytes
               | Empty | Loading -> ()
           done
@@ -918,8 +919,9 @@ let unshare sh =
       Array.iter
         (fun s ->
           match s.state with
-          | Ready (_, bytes) ->
+          | Ready (cols, bytes) ->
               s.state <- Empty;
+              Array.iter (fun (Column.Any c) -> Column.try_destroy c) cols;
               Scratch.release sh.scratch bytes
           | Empty | Loading -> ())
         sh.slots;

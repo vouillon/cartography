@@ -2397,6 +2397,11 @@ let snap_full_general (st : snap_stats) ~cls ~fill
       }
   end
 
+let snap_arr_0 = [| 0 |]
+let snap_arr_01 = [| 0; 1 |]
+let snap_arr_false = [| false |]
+let snap_arr_none : whole_src option array = [| None |]
+
 let snap_full g (st : snap_stats) ~cls
     ((closed, xs, ys, parts, polygons) as shape : shape) : snapped option =
   let fill = Style.has_fill cls in
@@ -2432,7 +2437,7 @@ let snap_full g (st : snap_stats) ~cls
     else
       Some
         {
-          shape = (false, kx, ky, [| 0; n |], [| 0 |]);
+          shape = (false, kx, ky, [| 0; n |], snap_arr_0);
           src_x = [||];
           src_y = [||];
           flagged = [||];
@@ -2472,11 +2477,11 @@ let snap_full g (st : snap_stats) ~cls
       st.vertices_removed.(cls) <- st.vertices_removed.(cls) + (n_pts - n);
       Some
         {
-          shape = (true, kx, ky, [| 0; n |], [| 0; 1 |]);
+          shape = (true, kx, ky, [| 0; n |], snap_arr_01);
           src_x = [||];
           src_y = [||];
-          flagged = [| false |];
-          whole_src = [| None |];
+          flagged = snap_arr_false;
+          whole_src = snap_arr_none;
         }
     end
     else

@@ -30,6 +30,15 @@ val create :
     keys (known from the query that produces the rows) are recorded without
     verification. *)
 
+val set_budget :
+  writer ->
+  available:(unit -> int) ->
+  reserve:(int -> unit) ->
+  release:(int -> unit) ->
+  unit
+(** Hooks memory-budget accounting and backpressure into an open writer. Must be
+    called before any {!add}. *)
+
 val add : writer -> Column.any array -> unit
 (** Appends rows: one column per declared column, of the declared types and of
     the same length. The declared order and keys are verified (see

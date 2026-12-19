@@ -75,8 +75,10 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
       while not (Queue.is_empty in_flight) do
         let p, n = Queue.pop in_flight in
         in_flight_bytes := !in_flight_bytes - n;
-        (try ignore (Pool.await p : Batch.t list) with _ -> ());
-        Scratch.release scratch n
+        let ob =
+          try snd (Pool.await p : Batch.t list * int) with _ -> 0
+        in
+        Scratch.release scratch (n + ob)
       done);
   (* Once dictionaries differ: one instance on the calling domain. *)
   let sequential = ref None in
@@ -85,9 +87,13 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
     let p, n = Queue.pop in_flight in
     in_flight_bytes := !in_flight_bytes - n;
     let outputs =
-      Fun.protect
-        ~finally:(fun () -> Scratch.release scratch n)
-        (fun () -> Pool.await p)
+      match Pool.await p with
+      | outputs, ob ->
+          Scratch.release scratch (n + ob);
+          outputs
+      | exception e ->
+          Scratch.release scratch n;
+          raise e
     in
     List.iter sink.push outputs
   in
@@ -109,7 +115,11 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
             in
             List.iter op.Sink.push chunk;
             op.finish ();
-            List.rev !out)
+            let res = List.rev !out in
+            let ob = bytes res in
+            if ob > 0 then
+              Scratch.force ~site:"parallel group output" scratch ob;
+            (res, ob))
       in
       Queue.push (task, n) in_flight;
       in_flight_bytes := !in_flight_bytes + n;

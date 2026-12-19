@@ -210,6 +210,25 @@ val body_v2_with :
 (** Like {!body_v2}, using [encode_rice_zigzag] for the anchor and delta Rice
     streams (e.g. a SIMD encoder matching {!Rice32.encode_zigzag}). *)
 
+val body_v2_sub :
+  ?icons:int array ->
+  encode_rice_zigzag:(int array -> int -> string) ->
+  tier:int ->
+  quantum:float ->
+  label array ->
+  point_firsts:int array ->
+  point_counts:int array ->
+  nl:int ->
+  xs:int array ->
+  ys:int array ->
+  np:int ->
+  anchors:int array ->
+  deltas:int array ->
+  string
+(** Like {!body_v2_with}, encoding prefix slices of caller-owned reusable arrays
+    with separate [point_firsts] / [point_counts] arrays to avoid copying
+    {!label} records or allocating per-chunk coordinate scratch. *)
+
 val body_v2 :
   ?icons:int array ->
   tier:int ->
