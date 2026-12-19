@@ -876,7 +876,7 @@ let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes
     | None -> 256
     | Some m ->
         if avg_chunk_bytes <= 0 then 256
-        else max 8 (min 256 (m / max 1 (4 * (d + 1) * avg_chunk_bytes)))
+        else max 8 (min 256 (m / max 1 (2 * (d + 1) * avg_chunk_bytes)))
   in
   let fan_in = max 2 (Option.value max_fan_in ~default:default_fan_in) in
   let nr0 = Array.length runs in

@@ -2838,6 +2838,149 @@ let unit name f =
       f ();
       true)
 
+let zone_map_string_bool_tests () =
+  let d = Engine_core.Dict.create () in
+  let c_rel = Engine_core.Dict.add d "relation" in
+  let c_way = Engine_core.Dict.add d "way" in
+  let c_node = Engine_core.Dict.add d "node" in
+  let def = Table.define "zm_test" in
+  let kind_col = Table.string def "kind" in
+  let flag_col = Table.bool def "flag" in
+  let id_col = Table.int def "id" in
+  let module C = Engine_core.Column in
+  let module T = Engine_core.Type in
+  let mk_chunk vals flags ids =
+    let bk = C.Builder.create ~dict:d T.String in
+    List.iter
+      (function Some s -> C.Builder.add bk s | None -> C.Builder.add_null bk)
+      vals;
+    let bf = C.Builder.create T.Bool in
+    List.iter
+      (function Some b -> C.Builder.add bf b | None -> C.Builder.add_null bf)
+      flags;
+    let bi = C.Builder.create T.Int in
+    List.iter (C.Builder.add bi) ids;
+    [|
+      C.Any (C.Builder.finish bk);
+      C.Any (C.Builder.finish bf);
+      C.Any (C.Builder.finish bi);
+    |]
+  in
+  let chunks =
+    [|
+      mk_chunk [ Some "relation"; Some "relation" ] [ Some true; Some true ]
+        [ 1; 2 ];
+      mk_chunk [ Some "way"; Some "way" ] [ Some false; Some false ] [ 3; 4 ];
+      mk_chunk [ Some "way"; Some "node" ] [ Some true; Some false ] [ 5; 6 ];
+      mk_chunk [ None; None ] [ None; None ] [ 7; 8 ];
+    |]
+  in
+  let reads = Array.make 4 0 in
+  let read c cols =
+    reads.(c) <- reads.(c) + 1;
+    Array.of_list (List.map (fun j -> chunks.(c).(j)) cols)
+  in
+  let zone c col =
+    match (c, col) with
+    | 0, 0 -> Engine_plan.Table.Range (Int64.of_int c_rel, Int64.of_int c_rel)
+    | 1, 0 -> Engine_plan.Table.Range (Int64.of_int c_way, Int64.of_int c_way)
+    | 2, 0 ->
+        Engine_plan.Table.Range
+          (Int64.of_int (min c_way c_node), Int64.of_int (max c_way c_node))
+    | 3, 0 -> Engine_plan.Table.Unknown
+    | 0, 1 -> Engine_plan.Table.Range (1L, 1L)
+    | 1, 1 -> Engine_plan.Table.Range (0L, 0L)
+    | 2, 1 -> Engine_plan.Table.Range (0L, 1L)
+    | 3, 1 -> Engine_plan.Table.No_value
+    | _ -> Engine_plan.Table.Unknown
+  in
+  let tbl =
+    Engine_plan.Table.chunked def ~length:8 ~chunk_rows:2 ~read ~zone ~dict:d
+      ~sorted_by:[] ~unique:[] ()
+  in
+  let run_ids pred =
+    Array.fill reads 0 4 0;
+    let q = Q.scan tbl |> Q.filter pred |> Q.select [ id_col ] in
+    let res = Q.to_table q in
+    ( Table.to_rows res
+      |> List.map (function [ Value.Int x ] -> x | _ -> assert false),
+      Array.copy reads )
+  in
+  let ids1, r1 = run_ids E.(kind_col = string "relation") in
+  assert (ids1 = [ 1; 2 ]);
+  assert (r1.(1) = 0 && r1.(2) = 0);
+  let ids2, r2 = run_ids E.(kind_col = string "absent_value") in
+  assert (ids2 = []);
+  assert (r2 = [| 0; 0; 0; 0 |]);
+  let ids3, r3 = run_ids E.(kind_col <> string "way") in
+  assert (ids3 = [ 1; 2; 6 ]);
+  assert (r3.(1) = 0);
+  let ids4, r4 =
+    run_ids E.(kind_col = string "relation" || kind_col = string "node")
+  in
+  assert (ids4 = [ 1; 2; 6 ]);
+  assert (r4.(1) = 0);
+  let ids5, r5 = run_ids flag_col in
+  assert (ids5 = [ 1; 2; 5 ]);
+  assert (r5.(1) = 0 && r5.(3) = 0);
+  let ids6, r6 = run_ids E.(not flag_col) in
+  assert (ids6 = [ 3; 4; 6 ]);
+  assert (r6.(0) = 0 && r6.(3) = 0)
+
+let fused_window_chunked_tests () =
+  let def = Table.define "fw_in" in
+  let k = Table.int def "k" in
+  let seq = Table.int def "seq" in
+  let v = Table.int def "v" in
+  let ks = ref [] and seqs = ref [] and vs = ref [] in
+  for g = 0 to 199 do
+    let m = 2 + (g mod 13) in
+    for s = 0 to m - 1 do
+      ks := g :: !ks;
+      seqs := s :: !seqs;
+      vs := ((g * 31) + (s * 7)) mod 17 :: !vs
+    done
+  done;
+  let tbl =
+    Table.build ~sorted_by:[ k; seq ] ~unique:[ k; seq ] def
+      [
+        Table.values k (List.rev !ks);
+        Table.values seq (List.rev !seqs);
+        Table.values v (List.rev !vs);
+      ]
+  in
+  let q =
+    Q.scan tbl
+    |> Q.window ~within:[ k ] ~order_by:[ seq ]
+         [ Win.is_first; Win.is_last; Win.lead v |> as_ "next_v" ]
+    |> Q.with_column "cut"
+         E.(col "is_first" || col "is_last" || v >= int 10)
+    |> Q.window ~within:[ k ] ~order_by:[ seq ]
+         [ Win.running_count (col "cut") |> as_ "piece" ]
+    |> Q.filter E.(v > int 1)
+    |> Q.select
+         [
+           k;
+           seq;
+           v;
+           col "piece";
+           E.(coalesce (col "next_v") (int (-1))) |> as_ "nv";
+         ]
+  in
+  Config.set_domains 1;
+  let expected = Table.to_rows (Q.to_table q) in
+  let prev_cr = Engine_exec.Settings.chunk_rows () in
+  Engine_exec.Settings.set_chunk_rows 64;
+  Config.set_domains 4;
+  let actual =
+    Fun.protect
+      ~finally:(fun () ->
+        Config.set_domains 1;
+        Engine_exec.Settings.set_chunk_rows prev_cr)
+      (fun () -> Table.to_rows (Q.to_table q))
+  in
+  assert (expected = actual)
+
 (* ENGINE_TEST_ONLY=substring runs only the tests whose name contains it. Every test
    draws from its own copy of the seeded state, so a test run alone with [--seed s]
    sees the same cases as in the whole suite. *)
@@ -2903,4 +3046,8 @@ let () =
            empty_right_no_spill_tests;
          unit "union and udf_record: API" union_api_tests;
          unit "flat_map and unnest: API" flat_map_api_tests;
+         unit "zone maps: string codes and bools prune chunks"
+           zone_map_string_bool_tests;
+         unit "parallel: fused window->project->window->filter->project"
+           fused_window_chunked_tests;
        ]

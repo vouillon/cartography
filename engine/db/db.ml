@@ -155,16 +155,22 @@ let table ?def db name =
     Array.of_list
       (List.map (fun p -> Table_file.read_column tf i order.(p)) columns)
   in
-  (* Zone maps of int columns (those of other types are not used). *)
+  (* Zone maps of int, bool, and string (code-range) columns. For string columns,
+     older tables without recorded string zones have [None] -> [Unknown]. *)
   let zone i p =
     match snd stored.(order.(p)) with
-    | Type.Any Type.Int -> (
+    | Type.Any Type.Int | Type.Any Type.Bool -> (
         match Table_file.zone tf i order.(p) with
         | Some (mn, mx) -> Table.Range (mn, mx)
         | None -> Table.No_value)
+    | Type.Any Type.String -> (
+        match Table_file.zone tf i order.(p) with
+        | Some (mn, mx) -> Table.Range (mn, mx)
+        | None -> Table.Unknown)
     | _ -> Table.Unknown
   in
   Table.chunked def ~length:m.rows ~chunk_rows:m.row_group_size ~read ~zone
+    ~dict:(dict db)
     ~scratch:(Filename.concat db.path ".tmp")
     ~sorted_by:(List.map declared_position m.sorted_by)
     ~unique:(List.map (List.map declared_position) m.unique)

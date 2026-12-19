@@ -24,6 +24,7 @@ type t = {
   length : int;
   sorted_by : int list;
   unique : int list list;
+  dict : Dict.t option;
   scratch : string option;
 }
 
@@ -215,6 +216,7 @@ let build ?(sorted_by = Exprs.[]) ?(unique = Exprs.[]) def values =
       length;
       sorted_by;
       unique;
+      dict = None;
       scratch = None;
     }
   in
@@ -236,6 +238,7 @@ let of_columns def columns ~sorted_by ~unique =
     length;
     sorted_by;
     unique;
+    dict = None;
     scratch = None;
   }
 
@@ -258,11 +261,12 @@ let make ?(sorted_by = []) ?(unique = []) ~name columns =
     length;
     sorted_by;
     unique;
+    dict = None;
     scratch = None;
   }
 
-let chunked def ~length ~chunk_rows ~read ?(zone = fun _ _ -> Unknown) ?scratch
-    ~sorted_by ~unique () =
+let chunked def ~length ~chunk_rows ~read ?(zone = fun _ _ -> Unknown) ?dict
+    ?scratch ~sorted_by ~unique () =
   if chunk_rows < 1 then invalid_arg "Table.chunked: chunk_rows";
   let count = (length + chunk_rows - 1) / chunk_rows in
   let starts = Array.init (count + 1) (fun i -> min length (i * chunk_rows)) in
@@ -273,6 +277,7 @@ let chunked def ~length ~chunk_rows ~read ?(zone = fun _ _ -> Unknown) ?scratch
     length;
     sorted_by;
     unique;
+    dict;
     scratch;
   }
 
@@ -290,6 +295,7 @@ let column_names t = Array.to_list (Array.map fst t.schema)
 let schema t = t.schema
 let sorted_by t = t.sorted_by
 let unique t = t.unique
+let dict t = t.dict
 let scratch t = t.scratch
 
 (* Chunk boundaries, reader and zones, of any table (an in-memory one is a single

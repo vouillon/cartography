@@ -103,6 +103,7 @@ val chunked :
   chunk_rows:int ->
   read:(int -> int list -> Column.any array) ->
   ?zone:(int -> int -> zone) ->
+  ?dict:Dict.t ->
   ?scratch:string ->
   sorted_by:int list ->
   unique:int list list ->
@@ -150,6 +151,10 @@ val chunk_start : t -> int -> int
 
 val zone : t -> chunk:int -> column:int -> zone
 (** {!Unknown} for in-memory tables. *)
+
+val dict : t -> Dict.t option
+(** Shared dictionary backing string columns of a stored table (for string-code
+    zone-map pruning), if any. *)
 
 val slice : t -> (int * int) list -> t
 (** [slice t [ (a1, b1); (a2, b2); ... ]]: the rows [\[a1, b1)], then

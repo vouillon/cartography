@@ -342,8 +342,7 @@ let rec encode_col : type a.
         encode_bits w x ~len:rows;
         None
     | Column.Strings { codes; _ } ->
-        ignore (encode_ints32 ~fast w codes ~pos:0 ~len:rows);
-        None
+        encode_ints32 ~fast w codes ~pos:0 ~len:rows
     | Column.Lists { offsets; values } ->
         let sc = Domain.DLS.get encode_dls in
         let lengths =
@@ -455,7 +454,28 @@ let zone (type a) (c : a Column.t) =
           done;
           Some (Int64.bits_of_float !mn, Int64.bits_of_float !mx)
         end
-    | (Column.Strings _ | Column.Lists _), _ -> None
+    | Column.Strings { codes; _ }, None ->
+        let mn, mx = C.min_max_i32 codes ~pos:0 ~len:n in
+        Some (Int64.of_int32 mn, Int64.of_int32 mx)
+    | Column.Strings { codes; _ }, Some v ->
+        let i = ref 0 in
+        while !i < n && A.unsafe_get v !i = 0 do
+          incr i
+        done;
+        if !i = n then None
+        else begin
+          let first = Int32.to_int (A.unsafe_get codes !i) in
+          let mn = ref first and mx = ref first in
+          for j = !i + 1 to n - 1 do
+            if A.unsafe_get v j <> 0 then begin
+              let u = Int32.to_int (A.unsafe_get codes j) in
+              if u < !mn then mn := u;
+              if u > !mx then mx := u
+            end
+          done;
+          Some (Int64.of_int !mn, Int64.of_int !mx)
+        end
+    | Column.Lists _, _ -> None
 
 let encode_with_stats : type a.
     ?fast:bool -> Words.t -> a Column.t -> int * (int64 * int64) option =
@@ -467,7 +487,7 @@ let encode_with_stats : type a.
       if nulls = 0 && Option.is_some int_mm then int_mm
       else
         match Column.data c with
-        | Column.Strings _ | Column.Lists _ -> None
+        | Column.Lists _ -> None
         | _ -> zone c
     in
     (nulls, z)

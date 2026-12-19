@@ -113,8 +113,14 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
       in
       Queue.push (task, n) in_flight;
       in_flight_bytes := !in_flight_bytes + n;
-      let max_in_flight = max 2 (2 * Pool.domains ()) in
-      let mem_cap = max (1024 * 1024) (Budget.available () / 4) in
+      let d = Pool.domains () in
+      let max_in_flight = max 2 (2 * d) in
+      let mem_floor =
+        match Settings.memory () with
+        | Some m -> max (1 lsl 20) (min (m / 12) (d * (2 lsl 20)))
+        | None -> max_int
+      in
+      let mem_cap = max mem_floor (Budget.available () / 3) in
       while
         Queue.length in_flight > max_in_flight
         || (Queue.length in_flight > 1 && !in_flight_bytes > mem_cap)

@@ -1386,9 +1386,16 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
     if !ok then Some (!sum + Array.length right_types) else None
   in
   (match (Store.table_key_zone build right_key, fixed_bytes) with
-  | Some zone_of, Some row_bytes ->
-      (* Stored table with fixed-width columns: read partition boundaries from column-file
-         zone maps without decoding any page from disk. *)
+  | Some zone_of, Some est_row_bytes ->
+      (* Stored table with fixed-width columns: sample chunk 0 once for exact decoded
+         width (e.g. Ints32 coordinates without validity), then read partition boundaries
+         from column-file zone maps without decoding further pages from disk. *)
+      let row_bytes =
+        if chunks > 0 && chunk_lens.(0) > 0 then
+          let c0 = Store.read build 0 in
+          max 1 ((Store.columns_bytes c0 + chunk_lens.(0) - 1) / chunk_lens.(0))
+        else est_row_bytes
+      in
       let prev_all_null = ref true in
       for c = 0 to chunks - 1 do
         sizes.(c) <- chunk_lens.(c) * (row_bytes + Key_index.bytes_per_row);
@@ -1432,9 +1439,16 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
   let total_build = Array.fold_left ( + ) 0 sizes in
   let max_parts = 256 in
   let target_by_d = max 1 (budget * 2 / (5 * d)) in
+  (* Aim for at least ~2 * d partitions when partitioning so LPT scheduling avoids
+     single-wave tail stragglers across domains while staying below [max_parts]. *)
+  let target_bal =
+    if d > 1 && total_build > target_by_d then
+      min target_by_d (max (8 lsl 20) (total_build / (2 * d)))
+    else target_by_d
+  in
   let target_by_cap = (total_build + max_parts - 1) / max_parts in
   let target =
-    max 1 (min (max 1 (budget / 2)) (max target_by_d target_by_cap))
+    max 1 (min (max 1 (budget / 2)) (max target_bal target_by_cap))
   in
   (* Keep every partition well below Key_index's 2^31 - 1 row-index ceiling even on
      high-RAM Planet servers. *)
@@ -1477,11 +1491,12 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
   let part_builders = Array.make parts None in
   let pending_rows = Array.make parts 0 in
   let part_rows = Array.init parts (fun _ -> Ivec.create ()) in
-  let builder_cap =
-    max 256
-      (min batch_size
-         (max 256 (budget / max 1 (16 * parts * 8 * Array.length probe_types))))
+  let probe_row_bytes = max 8 (8 * Array.length probe_types) in
+  let probe_flush_rows =
+    max batch_size
+      (min 65_536 (budget / max 1 (16 * parts * probe_row_bytes)))
   in
+  let builder_cap = max 256 (min batch_size probe_flush_rows) in
   let get_builders p (cols : Column.any array) =
     match Array.unsafe_get part_builders p with
     | Some bs -> bs
@@ -1614,7 +1629,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
               done;
               let nr = Array.unsafe_get pending_rows p + cnt in
               Array.unsafe_set pending_rows p nr;
-              if nr >= batch_size then flush p
+              if nr >= probe_flush_rows then flush p
             end
           done)
     end
@@ -1693,7 +1708,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
             done;
             let nr = Array.unsafe_get pending_rows p + iv.n in
             Array.unsafe_set pending_rows p nr;
-            if nr >= batch_size then flush p
+            if nr >= probe_flush_rows then flush p
           end
         done
       end
@@ -1721,7 +1736,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
       else
         let merge_fan_in = min parts max_parts in
         min Store.disk_chunk_bytes
-          (max (128 lsl 10) (budget / (4 * (d + 1) * merge_fan_in)))
+          (max (128 lsl 10) (budget / (2 * (d + 1) * merge_fan_in)))
     in
     let conc_lock = Mutex.create ()
     and conc_cond = Condition.create ()
@@ -1759,9 +1774,17 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
           Engine_pool.Pool.iter ~n:parts (fun p -> Store.spill probes.(p));
         Engine_pool.Pool.iter ~n:parts (fun p ->
             ignore (Store.chunk_count probes.(p) : int));
-        (* Partitions are independent: joined by tasks of the domain pool, gated to at most
-           [max_conc] concurrent active partitions when partitions were capped at 256. *)
-        Engine_pool.Pool.iter ~n:parts (fun p ->
+        (* Partitions are independent: schedule largest probe partitions first (LPT) so
+           heavy partitions do not become tail stragglers, gated to at most [max_conc]
+           concurrent active partitions when partitions were capped at 256. *)
+        let part_order = Array.init parts Fun.id in
+        Array.sort
+          (fun a b ->
+            let c = Int.compare (Store.length probes.(b)) (Store.length probes.(a)) in
+            if c <> 0 then c else Int.compare a b)
+          part_order;
+        Engine_pool.Pool.iter ~n:parts (fun idx ->
+            let p = Array.unsafe_get part_order idx in
             if Store.length probes.(p) > 0 then
               with_part_slot (fun () ->
                   let stop = if p + 1 < parts then cuts.(p + 1) else chunks in

@@ -36,18 +36,13 @@ let scan ?keep ~batch_size table columns sink =
 
 (* ---- Zone maps ----
 
-   A filter right above a scan skips the chunks where one of the conjuncts of its
-   condition, of the form [column op constant] on an int column, is false for every
-   value in the chunk's [min, max] range (or where the column is all null, since a
-   comparison with null is never true). The filter still runs on the chunks kept. *)
-
-let rec conjuncts (e : bool Rexpr.t) =
-  match e with Rexpr.And (a, b) -> conjuncts a @ conjuncts b | e -> [ e ]
+   A filter right above a scan skips the chunks where its condition cannot hold for any
+   row in the chunk, using per-chunk min/max ranges for int, bool, and (code-range) string
+   columns, or [No_value] for all-null chunks. The filter still runs on the chunks kept. *)
 
 let flip (c : Expr.cmp) : Expr.cmp =
   match c with Lt -> Gt | Le -> Ge | Gt -> Lt | Ge -> Le | Eq -> Eq | Ne -> Ne
 
-(* [(position in the scan's output, op, constant)]. *)
 let int_input : type a. a Rexpr.t -> int option = function
   | Rexpr.Input (Type.Int, i) -> Some i
   | _ -> None
@@ -56,13 +51,12 @@ let int_const : type a. a Rexpr.t -> int option = function
   | Rexpr.Const (Type.Int, c) -> Some (c : int)
   | _ -> None
 
-let int_bound (e : bool Rexpr.t) =
-  match e with
-  | Rexpr.Compare (cmp, a, b) -> (
-      match (int_input a, int_const b, int_const a, int_input b) with
-      | Some i, Some c, _, _ -> Some (i, cmp, c)
-      | _, _, Some c, Some i -> Some (i, flip cmp, c)
-      | _ -> None)
+let str_input : type a. a Rexpr.t -> int option = function
+  | Rexpr.Input (Type.String, i) -> Some i
+  | _ -> None
+
+let str_const : type a. a Rexpr.t -> string option = function
+  | Rexpr.Const (Type.String, s) -> Some (s : string)
   | _ -> None
 
 let may_hold (cmp : Expr.cmp) (c : int) ((mn : int), (mx : int)) =
@@ -74,21 +68,107 @@ let may_hold (cmp : Expr.cmp) (c : int) ((mn : int), (mx : int)) =
   | Gt -> mx > c
   | Ge -> mx >= c
 
+type zone_pred =
+  | Z_true
+  | Z_false
+  | Z_int of int * Expr.cmp * int
+  | Z_str_eq of int * int
+  | Z_str_ne of int * int
+  | Z_bool of int * bool
+  | Z_and of zone_pred * zone_pred
+  | Z_or of zone_pred * zone_pred
+
+let rec compile_zone_pred dict (e : bool Rexpr.t) =
+  match e with
+  | Rexpr.And (a, b) -> (
+      match (compile_zone_pred dict a, compile_zone_pred dict b) with
+      | Z_false, _ | _, Z_false -> Z_false
+      | Z_true, p | p, Z_true -> p
+      | pa, pb -> Z_and (pa, pb))
+  | Rexpr.Or (a, b) -> (
+      match (compile_zone_pred dict a, compile_zone_pred dict b) with
+      | Z_true, _ | _, Z_true -> Z_true
+      | Z_false, p | p, Z_false -> p
+      | pa, pb -> Z_or (pa, pb))
+  | Rexpr.Input (Type.Bool, i) -> Z_bool (i, true)
+  | Rexpr.Not (Rexpr.Input (Type.Bool, i)) -> Z_bool (i, false)
+  | Rexpr.Compare (cmp, a, b) -> (
+      match (int_input a, int_const b, int_const a, int_input b) with
+      | Some i, Some c, _, _ -> Z_int (i, cmp, c)
+      | _, _, Some c, Some i -> Z_int (i, flip cmp, c)
+      | _ -> (
+          match (dict, cmp) with
+          | Some d, (Expr.Eq | Expr.Ne) -> (
+              let sc =
+                match (str_input a, str_const b, str_const a, str_input b) with
+                | Some i, Some s, _, _ -> Some (i, s)
+                | _, _, Some s, Some i -> Some (i, s)
+                | _ -> None
+              in
+              match sc with
+              | None -> Z_true
+              | Some (i, s) -> (
+                  match (Dict.find d s, cmp) with
+                  | None, Expr.Eq -> Z_false
+                  | None, Expr.Ne -> Z_true
+                  | Some code, Expr.Eq -> Z_str_eq (i, code)
+                  | Some code, Expr.Ne -> Z_str_ne (i, code)
+                  | _ -> Z_true))
+          | _ -> Z_true))
+  | _ -> Z_true
+
+let rec eval_zone_pred table columns chunk = function
+  | Z_true -> true
+  | Z_false -> false
+  | Z_int (i, cmp, c) -> (
+      match Table.zone table ~chunk ~column:columns.(i) with
+      | Table.Unknown -> true
+      | Table.No_value -> false
+      | Table.Range (mn, mx) ->
+          may_hold cmp c (Int64.to_int mn, Int64.to_int mx))
+  | Z_str_eq (i, code) -> (
+      match Table.zone table ~chunk ~column:columns.(i) with
+      | Table.Unknown -> true
+      | Table.No_value -> false
+      | Table.Range (mn, mx) ->
+          let mn = Int64.to_int mn and mx = Int64.to_int mx in
+          mn <= code && code <= mx)
+  | Z_str_ne (i, code) -> (
+      match Table.zone table ~chunk ~column:columns.(i) with
+      | Table.Unknown -> true
+      | Table.No_value -> false
+      | Table.Range (mn, mx) ->
+          let mn = Int64.to_int mn and mx = Int64.to_int mx in
+          not (mn = code && mx = code))
+  | Z_bool (i, want) -> (
+      match Table.zone table ~chunk ~column:columns.(i) with
+      | Table.Unknown -> true
+      | Table.No_value -> false
+      | Table.Range (mn, mx) ->
+          if want then Int64.compare mx 0L <> 0 else Int64.compare mn 0L = 0)
+  | Z_and (a, b) ->
+      eval_zone_pred table columns chunk a
+      && eval_zone_pred table columns chunk b
+  | Z_or (a, b) ->
+      eval_zone_pred table columns chunk a
+      || eval_zone_pred table columns chunk b
+
 let zone_filter table columns preds =
   let columns = Array.of_list columns in
-  match List.filter_map int_bound (List.concat_map conjuncts preds) with
-  | [] -> None
-  | bounds ->
-      Some
-        (fun chunk ->
-          List.for_all
-            (fun (i, cmp, c) ->
-              match Table.zone table ~chunk ~column:columns.(i) with
-              | Table.Unknown -> true
-              | Table.No_value -> false
-              | Table.Range (mn, mx) ->
-                  may_hold cmp c (Int64.to_int mn, Int64.to_int mx))
-            bounds)
+  let dict = Table.dict table in
+  let compiled =
+    List.fold_left
+      (fun acc e ->
+        match (acc, compile_zone_pred dict e) with
+        | Z_false, _ | _, Z_false -> Z_false
+        | Z_true, p | p, Z_true -> p
+        | a, b -> Z_and (a, b))
+      Z_true preds
+  in
+  match compiled with
+  | Z_true -> None
+  | Z_false -> Some (fun _ -> false)
+  | pred -> Some (fun chunk -> eval_zone_pred table columns chunk pred)
 
 (* A chain of filters over a scan: the scan and the conditions, outermost first. *)
 let rec filtered_scan (p : Physical.t) =
@@ -171,6 +251,7 @@ let chain ~batch_size ops (sink : Sink.t) =
           { name; inputs; passthrough; outputs; origin; kept; ordinal; f } ->
           Flat_map_op.flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept
             ~ordinal ~name ~origin f sink
+      | Physical.Window { within; funcs; _ } -> Window_op.window within funcs sink
       | _ -> invalid_arg "Exec.chain")
     ops sink
 
@@ -196,7 +277,7 @@ let parallel_chunks ?(finish_piece = false) ~batch_size ~scratch ~preds table
         if !est_chunk = 0 then 1
         else
           let avail = Budget.available () in
-          let allowance = max (m / 16) (min (m / 3) (avail / 2)) in
+          let allowance = max (m / 12) (min (m / 3) (avail / 2)) in
           max 1 (min budget_max_window (allowance / !est_chunk))
   in
   Engine_pool.Pool.map_ordered ~n:(Array.length chunks) ~window_fn
@@ -463,6 +544,83 @@ let fits_in_memory scratch store =
      && (not (Store.spilled store))
      && Scratch.try_reserve scratch (Key_index.bytes_per_row * rows)
 
+(* Fusable chain of streaming operators (plus any subsequent [Window] on the exact same
+   partition keys) sitting directly above a partitioned [Group_by] or [Window]: running
+   the entire chain inside one {!Chunked.sink} worker task eliminates intermediate chunk
+   cuts and moves post-group/post-window projections and filters off the coordinator. *)
+type chunked_base =
+  | C_group of {
+      keys : int list;
+      aggs : Rexpr.any_agg array;
+      input : Physical.t;
+    }
+  | C_window of {
+      within : int list;
+      funcs : Rexpr.any_win array;
+      input : Physical.t;
+    }
+
+let map_keys_back_one (op : Physical.op) (in_width : int) (ks : int list) =
+  let rec go acc = function
+    | [] -> Some (List.rev acc)
+    | k :: rest -> (
+        match op with
+        | Physical.Filter _ -> go (k :: acc) rest
+        | Physical.Project exprs -> (
+            if k < 0 || k >= Array.length exprs then None
+            else
+              match exprs.(k) with
+              | Rexpr.Any (Rexpr.Input (_, src)) -> go (src :: acc) rest
+              | _ -> None)
+        | Physical.Flat_map { passthrough; _ } ->
+            if k < 0 || k >= List.length passthrough then None
+            else go (List.nth passthrough k :: acc) rest
+        | Physical.Window _ ->
+            if k < 0 || k >= in_width then None else go (k :: acc) rest
+        | _ -> None)
+  in
+  go [] ks
+
+let rec map_keys_back (ops : (Physical.op * int) list) ks =
+  match ops with
+  | [] -> Some ks
+  | (op, in_width) :: rest -> (
+      match map_keys_back_one op in_width ks with
+      | None -> None
+      | Some ks' -> map_keys_back rest ks')
+
+let rec peel_chunked (p : Physical.t) :
+    (chunked_base * (Physical.op * int) list) option =
+  match (p.op, p.inputs) with
+  | (Physical.Filter _ | Physical.Project _ | Physical.Flat_map _), [ input ] -> (
+      match peel_chunked input with
+      | Some (base, ops) -> Some (base, (p.op, Array.length input.schema) :: ops)
+      | None -> None)
+  | Physical.Window { within; funcs; _ }, [ input ]
+    when not (List.is_empty within) -> (
+      match peel_chunked input with
+      | Some ((C_window w_base as base), ops) -> (
+          let w_in_width = Array.length w_base.input.schema in
+          match
+            map_keys_back (ops @ [ (Physical.Window { within = w_base.within; funcs = w_base.funcs; order_by = [] }, w_in_width) ]) within
+          with
+          | Some ks when List.equal Int.equal ks w_base.within ->
+              Some (base, (p.op, Array.length input.schema) :: ops)
+          | _ -> Some (C_window { within; funcs; input }, []))
+      | _ -> Some (C_window { within; funcs; input }, []))
+  | Physical.Group_by { keys; aggs }, [ input ] when not (List.is_empty keys) ->
+      let is_hash_agg =
+        match input with
+        | { op = Physical.Sort sort_keys; schema = sort_schema; _ } ->
+            Group_op.can_hash_agg sort_schema keys sort_keys aggs
+        | _ -> false
+      in
+      if is_hash_agg then None else Some (C_group { keys; aggs; input }, [])
+  | _ -> None
+
+let has_string_ty (Type.Any ty) =
+  match ty with Type.String | Type.List Type.String -> true | _ -> false
+
 let rec run_ctx ctx (p : Physical.t) sink =
   let batch_size = ctx.batch_size in
   match (p.op, p.inputs) with
@@ -474,6 +632,60 @@ let rec run_ctx ctx (p : Physical.t) sink =
       if Table.chunk_count table > 1 then
         parallel_scan ~batch_size ~scratch:ctx.scratch table columns ops sink
       else run_sequential ctx p sink
+  | ( ( Physical.Filter _ | Physical.Project _ | Physical.Flat_map _
+      | Physical.Window _ ),
+      _ )
+    when Engine_pool.Pool.parallel () && Option.is_some (peel_chunked p) -> (
+      let base, ops_rev = Option.get (peel_chunked p) in
+      let ops = List.rev_map fst ops_rev in
+      let has_extra_window =
+        List.exists (function Physical.Window _ -> true | _ -> false) ops
+      in
+      match base with
+      | C_group { keys; aggs; input } ->
+          let columns =
+            keys
+            @ List.concat_map
+                (fun (Rexpr.Any_agg a) ->
+                  match a with
+                  | Rexpr.Min _ | Rexpr.Max _ | Rexpr.First _ | Rexpr.Last _
+                  | Rexpr.List _ ->
+                      Rexpr.agg_inputs a
+                  | _ -> [])
+                (Array.to_list aggs)
+          in
+          let make ~prime sink =
+            let sink = chain ~batch_size ops sink in
+            Group_op.group_by ~scratch:ctx.scratch ?prime ~batch_size
+              input.schema keys aggs sink
+          in
+          run_ctx ctx input
+            (Chunked.sink ~scratch:ctx.scratch ~keys ~columns ~make sink)
+      | C_window { within; funcs; input } ->
+          let columns =
+            if has_extra_window then
+              within
+              @ List.filter_map
+                  (fun i ->
+                    if has_string_ty input.schema.(i).Schema.ty then Some i
+                    else None)
+                  (List.init (Array.length input.schema) Fun.id)
+            else
+              within
+              @ List.concat_map
+                  (fun (Rexpr.Any_win w) ->
+                    match w with
+                    | Rexpr.Lag _ | Rexpr.Lead _ -> Rexpr.win_inputs w
+                    | _ -> [])
+                  (Array.to_list funcs)
+          in
+          let make ~prime:_ sink =
+            let sink = chain ~batch_size ops sink in
+            Window_op.window within funcs sink
+          in
+          run_ctx ctx input
+            (Chunked.sink ~scratch:ctx.scratch ~keys:within ~columns ~make sink)
+      )
   | ( ( Physical.Filter _ | Physical.Project _ | Physical.Flat_map _
       | Physical.Merge_join _ | Physical.Lookup_join _ ),
       _ )
