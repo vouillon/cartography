@@ -216,7 +216,8 @@ let line_class cls =
   | "primary" | "primary_link" -> Some (index "road_primary")
   | "secondary" | "secondary_link" -> Some (index "road_secondary")
   | "tertiary" | "tertiary_link" -> Some (index "road_tertiary")
-  | "minor" | "minor_unpaved" | "minor_private" | "living_street" ->
+  | "minor" | "minor_unpaved" | "minor_private" | "living_street"
+  | "cyclestreet" ->
       Some (index "road_minor")
   | "track" | "track_paved" | "cycleway" | "cycle_path" | "ford" ->
       Some (index "road_track")

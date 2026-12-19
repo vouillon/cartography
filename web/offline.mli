@@ -76,6 +76,7 @@ val add_shell_urls : Js.Unsafe.any -> unit
     the page's, or at once if those already were. *)
 
 val install_regions :
+  ?container:Js_of_ocaml.Dom.node Js_of_ocaml.Js.t ->
   cam:Camera.t ->
   map_url:string ->
   data_url:string ->

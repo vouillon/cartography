@@ -22,6 +22,7 @@ let layered_names =
     "minor_unpaved";
     "minor_private";
     "living_street";
+    "cyclestreet";
     "pedestrian";
     "construction";
     "service";
@@ -59,6 +60,7 @@ let directed_names =
     "minor_unpaved";
     "minor_private";
     "living_street";
+    "cyclestreet";
     "pedestrian";
     "service";
     "service_private";

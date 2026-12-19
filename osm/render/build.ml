@@ -16,16 +16,116 @@ type tables = {
   points : Table.t;
 }
 
+module Int_tbl = Hashtbl.Make (Int)
+
+type route_cache = { tbl : Table.t; flags : int Int_tbl.t Lazy.t }
+
+let last_routes : route_cache option Atomic.t = Atomic.make None
+
+let compute_route_flags db =
+  let way_flags = Int_tbl.create 4096 in
+  let module RT = Osm_base.Rel_tags in
+  let module RM = Osm_base.Rel_members in
+  if Db.mem db RT.path && Db.mem db RM.path then begin
+    let rel_bits = Int_tbl.create 1024 in
+    Q.scan (RT.table db)
+    |> Q.select [ RT.rel; RT.key; RT.value ]
+    |> Q.iter_batches (fun b ->
+        let n = Batch.length b in
+        let rel_c = Slice.Int.of_slice (Batch.column b RT.rel) in
+        let kc = Slice.String_codes.of_slice (Batch.column b RT.key) in
+        let vc = Slice.String_codes.of_slice (Batch.column b RT.value) in
+        let k_type = Slice.String_codes.find_code kc "type"
+        and k_route = Slice.String_codes.find_code kc "route"
+        and k_state = Slice.String_codes.find_code kc "state" in
+        let v_route = Slice.String_codes.find_code vc "route"
+        and v_bicycle = Slice.String_codes.find_code vc "bicycle"
+        and v_mtb = Slice.String_codes.find_code vc "mtb"
+        and v_hiking = Slice.String_codes.find_code vc "hiking"
+        and v_foot = Slice.String_codes.find_code vc "foot"
+        and v_proposed = Slice.String_codes.find_code vc "proposed" in
+        for i = 0 to n - 1 do
+          let k = Slice.String_codes.code kc i in
+          let bit =
+            if k >= 0 && k = k_type then
+              if v_route >= 0 && Slice.String_codes.code vc i = v_route then 1
+              else 0
+            else if k >= 0 && k = k_route then
+              let v = Slice.String_codes.code vc i in
+              if (v_bicycle >= 0 && v = v_bicycle) || (v_mtb >= 0 && v = v_mtb)
+              then 2
+              else if
+                (v_hiking >= 0 && v = v_hiking) || (v_foot >= 0 && v = v_foot)
+              then 4
+              else 0
+            else if k >= 0 && k = k_state then
+              if v_proposed >= 0 && Slice.String_codes.code vc i = v_proposed
+              then 8
+              else 0
+            else 0
+          in
+          if bit <> 0 then
+            let r = Slice.Int.get rel_c i in
+            let prev = Option.value (Int_tbl.find_opt rel_bits r) ~default:0 in
+            Int_tbl.replace rel_bits r (prev lor bit)
+        done);
+    let rel_route = Int_tbl.create 512 in
+    Int_tbl.iter
+      (fun r bits ->
+        if bits land 1 <> 0 && bits land 8 = 0 then
+          let f =
+            (if bits land 2 <> 0 then 1 else 0)
+            lor if bits land 4 <> 0 then 2 else 0
+          in
+          if f <> 0 then Int_tbl.replace rel_route r f)
+      rel_bits;
+    if Int_tbl.length rel_route > 0 then
+      Q.scan (RM.table db)
+      |> Q.select [ RM.rel; RM.member_type; RM.member ]
+      |> Q.iter_batches (fun b ->
+          let n = Batch.length b in
+          let rel_c = Slice.Int.of_slice (Batch.column b RM.rel) in
+          let mt_c =
+            Slice.String_codes.of_slice (Batch.column b RM.member_type)
+          in
+          let mem_c = Slice.Int.of_slice (Batch.column b RM.member) in
+          let v_way = Slice.String_codes.find_code mt_c "way" in
+          if v_way >= 0 then
+            for i = 0 to n - 1 do
+              if Slice.String_codes.code mt_c i = v_way then
+                match Int_tbl.find_opt rel_route (Slice.Int.get rel_c i) with
+                | None -> ()
+                | Some f ->
+                    let w = Slice.Int.get mem_c i in
+                    let prev =
+                      Option.value (Int_tbl.find_opt way_flags w) ~default:0
+                    in
+                    Int_tbl.replace way_flags w (prev lor f)
+            done)
+  end;
+  way_flags
+
+let route_flags (t : tables) =
+  match Atomic.get last_routes with
+  | Some c when c.tbl == t.lines ->
+      let tbl = Lazy.force c.flags in
+      if Int_tbl.length tbl = 0 then fun _ -> 0
+      else fun w -> Option.value (Int_tbl.find_opt tbl w) ~default:0
+  | _ -> fun _ -> 0
+
 let tables_of_db db =
   let sea =
     if Db.mem db F.Sea.path then F.Sea.table db
     else
       Q.to_table ~def:F.Sea.def (Q.scan (P.table db) |> Q.filter (E.bool false))
   in
+  let lines = L.table db in
+  Atomic.set last_routes
+    (Some { tbl = lines; flags = lazy (compute_route_flags db) });
   {
     points = F.Points.table db;
     polygons = P.table db;
-    lines = L.table db;
+    lines;
     coastlines = C.table db;
     sea;
   }

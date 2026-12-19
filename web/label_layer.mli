@@ -309,3 +309,16 @@ val placed : t -> Camera.t -> Js_of_ocaml.Js.Unsafe.any
     layout: near the view): [[text, class name, x, y, line]] with [x, y] the CSS
     pixel of the text's centre in the current view (possibly outside it); for a
     point of interest, of its icon's centre (its text may be empty). *)
+
+type picked = {
+  text : string;
+  style : string;
+  x : float;
+  y : float;
+  is_poi : bool;
+}
+
+val pick : t -> Camera.t -> float * float -> picked option
+(** [pick t cam (sx, sy)]: finds the drawn POI or label whose screen box
+    contains [(sx, sy)] (with touch-friendly padding), preferring POIs and the
+    closest centre. *)

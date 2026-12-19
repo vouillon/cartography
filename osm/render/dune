@@ -10,6 +10,7 @@
   engine_buffer
   engine_kernels
   engine_pool
+  osm_base
   osm_geometry
   spatial
   spatial_geom

@@ -3,7 +3,7 @@
     Switching themes never alters chunk geometry, dashed-line masks, or
     offset-ring masks, so already-uploaded GPU chunks are reused as-is. *)
 
-type t = General | Outdoor | Cycling
+type t = General | Outdoor | Cycling | Dark
 
 val all : t list
 val of_string : string -> t option
@@ -27,3 +27,13 @@ val label_zoom : t -> string -> float -> float
 (** [label_zoom theme style_name min_zoom]: themed minimum zoom for a label or
     POI style class (e.g. ["poi_peak"], ["poi_bicycle_shop"]). Identity for
     {!General}. *)
+
+val label_colours :
+  t ->
+  string ->
+  colour:Map_pack.colour ->
+  halo:Map_pack.colour ->
+  Map_pack.colour * Map_pack.colour
+(** [label_colours theme style_name ~colour ~halo]: themed text/icon fill and
+    halo colours. Identity for light themes; lifts dark inks and darkens halos
+    for {!Dark}. *)

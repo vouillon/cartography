@@ -235,6 +235,8 @@ type t = {
   multi_draw : multi_draw option;
   patterns : bool;  (** Pattern layers drawn (else left out). *)
   offsets : bool;  (** Strokes beside their line drawn (else left out). *)
+  shadows : bool;  (** Subtle 2.5D building drop-shadows at high zoom. *)
+  mutable theme : Map_theme.t;
   pattern_band : float;  (** {!Map_format.Pattern.steps}'s crossfade band. *)
   line : Line_program.t;
   vao : WebGL2.vertexArrayObject Js.t;
@@ -326,7 +328,8 @@ let next_renderer_id = ref 0
 
 let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     ?(patterns = true) ?(pattern_band = Pattern.default_band) ?(offsets = true)
-    ?(depth = true) ?(multidraw = true) (gl : Gl.ctx) (m : Map_manifest.t) =
+    ?(shadows = true) ?(depth = true) ?(multidraw = true) (gl : Gl.ctx)
+    (m : Map_manifest.t) =
   incr next_renderer_id;
   let id = !next_renderer_id in
   let fp = fill_program gl ~name:"chunk fill" ~fragment:fill_fragment in
@@ -474,6 +477,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     multi_draw;
     patterns;
     offsets;
+    shadows;
+    theme = Map_theme.General;
     pattern_band;
     line = Line_program.create gl;
     vao = gl##createVertexArray;
@@ -516,6 +521,7 @@ let set_kinds t k = t.kinds <- k
 let set_layering t b = t.layering <- b
 
 let set_theme t theme =
+  t.theme <- theme;
   t.manifest <- Map_theme.apply_manifest theme t.base_manifest;
   t.flat_layers <-
     Map_theme.apply_layers theme t.base_manifest.classes t.base_flat_layers
@@ -1415,7 +1421,93 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           gl##enable gl##._BLEND;
           gl##depthMask Js._false
         end;
+        let is_building_fill (l : Map_manifest.layer) =
+          l.kind == Triangles && l.pass == Fill && Option.is_none l.paint.pattern
+          && l.cls >= 0
+          && l.cls < Array.length m.classes
+          &&
+          match m.classes.(l.cls) with
+          | "building" | "building_major" | "building_light" -> true
+          | _ -> false
+        in
+        let first_bldg_r =
+          let r0 = ref (-1) in
+          for r = 0 to n_runs - 1 do
+            if !r0 < 0 then
+              let fl, _ = runs.(r) in
+              if is_building_fill layers.(fl) then r0 := r
+          done;
+          !r0
+        in
+        let draw_building_shadows () =
+          if
+            t.shadows && first_bldg_r >= 0 && cam.zoom >=. 15.5
+            && List.memq Map_pack.Triangles t.kinds
+          then begin
+            let fade = Float.min 1. ((cam.zoom -. 15.5) /. 0.7) in
+            let shift_px =
+              Float.min 3.2 (1.6 +. ((cam.zoom -. 15.5) *. 0.65))
+            in
+            let dx = shift_px *. 0.85 /. ppu and dy = shift_px /. ppu in
+            let shadow_alpha =
+              (match t.theme with Map_theme.Dark -> 0.28 | _ -> 0.13) *. fade
+            in
+            let shadow_col : Map_pack.colour =
+              { r = 0.06; g = 0.05; b = 0.04; a = shadow_alpha }
+            in
+            let z_shadow =
+              if n_opaque > 0 then
+                0.99 -. (1.98 *. (float first_bldg_r -. 0.5) /. float n_runs)
+              else 0.
+            in
+            let used_shadow = ref false in
+            for r = first_bldg_r to n_runs - 1 do
+              let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
+              if pass_mask.(w_idx) land bit <> 0 then begin
+                let fl, _ = runs.(r) in
+                let l = layers.(fl) in
+                if is_building_fill l && accept l && cam.zoom >=. l.paint.min_zoom
+                then begin
+                  let key = (l.cls * m.buckets) + l.bucket in
+                  List.iter
+                    (fun c ->
+                      if (chunk_mask c).(w_idx) land bit <> 0 then
+                        match (c.groups.(key), c.elements) with
+                        | Some gr, Some (buf, ty, size)
+                          when gr.index_count > 0 ->
+                            let cx, cy = centre c in
+                            let sx = cx -. dx and sy = cy +. dy in
+                            if
+                              gr.max_x >=. sx -. fill_hw
+                              && gr.min_x <=. sx +. fill_hw
+                              && gr.max_y >=. sy -. fill_hh
+                              && gr.min_y <=. sy +. fill_hh
+                            then begin
+                              if not !used_shadow then begin
+                                use `Fill;
+                                Line_program.set_colour gl t.fp.f_colour
+                                  shadow_col;
+                                gl##uniform1f t.fp.f_depth (Js.float z_shadow);
+                                used_shadow := true
+                              end;
+                              gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                              gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                              gl##uniform2f t.fp.f_centre (Js.float sx)
+                                (Js.float sy);
+                              gl##drawElements gl##._TRIANGLES gr.index_count ty
+                                (size * gr.index_first);
+                              incr calls;
+                              triangles := !triangles + (gr.index_count / 3)
+                            end
+                        | _ -> ())
+                    chunks
+                end
+              end
+            done
+          end
+        in
         for r = 0 to n_runs - 1 do
+          if r = first_bldg_r then draw_building_shadows ();
           let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
           if pass_mask.(w_idx) land bit <> 0 then begin
             let first_layer, last = runs.(r) in
@@ -1423,6 +1515,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             if
               accept l
               && cam.zoom >=. l.paint.min_zoom
+              && l.paint.colour.a >. 0.
               && List.memq l.kind t.kinds
               && (t.casing || l.pass != Casing)
               && arrows_drawn l

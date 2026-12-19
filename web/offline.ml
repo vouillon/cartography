@@ -645,7 +645,7 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
       |> Promise.catch (fun _ -> Promise.resolve ())
       |> Promise.map (fun () -> Error (error_text e)))
 
-let install_regions ~cam ~map_url ~data_url pages ~routing ~dem =
+let install_regions ?container ~cam ~map_url ~data_url pages ~routing ~dem =
   match !store with
   | None -> ()
   | Some store ->
@@ -740,7 +740,12 @@ let install_regions ~cam ~map_url ~data_url pages ~routing ~dem =
       Dom.appendChild panel go;
       Dom.appendChild panel cancel;
       reset ();
-      Dom.appendChild document##.body panel;
+      let host =
+        match container with
+        | Some el -> el
+        | None -> (document##.body :> Dom.node Js.t)
+      in
+      Dom.appendChild host panel;
       set_hook "regionPlan"
         (inj
            (Js.wrap_callback (fun () ->

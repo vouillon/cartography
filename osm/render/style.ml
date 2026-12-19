@@ -173,6 +173,19 @@ let light_building_values =
    the bits of crossings on traffic islands. *)
 let pavement = is "footway" [ "sidewalk"; "crossing"; "traffic_island" ]
 
+let is_cyclestreet =
+  any [ is "cyclestreet" [ "yes" ]; is "bicycle_road" [ "yes" ] ]
+
+let cyclestreet_highways =
+  [
+    "tertiary";
+    "unclassified";
+    "residential";
+    "living_street";
+    "road";
+    "service";
+  ]
+
 (* ---- Paints ---- *)
 
 let hex ?(a = 1.) c =
@@ -757,6 +770,24 @@ let class_defs =
     @@ road "secondary_link" ~rank:3 ~values:[ "secondary_link" ] ~m:6.5
          ~min_px:0.9 ~max_px:18. ~min_zoom:10. ~colour:(hex 0xf7fabf)
          ~casing:(hex 0x707d05) ();
+    line "cyclestreet"
+      (all
+         [
+           is "highway" cyclestreet_highways; is_cyclestreet; not_ in_tunnel;
+         ])
+      (road_layers
+         {
+           r_name = "cyclestreet";
+           rank = 2;
+           values = [];
+           width = metres 6.5 ~min_px:0.9 ~max_px:18.;
+           r_casing_zoom = 13.;
+           r_min_zoom = 11.;
+           arrows = true;
+           colour = hex 0xdcebf8;
+           casing = hex 0x3b78d8;
+           lanes = false;
+         });
     snd tertiary;
     snd
     @@ road "tertiary_link" ~rank:2 ~values:[ "tertiary_link" ] ~m:6.
@@ -1153,6 +1184,20 @@ let class_defs =
            ~offset:{ ref_width = w; ref_k = 0.5; px = 0. }
            (hex ~a:0.3 0x3f8f45) w;
        ]);
+    (* Marked cycle and hiking route relations (emitted by Line_merge from
+       base/rel_tags + base/rel_members). Drawn at z=232 (above layered roads
+       and bridges, which reach z=231, and below power lines/aerialways).
+       Hidden by default in General/Dark (alpha 0) and highlighted in
+       Cycling / Outdoor themes. *)
+    line "bicycle_route"
+      (is "__route_rel" [ "bicycle" ])
+      [ stroke ~min_zoom:10. ~z:232 (hex ~a:0. 0x6b28d9) (pixels 3.2) ];
+    line "hiking_route"
+      (is "__route_rel" [ "hiking" ])
+      [
+        stroke ~min_zoom:10. ~z:232 ~dash:(dashes 7. 4.) (hex ~a:0. 0xd9381e)
+          (pixels 2.6);
+      ];
   |]
   (* Roads with cycle lanes: classes of their own, last. *)
   |> Fun.flip Array.append
@@ -1274,6 +1319,8 @@ let build_line_classifier kc vc =
   let k_sac = C.find_code kc "sac_scale" in
   let k_bic = C.find_code kc "bicycle" in
   let k_ford = C.find_code kc "ford" in
+  let k_cs = C.find_code kc "cyclestreet" in
+  let k_br = C.find_code kc "bicycle_road" in
   let v_yes = C.find_code vc "yes" in
   let v_no = C.find_code vc "no" in
   let v_private = C.find_code vc "private" in
@@ -1372,7 +1419,7 @@ let build_line_classifier kc vc =
     let v_svc = ref (-1) and v_fw = ref (-1) in
     let v_acc = ref (-1) and v_surf = ref (-1) and v_tt = ref (-1) in
     let v_int = ref (-1) and v_sac = ref (-1) and v_bic = ref (-1) in
-    let v_ford = ref (-1) in
+    let v_ford = ref (-1) and v_cs = ref (-1) and v_br = ref (-1) in
     for j = 0 to len - 1 do
       let k = C.code kc (k0 + j) in
       if k = k_hw then (if !v_hw < 0 then v_hw := C.code vc (v0 + j))
@@ -1399,6 +1446,8 @@ let build_line_classifier kc vc =
       else if k = k_sac then (if !v_sac < 0 then v_sac := C.code vc (v0 + j))
       else if k = k_bic then (if !v_bic < 0 then v_bic := C.code vc (v0 + j))
       else if k = k_ford then (if !v_ford < 0 then v_ford := C.code vc (v0 + j))
+      else if k = k_cs then (if !v_cs < 0 then v_cs := C.code vc (v0 + j))
+      else if k = k_br then (if !v_br < 0 then v_br := C.code vc (v0 + j))
       else if Array.exists (fun c -> c = k) k_cycle then cycle := true
     done;
     let needs_slow =
@@ -1412,6 +1461,8 @@ let build_line_classifier kc vc =
       || (!v_sac >= 0 && map_find alpine_sac_set !v_sac >= 0)
       || (!v_bic >= 0 && !v_bic = v_designated)
       || (!v_ford >= 0 && (!v_ford = v_yes || !v_ford = v_stepping_stones))
+      || (!v_cs >= 0 && !v_cs = v_yes)
+      || (!v_br >= 0 && !v_br = v_yes)
       || !v_rw >= 0 && !v_svc >= 0
          && (!v_svc = v_spur || !v_svc = v_siding || !v_svc = v_yard
            || !v_svc = v_crossover)

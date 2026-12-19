@@ -697,9 +697,10 @@ let map_sizes manifest every dump limit variants values triangles label_variants
       "content hashes %s (manifest version %d): the %d chunks read%s %s\n"
       (M.content_hash_name m.content_hash)
       (M.version_of ~extras:(M.has_extras m.extras) ~dashes:(M.has_dashes m)
-         ~dash_widths:(M.has_dash_widths m) ~patterns:(M.has_patterns m)
-         ~offsets:(M.has_offsets m) ~chunk_format:m.chunk_format
-         ~content_hash:m.content_hash ())
+         ~dash_widths:(M.has_dash_widths m)
+         ~merged_sets:(M.has_merged_sets m.extras) ~patterns:(M.has_patterns m)
+         ~offsets:(M.has_offsets m) ~label_ext:(M.has_label_ext m)
+         ~chunk_format:m.chunk_format ~content_hash:m.content_hash ())
       !hashed
       (if m.paging.index = "" then ""
        else
@@ -1013,9 +1014,10 @@ let map_index manifest out_dir name page_chunks =
        rewritten: it must be next to the manifest)\n"
       target (Bytes.length root)
       (M.version_of ~extras:(M.has_extras m.extras) ~dashes:(M.has_dashes m)
-         ~dash_widths:(M.has_dash_widths m) ~patterns:(M.has_patterns m)
-         ~offsets:(M.has_offsets m) ~chunk_format:m.chunk_format
-         ~content_hash:m.content_hash ())
+         ~dash_widths:(M.has_dash_widths m)
+         ~merged_sets:(M.has_merged_sets m.extras) ~patterns:(M.has_patterns m)
+         ~offsets:(M.has_offsets m) ~label_ext:(M.has_label_ext m)
+         ~chunk_format:m.chunk_format ~content_hash:m.content_hash ())
       (M.content_hash_name m.content_hash)
       (if m.paging.index = "" then "no index file (no tier has pages)"
        else

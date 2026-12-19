@@ -489,9 +489,14 @@ let compile_state ~keys:kc ~values:vc =
     ((layer + 100) * 4) + (2 * Bool.to_int bridge) + Bool.to_int tunnel
 
 let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
-  let source (module M : F.LINES) table =
+  let route_flags =
+    if only_directed_classes then fun _ -> 0 else Build.route_flags t
+  in
+  let bike_route_cls = Style.classify Line [ ("__route_rel", "bicycle") ]
+  and hike_route_cls = Style.classify Line [ ("__route_rel", "hiking") ] in
+  let source ~with_routes (module M : F.LINES) table =
     Q.scan table
-    |> Q.flat_map_batch ~at_most_one:true "classify_line" Line.def
+    |> Q.flat_map_batch ~at_most_one:(not with_routes) "classify_line" Line.def
          [
            M.osm_id;
            M.tag_keys;
@@ -524,6 +529,7 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                && ((not only_directed_classes)
                   || Layering.directed c || Layering.sided c)
              then begin
+               let oid = Slice.get osm_id_c row in
                let ow = lay.oneway_row c row in
                let b =
                  lay.level_row c row
@@ -533,13 +539,14 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                let st = state_row row in
                let back = ow < 0 in
                let f = Slice.get first_c row and l = Slice.get last_c row in
+               let comp = Slice.get complete_c row in
                if back then begin
                  let lons = Slice.get_int_array lons_c row
                  and lats = Slice.get_int_array lats_c row in
                  rev_in_place lons;
                  rev_in_place lats;
                  let o = Rows.record out in
-                 Record.set_int o Line.osm_id (Slice.get osm_id_c row);
+                 Record.set_int o Line.osm_id oid;
                  Record.set_int o Line.cls c;
                  Record.set_int o Line.bucket b;
                  Record.set_int o Line.state st;
@@ -547,12 +554,12 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                  Record.set_int_array o Line.lats lats;
                  Record.set_int o Line.first_node l;
                  Record.set_int o Line.last_node f;
-                 Record.set_bool o Line.complete (Slice.get complete_c row);
+                 Record.set_bool o Line.complete comp;
                  Rows.commit out
                end
                else begin
                  let o = Rows.record out in
-                 Record.set_int o Line.osm_id (Slice.get osm_id_c row);
+                 Record.set_int o Line.osm_id oid;
                  Record.set_int o Line.cls c;
                  Record.set_int o Line.bucket b;
                  Record.set_int o Line.state st;
@@ -560,9 +567,30 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                  Record.copy_from o Line.lats lats_c row;
                  Record.set_int o Line.first_node f;
                  Record.set_int o Line.last_node l;
-                 Record.set_bool o Line.complete (Slice.get complete_c row);
+                 Record.set_bool o Line.complete comp;
                  Rows.commit out
-               end
+               end;
+               if with_routes then
+                 let rf = route_flags oid in
+                 if rf <> 0 then begin
+                   let emit_route rc id_offset =
+                     if rc >= 0 then begin
+                       let o = Rows.record out in
+                       Record.set_int o Line.osm_id (oid + id_offset);
+                       Record.set_int o Line.cls rc;
+                       Record.set_int o Line.bucket 0;
+                       Record.set_int o Line.state 0;
+                       Record.copy_from o Line.lons lons_c row;
+                       Record.copy_from o Line.lats lats_c row;
+                       Record.set_int o Line.first_node f;
+                       Record.set_int o Line.last_node l;
+                       Record.set_bool o Line.complete comp;
+                       Rows.commit out
+                     end
+                   in
+                   if rf land 1 <> 0 then emit_route bike_route_cls (1 lsl 48);
+                   if rf land 2 <> 0 then emit_route hike_route_cls (2 lsl 48)
+                 end
              end)
     |> Q.select
          [
@@ -578,11 +606,12 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
          ]
   in
   let sources =
-    if only_directed_classes then [ source (module F.Lines) t.lines ]
+    if only_directed_classes then
+      [ source ~with_routes:false (module F.Lines) t.lines ]
     else
       [
-        source (module F.Lines) t.lines;
-        source (module F.Coastlines) t.coastlines;
+        source ~with_routes:true (module F.Lines) t.lines;
+        source ~with_routes:false (module F.Coastlines) t.coastlines;
       ]
   in
   Q.union sources |> Q.bind Line.def

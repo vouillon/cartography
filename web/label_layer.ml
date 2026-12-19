@@ -230,8 +230,11 @@ type t = {
   gl : Gl.ctx;
   manifest : Map_manifest.t;
   styles : Map_labels.style array;
+  atlas_styles : Map_labels.style array;
   atlas : Text_atlas.t;
   program : WebGL.program Js.t;
+  ubo : WebGL.buffer Js.t;
+  palette : Typed_array.float32Array Js.t;
   u_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_ppu : Js.number_t WebGL.uniformLocation Js.t;
   u_half : [ `vec2 ] WebGL.uniformLocation Js.t;
@@ -410,17 +413,24 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
   in
   let p = Gl.program gl ~name:"labels" ~vertex ~fragment in
   let palette = new%js Typed_array.float32Array (8 * max_classes) in
-  Array.iteri
-    (fun i (s : Map_labels.style) ->
-      let put base (c : Map_pack.colour) =
-        let r, g, b, al = Line_program.premultiplied c in
-        List.iteri
-          (fun j v -> Typed_array.set palette (base + (4 * i) + j) (Js.float v))
-          [ r; g; b; al ]
-      in
-      put 0 s.colour;
-      put (4 * max_classes) s.halo)
-    atlas_styles;
+  let fill_palette theme =
+    Array.iteri
+      (fun i (s : Map_labels.style) ->
+        let colour, halo =
+          Map_theme.label_colours theme s.name ~colour:s.colour ~halo:s.halo
+        in
+        let put base (c : Map_pack.colour) =
+          let r, g, b, al = Line_program.premultiplied c in
+          List.iteri
+            (fun j v ->
+              Typed_array.set palette (base + (4 * i) + j) (Js.float v))
+            [ r; g; b; al ]
+        in
+        put 0 colour;
+        put (4 * max_classes) halo)
+      atlas_styles
+  in
+  fill_palette Map_theme.General;
   gl##useProgram p;
   gl##uniform1i (Gl.uniform gl p "u_tex") 0;
   let block : Js.Unsafe.any =
@@ -461,9 +471,12 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     gl;
     manifest = m;
     styles;
+    atlas_styles;
     atlas =
       Text_atlas.create ?rows:atlas_rows ~icons:m.extras.icons gl atlas_styles;
     program = p;
+    ubo;
+    palette;
     u_centre = Gl.uniform gl p "u_centre";
     u_ppu = Gl.uniform gl p "u_ppu";
     u_half = Gl.uniform gl p "u_half";
@@ -570,9 +583,33 @@ let set_enabled t b =
   t.enabled <- b;
   t.dirty <- true
 
+let upload_palette t =
+  Array.iteri
+    (fun i (s : Map_labels.style) ->
+      let colour, halo =
+        Map_theme.label_colours t.theme s.name ~colour:s.colour ~halo:s.halo
+      in
+      let put base (c : Map_pack.colour) =
+        let r, g, b, al = Line_program.premultiplied c in
+        List.iteri
+          (fun j v ->
+            Typed_array.set t.palette (base + (4 * i) + j) (Js.float v))
+          [ r; g; b; al ]
+      in
+      put 0 colour;
+      put (4 * max_classes) halo)
+    t.atlas_styles;
+  let ubo_target : WebGL.bufferTarget =
+    Js.Unsafe.get t.gl (Js.string "UNIFORM_BUFFER")
+  in
+  t.gl##bindBuffer ubo_target t.ubo;
+  t.gl##bufferSubData ubo_target 0 t.palette;
+  t.gl##bindBuffer_ ubo_target Js.null
+
 let set_theme t theme =
   if t.theme != theme then begin
     t.theme <- theme;
+    upload_palette t;
     Int_tbl.reset t.chunks;
     t.job <- None;
     t.prep <- None;
@@ -2532,3 +2569,70 @@ let dump t =
           chains
       done);
   Js.Unsafe.inject (Js.string (Buffer.contents b))
+
+type picked = {
+  text : string;
+  style : string;
+  x : float;
+  y : float;
+  is_poi : bool;
+}
+
+let pick t (cam : Camera.t) (sx, sy) =
+  let ppu = Camera.pixels_per_unit cam in
+  let cx = cam.cx and cy = cam.cy in
+  let qx = sx -. (cam.width /. 2.) and qy = (cam.height /. 2.) -. sy in
+  let best = ref None in
+  let consider it dist2 =
+    let c = it.c in
+    if String.length c.text > 0 then begin
+      let style = t.styles.(c.cls).name in
+      if not (String.equal style "contour") then begin
+        let is_poi =
+          c.icon >. 0. || String.starts_with ~prefix:"poi_" style
+        in
+        let tier =
+          if is_poi then 0
+          else if String.equal style "housenumber" then 2
+          else 1
+        in
+        let take =
+          match !best with
+          | None -> true
+          | Some (bt, bd, _) -> tier < bt || (tier = bt && dist2 <. bd)
+        in
+        if take then
+          best :=
+            Some
+              ( tier,
+                dist2,
+                { text = c.text; style; x = it.p.x; y = it.p.y; is_poi } )
+      end
+    end
+  in
+  let pad_px = 8. in
+  List.iter
+    (fun it ->
+      if it.rank >= 0 then begin
+        let c = it.c in
+        let strips =
+          if c.line && not c.shield then
+            P.ribbon ~ppu c it.p ~step:(Float.max 3. (c.height /. 2.5))
+          else [||]
+        in
+        let hit = ref false in
+        item_boxes ~ppu ~cx ~cy ~pad:0. it strips (fun x0 y0 x1 y1 ->
+            if
+              qx >=. x0 -. pad_px
+              && qx <=. x1 +. pad_px
+              && qy >=. y0 -. pad_px
+              && qy <=. y1 +. pad_px
+            then hit := true);
+        if !hit then
+          let ix = (it.p.x -. cx) *. ppu
+          and iy = (it.p.y -. cy) *. ppu in
+          let dx = qx -. ix and dy = qy -. iy in
+          consider it ((dx *. dx) +. (dy *. dy))
+      end)
+    t.drawn;
+  Option.map (fun (_, _, pk) -> pk) !best
