@@ -926,6 +926,12 @@ let label_ways (t : Build.tables) =
            let text_of =
              Label_style.compile_text ~lang:None ~keys:kc ~values:vc
            in
+           let name_of =
+             Label_style.compile_name ~lang:None ~keys:kc ~values:vc
+           in
+           let shield_of =
+             Label_style.compile_shield ~keys:kc ~values:vc
+           in
            fun row out ->
              if k_name >= 0 || k_ref >= 0 then
                let k0 = Slice.String_list_codes.row_start kc row
@@ -938,9 +944,20 @@ let label_ways (t : Build.tables) =
                    else has_label_key (j + 1)
                in
                if has_label_key k0 then
-                 let cls = line_class (classify row) row in
+                 let sc = classify row in
+                 let cls = line_class sc row in
                  if cls >= 0 then
-                   match text_of ~cls row with
+                   (* When a way emits a road ref shield, emit only its street
+                      name here (never duplicating the ref as plain text). *)
+                   let text =
+                     match shield_of sc row with
+                     | Some (_, ref_text) -> (
+                         match name_of row with
+                         | Some n when not (String.equal n ref_text) -> Some n
+                         | _ -> None)
+                     | None -> text_of ~cls row
+                   in
+                   match text with
                    | None -> ()
                    | Some text ->
                        Rows.add out (fun o ->
@@ -969,6 +986,65 @@ let label_ways (t : Build.tables) =
          ]
   in
   Q.union [ source (module F.Lines) t.lines ] |> Q.bind Way.def
+
+let ref_ways (t : Build.tables) =
+  let module M = F.Lines in
+  Q.scan t.lines
+  |> Q.flat_map_batch ~at_most_one:true "ref_ways" Way.def
+       [
+         M.osm_id;
+         M.tag_keys;
+         M.tag_values;
+         M.lons;
+         M.lats;
+         M.first_node;
+         M.last_node;
+         M.complete;
+       ] (fun b ->
+         let osm_id_c = Batch.column b M.osm_id in
+         let lons_c = Batch.column b M.lons and lats_c = Batch.column b M.lats in
+         let first_c = Batch.column b M.first_node
+         and last_c = Batch.column b M.last_node
+         and complete_c = Batch.column b M.complete in
+         let kc =
+           Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
+         and vc =
+           Slice.String_list_codes.of_slice (Batch.column b M.tag_values)
+         in
+         let k_ref = Slice.String_list_codes.find_code kc "ref" in
+         let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
+         let shield_of = Label_style.compile_shield ~keys:kc ~values:vc in
+         fun row out ->
+           if k_ref >= 0 then
+             let sc = classify row in
+             match shield_of sc row with
+             | None -> ()
+             | Some (cls, text) ->
+                 Rows.add out (fun o ->
+                     Record.set o Way.osm_id (Slice.get osm_id_c row);
+                     Record.set o Way.cls cls;
+                     Record.set o Way.bucket 0;
+                     Record.set o Way.state (text_key text);
+                     Record.set o Way.text text;
+                     Record.copy_from o Way.lons lons_c row;
+                     Record.copy_from o Way.lats lats_c row;
+                     Record.set o Way.first_node (Slice.get first_c row);
+                     Record.set o Way.last_node (Slice.get last_c row);
+                     Record.set o Way.complete (Slice.get complete_c row)))
+  |> Q.select
+       [
+         Way.osm_id;
+         Way.cls;
+         Way.bucket;
+         Way.state;
+         Way.text;
+         Way.lons;
+         Way.lats;
+         Way.first_node;
+         Way.last_node;
+         Way.complete;
+       ]
+  |> Q.bind Way.def
 
 module Concat = struct
   let def = Table.define "label_concat"
@@ -1265,6 +1341,8 @@ let fixed_point_labels (t : Build.tables) =
 
 let ways_path = "render/label_ways"
 let chains_path = "render/label_chains"
+let ref_ways_path = "render/label_ref_ways"
+let ref_chains_path = "render/label_ref_chains"
 let labels_path = "render/labels"
 
 type stats = {
@@ -1276,33 +1354,41 @@ type stats = {
   rows : int;
 }
 
+let line_merge_input ways =
+  Q.scan ways
+  |> Q.select
+       [
+         Way.osm_id;
+         Way.cls;
+         Way.bucket;
+         Way.state;
+         Way.lons;
+         Way.lats;
+         Way.first_node;
+         Way.last_node;
+         Way.complete;
+       ]
+  |> Q.bind Line_merge.Line.def
+
 let materialize ?(sort = true) ?(keep_cache = false) db (t : Build.tables) =
   Db.materialize db ways_path (label_ways t |> Q.order_by [ Way.osm_id ]);
   let ways = Db.table db ways_path ~def:Way.def in
-  let lines =
-    Q.scan ways
-    |> Q.select
-         [
-           Way.osm_id;
-           Way.cls;
-           Way.bucket;
-           Way.state;
-           Way.lons;
-           Way.lats;
-           Way.first_node;
-           Way.last_node;
-           Way.complete;
-         ]
-    |> Q.bind Line_merge.Line.def
-  in
   Db.materialize ~unique:[ Line_merge.Place.way ] db chains_path
-    (Line_merge.places lines |> Q.order_by [ Line_merge.Place.way ]);
+    (Line_merge.places (line_merge_input ways)
+    |> Q.order_by [ Line_merge.Place.way ]);
   let places_t = Db.table db chains_path ~def:Line_merge.Place.def in
+  Db.materialize db ref_ways_path (ref_ways t |> Q.order_by [ Way.osm_id ]);
+  let rways = Db.table db ref_ways_path ~def:Way.def in
+  Db.materialize ~unique:[ Line_merge.Place.way ] db ref_chains_path
+    (Line_merge.places (line_merge_input rways)
+    |> Q.order_by [ Line_merge.Place.way ]);
+  let rplaces_t = Db.table db ref_chains_path ~def:Line_merge.Place.def in
   let p = places t
   and a = areas t
   and c = chains ways places_t
+  and r = chains rways rplaces_t
   and f = fixed_point_labels t in
-  let q = Q.union [ p; a; c; f ] |> Q.bind Label.def in
+  let q = Q.union [ p; a; c; r; f ] |> Q.bind Label.def in
   let q =
     if sort then Q.order_by [ Label.hilbert; Label.osm_type; Label.osm_id ] q
     else q
@@ -1512,14 +1598,45 @@ let reach (tr : Tiers.tier) ~cls ~min_zoom ~text =
     let s = c.style in
     let z = Float.max min_zoom (tr.min_zoom -. margin) in
     let p = pixel_m (Float.max 0. z) in
-    let h = (s.size_px *. 0.75) +. s.halo_px +. s.padding_px +. 1. in
+    let h =
+      (s.size_px *. 0.75) +. s.halo_px +. s.padding_px +. 1.
+      +. Float.abs s.offset_px
+    in
     match s.placement with
     | Point ->
-        ( ((0.62 *. s.size_px *. float (utf8_length text) /. 2.)
+        let n = float (utf8_length text) in
+        let rx =
+          ((0.62 *. s.size_px *. n /. 2.)
+          +. (s.tracking_px *. n /. 2.)
           +. s.halo_px +. s.padding_px +. 2.)
-          *. p,
-          h *. p )
-    | Line -> (h *. p, h *. p)
+          *. p
+        in
+        let ry =
+          (if s.wrap_chars > 0 then
+             (s.size_px
+              *. (0.75
+                 +. (float (Label_place.max_lines - 1)
+                    *. Label_place.line_em /. 2.)))
+             +. s.halo_px +. s.padding_px +. 1.
+           else h)
+          *. p
+        in
+        (rx, ry)
+    | Line -> (
+        match s.shield with
+        | Some sh ->
+            let n = float (utf8_length text) in
+            let rx =
+              ((0.65 *. s.size_px *. n /. 2.)
+              +. sh.pad_x +. sh.border_px +. s.padding_px +. 2.)
+              *. p
+            and ry =
+              ((s.size_px *. 0.7) +. sh.pad_y +. sh.border_px +. s.padding_px
+              +. 1.)
+              *. p
+            in
+            (rx, ry)
+        | None -> (h *. p, h *. p))
 
 let tier_path index = Printf.sprintf "render/labels%d" index
 

@@ -2843,6 +2843,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
       in
       drop_if "render/label_ways";
       drop_if "render/label_chains";
+      drop_if "render/label_ref_ways";
+      drop_if "render/label_ref_chains";
       let tbls =
         Array.mapi
           (fun index tr ->
@@ -2900,9 +2902,13 @@ let build ?(options = default_options) db tables ~manifest ~data =
     else (None, [||])
   in
   let label_classes =
-    if options.pois then
-      Array.append (Label_style.styles ()) (Poi_style.styles ())
-    else Label_style.styles ()
+    let base =
+      if options.pois then
+        Array.append (Label_style.styles ()) (Poi_style.styles ())
+      else Label_style.styles ()
+    in
+    if options.format_v3 then base
+    else Array.map Map_labels.plain_style base
   in
   let extras =
     if not options.pois then Map_manifest.no_extras

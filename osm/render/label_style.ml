@@ -19,7 +19,9 @@ let white = hex ~a:0.9 0xffffff
 
 let label ?(bold = false) ?(italic = false) ?(halo = white) ?(halo_px = 1.5)
     ?(repeat_px = 0.) ?(max_angle = 45.) ?(padding_px = 2.)
-    ?(max_zoom = infinity) ?floor ~kind ~size ~min_zoom ~base name colour =
+    ?(uppercase = false) ?(tracking_px = 0.) ?(wrap_chars = 0)
+    ?(offset_px = 0.) ?shield ?(max_zoom = infinity) ?floor ~kind ~size
+    ~min_zoom ~base name colour =
   let placement : Map_labels.placement =
     match kind with Road | Waterway -> Line | Place | Area -> Point
   in
@@ -37,6 +39,11 @@ let label ?(bold = false) ?(italic = false) ?(halo = white) ?(halo_px = 1.5)
         repeat_px;
         max_angle;
         padding_px;
+        uppercase;
+        tracking_px;
+        wrap_chars;
+        offset_px;
+        shield;
       };
     kind;
     min_zoom;
@@ -45,52 +52,65 @@ let label ?(bold = false) ?(italic = false) ?(halo = white) ?(halo_px = 1.5)
     base;
   }
 
+let shield ~fill ~border ?(border_px = 1.) ?(pad_x = 4.) ?(pad_y = 1.5)
+    ?(radius_px = 3.) () : Map_labels.shield =
+  { fill; border; border_px; pad_x; pad_y; radius_px }
+
+let road_shield ?(size = 10.) ?(repeat_px = 360.) ~min_zoom ~base ~text_colour
+    ~fill ~border name =
+  label name text_colour ~kind:Road ~bold:true ~size ~halo_px:0. ~repeat_px
+    ~padding_px:3. ~min_zoom ~base
+    ~shield:(shield ~fill ~border ())
+
 (* Colours: places dark grey (countries and states purple, as the boundaries), water
    blue, parks green, landforms brown, roads dark grey, after OSM Carto. Repeat
    distances: places of the same name (a node and a duplicate) 200 px apart; roads
    every 300 px along a road, rivers every 500. *)
 let place = label ~kind:Place ~repeat_px:200.
-let area = label ~kind:Area ~repeat_px:200.
+let area = label ~kind:Area ~repeat_px:200. ~wrap_chars:14
 let road ?(size = 11.) = label ~kind:Road ~size ~repeat_px:300. ~halo_px:2.
 let dark = hex 0x222222
+let pure_white = hex 0xffffff
 let water_blue = hex 0x1f5f8b
 let landform_brown = hex 0x6f4a1f
 
 let classes =
   [|
-    place "country" (hex 0x6d3e6d) ~size:15. ~bold:true ~min_zoom:3.
-      ~max_zoom:9. ~base:950_000;
-    place "ocean" water_blue ~size:14. ~italic:true ~min_zoom:2. ~max_zoom:7.
-      ~base:920_000;
-    place "state" (hex 0x6d3e6d) ~size:13. ~min_zoom:5. ~max_zoom:10.
-      ~base:900_000;
-    place "sea" water_blue ~size:13. ~italic:true ~min_zoom:4. ~max_zoom:10.
-      ~base:850_000;
+    place "country" (hex 0x6d3e6d) ~size:15. ~bold:true ~uppercase:true
+      ~tracking_px:2.5 ~min_zoom:3. ~max_zoom:9. ~base:950_000;
+    place "ocean" water_blue ~size:14. ~italic:true ~uppercase:true
+      ~tracking_px:2.5 ~min_zoom:2. ~max_zoom:7. ~base:920_000;
+    place "state" (hex 0x6d3e6d) ~size:13. ~uppercase:true ~tracking_px:2.0
+      ~min_zoom:5. ~max_zoom:10. ~base:900_000;
+    place "sea" water_blue ~size:13. ~italic:true ~uppercase:true
+      ~tracking_px:1.8 ~min_zoom:4. ~max_zoom:10. ~base:850_000;
     place "city" dark ~size:15. ~bold:true ~floor:4. ~min_zoom:6. ~max_zoom:15.
       ~base:800_000;
     place "town" dark ~size:13. ~bold:true ~floor:7. ~min_zoom:9. ~max_zoom:16.
       ~base:700_000;
-    place "village" (hex 0x333333) ~size:12. ~floor:9. ~min_zoom:12.
-      ~max_zoom:18. ~base:500_000;
-    place "mountain_range" landform_brown ~size:13. ~italic:true ~floor:7.
-      ~min_zoom:8. ~max_zoom:13. ~base:480_000;
-    place "suburb" (hex 0x555555) ~size:12. ~floor:10. ~min_zoom:12.
-      ~max_zoom:17. ~base:450_000;
-    place "island" (hex 0x333333) ~size:12. ~italic:true ~floor:9. ~min_zoom:10.
-      ~base:400_000;
-    place "bay" water_blue ~size:11.5 ~italic:true ~floor:9. ~min_zoom:11.
-      ~base:380_000;
-    place "hamlet" (hex 0x444444) ~size:11. ~floor:12. ~min_zoom:14.
-      ~base:300_000;
-    place "landform" landform_brown ~size:11. ~italic:true ~floor:11.
-      ~min_zoom:13. ~base:280_000;
-    place "neighbourhood" (hex 0x666666) ~size:11. ~floor:13. ~min_zoom:15.
-      ~base:250_000;
-    place "square" (hex 0x444444) ~size:11. ~min_zoom:16. ~base:240_000;
-    place "locality" (hex 0x666666) ~size:11. ~italic:true ~floor:13.
-      ~min_zoom:15. ~base:200_000;
-    place "continent" (hex 0x6d3e6d) ~size:16. ~bold:true ~min_zoom:0.
-      ~max_zoom:4. ~base:980_000;
+    place "village" (hex 0x333333) ~size:12. ~wrap_chars:14 ~floor:9.
+      ~min_zoom:12. ~max_zoom:18. ~base:500_000;
+    place "mountain_range" landform_brown ~size:13. ~italic:true ~uppercase:true
+      ~tracking_px:1.5 ~wrap_chars:14 ~floor:7. ~min_zoom:8. ~max_zoom:13.
+      ~base:480_000;
+    place "suburb" (hex 0x555555) ~size:12. ~wrap_chars:14 ~floor:10.
+      ~min_zoom:12. ~max_zoom:17. ~base:450_000;
+    place "island" (hex 0x333333) ~size:12. ~italic:true ~wrap_chars:14
+      ~floor:9. ~min_zoom:10. ~base:400_000;
+    place "bay" water_blue ~size:11.5 ~italic:true ~wrap_chars:14 ~floor:9.
+      ~min_zoom:11. ~base:380_000;
+    place "hamlet" (hex 0x444444) ~size:11. ~wrap_chars:14 ~floor:12.
+      ~min_zoom:14. ~base:300_000;
+    place "landform" landform_brown ~size:11. ~italic:true ~wrap_chars:14
+      ~floor:11. ~min_zoom:13. ~base:280_000;
+    place "neighbourhood" (hex 0x666666) ~size:11. ~wrap_chars:14 ~floor:13.
+      ~min_zoom:15. ~base:250_000;
+    place "square" (hex 0x444444) ~size:11. ~wrap_chars:14 ~min_zoom:16.
+      ~base:240_000;
+    place "locality" (hex 0x666666) ~size:11. ~italic:true ~wrap_chars:14
+      ~floor:13. ~min_zoom:15. ~base:200_000;
+    place "continent" (hex 0x6d3e6d) ~size:16. ~bold:true ~uppercase:true
+      ~tracking_px:3.0 ~min_zoom:0. ~max_zoom:4. ~base:980_000;
     place "motorway_junction" (hex 0x333333) ~size:10. ~bold:true ~min_zoom:14.
       ~base:420_000;
     label "housenumber" (hex 0x666666) ~kind:Place ~size:9.5 ~repeat_px:0.
@@ -100,12 +120,14 @@ let classes =
     road "road_secondary" (hex 0x333333) ~min_zoom:13. ~base:580_000;
     road "road_tertiary" (hex 0x333333) ~min_zoom:14. ~base:570_000;
     road "road_minor" (hex 0x333333) ~size:10.5 ~min_zoom:15. ~base:560_000;
-    road "road_track" (hex 0x444444) ~size:10.5 ~min_zoom:15. ~base:555_000;
-    road "road_path" (hex 0x444444) ~size:10. ~min_zoom:16. ~base:550_000;
+    road "road_track" (hex 0x444444) ~size:10.5 ~offset_px:9.5 ~max_angle:30.
+      ~min_zoom:15. ~base:555_000;
+    road "road_path" (hex 0x444444) ~size:10. ~offset_px:9. ~max_angle:30.
+      ~min_zoom:16. ~base:550_000;
     label "river" water_blue ~kind:Waterway ~size:12. ~italic:true
       ~repeat_px:500. ~min_zoom:9. ~base:520_000;
     label "stream" water_blue ~kind:Waterway ~size:10. ~italic:true
-      ~repeat_px:400. ~min_zoom:15. ~base:510_000;
+      ~offset_px:8.5 ~max_angle:30. ~repeat_px:400. ~min_zoom:15. ~base:510_000;
     area "water" water_blue ~size:12. ~italic:true ~min_zoom:8. ~base:350_000;
     area "glacier" water_blue ~size:11.5 ~italic:true ~min_zoom:10.
       ~base:330_000;
@@ -118,6 +140,18 @@ let classes =
     area "landuse" (hex 0x666666) ~size:10.5 ~italic:true ~min_zoom:14.
       ~base:260_000;
     area "building" (hex 0x555555) ~size:10. ~min_zoom:17. ~base:180_000;
+    road_shield "ref_motorway" ~size:10.5 ~repeat_px:350. ~min_zoom:8.
+      ~base:620_000 ~text_colour:pure_white ~fill:(hex 0x2c6bb2)
+      ~border:pure_white;
+    road_shield "ref_trunk" ~size:10.5 ~repeat_px:350. ~min_zoom:9.
+      ~base:615_000 ~text_colour:pure_white ~fill:(hex 0x3b8c4c)
+      ~border:pure_white;
+    road_shield "ref_primary" ~size:10. ~repeat_px:380. ~min_zoom:11.
+      ~base:610_000 ~text_colour:pure_white ~fill:(hex 0xd97d2b)
+      ~border:pure_white;
+    road_shield "ref_secondary" ~size:10. ~repeat_px:400. ~min_zoom:12.
+      ~base:605_000 ~text_colour:dark ~fill:(hex 0xf2d06b)
+      ~border:(hex 0x9a7e2c);
   |]
 
 let count = Array.length classes
@@ -422,6 +456,127 @@ let compile_line_class ~keys:kc ~values:vc =
         in
         find 0
     else Array.unsafe_get line_label_of_style sc
+
+let ref_motorway_idx = index "ref_motorway"
+let ref_trunk_idx = index "ref_trunk"
+let ref_primary_idx = index "ref_primary"
+let ref_secondary_idx = index "ref_secondary"
+
+let utf8_length s =
+  let n = ref 0 in
+  String.iter (fun ch -> if Char.code ch land 0xc0 <> 0x80 then incr n) s;
+  !n
+
+let max_shield_chars = 12
+
+let shield_class_of_style sc =
+  if sc < 0 || sc >= Style.count then -1
+  else
+    match Style.road_of_lanes (Style.name sc) with
+    | "motorway" -> ref_motorway_idx
+    | "trunk" -> ref_trunk_idx
+    | "primary" -> ref_primary_idx
+    | "secondary" -> ref_secondary_idx
+    | _ -> -1
+
+let shield_class_of_highway = function
+  | "motorway" | "motorway_link" -> ref_motorway_idx
+  | "trunk" | "trunk_link" -> ref_trunk_idx
+  | "primary" | "primary_link" -> ref_primary_idx
+  | "secondary" | "secondary_link" -> ref_secondary_idx
+  | _ -> -1
+
+let shield_label_of_style = Array.init Style.count shield_class_of_style
+
+let shield_class tags =
+  let sc = Style.classify Line tags in
+  if sc < 0 then None
+  else
+    let c =
+      if is_tunnel_road sc then
+        match assoc_str "highway" tags with
+        | Some v -> shield_class_of_highway v
+        | None -> -1
+      else shield_label_of_style.(sc)
+    in
+    if c >= 0 then Some c else None
+
+let shield_text_of_raw s =
+  match clean (first_ref s) with
+  | Some r when utf8_length r <= max_shield_chars -> Some r
+  | _ -> None
+
+let shield_text tags = Option.bind (assoc_str "ref" tags) shield_text_of_raw
+
+let compile_name ~lang ~keys:kc ~values:vc =
+  let k_name = C.find_code kc "name" in
+  let k_name_lang =
+    match lang with Some l -> C.find_code kc ("name:" ^ l) | None -> -1
+  in
+  let k_int_name = C.find_code kc "int_name" in
+  fun row ->
+    let k0 = C.row_start kc row and k1 = C.row_end kc row in
+    let v0 = C.row_start vc row in
+    let len = k1 - k0 in
+    let get kcode =
+      let v = assoc_code kc vc k0 v0 len kcode in
+      if v < 0 then None else clean (C.get_string vc v)
+    in
+    match get k_name_lang with
+    | Some _ as s -> s
+    | None -> (
+        match get k_name with Some _ as s -> s | None -> get k_int_name)
+
+let compile_shield ~keys:kc ~values:vc =
+  let k_ref = C.find_code kc "ref" in
+  let k_hw = C.find_code kc "highway" in
+  let hw_pairs =
+    List.filter_map
+      (fun (v, cls) ->
+        let code = C.find_code vc v in
+        if code < 0 then None else Some (code, cls))
+      [
+        ("motorway", ref_motorway_idx);
+        ("motorway_link", ref_motorway_idx);
+        ("trunk", ref_trunk_idx);
+        ("trunk_link", ref_trunk_idx);
+        ("primary", ref_primary_idx);
+        ("primary_link", ref_primary_idx);
+        ("secondary", ref_secondary_idx);
+        ("secondary_link", ref_secondary_idx);
+      ]
+  in
+  let hw_codes = Array.of_list (List.map fst hw_pairs)
+  and hw_classes = Array.of_list (List.map snd hw_pairs) in
+  let nhw = Array.length hw_codes in
+  fun sc row ->
+    if k_ref < 0 || sc < 0 || sc >= Style.count then None
+    else
+      let k0 = C.row_start kc row and k1 = C.row_end kc row in
+      let v0 = C.row_start vc row in
+      let len = k1 - k0 in
+      let scls =
+        if is_tunnel_road sc then
+          let hv = assoc_code kc vc k0 v0 len k_hw in
+          if hv < 0 then -1
+          else
+            let rec find i =
+              if i = nhw then -1
+              else if Array.unsafe_get hw_codes i = hv then
+                Array.unsafe_get hw_classes i
+              else find (i + 1)
+            in
+            find 0
+        else Array.unsafe_get shield_label_of_style sc
+      in
+      if scls < 0 then None
+      else
+        let rv = assoc_code kc vc k0 v0 len k_ref in
+        if rv < 0 then None
+        else
+          match shield_text_of_raw (C.get_string vc rv) with
+          | None -> None
+          | Some r -> Some (scls, r)
 
 let is_capital tags =
   match assoc_str "capital" tags with Some ("yes" | "2") -> true | _ -> false

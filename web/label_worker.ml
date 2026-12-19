@@ -79,6 +79,7 @@ let fonts =
 type measurer = {
   ctx : Js.Unsafe.any;
   mutable font : string;
+  mutable tracking : float;
   widths : float Pair_tbl.t;  (** Text width, device pixels (capped). *)
   mutable widths_old : float Pair_tbl.t;
   font_cache : string array;
@@ -101,6 +102,7 @@ let make_measurer nstyles =
   {
     ctx;
     font = "";
+    tracking = nan;
     widths = Pair_tbl.create 4096;
     widths_old = Pair_tbl.create 16;
     font_cache = Array.make nstyles "";
@@ -159,6 +161,12 @@ let rec text_width ms styles ~cls text =
       if not (String.equal f ms.font) then begin
         Js.Unsafe.set ms.ctx (Js.string "font") (str f);
         ms.font <- f
+      end;
+      let tr = styles.(cls).tracking_px *. ms.dpr in
+      if tr <>. ms.tracking then begin
+        Js.Unsafe.set ms.ctx (Js.string "letterSpacing")
+          (str (if tr >. 0. then Printf.sprintf "%.2fpx" tr else "0px"));
+        ms.tracking <- tr
       end;
       let m = Js.Unsafe.meth_call ms.ctx "measureText" [| str text |] in
       let w = Js.float_of_number (Js.Unsafe.get m (Js.string "width")) in
@@ -315,7 +323,7 @@ let pen =
            inj
              (Js.Unsafe.obj
                 [|
-                  ("alpha", inj Js._false); ("willReadFrequently", inj Js._true);
+                  ("alpha", inj Js._true); ("willReadFrequently", inj Js._true);
                 |]);
          |]
      in
@@ -940,6 +948,8 @@ and decode st ~pass i (ch : Map_labels.t) =
       padding = 0.;
       repeat = 0.;
       max_angle = 0.;
+      offset = 0.;
+      shield = false;
       icon = 0.;
       xs = [||];
       ys = [||];
@@ -968,6 +978,10 @@ and decode st ~pass i (ch : Map_labels.t) =
           | -1 -> 0.
           | ic -> m.extras.icons.(ic).icon_px
         in
+        let raw =
+          if s.uppercase then Js.to_string (Js.string l.text)##toUpperCase
+          else l.text
+        in
         let q = !idx in
         cands.(q) <-
           {
@@ -976,13 +990,16 @@ and decode st ~pass i (ch : Map_labels.t) =
             id = l.id;
             piece = l.piece;
             cls = l.cls;
-            text = P.label_text ~icon ~cls_name:s.name l.text;
+            text =
+              P.label_text ~wrap_chars:s.wrap_chars ~icon ~cls_name:s.name raw;
             line;
             width = 0.;
             height = 0.;
             padding = s.padding_px;
             repeat = s.repeat_px;
             max_angle = s.max_angle;
+            offset = s.offset_px;
+            shield = Option.is_some s.shield;
             icon;
             xs;
             ys;
@@ -1276,7 +1293,7 @@ and draw_batch st (batch : img_item list) =
   if n > 0 then begin
     let t0 = now () in
     let dpr = st.ms.dpr and icons = st.m.extras.icons in
-    let reqs = new%js Typed_array.float64Array (7 * n) in
+    let reqs = new%js Typed_array.float64Array (8 * n) in
     let texts = Array.make n (Js.string "")
     and fonts = Array.make n (Js.string "") in
     let set_r o v = Typed_array.set reqs o (Js.number_of_float v) in
@@ -1286,14 +1303,15 @@ and draw_batch st (batch : img_item list) =
           texts.(q) <- Js.string text;
           fonts.(q) <- Js.string (font_cached st.ms st.styles cls)
         end;
-        let o = 7 * q in
+        let o = 8 * q in
         set_r o (float q);
         set_r (o + 1) (float icon);
         set_r (o + 2) halo;
         set_r (o + 3) (float w);
         set_r (o + 4) (float h);
         set_r (o + 5) (float (w + 1));
-        set_r (o + 6) (float h))
+        set_r (o + 6) (float h);
+        set_r (o + 7) (float cls))
       batch;
     let d =
       Js.Unsafe.obj
@@ -1306,7 +1324,8 @@ and draw_batch st (batch : img_item list) =
     in
     let canvas, ctx = Lazy.force pen in
     let msg, transfer =
-      Text_atlas.draw_batch ~canvas ~ctx ~paths:st.pen_paths ~icons d
+      Text_atlas.draw_batch ~canvas ~ctx ~paths:st.pen_paths ~icons
+        ~styles:st.styles d
     in
     let cls, txt = key_arrays (List.map (fun (k, _, _, _, _) -> k) batch) in
     let set f v = Js.Unsafe.set msg (Js.string f) v in
@@ -1614,6 +1633,7 @@ let on_view st (d : Js.Unsafe.any) =
     st.ms.dpr <- dpr;
     st.ms.ah <- ah;
     st.ms.font <- "";
+    st.ms.tracking <- nan;
     Array.fill st.ms.font_cache 0 (Array.length st.ms.font_cache) "";
     Pair_tbl.reset st.ms.widths;
     Pair_tbl.reset st.ms.widths_old;
@@ -1709,12 +1729,14 @@ let state = ref None
 let on_draw st (d : Js.Unsafe.any) =
   let t0 = now () in
   let canvas, ctx = Lazy.force pen in
-  let icons, paths =
+  let icons, paths, styles =
     match st with
-    | Some st -> (st.m.extras.icons, st.pen_paths)
-    | None -> ([||], [||])
+    | Some st -> (st.m.extras.icons, st.pen_paths, st.styles)
+    | None -> ([||], [||], [||])
   in
-  let msg, transfer = Text_atlas.draw_batch ~canvas ~ctx ~paths ~icons d in
+  let msg, transfer =
+    Text_atlas.draw_batch ~canvas ~ctx ~paths ~icons ~styles d
+  in
   let n =
     (Js.Unsafe.coerce (Js.Unsafe.get msg (Js.string "bufs"))
       : Js.Unsafe.any Js.js_array Js.t)##.length

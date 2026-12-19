@@ -151,6 +151,7 @@ val draw_batch :
   ctx:Js_of_ocaml.Js.Unsafe.any ->
   paths:Js_of_ocaml.Js.Unsafe.any option array ->
   icons:Map_format.Map_manifest.icon array ->
+  styles:Map_format.Map_labels.style array ->
   Js_of_ocaml.Js.Unsafe.any ->
   Js_of_ocaml.Js.Unsafe.any * Js_of_ocaml.Js.Unsafe.any array
 (** The drawer's side: the images of a message of {!send} drawn on [canvas] (its

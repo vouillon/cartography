@@ -75,6 +75,13 @@ type candidate = {
   repeat : float;
       (** CSS pixels; 0: no repeat, no distance between same texts. *)
   max_angle : float;  (** Degrees. *)
+  offset : float;
+      (** Line labels: perpendicular normal offset from the path, CSS pixels
+          (0: on the line; positive: above the left-to-right reading direction).
+      *)
+  shield : bool;
+      (** Line labels: draw as an upright pill/badge centred on the path rather
+          than curved along it. *)
   icon : float;
       (** The side of its icon, CSS pixels; 0: none. A point label with an icon
           (a point of interest) has the icon centred on its anchor and its text,
@@ -144,10 +151,11 @@ val poi_text : icon:float -> string -> string
 (** A label's text as placed and drawn: {!wrap} for a label with an icon
     ([icon > 0.]), unchanged otherwise. *)
 
-val label_text : icon:float -> cls_name:string -> string -> string
-(** A label's text as placed and drawn: {!wrap} for a label with an icon
-    ([icon > 0.]), {!wrap} at {!area_wrap_chars} for area classes, unchanged
-    otherwise. *)
+val label_text :
+  ?wrap_chars:int -> icon:float -> cls_name:string -> string -> string
+(** A label's text as placed and drawn: {!wrap} at [wrap_chars] when positive,
+    else {!wrap} at {!wrap_chars} for a label with an icon ([icon > 0.]), else
+    {!wrap} at {!area_wrap_chars} for area classes, unchanged otherwise. *)
 
 val line_count : string -> int
 (** The lines of a text: one more than its newlines. *)

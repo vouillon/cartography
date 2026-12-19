@@ -159,6 +159,11 @@ let read t e =
       let xs = Array.init np (fun p -> f64 r.xy (e.xy_at + (2 * p)))
       and ys = Array.init np (fun p -> f64 r.xy (e.xy_at + (2 * p) + 1)) in
       let cls = int_of_float (g 6) in
+      let style =
+        if cls >= 0 && cls < Array.length t.m.label_classes then
+          Some t.m.label_classes.(cls)
+        else None
+      in
       let c =
         {
           P.priority = int_of_float (g 2);
@@ -173,6 +178,9 @@ let read t e =
           padding = g 10;
           repeat = g 11;
           max_angle = g 12;
+          offset = (match style with Some s -> s.offset_px | None -> 0.);
+          shield =
+            (match style with Some s -> Option.is_some s.shield | None -> false);
           icon = g 13;
           xs;
           ys;

@@ -3,6 +3,15 @@ open Bigarray
 type float32s = Container.float32s
 type placement = Point | Line
 
+type shield = {
+  fill : Map_pack.colour;
+  border : Map_pack.colour;
+  border_px : float;
+  pad_x : float;
+  pad_y : float;
+  radius_px : float;
+}
+
 type style = {
   name : string;
   placement : placement;
@@ -15,7 +24,26 @@ type style = {
   repeat_px : float;
   max_angle : float;
   padding_px : float;
+  uppercase : bool;
+  tracking_px : float;
+  wrap_chars : int;
+  offset_px : float;
+  shield : shield option;
 }
+
+let has_ext s =
+  s.uppercase || s.tracking_px <>. 0. || s.wrap_chars <> 0
+  || s.offset_px <>. 0. || Option.is_some s.shield
+
+let plain_style s =
+  {
+    s with
+    uppercase = false;
+    tracking_px = 0.;
+    wrap_chars = 0;
+    offset_px = 0.;
+    shield = None;
+  }
 
 type label = {
   cls : int;
@@ -554,4 +582,9 @@ let style_of_floats ~name f =
     padding_px = f 7;
     colour = colour 8;
     halo = colour 12;
+    uppercase = false;
+    tracking_px = 0.;
+    wrap_chars = 0;
+    offset_px = 0.;
+    shield = None;
   }

@@ -111,7 +111,7 @@ type t = {
 }
 
 let magic = "OSMMAP\000\000"
-let version = 13
+let version = 14
 let chunk_formats = [ 2; 3 ]
 let page_magic = "OSMMPAGE"
 let page_version = 2
@@ -124,18 +124,25 @@ let page_version = 2
    version 11; with label sets whose chunks were merged up to a stored size (their
    [set_chunk_bytes], a third value per set in [label_sets]) as version 12; with area
    patterns (the optional section [patterns]) or strokes beside their lines (the
-   optional section [offsets]) as version 13. *)
+   optional section [offsets]) as version 13; with extended label typography (uppercase,
+   tracking, wrap width, line offset, road ref shields in the optional section
+   [label_style_ext]) as version 14. *)
 let version_of ?(extras = false) ?(dashes = false) ?(dash_widths = false)
-    ?(merged_sets = false) ?(patterns = false) ?(offsets = false) ~chunk_format
-    ~content_hash () =
+    ?(merged_sets = false) ?(patterns = false) ?(offsets = false)
+    ?(label_ext = false) ~chunk_format ~content_hash () =
   match (chunk_format, content_hash) with
   | 3, Sha256_128 ->
-      if patterns || offsets then 13
+      if label_ext then 14
+      else if patterns || offsets then 13
       else if merged_sets then 12
       else if dash_widths then 11
       else if dashes then 10
       else if extras then 9
       else 8
+  | _ when label_ext ->
+      invalid_arg
+        "Map_manifest: extended label styles need chunk format 3 with \
+         SHA-256/128 hashes"
   | _ when extras || merged_sets ->
       invalid_arg
         "Map_manifest: label sets and icons need chunk format 3 with \
@@ -196,6 +203,12 @@ let has_offsets t =
   Array.exists (fun l -> Option.is_some l.paint.offset) t.layers
 
 let offset_floats = 6
+
+(* Version 14: extended label typography (the optional section [label_style_ext],
+   17 values per label class that uses any extended property). *)
+let label_ext_in v = v >= 14
+let has_label_ext t = Array.exists Map_labels.has_ext t.label_classes
+let label_ext_floats = 17
 
 let pattern_kind_code : Map_pack.pattern_kind -> int = function
   | Hatch -> 1
@@ -354,7 +367,8 @@ let to_bytes t =
     version_of ~extras:v9 ~dashes:(has_dashes t)
       ~dash_widths:(has_dash_widths t) ~merged_sets:(has_merged_sets t.extras)
       ~patterns:(has_patterns t) ~offsets:(has_offsets t)
-      ~chunk_format:t.chunk_format ~content_hash:t.content_hash ()
+      ~label_ext:(has_label_ext t) ~chunk_format:t.chunk_format
+      ~content_hash:t.content_hash ()
   in
   let dash l = if dashes_in file_version then l.paint.dash else None in
   let widths f l =
@@ -595,30 +609,86 @@ let to_bytes t =
                                    |])
                            (Array.to_list p))))) );
          ])
+    @ (if not (has_offsets t) then []
+       else
+         [
+           ( "offsets",
+             Container.F32
+               (f32
+                  (Array.concat
+                     (List.filter_map Fun.id
+                        (List.mapi
+                           (fun i l ->
+                             match l.paint.offset with
+                             | None -> None
+                             | Some (o : Map_pack.offset) ->
+                                 Some
+                                   [|
+                                     float i;
+                                     o.ref_k;
+                                     o.px;
+                                     o.ref_width.metres;
+                                     o.ref_width.min_px;
+                                     o.ref_width.max_px;
+                                   |])
+                           (Array.to_list p))))) );
+         ])
     @
-    if not (has_offsets t) then []
+    if not (has_label_ext t) then []
     else
       [
-        ( "offsets",
+        ( "label_style_ext",
           Container.F32
             (f32
                (Array.concat
                   (List.filter_map Fun.id
                      (List.mapi
-                        (fun i l ->
-                          match l.paint.offset with
-                          | None -> None
-                          | Some (o : Map_pack.offset) ->
-                              Some
-                                [|
-                                  float i;
-                                  o.ref_k;
-                                  o.px;
-                                  o.ref_width.metres;
-                                  o.ref_width.min_px;
-                                  o.ref_width.max_px;
-                                |])
-                        (Array.to_list p))))) );
+                        (fun i (s : Map_labels.style) ->
+                          if not (Map_labels.has_ext s) then None
+                          else
+                            let flags =
+                              (if s.uppercase then 1 else 0)
+                              lor if Option.is_some s.shield then 2 else 0
+                            in
+                            let fr, fg, fb, fa, br, bg, bb, ba, bw, px, py, rad =
+                              match s.shield with
+                              | None ->
+                                  (0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.)
+                              | Some sh ->
+                                  ( sh.fill.r,
+                                    sh.fill.g,
+                                    sh.fill.b,
+                                    sh.fill.a,
+                                    sh.border.r,
+                                    sh.border.g,
+                                    sh.border.b,
+                                    sh.border.a,
+                                    sh.border_px,
+                                    sh.pad_x,
+                                    sh.pad_y,
+                                    sh.radius_px )
+                            in
+                            Some
+                              [|
+                                float i;
+                                float flags;
+                                s.tracking_px;
+                                float s.wrap_chars;
+                                s.offset_px;
+                                fr;
+                                fg;
+                                fb;
+                                fa;
+                                br;
+                                bg;
+                                bb;
+                                ba;
+                                bw;
+                                px;
+                                py;
+                                rad;
+                              |])
+                        (Array.to_list t.label_classes))))) );
       ])
 
 (* ---- Checking ---- *)
@@ -916,6 +986,33 @@ let check t =
              && d.gap_w <=. 64.)
           then fail "layer %d: dash %g widths, gap %g widths" i d.dash_w d.gap_w)
     t.layers;
+  Array.iteri
+    (fun i (s : Map_labels.style) ->
+      if Map_labels.has_ext s then begin
+        if not (t.chunk_format = 3 && is_sha256 t.content_hash) then
+          fail "label class %d: extended style with chunks of format %d" i
+            t.chunk_format;
+        let within lo hi x = Float.is_finite x && x >=. lo && x <=. hi in
+        if
+          not
+            (within 0. 64. s.tracking_px
+            && s.wrap_chars >= 0 && s.wrap_chars <= 256
+            && within (-64.) 64. s.offset_px)
+        then
+          fail "label class %d: tracking %g, wrap %d, offset %g" i s.tracking_px
+            s.wrap_chars s.offset_px;
+        match s.shield with
+        | None -> ()
+        | Some sh ->
+            if
+              not
+                (within 0. 64. sh.border_px && within 0. 64. sh.pad_x
+               && within 0. 64. sh.pad_y && within 0. 64. sh.radius_px)
+            then
+              fail "label class %d: shield border %g, pad (%g, %g), radius %g" i
+                sh.border_px sh.pad_x sh.pad_y sh.radius_px
+      end)
+    t.label_classes;
   let next = ref 0 in
   let pages = t.paging.pages in
   let check_pages ~labels k ~first ~count ~levels pl =
@@ -1390,10 +1487,82 @@ let read src =
     if Array1.dim ls <> 16 * Array.length names then
       fail "label_styles: %d values for %d classes" (Array1.dim ls)
         (Array.length names);
-    Array.mapi
-      (fun i name ->
-        Map_labels.style_of_floats ~name (fun j -> ls.{(16 * i) + j}))
-      names
+    let styles =
+      Array.mapi
+        (fun i name ->
+          Map_labels.style_of_floats ~name (fun j -> ls.{(16 * i) + j}))
+        names
+    in
+    (match
+       if label_ext_in file_version then Container.find c "label_style_ext"
+       else None
+     with
+    | None -> ()
+    | Some _ ->
+        let ef = Container.f32s c "label_style_ext" in
+        let ne = Array1.dim ef / label_ext_floats in
+        if Array1.dim ef <> ne * label_ext_floats || ne = 0 then
+          fail "label_style_ext: %d values" (Array1.dim ef);
+        let nc = Array.length styles in
+        for e = 0 to ne - 1 do
+          let v j = ef.{(e * label_ext_floats) + j} in
+          for j = 0 to label_ext_floats - 1 do
+            if not (Float.is_finite (v j)) then
+              fail "label_style_ext entry %d value %d not finite" e j
+          done;
+          let i = int_of (v 0) in
+          if
+            Float.of_int i <>. v 0
+            || i < 0 || i >= nc
+            || (e > 0 && v 0 <=. ef.{(e - 1) * label_ext_floats})
+          then fail "label_style_ext: class %g (entry %d)" (v 0) e;
+          let flags = int_of (v 1) in
+          if flags land lnot 3 <> 0 then
+            fail "label_style_ext class %d: flags %d" i flags;
+          let tracking_px = v 2 in
+          let wrap_chars = int_of (v 3) in
+          let offset_px = v 4 in
+          let within lo hi x = Float.is_finite x && x >=. lo && x <=. hi in
+          if
+            not
+              (within 0. 64. tracking_px
+              && wrap_chars >= 0 && wrap_chars <= 256
+              && within (-64.) 64. offset_px)
+          then fail "label_style_ext class %d: tracking/wrap/offset" i;
+          let shield =
+            if flags land 2 = 0 then None
+            else begin
+              let border_px = v 13
+              and pad_x = v 14
+              and pad_y = v 15
+              and radius_px = v 16 in
+              if
+                not
+                  (within 0. 64. border_px && within 0. 64. pad_x
+                 && within 0. 64. pad_y && within 0. 64. radius_px)
+              then fail "label_style_ext class %d: shield size" i;
+              Some
+                {
+                  Map_labels.fill = { r = v 5; g = v 6; b = v 7; a = v 8 };
+                  border = { r = v 9; g = v 10; b = v 11; a = v 12 };
+                  border_px;
+                  pad_x;
+                  pad_y;
+                  radius_px;
+                }
+            end
+          in
+          styles.(i) <-
+            {
+              styles.(i) with
+              uppercase = flags land 1 <> 0;
+              tracking_px;
+              wrap_chars;
+              offset_px;
+              shield;
+            }
+        done);
+    styles
   in
   let label_tiers, label_nodes =
     Array.split

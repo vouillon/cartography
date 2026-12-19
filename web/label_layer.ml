@@ -22,11 +22,12 @@ layout(std140) uniform Styles {
 in vec2 a_anchor;          // frame metres - reference point
 in vec2 a_offset;          // device pixels, y down
 in vec2 a_uv;              // atlas pixels
-in vec4 a_misc;            // class, fade start (ms), fade direction, snap
+in vec4 a_misc;            // class, fade start (ms), fade direction, mode (0 ribbon, 1 snap mask, 2 snap RGBA)
 out vec2 v_uv;
 flat out vec4 v_fill;
 flat out vec4 v_halo;
 flat out float v_alpha;
+flat out float v_direct;
 void main() {
   float t = clamp((u_now - a_misc.y) / (a_misc.z > 0.0 ? 200.0 : 150.0), 0.0, 1.0);
   float alpha = a_misc.z > 0.0 ? t : 1.0 - t;
@@ -36,6 +37,7 @@ void main() {
     v_fill = vec4(0.0);
     v_halo = vec4(0.0);
     v_alpha = 0.0;
+    v_direct = 0.0;
     return;
   }
   vec2 p = (a_anchor - u_centre) * u_ppu;
@@ -48,6 +50,7 @@ void main() {
   v_fill = u_fill[cls];
   v_halo = u_halo[cls];
   v_alpha = alpha;
+  v_direct = a_misc.w > 1.5 ? 1.0 : 0.0;
 }
 |}
     max_classes max_classes (max_classes - 1)
@@ -60,12 +63,17 @@ in highp vec2 v_uv;
 flat in vec4 v_fill;
 flat in vec4 v_halo;
 flat in float v_alpha;
+flat in float v_direct;
 out vec4 o_colour;
 void main() {
   vec4 t = texture(u_tex, v_uv);
-  vec4 f = v_fill * t.r;
-  vec4 h = v_halo * t.g;
-  o_colour = (f + h * (1.0 - f.a)) * v_alpha;
+  if (v_direct > 0.5) {
+    o_colour = vec4(t.rgb * t.a, t.a) * v_alpha;
+  } else {
+    vec4 f = v_fill * t.r;
+    vec4 h = v_halo * t.g;
+    o_colour = (f + h * (1.0 - f.a)) * v_alpha;
+  }
 }
 |}
 
@@ -382,6 +390,11 @@ let contour_style : Map_labels.style =
     repeat_px = 250.;
     max_angle = 0.;
     padding_px = 0.;
+    uppercase = false;
+    tracking_px = 0.;
+    wrap_chars = 0;
+    offset_px = 0.;
+    shield = None;
   }
 
 let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
@@ -590,6 +603,10 @@ let decode t ~pass i (ch : Map_labels.t) =
           | -1 -> 0.
           | i -> m.extras.icons.(i).icon_px
         in
+        let raw =
+          if s.uppercase then Js.to_string (Js.string l.text)##toUpperCase
+          else l.text
+        in
         let c =
           {
             P.priority = l.priority;
@@ -597,13 +614,16 @@ let decode t ~pass i (ch : Map_labels.t) =
             id = l.id;
             piece = l.piece;
             cls = l.cls;
-            text = P.label_text ~icon ~cls_name:s.name l.text;
+            text =
+              P.label_text ~wrap_chars:s.wrap_chars ~icon ~cls_name:s.name raw;
             line;
             width = 0.;
             height = 0.;
             padding = s.padding_px;
             repeat = s.repeat_px;
             max_angle = s.max_angle;
+            offset = s.offset_px;
+            shield = Option.is_some s.shield;
             icon;
             xs;
             ys;
@@ -855,7 +875,8 @@ let rebuild t (cam : Camera.t) =
         @ List.filter (fun it -> it.dir <. 0.) t.items
       in
       t.items <- items;
-      t.has_lines <- List.exists (fun it -> it.c.line) items
+      t.has_lines <-
+        List.exists (fun it -> it.c.line && not it.c.shield) items
   | None -> ()
 
 (* The labels of step [k] of the job replace those shown: kept ones keep their fade,
@@ -929,7 +950,7 @@ let apply_step t (cam : Camera.t) ~key ~k ~cand ~reach
   in
   let items = List.rev_append !fresh (List.rev_append !dying fading) in
   t.items <- items;
-  t.has_lines <- List.exists (fun it -> it.c.line) items;
+  t.has_lines <- List.exists (fun it -> it.c.line && not it.c.shield) items;
   t.step <- Some s;
   t.raster_box <- box;
   t.reset_in_box <- false;
@@ -1243,7 +1264,7 @@ let tidy t (cam : Camera.t) ~raster t_start =
         t.items
     in
     t.items <- items;
-    t.has_lines <- List.exists (fun it -> it.c.line) items;
+    t.has_lines <- List.exists (fun it -> it.c.line && not it.c.shield) items;
     t.dirty <- true
   end;
   t.update_ms <- now () -. t_start
@@ -1515,7 +1536,7 @@ let set_contours t cam candidates =
               then None
               else
                 let radius = 21. +. c.padding in
-                if c.line then
+                if c.line && not c.shield then
                   let rr = radius +. (c.width /. 2.) +. (c.height /. 2.) in
                   Some (`Circle (it.p.x, it.p.y, rr *. rr))
                 else if c.icon >. 0. then
@@ -1832,7 +1853,7 @@ let layout t (cam : Camera.t) =
             && time -. it.hid >=. fade_out_ms
           in
           let strips =
-            if c.line && not already_hidden then
+            if c.line && (not c.shield) && not already_hidden then
               P.ribbon ~ppu c it.p ~step:(Float.max 3. (c.height /. 2.5))
             else [||]
           in
@@ -1947,28 +1968,28 @@ let layout t (cam : Camera.t) =
       in
       (* A quad of an image, its top left corner at the offset (device pixels) from the
          anchor. *)
-      let image (e : Text_atlas.entry) ~ox ~oy =
+      let image ?(snap = 1.) (e : Text_atlas.entry) ~ox ~oy =
         let x0 = float e.x
         and y0 = float e.y
         and x1 = float (e.x + e.w)
         and y1 = float (e.y + e.h) in
         let ax = it.p.x and ay = it.p.y in
         let b = !nv in
-        vert ~ax ~ay ~ox ~oy ~u:x0 ~w:y0 ~cls ~t0 ~dir ~snap:1.;
+        vert ~ax ~ay ~ox ~oy ~u:x0 ~w:y0 ~cls ~t0 ~dir ~snap;
         vert ~ax ~ay
           ~ox:(ox +. float e.w)
-          ~oy ~u:x1 ~w:y0 ~cls ~t0 ~dir ~snap:1.;
+          ~oy ~u:x1 ~w:y0 ~cls ~t0 ~dir ~snap;
         vert ~ax ~ay
           ~ox:(ox +. float e.w)
           ~oy:(oy +. float e.h)
-          ~u:x1 ~w:y1 ~cls ~t0 ~dir ~snap:1.;
+          ~u:x1 ~w:y1 ~cls ~t0 ~dir ~snap;
         vert ~ax ~ay ~ox
           ~oy:(oy +. float e.h)
-          ~u:x0 ~w:y1 ~cls ~t0 ~dir ~snap:1.;
+          ~u:x0 ~w:y1 ~cls ~t0 ~dir ~snap;
         quad b (b + 1) (b + 2) (b + 3)
       in
-      let centred (e : Text_atlas.entry) =
-        image e ~ox:(float (-(e.w / 2))) ~oy:(float (-(e.h / 2)))
+      let centred ?(snap = 1.) (e : Text_atlas.entry) =
+        image ~snap e ~ox:(float (-(e.w / 2))) ~oy:(float (-(e.h / 2)))
       in
       if Array.length strips = 0 then
         begin match (icon, text) with
@@ -1981,7 +2002,7 @@ let layout t (cam : Camera.t) =
                   ~ox:(float (-(e.w / 2)))
                   ~oy:(Float.round (((c.icon /. 2.) +. P.icon_gap) *. dpr)))
               text
-        | None, Some e -> centred e
+        | None, Some e -> centred ~snap:(if c.shield then 2. else 1.) e
         | None, None -> ()
         end
       else begin
@@ -2283,7 +2304,7 @@ let overlaps t (cam : Camera.t) =
       (fun it ->
         let c = it.c in
         let strips =
-          if c.line then
+          if c.line && not c.shield then
             P.ribbon ~ppu c it.p ~step:(Float.max 3. (c.height /. 2.5))
           else [||]
         in

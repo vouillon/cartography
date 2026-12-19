@@ -65,6 +65,8 @@ let random_chunk st id =
           repeat = 0.;
           max_angle = 0.;
           icon = 0.;
+          offset = 0.;
+          shield = false;
           xs = [| 0. |];
           ys = [| 0. |];
         })
@@ -148,6 +150,8 @@ let test_random () =
       repeat = 0.;
       max_angle = 0.;
       icon = 0.;
+      offset = 0.;
+      shield = false;
       xs = [| 0. |];
       ys = [| 0. |];
     }
@@ -215,6 +219,8 @@ let test_map map =
                   repeat = st.repeat_px;
                   max_angle = st.max_angle;
                   icon = 0.;
+                  offset = st.offset_px;
+                  shield = Option.is_some st.shield;
                   xs =
                     Array.init n (fun q ->
                         l.origin_x +. l.points.{2 * (b.point_first + q)});

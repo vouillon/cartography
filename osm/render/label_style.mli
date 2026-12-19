@@ -99,6 +99,32 @@ val compile_text :
 (** Zero-allocation {!text} over dictionary-coded tag slices (apply it to
     [~lang ~keys ~values] once per batch). *)
 
+val shield_class : Style.tags -> int option
+(** The road [ref] shield label class ([ref_motorway], [ref_trunk],
+    [ref_primary], [ref_secondary]) for a highway way, or [None]. *)
+
+val shield_text : Style.tags -> string option
+(** The first cleaned [ref] value suitable for a road shield (non-empty valid
+    UTF-8, at most 12 code points), or [None]. *)
+
+val compile_shield :
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  int ->
+  int ->
+  (int * string) option
+(** [compile_shield ~keys ~values sc row]: zero-allocation road shield
+    [(cls, ref_text)] for a classified line row, or [None]. *)
+
+val compile_name :
+  lang:string option ->
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  int ->
+  string option
+(** Zero-allocation name lookup ([name:<lang>], [name], [int_name]) without
+    [ref] fallback, used alongside road shields. *)
+
 val place_priority : cls:int -> Style.tags -> int
 (** The base of the class plus a population term (and a capital bonus). *)
 

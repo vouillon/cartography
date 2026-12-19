@@ -63,6 +63,8 @@ type t = {
   mutable bottom : int;
   mutable font : string;
       (** Of the canvas context, to set it only when it changes. *)
+  mutable tracking : float;
+      (** Current [letterSpacing] in device pixels (nan when reset). *)
   mutable rasterised : int;
   mutable raster_ms : float;
   mutable upload_ms : float;
@@ -111,6 +113,7 @@ and pre = Coming of float | Drawn of int * int * Js.Unsafe.any
 and request = {
   r_seq : int;
   r_icon : int;  (** -1: a text. *)
+  r_cls : int;
   r_text : string;
   r_font : string;
   r_halo : float;
@@ -175,7 +178,7 @@ let create ?rows ?(icons = [||]) gl styles =
   let opts =
     Js.Unsafe.obj
       [|
-        ("alpha", Js.Unsafe.inject Js._false);
+        ("alpha", Js.Unsafe.inject Js._true);
         ("willReadFrequently", Js.Unsafe.inject Js._true);
       |]
   in
@@ -195,6 +198,7 @@ let create ?rows ?(icons = [||]) gl styles =
     ah = h0;
     rows;
     font = "";
+    tracking = nan;
     dpr = 1.;
     entries = Pair_tbl.create 1024;
     widths = Pair_tbl.create 4096;
@@ -269,6 +273,7 @@ let set_dpr t dpr =
     Pair_tbl.reset t.widths_old;
     Array.fill t.font_cache 0 (Array.length t.font_cache) "";
     t.font <- "";
+    t.tracking <- nan;
     let h = atlas_height ?rows:t.rows dpr in
     if h <> t.ah then begin
       if Option.is_none t.drawer then t.canvas##.height := h;
@@ -285,16 +290,30 @@ let set_dpr t dpr =
    plus the halo, and [Label_place.line_em] times it a line after the first (a point of
    interest's name of several lines, [Label_place.wrap]). Also the page's worker's. *)
 let block_px (s : Map_labels.style) ~dpr ~lines text_w =
-  let halo = s.halo_px *. dpr in
-  let w = int_of_float (Float.ceil (text_w +. (2. *. halo) +. 2.)) in
-  let h =
-    int_of_float
-      (Float.ceil
-         (s.size_px *. dpr
-          *. (1.5 +. (float (lines - 1) *. Label_place.line_em))
-         +. (2. *. halo) +. 2.))
-  in
-  (w, h)
+  match s.shield with
+  | Some sh ->
+      let bw = sh.border_px *. dpr in
+      let px = sh.pad_x *. dpr and py = sh.pad_y *. dpr in
+      let w = int_of_float (Float.ceil (text_w +. (2. *. (px +. bw)) +. 2.)) in
+      let h =
+        int_of_float
+          (Float.ceil
+             ((s.size_px *. dpr
+              *. (1.1 +. (float (lines - 1) *. Label_place.line_em)))
+             +. (2. *. (py +. bw)) +. 2.))
+      in
+      (w, h)
+  | None ->
+      let halo = s.halo_px *. dpr in
+      let w = int_of_float (Float.ceil (text_w +. (2. *. halo) +. 2.)) in
+      let h =
+        int_of_float
+          (Float.ceil
+             (s.size_px *. dpr
+              *. (1.5 +. (float (lines - 1) *. Label_place.line_em))
+             +. (2. *. halo) +. 2.))
+      in
+      (w, h)
 
 let pixel_size t ~cls ?(lines = 1) text_w =
   block_px t.styles.(cls) ~dpr:t.dpr ~lines text_w
@@ -322,11 +341,20 @@ let least_width (s : Map_labels.style) ~dpr text =
       float !n *. s.size_px *. dpr *. 0.18)
     text
 
+let set_tracking ctx tr =
+  set ctx "letterSpacing"
+    (str (if tr >. 0. then Printf.sprintf "%.2fpx" tr else "0px"))
+
 let set_font t cls =
   let f = font t cls in
   if not (String.equal f t.font) then begin
     set t.ctx "font" (str f);
     t.font <- f
+  end;
+  let tr = t.styles.(cls).tracking_px *. t.dpr in
+  if tr <>. t.tracking then begin
+    set_tracking t.ctx tr;
+    t.tracking <- tr
   end
 
 (* Two-generation cap on [t.widths] so long panning sessions do not grow
@@ -463,7 +491,85 @@ let alloc t w h =
    never bleeds stale pixels. *)
 (* Drawing a text into a 2D context (the atlas's canvas, or the worker's): its rectangle
    [(x0, y0, w, h)] cleared, with the gutter and the shelf's height ([cw], [ch]). *)
-let draw_text (c : Js.Unsafe.any) ~font ~halo text ~x0 ~y0 ~w ~h ~cw ~ch =
+let css_colour (col : Map_pack.colour) =
+  let ch f = max 0 (min 255 (int_of_float (Float.round (f *. 255.)))) in
+  if col.a >=. 1. then
+    Printf.sprintf "rgb(%d,%d,%d)" (ch col.r) (ch col.g) (ch col.b)
+  else
+    Printf.sprintf "rgba(%d,%d,%d,%.3f)" (ch col.r) (ch col.g) (ch col.b) col.a
+
+let draw_shield (c : Js.Unsafe.any) ~font ~tracking ~(sh : Map_labels.shield)
+    ~text_colour ~dpr text ~x0 ~y0 ~w ~h ~cw ~ch =
+  let call name args =
+    ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any)
+  in
+  let rect =
+    [| num (float x0); num (float y0); num (float w); num (float h) |]
+  in
+  call "save" [||];
+  set c "globalCompositeOperation" (str "source-over");
+  call "clearRect"
+    [| num (float x0); num (float y0); num (float cw); num (float ch) |];
+  call "beginPath" [||];
+  call "rect" rect;
+  call "clip" [||];
+  let bw = sh.border_px *. dpr in
+  let inset = 1. +. (bw /. 2.) in
+  let pw = Float.max 1. (float w -. (2. *. inset))
+  and ph = Float.max 1. (float h -. (2. *. inset)) in
+  let rad =
+    Float.min (sh.radius_px *. dpr) (Float.min (pw /. 2.) (ph /. 2.))
+  in
+  let rx = float x0 +. inset and ry = float y0 +. inset in
+  call "beginPath" [||];
+  call "moveTo" [| num (rx +. rad); num ry |];
+  call "arcTo"
+    [| num (rx +. pw); num ry; num (rx +. pw); num (ry +. ph); num rad |];
+  call "arcTo"
+    [| num (rx +. pw); num (ry +. ph); num rx; num (ry +. ph); num rad |];
+  call "arcTo" [| num rx; num (ry +. ph); num rx; num ry; num rad |];
+  call "arcTo" [| num rx; num ry; num (rx +. pw); num ry; num rad |];
+  call "closePath" [||];
+  set c "fillStyle" (str (css_colour sh.fill));
+  call "fill" [||];
+  if bw >. 0. && sh.border.a >. 0. then begin
+    set c "lineWidth" (num bw);
+    set c "strokeStyle" (str (css_colour sh.border));
+    call "stroke" [||]
+  end;
+  set c "font" (str font);
+  set_tracking c tracking;
+  set c "textBaseline" (str "middle");
+  set c "textAlign" (str "center");
+  set c "direction" (str "inherit");
+  set c "fillStyle" (str (css_colour text_colour));
+  let cx = float x0 +. (float w /. 2.)
+  and cy = float y0 +. (float h /. 2.) in
+  let m : Js.Unsafe.any = Js.Unsafe.meth_call c "measureText" [| str text |] in
+  let metric k =
+    let v = Js.Unsafe.get m k in
+    if String.equal (Js.to_string (Js.typeof v)) "number" then
+      Js.float_of_number (Js.Unsafe.coerce v)
+    else nan
+  in
+  let asc = metric "actualBoundingBoxAscent"
+  and desc = metric "actualBoundingBoxDescent"
+  and left = metric "actualBoundingBoxLeft"
+  and right = metric "actualBoundingBoxRight" in
+  let tx =
+    if Float.is_finite left && Float.is_finite right then
+      cx +. ((left -. right) /. 2.)
+    else cx
+  and ty =
+    if Float.is_finite asc && Float.is_finite desc then
+      cy +. ((asc -. desc) /. 2.)
+    else cy
+  in
+  call "fillText" [| str text; num tx; num ty |];
+  call "restore" [||]
+
+let draw_text (c : Js.Unsafe.any) ~font ~halo ?(tracking = 0.) text ~x0 ~y0 ~w
+    ~h ~cw ~ch =
   let call name args =
     ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any)
   in
@@ -479,18 +585,20 @@ let draw_text (c : Js.Unsafe.any) ~font ~halo text ~x0 ~y0 ~w ~h ~cw ~ch =
   call "rect" rect;
   call "clip" [||];
   set c "font" (str font);
+  set_tracking c tracking;
   set c "textBaseline" (str "middle");
   set c "direction" (str "inherit");
   set c "lineJoin" (str "round");
-  (* One line: from the left margin, centred vertically. Several (a point of interest's
-     name): each centred, the first in the place of one line's, the others
-     [Label_place.line_em] font sizes apart (the size from the image's height,
-     {!block_px}). *)
+  (* One line: from the left margin (or centred when tracked), centred vertically.
+     Several: each centred, spaced by [Label_place.line_em] font sizes. *)
   let lines =
     match String.split_on_char '\n' text with
-    | [ l ] ->
+    | [ l ] when tracking <=. 0. ->
         set c "textAlign" (str "left");
         [ (l, float x0 +. halo +. 1., float y0 +. (float h /. 2.)) ]
+    | [ l ] ->
+        set c "textAlign" (str "center");
+        [ (l, float x0 +. (float w /. 2.), float y0 +. (float h /. 2.)) ]
     | ls ->
         set c "textAlign" (str "center");
         let n = List.length ls in
@@ -527,10 +635,17 @@ let clear_size t ~x0 ~y0 ~sh w = (min (w + 1) (t.aw - x0), min sh (t.ah - y0))
 let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
   let s = t.styles.(cls) in
   let cw, ch = clear_size t ~x0 ~y0 ~sh w in
-  draw_text t.ctx ~font:(font t cls) ~halo:(s.halo_px *. t.dpr) text ~x0 ~y0 ~w
-    ~h ~cw ~ch;
-  (* restore () resets the font. *)
-  t.font <- ""
+  let tracking = s.tracking_px *. t.dpr in
+  (match s.shield with
+  | Some sh ->
+      draw_shield t.ctx ~font:(font t cls) ~tracking ~sh ~text_colour:s.colour
+        ~dpr:t.dpr text ~x0 ~y0 ~w ~h ~cw ~ch
+  | None ->
+      draw_text t.ctx ~font:(font t cls) ~halo:(s.halo_px *. t.dpr) ~tracking
+        text ~x0 ~y0 ~w ~h ~cw ~ch);
+  (* restore () resets the font and letterSpacing. *)
+  t.font <- "";
+  t.tracking <- nan
 
 (* Icons (points of interest, December 12, 2026): one image per icon, whatever the class
    (the shader colours it as the class's text: coverage in red, halo in green), under the
@@ -599,7 +714,8 @@ let rasterise_icon t i ~x0 ~y0 ~sh (w, h) =
   draw_icon t.ctx
     ~path:(icon_path t.paths t.icons i)
     t.icons.(i) ~dpr:t.dpr ~x0 ~y0 ~w ~h ~cw ~ch;
-  t.font <- ""
+  t.font <- "";
+  t.tracking <- nan
 
 (* ---- Drawing elsewhere (the label worker) ---- *)
 
@@ -622,6 +738,7 @@ let request t (seq, sl) =
     {
       r_seq = seq;
       r_icon = icon;
+      r_cls = cls;
       r_text = text;
       r_font = font;
       r_halo = halo;
@@ -670,6 +787,7 @@ let set_drawer t d =
   if t.canvas##.width <> cw then t.canvas##.width := cw;
   if t.canvas##.height <> ch then t.canvas##.height := ch;
   t.font <- "";
+  t.tracking <- nan;
   clear t
 
 let waiting t = Pair_tbl.length t.waiting
@@ -705,11 +823,11 @@ let send t =
   | Some f, (_ :: _ as l) ->
       let l = Array.of_list (List.rev l) in
       t.requests <- [];
-      let reqs = new%js Typed_array.float64Array (7 * Array.length l) in
+      let reqs = new%js Typed_array.float64Array (8 * Array.length l) in
       Array.iteri
         (fun i r ->
           List.iteri
-            (fun j v -> Typed_array.set reqs ((7 * i) + j) (Js.float v))
+            (fun j v -> Typed_array.set reqs ((8 * i) + j) (Js.float v))
             [
               float r.r_seq;
               float r.r_icon;
@@ -718,6 +836,7 @@ let send t =
               float r.r_h;
               float r.r_cw;
               float r.r_ch;
+              float r.r_cls;
             ])
         l;
       let strings a =
@@ -737,7 +856,7 @@ let send t =
 (* The drawer's side: each image drawn on [canvas] (grown as needed) and read; the
    answer, and the buffers to transfer. *)
 let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
-    (d : Js.Unsafe.any) =
+    ~(styles : Map_labels.style array) (d : Js.Unsafe.any) =
   let reqs : Typed_array.float64Array Js.t =
     Js.Unsafe.get d (Js.string "reqs")
   in
@@ -747,8 +866,8 @@ let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
     Js.Unsafe.get d (Js.string "fonts")
   in
   let dpr = Js.float_of_number (Js.Unsafe.get d (Js.string "dpr")) in
-  let n = reqs##.length / 7 in
-  let g i j = Js.float_of_number (Typed_array.unsafe_get reqs ((7 * i) + j)) in
+  let n = reqs##.length / 8 in
+  let g i j = Js.float_of_number (Typed_array.unsafe_get reqs ((8 * i) + j)) in
   let gi i j = int_of_float (g i j) in
   let get_s a i =
     Js.to_string (Js.Optdef.get (Js.array_get a i) (fun () -> Js.string ""))
@@ -758,6 +877,7 @@ let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
     Array.init n (fun i ->
         let seq = g i 0 and icon = gi i 1 and halo = g i 2 in
         let w = gi i 3 and h = gi i 4 and cw = gi i 5 and ch = gi i 6 in
+        let cls = gi i 7 in
         if cw > Js.Unsafe.get canvas (Js.string "width") then
           Js.Unsafe.set canvas (Js.string "width") (num (float cw));
         if ch > Js.Unsafe.get canvas (Js.string "height") then
@@ -768,16 +888,30 @@ let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
                ~path:(icon_path paths icons icon)
                icons.(icon) ~dpr ~x0:0 ~y0:0 ~w ~h ~cw ~ch
            else
-             draw_text ctx ~font:(get_s fonts i) ~halo (get_s texts i) ~x0:0
-               ~y0:0 ~w ~h ~cw ~ch
+             let style =
+               if cls >= 0 && cls < Array.length styles then Some styles.(cls)
+               else None
+             in
+             let tracking =
+               match style with
+               | Some s -> s.tracking_px *. dpr
+               | None -> 0.
+             in
+             match style with
+             | Some ({ shield = Some sh; colour; _ } : Map_labels.style) ->
+                 draw_shield ctx ~font:(get_s fonts i) ~tracking ~sh
+                   ~text_colour:colour ~dpr (get_s texts i) ~x0:0 ~y0:0 ~w ~h
+                   ~cw ~ch
+             | _ ->
+                 draw_text ctx ~font:(get_s fonts i) ~halo ~tracking
+                   (get_s texts i) ~x0:0 ~y0:0 ~w ~h ~cw ~ch
          with _ ->
-           (* Clear to black so a failed draw never reads back stale pixels from
-              the previous label in the batch. *)
+           (* Clear to transparent/black so a failed draw never reads back stale pixels
+              from the previous label in the batch. *)
            ignore (Js.Unsafe.meth_call ctx "save" [||] : Js.Unsafe.any);
            set ctx "globalCompositeOperation" (str "source-over");
-           set ctx "fillStyle" (str "#000");
            ignore
-             (Js.Unsafe.meth_call ctx "fillRect"
+             (Js.Unsafe.meth_call ctx "clearRect"
                 [| num 0.; num 0.; num (float cw); num (float ch) |]
                : Js.Unsafe.any);
            ignore (Js.Unsafe.meth_call ctx "restore" [||] : Js.Unsafe.any));

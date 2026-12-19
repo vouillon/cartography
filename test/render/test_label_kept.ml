@@ -285,6 +285,8 @@ let chunk_cands t i =
                   repeat = st.repeat_px;
                   max_angle = st.max_angle;
                   icon;
+                  offset = st.offset_px;
+                  shield = Option.is_some st.shield;
                   xs =
                     Array.init n (fun q ->
                         l.origin_x +. l.points.{2 * (b.point_first + q)});
@@ -602,6 +604,8 @@ let replay ?map ?view_at file =
                repeat = float_of_string rep;
                max_angle = float_of_string ang;
                icon = float_of_string icon;
+               offset = 0.;
+               shield = false;
                xs = fl xs;
                ys = fl ys;
              }

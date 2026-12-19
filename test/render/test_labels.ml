@@ -18,7 +18,8 @@ let check name ok detail =
 
 let cand ?(priority = 0) ?(osm_type = 0) ?(piece = 0) ?(cls = 0) ?(line = false)
     ?(width = 60.) ?(height = 16.) ?(padding = 2.) ?(repeat = 0.)
-    ?(max_angle = 45.) ?(icon = 0.) ~id ?(text = "t" ^ string_of_int id) xs ys =
+    ?(max_angle = 45.) ?(icon = 0.) ?(offset = 0.) ?(shield = false) ~id
+    ?(text = "t" ^ string_of_int id) xs ys =
   {
     P.priority;
     osm_type;
@@ -33,6 +34,8 @@ let cand ?(priority = 0) ?(osm_type = 0) ?(piece = 0) ?(cls = 0) ?(line = false)
     repeat;
     max_angle;
     icon;
+    offset;
+    shield;
     xs = Array.of_list xs;
     ys = Array.of_list ys;
   }
@@ -275,6 +278,11 @@ let style : Map_labels.style =
     repeat_px = 0.;
     max_angle = 45.;
     padding_px = 2.;
+    uppercase = false;
+    tracking_px = 0.;
+    wrap_chars = 0;
+    offset_px = 0.;
+    shield = None;
   }
 
 let chunk () : Map_labels.t =
@@ -788,6 +796,28 @@ let test_style () =
              (Array.to_list
                 (Array.map (fun (s : Map_labels.style) -> s.name) s)))
         = Array.length s)
+    "";
+  check "road ref shields: class, first-ref extraction and style"
+    (let styles = Label_style.styles () in
+     let rm = Label_style.index "ref_motorway"
+     and rt = Label_style.index "ref_trunk"
+     and rp = Label_style.index "ref_primary"
+     and rs = Label_style.index "ref_secondary" in
+     Label_style.shield_class [ ("highway", "motorway") ] = Some rm
+     && Label_style.shield_class [ ("highway", "trunk"); ("tunnel", "yes") ]
+        = Some rt
+     && Label_style.shield_class [ ("highway", "primary") ] = Some rp
+     && Label_style.shield_class [ ("highway", "secondary") ] = Some rs
+     && Label_style.shield_class [ ("highway", "residential") ] = None
+     && Label_style.shield_text [ ("ref", "A 6;E 15") ] = Some "A 6"
+     && Label_style.shield_text [ ("ref", "Very Long Route Name 1234") ] = None
+     && Label_style.shield_text [ ("ref", "  ") ] = None
+     && Option.is_some styles.(rm).shield
+     && Option.is_some styles.(rs).shield
+     && styles.(Label_style.index "country").uppercase
+     && styles.(Label_style.index "country").tracking_px > 0.
+     && styles.(Label_style.index "village").wrap_chars = 14
+     && styles.(Label_style.index "road_path").offset_px > 0.)
     ""
 
 (* Density: isolation zooms of places. *)
@@ -1850,9 +1880,94 @@ let test_poi_icon_fallback () =
     && no_overlaps (Array.append (step first 1) e1))
     ""
 
+let test_primitives () =
+  let ppu = 1. in
+  (* 1. Manifest-driven wrap_chars overrides cls_name fallback. *)
+  check "label_text honours manifest wrap_chars"
+    (String.equal
+       (P.label_text ~wrap_chars:14 ~icon:0. ~cls_name:"village"
+          "Saint-Rémy-en-Bouzemont")
+       "Saint-Rémy-en-\nBouzemont"
+    && String.equal
+         (P.label_text ~wrap_chars:10 ~icon:0. ~cls_name:"city" "New York City")
+         "New York\nCity")
+    "";
+  (* 2. Road ref shields: placed upright even on a sharp zigzag where a regular
+     curved line label is rejected, and deduplicated in 2D across parallel paths. *)
+  let zig_xs = List.init 21 (fun i -> float (i * 10))
+  and zig_ys = List.init 21 (fun i -> if i mod 2 = 0 then 0. else 10.) in
+  let shield =
+    cand ~id:1 ~cls:10 ~line:true ~shield:true ~width:34. ~height:18.
+      ~repeat:280. ~text:"A 6" zig_xs zig_ys
+  in
+  let ps = P.place ~ppu [| shield |] in
+  check "shield placed upright on zigzag path with single box"
+    (Array.length ps >= 1
+    && Array.for_all
+         (fun (q : P.placed) -> not q.reversed && List.length q.boxes = 1)
+         ps)
+    "";
+  let parallel =
+    cand ~id:2 ~cls:10 ~line:true ~shield:true ~width:34. ~height:18.
+      ~repeat:280. ~text:"A 6" [ 0.; 500. ] [ 25.; 25. ]
+  and straight =
+    cand ~id:1 ~cls:10 ~line:true ~shield:true ~width:34. ~height:18.
+      ~repeat:280. ~text:"A 6" [ 0.; 500. ] [ 0.; 0. ]
+  in
+  let ps2 = P.place ~ppu [| straight; parallel |] in
+  check "parallel highway shields deduplicated within repeat distance"
+    (Array.length ps2 >= 1
+    && Array.for_all (fun (q : P.placed) -> q.cand = 0) ps2)
+    "";
+  (* 3. Offset line labels: collision boxes and ribbon both shift above the
+     horizontal path (screen -y, world +y) regardless of path direction. *)
+  let off = 10. in
+  let r_cand =
+    cand ~id:1 ~line:true ~width:60. ~height:12. ~offset:off [ 0.; 200. ]
+      [ 0.; 0. ]
+  and l_cand =
+    cand ~id:2 ~line:true ~width:60. ~height:12. ~offset:off [ 200.; 0. ]
+      [ 100.; 100. ]
+  in
+  let po = P.place ~ppu [| r_cand; l_cand |] in
+  let pr = Array.find_opt (fun (q : P.placed) -> q.cand = 0) po
+  and pl = Array.find_opt (fun (q : P.placed) -> q.cand = 1) po in
+  let ok_offset c (q : P.placed) y0 =
+    let r = P.ribbon ~ppu c q ~step:10. in
+    Float.abs (q.y -. (y0 +. off)) < 1e-6
+    && List.for_all
+         (fun (_, sy0, _, sy1) ->
+           let cy = 0.5 *. (sy0 +. sy1) in
+           Float.abs (cy -. ((-.y0) -. off)) < 1e-6)
+         q.boxes
+    && Array.length r > 2
+    && Array.for_all
+         (fun (s : P.strip) -> Float.abs (s.py -. (y0 +. off)) < 1e-6)
+         r
+  in
+  check "offset line label shifts collision boxes and ribbon equally for LTR & reversed"
+    (match (pr, pl) with
+    | Some pr, Some pl -> ok_offset r_cand pr 0. && ok_offset l_cand pl 100.
+    | _ -> false)
+    "";
+  (* A blocker sitting directly on the un-offset path does not collide with the
+     offset label if the offset clears it. *)
+  let on_path =
+    cand ~id:3 ~priority:10 ~width:40. ~height:6. ~padding:0. [ 100. ] [ 0. ]
+  in
+  let r_off =
+    cand ~id:4 ~line:true ~width:60. ~height:8. ~padding:0. ~offset:10.
+      [ 0.; 200. ] [ 0.; 0. ]
+  in
+  let po2 = P.place ~ppu [| on_path; r_off |] in
+  check "offset line label clears blocker seated on the path itself"
+    (Array.length po2 = 2 && no_overlaps po2)
+    ""
+
 let () =
   test_wrap ();
   test_poi_icon_fallback ();
+  test_primitives ();
   test_placement ();
   test_chain ();
   test_instances ();

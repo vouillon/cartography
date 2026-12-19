@@ -319,7 +319,7 @@ type t = {
 val magic : string
 
 val version : int
-(** The latest: 13. *)
+(** The latest: 14. *)
 
 val version_of :
   ?extras:bool ->
@@ -328,6 +328,7 @@ val version_of :
   ?merged_sets:bool ->
   ?patterns:bool ->
   ?offsets:bool ->
+  ?label_ext:bool ->
   chunk_format:int ->
   content_hash:content_hash ->
   unit ->
@@ -339,10 +340,11 @@ val version_of :
     SHA-256/128), with label sets merged up to a stored size ([merged_sets]: a
     set's [set_chunk_bytes] not 0) 12 (format 3, SHA-256/128), with an area
     pattern ([patterns]) or a stroke beside its line ([offsets]) 13 (format 3,
+    SHA-256/128), with extended label styles ([label_ext]) 14 (format 3,
     SHA-256/128).
     @raise Invalid_argument
-      for format 2 with SHA-256/128, or extras, dashes, patterns or offsets
-      otherwise. *)
+      for format 2 with SHA-256/128, or extras, dashes, patterns, offsets or
+      extended label styles otherwise. *)
 
 val has_dashes : t -> bool
 (** A layer has a dash. *)
@@ -352,6 +354,10 @@ val has_patterns : t -> bool
 
 val has_offsets : t -> bool
 (** A stroke has an offset (written as version 13). *)
+
+val has_label_ext : t -> bool
+(** A label class uses manifest v14 extended typography (written as version 14).
+*)
 
 val has_merged_sets : label_extras -> bool
 (** A label set has a [set_chunk_bytes] (written as version 12). *)

@@ -548,6 +548,11 @@ let synthetic_manifest ~fanout ~counts =
       repeat_px = 200.;
       max_angle = 40.;
       padding_px = 2.;
+      uppercase = false;
+      tracking_px = 0.;
+      wrap_chars = 0;
+      offset_px = 0.;
+      shield = None;
     }
   in
   let paint =
@@ -959,7 +964,69 @@ let test_offsets ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
       bad_bytes "version 13: offset of layer 0.5" (set 0 0.5);
       bad_bytes "version 13: an offset on the fill layer 0" (set 0 0.);
       bad_bytes "version 13: offset of 9 widths" (set 1 9.);
-      bad_bytes "version 13: reference max_px 300" (set 5 300.)
+      bad_bytes "version 13: reference max_px 300" (set 5 300.);
+  (* Version 14: extended label style fields (uppercase, tracking, wrap, offset,
+     shields). Older versions read without them; format 2 rejects them. *)
+  let sh : Map_labels.shield =
+    {
+      fill = { r = 0.25; g = 0.5; b = 0.75; a = 1. };
+      border = { r = 1.; g = 1.; b = 1.; a = 1. };
+      border_px = 1.5;
+      pad_x = 5.;
+      pad_y = 2.;
+      radius_px = 3.;
+    }
+  in
+  let with_lstyle (s : Map_labels.style) (m : Map_manifest.t) =
+    { m with label_classes = [| s; m.label_classes.(1) |] }
+  in
+  let s_ext : Map_labels.style =
+    {
+      (m8.label_classes.(0)) with
+      uppercase = true;
+      tracking_px = 2.5;
+      wrap_chars = 14;
+      offset_px = 8.5;
+      shield = Some sh;
+    }
+  in
+  let m14 = with_lstyle s_ext m8 in
+  let b14 = Map_manifest.to_bytes m14 in
+  let r14 = Map_manifest.read (src_of b14) in
+  check "manifest of version 14 (extended label style): read back, rewrite identical"
+    (Bytes.get_int32_le b14 8 = 14l
+    && Map_manifest.has_label_ext r14
+    && r14.label_classes = m14.label_classes
+    && r14.extras = m14.extras && r14.chunks = m14.chunks
+    && Bytes.equal (Map_manifest.to_bytes r14) b14)
+    "";
+  let b13 = Bytes.copy b14 in
+  Bytes.set_int32_le b13 8 13l;
+  let r13 = Map_manifest.read (src_of b13) in
+  check "manifest of version 14 called version 13: extended label fields default"
+    ((not (Map_manifest.has_label_ext r13))
+    && r13.label_classes.(0) = Map_labels.plain_style s_ext)
+    "";
+  check "manifest version_of for label_ext"
+    (Map_manifest.version_of ~label_ext:true ~chunk_format:3
+       ~content_hash:Sha256_128 ()
+     = 14
+    &&
+    match
+      Map_manifest.version_of ~label_ext:true ~chunk_format:2
+        ~content_hash:Blake2b_128 ()
+    with
+    | _ -> false
+    | exception Invalid_argument _ -> true)
+    "";
+  bad "version 14: negative tracking"
+    (with_lstyle { s_ext with tracking_px = -1. } m8);
+  bad "version 14: negative wrap_chars"
+    (with_lstyle { s_ext with wrap_chars = -2 } m8);
+  bad "version 14: huge offset_px"
+    (with_lstyle { s_ext with offset_px = 100. } m8);
+  bad "version 14: invalid shield radius"
+    (with_lstyle { s_ext with shield = Some { sh with radius_px = -1. } } m8)
 
 (* Version 10: dashed strokes, with and without the label sets and icons of version 9;
    older versions read without dashes (their spare slots were written 0). Version 11:
@@ -1331,9 +1398,9 @@ let test_manifest () =
     && raises (fun () ->
         Map_manifest.check { m with content_hash = Sha256_128 }))
     "accepted";
-  (let b14 = Bytes.copy b8 in
-   Bytes.set_int32_le b14 8 14l;
-   bad_bytes "manifest version 14" b14;
+  (let b15 = Bytes.copy b8 in
+   Bytes.set_int32_le b15 8 15l;
+   bad_bytes "manifest version 15" b15;
    (* Version 8 bytes called version 9: no label sets nor icons. *)
    let b9 = Bytes.copy b8 in
    Bytes.set_int32_le b9 8 9l;
@@ -2402,9 +2469,9 @@ let check_labels name (m : Map_manifest.t) src =
         (fun (l : Map_labels.t) ->
           Array.iter
             (fun (b : Map_labels.label) ->
-              (* An unnamed point of interest with a house number has both labels, in
-                 the label set of zoom 16.5 (December 15, 2026). *)
-              let key = (b.osm_type, b.id, b.piece, b.cls = housenumber_cls) in
+              (* An unnamed point of interest with a house number, or a road with both a
+                 street name and a ref shield, emits one label per class. *)
+              let key = (b.osm_type, b.id, b.piece, b.cls) in
               if Hashtbl.mem ids key then incr dup_ids;
               Hashtbl.replace ids key ();
               if
@@ -2546,6 +2613,8 @@ let check_labels name (m : Map_manifest.t) src =
               repeat = st.repeat_px;
               max_angle = st.max_angle;
               icon = 0.;
+              offset = st.offset_px;
+              shield = Option.is_some st.shield;
               xs =
                 Array.init n (fun q ->
                     l.origin_x +. l.points.{2 * (b.point_first + q)});
@@ -2610,6 +2679,8 @@ let check_labels name (m : Map_manifest.t) src =
               repeat = st.repeat_px;
               max_angle = st.max_angle;
               icon = 0.;
+              offset = st.offset_px;
+              shield = Option.is_some st.shield;
               xs =
                 Array.init n (fun q ->
                     l.origin_x +. l.points.{2 * (b.point_first + q)});
@@ -2836,7 +2907,7 @@ let check_label_source name db (m : Map_manifest.t) src =
         in
         Array.iter
           (fun (l : Map_labels.label) ->
-            Hashtbl.replace h (l.osm_type, l.id, l.piece) (i, ch, l))
+            Hashtbl.replace h (l.osm_type, l.id, l.piece, l.cls) (i, ch, l))
           ch.labels
       done;
       let q = Chunk_build.v3_quantum k in
@@ -2851,7 +2922,10 @@ let check_label_source name db (m : Map_manifest.t) src =
       |> Q.iter_rows (fun r ->
           incr rows;
           let key =
-            (Row.get r T.osm_type, float (Row.get r T.osm_id), Row.get r T.piece)
+            ( Row.get r T.osm_type,
+              float (Row.get r T.osm_id),
+              Row.get r T.piece,
+              Row.get r T.cls )
           in
           match Hashtbl.find_opt h key with
           | None -> incr missing
@@ -3163,12 +3237,13 @@ let check_map ?(v3 = false) name db ~tables ~dir =
        (Map_manifest.content_hash_name kind)
        (String.get_int32_le (read_file manifest) 8))
     (m.content_hash = kind && m'.content_hash = kind
-    (* The style's dashes (some in widths) and area patterns: version 13 in format
-       3, neither in format 2. *)
+    (* The style's dashes (some in widths), area patterns and extended label
+       styles: version 14 in format 3, none in format 2. *)
     && Bool.equal (Map_manifest.has_dashes m') v3
     && Bool.equal (Map_manifest.has_dash_widths m') v3
     && Bool.equal (Map_manifest.has_patterns m') v3
-    && String.get_int32_le (read_file manifest) 8 = if v3 then 13l else 6l)
+    && Bool.equal (Map_manifest.has_label_ext m') v3
+    && String.get_int32_le (read_file manifest) 8 = if v3 then 14l else 6l)
     "";
   check
     (name ^ ": the hashes are those of the chunks' prefixes and tails")
@@ -4227,8 +4302,8 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
          (read_file (Filename.concat dir m'.paging.index)));
   check
     (name
-   ^ ": with points of interest, manifest version 13 (label sets merged, area \
-      patterns) read back")
+   ^ ": with points of interest, manifest version 14 (label sets merged, area \
+      patterns, extended label styles) read back")
     (Map_manifest.complete m' && m'.chunks = m.chunks && m'.extras = m.extras
     && Map_manifest.has_extras m'.extras
     && Map_manifest.has_merged_sets m'.extras
@@ -4237,7 +4312,8 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
            s.set_chunk_bytes = options.poi_label_bytes)
          m'.extras.sets
     && Map_manifest.has_patterns m'
-    && String.get_int32_le (read_file manifest) 8 = 13l)
+    && Map_manifest.has_label_ext m'
+    && String.get_int32_le (read_file manifest) 8 = 14l)
     "";
   check_set_merge name db m' src stats;
   (* A small size (1 kB stored): more chunks, merged from smaller pieces; the data file
@@ -4420,7 +4496,10 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                 | -1 -> 0.
                 | k -> m.extras.icons.(k).icon_px
               in
-              let text = Label_place.label_text ~icon ~cls_name:st.name b.text in
+              let text =
+                Label_place.label_text ~wrap_chars:st.wrap_chars ~icon
+                  ~cls_name:st.name b.text
+              in
               let c =
                 {
                   Label_place.priority = b.priority;
@@ -4449,6 +4528,8 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                   repeat = st.repeat_px;
                   max_angle = st.max_angle;
                   icon;
+                  offset = st.offset_px;
+                  shield = Option.is_some st.shield;
                   xs =
                     Array.init n (fun q ->
                         l.origin_x +. l.points.{2 * (b.point_first + q)});

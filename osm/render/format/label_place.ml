@@ -11,6 +11,8 @@ type candidate = {
   padding : float;
   repeat : float;
   max_angle : float;
+  offset : float;
+  shield : bool;
   icon : float;
   xs : float array;
   ys : float array;
@@ -680,8 +682,9 @@ let is_area_class = function
 
 let poi_text ~icon text = if icon >. 0. then wrap text else text
 
-let label_text ~icon ~cls_name text =
-  if icon >. 0. then wrap text
+let label_text ?(wrap_chars = 0) ~icon ~cls_name text =
+  if wrap_chars > 0 then wrap ~chars:wrap_chars text
+  else if icon >. 0. then wrap text
   else if is_area_class cls_name then wrap ~chars:area_wrap_chars text
   else text
 
@@ -786,127 +789,200 @@ let ensure_tmp r need =
     r.tmp_by <- Array.make cap 0.
   end
 
+(* Interpolate a world-pixel point along [cum]/[xs]/[ys] at arc length [dm] (metres). *)
+let[@inline] point_at cum xs ys ppu dm =
+  let si = segment cum dm in
+  let l = cum.(si) -. cum.(si - 1) in
+  let t = if l >. 0. then (dm -. cum.(si - 1)) /. l else 0. in
+  ( (xs.(si - 1) +. (t *. (xs.(si) -. xs.(si - 1)))) *. ppu,
+    -.(ys.(si - 1) +. (t *. (ys.(si) -. ys.(si - 1)))) *. ppu )
+
 (* Try a single anchor [s] (world pixels) for line candidate [i]. *)
 let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
     has_repeat same_bucket placed s =
   let a = s -. half_w and b = s +. half_w in
   if a >=. 0. && b <=. total && not (single && !placed) then begin
     let cum = g.cum and xs = c.xs and ys = c.ys in
-    let has_centre = ref false in
-    let cx_ref = ref 0. and cy_ref = ref 0. in
-    let too_close =
-      match !same_bucket with
-      | Some sb ->
-          let sm = s /. ppu in
-          let si = segment cum sm in
-          let l = cum.(si) -. cum.(si - 1) in
-          let t = if l >. 0. then (sm -. cum.(si - 1)) /. l else 0. in
-          let cx = (xs.(si - 1) +. (t *. (xs.(si) -. xs.(si - 1)))) *. ppu in
-          let cy = -.(ys.(si - 1) +. (t *. (ys.(si) -. ys.(si - 1)))) *. ppu in
-          has_centre := true;
-          cx_ref := cx;
-          cy_ref := cy;
-          Same.coords_too_close sb cx cy c.repeat
-      | None -> false
-    in
-    if (not too_close) && turns_ok g ppu a b c.height c.max_angle then begin
-      (* Boxes: squares of the text's height, every half height along it.
-         Stream collision checks linearly along [cum] with cached per-segment slope
-         and bail on first hit. *)
-      let span = b -. a in
-      let m = max 1 (int_of_float (Float.ceil (span /. hh))) in
-      ensure_tmp r (m + 1);
-      let bx = r.tmp_bx and by = r.tmp_by in
-      let fm = float m in
-      let seg = ref (segment cum (a /. ppu)) in
-      let cur_seg = ref (-1) in
-      let c_base = ref 0. in
-      let x_base = ref 0. and y_base = ref 0. in
-      let dx_pm = ref 0. and dy_pm = ref 0. in
-      let q = r.q in
-      let k = ref 0 in
-      let clear = ref true in
-      while !k <= m && !clear do
-        let kk = !k in
-        let dm = (a +. (span *. float kk /. fm)) /. ppu in
-        while !seg < n - 1 && cum.(!seg) <=. dm do
-          incr seg
-        done;
-        let si = !seg in
-        if si <> !cur_seg then begin
-          cur_seg := si;
-          let cb = cum.(si - 1) in
-          let l = cum.(si) -. cb in
-          c_base := cb;
-          x_base := xs.(si - 1);
-          y_base := ys.(si - 1);
-          if l >. 0. then begin
-            let inv_l = 1. /. l in
-            dx_pm := (xs.(si) -. xs.(si - 1)) *. inv_l;
-            dy_pm := (ys.(si) -. ys.(si - 1)) *. inv_l
-          end
-          else begin
-            dx_pm := 0.;
-            dy_pm := 0.
-          end
-        end;
-        let off = dm -. !c_base in
-        let x = (!x_base +. (off *. !dx_pm)) *. ppu in
-        let y = -.(!y_base +. (off *. !dy_pm)) *. ppu in
-        set_q q (x -. hh) (y -. hh) (x +. hh) (y +. hh);
-        if hits_any_q r then clear := false
-        else begin
-          bx.(kk) <- x;
-          by.(kk) <- y;
-          incr k
+    if c.shield then begin
+      (* Upright shield pill centred on the path at [s]: no curvature limit,
+         single upright collision box. *)
+      let sm = s /. ppu in
+      let cx, cy = point_at cum xs ys ppu sm in
+      let too_close =
+        match !same_bucket with
+        | Some sb -> Same.coords_too_close sb cx cy c.repeat
+        | None -> false
+      in
+      if not too_close then begin
+        let bx0 = cx -. half_w
+        and by0 = cy -. hh
+        and bx1 = cx +. half_w
+        and by1 = cy +. hh in
+        set_q r.q bx0 by0 bx1 by1;
+        if not (hits_any_q r) then begin
+          Grid.add_bbox r.grid r.q;
+          if has_repeat then
+            same_bucket := Some (Same.add ~line:true r.same c.cls c.text cx cy);
+          placed := true;
+          r.out <-
+            {
+              cand = i;
+              x = cx /. ppu;
+              y = -.cy /. ppu;
+              s = sm;
+              reversed = false;
+              icon_only = false;
+              boxes = [ (bx0, by0, bx1, by1) ];
+            }
+            :: r.out
         end
-      done;
-      if !clear then begin
-        if not !has_centre then
-          begin if m land 1 = 0 then begin
-            let mid_k = m lsr 1 in
-            cx_ref := bx.(mid_k);
-            cy_ref := by.(mid_k)
-          end
-          else begin
-            let sm = s /. ppu in
-            let si = segment cum sm in
-            let l = cum.(si) -. cum.(si - 1) in
-            let t = if l >. 0. then (sm -. cum.(si - 1)) /. l else 0. in
-            cx_ref := (xs.(si - 1) +. (t *. (xs.(si) -. xs.(si - 1)))) *. ppu;
-            cy_ref := -.(ys.(si - 1) +. (t *. (ys.(si) -. ys.(si - 1)))) *. ppu
-          end
-          end;
-        let cx = !cx_ref and cy = !cy_ref in
-        let x0 = bx.(0) and y0 = by.(0) and x1 = bx.(m) and y1 = by.(m) in
-        let reversed = x1 <. x0 || (x1 =. x0 && y1 <. y0) in
-        let boxes = ref [] in
-        for kk = m downto 0 do
-          let x = bx.(kk) and y = by.(kk) in
-          let bx0 = x -. hh
-          and by0 = y -. hh
-          and bx1 = x +. hh
-          and by1 = y +. hh in
-          set_q q bx0 by0 bx1 by1;
-          Grid.add_bbox r.grid q;
-          boxes := (bx0, by0, bx1, by1) :: !boxes
-        done;
-        if has_repeat then
-          same_bucket := Some (Same.add ~line:true r.same c.cls c.text cx cy);
-        placed := true;
-        r.out <-
-          {
-            cand = i;
-            x = cx /. ppu;
-            y = -.cy /. ppu;
-            s = s /. ppu;
-            reversed;
-            icon_only = false;
-            boxes = !boxes;
-          }
-          :: r.out
       end
     end
+    else
+      let has_centre = ref false in
+      let cx_ref = ref 0. and cy_ref = ref 0. in
+      let too_close =
+        match !same_bucket with
+        | Some sb ->
+            let cx, cy = point_at cum xs ys ppu (s /. ppu) in
+            has_centre := true;
+            cx_ref := cx;
+            cy_ref := cy;
+            Same.coords_too_close sb cx cy c.repeat
+        | None -> false
+      in
+      if (not too_close) && turns_ok g ppu a b c.height c.max_angle then begin
+        let has_off = c.offset <>. 0. in
+        let rev_off =
+          if not has_off then false
+          else
+            let px0, py0 = point_at cum xs ys ppu (a /. ppu) in
+            let px1, py1 = point_at cum xs ys ppu (b /. ppu) in
+            px1 <. px0 || (px1 =. px0 && py1 <. py0)
+        in
+        (* Boxes: squares of the text's height, every half height along it.
+           Stream collision checks linearly along [cum] with cached per-segment slope
+           and bail on first hit. *)
+        let span = b -. a in
+        let m = max 1 (int_of_float (Float.ceil (span /. hh))) in
+        ensure_tmp r (m + 1);
+        let bx = r.tmp_bx and by = r.tmp_by in
+        let fm = float m in
+        let seg = ref (segment cum (a /. ppu)) in
+        let cur_seg = ref (-1) in
+        let c_base = ref 0. in
+        let x_base = ref 0. and y_base = ref 0. in
+        let dx_pm = ref 0. and dy_pm = ref 0. in
+        let off_x = ref 0. and off_y = ref 0. in
+        let q = r.q in
+        let k = ref 0 in
+        let clear = ref true in
+        while !k <= m && !clear do
+          let kk = !k in
+          let dm = (a +. (span *. float kk /. fm)) /. ppu in
+          while !seg < n - 1 && cum.(!seg) <=. dm do
+            incr seg
+          done;
+          let si = !seg in
+          if si <> !cur_seg then begin
+            cur_seg := si;
+            let cb = cum.(si - 1) in
+            let l = cum.(si) -. cb in
+            c_base := cb;
+            x_base := xs.(si - 1);
+            y_base := ys.(si - 1);
+            if l >. 0. then begin
+              let inv_l = 1. /. l in
+              let dx = (xs.(si) -. xs.(si - 1)) *. inv_l
+              and dy = (ys.(si) -. ys.(si - 1)) *. inv_l in
+              dx_pm := dx;
+              dy_pm := dy;
+              if has_off then begin
+                (* Screen-space LTR unit tangent (+y down): (tx, ty);
+                   normal (-ty, tx) points below text, so shift by -offset * (nx, ny). *)
+                let tx = if rev_off then -.dx else dx
+                and ty = if rev_off then dy else -.dy in
+                let nx = -.ty and ny = tx in
+                off_x := -.nx *. c.offset;
+                off_y := -.ny *. c.offset
+              end
+            end
+            else begin
+              dx_pm := 0.;
+              dy_pm := 0.;
+              off_x := 0.;
+              off_y := 0.
+            end
+          end;
+          let off = dm -. !c_base in
+          let x = ((!x_base +. (off *. !dx_pm)) *. ppu) +. !off_x in
+          let y = (-.(!y_base +. (off *. !dy_pm)) *. ppu) +. !off_y in
+          set_q q (x -. hh) (y -. hh) (x +. hh) (y +. hh);
+          if hits_any_q r then clear := false
+          else begin
+            bx.(kk) <- x;
+            by.(kk) <- y;
+            incr k
+          end
+        done;
+        if !clear then begin
+          if has_off then begin
+            let mid_k = m lsr 1 in
+            if m land 1 = 0 then begin
+              cx_ref := bx.(mid_k);
+              cy_ref := by.(mid_k)
+            end
+            else begin
+              cx_ref := 0.5 *. (bx.(mid_k) +. bx.(mid_k + 1));
+              cy_ref := 0.5 *. (by.(mid_k) +. by.(mid_k + 1))
+            end
+          end
+          else if not !has_centre then
+            begin if m land 1 = 0 then begin
+              let mid_k = m lsr 1 in
+              cx_ref := bx.(mid_k);
+              cy_ref := by.(mid_k)
+            end
+            else begin
+              let cx, cy = point_at cum xs ys ppu (s /. ppu) in
+              cx_ref := cx;
+              cy_ref := cy
+            end
+            end;
+          let cx = !cx_ref and cy = !cy_ref in
+          let reversed =
+            if has_off then rev_off
+            else
+              let x0 = bx.(0) and y0 = by.(0) and x1 = bx.(m) and y1 = by.(m) in
+              x1 <. x0 || (x1 =. x0 && y1 <. y0)
+          in
+          let boxes = ref [] in
+          for kk = m downto 0 do
+            let x = bx.(kk) and y = by.(kk) in
+            let bx0 = x -. hh
+            and by0 = y -. hh
+            and bx1 = x +. hh
+            and by1 = y +. hh in
+            set_q q bx0 by0 bx1 by1;
+            Grid.add_bbox r.grid q;
+            boxes := (bx0, by0, bx1, by1) :: !boxes
+          done;
+          if has_repeat then
+            same_bucket := Some (Same.add ~line:true r.same c.cls c.text cx cy);
+          placed := true;
+          r.out <-
+            {
+              cand = i;
+              x = cx /. ppu;
+              y = -.cy /. ppu;
+              s = s /. ppu;
+              reversed;
+              icon_only = false;
+              boxes = !boxes;
+            }
+            :: r.out
+        end
+      end
   end
 
 (* Try to place candidate [i]; returns [true] if [geom] was computed during this attempt. *)
@@ -1803,4 +1879,11 @@ let ribbon ~ppu c p ~step =
           (dx /. l, dy /. l)
       in
       let tx, ty = if rev then (-.tx, -.ty) else (tx, ty) in
-      { px; py; nx = -.ty; ny = tx; u })
+      let nx = -.ty and ny = tx in
+      let px, py =
+        if c.offset <>. 0. then
+          let off_m = c.offset /. ppu in
+          (px -. (nx *. off_m), py +. (ny *. off_m))
+        else (px, py)
+      in
+      { px; py; nx; ny; u })

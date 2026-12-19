@@ -47,6 +47,15 @@ type float32s = Container.float32s
 
 type placement = Point | Line
 
+type shield = {
+  fill : Map_pack.colour;
+  border : Map_pack.colour;
+  border_px : float;  (** Border stroke width, CSS pixels (0: none). *)
+  pad_x : float;  (** Horizontal inner padding around text, CSS pixels. *)
+  pad_y : float;  (** Vertical inner padding around text, CSS pixels. *)
+  radius_px : float;  (** Pill corner radius, CSS pixels. *)
+}
+
 type style = {
   name : string;  (** E.g. ["city"], ["road_primary"]. *)
   placement : placement;
@@ -64,7 +73,25 @@ type style = {
       (** Line labels: the largest turn of the path under the text, degrees
           (summed over a window of the text's height). *)
   padding_px : float;  (** Around the text's box for collisions. *)
+  uppercase : bool;
+      (** Render label text in uppercase (e.g. country, state, ocean). *)
+  tracking_px : float;
+      (** Extra letter spacing between characters, CSS pixels (0: none). *)
+  wrap_chars : int;
+      (** Multi-line wrapping target in code points (0: no manifest wrap). *)
+  offset_px : float;
+      (** Line labels: perpendicular normal offset from the path, CSS pixels
+          (0: on the line; positive: above the left-to-right reading direction).
+      *)
+  shield : shield option;
+      (** Optional coloured pill/badge behind text (e.g. road [ref] shields). *)
 }
+
+val has_ext : style -> bool
+(** [true] when [s] uses any manifest v14 extended typography field. *)
+
+val plain_style : style -> style
+(** Strips manifest v14 extended typography fields (for format-2 manifests). *)
 
 (** {1 Chunks} *)
 

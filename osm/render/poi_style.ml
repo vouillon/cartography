@@ -593,6 +593,11 @@ let styles () =
         repeat_px = 0.;
         max_angle = 45.;
         padding_px;
+        uppercase = false;
+        tracking_px = 0.;
+        wrap_chars = Label_place.wrap_chars;
+        offset_px = 0.;
+        shield = None;
       })
     categories
 
