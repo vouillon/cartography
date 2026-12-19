@@ -675,8 +675,8 @@ let wrap ?(chars = wrap_chars) ?(lines = max_lines) text =
     go (chars + 1)
 
 let is_area_class = function
-  | "water" | "glacier" | "park" | "pedestrian_area" | "beach" | "pier"
-  | "landuse" | "building" ->
+  | "water" | "protected_area" | "glacier" | "park" | "pedestrian_area"
+  | "beach" | "pier" | "landuse" | "building" ->
       true
   | _ -> false
 

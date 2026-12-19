@@ -52,6 +52,7 @@ type category = {
   colour : int;  (** [0xRRGGBB], of the text and the icon. *)
   icon : string;  (** A name of {!icons}. *)
   unnamed : bool;  (** Drawn as an icon alone when it has no name. *)
+  icon_px : float;  (** Icon size in CSS pixels (default 15, compact 8.5..12). *)
 }
 
 val categories : category array
@@ -142,9 +143,13 @@ val gap_px : float
 (** Between the icon and its text: 1. *)
 
 val class_icons : unit -> int array
-(** The icon of each category. *)
+(** The icon of each category (index into {!icons}). *)
 
-val reach_px : text:string -> float * float
+val manifest_icons : unit -> Map_format.Map_manifest.icon array * int array
+(** Deduplicated manifest icons (one per [(icon, icon_px)] pair used by
+    {!categories}) and the manifest icon index of each category. *)
+
+val reach_px : cat:int -> text:string -> float * float
 (** How far a point of interest's icon and text may reach from its anchor, CSS
     pixels, on each axis (a guess from the text's length, as {!Labels.reach}).
 *)

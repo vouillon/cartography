@@ -21,14 +21,15 @@ module Style = Osm_render.Style
 
 let group cls =
   match Style.name cls with
-  | "building" -> "building"
+  | "building" | "building_major" | "building_light" -> "building"
   | "residential" | "commercial" | "industrial" | "farmland" | "orchard"
-  | "vineyard" ->
+  | "vineyard" | "allotments" | "quarry" | "brownfield" | "institution"
+  | "power_substation" ->
       "landuse"
-  | "wood" | "grass" | "park" | "cemetery" | "rock" | "sand" | "glacier"
-  | "water" ->
+  | "wood" | "scrub" | "grass" | "heath" | "park" | "cemetery" | "rock" | "sand"
+  | "glacier" | "water" | "water_intermittent" | "swimming_pool" ->
       "natural"
-  | "admin_boundary" | "admin_local" -> "admin"
+  | "admin_national" | "admin_boundary" | "admin_local" -> "admin"
   | _ -> "other"
 
 let groups = [| "landuse"; "natural"; "building"; "admin"; "other" |]

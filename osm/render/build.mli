@@ -48,23 +48,35 @@ val extent : tables -> (int * int * int * int) option
     the client's initial view fits it. [None] when there is no filled area. *)
 
 val poly_flag_area_label : int
-(** Bit 7 ([0x80]): named polygon whose style class has an area label. *)
-
-val poly_flag_hn_unnamed : int
-(** Bit 6 ([0x40]): unnamed polygon carrying [addr:housenumber]. *)
+(** Bit 7 ([0x80]) of {!cached_polygon_classes}: named polygon whose style class
+    has an area label. *)
 
 val poly_flag_maybe_poi : int
-(** Bit 5 ([0x20]): polygon matching {!Poi_style.compile}. *)
+(** Bit 0 ([0x01]) of {!cached_polygon_flags}: polygon matching
+    {!Poi_style.compile}. *)
+
+val poly_flag_hn_unnamed : int
+(** Bit 1 ([0x02]) of {!cached_polygon_flags}: unnamed polygon carrying
+    [addr:housenumber]. *)
+
+val poly_flag_poi_labelled : int
+(** Bit 2 ([0x04]) of {!cached_polygon_flags}: polygon whose style class has a
+    non-building, non-landuse area label (suppressing an area POI when named).
+*)
 
 val poly_decode_style : int -> int
-(** Decodes the {!Style} class id ([-1] when unclassified) from a cached byte. *)
+(** Decodes the {!Style} class id ([-1] when unclassified) from a cached byte.
+*)
 
 val cached_polygon_classes : Table.t -> Engine_buffer.uint8s option
-(** Cached 1-byte-per-row classification and label/POI flags of [polygons]
-    populated by {!extent}: bits 0..4 hold the compact area class code
-    ([31] = unclassified, decoded via {!poly_decode_style}), bit 5 marks
-    {!poly_flag_maybe_poi}, bit 6 marks {!poly_flag_hn_unnamed}, and bit 7 marks
-    {!poly_flag_area_label}. *)
+(** Cached 1-byte-per-row classification of [polygons] populated by {!extent}:
+    bits 0..6 hold the compact area class code ([127] = unclassified, decoded
+    via {!poly_decode_style}) and bit 7 marks {!poly_flag_area_label}. *)
+
+val cached_polygon_flags : Table.t -> Engine_buffer.uint8s option
+(** Cached 1-byte-per-row label/POI flags of [polygons] populated by {!extent}:
+    {!poly_flag_maybe_poi}, {!poly_flag_hn_unnamed} and
+    {!poly_flag_poi_labelled}. *)
 
 val clear_polygon_classes : unit -> unit
 (** Releases the cached polygon classification buffer. *)

@@ -6,6 +6,7 @@ type category = {
   colour : int;
   icon : string;
   unnamed : bool;
+  icon_px : float;
 }
 
 (* Colours after OSM Carto: transport and accommodation blue, amenities and culture brown,
@@ -19,9 +20,10 @@ let leisure = 0x0d7a52
 let landform = 0x6f4a1f
 let grey = 0x4d4d4d
 let water = 0x1f5f8b
+let icon_px = 15.
 
-let c ?(unnamed = false) group name colour icon =
-  { name; group; colour; icon; unnamed }
+let c ?(unnamed = false) ?(icon_px = icon_px) group name colour icon =
+  { name; group; colour; icon; unnamed; icon_px }
 
 (* In each group, the rank of a category is its order here. In group 2: transport, then
    culture and landmarks, then services and lodging; a station before its entrances. *)
@@ -73,8 +75,9 @@ let categories =
     c 2 "subway_entrance" transport "rail-metro";
     c 2 "memorial" brown "monument";
     c 2 "fuel" brown "fuel";
+    c 2 "alpine_hut" transport "alpine-hut";
     c 2 "camp_site" transport "campsite";
-    c 2 "parking" ~unnamed:true transport "parking";
+    c 2 "parking" ~unnamed:true ~icon_px:12. transport "parking";
     c 2 "information" brown "information";
     c 2 "saddle" landform "saddle";
     c 2 "waterfall" water "waterfall";
@@ -85,21 +88,28 @@ let categories =
     c 3 "cafe" food "cafe";
     c 3 "fast_food" food "fast-food";
     c 3 "bar" food "bar";
+    c 3 "bakery" shop "bakery";
     c 3 "food_shop" shop "shop";
+    c 3 "bicycle_shop" shop "bicycle";
     c 3 "bank" brown "bank";
-    c 3 "atm" ~unnamed:true brown "atm";
+    c 3 "atm" ~unnamed:true ~icon_px:12. brown "atm";
     c 3 "doctor" health "doctor";
-    c 3 "bus_stop" transport "bus";
-    c 3 "toilets" ~unnamed:true brown "toilet";
-    c 3 "drinking_water" ~unnamed:true transport "drinking-water";
+    c 3 "bus_stop" ~icon_px:11.5 transport "bus";
+    c 3 "toilets" ~unnamed:true ~icon_px:12. brown "toilet";
+    c 3 "drinking_water" ~unnamed:true ~icon_px:12. transport "drinking-water";
     c 3 "kindergarten" brown "school";
     c 3 "bicycle_rental" transport "bicycle-share";
+    c 3 "bicycle_parking" ~unnamed:true ~icon_px:11.5 transport
+      "bicycle-parking";
+    c 3 "bicycle_repair" ~unnamed:true ~icon_px:12. transport "bicycle";
     c 3 "car_rental" transport "car-rental";
     c 3 "charging_station" transport "charging-station";
     c 3 "holiday_rental" transport "lodging";
     c 3 "fitness" leisure "pitch";
     c 3 "artwork" brown "art-gallery";
     c 3 "picnic_site" leisure "campsite";
+    c 3 "barrier_gate" ~unnamed:true ~icon_px:11. grey "gate";
+    c 3 "barrier_bollard" ~unnamed:true ~icon_px:8.5 grey "bollard";
   |]
 
 let count = Array.length categories
@@ -178,13 +188,9 @@ let table =
           ("amenity", "embassy");
           ("office", "diplomatic");
         ];
-      t "camp_site"
-        [
-          ("tourism", "camp_site");
-          ("tourism", "caravan_site");
-          ("tourism", "alpine_hut");
-          ("tourism", "wilderness_hut");
-        ];
+      t "alpine_hut"
+        [ ("tourism", "alpine_hut"); ("tourism", "wilderness_hut") ];
+      t "camp_site" [ ("tourism", "camp_site"); ("tourism", "caravan_site") ];
       t "sports_centre"
         [
           ("leisure", "sports_centre");
@@ -225,6 +231,8 @@ let table =
           ("amenity", "biergarten");
           ("amenity", "nightclub");
         ];
+      t "bakery" [ ("shop", "bakery"); ("shop", "pastry") ];
+      t "bicycle_shop" [ ("shop", "bicycle") ];
       t "bank" [ ("amenity", "bank"); ("amenity", "bureau_de_change") ];
       t "atm" [ ("amenity", "atm") ];
       t "doctor"
@@ -239,11 +247,22 @@ let table =
       t "drinking_water" [ ("amenity", "drinking_water") ];
       t "kindergarten" [ ("amenity", "kindergarten"); ("amenity", "childcare") ];
       t "bicycle_rental" [ ("amenity", "bicycle_rental") ];
+      t "bicycle_parking" [ ("amenity", "bicycle_parking") ];
+      t "bicycle_repair" [ ("amenity", "bicycle_repair_station") ];
       t "car_rental" [ ("amenity", "car_rental"); ("amenity", "taxi") ];
       t "charging_station" [ ("amenity", "charging_station") ];
       t "holiday_rental" [ ("tourism", "apartment"); ("tourism", "chalet") ];
       t "fitness" [ ("leisure", "fitness_centre") ];
       t "artwork" [ ("tourism", "artwork") ];
+      t "barrier_gate"
+        [
+          ("barrier", "gate");
+          ("barrier", "lift_gate");
+          ("barrier", "swing_gate");
+          ("barrier", "kissing_gate");
+          ("barrier", "stile");
+        ];
+      t "barrier_bollard" [ ("barrier", "bollard") ];
     ]
   |> List.map (fun (k, v, cat) -> (k, v, index cat))
 
@@ -251,12 +270,10 @@ let table =
    point of interest in this milestone). *)
 let food_shops =
   [
-    "bakery";
     "butcher";
     "convenience";
     "greengrocer";
     "deli";
-    "pastry";
     "cheese";
     "seafood";
     "alcohol";
@@ -284,6 +301,8 @@ let toilets = index "toilets"
 let drinking_water = index "drinking_water"
 let charging_station = index "charging_station"
 let shelter = index "shelter"
+let bicycle_parking = index "bicycle_parking"
+let bicycle_repair = index "bicycle_repair"
 let attraction = index "attraction"
 
 (* The category of group 1 standing for a category that is also an attraction. *)
@@ -304,7 +323,7 @@ let promoted =
 
 let private_filtered cat =
   cat = toilets || cat = drinking_water || cat = charging_station
-  || cat = shelter
+  || cat = shelter || cat = bicycle_parking || cat = bicycle_repair
 
 module Str_pair_tbl = Hashtbl.Make (struct
   type t = string * string
@@ -405,7 +424,7 @@ let make_int_set xs =
     List.iter
       (fun k ->
         if k >= 0 then
-          let h = ((k lxor (k lsr 16)) * 0x45d9f3b) lsr 12 in
+          let h = (k lxor (k lsr 16) * 0x45d9f3b) lsr 12 in
           let rec ins slot =
             let cur = Array.unsafe_get keys slot in
             if cur = -1 then Array.unsafe_set keys slot k
@@ -418,7 +437,7 @@ let make_int_set xs =
 
 let[@inline always] int_set_mem s k =
   let keys = s.is_keys and mask = s.is_mask in
-  let h = ((k lxor (k lsr 16)) * 0x45d9f3b) lsr 12 in
+  let h = (k lxor (k lsr 16) * 0x45d9f3b) lsr 12 in
   let rec go slot =
     let cur = Array.unsafe_get keys slot in
     if cur = k then true
@@ -565,10 +584,50 @@ let icon_index name =
   in
   go 0
 
-let icon_px = 15.
 let icon_halo_px = 1.5
 let gap_px = 1.
 let class_icons () = Array.map (fun c -> icon_index c.icon) categories
+
+module Str_tbl = Hashtbl.Make (String)
+
+let manifest_icons () =
+  let tbl : int Str_tbl.t = Str_tbl.create 64 in
+  let out = ref [] in
+  let next = ref 0 in
+  let class_icon =
+    Array.map
+      (fun (c : category) ->
+        let icon_name =
+          if c.icon_px =. icon_px then c.icon
+          else Printf.sprintf "%s_%.0f" c.icon (c.icon_px *. 10.)
+        in
+        match Str_tbl.find_opt tbl icon_name with
+        | Some i -> i
+        | None ->
+            let i = !next in
+            incr next;
+            Str_tbl.add tbl icon_name i;
+            let _, (x, y, w, h), path = icons.(icon_index c.icon) in
+            let entry : Map_manifest.icon =
+              {
+                icon_name;
+                view =
+                  {
+                    Map_chunk.min_x = x;
+                    min_y = y;
+                    max_x = x +. w;
+                    max_y = y +. h;
+                  };
+                path;
+                icon_px = c.icon_px;
+                icon_halo_px;
+              }
+            in
+            out := entry :: !out;
+            i)
+      categories
+  in
+  (Array.of_list (List.rev !out), class_icon)
 
 let hex c =
   let f k = float ((c lsr k) land 0xff) /. 255. in
@@ -606,8 +665,11 @@ let utf8_length s =
   String.iter (fun c -> if Char.code c land 0xc0 <> 0x80 then incr n) s;
   !n
 
-let reach_px ~text =
-  let icon = icon_px +. (2. *. icon_halo_px) in
+let reach_px ~cat ~text =
+  let px =
+    if cat >= 0 && cat < count then categories.(cat).icon_px else icon_px
+  in
+  let icon = px +. (2. *. icon_halo_px) in
   let text_w =
     if String.equal text "" then 0.
     else

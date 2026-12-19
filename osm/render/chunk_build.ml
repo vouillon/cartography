@@ -3022,6 +3022,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
   let extras =
     if not options.pois then Map_manifest.no_extras
     else
+      let icons, poi_class_icons = Poi_style.manifest_icons () in
       {
         Map_manifest.sets =
           Array.init Poi_style.set_count (fun set ->
@@ -3030,27 +3031,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 set_min_zoom = Poi_style.set_load_zoom set;
                 set_chunk_bytes = options.poi_label_bytes;
               });
-        icons =
-          Array.map
-            (fun (name, (x, y, w, h), path) ->
-              {
-                Map_manifest.icon_name = name;
-                view =
-                  {
-                    Map_chunk.min_x = x;
-                    min_y = y;
-                    max_x = x +. w;
-                    max_y = y +. h;
-                  };
-                path;
-                icon_px = Poi_style.icon_px;
-                icon_halo_px = Poi_style.icon_halo_px;
-              })
-            Poi_style.icons;
+        icons;
         class_icon =
-          Array.append
-            (Array.make Label_style.count (-1))
-            (Poi_style.class_icons ());
+          Array.append (Array.make Label_style.count (-1)) poi_class_icons;
         class_pass =
           Array.append
             (Array.init Label_style.count (fun c ->

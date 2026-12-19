@@ -18,10 +18,9 @@ let hex ?(a = 1.) c =
 let white = hex ~a:0.9 0xffffff
 
 let label ?(bold = false) ?(italic = false) ?(halo = white) ?(halo_px = 1.5)
-    ?(repeat_px = 0.) ?(max_angle = 45.) ?(padding_px = 2.)
-    ?(uppercase = false) ?(tracking_px = 0.) ?(wrap_chars = 0)
-    ?(offset_px = 0.) ?shield ?(max_zoom = infinity) ?floor ~kind ~size
-    ~min_zoom ~base name colour =
+    ?(repeat_px = 0.) ?(max_angle = 45.) ?(padding_px = 2.) ?(uppercase = false)
+    ?(tracking_px = 0.) ?(wrap_chars = 0) ?(offset_px = 0.) ?shield
+    ?(max_zoom = infinity) ?floor ~kind ~size ~min_zoom ~base name colour =
   let placement : Map_labels.placement =
     match kind with Road | Waterway -> Line | Place | Area -> Point
   in
@@ -59,8 +58,7 @@ let shield ~fill ~border ?(border_px = 1.) ?(pad_x = 4.) ?(pad_y = 1.5)
 let road_shield ?(size = 10.) ?(repeat_px = 360.) ~min_zoom ~base ~text_colour
     ~fill ~border name =
   label name text_colour ~kind:Road ~bold:true ~size ~halo_px:0. ~repeat_px
-    ~padding_px:3. ~min_zoom ~base
-    ~shield:(shield ~fill ~border ())
+    ~padding_px:3. ~min_zoom ~base ~shield:(shield ~fill ~border ())
 
 (* Colours: places dark grey (countries and states purple, as the boundaries), water
    blue, parks green, landforms brown, roads dark grey, after OSM Carto. Repeat
@@ -111,8 +109,11 @@ let classes =
       ~floor:13. ~min_zoom:15. ~base:200_000;
     place "continent" (hex 0x6d3e6d) ~size:16. ~bold:true ~uppercase:true
       ~tracking_px:3.0 ~min_zoom:0. ~max_zoom:4. ~base:980_000;
-    place "motorway_junction" (hex 0x333333) ~size:10. ~bold:true ~min_zoom:14.
-      ~base:420_000;
+    place "motorway_junction" dark ~size:10. ~bold:true ~halo_px:0.
+      ~padding_px:2.5 ~min_zoom:13. ~base:420_000
+      ~shield:
+        (shield ~fill:pure_white ~border:(hex 0x555555) ~border_px:1.2
+           ~pad_x:3.5 ~pad_y:1.2 ~radius_px:2.5 ());
     label "housenumber" (hex 0x666666) ~kind:Place ~size:9.5 ~repeat_px:0.
       ~min_zoom:17. ~base:100_000;
     road "road_major" (hex 0x333333) ~min_zoom:10. ~base:600_000;
@@ -129,6 +130,8 @@ let classes =
     label "stream" water_blue ~kind:Waterway ~size:10. ~italic:true
       ~offset_px:8.5 ~max_angle:30. ~repeat_px:400. ~min_zoom:15. ~base:510_000;
     area "water" water_blue ~size:12. ~italic:true ~min_zoom:8. ~base:350_000;
+    area "protected_area" (hex 0x2f6b2f) ~size:11.5 ~italic:true ~min_zoom:9.
+      ~base:340_000;
     area "glacier" water_blue ~size:11.5 ~italic:true ~min_zoom:10.
       ~base:330_000;
     area "park" (hex 0x2f6b2f) ~size:11. ~italic:true ~min_zoom:10.
@@ -191,32 +194,37 @@ let place_class tags =
 
 let area_class cls =
   match Style.name cls with
-  | "water" -> Some (index "water")
+  | "water" | "water_intermittent" -> Some (index "water")
   | "glacier" -> Some (index "glacier")
-  | "park" | "wood" | "grass" | "cemetery" -> Some (index "park")
+  | "protected_area" -> Some (index "protected_area")
+  | "park" | "wood" | "scrub" | "grass" | "heath" | "cemetery" | "allotments" ->
+      Some (index "park")
   | "pedestrian_area" -> Some (index "pedestrian_area")
   | "sand" -> Some (index "beach")
   | "pier" -> Some (index "pier")
   | "commercial" | "industrial" | "farmland" | "rock" | "orchard" | "vineyard"
-    ->
+  | "quarry" | "brownfield" ->
       Some (index "landuse")
-  | "building" -> Some (index "building")
+  | "building" | "building_major" | "building_light" -> Some (index "building")
   | _ -> None
 
 (* A road with cycle lanes (a class of its own, Style) is labelled as the road. *)
 let line_class cls =
   match Style.road_of_lanes (Style.name cls) with
-  | "motorway" | "trunk" -> Some (index "road_major")
-  | "primary" -> Some (index "road_primary")
-  | "secondary" -> Some (index "road_secondary")
-  | "tertiary" -> Some (index "road_tertiary")
-  | "minor" -> Some (index "road_minor")
-  | "track" | "cycleway" -> Some (index "road_track")
-  | "pedestrian" | "footway" | "steps" | "service" -> Some (index "road_path")
+  | "motorway" | "motorway_link" | "trunk" | "trunk_link" ->
+      Some (index "road_major")
+  | "primary" | "primary_link" -> Some (index "road_primary")
+  | "secondary" | "secondary_link" -> Some (index "road_secondary")
+  | "tertiary" | "tertiary_link" -> Some (index "road_tertiary")
+  | "minor" | "minor_unpaved" | "minor_private" | "living_street" ->
+      Some (index "road_minor")
+  | "track" | "track_paved" | "cycleway" -> Some (index "road_track")
+  | "pedestrian" | "footway" | "steps" | "service" | "service_private" ->
+      Some (index "road_path")
   (* Pavements ("sidewalk") are drawn from zoom 18 only, beside a street carrying the
      name: no label. *)
-  | "river" -> Some (index "river")
-  | "stream" -> Some (index "stream")
+  | "river" | "river_intermittent" -> Some (index "river")
+  | "stream" | "stream_intermittent" -> Some (index "stream")
   | _ -> None
 
 let line_label_of_style =

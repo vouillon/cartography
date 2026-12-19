@@ -219,23 +219,14 @@ let point_buf_key = Domain.DLS.new_key (fun () -> ([| 0 |], [| 0 |]))
 
 let areas (t : Build.tables) =
   let emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v ~polygons_v
-      ~keys_c ~vals_c ~style_of ~lc row out =
+      ~keys_c ~vals_c ~is_labelled ~lc row out =
     let tags = Rules.zip (Slice.get keys_c row) (Slice.get vals_c row) in
     let text = name_of tags in
     let named = Option.is_some text in
     let cat = Poi_style.classify ~named tags in
     if cat < 0 then count_unnamed lc ~named tags;
     (* A named area of water, a park or a wood has its area label. *)
-    let labelled =
-      cat >= 0 && named
-      &&
-      let sc = style_of row in
-      sc >= 0
-      &&
-      match Label_style.area_class sc with
-      | Some c -> c <> building_cls && c <> landuse_cls
-      | None -> false
-    in
+    let labelled = cat >= 0 && named && is_labelled row in
     if labelled then lc.labelled <- lc.labelled + 1;
     if cat >= 0 && not labelled then
       match Labels.area_anchor_views lons_v lats_v rings_v polygons_v row with
@@ -282,8 +273,8 @@ let areas (t : Build.tables) =
                  (30.
                  /. (111_195.
                     *. Float.max 0.01
-                         (Float.cos
-                            (float mid_lat *. 1e-7 *. Float.pi /. 180.)))
+                         (Float.cos (float mid_lat *. 1e-7 *. Float.pi /. 180.))
+                    )
                  *. 1e7))
           in
           let gx0 = bx0 - mx
@@ -309,20 +300,20 @@ let areas (t : Build.tables) =
                 done
               done
   in
-  match Build.cached_polygon_classes t.polygons with
-  | Some cls_ba ->
-      let poly_tbl, style_col =
-        Table.with_int8_column t.polygons ~name:"poi_style_cls" cls_ba
+  match Build.cached_polygon_flags t.polygons with
+  | Some flags_ba ->
+      let poly_tbl, flag_col =
+        Table.with_int8_column t.polygons ~name:"poi_flags" flags_ba
           ~decode:(fun b ->
-            if b land Build.poly_flag_maybe_poi = 0 then -2
-            else Build.poly_decode_style b)
-          ~keep:(fun c -> c >= -1)
+            if b land Build.poly_flag_maybe_poi = 0 then -1
+            else b land Build.poly_flag_poi_labelled)
+          ~keep:(fun v -> v >= 0)
           ()
       in
       Q.scan poly_tbl
       |> Q.flat_map_batch "poi_area" Row.def
            [
-             style_col;
+             flag_col;
              P.osm_type;
              P.osm_id;
              P.lons;
@@ -332,7 +323,7 @@ let areas (t : Build.tables) =
              P.tag_keys;
              P.tag_values;
            ] (fun b ->
-             let style_c = Batch.column b style_col in
+             let flag_c = Batch.column b flag_col in
              let osm_type_c = Batch.column b P.osm_type
              and osm_id_c = Batch.column b P.osm_id in
              let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
@@ -344,10 +335,10 @@ let areas (t : Build.tables) =
              let keys_c = Batch.column b P.tag_keys
              and vals_c = Batch.column b P.tag_values in
              let lc = get_local_counts () in
-             let style_of row = Slice.get style_c row in
+             let is_labelled row = Slice.get flag_c row <> 0 in
              fun row out ->
                emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
-                 ~polygons_v ~keys_c ~vals_c ~style_of ~lc row out)
+                 ~polygons_v ~keys_c ~vals_c ~is_labelled ~lc row out)
       |> Q.select row_cols
   | None ->
       Q.scan t.polygons
@@ -377,10 +368,18 @@ let areas (t : Build.tables) =
              let maybe = Poi_style.compile ~keys:kc ~values:vc in
              let style_of = Style.compile_classifier Area ~keys:kc ~values:vc in
              let lc = get_local_counts () in
+             let is_labelled row =
+               let sc = style_of row in
+               sc >= 0
+               &&
+               match Label_style.area_class sc with
+               | Some c -> c <> building_cls && c <> landuse_cls
+               | None -> false
+             in
              fun row out ->
                if maybe row then
                  emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
-                   ~polygons_v ~keys_c ~vals_c ~style_of ~lc row out)
+                   ~polygons_v ~keys_c ~vals_c ~is_labelled ~lc row out)
       |> Q.select row_cols
 
 (* ---- Duplicates ---- *)
@@ -553,11 +552,11 @@ let materialize ?(sort = true) db (t : Build.tables) =
           for i = 0 to n - 1 do
             if Array.unsafe_get osm_type i = 0 then begin
               let k = key (Array.unsafe_get lon i) (Array.unsafe_get lat i) in
-              (match Int_tbl.find_opt grid k with
+              match Int_tbl.find_opt grid k with
               | Some head ->
                   Array.unsafe_set next_node i head;
                   Int_tbl.replace grid k i
-              | None -> Int_tbl.add grid k i)
+              | None -> Int_tbl.add grid k i
             end
           done;
           for a = 0 to n - 1 do
@@ -625,8 +624,8 @@ let materialize ?(sort = true) db (t : Build.tables) =
             kept_rev := i :: !kept_rev
           end
         done;
-        add_step1_counts ~nodes:!n_nodes ~areas:!n_areas
-          ~dropped:!dropped_nodes ~pk;
+        add_step1_counts ~nodes:!n_nodes ~areas:!n_areas ~dropped:!dropped_nodes
+          ~pk;
         let kept = Array.of_list (List.rev !kept_rev) in
         let klen = Array.length kept in
         let grp = Poi_style.categories.(cat_val).group in
@@ -703,7 +702,8 @@ let materialize ?(sort = true) db (t : Build.tables) =
   let q =
     if sort then
       Q.order_by
-        [ Labels.Label.hilbert; Labels.Label.osm_type; Labels.Label.osm_id ] q
+        [ Labels.Label.hilbert; Labels.Label.osm_type; Labels.Label.osm_id ]
+        q
     else q
   in
   let gen = Atomic.fetch_and_add current_gen 1 + 1 in
@@ -728,8 +728,7 @@ let materialize ?(sort = true) db (t : Build.tables) =
       for i = 0 to Batch.length b - 1 do
         let c = Slice.get cls i - Label_style.count in
         per_r.(c) <- per_r.(c) + 1;
-        if String.length (Slice.get tx i) > 0 then
-          per_nm.(c) <- per_nm.(c) + 1;
+        if String.length (Slice.get tx i) > 0 then per_nm.(c) <- per_nm.(c) + 1;
         if Slice.get ty i <> 0 then per_ar.(c) <- per_ar.(c) + 1
       done);
   let per =

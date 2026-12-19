@@ -9,32 +9,56 @@ let step = 50
 let layered_names =
   [
     "motorway";
+    "motorway_link";
     "trunk";
+    "trunk_link";
     "primary";
+    "primary_link";
     "secondary";
+    "secondary_link";
     "tertiary";
+    "tertiary_link";
     "minor";
+    "minor_unpaved";
+    "minor_private";
+    "living_street";
     "pedestrian";
+    "construction";
     "service";
     "service_minor";
+    "service_private";
     "sidewalk";
     "footway";
     "cycleway";
     "track";
+    "track_paved";
     "steps";
+    "platform_line";
     "rail";
+    "rail_service";
+    "tram";
+    "subway";
   ]
 
 let directed_names =
   [
     "motorway";
+    "motorway_link";
     "trunk";
+    "trunk_link";
     "primary";
+    "primary_link";
     "secondary";
+    "secondary_link";
     "tertiary";
+    "tertiary_link";
     "minor";
+    "minor_unpaved";
+    "minor_private";
+    "living_street";
     "pedestrian";
     "service";
+    "service_private";
   ]
 
 (* Line classes drawn with a stroke beside their line on one side (Map_pack.offset):

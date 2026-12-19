@@ -558,6 +558,43 @@ let test_classifier () =
       [ ("highway", "primary"); ("tunnel", "yes") ];
       [ ("highway", "path") ];
       [ ("railway", "rail") ];
+      [ ("railway", "rail"); ("service", "siding") ];
+      [ ("railway", "rail"); ("service", "yard"); ("tunnel", "yes") ];
+      [ ("railway", "tram") ];
+      [ ("railway", "light_rail") ];
+      [ ("railway", "subway") ];
+      [ ("railway", "platform") ];
+      [ ("public_transport", "platform") ];
+      [ ("highway", "platform") ];
+      [ ("public_transport", "platform"); ("tunnel", "yes") ];
+      [ ("highway", "footway"); ("public_transport", "platform") ];
+      [ ("highway", "motorway_link") ];
+      [ ("highway", "trunk_link") ];
+      [ ("highway", "primary_link") ];
+      [ ("highway", "secondary_link") ];
+      [ ("highway", "tertiary_link") ];
+      [ ("highway", "living_street") ];
+      [ ("highway", "living_street"); ("access", "private") ];
+      [ ("highway", "residential"); ("surface", "gravel") ];
+      [ ("highway", "residential"); ("surface", "asphalt") ];
+      [ ("highway", "residential"); ("access", "private") ];
+      [ ("highway", "service"); ("access", "private") ];
+      [ ("highway", "service"); ("service", "driveway"); ("access", "private") ];
+      [ ("highway", "construction") ];
+      [ ("highway", "track"); ("tracktype", "grade1") ];
+      [ ("highway", "track"); ("surface", "asphalt") ];
+      [ ("highway", "track"); ("tracktype", "grade3") ];
+      [ ("waterway", "river"); ("intermittent", "yes") ];
+      [ ("waterway", "stream"); ("intermittent", "yes") ];
+      [ ("barrier", "city_wall") ];
+      [ ("barrier", "wall") ];
+      [ ("barrier", "fence") ];
+      [ ("barrier", "hedge") ];
+      [ ("natural", "tree_row") ];
+      [ ("man_made", "embankment") ];
+      [ ("power", "line") ];
+      [ ("power", "minor_line") ];
+      [ ("leisure", "track") ];
     ]
   in
   let ways =
@@ -590,7 +627,126 @@ let test_classifier () =
   check "pavements: a class of their own, plain footways not"
     (List.map name (List.filteri (fun i _ -> i < 6) want)
     = [ "footway"; "sidewalk"; "sidewalk"; "sidewalk"; "footway"; "sidewalk" ])
-    ""
+    "";
+  (* Compiled area classifier vs Style.classify on all new area classes. *)
+  let area_cases =
+    [
+      [ ("building", "yes") ];
+      [ ("building", "train_station") ];
+      [ ("building", "church"); ("location", "underground") ];
+      [ ("building", "church"); ("layer", "-1") ];
+      [ ("building", "roof") ];
+      [ ("building", "no"); ("amenity", "school") ];
+      [ ("amenity", "school") ];
+      [ ("amenity", "hospital") ];
+      [ ("railway", "platform") ];
+      [ ("public_transport", "platform") ];
+      [ ("highway", "platform") ];
+      [ ("leisure", "swimming_pool") ];
+      [ ("leisure", "track") ];
+      [ ("natural", "water"); ("intermittent", "yes") ];
+      [ ("natural", "water") ];
+      [ ("natural", "scrub") ];
+      [ ("natural", "heath") ];
+      [ ("landuse", "quarry") ];
+      [ ("landuse", "construction") ];
+      [ ("landuse", "allotments") ];
+      [ ("power", "substation") ];
+      [ ("boundary", "administrative"); ("admin_level", "2") ];
+      [ ("boundary", "administrative"); ("admin_level", "4") ];
+      [ ("boundary", "administrative"); ("admin_level", "8") ];
+      [ ("boundary", "national_park") ];
+    ]
+  in
+  let area_ways =
+    List.mapi
+      (fun i tags ->
+        road ~tags (i + 1) [ n (5000 + i) 0 i; n (6000 + i) 100 i ])
+      area_cases
+  in
+  let area_tbl = lines_table F.Lines.def (module F.Lines) area_ways in
+  let area_got = Array.make (List.length area_cases) (-1) in
+  Q.scan area_tbl
+  |> Q.iter_batches (fun b ->
+      let ids = Batch.column b F.Lines.osm_id in
+      let kc =
+        Slice.String_list_codes.of_slice (Batch.column b F.Lines.tag_keys)
+      and vc =
+        Slice.String_list_codes.of_slice (Batch.column b F.Lines.tag_values)
+      in
+      let cls_of = Style.compile_classifier Area ~keys:kc ~values:vc in
+      for r = 0 to Batch.length b - 1 do
+        area_got.(Slice.get ids r - 1) <- cls_of r
+      done);
+  let area_got = Array.to_list area_got
+  and area_want = List.map (Style.classify Area) area_cases in
+  check "compiled area classifier = Style.classify" (area_got = area_want)
+    (String.concat ", "
+       (List.map2 (fun g w -> name g ^ "/" ^ name w) area_got area_want));
+  let expected_areas =
+    [
+      "building";
+      "building_major";
+      "-";
+      "-";
+      "building_light";
+      "institution";
+      "institution";
+      "institution";
+      "platform";
+      "platform";
+      "platform";
+      "swimming_pool";
+      "running_track";
+      "water_intermittent";
+      "water";
+      "scrub";
+      "heath";
+      "quarry";
+      "brownfield";
+      "allotments";
+      "power_substation";
+      "admin_national";
+      "admin_boundary";
+      "admin_local";
+      "protected_area";
+    ]
+  in
+  check "area classes match expected"
+    (List.map name area_want = expected_areas)
+    (String.concat ", " (List.map name area_want));
+  let module P = Osm_render.Poi_style in
+  let poi_name c = if c < 0 then "-" else P.categories.(c).name in
+  check "POI new categories"
+    (List.map
+       (fun (named, tags) -> poi_name (P.classify ~named tags))
+       [
+         (true, [ ("shop", "bakery") ]);
+         (true, [ ("shop", "bicycle") ]);
+         (false, [ ("amenity", "bicycle_parking") ]);
+         (false, [ ("amenity", "bicycle_parking"); ("access", "private") ]);
+         (false, [ ("amenity", "bicycle_repair_station") ]);
+         (true, [ ("tourism", "alpine_hut") ]);
+         (false, [ ("barrier", "gate") ]);
+         (false, [ ("barrier", "bollard") ]);
+       ]
+    = [
+        "bakery";
+        "bicycle_shop";
+        "bicycle_parking";
+        "-";
+        "bicycle_repair";
+        "alpine_hut";
+        "barrier_gate";
+        "barrier_bollard";
+      ])
+    "";
+  let micons, cicons = P.manifest_icons () in
+  let bus_station_px = micons.(cicons.(P.index "bus_station")).icon_px
+  and bus_stop_px = micons.(cicons.(P.index "bus_stop")).icon_px in
+  check "compact POI icon_px distinct from major icon_px"
+    (bus_station_px = 15. && bus_stop_px < bus_station_px)
+    (Printf.sprintf "bus_station=%g bus_stop=%g" bus_station_px bus_stop_px)
 
 let () =
   test_classifier ();

@@ -1518,10 +1518,10 @@ let fixed_point_labels (t : Build.tables) =
                              ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y))
       |> finish
     in
-    match Build.cached_polygon_classes t.polygons with
-    | Some cls_ba ->
+    match Build.cached_polygon_flags t.polygons with
+    | Some flags_ba ->
         let poly_tbl, _ =
-          Table.with_int8_column t.polygons ~name:"hn_flag" cls_ba
+          Table.with_int8_column t.polygons ~name:"hn_flag" flags_ba
             ~decode:(fun b -> b land Build.poly_flag_hn_unnamed)
             ~keep:(fun f -> f <> 0)
             ()
@@ -1784,7 +1784,7 @@ let reach (tr : Tiers.tier) ~cls ~min_zoom ~text =
   if is_poi cls then begin
     let z = Float.max min_zoom (tr.min_zoom -. margin) in
     let p = pixel_m (Float.max 0. z) in
-    let rx, ry = Poi_style.reach_px ~text in
+    let rx, ry = Poi_style.reach_px ~cat:(cls - Label_style.count) ~text in
     (rx *. p, ry *. p)
   end
   else
