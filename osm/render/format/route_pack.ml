@@ -277,9 +277,9 @@ let get_u32_opt c name n =
   Array.init (Array1.dim a) (fun i ->
       if Int32.equal a.{i} (-1l) then -1 else Container.to_u32 a.{i})
 
-let u64_of_lo_hi lo hi =
-  let u32_f x =
-    let f = float_of_int x in
+let u64_of_lo_hi (lo : int32) (hi : int32) =
+  let u32_f (x : int32) =
+    let f = Int32.to_float x in
     if f <. 0. then f +. 4294967296. else f
   in
   u32_f lo +. (u32_f hi *. 4294967296.)
@@ -362,17 +362,20 @@ let read_cells_manifest (src : Container.source) =
   in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let profiles = profiles_of c in
-  let sizes = get_u32 c "sizes" 16 in
+  let sizes_raw = Container.u32s c "sizes" in
+  if Array1.dim sizes_raw <> 16 then
+    fail "section sizes: %d elements, expected 16" (Array1.dim sizes_raw);
+  let sz i = Container.to_u32 sizes_raw.{i} in
   let metrics = Array.length profiles + 1 in
-  if sizes.(3) <> metrics then fail "sizes: metric count";
-  let ng = sizes.(5)
-  and ns = sizes.(6)
-  and nm = sizes.(7)
-  and nc = sizes.(9)
-  and nrc = sizes.(10)
-  and npg = sizes.(11) in
-  let index_bytes = u64_of_lo_hi sizes.(12) sizes.(13)
-  and chunks_bytes = u64_of_lo_hi sizes.(14) sizes.(15) in
+  if sz 3 <> metrics then fail "sizes: metric count";
+  let ng = sz 5
+  and ns = sz 6
+  and nm = sz 7
+  and nc = sz 9
+  and nrc = sz 10
+  and npg = sz 11 in
+  let index_bytes = u64_of_lo_hi sizes_raw.{12} sizes_raw.{13}
+  and chunks_bytes = u64_of_lo_hi sizes_raw.{14} sizes_raw.{15} in
   let metric_group = get_u32 c "metric_group" metrics in
   let group = get_u32 c "group" (8 * ng) in
   let g_first_piece = Array.init ng (fun g -> group.((8 * g) + 1))
@@ -491,9 +494,9 @@ let read_cells_manifest (src : Container.source) =
     c_chunks = chunks;
     c_pieces = ns;
     c_cells = nm;
-    c_edges = sizes.(0);
-    c_points = sizes.(1);
-    c_max_edge_points = sizes.(4);
+    c_edges = sz 0;
+    c_points = sz 1;
+    c_max_edge_points = sz 4;
     c_chunks_bytes = chunks_bytes;
     c_index_bytes = index_bytes;
     c_bytes = src.length;
