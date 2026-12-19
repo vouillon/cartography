@@ -115,6 +115,16 @@ val upload :
 val wasm : t -> Tri_wasm.t option
 (** The wasm decoder, with [Wasm]. *)
 
+val masks : t -> int * bool array * bool array
+(** [(buckets, dashed, has_offset)] masks for configuring an off-thread
+    [tricodec.wasm] decoder. *)
+
+val upload_v3_decoded : t -> index:int -> Tri_wasm.decoded -> chunk * int
+(** Uploads a format-3 chunk already decoded by [tricodec.wasm] (either on the
+    main thread or in {!Decode_worker}). Returns the GPU chunk and its triangle
+    count.
+    @raise Map_format.Container.Format_error on an out-of-range group. *)
+
 val upload_v3 :
   t ->
   Tri_wasm.t ->

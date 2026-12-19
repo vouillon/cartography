@@ -843,16 +843,10 @@ let upload ?raw t ~index (c : Map_chunk.t) =
 let wasm t =
   match t.decoder with Wasm w -> Some w | Direct | Via_bytes -> None
 
-let upload_v3 t w ~index ~expected_points ~expected_features buf ~pos ~len =
+let masks t = (t.manifest.buckets, t.dashed, t.has_offset)
+
+let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
   let m = t.manifest in
-  Tri_wasm.set_masks w ~owner:t.id ~buckets:m.buckets ~dashed:t.dashed
-    ~has_offset:t.has_offset;
-  let t0 = now () in
-  let d =
-    Tri_wasm.decode_v3 w buf ~pos ~len ~points:expected_points
-      ~features:expected_features
-  in
-  t.last_decode_ms <- now () -. t0;
   (* Validate and unpack group metadata first so a malformed group never leaks GL objects. *)
   let nclasses = Array.length m.classes and nbuckets = m.buckets in
   let nkeys = nclasses * nbuckets in
@@ -989,6 +983,18 @@ let upload_v3 t w ~index ~expected_points ~expected_features buf ~pos ~len =
     }
   in
   (chunk, d.index_count / 3)
+
+let upload_v3 t w ~index ~expected_points ~expected_features buf ~pos ~len =
+  let m = t.manifest in
+  Tri_wasm.set_masks w ~owner:t.id ~buckets:m.buckets ~dashed:t.dashed
+    ~has_offset:t.has_offset;
+  let t0 = now () in
+  let d =
+    Tri_wasm.decode_v3 w buf ~pos ~len ~points:expected_points
+      ~features:expected_features
+  in
+  t.last_decode_ms <- now () -. t0;
+  upload_v3_decoded t ~index d
 
 let free t c =
   let gl = t.gl in

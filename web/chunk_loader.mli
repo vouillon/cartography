@@ -178,6 +178,7 @@ val create :
   ?budget:float ->
   ?check:bool ->
   ?store:Store.t ->
+  ?decode_worker:Decode_worker.t ->
   pages:Map_pages.t ->
   Chunk_renderer.t ->
   Map_format.Map_manifest.t ->

@@ -1,0 +1,246 @@
+// Off-main-thread v3 geometry chunk decoder (tricodec.wasm, ABI v4).
+// Receives compressed v3 geometry prefixes, decodes points (row-padded for
+// single-call texSubImage2D), triangle indices, per-group bounding boxes,
+// dashed polyline arc lengths, and wrapped closed offset rings inside Wasm
+// memory, and transfers standalone ArrayBuffers back to the main thread so
+// the UI thread only performs WebGL uploads.
+'use strict';
+
+const ABI_VERSION = 4;
+const NEED_RESERVE = -12;
+
+let exports_ = null;
+let inBytes = 0;
+let maxPoints = 0;
+let maxIndices = 0;
+let maxFeatures = 0;
+let minGen = 0;
+let failed = false;
+let pending = [];
+
+function padRow(n, rowW) {
+  return n <= 0 ? 0 : Math.ceil(n / rowW) * rowW;
+}
+
+function distRowW(n) {
+  let w = 1;
+  while (w < 1024 && w * w < n) w *= 2;
+  return w;
+}
+
+function grow(cur, need) {
+  return need <= cur ? cur : Math.max(need, cur + (cur >>> 1));
+}
+
+function ensureReserved(len, points, features, indices) {
+  if (
+    len <= inBytes &&
+    points <= maxPoints &&
+    indices <= maxIndices &&
+    features <= maxFeatures
+  ) {
+    return;
+  }
+  const mp = grow(maxPoints, points);
+  const mi = grow(maxIndices, indices);
+  const mf = grow(maxFeatures, features);
+  const minIn = Math.max(
+    Math.ceil(mp / 8),
+    Math.ceil(mf / 4),
+    Math.ceil(mi / 12),
+  );
+  const ib = Math.max(minIn, grow(inBytes, len));
+  if (exports_.td_reserve(ib, mp, mi, mf) !== 1) {
+    throw new Error('tricodec.wasm: td_reserve failed');
+  }
+  inBytes = ib;
+  maxPoints = mp;
+  maxIndices = mi;
+  maxFeatures = mf;
+}
+
+function applyMasks(dashed, offset) {
+  exports_.td_clear_masks();
+  if (dashed) {
+    for (let i = 0; i + 1 < dashed.length; i += 2) {
+      exports_.td_set_dashed(dashed[i], dashed[i + 1]);
+    }
+  }
+  if (offset) {
+    for (let i = 0; i + 1 < offset.length; i += 2) {
+      exports_.td_set_offset(offset[i], offset[i + 1]);
+    }
+  }
+}
+
+function handleDecode(msg) {
+  const { id, gen, chunk, buf, pos, len, points, features } = msg;
+  if (gen < minGen) return;
+  try {
+    if (pos < 0 || len < 0 || pos + len > buf.byteLength) {
+      throw new Error(
+        `tricodec.wasm: slice ${pos}+${len} out of ${buf.byteLength} bytes`,
+      );
+    }
+    if (points < 0 || features < 0 || points > 8 * len || features > 4 * len) {
+      throw new Error(
+        `tricodec.wasm: ${points} points and ${features} features for a chunk of ${len} bytes`,
+      );
+    }
+    const t0 = performance.now();
+    const cap = 12 * len;
+    const estIndices = Math.max(maxIndices, Math.min(cap, 3 * points));
+    ensureReserved(len, points, features, estIndices);
+    const inPtr = exports_.td_input();
+    new Uint8Array(exports_.memory.buffer, inPtr, len).set(
+      new Uint8Array(buf, pos, len),
+    );
+    let n = exports_.td_decode_v3(len, points, features);
+    if (n === NEED_RESERVE) {
+      const reqP = exports_.td_point_count();
+      const reqI = exports_.td_index_count();
+      const reqF = exports_.td_feature_count();
+      if (reqP > 8 * len || reqF > 4 * len || reqI > 12 * len) {
+        throw new Error(
+          `tricodec.wasm: implausible required counts ${reqP}/${reqF}/${reqI} for ${len} bytes`,
+        );
+      }
+      ensureReserved(len, reqP, reqF, reqI);
+      n = exports_.td_decode_v3(len, points, features);
+    }
+    if (n < 0) {
+      throw new Error(`tricodec.wasm: decoding error ${n}`);
+    }
+    const mem = exports_.memory.buffer;
+    const np = exports_.td_point_count();
+    const paddedPoints = Math.max(1024, padRow(np, 1024));
+    const gc = exports_.td_group_count();
+    const wide = exports_.td_index_bytes() === 4;
+    const distCount = exports_.td_dist_count();
+    const distPadded =
+      distCount > 0 ? padRow(distCount, distRowW(distCount)) : 0;
+    const offCount = exports_.td_offset_point_count();
+    const offPadded = offCount > 0 ? padRow(offCount, distRowW(offCount)) : 0;
+    const sliceCount = exports_.td_offset_slice_count();
+
+    const transfer = [];
+    const sliceBuf = (ptr, byteLen) => {
+      const b = mem.slice(ptr, ptr + byteLen);
+      transfer.push(b);
+      return b;
+    };
+
+    const pointsBuf = sliceBuf(exports_.td_points(), 2 * paddedPoints * 4);
+    const indicesBuf = sliceBuf(exports_.td_indices(), n * (wide ? 4 : 2));
+    const groupsBuf = sliceBuf(exports_.td_groups(), 9 * gc * 4);
+    const groupBoxesBuf = sliceBuf(exports_.td_group_boxes(), 4 * gc * 4);
+    const groupDistShiftsBuf = sliceBuf(
+      exports_.td_group_dist_shifts(),
+      gc * 4,
+    );
+    const groupOffsetRangesBuf = sliceBuf(
+      exports_.td_group_offset_ranges(),
+      2 * gc * 4,
+    );
+    const distancesBuf =
+      distCount > 0
+        ? sliceBuf(exports_.td_distances(), 2 * distPadded * 4)
+        : null;
+    const offsetPointsBuf =
+      offCount > 0
+        ? sliceBuf(exports_.td_offset_points(), 2 * offPadded * 4)
+        : null;
+    const offsetSlicesBuf =
+      sliceCount > 0
+        ? sliceBuf(exports_.td_offset_slices(), 4 * sliceCount * 4)
+        : null;
+    const decodeMs = performance.now() - t0;
+
+    self.postMessage(
+      {
+        op: 'decoded',
+        id,
+        gen,
+        chunk,
+        tier: exports_.td_tier(),
+        originX: exports_.td_origin_x(),
+        originY: exports_.td_origin_y(),
+        pointCount: np,
+        paddedPoints,
+        indexCount: n,
+        wide,
+        groupCount: gc,
+        distCount,
+        distPadded,
+        offCount,
+        offPadded,
+        sliceCount,
+        decodeMs,
+        pointsBuf,
+        indicesBuf,
+        groupsBuf,
+        groupBoxesBuf,
+        groupDistShiftsBuf,
+        groupOffsetRangesBuf,
+        distancesBuf,
+        offsetPointsBuf,
+        offsetSlicesBuf,
+      },
+      transfer,
+    );
+  } catch (e) {
+    self.postMessage({
+      op: 'error',
+      id,
+      gen,
+      chunk,
+      msg: String(e && e.message ? e.message : e),
+    });
+  }
+}
+
+self.onmessage = (ev) => {
+  const msg = ev.data;
+  if (!msg) return;
+  if (msg.op === 'init') {
+    WebAssembly.instantiate(msg.wasm, {})
+      .then(({ instance }) => {
+        const e = instance.exports;
+        const v = e.td_version();
+        if (v !== ABI_VERSION) {
+          throw new Error(
+            `tricodec.wasm: interface version ${v}, expected ${ABI_VERSION}`,
+          );
+        }
+        exports_ = e;
+        applyMasks(msg.dashed, msg.offset);
+        const q = pending;
+        pending = [];
+        for (const m of q) {
+          if (m.op === 'decode') handleDecode(m);
+          else if (m.op === 'cancel') minGen = Math.max(minGen, m.gen);
+        }
+      })
+      .catch((err) => {
+        failed = true;
+        pending = [];
+        self.postMessage({
+          op: 'failed',
+          msg: String(err && err.message ? err.message : err),
+        });
+      });
+    return;
+  }
+  if (failed) return;
+  if (msg.op === 'cancel') {
+    minGen = Math.max(minGen, msg.gen);
+    if (!exports_) {
+      pending = pending.filter((m) => m.op !== 'decode' || m.gen >= minGen);
+    }
+    return;
+  }
+  if (msg.op === 'decode') {
+    if (!exports_) pending.push(msg);
+    else handleDecode(msg);
+  }
+};

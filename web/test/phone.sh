@@ -61,7 +61,7 @@ cp -rL "$BUILD/default/web/label_worker.bc.js" "$BUILD/default/web/label_worker.
   "$BUILD/default/web/label_worker.bc.wasm.assets" "$BUILD/default/web/dem_worker.js" "$SITE/"
 # M8: the offline store's worker and the service worker (without them the page waits
 # for a store that never starts).
-cp -L "$BUILD/default/web/sw.js" "$BUILD/default/web/store_worker.js" "$BUILD/default/web/store_hash.js" "$SITE/"
+cp -L "$BUILD/default/web/sw.js" "$BUILD/default/web/store_worker.js" "$BUILD/default/web/store_hash.js" "$BUILD/default/web/decode_worker.js" "$SITE/"
 for f in web/data/* ${EXTRA_DATA:+"$EXTRA_DATA"/*.map "$EXTRA_DATA"/*.chunks "$EXTRA_DATA"/*.mapidx}; do
   [ -f "$f" ] && ln -sf "$(realpath "$f")" "$SITE/data/"
 done

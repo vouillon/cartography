@@ -1290,8 +1290,10 @@ let start_pack hud url buf ~fetch_ms ~routing =
       : app)
 
 (* The Rust decoder of coded triangles (data/tricodec.wasm, decoder=wasm, the default when
-   it loads), for chunked maps; decoder=ocaml or bytes: the OCaml one. *)
-let tricodec : Tri_wasm.t option ref = ref None
+   it loads), for chunked maps; decoder=ocaml or bytes: the OCaml one. The raw wasm bytes
+   are kept so the off-main-thread decode worker can instantiate the same module without
+   a second fetch. *)
+let tricodec : (Tri_wasm.t * Typed_array.arrayBuffer Js.t) option ref = ref None
 
 let js_build =
   match Sys.backend_type with
@@ -1319,7 +1321,7 @@ let start_map hud url buf ~fetch_ms ~routing =
     match (param "decoder", !tricodec) with
     | Some "bytes", _ -> Via_bytes
     | Some "ocaml", _ | _, None -> Direct
-    | _, Some w -> Wasm w
+    | _, Some (w, _) -> Wasm w
   in
   (* dash=0: dashed layers drawn solid, ornaments left out; dashfit=0: no whole number of periods per
      polyline (the pattern starts at each polyline's first point); pattern=0: no area
@@ -1364,9 +1366,19 @@ let start_map hud url buf ~fetch_ms ~routing =
   (* uploadcheck=1: getError after each chunk uploaded (default none: a wait for the GPU
      process, 2 ms per chunk on a phone; errors are still found, without the chunk). *)
   let check = match param "uploadcheck" with Some "1" -> true | _ -> false in
+  (* decodeworker=0: decode v3 geometry chunks synchronously on the main thread
+     instead of in web/decode_worker.js. *)
+  let decode_worker =
+    match (param "decodeworker", Chunk_renderer.wasm renderer, !tricodec, m.chunk_format) with
+    | Some "0", _, _, _ | _, None, _, _ | _, _, None, _ -> None
+    | _, Some _, Some (_, wasm_buf), 3 ->
+        let buckets, dashed, has_offset = Chunk_renderer.masks renderer in
+        Decode_worker.create ~wasm:wasm_buf ~buckets ~dashed ~has_offset ()
+    | _ -> None
+  in
   let loader =
-    Chunk_loader.create ?store:!Offline.store ~pages ?limit ?budget ~check
-      ?max_length renderer m ~data_url ~on_change
+    Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages ?limit ?budget
+      ~check ?max_length renderer m ~data_url ~on_change
   in
   Chunk_loader.set_tier loader (Option.bind (param "tier") int_of_string_opt);
   (match param "layering" with
@@ -1477,8 +1489,9 @@ let load_tricodec ~chunked =
   | _ ->
       fetch_buffer
         (Option.value (param "tricodec") ~default:"data/tricodec.wasm")
-      |> Promise.then_ Tri_wasm.instantiate
-      |> Promise.map (fun t -> tricodec := Some t)
+      |> Promise.then_ (fun buf ->
+          Tri_wasm.instantiate buf |> Promise.map (fun t -> (t, buf)))
+      |> Promise.map (fun pair -> tricodec := Some pair)
       |> Promise.catch (fun _ -> Promise.resolve ())
 
 (* The routing runtime and pack, instantiated and opened, with a line for the HUD.

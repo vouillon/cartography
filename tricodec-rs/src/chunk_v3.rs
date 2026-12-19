@@ -173,6 +173,120 @@ fn mask_has(mask: &[u32; 128], cls: i64, bucket: i64) -> bool {
     ((mask[key >> 5] >> (key & 31)) & 1) != 0
 }
 
+/// Unpacks `nd` delta vertices (`2 * nd` zigzagged `u32`s in `src`) into `dst`
+/// (`2 * nd` `f32`s), updating running `(x, y)` and bounding box `(min_x..max_y)`.
+/// On `wasm32+simd128`, processes 2 vertices per iteration with exact `f64x2` scaling
+/// (`(v as f64 * q) as f32`, bit-for-bit identical to scalar) and branchless `f32x4` min/max.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn unpack_deltas_bbox(
+    src: &[u32],
+    dst: &mut [f32],
+    x: &mut i32,
+    y: &mut i32,
+    q: f64,
+    min_x: &mut f32,
+    min_y: &mut f32,
+    max_x: &mut f32,
+    max_y: &mut f32,
+) {
+    use core::arch::wasm32::*;
+    let pairs = dst.len() / 4;
+    if pairs > 0 {
+        let zero = i32x4_splat(0);
+        let one = u32x4_splat(1);
+        let qv = f64x2_splat(q);
+        let mut acc = i32x4(*x, *y, *x, *y);
+        let mut vmin = f32x4(*min_x, *min_y, *min_x, *min_y);
+        let mut vmax = f32x4(*max_x, *max_y, *max_x, *max_y);
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        for i in 0..pairs {
+            // SAFETY: `i < pairs` implies `4 * i + 4 <= dst.len() == src.len()`.
+            unsafe {
+                let z = v128_load(sp.add(4 * i) as *const v128);
+                let d = v128_xor(u32x4_shr(z, 1), i32x4_neg(v128_and(z, one)));
+                let d_shift = i32x4_shuffle::<4, 4, 0, 1>(d, zero);
+                let p = i32x4_add(acc, i32x4_add(d, d_shift));
+                acc = i32x4_shuffle::<2, 3, 2, 3>(p, p);
+                let f_lo = f32x4_demote_f64x2_zero(f64x2_mul(f64x2_convert_low_i32x4(p), qv));
+                let p_hi = i32x4_shuffle::<2, 3, 2, 3>(p, p);
+                let f_hi = f32x4_demote_f64x2_zero(f64x2_mul(f64x2_convert_low_i32x4(p_hi), qv));
+                let fv = i32x4_shuffle::<0, 1, 4, 5>(f_lo, f_hi);
+                v128_store(dp.add(4 * i) as *mut v128, fv);
+                vmin = f32x4_min(vmin, fv);
+                vmax = f32x4_max(vmax, fv);
+            }
+        }
+        *x = i32x4_extract_lane::<2>(acc);
+        *y = i32x4_extract_lane::<3>(acc);
+        let lx = f32x4_extract_lane::<0>(vmin);
+        let ly = f32x4_extract_lane::<1>(vmin);
+        let rx = f32x4_extract_lane::<2>(vmin);
+        let ry = f32x4_extract_lane::<3>(vmin);
+        *min_x = if lx < rx { lx } else { rx };
+        *min_y = if ly < ry { ly } else { ry };
+        let lx = f32x4_extract_lane::<0>(vmax);
+        let ly = f32x4_extract_lane::<1>(vmax);
+        let rx = f32x4_extract_lane::<2>(vmax);
+        let ry = f32x4_extract_lane::<3>(vmax);
+        *max_x = if lx > rx { lx } else { rx };
+        *max_y = if ly > ry { ly } else { ry };
+    }
+    let tail = 4 * pairs;
+    if tail < dst.len() {
+        *x = x.wrapping_add(unzigzag32(src[tail]));
+        *y = y.wrapping_add(unzigzag32(src[tail + 1]));
+        let fx = (*x as f64 * q) as f32;
+        let fy = (*y as f64 * q) as f32;
+        dst[tail] = fx;
+        dst[tail + 1] = fy;
+        if fx < *min_x { *min_x = fx; }
+        if fx > *max_x { *max_x = fx; }
+        if fy < *min_y { *min_y = fy; }
+        if fy > *max_y { *max_y = fy; }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn unpack_deltas_bbox(
+    src: &[u32],
+    dst: &mut [f32],
+    x: &mut i32,
+    y: &mut i32,
+    q: f64,
+    min_x: &mut f32,
+    min_y: &mut f32,
+    max_x: &mut f32,
+    max_y: &mut f32,
+) {
+    let mut lx = *x;
+    let mut ly = *y;
+    let mut x0 = *min_x;
+    let mut y0 = *min_y;
+    let mut x1 = *max_x;
+    let mut y1 = *max_y;
+    for (v, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+        lx = lx.wrapping_add(unzigzag32(s[0]));
+        ly = ly.wrapping_add(unzigzag32(s[1]));
+        let fx = (lx as f64 * q) as f32;
+        let fy = (ly as f64 * q) as f32;
+        v[0] = fx;
+        v[1] = fy;
+        if fx < x0 { x0 = fx; }
+        if fx > x1 { x1 = fx; }
+        if fy < y0 { y0 = fy; }
+        if fy > y1 { y1 = fy; }
+    }
+    *x = lx;
+    *y = ly;
+    *min_x = x0;
+    *min_y = y0;
+    *max_x = x1;
+    *max_y = y1;
+}
+
 fn f64_at(bytes: &[u8], index: usize) -> f64 {
     let at = 12 + index * 8;
     f64::from_bits(u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()))
@@ -607,30 +721,23 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
                     let dst = &mut out[2 * point..2 * (point + total)];
                     point += total;
                     let (verts, tail) = dst.split_at_mut(2 * l);
-                    let mut o = verts.chunks_exact_mut(2);
-                    if p == 0 {
-                        let first = o.next().unwrap();
+                    let rest = if p == 0 {
                         let fx = scale(x);
                         let fy = scale(y);
-                        first[0] = fx;
-                        first[1] = fy;
+                        verts[0] = fx;
+                        verts[1] = fy;
                         if fx < min_x { min_x = fx; }
                         if fx > max_x { max_x = fx; }
                         if fy < min_y { min_y = fy; }
                         if fy > max_y { max_y = fy; }
-                    }
-                    for (v, s) in o.zip(src.chunks_exact(2)) {
-                        x = x.wrapping_add(unzigzag32(s[0]));
-                        y = y.wrapping_add(unzigzag32(s[1]));
-                        let fx = scale(x);
-                        let fy = scale(y);
-                        v[0] = fx;
-                        v[1] = fy;
-                        if fx < min_x { min_x = fx; }
-                        if fx > max_x { max_x = fx; }
-                        if fy < min_y { min_y = fy; }
-                        if fy > max_y { max_y = fy; }
-                    }
+                        &mut verts[2..]
+                    } else {
+                        &mut verts[..]
+                    };
+                    unpack_deltas_bbox(
+                        src, rest, &mut x, &mut y, q, &mut min_x, &mut min_y, &mut max_x,
+                        &mut max_y,
+                    );
                     match layout {
                         1 => {
                             tail[0] = BREAK;

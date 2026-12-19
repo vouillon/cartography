@@ -33,6 +33,7 @@
   sw.js
   store_worker.js
   store_hash.js
+  decode_worker.js
   main.bc.js
   main.bc.wasm.js
   (glob_files_rec main.bc.wasm.assets/**)

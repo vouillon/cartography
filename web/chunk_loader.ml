@@ -90,11 +90,20 @@ type label_request = {
 }
 
 (* A chunk received, waiting for its turn to be read and uploaded ([budget]). *)
+type payload =
+  | Raw of {
+      p_buf : Typed_array.arrayBuffer Js.t;
+      p_src : Container.source;
+      p_pos : int;
+    }
+  | Decoded of {
+      p_decoded : Tri_wasm.decoded;
+      p_decode_ms : float;
+    }
+
 type pending = {
   p_chunk : int;
-  p_buf : Typed_array.arrayBuffer Js.t;
-  p_src : Container.source;
-  p_pos : int;
+  p_payload : payload;
 }
 
 type t = {
@@ -152,6 +161,9 @@ type t = {
   mutable slice : bool;  (** A task to work on the queue is scheduled. *)
   mutable zero_copy : bool;
   store : Store.t option;
+  decode_worker : Decode_worker.t option;
+  mutable decoding : int;
+      (** Geometry chunks currently decoding in [decode_worker]. *)
   keys : string option array;  (** Cached [Store.map_key] per chunk. *)
   pages : Map_pages.t;
   mutable pages_ok : bool;
@@ -192,8 +204,8 @@ type t = {
 
 let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     ?(max_gap = 32 * 1024) ?(max_length = 1024 * 1024) ?(margin = 0.1)
-    ?(hysteresis = 0.3) ?budget ?(check = false) ?store ~pages renderer
-    (m : Map_manifest.t) ~data_url ~on_change =
+    ?(hysteresis = 0.3) ?budget ?(check = false) ?store ?decode_worker ~pages
+    renderer (m : Map_manifest.t) ~data_url ~on_change =
   let n = Array.length m.chunks in
   let dirty = ref true in
   let on_change () =
@@ -252,6 +264,8 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     slice = false;
     zero_copy = false;
     store;
+    decode_worker;
+    decoding = 0;
     keys = Array.make n None;
     pages;
     pages_ok = false;
@@ -642,6 +656,45 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
       }
   end
 
+(* Uploads a format-3 geometry chunk already decoded by [decode_worker].
+   Only the WebGL texture/buffer upload runs on the main thread; [decode_ms]
+   is recorded from the worker without being subtracted from main-thread [dt]. *)
+let receive_decoded t i decoded decode_ms ~nth =
+  let e = t.m.chunks.(i) in
+  let len = e.prefix in
+  let t0 = now () in
+  t.touched <- t.touched + 1;
+  t.zero_copy <- true;
+  let triangles = ref 0 and check_ms = ref 0. in
+  (match Chunk_renderer.upload_v3_decoded t.renderer ~index:i decoded with
+  | g, nt ->
+      triangles := nt;
+      check_ms := Chunk_renderer.last_check_ms t.renderer;
+      t.failures.(i) <- 0;
+      t.states.(i) <- Loaded g;
+      Lru.add t.lru i ~bytes:(Chunk_renderer.bytes g)
+  | exception Container.Format_error msg ->
+      back_off t [ i ];
+      Gl.report (Printf.sprintf "chunk %d: %s" i msg));
+  let dt = now () -. t0 in
+  t.uploads <- t.uploads + 1;
+  t.upload_ms <- t.upload_ms +. dt;
+  t.upload_max_ms <- Float.max t.upload_max_ms dt;
+  t.decode_ms <- t.decode_ms +. decode_ms;
+  t.decode_max_ms <- Float.max t.decode_max_ms decode_ms;
+  push_timing t
+    {
+      chunk = i;
+      length = len;
+      triangles = !triangles;
+      read_ms = 0.;
+      decode_ms;
+      upload_ms = dt;
+      check_ms = !check_ms;
+      at = t0;
+      nth;
+    }
+
 let meets (a : Map_chunk.box) (b : Map_chunk.box) =
   a.min_x <=. b.max_x && b.min_x <=. a.max_x && a.min_y <=. b.max_y
   && b.min_y <=. a.max_y
@@ -724,7 +777,11 @@ let drain t =
             if t.states.(p.p_chunk) == Loading then
               if is_wanted t p.p_chunk then begin
                 let t0 = now () in
-                receive_chunk t p.p_chunk p.p_buf p.p_src ~pos:p.p_pos ~nth:!n;
+                (match p.p_payload with
+                | Raw { p_buf; p_src; p_pos } ->
+                    receive_chunk t p.p_chunk p_buf p_src ~pos:p_pos ~nth:!n
+                | Decoded { p_decoded; p_decode_ms } ->
+                    receive_decoded t p.p_chunk p_decoded p_decode_ms ~nth:!n);
                 incr n;
                 if Option.is_some t.budget then
                   t.spent <- t.spent +. (now () -. t0)
@@ -735,25 +792,94 @@ let drain t =
   go ();
   !n
 
-let enqueue t i buf src ~pos =
+let enqueue_raw t i buf src ~pos =
   let r = if Option.is_none t.budget then 0 else rank t i in
-  Queue.add { p_chunk = i; p_buf = buf; p_src = src; p_pos = pos } t.queue.(r);
+  Queue.add
+    { p_chunk = i; p_payload = Raw { p_buf = buf; p_src = src; p_pos = pos } }
+    t.queue.(r);
   t.queue_len <- t.queue_len + 1
 
+let enqueue_decoded t i decoded decode_ms =
+  let r = if Option.is_none t.budget then 0 else rank t i in
+  Queue.add
+    {
+      p_chunk = i;
+      p_payload = Decoded { p_decoded = decoded; p_decode_ms = decode_ms };
+    }
+    t.queue.(r);
+  t.queue_len <- t.queue_len + 1
+
+let can_worker_decode t i =
+  match t.decode_worker with
+  | Some dw ->
+      t.m.chunk_format = 3
+      && (not (Map_manifest.is_label_chunk t.m i))
+      && Decode_worker.alive dw
+  | None -> false
+
+let rec dispatch_decode t i buf ~pos ~transfer =
+  match t.decode_worker with
+  | None -> assert false
+  | Some dw ->
+      let e = t.m.chunks.(i) in
+      let gen = t.generation in
+      t.decoding <- t.decoding + 1;
+      Decode_worker.decode dw ~generation:gen ~chunk:i ~buf ~pos ~len:e.prefix
+        ~transfer ~points:e.points ~features:e.features
+        ~on_result:(fun decoded decode_ms ->
+          if gen = t.generation then begin
+            t.decoding <- t.decoding - 1;
+            if t.states.(i) == Loading then
+              if is_wanted t i then
+                deliver t ~source:Queue ~bytes:0 (fun () ->
+                    enqueue_decoded t i decoded decode_ms)
+              else begin
+                t.states.(i) <- Absent;
+                refill t
+              end
+          end)
+        ~on_error:(fun msg ->
+          if gen = t.generation then begin
+            t.decoding <- t.decoding - 1;
+            if t.states.(i) == Loading then begin
+              back_off t [ i ];
+              Gl.report (Printf.sprintf "chunk %d: %s" i msg);
+              refill t
+            end
+          end)
+        ~on_dead:(fun () ->
+          if gen = t.generation then begin
+            t.decoding <- t.decoding - 1;
+            if t.states.(i) == Loading then begin
+              t.states.(i) <- Absent;
+              refill t;
+              t.on_change ()
+            end
+          end)
+
 (* A whole answer (no store): every chunk read in place from the response. *)
-let receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole =
+and receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole =
   let src = Pack_source.of_array_buffer buf in
   let base = if whole then 0. else r.range.first in
   List.iter
     (fun i ->
-      enqueue t i buf src ~pos:(int_of_float (t.m.chunks.(i).offset -. base)))
+      let pos = int_of_float (t.m.chunks.(i).offset -. base) in
+      if t.states.(i) == Loading then
+        if can_worker_decode t i then
+          if is_wanted t i then dispatch_decode t i buf ~pos ~transfer:false
+          else t.states.(i) <- Absent
+        else enqueue_raw t i buf src ~pos)
     r.range.items
 
 (* One chunk in a buffer of its own (from the store, or cut out and checked by it). *)
-let receive_own t i (buf : Typed_array.arrayBuffer Js.t) =
-  enqueue t i buf (Pack_source.of_array_buffer buf) ~pos:0
+and receive_own t i (buf : Typed_array.arrayBuffer Js.t) =
+  if t.states.(i) == Loading then
+    if can_worker_decode t i then
+      if is_wanted t i then dispatch_decode t i buf ~pos:0 ~transfer:true
+      else t.states.(i) <- Absent
+    else enqueue_raw t i buf (Pack_source.of_array_buffer buf) ~pos:0
 
-let rec start t (range : int Chunk_policy.range) =
+and start t (range : int Chunk_policy.range) =
   match t.store with
   | Some store -> start_checked t store range
   | None ->
@@ -994,12 +1120,13 @@ and refill t =
     in
     (match t.store with
     | Some s ->
-        (* Backpressure against the upload queue: keep at most [store_reads]
-           chunks in flight + queued when budgeted so OPFS does not flood RAM
-           ahead of the per-frame upload budget during fast pans. *)
+        (* Backpressure against the decode worker and upload queue: keep at most
+           [store_reads] chunks in flight + decoding + queued so OPFS does not
+           flood RAM ahead of decoding or the per-frame upload budget during fast pans. *)
         let store_limit =
-          if Option.is_some t.budget then max 0 (store_reads - t.queue_len)
-          else store_reads
+          if Option.is_some t.budget then
+            max 0 (store_reads - t.queue_len - t.decoding)
+          else max 0 (store_reads - t.decoding)
         in
         if stored < store_limit && not (List.is_empty from_store) then begin
           let n = ref stored in
@@ -1228,7 +1355,9 @@ let passes t = t.drawn
 let labels t = t.label_set
 
 let in_flight t =
-  List.fold_left (fun n r -> n + List.length r.range.items) t.queue_len t.live
+  List.fold_left
+    (fun n r -> n + List.length r.range.items)
+    (t.queue_len + t.decoding) t.live
 
 let stats t =
   {
@@ -1267,7 +1396,8 @@ let stats t =
   }
 
 let settled t =
-  List.is_empty t.live && t.queue_len = 0 && t.inflating = 0 && t.wide_pages_ok
+  List.is_empty t.live && t.queue_len = 0 && t.decoding = 0 && t.inflating = 0
+  && t.wide_pages_ok
   && List.for_all (loaded t) t.visible
   && (t.remote_labels || List.for_all (loaded t) t.label_view)
 
@@ -1299,6 +1429,10 @@ let forget_tier t =
 
 let reset t =
   t.generation <- t.generation + 1;
+  t.decoding <- 0;
+  Option.iter
+    (fun dw -> Decode_worker.cancel dw ~generation:t.generation)
+    t.decode_worker;
   t.dirty := true;
   t.spent <- 0.;
   t.view_loaded <- true;
