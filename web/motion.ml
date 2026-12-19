@@ -7,20 +7,35 @@ type ease = {
   mutable screen : float * float;
 }
 
+type glide = {
+  from_cx : float;
+  from_cy : float;
+  from_zoom : float;
+  to_cx : float;
+  to_cy : float;
+  to_zoom : float;
+  duration : float;
+  mutable elapsed : float;
+}
+
 type t = {
   cam : Camera.t;
   extent : float * float * float * float;
   config : I.config;
   mutable fling : (I.Fling.t * (float * float)) option;
   mutable ease : ease option;
+  mutable glide : glide option;
   mutable last : float;  (** The time of the last step. *)
 }
 
 let create cam ~extent config =
-  { cam; extent; config; fling = None; ease = None; last = 0. }
+  { cam; extent; config; fling = None; ease = None; glide = None; last = 0. }
 
 let config m = m.config
-let active m = Option.is_some m.fling || Option.is_some m.ease
+
+let active m =
+  Option.is_some m.fling || Option.is_some m.ease || Option.is_some m.glide
+
 let flinging m = Option.is_some m.fling
 
 let apply_ease m e z =
@@ -30,21 +45,60 @@ let end_ease m =
   Option.iter (fun e -> apply_ease m e (I.Wheel.target e.e)) m.ease;
   m.ease <- None
 
+let end_glide m =
+  Option.iter
+    (fun g ->
+      m.cam.cx <- g.to_cx;
+      m.cam.cy <- g.to_cy;
+      m.cam.zoom <- g.to_zoom)
+    m.glide;
+  m.glide <- None
+
 let stop m =
   m.fling <- None;
-  m.ease <- None
+  m.ease <- None;
+  m.glide <- None
 
 let finish m =
   m.fling <- None;
-  end_ease m
+  end_ease m;
+  end_glide m
 
 let fling m ~time f ~anchor =
   end_ease m;
+  m.glide <- None;
   m.last <- time;
   m.fling <- Some (f, anchor)
 
+let move_to m ~time ~duration_ms ~cx ~cy ~zoom =
+  m.fling <- None;
+  m.ease <- None;
+  let to_zoom = Camera.clamp_zoom zoom in
+  if (not m.config.enabled) || duration_ms <=. 0. then begin
+    m.glide <- None;
+    m.cam.cx <- cx;
+    m.cam.cy <- cy;
+    m.cam.zoom <- to_zoom
+  end
+  else begin
+    m.last <- time;
+    m.glide <-
+      Some
+        {
+          from_cx = m.cam.cx;
+          from_cy = m.cam.cy;
+          from_zoom = m.cam.zoom;
+          to_cx = cx;
+          to_cy = cy;
+          to_zoom;
+          duration = duration_ms;
+          elapsed = 0.;
+        }
+  end
+
 let wheel_notch m ~time p dz =
   m.fling <- None;
+  m.glide <- None;
   let c = m.cam in
   match m.ease with
   | Some e ->
@@ -111,5 +165,15 @@ let step m ts =
   | Some e ->
       apply_ease m e (I.Wheel.step e.e dt);
       if I.Wheel.finished e.e then m.ease <- None
+  | None -> ());
+  (match m.glide with
+  | Some g ->
+      g.elapsed <- g.elapsed +. dt;
+      let u = Float.min 1. (g.elapsed /. g.duration) in
+      let k = 1. -. ((1. -. u) *. (1. -. u) *. (1. -. u)) in
+      m.cam.cx <- g.from_cx +. ((g.to_cx -. g.from_cx) *. k);
+      m.cam.cy <- g.from_cy +. ((g.to_cy -. g.from_cy) *. k);
+      m.cam.zoom <- g.from_zoom +. ((g.to_zoom -. g.from_zoom) *. k);
+      if u >=. 1. then m.glide <- None
   | None -> ());
   active m

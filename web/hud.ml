@@ -14,6 +14,9 @@ let create () =
   Dom.appendChild Dom_html.document##.body div;
   { div; times = Array.make window 0.; n = 0 }
 
+let set_visible t visible =
+  t.div##.className := Js.string (if visible then "visible" else "")
+
 let record_frame t ms =
   t.times.(t.n mod window) <- ms;
   t.n <- t.n + 1
@@ -50,7 +53,7 @@ let show ?(lines = []) t ~zoom (s : Renderer.stats) ~info =
   t.div##.textContent := Js.some (Js.string (String.concat "\n" lines))
 
 let show_errors t =
+  let errs = Gl.errors () in
+  (match errs with [] -> () | _ -> set_visible t true);
   t.div##.textContent :=
-    Js.some
-      (Js.string
-         (String.concat "\n" (List.map (fun e -> "error: " ^ e) (Gl.errors ()))))
+    Js.some (Js.string (String.concat "\n" (List.map (fun e -> "error: " ^ e) errs)))

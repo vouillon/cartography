@@ -1,0 +1,18 @@
+{
+  "name": "osm-ng map",
+  "short_name": "osm-ng",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "background_color": "#f2efe9",
+  "theme_color": "#f2efe9",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

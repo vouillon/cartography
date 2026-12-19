@@ -2,32 +2,214 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#f2efe9">
 <title>osm-ng map</title>
-<link rel="icon" href="data:,">
+<link rel="icon" type="image/svg+xml" href="icon.svg">
+<link rel="manifest" href="manifest.webmanifest">
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #f2efe9; }
-  #map { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background: #f2efe9;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #map {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;
+    cursor: grab;
+  }
   #map:active { cursor: grabbing; }
-  #hud { position: fixed; left: 8px; top: 8px; z-index: 1; padding: 4px 6px; white-space: pre;
-         font: 12px/1.35 ui-monospace, monospace; color: #222; background: rgba(255, 255, 255, 0.85);
-         pointer-events: none; }
-  #routing { position: fixed; right: 8px; top: 8px; z-index: 1; padding: 4px; display: flex; gap: 4px;
-             font: 13px ui-sans-serif, sans-serif; background: rgba(255, 255, 255, 0.85); }
-  #offline { position: fixed; left: 8px; bottom: 8px; z-index: 1; padding: 4px 6px; display: flex; gap: 6px;
-             align-items: center; font: 13px ui-sans-serif, sans-serif; background: rgba(255, 255, 255, 0.85); }
-  #theme { position: fixed; right: 8px; bottom: 8px; z-index: 1; padding: 3px; display: flex; gap: 2px;
-           font: 12px ui-sans-serif, sans-serif; background: rgba(255, 255, 255, 0.85); border-radius: 4px; }
-  #theme button { border: 1px solid #bbb; background: #fff; color: #333; padding: 2px 7px; cursor: pointer; border-radius: 3px; font: inherit; }
-  #theme button.active { background: #2c6bb2; color: #fff; border-color: #2c6bb2; }
+  #location-overlay {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 1;
+    overflow: visible;
+  }
+  #hud {
+    display: none;
+    position: fixed;
+    left: calc(8px + env(safe-area-inset-left));
+    top: calc(8px + env(safe-area-inset-top));
+    z-index: 3;
+    padding: 4px 6px;
+    white-space: pre;
+    font: 12px/1.35 ui-monospace, monospace;
+    color: #222;
+    background: rgba(255, 255, 255, 0.88);
+    border-radius: 4px;
+    pointer-events: none;
+    max-width: calc(100vw - 16px);
+    overflow: hidden;
+  }
+  #hud.visible { display: block; }
+  #routing {
+    position: fixed;
+    right: calc(12px + env(safe-area-inset-right));
+    top: calc(12px + env(safe-area-inset-top));
+    z-index: 2;
+    padding: 4px 6px;
+    display: flex;
+    gap: 4px;
+    font: 13px ui-sans-serif, system-ui, sans-serif;
+    background: rgba(255, 255, 255, 0.92);
+    border-radius: 8px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+  }
+  #offline {
+    position: fixed;
+    left: calc(12px + env(safe-area-inset-left));
+    bottom: calc(12px + env(safe-area-inset-bottom));
+    z-index: 2;
+    padding: 4px 8px;
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    font: 13px ui-sans-serif, system-ui, sans-serif;
+    background: rgba(255, 255, 255, 0.92);
+    border-radius: 8px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+  }
+  #controls {
+    position: fixed;
+    right: calc(12px + env(safe-area-inset-right));
+    bottom: calc(16px + env(safe-area-inset-bottom));
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    align-items: flex-end;
+    font: 13px ui-sans-serif, system-ui, -apple-system, sans-serif;
+  }
+  .map-btn {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.95);
+    color: #2f343a;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.06);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 120ms ease, color 120ms ease, transform 80ms ease;
+  }
+  .map-btn:hover { background: #ffffff; color: #111; }
+  .map-btn:active { transform: scale(0.95); }
+  .map-btn.active { background: #1a73e8; color: #ffffff; }
+  .map-btn.active:hover { background: #1765cc; color: #ffffff; }
+  .map-btn.locating { color: #1a73e8; animation: loc-pulse 1.2s ease-in-out infinite; }
+  .map-btn.located { color: #1a73e8; }
+  .map-btn svg { width: 22px; height: 22px; display: block; pointer-events: none; }
+  @keyframes loc-pulse {
+    0%, 100% { box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22), 0 0 0 0 rgba(26, 115, 232, 0.45); }
+    50% { box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22), 0 0 0 8px rgba(26, 115, 232, 0); }
+  }
+  .layers-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  #layers-popover {
+    position: absolute;
+    right: 54px;
+    bottom: 0;
+    min-width: 156px;
+    padding: 8px;
+    background: rgba(255, 255, 255, 0.97);
+    border-radius: 12px;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.06);
+    display: none;
+    flex-direction: column;
+    gap: 4px;
+  }
+  #layers-popover.open { display: flex; }
+  .layers-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #6b7280;
+    padding: 2px 6px 4px;
+  }
+  #layers-popover button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #1f2937;
+    padding: 7px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    font: 500 13px/1.2 ui-sans-serif, system-ui, -apple-system, sans-serif;
+    text-align: left;
+  }
+  #layers-popover button:hover { background: rgba(0, 0, 0, 0.05); }
+  #layers-popover button.active {
+    background: rgba(26, 115, 232, 0.12);
+    color: #1557b0;
+    border-color: rgba(26, 115, 232, 0.35);
+    font-weight: 600;
+  }
+  .style-swatch {
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+    flex: none;
+    border: 1px solid rgba(0, 0, 0, 0.16);
+  }
+  .swatch-general { background: linear-gradient(135deg, #f2efe9 45%, #cde3b5 45%, #cde3b5 75%, #f5b461 75%); }
+  .swatch-outdoor { background: linear-gradient(135deg, #d7e7c5 50%, #c86428 50%, #c86428 75%, #8bb48c 75%); }
+  .swatch-cycling { background: linear-gradient(135deg, #f4f2ec 50%, #1d5fd6 50%, #1d5fd6 75%, #2b8a3e 75%); }
+  #map-toast {
+    position: fixed;
+    left: 50%;
+    bottom: calc(20px + env(safe-area-inset-bottom));
+    transform: translateX(-50%);
+    z-index: 4;
+    padding: 8px 14px;
+    border-radius: 20px;
+    background: rgba(32, 33, 36, 0.88);
+    color: #fff;
+    font: 13px/1.3 ui-sans-serif, system-ui, sans-serif;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 180ms ease;
+    white-space: nowrap;
+  }
+  #map-toast.visible { opacity: 1; }
 </style>
 </head>
 <body>
 <script>
   // ?target=js loads the js_of_ocaml build of the same OCaml code instead of the
-  // wasm_of_ocaml one; ?hud=0 hides the overlay (screenshots).
+  // wasm_of_ocaml one; ?hud=1 shows the debug HUD; ?hud=0 hides all UI overlays (screenshots).
   const params = new URLSearchParams(location.search);
-  if (params.get('hud') === '0') document.head.insertAdjacentHTML('beforeend', '<style>#hud,#routing,#offline,#theme{display:none}</style>');
+  if (params.get('hud') === '0') {
+    document.head.insertAdjacentHTML('beforeend',
+      '<style>#hud,#routing,#offline,#controls,#location-overlay,#map-toast{display:none!important}</style>');
+  }
   const script = document.createElement('script');
   script.src = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';
   document.body.appendChild(script);

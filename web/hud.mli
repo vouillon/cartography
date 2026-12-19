@@ -4,7 +4,10 @@
 type t
 
 val create : unit -> t
-(** Appends it to the page. *)
+(** Appends it to the page (hidden by default). *)
+
+val set_visible : t -> bool -> unit
+(** Shows or hides the HUD element. *)
 
 val record_frame : t -> float -> unit
 (** The time of one frame, in milliseconds (CPU time to issue it). *)

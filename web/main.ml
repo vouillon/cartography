@@ -55,6 +55,7 @@ type app = {
   relief : Relief.t option;
   labels : Label_layer.t option;  (** Chunked maps (M9). *)
   motion : Motion.t;  (** Flings and wheel easing. *)
+  location : Location.t;  (** Current GPS/compass location and follow mode. *)
 }
 
 (* ---- Drawing ---- *)
@@ -170,6 +171,7 @@ let rec render app =
     resize app;
     let t0 = now () in
     app.stats <- draw_scene app;
+    Location.update_overlay app.location;
     let t1 = now () in
     Hud.record_frame app.hud (t1 -. t0);
     let label_anim =
@@ -181,6 +183,7 @@ let rec render app =
         app.last_hud_ms <- t1;
         let lines =
           chunk_lines app
+          @ Location.hud_line app.location
           @ match app.route with Some r -> Route_ui.hud_lines r | None -> []
         in
         Hud.show ~lines app.hud ~zoom:app.cam.zoom app.stats ~info:app.info
@@ -313,6 +316,7 @@ let install_input app =
                   pointers []
               with
               | [] ->
+                  if !moved >. 4. then Location.on_user_pan app.location;
                   Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
                   (* Every position the pointer went through since the last
                      event, with its time. *)
@@ -333,6 +337,7 @@ let install_input app =
                     done
               | [ (ox, oy) ] ->
                   (* Two-finger pinch: the midpoint pans, the distance zooms. *)
+                  Location.on_user_pan app.location;
                   let mx0 = (x0 +. ox) /. 2. and my0 = (y0 +. oy) /. 2. in
                   let mx1 = (x1 +. ox) /. 2. and my1 = (y1 +. oy) /. 2. in
                   Camera.pan app.cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
@@ -549,6 +554,7 @@ let install_panel app r =
 (* A scripted move: any motion in progress stops, the view is exactly the one set. *)
 let set_view app ~lon ~lat ~zoom =
   if Float.is_finite lon && Float.is_finite lat && Float.is_finite zoom then begin
+    Location.on_user_pan app.location;
     Motion.stop app.motion;
     let f = app.frame in
     app.cam.cx <- Mercator.x_of_lon lon -. f.origin_x;
@@ -732,6 +738,22 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             set_view app ~lon:(Js.to_float lon) ~lat:(Js.to_float lat)
               ~zoom:(Js.to_float zoom);
             render app)));
+  set "setLocation"
+    (f
+       (Js.wrap_callback
+          (fun lon lat acc (hdg : Js.Unsafe.any) ->
+            let heading =
+              if String.equal (Js.to_string (Js.typeof hdg)) "number" then
+                let v = Js.float_of_number (Js.Unsafe.coerce hdg) in
+                if Float.is_finite v then Some v else None
+              else None
+            in
+            Location.set_mock app.location ~lon:(Js.to_float lon)
+              ~lat:(Js.to_float lat) ~accuracy_m:(Js.to_float acc) ~heading;
+            render app)));
+  set "clearLocation"
+    (f (Js.wrap_callback (fun () -> Location.clear app.location)));
+  set "recenter" (f (Js.wrap_callback (fun () -> Location.recenter app.location)));
   set "theme" (f (Js.string (Map_theme.to_string app.theme)));
   set "setTheme"
     (f
@@ -1180,33 +1202,190 @@ let fail hud msg =
     (Js.string "failed")
     (Js.Unsafe.inject (Js.string msg))
 
-let install_theme_panel app =
-  match app.scene with
+let make_toast () =
+  let el = Dom_html.createDiv document in
+  el##.id := Js.string "map-toast";
+  Dom.appendChild document##.body el;
+  let timer : Dom_html.timeout_id option ref = ref None in
+  fun msg ->
+    Option.iter (fun id -> Dom_html.window##clearTimeout id) !timer;
+    el##.textContent := Js.some (Js.string msg);
+    el##.className := Js.string "visible";
+    timer :=
+      Some
+        (Dom_html.window##setTimeout
+           (Js.wrap_callback (fun () -> el##.className := Js.string ""))
+           (Js.float 3000.))
+
+let svg_expand =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>|}
+
+let svg_compress =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>|}
+
+let svg_layers =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg>|}
+
+let svg_locate =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>|}
+
+let install_controls app =
+  let bar = Dom_html.createDiv document in
+  bar##.id := Js.string "controls";
+  (* Fullscreen toggle (hidden on platforms without Fullscreen API or already fullscreen PWA). *)
+  let can_fs =
+    Js.to_bool
+      (Js.Unsafe.js_expr
+         "Boolean(document.fullscreenEnabled && !(window.matchMedia && \
+          window.matchMedia('(display-mode: fullscreen)').matches))")
+  in
+  if can_fs then begin
+    let fs_btn = Dom_html.createButton document in
+    fs_btn##.id := Js.string "btn-fullscreen";
+    fs_btn##.className := Js.string "map-btn";
+    let sync_fs () =
+      let active =
+        Js.to_bool (Js.Unsafe.js_expr "Boolean(document.fullscreenElement)")
+      in
+      fs_btn##.innerHTML :=
+        Js.string (if active then svg_compress else svg_expand);
+      let label = if active then "Exit fullscreen" else "Fullscreen" in
+      fs_btn##.title := Js.string label;
+      fs_btn##setAttribute (Js.string "aria-label") (Js.string label)
+    in
+    sync_fs ();
+    fs_btn##.onclick :=
+      Dom_html.handler (fun _ ->
+          ignore
+            (Js.Unsafe.js_expr
+               "(function(){ try { if (document.fullscreenElement) \
+                document.exitFullscreen(); else \
+                document.documentElement.requestFullscreen(); } catch(e){} })()");
+          Js._false);
+    ignore
+      (Dom_html.addEventListener document
+         (Dom_html.Event.make "fullscreenchange")
+         (Dom_html.handler (fun _ ->
+              sync_fs ();
+              app.needs_resize <- true;
+              request app;
+              Js._true))
+         Js._false);
+    Dom.appendChild bar fs_btn
+  end;
+  (* Layers icon + map style popover (for chunked maps with themes). *)
+  (match app.scene with
   | Pack _ -> ()
   | Chunked _ ->
-      let bar = Dom_html.createDiv document in
-      bar##.id := Js.string "theme";
+      let wrap = Dom_html.createDiv document in
+      wrap##.className := Js.string "layers-wrap";
+      let pop = Dom_html.createDiv document in
+      pop##.id := Js.string "layers-popover";
+      let title = Dom_html.createDiv document in
+      title##.className := Js.string "layers-title";
+      title##.textContent := Js.some (Js.string "Map style");
+      Dom.appendChild pop title;
       let btns =
         List.map
           (fun th ->
             let btn = Dom_html.createButton document in
-            btn##.textContent := Js.some (Js.string (Map_theme.label th));
+            let sw = Dom_html.createSpan document in
+            sw##.className :=
+              Js.string ("style-swatch swatch-" ^ Map_theme.to_string th);
+            let lbl = Dom_html.createSpan document in
+            lbl##.textContent := Js.some (Js.string (Map_theme.label th));
+            Dom.appendChild btn sw;
+            Dom.appendChild btn lbl;
             btn##.className :=
               Js.string (if th == app.theme then "active" else "");
             btn##.onclick :=
               Dom_html.handler (fun _ ->
                   apply_theme app th;
                   Js._false);
-            Dom.appendChild bar btn;
+            Dom.appendChild pop btn;
             (th, btn))
           Map_theme.all
       in
       app.theme_buttons <- btns;
-      Dom.appendChild document##.body bar
+      let layers_btn = Dom_html.createButton document in
+      layers_btn##.id := Js.string "btn-layers";
+      layers_btn##.className := Js.string "map-btn";
+      layers_btn##.innerHTML := Js.string svg_layers;
+      layers_btn##.title := Js.string "Map style";
+      layers_btn##setAttribute (Js.string "aria-label") (Js.string "Map style");
+      layers_btn##setAttribute (Js.string "aria-expanded") (Js.string "false");
+      let is_open = ref false in
+      let set_open v =
+        is_open := v;
+        pop##.className := Js.string (if v then "open" else "");
+        layers_btn##.className :=
+          Js.string (if v then "map-btn active" else "map-btn");
+        layers_btn##setAttribute (Js.string "aria-expanded")
+          (Js.string (if v then "true" else "false"))
+      in
+      layers_btn##.onclick :=
+        Dom_html.handler (fun e ->
+            Dom_html.stopPropagation e;
+            set_open (not !is_open);
+            Js._false);
+      ignore
+        (Dom_html.addEventListener wrap Dom_html.Event.pointerdown
+           (Dom_html.handler (fun e ->
+                Dom_html.stopPropagation e;
+                Js._true))
+           Js._false);
+      ignore
+        (Dom_html.addEventListener document Dom_html.Event.pointerdown
+           (Dom_html.handler (fun _ ->
+                if !is_open then set_open false;
+                Js._true))
+           Js._false);
+      ignore
+        (Dom_html.addEventListener document Dom_html.Event.keydown
+           (Dom_html.handler (fun e ->
+                if !is_open && e##.keyCode = 27 then set_open false;
+                Js._true))
+           Js._false);
+      Dom.appendChild wrap pop;
+      Dom.appendChild wrap layers_btn;
+      Dom.appendChild bar wrap);
+  (* Recenter / current location button. *)
+  let loc_btn = Dom_html.createButton document in
+  loc_btn##.id := Js.string "btn-locate";
+  loc_btn##.className := Js.string "map-btn";
+  loc_btn##.innerHTML := Js.string svg_locate;
+  loc_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        Location.recenter app.location;
+        Js._false);
+  Location.set_button app.location loc_btn;
+  Dom.appendChild bar loc_btn;
+  Dom.appendChild document##.body bar
 
 let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
-    ~canvas ~frame ~background ~info ~overlays ~zero_copy ~routing =
+    ~canvas ~(frame : Map_pack.frame) ~background ~info ~overlays ~zero_copy
+    ~routing =
   let cam = Camera.create () in
+  let motion =
+    Motion.create cam
+      ~extent:(frame.min_x, frame.min_y, frame.max_x, frame.max_y)
+      (inertia_config ())
+  in
+  let toast = make_toast () in
+  let app_ref = ref None in
+  let location =
+    Location.create ~frame ~cam
+      ~on_change:(fun () -> Option.iter request !app_ref)
+      ~on_center:(fun ~lon ~lat ~min_zoom ->
+        let cx = Mercator.x_of_lon lon -. frame.origin_x
+        and cy = Mercator.y_of_lat (clamp_lat lat) -. frame.origin_y
+        and zoom = Float.max cam.zoom min_zoom in
+        Motion.move_to motion ~time:(now ()) ~duration_ms:320. ~cx ~cy ~zoom;
+        Option.iter request !app_ref)
+      ~on_toast:toast
+  in
+  let hud_hidden = not (Option.equal String.equal (param "hud") (Some "1")) in
+  Hud.set_visible hud (not hud_hidden);
   let app =
     {
       canvas;
@@ -1225,18 +1404,17 @@ let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
       held = false;
       needs_resize = true;
       context_lost = false;
-      hud_hidden = Option.equal String.equal (param "hud") (Some "0");
+      hud_hidden;
       last_hud_ms = neg_infinity;
       dpr_override = dpr_param ();
       route = None;
       relief;
       labels;
-      motion =
-        Motion.create cam
-          ~extent:(frame.min_x, frame.min_y, frame.max_x, frame.max_y)
-          (inertia_config ());
+      motion;
+      location;
     }
   in
+  app_ref := Some app;
   (match routing with
   | None -> ()
   | Some (r, routing_info) ->
@@ -1288,7 +1466,11 @@ let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
       | _ -> ())
   | _ -> ());
   install_input app;
-  install_theme_panel app;
+  install_controls app;
+  if
+    (not (Option.equal String.equal (param "hud") (Some "0")))
+    && Option.is_none (param "bench")
+  then Location.start_if_granted app.location;
   (* route=lon,lat;lon,lat *)
   (match (app.route, param "route") with
   | Some r, Some spec -> (

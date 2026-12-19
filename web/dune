@@ -29,6 +29,8 @@
  (alias site)
  (deps
   index.html
+  icon.svg
+  manifest.webmanifest
   ; M8: the service worker of the app shell, the offline store's worker
   sw.js
   store_worker.js

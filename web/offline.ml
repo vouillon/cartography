@@ -282,6 +282,7 @@ let shell_urls () =
       {|(function () {
           var data = /\.(map|mapidx|chunks|rcells|rchunks|routing|pack|dempack)(\?|$)/;
           var urls = [location.href, new URL('index.html', location.href).href,
+                      new URL('icon.svg', location.href).href, new URL('manifest.webmanifest', location.href).href,
                       new URL('store_worker.js', location.href).href, new URL('store_hash.js', location.href).href,
                       new URL('decode_worker.js', location.href).href];
           if (new URL(location.href).searchParams.has('dem')) {
