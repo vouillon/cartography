@@ -3954,7 +3954,7 @@ impl SimplifyState {
                     }
                 } else {
                     #[cfg(target_arch = "x86_64")]
-                    let did_avx2 = if use_avx2 && b - (a + 1) >= 8 {
+                    let did_avx2 = if use_avx2 && b - (a + 1) >= 4 {
                         best = unsafe { Self::dp_scan_avx2(xs, ys, a, b, ax, ay, dx, dy, d2, tol2) };
                         true
                     } else {

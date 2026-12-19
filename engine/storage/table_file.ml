@@ -68,7 +68,7 @@ let create ~trusted_order ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by
        if d <= 1 then 1
        else
          let by_cores = ((d + ncols - 1) / ncols) + 1 in
-         max 4 (min (max 6 ((d / 2) + 2)) (max 4 by_cores)));
+         max 3 (min (max 5 (d / 2)) (max 4 by_cores)));
   }
 
 let rows w = w.rows
@@ -147,7 +147,7 @@ let flush_columns w (cols : Column.any array) =
     dispatch_list_first w.columns (fun i ->
         let (Column.Any c) = prepared.(i) in
         let buf = bufs.(i) in
-        Engine_pool.Pool.async (fun () ->
+        Engine_pool.Pool.async_urgent (fun () ->
             let c = Column.with_dict w.dict c in
             Column_file.encode_page ~buf c))
   in
@@ -189,7 +189,7 @@ let flush_staged w =
         dispatch_list_first w.columns (fun i ->
             let _, Type.Any ty = w.columns.(i) in
             let buf = bufs.(i) in
-            Engine_pool.Pool.async (fun () ->
+            Engine_pool.Pool.async_urgent (fun () ->
                 let b = Column.Builder.create ~capacity:nrows ~dict:w.dict ty in
                 for k = 0 to Array.length slices - 1 do
                   let cols, p, len = Array.unsafe_get slices k in

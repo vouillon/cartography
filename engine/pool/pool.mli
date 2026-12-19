@@ -41,6 +41,10 @@ type 'a promise
 val async : (unit -> 'a) -> 'a promise
 (** Starts a task (runs it at once without workers). *)
 
+val async_urgent : (unit -> 'a) -> 'a promise
+(** Starts a high-priority task dequeued ahead of regular {!async} tasks (e.g.
+    flush/encode work that drains in-flight memory). *)
+
 val await : 'a promise -> 'a
 (** Waits for the task (running queued tasks meanwhile) and returns its result,
     or re-raises its exception. *)

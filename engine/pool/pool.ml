@@ -6,6 +6,7 @@ type state = {
   lock : Mutex.t;
   work : Condition.t;
   done_ : Condition.t;
+  urgent : (unit -> unit) Queue.t;
   queue : (unit -> unit) Queue.t;
   mutable idle_workers : int;  (** Guarded by [lock]. *)
   mutable stop : bool;
@@ -17,6 +18,7 @@ let state =
     lock = Mutex.create ();
     work = Condition.create ();
     done_ = Condition.create ();
+    urgent = Queue.create ();
     queue = Queue.create ();
     idle_workers = 0;
     stop = false;
@@ -33,16 +35,26 @@ let run_task task =
   Domain.DLS.set in_task true;
   Fun.protect ~finally:(fun () -> Domain.DLS.set in_task was) task
 
+let pop_locked () =
+  if not (Queue.is_empty state.urgent) then Some (Queue.pop state.urgent)
+  else if not (Queue.is_empty state.queue) then Some (Queue.pop state.queue)
+  else None
+
 let rec worker () =
   Mutex.lock state.lock;
-  while Queue.is_empty state.queue && not state.stop do
+  while
+    Queue.is_empty state.urgent && Queue.is_empty state.queue && not state.stop
+  do
     state.idle_workers <- state.idle_workers + 1;
     Condition.wait state.work state.lock;
     state.idle_workers <- state.idle_workers - 1
   done;
   if state.stop then Mutex.unlock state.lock
   else begin
-    let task = Queue.pop state.queue in
+    let task =
+      if not (Queue.is_empty state.urgent) then Queue.pop state.urgent
+      else Queue.pop state.queue
+    in
     Mutex.unlock state.lock;
     run_task task;
     worker ()
@@ -85,6 +97,12 @@ let wake_locked count =
 let submit_one task =
   Mutex.lock state.lock;
   Queue.push task state.queue;
+  wake_locked 1;
+  Mutex.unlock state.lock
+
+let submit_urgent task =
+  Mutex.lock state.lock;
+  Queue.push task state.urgent;
   wake_locked 1;
   Mutex.unlock state.lock
 
@@ -142,27 +160,40 @@ let async f =
     in
     { result = Atomic.make r; waiters = Atomic.make 0 }
 
-(* Waits for [p], running queued tasks meanwhile. *)
+let async_urgent f =
+  if parallel () then begin
+    let p = { result = Atomic.make Pending; waiters = Atomic.make 0 } in
+    ensure_workers ();
+    submit_urgent (make_task p f);
+    p
+  end
+  else
+    let r =
+      match f () with
+      | v -> Value v
+      | exception e -> Raised (e, Printexc.get_raw_backtrace ())
+    in
+    { result = Atomic.make r; waiters = Atomic.make 0 }
+
+(* Waits for [p], running queued tasks meanwhile (urgent queue first). *)
 let wait p =
   Mutex.lock state.lock;
   let rec loop () =
     match Atomic.get p.result with
-    | Pending ->
-        if not (Queue.is_empty state.queue) then begin
-          let task = Queue.pop state.queue in
-          Mutex.unlock state.lock;
-          run_task task;
-          Mutex.lock state.lock;
-          loop ()
-        end
-        else begin
-          Atomic.incr p.waiters;
-          (match Atomic.get p.result with
-          | Pending -> Condition.wait state.done_ state.lock
-          | _ -> ());
-          Atomic.decr p.waiters;
-          loop ()
-        end
+    | Pending -> (
+        match pop_locked () with
+        | Some task ->
+            Mutex.unlock state.lock;
+            run_task task;
+            Mutex.lock state.lock;
+            loop ()
+        | None ->
+            Atomic.incr p.waiters;
+            (match Atomic.get p.result with
+            | Pending -> Condition.wait state.done_ state.lock
+            | _ -> ());
+            Atomic.decr p.waiters;
+            loop ())
     | _ -> ()
   in
   loop ();

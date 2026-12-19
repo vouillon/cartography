@@ -1614,17 +1614,22 @@ unsafe fn pbf_delta_zigzag_bmi2(src: *const u8, len: usize, dst: *mut i64, cap: 
     let mut acc = 0i64;
     while i + 8 <= len && k < cap {
         let w = unsafe { src.add(i).cast::<u64>().read_unaligned() }.to_le();
-        let term = (!w) & 0x8080_8080_8080_8080u64;
-        let v = if term != 0 {
-            let tz = term.trailing_zeros();
-            let payload_mask = 0x7f7f_7f7f_7f7f_7f7fu64 & ((1u64 << tz) - 1);
-            i += ((tz + 1) >> 3) as usize;
-            _pext_u64(w, payload_mask)
+        let v = if (w & 0x80) == 0 {
+            i += 1;
+            w & 0x7f
         } else {
-            let Some(v) = (unsafe { read_varint63(src, &mut i) }) else {
-                return -1;
-            };
-            v
+            let term = (!w) & 0x8080_8080_8080_8080u64;
+            if term != 0 {
+                let tz = term.trailing_zeros();
+                let payload_mask = 0x7f7f_7f7f_7f7f_7f7fu64 & ((1u64 << tz) - 1);
+                i += ((tz + 1) >> 3) as usize;
+                _pext_u64(w, payload_mask)
+            } else {
+                let Some(v) = (unsafe { read_varint63(src, &mut i) }) else {
+                    return -1;
+                };
+                v
+            }
         };
         acc = wrap63(acc.wrapping_add(zigzag63(v)));
         unsafe { *dst.add(k) = acc };

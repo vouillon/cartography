@@ -643,7 +643,7 @@ let read_blocks ?domains ~db ~check file w =
           let str_not_empty = Condition.create () in
           let str_not_full = Condition.create () in
           let str_queue : (unit -> unit) Queue.t = Queue.create () in
-          let str_cap = max 32 (4 * d) in
+          let str_cap = max 16 (2 * d) in
           let str_done = ref false in
           let str_err : (exn * Printexc.raw_backtrace) option ref = ref None in
           let str_worker () =
@@ -740,7 +740,7 @@ let read_blocks ?domains ~db ~check file w =
               let pre_intern = Db.pre_intern db in
               (try
                  Osm_pbf.Reader.map_with
-                   ~window:((4 * pool_d) + 4)
+                   ~window:((2 * pool_d) + 2)
                    ~async:Engine_pool.Pool.async ~await:Engine_pool.Pool.await
                    reader (prepare_block ~pre_intern ~check) consume
                with e ->
