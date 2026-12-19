@@ -22,6 +22,7 @@ type placed = {
   y : float;
   s : float;
   reversed : bool;
+  icon_only : bool;
   boxes : (float * float * float * float) list;
 }
 
@@ -352,12 +353,21 @@ module Same = struct
   type t = {
     by_cls : coords String_tbl.t option array;
     mutable extra : coords Same_tbl.t option;
+    mutable lines : coords String_tbl.t option;
+        (** Line labels share a text bucket across classes so dual carriageways
+            or class transitions (e.g. primary/secondary) do not duplicate the
+            same road name or ref within [repeat] pixels. *)
   }
 
-  let create () = { by_cls = Array.make cls_slots None; extra = None }
+  let create () =
+    { by_cls = Array.make cls_slots None; extra = None; lines = None }
 
-  let[@inline] find_bucket t cls text =
-    if cls >= 0 && cls < cls_slots then
+  let[@inline] find_bucket ?(line = false) t cls text =
+    if line then
+      match t.lines with
+      | Some tbl -> String_tbl.find_opt tbl text
+      | None -> None
+    else if cls >= 0 && cls < cls_slots then
       match t.by_cls.(cls) with
       | Some tbl -> String_tbl.find_opt tbl text
       | None -> None
@@ -384,10 +394,10 @@ module Same = struct
     done;
     !hit
 
-  let[@inline] too_close t cls text x y repeat =
+  let[@inline] too_close ?(line = false) t cls text x y repeat =
     if repeat <=. 0. then false
     else
-      match find_bucket t cls text with
+      match find_bucket ~line t cls text with
       | None -> false
       | Some b -> coords_too_close b x y repeat
 
@@ -404,11 +414,28 @@ module Same = struct
     b.ys.(n) <- y;
     b.len <- n + 1
 
-  let add t cls text x y =
+  let add ?(line = false) t cls text x y =
     let make () =
       { xs = [| x; 0.; 0.; 0. |]; ys = [| y; 0.; 0.; 0. |]; len = 1 }
     in
-    if cls >= 0 && cls < cls_slots then (
+    if line then (
+      let tbl =
+        match t.lines with
+        | Some tbl -> tbl
+        | None ->
+            let tbl = String_tbl.create 32 in
+            t.lines <- Some tbl;
+            tbl
+      in
+      match String_tbl.find_opt tbl text with
+      | Some b ->
+          push_coord b x y;
+          b
+      | None ->
+          let b = make () in
+          String_tbl.add tbl text b;
+          b)
+    else if cls >= 0 && cls < cls_slots then (
       let tbl =
         match t.by_cls.(cls) with
         | Some tbl -> tbl
@@ -541,6 +568,7 @@ let[@inline] take_point_q r i c ~x ~y ~wx ~wy =
       y;
       s = 0.;
       reversed = false;
+      icon_only = false;
       boxes = [ (q.qx0, q.qy0, q.qx1, q.qy1) ];
     }
     :: r.out
@@ -549,16 +577,18 @@ let hits_box r (x0, y0, x1, y1) =
   set_q r.q x0 y0 x1 y1;
   hits_any_q r
 
-(* A point of interest placed with [boxes]. *)
-let take_poi r i c ~x ~y ~wx ~wy boxes =
+(* A point of interest placed with [boxes]. On icon-only fallback of a named POI,
+   do not record its text in [Same] since the text was not drawn. *)
+let take_poi r i c ~x ~y ~wx ~wy ~icon_only boxes =
   List.iter
     (fun (x0, y0, x1, y1) ->
       set_q r.q x0 y0 x1 y1;
       Grid.add_bbox r.grid r.q)
     boxes;
-  if c.repeat >. 0. then
+  if c.repeat >. 0. && ((not icon_only) || String.equal c.text "") then
     ignore (Same.add r.same c.cls c.text wx wy : Same.coords);
-  r.out <- { cand = i; x; y; s = 0.; reversed = false; boxes } :: r.out
+  r.out <-
+    { cand = i; x; y; s = 0.; reversed = false; icon_only; boxes } :: r.out
 
 (* ---- Points of interest: the name below the icon ---- *)
 
@@ -569,8 +599,9 @@ let icon_gap = 0.
 let line_em = 1.15
 
 (* A point of interest's name: lines of at most [wrap_chars] code points, at most
-   [max_lines] lines. *)
+   [max_lines] lines. Area labels wrap at [area_wrap_chars]. *)
 let wrap_chars = 12
+let area_wrap_chars = 14
 let max_lines = 3
 
 (* The length of a UTF-8 string in code points. *)
@@ -641,7 +672,18 @@ let wrap ?(chars = wrap_chars) ?(lines = max_lines) text =
     in
     go (chars + 1)
 
+let is_area_class = function
+  | "water" | "glacier" | "park" | "pedestrian_area" | "beach" | "pier"
+  | "landuse" | "building" ->
+      true
+  | _ -> false
+
 let poi_text ~icon text = if icon >. 0. then wrap text else text
+
+let label_text ~icon ~cls_name text =
+  if icon >. 0. then wrap text
+  else if is_area_class cls_name then wrap ~chars:area_wrap_chars text
+  else text
 
 (* The boxes of a point label with an icon, world pixels, with its padding: the icon
    centred on the anchor, the text (if any) centred below it. *)
@@ -657,17 +699,22 @@ let text_part c x y =
 let union (a0, b0, a1, b1) (c0, d0, c1, d1) =
   (Float.min a0 c0, Float.min b0 d0, Float.max a1 c1, Float.max b1 d1)
 
-let poi_boxes c x y =
-  if String.equal c.text "" then [ icon_part c x y ]
+let poi_boxes ?(icon_only = false) c x y =
+  if icon_only || String.equal c.text "" then [ icon_part c x y ]
   else [ icon_part c x y; text_part c x y ]
 
-let icon_box c x y =
-  if String.equal c.text "" then icon_part c x y
+let icon_box ?(icon_only = false) c x y =
+  if icon_only || String.equal c.text "" then icon_part c x y
   else union (icon_part c x y) (text_part c x y)
 
+let reach_placed ~icon_only ~icon ~width ~height =
+  if icon >. 0. then
+    if icon_only then icon /. 2.
+    else Float.max (width /. 2.) ((icon /. 2.) +. icon_gap +. height)
+  else Float.max (width /. 2.) (height /. 2.)
+
 let reach ~icon ~width ~height =
-  if icon >. 0. then Float.max (width /. 2.) ((icon /. 2.) +. icon_gap +. height)
-  else width /. 2.
+  reach_placed ~icon_only:false ~icon ~width ~height
 
 (* Check that turns strictly inside [(a, b)] (world pixels) satisfy the window limit
    (sum over any [height]-pixel window <= [max_angle]) and total limit (<= [2 * max_angle]),
@@ -845,7 +892,7 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
           boxes := (bx0, by0, bx1, by1) :: !boxes
         done;
         if has_repeat then
-          same_bucket := Some (Same.add r.same c.cls c.text cx cy);
+          same_bucket := Some (Same.add ~line:true r.same c.cls c.text cx cy);
         placed := true;
         r.out <-
           {
@@ -854,6 +901,7 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
             y = -.cy /. ppu;
             s = s /. ppu;
             reversed;
+            icon_only = false;
             boxes = !boxes;
           }
           :: r.out
@@ -866,17 +914,30 @@ let attempt r i =
   let c = r.cands.(i) and ppu = r.ppu in
   let n = Array.length c.xs in
   if c.icon >. 0. then begin
-    (* A point of interest: its icon alone (no text), or its icon and its text. *)
-    if
-      n >= 1
-      && Array.length c.ys = n
-      && (String.equal c.text "" || (c.width >. 0. && c.height >. 0.))
-    then begin
+    (* A point of interest: its icon alone (unnamed, or fallback when its text
+       collides / does not fit), or its icon and its text. *)
+    if n >= 1 && Array.length c.ys = n then begin
       let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
-      let boxes = poi_boxes c x y in
-      if not (Same.too_close r.same c.cls c.text x y c.repeat) then
-        if not (List.exists (hits_box r) boxes) then
-          take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y boxes
+      let ib = icon_part c x y in
+      if not (hits_box r ib) then begin
+        if String.equal c.text "" then begin
+          if not (Same.too_close r.same c.cls c.text x y c.repeat) then
+            take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y ~icon_only:true
+              [ ib ]
+        end
+        else
+          let tb = text_part c x y in
+          if
+            c.width >. 0. && c.height >. 0.
+            && (not (Same.too_close r.same c.cls c.text x y c.repeat))
+            && not (hits_box r tb)
+          then
+            take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y ~icon_only:false
+              [ ib; tb ]
+          else
+            take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y ~icon_only:true
+              [ ib ]
+      end
     end;
     false
   end
@@ -905,7 +966,9 @@ let attempt r i =
       let single = c.repeat <=. 0. || total <. 2. *. c.repeat in
       let has_repeat = c.repeat >. 0. in
       let same_bucket =
-        ref (if has_repeat then Same.find_bucket r.same c.cls c.text else None)
+        ref
+          (if has_repeat then Same.find_bucket ~line:true r.same c.cls c.text
+           else None)
       in
       let placed = ref false in
       (match r.prior with
@@ -952,7 +1015,9 @@ let place_kept_point r i =
   let c = r.cands.(i) and ppu = r.ppu in
   let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
   if c.icon >. 0. then
-    take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y (poi_boxes c x y)
+    let icon_only = String.equal c.text "" in
+    take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y ~icon_only
+      (poi_boxes ~icon_only c x y)
   else begin
     let hw = (c.width /. 2.) +. c.padding
     and hh = (c.height /. 2.) +. c.padding in
@@ -960,33 +1025,37 @@ let place_kept_point r i =
     take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
   end
 
-(* Pre-measure rejection: returns [(skip, built_geom)] where [skip = true] guarantees that
-   candidate [i] cannot fit regardless of its measured text size, so its text is left
-   unmeasured until a step where it might fit. *)
+(* Pre-measure rejection:
+   - [`Skip]: candidate [i] cannot fit regardless of its measured text size.
+   - [`Icon_only]: a named POI whose icon fits but whose minimal text already
+     collides (or is too close to a same text) — place icon-only without measuring.
+   - [`Try]: measure and call [attempt]. *)
 let skip_before_measure r i =
-  if Option.is_none r.measure || r.measured.(i) then (false, false)
+  if Option.is_none r.measure || r.measured.(i) then (`Try, false)
   else
     let c = r.cands.(i) in
     let n = Array.length c.xs in
     if c.icon >. 0. then
-      begin if String.equal c.text "" then (false, false)
-      else if n < 1 || Array.length c.ys <> n then (true, false)
+      begin if String.equal c.text "" then (`Try, false)
+      else if n < 1 || Array.length c.ys <> n then (`Skip, false)
       else
         let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu in
-        if Same.too_close r.same c.cls c.text x y c.repeat then (true, false)
+        let ib = icon_part c x y in
+        if hits_box r ib then (`Skip, false)
+        else if Same.too_close r.same c.cls c.text x y c.repeat then
+          (`Icon_only, false)
         else
           let min_w, min_h =
             match r.min_size with Some f -> f i c | None -> (0., 0.)
           in
-          (* The boxes of the least text (its least width, its height) are within
-             the text's: if one is taken, so are the text's. *)
           let b = { c with width = min_w; height = min_h } in
-          (List.exists (hits_box r) (poi_boxes b x y), false)
+          if hits_box r (text_part b x y) then (`Icon_only, false)
+          else (`Try, false)
       end
-    else if n = 0 || Array.length c.ys <> n then (true, false)
+    else if n = 0 || Array.length c.ys <> n then (`Skip, false)
     else if (not c.line) || n < 2 then begin
       let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu in
-      if Same.too_close r.same c.cls c.text x y c.repeat then (true, false)
+      if Same.too_close r.same c.cls c.text x y c.repeat then (`Skip, false)
       else
         let min_w, min_h =
           match r.min_size with Some f -> f i c | None -> (0., 0.)
@@ -994,7 +1063,7 @@ let skip_before_measure r i =
         let hw = (min_w /. 2.) +. c.padding
         and hh = (min_h /. 2.) +. c.padding in
         set_q r.q (x -. hw) (y -. hh) (x +. hw) (y +. hh);
-        (hits_any_q r, false)
+        ((if hits_any_q r then `Skip else `Try), false)
     end
     else begin
       let g, built_geom = get_geom r i c in
@@ -1006,7 +1075,7 @@ let skip_before_measure r i =
         if min_w >. 0. then total <. min_w +. (2. *. c.padding)
         else total <=. 2. *. c.padding
       in
-      (too_short, built_geom)
+      ((if too_short then `Skip else `Try), built_geom)
     end
 
 let check_stride = 16
@@ -1028,12 +1097,18 @@ let resume r ~continue =
         false
       end
       else
-        let skip, built1 = skip_before_measure r i in
-        if skip then built1
-        else
-          let did_measure = measure_once r i in
-          let built2 = attempt r i in
-          did_measure || built1 || built2
+        match skip_before_measure r i with
+        | `Skip, built1 -> built1
+        | `Icon_only, built1 ->
+            let c = r.cands.(i) in
+            let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu in
+            take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y ~icon_only:true
+              [ icon_part c x y ];
+            built1
+        | `Try, built1 ->
+            let did_measure = measure_once r i in
+            let built2 = attempt r i in
+            did_measure || built1 || built2
     in
     r.next <- r.next + 1;
     if r.next < n then begin
@@ -1271,7 +1346,9 @@ type chain = {
   measured : bool array;
   has_lines : bool;
   min_step : int;  (** Earliest step with at least one eligible candidate. *)
-  before_buf : bool array;
+  before_buf : int array;
+      (** Per candidate: 0 not placed at step [k-1], 1 placed with its full
+          boxes, 2 named POI placed as icon-only fallback (may expand at [k]). *)
   order_buf : int array;
   rest_buf : int array;
   class_of : int array;
@@ -1354,7 +1431,7 @@ let chain ?under ?measure ?min_size ?order ~base cands zooms =
     measured = (if Option.is_some measure then Array.make n false else [||]);
     has_lines;
     min_step = compute_min_step ~base zooms;
-    before_buf = Array.make n false;
+    before_buf = Array.make n 0;
     order_buf = Array.make n 0;
     rest_buf = Array.make n 0;
     class_of;
@@ -1454,9 +1531,11 @@ let step_order c k =
   if k > 0 then begin
     Array.iter
       (fun (p : placed) ->
-        before.(p.cand) <- true;
+        let c_p = c.all.(p.cand) in
+        before.(p.cand) <-
+          (if p.icon_only && not (String.equal c_p.text "") then 2 else 1);
         match prior with
-        | Some pr when c.all.(p.cand).line -> (
+        | Some pr when c_p.line -> (
             match Int_tbl.find_opt pr p.cand with
             | Some r -> r := p.s :: !r
             | None -> Int_tbl.add pr p.cand (ref [ p.s ]))
@@ -1471,7 +1550,7 @@ let step_order c k =
      points in [order_buf], the rest in [rest_buf]. *)
   let order_buf = c.order_buf and rest_buf = c.rest_buf in
   let by_rank = c.by_rank and zooms = c.zooms and all = c.all in
-  let kept_point i = before.(i) && not all.(i).line in
+  let kept_point i = before.(i) > 0 && not all.(i).line in
   let ni = ref 0 and nk = ref 0 and kp = ref n and kr = ref n in
   for idx = 0 to n - 1 do
     let i = by_rank.(idx) in
@@ -1550,12 +1629,18 @@ let step_order c k =
       a
     end
   in
-  (* The prefix of kept points: placed at step [k - 1] together, they fit again. *)
+  (* The prefix of kept points whose boxes cannot grow: placed at step [k - 1]
+     together, they fit again. Stop at any named POI that fell back to icon-only
+     at [k - 1] so it is tested via [attempt] and can upgrade to icon+text. *)
   let n_kept = ref 0 in
-  while !n_kept < total && kept_point order.(!n_kept) do
+  while
+    !n_kept < total
+    && before.(order.(!n_kept)) = 1
+    && not all.(order.(!n_kept)).line
+  do
     incr n_kept
   done;
-  if k > 0 then Array.iter (fun (p : placed) -> before.(p.cand) <- false) prev;
+  if k > 0 then Array.iter (fun (p : placed) -> before.(p.cand) <- 0) prev;
   (order, !n_kept, prior)
 
 let rec advance c k ~continue =

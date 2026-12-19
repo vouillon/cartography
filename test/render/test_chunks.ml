@@ -4420,7 +4420,7 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                 | -1 -> 0.
                 | k -> m.extras.icons.(k).icon_px
               in
-              let text = Label_place.poi_text ~icon b.text in
+              let text = Label_place.label_text ~icon ~cls_name:st.name b.text in
               let c =
                 {
                   Label_place.priority = b.priority;
@@ -4687,7 +4687,8 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                   && hi > z
                 then begin
                   let bxs =
-                    Label_place.poi_boxes c (c.xs.(0) *. ppu) (-.c.ys.(0) *. ppu)
+                    Label_place.poi_boxes ~icon_only:true c (c.xs.(0) *. ppu)
+                      (-.c.ys.(0) *. ppu)
                   in
                   let hits l =
                     List.exists (fun bx -> List.exists (overlap bx) l) bxs
@@ -4780,14 +4781,22 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
             in
             let tbl l =
               let t = Hashtbl.create 64 in
-              List.iter (fun (q, _, _) -> Hashtbl.replace t q ()) l;
+              List.iter
+                (fun (q, _, (pl : Label_place.placed)) ->
+                  Hashtbl.replace t q pl.icon_only)
+                l;
               t
             in
             let tb = tbl before_all and ta = tbl after_all in
             let ida = Hashtbl.create 64 in
             List.iter (fun ((i, _), _, _) -> Hashtbl.replace ida i ()) after_all;
             let fresh =
-              List.filter (fun (q, _, _) -> not (Hashtbl.mem tb q)) after_all
+              List.filter
+                (fun (q, _, (pl : Label_place.placed)) ->
+                  match Hashtbl.find_opt tb q with
+                  | None -> true
+                  | Some was_icon_only -> was_icon_only && not pl.icon_only)
+                after_all
             in
             let fresh_boxes =
               List.concat_map
@@ -4808,7 +4817,8 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                             (fun ( _,
                                    (c' : Label_place.candidate),
                                    (pl' : Label_place.placed) ) ->
-                              c'.cls = c.cls && c'.text = c.text
+                              (if c.line then c'.line else c'.cls = c.cls)
+                              && c'.text = c.text
                               && Float.hypot (pl'.x -. pl.x) (pl'.y -. pl.y)
                                  *. ppu
                                  < c.repeat)

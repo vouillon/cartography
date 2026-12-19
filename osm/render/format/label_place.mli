@@ -94,6 +94,9 @@ type placed = {
   s : float;
       (** Line labels: arc length of the centre along the path, metres. *)
   reversed : bool;  (** Line labels: laid along the path backwards. *)
+  icon_only : bool;
+      (** Point of interest placed as its icon alone (unnamed, or text
+          collided / did not fit). *)
   boxes : (float * float * float * float) list;
       (** The boxes it occupies, world pixels: [x0, y0, x1, y1]. *)
 }
@@ -119,8 +122,11 @@ val wrap_chars : int
     can (December 17, 2026; [bench/m10-france.md], "Points of interest: the name
     below the icon"). *)
 
+val area_wrap_chars : int
+(** 14: the most code points in a line of an area label's name, where it can. *)
+
 val max_lines : int
-(** 3: the most lines of a point of interest's name. *)
+(** 3: the most lines of a wrapped label's name. *)
 
 val wrap : ?chars:int -> ?lines:int -> string -> string
 (** [wrap ~chars ~lines text]: [text] cut into lines ([\n] between them) of at
@@ -131,26 +137,48 @@ val wrap : ?chars:int -> ?lines:int -> string -> string
     it does not (nothing is cut off). [chars <= 0]: unchanged; [lines <= 0]: no
     limit. *)
 
+val is_area_class : string -> bool
+(** [true] for area label classes whose names wrap onto multiple lines. *)
+
 val poi_text : icon:float -> string -> string
 (** A label's text as placed and drawn: {!wrap} for a label with an icon
     ([icon > 0.]), unchanged otherwise. *)
+
+val label_text : icon:float -> cls_name:string -> string -> string
+(** A label's text as placed and drawn: {!wrap} for a label with an icon
+    ([icon > 0.]), {!wrap} at {!area_wrap_chars} for area classes, unchanged
+    otherwise. *)
 
 val line_count : string -> int
 (** The lines of a text: one more than its newlines. *)
 
 val poi_boxes :
-  candidate -> float -> float -> (float * float * float * float) list
-(** [poi_boxes c x y]: the boxes of a label with an icon at the world pixel
-    [(x, y)], with its padding: the icon's, and its text's below it if it has
-    one. *)
+  ?icon_only:bool ->
+  candidate ->
+  float ->
+  float ->
+  (float * float * float * float) list
+(** [poi_boxes ?icon_only c x y]: the boxes of a label with an icon at the world
+    pixel [(x, y)], with its padding: the icon's, and its text's below it if it
+    has one and [not icon_only]. *)
 
-val icon_box : candidate -> float -> float -> float * float * float * float
-(** [icon_box c x y]: the box spanning {!poi_boxes}. *)
+val icon_box :
+  ?icon_only:bool ->
+  candidate ->
+  float ->
+  float ->
+  float * float * float * float
+(** [icon_box ?icon_only c x y]: the box spanning {!poi_boxes}. *)
 
 val reach : icon:float -> width:float -> height:float -> float
 (** How far a point label reaches from its anchor at most, CSS pixels (without
-    its padding): half its text's width; with an icon, also the icon's half and
-    the text below it. *)
+    its padding): the larger of half its text's width and height; with an icon,
+    also the icon's half and the text below it. *)
+
+val reach_placed :
+  icon_only:bool -> icon:float -> width:float -> height:float -> float
+(** Like {!reach}, taking into account whether a point of interest was placed as
+    its icon alone. *)
 
 (** {1 The order of the candidates of a list of chunks}
 

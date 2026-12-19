@@ -190,14 +190,14 @@ let read t e =
       c
 
 (* As Label_layer.reach, without reading the candidate. *)
-let reach e =
+let reach ?(icon_only = false) e =
   match e.cand with
   | Some (c : P.candidate) ->
-      P.reach ~icon:c.icon ~width:c.width ~height:c.height
+      P.reach_placed ~icon_only ~icon:c.icon ~width:c.width ~height:c.height
   | None ->
       let r = Option.get e.raw in
       let g f = f64 r.meta ((fields * e.q) + f) in
-      P.reach ~icon:(g 13) ~width:(g 8) ~height:(g 9)
+      P.reach_placed ~icon_only ~icon:(g 13) ~width:(g 8) ~height:(g 9)
 
 let frame_read_ms t = t.read_frame_ms
 let set_on_drawn t f = t.on_drawn <- f
@@ -429,12 +429,14 @@ let on_result t d =
       let pl =
         Array.init count (fun q ->
             let o = 6 * (first + q) in
+            let flags = int_of_float (f64 placed (o + 5)) in
             {
               P.cand = q;
               x = f64 placed (o + 2);
               y = f64 placed (o + 3);
               s = f64 placed (o + 4);
-              reversed = f64 placed (o + 5) >. 0.;
+              reversed = flags land 1 <> 0;
+              icon_only = flags land 2 <> 0;
               boxes = [];
             })
       in

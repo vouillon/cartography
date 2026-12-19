@@ -597,7 +597,7 @@ let decode t ~pass i (ch : Map_labels.t) =
             id = l.id;
             piece = l.piece;
             cls = l.cls;
-            text = P.poi_text ~icon l.text;
+            text = P.label_text ~icon ~cls_name:s.name l.text;
             line;
             width = 0.;
             height = 0.;
@@ -634,13 +634,16 @@ let view_box (cam : Camera.t) margin =
   (cam.cx -. hw, cam.cy -. hh, cam.cx +. hw, cam.cy +. hh)
 
 (* How far it reaches from its anchor, CSS pixels ({!P.reach}). *)
-let reach (c : P.candidate) =
-  P.reach ~icon:c.icon ~width:c.width ~height:c.height
+let reach ?(icon_only = false) (c : P.candidate) =
+  P.reach_placed ~icon_only ~icon:c.icon ~width:c.width ~height:c.height
+
+let has_text (it : item) =
+  (not it.p.icon_only) && not (String.equal it.c.text "")
 
 (* The item's centre is in the box grown by its [reach]: a label centred outside the view
    but reaching into it is rasterised too. *)
 let within ~ppu (x0, y0, x1, y1) it =
-  let r = reach it.c /. ppu in
+  let r = reach ~icon_only:it.p.icon_only it.c /. ppu in
   it.p.x >=. x0 -. r
   && it.p.x <=. x1 +. r
   && it.p.y >=. y0 -. r
@@ -683,7 +686,7 @@ let icon_of t (c : P.candidate) = Map_manifest.class_icon t.manifest c.cls
 let ready t it =
   let c = it.c in
   let text_ok =
-    String.equal c.text ""
+    (not (has_text it))
     || Option.is_some (Text_atlas.find t.atlas ~cls:c.cls c.text)
   and icon_ok =
     c.icon <=. 0.
@@ -739,7 +742,7 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
             else if now () -. start >. budget then pending := true
             else begin
               let text_res =
-                if String.equal c.text "" then `Ready
+                if not (has_text it) then `Ready
                 else
                   match Text_atlas.get t.atlas ~cls:c.cls c.text with
                   | Some _ -> `Drawn
@@ -943,8 +946,11 @@ let apply t (cam : Camera.t) j k (own_placed : P.placed array)
     if r < n0 then own_cands.(own_placed.(r).cand)
     else poi_cands.(poi_placed.(r - n0).cand)
   in
+  let placed_of r =
+    if r < n0 then own_placed.(r) else poi_placed.(r - n0)
+  in
   apply_step t cam ~key:j.key ~k ~cand
-    ~reach:(fun r -> reach (cand r))
+    ~reach:(fun r -> reach ~icon_only:(placed_of r).icon_only (cand r))
     own_placed poi_placed;
   (* After a worker fallback, once a local step replaces [t.step] we can release
      the worker's cached candidate buffers while keeping its stats. *)
@@ -1325,11 +1331,15 @@ let update_remote t rm (cam : Camera.t) =
       let t0 = now () in
       let n0 = Array.length res.own in
       let entry i = if i < n0 then res.own.(i) else res.pois.(i - n0) in
+      let placed_of i =
+        if i < n0 then res.own_placed.(i) else res.poi_placed.(i - n0)
+      in
       let r0 = Label_remote.frame_read_ms r in
       Label_remote.mark r "apply";
       apply_step t cam ~key:res.key ~k:res.k
         ~cand:(fun i -> Label_remote.read r (entry i))
-        ~reach:(fun i -> Label_remote.reach (entry i))
+        ~reach:(fun i ->
+          Label_remote.reach ~icon_only:(placed_of i).icon_only (entry i))
         res.own_placed res.poi_placed;
       t.f_apply <-
         t.f_apply +. (now () -. t0) -. (Label_remote.frame_read_ms r -. r0);
@@ -1496,7 +1506,9 @@ let set_contours t cam candidates =
             if it.dir <. 0. || not (Float.is_nan it.hid) then None
             else
               let c = it.c in
-              let r = (21. +. c.padding +. reach c) /. ppu in
+              let r =
+                (21. +. c.padding +. reach ~icon_only:it.p.icon_only c) /. ppu
+              in
               if
                 it.p.x <. vx0 -. r || it.p.x >. vx1 +. r || it.p.y <. vy0 -. r
                 || it.p.y >. vy1 +. r
@@ -1507,7 +1519,9 @@ let set_contours t cam candidates =
                   let rr = radius +. (c.width /. 2.) +. (c.height /. 2.) in
                   Some (`Circle (it.p.x, it.p.y, rr *. rr))
                 else if c.icon >. 0. then
-                  let x0, y0, x1, y1 = P.icon_box c 0. 0. in
+                  let x0, y0, x1, y1 =
+                    P.icon_box ~icon_only:it.p.icon_only c 0. 0.
+                  in
                   Some
                     (`Icon
                        ( it.p.x,
@@ -1628,7 +1642,7 @@ let item_boxes ~ppu ~cx ~cy ~pad it (strips : P.strip array) f =
     let d = c.padding -. pd in
     List.iter
       (fun (x0, y0, x1, y1) -> f (x0 +. d) (-.y1 +. d) (x1 -. d) (-.y0 -. d))
-      (P.poi_boxes c x (-.y))
+      (P.poi_boxes ~icon_only:it.p.icon_only c x (-.y))
   end
   else
     let hw = (c.width /. 2.) +. pd and hh = (c.height /. 2.) +. pd in
@@ -1797,7 +1811,7 @@ let layout t (cam : Camera.t) =
       (fun it ->
         let c = it.c in
         let text =
-          if String.equal c.text "" then None
+          if not (has_text it) then None
           else Text_atlas.find t.atlas ~cls:c.cls c.text
         in
         let icon =
@@ -1805,7 +1819,7 @@ let layout t (cam : Camera.t) =
           else None
         in
         if
-          ((not (String.equal c.text "")) && Option.is_none text)
+          (has_text it && Option.is_none text)
           || (c.icon >. 0. && Option.is_none icon)
         then None
         else begin
@@ -2202,7 +2216,8 @@ let placed t (cam : Camera.t) =
                Js.Unsafe.inject
                  (Js.array
                     [|
-                      Js.Unsafe.inject (Js.string it.c.text);
+                      Js.Unsafe.inject
+                        (Js.string (if it.p.icon_only then "" else it.c.text));
                       Js.Unsafe.inject (Js.string t.styles.(it.c.cls).name);
                       Js.Unsafe.inject (Js.number_of_float x);
                       Js.Unsafe.inject (Js.number_of_float y);
@@ -2345,7 +2360,8 @@ let step_labels t =
             Js.Unsafe.inject
               (Js.array
                  [|
-                   Js.Unsafe.inject (Js.string c.text);
+                   Js.Unsafe.inject
+                     (Js.string (if p.icon_only then "" else c.text));
                    Js.Unsafe.inject (Js.string t.styles.(c.cls).name);
                    Js.Unsafe.inject (Js.number_of_float p.x);
                    Js.Unsafe.inject (Js.number_of_float p.y);

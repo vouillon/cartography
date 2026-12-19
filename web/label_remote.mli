@@ -19,7 +19,7 @@ type entry
 val read : t -> entry -> Label_place.candidate
 (** Read once, then kept; its measured width seeds the page's atlas then. *)
 
-val reach : entry -> float
+val reach : ?icon_only:bool -> entry -> float
 (** As [Label_layer.reach] of its candidate, without reading it. *)
 
 type result = {

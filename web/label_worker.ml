@@ -976,7 +976,7 @@ and decode st ~pass i (ch : Map_labels.t) =
             id = l.id;
             piece = l.piece;
             cls = l.cls;
-            text = P.poi_text ~icon l.text;
+            text = P.label_text ~icon ~cls_name:s.name l.text;
             line;
             width = 0.;
             height = 0.;
@@ -1203,7 +1203,9 @@ and images_of st (j : job) own_placed poi_placed : img_item list =
           (fun (p : P.placed) ->
             let c : P.candidate = cands.(p.cand) in
             let r =
-              P.reach ~icon:c.icon ~width:c.width ~height:c.height /. st.ppu
+              P.reach_placed ~icon_only:p.icon_only ~icon:c.icon ~width:c.width
+                ~height:c.height
+              /. st.ppu
             in
             if
               p.x >=. x0 -. r
@@ -1217,7 +1219,7 @@ and images_of st (j : job) own_placed poi_placed : img_item list =
                 && p.y >=. iy0 -. r
                 && p.y <=. iy1 +. r
               in
-              (if not (String.equal c.text "") then
+              (if (not p.icon_only) && not (String.equal c.text "") then
                  let key = (c.cls, c.text) in
                  if not (Pair_tbl.mem st.shipped key) then begin
                    let w, h =
@@ -1345,7 +1347,10 @@ and send st (j : job) k own_placed poi_placed =
         put (o + 2) p.x;
         put (o + 3) p.y;
         put (o + 4) p.s;
-        put (o + 5) (if p.reversed then 1. else 0.);
+        let flags =
+          (if p.reversed then 1 else 0) lor if p.icon_only then 2 else 0
+        in
+        put (o + 5) (float flags);
         let ch = Int_tbl.find st.chunks ci in
         if not ch.sent.(row) then begin
           ch.sent.(row) <- true;

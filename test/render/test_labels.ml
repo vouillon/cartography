@@ -221,6 +221,20 @@ let test_placement () =
   check "a parallel road of the same name: no copy within the repeat distance"
     (Array.for_all (fun (q : P.placed) -> q.cand = 0) p)
     "";
+  let twin_other_cls = { twin with cls = 7 } in
+  let p = P.place ~ppu [| long; twin_other_cls |] in
+  check
+    "a parallel road of another class and the same name: no copy within the \
+     repeat distance"
+    (Array.for_all (fun (q : P.placed) -> q.cand = 0) p)
+    "";
+  let pt_same_name =
+    cand ~id:3 ~cls:5 ~width:40. ~repeat:300. ~text:"t1" [ 1000. ] [ 40. ]
+  in
+  let p = P.place ~ppu [| long; pt_same_name |] in
+  check "a point label with the same name as a road: not deduplicated by road"
+    (Array.exists (fun (q : P.placed) -> q.cand = 1) p)
+    "";
   let other = { twin with text = "other" } in
   let p = P.place ~ppu [| long; other |] in
   check "a parallel road of another name 40 px away: placed too"
@@ -1538,7 +1552,8 @@ let test_kept_class () =
                 let lo, _ = zooms.(i) in
                 if (not on.(i)) && lo < z +. P.step then begin
                   let bs =
-                    P.poi_boxes x (x.xs.(0) *. ppu) (-.x.ys.(0) *. ppu)
+                    P.poi_boxes ~icon_only:true x (x.xs.(0) *. ppu)
+                      (-.x.ys.(0) *. ppu)
                   in
                   let meet =
                     List.filter
@@ -1751,10 +1766,93 @@ let test_wrap () =
          names
     && String.equal (P.wrap ~chars:0 "Opéra Garnier") "Opéra Garnier"
     && P.line_count "a\nb\nc" = 3)
-    (String.concat "; " bad)
+    (String.concat "; " bad);
+  check "area labels wrapped at 14 characters; non-area point/road unchanged"
+    (String.equal
+       (P.label_text ~icon:0. ~cls_name:"park" "Jardin du Luxembourg")
+       "Jardin du\nLuxembourg"
+    && String.equal
+         (P.label_text ~icon:0. ~cls_name:"water" "Lac de la Haute-Sûre")
+         "Lac de la\nHaute-Sûre"
+    && String.equal
+         (P.label_text ~icon:0. ~cls_name:"city" "Saint-Maur-des-Fossés")
+         "Saint-Maur-des-Fossés"
+    && String.equal
+         (P.label_text ~icon:0. ~cls_name:"road_primary" "Avenue des Champs-Élysées")
+         "Avenue des Champs-Élysées"
+    && P.reach ~icon:0. ~width:30. ~height:50. = 25.)
+    ""
+
+let test_poi_icon_fallback () =
+  let base = 17. in
+  let ppu = Mercator.pixels_per_unit ~zoom:base in
+  let m px = px /. ppu in
+  (* Blocker sits below the POI's icon (y down: [10, 26] in world px = [-26, -10]
+     in frame px): hits the text box below the icon, misses the icon itself. *)
+  let blocker =
+    cand ~id:1 ~priority:900_000 ~width:60. ~height:16. ~padding:1. [ 0. ]
+      [ m (-18.) ]
+  in
+  let poi =
+    cand ~id:2 ~cls:1 ~priority:700_000 ~padding:1. ~icon:15. ~width:80.
+      ~height:18. ~text:"Gare du Nord" [ 0. ] [ 0. ]
+  in
+  let p = P.place ~ppu [| blocker; poi |] in
+  let q =
+    Array.find_opt (fun (q : P.placed) -> q.cand = 1) p
+  in
+  check "POI falls back to icon-only when text collides but icon is clear"
+    (match q with
+    | Some q -> q.icon_only && List.length q.boxes = 1 && no_overlaps p
+    | None -> false)
+    "";
+  (* When the blocker covers the icon itself, the POI is not placed at all. *)
+  let icon_blocker =
+    cand ~id:1 ~priority:900_000 ~width:20. ~height:16. ~padding:1. [ 0. ] [ 0. ]
+  in
+  let p2 = P.place ~ppu [| icon_blocker; poi |] in
+  check "POI not placed when icon itself collides"
+    (Array.length p2 = 1 && p2.(0).cand = 0)
+    "";
+  (* Hysteresis & upgrade: blocker in first chain covers POI's text at step 0 ->
+     icon-only fallback; at step 1 blocker is gone -> upgrades to icon+text; lazy
+     measure matches eager measure and skips measuring when min_size text already
+     collides. *)
+  let step c k = Option.get (P.advance c k ~continue:(fun () -> true)) in
+  let first =
+    P.chain ~base [| blocker |] [| (base, base +. P.step) |]
+  in
+  let eager =
+    P.chain ~under:first ~base [| poi |] [| (base, infinity) |]
+  in
+  let measured_poi = ref 0 in
+  let lazy_c =
+    P.chain ~under:first ~base
+      ~measure:(fun i c ->
+        if i = 0 then incr measured_poi;
+        if i = 0 then { c with width = 80.; height = 18. } else c)
+      ~min_size:(fun i c -> if i = 0 then (20., 18.) else (c.width, c.height))
+      [| { poi with width = 0.; height = 0. } |]
+      [| (base, infinity) |]
+  in
+  let e0 = step eager 0 and l0 = step lazy_c 0 in
+  let m0 = !measured_poi in
+  let e1 = step eager 1 and l1 = step lazy_c 1 in
+  let m1 = !measured_poi in
+  let poi_of a = Array.find_opt (fun (q : P.placed) -> q.cand = 0) a in
+  check
+    "POI fallback upgrades to icon+text when room opens; lazy measure skips \
+     blocked text"
+    (e0 = l0 && e1 = l1 && m0 = 0 && m1 = 1
+    && (match poi_of e0 with Some q -> q.icon_only | None -> false)
+    && (match poi_of e1 with Some q -> not q.icon_only | None -> false)
+    && no_overlaps (Array.append (step first 0) e0)
+    && no_overlaps (Array.append (step first 1) e1))
+    ""
 
 let () =
   test_wrap ();
+  test_poi_icon_fallback ();
   test_placement ();
   test_chain ();
   test_instances ();
