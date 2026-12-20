@@ -618,10 +618,16 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
       end
     end
   in
-  (* Phase 2: plan parallel ranges within currently available memory budget. *)
+  (* Phase 2: plan parallel ranges within currently available memory budget.
+     Aim for ~16 MiB ranges (at least [4 * d], at most [16 * d] ranges) so an in-memory
+     sort occupying most of the budget still keeps full [w = d + 1] parallelism instead
+     of falling back to [run_serial]. *)
   let d = Engine_pool.Pool.domains () in
   let row_bytes = max 1 (data_bytes / max 1 total_rows) in
-  let target = max batch_size ((total_rows + (4 * d) - 1) / (4 * d)) in
+  let want_ranges =
+    min (16 * d) (max (4 * d) (data_bytes / (16 lsl 20)))
+  in
+  let target = max batch_size ((total_rows + want_ranges - 1) / want_ranges) in
   let avail =
     match Settings.memory () with
     | Some m -> Some (min m (max 0 (Budget.available ())))

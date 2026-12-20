@@ -100,6 +100,9 @@ val table_key_zone : t -> int -> (int -> Table.zone) option
 (** When the store wraps a stored table ({!of_table}), returns a function giving
     {!Table.zone} of column [pos] in chunk [c] without decoding any page. *)
 
+val advise_chunk : t -> int -> unit
+(** Advises the OS to prefetch chunk [c] when the store wraps a stored table. *)
+
 val first_keys : t -> keys:int list -> (int -> Column.any array) option
 (** When the store was created with [~first_keys:keys], returns a function
     giving a 1-row array containing row 0 of each key column in [keys] for chunk

@@ -804,12 +804,58 @@ let share ~scratch store right_keys =
   let starts = Array.make (n + 1) 0 in
   Array.iteri (fun i l -> starts.(i + 1) <- starts.(i) + l) lengths;
   let firsts = Array.make n [||] in
-  Engine_pool.Pool.iter ~n (fun c ->
-      if lengths.(c) > 0 then
-        firsts.(c) <-
-          Array.map
-            (fun (Column.Any col) -> Column.Any (Column.gather col [| 0 |]))
-            (Store.read_columns store c right_keys));
+  let read_first_chunk c =
+    let cols = Store.read_columns store c right_keys in
+    let res =
+      Array.map
+        (fun (Column.Any col) -> Column.Any (Column.gather col [| 0 |]))
+        cols
+    in
+    if not (Store.resident store c) then
+      Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols;
+    res
+  in
+  let single_int_zone =
+    match right_keys with
+    | [ k ] -> (
+        match (Store.types store).(k) with
+        | Type.Any Type.Int -> Store.table_key_zone store k
+        | _ -> None)
+    | _ -> None
+  in
+  (match single_int_zone with
+  | Some zone_of ->
+      (* On a sorted single-int table key, once any earlier chunk has a non-null value,
+         all nulls (which sort first) are strictly before this chunk, so [min] from the
+         zone map equals row 0 with zero disk reads or decompression. *)
+      let need_read = ref [] in
+      let seen_non_null = ref false in
+      for c = 0 to n - 1 do
+        if lengths.(c) > 0 then
+          match zone_of c with
+          | Table.Range (mn, _) when !seen_non_null ->
+              let b = B.create B.int64 1 in
+              A.unsafe_set b 0 mn;
+              firsts.(c) <- [| Column.Any (Column.of_ints b) |]
+          | Table.Range _ ->
+              need_read := c :: !need_read;
+              seen_non_null := true
+          | Table.No_value | Table.Unknown -> need_read := c :: !need_read
+      done;
+      let to_read = Array.of_list (List.rev !need_read) in
+      let nr = Array.length to_read in
+      if nr > 1 && Engine_pool.Pool.parallel () then
+        Engine_pool.Pool.iter ~n:nr (fun i ->
+            let c = Array.unsafe_get to_read i in
+            firsts.(c) <- read_first_chunk c)
+      else
+        for i = 0 to nr - 1 do
+          let c = Array.unsafe_get to_read i in
+          firsts.(c) <- read_first_chunk c
+        done
+  | None ->
+      Engine_pool.Pool.iter ~n (fun c ->
+          if lengths.(c) > 0 then firsts.(c) <- read_first_chunk c));
   {
     store;
     scratch;
@@ -857,6 +903,7 @@ let acquire sh c =
       | Empty -> (
           slot.state <- Loading;
           Mutex.unlock sh.lock;
+          if c + 1 < Array.length sh.slots then Store.advise_chunk sh.store (c + 1);
           match Store.read sh.store c with
           | cols ->
               let bytes = Store.columns_bytes cols in
@@ -1596,6 +1643,119 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
     max (1 lsl 20) (min (max (64 lsl 20) (d * (8 lsl 20))) (budget / 16))
   in
   let macro_buf = ref [] and macro_rows = ref 0 and macro_bytes = ref 0 in
+  let macro_in_flight : unit Engine_pool.Pool.promise option ref = ref None in
+  let await_macro () =
+    match !macro_in_flight with
+    | None -> ()
+    | Some p ->
+        macro_in_flight := None;
+        Engine_pool.Pool.await p
+  in
+  let run_macro items =
+    let nb = Array.length items in
+    let item_cols = Array.make nb [||] in
+    let item_offs = Array.make nb [||] in
+    let item_scatter = Array.make nb [||] in
+    Engine_pool.Pool.iter ~n:nb (fun bi ->
+        let cols_in, base, n = items.(bi) in
+        let numbers = Engine_buffer.create Engine_buffer.int64 n in
+        for i = 0 to n - 1 do
+          A.unsafe_set numbers i (Int64.of_int (base + i))
+        done;
+        let cols =
+          Array.append cols_in [| Column.Any (Column.of_ints numbers) |]
+        in
+        let key = int_column cols left_key in
+        let val_opt = Column.validity key in
+        let ms = Domain.DLS.get part_macro_dls in
+        let part_ids =
+          if B.length ms.part_ids >= n then ms.part_ids
+          else if n <= 131_072 then begin
+            let b =
+              B.create B.int32 (max n (max 4096 (2 * B.length ms.part_ids)))
+            in
+            ms.part_ids <- b;
+            b
+          end
+          else B.create B.int32 n
+        in
+        let counts =
+          if B.length ms.counts >= parts then ms.counts
+          else if parts <= 65_536 then begin
+            let b =
+              B.create B.int32 (max parts (max 64 (2 * B.length ms.counts)))
+            in
+            ms.counts <- b;
+            b
+          end
+          else B.create B.int32 parts
+        in
+        for p = 0 to parts - 1 do
+          A.unsafe_set counts p 0l
+        done;
+        (match Column.data key with
+        | Column.Ints x ->
+            Engine_kernels.Active.partition_keys_i64 ~keys:x ~valid:val_opt
+              ~len:n ~lower:lower_buf ~parts ~part_ids ~counts
+        | Column.Ints32 x ->
+            Engine_kernels.Active.partition_keys_i32 ~keys:x ~valid:val_opt
+              ~len:n ~lower:lower_buf ~parts ~part_ids ~counts);
+        let offs = Array.make (parts + 1) 0 in
+        let cur = Array.make parts 0 in
+        let s = ref 0 in
+        for p = 0 to parts - 1 do
+          Array.unsafe_set offs p !s;
+          Array.unsafe_set cur p !s;
+          s := !s + Int32.to_int (A.unsafe_get counts p)
+        done;
+        Array.unsafe_set offs parts !s;
+        let scatter = Array.make n 0 in
+        for i = 0 to n - 1 do
+          let p = Int32.to_int (A.unsafe_get part_ids i) in
+          let k = Array.unsafe_get cur p in
+          Array.unsafe_set scatter k i;
+          Array.unsafe_set cur p (k + 1)
+        done;
+        item_cols.(bi) <- cols;
+        item_offs.(bi) <- offs;
+        item_scatter.(bi) <- scatter);
+    (item_cols, item_offs, item_scatter)
+  in
+  let apply_macro nb item_cols item_offs item_scatter =
+    Engine_pool.Pool.iter ~n:parts (fun p ->
+        let iv = Array.unsafe_get part_rows p in
+        for bi = 0 to nb - 1 do
+          let offs = Array.unsafe_get item_offs bi in
+          let s0 = Array.unsafe_get offs p in
+          let cnt = Array.unsafe_get offs (p + 1) - s0 in
+          if cnt > 0 then begin
+            if cnt > Array.length iv.a then
+              iv.a <- Array.make (max cnt (2 * Array.length iv.a)) 0;
+            Array.blit (Array.unsafe_get item_scatter bi) s0 iv.a 0 cnt;
+            let cols = Array.unsafe_get item_cols bi in
+            let bs = get_builders p cols in
+            let ncols = Array.length cols in
+            for j = 0 to ncols - 1 do
+              let (Column.Builder.Any bld) = Array.unsafe_get bs j in
+              Column.Builder.append_rows bld
+                (Column.cast (Column.Builder.ty bld) (Array.unsafe_get cols j))
+                iv.a cnt
+            done;
+            let nr = Array.unsafe_get pending_rows p + cnt in
+            Array.unsafe_set pending_rows p nr;
+            if nr >= probe_flush_rows then flush p
+          end
+        done);
+    (* Destroy the temporary sequence-number Bigarrays allocated for this macro-batch
+       (all values were copied into per-partition builders above). *)
+    for bi = 0 to nb - 1 do
+      let cols = Array.unsafe_get item_cols bi in
+      let last_c = Array.length cols - 1 in
+      if last_c >= 0 then
+        match Array.unsafe_get cols last_c with
+        | Column.Any c -> Column.try_destroy c
+    done
+  in
   let flush_macro () =
     if not (List.is_empty !macro_buf) then begin
       let items = Array.of_list (List.rev !macro_buf) in
@@ -1603,107 +1763,18 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
       macro_buf := [];
       macro_rows := 0;
       macro_bytes := 0;
-      let item_cols = Array.make nb [||] in
-      let item_offs = Array.make nb [||] in
-      let item_scatter = Array.make nb [||] in
-      Engine_pool.Pool.iter ~n:nb (fun bi ->
-          let cols_in, base, n = items.(bi) in
-          let numbers = Engine_buffer.create Engine_buffer.int64 n in
-          for i = 0 to n - 1 do
-            A.unsafe_set numbers i (Int64.of_int (base + i))
-          done;
-          let cols =
-            Array.append cols_in [| Column.Any (Column.of_ints numbers) |]
-          in
-          let key = int_column cols left_key in
-          let val_opt = Column.validity key in
-          let ms = Domain.DLS.get part_macro_dls in
-          let part_ids =
-            if B.length ms.part_ids >= n then ms.part_ids
-            else if n <= 131_072 then begin
-              let b =
-                B.create B.int32 (max n (max 4096 (2 * B.length ms.part_ids)))
-              in
-              ms.part_ids <- b;
-              b
-            end
-            else B.create B.int32 n
-          in
-          let counts =
-            if B.length ms.counts >= parts then ms.counts
-            else if parts <= 65_536 then begin
-              let b =
-                B.create B.int32 (max parts (max 64 (2 * B.length ms.counts)))
-              in
-              ms.counts <- b;
-              b
-            end
-            else B.create B.int32 parts
-          in
-          for p = 0 to parts - 1 do
-            A.unsafe_set counts p 0l
-          done;
-          (match Column.data key with
-          | Column.Ints x ->
-              Engine_kernels.Active.partition_keys_i64 ~keys:x ~valid:val_opt
-                ~len:n ~lower:lower_buf ~parts ~part_ids ~counts
-          | Column.Ints32 x ->
-              Engine_kernels.Active.partition_keys_i32 ~keys:x ~valid:val_opt
-                ~len:n ~lower:lower_buf ~parts ~part_ids ~counts);
-          let offs = Array.make (parts + 1) 0 in
-          let cur = Array.make parts 0 in
-          let s = ref 0 in
-          for p = 0 to parts - 1 do
-            Array.unsafe_set offs p !s;
-            Array.unsafe_set cur p !s;
-            s := !s + Int32.to_int (A.unsafe_get counts p)
-          done;
-          Array.unsafe_set offs parts !s;
-          let scatter = Array.make n 0 in
-          for i = 0 to n - 1 do
-            let p = Int32.to_int (A.unsafe_get part_ids i) in
-            let k = Array.unsafe_get cur p in
-            Array.unsafe_set scatter k i;
-            Array.unsafe_set cur p (k + 1)
-          done;
-          item_cols.(bi) <- cols;
-          item_offs.(bi) <- offs;
-          item_scatter.(bi) <- scatter);
-      Engine_pool.Pool.iter ~n:parts (fun p ->
-          let iv = Array.unsafe_get part_rows p in
-          for bi = 0 to nb - 1 do
-            let offs = Array.unsafe_get item_offs bi in
-            let s0 = Array.unsafe_get offs p in
-            let cnt = Array.unsafe_get offs (p + 1) - s0 in
-            if cnt > 0 then begin
-              if cnt > Array.length iv.a then
-                iv.a <- Array.make (max cnt (2 * Array.length iv.a)) 0;
-              Array.blit (Array.unsafe_get item_scatter bi) s0 iv.a 0 cnt;
-              let cols = Array.unsafe_get item_cols bi in
-              let bs = get_builders p cols in
-              let ncols = Array.length cols in
-              for j = 0 to ncols - 1 do
-                let (Column.Builder.Any bld) = Array.unsafe_get bs j in
-                Column.Builder.append_rows bld
-                  (Column.cast (Column.Builder.ty bld) (Array.unsafe_get cols j))
-                  iv.a cnt
-              done;
-              let nr = Array.unsafe_get pending_rows p + cnt in
-              Array.unsafe_set pending_rows p nr;
-              if nr >= probe_flush_rows then flush p
-            end
-          done);
-      (* Destroy the temporary sequence-number Bigarrays allocated for this macro-batch
-         (all values were copied into per-partition builders above). *)
-      for bi = 0 to nb - 1 do
-        let cols = Array.unsafe_get item_cols bi in
-        let last_c = Array.length cols - 1 in
-        if last_c >= 0 then
-          match Array.unsafe_get cols last_c with
-          | Column.Any c -> Column.try_destroy c
-      done
+      (* Overlap scanning/decoding the next macro-batch with scattering & spilling the
+         current one; awaiting [prev] before touching [part_builders]/[probes] preserves
+         exact deterministic order. *)
+      await_macro ();
+      macro_in_flight :=
+        Some
+          (Engine_pool.Pool.async (fun () ->
+               let item_cols, item_offs, item_scatter = run_macro items in
+               apply_macro nb item_cols item_offs item_scatter))
     end
   in
+  Scratch.on_cleanup scratch (fun () -> try await_macro () with _ -> ());
   let seq = ref 0 in
   let push (b : Batch.t) =
     let b = Keys.compact b in
@@ -1848,11 +1919,13 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
     in
     Fun.protect
       ~finally:(fun () ->
+        (try await_macro () with _ -> ());
         Array.iter Store.free probes;
         Array.iter Store.free outputs;
         Store.free build)
       (fun () ->
         flush_macro ();
+        await_macro ();
         Engine_pool.Pool.iter ~n:parts (fun p -> flush p);
         (* The probe rows held in memory took the budget while the left input came: they
            go to disk when the partitions joined at once ([domains] of them, each forced

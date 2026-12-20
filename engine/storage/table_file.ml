@@ -22,6 +22,17 @@ type writer = {
     * Words.t array
     * int)
     Queue.t;
+  write_lock : Mutex.t;
+  write_space : Condition.t;
+  write_q :
+    (Column_file.encoded_page Engine_pool.Pool.promise array
+    * Words.t array
+    * int)
+    Queue.t;
+  mutable writer_task : unit Engine_pool.Pool.promise option;
+  mutable write_err : (exn * Printexc.raw_backtrace) option;
+  mutable write_aborted : bool;
+  buf_lock : Mutex.t;
   free_bufs : Words.t array Queue.t;
   max_in_flight : int;
   mutable budget_available : unit -> int;
@@ -83,6 +94,13 @@ let create ~trusted_order ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by
               ~sorted_by ~unique));
     pending_checks = Queue.create ();
     pending = Queue.create ();
+    write_lock = Mutex.create ();
+    write_space = Condition.create ();
+    write_q = Queue.create ();
+    writer_task = None;
+    write_err = None;
+    write_aborted = false;
+    buf_lock = Mutex.create ();
     free_bufs = Queue.create ();
     max_in_flight =
       (let d = Engine_pool.Pool.domains () in
@@ -113,6 +131,16 @@ let rows w = w.rows
    multipolygon row group does not pin multi-tens-of-MB scratch buffers across the write. *)
 let max_retained_words = 256 * 1024
 
+let acquire_bufs w =
+  let existing =
+    Mutex.protect w.buf_lock (fun () ->
+        if Queue.is_empty w.free_bufs then None
+        else Some (Queue.pop w.free_bufs))
+  in
+  match existing with
+  | Some bufs -> bufs
+  | None -> Array.map (fun _ -> Words.acquire ()) w.columns
+
 let recycle_bufs w bufs =
   for i = 0 to Array.length bufs - 1 do
     let cur = Array.unsafe_get bufs i in
@@ -121,23 +149,115 @@ let recycle_bufs w bufs =
       Array.unsafe_set bufs i (Words.acquire ())
     end
   done;
-  Queue.push bufs w.free_bufs
+  Mutex.protect w.buf_lock (fun () -> Queue.push bufs w.free_bufs)
 
-(* Pages are encoded concurrently across multiple row groups in the domain pool;
-   completed row groups are written to the column files in strict FIFO order so the
-   on-disk layout is byte-identical. Each in-flight slot reuses its [Words.t] buffers. *)
+(* Pages are encoded concurrently across multiple row groups in the domain pool, and
+   completed row groups are written to the column files in strict FIFO order by a single
+   active writer task per table (never chaining tasks that await each other inside the
+   work-stealing pool, which would risk stack-reentrant deadlocks). *)
+let run_writer_loop w =
+  let rec loop () =
+    let next =
+      Mutex.protect w.write_lock (fun () ->
+          if w.write_aborted || Queue.is_empty w.write_q then begin
+            w.writer_task <- None;
+            Condition.broadcast w.write_space;
+            None
+          end
+          else begin
+            let item = Queue.pop w.write_q in
+            Condition.broadcast w.write_space;
+            Some item
+          end)
+    in
+    match next with
+    | None -> ()
+    | Some (rg, bufs, rg_bytes) ->
+        let ok =
+          try
+            Fun.protect
+              ~finally:(fun () ->
+                recycle_bufs w bufs;
+                if rg_bytes > 0 then w.on_release rg_bytes)
+              (fun () ->
+                Array.iteri
+                  (fun i p ->
+                    let page = Engine_pool.Pool.await p in
+                    Column_file.write_encoded w.files.(i) page)
+                  rg);
+            true
+          with e ->
+            let bt = Printexc.get_raw_backtrace () in
+            Mutex.protect w.write_lock (fun () ->
+                if Option.is_none w.write_err then w.write_err <- Some (e, bt);
+                w.writer_task <- None;
+                Condition.broadcast w.write_space);
+            false
+        in
+        if ok then loop ()
+  in
+  loop ()
+
+let check_write_err w =
+  match Mutex.protect w.write_lock (fun () -> w.write_err) with
+  | None -> ()
+  | Some (e, bt) -> Printexc.raise_with_backtrace e bt
+
+let drain_writes_all w =
+  let rec loop () =
+    let p_opt = Mutex.protect w.write_lock (fun () -> w.writer_task) in
+    match p_opt with
+    | Some p ->
+        Engine_pool.Pool.await p;
+        loop ()
+    | None -> ()
+  in
+  loop ();
+  check_write_err w
+
 let drain_one w =
   let rg, bufs, rg_bytes = Queue.pop w.pending in
-  Fun.protect
-    ~finally:(fun () ->
-      recycle_bufs w bufs;
-      if rg_bytes > 0 then w.on_release rg_bytes)
-    (fun () ->
-      Array.iteri
-        (fun i p ->
-          let page = Engine_pool.Pool.await p in
-          Column_file.write_encoded w.files.(i) page)
-        rg)
+  if w.max_in_flight <= 1 || not (Engine_pool.Pool.parallel ()) then
+    Fun.protect
+      ~finally:(fun () ->
+        recycle_bufs w bufs;
+        if rg_bytes > 0 then w.on_release rg_bytes)
+      (fun () ->
+        Array.iteri
+          (fun i p ->
+            let page = Engine_pool.Pool.await p in
+            Column_file.write_encoded w.files.(i) page)
+          rg)
+  else begin
+    let max_q = if w.budget_available () <= 0 then 1 else 2 in
+    let err =
+      Mutex.protect w.write_lock (fun () ->
+          while
+            Queue.length w.write_q >= max_q && Option.is_none w.write_err
+          do
+            Condition.wait w.write_space w.write_lock
+          done;
+          match w.write_err with
+          | Some ebt -> Some ebt
+          | None ->
+              Queue.push (rg, bufs, rg_bytes) w.write_q;
+              if Option.is_none w.writer_task then
+                w.writer_task <-
+                  Some (Engine_pool.Pool.async_urgent (fun () -> run_writer_loop w));
+              None)
+    in
+    match err with
+    | None -> ()
+    | Some (e, bt) ->
+        Array.iter
+          (fun p ->
+            try ignore (Engine_pool.Pool.await p : Column_file.encoded_page)
+            with _ -> ())
+          rg;
+        recycle_bufs w bufs;
+        if rg_bytes > 0 then w.on_release rg_bytes;
+        Printexc.raise_with_backtrace e bt
+  end
 
 let drain_to_budget w =
   while
@@ -156,7 +276,8 @@ let wait w =
   drain_checks w ~max_keep:0;
   while not (Queue.is_empty w.pending) do
     drain_one w
-  done
+  done;
+  drain_writes_all w
 
 let is_list_col (_, Type.Any ty) =
   match ty with Type.List _ -> true | _ -> false
@@ -181,11 +302,7 @@ let flush_columns ?reserved w (cols : Column.any array) =
         if b > 0 then w.on_reserve b;
         b
   in
-  let bufs =
-    if Queue.is_empty w.free_bufs then
-      Array.map (fun _ -> Words.acquire ()) w.columns
-    else Queue.pop w.free_bufs
-  in
+  let bufs = acquire_bufs w in
   (* Intern any foreign-dictionary strings synchronously in strict column order before
      dispatching parallel page encoding (list columns first to avoid stragglers). When a
      source dictionary can be pre-interned, defer the code-array rewrite itself to the
@@ -243,11 +360,7 @@ let flush_staged w =
       flush_columns ~reserved:sb w rg_cols
     end
     else begin
-      let bufs =
-        if Queue.is_empty w.free_bufs then
-          Array.map (fun _ -> Words.acquire ()) w.columns
-        else Queue.pop w.free_bufs
-      in
+      let bufs = acquire_bufs w in
       let rg =
         dispatch_list_first w.columns (fun i ->
             let _, Type.Any ty = w.columns.(i) in
@@ -415,6 +528,27 @@ let abort w =
     let p = Queue.pop w.pending_checks in
     try Engine_pool.Pool.await p with _ -> ()
   done;
+  let leftover, wt =
+    Mutex.protect w.write_lock (fun () ->
+        w.write_aborted <- true;
+        let acc = ref [] in
+        while not (Queue.is_empty w.write_q) do
+          acc := Queue.pop w.write_q :: !acc
+        done;
+        Condition.broadcast w.write_space;
+        (!acc, w.writer_task))
+  in
+  Option.iter (fun p -> try Engine_pool.Pool.await p with _ -> ()) wt;
+  List.iter
+    (fun (rg, bufs, rg_bytes) ->
+      Array.iter
+        (fun p ->
+          try ignore (Engine_pool.Pool.await p : Column_file.encoded_page)
+          with _ -> ())
+        rg;
+      Array.iter Words.release bufs;
+      if rg_bytes > 0 then w.on_release rg_bytes)
+    leftover;
   while not (Queue.is_empty w.pending) do
     let rg, bufs, rg_bytes = Queue.pop w.pending in
     Array.iter

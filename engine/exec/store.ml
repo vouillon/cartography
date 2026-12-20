@@ -105,6 +105,13 @@ let table_key_zone t col_pos =
       let table_col = List.nth columns col_pos in
       Some (fun c -> Table.zone table ~chunk:c ~column:table_col)
 
+let advise_chunk t c =
+  match t.source with
+  | None -> ()
+  | Some (table, columns) ->
+      if c >= 0 && c < Table.chunk_count table then
+        Table.advise_chunk ~columns table c
+
 let disk t =
   match t.disk with
   | Some d -> d
