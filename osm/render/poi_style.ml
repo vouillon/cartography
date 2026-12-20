@@ -52,7 +52,7 @@ let categories =
     c 1 "attraction" brown "attraction";
     c 1 "stadium" leisure "stadium";
     c 1 "peak" landform "mountain";
-    c 1 "viewpoint" brown "attraction";
+    c 1 "viewpoint" brown "viewpoint";
     c 1 "townhall" brown "town-hall";
     c 1 "monument" brown "monument";
     c 2 "subway_station" transport "rail-metro";

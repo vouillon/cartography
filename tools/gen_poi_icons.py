@@ -34,7 +34,7 @@ ICONS = [
     ('bakery', 'maki', 'bakery'), ('bicycle', 'maki', 'bicycle'),
     ('bicycle-parking', 'temaki', 'bicycle_parked'), ('alpine-hut', 'temaki', 'cabin'),
     ('gate', 'temaki', 'gate'), ('bollard', 'temaki', 'bollard'),
-    ('power-tower', 'temaki', 'power_tower')
+    ('power-tower', 'temaki', 'power_tower'), ('viewpoint', 'temaki', 'viewpoint')
 ]
 # Simple geometric icons defined inline (no external SVG file).
 INLINE_ICONS = [

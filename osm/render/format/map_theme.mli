@@ -23,6 +23,13 @@ val apply_manifest : t -> Map_manifest.t -> Map_manifest.t
 (** Returns [m] with themed [background] and [layers]. Identity for {!General}.
 *)
 
+val layer_colour :
+  t -> string -> Map_manifest.layer -> zoom:float -> Map_pack.colour
+(** [layer_colour theme cls layer ~zoom]: effective base colour for [layer] at
+    [zoom], before zoom-fade opacity. Returns [layer.paint.colour] except for
+    theme rules that vary with zoom (e.g. darker cliffs from z=16 in
+    {!Outdoor}). *)
+
 val label_zoom : t -> string -> float -> float
 (** [label_zoom theme style_name min_zoom]: themed minimum zoom for a label or
     POI style class (e.g. ["poi_peak"], ["poi_bicycle_shop"]). Identity for

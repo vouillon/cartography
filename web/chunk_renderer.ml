@@ -1958,9 +1958,16 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               let key = (l.cls * m.buckets) + l.bucket in
               (* A fade from min_zoom (buildings): the colour's alpha. *)
               let colour =
+                let base =
+                  let cls =
+                    if l.cls >= 0 && l.cls < Array.length m.classes then
+                      m.classes.(l.cls)
+                    else ""
+                  in
+                  Map_theme.layer_colour t.theme cls l ~zoom:cam.zoom
+                in
                 let o = Map_pack.opacity l.paint ~zoom:cam.zoom in
-                if o >=. 1. then l.paint.colour
-                else { l.paint.colour with a = l.paint.colour.a *. o }
+                if o >=. 1. then base else { base with a = base.a *. o }
               in
               let z = if n_opaque > 0 then ndc_z r else 0. in
               match l.kind with

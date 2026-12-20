@@ -811,6 +811,21 @@ let test_classifier () =
     && T.label_zoom T.Outdoor "poi_restaurant" 17. > 17.
     && T.label_zoom T.Cycling "poi_bicycle_shop" 15.5 < 15.5
     && T.label_zoom T.Cycling "poi_fuel" 15.5 > 15.5)
+    "";
+  let cliff_layers =
+    let tl = T.apply_layers T.Outdoor classes layers in
+    Array.to_list tl
+    |> List.filter (fun (l : Map_format.Map_manifest.layer) ->
+           classes.(l.cls) = "cliff" && l.pass == Inline)
+  in
+  check "Outdoor cliffs only darken starting at z=16"
+    (cliff_layers <> []
+    && List.for_all
+         (fun (l : Map_format.Map_manifest.layer) ->
+           let c15 = T.layer_colour T.Outdoor "cliff" l ~zoom:15.9 in
+           let c16 = T.layer_colour T.Outdoor "cliff" l ~zoom:16. in
+           c15.r = l.paint.colour.r && c16.r < c15.r)
+         cliff_layers)
     ""
 
 let () =

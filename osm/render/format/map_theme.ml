@@ -128,8 +128,9 @@ let outdoor_paint cls (l : Map_manifest.layer) =
         }
   | "bicycle_route" when is_inline ->
       { p with colour = { p.colour with a = 0. } }
-  | "cliff" | "embankment" when is_inline ->
+  | "embankment" when is_inline && Option.is_none p.offset ->
       with_min_zoom (Float.min p.min_zoom 12.) { p with colour = hex 0x5c5c5c }
+  | "embankment" when is_inline -> { p with colour = hex 0x5c5c5c }
   | "power_line" when is_inline ->
       with_min_zoom 12.5 { p with colour = hex 0x666666 }
   | "protected_area" when is_outline ->
@@ -420,6 +421,14 @@ let apply_manifest theme (m : Map_manifest.t) =
         background = hex 0x1a1e24;
         layers = apply_layers Dark m.classes m.layers;
       }
+
+let layer_colour theme cls (l : Map_manifest.layer) ~zoom =
+  match theme with
+  | Outdoor when zoom >=. 16. -> (
+      match (cls, l.pass) with
+      | "cliff", Inline -> hex ~a:l.paint.colour.a 0x5c5c5c
+      | _ -> l.paint.colour)
+  | _ -> l.paint.colour
 
 let label_colours theme _style_name ~(colour : colour) ~(halo : colour) =
   match theme with
