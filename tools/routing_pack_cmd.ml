@@ -122,7 +122,11 @@ let routing_pack memory domains dir out map cch cells groups reuse =
         if reuse then
           (Route_tables.Vertices.table db, Route_tables.Edges.table db)
         else
-          let r = Extract.run (Extract.in_db db) (Extract.base_of_db db) in
+          let r =
+            Extract.run_compact
+              ~drop:(fun p -> if Db.mem db p then Db.drop db p)
+              (Extract.in_db db) (Extract.base_of_db db)
+          in
           (r.vertices, r.edges)
       in
       let frame = frame_of db map in

@@ -165,8 +165,15 @@ let extract_tables ~nodes ~ways =
   Extract.run Extract.in_memory (base_of_elements ~nodes ~ways)
 
 let extract_elements ~nodes ~ways =
-  let r = extract_tables ~nodes ~ways in
-  of_tables ~vertices:r.vertices ~edges:r.edges
+  let base = base_of_elements ~nodes ~ways in
+  let r = Extract.run Extract.in_memory base in
+  let g = of_tables ~vertices:r.vertices ~edges:r.edges in
+  let rc = Extract.run_compact Extract.in_memory base in
+  let gc = of_tables ~vertices:rc.vertices ~edges:rc.edges in
+  (match compare_graphs ~name:"run_compact vs run" g gc with
+  | Ok () -> ()
+  | Error msg -> failwith msg);
+  g
 
 (* ---- The exported file, read back ---- *)
 

@@ -299,22 +299,36 @@ let routing_graph dir out explain drop =
         t
       in
       Printf.printf "extracting the routing graph of %s\n" dir;
-      let r = Extract.run ~stage (Extract.in_db db) base in
-      if explain then
-        List.iter
-          (fun (name, q) -> Printf.printf "\n%s:\n%s" name (Q.explain q))
-          [
-            ("ways", Extract.ways base);
-            ("points", Extract.points base ~ways:r.ways);
-            ("vertices", Extract.vertices ~points:r.points);
-            ( "edges",
-              Extract.edges ~ways:r.ways ~points:r.points ~vertices:r.vertices
-            );
-          ];
+      let vertices, edges =
+        if drop && not explain then
+          let r =
+            Extract.run_compact ~stage
+              ~drop:(fun p -> if Db.mem db p then Db.drop db p)
+              (Extract.in_db db) base
+          in
+          (r.vertices, r.edges)
+        else begin
+          let r = Extract.run ~stage (Extract.in_db db) base in
+          if explain then
+            List.iter
+              (fun (name, q) -> Printf.printf "\n%s:\n%s" name (Q.explain q))
+              [
+                ("ways", Extract.ways base);
+                ("points", Extract.points base ~ways:r.ways);
+                ("vertices", Extract.vertices ~points:r.points);
+                ( "edges",
+                  Extract.edges ~ways:r.ways ~points:r.points
+                    ~vertices:r.vertices );
+              ];
+          (* routing/points (the way nodes with their cuts) only feeds the edges. *)
+          if drop then drop_tables db [ Route_tables.Points.path ];
+          (r.vertices, r.edges)
+        end
+      in
       Option.iter
         (fun file ->
           let c0 = Sys.time () in
-          let s = Graph_file.write file ~vertices:r.vertices ~edges:r.edges in
+          let s = Graph_file.write file ~vertices ~edges in
           Printf.printf
             "wrote %s: %d nodes, %d directed edges, total length %.1f km, %.2f \
              s CPU\n"
@@ -324,9 +338,7 @@ let routing_graph dir out explain drop =
           List.iter
             (fun (p, k) -> Printf.printf "  %-8s %d directed edges open\n" p k)
             s.open_arcs)
-        out;
-      (* routing/points (the way nodes with their cuts) only feeds the edges. *)
-      if drop then drop_tables db [ Route_tables.Points.path ])
+        out)
 
 let routing_graph_cmd =
   let out =

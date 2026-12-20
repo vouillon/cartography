@@ -10,3 +10,6 @@ val length_dm : int list -> int list -> int
 
 val length_dm_arrays : int array -> int array -> int
 (** Same as {!length_dm}, directly over arrays. *)
+
+val length_dm_sub : int array -> int array -> len:int -> int
+(** Same as {!length_dm_arrays} over the first [len] elements of the arrays. *)

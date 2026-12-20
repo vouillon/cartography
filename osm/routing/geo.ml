@@ -15,10 +15,9 @@ let length_dm lons lats =
   in
   Float.to_int (Float.round (go 0. (List.combine lons lats) *. 10.))
 
-let length_dm_arrays lons lats =
-  let n = min (Array.length lons) (Array.length lats) in
+let length_dm_sub lons lats ~len =
   let acc = ref 0. in
-  for i = 0 to n - 2 do
+  for i = 0 to len - 2 do
     acc :=
       !acc
       +. distance_m (Array.unsafe_get lons i) (Array.unsafe_get lats i)
@@ -26,3 +25,6 @@ let length_dm_arrays lons lats =
            (Array.unsafe_get lats (i + 1))
   done;
   Float.to_int (Float.round (!acc *. 10.))
+
+let length_dm_arrays lons lats =
+  length_dm_sub lons lats ~len:(min (Array.length lons) (Array.length lats))
