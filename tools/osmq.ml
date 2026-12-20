@@ -457,8 +457,8 @@ let assemble dir explain row_group_size pbf drop resume =
         | None -> areas_stats r.areas
       in
       Printf.printf
-        "areas: %d assembled, %d incomplete, %d with diagnostics, %d without \
-         polygon\n"
+        "relation areas: %d assembled, %d incomplete, %d with diagnostics, %d \
+         without polygon\n"
         a_total a_incomplete a_diag a_no_poly;
       Printf.printf "absorbed member ways: %d; incomplete lines: %d\n"
         (Table.length r.absorbed)
@@ -484,18 +484,21 @@ let assemble dir explain row_group_size pbf drop resume =
         List.iter
           (fun (name, q) -> Printf.printf "\n%s:\n%s" name (Q.explain q))
           [
-            ("way_shapes", Assemble.way_shapes base);
+            ("way_endpoints", Assemble.way_endpoints base);
+            ("way_shapes", Assemble.way_shapes base ~endpoints:r.way_endpoints);
             ("ways", Assemble.ways base ~shapes:r.way_shapes);
             ("relations", Assemble.relations base ~ways:r.ways);
-            ("areas", Assemble.areas base ~shapes:r.way_shapes ~ways:r.ways);
+            ("areas", Assemble.areas base ~shapes:r.way_shapes);
             ( "absorbed",
               Assemble.absorbed base ~ways:r.ways ~relations:r.relations
                 ~areas:r.areas );
             ( "polygons",
-              Assemble.polygons ~areas:r.areas ~ways:r.ways
+              Assemble.polygons ~areas:r.areas ~shapes:r.way_shapes ~ways:r.ways
                 ~relations:r.relations ~absorbed:r.absorbed );
-            ("lines", Assemble.lines ~ways:r.ways ~absorbed:r.absorbed);
-            ("coastlines", Assemble.coastlines ~ways:r.ways);
+            ( "lines",
+              Assemble.lines ~ways:r.ways ~shapes:r.way_shapes
+                ~absorbed:r.absorbed );
+            ("coastlines", Assemble.coastlines ~ways:r.ways ~shapes:r.way_shapes);
             ("points", Assemble.points base);
           ];
       if drop then

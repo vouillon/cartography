@@ -54,11 +54,21 @@ type lookup
     tasks. *)
 
 val lookup_prepare :
-  Logical.join_kind -> int -> Column.any array array -> lookup
-(** [lookup_prepare kind right_key chunks]. *)
+  ?out_right:int array ->
+  Logical.join_kind ->
+  int ->
+  Column.any array array ->
+  lookup
+(** [lookup_prepare ?out_right kind right_key chunks]. *)
 
-val lookup_sink : lookup -> Logical.join_kind -> int -> Sink.t -> Sink.t
-(** [lookup_sink prepared kind left_key sink]: as {!lookup_join}. *)
+val lookup_sink :
+  ?out_left:int array ->
+  lookup ->
+  Logical.join_kind ->
+  int ->
+  Sink.t ->
+  Sink.t
+(** [lookup_sink ?out_left prepared kind left_key sink]: as {!lookup_join}. *)
 
 val lookup_free : lookup -> unit
 (** Frees the {!Key_index} backing [prepared]. Caller must ensure no probes are
@@ -74,6 +84,8 @@ val lookup_join :
 
 val lookup_join_partitioned :
   ?sorted:bool ->
+  ?out_left:int array ->
+  ?out_right:int array ->
   batch_size:int ->
   scratch:Scratch.t ->
   budget:int ->

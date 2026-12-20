@@ -624,6 +624,7 @@ type stage =
   | Lookup of {
       kind : Logical.join_kind;
       left_key : int;
+      out_left : int array;
       prepared : Join_op.lookup;
     }
 
@@ -644,8 +645,8 @@ let stage_chain ~batch_size stages sink =
             releases := release :: !releases;
             Join_op.merge_join ~batch_size kind left_keys right_keys right_types
               right sink
-        | Lookup { kind; left_key; prepared } ->
-            Join_op.lookup_sink prepared kind left_key sink)
+        | Lookup { kind; left_key; out_left; prepared } ->
+            Join_op.lookup_sink ~out_left prepared kind left_key sink)
       stages sink
   in
   (s, fun () -> List.iter (fun f -> f ()) !releases)
@@ -961,7 +962,8 @@ and gather ctx cleanups (p : Physical.t) stages =
              shared;
            }
         :: stages)
-  | Physical.Lookup_join { kind; left_key; right_key }, [ left; right ] -> (
+  | ( Physical.Lookup_join { kind; left_key; right_key; out_left; out_right },
+      [ left; right ] ) -> (
       match large_table ctx right with
       | Some store -> (Partitioned (p, store), stages)
       | None -> (
@@ -986,16 +988,19 @@ and gather ctx cleanups (p : Physical.t) stages =
                 | 0 -> [| Store.to_columns store |]
                 | n -> Array.init n (Store.read store)
               in
-              let prepared = Join_op.lookup_prepare kind right_key chunks in
+              let prepared =
+                Join_op.lookup_prepare ~out_right kind right_key chunks
+              in
               cleanups := (fun () -> Join_op.lookup_free prepared) :: !cleanups;
               gather ctx cleanups left
-                (Lookup { kind; left_key; prepared } :: stages)))
+                (Lookup { kind; left_key; out_left; prepared } :: stages)))
   | _ -> (Plan p, stages)
 
 (* A lookup join whose right side, in [store] (which it frees), is partitioned. *)
 and lookup_partitioned ctx (p : Physical.t) store sink =
   match (p.op, p.inputs) with
-  | Physical.Lookup_join { kind; left_key; right_key }, [ left; right ] ->
+  | ( Physical.Lookup_join { kind; left_key; right_key; out_left; out_right },
+      [ left; right ] ) ->
       let budget =
         match Settings.memory () with
         | Some b -> b
@@ -1007,9 +1012,9 @@ and lookup_partitioned ctx (p : Physical.t) store sink =
         | [] -> false
       in
       run_ctx ctx left
-        (Join_op.lookup_join_partitioned ~sorted ~batch_size:ctx.batch_size
-           ~scratch:ctx.scratch ~budget kind left_key right_key
-           (types left.schema) (types right.schema) store sink)
+        (Join_op.lookup_join_partitioned ~sorted ~out_left ~out_right
+           ~batch_size:ctx.batch_size ~scratch:ctx.scratch ~budget kind left_key
+           right_key (types left.schema) (types right.schema) store sink)
   | _ -> invalid_arg "Exec.lookup_partitioned"
 
 and run_sequential ctx (p : Physical.t) sink =
@@ -1050,7 +1055,8 @@ and run_sequential ctx (p : Physical.t) sink =
                (Join_op.right_of_store store)
                { sink with finish = ignore }));
       sink.finish ()
-  | Physical.Lookup_join { kind; left_key; right_key }, [ left; right ] -> (
+  | ( Physical.Lookup_join { kind; left_key; right_key; out_left; out_right },
+      [ left; right ] ) -> (
       match large_table ctx right with
       | Some store ->
           (* A stored table too large for the budget or 32-bit Key_index: partitioned
@@ -1080,12 +1086,14 @@ and run_sequential ctx (p : Physical.t) sink =
                     | 0 -> [| Store.to_columns store |]
                     | n -> Array.init n (Store.read store)
                   in
-                  let prepared = Join_op.lookup_prepare kind right_key chunks in
+                  let prepared =
+                    Join_op.lookup_prepare ~out_right kind right_key chunks
+                  in
                   Fun.protect
                     ~finally:(fun () -> Join_op.lookup_free prepared)
                     (fun () ->
                       run_ctx ctx left
-                        (Join_op.lookup_sink prepared kind left_key
+                        (Join_op.lookup_sink ~out_left prepared kind left_key
                            { sink with finish = ignore })));
               sink.finish ()))
   | ( Physical.Group_by { keys; aggs },

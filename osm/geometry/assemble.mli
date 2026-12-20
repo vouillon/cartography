@@ -49,17 +49,23 @@ val in_memory : store
 
 (** {1 The queries} *)
 
-val way_shapes : base -> Q.t
+val way_endpoints : base -> Q.t
+val way_shapes : base -> endpoints:Table.t -> Q.t
 val ways : base -> shapes:Table.t -> Q.t
 val relations : base -> ways:Table.t -> Q.t
-val areas : base -> shapes:Table.t -> ways:Table.t -> Q.t
+val areas : base -> shapes:Table.t -> Q.t
 val absorbed : base -> ways:Table.t -> relations:Table.t -> areas:Table.t -> Q.t
 
 val polygons :
-  areas:Table.t -> ways:Table.t -> relations:Table.t -> absorbed:Table.t -> Q.t
+  areas:Table.t ->
+  shapes:Table.t ->
+  ways:Table.t ->
+  relations:Table.t ->
+  absorbed:Table.t ->
+  Q.t
 
-val lines : ways:Table.t -> absorbed:Table.t -> Q.t
-val coastlines : ways:Table.t -> Q.t
+val lines : ways:Table.t -> shapes:Table.t -> absorbed:Table.t -> Q.t
+val coastlines : ways:Table.t -> shapes:Table.t -> Q.t
 val points : base -> Q.t
 
 val area_relations : base -> Q.t
@@ -73,6 +79,7 @@ val relation_members_ignored : base -> Q.t
 (** {1 All stages} *)
 
 type result = {
+  way_endpoints : Table.t;
   way_shapes : Table.t;
   ways : Table.t;
   relations : Table.t;

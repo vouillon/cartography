@@ -42,7 +42,13 @@ type op =
       left_keys : int list;
       right_keys : int list;
     }  (** Inputs: left, right. Both sorted on the keys, pairwise. *)
-  | Lookup_join of { kind : Logical.join_kind; left_key : int; right_key : int }
+  | Lookup_join of {
+      kind : Logical.join_kind;
+      left_key : int;
+      right_key : int;
+      out_left : int array;
+      out_right : int array;
+    }
       (** Inputs: left (streamed, in any order), right (indexed on its key,
           which is unique for inner and left joins). The output is in the left
           order. *)

@@ -1007,7 +1007,7 @@ type lookup = {
 }
 
 (* The index and the gatherers are only read once built: tasks share them. *)
-let lookup_prepare kind right_key (chunks : Column.any array array) =
+let lookup_prepare ?out_right kind right_key (chunks : Column.any array array) =
   let unique =
     match kind with Logical.Inner | Logical.Left -> true | _ -> false
   in
@@ -1019,8 +1019,14 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
          chunks)
   in
   (* Right rows by global number, [-1] giving nulls: gathered from the chunks, without
-     concatenating them. *)
+     concatenating them. Only the columns in [out_right] are gathered. *)
   let nchunks = Array.length chunks in
+  let out_right =
+    match out_right with
+    | Some a -> a
+    | None -> Array.init (Array.length chunks.(0)) Fun.id
+  in
+  let cols0 = Array.map (fun col -> chunks.(0).(col)) out_right in
   let starts = Array.make (nchunks + 1) 0 in
   Array.iteri (fun c cols -> starts.(c + 1) <- starts.(c) + length cols) chunks;
   let uniform =
@@ -1043,8 +1049,9 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
   in
   let total = starts.(nchunks) in
   let gatherers =
-    Array.mapi
-      (fun col (Column.Any c0) ->
+    Array.map
+      (fun col ->
+        let (Column.Any c0) = chunks.(0).(col) in
         let ty = Column.ty c0 in
         let g =
           Column.chunk_gatherer_unchecked
@@ -1053,10 +1060,11 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
                chunks)
         in
         fun nulls len ids offsets -> Column.Any (g ~nulls ~len ids offsets))
-      chunks.(0)
+      out_right
   in
   let gather_right ~ids_buf ~offs_buf ~len rows =
-    if nchunks = 1 then gather_all ~len chunks.(0) rows
+    if Array.length out_right = 0 then [||]
+    else if nchunks = 1 then gather_all ~len cols0 rows
     else begin
       let has_null = ref false in
       if uniform > 0 then
@@ -1095,7 +1103,12 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
   in
   { index; gather_right }
 
-let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
+let lookup_sink ?out_left { index; gather_right } kind left_key (sink : Sink.t) =
+  let project_left =
+    match out_left with
+    | None -> Fun.id
+    | Some ol -> fun cols -> Array.map (fun j -> Array.unsafe_get cols j) ol
+  in
   let matches_buf = ref (Engine_buffer.create Engine_buffer.int32 4096) in
   let probes_buf = ref (Engine_buffer.create Engine_buffer.int64 4096) in
   let lrows = Ivec.create () and rrows = Ivec.create () in
@@ -1141,7 +1154,8 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
                 if Bool.equal (Int32.to_int (A.unsafe_get m i) >= 0) semi then
                   Ivec.push lrows i
               done;
-              push_selection sink b lrows
+              push_selection sink { b with columns = project_left b.columns }
+                lrows
           | Logical.Left ->
               Ivec.clear rrows;
               Ivec.ensure rrows n;
@@ -1154,7 +1168,7 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
                 {
                   b with
                   columns =
-                    Array.append b.columns
+                    Array.append (project_left b.columns)
                       (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len:n
                          ra);
                 }
@@ -1181,7 +1195,7 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
                   {
                     b with
                     columns =
-                      Array.append b.columns
+                      Array.append (project_left b.columns)
                         (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf
                            ~len:n ra);
                   }
@@ -1193,7 +1207,7 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
                     length = len;
                     columns =
                       Array.append
-                        (gather_all ~len b.columns la)
+                        (gather_all ~len (project_left b.columns) la)
                         (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len
                            ra);
                     selection = None;
@@ -1226,7 +1240,8 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
                 if Bool.equal (Int32.to_int (A.unsafe_get m k) >= 0) semi then
                   Ivec.push lrows (Int32.to_int (A.unsafe_get sel k))
               done;
-              push_selection sink b lrows
+              push_selection sink { b with columns = project_left b.columns }
+                lrows
           | Logical.Inner | Logical.Left ->
               Ivec.clear lrows;
               Ivec.clear rrows;
@@ -1252,7 +1267,7 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
                     length = len;
                     columns =
                       Array.append
-                        (gather_all ~len b.columns la)
+                        (gather_all ~len (project_left b.columns) la)
                         (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len
                            ra);
                     selection = None;
@@ -1346,8 +1361,8 @@ let part_macro_dls =
   Domain.DLS.new_key (fun () ->
       { part_ids = B.create B.int32 0; counts = B.create B.int32 0 })
 
-let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
-    left_key right_key (left_types : Type.any array)
+let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
+    ~scratch ~budget kind left_key right_key (left_types : Type.any array)
     (right_types : Type.any array) (build : Store.t) (sink : Sink.t) =
   (* The build side in key order (known, or checked). *)
   let build =
@@ -1770,11 +1785,29 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
     end
   in
   let finish () =
+    let width = Array.length left_types in
+    let out_left =
+      Option.value out_left ~default:(Array.init width Fun.id)
+    in
+    let out_right =
+      Option.value out_right
+        ~default:
+          (match kind with
+          | Logical.Semi | Logical.Anti -> [||]
+          | Logical.Inner | Logical.Left ->
+              Array.init (Array.length right_types) Fun.id)
+    in
+    let ol = Array.length out_left in
+    let out_left_with_seq = Array.append out_left [| width |] in
+    let out_left_types = Array.map (fun j -> left_types.(j)) out_left in
+    let out_right_types = Array.map (fun j -> right_types.(j)) out_right in
     let out_types =
       match kind with
       | Logical.Inner | Logical.Left ->
-          Array.concat [ left_types; right_types; [| Type.Any Type.Int |] ]
-      | Logical.Semi | Logical.Anti -> probe_types
+          Array.concat
+            [ out_left_types; out_right_types; [| Type.Any Type.Int |] ]
+      | Logical.Semi | Logical.Anti ->
+          Array.append out_left_types [| Type.Any Type.Int |]
     in
     let last = Array.length out_types - 1 in
     let outputs =
@@ -1782,7 +1815,6 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
           Store.create ~first_keys:[ last ] scratch out_types)
     in
     let total_out_bytes = Atomic.make 0 in
-    let width = Array.length left_types in
     (* Size per-partition output chunks to match [Sort_op.merge_runs]'s [default_fan_in]
        ([budget / (4 * (d + 1) * avg_chunk_bytes)]) so final merges stay single-pass
        whenever memory permits while keeping <= 1 boundary chunk per active run in budget. *)
@@ -1912,7 +1944,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                           (* Destroy freshly gathered right columns + disk-decoded probes. *)
                           (match kind with
                           | Logical.Inner | Logical.Left ->
-                              for j = width to Array.length chunk - 2 do
+                              for j = ol to Array.length chunk - 2 do
                                 match Array.unsafe_get chunk j with
                                 | Column.Any c -> Column.try_destroy c
                               done
@@ -1927,7 +1959,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                     end
                     else List.iter destroy_cols ops
                   in
-                  let prep = lookup_prepare kind right_key right in
+                  let prep = lookup_prepare ~out_right kind right_key right in
                   Fun.protect
                     ~finally:(fun () ->
                       lookup_free prep;
@@ -1935,21 +1967,21 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                       Scratch.release scratch bytes)
                     (fun () ->
                       let join =
-                        lookup_sink prep kind left_key
+                        lookup_sink ~out_left:out_left_with_seq prep kind
+                          left_key
                           {
                             push =
                               (fun (o : Batch.t) ->
                                 let o = Keys.compact o in
-                                (* Move the sequence column (after the left columns) last. *)
+                                (* Move the sequence column (at index [ol]) last. *)
                                 let cols =
                                   match kind with
                                   | Logical.Semi | Logical.Anti -> o.columns
                                   | Logical.Inner | Logical.Left ->
                                       let n = Array.length o.columns in
                                       Array.init n (fun j ->
-                                          if j < width then o.columns.(j)
-                                          else if j = n - 1 then
-                                            o.columns.(width)
+                                          if j < ol then o.columns.(j)
+                                          else if j = n - 1 then o.columns.(ol)
                                           else o.columns.(j + 1))
                                 in
                                 out_buf := cols :: !out_buf;

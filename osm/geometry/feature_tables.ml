@@ -3,6 +3,15 @@ open Engine
 let strings = Type.(list string)
 let ints = Type.(list int)
 
+module Way_endpoints = struct
+  let path = "geometry/way_endpoints"
+  let def = Table.define "way_endpoints"
+  let way = Table.int def "way"
+  let first_node = Table.int def "first_node"
+  let last_node = Table.int def "last_node"
+  let table db = Db.table db path ~def
+end
+
 module Way_shapes = struct
   let path = "geometry/way_shapes"
   let def = Table.define "way_shapes"
@@ -23,11 +32,6 @@ module Ways = struct
   let tag_keys = Table.column def strings "tag_keys"
   let tag_values = Table.column def strings "tag_values"
   let kind = Table.string def "kind"
-  let lons = Table.column def ints "lons"
-  let lats = Table.column def ints "lats"
-  let first_node = Table.int def "first_node"
-  let last_node = Table.int def "last_node"
-  let complete = Table.bool def "complete"
   let table db = Db.table db path ~def
 end
 

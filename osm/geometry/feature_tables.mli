@@ -25,6 +25,17 @@ open Engine
 
 (** {1 Intermediate stages} *)
 
+module Way_endpoints : sig
+  (** The first and last node references of every way. Sorted by [way], unique. *)
+
+  val path : string
+  val def : Table.def
+  val way : int E.t
+  val first_node : int E.t
+  val last_node : int E.t
+  val table : Db.t -> Table.t
+end
+
 module Way_shapes : sig
   (** Every way with nodes, its nodes located. Sorted by [way], unique. *)
 
@@ -51,8 +62,8 @@ module Way_shapes : sig
 end
 
 module Ways : sig
-  (** The ways that are features (a significant tag), with their shape and what
-      they are. Sorted by [way], unique. *)
+  (** The ways that are features (a significant tag), with their stored tags and
+      what they are (geometry stays in {!Way_shapes}). Sorted by [way], unique. *)
 
   val path : string
   val def : Table.def
@@ -63,11 +74,6 @@ module Ways : sig
   val kind : string E.t
   (** ["line"], ["area"] or ["coastline"]: {!Rules.way_kind}. *)
 
-  val lons : int list E.t
-  val lats : int list E.t
-  val first_node : int E.t
-  val last_node : int E.t
-  val complete : bool E.t
   val table : Db.t -> Table.t
 end
 
@@ -100,9 +106,9 @@ module Absorbed : sig
 end
 
 module Areas : sig
-  (** Every area assembled: the relations of {!Relations} and the closed area
-      ways of {!Ways} (absorbed or not), whether or not they gave a polygon.
-      Sorted by [osm_type], [osm_id], unique. *)
+  (** Assembled relation areas (the relations of {!Relations}), whether or not
+      they gave a polygon. Way areas stream directly into {!Polygons}. Sorted by
+      [osm_type], [osm_id], unique. *)
 
   val path : string
   val def : Table.def
