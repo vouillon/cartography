@@ -53,8 +53,7 @@ let col_pos tbl name =
 let int_list_view (col : Engine_core.Column.any) =
   Engine_core.Slice.Int_list.of_slice
     (Engine_core.Slice.of_column
-       (Engine_core.Column.cast
-          (Engine_core.Type.List Engine_core.Type.Int) col))
+       (Engine_core.Column.cast (Engine_core.Type.List Engine_core.Type.Int) col))
 
 (* Count shape points per kept edge in parallel across chunks and compute the
    exclusive prefix-sum offsets [shape_first] (unsigned 32-bit, up to 2^32 - 1
@@ -144,14 +143,17 @@ let project_shapes_in_memory ~frame ~edges ~(edge_rows : Graph_file.int32s)
             let x0 = Engine_core.Slice.Int_list.row_start lons_v i
             and x1 = Engine_core.Slice.Int_list.row_end lons_v i in
             let y0 = Engine_core.Slice.Int_list.row_start lats_v i in
-            let k0 = Int32.to_int (Array1.unsafe_get first e) land 0xFFFF_FFFF in
+            let k0 =
+              Int32.to_int (Array1.unsafe_get first e) land 0xFFFF_FFFF
+            in
             for p = 0 to x1 - x0 - 1 do
               let lon = Engine_core.Slice.Int_list.elem lons_v (x0 + p) in
               let lat = Engine_core.Slice.Int_list.elem lats_v (y0 + p) in
               let kk = k0 + p in
               Array1.unsafe_set xy (2 * kk)
                 (quantise (Map_pack.x_of_lon frame lon));
-              Array1.unsafe_set xy ((2 * kk) + 1)
+              Array1.unsafe_set xy
+                ((2 * kk) + 1)
                 (quantise (Map_pack.y_of_lat frame lat))
             done
           done
@@ -215,7 +217,8 @@ let write_shapes_streaming ~frame ~edges ~(edge_rows : Graph_file.int32s)
                   let kk = k0 + p in
                   Array1.unsafe_set buf (2 * kk)
                     (quantise (Map_pack.x_of_lon frame lon));
-                  Array1.unsafe_set buf ((2 * kk) + 1)
+                  Array1.unsafe_set buf
+                    ((2 * kk) + 1)
                     (quantise (Map_pack.y_of_lat frame lat))
                 done;
                 for p = 0 to len - 2 do
@@ -240,8 +243,9 @@ let write_shapes_streaming ~frame ~edges ~(edge_rows : Graph_file.int32s)
               cy0.(c) <- !ly0;
               cy1.(c) <- !ly1;
               let oc =
-                Out_channel.open_gen [ Open_wronly; Open_binary ] 0
-                  shape_xy_file
+                Out_channel.open_gen
+                  [ Open_wronly; Open_binary ]
+                  0 shape_xy_file
               in
               Fun.protect
                 ~finally:(fun () -> Out_channel.close oc)
@@ -291,7 +295,7 @@ let write_snap_segments_streaming
       if b >= 8 then 8
       else
         let p = 1 lsl b in
-        if ((n_segments + p - 1) / p) * 24 <= target_part_mem then b
+        if (n_segments + p - 1) / p * 24 <= target_part_mem then b
         else pick (b + 1)
     in
     pick 4
@@ -308,7 +312,9 @@ let write_snap_segments_streaming
   Fun.protect ~finally:cleanup_parts (fun () ->
       (* Phase A: stream shape_xy_file in bounded edge stripes, compute Hilbert
          keys in parallel, and scatter (u32 key, u32 seg) to top-bit partitions. *)
-      let part_ocs = Array.init n_parts (fun p -> Out_channel.open_bin (part_path p)) in
+      let part_ocs =
+        Array.init n_parts (fun p -> Out_channel.open_bin (part_path p))
+      in
       let buf_cap = 32_768 in
       let part_bufs = Array.init n_parts (fun _ -> Bytes.create buf_cap) in
       let part_pos = Array.make n_parts 0 in
@@ -331,16 +337,16 @@ let write_snap_segments_streaming
             if hi >. lo then int_of_float ((v -. lo) /. (hi -. lo) *. side)
             else 0
           in
-          let stripe_target_pts = max 262_144 (min 2_000_000 (mem_limit / 32)) in
+          let stripe_target_pts =
+            max 262_144 (min 2_000_000 (mem_limit / 32))
+          in
           let io_buf = Bytes.create 1_048_576 in
           In_channel.with_open_bin shape_xy_file (fun ic ->
               let e0 = ref 0 in
               while !e0 < ne do
                 let p_base = first_u32 !e0 in
                 let e1 = ref (!e0 + 1) in
-                while
-                  !e1 < ne && first_u32 !e1 - p_base < stripe_target_pts
-                do
+                while !e1 < ne && first_u32 !e1 - p_base < stripe_target_pts do
                   incr e1
                 done;
                 let e0_v = !e0 and e1_v = !e1 in
@@ -354,8 +360,12 @@ let write_snap_segments_streaming
                 let stripe_segs = !stripe_segs in
                 if stripe_segs > 0 then begin
                   let xy = Array1.create float32 c_layout (2 * pts) in
-                  let s_keys = Engine_buffer.create Engine_buffer.int32 stripe_segs in
-                  let s_segs = Engine_buffer.create Engine_buffer.int32 stripe_segs in
+                  let s_keys =
+                    Engine_buffer.create Engine_buffer.int32 stripe_segs
+                  in
+                  let s_segs =
+                    Engine_buffer.create Engine_buffer.int32 stripe_segs
+                  in
                   Fun.protect
                     ~finally:(fun () ->
                       ignore (Engine_buffer.try_destroy xy);
@@ -366,11 +376,14 @@ let write_snap_segments_streaming
                       let total_floats = 2 * pts in
                       let f_off = ref 0 in
                       while !f_off < total_floats do
-                        let nf = min (Bytes.length io_buf / 4) (total_floats - !f_off) in
+                        let nf =
+                          min (Bytes.length io_buf / 4) (total_floats - !f_off)
+                        in
                         read_exact ic io_buf 0 (nf * 4);
                         for j = 0 to nf - 1 do
                           Array1.unsafe_set xy (!f_off + j)
-                            (Int32.float_of_bits (Bytes.get_int32_le io_buf (j * 4)))
+                            (Int32.float_of_bits
+                               (Bytes.get_int32_le io_buf (j * 4)))
                         done;
                         f_off := !f_off + nf
                       done;
@@ -396,7 +409,8 @@ let write_snap_segments_streaming
                           and te1 = e0_v + ((t + 1) * ne_s / nt) in
                           let out_i = ref tile_off.(t) in
                           for e = te0 to te1 - 1 do
-                            let k0 = first_u32 e and k1 = first_u32 (e + 1) - 2 in
+                            let k0 = first_u32 e
+                            and k1 = first_u32 (e + 1) - 2 in
                             for k = k0 to k1 do
                               let lk = k - p_base in
                               let mx =
@@ -671,7 +685,8 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
                 (fun acc p ->
                   match
                     List.find_map
-                      (fun (name, k) -> if String.equal name p then Some k else None)
+                      (fun (name, k) ->
+                        if String.equal name p then Some k else None)
                       gstats.open_arcs
                   with
                   | Some k -> max acc k
@@ -697,7 +712,9 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
         cch ~threads ~graph:graph_file ~open_:group_profiles.(gi) (cch_file gi)
       in
       if parallel_groups then begin
-        let group_threads = split_group_threads ~total:total_threads group_arcs in
+        let group_threads =
+          split_group_threads ~total:total_threads group_arcs
+        in
         let handles =
           List.init (ng - 1) (fun i ->
               let gi = i + 1 in
@@ -715,7 +732,8 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
             (fun acc h ->
               match Domain.join h with
               | () -> acc
-              | exception exn -> (match acc with None -> Some exn | some -> some))
+              | exception exn -> (
+                  match acc with None -> Some exn | some -> some))
             err handles
         in
         Option.iter raise err
@@ -792,9 +810,8 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
           in
           if use_streaming then begin
             let bbox =
-              write_shapes_streaming ~frame ~edges ~edge_rows
-                ~first:shape_first ~chunk_e0 ~total_points:points ~lons_col
-                ~lats_col shape_xy_file
+              write_shapes_streaming ~frame ~edges ~edge_rows ~first:shape_first
+                ~chunk_e0 ~total_points:points ~lons_col ~lats_col shape_xy_file
             in
             ignore (Engine_buffer.try_destroy edge_rows);
             write_snap_segments_streaming ~first:shape_first ~n_segments ~bbox

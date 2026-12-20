@@ -1,9 +1,5 @@
 type join_kind = Inner | Left | Semi | Anti
-type row_emitter = {
-  record : Expr.record_out;
-  commit : unit -> unit;
-}
-
+type row_emitter = { record : Expr.record_out; commit : unit -> unit }
 type row_fn = Batch.t -> row_emitter -> int -> unit
 
 type t = { node : node; schema : Schema.t }

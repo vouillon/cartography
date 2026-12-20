@@ -839,8 +839,8 @@ let run_of_chunks (cs : Column.any array array) =
 
 let run_of_store ~keys st =
   let width = Array.length (Store.types st) in
-  non_empty ~advise_before:(Store.advise_before st) ~resident:(Store.resident st)
-    (Store.chunk_lengths st) (Store.read st)
+  non_empty ~advise_before:(Store.advise_before st)
+    ~resident:(Store.resident st) (Store.chunk_lengths st) (Store.read st)
     (fun c ->
       let cols = Store.read_columns st c keys in
       (* Only the key positions are compared. *)

@@ -31,7 +31,8 @@ type t = {
   mutable profile : int;
   points : point option array;  (** Query points of slots 0 and 1. *)
   snapped : bool array;
-      (** Whether the runtime's snap record matches [points.(i)] and [profile]. *)
+      (** Whether the runtime's snap record matches [points.(i)] and [profile].
+      *)
   route_layer : Overlay.layer;
   marker_layer : Overlay.layer;
   markers : Typed_array.float32Array Js.t;  (** o, o, break, d, d, break *)
@@ -385,8 +386,9 @@ let set_point t slot x y =
   (* The other slot is snapped again too: a request it started may have been
      superseded by this one while fetching a cell. *)
   drive t gen (snap_step t slot) (fun a0 ->
-      drive t gen (snap_step t (1 - slot)) (fun a1 ->
-          reroute_gen ~async:(a0 || a1) t gen));
+      drive t gen
+        (snap_step t (1 - slot))
+        (fun a1 -> reroute_gen ~async:(a0 || a1) t gen));
   (* While async work is pending, clear any previous route and show the query point. *)
   if t.status = 2 then begin
     update_route t;
@@ -536,8 +538,8 @@ let elevation_stats t sample =
       let prev_x = ref nan and prev_y = ref nan in
       for i = 0 to n - 1 do
         let x = xy.{2 * i} +. dx and y = xy.{(2 * i) + 1} +. dy in
-        if Float.is_finite x && Float.is_finite y then begin
-          if Float.is_nan !prev_x then begin
+        if Float.is_finite x && Float.is_finite y then
+          begin if Float.is_nan !prev_x then begin
             feed x y;
             acc_d := 0.;
             prev_x := x;
@@ -562,7 +564,7 @@ let elevation_stats t sample =
               prev_y := y
             end
           end
-        end
+          end
         else begin
           prev_x := nan;
           prev_y := nan
@@ -765,15 +767,17 @@ let state t =
                                          ( "pieces",
                                            jfloat
                                              (float
-                                                c.manifest.c_group_pieces.(g)) );
+                                                c.manifest.c_group_pieces.(g))
+                                         );
                                          ( "loadedPieces",
                                            jfloat
-                                             (float
-                                                (Routing.loaded_pieces r g)) );
+                                             (float (Routing.loaded_pieces r g))
+                                         );
                                          ( "skeleton",
                                            inj
                                              (Js.bool
-                                                (Routing.loaded_pieces r g > 0)) );
+                                                (Routing.loaded_pieces r g > 0))
+                                         );
                                        |])))) );
                       ("fetched", jfloat c.fetched);
                       ("fetches", jfloat (float c.fetches));

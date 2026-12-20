@@ -75,9 +75,11 @@ val way_from_slots : string option array -> speeds * speeds * speeds
     key if present. *)
 
 val barrier_keys : string array
-(** The 7 tag keys consulted by [car], [bicycle] and [foot] barrier evaluation. *)
+(** The 7 tag keys consulted by [car], [bicycle] and [foot] barrier evaluation.
+*)
 
 val barrier_flags_from_slots : string option array -> int
 (** Evaluates barrier flags directly from a 7-slot array indexed by
     {!barrier_keys}. Returns [-1] when [barrier] is absent; otherwise returns
-    [2 lor (car_blocked lsl 2) lor (bicycle_blocked lsl 3) lor (foot_blocked lsl 4)]. *)
+    [2 lor (car_blocked lsl 2) lor (bicycle_blocked lsl 3) lor (foot_blocked lsl
+     4)]. *)

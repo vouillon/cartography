@@ -431,8 +431,11 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
                 perm_at (Array.unsafe_get g_order b) (Array.unsafe_get pos b)
               in
               let c =
-                Merge.compare_rows rest_key_ids_1 (Array.unsafe_get g_keys a) ra
-                  (Array.unsafe_get g_keys b) rb
+                Merge.compare_rows rest_key_ids_1
+                  (Array.unsafe_get g_keys a)
+                  ra
+                  (Array.unsafe_get g_keys b)
+                  rb
               in
               c < 0 || (c = 0 && a < b)
             else
@@ -446,8 +449,11 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
                   perm_at (Array.unsafe_get g_order b) (Array.unsafe_get pos b)
                 in
                 let c =
-                  Merge.compare_rows rest_key_ids_2 (Array.unsafe_get g_keys a)
-                    ra (Array.unsafe_get g_keys b) rb
+                  Merge.compare_rows rest_key_ids_2
+                    (Array.unsafe_get g_keys a)
+                    ra
+                    (Array.unsafe_get g_keys b)
+                    rb
                 in
                 c < 0 || (c = 0 && a < b)
         in
@@ -717,9 +723,7 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
      of falling back to [run_serial]. *)
   let d = Engine_pool.Pool.domains () in
   let row_bytes = max 1 (data_bytes / max 1 total_rows) in
-  let want_ranges =
-    min (16 * d) (max (4 * d) (data_bytes / (16 lsl 20)))
-  in
+  let want_ranges = min (16 * d) (max (4 * d) (data_bytes / (16 lsl 20))) in
   let target = max batch_size ((total_rows + want_ranges - 1) / want_ranges) in
   let avail =
     match Settings.memory () with
@@ -993,8 +997,7 @@ let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes
   else begin
     let spill_thresh =
       match Settings.memory () with
-      | Some m ->
-          min (64 lsl 20) (max (4 * Store.disk_chunk_bytes) (m / 16))
+      | Some m -> min (64 lsl 20) (max (4 * Store.disk_chunk_bytes) (m / 16))
       | None -> 64 lsl 20
     in
     let orig_idx = ref (Array.init nr0 (fun i -> i)) in
@@ -1005,8 +1008,7 @@ let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes
     let free_entry orig_i own_opt =
       match own_opt with
       | Some st -> Store.free st
-      | None ->
-          if orig_i >= 0 then Option.iter (fun f -> f orig_i) on_run_done
+      | None -> if orig_i >= 0 then Option.iter (fun f -> f orig_i) on_run_done
     in
     Fun.protect
       ~finally:(fun () -> Array.iter (Option.iter Store.free) !owned)
@@ -1027,7 +1029,8 @@ let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes
           let best_lo = ref 0 and best_rows = ref !win in
           for lo = 1 to nr - k do
             win :=
-              !win - Array.unsafe_get run_r (lo - 1)
+              !win
+              - Array.unsafe_get run_r (lo - 1)
               + Array.unsafe_get run_r (lo + k - 1);
             if !win < !best_rows then begin
               best_rows := !win;
@@ -1066,7 +1069,8 @@ let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes
               in
               let sub_sources () = Array.map Merge.source_of_run sub_runs in
               merge_single_pass ~batch_size ~scratch ~keys ~rows:sub_rows
-                ~bytes:sub_bytes types sub_runs sub_sources (fun (b : Batch.t) ->
+                ~bytes:sub_bytes types sub_runs sub_sources
+                (fun (b : Batch.t) ->
                   let cols = (Keys.compact b).columns in
                   if Store.columns_length cols > 0 then begin
                     let cb = Store.columns_bytes cols in

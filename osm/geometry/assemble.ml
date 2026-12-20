@@ -25,7 +25,9 @@ type store = path:string -> Table.def -> Q.t -> Table.t
 
 let intermediate_paths =
   Feature_tables.
-    [ Way_endpoints.path; Way_shapes.path; Ways.path; Areas.path; Sea_cells.path ]
+    [
+      Way_endpoints.path; Way_shapes.path; Ways.path; Areas.path; Sea_cells.path;
+    ]
 
 let feature_paths =
   Feature_tables.
@@ -123,13 +125,7 @@ let ways base ~shapes =
            let o = Rows.record out in
            Record.set_string o Way_kind_out.kind k;
            Rows.commit out)
-  |> Q.select
-       [
-         Way_tags.way;
-         tag_keys;
-         tag_values;
-         Way_kind_out.kind;
-       ]
+  |> Q.select [ Way_tags.way; tag_keys; tag_values; Way_kind_out.kind ]
 
 (* ---- Relations ---- *)
 
@@ -391,8 +387,7 @@ let polygons_and_split_coast ~areas ~shapes ~ways ~relations ~absorbed ~w_coast
   let is_abs = col ~ty:Type.bool "is_abs" in
   let way_polygons =
     Q.scan ways
-    |> Q.filter
-         E.(Ways.kind = string "area" || Ways.kind = string "coastline")
+    |> Q.filter E.(Ways.kind = string "area" || Ways.kind = string "coastline")
     |> Q.left_join ~on:[ (Ways.way, Absorbed.way) ] abs_flagged
     |> Q.join ~on:[ (Ways.way, Way_shapes.way) ] (Q.scan shapes)
     |> Q.flat_map_batch ~at_most_one:true "assemble_way_and_coast"
@@ -408,23 +403,24 @@ let polygons_and_split_coast ~areas ~shapes ~ways ~relations ~absorbed ~w_coast
            Way_shapes.lats;
            Way_shapes.complete;
            is_abs;
-         ]
-         (fun b out ->
+         ] (fun b out ->
            let n = Batch.length b in
-           let kind_c = Slice.String_codes.of_slice (Batch.column b Ways.kind) in
+           let kind_c =
+             Slice.String_codes.of_slice (Batch.column b Ways.kind)
+           in
            let code_area = Slice.String_codes.find_code kind_c "area"
            and code_coast = Slice.String_codes.find_code kind_c "coastline" in
            let abs_v = Slice.Bool.of_slice (Batch.column b is_abs) in
            let first_v =
              Slice.Int.of_slice (Batch.column b Way_shapes.first_node)
-           and last_v =
-             Slice.Int.of_slice (Batch.column b Way_shapes.last_node)
+           and last_v = Slice.Int.of_slice (Batch.column b Way_shapes.last_node)
            and lons_c = Batch.column b Way_shapes.lons
            and complete_v =
              Slice.Bool.of_slice (Batch.column b Way_shapes.complete)
            in
            let lons_v = Slice.Int_list.of_slice lons_c
-           and lats_v = Slice.Int_list.of_slice (Batch.column b Way_shapes.lats)
+           and lats_v =
+             Slice.Int_list.of_slice (Batch.column b Way_shapes.lats)
            in
            let xs_buf = ref (Array.make 64 0)
            and ys_buf = ref (Array.make 64 0) in
@@ -438,13 +434,13 @@ let polygons_and_split_coast ~areas ~shapes ~ways ~relations ~absorbed ~w_coast
              let n_coast = ref 0 in
              fun row ->
                let kc = Slice.String_codes.code kind_c row in
-               if kc = code_area then begin
-                 if Slice.Bool.is_null abs_v row then
+               if kc = code_area then
+                 begin if Slice.Bool.is_null abs_v row then
                    Shapes.assemble_way_row ~first_v ~last_v ~lons_v ~lats_v
                      ~lons_c ~complete_v ~xs_buf ~ys_buf ~ring2 out row
-               end
-               else if kc = code_coast then begin
-                 if
+                 end
+               else if kc = code_coast then
+                 begin if
                    Slice.Int_list.row_end lons_v row
                    - Slice.Int_list.row_start lons_v row
                    >= 2
@@ -452,7 +448,7 @@ let polygons_and_split_coast ~areas ~shapes ~ways ~relations ~absorbed ~w_coast
                    Array.unsafe_set coast_idx !n_coast row;
                    incr n_coast
                  end
-               end;
+                 end;
                if row = n - 1 && !n_coast > 0 then begin
                  let sub = Array.sub coast_idx 0 !n_coast in
                  Mutex.protect coast_lock (fun () ->
@@ -607,8 +603,9 @@ let run ?(stage = fun _ f -> f ()) ?drop ?db ?extract ?sea_cell (store : store)
     | Some db ->
         let coast_raw_path = "geometry/coast_raw" in
         let w_coast =
-          Db.Writer.create ~trusted_order:true ~unique:Exprs.[ Line_raw.way ] db
-            coast_raw_path Line_raw.def
+          Db.Writer.create ~trusted_order:true
+            ~unique:Exprs.[ Line_raw.way ]
+            db coast_raw_path Line_raw.def
         in
         let coast_lock = Mutex.create () in
         let committed = ref false in

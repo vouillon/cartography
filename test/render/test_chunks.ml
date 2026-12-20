@@ -965,68 +965,74 @@ let test_offsets ~bad ~bad_bytes (m : Map_manifest.t) (m8 : Map_manifest.t)
       bad_bytes "version 13: an offset on the fill layer 0" (set 0 0.);
       bad_bytes "version 13: offset of 9 widths" (set 1 9.);
       bad_bytes "version 13: reference max_px 300" (set 5 300.);
-  (* Version 14: extended label style fields (uppercase, tracking, wrap, offset,
+      (* Version 14: extended label style fields (uppercase, tracking, wrap, offset,
      shields). Older versions read without them; format 2 rejects them. *)
-  let sh : Map_labels.shield =
-    {
-      fill = { r = 0.25; g = 0.5; b = 0.75; a = 1. };
-      border = { r = 1.; g = 1.; b = 1.; a = 1. };
-      border_px = 1.5;
-      pad_x = 5.;
-      pad_y = 2.;
-      radius_px = 3.;
-    }
-  in
-  let with_lstyle (s : Map_labels.style) (m : Map_manifest.t) =
-    { m with label_classes = [| s; m.label_classes.(1) |] }
-  in
-  let s_ext : Map_labels.style =
-    {
-      (m8.label_classes.(0)) with
-      uppercase = true;
-      tracking_px = 2.5;
-      wrap_chars = 14;
-      offset_px = 8.5;
-      shield = Some sh;
-    }
-  in
-  let m14 = with_lstyle s_ext m8 in
-  let b14 = Map_manifest.to_bytes m14 in
-  let r14 = Map_manifest.read (src_of b14) in
-  check "manifest of version 14 (extended label style): read back, rewrite identical"
-    (Bytes.get_int32_le b14 8 = 14l
-    && Map_manifest.has_label_ext r14
-    && r14.label_classes = m14.label_classes
-    && r14.extras = m14.extras && r14.chunks = m14.chunks
-    && Bytes.equal (Map_manifest.to_bytes r14) b14)
-    "";
-  let b13 = Bytes.copy b14 in
-  Bytes.set_int32_le b13 8 13l;
-  let r13 = Map_manifest.read (src_of b13) in
-  check "manifest of version 14 called version 13: extended label fields default"
-    ((not (Map_manifest.has_label_ext r13))
-    && r13.label_classes.(0) = Map_labels.plain_style s_ext)
-    "";
-  check "manifest version_of for label_ext"
-    (Map_manifest.version_of ~label_ext:true ~chunk_format:3
-       ~content_hash:Sha256_128 ()
-     = 14
-    &&
-    match
-      Map_manifest.version_of ~label_ext:true ~chunk_format:2
-        ~content_hash:Blake2b_128 ()
-    with
-    | _ -> false
-    | exception Invalid_argument _ -> true)
-    "";
-  bad "version 14: negative tracking"
-    (with_lstyle { s_ext with tracking_px = -1. } m8);
-  bad "version 14: negative wrap_chars"
-    (with_lstyle { s_ext with wrap_chars = -2 } m8);
-  bad "version 14: huge offset_px"
-    (with_lstyle { s_ext with offset_px = 100. } m8);
-  bad "version 14: invalid shield radius"
-    (with_lstyle { s_ext with shield = Some { sh with radius_px = -1. } } m8)
+      let sh : Map_labels.shield =
+        {
+          fill = { r = 0.25; g = 0.5; b = 0.75; a = 1. };
+          border = { r = 1.; g = 1.; b = 1.; a = 1. };
+          border_px = 1.5;
+          pad_x = 5.;
+          pad_y = 2.;
+          radius_px = 3.;
+        }
+      in
+      let with_lstyle (s : Map_labels.style) (m : Map_manifest.t) =
+        { m with label_classes = [| s; m.label_classes.(1) |] }
+      in
+      let s_ext : Map_labels.style =
+        {
+          (m8.label_classes.(0)) with
+          uppercase = true;
+          tracking_px = 2.5;
+          wrap_chars = 14;
+          offset_px = 8.5;
+          shield = Some sh;
+        }
+      in
+      let m14 = with_lstyle s_ext m8 in
+      let b14 = Map_manifest.to_bytes m14 in
+      let r14 = Map_manifest.read (src_of b14) in
+      check
+        "manifest of version 14 (extended label style): read back, rewrite \
+         identical"
+        (Bytes.get_int32_le b14 8 = 14l
+        && Map_manifest.has_label_ext r14
+        && r14.label_classes = m14.label_classes
+        && r14.extras = m14.extras && r14.chunks = m14.chunks
+        && Bytes.equal (Map_manifest.to_bytes r14) b14)
+        "";
+      let b13 = Bytes.copy b14 in
+      Bytes.set_int32_le b13 8 13l;
+      let r13 = Map_manifest.read (src_of b13) in
+      check
+        "manifest of version 14 called version 13: extended label fields \
+         default"
+        ((not (Map_manifest.has_label_ext r13))
+        && r13.label_classes.(0) = Map_labels.plain_style s_ext)
+        "";
+      check "manifest version_of for label_ext"
+        (Map_manifest.version_of ~label_ext:true ~chunk_format:3
+           ~content_hash:Sha256_128 ()
+         = 14
+        &&
+        match
+          Map_manifest.version_of ~label_ext:true ~chunk_format:2
+            ~content_hash:Blake2b_128 ()
+        with
+        | _ -> false
+        | exception Invalid_argument _ -> true)
+        "";
+      bad "version 14: negative tracking"
+        (with_lstyle { s_ext with tracking_px = -1. } m8);
+      bad "version 14: negative wrap_chars"
+        (with_lstyle { s_ext with wrap_chars = -2 } m8);
+      bad "version 14: huge offset_px"
+        (with_lstyle { s_ext with offset_px = 100. } m8);
+      bad "version 14: invalid shield radius"
+        (with_lstyle
+           { s_ext with shield = Some { sh with radius_px = -1. } }
+           m8)
 
 (* Version 10: dashed strokes, with and without the label sets and icons of version 9;
    older versions read without dashes (their spare slots were written 0). Version 11:
@@ -2209,7 +2215,9 @@ let test_lanes () =
          [ ("oneway", "yes"); ("cycleway", "opposite_lane") ]
        = Layering.oneway_bit + Layering.contraflow_bit
     && Layering.bucket (cls "minor")
-         [ ("oneway", "yes"); ("oneway:bicycle", "yes"); ("cycleway", "opposite") ]
+         [
+           ("oneway", "yes"); ("oneway:bicycle", "yes"); ("cycleway", "opposite");
+         ]
        = Layering.oneway_bit
     && Layering.bucket (cls "minor") [ ("oneway:bicycle", "no") ] = 0
     && Layering.tier_bucket ~max_zoom:infinity 13 = 13
@@ -4771,7 +4779,8 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                   && hi > z
                 then begin
                   let bxs =
-                    Label_place.poi_boxes ~icon_only:true c (c.xs.(0) *. ppu)
+                    Label_place.poi_boxes ~icon_only:true c
+                      (c.xs.(0) *. ppu)
                       (-.c.ys.(0) *. ppu)
                   in
                   let hits l =

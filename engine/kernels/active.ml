@@ -201,8 +201,7 @@ let pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values
 
 let pbf_scan_way_group s ~pos ~len ~way_buf ~way_off ~stats =
   match !impl with
-  | Ocaml ->
-      Reference.pbf_scan_way_group s ~pos ~len ~way_buf ~way_off ~stats
+  | Ocaml -> Reference.pbf_scan_way_group s ~pos ~len ~way_buf ~way_off ~stats
   | Rust -> Rust.pbf_scan_way_group s ~pos ~len ~way_buf ~way_off ~stats
 
 let pbf_fill_ways s ~way_buf ~n_ways ~nstrings ~ids ~ref_offsets ~refs

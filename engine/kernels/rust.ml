@@ -2665,8 +2665,7 @@ let pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals =
   let total = Engine_buffer.length keys in
   let n_entities = Engine_buffer.length offsets - 1 in
   if total > 1 && n_entities > 0 && ns > 0 then begin
-    if Engine_buffer.length vals < total then
-      invalid_arg "pbf_sort_tags: vals";
+    if Engine_buffer.length vals < total then invalid_arg "pbf_sort_tags: vals";
     if Engine_buffer.length soffs < ns + 1 then
       invalid_arg "pbf_sort_tags: soffs";
     pbf_sort_tags_unsafe sdata (String.length sdata) soffs ns offsets n_entities

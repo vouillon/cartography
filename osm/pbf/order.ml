@@ -157,7 +157,6 @@ let add_checked t (c : block_check) =
   t.block <- t.block + 1
 
 let add t (b : Block.t) = add_checked t (check_block b)
-
 let violation t = t.violation
 
 let to_string (v : violation) =

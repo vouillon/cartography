@@ -7,7 +7,8 @@ val string : string -> string
 (** The 32-byte digest. *)
 
 val substring : string -> pos:int -> len:int -> string
-(** Of [len] bytes from [pos]. @raise Invalid_argument outside the string. *)
+(** Of [len] bytes from [pos].
+    @raise Invalid_argument outside the string. *)
 
 val substring_portable : string -> pos:int -> len:int -> string
 (** The same without the SHA extensions (tests, measurements). *)

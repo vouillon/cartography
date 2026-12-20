@@ -150,7 +150,9 @@ let oneway c tags =
         | _ -> 0)
 
 let is_opposite_cycleway = function
-  | Some ("opposite" | "opposite_lane" | "opposite_track" | "opposite_share_busway") ->
+  | Some
+      ("opposite" | "opposite_lane" | "opposite_track" | "opposite_share_busway")
+    ->
       true
   | _ -> false
 
@@ -220,9 +222,12 @@ let parse_int_opt s =
           let ch = Char.code (String.unsafe_get s i) in
           if ch >= 48 && ch <= 57 then go (i + 1) ((acc * 10) + (ch - 48))
           else if
-            ch = 95 (* '_' *) || ch = 120 (* 'x' *) || ch = 88 (* 'X' *)
-            || ch = 111 (* 'o' *) || ch = 79 (* 'O' *) || ch = 98 (* 'b' *)
-            || ch = 66 (* 'B' *) || ch = 117 (* 'u' *) || ch = 85 (* 'U' *)
+            ch = 95 (* '_' *) || ch = 120
+            (* 'x' *) || ch = 88 (* 'X' *)
+            || ch = 111 (* 'o' *) || ch = 79
+            (* 'O' *) || ch = 98 (* 'b' *)
+            || ch = 66 (* 'B' *) || ch = 117
+            (* 'u' *) || ch = 85 (* 'U' *)
           then int_of_string_opt s
           else None
       in
@@ -378,7 +383,7 @@ let compile ~keys:kc ~values:vc =
   let is_cf_ow v =
     v >= 0
     && (v = d.v_m1 || v = d.v_reverse || v = d.v_no || v = d.v_false
-       || v = d.v_0)
+      || v = d.v_0)
   in
   let contraflow_row c row =
     if not (has_arrows c) then false
@@ -394,14 +399,15 @@ let compile ~keys:kc ~values:vc =
       and cwro = ref (-1) in
       for j = 0 to len - 1 do
         let k = C.code kc (k0 + j) in
-        if k = d.k_oneway_bicycle then (if !owb < 0 then owb := C.code vc (v0 + j))
+        if k = d.k_oneway_bicycle then (
+          if !owb < 0 then owb := C.code vc (v0 + j))
         else if k = d.k_cycleway then (if !cw < 0 then cw := C.code vc (v0 + j))
-        else if k = d.k_cycleway_left then
-          (if !cwl < 0 then cwl := C.code vc (v0 + j))
-        else if k = d.k_cycleway_right then
-          (if !cwr < 0 then cwr := C.code vc (v0 + j))
-        else if k = d.k_cycleway_left_ow then
-          (if !cwlo < 0 then cwlo := C.code vc (v0 + j))
+        else if k = d.k_cycleway_left then (
+          if !cwl < 0 then cwl := C.code vc (v0 + j))
+        else if k = d.k_cycleway_right then (
+          if !cwr < 0 then cwr := C.code vc (v0 + j))
+        else if k = d.k_cycleway_left_ow then (
+          if !cwlo < 0 then cwlo := C.code vc (v0 + j))
         else if k = d.k_cycleway_right_ow then
           if !cwro < 0 then cwro := C.code vc (v0 + j)
       done;
@@ -449,25 +455,26 @@ let compile ~keys:kc ~values:vc =
       if k = d.k_layer then (if !lv < 0 then lv := C.code vc (v0 + j))
       else if k = d.k_bridge then (if !bv < 0 then bv := C.code vc (v0 + j))
       else if k = d.k_tunnel then (if !tv < 0 then tv := C.code vc (v0 + j))
-      else if want_ow then begin
-        if k = d.k_oneway then (if !ow_v < 0 then ow_v := C.code vc (v0 + j))
+      else if want_ow then
+        begin if k = d.k_oneway then (
+          if !ow_v < 0 then ow_v := C.code vc (v0 + j))
         else if k = d.k_junction then (if !jv < 0 then jv := C.code vc (v0 + j))
         else if k = d.k_highway then (if !hv < 0 then hv := C.code vc (v0 + j))
-        else if want_cf then begin
-          if k = d.k_oneway_bicycle then
-            (if !owb < 0 then owb := C.code vc (v0 + j))
-          else if k = d.k_cycleway then
-            (if !cw < 0 then cw := C.code vc (v0 + j))
-          else if k = d.k_cycleway_left then
-            (if !cwl < 0 then cwl := C.code vc (v0 + j))
-          else if k = d.k_cycleway_right then
-            (if !cwr < 0 then cwr := C.code vc (v0 + j))
-          else if k = d.k_cycleway_left_ow then
-            (if !cwlo < 0 then cwlo := C.code vc (v0 + j))
+        else if want_cf then
+          begin if k = d.k_oneway_bicycle then (
+            if !owb < 0 then owb := C.code vc (v0 + j))
+          else if k = d.k_cycleway then (
+            if !cw < 0 then cw := C.code vc (v0 + j))
+          else if k = d.k_cycleway_left then (
+            if !cwl < 0 then cwl := C.code vc (v0 + j))
+          else if k = d.k_cycleway_right then (
+            if !cwr < 0 then cwr := C.code vc (v0 + j))
+          else if k = d.k_cycleway_left_ow then (
+            if !cwlo < 0 then cwlo := C.code vc (v0 + j))
           else if k = d.k_cycleway_right_ow then
             if !cwro < 0 then cwro := C.code vc (v0 + j)
+          end
         end
-      end
     done;
     let ow =
       if not want_ow then 0

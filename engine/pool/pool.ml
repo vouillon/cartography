@@ -163,7 +163,8 @@ let ensure_workers () =
     Mutex.protect state.idle_lock (fun () ->
         if List.length state.workers <> n then
           state.workers <-
-            List.init n (fun i -> Domain.spawn (fun () -> worker (i land queue_mask))))
+            List.init n (fun i ->
+                Domain.spawn (fun () -> worker (i land queue_mask))))
 
 let wake_workers count =
   if Atomic.get state.idle_workers > 0 then
@@ -462,7 +463,9 @@ let iter ~n f =
           let stop = min n (i0 + step) in
           for i = i0 to stop - 1 do
             let skip =
-              match Atomic.get err with Some (j, _, _) -> i > j | None -> false
+              match Atomic.get err with
+              | Some (j, _, _) -> i > j
+              | None -> false
             in
             if not skip then
               try f i
@@ -495,7 +498,8 @@ let iter ~n f =
       | Some task -> run_task task
       | None ->
           Mutex.lock done_lock;
-          while Atomic.get remaining > 0 && Atomic.get state.pending_tasks = 0
+          while
+            Atomic.get remaining > 0 && Atomic.get state.pending_tasks = 0
           do
             Condition.wait done_cond done_lock
           done;

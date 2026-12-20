@@ -85,7 +85,7 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
   let empty_slices = Array.make (Array.length inputs) None in
   let get k : Slice.any =
     let len = !cur_len in
-    if len = 0 then
+    if len = 0 then (
       match Array.unsafe_get empty_slices k with
       | Some s -> s
       | None ->
@@ -95,7 +95,7 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
               (Slice.of_column (Builder.finish (Builder.create (Rexpr.ty e))))
           in
           Array.unsafe_set empty_slices k (Some s);
-          s
+          s)
     else if Array.length !cur_multi = 0 then
       let (Column.Any c) = Array.unsafe_get !cur_cols k in
       Slice.Any (Slice.of_range c ~pos:!cur_lo ~len)
@@ -1701,7 +1701,9 @@ let parallel_hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs
     (sink : Sink.t) =
   let key_col = List.hd keys in
   let is_string_key =
-    match schema.(key_col).Schema.ty with Type.Any Type.String -> true | _ -> false
+    match schema.(key_col).Schema.ty with
+    | Type.Any Type.String -> true
+    | _ -> false
   in
   if is_string_key || not (Engine_pool.Pool.parallel ()) then
     hash_group_by ~scratch ~batch_size schema keys aggs sink
@@ -1774,10 +1776,7 @@ let parallel_hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs
                   }
                 in
                 let out_sink =
-                  {
-                    Sink.push = (fun b -> ob := b :: !ob);
-                    finish = ignore;
-                  }
+                  { Sink.push = (fun b -> ob := b :: !ob); finish = ignore }
                 in
                 hash_group_by_impl ~partial_only:false ~max_groups:per_part_cap
                   ~on_overflow:ov_sink ~batch_size schema keys aggs out_sink)
@@ -1799,8 +1798,8 @@ let parallel_hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs
       pending := [];
       pending_rows := 0;
       let nb = Array.length batches in
-      if nb > 0 then begin
-        match !sort_fallback with
+      if nb > 0 then
+        begin match !sort_fallback with
         | Some ss ->
             for bi = 0 to nb - 1 do
               ss.push (project_to_partial (Array.unsafe_get batches bi))
@@ -1855,7 +1854,12 @@ let parallel_hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs
                                      col rows))
                               b.columns
                           in
-                          Some { Batch.length = m; columns = cols; selection = None })
+                          Some
+                            {
+                              Batch.length = m;
+                              columns = cols;
+                              selection = None;
+                            })
                 end);
             Engine_pool.Pool.iter ~n:p_count (fun p ->
                 let ps = Array.unsafe_get part_sinks p in
@@ -1872,19 +1876,19 @@ let parallel_hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs
                 ov := []
               done
             end
-      end
+        end
     in
     let macro_rows = max 16_384 (min 65_536 (4096 * d)) in
     let push (b : Batch.t) =
       let n = b.length in
-      if n > 0 then begin
-        match !sort_fallback with
+      if n > 0 then
+        begin match !sort_fallback with
         | Some ss -> ss.push (project_to_partial b)
         | None ->
             pending := b :: !pending;
             pending_rows := !pending_rows + n;
             if !pending_rows >= macro_rows then flush_macro ()
-      end
+        end
     in
     let finish () =
       match !parallel_state with

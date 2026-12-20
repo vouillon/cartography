@@ -37,7 +37,8 @@ type cells = {
   store : Store.t option;
   page_keys : string array;  (** Store keys of manifest pages. *)
   keys : string option array;
-      (** Store keys of chunks (populated from root manifest and loaded pages). *)
+      (** Store keys of chunks (populated from root manifest and loaded pages).
+      *)
   mutable store_hits : int;
   mutable store_bytes : float;
 }
@@ -61,6 +62,7 @@ val open_cells :
 (** Opens a format-7 cell pack's root manifest; nothing is loaded yet. *)
 
 val cells : t -> cells option
+
 val on_page_load : t -> (int list -> unit) -> unit
 (** Registers a callback invoked with newly loaded chunk ids whenever manifest
     index pages finish loading (for {!Offline.register_routing}). *)

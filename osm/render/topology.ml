@@ -288,8 +288,14 @@ let[@inline] is_strictly_convex_4 xs ys =
   let dx3 = x0 - x3 and dy3 = y0 - y3 in
   let lim = 1_000_000_000 in
   if
-    abs dx0 < lim && abs dy0 < lim && abs dx1 < lim && abs dy1 < lim
-    && abs dx2 < lim && abs dy2 < lim && abs dx3 < lim && abs dy3 < lim
+    abs dx0 < lim
+    && abs dy0 < lim
+    && abs dx1 < lim
+    && abs dy1 < lim
+    && abs dx2 < lim
+    && abs dy2 < lim
+    && abs dx3 < lim
+    && abs dy3 < lim
   then
     let c0 = (dx0 * dy1) - (dy0 * dx1) in
     let c1 = (dx1 * dy2) - (dy1 * dx2) in

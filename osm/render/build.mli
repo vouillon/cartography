@@ -32,9 +32,9 @@ val tables_of_db : Db.t -> tables
 
 val route_flags : tables -> int -> int
 (** [route_flags t way_id]: bitmask of active route relations covering [way_id]
-    from [base/rel_tags] + [base/rel_members] (bit 0 = bicycle/mtb route,
-    bit 1 = hiking/foot route; proposed routes excluded). Returns [0] when no
-    base relation tables are available. *)
+    from [base/rel_tags] + [base/rel_members] (bit 0 = bicycle/mtb route, bit 1
+    = hiking/foot route; proposed routes excluded). Returns [0] when no base
+    relation tables are available. *)
 
 (** {1 The queries} *)
 

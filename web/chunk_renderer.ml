@@ -339,11 +339,12 @@ type t = {
   dashed : bool array;
       (** By key: the group has a dashed layer (none with dashes off). *)
   has_offset : bool array;
-      (** By key: the group has an offset stroke layer (none with offsets off). *)
+      (** By key: the group has an offset stroke layer (none with offsets off).
+      *)
   contraflow : bool array;
-      (** By key: the group is a one-way road allowing two-way cycling
-          (bucket bit 8, confirmed by a matching non-contraflow arrows layer
-          for backward compatibility with older manifests). *)
+      (** By key: the group is a one-way road allowing two-way cycling (bucket
+          bit 8, confirmed by a matching non-contraflow arrows layer for
+          backward compatibility with older manifests). *)
   dash_fit : bool;
   mutable dash_ms : float;
   mutable dash_points : int;
@@ -529,7 +530,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     let layers = m.layers in
     let n = Array.length layers in
     let is_tunnel_cls cls =
-      cls >= 0 && cls < Array.length m.classes
+      cls >= 0
+      && cls < Array.length m.classes
       &&
       match m.classes.(cls) with
       | "tunnel_major" | "tunnel_minor" | "tunnel_rail" | "tunnel_water"
@@ -562,7 +564,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
   let mask_words n = (n + 29) / 30 in
   let pass_mask =
     Array.make
-      (max (mask_words (Array.length layered_runs))
+      (max
+         (mask_words (Array.length layered_runs))
          (mask_words (Array.length flat_runs)))
       0
   in
@@ -596,7 +599,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     Array.iter
       (fun (l : Map_manifest.layer) ->
         if
-          l.pass == Arrows && l.bucket land 8 <> 0
+          l.pass == Arrows
+          && l.bucket land 8 <> 0
           && l.bucket lxor 8 < m.buckets
           && has_arrow.((l.cls * m.buckets) + (l.bucket lxor 8))
         then cf.((l.cls * m.buckets) + l.bucket) <- true)
@@ -604,7 +608,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     cf
   in
   (match decoder with
-  | Wasm w -> Tri_wasm.set_masks w ~owner:id ~buckets:m.buckets ~dashed ~has_offset
+  | Wasm w ->
+      Tri_wasm.set_masks w ~owner:id ~buckets:m.buckets ~dashed ~has_offset
   | Direct | Via_bytes -> ());
   {
     id;
@@ -716,7 +721,8 @@ let offset_rings t (xy : Map_pack.float32s) (gs : Map_chunk.group array) =
             let s0 = !i in
             while
               !i <= hi
-              && not (Map_pack.is_break (Bigarray.Array1.unsafe_get xy (2 * !i)))
+              && not
+                   (Map_pack.is_break (Bigarray.Array1.unsafe_get xy (2 * !i)))
             do
               incr i
             done;
@@ -743,8 +749,7 @@ let offset_rings t (xy : Map_pack.float32s) (gs : Map_chunk.group array) =
                     then j
                     else find_next (j + 1)
                   in
-                  let prev = find_prev (s1 - 1)
-                  and next = find_next (s0 + 1) in
+                  let prev = find_prev (s1 - 1) and next = find_next (s0 + 1) in
                   if prev >= 0 && next >= 0 then Some (prev, next) else None
                 end
                 else None
@@ -811,7 +816,8 @@ let offset_rings t (xy : Map_pack.float32s) (gs : Map_chunk.group array) =
     let copy_pt dst src =
       Bigarray.Array1.unsafe_set out (2 * dst)
         (Bigarray.Array1.unsafe_get xy (2 * src));
-      Bigarray.Array1.unsafe_set out ((2 * dst) + 1)
+      Bigarray.Array1.unsafe_set out
+        ((2 * dst) + 1)
         (Bigarray.Array1.unsafe_get xy ((2 * src) + 1))
     in
     List.iter
@@ -1165,8 +1171,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
   end
   else t.last_check_ms <- 0.;
   let has_elements = Option.is_some elements in
-  let layered_mask =
-    run_mask m m.layers t.layered_runs has_elements groups_arr
+  let layered_mask = run_mask m m.layers t.layered_runs has_elements groups_arr
   and flat_mask =
     run_mask m t.flat_layers t.flat_runs has_elements groups_arr
   in
@@ -1228,7 +1233,6 @@ let free t c =
    2.625: an arrow). 3.5 until December 17, 2026, when the head was 1.5 wider than the
    road. *)
 let arrow_min_px ~dpr = if dpr >=. 2. then 4. else 5.
-
 let cov_white : Map_pack.colour = { r = 1.; g = 1.; b = 1.; a = 1. }
 
 let ensure_cov t bw bh =
@@ -1246,8 +1250,10 @@ let ensure_cov t bw bh =
       let tex = gl##createTexture in
       gl##activeTexture gl##._TEXTURE0;
       gl##bindTexture gl##._TEXTURE_2D_ tex;
-      gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_MIN_FILTER_ gl##._NEAREST;
-      gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_MAG_FILTER_ gl##._NEAREST;
+      gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_MIN_FILTER_
+        gl##._NEAREST;
+      gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_MAG_FILTER_
+        gl##._NEAREST;
       gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_WRAP_S_
         gl##._CLAMP_TO_EDGE_;
       gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_WRAP_T_
@@ -1414,7 +1420,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     else (t.flat_layers, t.flat_runs)
   in
   let is_tunnel_cls cls =
-    cls >= 0 && cls < Array.length m.classes
+    cls >= 0
+    && cls < Array.length m.classes
     &&
     match m.classes.(cls) with
     | "tunnel_major" | "tunnel_minor" | "tunnel_rail" | "tunnel_water"
@@ -1423,7 +1430,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     | _ -> false
   in
   let is_rail_cls cls =
-    cls >= 0 && cls < Array.length m.classes
+    cls >= 0
+    && cls < Array.length m.classes
     &&
     match m.classes.(cls) with
     | "rail" | "rail_service" | "tram" | "subway" -> true
@@ -1440,7 +1448,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     if l.pass == Arrows then Some (100. *. cam.dpr, cam.dpr) else None
   in
   let double_arrows (l : Map_manifest.layer) =
-    l.pass == Arrows && t.theme == Map_theme.Cycling
+    l.pass == Arrows
+    && t.theme == Map_theme.Cycling
     && t.contraflow.((l.cls * m.buckets) + l.bucket)
   in
   let arrows_drawn (l : Map_manifest.layer) =
@@ -1480,7 +1489,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                 let first_layer, _ = runs.(r) in
                 let l = layers.(first_layer) in
                 if
-                  l.kind == Triangles && Option.is_none l.paint.pattern
+                  l.kind == Triangles
+                  && Option.is_none l.paint.pattern
                   && accept l
                   && cam.zoom >=. l.paint.min_zoom
                   && l.paint.colour.a >=. 1.
@@ -1519,7 +1529,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   let inj = Js.Unsafe.inject in
                   ignore
                     (Js.Unsafe.meth_call gl "uniform4fv"
-                       [| inj md.m_colours; inj md.colours; inj 0; inj (4 * len) |]
+                       [|
+                         inj md.m_colours; inj md.colours; inj 0; inj (4 * len);
+                       |]
                       : Js.Unsafe.any);
                   ignore
                     (Js.Unsafe.meth_call gl "uniform1fv"
@@ -1621,7 +1633,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           gl##depthMask Js._false
         end;
         let is_water_fill (l : Map_manifest.layer) =
-          l.kind == Triangles && l.pass == Fill && Option.is_none l.paint.pattern
+          l.kind == Triangles && l.pass == Fill
+          && Option.is_none l.paint.pattern
           && l.cls >= 0
           && l.cls < Array.length m.classes
           &&
@@ -1641,7 +1654,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
         let draw_water_depth () =
           if
             t.shadows && t.depth && first_water_r >= 0 && cam.zoom >=. 13.5
-            && n_opaque > 0 && List.memq Map_pack.Triangles t.kinds
+            && n_opaque > 0
+            && List.memq Map_pack.Triangles t.kinds
           then begin
             let draw_rim ~dx ~dy col =
               let used = ref false in
@@ -1740,15 +1754,13 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     { r = 0.42; g = 0.66; b = 0.86; a = 0.16 *. gfade }
                 | _ -> { r = 0.96; g = 0.99; b = 1.0; a = 0.36 *. gfade }
               in
-              draw_rim
-                ~dx:(-.gshift *. 0.85 /. ppu)
-                ~dy:(-.gshift /. ppu)
-                gcol
+              draw_rim ~dx:(-.gshift *. 0.85 /. ppu) ~dy:(-.gshift /. ppu) gcol
             end
           end
         in
         let is_building_fill (l : Map_manifest.layer) =
-          l.kind == Triangles && l.pass == Fill && Option.is_none l.paint.pattern
+          l.kind == Triangles && l.pass == Fill
+          && Option.is_none l.paint.pattern
           && l.cls >= 0
           && l.cls < Array.length m.classes
           &&
@@ -1792,15 +1804,17 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               if pass_mask.(w_idx) land bit <> 0 then begin
                 let fl, _ = runs.(r) in
                 let l = layers.(fl) in
-                if is_building_fill l && accept l && cam.zoom >=. l.paint.min_zoom
+                if
+                  is_building_fill l && accept l
+                  && cam.zoom >=. l.paint.min_zoom
                 then begin
                   let key = (l.cls * m.buckets) + l.bucket in
                   List.iter
                     (fun c ->
                       if (chunk_mask c).(w_idx) land bit <> 0 then
                         match (c.groups.(key), c.elements) with
-                        | Some gr, Some (buf, ty, size)
-                          when gr.index_count > 0 ->
+                        | Some gr, Some (buf, ty, size) when gr.index_count > 0
+                          ->
                             let cx, cy = centre c in
                             let sx = cx -. dx and sy = cy +. dy in
                             if
@@ -1941,8 +1955,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             if
               accept l
               && cam.zoom >=. l.paint.min_zoom
-              && l.paint.colour.a >. 0.
-              && List.memq l.kind t.kinds
+              && l.paint.colour.a >. 0. && List.memq l.kind t.kinds
               && (t.casing || l.pass != Casing)
               && arrows_drawn l
               (* An ornament is drawn dashed or not at all (dash=0); a pattern layer
@@ -1974,8 +1987,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               | Triangles ->
                   if
                     not
-                      (n_opaque > 0 && Option.is_none l.paint.pattern
-                     && colour.a >=. 1.)
+                      (n_opaque > 0
+                      && Option.is_none l.paint.pattern
+                      && colour.a >=. 1.)
                   then begin
                     let first = ref true in
                     List.iter
@@ -1996,8 +2010,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                   | None ->
                                       use `Fill;
                                       if !first then begin
-                                        Line_program.set_colour gl
-                                          t.fp.f_colour colour;
+                                        Line_program.set_colour gl t.fp.f_colour
+                                          colour;
                                         gl##uniform1f t.fp.f_depth (Js.float z)
                                       end;
                                       t.fp
@@ -2016,8 +2030,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                 gl##uniform2f fp.f_centre (Js.float cx)
                                   (Js.float cy);
                                 gl##drawElements gl##._TRIANGLES gr.index_count
-                                  ty
-                                  (size * gr.index_first);
+                                  ty (size * gr.index_first);
                                 incr calls;
                                 triangles := !triangles + (gr.index_count / 3)
                               end
@@ -2032,7 +2045,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   (* Translucent strokes (e.g. protected_area, fading strokes): accumulate
                      union SDF coverage in an R8 FBO with gl.MAX so overlapping segments
                      and vertex joins never stack alpha, then composite once at [z]. *)
-                  let translucent = colour.a <. 0.999 && not (double_arrows l) in
+                  let translucent =
+                    colour.a <. 0.999 && not (double_arrows l)
+                  in
                   let cov_ct = ref None in
                   let begin_cov () =
                     if translucent && Option.is_none !cov_ct then
@@ -2050,9 +2065,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   in
                   let seg_colour () =
                     if Option.is_some !cov_ct then cov_white else colour
-                  and seg_depth () =
-                    if Option.is_some !cov_ct then 0. else z
-                  in
+                  and seg_depth () = if Option.is_some !cov_ct then 0. else z in
                   (* Beside the line (a cycle lane at a road's edge): device pixels to
                      its left. *)
                   let offset =
@@ -2161,8 +2174,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                         b = 0.07;
                         a =
                           (match t.theme with
-                          | Map_theme.Dark -> 0.44
-                          | _ -> 0.24)
+                            | Map_theme.Dark -> 0.44
+                            | _ -> 0.24)
                           *. fade;
                       }
                     in
@@ -2238,8 +2251,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   end;
                   let is_tunnel_portal =
                     t.shadows && cam.zoom >=. 15.0 && Option.is_none offset
-                    && l.pass == Casing
-                    && l.cls >= 0
+                    && l.pass == Casing && l.cls >= 0
                     && l.cls < Array.length m.classes
                     &&
                     match m.classes.(l.cls) with
@@ -2254,8 +2266,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                         and vx1 = cx +. hw_pad
                         and vy0 = cy -. hh_pad
                         and vy1 = cy +. hh_pad in
-                        if first_layer = last then begin
-                          match c.groups.(key) with
+                        if first_layer = last then
+                          begin match c.groups.(key) with
                           | Some gr
                             when gr.point_count > 1 && gr.max_x >=. vx0
                                  && gr.min_x <=. vx1 && gr.max_y >=. vy0
@@ -2289,7 +2301,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                   incr calls;
                                   segments := !segments + gr.point_count - 1)
                           | _ -> ()
-                        end
+                          end
                         else begin
                           (* The ranges of points to draw: the run's visible groups,
                              adjacent ones coalesced. *)

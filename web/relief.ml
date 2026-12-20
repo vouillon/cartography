@@ -457,33 +457,33 @@ let visible l frame (cam : Camera.t) ~on_change =
   if cam.width <=. 0. || cam.height <=. 0. || cam.dpr <=. 0. then ([], true)
   else
     let lo, hi = Dem_stack.levels l.source in
-  let rec select z =
-    if z < lo then ([], true)
-    else
-      let _, _, (left, right), (top, bottom) = geometry frame cam z in
-      if left >= right || top >= bottom then ([], true)
+    let rec select z =
+      if z < lo then ([], true)
       else
-        match
-          Dem_stack.window l.source z left top right bottom ~capacity:l.capacity
-            ~on_change
-        with
-        | Too_many -> select (z - 1)
-        | Ready hits -> (hits, true)
-        | Pending ->
-            let pending = ref [] in
-            for y = top to bottom - 1 do
-              for x = left to right - 1 do
-                let index =
-                  Option.value ~default:(-1) (Dem_stack.find l.source z x y)
-                in
-                pending :=
-                  { Dem_stack.z; x; y; level = z; index; blend = None }
-                  :: !pending
-              done
-            done;
-            (!pending, false)
-  in
-  select (max lo (min hi (int_of_float cam.zoom)))
+        let _, _, (left, right), (top, bottom) = geometry frame cam z in
+        if left >= right || top >= bottom then ([], true)
+        else
+          match
+            Dem_stack.window l.source z left top right bottom
+              ~capacity:l.capacity ~on_change
+          with
+          | Too_many -> select (z - 1)
+          | Ready hits -> (hits, true)
+          | Pending ->
+              let pending = ref [] in
+              for y = top to bottom - 1 do
+                for x = left to right - 1 do
+                  let index =
+                    Option.value ~default:(-1) (Dem_stack.find l.source z x y)
+                  in
+                  pending :=
+                    { Dem_stack.z; x; y; level = z; index; blend = None }
+                    :: !pending
+                done
+              done;
+              (!pending, false)
+    in
+    select (max lo (min hi (int_of_float cam.zoom)))
 
 let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
   let slot =
@@ -591,9 +591,7 @@ let update t frame cam =
   match t.state with
   | Loading | Empty -> ()
   | Loaded l ->
-      if
-        t.settled
-        && Option.fold ~none:false ~some:(same_view cam) l.last_view
+      if t.settled && Option.fold ~none:false ~some:(same_view cam) l.last_view
       then ()
       else begin
         let on_window () =
@@ -657,7 +655,8 @@ let update t frame cam =
                     t.on_change ()))
                (Js.float delay)));
         if ready && cam.zoom >=. 9. then prepare_labels t l;
-        l.last_view <- (if t.settled then Some { cam with cx = cam.cx } else None)
+        l.last_view <-
+          (if t.settled then Some { cam with cx = cam.cx } else None)
       end
 
 let resolve l (tile : Dem_stack.tile) =
@@ -690,8 +689,8 @@ let same_blend (a : Dem_stack.blend) (b : Dem_stack.blend) =
   && a.scale =. b.scale
 
 let same_tile (a : Dem_stack.tile) (b : Dem_stack.tile) =
-  a.z = b.z && a.x = b.x && a.y = b.y && a.level = b.level
-  && a.index = b.index && Option.equal same_blend a.blend b.blend
+  a.z = b.z && a.x = b.x && a.y = b.y && a.level = b.level && a.index = b.index
+  && Option.equal same_blend a.blend b.blend
 
 let same_tiles a b = List.equal same_tile a b
 
@@ -789,9 +788,7 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
                         && (corrected || not blended)
                       then
                         let y = y0 -. (cell *. get (i + 1)) in
-                        let merc_y =
-                          (y +. frame.origin_y) /. Mercator.radius
-                        in
+                        let merc_y = (y +. frame.origin_y) /. Mercator.radius in
                         let world_slope =
                           grad_per_texel /. cell *. Float.cosh merc_y
                         in
@@ -799,10 +796,8 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
                           let x = x0 +. (cell *. get i) in
                           (* A stable order independent of the worker and the pan direction. *)
                           let priority =
-                            ax * 73856093
-                            lxor (ay * 19349663)
-                            lxor (k * 83492791)
-                            land 0xffffff
+                            ax * 73856093 lxor (ay * 19349663)
+                            lxor (k * 83492791) land 0xffffff
                           in
                           labels :=
                             {
@@ -981,30 +976,30 @@ let draw t frame (cam : Camera.t) =
                   gl##uniform4f l.step_split (Js.float min_hi) (Js.float min_lo)
                     (Js.float maj_hi) (Js.float maj_lo));
                 gl##uniform1i l.slot r.slot;
-              let edges =
-                match tile.blend with
-                | Some b when z = tile.level -> (
-                    match status l b.parent with
-                    | Resident parent ->
-                        gl##uniform1f l.width (Js.float (blend_width b));
-                        gl##uniform3f l.parent_uv (Js.float b.u) (Js.float b.v)
-                          (Js.float b.scale);
-                        gl##uniform1i l.parent_slot parent.slot;
-                        gl##uniform2f l.parent_height
-                          (Js.float (parent.base -. r.base))
-                          (Js.float parent.step);
-                        Lru.touch l.lru b.parent;
-                        l.blended <- l.blended + 1;
-                        b.mask
-                    | _ -> 0)
-                | _ -> 0
-              in
-              gl##uniform1i l.edges edges;
-              gl##drawArrays gl##._TRIANGLE_STRIP_ 0 4;
-              incr calls)
-        l.visible;
-      !calls
-  | _ -> 0
+                let edges =
+                  match tile.blend with
+                  | Some b when z = tile.level -> (
+                      match status l b.parent with
+                      | Resident parent ->
+                          gl##uniform1f l.width (Js.float (blend_width b));
+                          gl##uniform3f l.parent_uv (Js.float b.u)
+                            (Js.float b.v) (Js.float b.scale);
+                          gl##uniform1i l.parent_slot parent.slot;
+                          gl##uniform2f l.parent_height
+                            (Js.float (parent.base -. r.base))
+                            (Js.float parent.step);
+                          Lru.touch l.lru b.parent;
+                          l.blended <- l.blended + 1;
+                          b.mask
+                      | _ -> 0)
+                  | _ -> 0
+                in
+                gl##uniform1i l.edges edges;
+                gl##drawArrays gl##._TRIANGLE_STRIP_ 0 4;
+                incr calls)
+          l.visible;
+        !calls
+    | _ -> 0
 
 let stats t ~labels =
   let resident, evictions, visible, fallbacks =

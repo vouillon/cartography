@@ -11,7 +11,8 @@
 exception Format_error of string
 
 val encode : int array -> string
-(** Values must be in [0 .. 2{^32} - 1]. @raise Invalid_argument otherwise *)
+(** Values must be in [0 .. 2{^32} - 1].
+    @raise Invalid_argument otherwise *)
 
 val encode_len : int array -> int -> string
 (** Like {!encode}, encoding [values.(0 .. len - 1)]. *)
@@ -38,8 +39,8 @@ val decode_zigzag : string -> count:int -> int array
 (** {!decode} then {!unzigzag32}: signed values. *)
 
 val zigzag32 : int -> int
-(** A signed 32-bit value to [0 .. 2{^32} - 1]. @raise Invalid_argument outside the
-    [i32] range *)
+(** A signed 32-bit value to [0 .. 2{^32} - 1].
+    @raise Invalid_argument outside the [i32] range *)
 
 val unzigzag32 : int -> int
 
@@ -51,7 +52,8 @@ val get_uleb128 : string -> pos:int ref -> int64
     Truncated or overlong: {!Format_error}. *)
 
 val put_uleb_int : Buffer.t -> int -> unit
-(** A non-negative [int]. @raise Invalid_argument on a negative value *)
+(** A non-negative [int].
+    @raise Invalid_argument on a negative value *)
 
 val get_uleb_int : string -> pos:int ref -> int
 (** {!get_uleb128}, a value above [max_int] refused ({!Format_error}). *)
@@ -88,7 +90,8 @@ val encode_multi_parts_len : (int * int) array -> int -> string
 (** Like {!encode_multi_parts}, encoding [entries.(0 .. len - 1)]. *)
 
 val encode_multi_parts_flat : int array -> int array -> int -> string
-(** Like {!encode_multi_parts_len}, taking parallel [feature] and [extra] arrays. *)
+(** Like {!encode_multi_parts_len}, taking parallel [feature] and [extra]
+    arrays. *)
 
 val decode_multi_parts : string -> (int * int) array
 (** The entries, in order; checks that indices increase and extras are positive

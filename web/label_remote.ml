@@ -182,7 +182,9 @@ let read t e =
           max_angle = g 12;
           offset = (match style with Some s -> s.offset_px | None -> 0.);
           shield =
-            (match style with Some s -> Option.is_some s.shield | None -> false);
+            (match style with
+            | Some s -> Option.is_some s.shield
+            | None -> false);
           icon = g 13;
           xs;
           ys;
@@ -721,7 +723,8 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
           Js.Unsafe.set t.worker (Js.string "onerror")
             (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
                  give_up t (message ev)));
-          Js.Unsafe.set t.worker (Js.string "onmessageerror")
+          Js.Unsafe.set t.worker
+            (Js.string "onmessageerror")
             (Js.wrap_callback (fun _ -> give_up t "message error"));
           (* Ready before {!create}: started at once. *)
           if not (Float.is_nan p.ready_at) then init ()));

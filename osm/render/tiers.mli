@@ -56,10 +56,10 @@
     {b Joined lines} ({!Line_merge}) are cut first, in a tier with a finite
     [chain_px] (the last: 256 pixels at zoom 16, 611 m), at their ways'
     junctions into runs no larger than that (or than their largest way), each a
-    feature named by its smallest way; bridges and the lines of
-    classes with a stroke beside them ({!Layering.beside}) are left whole ({!Line_merge.runs}). The coarse tiers
-    keep the whole chains. A run larger than [grid_px] is then shattered like
-    any line.
+    feature named by its smallest way; bridges and the lines of classes with a
+    stroke beside them ({!Layering.beside}) are left whole ({!Line_merge.runs}).
+    The coarse tiers keep the whole chains. A run larger than [grid_px] is then
+    shattered like any line.
 
     {b Layering}: see {!Layering}; the bucket is a column.
 
@@ -501,9 +501,9 @@ val query :
   Build.tables ->
   tier ->
   Q.t * (unit -> stats)
-(** The sorted tier query of {!build} (without materialising [render/tier<index>]
-    to disk), together with a function that finalises the per-tier statistics
-    once the query has been consumed. *)
+(** The sorted tier query of {!build} (without materialising
+    [render/tier<index>] to disk), together with a function that finalises the
+    per-tier statistics once the query has been consumed. *)
 
 val build :
   ?coarse_polygons:Table.t ->

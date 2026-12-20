@@ -96,11 +96,11 @@ val materialize_split :
   Db.t ->
   Build.tables ->
   (Table.t * Table.t * Table.t) * stats
-(** Writes [render/labels_coarse] ([cls <> housenumber && min_zoom <
-    coarse_max_zoom]), [render/labels_main] ([cls <> housenumber], exact
-    original order) and [render/labels_hn] ([cls = housenumber]) in a single
-    pass so label tiers scan only their relevant subset with bit-identical row
-    order. *)
+(** Writes [render/labels_coarse]
+    ([cls <> housenumber && min_zoom < coarse_max_zoom]), [render/labels_main]
+    ([cls <> housenumber], exact original order) and [render/labels_hn]
+    ([cls = housenumber]) in a single pass so label tiers scan only their
+    relevant subset with bit-identical row order. *)
 
 val query :
   ?where:bool Engine.E.t ->
@@ -160,8 +160,9 @@ val area_anchor_views :
   Engine.Slice.Int_list.view ->
   int ->
   (int * int * float) option
-(** Like {!area_anchor}, reading row [row] directly from {!Engine.Slice.Int_list}
-    views into per-domain scratch buffers without allocating intermediate arrays. *)
+(** Like {!area_anchor}, reading row [row] directly from
+    {!Engine.Slice.Int_list} views into per-domain scratch buffers without
+    allocating intermediate arrays. *)
 
 val margin : float
 val in_tier : Tiers.tier -> min_zoom:float -> max_zoom:float -> bool

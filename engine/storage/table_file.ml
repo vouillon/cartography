@@ -277,7 +277,7 @@ let stage_slice w (cols : Column.any array) ~pos ~len =
       if Array.length cols = 0 then 0
       else match cols.(0) with Column.Any c -> Column.length c
     in
-    if total = 0 then 0 else (cols_bytes cols * len) / total
+    if total = 0 then 0 else cols_bytes cols * len / total
   in
   if slice_bytes > 0 then begin
     w.on_reserve slice_bytes;
@@ -355,7 +355,10 @@ let add w (cols : Column.any array) =
   (match w.check with
   | None -> ()
   | Some chk ->
-      if n >= 2048 && Order_check.can_parallel chk && Engine_pool.Pool.parallel ()
+      if
+        n >= 2048
+        && Order_check.can_parallel chk
+        && Engine_pool.Pool.parallel ()
       then begin
         let thunk = Order_check.prepare_chunk chk cols in
         Queue.push (Engine_pool.Pool.async_urgent thunk) w.pending_checks;
@@ -481,7 +484,6 @@ let read_column t i j =
   Column.Any (Column_file.read t.files.(j) ty ~dict:t.dict i)
 
 let advise_column t i j = Column_file.advise_willneed t.files.(j) i
-
 let zone t i j = Column_file.zone t.files.(j) i
 let read t i = Array.init (Array.length t.files) (read_column t i)
 let release t = Array.iter Column_file.release t.files

@@ -46,10 +46,11 @@ val can_defer_intern : dst:t -> src:t -> bool
     [dst.lock]. *)
 
 val pre_intern : dst:t -> src:t -> unit
-(** Lock-free parallel pre-interning: probes [src]'s strings against [dst]'s latest
-    frozen hot-prefix snapshot and populates hits in [src]'s cached remap table without
-    acquiring [dst.lock] or modifying [dst]. Misses remain [-1] and are resolved in exact
-    order by {!intern_codes}. Caller must hold exclusive ownership of [src]. *)
+(** Lock-free parallel pre-interning: probes [src]'s strings against [dst]'s
+    latest frozen hot-prefix snapshot and populates hits in [src]'s cached remap
+    table without acquiring [dst.lock] or modifying [dst]. Misses remain [-1]
+    and are resolved in exact order by {!intern_codes}. Caller must hold
+    exclusive ownership of [src]. *)
 
 val intern_codes :
   dst:t ->
@@ -60,9 +61,10 @@ val intern_codes :
   ?validity:Engine_buffer.uint8s ->
   unit ->
   unit
-(** Interns every distinct string referenced by [src_codes] in [[pos, pos + len)] into
-    [dst] in exact first-seen order and caches the resulting code map on [src] so later
-    {!remap_codes} calls translate codes lock-free in parallel. *)
+(** Interns every distinct string referenced by [src_codes] in
+    [\[pos, pos + len)] into [dst] in exact first-seen order and caches the
+    resulting code map on [src] so later {!remap_codes} calls translate codes
+    lock-free in parallel. *)
 
 val remap_codes :
   dst:t ->
@@ -165,9 +167,9 @@ val check_sorted_i64 :
   len:int ->
   strict:bool ->
   int
-(** Checks that [(x0, dict[codes])] is sorted (and strictly increasing when [strict])
-    over [[pos, pos + len)]. Returns [0] if valid, [+i] for an order violation at [i],
-    or [-i] for a duplicate at [i]. *)
+(** Checks that [(x0, dict[codes])] is sorted (and strictly increasing when
+    [strict]) over [\[pos, pos + len)]. Returns [0] if valid, [+i] for an order
+    violation at [i], or [-i] for a duplicate at [i]. *)
 
 val check_sorted_i32 :
   Engine_buffer.int32s ->

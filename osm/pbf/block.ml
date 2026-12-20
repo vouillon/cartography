@@ -554,7 +554,8 @@ let fill_ways s f (way_buf : int64s) n_ways stats =
       A.unsafe_set ways.ref_offsets i (Int32.of_int f.way_ref);
       f.way_ref <-
         f.way_ref
-        + delta_zigzag_range s ~pos:r_pos ~len:r_len ways.refs ~dst_pos:f.way_ref;
+        + delta_zigzag_range s ~pos:r_pos ~len:r_len ways.refs
+            ~dst_pos:f.way_ref;
       f.way_tag <-
         f.way_tag
         + fill_tags_range s f ways.tags i f.way_tag ~k_pos ~k_len ~v_pos ~v_len

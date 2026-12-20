@@ -402,8 +402,7 @@ module Builder = struct
 
   let empty_i32 = B.create B.int32 0
   let empty_i64 = B.create B.int64 0
-  let[@inline always] fits_i32 v =
-    ((v + 0x8000_0000) land lnot 0xffff_ffff) = 0
+  let[@inline always] fits_i32 v = (v + 0x8000_0000) land lnot 0xffff_ffff = 0
 
   type int_store = {
     mutable is32 : bool;
@@ -442,13 +441,14 @@ module Builder = struct
     let cap = max needed (max s.init_cap (max 16 (2 * len))) in
     let b64 = B.create B.int64 cap in
     let b32 = s.buf32 in
-    if len > 0 then begin
-      if len > 8 then K.widen_i32_to_i64 ~src:b32 ~pos:0 ~dst:b64 ~dpos:0 ~len
+    if len > 0 then
+      begin if len > 8 then
+        K.widen_i32_to_i64 ~src:b32 ~pos:0 ~dst:b64 ~dpos:0 ~len
       else
         for i = 0 to len - 1 do
           A.unsafe_set b64 i (Int64.of_int32 (A.unsafe_get b32 i))
         done
-    end;
+      end;
     if s.cap32 > 0 then ignore (B.try_destroy b32 : bool);
     s.is32 <- false;
     s.buf64 <- b64;
@@ -780,8 +780,8 @@ module Builder = struct
         A.unsafe_set s.offsets (n + 1) (Int64.of_int s.values.length));
     b.length <- n + 1
 
-  let[@inline never] add_int_subarray_slow (b : int list t)
-      (s : int list_store) (arr : int array) (pos : int) (len : int) =
+  let[@inline never] add_int_subarray_slow (b : int list t) (s : int list_store)
+      (arr : int array) (pos : int) (len : int) =
     if pos < 0 || len < 0 || pos + len > Array.length arr then
       invalid_arg "Column.Builder.add_int_subarray";
     if b.has_null then reserve_valid b;
@@ -842,16 +842,22 @@ module Builder = struct
   let add_int_subarray (b : int list t) (arr : int array) ~pos ~len =
     let n = b.length in
     let (Lists s) = b.store in
-    if len = 0 then begin
-      if (not b.has_null) && n + 1 < s.ocap && pos >= 0 && pos <= Array.length arr
+    if len = 0 then
+      begin if
+        (not b.has_null)
+        && n + 1 < s.ocap
+        && pos >= 0
+        && pos <= Array.length arr
       then begin
         A.unsafe_set s.offsets (n + 1) (Int64.of_int s.values.length);
         b.length <- n + 1
       end
       else add_int_subarray_slow b s arr pos 0
-    end
+      end
     else if
-      (not b.has_null) && n + 1 < s.ocap && pos >= 0 && len > 0
+      (not b.has_null)
+      && n + 1 < s.ocap
+      && pos >= 0 && len > 0
       && pos + len <= Array.length arr
     then begin
       let (Ints vs) = s.values.store in
@@ -871,7 +877,7 @@ module Builder = struct
         else if len = 2 then begin
           let x0 = Array.unsafe_get arr pos
           and x1 = Array.unsafe_get arr (pos + 1) in
-          if (((x0 + 0x80000000) lor (x1 + 0x80000000)) land lnot 0xffffffff) = 0
+          if (x0 + 0x80000000) lor (x1 + 0x80000000) land lnot 0xffffffff = 0
           then begin
             A.unsafe_set buf32 base (Int32.of_int x0);
             A.unsafe_set buf32 (base + 1) (Int32.of_int x1);
@@ -886,8 +892,8 @@ module Builder = struct
           and x1 = Array.unsafe_get arr (pos + 1)
           and x2 = Array.unsafe_get arr (pos + 2) in
           if
-            (((x0 + 0x80000000) lor (x1 + 0x80000000) lor (x2 + 0x80000000))
-            land lnot 0xffffffff)
+            (x0 + 0x80000000) lor (x1 + 0x80000000) lor (x2 + 0x80000000)
+            land lnot 0xffffffff
             = 0
           then begin
             A.unsafe_set buf32 base (Int32.of_int x0);
@@ -905,9 +911,8 @@ module Builder = struct
           and x2 = Array.unsafe_get arr (pos + 2)
           and x3 = Array.unsafe_get arr (pos + 3) in
           if
-            (((x0 + 0x80000000) lor (x1 + 0x80000000) lor (x2 + 0x80000000)
-             lor (x3 + 0x80000000))
-            land lnot 0xffffffff)
+            (x0 + 0x80000000) lor (x1 + 0x80000000) lor (x2 + 0x80000000)
+            lor (x3 + 0x80000000) land lnot 0xffffffff
             = 0
           then begin
             A.unsafe_set buf32 base (Int32.of_int x0);
@@ -927,9 +932,8 @@ module Builder = struct
           and x3 = Array.unsafe_get arr (pos + 3)
           and x4 = Array.unsafe_get arr (pos + 4) in
           if
-            (((x0 + 0x80000000) lor (x1 + 0x80000000) lor (x2 + 0x80000000)
-             lor (x3 + 0x80000000) lor (x4 + 0x80000000))
-            land lnot 0xffffffff)
+            (x0 + 0x80000000) lor (x1 + 0x80000000) lor (x2 + 0x80000000)
+            lor (x3 + 0x80000000) lor (x4 + 0x80000000) land lnot 0xffffffff
             = 0
           then begin
             A.unsafe_set buf32 base (Int32.of_int x0);

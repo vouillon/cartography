@@ -455,7 +455,6 @@ module Record : sig
   val set_bool : t -> bool E.t -> bool -> unit
   val set_float : t -> float E.t -> float -> unit
   val set_string : t -> string E.t -> string -> unit
-
   val set_int_array : t -> int list E.t -> int array -> unit
 
   val set_int_subarray : t -> int list E.t -> int array -> int -> int -> unit
@@ -1172,6 +1171,6 @@ module Db : sig
   (** Strings and bytes on disk of the database dictionary. *)
 
   val pre_intern : t -> Column.dictionary -> unit
-  (** Lock-free parallel pre-interning of an exclusively-owned dictionary against the
-      database dictionary's frozen hot-prefix snapshot. *)
+  (** Lock-free parallel pre-interning of an exclusively-owned dictionary
+      against the database dictionary's frozen hot-prefix snapshot. *)
 end

@@ -26,7 +26,8 @@ open Engine
 (** {1 Intermediate stages} *)
 
 module Way_endpoints : sig
-  (** The first and last node references of every way. Sorted by [way], unique. *)
+  (** The first and last node references of every way. Sorted by [way], unique.
+  *)
 
   val path : string
   val def : Table.def
@@ -63,7 +64,8 @@ end
 
 module Ways : sig
   (** The ways that are features (a significant tag), with their stored tags and
-      what they are (geometry stays in {!Way_shapes}). Sorted by [way], unique. *)
+      what they are (geometry stays in {!Way_shapes}). Sorted by [way], unique.
+  *)
 
   val path : string
   val def : Table.def

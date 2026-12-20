@@ -650,10 +650,22 @@ let to_bytes t =
                               (if s.uppercase then 1 else 0)
                               lor if Option.is_some s.shield then 2 else 0
                             in
-                            let fr, fg, fb, fa, br, bg, bb, ba, bw, px, py, rad =
+                            let fr, fg, fb, fa, br, bg, bb, ba, bw, px, py, rad
+                                =
                               match s.shield with
                               | None ->
-                                  (0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.)
+                                  ( 0.,
+                                    0.,
+                                    0.,
+                                    0.,
+                                    0.,
+                                    0.,
+                                    0.,
+                                    0.,
+                                    0.,
+                                    0.,
+                                    0.,
+                                    0. )
                               | Some sh ->
                                   ( sh.fill.r,
                                     sh.fill.g,
@@ -1525,8 +1537,7 @@ let read src =
           let within lo hi x = Float.is_finite x && x >=. lo && x <=. hi in
           if
             not
-              (within 0. 64. tracking_px
-              && wrap_chars >= 0 && wrap_chars <= 256
+              (within 0. 64. tracking_px && wrap_chars >= 0 && wrap_chars <= 256
               && within (-64.) 64. offset_px)
           then fail "label_style_ext class %d: tracking/wrap/offset" i;
           let shield =

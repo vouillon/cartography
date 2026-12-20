@@ -903,7 +903,8 @@ let acquire sh c =
       | Empty -> (
           slot.state <- Loading;
           Mutex.unlock sh.lock;
-          if c + 1 < Array.length sh.slots then Store.advise_chunk sh.store (c + 1);
+          if c + 1 < Array.length sh.slots then
+            Store.advise_chunk sh.store (c + 1);
           match Store.read sh.store c with
           | cols ->
               let bytes = Store.columns_bytes cols in
@@ -1150,7 +1151,8 @@ let lookup_prepare ?out_right kind right_key (chunks : Column.any array array) =
   in
   { index; gather_right }
 
-let lookup_sink ?out_left { index; gather_right } kind left_key (sink : Sink.t) =
+let lookup_sink ?out_left { index; gather_right } kind left_key (sink : Sink.t)
+    =
   let project_left =
     match out_left with
     | None -> Fun.id
@@ -1201,7 +1203,8 @@ let lookup_sink ?out_left { index; gather_right } kind left_key (sink : Sink.t) 
                 if Bool.equal (Int32.to_int (A.unsafe_get m i) >= 0) semi then
                   Ivec.push lrows i
               done;
-              push_selection sink { b with columns = project_left b.columns }
+              push_selection sink
+                { b with columns = project_left b.columns }
                 lrows
           | Logical.Left ->
               Ivec.clear rrows;
@@ -1287,7 +1290,8 @@ let lookup_sink ?out_left { index; gather_right } kind left_key (sink : Sink.t) 
                 if Bool.equal (Int32.to_int (A.unsafe_get m k) >= 0) semi then
                   Ivec.push lrows (Int32.to_int (A.unsafe_get sel k))
               done;
-              push_selection sink { b with columns = project_left b.columns }
+              push_selection sink
+                { b with columns = project_left b.columns }
                 lrows
           | Logical.Inner | Logical.Left ->
               Ivec.clear lrows;
@@ -1460,7 +1464,8 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
         if chunks > 0 && chunk_lens.(0) > 0 then begin
           let c0 = Store.read build 0 in
           let b =
-            max 1 ((Store.columns_bytes c0 + chunk_lens.(0) - 1) / chunk_lens.(0))
+            max 1
+              ((Store.columns_bytes c0 + chunk_lens.(0) - 1) / chunk_lens.(0))
           in
           if not (Store.resident build 0) then
             Array.iter (fun (Column.Any col) -> Column.try_destroy col) c0;
@@ -1542,8 +1547,7 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
      without throttling [max_conc]. *)
   let max_parts =
     max 256
-      (min 2048
-         (max (4 * d) ((total_build + target_by_d - 1) / target_by_d)))
+      (min 2048 (max (4 * d) ((total_build + target_by_d - 1) / target_by_d)))
   in
   (* Aim for at least ~2 * d partitions when partitioning so LPT scheduling avoids
      single-wave tail stragglers across domains while staying below [max_parts]. *)
@@ -1599,8 +1603,7 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
   let part_rows = Array.init parts (fun _ -> Ivec.create ()) in
   let probe_row_bytes = max 8 (8 * Array.length probe_types) in
   let probe_flush_rows =
-    max batch_size
-      (min 65_536 (budget / max 1 (16 * parts * probe_row_bytes)))
+    max batch_size (min 65_536 (budget / max 1 (16 * parts * probe_row_bytes)))
   in
   let builder_cap = max 256 (min batch_size probe_flush_rows) in
   let get_builders p (cols : Column.any array) =
@@ -1857,9 +1860,7 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
   in
   let finish () =
     let width = Array.length left_types in
-    let out_left =
-      Option.value out_left ~default:(Array.init width Fun.id)
-    in
+    let out_left = Option.value out_left ~default:(Array.init width Fun.id) in
     let out_right =
       Option.value out_right
         ~default:
@@ -1942,7 +1943,9 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
         let part_order = Array.init parts Fun.id in
         Array.sort
           (fun a b ->
-            let c = Int.compare (Store.length probes.(b)) (Store.length probes.(a)) in
+            let c =
+              Int.compare (Store.length probes.(b)) (Store.length probes.(a))
+            in
             if c <> 0 then c else Int.compare a b)
           part_order;
         Engine_pool.Pool.iter ~n:parts (fun idx ->
@@ -1989,9 +1992,7 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
                   and out_bytes = ref 0
                   and owned_probes = ref [] in
                   let destroy_cols (cs : Column.any array) =
-                    Array.iter
-                      (fun (Column.Any c) -> Column.try_destroy c)
-                      cs
+                    Array.iter (fun (Column.Any c) -> Column.try_destroy c) cs
                   in
                   let flush_out () =
                     let ops = !owned_probes in
@@ -2007,8 +2008,8 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
                       out_buf := [];
                       out_bytes := 0;
                       let spill_now = Budget.available () < join_headroom in
-                      if spill_now then begin
-                        if multi then begin
+                      if spill_now then
+                        begin if multi then begin
                           Store.add_to_disk_destroy outputs.(p) chunk;
                           List.iter destroy_cols ops
                         end
@@ -2024,7 +2025,7 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
                           | Logical.Semi | Logical.Anti -> ());
                           List.iter destroy_cols ops
                         end
-                      end
+                        end
                       else begin
                         Store.add_columns outputs.(p) chunk;
                         if multi then List.iter destroy_cols ops

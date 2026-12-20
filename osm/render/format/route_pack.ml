@@ -295,8 +295,7 @@ let parse_chunk_table c ~total_chunks ~chunks_bytes =
   if Array1.dim offsets <> n then fail "chunk_offset: wrong length";
   let lens = get_u32 c "chunk_len" n in
   let hashes = Container.bytes c "chunk_hash" in
-  if String.length hashes <> hash_bytes * n then
-    fail "chunk_hash: wrong length";
+  if String.length hashes <> hash_bytes * n then fail "chunk_hash: wrong length";
   Array.init n (fun i ->
       let id = ids.(i) in
       if id < 0 || id >= total_chunks then fail "chunk_id %d out of range" id;
@@ -514,8 +513,7 @@ let load_cells_page m pg (src : Container.source) =
     || head.(3) <> pd.pg_cell_count
   then fail "page %d header mismatch" pg;
   let entries =
-    parse_chunk_table c
-      ~total_chunks:(Array.length m.c_chunks)
+    parse_chunk_table c ~total_chunks:(Array.length m.c_chunks)
       ~chunks_bytes:m.c_chunks_bytes
   in
   let cells =

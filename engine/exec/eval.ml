@@ -1410,7 +1410,7 @@ and func : type f r. Batch.t -> r Type.t -> (f, r) Rexpr.args -> f -> r Column.t
                     done);
                 Column.Builder.finish out
               end
-          | None, None, Some v1 ->
+          | None, None, Some v1 -> (
               let valid = B.create B.uint8 n in
               let has_null = ref false in
               let lo32 = Int32.to_int Int32.min_int
@@ -1464,7 +1464,7 @@ and func : type f r. Batch.t -> r Type.t -> (f, r) Rexpr.args -> f -> r Column.t
                     out64
                 end
               in
-              (match (Column.data c0, Column.data c1) with
+              match (Column.data c0, Column.data c1) with
               | Column.Ints32 a0, Column.Ints32 a1 ->
                   run
                     (fun i -> Int32.to_int (A.unsafe_get a0 i))

@@ -29,7 +29,8 @@ val add : t -> Column.any array -> unit
 val can_parallel : t -> bool
 (** True when every declared constraint is purely adjacent-row (sorted order and
     unique keys covered by a prefix of [sorted_by]), so intra-chunk and boundary
-    verification can run asynchronously on a worker domain via {!prepare_chunk}. *)
+    verification can run asynchronously on a worker domain via {!prepare_chunk}.
+*)
 
 val prepare_chunk : t -> Column.any array -> unit -> unit
 (** Advances [t]'s row cursor and previous-row reference synchronously and

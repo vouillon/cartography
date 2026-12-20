@@ -171,7 +171,7 @@ let window t z left top right bottom ~capacity ~on_change =
     in
     match avail with
     | [] -> Ready []
-    | _ ->
+    | _ -> (
         let min_lo =
           List.fold_left
             (fun acc p -> min acc (fst (Dem_source.levels p.source)))
@@ -197,7 +197,7 @@ let window t z left top right bottom ~capacity ~on_change =
               if not !missing then
                 match lookup candidates z x y with
                 | None -> missing := true
-                | Some (lvl, index, _) when index >= 0 && lvl > min_lo ->
+                | Some (lvl, index, _) when index >= 0 && lvl > min_lo -> (
                     let dz = z - lvl in
                     let cx = x lsr dz and cy = y lsr dz and n = 1 lsl lvl in
                     let exposed = ref false in
@@ -211,7 +211,7 @@ let window t z left top right bottom ~capacity ~on_change =
                             | _ -> exposed := true
                       done
                     done;
-                    if !exposed then (
+                    if !exposed then
                       match
                         lookup candidates (lvl - 1) (cx lsr 1) (cy lsr 1)
                       with
@@ -286,6 +286,7 @@ let window t z left top right bottom ~capacity ~on_change =
               done
             done;
             if Int_tbl.length distinct > capacity then Too_many else Ready !hits
+        )
 
 let request t ~wanted indices =
   List.iter

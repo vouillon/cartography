@@ -102,10 +102,7 @@ type payload =
       p_recycle : unit -> unit;
     }
 
-type pending = {
-  p_chunk : int;
-  p_payload : payload;
-}
+type pending = { p_chunk : int; p_payload : payload }
 
 type t = {
   m : Map_manifest.t;
@@ -140,7 +137,8 @@ type t = {
   mutable drawn : Chunk_renderer.chunk list list;
   mutable fallback : int;
   mutable live : request list;  (** In flight. *)
-  mutable requests : int;  (** Total HTTP requests started (store reads excluded). *)
+  mutable requests : int;
+      (** Total HTTP requests started (store reads excluded). *)
   mutable log : request list;
   mutable log_len : int;
   mutable fetched : float;
@@ -156,7 +154,8 @@ type t = {
   mutable deliveries_len : int;
   budget : float option;
       (** ms of chunk reading and uploading per frame ({!update}). *)
-  queue : pending Queue.t array;  (** Five priority buckets (rank 0..4), FIFO each. *)
+  queue : pending Queue.t array;
+      (** Five priority buckets (rank 0..4), FIFO each. *)
   mutable queue_len : int;
   mutable spent : float;  (** Of the budget, since the last {!update}. *)
   mutable slice : bool;  (** A task to work on the queue is scheduled. *)
@@ -823,11 +822,7 @@ let enqueue_decoded t i decoded decode_ms recycle =
       p_chunk = i;
       p_payload =
         Decoded
-          {
-            p_decoded = decoded;
-            p_decode_ms = decode_ms;
-            p_recycle = recycle;
-          };
+          { p_decoded = decoded; p_decode_ms = decode_ms; p_recycle = recycle };
     }
     t.queue.(r);
   t.queue_len <- t.queue_len + 1
@@ -1033,15 +1028,15 @@ and start_checked t store (range : int Chunk_policy.range) =
             end)
           ~on_dead:(fun ~fetched ~remaining_chunks ->
             if gen = t.generation then begin
-              if not fetched then begin
-                if r.status = 0 then begin
+              if not fetched then
+                begin if r.status = 0 then begin
                   finish t r 3;
                   List.iter
                     (fun i ->
                       if t.states.(i) == Loading then t.states.(i) <- Absent)
                     range.items
                 end
-              end
+                end
               else begin
                 t.decoding <- t.decoding - List.length remaining_chunks;
                 List.iter
@@ -1162,9 +1157,7 @@ and start_stored t store i =
   in
   t.states.(i) <- Loading;
   t.live <- r :: t.live;
-  match
-    (direct_store_worker t, not (Map_manifest.is_label_chunk t.m i))
-  with
+  match (direct_store_worker t, not (Map_manifest.is_label_chunk t.m i)) with
   | Some dw, true ->
       let gen = t.generation in
       let k = key t i in
@@ -1501,7 +1494,8 @@ let update t (cam : Camera.t) =
     let complete k' cs =
       (if k' = k then t.pages_ok
        else
-         List.is_empty (Map_manifest.missing_pages t.m ~labels:false ~tier:k' view))
+         List.is_empty
+           (Map_manifest.missing_pages t.m ~labels:false ~tier:k' view))
       && List.for_all (loaded t) cs
     in
     if complete k visible then begin

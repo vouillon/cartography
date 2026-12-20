@@ -211,8 +211,8 @@ let nodes (t : Build.tables) =
                  pack_tile (floor_div lon tile_size) (floor_div lat tile_size)
                in
                set_row out ~cat ~tile ~is_halo:false ~named ~text ~osm_type:0
-                 ~osm_id:(Slice.Int.get osm_id_v row) ~lon ~lat
-                 ~box:(lon, lat, lon, lat) ~area:0.
+                 ~osm_id:(Slice.Int.get osm_id_v row)
+                 ~lon ~lat ~box:(lon, lat, lon, lat) ~area:0.
            end)
   |> Q.select row_cols
 
@@ -494,9 +494,9 @@ let add_step1_counts ~cat ~nodes ~areas ~dropped ~pk ~kept_r ~kept_nm ~kept_ar =
       for k = 0 to Array.length dst - 1 do
         dst.(k) <- dst.(k) + pk.(k)
       done;
-      (!cnt_per_r).(cat) <- (!cnt_per_r).(cat) + kept_r;
-      (!cnt_per_nm).(cat) <- (!cnt_per_nm).(cat) + kept_nm;
-      (!cnt_per_ar).(cat) <- (!cnt_per_ar).(cat) + kept_ar)
+      !cnt_per_r.(cat) <- !cnt_per_r.(cat) + kept_r;
+      !cnt_per_nm.(cat) <- !cnt_per_nm.(cat) + kept_nm;
+      !cnt_per_ar.(cat) <- !cnt_per_ar.(cat) + kept_ar)
 
 let step1_cols : Exprs.t =
   [

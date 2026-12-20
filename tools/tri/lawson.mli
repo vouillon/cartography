@@ -31,10 +31,11 @@ val orient : int -> int -> int -> int -> int -> int -> int
     collinear. *)
 
 val incircle : int -> int -> int -> int -> int -> int -> int -> int -> int
-(** [incircle ax ay bx by cx cy dx dy]: for [a, b, c] counter-clockwise, [1] if [d] is
-    strictly inside their circumcircle, [-1] strictly outside, [0] on it. Exact
-    (wrapped native integers checked against a floating-point estimate with an error
-    bound). @raise Invalid_argument if a difference [p - d] is [max_span] or more. *)
+(** [incircle ax ay bx by cx cy dx dy]: for [a, b, c] counter-clockwise, [1] if
+    [d] is strictly inside their circumcircle, [-1] strictly outside, [0] on it.
+    Exact (wrapped native integers checked against a floating-point estimate
+    with an error bound).
+    @raise Invalid_argument if a difference [p - d] is [max_span] or more. *)
 
 type stats = {
   mutable flips : int;  (** Edges flipped. *)
@@ -54,13 +55,14 @@ val flip :
   ys:int array ->
   int array ->
   int
-(** [flip ~xs ~ys tris] flips the triangles [tris] (three vertex indices each, into
-    [xs] and [ys]) in place until every flippable edge is locally Delaunay, and returns
-    the number of flips. Triangles keep their slots in [tris]; a flipped pair gets
-    the new triangles [(a, d, c)] and [(d, b, c)] in the old slots of [(a, b, c)] and
-    [(b, a, d)]. [constrained a b] (default: never) marks more edges that must not flip
-    (called with both orders). @raise Invalid_argument if the vertices of the triangles
-    span [max_span] or more on an axis. *)
+(** [flip ~xs ~ys tris] flips the triangles [tris] (three vertex indices each,
+    into [xs] and [ys]) in place until every flippable edge is locally Delaunay,
+    and returns the number of flips. Triangles keep their slots in [tris]; a
+    flipped pair gets the new triangles [(a, d, c)] and [(d, b, c)] in the old
+    slots of [(a, b, c)] and [(b, a, d)]. [constrained a b] (default: never)
+    marks more edges that must not flip (called with both orders).
+    @raise Invalid_argument
+      if the vertices of the triangles span [max_span] or more on an axis. *)
 
 val violations : xs:int array -> ys:int array -> int array -> int
 (** The edges of the triangles that {!flip} would still flip (0 after {!flip}

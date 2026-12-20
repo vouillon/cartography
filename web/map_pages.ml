@@ -111,7 +111,8 @@ let fetch_range t (r : int Chunk_policy.range) =
                       Some
                         (Printf.sprintf
                            "map page %d: the bytes on the server differ from \
-                            the manifest (the map was rebuilt: reload the page)"
+                            the manifest (the map was rebuilt: reload the \
+                            page)"
                            p))
             r.items res.chunks;
           if not (List.is_empty !ok) then installed t (List.rev !ok);

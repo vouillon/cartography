@@ -33,8 +33,8 @@ val partial_hash_group_by :
   Sink.t ->
   Sink.t
 (** Per-chunk partial hash aggregation emitting unsorted partial rows matching
-    {!hash_partial_spec} directly to [sink] (flushing on cap/dict-change or
-    low reduction without sorting). *)
+    {!hash_partial_spec} directly to [sink] (flushing on cap/dict-change or low
+    reduction without sorting). *)
 
 val hash_group_by :
   scratch:Scratch.t ->

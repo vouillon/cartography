@@ -144,7 +144,8 @@ let extra_parts_len multi_parts mp_len nf =
 let extra_parts_flat mp_feat mp_extra mp_len nf =
   let a = Array.make nf 0 and previous = ref (-1) in
   for k = 0 to mp_len - 1 do
-    let i = Array.unsafe_get mp_feat k and extra = Array.unsafe_get mp_extra k in
+    let i = Array.unsafe_get mp_feat k
+    and extra = Array.unsafe_get mp_extra k in
     if i <= !previous || i >= nf || extra < 1 then
       fail "invalid multi_parts entry (%d, %d)" i extra;
     a.(i) <- extra;
@@ -302,7 +303,8 @@ let to_bytes_flat ~encode_rice_zigzag ~head ~part_lens ~part_lens_len ~mp_feat
   if deltas_len <> 2 * (stored - h_nf) then
     fail "deltas: %d values for %d" deltas_len (2 * (stored - h_nf));
   if
-    nf <> h_nf || Array.length feat_info < nf
+    nf <> h_nf
+    || Array.length feat_info < nf
     || Bigarray.Array1.dim feat_id < nf
   then fail "feature metadata: %d features" h_nf;
   for i = 0 to nf - 1 do
@@ -357,8 +359,8 @@ let to_bytes_with ~encode_rice_zigzag t =
     ~encode_rice_zigzag:(fun a _ -> encode_rice_zigzag a)
     ~head:t.head ~part_lens:t.part_lens
     ~part_lens_len:(Array.length t.part_lens) ~multi_parts:t.multi_parts
-    ~multi_parts_len:(Array.length t.multi_parts) ~anchors:t.anchors
-    ~anchors_len:(Array.length t.anchors) ~deltas:t.deltas
+    ~multi_parts_len:(Array.length t.multi_parts)
+    ~anchors:t.anchors ~anchors_len:(Array.length t.anchors) ~deltas:t.deltas
     ~deltas_len:(Array.length t.deltas) ~coded:t.coded ~feat_info:t.feat_info
     ~feat_id:t.feat_id ~nf:(Array.length t.feat_info)
 

@@ -280,7 +280,8 @@ type t = {
   mutable n_candidates : int;
   mutable n_poi_candidates : int;
   mutable eligible_pending : (job * int) option;
-      (** Deferred local eligible-candidate count, computed lazily in {!stats}. *)
+      (** Deferred local eligible-candidate count, computed lazily in {!stats}.
+      *)
   mutable has_lines : bool;
       (** [true] when [t.items] contains at least one line label (needs
           {!P.ribbon} re-layout on zoom changes). *)
@@ -452,9 +453,7 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
   ignore
     (Js.Unsafe.meth_call gl "bindBufferBase"
        [|
-         Js.Unsafe.inject ubo_target;
-         Js.Unsafe.inject 0;
-         Js.Unsafe.inject ubo;
+         Js.Unsafe.inject ubo_target; Js.Unsafe.inject 0; Js.Unsafe.inject ubo;
        |]
       : Js.Unsafe.any);
   let vao = gl##createVertexArray in
@@ -766,8 +765,7 @@ let ready t it =
     (not (has_text it))
     || Option.is_some (Text_atlas.find t.atlas ~cls:c.cls c.text)
   and icon_ok =
-    c.icon <=. 0.
-    || Option.is_some (Text_atlas.find_icon t.atlas (icon_of t c))
+    c.icon <=. 0. || Option.is_some (Text_atlas.find_icon t.atlas (icon_of t c))
   in
   text_ok && icon_ok
 
@@ -931,8 +929,7 @@ let rebuild t (cam : Camera.t) =
         @ List.filter (fun it -> it.dir <. 0.) t.items
       in
       t.items <- items;
-      t.has_lines <-
-        List.exists (fun it -> it.c.line && not it.c.shield) items
+      t.has_lines <- List.exists (fun it -> it.c.line && not it.c.shield) items
   | None -> ()
 
 (* The base zoom of the chains of a set (as {!start_prep}). *)
@@ -1006,7 +1003,7 @@ let apply_step t (cam : Camera.t) ~key ~k ~cand ~reach
             (* Still zoomed out below the arriving step: keep hidden so an
                intermediate step never flashes occluded labels back in. *)
             it.hid <- prev.(i).hid
-          (* Else: back at or above the step's zoom; fade in again. *)
+            (* Else: back at or above the step's zoom; fade in again. *)
       | None -> ());
       fresh := it :: !fresh);
   let dying = ref [] in
@@ -1054,16 +1051,13 @@ let apply t (cam : Camera.t) j k (own_placed : P.placed array)
     if r < n0 then own_cands.(own_placed.(r).cand)
     else poi_cands.(poi_placed.(r - n0).cand)
   in
-  let placed_of r =
-    if r < n0 then own_placed.(r) else poi_placed.(r - n0)
-  in
+  let placed_of r = if r < n0 then own_placed.(r) else poi_placed.(r - n0) in
   apply_step t cam ~key:j.key ~k ~cand
     ~reach:(fun r -> reach ~icon_only:(placed_of r).icon_only (cand r))
     own_placed poi_placed;
   (* After a worker fallback, once a local step replaces [t.step] we can release
      the worker's cached candidate buffers while keeping its stats. *)
-  if Option.is_none t.remote then
-    Option.iter Label_remote.clear_rows t.worker;
+  if Option.is_none t.remote then Option.iter Label_remote.clear_rows t.worker;
   let count (placed : P.placed array) cands =
     let n = ref 0 and m = ref 0 in
     Array.iter
@@ -1655,8 +1649,10 @@ let set_contours t cam ~step candidates =
                     /. ppu
                   in
                   if
-                    it.p.x <. vx0 -. r || it.p.x >. vx1 +. r
-                    || it.p.y <. vy0 -. r || it.p.y >. vy1 +. r
+                    it.p.x <. vx0 -. r
+                    || it.p.x >. vx1 +. r
+                    || it.p.y <. vy0 -. r
+                    || it.p.y >. vy1 +. r
                   then None
                   else
                     let radius = 21. +. c.padding in
@@ -1816,8 +1812,8 @@ let dc_cell = 64.
 
 let declutter t (cam : Camera.t) ~below entries =
   let time = now () -. t.base in
-  if below then begin
-    if cam.width >. 0. && cam.height >. 0. then begin
+  if below then
+    begin if cam.width >. 0. && cam.height >. 0. then begin
       let t0 = now () in
       let ppu = Camera.pixels_per_unit cam in
       let cx = cam.cx and cy = cam.cy in
@@ -1873,8 +1869,7 @@ let declutter t (cam : Camera.t) ~below entries =
         t.dc_boxes.(o + 2) <- x1;
         t.dc_boxes.(o + 3) <- y1;
         t.dc_n <- i + 1;
-        cells x0 y0 x1 y1 (fun key ->
-            t.dc_cells.(key) <- i :: t.dc_cells.(key))
+        cells x0 y0 x1 y1 (fun key -> t.dc_cells.(key) <- i :: t.dc_cells.(key))
       in
       let hidden = ref 0 in
       let collides it strips =
@@ -1909,7 +1904,7 @@ let declutter t (cam : Camera.t) ~below entries =
       t.declutter_max_ms <- Float.max t.declutter_max_ms dt;
       t.declutters <- t.declutters + 1
     end
-  end
+    end
   else begin
     (* At or above the step's zoom (or a new step): those hidden fade in again. *)
     t.hidden <- 0;
@@ -1970,7 +1965,8 @@ let layout t (cam : Camera.t) =
             if it.dir >. 0. then it.t0 <- time
           end;
           let already_hidden =
-            below && (not (Float.is_nan it.hid))
+            below
+            && (not (Float.is_nan it.hid))
             && time -. it.hid >=. fade_out_ms
           in
           let strips =
@@ -2097,16 +2093,12 @@ let layout t (cam : Camera.t) =
         let ax = it.p.x and ay = it.p.y in
         let b = !nv in
         vert ~ax ~ay ~ox ~oy ~u:x0 ~w:y0 ~cls ~t0 ~dir ~snap;
-        vert ~ax ~ay
-          ~ox:(ox +. float e.w)
-          ~oy ~u:x1 ~w:y0 ~cls ~t0 ~dir ~snap;
+        vert ~ax ~ay ~ox:(ox +. float e.w) ~oy ~u:x1 ~w:y0 ~cls ~t0 ~dir ~snap;
         vert ~ax ~ay
           ~ox:(ox +. float e.w)
           ~oy:(oy +. float e.h)
           ~u:x1 ~w:y1 ~cls ~t0 ~dir ~snap;
-        vert ~ax ~ay ~ox
-          ~oy:(oy +. float e.h)
-          ~u:x0 ~w:y1 ~cls ~t0 ~dir ~snap;
+        vert ~ax ~ay ~ox ~oy:(oy +. float e.h) ~u:x0 ~w:y1 ~cls ~t0 ~dir ~snap;
         quad b (b + 1) (b + 2) (b + 3)
       in
       let centred ?(snap = 1.) (e : Text_atlas.entry) =
@@ -2173,7 +2165,8 @@ let layout t (cam : Camera.t) =
    rescale via uniform [u_ppu] alone. *)
 let needs_layout t (cam : Camera.t) =
   t.dirty
-  || (cam.zoom <>. t.layout_zoom && (t.has_lines || t.hidden > 0 || is_below t cam))
+  || cam.zoom <>. t.layout_zoom
+     && (t.has_lines || t.hidden > 0 || is_below t cam)
 
 let contour_gaps t (cam : Camera.t) =
   if not t.enabled then []
@@ -2246,8 +2239,7 @@ let fading t =
    the worker watchdog timer). *)
 let animating t =
   (Option.is_none t.remote && t.pending)
-  || t.raster_pending
-  || (t.enabled && t.dirty)
+  || t.raster_pending || (t.enabled && t.dirty)
   || Text_atlas.has_arrived t.atlas
   || fading t
 
@@ -2396,6 +2388,7 @@ let set_remote t r ~source ~on_fallback =
 let set_check_widths t b = t.check_widths <- b
 let set_remote_draw t b = t.remote_draw <- b
 let set_remote_pre t b = t.remote_pre <- b
+
 let set_hide t b =
   if not (Bool.equal t.hide b) then begin
     t.hide <- b;
@@ -2640,9 +2633,7 @@ let pick t (cam : Camera.t) (sx, sy) =
     if String.length c.text > 0 then begin
       let style = t.styles.(c.cls).name in
       if not (String.equal style "contour") then begin
-        let is_poi =
-          c.icon >. 0. || String.starts_with ~prefix:"poi_" style
-        in
+        let is_poi = c.icon >. 0. || String.starts_with ~prefix:"poi_" style in
         let tier =
           if is_poi then 0
           else if String.equal style "housenumber" then 2
@@ -2681,8 +2672,7 @@ let pick t (cam : Camera.t) (sx, sy) =
               && qy <=. y1 +. pad_px
             then hit := true);
         if !hit then
-          let ix = (it.p.x -. cx) *. ppu
-          and iy = (it.p.y -. cy) *. ppu in
+          let ix = (it.p.x -. cx) *. ppu and iy = (it.p.y -. cy) *. ppu in
           let dx = qx -. ix and dy = qy -. iy in
           consider it ((dx *. dx) +. (dy *. dy))
       end)

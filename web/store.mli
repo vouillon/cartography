@@ -7,13 +7,13 @@
     followed by the BLAKE2b-128 of its bytes in hex (manifest versions 6 and 7),
     or ["s"] followed by their SHA-256/128 (version 8, December 11, 2026), as
     its manifest gives it ({!map_key}). Terrain blobs and routing cell-pack
-    chunks and index pages (format 7) use ["s"] with the same SHA-256/128
-    scheme ({!routing_key}). The first letter names the hash function the worker
-    checks the bytes with. A key names exactly one content: a cached chunk is
-    valid for every manifest naming its key, and a regenerated map, whose
-    manifest names other keys, can never be drawn with old chunks. A map rebuilt
-    with the other hash names keys of the other letter: none of its old files is
-    reused (they are evicted as usual).
+    chunks and index pages (format 7) use ["s"] with the same SHA-256/128 scheme
+    ({!routing_key}). The first letter names the hash function the worker checks
+    the bytes with. A key names exactly one content: a cached chunk is valid for
+    every manifest naming its key, and a regenerated map, whose manifest names
+    other keys, can never be drawn with old chunks. A map rebuilt with the other
+    hash names keys of the other letter: none of its old files is reused (they
+    are evicted as usual).
 
     {b Verification.} Bytes are stored only after the worker checked their hash
     against their key ({!fetch}, {!put}). {!fetch} goes through the worker for
@@ -62,8 +62,10 @@ val routing_key : string -> string
     SHA-256/128 digest (["s"] followed by 32 lowercase hex digits). *)
 
 val has : t -> string -> bool
+
 val forget : t -> string -> unit
-(** Removes [key] from the page's mirror (when a direct worker-port read missed). *)
+(** Removes [key] from the page's mirror (when a direct worker-port read
+    missed). *)
 
 val verify : t -> bool
 (** Whether reads verify content hashes ([?verify] in {!create}). *)
@@ -172,8 +174,11 @@ val idle : t -> unit Promise.t
 (** Resolved once every write is on disk and the index written. *)
 
 val clear : t -> unit Promise.t
+
 val clear_cache : t -> unit Promise.t
-(** Removes all unpinned browsing-cache entries while keeping downloaded regions. *)
+(** Removes all unpinned browsing-cache entries while keeping downloaded
+    regions. *)
+
 val set_cap : t -> float -> unit
 
 val stats : ?keys:bool -> t -> Js.Unsafe.any Promise.t

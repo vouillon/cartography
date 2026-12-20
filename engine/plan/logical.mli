@@ -3,11 +3,7 @@
     input, so errors are reported where the query is written. *)
 
 type join_kind = Inner | Left | Semi | Anti
-
-type row_emitter = {
-  record : Expr.record_out;
-  commit : unit -> unit;
-}
+type row_emitter = { record : Expr.record_out; commit : unit -> unit }
 
 type row_fn = Batch.t -> row_emitter -> int -> unit
 (** A row function at run time: given a batch of the evaluated inputs (no

@@ -1319,7 +1319,8 @@ let polylabel_random =
       && l.distance > 0.
       && (dg <= 0. || l.distance >= dg -. 1.)
       && lt.x = l.x && lt.y = l.y
-      && Int64.equal (Int64.bits_of_float lt.distance)
+      && Int64.equal
+           (Int64.bits_of_float lt.distance)
            (Int64.bits_of_float l.distance))
 
 let polylabel_fixed =
@@ -1354,13 +1355,17 @@ let polylabel_fixed =
       check "degenerate: distance 0" (l.distance = 0.);
       (* unequal-capacity scratch arrays (xs longer than ys, both >= v1) *)
       let xs_big = Array.make 64 0 and ys_small = Array.make 16 0 in
-      let sq_pts = [| (1000, 2000); (1100, 2000); (1100, 2100); (1000, 2100) |] in
+      let sq_pts =
+        [| (1000, 2000); (1100, 2000); (1100, 2100); (1000, 2100) |]
+      in
       Array.iteri
         (fun i (x, y) ->
           xs_big.(i) <- x;
           ys_small.(i) <- y)
         sq_pts;
-      let l1 = Polylabel.polygon_tagged xs_big ys_small [| 0; 4 |] ~r0:0 ~r1:1 in
+      let l1 =
+        Polylabel.polygon_tagged xs_big ys_small [| 0; 4 |] ~r0:0 ~r1:1
+      in
       check "unequal scratch small (xs > ys)"
         (abs (l1.x - 1050) <= 1 && abs (l1.y - 2050) <= 1);
       (* >= 256 vertices (_rel path) with xs longer than ys *)

@@ -16,7 +16,8 @@ type t = {
 }
 
 val decode : string -> t
-(** Decodes a serialised [HeaderBlock]. @raise Wire.Malformed *)
+(** Decodes a serialised [HeaderBlock].
+    @raise Wire.Malformed *)
 
 val sorted_type_then_id : t -> bool
 (** Whether the optional feature [Sort.Type_then_ID] is announced: nodes, then

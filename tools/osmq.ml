@@ -382,7 +382,8 @@ let parse_bbox s =
             xmax = scale r;
             ymax = scale t;
           }
-      | _ -> failwith ("--bbox: expected LEFT,BOTTOM,RIGHT,TOP degrees, got " ^ s))
+      | _ ->
+          failwith ("--bbox: expected LEFT,BOTTOM,RIGHT,TOP degrees, got " ^ s))
   | _ -> failwith ("--bbox: expected LEFT,BOTTOM,RIGHT,TOP degrees, got " ^ s)
 
 let assemble dir explain row_group_size pbf bbox sea_cell drop resume =

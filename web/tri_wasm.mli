@@ -18,7 +18,8 @@ val compile : Typed_array.arrayBuffer Js.t -> module_ Promise.t
 
 val instantiate_module : module_ -> t Promise.t
 (** Instantiates a pre-compiled [module_].
-    @raise Failure (in the promise) if the module's interface version differs. *)
+    @raise Failure (in the promise) if the module's interface version differs.
+*)
 
 val instantiate : Typed_array.arrayBuffer Js.t -> t Promise.t
 (** @raise Failure (in the promise) if the module's interface version differs.
@@ -54,7 +55,8 @@ type decoded = {
   origin_x : float;
   origin_y : float;
   points : Typed_array.float32Array Js.t;
-      (** Row-padded to a multiple of 1024 points ([2 * padded_points] floats). *)
+      (** Row-padded to a multiple of 1024 points ([2 * padded_points] floats).
+      *)
   point_count : int;
   padded_points : int;
   indices : Typed_array.arrayBufferView Js.t;
@@ -68,9 +70,11 @@ type decoded = {
   group_boxes : Typed_array.float32Array Js.t;
       (** 4 floats per group: min_x, min_y, max_x, max_y. *)
   group_dist_shifts : Typed_array.int32Array Js.t;
-      (** 1 int per group: shift into [distances], or [i32::MIN] if not dashed. *)
+      (** 1 int per group: shift into [distances], or [i32::MIN] if not dashed.
+      *)
   group_offset_ranges : Typed_array.int32Array Js.t;
-      (** 2 ints per group: [(slice_first, slice_count)] into [offset_slices]. *)
+      (** 2 ints per group: [(slice_first, slice_count)] into [offset_slices].
+      *)
   distances : (Typed_array.float32Array Js.t * int * int) option;
       (** [(view, dist_count, padded_dist_points)] when dashed groups exist. *)
   offset_points : (Typed_array.float32Array Js.t * int * int) option;

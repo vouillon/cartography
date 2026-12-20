@@ -114,7 +114,10 @@ let line r c b =
   if !open_piece then close_piece b
 
 let line_arrays r (xs : int array) (ys : int array) ~pos ~len b =
-  if pos < 0 || len < 0 || pos + len > Array.length xs || pos + len > Array.length ys
+  if
+    pos < 0 || len < 0
+    || pos + len > Array.length xs
+    || pos + len > Array.length ys
   then invalid_arg "Clip.line_arrays";
   let open_piece = ref false in
   let side_point k x1 y1 x2 y2 =

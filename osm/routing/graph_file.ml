@@ -403,8 +403,7 @@ let stats g =
     nodes = A.dim g.lon;
     arcs = m;
     length_dm = g.total_length_dm;
-    open_arcs =
-      List.init nm (fun k -> (fst metrics_arr.(k), counts.(k)));
+    open_arcs = List.init nm (fun k -> (fst metrics_arr.(k), counts.(k)));
   }
 
 (* Vertex-striped out-of-core CSR writer: produces byte-for-byte identical OSMGRAPH v1

@@ -62,12 +62,7 @@ val lookup_prepare :
 (** [lookup_prepare ?out_right kind right_key chunks]. *)
 
 val lookup_sink :
-  ?out_left:int array ->
-  lookup ->
-  Logical.join_kind ->
-  int ->
-  Sink.t ->
-  Sink.t
+  ?out_left:int array -> lookup -> Logical.join_kind -> int -> Sink.t -> Sink.t
 (** [lookup_sink ?out_left prepared kind left_key sink]: as {!lookup_join}. *)
 
 val lookup_free : lookup -> unit

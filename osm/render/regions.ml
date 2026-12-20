@@ -125,16 +125,16 @@ let extract ~(frame : Map_pack.frame) (t : Build.tables) =
           and name_code = ref (-1) in
           for j = 0 to k1 - k0 - 1 do
             let k = Slice.String_list_codes.code kc (k0 + j) in
-            if k = k_boundary then begin
-              if Slice.String_list_codes.code vc (v0 + j) = v_admin then
+            if k = k_boundary then
+              begin if Slice.String_list_codes.code vc (v0 + j) = v_admin then
                 is_admin := true
-            end
-            else if k = k_admin_level then
-              (if !lv_code < 0 then
-                 lv_code := Slice.String_list_codes.code vc (v0 + j))
+              end
+            else if k = k_admin_level then (
+              if !lv_code < 0 then
+                lv_code := Slice.String_list_codes.code vc (v0 + j))
             else if k = k_name then
-              (if !name_code < 0 then
-                 name_code := Slice.String_list_codes.code vc (v0 + j))
+              if !name_code < 0 then
+                name_code := Slice.String_list_codes.code vc (v0 + j)
           done;
           if !is_admin && !lv_code >= 0 && !name_code >= 0 then
             let lv_s = Slice.String_list_codes.get_string vc !lv_code in
@@ -156,8 +156,7 @@ let extract ~(frame : Map_pack.frame) (t : Build.tables) =
                   let ix0 = Float.max mx0 f_x0 and iy0 = Float.max my0 f_y0 in
                   let ix1 = Float.min mx1 f_x1 and iy1 = Float.min my1 f_y1 in
                   let overlap =
-                    if ix1 >. ix0 && iy1 >. iy0 then
-                      (ix1 -. ix0) *. (iy1 -. iy0)
+                    if ix1 >. ix0 && iy1 >. iy0 then (ix1 -. ix0) *. (iy1 -. iy0)
                     else 0.
                   in
                   (* Keep regions meaningfully inside this map's extent (exclude clipped
@@ -167,12 +166,14 @@ let extract ~(frame : Map_pack.frame) (t : Build.tables) =
                     and lats = Slice.get_int_array lats_c row
                     and rings = Slice.get_int_array rings_c row
                     and polys = Slice.get_int_array polys_c row in
-                    let span = Float.max (max_lon -. min_lon) (max_lat -. min_lat) in
+                    let span =
+                      Float.max (max_lon -. min_lon) (max_lat -. min_lat)
+                    in
                     let tol_deg = Float.max 0.002 (span *. 0.008) in
                     let cos_lat =
                       Float.max 0.1
                         (Float.cos
-                           (((min_lat +. max_lat) *. 0.5) *. Float.pi /. 180.))
+                           ((min_lat +. max_lat) *. 0.5 *. Float.pi /. 180.))
                     in
                     let n_polys = max 0 (Array.length polys - 1) in
                     let outer_rings = ref [] in
@@ -250,8 +251,8 @@ let extract ~(frame : Map_pack.frame) (t : Build.tables) =
   let all =
     String_tbl.fold (fun _ (_, r) acc -> r :: acc) by_key []
     |> List.sort (fun a b ->
-           let c = Int.compare a.level b.level in
-           if c <> 0 then c else String.compare a.name b.name)
+        let c = Int.compare a.level b.level in
+        if c <> 0 then c else String.compare a.name b.name)
   in
   (* If finer sub-regions (4 or 6) exist, drop level-2 country polygons only when
      they are strictly larger than level-4 regions; for micro-states (Monaco,

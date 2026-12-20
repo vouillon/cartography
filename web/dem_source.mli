@@ -1,6 +1,6 @@
-(** DEMPACK2 directory, range I/O and worker decoding. Tiles with
-    identical content share a blob index. With [include_flat], index -1 denotes
-    constant coverage, which masks lower priority terrain. *)
+(** DEMPACK2 directory, range I/O and worker decoding. Tiles with identical
+    content share a blob index. With [include_flat], index -1 denotes constant
+    coverage, which masks lower priority terrain. *)
 
 open Js_of_ocaml
 

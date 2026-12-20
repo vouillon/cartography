@@ -254,7 +254,8 @@ let merge_join kind keys schema left right =
           Array.init (Array.length right.schema) Fun.id
     in
     {
-      op = Lookup_join { kind; left_key = l; right_key = r; out_left; out_right };
+      op =
+        Lookup_join { kind; left_key = l; right_key = r; out_left; out_right };
       schema;
       props = left.props;
       inputs = [ left; right ];
@@ -708,7 +709,9 @@ let rec prune p needed =
   | Lookup_join { kind; left_key; right_key; _ }, [ left; right ] -> (
       let wl = Array.length left.schema in
       let needed = List.sort_uniq compare needed in
-      let needed = if List.is_empty needed && width > 0 then [ 0 ] else needed in
+      let needed =
+        if List.is_empty needed && width > 0 then [ 0 ] else needed
+      in
       match kind with
       | Logical.Semi | Logical.Anti ->
           let left, ml = prune left (left_key :: needed) in

@@ -63,11 +63,7 @@ val run :
   ?stage:(string -> (unit -> Table.t) -> Table.t) -> store -> base -> result
 (** Runs the stages in order; [stage name f] wraps each (e.g. to time it). *)
 
-type compact_result = {
-  ways : Table.t;
-  vertices : Table.t;
-  edges : Table.t;
-}
+type compact_result = { ways : Table.t; vertices : Table.t; edges : Table.t }
 
 val run_compact :
   ?stage:(string -> (unit -> Table.t) -> Table.t) ->
@@ -79,5 +75,5 @@ val run_compact :
     [edges] without materialising the 115M-row [routing/points] table: collapses
     each way directly into raw edges (computing shape lists and [length_dm] in
     one pass), extracts vertices from raw-edge endpoints, and releases/drops the
-    temporary [routing/raw_edges] table via [drop] (if given) as soon as
-    [edges] is built. *)
+    temporary [routing/raw_edges] table via [drop] (if given) as soon as [edges]
+    is built. *)

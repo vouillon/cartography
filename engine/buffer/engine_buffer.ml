@@ -10,7 +10,6 @@ let int32 = Bigarray.int32
 let int64 = Bigarray.int64
 let uint8 = Bigarray.int8_unsigned
 let float64 = Bigarray.float64
-
 let empty_i32 : int32s = A.create Bigarray.int32 Bigarray.c_layout 0
 let empty_i64 : int64s = A.create Bigarray.int64 Bigarray.c_layout 0
 let empty_u8 : uint8s = A.create Bigarray.int8_unsigned Bigarray.c_layout 0
@@ -128,7 +127,6 @@ let unsafe_zero_i64 (dst : int64s) pos len =
   zero_bytes_raw dst (pos lsl 3) (len lsl 3)
 
 external try_destroy : (_, _) t -> bool = "caml_ebuf_try_destroy" [@@noalloc]
-
 external unsafe_destroy : (_, _) t -> unit = "caml_ebuf_unsafe_destroy"
 
 external unsafe_realloc : ('a, 'b) t -> int -> ('a, 'b) t
@@ -136,15 +134,16 @@ external unsafe_realloc : ('a, 'b) t -> int -> ('a, 'b) t
 
 external trim_cache : unit -> unit = "caml_ebuf_trim_cache" [@@noalloc]
 
-external madvise_sequential : (_, _) t -> unit
-  = "caml_ebuf_madvise_sequential"
+external madvise_sequential : (_, _) t -> unit = "caml_ebuf_madvise_sequential"
 [@@noalloc]
 
-external madvise_willneed : (_, _) t -> (int[@untagged]) -> (int[@untagged]) -> unit
+external madvise_willneed :
+  (_, _) t -> (int[@untagged]) -> (int[@untagged]) -> unit
   = "caml_ebuf_madvise_willneed_byte" "caml_ebuf_madvise_willneed"
 [@@noalloc]
 
-external madvise_dontneed : (_, _) t -> (int[@untagged]) -> (int[@untagged]) -> unit
+external madvise_dontneed :
+  (_, _) t -> (int[@untagged]) -> (int[@untagged]) -> unit
   = "caml_ebuf_madvise_dontneed_byte" "caml_ebuf_madvise_dontneed"
 [@@noalloc]
 

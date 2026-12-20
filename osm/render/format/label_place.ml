@@ -995,12 +995,12 @@ let attempt r i =
     if n >= 1 && Array.length c.ys = n then begin
       let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
       let ib = icon_part c x y in
-      if not (hits_box r ib) then begin
-        if String.equal c.text "" then begin
-          if not (Same.too_close r.same c.cls c.text x y c.repeat) then
+      if not (hits_box r ib) then
+        begin if String.equal c.text "" then
+          begin if not (Same.too_close r.same c.cls c.text x y c.repeat) then
             take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y ~icon_only:true
               [ ib ]
-        end
+          end
         else
           let tb = text_part c x y in
           if
@@ -1013,7 +1013,7 @@ let attempt r i =
           else
             take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y ~icon_only:true
               [ ib ]
-      end
+        end
     end;
     false
   end
@@ -1424,7 +1424,8 @@ type chain = {
   min_step : int;  (** Earliest step with at least one eligible candidate. *)
   before_buf : int array;
       (** Per candidate: 0 not placed at step [k-1], 1 placed with its full
-          boxes, 2 named POI placed as icon-only fallback (may expand at [k]). *)
+          boxes, 2 named POI placed as icon-only fallback (may expand at [k]).
+      *)
   order_buf : int array;
   rest_buf : int array;
   class_of : int array;
@@ -1709,8 +1710,7 @@ let step_order c k =
       while !jp < mp || !ju < mu || !jl < nl do
         let p, is_kept =
           if !jp < mp && !ju < mu then
-            let ip = order_buf.(n - 1 - !jp)
-            and iu = rest_buf.(n - 1 - !ju) in
+            let ip = order_buf.(n - 1 - !jp) and iu = rest_buf.(n - 1 - !ju) in
             if all.(ip).priority + kept_boost >= all.(iu).priority then
               (ip, true)
             else (iu, false)

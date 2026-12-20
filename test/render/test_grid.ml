@@ -270,10 +270,7 @@ let check_case c =
       let cells = 4 + (Hashtbl.hash c.rings mod 37) in
       let full_tier = Tiers.defaults.(Array.length Tiers.defaults - 1) in
       let tier =
-        {
-          full_tier with
-          grid_px = float cells *. c.q /. Tiers.pixel_m 16.;
-        }
+        { full_tier with grid_px = float cells *. c.q /. Tiers.pixel_m 16. }
       in
       let pieces, cut =
         Tiers.transform ~grid:(g, Tiers.new_snap_stats ()) tier ~cls:wood poly
@@ -581,10 +578,7 @@ let check_fallback c =
         rows;
       (* Shattered on small cells. *)
       let tier =
-        {
-          full_tier with
-          grid_px = float c.fcells *. c.fq /. Tiers.pixel_m 16.;
-        }
+        { full_tier with grid_px = float c.fcells *. c.fq /. Tiers.pixel_m 16. }
       in
       let rows, cut =
         Tiers.transform_full
@@ -727,10 +721,7 @@ let check_pieces c =
   in
   if wcut then fail "shattered on large cells";
   let tier =
-    {
-      full_tier with
-      grid_px = float c.fcells *. c.fq /. Tiers.pixel_m 16.;
-    }
+    { full_tier with grid_px = float c.fcells *. c.fq /. Tiers.pixel_m 16. }
   in
   let side = Tiers.grid_cell g tier and cx, cy = Tiers.grid_cell_origin g in
   let expected = Float.round (Tiers.grid_m tier /. c.fq) in
@@ -925,10 +916,7 @@ let test_too_big () =
   let kept = ref [] and tried = ref 0 in
   let full_tier = Tiers.defaults.(Array.length Tiers.defaults - 1) in
   let tier_of c =
-    {
-      full_tier with
-      grid_px = float c.fcells *. c.fq /. Tiers.pixel_m 16.;
-    }
+    { full_tier with grid_px = float c.fcells *. c.fq /. Tiers.pixel_m 16. }
   in
   let sum = Array.fold_left ( + ) 0 in
   while List.length !kept < 2 && !tried < 20_000 do

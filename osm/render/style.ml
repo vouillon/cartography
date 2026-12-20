@@ -566,7 +566,8 @@ let class_defs =
         fill ~min_zoom:13. ~z:35 (hex 0xb8b8b8);
         stroke ~pass:Outline ~min_zoom:15. ~z:36 (hex 0x777777) (pixels 1.);
       ];
-    area "platform" (above_ground platform_pred)
+    area "platform"
+      (above_ground platform_pred)
       [
         fill ~min_zoom:15. ~z:31 (hex 0xbbbbbb);
         stroke ~pass:Outline ~min_zoom:16. ~z:31 (hex 0x8c8c8c) (pixels 1.);
@@ -785,9 +786,7 @@ let class_defs =
          ~casing:(hex 0x707d05) ();
     line "cyclestreet"
       (all
-         [
-           is "highway" cyclestreet_highways; is_cyclestreet; not_ in_tunnel;
-         ])
+         [ is "highway" cyclestreet_highways; is_cyclestreet; not_ in_tunnel ])
       (road_layers
          {
            r_name = "cyclestreet";
@@ -971,7 +970,8 @@ let class_defs =
         stroke ~min_zoom:15. ~z:53 ~dash:(dashes 2. 1.5) (hex 0xe0604f)
           (metres 2. ~min_px:1.5 ~max_px:6.);
       ];
-    line "platform_line" (above_ground platform_pred)
+    line "platform_line"
+      (above_ground platform_pred)
       [
         stroke ~pass:Casing ~min_zoom:15. ~extra_px:1.6 ~z:52 (hex 0x8c8c8c)
           (metres 2.5 ~min_px:1.4 ~max_px:7.);
@@ -1265,7 +1265,8 @@ let class_defs =
       (all
          [
            in_tunnel;
-           is "highway" [ "pedestrian"; "footway"; "path"; "bridleway"; "steps" ];
+           is "highway"
+             [ "pedestrian"; "footway"; "path"; "bridleway"; "steps" ];
            not_ pavement;
          ])
       [
@@ -1580,7 +1581,8 @@ let build_line_classifier kc vc =
           | 21 -> if !v_ford < 0 then v_ford := C.code vc (v0 + j)
           | 22 -> if !v_cs < 0 then v_cs := C.code vc (v0 + j)
           | 23 -> if !v_br < 0 then v_br := C.code vc (v0 + j)
-          | 24 -> if C.code vc (v0 + j) = v_underground then has_subsurface := true
+          | 24 ->
+              if C.code vc (v0 + j) = v_underground then has_subsurface := true
           | 25 -> if C.code vc (v0 + j) = v_yes then has_subsurface := true
           | 26 -> has_subsurface := true
           | 27 -> cycle := true
@@ -1626,7 +1628,7 @@ let build_line_classifier kc vc =
               !v_fw >= 0
               && (!v_fw = v_sidewalk || !v_fw = v_crossing || !v_fw = v_island)
             in
-            if tun then (if pavement then hw_tunnel_pavement else hw_tunnel)
+            if tun then if pavement then hw_tunnel_pavement else hw_tunnel
             else
               let svc_minor =
                 !v_svc >= 0 && (!v_svc = v_parking_aisle || !v_svc = v_driveway)
@@ -1874,22 +1876,20 @@ let build_area_classifier kc vc =
         end
         end
       else if k = k_location then
-        begin
-          if C.code vc (v0 + idx) = v_underground then begin
-            underground := true;
-            has_subsurface := true
-          end
+        begin if C.code vc (v0 + idx) = v_underground then begin
+          underground := true;
+          has_subsurface := true
+        end
         end
       else if k = k_layer then
         begin if !layer_code < 0 then layer_code := C.code vc (v0 + idx)
         end
       else if k = k_level then has_subsurface := true
-      else if k = k_tunnel then
-        begin
-          let v = C.code vc (v0 + idx) in
-          if v = v_yes || v = v_culvert || v = v_bldg_pass || v = v_flooded then
-            has_subsurface := true
-        end
+      else if k = k_tunnel then begin
+        let v = C.code vc (v0 + idx) in
+        if v = v_yes || v = v_culvert || v = v_bldg_pass || v = v_flooded then
+          has_subsurface := true
+      end
       else if k = k_indoor then
         begin if C.code vc (v0 + idx) = v_yes then has_subsurface := true
         end

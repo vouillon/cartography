@@ -2868,8 +2868,9 @@ let zone_map_string_bool_tests () =
   in
   let chunks =
     [|
-      mk_chunk [ Some "relation"; Some "relation" ] [ Some true; Some true ]
-        [ 1; 2 ];
+      mk_chunk
+        [ Some "relation"; Some "relation" ]
+        [ Some true; Some true ] [ 1; 2 ];
       mk_chunk [ Some "way"; Some "way" ] [ Some false; Some false ] [ 3; 4 ];
       mk_chunk [ Some "way"; Some "node" ] [ Some true; Some false ] [ 5; 6 ];
       mk_chunk [ None; None ] [ None; None ] [ 7; 8 ];
@@ -2938,7 +2939,7 @@ let fused_window_chunked_tests () =
     for s = 0 to m - 1 do
       ks := g :: !ks;
       seqs := s :: !seqs;
-      vs := ((g * 31) + (s * 7)) mod 17 :: !vs
+      vs := (((g * 31) + (s * 7)) mod 17) :: !vs
     done
   done;
   let tbl =
@@ -2953,8 +2954,7 @@ let fused_window_chunked_tests () =
     Q.scan tbl
     |> Q.window ~within:[ k ] ~order_by:[ seq ]
          [ Win.is_first; Win.is_last; Win.lead v |> as_ "next_v" ]
-    |> Q.with_column "cut"
-         E.(col "is_first" || col "is_last" || v >= int 10)
+    |> Q.with_column "cut" E.(col "is_first" || col "is_last" || v >= int 10)
     |> Q.window ~within:[ k ] ~order_by:[ seq ]
          [ Win.running_count (col "cut") |> as_ "piece" ]
     |> Q.filter E.(v > int 1)

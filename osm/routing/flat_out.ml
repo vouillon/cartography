@@ -106,9 +106,7 @@ let write_file path ~magic ~version sections =
         let s = sec_arr.(k) in
         let off = p.offsets.(k) and len = p.lengths.(k) in
         if len > 0 then begin
-          let oc =
-            Out_channel.open_gen [ Open_wronly; Open_binary ] 0 path
-          in
+          let oc = Out_channel.open_gen [ Open_wronly; Open_binary ] 0 path in
           Fun.protect
             ~finally:(fun () -> Out_channel.close oc)
             (fun () ->

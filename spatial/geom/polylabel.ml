@@ -130,8 +130,7 @@ let polygon_tagged ?precision (xs : int array) (ys : int array)
     invalid_arg "Polylabel.polygon_tagged: vertex range out of bounds";
   let prec = match precision with Some e -> Float.max e 1e-3 | None -> -1. in
   let out_xy = [| 0; 0 |] and out_d = [| 0. |] in
-  if n >= 256 then
-    rust_polylabel_tagged_rel xs ys rings r0 r1 prec out_xy out_d
+  if n >= 256 then rust_polylabel_tagged_rel xs ys rings r0 r1 prec out_xy out_d
   else rust_polylabel_tagged xs ys rings r0 r1 prec out_xy out_d;
   {
     x = Array.unsafe_get out_xy 0;

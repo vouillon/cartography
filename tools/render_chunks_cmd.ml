@@ -100,9 +100,7 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain
       let m, stats =
         Chunk_build.build ~options work_db tables ~manifest ~data
       in
-      let regions_path =
-        Filename.remove_extension manifest ^ ".regions.json"
-      in
+      let regions_path = Filename.remove_extension manifest ^ ".regions.json" in
       let n_regions =
         Osm_render.Regions.write_json ~frame:m.frame tables regions_path
       in

@@ -258,10 +258,9 @@ let raw_lines ?route_flags ?tier (module M : F.LINES) table =
   in
   let one_part = one_part_of M.lons in
   Q.scan table
-  |> Q.flat_map_batch
-       ~at_most_one:(Option.is_none route_flags)
-       "classify_line" Raw_line_out.def
-       [ M.osm_id; M.tag_keys; M.tag_values ] (fun b out ->
+  |> Q.flat_map_batch ~at_most_one:(Option.is_none route_flags)
+       "classify_line" Raw_line_out.def [ M.osm_id; M.tag_keys; M.tag_values ]
+       (fun b out ->
          let osm_id_v = Slice.Int.of_slice (Batch.column b M.osm_id) in
          let kc =
            Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
@@ -377,7 +376,9 @@ let joined ?tier table =
                Rows.commit out
              in
              let whole ~lons ~lats () =
-               emit ~osm_id:(Slice.Int.get osm_id_v row) ~lons ~lats
+               emit
+                 ~osm_id:(Slice.Int.get osm_id_v row)
+                 ~lons ~lats
                  ( Slice.Int.get min_lon_v row,
                    Slice.Int.get min_lat_v row,
                    Slice.Int.get max_lon_v row,
@@ -499,7 +500,8 @@ let materialize_coarse_polygons db (t : Build.tables) (tiers : tier array) =
             |> Q.flat_map_batch ~at_most_one:true "classify_coarse_area"
                  Cls_out.def [ P.tag_keys; P.tag_values ] (fun b out ->
                    let kc =
-                     Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
+                     Slice.String_list_codes.of_slice
+                       (Batch.column b P.tag_keys)
                    in
                    let vc =
                      Slice.String_list_codes.of_slice
@@ -565,7 +567,9 @@ let sources_with ~filter_tier ?coarse_polygons ?lines ?tier (t : Build.tables) =
     | None -> (
         match Build.cached_polygon_classes t.polygons with
         | Some cls_ba ->
-            let pred = match keep with Some f -> f | None -> fun c -> c >= 0 in
+            let pred =
+              match keep with Some f -> f | None -> fun c -> c >= 0
+            in
             let poly_tbl, poly_cls =
               Table.with_int8_column t.polygons ~name:"cls" cls_ba
                 ~decode:Build.poly_decode_style ~keep:pred ()
@@ -588,7 +592,8 @@ let sources_with ~filter_tier ?coarse_polygons ?lines ?tier (t : Build.tables) =
     | Some table -> [ joined ?tier table ]
     | None ->
         [
-          raw_lines ~route_flags:(Build.route_flags t) ?tier (module F.Lines)
+          raw_lines ~route_flags:(Build.route_flags t) ?tier
+            (module F.Lines)
             t.lines;
           raw_lines ?tier (module F.Coastlines) t.coastlines;
         ])
@@ -773,9 +778,7 @@ external rust_project_y_tagged_n :
 
 let simplify_py_key = Domain.DLS.new_key (fun () -> ref (Array.make 64 0))
 let area_py_key = Domain.DLS.new_key (fun () -> ref (Array.make 64 0))
-
 let shatter_builder_key = Domain.DLS.new_key Geom.Builder.create
-
 let const_poly2 = [| 0; 1 |]
 
 external rust_unproj_y_tagged : int array -> int array -> unit
@@ -1281,8 +1284,13 @@ let simplify_polygon ?on_grid ?on_clean_grid (t : topo_stats) ~cls ~tolerance xs
                 let dx2 = x3 - x2 and dy2 = y3 - y2 in
                 let dx3 = x0 - x3 and dy3 = y0 - y3 in
                 let lim = 1_000_000_000 in
-                abs dx0 < lim && abs dy0 < lim && abs dx1 < lim && abs dy1 < lim
-                && abs dx2 < lim && abs dy2 < lim && abs dx3 < lim
+                abs dx0 < lim
+                && abs dy0 < lim
+                && abs dx1 < lim
+                && abs dy1 < lim
+                && abs dx2 < lim
+                && abs dy2 < lim
+                && abs dx3 < lim
                 && abs dy3 < lim
                 &&
                 let c0 = (dx0 * dy1) - (dy0 * dx1)
@@ -1302,7 +1310,8 @@ let simplify_polygon ?on_grid ?on_clean_grid (t : topo_stats) ~cls ~tolerance xs
                   && (n = 3
                      ||
                      match
-                       Spatial_geom.Predicates.ring_self_intersects_arrays gx gy n
+                       Spatial_geom.Predicates.ring_self_intersects_arrays gx gy
+                         n
                      with
                      | Some false -> true
                      | _ -> false)
@@ -1374,9 +1383,7 @@ let simplify_fixes ?on_grid ?on_clean_grid ?topo ~tolerance ~snap
       if Array.length cur >= n_all then cur
       else begin
         let next =
-          Array.make
-            (max 64 (min 65_536 (max n_all (2 * Array.length cur))))
-            0
+          Array.make (max 64 (min 65_536 (max n_all (2 * Array.length cur)))) 0
         in
         r := next;
         next
@@ -1648,9 +1655,7 @@ let clip_lines_shifted ~cell ~ox ~oy (lines : Geom.Coords.t list) =
           go k' s s rest
       | [] -> run k first last
     in
-    (match List.rev segs_rev with
-    | (k, s) :: rest -> go k s s rest
-    | [] -> ());
+    (match List.rev segs_rev with (k, s) :: rest -> go k s s rest | [] -> ());
     if Geom.Builder.num_parts b > 0 then Some (Geom.Builder.multi_line b)
     else None
   in
@@ -1704,7 +1709,8 @@ let clip_lines_shifted ~cell ~ox ~oy (lines : Geom.Coords.t list) =
         done)
       lines;
     let keys =
-      List.sort Int.compare (Int_tbl.fold (fun key _ acc -> key :: acc) cells [])
+      List.sort Int.compare
+        (Int_tbl.fold (fun key _ acc -> key :: acc) cells [])
     in
     List.filter_map (fun key -> emit_cell key !(Int_tbl.find cells key)) keys
   end
@@ -1776,9 +1782,7 @@ let shatter_lines_arrays ~cell ~ox ~oy ~i0 ~i1 ~j0 ~j1 closed xs ys parts =
           go k' s s rest
       | [] -> run k first last
     in
-    (match List.rev segs_rev with
-    | (k, s) :: rest -> go k s s rest
-    | [] -> ());
+    (match List.rev segs_rev with (k, s) :: rest -> go k s s rest | [] -> ());
     if Geom.Builder.num_parts b > 0 then Some (of_builder_line b, None)
     else None
   in
@@ -1843,7 +1847,8 @@ let shatter_lines_arrays ~cell ~ox ~oy ~i0 ~i1 ~j0 ~j1 closed xs ys parts =
       done
     done;
     let keys =
-      List.sort Int.compare (Int_tbl.fold (fun key _ acc -> key :: acc) cells [])
+      List.sort Int.compare
+        (Int_tbl.fold (fun key _ acc -> key :: acc) cells [])
     in
     List.filter_map (fun key -> emit_cell key !(Int_tbl.find cells key)) keys
   end
@@ -1962,7 +1967,8 @@ let shatter_full ~cell ?(ox = 0) ?(oy = 0) ~outline_only
     done;
     Some !out
   end
-  else Some (shatter_lines_arrays ~cell ~ox ~oy ~i0 ~i1 ~j0 ~j1 closed xs ys parts)
+  else
+    Some (shatter_lines_arrays ~cell ~ox ~oy ~i0 ~i1 ~j0 ~j1 closed xs ys parts)
 
 let clip_lines ~cell lines = clip_lines_shifted ~cell ~ox:0 ~oy:0 lines
 
@@ -3537,8 +3543,7 @@ let transformed ?grid stats tier q =
                            if closed then
                              Record.set_int_subarray o Piece.polygons
                                const_poly2 0 2
-                           else
-                             Record.copy_from o Piece.polygons polygons_c row;
+                           else Record.copy_from o Piece.polygons polygons_c row;
                            Record.set_int o Piece.min_lon x0;
                            Record.set_int o Piece.min_lat y0;
                            Record.set_int o Piece.max_lon x1;
@@ -3973,8 +3978,7 @@ let query ?coarse_polygons ?lines ?grid tables tier =
              else
                source
                |> Q.filter
-                    (E.func1 "in_tier" Type.int Type.bool (in_tier tier)
-                       cls_col)
+                    (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
            in
            s |> transformed ?grid stats tier)
          (sources_with ~filter_tier:true ?coarse_polygons ?lines ~tier tables))

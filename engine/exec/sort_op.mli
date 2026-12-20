@@ -34,6 +34,6 @@ val merge_runs :
     when provided), runs are merged in contiguous stable multi-pass groups into
     temporary scratch stores (coalesced to [Store.disk_chunk_bytes], invoking
     [on_run_done i] as soon as input run [i] is consumed so its disk space can
-    be freed incrementally). Each pass uses
-    {!Merge.parallel_merge} when there are several ranges' worth of rows within
-    the budget, else one loser tree. Same rows in the same order either way. *)
+    be freed incrementally). Each pass uses {!Merge.parallel_merge} when there
+    are several ranges' worth of rows within the budget, else one loser tree.
+    Same rows in the same order either way. *)

@@ -39,7 +39,8 @@ type app = {
   mutable background : Map_pack.colour;
   mutable theme : Map_theme.t;
   mutable theme_auto : bool;
-  mutable theme_buttons : (Map_theme.t option * Dom_html.buttonElement Js.t) list;
+  mutable theme_buttons :
+    (Map_theme.t option * Dom_html.buttonElement Js.t) list;
   hud : Hud.t;
   info : string;
   info_url : string;
@@ -302,9 +303,7 @@ let install_input app =
     | _ -> ()
   in
   on Dom_html.Event.pointerdown (fun e ->
-      let ptype =
-        Js.to_string (Js.Unsafe.get e (Js.string "pointerType"))
-      in
+      let ptype = Js.to_string (Js.Unsafe.get e (Js.string "pointerType")) in
       let is_mouse = String.equal ptype "mouse"
       and is_touch = String.equal ptype "touch" in
       if is_mouse && e##.button <> 0 then Js._true
@@ -343,8 +342,10 @@ let install_input app =
         | _ -> dragging := None);
         on_marker := Option.is_some !dragging;
         if
-          is_touch && Int_tbl.length pointers = 0 && Option.is_none !dragging
-          && Option.is_none !one_hand && not was_moving
+          is_touch
+          && Int_tbl.length pointers = 0
+          && Option.is_none !dragging && Option.is_none !one_hand
+          && not was_moving
         then
           long_press_timer :=
             Some
@@ -363,85 +364,87 @@ let install_input app =
   on Dom_html.Event.pointermove (fun e ->
       if !long_pressed then Js._false
       else begin
-      let id = e##.pointerId in
-      (match Int_tbl.find_opt pointers id with
-      | None -> ()
-      | Some (x0, y0) ->
-          let rect = app.canvas##getBoundingClientRect in
-          let left = Js.to_float rect##.left
-          and top = Js.to_float rect##.top in
-          let x1 = Js.to_float e##.clientX -. left
-          and y1 = Js.to_float e##.clientY -. top in
-          let p1 = (x1, y1) in
-          moved :=
-            Float.max !moved
-              (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
-          if !moved >. 12. then cancel_long_press ();
-          (match (!dragging, app.route) with
-          | Some slot, Some _ ->
-              let x, y = frame_point p1 in
-              app.route_on_drag slot x y
-          | _ -> (
-              match
-                Int_tbl.fold
-                  (fun k p acc -> if k = id then acc else p :: acc)
-                  pointers []
-              with
-              | [] -> (
-                  match !one_hand with
-                  | Some (ax, ay, _, dragged) ->
-                      if !moved >. 6. then begin
-                        dragged := true;
-                        Location.on_user_pan app.location;
-                        let dz = (y1 -. y0) *. 0.012 in
-                        if dz <>. 0. then Camera.zoom_at app.cam (ax, ay) dz;
-                        app.schedule_save ()
-                      end
-                  | None ->
-                      if !moved >. 4. then Location.on_user_pan app.location;
-                      Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
-                      app.schedule_save ();
-                      (* Every position the pointer went through since the last
+        let id = e##.pointerId in
+        (match Int_tbl.find_opt pointers id with
+        | None -> ()
+        | Some (x0, y0) ->
+            let rect = app.canvas##getBoundingClientRect in
+            let left = Js.to_float rect##.left
+            and top = Js.to_float rect##.top in
+            let x1 = Js.to_float e##.clientX -. left
+            and y1 = Js.to_float e##.clientY -. top in
+            let p1 = (x1, y1) in
+            moved :=
+              Float.max !moved
+                (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
+            if !moved >. 12. then cancel_long_press ();
+            (match (!dragging, app.route) with
+            | Some slot, Some _ ->
+                let x, y = frame_point p1 in
+                app.route_on_drag slot x y
+            | _ -> (
+                match
+                  Int_tbl.fold
+                    (fun k p acc -> if k = id then acc else p :: acc)
+                    pointers []
+                with
+                | [] -> (
+                    match !one_hand with
+                    | Some (ax, ay, _, dragged) ->
+                        if !moved >. 6. then begin
+                          dragged := true;
+                          Location.on_user_pan app.location;
+                          let dz = (y1 -. y0) *. 0.012 in
+                          if dz <>. 0. then Camera.zoom_at app.cam (ax, ay) dz;
+                          app.schedule_save ()
+                        end
+                    | None ->
+                        if !moved >. 4. then Location.on_user_pan app.location;
+                        Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
+                        app.schedule_save ();
+                        (* Every position the pointer went through since the last
                          event, with its time. *)
-                      let all =
-                        if Js.Optdef.test (Js.Unsafe.coerce e)##.getCoalescedEvents
-                        then e##getCoalescedEvents
-                        else new%js Js.array_empty
-                      in
-                      if all##.length = 0 then
-                        Inertia.Velocity.add samples ~time:(time e) x1 y1 0.
-                      else
-                        for i = 0 to all##.length - 1 do
-                          Js.Optdef.iter (Js.array_get all i) (fun c ->
-                              Inertia.Velocity.add samples ~time:(time c)
-                                (Js.to_float c##.clientX -. left)
-                                (Js.to_float c##.clientY -. top)
-                                0.)
-                        done)
-              | [ (ox, oy) ] ->
-                  (* Two-finger pinch: the midpoint pans, the distance zooms. *)
-                  Location.on_user_pan app.location;
-                  let mx0 = (x0 +. ox) /. 2. and my0 = (y0 +. oy) /. 2. in
-                  let mx1 = (x1 +. ox) /. 2. and my1 = (y1 +. oy) /. 2. in
-                  Camera.pan app.cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
-                  let d0 = Float.hypot (x0 -. ox) (y0 -. oy)
-                  and d1 = Float.hypot (x1 -. ox) (y1 -. oy) in
-                  let dz =
-                    if d0 >. 1. && d1 >. 1. then Float.log2 (d1 /. d0) else 0.
-                  in
-                  if dz <>. 0. then Camera.zoom_at app.cam (mx1, my1) dz;
-                  app.schedule_save ();
-                  let px, py, pz = !pinch_pan in
-                  let px = px +. (mx1 -. mx0)
-                  and py = py +. (my1 -. my0)
-                  and pz = pz +. dz in
-                  pinch_pan := (px, py, pz);
-                  pinch_centre := (mx1, my1);
-                  Inertia.Velocity.add samples ~time:(time e) px py pz
-              | _ -> ()));
-          Int_tbl.replace pointers id p1;
-          request app);
-      Js._false
+                        let all =
+                          if
+                            Js.Optdef.test
+                              (Js.Unsafe.coerce e)##.getCoalescedEvents
+                          then e##getCoalescedEvents
+                          else new%js Js.array_empty
+                        in
+                        if all##.length = 0 then
+                          Inertia.Velocity.add samples ~time:(time e) x1 y1 0.
+                        else
+                          for i = 0 to all##.length - 1 do
+                            Js.Optdef.iter (Js.array_get all i) (fun c ->
+                                Inertia.Velocity.add samples ~time:(time c)
+                                  (Js.to_float c##.clientX -. left)
+                                  (Js.to_float c##.clientY -. top)
+                                  0.)
+                          done)
+                | [ (ox, oy) ] ->
+                    (* Two-finger pinch: the midpoint pans, the distance zooms. *)
+                    Location.on_user_pan app.location;
+                    let mx0 = (x0 +. ox) /. 2. and my0 = (y0 +. oy) /. 2. in
+                    let mx1 = (x1 +. ox) /. 2. and my1 = (y1 +. oy) /. 2. in
+                    Camera.pan app.cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
+                    let d0 = Float.hypot (x0 -. ox) (y0 -. oy)
+                    and d1 = Float.hypot (x1 -. ox) (y1 -. oy) in
+                    let dz =
+                      if d0 >. 1. && d1 >. 1. then Float.log2 (d1 /. d0) else 0.
+                    in
+                    if dz <>. 0. then Camera.zoom_at app.cam (mx1, my1) dz;
+                    app.schedule_save ();
+                    let px, py, pz = !pinch_pan in
+                    let px = px +. (mx1 -. mx0)
+                    and py = py +. (my1 -. my0)
+                    and pz = pz +. dz in
+                    pinch_pan := (px, py, pz);
+                    pinch_centre := (mx1, my1);
+                    Inertia.Velocity.add samples ~time:(time e) px py pz
+                | _ -> ()));
+            Int_tbl.replace pointers id p1;
+            request app);
+        Js._false
       end);
   let release ~cancel e =
     let id = e##.pointerId in
@@ -456,9 +459,7 @@ let install_input app =
             Some (Inertia.Velocity.estimate samples ~release:t, t, !pinch_centre);
       if Int_tbl.length pointers > 0 then restart t
       else begin
-        let ptype =
-          Js.to_string (Js.Unsafe.get e (Js.string "pointerType"))
-        in
+        let ptype = Js.to_string (Js.Unsafe.get e (Js.string "pointerType")) in
         let is_touch = String.equal ptype "touch" in
         (match !one_hand with
         | Some (ax, ay, _, dragged) ->
@@ -469,7 +470,7 @@ let install_input app =
               app.schedule_save ();
               request app
             end
-        | None ->
+        | None -> (
             if
               (not cancel) && is_touch && before = 1 && !moved <=. 6.
               && Option.is_none !dragging && (not !on_marker) && (not !stopped)
@@ -500,7 +501,7 @@ let install_input app =
                   Motion.fling motion ~time:start f ~anchor;
                   app.schedule_save ();
                   request app
-              | None -> ());
+              | None -> ()));
         Inertia.Velocity.clear samples;
         dragging := None
       end
@@ -755,9 +756,7 @@ let install_panel app r =
   head##.className := Js.string "route-head";
   let prof_wrap = Dom_html.createDiv document in
   prof_wrap##.className := Js.string "route-profiles";
-  let ordered =
-    Array.init (Array.length names) (fun k -> (k, names.(k)))
-  in
+  let ordered = Array.init (Array.length names) (fun k -> (k, names.(k))) in
   Array.stable_sort
     (fun (k0, n0) (k1, n1) ->
       let c = Int.compare (profile_rank n0) (profile_rank n1) in
@@ -780,7 +779,8 @@ let install_panel app r =
   close_btn##.className := Js.string "route-close";
   close_btn##.textContent := Js.some (Js.string "×");
   close_btn##.title := Js.string "Close directions";
-  close_btn##setAttribute (Js.string "aria-label") (Js.string "Close directions");
+  close_btn##setAttribute (Js.string "aria-label")
+    (Js.string "Close directions");
   Dom.appendChild head prof_wrap;
   Dom.appendChild head close_btn;
 
@@ -801,7 +801,8 @@ let install_panel app r =
   origin_gps_btn##.className := Js.string "route-slot-action gps-btn";
   origin_gps_btn##.innerHTML := Js.string svg_gps_sm;
   origin_gps_btn##.title := Js.string "Use current location";
-  origin_gps_btn##setAttribute (Js.string "aria-label")
+  origin_gps_btn##setAttribute
+    (Js.string "aria-label")
     (Js.string "Use current location");
   Dom.appendChild origin_row origin_dot;
   Dom.appendChild origin_row origin_text;
@@ -818,7 +819,8 @@ let install_panel app r =
   dest_clear_btn##.className := Js.string "route-slot-action";
   dest_clear_btn##.textContent := Js.some (Js.string "×");
   dest_clear_btn##.title := Js.string "Clear destination";
-  dest_clear_btn##setAttribute (Js.string "aria-label")
+  dest_clear_btn##setAttribute
+    (Js.string "aria-label")
     (Js.string "Clear destination");
   Dom.appendChild dest_row dest_dot;
   Dom.appendChild dest_row dest_text;
@@ -907,11 +909,14 @@ let install_panel app r =
             (if !panel_open || has_any then "map-btn active" else "map-btn"))
       app.route_btn;
     app.canvas##.className :=
-      Js.string (if !panel_open && Option.is_some !picking then "picking" else "");
+      Js.string
+        (if !panel_open && Option.is_some !picking then "picking" else "");
 
     (* Origin row *)
     let p0 = Route_ui.point r 0 in
-    let gps_active = !origin_use_gps && Option.is_some (Location.position app.location) in
+    let gps_active =
+      !origin_use_gps && Option.is_some (Location.position app.location)
+    in
     origin_dot##.className :=
       Js.string
         (if !origin_use_gps then "route-dot origin gps" else "route-dot origin");
@@ -919,8 +924,7 @@ let install_panel app r =
       match !picking with Some s -> s = slot | None -> false
     in
     origin_row##.className :=
-      Js.string
-        (if is_picking 0 then "route-slot picking" else "route-slot");
+      Js.string (if is_picking 0 then "route-slot picking" else "route-slot");
     let o_txt, o_placeholder =
       if is_picking 0 then ("Tap map to set origin…", true)
       else if !origin_use_gps then
@@ -940,14 +944,13 @@ let install_panel app r =
       Js.string
         (if o_placeholder then "route-slot-text placeholder"
          else "route-slot-text");
-    origin_gps_btn##.style##.display :=
-      Js.string (if !origin_use_gps then "none" else "");
+    origin_gps_btn##.style##.display
+    := Js.string (if !origin_use_gps then "none" else "");
 
     (* Destination row *)
     let p1 = Route_ui.point r 1 in
     dest_row##.className :=
-      Js.string
-        (if is_picking 1 then "route-slot picking" else "route-slot");
+      Js.string (if is_picking 1 then "route-slot picking" else "route-slot");
     let d_txt, d_placeholder =
       if is_picking 1 then ("Tap map to set destination…", true)
       else
@@ -961,8 +964,8 @@ let install_panel app r =
       Js.string
         (if d_placeholder then "route-slot-text placeholder"
          else "route-slot-text");
-    dest_clear_btn##.style##.display :=
-      Js.string (if Option.is_some p1 then "" else "none");
+    dest_clear_btn##.style##.display
+    := Js.string (if Option.is_some p1 then "" else "none");
 
     (* Summary & actions *)
     let st = Route_ui.status r and pend = Route_ui.pending r in
@@ -996,10 +999,10 @@ let install_panel app r =
               | None -> "")
         in
         elev_el##.textContent := Js.some (Js.string elev_txt);
-        elev_el##.style##.display :=
-          Js.string (if String.length elev_txt > 0 then "" else "none");
-        live_badge##.style##.display :=
-          Js.string (if gps_active then "" else "none");
+        elev_el##.style##.display
+        := Js.string (if String.length elev_txt > 0 then "" else "none");
+        live_badge##.style##.display
+        := Js.string (if gps_active then "" else "none");
         actions_row##.style##.display := Js.string "";
         fit_btn##.style##.display := Js.string "";
         clear_btn##.style##.display := Js.string ""
@@ -1011,7 +1014,9 @@ let install_panel app r =
           if pend > 0 then ("Calculating route…", false)
           else if st = 1 then
             let _, pname = profile_meta names.(cur_prof) in
-            (Printf.sprintf "No %s route found between these points" (String.lowercase_ascii pname), true)
+            ( Printf.sprintf "No %s route found between these points"
+                (String.lowercase_ascii pname),
+              true )
           else if st < 0 then ("Could not compute route", true)
           else if Option.is_none p1 then
             ("Tap anywhere on the map to set destination", false)
@@ -1024,10 +1029,11 @@ let install_panel app r =
         status_el##.textContent := Js.some (Js.string msg);
         status_el##.className :=
           Js.string (if is_err then "route-status error" else "route-status");
-        actions_row##.style##.display :=
-          Js.string (if has_any then "" else "none");
+        actions_row##.style##.display
+        := Js.string (if has_any then "" else "none");
         fit_btn##.style##.display := Js.string "none";
-        clear_btn##.style##.display := Js.string (if has_any then "" else "none")
+        clear_btn##.style##.display
+        := Js.string (if has_any then "" else "none")
   in
 
   let apply_gps_origin ~interactive =
@@ -1053,7 +1059,9 @@ let install_panel app r =
     | None -> ()
     | Some (min_x, min_y, max_x, max_y) ->
         Location.on_user_pan app.location;
-        let pad_l = if app.cam.width >=. 640. && !panel_open then 340. else 40. in
+        let pad_l =
+          if app.cam.width >=. 640. && !panel_open then 340. else 40.
+        in
         let pad_r = 68. and pad_t = 60. and pad_b = 60. in
         let avail_w = Float.max 120. (app.cam.width -. pad_l -. pad_r)
         and avail_h = Float.max 120. (app.cam.height -. pad_t -. pad_b) in
@@ -1116,7 +1124,7 @@ let install_panel app r =
   origin_row##.onclick :=
     Dom_html.handler (fun _ ->
         legacy_pick := false;
-        picking := (match !picking with Some 0 -> None | _ -> Some 0);
+        (picking := match !picking with Some 0 -> None | _ -> Some 0);
         sync ();
         Js._false);
 
@@ -1131,7 +1139,7 @@ let install_panel app r =
   dest_row##.onclick :=
     Dom_html.handler (fun _ ->
         legacy_pick := false;
-        picking := (match !picking with Some 1 -> None | _ -> Some 1);
+        (picking := match !picking with Some 1 -> None | _ -> Some 1);
         sync ();
         Js._false);
 
@@ -1210,11 +1218,11 @@ let install_panel app r =
           last_gps_origin := Some (fx, fy);
           slot_labels.(0) <- None;
           Route_ui.set_point r 0 fx fy;
-          (match !picking with
+          match !picking with
           | Some 0 ->
               picking :=
                 if Option.is_none (Route_ui.point r 1) then Some 1 else None
-          | _ -> ())
+          | _ -> ()
         end
       end;
       sync ());
@@ -1243,8 +1251,7 @@ let install_panel app r =
         origin_use_gps := false;
         last_gps_origin := None;
         Route_ui.set_point r 0 fx fy;
-        picking :=
-          if Option.is_none (Route_ui.point r 1) then Some 1 else None
+        picking := if Option.is_none (Route_ui.point r 1) then Some 1 else None
       end
       else begin
         Route_ui.set_point r 1 fx fy;
@@ -1283,7 +1290,8 @@ let install_panel app r =
               | Some ll -> (
                   match Label_layer.pick ll app.cam screen_p with
                   | Some pk when String.length pk.text > 0 ->
-                      Some (String.map (function '\n' -> ' ' | c -> c) pk.text)
+                      Some
+                        (String.map (function '\n' -> ' ' | c -> c) pk.text)
                   | _ -> None)
             in
             slot_labels.(slot) <- picked_label;
@@ -1456,8 +1464,8 @@ let bench_env app =
 let system_prefers_dark () =
   Js.to_bool
     (Js.Unsafe.js_expr
-       "Boolean(window.matchMedia && \
-        window.matchMedia('(prefers-color-scheme: dark)').matches)")
+       "Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: \
+        dark)').matches)")
 
 let auto_theme () =
   if system_prefers_dark () then Map_theme.Dark else Map_theme.General
@@ -1487,9 +1495,7 @@ let apply_theme ?(auto = false) app th =
   List.iter
     (fun (choice, btn) ->
       let active =
-        match choice with
-        | None -> auto
-        | Some t -> (not auto) && t == th
+        match choice with None -> auto | Some t -> (not auto) && t == th
       in
       btn##.className :=
         Js.string (if active then "style-btn active" else "style-btn"))
@@ -1523,8 +1529,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             render app)));
   set "setLocation"
     (f
-       (Js.wrap_callback
-          (fun lon lat acc (hdg : Js.Unsafe.any) ->
+       (Js.wrap_callback (fun lon lat acc (hdg : Js.Unsafe.any) ->
             let heading =
               if String.equal (Js.to_string (Js.typeof hdg)) "number" then
                 let v = Js.float_of_number (Js.Unsafe.coerce hdg) in
@@ -1536,7 +1541,8 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             render app)));
   set "clearLocation"
     (f (Js.wrap_callback (fun () -> Location.clear app.location)));
-  set "recenter" (f (Js.wrap_callback (fun () -> Location.recenter app.location)));
+  set "recenter"
+    (f (Js.wrap_callback (fun () -> Location.recenter app.location)));
   set "inspect"
     (f
        (Js.wrap_callback (fun x y ->
@@ -2026,8 +2032,7 @@ let hash_view () =
     | kv :: rest -> (
         match String.index_opt kv '=' with
         | Some i when String.equal (String.sub kv 0 i) "view" ->
-            parse_view_triple
-              (String.sub kv (i + 1) (String.length kv - i - 1))
+            parse_view_triple (String.sub kv (i + 1) (String.length kv - i - 1))
         | _ -> find rest)
   in
   find (String.split_on_char '&' h)
@@ -2070,36 +2075,35 @@ let make_saver ~enabled app =
       let lon = Mercator.lon_of_x (app.cam.cx +. f.origin_x)
       and lat = Mercator.lat_of_y (app.cam.cy +. f.origin_y)
       and zoom = app.cam.zoom in
-      if Float.is_finite lon && Float.is_finite lat && Float.is_finite zoom then
-        begin
-          let v =
-            Printf.sprintf "%.5f,%.5f,%.2f,%s" lon lat zoom
-              (if app.theme_auto then "auto" else Map_theme.to_string app.theme)
-          in
-          ignore
-            (Js.Unsafe.fun_call
-               (Js.Unsafe.js_expr
-                  "(function(k,v){ try { localStorage.setItem(k,v); } \
-                   catch(e){} })")
-               [|
-                 Js.Unsafe.inject (Js.string (storage_key app.info_url));
-                 Js.Unsafe.inject (Js.string v);
-               |]);
-          let hash = Printf.sprintf "#view=%.5f,%.5f,%.2f" lon lat zoom in
-          ignore
-            (Js.Unsafe.fun_call
-               (Js.Unsafe.js_expr
-                  "(function(h){ try { history.replaceState(null, '', \
-                   location.pathname + location.search + h); } catch(e){} })")
-               [| Js.Unsafe.inject (Js.string hash) |])
-        end
+      if Float.is_finite lon && Float.is_finite lat && Float.is_finite zoom then begin
+        let v =
+          Printf.sprintf "%.5f,%.5f,%.2f,%s" lon lat zoom
+            (if app.theme_auto then "auto" else Map_theme.to_string app.theme)
+        in
+        ignore
+          (Js.Unsafe.fun_call
+             (Js.Unsafe.js_expr
+                "(function(k,v){ try { localStorage.setItem(k,v); } catch(e){} \
+                 })")
+             [|
+               Js.Unsafe.inject (Js.string (storage_key app.info_url));
+               Js.Unsafe.inject (Js.string v);
+             |]);
+        let hash = Printf.sprintf "#view=%.5f,%.5f,%.2f" lon lat zoom in
+        ignore
+          (Js.Unsafe.fun_call
+             (Js.Unsafe.js_expr
+                "(function(h){ try { history.replaceState(null, '', \
+                 location.pathname + location.search + h); } catch(e){} })")
+             [| Js.Unsafe.inject (Js.string hash) |])
+      end
     in
     fun () ->
       Option.iter (fun id -> Dom_html.window##clearTimeout id) !timer;
       timer :=
         Some
-          (Dom_html.window##setTimeout (Js.wrap_callback commit)
-             (Js.float 450.))
+          (Dom_html.window##setTimeout
+             (Js.wrap_callback commit) (Js.float 450.))
 
 (* ---- Scale bar and attribution ---- *)
 
@@ -2225,7 +2229,9 @@ let install_inspect app ~toast =
   Dom.appendChild sheet coords_el;
   Dom.appendChild sheet actions;
   Dom.appendChild document##.body sheet;
-  let current : (string * float * float * float * float) option ref = ref None in
+  let current : (string * float * float * float * float) option ref =
+    ref None
+  in
   let close () =
     current := None;
     sheet##.className := Js.string ""
@@ -2412,7 +2418,8 @@ let install_controls app =
             (Js.Unsafe.js_expr
                "(function(){ try { if (document.fullscreenElement) \
                 document.exitFullscreen(); else \
-                document.documentElement.requestFullscreen(); } catch(e){} })()");
+                document.documentElement.requestFullscreen(); } catch(e){} \
+                })()");
           Js._false);
     ignore
       (Dom_html.addEventListener document
@@ -2532,8 +2539,8 @@ let install_controls app =
         ~initial:app.relief_enabled ~on_toggle:(fun on ->
           app.relief_enabled <- on;
           request app));
-  make_toggle ~id:"toggle-hud" ~label:"Debug HUD"
-    ~initial:(not app.hud_hidden) ~on_toggle:(fun on ->
+  make_toggle ~id:"toggle-hud" ~label:"Debug HUD" ~initial:(not app.hud_hidden)
+    ~on_toggle:(fun on ->
       app.hud_hidden <- not on;
       Hud.set_visible app.hud on;
       if on then begin
@@ -2554,7 +2561,8 @@ let install_controls app =
     pop##.className := Js.string (if v then "open" else "");
     layers_btn##.className :=
       Js.string (if v then "map-btn active" else "map-btn");
-    layers_btn##setAttribute (Js.string "aria-expanded")
+    layers_btn##setAttribute
+      (Js.string "aria-expanded")
       (Js.string (if v then "true" else "false"))
   in
   layers_btn##.onclick :=
@@ -2649,7 +2657,11 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false) ?labels ?relief hud
         and cy = Mercator.y_of_lat (clamp_lat lat) -. frame.origin_y
         and zoom = Float.max cam.zoom min_zoom in
         Motion.move_to motion ~time:(now ()) ~duration_ms:320. ~cx ~cy ~zoom;
-        Option.iter (fun a -> a.schedule_save (); request a) !app_ref)
+        Option.iter
+          (fun a ->
+            a.schedule_save ();
+            request a)
+          !app_ref)
       ~on_toast:toast
   in
   let hud_hidden = not (Option.equal String.equal (param "hud") (Some "1")) in
@@ -2760,7 +2772,9 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false) ?labels ?relief hud
             | None -> None)
         | None -> None)
   in
-  Option.iter (fun (lon, lat, zoom) -> set_view app ~lon ~lat ~zoom) initial_view;
+  Option.iter
+    (fun (lon, lat, zoom) -> set_view app ~lon ~lat ~zoom)
+    initial_view;
   install_input app;
   install_controls app;
   if
@@ -2772,8 +2786,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false) ?labels ?relief hud
   | Some _, Some spec -> (
       let point s =
         match List.map float_of_string_opt (String.split_on_char ',' s) with
-        | [ Some lon; Some lat ]
-          when Float.is_finite lon && Float.is_finite lat ->
+        | [ Some lon; Some lat ] when Float.is_finite lon && Float.is_finite lat
+          ->
             Some
               ( Mercator.x_of_lon lon -. f.origin_x,
                 Mercator.y_of_lat (clamp_lat lat) -. f.origin_y )
@@ -2912,7 +2926,9 @@ let start_map hud url buf ~fetch_ms ~routing =
   let m = Map_manifest.read (Pack_source.of_array_buffer buf) in
   let read_ms = now () -. t0 in
   let depth = match param "depth" with Some "0" -> false | _ -> true in
-  let multidraw = match param "multidraw" with Some "0" -> false | _ -> true in
+  let multidraw =
+    match param "multidraw" with Some "0" -> false | _ -> true
+  in
   let canvas, gl = new_canvas ~depth () in
   let decoder : Chunk_renderer.decoder =
     match (param "decoder", !tricodec) with
@@ -3014,8 +3030,8 @@ let start_map hud url buf ~fetch_ms ~routing =
         None
   in
   let loader =
-    Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages ?limit ?budget
-      ~check ?max_length renderer m ~data_url ~on_change
+    Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages ?limit
+      ?budget ~check ?max_length renderer m ~data_url ~on_change
   in
   Chunk_loader.set_tier loader (Option.bind (param "tier") int_of_string_opt);
   (match param "layering" with
@@ -3137,15 +3153,17 @@ let start_map hud url buf ~fetch_ms ~routing =
   let a =
     start ~theme ~theme_auto ?labels ?relief hud ~url
       ~scene:(Chunked (renderer, loader))
-      ~gl ~canvas ~frame:m.frame ~background:(Chunk_renderer.background renderer)
-      ~info ~overlays:(Chunk_renderer.overlays renderer) ~zero_copy ~routing
+      ~gl ~canvas ~frame:m.frame
+      ~background:(Chunk_renderer.background renderer)
+      ~info
+      ~overlays:(Chunk_renderer.overlays renderer)
+      ~zero_copy ~routing
   in
   app := Some a;
   (* M8: the manifest's chunks for the offline store, named regions CTA and drawer. *)
   Offline.register_map ~url pages;
   let update_cta, toggle_drawer =
-    Offline.install_regions
-      ~on_toast:a.toast
+    Offline.install_regions ~on_toast:a.toast
       ~on_focus:(fun box ->
         if Array.length box = 4 then begin
           Motion.stop a.motion;
@@ -3153,14 +3171,16 @@ let start_map hud url buf ~fetch_ms ~routing =
           let min_x = Mercator.x_of_lon box.(0) -. m.frame.origin_x
           and min_y = Mercator.y_of_lat (clamp_lat box.(1)) -. m.frame.origin_y
           and max_x = Mercator.x_of_lon box.(2) -. m.frame.origin_x
-          and max_y = Mercator.y_of_lat (clamp_lat box.(3)) -. m.frame.origin_y in
+          and max_y =
+            Mercator.y_of_lat (clamp_lat box.(3)) -. m.frame.origin_y
+          in
           Camera.fit a.cam ~min_x ~min_y ~max_x ~max_y;
           a.schedule_save ();
           request a
         end)
       ~cam:a.cam ~map_url:url ~data_url pages
-      ~dem:(Option.map Relief.directory relief) ~routing:(fun () ->
-        Option.map Route_ui.routing a.route)
+      ~dem:(Option.map Relief.directory relief)
+      ~routing:(fun () -> Option.map Route_ui.routing a.route)
       ()
   in
   a.update_offline_cta <- update_cta;
@@ -3220,9 +3240,7 @@ and load_routing_from url =
             let t1 = now () in
             (* A pack refused (an older format...): its message, not an OCaml exception
                    the page's handler can only show as "[object WebAssembly.Exception]". *)
-            (match
-               Routing.open_any ?store:!Offline.store exports p ~url
-             with
+            (match Routing.open_any ?store:!Offline.store exports p ~url with
               | r -> r
               | exception (Container.Format_error m | Failure m) ->
                   Promise.reject
@@ -3289,8 +3307,7 @@ let () =
      writing/falling back to the store. *)
   ignore (Offline.start param : unit Promise.t);
   let map =
-    Offline.fetch_manifest url
-    |> Promise.map (fun buf -> (buf, now () -. t0))
+    Offline.fetch_manifest url |> Promise.map (fun buf -> (buf, now () -. t0))
   in
   let routing = load_routing ~pack:url in
   ignore

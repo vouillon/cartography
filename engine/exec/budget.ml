@@ -35,7 +35,8 @@ let[@inline] batch_cap () =
   match Settings.memory () with
   | Some limit ->
       let d = Engine_pool.Pool.domains () in
-      if d > 1 && limit >= 64 lsl 20 then min (1 lsl 20) (limit / (64 * d)) else 0
+      if d > 1 && limit >= 64 lsl 20 then min (1 lsl 20) (limit / (64 * d))
+      else 0
   | None -> 0
 
 let rec take_local c n =
@@ -52,7 +53,8 @@ let try_reserve n =
   if n <= 0 then true
   else
     let cap = batch_cap () in
-    if cap > 0 && n <= cap && take_local (Domain.DLS.get local_credit_key) n then true
+    if cap > 0 && n <= cap && take_local (Domain.DLS.get local_credit_key) n
+    then true
     else
       match Settings.memory () with
       | None ->
@@ -61,7 +63,10 @@ let try_reserve n =
       | Some limit ->
           let rec go ~flushed =
             let r = Atomic.get reserved in
-            let want = if cap > 0 && n <= cap then min (limit - r) (max n (cap / 2)) else n in
+            let want =
+              if cap > 0 && n <= cap then min (limit - r) (max n (cap / 2))
+              else n
+            in
             if r + n > limit then
               if (not flushed) && Atomic.get has_credits then begin
                 flush_all ();
@@ -75,7 +80,9 @@ let try_reserve n =
               raise_peak (r + want);
               let extra = want - n in
               if extra > 0 then begin
-                ignore (Atomic.fetch_and_add (Domain.DLS.get local_credit_key) extra : int);
+                ignore
+                  (Atomic.fetch_and_add (Domain.DLS.get local_credit_key) extra
+                    : int);
                 if not (Atomic.get has_credits) then Atomic.set has_credits true
               end;
               true
@@ -94,7 +101,8 @@ let sites_lock = Mutex.create ()
 let force ?(site = "other") n =
   if n > 0 then begin
     let cap = batch_cap () in
-    if cap > 0 && n <= cap && take_local (Domain.DLS.get local_credit_key) n then ()
+    if cap > 0 && n <= cap && take_local (Domain.DLS.get local_credit_key) n
+    then ()
     else begin
       let r = Atomic.fetch_and_add reserved n + n in
       raise_peak r;

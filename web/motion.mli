@@ -33,10 +33,17 @@ val wheel_notch : t -> time:float -> float * float -> float -> unit
     at what is under [p] now. Stops a fling. *)
 
 val move_to :
-  t -> time:float -> duration_ms:float -> cx:float -> cy:float -> zoom:float -> unit
+  t ->
+  time:float ->
+  duration_ms:float ->
+  cx:float ->
+  cy:float ->
+  zoom:float ->
+  unit
 (** [move_to m ~time ~duration_ms ~cx ~cy ~zoom]: smoothly eases the camera to
     [(cx, cy, zoom)] over [duration_ms] milliseconds (or snaps at once when
-    inertia is disabled or [duration_ms <= 0]). Stops any fling or wheel ease. *)
+    inertia is disabled or [duration_ms <= 0]). Stops any fling or wheel ease.
+*)
 
 val stop : t -> unit
 (** Stops everything where it is (a press; a scripted move). *)

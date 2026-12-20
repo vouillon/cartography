@@ -79,7 +79,8 @@ let draw t lp ~cx ~cy ~ppu ~w ~h ~dpr =
                 Line_program.draw lp ~bridge_shadow:(spread *. dpr)
                   ~first:b.first ~count:b.count ~colour:b.colour ~half_width:hw
             | Chevrons spacing ->
-                Line_program.draw lp ~chevrons:(spacing *. dpr, dpr)
+                Line_program.draw lp
+                  ~chevrons:(spacing *. dpr, dpr)
                   ~first:b.first ~count:b.count ~colour:b.colour ~half_width:hw);
             incr calls;
             segments := !segments + b.count - 1

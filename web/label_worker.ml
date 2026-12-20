@@ -164,7 +164,8 @@ let rec text_width ms styles ~cls text =
       end;
       let tr = styles.(cls).tracking_px *. ms.dpr in
       if tr <>. ms.tracking then begin
-        Js.Unsafe.set ms.ctx (Js.string "letterSpacing")
+        Js.Unsafe.set ms.ctx
+          (Js.string "letterSpacing")
           (str (if tr >. 0. then Printf.sprintf "%.2fpx" tr else "0px"));
         ms.tracking <- tr
       end;
@@ -244,9 +245,12 @@ let make_port p =
              Int_tbl.remove pt.waiting id;
              k d
          | None -> ()));
-  Js.Unsafe.set p (Js.string "onmessageerror")
+  Js.Unsafe.set p
+    (Js.string "onmessageerror")
     (Js.wrap_callback (fun _ ->
-         let pending = Int_tbl.fold (fun _ (_, f) acc -> f :: acc) pt.waiting [] in
+         let pending =
+           Int_tbl.fold (fun _ (_, f) acc -> f :: acc) pt.waiting []
+         in
          Int_tbl.clear pt.waiting;
          List.iter (fun f -> f "store port message error") pending));
   pt
@@ -495,13 +499,14 @@ and back_off st i = back_off_many st [ i ]
    compressed v2 chunk into an OCaml string just to inspect its 22-byte header. *)
 and u8_source (u8 : Typed_array.uint8Array Js.t) : Container.source =
   let length = u8##.length in
-  let base = Pack_source.of_array_buffer u8##.buffer and off = u8##.byteOffset in
+  let base = Pack_source.of_array_buffer u8##.buffer
+  and off = u8##.byteOffset in
   let check pos len size =
     if pos < 0 || len < 0 || pos > length || len > (length - pos) / size then
       raise
         (Container.Format_error
-           (Printf.sprintf "label chunk: range %d+%d*%d out of %d bytes" pos
-              len size length))
+           (Printf.sprintf "label chunk: range %d+%d*%d out of %d bytes" pos len
+              size length))
   in
   {
     length;
@@ -550,8 +555,7 @@ and receive st i (u8 : Typed_array.uint8Array Js.t) =
     st.clock <- st.clock + 1;
     Int_tbl.replace st.stamps i st.clock;
     if fresh then
-      st.label_bytes <-
-        st.label_bytes + (2 * (Int_tbl.find st.records i).length);
+      st.label_bytes <- st.label_bytes + (2 * (Int_tbl.find st.records i).length);
     evict st;
     schedule st
   in
@@ -779,8 +783,8 @@ and fetch_net st (range : int Chunk_policy.range) =
                           new%js Typed_array.uint8Array_fromBuffer
                             (buf##slice pos (pos + rc.length))
                         else
-                          new%js Typed_array.uint8Array_inBuffer buf pos
-                            rc.length
+                          new%js Typed_array.uint8Array_inBuffer
+                            buf pos rc.length
                       in
                       receive st i u8
                   with _ ->
@@ -956,8 +960,7 @@ and decode st ~pass i (ch : Map_labels.t) =
       ys = [||];
     }
   in
-  let cands = Array.make n dummy_cand
-  and chunk_zooms = Array.make n (0., 0.) in
+  let cands = Array.make n dummy_cand and chunk_zooms = Array.make n (0., 0.) in
   let idx = ref 0 in
   Array.iter
     (fun (l : Map_labels.label) ->
@@ -1212,7 +1215,10 @@ and images_of st (j : job) own_placed poi_placed : img_item list =
       let dpr = st.ms.dpr and icons = st.m.extras.icons in
       let cx = (x0 +. x1) /. 2. and cy = (y0 +. y1) /. 2. in
       let hx = (x1 -. x0) /. 3. and hy = (y1 -. y0) /. 3. in
-      let ix0 = cx -. hx and iy0 = cy -. hy and ix1 = cx +. hx and iy1 = cy +. hy in
+      let ix0 = cx -. hx
+      and iy0 = cy -. hy
+      and ix1 = cx +. hx
+      and iy1 = cy +. hy in
       let inner = ref [] and outer = ref [] in
       let emit ~in_view item =
         if in_view then inner := item :: !inner else outer := item :: !outer
@@ -1351,9 +1357,7 @@ and draw_batch st (batch : img_item list) =
 and send st (j : job) k own_placed poi_placed =
   let t0 = now () in
   let images = images_of st j own_placed poi_placed in
-  let ecls, etexts =
-    key_arrays (List.map (fun (k, _, _, _, _) -> k) images)
-  in
+  let ecls, etexts = key_arrays (List.map (fun (k, _, _, _, _) -> k) images) in
   let n0 = Array.length own_placed and n1 = Array.length poi_placed in
   let placed = new%js Typed_array.float64Array (6 * (n0 + n1)) in
   let new_cands = ref [] and n_new = ref 0 and n_xy = ref 0 in
@@ -1633,7 +1637,9 @@ let on_view st (d : Js.Unsafe.any) =
   let theme =
     let tf = field d "theme" in
     if present tf then
-      Option.value (Map_theme.of_string (to_string tf)) ~default:Map_theme.General
+      Option.value
+        (Map_theme.of_string (to_string tf))
+        ~default:Map_theme.General
     else st.theme
   in
   if dpr <>. st.ms.dpr || ah <> st.ms.ah then begin
@@ -1868,8 +1874,7 @@ let on_init (d : Js.Unsafe.any) =
       imgs = 0;
     }
   in
-  Js.Unsafe.set p1 (Js.string "onmessage")
-    (Js.wrap_callback (fun _ -> tick st));
+  Js.Unsafe.set p1 (Js.string "onmessage") (Js.wrap_callback (fun _ -> tick st));
   state := Some st;
   post [ ("op", str "inited"); ("ms", num (now () -. t0)) ]
 

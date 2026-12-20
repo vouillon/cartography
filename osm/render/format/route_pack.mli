@@ -135,8 +135,8 @@ val read_cells_manifest : Container.source -> cells_manifest
     @raise Container.Format_error *)
 
 val load_cells_page : cells_manifest -> int -> Container.source -> int list
-(** Parses [OSMRCPAG] page [pg], installs its chunks and cells into the
-    manifest in place, and returns the chunk ids present in the page.
+(** Parses [OSMRCPAG] page [pg], installs its chunks and cells into the manifest
+    in place, and returns the chunk ids present in the page.
     @raise Container.Format_error *)
 
 val chunk_count : cells_manifest -> int

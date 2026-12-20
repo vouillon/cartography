@@ -76,9 +76,8 @@ type candidate = {
       (** CSS pixels; 0: no repeat, no distance between same texts. *)
   max_angle : float;  (** Degrees. *)
   offset : float;
-      (** Line labels: perpendicular normal offset from the path, CSS pixels
-          (0: on the line; positive: above the left-to-right reading direction).
-      *)
+      (** Line labels: perpendicular normal offset from the path, CSS pixels (0:
+          on the line; positive: above the left-to-right reading direction). *)
   shield : bool;
       (** Line labels: draw as an upright pill/badge centred on the path rather
           than curved along it. *)
@@ -102,8 +101,8 @@ type placed = {
       (** Line labels: arc length of the centre along the path, metres. *)
   reversed : bool;  (** Line labels: laid along the path backwards. *)
   icon_only : bool;
-      (** Point of interest placed as its icon alone (unnamed, or text
-          collided / did not fit). *)
+      (** Point of interest placed as its icon alone (unnamed, or text collided
+          / did not fit). *)
   boxes : (float * float * float * float) list;
       (** The boxes it occupies, world pixels: [x0, y0, x1, y1]. *)
 }

@@ -507,7 +507,9 @@ let bike_barrier_blocked = function
       true
   | _ -> false
 
-let foot_barrier_blocked = function "fence" | "hedge" | "wall" -> true | _ -> false
+let foot_barrier_blocked = function
+  | "fence" | "hedge" | "wall" -> true
+  | _ -> false
 
 let car_b_access_slots = [ 1; 2; 3; 4 ]
 let bike_b_access_slots = [ 5; 3; 4 ]
@@ -523,6 +525,10 @@ let barrier_flags_from_slots (s : string option array) =
         | None -> default_blocked b
       in
       let c = if check car_b_access_slots car_barrier_blocked then 4 else 0 in
-      let bi = if check bike_b_access_slots bike_barrier_blocked then 8 else 0 in
-      let f = if check foot_b_access_slots foot_barrier_blocked then 16 else 0 in
+      let bi =
+        if check bike_b_access_slots bike_barrier_blocked then 8 else 0
+      in
+      let f =
+        if check foot_b_access_slots foot_barrier_blocked then 16 else 0
+      in
       2 lor c lor bi lor f

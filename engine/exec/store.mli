@@ -32,7 +32,8 @@ val add_to_disk : t -> Column.any array -> unit
 
 val add_to_disk_destroy : t -> Column.any array -> unit
 (** Like {!add_to_disk}, but synchronously releases the chunk's backing buffers
-    via {!Column.try_destroy} after writing. Caller must exclusively own [cols]. *)
+    via {!Column.try_destroy} after writing. Caller must exclusively own [cols].
+*)
 
 val types : t -> Type.any array
 
@@ -64,7 +65,8 @@ val iter : t -> (Column.any array -> unit) -> unit
 
 val iter_seq : t -> (Column.any array -> unit) -> unit
 (** Like {!iter}, but always decodes disk chunks sequentially on the calling
-    domain (avoiding nested pool prefetching when called inside parallel tasks). *)
+    domain (avoiding nested pool prefetching when called inside parallel tasks).
+*)
 
 val to_columns : t -> Column.any array
 (** All the rows, as one chunk in memory (outside the budget). *)
@@ -85,9 +87,9 @@ val spill_destroy : t -> unit
     exclusively own all chunks stored in [t]. *)
 
 val advise_before : t -> int -> int ref -> unit
-(** [advise_before t chunk last_byte]: advises the OS ([MADV_DONTNEED]) on
-    disk chunks strictly before [chunk] in batches of 16 MiB, advancing
-    [last_byte]. Safe for sequential single-pass consumers like merge runs. *)
+(** [advise_before t chunk last_byte]: advises the OS ([MADV_DONTNEED]) on disk
+    chunks strictly before [chunk] in batches of 16 MiB, advancing [last_byte].
+    Safe for sequential single-pass consumers like merge runs. *)
 
 val set_on_spill : (unit -> unit) -> unit
 (** Registers a hook invoked when a store spills to disk (used by {!Exec} to

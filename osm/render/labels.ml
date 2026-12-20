@@ -309,9 +309,8 @@ end
 
 module Int_tbl = Hashtbl.Make (Int)
 
-let isolate_core ~n ~(ids : Engine_buffer.int64s)
-    ~(prio : Engine_buffer.int64s) ~(floor_arr : Engine_buffer.float64s)
-    ~(latest_arr : Engine_buffer.float64s)
+let isolate_core ~n ~(ids : Engine_buffer.int64s) ~(prio : Engine_buffer.int64s)
+    ~(floor_arr : Engine_buffer.float64s) ~(latest_arr : Engine_buffer.float64s)
     ~(until_arr : Engine_buffer.float64s) ~(px_arr : Engine_buffer.float64s)
     ~(py_arr : Engine_buffer.float64s) =
   let module A = Bigarray.Array1 in
@@ -814,10 +813,10 @@ let area_anchor_n px lats n_verts rings polygons n_polys =
       let j = if i = n - 1 then 0 else i + 1 in
       s :=
         !s
-        +. ((float (Array.unsafe_get px (a + i))
-            *. float (Array.unsafe_get py (a + j)))
-           -. (float (Array.unsafe_get px (a + j))
-              *. float (Array.unsafe_get py (a + i))))
+        +. (float (Array.unsafe_get px (a + i))
+            *. float (Array.unsafe_get py (a + j))
+           -. float (Array.unsafe_get px (a + j))
+              *. float (Array.unsafe_get py (a + i)))
     done;
     Float.abs !s /. 2.
   in
@@ -856,8 +855,12 @@ let area_anchor_n px lats n_verts rings polygons n_polys =
     done;
     (* A precision of 1/200 of the polygon's size: the label is a few pixels wide at
        any zoom it is drawn at, and big rings cost less. *)
-    let precision = Float.max 1. (float (max (!x1 - !x0) (!y1 - !y0)) /. 200.) in
-    let l = Spatial_geom.Polylabel.polygon_tagged ~precision px py rings ~r0 ~r1 in
+    let precision =
+      Float.max 1. (float (max (!x1 - !x0) (!y1 - !y0)) /. 200.)
+    in
+    let l =
+      Spatial_geom.Polylabel.polygon_tagged ~precision px py rings ~r0 ~r1
+    in
     Some (l.x, unproj_y l.y, !total *. unit_m *. unit_m)
   end
 
@@ -866,8 +869,7 @@ let area_anchor px lats rings polygons =
     (Array.length polygons - 1)
 
 let copy_int_list_into (v : Slice.Int_list.view) row dst =
-  let a = Slice.Int_list.row_start v row
-  and b = Slice.Int_list.row_end v row in
+  let a = Slice.Int_list.row_start v row and b = Slice.Int_list.row_end v row in
   let n = b - a in
   let buf = ensure_scratch dst n in
   for i = 0 to n - 1 do
@@ -1128,9 +1130,7 @@ let label_ways (t : Build.tables) =
            let name_of =
              Label_style.compile_name ~lang:None ~keys:kc ~values:vc
            in
-           let shield_of =
-             Label_style.compile_shield ~keys:kc ~values:vc
-           in
+           let shield_of = Label_style.compile_shield ~keys:kc ~values:vc in
            let emit_way out row ~osm_id ~cls ~text =
              let o = Rows.record out in
              Record.set_int o Way.osm_id osm_id;
@@ -1404,8 +1404,8 @@ let polygon_labels_direct (t : Build.tables) cls_ba flg_ba =
       in
       let m =
         slot
-        lor
-        (if fb land Build.poly_flag_hn_unnamed <> 0 then label_meta_hn else 0)
+        lor (if fb land Build.poly_flag_hn_unnamed <> 0 then label_meta_hn
+             else 0)
         lor
         if slot <> 0 && fb land Build.poly_flag_maybe_poi <> 0 then
           label_meta_maybe_poi
@@ -1486,9 +1486,11 @@ let polygon_labels_direct (t : Build.tables) cls_ba flg_ba =
                        in
                        emit_point out ~cls:acls
                          ~priority:(Label_style.size_priority ~cls:acls area_m2)
-                         ~min_zoom:(Label_style.area_min_zoom ~cls:acls ~area_m2)
+                         ~min_zoom:
+                           (Label_style.area_min_zoom ~cls:acls ~area_m2)
                          ~max_zoom:infinity ~text ~osm_type
-                         ~osm_id:(Slice.Int.get osm_id_v row) ~lon:x ~lat:y)
+                         ~osm_id:(Slice.Int.get osm_id_v row)
+                         ~lon:x ~lat:y)
              end
              else if m land label_meta_hn <> 0 then
                match text_of ~cls:housenumber_cls row with
@@ -1508,8 +1510,9 @@ let polygon_labels_direct (t : Build.tables) cls_ba flg_ba =
                        in
                        emit_point out ~cls:housenumber_cls ~priority:hn_c.base
                          ~min_zoom:hn_c.min_zoom ~max_zoom:hn_c.max_zoom ~text
-                         ~osm_type ~osm_id:(Slice.Int.get osm_id_v row) ~lon:x
-                         ~lat:y))
+                         ~osm_type
+                         ~osm_id:(Slice.Int.get osm_id_v row)
+                         ~lon:x ~lat:y))
     |> finish
   in
   (q, meta_ba)
@@ -1736,8 +1739,7 @@ let build_sources db (t : Build.tables) =
         (fun b ->
           let n = Batch.length b in
           if n > 0 then begin
-            let seq_v =
-              Slice.Int.of_slice (Batch.column b Line_merge.Place.seq)
+            let seq_v = Slice.Int.of_slice (Batch.column b Line_merge.Place.seq)
             and way_v =
               Slice.Int.of_slice (Batch.column b Line_merge.Place.way)
             in
@@ -1843,7 +1845,8 @@ let materialize_split ?(keep_cache = false) ~coarse_max_zoom db
       and idx_m = ref (Array.make 4096 0)
       and idx_h = ref (Array.make 4096 0) in
       let ensure r n =
-        if Array.length !r < n then r := Array.make (max n (2 * Array.length !r)) 0;
+        if Array.length !r < n then
+          r := Array.make (max n (2 * Array.length !r)) 0;
         !r
       in
       Q.iter_batches
@@ -1888,8 +1891,7 @@ let materialize_split ?(keep_cache = false) ~coarse_max_zoom db
               if nc = n then Db.Writer.add_batch w_coarse b
               else if nc > 0 then
                 Db.Writer.add_batch_rows w_coarse b (Array.sub ac 0 nc);
-              if nh > 0 then
-                Db.Writer.add_batch_rows w_hn b (Array.sub ah 0 nh)
+              if nh > 0 then Db.Writer.add_batch_rows w_hn b (Array.sub ah 0 nh)
             end
           end)
         q;
@@ -2073,9 +2075,7 @@ let tier_pieces_line_n (tr : Tiers.tier) ~cls ~text px_in lats_in n_in =
     done;
     let len_m = !total_len *. unit_m in
     let zmax = Float.min 19. (tr.max_zoom +. margin) in
-    let text_px =
-      (0.55 *. c.style.size_px *. float (utf8_length text)) +. 8.
-    in
+    let text_px = (0.55 *. c.style.size_px *. float (utf8_length text)) +. 8. in
     if len_m /. pixel_m zmax <. text_px then []
     else begin
       let px = Array.make nk 0 and py = Array.make nk 0 in
@@ -2132,10 +2132,10 @@ let reach (tr : Tiers.tier) ~cls ~min_zoom ~text =
         in
         let ry =
           (if s.wrap_chars > 0 then
-             (s.size_px
-              *. (0.75
-                 +. (float (Label_place.max_lines - 1)
-                    *. Label_place.line_em /. 2.)))
+             s.size_px
+             *. (0.75
+                +. float (Label_place.max_lines - 1)
+                   *. Label_place.line_em /. 2.)
              +. s.halo_px +. s.padding_px +. 1.
            else h)
           *. p
@@ -2151,7 +2151,7 @@ let reach (tr : Tiers.tier) ~cls ~min_zoom ~text =
               *. p
             and ry =
               ((s.size_px *. 0.7) +. sh.pad_y +. sh.border_px +. s.padding_px
-              +. 1.)
+             +. 1.)
               *. p
             in
             (rx, ry)
@@ -2171,7 +2171,8 @@ let compile_reach_into (tr : Tiers.tier) =
   for cat = 0 to Poi_style.count - 1 do
     let z =
       Float.max 0.
-        (Float.max (Poi_style.group_zoom Poi_style.categories.(cat).group)
+        (Float.max
+           (Poi_style.group_zoom Poi_style.categories.(cat).group)
            floor_z)
     in
     let c = n_label + cat in
@@ -2181,15 +2182,15 @@ let compile_reach_into (tr : Tiers.tier) =
   fun ~cls ~min_zoom ~text ~lx0 ~ly0 ~lx1 ~ly1 bx0s by0s bx1s by1s k ->
     let z = Float.max 0. (Float.max min_zoom floor_z) in
     let p =
-      if cls >= 0 && cls < n_total && Float.equal z (Array.unsafe_get default_z cls)
+      if
+        cls >= 0 && cls < n_total
+        && Float.equal z (Array.unsafe_get default_z cls)
       then Array.unsafe_get default_p cls
       else pixel_m z
     in
     let rx, ry =
       if is_poi cls then
-        let rx_px, ry_px =
-          Poi_style.reach_px ~cat:(cls - n_label) ~text
-        in
+        let rx_px, ry_px = Poi_style.reach_px ~cat:(cls - n_label) ~text in
         (rx_px *. p, ry_px *. p)
       else
         let c = Array.unsafe_get Label_style.classes cls in
@@ -2209,10 +2210,10 @@ let compile_reach_into (tr : Tiers.tier) =
             in
             let ry =
               (if s.wrap_chars > 0 then
-                 (s.size_px
-                  *. (0.75
-                     +. (float (Label_place.max_lines - 1)
-                        *. Label_place.line_em /. 2.)))
+                 s.size_px
+                 *. (0.75
+                    +. float (Label_place.max_lines - 1)
+                       *. Label_place.line_em /. 2.)
                  +. s.halo_px +. s.padding_px +. 1.
                else h)
               *. p
@@ -2266,70 +2267,69 @@ let query_tables ?where ?(also = []) tables (tr : Tiers.tier) =
   in
   q
   |> Q.flat_map_batch ~ordinal:"piece" "label_pieces" Tier_label.def
-         [ Label.cls; Label.text; Label.lons; Label.lats ] (fun b out ->
-           let cls_v = Slice.Int.of_slice (Batch.column b Label.cls) in
-           let text_c = Batch.column b Label.text in
-           let lons_c = Batch.column b Label.lons in
-           let lats_c = Batch.column b Label.lats in
-           let lons_v = Slice.Int_list.of_slice lons_c
-           and lats_v = Slice.Int_list.of_slice lats_c in
-           fun row ->
-             let cls = Slice.Int.get cls_v row in
-             (* The key of the label chunks' order: the tier tables' (Tiers.box_key, a
+       [ Label.cls; Label.text; Label.lons; Label.lats ] (fun b out ->
+         let cls_v = Slice.Int.of_slice (Batch.column b Label.cls) in
+         let text_c = Batch.column b Label.text in
+         let lons_c = Batch.column b Label.lons in
+         let lats_c = Batch.column b Label.lats in
+         let lons_v = Slice.Int_list.of_slice lons_c
+         and lats_v = Slice.Int_list.of_slice lats_c in
+         fun row ->
+           let cls = Slice.Int.get cls_v row in
+           (* The key of the label chunks' order: the tier tables' (Tiers.box_key, a
                 Hilbert curve in Web Mercator), of the box of the label's points. *)
-             match placement cls with
-             | Point ->
-                 let a = Slice.Int_list.row_start lons_v row
-                 and e = Slice.Int_list.row_end lons_v row in
-                 let key =
-                   if e - a = 1 then
-                     let x = Slice.Int_list.elem lons_v a
-                     and y =
-                       Slice.Int_list.elem lats_v
-                         (Slice.Int_list.row_start lats_v row)
-                     in
-                     Tiers.box_key x y x y
-                   else
-                     let x0, y0, x1, y1 = bounds_slice lons_v lats_v row in
-                     Tiers.box_key x0 y0 x1 y1
-                 in
-                 let o = Rows.record out in
-                 Record.copy_from o Tier_label.lons lons_c row;
-                 Record.copy_from o Tier_label.lats lats_c row;
-                 Record.set_int o Tier_label.hilbert key;
-                 Rows.commit out
-             | Line ->
-                 let sc = Domain.DLS.get area_scratch_key in
-                 let px_in, n_in = copy_int_list_into lons_v row sc.px in
-                 if n_in <= 65_536 && px_in != sc.px then sc.px <- px_in;
-                 let lats_in, _ = copy_int_list_into lats_v row sc.lats in
-                 if n_in <= 65_536 && lats_in != sc.lats then
-                   sc.lats <- lats_in;
-                 List.iter
-                   (fun (xs, ys) ->
-                     let x0, y0, x1, y1 = bounds xs ys in
-                     let o = Rows.record out in
-                     Record.set_int_array o Tier_label.lons xs;
-                     Record.set_int_array o Tier_label.lats ys;
-                     Record.set_int o Tier_label.hilbert
-                       (Tiers.box_key x0 y0 x1 y1);
-                     Rows.commit out)
-                   (tier_pieces_line_n tr ~cls ~text:(Slice.get text_c row)
-                      px_in lats_in n_in))
-    |> Q.select
-         [
-           Label.cls;
-           Label.priority;
-           Label.min_zoom;
-           Label.max_zoom;
-           Label.text;
-           Label.osm_type;
-           Label.osm_id;
-           col ~ty:Type.int "piece";
-           Tier_label.lons;
-           Tier_label.lats;
-           Tier_label.hilbert;
-         ]
+           match placement cls with
+           | Point ->
+               let a = Slice.Int_list.row_start lons_v row
+               and e = Slice.Int_list.row_end lons_v row in
+               let key =
+                 if e - a = 1 then
+                   let x = Slice.Int_list.elem lons_v a
+                   and y =
+                     Slice.Int_list.elem lats_v
+                       (Slice.Int_list.row_start lats_v row)
+                   in
+                   Tiers.box_key x y x y
+                 else
+                   let x0, y0, x1, y1 = bounds_slice lons_v lats_v row in
+                   Tiers.box_key x0 y0 x1 y1
+               in
+               let o = Rows.record out in
+               Record.copy_from o Tier_label.lons lons_c row;
+               Record.copy_from o Tier_label.lats lats_c row;
+               Record.set_int o Tier_label.hilbert key;
+               Rows.commit out
+           | Line ->
+               let sc = Domain.DLS.get area_scratch_key in
+               let px_in, n_in = copy_int_list_into lons_v row sc.px in
+               if n_in <= 65_536 && px_in != sc.px then sc.px <- px_in;
+               let lats_in, _ = copy_int_list_into lats_v row sc.lats in
+               if n_in <= 65_536 && lats_in != sc.lats then sc.lats <- lats_in;
+               List.iter
+                 (fun (xs, ys) ->
+                   let x0, y0, x1, y1 = bounds xs ys in
+                   let o = Rows.record out in
+                   Record.set_int_array o Tier_label.lons xs;
+                   Record.set_int_array o Tier_label.lats ys;
+                   Record.set_int o Tier_label.hilbert
+                     (Tiers.box_key x0 y0 x1 y1);
+                   Rows.commit out)
+                 (tier_pieces_line_n tr ~cls ~text:(Slice.get text_c row) px_in
+                    lats_in n_in))
+  |> Q.select
+       [
+         Label.cls;
+         Label.priority;
+         Label.min_zoom;
+         Label.max_zoom;
+         Label.text;
+         Label.osm_type;
+         Label.osm_id;
+         col ~ty:Type.int "piece";
+         Tier_label.lons;
+         Tier_label.lats;
+         Tier_label.hilbert;
+       ]
   |> Q.bind Tier.def |> Q.order_by order
 
 let query ?where ?also labels tr = query_tables ?where ?also [ labels ] tr

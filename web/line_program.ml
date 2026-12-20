@@ -766,187 +766,190 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
     if
       (not butt) && (not wrapped) && Option.is_none arrows
       && Option.is_none chevrons && Option.is_none portals
-      && Option.is_none bridge_shadow && Option.is_none dash && offset =. 0.
+      && Option.is_none bridge_shadow
+      && Option.is_none dash && offset =. 0.
     then begin
-    let s = t.solid in
-    if t.active_prog != `Solid then begin
-      gl##useProgram s.s_program;
-      t.active_prog <- `Solid
-    end;
-    if t.cur_ppu <>. s.s_last_ppu then begin
-      gl##uniform1f s.s_ppu (Js.float t.cur_ppu);
-      s.s_last_ppu <- t.cur_ppu
-    end;
-    if t.cur_w <>. s.s_last_w || t.cur_h <>. s.s_last_h then begin
-      gl##uniform2f s.s_half_viewport
-        (Js.float (t.cur_w /. 2.))
-        (Js.float (t.cur_h /. 2.));
-      s.s_last_w <- t.cur_w;
-      s.s_last_h <- t.cur_h
-    end;
-    if t.cur_width <> s.s_last_width then begin
-      gl##uniform1i s.s_width_mask (t.cur_width - 1);
-      gl##uniform1i s.s_width_shift (width_shift t.cur_width);
-      s.s_last_width <- t.cur_width
-    end;
-    if t.cur_cx <>. s.s_last_cx || t.cur_cy <>. s.s_last_cy then begin
-      gl##uniform2f s.s_centre (Js.float t.cur_cx) (Js.float t.cur_cy);
-      s.s_last_cx <- t.cur_cx;
-      s.s_last_cy <- t.cur_cy
-    end;
-    if depth <>. s.s_last_depth then begin
-      gl##uniform1f s.s_depth (Js.float depth);
-      s.s_last_depth <- depth
-    end;
-    if
-      colour.Map_format.Map_pack.r <>. s.s_last_r
-      || colour.g <>. s.s_last_g || colour.b <>. s.s_last_b
-      || colour.a <>. s.s_last_a
-    then begin
-      set_colour gl s.s_colour colour;
-      s.s_last_r <- colour.r;
-      s.s_last_g <- colour.g;
-      s.s_last_b <- colour.b;
-      s.s_last_a <- colour.a
-    end;
-    if half_width <>. s.s_last_half_width then begin
-      gl##uniform1f s.s_half_width (Js.float half_width);
-      s.s_last_half_width <- half_width
-    end;
-    gl##uniform1i s.s_first first;
-    gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))
-  end
-  else begin
-    if t.active_prog != `Full then begin
-      gl##useProgram t.program;
-      t.active_prog <- `Full
-    end;
-    if t.cur_ppu <>. t.last_ppu then begin
-      gl##uniform1f t.ppu (Js.float t.cur_ppu);
-      t.last_ppu <- t.cur_ppu
-    end;
-    if t.cur_w <>. t.last_w || t.cur_h <>. t.last_h then begin
-      gl##uniform2f t.half_viewport
-        (Js.float (t.cur_w /. 2.))
-        (Js.float (t.cur_h /. 2.));
-      t.last_w <- t.cur_w;
-      t.last_h <- t.cur_h
-    end;
-    if t.cur_width <> t.last_width then begin
-      gl##uniform1i t.width_mask (t.cur_width - 1);
-      gl##uniform1i t.width_shift (width_shift t.cur_width);
-      t.last_width <- t.cur_width
-    end;
-    if t.cur_cx <>. t.last_cx || t.cur_cy <>. t.last_cy then begin
-      gl##uniform2f t.centre (Js.float t.cur_cx) (Js.float t.cur_cy);
-      t.last_cx <- t.cur_cx;
-      t.last_cy <- t.cur_cy
-    end;
-    if depth <>. t.last_depth then begin
-      gl##uniform1f t.depth (Js.float depth);
-      t.last_depth <- depth
-    end;
-    if
-      colour.Map_format.Map_pack.r <>. t.last_r
-      || colour.g <>. t.last_g || colour.b <>. t.last_b || colour.a <>. t.last_a
-    then begin
-      set_colour gl t.colour colour;
-      t.last_r <- colour.r;
-      t.last_g <- colour.g;
-      t.last_b <- colour.b;
-      t.last_a <- colour.a
-    end;
-    if offset <>. t.last_offset then begin
-      gl##uniform1f t.offset (Js.float offset);
-      t.last_offset <- offset
-    end;
-    let butt_i = if wrapped then 2 else if butt then 1 else 0 in
-    if butt_i <> t.last_butt then begin
-      gl##uniform1i t.butt butt_i;
-      t.last_butt <- butt_i
-    end;
-    (match (chevrons, bridge_shadow, portals, arrows, dash) with
-    | Some (spacing, dpr), _, _, _, _ ->
-        if t.last_mode <> 6 then begin
-          gl##uniform1i t.mode 6;
-          t.last_mode <- 6
-        end;
-        if spacing <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
-          gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr);
-          t.last_arrow_s <- spacing;
-          t.last_arrow_d <- dpr
-        end
-    | None, Some spread, _, _, _ ->
-        if t.last_mode <> 5 then begin
-          gl##uniform1i t.mode 5;
-          t.last_mode <- 5
-        end;
-        if 0. <>. t.last_arrow_s || spread <>. t.last_arrow_d then begin
-          gl##uniform2f t.arrow (Js.float 0.) (Js.float spread);
-          t.last_arrow_s <- 0.;
-          t.last_arrow_d <- spread
-        end
-    | None, None, Some dpr, _, _ ->
-        if t.last_mode <> 4 then begin
-          gl##uniform1i t.mode 4;
-          t.last_mode <- 4
-        end;
-        if 0. <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
-          gl##uniform2f t.arrow (Js.float 0.) (Js.float dpr);
-          t.last_arrow_s <- 0.;
-          t.last_arrow_d <- dpr
-        end
-    | None, None, None, Some (spacing, dpr), _ ->
-        let mode = if double_arrows then 3 else 1 in
-        if t.last_mode <> mode then begin
-          gl##uniform1i t.mode mode;
-          t.last_mode <- mode
-        end;
-        if spacing <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
-          gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr);
-          t.last_arrow_s <- spacing;
-          t.last_arrow_d <- dpr
-        end
-    | None, None, None, None, Some (d, shift) ->
-        if t.cur_dist_width <> t.last_dist_width then begin
-          gl##uniform1i t.dist_mask (t.cur_dist_width - 1);
-          gl##uniform1i t.dist_wshift (width_shift t.cur_dist_width);
-          t.last_dist_width <- t.cur_dist_width
-        end;
-        if t.last_mode <> 2 then begin
-          gl##uniform1i t.mode 2;
-          t.last_mode <- 2
-        end;
-        if shift <> t.last_dist_shift then begin
-          gl##uniform1i t.dist_shift shift;
-          t.last_dist_shift <- shift
-        end;
-        let dr = if d.round then 1. else 0. and df = if d.fit then 1. else 0. in
-        if
-          d.period <>. t.last_dash_p
-          || d.fraction <>. t.last_dash_f
-          || dr <>. t.last_dash_r || df <>. t.last_dash_fit
-        then begin
-          gl##uniform4f t.dash (Js.float d.period) (Js.float d.fraction)
-            (Js.float dr) (Js.float df);
-          t.last_dash_p <- d.period;
-          t.last_dash_f <- d.fraction;
-          t.last_dash_r <- dr;
-          t.last_dash_fit <- df
-        end
-    | None, None, None, None, None ->
-        if t.last_mode <> 0 then begin
-          gl##uniform1i t.mode 0;
-          t.last_mode <- 0
-        end);
-    if half_width <>. t.last_half_width then begin
-      gl##uniform1f t.half_width (Js.float half_width);
-      t.last_half_width <- half_width
-    end;
-    gl##uniform1i t.first first;
-    gl##uniform1i t.last (first + count - 1);
-    gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))
-  end
+      let s = t.solid in
+      if t.active_prog != `Solid then begin
+        gl##useProgram s.s_program;
+        t.active_prog <- `Solid
+      end;
+      if t.cur_ppu <>. s.s_last_ppu then begin
+        gl##uniform1f s.s_ppu (Js.float t.cur_ppu);
+        s.s_last_ppu <- t.cur_ppu
+      end;
+      if t.cur_w <>. s.s_last_w || t.cur_h <>. s.s_last_h then begin
+        gl##uniform2f s.s_half_viewport
+          (Js.float (t.cur_w /. 2.))
+          (Js.float (t.cur_h /. 2.));
+        s.s_last_w <- t.cur_w;
+        s.s_last_h <- t.cur_h
+      end;
+      if t.cur_width <> s.s_last_width then begin
+        gl##uniform1i s.s_width_mask (t.cur_width - 1);
+        gl##uniform1i s.s_width_shift (width_shift t.cur_width);
+        s.s_last_width <- t.cur_width
+      end;
+      if t.cur_cx <>. s.s_last_cx || t.cur_cy <>. s.s_last_cy then begin
+        gl##uniform2f s.s_centre (Js.float t.cur_cx) (Js.float t.cur_cy);
+        s.s_last_cx <- t.cur_cx;
+        s.s_last_cy <- t.cur_cy
+      end;
+      if depth <>. s.s_last_depth then begin
+        gl##uniform1f s.s_depth (Js.float depth);
+        s.s_last_depth <- depth
+      end;
+      if
+        colour.Map_format.Map_pack.r <>. s.s_last_r
+        || colour.g <>. s.s_last_g || colour.b <>. s.s_last_b
+        || colour.a <>. s.s_last_a
+      then begin
+        set_colour gl s.s_colour colour;
+        s.s_last_r <- colour.r;
+        s.s_last_g <- colour.g;
+        s.s_last_b <- colour.b;
+        s.s_last_a <- colour.a
+      end;
+      if half_width <>. s.s_last_half_width then begin
+        gl##uniform1f s.s_half_width (Js.float half_width);
+        s.s_last_half_width <- half_width
+      end;
+      gl##uniform1i s.s_first first;
+      gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))
+    end
+    else begin
+      if t.active_prog != `Full then begin
+        gl##useProgram t.program;
+        t.active_prog <- `Full
+      end;
+      if t.cur_ppu <>. t.last_ppu then begin
+        gl##uniform1f t.ppu (Js.float t.cur_ppu);
+        t.last_ppu <- t.cur_ppu
+      end;
+      if t.cur_w <>. t.last_w || t.cur_h <>. t.last_h then begin
+        gl##uniform2f t.half_viewport
+          (Js.float (t.cur_w /. 2.))
+          (Js.float (t.cur_h /. 2.));
+        t.last_w <- t.cur_w;
+        t.last_h <- t.cur_h
+      end;
+      if t.cur_width <> t.last_width then begin
+        gl##uniform1i t.width_mask (t.cur_width - 1);
+        gl##uniform1i t.width_shift (width_shift t.cur_width);
+        t.last_width <- t.cur_width
+      end;
+      if t.cur_cx <>. t.last_cx || t.cur_cy <>. t.last_cy then begin
+        gl##uniform2f t.centre (Js.float t.cur_cx) (Js.float t.cur_cy);
+        t.last_cx <- t.cur_cx;
+        t.last_cy <- t.cur_cy
+      end;
+      if depth <>. t.last_depth then begin
+        gl##uniform1f t.depth (Js.float depth);
+        t.last_depth <- depth
+      end;
+      if
+        colour.Map_format.Map_pack.r <>. t.last_r
+        || colour.g <>. t.last_g || colour.b <>. t.last_b
+        || colour.a <>. t.last_a
+      then begin
+        set_colour gl t.colour colour;
+        t.last_r <- colour.r;
+        t.last_g <- colour.g;
+        t.last_b <- colour.b;
+        t.last_a <- colour.a
+      end;
+      if offset <>. t.last_offset then begin
+        gl##uniform1f t.offset (Js.float offset);
+        t.last_offset <- offset
+      end;
+      let butt_i = if wrapped then 2 else if butt then 1 else 0 in
+      if butt_i <> t.last_butt then begin
+        gl##uniform1i t.butt butt_i;
+        t.last_butt <- butt_i
+      end;
+      (match (chevrons, bridge_shadow, portals, arrows, dash) with
+      | Some (spacing, dpr), _, _, _, _ ->
+          if t.last_mode <> 6 then begin
+            gl##uniform1i t.mode 6;
+            t.last_mode <- 6
+          end;
+          if spacing <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
+            gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr);
+            t.last_arrow_s <- spacing;
+            t.last_arrow_d <- dpr
+          end
+      | None, Some spread, _, _, _ ->
+          if t.last_mode <> 5 then begin
+            gl##uniform1i t.mode 5;
+            t.last_mode <- 5
+          end;
+          if 0. <>. t.last_arrow_s || spread <>. t.last_arrow_d then begin
+            gl##uniform2f t.arrow (Js.float 0.) (Js.float spread);
+            t.last_arrow_s <- 0.;
+            t.last_arrow_d <- spread
+          end
+      | None, None, Some dpr, _, _ ->
+          if t.last_mode <> 4 then begin
+            gl##uniform1i t.mode 4;
+            t.last_mode <- 4
+          end;
+          if 0. <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
+            gl##uniform2f t.arrow (Js.float 0.) (Js.float dpr);
+            t.last_arrow_s <- 0.;
+            t.last_arrow_d <- dpr
+          end
+      | None, None, None, Some (spacing, dpr), _ ->
+          let mode = if double_arrows then 3 else 1 in
+          if t.last_mode <> mode then begin
+            gl##uniform1i t.mode mode;
+            t.last_mode <- mode
+          end;
+          if spacing <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
+            gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr);
+            t.last_arrow_s <- spacing;
+            t.last_arrow_d <- dpr
+          end
+      | None, None, None, None, Some (d, shift) ->
+          if t.cur_dist_width <> t.last_dist_width then begin
+            gl##uniform1i t.dist_mask (t.cur_dist_width - 1);
+            gl##uniform1i t.dist_wshift (width_shift t.cur_dist_width);
+            t.last_dist_width <- t.cur_dist_width
+          end;
+          if t.last_mode <> 2 then begin
+            gl##uniform1i t.mode 2;
+            t.last_mode <- 2
+          end;
+          if shift <> t.last_dist_shift then begin
+            gl##uniform1i t.dist_shift shift;
+            t.last_dist_shift <- shift
+          end;
+          let dr = if d.round then 1. else 0.
+          and df = if d.fit then 1. else 0. in
+          if
+            d.period <>. t.last_dash_p
+            || d.fraction <>. t.last_dash_f
+            || dr <>. t.last_dash_r || df <>. t.last_dash_fit
+          then begin
+            gl##uniform4f t.dash (Js.float d.period) (Js.float d.fraction)
+              (Js.float dr) (Js.float df);
+            t.last_dash_p <- d.period;
+            t.last_dash_f <- d.fraction;
+            t.last_dash_r <- dr;
+            t.last_dash_fit <- df
+          end
+      | None, None, None, None, None ->
+          if t.last_mode <> 0 then begin
+            gl##uniform1i t.mode 0;
+            t.last_mode <- 0
+          end);
+      if half_width <>. t.last_half_width then begin
+        gl##uniform1f t.half_width (Js.float half_width);
+        t.last_half_width <- half_width
+      end;
+      gl##uniform1i t.first first;
+      gl##uniform1i t.last (first + count - 1);
+      gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))
+    end
   end
 
 (* ---- Points textures ---- *)

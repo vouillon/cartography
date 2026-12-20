@@ -203,7 +203,6 @@ module Record = struct
 
   let set_float_array r e arr = P.Expr.record_set_float_array r e arr
   let set_slice_as_list r e s = P.Expr.record_set_slice_as_list r e s
-
   let copy_from r e s row = P.Expr.record_set_from_slice r e s row
 end
 
@@ -548,11 +547,9 @@ module Q = struct
                             P.Expr.set_slot_bool r j
                               (Bigarray.Array1.unsafe_get buf idx <> 0)
                       | D.Column.Strings _ ->
-                          fun idx ->
-                            P.Expr.set_slot_from_column r j values idx
+                          fun idx -> P.Expr.set_slot_from_column r j values idx
                       | D.Column.Lists _ ->
-                          fun idx ->
-                            P.Expr.set_slot_from_column r j values idx
+                          fun idx -> P.Expr.set_slot_from_column r j values idx
                     in
                     (offsets, val_opt, set_elt)
                 | _ -> assert false)
@@ -774,6 +771,7 @@ module Db = struct
 
   let info = Db.info
   let dictionary_info = Db.dictionary_info
+
   let pre_intern db (src : Column.dictionary) =
     Engine_core.Dict.pre_intern ~dst:(Db.dict db) ~src:src.dict
 end

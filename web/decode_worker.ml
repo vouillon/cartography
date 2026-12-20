@@ -30,12 +30,7 @@ type slot = {
   has_store : bool;
 }
 
-type t = {
-  slots : slot array;
-  mutable next : int;
-  mutable rr : int;
-}
-
+type t = { slots : slot array; mutable next : int; mutable rr : int }
 type prestarted = Js.Unsafe.any array
 
 let get (o : Js.Unsafe.any) name : Js.Unsafe.any =
@@ -214,31 +209,33 @@ let on_message s (ev : Js.Unsafe.any) =
     match to_string (get d "op") with
     | "decoded" ->
         let id = to_int (get d "id") in
-        if to_bool (get d "fetchChunk") then begin
-          match Int_tbl.find_opt s.fetches id with
+        if to_bool (get d "fetchChunk") then
+          begin match Int_tbl.find_opt s.fetches id with
           | None -> (make_recycler s (to_buf (get d "packBuf"))) ()
           | Some f ->
               let chunk = to_int (get d "chunk") in
               if Int_tbl.mem f.f_remaining chunk then begin
                 finish_fetch_chunk s id f chunk;
                 let decoded, recycle = decode_reply s d in
-                f.f_on_result chunk decoded (to_float (get d "decodeMs")) recycle
+                f.f_on_result chunk decoded
+                  (to_float (get d "decodeMs"))
+                  recycle
               end
               else (make_recycler s (to_buf (get d "packBuf"))) ()
-        end
-        else begin
-          match Int_tbl.find_opt s.waiting id with
+          end
+        else
+          begin match Int_tbl.find_opt s.waiting id with
           | None -> (make_recycler s (to_buf (get d "packBuf"))) ()
           | Some job ->
               Int_tbl.remove s.waiting id;
               s.in_flight <- max 0 (s.in_flight - 1);
               let decoded, recycle = decode_reply s d in
               job.on_result decoded (to_float (get d "decodeMs")) recycle
-        end
+          end
     | "error" ->
         let id = to_int (get d "id") in
-        if to_bool (get d "fetchChunk") then begin
-          match Int_tbl.find_opt s.fetches id with
+        if to_bool (get d "fetchChunk") then
+          begin match Int_tbl.find_opt s.fetches id with
           | None -> ()
           | Some f ->
               let chunk = to_int (get d "chunk") in
@@ -246,15 +243,15 @@ let on_message s (ev : Js.Unsafe.any) =
                 finish_fetch_chunk s id f chunk;
                 f.f_on_error chunk (to_string (get d "msg"))
               end
-        end
-        else begin
-          match Int_tbl.find_opt s.waiting id with
+          end
+        else
+          begin match Int_tbl.find_opt s.waiting id with
           | None -> ()
           | Some job ->
               Int_tbl.remove s.waiting id;
               s.in_flight <- max 0 (s.in_flight - 1);
               job.on_error (to_string (get d "msg"))
-        end
+          end
     | "miss" -> (
         let id = to_int (get d "id") in
         match Int_tbl.find_opt s.waiting id with
@@ -366,15 +363,13 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
         (inj (Js.wrap_callback (fun ev -> on_message s ev)));
       Js.Unsafe.set worker (Js.string "onerror")
         (inj (Js.wrap_callback (fun _ -> die_slot s)));
-      Js.Unsafe.set worker (Js.string "onmessageerror")
+      Js.Unsafe.set worker
+        (Js.string "onmessageerror")
         (inj (Js.wrap_callback (fun _ -> die_slot s)));
       let d_buf = dashed_a##.buffer##slice 0 dashed_a##.byteLength in
       let o_buf = offset_a##.buffer##slice 0 offset_a##.byteLength in
-      let d_view =
-        new%js Typed_array.int32Array_fromBuffer d_buf
-      and o_view =
-        new%js Typed_array.int32Array_fromBuffer o_buf
-      in
+      let d_view = new%js Typed_array.int32Array_fromBuffer d_buf
+      and o_view = new%js Typed_array.int32Array_fromBuffer o_buf in
       let msg =
         Js.Unsafe.obj
           (Array.of_list
@@ -466,7 +461,7 @@ let decode t ~generation ~chunk ~buf ~pos ~len ~transfer ~points ~features
     ~on_result ~on_error ~on_dead =
   match pick_slot t ~need_store:false with
   | None -> on_dead ()
-  | Some s ->
+  | Some s -> (
       let id = t.next in
       t.next <- id + 1;
       let send_buf, send_pos =
@@ -499,7 +494,7 @@ let decode t ~generation ~chunk ~buf ~pos ~len ~transfer ~points ~features
         Int_tbl.remove s.waiting id;
         s.in_flight <- max 0 (s.in_flight - 1);
         die_slot s;
-        on_dead ()
+        on_dead ())
 
 let decode_store t ~generation ~chunk ~key ~len ~points ~features ~verify
     ~on_result ~on_miss ~on_error ~on_dead =
@@ -507,7 +502,7 @@ let decode_store t ~generation ~chunk ~key ~len ~points ~features ~verify
   | None ->
       on_dead ();
       ignore
-  | Some s ->
+  | Some s -> (
       let id = t.next in
       t.next <- id + 1;
       Int_tbl.replace s.waiting id
@@ -552,7 +547,7 @@ let decode_store t ~generation ~chunk ~key ~len ~points ~features ~verify
         s.in_flight <- max 0 (s.in_flight - 1);
         die_slot s;
         on_dead ();
-        ignore
+        ignore)
 
 let fetch_decode t ~generation ~url ~first ~last ~items ~on_fetch_done
     ~on_chunk_result ~on_chunk_error ~on_fetch_error ~on_dead =
@@ -560,7 +555,7 @@ let fetch_decode t ~generation ~url ~first ~last ~items ~on_fetch_done
   | None ->
       on_dead ~fetched:false ~remaining_chunks:[];
       ignore
-  | Some s ->
+  | Some s -> (
       let id = t.next in
       t.next <- id + 1;
       let weight = List.length items in
@@ -633,4 +628,4 @@ let fetch_decode t ~generation ~url ~first ~last ~items ~on_fetch_done
         s.in_flight <- max 0 (s.in_flight - weight);
         die_slot s;
         on_dead ~fetched:false ~remaining_chunks:[];
-        ignore
+        ignore)

@@ -65,7 +65,7 @@ let outdoor_paint cls (l : Map_manifest.layer) =
   match cls with
   | "residential" when is_fill -> { p with colour = hex 0xeae8e4 }
   | "commercial" when is_fill -> { p with colour = hex 0xf0e5e4 }
-  | "industrial" | "power_substation" when is_fill ->
+  | ("industrial" | "power_substation") when is_fill ->
       { p with colour = hex 0xebe6ec }
   | "brownfield" when is_fill -> { p with colour = hex 0xdad8ce }
   | "institution" when is_fill -> { p with colour = hex 0xf8f6e4 }
@@ -75,7 +75,7 @@ let outdoor_paint cls (l : Map_manifest.layer) =
   | "building" when is_fill -> { p with colour = hex 0xe0dad4 }
   | "building_major" when is_fill -> { p with colour = hex 0xd5ccc4 }
   | "building_light" when is_fill -> { p with colour = hex 0xeae5e0 }
-  | "building" | "building_major" | "building_light" when is_outline ->
+  | ("building" | "building_major" | "building_light") when is_outline ->
       { p with colour = hex 0xc4b8ae }
   | "wood" when is_fill -> { p with colour = hex 0xc0ddad }
   | "scrub" when is_fill && not is_pattern -> { p with colour = hex 0xd4e0be }
@@ -106,19 +106,17 @@ let outdoor_paint cls (l : Map_manifest.layer) =
           colour = hex 0x7a4800;
           width = { p.width with min_px = 1.2; max_px = 4.5 };
         }
-  | "track" | "tunnel_track" when is_inline ->
+  | ("track" | "tunnel_track") when is_inline ->
       with_min_zoom 12.
         {
           p with
           colour = hex 0x8c5200;
           width = { p.width with min_px = 1.2; max_px = 4.5 };
         }
-  | "cycle_path" | "tunnel_cycleway" when is_inline ->
+  | ("cycle_path" | "tunnel_cycleway") when is_inline ->
       with_min_zoom 12. { p with colour = hex 0x2648d9 }
-  | "steps" when is_inline ->
-      with_min_zoom 13. { p with colour = hex 0xc83c28 }
-  | "ford" when is_inline ->
-      with_min_zoom 12.5 { p with colour = hex 0x2478cc }
+  | "steps" when is_inline -> with_min_zoom 13. { p with colour = hex 0xc83c28 }
+  | "ford" when is_inline -> with_min_zoom 12.5 { p with colour = hex 0x2478cc }
   | "hiking_route" when is_inline ->
       with_min_zoom 10.
         {
@@ -148,7 +146,9 @@ let cycling_paint cls (l : Map_manifest.layer) =
   let is_casing = match l.pass with Casing -> true | _ -> false in
   let is_inline = match l.pass with Inline -> true | _ -> false in
   let is_arrows = match l.pass with Arrows -> true | _ -> false in
-  let is_offset_lane = is_inline && Option.is_some p.offset && is_lane_class cls in
+  let is_offset_lane =
+    is_inline && Option.is_some p.offset && is_lane_class cls
+  in
   if is_offset_lane then
     {
       p with
@@ -170,8 +170,7 @@ let cycling_paint cls (l : Map_manifest.layer) =
       | None -> (
           match strip "_lane_right" with
           | Some s -> s
-          | None -> (
-              match strip "_lane_left" with Some s -> s | None -> cls))
+          | None -> ( match strip "_lane_left" with Some s -> s | None -> cls))
     in
     match base_cls with
     | "residential" when is_fill -> { p with colour = hex 0xe8e8e8 }
@@ -180,17 +179,19 @@ let cycling_paint cls (l : Map_manifest.layer) =
     | "building" when is_fill -> { p with colour = hex 0xdddad7 }
     | "building_major" when is_fill -> { p with colour = hex 0xd0cbc6 }
     | "building_light" when is_fill -> { p with colour = hex 0xe8e6e4 }
-    | "building" | "building_major" | "building_light" when is_outline ->
+    | ("building" | "building_major" | "building_light") when is_outline ->
         { p with colour = hex 0xc2bcb6 }
-    | "motorway" | "motorway_link" when is_inline ->
+    | ("motorway" | "motorway_link") when is_inline ->
         { p with colour = hex 0xd8c2c7 }
-    | "motorway" | "motorway_link" when is_casing ->
+    | ("motorway" | "motorway_link") when is_casing ->
         { p with colour = hex 0xb0949c }
-    | "trunk" | "trunk_link" when is_inline -> { p with colour = hex 0xe2cec6 }
-    | "trunk" | "trunk_link" when is_casing -> { p with colour = hex 0xb89c92 }
-    | "primary" | "primary_link" when is_inline ->
+    | ("trunk" | "trunk_link") when is_inline ->
+        { p with colour = hex 0xe2cec6 }
+    | ("trunk" | "trunk_link") when is_casing ->
+        { p with colour = hex 0xb89c92 }
+    | ("primary" | "primary_link") when is_inline ->
         { p with colour = desaturate ~amount:0.25 p.colour }
-    | "cycleway" | "tunnel_cycleway" when is_inline ->
+    | ("cycleway" | "tunnel_cycleway") when is_inline ->
         with_min_zoom 11.5
           {
             p with
@@ -241,7 +242,9 @@ let dark_paint cls (l : Map_manifest.layer) =
   let is_inline = match l.pass with Inline -> true | _ -> false in
   let is_arrows = match l.pass with Arrows -> true | _ -> false in
   let is_pattern = Option.is_some p.pattern in
-  let is_offset_lane = is_inline && Option.is_some p.offset && is_lane_class cls in
+  let is_offset_lane =
+    is_inline && Option.is_some p.offset && is_lane_class cls
+  in
   if is_offset_lane then { p with colour = hex 0x4c8bf5 }
   else if is_arrows then { p with colour = hex 0x7a96c2 }
   else if is_pattern then
@@ -263,8 +266,7 @@ let dark_paint cls (l : Map_manifest.layer) =
       | None -> (
           match strip "_lane_right" with
           | Some s -> s
-          | None -> (
-              match strip "_lane_left" with Some s -> s | None -> cls))
+          | None -> ( match strip "_lane_left" with Some s -> s | None -> cls))
     in
     match base_cls with
     | "sea" | "water" | "river" | "stream" | "swimming_pool" ->
@@ -272,12 +274,9 @@ let dark_paint cls (l : Map_manifest.layer) =
     | "water_intermittent" | "river_intermittent" | "stream_intermittent" ->
         { p with colour = hex 0x1e3652 }
     | "tunnel_water" ->
-        {
-          p with
-          colour = (if is_casing then hex 0x3b6998 else hex 0x182636);
-        }
+        { p with colour = (if is_casing then hex 0x3b6998 else hex 0x182636) }
     | "coastline" -> { p with colour = hex 0x3b6998 }
-    | "wood" | "scrub" when is_fill -> { p with colour = hex 0x1f2e23 }
+    | ("wood" | "scrub") when is_fill -> { p with colour = hex 0x1f2e23 }
     | "park" | "grass" | "pitch" | "cemetery" | "orchard" | "vineyard"
     | "allotments" | "heath"
       when is_fill ->
@@ -286,10 +285,11 @@ let dark_paint cls (l : Map_manifest.layer) =
     | "farmland" when is_fill -> { p with colour = hex 0x222621 }
     | "residential" when is_fill -> { p with colour = hex 0x21252c }
     | "commercial" when is_fill -> { p with colour = hex 0x2a2329 }
-    | "industrial" | "power_substation" | "brownfield" | "quarry" when is_fill ->
+    | ("industrial" | "power_substation" | "brownfield" | "quarry") when is_fill
+      ->
         { p with colour = hex 0x26242c }
     | "institution" when is_fill -> { p with colour = hex 0x282722 }
-    | "parking" | "pedestrian_area" | "platform" | "aerodrome" | "apron"
+    | ("parking" | "pedestrian_area" | "platform" | "aerodrome" | "apron")
       when is_fill ->
         { p with colour = hex 0x262b33 }
     | "running_track" | "running_track_line" ->
@@ -297,21 +297,23 @@ let dark_paint cls (l : Map_manifest.layer) =
     | "building" when is_fill -> { p with colour = hex 0x2c313b }
     | "building_major" when is_fill -> { p with colour = hex 0x343a47 }
     | "building_light" when is_fill -> { p with colour = hex 0x252a33 }
-    | "building" | "building_major" | "building_light" when is_outline ->
+    | ("building" | "building_major" | "building_light") when is_outline ->
         { p with colour = hex 0x3f4757 }
-    | "motorway" | "motorway_link" when is_inline ->
+    | ("motorway" | "motorway_link") when is_inline ->
         { p with colour = hex 0x8a3d4b }
-    | "motorway" | "motorway_link" when is_casing ->
+    | ("motorway" | "motorway_link") when is_casing ->
         { p with colour = hex 0x4d1e27 }
-    | "trunk" | "trunk_link" when is_inline -> { p with colour = hex 0x8c5436 }
-    | "trunk" | "trunk_link" when is_casing -> { p with colour = hex 0x4f2c1b }
-    | "primary" | "primary_link" when is_inline ->
+    | ("trunk" | "trunk_link") when is_inline ->
+        { p with colour = hex 0x8c5436 }
+    | ("trunk" | "trunk_link") when is_casing ->
+        { p with colour = hex 0x4f2c1b }
+    | ("primary" | "primary_link") when is_inline ->
         { p with colour = hex 0x876a33 }
-    | "primary" | "primary_link" when is_casing ->
+    | ("primary" | "primary_link") when is_casing ->
         { p with colour = hex 0x4d3a18 }
-    | "secondary" | "secondary_link" when is_inline ->
+    | ("secondary" | "secondary_link") when is_inline ->
         { p with colour = hex 0x6b6a38 }
-    | "secondary" | "secondary_link" when is_casing ->
+    | ("secondary" | "secondary_link") when is_casing ->
         { p with colour = hex 0x3d3c1e }
     | "cyclestreet" when is_inline -> { p with colour = hex 0x273f5e }
     | "cyclestreet" when is_casing -> { p with colour = hex 0x3c7ae0 }
@@ -325,19 +327,19 @@ let dark_paint cls (l : Map_manifest.layer) =
     | "construction" | "platform_line"
       when is_casing ->
         { p with colour = hex 0x20242c }
-    | "cycleway" | "cycle_path" | "tunnel_cycleway" when is_inline ->
+    | ("cycleway" | "cycle_path" | "tunnel_cycleway") when is_inline ->
         { p with colour = hex 0x4c8bf5 }
-    | "footway" | "alpine_path" | "steps" | "tunnel_footway" when is_inline ->
+    | ("footway" | "alpine_path" | "steps" | "tunnel_footway") when is_inline ->
         { p with colour = hex 0x9e6052 }
-    | "track" | "track_paved" | "tunnel_track" when is_inline ->
+    | ("track" | "track_paved" | "tunnel_track") when is_inline ->
         { p with colour = hex 0x826a47 }
-    | "tunnel_cycleway" | "tunnel_track" | "tunnel_footway" when is_casing ->
+    | ("tunnel_cycleway" | "tunnel_track" | "tunnel_footway") when is_casing ->
         {
           p with
           colour =
             (if Option.is_some p.dash then hex 0x5c6675 else hex 0x222730);
         }
-    | "rail" | "rail_service" | "tram" | "subway" when is_inline ->
+    | ("rail" | "rail_service" | "tram" | "subway") when is_inline ->
         let is_tie =
           match p.dash with Some { ornament = true; _ } -> true | _ -> false
         in
@@ -446,11 +448,16 @@ let label_colours theme _style_name ~(colour : colour) ~(halo : colour) =
           { r = v; g = v +. 0.01; b = Float.min 1. (v +. 0.03); a = colour.a }
         else
           (* Coloured ink -> lift brightness while keeping saturation *)
-          let scale = if max_c >. 0.01 then Float.min 2.4 (0.88 /. max_c) else 1. in
-          let lift x =
-            Float.min 1. ((x *. scale *. 0.78) +. 0.22)
+          let scale =
+            if max_c >. 0.01 then Float.min 2.4 (0.88 /. max_c) else 1.
           in
-          { r = lift colour.r; g = lift colour.g; b = lift colour.b; a = colour.a }
+          let lift x = Float.min 1. ((x *. scale *. 0.78) +. 0.22) in
+          {
+            r = lift colour.r;
+            g = lift colour.g;
+            b = lift colour.b;
+            a = colour.a;
+          }
       in
       let bg =
         if halo.a <=. 0.01 then halo

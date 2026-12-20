@@ -530,8 +530,7 @@ let record_set_slice_as_list (type a) (out : record_out) (e : a list t)
       let (Type.Any declared) = snd (Array.unsafe_get out.fields k) in
       match Type.equal (Type.List (Slice.ty slice)) declared with
       | None ->
-          Error.fail
-            "Record.set_slice_as_list (%s): %s has type %s, used as %s"
+          Error.fail "Record.set_slice_as_list (%s): %s has type %s, used as %s"
             out.out_name name (Type.to_string declared)
             (Type.to_string (Type.List (Slice.ty slice)))
       | Some Equal ->

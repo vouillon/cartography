@@ -441,8 +441,9 @@ val complete : t -> bool
 (** Every page is loaded. *)
 
 val read : Container.source -> t
-(** Reads and {!check}s a manifest (no page loaded). @raise Container.Format_error, also
-    on a manifest of an older format version *)
+(** Reads and {!check}s a manifest (no page loaded).
+    @raise Container.Format_error, also on a manifest of an older format version
+*)
 
 val read_version4 : Container.source -> t
 (** Reads a manifest of version 4 (every chunk in it): the same map without
@@ -467,7 +468,8 @@ val check : t -> unit
     @raise Container.Format_error otherwise. *)
 
 val check_tree : t -> unit
-(** Every node box is the union of its children's boxes. @raise Container.Format_error *)
+(** Every node box is the union of its children's boxes.
+    @raise Container.Format_error *)
 
 (** {1 Selection} *)
 
@@ -499,8 +501,9 @@ val tier_of_chunk : t -> int -> int
 (** The tier of a geometry or label chunk (of a label set: the set's tier). *)
 
 val label_tier_of_chunk : t -> int -> int
-(** The label tier of a label chunk: [k < Array.length tiers] for tier [k]'s own, else a
-    label set. @raise Invalid_argument for a geometry chunk. *)
+(** The label tier of a label chunk: [k < Array.length tiers] for tier [k]'s
+    own, else a label set.
+    @raise Invalid_argument for a geometry chunk. *)
 
 val label_tier_tier : t -> int -> int
 (** The tier of a label tier. *)
@@ -523,12 +526,14 @@ val icons_of_classes : t -> int array option
     9. *)
 
 val check_path : string -> string -> unit
-(** [check_path name d]: SVG path data as {!check} accepts it for an icon (the commands of
-    SVG paths, a whole number of argument groups each, finite numbers, arc flags of one
-    digit, a move first, at most 16 kB). @raise Container.Format_error *)
+(** [check_path name d]: SVG path data as {!check} accepts it for an icon (the
+    commands of SVG paths, a whole number of argument groups each, finite
+    numbers, arc flags of one digit, a move first, at most 16 kB).
+    @raise Container.Format_error *)
 
 val check_labels : t -> int -> Map_labels.t -> unit
-(** [check_labels t i l]: the label chunk [i] read as [l] is as the manifest says:
-    {!Map_labels.check} with its classes and icons, its tier that of its label tier, its
-    labels of the first pass in a tier's own label chunks, of the second (points of
-    interest) in a label set's. @raise Container.Format_error *)
+(** [check_labels t i l]: the label chunk [i] read as [l] is as the manifest
+    says: {!Map_labels.check} with its classes and icons, its tier that of its
+    label tier, its labels of the first pass in a tier's own label chunks, of
+    the second (points of interest) in a label set's.
+    @raise Container.Format_error *)

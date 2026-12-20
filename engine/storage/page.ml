@@ -485,10 +485,7 @@ let encode_with_stats : type a.
   else
     let z =
       if nulls = 0 && Option.is_some int_mm then int_mm
-      else
-        match Column.data c with
-        | Column.Lists _ -> None
-        | _ -> zone c
+      else match Column.data c with Column.Lists _ -> None | _ -> zone c
     in
     (nulls, z)
 

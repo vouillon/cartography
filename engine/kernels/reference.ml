@@ -3707,7 +3707,8 @@ let pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals =
               A.unsafe_set keys a kprev;
               A.unsafe_set vals a (A.unsafe_get vals (a - 1));
               let j = ref (a - 2) in
-              while !j >= lo && ranks.(Int32.to_int (A.unsafe_get keys !j)) > ra
+              while
+                !j >= lo && ranks.(Int32.to_int (A.unsafe_get keys !j)) > ra
               do
                 A.unsafe_set keys (!j + 1) (A.unsafe_get keys !j);
                 A.unsafe_set vals (!j + 1) (A.unsafe_get vals !j);

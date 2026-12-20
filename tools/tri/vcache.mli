@@ -1,10 +1,11 @@
-(** Post-transform vertex cache: a FIFO simulation and Tom Forsyth's "Linear-Speed
-    Vertex Cache Optimisation" (2006) reordering of an index buffer. A measurement tool
-    ([osmq map-sizes --triangles]): the build does not reorder indices.
+(** Post-transform vertex cache: a FIFO simulation and Tom Forsyth's
+    "Linear-Speed Vertex Cache Optimisation" (2006) reordering of an index
+    buffer. A measurement tool ([osmq map-sizes --triangles]): the build does
+    not reorder indices.
 
-    Triangles are three vertex indices each, in [0, nverts). Only the order of the
-    triangles changes; each triangle keeps its vertices in the same order (its winding
-    and first vertex). *)
+    Triangles are three vertex indices each, in \[0, nverts). Only the order of
+    the triangles changes; each triangle keeps its vertices in the same order
+    (its winding and first vertex). *)
 
 val fifo_misses : cache:int -> nverts:int -> int array -> int
 (** Vertices fetched (cache misses) drawing the triangles in order through a

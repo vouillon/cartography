@@ -1,11 +1,12 @@
 module C = Geom.Coords
 module B = Geom.Builder
 module P = Predicates
+
 module Int_tbl = Hashtbl.Make (struct
   type t = int
 
   let equal (a : int) (b : int) = a = b
-  let hash (x : int) = (x * 2685821657736338717) land max_int
+  let hash (x : int) = x * 2685821657736338717 land max_int
 end)
 
 module Pair_tbl = Hashtbl.Make (struct
@@ -1135,68 +1136,68 @@ let fragments g (w : way) =
           } );
       ]
     else begin
-    let pairs = ref [] in
-    for k = n - 2 downto 0 do
-      let ax = C.x c k
-      and ay = C.y c k
-      and bx = C.x c (k + 1)
-      and by = C.y c (k + 1) in
-      (* A coordinate on a grid line touches the cells on both sides. *)
-      let lo_i = max g.i0 (cdiv (min ax bx) cell - 1)
-      and hi_i = min g.i1 (fdiv (max ax bx) cell) in
-      let lo_j = max g.j0 (cdiv (min ay by) cell - 1)
-      and hi_j = min g.j1 (fdiv (max ay by) cell) in
-      for j = hi_j downto lo_j do
-        for i = hi_i downto lo_i do
-          if touches (cell_rect g i j) ax ay bx by then
-            pairs := (j, i, k) :: !pairs
+      let pairs = ref [] in
+      for k = n - 2 downto 0 do
+        let ax = C.x c k
+        and ay = C.y c k
+        and bx = C.x c (k + 1)
+        and by = C.y c (k + 1) in
+        (* A coordinate on a grid line touches the cells on both sides. *)
+        let lo_i = max g.i0 (cdiv (min ax bx) cell - 1)
+        and hi_i = min g.i1 (fdiv (max ax bx) cell) in
+        let lo_j = max g.j0 (cdiv (min ay by) cell - 1)
+        and hi_j = min g.j1 (fdiv (max ay by) cell) in
+        for j = hi_j downto lo_j do
+          for i = hi_i downto lo_i do
+            if touches (cell_rect g i j) ax ay bx by then
+              pairs := (j, i, k) :: !pairs
+          done
         done
-      done
-    done;
-    let pairs = Array.of_list !pairs in
-    Array.stable_sort compare_triple pairs;
-    (* Maximal runs of consecutive segments in a cell. *)
-    let out = ref [] in
-    let emit i j a b =
-      let first_node =
-        if a = 0 then w.first_node else cut_node w.id a ~at_end:false
-      in
-      let last_node =
-        if b + 1 = n - 1 then w.last_node
-        else cut_node w.id (b + 1) ~at_end:true
-      in
-      out :=
-        ( (i, j),
-          {
-            id = fragment_id w.id a;
-            first_node;
-            last_node;
-            coords = C.sub c ~pos:a ~len:(b - a + 2);
-          } )
-        :: !out
-    in
-    let np = Array.length pairs in
-    let s = ref 0 in
-    while !s < np do
-      let j, i, a = pairs.(!s) in
-      let e = ref !s in
-      while
-        !e + 1 < np
-        &&
-        let j', i', k' = pairs.(!e + 1) in
-        j' = j && i' = i
-        && k'
-           =
-           let _, _, k = pairs.(!e) in
-           k + 1
-      do
-        incr e
       done;
-      let _, _, b = pairs.(!e) in
-      emit i j a b;
-      s := !e + 1
-    done;
-    List.rev !out
+      let pairs = Array.of_list !pairs in
+      Array.stable_sort compare_triple pairs;
+      (* Maximal runs of consecutive segments in a cell. *)
+      let out = ref [] in
+      let emit i j a b =
+        let first_node =
+          if a = 0 then w.first_node else cut_node w.id a ~at_end:false
+        in
+        let last_node =
+          if b + 1 = n - 1 then w.last_node
+          else cut_node w.id (b + 1) ~at_end:true
+        in
+        out :=
+          ( (i, j),
+            {
+              id = fragment_id w.id a;
+              first_node;
+              last_node;
+              coords = C.sub c ~pos:a ~len:(b - a + 2);
+            } )
+          :: !out
+      in
+      let np = Array.length pairs in
+      let s = ref 0 in
+      while !s < np do
+        let j, i, a = pairs.(!s) in
+        let e = ref !s in
+        while
+          !e + 1 < np
+          &&
+          let j', i', k' = pairs.(!e + 1) in
+          j' = j && i' = i
+          && k'
+             =
+             let _, _, k = pairs.(!e) in
+             k + 1
+        do
+          incr e
+        done;
+        let _, _, b = pairs.(!e) in
+        emit i j a b;
+        s := !e + 1
+      done;
+      List.rev !out
     end
   end
 
@@ -1449,9 +1450,9 @@ let blocked e (w : way) =
 type foot_entry = {
   f_di : int;
   f_fi : int;
-  f_coord : int;  (* y for horizontal feet, x for vertical feet *)
-  f_lo : int;     (* min x for horizontal, min y for vertical *)
-  f_hi : int;     (* max x for horizontal, max y for vertical *)
+  f_coord : int; (* y for horizontal feet, x for vertical feet *)
+  f_lo : int; (* min x for horizontal, min y for vertical *)
+  f_hi : int; (* max x for horizontal, max y for vertical *)
   f_x : int;
   f_y : int;
   f_bx : int;

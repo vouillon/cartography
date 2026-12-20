@@ -435,7 +435,7 @@ let oriented name cls (keys : string list E.t) values (l : int list E.t) =
     (fun c k v l -> reverse_if_backward ~cls:c (Rules.zip k v) l)
 
 let directed_bucket ~cls b =
-  (b land Layering.oneway_bit <> 0) || Layering.sided cls
+  b land Layering.oneway_bit <> 0 || Layering.sided cls
 
 (* ---- The queries ---- *)
 
@@ -731,9 +731,7 @@ let ends lines =
                  (Slice.Int_list.elem ys (hi - 1))
              in
              let bridge =
-               if c0 = c1 then 0
-               else if super_of c0 = super_of c1 then 1
-               else 2
+               if c0 = c1 then 0 else if super_of c0 = super_of c1 then 1 else 2
              in
              let dx0, dy0 = direction_view xs ys lo hi lo 1 in
              let o = Rows.record out in
@@ -756,9 +754,7 @@ let ends lines =
            end)
 
 let empty_ints : int array = [||]
-
-let pair_one_key =
-  Domain.DLS.new_key (fun () -> ([| 0 |], [| 0 |], [| 0 |]))
+let pair_one_key = Domain.DLS.new_key (fun () -> ([| 0 |], [| 0 |], [| 0 |]))
 
 let links lines =
   let pair_udf =
@@ -832,10 +828,10 @@ let links lines =
           let ends =
             Array.init ng (fun i ->
                 let ci = Slice.get cells i in
-                if ci <> cell0 then begin
-                  if super_of ci <> super0 then cell_mismatch := 2
+                if ci <> cell0 then
+                  begin if super_of ci <> super0 then cell_mismatch := 2
                   else if !cell_mismatch = 0 then cell_mismatch := 1
-                end;
+                  end;
                 let e = Slice.get codes i in
                 {
                   way = way_of e;
@@ -867,9 +863,7 @@ let links lines =
                 if mismatch = 2 then 15
                 else if mismatch = 1 then
                   let be = end_bridge ce and bf = end_bridge cf in
-                  3
-                  lor (if be >= 2 then 4 else 0)
-                  lor if bf >= 2 then 8 else 0
+                  3 lor (if be >= 2 then 4 else 0) lor if bf >= 2 then 8 else 0
                 else
                   let be = end_bridge ce and bf = end_bridge cf in
                   (if be >= 1 then 1 else 0)
@@ -894,8 +888,7 @@ let places lines =
   and b = col ~ty:Type.int "b"
   and br = col ~ty:Type.int "bridge" in
   let cell_chains_udf =
-    Agg.udf_record "cell_chains" Pass1.def
-      [ a; b; br; Line.cls; Line.bucket ]
+    Agg.udf_record "cell_chains" Pass1.def [ a; b; br; Line.cls; Line.bucket ]
       (fun g o ->
         let ng = Group.length g in
         let directed =
@@ -1254,8 +1247,7 @@ let places lines =
                  Record.set_int_array o Pass2_in.d_br [||]);
            if Slice.list_length da_c row > 0 then
              Rows.add out (fun o ->
-                 Record.set o Pass2_in.key
-                   (-(super_of (Slice.get cell_c row)) - 2);
+                 Record.set o Pass2_in.key (-super_of (Slice.get cell_c row) - 2);
                  Record.set_int_array o Pass2_in.f_member [||];
                  Record.set_int_array o Pass2_in.f_chain [||];
                  Record.set_int_array o Pass2_in.f_seq [||];

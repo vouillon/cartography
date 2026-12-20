@@ -22,7 +22,8 @@ val check_block : Block.t -> block_check
 (** Verifies intra-block order (safe to run concurrently on worker domains). *)
 
 val add_checked : t -> block_check -> unit
-(** Applies a pre-checked block in file order, verifying cross-block boundaries. *)
+(** Applies a pre-checked block in file order, verifying cross-block boundaries.
+*)
 
 val add : t -> Block.t -> unit
 

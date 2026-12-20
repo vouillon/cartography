@@ -31,7 +31,7 @@ val sub : ('a, 'b) t -> pos:int -> len:int -> ('a, 'b) t
     @raise Invalid_argument if the range is not within [b]. *)
 
 val check_range : (_, _) t -> pos:int -> len:int -> unit
-(** Checks that [pos, pos + len) is a valid range of the buffer, before a
+(** Checks that \[pos, pos + len) is a valid range of the buffer, before a
     kernel accesses it without bounds checks.
     @raise Invalid_argument otherwise. *)
 
@@ -84,5 +84,5 @@ val madvise_dontneed : (_, _) t -> int -> int -> unit
 
 val fadvise_dontneed_path : string -> int -> int -> unit
 (** [fadvise_dontneed_path path byte_off byte_len]: advises the OS
-    ([POSIX_FADV_DONTNEED]) to evict the given page-aligned byte range of
-    [path] from the kernel page cache. No-op on non-Linux platforms. *)
+    ([POSIX_FADV_DONTNEED]) to evict the given page-aligned byte range of [path]
+    from the kernel page cache. No-op on non-Linux platforms. *)

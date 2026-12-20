@@ -124,8 +124,8 @@ let rec eval_zone_pred table columns chunk = function
       match Table.zone table ~chunk ~column:columns.(i) with
       | Table.Unknown -> true
       | Table.No_value -> false
-      | Table.Range (mn, mx) ->
-          may_hold cmp c (Int64.to_int mn, Int64.to_int mx))
+      | Table.Range (mn, mx) -> may_hold cmp c (Int64.to_int mn, Int64.to_int mx)
+      )
   | Z_str_eq (i, code) -> (
       match Table.zone table ~chunk ~column:columns.(i) with
       | Table.Unknown -> true
@@ -251,7 +251,8 @@ let chain ~batch_size ops (sink : Sink.t) =
           { name; inputs; passthrough; outputs; origin; kept; ordinal; f } ->
           Flat_map_op.flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept
             ~ordinal ~name ~origin f sink
-      | Physical.Window { within; funcs; _ } -> Window_op.window within funcs sink
+      | Physical.Window { within; funcs; _ } ->
+          Window_op.window within funcs sink
       | _ -> invalid_arg "Exec.chain")
     ops sink
 
@@ -287,18 +288,15 @@ let parallel_chunks ?(finish_piece = false) ?make_after_preds ~batch_size
         let remapped_preds =
           List.map (Rexpr.map_inputs (fun p -> pos_map.(p))) preds
         in
-        let pred_table_cols =
-          List.init np (fun j -> cols_arr.(pred_pos.(j)))
-        in
+        let pred_table_cols = List.init np (fun j -> cols_arr.(pred_pos.(j))) in
         let rest_pos_list = ref [] in
         for p = n_cols - 1 downto 0 do
           if pos_map.(p) < 0 then rest_pos_list := p :: !rest_pos_list
         done;
         let rest_pos = Array.of_list !rest_pos_list in
-        let rest_table_cols =
-          List.map (fun p -> cols_arr.(p)) !rest_pos_list
-        in
-        Some (pred_pos, pred_table_cols, rest_pos, rest_table_cols, remapped_preds)
+        let rest_table_cols = List.map (fun p -> cols_arr.(p)) !rest_pos_list in
+        Some
+          (pred_pos, pred_table_cols, rest_pos, rest_table_cols, remapped_preds)
       end
   in
   let max_window = 2 * Engine_pool.Pool.domains () in
@@ -349,13 +347,12 @@ let parallel_chunks ?(finish_piece = false) ?make_after_preds ~batch_size
             in
             (match apply b0 remapped_preds with
             | None -> ()
-            | Some b' -> kept_slices := (!pos, len, b'.selection) :: !kept_slices);
+            | Some b' ->
+                kept_slices := (!pos, len, b'.selection) :: !kept_slices);
             pos := !pos + len
           done;
           if List.is_empty !kept_slices then begin
-            Array.iter
-              (fun (Column.Any c) -> Column.try_destroy c)
-              pred_cols;
+            Array.iter (fun (Column.Any c) -> Column.try_destroy c) pred_cols;
             ([], 0, max 1 (pred_bytes / 2))
           end
           else begin
@@ -365,10 +362,12 @@ let parallel_chunks ?(finish_piece = false) ?make_after_preds ~batch_size
             let in_bytes = pred_bytes + Store.columns_bytes rest_cols in
             let cols = Array.make n_cols pred_cols.(0) in
             Array.iteri
-              (fun j p -> Array.unsafe_set cols p (Array.unsafe_get pred_cols j))
+              (fun j p ->
+                Array.unsafe_set cols p (Array.unsafe_get pred_cols j))
               pred_pos;
             Array.iteri
-              (fun j p -> Array.unsafe_set cols p (Array.unsafe_get rest_cols j))
+              (fun j p ->
+                Array.unsafe_set cols p (Array.unsafe_get rest_cols j))
               rest_pos;
             let out = ref [] in
             let make_late = Option.value make_after_preds ~default:make in
@@ -404,9 +403,7 @@ let parallel_chunks ?(finish_piece = false) ?make_after_preds ~batch_size
           if k + 2 < nk then Table.advise_chunk ~columns table chunks.(k + 2);
           let cols = Table.read_chunk ~columns table chunks.(k) in
           let in_bytes = Store.columns_bytes cols in
-          let n =
-            if Array.length cols = 0 then 0 else column_length cols.(0)
-          in
+          let n = if Array.length cols = 0 then 0 else column_length cols.(0) in
           let out = ref [] and pos = ref 0 in
           let local, release =
             make
@@ -663,7 +660,9 @@ let rec has_join_or_compute (p : Physical.t) =
   match (p.op, p.inputs) with
   | Physical.Flat_map _, [ _ ] -> true
   | Physical.Project exprs, [ input ] ->
-      Array.exists (function Rexpr.Any (Rexpr.Func _) -> true | _ -> false) exprs
+      Array.exists
+        (function Rexpr.Any (Rexpr.Func _) -> true | _ -> false)
+        exprs
       || has_join_or_compute input
   | Physical.Filter _, [ input ] -> has_join_or_compute input
   | (Physical.Merge_join _ | Physical.Lookup_join _), [ _; _ ] -> true
@@ -735,7 +734,8 @@ let rec map_keys_back (ops : (Physical.op * int) list) ks =
 let rec peel_chunked (p : Physical.t) :
     (chunked_base * (Physical.op * int) list) option =
   match (p.op, p.inputs) with
-  | (Physical.Filter _ | Physical.Project _ | Physical.Flat_map _), [ input ] -> (
+  | (Physical.Filter _ | Physical.Project _ | Physical.Flat_map _), [ input ]
+    -> (
       match peel_chunked input with
       | Some (base, ops) -> Some (base, (p.op, Array.length input.schema) :: ops)
       | None -> None)
@@ -745,7 +745,18 @@ let rec peel_chunked (p : Physical.t) :
       | Some ((C_window w_base as base), ops) -> (
           let w_in_width = Array.length w_base.input.schema in
           match
-            map_keys_back (ops @ [ (Physical.Window { within = w_base.within; funcs = w_base.funcs; order_by = [] }, w_in_width) ]) within
+            map_keys_back
+              (ops
+              @ [
+                  ( Physical.Window
+                      {
+                        within = w_base.within;
+                        funcs = w_base.funcs;
+                        order_by = [];
+                      },
+                    w_in_width );
+                ])
+              within
           with
           | Some ks when List.equal Int.equal ks w_base.within ->
               Some (base, (p.op, Array.length input.schema) :: ops)
@@ -849,7 +860,8 @@ and run_pipeline ctx p sink =
         when Table.chunk_count table > 1 ->
           let preds, rest_stages = split_leading_stages stages in
           parallel_chunks ~batch_size:ctx.batch_size ~scratch:ctx.scratch ~preds
-            ~make_after_preds:(stage_chain ~batch_size:ctx.batch_size rest_stages)
+            ~make_after_preds:
+              (stage_chain ~batch_size:ctx.batch_size rest_stages)
             table columns make feed
       | Plan source -> (
           match peel_chunked source with
@@ -861,7 +873,9 @@ and run_pipeline ctx p sink =
               let batch_size = ctx.batch_size in
               let ops = List.rev_map fst ops_rev in
               let has_extra_window =
-                List.exists (function Physical.Window _ -> true | _ -> false) ops
+                List.exists
+                  (function Physical.Window _ -> true | _ -> false)
+                  ops
               in
               match base_c with
               | C_group { keys; aggs; input } ->
@@ -1177,7 +1191,8 @@ and run_sequential ctx (p : Physical.t) sink =
              ~make:(fun ~prime:_ sink -> Window_op.window within funcs sink)
              sink)
       else if
-        List.is_empty within && Engine_pool.Pool.parallel ()
+        List.is_empty within
+        && Engine_pool.Pool.parallel ()
         && Window_op.is_all_index funcs
       then begin
         (* Global [Win.index]: assign exact monotonic offsets in O(1) and fill index

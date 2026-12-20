@@ -59,8 +59,8 @@ type t = {
   mutable src_remap : Engine_buffer.int32s;
   mutable pre_all_mapped : bool;
   hot_snap : hot_snap option Atomic.t;
-      (** Frozen read-only prefix snapshot (published at 4k/16k/64k/256k strings) for
-          lock-free parallel {!pre_intern} during bulk loading. *)
+      (** Frozen read-only prefix snapshot (published at 4k/16k/64k/256k
+          strings) for lock-free parallel {!pre_intern} during bulk loading. *)
   mutable hot_snap_next : int;
   mutable persistent : bool;
 }
@@ -243,10 +243,11 @@ let blit_bytes d code dst dst_pos =
       Bytes.blit_string s 0 dst dst_pos (String.length s)
 
 let get_offheap d code (buf : chars) s len =
-  if len > dls_cache_max_len then String.init len (fun k -> A.unsafe_get buf (s + k))
+  if len > dls_cache_max_len then
+    String.init len (fun k -> A.unsafe_get buf (s + k))
   else
     let dc = Domain.DLS.get domain_cache_key in
-    let slot = (code lxor (d.id * 2654435761)) land dls_cache_mask in
+    let slot = code lxor (d.id * 2654435761) land dls_cache_mask in
     if
       Array.unsafe_get dc.codes slot = code
       && Array.unsafe_get dc.dict_ids slot = d.id
@@ -869,7 +870,8 @@ let probe_scratch_dls =
 
 let maybe_publish_hot_snap d =
   if
-    d.offheap_tail && d.persistent && d.hot_snap_next <= 4_194_304
+    d.offheap_tail && d.persistent
+    && d.hot_snap_next <= 4_194_304
     && size d >= d.hot_snap_next
   then
     match d.index with

@@ -11,7 +11,6 @@ type t
 (** The layers of one map, drawn in creation order. *)
 
 type layer
-
 type style = Stroke | Shadow of float | Chevrons of float
 
 type batch = {

@@ -18,8 +18,8 @@ type region = {
 
 val extract : frame:Map_pack.frame -> Build.tables -> region list
 (** Scans [tables.polygons] for named administrative regions meaningfully
-    contained within [frame] (at least 40% of their bounding box inside
-    [frame], avoiding clipped edge slivers of neighbouring regions). *)
+    contained within [frame] (at least 40% of their bounding box inside [frame],
+    avoiding clipped edge slivers of neighbouring regions). *)
 
 val write_json : frame:Map_pack.frame -> Build.tables -> string -> int
 (** Extracts regions and writes them as compact JSON to [path], returning the

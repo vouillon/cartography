@@ -95,12 +95,15 @@ let ensure_reserved t ~len ~points ~features ~indices =
     (* Reserve with 1.5x headroom on grown dimensions so repeated reallocations
        during warmup are rare, keeping in_bytes large enough for td_reserve's
        plausibility ratios (8 points, 4 features, 12 indices per byte). *)
-    let grow cur need = if need <= cur then cur else max need (cur + (cur / 2)) in
+    let grow cur need =
+      if need <= cur then cur else max need (cur + (cur / 2))
+    in
     let max_points = grow t.max_points points
     and max_indices = grow t.max_indices indices
     and max_features = grow t.max_features features in
     let min_in =
-      max ((max_points + 7) / 8)
+      max
+        ((max_points + 7) / 8)
         (max ((max_features + 3) / 4) ((max_indices + 11) / 12))
     in
     let in_bytes = max min_in (grow t.in_bytes len) in
@@ -182,17 +185,14 @@ type decoded = {
   offset_slices : Typed_array.int32Array Js.t option;
 }
 
-let pad_row n row_w =
-  if n <= 0 then 0 else ((n + row_w - 1) / row_w) * row_w
+let pad_row n row_w = if n <= 0 then 0 else (n + row_w - 1) / row_w * row_w
 
 let dist_row_w n =
   let rec go w = if w >= 1024 || w * w >= n then w else go (2 * w) in
   go 1
 
 let decode_v3 t buf ~pos ~len ~points ~features =
-  if
-    points < 0 || features < 0 || over points 8 len || over features 4 len
-  then
+  if points < 0 || features < 0 || over points 8 len || over features 4 len then
     raise
       (Map_format.Container.Format_error
          (Printf.sprintf
@@ -278,9 +278,7 @@ let decode_v3 t buf ~pos ~len ~points ~features =
     origin_y = call_f64 e "td_origin_y" [||];
     points =
       new%js Typed_array.float32Array_inBuffer
-        mem
-        (call e "td_points" [||])
-        (2 * padded_points);
+        mem (call e "td_points" [||]) (2 * padded_points);
     point_count = np;
     padded_points;
     indices = view;
@@ -289,9 +287,7 @@ let decode_v3 t buf ~pos ~len ~points ~features =
     group_count = gc;
     groups =
       new%js Typed_array.int32Array_inBuffer
-        mem
-        (call e "td_groups" [||])
-        (9 * gc);
+        mem (call e "td_groups" [||]) (9 * gc);
     group_boxes =
       new%js Typed_array.float32Array_inBuffer
         mem

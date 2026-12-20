@@ -72,7 +72,6 @@ let field o name = Js.Unsafe.get o (Js.string name)
 let number o name = Js.float_of_number (field o name)
 let int o name = int_of_float (number o name)
 let inj = Js.Unsafe.inject
-
 let now () = Js.to_float Performance.performance##now
 
 let js_error msg =
@@ -196,7 +195,8 @@ let page_request worker dead store url msg =
     |> Promise.map (function
       | None -> missing ()
       | Some buf ->
-          if not !dead then post worker [| page; ("buffer", inj buf) |] [| buf |])
+          if not !dead then
+            post worker [| page; ("buffer", inj buf) |] [| buf |])
     |> Promise.catch (fun _ ->
         missing ();
         Promise.resolve ()))
@@ -267,9 +267,7 @@ let query t ~region ?(halo = false) boxes =
                 String_tbl.add t.registered k ();
                 k :: l)
             in
-            let keys =
-              Array.fold_left (fun l (_, b) -> add l b.key) [] blobs
-            in
+            let keys = Array.fold_left (fun l (_, b) -> add l b.key) [] blobs in
             let keys = Array.fold_left (fun l b -> add l b.key) keys pages in
             if not (List.is_empty keys) then
               ignore (Store.dataset s ~url:t.url ~identity:t.identity keys))
@@ -301,8 +299,7 @@ let window t z left top right bottom ~on_change =
       Some (v.hits, Int_tbl.length v.payloads)
   | _ when t.loading -> None
   | _ when !(t.dead) -> Some ([], 0)
-  | _
-    when Poly.(t.fail_bounds = Some (z, bounds)) && now () <. t.fail_until ->
+  | _ when Poly.(t.fail_bounds = Some (z, bounds)) && now () <. t.fail_until ->
       schedule_retry t ~on_change (t.fail_until -. now () +. 5.);
       Some ([], 0)
   | _ ->
@@ -366,17 +363,17 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
             let error = field msg "error" in
             if not (Js.Unsafe.equals (field msg "page") Js.null) then
               page_request worker dead store url msg
-            else if not (Js.Unsafe.equals (field msg "query") Js.null) then (
+            else if not (Js.Unsafe.equals (field msg "query") Js.null) then
               let id = int msg "query" in
               match Int_tbl.find_opt waiting id with
               | Some (resolve, _) ->
                   Int_tbl.remove waiting id;
                   resolve msg
-              | None -> ())
-            else if not (Js.Unsafe.equals error Js.null) then
+              | None -> ()
+            else if not (Js.Unsafe.equals error Js.null) then (
               if Js.Unsafe.equals (field msg "index") Js.null then
                 fail (Js.to_string error)
-              else (
+              else
                 let i = int msg "index" in
                 Gl.report (Js.to_string error);
                 if Int_tbl.mem inflight i then (
@@ -451,7 +448,8 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
         Js.Unsafe.set worker (Js.string "onmessage") (Js.wrap_callback message);
         Js.Unsafe.set worker (Js.string "onerror")
           (Js.wrap_callback (fun _ -> fail "worker failed"));
-        Js.Unsafe.set worker (Js.string "onmessageerror")
+        Js.Unsafe.set worker
+          (Js.string "onmessageerror")
           (Js.wrap_callback (fun _ -> fail "worker message error"));
         post worker
           [|
@@ -531,7 +529,8 @@ let request t ~retain ~wanted indices =
               List.map (fun (_, b) -> (b.key, b.offset, b.len)) r.items
             in
             fst (Store.fetch s ~url:t.url ~first:r.first ~last:r.last items)
-            |> Promise.map (fun (res : Store.fetched) -> List.map snd res.chunks)
+            |> Promise.map (fun (res : Store.fetched) ->
+                List.map snd res.chunks)
         | None ->
             range t.url r.first r.last
             |> Promise.map (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->

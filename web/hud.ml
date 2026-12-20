@@ -56,4 +56,5 @@ let show_errors t =
   let errs = Gl.errors () in
   (match errs with [] -> () | _ -> set_visible t true);
   t.div##.textContent :=
-    Js.some (Js.string (String.concat "\n" (List.map (fun e -> "error: " ^ e) errs)))
+    Js.some
+      (Js.string (String.concat "\n" (List.map (fun e -> "error: " ^ e) errs)))

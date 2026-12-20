@@ -430,7 +430,8 @@ let extent t =
   let cls_ba =
     if
       poly_area_count < poly_unclassified_code
-      && poly_len > 0 && poly_len <= poly_cls_limit ()
+      && poly_len > 0
+      && poly_len <= poly_cls_limit ()
     then
       Some
         ( Engine_buffer.create Engine_buffer.uint8 poly_len,

@@ -81,11 +81,16 @@ let line ~tolerance (c : C.t) =
 
 let line_arrays ~tolerance xs ys ~off ~len =
   let tol2 = tol2_of tolerance in
-  if off < 0 || len < 0 || off + len > Array.length xs || off + len > Array.length ys
+  if
+    off < 0 || len < 0
+    || off + len > Array.length xs
+    || off + len > Array.length ys
   then invalid_arg "Simplify.line_arrays";
   if len <= 2 then Array.init len Fun.id
   else if len >= 1024 then
-    let c = Geom.Coords.of_arrays (Array.sub xs off len) (Array.sub ys off len) in
+    let c =
+      Geom.Coords.of_arrays (Array.sub xs off len) (Array.sub ys off len)
+    in
     let buf = scratch_idx len in
     let k = rust_simplify_line_rel c.xs c.ys tol2 buf in
     Array.sub buf 0 k
@@ -111,11 +116,16 @@ let ring ?(small = Keep_minimum) ~tolerance (c : C.t) =
 
 let ring_arrays ?(small = Keep_minimum) ~tolerance xs ys ~off ~len =
   let tol2 = tol2_of tolerance in
-  if off < 0 || len < 0 || off + len > Array.length xs || off + len > Array.length ys
+  if
+    off < 0 || len < 0
+    || off + len > Array.length xs
+    || off + len > Array.length ys
   then invalid_arg "Simplify.ring_arrays";
   if len < 3 then [||]
   else if len >= 1024 then
-    let c = Geom.Coords.of_arrays (Array.sub xs off len) (Array.sub ys off len) in
+    let c =
+      Geom.Coords.of_arrays (Array.sub xs off len) (Array.sub ys off len)
+    in
     let buf = scratch_idx len in
     let keep_min = match small with Keep_minimum -> 1 | Drop -> 0 in
     let k = rust_simplify_ring_rel c.xs c.ys tol2 keep_min buf in

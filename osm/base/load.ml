@@ -137,7 +137,9 @@ type prepared = {
 }
 
 let prepare_block ?pre_intern ~check (b : Block.t) =
-  let order_check = if check then Some (Osm_pbf.Order.check_block b) else None in
+  let order_check =
+    if check then Some (Osm_pbf.Order.check_block b) else None
+  in
   let has_strings =
     A.dim b.nodes.tags.keys > 0
     || A.dim b.ways.tags.keys > 0
@@ -505,7 +507,9 @@ let read_blocks ?domains ~db ~check file w =
                  Osm_pbf.Reader.map_with
                    ~window:(max 32 (4 * pool_d))
                    ~async:Engine_pool.Pool.async ~await:Engine_pool.Pool.await
-                   reader (prepare_block ~pre_intern ~check) consume
+                   reader
+                   (prepare_block ~pre_intern ~check)
+                   consume
                with e ->
                  let bt = Printexc.get_raw_backtrace () in
                  finish_lanes ~abort:true;
@@ -554,7 +558,8 @@ let load_unsorted ?domains db file =
   in
   Fun.protect ~finally:drop_staging (fun () ->
       let header, blocks =
-        read_blocks ?domains ~db ~check:false file (create_writers ~staged:true db)
+        read_blocks ?domains ~db ~check:false file
+          (create_writers ~staged:true db)
       in
       let w = create_writers db in
       (try

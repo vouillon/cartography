@@ -1,20 +1,23 @@
-(** The points of interest of a chunked map ({!Poi_style}; maps of format 3), at build
-    time: the table [render/pois], rows of {!Labels.Label} (one per point of interest, a
-    point label of its category's class), cut per set into label chunks by {!Chunk_build}.
+(** The points of interest of a chunked map ({!Poi_style}; maps of format 3), at
+    build time: the table [render/pois], rows of {!Labels.Label} (one per point
+    of interest, a point label of its category's class), cut per set into label
+    chunks by {!Chunk_build}.
 
-    {b Sources}: the nodes of [geometry/points] and the areas of [geometry/polygons} whose
-    tags give a category ({!Poi_style.classify}), with their name (or without, for the
-    categories drawn unnamed). A node labelled as a place, and a named area labelled as
-    water, a park or a wood, are left out. An area is anchored at the pole of
-    inaccessibility of its largest polygon ({!Labels.area_anchor}).
+    {b Sources}: the nodes of [geometry/points] and the areas of
+    [geometry/polygons] whose tags give a category ({!Poi_style.classify}), with
+    their name (or without, for the categories drawn unnamed). A node labelled
+    as a place, and a named area labelled as water, a park or a wood, are left
+    out. An area is anchored at the pole of inaccessibility of its largest
+    polygon ({!Labels.area_anchor}).
 
-    {b Duplicates} (in the order of type and id, so that the result does not depend on how
-    the work is cut):
-    - a node lying in the box of an area of the same category, grown by 30 m, is dropped
-      when their names are equal or one of them has none.
+    {b Duplicates} (in the order of type and id, so that the result does not
+    depend on how the work is cut):
+    - a node lying in the box of an area of the same category, grown by 30 m, is
+      dropped when their names are equal or one of them has none.
 
     Row fields: [priority] {!Poi_style.priority}, [min_zoom] the group's zoom
-    ({!Poi_style.group_zoom}), [max_zoom] none, [text] the name or [""] (an icon alone). *)
+    ({!Poi_style.group_zoom}), [max_zoom] none, [text] the name or [""] (an icon
+    alone). *)
 
 open Engine
 

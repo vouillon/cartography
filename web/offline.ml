@@ -384,7 +384,8 @@ type item = { key : string; offset : float; length : int }
 type plan = {
   page_items : item list;  (** Pages of the map index file (M10). *)
   map_items : item list;
-  routing_page_items : item list;  (** Pages of the routing index file (format 7). *)
+  routing_page_items : item list;
+      (** Pages of the routing index file (format 7). *)
   routing_items : item list;
   dem_sources : (string * item list) list;
   dem_items : item list;
@@ -410,7 +411,7 @@ let point_in_ring x y (ring : (float * float) array) =
     for i = 0 to n - 1 do
       let xi, yi = ring.(i) and xj, yj = ring.(!j) in
       if
-        not (Bool.equal (yi >. y) (yj >. y))
+        (not (Bool.equal (yi >. y) (yj >. y)))
         && x <. ((xj -. xi) *. (y -. yi) /. (yj -. yi)) +. xi
       then inside := not !inside;
       j := i
@@ -458,12 +459,11 @@ let box_intersects_ring (b : Map_chunk.box) (ring : (float * float) array) =
       else
         let bx, by = ring.((!i + 1) mod n) in
         if seg_intersects_box x0 y0 x1 y1 ax ay bx by then hit := true;
-      incr i
+        incr i
     done;
     !hit
 
-let box_intersects_rings box rings =
-  List.exists (box_intersects_ring box) rings
+let box_intersects_rings box rings = List.exists (box_intersects_ring box) rings
 
 let boxes_intersect_rings ~dx ~dy ~margin boxes fallback rings =
   let arr = if Array.length boxes >= 4 then boxes else fallback in
@@ -502,25 +502,26 @@ let pages_of (m : Map_manifest.t) box =
    is given, map/label chunks and routing pages/cells whose boxes (grown by the
    routing margin for routing) do not intersect the region's polygon are omitted
    so curved regions don't pull neighbouring areas. *)
-let rec plan_box store ?rings (x0, y0, x1, y1) pages (routing : Routing.t option)
-    dem =
+let rec plan_box store ?rings (x0, y0, x1, y1) pages
+    (routing : Routing.t option) dem =
   let box = { Map_chunk.min_x = x0; min_y = y0; max_x = x1; max_y = y1 } in
   let m = Map_pages.manifest pages in
   let ps = pages_of m box in
-  let margin =
-    routing_margin ~has_rings:(Option.is_some rings) x0 y0 x1 y1
-  in
+  let margin = routing_margin ~has_rings:(Option.is_some rings) x0 y0 x1 y1 in
   let r_pages =
     match Option.bind routing Routing.cells with
     | None -> []
-    | Some c ->
+    | Some c -> (
         let cm = c.manifest in
         let dx = cm.c_frame.origin_x -. m.frame.origin_x
         and dy = cm.c_frame.origin_y -. m.frame.origin_y in
         List.concat
           (List.init cm.c_groups (fun g ->
-               Route_pack.pages_in_box cm g (x0 -. dx -. margin)
-                 (y0 -. dy -. margin) (x1 -. dx +. margin) (y1 -. dy +. margin)))
+               Route_pack.pages_in_box cm g
+                 (x0 -. dx -. margin)
+                 (y0 -. dy -. margin)
+                 (x1 -. dx +. margin)
+                 (y1 -. dy +. margin)))
         |> List.sort_uniq compare
         |> fun pgs ->
         match rings with
@@ -530,7 +531,7 @@ let rec plan_box store ?rings (x0, y0, x1, y1) pages (routing : Routing.t option
               (fun pg ->
                 let pd = cm.c_pages.(pg) in
                 boxes_intersect_rings ~dx ~dy ~margin pd.pg_boxes pd.pg_bbox rs)
-              pgs
+              pgs)
   in
   let load_r_pages =
     match (routing, r_pages) with
@@ -610,8 +611,10 @@ and plan_loaded store ?rings (m : Map_manifest.t) ps r_pages (x0, y0, x1, y1)
               List.concat
                 (List.init cm.c_groups (fun g ->
                      let cs =
-                       Route_pack.cells_in_box cm g (x0 -. dx -. margin)
-                         (y0 -. dy -. margin) (x1 -. dx +. margin)
+                       Route_pack.cells_in_box cm g
+                         (x0 -. dx -. margin)
+                         (y0 -. dy -. margin)
+                         (x1 -. dx +. margin)
                          (y1 -. dy +. margin)
                        |> fun cells ->
                        match rings with
@@ -787,7 +790,9 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
             Store.fetch store ~url ~first:r.first ~last:r.last items
           in
           active := (jid, abort) :: !active;
-          let drop () = active := List.filter (fun (id, _) -> id <> jid) !active in
+          let drop () =
+            active := List.filter (fun (id, _) -> id <> jid) !active
+          in
           req
           |> Promise.then_
                ~on_error:(fun e ->
@@ -799,13 +804,15 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
                  if !aborted then Promise.resolve ()
                  else begin
                    fetched := !fetched +. float res.bytes;
-                   match List.find_opt (fun (_, b) -> Option.is_none b) res.chunks with
+                   match
+                     List.find_opt (fun (_, b) -> Option.is_none b) res.chunks
+                   with
                    | Some (k, _) ->
                        abort_all ();
                        reject_msg
                          (Printf.sprintf
-                            "%s: chunk %s differs from its manifest (rebuilt on \
-                             the server: reload)"
+                            "%s: chunk %s differs from its manifest (rebuilt \
+                             on the server: reload)"
                             url k)
                    | None ->
                        done_bytes :=
@@ -850,19 +857,12 @@ type named_region = {
   rings : (float * float) array list;  (** In frame coordinates. *)
 }
 
-type saved_region = {
-  s_name : string;
-  s_bytes : float;
-  s_box : float array;
-}
+type saved_region = { s_name : string; s_bytes : float; s_box : float array }
 
 let clamp_lat lat = Float.min 85.05112878 (Float.max (-85.05112878) lat)
 
 let is_array (v : Js.Unsafe.any) =
-  Js.to_bool
-    (Js.Unsafe.fun_call
-       (Js.Unsafe.js_expr "Array.isArray")
-       [| v |])
+  Js.to_bool (Js.Unsafe.fun_call (Js.Unsafe.js_expr "Array.isArray") [| v |])
 
 let parse_regions ~(frame : Map_pack.frame) (raw : Js.Unsafe.any) :
     named_region list =
@@ -888,7 +888,8 @@ let parse_regions ~(frame : Map_pack.frame) (raw : Js.Unsafe.any) :
           and box_js : Js.number Js.t Js.js_array Js.t =
             Js.Unsafe.get obj (Js.string "box")
           and rings_js :
-              Js.number Js.t Js.js_array Js.t Js.js_array Js.t Js.js_array Js.t =
+              Js.number Js.t Js.js_array Js.t Js.js_array Js.t Js.js_array Js.t
+              =
             Js.Unsafe.get obj (Js.string "rings")
           in
           let fget a k =
@@ -940,8 +941,7 @@ let fetch_regions ~(frame : Map_pack.frame) ~map_url =
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       if Js.to_bool r##.ok then
         (Js.Unsafe.meth_call r "json" [||] : Js.Unsafe.any Promise.t)
-        |> Promise.map (fun raw ->
-            try parse_regions ~frame raw with _ -> [])
+        |> Promise.map (fun raw -> try parse_regions ~frame raw with _ -> [])
       else Promise.resolve [])
   |> Promise.catch (fun _ -> Promise.resolve [])
 
@@ -953,8 +953,7 @@ let parse_saved_regions (d : Js.Unsafe.any) : saved_region list =
     for i = 0 to arr##.length - 1 do
       Js.Optdef.iter (Js.array_get arr i) (fun o ->
           let s_name =
-            Js.to_string
-              (Js.Unsafe.coerce (Js.Unsafe.get o (Js.string "name")))
+            Js.to_string (Js.Unsafe.coerce (Js.Unsafe.get o (Js.string "name")))
           and s_bytes =
             Js.float_of_number
               (Js.Unsafe.coerce (Js.Unsafe.get o (Js.string "bytes")))
@@ -1161,8 +1160,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
         | _ ->
             (* If any covering region (either this department or its enclosing
                parent region, e.g. Île-de-France) is already saved, hide CTA. *)
-            if
-              List.exists (fun r -> String_tbl.mem saved_names r.name) covering
+            if List.exists (fun r -> String_tbl.mem saved_names r.name) covering
             then None
             else
               let want_fine = cam.zoom >=. 10.5 in
@@ -1211,7 +1209,6 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                   Dom.appendChild cta_btn sp;
                   cta_cancel##.style##.display := Js.string "none"
                 end)
-
       and refresh_drawer () =
         if !drawer_open then begin
           let cache_b = Float.max 0. (!total_bytes -. !pinned_bytes) in
@@ -1296,8 +1293,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                 let acts = Dom_html.createDiv document in
                 acts##.className := Js.string "region-actions";
                 (match !active_dl with
-                | Some (aname, astatus, abort)
-                  when String.equal aname r.name ->
+                | Some (aname, astatus, abort) when String.equal aname r.name ->
                     let prog = Dom_html.createSpan document in
                     prog##.className := Js.string "region-progress";
                     prog##.textContent := Js.some (Js.string astatus);
@@ -1329,7 +1325,6 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
             Dom.appendChild body empty
           end
         end
-
       and sync_stats () =
         Store.stats store
         |> Promise.map (fun d ->
@@ -1348,7 +1343,6 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
               rs;
             refresh_cta ();
             refresh_drawer ())
-
       and start_region_download (r : named_region) =
         if Option.is_none !active_dl then begin
           let cancelled = ref false in
@@ -1372,9 +1366,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                           (Printf.sprintf "Downloading %s · %.1f / %.1f MB"
                              r.name (mb d) total_mb))
                   in
-                  abort_fn := (fun () ->
-                      cancelled := true;
-                      abort ());
+                  (abort_fn :=
+                     fun () ->
+                       cancelled := true;
+                       abort ());
                   set_status
                     (Printf.sprintf "Downloading %s · 0.0 / %.1f MB" r.name
                        total_mb);
@@ -1395,7 +1390,6 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                 on_toast ("Download failed: " ^ error_text e);
                 Promise.resolve ()))
         end
-
       and set_drawer v =
         drawer_open := v;
         backdrop##.className := Js.string (if v then "open" else "");

@@ -77,9 +77,7 @@ let sink_with_release ~scratch ~keys ~columns ~make (sink : Sink.t) =
       while not (Queue.is_empty in_flight) do
         let p, n = Queue.pop in_flight in
         in_flight_bytes := !in_flight_bytes - n;
-        let ob =
-          try snd (Pool.await p : Batch.t list * int) with _ -> 0
-        in
+        let ob = try snd (Pool.await p : Batch.t list * int) with _ -> 0 in
         Scratch.release scratch (n + ob)
       done;
       match !sequential with

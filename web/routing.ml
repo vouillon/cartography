@@ -156,7 +156,8 @@ let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t)
   let page_keys =
     match store with
     | Some _ ->
-        Array.map (fun (pd : Route_pack.page_dir) -> Store.routing_key pd.pg_hash)
+        Array.map
+          (fun (pd : Route_pack.page_dir) -> Store.routing_key pd.pg_hash)
           m.c_pages
     | None -> [||]
   in
@@ -250,11 +251,16 @@ let load_page_buf t pg (buf : Typed_array.arrayBuffer Js.t) ~verified =
   let s =
     int_of_float
       (call t.exports "rt_cells_load_page"
-         [| num t.handle; int pg; num ptr; int len; int (if verified then 1 else 0) |])
+         [|
+           num t.handle;
+           int pg;
+           num ptr;
+           int len;
+           int (if verified then 1 else 0);
+         |])
   in
   make_views t;
-  if s <> 0 then
-    failwith (Printf.sprintf "routing: page %d rejected (%d)" pg s);
+  if s <> 0 then failwith (Printf.sprintf "routing: page %d rejected (%d)" pg s);
   let ids =
     Route_pack.load_cells_page c.manifest pg (Pack_source.of_array_buffer buf)
   in
@@ -333,7 +339,8 @@ let fetch_range url (offset, len) =
               reject_msg
                 (Printf.sprintf
                    "%s: truncated response (%d bytes, need %.0f..%.0f)" url
-                   b##.byteLength offset (offset +. float len))
+                   b##.byteLength offset
+                   (offset +. float len))
         else if b##.byteLength < len then
           reject_msg
             (Printf.sprintf "%s: truncated range (%d bytes, expected %d)" url
@@ -391,8 +398,8 @@ let rec fetch_pages t pages =
                     | Some s -> slice_all ((pg, s, false, false) :: acc) rest
                     | None ->
                         reject_msg
-                          (Printf.sprintf
-                             "routing: page %d range out of bounds" pg))
+                          (Printf.sprintf "routing: page %d range out of bounds"
+                             pg))
               in
               slice_all [] l)
       | Some s ->
@@ -443,8 +450,7 @@ let rec fetch_pages t pages =
       |> Promise.then_ (fun hits ->
           let found =
             List.filter_map
-              (fun (pg, b, ver) ->
-                Option.map (fun b -> (pg, b, true, ver)) b)
+              (fun (pg, b, ver) -> Option.map (fun b -> (pg, b, true, ver)) b)
               hits
           in
           let missed =
@@ -467,11 +473,11 @@ let rec fetch_pages t pages =
               else begin
                 Int_tbl.remove c.pending_pages pg;
                 if not c.page_loaded.(pg) then
-                  if not from_store then begin
-                    match load_page_buf t pg buf ~verified with
+                  if not from_store then
+                    begin match load_page_buf t pg buf ~verified with
                     | ids -> loaded_ids := ids @ !loaded_ids
                     | exception Failure msg -> error := Some msg
-                  end
+                    end
                   else
                     match load_page_buf t pg buf ~verified with
                     | ids ->
@@ -613,15 +619,16 @@ let rec fetch_chunks t chunks =
       List.iter
         (fun ((ch, buf, from_store, verified) as item) ->
           if Option.is_some !error then ()
-          else if chunk_kind c ch > !failed_kind then deferred := item :: !deferred
+          else if chunk_kind c ch > !failed_kind then
+            deferred := item :: !deferred
           else begin
             Int_tbl.remove c.pending ch;
             if not c.loaded.(ch) then
-              if not from_store then begin
-                match load_chunk t ch buf ~verified with
+              if not from_store then
+                begin match load_chunk t ch buf ~verified with
                 | () -> ()
                 | exception Failure msg -> error := Some msg
-              end
+                end
               else
                 match load_chunk t ch buf ~verified with
                 | () ->
@@ -630,8 +637,8 @@ let rec fetch_chunks t chunks =
                 | exception Failure msg ->
                     Console.console##warn
                       (Js.string
-                         (Printf.sprintf
-                            "routing: stored %s, fetching it again" msg));
+                         (Printf.sprintf "routing: stored %s, fetching it again"
+                            msg));
                     Option.iter
                       (fun s -> Store.remove s [ chunk_key c ch ])
                       c.store;
@@ -656,8 +663,7 @@ let rec fetch_chunks t chunks =
       |> Promise.then_ (fun hits ->
           let found =
             List.filter_map
-              (fun (ch, b, ver) ->
-                Option.map (fun b -> (ch, b, true, ver)) b)
+              (fun (ch, b, ver) -> Option.map (fun b -> (ch, b, true, ver)) b)
               hits
           in
           let missed =
@@ -695,10 +701,14 @@ let rec fetch_chunks t chunks =
 
 let fetch_needed t items =
   let pages =
-    List.filter_map (function Need_page pg -> Some pg | Need_chunk _ -> None) items
+    List.filter_map
+      (function Need_page pg -> Some pg | Need_chunk _ -> None)
+      items
   in
   let chunks =
-    List.filter_map (function Need_chunk ch -> Some ch | Need_page _ -> None) items
+    List.filter_map
+      (function Need_chunk ch -> Some ch | Need_page _ -> None)
+      items
   in
   let p_pages =
     if List.is_empty pages then Promise.resolve () else fetch_pages t pages

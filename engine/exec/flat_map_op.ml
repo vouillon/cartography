@@ -291,27 +291,32 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
       in
       let cur_row = ref 0 and cur_rank = ref 0 in
       let on_cached_int j k =
-        add_from_cached Type.Int (Array.unsafe_get ab.w_int_b j)
+        add_from_cached Type.Int
+          (Array.unsafe_get ab.w_int_b j)
           (Array.unsafe_get w_int_c j)
           slice_cols slice_rows k
       in
       let on_cached_bool j k =
-        add_from_cached Type.Bool (Array.unsafe_get ab.w_bool_b j)
+        add_from_cached Type.Bool
+          (Array.unsafe_get ab.w_bool_b j)
           (Array.unsafe_get w_bool_c j)
           slice_cols slice_rows k
       in
       let on_cached_il j k =
-        add_from_cached (Type.List Type.Int) (Array.unsafe_get ab.w_il_b j)
+        add_from_cached (Type.List Type.Int)
+          (Array.unsafe_get ab.w_il_b j)
           (Array.unsafe_get w_il_c j)
           slice_cols slice_rows k
       in
       let on_cached_flt j k =
-        add_from_cached Type.Float (Array.unsafe_get ab.w_flt_b j)
+        add_from_cached Type.Float
+          (Array.unsafe_get ab.w_flt_b j)
           (Array.unsafe_get w_flt_c j)
           slice_cols slice_rows k
       in
       let on_cached_str j k =
-        add_from_cached Type.String (Array.unsafe_get ab.w_str_b j)
+        add_from_cached Type.String
+          (Array.unsafe_get ab.w_str_b j)
           (Array.unsafe_get w_str_c j)
           slice_cols slice_rows k
       in

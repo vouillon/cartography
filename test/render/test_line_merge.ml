@@ -791,7 +791,9 @@ let test_classifier () =
     (bus_station_px = 15. && bus_stop_px < bus_station_px)
     (Printf.sprintf "bus_station=%g bus_stop=%g" bus_station_px bus_stop_px);
   let module T = Map_format.Map_theme in
-  let classes = Array.map (fun (c : Style.style_class) -> c.name) Style.classes in
+  let classes =
+    Array.map (fun (c : Style.style_class) -> c.name) Style.classes
+  in
   let layers = Osm_render.Layering.layers () in
   let check_theme th =
     let tl = T.apply_layers th classes layers in
@@ -816,7 +818,7 @@ let test_classifier () =
     let tl = T.apply_layers T.Outdoor classes layers in
     Array.to_list tl
     |> List.filter (fun (l : Map_format.Map_manifest.layer) ->
-           classes.(l.cls) = "cliff" && l.pass == Inline)
+        classes.(l.cls) = "cliff" && l.pass == Inline)
   in
   check "Outdoor cliffs only darken starting at z=16"
     (cliff_layers <> []

@@ -37,11 +37,11 @@ let svg_ns = "http://www.w3.org/2000/svg"
 let svg_el tag attrs =
   let el : Dom.element Js.t =
     Js.Unsafe.meth_call Dom_html.document "createElementNS"
-      [| Js.Unsafe.inject (Js.string svg_ns); Js.Unsafe.inject (Js.string tag) |]
+      [|
+        Js.Unsafe.inject (Js.string svg_ns); Js.Unsafe.inject (Js.string tag);
+      |]
   in
-  List.iter
-    (fun (k, v) -> el##setAttribute (Js.string k) (Js.string v))
-    attrs;
+  List.iter (fun (k, v) -> el##setAttribute (Js.string k) (Js.string v)) attrs;
   el
 
 let clamp_lat lat = Float.min 85.05112878 (Float.max (-85.05112878) lat)
@@ -80,8 +80,7 @@ let sync_button t =
                 Printf.sprintf "±%.1f km" (f.accuracy_m /. 1000.)
               else Printf.sprintf "±%.0f m" (Float.round f.accuracy_m)
             in
-            if t.following then
-              Printf.sprintf "Following location (%s)" acc
+            if t.following then Printf.sprintf "Following location (%s)" acc
             else Printf.sprintf "Recenter on location (%s)" acc
         | None ->
             if t.locating then "Locating…" else "Center on current location"
@@ -91,7 +90,9 @@ let sync_button t =
     t.button
 
 let create_overlay () =
-  let svg = svg_el "svg" [ ("id", "location-overlay"); ("aria-hidden", "true") ] in
+  let svg =
+    svg_el "svg" [ ("id", "location-overlay"); ("aria-hidden", "true") ]
+  in
   let defs = svg_el "defs" [] in
   let grad =
     svg_el "radialGradient"
@@ -107,11 +108,7 @@ let create_overlay () =
     (fun (off, op) ->
       Dom.appendChild grad
         (svg_el "stop"
-           [
-             ("offset", off);
-             ("stop-color", "#1a73e8");
-             ("stop-opacity", op);
-           ]))
+           [ ("offset", off); ("stop-color", "#1a73e8"); ("stop-opacity", op) ]))
     [ ("0%", "0.68"); ("55%", "0.32"); ("100%", "0") ];
   Dom.appendChild defs grad;
   let filter =
@@ -215,7 +212,8 @@ let update_overlay t =
   | Some f ->
       let sx, sy = Camera.to_screen t.cam (f.fx, f.fy) in
       let raw_r =
-        f.accuracy_m *. Mercator.units_per_metre f.lat
+        f.accuracy_m
+        *. Mercator.units_per_metre f.lat
         *. Camera.pixels_per_unit t.cam
       in
       let max_r = Float.max t.cam.width t.cam.height +. 200. in
@@ -230,12 +228,12 @@ let update_overlay t =
         || sx -. margin >. t.cam.width
         || sy +. margin <. 0.
         || sy -. margin >. t.cam.height
-      then begin
-        if t.visible then begin
+      then
+        begin if t.visible then begin
           t.group##setAttribute (Js.string "display") (Js.string "none");
           t.visible <- false
         end
-      end
+        end
       else begin
         if not t.visible then begin
           t.group##removeAttribute (Js.string "display");
@@ -245,7 +243,8 @@ let update_overlay t =
           (Js.string (Printf.sprintf "translate(%.2f %.2f)" sx sy));
         if r_vis >. 0. then begin
           t.accuracy_el##removeAttribute (Js.string "display");
-          t.accuracy_el##setAttribute (Js.string "r")
+          t.accuracy_el##setAttribute
+            (Js.string "r")
             (Js.string (Printf.sprintf "%.2f" r_vis))
         end
         else
@@ -276,7 +275,8 @@ let update_compass t deg =
       | None -> Some deg
       | Some prev ->
           let d = angle_diff prev deg in
-          if Float.abs d <. 1.5 then None else Some (norm_deg (prev +. (d *. 0.35)))
+          if Float.abs d <. 1.5 then None
+          else Some (norm_deg (prev +. (d *. 0.35)))
     in
     match next with
     | None -> ()
@@ -288,7 +288,9 @@ let install_compass t =
   if not t.compass_installed then begin
     t.compass_installed <- true;
     let on_event ~prefer_absolute e =
-      let wk : Js.Unsafe.any = Js.Unsafe.get e (Js.string "webkitCompassHeading") in
+      let wk : Js.Unsafe.any =
+        Js.Unsafe.get e (Js.string "webkitCompassHeading")
+      in
       if String.equal (Js.to_string (Js.typeof wk)) "number" then
         update_compass t (Js.float_of_number (Js.Unsafe.coerce wk))
       else
@@ -302,8 +304,7 @@ let install_compass t =
           update_compass t (360. -. a +. screen_angle ())
     in
     let has_abs =
-      Js.to_bool
-        (Js.Unsafe.js_expr "'ondeviceorientationabsolute' in window")
+      Js.to_bool (Js.Unsafe.js_expr "'ondeviceorientationabsolute' in window")
     in
     if has_abs then
       ignore
@@ -389,7 +390,9 @@ let start_watch t ~interactive =
               let coords : Js.Unsafe.any =
                 Js.Unsafe.get pos (Js.string "coords")
               in
-              match (opt_number coords "longitude", opt_number coords "latitude") with
+              match
+                (opt_number coords "longitude", opt_number coords "latitude")
+              with
               | Some lon, Some lat ->
                   let accuracy_m =
                     Option.value (opt_number coords "accuracy") ~default:0.
@@ -461,7 +464,9 @@ let start_if_granted t =
     let arg =
       Js.Unsafe.obj [| ("name", Js.Unsafe.inject (Js.string "geolocation")) |]
     in
-    let p : Js.Unsafe.any = Js.Unsafe.fun_call query [| Js.Unsafe.inject arg |] in
+    let p : Js.Unsafe.any =
+      Js.Unsafe.fun_call query [| Js.Unsafe.inject arg |]
+    in
     let on_ok =
       Js.wrap_callback (fun status ->
           let state : Js.js_string Js.t =
@@ -512,9 +517,7 @@ let clear t =
   update_overlay t;
   t.on_change ()
 
-let position t =
-  match t.fix with Some f -> Some (f.fx, f.fy) | None -> None
-
+let position t = match t.fix with Some f -> Some (f.fx, f.fy) | None -> None
 let is_locating t = t.locating
 
 let ensure_watching t ~interactive =

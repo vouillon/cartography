@@ -14,7 +14,8 @@ val create : ?msaa:bool -> ?depth:bool -> Dom_html.canvasElement Js.t -> ctx
 
 val program :
   ctx -> name:string -> vertex:string -> fragment:string -> WebGL.program Js.t
-(** Compiles and links. @raise Failure with the info log. *)
+(** Compiles and links.
+    @raise Failure with the info log. *)
 
 val attrib : ctx -> WebGL.program Js.t -> string -> int
 (** @raise Failure if the program has no such active attribute. *)

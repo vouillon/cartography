@@ -243,7 +243,9 @@ let node_barrier_flags =
 module String_set = Set.Make (String)
 
 let is_way_key =
-  let set = Array.fold_left (Fun.flip String_set.add) String_set.empty Profile.way_keys in
+  let set =
+    Array.fold_left (Fun.flip String_set.add) String_set.empty Profile.way_keys
+  in
   fun k -> String_set.mem k set
 
 let is_barrier_key =
@@ -411,14 +413,10 @@ module Edge_geom = struct
   let lats = Table.list def Type.int "lats"
 end
 
-type edge_geom_scratch = {
-  mutable xs : int array;
-  mutable ys : int array;
-}
+type edge_geom_scratch = { mutable xs : int array; mutable ys : int array }
 
 let edge_geom_dls =
-  Domain.DLS.new_key (fun () ->
-      { xs = Array.make 64 0; ys = Array.make 64 0 })
+  Domain.DLS.new_key (fun () -> { xs = Array.make 64 0; ys = Array.make 64 0 })
 
 let edge_geom_agg =
   Agg.udf_record "edge_geom" Edge_geom.def
@@ -635,8 +633,7 @@ let way_to_raw_edges q =
                  fl land 2 <> 0
                  || k = 0
                  || k = len - 1
-                 || (not prev_loc)
-                 || not next_loc
+                 || (not prev_loc) || not next_loc
                in
                if is_v then begin
                  flush_edge ();
@@ -872,11 +869,7 @@ let run ?(stage = fun _ f -> f ()) (store : store) base =
   in
   { ways; points; vertices; edges }
 
-type compact_result = {
-  ways : Table.t;
-  vertices : Table.t;
-  edges : Table.t;
-}
+type compact_result = { ways : Table.t; vertices : Table.t; edges : Table.t }
 
 let run_compact ?(stage = fun _ f -> f ()) ?(drop = ignore) (store : store) base
     =

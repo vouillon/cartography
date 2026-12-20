@@ -119,8 +119,9 @@ val can_defer_intern : Dict.t -> 'a t -> bool
     {!intern_dict} so code remapping can run lock-free in parallel workers. *)
 
 val intern_dict : Dict.t -> 'a t -> pos:int -> len:int -> unit
-(** Interns strings referenced in [[pos, pos + len)] into the destination dictionary in
-    exact first-seen order without copying or rewriting the column buffers. *)
+(** Interns strings referenced in [\[pos, pos + len)] into the destination
+    dictionary in exact first-seen order without copying or rewriting the column
+    buffers. *)
 
 val with_dict : Dict.t -> 'a t -> 'a t
 (** The same values, with every string (including inside lists) coded in the
@@ -244,7 +245,8 @@ module Builder : sig
     (int -> int -> unit) ->
     unit
 
-  val add_list_from_column : 'a list t -> 'a column -> pos:int -> len:int -> unit
+  val add_list_from_column :
+    'a list t -> 'a column -> pos:int -> len:int -> unit
   (** Appends rows [\[pos, pos + len)] of a column as one list row, copying
       buffers in bulk. *)
 

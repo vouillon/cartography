@@ -32,8 +32,8 @@ type style = {
 }
 
 let has_ext s =
-  s.uppercase || s.tracking_px <>. 0. || s.wrap_chars <> 0
-  || s.offset_px <>. 0. || Option.is_some s.shield
+  s.uppercase || s.tracking_px <>. 0. || s.wrap_chars <> 0 || s.offset_px <>. 0.
+  || Option.is_some s.shield
 
 let plain_style s =
   {
@@ -352,10 +352,15 @@ let body_v2_with ?icons ~encode_rice_zigzag ~tier ~quantum labels ~xs ~ys =
 
 let body_v2_sub ?icons ~encode_rice_zigzag ~tier ~quantum labels ~point_firsts
     ~point_counts ~nl ~xs ~ys ~np ~anchors ~deltas =
-  if nl < 0 || np < 0 || Array.length labels < nl
-     || Array.length point_firsts < nl || Array.length point_counts < nl
-     || Array.length xs < np || Array.length ys < np
-     || Array.length anchors < 2 * nl || Array.length deltas < 2 * (np - nl)
+  if
+    nl < 0 || np < 0
+    || Array.length labels < nl
+    || Array.length point_firsts < nl
+    || Array.length point_counts < nl
+    || Array.length xs < np
+    || Array.length ys < np
+    || Array.length anchors < 2 * nl
+    || Array.length deltas < 2 * (np - nl)
   then invalid_arg "Map_labels.body_v2_sub: array length";
   if tier < 0 || tier > 255 || not (Float.is_finite quantum && quantum >. 0.)
   then invalid_arg "Map_labels.body_v2: tier or quantum";

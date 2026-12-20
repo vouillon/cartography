@@ -82,7 +82,8 @@ let hex_digits = "0123456789abcdef"
 let map_key (kind : Map_format.Map_manifest.content_hash) hash =
   let n = String.length hash in
   let b = Bytes.create (1 + (2 * n)) in
-  Bytes.unsafe_set b 0 (match kind with Blake2b_128 -> 'm' | Sha256_128 -> 's');
+  Bytes.unsafe_set b 0
+    (match kind with Blake2b_128 -> 'm' | Sha256_128 -> 's');
   for i = 0 to n - 1 do
     let c = Char.code (String.unsafe_get hash i) in
     Bytes.unsafe_set b (1 + (2 * i)) (String.unsafe_get hex_digits (c lsr 4));
@@ -159,10 +160,12 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
                   in
                   Console.console##warn (Js.string ("store: " ^ msg));
                   fail_worker msg)));
-        Js.Unsafe.set worker (Js.string "onmessageerror")
+        Js.Unsafe.set worker
+          (Js.string "onmessageerror")
           (inj
              (Js.wrap_callback (fun _ ->
-                  Console.console##warn (Js.string "store: worker message error");
+                  Console.console##warn
+                    (Js.string "store: worker message error");
                   fail_worker "worker message error")));
         let init =
           request t
@@ -415,7 +418,8 @@ let dataset t ~url ~identity keys =
       ("keys", js_strings keys);
     ]
   |> Promise.map (fun d ->
-      if defined d "error" then 0 else int_of_float (to_float (get_field d "dropped")))
+      if defined d "error" then 0
+      else int_of_float (to_float (get_field d "dropped")))
 
 (* ---- Regions ---- *)
 
@@ -454,8 +458,7 @@ let clear t =
   request t [ ("op", str "clear") ]
   |> Promise.map (fun _ -> String_tbl.reset t.keys)
 
-let clear_cache t =
-  request t [ ("op", str "clearCache") ] |> Promise.map ignore
+let clear_cache t = request t [ ("op", str "clearCache") ] |> Promise.map ignore
 
 let set_cap t cap =
   ignore

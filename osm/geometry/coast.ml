@@ -5,15 +5,15 @@ module CT = F.Coastlines
 module SC = F.Sea_cells
 module SA = F.Sea_assembly
 module CL = Coastline
+
 module Int_tbl = Hashtbl.Make (struct
   type t = int
 
   let equal (a : int) (b : int) = a = b
-  let hash (x : int) = (x * 2685821657736338717) land max_int
+  let hash (x : int) = x * 2685821657736338717 land max_int
 end)
 
 let[@inline always] pack_ij i j = (j lsl 32) lor (i land 0xffffffff)
-
 let default_cell = 500_000
 
 let extract_of_header ~left ~bottom ~right ~top =
@@ -187,8 +187,7 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
               let check_row k acc =
                 if
                   (not (Slice.Int.is_null min_lon k))
-                  && CL.blocker_may_hit blk
-                       ~xmin:(Slice.Int.get min_lon k)
+                  && CL.blocker_may_hit blk ~xmin:(Slice.Int.get min_lon k)
                        ~ymin:(Slice.Int.get min_lat k)
                        ~xmax:(Slice.Int.get max_lon k)
                        ~ymax:(Slice.Int.get max_lat k)
@@ -612,11 +611,8 @@ let assembly t ~cells =
         in
         if parts > 1 then Engine_pool.Pool.iter ~n:parts run_phase2
         else run_phase2 0;
-        let cell_kinds =
-          List.concat_map fst (Array.to_list part_diags)
-        and cell_messages =
-          List.concat_map snd (Array.to_list part_diags)
-        in
+        let cell_kinds = List.concat_map fst (Array.to_list part_diags)
+        and cell_messages = List.concat_map snd (Array.to_list part_diags) in
         let global =
           (match t.chain_ends with Some e -> e.ediagnostics | None -> [])
           @ t.extension_diagnostics
@@ -740,17 +736,17 @@ let pieces t ~cells ~assembly =
         let acc = ref [] in
         for k = Array.length rj - 1 downto 0 do
           acc :=
-            ( Array.unsafe_get rj k,
-              Array.unsafe_get ra k,
-              Array.unsafe_get rb k )
+            (Array.unsafe_get rj k, Array.unsafe_get ra k, Array.unsafe_get rb k)
             :: !acc
         done;
         runs := !acc;
-        complete := Slice.Bool.get (Slice.Bool.of_slice (Batch.column b SA.complete)) 0;
+        complete :=
+          Slice.Bool.get (Slice.Bool.of_slice (Batch.column b SA.complete)) 0;
         kinds := Slice.get (Batch.column b SA.diagnostics) 0
       end)
     (Q.scan assembly
-    |> Q.select [ SA.run_j; SA.run_first; SA.run_last; SA.complete; SA.diagnostics ]);
+    |> Q.select
+         [ SA.run_j; SA.run_first; SA.run_last; SA.complete; SA.diagnostics ]);
   let water = runs_by_row !runs in
   (* Cells not crossed: emitted from their own row, whichever variant. *)
   let not_crossed = Int_tbl.create 64 in
@@ -825,7 +821,8 @@ let pieces t ~cells ~assembly =
            col ~ty:Type.int "run_last";
          ]
          (fun b out ->
-           let js = Slice.Int.of_slice (Batch.column b (col ~ty:Type.int "run_j"))
+           let js =
+             Slice.Int.of_slice (Batch.column b (col ~ty:Type.int "run_j"))
            and a_s =
              Slice.Int.of_slice (Batch.column b (col ~ty:Type.int "run_first"))
            and b_s =
@@ -835,7 +832,9 @@ let pieces t ~cells ~assembly =
              let j = Slice.Int.get js row in
              let a = Slice.Int.get a_s row and hi = Slice.Int.get b_s row in
              for i = a to hi do
-               if (not has_not_crossed) || not (Int_tbl.mem not_crossed (pack_ij i j))
+               if
+                 (not has_not_crossed)
+                 || not (Int_tbl.mem not_crossed (pack_ij i j))
                then emit_cell_ring out g i j
              done)
   in

@@ -80,9 +80,8 @@ type style = {
   wrap_chars : int;
       (** Multi-line wrapping target in code points (0: no manifest wrap). *)
   offset_px : float;
-      (** Line labels: perpendicular normal offset from the path, CSS pixels
-          (0: on the line; positive: above the left-to-right reading direction).
-      *)
+      (** Line labels: perpendicular normal offset from the path, CSS pixels (0:
+          on the line; positive: above the left-to-right reading direction). *)
   shield : shield option;
       (** Optional coloured pill/badge behind text (e.g. road [ref] shields). *)
 }
@@ -129,14 +128,16 @@ val to_bytes_with :
 val to_bytes : t -> bytes
 
 val read : Container.source -> t
-(** Reads and {!check}s a label chunk. @raise Container.Format_error *)
+(** Reads and {!check}s a label chunk.
+    @raise Container.Format_error *)
 
 val check : ?classes:int -> ?icons:int array -> t -> unit
-(** Section sizes, every label's points within [points] (one for a point label, at least
-    one), its text within [text], valid UTF-8 and not empty (but for a class with an icon
-    in [icons], the icon of each class or [-1]: {!Map_manifest}'s [class_icon]); coordinates
-    finite; zooms in order; [osm_type] and [piece] in range; with [classes], classes below
-    it. @raise Container.Format_error otherwise. *)
+(** Section sizes, every label's points within [points] (one for a point label,
+    at least one), its text within [text], valid UTF-8 and not empty (but for a
+    class with an icon in [icons], the icon of each class or [-1]:
+    {!Map_manifest}'s [class_icon]); coordinates finite; zooms in order;
+    [osm_type] and [piece] in range; with [classes], classes below it.
+    @raise Container.Format_error otherwise. *)
 
 (** {1 Format 2}
 
@@ -196,7 +197,8 @@ val zigzag : int -> int
 (** [2 v] for [v >= 0], [-2 v - 1] below. *)
 
 val stored_version : Container.source -> int
-(** The version of a label chunk (its magic checked). @raise Container.Format_error *)
+(** The version of a label chunk (its magic checked).
+    @raise Container.Format_error *)
 
 val body_v2_with :
   ?icons:int array ->
@@ -237,10 +239,12 @@ val body_v2 :
   xs:int array ->
   ys:int array ->
   string
-(** The body of a chunk of format 2: the labels (their texts, fields and point counts;
-    [point_first] must follow from the counts) and their points on the grid ([xs],
-    [ys]). @raise Invalid_argument on values the format cannot hold (an empty text but
-    for a class with an icon in [icons], as {!check}). *)
+(** The body of a chunk of format 2: the labels (their texts, fields and point
+    counts; [point_first] must follow from the counts) and their points on the
+    grid ([xs], [ys]).
+    @raise Invalid_argument
+      on values the format cannot hold (an empty text but for a class with an
+      icon in [icons], as {!check}). *)
 
 val stored_v2 : body:string -> deflated:string -> string
 (** The chunk as stored, given its body and the body deflated (raw, no header).
@@ -253,9 +257,10 @@ val deflated_v2 : Container.source -> int * int
     @raise Container.Format_error *)
 
 val read_body_v2 : ?icons:int array -> string -> t
-(** Reads (inflated) and {!check}s a body: every count against the bytes left before
-    it is used, the varints and Rice streams strictly (no trailing bytes), the texts
-    ending with the body. @raise Container.Format_error *)
+(** Reads (inflated) and {!check}s a body: every count against the bytes left
+    before it is used, the varints and Rice streams strictly (no trailing
+    bytes), the texts ending with the body.
+    @raise Container.Format_error *)
 
 val read_v2 :
   ?icons:int array ->
@@ -286,5 +291,6 @@ val style_floats : style -> float array
 *)
 
 val style_of_floats : name:string -> (int -> float) -> style
-(** The inverse; [(int -> float)] gives the 16 floats. @raise Container.Format_error on
-    invalid values (negative or non-finite sizes). *)
+(** The inverse; [(int -> float)] gives the 16 floats.
+    @raise Container.Format_error
+      on invalid values (negative or non-finite sizes). *)

@@ -57,8 +57,7 @@ type t = {
   entries : (entry * shelf) Pair_tbl.t;
   widths : float Pair_tbl.t;  (** Text width, device pixels (capped). *)
   mutable widths_old : float Pair_tbl.t;
-  font_cache : string array;
-      (** Per-class CSS font string at current [dpr]. *)
+  font_cache : string array;  (** Per-class CSS font string at current [dpr]. *)
   mutable shelves : shelf list;
   mutable bottom : int;
   mutable font : string;
@@ -298,9 +297,10 @@ let block_px (s : Map_labels.style) ~dpr ~lines text_w =
       let h =
         int_of_float
           (Float.ceil
-             ((s.size_px *. dpr
-              *. (1.1 +. (float (lines - 1) *. Label_place.line_em)))
-             +. (2. *. (py +. bw)) +. 2.))
+             (s.size_px *. dpr
+              *. (1.1 +. (float (lines - 1) *. Label_place.line_em))
+             +. (2. *. (py +. bw))
+             +. 2.))
       in
       (w, h)
   | None ->
@@ -517,9 +517,7 @@ let draw_shield (c : Js.Unsafe.any) ~font ~tracking ~(sh : Map_labels.shield)
   let inset = 1. +. (bw /. 2.) in
   let pw = Float.max 1. (float w -. (2. *. inset))
   and ph = Float.max 1. (float h -. (2. *. inset)) in
-  let rad =
-    Float.min (sh.radius_px *. dpr) (Float.min (pw /. 2.) (ph /. 2.))
-  in
+  let rad = Float.min (sh.radius_px *. dpr) (Float.min (pw /. 2.) (ph /. 2.)) in
   let rx = float x0 +. inset and ry = float y0 +. inset in
   call "beginPath" [||];
   call "moveTo" [| num (rx +. rad); num ry |];
@@ -543,8 +541,7 @@ let draw_shield (c : Js.Unsafe.any) ~font ~tracking ~(sh : Map_labels.shield)
   set c "textAlign" (str "center");
   set c "direction" (str "inherit");
   set c "fillStyle" (str (css_colour text_colour));
-  let cx = float x0 +. (float w /. 2.)
-  and cy = float y0 +. (float h /. 2.) in
+  let cx = float x0 +. (float w /. 2.) and cy = float y0 +. (float h /. 2.) in
   let m : Js.Unsafe.any = Js.Unsafe.meth_call c "measureText" [| str text |] in
   let metric k =
     let v = Js.Unsafe.get m k in
@@ -893,9 +890,7 @@ let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
                else None
              in
              let tracking =
-               match style with
-               | Some s -> s.tracking_px *. dpr
-               | None -> 0.
+               match style with Some s -> s.tracking_px *. dpr | None -> 0.
              in
              match style with
              | Some ({ shield = Some sh; colour; _ } : Map_labels.style) ->

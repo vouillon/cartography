@@ -99,6 +99,6 @@ val fetch_decode :
   unit ->
   unit
 (** Fetches [[first..last]] of [url] through [store_worker.js] over a worker's
-    direct port, verifies and stores every item [(chunk, key, offset, len,
-    points, features)], and decodes each valid chunk directly in that worker.
-    Returns an abort function. *)
+    direct port, verifies and stores every item
+    [(chunk, key, offset, len, points, features)], and decodes each valid chunk
+    directly in that worker. Returns an abort function. *)

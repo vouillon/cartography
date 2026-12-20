@@ -358,9 +358,7 @@ let key_index_test =
         let n = List.length ps in
         let pb = Engine_buffer.create Engine_buffer.int64 n in
         let out = Engine_buffer.create Engine_buffer.int32 n in
-        List.iteri
-          (fun i k -> Bigarray.Array1.set pb i (Int64.of_int k))
-          ps;
+        List.iteri (fun i k -> Bigarray.Array1.set pb i (Int64.of_int k)) ps;
         X.Key_index.find_batch idx pb ~pos:0 ~len:n ~out ~dst:0;
         let ok = ref true in
         List.iteri
@@ -1142,7 +1140,8 @@ let multipass_merge_test =
                     let st = X.Store.create ~first_keys:[ 0 ] scratch types in
                     let len = 30 in
                     let kcol =
-                      C.of_list T.Int (List.init len (fun i -> (i / 2) + (r mod 3)))
+                      C.of_list T.Int
+                        (List.init len (fun i -> (i / 2) + (r mod 3)))
                     in
                     let vcol =
                       C.of_list T.Int (List.init len (fun i -> (r * 1000) + i))

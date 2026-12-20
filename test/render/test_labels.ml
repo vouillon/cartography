@@ -778,7 +778,8 @@ let test_style () =
     && p "x" = p "0"
     && Label_style.place_priority ~cls:city [ ("capital", "yes") ] > p "0"
     && Label_style.place_priority ~cls:city [ ("population", "100000") ]
-       > Label_style.place_priority ~cls:(Label_style.index "state")
+       > Label_style.place_priority
+           ~cls:(Label_style.index "state")
            [ ("population", "12000000") ])
     "";
   check "capital cities from zoom 4"
@@ -1585,7 +1586,8 @@ let test_kept_class () =
                 let lo, _ = zooms.(i) in
                 if (not on.(i)) && lo < z +. P.step then begin
                   let bs =
-                    P.poi_boxes ~icon_only:true x (x.xs.(0) *. ppu)
+                    P.poi_boxes ~icon_only:true x
+                      (x.xs.(0) *. ppu)
                       (-.x.ys.(0) *. ppu)
                   in
                   let meet =
@@ -1811,7 +1813,8 @@ let test_wrap () =
          (P.label_text ~icon:0. ~cls_name:"city" "Saint-Maur-des-Fossés")
          "Saint-Maur-des-Fossés"
     && String.equal
-         (P.label_text ~icon:0. ~cls_name:"road_primary" "Avenue des Champs-Élysées")
+         (P.label_text ~icon:0. ~cls_name:"road_primary"
+            "Avenue des Champs-Élysées")
          "Avenue des Champs-Élysées"
     && P.reach ~icon:0. ~width:30. ~height:50. = 25.)
     ""
@@ -1831,9 +1834,7 @@ let test_poi_icon_fallback () =
       ~height:18. ~text:"Gare du Nord" [ 0. ] [ 0. ]
   in
   let p = P.place ~ppu [| blocker; poi |] in
-  let q =
-    Array.find_opt (fun (q : P.placed) -> q.cand = 1) p
-  in
+  let q = Array.find_opt (fun (q : P.placed) -> q.cand = 1) p in
   check "POI falls back to icon-only when text collides but icon is clear"
     (match q with
     | Some q -> q.icon_only && List.length q.boxes = 1 && no_overlaps p
@@ -1841,7 +1842,8 @@ let test_poi_icon_fallback () =
     "";
   (* When the blocker covers the icon itself, the POI is not placed at all. *)
   let icon_blocker =
-    cand ~id:1 ~priority:900_000 ~width:20. ~height:16. ~padding:1. [ 0. ] [ 0. ]
+    cand ~id:1 ~priority:900_000 ~width:20. ~height:16. ~padding:1. [ 0. ]
+      [ 0. ]
   in
   let p2 = P.place ~ppu [| icon_blocker; poi |] in
   check "POI not placed when icon itself collides"
@@ -1852,12 +1854,8 @@ let test_poi_icon_fallback () =
      measure matches eager measure and skips measuring when min_size text already
      collides. *)
   let step c k = Option.get (P.advance c k ~continue:(fun () -> true)) in
-  let first =
-    P.chain ~base [| blocker |] [| (base, base +. P.step) |]
-  in
-  let eager =
-    P.chain ~under:first ~base [| poi |] [| (base, infinity) |]
-  in
+  let first = P.chain ~base [| blocker |] [| (base, base +. P.step) |] in
+  let eager = P.chain ~under:first ~base [| poi |] [| (base, infinity) |] in
   let measured_poi = ref 0 in
   let lazy_c =
     P.chain ~under:first ~base
@@ -1907,7 +1905,7 @@ let test_primitives () =
   check "shield placed upright on zigzag path with single box"
     (Array.length ps >= 1
     && Array.for_all
-         (fun (q : P.placed) -> not q.reversed && List.length q.boxes = 1)
+         (fun (q : P.placed) -> (not q.reversed) && List.length q.boxes = 1)
          ps)
     "";
   let parallel =
@@ -1941,14 +1939,16 @@ let test_primitives () =
     && List.for_all
          (fun (_, sy0, _, sy1) ->
            let cy = 0.5 *. (sy0 +. sy1) in
-           Float.abs (cy -. ((-.y0) -. off)) < 1e-6)
+           Float.abs (cy -. (-.y0 -. off)) < 1e-6)
          q.boxes
     && Array.length r > 2
     && Array.for_all
          (fun (s : P.strip) -> Float.abs (s.py -. (y0 +. off)) < 1e-6)
          r
   in
-  check "offset line label shifts collision boxes and ribbon equally for LTR & reversed"
+  check
+    "offset line label shifts collision boxes and ribbon equally for LTR & \
+     reversed"
     (match (pr, pl) with
     | Some pr, Some pl -> ok_offset r_cand pr 0. && ok_offset l_cand pl 100.
     | _ -> false)
@@ -1980,7 +1980,8 @@ let test_primitives () =
   and capital =
     cand ~id:2 ~cls:4 ~priority:881_000 ~width:50. ~height:24. [ m 20. ] [ 0. ]
   and suburb_city =
-    cand ~id:3 ~cls:4 ~priority:825_000 ~width:90. ~height:24. [ m 55. ]
+    cand ~id:3 ~cls:4 ~priority:825_000 ~width:90. ~height:24.
+      [ m 55. ]
       [ m 28. ]
   in
   let ch =
@@ -1992,7 +1993,8 @@ let test_primitives () =
   (* At step 0: blocker wins over capital; suburb_city clears blocker and is kept.
      At step 1: blocker is gone; capital (+56k) overtakes kept suburb_city. *)
   let near_city =
-    cand ~id:4 ~cls:4 ~priority:828_000 ~width:60. ~height:24. [ m 55. ]
+    cand ~id:4 ~cls:4 ~priority:828_000 ~width:60. ~height:24.
+      [ m 55. ]
       [ m 28. ]
   in
   let ch2 =
@@ -2009,16 +2011,17 @@ let test_primitives () =
       [ 0.; 0. ]
   in
   let ch3 =
-    P.chain ~base
-      [| village; road |]
+    P.chain ~base [| village; road |]
       [| (base, infinity); (base +. P.step, infinity) |]
   in
   let u0 = step ch3 0 and u1 = step ch3 1 in
   check
     "priority-capped hysteresis: capital overtakes kept minor city, close \
      neighbour and new road do not displace kept points"
-    (has s0 0 && (not (has s0 1)) && has s0 2 && has s1 1 && no_overlaps s1
-    && has t0 0 && has t1 0 && (not (has t1 1))
+    (has s0 0
+    && (not (has s0 1))
+    && has s0 2 && has s1 1 && no_overlaps s1 && has t0 0 && has t1 0
+    && (not (has t1 1))
     && has u0 0 && has u1 0 && no_overlaps u1)
     ""
 
