@@ -465,6 +465,29 @@ let box_intersects_ring (b : Map_chunk.box) (ring : (float * float) array) =
 let box_intersects_rings box rings =
   List.exists (box_intersects_ring box) rings
 
+let boxes_intersect_rings ~dx ~dy ~margin boxes fallback rings =
+  let arr = if Array.length boxes >= 4 then boxes else fallback in
+  let n = Array.length arr / 4 in
+  let rec loop k =
+    if k >= n then false
+    else
+      let b : Map_chunk.box =
+        {
+          min_x = arr.(4 * k) +. dx -. margin;
+          min_y = arr.((4 * k) + 1) +. dy -. margin;
+          max_x = arr.((4 * k) + 2) +. dx +. margin;
+          max_y = arr.((4 * k) + 3) +. dy +. margin;
+        }
+      in
+      if box_intersects_rings b rings then true else loop (k + 1)
+  in
+  loop 0
+
+let routing_margin ~has_rings x0 y0 x1 y1 =
+  let diag = Float.hypot (x1 -. x0) (y1 -. y0) in
+  if has_rings then Float.min 7_500. (500. +. (0.10 *. diag))
+  else Float.min 15_000. (500. +. (0.25 *. diag))
+
 (* The pages of the box, of every tier (geometry) and label tier (the tiers' own and the
    label sets', points of interest included). *)
 let pages_of (m : Map_manifest.t) box =
@@ -476,24 +499,38 @@ let pages_of (m : Map_manifest.t) box =
   |> List.sort_uniq compare
 
 (* The pages of a box first (they name its chunks), then the plan. When [rings]
-   is given, map/label chunks whose bounding box does not intersect the region's
-   polygon are omitted so curved regions don't pull neighbouring areas. *)
+   is given, map/label chunks and routing pages/cells whose boxes (grown by the
+   routing margin for routing) do not intersect the region's polygon are omitted
+   so curved regions don't pull neighbouring areas. *)
 let rec plan_box store ?rings (x0, y0, x1, y1) pages (routing : Routing.t option)
     dem =
   let box = { Map_chunk.min_x = x0; min_y = y0; max_x = x1; max_y = y1 } in
   let m = Map_pages.manifest pages in
   let ps = pages_of m box in
-  let margin = 500. +. (0.25 *. Float.hypot (x1 -. x0) (y1 -. y0)) in
+  let margin =
+    routing_margin ~has_rings:(Option.is_some rings) x0 y0 x1 y1
+  in
   let r_pages =
     match Option.bind routing Routing.cells with
     | None -> []
     | Some c ->
         let cm = c.manifest in
+        let dx = cm.c_frame.origin_x -. m.frame.origin_x
+        and dy = cm.c_frame.origin_y -. m.frame.origin_y in
         List.concat
           (List.init cm.c_groups (fun g ->
-               Route_pack.pages_in_box cm g (x0 -. margin) (y0 -. margin)
-                 (x1 +. margin) (y1 +. margin)))
+               Route_pack.pages_in_box cm g (x0 -. dx -. margin)
+                 (y0 -. dy -. margin) (x1 -. dx +. margin) (y1 -. dy +. margin)))
         |> List.sort_uniq compare
+        |> fun pgs ->
+        match rings with
+        | None -> pgs
+        | Some rs ->
+            List.filter
+              (fun pg ->
+                let pd = cm.c_pages.(pg) in
+                boxes_intersect_rings ~dx ~dy ~margin pd.pg_boxes pd.pg_bbox rs)
+              pgs
   in
   let load_r_pages =
     match (routing, r_pages) with
@@ -553,7 +590,11 @@ and plan_loaded store ?rings (m : Map_manifest.t) ps r_pages (x0, y0, x1, y1)
         | None -> ([], [])
         | Some c ->
             let cm = c.manifest in
-            let margin = 500. +. (0.25 *. Float.hypot (x1 -. x0) (y1 -. y0)) in
+            let dx = cm.c_frame.origin_x -. m.frame.origin_x
+            and dy = cm.c_frame.origin_y -. m.frame.origin_y in
+            let margin =
+              routing_margin ~has_rings:(Option.is_some rings) x0 y0 x1 y1
+            in
             let r_pg_items =
               List.map
                 (fun pg ->
@@ -569,8 +610,21 @@ and plan_loaded store ?rings (m : Map_manifest.t) ps r_pages (x0, y0, x1, y1)
               List.concat
                 (List.init cm.c_groups (fun g ->
                      let cs =
-                       Route_pack.cells_in_box cm g (x0 -. margin)
-                         (y0 -. margin) (x1 +. margin) (y1 +. margin)
+                       Route_pack.cells_in_box cm g (x0 -. dx -. margin)
+                         (y0 -. dy -. margin) (x1 -. dx +. margin)
+                         (y1 -. dy +. margin)
+                       |> fun cells ->
+                       match rings with
+                       | None -> cells
+                       | Some rs ->
+                           List.filter
+                             (fun cell ->
+                               match cm.c_cells_arr.(cell) with
+                               | Some ci ->
+                                   boxes_intersect_rings ~dx ~dy ~margin
+                                     ci.cl_boxes ci.cl_bbox rs
+                               | None -> false)
+                             cells
                      in
                      let ancs =
                        List.concat_map

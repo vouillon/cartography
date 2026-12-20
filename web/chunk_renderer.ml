@@ -1616,6 +1616,133 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           gl##enable gl##._BLEND;
           gl##depthMask Js._false
         end;
+        let is_water_fill (l : Map_manifest.layer) =
+          l.kind == Triangles && l.pass == Fill && Option.is_none l.paint.pattern
+          && l.cls >= 0
+          && l.cls < Array.length m.classes
+          &&
+          match m.classes.(l.cls) with
+          | "water" | "sea" | "swimming_pool" -> true
+          | _ -> false
+        in
+        let first_water_r =
+          let r0 = ref (-1) in
+          for r = 0 to n_runs - 1 do
+            if !r0 < 0 then
+              let fl, _ = runs.(r) in
+              if is_water_fill layers.(fl) && accept layers.(fl) then r0 := r
+          done;
+          !r0
+        in
+        let draw_water_depth () =
+          if
+            t.shadows && t.depth && first_water_r >= 0 && cam.zoom >=. 13.5
+            && n_opaque > 0 && List.memq Map_pack.Triangles t.kinds
+          then begin
+            let draw_rim ~dx ~dy col =
+              let used = ref false in
+              let draw_water_fills ~shifted =
+                for r = first_water_r to n_runs - 1 do
+                  let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
+                  if pass_mask.(w_idx) land bit <> 0 then begin
+                    let fl, _ = runs.(r) in
+                    let l = layers.(fl) in
+                    if
+                      is_water_fill l && accept l
+                      && cam.zoom >=. l.paint.min_zoom
+                    then begin
+                      let key = (l.cls * m.buckets) + l.bucket in
+                      let z_rim =
+                        1. -. (2. *. (float r +. 1.5) /. float (n_runs + 2))
+                      in
+                      List.iter
+                        (fun c ->
+                          if (chunk_mask c).(w_idx) land bit <> 0 then
+                            match (c.groups.(key), c.elements) with
+                            | Some gr, Some (buf, ty, size)
+                              when gr.index_count > 0 ->
+                                let cx, cy = centre c in
+                                let wx = if shifted then cx -. dx else cx
+                                and wy = if shifted then cy +. dy else cy in
+                                if
+                                  gr.max_x >=. wx -. fill_hw
+                                  && gr.min_x <=. wx +. fill_hw
+                                  && gr.max_y >=. wy -. fill_hh
+                                  && gr.min_y <=. wy +. fill_hh
+                                then begin
+                                  if not !used then begin
+                                    gl##clearStencil 0;
+                                    gl##clear gl##._STENCIL_BUFFER_BIT_;
+                                    gl##enable gl##._STENCIL_TEST_;
+                                    gl##stencilMask 0xff;
+                                    gl##stencilFunc gl##._ALWAYS 1 0xff;
+                                    gl##stencilOp gl##._KEEP gl##._KEEP
+                                      gl##._REPLACE;
+                                    gl##colorMask Js._false Js._false Js._false
+                                      Js._false;
+                                    gl##disable gl##._DEPTH_TEST_;
+                                    use `Fill;
+                                    Line_program.set_colour gl t.fp.f_colour col;
+                                    used := true
+                                  end;
+                                  gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                                  gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                                  gl##uniform1f t.fp.f_depth
+                                    (Js.float (if shifted then 0. else z_rim));
+                                  gl##uniform2f t.fp.f_centre (Js.float wx)
+                                    (Js.float wy);
+                                  gl##drawElements gl##._TRIANGLES
+                                    gr.index_count ty (size * gr.index_first);
+                                  incr calls;
+                                  triangles := !triangles + (gr.index_count / 3)
+                                end
+                            | _ -> ())
+                        chunks
+                    end
+                  end
+                done
+              in
+              draw_water_fills ~shifted:true;
+              if !used then begin
+                gl##colorMask Js._true Js._true Js._true Js._true;
+                gl##enable gl##._DEPTH_TEST_;
+                gl##stencilFunc gl##._NOTEQUAL 1 0xff;
+                gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
+                draw_water_fills ~shifted:false;
+                gl##disable gl##._STENCIL_TEST_
+              end
+            in
+            (* Recessed top-left embankment shadow inside water: W \ W_down_right. *)
+            let wfade = Float.min 1. ((cam.zoom -. 13.5) /. 1.5) in
+            let wshift =
+              Float.min 3.4 (1.6 +. ((cam.zoom -. 13.5) *. 0.45)) *. cam.dpr
+            in
+            let wcol : Map_pack.colour =
+              match t.theme with
+              | Map_theme.Dark ->
+                  { r = 0.01; g = 0.03; b = 0.07; a = 0.48 *. wfade }
+              | _ -> { r = 0.08; g = 0.28; b = 0.40; a = 0.22 *. wfade }
+            in
+            draw_rim ~dx:(wshift *. 0.85 /. ppu) ~dy:(wshift /. ppu) wcol;
+            (* Subtle sunlit bottom-right waterline highlight: W \ W_up_left. *)
+            if cam.zoom >=. 14.5 then begin
+              let gfade = Float.min 1. ((cam.zoom -. 14.5) /. 1.0) in
+              let gshift =
+                Float.min 1.35 (0.85 +. ((cam.zoom -. 14.5) *. 0.2)) *. cam.dpr
+              in
+              let gcol : Map_pack.colour =
+                match t.theme with
+                | Map_theme.Dark ->
+                    { r = 0.42; g = 0.66; b = 0.86; a = 0.16 *. gfade }
+                | _ -> { r = 0.96; g = 0.99; b = 1.0; a = 0.36 *. gfade }
+              in
+              draw_rim
+                ~dx:(-.gshift *. 0.85 /. ppu)
+                ~dy:(-.gshift /. ppu)
+                gcol
+            end
+          end
+        in
         let is_building_fill (l : Map_manifest.layer) =
           l.kind == Triangles && l.pass == Fill && Option.is_none l.paint.pattern
           && l.cls >= 0
@@ -1801,6 +1928,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           end
         in
         for r = 0 to n_runs - 1 do
+          if r = first_water_r then draw_water_depth ();
           if r = first_bldg_r then draw_building_shadows ();
           let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
           if pass_mask.(w_idx) land bit <> 0 then begin
