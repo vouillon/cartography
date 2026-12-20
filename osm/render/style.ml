@@ -1229,6 +1229,56 @@ let class_defs =
         stroke ~min_zoom:12. ~z:22 (hex 0xf0f7fa)
           (metres 10. ~min_px:1.2 ~max_px:24.);
       ];
+    line "tunnel_cycleway"
+      (all
+         [
+           in_tunnel;
+           any
+             [
+               is "highway" [ "cycleway" ];
+               all [ is "highway" [ "path"; "footway" ]; bicycle_designated ];
+             ];
+         ])
+      [
+        stroke ~pass:Casing ~min_zoom:13. ~extra_px:3.4 ~z:26
+          ~dash:(dashes 3. 2.) (hex 0x888888)
+          (metres 1.6 ~min_px:0.9 ~max_px:2.5);
+        stroke ~pass:Casing ~min_zoom:13. ~extra_px:1.8 ~z:27 (hex 0xf8f8f8)
+          (metres 1.6 ~min_px:0.9 ~max_px:2.5);
+        stroke ~min_zoom:13. ~z:28 (hex 0x4d6ef5)
+          (metres 1.6 ~min_px:0.9 ~max_px:2.5);
+      ];
+    line "tunnel_track"
+      (all [ in_tunnel; is "highway" [ "track" ] ])
+      [
+        stroke ~pass:Casing ~min_zoom:13. ~extra_px:3.4 ~z:26
+          ~dash:(dashes 3. 2.) (hex 0x888888)
+          (metres 2.5 ~min_px:0.8 ~max_px:4.);
+        stroke ~pass:Casing ~min_zoom:13. ~extra_px:1.8 ~z:27 (hex 0xf8f8f8)
+          (metres 2.5 ~min_px:0.8 ~max_px:4.);
+        stroke ~min_zoom:13. ~z:28
+          ~dash:(dashes ~widths:(3.5, 1.5) 6. 3.)
+          (hex 0xa3741c)
+          (metres 2.5 ~min_px:0.8 ~max_px:4.);
+      ];
+    line "tunnel_footway"
+      (all
+         [
+           in_tunnel;
+           is "highway" [ "pedestrian"; "footway"; "path"; "bridleway"; "steps" ];
+           not_ pavement;
+         ])
+      [
+        stroke ~pass:Casing ~min_zoom:14. ~extra_px:3. ~z:26
+          ~dash:(dashes 3. 2.) (hex 0x999999)
+          (metres 1.5 ~min_px:0.8 ~max_px:2.2);
+        stroke ~pass:Casing ~min_zoom:14. ~extra_px:1.6 ~z:27 (hex 0xf8f8f8)
+          (metres 1.5 ~min_px:0.8 ~max_px:2.2);
+        stroke ~min_zoom:14. ~z:28
+          ~dash:(dashes ~widths:(3.5, 2.) 3. 2.)
+          (hex 0xf29589)
+          (metres 1.5 ~min_px:0.8 ~max_px:2.2);
+      ];
   |]
   (* Roads with cycle lanes: classes of their own, last. *)
   |> Fun.flip Array.append
@@ -1409,6 +1459,9 @@ let build_line_classifier kc vc =
     make_val_map "highway" [ ("service", "parking_aisle") ]
   in
   let hw_tunnel = make_val_map "highway" [ ("tunnel", "yes") ] in
+  let hw_tunnel_pavement =
+    make_val_map "highway" [ ("tunnel", "yes"); ("footway", "sidewalk") ]
+  in
   let hw_pavement = make_val_map "highway" [ ("footway", "sidewalk") ] in
   let hw_pavement_service_minor =
     make_val_map "highway"
@@ -1569,13 +1622,14 @@ let build_line_classifier kc vc =
       let r =
         if !v_hw >= 0 then
           let tbl =
-            if tun then hw_tunnel
+            let pavement =
+              !v_fw >= 0
+              && (!v_fw = v_sidewalk || !v_fw = v_crossing || !v_fw = v_island)
+            in
+            if tun then (if pavement then hw_tunnel_pavement else hw_tunnel)
             else
               let svc_minor =
                 !v_svc >= 0 && (!v_svc = v_parking_aisle || !v_svc = v_driveway)
-              and pavement =
-                !v_fw >= 0
-                && (!v_fw = v_sidewalk || !v_fw = v_crossing || !v_fw = v_island)
               in
               if svc_minor && pavement then hw_pavement_service_minor
               else if svc_minor then hw_service_minor

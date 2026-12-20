@@ -106,14 +106,14 @@ let outdoor_paint cls (l : Map_manifest.layer) =
           colour = hex 0x7a4800;
           width = { p.width with min_px = 1.2; max_px = 4.5 };
         }
-  | "track" when is_inline ->
+  | "track" | "tunnel_track" when is_inline ->
       with_min_zoom 12.
         {
           p with
           colour = hex 0x8c5200;
           width = { p.width with min_px = 1.2; max_px = 4.5 };
         }
-  | "cycle_path" when is_inline ->
+  | "cycle_path" | "tunnel_cycleway" when is_inline ->
       with_min_zoom 12. { p with colour = hex 0x2648d9 }
   | "steps" when is_inline ->
       with_min_zoom 13. { p with colour = hex 0xc83c28 }
@@ -189,7 +189,7 @@ let cycling_paint cls (l : Map_manifest.layer) =
     | "trunk" | "trunk_link" when is_casing -> { p with colour = hex 0xb89c92 }
     | "primary" | "primary_link" when is_inline ->
         { p with colour = desaturate ~amount:0.25 p.colour }
-    | "cycleway" when is_inline ->
+    | "cycleway" | "tunnel_cycleway" when is_inline ->
         with_min_zoom 11.5
           {
             p with
@@ -324,10 +324,18 @@ let dark_paint cls (l : Map_manifest.layer) =
     | "construction" | "platform_line"
       when is_casing ->
         { p with colour = hex 0x20242c }
-    | "cycleway" | "cycle_path" when is_inline -> { p with colour = hex 0x4c8bf5 }
-    | "footway" | "alpine_path" | "steps" when is_inline ->
+    | "cycleway" | "cycle_path" | "tunnel_cycleway" when is_inline ->
+        { p with colour = hex 0x4c8bf5 }
+    | "footway" | "alpine_path" | "steps" | "tunnel_footway" when is_inline ->
         { p with colour = hex 0x9e6052 }
-    | "track" | "track_paved" when is_inline -> { p with colour = hex 0x826a47 }
+    | "track" | "track_paved" | "tunnel_track" when is_inline ->
+        { p with colour = hex 0x826a47 }
+    | "tunnel_cycleway" | "tunnel_track" | "tunnel_footway" when is_casing ->
+        {
+          p with
+          colour =
+            (if Option.is_some p.dash then hex 0x5c6675 else hex 0x222730);
+        }
     | "rail" | "rail_service" | "tram" | "subway" when is_inline ->
         let is_tie =
           match p.dash with Some { ornament = true; _ } -> true | _ -> false

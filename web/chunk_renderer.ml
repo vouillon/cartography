@@ -532,7 +532,9 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       cls >= 0 && cls < Array.length m.classes
       &&
       match m.classes.(cls) with
-      | "tunnel_major" | "tunnel_minor" | "tunnel_rail" -> true
+      | "tunnel_major" | "tunnel_minor" | "tunnel_rail" | "tunnel_water"
+      | "tunnel_cycleway" | "tunnel_track" | "tunnel_footway" ->
+          true
       | _ -> false
     in
     let is_butt (l : Map_manifest.layer) =
@@ -1415,7 +1417,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     cls >= 0 && cls < Array.length m.classes
     &&
     match m.classes.(cls) with
-    | "tunnel_major" | "tunnel_minor" | "tunnel_rail" -> true
+    | "tunnel_major" | "tunnel_minor" | "tunnel_rail" | "tunnel_water"
+    | "tunnel_cycleway" | "tunnel_track" | "tunnel_footway" ->
+        true
     | _ -> false
   in
   let is_rail_cls cls =
