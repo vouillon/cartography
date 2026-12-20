@@ -1681,8 +1681,14 @@ let compute_stats table places =
 (* Undirected merge reusing the just-built directed [render/lines] and
    [render/line_chains]: only one-way ways and two-way chains sharing a node with a
    one-way way of the same [(cls, level, state)] can change; every other chain (all
-   non-directed classes and all clean two-way chains) is bit-for-bit identical. *)
-let materialize_undirected_from_directed db tables =
+   non-directed classes and all clean two-way chains) is bit-for-bit identical.
+   When [dir_tbl] is passed in (from [materialize_both]), reuses the already
+   classified directed table directly instead of re-scanning [geometry/lines].
+   When [drop_intermediate] is true, skips [render/line_chains_undirected], skips
+   the redundant Hilbert sort of [render/lines_undirected], and (if [coarse_keep]
+   is given) keeps only classes needed by undirected tiers. *)
+let materialize_undirected_from_directed ?(drop_intermediate = false)
+    ?coarse_keep ?dir_tbl db tables =
   let out_chains_path = chains_path ^ "_undirected" in
   let out_lines_path = lines_path ^ "_undirected" in
   let dir_tmp_path = "render/line_dir_tmp" in
@@ -1690,8 +1696,9 @@ let materialize_undirected_from_directed db tables =
   let dirty_lines_path = "render/line_dirty_lines_tmp" in
   let dirty_places_path = "render/line_dirty_places_tmp" in
   let drop_if p = if Db.mem db p then Db.drop db p in
+  let own_dir_tbl = Option.is_none dir_tbl in
   let cleanup () =
-    drop_if dir_tmp_path;
+    if own_dir_tbl then drop_if dir_tmp_path;
     drop_if dirty_chains_path;
     drop_if dirty_lines_path;
     drop_if dirty_places_path
@@ -1699,16 +1706,40 @@ let materialize_undirected_from_directed db tables =
   Fun.protect ~finally:cleanup (fun () ->
       let prev_chains = Db.table db chains_path ~def:Place.def in
       let prev_lines = Db.table db lines_path ~def:Joined.def in
-      (* Classify only the directed and sided classes, preserving the one-way and
-         sided bits in [Line.bucket]. *)
-      Db.materialize db dir_tmp_path
-        (classified_gen ~directed:true ~only_directed_classes:true tables);
-      let dir_tbl = Db.table db dir_tmp_path ~def:Line.def in
+      let dir_tbl =
+        match dir_tbl with
+        | Some t -> t
+        | None ->
+            (* Classify only the directed and sided classes, preserving the one-way and
+               sided bits in [Line.bucket]. *)
+            Db.materialize db dir_tmp_path
+              (classified_gen ~directed:true ~only_directed_classes:true tables);
+            Db.table db dir_tmp_path ~def:Line.def
+      in
+      let is_directed_cls =
+        E.func1 "is_directed_cls" Type.int Type.bool Layering.directed Line.cls
+      in
+      let filter_coarse_line q =
+        match (drop_intermediate, coarse_keep) with
+        | true, Some keep ->
+            Q.filter
+              (E.func1 "coarse_line_cls" Type.int Type.bool keep Line.cls)
+              q
+        | _ -> q
+      in
+      let filter_coarse_joined q =
+        match (drop_intermediate, coarse_keep) with
+        | true, Some keep ->
+            Q.filter
+              (E.func1 "coarse_joined_cls" Type.int Type.bool keep Joined.cls)
+              q
+        | _ -> q
+      in
       let pack_gkey cls bucket state =
         (cls lsl 12) lor ((bucket land 3) lsl 10) lor state
       in
       let ow_nodes =
-        Q.scan dir_tbl
+        Q.scan dir_tbl |> filter_coarse_line
         |> Q.filter
              E.(
                Line.bucket >= int 4
@@ -1742,10 +1773,11 @@ let materialize_undirected_from_directed db tables =
         |> Q.distinct
       in
       let tw_dirty =
-        Q.scan dir_tbl
+        Q.scan dir_tbl |> filter_coarse_line
         |> Q.filter
              E.(
-               Line.bucket < int 4
+               is_directed_cls
+               && Line.bucket < int 4
                && Line.complete
                && Line.first_node <> Line.last_node)
         |> Q.flat_map_batch "tw_ends" Tw_end.def
@@ -1785,7 +1817,7 @@ let materialize_undirected_from_directed db tables =
       let direct_dirty =
         Q.union
           [
-            Q.scan dir_tbl
+            Q.scan dir_tbl |> filter_coarse_line
             |> Q.filter E.(Line.bucket >= int 4)
             |> Q.select [ Line.osm_id |> as_ "dirty_id" ];
             tw_dirty;
@@ -1811,7 +1843,7 @@ let materialize_undirected_from_directed db tables =
         |> Q.distinct |> Q.bind Dirty_id.def
       in
       Db.materialize db dirty_lines_path
-        (Q.scan dir_tbl
+        (Q.scan dir_tbl |> filter_coarse_line |> Q.filter is_directed_cls
         |> Q.semi_join ~on:[ (Line.osm_id, Dirty_id.id) ] dirty_ways
         |> Q.select
              [
@@ -1831,31 +1863,58 @@ let materialize_undirected_from_directed db tables =
       Db.materialize ~unique:[ Place.way ] db dirty_places_path
         (places dirty_lines |> Q.order_by [ Place.way ]);
       let dirty_places_tbl = Db.table db dirty_places_path ~def:Place.def in
-      let clean_chains =
-        Q.scan prev_chains
-        |> Q.anti_join
-             ~on:[ (Place.chain, Dirty_id.id) ]
-             (Q.scan dirty_chains_tbl)
-      in
-      Db.materialize ~unique:[ Place.way ] db out_chains_path
-        (Q.union [ clean_chains; Q.scan dirty_places_tbl ]
-        |> Q.bind Place.def |> Q.order_by [ Place.way ]);
-      let out_places = Db.table db out_chains_path ~def:Place.def in
       let clean_lines =
-        Q.scan prev_lines
+        Q.scan prev_lines |> filter_coarse_joined
         |> Q.anti_join
              ~on:[ (Joined.osm_id, Dirty_id.id) ]
              (Q.scan dirty_chains_tbl)
       in
       let dirty_joined = joined_unsorted dirty_lines dirty_places_tbl in
-      Db.materialize db out_lines_path
-        (Q.union [ clean_lines; dirty_joined ]
-        |> Q.bind Joined.def
-        |> Q.order_by [ Joined.hilbert; Joined.osm_id ]);
-      let table = Db.table db out_lines_path ~def:Joined.def in
-      compute_stats table out_places)
+      if drop_intermediate then begin
+        Db.materialize db out_lines_path
+          (Q.union [ clean_lines; dirty_joined ] |> Q.bind Joined.def);
+        let table = Db.table db out_lines_path ~def:Joined.def in
+        let n_lines = ref 0 and joined_ways = ref 0 and chains = ref 0 in
+        Q.scan table |> Q.select [ Joined.ways ]
+        |> Q.iter_batches (fun b ->
+            let w = Batch.column b Joined.ways in
+            for i = 0 to Batch.length b - 1 do
+              let k = Slice.list_length w i in
+              n_lines := !n_lines + k;
+              if k >= 2 then begin
+                joined_ways := !joined_ways + k;
+                incr chains
+              end
+            done);
+        ( table,
+          {
+            lines = !n_lines;
+            joined = !joined_ways;
+            chains = !chains;
+            cycles = 0;
+            rows = Table.length table;
+          } )
+      end
+      else begin
+        let clean_chains =
+          Q.scan prev_chains
+          |> Q.anti_join
+               ~on:[ (Place.chain, Dirty_id.id) ]
+               (Q.scan dirty_chains_tbl)
+        in
+        Db.materialize ~unique:[ Place.way ] db out_chains_path
+          (Q.union [ clean_chains; Q.scan dirty_places_tbl ]
+          |> Q.bind Place.def |> Q.order_by [ Place.way ]);
+        let out_places = Db.table db out_chains_path ~def:Place.def in
+        Db.materialize db out_lines_path
+          (Q.union [ clean_lines; dirty_joined ]
+          |> Q.bind Joined.def
+          |> Q.order_by [ Joined.hilbert; Joined.osm_id ]);
+        let table = Db.table db out_lines_path ~def:Joined.def in
+        compute_stats table out_places
+      end)
 
-let materialize ?(directed = true) db (tables : Build.tables) =
+let materialize ?(sort = true) ?(directed = true) db (tables : Build.tables) =
   let can_reuse =
     (not directed)
     &&
@@ -1884,7 +1943,10 @@ let materialize ?(directed = true) db (tables : Build.tables) =
         Db.materialize ~unique:[ Place.way ] db chains_path
           (places lines |> Q.order_by [ Place.way ]);
         let places = Db.table db chains_path ~def:Place.def in
-        Db.materialize db lines_path (joined lines places);
+        let joined_q =
+          if sort then joined lines places else joined_unsorted lines places
+        in
+        Db.materialize db lines_path joined_q;
         let table = Db.table db lines_path ~def:Joined.def in
         if directed then
           Atomic.set last_directed
@@ -1896,3 +1958,41 @@ let materialize ?(directed = true) db (tables : Build.tables) =
                });
         compute_stats table places)
   end
+
+let materialize_both ?(drop_intermediate = false) ?coarse_keep db
+    (tables : Build.tables) =
+  let tmp_path = "render/line_classified_tmp" in
+  Db.materialize db tmp_path (classified ~directed:true tables);
+  let tmp_tbl = Db.table db tmp_path ~def:Line.def in
+  Fun.protect
+    ~finally:(fun () ->
+      Table.release tmp_tbl;
+      Db.drop db tmp_path)
+    (fun () ->
+      let lines = Q.scan tmp_tbl in
+      Db.materialize ~unique:[ Place.way ] db chains_path
+        (places lines |> Q.order_by [ Place.way ]);
+      let places_tbl = Db.table db chains_path ~def:Place.def in
+      let joined_q =
+        if drop_intermediate then joined_unsorted lines places_tbl
+        else joined lines places_tbl
+      in
+      Db.materialize db lines_path joined_q;
+      let dir_table = Db.table db lines_path ~def:Joined.def in
+      let dir_res = compute_stats dir_table places_tbl in
+      Atomic.set last_directed
+        (Some
+           {
+             db_path = Db.path db;
+             lines_tbl = tables.lines;
+             coast_tbl = tables.coastlines;
+           });
+      let undir_res =
+        materialize_undirected_from_directed ~drop_intermediate ?coarse_keep
+          ~dir_tbl:tmp_tbl db tables
+      in
+      if drop_intermediate then begin
+        Table.release places_tbl;
+        if Db.mem db chains_path then Db.drop db chains_path
+      end;
+      (dir_res, undir_res))

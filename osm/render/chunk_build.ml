@@ -2026,19 +2026,34 @@ let build ?(options = default_options) db tables ~manifest ~data =
   in
   let lines, line_stats, coarse_lines, coarse_line_stats =
     if options.join_lines then
-      let table, s =
-        if directed then
-          let t, s = Line_merge.materialize db tables in
-          (Some t, Some s)
-        else (None, None)
-      in
-      let ctable, cs =
-        if undirected then
-          let t, s = Line_merge.materialize ~directed:false db tables in
-          (Some t, Some s)
-        else (None, None)
-      in
-      (table, s, ctable, cs)
+      if directed && undirected then
+        let coarse_arr =
+          Array.init Style.count (fun c ->
+              Array.exists
+                (fun t -> (not (Tiers.directed t)) && Tiers.in_tier t c)
+                options.tiers)
+        in
+        let coarse_keep c = c >= 0 && c < Style.count && coarse_arr.(c) in
+        let (t, s), (ct, cs) =
+          Line_merge.materialize_both
+            ~drop_intermediate:options.drop_intermediate ~coarse_keep db tables
+        in
+        (Some t, Some s, Some ct, Some cs)
+      else
+        let sort = not options.drop_intermediate in
+        let table, s =
+          if directed then
+            let t, s = Line_merge.materialize ~sort db tables in
+            (Some t, Some s)
+          else (None, None)
+        in
+        let ctable, cs =
+          if undirected then
+            let t, s = Line_merge.materialize ~sort ~directed:false db tables in
+            (Some t, Some s)
+          else (None, None)
+        in
+        (table, s, ctable, cs)
     else (None, None, None, None)
   in
   let line_seconds = Sys.time () -. c0 in
@@ -2048,13 +2063,27 @@ let build ?(options = default_options) db tables ~manifest ~data =
   let offset = ref 0 in
   let entries = Grow.create None in
   let tiers = ref [] and nodes = ref [] and stats = ref [] in
+  let coarse_polygons =
+    ref (Tiers.materialize_coarse_polygons db tables options.tiers)
+  in
+  let drop_coarse_polygons () =
+    match !coarse_polygons with
+    | None -> ()
+    | Some t ->
+        coarse_polygons := None;
+        Table.release t;
+        if Db.mem db Tiers.coarse_polygons_path then
+          Db.drop db Tiers.coarse_polygons_path
+  in
+  let last_tier = Array.length options.tiers - 1 in
   Fun.protect
-    ~finally:(fun () -> ())
+    ~finally:drop_coarse_polygons
     (fun () ->
       Array.iteri
         (fun index (tr : Tiers.tier) ->
           let c0 = Sys.time () in
           let lines = if Tiers.directed tr then lines else coarse_lines in
+          let cp = if index < last_tier then !coarse_polygons else None in
           let grid =
             if options.format_v3 then
               Some { Tiers.frame; quantum = v3_quantum index }
@@ -2063,7 +2092,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
           let tier_source, finish_tstats, release_tier_table, c1_ref, w1_ref,
               started_chunks =
             if options.drop_intermediate then
-              let q, finish_s = Tiers.query ?lines ?grid tables tr in
+              let q, finish_s =
+                Tiers.query ?coarse_polygons:cp ?lines ?grid tables tr
+              in
               ( q,
                 finish_s,
                 ignore,
@@ -2071,7 +2102,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 ref (Unix.gettimeofday ()),
                 ref false )
             else
-              let table, s = Tiers.build ?lines ?grid db tables ~index tr in
+              let table, s =
+                Tiers.build ?coarse_polygons:cp ?lines ?grid db tables ~index tr
+              in
               let c1 = Sys.time () and w1 = Unix.gettimeofday () in
               ( Q.scan table,
                 (fun () -> s),
@@ -3128,6 +3161,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
           let c1 = !c1_ref and w1 = !w1_ref in
           if options.drop_intermediate then release_tier_table ();
           drop_if (Printf.sprintf "render/tier%d" index);
+          if index = last_tier - 1 then drop_coarse_polygons ();
           if options.join_lines then begin
             let more_with pred =
               let found = ref false in

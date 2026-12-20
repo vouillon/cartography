@@ -483,7 +483,19 @@ type stats = {
   topo : topo_stats;
 }
 
+val coarse_polygons_path : string
+(** Database path ([render/polygons_coarse]) of the temporary coarse-tier
+    polygon extract built by {!materialize_coarse_polygons}. *)
+
+val materialize_coarse_polygons :
+  Db.t -> Build.tables -> tier array -> Table.t option
+(** Extracts the polygons belonging to any tier strictly before the last into
+    {!coarse_polygons_path} so coarse tiers (0 .. n-2) scan ~10% of rows instead
+    of re-decoding all detail-only buildings on every tier. Returns [None] when
+    there are fewer than two tiers or the polygon table is small. *)
+
 val query :
+  ?coarse_polygons:Table.t ->
   ?lines:Table.t ->
   ?grid:grid ->
   Build.tables ->
@@ -494,6 +506,7 @@ val query :
     once the query has been consumed. *)
 
 val build :
+  ?coarse_polygons:Table.t ->
   ?lines:Table.t ->
   ?grid:grid ->
   Db.t ->

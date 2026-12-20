@@ -429,33 +429,151 @@ let joined ?tier table =
          ~box:(J.min_lon, J.min_lat, J.max_lon, J.max_lat)
          ~hilbert:J.hilbert
 
-let sources_with ~filter_tier ?lines ?tier (t : Build.tables) =
+module Coarse_poly = struct
+  let def = Table.define "coarse_polygons"
+  let cls = Table.int def "cls"
+  let osm_type = Table.string def "osm_type"
+  let osm_id = Table.int def "osm_id"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+  let rings = Table.list def Type.int "rings"
+  let polygons = Table.list def Type.int "polygons"
+  let min_lon = Table.int def "min_lon"
+  let min_lat = Table.int def "min_lat"
+  let max_lon = Table.int def "max_lon"
+  let max_lat = Table.int def "max_lat"
+  let hilbert = Table.int def "hilbert"
+end
+
+let coarse_polygons_path = "render/polygons_coarse"
+
+let materialize_coarse_polygons db (t : Build.tables) (tiers : tier array) =
+  let n_tiers = Array.length tiers in
+  if n_tiers < 2 || Table.length t.polygons < 50_000 then None
+  else
+    let keep_arr =
+      Array.init Style.count (fun c ->
+          let found = ref false in
+          for i = 0 to n_tiers - 2 do
+            if in_tier tiers.(i) c then found := true
+          done;
+          !found)
+    in
+    if not (Array.exists Fun.id keep_arr) then None
+    else begin
+      let keep c = c >= 0 && c < Style.count && keep_arr.(c) in
+      let q =
+        match Build.cached_polygon_classes t.polygons with
+        | Some cls_ba ->
+            let poly_tbl, poly_cls =
+              Table.with_int8_column t.polygons ~name:"cls" cls_ba
+                ~decode:Build.poly_decode_style ~keep ()
+            in
+            Q.scan poly_tbl
+            |> Q.select
+                 [
+                   poly_cls |> as_ "cls";
+                   P.osm_type;
+                   P.osm_id;
+                   P.lons;
+                   P.lats;
+                   P.rings;
+                   P.polygons;
+                   P.min_lon;
+                   P.min_lat;
+                   P.max_lon;
+                   P.max_lat;
+                   P.hilbert;
+                 ]
+            |> Q.bind Coarse_poly.def
+        | None ->
+            Q.scan t.polygons
+            |> Q.flat_map_batch ~at_most_one:true "classify_coarse_area"
+                 Cls_out.def [ P.tag_keys; P.tag_values ] (fun b ->
+                   let kc =
+                     Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
+                   in
+                   let vc =
+                     Slice.String_list_codes.of_slice
+                       (Batch.column b P.tag_values)
+                   in
+                   let classify =
+                     Style.compile_classifier Area ~keys:kc ~values:vc
+                   in
+                   fun row out ->
+                     let c = classify row in
+                     if keep c then
+                       Rows.add out (fun o -> Record.set o Cls_out.cls c))
+            |> Q.select
+                 [
+                   Cls_out.cls;
+                   P.osm_type;
+                   P.osm_id;
+                   P.lons;
+                   P.lats;
+                   P.rings;
+                   P.polygons;
+                   P.min_lon;
+                   P.min_lat;
+                   P.max_lon;
+                   P.max_lat;
+                   P.hilbert;
+                 ]
+            |> Q.bind Coarse_poly.def
+      in
+      Db.materialize db coarse_polygons_path q;
+      Some (Db.table db coarse_polygons_path ~def:Coarse_poly.def)
+    end
+
+let sources_with ~filter_tier ?coarse_polygons ?lines ?tier (t : Build.tables) =
   let keep =
     match (filter_tier, tier) with
     | true, Some tr -> Some (fun c -> c >= 0 && in_tier tr c)
     | _ -> None
   in
   let poly_source =
-    match Build.cached_polygon_classes t.polygons with
-    | Some cls_ba ->
-        let pred = match keep with Some f -> f | None -> fun c -> c >= 0 in
-        let poly_tbl, poly_cls =
-          Table.with_int8_column t.polygons ~name:"cls" cls_ba
-            ~decode:Build.poly_decode_style
-            ~keep:pred ()
+    match coarse_polygons with
+    | Some cp ->
+        let base =
+          match keep with
+          | Some pred ->
+              Q.scan cp
+              |> Q.filter
+                   (E.func1 "in_tier_coarse" Type.int Type.bool pred
+                      Coarse_poly.cls)
+          | None -> Q.scan cp
         in
-        Q.scan poly_tbl
-        |> common ~cls:poly_cls ~bucket:(E.int 0) ~osm_type:P.osm_type
-             ~osm_id:P.osm_id ~closed:(E.bool true) ~lons:P.lons ~lats:P.lats
-             ~parts:P.rings ~polygons:P.polygons
-             ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
-             ~hilbert:P.hilbert
-    | None ->
-        areas ?keep t.polygons ~keys:P.tag_keys ~values:P.tag_values
-          ~osm_type:P.osm_type ~osm_id:P.osm_id ~lons:P.lons ~lats:P.lats
-          ~rings:P.rings ~polygons:P.polygons
-          ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
-          ~hilbert:P.hilbert
+        base
+        |> common ~cls:Coarse_poly.cls ~bucket:(E.int 0)
+             ~osm_type:Coarse_poly.osm_type ~osm_id:Coarse_poly.osm_id
+             ~closed:(E.bool true) ~lons:Coarse_poly.lons ~lats:Coarse_poly.lats
+             ~parts:Coarse_poly.rings ~polygons:Coarse_poly.polygons
+             ~box:
+               ( Coarse_poly.min_lon,
+                 Coarse_poly.min_lat,
+                 Coarse_poly.max_lon,
+                 Coarse_poly.max_lat )
+             ~hilbert:Coarse_poly.hilbert
+    | None -> (
+        match Build.cached_polygon_classes t.polygons with
+        | Some cls_ba ->
+            let pred = match keep with Some f -> f | None -> fun c -> c >= 0 in
+            let poly_tbl, poly_cls =
+              Table.with_int8_column t.polygons ~name:"cls" cls_ba
+                ~decode:Build.poly_decode_style ~keep:pred ()
+            in
+            Q.scan poly_tbl
+            |> common ~cls:poly_cls ~bucket:(E.int 0) ~osm_type:P.osm_type
+                 ~osm_id:P.osm_id ~closed:(E.bool true) ~lons:P.lons
+                 ~lats:P.lats ~parts:P.rings ~polygons:P.polygons
+                 ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
+                 ~hilbert:P.hilbert
+        | None ->
+            areas ?keep t.polygons ~keys:P.tag_keys ~values:P.tag_values
+              ~osm_type:P.osm_type ~osm_id:P.osm_id ~lons:P.lons ~lats:P.lats
+              ~rings:P.rings ~polygons:P.polygons
+              ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
+              ~hilbert:P.hilbert)
   in
   [ poly_source ]
   @ (match lines with
@@ -3801,7 +3919,7 @@ let transformed ?grid stats tier q =
          Piece.fallback;
        ]
 
-let query ?lines ?grid tables tier =
+let query ?coarse_polygons ?lines ?grid tables tier =
   let stats = new_collector () in
   let all_classes =
     Array.for_all (in_tier tier) (Array.init Style.count Fun.id)
@@ -3821,15 +3939,15 @@ let query ?lines ?grid tables tier =
                        cls_col)
            in
            s |> transformed ?grid stats tier)
-         (sources_with ~filter_tier:true ?lines ~tier tables))
+         (sources_with ~filter_tier:true ?coarse_polygons ?lines ~tier tables))
     |> Q.bind Feature.def
     |> Q.order_by
          [ Feature.hilbert; Feature.osm_type; Feature.osm_id; Feature.piece ]
   in
   (q, fun () -> finalize_stats stats)
 
-let build ?lines ?grid db tables ~index tier =
+let build ?coarse_polygons ?lines ?grid db tables ~index tier =
   let path = Printf.sprintf "render/tier%d" index in
-  let q, finish_stats = query ?lines ?grid tables tier in
+  let q, finish_stats = query ?coarse_polygons ?lines ?grid tables tier in
   Db.materialize db path q;
   (Db.table db path ~def:Feature.def, finish_stats ())

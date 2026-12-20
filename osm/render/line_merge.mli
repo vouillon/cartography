@@ -237,10 +237,26 @@ type stats = {
   rows : int;  (** Rows of [render/lines]: [lines - joined + chains]. *)
 }
 
-val materialize : ?directed:bool -> Db.t -> Build.tables -> Table.t * stats
+val materialize :
+  ?sort:bool -> ?directed:bool -> Db.t -> Build.tables -> Table.t * stats
 (** Writes [render/line_chains] ({!places}, sorted by [way]) and [render/lines]
-    (bound to {!Joined}, sorted by [hilbert], [osm_id]), and returns the latter.
-    With [~directed:false] (default [true]), the key has no one-way bit (the
-    bucket is the level: one-way and two-way ways join, in any direction) and
-    the tables are [render/line_chains_undirected] and
-    [render/lines_undirected]: the coarse tiers', which draw no arrows. *)
+    (bound to {!Joined}, sorted by [hilbert], [osm_id] when [sort] is true, the
+    default), and returns the latter. With [~directed:false] (default [true]),
+    the key has no one-way bit (the bucket is the level: one-way and two-way
+    ways join, in any direction) and the tables are
+    [render/line_chains_undirected] and [render/lines_undirected]: the coarse
+    tiers', which draw no arrows. *)
+
+val materialize_both :
+  ?drop_intermediate:bool ->
+  ?coarse_keep:(int -> bool) ->
+  Db.t ->
+  Build.tables ->
+  (Table.t * stats) * (Table.t * stats)
+(** Materialises both directed ([render/lines]) and undirected
+    ([render/lines_undirected]) joined line tables from a single classification
+    pass over [geometry/lines] and [geometry/coastlines]. When
+    [drop_intermediate] is true, skips the redundant Hilbert sorts of
+    [render/lines] and [render/lines_undirected], skips writing
+    [render/line_chains_undirected], and (when [coarse_keep] is given) restricts
+    [render/lines_undirected] to classes used by undirected tiers. *)
