@@ -210,7 +210,11 @@ let poly_area_code_of_style, poly_style_of_area_code, poly_area_count =
 let[@inline] poly_decode_style b =
   Array.unsafe_get poly_style_of_area_code (b land 0x7f)
 
-let poly_cls_limit = 100_000_000
+let poly_cls_limit () =
+  match Config.memory_budget () with
+  | None -> 2_000_000_000
+  | Some m -> max 100_000_000 (m / 16)
+
 let last_poly_cls : poly_cls_cache option Atomic.t = Atomic.make None
 
 let cached_polygon_classes tbl =
@@ -426,7 +430,7 @@ let extent t =
   let cls_ba =
     if
       poly_area_count < poly_unclassified_code
-      && poly_len > 0 && poly_len <= poly_cls_limit
+      && poly_len > 0 && poly_len <= poly_cls_limit ()
     then
       Some
         ( Engine_buffer.create Engine_buffer.uint8 poly_len,

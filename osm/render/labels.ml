@@ -1075,6 +1075,11 @@ let text_key s =
   done;
   !k land ((1 lsl 60) - 1)
 
+(* Offset added to road-ref shield rows in [render/label_ways] so name and ref
+   labels of the same OSM way share a single [geometry/lines] scan and
+   [Line_merge.places] pass with strictly disjoint, order-preserving ids. *)
+let ref_id_offset = 1 lsl 48
+
 let label_ways (t : Build.tables) =
   let source (module M : F.LINES) table =
     Q.scan table
@@ -1116,25 +1121,45 @@ let label_ways (t : Build.tables) =
            let shield_of =
              Label_style.compile_shield ~keys:kc ~values:vc
            in
+           let emit_way out row ~osm_id ~cls ~text =
+             let o = Rows.record out in
+             Record.set_int o Way.osm_id osm_id;
+             Record.set_int o Way.cls cls;
+             Record.set_int o Way.bucket 0;
+             Record.set_int o Way.state (text_key text);
+             Record.set_string o Way.text text;
+             Record.copy_from o Way.lons lons_c row;
+             Record.copy_from o Way.lats lats_c row;
+             Record.set_int o Way.first_node (Slice.Int.get first_v row);
+             Record.set_int o Way.last_node (Slice.Int.get last_v row);
+             Record.set_bool o Way.complete (Slice.Bool.get complete_v row);
+             Rows.commit out
+           in
            fun row out ->
-             if k_name >= 0 || k_ref >= 0 then
+             if k_name >= 0 || k_ref >= 0 then begin
                let k0 = Slice.String_list_codes.row_start kc row
                and k1 = Slice.String_list_codes.row_end kc row in
-               let rec has_label_key j =
-                 if j = k1 then false
-                 else
-                   let c = Slice.String_list_codes.code kc j in
-                   if c = k_name || c = k_ref then true
-                   else has_label_key (j + 1)
-               in
-               if has_label_key k0 then
+               let has_name = ref false and has_ref = ref false in
+               for j = k0 to k1 - 1 do
+                 let c = Slice.String_list_codes.code kc j in
+                 if c = k_name && k_name >= 0 then has_name := true
+                 else if c = k_ref && k_ref >= 0 then has_ref := true
+               done;
+               if !has_name || !has_ref then begin
                  let sc = classify row in
+                 let oid = Slice.Int.get osm_id_v row in
+                 let shield = if !has_ref then shield_of sc row else None in
+                 (match shield with
+                 | Some (rcls, ref_text) ->
+                     emit_way out row ~osm_id:(oid + ref_id_offset) ~cls:rcls
+                       ~text:ref_text
+                 | None -> ());
                  let cls = line_class sc row in
                  if cls >= 0 then
                    (* When a way emits a road ref shield, emit only its street
                       name here (never duplicating the ref as plain text). *)
                    let text =
-                     match shield_of sc row with
+                     match shield with
                      | Some (_, ref_text) -> (
                          match name_of row with
                          | Some n when not (String.equal n ref_text) -> Some n
@@ -1143,22 +1168,9 @@ let label_ways (t : Build.tables) =
                    in
                    match text with
                    | None -> ()
-                   | Some text ->
-                       Rows.add out (fun o ->
-                           Record.set_int o Way.osm_id
-                             (Slice.Int.get osm_id_v row);
-                           Record.set_int o Way.cls cls;
-                           Record.set_int o Way.bucket 0;
-                           Record.set_int o Way.state (text_key text);
-                           Record.set_string o Way.text text;
-                           Record.copy_from o Way.lons lons_c row;
-                           Record.copy_from o Way.lats lats_c row;
-                           Record.set_int o Way.first_node
-                             (Slice.Int.get first_v row);
-                           Record.set_int o Way.last_node
-                             (Slice.Int.get last_v row);
-                           Record.set_bool o Way.complete
-                             (Slice.Bool.get complete_v row)))
+                   | Some text -> emit_way out row ~osm_id:oid ~cls ~text
+               end
+             end)
     |> Q.select
          [
            Way.osm_id;
@@ -1174,75 +1186,6 @@ let label_ways (t : Build.tables) =
          ]
   in
   Q.union [ source (module F.Lines) t.lines ] |> Q.bind Way.def
-
-let ref_ways (t : Build.tables) =
-  let module M = F.Lines in
-  Q.scan t.lines
-  |> Q.flat_map_batch ~at_most_one:true "ref_ways" Way.def
-       [
-         M.osm_id;
-         M.tag_keys;
-         M.tag_values;
-         M.lons;
-         M.lats;
-         M.first_node;
-         M.last_node;
-         M.complete;
-       ] (fun b ->
-         let osm_id_v = Slice.Int.of_slice (Batch.column b M.osm_id) in
-         let lons_c = Batch.column b M.lons and lats_c = Batch.column b M.lats in
-         let first_v = Slice.Int.of_slice (Batch.column b M.first_node)
-         and last_v = Slice.Int.of_slice (Batch.column b M.last_node)
-         and complete_v = Slice.Bool.of_slice (Batch.column b M.complete) in
-         let kc =
-           Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
-         and vc =
-           Slice.String_list_codes.of_slice (Batch.column b M.tag_values)
-         in
-         let k_ref = Slice.String_list_codes.find_code kc "ref" in
-         let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
-         let shield_of = Label_style.compile_shield ~keys:kc ~values:vc in
-         fun row out ->
-           if k_ref >= 0 then
-             let k0 = Slice.String_list_codes.row_start kc row
-             and k1 = Slice.String_list_codes.row_end kc row in
-             let rec has_ref j =
-               if j = k1 then false
-               else if Slice.String_list_codes.code kc j = k_ref then true
-               else has_ref (j + 1)
-             in
-             if has_ref k0 then
-               let sc = classify row in
-               match shield_of sc row with
-               | None -> ()
-               | Some (cls, text) ->
-                   Rows.add out (fun o ->
-                       Record.set_int o Way.osm_id (Slice.Int.get osm_id_v row);
-                       Record.set_int o Way.cls cls;
-                       Record.set_int o Way.bucket 0;
-                       Record.set_int o Way.state (text_key text);
-                       Record.set_string o Way.text text;
-                       Record.copy_from o Way.lons lons_c row;
-                       Record.copy_from o Way.lats lats_c row;
-                       Record.set_int o Way.first_node
-                         (Slice.Int.get first_v row);
-                       Record.set_int o Way.last_node (Slice.Int.get last_v row);
-                       Record.set_bool o Way.complete
-                         (Slice.Bool.get complete_v row)))
-  |> Q.select
-       [
-         Way.osm_id;
-         Way.cls;
-         Way.bucket;
-         Way.state;
-         Way.text;
-         Way.lons;
-         Way.lats;
-         Way.first_node;
-         Way.last_node;
-         Way.complete;
-       ]
-  |> Q.bind Way.def
 
 module Concat = struct
   let def = Table.define "label_concat"
@@ -1278,7 +1221,12 @@ let chains ways places =
                  Record.set o Label.max_zoom c.max_zoom;
                  Record.set o Label.text (Slice.get text_c row);
                  Record.set o Label.osm_type 1;
-                 Record.set o Label.osm_id (Slice.get id_c row);
+                 let raw_id = Slice.get id_c row in
+                 let osm_id =
+                   if raw_id >= ref_id_offset then raw_id - ref_id_offset
+                   else raw_id
+                 in
+                 Record.set o Label.osm_id osm_id;
                  Record.copy_from o Label.lons lons_c row;
                  Record.copy_from o Label.lats lats_c row;
                  Record.set o Label.hilbert h))
@@ -1393,7 +1341,151 @@ let chains ways places =
 let housenumber_cls = Label_style.index "housenumber"
 let motorway_junction_cls = Label_style.index "motorway_junction"
 
-let fixed_point_labels (t : Build.tables) =
+(* Dense 4-bit slot (1..15; 0 = none) for every distinct [Label_style.area_class]. *)
+let area_label_slot_of_style, area_label_cls_of_slot =
+  let slots = Array.make Style.count 0 in
+  let rev = Array.make 16 (-1) in
+  let next = ref 1 in
+  for sc = 0 to Style.count - 1 do
+    match Label_style.area_class sc with
+    | None -> ()
+    | Some lc ->
+        let found = ref 0 in
+        for k = 1 to !next - 1 do
+          if rev.(k) = lc then found := k
+        done;
+        let s =
+          if !found > 0 then !found
+          else begin
+            if !next >= 16 then
+              failwith "Labels: too many area label classes for 4-bit meta slot";
+            let k = !next in
+            rev.(k) <- lc;
+            incr next;
+            k
+          end
+        in
+        slots.(sc) <- s
+  done;
+  (slots, rev)
+
+let label_meta_hn = 0x10
+let label_meta_maybe_poi = 0x20
+
+(* Fused area-label + polygon-housenumber pass directly over [t.polygons]:
+   combines the cached classification and flag byte arrays into one transient
+   [uint8] filter column so [geometry/polygons] is scanned once instead of
+   twice, with zero intermediate materialization and selection pushdown before
+   decoding geometry/tag lists. *)
+let polygon_labels_direct (t : Build.tables) cls_ba flg_ba =
+  let hn_c = Label_style.classes.(housenumber_cls) in
+  let n = Table.length t.polygons in
+  let meta_ba = Engine_buffer.create Engine_buffer.uint8 n in
+  let module A = Bigarray.Array1 in
+  for i = 0 to n - 1 do
+    let cb = A.unsafe_get cls_ba i and fb = A.unsafe_get flg_ba i in
+    let slot =
+      if cb land Build.poly_flag_area_label = 0 then 0
+      else
+        let sc = Build.poly_decode_style cb in
+        if sc < 0 then 0 else Array.unsafe_get area_label_slot_of_style sc
+    in
+    let m =
+      slot
+      lor (if fb land Build.poly_flag_hn_unnamed <> 0 then label_meta_hn else 0)
+      lor
+      if slot <> 0 && fb land Build.poly_flag_maybe_poi <> 0 then
+        label_meta_maybe_poi
+      else 0
+    in
+    A.unsafe_set meta_ba i m
+  done;
+  let poly_tbl, meta_col =
+    Table.with_int8_column t.polygons ~name:"label_meta" meta_ba ~decode:Fun.id
+      ~keep:(fun m -> m land 0x1f <> 0)
+      ()
+  in
+  let q =
+    Q.scan poly_tbl
+    |> Q.flat_map_batch ~at_most_one:true "poly_label" Label.def
+         [
+           meta_col;
+           P.osm_type;
+           P.osm_id;
+           P.lons;
+           P.lats;
+           P.rings;
+           P.polygons;
+           P.tag_keys;
+           P.tag_values;
+         ] (fun b ->
+           let meta_v = Slice.Int.of_slice (Batch.column b meta_col) in
+           let osm_type_c = Batch.column b P.osm_type
+           and osm_id_c = Batch.column b P.osm_id in
+           let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
+           and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
+           and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
+           and polygons_v =
+             Slice.Int_list.of_slice (Batch.column b P.polygons)
+           in
+           let keys_c = Batch.column b P.tag_keys
+           and vals_c = Batch.column b P.tag_values in
+           let kc = Slice.String_list_codes.of_slice keys_c
+           and vc = Slice.String_list_codes.of_slice vals_c in
+           let text_of =
+             Label_style.compile_text ~lang:None ~keys:kc ~values:vc
+           in
+           fun row out ->
+             let m = Slice.Int.get meta_v row in
+             let slot = m land 0x0f in
+             if slot <> 0 then begin
+               let acls = Array.unsafe_get area_label_cls_of_slot slot in
+               match text_of ~cls:acls row with
+               | None -> ()
+               | Some _
+                 when is_poi_area
+                        ~maybe_poi:(fun _ -> m land label_meta_maybe_poi <> 0)
+                        ~keys_c ~vals_c ~cls:acls row ->
+                   ()
+               | Some text -> (
+                   match
+                     area_anchor_views lons_v lats_v rings_v polygons_v row
+                   with
+                   | None -> ()
+                   | Some (x, y, area_m2) ->
+                       let osm_type =
+                         match Slice.get osm_type_c row with
+                         | "relation" -> 2
+                         | _ -> 1
+                       in
+                       emit_point out ~cls:acls
+                         ~priority:(Label_style.size_priority ~cls:acls area_m2)
+                         ~min_zoom:(Label_style.area_min_zoom ~cls:acls ~area_m2)
+                         ~max_zoom:infinity ~text ~osm_type
+                         ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y)
+             end
+             else if m land label_meta_hn <> 0 then
+               match text_of ~cls:housenumber_cls row with
+               | None -> ()
+               | Some text -> (
+                   match
+                     area_anchor_views lons_v lats_v rings_v polygons_v row
+                   with
+                   | None -> ()
+                   | Some (x, y, _) ->
+                       let osm_type =
+                         match Slice.get osm_type_c row with
+                         | "relation" -> 2
+                         | _ -> 1
+                       in
+                       emit_point out ~cls:housenumber_cls ~priority:hn_c.base
+                         ~min_zoom:hn_c.min_zoom ~max_zoom:hn_c.max_zoom ~text
+                         ~osm_type ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y))
+    |> finish
+  in
+  (q, meta_ba)
+
+let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
   let hn_c = Label_style.classes.(housenumber_cls) in
   let mj_c = Label_style.classes.(motorway_junction_cls) in
   let module Pt = F.Points in
@@ -1533,14 +1625,12 @@ let fixed_point_labels (t : Build.tables) =
         emit_hn_poly ~skip_name_check:true (Q.scan poly_tbl)
     | None -> emit_hn_poly (Q.scan t.polygons)
   in
-  Q.union [ nodes; polys ] |> finish
+  if include_polys then Q.union [ nodes; polys ] |> finish else nodes
 
 (* ---- All of them ---- *)
 
 let ways_path = "render/label_ways"
 let chains_path = "render/label_chains"
-let ref_ways_path = "render/label_ref_ways"
-let ref_chains_path = "render/label_ref_chains"
 let labels_path = "render/labels"
 
 type stats = {
@@ -1575,23 +1665,26 @@ let materialize ?(sort = true) ?(keep_cache = false) db (t : Build.tables) =
     (Line_merge.places (line_merge_input ways)
     |> Q.order_by [ Line_merge.Place.way ]);
   let places_t = Db.table db chains_path ~def:Line_merge.Place.def in
-  Db.materialize db ref_ways_path (ref_ways t |> Q.order_by [ Way.osm_id ]);
-  let rways = Db.table db ref_ways_path ~def:Way.def in
-  Db.materialize ~unique:[ Line_merge.Place.way ] db ref_chains_path
-    (Line_merge.places (line_merge_input rways)
-    |> Q.order_by [ Line_merge.Place.way ]);
-  let rplaces_t = Db.table db ref_chains_path ~def:Line_merge.Place.def in
-  let p = places t
-  and a = areas t
-  and c = chains ways places_t
-  and r = chains rways rplaces_t
-  and f = fixed_point_labels t in
-  let q = Q.union [ p; a; c; r; f ] |> Q.bind Label.def in
+  let p = places t and c = chains ways places_t in
+  let poly_and_fixed, meta_ba_opt =
+    match
+      ( Build.cached_polygon_classes t.polygons,
+        Build.cached_polygon_flags t.polygons )
+    with
+    | Some cls_ba, Some flg_ba ->
+        let pq, meta_ba = polygon_labels_direct t cls_ba flg_ba in
+        ([ pq; fixed_point_labels ~include_polys:false t ], Some meta_ba)
+    | _ -> ([ areas t; fixed_point_labels ~include_polys:true t ], None)
+  in
+  let q = Q.union ([ p; c ] @ poly_and_fixed) |> Q.bind Label.def in
   let q =
     if sort then Q.order_by [ Label.hilbert; Label.osm_type; Label.osm_id ] q
     else q
   in
-  Db.materialize db labels_path q;
+  Fun.protect
+    ~finally:(fun () ->
+      Option.iter (fun ba -> ignore (Engine_buffer.try_destroy ba)) meta_ba_opt)
+    (fun () -> Db.materialize db labels_path q);
   if not keep_cache then Build.clear_polygon_classes ();
   let table = Db.table db labels_path ~def:Label.def in
   let np = ref 0 and na = ref 0 and nl = ref 0 in
@@ -1604,16 +1697,24 @@ let materialize ?(sort = true) ?(keep_cache = false) db (t : Build.tables) =
         | Area -> incr na
         | Road | Waterway -> incr nl
       done);
+  let named_ways = ref 0 in
+  Q.scan ways
+  |> Q.filter E.(Way.osm_id < int ref_id_offset)
+  |> Q.select [ Way.osm_id ]
+  |> Q.iter_batches (fun b -> named_ways := !named_ways + Batch.length b);
   let chain_count = ref 0 in
   Q.scan places_t
-  |> Q.filter E.(Line_merge.Place.seq = int 0)
+  |> Q.filter
+       E.(
+         Line_merge.Place.seq = int 0
+         && Line_merge.Place.way < int ref_id_offset)
   |> Q.select [ Line_merge.Place.seq ]
   |> Q.iter_batches (fun b -> chain_count := !chain_count + Batch.length b);
   ( table,
     {
       places = !np;
       areas = !na;
-      ways = Table.length ways;
+      ways = !named_ways;
       chains = !chain_count;
       lines = !nl;
       rows = Table.length table;
