@@ -482,15 +482,15 @@ module Q = struct
   let flat_map ?ordinal ?at_most_one name def inputs f q =
     P.Logical.flat_map ~name ?ordinal ?at_most_one ~origin:(P.Table.def_id def)
       ~outputs:(P.Table.declared def) inputs
-      (fun schema b ->
+      (fun schema b emit ->
         let batch = { Batch.schema; batch = b } in
-        fun row emit -> f { Row.batch; row } emit)
+        fun row -> f { Row.batch; row } emit)
       q
 
   let flat_map_batch ?ordinal ?at_most_one name def inputs f q =
     P.Logical.flat_map ~name ?ordinal ?at_most_one ~origin:(P.Table.def_id def)
       ~outputs:(P.Table.declared def) inputs
-      (fun schema b -> f { Batch.schema; batch = b })
+      (fun schema b emit -> f { Batch.schema; batch = b } emit)
       q
 
   (* One output per list, of its element type, named like it; then the input's other
@@ -518,39 +518,40 @@ module Q = struct
     let fm =
       P.Logical.flat_map ~name:"unnest" ?ordinal ~origin:(P.Table.def_id def)
         ~outputs:(P.Table.declared def) (P.Exprs.of_list lists)
-        (fun _ (b : D.Batch.t) ->
+        (fun _ (b : D.Batch.t) (emit : P.Logical.row_emitter) ->
+          let r = emit.P.Logical.record in
           let ncols = Array.length b.columns in
           let cols =
-            Array.map
-              (fun (D.Column.Any c) ->
+            Array.mapi
+              (fun j (D.Column.Any c) ->
                 match D.Column.data c with
                 | D.Column.Lists { offsets; values } ->
                     let val_opt = D.Column.validity c in
-                    let set_elt : P.Expr.record_out -> int -> int -> unit =
+                    let set_elt : int -> unit =
                       match D.Column.data values with
                       | D.Column.Ints buf ->
-                          fun r j idx ->
+                          fun idx ->
                             P.Expr.set_slot_int r j
                               (Int64.to_int
                                  (Bigarray.Array1.unsafe_get buf idx))
                       | D.Column.Ints32 buf ->
-                          fun r j idx ->
+                          fun idx ->
                             P.Expr.set_slot_int r j
                               (Int32.to_int
                                  (Bigarray.Array1.unsafe_get buf idx))
                       | D.Column.Floats buf ->
-                          fun r j idx ->
+                          fun idx ->
                             P.Expr.set_slot_float r j
                               (Bigarray.Array1.unsafe_get buf idx)
                       | D.Column.Bools buf ->
-                          fun r j idx ->
+                          fun idx ->
                             P.Expr.set_slot_bool r j
                               (Bigarray.Array1.unsafe_get buf idx <> 0)
                       | D.Column.Strings _ ->
-                          fun r j idx ->
+                          fun idx ->
                             P.Expr.set_slot_from_column r j values idx
                       | D.Column.Lists _ ->
-                          fun r j idx ->
+                          fun idx ->
                             P.Expr.set_slot_from_column r j values idx
                     in
                     (offsets, val_opt, set_elt)
@@ -558,7 +559,7 @@ module Q = struct
               b.columns
           in
           let los = Array.make ncols 0 and lens = Array.make ncols 0 in
-          fun row emit ->
+          fun row ->
             let n = ref 0 in
             for j = 0 to ncols - 1 do
               let offsets, val_opt, _ = Array.unsafe_get cols j in
@@ -584,12 +585,11 @@ module Q = struct
                 if len > !n then n := len
               end
             done;
-            let r = emit.P.Logical.record in
             for k = 0 to !n - 1 do
               for j = 0 to ncols - 1 do
                 if k < Array.unsafe_get lens j then
                   let _, _, set_elt = Array.unsafe_get cols j in
-                  set_elt r j (Array.unsafe_get los j + k)
+                  set_elt (Array.unsafe_get los j + k)
               done;
               emit.commit ()
             done)

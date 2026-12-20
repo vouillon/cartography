@@ -4,7 +4,7 @@ type row_emitter = {
   commit : unit -> unit;
 }
 
-type row_fn = Batch.t -> int -> row_emitter -> unit
+type row_fn = Batch.t -> row_emitter -> int -> unit
 
 type t = { node : node; schema : Schema.t }
 

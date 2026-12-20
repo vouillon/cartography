@@ -685,7 +685,7 @@ let pieces t ~cells ~assembly =
            SC.land_lats;
            SC.land_rings;
            SC.land_polygons;
-         ] (fun b ->
+         ] (fun b out ->
            let js = Slice.Int.of_slice (Batch.column b SC.j)
            and is = Slice.Int.of_slice (Batch.column b SC.i)
            and crossed = Slice.Bool.of_slice (Batch.column b SC.crossed)
@@ -697,7 +697,7 @@ let pieces t ~cells ~assembly =
            and l_lats = Batch.column b SC.land_lats
            and l_rings = Batch.column b SC.land_rings
            and l_polys = Batch.column b SC.land_polygons in
-           fun k out ->
+           fun k ->
              let i = Slice.Int.get is k and j = Slice.Int.get js k in
              let use_water = Slice.Bool.get crossed k || water i j in
              let lons_s, lats_s, rings_s, polys_s =

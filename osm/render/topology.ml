@@ -274,15 +274,49 @@ let nesting_ok (rings : ring array) =
       if (q = 0 && w <> 1) || (q > 0 && w <> -1) then ok := false);
   !ok
 
+(* Strictly convex simple quadrilateral check in pure OCaml (zero FFI, zero
+   allocation). Four strictly same-sign turns guarantee distinct consecutive
+   vertices, no spikes, non-zero area, and no self-intersection. *)
+let[@inline] is_strictly_convex_4 xs ys =
+  let x0 = Array.unsafe_get xs 0 and y0 = Array.unsafe_get ys 0 in
+  let x1 = Array.unsafe_get xs 1 and y1 = Array.unsafe_get ys 1 in
+  let x2 = Array.unsafe_get xs 2 and y2 = Array.unsafe_get ys 2 in
+  let x3 = Array.unsafe_get xs 3 and y3 = Array.unsafe_get ys 3 in
+  let dx0 = x1 - x0 and dy0 = y1 - y0 in
+  let dx1 = x2 - x1 and dy1 = y2 - y1 in
+  let dx2 = x3 - x2 and dy2 = y3 - y2 in
+  let dx3 = x0 - x3 and dy3 = y0 - y3 in
+  let lim = 1_000_000_000 in
+  if
+    abs dx0 < lim && abs dy0 < lim && abs dx1 < lim && abs dy1 < lim
+    && abs dx2 < lim && abs dy2 < lim && abs dx3 < lim && abs dy3 < lim
+  then
+    let c0 = (dx0 * dy1) - (dy0 * dx1) in
+    let c1 = (dx1 * dy2) - (dy1 * dx2) in
+    let c2 = (dx2 * dy3) - (dy2 * dx3) in
+    let c3 = (dx3 * dy0) - (dy3 * dx0) in
+    (c0 > 0 && c1 > 0 && c2 > 0 && c3 > 0)
+    || (c0 < 0 && c1 < 0 && c2 < 0 && c3 < 0)
+  else false
+
 let valid (rings : ring array) =
   if Array.length rings = 1 then
-    let xs, ys = distinct (Array.unsafe_get rings 0) in
-    let n = Array.length xs in
-    n >= 3
-    &&
-    match Pr.ring_self_intersects_arrays xs ys n with
-    | Some false -> true
-    | _ -> false
+    let rxs, rys = Array.unsafe_get rings 0 in
+    let rn = Array.length rxs in
+    if rn = 3 then
+      let x0 = Array.unsafe_get rxs 0 and y0 = Array.unsafe_get rys 0 in
+      let x1 = Array.unsafe_get rxs 1 and y1 = Array.unsafe_get rys 1 in
+      let x2 = Array.unsafe_get rxs 2 and y2 = Array.unsafe_get rys 2 in
+      Pr.orient x0 y0 x1 y1 x2 y2 <> 0
+    else if rn = 4 && is_strictly_convex_4 rxs rys then true
+    else
+      let xs, ys = distinct (rxs, rys) in
+      let n = Array.length xs in
+      n >= 3
+      &&
+      match Pr.ring_self_intersects_arrays xs ys n with
+      | Some false -> true
+      | _ -> false
   else
     let rings = Array.map distinct rings in
     Array.for_all (fun (xs, _) -> Array.length xs >= 3) rings

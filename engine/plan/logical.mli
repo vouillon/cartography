@@ -9,10 +9,11 @@ type row_emitter = {
   commit : unit -> unit;
 }
 
-type row_fn = Batch.t -> int -> row_emitter -> unit
+type row_fn = Batch.t -> row_emitter -> int -> unit
 (** A row function at run time: given a batch of the evaluated inputs (no
-    selection) and a row, calls its last argument once per output row, with a
-    setter of that row's outputs. *)
+    selection) and the batch's row emitter, returns a 1-argument per-row
+    function invoked for each row index (calling [emit.commit ()] once per
+    output row). *)
 
 type t = private { node : node; schema : Schema.t }
 

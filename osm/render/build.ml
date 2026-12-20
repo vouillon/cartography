@@ -148,11 +148,11 @@ end
 let classify_query geometry ~keys ~values q =
   q
   |> Q.flat_map_batch ~at_most_one:true "classify" Style_out.def
-       [ keys; values ] (fun b ->
+       [ keys; values ] (fun b out ->
          let kc = Slice.String_list_codes.of_slice (Batch.column b keys) in
          let vc = Slice.String_list_codes.of_slice (Batch.column b values) in
          let classify = Style.compile_classifier geometry ~keys:kc ~values:vc in
-         fun row out ->
+         fun row ->
            let c = classify row in
            if c >= 0 then
              Rows.add out (fun o -> Record.set o Style_out.style_class c))
@@ -256,7 +256,7 @@ let polygon_classes_and_centres t =
   Q.scan t.polygons
   |> Q.flat_map_batch ~at_most_one:true "classify_extent" Cls_centre.def
        [ P.tag_keys; P.tag_values; P.min_lon; P.max_lon; P.min_lat; P.max_lat ]
-       (fun b ->
+       (fun b out ->
          let kc =
            Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
          in
@@ -271,7 +271,7 @@ let polygon_classes_and_centres t =
          let k_hn = Slice.String_list_codes.find_code kc "addr:housenumber" in
          let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
          let maybe_poi = Poi_style.compile ~keys:kc ~values:vc in
-         fun row out ->
+         fun row ->
            let c = classify row in
            let code =
              if c < 0 then poly_unclassified_code

@@ -168,7 +168,7 @@ let nodes (t : Build.tables) =
   let module Pt = F.Points in
   Q.scan t.points
   |> Q.flat_map_batch ~at_most_one:true "poi_node" Row.def
-       [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b ->
+       [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
          let osm_id_c = Batch.column b Pt.osm_id
          and lon_c = Batch.column b Pt.lon
          and lat_c = Batch.column b Pt.lat in
@@ -178,7 +178,7 @@ let nodes (t : Build.tables) =
          and vc = Slice.String_list_codes.of_slice vals_c in
          let maybe = Poi_style.compile ~keys:kc ~values:vc in
          let lc = get_local_counts () in
-         fun row out ->
+         fun row ->
            if maybe row then begin
              let tags =
                Rules.zip (Slice.get keys_c row) (Slice.get vals_c row)
@@ -322,7 +322,7 @@ let areas (t : Build.tables) =
              P.polygons;
              P.tag_keys;
              P.tag_values;
-           ] (fun b ->
+           ] (fun b out ->
              let flag_c = Batch.column b flag_col in
              let osm_type_c = Batch.column b P.osm_type
              and osm_id_c = Batch.column b P.osm_id in
@@ -336,7 +336,7 @@ let areas (t : Build.tables) =
              and vals_c = Batch.column b P.tag_values in
              let lc = get_local_counts () in
              let is_labelled row = Slice.get flag_c row <> 0 in
-             fun row out ->
+             fun row ->
                emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
                  ~polygons_v ~keys_c ~vals_c ~is_labelled ~lc row out)
       |> Q.select row_cols
@@ -352,7 +352,7 @@ let areas (t : Build.tables) =
              P.polygons;
              P.tag_keys;
              P.tag_values;
-           ] (fun b ->
+           ] (fun b out ->
              let osm_type_c = Batch.column b P.osm_type
              and osm_id_c = Batch.column b P.osm_id in
              let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
@@ -376,7 +376,7 @@ let areas (t : Build.tables) =
                | Some c -> c <> building_cls && c <> landuse_cls
                | None -> false
              in
-             fun row out ->
+             fun row ->
                if maybe row then
                  emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
                    ~polygons_v ~keys_c ~vals_c ~is_labelled ~lc row out)
@@ -673,10 +673,10 @@ let materialize ?(sort = true) db (t : Build.tables) =
            Kept.lat;
          ]
     |> Q.flat_map_batch ~at_most_one:true "poi_geom" Geom.def [ u_lon; u_lat ]
-         (fun b ->
+         (fun b out ->
            let lon_c = Batch.column b u_lon and lat_c = Batch.column b u_lat in
            let lons_buf, lats_buf = Domain.DLS.get point_buf_key in
-           fun row out ->
+           fun row ->
              let lon = Slice.get lon_c row and lat = Slice.get lat_c row in
              Array.unsafe_set lons_buf 0 lon;
              Array.unsafe_set lats_buf 0 lat;

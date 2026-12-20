@@ -507,7 +507,7 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
            M.first_node;
            M.last_node;
            M.complete;
-         ] (fun b ->
+         ] (fun b out ->
            let osm_id_c = Batch.column b M.osm_id in
            let kc =
              Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
@@ -523,7 +523,7 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
            let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
            let lay = Layering.compile ~keys:kc ~values:vc in
            let state_row = compile_state ~keys:kc ~values:vc in
-           fun row out ->
+           fun row ->
              let c = classify row in
              if
                c >= 0
@@ -743,13 +743,13 @@ let ends lines =
   |> Q.filter E.(Line.complete && Line.first_node <> Line.last_node)
   |> Q.flat_map_batch "line_ends" End.def
        [ Line.osm_id; Line.lons; Line.lats; Line.first_node; Line.last_node ]
-       (fun b ->
+       (fun b out ->
          let osm_id_c = Batch.column b Line.osm_id in
          let xs = Slice.Int_list.of_slice (Batch.column b Line.lons) in
          let ys = Slice.Int_list.of_slice (Batch.column b Line.lats) in
          let first_c = Batch.column b Line.first_node in
          let last_c = Batch.column b Line.last_node in
-         fun row out ->
+         fun row ->
            let lo = Slice.Int_list.row_start xs row
            and hi = Slice.Int_list.row_end xs row in
            if hi - lo >= 2 then begin
@@ -1255,7 +1255,7 @@ let places lines =
          Pass1.d_a;
          Pass1.d_b;
          Pass1.d_br;
-       ] (fun b ->
+       ] (fun b out ->
          let cell_c = Batch.column b Link.cell in
          let fm_c = Batch.column b Pass1.f_member
          and fc_c = Batch.column b Pass1.f_chain
@@ -1265,7 +1265,7 @@ let places lines =
          and da_c = Batch.column b Pass1.d_a
          and db_c = Batch.column b Pass1.d_b
          and dbr_c = Batch.column b Pass1.d_br in
-         fun row out ->
+         fun row ->
            if Slice.list_length fm_c row > 0 then
              Rows.add out (fun o ->
                  Record.set o Pass2_in.key (Slice.get cell_c row);
@@ -1302,7 +1302,7 @@ let places lines =
          Pass2.f_cycle;
          Pass2.d_a;
          Pass2.d_b;
-       ] (fun b ->
+       ] (fun b out ->
          let key_c = Batch.column b Pass2_in.key in
          let fm_c = Batch.column b Pass2.f_member
          and fc_c = Batch.column b Pass2.f_chain
@@ -1311,7 +1311,7 @@ let places lines =
          and fy_c = Batch.column b Pass2.f_cycle
          and da_c = Batch.column b Pass2.d_a
          and db_c = Batch.column b Pass2.d_b in
-         fun row out ->
+         fun row ->
            if Slice.list_length fm_c row > 0 then
              Rows.add out (fun o ->
                  Record.set o Pass3_in.key (Slice.get key_c row);
@@ -1539,11 +1539,11 @@ let joined_unsorted lines places =
     lines
     |> Q.anti_join ~on:[ (Line.osm_id, Place.way) ] (Q.scan places)
     |> Q.flat_map_batch ~at_most_one:true "line_singleton" Singleton_meta.def
-         [ Line.osm_id; Line.lons; Line.lats ] (fun b ->
+         [ Line.osm_id; Line.lons; Line.lats ] (fun b out ->
            let id_c = Batch.column b Line.osm_id
            and lons_c = Batch.column b Line.lons
            and lats_c = Batch.column b Line.lats in
-           fun row out ->
+           fun row ->
              let id = Slice.get id_c row in
              match
                ( Slice.int_list_min_max_opt lons_c row,
@@ -1752,13 +1752,13 @@ let materialize_undirected_from_directed ?(drop_intermediate = false)
                Line.state;
                Line.first_node;
                Line.last_node;
-             ] (fun b ->
+             ] (fun b out ->
                let cls_c = Batch.column b Line.cls
                and b_c = Batch.column b Line.bucket
                and st_c = Batch.column b Line.state
                and f_c = Batch.column b Line.first_node
                and l_c = Batch.column b Line.last_node in
-               fun row out ->
+               fun row ->
                  let gk =
                    pack_gkey (Slice.get cls_c row) (Slice.get b_c row)
                      (Slice.get st_c row)
@@ -1788,14 +1788,14 @@ let materialize_undirected_from_directed ?(drop_intermediate = false)
                Line.state;
                Line.first_node;
                Line.last_node;
-             ] (fun b ->
+             ] (fun b out ->
                let id_c = Batch.column b Line.osm_id
                and cls_c = Batch.column b Line.cls
                and b_c = Batch.column b Line.bucket
                and st_c = Batch.column b Line.state
                and f_c = Batch.column b Line.first_node
                and l_c = Batch.column b Line.last_node in
-               fun row out ->
+               fun row ->
                  let id = Slice.get id_c row in
                  let gk =
                    pack_gkey (Slice.get cls_c row) (Slice.get b_c row)

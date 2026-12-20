@@ -2513,6 +2513,287 @@ pub unsafe extern "C" fn osmk_triangulate_single_ring_i32(
     })
 }
 
+/// Triangulate a whole fill row (multi-polygon, OCaml tagged arrays) and return its exact
+/// coverage error `|sum(tri_area2) - poly_area2| + 2 * sum(cw_area2)` without allocating
+/// any OCaml triangle arrays or copying into Bigarrays. Returns `-1` if any coordinate
+/// exceeds `i32` or the error overflows OCaml `int`, signalling the caller to fall back.
+struct RowErrorSink<'a> {
+    xs: &'a [i32],
+    ys: &'a [i32],
+    got: i128,
+    cw: i128,
+}
+
+impl TriOut for RowErrorSink<'_> {
+    #[inline(always)]
+    fn capacity(&self) -> usize {
+        usize::MAX
+    }
+    #[inline(always)]
+    unsafe fn write_tri(&mut self, _pos: usize, a: isize, b: isize, c: isize) {
+        let xa = unsafe { *self.xs.get_unchecked(a as usize) } as i128;
+        let ya = unsafe { *self.ys.get_unchecked(a as usize) } as i128;
+        let xb = unsafe { *self.xs.get_unchecked(b as usize) } as i128;
+        let yb = unsafe { *self.ys.get_unchecked(b as usize) } as i128;
+        let xc = unsafe { *self.xs.get_unchecked(c as usize) } as i128;
+        let yc = unsafe { *self.ys.get_unchecked(c as usize) } as i128;
+        let o = (xb - xa) * (yc - ya) - (xc - xa) * (yb - ya);
+        self.got += o;
+        if o < 0 {
+            self.cw -= o;
+        }
+    }
+}
+
+struct RowErrorScratch {
+    xs: Vec<i32>,
+    ys: Vec<i32>,
+    rings: Vec<isize>,
+}
+
+impl RowErrorScratch {
+    fn new() -> Self {
+        Self {
+            xs: Vec::with_capacity(128),
+            ys: Vec::with_capacity(128),
+            rings: Vec::with_capacity(16),
+        }
+    }
+}
+
+thread_local! {
+    static ROW_ERR: RefCell<RowErrorScratch> = RefCell::new(RowErrorScratch::new());
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_row_error_tagged(
+    xs_tagged: *const isize,
+    ys_tagged: *const isize,
+    n_verts: usize,
+    parts_tagged: *const isize,
+    n_parts_plus_1: usize,
+    polys_tagged: *const isize,
+    n_polys_plus_1: usize,
+) -> isize {
+    if n_polys_plus_1 < 2 || n_parts_plus_1 < 2 {
+        return 0;
+    }
+    let xs = unsafe { std::slice::from_raw_parts(xs_tagged, n_verts) };
+    let ys = unsafe { std::slice::from_raw_parts(ys_tagged, n_verts) };
+    let parts = unsafe { std::slice::from_raw_parts(parts_tagged, n_parts_plus_1) };
+    let polys = unsafe { std::slice::from_raw_parts(polys_tagged, n_polys_plus_1) };
+    let np = n_polys_plus_1 - 1;
+
+    // Fast path: single-polygon, single-ring triangle or strictly convex quad.
+    if np == 1 && n_parts_plus_1 == 2 {
+        let v0 = (parts[0] >> 1) as usize;
+        let v1 = (parts[1] >> 1) as usize;
+        let m = v1.saturating_sub(v0);
+        if m == 3 {
+            let x0 = (xs[v0] >> 1) as i64;
+            let x1 = (xs[v0 + 1] >> 1) as i64;
+            let x2 = (xs[v0 + 2] >> 1) as i64;
+            let y0 = (ys[v0] >> 1) as i64;
+            let y1 = (ys[v0 + 1] >> 1) as i64;
+            let y2 = (ys[v0 + 2] >> 1) as i64;
+            if x0 >= i32::MIN as i64
+                && x0 <= i32::MAX as i64
+                && x1 >= i32::MIN as i64
+                && x1 <= i32::MAX as i64
+                && x2 >= i32::MIN as i64
+                && x2 <= i32::MAX as i64
+                && y0 >= i32::MIN as i64
+                && y0 <= i32::MAX as i64
+                && y1 >= i32::MIN as i64
+                && y1 <= i32::MAX as i64
+                && y2 >= i32::MIN as i64
+                && y2 <= i32::MAX as i64
+            {
+                return 0;
+            }
+        } else if m == 4 {
+            let x0 = (xs[v0] >> 1) as i64;
+            let x1 = (xs[v0 + 1] >> 1) as i64;
+            let x2 = (xs[v0 + 2] >> 1) as i64;
+            let x3 = (xs[v0 + 3] >> 1) as i64;
+            let y0 = (ys[v0] >> 1) as i64;
+            let y1 = (ys[v0 + 1] >> 1) as i64;
+            let y2 = (ys[v0 + 2] >> 1) as i64;
+            let y3 = (ys[v0 + 3] >> 1) as i64;
+            if x0 >= i32::MIN as i64
+                && x0 <= i32::MAX as i64
+                && x1 >= i32::MIN as i64
+                && x1 <= i32::MAX as i64
+                && x2 >= i32::MIN as i64
+                && x2 <= i32::MAX as i64
+                && x3 >= i32::MIN as i64
+                && x3 <= i32::MAX as i64
+                && y0 >= i32::MIN as i64
+                && y0 <= i32::MAX as i64
+                && y1 >= i32::MIN as i64
+                && y1 <= i32::MAX as i64
+                && y2 >= i32::MIN as i64
+                && y2 <= i32::MAX as i64
+                && y3 >= i32::MIN as i64
+                && y3 <= i32::MAX as i64
+            {
+                let o0 = orient(x0, y0, x1, y1, x2, y2);
+                let o1 = orient(x1, y1, x2, y2, x3, y3);
+                let o2 = orient(x2, y2, x3, y3, x0, y0);
+                let o3 = orient(x3, y3, x0, y0, x1, y1);
+                if (o0 > 0 && o1 > 0 && o2 > 0 && o3 > 0)
+                    || (o0 < 0 && o1 < 0 && o2 < 0 && o3 < 0)
+                {
+                    return 0;
+                }
+            }
+        }
+    }
+
+    ROW_ERR.with(|rcell| {
+        let mut rsc = rcell.borrow_mut();
+        rsc.xs.clear();
+        rsc.ys.clear();
+        rsc.xs.reserve(n_verts);
+        rsc.ys.reserve(n_verts);
+        for i in 0..n_verts {
+            let x = (unsafe { *xs.get_unchecked(i) } >> 1) as i64;
+            let y = (unsafe { *ys.get_unchecked(i) } >> 1) as i64;
+            if x < i32::MIN as i64
+                || x > i32::MAX as i64
+                || y < i32::MIN as i64
+                || y > i32::MAX as i64
+            {
+                return -1;
+            }
+            rsc.xs.push(x as i32);
+            rsc.ys.push(y as i32);
+        }
+
+        let mut want: i128 = 0;
+        let mut got: i128 = 0;
+        let mut cw: i128 = 0;
+
+        for p in 0..np {
+            let r0 = (polys[p] >> 1) as usize;
+            let r1 = (polys[p + 1] >> 1) as usize;
+            if r1 <= r0 {
+                continue;
+            }
+            for k in r0..r1 {
+                let a0 = (parts[k] >> 1) as usize;
+                let a1 = (parts[k + 1] >> 1) as usize;
+                let m = a1.saturating_sub(a0);
+                if m >= 3 {
+                    let x0 = rsc.xs[a0] as i128;
+                    let y0 = rsc.ys[a0] as i128;
+                    let mut s: i128 = 0;
+                    for i in 1..(m - 1) {
+                        let xi = rsc.xs[a0 + i] as i128 - x0;
+                        let yi = rsc.ys[a0 + i] as i128 - y0;
+                        let x2 = rsc.xs[a0 + i + 1] as i128 - x0;
+                        let y2 = rsc.ys[a0 + i + 1] as i128 - y0;
+                        s += xi * y2 - x2 * yi;
+                    }
+                    let a = s.abs();
+                    if k == r0 {
+                        want += a;
+                    } else {
+                        want -= a;
+                    }
+                }
+            }
+
+            let v0 = (parts[r0] >> 1) as usize;
+            let v1 = (parts[r1] >> 1) as usize;
+            let len = v1.saturating_sub(v0);
+            if len < 3 {
+                continue;
+            }
+            let pxs = &rsc.xs[v0..v1];
+            let pys = &rsc.ys[v0..v1];
+            if r1 - r0 == 1 {
+                if len <= 64 {
+                    let mut sink = RowErrorSink {
+                        xs: pxs,
+                        ys: pys,
+                        got,
+                        cw,
+                    };
+                    if try_triangulate_small_single_ring(pxs, pys, 0, len, 0, &mut sink).is_some() {
+                        got = sink.got;
+                        cw = sink.cw;
+                        continue;
+                    }
+                }
+                let rings_t = [1isize, ((len as isize) << 1) | 1];
+                EARCUT.with(|ecell| {
+                    let mut st = ecell.borrow_mut();
+                    st.triangulate(pxs, pys, &rings_t, 0);
+                    let mut i = 0;
+                    let n = st.out.len();
+                    while i + 2 < n {
+                        let a = st.out[i] as usize;
+                        let b = st.out[i + 1] as usize;
+                        let c = st.out[i + 2] as usize;
+                        let xa = unsafe { *pxs.get_unchecked(a) } as i128;
+                        let ya = unsafe { *pys.get_unchecked(a) } as i128;
+                        let xb = unsafe { *pxs.get_unchecked(b) } as i128;
+                        let yb = unsafe { *pys.get_unchecked(b) } as i128;
+                        let xc = unsafe { *pxs.get_unchecked(c) } as i128;
+                        let yc = unsafe { *pys.get_unchecked(c) } as i128;
+                        let o = (xb - xa) * (yc - ya) - (xc - xa) * (yb - ya);
+                        got += o;
+                        if o < 0 {
+                            cw -= o;
+                        }
+                        i += 3;
+                    }
+                });
+            } else {
+                rsc.rings.clear();
+                for k in r0..=r1 {
+                    let off = ((parts[k] >> 1) as usize - v0) as isize;
+                    rsc.rings.push((off << 1) | 1);
+                }
+                let pxs = &rsc.xs[v0..v1];
+                let pys = &rsc.ys[v0..v1];
+                let rslice = &rsc.rings;
+                EARCUT.with(|ecell| {
+                    let mut st = ecell.borrow_mut();
+                    st.triangulate(pxs, pys, rslice, 0);
+                    let mut i = 0;
+                    let n = st.out.len();
+                    while i + 2 < n {
+                        let a = st.out[i] as usize;
+                        let b = st.out[i + 1] as usize;
+                        let c = st.out[i + 2] as usize;
+                        let xa = unsafe { *pxs.get_unchecked(a) } as i128;
+                        let ya = unsafe { *pys.get_unchecked(a) } as i128;
+                        let xb = unsafe { *pxs.get_unchecked(b) } as i128;
+                        let yb = unsafe { *pys.get_unchecked(b) } as i128;
+                        let xc = unsafe { *pxs.get_unchecked(c) } as i128;
+                        let yc = unsafe { *pys.get_unchecked(c) } as i128;
+                        let o = (xb - xa) * (yc - ya) - (xc - xa) * (yb - ya);
+                        got += o;
+                        if o < 0 {
+                            cw -= o;
+                        }
+                        i += 3;
+                    }
+                });
+            }
+        }
+
+        let err = (got - want).abs() + (cw << 1);
+        if err > (isize::MAX >> 2) as i128 {
+            -1
+        } else {
+            err as isize
+        }
+    })
+}
+
 /// Drain previously computed triangulation output directly into an `i32` buffer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_triangulate_drain_i32(out_i32: *mut i32, out_cap: usize) -> isize {
@@ -2788,60 +3069,314 @@ fn is_safe64_bbox(xmin: i64, xmax: i64, ymin: i64, ymax: i64) -> bool {
 fn check_small_nonconvex_impl<const SAFE64: bool>(xs: &[i64], ys: &[i64]) -> i32 {
     let n = xs.len();
     debug_assert!(n >= 5 && n <= SMALL_SELF_INTERSECT_MAX);
-    let mut xmin = [0i64; SMALL_SELF_INTERSECT_MAX];
-    let mut xmax = [0i64; SMALL_SELF_INTERSECT_MAX];
-    let mut ymin = [0i64; SMALL_SELF_INTERSECT_MAX];
-    let mut ymax = [0i64; SMALL_SELF_INTERSECT_MAX];
-    for e in 0..n {
-        let e1 = if e + 1 < n { e + 1 } else { 0 };
-        let ax = unsafe { *xs.get_unchecked(e) };
-        let ay = unsafe { *ys.get_unchecked(e) };
-        let bx = unsafe { *xs.get_unchecked(e1) };
-        let by = unsafe { *ys.get_unchecked(e1) };
-        if ax <= bx {
-            xmin[e] = ax;
-            xmax[e] = bx;
-        } else {
-            xmin[e] = bx;
-            xmax[e] = ax;
+    let mut xmin = std::mem::MaybeUninit::<[i64; SMALL_SELF_INTERSECT_MAX]>::uninit();
+    let mut xmax = std::mem::MaybeUninit::<[i64; SMALL_SELF_INTERSECT_MAX]>::uninit();
+    let mut ymin = std::mem::MaybeUninit::<[i64; SMALL_SELF_INTERSECT_MAX]>::uninit();
+    let mut ymax = std::mem::MaybeUninit::<[i64; SMALL_SELF_INTERSECT_MAX]>::uninit();
+    let xmin_p = xmin.as_mut_ptr() as *mut i64;
+    let xmax_p = xmax.as_mut_ptr() as *mut i64;
+    let ymin_p = ymin.as_mut_ptr() as *mut i64;
+    let ymax_p = ymax.as_mut_ptr() as *mut i64;
+    unsafe {
+        for e in 0..n {
+            let e1 = if e + 1 < n { e + 1 } else { 0 };
+            let ax = *xs.get_unchecked(e);
+            let ay = *ys.get_unchecked(e);
+            let bx = *xs.get_unchecked(e1);
+            let by = *ys.get_unchecked(e1);
+            if ax <= bx {
+                *xmin_p.add(e) = ax;
+                *xmax_p.add(e) = bx;
+            } else {
+                *xmin_p.add(e) = bx;
+                *xmax_p.add(e) = ax;
+            }
+            if ay <= by {
+                *ymin_p.add(e) = ay;
+                *ymax_p.add(e) = by;
+            } else {
+                *ymin_p.add(e) = by;
+                *ymax_p.add(e) = ay;
+            }
         }
-        if ay <= by {
-            ymin[e] = ay;
-            ymax[e] = by;
-        } else {
-            ymin[e] = by;
-            ymax[e] = ay;
-        }
-    }
-    for e in 0..n - 2 {
-        let ex0 = xmin[e];
-        let ex1 = xmax[e];
-        let ey0 = ymin[e];
-        let ey1 = ymax[e];
-        let ax = unsafe { *xs.get_unchecked(e) };
-        let ay = unsafe { *ys.get_unchecked(e) };
-        let bx = unsafe { *xs.get_unchecked(e + 1) };
-        let by = unsafe { *ys.get_unchecked(e + 1) };
-        let f_end = if e == 0 { n - 1 } else { n };
-        for f in e + 2..f_end {
-            if ex0 <= xmax[f] && xmin[f] <= ex1 && ey0 <= ymax[f] && ymin[f] <= ey1 {
-                let f1 = if f + 1 < n { f + 1 } else { 0 };
-                let cx = unsafe { *xs.get_unchecked(f) };
-                let cy = unsafe { *ys.get_unchecked(f) };
-                let dx = unsafe { *xs.get_unchecked(f1) };
-                let dy = unsafe { *ys.get_unchecked(f1) };
-                let hit = if SAFE64 {
-                    segments_intersect_no_bbox_safe64(ax, ay, bx, by, cx, cy, dx, dy)
-                } else {
-                    segments_intersect_no_bbox(ax, ay, bx, by, cx, cy, dx, dy)
-                };
-                if hit {
-                    return 1;
+        for e in 0..n - 2 {
+            let ex0 = *xmin_p.add(e);
+            let ex1 = *xmax_p.add(e);
+            let ey0 = *ymin_p.add(e);
+            let ey1 = *ymax_p.add(e);
+            let ax = *xs.get_unchecked(e);
+            let ay = *ys.get_unchecked(e);
+            let bx = *xs.get_unchecked(e + 1);
+            let by = *ys.get_unchecked(e + 1);
+            let f_end = if e == 0 { n - 1 } else { n };
+            for f in e + 2..f_end {
+                if ex0 <= *xmax_p.add(f)
+                    && *xmin_p.add(f) <= ex1
+                    && ey0 <= *ymax_p.add(f)
+                    && *ymin_p.add(f) <= ey1
+                {
+                    let f1 = if f + 1 < n { f + 1 } else { 0 };
+                    let cx = *xs.get_unchecked(f);
+                    let cy = *ys.get_unchecked(f);
+                    let dx = *xs.get_unchecked(f1);
+                    let dy = *ys.get_unchecked(f1);
+                    let hit = if SAFE64 {
+                        segments_intersect_no_bbox_safe64(ax, ay, bx, by, cx, cy, dx, dy)
+                    } else {
+                        segments_intersect_no_bbox(ax, ay, bx, by, cx, cy, dx, dy)
+                    };
+                    if hit {
+                        return 1;
+                    }
                 }
             }
         }
     }
     0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn check_small_nonconvex_i32_avx2<const SAFE64: bool>(xs: &[i32], ys: &[i32]) -> i32 {
+    use std::arch::x86_64::*;
+    let n = xs.len();
+    debug_assert!(n >= 5 && n <= SMALL_SELF_INTERSECT_MAX);
+    let mut xmin = std::mem::MaybeUninit::<[i32; SMALL_SELF_INTERSECT_MAX + 8]>::uninit();
+    let mut xmax = std::mem::MaybeUninit::<[i32; SMALL_SELF_INTERSECT_MAX + 8]>::uninit();
+    let mut ymin = std::mem::MaybeUninit::<[i32; SMALL_SELF_INTERSECT_MAX + 8]>::uninit();
+    let mut ymax = std::mem::MaybeUninit::<[i32; SMALL_SELF_INTERSECT_MAX + 8]>::uninit();
+    let xmin_p = xmin.as_mut_ptr() as *mut i32;
+    let xmax_p = xmax.as_mut_ptr() as *mut i32;
+    let ymin_p = ymin.as_mut_ptr() as *mut i32;
+    let ymax_p = ymax.as_mut_ptr() as *mut i32;
+    unsafe {
+        for e in 0..n {
+            let e1 = if e + 1 < n { e + 1 } else { 0 };
+            let ax = *xs.get_unchecked(e);
+            let ay = *ys.get_unchecked(e);
+            let bx = *xs.get_unchecked(e1);
+            let by = *ys.get_unchecked(e1);
+            *xmin_p.add(e) = ax.min(bx);
+            *xmax_p.add(e) = ax.max(bx);
+            *ymin_p.add(e) = ay.min(by);
+            *ymax_p.add(e) = ay.max(by);
+        }
+        for e in n..n + 8 {
+            *xmin_p.add(e) = i32::MAX;
+            *xmax_p.add(e) = i32::MIN;
+            *ymin_p.add(e) = i32::MAX;
+            *ymax_p.add(e) = i32::MIN;
+        }
+        for e in 0..n - 2 {
+            let ex0 = *xmin_p.add(e);
+            let ex1 = *xmax_p.add(e);
+            let ey0 = *ymin_p.add(e);
+            let ey1 = *ymax_p.add(e);
+            let vex0 = _mm256_set1_epi32(ex0);
+            let vex1 = _mm256_set1_epi32(ex1);
+            let vey0 = _mm256_set1_epi32(ey0);
+            let vey1 = _mm256_set1_epi32(ey1);
+            let ax = *xs.get_unchecked(e) as i64;
+            let ay = *ys.get_unchecked(e) as i64;
+            let bx = *xs.get_unchecked(e + 1) as i64;
+            let by = *ys.get_unchecked(e + 1) as i64;
+            let f_end = if e == 0 { n - 1 } else { n };
+            let mut f = e + 2;
+            while f < f_end {
+                let fx0 = _mm256_loadu_si256(xmin_p.add(f) as *const __m256i);
+                let fx1 = _mm256_loadu_si256(xmax_p.add(f) as *const __m256i);
+                let fy0 = _mm256_loadu_si256(ymin_p.add(f) as *const __m256i);
+                let fy1 = _mm256_loadu_si256(ymax_p.add(f) as *const __m256i);
+                let sep = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpgt_epi32(vex0, fx1), _mm256_cmpgt_epi32(fx0, vex1)),
+                    _mm256_or_si256(_mm256_cmpgt_epi32(vey0, fy1), _mm256_cmpgt_epi32(fy0, vey1)),
+                );
+                let rem = (f_end - f).min(8);
+                let valid_mask = (1u32 << rem) - 1;
+                let mut hit_mask =
+                    (!(_mm256_movemask_ps(_mm256_castsi256_ps(sep)) as u32)) & valid_mask;
+                while hit_mask != 0 {
+                    let lane = hit_mask.trailing_zeros() as usize;
+                    hit_mask &= hit_mask - 1;
+                    let fi = f + lane;
+                    let f1 = if fi + 1 < n { fi + 1 } else { 0 };
+                    let cx = *xs.get_unchecked(fi) as i64;
+                    let cy = *ys.get_unchecked(fi) as i64;
+                    let dx = *xs.get_unchecked(f1) as i64;
+                    let dy = *ys.get_unchecked(f1) as i64;
+                    let hit = if SAFE64 {
+                        segments_intersect_no_bbox_safe64(ax, ay, bx, by, cx, cy, dx, dy)
+                    } else {
+                        segments_intersect_no_bbox(ax, ay, bx, by, cx, cy, dx, dy)
+                    };
+                    if hit {
+                        return 1;
+                    }
+                }
+                f += 8;
+            }
+        }
+    }
+    0
+}
+
+fn check_small_nonconvex_i32_scalar<const SAFE64: bool>(xs: &[i32], ys: &[i32]) -> i32 {
+    let n = xs.len();
+    let mut xmin = std::mem::MaybeUninit::<[i32; SMALL_SELF_INTERSECT_MAX]>::uninit();
+    let mut xmax = std::mem::MaybeUninit::<[i32; SMALL_SELF_INTERSECT_MAX]>::uninit();
+    let mut ymin = std::mem::MaybeUninit::<[i32; SMALL_SELF_INTERSECT_MAX]>::uninit();
+    let mut ymax = std::mem::MaybeUninit::<[i32; SMALL_SELF_INTERSECT_MAX]>::uninit();
+    let xmin_p = xmin.as_mut_ptr() as *mut i32;
+    let xmax_p = xmax.as_mut_ptr() as *mut i32;
+    let ymin_p = ymin.as_mut_ptr() as *mut i32;
+    let ymax_p = ymax.as_mut_ptr() as *mut i32;
+    unsafe {
+        for e in 0..n {
+            let e1 = if e + 1 < n { e + 1 } else { 0 };
+            let ax = *xs.get_unchecked(e);
+            let ay = *ys.get_unchecked(e);
+            let bx = *xs.get_unchecked(e1);
+            let by = *ys.get_unchecked(e1);
+            *xmin_p.add(e) = ax.min(bx);
+            *xmax_p.add(e) = ax.max(bx);
+            *ymin_p.add(e) = ay.min(by);
+            *ymax_p.add(e) = ay.max(by);
+        }
+        for e in 0..n - 2 {
+            let ex0 = *xmin_p.add(e);
+            let ex1 = *xmax_p.add(e);
+            let ey0 = *ymin_p.add(e);
+            let ey1 = *ymax_p.add(e);
+            let ax = *xs.get_unchecked(e) as i64;
+            let ay = *ys.get_unchecked(e) as i64;
+            let bx = *xs.get_unchecked(e + 1) as i64;
+            let by = *ys.get_unchecked(e + 1) as i64;
+            let f_end = if e == 0 { n - 1 } else { n };
+            for f in e + 2..f_end {
+                if ex0 <= *xmax_p.add(f)
+                    && *xmin_p.add(f) <= ex1
+                    && ey0 <= *ymax_p.add(f)
+                    && *ymin_p.add(f) <= ey1
+                {
+                    let f1 = if f + 1 < n { f + 1 } else { 0 };
+                    let cx = *xs.get_unchecked(f) as i64;
+                    let cy = *ys.get_unchecked(f) as i64;
+                    let dx = *xs.get_unchecked(f1) as i64;
+                    let dy = *ys.get_unchecked(f1) as i64;
+                    let hit = if SAFE64 {
+                        segments_intersect_no_bbox_safe64(ax, ay, bx, by, cx, cy, dx, dy)
+                    } else {
+                        segments_intersect_no_bbox(ax, ay, bx, by, cx, cy, dx, dy)
+                    };
+                    if hit {
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Fast self-intersection check for an already-cleaned `i32` ring with known bbox
+/// `(bx0, by0, bx1, by1)` and default budget (`-1`). Avoids `i64` copy, duplicate
+/// removal, redundant bbox scans, and stack zero-initialization.
+#[inline]
+fn check_clean_ring_i32_fast(
+    xs: &[i32],
+    ys: &[i32],
+    bx0: i32,
+    by0: i32,
+    bx1: i32,
+    by1: i32,
+) -> i32 {
+    let n = xs.len();
+    if n < 3 {
+        return 0;
+    }
+    if n == 3 {
+        return if orient(
+            xs[0] as i64,
+            ys[0] as i64,
+            xs[1] as i64,
+            ys[1] as i64,
+            xs[2] as i64,
+            ys[2] as i64,
+        ) == 0
+        {
+            1
+        } else {
+            0
+        };
+    }
+    if n == 4 {
+        return check_n3_n4_fast(
+            xs[0] as i64,
+            ys[0] as i64,
+            xs[1] as i64,
+            ys[1] as i64,
+            xs[2] as i64,
+            ys[2] as i64,
+            xs[3] as i64,
+            ys[3] as i64,
+        );
+    }
+    let safe64 = is_safe64_bbox(bx0 as i64, bx1 as i64, by0 as i64, by1 as i64);
+    let mut ax = unsafe { *xs.get_unchecked(0) } as i64;
+    let mut ay = unsafe { *ys.get_unchecked(0) } as i64;
+    let mut bx = unsafe { *xs.get_unchecked(1) } as i64;
+    let mut by = unsafe { *ys.get_unchecked(1) } as i64;
+    let x_last = unsafe { *xs.get_unchecked(n - 1) } as i64;
+    let y_last = unsafe { *ys.get_unchecked(n - 1) } as i64;
+    let mut prev_dir = (ax > x_last) || (ax == x_last && ay > y_last);
+    let mut all_pos = true;
+    let mut all_neg = true;
+    let mut reversals: u32 = 0;
+    for e in 0..n {
+        let c_idx = if e + 2 < n { e + 2 } else { e + 2 - n };
+        let cx = unsafe { *xs.get_unchecked(c_idx) } as i64;
+        let cy = unsafe { *ys.get_unchecked(c_idx) } as i64;
+        let o = if safe64 {
+            orient_safe64(ax, ay, bx, by, cx, cy)
+        } else {
+            orient(ax, ay, bx, by, cx, cy)
+        };
+        if adj_spike(ax, ay, bx, by, cx, cy, o) {
+            return 1;
+        }
+        all_pos &= o > 0;
+        all_neg &= o < 0;
+        let dir = (bx > ax) || (bx == ax && by > ay);
+        if dir != prev_dir {
+            reversals += 1;
+            prev_dir = dir;
+        }
+        ax = bx;
+        ay = by;
+        bx = cx;
+        by = cy;
+    }
+    if (all_pos || all_neg) && reversals == 2 {
+        return 0;
+    }
+    if n <= SMALL_SELF_INTERSECT_MAX {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            return unsafe {
+                if safe64 {
+                    check_small_nonconvex_i32_avx2::<true>(xs, ys)
+                } else {
+                    check_small_nonconvex_i32_avx2::<false>(xs, ys)
+                }
+            };
+        }
+        return if safe64 {
+            check_small_nonconvex_i32_scalar::<true>(xs, ys)
+        } else {
+            check_small_nonconvex_i32_scalar::<false>(xs, ys)
+        };
+    }
+    unsafe { osmk_ring_self_intersects_i32(xs.as_ptr(), ys.as_ptr(), n, -1) }
 }
 
 #[inline]
@@ -3318,14 +3853,22 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_tagged(
     }
 
     if budget < 0 && n <= SMALL_SELF_INTERSECT_MAX {
-        let mut xs_buf = [0i64; SMALL_SELF_INTERSECT_MAX];
-        let mut ys_buf = [0i64; SMALL_SELF_INTERSECT_MAX];
-        for i in 0..n {
-            xs_buf[i] = (xs_in[i] >> 1) as i64;
-            ys_buf[i] = (ys_in[i] >> 1) as i64;
-        }
-        if let Some(res) = check_ring_i64_small(&xs_buf[..n], &ys_buf[..n], budget) {
-            return res;
+        let mut xs_buf = std::mem::MaybeUninit::<[i64; SMALL_SELF_INTERSECT_MAX]>::uninit();
+        let mut ys_buf = std::mem::MaybeUninit::<[i64; SMALL_SELF_INTERSECT_MAX]>::uninit();
+        let xp = xs_buf.as_mut_ptr() as *mut i64;
+        let yp = ys_buf.as_mut_ptr() as *mut i64;
+        unsafe {
+            for i in 0..n {
+                *xp.add(i) = (*xs_in.get_unchecked(i) >> 1) as i64;
+                *yp.add(i) = (*ys_in.get_unchecked(i) >> 1) as i64;
+            }
+            if let Some(res) = check_ring_i64_small(
+                std::slice::from_raw_parts(xp, n),
+                std::slice::from_raw_parts(yp, n),
+                budget,
+            ) {
+                return res;
+            }
         }
     }
 
@@ -3409,55 +3952,61 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_i32(
     let xs_in = unsafe { std::slice::from_raw_parts(xs, n0) };
     let ys_in = unsafe { std::slice::from_raw_parts(ys, n0) };
     if n0 <= SMALL_SELF_INTERSECT_MAX + 1 {
-        let mut xs_buf = [0i64; SMALL_SELF_INTERSECT_MAX + 1];
-        let mut ys_buf = [0i64; SMALL_SELF_INTERSECT_MAX + 1];
+        let mut xs_buf = std::mem::MaybeUninit::<[i64; SMALL_SELF_INTERSECT_MAX + 1]>::uninit();
+        let mut ys_buf = std::mem::MaybeUninit::<[i64; SMALL_SELF_INTERSECT_MAX + 1]>::uninit();
+        let xp = xs_buf.as_mut_ptr() as *mut i64;
+        let yp = ys_buf.as_mut_ptr() as *mut i64;
         let mut n = 0usize;
         let mut xmin = i64::MAX;
         let mut xmax = i64::MIN;
         let mut ymin = i64::MAX;
         let mut ymax = i64::MIN;
-        for i in 0..n0 {
-            let x = xs_in[i] as i64;
-            let y = ys_in[i] as i64;
-            if n == 0 || xs_buf[n - 1] != x || ys_buf[n - 1] != y {
-                xs_buf[n] = x;
-                ys_buf[n] = y;
-                xmin = xmin.min(x);
-                xmax = xmax.max(x);
-                ymin = ymin.min(y);
-                ymax = ymax.max(y);
-                n += 1;
+        unsafe {
+            for i in 0..n0 {
+                let x = *xs_in.get_unchecked(i) as i64;
+                let y = *ys_in.get_unchecked(i) as i64;
+                if n == 0 || *xp.add(n - 1) != x || *yp.add(n - 1) != y {
+                    *xp.add(n) = x;
+                    *yp.add(n) = y;
+                    xmin = xmin.min(x);
+                    xmax = xmax.max(x);
+                    ymin = ymin.min(y);
+                    ymax = ymax.max(y);
+                    n += 1;
+                }
             }
-        }
-        while n > 1 && xs_buf[0] == xs_buf[n - 1] && ys_buf[0] == ys_buf[n - 1] {
-            n -= 1;
-        }
-        if let Some(res) = check_ring_i64_small(&xs_buf[..n], &ys_buf[..n], budget) {
-            return res;
-        }
-        let safe64 = is_safe64_bbox(xmin, xmax, ymin, ymax);
-        return SWEEP.with(|cell| {
-            let mut st = cell.borrow_mut();
-            st.edges.clear();
-            st.edges.reserve(n);
-            for e in 0..n - 1 {
+            while n > 1 && *xp == *xp.add(n - 1) && *yp == *yp.add(n - 1) {
+                n -= 1;
+            }
+            let xs_s = std::slice::from_raw_parts(xp, n);
+            let ys_s = std::slice::from_raw_parts(yp, n);
+            if let Some(res) = check_ring_i64_small(xs_s, ys_s, budget) {
+                return res;
+            }
+            let safe64 = is_safe64_bbox(xmin, xmax, ymin, ymax);
+            return SWEEP.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.edges.clear();
+                st.edges.reserve(n);
+                for e in 0..n - 1 {
+                    st.edges.push(make_sweep_edge(
+                        xs_s[e],
+                        ys_s[e],
+                        xs_s[e + 1],
+                        ys_s[e + 1],
+                        e,
+                    ));
+                }
                 st.edges.push(make_sweep_edge(
-                    xs_buf[e],
-                    ys_buf[e],
-                    xs_buf[e + 1],
-                    ys_buf[e + 1],
-                    e,
+                    xs_s[n - 1],
+                    ys_s[n - 1],
+                    xs_s[0],
+                    ys_s[0],
+                    n - 1,
                 ));
-            }
-            st.edges.push(make_sweep_edge(
-                xs_buf[n - 1],
-                ys_buf[n - 1],
-                xs_buf[0],
-                ys_buf[0],
-                n - 1,
-            ));
-            st.run_sweep_edges(n, budget, safe64)
-        });
+                st.run_sweep_edges(n, budget, safe64)
+            });
+        }
     }
     SWEEP.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -4930,18 +5479,14 @@ impl PolylabelState {
             vbest = _mm256_min_pd(vbest, d2);
         }
 
-        let mut best = [0.0f64; 4];
-        unsafe { _mm256_storeu_pd(best.as_mut_ptr(), vbest) };
+        let vsqrt = _mm256_sqrt_pd(vbest);
         let mut out = [0.0f64; 4];
+        unsafe { _mm256_storeu_pd(out.as_mut_ptr(), vsqrt) };
         for k in 0..4 {
-            let b = best[k];
-            out[k] = if b == 0.0 {
-                0.0
-            } else if ((inside_bits >> k) & 1) != 0 {
-                b.sqrt()
-            } else {
-                -b.sqrt()
-            };
+            let b = out[k];
+            if b != 0.0 && ((inside_bits >> k) & 1) == 0 {
+                out[k] = -b;
+            }
         }
         out
     }
@@ -5184,18 +5729,14 @@ impl PolylabelState {
             vbest = _mm256_min_pd(vbest, d2);
         }
 
-        let mut best = [0.0f64; 4];
-        unsafe { _mm256_storeu_pd(best.as_mut_ptr(), vbest) };
+        let vsqrt = _mm256_sqrt_pd(vbest);
         let mut out = [0.0f64; 4];
+        unsafe { _mm256_storeu_pd(out.as_mut_ptr(), vsqrt) };
         for k in 0..4 {
-            let b = best[k];
-            out[k] = if b == 0.0 {
-                0.0
-            } else if ((inside_bits >> k) & 1) != 0 {
-                b.sqrt()
-            } else {
-                -b.sqrt()
-            };
+            let b = out[k];
+            if b != 0.0 && ((inside_bits >> k) & 1) == 0 {
+                out[k] = -b;
+            }
         }
         out
     }
@@ -6826,7 +7367,7 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
                 let undecided = if !fill || n == 3 {
                     false
                 } else {
-                    let r = osmk_ring_self_intersects_i32(bx_s.as_ptr(), by_s.as_ptr(), n, -1);
+                    let r = check_clean_ring_i32_fast(&bx_s[..n], &by_s[..n], bx0, by0, bx1, by1);
                     if r == 1 {
                         return 0;
                     }

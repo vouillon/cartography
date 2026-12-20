@@ -15,6 +15,11 @@ extern intptr_t osmk_triangulate_polygon(
 
 extern intptr_t osmk_triangulate_drain(intptr_t *out_tagged, uintptr_t out_cap);
 
+extern intptr_t osmk_row_error_tagged(
+    const intptr_t *xs_tagged, const intptr_t *ys_tagged, uintptr_t n_verts,
+    const intptr_t *parts_tagged, uintptr_t n_parts_plus_1,
+    const intptr_t *polys_tagged, uintptr_t n_polys_plus_1);
+
 extern int32_t osmk_ring_self_intersects_tagged(
     const intptr_t *xs_tagged, const intptr_t *ys_tagged, uintptr_t n, int64_t budget);
 
@@ -229,6 +234,23 @@ intnat caml_osmg_triangulate_drain(value out_arr, intnat out_pos)
 value caml_osmg_triangulate_drain_byte(value out_arr, value out_pos)
 {
   return Val_long(caml_osmg_triangulate_drain(out_arr, Long_val(out_pos)));
+}
+
+intnat caml_osmg_row_error_tagged(value xs, value ys, value parts, value polys)
+{
+  mlsize_t n_verts = Wosize_val(xs);
+  mlsize_t n_parts = Wosize_val(parts);
+  mlsize_t n_polys = Wosize_val(polys);
+  if (Wosize_val(ys) != n_verts || n_parts < 2 || n_polys < 2) return 0;
+  return (intnat)osmk_row_error_tagged(
+      int_array_cptr(xs, 0), int_array_cptr(ys, 0), (uintptr_t)n_verts,
+      int_array_cptr(parts, 0), (uintptr_t)n_parts,
+      int_array_cptr(polys, 0), (uintptr_t)n_polys);
+}
+
+value caml_osmg_row_error_tagged_byte(value xs, value ys, value parts, value polys)
+{
+  return Val_long(caml_osmg_row_error_tagged(xs, ys, parts, polys));
 }
 
 /* ---- Predicates.ring_self_intersects ---- */

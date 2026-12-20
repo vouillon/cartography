@@ -156,7 +156,6 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
           selection = None;
         }
       in
-      let call = f args in
       let ab =
         {
           builders = [||];
@@ -402,10 +401,11 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
       in
       let emitter = { Logical.record = r; commit } in
       Expr.reset_record_out r;
+      let call = f args emitter in
       for i = 0 to n - 1 do
         cur_row := i;
         cur_rank := 0;
-        call i emitter
+        call i
       done;
       flush ();
       Array.iter clear_cache caches;

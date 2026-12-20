@@ -983,7 +983,7 @@ module Q : sig
     string ->
     Table.def ->
     Exprs.t ->
-    (Batch.t -> int -> Rows.t -> unit) ->
+    (Batch.t -> Rows.t -> int -> unit) ->
     t ->
     t
   (** Like {!flat_map}, but receives each input {!Batch.t} once so columns can

@@ -51,6 +51,11 @@ external rust_triangulate_drain_i32 :
   = "caml_osmg_triangulate_drain_i32_byte" "caml_osmg_triangulate_drain_i32"
 [@@noalloc]
 
+external row_error_tagged :
+  int array -> int array -> int array -> int array -> (int[@untagged])
+  = "caml_osmg_row_error_tagged_byte" "caml_osmg_row_error_tagged"
+[@@noalloc]
+
 external rust_triangulate_single_ring_i32_rel :
   Geom.int32s -> Geom.int32s -> int -> int -> Geom.int32s -> int -> int
   = "caml_osmg_triangulate_single_ring_i32_rel_byte"

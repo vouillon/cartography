@@ -507,7 +507,7 @@ let raw_edges_query base ~ways =
              E.Any Node_tags.node;
            ]
           @ List.map (fun c -> E.Any c) (Array.to_list blocked_cols)))
-       (fun b ->
+       (fun b out ->
          let lon_v = Slice.Int.of_slice (Batch.column b Nodes.lon) in
          let lat_v = Slice.Int.of_slice (Batch.column b Nodes.lat) in
          let hp_v =
@@ -520,7 +520,7 @@ let raw_edges_query base ~ways =
              blocked_cols
          in
          let np = Array.length bl_vs in
-         fun row out ->
+         fun row ->
            let loc = not (Slice.Int.is_null lon_v row) in
            let f = ref (if loc then 1 else 0) in
            let is_bar = not (Slice.is_null bn_c row) in
@@ -549,14 +549,14 @@ let raw_edges_query base ~ways =
          Agg.list Raw_flags.flags |> as_ "flags_list";
        ]
   |> Q.flat_map_batch "way_to_raw_edges" Raw_edge_out.def
-       [ nodes_col; lons_col; lats_col; flags_col ] (fun b ->
+       [ nodes_col; lons_col; lats_col; flags_col ] (fun b out ->
          let nodes_v = Slice.Int_list.of_slice (Batch.column b nodes_col) in
          let lons_v = Slice.Int_list.of_slice (Batch.column b lons_col) in
          let lats_v = Slice.Int_list.of_slice (Batch.column b lats_col) in
          let flags_v = Slice.Int_list.of_slice (Batch.column b flags_col) in
          let xs_buf = ref (Array.make 64 0)
          and ys_buf = ref (Array.make 64 0) in
-         fun row out ->
+         fun row ->
            let n0 = Slice.Int_list.row_start nodes_v row in
            let len = Slice.Int_list.row_end nodes_v row - n0 in
            let x0 = Slice.Int_list.row_start lons_v row in
@@ -696,7 +696,7 @@ let vertices_of_raw ~raw_edges =
          Raw_edges.dst_lon;
          Raw_edges.dst_lat;
          Raw_edges.dst_flags;
-       ] (fun b ->
+       ] (fun b out ->
          let sn_v = Slice.Int.of_slice (Batch.column b Raw_edges.source_node) in
          let tn_v = Slice.Int.of_slice (Batch.column b Raw_edges.target_node) in
          let sx_v = Slice.Int.of_slice (Batch.column b Raw_edges.src_lon) in
@@ -719,7 +719,7 @@ let vertices_of_raw ~raw_edges =
            done;
            Rows.commit out
          in
-         fun row out ->
+         fun row ->
            let sn = Slice.Int.get sn_v row and tn = Slice.Int.get tn_v row in
            emit out sn (Slice.Int.get sx_v row) (Slice.Int.get sy_v row)
              (Slice.Int.get sf_v row);

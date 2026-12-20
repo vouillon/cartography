@@ -91,3 +91,10 @@ val single_ring_i32 :
 
 val drain_i32 : out:Geom.int32s -> pos:int -> int
 (** Drains buffered triangles from {!single_ring_i32} into [out] at [pos]. *)
+
+val row_error_tagged :
+  int array -> int array -> int array -> int array -> int
+(** Triangulates a fill row (tagged [xs], [ys], [parts], [polygons]) in Rust
+    without allocating OCaml triangle arrays and returns its exact coverage
+    error [|got - want| + 2 * cw], or [-1] if any coordinate exceeds [i32] or
+    the error overflows OCaml [int]. *)

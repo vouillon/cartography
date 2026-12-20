@@ -610,7 +610,7 @@ let places (t : Build.tables) =
   let rows =
     Q.scan t.points
     |> Q.flat_map_batch ~at_most_one:true "place_label" Place_row.def
-         [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b ->
+         [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
            let osm_id_c = Batch.column b Pt.osm_id in
            let lon_c = Batch.column b Pt.lon in
            let lat_c = Batch.column b Pt.lat in
@@ -621,7 +621,7 @@ let places (t : Build.tables) =
            let k_natural = Slice.String_list_codes.find_code kc "natural" in
            let k_name = Slice.String_list_codes.find_code kc "name" in
            let k_int_name = Slice.String_list_codes.find_code kc "int_name" in
-           fun row out ->
+           fun row ->
              if
                (k_place >= 0 || k_natural >= 0)
                && (k_name >= 0 || k_int_name >= 0)
@@ -764,10 +764,10 @@ let places (t : Build.tables) =
          Isolation.lat;
        ]
   |> Q.flat_map_batch ~at_most_one:true "place_geom" Place_geom.def
-       [ u_lon; u_lat ] (fun b ->
+       [ u_lon; u_lat ] (fun b out ->
          let lon_c = Batch.column b u_lon and lat_c = Batch.column b u_lat in
          let lons_buf, lats_buf = Domain.DLS.get point_buf_key in
-         fun row out ->
+         fun row ->
            let lon = Slice.get lon_c row and lat = Slice.get lat_c row in
            Array.unsafe_set lons_buf 0 lon;
            Array.unsafe_set lats_buf 0 lat;
@@ -932,7 +932,7 @@ let areas (t : Build.tables) =
              P.polygons;
              P.tag_keys;
              P.tag_values;
-           ] (fun b ->
+           ] (fun b out ->
              let cls_c = Batch.column b area_cls in
              let osm_type_c = Batch.column b P.osm_type in
              let osm_id_c = Batch.column b P.osm_id in
@@ -950,7 +950,7 @@ let areas (t : Build.tables) =
              let text_of =
                Label_style.compile_text ~lang:None ~keys:kc ~values:vc
              in
-             fun row out ->
+             fun row ->
                let cls = Slice.get cls_c row in
                match text_of ~cls row with
                | None -> ()
@@ -985,7 +985,7 @@ let areas (t : Build.tables) =
              P.polygons;
              P.tag_keys;
              P.tag_values;
-           ] (fun b ->
+           ] (fun b out ->
              let osm_type_c = Batch.column b P.osm_type in
              let osm_id_c = Batch.column b P.osm_id in
              let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
@@ -1004,7 +1004,7 @@ let areas (t : Build.tables) =
              let text_of =
                Label_style.compile_text ~lang:None ~keys:kc ~values:vc
              in
-             fun row out ->
+             fun row ->
                if k_name >= 0 then
                  let k0 = Slice.String_list_codes.row_start kc row
                  and k1 = Slice.String_list_codes.row_end kc row in
@@ -1093,7 +1093,7 @@ let label_ways (t : Build.tables) =
            M.first_node;
            M.last_node;
            M.complete;
-         ] (fun b ->
+         ] (fun b out ->
            let osm_id_v = Slice.Int.of_slice (Batch.column b M.osm_id) in
            let kc =
              Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
@@ -1135,7 +1135,7 @@ let label_ways (t : Build.tables) =
              Record.set_bool o Way.complete (Slice.Bool.get complete_v row);
              Rows.commit out
            in
-           fun row out ->
+           fun row ->
              if k_name >= 0 || k_ref >= 0 then begin
                let k0 = Slice.String_list_codes.row_start kc row
                and k1 = Slice.String_list_codes.row_end kc row in
@@ -1200,7 +1200,7 @@ let chains ways places =
   let emit_line_label ~id_col ~cls_col ~text_col ~lons_col ~lats_col q =
     q
     |> Q.flat_map_batch ~at_most_one:true "chain_label" Label.def
-         [ id_col; cls_col; text_col; lons_col; lats_col ] (fun b ->
+         [ id_col; cls_col; text_col; lons_col; lats_col ] (fun b out ->
            let id_c = Batch.column b id_col in
            let cls_c = Batch.column b cls_col in
            let text_c = Batch.column b text_col in
@@ -1208,7 +1208,7 @@ let chains ways places =
            let lats_c = Batch.column b lats_col in
            let lons_v = Slice.Int_list.of_slice lons_c in
            let lats_v = Slice.Int_list.of_slice lats_c in
-           fun row out ->
+           fun row ->
              let cls = Slice.get cls_c row in
              let c = Label_style.classes.(cls) in
              let len_m = length_lon_lat_slice lons_v lats_v row *. unit_m in
@@ -1418,7 +1418,7 @@ let polygon_labels_direct (t : Build.tables) cls_ba flg_ba =
            P.polygons;
            P.tag_keys;
            P.tag_values;
-         ] (fun b ->
+         ] (fun b out ->
            let meta_v = Slice.Int.of_slice (Batch.column b meta_col) in
            let osm_type_c = Batch.column b P.osm_type
            and osm_id_c = Batch.column b P.osm_id in
@@ -1435,7 +1435,7 @@ let polygon_labels_direct (t : Build.tables) cls_ba flg_ba =
            let text_of =
              Label_style.compile_text ~lang:None ~keys:kc ~values:vc
            in
-           fun row out ->
+           fun row ->
              let m = Slice.Int.get meta_v row in
              let slot = m land 0x0f in
              if slot <> 0 then begin
@@ -1492,7 +1492,7 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
   let nodes =
     Q.scan t.points
     |> Q.flat_map_batch ~at_most_one:true "fixed_pt_label" Label.def
-         [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b ->
+         [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
            let osm_id_c = Batch.column b Pt.osm_id
            and lon_c = Batch.column b Pt.lon
            and lat_c = Batch.column b Pt.lat in
@@ -1510,7 +1510,7 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
            let text_of =
              Label_style.compile_text ~lang:None ~keys:kc ~values:vc
            in
-           fun row out ->
+           fun row ->
              let k0 = Slice.String_list_codes.row_start kc row
              and k1 = Slice.String_list_codes.row_end kc row in
              let v0 = Slice.String_list_codes.row_start vc row in
@@ -1555,7 +1555,7 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
              P.polygons;
              P.tag_keys;
              P.tag_values;
-           ] (fun b ->
+           ] (fun b out ->
              let osm_type_c = Batch.column b P.osm_type
              and osm_id_c = Batch.column b P.osm_id in
              let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
@@ -1579,7 +1579,7 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
              let text_of =
                Label_style.compile_text ~lang:None ~keys:kc ~values:vc
              in
-             fun row out ->
+             fun row ->
                if k_hn >= 0 then
                  match text_of ~cls:housenumber_cls row with
                  | None -> ()
@@ -1993,14 +1993,14 @@ let query ?where ?(also = []) labels (tr : Tiers.tier) =
   in
   q
   |> Q.flat_map_batch ~ordinal:"piece" "label_pieces" Tier_label.def
-         [ Label.cls; Label.text; Label.lons; Label.lats ] (fun b ->
+         [ Label.cls; Label.text; Label.lons; Label.lats ] (fun b out ->
            let cls_v = Slice.Int.of_slice (Batch.column b Label.cls) in
            let text_c = Batch.column b Label.text in
            let lons_c = Batch.column b Label.lons in
            let lats_c = Batch.column b Label.lats in
            let lons_v = Slice.Int_list.of_slice lons_c
            and lats_v = Slice.Int_list.of_slice lats_c in
-           fun row out ->
+           fun row ->
              let cls = Slice.Int.get cls_v row in
              (* The key of the label chunks' order: the tier tables' (Tiers.box_key, a
                 Hilbert curve in Web Mercator), of the box of the label's points. *)

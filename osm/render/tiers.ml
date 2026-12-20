@@ -205,11 +205,11 @@ let areas ?keep table ~keys ~values ~osm_type ~osm_id ~lons ~lats ~rings
   let keep = match keep with Some f -> f | None -> fun c -> c >= 0 in
   Q.scan table
   |> Q.flat_map_batch ~at_most_one:true "classify_area" Cls_out.def
-       [ keys; values ] (fun b ->
+       [ keys; values ] (fun b out ->
          let kc = Slice.String_list_codes.of_slice (Batch.column b keys) in
          let vc = Slice.String_list_codes.of_slice (Batch.column b values) in
          let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
-         fun row out ->
+         fun row ->
            let c = classify row in
            if keep c then Rows.add out (fun o -> Record.set o Cls_out.cls c))
   |> common ~cls:Cls_out.cls ~bucket:(E.int 0) ~osm_type ~osm_id
@@ -261,7 +261,7 @@ let raw_lines ?route_flags ?tier (module M : F.LINES) table =
   |> Q.flat_map_batch
        ~at_most_one:(Option.is_none route_flags)
        "classify_line" Raw_line_out.def
-       [ M.osm_id; M.tag_keys; M.tag_values ] (fun b ->
+       [ M.osm_id; M.tag_keys; M.tag_values ] (fun b out ->
          let osm_id_c = Batch.column b M.osm_id in
          let kc =
            Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
@@ -270,7 +270,7 @@ let raw_lines ?route_flags ?tier (module M : F.LINES) table =
            Slice.String_list_codes.of_slice (Batch.column b M.tag_values)
          in
          let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
-         fun row out ->
+         fun row ->
            let c = classify row in
            if c >= 0 then begin
              let oid = Slice.get osm_id_c row in
@@ -345,7 +345,7 @@ let joined ?tier table =
            J.max_lon;
            J.max_lat;
            J.hilbert;
-         ] (fun b ->
+         ] (fun b out ->
            let osm_id_c = Batch.column b J.osm_id in
            let cls_c = Batch.column b J.cls in
            let bucket_c = Batch.column b J.bucket in
@@ -358,7 +358,7 @@ let joined ?tier table =
            let max_lon_c = Batch.column b J.max_lon in
            let max_lat_c = Batch.column b J.max_lat in
            let hilbert_c = Batch.column b J.hilbert in
-           fun row out ->
+           fun row ->
              let emit ~osm_id ~lons ~lats (x0, y0, x1, y1) hilbert =
                Rows.add out (fun o ->
                    Record.set o Run.osm_id osm_id;
@@ -489,7 +489,7 @@ let materialize_coarse_polygons db (t : Build.tables) (tiers : tier array) =
         | None ->
             Q.scan t.polygons
             |> Q.flat_map_batch ~at_most_one:true "classify_coarse_area"
-                 Cls_out.def [ P.tag_keys; P.tag_values ] (fun b ->
+                 Cls_out.def [ P.tag_keys; P.tag_values ] (fun b out ->
                    let kc =
                      Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
                    in
@@ -500,7 +500,7 @@ let materialize_coarse_polygons db (t : Build.tables) (tiers : tier array) =
                    let classify =
                      Style.compile_classifier Area ~keys:kc ~values:vc
                    in
-                   fun row out ->
+                   fun row ->
                      let c = classify row in
                      if keep c then
                        Rows.add out (fun o -> Record.set o Cls_out.cls c))
@@ -1261,7 +1261,33 @@ let simplify_polygon ?on_grid ?on_clean_grid (t : topo_stats) ~cls ~tolerance xs
               let lon, lat = Array.unsafe_get rings1 0 in
               let gx, gy = to_grid lon lat in
               let n = Array.length gx in
-              if Topology.is_clean_ring gx gy then
+              if
+                n = 4
+                &&
+                let x0 = Array.unsafe_get gx 0 and y0 = Array.unsafe_get gy 0 in
+                let x1 = Array.unsafe_get gx 1 and y1 = Array.unsafe_get gy 1 in
+                let x2 = Array.unsafe_get gx 2 and y2 = Array.unsafe_get gy 2 in
+                let x3 = Array.unsafe_get gx 3 and y3 = Array.unsafe_get gy 3 in
+                let dx0 = x1 - x0 and dy0 = y1 - y0 in
+                let dx1 = x2 - x1 and dy1 = y2 - y1 in
+                let dx2 = x3 - x2 and dy2 = y3 - y2 in
+                let dx3 = x0 - x3 and dy3 = y0 - y3 in
+                let lim = 1_000_000_000 in
+                abs dx0 < lim && abs dy0 < lim && abs dx1 < lim && abs dy1 < lim
+                && abs dx2 < lim && abs dy2 < lim && abs dx3 < lim
+                && abs dy3 < lim
+                &&
+                let c0 = (dx0 * dy1) - (dy0 * dx1)
+                and c1 = (dx1 * dy2) - (dy1 * dx2)
+                and c2 = (dx2 * dy3) - (dy2 * dx3)
+                and c3 = (dx3 * dy0) - (dy3 * dx0) in
+                (c0 > 0 && c1 > 0 && c2 > 0 && c3 > 0)
+                || (c0 < 0 && c1 < 0 && c2 < 0 && c3 < 0)
+              then begin
+                (match on_clean_grid with Some cb -> cb gx gy | None -> ());
+                true
+              end
+              else if Topology.is_clean_ring gx gy then
                 if
                   n >= 3
                   && ring_area2 gx gy 0 n <> 0
@@ -2642,11 +2668,11 @@ let snap_full g (st : snap_stats) ~cls
           st.vertices_removed.(cls) <- st.vertices_removed.(cls) + (n_pts - n);
           Some
             {
-              shape = (true, kx, ky, [| 0; n |], [| 0; 1 |]);
+              shape = (true, kx, ky, [| 0; n |], snap_arr_01);
               src_x = [||];
               src_y = [||];
-              flagged = [| false |];
-              whole_src = [| None |];
+              flagged = snap_arr_false;
+              whole_src = snap_arr_none;
             }
       | None ->
           st.rings.(cls) <- st.rings.(cls) + 1;
@@ -2654,11 +2680,11 @@ let snap_full g (st : snap_stats) ~cls
           st.undecided.(cls) <- st.undecided.(cls) + 1;
           Some
             {
-              shape = (true, kx, ky, [| 0; n |], [| 0; 1 |]);
+              shape = (true, kx, ky, [| 0; n |], snap_arr_01);
               src_x = [||];
               src_y = [||];
-              flagged = [| false |];
-              whole_src = [| None |];
+              flagged = snap_arr_false;
+              whole_src = snap_arr_none;
             }
       | Some true -> snap_full_general st ~cls ~fill shape gx gy
   end
@@ -2742,6 +2768,12 @@ let row_error ((_, xs, ys, parts, polygons) : shape) tris =
 let row_tris ((_, xs, ys, parts, polygons) : shape) fallback =
   if Array.length fallback > 0 then fallback
   else Build.triangles_arrays xs ys parts polygons
+
+let row_error_fast ((_, xs, ys, parts, polygons) as shape : shape) fallback =
+  if Array.length fallback > 0 then row_error shape fallback
+  else
+    let e = Spatial_geom.Triangulate.row_error_tagged xs ys parts polygons in
+    if e >= 0 then e else row_error shape (row_tris shape fallback)
 
 (* The triangles of a row whose polygon [p] has the source [src p] ({!fallback_polygon};
    [None]: earcut on the grid points, as the chunk builder does), or [[||]] when no
@@ -3017,8 +3049,7 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
                     let t0 = now_ns () in
                     let err =
                       List.fold_left
-                        (fun e (piece, t) ->
-                          e + row_error piece (row_tris piece t))
+                        (fun e (piece, t) -> e + row_error_fast piece t)
                         0 rows
                     in
                     let r =
@@ -3029,8 +3060,7 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
                            kept; the pieces have been counted). *)
                         let wt = whole ~st:(new_snap_stats ()) () in
                         let _, xs, _, _, _ = shape in
-                        if row_error shape (row_tris shape wt) >= err then
-                          (rows, true)
+                        if row_error_fast shape wt >= err then (rows, true)
                         else if Array.length xs > Map_chunk.max_u16_points then begin
                           st.kept_whole_too_big.(cls) <-
                             st.kept_whole_too_big.(cls) + 1;
@@ -3333,7 +3363,7 @@ let transformed ?grid stats tier q =
          max_lon_col;
          max_lat_col;
        ]
-       (fun b ->
+       (fun b out ->
          let cls_v = Slice.Int.of_slice (Batch.column b cls_col) in
          let closed_v = Slice.Bool.of_slice (Batch.column b closed_col) in
          let lons_c = Batch.column b (in_col "lons") in
@@ -3395,7 +3425,7 @@ let transformed ?grid stats tier q =
                    Float.max w h <. drop_m
            else false
          in
-         fun row out ->
+         fun row ->
            let cls = Slice.Int.get cls_v row in
            let closed = Slice.Bool.get closed_v row in
            let l0 = Slice.Int_list.row_start lons_v row

@@ -111,14 +111,14 @@ let ways base ~shapes =
   |> Q.filter (col "significant")
   |> Q.join ~on:[ (Way_tags.way, Way_shapes.way) ] (Q.scan shapes)
   |> Q.flat_map_batch ~at_most_one:true "way_kind" Way_kind_out.def
-       [ tag_keys; tag_values; Way_shapes.closed ] (fun b ->
+       [ tag_keys; tag_values; Way_shapes.closed ] (fun b out ->
          let kc = Slice.String_list_codes.of_slice (Batch.column b tag_keys) in
          let vc =
            Slice.String_list_codes.of_slice (Batch.column b tag_values)
          in
          let closed_c = Batch.column b Way_shapes.closed in
          let kind_of = Rules.compile_way_kind ~keys:kc ~values:vc in
-         fun row out ->
+         fun row ->
            let k = kind_of row ~closed:(Slice.get closed_c row) in
            let o = Rows.record out in
            Record.set_string o Way_kind_out.kind k;

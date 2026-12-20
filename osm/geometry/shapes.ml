@@ -105,7 +105,7 @@ let rev_in_place a n =
 let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
   q
   |> Q.flat_map_batch ~at_most_one:true "assemble_way" Assembled.def
-       [ first_node; last_node; lons; lats; complete ] (fun b ->
+       [ first_node; last_node; lons; lats; complete ] (fun b out ->
          let first_v = Slice.Int.of_slice (Batch.column b first_node) in
          let last_v = Slice.Int.of_slice (Batch.column b last_node) in
          let lons_v = Slice.Int_list.of_slice (Batch.column b lons) in
@@ -123,7 +123,7 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
            Record.set_bool o Assembled.complete complete;
            Record.set_string o Assembled.diagnostics diag
          in
-         fun row out ->
+         fun row ->
            let o = Rows.record out in
            if
              Slice.Bool.is_null complete_v row
@@ -234,7 +234,7 @@ end
 
 let with_bbox ~lons ~lats q =
   q
-  |> Q.flat_map_batch ~at_most_one:true "bbox" Bbox.def [ lons; lats ] (fun b ->
+  |> Q.flat_map_batch ~at_most_one:true "bbox" Bbox.def [ lons; lats ] (fun b out ->
       let lons_c = Batch.column b lons and lats_c = Batch.column b lats in
       let lons_v = Slice.Int_list.of_slice lons_c
       and lats_v = Slice.Int_list.of_slice lats_c in
@@ -278,7 +278,7 @@ let with_bbox ~lons ~lats q =
               out_mx := !mx;
               true
       in
-      fun row out ->
+      fun row ->
         let o = Rows.record out in
         let has_x = row_min_max lons_c lons_v lons_e row x0 x1 in
         let has_y = row_min_max lats_c lats_v lats_e row y0 y1 in
