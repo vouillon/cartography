@@ -1045,13 +1045,23 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
      a full budget buffered before spilling began), it is split into several sub-runs
      sorted concurrently so worker domains do not sit idle behind a single huge sort. *)
   let launch_run cs reserved =
+    let total_rows =
+      Array.fold_left (fun acc cols -> acc + Store.columns_length cols) 0 cs
+    in
+    let total_bytes =
+      Array.fold_left (fun acc cols -> acc + Store.columns_bytes cols) 0 cs
+    in
+    let avg_row = max 1 (total_bytes / max 1 total_rows) in
+    let disk_batch =
+      max batch_size (min 65_536 (Store.disk_chunk_bytes / avg_row))
+    in
     let task =
       Engine_pool.Pool.async (fun () ->
           let run = Store.create ~first_keys:keys scratch types in
           Fun.protect
             ~finally:(fun () -> Scratch.release scratch reserved)
             (fun () ->
-              emit_sorted ~batch_size cs (permutation cs keys)
+              emit_sorted ~batch_size:disk_batch cs (permutation cs keys)
                 (Store.add_to_disk_destroy run);
               ignore (Store.chunk_count run : int);
               run))

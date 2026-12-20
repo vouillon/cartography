@@ -61,7 +61,7 @@ let bytes batches =
     (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns)
     0 batches
 
-let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
+let sink_with_release ~scratch ~keys ~columns ~make (sink : Sink.t) =
   if List.is_empty keys then invalid_arg "Chunked.sink: no key";
   let chunk_rows = Settings.chunk_rows () in
   let first = ref None in
@@ -70,6 +70,8 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
   let one_run = ref 0 in
   let in_flight = Queue.create () in
   let in_flight_bytes = ref 0 in
+  (* Once dictionaries differ: one instance on the calling domain. *)
+  let sequential = ref None in
   (* Single cleanup callback for the operator (avoids leaking one closure per chunk). *)
   Scratch.on_cleanup scratch (fun () ->
       while not (Queue.is_empty in_flight) do
@@ -79,9 +81,12 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
           try snd (Pool.await p : Batch.t list * int) with _ -> 0
         in
         Scratch.release scratch (n + ob)
-      done);
-  (* Once dictionaries differ: one instance on the calling domain. *)
-  let sequential = ref None in
+      done;
+      match !sequential with
+      | Some (_, rel) ->
+          sequential := None;
+          rel ()
+      | None -> ());
   let downstream = { sink with finish = ignore } in
   let drain_one () =
     let p, n = Queue.pop in_flight in
@@ -109,12 +114,16 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
       let task =
         Pool.async_urgent (fun () ->
             let out = ref [] in
-            let op =
+            let op, rel =
               make ~prime:None
-                { Sink.push = (fun b -> out := b :: !out); finish = ignore }
+                {
+                  Sink.push = (fun b -> out := Keys.compact b :: !out);
+                  finish = ignore;
+                }
             in
-            List.iter op.Sink.push chunk;
-            op.finish ();
+            Fun.protect ~finally:rel (fun () ->
+                List.iter op.Sink.push chunk;
+                op.finish ());
             let res = List.rev !out in
             let ob = bytes res in
             if ob > 0 then
@@ -145,15 +154,15 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
   in
   let go_sequential batches =
     drain_all ();
-    let op = make ~prime:!first downstream in
-    sequential := Some op;
+    let op, rel = make ~prime:!first downstream in
+    sequential := Some (op, rel);
     List.iter op.push batches
   in
   let push (b : Batch.t) =
     let b = Keys.compact b in
     if length b > 0 then
       match !sequential with
-      | Some op -> op.push b
+      | Some (op, _) -> op.push b
       | None -> (
           if Option.is_none !first then first := Some b;
           pending := b :: !pending;
@@ -176,7 +185,9 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
   in
   let finish () =
     (match !sequential with
-    | Some op -> op.finish ()
+    | Some (op, rel) ->
+        sequential := None;
+        Fun.protect ~finally:rel (fun () -> op.finish ())
     | None ->
         submit (List.rev !pending);
         pending := [];
@@ -184,3 +195,8 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
     sink.finish ()
   in
   { Sink.push; finish }
+
+let sink ~scratch ~keys ~columns ~make sink =
+  sink_with_release ~scratch ~keys ~columns
+    ~make:(fun ~prime s -> (make ~prime s, ignore))
+    sink

@@ -1576,9 +1576,9 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
   (* On multiple domains, buffer a macro-batch of probe batches and run key partitioning,
      row scattering, per-partition builder appends, and probe spills in parallel across
      domains while keeping exact ascending sequence order in every partition. *)
-  let macro_target_rows = d * 65_536 in
+  let macro_target_rows = d * 262_144 in
   let macro_target_bytes =
-    max (1 lsl 20) (min (max (32 lsl 20) (d * (4 lsl 20))) (budget / 16))
+    max (1 lsl 20) (min (max (64 lsl 20) (d * (8 lsl 20))) (budget / 16))
   in
   let macro_buf = ref [] and macro_rows = ref 0 and macro_bytes = ref 0 in
   let flush_macro () =
@@ -1677,7 +1677,16 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
               Array.unsafe_set pending_rows p nr;
               if nr >= probe_flush_rows then flush p
             end
-          done)
+          done);
+      (* Destroy the temporary sequence-number Bigarrays allocated for this macro-batch
+         (all values were copied into per-partition builders above). *)
+      for bi = 0 to nb - 1 do
+        let cols = Array.unsafe_get item_cols bi in
+        let last_c = Array.length cols - 1 in
+        if last_c >= 0 then
+          match Array.unsafe_get cols last_c with
+          | Column.Any c -> Column.try_destroy c
+      done
     end
   in
   let seq = ref 0 in
@@ -1774,15 +1783,15 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
     in
     let total_out_bytes = Atomic.make 0 in
     let width = Array.length left_types in
-    (* Size per-partition output chunks to match [Sort_op.merge_runs]'s up-to-256 fan-in
-       so final merges stay single-pass whenever memory permits while keeping <= 1 boundary
-       chunk per active run within the budget. *)
+    (* Size per-partition output chunks to match [Sort_op.merge_runs]'s [default_fan_in]
+       ([budget / (4 * (d + 1) * avg_chunk_bytes)]) so final merges stay single-pass
+       whenever memory permits while keeping <= 1 boundary chunk per active run in budget. *)
     let out_chunk_bytes =
       if parts <= 1 then Store.disk_chunk_bytes
       else
         let merge_fan_in = min parts max_parts in
         min Store.disk_chunk_bytes
-          (max (128 lsl 10) (budget / (2 * (d + 1) * merge_fan_in)))
+          (max (128 lsl 10) (budget / (4 * (d + 1) * merge_fan_in)))
     in
     let conc_lock = Mutex.create ()
     and conc_cond = Condition.create ()
@@ -1871,23 +1880,52 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                       0 right
                   in
                   Scratch.force ~site:"lookup partition" scratch bytes;
-                  let out_buf = ref [] and out_bytes = ref 0 in
+                  let out_buf = ref []
+                  and out_bytes = ref 0
+                  and owned_probes = ref [] in
+                  let destroy_cols (cs : Column.any array) =
+                    Array.iter
+                      (fun (Column.Any c) -> Column.try_destroy c)
+                      cs
+                  in
                   let flush_out () =
+                    let ops = !owned_probes in
+                    owned_probes := [];
                     if not (List.is_empty !out_buf) then begin
+                      let batches = List.rev !out_buf in
                       let multi =
-                        match !out_buf with _ :: _ :: _ -> true | _ -> false
+                        match batches with _ :: _ :: _ -> true | _ -> false
                       in
-                      let chunk = concat_chunks out_types (List.rev !out_buf) in
+                      let chunk = concat_chunks out_types batches in
                       let cb = Store.columns_bytes chunk in
                       ignore (Atomic.fetch_and_add total_out_bytes cb : int);
                       out_buf := [];
                       out_bytes := 0;
-                      if Budget.available () < join_headroom then
-                        if multi then
-                          Store.add_to_disk_destroy outputs.(p) chunk
-                        else Store.add_to_disk outputs.(p) chunk
-                      else Store.add_columns outputs.(p) chunk
+                      let spill_now = Budget.available () < join_headroom in
+                      if spill_now then begin
+                        if multi then begin
+                          Store.add_to_disk_destroy outputs.(p) chunk;
+                          List.iter destroy_cols ops
+                        end
+                        else begin
+                          Store.add_to_disk outputs.(p) chunk;
+                          (* Destroy freshly gathered right columns + disk-decoded probes. *)
+                          (match kind with
+                          | Logical.Inner | Logical.Left ->
+                              for j = width to Array.length chunk - 2 do
+                                match Array.unsafe_get chunk j with
+                                | Column.Any c -> Column.try_destroy c
+                              done
+                          | Logical.Semi | Logical.Anti -> ());
+                          List.iter destroy_cols ops
+                        end
+                      end
+                      else begin
+                        Store.add_columns outputs.(p) chunk;
+                        if multi then List.iter destroy_cols ops
+                      end
                     end
+                    else List.iter destroy_cols ops
                   in
                   let prep = lookup_prepare kind right_key right in
                   Fun.protect
@@ -1922,14 +1960,21 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
                             finish = ignore;
                           }
                       in
-                      (if parts > 1 then Store.iter_seq else Store.iter)
-                        probes.(p) (fun cols ->
-                          join.push
-                            {
-                              Batch.length = Store.columns_length cols;
-                              columns = cols;
-                              selection = None;
-                            });
+                      let n_probe_chunks = Store.chunk_count probes.(p) in
+                      let last_probe_advised = ref 0 in
+                      for ci = 0 to n_probe_chunks - 1 do
+                        let is_disk = not (Store.resident probes.(p) ci) in
+                        let cols = Store.read probes.(p) ci in
+                        if is_disk then owned_probes := cols :: !owned_probes;
+                        join.push
+                          {
+                            Batch.length = Store.columns_length cols;
+                            columns = cols;
+                            selection = None;
+                          };
+                        if ci > 0 then
+                          Store.advise_before probes.(p) ci last_probe_advised
+                      done;
                       flush_out ();
                       Store.free probes.(p));
                   if Budget.available () < join_headroom then

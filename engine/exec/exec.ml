@@ -851,12 +851,74 @@ and run_pipeline ctx p sink =
             ~make_after_preds:(stage_chain ~batch_size:ctx.batch_size rest_stages)
             table columns make feed
       | Plan source -> (
-          let s, abort = ordered_tasks ~scratch:ctx.scratch make feed in
-          try run_ctx ctx source s
-          with e ->
-            let bt = Printexc.get_raw_backtrace () in
-            abort ();
-            Printexc.raise_with_backtrace e bt)
+          match peel_chunked source with
+          | Some (base_c, ops_rev) -> (
+              (* Fuse the downstream join/compute stages directly into the [Chunked.sink]
+                 worker tasks, eliminating an entire [ordered_tasks] intermediate queue,
+                 compaction pass, and coordinator round-trip (e.g., assemble [ways],
+                 [points], [relations]). *)
+              let batch_size = ctx.batch_size in
+              let ops = List.rev_map fst ops_rev in
+              let has_extra_window =
+                List.exists (function Physical.Window _ -> true | _ -> false) ops
+              in
+              match base_c with
+              | C_group { keys; aggs; input } ->
+                  let columns =
+                    keys
+                    @ List.concat_map
+                        (fun (Rexpr.Any_agg a) ->
+                          match a with
+                          | Rexpr.Min _ | Rexpr.Max _ | Rexpr.First _
+                          | Rexpr.Last _ | Rexpr.List _ ->
+                              Rexpr.agg_inputs a
+                          | _ -> [])
+                        (Array.to_list aggs)
+                  in
+                  let make_fused ~prime s =
+                    let st_sink, rel = make s in
+                    let op_sink = chain ~batch_size ops st_sink in
+                    ( Group_op.group_by ~scratch:ctx.scratch ?prime ~batch_size
+                        input.schema keys aggs op_sink,
+                      rel )
+                  in
+                  run_ctx ctx input
+                    (Chunked.sink_with_release ~scratch:ctx.scratch ~keys
+                       ~columns ~make:make_fused feed)
+              | C_window { within; funcs; input } ->
+                  let columns =
+                    if has_extra_window then
+                      within
+                      @ List.filter_map
+                          (fun i ->
+                            if has_string_ty input.schema.(i).Schema.ty then
+                              Some i
+                            else None)
+                          (List.init (Array.length input.schema) Fun.id)
+                    else
+                      within
+                      @ List.concat_map
+                          (fun (Rexpr.Any_win w) ->
+                            match w with
+                            | Rexpr.Lag _ | Rexpr.Lead _ -> Rexpr.win_inputs w
+                            | _ -> [])
+                          (Array.to_list funcs)
+                  in
+                  let make_fused ~prime:_ s =
+                    let st_sink, rel = make s in
+                    let op_sink = chain ~batch_size ops st_sink in
+                    (Window_op.window within funcs op_sink, rel)
+                  in
+                  run_ctx ctx input
+                    (Chunked.sink_with_release ~scratch:ctx.scratch ~keys:within
+                       ~columns ~make:make_fused feed))
+          | None -> (
+              let s, abort = ordered_tasks ~scratch:ctx.scratch make feed in
+              try run_ctx ctx source s
+              with e ->
+                let bt = Printexc.get_raw_backtrace () in
+                abort ();
+                Printexc.raise_with_backtrace e bt))
       | Partitioned (join, store) when List.is_empty stages ->
           lookup_partitioned ctx join store feed
       | Partitioned (join, store) -> (

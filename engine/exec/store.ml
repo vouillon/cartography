@@ -485,7 +485,7 @@ let read_columns t i positions =
 let advise_before t chunk last_byte =
   if chunk > 0 then
     match t.disk with
-    | Some d when d.bytes >= 64 lsl 20 && chunk <= d.count -> (
+    | Some d when d.bytes >= 8 lsl 20 && chunk <= d.count -> (
         match d.words with
         | Some w ->
             let meta = Array.unsafe_get d.chunks_arr (chunk - 1) in
@@ -496,7 +496,7 @@ let advise_before t chunk last_byte =
                 + Array.unsafe_get meta.word_lens (k - 1))
                 lsl 3
               in
-              if end_byte - !last_byte >= 16 lsl 20 then begin
+              if end_byte - !last_byte >= 8 lsl 20 then begin
                 let len = end_byte - !last_byte in
                 Engine_buffer.madvise_dontneed w !last_byte len;
                 Engine_buffer.fadvise_dontneed_path d.path !last_byte len;
@@ -526,11 +526,11 @@ let iter_impl ~parallel t f =
       in
       let advise_done =
         match t.disk with
-        | Some d when d.bytes >= 64 lsl 20 -> (
+        | Some d when d.bytes >= 8 lsl 20 -> (
             match d.words with
             | Some w ->
                 let last_byte = ref 0 in
-                let step = 16 lsl 20 in
+                let step = 8 lsl 20 in
                 fun i ->
                   let meta = Array.unsafe_get d.chunks_arr i in
                   let k = Array.length meta.offsets in

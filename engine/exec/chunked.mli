@@ -29,3 +29,14 @@ val sink :
     operator copies into builders sharing the column's dictionary (keys,
     arguments of [min], [max], [first], [last], [list], [lag], [lead]): those
     checked for dictionaries. *)
+
+val sink_with_release :
+  scratch:Scratch.t ->
+  keys:int list ->
+  columns:int list ->
+  make:(prime:Batch.t option -> Sink.t -> Sink.t * (unit -> unit)) ->
+  Sink.t ->
+  Sink.t
+(** Like {!sink}, except [make] also returns a cleanup thunk invoked when each
+    worker task (or sequential fallback) finishes, allowing downstream stages
+    such as shared merge joins to release decoded right chunks immediately. *)
