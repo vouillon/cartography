@@ -2,3 +2,23 @@
 ; target directory.
 
 (dirs :standard \ target)
+
+; Formatting: `dune build @fmt` checks the .rs files, `dune fmt` fixes them.
+; See tools/rustfmt/gen_rules.sh.
+
+(subdir
+ rustfmt
+ (dynamic_include ../rustfmt-gen/dune.inc))
+
+(subdir
+ rustfmt-gen
+ (rule
+  (deps
+   (:gen %{workspace_root}/tools/rustfmt/gen_rules.sh)
+   (source_tree ../examples)
+   (source_tree ../src)
+   (source_tree ../tests))
+  (action
+   (with-stdout-to
+    dune.inc
+    (run sh %{gen} 2024 examples src tests)))))

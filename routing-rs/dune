@@ -2,3 +2,22 @@
 ; cargo's target directory and the generated fixtures.
 
 (dirs :standard \ target fixtures)
+
+; Formatting: `dune build @fmt` checks the .rs files, `dune fmt` fixes them.
+; See tools/rustfmt/gen_rules.sh.
+
+(subdir
+ rustfmt
+ (dynamic_include ../rustfmt-gen/dune.inc))
+
+(subdir
+ rustfmt-gen
+ (rule
+  (deps
+   (:gen %{workspace_root}/tools/rustfmt/gen_rules.sh)
+   (source_tree ../cch)
+   (source_tree ../cch-build))
+  (action
+   (with-stdout-to
+    dune.inc
+    (run sh %{gen} 2024 cch cch-build)))))
