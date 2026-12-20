@@ -1709,64 +1709,94 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               end
             done;
             if !used_shadow && t.depth then gl##disable gl##._STENCIL_TEST_;
-            (* Subtle 1 px sunlit top-left roof bevel on high-zoom buildings:
-               drawn at z_shadow (behind opaque building fills) so hardware depth
-               testing cleanly masks the interior, leaving only the top-left rim. *)
-            if cam.zoom >=. 16.2 && n_opaque > 0 then begin
+            (* Sunlit ~1 px inner top-left roof bevel on high-zoom buildings:
+               stencil out buildings shifted down-right by (bdx, bdy), then draw
+               the unshifted building fills where stencil != 1, strictly in front
+               of each building fill and behind its outline. Shared party walls
+               between adjacent buildings are masked automatically, while outer
+               top-left edges and sunlit courtyard rims catch the highlight. *)
+            if t.depth && cam.zoom >=. 16.2 && n_opaque > 0 then begin
               let bf = Float.min 1. ((cam.zoom -. 16.2) /. 0.8) in
-              let bshift = 1.05 *. cam.dpr /. ppu in
+              let bshift = 1.6 *. cam.dpr in
+              let bdx = bshift *. 0.85 /. ppu and bdy = bshift /. ppu in
               let bcol : Map_pack.colour =
                 match t.theme with
                 | Map_theme.Dark ->
-                    { r = 0.62; g = 0.70; b = 0.84; a = 0.16 *. bf }
-                | _ -> { r = 1.0; g = 0.99; b = 0.95; a = 0.36 *. bf }
+                    { r = 0.76; g = 0.84; b = 0.98; a = 0.24 *. bf }
+                | _ -> { r = 1.0; g = 0.99; b = 0.95; a = 0.58 *. bf }
               in
               let used_bevel = ref false in
-              for r = first_bldg_r to n_runs - 1 do
-                let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
-                if pass_mask.(w_idx) land bit <> 0 then begin
-                  let fl, _ = runs.(r) in
-                  let l = layers.(fl) in
-                  if
-                    is_building_fill l && accept l
-                    && cam.zoom >=. l.paint.min_zoom
-                  then begin
-                    let key = (l.cls * m.buckets) + l.bucket in
-                    List.iter
-                      (fun c ->
-                        if (chunk_mask c).(w_idx) land bit <> 0 then
-                          match (c.groups.(key), c.elements) with
-                          | Some gr, Some (buf, ty, size)
-                            when gr.index_count > 0 ->
-                              let cx, cy = centre c in
-                              let bx = cx +. bshift and by = cy -. bshift in
-                              if
-                                gr.max_x >=. bx -. fill_hw
-                                && gr.min_x <=. bx +. fill_hw
-                                && gr.max_y >=. by -. fill_hh
-                                && gr.min_y <=. by +. fill_hh
-                              then begin
-                                if not !used_bevel then begin
-                                  use `Fill;
-                                  Line_program.set_colour gl t.fp.f_colour bcol;
+              let draw_bldg_fills ~shifted =
+                for r = first_bldg_r to n_runs - 1 do
+                  let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
+                  if pass_mask.(w_idx) land bit <> 0 then begin
+                    let fl, _ = runs.(r) in
+                    let l = layers.(fl) in
+                    if
+                      is_building_fill l && accept l
+                      && cam.zoom >=. l.paint.min_zoom
+                    then begin
+                      let key = (l.cls * m.buckets) + l.bucket in
+                      let z_bevel =
+                        1. -. (2. *. (float r +. 1.5) /. float (n_runs + 2))
+                      in
+                      List.iter
+                        (fun c ->
+                          if (chunk_mask c).(w_idx) land bit <> 0 then
+                            match (c.groups.(key), c.elements) with
+                            | Some gr, Some (buf, ty, size)
+                              when gr.index_count > 0 ->
+                                let cx, cy = centre c in
+                                let bx = if shifted then cx -. bdx else cx
+                                and by = if shifted then cy +. bdy else cy in
+                                if
+                                  gr.max_x >=. bx -. fill_hw
+                                  && gr.min_x <=. bx +. fill_hw
+                                  && gr.max_y >=. by -. fill_hh
+                                  && gr.min_y <=. by +. fill_hh
+                                then begin
+                                  if not !used_bevel then begin
+                                    gl##clearStencil 0;
+                                    gl##clear gl##._STENCIL_BUFFER_BIT_;
+                                    gl##enable gl##._STENCIL_TEST_;
+                                    gl##stencilMask 0xff;
+                                    gl##stencilFunc gl##._ALWAYS 1 0xff;
+                                    gl##stencilOp gl##._KEEP gl##._KEEP
+                                      gl##._REPLACE;
+                                    gl##colorMask Js._false Js._false Js._false
+                                      Js._false;
+                                    gl##disable gl##._DEPTH_TEST_;
+                                    use `Fill;
+                                    Line_program.set_colour gl t.fp.f_colour
+                                      bcol;
+                                    used_bevel := true
+                                  end;
+                                  gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                                  gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
                                   gl##uniform1f t.fp.f_depth
-                                    (Js.float z_shadow);
-                                  used_bevel := true
-                                end;
-                                gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                                gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                                gl##uniform2f t.fp.f_centre (Js.float bx)
-                                  (Js.float by);
-                                gl##drawElements gl##._TRIANGLES gr.index_count
-                                  ty (size * gr.index_first);
-                                incr calls;
-                                triangles := !triangles + (gr.index_count / 3)
-                              end
-                          | _ -> ())
-                      chunks
+                                    (Js.float (if shifted then 0. else z_bevel));
+                                  gl##uniform2f t.fp.f_centre (Js.float bx)
+                                    (Js.float by);
+                                  gl##drawElements gl##._TRIANGLES
+                                    gr.index_count ty (size * gr.index_first);
+                                  incr calls;
+                                  triangles := !triangles + (gr.index_count / 3)
+                                end
+                            | _ -> ())
+                        chunks
+                    end
                   end
-                end
-              done
+                done
+              in
+              draw_bldg_fills ~shifted:true;
+              if !used_bevel then begin
+                gl##colorMask Js._true Js._true Js._true Js._true;
+                gl##enable gl##._DEPTH_TEST_;
+                gl##stencilFunc gl##._NOTEQUAL 1 0xff;
+                gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
+                draw_bldg_fills ~shifted:false;
+                gl##disable gl##._STENCIL_TEST_
+              end
             end
           end
         in

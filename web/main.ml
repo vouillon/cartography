@@ -697,6 +697,25 @@ let profile_meta name =
   | "foot" | "walk" | "walking" -> (svg_foot, "Foot")
   | other -> ("", String.capitalize_ascii other)
 
+let profile_rank name =
+  match String.lowercase_ascii name with
+  | "foot" | "walk" | "walking" -> 0
+  | "bicycle" | "bike" | "cycling" -> 1
+  | "car" -> 2
+  | _ -> 3
+
+let default_profile names =
+  let best = ref 0 and best_rank = ref max_int in
+  Array.iteri
+    (fun k name ->
+      let r = profile_rank name in
+      if r < !best_rank then begin
+        best := k;
+        best_rank := r
+      end)
+    names;
+  !best
+
 (* Interactive routing card (#route-panel) + hidden #routing compatibility wrapper. *)
 let install_panel app r =
   let names = Route_ui.profile_names r in
@@ -736,9 +755,17 @@ let install_panel app r =
   head##.className := Js.string "route-head";
   let prof_wrap = Dom_html.createDiv document in
   prof_wrap##.className := Js.string "route-profiles";
+  let ordered =
+    Array.init (Array.length names) (fun k -> (k, names.(k)))
+  in
+  Array.stable_sort
+    (fun (k0, n0) (k1, n1) ->
+      let c = Int.compare (profile_rank n0) (profile_rank n1) in
+      if c <> 0 then c else Int.compare k0 k1)
+    ordered;
   let prof_btns =
-    Array.mapi
-      (fun k name ->
+    Array.map
+      (fun (k, name) ->
         let icon, label = profile_meta name in
         let b = Dom_html.createButton document in
         b##.className := Js.string "route-prof-btn";
@@ -747,7 +774,7 @@ let install_panel app r =
         b##.innerHTML := Js.string (icon ^ "<span>" ^ label ^ "</span>");
         Dom.appendChild prof_wrap b;
         (k, b))
-      names
+      ordered
   in
   let close_btn = Dom_html.createButton document in
   close_btn##.className := Js.string "route-close";
@@ -2699,8 +2726,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false) ?labels ?relief hud
         | Some p ->
             Option.value
               (Array.find_index (fun s -> String.equal s p) h.h_profiles)
-              ~default:0
-        | None -> 0
+              ~default:(default_profile h.h_profiles)
+        | None -> default_profile h.h_profiles
       in
       (* routeprefetch=1: the skeleton fetched at load, not at the first point (M10). *)
       let ru =
