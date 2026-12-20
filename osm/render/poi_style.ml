@@ -666,8 +666,11 @@ let styles () =
     categories
 
 let utf8_length s =
+  let len = String.length s in
   let n = ref 0 in
-  String.iter (fun c -> if Char.code c land 0xc0 <> 0x80 then incr n) s;
+  for i = 0 to len - 1 do
+    if Char.code (String.unsafe_get s i) land 0xc0 <> 0x80 then incr n
+  done;
   !n
 
 let reach_px ~cat ~text =

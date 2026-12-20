@@ -169,9 +169,9 @@ let nodes (t : Build.tables) =
   Q.scan t.points
   |> Q.flat_map_batch ~at_most_one:true "poi_node" Row.def
        [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
-         let osm_id_c = Batch.column b Pt.osm_id
-         and lon_c = Batch.column b Pt.lon
-         and lat_c = Batch.column b Pt.lat in
+         let osm_id_v = Slice.Int.of_slice (Batch.column b Pt.osm_id)
+         and lon_v = Slice.Int.of_slice (Batch.column b Pt.lon)
+         and lat_v = Slice.Int.of_slice (Batch.column b Pt.lat) in
          let keys_c = Batch.column b Pt.tag_keys
          and vals_c = Batch.column b Pt.tag_values in
          let kc = Slice.String_list_codes.of_slice keys_c
@@ -200,7 +200,8 @@ let nodes (t : Build.tables) =
                lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
              end;
              if cat >= 0 && (not place) && not small then
-               let lon = Slice.get lon_c row and lat = Slice.get lat_c row in
+               let lon = Slice.Int.get lon_v row
+               and lat = Slice.Int.get lat_v row in
                let text =
                  Poi_style.label_text ~cat
                    ~name:(Option.value text ~default:"")
@@ -210,7 +211,7 @@ let nodes (t : Build.tables) =
                  pack_tile (floor_div lon tile_size) (floor_div lat tile_size)
                in
                set_row out ~cat ~tile ~is_halo:false ~named ~text ~osm_type:0
-                 ~osm_id:(Slice.get osm_id_c row) ~lon ~lat
+                 ~osm_id:(Slice.Int.get osm_id_v row) ~lon ~lat
                  ~box:(lon, lat, lon, lat) ~area:0.
            end)
   |> Q.select row_cols
@@ -470,15 +471,21 @@ let cnt_nodes = ref 0
 let cnt_areas = ref 0
 let cnt_dropped = ref 0
 let cnt_pk = ref [||]
+let cnt_per_r = ref [||]
+let cnt_per_nm = ref [||]
+let cnt_per_ar = ref [||]
 
 let reset_counts () =
   Mutex.protect counts_lock (fun () ->
       cnt_nodes := 0;
       cnt_areas := 0;
       cnt_dropped := 0;
-      cnt_pk := Array.make (Array.length parking_sizes) 0)
+      cnt_pk := Array.make (Array.length parking_sizes) 0;
+      cnt_per_r := Array.make Poi_style.count 0;
+      cnt_per_nm := Array.make Poi_style.count 0;
+      cnt_per_ar := Array.make Poi_style.count 0)
 
-let add_step1_counts ~nodes ~areas ~dropped ~pk =
+let add_step1_counts ~cat ~nodes ~areas ~dropped ~pk ~kept_r ~kept_nm ~kept_ar =
   Mutex.protect counts_lock (fun () ->
       cnt_nodes := !cnt_nodes + nodes;
       cnt_areas := !cnt_areas + areas;
@@ -486,7 +493,10 @@ let add_step1_counts ~nodes ~areas ~dropped ~pk =
       let dst = !cnt_pk in
       for k = 0 to Array.length dst - 1 do
         dst.(k) <- dst.(k) + pk.(k)
-      done)
+      done;
+      (!cnt_per_r).(cat) <- (!cnt_per_r).(cat) + kept_r;
+      (!cnt_per_nm).(cat) <- (!cnt_per_nm).(cat) + kept_nm;
+      (!cnt_per_ar).(cat) <- (!cnt_per_ar).(cat) + kept_ar)
 
 let step1_cols : Exprs.t =
   [
@@ -612,8 +622,12 @@ let materialize ?(sort = true) db (t : Build.tables) =
         let pk = Array.make (Array.length parking_sizes) 0 in
         let is_parking = cat_val = parking in
         let kept_rev = ref [] in
+        let kept_r = ref 0 and kept_nm = ref 0 and kept_ar = ref 0 in
         for i = 0 to n - 1 do
           if (not dropped.(i)) && not is_halo.(i) then begin
+            incr kept_r;
+            if not (String.equal text.(i) "") then incr kept_nm;
+            if osm_type.(i) <> 0 then incr kept_ar;
             if is_parking && (not named.(i)) && osm_type.(i) <> 0 then begin
               let c = Float.cos (float lat.(i) *. 1e-7 *. Float.pi /. 180.) in
               let a = area.(i) *. c *. c in
@@ -624,8 +638,9 @@ let materialize ?(sort = true) db (t : Build.tables) =
             kept_rev := i :: !kept_rev
           end
         done;
-        add_step1_counts ~nodes:!n_nodes ~areas:!n_areas ~dropped:!dropped_nodes
-          ~pk;
+        add_step1_counts ~cat:cat_val ~nodes:!n_nodes ~areas:!n_areas
+          ~dropped:!dropped_nodes ~pk ~kept_r:!kept_r ~kept_nm:!kept_nm
+          ~kept_ar:!kept_ar;
         let kept = Array.of_list (List.rev !kept_rev) in
         let klen = Array.length kept in
         let grp = Poi_style.categories.(cat_val).group in
@@ -674,16 +689,19 @@ let materialize ?(sort = true) db (t : Build.tables) =
          ]
     |> Q.flat_map_batch ~at_most_one:true "poi_geom" Geom.def [ u_lon; u_lat ]
          (fun b out ->
-           let lon_c = Batch.column b u_lon and lat_c = Batch.column b u_lat in
+           let lon_v = Slice.Int.of_slice (Batch.column b u_lon)
+           and lat_v = Slice.Int.of_slice (Batch.column b u_lat) in
            let lons_buf, lats_buf = Domain.DLS.get point_buf_key in
            fun row ->
-             let lon = Slice.get lon_c row and lat = Slice.get lat_c row in
+             let lon = Slice.Int.get lon_v row
+             and lat = Slice.Int.get lat_v row in
              Array.unsafe_set lons_buf 0 lon;
              Array.unsafe_set lats_buf 0 lat;
-             Rows.add out (fun o ->
-                 Record.set_int_array o Geom.lons lons_buf;
-                 Record.set_int_array o Geom.lats lats_buf;
-                 Record.set o Geom.hilbert (Spatial.Hilbert.of_lon_lat lon lat)))
+             let o = Rows.record out in
+             Record.set_int_subarray o Geom.lons lons_buf 0 1;
+             Record.set_int_subarray o Geom.lats lats_buf 0 1;
+             Record.set_int o Geom.hilbert (Spatial.Hilbert.of_lon_lat lon lat);
+             Rows.commit out)
     |> Q.select
          [
            col ~ty:Type.int "cls";
@@ -710,29 +728,17 @@ let materialize ?(sort = true) db (t : Build.tables) =
   reset_counts ();
   Db.materialize db path q;
   let table = Db.table db path ~def:Labels.Label.def in
-  let nn, na, dropped_nodes, unnamed_parkings =
+  let nn, na, dropped_nodes, unnamed_parkings, per_r, per_nm, per_ar =
     Mutex.protect counts_lock (fun () ->
-        (!cnt_nodes, !cnt_areas, !cnt_dropped, !cnt_pk))
+        ( !cnt_nodes,
+          !cnt_areas,
+          !cnt_dropped,
+          !cnt_pk,
+          !cnt_per_r,
+          !cnt_per_nm,
+          !cnt_per_ar ))
   in
   let unnamed, places, labelled_areas = collect_local_counts gen in
-  let per_r = Array.make Poi_style.count 0
-  and per_nm = Array.make Poi_style.count 0
-  and per_ar = Array.make Poi_style.count 0 in
-  let module L = Labels.Label in
-  Q.scan table
-  |> Q.select [ L.cls; L.text; L.osm_type ]
-  |> Q.iter_batches (fun b ->
-      let cls_v = Slice.Int.of_slice (Batch.column b L.cls)
-      and tx_c = Slice.String_codes.of_slice (Batch.column b L.text)
-      and ty_v = Slice.Int.of_slice (Batch.column b L.osm_type) in
-      let empty_code = Slice.String_codes.find_code tx_c "" in
-      for i = 0 to Batch.length b - 1 do
-        let c = Slice.Int.get cls_v i - Label_style.count in
-        per_r.(c) <- per_r.(c) + 1;
-        if Slice.String_codes.code tx_c i <> empty_code then
-          per_nm.(c) <- per_nm.(c) + 1;
-        if Slice.Int.get ty_v i <> 0 then per_ar.(c) <- per_ar.(c) + 1
-      done);
   let per =
     Array.init Poi_style.count (fun c -> (per_r.(c), per_nm.(c), per_ar.(c)))
   in

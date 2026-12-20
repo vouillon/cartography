@@ -3637,40 +3637,66 @@ let build ?(options = default_options) db tables ~manifest ~data =
   let hn_min_zoom = Label_style.classes.(housenumber_cls).min_zoom in
   let hn = E.(Labels.Label.cls = int housenumber_cls) in
   let not_hn = E.(Labels.Label.cls <> int housenumber_cls) in
-  let label_sources, label_tables, labels_table =
-    if options.labels then (
-      let table, s =
-        Labels.materialize ~sort:false ~keep_cache:options.pois db tables
-      in
-      drop_if "render/label_ways";
-      drop_if "render/label_chains";
-      drop_if "render/label_ref_ways";
-      drop_if "render/label_ref_chains";
-      let tbls =
-        Array.mapi
-          (fun index tr ->
-            let exclude_hn =
-              (options.pois && index = last)
-              || tr.Tiers.max_zoom +. Labels.margin <=. hn_min_zoom
-            in
-            let path = Printf.sprintf "render/labels%d" index in
-            if options.drop_intermediate then
-              let q =
-                if exclude_hn then Labels.query ~where:not_hn table tr
-                else Labels.query table tr
+  let label_sources, label_tables, labels_tables_to_release, hn_table_opt =
+    if options.labels then
+      if options.drop_intermediate && options.pois then begin
+        let coarse_max_zoom = 12.5 in
+        let (t_coarse, t_main, t_hn), s =
+          Labels.materialize_split ~keep_cache:true ~coarse_max_zoom db tables
+        in
+        drop_if "render/label_ways";
+        drop_if "render/label_chains";
+        drop_if "render/label_ref_ways";
+        drop_if "render/label_ref_chains";
+        let tbls =
+          Array.mapi
+            (fun index tr ->
+              let path = Printf.sprintf "render/labels%d" index in
+              let src =
+                if tr.Tiers.max_zoom +. Labels.margin <=. coarse_max_zoom then
+                  t_coarse
+                else t_main
               in
-              (Some q, None, path)
-            else
-              let t =
-                if exclude_hn then
-                  Labels.build ~where:not_hn db table ~index tr
-                else Labels.build db table ~index tr
+              let q = Labels.query src tr in
+              (Some q, None, path))
+            options.tiers
+        in
+        (Some s, tbls, [ t_coarse; t_main; t_hn ], Some (t_hn, E.bool true))
+      end
+      else begin
+        let table, s =
+          Labels.materialize ~sort:false ~keep_cache:options.pois db tables
+        in
+        drop_if "render/label_ways";
+        drop_if "render/label_chains";
+        drop_if "render/label_ref_ways";
+        drop_if "render/label_ref_chains";
+        let tbls =
+          Array.mapi
+            (fun index tr ->
+              let exclude_hn =
+                (options.pois && index = last)
+                || tr.Tiers.max_zoom +. Labels.margin <=. hn_min_zoom
               in
-              (Some (Q.scan t), Some t, path))
-          options.tiers
-      in
-      (Some s, tbls, Some table))
-    else (None, Array.map (fun _ -> (None, None, "")) options.tiers, None)
+              let path = Printf.sprintf "render/labels%d" index in
+              if options.drop_intermediate then
+                let q =
+                  if exclude_hn then Labels.query ~where:not_hn table tr
+                  else Labels.query table tr
+                in
+                (Some q, None, path)
+              else
+                let t =
+                  if exclude_hn then
+                    Labels.build ~where:not_hn db table ~index tr
+                  else Labels.build db table ~index tr
+                in
+                (Some (Q.scan t), Some t, path))
+            options.tiers
+        in
+        (Some s, tbls, [ table ], Some (table, hn))
+      end
+    else (None, Array.map (fun _ -> (None, None, "")) options.tiers, [], None)
   in
   let poi_sources, poi_tables, pois_table =
     if options.labels && options.pois then begin
@@ -3684,8 +3710,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
             let lo, hi = Poi_style.set_bounds set in
             let path = Printf.sprintf "render/poi_labels%d" set in
             let also =
-              match labels_table with
-              | Some t when set = hn_set -> [ (t, hn) ]
+              match hn_table_opt with
+              | Some pair when set = hn_set -> [ pair ]
               | _ -> []
             in
             let where =
@@ -3749,280 +3775,343 @@ let build ?(options = default_options) db tables ~manifest ~data =
     ~finally:(fun () ->
       if options.drop_intermediate then begin
         Option.iter Table.release pois_table;
-        Option.iter Table.release labels_table
+        List.iter Table.release labels_tables_to_release
       end;
       drop_if "render/pois";
-      drop_if "render/labels")
+      drop_if "render/labels";
+      drop_if "render/labels_coarse";
+      drop_if "render/labels_main";
+      drop_if "render/labels_hn")
     (fun () ->
-      Array.iter
-        (fun (tier_index, query_opt, table_opt, target, merge, path) ->
-          let first = Grow.length entries in
-          let pending = ref [] and pending_bytes = ref 0 in
-          let pending_box = ref (0., 0., 0., 0.) and label_jump_cuts = ref 0 in
-          (* The box of the first row of the piece being filled (the merge's jump test). *)
-          let pending_first = ref (0., 0., 0., 0.) in
-          (* Format v3: cuts at jumps too, as the geometry chunks (the labels' rows are in
-             frame metres in both formats, the boxes those of the manifest; bench/m10-france.md,
-             "Label chunks in format 2"). *)
-          let label_jumps = options.format_v3 in
-          let margin =
-            jump_margin ~format_v3:false ~index:tier_index
-              options.tiers.(tier_index)
+      let n_label_classes = Array.length label_classes in
+      let hash_bytes bytes =
+        Map_digest.digest content_hash (Bytes.unsafe_to_string bytes)
+      in
+      let dummy_pending_label =
+        {
+          label = dummy_label;
+          px = 0.;
+          py = 0.;
+          lxs = empty_floats;
+          lys = empty_floats;
+        }
+      in
+      let all_label_jobs =
+        Array.append
+          (Array.mapi
+             (fun index (q, table, path) ->
+               (index, q, table, options.label_bytes, None, path))
+             label_tables)
+          (Array.map
+             (fun (q, table, path) ->
+               ( last,
+                 q,
+                 table,
+                 options.poi_label_bytes,
+                 Some options.poi_label_bytes,
+                 path ))
+             poi_tables)
+      in
+      let commit_label_tier ~first ~n_labels ~n_points ~n_bytes ~n_text
+          ~label_jump_cuts ~merge ~n_pieces ~merge_jumps ~fallbacks ~cuts
+          ~table_opt ~path =
+        if options.drop_intermediate then Option.iter Table.release table_opt;
+        if not (String.equal path "") then drop_if path;
+        let count = Grow.length entries - first in
+        let all = Grow.to_array entries in
+        let boxes =
+          Array.init count (fun i ->
+              (Option.get all.(first + i)).Map_manifest.box)
+        in
+        label_nodes :=
+          Map_manifest.levels ~fanout:options.fanout boxes :: !label_nodes;
+        label_tiers :=
+          { Map_manifest.label_first = first; label_count = count }
+          :: !label_tiers;
+        label_stats :=
+          {
+            labels = n_labels;
+            label_points = n_points;
+            label_chunks = count;
+            label_chunk_bytes = n_bytes;
+            text_bytes = n_text;
+            label_jump_cuts;
+            label_target = Option.value merge ~default:0;
+            label_pieces = n_pieces;
+            label_merge_jumps = merge_jumps;
+            label_fallbacks = fallbacks;
+            label_cuts = Array.of_list (List.rev cuts);
+          }
+          :: !label_stats
+      in
+      let run_label_tier ~emit_chunk (tier_index, query_opt, _table_opt, target,
+          merge, _path) =
+        let pending = ref [] and pending_bytes = ref 0 in
+        let p_bx0 = ref 0.
+        and p_by0 = ref 0.
+        and p_bx1 = ref 0.
+        and p_by1 = ref 0. in
+        let pf_bx0 = ref 0.
+        and pf_by0 = ref 0.
+        and pf_bx1 = ref 0.
+        and pf_by1 = ref 0. in
+        let label_jump_cuts = ref 0 in
+        let label_jumps = options.format_v3 in
+        let margin =
+          jump_margin ~format_v3:false ~index:tier_index
+            options.tiers.(tier_index)
+        in
+        let n_pieces = ref 0 and merge_jumps = ref 0 and fallbacks = ref 0 in
+        let cuts = ref [] in
+        let label_in_flight = Queue.create () in
+        let encode_pieces ~need_hash pieces =
+          let meta, bytes =
+            if options.format_v3 then
+              let meta, s =
+                encode_labels_v2_pieces ~classes:n_label_classes ?icons
+                  ~tier:tier_index ~quantum:(v3_quantum tier_index) pieces
+              in
+              (meta, Bytes.unsafe_of_string s)
+            else
+              let items =
+                match pieces with [ xs ] -> xs | _ -> List.concat pieces
+              in
+              let chunk = encode_labels ~tier:tier_index items in
+              Map_labels.check ~classes:n_label_classes ?icons chunk;
+              ( label_meta_of_chunk chunk,
+                Map_labels.to_bytes_with ~blit:fast_blit_payload chunk )
           in
-          let n_labels = ref 0
-          and n_points = ref 0
-          and n_bytes = ref 0
-          and n_text = ref 0 in
-          let n_pieces = ref 0 and merge_jumps = ref 0 and fallbacks = ref 0 in
-          let cuts = ref [] in
-          let label_in_flight = Queue.create () in
-          let write_label (meta, bytes, (bx0, by0, bx1, by1), hash) =
-            let len = Bytes.length bytes in
-            let pad = ((!offset + 63) / 64 * 64) - !offset in
-            offset := !offset + pad;
-            Chunk_writer.write_one writer ~pad bytes;
-            (* The manifest's box: grown by the reach of the labels' texts. *)
-            let box =
-              {
-                Map_chunk.min_x = fmin meta.lbox.min_x bx0;
-                min_y = fmin meta.lbox.min_y by0;
-                max_x = fmax meta.lbox.max_x bx1;
-                max_y = fmax meta.lbox.max_y by1;
-              }
-            in
-            Grow.add entries
-              (Some
-                 {
-                   Map_manifest.offset = float !offset;
-                   length = len;
-                   prefix = len;
-                   box;
-                   features = meta.n_labels;
-                   points = meta.n_points;
-                   hash;
-                   tail_hash = Map_manifest.empty_hash content_hash;
-                 });
-            offset := !offset + len;
-            n_labels := !n_labels + meta.n_labels;
-            n_points := !n_points + meta.n_points;
-            n_bytes := !n_bytes + len;
-            n_text := !n_text + meta.n_text
-          in
-          let n_label_classes = Array.length label_classes in
-          let hash_bytes bytes =
-            Map_digest.digest content_hash (Bytes.unsafe_to_string bytes)
-          in
-          let encode_pieces ~need_hash pieces =
-            let meta, bytes =
-              if options.format_v3 then
-                let meta, s =
-                  encode_labels_v2_pieces ~classes:n_label_classes ?icons
-                    ~tier:tier_index ~quantum:(v3_quantum tier_index) pieces
-                in
-                (meta, Bytes.unsafe_of_string s)
-              else
-                let items =
-                  match pieces with [ xs ] -> xs | _ -> List.concat pieces
-                in
-                let chunk = encode_labels ~tier:tier_index items in
-                Map_labels.check ~classes:n_label_classes ?icons chunk;
-                ( label_meta_of_chunk chunk,
-                  Map_labels.to_bytes_with ~blit:fast_blit_payload chunk )
-            in
-            let hash = if need_hash then hash_bytes bytes else "" in
-            (meta, bytes, hash)
-          in
-          let encode ~need_hash items = encode_pieces ~need_hash [ items ] in
-          let union (x0, y0, x1, y1) (a0, b0, a1, b1) =
-            (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1)
-          in
-          (* Label sets (December 16, 2026): the pieces cut as above (by format 1's
-             bytes and at jumps) are merged, in their order, while the sum of their
-             stored lengths stays within [merge] and the next piece's first row is no
-             jump from the box of those merged ({!jump}); the merged rows are encoded
-             again (a chunk of the same rows in the same order). Should that chunk be
-             longer than [merge] (deflate of the whole longer than the sum of its
-             parts', not seen), its pieces are written as they were. The decisions
-             depend on the pieces' bytes only: the same on any number of domains. *)
-          let out_q = Queue.create () in
-          let drain_out k =
-            while Queue.length out_q > k do
-              List.iter
-                (fun (w, cut) ->
-                  write_label w;
-                  if cut.fallback then incr fallbacks;
-                  cuts := cut :: !cuts)
-                (Engine_pool.Pool.await (Queue.pop out_q))
-            done
-          in
-          let group = ref [] and group_bytes = ref 0 in
-          let group_box = ref (0., 0., 0., 0.) in
-          let flush_group ~next ~barrier =
-            match List.rev !group with
-            | [] -> ()
-            | ps ->
-                let sum = !group_bytes and box = !group_box in
-                group := [];
-                group_bytes := 0;
-                let cut =
-                  {
-                    pieces = List.length ps;
-                    piece_bytes = sum;
-                    next_piece_bytes = next;
-                    barrier;
-                    fallback = false;
-                  }
-                in
-                let with_hash (meta, b, pbox, h) =
-                  (meta, b, pbox, if String.length h = 0 then hash_bytes b else h)
-                in
-                let alone () =
-                  List.map
-                    (fun (_, ((_, b, _, _) as w), _) ->
-                      ( with_hash w,
-                        {
-                          pieces = 1;
-                          piece_bytes = Bytes.length b;
-                          next_piece_bytes = 0;
-                          barrier = false;
-                          fallback = true;
-                        } ))
-                    ps
-                in
-                Queue.push
-                  (Engine_pool.Pool.async (fun () ->
-                       match ps with
-                       | [ (_, w, _) ] -> [ (with_hash w, cut) ]
-                       | _ ->
-                           let pieces =
-                             List.map (fun (items, _, _) -> items) ps
-                           in
-                           let meta, bytes, hash =
-                             encode_pieces ~need_hash:true pieces
-                           in
-                           if Bytes.length bytes <= Option.get merge then
-                             [ ((meta, bytes, box, hash), cut) ]
-                           else alone ()))
-                  out_q;
-                drain_out (max 8 (3 * Engine_pool.Pool.domains ()))
-          in
-          let take ((_, ((_, bytes, pbox, _) as w), first_box) as piece) =
-            incr n_pieces;
-            match merge with
-            | None -> write_label w
-            | Some limit ->
-                let size = Bytes.length bytes in
-                (match !group with
-                | [] -> ()
-                | _ ->
-                    let barrier =
-                      label_jumps && jump ~margin !group_box first_box
-                    in
-                    if barrier || !group_bytes + size > limit then begin
-                      if barrier then incr merge_jumps;
-                      flush_group ~next:size ~barrier
-                    end);
-                (group_box :=
-                   match !group with [] -> pbox | _ -> union !group_box pbox);
-                group := piece :: !group;
-                group_bytes := !group_bytes + size
-          in
-          let drain_labels k =
-            while Queue.length label_in_flight > k do
-              take (Engine_pool.Pool.await (Queue.pop label_in_flight))
-            done
-          in
-          let emit () =
-            if match !pending with [] -> false | _ -> true then begin
-              let items = List.rev !pending in
-              let pbox = !pending_box and first_box = !pending_first in
-              pending := [];
-              pending_bytes := 0;
-              let need_hash = Option.is_none merge in
+          let hash = if need_hash then hash_bytes bytes else "" in
+          (meta, bytes, hash)
+        in
+        let encode ~need_hash items = encode_pieces ~need_hash [ items ] in
+        let out_q = Queue.create () in
+        let l_workers = max 1 (Engine_pool.Pool.domains ()) in
+        let max_out_q = max 16 (4 * l_workers) in
+        let max_label_q =
+          if Option.is_some merge then max 64 (8 * l_workers)
+          else max 16 (4 * l_workers)
+        in
+        let drain_out k =
+          while Queue.length out_q > k do
+            List.iter
+              (fun (w, cut) ->
+                emit_chunk w;
+                if cut.fallback then incr fallbacks;
+                cuts := cut :: !cuts)
+              (Engine_pool.Pool.await (Queue.pop out_q))
+          done
+        in
+        let group = ref [] and group_bytes = ref 0 in
+        let g_bx0 = ref 0.
+        and g_by0 = ref 0.
+        and g_bx1 = ref 0.
+        and g_by1 = ref 0. in
+        let flush_group ~next ~barrier =
+          match List.rev !group with
+          | [] -> ()
+          | ps ->
+              let sum = !group_bytes
+              and box = (!g_bx0, !g_by0, !g_bx1, !g_by1) in
+              group := [];
+              group_bytes := 0;
+              let cut =
+                {
+                  pieces = List.length ps;
+                  piece_bytes = sum;
+                  next_piece_bytes = next;
+                  barrier;
+                  fallback = false;
+                }
+              in
+              let with_hash (meta, b, pbox, h) =
+                (meta, b, pbox, if String.length h = 0 then hash_bytes b else h)
+              in
+              let alone () =
+                List.map
+                  (fun (_, ((_, b, _, _) as w), _) ->
+                    ( with_hash w,
+                      {
+                        pieces = 1;
+                        piece_bytes = Bytes.length b;
+                        next_piece_bytes = 0;
+                        barrier = false;
+                        fallback = true;
+                      } ))
+                  ps
+              in
               Queue.push
                 (Engine_pool.Pool.async (fun () ->
-                     let meta, bytes, hash = encode ~need_hash items in
-                     ( (match merge with Some _ -> items | None -> []),
-                       (meta, bytes, pbox, hash),
-                       first_box )))
-                label_in_flight;
-              drain_labels (max 8 (3 * Engine_pool.Pool.domains ()))
-            end
-          in
-          let module L = Labels.Tier in
-          let module T = Labels.Tier in
-          Fun.protect
-            ~finally:(fun () ->
-              while not (Queue.is_empty label_in_flight) do
-                try ignore (Engine_pool.Pool.await (Queue.pop label_in_flight))
-                with _ -> ()
-              done;
-              while not (Queue.is_empty out_q) do
-                try ignore (Engine_pool.Pool.await (Queue.pop out_q))
-                with _ -> ()
-              done)
-            (fun () ->
-              let tr = options.tiers.(tier_index) in
-              let l_workers = max 1 (Engine_pool.Pool.domains ()) in
-              let prep_q = Queue.create () in
-              let push_prepared (l, lb, box) =
-                if match !pending with [] -> false | _ -> true then
-                  begin if !pending_bytes + lb > target then emit ()
-                  else if label_jumps && jump ~margin !pending_box box then begin
-                    incr label_jump_cuts;
-                    emit ()
-                  end
-                  end;
-                if match !pending with [] -> true | _ -> false then
-                  pending_first := box;
-                (pending_box :=
-                   match !pending with
-                   | [] -> box
-                   | _ ->
-                       let x0, y0, x1, y1 = !pending_box
-                       and a0, b0, a1, b1 = box in
-                       (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
-                pending := l :: !pending;
-                pending_bytes := !pending_bytes + lb
-              in
-              let drain_prep k =
-                while Queue.length prep_q > k do
-                  Array.iter push_prepared
-                    (Engine_pool.Pool.await (Queue.pop prep_q))
-                done
-              in
-              Fun.protect
-                ~finally:(fun () ->
-                  while not (Queue.is_empty prep_q) do
-                    try ignore (Engine_pool.Pool.await (Queue.pop prep_q))
-                    with _ -> ()
-                  done)
-                (fun () ->
-                  Option.iter
-                    (fun q ->
-                      q
-                      |> Q.iter_batches (fun b ->
-                          let n = Batch.length b in
-                          if n > 0 then begin
-                            let cls_v =
-                              Slice.Int.of_slice (Batch.column b L.cls)
-                            and priority_v =
-                              Slice.Int.of_slice (Batch.column b L.priority)
-                            and min_zoom_c = Batch.column b L.min_zoom
-                            and max_zoom_c = Batch.column b L.max_zoom
-                            and text_c = Batch.column b L.text
-                            and osm_type_v =
-                              Slice.Int.of_slice (Batch.column b L.osm_type)
-                            and osm_id_v =
-                              Slice.Int.of_slice (Batch.column b L.osm_id)
-                            and piece_v =
-                              Slice.Int.of_slice (Batch.column b L.piece)
-                            and lons_v =
-                              Slice.Int_list.of_slice (Batch.column b T.lons)
-                            and lats_v =
-                              Slice.Int_list.of_slice (Batch.column b T.lats)
-                            in
-                            let prep_row row =
+                     match ps with
+                     | [ (_, w, _) ] -> [ (with_hash w, cut) ]
+                     | _ ->
+                         let pieces =
+                           List.map (fun (items, _, _) -> items) ps
+                         in
+                         let meta, bytes, hash =
+                           encode_pieces ~need_hash:true pieces
+                         in
+                         if Bytes.length bytes <= Option.get merge then
+                           [ ((meta, bytes, box, hash), cut) ]
+                         else alone ()))
+                out_q;
+              drain_out max_out_q
+        in
+        let take ((_, ((_, bytes, ((px0, py0, px1, py1) as pbox), _) as w),
+            (fx0, fy0, fx1, fy1)) as piece) =
+          incr n_pieces;
+          match merge with
+          | None -> emit_chunk w
+          | Some limit ->
+              let size = Bytes.length bytes in
+              (match !group with
+              | [] -> ()
+              | _ ->
+                  let barrier =
+                    label_jumps
+                    && jump_coords ~margin !g_bx0 !g_by0 !g_bx1 !g_by1 fx0 fy0
+                         fx1 fy1
+                  in
+                  if barrier || !group_bytes + size > limit then begin
+                    if barrier then incr merge_jumps;
+                    flush_group ~next:size ~barrier
+                  end);
+              (match !group with
+              | [] ->
+                  g_bx0 := px0;
+                  g_by0 := py0;
+                  g_bx1 := px1;
+                  g_by1 := py1
+              | _ ->
+                  g_bx0 := fmin !g_bx0 px0;
+                  g_by0 := fmin !g_by0 py0;
+                  g_bx1 := fmax !g_bx1 px1;
+                  g_by1 := fmax !g_by1 py1);
+              let _ = pbox in
+              group := piece :: !group;
+              group_bytes := !group_bytes + size
+        in
+        let drain_labels k =
+          while Queue.length label_in_flight > k do
+            take (Engine_pool.Pool.await (Queue.pop label_in_flight))
+          done
+        in
+        let emit () =
+          if match !pending with [] -> false | _ -> true then begin
+            let items = List.rev !pending in
+            let pbox = (!p_bx0, !p_by0, !p_bx1, !p_by1)
+            and first_box = (!pf_bx0, !pf_by0, !pf_bx1, !pf_by1) in
+            pending := [];
+            pending_bytes := 0;
+            let need_hash = Option.is_none merge in
+            Queue.push
+              (Engine_pool.Pool.async (fun () ->
+                   let meta, bytes, hash = encode ~need_hash items in
+                   ( (match merge with Some _ -> items | None -> []),
+                     (meta, bytes, pbox, hash),
+                     first_box )))
+              label_in_flight;
+            drain_labels max_label_q
+          end
+        in
+        let module L = Labels.Tier in
+        let module T = Labels.Tier in
+        Fun.protect
+          ~finally:(fun () ->
+            while not (Queue.is_empty label_in_flight) do
+              try ignore (Engine_pool.Pool.await (Queue.pop label_in_flight))
+              with _ -> ()
+            done;
+            while not (Queue.is_empty out_q) do
+              try ignore (Engine_pool.Pool.await (Queue.pop out_q))
+              with _ -> ()
+            done)
+          (fun () ->
+            let tr = options.tiers.(tier_index) in
+            let reach_into = Labels.compile_reach_into tr in
+            let prep_q = Queue.create () in
+            let push_one l lb a0 b0 a1 b1 =
+              if match !pending with [] -> false | _ -> true then
+                begin if !pending_bytes + lb > target then emit ()
+                else if
+                  label_jumps
+                  && jump_coords ~margin !p_bx0 !p_by0 !p_bx1 !p_by1 a0 b0 a1 b1
+                then begin
+                  incr label_jump_cuts;
+                  emit ()
+                end
+                end;
+              if match !pending with [] -> true | _ -> false then begin
+                pf_bx0 := a0;
+                pf_by0 := b0;
+                pf_bx1 := a1;
+                pf_by1 := b1;
+                p_bx0 := a0;
+                p_by0 := b0;
+                p_bx1 := a1;
+                p_by1 := b1
+              end
+              else begin
+                p_bx0 := fmin !p_bx0 a0;
+                p_by0 := fmin !p_by0 b0;
+                p_bx1 := fmax !p_bx1 a1;
+                p_by1 := fmax !p_by1 b1
+              end;
+              pending := l :: !pending;
+              pending_bytes := !pending_bytes + lb
+            in
+            let push_slice (ls, lbs, bx0s, by0s, bx1s, by1s) =
+              for k = 0 to Array.length ls - 1 do
+                push_one (Array.unsafe_get ls k) (Array.unsafe_get lbs k)
+                  (Array.unsafe_get bx0s k) (Array.unsafe_get by0s k)
+                  (Array.unsafe_get bx1s k) (Array.unsafe_get by1s k)
+              done
+            in
+            let drain_prep k =
+              while Queue.length prep_q > k do
+                push_slice (Engine_pool.Pool.await (Queue.pop prep_q))
+              done
+            in
+            Fun.protect
+              ~finally:(fun () ->
+                while not (Queue.is_empty prep_q) do
+                  try ignore (Engine_pool.Pool.await (Queue.pop prep_q))
+                  with _ -> ()
+                done)
+              (fun () ->
+                Option.iter
+                  (fun q ->
+                    q
+                    |> Q.iter_batches (fun b ->
+                        let n = Batch.length b in
+                        if n > 0 then begin
+                          let cls_v =
+                            Slice.Int.of_slice (Batch.column b L.cls)
+                          and priority_v =
+                            Slice.Int.of_slice (Batch.column b L.priority)
+                          and min_zoom_c = Batch.column b L.min_zoom
+                          and max_zoom_c = Batch.column b L.max_zoom
+                          and text_c = Batch.column b L.text
+                          and osm_type_v =
+                            Slice.Int.of_slice (Batch.column b L.osm_type)
+                          and osm_id_v =
+                            Slice.Int.of_slice (Batch.column b L.osm_id)
+                          and piece_v =
+                            Slice.Int.of_slice (Batch.column b L.piece)
+                          and lons_v =
+                            Slice.Int_list.of_slice (Batch.column b T.lons)
+                          and lats_v =
+                            Slice.Int_list.of_slice (Batch.column b T.lats)
+                          in
+                          let prep_slice start len =
+                            let ls = Array.make len dummy_pending_label in
+                            let lbs = Array.make len 0 in
+                            let bx0s = Array.create_float len
+                            and by0s = Array.create_float len
+                            and bx1s = Array.create_float len
+                            and by1s = Array.create_float len in
+                            for k = 0 to len - 1 do
+                              let row = start + k in
                               let a = Slice.Int_list.row_start lons_v row
                               and e = Slice.Int_list.row_end lons_v row
                               and la = Slice.Int_list.row_start lats_v row in
@@ -4070,15 +4159,18 @@ let build ?(options = default_options) db tables ~manifest ~data =
                                   (0., 0., xs, ys, !x0, !y0, !x1, !y1)
                                 end
                               in
+                              let cls = Slice.Int.get cls_v row in
+                              let min_zoom = Slice.get min_zoom_c row in
+                              let text = Slice.get text_c row in
                               let l =
                                 {
                                   label =
                                     {
-                                      Map_labels.cls = Slice.Int.get cls_v row;
+                                      Map_labels.cls;
                                       priority = Slice.Int.get priority_v row;
-                                      min_zoom = Slice.get min_zoom_c row;
+                                      min_zoom;
                                       max_zoom = Slice.get max_zoom_c row;
-                                      text = Slice.get text_c row;
+                                      text;
                                       osm_type = Slice.Int.get osm_type_v row;
                                       id = float (Slice.Int.get osm_id_v row);
                                       piece = Slice.Int.get piece_v row;
@@ -4091,86 +4183,123 @@ let build ?(options = default_options) db tables ~manifest ~data =
                                   lys;
                                 }
                               in
-                              let lb = label_bytes l in
-                              let rx, ry =
-                                Labels.reach tr ~cls:l.label.cls
-                                  ~min_zoom:l.label.min_zoom ~text:l.label.text
-                              in
-                              let box =
-                                (lx0 -. rx, ly0 -. ry, lx1 +. rx, ly1 +. ry)
-                              in
-                              (l, lb, box)
+                              Array.unsafe_set ls k l;
+                              Array.unsafe_set lbs k (label_bytes l);
+                              reach_into ~cls ~min_zoom ~text ~lx0 ~ly0 ~lx1
+                                ~ly1 bx0s by0s bx1s by1s k
+                            done;
+                            (ls, lbs, bx0s, by0s, bx1s, by1s)
+                          in
+                          if l_workers <= 1 then push_slice (prep_slice 0 n)
+                          else begin
+                            let slice_sz =
+                              max 512 (min 2048 ((n / l_workers) + 1))
                             in
-                            if l_workers <= 1 then
-                              for row = 0 to n - 1 do
-                                push_prepared (prep_row row)
-                              done
-                            else begin
-                              let slice_sz =
-                                max 64 (min 1024 ((n / (4 * l_workers)) + 1))
-                              in
-                              let lo = ref 0 in
-                              while !lo < n do
-                                let start = !lo in
-                                let len = min slice_sz (n - start) in
-                                lo := start + len;
-                                Queue.push
-                                  (Engine_pool.Pool.async (fun () ->
-                                       Array.init len (fun k ->
-                                           prep_row (start + k))))
-                                  prep_q;
-                                drain_prep (max 32 (min 256 (3 * l_workers)))
-                              done
-                            end
-                          end))
-                    query_opt;
-                  drain_prep 0);
-              emit ();
-              drain_labels 0;
-              flush_group ~next:0 ~barrier:false;
-              drain_out 0);
-          if options.drop_intermediate then Option.iter Table.release table_opt;
-          if not (String.equal path "") then drop_if path;
-          let count = Grow.length entries - first in
-          let all = Grow.to_array entries in
-          let boxes =
-            Array.init count (fun i ->
-                (Option.get all.(first + i)).Map_manifest.box)
+                            let lo = ref 0 in
+                            while !lo < n do
+                              let start = !lo in
+                              let len = min slice_sz (n - start) in
+                              lo := start + len;
+                              Queue.push
+                                (Engine_pool.Pool.async (fun () ->
+                                     prep_slice start len))
+                                prep_q;
+                              drain_prep (max 32 (min 256 (3 * l_workers)))
+                            done
+                          end
+                        end))
+                  query_opt;
+                drain_prep 0);
+            emit ();
+            drain_labels 0;
+            flush_group ~next:0 ~barrier:false;
+            drain_out 0);
+        (!label_jump_cuts, !n_pieces, !merge_jumps, !fallbacks, !cuts)
+      in
+      let write_label_chunk n_labels n_points n_bytes n_text
+          (meta, bytes, (bx0, by0, bx1, by1), hash) =
+        let len = Bytes.length bytes in
+        let pad = ((!offset + 63) / 64 * 64) - !offset in
+        offset := !offset + pad;
+        Chunk_writer.write_one writer ~pad bytes;
+        let box =
+          {
+            Map_chunk.min_x = fmin meta.lbox.min_x bx0;
+            min_y = fmin meta.lbox.min_y by0;
+            max_x = fmax meta.lbox.max_x bx1;
+            max_y = fmax meta.lbox.max_y by1;
+          }
+        in
+        Grow.add entries
+          (Some
+             {
+               Map_manifest.offset = float !offset;
+               length = len;
+               prefix = len;
+               box;
+               features = meta.n_labels;
+               points = meta.n_points;
+               hash;
+               tail_hash = Map_manifest.empty_hash content_hash;
+             });
+        offset := !offset + len;
+        n_labels := !n_labels + meta.n_labels;
+        n_points := !n_points + meta.n_points;
+        n_bytes := !n_bytes + len;
+        n_text := !n_text + meta.n_text
+      in
+      let n_jobs = Array.length all_label_jobs in
+      let parallel_coarse =
+        if
+          options.drop_intermediate && options.pois
+          && Engine_pool.Pool.domains () > 1
+        then min 3 n_jobs
+        else 0
+      in
+      if parallel_coarse > 1 then begin
+        let promises =
+          Array.init parallel_coarse (fun idx ->
+              let job = all_label_jobs.(idx) in
+              Engine_pool.Pool.async (fun () ->
+                  let buf = ref [] in
+                  let jc, np, mj, fb, cuts =
+                    run_label_tier ~emit_chunk:(fun w -> buf := w :: !buf) job
+                  in
+                  (List.rev !buf, jc, np, mj, fb, cuts)))
+        in
+        for idx = 0 to parallel_coarse - 1 do
+          let _, _, table_opt, _, merge, path = all_label_jobs.(idx) in
+          let chunks, label_jump_cuts, n_pieces, merge_jumps, fallbacks, cuts =
+            Engine_pool.Pool.await promises.(idx)
           in
-          label_nodes :=
-            Map_manifest.levels ~fanout:options.fanout boxes :: !label_nodes;
-          label_tiers :=
-            { Map_manifest.label_first = first; label_count = count }
-            :: !label_tiers;
-          label_stats :=
-            {
-              labels = !n_labels;
-              label_points = !n_points;
-              label_chunks = count;
-              label_chunk_bytes = !n_bytes;
-              text_bytes = !n_text;
-              label_jump_cuts = !label_jump_cuts;
-              label_target = Option.value merge ~default:0;
-              label_pieces = !n_pieces;
-              label_merge_jumps = !merge_jumps;
-              label_fallbacks = !fallbacks;
-              label_cuts = Array.of_list (List.rev !cuts);
-            }
-            :: !label_stats)
-        (Array.append
-           (Array.mapi
-              (fun index (q, table, path) ->
-                (index, q, table, options.label_bytes, None, path))
-              label_tables)
-           (Array.map
-              (fun (q, table, path) ->
-                ( last,
-                  q,
-                  table,
-                  options.poi_label_bytes,
-                  Some options.poi_label_bytes,
-                  path ))
-              poi_tables)));
+          let first = Grow.length entries in
+          let n_labels = ref 0
+          and n_points = ref 0
+          and n_bytes = ref 0
+          and n_text = ref 0 in
+          List.iter (write_label_chunk n_labels n_points n_bytes n_text) chunks;
+          commit_label_tier ~first ~n_labels:!n_labels ~n_points:!n_points
+            ~n_bytes:!n_bytes ~n_text:!n_text ~label_jump_cuts ~merge ~n_pieces
+            ~merge_jumps ~fallbacks ~cuts ~table_opt ~path
+        done
+      end;
+      let start_idx = if parallel_coarse > 1 then parallel_coarse else 0 in
+      for idx = start_idx to n_jobs - 1 do
+        let ((_, _, table_opt, _, merge, path) as job) = all_label_jobs.(idx) in
+        let first = Grow.length entries in
+        let n_labels = ref 0
+        and n_points = ref 0
+        and n_bytes = ref 0
+        and n_text = ref 0 in
+        let label_jump_cuts, n_pieces, merge_jumps, fallbacks, cuts =
+          run_label_tier
+            ~emit_chunk:(write_label_chunk n_labels n_points n_bytes n_text)
+            job
+        in
+        commit_label_tier ~first ~n_labels:!n_labels ~n_points:!n_points
+          ~n_bytes:!n_bytes ~n_text:!n_text ~label_jump_cuts ~merge ~n_pieces
+          ~merge_jumps ~fallbacks ~cuts ~table_opt ~path
+      done);
   label_seconds_ref := Sys.time () -. c0;
   Chunk_writer.close writer);
   let options = !options_ref in

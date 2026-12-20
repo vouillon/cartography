@@ -697,7 +697,7 @@ module Db = struct
     let commit w = Db.Writer.commit w.w
     let abort w = Db.Writer.abort w.w
 
-    let add_batch w (b : Batch.t) =
+    let resolve_batch_columns w (b : Batch.t) =
       let column (name, _) =
         match
           List.filter
@@ -712,7 +712,10 @@ module Db = struct
               w.name (List.length l) name
               (P.Schema.describe b.schema)
       in
-      let columns = Array.of_list (List.map column (P.Table.declared w.def)) in
+      Array.of_list (List.map column (P.Table.declared w.def))
+
+    let add_batch w (b : Batch.t) =
+      let columns = resolve_batch_columns w b in
       let columns =
         match b.batch.selection with
         | None -> columns
@@ -726,6 +729,31 @@ module Db = struct
               columns
       in
       Db.Writer.add_columns w.w columns
+
+    let add_batch_rows w (b : Batch.t) (rows : int array) =
+      let m = Array.length rows in
+      if m = 0 then ()
+      else if
+        m = D.Batch.rows b.batch
+        && Array.unsafe_get rows 0 = 0
+        && Array.unsafe_get rows (m - 1) = m - 1
+      then add_batch w b
+      else
+        let columns = resolve_batch_columns w b in
+        let phys =
+          match b.batch.selection with
+          | None -> rows
+          | Some _ ->
+              Array.init m (fun i ->
+                  D.Batch.row b.batch (Array.unsafe_get rows i))
+        in
+        let columns =
+          Array.map
+            (fun (D.Column.Any c) ->
+              D.Column.Any (D.Column.gather_unchecked ~missing:false c phys))
+            columns
+        in
+        Db.Writer.add_columns w.w columns
   end
 
   type column_info = Db.column_info = {

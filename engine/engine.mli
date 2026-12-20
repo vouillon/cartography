@@ -1141,6 +1141,10 @@ module Db : sig
     (** Appends the rows of a query batch, taking each column of the declaration
         from the batch column of the same name. *)
 
+    val add_batch_rows : t -> Batch.t -> int array -> unit
+    (** Appends the selected logical rows (0-based indices into [b], in
+        increasing order) of a query batch. *)
+
     val rows : t -> int
 
     val commit : t -> unit

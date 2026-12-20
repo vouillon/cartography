@@ -90,6 +90,18 @@ val materialize :
     last (sorted by Hilbert key, type and id when [sort] is true, the default).
     Clears {!Build.cached_polygon_classes} unless [keep_cache] is true. *)
 
+val materialize_split :
+  ?keep_cache:bool ->
+  coarse_max_zoom:float ->
+  Db.t ->
+  Build.tables ->
+  (Table.t * Table.t * Table.t) * stats
+(** Writes [render/labels_coarse] ([cls <> housenumber && min_zoom <
+    coarse_max_zoom]), [render/labels_main] ([cls <> housenumber], exact
+    original order) and [render/labels_hn] ([cls = housenumber]) in a single
+    pass so label tiers scan only their relevant subset with bit-identical row
+    order. *)
+
 val query :
   ?where:bool Engine.E.t ->
   ?also:(Table.t * bool Engine.E.t) list ->
@@ -98,6 +110,15 @@ val query :
   Q.t
 (** The sorted label-tier query of {!build} without materialising a table to
     disk. *)
+
+val query_tables :
+  ?where:bool Engine.E.t ->
+  ?also:(Table.t * bool Engine.E.t) list ->
+  Table.t list ->
+  Tiers.tier ->
+  Q.t
+(** Like {!query}, reading from the union of several disjoint {!Label} tables
+    without altering the sort key. *)
 
 val build :
   ?path:string ->
@@ -190,3 +211,22 @@ val reach :
     client's selection of label chunks by view (with its small margin) finds the
     labels whose text reaches into the view, even when their anchor is outside
     it. *)
+
+val compile_reach_into :
+  Tiers.tier ->
+  cls:int ->
+  min_zoom:float ->
+  text:string ->
+  lx0:float ->
+  ly0:float ->
+  lx1:float ->
+  ly1:float ->
+  float array ->
+  float array ->
+  float array ->
+  float array ->
+  int ->
+  unit
+(** Like {!reach}, precomputing per-class zoom scales for [tr] and writing
+    [(lx0 -. rx, ly0 -. ry, lx1 +. rx, ly1 +. ry)] directly into four unboxed
+    float arrays at index [k] with zero tuple allocation. Thread-safe. *)
