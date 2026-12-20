@@ -365,32 +365,55 @@ let routing_graph_cmd =
 
 (* ---- assemble ---- *)
 
-let assemble dir explain row_group_size pbf drop resume =
+let parse_bbox s =
+  match List.map String.trim (String.split_on_char ',' s) with
+  | [ l; b; r; t ] -> (
+      match
+        ( float_of_string_opt l,
+          float_of_string_opt b,
+          float_of_string_opt r,
+          float_of_string_opt t )
+      with
+      | Some l, Some b, Some r, Some t ->
+          let scale x = int_of_float (Float.round (x *. 1e7)) in
+          {
+            Spatial_geom.Clip.xmin = scale l;
+            ymin = scale b;
+            xmax = scale r;
+            ymax = scale t;
+          }
+      | _ -> failwith ("--bbox: expected LEFT,BOTTOM,RIGHT,TOP degrees, got " ^ s))
+  | _ -> failwith ("--bbox: expected LEFT,BOTTOM,RIGHT,TOP degrees, got " ^ s)
+
+let assemble dir explain row_group_size pbf bbox sea_cell drop resume =
   guard (fun () ->
       let open Osm_geometry in
       let db = Db.open_ dir in
-      (* The sea rectangle: the header's bounding box, of the file given with --pbf, or
-         else of base/header (absent from databases loaded by older versions). *)
+      (* The sea rectangle: --bbox, or the header's bounding box of --pbf, or
+         base/header (absent from databases loaded by older versions). *)
       let extract =
-        match pbf with
-        | Some file ->
-            Option.map
-              (fun (b : Osm_pbf.Header.bbox) ->
-                Coast.extract_of_header ~left:b.left ~bottom:b.bottom
-                  ~right:b.right ~top:b.top)
-              (Osm_pbf.Reader.with_file file (fun r ->
-                   (Osm_pbf.Reader.header r).bbox))
-        | None when not (Db.mem db Osm_base.Header.path) ->
-            Printf.printf
-              "no base/header table (database loaded by an older osmq): no sea \
-               polygons; load the file again, or give it with --pbf\n";
-            None
-        | None ->
-            let r = Coast.extract_of_db db in
-            if r = None then
-              print_endline
-                "the PBF header has no bounding box: no sea polygons";
-            r
+        match bbox with
+        | Some spec -> Some (parse_bbox spec)
+        | None -> (
+            match pbf with
+            | Some file ->
+                Option.map
+                  (fun (b : Osm_pbf.Header.bbox) ->
+                    Coast.extract_of_header ~left:b.left ~bottom:b.bottom
+                      ~right:b.right ~top:b.top)
+                  (Osm_pbf.Reader.with_file file (fun r ->
+                       (Osm_pbf.Reader.header r).bbox))
+            | None when not (Db.mem db Osm_base.Header.path) ->
+                Printf.printf
+                  "no base/header table (database loaded by an older osmq): no \
+                   sea polygons; load the file again, or give it with --pbf\n";
+                None
+            | None ->
+                let r = Coast.extract_of_db db in
+                if r = None then
+                  print_endline
+                    "the PBF header has no bounding box: no sea polygons";
+                r)
       in
       let base = Assemble.base_of_db db in
       let total = ref 0. in
@@ -452,7 +475,9 @@ let assemble dir explain row_group_size pbf drop resume =
               if Db.mem db path then drop_tables db [ path ])
         else None
       in
-      let r = Assemble.run ~stage ?drop:eager_drop ?extract store base in
+      let r =
+        Assemble.run ~stage ?drop:eager_drop ?extract ?sea_cell store base
+      in
       Printf.printf "  total       %6.2f s CPU\n" !total;
       let count q = List.length (Q.to_rows q) in
       let count_true t c = count (Q.scan t |> Q.filter c) in
@@ -541,6 +566,25 @@ let assemble_cmd =
              in base/header (databases loaded by older versions have none, and \
              then get no sea without this option).")
   in
+  let bbox =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "bbox" ] ~docv:"L,B,R,T"
+          ~doc:
+            "Override the sea rectangle as LEFT,BOTTOM,RIGHT,TOP in degrees \
+             (useful when a planet PBF omits a header bounding box, e.g. \
+             -180,-85.0511,180,85.0511).")
+  in
+  let sea_cell =
+    Arg.(
+      value
+      & opt (some int) None
+      & info [ "sea-cell" ] ~docv:"UNITS"
+          ~doc:
+            "Grid step in 1e-7 degree units for geometry/sea (default 500000 = \
+             0.05 deg; e.g. 5000000 = 0.5 deg for planet builds).")
+  in
   Cmd.v
     (Cmd.info "assemble"
        ~doc:
@@ -549,8 +593,8 @@ let assemble_cmd =
           (and intermediate stages under geometry/).")
     Term.(
       const (fun () -> assemble)
-      $ engine_options $ db_arg ~pos:0 $ explain $ row_group_size $ pbf
-      $ drop_opt $ resume_opt)
+      $ engine_options $ db_arg ~pos:0 $ explain $ row_group_size $ pbf $ bbox
+      $ sea_cell $ drop_opt $ resume_opt)
 
 (* ---- render-pack ---- *)
 

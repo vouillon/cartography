@@ -417,24 +417,26 @@ let nearest_segment ~closed xs ys px py =
   done;
   !best
 
+let side_of_nearest ~closed xs ys px py (d, k, where) =
+  let n = Array.length xs in
+  let pt i =
+    let i = ((i mod n) + n) mod n in
+    (xs.(i), ys.(i))
+  in
+  let a = pt k and b = pt (k + 1) in
+  let side =
+    match where with
+    | 1 when closed || k > 0 -> vertex_side px py (pt (k - 1)) a b
+    | 2 when closed || k + 2 < n -> vertex_side px py a b (pt (k + 2))
+    | _ -> segment_side px py a b
+  in
+  (d, side)
+
 (* The nearest segment and whether (px, py) is on its water side ([None]: undecided,
    the point on the line). At an end of an open polyline, the side of the segment. *)
 let nearest_side ~closed xs ys px py =
-  let n = Array.length xs in
   Option.map
-    (fun (d, k, where) ->
-      let pt i =
-        let i = ((i mod n) + n) mod n in
-        (xs.(i), ys.(i))
-      in
-      let a = pt k and b = pt (k + 1) in
-      let side =
-        match where with
-        | 1 when closed || k > 0 -> vertex_side px py (pt (k - 1)) a b
-        | 2 when closed || k + 2 < n -> vertex_side px py a b (pt (k + 2))
-        | _ -> segment_side px py a b
-      in
-      (d, side))
+    (side_of_nearest ~closed xs ys px py)
     (nearest_segment ~closed xs ys px py)
 
 (* Water at (px, py), outside every piece: inside the smallest closed chain containing
@@ -1196,11 +1198,9 @@ let summary (r : rect) (w : way) =
   done;
   let xs, ys = C.to_arrays c in
   let near_d, near_side, near_end =
-    match
-      ( nearest_side ~closed:false xs ys r.xmin r.ymin,
-        nearest_segment ~closed:false xs ys r.xmin r.ymin )
-    with
-    | Some (d, side), Some (_, k, where) ->
+    match nearest_segment ~closed:false xs ys r.xmin r.ymin with
+    | Some ((_, k, where) as hit) ->
+        let d, side = side_of_nearest ~closed:false xs ys r.xmin r.ymin hit in
         (* At the way's first or last vertex, the side depends on the next way. *)
         let near_end =
           if where = 1 && k = 0 then 1
@@ -1208,7 +1208,7 @@ let summary (r : rect) (w : way) =
           else 0
         in
         (d, side_code side, near_end)
-    | _ -> (infinity, -1, 0)
+    | None -> (infinity, -1, 0)
   in
   let vx i = if n > 0 then C.x c (max 0 (min (n - 1) i)) else 0 in
   let vy i = if n > 0 then C.y c (max 0 (min (n - 1) i)) else 0 in
@@ -1373,15 +1373,17 @@ let ends (r : rect) (summaries : summary array) =
 let blocked e (w : way) =
   let c = w.coords in
   let n = C.length c in
-  if n < 2 || Array.length e.dangling = 0 then []
+  let nd = Array.length e.dangling in
+  if n < 2 || nd = 0 then []
   else begin
     let bb = P.bbox c in
     let out = ref [] in
-    Array.iteri
-      (fun di d ->
-        List.iteri
-          (fun fi (_, _, bx, by) ->
-            let x = d.x and y = d.y in
+    for di = 0 to nd - 1 do
+      let d = Array.unsafe_get e.dangling di in
+      let x = d.x and y = d.y in
+      let rec check_feet fi = function
+        | [] -> ()
+        | (_, _, bx, by) :: rest ->
             if
               max x bx >= bb.xmin
               && min x bx <= bb.xmax
@@ -1400,9 +1402,11 @@ let blocked e (w : way) =
                 || go (k + 1)
               in
               go 0
-            then out := (di, fi) :: !out)
-          d.feet)
-      e.dangling;
+            then out := (di, fi) :: !out;
+            check_feet (fi + 1) rest
+      in
+      check_feet 0 d.feet
+    done;
     List.rev !out
   end
 

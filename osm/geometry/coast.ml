@@ -51,9 +51,9 @@ type ends = {
 
 let way_of_slices ~ids ~firsts ~lasts ~lons ~lats k =
   {
-    CL.id = Slice.get ids k;
-    first_node = Slice.get firsts k;
-    last_node = Slice.get lasts k;
+    CL.id = Slice.Int.get ids k;
+    first_node = Slice.Int.get firsts k;
+    last_node = Slice.Int.get lasts k;
     coords =
       Geom.Coords.of_arrays
         (Slice.get_int_array lons k)
@@ -88,9 +88,9 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
         match valid_rect with
         | None -> ()
         | Some r ->
-            let ids = Batch.column b CT.osm_id
-            and firsts = Batch.column b CT.first_node
-            and lasts = Batch.column b CT.last_node
+            let ids = Slice.Int.of_slice (Batch.column b CT.osm_id)
+            and firsts = Slice.Int.of_slice (Batch.column b CT.first_node)
+            and lasts = Slice.Int.of_slice (Batch.column b CT.last_node)
             and lons = Batch.column b CT.lons
             and lats = Batch.column b CT.lats in
             let chunk =
@@ -138,9 +138,9 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
           (fun b ->
             let nb = Batch.length b in
             if nb > 0 then begin
-              let ids = Batch.column b CT.osm_id
-              and firsts = Batch.column b CT.first_node
-              and lasts = Batch.column b CT.last_node
+              let ids = Slice.Int.of_slice (Batch.column b CT.osm_id)
+              and firsts = Slice.Int.of_slice (Batch.column b CT.first_node)
+              and lasts = Slice.Int.of_slice (Batch.column b CT.last_node)
               and lons = Batch.column b CT.lons
               and lats = Batch.column b CT.lats in
               if Engine_pool.Pool.parallel () && nb >= 64 then begin
@@ -272,7 +272,10 @@ let cell_udf g =
               CL.id = Slice.get ids k;
               first_node = Slice.get first k;
               last_node = Slice.get last k;
-              coords = Shapes.coords (Slice.get lons k) (Slice.get lats k);
+              coords =
+                Geom.Coords.of_arrays
+                  (Slice.get_int_array lons k)
+                  (Slice.get_int_array lats k);
             })
       in
       let c = CL.cell_sea g i j ways in
@@ -302,14 +305,6 @@ let cell_udf g =
       Record.set out O.land_kinds (List.map CL.kind c.land_diagnostics);
       Record.set out O.land_messages (List.map message c.land_diagnostics))
 
-let way_of_input row =
-  {
-    CL.id = Row.get row Way_in.osm_id;
-    first_node = Row.get row Way_in.first_node;
-    last_node = Row.get row Way_in.last_node;
-    coords = Shapes.coords (Row.get row Way_in.lons) (Row.get row Way_in.lats);
-  }
-
 let cells t ~coastlines =
   let g = grid_of t in
   let ext f = List.map f t.extensions in
@@ -334,26 +329,34 @@ let cells t ~coastlines =
   let module O = Cell_out in
   Q.union [ coastline_ways; Q.scan extensions ]
   |> Q.bind Way_in.def
-  |> Q.flat_map "sea_fragments" Fragment.def
+  |> Q.flat_map_batch "sea_fragments" Fragment.def
        [
          Way_in.osm_id;
          Way_in.first_node;
          Way_in.last_node;
          Way_in.lons;
          Way_in.lats;
-       ] (fun row out ->
-         List.iter
-           (fun ((i, j), (f : CL.way)) ->
-             let xs, ys = Geom.Coords.to_arrays f.coords in
-             Rows.add out (fun r ->
-                 Record.set r Fragment.j j;
-                 Record.set r Fragment.i i;
-                 Record.set r Fragment.id f.id;
-                 Record.set r Fragment.first_node f.first_node;
-                 Record.set r Fragment.last_node f.last_node;
-                 Record.set_int_array r Fragment.lons xs;
-                 Record.set_int_array r Fragment.lats ys))
-           (CL.fragments g (way_of_input row)))
+       ] (fun b out ->
+         let ids = Slice.Int.of_slice (Batch.column b Way_in.osm_id)
+         and firsts = Slice.Int.of_slice (Batch.column b Way_in.first_node)
+         and lasts = Slice.Int.of_slice (Batch.column b Way_in.last_node)
+         and lons = Batch.column b Way_in.lons
+         and lats = Batch.column b Way_in.lats in
+         fun row ->
+           let w = way_of_slices ~ids ~firsts ~lasts ~lons ~lats row in
+           List.iter
+             (fun ((i, j), (f : CL.way)) ->
+               let xs, ys = Geom.Coords.to_arrays f.coords in
+               let r = Rows.record out in
+               Record.set_int r Fragment.j j;
+               Record.set_int r Fragment.i i;
+               Record.set_int r Fragment.id f.id;
+               Record.set_int r Fragment.first_node f.first_node;
+               Record.set_int r Fragment.last_node f.last_node;
+               Record.set_int_array r Fragment.lons xs;
+               Record.set_int_array r Fragment.lats ys;
+               Rows.commit out)
+             (CL.fragments g w))
   |> Q.order_by [ Fragment.j; Fragment.i ]
   |> Q.group_by [ Fragment.j; Fragment.i ] [ cell_udf g ]
   |> Q.select
@@ -617,9 +620,19 @@ let assembly t ~cells =
           (List.filteri
              (fun k _ -> k < max_messages)
              (List.map message global @ cell_messages));
-        Record.set out SA.run_j (List.map (fun (j, _, _) -> j) runs);
-        Record.set out SA.run_first (List.map (fun (_, a, _) -> a) runs);
-        Record.set out SA.run_last (List.map (fun (_, _, b) -> b) runs))
+        let n_runs = List.length runs in
+        let rj = Array.make n_runs 0
+        and ra = Array.make n_runs 0
+        and rb = Array.make n_runs 0 in
+        List.iteri
+          (fun idx (j, a, b) ->
+            Array.unsafe_set rj idx j;
+            Array.unsafe_set ra idx a;
+            Array.unsafe_set rb idx b)
+          runs;
+        Record.set_int_array out SA.run_j rj;
+        Record.set_int_array out SA.run_first ra;
+        Record.set_int_array out SA.run_last rb)
   in
   Q.scan cells |> Q.group_by [] [ udf ]
 
@@ -635,33 +648,56 @@ module Piece = struct
   let polygons = Table.list def Type.int "polygons"
 end
 
-let emit_piece out i j (mp : Geom.Multi_polygon.t) =
-  if Geom.Multi_polygon.num_polygons mp > 0 then begin
-    let xs, ys = Geom.Coords.to_arrays mp.coords in
-    Rows.add out (fun r ->
-        Record.set r Piece.j j;
-        Record.set r Piece.i i;
-        Record.set_int_array r Piece.lons xs;
-        Record.set_int_array r Piece.lats ys;
-        Record.set_int_array r Piece.rings mp.rings;
-        Record.set_int_array r Piece.polygons mp.polygons)
-  end
+let cell_ring_rings = [| 0; 4 |]
+let cell_ring_polys = [| 0; 1 |]
+
+let cell_ring_buf_key =
+  Domain.DLS.new_key (fun () -> (Array.make 4 0, Array.make 4 0))
+
+let emit_cell_ring out (g : CL.grid) i j =
+  let r = CL.cell_rect g i j in
+  let xs, ys = Domain.DLS.get cell_ring_buf_key in
+  Array.unsafe_set xs 0 r.xmin;
+  Array.unsafe_set xs 1 r.xmax;
+  Array.unsafe_set xs 2 r.xmax;
+  Array.unsafe_set xs 3 r.xmin;
+  Array.unsafe_set ys 0 r.ymin;
+  Array.unsafe_set ys 1 r.ymin;
+  Array.unsafe_set ys 2 r.ymax;
+  Array.unsafe_set ys 3 r.ymax;
+  let o = Rows.record out in
+  Record.set_int o Piece.j j;
+  Record.set_int o Piece.i i;
+  Record.set_int_array o Piece.lons xs;
+  Record.set_int_array o Piece.lats ys;
+  Record.set_int_array o Piece.rings cell_ring_rings;
+  Record.set_int_array o Piece.polygons cell_ring_polys;
+  Rows.commit out
 
 let pieces t ~cells ~assembly =
   let g = grid_of t in
   (* What the assembly row says (read once). *)
   let runs = ref [] and complete = ref true and kinds = ref "" in
-  Q.iter_rows
-    (fun row ->
-      let l e = Row.get row e in
-      runs :=
-        List.map2
-          (fun j (a, b) -> (j, a, b))
-          (l SA.run_j)
-          (List.combine (l SA.run_first) (l SA.run_last));
-      complete := l SA.complete;
-      kinds := l SA.diagnostics)
-    (Q.scan assembly);
+  Q.iter_batches
+    (fun b ->
+      if Batch.length b > 0 then begin
+        let rj = Slice.get_int_array (Batch.column b SA.run_j) 0
+        and ra = Slice.get_int_array (Batch.column b SA.run_first) 0
+        and rb = Slice.get_int_array (Batch.column b SA.run_last) 0 in
+        let acc = ref [] in
+        for k = Array.length rj - 1 downto 0 do
+          acc :=
+            ( Array.unsafe_get rj k,
+              Array.unsafe_get ra k,
+              Array.unsafe_get rb k )
+            :: !acc
+        done;
+        runs := !acc;
+        complete := Slice.Bool.get (Slice.Bool.of_slice (Batch.column b SA.complete)) 0;
+        kinds := Slice.get (Batch.column b SA.diagnostics) 0
+      end)
+    (Q.scan assembly
+    |> Q.select [ SA.run_j; SA.run_first; SA.run_last; SA.complete; SA.diagnostics ]);
   let water = runs_by_row !runs in
   (* Cells not crossed: emitted from their own row, whichever variant. *)
   let not_crossed = Pair_tbl.create 64 in
@@ -704,34 +740,41 @@ let pieces t ~cells ~assembly =
                if use_water then (w_lons, w_lats, w_rings, w_polys)
                else (l_lons, l_lats, l_rings, l_polys)
              in
-             if Slice.list_length polys_s k > 1 then
-               Rows.add out (fun r ->
-                   Record.set r Piece.j j;
-                   Record.set r Piece.i i;
-                   Record.copy_from r Piece.lons lons_s k;
-                   Record.copy_from r Piece.lats lats_s k;
-                   Record.copy_from r Piece.rings rings_s k;
-                   Record.copy_from r Piece.polygons polys_s k))
+             if Slice.list_length polys_s k > 1 then begin
+               let r = Rows.record out in
+               Record.set_int r Piece.j j;
+               Record.set_int r Piece.i i;
+               Record.copy_from r Piece.lons lons_s k;
+               Record.copy_from r Piece.lats lats_s k;
+               Record.copy_from r Piece.rings rings_s k;
+               Record.copy_from r Piece.polygons polys_s k;
+               Rows.commit out
+             end)
   in
   let filled =
     Q.scan assembly
     |> Q.select [ SA.run_j; SA.run_first; SA.run_last ]
     |> Q.unnest [ SA.run_j; SA.run_first; SA.run_last ]
-    |> Q.flat_map "sea_filled" Piece.def
+    |> Q.flat_map_batch "sea_filled" Piece.def
          [
            col ~ty:Type.int "run_j";
            col ~ty:Type.int "run_first";
            col ~ty:Type.int "run_last";
          ]
-         (fun row out ->
-           let j = Row.get row (col ~ty:Type.int "run_j") in
-           for
-             i = Row.get row (col ~ty:Type.int "run_first")
-             to Row.get row (col ~ty:Type.int "run_last")
-           do
-             if not (Pair_tbl.mem not_crossed (i, j)) then
-               emit_piece out i j (CL.cell_ring g i j)
-           done)
+         (fun b out ->
+           let js = Slice.Int.of_slice (Batch.column b (col ~ty:Type.int "run_j"))
+           and a_s =
+             Slice.Int.of_slice (Batch.column b (col ~ty:Type.int "run_first"))
+           and b_s =
+             Slice.Int.of_slice (Batch.column b (col ~ty:Type.int "run_last"))
+           in
+           fun row ->
+             let j = Slice.Int.get js row in
+             let a = Slice.Int.get a_s row and hi = Slice.Int.get b_s row in
+             for i = a to hi do
+               if not (Pair_tbl.mem not_crossed (i, j)) then
+                 emit_cell_ring out g i j
+             done)
   in
   let columns = g.i1 - g.i0 + 1 in
   let only q =
