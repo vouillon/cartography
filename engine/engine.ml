@@ -192,13 +192,13 @@ module Record = struct
 
   let set r e v = P.Expr.record_set_some r e v
   let set_opt r e v = P.Expr.record_set r e v
-  let set_int r e v = P.Expr.record_set_int r e v
-  let set_bool r e v = P.Expr.record_set_bool r e v
-  let set_float r e v = P.Expr.record_set_float r e v
-  let set_string r e v = P.Expr.record_set_string r e v
-  let set_int_array r e arr = P.Expr.record_set_int_array r e arr
+  let[@inline] set_int r e v = P.Expr.record_set_int r e v
+  let[@inline] set_bool r e v = P.Expr.record_set_bool r e v
+  let[@inline] set_float r e v = P.Expr.record_set_float r e v
+  let[@inline] set_string r e v = P.Expr.record_set_string r e v
+  let[@inline] set_int_array r e arr = P.Expr.record_set_int_array r e arr
 
-  let set_int_subarray r e arr pos len =
+  let[@inline] set_int_subarray r e arr pos len =
     P.Expr.record_set_int_subarray r e arr pos len
 
   let set_float_array r e arr = P.Expr.record_set_float_array r e arr

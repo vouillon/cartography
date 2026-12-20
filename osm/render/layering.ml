@@ -198,7 +198,35 @@ type compiled = {
   contraflow_row : int -> int -> bool;
   level_row : int -> int -> int;
   bucket_row : int -> int -> int;
+  line_meta_row : directed:bool -> int -> int -> int;
 }
+
+let parse_int_opt s =
+  let n = String.length s in
+  if n = 0 then None
+  else
+    let c0 = Char.code (String.unsafe_get s 0) in
+    let neg, start =
+      if c0 = 45 (* '-' *) then (true, 1)
+      else if c0 = 43 (* '+' *) then (false, 1)
+      else (false, 0)
+    in
+    if start >= n then None
+    else if n - start > 15 then int_of_string_opt s
+    else
+      let rec go i acc =
+        if i = n then Some (if neg then -acc else acc)
+        else
+          let ch = Char.code (String.unsafe_get s i) in
+          if ch >= 48 && ch <= 57 then go (i + 1) ((acc * 10) + (ch - 48))
+          else if
+            ch = 95 (* '_' *) || ch = 120 (* 'x' *) || ch = 88 (* 'X' *)
+            || ch = 111 (* 'o' *) || ch = 79 (* 'O' *) || ch = 98 (* 'b' *)
+            || ch = 66 (* 'B' *) || ch = 117 (* 'u' *) || ch = 85 (* 'U' *)
+          then int_of_string_opt s
+          else None
+      in
+      go start 0
 
 type cached_codes = {
   k_dict : C.dict_key;
@@ -216,6 +244,7 @@ type cached_codes = {
   k_highway : int;
   k_layer : int;
   k_bridge : int;
+  k_tunnel : int;
   v_yes : int;
   v_true : int;
   v_1 : int;
@@ -266,6 +295,7 @@ let compile ~keys:kc ~values:vc =
             k_highway = C.find_code kc "highway";
             k_layer = C.find_code kc "layer";
             k_bridge = C.find_code kc "bridge";
+            k_tunnel = C.find_code kc "tunnel";
             v_yes = C.find_code vc "yes";
             v_true = C.find_code vc "true";
             v_1 = C.find_code vc "1";
@@ -331,7 +361,7 @@ let compile ~keys:kc ~values:vc =
         else if k = d.k_bridge then if !bv < 0 then bv := C.code vc (v0 + j)
       done;
       let layer =
-        if !lv >= 0 then int_of_string_opt (C.get_string vc !lv) else None
+        if !lv >= 0 then parse_int_opt (C.get_string vc !lv) else None
       in
       let l =
         match layer with
@@ -395,7 +425,115 @@ let compile ~keys:kc ~values:vc =
     + (if ow then oneway_bit else 0)
     + if ow && contraflow_row c row then contraflow_bit else 0
   in
-  { oneway_row; contraflow_row; level_row; bucket_row }
+  let line_meta_row ~directed:dir c row =
+    let want_ow = directed c in
+    let want_lv = layered c in
+    let want_cf = dir && want_ow && has_arrows c in
+    let k0 = C.row_start kc row and k1 = C.row_end kc row in
+    let v0 = C.row_start vc row in
+    let len = k1 - k0 in
+    let ow_v = ref (-1)
+    and jv = ref (-1)
+    and hv = ref (-1)
+    and lv = ref (-1)
+    and bv = ref (-1)
+    and tv = ref (-1)
+    and owb = ref (-1)
+    and cw = ref (-1)
+    and cwl = ref (-1)
+    and cwr = ref (-1)
+    and cwlo = ref (-1)
+    and cwro = ref (-1) in
+    for j = 0 to len - 1 do
+      let k = C.code kc (k0 + j) in
+      if k = d.k_layer then (if !lv < 0 then lv := C.code vc (v0 + j))
+      else if k = d.k_bridge then (if !bv < 0 then bv := C.code vc (v0 + j))
+      else if k = d.k_tunnel then (if !tv < 0 then tv := C.code vc (v0 + j))
+      else if want_ow then begin
+        if k = d.k_oneway then (if !ow_v < 0 then ow_v := C.code vc (v0 + j))
+        else if k = d.k_junction then (if !jv < 0 then jv := C.code vc (v0 + j))
+        else if k = d.k_highway then (if !hv < 0 then hv := C.code vc (v0 + j))
+        else if want_cf then begin
+          if k = d.k_oneway_bicycle then
+            (if !owb < 0 then owb := C.code vc (v0 + j))
+          else if k = d.k_cycleway then
+            (if !cw < 0 then cw := C.code vc (v0 + j))
+          else if k = d.k_cycleway_left then
+            (if !cwl < 0 then cwl := C.code vc (v0 + j))
+          else if k = d.k_cycleway_right then
+            (if !cwr < 0 then cwr := C.code vc (v0 + j))
+          else if k = d.k_cycleway_left_ow then
+            (if !cwlo < 0 then cwlo := C.code vc (v0 + j))
+          else if k = d.k_cycleway_right_ow then
+            if !cwro < 0 then cwro := C.code vc (v0 + j)
+        end
+      end
+    done;
+    let ow =
+      if not want_ow then 0
+      else
+        let ov = !ow_v in
+        if ov >= 0 then
+          if ov = d.v_yes || ov = d.v_true || ov = d.v_1 then 1
+          else if ov = d.v_m1 || ov = d.v_reverse then -1
+          else if
+            ov = d.v_no || ov = d.v_false || ov = d.v_0 || ov = d.v_reversible
+            || ov = d.v_alternating
+          then 0
+          else if !jv >= 0 && (!jv = d.v_roundabout || !jv = d.v_circular) then
+            1
+          else if !hv >= 0 && (!hv = d.v_motorway || !hv = d.v_motorway_link)
+          then 1
+          else 0
+        else if !jv >= 0 && (!jv = d.v_roundabout || !jv = d.v_circular) then 1
+        else if !hv >= 0 && (!hv = d.v_motorway || !hv = d.v_motorway_link) then
+          1
+        else 0
+    in
+    let layer_opt =
+      if !lv >= 0 then parse_int_opt (C.get_string vc !lv) else None
+    in
+    let bridge = !bv >= 0 && !bv <> d.v_no in
+    let tunnel = !tv >= 0 && !tv <> d.v_no in
+    let level =
+      if not want_lv then 0
+      else
+        let l =
+          match layer_opt with Some l -> l | None -> if bridge then 1 else 0
+        in
+        if l < 0 then underpass_level else min 2 l
+    in
+    let cf =
+      if want_cf && ow <> 0 then
+        let owb = !owb in
+        if owb >= 0 then
+          if
+            owb = d.v_yes || owb = d.v_true || owb = d.v_1 || owb = d.v_m1
+            || owb = d.v_reverse
+          then false
+          else if owb = d.v_no || owb = d.v_false || owb = d.v_0 then true
+          else
+            is_opp !cw || is_opp !cwl || is_opp !cwr || is_cf_ow !cwlo
+            || is_cf_ow !cwro
+        else
+          is_opp !cw || is_opp !cwl || is_opp !cwr || is_cf_ow !cwlo
+          || is_cf_ow !cwro
+      else false
+    in
+    let bucket =
+      level
+      + (if dir && ow <> 0 then oneway_bit else 0)
+      + if cf then contraflow_bit else 0
+    in
+    let state_layer =
+      match layer_opt with Some l -> max (-100) (min 100 l) | None -> 0
+    in
+    let state =
+      ((state_layer + 100) * 4) + (2 * Bool.to_int bridge) + Bool.to_int tunnel
+    in
+    (state lsl 6) lor (bucket lsl 2) lor (ow + 1)
+  in
+  { oneway_row; contraflow_row; level_row; bucket_row; line_meta_row }
 
 (* The least zooms of the arrows and of the casings of layered classes: below them, a
    tier needs neither the one-way bit nor the levels (see the mli). *)

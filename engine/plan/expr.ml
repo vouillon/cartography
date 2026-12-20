@@ -404,7 +404,7 @@ let record_set_some : type a. record_out -> a t -> a -> unit =
                 out.out_name name (Type.to_string declared) (Type.to_string ty)
           | Some Equal -> write_val out k ty v))
 
-let record_set_int (out : record_out) (e : int t) (v : int) =
+let[@inline] record_set_int (out : record_out) (e : int t) (v : int) =
   match e with
   | Column c
     when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
@@ -413,7 +413,7 @@ let record_set_int (out : record_out) (e : int t) (v : int) =
       Array.unsafe_set out.tags idx 1
   | _ -> record_set_some out e v
 
-let record_set_bool (out : record_out) (e : bool t) (v : bool) =
+let[@inline] record_set_bool (out : record_out) (e : bool t) (v : bool) =
   match e with
   | Column c
     when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
@@ -422,7 +422,7 @@ let record_set_bool (out : record_out) (e : bool t) (v : bool) =
       Array.unsafe_set out.tags idx 3
   | _ -> record_set_some out e v
 
-let record_set_float (out : record_out) (e : float t) (v : float) =
+let[@inline] record_set_float (out : record_out) (e : float t) (v : float) =
   match e with
   | Column c
     when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
@@ -431,7 +431,7 @@ let record_set_float (out : record_out) (e : float t) (v : float) =
       Array.unsafe_set out.tags idx 2
   | _ -> record_set_some out e v
 
-let record_set_string (out : record_out) (e : string t) (v : string) =
+let[@inline] record_set_string (out : record_out) (e : string t) (v : string) =
   match e with
   | Column c
     when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
@@ -466,7 +466,22 @@ let record_set : type a. record_out -> a t -> a option -> unit =
               | Some v -> write_val out k ty v
               | None -> Array.unsafe_set out.tags k 0)))
 
-let record_set_int_subarray (out : record_out) (e : int list t)
+let[@inline never] record_set_int_subarray_slow (out : record_out)
+    (e : int list t) (arr : int array) (pos : int) (len : int) =
+  let name, k = find_field_index ~fn:"Record.set_int_subarray" out e in
+  let (Type.Any declared) = snd (Array.unsafe_get out.fields k) in
+  match Type.equal (Type.List Type.Int) declared with
+  | None ->
+      Error.fail
+        "Record.set_int_subarray (%s): %s has type %s, used as int list"
+        out.out_name name (Type.to_string declared)
+  | Some Equal ->
+      Array.unsafe_set out.arr_vals k arr;
+      Array.unsafe_set out.arr_pos k pos;
+      Array.unsafe_set out.arr_len k len;
+      Array.unsafe_set out.tags k 5
+
+let[@inline] record_set_int_subarray (out : record_out) (e : int list t)
     (arr : int array) (pos : int) (len : int) =
   match e with
   | Column c
@@ -476,21 +491,10 @@ let record_set_int_subarray (out : record_out) (e : int list t)
       Array.unsafe_set out.arr_pos idx pos;
       Array.unsafe_set out.arr_len idx len;
       Array.unsafe_set out.tags idx 5
-  | _ -> (
-      let name, k = find_field_index ~fn:"Record.set_int_subarray" out e in
-      let (Type.Any declared) = snd (Array.unsafe_get out.fields k) in
-      match Type.equal (Type.List Type.Int) declared with
-      | None ->
-          Error.fail
-            "Record.set_int_subarray (%s): %s has type %s, used as int list"
-            out.out_name name (Type.to_string declared)
-      | Some Equal ->
-          Array.unsafe_set out.arr_vals k arr;
-          Array.unsafe_set out.arr_pos k pos;
-          Array.unsafe_set out.arr_len k len;
-          Array.unsafe_set out.tags k 5)
+  | _ -> record_set_int_subarray_slow out e arr pos len
 
-let record_set_int_array (out : record_out) (e : int list t) (arr : int array) =
+let[@inline] record_set_int_array (out : record_out) (e : int list t)
+    (arr : int array) =
   record_set_int_subarray out e arr 0 (Array.length arr)
 
 let record_set_float_array (out : record_out) (e : float list t)

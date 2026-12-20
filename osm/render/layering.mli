@@ -90,6 +90,10 @@ type compiled = {
   contraflow_row : int -> int -> bool;
   level_row : int -> int -> int;
   bucket_row : int -> int -> int;
+  line_meta_row : directed:bool -> int -> int -> int;
+      (** Single-pass packed [(state lsl 6) lor (bucket lsl 2) lor (ow + 1)]
+          where [ow] is in [-1..1], [bucket] is in [0..15], and [state] encodes
+          [(clamp(-100,100,layer) + 100) * 4 + 2 * bridge + tunnel]. *)
 }
 
 val compile :

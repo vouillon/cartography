@@ -402,7 +402,8 @@ module Builder = struct
 
   let empty_i32 = B.create B.int32 0
   let empty_i64 = B.create B.int64 0
-  let[@inline always] fits_i32 v = v >= -0x8000_0000 && v <= 0x7fff_ffff
+  let[@inline always] fits_i32 v =
+    ((v + 0x8000_0000) land lnot 0xffff_ffff) = 0
 
   type int_store = {
     mutable is32 : bool;
@@ -857,7 +858,17 @@ module Builder = struct
       let base = s.values.length in
       if vs.is32 && base + len <= vs.cap32 then begin
         let buf32 = vs.buf32 in
-        if len = 2 then begin
+        if len = 1 then begin
+          let x0 = Array.unsafe_get arr pos in
+          if fits_i32 x0 then begin
+            A.unsafe_set buf32 base (Int32.of_int x0);
+            s.values.length <- base + 1;
+            A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + 1));
+            b.length <- n + 1
+          end
+          else add_int_subarray_slow b s arr pos 1
+        end
+        else if len = 2 then begin
           let x0 = Array.unsafe_get arr pos
           and x1 = Array.unsafe_get arr (pos + 1) in
           if (((x0 + 0x80000000) lor (x1 + 0x80000000)) land lnot 0xffffffff) = 0
@@ -892,21 +903,17 @@ module Builder = struct
           else add_int_subarray_slow b s arr pos 4
         end
         else if len <= 16 then begin
-          let k = ref 0 in
-          while
-            !k < len
-            &&
-            let x = Array.unsafe_get arr (pos + !k) in
-            if fits_i32 x then begin
-              A.unsafe_set buf32 (base + !k) (Int32.of_int x);
-              incr k;
-              true
-            end
-            else false
-          do
-            ()
-          done;
-          if !k = len then begin
+          let rec go k =
+            if k = len then true
+            else
+              let x = Array.unsafe_get arr (pos + k) in
+              if fits_i32 x then begin
+                A.unsafe_set buf32 (base + k) (Int32.of_int x);
+                go (k + 1)
+              end
+              else false
+          in
+          if go 0 then begin
             s.values.length <- base + len;
             A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + len));
             b.length <- n + 1

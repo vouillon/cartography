@@ -262,7 +262,7 @@ let raw_lines ?route_flags ?tier (module M : F.LINES) table =
        ~at_most_one:(Option.is_none route_flags)
        "classify_line" Raw_line_out.def
        [ M.osm_id; M.tag_keys; M.tag_values ] (fun b out ->
-         let osm_id_c = Batch.column b M.osm_id in
+         let osm_id_v = Slice.Int.of_slice (Batch.column b M.osm_id) in
          let kc =
            Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
          in
@@ -273,21 +273,26 @@ let raw_lines ?route_flags ?tier (module M : F.LINES) table =
          fun row ->
            let c = classify row in
            if c >= 0 then begin
-             let oid = Slice.get osm_id_c row in
-             Rows.add out (fun o ->
-                 Record.set o Raw_line_out.cls c;
-                 Record.set o Raw_line_out.out_osm_id oid);
+             let oid = Slice.Int.get osm_id_v row in
+             let o = Rows.record out in
+             Record.set_int o Raw_line_out.cls c;
+             Record.set_int o Raw_line_out.out_osm_id oid;
+             Rows.commit out;
              match route_flags with
              | Some rf_fn ->
                  let rf = rf_fn oid in
-                 if rf land 1 <> 0 && bike_route_cls >= 0 then
-                   Rows.add out (fun o ->
-                       Record.set o Raw_line_out.cls bike_route_cls;
-                       Record.set o Raw_line_out.out_osm_id (oid + (1 lsl 48)));
-                 if rf land 2 <> 0 && hike_route_cls >= 0 then
-                   Rows.add out (fun o ->
-                       Record.set o Raw_line_out.cls hike_route_cls;
-                       Record.set o Raw_line_out.out_osm_id (oid + (2 lsl 48)))
+                 if rf land 1 <> 0 && bike_route_cls >= 0 then begin
+                   let o = Rows.record out in
+                   Record.set_int o Raw_line_out.cls bike_route_cls;
+                   Record.set_int o Raw_line_out.out_osm_id (oid + (1 lsl 48));
+                   Rows.commit out
+                 end;
+                 if rf land 2 <> 0 && hike_route_cls >= 0 then begin
+                   let o = Rows.record out in
+                   Record.set_int o Raw_line_out.cls hike_route_cls;
+                   Record.set_int o Raw_line_out.out_osm_id (oid + (2 lsl 48));
+                   Rows.commit out
+                 end
              | None -> ()
            end)
   |> common ~cls:Raw_line_out.cls ~bucket ~osm_type:(E.string "way")
@@ -346,52 +351,55 @@ let joined ?tier table =
            J.max_lat;
            J.hilbert;
          ] (fun b out ->
-           let osm_id_c = Batch.column b J.osm_id in
-           let cls_c = Batch.column b J.cls in
-           let bucket_c = Batch.column b J.bucket in
+           let osm_id_v = Slice.Int.of_slice (Batch.column b J.osm_id) in
+           let cls_v = Slice.Int.of_slice (Batch.column b J.cls) in
+           let bucket_v = Slice.Int.of_slice (Batch.column b J.bucket) in
            let lons_c = Batch.column b J.lons in
            let lats_c = Batch.column b J.lats in
            let ways_c = Batch.column b J.ways in
            let starts_c = Batch.column b J.starts in
-           let min_lon_c = Batch.column b J.min_lon in
-           let min_lat_c = Batch.column b J.min_lat in
-           let max_lon_c = Batch.column b J.max_lon in
-           let max_lat_c = Batch.column b J.max_lat in
-           let hilbert_c = Batch.column b J.hilbert in
+           let min_lon_v = Slice.Int.of_slice (Batch.column b J.min_lon) in
+           let min_lat_v = Slice.Int.of_slice (Batch.column b J.min_lat) in
+           let max_lon_v = Slice.Int.of_slice (Batch.column b J.max_lon) in
+           let max_lat_v = Slice.Int.of_slice (Batch.column b J.max_lat) in
+           let hilbert_v = Slice.Int.of_slice (Batch.column b J.hilbert) in
            fun row ->
              let emit ~osm_id ~lons ~lats (x0, y0, x1, y1) hilbert =
-               Rows.add out (fun o ->
-                   Record.set o Run.osm_id osm_id;
-                   Record.set_int_array o Run.lons lons;
-                   Record.set_int_array o Run.lats lats;
-                   Record.set o Run.min_lon x0;
-                   Record.set o Run.min_lat y0;
-                   Record.set o Run.max_lon x1;
-                   Record.set o Run.max_lat y1;
-                   Record.set o Run.hilbert hilbert)
+               let o = Rows.record out in
+               Record.set_int o Run.osm_id osm_id;
+               Record.set_int_array o Run.lons lons;
+               Record.set_int_array o Run.lats lats;
+               Record.set_int o Run.min_lon x0;
+               Record.set_int o Run.min_lat y0;
+               Record.set_int o Run.max_lon x1;
+               Record.set_int o Run.max_lat y1;
+               Record.set_int o Run.hilbert hilbert;
+               Rows.commit out
              in
              let whole ~lons ~lats () =
-               emit ~osm_id:(Slice.get osm_id_c row) ~lons ~lats
-                 ( Slice.get min_lon_c row,
-                   Slice.get min_lat_c row,
-                   Slice.get max_lon_c row,
-                   Slice.get max_lat_c row )
-                 (Slice.get hilbert_c row)
+               emit ~osm_id:(Slice.Int.get osm_id_v row) ~lons ~lats
+                 ( Slice.Int.get min_lon_v row,
+                   Slice.Int.get min_lat_v row,
+                   Slice.Int.get max_lon_v row,
+                   Slice.Int.get max_lat_v row )
+                 (Slice.Int.get hilbert_v row)
              in
              if
-               Slice.get bucket_c row land 3 > 0
-               || Layering.beside (Slice.get cls_c row)
+               Slice.Int.get bucket_v row land 3 > 0
+               || Layering.beside (Slice.Int.get cls_v row)
                || Slice.list_length starts_c row = 1
-             then
-               Rows.add out (fun o ->
-                   Record.set o Run.osm_id (Slice.get osm_id_c row);
-                   Record.copy_from o Run.lons lons_c row;
-                   Record.copy_from o Run.lats lats_c row;
-                   Record.set o Run.min_lon (Slice.get min_lon_c row);
-                   Record.set o Run.min_lat (Slice.get min_lat_c row);
-                   Record.set o Run.max_lon (Slice.get max_lon_c row);
-                   Record.set o Run.max_lat (Slice.get max_lat_c row);
-                   Record.set o Run.hilbert (Slice.get hilbert_c row))
+             then begin
+               let o = Rows.record out in
+               Record.set_int o Run.osm_id (Slice.Int.get osm_id_v row);
+               Record.copy_from o Run.lons lons_c row;
+               Record.copy_from o Run.lats lats_c row;
+               Record.set_int o Run.min_lon (Slice.Int.get min_lon_v row);
+               Record.set_int o Run.min_lat (Slice.Int.get min_lat_v row);
+               Record.set_int o Run.max_lon (Slice.Int.get max_lon_v row);
+               Record.set_int o Run.max_lat (Slice.Int.get max_lat_v row);
+               Record.set_int o Run.hilbert (Slice.Int.get hilbert_v row);
+               Rows.commit out
+             end
              else
                let starts = Slice.get_int_array starts_c row in
                let lons = Slice.get_int_array lons_c row

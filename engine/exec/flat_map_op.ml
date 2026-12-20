@@ -291,20 +291,25 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
       in
       let cur_row = ref 0 and cur_rank = ref 0 in
       let commit () =
-        if !count = 0 then init_builders ();
+        let c = !count in
+        if c = 0 then init_builders ();
         if n_int > 0 then begin
           let blds = ab.w_int_b in
           for j = 0 to n_int - 1 do
             let k = Array.unsafe_get w_int_k j in
             let t = Array.unsafe_get tags k in
-            Array.unsafe_set tags k 0;
             let bld = Array.unsafe_get blds j in
-            if t = 1 then Builder.add_int bld (Array.unsafe_get int_vals k)
+            if t = 1 then begin
+              Array.unsafe_set tags k 0;
+              Builder.add_int bld (Array.unsafe_get int_vals k)
+            end
             else if t = 0 then Builder.add_null bld
-            else if t = 6 then
+            else if t = 6 then begin
+              Array.unsafe_set tags k 0;
               add_from_cached Type.Int bld
                 (Array.unsafe_get w_int_c j)
                 slice_cols slice_rows k
+            end
             else assert false
           done
         end;
@@ -313,15 +318,18 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
           for j = 0 to n_bool - 1 do
             let k = Array.unsafe_get w_bool_k j in
             let t = Array.unsafe_get tags k in
-            Array.unsafe_set tags k 0;
             let bld = Array.unsafe_get blds j in
-            if t = 3 then
+            if t = 3 then begin
+              Array.unsafe_set tags k 0;
               Builder.add_bool bld (Array.unsafe_get int_vals k <> 0)
+            end
             else if t = 0 then Builder.add_null bld
-            else if t = 6 then
+            else if t = 6 then begin
+              Array.unsafe_set tags k 0;
               add_from_cached Type.Bool bld
                 (Array.unsafe_get w_bool_c j)
                 slice_cols slice_rows k
+            end
             else assert false
           done
         end;
@@ -352,14 +360,18 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
           for j = 0 to n_flt - 1 do
             let k = Array.unsafe_get w_flt_k j in
             let t = Array.unsafe_get tags k in
-            Array.unsafe_set tags k 0;
             let bld = Array.unsafe_get blds j in
-            if t = 2 then Builder.add_float bld (Array.unsafe_get float_vals k)
+            if t = 2 then begin
+              Array.unsafe_set tags k 0;
+              Builder.add_float bld (Array.unsafe_get float_vals k)
+            end
             else if t = 0 then Builder.add_null bld
-            else if t = 6 then
+            else if t = 6 then begin
+              Array.unsafe_set tags k 0;
               add_from_cached Type.Float bld
                 (Array.unsafe_get w_flt_c j)
                 slice_cols slice_rows k
+            end
             else assert false
           done
         end;
@@ -368,14 +380,18 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
           for j = 0 to n_str - 1 do
             let k = Array.unsafe_get w_str_k j in
             let t = Array.unsafe_get tags k in
-            Array.unsafe_set tags k 0;
             let bld = Array.unsafe_get blds j in
-            if t = 4 then Builder.add_string bld (Array.unsafe_get str_vals k)
+            if t = 4 then begin
+              Array.unsafe_set tags k 0;
+              Builder.add_string bld (Array.unsafe_get str_vals k)
+            end
             else if t = 0 then Builder.add_null bld
-            else if t = 6 then
+            else if t = 6 then begin
+              Array.unsafe_set tags k 0;
               add_from_cached Type.String bld
                 (Array.unsafe_get w_str_c j)
                 slice_cols slice_rows k
+            end
             else assert false
           done
         end;
@@ -385,7 +401,6 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
             (Array.unsafe_get fbs j) ()
           done
         end;
-        let c = !count in
         if npass > 0 then begin
           let i = !cur_row in
           if c = 0 then first_src := i

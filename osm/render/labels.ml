@@ -162,8 +162,18 @@ let emit_point out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id
   let lons, lats = Domain.DLS.get point_buf_key in
   Array.unsafe_set lons 0 lon;
   Array.unsafe_set lats 0 lat;
-  emit out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id ~lons
-    ~lats
+  let o = Rows.record out in
+  Record.set_int o Label.cls cls;
+  Record.set_int o Label.priority priority;
+  Record.set_float o Label.min_zoom min_zoom;
+  Record.set_float o Label.max_zoom max_zoom;
+  Record.set_string o Label.text text;
+  Record.set_int o Label.osm_type osm_type;
+  Record.set_int o Label.osm_id osm_id;
+  Record.set_int_subarray o Label.lons lons 0 1;
+  Record.set_int_subarray o Label.lats lats 0 1;
+  Record.set_int o Label.hilbert (Spatial.Hilbert.of_lon_lat lon lat);
+  Rows.commit out
 
 let finish q =
   q
@@ -1420,8 +1430,10 @@ let polygon_labels_direct (t : Build.tables) cls_ba flg_ba =
            P.tag_values;
          ] (fun b out ->
            let meta_v = Slice.Int.of_slice (Batch.column b meta_col) in
-           let osm_type_c = Batch.column b P.osm_type
-           and osm_id_c = Batch.column b P.osm_id in
+           let osm_type_c =
+             Slice.String_codes.of_slice (Batch.column b P.osm_type)
+           and osm_id_v = Slice.Int.of_slice (Batch.column b P.osm_id) in
+           let v_rel = Slice.String_codes.find_code osm_type_c "relation" in
            let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
            and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
            and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
@@ -1454,15 +1466,17 @@ let polygon_labels_direct (t : Build.tables) cls_ba flg_ba =
                    | None -> ()
                    | Some (x, y, area_m2) ->
                        let osm_type =
-                         match Slice.get osm_type_c row with
-                         | "relation" -> 2
-                         | _ -> 1
+                         if
+                           v_rel >= 0
+                           && Slice.String_codes.code osm_type_c row = v_rel
+                         then 2
+                         else 1
                        in
                        emit_point out ~cls:acls
                          ~priority:(Label_style.size_priority ~cls:acls area_m2)
                          ~min_zoom:(Label_style.area_min_zoom ~cls:acls ~area_m2)
                          ~max_zoom:infinity ~text ~osm_type
-                         ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y)
+                         ~osm_id:(Slice.Int.get osm_id_v row) ~lon:x ~lat:y)
              end
              else if m land label_meta_hn <> 0 then
                match text_of ~cls:housenumber_cls row with
@@ -1474,13 +1488,16 @@ let polygon_labels_direct (t : Build.tables) cls_ba flg_ba =
                    | None -> ()
                    | Some (x, y, _) ->
                        let osm_type =
-                         match Slice.get osm_type_c row with
-                         | "relation" -> 2
-                         | _ -> 1
+                         if
+                           v_rel >= 0
+                           && Slice.String_codes.code osm_type_c row = v_rel
+                         then 2
+                         else 1
                        in
                        emit_point out ~cls:housenumber_cls ~priority:hn_c.base
                          ~min_zoom:hn_c.min_zoom ~max_zoom:hn_c.max_zoom ~text
-                         ~osm_type ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y))
+                         ~osm_type ~osm_id:(Slice.Int.get osm_id_v row) ~lon:x
+                         ~lat:y))
     |> finish
   in
   (q, meta_ba)
@@ -1493,9 +1510,9 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
     Q.scan t.points
     |> Q.flat_map_batch ~at_most_one:true "fixed_pt_label" Label.def
          [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
-           let osm_id_c = Batch.column b Pt.osm_id
-           and lon_c = Batch.column b Pt.lon
-           and lat_c = Batch.column b Pt.lat in
+           let osm_id_v = Slice.Int.of_slice (Batch.column b Pt.osm_id)
+           and lon_v = Slice.Int.of_slice (Batch.column b Pt.lon)
+           and lat_v = Slice.Int.of_slice (Batch.column b Pt.lat) in
            let kc =
              Slice.String_list_codes.of_slice (Batch.column b Pt.tag_keys)
            and vc =
@@ -1533,8 +1550,9 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
                | Some text ->
                    emit_point out ~cls ~priority:c.base ~min_zoom:c.min_zoom
                      ~max_zoom:c.max_zoom ~text ~osm_type:0
-                     ~osm_id:(Slice.get osm_id_c row)
-                     ~lon:(Slice.get lon_c row) ~lat:(Slice.get lat_c row)
+                     ~osm_id:(Slice.Int.get osm_id_v row)
+                     ~lon:(Slice.Int.get lon_v row)
+                     ~lat:(Slice.Int.get lat_v row)
              in
              (* No house number on a named node (a shop, ...), as on a named
                 polygon below. *)

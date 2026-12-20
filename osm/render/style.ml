@@ -1418,6 +1418,40 @@ let build_line_classifier kc vc =
     |> List.filter (fun k -> k >= 0)
     |> Array.of_list
   in
+  let line_key_map =
+    let pairs = ref [] in
+    let add k slot = if k >= 0 then pairs := (k, slot) :: !pairs in
+    add k_hw 0;
+    add k_tun 1;
+    add k_svc 2;
+    add k_fw 3;
+    add k_rw 4;
+    add k_pt 5;
+    add k_ww 6;
+    add k_aero 7;
+    add k_aerial 8;
+    add k_mm 9;
+    add k_route 10;
+    add k_nat 11;
+    add k_bar 12;
+    add k_pow 13;
+    add k_leis 14;
+    add k_acc 15;
+    add k_surf 16;
+    add k_tt 17;
+    add k_int 18;
+    add k_sac 19;
+    add k_bic 20;
+    add k_ford 21;
+    add k_cs 22;
+    add k_br 23;
+    add k_loc 24;
+    add k_indoor 25;
+    add k_layer 26;
+    add k_level 26;
+    Array.iter (fun k -> add k 27) k_cycle;
+    make_int_map !pairs
+  in
   let lane_base =
     Array.map
       (fun (cl : style_class) ->
@@ -1446,37 +1480,37 @@ let build_line_classifier kc vc =
     for j = 0 to len - 1 do
       let k = C.code kc (k0 + j) in
       if k = k_hw then (if !v_hw < 0 then v_hw := C.code vc (v0 + j))
-      else if k = k_tun then (if !v_tun < 0 then v_tun := C.code vc (v0 + j))
-      else if k = k_svc then (if !v_svc < 0 then v_svc := C.code vc (v0 + j))
-      else if k = k_fw then (if !v_fw < 0 then v_fw := C.code vc (v0 + j))
-      else if k = k_rw then (if !v_rw < 0 then v_rw := C.code vc (v0 + j))
-      else if k = k_pt then (if !v_pt < 0 then v_pt := C.code vc (v0 + j))
-      else if k = k_ww then (if !v_ww < 0 then v_ww := C.code vc (v0 + j))
-      else if k = k_aero then (if !v_aero < 0 then v_aero := C.code vc (v0 + j))
-      else if k = k_aerial then (
-        if !v_aerial < 0 then v_aerial := C.code vc (v0 + j))
-      else if k = k_mm then (if !v_mm < 0 then v_mm := C.code vc (v0 + j))
-      else if k = k_route then (
-        if !v_route < 0 then v_route := C.code vc (v0 + j))
-      else if k = k_nat then (if !v_nat < 0 then v_nat := C.code vc (v0 + j))
-      else if k = k_bar then (if !v_bar < 0 then v_bar := C.code vc (v0 + j))
-      else if k = k_pow then (if !v_pow < 0 then v_pow := C.code vc (v0 + j))
-      else if k = k_leis then (if !v_leis < 0 then v_leis := C.code vc (v0 + j))
-      else if k = k_acc then (if !v_acc < 0 then v_acc := C.code vc (v0 + j))
-      else if k = k_surf then (if !v_surf < 0 then v_surf := C.code vc (v0 + j))
-      else if k = k_tt then (if !v_tt < 0 then v_tt := C.code vc (v0 + j))
-      else if k = k_int then (if !v_int < 0 then v_int := C.code vc (v0 + j))
-      else if k = k_sac then (if !v_sac < 0 then v_sac := C.code vc (v0 + j))
-      else if k = k_bic then (if !v_bic < 0 then v_bic := C.code vc (v0 + j))
-      else if k = k_ford then (if !v_ford < 0 then v_ford := C.code vc (v0 + j))
-      else if k = k_cs then (if !v_cs < 0 then v_cs := C.code vc (v0 + j))
-      else if k = k_br then (if !v_br < 0 then v_br := C.code vc (v0 + j))
-      else if
-        (k = k_loc && C.code vc (v0 + j) = v_underground)
-        || (k = k_indoor && C.code vc (v0 + j) = v_yes)
-        || k = k_layer || k = k_level
-      then has_subsurface := true
-      else if Array.exists (fun c -> c = k) k_cycle then cycle := true
+      else
+        let slot = map_find line_key_map k in
+        if slot >= 0 then
+          match slot with
+          | 1 -> if !v_tun < 0 then v_tun := C.code vc (v0 + j)
+          | 2 -> if !v_svc < 0 then v_svc := C.code vc (v0 + j)
+          | 3 -> if !v_fw < 0 then v_fw := C.code vc (v0 + j)
+          | 4 -> if !v_rw < 0 then v_rw := C.code vc (v0 + j)
+          | 5 -> if !v_pt < 0 then v_pt := C.code vc (v0 + j)
+          | 6 -> if !v_ww < 0 then v_ww := C.code vc (v0 + j)
+          | 7 -> if !v_aero < 0 then v_aero := C.code vc (v0 + j)
+          | 8 -> if !v_aerial < 0 then v_aerial := C.code vc (v0 + j)
+          | 9 -> if !v_mm < 0 then v_mm := C.code vc (v0 + j)
+          | 10 -> if !v_route < 0 then v_route := C.code vc (v0 + j)
+          | 11 -> if !v_nat < 0 then v_nat := C.code vc (v0 + j)
+          | 12 -> if !v_bar < 0 then v_bar := C.code vc (v0 + j)
+          | 13 -> if !v_pow < 0 then v_pow := C.code vc (v0 + j)
+          | 14 -> if !v_leis < 0 then v_leis := C.code vc (v0 + j)
+          | 15 -> if !v_acc < 0 then v_acc := C.code vc (v0 + j)
+          | 16 -> if !v_surf < 0 then v_surf := C.code vc (v0 + j)
+          | 17 -> if !v_tt < 0 then v_tt := C.code vc (v0 + j)
+          | 18 -> if !v_int < 0 then v_int := C.code vc (v0 + j)
+          | 19 -> if !v_sac < 0 then v_sac := C.code vc (v0 + j)
+          | 20 -> if !v_bic < 0 then v_bic := C.code vc (v0 + j)
+          | 21 -> if !v_ford < 0 then v_ford := C.code vc (v0 + j)
+          | 22 -> if !v_cs < 0 then v_cs := C.code vc (v0 + j)
+          | 23 -> if !v_br < 0 then v_br := C.code vc (v0 + j)
+          | 24 -> if C.code vc (v0 + j) = v_underground then has_subsurface := true
+          | 25 -> if C.code vc (v0 + j) = v_yes then has_subsurface := true
+          | 26 -> has_subsurface := true
+          | _ -> cycle := true
     done;
     let is_platform_cand =
       (!v_pt >= 0 && !v_pt = v_platform)

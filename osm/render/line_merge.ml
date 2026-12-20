@@ -461,34 +461,6 @@ let rev_in_place a =
     Array.unsafe_set a j tmp
   done
 
-let compile_state ~keys:kc ~values:vc =
-  let module C = Slice.String_list_codes in
-  let k_layer = C.find_code kc "layer" in
-  let k_bridge = C.find_code kc "bridge" in
-  let k_tunnel = C.find_code kc "tunnel" in
-  let v_no = C.find_code vc "no" in
-  fun row ->
-    let k0 = C.row_start kc row and k1 = C.row_end kc row in
-    let v0 = C.row_start vc row in
-    let len = k1 - k0 in
-    let lv = ref (-1) and bv = ref (-1) and tv = ref (-1) in
-    for j = 0 to len - 1 do
-      let k = C.code kc (k0 + j) in
-      if k = k_layer then (if !lv < 0 then lv := C.code vc (v0 + j))
-      else if k = k_bridge then (if !bv < 0 then bv := C.code vc (v0 + j))
-      else if k = k_tunnel then if !tv < 0 then tv := C.code vc (v0 + j)
-    done;
-    let layer =
-      if !lv < 0 then 0
-      else
-        match int_of_string_opt (C.get_string vc !lv) with
-        | Some l -> max (-100) (min 100 l)
-        | None -> 0
-    in
-    let bridge = !bv >= 0 && !bv <> v_no in
-    let tunnel = !tv >= 0 && !tv <> v_no in
-    ((layer + 100) * 4) + (2 * Bool.to_int bridge) + Bool.to_int tunnel
-
 let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
   let route_flags =
     if only_directed_classes then fun _ -> 0 else Build.route_flags t
@@ -508,7 +480,7 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
            M.last_node;
            M.complete;
          ] (fun b out ->
-           let osm_id_c = Batch.column b M.osm_id in
+           let osm_id_v = Slice.Int.of_slice (Batch.column b M.osm_id) in
            let kc =
              Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
            in
@@ -517,12 +489,12 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
            in
            let lons_c = Batch.column b M.lons in
            let lats_c = Batch.column b M.lats in
-           let first_c = Batch.column b M.first_node in
-           let last_c = Batch.column b M.last_node in
-           let complete_c = Batch.column b M.complete in
+           let first_v = Slice.Int.of_slice (Batch.column b M.first_node) in
+           let last_v = Slice.Int.of_slice (Batch.column b M.last_node) in
+           let complete_v = Slice.Bool.of_slice (Batch.column b M.complete) in
            let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
            let lay = Layering.compile ~keys:kc ~values:vc in
-           let state_row = compile_state ~keys:kc ~values:vc in
+           let line_meta = lay.line_meta_row in
            fun row ->
              let c = classify row in
              if
@@ -530,19 +502,15 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                && ((not only_directed_classes)
                   || Layering.directed c || Layering.sided c)
              then begin
-               let oid = Slice.get osm_id_c row in
-               let ow = lay.oneway_row c row in
-               let b =
-                 lay.level_row c row
-                 + (if directed && ow <> 0 then Layering.oneway_bit else 0)
-                 + if directed && ow <> 0 && lay.contraflow_row c row then
-                     Layering.contraflow_bit
-                   else 0
-               in
-               let st = state_row row in
+               let oid = Slice.Int.get osm_id_v row in
+               let packed = line_meta ~directed c row in
+               let ow = (packed land 3) - 1 in
+               let b = (packed lsr 2) land 15 in
+               let st = packed lsr 6 in
                let back = ow < 0 in
-               let f = Slice.get first_c row and l = Slice.get last_c row in
-               let comp = Slice.get complete_c row in
+               let f = Slice.Int.get first_v row
+               and l = Slice.Int.get last_v row in
+               let comp = Slice.Bool.get complete_v row in
                if back then begin
                  let lons = Slice.get_int_array lons_c row
                  and lats = Slice.get_int_array lats_c row in
@@ -744,16 +712,16 @@ let ends lines =
   |> Q.flat_map_batch "line_ends" End.def
        [ Line.osm_id; Line.lons; Line.lats; Line.first_node; Line.last_node ]
        (fun b out ->
-         let osm_id_c = Batch.column b Line.osm_id in
+         let osm_id_v = Slice.Int.of_slice (Batch.column b Line.osm_id) in
          let xs = Slice.Int_list.of_slice (Batch.column b Line.lons) in
          let ys = Slice.Int_list.of_slice (Batch.column b Line.lats) in
-         let first_c = Batch.column b Line.first_node in
-         let last_c = Batch.column b Line.last_node in
+         let first_v = Slice.Int.of_slice (Batch.column b Line.first_node) in
+         let last_v = Slice.Int.of_slice (Batch.column b Line.last_node) in
          fun row ->
            let lo = Slice.Int_list.row_start xs row
            and hi = Slice.Int_list.row_end xs row in
            if hi - lo >= 2 then begin
-             let way = Slice.get osm_id_c row in
+             let way = Slice.Int.get osm_id_v row in
              let c0 =
                cell_of (Slice.Int_list.elem xs lo) (Slice.Int_list.elem ys lo)
              in
@@ -769,7 +737,7 @@ let ends lines =
              in
              let dx0, dy0 = direction_view xs ys lo hi lo 1 in
              let o = Rows.record out in
-             Record.set_int o End.node (Slice.get first_c row);
+             Record.set_int o End.node (Slice.Int.get first_v row);
              Record.set_int o End.code (code way false);
              Record.set_float o End.dx dx0;
              Record.set_float o End.dy dy0;
@@ -778,7 +746,7 @@ let ends lines =
              Rows.commit out;
              let dx1, dy1 = direction_view xs ys lo hi (hi - 1) (-1) in
              let o = Rows.record out in
-             Record.set_int o End.node (Slice.get last_c row);
+             Record.set_int o End.node (Slice.Int.get last_v row);
              Record.set_int o End.code (code way true);
              Record.set_float o End.dx dx1;
              Record.set_float o End.dy dy1;
@@ -788,6 +756,9 @@ let ends lines =
            end)
 
 let empty_ints : int array = [||]
+
+let pair_one_key =
+  Domain.DLS.new_key (fun () -> ([| 0 |], [| 0 |], [| 0 |]))
 
 let links lines =
   let pair_udf =
@@ -799,7 +770,7 @@ let links lines =
           Record.set_int_array o Link.a empty_ints;
           Record.set_int_array o Link.b empty_ints;
           Record.set_int_array o Link.bridge empty_ints;
-          Record.set o Link.cell 0
+          Record.set_int o Link.cell 0
         end
         else if ng = 2 then begin
           let cells = Group.column g End.cell in
@@ -828,16 +799,20 @@ let links lines =
                 lor (if be >= 2 then 4 else 0)
                 lor if bf >= 2 then 8 else 0
             in
-            Record.set_int_array o Link.a [| ce |];
-            Record.set_int_array o Link.b [| cf |];
-            Record.set_int_array o Link.bridge [| flags |];
-            Record.set o Link.cell cell0
+            let a1, b1, br1 = Domain.DLS.get pair_one_key in
+            Array.unsafe_set a1 0 ce;
+            Array.unsafe_set b1 0 cf;
+            Array.unsafe_set br1 0 flags;
+            Record.set_int_array o Link.a a1;
+            Record.set_int_array o Link.b b1;
+            Record.set_int_array o Link.bridge br1;
+            Record.set_int o Link.cell cell0
           end
           else begin
             Record.set_int_array o Link.a empty_ints;
             Record.set_int_array o Link.b empty_ints;
             Record.set_int_array o Link.bridge empty_ints;
-            Record.set o Link.cell cell0
+            Record.set_int o Link.cell cell0
           end
         end
         else begin
@@ -907,7 +882,7 @@ let links lines =
           Record.set_int_array o Link.a aa;
           Record.set_int_array o Link.b bb;
           Record.set_int_array o Link.bridge br;
-          Record.set o Link.cell cell0
+          Record.set_int o Link.cell cell0
         end)
   in
   ends lines
@@ -1409,11 +1384,11 @@ let joined_unsorted lines places =
               Slice.int_list_min_max_opt lats 0 )
           with
           | Some (x0, x1), Some (y0, y1) ->
-              Record.set o Concat.min_lon x0;
-              Record.set o Concat.min_lat y0;
-              Record.set o Concat.max_lon x1;
-              Record.set o Concat.max_lat y1;
-              Record.set o Concat.hilbert
+              Record.set_int o Concat.min_lon x0;
+              Record.set_int o Concat.min_lat y0;
+              Record.set_int o Concat.max_lon x1;
+              Record.set_int o Concat.max_lat y1;
+              Record.set_int o Concat.hilbert
                 (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))
           | _ -> ()
         end
@@ -1753,22 +1728,24 @@ let materialize_undirected_from_directed ?(drop_intermediate = false)
                Line.first_node;
                Line.last_node;
              ] (fun b out ->
-               let cls_c = Batch.column b Line.cls
-               and b_c = Batch.column b Line.bucket
-               and st_c = Batch.column b Line.state
-               and f_c = Batch.column b Line.first_node
-               and l_c = Batch.column b Line.last_node in
+               let cls_v = Slice.Int.of_slice (Batch.column b Line.cls)
+               and b_v = Slice.Int.of_slice (Batch.column b Line.bucket)
+               and st_v = Slice.Int.of_slice (Batch.column b Line.state)
+               and f_v = Slice.Int.of_slice (Batch.column b Line.first_node)
+               and l_v = Slice.Int.of_slice (Batch.column b Line.last_node) in
                fun row ->
                  let gk =
-                   pack_gkey (Slice.get cls_c row) (Slice.get b_c row)
-                     (Slice.get st_c row)
+                   pack_gkey (Slice.Int.get cls_v row) (Slice.Int.get b_v row)
+                     (Slice.Int.get st_v row)
                  in
-                 Rows.add out (fun o ->
-                     Record.set o Ow_node.gkey gk;
-                     Record.set o Ow_node.node (Slice.get f_c row));
-                 Rows.add out (fun o ->
-                     Record.set o Ow_node.gkey gk;
-                     Record.set o Ow_node.node (Slice.get l_c row)))
+                 let o = Rows.record out in
+                 Record.set_int o Ow_node.gkey gk;
+                 Record.set_int o Ow_node.node (Slice.Int.get f_v row);
+                 Rows.commit out;
+                 let o = Rows.record out in
+                 Record.set_int o Ow_node.gkey gk;
+                 Record.set_int o Ow_node.node (Slice.Int.get l_v row);
+                 Rows.commit out)
         |> Q.select [ Ow_node.gkey; Ow_node.node ]
         |> Q.distinct
       in
@@ -1789,26 +1766,28 @@ let materialize_undirected_from_directed ?(drop_intermediate = false)
                Line.first_node;
                Line.last_node;
              ] (fun b out ->
-               let id_c = Batch.column b Line.osm_id
-               and cls_c = Batch.column b Line.cls
-               and b_c = Batch.column b Line.bucket
-               and st_c = Batch.column b Line.state
-               and f_c = Batch.column b Line.first_node
-               and l_c = Batch.column b Line.last_node in
+               let id_v = Slice.Int.of_slice (Batch.column b Line.osm_id)
+               and cls_v = Slice.Int.of_slice (Batch.column b Line.cls)
+               and b_v = Slice.Int.of_slice (Batch.column b Line.bucket)
+               and st_v = Slice.Int.of_slice (Batch.column b Line.state)
+               and f_v = Slice.Int.of_slice (Batch.column b Line.first_node)
+               and l_v = Slice.Int.of_slice (Batch.column b Line.last_node) in
                fun row ->
-                 let id = Slice.get id_c row in
+                 let id = Slice.Int.get id_v row in
                  let gk =
-                   pack_gkey (Slice.get cls_c row) (Slice.get b_c row)
-                     (Slice.get st_c row)
+                   pack_gkey (Slice.Int.get cls_v row) (Slice.Int.get b_v row)
+                     (Slice.Int.get st_v row)
                  in
-                 Rows.add out (fun o ->
-                     Record.set o Tw_end.way id;
-                     Record.set o Tw_end.gkey gk;
-                     Record.set o Tw_end.node (Slice.get f_c row));
-                 Rows.add out (fun o ->
-                     Record.set o Tw_end.way id;
-                     Record.set o Tw_end.gkey gk;
-                     Record.set o Tw_end.node (Slice.get l_c row)))
+                 let o = Rows.record out in
+                 Record.set_int o Tw_end.way id;
+                 Record.set_int o Tw_end.gkey gk;
+                 Record.set_int o Tw_end.node (Slice.Int.get f_v row);
+                 Rows.commit out;
+                 let o = Rows.record out in
+                 Record.set_int o Tw_end.way id;
+                 Record.set_int o Tw_end.gkey gk;
+                 Record.set_int o Tw_end.node (Slice.Int.get l_v row);
+                 Rows.commit out)
         |> Q.semi_join
              ~on:[ (Tw_end.gkey, Ow_node.gkey); (Tw_end.node, Ow_node.node) ]
              ow_nodes
