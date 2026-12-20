@@ -49,6 +49,50 @@ val assemble_way :
     (preserving sort and uniqueness properties without a singleton [group_by]).
     Outputs the columns of {!Assembled}. *)
 
+(** Fused output of {!assemble_way_polygon}: {!Assembled} plus bounding box and
+    Hilbert key, dropping empty/unclosed/degenerate rows directly. *)
+module Assembled_polygon : sig
+  val def : Table.def
+  val lons : int list E.t
+  val lats : int list E.t
+  val rings : int list E.t
+  val polygons : int list E.t
+  val complete : bool E.t
+  val diagnostics : string E.t
+  val min_lon : int E.t
+  val min_lat : int E.t
+  val max_lon : int E.t
+  val max_lat : int E.t
+  val hilbert : int E.t
+end
+
+val assemble_way_row :
+  first_v:Slice.Int.view ->
+  last_v:Slice.Int.view ->
+  lons_v:Slice.Int_list.view ->
+  lats_v:Slice.Int_list.view ->
+  lons_c:int list Slice.t ->
+  complete_v:Slice.Bool.view ->
+  xs_buf:int array ref ->
+  ys_buf:int array ref ->
+  ring2:int array ->
+  Rows.t ->
+  int ->
+  unit
+(** Row-level fused polygon assembly + bounding box + Hilbert key into
+    {!Assembled_polygon}; commits a row only when valid (non-degenerate, closed,
+    complete). *)
+
+val assemble_way_polygon :
+  first_node:int E.t ->
+  last_node:int E.t ->
+  lons:int list E.t ->
+  lats:int list E.t ->
+  complete:bool E.t ->
+  Q.t ->
+  Q.t
+(** Fused {!assemble_way} + non-empty filter + {!with_bbox} in one pass. *)
+
 val diagnostic_kinds : Ring_assembly.diagnostic list -> string
 (** As in {!Feature_tables.Areas.diagnostics}. *)
 

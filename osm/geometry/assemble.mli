@@ -97,6 +97,7 @@ type result = {
 val run :
   ?stage:(string -> (unit -> Table.t) -> Table.t) ->
   ?drop:(string -> unit) ->
+  ?db:Db.t ->
   ?extract:Spatial_geom.Clip.rect ->
   ?sea_cell:int ->
   store ->

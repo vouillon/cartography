@@ -206,6 +206,235 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
              end;
            Rows.commit out)
 
+module Assembled_polygon = struct
+  let def = Table.define "assembled_polygon"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+  let rings = Table.list def Type.int "rings"
+  let polygons = Table.list def Type.int "polygons"
+  let complete = Table.bool def "complete"
+  let diagnostics = Table.string def "diagnostics"
+  let min_lon = Table.int def "min_lon"
+  let min_lat = Table.int def "min_lat"
+  let max_lon = Table.int def "max_lon"
+  let max_lat = Table.int def "max_lat"
+  let hilbert = Table.int def "hilbert"
+end
+
+let[@inline] ensure_coord_bufs xs_buf ys_buf cap =
+  if cap > Array.length !xs_buf then begin
+    let ncap = ref (max 64 (Array.length !xs_buf)) in
+    while !ncap < cap do
+      ncap := 2 * !ncap
+    done;
+    xs_buf := Array.make !ncap 0;
+    ys_buf := Array.make !ncap 0
+  end
+
+let assemble_way_row ~first_v ~last_v ~lons_v ~lats_v ~lons_c ~complete_v
+    ~xs_buf ~ys_buf ~ring2 out row =
+  if
+    Slice.Bool.is_null complete_v row
+    || (not (Slice.Bool.get complete_v row))
+    || Slice.is_null lons_c row
+  then ()
+  else
+    let lo = Slice.Int_list.row_start lons_v row
+    and hi = Slice.Int_list.row_end lons_v row in
+    let len = hi - lo in
+    if len < 3 || Slice.Int.get first_v row <> Slice.Int.get last_v row then ()
+    else
+      let mn_x = ref 0
+      and mx_x = ref 0
+      and mn_y = ref 0
+      and mx_y = ref 0
+      and m = ref 0 in
+      (match (Slice.Int_list.elems lons_v, Slice.Int_list.elems lats_v) with
+      | Slice.Int_list.I32 xa, Slice.Int_list.I32 ya
+        when Slice.Int_list.row_start lats_v row = lo ->
+          let x0 = Int32.to_int (Bigarray.Array1.unsafe_get xa lo)
+          and y0 = Int32.to_int (Bigarray.Array1.unsafe_get ya lo) in
+          let stop = ref (hi - 1) in
+          while
+            !stop > lo
+            && Int32.to_int (Bigarray.Array1.unsafe_get xa !stop) = x0
+            && Int32.to_int (Bigarray.Array1.unsafe_get ya !stop) = y0
+          do
+            decr stop
+          done;
+          let cap = !stop - lo + 1 in
+          ensure_coord_bufs xs_buf ys_buf cap;
+          let xs = !xs_buf and ys = !ys_buf in
+          Array.unsafe_set xs 0 x0;
+          Array.unsafe_set ys 0 y0;
+          let bx0 = ref x0
+          and bx1 = ref x0
+          and by0 = ref y0
+          and by1 = ref y0 in
+          let w = ref 1 in
+          for k = lo + 1 to !stop do
+            let x = Int32.to_int (Bigarray.Array1.unsafe_get xa k)
+            and y = Int32.to_int (Bigarray.Array1.unsafe_get ya k) in
+            let prev = !w - 1 in
+            if
+              x <> Array.unsafe_get xs prev || y <> Array.unsafe_get ys prev
+            then begin
+              Array.unsafe_set xs !w x;
+              Array.unsafe_set ys !w y;
+              if x < !bx0 then bx0 := x;
+              if x > !bx1 then bx1 := x;
+              if y < !by0 then by0 := y;
+              if y > !by1 then by1 := y;
+              incr w
+            end
+          done;
+          mn_x := !bx0;
+          mx_x := !bx1;
+          mn_y := !by0;
+          mx_y := !by1;
+          m := !w
+      | _ ->
+          let la_lo = Slice.Int_list.row_start lats_v row in
+          let x0 = Slice.Int_list.elem lons_v lo
+          and y0 = Slice.Int_list.elem lats_v la_lo in
+          let stop = ref (hi - 1) in
+          while
+            !stop > lo
+            && Slice.Int_list.elem lons_v !stop = x0
+            && Slice.Int_list.elem lats_v (la_lo + (!stop - lo)) = y0
+          do
+            decr stop
+          done;
+          let cap = !stop - lo + 1 in
+          ensure_coord_bufs xs_buf ys_buf cap;
+          let xs = !xs_buf and ys = !ys_buf in
+          Array.unsafe_set xs 0 x0;
+          Array.unsafe_set ys 0 y0;
+          let bx0 = ref x0
+          and bx1 = ref x0
+          and by0 = ref y0
+          and by1 = ref y0 in
+          let w = ref 1 in
+          for k = lo + 1 to !stop do
+            let x = Slice.Int_list.elem lons_v k
+            and y = Slice.Int_list.elem lats_v (la_lo + (k - lo)) in
+            let prev = !w - 1 in
+            if
+              x <> Array.unsafe_get xs prev || y <> Array.unsafe_get ys prev
+            then begin
+              Array.unsafe_set xs !w x;
+              Array.unsafe_set ys !w y;
+              if x < !bx0 then bx0 := x;
+              if x > !bx1 then bx1 := x;
+              if y < !by0 then by0 := y;
+              if y > !by1 then by1 := y;
+              incr w
+            end
+          done;
+          mn_x := !bx0;
+          mx_x := !bx1;
+          mn_y := !by0;
+          mx_y := !by1;
+          m := !w);
+      let m = !m in
+      if m >= 3 then begin
+        let xs = !xs_buf and ys = !ys_buf in
+        let bx0 = !mn_x and bx1 = !mx_x and by0 = !mn_y and by1 = !mx_y in
+        let small_box =
+          bx1 - bx0 < 1_000_000_000 && by1 - by0 < 1_000_000_000
+        in
+        let sign, self_int =
+          if m = 3 && small_box then
+            let x0 = Array.unsafe_get xs 0 and y0 = Array.unsafe_get ys 0 in
+            let c =
+              ((Array.unsafe_get xs 1 - x0) * (Array.unsafe_get ys 2 - y0))
+              - ((Array.unsafe_get ys 1 - y0) * (Array.unsafe_get xs 2 - x0))
+            in
+            if c > 0 then (1, false)
+            else if c < 0 then (-1, false)
+            else (0, false)
+          else if m = 4 && small_box then
+            let x0 = Array.unsafe_get xs 0
+            and y0 = Array.unsafe_get ys 0
+            and x1 = Array.unsafe_get xs 1
+            and y1 = Array.unsafe_get ys 1
+            and x2 = Array.unsafe_get xs 2
+            and y2 = Array.unsafe_get ys 2
+            and x3 = Array.unsafe_get xs 3
+            and y3 = Array.unsafe_get ys 3 in
+            let dx0 = x1 - x0 and dy0 = y1 - y0 in
+            let dx1 = x2 - x1 and dy1 = y2 - y1 in
+            let dx2 = x3 - x2 and dy2 = y3 - y2 in
+            let dx3 = x0 - x3 and dy3 = y0 - y3 in
+            let c0 = (dx0 * dy1) - (dy0 * dx1) in
+            let c1 = (dx1 * dy2) - (dy1 * dx2) in
+            let c2 = (dx2 * dy3) - (dy2 * dx3) in
+            let c3 = (dx3 * dy0) - (dy3 * dx0) in
+            if c0 > 0 && c1 > 0 && c2 > 0 && c3 > 0 then (1, false)
+            else if c0 < 0 && c1 < 0 && c2 < 0 && c3 < 0 then (-1, false)
+            else
+              let s = Predicates.ring_sign_arrays xs ys m in
+              if s = 0 then (0, false)
+              else
+                let si =
+                  match Predicates.ring_self_intersects_arrays xs ys m with
+                  | Some true -> true
+                  | _ -> false
+                in
+                (s, si)
+          else
+            let s = Predicates.ring_sign_arrays xs ys m in
+            if s = 0 then (0, false)
+            else
+              let si =
+                match Predicates.ring_self_intersects_arrays xs ys m with
+                | Some true -> true
+                | _ -> false
+              in
+              (s, si)
+        in
+        if sign <> 0 then begin
+          if sign < 0 then begin
+            rev_in_place xs m;
+            rev_in_place ys m
+          end;
+          Array.unsafe_set ring2 1 m;
+          let o = Rows.record out in
+          Record.set_int_subarray o Assembled_polygon.lons xs 0 m;
+          Record.set_int_subarray o Assembled_polygon.lats ys 0 m;
+          Record.set_int_subarray o Assembled_polygon.rings ring2 0 2;
+          Record.set_int_array o Assembled_polygon.polygons one_poly;
+          Record.set_bool o Assembled_polygon.complete true;
+          Record.set_string o Assembled_polygon.diagnostics
+            (if self_int then "self-intersection" else "");
+          Record.set_int o Assembled_polygon.min_lon bx0;
+          Record.set_int o Assembled_polygon.min_lat by0;
+          Record.set_int o Assembled_polygon.max_lon bx1;
+          Record.set_int o Assembled_polygon.max_lat by1;
+          Record.set_int o Assembled_polygon.hilbert
+            (Spatial.Hilbert.of_lon_lat ((bx0 + bx1) / 2) ((by0 + by1) / 2));
+          Rows.commit out
+        end
+      end
+
+let assemble_way_polygon ~first_node ~last_node ~lons ~lats ~complete q =
+  q
+  |> Q.flat_map_batch ~at_most_one:true "assemble_way_polygon"
+       Assembled_polygon.def [ first_node; last_node; lons; lats; complete ]
+       (fun b out ->
+         let first_v = Slice.Int.of_slice (Batch.column b first_node) in
+         let last_v = Slice.Int.of_slice (Batch.column b last_node) in
+         let lons_c = Batch.column b lons in
+         let lons_v = Slice.Int_list.of_slice lons_c in
+         let lats_v = Slice.Int_list.of_slice (Batch.column b lats) in
+         let complete_v = Slice.Bool.of_slice (Batch.column b complete) in
+         let xs_buf = ref (Array.make 64 0)
+         and ys_buf = ref (Array.make 64 0) in
+         let ring2 = [| 0; 0 |] in
+         fun row ->
+           assemble_way_row ~first_v ~last_v ~lons_v ~lats_v ~lons_c ~complete_v
+             ~xs_buf ~ys_buf ~ring2 out row)
+
 (* ---- Measures ---- *)
 
 let ints = Type.(list int)

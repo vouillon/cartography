@@ -201,7 +201,9 @@ let relations base ~ways =
          (area_relations base |> Q.alias "area")
   in
   way_members base
+  |> Q.order_by [ Rel_members.member ]
   |> Q.left_join ~on:[ (Rel_members.member, Ways.way) ] (Q.scan ways)
+  |> Q.order_by [ Rel_members.rel; Rel_members.seq ]
   |> Q.join ~on:[ (Rel_members.rel, Rel_tags.rel) ] (own_tags |> Q.alias "own")
   |> Q.group_by [ Rel_members.rel ]
        [
@@ -215,10 +217,14 @@ let relations base ~ways =
 (* ---- Areas ---- *)
 
 (* Assembled relation areas (multipolygon/boundary). Way areas are streamed directly
-   into {!polygons} without materialising tens of millions of coordinate lists twice. *)
+   into {!polygons} without materialising tens of millions of coordinate lists twice.
+   Sorting [way_members] by [member] turns the join against 70M+ [way_shapes] into a
+   streaming merge-join instead of building a partitioned [Key_index] over every way. *)
 let areas base ~shapes =
   way_members base
+  |> Q.order_by [ Rel_members.member ]
   |> Q.left_join ~on:[ (Rel_members.member, Way_shapes.way) ] (Q.scan shapes)
+  |> Q.order_by [ Rel_members.rel; Rel_members.seq ]
   |> Q.group_by [ Rel_members.rel ]
        [
          Shapes.assemble ~way:Rel_members.member ~role:Rel_members.role
@@ -252,17 +258,19 @@ let absorbed base ~ways ~relations ~areas =
   way_members base
   |> Q.filter E.(Rel_members.role <> string "inner")
   |> Q.semi_join ~on:[ (Rel_members.rel, Areas.osm_id) ] emitted
-  |> Q.join ~on:[ (Rel_members.member, Ways.way) ] (Q.scan ways)
   |> Q.join
        ~on:[ (Rel_members.rel, Relations.rel) ]
-       (Q.scan relations |> Q.alias "relation")
+       (Q.scan relations
+       |> Q.filter (Rules.any_significant Relations.tag_keys)
+       |> Q.alias "relation")
+  |> Q.order_by [ Rel_members.member ]
+  |> Q.join ~on:[ (Rel_members.member, Ways.way) ] (Q.scan ways)
   |> Q.filter
        E.(
-         Rules.any_significant (col "relation.tag_keys")
-         && not
-              (Rules.has_independent_tags_expr Ways.tag_keys Ways.tag_values
-                 (col "relation.tag_keys")
-                 (col "relation.tag_values")))
+         not
+           (Rules.has_independent_tags_expr Ways.tag_keys Ways.tag_values
+              (col "relation.tag_keys")
+              (col "relation.tag_values")))
   |> Q.select [ Ways.way ] |> Q.distinct
 
 (* ---- Features ---- *)
@@ -308,23 +316,70 @@ let polygons ~areas ~shapes ~ways ~relations ~absorbed =
     |> Q.filter E.(Ways.kind = string "area")
     |> Q.anti_join ~on:[ (Ways.way, Absorbed.way) ] (Q.scan absorbed)
     |> Q.join ~on:[ (Ways.way, Way_shapes.way) ] (Q.scan shapes)
-    |> Shapes.assemble_way ~way:Ways.way ~first_node:Way_shapes.first_node
+    |> Shapes.assemble_way_polygon ~first_node:Way_shapes.first_node
          ~last_node:Way_shapes.last_node ~lons:Way_shapes.lons
          ~lats:Way_shapes.lats ~complete:Way_shapes.complete
-    |> Q.filter E.(list_length Shapes.Assembled.polygons > int 1)
-    |> with_bbox ~lons:Shapes.Assembled.lons ~lats:Shapes.Assembled.lats
     |> Q.select
          [
            E.string "way" |> as_ "osm_type";
            Ways.way |> as_ "osm_id";
-           Shapes.Assembled.lons;
-           Shapes.Assembled.lats;
-           Shapes.Assembled.rings;
-           Shapes.Assembled.polygons;
-           Shapes.Assembled.complete;
-           Shapes.Assembled.diagnostics;
+           Shapes.Assembled_polygon.lons;
+           Shapes.Assembled_polygon.lats;
+           Shapes.Assembled_polygon.rings;
+           Shapes.Assembled_polygon.polygons;
+           Shapes.Assembled_polygon.complete;
+           Shapes.Assembled_polygon.diagnostics;
            Ways.tag_keys;
            Ways.tag_values;
+           Shapes.Assembled_polygon.min_lon;
+           Shapes.Assembled_polygon.min_lat;
+           Shapes.Assembled_polygon.max_lon;
+           Shapes.Assembled_polygon.max_lat;
+           Shapes.Assembled_polygon.hilbert;
+         ]
+  in
+  Q.union [ relation_polygons; way_polygons ]
+  |> Q.order_by [ col "hilbert"; col "osm_type"; col "osm_id" ]
+
+module Line_raw = struct
+  let def = Table.define "line_raw"
+  let way = Table.int def "way"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+  let first_node = Table.int def "first_node"
+  let last_node = Table.int def "last_node"
+  let complete = Table.bool def "complete"
+  let tag_keys = Table.list def Type.string "tag_keys"
+  let tag_values = Table.list def Type.string "tag_values"
+end
+
+let polygons_and_split_coast ~areas ~shapes ~ways ~relations ~absorbed ~w_coast
+    ~coast_lock =
+  let relation_polygons =
+    Q.scan areas
+    |> Q.filter
+         E.(
+           Areas.osm_type = string "relation"
+           && list_length Areas.polygons > int 1)
+    |> Q.join
+         ~on:[ (Areas.osm_id, Relations.rel) ]
+         (Q.scan relations
+         |> Q.filter (Rules.any_significant Relations.tag_keys)
+         |> Q.select [ Relations.rel; Relations.tag_keys; Relations.tag_values ]
+         )
+    |> with_bbox ~lons:Areas.lons ~lats:Areas.lats
+    |> Q.select
+         [
+           E.string "relation" |> as_ "osm_type";
+           Areas.osm_id;
+           Areas.lons;
+           Areas.lats;
+           Areas.rings;
+           Areas.polygons;
+           Areas.complete;
+           Areas.diagnostics;
+           Relations.tag_keys;
+           Relations.tag_values;
            col "min_lon";
            col "min_lat";
            col "max_lon";
@@ -332,8 +387,120 @@ let polygons ~areas ~shapes ~ways ~relations ~absorbed =
            col "hilbert";
          ]
   in
+  let abs_flagged = Q.scan absorbed |> Q.with_column "is_abs" (E.bool true) in
+  let is_abs = col ~ty:Type.bool "is_abs" in
+  let way_polygons =
+    Q.scan ways
+    |> Q.filter
+         E.(Ways.kind = string "area" || Ways.kind = string "coastline")
+    |> Q.left_join ~on:[ (Ways.way, Absorbed.way) ] abs_flagged
+    |> Q.join ~on:[ (Ways.way, Way_shapes.way) ] (Q.scan shapes)
+    |> Q.flat_map_batch ~at_most_one:true "assemble_way_and_coast"
+         Shapes.Assembled_polygon.def
+         [
+           Ways.way;
+           Ways.kind;
+           Ways.tag_keys;
+           Ways.tag_values;
+           Way_shapes.first_node;
+           Way_shapes.last_node;
+           Way_shapes.lons;
+           Way_shapes.lats;
+           Way_shapes.complete;
+           is_abs;
+         ]
+         (fun b out ->
+           let n = Batch.length b in
+           let kind_c = Slice.String_codes.of_slice (Batch.column b Ways.kind) in
+           let code_area = Slice.String_codes.find_code kind_c "area"
+           and code_coast = Slice.String_codes.find_code kind_c "coastline" in
+           let abs_v = Slice.Bool.of_slice (Batch.column b is_abs) in
+           let first_v =
+             Slice.Int.of_slice (Batch.column b Way_shapes.first_node)
+           and last_v =
+             Slice.Int.of_slice (Batch.column b Way_shapes.last_node)
+           and lons_c = Batch.column b Way_shapes.lons
+           and complete_v =
+             Slice.Bool.of_slice (Batch.column b Way_shapes.complete)
+           in
+           let lons_v = Slice.Int_list.of_slice lons_c
+           and lats_v = Slice.Int_list.of_slice (Batch.column b Way_shapes.lats)
+           in
+           let xs_buf = ref (Array.make 64 0)
+           and ys_buf = ref (Array.make 64 0) in
+           let ring2 = [| 0; 0 |] in
+           if code_coast < 0 then (fun row ->
+             if Slice.Bool.is_null abs_v row then
+               Shapes.assemble_way_row ~first_v ~last_v ~lons_v ~lats_v ~lons_c
+                 ~complete_v ~xs_buf ~ys_buf ~ring2 out row)
+           else begin
+             let coast_idx = Array.make n 0 in
+             let n_coast = ref 0 in
+             fun row ->
+               let kc = Slice.String_codes.code kind_c row in
+               if kc = code_area then begin
+                 if Slice.Bool.is_null abs_v row then
+                   Shapes.assemble_way_row ~first_v ~last_v ~lons_v ~lats_v
+                     ~lons_c ~complete_v ~xs_buf ~ys_buf ~ring2 out row
+               end
+               else if kc = code_coast then begin
+                 if
+                   Slice.Int_list.row_end lons_v row
+                   - Slice.Int_list.row_start lons_v row
+                   >= 2
+                 then begin
+                   Array.unsafe_set coast_idx !n_coast row;
+                   incr n_coast
+                 end
+               end;
+               if row = n - 1 && !n_coast > 0 then begin
+                 let sub = Array.sub coast_idx 0 !n_coast in
+                 Mutex.protect coast_lock (fun () ->
+                     Db.Writer.add_batch_rows w_coast b sub)
+               end
+           end)
+    |> Q.select
+         [
+           E.string "way" |> as_ "osm_type";
+           Ways.way |> as_ "osm_id";
+           Shapes.Assembled_polygon.lons;
+           Shapes.Assembled_polygon.lats;
+           Shapes.Assembled_polygon.rings;
+           Shapes.Assembled_polygon.polygons;
+           Shapes.Assembled_polygon.complete;
+           Shapes.Assembled_polygon.diagnostics;
+           Ways.tag_keys;
+           Ways.tag_values;
+           Shapes.Assembled_polygon.min_lon;
+           Shapes.Assembled_polygon.min_lat;
+           Shapes.Assembled_polygon.max_lon;
+           Shapes.Assembled_polygon.max_lat;
+           Shapes.Assembled_polygon.hilbert;
+         ]
+  in
   Q.union [ relation_polygons; way_polygons ]
   |> Q.order_by [ col "hilbert"; col "osm_type"; col "osm_id" ]
+
+let finish_raw_lines tbl =
+  Q.scan tbl
+  |> with_bbox ~lons:Line_raw.lons ~lats:Line_raw.lats
+  |> Q.select
+       [
+         Line_raw.way |> as_ "osm_id";
+         Line_raw.lons;
+         Line_raw.lats;
+         Line_raw.first_node;
+         Line_raw.last_node;
+         Line_raw.complete;
+         Line_raw.tag_keys;
+         Line_raw.tag_values;
+         col "min_lon";
+         col "min_lat";
+         col "max_lon";
+         col "max_lat";
+         col "hilbert";
+       ]
+  |> Q.order_by [ col "hilbert"; col "osm_id" ]
 
 let line_features ~shapes ways =
   ways
@@ -404,8 +571,8 @@ type result = {
   points : Table.t;
 }
 
-let run ?(stage = fun _ f -> f ()) ?drop ?extract ?sea_cell (store : store) base
-    =
+let run ?(stage = fun _ f -> f ()) ?drop ?db ?extract ?sea_cell (store : store)
+    base =
   let drop_and_release path tbl =
     match drop with
     | Some f ->
@@ -435,20 +602,65 @@ let run ?(stage = fun _ f -> f ()) ?drop ?extract ?sea_cell (store : store) base
     step "absorbed" Absorbed.path Absorbed.def (fun () ->
         absorbed base ~ways ~relations ~areas)
   in
-  let polygons =
-    step "polygons" Polygons.path Polygons.def (fun () ->
-        polygons ~areas ~shapes ~ways ~relations ~absorbed)
+  let polygons, lines, coastlines =
+    match db with
+    | Some db ->
+        let coast_raw_path = "geometry/coast_raw" in
+        let w_coast =
+          Db.Writer.create ~trusted_order:true ~unique:Exprs.[ Line_raw.way ] db
+            coast_raw_path Line_raw.def
+        in
+        let coast_lock = Mutex.create () in
+        let committed = ref false in
+        let drop_raw p = if Db.mem db p then Db.drop db p in
+        Fun.protect
+          ~finally:(fun () ->
+            if not !committed then Db.Writer.abort w_coast;
+            drop_raw coast_raw_path)
+          (fun () ->
+            let polygons =
+              step "polygons" Polygons.path Polygons.def (fun () ->
+                  polygons_and_split_coast ~areas ~shapes ~ways ~relations
+                    ~absorbed ~w_coast ~coast_lock)
+            in
+            Db.Writer.commit w_coast;
+            committed := true;
+            drop_and_release Areas.path areas;
+            let lines =
+              step "lines" Lines.path Lines.def (fun () ->
+                  lines ~ways ~shapes ~absorbed)
+            in
+            drop_and_release Way_shapes.path shapes;
+            drop_and_release Ways.path ways;
+            let coast_raw = Db.table db coast_raw_path ~def:Line_raw.def in
+            let coastlines =
+              Fun.protect
+                ~finally:(fun () ->
+                  Table.release coast_raw;
+                  drop_raw coast_raw_path)
+                (fun () ->
+                  step "coastlines" Coastlines.path Coastlines.def (fun () ->
+                      finish_raw_lines coast_raw))
+            in
+            (polygons, lines, coastlines))
+    | None ->
+        let polygons =
+          step "polygons" Polygons.path Polygons.def (fun () ->
+              polygons ~areas ~shapes ~ways ~relations ~absorbed)
+        in
+        drop_and_release Areas.path areas;
+        let lines =
+          step "lines" Lines.path Lines.def (fun () ->
+              lines ~ways ~shapes ~absorbed)
+        in
+        let coastlines =
+          step "coastlines" Coastlines.path Coastlines.def (fun () ->
+              coastlines ~ways ~shapes)
+        in
+        drop_and_release Way_shapes.path shapes;
+        drop_and_release Ways.path ways;
+        (polygons, lines, coastlines)
   in
-  drop_and_release Areas.path areas;
-  let lines =
-    step "lines" Lines.path Lines.def (fun () -> lines ~ways ~shapes ~absorbed)
-  in
-  let coastlines =
-    step "coastlines" Coastlines.path Coastlines.def (fun () ->
-        coastlines ~ways ~shapes)
-  in
-  drop_and_release Way_shapes.path shapes;
-  drop_and_release Ways.path ways;
   (* The global step of the sea runs inside the sea_cells stage (timed with it). *)
   let ends = lazy (Coast.ends ?extract ?cell:sea_cell ~coastlines ()) in
   let sea_cells =

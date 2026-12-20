@@ -476,7 +476,9 @@ let assemble dir explain row_group_size pbf bbox sea_cell drop resume =
         else None
       in
       let r =
-        Assemble.run ~stage ?drop:eager_drop ?extract ?sea_cell store base
+        let split_db = if resume then None else Some db in
+        Assemble.run ~stage ?drop:eager_drop ?db:split_db ?extract ?sea_cell
+          store base
       in
       Printf.printf "  total       %6.2f s CPU\n" !total;
       let count q = List.length (Q.to_rows q) in
