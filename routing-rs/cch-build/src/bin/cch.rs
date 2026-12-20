@@ -59,7 +59,7 @@ fn die(msg: &str) -> ! {
 
 fn usage() -> ! {
     die(
-        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
+        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T] [--region-size N]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
     )
 }
 
@@ -129,6 +129,7 @@ fn order_config(o: &[(String, String)]) -> OrderConfig {
         min_balance: num(o, "balance", base.min_balance),
         init_fraction: num(o, "init", base.init_fraction),
         threads: num(o, "threads", base.threads),
+        region_size: num(o, "region-size", base.region_size),
     }
 }
 

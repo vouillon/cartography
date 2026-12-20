@@ -64,3 +64,36 @@ fn monaco_all_highways() {
 fn liechtenstein_all_highways() {
     fixture("liechtenstein-all");
 }
+
+#[test]
+fn liechtenstein_all_highways_two_level() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../fixtures/generated/liechtenstein-all.graph");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let g = Graph::from_bytes(&bytes).expect("fixture graph loads");
+    let metrics: Vec<Vec<u32>> = g.attrs.iter().map(|(_, a)| a.to_vec()).collect();
+    let cfg1 = OrderConfig {
+        region_size: 5_000,
+        threads: 1,
+        ..OrderConfig::default()
+    };
+    let cfg4 = OrderConfig {
+        region_size: 5_000,
+        threads: 4,
+        ..OrderConfig::default()
+    };
+    let cch1 = check_graph(&g, &cfg1, &metrics, &Pairs::Random(1000, 77));
+    let (cch4, _) = cch_build::build(&g, &cfg4);
+    assert_eq!(
+        cch1, cch4,
+        "two-level Liechtenstein must be bit-identical across thread counts"
+    );
+    let _ = writeln!(
+        std::io::stderr(),
+        "fixture liechtenstein-all (two-level region_size=5000): {} arcs (1000 pairs x {} metrics agree, 1t == 4t bit-exact)",
+        cch1.arc_count(),
+        metrics.len()
+    );
+}

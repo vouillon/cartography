@@ -23,6 +23,7 @@ pub mod rng;
 pub mod runtime;
 pub mod stats;
 pub mod synth;
+pub mod two_level;
 pub mod undirected;
 
 pub use cch;
@@ -58,7 +59,7 @@ pub fn build(graph: &Graph, cfg: &OrderConfig) -> (Cch<'static>, BuildTimes) {
     trim();
     crate::memtrace("order trimmed");
     let t2 = Instant::now();
-    let cch = contract(graph, &sym, &nd);
+    let cch = contract::contract_owned(graph, None, None, sym, nd.order, nd.tree);
     crate::memtrace("contract");
     let t3 = Instant::now();
     (

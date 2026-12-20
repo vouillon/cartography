@@ -112,20 +112,41 @@ pub fn build_group(
     names: &[&str],
     cfg: &OrderConfig,
 ) -> Result<(Cch<'static>, BuildTimes), String> {
-    let keep = if names.is_empty() {
-        vec![true; g.edge_count()]
-    } else {
-        open_arcs(g, names)?
-    };
-    if keep.iter().all(|&k| k) {
+    if names.is_empty() {
         return Ok(build(g, cfg));
     }
-    let (sub, vertex, arc) = subgraph_topology(g, &keep);
-    drop(keep);
-    let (cch, t) = build(&sub, cfg);
-    drop(sub);
+    let keep = open_arcs(g, names)?;
+    if keep.iter().all(|&k| k) {
+        drop(keep);
+        return Ok(build(g, cfg));
+    }
+    let t0 = std::time::Instant::now();
+    let (sym, vertex, lon, lat) = crate::SymGraph::from_graph_filtered(g, &keep);
+    crate::memtrace("sym");
+    let t1 = std::time::Instant::now();
+    let nd = crate::nested_dissection(&sym, &lon, &lat, cfg);
+    drop(lon);
+    drop(lat);
+    crate::memtrace("order");
+    crate::trim();
+    crate::memtrace("order trimmed");
+    let t2 = std::time::Instant::now();
+    let cch = crate::contract::contract_owned(
+        g,
+        Some(&keep),
+        Some(&vertex),
+        sym,
+        nd.order,
+        nd.tree,
+    );
+    crate::memtrace("contract");
+    let t3 = std::time::Instant::now();
     Ok((
-        expand(cch, &vertex, &arc, g.node_count(), g.edge_count()),
-        t,
+        cch,
+        BuildTimes {
+            symmetrize: t1 - t0,
+            order: t2 - t1,
+            contract: t3 - t2,
+        },
     ))
 }

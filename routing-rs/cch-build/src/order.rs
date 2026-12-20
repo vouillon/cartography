@@ -80,6 +80,11 @@ pub struct OrderConfig {
     pub init_fraction: f64,
     /// Threads (0: the machine's available parallelism).
     pub threads: usize,
+    /// Two-level nested dissection target leaf region size (0: monolithic).
+    /// When positive and the graph exceeds this size, upper separator levels
+    /// are computed by coarsening + fine boundary-strip refinement and each
+    /// region of at most `region_size` nodes is dissected independently.
+    pub region_size: usize,
 }
 
 impl Default for OrderConfig {
@@ -93,6 +98,7 @@ impl Default for OrderConfig {
             min_balance: 0.2,
             init_fraction: 0.15,
             threads: 0,
+            region_size: 4_000_000,
         }
     }
 }
@@ -105,6 +111,7 @@ impl OrderConfig {
             cutter: Cutter::Inertial,
             reduce: false,
             threads: 1,
+            region_size: 0,
             ..OrderConfig::default()
         }
     }
@@ -207,6 +214,9 @@ pub fn nested_dissection(
     cfg.min_balance = cfg.min_balance.clamp(0.0, 0.5);
     if cfg.threads == 0 {
         cfg.threads = std::thread::available_parallelism().map_or(1, |p| p.get());
+    }
+    if cfg.region_size > 0 && n > cfg.region_size {
+        return crate::two_level::nested_dissection_two_level(g, lon, lat, &cfg);
     }
     let red = if cfg.reduce {
         Reduced::new_with_threads(g, cfg.threads)

@@ -34,13 +34,34 @@ pub fn contract_with_order(
     order: &[u32],
     tree: SeparatorTree<'static>,
 ) -> Cch<'static> {
-    let n = graph.node_count();
-    assert_eq!(order.len(), n);
+    contract_owned(graph, None, None, sym.clone(), order.to_vec(), tree)
+}
+
+/// Low-memory contraction: consumes `sym` and `order`, drops `sym` and
+/// elimination scratch before allocating the downward index and edge map, and
+/// maps `graph`'s edges directly into the global id space when `keep` / `vertex`
+/// describe a profile-group subgraph (zero intermediate `Graph` or `expand`
+/// copies).
+pub fn contract_owned(
+    graph: &Graph,
+    keep: Option<&[bool]>,
+    vertex: Option<&[u32]>,
+    sym: SymGraph,
+    mut order: Vec<u32>,
+    tree: SeparatorTree<'static>,
+) -> Cch<'static> {
+    let gn = graph.node_count();
+    let n = order.len();
     assert_eq!(sym.node_count(), n);
-    let mut rank = vec![INVALID; n];
+    if let Some(v) = vertex {
+        assert_eq!(v.len(), n);
+    } else {
+        assert_eq!(gn, n);
+    }
+    let mut local_rank = vec![INVALID; n];
     for (x, &u) in order.iter().enumerate() {
-        assert!(rank[u as usize] == INVALID, "order is not a permutation");
-        rank[u as usize] = x as u32;
+        assert!(local_rank[u as usize] == INVALID, "order is not a permutation");
+        local_rank[u as usize] = x as u32;
     }
 
     // Chordal completion.
@@ -55,7 +76,7 @@ pub fn contract_with_order(
     for x in 0..n as u32 {
         buf.clear();
         for &v in sym.neighbors(order[x as usize]) {
-            let y = rank[v as usize];
+            let y = local_rank[v as usize];
             if y > x && stamp[y as usize] != x {
                 stamp[y as usize] = x;
                 buf.push(y);
@@ -88,6 +109,29 @@ pub fn contract_with_order(
             first_child[p as usize] = x;
         }
     }
+    // Release symmetric graph and elimination scratch before allocating the
+    // downward transpose and original-edge map (cuts Planet peak RAM ~50%).
+    drop(sym);
+    drop(first_child);
+    drop(next_sibling);
+    drop(stamp);
+    drop(buf);
+    up_head.shrink_to_fit();
+    let rank = match vertex {
+        None => local_rank,
+        Some(vmap) => {
+            drop(local_rank);
+            for u in &mut order {
+                *u = vmap[*u as usize];
+            }
+            let mut global_rank = vec![INVALID; gn];
+            for (x, &u) in order.iter().enumerate() {
+                global_rank[u as usize] = x as u32;
+            }
+            global_rank
+        }
+    };
+    crate::trim();
     let a = up_head.len();
 
     // Downward index (transpose), tails ascending per head.
@@ -111,14 +155,24 @@ pub fn contract_with_order(
             down_arc[k] = arc as u32;
         }
     }
+    drop(next);
 
     // Original edge → arc and direction.
     let m = graph.edge_count();
     let mut edge_arc = vec![INVALID; m];
     let mut edge_dir = vec![DIR_NONE; m];
-    for u in 0..n as u32 {
+    for u in 0..gn as u32 {
+        let ru = rank[u as usize];
+        if ru == INVALID {
+            continue;
+        }
         for e in graph.out_edges(u) {
-            let (ru, rv) = (rank[u as usize], rank[graph.head[e] as usize]);
+            if let Some(k) = keep
+                && !k[e]
+            {
+                continue;
+            }
+            let rv = rank[graph.head[e] as usize];
             if ru == rv {
                 continue;
             }
@@ -133,7 +187,7 @@ pub fn contract_with_order(
     }
 
     let cch = Cch {
-        order: Cow::Owned(order.to_vec()),
+        order: Cow::Owned(order),
         rank: Cow::Owned(rank),
         up_first_out: Cow::Owned(up_first_out),
         up_head: Cow::Owned(up_head),

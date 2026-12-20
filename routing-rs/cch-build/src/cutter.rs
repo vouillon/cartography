@@ -996,6 +996,130 @@ impl<'g> FlowCutter<'g> {
         );
         Some(cut)
     }
+
+    /// Computes an exact minimum vertex separator between disjoint,
+    /// non-adjacent terminal sets `sources` and `sinks` (all other vertices
+    /// have unit capacity). Returns the minimum cut `(a, sep, b)` where
+    /// `sources ⊆ a`, `sinks ⊆ b`, and `|sep|` equals the max vertex-disjoint
+    /// path flow. `ext_a` and `ext_b` are exterior vertex counts attached to
+    /// `sources` and `sinks`, used only to choose between the source-side and
+    /// sink-side minimum cuts of equal size for better global balance.
+    pub fn min_node_cut(
+        &mut self,
+        sources: &[u32],
+        sinks: &[u32],
+        ext_a: usize,
+        ext_b: usize,
+    ) -> Option<Cut> {
+        let n = self.n;
+        if sources.is_empty() || sinks.is_empty() {
+            return None;
+        }
+        self.reset();
+        for &v in sources {
+            let vi = v as usize;
+            if vi >= n {
+                return None;
+            }
+            self.flags[vi] = 1;
+        }
+        for &v in sinks {
+            let vi = v as usize;
+            if vi >= n || (self.flags[vi] & SIDE_MASK) != FREE {
+                return None;
+            }
+            for &w in self.g.nb(v) {
+                if (self.flags[w as usize] & SIDE_MASK) == 1 {
+                    return None;
+                }
+            }
+            self.flags[vi] = 2;
+        }
+        self.act.term_count = sources.len();
+        self.oth.term_count = sinks.len();
+        for &v in sources {
+            if self
+                .g
+                .nb(v)
+                .iter()
+                .any(|&w| (self.flags[w as usize] & SIDE_MASK) != 1)
+            {
+                self.act.boundary.push(v);
+            }
+        }
+        for &v in sinks {
+            if self
+                .g
+                .nb(v)
+                .iter()
+                .any(|&w| (self.flags[w as usize] & SIDE_MASK) != 2)
+            {
+                self.oth.boundary.push(v);
+            }
+        }
+        self.act.dirty = true;
+        self.oth.dirty = true;
+        self.refresh_active();
+        self.refresh_other();
+        let flow = self.flow as usize;
+        // Source-side min cut has |A| = ext_a + act.count, |B| = ext_b + (n - act.count - flow).
+        // Sink-side min cut has |B| = ext_b + oth.count, |A| = ext_a + (n - oth.count - flow).
+        let src_a = ext_a + self.act.count;
+        let src_b = ext_b + (n - self.act.count - flow);
+        let snk_b = ext_b + self.oth.count;
+        let snk_a = ext_a + (n - self.oth.count - flow);
+        let use_sink = snk_a.min(snk_b) > src_a.min(src_b);
+        if use_sink {
+            self.swap_roles();
+        }
+        let chosen_term = self.act.term;
+        self.assimilate(1);
+
+        let mut cut = Cut::default();
+        for v in 0..n {
+            let f = self.flags[v];
+            if (f & SIDE_MASK) == chosen_term {
+                self.flags[v] = f | VIS_IN;
+            }
+        }
+        for v in 0..n {
+            if (self.flags[v] & VIS_IN) != 0 {
+                for &w in self.g.nb(v as u32) {
+                    let wi = w as usize;
+                    let fw = self.flags[wi];
+                    if (fw & VIS_MASK) == 0 {
+                        self.flags[wi] = fw | VIS_OUT;
+                    }
+                }
+            }
+        }
+        for v in 0..n {
+            let m = self.flags[v] & VIS_MASK;
+            match m {
+                VIS_IN => {
+                    if use_sink {
+                        cut.b.push(v as u32);
+                    } else {
+                        cut.a.push(v as u32);
+                    }
+                }
+                VIS_OUT => cut.sep.push(v as u32),
+                _ => {
+                    if use_sink {
+                        cut.a.push(v as u32);
+                    } else {
+                        cut.b.push(v as u32);
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(
+            cut.sep.len(),
+            flow,
+            "min_node_cut separator size is not the flow"
+        );
+        Some(cut)
+    }
 }
 
 #[cfg(test)]
@@ -1064,5 +1188,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn min_node_cut_finds_exact_bottleneck() {
+        let (w, h) = (30u32, 12u32);
+        let (f, hd) = grid(w, h);
+        let g = LocalGraph {
+            first_out: &f,
+            head: &hd,
+        };
+        let sources: Vec<u32> = (0..h).map(|y| y * w).collect();
+        let sinks: Vec<u32> = (0..h).map(|y| y * w + (w - 1)).collect();
+        let mut fc = FlowCutter::new(&g);
+        let c = fc.min_node_cut(&sources, &sinks, 0, 0).expect("cut");
+        assert_eq!(c.sep.len(), h as usize);
+        let mut side = vec![0u8; (w * h) as usize];
+        for &v in &c.a {
+            side[v as usize] = 1;
+        }
+        for &v in &c.b {
+            side[v as usize] = 2;
+        }
+        for &s in &sources {
+            assert_eq!(side[s as usize], 1);
+        }
+        for &t in &sinks {
+            assert_eq!(side[t as usize], 2);
+        }
+        for v in 0..w * h {
+            for &u in g.nb(v) {
+                assert!(!(side[v as usize] == 1 && side[u as usize] == 2));
+            }
+        }
+        // Check that ext_a >> ext_b picks the sink-side cut (putting more vertices in A -> wait,
+        // more interior vertices in B to balance ext_a > ext_b).
+        let c_bal = fc.min_node_cut(&sources, &sinks, 10_000, 0).expect("cut");
+        assert_eq!(c_bal.sep.len(), h as usize);
+        assert!(c_bal.b.len() > c_bal.a.len());
     }
 }
