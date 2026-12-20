@@ -32,6 +32,9 @@ type contour = {
 }
 (** Position in frame metres and upright tangent in screen space. *)
 
+val contour_step : Camera.t -> int
+(** Minor contour elevation step in metres at the camera zoom (0 below z9). *)
+
 val contours : t -> Map_format.Map_pack.frame -> Camera.t -> contour list
 
 val set_gaps : t -> (contour * float) list -> unit

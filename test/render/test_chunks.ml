@@ -2132,8 +2132,8 @@ let test_layering () =
     (String.concat " " (List.map string_of_int (tb 14.)))
 
 (* Cycle lanes (Style.lane_classes): the side of the line drawn (one-way roads against
-   their way reversed), the class, the bucket (sided: 8; one-way: 4); cliffs sided;
-   the sided bit only in the tiers that draw arrows; labels of the road. *)
+   their way reversed), the class, the bucket (one-way: 4; contraflow bike: 8);
+   cliffs sided; labels of the road. *)
 let test_lanes () =
   let line tags = Style.classify Line (("highway", "primary") :: tags) in
   let named c = if c < 0 then "-" else Style.name c in
@@ -2145,23 +2145,23 @@ let test_lanes () =
       ([ ("cycleway", "shared_lane") ], "primary", 0);
       ([ ("cycleway", "no") ], "primary", 0);
       ([ ("cycleway:both", "lane") ], "primary_lanes", 0);
-      ([ ("cycleway:right", "lane") ], "primary_lane_right", 8);
-      ([ ("cycleway:left", "lane") ], "primary_lane_left", 8);
+      ([ ("cycleway:right", "lane") ], "primary_lane_right", 0);
+      ([ ("cycleway:left", "lane") ], "primary_lane_left", 0);
       ( [ ("cycleway:right", "lane"); ("cycleway:left", "lane") ],
         "primary_lanes",
         0 );
-      ([ ("oneway", "yes"); ("cycleway", "lane") ], "primary_lane_right", 12);
+      ([ ("oneway", "yes"); ("cycleway", "lane") ], "primary_lane_right", 4);
       ( [ ("oneway", "yes"); ("cycleway", "opposite_lane") ],
         "primary_lane_left",
         12 );
       (* Against its way: drawn reversed, its right lane on the left. *)
-      ([ ("oneway", "-1"); ("cycleway:right", "lane") ], "primary_lane_left", 12);
+      ([ ("oneway", "-1"); ("cycleway:right", "lane") ], "primary_lane_left", 4);
       ( [ ("oneway", "-1"); ("cycleway:left", "opposite_lane") ],
         "primary_lane_right",
         12 );
       ( [ ("junction", "roundabout"); ("cycleway", "lane") ],
         "primary_lane_right",
-        12 );
+        4 );
       ([ ("tunnel", "yes"); ("cycleway", "lane") ], "tunnel_major", 0);
     ]
   in

@@ -159,19 +159,23 @@ let draw_scene app =
             (match active_relief with
             | Some d ->
                 let t0 = now () in
+                let step = Relief.contour_step app.cam in
                 (* Admit numbers as a batch, after both layers have arrived.
-                   Otherwise the order in the shared atlas depends on I/O. *)
+                   Otherwise the order in the shared atlas depends on I/O.
+                   While panning or loading newly entered tiles/chunks, hold
+                   the already-placed numbers instead of flashing them off. *)
                 let candidates =
-                  if Relief.settled d && Label_layer.labels_known ll chunks then
-                    Relief.contours d app.frame app.cam
-                  else []
+                  if step = 0 then Some []
+                  else if Relief.settled d && Label_layer.labels_known ll chunks
+                  then Some (Relief.contours d app.frame app.cam)
+                  else None
                 in
-                Label_layer.set_contours ll app.cam candidates;
+                Label_layer.set_contours ll app.cam ~step candidates;
                 Relief.set_gaps d (Label_layer.contour_gaps ll app.cam);
                 Label_layer.note_contour_ms ll (now () -. t0)
             | None ->
                 if Option.is_some app.relief then
-                  Label_layer.set_contours ll app.cam []);
+                  Label_layer.set_contours ll app.cam ~step:0 (Some []));
             fun () -> Label_layer.draw ll app.cam)
           app.labels
       in

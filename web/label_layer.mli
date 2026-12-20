@@ -100,8 +100,12 @@ val update :
 (** Before drawing a frame: the label chunks of the view when they are all
     loaded ([None] otherwise). Places and lays out as said above. *)
 
-val set_contours : t -> Camera.t -> Relief.contour list -> unit
-(** Select index contour numbers after vector placement and before drawing. *)
+val set_contours :
+  t -> Camera.t -> step:int -> Relief.contour list option -> unit
+(** Select contour numbers after vector placement and before drawing. Pass
+    [None] while terrain or labels are still settling to keep the currently
+    shown numbers instead of flashing them off; pass [Some []] or [~step:0] to
+    clear them immediately. *)
 
 val contour_count : t -> int
 

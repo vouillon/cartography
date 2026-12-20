@@ -232,14 +232,22 @@ let one_part_of lons =
 let no_polygon_const =
   E.func1 "no_polygon" Type.int Type.(list int) (fun _ -> [ 0 ]) (E.int 0)
 
+module Raw_line_out = struct
+  let def = Table.define "tier_raw_line"
+  let cls = Table.int def "cls"
+  let out_osm_id = Table.int def "out_osm_id"
+end
+
 (* A table of lines with the columns of Feature_tables.LINES, classified by its tags;
    one-way roads mapped against their direction ([oneway=-1]) reversed (Line_merge). *)
-let raw_lines ?tier (module M : F.LINES) table =
+let raw_lines ?route_flags ?tier (module M : F.LINES) table =
   let max_zoom = max_zoom_of tier in
+  let bike_route_cls = Style.classify Line [ ("__route_rel", "bicycle") ]
+  and hike_route_cls = Style.classify Line [ ("__route_rel", "hiking") ] in
   let bucket =
     E.func "bucket" Type.int
       [
-        (Type.int, cls_col);
+        (Type.int, Raw_line_out.cls);
         (Type.(list string), M.tag_keys);
         (Type.(list string), M.tag_values);
       ]
@@ -249,8 +257,11 @@ let raw_lines ?tier (module M : F.LINES) table =
   in
   let one_part = one_part_of M.lons in
   Q.scan table
-  |> Q.flat_map_batch ~at_most_one:true "classify_line" Cls_out.def
-       [ M.tag_keys; M.tag_values ] (fun b ->
+  |> Q.flat_map_batch
+       ~at_most_one:(Option.is_none route_flags)
+       "classify_line" Raw_line_out.def
+       [ M.osm_id; M.tag_keys; M.tag_values ] (fun b ->
+         let osm_id_c = Batch.column b M.osm_id in
          let kc =
            Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
          in
@@ -260,14 +271,31 @@ let raw_lines ?tier (module M : F.LINES) table =
          let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
          fun row out ->
            let c = classify row in
-           if c >= 0 then Rows.add out (fun o -> Record.set o Cls_out.cls c))
-  |> common ~cls:Cls_out.cls ~bucket ~osm_type:(E.string "way") ~osm_id:M.osm_id
-       ~closed:(E.bool false)
+           if c >= 0 then begin
+             let oid = Slice.get osm_id_c row in
+             Rows.add out (fun o ->
+                 Record.set o Raw_line_out.cls c;
+                 Record.set o Raw_line_out.out_osm_id oid);
+             match route_flags with
+             | Some rf_fn ->
+                 let rf = rf_fn oid in
+                 if rf land 1 <> 0 && bike_route_cls >= 0 then
+                   Rows.add out (fun o ->
+                       Record.set o Raw_line_out.cls bike_route_cls;
+                       Record.set o Raw_line_out.out_osm_id (oid + (1 lsl 48)));
+                 if rf land 2 <> 0 && hike_route_cls >= 0 then
+                   Rows.add out (fun o ->
+                       Record.set o Raw_line_out.cls hike_route_cls;
+                       Record.set o Raw_line_out.out_osm_id (oid + (2 lsl 48)))
+             | None -> ()
+           end)
+  |> common ~cls:Raw_line_out.cls ~bucket ~osm_type:(E.string "way")
+       ~osm_id:Raw_line_out.out_osm_id ~closed:(E.bool false)
        ~lons:
-         (Line_merge.oriented "oriented_lons" Cls_out.cls M.tag_keys
+         (Line_merge.oriented "oriented_lons" Raw_line_out.cls M.tag_keys
             M.tag_values M.lons)
        ~lats:
-         (Line_merge.oriented "oriented_lats" Cls_out.cls M.tag_keys
+         (Line_merge.oriented "oriented_lats" Raw_line_out.cls M.tag_keys
             M.tag_values M.lats)
        ~parts:one_part ~polygons:no_polygon_const
        ~box:(M.min_lon, M.min_lat, M.max_lon, M.max_lat)
@@ -433,7 +461,8 @@ let sources_with ~filter_tier ?lines ?tier (t : Build.tables) =
     | Some table -> [ joined ?tier table ]
     | None ->
         [
-          raw_lines ?tier (module F.Lines) t.lines;
+          raw_lines ~route_flags:(Build.route_flags t) ?tier (module F.Lines)
+            t.lines;
           raw_lines ?tier (module F.Coastlines) t.coastlines;
         ])
   @ [

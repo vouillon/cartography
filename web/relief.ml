@@ -707,10 +707,12 @@ let in_transition (b : Dem_stack.blend) x y =
   in
   inside b.mask (blend_width b) || inside (b.mask lsr 8) 2.
 
+let contour_step (cam : Camera.t) = int_of_float (snd (style cam))
+
 (* A coarse base tile can fill several cells beside an overlay. Assign
    anchors to their owning cell and omit temporary fallback labels. *)
 let contours t (frame : Map_pack.frame) (cam : Camera.t) =
-  let minor = int_of_float (snd (style cam)) in
+  let minor = contour_step cam in
   let interval = 5 * minor in
   match t.state with
   | Loaded { cached = Some (c, items); _ } when same_view c cam -> items
