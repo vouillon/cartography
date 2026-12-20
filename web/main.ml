@@ -2,7 +2,7 @@
    manifest, then chunks by HTTP range as the view needs them), draws it, pans and
    zooms; with a routing pack (M7), routes between clicked points.
 
-   URL parameters: [pack] (default data/monaco.pack) or [map], [view=lon,lat,zoom]
+   URL parameters: [map] (default data/france.map) or [pack], [view=lon,lat,zoom]
    (default: the whole extent), [routing] (a routing pack: enables routing), [wasm] (the
    routing runtime, default data/routing.wasm), [profile] (car, bicycle, foot),
    [route=lon,lat;lon,lat]; chunked maps: [decoder=ocaml|bytes] (the coded triangles
@@ -351,7 +351,7 @@ let install_input app =
               (Dom_html.window##setTimeout
                  (Js.wrap_callback (fun () ->
                       long_press_timer := None;
-                      if !moved <=. 8. && Int_tbl.length pointers = 1 then begin
+                      if !moved <=. 12. && Int_tbl.length pointers = 1 then begin
                         long_pressed := true;
                         if not (app.inspect_at p) then app.inspect_point p
                       end))
@@ -361,6 +361,8 @@ let install_input app =
         Js._false
       end);
   on Dom_html.Event.pointermove (fun e ->
+      if !long_pressed then Js._false
+      else begin
       let id = e##.pointerId in
       (match Int_tbl.find_opt pointers id with
       | None -> ()
@@ -374,7 +376,7 @@ let install_input app =
           moved :=
             Float.max !moved
               (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
-          if !moved >. 8. then cancel_long_press ();
+          if !moved >. 12. then cancel_long_press ();
           (match (!dragging, app.route) with
           | Some slot, Some _ ->
               let x, y = frame_point p1 in
@@ -396,10 +398,7 @@ let install_input app =
                         app.schedule_save ()
                       end
                   | None ->
-                      if !moved >. 4. then begin
-                        Location.on_user_pan app.location;
-                        app.close_inspect ()
-                      end;
+                      if !moved >. 4. then Location.on_user_pan app.location;
                       Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
                       app.schedule_save ();
                       (* Every position the pointer went through since the last
@@ -422,7 +421,6 @@ let install_input app =
               | [ (ox, oy) ] ->
                   (* Two-finger pinch: the midpoint pans, the distance zooms. *)
                   Location.on_user_pan app.location;
-                  app.close_inspect ();
                   let mx0 = (x0 +. ox) /. 2. and my0 = (y0 +. oy) /. 2. in
                   let mx1 = (x1 +. ox) /. 2. and my1 = (y1 +. oy) /. 2. in
                   Camera.pan app.cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
@@ -443,7 +441,8 @@ let install_input app =
               | _ -> ()));
           Int_tbl.replace pointers id p1;
           request app);
-      Js._false);
+      Js._false
+      end);
   let release ~cancel e =
     let id = e##.pointerId in
     if Int_tbl.mem pointers id then begin
@@ -473,11 +472,12 @@ let install_input app =
         | None ->
             if
               (not cancel) && is_touch && before = 1 && !moved <=. 6.
-              && Option.is_none !dragging && (not !on_marker) && not !stopped
+              && Option.is_none !dragging && (not !on_marker) && (not !stopped)
+              && not !long_pressed
             then last_touch_tap := Some (t, fst !down_at, snd !down_at);
             if
               (not cancel) && Option.is_none !dragging && (not !on_marker)
-              && !moved >. 4.
+              && (not !long_pressed) && !moved >. 4.
             then
               let fling =
                 match !pinch_end with
@@ -527,8 +527,12 @@ let install_input app =
   on (Dom_html.Event.make "contextmenu") (fun e ->
       Dom.preventDefault e;
       cancel_long_press ();
-      let p = position app (Js.Unsafe.coerce e) in
-      if not (app.inspect_at p) then app.inspect_point p;
+      let was_long = !long_pressed in
+      if Int_tbl.length pointers > 0 then long_pressed := true;
+      if not was_long then begin
+        let p = position app (Js.Unsafe.coerce e) in
+        if not (app.inspect_at p) then app.inspect_point p
+      end;
       Js._false);
   on Dom_html.Event.click (fun e ->
       if
@@ -3071,7 +3075,12 @@ let start_map hud url buf ~fetch_ms ~routing =
   let dem_urls =
     match params "dem" with
     | [ "0" ] -> []
-    | [] -> default_dem_urls ()
+    | [] -> (
+        match default_dem_urls () with
+        | [] when Option.is_none (param "map") && Option.is_none (param "pack")
+          ->
+            [ "data/france.dempack" ]
+        | urls -> urls)
     | urls -> urls
   in
   let relief =
@@ -3215,7 +3224,8 @@ let () =
   let chunked, url =
     match (param "map", param "pack") with
     | Some m, _ -> (true, m)
-    | None, p -> (false, Option.value p ~default:"data/monaco.pack")
+    | None, Some p -> (false, p)
+    | None, None -> (true, "data/france.map")
   in
   let is name v = Option.equal String.equal (param name) (Some v) in
   if

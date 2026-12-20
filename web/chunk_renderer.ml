@@ -1641,11 +1641,11 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           then begin
             let fade = Float.min 1. ((cam.zoom -. 15.5) /. 0.7) in
             let shift_px =
-              Float.min 3.2 (1.6 +. ((cam.zoom -. 15.5) *. 0.65))
+              Float.min 3.2 (1.6 +. ((cam.zoom -. 15.5) *. 0.65)) *. cam.dpr
             in
             let dx = shift_px *. 0.85 /. ppu and dy = shift_px /. ppu in
             let shadow_alpha =
-              (match t.theme with Map_theme.Dark -> 0.28 | _ -> 0.13) *. fade
+              (match t.theme with Map_theme.Dark -> 0.30 | _ -> 0.16) *. fade
             in
             let shadow_col : Map_pack.colour =
               { r = 0.06; g = 0.05; b = 0.04; a = shadow_alpha }
