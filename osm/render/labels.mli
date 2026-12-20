@@ -90,6 +90,15 @@ val materialize :
     last (sorted by Hilbert key, type and id when [sort] is true, the default).
     Clears {!Build.cached_polygon_classes} unless [keep_cache] is true. *)
 
+val query :
+  ?where:bool Engine.E.t ->
+  ?also:(Table.t * bool Engine.E.t) list ->
+  Table.t ->
+  Tiers.tier ->
+  Q.t
+(** The sorted label-tier query of {!build} without materialising a table to
+    disk. *)
+
 val build :
   ?path:string ->
   ?where:bool Engine.E.t ->

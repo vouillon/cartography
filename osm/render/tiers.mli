@@ -483,6 +483,16 @@ type stats = {
   topo : topo_stats;
 }
 
+val query :
+  ?lines:Table.t ->
+  ?grid:grid ->
+  Build.tables ->
+  tier ->
+  Q.t * (unit -> stats)
+(** The sorted tier query of {!build} (without materialising [render/tier<index>]
+    to disk), together with a function that finalises the per-tier statistics
+    once the query has been consumed. *)
+
 val build :
   ?lines:Table.t ->
   ?grid:grid ->

@@ -1864,8 +1864,7 @@ let reach (tr : Tiers.tier) ~cls ~min_zoom ~text =
 
 let tier_path index = Printf.sprintf "render/labels%d" index
 
-let build ?path ?where ?(also = []) db labels ~index (tr : Tiers.tier) =
-  let path = Option.value path ~default:(tier_path index) in
+let query ?where ?(also = []) labels (tr : Tiers.tier) =
   let hi = tr.max_zoom +. margin in
   let lo = tr.min_zoom -. margin in
   let in_tier q =
@@ -1891,9 +1890,8 @@ let build ?path ?where ?(also = []) db labels ~index (tr : Tiers.tier) =
     | [] -> [ Tier.hilbert; Tier.osm_type; Tier.osm_id; Tier.piece ]
     | _ -> [ Tier.hilbert; Tier.osm_type; Tier.osm_id; Tier.piece; Tier.cls ]
   in
-  Db.materialize db path
-    (q
-    |> Q.flat_map_batch ~ordinal:"piece" "label_pieces" Tier_label.def
+  q
+  |> Q.flat_map_batch ~ordinal:"piece" "label_pieces" Tier_label.def
          [ Label.cls; Label.text; Label.lons; Label.lats ] (fun b ->
            let cls_v = Slice.Int.of_slice (Batch.column b Label.cls) in
            let text_c = Batch.column b Label.text in
@@ -1958,5 +1956,9 @@ let build ?path ?where ?(also = []) db labels ~index (tr : Tiers.tier) =
            Tier_label.lats;
            Tier_label.hilbert;
          ]
-    |> Q.bind Tier.def |> Q.order_by order);
+  |> Q.bind Tier.def |> Q.order_by order
+
+let build ?path ?where ?(also = []) db labels ~index (tr : Tiers.tier) =
+  let path = Option.value path ~default:(tier_path index) in
+  Db.materialize db path (query ?where ~also labels tr);
   Db.table db path ~def:Tier.def

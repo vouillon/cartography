@@ -573,8 +573,10 @@ let render_chunks_cmd =
       value & flag
       & info [ "drop-intermediate" ]
           ~doc:
-            "Drop intermediate render/* tables as soon as they are no longer \
-             needed.")
+            "Stream tier and label-tier queries directly into chunk building \
+             without writing render/tier<k>, render/labels<k> or \
+             render/poi_labels<k>, and drop other intermediate render/* tables \
+             as soon as they are no longer needed.")
   in
   Cmd.v
     (Cmd.info "render-chunks"

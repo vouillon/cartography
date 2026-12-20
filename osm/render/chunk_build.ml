@@ -2060,8 +2060,33 @@ let build ?(options = default_options) db tables ~manifest ~data =
               Some { Tiers.frame; quantum = v3_quantum index }
             else None
           in
-          let table, tstats = Tiers.build ?lines ?grid db tables ~index tr in
-          let c1 = Sys.time () and w1 = Unix.gettimeofday () in
+          let tier_source, finish_tstats, release_tier_table, c1_ref, w1_ref,
+              started_chunks =
+            if options.drop_intermediate then
+              let q, finish_s = Tiers.query ?lines ?grid tables tr in
+              ( q,
+                finish_s,
+                ignore,
+                ref c0,
+                ref (Unix.gettimeofday ()),
+                ref false )
+            else
+              let table, s = Tiers.build ?lines ?grid db tables ~index tr in
+              let c1 = Sys.time () and w1 = Unix.gettimeofday () in
+              ( Q.scan table,
+                (fun () -> s),
+                (fun () -> Table.release table),
+                ref c1,
+                ref w1,
+                ref true )
+          in
+          let mark_chunk_start () =
+            if not !started_chunks then begin
+              c1_ref := Sys.time ();
+              w1_ref := Unix.gettimeofday ();
+              started_chunks := true
+            end
+          in
           let timer = new_tri_timer () in
           let first = Grow.length entries in
           let pending = ref []
@@ -2435,6 +2460,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   (fun push_slices ->
                 Q.iter_batches
                   (fun b ->
+                    mark_chunk_start ();
                     let n = Batch.length b in
                     if n > 0 then begin
                       let v_cls = Slice.Int.of_slice (Batch.column b T.cls) in
@@ -2558,36 +2584,42 @@ let build ?(options = default_options) db tables ~manifest ~data =
                     let s_parts =
                       Engine_buffer.create Engine_buffer.int32 !p_tot
                     in
-                    (match
-                       ( Slice.Int_list.elems v_lons,
-                         Slice.Int_list.elems v_lats,
-                         Slice.Int_list.elems v_parts )
-                     with
-                    | ( Slice.Int_list.I32 lons_b,
-                        Slice.Int_list.I32 lats_b,
-                        Slice.Int_list.I32 parts_b )
-                      when len > 0
-                           && Slice.Int_list.row_end v_lons (lo + len - 1)
-                              - Slice.Int_list.row_start v_lons lo
-                              = !v_tot
-                           && Slice.Int_list.row_end v_lats (lo + len - 1)
-                              - Slice.Int_list.row_start v_lats lo
-                              = !v_tot
-                           && Slice.Int_list.row_end v_parts (lo + len - 1)
-                              - Slice.Int_list.row_start v_parts lo
-                              = !p_tot ->
-                        if !v_tot > 0 then begin
-                          Engine_buffer.unsafe_blit_i32 lons_b
-                            (Slice.Int_list.row_start v_lons lo)
-                            s_ixs 0 !v_tot;
-                          Engine_buffer.unsafe_blit_i32 lats_b
-                            (Slice.Int_list.row_start v_lats lo)
-                            s_iys 0 !v_tot
-                        end;
-                        if !p_tot > 0 then
-                          Engine_buffer.unsafe_blit_i32 parts_b
-                            (Slice.Int_list.row_start v_parts lo)
-                            s_parts 0 !p_tot;
+                    let copy_i32_or_i64 ~check_coord v dst tot =
+                      if tot = 0 then true
+                      else
+                        match Slice.Int_list.elems v with
+                        | Slice.Int_list.I32 b ->
+                            Engine_buffer.unsafe_blit_i32 b
+                              (Slice.Int_list.row_start v lo)
+                              dst 0 tot;
+                            true
+                        | Slice.Int_list.I64 b ->
+                            if
+                              Engine_kernels.Active.try_narrow_i64_to_i32 b
+                                ~pos:(Slice.Int_list.row_start v lo)
+                                dst ~dst:0 ~len:tot
+                            then true
+                            else if check_coord then
+                              invalid_arg
+                                "Chunk_build: coord out of int32 range"
+                            else false
+                    in
+                    if
+                      len > 0
+                      && Slice.Int_list.row_end v_lons (lo + len - 1)
+                         - Slice.Int_list.row_start v_lons lo
+                         = !v_tot
+                      && Slice.Int_list.row_end v_lats (lo + len - 1)
+                         - Slice.Int_list.row_start v_lats lo
+                         = !v_tot
+                      && Slice.Int_list.row_end v_parts (lo + len - 1)
+                         - Slice.Int_list.row_start v_parts lo
+                         = !p_tot
+                      && copy_i32_or_i64 ~check_coord:true v_lons s_ixs !v_tot
+                      && copy_i32_or_i64 ~check_coord:true v_lats s_iys !v_tot
+                      && copy_i32_or_i64 ~check_coord:false v_parts s_parts
+                           !p_tot
+                    then begin
                         let boxes_done =
                           rust_slice_boxes_i32 s_ixs s_iys sm o_voff len s_bx0
                             s_by0 s_bx1 s_by1
@@ -2639,7 +2671,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
                             (point_layout_sub_i32 ~cls ~closed s_parts p0
                                (p_len - 1))
                         done
-                    | _ ->
+                    end
+                    else begin
                         for k = 0 to len - 1 do
                           let i = lo + k in
                           let v0 = i32_get sm (o_voff + k) in
@@ -2696,7 +2729,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
                           i32_set sm (o_pts + k)
                             (point_layout_sub_i32 ~cls ~closed s_parts p0
                                (p_len - 1))
-                        done);
+                        done
+                    end;
                     let s_tris =
                       if not !has_any_fill then begin
                         for k = 1 to len do
@@ -2842,7 +2876,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   in
                   push_slices ~n ~row_weight ~prepare:prepare_slice_v3
                 end)
-              (Q.scan table));
+              tier_source);
             emit_v3 ();
             drain_to 0)
           end
@@ -2936,6 +2970,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
             with_slice_pipeline ~consume:consume_slice (fun push_slices ->
                 Q.iter_batches
                   (fun b ->
+                    mark_chunk_start ();
                     let n = Batch.length b in
                     if n > 0 then begin
                       let c_cls = Batch.column b T.cls
@@ -3084,11 +3119,14 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   in
                   push_slices ~n ~row_weight ~prepare:prepare_slice
                 end)
-              (Q.scan table));
+              tier_source);
             emit ()
           end;
           drain_to 0;
-          if options.drop_intermediate then Table.release table;
+          mark_chunk_start ();
+          let tstats = finish_tstats () in
+          let c1 = !c1_ref and w1 = !w1_ref in
+          if options.drop_intermediate then release_tier_table ();
           drop_if (Printf.sprintf "render/tier%d" index);
           if options.join_lines then begin
             let more_with pred =
@@ -3192,21 +3230,26 @@ let build ?(options = default_options) db tables ~manifest ~data =
               (options.pois && index = last)
               || tr.Tiers.max_zoom +. Labels.margin <=. hn_min_zoom
             in
-            ( Some
-                (if exclude_hn then
-                   Labels.build ~where:not_hn db table ~index tr
-                 else Labels.build db table ~index tr),
-              Printf.sprintf "render/labels%d" index ))
+            let path = Printf.sprintf "render/labels%d" index in
+            if options.drop_intermediate then
+              let q =
+                if exclude_hn then Labels.query ~where:not_hn table tr
+                else Labels.query table tr
+              in
+              (Some q, None, path)
+            else
+              let t =
+                if exclude_hn then
+                  Labels.build ~where:not_hn db table ~index tr
+                else Labels.build db table ~index tr
+              in
+              (Some (Q.scan t), Some t, path))
           options.tiers
       in
-      if not options.pois then begin
-        if options.drop_intermediate then Table.release table;
-        drop_if "render/labels"
-      end;
       (Some s, tbls, Some table))
-    else (None, Array.map (fun _ -> (None, "")) options.tiers, None)
+    else (None, Array.map (fun _ -> (None, None, "")) options.tiers, None)
   in
-  let poi_sources, poi_tables =
+  let poi_sources, poi_tables, pois_table =
     if options.labels && options.pois then begin
       let table, s = Pois.materialize ~sort:false db tables in
       Build.clear_polygon_classes ();
@@ -3222,24 +3265,25 @@ let build ?(options = default_options) db tables ~manifest ~data =
               | Some t when set = hn_set -> [ (t, hn) ]
               | _ -> []
             in
-            ( Some
-                (Labels.build ~path
-                   ~where:
-                     E.(
-                       Labels.Label.min_zoom >= float lo
-                       && Labels.Label.min_zoom < float hi)
-                   ~also db table ~index:last options.tiers.(last)),
-              path ))
+            let where =
+              E.(
+                Labels.Label.min_zoom >= float lo
+                && Labels.Label.min_zoom < float hi)
+            in
+            if options.drop_intermediate then
+              ( Some (Labels.query ~where ~also table options.tiers.(last)),
+                None,
+                path )
+            else
+              let t =
+                Labels.build ~path ~where ~also db table ~index:last
+                  options.tiers.(last)
+              in
+              (Some (Q.scan t), Some t, path))
       in
-      if options.drop_intermediate then begin
-        Table.release table;
-        Option.iter Table.release labels_table
-      end;
-      drop_if "render/pois";
-      drop_if "render/labels";
-      (Some s, tbls)
+      (Some s, tbls, Some table)
     end
-    else (None, [||])
+    else (None, [||], None)
   in
   let label_classes =
     let base =
@@ -3275,10 +3319,17 @@ let build ?(options = default_options) db tables ~manifest ~data =
   let icons = if options.pois then Some extras.class_icon else None in
   let label_tiers = ref [] and label_nodes = ref [] and label_stats = ref [] in
   Fun.protect
-    ~finally:(fun () -> close_out_noerr oc)
+    ~finally:(fun () ->
+      close_out_noerr oc;
+      if options.drop_intermediate then begin
+        Option.iter Table.release pois_table;
+        Option.iter Table.release labels_table
+      end;
+      drop_if "render/pois";
+      drop_if "render/labels")
     (fun () ->
       Array.iter
-        (fun (tier_index, table, target, merge, path) ->
+        (fun (tier_index, query_opt, table_opt, target, merge, path) ->
           let first = Grow.length entries in
           let pending = ref [] and pending_bytes = ref 0 in
           let pending_box = ref (0., 0., 0., 0.) and label_jump_cuts = ref 0 in
@@ -3523,8 +3574,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   done)
                 (fun () ->
                   Option.iter
-                    (fun t ->
-                      Q.scan t
+                    (fun q ->
+                      q
                       |> Q.iter_batches (fun b ->
                           let n = Batch.length b in
                           if n > 0 then begin
@@ -3647,13 +3698,13 @@ let build ?(options = default_options) db tables ~manifest ~data =
                               done
                             end
                           end))
-                    table;
+                    query_opt;
                   drain_prep 0);
               emit ();
               drain_labels 0;
               flush_group ~next:0 ~barrier:false;
               drain_out 0);
-          if options.drop_intermediate then Option.iter Table.release table;
+          if options.drop_intermediate then Option.iter Table.release table_opt;
           if not (String.equal path "") then drop_if path;
           let count = Grow.length entries - first in
           let all = Grow.to_array entries in
@@ -3683,12 +3734,13 @@ let build ?(options = default_options) db tables ~manifest ~data =
             :: !label_stats)
         (Array.append
            (Array.mapi
-              (fun index (table, path) ->
-                (index, table, options.label_bytes, None, path))
+              (fun index (q, table, path) ->
+                (index, q, table, options.label_bytes, None, path))
               label_tables)
            (Array.map
-              (fun (table, path) ->
+              (fun (q, table, path) ->
                 ( last,
+                  q,
                   table,
                   options.poi_label_bytes,
                   Some options.poi_label_bytes,

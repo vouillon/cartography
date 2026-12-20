@@ -3801,29 +3801,35 @@ let transformed ?grid stats tier q =
          Piece.fallback;
        ]
 
-let build ?lines ?grid db tables ~index tier =
-  let path = Printf.sprintf "render/tier%d" index in
+let query ?lines ?grid tables tier =
   let stats = new_collector () in
   let all_classes =
     Array.for_all (in_tier tier) (Array.init Style.count Fun.id)
   in
   (* Each source runs its filter, row function and projection in parallel on all domains,
      feeding the union and final Hilbert sort directly with no intermediate pieces table. *)
-  Db.materialize db path
-    (Q.union
-       (List.map
-          (fun source ->
-            let s =
-              if all_classes then source
-              else
-                source
-                |> Q.filter
-                     (E.func1 "in_tier" Type.int Type.bool (in_tier tier)
-                        cls_col)
-            in
-            s |> transformed ?grid stats tier)
-          (sources_with ~filter_tier:true ?lines ~tier tables))
+  let q =
+    Q.union
+      (List.map
+         (fun source ->
+           let s =
+             if all_classes then source
+             else
+               source
+               |> Q.filter
+                    (E.func1 "in_tier" Type.int Type.bool (in_tier tier)
+                       cls_col)
+           in
+           s |> transformed ?grid stats tier)
+         (sources_with ~filter_tier:true ?lines ~tier tables))
     |> Q.bind Feature.def
     |> Q.order_by
-         [ Feature.hilbert; Feature.osm_type; Feature.osm_id; Feature.piece ]);
-  (Db.table db path ~def:Feature.def, finalize_stats stats)
+         [ Feature.hilbert; Feature.osm_type; Feature.osm_id; Feature.piece ]
+  in
+  (q, fun () -> finalize_stats stats)
+
+let build ?lines ?grid db tables ~index tier =
+  let path = Printf.sprintf "render/tier%d" index in
+  let q, finish_stats = query ?lines ?grid tables tier in
+  Db.materialize db path q;
+  (Db.table db path ~def:Feature.def, finish_stats ())
