@@ -334,6 +334,20 @@ val blocked : ends -> way -> (int * int) list
 (** The pairs (dangling end, foot) whose segment meets a segment of the way not
     incident to the end. *)
 
+type blocker
+(** Spatial index over the axis-aligned feet of {!ends.dangling} for O(log n)
+    blocking queries. *)
+
+val make_blocker : ends -> blocker
+
+val blocker_may_hit :
+  blocker -> xmin:int -> ymin:int -> xmax:int -> ymax:int -> bool
+(** [true] iff the bounding box overlaps at least one dangling end's foot. *)
+
+val blocked_indexed : blocker -> way -> (int * int) list
+(** Same set of [(dangling_index, foot_index)] pairs as {!blocked}, using the
+    indexed axis-aligned feet. *)
+
 type extension = {
   dnode : int;
   dat_start : bool;

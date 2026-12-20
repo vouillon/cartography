@@ -5,14 +5,14 @@ module CT = F.Coastlines
 module SC = F.Sea_cells
 module SA = F.Sea_assembly
 module CL = Coastline
-module Int_tbl = Hashtbl.Make (Int)
+module Int_tbl = Hashtbl.Make (struct
+  type t = int
 
-module Pair_tbl = Hashtbl.Make (struct
-  type t = int * int
-
-  let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
-  let hash (a, b) = a * 73856093 lxor (b * 19349663) land max_int
+  let equal (a : int) (b : int) = a = b
+  let hash (x : int) = (x * 2685821657736338717) land max_int
 end)
+
+let[@inline always] pack_ij i j = (j lsl 32) lor (i land 0xffffffff)
 
 let default_cell = 500_000
 
@@ -60,12 +60,48 @@ let way_of_slices ~ids ~firsts ~lasts ~lons ~lats k =
         (Slice.get_int_array lats k);
   }
 
+let dummy_summary : CL.summary =
+  {
+    sid = 0;
+    sfirst = 0;
+    slast = 0;
+    vertices = 0;
+    fx = 0;
+    fy = 0;
+    lx = 0;
+    ly = 0;
+    any_inside = false;
+    any_outside = false;
+    near_d = infinity;
+    near_side = -1;
+    near_end = 0;
+    sx = 0;
+    sy = 0;
+    px = 0;
+    py = 0;
+  }
+
 let ends ?extract ?(cell = default_cell) ~coastlines () =
   let scan () =
     Q.scan coastlines
     |> Q.select
          [
            CT.osm_id; CT.first_node; CT.last_node; CT.lons; CT.lats; CT.complete;
+         ]
+  in
+  let scan_blocked () =
+    Q.scan coastlines
+    |> Q.select
+         [
+           CT.osm_id;
+           CT.first_node;
+           CT.last_node;
+           CT.lons;
+           CT.lats;
+           CT.min_lon;
+           CT.min_lat;
+           CT.max_lon;
+           CT.max_lat;
          ]
   in
   let valid_rect =
@@ -99,15 +135,15 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
                   min (Engine_pool.Pool.domains ()) ((nb + 15) / 16)
                 in
                 let per = (nb + parts - 1) / parts in
-                let out = Array.make nb None in
+                let out = Array.make nb dummy_summary in
                 Engine_pool.Pool.iter ~n:parts (fun p ->
                     let lo = p * per in
                     let hi = min nb (lo + per) in
                     for k = lo to hi - 1 do
                       let w = way_of_slices ~ids ~firsts ~lasts ~lons ~lats k in
-                      Array.unsafe_set out k (Some (CL.summary r w))
+                      Array.unsafe_set out k (CL.summary r w)
                     done);
-                Array.map Option.get out
+                out
               end
               else
                 Array.init nb (fun k ->
@@ -133,7 +169,8 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
       let summaries = Array.concat (List.rev !summary_chunks) in
       let e = CL.ends r summaries in
       let blocked = ref [] in
-      if Array.length e.dangling > 0 then
+      if Array.length e.dangling > 0 then begin
+        let blk = CL.make_blocker e in
         Q.iter_batches
           (fun b ->
             let nb = Batch.length b in
@@ -142,7 +179,24 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
               and firsts = Slice.Int.of_slice (Batch.column b CT.first_node)
               and lasts = Slice.Int.of_slice (Batch.column b CT.last_node)
               and lons = Batch.column b CT.lons
-              and lats = Batch.column b CT.lats in
+              and lats = Batch.column b CT.lats
+              and min_lon = Slice.Int.of_slice (Batch.column b CT.min_lon)
+              and min_lat = Slice.Int.of_slice (Batch.column b CT.min_lat)
+              and max_lon = Slice.Int.of_slice (Batch.column b CT.max_lon)
+              and max_lat = Slice.Int.of_slice (Batch.column b CT.max_lat) in
+              let check_row k acc =
+                if
+                  (not (Slice.Int.is_null min_lon k))
+                  && CL.blocker_may_hit blk
+                       ~xmin:(Slice.Int.get min_lon k)
+                       ~ymin:(Slice.Int.get min_lat k)
+                       ~xmax:(Slice.Int.get max_lon k)
+                       ~ymax:(Slice.Int.get max_lat k)
+                then
+                  let w = way_of_slices ~ids ~firsts ~lasts ~lons ~lats k in
+                  List.rev_append (CL.blocked_indexed blk w) acc
+                else acc
+              in
               if Engine_pool.Pool.parallel () && nb >= 64 then begin
                 let parts =
                   min (Engine_pool.Pool.domains ()) ((nb + 15) / 16)
@@ -154,8 +208,7 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
                     let hi = min nb (lo + per) in
                     let acc = ref [] in
                     for k = lo to hi - 1 do
-                      let w = way_of_slices ~ids ~firsts ~lasts ~lons ~lats k in
-                      acc := List.rev_append (CL.blocked e w) !acc
+                      acc := check_row k !acc
                     done;
                     Array.unsafe_set part_res p !acc);
                 for p = 0 to parts - 1 do
@@ -167,11 +220,11 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
               end
               else
                 for k = 0 to nb - 1 do
-                  let w = way_of_slices ~ids ~firsts ~lasts ~lons ~lats k in
-                  blocked := List.rev_append (CL.blocked e w) !blocked
+                  blocked := check_row k !blocked
                 done
             end)
-          (scan ());
+          (scan_blocked ())
+      end;
       let exts, xdiag = CL.extend e !blocked in
       {
         none with
@@ -260,18 +313,18 @@ let cell_udf g =
       Fragment.lats;
     ] (fun grp out ->
       let column e = Group.column grp e in
-      let j = Slice.get (column Fragment.j) 0
-      and i = Slice.get (column Fragment.i) 0 in
-      let ids = column Fragment.id
-      and first = column Fragment.first_node
-      and last = column Fragment.last_node in
+      let j = Slice.Int.get (Slice.Int.of_slice (column Fragment.j)) 0
+      and i = Slice.Int.get (Slice.Int.of_slice (column Fragment.i)) 0 in
+      let ids = Slice.Int.of_slice (column Fragment.id)
+      and first = Slice.Int.of_slice (column Fragment.first_node)
+      and last = Slice.Int.of_slice (column Fragment.last_node) in
       let lons = column Fragment.lons and lats = column Fragment.lats in
       let ways =
         Array.init (Group.length grp) (fun k ->
             {
-              CL.id = Slice.get ids k;
-              first_node = Slice.get first k;
-              last_node = Slice.get last k;
+              CL.id = Slice.Int.get ids k;
+              first_node = Slice.Int.get first k;
+              last_node = Slice.Int.get last k;
               coords =
                 Geom.Coords.of_arrays
                   (Slice.get_int_array lons k)
@@ -700,12 +753,22 @@ let pieces t ~cells ~assembly =
     |> Q.select [ SA.run_j; SA.run_first; SA.run_last; SA.complete; SA.diagnostics ]);
   let water = runs_by_row !runs in
   (* Cells not crossed: emitted from their own row, whichever variant. *)
-  let not_crossed = Pair_tbl.create 64 in
+  let not_crossed = Int_tbl.create 64 in
   Q.scan cells
   |> Q.filter E.(not SC.crossed)
   |> Q.select [ SC.i; SC.j ]
-  |> Q.iter_rows (fun row ->
-      Pair_tbl.replace not_crossed (Row.get row SC.i, Row.get row SC.j) ());
+  |> Q.iter_batches (fun b ->
+      let nb = Batch.length b in
+      if nb > 0 then begin
+        let is_v = Slice.Int.of_slice (Batch.column b SC.i)
+        and js_v = Slice.Int.of_slice (Batch.column b SC.j) in
+        for k = 0 to nb - 1 do
+          Int_tbl.replace not_crossed
+            (pack_ij (Slice.Int.get is_v k) (Slice.Int.get js_v k))
+            ()
+        done
+      end);
+  let has_not_crossed = Int_tbl.length not_crossed > 0 in
   let from_cells =
     Q.scan cells
     |> Q.flat_map_batch ~at_most_one:true "sea_cell_water" Piece.def
@@ -772,8 +835,8 @@ let pieces t ~cells ~assembly =
              let j = Slice.Int.get js row in
              let a = Slice.Int.get a_s row and hi = Slice.Int.get b_s row in
              for i = a to hi do
-               if not (Pair_tbl.mem not_crossed (i, j)) then
-                 emit_cell_ring out g i j
+               if (not has_not_crossed) || not (Int_tbl.mem not_crossed (pack_ij i j))
+               then emit_cell_ring out g i j
              done)
   in
   let columns = g.i1 - g.i0 + 1 in

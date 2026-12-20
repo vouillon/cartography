@@ -1,7 +1,12 @@
 module C = Geom.Coords
 module B = Geom.Builder
 module P = Predicates
-module Int_tbl = Hashtbl.Make (Int)
+module Int_tbl = Hashtbl.Make (struct
+  type t = int
+
+  let equal (a : int) (b : int) = a = b
+  let hash (x : int) = (x * 2685821657736338717) land max_int
+end)
 
 module Pair_tbl = Hashtbl.Make (struct
   type t = int * int
@@ -1100,6 +1105,36 @@ let fragments g (w : way) =
     if n > 1 lsl vertex_bits then
       invalid_arg "Coastline.fragments: way with too many vertices";
     let cell = g.cell in
+    let x0 = C.x c 0 and y0 = C.y c 0 in
+    let xmin = ref x0 and xmax = ref x0 and ymin = ref y0 and ymax = ref y0 in
+    for k = 1 to n - 1 do
+      let x = C.x c k and y = C.y c k in
+      if x < !xmin then xmin := x;
+      if x > !xmax then xmax := x;
+      if y < !ymin then ymin := y;
+      if y > !ymax then ymax := y
+    done;
+    let w_lo_i = max g.i0 (cdiv !xmin cell - 1)
+    and w_hi_i = min g.i1 (fdiv !xmax cell) in
+    let w_lo_j = max g.j0 (cdiv !ymin cell - 1)
+    and w_hi_j = min g.j1 (fdiv !ymax cell) in
+    if w_hi_i < w_lo_i || w_hi_j < w_lo_j then []
+    else if
+      w_lo_i = w_hi_i && w_lo_j = w_hi_j
+      &&
+      let r = cell_rect g w_lo_i w_lo_j in
+      !xmin >= r.xmin && !xmax <= r.xmax && !ymin >= r.ymin && !ymax <= r.ymax
+    then
+      [
+        ( (w_lo_i, w_lo_j),
+          {
+            id = fragment_id w.id 0;
+            first_node = w.first_node;
+            last_node = w.last_node;
+            coords = c;
+          } );
+      ]
+    else begin
     let pairs = ref [] in
     for k = n - 2 downto 0 do
       let ax = C.x c k
@@ -1162,6 +1197,7 @@ let fragments g (w : way) =
       s := !e + 1
     done;
     List.rev !out
+    end
   end
 
 (* -- The global step: chain ends -- *)
@@ -1408,6 +1444,142 @@ let blocked e (w : way) =
       check_feet 0 d.feet
     done;
     List.rev !out
+  end
+
+type foot_entry = {
+  f_di : int;
+  f_fi : int;
+  f_coord : int;  (* y for horizontal feet, x for vertical feet *)
+  f_lo : int;     (* min x for horizontal, min y for vertical *)
+  f_hi : int;     (* max x for horizontal, max y for vertical *)
+  f_x : int;
+  f_y : int;
+  f_bx : int;
+  f_by : int;
+}
+
+type blocker = {
+  h_feet : foot_entry array; (* sorted by f_coord = y *)
+  v_feet : foot_entry array; (* sorted by f_coord = x *)
+}
+
+let make_blocker (e : ends) =
+  let hs = ref [] and vs = ref [] in
+  Array.iteri
+    (fun di (d : dangling) ->
+      let x = d.x and y = d.y in
+      List.iteri
+        (fun fi (_, side, bx, by) ->
+          match side with
+          | Left | Right ->
+              hs :=
+                {
+                  f_di = di;
+                  f_fi = fi;
+                  f_coord = y;
+                  f_lo = min x bx;
+                  f_hi = max x bx;
+                  f_x = x;
+                  f_y = y;
+                  f_bx = bx;
+                  f_by = by;
+                }
+                :: !hs
+          | Bottom | Top ->
+              vs :=
+                {
+                  f_di = di;
+                  f_fi = fi;
+                  f_coord = x;
+                  f_lo = min y by;
+                  f_hi = max y by;
+                  f_x = x;
+                  f_y = y;
+                  f_bx = bx;
+                  f_by = by;
+                }
+                :: !vs)
+        d.feet)
+    e.dangling;
+  let cmp a b = Int.compare a.f_coord b.f_coord in
+  let h_feet = Array.of_list !hs and v_feet = Array.of_list !vs in
+  Array.sort cmp h_feet;
+  Array.sort cmp v_feet;
+  { h_feet; v_feet }
+
+let lower_bound_foot (arr : foot_entry array) v =
+  let lo = ref 0 and hi = ref (Array.length arr) in
+  while !lo < !hi do
+    let m = (!lo + !hi) lsr 1 in
+    if (Array.unsafe_get arr m).f_coord < v then lo := m + 1 else hi := m
+  done;
+  !lo
+
+let blocker_may_hit (blk : blocker) ~xmin ~ymin ~xmax ~ymax =
+  let h = blk.h_feet in
+  let nh = Array.length h in
+  let rec scan_h idx =
+    if idx >= nh then false
+    else
+      let f = Array.unsafe_get h idx in
+      if f.f_coord > ymax then false
+      else if f.f_hi >= xmin && f.f_lo <= xmax then true
+      else scan_h (idx + 1)
+  in
+  if nh > 0 && scan_h (lower_bound_foot h ymin) then true
+  else
+    let v = blk.v_feet in
+    let nv = Array.length v in
+    let rec scan_v idx =
+      if idx >= nv then false
+      else
+        let f = Array.unsafe_get v idx in
+        if f.f_coord > xmax then false
+        else if f.f_hi >= ymin && f.f_lo <= ymax then true
+        else scan_v (idx + 1)
+    in
+    nv > 0 && scan_v (lower_bound_foot v xmin)
+
+let blocked_indexed (blk : blocker) (w : way) =
+  let c = w.coords in
+  let n = C.length c in
+  if n < 2 || (Array.length blk.h_feet = 0 && Array.length blk.v_feet = 0) then
+    []
+  else begin
+    let bb = P.bbox c in
+    let out = ref [] in
+    let test_foot (f : foot_entry) =
+      let x = f.f_x and y = f.f_y and bx = f.f_bx and by = f.f_by in
+      let rec go k =
+        k < n - 1
+        &&
+        let ax = C.x c k
+        and ay = C.y c k
+        and cx = C.x c (k + 1)
+        and cy = C.y c (k + 1) in
+        (not ((ax = x && ay = y) || (cx = x && cy = y)))
+        && P.segments_intersect x y bx by ax ay cx cy
+        || go (k + 1)
+      in
+      if go 0 then out := (f.f_di, f.f_fi) :: !out
+    in
+    let h = blk.h_feet in
+    let nh = Array.length h in
+    let idx = ref (lower_bound_foot h bb.ymin) in
+    while !idx < nh && (Array.unsafe_get h !idx).f_coord <= bb.ymax do
+      let f = Array.unsafe_get h !idx in
+      if f.f_hi >= bb.xmin && f.f_lo <= bb.xmax then test_foot f;
+      incr idx
+    done;
+    let v = blk.v_feet in
+    let nv = Array.length v in
+    let idx = ref (lower_bound_foot v bb.xmin) in
+    while !idx < nv && (Array.unsafe_get v !idx).f_coord <= bb.xmax do
+      let f = Array.unsafe_get v !idx in
+      if f.f_hi >= bb.ymin && f.f_lo <= bb.ymax then test_foot f;
+      incr idx
+    done;
+    !out
   end
 
 type extension = {
