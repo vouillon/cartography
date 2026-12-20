@@ -13,6 +13,8 @@ open Js_of_ocaml
 type t
 
 val create :
+  ?dx:float ->
+  ?dy:float ->
   ?prefetch:bool ->
   ?on_change:(unit -> unit) ->
   Overlay.t ->
@@ -41,6 +43,32 @@ val click : t -> float -> float -> unit
 (** The origin if not set, else the destination. *)
 
 val clear : t -> unit
+
+val clear_point : t -> int -> unit
+(** Clears slot 0 (origin) or slot 1 (destination) and the active route. *)
+
+val swap : t -> unit
+(** Swaps origin and destination and reroutes if both are set. *)
+
+val status : t -> int
+(** Status of the last route: [0] found, [1] no route, [2] incomplete or
+    fetching, [< 0] error. *)
+
+val pending : t -> int
+(** Number of in-flight routing cell fetches. *)
+
+val distance_m : t -> float option
+(** Route length in metres when [status = 0]. *)
+
+val duration_s : t -> float option
+(** Estimated travel duration in seconds when [status = 0]. *)
+
+val point : t -> int -> (float * float) option
+(** Query coordinates [(qx, qy)] of slot 0 or 1, if set. *)
+
+val route_bounds : t -> (float * float * float * float) option
+(** [(min_x, min_y, max_x, max_y)] in frame metres of the active route polyline
+    (or of any set origin/destination points). *)
 
 val marker_at : t -> Camera.t -> float * float -> int option
 (** The marker under a screen position (CSS pixels), within its radius plus a

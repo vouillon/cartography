@@ -48,5 +48,19 @@ val set_mock :
 val clear : t -> unit
 (** Clears any active location fix and hides the marker. *)
 
+val position : t -> (float * float) option
+(** Current fix in frame coordinates [(fx, fy)], if known. *)
+
+val is_locating : t -> bool
+(** True while waiting for an initial geolocation fix. *)
+
+val ensure_watching : t -> interactive:bool -> unit
+(** Starts watching GPS position (without changing camera follow mode or panning
+    the map). When [interactive] is true, shows a toast on geolocation error. *)
+
+val on_fix : t -> (fx:float -> fy:float -> unit) -> unit
+(** Registers a listener invoked whenever a new location fix arrives (including
+    mock fixes). *)
+
 val hud_line : t -> string list
 (** Optional GPS summary line for the debug HUD. *)

@@ -22,6 +22,9 @@ type point = { qx : float; qy : float }
 type t = {
   overlays : Overlay.t;
   routing : Routing.t;
+  dx : float;
+  dy : float;
+  mutable shifted_poly : Typed_array.float32Array Js.t;
   on_change : unit -> unit;
   mutable profile : int;
   points : point option array;  (** Query points of slots 0 and 1. *)
@@ -60,12 +63,16 @@ let report_fetch_error e =
   in
   Gl.report ("routing: fetching routing data: " ^ Js.to_string text)
 
-let create ?(prefetch = false) ?(on_change = Fun.id) overlays routing ~profile =
+let create ?(dx = 0.) ?(dy = 0.) ?(prefetch = false) ?(on_change = Fun.id)
+    overlays routing ~profile =
   let markers = new%js Typed_array.float32Array 12 in
   let t =
     {
       overlays;
       routing;
+      dx;
+      dy;
+      shifted_poly = new%js Typed_array.float32Array 0;
       on_change;
       profile;
       points = [| None; None |];
@@ -121,7 +128,18 @@ let snapped_for t slot (p : point) =
   if not t.snapped.(slot) then None
   else
     let s = Routing.snapped t.routing slot in
-    if s.found && s.qx =. p.qx && s.qy =. p.qy then Some s else None
+    if s.found && s.qx =. p.qx -. t.dx && s.qy =. p.qy -. t.dy then
+      if t.dx =. 0. && t.dy =. 0. then Some s
+      else
+        Some
+          {
+            s with
+            qx = s.qx +. t.dx;
+            qy = s.qy +. t.dy;
+            x = s.x +. t.dx;
+            y = s.y +. t.dy;
+          }
+    else None
 
 let update_markers t =
   let set i x y =
@@ -173,7 +191,25 @@ let update_route t =
   let r = t.routing in
   if t.status = 0 then begin
     let n = Routing.points r in
-    Overlay.set_points t.overlays t.route_layer (Routing.polyline r) ~points:n;
+    let pts =
+      if t.dx =. 0. && t.dy =. 0. then Routing.polyline r
+      else begin
+        let need = 2 * n in
+        if t.shifted_poly##.length < need then
+          t.shifted_poly <- new%js Typed_array.float32Array (max 256 need);
+        let src = Routing.polyline_xy r in
+        let dst = t.shifted_poly and dx = t.dx and dy = t.dy in
+        for i = 0 to n - 1 do
+          let x = src.{2 * i} and y = src.{(2 * i) + 1} in
+          let x' = if Float.is_finite x then x +. dx else x
+          and y' = if Float.is_finite y then y +. dy else y in
+          Typed_array.set dst (2 * i) (Js.number_of_float x');
+          Typed_array.set dst ((2 * i) + 1) (Js.number_of_float y')
+        done;
+        dst
+      end
+    in
+    Overlay.set_points t.overlays t.route_layer pts ~points:n;
     Overlay.set_batches t.route_layer
       [
         { first = 0; count = n; colour = route_casing; width_px = 9. };
@@ -268,8 +304,8 @@ let snap_step t slot () =
   | Some p ->
       let t0 = now () in
       let s =
-        Routing.snap t.routing ~slot ~metric:t.profile ~x:p.qx ~y:p.qy
-          ~max_dist:Float.infinity
+        Routing.snap t.routing ~slot ~metric:t.profile ~x:(p.qx -. t.dx)
+          ~y:(p.qy -. t.dy) ~max_dist:Float.infinity
       in
       t.snap_ms <- now () -. t0;
       if s = 2 then `Fetch (fetch_needed t)
@@ -325,7 +361,8 @@ let set_point t slot x y =
   if t.status = 2 then begin
     update_route t;
     update_markers t
-  end
+  end;
+  t.on_change ()
 
 let click t x y = set_point t (if Option.is_none t.points.(0) then 0 else 1) x y
 
@@ -344,7 +381,8 @@ let set_profile t k =
     if t.status = 2 then begin
       update_route t;
       update_markers t
-    end
+    end;
+    t.on_change ()
   end
 
 let clear t =
@@ -355,7 +393,83 @@ let clear t =
   t.snapped.(1) <- false;
   t.status <- 2;
   update_route t;
-  update_markers t
+  update_markers t;
+  t.on_change ()
+
+let clear_point t slot =
+  if slot = 0 || slot = 1 then begin
+    t.gen <- t.gen + 1;
+    t.points.(slot) <- None;
+    t.snapped.(slot) <- false;
+    t.status <- 2;
+    update_route t;
+    update_markers t;
+    t.on_change ()
+  end
+
+let swap t =
+  let p0 = t.points.(0) and p1 = t.points.(1) in
+  t.points.(0) <- p1;
+  t.points.(1) <- p0;
+  t.snapped.(0) <- false;
+  t.snapped.(1) <- false;
+  t.gen <- t.gen + 1;
+  let gen = t.gen in
+  t.status <- 2;
+  drive t gen (snap_step t 0) (fun a0 ->
+      drive t gen (snap_step t 1) (fun a1 ->
+          reroute_gen ~async:(a0 || a1) t gen));
+  if t.status = 2 then begin
+    update_route t;
+    update_markers t
+  end;
+  t.on_change ()
+
+let status t = t.status
+let pending t = t.pending
+
+let distance_m t =
+  if t.status = 0 then Some (Routing.length_dm t.routing /. 10.) else None
+
+let duration_s t =
+  if t.status = 0 then Some (Routing.cost t.routing /. 10.) else None
+
+let point t slot =
+  if slot = 0 || slot = 1 then
+    Option.map (fun (p : point) -> (p.qx, p.qy)) t.points.(slot)
+  else None
+
+let route_bounds t =
+  let min_x = ref infinity
+  and min_y = ref infinity
+  and max_x = ref neg_infinity
+  and max_y = ref neg_infinity in
+  let add x y =
+    if Float.is_finite x && Float.is_finite y then begin
+      if x <. !min_x then min_x := x;
+      if x >. !max_x then max_x := x;
+      if y <. !min_y then min_y := y;
+      if y >. !max_y then max_y := y
+    end
+  in
+  if t.status = 0 then begin
+    let n = Routing.points t.routing in
+    let xy = Routing.polyline_xy t.routing in
+    for i = 0 to n - 1 do
+      add (xy.{2 * i} +. t.dx) (xy.{(2 * i) + 1} +. t.dy)
+    done
+  end;
+  for slot = 0 to 1 do
+    match t.points.(slot) with
+    | None -> ()
+    | Some p -> (
+        match snapped_for t slot p with
+        | Some s -> add s.x s.y
+        | None -> add p.qx p.qy)
+  done;
+  if !min_x <=. !max_x && !min_y <=. !max_y then
+    Some (!min_x, !min_y, !max_x, !max_y)
+  else None
 
 let marker_at t cam (px, py) =
   let near slot =

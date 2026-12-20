@@ -29,6 +29,7 @@ type t = {
   mutable watch_id : int option;
   mutable compass_installed : bool;
   mutable visible : bool;
+  mutable fix_listeners : (fx:float -> fy:float -> unit) list;
 }
 
 let svg_ns = "http://www.w3.org/2000/svg"
@@ -197,6 +198,7 @@ let create ~frame ~cam ~on_change ~on_center ~on_toast =
     watch_id = None;
     compass_installed = false;
     visible = false;
+    fix_listeners = [];
   }
 
 let set_button t btn =
@@ -358,6 +360,7 @@ let apply_fix t ~lon ~lat ~accuracy_m ~heading ~speed =
   t.fix <- Some { lon; lat; fx; fy; accuracy_m; heading; speed };
   t.locating <- false;
   sync_button t;
+  List.iter (fun cb -> cb ~fx ~fy) t.fix_listeners;
   if t.following then begin
     let min_zoom = if t.first_center then 16. else 0. in
     t.first_center <- false;
@@ -508,6 +511,20 @@ let clear t =
   sync_button t;
   update_overlay t;
   t.on_change ()
+
+let position t =
+  match t.fix with Some f -> Some (f.fx, f.fy) | None -> None
+
+let is_locating t = t.locating
+
+let ensure_watching t ~interactive =
+  if Option.is_none t.fix && Option.is_none t.watch_id then begin
+    t.locating <- true;
+    sync_button t
+  end;
+  start_watch t ~interactive
+
+let on_fix t cb = t.fix_listeners <- cb :: t.fix_listeners
 
 let hud_line t =
   match t.fix with

@@ -61,6 +61,12 @@ type app = {
   mutable offline_btn : Dom_html.buttonElement Js.t option;
   mutable update_offline_cta : unit -> unit;
   mutable toggle_offline : unit -> unit;
+  mutable route_btn : Dom_html.buttonElement Js.t option;
+  mutable route_toggle : unit -> unit;
+  mutable route_open_with : slot:int -> ?label:string -> float -> float -> unit;
+  mutable route_map_click : float * float -> float * float -> bool;
+  mutable route_on_drag : int -> float -> float -> unit;
+  mutable route_sync : unit -> unit;
   mutable update_scale : unit -> unit;
   mutable schedule_save : unit -> unit;
   mutable inspect_at : float * float -> bool;
@@ -338,9 +344,9 @@ let install_input app =
             Float.max !moved
               (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
           (match (!dragging, app.route) with
-          | Some slot, Some r ->
+          | Some slot, Some _ ->
               let x, y = frame_point p1 in
-              Route_ui.set_point r slot x y
+              app.route_on_drag slot x y
           | _ -> (
               match
                 Int_tbl.fold
@@ -486,13 +492,9 @@ let install_input app =
         && (not !on_marker) && not !stopped
       then begin
         let p = position app e in
-        match app.route with
-        | Some r ->
-            let x, y = frame_point p in
-            Route_ui.click r x y;
-            request app
-        | None ->
-            if not (app.inspect_at p) then app.close_inspect ()
+        let fp = frame_point p in
+        if app.route_map_click p fp then request app
+        else if not (app.inspect_at p) then app.close_inspect ()
       end;
       Js._false);
   on Dom_html.Event.dblclick (fun e ->
@@ -591,10 +593,74 @@ let install_input app =
             Js._true))
        Js._false)
 
-(* The profile selector and a button to clear the route. *)
+let svg_car =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 17h14v-5l-2-5H7l-2 5v5z"/><circle cx="7.5" cy="17.5" r="1.5"/><circle cx="16.5" cy="17.5" r="1.5"/><path d="M5 12h14"/></svg>|}
+
+let svg_bike =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="18.5" cy="17.5" r="3.5"/><path d="M15 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2zm-3 11.5V14l-3-3 4-3 2 3h2"/></svg>|}
+
+let svg_foot =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13" cy="4.5" r="1.5"/><path d="M13 8l-2 5 3 3 1 5"/><path d="M11 13l-3 3-2 4"/><path d="M13 8l3 2 2 2"/><path d="M11 9l-3 1-1 3"/></svg>|}
+
+let svg_swap =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 8 8 4 12 8"/><line x1="8" y1="4" x2="8" y2="16"/><polyline points="20 16 16 20 12 16"/><line x1="16" y1="20" x2="16" y2="8"/></svg>|}
+
+let svg_gps_sm =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>|}
+
+let svg_directions =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l10 10-10 10L2 12 12 2z"/><path d="M9 15v-3a1 1 0 0 1 1-1h5"/><polyline points="13 8 16 11 13 14"/></svg>|}
+
+let format_distance m =
+  if (not (Float.is_finite m)) || m <. 0. then "-"
+  else if m <. 950. then Printf.sprintf "%.0f m" (Float.round m)
+  else if m <. 100_000. then Printf.sprintf "%.1f km" (m /. 1000.)
+  else Printf.sprintf "%.0f km" (Float.round (m /. 1000.))
+
+let format_duration s =
+  if (not (Float.is_finite s)) || s <. 0. then "-"
+  else if s <. 60. then
+    let secs = max 1 (int_of_float (Float.round s)) in
+    Printf.sprintf "%d s" secs
+  else
+    let mins = int_of_float (Float.round (s /. 60.)) in
+    if mins < 60 then Printf.sprintf "%d min" mins
+    else Printf.sprintf "%d h %02d min" (mins / 60) (mins mod 60)
+
+let format_eta s =
+  if (not (Float.is_finite s)) || s <. 0. then ""
+  else
+    let js_s : Js.js_string Js.t =
+      Js.Unsafe.fun_call
+        (Js.Unsafe.js_expr
+           "(function(sec){ var d = new Date(Date.now() + sec * 1000); var h = \
+            String(d.getHours()).padStart(2,'0'); var m = \
+            String(d.getMinutes()).padStart(2,'0'); return h + ':' + m; })")
+        [| Js.Unsafe.inject (Js.number_of_float s) |]
+    in
+    "Arrive " ^ Js.to_string js_s
+
+let profile_meta name =
+  match String.lowercase_ascii name with
+  | "car" -> (svg_car, "Car")
+  | "bicycle" | "bike" | "cycling" -> (svg_bike, "Bike")
+  | "foot" | "walk" | "walking" -> (svg_foot, "Foot")
+  | other -> ("", String.capitalize_ascii other)
+
+(* Interactive routing card (#route-panel) + hidden #routing compatibility wrapper. *)
 let install_panel app r =
-  let panel = Dom_html.createDiv document in
-  panel##.id := Js.string "routing";
+  let names = Route_ui.profile_names r in
+  let panel_open = ref false in
+  let origin_use_gps = ref true in
+  let last_gps_origin : (float * float) option ref = ref None in
+  let picking : int option ref = ref None in
+  let legacy_pick = ref false in
+  let slot_labels : string option array = [| None; None |] in
+
+  (* Hidden compatibility wrapper for web/test/route.mjs & offline.mjs:
+     document.getElementById('profile') and document.querySelector('#routing button'). *)
+  let compat = Dom_html.createDiv document in
+  compat##.id := Js.string "routing";
   let select = Dom_html.createSelect document in
   select##.id := Js.string "profile";
   Array.iteri
@@ -603,27 +669,543 @@ let install_panel app r =
       o##.value := Js.string (string_of_int k);
       o##.textContent := Js.some (Js.string name);
       Dom.appendChild select o)
-    (Route_ui.profile_names r);
+    names;
   select##.value := Js.string (string_of_int (Route_ui.profile r));
+  let compat_clear = Dom_html.createButton document in
+  compat_clear##.textContent := Js.some (Js.string "clear");
+  Dom.appendChild compat select;
+  Dom.appendChild compat compat_clear;
+  Dom.appendChild document##.body compat;
+
+  (* Interactive route panel (#route-panel). *)
+  let panel = Dom_html.createDiv document in
+  panel##.id := Js.string "route-panel";
+
+  (* Header: segmented profile buttons + close. *)
+  let head = Dom_html.createDiv document in
+  head##.className := Js.string "route-head";
+  let prof_wrap = Dom_html.createDiv document in
+  prof_wrap##.className := Js.string "route-profiles";
+  let prof_btns =
+    Array.mapi
+      (fun k name ->
+        let icon, label = profile_meta name in
+        let b = Dom_html.createButton document in
+        b##.className := Js.string "route-prof-btn";
+        b##.title := Js.string label;
+        b##setAttribute (Js.string "data-profile") (Js.string name);
+        b##.innerHTML := Js.string (icon ^ "<span>" ^ label ^ "</span>");
+        Dom.appendChild prof_wrap b;
+        (k, b))
+      names
+  in
+  let close_btn = Dom_html.createButton document in
+  close_btn##.className := Js.string "route-close";
+  close_btn##.textContent := Js.some (Js.string "×");
+  close_btn##.title := Js.string "Close directions";
+  close_btn##setAttribute (Js.string "aria-label") (Js.string "Close directions");
+  Dom.appendChild head prof_wrap;
+  Dom.appendChild head close_btn;
+
+  (* Origin & Destination waypoint rows + Swap button. *)
+  let points_box = Dom_html.createDiv document in
+  points_box##.className := Js.string "route-points";
+  let slots_col = Dom_html.createDiv document in
+  slots_col##.className := Js.string "route-slots";
+
+  let origin_row = Dom_html.createDiv document in
+  origin_row##.className := Js.string "route-slot";
+  origin_row##.id := Js.string "route-origin";
+  let origin_dot = Dom_html.createSpan document in
+  origin_dot##.className := Js.string "route-dot origin";
+  let origin_text = Dom_html.createSpan document in
+  origin_text##.className := Js.string "route-slot-text";
+  let origin_gps_btn = Dom_html.createButton document in
+  origin_gps_btn##.className := Js.string "route-slot-action gps-btn";
+  origin_gps_btn##.innerHTML := Js.string svg_gps_sm;
+  origin_gps_btn##.title := Js.string "Use current location";
+  origin_gps_btn##setAttribute (Js.string "aria-label")
+    (Js.string "Use current location");
+  Dom.appendChild origin_row origin_dot;
+  Dom.appendChild origin_row origin_text;
+  Dom.appendChild origin_row origin_gps_btn;
+
+  let dest_row = Dom_html.createDiv document in
+  dest_row##.className := Js.string "route-slot";
+  dest_row##.id := Js.string "route-dest";
+  let dest_dot = Dom_html.createSpan document in
+  dest_dot##.className := Js.string "route-dot dest";
+  let dest_text = Dom_html.createSpan document in
+  dest_text##.className := Js.string "route-slot-text";
+  let dest_clear_btn = Dom_html.createButton document in
+  dest_clear_btn##.className := Js.string "route-slot-action";
+  dest_clear_btn##.textContent := Js.some (Js.string "×");
+  dest_clear_btn##.title := Js.string "Clear destination";
+  dest_clear_btn##setAttribute (Js.string "aria-label")
+    (Js.string "Clear destination");
+  Dom.appendChild dest_row dest_dot;
+  Dom.appendChild dest_row dest_text;
+  Dom.appendChild dest_row dest_clear_btn;
+
+  Dom.appendChild slots_col origin_row;
+  Dom.appendChild slots_col dest_row;
+
+  let swap_btn = Dom_html.createButton document in
+  swap_btn##.className := Js.string "route-swap";
+  swap_btn##.innerHTML := Js.string svg_swap;
+  swap_btn##.title := Js.string "Swap origin and destination";
+  swap_btn##setAttribute (Js.string "aria-label")
+    (Js.string "Swap origin and destination");
+  Dom.appendChild points_box slots_col;
+  Dom.appendChild points_box swap_btn;
+
+  (* Summary section: duration, distance, ETA, status, Fit & Clear buttons. *)
+  let summary = Dom_html.createDiv document in
+  summary##.className := Js.string "route-summary";
+  let metrics_row = Dom_html.createDiv document in
+  metrics_row##.className := Js.string "route-metrics";
+  let dur_el = Dom_html.createSpan document in
+  dur_el##.className := Js.string "route-duration";
+  let dist_el = Dom_html.createSpan document in
+  dist_el##.className := Js.string "route-distance";
+  Dom.appendChild metrics_row dur_el;
+  Dom.appendChild metrics_row dist_el;
+  let meta_row = Dom_html.createDiv document in
+  meta_row##.className := Js.string "route-meta";
+  let eta_el = Dom_html.createSpan document in
+  let speed_el = Dom_html.createSpan document in
+  let live_badge = Dom_html.createSpan document in
+  live_badge##.className := Js.string "route-badge";
+  live_badge##.textContent := Js.some (Js.string "Live GPS");
+  Dom.appendChild meta_row eta_el;
+  Dom.appendChild meta_row speed_el;
+  Dom.appendChild meta_row live_badge;
+  let status_el = Dom_html.createDiv document in
+  status_el##.className := Js.string "route-status";
+  let actions_row = Dom_html.createDiv document in
+  actions_row##.className := Js.string "route-actions";
+  let fit_btn = Dom_html.createButton document in
+  fit_btn##.className := Js.string "primary";
+  fit_btn##.textContent := Js.some (Js.string "Fit route");
+  let clear_btn = Dom_html.createButton document in
+  clear_btn##.textContent := Js.some (Js.string "Clear");
+  Dom.appendChild actions_row fit_btn;
+  Dom.appendChild actions_row clear_btn;
+
+  Dom.appendChild summary metrics_row;
+  Dom.appendChild summary meta_row;
+  Dom.appendChild summary status_el;
+  Dom.appendChild summary actions_row;
+
+  Dom.appendChild panel head;
+  Dom.appendChild panel points_box;
+  Dom.appendChild panel summary;
+  Dom.appendChild document##.body panel;
+
+  let format_coord (fx, fy) =
+    let lon = Mercator.lon_of_x (fx +. app.frame.origin_x)
+    and lat = Mercator.lat_of_y (fy +. app.frame.origin_y) in
+    Printf.sprintf "%.4f, %.4f" lat lon
+  in
+
+  let sync () =
+    let cur_prof = Route_ui.profile r in
+    select##.value := Js.string (string_of_int cur_prof);
+    Array.iter
+      (fun (k, b) ->
+        b##.className :=
+          Js.string
+            (if k = cur_prof then "route-prof-btn active" else "route-prof-btn"))
+      prof_btns;
+    panel##.className := Js.string (if !panel_open then "open" else "");
+    let has_any =
+      Option.is_some (Route_ui.point r 0) || Option.is_some (Route_ui.point r 1)
+    in
+    Option.iter
+      (fun b ->
+        b##.className :=
+          Js.string
+            (if !panel_open || has_any then "map-btn active" else "map-btn"))
+      app.route_btn;
+    app.canvas##.className :=
+      Js.string (if !panel_open && Option.is_some !picking then "picking" else "");
+
+    (* Origin row *)
+    let p0 = Route_ui.point r 0 in
+    let gps_active = !origin_use_gps && Option.is_some (Location.position app.location) in
+    origin_dot##.className :=
+      Js.string
+        (if !origin_use_gps then "route-dot origin gps" else "route-dot origin");
+    let is_picking slot =
+      match !picking with Some s -> s = slot | None -> false
+    in
+    origin_row##.className :=
+      Js.string
+        (if is_picking 0 then "route-slot picking" else "route-slot");
+    let o_txt, o_placeholder =
+      if is_picking 0 then ("Tap map to set origin…", true)
+      else if !origin_use_gps then
+        if Option.is_some (Location.position app.location) then
+          ("Current location", false)
+        else if Location.is_locating app.location then
+          ("Current location (locating…)", true)
+        else ("Current location (tap to pick)", true)
+      else
+        match (slot_labels.(0), p0) with
+        | Some lbl, Some _ -> (lbl, false)
+        | None, Some pt -> (format_coord pt, false)
+        | _ -> ("Choose starting point", true)
+    in
+    origin_text##.textContent := Js.some (Js.string o_txt);
+    origin_text##.className :=
+      Js.string
+        (if o_placeholder then "route-slot-text placeholder"
+         else "route-slot-text");
+    origin_gps_btn##.style##.display :=
+      Js.string (if !origin_use_gps then "none" else "");
+
+    (* Destination row *)
+    let p1 = Route_ui.point r 1 in
+    dest_row##.className :=
+      Js.string
+        (if is_picking 1 then "route-slot picking" else "route-slot");
+    let d_txt, d_placeholder =
+      if is_picking 1 then ("Tap map to set destination…", true)
+      else
+        match (slot_labels.(1), p1) with
+        | Some lbl, Some _ -> (lbl, false)
+        | None, Some pt -> (format_coord pt, false)
+        | _ -> ("Choose destination", true)
+    in
+    dest_text##.textContent := Js.some (Js.string d_txt);
+    dest_text##.className :=
+      Js.string
+        (if d_placeholder then "route-slot-text placeholder"
+         else "route-slot-text");
+    dest_clear_btn##.style##.display :=
+      Js.string (if Option.is_some p1 then "" else "none");
+
+    (* Summary & actions *)
+    let st = Route_ui.status r and pend = Route_ui.pending r in
+    match (st, Route_ui.distance_m r, Route_ui.duration_s r) with
+    | 0, Some dist_m, Some dur_s ->
+        metrics_row##.style##.display := Js.string "";
+        meta_row##.style##.display := Js.string "";
+        status_el##.style##.display := Js.string "none";
+        dur_el##.textContent := Js.some (Js.string (format_duration dur_s));
+        dist_el##.textContent := Js.some (Js.string (format_distance dist_m));
+        eta_el##.textContent := Js.some (Js.string (format_eta dur_s));
+        let spd =
+          if dur_s >. 1. && dist_m >. 0. then
+            let kmh = dist_m /. 1000. /. (dur_s /. 3600.) in
+            if kmh <. 10. then Printf.sprintf "· %.1f km/h" kmh
+            else Printf.sprintf "· %.0f km/h" kmh
+          else ""
+        in
+        speed_el##.textContent := Js.some (Js.string spd);
+        live_badge##.style##.display :=
+          Js.string (if gps_active then "" else "none");
+        actions_row##.style##.display := Js.string "";
+        fit_btn##.style##.display := Js.string "";
+        clear_btn##.style##.display := Js.string ""
+    | _ ->
+        metrics_row##.style##.display := Js.string "none";
+        meta_row##.style##.display := Js.string "none";
+        status_el##.style##.display := Js.string "";
+        let msg, is_err =
+          if pend > 0 then ("Calculating route…", false)
+          else if st = 1 then
+            let _, pname = profile_meta names.(cur_prof) in
+            (Printf.sprintf "No %s route found between these points" (String.lowercase_ascii pname), true)
+          else if st < 0 then ("Could not compute route", true)
+          else if Option.is_none p1 then
+            ("Tap anywhere on the map to set destination", false)
+          else if Option.is_none p0 then
+            if !origin_use_gps && Location.is_locating app.location then
+              ("Waiting for GPS… or tap map to set origin", false)
+            else ("Tap anywhere on the map to set origin", false)
+          else ("", false)
+        in
+        status_el##.textContent := Js.some (Js.string msg);
+        status_el##.className :=
+          Js.string (if is_err then "route-status error" else "route-status");
+        actions_row##.style##.display :=
+          Js.string (if has_any then "" else "none");
+        fit_btn##.style##.display := Js.string "none";
+        clear_btn##.style##.display := Js.string (if has_any then "" else "none")
+  in
+
+  let apply_gps_origin ~interactive =
+    origin_use_gps := true;
+    slot_labels.(0) <- None;
+    match Location.position app.location with
+    | Some (fx, fy) ->
+        last_gps_origin := Some (fx, fy);
+        Route_ui.set_point r 0 fx fy;
+        (match !picking with
+        | Some 0 ->
+            picking :=
+              if Option.is_none (Route_ui.point r 1) then Some 1 else None
+        | _ -> ());
+        request app
+    | None ->
+        last_gps_origin := None;
+        Location.ensure_watching app.location ~interactive
+  in
+
+  let fit_route () =
+    match Route_ui.route_bounds r with
+    | None -> ()
+    | Some (min_x, min_y, max_x, max_y) ->
+        Location.on_user_pan app.location;
+        let pad_l = if app.cam.width >=. 640. && !panel_open then 340. else 40. in
+        let pad_r = 68. and pad_t = 60. and pad_b = 60. in
+        let avail_w = Float.max 120. (app.cam.width -. pad_l -. pad_r)
+        and avail_h = Float.max 120. (app.cam.height -. pad_t -. pad_b) in
+        let dx = Float.max 200. (max_x -. min_x)
+        and dy = Float.max 200. (max_y -. min_y) in
+        let s = Float.min (avail_w /. dx) (avail_h /. dy) *. 0.9 in
+        let zoom = Camera.clamp_zoom (Mercator.zoom_of_pixels_per_unit s) in
+        let s_clamped = Mercator.pixels_per_unit ~zoom in
+        let shift_x = (pad_l -. pad_r) /. (2. *. s_clamped) in
+        let cx = ((min_x +. max_x) /. 2.) -. shift_x
+        and cy = (min_y +. max_y) /. 2. in
+        Motion.move_to app.motion ~time:(now ()) ~duration_ms:320. ~cx ~cy ~zoom;
+        app.schedule_save ();
+        request app
+  in
+
+  (* Wire controls *)
   ignore
     (Dom_html.addEventListener select Dom_html.Event.change
        (Dom_html.handler (fun _ ->
             Route_ui.set_profile r (int_of_string (Js.to_string select##.value));
+            sync ();
             request app;
             Js._true))
        Js._false);
-  let clear = Dom_html.createButton document in
-  clear##.textContent := Js.some (Js.string "clear");
+  Array.iter
+    (fun (k, b) ->
+      b##.onclick :=
+        Dom_html.handler (fun _ ->
+            Route_ui.set_profile r k;
+            sync ();
+            request app;
+            Js._false))
+    prof_btns;
+
+  (* Hidden compat clear button (used by web/test/route.mjs): clears and arms
+     legacy click-to-route on the canvas without needing the panel open. *)
   ignore
-    (Dom_html.addEventListener clear Dom_html.Event.click
+    (Dom_html.addEventListener compat_clear Dom_html.Event.click
        (Dom_html.handler (fun _ ->
+            origin_use_gps := false;
+            last_gps_origin := None;
+            slot_labels.(0) <- None;
+            slot_labels.(1) <- None;
+            picking := None;
+            legacy_pick := true;
             Route_ui.clear r;
+            sync ();
             request app;
             Js._true))
        Js._false);
-  Dom.appendChild panel select;
-  Dom.appendChild panel clear;
-  Dom.appendChild document##.body panel
+
+  close_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        panel_open := false;
+        picking := None;
+        sync ();
+        Js._false);
+
+  origin_row##.onclick :=
+    Dom_html.handler (fun _ ->
+        legacy_pick := false;
+        picking := (match !picking with Some 0 -> None | _ -> Some 0);
+        sync ();
+        Js._false);
+
+  origin_gps_btn##.onclick :=
+    Dom_html.handler (fun e ->
+        Dom_html.stopPropagation e;
+        legacy_pick := false;
+        apply_gps_origin ~interactive:true;
+        sync ();
+        Js._false);
+
+  dest_row##.onclick :=
+    Dom_html.handler (fun _ ->
+        legacy_pick := false;
+        picking := (match !picking with Some 1 -> None | _ -> Some 1);
+        sync ();
+        Js._false);
+
+  dest_clear_btn##.onclick :=
+    Dom_html.handler (fun e ->
+        Dom_html.stopPropagation e;
+        slot_labels.(1) <- None;
+        Route_ui.clear_point r 1;
+        picking := Some 1;
+        sync ();
+        request app;
+        Js._false);
+
+  swap_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        legacy_pick := false;
+        origin_use_gps := false;
+        last_gps_origin := None;
+        let l0 = slot_labels.(0) in
+        slot_labels.(0) <- slot_labels.(1);
+        slot_labels.(1) <- l0;
+        Route_ui.swap r;
+        picking := None;
+        sync ();
+        request app;
+        Js._false);
+
+  fit_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        fit_route ();
+        Js._false);
+
+  clear_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        legacy_pick := false;
+        slot_labels.(0) <- None;
+        slot_labels.(1) <- None;
+        last_gps_origin := None;
+        origin_use_gps := true;
+        Route_ui.clear r;
+        if Option.is_some (Location.position app.location) then begin
+          apply_gps_origin ~interactive:false;
+          picking := Some 1
+        end
+        else picking := Some 1;
+        sync ();
+        request app;
+        Js._false);
+
+  ignore
+    (Dom_html.addEventListener document Dom_html.Event.keydown
+       (Dom_html.handler (fun e ->
+            if e##.keyCode = 27 && !panel_open then begin
+              if Option.is_some !picking then picking := None
+              else panel_open := false;
+              sync ()
+            end;
+            Js._true))
+       Js._false);
+
+  (* Live GPS origin updates as the user moves. *)
+  Location.on_fix app.location (fun ~fx ~fy ->
+      let should_track =
+        !origin_use_gps
+        && (!panel_open
+           || Option.is_some (Route_ui.point r 0)
+           || Option.is_some (Route_ui.point r 1))
+      in
+      if should_track then begin
+        let moved_enough =
+          match !last_gps_origin with
+          | None -> true
+          | Some (lx, ly) -> Float.hypot (fx -. lx) (fy -. ly) >=. 5.
+        in
+        if moved_enough then begin
+          last_gps_origin := Some (fx, fy);
+          slot_labels.(0) <- None;
+          Route_ui.set_point r 0 fx fy;
+          (match !picking with
+          | Some 0 ->
+              picking :=
+                if Option.is_none (Route_ui.point r 1) then Some 1 else None
+          | _ -> ())
+        end
+      end;
+      sync ());
+
+  app.route_sync <- sync;
+  app.route_toggle <-
+    (fun () ->
+      legacy_pick := false;
+      app.close_inspect ();
+      panel_open := not !panel_open;
+      if !panel_open then begin
+        if Option.is_none (Route_ui.point r 0) && !origin_use_gps then
+          apply_gps_origin ~interactive:true;
+        if Option.is_none (Route_ui.point r 1) then picking := Some 1
+        else if Option.is_none (Route_ui.point r 0) then picking := Some 0
+        else picking := None
+      end
+      else picking := None;
+      sync ());
+  app.route_open_with <-
+    (fun ~slot ?label fx fy ->
+      legacy_pick := false;
+      panel_open := true;
+      slot_labels.(slot) <- label;
+      if slot = 0 then begin
+        origin_use_gps := false;
+        last_gps_origin := None;
+        Route_ui.set_point r 0 fx fy;
+        picking :=
+          if Option.is_none (Route_ui.point r 1) then Some 1 else None
+      end
+      else begin
+        Route_ui.set_point r 1 fx fy;
+        if Option.is_none (Route_ui.point r 0) && !origin_use_gps then begin
+          apply_gps_origin ~interactive:true;
+          if Option.is_none (Route_ui.point r 0) then picking := Some 0
+          else picking := None
+        end
+        else if Option.is_none (Route_ui.point r 0) then picking := Some 0
+        else picking := None
+      end;
+      sync ();
+      request app);
+  app.route_on_drag <-
+    (fun slot fx fy ->
+      if slot = 0 then begin
+        origin_use_gps := false;
+        last_gps_origin := None
+      end;
+      slot_labels.(slot) <- None;
+      Route_ui.set_point r slot fx fy;
+      sync ());
+  app.route_map_click <-
+    (fun screen_p (fx, fy) ->
+      if !legacy_pick then begin
+        Route_ui.click r fx fy;
+        sync ();
+        true
+      end
+      else if !panel_open then
+        match !picking with
+        | Some slot ->
+            let picked_label =
+              match app.labels with
+              | None -> None
+              | Some ll -> (
+                  match Label_layer.pick ll app.cam screen_p with
+                  | Some pk when String.length pk.text > 0 ->
+                      Some (String.map (function '\n' -> ' ' | c -> c) pk.text)
+                  | _ -> None)
+            in
+            slot_labels.(slot) <- picked_label;
+            if slot = 0 then begin
+              origin_use_gps := false;
+              last_gps_origin := None
+            end;
+            Route_ui.set_point r slot fx fy;
+            let other = 1 - slot in
+            picking :=
+              if Option.is_none (Route_ui.point r other) then Some other
+              else None;
+            sync ();
+            true
+        | None -> false
+      else false);
+  sync ()
 
 (* ---- The debug and test hook: window.__map ---- *)
 
@@ -1512,15 +2094,18 @@ let install_inspect app ~toast =
   let copy_btn = Dom_html.createButton document in
   copy_btn##.textContent := Js.some (Js.string "Copy coords");
   Dom.appendChild actions copy_btn;
-  let route_btn = Dom_html.createButton document in
-  route_btn##.className := Js.string "primary";
-  route_btn##.textContent := Js.some (Js.string "Route here");
-  Dom.appendChild actions route_btn;
+  let route_to_btn = Dom_html.createButton document in
+  route_to_btn##.className := Js.string "primary";
+  route_to_btn##.textContent := Js.some (Js.string "Directions");
+  Dom.appendChild actions route_to_btn;
+  let route_from_btn = Dom_html.createButton document in
+  route_from_btn##.textContent := Js.some (Js.string "From here");
+  Dom.appendChild actions route_from_btn;
   Dom.appendChild sheet head;
   Dom.appendChild sheet coords_el;
   Dom.appendChild sheet actions;
   Dom.appendChild document##.body sheet;
-  let current : (float * float * float * float) option ref = ref None in
+  let current : (string * float * float * float * float) option ref = ref None in
   let close () =
     current := None;
     sheet##.className := Js.string ""
@@ -1532,7 +2117,7 @@ let install_inspect app ~toast =
   copy_btn##.onclick :=
     Dom_html.handler (fun _ ->
         (match !current with
-        | Some (lon, lat, _, _) ->
+        | Some (_, lon, lat, _, _) ->
             let txt = Printf.sprintf "%.5f, %.5f" lat lon in
             ignore
               (Js.Unsafe.fun_call
@@ -1543,13 +2128,20 @@ let install_inspect app ~toast =
             toast "Coordinates copied"
         | None -> ());
         Js._false);
-  route_btn##.onclick :=
+  route_to_btn##.onclick :=
     Dom_html.handler (fun _ ->
         (match (!current, app.route) with
-        | Some (_, _, fx, fy), Some r ->
-            Route_ui.click r fx fy;
+        | Some (label, _, _, fx, fy), Some _ ->
             close ();
-            request app
+            app.route_open_with ~slot:1 ~label fx fy
+        | _ -> ());
+        Js._false);
+  route_from_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        (match (!current, app.route) with
+        | Some (label, _, _, fx, fy), Some _ ->
+            close ();
+            app.route_open_with ~slot:0 ~label fx fy
         | _ -> ());
         Js._false);
   ignore
@@ -1567,16 +2159,17 @@ let install_inspect app ~toast =
         | Some pk ->
             let lon = Mercator.lon_of_x (pk.x +. app.frame.origin_x)
             and lat = Mercator.lat_of_y (pk.y +. app.frame.origin_y) in
-            current := Some (lon, lat, pk.x, pk.y);
             let title_text =
               String.map (function '\n' -> ' ' | c -> c) pk.text
             in
+            current := Some (title_text, lon, lat, pk.x, pk.y);
             title_el##.textContent := Js.some (Js.string title_text);
             cat_el##.textContent := Js.some (Js.string (pretty_style pk.style));
             coords_el##.textContent :=
               Js.some (Js.string (Printf.sprintf "%.5f, %.5f" lat lon));
-            route_btn##.style##.display :=
-              Js.string (if Option.is_some app.route then "" else "none");
+            let rdisp = if Option.is_some app.route then "" else "none" in
+            route_to_btn##.style##.display := Js.string rdisp;
+            route_from_btn##.style##.display := Js.string rdisp;
             sheet##.className := Js.string "open";
             true)
   in
@@ -1830,6 +2423,22 @@ let install_controls app =
             Js._false);
       app.offline_btn <- Some off_btn;
       Dom.appendChild bar off_btn);
+  (* Directions / routing toggle button (when a routing pack is loaded). *)
+  (match app.route with
+  | None -> ()
+  | Some _ ->
+      let rbtn = Dom_html.createButton document in
+      rbtn##.id := Js.string "btn-route";
+      rbtn##.className := Js.string "map-btn";
+      rbtn##.innerHTML := Js.string svg_directions;
+      rbtn##.title := Js.string "Directions";
+      rbtn##setAttribute (Js.string "aria-label") (Js.string "Directions");
+      rbtn##.onclick :=
+        Dom_html.handler (fun _ ->
+            app.route_toggle ();
+            Js._false);
+      app.route_btn <- Some rbtn;
+      Dom.appendChild bar rbtn);
   (* Recenter / current location button. *)
   let loc_btn = Dom_html.createButton document in
   loc_btn##.id := Js.string "btn-locate";
@@ -1899,6 +2508,12 @@ let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
       offline_btn = None;
       update_offline_cta = ignore;
       toggle_offline = ignore;
+      route_btn = None;
+      route_toggle = ignore;
+      route_open_with = (fun ~slot:_ ?label:_ _ _ -> ());
+      route_map_click = (fun _ _ -> false);
+      route_on_drag = (fun _ _ _ -> ());
+      route_sync = ignore;
       update_scale = (fun () -> ());
       schedule_save = (fun () -> ());
       inspect_at = (fun _ -> false);
@@ -1919,39 +2534,32 @@ let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
   | None -> ()
   | Some (r, routing_info) ->
       let h = Routing.header r in
-      if
-        h.h_frame.origin_x <>. frame.origin_x
-        || h.h_frame.origin_y <>. frame.origin_y
-      then
-        Gl.report
-          (Printf.sprintf
-             "routing pack framed at (%.0f, %.0f), map at (%.0f, %.0f): \
-              routing disabled"
-             h.h_frame.origin_x h.h_frame.origin_y frame.origin_x frame.origin_y)
-      else begin
-        let profile =
-          match param "profile" with
-          | Some p ->
-              Option.value
-                (Array.find_index (fun s -> String.equal s p) h.h_profiles)
-                ~default:0
-          | None -> 0
-        in
-        (* routeprefetch=1: the skeleton fetched at load, not at the first point (M10). *)
-        let ru =
-          Route_ui.create
-            ~prefetch:
-              (match param "routeprefetch" with Some "1" -> true | _ -> false)
-            ~on_change:(fun () -> request app)
-            overlays r ~profile
-        in
-        app.route <- Some ru;
-        install_panel app ru;
-        Js.Unsafe.set
-          (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
-          (Js.string "routingInfo")
-          (Js.Unsafe.inject (Js.string routing_info))
-      end);
+      let dx = h.h_frame.origin_x -. frame.origin_x
+      and dy = h.h_frame.origin_y -. frame.origin_y in
+      let profile =
+        match param "profile" with
+        | Some p ->
+            Option.value
+              (Array.find_index (fun s -> String.equal s p) h.h_profiles)
+              ~default:0
+        | None -> 0
+      in
+      (* routeprefetch=1: the skeleton fetched at load, not at the first point (M10). *)
+      let ru =
+        Route_ui.create ~dx ~dy
+          ~prefetch:
+            (match param "routeprefetch" with Some "1" -> true | _ -> false)
+          ~on_change:(fun () ->
+            app.route_sync ();
+            request app)
+          overlays r ~profile
+      in
+      app.route <- Some ru;
+      install_panel app ru;
+      Js.Unsafe.set
+        (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
+        (Js.string "routingInfo")
+        (Js.Unsafe.inject (Js.string routing_info)));
   resize app;
   let f = frame in
   Camera.fit app.cam ~min_x:f.min_x ~min_y:f.min_y ~max_x:f.max_x ~max_y:f.max_y;
@@ -1976,7 +2584,7 @@ let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
   then Location.start_if_granted app.location;
   (* route=lon,lat;lon,lat *)
   (match (app.route, param "route") with
-  | Some r, Some spec -> (
+  | Some _, Some spec -> (
       let point s =
         match List.map float_of_string_opt (String.split_on_char ',' s) with
         | [ Some lon; Some lat ]
@@ -1988,10 +2596,11 @@ let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
       in
       match List.map point (String.split_on_char ';' spec) with
       | [ Some (x0, y0); Some (x1, y1) ] ->
-          Route_ui.set_point r 0 x0 y0;
-          Route_ui.set_point r 1 x1 y1
+          app.route_open_with ~slot:0 x0 y0;
+          app.route_open_with ~slot:1 x1 y1
       | _ -> Gl.report ("bad route parameter: " ^ spec))
   | _ -> ());
+  app.route_sync ();
   render app;
   install_hook app ~zero_copy;
   (* M8: the offline store's hooks, the service worker of the app shell. *)
@@ -2381,8 +2990,11 @@ let rec load_routing ~pack =
   match param "routing" with
   | Some "0" -> Promise.resolve None
   | None ->
-      let sibling = Filename.remove_extension pack ^ ".routing" in
-      load_routing_from sibling |> Promise.catch (fun _ -> Promise.resolve None)
+      let stem = Filename.remove_extension pack in
+      load_routing_from (stem ^ ".rcells")
+      |> Promise.catch (fun _ ->
+          load_routing_from (stem ^ ".routing")
+          |> Promise.catch (fun _ -> Promise.resolve None))
   | Some url -> load_routing_from url
 
 and load_routing_from url =
