@@ -1,5 +1,17 @@
 # osm-ng
 
+An offline-first OpenStreetMap columnar database, vector map renderer (WebGL 2 + WebAssembly), GPU shaded relief & contour engine, and Customizable Contraction Hierarchies (CCH) router.
+
+![Paris street detail — General theme](web/screenshots/paris-detail.webp)
+
+| Outdoor relief & contours (Chamonix) | Interactive routing with elevation |
+| :---: | :---: |
+| ![Chamonix shaded relief and contour lines](web/screenshots/chamonix-outdoor.webp) | ![Chamonix bike route with elevation and directional chevrons](web/screenshots/chamonix-route.webp) |
+
+| Dark theme (Île de la Cité, Paris) | Cycling theme (Bastille, Paris) |
+| :---: | :---: |
+| ![Paris dark theme](web/screenshots/paris-dark.webp) | ![Paris cycling theme](web/screenshots/paris-cycling.webp) |
+
 Requirements: OCaml 5.4 with dune, `qcheck-core`, `cmdliner`, `mtime`, and a Rust toolchain (`cargo`) on `PATH`.
 The Rust crate has no dependencies, so the build works offline.
 

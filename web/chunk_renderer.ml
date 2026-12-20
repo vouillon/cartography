@@ -1907,6 +1907,15 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     | Some d
                       when l.pass != Arrows
                            && t.dashed.((l.cls * m.buckets) + l.bucket) ->
+                        (* Round-capped dashes (dots) add one full stroke width to
+                           each dash via their two semicircular caps; ensure the gap
+                           scales with stroke width so dots never crowd or merge as
+                           metre-scaled lines widen on zoom-in. *)
+                        let d =
+                          if d.round && d.gap_w =. 0. then
+                            { d with gap_w = 2.2 }
+                          else d
+                        in
                         let period, fraction =
                           Dash.pattern d
                             ~width:(fun zoom ->

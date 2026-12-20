@@ -915,7 +915,8 @@ let class_defs =
            not_ in_tunnel;
          ])
       [
-        stroke ~min_zoom:13. ~z:50 ~dash:(dashes ~round:true 1.5 3.5)
+        stroke ~min_zoom:13. ~z:50
+          ~dash:(dashes ~round:true ~widths:(0.5, 2.2) 1.5 3.5)
           (hex 0xa82424)
           (metres 1.6 ~min_px:1. ~max_px:2.6);
       ];
@@ -1118,7 +1119,7 @@ let class_defs =
       (is "natural" [ "tree_row" ])
       [
         stroke ~min_zoom:16. ~z:43
-          ~dash:(dashes ~round:true 1. 4.5)
+          ~dash:(dashes ~round:true ~widths:(0., 2.2) 1. 4.5)
           (hex 0x7cb86a)
           (metres 2.5 ~min_px:2. ~max_px:5.);
       ];
