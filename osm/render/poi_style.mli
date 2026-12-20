@@ -52,7 +52,8 @@ type category = {
   colour : int;  (** [0xRRGGBB], of the text and the icon. *)
   icon : string;  (** A name of {!icons}. *)
   unnamed : bool;  (** Drawn as an icon alone when it has no name. *)
-  icon_px : float;  (** Icon size in CSS pixels (default 15, compact 8.5..12). *)
+  icon_px : float;  (** Icon size in CSS pixels (default 15, compact 6.5..12). *)
+  icon_halo_px : float;  (** Icon halo width in CSS pixels (default 1.5). *)
 }
 
 val categories : category array

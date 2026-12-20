@@ -7,6 +7,7 @@ type category = {
   icon : string;
   unnamed : bool;
   icon_px : float;
+  icon_halo_px : float;
 }
 
 (* Colours after OSM Carto: transport and accommodation blue, amenities and culture brown,
@@ -17,13 +18,16 @@ let health = 0xbf0000
 let food = 0xb05e00
 let shop = 0x9a2f9a
 let leisure = 0x0d7a52
+let tree_green = 0x5a9e48
 let landform = 0x6f4a1f
 let grey = 0x4d4d4d
 let water = 0x1f5f8b
 let icon_px = 15.
+let default_icon_halo_px = 1.5
 
-let c ?(unnamed = false) ?(icon_px = icon_px) group name colour icon =
-  { name; group; colour; icon; unnamed; icon_px }
+let c ?(unnamed = false) ?(icon_px = icon_px)
+    ?(icon_halo_px = default_icon_halo_px) group name colour icon =
+  { name; group; colour; icon; unnamed; icon_px; icon_halo_px }
 
 (* In each group, the rank of a category is its order here. In group 2: transport, then
    culture and landmarks, then services and lodging; a station before its entrances. *)
@@ -112,6 +116,7 @@ let categories =
     c 3 "power_tower" ~unnamed:true ~icon_px:10. grey "power-tower";
     c 3 "barrier_gate" ~unnamed:true ~icon_px:11. grey "gate";
     c 3 "barrier_bollard" ~unnamed:true ~icon_px:8.5 grey "bollard";
+    c 3 "tree" ~unnamed:true ~icon_px:6.5 ~icon_halo_px:0.5 tree_green "tree";
   |]
 
 let count = Array.length categories
@@ -268,6 +273,7 @@ let table =
           ("barrier", "stile");
         ];
       t "barrier_bollard" [ ("barrier", "bollard") ];
+      t "tree" [ ("natural", "tree") ];
     ]
   |> List.map (fun (k, v, cat) -> (k, v, index cat))
 
@@ -589,7 +595,7 @@ let icon_index name =
   in
   go 0
 
-let icon_halo_px = 1.5
+let icon_halo_px = default_icon_halo_px
 let gap_px = 1.
 let class_icons () = Array.map (fun c -> icon_index c.icon) categories
 
@@ -603,7 +609,7 @@ let manifest_icons () =
     Array.map
       (fun (c : category) ->
         let icon_name =
-          if c.icon_px =. icon_px then c.icon
+          if c.icon_px =. icon_px && c.icon_halo_px =. icon_halo_px then c.icon
           else Printf.sprintf "%s_%.0f" c.icon (c.icon_px *. 10.)
         in
         match Str_tbl.find_opt tbl icon_name with
@@ -625,7 +631,7 @@ let manifest_icons () =
                   };
                 path;
                 icon_px = c.icon_px;
-                icon_halo_px;
+                icon_halo_px = c.icon_halo_px;
               }
             in
             out := entry :: !out;
@@ -677,7 +683,11 @@ let reach_px ~cat ~text =
   let px =
     if cat >= 0 && cat < count then categories.(cat).icon_px else icon_px
   in
-  let icon = px +. (2. *. icon_halo_px) in
+  let halo =
+    if cat >= 0 && cat < count then categories.(cat).icon_halo_px
+    else icon_halo_px
+  in
+  let icon = px +. (2. *. halo) in
   let text_w =
     if String.equal text "" then 0.
     else

@@ -60,3 +60,4 @@ alpine-hut	https://github.com/rapideditor/temaki (branch main), icons/cabin.svg	
 gate	https://github.com/rapideditor/temaki (branch main), icons/gate.svg	CC0 1.0 Universal (LICENSE.md of the repository)	2026-12-11	paths concatenated, numbers rounded to 2 decimals (187 -> 187 bytes)
 bollard	https://github.com/rapideditor/temaki (branch main), icons/bollard.svg	CC0 1.0 Universal (LICENSE.md of the repository)	2026-12-11	paths concatenated, numbers rounded to 2 decimals (125 -> 123 bytes)
 power-tower	https://github.com/rapideditor/temaki (branch main), icons/power_tower.svg	CC0 1.0 Universal (LICENSE.md of the repository)	2026-12-11	paths concatenated, numbers rounded to 2 decimals (502 -> 502 bytes)
+tree	tools/gen_poi_icons.py (inline circle)	CC0 1.0 Universal (project inline)	2026-12-20	inline circle path (92 -> 92 bytes)
