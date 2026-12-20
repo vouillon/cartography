@@ -1410,6 +1410,77 @@ and func : type f r. Batch.t -> r Type.t -> (f, r) Rexpr.args -> f -> r Column.t
                     done);
                 Column.Builder.finish out
               end
+          | None, None, Some v1 ->
+              let valid = B.create B.uint8 n in
+              let has_null = ref false in
+              let lo32 = Int32.to_int Int32.min_int
+              and hi32 = Int32.to_int Int32.max_int in
+              let run get0 get1 =
+                let out32 = B.create B.int32 n in
+                let i = ref 0 in
+                let overflow = ref false in
+                while !i < n && not !overflow do
+                  let idx = !i in
+                  if A.unsafe_get v1 idx <> 0 then begin
+                    let y = f (get0 idx) (get1 idx) in
+                    if y >= lo32 && y <= hi32 then begin
+                      A.unsafe_set out32 idx (Int32.of_int y);
+                      A.unsafe_set valid idx 1;
+                      incr i
+                    end
+                    else overflow := true
+                  end
+                  else begin
+                    A.unsafe_set out32 idx 0l;
+                    A.unsafe_set valid idx 0;
+                    has_null := true;
+                    incr i
+                  end
+                done;
+                if not !overflow then
+                  Column.of_ints32
+                    ?validity:(if !has_null then Some valid else None)
+                    out32
+                else begin
+                  let out64 = B.create B.int64 n in
+                  for k = 0 to !i - 1 do
+                    A.unsafe_set out64 k
+                      (Int64.of_int (Int32.to_int (A.unsafe_get out32 k)))
+                  done;
+                  ignore (B.try_destroy out32);
+                  for k = !i to n - 1 do
+                    if A.unsafe_get v1 k <> 0 then begin
+                      A.unsafe_set out64 k (Int64.of_int (f (get0 k) (get1 k)));
+                      A.unsafe_set valid k 1
+                    end
+                    else begin
+                      A.unsafe_set out64 k 0L;
+                      A.unsafe_set valid k 0;
+                      has_null := true
+                    end
+                  done;
+                  Column.of_ints
+                    ?validity:(if !has_null then Some valid else None)
+                    out64
+                end
+              in
+              (match (Column.data c0, Column.data c1) with
+              | Column.Ints32 a0, Column.Ints32 a1 ->
+                  run
+                    (fun i -> Int32.to_int (A.unsafe_get a0 i))
+                    (fun i -> Int32.to_int (A.unsafe_get a1 i))
+              | Column.Ints a0, Column.Ints a1 ->
+                  run
+                    (fun i -> Int64.to_int (A.unsafe_get a0 i))
+                    (fun i -> Int64.to_int (A.unsafe_get a1 i))
+              | Column.Ints32 a0, Column.Ints a1 ->
+                  run
+                    (fun i -> Int32.to_int (A.unsafe_get a0 i))
+                    (fun i -> Int64.to_int (A.unsafe_get a1 i))
+              | Column.Ints a0, Column.Ints32 a1 ->
+                  run
+                    (fun i -> Int64.to_int (A.unsafe_get a0 i))
+                    (fun i -> Int32.to_int (A.unsafe_get a1 i)))
           | None, _, _ ->
               let g0 = Column.getter c0 and g1 = Column.getter c1 in
               let[@inline always] ok (v : B.uint8s option) i =

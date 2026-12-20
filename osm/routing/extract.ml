@@ -27,10 +27,6 @@ let in_memory ~path:_ def q = Q.to_table ~def q
 
 (* ---- Profiles as aggregates over the tags of an element ---- *)
 
-let tags g key value =
-  let k = Group.column g key and v = Group.column g value in
-  List.init (Group.length g) (fun i -> (Slice.get k i, Slice.get v i))
-
 let dir_name = function Profile.Forward -> "fwd" | Profile.Backward -> "bwd"
 
 module Way_speeds = struct
@@ -151,36 +147,117 @@ let way_speeds =
       Record.set_opt out Way_speeds.foot_fwd foot_sp.forward;
       Record.set_opt out Way_speeds.foot_bwd foot_sp.backward)
 
-module Node_blocks = struct
-  let def = Table.define "node_blocks"
-
-  let cols =
-    List.map
-      (fun (p : Profile.t) -> (p, Table.bool def (p.name ^ "_blocked")))
-      Profile.all
+module Barrier_flags = struct
+  let def = Table.define "barrier_flags"
+  let blocked_bits = Table.int def "blocked_bits"
 end
 
-(* Whether a node blocks each profile, computed together once per barrier node. *)
-let node_blocks_all =
-  Agg.udf_record "node_blocks" Node_blocks.def
+let barrier_key_ht_size =
+  let need = max 32 (4 * Array.length Profile.barrier_keys) in
+  let rec p2 x = if x >= need then x else p2 (x * 2) in
+  p2 32
+
+let barrier_key_cache =
+  Domain.DLS.new_key (fun () ->
+      {
+        last_dict = None;
+        last_dict_size = 0;
+        ht_codes = Array.make barrier_key_ht_size (-1);
+        ht_slots = Array.make barrier_key_ht_size 0;
+        slots = Array.make (Array.length Profile.barrier_keys) None;
+        touched = Array.make (Array.length Profile.barrier_keys) 0;
+      })
+
+let refresh_barrier_slot_table cache (kc : Slice.String_codes.codes) =
+  let sz = Slice.String_codes.dict_size kc in
+  match cache.last_dict with
+  | Some prev
+    when Slice.String_codes.same_dict_key prev kc && cache.last_dict_size = sz
+    ->
+      ()
+  | _ ->
+      let mask = barrier_key_ht_size - 1 in
+      Array.fill cache.ht_codes 0 barrier_key_ht_size (-1);
+      Array.iteri
+        (fun idx k ->
+          let c = Slice.String_codes.find_code kc k in
+          if c >= 0 then begin
+            let p = ref (((c * 0x9e3779b9) lsr 16) land mask) in
+            while Array.unsafe_get cache.ht_codes !p >= 0 do
+              p := (!p + 1) land mask
+            done;
+            Array.unsafe_set cache.ht_codes !p c;
+            Array.unsafe_set cache.ht_slots !p (idx + 1)
+          end)
+        Profile.barrier_keys;
+      cache.last_dict <- Some (Slice.String_codes.dict_key kc);
+      cache.last_dict_size <- sz
+
+let[@inline always] lookup_barrier_slot (ht_codes : int array)
+    (ht_slots : int array) (c : int) =
+  let mask = barrier_key_ht_size - 1 in
+  let rec probe p =
+    let k = Array.unsafe_get ht_codes p in
+    if k = c then Array.unsafe_get ht_slots p
+    else if k < 0 then 0
+    else probe ((p + 1) land mask)
+  in
+  probe (((c * 0x9e3779b9) lsr 16) land mask)
+
+let node_barrier_flags =
+  Agg.udf_record "node_barrier_flags" Barrier_flags.def
     [ Node_tags.key; Node_tags.value ] (fun g out ->
-      let ts = tags g Node_tags.key Node_tags.value in
-      List.iter
-        (fun ((p : Profile.t), col) -> Record.set out col (p.blocks ts))
-        Node_blocks.cols)
+      let cache = Domain.DLS.get barrier_key_cache in
+      let kc = Slice.String_codes.of_slice (Group.column g Node_tags.key) in
+      let vc = Slice.String_codes.of_slice (Group.column g Node_tags.value) in
+      refresh_barrier_slot_table cache kc;
+      let ht_codes = cache.ht_codes and ht_slots = cache.ht_slots in
+      let slots = cache.slots and touched = cache.touched in
+      let nt = ref 0 in
+      let n = Group.length g in
+      for i = 0 to n - 1 do
+        let slot =
+          lookup_barrier_slot ht_codes ht_slots (Slice.String_codes.code kc i)
+        in
+        if slot > 0 then begin
+          let idx = slot - 1 in
+          let v =
+            Slice.String_codes.get_string vc (Slice.String_codes.code vc i)
+          in
+          match Array.unsafe_get slots idx with
+          | None ->
+              Array.unsafe_set slots idx (Some v);
+              Array.unsafe_set touched !nt idx;
+              incr nt
+          | Some v' ->
+              if String.compare v v' < 0 then
+                Array.unsafe_set slots idx (Some v)
+        end
+      done;
+      let bits = Profile.barrier_flags_from_slots slots in
+      for i = 0 to !nt - 1 do
+        Array.unsafe_set slots (Array.unsafe_get touched i) None
+      done;
+      Record.set_int out Barrier_flags.blocked_bits bits)
+
+module String_set = Set.Make (String)
+
+let is_way_key =
+  let set = Array.fold_left (Fun.flip String_set.add) String_set.empty Profile.way_keys in
+  fun k -> String_set.mem k set
+
+let is_barrier_key =
+  let set =
+    Array.fold_left (Fun.flip String_set.add) String_set.empty
+      Profile.barrier_keys
+  in
+  fun k -> String_set.mem k set
 
 let both_directions f = [ f Profile.Forward; f Profile.Backward ]
 
 (* ---- Routable ways ---- *)
 
 let ways base =
-  let candidates =
-    Q.scan base.way_tags
-    |> Q.filter
-         E.(
-           Way_tags.key = string "highway"
-           || (Way_tags.key = string "route" && Way_tags.value = string "ferry"))
-  in
   let open_somewhere =
     List.concat_map
       (fun p -> both_directions (fun d -> E.(not (is_null (Ways.speed p d)))))
@@ -190,22 +267,34 @@ let ways base =
     | c :: cs -> List.fold_left (fun a b -> E.(a || b)) c cs
   in
   Q.scan base.way_tags
-  |> Q.semi_join
-       ~on:[ (Way_tags.way, Way_tags.way) ]
-       (candidates |> Q.alias "candidate")
+  |> Q.filter
+       (E.func1 "routing_way_key" Type.string Type.bool is_way_key Way_tags.key)
   |> Q.group_by [ Way_tags.way ] [ way_speeds ]
   |> Q.bind Ways.def |> Q.filter open_somewhere
 
 (* ---- Points: the way nodes, flagged where ways are cut ---- *)
 
-let barriers base =
+let barriers_flags base =
   Q.scan base.node_tags
-  |> Q.semi_join
-       ~on:[ (Node_tags.node, Node_tags.node) ]
-       (Q.scan base.node_tags
-       |> Q.filter E.(Node_tags.key = string "barrier")
-       |> Q.alias "barrier")
-  |> Q.group_by [ Node_tags.node ] [ node_blocks_all ]
+  |> Q.filter
+       (E.func1 "routing_barrier_key" Type.string Type.bool is_barrier_key
+          Node_tags.key)
+  |> Q.group_by [ Node_tags.node ] [ node_barrier_flags ]
+  |> Q.filter E.(Barrier_flags.blocked_bits >= int 0)
+
+let barriers base =
+  let bf = Barrier_flags.blocked_bits in
+  barriers_flags base
+  |> Q.select
+       (Exprs.of_list
+          ([ E.Any Node_tags.node ]
+          @ List.mapi
+              (fun i (p : Profile.t) ->
+                let bit = 1 lsl (2 + i) in
+                E.Any
+                  (E.(bf / int bit mod int 2 <> int 0)
+                  |> as_ (p.name ^ "_blocked")))
+              Profile.all))
 
 let points base ~ways =
   let blocked (p : Profile.t) =
@@ -418,13 +507,6 @@ let edges ~ways ~points ~vertices =
 
 (* ---- Compact pipeline: way nodes -> raw edges -> vertices + edges ---- *)
 
-module Raw_flags = struct
-  let def = Table.define "raw_point_flags"
-  let flags = Table.int def "flags"
-  let lon0 = Table.int def "lon0"
-  let lat0 = Table.int def "lat0"
-end
-
 module Raw_edge_out = struct
   let def = Table.define "raw_edge_out"
   let piece = Table.int def "piece"
@@ -464,90 +546,15 @@ module Vertex_end = struct
   let node = Table.int def "node"
   let lon = Table.int def "lon"
   let lat = Table.int def "lat"
-
-  let blocked =
-    Array.of_list
-      (List.map
-         (fun (p : Profile.t) -> Table.bool def (p.name ^ "_blocked"))
-         Profile.all)
+  let flags = Table.int def "flags"
 end
 
-let raw_edges_query base ~ways =
-  let blocked_cols =
-    Array.of_list
-      (List.map
-         (fun (p : Profile.t) -> col ~ty:Type.bool (p.name ^ "_blocked"))
-         Profile.all)
-  in
+let way_to_raw_edges q =
   let nodes_col = col ~ty:Type.(list int) "nodes"
   and lons_col = col ~ty:Type.(list int) "lons0"
   and lats_col = col ~ty:Type.(list int) "lats0"
   and flags_col = col ~ty:Type.(list int) "flags_list" in
-  Q.scan base.way_nodes
-  |> Q.semi_join ~on:[ (Way_nodes.way, Ways.way) ] (Q.scan ways)
-  |> Q.window ~within:[ Way_nodes.node ] ~order_by:[] [ Win.has_peers ]
-  |> Q.left_join ~on:[ (Way_nodes.node, Nodes.id) ] (Q.scan base.nodes)
-  |> Q.select
-       [
-         Way_nodes.way;
-         Way_nodes.seq;
-         Way_nodes.node;
-         Nodes.lon;
-         Nodes.lat;
-         col "has_peers";
-       ]
-  |> Q.order_by [ Way_nodes.way; Way_nodes.seq ]
-  |> Q.left_join ~on:[ (Way_nodes.node, Node_tags.node) ] (barriers base)
-  |> Q.flat_map_batch ~at_most_one:true "raw_point_flags" Raw_flags.def
-       (Exprs.of_list
-          ([
-             E.Any Nodes.lon;
-             E.Any Nodes.lat;
-             E.Any (col ~ty:Type.bool "has_peers");
-             E.Any Node_tags.node;
-           ]
-          @ List.map (fun c -> E.Any c) (Array.to_list blocked_cols)))
-       (fun b out ->
-         let lon_v = Slice.Int.of_slice (Batch.column b Nodes.lon) in
-         let lat_v = Slice.Int.of_slice (Batch.column b Nodes.lat) in
-         let hp_v =
-           Slice.Bool.of_slice (Batch.column b (col ~ty:Type.bool "has_peers"))
-         in
-         let bn_c = Batch.column b Node_tags.node in
-         let bl_vs =
-           Array.map
-             (fun c -> Slice.Bool.of_slice (Batch.column b c))
-             blocked_cols
-         in
-         let np = Array.length bl_vs in
-         fun row ->
-           let loc = not (Slice.Int.is_null lon_v row) in
-           let f = ref (if loc then 1 else 0) in
-           let is_bar = not (Slice.is_null bn_c row) in
-           if
-             ((not (Slice.Bool.is_null hp_v row)) && Slice.Bool.get hp_v row)
-             || is_bar
-           then f := !f lor 2;
-           if is_bar then
-             for p = 0 to np - 1 do
-               let v = Array.unsafe_get bl_vs p in
-               if (not (Slice.Bool.is_null v row)) && Slice.Bool.get v row then
-                 f := !f lor (1 lsl (2 + p))
-             done;
-           let o = Rows.record out in
-           Record.set_int o Raw_flags.flags !f;
-           Record.set_int o Raw_flags.lon0
-             (if loc then Slice.Int.get lon_v row else 0);
-           Record.set_int o Raw_flags.lat0
-             (if loc then Slice.Int.get lat_v row else 0);
-           Rows.commit out)
-  |> Q.group_by [ Way_nodes.way ]
-       [
-         Agg.list Way_nodes.node |> as_ "nodes";
-         Agg.list Raw_flags.lon0 |> as_ "lons0";
-         Agg.list Raw_flags.lat0 |> as_ "lats0";
-         Agg.list Raw_flags.flags |> as_ "flags_list";
-       ]
+  q
   |> Q.flat_map_batch "way_to_raw_edges" Raw_edge_out.def
        [ nodes_col; lons_col; lats_col; flags_col ] (fun b out ->
          let nodes_v = Slice.Int_list.of_slice (Batch.column b nodes_col) in
@@ -684,7 +691,43 @@ let raw_edges_query base ~ways =
          Raw_edge_out.lats;
        ]
 
+let raw_edges_query base ~ways =
+  let bf = Barrier_flags.blocked_bits in
+  let cut_and_block =
+    E.(
+      coalesce bf
+        (if_ (col ~ty:Type.bool "has_peers") ~then_:(int 2) ~else_:(int 0)))
+  in
+  let loc_bit = E.(to_int (not (is_null Nodes.lon))) in
+  Q.scan base.way_nodes
+  |> Q.semi_join ~on:[ (Way_nodes.way, Ways.way) ] (Q.scan ways)
+  |> Q.window ~within:[ Way_nodes.node ] ~order_by:[] [ Win.has_peers ]
+  |> Q.left_join ~on:[ (Way_nodes.node, Nodes.id) ] (Q.scan base.nodes)
+  |> Q.left_join ~on:[ (Way_nodes.node, Node_tags.node) ] (barriers_flags base)
+  |> Q.select
+       [
+         Way_nodes.way;
+         Way_nodes.seq;
+         Way_nodes.node;
+         E.coalesce Nodes.lon (E.int 0) |> as_ "lon0";
+         E.coalesce Nodes.lat (E.int 0) |> as_ "lat0";
+         E.func2 "pack_flags" Type.int Type.int Type.int
+           (fun loc cb -> loc lor cb)
+           loc_bit cut_and_block
+         |> as_ "flags";
+       ]
+  |> Q.order_by [ Way_nodes.way; Way_nodes.seq ]
+  |> Q.group_by [ Way_nodes.way ]
+       [
+         Agg.list Way_nodes.node |> as_ "nodes";
+         Agg.list (col ~ty:Type.int "lon0") |> as_ "lons0";
+         Agg.list (col ~ty:Type.int "lat0") |> as_ "lats0";
+         Agg.list (col ~ty:Type.int "flags") |> as_ "flags_list";
+       ]
+  |> way_to_raw_edges
+
 let vertices_of_raw ~raw_edges =
+  let fl = col ~ty:Type.int "flags" in
   Q.scan raw_edges
   |> Q.flat_map_batch "raw_edge_ends" Vertex_end.def
        [
@@ -705,18 +748,12 @@ let vertices_of_raw ~raw_edges =
          let dx_v = Slice.Int.of_slice (Batch.column b Raw_edges.dst_lon) in
          let dy_v = Slice.Int.of_slice (Batch.column b Raw_edges.dst_lat) in
          let df_v = Slice.Int.of_slice (Batch.column b Raw_edges.dst_flags) in
-         let bl_cols = Vertex_end.blocked in
-         let np = Array.length bl_cols in
-         let emit out nd x y fl =
+         let emit out nd x y f =
            let o = Rows.record out in
            Record.set_int o Vertex_end.node nd;
            Record.set_int o Vertex_end.lon x;
            Record.set_int o Vertex_end.lat y;
-           for p = 0 to np - 1 do
-             Record.set_bool o
-               (Array.unsafe_get bl_cols p)
-               (fl land (1 lsl (2 + p)) <> 0)
-           done;
+           Record.set_int o Vertex_end.flags f;
            Rows.commit out
          in
          fun row ->
@@ -727,16 +764,11 @@ let vertices_of_raw ~raw_edges =
              emit out tn (Slice.Int.get dx_v row) (Slice.Int.get dy_v row)
                (Slice.Int.get df_v row))
   |> Q.group_by [ Vertex_end.node ]
-       (Exprs.of_list
-          ([
-             E.Any (Agg.first Vertex_end.lon |> as_ "lon");
-             E.Any (Agg.first Vertex_end.lat |> as_ "lat");
-           ]
-          @ List.map2
-              (fun (p : Profile.t) c ->
-                E.Any (Agg.first c |> as_ (p.name ^ "_blocked")))
-              Profile.all
-              (Array.to_list Vertex_end.blocked)))
+       [
+         Agg.first Vertex_end.lon |> as_ "lon";
+         Agg.first Vertex_end.lat |> as_ "lat";
+         Agg.first Vertex_end.flags |> as_ "flags";
+       ]
   |> Q.with_column "hilbert" (Spatial.Hilbert.expr (col "lon") (col "lat"))
   |> Q.window ~within:[]
        ~order_by:[ col "hilbert"; Vertex_end.node ]
@@ -749,19 +781,53 @@ let vertices_of_raw ~raw_edges =
              E.Any (col "lon");
              E.Any (col "lat");
            ]
-          @ List.map
-              (fun (p : Profile.t) -> E.Any (col (p.name ^ "_blocked")))
+          @ List.mapi
+              (fun i (p : Profile.t) ->
+                let bit = 1 lsl (2 + i) in
+                E.Any
+                  (E.(fl / int bit mod int 2 <> int 0)
+                  |> as_ (p.name ^ "_blocked")))
               Profile.all))
 
 let edges_of_raw ~ways ~raw_edges ~vertices =
+  let v_map = Q.scan vertices |> Q.select [ Vertices.node; Vertices.vertex ] in
+  let edge_blocked = col ~ty:Type.int "edge_blocked" in
+  let travel_time_raw (p : Profile.t) d =
+    let blocked = col ~ty:Type.bool (p.name ^ "_e_blocked") in
+    let time =
+      E.func2 "time_ds" Type.int Type.int Type.int
+        (fun length speed -> Profile.time_ds ~length_dm:length ~speed_kmh:speed)
+        Raw_edges.length_dm (Ways.speed p d)
+    in
+    E.(if_ blocked ~then_:(null Type.int) ~else_:time)
+    |> as_ (p.name ^ "_" ^ dir_name d ^ "_ds")
+  in
+  let add_profile_blocked q =
+    List.fold_left
+      (fun q (pi, (p : Profile.t)) ->
+        let expr =
+          match pi with
+          | 0 -> E.(edge_blocked mod int 2 <> int 0)
+          | 2 -> E.(edge_blocked >= int 4)
+          | _ -> E.(edge_blocked / int (1 lsl pi) mod int 2 <> int 0)
+        in
+        Q.with_column (p.name ^ "_e_blocked") expr q)
+      q
+      (List.mapi (fun i p -> (i, p)) Profile.all)
+  in
   Q.scan raw_edges
   |> Q.join ~on:[ (Raw_edges.way, Ways.way) ] (Q.scan ways)
   |> Q.join
        ~on:[ (Raw_edges.source_node, Vertices.node) ]
-       (Q.scan vertices |> Q.alias "source")
+       (v_map |> Q.alias "source")
   |> Q.join
        ~on:[ (Raw_edges.target_node, Vertices.node) ]
-       (Q.scan vertices |> Q.alias "target")
+       (v_map |> Q.alias "target")
+  |> Q.with_column "edge_blocked"
+       (E.func2 "edge_blocked" Type.int Type.int Type.int
+          (fun a b -> (a lor b) lsr 2)
+          Raw_edges.src_flags Raw_edges.dst_flags)
+  |> add_profile_blocked
   |> Q.select
        (Exprs.of_list
           ([
@@ -774,9 +840,7 @@ let edges_of_raw ~ways ~raw_edges ~vertices =
              E.Any Raw_edges.length_dm;
            ]
           @ List.concat_map
-              (fun p ->
-                both_directions (fun d ->
-                    E.Any (travel_time_of Raw_edges.length_dm p d)))
+              (fun p -> both_directions (fun d -> E.Any (travel_time_raw p d)))
               Profile.all
           @ [ E.Any Raw_edges.lons; E.Any Raw_edges.lats ]))
   |> Q.order_by [ col "source"; Raw_edges.way; Raw_edges.piece ]

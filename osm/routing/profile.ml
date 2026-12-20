@@ -474,3 +474,55 @@ let way_from_slots (s : string option array) =
             else foot_dir_slots s base
           in
           (car_sp, bike_sp, foot_sp))
+
+let barrier_keys =
+  [|
+    "barrier";
+    (* 0 *)
+    "motorcar";
+    (* 1 *)
+    "motor_vehicle";
+    (* 2 *)
+    "vehicle";
+    (* 3 *)
+    "access";
+    (* 4 *)
+    "bicycle";
+    (* 5 *)
+    "foot";
+    (* 6 *)
+  |]
+
+let car_barrier_blocked = function
+  | "bollard" | "block" | "bus_trap" | "chain" | "cycle_barrier" | "debris"
+  | "fence" | "full-height_turnstile" | "hedge" | "jersey_barrier"
+  | "kissing_gate" | "log" | "motorcycle_barrier" | "stile" | "turnstile"
+  | "wall" ->
+      true
+  | _ -> false
+
+let bike_barrier_blocked = function
+  | "fence" | "full-height_turnstile" | "hedge" | "kissing_gate" | "stile"
+  | "turnstile" | "wall" ->
+      true
+  | _ -> false
+
+let foot_barrier_blocked = function "fence" | "hedge" | "wall" -> true | _ -> false
+
+let car_b_access_slots = [ 1; 2; 3; 4 ]
+let bike_b_access_slots = [ 5; 3; 4 ]
+let foot_b_access_slots = [ 6; 4 ]
+
+let barrier_flags_from_slots (s : string option array) =
+  match Array.unsafe_get s 0 with
+  | None -> -1
+  | Some b ->
+      let check access_slots default_blocked =
+        match decision_slots s access_slots with
+        | Some ok -> not ok
+        | None -> default_blocked b
+      in
+      let c = if check car_b_access_slots car_barrier_blocked then 4 else 0 in
+      let bi = if check bike_b_access_slots bike_barrier_blocked then 8 else 0 in
+      let f = if check foot_b_access_slots foot_barrier_blocked then 16 else 0 in
+      2 lor c lor bi lor f
