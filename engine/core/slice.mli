@@ -95,6 +95,7 @@ module Int_list : sig
   type view
 
   val of_slice : int list t -> view
+  val is_contiguous : view -> bool
   val elems : view -> elems
   val row_start : view -> int -> int
   val row_end : view -> int -> int
