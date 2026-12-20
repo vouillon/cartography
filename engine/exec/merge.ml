@@ -179,7 +179,7 @@ let create_state ~batch_size ~keys (types : Type.any array)
     buf_row = Array.make (max 1 batch_size) 0;
     buf_n = 0;
     batch_src = -1;
-    drain_state = [| 0; 0; -1 |];
+    drain_state = [| 0; 0; -1; 0 |];
     gatherers = None;
   }
 
@@ -397,8 +397,8 @@ let build_tree st =
     st.winner <- build 1
   end
 
-let replay_general st =
-  let k = st.k and tree = st.tree in
+let replay_general_from st w0 node0 =
+  let tree = st.tree in
   let rec up w node =
     if node >= 1 then
       let other = Array.unsafe_get tree node in
@@ -409,8 +409,11 @@ let replay_general st =
       else up w (node lsr 1)
     else w
   in
+  st.winner <- up w0 node0
+
+let replay_general st =
   let w = st.winner in
-  st.winner <- up w ((w + k) lsr 1)
+  replay_general_from st w ((w + st.k) lsr 1)
 
 let[@inline always] replay_alive1 ~k ~tree ~cur_k0 ~alive_b w kw =
   let rec up w kw node =
@@ -548,6 +551,12 @@ let drain_until st ~stream_idx =
     let fast2 =
       st.k0_idx >= 0 && st.k1_idx >= 0 && List.is_empty st.rest_keys
     in
+    let prefix1 =
+      st.k0_idx >= 0 && st.k1_idx < 0 && not (List.is_empty st.rest_keys)
+    in
+    let prefix2 =
+      st.k0_idx >= 0 && st.k1_idx >= 0 && not (List.is_empty st.rest_keys)
+    in
     let rec loop_slow w bn bsrc =
       let p = Array.unsafe_get src_pos w in
       Array.unsafe_set buf_src bn w;
@@ -581,8 +590,11 @@ let drain_until st ~stream_idx =
       if stream_idx >= 0 then Array.unsafe_get alive_b stream_idx
       else Array.unsafe_get alive_b st.winner
     in
+    let use_prefix = ref (prefix1 || prefix2) in
+    let short_ties = ref 0 in
     while keep_going () do
       let w = st.winner in
+      let rnode = ref 0 in
       if fast1 && st.k0_mode <= 2 then begin
         Array.unsafe_set drain_state 0 w;
         Array.unsafe_set drain_state 1 st.buf_n;
@@ -606,30 +618,79 @@ let drain_until st ~stream_idx =
         st.buf_n <- Array.unsafe_get drain_state 1;
         st.batch_src <- Array.unsafe_get drain_state 2
       end
-      else loop_slow w st.buf_n st.batch_src;
-      let w = st.winner in
-      if Array.unsafe_get src_pos w >= Array.unsafe_get src_len w then begin
-        (* Flush before [sources.(w).cols] is replaced or cleared. *)
-        flush_buf st;
-        if w = stream_idx then mark_exhausted st w
-        else begin
-          ignore (refill_i st w : bool);
-          if Array.unsafe_get alive_b w then
-            begin if fast1 && st.k0_mode <= 2 then
-              st.winner <-
-                replay_alive1 ~k ~tree ~cur_k0 ~alive_b w
-                  (Array.unsafe_get cur_k0 w)
-            else if fast2 && st.k0_mode <= 2 && st.k1_mode <= 2 then
-              st.winner <-
-                replay_alive2 ~k ~tree ~cur_k0 ~cur_k1 ~alive_b w
-                  (Array.unsafe_get cur_k0 w)
-                  (Array.unsafe_get cur_k1 w)
-            else replay_general st
-            end
-          else replay_general st
+      else if !use_prefix && prefix1 && st.k0_mode <= 2 then begin
+        let bn0 = st.buf_n in
+        Array.unsafe_set drain_state 0 w;
+        Array.unsafe_set drain_state 1 bn0;
+        Array.unsafe_set drain_state 2 st.batch_src;
+        Array.unsafe_set drain_state 3 0;
+        Engine_kernels.Active.merge_drain1 ~k ~batch_size
+          ~k0_mode:(st.k0_mode lor 4) ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos ~src_len
+          ~alive:alive_b ~tree ~cur_k0 ~buf_src ~buf_row ~state:drain_state;
+        st.winner <- Array.unsafe_get drain_state 0;
+        let bn1 = Array.unsafe_get drain_state 1 in
+        st.buf_n <- bn1;
+        st.batch_src <- Array.unsafe_get drain_state 2;
+        let rn = Array.unsafe_get drain_state 3 in
+        rnode := rn;
+        if rn > 0 && bn1 - bn0 < 4 then begin
+          incr short_ties;
+          if !short_ties >= 8 then use_prefix := false
         end
+        else short_ties := 0
       end
-      else if st.buf_n >= batch_size then flush_buf st
+      else if !use_prefix && prefix2 && st.k0_mode <= 2 && st.k1_mode <= 2 then begin
+        let bn0 = st.buf_n in
+        Array.unsafe_set drain_state 0 w;
+        Array.unsafe_set drain_state 1 bn0;
+        Array.unsafe_set drain_state 2 st.batch_src;
+        Array.unsafe_set drain_state 3 0;
+        Engine_kernels.Active.merge_drain2 ~k ~batch_size
+          ~k0_mode:(st.k0_mode lor 4) ~k1_mode:st.k1_mode ~k0_i64 ~k0_i32
+          ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32 ~src_pos ~src_len ~alive:alive_b
+          ~tree ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state:drain_state;
+        st.winner <- Array.unsafe_get drain_state 0;
+        let bn1 = Array.unsafe_get drain_state 1 in
+        st.buf_n <- bn1;
+        st.batch_src <- Array.unsafe_get drain_state 2;
+        let rn = Array.unsafe_get drain_state 3 in
+        rnode := rn;
+        if rn > 0 && bn1 - bn0 < 4 then begin
+          incr short_ties;
+          if !short_ties >= 8 then use_prefix := false
+        end
+        else short_ties := 0
+      end
+      else loop_slow w st.buf_n st.batch_src;
+      if !rnode > 0 then begin
+        replay_general_from st st.winner !rnode;
+        if st.buf_n >= batch_size then flush_buf st
+      end
+      else begin
+        let w = st.winner in
+        if Array.unsafe_get src_pos w >= Array.unsafe_get src_len w then begin
+          (* Flush before [sources.(w).cols] is replaced or cleared. *)
+          flush_buf st;
+          if w = stream_idx then mark_exhausted st w
+          else begin
+            ignore (refill_i st w : bool);
+            if Array.unsafe_get alive_b w then
+              begin if fast1 && st.k0_mode <= 2 then
+                st.winner <-
+                  replay_alive1 ~k ~tree ~cur_k0 ~alive_b w
+                    (Array.unsafe_get cur_k0 w)
+              else if fast2 && st.k0_mode <= 2 && st.k1_mode <= 2 then
+                st.winner <-
+                  replay_alive2 ~k ~tree ~cur_k0 ~cur_k1 ~alive_b w
+                    (Array.unsafe_get cur_k0 w)
+                    (Array.unsafe_get cur_k1 w)
+              else replay_general st
+              end
+            else replay_general st
+          end
+        end
+        else if st.buf_n >= batch_size then flush_buf st
+      end
     done
   end
 

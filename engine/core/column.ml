@@ -881,6 +881,24 @@ module Builder = struct
           end
           else add_int_subarray_slow b s arr pos 2
         end
+        else if len = 3 then begin
+          let x0 = Array.unsafe_get arr pos
+          and x1 = Array.unsafe_get arr (pos + 1)
+          and x2 = Array.unsafe_get arr (pos + 2) in
+          if
+            (((x0 + 0x80000000) lor (x1 + 0x80000000) lor (x2 + 0x80000000))
+            land lnot 0xffffffff)
+            = 0
+          then begin
+            A.unsafe_set buf32 base (Int32.of_int x0);
+            A.unsafe_set buf32 (base + 1) (Int32.of_int x1);
+            A.unsafe_set buf32 (base + 2) (Int32.of_int x2);
+            s.values.length <- base + 3;
+            A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + 3));
+            b.length <- n + 1
+          end
+          else add_int_subarray_slow b s arr pos 3
+        end
         else if len = 4 then begin
           let x0 = Array.unsafe_get arr pos
           and x1 = Array.unsafe_get arr (pos + 1)
@@ -901,6 +919,29 @@ module Builder = struct
             b.length <- n + 1
           end
           else add_int_subarray_slow b s arr pos 4
+        end
+        else if len = 5 then begin
+          let x0 = Array.unsafe_get arr pos
+          and x1 = Array.unsafe_get arr (pos + 1)
+          and x2 = Array.unsafe_get arr (pos + 2)
+          and x3 = Array.unsafe_get arr (pos + 3)
+          and x4 = Array.unsafe_get arr (pos + 4) in
+          if
+            (((x0 + 0x80000000) lor (x1 + 0x80000000) lor (x2 + 0x80000000)
+             lor (x3 + 0x80000000) lor (x4 + 0x80000000))
+            land lnot 0xffffffff)
+            = 0
+          then begin
+            A.unsafe_set buf32 base (Int32.of_int x0);
+            A.unsafe_set buf32 (base + 1) (Int32.of_int x1);
+            A.unsafe_set buf32 (base + 2) (Int32.of_int x2);
+            A.unsafe_set buf32 (base + 3) (Int32.of_int x3);
+            A.unsafe_set buf32 (base + 4) (Int32.of_int x4);
+            s.values.length <- base + 5;
+            A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + 5));
+            b.length <- n + 1
+          end
+          else add_int_subarray_slow b s arr pos 5
         end
         else if len <= 16 then begin
           let rec go k =
@@ -984,6 +1025,137 @@ module Builder = struct
         ensure_offsets s (n + 2);
         A.unsafe_set s.offsets (n + 1) (A.unsafe_get s.offsets n));
     b.length <- n + 1
+
+  let commit_ints (blds : int t array) (ks : int array) (tags : int array)
+      (vals : int array) (n_cols : int) (on_cached : int -> int -> unit) =
+    for j = 0 to n_cols - 1 do
+      let k = Array.unsafe_get ks j in
+      let t = Array.unsafe_get tags k in
+      let b = Array.unsafe_get blds j in
+      if t = 1 then begin
+        Array.unsafe_set tags k 0;
+        let n = b.length in
+        let (Ints s) = b.store in
+        let v = Array.unsafe_get vals k in
+        if not b.has_null then
+          if s.is32 then
+            if fits_i32 v && n < s.cap32 then begin
+              A.unsafe_set s.buf32 n (Int32.of_int v);
+              b.length <- n + 1
+            end
+            else add_int_slow b s n v
+          else if n < s.cap64 then begin
+            A.unsafe_set s.buf64 n (Int64.of_int v);
+            b.length <- n + 1
+          end
+          else add_int_slow b s n v
+        else add_int_slow b s n v
+      end
+      else if t = 0 then add_null b
+      else if t = 6 then begin
+        Array.unsafe_set tags k 0;
+        on_cached j k
+      end
+      else assert false
+    done
+
+  let commit_bools (blds : bool t array) (ks : int array) (tags : int array)
+      (vals : int array) (n_cols : int) (on_cached : int -> int -> unit) =
+    for j = 0 to n_cols - 1 do
+      let k = Array.unsafe_get ks j in
+      let t = Array.unsafe_get tags k in
+      let b = Array.unsafe_get blds j in
+      if t = 3 then begin
+        Array.unsafe_set tags k 0;
+        let n = b.length in
+        let (Bools s) = b.store in
+        let v = Array.unsafe_get vals k <> 0 in
+        if (not b.has_null) && n < s.bcap then begin
+          A.unsafe_set s.buf n (if v then 1 else 0);
+          b.length <- n + 1
+        end
+        else add_bool_slow b s n v
+      end
+      else if t = 0 then add_null b
+      else if t = 6 then begin
+        Array.unsafe_set tags k 0;
+        on_cached j k
+      end
+      else assert false
+    done
+
+  let commit_floats (blds : float t array) (ks : int array) (tags : int array)
+      (vals : float array) (n_cols : int) (on_cached : int -> int -> unit) =
+    for j = 0 to n_cols - 1 do
+      let k = Array.unsafe_get ks j in
+      let t = Array.unsafe_get tags k in
+      let b = Array.unsafe_get blds j in
+      if t = 2 then begin
+        Array.unsafe_set tags k 0;
+        let n = b.length in
+        let (Floats s) = b.store in
+        let v = Array.unsafe_get vals k in
+        if (not b.has_null) && n < s.fcap then begin
+          A.unsafe_set s.buf n v;
+          b.length <- n + 1
+        end
+        else add_float_slow b s n v
+      end
+      else if t = 0 then add_null b
+      else if t = 6 then begin
+        Array.unsafe_set tags k 0;
+        on_cached j k
+      end
+      else assert false
+    done
+
+  let commit_strings (blds : string t array) (ks : int array) (tags : int array)
+      (vals : string array) (n_cols : int) (on_cached : int -> int -> unit) =
+    for j = 0 to n_cols - 1 do
+      let k = Array.unsafe_get ks j in
+      let t = Array.unsafe_get tags k in
+      let b = Array.unsafe_get blds j in
+      if t = 4 then begin
+        Array.unsafe_set tags k 0;
+        let n = b.length in
+        let (Strings s) = b.store in
+        let v = Array.unsafe_get vals k in
+        if (not b.has_null) && n < s.scap then begin
+          A.unsafe_set s.codes n (Int32.of_int (Dict.add s.dict v));
+          b.length <- n + 1
+        end
+        else add_string_slow b s n v
+      end
+      else if t = 0 then add_null b
+      else if t = 6 then begin
+        Array.unsafe_set tags k 0;
+        on_cached j k
+      end
+      else assert false
+    done
+
+  let commit_int_lists (blds : int list t array) (ks : int array)
+      (tags : int array) (arr_vals : int array array) (arr_pos : int array)
+      (arr_len : int array) (fbs : (unit -> unit) array) (n_cols : int)
+      (on_cached : int -> int -> unit) =
+    for j = 0 to n_cols - 1 do
+      let k = Array.unsafe_get ks j in
+      let t = Array.unsafe_get tags k in
+      let b = Array.unsafe_get blds j in
+      if t = 5 then begin
+        Array.unsafe_set tags k 0;
+        add_int_subarray b
+          (Array.unsafe_get arr_vals k)
+          ~pos:(Array.unsafe_get arr_pos k)
+          ~len:(Array.unsafe_get arr_len k)
+      end
+      else if t = 6 then begin
+        Array.unsafe_set tags k 0;
+        on_cached j k
+      end
+      else if t = 0 then add_null b
+      else (Array.unsafe_get fbs j) ()
+    done
 
   (* [dst.{dpos + k} <- src.{spos + k}]: inline loop for tiny ranges (avoids C/memmove
      call and size-dispatch overhead on 2..16-element lists); zero-alloc C memmove above. *)

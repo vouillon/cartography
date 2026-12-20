@@ -321,31 +321,29 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
       let ord = Permutation.sort_order kcols key_ids in
       g_keys.(g) <- kcols;
       g_order.(g) <- ord;
-      if nkeys <= 2 then begin
-        let (Column.Any c0) = kcols.(0) in
-        (match (Column.data c0, Column.validity c0) with
+      let (Column.Any c0) = kcols.(0) in
+      (match (Column.data c0, Column.validity c0) with
+      | Column.Ints x, None ->
+          k0_i64.(g) <- gather_sorted_i64 x ord;
+          k0_is32.(g) <- false;
+          k0_kind.(g) <- 0
+      | Column.Ints32 x, None ->
+          k0_i32.(g) <- gather_sorted_i32 x ord;
+          k0_is32.(g) <- true;
+          k0_kind.(g) <- 1
+      | _ -> k0_kind.(g) <- 3);
+      if nkeys >= 2 && k0_kind.(g) < 3 then begin
+        let (Column.Any c1) = kcols.(1) in
+        match (Column.data c1, Column.validity c1) with
         | Column.Ints x, None ->
-            k0_i64.(g) <- gather_sorted_i64 x ord;
-            k0_is32.(g) <- false;
-            k0_kind.(g) <- 0
+            k1_i64.(g) <- gather_sorted_i64 x ord;
+            k1_is32.(g) <- false;
+            k1_kind.(g) <- 0
         | Column.Ints32 x, None ->
-            k0_i32.(g) <- gather_sorted_i32 x ord;
-            k0_is32.(g) <- true;
-            k0_kind.(g) <- 1
-        | _ -> k0_kind.(g) <- 3);
-        if nkeys = 2 && k0_kind.(g) < 3 then begin
-          let (Column.Any c1) = kcols.(1) in
-          match (Column.data c1, Column.validity c1) with
-          | Column.Ints x, None ->
-              k1_i64.(g) <- gather_sorted_i64 x ord;
-              k1_is32.(g) <- false;
-              k1_kind.(g) <- 0
-          | Column.Ints32 x, None ->
-              k1_i32.(g) <- gather_sorted_i32 x ord;
-              k1_is32.(g) <- true;
-              k1_kind.(g) <- 1
-          | _ -> k1_kind.(g) <- 3
-        end
+            k1_i32.(g) <- gather_sorted_i32 x ord;
+            k1_is32.(g) <- true;
+            k1_kind.(g) <- 1
+        | _ -> k1_kind.(g) <- 3
       end);
   let summarize_mode kinds =
     let has64 = ref false and has32 = ref false and has_other = ref false in
@@ -360,12 +358,16 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
     else if !has32 then 1
     else 0
   in
-  let k0_mode = if nkeys <= 2 then summarize_mode k0_kind else 3 in
+  let k0_mode = summarize_mode k0_kind in
   let k1_mode =
-    if nkeys = 2 && k0_mode <= 2 then summarize_mode k1_kind else 3
+    if nkeys >= 2 && k0_mode <= 2 then summarize_mode k1_kind else 3
   in
   let fast1 = nkeys = 1 && k0_mode <= 2 in
   let fast2 = nkeys = 2 && k0_mode <= 2 && k1_mode <= 2 in
+  let prefix1 = nkeys > 1 && k0_mode <= 2 && k1_mode > 2 in
+  let prefix2 = nkeys > 2 && k0_mode <= 2 && k1_mode <= 2 in
+  let rest_key_ids_1 = if nkeys > 1 then List.tl key_ids else [] in
+  let rest_key_ids_2 = if nkeys > 2 then List.tl rest_key_ids_1 else [] in
   let cmp_entry ga ra gb rb =
     Merge.compare_rows key_ids g_keys.(ga) ra g_keys.(gb) rb
   in
@@ -390,7 +392,7 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
     let global_rows = Array.make batch_size 0 in
     let ids = Array.make batch_size 0 in
     let offs = Array.make batch_size 0 in
-    if fast1 || fast2 then begin
+    if fast1 || fast2 || prefix1 || prefix2 then begin
       let cur_k0 = Array.make ng max_int in
       let cur_k1 = Array.make ng 0 in
       for g = 0 to ng - 1 do
@@ -402,7 +404,7 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
             (if Array.unsafe_get k0_is32 g then
                Int32.to_int (A.unsafe_get (Array.unsafe_get k0_i32 g) p)
              else Int64.to_int (A.unsafe_get (Array.unsafe_get k0_i64 g) p));
-          if fast2 then
+          if fast2 || prefix2 then
             Array.unsafe_set cur_k1 g
               (if Array.unsafe_get k1_is32 g then
                  Int32.to_int (A.unsafe_get (Array.unsafe_get k1_i32 g) p)
@@ -418,10 +420,36 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
             and kb = Array.unsafe_get cur_k0 b in
             if ka <> kb then ka < kb
             else if fast1 then a < b
-            else
+            else if fast2 then
               let k1a = Array.unsafe_get cur_k1 a
               and k1b = Array.unsafe_get cur_k1 b in
               if k1a <> k1b then k1a < k1b else a < b
+            else if prefix1 then
+              let ra =
+                perm_at (Array.unsafe_get g_order a) (Array.unsafe_get pos a)
+              and rb =
+                perm_at (Array.unsafe_get g_order b) (Array.unsafe_get pos b)
+              in
+              let c =
+                Merge.compare_rows rest_key_ids_1 (Array.unsafe_get g_keys a) ra
+                  (Array.unsafe_get g_keys b) rb
+              in
+              c < 0 || (c = 0 && a < b)
+            else
+              let k1a = Array.unsafe_get cur_k1 a
+              and k1b = Array.unsafe_get cur_k1 b in
+              if k1a <> k1b then k1a < k1b
+              else
+                let ra =
+                  perm_at (Array.unsafe_get g_order a) (Array.unsafe_get pos a)
+                and rb =
+                  perm_at (Array.unsafe_get g_order b) (Array.unsafe_get pos b)
+                in
+                let c =
+                  Merge.compare_rows rest_key_ids_2 (Array.unsafe_get g_keys a)
+                    ra (Array.unsafe_get g_keys b) rb
+                in
+                c < 0 || (c = 0 && a < b)
         in
         let tree = Array.make ng 0 in
         let rec build node =
@@ -438,7 +466,7 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
             end
         in
         let winner = ref (build 1) in
-        let replay_fast w0 =
+        let replay_fast_from w0 node0 =
           let rec up w node =
             if node >= 1 then
               let other = Array.unsafe_get tree node in
@@ -449,11 +477,12 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
               else up w (node lsr 1)
             else w
           in
-          up w0 ((w0 + ng) lsr 1)
+          up w0 node0
         in
+        let replay_fast w0 = replay_fast_from w0 ((w0 + ng) lsr 1) in
         let buf_src = Array.make batch_size 0 in
         let buf_row = Array.make batch_size 0 in
-        let drain_state = [| 0; 0; -1 |] in
+        let drain_state = [| 0; 0; -1; 0 |] in
         let buf_n = ref 0 in
         let batch_src = ref (-1) in
         let flush_fast () =
@@ -501,30 +530,94 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
             batch_src := -1
           end
         in
+        let use_prefix = ref (prefix1 || prefix2) in
+        let short_ties = ref 0 in
         while !alive_count > 0 do
-          Array.unsafe_set drain_state 0 !winner;
-          Array.unsafe_set drain_state 1 !buf_n;
-          Array.unsafe_set drain_state 2 !batch_src;
-          if fast1 then
-            Engine_kernels.Active.merge_drain1 ~k:ng ~batch_size ~k0_mode
-              ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos:pos ~src_len:hi_arr ~alive ~tree
-              ~cur_k0 ~buf_src ~buf_row ~state:drain_state
-          else
-            Engine_kernels.Active.merge_drain2 ~k:ng ~batch_size ~k0_mode
-              ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32
-              ~src_pos:pos ~src_len:hi_arr ~alive ~tree ~cur_k0 ~cur_k1 ~buf_src
-              ~buf_row ~state:drain_state;
-          let w = Array.unsafe_get drain_state 0 in
-          buf_n := Array.unsafe_get drain_state 1;
-          batch_src := Array.unsafe_get drain_state 2;
-          if Array.unsafe_get pos w >= Array.unsafe_get hi_arr w then begin
-            Array.unsafe_set alive w false;
-            Array.unsafe_set cur_k0 w max_int;
-            decr alive_count;
-            if !alive_count > 0 then winner := replay_fast w
+          if fast1 || fast2 || !use_prefix then begin
+            let bn0 = !buf_n in
+            Array.unsafe_set drain_state 0 !winner;
+            Array.unsafe_set drain_state 1 bn0;
+            Array.unsafe_set drain_state 2 !batch_src;
+            Array.unsafe_set drain_state 3 0;
+            if fast1 then
+              Engine_kernels.Active.merge_drain1 ~k:ng ~batch_size ~k0_mode
+                ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos:pos ~src_len:hi_arr ~alive
+                ~tree ~cur_k0 ~buf_src ~buf_row ~state:drain_state
+            else if fast2 then
+              Engine_kernels.Active.merge_drain2 ~k:ng ~batch_size ~k0_mode
+                ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32
+                ~src_pos:pos ~src_len:hi_arr ~alive ~tree ~cur_k0 ~cur_k1
+                ~buf_src ~buf_row ~state:drain_state
+            else if prefix1 then
+              Engine_kernels.Active.merge_drain1 ~k:ng ~batch_size
+                ~k0_mode:(k0_mode lor 4) ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos:pos
+                ~src_len:hi_arr ~alive ~tree ~cur_k0 ~buf_src ~buf_row
+                ~state:drain_state
+            else
+              Engine_kernels.Active.merge_drain2 ~k:ng ~batch_size
+                ~k0_mode:(k0_mode lor 4) ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32
+                ~k1_i64 ~k1_i32 ~k1_is32 ~src_pos:pos ~src_len:hi_arr ~alive
+                ~tree ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state:drain_state;
+            let w = Array.unsafe_get drain_state 0 in
+            let bn1 = Array.unsafe_get drain_state 1 in
+            buf_n := bn1;
+            batch_src := Array.unsafe_get drain_state 2;
+            let rnode = Array.unsafe_get drain_state 3 in
+            if rnode > 0 then begin
+              if bn1 - bn0 < 4 then begin
+                incr short_ties;
+                if !short_ties >= 8 then use_prefix := false
+              end
+              else short_ties := 0;
+              winner := replay_fast_from w rnode
+            end
+            else if Array.unsafe_get pos w >= Array.unsafe_get hi_arr w then begin
+              Array.unsafe_set alive w false;
+              Array.unsafe_set cur_k0 w max_int;
+              decr alive_count;
+              if !alive_count > 0 then winner := replay_fast w
+            end
+            else begin
+              short_ties := 0;
+              winner := w
+            end;
+            if !buf_n >= batch_size then flush_fast ()
           end
-          else winner := w;
-          if !buf_n >= batch_size then flush_fast ()
+          else begin
+            let w = !winner in
+            let p = Array.unsafe_get pos w in
+            let bn = !buf_n in
+            Array.unsafe_set buf_src bn w;
+            Array.unsafe_set buf_row bn p;
+            let bsrc = !batch_src in
+            if bsrc <> -2 then
+              batch_src :=
+                if bsrc = -1 then w else if bsrc = w then bsrc else -2;
+            let bn' = bn + 1 in
+            buf_n := bn';
+            let p' = p + 1 in
+            Array.unsafe_set pos w p';
+            if p' < Array.unsafe_get hi_arr w then begin
+              Array.unsafe_set cur_k0 w
+                (if Array.unsafe_get k0_is32 w then
+                   Int32.to_int (A.unsafe_get (Array.unsafe_get k0_i32 w) p')
+                 else Int64.to_int (A.unsafe_get (Array.unsafe_get k0_i64 w) p'));
+              if prefix2 then
+                Array.unsafe_set cur_k1 w
+                  (if Array.unsafe_get k1_is32 w then
+                     Int32.to_int (A.unsafe_get (Array.unsafe_get k1_i32 w) p')
+                   else
+                     Int64.to_int (A.unsafe_get (Array.unsafe_get k1_i64 w) p'));
+              winner := replay_fast w
+            end
+            else begin
+              Array.unsafe_set alive w false;
+              Array.unsafe_set cur_k0 w max_int;
+              decr alive_count;
+              if !alive_count > 0 then winner := replay_fast w
+            end;
+            if bn' >= batch_size then flush_fast ()
+          end
         done;
         flush_fast ()
       end

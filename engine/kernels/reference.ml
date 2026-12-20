@@ -3120,16 +3120,26 @@ let checksum_v2_int64 (words : Engine_buffer.int64s) ~pos ~len =
 let merge_drain1 ~k ~batch_size ~k0_mode ~(k0_i64 : Engine_buffer.int64s array)
     ~(k0_i32 : Engine_buffer.int32s array) ~k0_is32 ~src_pos ~src_len ~alive
     ~tree ~cur_k0 ~buf_src ~buf_row ~state =
+  let stop_on_tie = k0_mode land 4 <> 0 in
+  let m0 = k0_mode land 3 in
   let rec up w kw node =
     if node >= 1 then
       let other = Array.unsafe_get tree node in
       let ko = Array.unsafe_get cur_k0 other in
-      if ko < kw || (ko = kw && other < w && Array.unsafe_get alive other) then begin
+      if stop_on_tie then
+        if ko < kw then begin
+          Array.unsafe_set tree node w;
+          up other ko (node lsr 1)
+        end
+        else if ko = kw && Array.unsafe_get alive other then (w, node)
+        else up w kw (node lsr 1)
+      else if ko < kw || (ko = kw && other < w && Array.unsafe_get alive other)
+      then begin
         Array.unsafe_set tree node w;
         up other ko (node lsr 1)
       end
       else up w kw (node lsr 1)
-    else w
+    else (w, 0)
   in
   let rec loop w bn bsrc =
     let p = Array.unsafe_get src_pos w in
@@ -3145,23 +3155,31 @@ let merge_drain1 ~k ~batch_size ~k0_mode ~(k0_i64 : Engine_buffer.int64s array)
     Array.unsafe_set src_pos w p';
     if p' < Array.unsafe_get src_len w then begin
       let kw =
-        if k0_mode = 1 || (k0_mode <> 0 && Array.unsafe_get k0_is32 w) then
+        if m0 = 1 || (m0 <> 0 && Array.unsafe_get k0_is32 w) then
           Int32.to_int (A.unsafe_get (Array.unsafe_get k0_i32 w) p')
         else Int64.to_int (A.unsafe_get (Array.unsafe_get k0_i64 w) p')
       in
       Array.unsafe_set cur_k0 w kw;
-      let w' = up w kw ((w + k) lsr 1) in
-      if bn' < batch_size then loop w' bn' bsrc
+      let w', rnode = up w kw ((w + k) lsr 1) in
+      if rnode > 0 then begin
+        state.(0) <- w';
+        state.(1) <- bn';
+        state.(2) <- bsrc;
+        state.(3) <- rnode
+      end
+      else if bn' < batch_size then loop w' bn' bsrc
       else begin
         state.(0) <- w';
         state.(1) <- bn';
-        state.(2) <- bsrc
+        state.(2) <- bsrc;
+        if stop_on_tie then state.(3) <- 0
       end
     end
     else begin
       state.(0) <- w;
       state.(1) <- bn';
-      state.(2) <- bsrc
+      state.(2) <- bsrc;
+      if stop_on_tie then state.(3) <- 0
     end
   in
   loop state.(0) state.(1) state.(2)
@@ -3172,6 +3190,8 @@ let merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode
     ~(k1_i64 : Engine_buffer.int64s array)
     ~(k1_i32 : Engine_buffer.int32s array) ~k1_is32 ~src_pos ~src_len ~alive
     ~tree ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state =
+  let stop_on_tie = k0_mode land 4 <> 0 in
+  let m0 = k0_mode land 3 in
   let rec up w kw0 kw1 node =
     if node >= 1 then
       let other = Array.unsafe_get tree node in
@@ -3182,13 +3202,20 @@ let merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode
       end
       else if ko0 = kw0 && Array.unsafe_get alive other then
         let ko1 = Array.unsafe_get cur_k1 other in
-        if ko1 < kw1 || (ko1 = kw1 && other < w) then begin
+        if stop_on_tie then
+          if ko1 < kw1 then begin
+            Array.unsafe_set tree node w;
+            up other ko0 ko1 (node lsr 1)
+          end
+          else if ko1 = kw1 then (w, node)
+          else up w kw0 kw1 (node lsr 1)
+        else if ko1 < kw1 || (ko1 = kw1 && other < w) then begin
           Array.unsafe_set tree node w;
           up other ko0 ko1 (node lsr 1)
         end
         else up w kw0 kw1 (node lsr 1)
       else up w kw0 kw1 (node lsr 1)
-    else w
+    else (w, 0)
   in
   let rec loop w bn bsrc =
     let p = Array.unsafe_get src_pos w in
@@ -3204,7 +3231,7 @@ let merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode
     Array.unsafe_set src_pos w p';
     if p' < Array.unsafe_get src_len w then begin
       let kw0 =
-        if k0_mode = 1 || (k0_mode <> 0 && Array.unsafe_get k0_is32 w) then
+        if m0 = 1 || (m0 <> 0 && Array.unsafe_get k0_is32 w) then
           Int32.to_int (A.unsafe_get (Array.unsafe_get k0_i32 w) p')
         else Int64.to_int (A.unsafe_get (Array.unsafe_get k0_i64 w) p')
       in
@@ -3215,18 +3242,26 @@ let merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode
       in
       Array.unsafe_set cur_k0 w kw0;
       Array.unsafe_set cur_k1 w kw1;
-      let w' = up w kw0 kw1 ((w + k) lsr 1) in
-      if bn' < batch_size then loop w' bn' bsrc
+      let w', rnode = up w kw0 kw1 ((w + k) lsr 1) in
+      if rnode > 0 then begin
+        state.(0) <- w';
+        state.(1) <- bn';
+        state.(2) <- bsrc;
+        state.(3) <- rnode
+      end
+      else if bn' < batch_size then loop w' bn' bsrc
       else begin
         state.(0) <- w';
         state.(1) <- bn';
-        state.(2) <- bsrc
+        state.(2) <- bsrc;
+        if stop_on_tie then state.(3) <- 0
       end
     end
     else begin
       state.(0) <- w;
       state.(1) <- bn';
-      state.(2) <- bsrc
+      state.(2) <- bsrc;
+      if stop_on_tie then state.(3) <- 0
     end
   in
   loop state.(0) state.(1) state.(2)

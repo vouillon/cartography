@@ -7698,15 +7698,15 @@ fn to_ocaml_int(v: i64) -> i64 {
 
 #[inline(always)]
 unsafe fn load_key(
-    ptrs: &[*const u8; MERGE_MAX_K],
-    is32: &[u8; MERGE_MAX_K],
+    ptrs: &[core::mem::MaybeUninit<*const u8>; MERGE_MAX_K],
+    is32: &[core::mem::MaybeUninit<u8>; MERGE_MAX_K],
     mode: usize,
     w: usize,
     p: usize,
 ) -> i64 {
     unsafe {
-        let ptr = *ptrs.get_unchecked(w);
-        if mode == 1 || (mode != 0 && *is32.get_unchecked(w) != 0) {
+        let ptr = ptrs.get_unchecked(w).assume_init();
+        if mode == 1 || (mode != 0 && is32.get_unchecked(w).assume_init() != 0) {
             *(ptr as *const i32).add(p) as i64
         } else {
             to_ocaml_int(*(ptr as *const i64).add(p))
@@ -7715,24 +7715,25 @@ unsafe fn load_key(
 }
 
 #[inline(always)]
-unsafe fn merge_drain1_impl<const MODE: usize>(
+unsafe fn merge_drain1_impl<const MODE: usize, const STOP_ON_TIE: bool>(
     k: usize,
     batch_size: usize,
-    ptrs: &[*const u8; MERGE_MAX_K],
-    is32: &[u8; MERGE_MAX_K],
-    pos: &mut [usize; MERGE_MAX_K],
-    len: &[usize; MERGE_MAX_K],
-    tree: &mut [usize; MERGE_MAX_K],
-    cur_k0: &mut [i64; MERGE_MAX_K],
+    ptrs: &[core::mem::MaybeUninit<*const u8>; MERGE_MAX_K],
+    is32: &[core::mem::MaybeUninit<u8>; MERGE_MAX_K],
+    pos: &mut [core::mem::MaybeUninit<usize>; MERGE_MAX_K],
+    len: &[core::mem::MaybeUninit<usize>; MERGE_MAX_K],
+    alive: &[core::mem::MaybeUninit<bool>; MERGE_MAX_K],
+    tree: &mut [core::mem::MaybeUninit<usize>; MERGE_MAX_K],
+    cur_k0: &mut [core::mem::MaybeUninit<i64>; MERGE_MAX_K],
     buf_src_t: *mut i64,
     buf_row_t: *mut i64,
     mut w: usize,
     mut bn: usize,
     mut bsrc: i64,
-) -> (usize, usize, i64) {
+) -> (usize, usize, i64, usize) {
     unsafe {
         loop {
-            let p = *pos.get_unchecked(w);
+            let p = pos.get_unchecked(w).assume_init();
             *buf_src_t.add(bn) = tag_i64(w as i64);
             *buf_row_t.add(bn) = tag_i64(p as i64);
             let wi = w as i64;
@@ -7745,26 +7746,36 @@ unsafe fn merge_drain1_impl<const MODE: usize>(
             }
             bn += 1;
             let p_next = p + 1;
-            *pos.get_unchecked_mut(w) = p_next;
-            if p_next < *len.get_unchecked(w) {
+            pos.get_unchecked_mut(w).write(p_next);
+            if p_next < len.get_unchecked(w).assume_init() {
                 let mut kw = load_key(ptrs, is32, MODE, w, p_next);
-                *cur_k0.get_unchecked_mut(w) = kw;
+                cur_k0.get_unchecked_mut(w).write(kw);
                 let mut node = (w + k) >> 1;
                 while node >= 1 {
-                    let other = *tree.get_unchecked(node);
-                    let ko = *cur_k0.get_unchecked(other);
-                    if ko < kw || (ko == kw && other < w) {
-                        *tree.get_unchecked_mut(node) = w;
+                    let other = tree.get_unchecked(node).assume_init();
+                    let ko = cur_k0.get_unchecked(other).assume_init();
+                    if STOP_ON_TIE {
+                        if ko < kw {
+                            tree.get_unchecked_mut(node).write(w);
+                            w = other;
+                            kw = ko;
+                        } else if ko == kw && alive.get_unchecked(other).assume_init() {
+                            return (w, bn, bsrc, node);
+                        }
+                    } else if ko < kw
+                        || (ko == kw && other < w && alive.get_unchecked(other).assume_init())
+                    {
+                        tree.get_unchecked_mut(node).write(w);
                         w = other;
                         kw = ko;
                     }
                     node >>= 1;
                 }
                 if bn >= batch_size {
-                    return (w, bn, bsrc);
+                    return (w, bn, bsrc, 0);
                 }
             } else {
-                return (w, bn, bsrc);
+                return (w, bn, bsrc, 0);
             }
         }
     }
@@ -7790,114 +7801,104 @@ pub unsafe extern "C" fn osmk_merge_drain1(
         return;
     }
     unsafe {
-        let mut ptrs = [core::ptr::null::<u8>(); MERGE_MAX_K];
-        let mut is32 = [0u8; MERGE_MAX_K];
-        let mut pos = [0usize; MERGE_MAX_K];
-        let mut len = [0usize; MERGE_MAX_K];
-        let mut tree = [0usize; MERGE_MAX_K];
-        let mut cur_k0 = [i64::MAX; MERGE_MAX_K];
-        let mut alive = [false; MERGE_MAX_K];
+        let mut ptrs = [core::mem::MaybeUninit::<*const u8>::uninit(); MERGE_MAX_K];
+        let mut is32 = [core::mem::MaybeUninit::<u8>::uninit(); MERGE_MAX_K];
+        let mut pos = [core::mem::MaybeUninit::<usize>::uninit(); MERGE_MAX_K];
+        let mut len = [core::mem::MaybeUninit::<usize>::uninit(); MERGE_MAX_K];
+        let mut tree = [core::mem::MaybeUninit::<usize>::uninit(); MERGE_MAX_K];
+        let mut cur_k0 = [core::mem::MaybeUninit::<i64>::uninit(); MERGE_MAX_K];
+        let mut alive = [core::mem::MaybeUninit::<bool>::uninit(); MERGE_MAX_K];
 
         for i in 0..k {
-            ptrs[i] = *k0_ptrs_in.add(i);
-            is32[i] = *k0_is32_in.add(i);
-            pos[i] = untag_i64(*src_pos_t.add(i)) as usize;
-            len[i] = untag_i64(*src_len_t.add(i)) as usize;
-            tree[i] = untag_i64(*tree_t.add(i)) as usize;
+            ptrs.get_unchecked_mut(i).write(*k0_ptrs_in.add(i));
+            is32.get_unchecked_mut(i).write(*k0_is32_in.add(i));
+            pos.get_unchecked_mut(i)
+                .write(untag_i64(*src_pos_t.add(i)) as usize);
+            len.get_unchecked_mut(i)
+                .write(untag_i64(*src_len_t.add(i)) as usize);
+            tree.get_unchecked_mut(i)
+                .write(untag_i64(*tree_t.add(i)) as usize);
             let al = untag_i64(*alive_t.add(i)) != 0;
-            alive[i] = al;
-            if al {
-                cur_k0[i] = untag_i64(*cur_k0_t.add(i));
-            }
+            alive.get_unchecked_mut(i).write(al);
+            cur_k0.get_unchecked_mut(i).write(if al {
+                untag_i64(*cur_k0_t.add(i))
+            } else {
+                i64::MAX
+            });
         }
 
         let w0 = untag_i64(*state_t.add(0)) as usize;
         let bn0 = untag_i64(*state_t.add(1)) as usize;
         let bsrc0 = untag_i64(*state_t.add(2));
+        let stop_on_tie = (k0_mode & 4) != 0;
+        let m0 = k0_mode & 3;
 
-        let (w, bn, bsrc) = match k0_mode {
-            0 => merge_drain1_impl::<0>(
-                k,
-                batch_size,
-                &ptrs,
-                &is32,
-                &mut pos,
-                &len,
-                &mut tree,
-                &mut cur_k0,
-                buf_src_t,
-                buf_row_t,
-                w0,
-                bn0,
-                bsrc0,
+        let (w, bn, bsrc, rnode) = match (stop_on_tie, m0) {
+            (false, 0) => merge_drain1_impl::<0, false>(
+                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
+                buf_src_t, buf_row_t, w0, bn0, bsrc0,
             ),
-            1 => merge_drain1_impl::<1>(
-                k,
-                batch_size,
-                &ptrs,
-                &is32,
-                &mut pos,
-                &len,
-                &mut tree,
-                &mut cur_k0,
-                buf_src_t,
-                buf_row_t,
-                w0,
-                bn0,
-                bsrc0,
+            (false, 1) => merge_drain1_impl::<1, false>(
+                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
+                buf_src_t, buf_row_t, w0, bn0, bsrc0,
             ),
-            _ => merge_drain1_impl::<2>(
-                k,
-                batch_size,
-                &ptrs,
-                &is32,
-                &mut pos,
-                &len,
-                &mut tree,
-                &mut cur_k0,
-                buf_src_t,
-                buf_row_t,
-                w0,
-                bn0,
-                bsrc0,
+            (false, _) => merge_drain1_impl::<2, false>(
+                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
+                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            (true, 0) => merge_drain1_impl::<0, true>(
+                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
+                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            (true, 1) => merge_drain1_impl::<1, true>(
+                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
+                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            (true, _) => merge_drain1_impl::<2, true>(
+                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
+                buf_src_t, buf_row_t, w0, bn0, bsrc0,
             ),
         };
 
         for i in 0..k {
-            *src_pos_t.add(i) = tag_i64(pos[i] as i64);
-            *tree_t.add(i) = tag_i64(tree[i] as i64);
-            if alive[i] {
-                *cur_k0_t.add(i) = tag_i64(cur_k0[i]);
+            *src_pos_t.add(i) = tag_i64(pos.get_unchecked(i).assume_init() as i64);
+            *tree_t.add(i) = tag_i64(tree.get_unchecked(i).assume_init() as i64);
+            if alive.get_unchecked(i).assume_init() {
+                *cur_k0_t.add(i) = tag_i64(cur_k0.get_unchecked(i).assume_init());
             }
         }
         *state_t.add(0) = tag_i64(w as i64);
         *state_t.add(1) = tag_i64(bn as i64);
         *state_t.add(2) = tag_i64(bsrc);
+        if stop_on_tie {
+            *state_t.add(3) = tag_i64(rnode as i64);
+        }
     }
 }
 
 #[inline(always)]
-unsafe fn merge_drain2_impl<const M0: usize, const M1: usize>(
+unsafe fn merge_drain2_impl<const M0: usize, const M1: usize, const STOP_ON_TIE: bool>(
     k: usize,
     batch_size: usize,
-    ptrs0: &[*const u8; MERGE_MAX_K],
-    is32_0: &[u8; MERGE_MAX_K],
-    ptrs1: &[*const u8; MERGE_MAX_K],
-    is32_1: &[u8; MERGE_MAX_K],
-    pos: &mut [usize; MERGE_MAX_K],
-    len: &[usize; MERGE_MAX_K],
-    tree: &mut [usize; MERGE_MAX_K],
-    cur_k0: &mut [i64; MERGE_MAX_K],
-    cur_k1: &mut [i64; MERGE_MAX_K],
+    ptrs0: &[core::mem::MaybeUninit<*const u8>; MERGE_MAX_K],
+    is32_0: &[core::mem::MaybeUninit<u8>; MERGE_MAX_K],
+    ptrs1: &[core::mem::MaybeUninit<*const u8>; MERGE_MAX_K],
+    is32_1: &[core::mem::MaybeUninit<u8>; MERGE_MAX_K],
+    pos: &mut [core::mem::MaybeUninit<usize>; MERGE_MAX_K],
+    len: &[core::mem::MaybeUninit<usize>; MERGE_MAX_K],
+    alive: &[core::mem::MaybeUninit<bool>; MERGE_MAX_K],
+    tree: &mut [core::mem::MaybeUninit<usize>; MERGE_MAX_K],
+    cur_k0: &mut [core::mem::MaybeUninit<i64>; MERGE_MAX_K],
+    cur_k1: &mut [core::mem::MaybeUninit<i64>; MERGE_MAX_K],
     buf_src_t: *mut i64,
     buf_row_t: *mut i64,
     mut w: usize,
     mut bn: usize,
     mut bsrc: i64,
-) -> (usize, usize, i64) {
+) -> (usize, usize, i64, usize) {
     unsafe {
         loop {
-            let p = *pos.get_unchecked(w);
+            let p = pos.get_unchecked(w).assume_init();
             *buf_src_t.add(bn) = tag_i64(w as i64);
             *buf_row_t.add(bn) = tag_i64(p as i64);
             let wi = w as i64;
@@ -7910,25 +7911,34 @@ unsafe fn merge_drain2_impl<const M0: usize, const M1: usize>(
             }
             bn += 1;
             let p_next = p + 1;
-            *pos.get_unchecked_mut(w) = p_next;
-            if p_next < *len.get_unchecked(w) {
+            pos.get_unchecked_mut(w).write(p_next);
+            if p_next < len.get_unchecked(w).assume_init() {
                 let mut kw0 = load_key(ptrs0, is32_0, M0, w, p_next);
                 let mut kw1 = load_key(ptrs1, is32_1, M1, w, p_next);
-                *cur_k0.get_unchecked_mut(w) = kw0;
-                *cur_k1.get_unchecked_mut(w) = kw1;
+                cur_k0.get_unchecked_mut(w).write(kw0);
+                cur_k1.get_unchecked_mut(w).write(kw1);
                 let mut node = (w + k) >> 1;
                 while node >= 1 {
-                    let other = *tree.get_unchecked(node);
-                    let ko0 = *cur_k0.get_unchecked(other);
+                    let other = tree.get_unchecked(node).assume_init();
+                    let ko0 = cur_k0.get_unchecked(other).assume_init();
                     if ko0 < kw0 {
-                        *tree.get_unchecked_mut(node) = w;
+                        tree.get_unchecked_mut(node).write(w);
                         w = other;
                         kw0 = ko0;
-                        kw1 = *cur_k1.get_unchecked(other);
-                    } else if ko0 == kw0 {
-                        let ko1 = *cur_k1.get_unchecked(other);
-                        if ko1 < kw1 || (ko1 == kw1 && other < w) {
-                            *tree.get_unchecked_mut(node) = w;
+                        kw1 = cur_k1.get_unchecked(other).assume_init();
+                    } else if ko0 == kw0 && alive.get_unchecked(other).assume_init() {
+                        let ko1 = cur_k1.get_unchecked(other).assume_init();
+                        if STOP_ON_TIE {
+                            if ko1 < kw1 {
+                                tree.get_unchecked_mut(node).write(w);
+                                w = other;
+                                kw0 = ko0;
+                                kw1 = ko1;
+                            } else if ko1 == kw1 {
+                                return (w, bn, bsrc, node);
+                            }
+                        } else if ko1 < kw1 || (ko1 == kw1 && other < w) {
+                            tree.get_unchecked_mut(node).write(w);
                             w = other;
                             kw0 = ko0;
                             kw1 = ko1;
@@ -7937,10 +7947,10 @@ unsafe fn merge_drain2_impl<const M0: usize, const M1: usize>(
                     node >>= 1;
                 }
                 if bn >= batch_size {
-                    return (w, bn, bsrc);
+                    return (w, bn, bsrc, 0);
                 }
             } else {
-                return (w, bn, bsrc);
+                return (w, bn, bsrc, 0);
             }
         }
     }
@@ -7970,123 +7980,94 @@ pub unsafe extern "C" fn osmk_merge_drain2(
         return;
     }
     unsafe {
-        let mut ptrs0 = [core::ptr::null::<u8>(); MERGE_MAX_K];
-        let mut is32_0 = [0u8; MERGE_MAX_K];
-        let mut ptrs1 = [core::ptr::null::<u8>(); MERGE_MAX_K];
-        let mut is32_1 = [0u8; MERGE_MAX_K];
-        let mut pos = [0usize; MERGE_MAX_K];
-        let mut len = [0usize; MERGE_MAX_K];
-        let mut tree = [0usize; MERGE_MAX_K];
-        let mut cur_k0 = [i64::MAX; MERGE_MAX_K];
-        let mut cur_k1 = [0i64; MERGE_MAX_K];
-        let mut alive = [false; MERGE_MAX_K];
+        let mut ptrs0 = [core::mem::MaybeUninit::<*const u8>::uninit(); MERGE_MAX_K];
+        let mut is32_0 = [core::mem::MaybeUninit::<u8>::uninit(); MERGE_MAX_K];
+        let mut ptrs1 = [core::mem::MaybeUninit::<*const u8>::uninit(); MERGE_MAX_K];
+        let mut is32_1 = [core::mem::MaybeUninit::<u8>::uninit(); MERGE_MAX_K];
+        let mut pos = [core::mem::MaybeUninit::<usize>::uninit(); MERGE_MAX_K];
+        let mut len = [core::mem::MaybeUninit::<usize>::uninit(); MERGE_MAX_K];
+        let mut tree = [core::mem::MaybeUninit::<usize>::uninit(); MERGE_MAX_K];
+        let mut cur_k0 = [core::mem::MaybeUninit::<i64>::uninit(); MERGE_MAX_K];
+        let mut cur_k1 = [core::mem::MaybeUninit::<i64>::uninit(); MERGE_MAX_K];
+        let mut alive = [core::mem::MaybeUninit::<bool>::uninit(); MERGE_MAX_K];
 
         for i in 0..k {
-            ptrs0[i] = *k0_ptrs_in.add(i);
-            is32_0[i] = *k0_is32_in.add(i);
-            ptrs1[i] = *k1_ptrs_in.add(i);
-            is32_1[i] = *k1_is32_in.add(i);
-            pos[i] = untag_i64(*src_pos_t.add(i)) as usize;
-            len[i] = untag_i64(*src_len_t.add(i)) as usize;
-            tree[i] = untag_i64(*tree_t.add(i)) as usize;
+            ptrs0.get_unchecked_mut(i).write(*k0_ptrs_in.add(i));
+            is32_0.get_unchecked_mut(i).write(*k0_is32_in.add(i));
+            ptrs1.get_unchecked_mut(i).write(*k1_ptrs_in.add(i));
+            is32_1.get_unchecked_mut(i).write(*k1_is32_in.add(i));
+            pos.get_unchecked_mut(i)
+                .write(untag_i64(*src_pos_t.add(i)) as usize);
+            len.get_unchecked_mut(i)
+                .write(untag_i64(*src_len_t.add(i)) as usize);
+            tree.get_unchecked_mut(i)
+                .write(untag_i64(*tree_t.add(i)) as usize);
             let al = untag_i64(*alive_t.add(i)) != 0;
-            alive[i] = al;
+            alive.get_unchecked_mut(i).write(al);
             if al {
-                cur_k0[i] = untag_i64(*cur_k0_t.add(i));
-                cur_k1[i] = untag_i64(*cur_k1_t.add(i));
+                cur_k0.get_unchecked_mut(i).write(untag_i64(*cur_k0_t.add(i)));
+                cur_k1.get_unchecked_mut(i).write(untag_i64(*cur_k1_t.add(i)));
+            } else {
+                cur_k0.get_unchecked_mut(i).write(i64::MAX);
+                cur_k1.get_unchecked_mut(i).write(0);
             }
         }
 
         let w0 = untag_i64(*state_t.add(0)) as usize;
         let bn0 = untag_i64(*state_t.add(1)) as usize;
         let bsrc0 = untag_i64(*state_t.add(2));
+        let stop_on_tie = (k0_mode & 4) != 0;
+        let m0 = k0_mode & 3;
 
-        let (w, bn, bsrc) = match (k0_mode, k1_mode) {
-            (0, 0) => merge_drain2_impl::<0, 0>(
-                k,
-                batch_size,
-                &ptrs0,
-                &is32_0,
-                &ptrs1,
-                &is32_1,
-                &mut pos,
-                &len,
-                &mut tree,
-                &mut cur_k0,
-                &mut cur_k1,
-                buf_src_t,
-                buf_row_t,
-                w0,
-                bn0,
-                bsrc0,
+        let (w, bn, bsrc, rnode) = match (stop_on_tie, m0, k1_mode) {
+            (false, 0, 0) => merge_drain2_impl::<0, 0, false>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
+                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
             ),
-            (0, 1) => merge_drain2_impl::<0, 1>(
-                k,
-                batch_size,
-                &ptrs0,
-                &is32_0,
-                &ptrs1,
-                &is32_1,
-                &mut pos,
-                &len,
-                &mut tree,
-                &mut cur_k0,
-                &mut cur_k1,
-                buf_src_t,
-                buf_row_t,
-                w0,
-                bn0,
-                bsrc0,
+            (false, 0, 1) => merge_drain2_impl::<0, 1, false>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
+                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
             ),
-            (1, 1) => merge_drain2_impl::<1, 1>(
-                k,
-                batch_size,
-                &ptrs0,
-                &is32_0,
-                &ptrs1,
-                &is32_1,
-                &mut pos,
-                &len,
-                &mut tree,
-                &mut cur_k0,
-                &mut cur_k1,
-                buf_src_t,
-                buf_row_t,
-                w0,
-                bn0,
-                bsrc0,
+            (false, 1, 1) => merge_drain2_impl::<1, 1, false>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
+                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
             ),
-            _ => merge_drain2_impl::<2, 2>(
-                k,
-                batch_size,
-                &ptrs0,
-                &is32_0,
-                &ptrs1,
-                &is32_1,
-                &mut pos,
-                &len,
-                &mut tree,
-                &mut cur_k0,
-                &mut cur_k1,
-                buf_src_t,
-                buf_row_t,
-                w0,
-                bn0,
-                bsrc0,
+            (false, _, _) => merge_drain2_impl::<2, 2, false>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
+                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            (true, 0, 0) => merge_drain2_impl::<0, 0, true>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
+                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            (true, 0, 1) => merge_drain2_impl::<0, 1, true>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
+                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            (true, 1, 1) => merge_drain2_impl::<1, 1, true>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
+                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            (true, _, _) => merge_drain2_impl::<2, 2, true>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
+                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
             ),
         };
 
         for i in 0..k {
-            *src_pos_t.add(i) = tag_i64(pos[i] as i64);
-            *tree_t.add(i) = tag_i64(tree[i] as i64);
-            if alive[i] {
-                *cur_k0_t.add(i) = tag_i64(cur_k0[i]);
-                *cur_k1_t.add(i) = tag_i64(cur_k1[i]);
+            *src_pos_t.add(i) = tag_i64(pos.get_unchecked(i).assume_init() as i64);
+            *tree_t.add(i) = tag_i64(tree.get_unchecked(i).assume_init() as i64);
+            if alive.get_unchecked(i).assume_init() {
+                *cur_k0_t.add(i) = tag_i64(cur_k0.get_unchecked(i).assume_init());
+                *cur_k1_t.add(i) = tag_i64(cur_k1.get_unchecked(i).assume_init());
             }
         }
         *state_t.add(0) = tag_i64(w as i64);
         *state_t.add(1) = tag_i64(bn as i64);
         *state_t.add(2) = tag_i64(bsrc);
+        if stop_on_tie {
+            *state_t.add(3) = tag_i64(rnode as i64);
+        }
     }
 }
 

@@ -290,111 +290,49 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
         end
       in
       let cur_row = ref 0 and cur_rank = ref 0 in
+      let on_cached_int j k =
+        add_from_cached Type.Int (Array.unsafe_get ab.w_int_b j)
+          (Array.unsafe_get w_int_c j)
+          slice_cols slice_rows k
+      in
+      let on_cached_bool j k =
+        add_from_cached Type.Bool (Array.unsafe_get ab.w_bool_b j)
+          (Array.unsafe_get w_bool_c j)
+          slice_cols slice_rows k
+      in
+      let on_cached_il j k =
+        add_from_cached (Type.List Type.Int) (Array.unsafe_get ab.w_il_b j)
+          (Array.unsafe_get w_il_c j)
+          slice_cols slice_rows k
+      in
+      let on_cached_flt j k =
+        add_from_cached Type.Float (Array.unsafe_get ab.w_flt_b j)
+          (Array.unsafe_get w_flt_c j)
+          slice_cols slice_rows k
+      in
+      let on_cached_str j k =
+        add_from_cached Type.String (Array.unsafe_get ab.w_str_b j)
+          (Array.unsafe_get w_str_c j)
+          slice_cols slice_rows k
+      in
       let commit () =
         let c = !count in
         if c = 0 then init_builders ();
-        if n_int > 0 then begin
-          let blds = ab.w_int_b in
-          for j = 0 to n_int - 1 do
-            let k = Array.unsafe_get w_int_k j in
-            let t = Array.unsafe_get tags k in
-            let bld = Array.unsafe_get blds j in
-            if t = 1 then begin
-              Array.unsafe_set tags k 0;
-              Builder.add_int bld (Array.unsafe_get int_vals k)
-            end
-            else if t = 0 then Builder.add_null bld
-            else if t = 6 then begin
-              Array.unsafe_set tags k 0;
-              add_from_cached Type.Int bld
-                (Array.unsafe_get w_int_c j)
-                slice_cols slice_rows k
-            end
-            else assert false
-          done
-        end;
-        if n_bool > 0 then begin
-          let blds = ab.w_bool_b in
-          for j = 0 to n_bool - 1 do
-            let k = Array.unsafe_get w_bool_k j in
-            let t = Array.unsafe_get tags k in
-            let bld = Array.unsafe_get blds j in
-            if t = 3 then begin
-              Array.unsafe_set tags k 0;
-              Builder.add_bool bld (Array.unsafe_get int_vals k <> 0)
-            end
-            else if t = 0 then Builder.add_null bld
-            else if t = 6 then begin
-              Array.unsafe_set tags k 0;
-              add_from_cached Type.Bool bld
-                (Array.unsafe_get w_bool_c j)
-                slice_cols slice_rows k
-            end
-            else assert false
-          done
-        end;
-        if n_il > 0 then begin
-          let blds = ab.w_il_b and fbs = ab.w_il_fb in
-          for j = 0 to n_il - 1 do
-            let k = Array.unsafe_get w_il_k j in
-            let t = Array.unsafe_get tags k in
-            if t = 5 then begin
-              Array.unsafe_set tags k 0;
-              Builder.add_int_subarray (Array.unsafe_get blds j)
-                (Array.unsafe_get arr_vals k)
-                ~pos:(Array.unsafe_get arr_pos k)
-                ~len:(Array.unsafe_get arr_len k)
-            end
-            else if t = 6 then begin
-              Array.unsafe_set tags k 0;
-              add_from_cached (Type.List Type.Int) (Array.unsafe_get blds j)
-                (Array.unsafe_get w_il_c j)
-                slice_cols slice_rows k
-            end
-            else if t = 0 then Builder.add_null (Array.unsafe_get blds j)
-            else (Array.unsafe_get fbs j) ()
-          done
-        end;
-        if n_flt > 0 then begin
-          let blds = ab.w_flt_b in
-          for j = 0 to n_flt - 1 do
-            let k = Array.unsafe_get w_flt_k j in
-            let t = Array.unsafe_get tags k in
-            let bld = Array.unsafe_get blds j in
-            if t = 2 then begin
-              Array.unsafe_set tags k 0;
-              Builder.add_float bld (Array.unsafe_get float_vals k)
-            end
-            else if t = 0 then Builder.add_null bld
-            else if t = 6 then begin
-              Array.unsafe_set tags k 0;
-              add_from_cached Type.Float bld
-                (Array.unsafe_get w_flt_c j)
-                slice_cols slice_rows k
-            end
-            else assert false
-          done
-        end;
-        if n_str > 0 then begin
-          let blds = ab.w_str_b in
-          for j = 0 to n_str - 1 do
-            let k = Array.unsafe_get w_str_k j in
-            let t = Array.unsafe_get tags k in
-            let bld = Array.unsafe_get blds j in
-            if t = 4 then begin
-              Array.unsafe_set tags k 0;
-              Builder.add_string bld (Array.unsafe_get str_vals k)
-            end
-            else if t = 0 then Builder.add_null bld
-            else if t = 6 then begin
-              Array.unsafe_set tags k 0;
-              add_from_cached Type.String bld
-                (Array.unsafe_get w_str_c j)
-                slice_cols slice_rows k
-            end
-            else assert false
-          done
-        end;
+        if n_int > 0 then
+          Builder.commit_ints ab.w_int_b w_int_k tags int_vals n_int
+            on_cached_int;
+        if n_bool > 0 then
+          Builder.commit_bools ab.w_bool_b w_bool_k tags int_vals n_bool
+            on_cached_bool;
+        if n_il > 0 then
+          Builder.commit_int_lists ab.w_il_b w_il_k tags arr_vals arr_pos
+            arr_len ab.w_il_fb n_il on_cached_il;
+        if n_flt > 0 then
+          Builder.commit_floats ab.w_flt_b w_flt_k tags float_vals n_flt
+            on_cached_flt;
+        if n_str > 0 then
+          Builder.commit_strings ab.w_str_b w_str_k tags str_vals n_str
+            on_cached_str;
         if n_other > 0 then begin
           let fbs = ab.w_other in
           for j = 0 to n_other - 1 do

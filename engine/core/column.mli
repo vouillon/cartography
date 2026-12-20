@@ -196,6 +196,54 @@ module Builder : sig
   val add_int_subarray : int list t -> int array -> pos:int -> len:int -> unit
   val add_float_array : float list t -> float array -> unit
 
+  val commit_ints :
+    int t array ->
+    int array ->
+    int array ->
+    int array ->
+    int ->
+    (int -> int -> unit) ->
+    unit
+
+  val commit_bools :
+    bool t array ->
+    int array ->
+    int array ->
+    int array ->
+    int ->
+    (int -> int -> unit) ->
+    unit
+
+  val commit_floats :
+    float t array ->
+    int array ->
+    int array ->
+    float array ->
+    int ->
+    (int -> int -> unit) ->
+    unit
+
+  val commit_strings :
+    string t array ->
+    int array ->
+    int array ->
+    string array ->
+    int ->
+    (int -> int -> unit) ->
+    unit
+
+  val commit_int_lists :
+    int list t array ->
+    int array ->
+    int array ->
+    int array array ->
+    int array ->
+    int array ->
+    (unit -> unit) array ->
+    int ->
+    (int -> int -> unit) ->
+    unit
+
   val add_list_from_column : 'a list t -> 'a column -> pos:int -> len:int -> unit
   (** Appends rows [\[pos, pos + len)] of a column as one list row, copying
       buffers in bulk. *)

@@ -2431,8 +2431,9 @@ value caml_osmk_merge_drain1(
   const uint8_t *ptrs[256];
   uint8_t is32[256];
   if (k < 2 || k > 256) return Val_unit;
+  intnat m0 = k0_mode & 3;
   for (intnat i = 0; i < k; i++) {
-    int b = (k0_mode == 1) || (k0_mode != 0 && Long_val(Field(k0_is32, i)) != 0);
+    int b = (m0 == 1) || (m0 != 0 && Long_val(Field(k0_is32, i)) != 0);
     is32[i] = (uint8_t)b;
     ptrs[i] = (const uint8_t *)Caml_ba_data_val(Field(b ? k0_i32 : k0_i64, i));
   }
@@ -2475,8 +2476,9 @@ value caml_osmk_merge_drain2(
   const uint8_t *ptrs1[256];
   uint8_t is32_1[256];
   if (k < 2 || k > 256) return Val_unit;
+  intnat m0 = k0_mode & 3;
   for (intnat i = 0; i < k; i++) {
-    int b0 = (k0_mode == 1) || (k0_mode != 0 && Long_val(Field(k0_is32, i)) != 0);
+    int b0 = (m0 == 1) || (m0 != 0 && Long_val(Field(k0_is32, i)) != 0);
     is32_0[i] = (uint8_t)b0;
     ptrs0[i] = (const uint8_t *)Caml_ba_data_val(Field(b0 ? k0_i32 : k0_i64, i));
     int b1 = (k1_mode == 1) || (k1_mode != 0 && Long_val(Field(k1_is32, i)) != 0);
