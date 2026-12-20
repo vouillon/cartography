@@ -52,7 +52,7 @@ let any ps = Any ps
 let all ps = All ps
 let not_ p = Not p
 let int_tag key ~low ~high = Int_tag (key, low, high)
-let in_tunnel = is "tunnel" [ "yes"; "culvert"; "building_passage" ]
+let in_tunnel = is "tunnel" [ "yes"; "culvert"; "building_passage"; "flooded" ]
 let minor_service = is "service" [ "parking_aisle"; "driveway" ]
 let rail_service_tag = is "service" [ "spur"; "siding"; "yard"; "crossover" ]
 let private_access = is "access" [ "private"; "no" ]
@@ -1214,6 +1214,21 @@ let class_defs =
         stroke ~min_zoom:10. ~z:232 ~dash:(dashes 7. 4.) (hex ~a:0. 0xd9381e)
           (pixels 2.6);
       ];
+    line "tunnel_water"
+      (all
+         [
+           in_tunnel;
+           is "waterway" [ "river"; "canal" ];
+           not_ (is "disused" [ "yes" ]);
+           not_ (is "abandoned" [ "yes" ]);
+         ])
+      [
+        stroke ~pass:Casing ~min_zoom:12. ~extra_px:2. ~z:21
+          ~dash:(dashes 4. 3.) (hex 0x8ec3d6)
+          (metres 10. ~min_px:1.2 ~max_px:24.);
+        stroke ~min_zoom:12. ~z:22 (hex 0xf0f7fa)
+          (metres 10. ~min_px:1.2 ~max_px:24.);
+      ];
   |]
   (* Roads with cycle lanes: classes of their own, last. *)
   |> Fun.flip Array.append
@@ -1341,6 +1356,8 @@ let build_line_classifier kc vc =
   let k_layer = C.find_code kc "layer" in
   let k_level = C.find_code kc "level" in
   let k_indoor = C.find_code kc "indoor" in
+  let k_disused = C.find_code kc "disused" in
+  let k_abandoned = C.find_code kc "abandoned" in
   let v_yes = C.find_code vc "yes" in
   let v_no = C.find_code vc "no" in
   let v_platform = C.find_code vc "platform" in
@@ -1350,6 +1367,7 @@ let build_line_classifier kc vc =
   let v_stepping_stones = C.find_code vc "stepping_stones" in
   let v_culvert = C.find_code vc "culvert" in
   let v_bldg_pass = C.find_code vc "building_passage" in
+  let v_flooded = C.find_code vc "flooded" in
   let v_parking_aisle = C.find_code vc "parking_aisle" in
   let v_driveway = C.find_code vc "driveway" in
   let v_spur = C.find_code vc "spur" in
@@ -1450,6 +1468,8 @@ let build_line_classifier kc vc =
     add k_layer 26;
     add k_level 26;
     Array.iter (fun k -> add k 27) k_cycle;
+    add k_disused 28;
+    add k_abandoned 28;
     make_int_map !pairs
   in
   let lane_base =
@@ -1476,7 +1496,7 @@ let build_line_classifier kc vc =
     let v_acc = ref (-1) and v_surf = ref (-1) and v_tt = ref (-1) in
     let v_int = ref (-1) and v_sac = ref (-1) and v_bic = ref (-1) in
     let v_ford = ref (-1) and v_cs = ref (-1) and v_br = ref (-1) in
-    let has_subsurface = ref false in
+    let has_subsurface = ref false and has_disused = ref false in
     for j = 0 to len - 1 do
       let k = C.code kc (k0 + j) in
       if k = k_hw then (if !v_hw < 0 then v_hw := C.code vc (v0 + j))
@@ -1510,7 +1530,8 @@ let build_line_classifier kc vc =
           | 24 -> if C.code vc (v0 + j) = v_underground then has_subsurface := true
           | 25 -> if C.code vc (v0 + j) = v_yes then has_subsurface := true
           | 26 -> has_subsurface := true
-          | _ -> cycle := true
+          | 27 -> cycle := true
+          | _ -> if C.code vc (v0 + j) = v_yes then has_disused := true
     done;
     let is_platform_cand =
       (!v_pt >= 0 && !v_pt = v_platform)
@@ -1536,12 +1557,14 @@ let build_line_classifier kc vc =
            || !v_svc = v_crossover)
       || (!v_hw >= 0 && !v_rw >= 0)
       || (!v_hw >= 0 && !v_pt >= 0)
+      || (!has_disused && !v_ww >= 0)
     in
     if needs_slow then classify Line (row_tags kc vc k0 v0 len)
     else
       let tun =
         !v_tun >= 0
-        && (!v_tun = v_yes || !v_tun = v_culvert || !v_tun = v_bldg_pass)
+        && (!v_tun = v_yes || !v_tun = v_culvert || !v_tun = v_bldg_pass
+          || !v_tun = v_flooded)
       in
       let r =
         if !v_hw >= 0 then
@@ -1632,6 +1655,7 @@ let build_area_classifier kc vc =
   let k_tunnel = C.find_code kc "tunnel" in
   let v_culvert = C.find_code vc "culvert" in
   let v_bldg_pass = C.find_code vc "building_passage" in
+  let v_flooded = C.find_code vc "flooded" in
   let k_indoor = C.find_code kc "indoor" in
   let k_intermittent = C.find_code kc "intermittent" in
   let v_admin = C.find_code vc "administrative" in
@@ -1809,7 +1833,7 @@ let build_area_classifier kc vc =
       else if k = k_tunnel then
         begin
           let v = C.code vc (v0 + idx) in
-          if v = v_yes || v = v_culvert || v = v_bldg_pass then
+          if v = v_yes || v = v_culvert || v = v_bldg_pass || v = v_flooded then
             has_subsurface := true
         end
       else if k = k_indoor then

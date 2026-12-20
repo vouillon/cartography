@@ -270,6 +270,11 @@ let dark_paint cls (l : Map_manifest.layer) =
         { p with colour = hex 0x172b42 }
     | "water_intermittent" | "river_intermittent" | "stream_intermittent" ->
         { p with colour = hex 0x1e3652 }
+    | "tunnel_water" ->
+        {
+          p with
+          colour = (if is_casing then hex 0x3b6998 else hex 0x182636);
+        }
     | "coastline" -> { p with colour = hex 0x3b6998 }
     | "wood" | "scrub" when is_fill -> { p with colour = hex 0x1f2e23 }
     | "park" | "grass" | "pitch" | "cemetery" | "orchard" | "vineyard"
