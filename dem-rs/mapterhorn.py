@@ -21,7 +21,9 @@ from PIL import Image
 
 from build import (HYBRIDS, POLICIES, PROFILES, common_edges, encoded_tiles,
                    plan_steps, planning_bounds, reduce_axis, vertical_step)
-from dempack import LATITUDE_CAPS, region_bounds, tile_id, write_archive
+from dempack import LATITUDE_CAPS, region_bounds, tile_id, write_archive, write_flat_archive
+from extract import Directory
+from merge import merge
 
 DEFAULT_BASE_URL = "https://download.mapterhorn.com"
 USER_AGENT = "osm-ng-mapterhorn/1.0"
@@ -393,13 +395,13 @@ def _bilinear_upsample_quad(parent_grid, qx, qy):
 def build_from_mapterhorn(source, bbox, lo, hi, out, encoder, *, step="rough",
                           hybrid_policy="balanced", jobs=4, wrap=False,
                           latitude_caps=None, sparse_zoom=None, sparse_tol=None,
-                          sparse_percentile=99.0, log=print):
+                          sparse_percentile=99.0, bounds=None, log=print):
     """Build a DEMPACK2 covering z=lo..hi directly from Mapterhorn z_mh = hi - 1 tiles."""
     if not 1 <= hi <= 15 or not 0 <= lo <= hi:
         raise ValueError("expected 0 <= min-zoom <= max-zoom <= 15 and max-zoom >= 1")
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    requested = region_bounds(bbox, lo, hi, latitude_caps=latitude_caps)
+    requested = region_bounds(bbox, lo, hi, latitude_caps=latitude_caps) if bounds is None else bounds
     planned = planning_bounds(requested, wrap=wrap, latitude_caps=latitude_caps)
     non_empty = {z: box for z, box in planned.items() if box[0] < box[2] and box[1] < box[3]}
     if not non_empty:
@@ -445,6 +447,30 @@ def build_from_mapterhorn(source, bbox, lo, hi, out, encoder, *, step="rough",
 
     t0 = time.monotonic()
     decoded = source.fetch_tiles(needed, log=log)
+
+    # Pure-ocean fast path: no Mapterhorn tiles exist, so every sample is flat 0.0 m.
+    if not decoded:
+        flat_bounds = {}
+        pruned = 0
+        for z, (l, t, r, b) in requested.items():
+            if l >= r or t >= b:
+                flat_bounds[z] = (0, 0, 0, 0)
+            elif sparse_zoom is not None and sparse_tol is not None and z >= sparse_zoom and z > lo:
+                pruned += (r - l) * (b - t)
+                flat_bounds[z] = (0, 0, 0, 0)
+            else:
+                flat_bounds[z] = (l, t, r, b)
+        with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
+            tmp = Path(scratch) / out.name
+            with tmp.open("wb") as target:
+                count = write_flat_archive(target, flat_bounds, 0.0)
+                size = target.tell()
+            tmp.replace(out)
+        step_val = float(step) if isinstance(step, (int, float)) else 0.25
+        per_tile = 16 if step in ("blocks", "blocks2", "hybrid", "hybrid2", "rough") else 1
+        if log:
+            log(f"{out}: ocean fast path, {count:,} tiles (pruned {pruned:,}), {size:,} B")
+        return count, size, pruned, Counter({step_val: count * per_tile}), 0
 
     with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
         scratch = Path(scratch)
@@ -620,6 +646,100 @@ def build_from_mapterhorn(source, bbox, lo, hi, out, encoder, *, step="rough",
     return count, size, len(sparse_drop), counts, split
 
 
+def partition_bounds(requested, lo, hi, shard_hi=64):
+    """Split requested bounds into disjoint integer shard bounds of at most shard_hi x shard_hi at hi."""
+    l0, t0, r0, b0 = requested[lo]
+    step_lo = max(1, shard_hi >> (hi - lo))
+    parts = []
+    for y0 in range(t0, b0, step_lo):
+        y1 = min(b0, y0 + step_lo)
+        for x0 in range(l0, r0, step_lo):
+            x1 = min(r0, x0 + step_lo)
+            part = {}
+            any_tiles = False
+            for z in range(lo, hi + 1):
+                rl, rt, rr, rb = requested[z]
+                if rl >= rr or rt >= rb:
+                    part[z] = (0, 0, 0, 0)
+                    continue
+                scale = 1 << (z - lo)
+                sl, sr = max(rl, x0 * scale), min(rr, x1 * scale)
+                st, sb = max(rt, y0 * scale), min(rb, y1 * scale)
+                if sl < sr and st < sb:
+                    part[z] = (sl, st, sr, sb)
+                    any_tiles = True
+                else:
+                    part[z] = (0, 0, 0, 0)
+            if any_tiles:
+                parts.append(((x0, y0), part))
+    return parts
+
+
+def _valid_shard(path):
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as f:
+            return Directory(f).count > 0
+    except (OSError, ValueError):
+        return False
+
+
+def build_sharded(source, bbox, lo, hi, out, shard_dir, encoder, *, step="rough",
+                  hybrid_policy="balanced", jobs=4, wrap=False, latitude_caps=None,
+                  sparse_zoom=None, sparse_tol=None, sparse_percentile=99.0,
+                  shard_hi=64, log=print):
+    """Build a large region in bounded-RAM resumable shards and merge into out."""
+    out = Path(out)
+    shard_dir = Path(shard_dir)
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    requested = region_bounds(bbox, lo, hi, latitude_caps=latitude_caps)
+    parts = partition_bounds(requested, lo, hi, shard_hi=shard_hi)
+
+    shard_paths = []
+    done = 0
+    pending = []
+    for (x0, y0), part in parts:
+        sp = shard_dir / f"s_{lo}_{hi}_{x0}_{y0}.dempack"
+        shard_paths.append(sp)
+        if _valid_shard(sp):
+            done += 1
+        else:
+            pending.append((x0, y0, part, sp))
+
+    total = len(parts)
+    if log:
+        log(f"Sharded build z{lo}–{hi}: {total} shards ({done} already valid, {len(pending)} to build)")
+
+    started = time.monotonic()
+    built = 0
+    total_pruned = 0
+    for x0, y0, part, sp in pending:
+        t0 = time.monotonic()
+        cnt, sz, pruned, _, _ = build_from_mapterhorn(
+            source, bbox, lo, hi, sp, encoder, step=step, hybrid_policy=hybrid_policy,
+            jobs=jobs, wrap=wrap, latitude_caps=latitude_caps,
+            sparse_zoom=sparse_zoom, sparse_tol=sparse_tol,
+            sparse_percentile=sparse_percentile, bounds=part, log=None)
+        built += 1
+        done += 1
+        total_pruned += pruned
+        dt = time.monotonic() - t0
+        wall = time.monotonic() - started
+        eta = (wall / built) * (len(pending) - built)
+        if log:
+            pnote = f", pruned {pruned:,}" if pruned else ""
+            log(f"[{done}/{total}] ({x0},{y0}): {cnt:,} tiles{pnote}, "
+                f"{sz / (1 << 20):.1f} MiB ({dt:.1f}s) | elapsed {wall / 60:.1f}m, ETA {eta / 60:.1f}m")
+
+    t_m = time.monotonic()
+    count, unique, size, mlo, mhi = merge(shard_paths, out)
+    if log:
+        log(f"Merged -> {out}: z{mlo}–{mhi}, {count:,} tiles, {unique:,} unique, "
+            f"{size:,} bytes ({size / (1 << 20):.1f} MiB) in {time.monotonic() - t_m:.1f}s")
+    return count, size, total_pruned
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("W", "S", "E", "N"))
@@ -644,6 +764,10 @@ def main():
                         help="percentile error threshold in metres for --sparse-zoom pruning")
     parser.add_argument("--sparse-percentile", type=float, default=99.0,
                         help="error percentile used by --sparse-tol (default: 99.0)")
+    parser.add_argument("--shard-dir", type=Path,
+                        help="build in bounded-RAM resumable shards here and merge into --out")
+    parser.add_argument("--shard-size", type=int, default=64,
+                        help="max shard width/height in max-zoom tiles for --shard-dir (default: 64)")
     args = parser.parse_args()
     if args.hybrid_policy and args.step not in HYBRIDS:
         parser.error("--hybrid-policy requires --step hybrid or hybrid2")
@@ -658,13 +782,21 @@ def main():
     src = MapterhornSource(
         args.base_url, cache_dir=args.cache_dir,
         download_jobs=args.download_jobs, retries=args.retries)
-    build_from_mapterhorn(
-        src, tuple(args.bbox), args.min_zoom, args.max_zoom, args.out, encoder,
-        step=args.step, hybrid_policy=args.hybrid_policy or "balanced",
-        jobs=args.jobs, wrap=args.wrap,
-        latitude_caps=LATITUDE_CAPS if args.latitude_caps else None,
-        sparse_zoom=args.sparse_zoom, sparse_tol=args.sparse_tol,
-        sparse_percentile=args.sparse_percentile)
+    caps = LATITUDE_CAPS if args.latitude_caps else None
+    if args.shard_dir:
+        build_sharded(
+            src, tuple(args.bbox), args.min_zoom, args.max_zoom, args.out, args.shard_dir, encoder,
+            step=args.step, hybrid_policy=args.hybrid_policy or "balanced",
+            jobs=args.jobs, wrap=args.wrap, latitude_caps=caps,
+            sparse_zoom=args.sparse_zoom, sparse_tol=args.sparse_tol,
+            sparse_percentile=args.sparse_percentile, shard_hi=args.shard_size)
+    else:
+        build_from_mapterhorn(
+            src, tuple(args.bbox), args.min_zoom, args.max_zoom, args.out, encoder,
+            step=args.step, hybrid_policy=args.hybrid_policy or "balanced",
+            jobs=args.jobs, wrap=args.wrap, latitude_caps=caps,
+            sparse_zoom=args.sparse_zoom, sparse_tol=args.sparse_tol,
+            sparse_percentile=args.sparse_percentile)
 
 
 if __name__ == "__main__":

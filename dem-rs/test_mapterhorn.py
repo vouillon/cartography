@@ -187,6 +187,13 @@ class MapterhornTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 d.select((20.0, -50.0, 80.0, -20.0), 3, 3)
 
+        # Sharded sparse build must be byte-for-byte identical to monolithic sparse build.
+        sharded_out = self.dir / "sharded.dempack"
+        mapterhorn.build_sharded(
+            src, bbox, 1, 3, sharded_out, self.dir / "shards", ENCODER,
+            jobs=2, sparse_zoom=3, sparse_tol=1.0, shard_hi=4, log=None)
+        self.assertEqual(sharded_out.read_bytes(), sparse_out.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()
