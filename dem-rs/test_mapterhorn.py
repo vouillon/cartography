@@ -194,6 +194,59 @@ class MapterhornTests(unittest.TestCase):
             jobs=2, sparse_zoom=3, sparse_tol=1.0, shard_hi=4, log=None)
         self.assertEqual(sharded_out.read_bytes(), sparse_out.read_bytes())
 
+    def test_tile_xy_cliff_pruning_and_parent_guided_children(self):
+        # Verify exact Hilbert inverse tile_xy for z=0..5.
+        for z in range(6):
+            n = 1 << z
+            for y in range(n):
+                for x in range(n):
+                    self.assertEqual(mapterhorn.tile_xy(z, tile_id(z, x, y)), (x, y))
+
+        # Coastal cliff tile: 70% flat sea (0 m) + flat plateau (120 m) with a single sheer
+        # 1-pixel cliff transition -> p99 sees ~0 m, while p99.9 sees the cliff!
+        sea_cliff = np.zeros((260, 260), dtype=np.float32)
+        sea_cliff[:, 182:] = 120.0
+        # Smooth parent (simulate down+up blurred cliff)
+        buf = np.pad(sea_cliff, ((130, 133), (130, 133)), mode="edge")[:523, :523]
+        parent_smooth = np.zeros((260, 260), dtype=np.float32)
+        # Quadrant (0, 0) covers parent [2..130] -> child [2..258]
+        for i in range(260):
+            # Step at child col 182 -> parent col 2 + 180/2 = 92
+            parent_smooth[:, i] = 120.0 if i >= 92 else 0.0
+        # Pure p99 > 4 m prunes this narrow sea cliff, while p99.9 <= 7 m keeps it!
+        self.assertTrue(mapterhorn._should_prune(sea_cliff, parent_smooth, 0, 0, 4.0, 99.0))
+        self.assertFalse(mapterhorn._should_prune(
+            sea_cliff, parent_smooth, 0, 0, 4.0, 99.0, sparse_cliff_tol=7.0, sparse_cliff_percentile=99.9))
+
+        # Test parent-guided child zoom (z4 built only inside surviving z3 tiles).
+        # Create planet.pmtiles with both z2 (for z3) and z3 (for z4).
+        blobs = {}
+        yy, xx = np.indices((512, 512), dtype=np.float32)
+        for z in (2, 3):
+            n = 1 << z
+            for y in range(n):
+                for x in range(n):
+                    if x >= n // 2 and y < n // 2:
+                        h = 400.0 + 300.0 * np.sin(xx * np.pi / 4.0) * np.cos(yy * np.pi / 4.0)
+                    else:
+                        h = np.zeros((512, 512), dtype=np.float32)
+                    blobs[tile_id(z, x, y)] = _encode_terrarium_webp(h)
+        _write_pmtiles(self.dir / "planet.pmtiles", blobs, 2, 3)
+
+        src = mapterhorn.MapterhornSource(self.dir)
+        parent_pack = self.dir / "z1_3.dempack"
+        mapterhorn.build_from_mapterhorn(
+            src, (10.0, -60.0, 170.0, 60.0), 1, 3, parent_pack, ENCODER,
+            jobs=2, sparse_zoom=3, sparse_tol=4.0, sparse_cliff_tol=7.0, log=None)
+
+        z4_pack = self.dir / "z4_sparse.dempack"
+        cnt, _, pruned, _, _ = mapterhorn.build_sparse_children(
+            src, parent_pack, 4, z4_pack, ENCODER, jobs=2,
+            sparse_tol=4.0, sparse_cliff_tol=7.0, log=None)
+        self.assertGreater(cnt, 0)
+        info = validate_pack(z4_pack, full=True)
+        self.assertEqual((info["min_zoom"], info["max_zoom"]), (4, 4))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,7 +22,7 @@ from PIL import Image
 from build import (HYBRIDS, POLICIES, PROFILES, common_edges, encoded_tiles,
                    plan_steps, planning_bounds, reduce_axis, vertical_step)
 from dempack import LATITUDE_CAPS, region_bounds, tile_id, write_archive, write_flat_archive
-from extract import Directory
+from extract import Directory, read as pack_read
 from merge import merge
 
 DEFAULT_BASE_URL = "https://download.mapterhorn.com"
@@ -392,10 +392,62 @@ def _bilinear_upsample_quad(parent_grid, qx, qy):
     return up
 
 
+def _should_prune(child_grid, parent_grid, qx, qy, sparse_tol, sparse_percentile=99.0,
+                  sparse_cliff_tol=None, sparse_cliff_percentile=99.9):
+    """Return True iff parent_grid predicts child_grid within both broad and cliff tolerances."""
+    up = _bilinear_upsample_quad(parent_grid, qx, qy)
+    diff = np.abs(child_grid[2:258, 2:258] - up)
+    if sparse_cliff_tol is not None:
+        p_broad, p_cliff = np.percentile(diff, [sparse_percentile, sparse_cliff_percentile])
+        return float(p_broad) <= sparse_tol and float(p_cliff) <= sparse_cliff_tol
+    return float(np.percentile(diff, sparse_percentile)) <= sparse_tol
+
+
+def tile_xy(z, tid):
+    """Inverse of dempack.tile_id(z, x, y)."""
+    t = tid - (4**z - 1) // 3
+    x = y = 0
+    for bit in range(z):
+        s = 1 << bit
+        q = (t >> (2 * bit)) & 3
+        rx = 1 & (q >> 1)
+        ry = 1 & (q ^ rx)
+        if not ry:
+            if rx:
+                x, y = s - 1 - x, s - 1 - y
+            x, y = y, x
+        x += s * rx
+        y += s * ry
+    return x, y
+
+
+def list_pack_tiles(pack_path, z, *, include_flat=False):
+    """Return sorted list of (x, y) tiles present at zoom z in a DEMPACK2."""
+    lo_id = (4**z - 1) // 3
+    hi_id = (4**(z + 1) - 1) // 3
+    coords = []
+    with Path(pack_path).open("rb") as f:
+        d = Directory(f)
+        for first, stop, roff, rcnt, _ in struct.iter_unpack("<IIII16s", d.prefix):
+            if stop <= lo_id or first >= hi_id:
+                continue
+            page = pack_read(f, d.leaves + roff * 36, rcnt * 36)
+            for start, run, ref, _, _ in struct.iter_unpack("<IIQI16s", page):
+                if (ref >> 63) and not include_flat:
+                    continue
+                a = max(start, lo_id)
+                b = min(start + run, hi_id)
+                for tid in range(a, b):
+                    coords.append(tile_xy(z, tid))
+    coords.sort()
+    return coords
+
+
 def build_from_mapterhorn(source, bbox, lo, hi, out, encoder, *, step="rough",
                           hybrid_policy="balanced", jobs=4, wrap=False,
                           latitude_caps=None, sparse_zoom=None, sparse_tol=None,
-                          sparse_percentile=99.0, bounds=None, log=print):
+                          sparse_percentile=99.0, sparse_cliff_tol=None,
+                          sparse_cliff_percentile=99.9, bounds=None, log=print):
     """Build a DEMPACK2 covering z=lo..hi directly from Mapterhorn z_mh = hi - 1 tiles."""
     if not 1 <= hi <= 15 or not 0 <= lo <= hi:
         raise ValueError("expected 0 <= min-zoom <= max-zoom <= 15 and max-zoom >= 1")
@@ -590,9 +642,9 @@ def build_from_mapterhorn(source, bbox, lo, hi, out, encoder, *, step="rough",
                                     if not (rl <= cx < rr):
                                         continue
                                     c_grid = get_child(cx, cy)
-                                    up = _bilinear_upsample_quad(reduced, qx, qy)
-                                    err = float(np.percentile(np.abs(c_grid[2:258, 2:258] - up), sparse_percentile))
-                                    if err <= sparse_tol:
+                                    if _should_prune(c_grid, reduced, qx, qy, sparse_tol,
+                                                     sparse_percentile, sparse_cliff_tol,
+                                                     sparse_cliff_percentile):
                                         sparse_drop.add((cz, cx % cn if wrap else cx, cy))
             level_files[z] = (out_path, z_index)
 
@@ -688,6 +740,7 @@ def _valid_shard(path):
 def build_sharded(source, bbox, lo, hi, out, shard_dir, encoder, *, step="rough",
                   hybrid_policy="balanced", jobs=4, wrap=False, latitude_caps=None,
                   sparse_zoom=None, sparse_tol=None, sparse_percentile=99.0,
+                  sparse_cliff_tol=None, sparse_cliff_percentile=99.9,
                   shard_hi=64, log=print):
     """Build a large region in bounded-RAM resumable shards and merge into out."""
     out = Path(out)
@@ -720,7 +773,8 @@ def build_sharded(source, bbox, lo, hi, out, shard_dir, encoder, *, step="rough"
             source, bbox, lo, hi, sp, encoder, step=step, hybrid_policy=hybrid_policy,
             jobs=jobs, wrap=wrap, latitude_caps=latitude_caps,
             sparse_zoom=sparse_zoom, sparse_tol=sparse_tol,
-            sparse_percentile=sparse_percentile, bounds=part, log=None)
+            sparse_percentile=sparse_percentile, sparse_cliff_tol=sparse_cliff_tol,
+            sparse_cliff_percentile=sparse_cliff_percentile, bounds=part, log=None)
         built += 1
         done += 1
         total_pruned += pruned
@@ -740,9 +794,132 @@ def build_sharded(source, bbox, lo, hi, out, shard_dir, encoder, *, step="rough"
     return count, size, total_pruned
 
 
+def build_sparse_children(source, parent_pack, child_z, out, encoder, *, step="rough",
+                          hybrid_policy="balanced", jobs=4, wrap=False,
+                          sparse_tol=4.0, sparse_percentile=99.0,
+                          sparse_cliff_tol=None, sparse_cliff_percentile=99.9,
+                          block_size=16, log=print):
+    """Build sparse child_z tiles only inside surviving non-flat (child_z - 1) parent tiles."""
+    if not 2 <= child_z <= 15:
+        raise ValueError("expected 2 <= child_z <= 15")
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    parent_z = child_z - 1
+    z_mh = child_z - 1
+    n_mh = 1 << z_mh
+    parents = list_pack_tiles(parent_pack, parent_z, include_flat=False)
+    if not parents:
+        raise ValueError(f"{parent_pack}: no non-flat parent tiles at z{parent_z}")
+
+    # Group parents into spatial block_size x block_size cells to bound RAM and coalesce fetches.
+    blocks = {}
+    for px, py in parents:
+        blocks.setdefault((px // block_size, py // block_size), []).append((px, py))
+    ordered_blocks = sorted(blocks.items())
+
+    t0 = time.monotonic()
+    if log:
+        log(f"Parent-guided sparse z{child_z}: {len(parents):,} surviving z{parent_z} parents "
+            f"in {len(ordered_blocks)} spatial blocks")
+
+    tile_bytes = 260 * 260 * 4
+    kept_index = {}  # (child_z, cx, cy) -> slot
+    kept_steps = {}
+    pruned = 0
+
+    with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
+        scratch = Path(scratch)
+        kept_path = scratch / f"z{child_z}.f32"
+        slot = 0
+        with kept_path.open("wb") as kf:
+            for bi, ((bx, by), cell_parents) in enumerate(ordered_blocks, 1):
+                needed = set()
+                for px, py in cell_parents:
+                    for dy in (-1, 0, 1):
+                        ny = max(0, min(py + dy, n_mh - 1)) if wrap else py + dy
+                        if not (0 <= ny < n_mh):
+                            continue
+                        for dx in (-1, 0, 1):
+                            nx = (px + dx) % n_mh if wrap else px + dx
+                            if 0 <= nx < n_mh:
+                                needed.add((z_mh, nx, ny))
+                decoded = source.fetch_tiles(sorted(needed))
+                block_kept = 0
+                for px, py in cell_parents:
+                    if (z_mh, px, py) not in decoded:
+                        pruned += 4
+                        continue
+                    grid, gx0, gy0 = assemble_vertex_grid(
+                        decoded, z_mh, 2 * px, 2 * py, 2 * px + 2, 2 * py + 2, 6, wrap=wrap, fill=0.0)
+                    reduced = reduce_axis(reduce_axis(grid[:523, :523]).T).T
+                    for qy in (0, 1):
+                        cy = 2 * py + qy
+                        for qx in (0, 1):
+                            cx = 2 * px + qx
+                            i, j = cx * 256 - gx0 - 2, cy * 256 - gy0 - 2
+                            c_grid = np.ascontiguousarray(grid[j:j + 260, i:i + 260], dtype="<f4")
+                            if _should_prune(c_grid, reduced, qx, qy, sparse_tol,
+                                             sparse_percentile, sparse_cliff_tol,
+                                             sparse_cliff_percentile):
+                                pruned += 1
+                                continue
+                            xyz = (child_z, cx, cy)
+                            kf.write(c_grid.tobytes())
+                            kept_index[xyz] = slot
+                            slot += 1
+                            block_kept += 1
+                            if step in PROFILES:
+                                kept_steps[xyz] = plan_steps(c_grid, step, hybrid_policy, z=child_z)
+                decoded.clear()
+                if log and (bi == len(ordered_blocks) or bi % 10 == 0):
+                    log(f"  block {bi}/{len(ordered_blocks)}: {len(kept_index):,} kept, {pruned:,} pruned")
+
+        if not kept_index:
+            if log:
+                log(f"No z{child_z} tiles exceeded thresholds ({pruned:,} pruned); skipping {out}")
+            return 0, 0, pruned, Counter(), 0
+
+        def planned_records():
+            with kept_path.open("rb") as kf:
+                for xyz, s in kept_index.items():
+                    kf.seek(s * tile_bytes)
+                    g = np.frombuffer(kf.read(tile_bytes), "<f4").reshape(260, 260)
+                    if step in PROFILES:
+                        g = common_edges(g, xyz, kept_steps, wrap=wrap)
+                        st = kept_steps[xyz]
+                    else:
+                        st = np.array([[step]])
+                    yield xyz, g, st
+
+        counts = Counter()
+        count = split = 0
+
+        def blobs():
+            nonlocal count, split
+            for xyz, blob, st in encoded_tiles(encoder, jobs, planned_records()):
+                count += 1
+                split += blob[1] == 0x44
+                counts.update(st.flat)
+                yield tile_id(*xyz), blob
+
+        tmp = scratch / out.name
+        with tmp.open("wb") as target:
+            write_archive(target, blobs(), child_z, child_z, scratch=scratch)
+            size = target.tell()
+        tmp.replace(out)
+
+    elapsed = time.monotonic() - t0
+    if log:
+        log(f"{out}: z{child_z}, {count:,} tiles (pruned {pruned:,}), "
+            f"{size:,} bytes ({size / (1 << 20):.1f} MiB) in {elapsed:.1f}s")
+    return count, size, pruned, counts, split
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("W", "S", "E", "N"))
+    parser.add_argument("--bbox", nargs=4, type=float, metavar=("W", "S", "E", "N"))
+    parser.add_argument("--parent-pack", type=Path,
+                        help="existing DEMPACK2 with surviving (max-zoom - 1) tiles for parent-guided sparse build")
     parser.add_argument("--min-zoom", type=int, default=6)
     parser.add_argument("--max-zoom", type=int, default=13)
     parser.add_argument("--out", type=Path, required=True)
@@ -761,9 +938,13 @@ def main():
     parser.add_argument("--sparse-zoom", type=int,
                         help="prune tiles at zoom >= N when parent tile predicts them within --sparse-tol")
     parser.add_argument("--sparse-tol", type=float,
-                        help="percentile error threshold in metres for --sparse-zoom pruning")
+                        help="percentile error threshold in metres for sparse pruning")
     parser.add_argument("--sparse-percentile", type=float, default=99.0,
                         help="error percentile used by --sparse-tol (default: 99.0)")
+    parser.add_argument("--sparse-cliff-tol", type=float,
+                        help="optional narrow-cliff error threshold (e.g. p99.9) so sea cliffs & gorges are kept")
+    parser.add_argument("--sparse-cliff-percentile", type=float, default=99.9,
+                        help="error percentile used by --sparse-cliff-tol (default: 99.9)")
     parser.add_argument("--shard-dir", type=Path,
                         help="build in bounded-RAM resumable shards here and merge into --out")
     parser.add_argument("--shard-size", type=int, default=64,
@@ -771,8 +952,14 @@ def main():
     args = parser.parse_args()
     if args.hybrid_policy and args.step not in HYBRIDS:
         parser.error("--hybrid-policy requires --step hybrid or hybrid2")
-    if (args.sparse_zoom is None) != (args.sparse_tol is None):
-        parser.error("--sparse-zoom and --sparse-tol must be supplied together")
+    if args.parent_pack:
+        if args.sparse_tol is None:
+            parser.error("--parent-pack requires --sparse-tol")
+    else:
+        if not args.bbox:
+            parser.error("expected --bbox W S E N (or --parent-pack PATH)")
+        if (args.sparse_zoom is None) != (args.sparse_tol is None):
+            parser.error("--sparse-zoom and --sparse-tol must be supplied together")
 
     target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).parent / "target"))
     encoder = target / "release" / "dem"
@@ -783,20 +970,28 @@ def main():
         args.base_url, cache_dir=args.cache_dir,
         download_jobs=args.download_jobs, retries=args.retries)
     caps = LATITUDE_CAPS if args.latitude_caps else None
-    if args.shard_dir:
+    policy = args.hybrid_policy or "balanced"
+    if args.parent_pack:
+        build_sparse_children(
+            src, args.parent_pack, args.max_zoom, args.out, encoder,
+            step=args.step, hybrid_policy=policy, jobs=args.jobs, wrap=args.wrap,
+            sparse_tol=args.sparse_tol, sparse_percentile=args.sparse_percentile,
+            sparse_cliff_tol=args.sparse_cliff_tol,
+            sparse_cliff_percentile=args.sparse_cliff_percentile)
+    elif args.shard_dir:
         build_sharded(
             src, tuple(args.bbox), args.min_zoom, args.max_zoom, args.out, args.shard_dir, encoder,
-            step=args.step, hybrid_policy=args.hybrid_policy or "balanced",
-            jobs=args.jobs, wrap=args.wrap, latitude_caps=caps,
-            sparse_zoom=args.sparse_zoom, sparse_tol=args.sparse_tol,
-            sparse_percentile=args.sparse_percentile, shard_hi=args.shard_size)
+            step=args.step, hybrid_policy=policy, jobs=args.jobs, wrap=args.wrap,
+            latitude_caps=caps, sparse_zoom=args.sparse_zoom, sparse_tol=args.sparse_tol,
+            sparse_percentile=args.sparse_percentile, sparse_cliff_tol=args.sparse_cliff_tol,
+            sparse_cliff_percentile=args.sparse_cliff_percentile, shard_hi=args.shard_size)
     else:
         build_from_mapterhorn(
             src, tuple(args.bbox), args.min_zoom, args.max_zoom, args.out, encoder,
-            step=args.step, hybrid_policy=args.hybrid_policy or "balanced",
-            jobs=args.jobs, wrap=args.wrap, latitude_caps=caps,
-            sparse_zoom=args.sparse_zoom, sparse_tol=args.sparse_tol,
-            sparse_percentile=args.sparse_percentile)
+            step=args.step, hybrid_policy=policy, jobs=args.jobs, wrap=args.wrap,
+            latitude_caps=caps, sparse_zoom=args.sparse_zoom, sparse_tol=args.sparse_tol,
+            sparse_percentile=args.sparse_percentile, sparse_cliff_tol=args.sparse_cliff_tol,
+            sparse_cliff_percentile=args.sparse_cliff_percentile)
 
 
 if __name__ == "__main__":
