@@ -59,7 +59,8 @@ pub fn build(graph: &Graph, cfg: &OrderConfig) -> (Cch<'static>, BuildTimes) {
     trim();
     crate::memtrace("order trimmed");
     let t2 = Instant::now();
-    let cch = contract::contract_owned(graph, None, None, sym, nd.order, nd.tree);
+    let cch =
+        contract::contract_owned_with_threads(graph, None, None, sym, nd.order, nd.tree, cfg.threads);
     crate::memtrace("contract");
     let t3 = Instant::now();
     (

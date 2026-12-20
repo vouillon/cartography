@@ -156,6 +156,10 @@ pub fn nested_dissection_two_level(
     let mut leaf_results: Vec<Option<NestedDissection>> = (0..k_leaves).map(|_| None).collect();
     let results_mu = std::sync::Mutex::new(&mut leaf_results);
     let next_job = AtomicUsize::new(0);
+    // Track how many regions are still in-flight or queued so tail regions
+    // (when fewer than `conc` remain) scale up to use all available threads
+    // instead of leaving half the machine idle.
+    let active_regions = AtomicUsize::new(0);
 
     std::thread::scope(|s| {
         for _ in 0..conc {
@@ -165,9 +169,15 @@ pub fn nested_dissection_two_level(
                     if idx >= k_leaves {
                         break;
                     }
+                    let cur_active = active_regions.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+                    let rem_total = (k_leaves - idx).max(cur_active);
+                    let eff_conc = rem_total.min(conc).max(1);
+                    let mut job_cfg = sub_cfg.clone();
+                    job_cfg.threads = (threads / eff_conc).max(sub_threads).min(threads);
                     let leaf_id = job_order[idx];
                     let verts = &leaves[leaf_id];
-                    let nd = order_leaf_region(g, lon, lat, verts, &sub_cfg);
+                    let nd = order_leaf_region(g, lon, lat, verts, &job_cfg);
+                    active_regions.fetch_sub(1, AtomicOrdering::AcqRel);
                     results_mu.lock().unwrap()[leaf_id] = Some(nd);
                 }
             });

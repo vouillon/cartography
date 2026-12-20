@@ -193,8 +193,7 @@ impl Tree {
 
 struct Ctx<'a> {
     cfg: &'a OrderConfig,
-    x: &'a [f64],
-    y: &'a [f64],
+    xy: &'a [(f64, f64)],
 }
 
 /// Computes a nested-dissection order of `g` using node coordinates (1e-7
@@ -230,20 +229,14 @@ pub fn nested_dissection(
         lat.iter().map(|&l| l as f64).sum::<f64>() / n as f64
     };
     let k = (mean_lat * 1e-7).to_radians().cos();
-    let x: Vec<f64> = red
+    let xy: Vec<(f64, f64)> = red
         .core_nodes
         .iter()
-        .map(|&u| lon[u as usize] as f64 * k)
-        .collect();
-    let y: Vec<f64> = red
-        .core_nodes
-        .iter()
-        .map(|&u| lat[u as usize] as f64)
+        .map(|&u| (lon[u as usize] as f64 * k, lat[u as usize] as f64))
         .collect();
     let ctx = Ctx {
         cfg: &cfg,
-        x: &x,
-        y: &y,
+        xy: &xy,
     };
     let nc = red.core_count();
     let core_tree = if nc == 0 {
@@ -786,14 +779,13 @@ fn inertial_order_into(
     pairs.clear();
     pairs.reserve(n);
     for (i, &u) in p.ids.iter().enumerate() {
-        let ui = u as usize;
-        let proj = dx * unsafe { *ctx.x.get_unchecked(ui) }
-            + dy * unsafe { *ctx.y.get_unchecked(ui) };
+        let (ux, uy) = unsafe { *ctx.xy.get_unchecked(u as usize) };
+        let proj = dx * ux + dy * uy;
         pairs.push((f64_order_key(proj), i as u32));
     }
     out.clear();
     out.reserve(n);
-    if n >= 4096 {
+    if n >= 1024 {
         // Stable 11-bit LSD radix sort over the 64-bit key (6 passes max, skipping
         // constant high passes; 2048-entry count array fits in L1 cache). Since initial
         // `i` is strictly ascending `0..n`, equal keys stay in ascending `i` order.
@@ -887,7 +879,8 @@ fn inertial_flow_cut(ctx: &Ctx, p: &Part) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let mut role = vec![FREE; n];
     for (dx, dy) in dirs {
         for (i, &u) in p.ids.iter().enumerate() {
-            proj[i] = dx * ctx.x[u as usize] + dy * ctx.y[u as usize];
+            let (ux, uy) = ctx.xy[u as usize];
+            proj[i] = dx * ux + dy * uy;
         }
         for (i, v) in idx.iter_mut().enumerate() {
             *v = i as u32;

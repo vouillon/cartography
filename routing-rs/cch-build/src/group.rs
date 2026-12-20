@@ -131,13 +131,14 @@ pub fn build_group(
     crate::trim();
     crate::memtrace("order trimmed");
     let t2 = std::time::Instant::now();
-    let cch = crate::contract::contract_owned(
+    let cch = crate::contract::contract_owned_with_threads(
         g,
         Some(&keep),
         Some(&vertex),
         sym,
         nd.order,
         nd.tree,
+        cfg.threads,
     );
     crate::memtrace("contract");
     let t3 = std::time::Instant::now();

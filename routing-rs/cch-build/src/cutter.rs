@@ -31,6 +31,12 @@
 const NONE: u32 = u32::MAX;
 const FREE: u8 = 0;
 
+/// Refresh `oth` reachability lazily every `OTH_REFRESH_STRIDE` augmentations
+/// (or on `time == 1` / when `act` catches up to `oth.count`), eliminating
+/// O(flow * n) redundant full-graph re-traversals of the large side while
+/// preserving cut quality.
+const OTH_REFRESH_STRIDE: u32 = 8;
+
 // Packed 1-byte per-node state: fits all hot search & reachability flags in L3
 // (~13.5 MB for France vs ~200+ MB across separate side/reach/stamp arrays).
 const SIDE_MASK: u8 = 0b0000_0011; // 0 = FREE, 1 = term 1, 2 = term 2
@@ -475,18 +481,24 @@ impl<'g> FlowCutter<'g> {
                     let mut pushed = false;
                     let mut sink_t: Option<u32> = None;
                     if edge_i < e && (e - b) <= 8 {
-                        // Guided selection on low-degree vertices: check for an
-                        // immediate sink, else pick the unvisited neighbour
-                        // closest to the sink side.
+                        // Guided selection on low-degree vertices: scan only from
+                        // `edge_i..e` (skipping already-exhausted prefix), check for
+                        // an immediate sink, else pick the unvisited neighbour closest
+                        // to the sink side. When only 1 candidate remains, advance
+                        // `edge_i = e` immediately to avoid re-scanning on backtrack.
                         let mut best_w = 0u32;
+                        let mut best_i = e;
                         let mut best_key = 0u32;
+                        let mut first_unvis = e;
                         let mut cands = 0u32;
-                        for i in b..e {
+                        for i in edge_i..e {
                             let w = unsafe { *head.add(i as usize) };
                             let fw = unsafe { *flags.add(w as usize) };
                             if (fw & in_reject) == 0 {
                                 if cands == 0 {
                                     best_w = w;
+                                    best_i = i;
+                                    first_unvis = i;
                                     cands = 1;
                                 } else {
                                     if cands == 1 {
@@ -497,6 +509,7 @@ impl<'g> FlowCutter<'g> {
                                     if k > best_key {
                                         best_key = k;
                                         best_w = w;
+                                        best_i = i;
                                     }
                                     cands += 1;
                                 }
@@ -507,6 +520,16 @@ impl<'g> FlowCutter<'g> {
                         }
                         if sink_t.is_none() {
                             if cands > 0 {
+                                let next_edge_i = if cands == 1 {
+                                    e
+                                } else if best_i == first_unvis {
+                                    first_unvis + 1
+                                } else {
+                                    first_unvis
+                                };
+                                unsafe {
+                                    self.dfs_stack.last_mut().unwrap_unchecked().1 = next_edge_i;
+                                }
                                 let w = best_w;
                                 let wi = w as usize;
                                 let fw = unsafe { *flags.add(wi) };
@@ -522,7 +545,11 @@ impl<'g> FlowCutter<'g> {
                                     } else {
                                         unsafe { *flags.add(wi) = fw | VIS_IN };
                                         self.visited.push(w << 1);
-                                        pushed = true; // Re-scan v for remaining candidates.
+                                        if cands > 1 {
+                                            pushed = true;
+                                        } else {
+                                            edge_i = e;
+                                        }
                                     }
                                 } else {
                                     unsafe { *flags.add(wi) = fw | VIS_IN };
@@ -539,8 +566,10 @@ impl<'g> FlowCutter<'g> {
                                     } else if (ff & SIDE_MASK) == oth_term {
                                         self.dfs_stack.push((w << 1, u32::MAX));
                                         sink_t = Some((f << 1) | 1);
+                                    } else if cands > 1 {
+                                        pushed = true;
                                     } else {
-                                        pushed = true; // Re-scan v for remaining candidates.
+                                        edge_i = e;
                                     }
                                 }
                             } else {
@@ -658,6 +687,9 @@ impl<'g> FlowCutter<'g> {
                 self.commit();
                 return;
             }
+            if single_start && self.try_extend_reachability_from(starts[0]) {
+                return;
+            }
         }
     }
 
@@ -764,6 +796,137 @@ impl<'g> FlowCutter<'g> {
         self.stats[1] += states;
     }
 
+    /// Attempts to extend the active side's reachable set from `x` assuming no
+    /// augmenting path exists (fast zero-VIS, zero-pos pass). If an `oth`
+    /// terminal is encountered, rolls back all reachability modifications cleanly
+    /// and returns `false` so the caller can run `saturate_from(&[x])`.
+    fn try_extend_reachability_from(&mut self, x: u32) -> bool {
+        let ri = self.act.ri_bit;
+        let ro = self.act.ro_bit;
+        let oth_term = self.oth.term;
+        let in_mask = SIDE_MASK | ri;
+        let out_mask = SIDE_MASK | ro;
+        let flags = self.flags.as_mut_ptr();
+        let first_out = self.g.first_out.as_ptr();
+        let head = self.g.head.as_ptr();
+        let flow_in = self.flow_in.as_ptr();
+        let saved_reached_len = self.act.reached.len();
+        let saved_count = self.act.count;
+        self.queue.clear();
+        self.queue.push(x);
+        self.visited.clear(); // tracks pre-existing frontier vertices whose `ro` was set
+        let mut states = 0u64;
+        let mut hit_sink = false;
+        'outer: while let Some(v) = self.queue.pop() {
+            states += 1;
+            let vi = v as usize;
+            let b = unsafe { *first_out.add(vi) } as usize;
+            let e = unsafe { *first_out.add(vi + 1) } as usize;
+            for i in b..e {
+                let w = unsafe { *head.add(i) };
+                let wi = w as usize;
+                let fw = unsafe { *flags.add(wi) };
+                if (fw & SIDE_MASK) == oth_term {
+                    hit_sink = true;
+                    break 'outer;
+                }
+                if (fw & in_mask) == 0 {
+                    states += 1;
+                    let f = unsafe { *flow_in.add(wi) };
+                    if f == NONE {
+                        if (fw & ro) == 0 {
+                            self.act.reached.push(w);
+                            unsafe {
+                                *flags.add(wi) = fw | ri | ro;
+                            }
+                            self.act.count += 1;
+                            self.queue.push(w);
+                        } else {
+                            unsafe {
+                                *flags.add(wi) = fw | ri;
+                            }
+                        }
+                    } else {
+                        if (fw & ro) == 0 {
+                            self.act.reached.push(w);
+                        }
+                        unsafe {
+                            *flags.add(wi) = fw | ri;
+                        }
+                        let fi = f as usize;
+                        let ff = unsafe { *flags.add(fi) };
+                        if (ff & SIDE_MASK) == oth_term {
+                            hit_sink = true;
+                            break 'outer;
+                        }
+                        if (ff & out_mask) == 0 {
+                            if (ff & ri) == 0 {
+                                self.act.reached.push(f);
+                            } else {
+                                self.visited.push(f);
+                            }
+                            unsafe {
+                                *flags.add(fi) = ff | ro;
+                            }
+                            self.act.count += 1;
+                            self.queue.push(f);
+                        }
+                    }
+                }
+            }
+            let fv = unsafe { *flags.add(vi) };
+            if (fv & in_mask) == 0 {
+                let f = unsafe { *flow_in.add(vi) };
+                if f != NONE {
+                    states += 1;
+                    unsafe {
+                        *flags.add(vi) = fv | ri;
+                    }
+                    let fi = f as usize;
+                    let ff = unsafe { *flags.add(fi) };
+                    if (ff & SIDE_MASK) == oth_term {
+                        hit_sink = true;
+                        break 'outer;
+                    }
+                    if (ff & out_mask) == 0 {
+                        if (ff & ri) == 0 {
+                            self.act.reached.push(f);
+                        } else {
+                            self.visited.push(f);
+                        }
+                        unsafe {
+                            *flags.add(fi) = ff | ro;
+                        }
+                        self.act.count += 1;
+                        self.queue.push(f);
+                    }
+                }
+            }
+        }
+        self.stats[0] += 1;
+        self.stats[1] += states;
+        if hit_sink {
+            let clear_both = !(ri | ro);
+            let clear_ro = !ro;
+            for i in saved_reached_len..self.act.reached.len() {
+                let u = unsafe { *self.act.reached.get_unchecked(i) } as usize;
+                unsafe {
+                    *flags.add(u) &= clear_both;
+                }
+            }
+            for &u in &self.visited {
+                unsafe {
+                    *flags.add(u as usize) &= clear_ro;
+                }
+            }
+            self.act.reached.truncate(saved_reached_len);
+            self.act.count = saved_count;
+            false
+        } else {
+            true
+        }
+    }
+
     /// Incrementally extends the active side's reachable set from a newly pierced
     /// non-augmenting terminal `x` (where `oth.reach_in[x] == false`, so no
     /// augmenting path can exist).
@@ -801,7 +964,11 @@ impl<'g> FlowCutter<'g> {
 
     fn refresh_active(&mut self) {
         if self.act.dirty {
-            self.saturate_from_all();
+            if self.oth.dirty {
+                self.saturate_from_all();
+            } else {
+                self.recompute_reachability_max_flow();
+            }
         }
     }
 
@@ -812,7 +979,6 @@ impl<'g> FlowCutter<'g> {
     /// Precondition: `assimilate` has just run on `act`, so `act.reached`
     /// contains exactly the unique frontier nodes (`FREE`, `ri` set, `ro` clear).
     fn pick(&mut self) -> Option<(u32, bool)> {
-        self.refresh_other();
         let oterm = self.oth.term;
         let ori = self.oth.ri_bit;
         let ari = self.act.ri_bit;
@@ -836,6 +1002,8 @@ impl<'g> FlowCutter<'g> {
                 pick = Some(c);
             }
         }
+        // Return `(node, aug_hint)` where `aug_hint` is exact when `!oth.dirty`
+        // and a stale hint when `oth.dirty`.
         pick.map(|p| (p.2, p.0))
     }
 
@@ -896,15 +1064,34 @@ impl<'g> FlowCutter<'g> {
         }
         self.act.dirty = true;
         self.oth.dirty = true;
+        let stride = if n >= 4096 { OTH_REFRESH_STRIDE } else { 1 };
+        let mut aug_since_refresh = 0u32;
         let mut best: Option<Best> = None;
         let mut time = 0u32;
         loop {
             time += 1;
             self.refresh_active();
-            self.refresh_other();
+            let oth_max = n - self.act.count - self.flow as usize;
+            let would_overshoot = best.is_none()
+                && (oth_max as f64) < min_balance * (n - self.flow as usize) as f64;
+            if self.oth.dirty
+                && (time == 1
+                    || self.act.count >= self.oth.count
+                    || would_overshoot
+                    || aug_since_refresh >= stride)
+            {
+                self.refresh_other();
+                aug_since_refresh = 0;
+            }
             // Grow the side whose reachable set is smaller.
             if self.oth.count < self.act.count {
-                self.swap_roles();
+                if self.oth.dirty {
+                    self.refresh_other();
+                    aug_since_refresh = 0;
+                }
+                if self.oth.count < self.act.count {
+                    self.swap_roles();
+                }
             }
             self.assimilate(time);
             let flow = self.flow as usize;
@@ -955,9 +1142,21 @@ impl<'g> FlowCutter<'g> {
                 self.act.count += 1;
             }
             if !may_aug {
-                self.extend_reachability_from(x);
+                if !self.oth.dirty {
+                    self.extend_reachability_from(x);
+                } else if !self.try_extend_reachability_from(x) {
+                    let flow_before = self.flow;
+                    self.saturate_from(&[x]);
+                    if self.flow > flow_before {
+                        aug_since_refresh += self.flow - flow_before;
+                    }
+                }
             } else {
+                let flow_before = self.flow;
                 self.saturate_from(&[x]);
+                if self.flow > flow_before {
+                    aug_since_refresh += self.flow - flow_before;
+                }
             }
         }
         let bb = best?;
