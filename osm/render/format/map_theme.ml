@@ -470,34 +470,53 @@ let label_zoom theme style_name min_zoom =
   | General | Dark -> min_zoom
   | Outdoor -> (
       match style_name with
-      | "poi_peak" | "poi_alpine_hut" -> Float.min min_zoom 12.5
+      | "poi_peak" | "poi_volcano" | "poi_alpine_hut" -> Float.min min_zoom 12.5
       | "poi_saddle" | "poi_viewpoint" -> Float.min min_zoom 13.
-      | "poi_waterfall" | "poi_camp_site" | "poi_rail_station" ->
+      | "poi_waterfall" | "poi_camp_site" | "poi_rail_station"
+      | "poi_aerialway_station" ->
           Float.min min_zoom 13.5
-      | "poi_shelter" | "poi_spring" | "poi_ford" | "poi_cave" ->
+      | "poi_shelter" | "poi_spring" | "poi_hot_spring" | "poi_ford"
+      | "poi_cave" | "poi_lighthouse" | "poi_ruins" | "poi_beach"
+      | "poi_marina" | "poi_caravan_site" ->
           Float.min min_zoom 14.
       | "poi_information" -> Float.min min_zoom 14.5
-      | "poi_picnic_site" -> Float.min min_zoom 15.5
-      | "poi_drinking_water" | "poi_power_tower" -> Float.min min_zoom 16.
-      | "poi_restaurant" | "poi_cafe" | "poi_fast_food" | "poi_bar"
-      | "poi_bakery" | "poi_food_shop" | "poi_supermarket" | "poi_bank"
-      | "poi_atm" | "poi_cinema" | "poi_theatre" | "poi_gallery" | "poi_artwork"
-      | "poi_car_rental" | "poi_charging_station" | "poi_fitness"
-      | "poi_barrier_bollard" ->
+      | "poi_picnic_site" | "poi_bbq" | "poi_campfire" | "poi_guidepost"
+      | "poi_info_board" | "poi_cairn" | "poi_hunting_stand"
+      | "poi_wayside_cross" | "poi_outdoor_shop" ->
+          Float.min min_zoom 15.5
+      | "poi_drinking_water" | "poi_power_tower" | "poi_barrier_stile"
+      | "poi_barrier_cattle_grid" ->
+          Float.min min_zoom 16.
+      | "poi_restaurant" | "poi_cafe" | "poi_ice_cream" | "poi_fast_food"
+      | "poi_bar" | "poi_pub" | "poi_nightclub" | "poi_bakery"
+      | "poi_convenience" | "poi_butcher" | "poi_greengrocer"
+      | "poi_alcohol_shop" | "poi_confectionery" | "poi_seafood"
+      | "poi_food_shop" | "poi_supermarket" | "poi_bookshop" | "poi_clothes"
+      | "poi_hardware" | "poi_hairdresser" | "poi_florist" | "poi_optician"
+      | "poi_laundry" | "poi_gift" | "poi_bank" | "poi_atm" | "poi_dentist"
+      | "poi_veterinary" | "poi_cinema" | "poi_theatre" | "poi_gallery"
+      | "poi_artwork" | "poi_car_rental" | "poi_taxi" | "poi_car_repair"
+      | "poi_charging_station" | "poi_fitness" | "poi_post_box"
+      | "poi_recycling" | "poi_barrier_bollard" ->
           min_zoom +. 1.5
       | _ -> min_zoom)
   | Cycling -> (
       match style_name with
       | "poi_bicycle_shop" | "poi_bicycle_repair" | "poi_rail_station" ->
           Float.min min_zoom 13.5
-      | "poi_camp_site" -> Float.min min_zoom 14.
+      | "poi_camp_site" | "poi_caravan_site" -> Float.min min_zoom 14.
       | "poi_shelter" | "poi_ford" | "poi_supermarket" ->
           Float.min min_zoom 14.5
+      | "poi_guidepost" | "poi_info_board" -> Float.min min_zoom 15.5
       | "poi_bicycle_rental" | "poi_bicycle_parking" | "poi_drinking_water"
-      | "poi_bakery" | "poi_toilets" ->
+      | "poi_bakery" | "poi_convenience" | "poi_pub" | "poi_ice_cream"
+      | "poi_toilets" | "poi_barrier_cycle" | "poi_barrier_cattle_grid" ->
           Float.min min_zoom 16.
-      | "poi_fuel" | "poi_car_rental" | "poi_charging_station" | "poi_parking"
-      | "poi_bank" | "poi_cinema" | "poi_theatre" | "poi_gallery"
-      | "poi_artwork" ->
+      | "poi_fuel" | "poi_car_rental" | "poi_car_repair" | "poi_taxi"
+      | "poi_charging_station" | "poi_parking" | "poi_bank" | "poi_cinema"
+      | "poi_theatre" | "poi_gallery" | "poi_artwork" | "poi_nightclub"
+      | "poi_clothes" | "poi_hardware" | "poi_hairdresser" | "poi_florist"
+      | "poi_optician" | "poi_laundry" | "poi_gift" | "poi_bookshop"
+      | "poi_dentist" | "poi_veterinary" | "poi_post_box" | "poi_recycling" ->
           min_zoom +. 1.5
       | _ -> min_zoom)

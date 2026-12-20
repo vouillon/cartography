@@ -46,15 +46,26 @@ let categories =
     c 1 "major_theatre" brown "theatre";
     c 1 "major_library" brown "library";
     c 1 "major_gallery" brown "art-gallery";
-    c 1 "major_manor" brown "castle";
+    c 1 "major_manor" brown "manor";
     c 1 "major_tower" grey "tower";
-    c 1 "major_memorial" brown "monument";
+    c 1 "major_memorial" brown "memorial";
     c 1 "attraction" brown "attraction";
     c 1 "stadium" leisure "stadium";
     c 1 "peak" landform "mountain";
     c 1 "viewpoint" ~unnamed:true brown "viewpoint";
     c 1 "townhall" brown "town-hall";
     c 1 "monument" brown "monument";
+    c 1 "volcano" landform "volcano";
+    c 1 "lighthouse" ~unnamed:true brown "lighthouse";
+    c 1 "ruins" brown "ruins";
+    c 1 "archaeological_site" brown "archaeological-site";
+    c 1 "zoo" leisure "zoo";
+    c 1 "aquarium" leisure "aquarium";
+    c 1 "theme_park" leisure "amusement-park";
+    c 1 "observatory" brown "telescope";
+    c 1 "beach" landform "beach";
+    c 1 "marina" water "harbor";
+    c 1 "aerialway_station" transport "aerialway";
     c 2 "subway_station" transport "rail-metro";
     c 2 "tram_stop" transport "rail-light";
     c 2 "bus_station" transport "bus";
@@ -64,7 +75,7 @@ let categories =
     c 2 "library" brown "library";
     c 2 "place_of_worship" grey "place-of-worship";
     c 2 "gallery" brown "art-gallery";
-    c 2 "manor" brown "castle";
+    c 2 "manor" brown "manor";
     c 2 "tower" grey "tower";
     c 2 "school" brown "school";
     c 2 "pharmacy" health "pharmacy";
@@ -76,30 +87,67 @@ let categories =
     c 2 "hotel" transport "lodging";
     c 2 "sports_centre" leisure "pitch";
     c 2 "civic" brown "town-hall";
-    c 2 "subway_entrance" transport "rail-metro";
-    c 2 "memorial" brown "monument";
+    c 2 "subway_entrance" ~icon_px:11.5 transport "entrance";
+    c 2 "memorial" brown "memorial";
     c 2 "fuel" brown "fuel";
     c 2 "bicycle_shop" shop "bicycle";
-    c 2 "bicycle_repair" ~unnamed:true ~icon_px:12. transport "bicycle";
+    c 2 "bicycle_repair" ~unnamed:true ~icon_px:12. transport "bicycle-repair";
     c 2 "alpine_hut" transport "alpine-hut";
     c 2 "camp_site" transport "campsite";
     c 2 "parking" ~unnamed:true ~icon_px:12. transport "parking";
     c 2 "information" ~unnamed:true brown "information";
     c 2 "saddle" landform "saddle";
     c 2 "waterfall" water "waterfall";
-    c 2 "spring" ~unnamed:true ~icon_px:12. water "water";
-    c 2 "ford" ~unnamed:true ~icon_px:11.5 water "water";
+    c 2 "spring" ~unnamed:true ~icon_px:11.5 water "spring";
+    c 2 "ford" ~unnamed:true ~icon_px:12. water "ford";
     c 2 "cave" ~unnamed:true landform "cave";
     c 2 "shelter" ~unnamed:true ~icon_px:12. brown "shelter";
+    c 2 "worship_christian" grey "religious-christian";
+    c 2 "worship_muslim" grey "religious-muslim";
+    c 2 "worship_jewish" grey "religious-jewish";
+    c 2 "worship_buddhist" grey "religious-buddhist";
+    c 2 "water_tower" ~unnamed:true ~icon_px:12. grey "water-tower";
+    c 2 "windmill" ~unnamed:true brown "windmill";
+    c 2 "watermill" brown "watermill";
+    c 2 "golf" leisure "golf";
+    c 2 "swimming" water "swimming";
+    c 2 "courthouse" brown "courthouse";
+    c 2 "embassy" brown "embassy";
+    c 2 "prison" brown "prison";
+    c 2 "wayside_cross" ~unnamed:true ~icon_px:11.5 brown "wayside-cross";
+    c 2 "caravan_site" ~unnamed:true transport "caravan-site";
+    c 2 "hot_spring" ~unnamed:true water "hot-spring";
+    c 2 "slipway" ~unnamed:true ~icon_px:12. water "slipway";
     c 3 "restaurant" food "restaurant";
     c 3 "cafe" food "cafe";
+    c 3 "ice_cream" food "ice-cream";
     c 3 "fast_food" food "fast-food";
     c 3 "bar" food "bar";
+    c 3 "pub" food "beer";
+    c 3 "nightclub" food "nightclub";
     c 3 "bakery" shop "bakery";
+    c 3 "convenience" shop "convenience";
+    c 3 "butcher" shop "butcher";
+    c 3 "greengrocer" shop "greengrocer";
+    c 3 "alcohol_shop" shop "alcohol-shop";
+    c 3 "confectionery" shop "confectionery";
+    c 3 "seafood" shop "seafood";
     c 3 "food_shop" shop "shop";
+    c 3 "bookshop" shop "bookshop";
+    c 3 "outdoor_shop" shop "outdoor-shop";
+    c 3 "sports_shop" shop "sports-shop";
+    c 3 "clothes" shop "clothing-store";
+    c 3 "hardware" shop "hardware";
+    c 3 "hairdresser" shop "hairdresser";
+    c 3 "florist" shop "florist";
+    c 3 "optician" shop "optician";
+    c 3 "laundry" shop "laundry";
+    c 3 "gift" shop "gift";
     c 3 "bank" brown "bank";
     c 3 "atm" ~unnamed:true ~icon_px:12. brown "atm";
     c 3 "doctor" health "doctor";
+    c 3 "dentist" health "dentist";
+    c 3 "veterinary" health "veterinary";
     c 3 "bus_stop" ~icon_px:11.5 transport "bus";
     c 3 "toilets" ~unnamed:true ~icon_px:12. brown "toilet";
     c 3 "drinking_water" ~unnamed:true ~icon_px:12. transport "drinking-water";
@@ -108,13 +156,29 @@ let categories =
     c 3 "bicycle_parking" ~unnamed:true ~icon_px:11.5 transport
       "bicycle-parking";
     c 3 "car_rental" transport "car-rental";
+    c 3 "taxi" ~unnamed:true ~icon_px:12. transport "taxi";
+    c 3 "car_repair" brown "car-repair";
     c 3 "charging_station" ~unnamed:true ~icon_px:12. transport
       "charging-station";
-    c 3 "holiday_rental" transport "lodging";
-    c 3 "fitness" leisure "pitch";
-    c 3 "artwork" brown "art-gallery";
-    c 3 "picnic_site" ~unnamed:true ~icon_px:12. leisure "campsite";
+    c 3 "holiday_rental" transport "chalet";
+    c 3 "fitness" leisure "fitness-centre";
+    c 3 "artwork" brown "artwork";
+    c 3 "picnic_site" ~unnamed:true ~icon_px:12. leisure "picnic-site";
+    c 3 "bbq" ~unnamed:true ~icon_px:12. leisure "bbq";
+    c 3 "campfire" ~unnamed:true ~icon_px:12. leisure "campfire";
+    c 3 "playground" ~unnamed:true ~icon_px:12. leisure "playground";
+    c 3 "fountain" ~unnamed:true ~icon_px:11.5 water "fountain";
+    c 3 "guidepost" ~unnamed:true ~icon_px:11. brown "guidepost";
+    c 3 "info_board" ~unnamed:true ~icon_px:11. brown "info-board";
+    c 3 "cairn" ~unnamed:true ~icon_px:11. landform "cairn";
+    c 3 "hunting_stand" ~unnamed:true ~icon_px:11. brown "hunting-stand";
+    c 3 "post_box" ~unnamed:true ~icon_px:11. brown "post-box";
+    c 3 "recycling" ~unnamed:true ~icon_px:11.5 leisure "recycling";
     c 3 "power_tower" ~unnamed:true ~icon_px:10. grey "power-tower";
+    c 3 "barrier_lift_gate" ~unnamed:true ~icon_px:11. grey "lift-gate";
+    c 3 "barrier_stile" ~unnamed:true ~icon_px:10.5 grey "stile";
+    c 3 "barrier_cycle" ~unnamed:true ~icon_px:11. grey "cycle-barrier";
+    c 3 "barrier_cattle_grid" ~unnamed:true ~icon_px:11. grey "cattle-grid";
     c 3 "barrier_gate" ~unnamed:true ~icon_px:11. grey "gate";
     c 3 "barrier_bollard" ~unnamed:true ~icon_px:8.5 grey "bollard";
     c 3 "tree" ~unnamed:true ~icon_px:6.5 ~icon_halo_px:0.5 tree_green "tree";
@@ -141,23 +205,23 @@ let table =
       t "university" [ ("amenity", "university") ];
       t "museum" [ ("tourism", "museum") ];
       t "castle" [ ("historic", "castle") ];
-      t "attraction"
-        [
-          ("tourism", "attraction");
-          ("tourism", "theme_park");
-          ("tourism", "zoo");
-        ];
+      t "attraction" [ ("tourism", "attraction") ];
+      t "zoo" [ ("tourism", "zoo") ];
+      t "aquarium" [ ("tourism", "aquarium") ];
+      t "theme_park" [ ("tourism", "theme_park") ];
       t "stadium" [ ("leisure", "stadium") ];
-      t "peak" [ ("natural", "peak"); ("natural", "volcano") ];
+      t "peak" [ ("natural", "peak") ];
+      t "volcano" [ ("natural", "volcano") ];
       t "viewpoint" [ ("tourism", "viewpoint") ];
       t "townhall" [ ("amenity", "townhall") ];
-      t "monument"
-        [
-          ("historic", "monument");
-          ("historic", "archaeological_site");
-          ("historic", "ruins");
-          ("man_made", "lighthouse");
-        ];
+      t "monument" [ ("historic", "monument") ];
+      t "lighthouse" [ ("man_made", "lighthouse") ];
+      t "ruins" [ ("historic", "ruins") ];
+      t "archaeological_site" [ ("historic", "archaeological_site") ];
+      t "observatory" [ ("man_made", "observatory") ];
+      t "beach" [ ("natural", "beach") ];
+      t "marina" [ ("leisure", "marina") ];
+      t "aerialway_station" [ ("aerialway", "station") ];
       t "subway_entrance" [ ("railway", "subway_entrance") ];
       t "tram_stop" [ ("railway", "tram_stop") ];
       t "bus_station" [ ("amenity", "bus_station") ];
@@ -188,70 +252,75 @@ let table =
       t "place_of_worship"
         [ ("amenity", "place_of_worship"); ("historic", "church") ];
       t "fuel" [ ("amenity", "fuel") ];
-      t "civic"
-        [
-          ("amenity", "courthouse");
-          ("amenity", "community_centre");
-          ("amenity", "prison");
-          ("amenity", "embassy");
-          ("office", "diplomatic");
-        ];
+      t "civic" [ ("amenity", "community_centre") ];
+      t "courthouse" [ ("amenity", "courthouse") ];
+      t "embassy" [ ("amenity", "embassy"); ("office", "diplomatic") ];
+      t "prison" [ ("amenity", "prison") ];
       t "alpine_hut"
         [ ("tourism", "alpine_hut"); ("tourism", "wilderness_hut") ];
-      t "camp_site" [ ("tourism", "camp_site"); ("tourism", "caravan_site") ];
-      t "sports_centre"
-        [
-          ("leisure", "sports_centre");
-          ("leisure", "water_park");
-          ("leisure", "golf_course");
-          ("leisure", "swimming_pool");
-        ];
+      t "camp_site" [ ("tourism", "camp_site") ];
+      t "caravan_site" [ ("tourism", "caravan_site") ];
+      t "sports_centre" [ ("leisure", "sports_centre") ];
+      t "golf" [ ("leisure", "golf_course") ];
+      t "swimming" [ ("leisure", "swimming_pool"); ("leisure", "water_park") ];
       t "parking" [ ("amenity", "parking") ];
       t "information" [ ("tourism", "information") ];
       t "gallery" [ ("tourism", "gallery") ];
       t "manor" [ ("historic", "manor") ];
-      t "memorial"
-        [
-          ("historic", "memorial");
-          ("historic", "wayside_cross");
-          ("historic", "wayside_shrine");
-        ];
-      t "tower"
-        [
-          ("man_made", "tower");
-          ("man_made", "water_tower");
-          ("man_made", "windmill");
-          ("man_made", "watermill");
-        ];
+      t "memorial" [ ("historic", "memorial"); ("historic", "wayside_shrine") ];
+      t "wayside_cross" [ ("historic", "wayside_cross") ];
+      t "tower" [ ("man_made", "tower") ];
+      t "water_tower" [ ("man_made", "water_tower") ];
+      t "windmill" [ ("man_made", "windmill") ];
+      t "watermill" [ ("man_made", "watermill") ];
       t "saddle" [ ("natural", "saddle"); ("mountain_pass", "yes") ];
       t "waterfall" [ ("natural", "waterfall"); ("waterway", "waterfall") ];
+      t "hot_spring" [ ("natural", "hot_spring") ];
       t "spring" [ ("natural", "spring") ];
       t "ford"
         [ ("ford", "yes"); ("ford", "stepping_stones"); ("highway", "ford") ];
       t "cave" [ ("natural", "cave_entrance") ];
       t "picnic_site" [ ("tourism", "picnic_site") ];
+      t "bbq" [ ("amenity", "bbq") ];
+      t "campfire" [ ("leisure", "firepit") ];
+      t "playground" [ ("leisure", "playground") ];
+      t "fountain" [ ("amenity", "fountain") ];
+      t "cairn" [ ("man_made", "cairn") ];
+      t "hunting_stand" [ ("amenity", "hunting_stand") ];
+      t "post_box" [ ("amenity", "post_box") ];
+      t "recycling" [ ("amenity", "recycling") ];
+      t "slipway" [ ("leisure", "slipway") ];
       t "shelter" [ ("amenity", "shelter") ];
       t "restaurant" [ ("amenity", "restaurant") ];
-      t "cafe" [ ("amenity", "cafe"); ("amenity", "ice_cream") ];
+      t "cafe" [ ("amenity", "cafe") ];
+      t "ice_cream" [ ("amenity", "ice_cream") ];
       t "fast_food" [ ("amenity", "fast_food") ];
-      t "bar"
-        [
-          ("amenity", "bar");
-          ("amenity", "pub");
-          ("amenity", "biergarten");
-          ("amenity", "nightclub");
-        ];
+      t "bar" [ ("amenity", "bar") ];
+      t "pub" [ ("amenity", "pub"); ("amenity", "biergarten") ];
+      t "nightclub" [ ("amenity", "nightclub") ];
       t "bakery" [ ("shop", "bakery"); ("shop", "pastry") ];
+      t "convenience" [ ("shop", "convenience") ];
+      t "butcher" [ ("shop", "butcher") ];
+      t "greengrocer" [ ("shop", "greengrocer") ];
+      t "alcohol_shop" [ ("shop", "alcohol"); ("shop", "wine") ];
+      t "confectionery" [ ("shop", "confectionery"); ("shop", "chocolate") ];
+      t "seafood" [ ("shop", "seafood") ];
+      t "bookshop" [ ("shop", "books") ];
+      t "outdoor_shop" [ ("shop", "outdoor") ];
+      t "sports_shop" [ ("shop", "sports") ];
+      t "clothes" [ ("shop", "clothes"); ("shop", "shoes") ];
+      t "hardware" [ ("shop", "hardware"); ("shop", "doityourself") ];
+      t "hairdresser" [ ("shop", "hairdresser") ];
+      t "florist" [ ("shop", "florist"); ("shop", "garden_centre") ];
+      t "optician" [ ("shop", "optician") ];
+      t "laundry" [ ("shop", "laundry"); ("shop", "dry_cleaning") ];
+      t "gift" [ ("shop", "gift"); ("shop", "souvenir") ];
       t "bicycle_shop" [ ("shop", "bicycle") ];
       t "bank" [ ("amenity", "bank"); ("amenity", "bureau_de_change") ];
       t "atm" [ ("amenity", "atm") ];
-      t "doctor"
-        [
-          ("amenity", "doctors");
-          ("healthcare", "doctor");
-          ("amenity", "dentist");
-          ("amenity", "veterinary");
-        ];
+      t "doctor" [ ("amenity", "doctors"); ("healthcare", "doctor") ];
+      t "dentist" [ ("amenity", "dentist"); ("healthcare", "dentist") ];
+      t "veterinary" [ ("amenity", "veterinary") ];
       t "bus_stop" [ ("highway", "bus_stop") ];
       t "toilets" [ ("amenity", "toilets") ];
       t "drinking_water" [ ("amenity", "drinking_water") ];
@@ -259,40 +328,35 @@ let table =
       t "bicycle_rental" [ ("amenity", "bicycle_rental") ];
       t "bicycle_parking" [ ("amenity", "bicycle_parking") ];
       t "bicycle_repair" [ ("amenity", "bicycle_repair_station") ];
-      t "car_rental" [ ("amenity", "car_rental"); ("amenity", "taxi") ];
+      t "car_rental" [ ("amenity", "car_rental") ];
+      t "taxi" [ ("amenity", "taxi") ];
+      t "car_repair" [ ("shop", "car_repair"); ("amenity", "car_wash") ];
       t "charging_station" [ ("amenity", "charging_station") ];
       t "holiday_rental" [ ("tourism", "apartment"); ("tourism", "chalet") ];
       t "fitness" [ ("leisure", "fitness_centre") ];
       t "artwork" [ ("tourism", "artwork") ];
       t "power_tower" [ ("power", "tower") ];
+      t "barrier_lift_gate" [ ("barrier", "lift_gate") ];
+      t "barrier_stile" [ ("barrier", "stile") ];
+      t "barrier_cycle" [ ("barrier", "cycle_barrier") ];
+      t "barrier_cattle_grid" [ ("barrier", "cattle_grid") ];
       t "barrier_gate"
         [
           ("barrier", "gate");
-          ("barrier", "lift_gate");
           ("barrier", "swing_gate");
           ("barrier", "kissing_gate");
-          ("barrier", "stile");
         ];
       t "barrier_bollard" [ ("barrier", "bollard") ];
       t "tree" [ ("natural", "tree") ];
     ]
   |> List.map (fun (k, v, cat) -> (k, v, index cat))
 
-(* Shops of food sold to take away, in the category food_shop (any other shop is not a
-   point of interest in this milestone). *)
+(* Remaining food shops sold to take away without a dedicated icon. *)
 let food_shops =
   [
-    "butcher";
-    "convenience";
-    "greengrocer";
     "deli";
     "cheese";
-    "seafood";
-    "alcohol";
-    "wine";
     "beverages";
-    "chocolate";
-    "confectionery";
     "frozen_food";
     "coffee";
     "tea";
@@ -303,11 +367,19 @@ let food_shops =
 
 let food_shop = index "food_shop"
 let information = index "information"
+let guidepost = index "guidepost"
+let info_board = index "info_board"
 let parking = index "parking"
-let sports_centre = index "sports_centre"
+let swimming = index "swimming"
 let rail_station = index "rail_station"
 let subway_station = index "subway_station"
+let place_of_worship = index "place_of_worship"
+let worship_christian = index "worship_christian"
+let worship_muslim = index "worship_muslim"
+let worship_jewish = index "worship_jewish"
+let worship_buddhist = index "worship_buddhist"
 let peak = index "peak"
+let volcano = index "volcano"
 let saddle = index "saddle"
 let toilets = index "toilets"
 let drinking_water = index "drinking_water"
@@ -315,6 +387,14 @@ let charging_station = index "charging_station"
 let shelter = index "shelter"
 let bicycle_parking = index "bicycle_parking"
 let bicycle_repair = index "bicycle_repair"
+let bbq = index "bbq"
+let campfire = index "campfire"
+let playground = index "playground"
+let fountain = index "fountain"
+let recycling = index "recycling"
+let slipway = index "slipway"
+let caravan_site = index "caravan_site"
+let hot_spring = index "hot_spring"
 let attraction = index "attraction"
 
 (* The category of group 1 standing for a category that is also an attraction. *)
@@ -331,11 +411,18 @@ let promoted =
       "tower";
       "memorial";
     ];
+  let major_worship = index "major_place_of_worship" in
+  List.iter
+    (fun c -> t.(c) <- major_worship)
+    [ worship_christian; worship_muslim; worship_jewish; worship_buddhist ];
   t
 
 let private_filtered cat =
   cat = toilets || cat = drinking_water || cat = charging_station
   || cat = shelter || cat = bicycle_parking || cat = bicycle_repair
+  || cat = swimming || cat = bbq || cat = campfire || cat = playground
+  || cat = fountain || cat = recycling || cat = slipway || cat = caravan_site
+  || cat = hot_spring
 
 module Str_pair_tbl = Hashtbl.Make (struct
   type t = string * string
@@ -380,14 +467,18 @@ let classify ~named tags =
       let cat =
         match Str_pair_tbl.find_opt by_pair (k, v) with
         | Some cat when cat = information -> (
-            (* Boards, guideposts and maps are street furniture. *)
             match assoc "information" tags with
             | Some ("office" | "visitor_centre") -> cat
+            | Some "guidepost" -> guidepost
+            | Some ("board" | "map") -> info_board
             | _ -> -1)
-        | Some cat
-          when cat = sports_centre && String.equal k "leisure"
-               && String.equal v "swimming_pool" ->
-            if not_public tags then -1 else cat
+        | Some cat when cat = place_of_worship -> (
+            match assoc "religion" tags with
+            | Some "christian" -> worship_christian
+            | Some "muslim" -> worship_muslim
+            | Some "jewish" -> worship_jewish
+            | Some "buddhist" -> worship_buddhist
+            | _ -> cat)
         | Some cat when cat = rail_station -> (
             match assoc "station" tags with
             | Some "subway" -> subway_station
@@ -548,7 +639,7 @@ let format_ele tags =
   | _ -> ""
 
 let label_text ~cat ~name tags =
-  if cat <> peak && cat <> saddle then name
+  if cat <> peak && cat <> volcano && cat <> saddle then name
   else
     match (name, format_ele tags) with
     | "", e -> e
