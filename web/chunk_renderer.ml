@@ -32,9 +32,9 @@ uniform vec4 u_grain0;
 uniform vec4 u_grain1;
 float hash21(vec2 p) {
   p = mod(p, 256.0);
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
 }
 float vnoise(vec2 p) {
   vec2 i = floor(p);
@@ -61,7 +61,7 @@ float paper_grain(vec2 fc) {
 
 let fill_fragment_grain =
   {|#version 300 es
-precision mediump float;
+precision highp float;
 uniform vec4 u_colour;  // premultiplied
 out vec4 o_colour;
 |}
@@ -106,7 +106,7 @@ void main() { o_colour = v_colour; }
 
 let multi_fill_fragment_grain =
   {|#version 300 es
-precision mediump float;
+precision highp float;
 flat in mediump vec4 v_colour;
 out vec4 o_colour;
 |}
@@ -1708,7 +1708,66 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                 end
               end
             done;
-            if !used_shadow && t.depth then gl##disable gl##._STENCIL_TEST_
+            if !used_shadow && t.depth then gl##disable gl##._STENCIL_TEST_;
+            (* Subtle 1 px sunlit top-left roof bevel on high-zoom buildings:
+               drawn at z_shadow (behind opaque building fills) so hardware depth
+               testing cleanly masks the interior, leaving only the top-left rim. *)
+            if cam.zoom >=. 16.2 && n_opaque > 0 then begin
+              let bf = Float.min 1. ((cam.zoom -. 16.2) /. 0.8) in
+              let bshift = 1.05 *. cam.dpr /. ppu in
+              let bcol : Map_pack.colour =
+                match t.theme with
+                | Map_theme.Dark ->
+                    { r = 0.62; g = 0.70; b = 0.84; a = 0.16 *. bf }
+                | _ -> { r = 1.0; g = 0.99; b = 0.95; a = 0.36 *. bf }
+              in
+              let used_bevel = ref false in
+              for r = first_bldg_r to n_runs - 1 do
+                let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
+                if pass_mask.(w_idx) land bit <> 0 then begin
+                  let fl, _ = runs.(r) in
+                  let l = layers.(fl) in
+                  if
+                    is_building_fill l && accept l
+                    && cam.zoom >=. l.paint.min_zoom
+                  then begin
+                    let key = (l.cls * m.buckets) + l.bucket in
+                    List.iter
+                      (fun c ->
+                        if (chunk_mask c).(w_idx) land bit <> 0 then
+                          match (c.groups.(key), c.elements) with
+                          | Some gr, Some (buf, ty, size)
+                            when gr.index_count > 0 ->
+                              let cx, cy = centre c in
+                              let bx = cx +. bshift and by = cy -. bshift in
+                              if
+                                gr.max_x >=. bx -. fill_hw
+                                && gr.min_x <=. bx +. fill_hw
+                                && gr.max_y >=. by -. fill_hh
+                                && gr.min_y <=. by +. fill_hh
+                              then begin
+                                if not !used_bevel then begin
+                                  use `Fill;
+                                  Line_program.set_colour gl t.fp.f_colour bcol;
+                                  gl##uniform1f t.fp.f_depth
+                                    (Js.float z_shadow);
+                                  used_bevel := true
+                                end;
+                                gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                                gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                                gl##uniform2f t.fp.f_centre (Js.float bx)
+                                  (Js.float by);
+                                gl##drawElements gl##._TRIANGLES gr.index_count
+                                  ty (size * gr.index_first);
+                                incr calls;
+                                triangles := !triangles + (gr.index_count / 3)
+                              end
+                          | _ -> ())
+                      chunks
+                  end
+                end
+              done
+            end
           end
         in
         for r = 0 to n_runs - 1 do

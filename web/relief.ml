@@ -188,6 +188,7 @@ type resident = {
   slot : int;
   base : float;
   step : float;
+  samples : Typed_array.uint16Array Js.t;
   anchors : Typed_array.float32Array Js.t;
   payload : Typed_array.arrayBuffer Js.t option;
 }
@@ -519,6 +520,7 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
              slot;
              base = d.base;
              step = d.step;
+             samples = d.samples;
              anchors = d.labels;
              payload = d.payload;
            })
@@ -1042,3 +1044,49 @@ let stats t ~labels =
         n (match t.state with Loaded l when visible > 0 -> l.blended | _ -> 0)
       );
     |]
+
+let elevation_at t (frame : Map_pack.frame) ~fx ~fy =
+  match t.state with
+  | Loaded l ->
+      let world = Mercator.radius *. 2. *. Float.pi in
+      let nx = ((fx +. frame.origin_x) /. world) +. 0.5
+      and ny = 0.5 -. ((fy +. frame.origin_y) /. world) in
+      if nx <. 0. || nx >=. 1. || ny <. 0. || ny >=. 1. then None
+      else
+        let lo, hi = Dem_stack.levels l.source in
+        let rec find_z z =
+          if z < lo then None
+          else
+            let n = float (1 lsl z) in
+            let gx = nx *. n and gy = ny *. n in
+            let tx = int_of_float (Float.floor gx)
+            and ty = int_of_float (Float.floor gy) in
+            match Dem_stack.find l.source z tx ty with
+            | Some idx -> (
+                match status l idx with
+                | Resident r ->
+                    let u = gx -. float tx and v = gy -. float ty in
+                    let px =
+                      Float.max 2. (Float.min 257.999 (2. +. (256. *. u)))
+                    and py =
+                      Float.max 2. (Float.min 257.999 (2. +. (256. *. v)))
+                    in
+                    let ix = int_of_float (Float.floor px)
+                    and iy = int_of_float (Float.floor py) in
+                    let fx_t = px -. float ix and fy_t = py -. float iy in
+                    let get x y =
+                      float (Typed_array.unsafe_get r.samples ((y * 260) + x))
+                    in
+                    let s00 = get ix iy
+                    and s10 = get (ix + 1) iy
+                    and s01 = get ix (iy + 1)
+                    and s11 = get (ix + 1) (iy + 1) in
+                    let s0 = s00 +. ((s10 -. s00) *. fx_t)
+                    and s1 = s01 +. ((s11 -. s01) *. fx_t) in
+                    let s = s0 +. ((s1 -. s0) *. fy_t) in
+                    Some (r.base +. (s *. r.step))
+                | _ -> find_z (z - 1))
+            | None -> find_z (z - 1)
+        in
+        find_z hi
+  | _ -> None

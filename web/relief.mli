@@ -44,3 +44,8 @@ val set_gaps : t -> (contour * float) list -> unit
 val draw : t -> Map_format.Map_pack.frame -> Camera.t -> int
 (** Draw the visible tiles, returning the number of draws. Expects premultiplied
     blending. Changes the program, VAO and texture units 0 and 1. *)
+
+val elevation_at :
+  t -> Map_format.Map_pack.frame -> fx:float -> fy:float -> float option
+(** Bilinearly interpolates the elevation in metres at map-frame coordinates
+    [(fx, fy)] from the finest resident DEM tile covering it, if available. *)

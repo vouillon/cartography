@@ -38,7 +38,8 @@ type app = {
   frame : Map_pack.frame;
   mutable background : Map_pack.colour;
   mutable theme : Map_theme.t;
-  mutable theme_buttons : (Map_theme.t * Dom_html.buttonElement Js.t) list;
+  mutable theme_auto : bool;
+  mutable theme_buttons : (Map_theme.t option * Dom_html.buttonElement Js.t) list;
   hud : Hud.t;
   info : string;
   info_url : string;
@@ -70,6 +71,8 @@ type app = {
   mutable update_scale : unit -> unit;
   mutable schedule_save : unit -> unit;
   mutable inspect_at : float * float -> bool;
+  mutable inspect_point : float * float -> unit;
+  mutable refresh_inspect : unit -> unit;
   mutable close_inspect : unit -> unit;
 }
 
@@ -273,6 +276,15 @@ let install_input app =
   and last_touch_tap = ref None
   and one_hand = ref None
   and wheel = Inertia.Wheel.classifier () in
+  let long_press_timer : Dom_html.timeout_id option ref = ref None in
+  let long_pressed = ref false in
+  let cancel_long_press () =
+    match !long_press_timer with
+    | Some id ->
+        Dom_html.window##clearTimeout id;
+        long_press_timer := None
+    | None -> ()
+  in
   let time (e : #Dom_html.event Js.t) = Js.to_float e##.timeStamp in
   let on typ f =
     ignore (Dom_html.addEventListener canvas typ (Dom_html.handler f) Js._false)
@@ -306,7 +318,9 @@ let install_input app =
           down_at := p;
           moved := 0.;
           stopped := was_moving;
+          long_pressed := false;
           pinch_end := None;
+          cancel_long_press ();
           (* Touch double-tap-and-drag one-handed zoom. *)
           one_hand :=
             if is_touch && not was_moving then
@@ -319,12 +333,29 @@ let install_input app =
               | _ -> None
             else None
         end
-        else one_hand := None;
+        else begin
+          one_hand := None;
+          cancel_long_press ()
+        end;
         (match app.route with
         | Some r when Int_tbl.length pointers = 0 ->
             dragging := Route_ui.marker_at r app.cam p
         | _ -> dragging := None);
         on_marker := Option.is_some !dragging;
+        if
+          is_touch && Int_tbl.length pointers = 0 && Option.is_none !dragging
+          && Option.is_none !one_hand && not was_moving
+        then
+          long_press_timer :=
+            Some
+              (Dom_html.window##setTimeout
+                 (Js.wrap_callback (fun () ->
+                      long_press_timer := None;
+                      if !moved <=. 8. && Int_tbl.length pointers = 1 then begin
+                        long_pressed := true;
+                        if not (app.inspect_at p) then app.inspect_point p
+                      end))
+                 (Js.float 500.));
         Int_tbl.replace pointers e##.pointerId p;
         restart (time e);
         Js._false
@@ -343,6 +374,7 @@ let install_input app =
           moved :=
             Float.max !moved
               (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
+          if !moved >. 8. then cancel_long_press ();
           (match (!dragging, app.route) with
           | Some slot, Some _ ->
               let x, y = frame_point p1 in
@@ -476,26 +508,40 @@ let install_input app =
     Js._false
   in
   let clear_pointers () =
+    cancel_long_press ();
     Int_tbl.clear pointers;
     Inertia.Velocity.clear samples;
     dragging := None;
     pinch_end := None;
     one_hand := None
   in
-  on Dom_html.Event.pointerup (release ~cancel:false);
-  on Dom_html.Event.pointercancel (release ~cancel:true);
-  on (Dom_html.Event.make "lostpointercapture") (release ~cancel:true);
+  on Dom_html.Event.pointerup (fun e ->
+      cancel_long_press ();
+      release ~cancel:false e);
+  on Dom_html.Event.pointercancel (fun e ->
+      cancel_long_press ();
+      release ~cancel:true e);
+  on (Dom_html.Event.make "lostpointercapture") (fun e ->
+      cancel_long_press ();
+      release ~cancel:true e);
+  on (Dom_html.Event.make "contextmenu") (fun e ->
+      Dom.preventDefault e;
+      cancel_long_press ();
+      let p = position app (Js.Unsafe.coerce e) in
+      if not (app.inspect_at p) then app.inspect_point p;
+      Js._false);
   on Dom_html.Event.click (fun e ->
       if
         !moved <=. 4.
         && (Js.Unsafe.coerce e)##.detail <= 1
-        && (not !on_marker) && not !stopped
+        && (not !on_marker) && (not !stopped) && not !long_pressed
       then begin
         let p = position app e in
         let fp = frame_point p in
         if app.route_map_click p fp then request app
         else if not (app.inspect_at p) then app.close_inspect ()
       end;
+      long_pressed := false;
       Js._false);
   on Dom_html.Event.dblclick (fun e ->
       Motion.finish motion;
@@ -774,11 +820,13 @@ let install_panel app r =
   meta_row##.className := Js.string "route-meta";
   let eta_el = Dom_html.createSpan document in
   let speed_el = Dom_html.createSpan document in
+  let elev_el = Dom_html.createSpan document in
   let live_badge = Dom_html.createSpan document in
   live_badge##.className := Js.string "route-badge";
   live_badge##.textContent := Js.some (Js.string "Live GPS");
   Dom.appendChild meta_row eta_el;
   Dom.appendChild meta_row speed_el;
+  Dom.appendChild meta_row elev_el;
   Dom.appendChild meta_row live_badge;
   let status_el = Dom_html.createDiv document in
   status_el##.className := Js.string "route-status";
@@ -903,6 +951,22 @@ let install_panel app r =
           else ""
         in
         speed_el##.textContent := Js.some (Js.string spd);
+        let elev_txt =
+          match app.relief with
+          | None -> ""
+          | Some rel -> (
+              match
+                Route_ui.elevation_stats r (fun ~fx ~fy ->
+                    Relief.elevation_at rel app.frame ~fx ~fy)
+              with
+              | Some (up, dn) ->
+                  Printf.sprintf "· ↑ %.0f m ↓ %.0f m" (Float.round up)
+                    (Float.round dn)
+              | None -> "")
+        in
+        elev_el##.textContent := Js.some (Js.string elev_txt);
+        elev_el##.style##.display :=
+          Js.string (if String.length elev_txt > 0 then "" else "none");
         live_badge##.style##.display :=
           Js.string (if gps_active then "" else "none");
         actions_row##.style##.display := Js.string "";
@@ -1358,6 +1422,15 @@ let bench_env app =
     map = app.info_url;
   }
 
+let system_prefers_dark () =
+  Js.to_bool
+    (Js.Unsafe.js_expr
+       "Boolean(window.matchMedia && \
+        window.matchMedia('(prefers-color-scheme: dark)').matches)")
+
+let auto_theme () =
+  if system_prefers_dark () then Map_theme.Dark else Map_theme.General
+
 let sync_theme_chrome th =
   let dark = th == Map_theme.Dark in
   document##.body##.className := Js.string (if dark then "theme-dark" else "");
@@ -1370,8 +1443,9 @@ let sync_theme_chrome th =
         (Js.string (if dark then "#1a1e24" else "#f2efe9"))
   | None -> ()
 
-let apply_theme app th =
+let apply_theme ?(auto = false) app th =
   app.theme <- th;
+  app.theme_auto <- auto;
   sync_theme_chrome th;
   (match app.scene with
   | Chunked (r, _) ->
@@ -1380,9 +1454,14 @@ let apply_theme app th =
   | Pack _ -> ());
   Option.iter (fun ll -> Label_layer.set_theme ll th) app.labels;
   List.iter
-    (fun (t, btn) ->
+    (fun (choice, btn) ->
+      let active =
+        match choice with
+        | None -> auto
+        | Some t -> (not auto) && t == th
+      in
       btn##.className :=
-        Js.string (if t == th then "style-btn active" else "style-btn"))
+        Js.string (if active then "style-btn active" else "style-btn"))
     app.theme_buttons;
   Js.Unsafe.set
     (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
@@ -1435,11 +1514,17 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
   set "setTheme"
     (f
        (Js.wrap_callback (fun name ->
-            match Map_theme.of_string (Js.to_string name) with
-            | None -> Js._false
-            | Some th ->
-                apply_theme app th;
-                Js._true)));
+            let s = String.lowercase_ascii (Js.to_string name) in
+            if String.equal s "auto" then begin
+              apply_theme ~auto:true app (auto_theme ());
+              Js._true
+            end
+            else
+              match Map_theme.of_string s with
+              | None -> Js._false
+              | Some th ->
+                  apply_theme ~auto:false app th;
+                  Js._true)));
   set "stats"
     (f
        (Js.wrap_callback (fun () ->
@@ -1936,7 +2021,11 @@ let load_saved_state url =
         | Some lon, Some lat, Some zoom
           when Float.is_finite lon && Float.is_finite lat
                && Float.is_finite zoom ->
-            Some (lon, lat, zoom, Map_theme.of_string th)
+            let th_opt =
+              if String.equal (String.lowercase_ascii th) "auto" then Some `Auto
+              else Option.map (fun t -> `Fixed t) (Map_theme.of_string th)
+            in
+            Some (lon, lat, zoom, th_opt)
         | _ -> None)
     | _ -> None
 
@@ -1954,7 +2043,7 @@ let make_saver ~enabled app =
         begin
           let v =
             Printf.sprintf "%.5f,%.5f,%.2f,%s" lon lat zoom
-              (Map_theme.to_string app.theme)
+              (if app.theme_auto then "auto" else Map_theme.to_string app.theme)
           in
           ignore
             (Js.Unsafe.fun_call
@@ -2150,6 +2239,36 @@ let install_inspect app ~toast =
             if Option.is_some !current && e##.keyCode = 27 then close ();
             Js._true))
        Js._false);
+  let format_coords_elev lat lon fx fy =
+    let base = Printf.sprintf "%.5f, %.5f" lat lon in
+    match app.relief with
+    | None -> base
+    | Some rel -> (
+        match Relief.elevation_at rel app.frame ~fx ~fy with
+        | Some h when Float.is_finite h ->
+            Printf.sprintf "%s · %.0f m" base (Float.round h)
+        | _ -> base)
+  in
+  let open_inspect ~title ~cat ~fx ~fy =
+    let lon = Mercator.lon_of_x (fx +. app.frame.origin_x)
+    and lat = Mercator.lat_of_y (fy +. app.frame.origin_y) in
+    current := Some (title, lon, lat, fx, fy);
+    title_el##.textContent := Js.some (Js.string title);
+    cat_el##.textContent := Js.some (Js.string cat);
+    coords_el##.textContent :=
+      Js.some (Js.string (format_coords_elev lat lon fx fy));
+    let rdisp = if Option.is_some app.route then "" else "none" in
+    route_to_btn##.style##.display := Js.string rdisp;
+    route_from_btn##.style##.display := Js.string rdisp;
+    sheet##.className := Js.string "open"
+  in
+  let refresh () =
+    match !current with
+    | Some (_, lon, lat, fx, fy) ->
+        coords_el##.textContent :=
+          Js.some (Js.string (format_coords_elev lat lon fx fy))
+    | None -> ()
+  in
   let inspect p =
     match app.labels with
     | None -> false
@@ -2157,23 +2276,18 @@ let install_inspect app ~toast =
         match Label_layer.pick ll app.cam p with
         | None -> false
         | Some pk ->
-            let lon = Mercator.lon_of_x (pk.x +. app.frame.origin_x)
-            and lat = Mercator.lat_of_y (pk.y +. app.frame.origin_y) in
             let title_text =
               String.map (function '\n' -> ' ' | c -> c) pk.text
             in
-            current := Some (title_text, lon, lat, pk.x, pk.y);
-            title_el##.textContent := Js.some (Js.string title_text);
-            cat_el##.textContent := Js.some (Js.string (pretty_style pk.style));
-            coords_el##.textContent :=
-              Js.some (Js.string (Printf.sprintf "%.5f, %.5f" lat lon));
-            let rdisp = if Option.is_some app.route then "" else "none" in
-            route_to_btn##.style##.display := Js.string rdisp;
-            route_from_btn##.style##.display := Js.string rdisp;
-            sheet##.className := Js.string "open";
+            open_inspect ~title:title_text ~cat:(pretty_style pk.style) ~fx:pk.x
+              ~fy:pk.y;
             true)
   in
-  (inspect, close)
+  let inspect_point p =
+    let fx, fy = Camera.of_screen app.cam p in
+    open_inspect ~title:"Dropped pin" ~cat:"Location" ~fx ~fy
+  in
+  (inspect, inspect_point, refresh, close)
 
 let make_toast () =
   let el = Dom_html.createDiv document in
@@ -2292,29 +2406,62 @@ let install_controls app =
       title##.className := Js.string "layers-title";
       title##.textContent := Js.some (Js.string "Map style");
       Dom.appendChild pop title;
+      let auto_btn =
+        let btn = Dom_html.createButton document in
+        let sw = Dom_html.createSpan document in
+        sw##.className := Js.string "style-swatch swatch-auto";
+        let lbl = Dom_html.createSpan document in
+        lbl##.textContent := Js.some (Js.string "Auto");
+        Dom.appendChild btn sw;
+        Dom.appendChild btn lbl;
+        btn##.className :=
+          Js.string (if app.theme_auto then "style-btn active" else "style-btn");
+        btn##.onclick :=
+          Dom_html.handler (fun _ ->
+              apply_theme ~auto:true app (auto_theme ());
+              Js._false);
+        Dom.appendChild pop btn;
+        (None, btn)
+      in
       let btns =
-        List.map
-          (fun th ->
-            let btn = Dom_html.createButton document in
-            let sw = Dom_html.createSpan document in
-            sw##.className :=
-              Js.string ("style-swatch swatch-" ^ Map_theme.to_string th);
-            let lbl = Dom_html.createSpan document in
-            lbl##.textContent := Js.some (Js.string (Map_theme.label th));
-            Dom.appendChild btn sw;
-            Dom.appendChild btn lbl;
-            btn##.className :=
-              Js.string
-                (if th == app.theme then "style-btn active" else "style-btn");
-            btn##.onclick :=
-              Dom_html.handler (fun _ ->
-                  apply_theme app th;
-                  Js._false);
-            Dom.appendChild pop btn;
-            (th, btn))
-          Map_theme.all
+        auto_btn
+        :: List.map
+             (fun th ->
+               let btn = Dom_html.createButton document in
+               let sw = Dom_html.createSpan document in
+               sw##.className :=
+                 Js.string ("style-swatch swatch-" ^ Map_theme.to_string th);
+               let lbl = Dom_html.createSpan document in
+               lbl##.textContent := Js.some (Js.string (Map_theme.label th));
+               Dom.appendChild btn sw;
+               Dom.appendChild btn lbl;
+               btn##.className :=
+                 Js.string
+                   (if (not app.theme_auto) && th == app.theme then
+                      "style-btn active"
+                    else "style-btn");
+               btn##.onclick :=
+                 Dom_html.handler (fun _ ->
+                     apply_theme ~auto:false app th;
+                     Js._false);
+               Dom.appendChild pop btn;
+               (Some th, btn))
+             Map_theme.all
       in
       app.theme_buttons <- btns;
+      ignore
+        (Js.Unsafe.fun_call
+           (Js.Unsafe.js_expr
+              "(function(cb){ try { var m = window.matchMedia && \
+               window.matchMedia('(prefers-color-scheme: dark)'); if (m && \
+               m.addEventListener) m.addEventListener('change', cb); } \
+               catch(e){} })")
+           [|
+             Js.Unsafe.inject
+               (Js.wrap_callback (fun _ ->
+                    if app.theme_auto then
+                      apply_theme ~auto:true app (auto_theme ())));
+           |]);
       let sep = Dom_html.createDiv document in
       sep##.className := Js.string "layers-sep";
       Dom.appendChild pop sep);
@@ -2452,9 +2599,9 @@ let install_controls app =
   Dom.appendChild bar loc_btn;
   Dom.appendChild document##.body bar
 
-let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
-    ~canvas ~(frame : Map_pack.frame) ~background ~info ~overlays ~zero_copy
-    ~routing =
+let start ?(theme = Map_theme.General) ?(theme_auto = false) ?labels ?relief hud
+    ~url ~scene ~gl ~canvas ~(frame : Map_pack.frame) ~background ~info
+    ~overlays ~zero_copy ~routing =
   let cam = Camera.create () in
   let motion =
     Motion.create cam
@@ -2486,6 +2633,7 @@ let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
       frame;
       background;
       theme;
+      theme_auto;
       theme_buttons = [];
       hud;
       info;
@@ -2517,6 +2665,8 @@ let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
       update_scale = (fun () -> ());
       schedule_save = (fun () -> ());
       inspect_at = (fun _ -> false);
+      inspect_point = ignore;
+      refresh_inspect = ignore;
       close_inspect = (fun () -> ());
     }
   in
@@ -2527,8 +2677,12 @@ let start ?(theme = Map_theme.General) ?labels ?relief hud ~url ~scene ~gl
   in
   app.schedule_save <- make_saver ~enabled:persist_enabled app;
   app.update_scale <- install_meta app;
-  let inspect_at, close_inspect = install_inspect app ~toast in
+  let inspect_at, inspect_point, refresh_inspect, close_inspect =
+    install_inspect app ~toast
+  in
   app.inspect_at <- inspect_at;
+  app.inspect_point <- inspect_point;
+  app.refresh_inspect <- refresh_inspect;
   app.close_inspect <- close_inspect;
   (match routing with
   | None -> ()
@@ -2758,14 +2912,20 @@ let start_map hud url buf ~fetch_ms ~routing =
     (not (Option.equal String.equal (param "hud") (Some "0")))
     && Option.is_none (param "bench")
   in
-  let theme =
-    match Option.bind (param "theme") Map_theme.of_string with
-    | Some th -> th
+  let theme, theme_auto =
+    match param "theme" with
+    | Some s when String.equal (String.lowercase_ascii s) "auto" ->
+        (auto_theme (), true)
+    | Some s -> (
+        match Map_theme.of_string s with
+        | Some th -> (th, false)
+        | None -> (Map_theme.General, false))
     | None when persist_enabled -> (
         match load_saved_state url with
-        | Some (_, _, _, Some th) -> th
-        | _ -> Map_theme.General)
-    | None -> Map_theme.General
+        | Some (_, _, _, Some (`Fixed th)) -> (th, false)
+        | Some (_, _, _, Some `Auto) | Some (_, _, _, None) | None ->
+            (auto_theme (), true))
+    | None -> (Map_theme.General, false)
   in
   if theme != Map_theme.General then Chunk_renderer.set_theme renderer theme;
   (* M9: [casing=0] leaves road casings out (to measure their cost). *)
@@ -2926,12 +3086,20 @@ let start_map hud url buf ~fetch_ms ~routing =
           Option.is_some labels
           && match param "contourlabels" with Some "0" -> false | _ -> true
         in
+        let on_relief_change () =
+          Option.iter
+            (fun a ->
+              a.route_sync ();
+              a.refresh_inspect ();
+              request a)
+            !app
+        in
         Some
           (Relief.create gl ~labels ~store:!Offline.store ~urls ~capacity
-             ~on_change)
+             ~on_change:on_relief_change)
   in
   let a =
-    start ~theme ?labels ?relief hud ~url
+    start ~theme ~theme_auto ?labels ?relief hud ~url
       ~scene:(Chunked (renderer, loader))
       ~gl ~canvas ~frame:m.frame ~background:(Chunk_renderer.background renderer)
       ~info ~overlays:(Chunk_renderer.overlays renderer) ~zero_copy ~routing

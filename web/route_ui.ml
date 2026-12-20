@@ -11,6 +11,8 @@ let colour r g b : Map_pack.colour =
    find the route's pixels. *)
 let route_inline = colour 138 43 226
 let route_casing = colour 60 10 90
+let route_shadow : Map_pack.colour = { r = 0.06; g = 0.02; b = 0.14; a = 0.28 }
+let route_chevron : Map_pack.colour = { r = 1.; g = 1.; b = 1.; a = 0.90 }
 let marker_outline = colour 255 255 255
 let marker_fill = [| colour 0 160 80; colour 232 56 13 |]
 let marker_radius = 7.
@@ -167,6 +169,7 @@ let update_markers t =
                 count = 2;
                 colour = marker_outline;
                 width_px = (2. *. marker_radius) +. 4.;
+                style = Stroke;
               } )
             :: ( `Fill,
                  {
@@ -174,6 +177,7 @@ let update_markers t =
                    count = 2;
                    colour = marker_fill.(slot);
                    width_px = 2. *. marker_radius;
+                   style = Stroke;
                  } )
             :: !batches)
         p)
@@ -212,8 +216,34 @@ let update_route t =
     Overlay.set_points t.overlays t.route_layer pts ~points:n;
     Overlay.set_batches t.route_layer
       [
-        { first = 0; count = n; colour = route_casing; width_px = 9. };
-        { first = 0; count = n; colour = route_inline; width_px = 5. };
+        {
+          first = 0;
+          count = n;
+          colour = route_shadow;
+          width_px = 9.;
+          style = Shadow 3.5;
+        };
+        {
+          first = 0;
+          count = n;
+          colour = route_casing;
+          width_px = 9.;
+          style = Stroke;
+        };
+        {
+          first = 0;
+          count = n;
+          colour = route_inline;
+          width_px = 5.5;
+          style = Stroke;
+        };
+        {
+          first = 0;
+          count = n;
+          colour = route_chevron;
+          width_px = 5.8;
+          style = Chevrons 72.;
+        };
       ]
   end
   else Overlay.set_batches t.route_layer []
@@ -470,6 +500,77 @@ let route_bounds t =
   if !min_x <=. !max_x && !min_y <=. !max_y then
     Some (!min_x, !min_y, !max_x, !max_y)
   else None
+
+let elevation_stats t sample =
+  if t.status <> 0 then None
+  else
+    let n = Routing.points t.routing in
+    if n < 2 then None
+    else
+      let xy = Routing.polyline_xy t.routing in
+      let dx = t.dx and dy = t.dy in
+      let total = ref 0 and hits = ref 0 in
+      let ascent = ref 0. and descent = ref 0. in
+      let anchor = ref nan in
+      let feed fx fy =
+        incr total;
+        match sample ~fx ~fy with
+        | None -> ()
+        | Some h when Float.is_finite h ->
+            incr hits;
+            if Float.is_nan !anchor then anchor := h
+            else
+              let dh = h -. !anchor in
+              if dh >=. 3. then begin
+                ascent := !ascent +. dh;
+                anchor := h
+              end
+              else if dh <=. -3. then begin
+                descent := !descent -. dh;
+                anchor := h
+              end
+        | Some _ -> ()
+      in
+      let step_m = 30. in
+      let acc_d = ref step_m in
+      let prev_x = ref nan and prev_y = ref nan in
+      for i = 0 to n - 1 do
+        let x = xy.{2 * i} +. dx and y = xy.{(2 * i) + 1} +. dy in
+        if Float.is_finite x && Float.is_finite y then begin
+          if Float.is_nan !prev_x then begin
+            feed x y;
+            acc_d := 0.;
+            prev_x := x;
+            prev_y := y
+          end
+          else begin
+            let seg = Float.hypot (x -. !prev_x) (y -. !prev_y) in
+            if seg >. 0. then begin
+              let rem = ref seg in
+              let cur_x = ref !prev_x and cur_y = ref !prev_y in
+              let ux = (x -. !prev_x) /. seg and uy = (y -. !prev_y) /. seg in
+              while !acc_d +. !rem >=. step_m do
+                let take = step_m -. !acc_d in
+                cur_x := !cur_x +. (ux *. take);
+                cur_y := !cur_y +. (uy *. take);
+                rem := !rem -. take;
+                acc_d := 0.;
+                feed !cur_x !cur_y
+              done;
+              acc_d := !acc_d +. !rem;
+              prev_x := x;
+              prev_y := y
+            end
+          end
+        end
+        else begin
+          prev_x := nan;
+          prev_y := nan
+        end
+      done;
+      if Float.is_finite !prev_x then feed !prev_x !prev_y;
+      if !total >= 2 && !hits * 4 >= !total * 3 then Some (!ascent, !descent)
+      else None
 
 let marker_at t cam (px, py) =
   let near slot =

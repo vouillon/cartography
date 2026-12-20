@@ -1,5 +1,7 @@
 open Js_of_ocaml
 
+type style = Stroke | Shadow of float | Chevrons of float
+
 type layer = {
   mutable texture : WebGL.texture Js.t;
   width : int;
@@ -12,6 +14,7 @@ and batch = {
   count : int;
   colour : Map_format.Map_pack.colour;
   width_px : float;
+  style : style;
 }
 
 type t = { gl : Gl.ctx; mutable layers : layer list }
@@ -67,8 +70,17 @@ let draw t lp ~cx ~cy ~ppu ~w ~h ~dpr =
               used := true
             end;
             Line_program.bind_points lp ~texture:l.texture ~width:l.width;
-            Line_program.draw lp ~first:b.first ~count:b.count ~colour:b.colour
-              ~half_width:(b.width_px *. dpr /. 2.);
+            let hw = b.width_px *. dpr /. 2. in
+            (match b.style with
+            | Stroke ->
+                Line_program.draw lp ~first:b.first ~count:b.count
+                  ~colour:b.colour ~half_width:hw
+            | Shadow spread ->
+                Line_program.draw lp ~bridge_shadow:(spread *. dpr)
+                  ~first:b.first ~count:b.count ~colour:b.colour ~half_width:hw
+            | Chevrons spacing ->
+                Line_program.draw lp ~chevrons:(spacing *. dpr, dpr)
+                  ~first:b.first ~count:b.count ~colour:b.colour ~half_width:hw);
             incr calls;
             segments := !segments + b.count - 1
           end)

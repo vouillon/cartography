@@ -70,6 +70,12 @@ val route_bounds : t -> (float * float * float * float) option
 (** [(min_x, min_y, max_x, max_y)] in frame metres of the active route polyline
     (or of any set origin/destination points). *)
 
+val elevation_stats :
+  t -> (fx:float -> fy:float -> float option) -> (float * float) option
+(** Samples the active route polyline against a DEM elevation lookup, returning
+    [Some (ascent_m, descent_m)] with 3 m hysteresis smoothing when most of the
+    route is covered by resident DEM tiles. *)
+
 val marker_at : t -> Camera.t -> float * float -> int option
 (** The marker under a screen position (CSS pixels), within its radius plus a
     margin; the destination first. *)

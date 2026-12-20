@@ -12,11 +12,14 @@ type t
 
 type layer
 
+type style = Stroke | Shadow of float | Chevrons of float
+
 type batch = {
   first : int;
   count : int;
   colour : Map_format.Map_pack.colour;
   width_px : float;
+  style : style;
 }
 (** Points [first .. first + count - 1]; [width_px] in CSS pixels. *)
 
