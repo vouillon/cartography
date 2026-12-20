@@ -52,7 +52,7 @@ let categories =
     c 1 "attraction" brown "attraction";
     c 1 "stadium" leisure "stadium";
     c 1 "peak" landform "mountain";
-    c 1 "viewpoint" brown "viewpoint";
+    c 1 "viewpoint" ~unnamed:true brown "viewpoint";
     c 1 "townhall" brown "town-hall";
     c 1 "monument" brown "monument";
     c 2 "subway_station" transport "rail-metro";
@@ -84,13 +84,13 @@ let categories =
     c 2 "alpine_hut" transport "alpine-hut";
     c 2 "camp_site" transport "campsite";
     c 2 "parking" ~unnamed:true ~icon_px:12. transport "parking";
-    c 2 "information" brown "information";
+    c 2 "information" ~unnamed:true brown "information";
     c 2 "saddle" landform "saddle";
     c 2 "waterfall" water "waterfall";
-    c 2 "spring" water "water";
+    c 2 "spring" ~unnamed:true ~icon_px:12. water "water";
     c 2 "ford" ~unnamed:true ~icon_px:11.5 water "water";
-    c 2 "cave" landform "cave";
-    c 2 "shelter" brown "shelter";
+    c 2 "cave" ~unnamed:true landform "cave";
+    c 2 "shelter" ~unnamed:true ~icon_px:12. brown "shelter";
     c 3 "restaurant" food "restaurant";
     c 3 "cafe" food "cafe";
     c 3 "fast_food" food "fast-food";
@@ -108,11 +108,12 @@ let categories =
     c 3 "bicycle_parking" ~unnamed:true ~icon_px:11.5 transport
       "bicycle-parking";
     c 3 "car_rental" transport "car-rental";
-    c 3 "charging_station" transport "charging-station";
+    c 3 "charging_station" ~unnamed:true ~icon_px:12. transport
+      "charging-station";
     c 3 "holiday_rental" transport "lodging";
     c 3 "fitness" leisure "pitch";
     c 3 "artwork" brown "art-gallery";
-    c 3 "picnic_site" leisure "campsite";
+    c 3 "picnic_site" ~unnamed:true ~icon_px:12. leisure "campsite";
     c 3 "power_tower" ~unnamed:true ~icon_px:10. grey "power-tower";
     c 3 "barrier_gate" ~unnamed:true ~icon_px:11. grey "gate";
     c 3 "barrier_bollard" ~unnamed:true ~icon_px:8.5 grey "bollard";
@@ -391,6 +392,15 @@ let classify ~named tags =
             match assoc "station" tags with
             | Some "subway" -> subway_station
             | _ -> cat)
+        | Some cat when cat = shelter -> (
+            if not_public tags then -1
+            else
+              match assoc "shelter_type" tags with
+              | Some
+                  ( "public_transport" | "shopping_cart" | "cycle_shed"
+                  | "bicycle_shelter" ) ->
+                  -1
+              | _ -> cat)
         | Some cat when private_filtered cat ->
             if not_public tags then -1 else cat
         | Some cat -> cat
