@@ -25,7 +25,7 @@ type sizes = {
 val write :
   frame:Map_format.Map_pack.frame ->
   groups:string ->
-  cch:(graph:string -> open_:string list -> string -> unit) ->
+  cch:(threads:int -> graph:string -> open_:string list -> string -> unit) ->
   vertices:Table.t ->
   edges:Table.t ->
   tmp:string ->
@@ -35,11 +35,15 @@ val write :
     [file], streamed: the bytes of {!Map_format.Route_pack.to_bytes} without
     holding the pack in memory. [groups] is the profile group spec
     ({!Map_format.Route_pack.parse_groups}, e.g. ["car;bicycle,foot,length"]).
-    [cch ~graph ~open_ out] writes to [out] the OSMCCH file of the topology of
-    the arcs of the OSMGRAPH file [graph] open to some profile of [open_]; it is
-    called after the graph is written and released, so that a builder run as
-    another process has the memory. The graph and the topologies are temporary
-    files [tmp ^ ".graph"] and [tmp ^ ".<group>.cch"], removed at the end.
+    [cch ~threads ~graph ~open_ out] writes to [out] the OSMCCH file of the
+    topology of the arcs of the OSMGRAPH file [graph] open to some profile of
+    [open_], using at most [threads] worker threads; it is called after the
+    graph is written and released, so that a builder run as another process has
+    the memory. When several groups fit within the memory budget on >= 8
+    domains, they run concurrently with [threads] split proportionally so total
+    threads never exceed {!Engine.Config.domains}. The graph and the topologies
+    are temporary files [tmp ^ ".graph"] and [tmp ^ ".<group>.cch"], removed at
+    the end.
 
     Memory: the graph's arrays while it is built (about 70 bytes per arc), then
     the arcs' edges, the shapes in float32 and one int per snapping segment.

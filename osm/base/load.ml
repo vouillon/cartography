@@ -391,13 +391,14 @@ let read_blocks ?domains ~db ~check file w =
         | None -> max 1 (Engine_pool.Pool.domains ())
       in
       let use_pool = d > 1 && Engine_pool.Pool.parallel () in
-      (* Reserve 1 domain from the pool budget for the dedicated writer lanes when
-         [d] already saturates the machine's cores so total active OCaml domains stay
-         close to [d] (avoiding STW barrier oversubscription). *)
+      (* Reserve 1-2 domains from the pool budget for the dedicated writer lanes
+         when [d] already saturates the machine's cores so total active OCaml
+         domains stay close to [d] (avoiding STW barrier oversubscription). *)
+      let use_three_lanes = use_pool && d >= 12 in
       let prev_pool_domains = Engine_pool.Pool.domains () in
       let pool_d =
         if use_pool && d >= 3 && d >= Domain.recommended_domain_count () then
-          d - 1
+          if use_three_lanes then max 2 (d - 2) else d - 1
         else d
       in
       if use_pool && pool_d <> prev_pool_domains then
@@ -409,28 +410,38 @@ let read_blocks ?domains ~db ~check file w =
         (fun () ->
           let lane_cap = max 32 (4 * d) in
           let lanes =
-            if use_pool then
-              Some (make_lane ~cap:lane_cap, make_lane ~cap:lane_cap)
-            else None
+            if use_three_lanes then
+              `Three
+                ( make_lane ~cap:lane_cap,
+                  make_lane ~cap:lane_cap,
+                  make_lane ~cap:lane_cap )
+            else if use_pool then
+              `Two (make_lane ~cap:lane_cap, make_lane ~cap:lane_cap)
+            else `None
           in
           let finish_lanes ~abort =
+            let finish_list fs =
+              let first_err = ref None in
+              List.iter
+                (fun finish ->
+                  try finish ~abort
+                  with e ->
+                    if Option.is_none !first_err then
+                      first_err := Some (e, Printexc.get_raw_backtrace ()))
+                fs;
+              if not abort then
+                match !first_err with
+                | None -> ()
+                | Some (e, bt) -> Printexc.raise_with_backtrace e bt
+            in
             match lanes with
-            | None -> ()
-            | Some ((_, finish_int), (_, finish_str)) ->
-                let first_err = ref None in
-                (try finish_int ~abort
-                 with e ->
-                   first_err := Some (e, Printexc.get_raw_backtrace ()));
-                (try finish_str ~abort
-                 with e ->
-                   if Option.is_none !first_err then
-                     first_err := Some (e, Printexc.get_raw_backtrace ()));
-                if not abort then
-                  match !first_err with
-                  | None -> ()
-                  | Some (e, bt) -> Printexc.raise_with_backtrace e bt
+            | `None -> ()
+            | `Two ((_, finish_int), (_, finish_str)) ->
+                finish_list [ finish_int; finish_str ]
+            | `Three ((_, finish_ent), (_, finish_mem), (_, finish_str)) ->
+                finish_list [ finish_ent; finish_mem; finish_str ]
           in
-          let write_overlapped push_int push_str (p : prepared) =
+          let write_two push_int push_str (p : prepared) =
             (match p.p_nodes with
             | None -> ()
             | Some (ns, nts) ->
@@ -451,6 +462,26 @@ let read_blocks ?domains ~db ~check file w =
                     Db.Writer.add w.rel_tags rts);
                 push_int (fun () -> Db.Writer.add w.relations rs)
           in
+          let write_three push_ent push_mem push_str (p : prepared) =
+            (match p.p_nodes with
+            | None -> ()
+            | Some (ns, nts) ->
+                push_str (fun () -> Db.Writer.add w.node_tags nts);
+                push_ent (fun () -> Db.Writer.add w.nodes ns));
+            (match p.p_ways with
+            | None -> ()
+            | Some (ws, wns, wts) ->
+                push_str (fun () -> Db.Writer.add w.way_tags wts);
+                push_mem (fun () -> Db.Writer.add w.way_nodes wns);
+                push_ent (fun () -> Db.Writer.add w.ways ws));
+            match p.p_relations with
+            | None -> ()
+            | Some (rs, rms, rts) ->
+                push_str (fun () ->
+                    Db.Writer.add w.rel_members rms;
+                    Db.Writer.add w.rel_tags rts);
+                push_ent (fun () -> Db.Writer.add w.relations rs)
+          in
           let consume (p : prepared) =
             (match p.order_check with
             | Some oc -> (
@@ -461,9 +492,11 @@ let read_blocks ?domains ~db ~check file w =
             | None -> ());
             incr blocks;
             match lanes with
-            | Some ((push_int, _), (push_str, _)) ->
-                write_overlapped push_int push_str p
-            | None -> write_prepared w p
+            | `Three ((push_ent, _), (push_mem, _), (push_str, _)) ->
+                write_three push_ent push_mem push_str p
+            | `Two ((push_int, _), (push_str, _)) ->
+                write_two push_int push_str p
+            | `None -> write_prepared w p
           in
           try
             if use_pool then begin

@@ -497,7 +497,7 @@ let check_routing_pack ~name ~vertices ~edges =
     Fun.protect
       ~finally:(fun () -> Sys.remove out)
       (fun () ->
-        let cch ~graph ~open_ file =
+        let cch ~threads:_ ~graph ~open_ file =
           let g = In_channel.with_open_bin graph In_channel.input_all in
           Out_channel.with_open_bin file (fun oc ->
               Out_channel.output_string oc

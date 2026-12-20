@@ -128,7 +128,7 @@ let routing_pack memory domains dir out map cch cells groups reuse =
       let frame = frame_of db map in
       let s, sizes =
         Routing_pack.write ~frame ~groups
-          ~cch:(run_cch (cch_binary cch) ~threads:(Config.domains ()))
+          ~cch:(run_cch (cch_binary cch))
           ~vertices ~edges ~tmp:(out ^ ".tmp") out
       in
       Printf.printf "wrote %s: %d bytes, %.2f s CPU (osmq), %.2f s wall\n" out

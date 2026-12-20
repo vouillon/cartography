@@ -249,6 +249,51 @@ let snap_segments (first : (int32, int32_elt, c_layout) Array1.t)
     segs
   end
 
+(* Conservative peak RSS estimate for building one CCH topology group.
+   Measured on France (17.5M nodes, 44.6M arcs): car (25.2M open arcs) peaks at
+   2.63 GB and bicycle,foot (44.4M open arcs) peaks at 5.03 GB (~115 B/open_arc).
+   140 B/open_arc + 32 B/node + 64 MiB leaves ~1.4x headroom. *)
+let estimate_group_bytes ~(gstats : Graph_file.stats) open_arcs =
+  (open_arcs * 140) + (gstats.nodes * 32) + (64 lsl 20)
+
+(* Distribute [total] worker threads across [ng] concurrent CCH builds, weighted
+   quadratically by each group's open-arc count (matching FlowCutter's super-linear
+   work ratio, e.g. car vs bicycle,foot gets ~1:3 threads instead of 1:1) so total
+   active Rayon threads stay bounded by [total]. *)
+let split_group_threads ~total group_arcs =
+  let ng = Array.length group_arcs in
+  let threads = Array.make ng 1 in
+  let rem = total - ng in
+  if rem > 0 then begin
+    let weights =
+      Array.map
+        (fun a ->
+          let x = float (max 1 a) in
+          x *. x)
+        group_arcs
+    in
+    let wsum = Array.fold_left ( +. ) 0. weights in
+    let assigned = ref 0 in
+    let fracs = Array.make ng (0., 0) in
+    for i = 0 to ng - 1 do
+      let exact = float rem *. weights.(i) /. wsum in
+      let whole = int_of_float exact in
+      threads.(i) <- threads.(i) + whole;
+      assigned := !assigned + whole;
+      fracs.(i) <- (exact -. float whole, i)
+    done;
+    Array.sort
+      (fun (fa, ia) (fb, ib) ->
+        let c = Float.compare fb fa in
+        if c <> 0 then c else Int.compare ia ib)
+      fracs;
+    for k = 0 to rem - !assigned - 1 do
+      let _, i = fracs.(k) in
+      threads.(i) <- threads.(i) + 1
+    done
+  end;
+  threads
+
 let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
   let graph_file = tmp ^ ".graph" in
   let arc_edge_file = tmp ^ ".arc_edge" in
@@ -274,27 +319,53 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
       let n_edges = Array1.dim edge_rows in
       Gc.full_major ();
       let profile_list = Array.to_list profiles in
-      let build_group gi =
-        cch ~graph:graph_file
-          ~open_:(List.filteri (fun k _ -> groups.(k) = gi) profile_list)
-          (cch_file gi)
+      let group_profiles =
+        Array.init ng (fun gi ->
+            List.filteri (fun k _ -> groups.(k) = gi) profile_list)
       in
+      let group_arcs =
+        Array.init ng (fun gi ->
+            let n =
+              List.fold_left
+                (fun acc p ->
+                  match
+                    List.find_map
+                      (fun (name, k) -> if String.equal name p then Some k else None)
+                      gstats.open_arcs
+                  with
+                  | Some k -> max acc k
+                  | None -> acc)
+                0 group_profiles.(gi)
+            in
+            if n > 0 then n else max 1 gstats.arcs)
+      in
+      let total_est_bytes =
+        Array.fold_left
+          (fun acc a -> acc + estimate_group_bytes ~gstats a)
+          0 group_arcs
+      in
+      let total_threads = max 1 (Engine.Config.domains ()) in
       let parallel_groups =
-        ng > 1
-        && Engine.Config.domains () >= 8
+        ng > 1 && total_threads >= 8
         &&
         match Engine.Config.memory_budget () with
-        | None -> true
-        | Some b -> b >= 8 * 1024 * 1024 * 1024
+        | None -> total_est_bytes <= 16 lsl 30
+        | Some b -> b >= total_est_bytes
+      in
+      let build_group ~threads gi =
+        cch ~threads ~graph:graph_file ~open_:group_profiles.(gi) (cch_file gi)
       in
       if parallel_groups then begin
+        let group_threads = split_group_threads ~total:total_threads group_arcs in
         let handles =
-          List.init (ng - 1) (fun gi ->
-              Domain.spawn (fun () -> build_group (gi + 1)))
+          List.init (ng - 1) (fun i ->
+              let gi = i + 1 in
+              Domain.spawn (fun () ->
+                  build_group ~threads:group_threads.(gi) gi))
         in
         let err =
           try
-            build_group 0;
+            build_group ~threads:group_threads.(0) 0;
             None
           with exn -> Some exn
         in
@@ -310,7 +381,7 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
       end
       else
         for gi = 0 to ng - 1 do
-          build_group gi
+          build_group ~threads:total_threads gi
         done;
       let shape_first, shape_xy, points =
         Fun.protect
@@ -384,7 +455,7 @@ let build ~frame ~groups ~cch ~vertices ~edges =
   Fun.protect
     ~finally:(fun () -> try Sys.remove out with Sys_error _ -> ())
     (fun () ->
-      let cch ~graph ~open_ file =
+      let cch ~threads:_ ~graph ~open_ file =
         let g = In_channel.with_open_bin graph In_channel.input_all in
         Out_channel.with_open_bin file (fun oc ->
             Out_channel.output_string oc (cch g ~open_))

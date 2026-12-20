@@ -98,10 +98,10 @@ let create ~trusted_order ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by
          (* Allow list tables to overlap encoding across cores when budget is
             available; [drain_to_budget] still throttles back to 1 in-flight group
             whenever the memory budget is exhausted. *)
-         min 6 (max 3 (d / 2))
+         min 16 (max 3 (d / 2))
        else
          let by_cores = ((d + ncols - 1) / ncols) + 1 in
-         min 8 (max 3 (min (max 5 (d / 2)) (max 4 by_cores))));
+         min 24 (max 3 (min (max 5 (d / 2)) (max 4 by_cores))));
     budget_available = (fun () -> max_int);
     on_reserve = ignore;
     on_release = ignore;

@@ -1379,8 +1379,8 @@ let gc_params_for mem =
   let cap_minor base =
     let total_cap_bytes =
       match mem with
-      | Some m -> min (128 lsl 20) (max (16 lsl 20) (m / 32))
-      | None -> 128 lsl 20
+      | Some m -> min (512 lsl 20) (max (16 lsl 20) (m / 32))
+      | None -> 512 lsl 20
     in
     min base (max 262_144 (total_cap_bytes / (d * word_bytes)))
   in
