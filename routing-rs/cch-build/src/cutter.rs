@@ -502,8 +502,7 @@ impl<'g> FlowCutter<'g> {
                                     cands = 1;
                                 } else {
                                     if cands == 1 {
-                                        best_key =
-                                            unsafe { *pos.add(best_w as usize) } ^ flip_mask;
+                                        best_key = unsafe { *pos.add(best_w as usize) } ^ flip_mask;
                                     }
                                     let k = unsafe { *pos.add(w as usize) } ^ flip_mask;
                                     if k > best_key {
@@ -1072,8 +1071,8 @@ impl<'g> FlowCutter<'g> {
             time += 1;
             self.refresh_active();
             let oth_max = n - self.act.count - self.flow as usize;
-            let would_overshoot = best.is_none()
-                && (oth_max as f64) < min_balance * (n - self.flow as usize) as f64;
+            let would_overshoot =
+                best.is_none() && (oth_max as f64) < min_balance * (n - self.flow as usize) as f64;
             if self.oth.dirty
                 && (time == 1
                     || self.act.count >= self.oth.count

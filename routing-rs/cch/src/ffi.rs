@@ -721,9 +721,7 @@ pub unsafe extern "C" fn rt_route(h: *mut Handle, metric: u32, flags: u32) -> i3
     h.out[OUT_NEED_ID] = -1.0;
     h.out[OUT_NEED_COUNT] = 0.0;
     let res: Result<Route, i32> = match &mut h.engine {
-        Engine::Mono(r) => r
-            .route(metric as usize, with_path)
-            .map_err(route_error),
+        Engine::Mono(r) => r.route(metric as usize, with_path).map_err(route_error),
         Engine::Cells(r) => r.route(metric as usize, with_path).map_err(cell_error),
     };
     if let Engine::Cells(r) = &h.engine {

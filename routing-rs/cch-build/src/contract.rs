@@ -183,7 +183,9 @@ fn chordal_complete_parallel(
                                     return (off + (y - a_lo)) as usize;
                                 }
                             }
-                            unreachable!("arc ({y}) outside subtree [{lo}..{hi}) and its ancestors");
+                            unreachable!(
+                                "arc ({y}) outside subtree [{lo}..{hi}) and its ancestors"
+                            );
                         }
                     };
 
@@ -417,7 +419,10 @@ pub fn contract_owned_with_threads(
     }
     let mut local_rank = vec![INVALID; n];
     for (x, &u) in order.iter().enumerate() {
-        assert!(local_rank[u as usize] == INVALID, "order is not a permutation");
+        assert!(
+            local_rank[u as usize] == INVALID,
+            "order is not a permutation"
+        );
         local_rank[u as usize] = x as u32;
     }
 

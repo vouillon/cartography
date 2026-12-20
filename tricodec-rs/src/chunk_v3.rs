@@ -241,10 +241,18 @@ fn unpack_deltas_bbox(
         let fy = (*y as f64 * q) as f32;
         dst[tail] = fx;
         dst[tail + 1] = fy;
-        if fx < *min_x { *min_x = fx; }
-        if fx > *max_x { *max_x = fx; }
-        if fy < *min_y { *min_y = fy; }
-        if fy > *max_y { *max_y = fy; }
+        if fx < *min_x {
+            *min_x = fx;
+        }
+        if fx > *max_x {
+            *max_x = fx;
+        }
+        if fy < *min_y {
+            *min_y = fy;
+        }
+        if fy > *max_y {
+            *max_y = fy;
+        }
     }
 }
 
@@ -274,10 +282,18 @@ fn unpack_deltas_bbox(
         let fy = (ly as f64 * q) as f32;
         v[0] = fx;
         v[1] = fy;
-        if fx < x0 { x0 = fx; }
-        if fx > x1 { x1 = fx; }
-        if fy < y0 { y0 = fy; }
-        if fy > y1 { y1 = fy; }
+        if fx < x0 {
+            x0 = fx;
+        }
+        if fx > x1 {
+            x1 = fx;
+        }
+        if fy < y0 {
+            y0 = fy;
+        }
+        if fy > y1 {
+            y1 = fy;
+        }
     }
     *x = lx;
     *y = ly;
@@ -726,10 +742,18 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
                         let fy = scale(y);
                         verts[0] = fx;
                         verts[1] = fy;
-                        if fx < min_x { min_x = fx; }
-                        if fx > max_x { max_x = fx; }
-                        if fy < min_y { min_y = fy; }
-                        if fy > max_y { max_y = fy; }
+                        if fx < min_x {
+                            min_x = fx;
+                        }
+                        if fx > max_x {
+                            max_x = fx;
+                        }
+                        if fy < min_y {
+                            min_y = fy;
+                        }
+                        if fy > max_y {
+                            max_y = fy;
+                        }
                         &mut verts[2..]
                     } else {
                         &mut verts[..]
@@ -839,8 +863,7 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
                             aux.offset_points[2 * (off_pos + 1)..2 * (off_pos + 1 + ring_len)]
                                 .copy_from_slice(&out[2 * s0..2 * (s1 + 1)]);
                             aux.offset_points[2 * (off_pos + 1 + ring_len)] = out[2 * next];
-                            aux.offset_points[2 * (off_pos + 1 + ring_len) + 1] =
-                                out[2 * next + 1];
+                            aux.offset_points[2 * (off_pos + 1 + ring_len) + 1] = out[2 * next + 1];
                             aux.offset_slices[4 * slice_count] = 1;
                             aux.offset_slices[4 * slice_count + 1] = (off_pos + 1) as u32;
                             aux.offset_slices[4 * slice_count + 2] = ring_len as u32;

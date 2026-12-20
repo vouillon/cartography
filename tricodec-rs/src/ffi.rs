@@ -681,10 +681,7 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
             core::slice::from_raw_parts_mut(at(l.groups) as *mut u32, gl),
             core::slice::from_raw_parts_mut(at(l.group_boxes) as *mut f32, 4 * max_groups),
             core::slice::from_raw_parts_mut(at(l.group_dist_shifts) as *mut i32, max_groups),
-            core::slice::from_raw_parts_mut(
-                at(l.group_offset_ranges) as *mut u32,
-                2 * max_groups,
-            ),
+            core::slice::from_raw_parts_mut(at(l.group_offset_ranges) as *mut u32, 2 * max_groups),
             core::slice::from_raw_parts_mut(
                 at(l.distances) as *mut f32,
                 2 * (max_points + ROW_PAD as usize),
@@ -735,7 +732,9 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
             offset_slices,
         };
         let counts = chunk
-            .decode_points_ex(points, feat_point, part_lens, extra, values, quot, escm, &mut aux)
+            .decode_points_ex(
+                points, feat_point, part_lens, extra, values, quot, escm, &mut aux,
+            )
             .map_err(Error::code)?;
         pad_rg32f(points, counts.points, ROW_PAD as usize);
         pad_rg32f(

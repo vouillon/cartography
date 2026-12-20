@@ -66,10 +66,7 @@ impl SymGraph {
     /// from `g` without materializing an intermediate directed subgraph.
     /// Returns `(sym, vertex, lon, lat)` where `vertex[i]` is the global vertex
     /// id of local node `i` (ascending).
-    pub fn from_graph_filtered(
-        g: &Graph,
-        keep: &[bool],
-    ) -> (Self, Vec<u32>, Vec<i32>, Vec<i32>) {
+    pub fn from_graph_filtered(g: &Graph, keep: &[bool]) -> (Self, Vec<u32>, Vec<i32>, Vec<i32>) {
         let gn = g.node_count();
         assert_eq!(keep.len(), g.edge_count());
         let mut used = vec![false; gn];

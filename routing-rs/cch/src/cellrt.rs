@@ -321,7 +321,9 @@ fn build_down_index(first_out: &[u32], head: &[u32], scratch: &mut CustScratch) 
     }
     let m_down = scratch.down_first[k] as usize;
     scratch.down_next.clear();
-    scratch.down_next.extend_from_slice(&scratch.down_first[..k]);
+    scratch
+        .down_next
+        .extend_from_slice(&scratch.down_first[..k]);
     scratch.down_tail.resize(m_down, 0);
     scratch.down_arc.resize(m_down, 0);
     for z in 0..k {
@@ -479,9 +481,8 @@ impl CellRouter {
         let nq = mf.geom_edges.len();
         let group: Vec<usize> = mf.metric_group.iter().map(|&g| g as usize).collect();
         let slot: Vec<usize> = mf.metric_slot.iter().map(|&s| s as usize).collect();
-        let group_profile_count: Vec<usize> = (0..ng)
-            .map(|g| mf.group_profiles(g).count())
-            .collect();
+        let group_profile_count: Vec<usize> =
+            (0..ng).map(|g| mf.group_profiles(g).count()).collect();
         let weight_slot: Vec<usize> = (0..metrics)
             .map(|k| {
                 let g = group[k];
@@ -603,12 +604,7 @@ impl CellRouter {
             .flatten()
             .map(PieceMetric::heap_bytes)
             .sum();
-        let cells: usize = self
-            .cells
-            .iter()
-            .flatten()
-            .map(CellPart::heap_bytes)
-            .sum();
+        let cells: usize = self.cells.iter().flatten().map(CellPart::heap_bytes).sum();
         let geoms: usize = self.geoms.iter().flatten().map(|g| g.bytes).sum();
         pieces
             + pms
@@ -1378,7 +1374,8 @@ impl CellRouter {
                     let pp = self.piece(p);
                     let pm = self.piece_metrics[p][sl].as_ref().expect("piece metric");
                     let tail_rank = pp.p.rank[st.lo as usize];
-                    let Ok(h) = pm.how(st.arc as usize, st.up, tail_rank, pp.p.edges.count() as u32)
+                    let Ok(h) =
+                        pm.how(st.arc as usize, st.up, tail_rank, pp.p.edges.count() as u32)
                     else {
                         result = Err(inconsistent);
                         break 'top;
@@ -1777,10 +1774,18 @@ impl CellRouter {
         let i = e.edge as usize;
         let (edge_id, u_local, v_local) = if e.part < ns {
             let pp = self.piece(e.part as usize);
-            (pp.edge_id[i], pp.p.edges.end[2 * i], pp.p.edges.end[2 * i + 1])
+            (
+                pp.edge_id[i],
+                pp.p.edges.end[2 * i],
+                pp.p.edges.end[2 * i + 1],
+            )
         } else {
             let cp = self.cell((e.part - ns) as usize);
-            (cp.edge_id[i], cp.c.edges.end[2 * i], cp.c.edges.end[2 * i + 1])
+            (
+                cp.edge_id[i],
+                cp.c.edges.end[2 * i],
+                cp.c.edges.end[2 * i + 1],
+            )
         };
         let (s, t) = (self.resolve(e.part, u_local), self.resolve(e.part, v_local));
         (

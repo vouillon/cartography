@@ -1351,7 +1351,10 @@ pub fn split_into<W: Write>(
 
     // Routing data of a part's edges, in the part's edge order.
     let edata_of = |part: usize| -> EdgeData {
-        let g = first_part.iter().rposition(|&f| f as usize <= part).unwrap();
+        let g = first_part
+            .iter()
+            .rposition(|&f| f as usize <= part)
+            .unwrap();
         let mut ed = EdgeData {
             w: vec![Vec::new(); group_profiles[g].len()],
             ..Default::default()
@@ -1479,10 +1482,13 @@ pub fn split_into<W: Write>(
             };
             let (deg, hd) = up_deltas(&pb.first, &pb.head);
             let mut w = Writer::new(PIECE_MAGIC, VERSION);
-            w.u32s("head", &[g as u32, p_global as u32, pb.ranks.len() as u32, ne_p])
-                .u8s("rank", &bp(&gaps_from(&pb.ranks, rank_base)))
-                .u8s("up_degree", &bp(&deg))
-                .u8s("up_head", &svb_bytes(&hd));
+            w.u32s(
+                "head",
+                &[g as u32, p_global as u32, pb.ranks.len() as u32, ne_p],
+            )
+            .u8s("rank", &bp(&gaps_from(&pb.ranks, rank_base)))
+            .u8s("up_degree", &bp(&deg))
+            .u8s("up_head", &svb_bytes(&hd));
             ed.write(&mut w, &gprof, &pb.first, &pb.head);
             let p_bytes = w.finish();
             gs.piece_bytes += p_bytes.len();
@@ -1624,12 +1630,7 @@ pub fn split_into<W: Write>(
                 bytes.len(),
                 bytes.len() + geom_all,
             ]);
-            cell_stats[c_global] = [
-                k,
-                cutg.boundary[lc].len() as u32,
-                head.len() as u32,
-                ne_p,
-            ];
+            cell_stats[c_global] = [k, cutg.boundary[lc].len() as u32, head.len() as u32, ne_p];
             cell_chunk[c_global] = chunks.push(CHUNK_CELL, c_global as u32, 0, &bytes)?;
         }
 

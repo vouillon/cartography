@@ -1094,7 +1094,8 @@ impl Manifest {
 
     /// Total byte length of `NAME.rchunks`.
     pub fn chunks_bytes(&self) -> u64 {
-        (self.sizes[SIZE_CHUNKS_BYTES_LO] as u64) | ((self.sizes[SIZE_CHUNKS_BYTES_HI] as u64) << 32)
+        (self.sizes[SIZE_CHUNKS_BYTES_LO] as u64)
+            | ((self.sizes[SIZE_CHUNKS_BYTES_HI] as u64) << 32)
     }
 
     /// Total byte length of `NAME.rcellsidx` (0 when unpaged).
@@ -1197,7 +1198,8 @@ impl Manifest {
 
     /// Byte range `(start, end)` of chunk `ch`.
     pub fn range(&self, ch: usize) -> Option<(u64, u64)> {
-        self.chunk(ch).map(|m| (m.offset, m.offset + m.length as u64))
+        self.chunk(ch)
+            .map(|m| (m.offset, m.offset + m.length as u64))
     }
 
     /// `SHA-256/128` hash of chunk `ch`.
@@ -1286,7 +1288,10 @@ impl Manifest {
                 return Ok(RankOwner::NeedPage(pg));
             }
             let pd = self.pages[pg];
-            (pd.first_cell as usize, (pd.first_cell + pd.cell_count) as usize)
+            (
+                pd.first_cell as usize,
+                (pd.first_cell + pd.cell_count) as usize,
+            )
         } else if self.group_info(g, GROUP_PAGES) == 0 {
             let fc = self.group_info(g, GROUP_FIRST_CELL) as usize;
             (fc, fc + self.group_info(g, GROUP_CELLS) as usize)
@@ -1585,7 +1590,10 @@ impl<'a> Geom<'a> {
     pub fn from_bytes(bytes: &'a [u8], id: usize, mf: &Manifest) -> Result<Self, Error> {
         let c = Container::parse(bytes, GEOM_MAGIC, VERSION)?;
         let head = c.u32s("head", Some(GEOM_HEAD))?;
-        let ne_u32 = *mf.geom_edges.get(id).ok_or(Error::Invalid("no such geom"))?;
+        let ne_u32 = *mf
+            .geom_edges
+            .get(id)
+            .ok_or(Error::Invalid("no such geom"))?;
         if ne_u32 == INVALID {
             return Err(Error::Invalid("geometry metadata not loaded"));
         }
@@ -1890,7 +1898,15 @@ impl<'a> Piece<'a> {
         if up_head.len() != pi.arcs as usize {
             return Err(Error::BadSection("up_head"));
         }
-        let edges = Edges::parse(&c, mf, pi.group as usize, ne, handles, &up_first_out, &up_head)?;
+        let edges = Edges::parse(
+            &c,
+            mf,
+            pi.group as usize,
+            ne,
+            handles,
+            &up_first_out,
+            &up_head,
+        )?;
         Ok(Piece {
             id: id as u32,
             group: pi.group,
@@ -1995,7 +2011,13 @@ impl PieceMetric {
     /// Decodes `how` for arc `arc` (`up = true` for upward, `false` for
     /// downward), given the arc's tail global rank and piece edge count.
     #[inline]
-    pub fn how(&self, arc: usize, up: bool, tail_rank: u32, piece_edges: u32) -> Result<How, Error> {
+    pub fn how(
+        &self,
+        arc: usize,
+        up: bool,
+        tail_rank: u32,
+        piece_edges: u32,
+    ) -> Result<How, Error> {
         let code = if up {
             self.how_up.get(arc)
         } else {

@@ -661,7 +661,8 @@ fn version_and_sha256_integrity() {
     // Tampered page rejected when verified = false.
     let mut rt = Runtime::open_cells(&cp.manifest).unwrap();
     let pd = mf.pages[0];
-    let mut bad_page = cp.index[pd.offset as usize..(pd.offset + pd.length as u64) as usize].to_vec();
+    let mut bad_page =
+        cp.index[pd.offset as usize..(pd.offset + pd.length as u64) as usize].to_vec();
     let mid = bad_page.len() / 2;
     bad_page[mid] ^= 0x01;
     assert_eq!(rt.load_page(0, &bad_page), ERR_FORMAT);
@@ -723,7 +724,8 @@ fn corrupt_geometry_chunks() {
                 continue;
             };
             let q = q as usize;
-            let good = &cp.chunks[meta.offset as usize..(meta.offset + meta.length as u64) as usize];
+            let good =
+                &cp.chunks[meta.offset as usize..(meta.offset + meta.length as u64) as usize];
             let (buf, len) = boxed(good);
             let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
             let g = Geom::from_bytes(bytes, q, &mf).unwrap();
@@ -797,8 +799,9 @@ fn coordinates_past_2_20_metres() {
             let Chunk::Geom(q) = meta.kind else {
                 continue;
             };
-            let (buf, len) =
-                boxed(&cp.chunks[meta.offset as usize..(meta.offset + meta.length as u64) as usize]);
+            let (buf, len) = boxed(
+                &cp.chunks[meta.offset as usize..(meta.offset + meta.length as u64) as usize],
+            );
             let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
             let g = Geom::from_bytes(bytes, q as usize, &mf).unwrap();
             pts.clear();

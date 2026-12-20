@@ -774,10 +774,7 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
                                 for (kind, id) in rt.needed() {
                                     assert_eq!(kind, FFI_NEED_CHUNK);
                                     let (b, e) = mf.range(id as usize).unwrap();
-                                    assert_eq!(
-                                        rt.load(id, &cp.chunks[b as usize..e as usize]),
-                                        OK
-                                    );
+                                    assert_eq!(rt.load(id, &cp.chunks[b as usize..e as usize]), OK);
                                 }
                                 for m in 0..metrics {
                                     assert_eq!(rt.customize(m), OK);

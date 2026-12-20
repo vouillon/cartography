@@ -574,9 +574,8 @@ fn cmd_cell_curve(pack_path: &str, o: &[(String, String)]) {
         for g in 0..mf.groups() {
             let c0 = mf.group_info(g, cch_build::cch::cells::GROUP_FIRST_CELL) as usize;
             let nm = mf.group_info(g, cch_build::cch::cells::GROUP_CELLS) as usize;
-            let mut sizes: Vec<(usize, usize)> = (c0..c0 + nm)
-                .map(|c| (cell_bytes(c).len(), c))
-                .collect();
+            let mut sizes: Vec<(usize, usize)> =
+                (c0..c0 + nm).map(|c| (cell_bytes(c).len(), c)).collect();
             sizes.sort();
             if sizes.is_empty() {
                 continue;
@@ -1749,7 +1748,11 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
     let open = || -> (Runtime, Vec<bool>, Vec<bool>) {
         let rt =
             Runtime::open_cells(&manifest).unwrap_or_else(|c| die(&format!("rt_cells_open: {c}")));
-        (rt, vec![false; mf.pages.len()], vec![false; mf.chunk_count()])
+        (
+            rt,
+            vec![false; mf.pages.len()],
+            vec![false; mf.chunk_count()],
+        )
     };
     let (mut rt, mut loaded_pages, mut loaded_chunks) = open();
     opens += 1;
@@ -1802,12 +1805,24 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
         loop {
             s0 = rt.snap(0, k, f[0], f[1], f[4]);
             if s0 == NEEDS_DATA {
-                fetch(&mut rt, &mut loaded_pages, &mut loaded_chunks, &mut page_loads, &mut loads);
+                fetch(
+                    &mut rt,
+                    &mut loaded_pages,
+                    &mut loaded_chunks,
+                    &mut page_loads,
+                    &mut loads,
+                );
                 continue;
             }
             s1 = rt.snap(1, k, f[2], f[3], f[4]);
             if s1 == NEEDS_DATA {
-                fetch(&mut rt, &mut loaded_pages, &mut loaded_chunks, &mut page_loads, &mut loads);
+                fetch(
+                    &mut rt,
+                    &mut loaded_pages,
+                    &mut loaded_chunks,
+                    &mut page_loads,
+                    &mut loads,
+                );
                 continue;
             }
             r = if s0 == OK && s1 == OK {
@@ -1816,7 +1831,13 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
                 ERR_NO_SNAP
             };
             if r == NEEDS_DATA {
-                fetch(&mut rt, &mut loaded_pages, &mut loaded_chunks, &mut page_loads, &mut loads);
+                fetch(
+                    &mut rt,
+                    &mut loaded_pages,
+                    &mut loaded_chunks,
+                    &mut page_loads,
+                    &mut loads,
+                );
                 continue;
             }
             break;

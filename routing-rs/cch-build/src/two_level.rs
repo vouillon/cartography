@@ -69,7 +69,10 @@ impl CoarseGraph {
 /// Top-level separator tree above leaf regions.
 enum TopNode {
     Leaf(usize), // index into leaves Vec
-    Branch { sep: Vec<u32>, children: Vec<TopNode> },
+    Branch {
+        sep: Vec<u32>,
+        children: Vec<TopNode>,
+    },
 }
 
 /// Computes an exact two-level nested-dissection order of `g`.
@@ -151,7 +154,12 @@ pub fn nested_dissection_two_level(
 
     // Schedule largest regions first so no straggler sits at the tail.
     let mut job_order: Vec<usize> = (0..k_leaves).collect();
-    job_order.sort_by(|&a, &b| leaves[b].len().cmp(&leaves[a].len()).then_with(|| a.cmp(&b)));
+    job_order.sort_by(|&a, &b| {
+        leaves[b]
+            .len()
+            .cmp(&leaves[a].len())
+            .then_with(|| a.cmp(&b))
+    });
 
     let mut leaf_results: Vec<Option<NestedDissection>> = (0..k_leaves).map(|_| None).collect();
     let results_mu = std::sync::Mutex::new(&mut leaf_results);
@@ -297,15 +305,7 @@ fn build_top_tree(
                     children.push(TopNode::Leaf(id));
                 }
                 children.push(build_top_tree(
-                    g,
-                    lon,
-                    lat,
-                    cos_lat,
-                    cverts,
-                    cfg,
-                    threads,
-                    gscratch,
-                    leaves,
+                    g, lon, lat, cos_lat, cverts, cfg, threads, gscratch, leaves,
                 ));
             } else {
                 if !packed.is_empty() && packed.len() + cverts.len() > cfg.region_size {
@@ -352,8 +352,7 @@ fn build_top_tree(
     } else {
         (0..k)
             .map(|dir| {
-                coarse_cut_dir(&cg, dir, k, cfg)
-                    .and_then(|side_a| refine_cut_fine(g, &cg, &side_a))
+                coarse_cut_dir(&cg, dir, k, cfg).and_then(|side_a| refine_cut_fine(g, &cg, &side_a))
             })
             .collect()
     };
@@ -380,12 +379,8 @@ fn build_top_tree(
 
     debug_assert_valid_separator(g, &sep, &a, &b, gscratch);
 
-    let child_a = build_top_tree(
-        g, lon, lat, cos_lat, a, cfg, threads, gscratch, leaves,
-    );
-    let child_b = build_top_tree(
-        g, lon, lat, cos_lat, b, cfg, threads, gscratch, leaves,
-    );
+    let child_a = build_top_tree(g, lon, lat, cos_lat, a, cfg, threads, gscratch, leaves);
+    let child_b = build_top_tree(g, lon, lat, cos_lat, b, cfg, threads, gscratch, leaves);
     TopNode::Branch {
         sep,
         children: vec![child_a, child_b],
@@ -584,7 +579,15 @@ fn coarsen_subset(
         sum_x[fid] += sx;
         sum_y[fid] += sy;
     }
-    drop((raw_first, raw_members, raw_weight, uf, uf_w, final_id, next_m));
+    drop((
+        raw_first,
+        raw_members,
+        raw_weight,
+        uf,
+        uf_w,
+        final_id,
+        next_m,
+    ));
     let mut cx = Vec::with_capacity(nc);
     let mut cy = Vec::with_capacity(nc);
     for s in 0..nc {
@@ -740,11 +743,15 @@ fn kd_partition(
         let mid = len / 2;
         if span_x >= span_y {
             slice.select_nth_unstable_by(mid, |&a, &b| {
-                lon[a as usize].cmp(&lon[b as usize]).then_with(|| a.cmp(&b))
+                lon[a as usize]
+                    .cmp(&lon[b as usize])
+                    .then_with(|| a.cmp(&b))
             });
         } else {
             slice.select_nth_unstable_by(mid, |&a, &b| {
-                lat[a as usize].cmp(&lat[b as usize]).then_with(|| a.cmp(&b))
+                lat[a as usize]
+                    .cmp(&lat[b as usize])
+                    .then_with(|| a.cmp(&b))
             });
         }
         let (left, right) = slice.split_at_mut(mid);
@@ -814,12 +821,7 @@ fn coarse_components(cg: &CoarseGraph) -> Vec<Vec<u32>> {
 /// Returns `side_a: Vec<bool>` (length `cg.nc`) partitioning `cg` into two
 /// non-empty sides with low crossing fine-edge count and good fine-vertex
 /// balance.
-fn coarse_cut_dir(
-    cg: &CoarseGraph,
-    dir: usize,
-    k: usize,
-    cfg: &OrderConfig,
-) -> Option<Vec<bool>> {
+fn coarse_cut_dir(cg: &CoarseGraph, dir: usize, k: usize, cfg: &OrderConfig) -> Option<Vec<bool>> {
     let nc = cg.nc;
     if nc < 2 {
         return None;
@@ -903,20 +905,17 @@ fn coarse_cut_dir(
     let mut front_b: Vec<u32> = Vec::new();
     // Bit 0: in front_a, Bit 1: in front_b.
     let mut front_flag = vec![0u8; nc];
-    let push_front = |u: usize,
-                      s_id: u8,
-                      side: &[u8],
-                      front: &mut Vec<u32>,
-                      front_flag: &mut [u8]| {
-        let bit = if s_id == 1 { 1u8 } else { 2u8 };
-        for a in cg.arcs(u) {
-            let v = cg.head[a] as usize;
-            if side[v] == 0 && (front_flag[v] & bit) == 0 {
-                front_flag[v] |= bit;
-                front.push(v as u32);
+    let push_front =
+        |u: usize, s_id: u8, side: &[u8], front: &mut Vec<u32>, front_flag: &mut [u8]| {
+            let bit = if s_id == 1 { 1u8 } else { 2u8 };
+            for a in cg.arcs(u) {
+                let v = cg.head[a] as usize;
+                if side[v] == 0 && (front_flag[v] & bit) == 0 {
+                    front_flag[v] |= bit;
+                    front.push(v as u32);
+                }
             }
-        }
-    };
+        };
     for u in 0..nc {
         if side[u] == 1 {
             push_front(u, 1, &side, &mut front_a, &mut front_flag);
@@ -927,14 +926,7 @@ fn coarse_cut_dir(
 
     // Saturate initial max-flow using Dinic.
     total_flow += dinic_saturate(
-        cg,
-        &twin,
-        &side,
-        &mut flow,
-        &mut level,
-        &mut cur,
-        &mut queue,
-        &mut path,
+        cg, &twin, &side, &mut flow, &mut level, &mut cur, &mut queue, &mut path,
     );
 
     let mut best: Option<(u64, u64, u8, u32)> = None; // (flow, small, side_id, time)
@@ -1024,36 +1016,33 @@ fn coarse_cut_dir(
 
         // Pick a frontier node to pierce on the active side (O(|frontier|),
         // compacting already-assimilated entries in place).
-        let pick_front = |s_id: u8,
-                          front: &mut Vec<u32>,
-                          in_oth: &[bool],
-                          side: &[u8]|
-         -> Option<(u32, bool)> {
-            let mut best_p: Option<(bool, u32, u32)> = None;
-            let flip = s_id == 2;
-            let mut keep = 0usize;
-            for i in 0..front.len() {
-                let u = front[i];
-                let ui = u as usize;
-                if side[ui] != 0 {
-                    continue;
+        let pick_front =
+            |s_id: u8, front: &mut Vec<u32>, in_oth: &[bool], side: &[u8]| -> Option<(u32, bool)> {
+                let mut best_p: Option<(bool, u32, u32)> = None;
+                let flip = s_id == 2;
+                let mut keep = 0usize;
+                for i in 0..front.len() {
+                    let u = front[i];
+                    let ui = u as usize;
+                    if side[ui] != 0 {
+                        continue;
+                    }
+                    front[keep] = u;
+                    keep += 1;
+                    let aug = in_oth[ui];
+                    let key = if flip {
+                        (nc as u32 - 1) - pos[ui]
+                    } else {
+                        pos[ui]
+                    };
+                    let cand = (aug, key, u);
+                    if best_p.is_none_or(|p| cand < p) {
+                        best_p = Some(cand);
+                    }
                 }
-                front[keep] = u;
-                keep += 1;
-                let aug = in_oth[ui];
-                let key = if flip {
-                    (nc as u32 - 1) - pos[ui]
-                } else {
-                    pos[ui]
-                };
-                let cand = (aug, key, u);
-                if best_p.is_none_or(|p| cand < p) {
-                    best_p = Some(cand);
-                }
-            }
-            front.truncate(keep);
-            best_p.map(|(aug, _, u)| (u, aug))
-        };
+                front.truncate(keep);
+                best_p.map(|(aug, _, u)| (u, aug))
+            };
 
         let (pierce_side, x, may_aug) = if active == 1 {
             match pick_front(1, &mut front_a, &in_b, &side) {
@@ -1083,14 +1072,7 @@ fn coarse_cut_dir(
         }
         if may_aug {
             let delta = dinic_saturate(
-                cg,
-                &twin,
-                &side,
-                &mut flow,
-                &mut level,
-                &mut cur,
-                &mut queue,
-                &mut path,
+                cg, &twin, &side, &mut flow, &mut level, &mut cur, &mut queue, &mut path,
             );
             total_flow += delta;
             need_recompute_a = true;
@@ -1745,15 +1727,14 @@ fn pick_best_fine_cut(
 ) -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
     let mut best_bal: Option<(Vec<u32>, Vec<u32>, Vec<u32>)> = None;
     let mut best_any: Option<(Vec<u32>, Vec<u32>, Vec<u32>)> = None;
-    let better = |cand: &(Vec<u32>, Vec<u32>, Vec<u32>),
-                  cur: &(Vec<u32>, Vec<u32>, Vec<u32>)|
-     -> bool {
-        let (fs, ss) = (cand.0.len() as u128, cand.1.len().min(cand.2.len()) as u128);
-        let (bf, bs) = (cur.0.len() as u128, cur.1.len().min(cur.2.len()) as u128);
-        let lhs = fs * bs;
-        let rhs = bf * ss;
-        lhs < rhs || (lhs == rhs && ss > bs)
-    };
+    let better =
+        |cand: &(Vec<u32>, Vec<u32>, Vec<u32>), cur: &(Vec<u32>, Vec<u32>, Vec<u32>)| -> bool {
+            let (fs, ss) = (cand.0.len() as u128, cand.1.len().min(cand.2.len()) as u128);
+            let (bf, bs) = (cur.0.len() as u128, cur.1.len().min(cur.2.len()) as u128);
+            let lhs = fs * bs;
+            let rhs = bf * ss;
+            lhs < rhs || (lhs == rhs && ss > bs)
+        };
     for c in cuts.into_iter().flatten() {
         let small = c.1.len().min(c.2.len());
         if small == 0 {
@@ -1813,11 +1794,7 @@ fn debug_assert_valid_separator(
 
 /// Stitches the top-level separator tree and the independently ordered leaf
 /// [`NestedDissection`]s into one unified global [`NestedDissection`].
-fn stitch_top_tree(
-    top: &TopNode,
-    leaf_nds: &[NestedDissection],
-    n: usize,
-) -> NestedDissection {
+fn stitch_top_tree(top: &TopNode, leaf_nds: &[NestedDissection], n: usize) -> NestedDissection {
     let mut order: Vec<u32> = Vec::with_capacity(n);
     let mut parent: Vec<u32> = Vec::new();
     let mut begin: Vec<u32> = Vec::new();
@@ -1911,7 +1888,10 @@ mod tests {
         let (cch1, _) = build(&g, &cfg1);
         let (cch4, _) = build(&g, &cfg4);
         assert_eq!(cch1.validate(), Ok(()));
-        assert_eq!(cch1, cch4, "two-level must be bit-identical across thread counts");
+        assert_eq!(
+            cch1, cch4,
+            "two-level must be bit-identical across thread counts"
+        );
 
         let mut m = Metric::new(&cch1);
         m.customize(&cch1, &w).unwrap();
@@ -1986,8 +1966,21 @@ mod tests {
         let mut q = Query::new(&cch);
         let mut dij = Dijkstra::new(n);
         // Cross-continent, intra-continent, and island pairs.
-        for &s in &[0u32, 100, 399, n1 as u32, (n1 + 200) as u32, (n1 + n2) as u32] {
-            for &t in &[15u32, 350, (n1 + 10) as u32, (n1 + 399) as u32, (n1 + n2 + 63) as u32] {
+        for &s in &[
+            0u32,
+            100,
+            399,
+            n1 as u32,
+            (n1 + 200) as u32,
+            (n1 + n2) as u32,
+        ] {
+            for &t in &[
+                15u32,
+                350,
+                (n1 + 10) as u32,
+                (n1 + 399) as u32,
+                (n1 + n2 + 63) as u32,
+            ] {
                 assert_eq!(
                     q.distance(&cch, &m, s, t),
                     dij.run(&g, &w, s, Some(t)),

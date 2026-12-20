@@ -234,10 +234,7 @@ pub fn nested_dissection(
         .iter()
         .map(|&u| (lon[u as usize] as f64 * k, lat[u as usize] as f64))
         .collect();
-    let ctx = Ctx {
-        cfg: &cfg,
-        xy: &xy,
-    };
+    let ctx = Ctx { cfg: &cfg, xy: &xy };
     let nc = red.core_count();
     let core_tree = if nc == 0 {
         Tree::default()
@@ -287,9 +284,15 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
     }
 
     enum Task {
-        Dissect { node_id: usize, part: Part },
+        Dissect {
+            node_id: usize,
+            part: Part,
+        },
         DissectBatch(Vec<(usize, Part)>),
-        CutDir { job: Arc<CutJob>, dir: usize },
+        CutDir {
+            job: Arc<CutJob>,
+            dir: usize,
+        },
         BuildSub {
             node_id: usize,
             parent: Arc<Part>,
@@ -474,13 +477,7 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
         pool.push_children(node_id, own, children);
     }
 
-    fn run_cut_dir(
-        ctx: &Ctx,
-        pool: &Pool,
-        job: Arc<CutJob>,
-        dir: usize,
-        ws: &mut WorkerScratch,
-    ) {
+    fn run_cut_dir(ctx: &Ctx, pool: &Pool, job: Arc<CutJob>, dir: usize, ws: &mut WorkerScratch) {
         let cfg = ctx.cfg;
         let k = cfg.directions;
         let g = LocalGraph {
@@ -488,7 +485,15 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
             head: &job.part.head,
         };
         let init = ((job.part.n() as f64 * cfg.init_fraction) as usize).max(1);
-        inertial_order_into(ctx, &job.part, dir, k, &mut ws.pairs, &mut ws.tmp, &mut ws.order);
+        inertial_order_into(
+            ctx,
+            &job.part,
+            dir,
+            k,
+            &mut ws.pairs,
+            &mut ws.tmp,
+            &mut ws.order,
+        );
         let mut fc = FlowCutter::with_scratch(&g, std::mem::take(&mut ws.fc));
         let res = fc.run(&ws.order, init, cfg.min_balance);
         ws.fc = fc.into_scratch();
@@ -554,8 +559,12 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
                             } else {
                                 let comps = components(&part.first_out, &part.head);
                                 if comps.len() > 1 {
-                                    let children =
-                                        split_components(&part, comps, ctx.cfg.leaf_size, &mut ws.sub);
+                                    let children = split_components(
+                                        &part,
+                                        comps,
+                                        ctx.cfg.leaf_size,
+                                        &mut ws.sub,
+                                    );
                                     pool.push_children(node_id, Vec::new(), children);
                                 } else if ctx.cfg.cutter == Cutter::FlowCutter
                                     && ctx.cfg.directions > 1
@@ -689,9 +698,8 @@ fn split_components(
 fn pick_best_cut(results: Vec<Option<crate::cutter::Cut>>) -> Option<crate::cutter::Cut> {
     let mut best: Option<crate::cutter::Cut> = None;
     for c in results.into_iter().flatten() {
-        let score = |c: &crate::cutter::Cut| {
-            (c.sep.len() as u64, c.a.len().min(c.b.len()).max(1) as u64)
-        };
+        let score =
+            |c: &crate::cutter::Cut| (c.sep.len() as u64, c.a.len().min(c.b.len()).max(1) as u64);
         let take = match &best {
             None => true,
             Some(b) => {

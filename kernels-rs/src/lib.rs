@@ -360,18 +360,18 @@ fn radix_sort(
                 let i32 = ((di.as_ptr() as usize) & 31) == 0;
                 unsafe {
                     match (k32, i32) {
-                        (true, true) => {
-                            radix_scatter_buffered_nt_avx2::<true, true>(sk, si, dk, di, count, shift)
-                        }
-                        (true, false) => {
-                            radix_scatter_buffered_nt_avx2::<true, false>(sk, si, dk, di, count, shift)
-                        }
-                        (false, true) => {
-                            radix_scatter_buffered_nt_avx2::<false, true>(sk, si, dk, di, count, shift)
-                        }
-                        (false, false) => {
-                            radix_scatter_buffered_nt_avx2::<false, false>(sk, si, dk, di, count, shift)
-                        }
+                        (true, true) => radix_scatter_buffered_nt_avx2::<true, true>(
+                            sk, si, dk, di, count, shift,
+                        ),
+                        (true, false) => radix_scatter_buffered_nt_avx2::<true, false>(
+                            sk, si, dk, di, count, shift,
+                        ),
+                        (false, true) => radix_scatter_buffered_nt_avx2::<false, true>(
+                            sk, si, dk, di, count, shift,
+                        ),
+                        (false, false) => radix_scatter_buffered_nt_avx2::<false, false>(
+                            sk, si, dk, di, count, shift,
+                        ),
                     }
                 }
             } else {
@@ -1073,7 +1073,9 @@ unsafe fn key_index_probe_avx2(
                     let b = (diff >> shift) as usize;
                     let lo = unsafe { *dir.get_unchecked(b) } as usize;
                     let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
-                    unsafe { *out.get_unchecked_mut(i) = search_bucket_pos_avx2(keys, lo, hi, key) };
+                    unsafe {
+                        *out.get_unchecked_mut(i) = search_bucket_pos_avx2(keys, lo, hi, key)
+                    };
                 }
             }
             return;
@@ -1149,7 +1151,11 @@ unsafe fn key_index_probe_avx2(
                 let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
                 let p = unsafe { search_bucket_pos_avx2(keys, lo, hi, key) };
                 unsafe {
-                    *out.get_unchecked_mut(i) = if p >= 0 { *rows.get_unchecked(p as usize) } else { -1 };
+                    *out.get_unchecked_mut(i) = if p >= 0 {
+                        *rows.get_unchecked(p as usize)
+                    } else {
+                        -1
+                    };
                 }
             }
         }
@@ -1194,7 +1200,11 @@ unsafe fn key_index_probe_avx2(
         let key = unsafe { *probes.get_unchecked(i) };
         let p = unsafe { search_bucket_pos_avx2(keys, lo, hi, key) };
         unsafe {
-            *out.get_unchecked_mut(i) = if p >= 0 { *rows.get_unchecked(p as usize) } else { -1 };
+            *out.get_unchecked_mut(i) = if p >= 0 {
+                *rows.get_unchecked(p as usize)
+            } else {
+                -1
+            };
         }
         let j_key = i + PF_KEY;
         if j_key < len {
@@ -2069,12 +2079,7 @@ pub unsafe extern "C" fn osmk_pbf_delta_zigzag(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
-unsafe fn pbf_delta_coords_unit_bmi2(
-    src: *const u8,
-    len: usize,
-    dst: *mut i32,
-    cap: usize,
-) -> i64 {
+unsafe fn pbf_delta_coords_unit_bmi2(src: *const u8, len: usize, dst: *mut i32, cap: usize) -> i64 {
     use std::arch::x86_64::_pext_u64;
     let mut i = 0usize;
     let mut k = 0usize;
@@ -2478,8 +2483,7 @@ pub unsafe extern "C" fn osmk_pbf_scan_way_group(
                         ep += 8;
                     }
                     2 => {
-                        let Some(rl) =
-                            (unsafe { read_varint63_checked(src, &mut ep, elt_limit) })
+                        let Some(rl) = (unsafe { read_varint63_checked(src, &mut ep, elt_limit) })
                         else {
                             return -1;
                         };
@@ -2575,11 +2579,7 @@ unsafe fn read_str_id_fast(ptr: *const u8, i: &mut usize, nstrings: i64) -> i32 
         return -1;
     };
     let v = ((raw << 1) as i64) >> 1;
-    if v < 0 || v >= nstrings {
-        -1
-    } else {
-        v as i32
-    }
+    if v < 0 || v >= nstrings { -1 } else { v as i32 }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3193,16 +3193,34 @@ unsafe fn gather_single_prim<S: Copy, D: Copy, F: Fn(S) -> D>(
                 unsafe { prefetch_t0(src.add(pi as usize)) };
             }
             let i = unsafe { *rows.get_unchecked(k) } >> 1;
-            unsafe { *dst.add(k) = if i >= 0 { map(*src.add(i as usize)) } else { zero } };
+            unsafe {
+                *dst.add(k) = if i >= 0 {
+                    map(*src.add(i as usize))
+                } else {
+                    zero
+                }
+            };
         }
         for k in len - PF..len {
             let i = unsafe { *rows.get_unchecked(k) } >> 1;
-            unsafe { *dst.add(k) = if i >= 0 { map(*src.add(i as usize)) } else { zero } };
+            unsafe {
+                *dst.add(k) = if i >= 0 {
+                    map(*src.add(i as usize))
+                } else {
+                    zero
+                }
+            };
         }
     } else {
         for (k, &tr) in rows.iter().enumerate() {
             let i = tr >> 1;
-            unsafe { *dst.add(k) = if i >= 0 { map(*src.add(i as usize)) } else { zero } };
+            unsafe {
+                *dst.add(k) = if i >= 0 {
+                    map(*src.add(i as usize))
+                } else {
+                    zero
+                }
+            };
         }
     }
 }
@@ -7835,28 +7853,100 @@ pub unsafe extern "C" fn osmk_merge_drain1(
 
         let (w, bn, bsrc, rnode) = match (stop_on_tie, m0) {
             (false, 0) => merge_drain1_impl::<0, false>(
-                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
-                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs,
+                &is32,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (false, 1) => merge_drain1_impl::<1, false>(
-                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
-                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs,
+                &is32,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (false, _) => merge_drain1_impl::<2, false>(
-                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
-                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs,
+                &is32,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (true, 0) => merge_drain1_impl::<0, true>(
-                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
-                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs,
+                &is32,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (true, 1) => merge_drain1_impl::<1, true>(
-                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
-                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs,
+                &is32,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (true, _) => merge_drain1_impl::<2, true>(
-                k, batch_size, &ptrs, &is32, &mut pos, &len, &alive, &mut tree, &mut cur_k0,
-                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs,
+                &is32,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
         };
 
@@ -8005,8 +8095,12 @@ pub unsafe extern "C" fn osmk_merge_drain2(
             let al = untag_i64(*alive_t.add(i)) != 0;
             alive.get_unchecked_mut(i).write(al);
             if al {
-                cur_k0.get_unchecked_mut(i).write(untag_i64(*cur_k0_t.add(i)));
-                cur_k1.get_unchecked_mut(i).write(untag_i64(*cur_k1_t.add(i)));
+                cur_k0
+                    .get_unchecked_mut(i)
+                    .write(untag_i64(*cur_k0_t.add(i)));
+                cur_k1
+                    .get_unchecked_mut(i)
+                    .write(untag_i64(*cur_k1_t.add(i)));
             } else {
                 cur_k0.get_unchecked_mut(i).write(i64::MAX);
                 cur_k1.get_unchecked_mut(i).write(0);
@@ -8021,36 +8115,156 @@ pub unsafe extern "C" fn osmk_merge_drain2(
 
         let (w, bn, bsrc, rnode) = match (stop_on_tie, m0, k1_mode) {
             (false, 0, 0) => merge_drain2_impl::<0, 0, false>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
-                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (false, 0, 1) => merge_drain2_impl::<0, 1, false>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
-                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (false, 1, 1) => merge_drain2_impl::<1, 1, false>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
-                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (false, _, _) => merge_drain2_impl::<2, 2, false>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
-                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (true, 0, 0) => merge_drain2_impl::<0, 0, true>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
-                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (true, 0, 1) => merge_drain2_impl::<0, 1, true>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
-                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (true, 1, 1) => merge_drain2_impl::<1, 1, true>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
-                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (true, _, _) => merge_drain2_impl::<2, 2, true>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &alive,
-                &mut tree, &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &alive,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
         };
 
@@ -8598,10 +8812,7 @@ fn rice_bit_len32(v: u32) -> usize {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn rice_load_block_32_avx2(
-    src_tagged: *const i64,
-    blk: &mut [u32; 32],
-) -> (u32, u32, bool) {
+unsafe fn rice_load_block_32_avx2(src_tagged: *const i64, blk: &mut [u32; 32]) -> (u32, u32, bool) {
     use std::arch::x86_64::*;
     let sign_mask = _mm256_set1_epi64x(i64::MIN);
     let bias_i32 = _mm256_set1_epi64x(0x8000_0000i64);
@@ -9476,10 +9687,38 @@ mod item234_tests {
 
         // Mixed 1..=9-byte deltas including negatives and zero.
         let deltas: Vec<i64> = vec![
-            0, 1, -1, 63, -64, 64, -65, 8191, -8192, 123_456, -987_654,
-            10_000_000, -20_000_000, 1_000_000_000, -1_000_000_000,
-            1i64 << 40, -(1i64 << 40), 1i64 << 55, -(1i64 << 55),
-            7, -3, 0, 42, -99, 1024, -2048, 5, 6, 7, 8, 9, 10,
+            0,
+            1,
+            -1,
+            63,
+            -64,
+            64,
+            -65,
+            8191,
+            -8192,
+            123_456,
+            -987_654,
+            10_000_000,
+            -20_000_000,
+            1_000_000_000,
+            -1_000_000_000,
+            1i64 << 40,
+            -(1i64 << 40),
+            1i64 << 55,
+            -(1i64 << 55),
+            7,
+            -3,
+            0,
+            42,
+            -99,
+            1024,
+            -2048,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
         ];
         let mut buf = Vec::new();
         let mut expected = Vec::new();
@@ -9502,16 +9741,42 @@ mod item234_tests {
         // Cap too small -> -1.
         assert_eq!(
             unsafe {
-                osmk_pbf_delta_zigzag(buf.as_ptr(), buf.len(), out_i64.as_mut_ptr(), deltas.len() - 1)
+                osmk_pbf_delta_zigzag(
+                    buf.as_ptr(),
+                    buf.len(),
+                    out_i64.as_mut_ptr(),
+                    deltas.len() - 1,
+                )
             },
             -1
         );
 
         // Coords: fit in i32.
         let coord_deltas: Vec<i64> = vec![
-            488_566_140, 123, -456, 7890, -12345, 0, 1, -1, 500_000, -250_000,
-            -488_566_140, -1_800_000_000, 1_800_000_000, 23_495_000, -12, 34,
-            -56, 78, 99999, -88888, 1, 2, 3, 4,
+            488_566_140,
+            123,
+            -456,
+            7890,
+            -12345,
+            0,
+            1,
+            -1,
+            500_000,
+            -250_000,
+            -488_566_140,
+            -1_800_000_000,
+            1_800_000_000,
+            23_495_000,
+            -12,
+            34,
+            -56,
+            78,
+            99999,
+            -88888,
+            1,
+            2,
+            3,
+            4,
         ];
         let mut cbuf = Vec::new();
         let mut cexp = Vec::new();

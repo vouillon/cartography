@@ -392,7 +392,10 @@ fn decodes_v3_through_abi_v4() {
         std::ptr::copy_nonoverlapping(closed.as_ptr(), td_input(), closed.len());
     }
     // Wrong expected count -> Mismatch (-8)
-    assert_eq!(td_decode_v3(closed.len() as u32, 4, 1), Error::Mismatch.code());
+    assert_eq!(
+        td_decode_v3(closed.len() as u32, 4, 1),
+        Error::Mismatch.code()
+    );
     assert_eq!(td_decode_v3(closed.len() as u32, 5, 1), 0);
     assert_eq!(td_point_count(), 5);
     assert_eq!(td_group_count(), 1);

@@ -192,7 +192,10 @@ impl Reduced {
         }
         for ch in &chains {
             if ch.a != ch.b {
-                let (ca, cb) = (core_of[ch.a as usize] as usize, core_of[ch.b as usize] as usize);
+                let (ca, cb) = (
+                    core_of[ch.a as usize] as usize,
+                    core_of[ch.b as usize] as usize,
+                );
                 raw_off[ca + 1] += 1;
                 raw_off[cb + 1] += 1;
             }
