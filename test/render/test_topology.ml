@@ -785,9 +785,13 @@ let lat0 = 496_000_000
 let transform_topo = Tiers.new_topo_stats ()
 
 let transform_prop (tier_index, c) =
-  (* The case scaled to 1e-7 degree: tolerances of tiers 1 and 2 are 38 and 4.8 m, a
-     unit of longitude 1.1 cm (0.7 cm here). *)
-  let s = if tier_index = 1 then 40 else 5 in
+  (* Scale the random polygon to the tier's simplification tolerance so DP actually
+     exercises self-intersection repair across every simplified tier. *)
+  let s =
+    max 1
+      (int_of_float
+         (Float.round (Tiers.tolerance_m Tiers.defaults.(tier_index) /. 0.95)))
+  in
   let rings =
     Array.map
       (fun (xs, ys) ->
@@ -833,12 +837,12 @@ let transform_prop (tier_index, c) =
 
 let test_transform () =
   run
-    "Tiers.transform: output polygons valid whenever the source is (tiers 1 \
-     and 2)"
+    "Tiers.transform: output polygons valid whenever the source is (tiers 1 to \
+     3)"
     ~count:1500
     (QCheck.make
        ~print:(fun (t, c) -> Printf.sprintf "tier %d, %s" t (print_case c))
-       QCheck.Gen.(pair (int_range 1 2) case_gen))
+       QCheck.Gen.(pair (int_range 1 3) case_gen))
     transform_prop;
   let total a = Array.fold_left ( + ) 0 a in
   let t = transform_topo in
@@ -1221,9 +1225,12 @@ let grid_transform_counts =
   Array.make 2 0 (* polygons checked, skipped (source invalid on the grid) *)
 
 let grid_transform_prop (tier_index, c) =
-  (* Larger than above (a unit 1.1 m and 0.13 m), so that more sources stay valid on the
-     grid of 10 and 1 m. *)
-  let s = if tier_index = 1 then 100 else 12 in
+  (* Larger than above so that more sources stay valid on the 10 m and 1 m grids. *)
+  let s =
+    max 1
+      (int_of_float
+         (Float.round (Tiers.tolerance_m Tiers.defaults.(tier_index) /. 0.38)))
+  in
   let rings =
     Array.map
       (fun (xs, ys) ->
@@ -1284,11 +1291,11 @@ let grid_transform_prop (tier_index, c) =
 let test_grid_transform () =
   run
     "Tiers.transform ~grid: output polygons valid on the grid unless their \
-     source is not (tiers 1 and 2)"
+     source is not (tiers 1 to 3)"
     ~count:1500
     (QCheck.make
        ~print:(fun (t, c) -> Printf.sprintf "tier %d, %s" t (print_case c))
-       QCheck.Gen.(pair (int_range 1 2) case_gen))
+       QCheck.Gen.(pair (int_range 1 3) case_gen))
     grid_transform_prop;
   let total a = Array.fold_left ( + ) 0 a in
   let t = grid_transform_topo in

@@ -126,7 +126,7 @@ let classes =
     road "road_path" (hex 0x444444) ~size:10. ~offset_px:9. ~max_angle:30.
       ~min_zoom:16. ~base:550_000;
     label "river" water_blue ~kind:Waterway ~size:12. ~italic:true
-      ~repeat_px:500. ~min_zoom:9. ~base:520_000;
+      ~repeat_px:500. ~min_zoom:10. ~base:520_000;
     label "stream" water_blue ~kind:Waterway ~size:10. ~italic:true
       ~offset_px:8.5 ~max_angle:30. ~repeat_px:400. ~min_zoom:15. ~base:510_000;
     area "water" water_blue ~size:12. ~italic:true ~min_zoom:8. ~base:350_000;

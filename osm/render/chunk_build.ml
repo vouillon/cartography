@@ -159,7 +159,7 @@ let feature_bytes f =
     ~np:(Array.length f.parts - 1)
     ~nt_indices:(Array.length f.triangles)
 
-let v3_quantum tier = match tier with 0 | 1 -> 10. | 2 -> 1. | _ -> 0.1
+let v3_quantum tier = match tier with 0 | 1 -> 10. | 2 | 3 -> 1. | _ -> 0.1
 
 (* ---- Cuts at jumps ---- *)
 

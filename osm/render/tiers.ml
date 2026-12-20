@@ -68,8 +68,9 @@ let tier ?(detail_zoom = nan) ?(tolerance_px = 0.5) ?(drop_px = 1.)
 let defaults =
   [|
     tier 0. 7.;
-    tier 7. 11.;
-    tier 11. 14.;
+    tier 7. 10.;
+    tier 10. 12.;
+    tier 12. 14.;
     tier 14. infinity ~detail_zoom:16. ~tolerance_px:0. ~drop_px:0.
       ~min_area_px:0. ~chain_px:256.;
   |]

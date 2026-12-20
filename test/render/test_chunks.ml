@@ -2120,6 +2120,7 @@ let test_layering () =
   let tb max_zoom =
     List.map (Layering.tier_bucket ~max_zoom) [ 0; 1; 2; 4; 5; 6 ]
   in
+  let last = Array.length Tiers.defaults - 1 in
   check
     (Printf.sprintf "layering: tier buckets (arrows from %g, casings from %g)"
        Layering.arrow_zoom Layering.casing_zoom)
@@ -2127,8 +2128,8 @@ let test_layering () =
     && tb infinity = [ 0; 1; 2; 4; 5; 6 ]
     && tb 14. = [ 0; 1; 1; 0; 1; 1 ]
     && tb 11. = [ 0; 0; 0; 0; 0; 0 ]
-    && Tiers.directed Tiers.defaults.(3)
-    && not (Array.exists Tiers.directed (Array.sub Tiers.defaults 0 3)))
+    && Tiers.directed Tiers.defaults.(last)
+    && not (Array.exists Tiers.directed (Array.sub Tiers.defaults 0 last)))
     (String.concat " " (List.map string_of_int (tb 14.)))
 
 (* Cycle lanes (Style.lane_classes): the side of the line drawn (one-way roads against
@@ -2579,15 +2580,15 @@ let check_labels name (m : Map_manifest.t) src =
     match name with
     | "monaco" ->
         [
-          ("Monaco", "town", [ 1; 2; 3 ]);
-          ("Monte-Carlo", "suburb", [ 2; 3 ]);
-          ("Boulevard du Larvotto", "road_primary", [ 2; 3 ]);
+          ("Monaco", "town", [ 1; 2; 3; 4 ]);
+          ("Monte-Carlo", "suburb", [ 2; 3; 4 ]);
+          ("Boulevard du Larvotto", "road_primary", [ 3; 4 ]);
         ]
     | "liechtenstein" ->
         [
-          ("Vaduz", "town", [ 1; 2; 3 ]);
-          ("Schaan", "town", [ 1; 2; 3 ]);
-          ("Rhein", "river", [ 1; 2; 3 ]);
+          ("Vaduz", "town", [ 1; 2; 3; 4 ]);
+          ("Schaan", "town", [ 1; 2; 3; 4 ]);
+          ("Rhein", "river", [ 2; 3; 4 ]);
         ]
     | _ -> []
   in
@@ -2763,18 +2764,10 @@ let check_labels name (m : Map_manifest.t) src =
      once painted over its clearings. *)
 let known_inexact =
   [
-    ("monaco", ([| 0; 0; 0; 0 |], [| 0; 0; 0; 0 |]));
-    ("liechtenstein", ([| 0; 3; 0; 1 |], [| 0; 0; 0; 0 |]));
-    (* Tier 1, 40 -> 48 with the style updates of 281e182 to 2398c78 (fill classes
-       wetland, bridge_deck, aerodrome, military added, protected_area removed: 50 more
-       fill rows). 19 rows left the list and 27 entered it, one of a new class (a
-       wetland), the others woods, grass, residential and industrial areas already
-       filled before. The frame, from the extent of the filled areas' centres, moved by
-       (2, 1) units, which moves the tier's grid: the likely reason the set of polygons
-       degenerate on it changed. All 48 have their triangles' area exact: polygons that
-       self-touch once snapped, their fallback triangles holding a clockwise sliver.
-       One row of tier 3 has a wrong area. *)
-    ("luxembourg", ([| 0; 48; 23; 10 |], [| 0; 0; 0; 1 |]));
+    ("monaco", ([| 0; 0; 0; 0; 0 |], [| 0; 0; 0; 0; 0 |]));
+    ("liechtenstein", ([| 0; 0; 0; 0; 1 |], [| 0; 0; 0; 0; 0 |]));
+    (* Tier 1 (7..10), tier 2 (10..12), tier 3 (12..14), tier 4 (14..inf). *)
+    ("luxembourg", ([| 0; 48; 48; 23; 10 |], [| 0; 0; 0; 0; 1 |]));
   ]
 
 let check_v3_rows name ~base db (m : Map_manifest.t) =

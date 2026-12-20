@@ -112,10 +112,10 @@ type tier = {
 }
 
 val defaults : tier array
-(** [\[0, 7)], [\[7, 11)], [\[11, 14)], [\[14, inf)]; tolerance 0.5 pixel, drop
-    below 1 pixel, except the last tier (neither); grid of 1024 pixels (at zoom
-    16 for the last tier: 2.4 km); joined lines cut into runs of 256 pixels in
-    the last tier only (611 m), whole in the others. *)
+(** [\[0, 7)], [\[7, 10)], [\[10, 12)], [\[12, 14)], [\[14, inf)]; tolerance 0.5
+    pixel, drop below 1 pixel, except the last tier (neither); grid of 1024
+    pixels (at zoom 16 for the last tier: 2.4 km); joined lines cut into runs of
+    256 pixels in the last tier only (611 m), whole in the others. *)
 
 val pixel_m : float -> float
 (** Mercator metres per pixel at a zoom. *)

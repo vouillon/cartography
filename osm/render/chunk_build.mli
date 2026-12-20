@@ -248,7 +248,8 @@ val jump_margin : format_v3:bool -> index:int -> Tiers.tier -> float
     {!v3_quantum}). *)
 
 val v3_quantum : int -> float
-(** The quantum of a tier in format v3, Mercator metres: 10, 10, 1, then 0.1. *)
+(** The quantum of a tier in format v3, Mercator metres: 10, 10, 1, 1, then 0.1.
+*)
 
 val point_layout : cls:int -> closed:bool -> int array -> int
 (** [point_layout ~cls ~closed parts]: the number of points a feature takes in a

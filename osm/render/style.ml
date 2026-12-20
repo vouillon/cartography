@@ -1019,14 +1019,17 @@ let class_defs =
     line "river_intermittent"
       (all [ is "waterway" [ "river"; "canal" ]; intermittent; not_ in_tunnel ])
       [
-        stroke ~z:22
+        stroke ~min_zoom:10. ~z:22
           ~dash:(dashes ~widths:(4., 2.5) 8. 4.)
           (hex 0x8ec3d6)
           (metres 10. ~min_px:1.2 ~max_px:32.);
       ];
     line "river"
       (all [ is "waterway" [ "river"; "canal" ]; not_ in_tunnel ])
-      [ stroke ~z:22 (hex 0xaad3df) (metres 12. ~min_px:1.2 ~max_px:40.) ];
+      [
+        stroke ~min_zoom:10. ~z:22 (hex 0xaad3df)
+          (metres 12. ~min_px:1.2 ~max_px:40.);
+      ];
     line "stream_intermittent"
       (all
          [

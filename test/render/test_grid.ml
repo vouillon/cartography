@@ -268,9 +268,10 @@ let check_case c =
       else stats := (a, b + 1, cc);
       (* Shattered on cells of 4 to 40 quanta (a tier whose grid is that size). *)
       let cells = 4 + (Hashtbl.hash c.rings mod 37) in
+      let full_tier = Tiers.defaults.(Array.length Tiers.defaults - 1) in
       let tier =
         {
-          Tiers.defaults.(3) with
+          full_tier with
           grid_px = float cells *. c.q /. Tiers.pixel_m 16.;
         }
       in
@@ -520,7 +521,8 @@ let check_fallback c =
   | Some sn when not (Array.exists Fun.id sn.flagged) -> ()
   | Some sn ->
       (* Whole: a tier whose cells hold the polygon. *)
-      let tier = { Tiers.defaults.(3) with grid_px = 1e6 } in
+      let full_tier = Tiers.defaults.(Array.length Tiers.defaults - 1) in
+      let tier = { full_tier with grid_px = 1e6 } in
       let rows, cut =
         Tiers.transform_full
           ~grid:(g, Tiers.new_snap_stats ())
@@ -580,7 +582,7 @@ let check_fallback c =
       (* Shattered on small cells. *)
       let tier =
         {
-          Tiers.defaults.(3) with
+          full_tier with
           grid_px = float c.fcells *. c.fq /. Tiers.pixel_m 16.;
         }
       in
@@ -716,7 +718,8 @@ let check_pieces c =
       fmt
   in
   let poly = shape_of_rings c.frings in
-  let whole_tier = { Tiers.defaults.(3) with grid_px = 1e6 } in
+  let full_tier = Tiers.defaults.(Array.length Tiers.defaults - 1) in
+  let whole_tier = { full_tier with grid_px = 1e6 } in
   let wrows, wcut =
     Tiers.transform_full
       ~grid:(g, Tiers.new_snap_stats ())
@@ -725,7 +728,7 @@ let check_pieces c =
   if wcut then fail "shattered on large cells";
   let tier =
     {
-      Tiers.defaults.(3) with
+      full_tier with
       grid_px = float c.fcells *. c.fq /. Tiers.pixel_m 16.;
     }
   in
@@ -860,13 +863,14 @@ let test_cells_by_latitude () =
                 Printf.sprintf "%d%s" s (if c then "" else " (corner off)"))
               sides)))
     Tiers.defaults;
+  let last = Array.length Tiers.defaults - 1 in
   let g =
     {
       Tiers.frame = frame_at 70.;
-      quantum = Osm_render.Chunk_build.v3_quantum 3;
+      quantum = Osm_render.Chunk_build.v3_quantum last;
     }
   in
-  let tier = Tiers.defaults.(3) in
+  let tier = Tiers.defaults.(last) in
   let side = Tiers.grid_cell g tier and cx, cy = Tiers.grid_cell_origin g in
   let x0 = cx + (side / 2) and y0 = cy + (side / 2) in
   let x1 = x0 + (3 * side) and y1 = y0 + (3 * side) in
@@ -919,9 +923,10 @@ let test_cells_by_latitude () =
 let test_too_big () =
   let st = Random.State.make [| 17 |] in
   let kept = ref [] and tried = ref 0 in
+  let full_tier = Tiers.defaults.(Array.length Tiers.defaults - 1) in
   let tier_of c =
     {
-      Tiers.defaults.(3) with
+      full_tier with
       grid_px = float c.fcells *. c.fq /. Tiers.pixel_m 16.;
     }
   in
@@ -1674,7 +1679,7 @@ let test_lux_way () =
     }
     ring;
   one "source"
-    { Tiers.defaults.(1) with grid_px = 1e9 }
+    { Tiers.defaults.(1) with detail_zoom = 11.; grid_px = 1e9 }
     ( true,
       lux_source_x,
       lux_source_y,
@@ -1782,7 +1787,8 @@ let check_valid_source c =
   if not (Osm_render.Topology.valid src) then true
   else begin
     vstats.(0) <- vstats.(0) + 1;
-    let k = if c.fq = 10. then 1 else if c.fq = 1. then 2 else 3 in
+    let last = Array.length Tiers.defaults - 1 in
+    let k = if c.fq = 10. then 1 else if c.fq = 1. then 3 else last in
     let tier =
       { Tiers.defaults.(k) with grid_px = 1e9; min_area_px = 0.; drop_px = 0. }
     in
@@ -1794,12 +1800,12 @@ let check_valid_source c =
         ~topo:(Tiers.new_topo_stats ()) tier ~cls:wood (shape_of_rings c.frings)
     in
     vstats.(3) <- vstats.(3) + total st.fallback_whole;
-    if k = 3 then vstats.(6) <- vstats.(6) + total st.fallback_whole;
+    if k = last then vstats.(6) <- vstats.(6) + total st.fallback_whole;
     vstats.(4) <- vstats.(4) + total st.fallback_inexact;
-    (* Not simplified (tier 3): the row is snap_full's shape, whose inputs give the
+    (* Not simplified (last tier): the row is snap_full's shape, whose inputs give the
        fallback's sum. *)
     let sn =
-      if k = 3 then
+      if k = last then
         Tiers.snap_full (grid c.fq) (Tiers.new_snap_stats ()) ~cls:wood
           (shape_of_rings c.frings)
       else None
