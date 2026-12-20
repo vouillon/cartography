@@ -54,6 +54,8 @@ val draw :
   ?wrapped:bool ->
   ?arrows:float * float ->
   ?double_arrows:bool ->
+  ?portals:float ->
+  ?bridge_shadow:float ->
   ?dash:dash * int ->
   ?offset:float ->
   ?depth:float ->

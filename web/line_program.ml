@@ -42,7 +42,7 @@ void main() {
   }
   vec2 pa = (a - u_centre) * u_ppu;
   vec2 pb = (b - u_centre) * u_ppu;
-  float r = u_half_width + 1.5;
+  float r = max(u_half_width, 0.5) + 1.5;
   if (max(pa.x, pb.x) < -u_half_viewport.x - r || min(pa.x, pb.x) > u_half_viewport.x + r ||
       max(pa.y, pb.y) < -u_half_viewport.y - r || min(pa.y, pb.y) > u_half_viewport.y + r) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -93,7 +93,7 @@ uniform float u_ppu;           // device pixels per Mercator metre
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
 uniform float u_half_width;    // device pixels
 uniform int u_butt;            // 1: butt caps at polyline ends; 2: wrapped closed ring (ghosts at u_first-1, u_last+1)
-uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows
+uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows, 4: tunnel portals, 5: soft bridge shadow
 uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel)
 uniform highp sampler2D u_dist; // mode 2: (distance along the polyline, its length) per point
 uniform int u_dist_shift;      // mode 2: the texel of point i is i + u_dist_shift
@@ -153,7 +153,7 @@ void main() {
   v_scale = 1.0;
   vec2 pa = (a - u_centre) * u_ppu;
   vec2 pb = (b - u_centre) * u_ppu;
-  float rc = u_half_width + 2.0 * abs(u_offset) + 2.5;
+  float rc = max(u_half_width, 0.5) + 2.0 * abs(u_offset) + (u_mode == 4 ? 6.0 * u_arrow.y : (u_mode == 5 ? 1.5 * u_arrow.y + 2.5 : 2.5));
   if (max(pa.x, pb.x) < -u_half_viewport.x - rc || min(pa.x, pb.x) > u_half_viewport.x + rc ||
       max(pa.y, pb.y) < -u_half_viewport.y - rc || min(pa.y, pb.y) > u_half_viewport.y + rc) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -197,6 +197,34 @@ void main() {
     v_len = period;
     v_butt = vec2(0.5 * L, sh);
     v_arrow = vec4(0.5 * L - hl, hh, hl, 1.0 / length(vec2(hh, hl)));
+    gl_Position = vec4(p / u_half_viewport, u_depth, 1.0);
+    return;
+  }
+  if (u_mode == 4) {
+    // Tunnel portal wings (>====<) at polyline start/end points; cull all interior segments.
+    vec2 prev_pt = seg > u_first ? point(seg - 1) : vec2(1e30);
+    vec2 next_pt = seg + 1 < u_last ? point(seg + 2) : vec2(1e30);
+    bool end_a = abs(prev_pt.x) > 1e29;
+    bool end_b = abs(next_pt.x) > 1e29;
+    if ((!end_a && !end_b) || len <= 1e-3) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      v_pos = vec2(0.0);
+      v_len = 0.0;
+      v_butt = vec2(0.0);
+      v_arrow = vec4(0.0);
+      return;
+    }
+    float k = u_arrow.y;
+    float wing = 2.1 * k;
+    float thick = 0.65 * k;
+    float ry = u_half_width + wing + thick + 1.5;
+    float ea = end_a ? (wing + thick + 1.5) : 0.0;
+    float eb = end_b ? (wing + thick + 1.5) : 0.0;
+    vec2 p = (at_b ? pb + t * eb : pa - t * ea) + n * (side * ry);
+    v_pos = vec2(at_b ? len + eb : -ea, side * ry);
+    v_len = len;
+    v_butt = vec2(end_a ? 1.0 : 0.0, end_b ? 1.0 : 0.0);
+    v_arrow = vec4(wing, thick, 0.0, 0.0);
     gl_Position = vec4(p / u_half_viewport, u_depth, 1.0);
     return;
   }
@@ -276,7 +304,13 @@ void main() {
       clip_b = vec2(dot(bi, t), dot(bi, n));
     }
   }
-  float r = u_half_width + 1.0;
+  if (u_mode == 5) {
+    // Soft directional drop shadow perpendicular to the bridge only (never spills past butt ends).
+    float spread = u_arrow.y;
+    float dir_bias = dot(n, normalize(vec2(0.85, -1.0)));
+    v_dash = vec2(spread, dir_bias);
+  }
+  float r = (u_mode == 5) ? (u_half_width + 1.35 * u_arrow.y + 1.0) : (max(u_half_width, 0.5) + 1.0);
   float ea = butt_a ? 0.0 : r, eb = butt_b ? 0.0 : r;
   vec2 p = (at_b ? pb + t * eb : pa - t * ea) + n * (side * r);
   v_pos = vec2(at_b ? len + eb : -ea, side * r);
@@ -343,6 +377,32 @@ void main() {
     o_colour = col * alpha;
     return;
   }
+  if (u_mode == 4) {
+    float wing = v_arrow.x, thick = v_arrow.y;
+    float v = abs(v_pos.y) - u_half_width;
+    float d = 1e6;
+    if (v_butt.x > 0.5) {
+      float u = -v_pos.x;
+      float p1 = clamp(0.5 * (u + v), 0.0, wing);
+      float d1 = length(vec2(u - p1, v - p1));
+      float p2 = clamp(v_pos.x, 0.0, wing * 0.65);
+      float d2 = length(vec2(v_pos.x - p2, v));
+      d = min(d, min(d1, d2));
+    }
+    if (v_butt.y > 0.5) {
+      float u = v_pos.x - v_len;
+      float p1 = clamp(0.5 * (u + v), 0.0, wing);
+      float d1 = length(vec2(u - p1, v - p1));
+      float x_in = v_len - v_pos.x;
+      float p2 = clamp(x_in, 0.0, wing * 0.65);
+      float d2 = length(vec2(x_in - p2, v));
+      d = min(d, min(d1, d2));
+    }
+    float alpha = clamp(thick + 0.5 - d, 0.0, 1.0);
+    if (alpha <= 0.0) discard;
+    o_colour = u_colour * alpha;
+    return;
+  }
   bool full_clip = u_offset != 0.0;
   if ((full_clip || v_pos.x < 0.0) && dot(v_pos, v_arrow.xy) < -1e-3) discard;
   if ((full_clip || v_pos.x > v_len) && dot(vec2(v_pos.x - v_len, v_pos.y), v_arrow.zw) > 1e-3) discard;
@@ -350,6 +410,17 @@ void main() {
   if (v_butt.x < 0.5 && v_pos.x < 0.0) ax = v_pos.x;
   else if (v_butt.y < 0.5 && v_pos.x > v_len) ax = v_pos.x - v_len;
   float d = length(vec2(ax, v_pos.y));
+  if (u_mode == 5) {
+    float spread = v_dash.x;
+    float side_sign = v_pos.y >= 0.0 ? 1.0 : -1.0;
+    float s_eff = spread * (0.60 + 0.65 * clamp(side_sign * v_dash.y, -1.0, 1.0));
+    float edge = max(d - u_half_width, 0.0);
+    float t = clamp(1.0 - edge / max(s_eff, 0.5), 0.0, 1.0);
+    float alpha = t * t;
+    if (alpha <= 0.0) discard;
+    o_colour = u_colour * alpha;
+    return;
+  }
   float cover = 1.0;
   if (u_mode == 2) {
     // The pattern at the along coordinate clamped to the segment: in the caps (joins)
@@ -646,12 +717,16 @@ let set_centre t x y =
 type dash = { period : float; fraction : float; round : bool; fit : bool }
 
 let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
-    ?dash ?(offset = 0.) ?(depth = 0.) t ~first ~count ~colour ~half_width =
-  let gl = t.gl in
-  if
-    (not butt) && (not wrapped) && Option.is_none arrows && Option.is_none dash
-    && offset =. 0.
+    ?portals ?bridge_shadow ?dash ?(offset = 0.) ?(depth = 0.) t ~first ~count
+    ~colour ~half_width =
+  if count >= 2 && half_width >. 0.01 && colour.Map_format.Map_pack.a >. 0.001
   then begin
+    let gl = t.gl in
+    if
+      (not butt) && (not wrapped) && Option.is_none arrows
+      && Option.is_none portals && Option.is_none bridge_shadow
+      && Option.is_none dash && offset =. 0.
+    then begin
     let s = t.solid in
     if t.active_prog != `Solid then begin
       gl##useProgram s.s_program;
@@ -749,8 +824,28 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
       gl##uniform1i t.butt butt_i;
       t.last_butt <- butt_i
     end;
-    (match (arrows, dash) with
-    | Some (spacing, dpr), _ ->
+    (match (bridge_shadow, portals, arrows, dash) with
+    | Some spread, _, _, _ ->
+        if t.last_mode <> 5 then begin
+          gl##uniform1i t.mode 5;
+          t.last_mode <- 5
+        end;
+        if 0. <>. t.last_arrow_s || spread <>. t.last_arrow_d then begin
+          gl##uniform2f t.arrow (Js.float 0.) (Js.float spread);
+          t.last_arrow_s <- 0.;
+          t.last_arrow_d <- spread
+        end
+    | None, Some dpr, _, _ ->
+        if t.last_mode <> 4 then begin
+          gl##uniform1i t.mode 4;
+          t.last_mode <- 4
+        end;
+        if 0. <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
+          gl##uniform2f t.arrow (Js.float 0.) (Js.float dpr);
+          t.last_arrow_s <- 0.;
+          t.last_arrow_d <- dpr
+        end
+    | None, None, Some (spacing, dpr), _ ->
         let mode = if double_arrows then 3 else 1 in
         if t.last_mode <> mode then begin
           gl##uniform1i t.mode mode;
@@ -761,7 +856,7 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
           t.last_arrow_s <- spacing;
           t.last_arrow_d <- dpr
         end
-    | None, Some (d, shift) ->
+    | None, None, None, Some (d, shift) ->
         if t.cur_dist_width <> t.last_dist_width then begin
           gl##uniform1i t.dist_mask (t.cur_dist_width - 1);
           gl##uniform1i t.dist_wshift (width_shift t.cur_dist_width);
@@ -788,7 +883,7 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
           t.last_dash_r <- dr;
           t.last_dash_fit <- df
         end
-    | None, None ->
+    | None, None, None, None ->
         if t.last_mode <> 0 then begin
           gl##uniform1i t.mode 0;
           t.last_mode <- 0
@@ -800,6 +895,7 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
     gl##uniform1i t.first first;
     gl##uniform1i t.last (first + count - 1);
     gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))
+  end
   end
 
 (* ---- Points textures ---- *)

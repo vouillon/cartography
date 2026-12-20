@@ -63,6 +63,7 @@ val create :
   ?pattern_band:float ->
   ?offsets:bool ->
   ?shadows:bool ->
+  ?grain:bool ->
   ?depth:bool ->
   ?multidraw:bool ->
   Gl.ctx ->

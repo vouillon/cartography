@@ -2748,6 +2748,10 @@ let start_map hud url buf ~fetch_ms ~routing =
       ?pattern_band:(Option.bind (param "patband") float_of_string_opt)
       ~offsets:(match param "offset" with Some "0" -> false | _ -> true)
       ~shadows:(match param "shadows" with Some "0" -> false | _ -> true)
+      ~grain:
+        ((match param "grain" with Some "0" -> false | _ -> true)
+        && (match param "pattern" with Some "0" -> false | _ -> true)
+        && match param "shadows" with Some "0" -> false | _ -> true)
       ~depth ~multidraw gl m
   in
   let persist_enabled =

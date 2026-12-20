@@ -24,7 +24,7 @@ let create ?(msaa = true) ?(depth = false) canvas =
   attrs##.antialias := Js.bool msaa;
   attrs##.alpha := Js._false;
   attrs##.depth := Js.bool depth;
-  attrs##.stencil := Js._false;
+  attrs##.stencil := Js.bool depth;
   attrs##.premultipliedAlpha := Js._true;
   match Js.Opt.to_option (WebGL2.getContextWithAttributes canvas attrs) with
   | Some gl -> gl

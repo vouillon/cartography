@@ -26,6 +26,56 @@ out vec4 o_colour;
 void main() { o_colour = u_colour; }
 |}
 
+let paper_grain_glsl =
+  {|uniform vec2 u_grain_vp;
+uniform vec4 u_grain0;
+uniform vec4 u_grain1;
+float hash21(vec2 p) {
+  p = mod(p, 256.0);
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+float vnoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0));
+  float d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float octave_grain(vec2 q) {
+  float c = vnoise(q) - 0.5;
+  float f = vnoise(q * 2.0) - 0.5;
+  return 0.70 * c + 0.30 * f;
+}
+float paper_grain(vec2 fc) {
+  vec2 d = fc - u_grain_vp;
+  float g = u_grain0.w * octave_grain(d * u_grain0.z + u_grain0.xy)
+          + u_grain1.w * octave_grain(d * u_grain1.z + u_grain1.xy);
+  return g * 0.068;
+}
+|}
+
+let fill_fragment_grain =
+  {|#version 300 es
+precision mediump float;
+uniform vec4 u_colour;  // premultiplied
+out vec4 o_colour;
+|}
+  ^ paper_grain_glsl
+  ^ {|void main() {
+  if (u_colour.a >= 0.99) {
+    float g = paper_grain(gl_FragCoord.xy);
+    o_colour = vec4(clamp(u_colour.rgb + g, 0.0, 1.0), u_colour.a);
+  } else {
+    o_colour = u_colour;
+  }
+}
+|}
+
 let max_multi_batch = 64
 
 let multi_fill_vertex =
@@ -52,6 +102,19 @@ precision mediump float;
 flat in mediump vec4 v_colour;
 out vec4 o_colour;
 void main() { o_colour = v_colour; }
+|}
+
+let multi_fill_fragment_grain =
+  {|#version 300 es
+precision mediump float;
+flat in mediump vec4 v_colour;
+out vec4 o_colour;
+|}
+  ^ paper_grain_glsl
+  ^ {|void main() {
+  float g = paper_grain(gl_FragCoord.xy);
+  o_colour = vec4(clamp(v_colour.rgb + g, 0.0, 1.0), v_colour.a);
+}
 |}
 
 (* Area patterns (Map_format.Pattern, its reference): the fill's triangles again, each
@@ -109,12 +172,19 @@ void main() {
 
 type decoder = Direct | Via_bytes | Wasm of Tri_wasm.t
 
+type grain_locs = {
+  g_vp : [ `vec2 ] WebGL.uniformLocation Js.t;
+  g_step0 : [ `vec4 ] WebGL.uniformLocation Js.t;
+  g_step1 : [ `vec4 ] WebGL.uniformLocation Js.t;
+}
+
 type fill_program = {
   fp : WebGL.program Js.t;
   f_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   f_scale : [ `vec2 ] WebGL.uniformLocation Js.t;
   f_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   f_depth : Js.number_t WebGL.uniformLocation Js.t;
+  f_grain : grain_locs option;
 }
 
 let cov_vertex =
@@ -145,6 +215,12 @@ type cov_program = {
   c_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
 }
 
+type bg_program = {
+  bp : WebGL.program Js.t;
+  b_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+  b_grain : grain_locs;
+}
+
 type cov_target = {
   fbo : WebGL.framebuffer Js.t;
   tex : WebGL.texture Js.t;
@@ -159,6 +235,7 @@ type multi_draw = {
   m_scale : [ `vec2 ] WebGL.uniformLocation Js.t;
   m_colours : [ `vec4 ] WebGL.uniformLocation Js.t;
   m_depths : Js.number_t WebGL.uniformLocation Js.t;
+  m_grain : grain_locs option;
   colours : Typed_array.float32Array Js.t;
   depths : Typed_array.float32Array Js.t;
   counts : Typed_array.int32Array Js.t;
@@ -229,6 +306,7 @@ type t = {
   fp : fill_program;
   pat : pattern_program;
   cov : cov_program;
+  bg_grain : bg_program option;
   blend_max : WebGL.blendMode;
   mutable cov_target : cov_target option;
   depth : bool;
@@ -316,7 +394,14 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
       && Bool.equal x.ornament y.ornament
   | _ -> false
 
-let fill_program gl ~name ~fragment =
+let grain_locs gl p =
+  {
+    g_vp = Gl.uniform gl p "u_grain_vp";
+    g_step0 = Gl.uniform gl p "u_grain0";
+    g_step1 = Gl.uniform gl p "u_grain1";
+  }
+
+let fill_program gl ~name ~fragment ~has_grain =
   let p = Gl.program gl ~name ~vertex:fill_vertex ~fragment in
   gl##useProgram p;
   gl##uniform1i (Gl.uniform gl p "u_points") 0;
@@ -326,17 +411,21 @@ let fill_program gl ~name ~fragment =
     f_scale = Gl.uniform gl p "u_scale";
     f_colour = Gl.uniform gl p "u_colour";
     f_depth = Gl.uniform gl p "u_depth";
+    f_grain = (if has_grain then Some (grain_locs gl p) else None);
   }
 
 let next_renderer_id = ref 0
 
 let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     ?(patterns = true) ?(pattern_band = Pattern.default_band) ?(offsets = true)
-    ?(shadows = true) ?(depth = true) ?(multidraw = true) (gl : Gl.ctx)
-    (m : Map_manifest.t) =
+    ?(shadows = true) ?(grain = true) ?(depth = true) ?(multidraw = true)
+    (gl : Gl.ctx) (m : Map_manifest.t) =
   incr next_renderer_id;
   let id = !next_renderer_id in
-  let fp = fill_program gl ~name:"chunk fill" ~fragment:fill_fragment in
+  let fp =
+    fill_program gl ~name:"chunk fill" ~has_grain:grain
+      ~fragment:(if grain then fill_fragment_grain else fill_fragment)
+  in
   let multi_draw =
     if not (depth && multidraw) then None
     else
@@ -348,7 +437,9 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
           try
             let mp =
               Gl.program gl ~name:"chunk multi fill" ~vertex:multi_fill_vertex
-                ~fragment:multi_fill_fragment
+                ~fragment:
+                  (if grain then multi_fill_fragment_grain
+                   else multi_fill_fragment)
             in
             gl##useProgram mp;
             gl##uniform1i (Gl.uniform gl mp "u_points") 0;
@@ -360,6 +451,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
                 m_scale = Gl.uniform gl mp "u_scale";
                 m_colours = Gl.uniform gl mp "u_colours";
                 m_depths = Gl.uniform gl mp "u_depths";
+                m_grain = (if grain then Some (grain_locs gl mp) else None);
                 colours = new%js Typed_array.float32Array (4 * max_multi_batch);
                 depths = new%js Typed_array.float32Array max_multi_batch;
                 counts = new%js Typed_array.int32Array max_multi_batch;
@@ -368,7 +460,10 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
           with Failure _ -> None)
   in
   let pat =
-    let pp = fill_program gl ~name:"chunk pattern" ~fragment:pattern_fragment in
+    let pp =
+      fill_program gl ~name:"chunk pattern" ~has_grain:false
+        ~fragment:pattern_fragment
+    in
     {
       pp;
       p_half_viewport = Gl.uniform gl pp.fp "u_half_viewport";
@@ -390,6 +485,22 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       c_depth = Gl.uniform gl cp "u_depth";
       c_colour = Gl.uniform gl cp "u_colour";
     }
+  in
+  let bg_grain =
+    if not grain then None
+    else
+      let bp =
+        Gl.program gl ~name:"chunk bg grain" ~vertex:cov_vertex
+          ~fragment:fill_fragment_grain
+      in
+      gl##useProgram bp;
+      gl##uniform1f (Gl.uniform gl bp "u_depth") (Js.float 0.);
+      Some
+        {
+          bp;
+          b_colour = Gl.uniform gl bp "u_colour";
+          b_grain = grain_locs gl bp;
+        }
   in
   let blend_max : WebGL.blendMode = Js.Unsafe.get gl "MAX" in
   (* Layering off is M6a's drawing: no bridge levels, and no arrows (a pack has none). *)
@@ -417,8 +528,16 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
   let layered_runs =
     let layers = m.layers in
     let n = Array.length layers in
+    let is_tunnel_cls cls =
+      cls >= 0 && cls < Array.length m.classes
+      &&
+      match m.classes.(cls) with
+      | "tunnel_major" | "tunnel_minor" | "tunnel_rail" -> true
+      | _ -> false
+    in
     let is_butt (l : Map_manifest.layer) =
-      (l.pass == Casing || l.pass == Inline) && Map_manifest.level l.bucket > 0
+      (l.pass == Casing || l.pass == Inline)
+      && (Map_manifest.level l.bucket > 0 || is_tunnel_cls l.cls)
     in
     let same (a : Map_manifest.layer) (b : Map_manifest.layer) =
       a.kind == Segments && b.kind == Segments && a.cls = b.cls
@@ -493,6 +612,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     fp;
     pat;
     cov;
+    bg_grain;
     blend_max;
     cov_target = None;
     depth;
@@ -1161,10 +1281,43 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
   if t.depth then gl##clearDepth (Js.float 1.);
   gl##clear gl##._COLOR_BUFFER_BIT_;
-  gl##enable gl##._BLEND;
-  gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
   let ppu = Camera.pixels_per_unit cam *. cam.dpr in
   let sx = 2. *. ppu /. w and sy = 2. *. ppu /. h in
+  let set_grain =
+    let reduce x =
+      let r = Float.rem x 256. in
+      if r <. 0. then r +. 256. else r
+    in
+    let z0 = Float.floor cam.zoom in
+    let blend = cam.zoom -. z0 in
+    let ppu0 = Mercator.pixels_per_unit ~zoom:z0 *. 0.32 in
+    let ppu1 = ppu0 *. 2. in
+    let gx0 = reduce (cam.cx *. ppu0)
+    and gy0 = reduce (cam.cy *. ppu0)
+    and ik0 = ppu0 /. ppu
+    and w0 = 1. -. blend
+    and gx1 = reduce (cam.cx *. ppu1)
+    and gy1 = reduce (cam.cy *. ppu1)
+    and ik1 = ppu1 /. ppu
+    and w1 = blend in
+    fun (locs : grain_locs) ->
+      gl##uniform2f locs.g_vp (Js.float (w /. 2.)) (Js.float (h /. 2.));
+      gl##uniform4f locs.g_step0 (Js.float gx0) (Js.float gy0) (Js.float ik0)
+        (Js.float w0);
+      gl##uniform4f locs.g_step1 (Js.float gx1) (Js.float gy1) (Js.float ik1)
+        (Js.float w1)
+  in
+  (match t.bg_grain with
+  | None -> ()
+  | Some bg ->
+      gl##disable gl##._BLEND;
+      gl##useProgram bg.bp;
+      gl##bindVertexArray t.vao;
+      set_grain bg.b_grain;
+      Line_program.set_colour gl bg.b_colour m.background;
+      gl##drawArrays gl##._TRIANGLES 0 3);
+  gl##enable gl##._BLEND;
+  gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
   let calls = ref 0 and triangles = ref 0 and segments = ref 0 in
   let current = ref `None
   and fill_scale_set = ref false
@@ -1180,6 +1333,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           gl##activeTexture gl##._TEXTURE0;
           if not !fill_scale_set then begin
             gl##uniform2f t.fp.f_scale (Js.float sx) (Js.float sy);
+            Option.iter set_grain t.fp.f_grain;
             fill_scale_set := true
           end
       | `Multi_fill -> (
@@ -1190,6 +1344,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               gl##activeTexture gl##._TEXTURE0;
               if not !multi_scale_set then begin
                 gl##uniform2f md.m_scale (Js.float sx) (Js.float sy);
+                Option.iter set_grain md.m_grain;
                 multi_scale_set := true
               end
           | None -> ())
@@ -1256,10 +1411,23 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     if t.layering then (m.layers, t.layered_runs)
     else (t.flat_layers, t.flat_runs)
   in
+  let is_tunnel_cls cls =
+    cls >= 0 && cls < Array.length m.classes
+    &&
+    match m.classes.(cls) with
+    | "tunnel_major" | "tunnel_minor" | "tunnel_rail" -> true
+    | _ -> false
+  in
+  let is_rail_cls cls =
+    cls >= 0 && cls < Array.length m.classes
+    &&
+    match m.classes.(cls) with
+    | "rail" | "rail_service" | "tram" | "subway" -> true
+    | _ -> false
+  in
   let butt (l : Map_manifest.layer) =
-    t.layering
-    && (l.pass == Casing || l.pass == Inline)
-    && Map_manifest.level l.bucket > 0
+    (l.pass == Casing || l.pass == Inline)
+    && ((t.layering && Map_manifest.level l.bucket > 0) || is_tunnel_cls l.cls)
   in
   (* One-way arrows at least every 100 CSS pixels along a segment (more for the longer
      arrows of wide roads: Line_program), none on roads narrower than
@@ -1511,6 +1679,15 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                               && gr.min_y <=. sy +. fill_hh
                             then begin
                               if not !used_shadow then begin
+                                if t.depth then begin
+                                  gl##clearStencil 0;
+                                  gl##clear gl##._STENCIL_BUFFER_BIT_;
+                                  gl##enable gl##._STENCIL_TEST_;
+                                  gl##stencilMask 0xff;
+                                  gl##stencilFunc gl##._NOTEQUAL 1 0xff;
+                                  gl##stencilOp gl##._KEEP gl##._KEEP
+                                    gl##._REPLACE
+                                end;
                                 use `Fill;
                                 Line_program.set_colour gl t.fp.f_colour
                                   shadow_col;
@@ -1530,7 +1707,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     chunks
                 end
               end
-            done
+            done;
+            if !used_shadow && t.depth then gl##disable gl##._STENCIL_TEST_
           end
         in
         for r = 0 to n_runs - 1 do
@@ -1726,6 +1904,111 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                             segments := !segments + s.s_count - 1)
                           slices
                   in
+                  let is_bridge_shadow =
+                    t.shadows && t.layering && cam.zoom >=. 14.5
+                    && Option.is_none offset && (not translucent)
+                    && Map_manifest.level l.bucket > 0
+                    && (l.pass == Casing
+                       || (l.pass == Inline && is_rail_cls l.cls))
+                  in
+                  if is_bridge_shadow then begin
+                    let fade = Float.min 1. ((cam.zoom -. 14.5) /. 0.7) in
+                    let spread =
+                      Float.min 4.8 (2.2 +. ((cam.zoom -. 14.5) *. 0.8))
+                      *. cam.dpr
+                    in
+                    let shadow_col : Map_pack.colour =
+                      {
+                        r = 0.05;
+                        g = 0.05;
+                        b = 0.07;
+                        a =
+                          (match t.theme with
+                          | Map_theme.Dark -> 0.44
+                          | _ -> 0.24)
+                          *. fade;
+                      }
+                    in
+                    let pad_s = (half +. (1.5 *. spread) +. 4.) /. ppu in
+                    let hws = half_w_m +. pad_s and hhs = half_h_m +. pad_s in
+                    let used_bs = ref false in
+                    let begin_bs () =
+                      if not !used_bs then begin
+                        if t.depth then begin
+                          gl##clearStencil 0;
+                          gl##clear gl##._STENCIL_BUFFER_BIT_;
+                          gl##enable gl##._STENCIL_TEST_;
+                          gl##stencilMask 0xff;
+                          gl##stencilFunc gl##._NOTEQUAL 1 0xff;
+                          gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE
+                        end;
+                        use `Line;
+                        used_bs := true
+                      end
+                    in
+                    List.iter
+                      (fun c ->
+                        if (chunk_mask c).(w_idx) land bit <> 0 then begin
+                          let cx, cy = centre c in
+                          let vx0 = cx -. hws
+                          and vx1 = cx +. hws
+                          and vy0 = cy -. hhs
+                          and vy1 = cy +. hhs in
+                          let draw_range first count =
+                            begin_bs ();
+                            Line_program.bind_points t.line ~texture:c.texture
+                              ~width:c.width;
+                            Line_program.set_centre t.line cx cy;
+                            Line_program.draw t.line ~butt:true
+                              ~bridge_shadow:spread ~depth:z ~first ~count
+                              ~colour:shadow_col ~half_width:half;
+                            incr calls;
+                            segments := !segments + count - 1
+                          in
+                          if first_layer = last then
+                            match c.groups.(key) with
+                            | Some gr
+                              when gr.point_count > 1 && gr.max_x >=. vx0
+                                   && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                                   && gr.min_y <=. vy1 ->
+                                draw_range gr.point_first gr.point_count
+                            | _ -> ()
+                          else
+                            let ranges = ref [] in
+                            for j = first_layer to last do
+                              let lj = layers.(j) in
+                              let k = (lj.cls * m.buckets) + lj.bucket in
+                              match c.groups.(k) with
+                              | Some gr
+                                when gr.point_count > 1 && gr.max_x >=. vx0
+                                     && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                                     && gr.min_y <=. vy1 -> (
+                                  match !ranges with
+                                  | (f, n) :: rest when f + n = gr.point_first
+                                    ->
+                                      ranges := (f, n + gr.point_count) :: rest
+                                  | rs ->
+                                      ranges :=
+                                        (gr.point_first, gr.point_count) :: rs)
+                              | _ -> ()
+                            done;
+                            List.iter
+                              (fun (f, n) -> draw_range f n)
+                              (List.rev !ranges)
+                        end)
+                      chunks;
+                    if !used_bs && t.depth then gl##disable gl##._STENCIL_TEST_
+                  end;
+                  let is_tunnel_portal =
+                    t.shadows && cam.zoom >=. 15.0 && Option.is_none offset
+                    && l.pass == Casing
+                    && l.cls >= 0
+                    && l.cls < Array.length m.classes
+                    &&
+                    match m.classes.(l.cls) with
+                    | "tunnel_major" | "tunnel_minor" -> true
+                    | _ -> false
+                  in
                   List.iter
                     (fun c ->
                       if (chunk_mask c).(w_idx) land bit <> 0 then begin
@@ -1848,7 +2131,57 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                       gl##drawArrays gl##._TRIANGLES 0 3;
                       gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
                       current := `None;
-                      incr calls)
+                      incr calls);
+                  if is_tunnel_portal then begin
+                    let fade = Float.min 1. ((cam.zoom -. 15.0) /. 0.6) in
+                    let portal_col : Map_pack.colour =
+                      match t.theme with
+                      | Map_theme.Dark ->
+                          { r = 0.72; g = 0.75; b = 0.80; a = 0.60 *. fade }
+                      | _ -> { r = 0.34; g = 0.32; b = 0.30; a = 0.58 *. fade }
+                    in
+                    let pad_p = (half +. (5. *. cam.dpr)) /. ppu in
+                    let hwp = half_w_m +. pad_p and hhp = half_h_m +. pad_p in
+                    List.iter
+                      (fun c ->
+                        if (chunk_mask c).(w_idx) land bit <> 0 then begin
+                          let cx, cy = centre c in
+                          let vx0 = cx -. hwp
+                          and vx1 = cx +. hwp
+                          and vy0 = cy -. hhp
+                          and vy1 = cy +. hhp in
+                          let draw_p first count =
+                            use `Line;
+                            Line_program.bind_points t.line ~texture:c.texture
+                              ~width:c.width;
+                            Line_program.set_centre t.line cx cy;
+                            Line_program.draw t.line ~portals:cam.dpr ~depth:z
+                              ~first ~count ~colour:portal_col ~half_width:half;
+                            incr calls
+                          in
+                          if first_layer = last then
+                            match c.groups.(key) with
+                            | Some gr
+                              when gr.point_count > 1 && gr.max_x >=. vx0
+                                   && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                                   && gr.min_y <=. vy1 ->
+                                draw_p gr.point_first gr.point_count
+                            | _ -> ()
+                          else
+                            for j = first_layer to last do
+                              let lj = layers.(j) in
+                              let k = (lj.cls * m.buckets) + lj.bucket in
+                              match c.groups.(k) with
+                              | Some gr
+                                when gr.point_count > 1 && gr.max_x >=. vx0
+                                     && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                                     && gr.min_y <=. vy1 ->
+                                  draw_p gr.point_first gr.point_count
+                              | _ -> ()
+                            done
+                        end)
+                      chunks
+                  end
             end
           end
         done;
