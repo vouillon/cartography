@@ -36,7 +36,7 @@ let family = function
   | "building" -> 0
   | "wood" | "park" | "cemetery" | "grass" | "rock" | "sand" | "glacier"
   | "farmland" | "orchard" | "vineyard" | "residential" | "commercial"
-  | "industrial" | "sport" | "parking" ->
+  | "industrial" | "sport" | "parking" | "scree" | "shingle" ->
       1
   | "water" | "sea" -> 2
   | _ -> 3

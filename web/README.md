@@ -1716,6 +1716,26 @@ line-joining key of their own, and their labels are gone): Île-de-France 140,58
 "Pavements and one-way arrows"). Routing reads its own tables (`osm/routing`, no use of
 `Style`): unchanged.
 
+### Paper grain and land cover
+
+The chunked viewer draws paper grain on the background and opaque fills.
+The same fill pass adds rounded canopy patches to woodland, broken fracture
+lines to bare rock, angular fragments to scree and fine rounded pebbles to
+shingle. The textures follow the paper's Mercator coordinates across chunk
+boundaries and fade in smoothly between these zoom levels. The strength of
+the paper grain itself stays unchanged.
+
+| Surface | z10 and below | z11 | z12 | z13 | z14 | z15 and above |
+|---|---:|---:|---:|---:|---:|---:|
+| Woodland and bare rock | 0% | 10% | 30% | 60% | 85% | 100% |
+| Scree and shingle | 0% | 0% | 10% | 30% | 65% | 100% |
+
+Older maps group all three stone surfaces under `rock` and display the
+bare-rock texture for them. Rebuild with `osmq render-chunks` to distinguish
+`natural=scree` and `natural=shingle`. Use `grain=0` to disable paper grain
+and terrain textures together. The viewer also disables them with
+`pattern=0` or `shadows=0`.
+
 ### Area patterns (December 16, 2026)
 
 A fill layer may carry a pattern instead of a flat colour (`Map_pack.pattern`): marks of

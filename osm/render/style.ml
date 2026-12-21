@@ -639,7 +639,7 @@ let class_defs =
     area "heath" (is "natural" [ "heath" ])
       [ fill ~min_zoom:10. ~z:12 (hex 0xd6d99f) ];
     area "rock"
-      (is "natural" [ "bare_rock"; "scree"; "shingle" ])
+      (is "natural" [ "bare_rock" ])
       [ fill ~min_zoom:10. ~z:14 (hex 0xe4dcd3) ];
     area "sand"
       (is "natural" [ "beach"; "sand" ])
@@ -1281,10 +1281,19 @@ let class_defs =
           (metres 1.5 ~min_px:0.8 ~max_px:2.2);
       ];
   |]
-  (* Roads with cycle lanes: classes of their own, last. *)
+  (* Roads with cycle lanes: classes of their own. *)
   |> Fun.flip Array.append
        (Array.of_list
           (lane_classes [ fst primary; fst secondary; fst tertiary; fst minor ]))
+  (* Split out of rock. Append to preserve existing class ids. *)
+  |> Fun.flip Array.append
+       [|
+         area "scree" (is "natural" [ "scree" ])
+           [ fill ~min_zoom:10. ~z:14 (hex 0xe7e4df) ];
+         area "shingle"
+           (is "natural" [ "shingle" ])
+           [ fill ~min_zoom:10. ~z:14 (hex 0xe8dfc9) ];
+       |]
 
 let classes = Array.map snd class_defs
 

@@ -27,7 +27,8 @@ let group cls =
   | "power_substation" ->
       "landuse"
   | "wood" | "scrub" | "grass" | "heath" | "park" | "cemetery" | "rock" | "sand"
-  | "glacier" | "water" | "water_intermittent" | "swimming_pool" ->
+  | "glacier" | "water" | "water_intermittent" | "swimming_pool" | "scree"
+  | "shingle" ->
       "natural"
   | "admin_national" | "admin_boundary" | "admin_local" -> "admin"
   | _ -> "other"

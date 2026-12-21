@@ -203,7 +203,7 @@ let area_class cls =
   | "sand" -> Some (index "beach")
   | "pier" -> Some (index "pier")
   | "commercial" | "industrial" | "farmland" | "rock" | "orchard" | "vineyard"
-  | "quarry" | "brownfield" ->
+  | "quarry" | "brownfield" | "scree" | "shingle" ->
       Some (index "landuse")
   | "building" | "building_major" | "building_light" -> Some (index "building")
   | _ -> None

@@ -787,6 +787,17 @@ let test_style () =
     && Label_style.place_min_zoom ~cls:city []
        = Label_style.classes.(city).min_zoom)
     "";
+  List.iter
+    (fun (natural, name) ->
+      let cls = Style.classify Area [ ("natural", natural) ] in
+      check
+        ("terrain class and landuse label: " ^ natural)
+        (cls >= 0
+        && Style.name cls = name
+        && Style.has_fill cls
+        && Label_style.area_class cls = Some (Label_style.index "landuse"))
+        "")
+    [ ("bare_rock", "rock"); ("scree", "scree"); ("shingle", "shingle") ];
   let water = Label_style.index "water" in
   check "larger areas from lower zooms"
     (Label_style.area_min_zoom ~cls:water ~area_m2:1e10

@@ -30,32 +30,83 @@ let paper_grain_glsl =
   {|uniform vec2 u_grain_vp;
 uniform vec4 u_grain0;
 uniform vec4 u_grain1;
+uniform vec2 u_terrain; // woodland and rock, scree and shingle
 float hash21(vec2 p) {
   p = mod(p, 256.0);
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
   p3 += dot(p3, p3.yzx + 33.33);
   return fract((p3.x + p3.y) * p3.z);
 }
-float vnoise(vec2 p) {
+// A lattice step of 4 keeps the coarser landcover noise periodic in the
+// same 256 units as the paper, even when the camera phase wraps.
+float noiseGrid(vec2 p, float stepSize, bool facets) {
   vec2 i = floor(p);
   vec2 f = fract(p);
+  float a = hash21(stepSize * i);
+  float b = hash21(stepSize * (i + vec2(1.0, 0.0)));
+  float c = hash21(stepSize * (i + vec2(0.0, 1.0)));
+  float d = hash21(stepSize * (i + vec2(1.0, 1.0)));
+  if (facets) {
+    // Linear interpolation on the two triangles gives straight fracture edges.
+    return a + (b-a)*f.x + (c-a)*f.y + (a-b-c+d)*max(f.x+f.y-1.0, 0.0);
+  }
   f = f * f * (3.0 - 2.0 * f);
-  float a = hash21(i);
-  float b = hash21(i + vec2(1.0, 0.0));
-  float c = hash21(i + vec2(0.0, 1.0));
-  float d = hash21(i + vec2(1.0, 1.0));
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
-float octave_grain(vec2 q) {
-  float c = vnoise(q) - 0.5;
-  float f = vnoise(q * 2.0) - 0.5;
-  return 0.70 * c + 0.30 * f;
+float stones(vec2 q, bool shingle) {
+  // One jittered stone per cell. Hash in paper coordinates so the lattice
+  // repeats at the camera's phase wrap even for double-sized scree cells.
+  float size = shingle ? 1.0 : 2.0;
+  vec2 cell = floor(q / size) * size;
+  float seed = hash21(cell + vec2(17., 59.));
+  vec2 jitter = vec2(hash21(cell + vec2(73., 9.)), hash21(cell + vec2(7., 35.)));
+  // Small stones have more room to move. Keep the edges inside their cells.
+  float radius = shingle ? 0.09 + 0.15 * seed : 0.055 + 0.20 * seed;
+  vec2 p = (q - cell) / size - 0.5 - (jitter - 0.5) * (0.90 - 2.0 * radius);
+  if (shingle) {
+    float pebble = 1.0 - smoothstep(radius - 0.10, radius + 0.10, length(p));
+    return -0.12 * (pebble - 0.10);
+  }
+  // Rotate each shard independently, keeping the light on the upper left.
+  vec2 axis = normalize(jitter - 0.5 + vec2(0.001, 0.0));
+  vec2 v = vec2(dot(p, axis), dot(p, vec2(-axis.y, axis.x)));
+  float edge = max(1.45 * abs(v.y) + 0.55 * v.x, max(v.x, -1.35 * v.x));
+  float chip = 1.0 - smoothstep(radius - 0.075, radius + 0.075, edge);
+  return chip * mix(0.045, -0.17, smoothstep(-0.15, 0.02, p.x - p.y)) + 0.006;
 }
-float paper_grain(vec2 fc) {
-  vec2 d = fc - u_grain_vp;
-  float g = u_grain0.w * octave_grain(d * u_grain0.z + u_grain0.xy)
-          + u_grain1.w * octave_grain(d * u_grain1.z + u_grain1.xy);
-  return g * 0.068;
+float landcover(vec2 q, float grain, float surface) {
+  if (surface >= 4.0) return stones(q, surface == 5.0);
+  bool rock = surface == 3.0;
+  // Integer transforms preserve the wrapping period. Tilt the canopies
+  // away from the paper grid and stretch the fractures along the strata.
+  vec2 p = vec2(q.x + q.y, (rock ? 2.0 : 1.0) * q.y - q.x);
+  float n = noiseGrid(p * 0.25, 4.0, rock) - 0.5;
+  if (rock) {
+    // Break the seams into short marks so they don't read as contours.
+    float crack = (1.0 - smoothstep(0.01, 0.14, abs(n)))
+                * (1.0 - smoothstep(-0.15, 0.20, grain));
+    return 0.085 * n - 0.095 * (crack - 0.13);
+  }
+  // Small variations in the paper break up the edges of the crowns.
+  return 0.083 * (smoothstep(-0.15, 0.15, n + 0.32 * grain) - 0.5);
+}
+vec4 paper_fill(vec4 colour) {
+  if (colour.a < 0.99) return colour;
+  vec2 d = gl_FragCoord.xy - u_grain_vp;
+  vec2 q0 = d * u_grain0.z + u_grain0.xy;
+  vec2 q1 = d * u_grain1.z + u_grain1.xy;
+  // q1 is twice q0 modulo 256. Both steps share the middle octave.
+  float mid = noiseGrid(q1, 1.0, false) - 0.5;
+  float g0 = 0.70 * (noiseGrid(q0, 1.0, false) - 0.5) + 0.30 * mid;
+  float g1 = 0.70 * mid + 0.30 * (noiseGrid(q1 * 2.0, 1.0, false) - 0.5);
+  float g = 0.068 * (u_grain0.w * g0 + u_grain1.w * g1);
+  if (colour.a > 1.0) {
+    float fade = colour.a >= 4.0 ? u_terrain.y : u_terrain.x;
+    float textureStrength = mix(0.6, 1.0, smoothstep(0.20, 0.65, colour.g));
+    g += fade * textureStrength * (u_grain0.w * landcover(q0, g0, colour.a)
+                                + u_grain1.w * landcover(q1, g1, colour.a));
+  }
+  return vec4(clamp(colour.rgb + g, 0.0, 1.0), min(colour.a, 1.0));
 }
 |}
 
@@ -65,15 +116,7 @@ precision highp float;
 uniform vec4 u_colour;  // premultiplied
 out vec4 o_colour;
 |}
-  ^ paper_grain_glsl
-  ^ {|void main() {
-  if (u_colour.a >= 0.99) {
-    float g = paper_grain(gl_FragCoord.xy);
-    o_colour = vec4(clamp(u_colour.rgb + g, 0.0, 1.0), u_colour.a);
-  } else {
-    o_colour = u_colour;
-  }
-}
+  ^ paper_grain_glsl ^ {|void main() { o_colour = paper_fill(u_colour); }
 |}
 
 let max_multi_batch = 64
@@ -110,11 +153,7 @@ precision highp float;
 flat in mediump vec4 v_colour;
 out vec4 o_colour;
 |}
-  ^ paper_grain_glsl
-  ^ {|void main() {
-  float g = paper_grain(gl_FragCoord.xy);
-  o_colour = vec4(clamp(v_colour.rgb + g, 0.0, 1.0), v_colour.a);
-}
+  ^ paper_grain_glsl ^ {|void main() { o_colour = paper_fill(v_colour); }
 |}
 
 (* Area patterns (Map_format.Pattern, its reference): the fill's triangles again, each
@@ -174,6 +213,7 @@ type decoder = Direct | Via_bytes | Wasm of Tri_wasm.t
 
 type grain_locs = {
   g_vp : [ `vec2 ] WebGL.uniformLocation Js.t;
+  g_terrain : [ `vec2 ] WebGL.uniformLocation Js.t;
   g_step0 : [ `vec4 ] WebGL.uniformLocation Js.t;
   g_step1 : [ `vec4 ] WebGL.uniformLocation Js.t;
 }
@@ -411,6 +451,7 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
 let grain_locs gl p =
   {
     g_vp = Gl.uniform gl p "u_grain_vp";
+    g_terrain = Gl.uniform gl p "u_terrain";
     g_step0 = Gl.uniform gl p "u_grain0";
     g_step1 = Gl.uniform gl p "u_grain1";
   }
@@ -1472,6 +1513,17 @@ let ensure_cov t bw bh =
         None
       end
 
+(* Strength at z10 through z15. Ease between stops independently of the
+   crossfade between world-anchored paper grain scales. *)
+let woodland_rock = [| 0.; 0.1; 0.3; 0.6; 0.85; 1. |]
+let scree_shingle = [| 0.; 0.; 0.1; 0.3; 0.65; 1. |]
+
+let terrain_strength stops zoom =
+  let z = Float.max 0. (Float.min 5. (zoom -. 10.)) in
+  let i = min 4 (int_of_float z) in
+  let t = z -. float i in
+  stops.(i) +. ((stops.(i + 1) -. stops.(i)) *. t *. t *. (3. -. (2. *. t)))
+
 let draw ?labels ?relief t (cam : Camera.t) passes =
   let gl = t.gl and m = t.manifest in
   let bw = gl##.drawingBufferWidth and bh = gl##.drawingBufferHeight in
@@ -1483,6 +1535,30 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   gl##clear gl##._COLOR_BUFFER_BIT_;
   let ppu = Camera.pixels_per_unit cam *. cam.dpr in
   let sx = 2. *. ppu /. w and sy = 2. *. ppu /. h in
+  let cover = terrain_strength woodland_rock cam.zoom
+  and stones = terrain_strength scree_shingle cam.zoom in
+  (* For opaque fills the fourth component is free to identify the surface
+     after premultiplication. Both grain shaders restore alpha to 1. This
+     keeps the same uniforms per batch and also works in painter's order. *)
+  let fill_rgba key colour =
+    let r, g, b, a = Line_program.premultiplied colour in
+    let tag =
+      if a <. 1. || Option.is_none t.fp.f_grain then a
+      else
+        match m.classes.(key / m.buckets) with
+        | "wood" when cover >. 0. -> 2.
+        | "rock" when cover >. 0. -> 3.
+        | "scree" when stones >. 0. -> 4.
+        | "shingle" when stones >. 0. -> 5.
+        | _ -> a
+    in
+    (r, g, b, tag)
+  in
+  let set_fill key colour =
+    let r, g, b, a = fill_rgba key colour in
+    gl##uniform4f t.fp.f_colour (Js.float r) (Js.float g) (Js.float b)
+      (Js.float a)
+  in
   let set_grain =
     let reduce x =
       let r = Float.rem x 256. in
@@ -1501,6 +1577,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     and ik1 = ppu1 /. ppu
     and w1 = blend in
     fun (locs : grain_locs) ->
+      gl##uniform2f locs.g_terrain (Js.float cover) (Js.float stones);
       gl##uniform2f locs.g_vp (Js.float (w /. 2.)) (Js.float (h /. 2.));
       gl##uniform4f locs.g_step0 (Js.float gx0) (Js.float gy0) (Js.float ik0)
         (Js.float w0);
@@ -1709,8 +1786,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                 if base < n_opaque then begin
                   let len = min max_multi_batch (n_opaque - base) in
                   for j = 0 to len - 1 do
-                    let _, colour, z = opaque_runs.(base + j) in
-                    let cr, cg, cb, ca = Line_program.premultiplied colour in
+                    let key, colour, z = opaque_runs.(base + j) in
+                    let cr, cg, cb, ca = fill_rgba key colour in
                     let o = 4 * j in
                     Typed_array.set md.colours o (Js.float cr);
                     Typed_array.set md.colours (o + 1) (Js.float cg);
@@ -1812,7 +1889,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                 (Js.float cy);
                               bound := true
                             end;
-                            Line_program.set_colour gl t.fp.f_colour colour;
+                            set_fill key colour;
                             gl##uniform1f t.fp.f_depth (Js.float z);
                             gl##drawElements gl##._TRIANGLES gr.index_count ty
                               (size * gr.index_first);
@@ -2202,8 +2279,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                   | None ->
                                       use `Fill;
                                       if !first then begin
-                                        Line_program.set_colour gl t.fp.f_colour
-                                          colour;
+                                        set_fill key colour;
                                         gl##uniform1f t.fp.f_depth (Js.float z)
                                       end;
                                       t.fp
