@@ -132,6 +132,19 @@ exact. A fling stops on an axis where the view centre would leave the map's exte
 its zoom at the zoom limits. Frames are requested only while something moves: the page
 is idle again once the motion ends.
 
+## Deploying the code
+
+`web/deploy.py` builds the release profile and uploads the viewer's code to
+Cloudflare R2, leaving the map data alone. It needs boto3, an AWS credentials
+profile for R2 and the bucket's endpoint (`R2_ENDPOINT` or `endpoint_url` in
+the profile). It refuses uncommitted changes to tracked files, skips files
+whose checksum is unchanged, and checks the public site afterwards.
+
+```sh
+python3 web/deploy.py --profile cloudflare --dry-run
+python3 web/deploy.py --profile cloudflare
+```
+
 ## Shaded relief and contours (regional prototype)
 
 Add `&dem=data/liechtenstein.dempack` to a chunked map URL. Repeat
