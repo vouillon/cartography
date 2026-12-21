@@ -110,7 +110,7 @@
   /* Hidden compatibility wrapper for route.mjs / offline.mjs (#profile, #routing button) */
   #routing { display: none; }
   /* Interactive routing card */
-  #route-panel {
+  #route-panel, #track-panel {
     position: fixed;
     left: calc(12px + env(safe-area-inset-left));
     top: calc(12px + env(safe-area-inset-top));
@@ -129,8 +129,8 @@
     max-height: calc(100dvh - 24px);
     overflow-y: auto;
   }
-  #route-panel > * { flex-shrink: 0; }
-  #route-panel.open { display: flex; }
+  #route-panel > *, #track-panel > * { flex-shrink: 0; }
+  #route-panel.open, #track-panel.open { display: flex; }
   .route-head {
     display: flex;
     align-items: center;
@@ -315,7 +315,7 @@
   .elevation-chart .line { fill: none; stroke: var(--ui-accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
   .elevation-chart .cursor line { stroke: var(--ui-muted); stroke-width: 1; }
   .elevation-chart .cursor circle { fill: var(--ui-accent); stroke: var(--ui-bg); stroke-width: 2; }
-  #elevation-dot {
+  .elevation-dot {
     position: fixed;
     left: -9px;
     top: -9px;
@@ -327,6 +327,23 @@
     border-radius: 50%;
     background: var(--ui-accent);
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+    display: none;
+    pointer-events: none;
+  }
+  .track-title { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .track-info { color: var(--ui-muted); font-variant-numeric: tabular-nums; }
+  .track-waypoint {
+    position: fixed;
+    left: -6px;
+    top: -6px;
+    z-index: 1;
+    width: 12px;
+    height: 12px;
+    box-sizing: border-box;
+    border: 2px solid #fff;
+    border-radius: 3px;
+    background: #e20074;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
     display: none;
     pointer-events: none;
   }
@@ -862,7 +879,7 @@
   const params = new URLSearchParams(location.search);
   if (params.get('hud') === '0') {
     document.head.insertAdjacentHTML('beforeend',
-      '<style>#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#map-pin,#elevation-dot,#favourites,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#region-overlay,#location-overlay,#map-toast{display:none!important}</style>');
+      '<style>#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#map-pin,.elevation-dot,#track-panel,#track-waypoints,#favourites,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#region-overlay,#location-overlay,#map-toast{display:none!important}</style>');
   }
   const script = document.createElement('script');
   script.src = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';

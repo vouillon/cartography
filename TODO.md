@@ -14,7 +14,6 @@
     - altimetry
   - multi-stop routes
 
-- GPX traces
 
 - search/geocoding
 

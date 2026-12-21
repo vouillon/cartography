@@ -73,9 +73,11 @@ val route_bounds : t -> (float * float * float * float) option
 val route_key : t -> int * int * float
 (** Differs from one route computed to the next. *)
 
-val samples : t -> (float * float) list
-(** Points of the route (frame coordinates) at equal steps of about 30 units, or
-    4,000 steps on a long route, both ends included; empty without a route. *)
+val samples : t -> (float * float * float) list
+(** The route for {!Elevation_profile.set_route}; empty without a route. *)
+
+val polyline : t -> (float * float) list
+(** Its points, in frame coordinates. *)
 
 val marker_at : t -> Camera.t -> float * float -> int option
 (** The marker under a screen position (CSS pixels), within its radius plus a

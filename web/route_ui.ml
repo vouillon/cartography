@@ -520,34 +520,20 @@ let route_key t =
   (t.logged, Routing.points t.routing, Routing.length_dm t.routing)
 
 let samples t =
-  let n = Routing.points t.routing in
-  let xy = Routing.polyline_xy t.routing in
-  let segments f =
-    for i = 1 to n - 1 do
-      let x0 = xy.{(2 * i) - 2} +. t.dx and y0 = xy.{(2 * i) - 1} +. t.dy in
-      let x1 = xy.{2 * i} +. t.dx and y1 = xy.{(2 * i) + 1} +. t.dy in
-      let d = Float.hypot (x1 -. x0) (y1 -. y0) in
-      (* Not finite: a break. *)
-      if Float.is_finite d && d >. 0. then f x0 y0 x1 y1 d
-    done
-  in
-  let total = ref 0. in
-  segments (fun _ _ _ _ d -> total := !total +. d);
-  if t.status <> 0 || !total <=. 0. then []
-  else begin
-    let count = max 1 (min 4000 (int_of_float (Float.ceil (!total /. 30.)))) in
-    let step = !total /. float count in
-    let acc = ref [] and k = ref 0 and start = ref 0. and last = ref (0., 0.) in
-    segments (fun x0 y0 x1 y1 d ->
-        while !k < count && (float !k *. step) -. !start <=. d do
-          let q = ((float !k *. step) -. !start) /. d in
-          acc := (x0 +. (q *. (x1 -. x0)), y0 +. (q *. (y1 -. y0))) :: !acc;
-          incr k
-        done;
-        start := !start +. d;
-        last := (x1, y1));
-    List.rev (!last :: !acc)
-  end
+  if t.status <> 0 then []
+  else
+    let xy = Routing.polyline_xy t.routing in
+    Elevation_profile.resample (Routing.points t.routing) (fun i ->
+        (xy.{2 * i} +. t.dx, xy.{(2 * i) + 1} +. t.dy, nan))
+
+let polyline t =
+  if t.status <> 0 then []
+  else
+    let xy = Routing.polyline_xy t.routing in
+    List.init (Routing.points t.routing) (fun i ->
+        (xy.{2 * i} +. t.dx, xy.{(2 * i) + 1} +. t.dy))
+    |> List.filter (fun (x, _) ->
+        Float.is_finite x && not (Map_pack.is_break x))
 
 let marker_at t cam (px, py) =
   let near slot =

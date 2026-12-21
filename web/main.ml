@@ -80,6 +80,8 @@ type app = {
   mutable close_inspect : unit -> unit;
   mutable update_pin : unit -> unit;
   mutable update_profile : unit -> unit;
+  mutable track : Track.t option;
+  mutable close_route : unit -> unit;
   mutable open_place : cat:string -> Favourites.place -> unit;
   favourites : Favourites.t;
   mutable favourites_changed : unit -> unit;
@@ -210,6 +212,7 @@ let rec render app =
     app.update_offline_cta ();
     app.update_pin ();
     app.update_profile ();
+    Option.iter Track.update app.track;
     Favourites.update app.favourites;
     let t1 = now () in
     Hud.record_frame app.hud (t1 -. t0);
@@ -734,6 +737,32 @@ let default_profile names =
   !best
 
 (* Interactive routing card (#route-panel) + hidden #routing compatibility wrapper. *)
+(* Shows the bounds, clear of the panel: beside it, or below it on a narrow screen. *)
+let fit_bounds app ?panel (min_x, min_y, max_x, max_y) =
+  Location.on_user_pan app.location;
+  let beside = app.cam.width >=. 640. in
+  let pad_l = if beside && Option.is_some panel then 340. else 40. in
+  let pad_t =
+    match panel with
+    | Some p when not beside ->
+        Float.min (0.6 *. app.cam.height)
+          (Js.to_float p##getBoundingClientRect##.bottom +. 24.)
+    | _ -> 60.
+  in
+  let pad_r = 68. and pad_b = 60. in
+  let avail_w = Float.max 120. (app.cam.width -. pad_l -. pad_r)
+  and avail_h = Float.max 120. (app.cam.height -. pad_t -. pad_b) in
+  let dx = Float.max 200. (max_x -. min_x)
+  and dy = Float.max 200. (max_y -. min_y) in
+  let s = Float.min (avail_w /. dx) (avail_h /. dy) *. 0.9 in
+  let zoom = Camera.clamp_zoom (Mercator.zoom_of_pixels_per_unit s) in
+  let s = Mercator.pixels_per_unit ~zoom in
+  let cx = ((min_x +. max_x) /. 2.) -. ((pad_l -. pad_r) /. (2. *. s))
+  and cy = ((min_y +. max_y) /. 2.) +. ((pad_t -. pad_b) /. (2. *. s)) in
+  Motion.move_to app.motion ~time:(now ()) ~duration_ms:320. ~cx ~cy ~zoom;
+  app.schedule_save ();
+  request app
+
 let install_panel app r =
   let names = Route_ui.profile_names r in
   let panel_open = ref false in
@@ -888,6 +917,20 @@ let install_panel app r =
   clear_btn##.textContent := Js.some (Js.string "Clear");
   Dom.appendChild actions_row fit_btn;
   Dom.appendChild actions_row clear_btn;
+  let gpx_btn = Dom_html.createButton document in
+  gpx_btn##.textContent := Js.some (Js.string "Save GPX");
+  gpx_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        let _, label = profile_meta names.(Route_ui.profile r) in
+        Track.export
+          ~name:("Route " ^ String.lowercase_ascii label)
+          ~frame:app.frame
+          ~height:(fun ~fx ~fy ->
+            Option.bind app.relief (fun rel ->
+                Relief.elevation_at rel app.frame ~fx ~fy))
+          (Route_ui.polyline r);
+        Js._false);
+  Dom.appendChild actions_row gpx_btn;
 
   Dom.appendChild summary metrics_row;
   Dom.appendChild summary meta_row;
@@ -910,6 +953,7 @@ let install_panel app r =
   in
 
   let sync () =
+    if !panel_open then Option.iter Track.close app.track;
     let cur_prof = Route_ui.profile r in
     select##.value := Js.string (string_of_int cur_prof);
     Array.iter
@@ -1026,6 +1070,7 @@ let install_panel app r =
         := Js.string (if gps_active then "" else "none");
         actions_row##.style##.display := Js.string "";
         fit_btn##.style##.display := Js.string "";
+        gpx_btn##.style##.display := Js.string "";
         clear_btn##.style##.display := Js.string ""
     | _ ->
         Elevation_profile.clear elevation;
@@ -1054,6 +1099,7 @@ let install_panel app r =
         actions_row##.style##.display
         := Js.string (if has_any then "" else "none");
         fit_btn##.style##.display := Js.string "none";
+        gpx_btn##.style##.display := Js.string "none";
         clear_btn##.style##.display
         := Js.string (if has_any then "" else "none")
   in
@@ -1077,36 +1123,11 @@ let install_panel app r =
   in
 
   let fit_route () =
-    match Route_ui.route_bounds r with
-    | None -> ()
-    | Some (min_x, min_y, max_x, max_y) ->
-        Location.on_user_pan app.location;
-        let pad_l =
-          if app.cam.width >=. 640. && !panel_open then 340. else 40.
-        in
-        (* On a narrow screen the panel is above the route, not beside it. *)
-        let pad_t =
-          if app.cam.width <. 640. && !panel_open then
-            Float.min (0.6 *. app.cam.height)
-              (Js.to_float panel##getBoundingClientRect##.bottom +. 24.)
-          else 60.
-        in
-        let pad_r = 68. and pad_b = 60. in
-        let avail_w = Float.max 120. (app.cam.width -. pad_l -. pad_r)
-        and avail_h = Float.max 120. (app.cam.height -. pad_t -. pad_b) in
-        let dx = Float.max 200. (max_x -. min_x)
-        and dy = Float.max 200. (max_y -. min_y) in
-        let s = Float.min (avail_w /. dx) (avail_h /. dy) *. 0.9 in
-        let zoom = Camera.clamp_zoom (Mercator.zoom_of_pixels_per_unit s) in
-        let s_clamped = Mercator.pixels_per_unit ~zoom in
-        let shift_x = (pad_l -. pad_r) /. (2. *. s_clamped) in
-        let cx = ((min_x +. max_x) /. 2.) -. shift_x
-        and cy =
-          ((min_y +. max_y) /. 2.) +. ((pad_t -. pad_b) /. (2. *. s_clamped))
-        in
-        Motion.move_to app.motion ~time:(now ()) ~duration_ms:320. ~cx ~cy ~zoom;
-        app.schedule_save ();
-        request app
+    Option.iter
+      (fit_bounds app
+         ?panel:
+           (if !panel_open then Some (panel :> Dom_html.element Js.t) else None))
+      (Route_ui.route_bounds r)
   in
 
   (* Wire controls *)
@@ -1259,6 +1280,13 @@ let install_panel app r =
       sync ());
 
   app.route_sync <- sync;
+  app.close_route <-
+    (fun () ->
+      if !panel_open then begin
+        panel_open := false;
+        picking := None;
+        sync ()
+      end);
   app.route_toggle <-
     (fun () ->
       legacy_pick := false;
@@ -2550,14 +2578,28 @@ let install_inspect app ~toast =
     | None -> ()
   in
   let inspect p =
+    let track = Option.bind app.track (fun t -> Track.pick t p) in
+    let line () =
+      match (track, app.track) with
+      | Some `Track, Some t ->
+          Track.show t;
+          true
+      | _ -> false
+    in
     match (Favourites.pick app.favourites p, app.labels) with
+    | None, _ when match track with Some (`Waypoint _) -> true | _ -> false -> (
+        match track with
+        | Some (`Waypoint (name, lon, lat)) ->
+            open_place ~cat:"Waypoint" { name; lon; lat };
+            true
+        | _ -> false)
     | Some place, _ ->
         open_place ~cat:"Favourite" place;
         true
-    | None, None -> false
+    | None, None -> line ()
     | None, Some ll -> (
         match Label_layer.pick ll app.cam p with
-        | None -> false
+        | None -> line ()
         | Some pk ->
             let title_text =
               String.map (function '\n' -> ' ' | c -> c) pk.text
@@ -2665,7 +2707,7 @@ let install_controls app =
                       (Js.Unsafe.js_expr
                          "(function(e){ return Boolean(e.defaultPrevented || \
                           (e.target && e.target.closest && \
-                          e.target.closest('input,select,textarea,#layers-popover,#offline-drawer,#fav-drawer,#route-panel'))); \
+                          e.target.closest('input,select,textarea,#layers-popover,#offline-drawer,#fav-drawer,#route-panel,#track-panel'))); \
                           })")
                       [| Js.Unsafe.inject e |])
             in
@@ -2832,6 +2874,10 @@ let install_controls app =
       state := on;
       sync ()
   in
+  let gpx_btn = Dom_html.createButton document in
+  gpx_btn##.id := Js.string "btn-gpx";
+  gpx_btn##.className := Js.string "toggle-btn";
+  gpx_btn##.textContent := Js.some (Js.string "Open a GPX file…");
   let add_toggle ~id ~label ~initial ~on_toggle =
     let _set : bool -> unit = make_toggle ~id ~label ~initial ~on_toggle in
     ()
@@ -2887,6 +2933,7 @@ let install_controls app =
         app.last_hud_ms <- neg_infinity;
         request app
       end);
+  Dom.appendChild pop gpx_btn;
   let layers_btn = Dom_html.createButton document in
   layers_btn##.id := Js.string "btn-layers";
   layers_btn##.className := Js.string "map-btn";
@@ -2912,6 +2959,11 @@ let install_controls app =
       (Js.string "aria-expanded")
       (Js.string (if v then "true" else "false"))
   in
+  gpx_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        set_open false;
+        Option.iter Track.choose_file app.track;
+        Js._false);
   layers_btn##.onclick :=
     Dom_html.handler (fun e ->
         Dom_html.stopPropagation e;
@@ -3104,6 +3156,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       close_inspect = (fun () -> ());
       update_pin = ignore;
       update_profile = ignore;
+      track = None;
+      close_route = ignore;
       open_place = (fun ~cat:_ _ -> ());
       favourites;
       favourites_changed = ignore;
@@ -3120,6 +3174,19 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   app.inspect_point <- inspect_point;
   app.refresh_inspect <- refresh_inspect;
   app.close_inspect <- close_inspect;
+  (* Before the route's layers: a route is drawn over the track. *)
+  app.track <-
+    Some
+      (Track.create ~cam ~frame ~overlays ~keep:(persists ())
+         ~fit:(fun ~panel b -> fit_bounds app ~panel b)
+         ~lookup:(fun ~fx ~fy ->
+           Option.bind app.relief (fun rel ->
+               Relief.elevation_level_at rel frame ~fx ~fy))
+         ~on_open:(fun () ->
+           app.close_route ();
+           app.close_inspect ())
+         ~request:(fun () -> request app)
+         ~toast);
   (match routing with
   | None -> ()
   | Some (r, routing_info) ->
@@ -3575,6 +3642,7 @@ let start_map hud url buf ~fetch_ms ~routing =
           Option.iter
             (fun a ->
               a.route_sync ();
+              Option.iter Track.refresh a.track;
               a.refresh_inspect ();
               request a)
             !app

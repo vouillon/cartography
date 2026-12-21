@@ -1,4 +1,5 @@
 open Js_of_ocaml
+open Map_format
 
 type t = {
   cam : Camera.t;
@@ -12,6 +13,7 @@ type t = {
   mutable heights : float array;  (** nan: unknown. *)
   mutable levels : int array;
   mutable length_m : float;
+  mutable fresh : bool;  (** Heights given with the line, not drawn yet. *)
   mutable climb : (float * float) option;
   mutable span : (float * float) option;  (** The lowest and highest. *)
   mutable at : int option;  (** The sample pointed at. *)
@@ -102,8 +104,8 @@ let show_text t =
           | _ -> [])
     | None, Some (lo, hi) -> Printf.sprintf "Elevation %.0f to %.0f m" lo hi
     | _, None ->
-        "Elevation is known for part of the route only. Fit route loads the \
-         rest."
+        "Elevation is known for part of the way only. Show it whole to load \
+         the rest."
   in
   t.text##.textContent := Js.some (Js.string s);
   set_attr t.chart "aria-valuenow"
@@ -233,15 +235,53 @@ let clear t =
     forget t
   end
 
+let resample n point =
+  let segments f =
+    for i = 1 to n - 1 do
+      let ((x0, y0, _) as a) = point (i - 1) and ((x1, y1, _) as b) = point i in
+      if not (Map_pack.is_break x0 || Map_pack.is_break x1) then begin
+        let d = Float.hypot (x1 -. x0) (y1 -. y0) in
+        if Float.is_finite d && d >. 0. then f a b d
+      end
+    done
+  in
+  let total = ref 0. in
+  segments (fun _ _ d -> total := !total +. d);
+  if !total <=. 0. then []
+  else begin
+    let count = max 1 (min 4000 (int_of_float (Float.ceil (!total /. 30.)))) in
+    let step = !total /. float count in
+    let acc = ref [] and k = ref 0 and start = ref 0. in
+    let last = ref (0., 0., nan) in
+    segments (fun ((x0, y0, h0) as a) ((x1, y1, h1) as b) d ->
+        while !k < count && (float !k *. step) -. !start <=. d do
+          let q = ((float !k *. step) -. !start) /. d in
+          let p =
+            if q <=. 0. then a
+            else
+              ( x0 +. (q *. (x1 -. x0)),
+                y0 +. (q *. (y1 -. y0)),
+                h0 +. (q *. (h1 -. h0)) )
+          in
+          acc := p :: !acc;
+          incr k
+        done;
+        start := !start +. d;
+        last := b);
+    List.rev (!last :: !acc)
+  end
+
 let set_route t ~key ~length_m points =
   let same (a, b, c) (a', b', c') = a = a' && b = b' && c =. c' in
   if not (Option.equal same t.key (Some key)) then begin
     let pts = Array.of_list (points ()) in
     t.key <- Some key;
-    t.xs <- Array.map fst pts;
-    t.ys <- Array.map snd pts;
-    t.heights <- Array.make (Array.length pts) nan;
-    t.levels <- Array.make (Array.length pts) (-1);
+    t.xs <- Array.map (fun (x, _, _) -> x) pts;
+    t.ys <- Array.map (fun (_, y, _) -> y) pts;
+    t.heights <- Array.map (fun (_, _, h) -> h) pts;
+    t.levels <-
+      Array.map (fun h -> if Float.is_finite h then max_int else -1) t.heights;
+    t.fresh <- true;
     t.length_m <- length_m;
     forget t
   end
@@ -274,20 +314,28 @@ let measure t =
   !known
 
 let sample t lookup =
-  let changed = ref false in
+  let changed = ref t.fresh in
+  t.fresh <- false;
   Array.iteri
     (fun i fx ->
-      match lookup ~fx ~fy:t.ys.(i) with
-      | Some (h, level) when level > t.levels.(i) && Float.is_finite h ->
-          t.heights.(i) <- h;
-          t.levels.(i) <- level;
-          changed := true
-      | _ -> ())
+      if t.levels.(i) < max_int then
+        match lookup ~fx ~fy:t.ys.(i) with
+        | Some (h, level) when level > t.levels.(i) && Float.is_finite h ->
+            t.heights.(i) <- h;
+            t.levels.(i) <- level;
+            changed := true
+        | _ -> ())
     t.xs;
   if !changed then begin
     let known = measure t in
     if Option.is_none t.span then t.at <- None;
     t.root##.style##.display := Js.string (if known > 0 then "" else "none");
+    draw t;
+    show_cursor t
+  end
+
+let redraw t =
+  if Option.is_some t.span then begin
     draw t;
     show_cursor t
   end
@@ -302,7 +350,7 @@ let create cam =
   and text = div "elevation-text"
   and chart = div "elevation-chart"
   and dot = Dom_html.createDiv document in
-  dot##.id := Js.string "elevation-dot";
+  dot##.className := Js.string "elevation-dot";
   root##.style##.display := Js.string "none";
   List.iter
     (fun (k, v) -> set_attr chart k v)
@@ -310,7 +358,7 @@ let create cam =
       ("role", "slider");
       ("tabindex", "0");
       ("aria-valuemin", "0");
-      ("aria-label", "Elevation along the route");
+      ("aria-label", "Elevation along the way");
     ];
   Dom.appendChild root text;
   Dom.appendChild root chart;
@@ -328,6 +376,7 @@ let create cam =
       heights = [||];
       levels = [||];
       length_m = 0.;
+      fresh = false;
       climb = None;
       span = None;
       at = None;

@@ -1,7 +1,7 @@
-(** The elevation profile of the route: the heights along it, their ascent and
-    descent, and a chart for the route panel. Pointing at the chart (or the
-    arrow keys on it) gives the distance, height and slope there, and marks the
-    place on the map.
+(** The elevation profile of a route or a track: the heights along it, their
+    ascent and descent, and a chart for the route panel. Pointing at the chart
+    (or the arrow keys on it) gives the distance, height and slope there, and
+    marks the place on the map.
 
     Heights come from the terrain tiles in memory, which change with the view:
     each sample keeps the finest height seen for it while the route lasts. *)
@@ -15,20 +15,32 @@ val create : Camera.t -> t
 val element : t -> Dom_html.divElement Js.t
 (** To put in the route panel. *)
 
+val resample :
+  int -> (int -> float * float * float) -> (float * float * float) list
+(** [resample n point]: the line of the points 0 to [n - 1] (frame coordinates
+    and height, nan if unknown; a {!Map_format.Map_pack.break} between segments)
+    at equal steps of about 30 units, or 4,000 steps if long, both ends
+    included. *)
+
 val set_route :
   t ->
   key:int * int * float ->
   length_m:float ->
-  (unit -> (float * float) list) ->
+  (unit -> (float * float * float) list) ->
   unit
-(** The route's points at equal steps (frame coordinates), asked for only when
-    [key] is not that of the last route. *)
+(** The line {!resample}d, asked for only when [key] is not that of the last.
+    Heights known are kept; the others are for {!sample} to find. *)
 
 val clear : t -> unit
 
 val sample : t -> (fx:float -> fy:float -> (float * int) option) -> unit
 (** Looks the heights up again (with their level: finer replaces coarser) and
     redraws the chart if some changed. *)
+
+val redraw : t -> unit
+(** The panel was shown: its width may differ. *)
+
+val format_distance : float -> string
 
 val climb : t -> (float * float) option
 (** Ascent and descent in metres, changes under 3 m left out, when the height of

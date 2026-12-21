@@ -34,6 +34,11 @@ val set_points :
     capacity, the texture is replaced by one twice as large (or of [points]
     points). *)
 
+val set_track :
+  t -> layer -> Typed_array.float32Array Js.t -> points:int -> unit
+(** As {!set_points} for the whole array ([points] points), with the distances
+    along the line that chevrons need. *)
+
 val set_route :
   t ->
   layer ->

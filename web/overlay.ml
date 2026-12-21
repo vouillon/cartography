@@ -79,6 +79,14 @@ let upload_route t l xy distances =
   Line_program.upload t.gl ~width:l.width distances n;
   n
 
+let set_track t l view ~points =
+  let n = 2 * points in
+  let out = new%js Typed_array.float32Array n in
+  let ba a = Bigarray.array1_of_genarray (Typed_array.to_genarray a) in
+  Dash.arc_lengths (ba view) ~first:0 ~count:points (ba out) ~pos:0;
+  l.alignment <- None;
+  ignore (upload_route t l view out : int)
+
 let set_route t l view ~points ~smooth ~on_align =
   l.on_align <- on_align;
   l.alignment <- None;

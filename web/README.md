@@ -168,6 +168,14 @@ on the map. Heights are read from the terrain tiles in memory, at the level of t
 a long route seen whole has coarse heights, refined where it is zoomed in. Every sample
 keeps the finest height seen while the route lasts.
 
+## GPX tracks
+
+"Open a GPX file…" in the Layers menu, or a file dropped on the page, shows a track
+(`track.ml`): its line, waypoints, length, time, climb and elevation profile, with the
+file's heights or else the terrain's. One track at a time; tapping it opens its panel
+again. It is kept in this browser (`localStorage`) until removed, unless too large (a few
+megabytes). Nothing is sent anywhere. "Save GPX" in the route panel downloads the route.
+
 ## Downloaded regions on the map
 
 Regions kept for offline use are tinted and outlined up to z8.5, fading out by z9.5
