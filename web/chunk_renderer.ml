@@ -2055,7 +2055,6 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             let shift_px =
               Float.min 3.2 (1.6 +. ((cam.zoom -. 15.5) *. 0.65)) *. cam.dpr
             in
-            let dx = shift_px *. 0.85 /. ppu and dy = shift_px /. ppu in
             let shadow_alpha =
               (match t.theme with Map_theme.Dark -> 0.30 | _ -> 0.16) *. fade
             in
@@ -2077,6 +2076,16 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   is_building_fill l && accept l
                   && cam.zoom >=. l.paint.min_zoom
                 then begin
+                  (* A height cue per class. Shift both the culling box and
+                     the draw, keeping the sun direction and roof bevel fixed. *)
+                  let scale =
+                    match m.classes.(l.cls) with
+                    | "building_major" -> 1.6
+                    | "building_light" -> 0.4
+                    | _ -> 1.
+                  in
+                  let dy = shift_px *. scale /. ppu in
+                  let dx = 0.85 *. dy in
                   let key = (l.cls * m.buckets) + l.bucket in
                   List.iter
                     (fun c ->

@@ -1624,6 +1624,12 @@ from its `min_zoom` to its `fade_zoom`, the client scaling the colour's alpha fr
 camera's zoom (no geometry, no work per feature). Buildings: fill from 14 to 14.5,
 outline from 16 to 16.5.
 
+Building shadows fade in from z15.5 to z16.2. The chunked viewer uses
+building class as a rough height cue. Major buildings such as schools and
+churches cast shadows 1.6 times the normal length, while sheds, greenhouses
+and other light structures cast shadows 0.4 times the normal length.
+Roof highlights keep the same width across all three classes.
+
 ### Dashed strokes (December 15, 2026)
 
 A stroke layer may carry a dash pattern (`Map_pack.dash`: dash and gap lengths in CSS
