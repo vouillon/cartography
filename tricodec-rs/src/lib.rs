@@ -60,6 +60,7 @@ pub mod container;
 pub mod decode;
 pub mod ffi;
 pub mod rice;
+mod smooth;
 
 pub use chunk::Chunk;
 

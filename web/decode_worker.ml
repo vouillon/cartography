@@ -328,7 +328,7 @@ let discard_prestarted ws = Array.iter terminate_worker ws
 
 let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
     ?make_store_port ~(wasm_module : Tri_wasm.module_) ~buckets ~dashed
-    ~has_offset () =
+    ~has_offset ~(smoothing : Tri_wasm.smoothing option) () =
   let count = max 1 count in
   let workers =
     match prestarted with
@@ -347,6 +347,15 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
   else
     let dashed_a = mask_pairs ~buckets dashed in
     let offset_a = mask_pairs ~buckets has_offset in
+    let smooth_args =
+      match smoothing with
+      | None -> []
+      | Some s ->
+          [
+            ("smoothTier", num_i s.smooth_tier);
+            ("smoothClasses", inj (Js.array (Array.map num_i s.smooth_classes)));
+          ]
+    in
     let init_slot worker =
       let store_port = Option.bind make_store_port (fun f -> f ()) in
       let s =
@@ -379,6 +388,7 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
                 ("dashed", inj d_view);
                 ("offset", inj o_view);
               ]
+             @ smooth_args
              @
              match store_port with
              | Some p -> [ ("storePort", p) ]

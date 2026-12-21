@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 const [wasmPath, dataPath, dumpPath] = process.argv.slice(2);
 const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {});
 const e = instance.exports;
-if (e.td_version() !== 3) throw new Error(`interface version ${e.td_version()}`);
+if (e.td_version() !== 4) throw new Error(`interface version ${e.td_version()}`);
 const data = readFileSync(dataPath);
 const dump = readFileSync(dumpPath);
 const u32 = (i) => dump.readUInt32LE(4 * i);
@@ -70,7 +70,7 @@ const src = new Uint8Array(data.buffer, data.byteOffset, data.length);
 const decode = (c, whole) => {
   const len = v3 && !whole ? c.prefix : c.len;
   new Uint8Array(mem(), e.td_input(), len).set(src.subarray(c.off, c.off + len));
-  const n = e.td_decode(len);
+  const n = v3 && !whole ? e.td_decode_v3(len, c.np, c.nf) : e.td_decode(len);
   if (n < 0) throw new Error(`chunk ${c.k}: error ${n}`);
   return e.td_index_bytes() === 4 ? new Uint32Array(mem(), e.td_indices(), n) : new Uint16Array(mem(), e.td_indices(), n);
 };

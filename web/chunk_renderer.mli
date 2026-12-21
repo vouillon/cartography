@@ -62,6 +62,7 @@ val create :
   ?patterns:bool ->
   ?pattern_band:float ->
   ?offsets:bool ->
+  ?smooth:bool ->
   ?shadows:bool ->
   ?grain:bool ->
   ?depth:bool ->
@@ -76,12 +77,14 @@ val create :
     else left out; [pattern_band]: the crossfade band of
     {!Map_format.Pattern.steps} (default its [default_band]; 0: a jump at the
     half levels). [offsets] (default [true]): the strokes beside their line
-    ({!Map_format.Map_pack.offset}) drawn, else left out. [depth] (default
-    [true]): draw opaque fills front-to-back into the depth buffer (chunk-outer,
-    batching all opaque fill layers of a chunk together), then translucent
-    fills, patterns, and strokes back-to-front with depth testing. [multidraw]
-    (default [true]): use [WEBGL_multi_draw] when supported to issue all opaque
-    fills of a chunk in one call. *)
+    ({!Map_format.Map_pack.offset}) drawn, else left out. [smooth] (default
+    [false]): smooth roads, paths, routes, railways, waterways and running track
+    lines in the full-detail tier of format 3 maps. [depth] (default [true]):
+    draw opaque fills front-to-back into the depth buffer (chunk-outer, batching
+    all opaque fill layers of a chunk together), then translucent fills,
+    patterns, and strokes back-to-front with depth testing. [multidraw] (default
+    [true]): use [WEBGL_multi_draw] when supported to issue all opaque fills of
+    a chunk in one call. *)
 
 val dash_stats : t -> float * int * int
 (** Since creation: milliseconds computing distances along lines at upload,
@@ -117,9 +120,9 @@ val upload :
 val wasm : t -> Tri_wasm.t option
 (** The wasm decoder, with [Wasm]. *)
 
-val masks : t -> int * bool array * bool array
-(** [(buckets, dashed, has_offset)] masks for configuring an off-thread
-    [tricodec.wasm] decoder. *)
+val masks : t -> int * bool array * bool array * Tri_wasm.smoothing option
+(** [(buckets, dashed, has_offset, smoothing)] masks for configuring an
+    off-thread [tricodec.wasm] decoder. *)
 
 val upload_v3_decoded : t -> index:int -> Tri_wasm.decoded -> chunk * int
 (** Uploads a format-3 chunk already decoded by [tricodec.wasm] (either on the

@@ -2943,6 +2943,7 @@ let start_map hud url buf ~fetch_ms ~routing =
      painter's order without a depth buffer; multidraw=0: disable WEBGL_multi_draw. *)
   let renderer =
     Chunk_renderer.create ~decoder
+      ~smooth:(Option.equal String.equal (param "smooth") (Some "1"))
       ~dashes:(match param "dash" with Some "0" -> false | _ -> true)
       ~dash_fit:(match param "dashfit" with Some "0" -> false | _ -> true)
       ~patterns:(match param "pattern" with Some "0" -> false | _ -> true)
@@ -3021,10 +3022,13 @@ let start_map hud url buf ~fetch_ms ~routing =
         Option.iter Decode_worker.discard_prestarted pre;
         None
     | _, Some _, Some (_, wasm_module), 3 ->
-        let buckets, dashed, has_offset = Chunk_renderer.masks renderer in
+        let buckets, dashed, has_offset, smoothing =
+          Chunk_renderer.masks renderer
+        in
         let make_store_port () = Option.bind !Offline.store Store.port in
         Decode_worker.create ?prestarted:pre ~count:(decode_worker_count ())
-          ~make_store_port ~wasm_module ~buckets ~dashed ~has_offset ()
+          ~make_store_port ~wasm_module ~buckets ~dashed ~has_offset ~smoothing
+          ()
     | _ ->
         Option.iter Decode_worker.discard_prestarted pre;
         None

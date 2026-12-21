@@ -54,6 +54,7 @@ val draw :
   ?wrapped:bool ->
   ?arrows:float * float ->
   ?double_arrows:bool ->
+  ?arrow_shift:int ->
   ?chevrons:float * float ->
   ?portals:float ->
   ?bridge_shadow:float ->
@@ -78,18 +79,20 @@ val draw :
     the direction of the points, 10 to 15 CSS pixels long, about one per
     [spacing] pixels (at least 8 lengths) of each segment at least 0.4 [spacing]
     long (none on shorter segments: arrows are placed per segment, in the
-    fragment shader, so the cost is that of a stroke). With [~dash:(d, shift)]
-    (and no arrows), the stroke dashed ({!Map_format.Dash}): the distances of
-    point [i] are texel [i + shift] of the bound distances ({!bind_distances});
-    the pattern is evaluated at the along coordinate clamped to the segment, so
-    the round join at a vertex is drawn when the vertex is in a dash, not
-    otherwise. With [~offset:o] (device pixels, not with arrows), the stroke [o]
-    pixels to the left of the line (to the right when negative), its segments
-    meeting on the bisectors of the joins (miters at most [2 o] away; at an
-    inner corner, a segment shortened by at most half its length and its
-    neighbour's, so no spike), each polyline's ends square to its last segment;
-    a dash pattern follows the line's lengths (scaled per segment), so that it
-    stays continuous and in step with the line's. *)
+    fragment shader, so the cost is that of a stroke). With
+    [~arrow_shift:shift], arrows or chevrons are spaced along the whole polyline
+    using the bound distances at [i + shift]. With [~dash:(d, shift)] (and no
+    arrows), the stroke dashed ({!Map_format.Dash}): the distances of point [i]
+    are texel [i + shift] of the bound distances ({!bind_distances}); the
+    pattern is evaluated at the along coordinate clamped to the segment, so the
+    round join at a vertex is drawn when the vertex is in a dash, not otherwise.
+    With [~offset:o] (device pixels, not with arrows), the stroke [o] pixels to
+    the left of the line (to the right when negative), its segments meeting on
+    the bisectors of the joins (miters at most [2 o] away; at an inner corner, a
+    segment shortened by at most half its length and its neighbour's, so no
+    spike), each polyline's ends square to its last segment; a dash pattern
+    follows the line's lengths (scaled per segment), so that it stays continuous
+    and in step with the line's. *)
 
 val premultiplied : Map_format.Map_pack.colour -> float * float * float * float
 

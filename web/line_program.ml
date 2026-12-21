@@ -93,7 +93,7 @@ uniform float u_ppu;           // device pixels per Mercator metre
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
 uniform float u_half_width;    // device pixels
 uniform int u_butt;            // 1: butt caps at polyline ends; 2: wrapped closed ring (ghosts at u_first-1, u_last+1)
-uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows, 4: tunnel portals, 5: soft bridge shadow, 6: route chevrons
+uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows, 4: tunnel portals, 5: soft bridge shadow, 6: route chevrons, 7/8/9: single/double arrows or chevrons by arc length
 uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel)
 uniform highp sampler2D u_dist; // mode 2: (distance along the polyline, its length) per point
 uniform int u_dist_shift;      // mode 2: the texel of point i is i + u_dist_shift
@@ -154,6 +154,7 @@ void main() {
   vec2 pa = (a - u_centre) * u_ppu;
   vec2 pb = (b - u_centre) * u_ppu;
   float rc = max(u_half_width, 0.5) + 2.0 * abs(u_offset) + (u_mode == 4 ? 6.0 * u_arrow.y : (u_mode == 5 ? 1.5 * u_arrow.y + 2.5 : 2.5));
+  if (u_mode >= 7) rc += 12.0 * u_arrow.y;
   if (max(pa.x, pb.x) < -u_half_viewport.x - rc || min(pa.x, pb.x) > u_half_viewport.x + rc ||
       max(pa.y, pb.y) < -u_half_viewport.y - rc || min(pa.y, pb.y) > u_half_viewport.y + rc) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -170,15 +171,37 @@ void main() {
   vec2 t0 = t;  // the segment's direction on the line (the joins' bisectors)
   bool at_b = (corner & 1) == 1;
   float side = (corner & 2) == 2 ? 1.0 : -1.0;
-  if (u_mode == 1 || u_mode == 3) {
-    bool dbl = u_mode == 3;
+  if (u_mode == 1 || u_mode == 3 || u_mode >= 6) {
+    bool chevron = u_mode == 6 || u_mode == 9;
+    bool dbl = u_mode == 3 || u_mode == 8;
     float hw = u_half_width;
     float k = u_arrow.y;
     float baseL = clamp(10.0 + 0.25 * (2.0 * hw / k - 4.0), 10.0, 15.0) * k;
     float L = dbl ? 1.35 * baseL : baseL;
     float spacing = max(u_arrow.x, 8.0 * baseL);
     float hh = min((dbl ? 0.27 : 0.32) * L, hw - 0.5 * k);
-    if (hh <= 0.0 || len < max(L + 4.0 * k, 0.4 * spacing)) {
+    float cl = 3.8 * k;
+    float cw = min(2.4 * k, max(0.0, hw - 0.5 * k));
+    float ct = 0.80 * k;
+    if (chevron) spacing = max(u_arrow.x, 36.0 * k);
+    float extent = len;
+    float start = 0.0, end = len;
+    if (u_mode >= 7) {
+      // The segment containing the centre owns the entire arrow, even if
+      // both ends of the arrow lie on neighbouring subdivisions.
+      int j = seg + u_dist_shift;
+      vec2 sl = texelFetch(u_dist, ivec2(j & u_dist_mask, j >> u_dist_wshift), 0).xy;
+      start = sl.x * u_ppu;
+      end = texelFetch(u_dist, ivec2((j+1) & u_dist_mask, (j+1) >> u_dist_wshift), 0).x * u_ppu;
+      extent = sl.y * u_ppu;
+    }
+    float period = extent / max(1.0, floor(extent / spacing));
+    float first = ceil(start / max(period, 1e-6) - 0.5);
+    float after = ceil(end / max(period, 1e-6) - 0.5);
+    bool hidden = chevron
+      ? cw <= 0.5 * k || extent < max(cl + 6.0 * k, 0.45 * spacing)
+      : hh <= 0.0 || extent < max(L + 4.0 * k, 0.4 * spacing);
+    if (hidden || after <= first || len < 1e-6) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       v_pos = vec2(0.0);
       v_len = 0.0;
@@ -189,40 +212,19 @@ void main() {
     }
     float hl = (dbl ? 0.29 : 0.42) * L;
     float sh = clamp(0.08 * baseL, 0.8 * k, 1.1 * k);
-    float n_arrows = max(1.0, floor(len / spacing));
-    float period = len / n_arrows;
-    float ry = hh + 1.5;
-    vec2 p = (at_b ? pb : pa) + n * (side * ry);
-    v_pos = vec2(at_b ? len : 0.0, side * ry);
+    float ry = (chevron ? cw + ct : hh) + 1.5;
+    float x = at_b ? len : 0.0;
+    vec2 p = at_b ? pb : pa;
+    if (u_mode >= 7) {
+      float margin = (chevron ? cl + ct : 0.5 * L) + 1.0;
+      x = at_b ? (after - first - 0.5) * period + margin : 0.5 * period - margin;
+      p = pa + t * (first * period - start + x);
+    }
+    p += n * (side * ry);
+    v_pos = vec2(x, side * ry);
     v_len = period;
     v_butt = vec2(0.5 * L, sh);
-    v_arrow = vec4(0.5 * L - hl, hh, hl, 1.0 / length(vec2(hh, hl)));
-    gl_Position = vec4(p / u_half_viewport, u_depth, 1.0);
-    return;
-  }
-  if (u_mode == 6) {
-    // Sleek hollow direction chevrons (>) along a route polyline.
-    float k = u_arrow.y;
-    float cl = 3.8 * k;
-    float cw = min(2.4 * k, max(0.0, u_half_width - 0.5 * k));
-    float ct = 0.80 * k;
-    float spacing = max(u_arrow.x, 36.0 * k);
-    if (cw <= 0.5 * k || len < max(cl + 6.0 * k, 0.45 * spacing)) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      v_pos = vec2(0.0);
-      v_len = 0.0;
-      v_butt = vec2(0.0);
-      v_arrow = vec4(0.0);
-      return;
-    }
-    float n_ch = max(1.0, floor(len / spacing));
-    float period = len / n_ch;
-    float ry = cw + ct + 1.5;
-    vec2 p = (at_b ? pb : pa) + n * (side * ry);
-    v_pos = vec2(at_b ? len : 0.0, side * ry);
-    v_len = period;
-    v_butt = vec2(0.0);
-    v_arrow = vec4(cl, cw, ct, 0.0);
+    v_arrow = chevron ? vec4(cl, cw, ct, 0.0) : vec4(0.5 * L - hl, hh, hl, 1.0 / length(vec2(hh, hl)));
     gl_Position = vec4(p / u_half_viewport, u_depth, 1.0);
     return;
   }
@@ -380,21 +382,22 @@ uniform vec4 u_dash;
 uniform float u_offset;
 out vec4 o_colour;
 void main() {
-  if (u_mode == 1 || u_mode == 3) {
+  if (u_mode == 1 || u_mode == 3 || u_mode == 7 || u_mode == 8) {
     float period = v_len;
     float u = v_pos.x - (floor(v_pos.x / period) + 0.5) * period;
     float v = abs(v_pos.y);
     float tip = v_butt.x, sh = v_butt.y;
     float u0 = v_arrow.x, hh = v_arrow.y, hl = v_arrow.z, inv_hyp = v_arrow.w;
-    float ua = u_mode == 3 ? abs(u) : u;
+    bool dbl = u_mode == 3 || u_mode == 8;
+    float ua = dbl ? abs(u) : u;
     float d_tri = max(u0 - ua, (v * hl - (tip - ua) * hh) * inv_hyp);
-    float d_shaft = u_mode == 3
+    float d_shaft = dbl
       ? max(v - sh, ua - u0 - 0.5)
       : max(v - sh, max(-tip - u, u - u0 - 0.5));
     float alpha = clamp(0.5 - min(d_tri, d_shaft), 0.0, 1.0);
     if (alpha <= 0.0) discard;
     vec4 col = u_colour;
-    if (u_mode == 3) {
+    if (dbl) {
       // +u points in motor-vehicle one-way direction (u_colour, black);
       // -u points in the bicycle-only contraflow direction (cycling blue).
       vec4 bike = vec4(0.071, 0.251, 0.902, 1.0);
@@ -403,7 +406,7 @@ void main() {
     o_colour = col * alpha;
     return;
   }
-  if (u_mode == 6) {
+  if (u_mode == 6 || u_mode == 9) {
     float u = v_pos.x - (floor(v_pos.x / v_len) + 0.5) * v_len;
     float v = abs(v_pos.y);
     float cl = v_arrow.x, cw = v_arrow.y, ct = v_arrow.z;
@@ -758,8 +761,8 @@ let set_centre t x y =
 type dash = { period : float; fraction : float; round : bool; fit : bool }
 
 let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
-    ?chevrons ?portals ?bridge_shadow ?dash ?(offset = 0.) ?(depth = 0.) t
-    ~first ~count ~colour ~half_width =
+    ?arrow_shift ?chevrons ?portals ?bridge_shadow ?dash ?(offset = 0.)
+    ?(depth = 0.) t ~first ~count ~colour ~half_width =
   if count >= 2 && half_width >. 0.01 && colour.Map_format.Map_pack.a >. 0.001
   then begin
     let gl = t.gl in
@@ -867,11 +870,29 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
         gl##uniform1i t.butt butt_i;
         t.last_butt <- butt_i
       end;
+      let set_distances shift =
+        if t.cur_dist_width <> t.last_dist_width then begin
+          gl##uniform1i t.dist_mask (t.cur_dist_width - 1);
+          gl##uniform1i t.dist_wshift (width_shift t.cur_dist_width);
+          t.last_dist_width <- t.cur_dist_width
+        end;
+        if shift <> t.last_dist_shift then begin
+          gl##uniform1i t.dist_shift shift;
+          t.last_dist_shift <- shift
+        end
+      in
       (match (chevrons, bridge_shadow, portals, arrows, dash) with
       | Some (spacing, dpr), _, _, _, _ ->
-          if t.last_mode <> 6 then begin
-            gl##uniform1i t.mode 6;
-            t.last_mode <- 6
+          let mode =
+            match arrow_shift with
+            | None -> 6
+            | Some shift ->
+                set_distances shift;
+                9
+          in
+          if t.last_mode <> mode then begin
+            gl##uniform1i t.mode mode;
+            t.last_mode <- mode
           end;
           if spacing <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
             gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr);
@@ -899,7 +920,13 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
             t.last_arrow_d <- dpr
           end
       | None, None, None, Some (spacing, dpr), _ ->
-          let mode = if double_arrows then 3 else 1 in
+          let mode =
+            match arrow_shift with
+            | None -> if double_arrows then 3 else 1
+            | Some shift ->
+                set_distances shift;
+                if double_arrows then 8 else 7
+          in
           if t.last_mode <> mode then begin
             gl##uniform1i t.mode mode;
             t.last_mode <- mode
@@ -910,18 +937,10 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
             t.last_arrow_d <- dpr
           end
       | None, None, None, None, Some (d, shift) ->
-          if t.cur_dist_width <> t.last_dist_width then begin
-            gl##uniform1i t.dist_mask (t.cur_dist_width - 1);
-            gl##uniform1i t.dist_wshift (width_shift t.cur_dist_width);
-            t.last_dist_width <- t.cur_dist_width
-          end;
+          set_distances shift;
           if t.last_mode <> 2 then begin
             gl##uniform1i t.mode 2;
             t.last_mode <- 2
-          end;
-          if shift <> t.last_dist_shift then begin
-            gl##uniform1i t.dist_shift shift;
-            t.last_dist_shift <- shift
           end;
           let dr = if d.round then 1. else 0.
           and df = if d.fit then 1. else 0. in

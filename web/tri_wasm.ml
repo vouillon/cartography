@@ -10,6 +10,7 @@ type t = {
 }
 
 type module_ = Js.Unsafe.any
+type smoothing = { smooth_tier : int; smooth_classes : int array }
 
 let abi_version = 4
 let need_reserve = -12
@@ -60,7 +61,7 @@ let instantiate (bytes : Typed_array.arrayBuffer Js.t) =
        [| Js.Unsafe.inject bytes; Js.Unsafe.inject (Js.Unsafe.obj [||]) |])
   |> Promise.map (fun r -> make_instance (Js.Unsafe.get r "instance"))
 
-let set_masks t ~owner ~buckets ~dashed ~has_offset =
+let set_masks t ~owner ~buckets ~dashed ~has_offset ~smoothing =
   if t.masks_owner <> owner then begin
     let e = t.exports in
     ignore (Js.Unsafe.meth_call e "td_clear_masks" [||] : Js.Unsafe.any);
@@ -80,6 +81,19 @@ let set_masks t ~owner ~buckets ~dashed ~has_offset =
              [| num (key / buckets); num (key mod buckets) |]
             : Js.Unsafe.any)
     done;
+    Option.iter
+      (fun s ->
+        Array.iter
+          (fun cls ->
+            ignore
+              (Js.Unsafe.meth_call e "td_set_smooth"
+                 [| num s.smooth_tier; num cls |]
+                : Js.Unsafe.any))
+          s.smooth_classes;
+        (* A shared decoder may already have reserved unsmoothed buffers.
+           Force the next decode to request room for expanded strokes. *)
+        t.max_points <- 0)
+      smoothing;
     t.masks_owner <- owner
   end
 
@@ -164,6 +178,25 @@ let decode t buf ~pos ~len ~points ~features ~indices =
       (Map_format.Container.Format_error
          (Printf.sprintf "tricodec.wasm: decoding error %d" n));
   index_view t (memory e) n
+
+let smooth_line t (src : Typed_array.float32Array Js.t) ~points =
+  if points < 3 || points > max_int / 8 || points > src##.length / 2 then None
+  else
+    try
+      (* The decoder is shared with synchronous uploads. Both consume their
+         views immediately, before the next call can grow or reuse memory. *)
+      ensure_reserved t ~len:(8 * points) ~points ~features:0 ~indices:0;
+      let e = t.exports in
+      let view name n =
+        new%js Typed_array.float32Array_inBuffer
+          (memory e) (call e name [||]) (2 * n)
+      in
+      let input = view "td_input" points in
+      input##set_fromTypedArray (src##subarray 0 (2 * points)) 0;
+      let n = call e "td_smooth_line" [| num points |] in
+      if n < points then None
+      else Some (view "td_points" n, view "td_distances" n)
+    with Map_format.Container.Format_error _ -> None
 
 type decoded = {
   tier : int;

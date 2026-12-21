@@ -43,9 +43,9 @@ instead of the Rust decoder) or `decoder=bytes` (the same, through OCaml bytes),
 (draw tier K at every zoom), `cache=MB` (the cache limit, default 96), `layering=0`
 (ignore the bridge layers: the M6a drawing order), `depth=0` (draw fills in painter's
 order without a depth buffer), `multidraw=0` (disable `WEBGL_multi_draw` batching for
-opaque fills), `casing=0` (no road casings: to
-measure their cost), `dash=0` (dashed layers drawn solid, their ornaments left out, no
-distances computed: the drawing of a map pack), `dashfit=0` (no whole number of dash
+opaque fills), `smooth=1` (smooth lines and route overlays in format 3 maps,
+off by default), `casing=0` (no road casings: to
+measure their cost), `dash=0` (dashed layers drawn solid, their ornaments left out), `dashfit=0` (no whole number of dash
 periods per line: the pattern starts at each line's first point; below, "Dashed
 strokes"), `labels=0` (no labels: none fetched
 nor drawn), `labelworker=0` (place and draw labels on the main thread instead of the
@@ -62,6 +62,27 @@ are found anyway by the renderer's periodic check and `__map.errors()`),
 release stops the map dead and a wheel notch zooms at once, as before),
 `flingdecay=MS` (the time constant of a pan fling, default 300), `pinchdecay=MS` (of a
 pinch's, default 200), `wheelease=MS` (a wheel notch's ease, default 150; 0: none).
+
+**Line and route smoothing** (`smooth=1`). Run `tricodec-rs/build-wasm.sh` before
+building the site to update the decoder. Existing maps work unchanged. The decoder
+interpolates gentle bends with centripetal Catmull–Rom curves once per chunk at
+full detail (normally z14+). It retains original vertices, leaves sharp turns alone,
+and subdivides each segment into at most four pieces, targeting half a CSS pixel
+at z19 (z21 on closed loops). Dashes and one-way arrows use distance along the
+resulting line. Footways include sidewalks, alpine paths, shared cycle paths and
+the tunnel footway class. The separate steps layer keeps its original shape. Smoothing
+stops at the ends of independently stored lines.
+
+Railways, trams, subways, rivers, streams and running track lines also use
+the smoother. Rail ties and intermittent waterway dashes follow the curves.
+Filled areas, including track polygons and riverbanks, retain their original
+geometry so that their outlines and fills stay aligned.
+
+Marked bicycle and hiking routes in the Cycling and Outdoor themes use the
+same smoothing as roads, cycleways and tracks. For planned car, bike and walking
+routes the viewer smooths the display line once per route and positions
+direction chevrons by distance along it. Snapping, routing, elevation and
+distance calculations keep the original geometry.
 
 Controls: drag to pan, wheel or pinch to zoom around the cursor, double-click to zoom
 in. The overlay shows the zoom, draw calls, triangles and segments drawn, the mean CPU

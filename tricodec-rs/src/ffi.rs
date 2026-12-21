@@ -25,7 +25,7 @@
 //!
 //! ```text
 //! input      chunk_bytes
-//! points     8 * max_points             unpacked points (f32 x, y), v3 chunks
+//! points     8 * draw_points             unpacked points (f32 x, y), v3 chunks
 //! indices    4 * max_indices            u16 or u32 indices
 //! feat_point 4 * max_features           scratch: first point of every feature (v3)
 //! extra      4 * max_features           scratch: extra parts of every feature (v3)
@@ -38,6 +38,8 @@
 //! groups     36 * min(4096, chunk_bytes / 5)  scratch: the groups expanded (v3)
 //! ```
 //!
+//! With smoothing, draw_points reserves the original points plus up to four
+//! points per source point for the road strokes. Otherwise it equals max_points.
 //! The counts are bounded by what a chunk of `chunk_bytes` bytes (the largest reserved
 //! so far) can hold, whatever its format, before anything is reserved: at most 8 points, 4 features and 12
 //! indices per byte (v3: 2 points per feature and 8 per byte of `pt_deltas_rice`, 4
@@ -103,6 +105,7 @@ const ALIGN: u64 = 64;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static IN_BYTES: AtomicUsize = AtomicUsize::new(0);
 static MAX_POINTS: AtomicUsize = AtomicUsize::new(0);
+static MAX_DRAW_POINTS: AtomicUsize = AtomicUsize::new(0);
 static MAX_INDICES: AtomicUsize = AtomicUsize::new(0);
 static MAX_FEATURES: AtomicUsize = AtomicUsize::new(0);
 static POINT_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -122,6 +125,8 @@ static OFFSET_SLICE_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO_U32: AtomicU32 = AtomicU32::new(0);
+static SMOOTH_TIER: AtomicU32 = AtomicU32::new(u32::MAX);
+static ROAD_CLASSES: [AtomicU32; 8] = [ZERO_U32; 8];
 static DASHED_MASK: [AtomicU32; 128] = [ZERO_U32; 128];
 static OFFSET_MASK: [AtomicU32; 128] = [ZERO_U32; 128];
 
@@ -206,12 +211,18 @@ struct Layout {
     scratch: u64,
 }
 
-fn layout(in_bytes: u64, max_points: u64, max_indices: u64, max_features: u64) -> Layout {
+fn layout(
+    in_bytes: u64,
+    max_points: u64,
+    max_indices: u64,
+    max_features: u64,
+    draw_points: u64,
+) -> Layout {
     let scratch = scratch_len(max_indices as usize) as u64;
     let gl = groups_len(in_bytes);
     let max_groups = gl / 9;
     let points = round(in_bytes);
-    let indices = points + round(8 * (max_points + ROW_PAD));
+    let indices = points + round(8 * (draw_points + ROW_PAD));
     let feat_point = indices + round(4 * max_indices);
     let extra = feat_point + round(4 * max_features);
     let part_lens = extra + round(4 * max_features);
@@ -225,8 +236,8 @@ fn layout(in_bytes: u64, max_points: u64, max_indices: u64, max_features: u64) -
     let group_dist_shifts = group_boxes + round(16 * max_groups);
     let group_offset_ranges = group_dist_shifts + round(4 * max_groups);
     let distances = group_offset_ranges + round(8 * max_groups);
-    let offset_points = distances + round(8 * (max_points + ROW_PAD));
-    let offset_slices = offset_points + round(8 * offset_points_cap(max_points));
+    let offset_points = distances + round(8 * (draw_points + ROW_PAD));
+    let offset_slices = offset_points + round(8 * offset_points_cap(draw_points));
     let end = offset_slices + round(16 * offset_slices_cap(max_points));
     Layout {
         points,
@@ -318,9 +329,23 @@ pub extern "C" fn td_version() -> u32 {
     ABI_VERSION
 }
 
-/// Clears both dashed and offset key masks.
+/// Enable road smoothing for a class in the full-detail tier. Set before
+/// reserving so that only opt-in decoders need extra output space.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_set_smooth(tier: u32, cls: u32) {
+    if cls < 256 && tier < 256 {
+        SMOOTH_TIER.store(tier, Ordering::Relaxed);
+        ROAD_CLASSES[cls as usize / 32].fetch_or(1 << (cls % 32), Ordering::Relaxed);
+    }
+}
+
+/// Clear all stroke masks and disable smoothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn td_clear_masks() {
+    SMOOTH_TIER.store(u32::MAX, Ordering::Relaxed);
+    for w in &ROAD_CLASSES {
+        w.store(0, Ordering::Relaxed);
+    }
     for w in &DASHED_MASK {
         w.store(0, Ordering::Relaxed);
     }
@@ -371,7 +396,19 @@ pub extern "C" fn td_reserve(
     if !plausible(in_bytes as u64, points as u64, max as u64, features as u64) {
         return 0;
     }
+    // Triangle indices still address the original points. Only the renderer
+    // outputs need space for additional, subdivided road lines.
+    let old_draw = MAX_DRAW_POINTS.load(Ordering::Relaxed);
+    let factor = if SMOOTH_TIER.load(Ordering::Relaxed) == u32::MAX {
+        1
+    } else {
+        1 + crate::smooth::MAX_SEGMENTS
+    };
+    let Some(draw) = points.checked_mul(factor).map(|d| d.max(old_draw)) else {
+        return 0;
+    };
     if base != 0
+        && draw == old_draw
         && in_bytes == old_in
         && points == old_points
         && max == old_max
@@ -379,12 +416,19 @@ pub extern "C" fn td_reserve(
     {
         return 1;
     }
-    let l = layout(in_bytes as u64, points as u64, max as u64, features as u64);
+    let l = layout(
+        in_bytes as u64,
+        points as u64,
+        max as u64,
+        features as u64,
+        draw as u64,
+    );
     match region(l.end) {
         Some(b) => {
             BASE.store(b, Ordering::Relaxed);
             IN_BYTES.store(in_bytes, Ordering::Relaxed);
             MAX_POINTS.store(points, Ordering::Relaxed);
+            MAX_DRAW_POINTS.store(draw, Ordering::Relaxed);
             MAX_INDICES.store(max, Ordering::Relaxed);
             MAX_FEATURES.store(features, Ordering::Relaxed);
             1
@@ -409,6 +453,7 @@ fn current_layout() -> Option<(usize, Layout)> {
         MAX_POINTS.load(Ordering::Relaxed) as u64,
         MAX_INDICES.load(Ordering::Relaxed) as u64,
         MAX_FEATURES.load(Ordering::Relaxed) as u64,
+        MAX_DRAW_POINTS.load(Ordering::Relaxed) as u64,
     );
     Some((base, l))
 }
@@ -579,6 +624,39 @@ fn clear_outputs() {
     OFFSET_SLICE_COUNT.store(0, Ordering::Relaxed);
 }
 
+/// Smooth a single planner polyline (interleaved f32 xy at td_input) for
+/// display only. Return the number of vertices at td_points and the same
+/// number of distance pairs at td_distances, or a negative error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_smooth_line(count: u32) -> i32 {
+    clear_outputs();
+    let n = count as usize;
+    let Some((base, l)) = current_layout() else {
+        return Error::Arg.code();
+    };
+    if n < 2 || n > IN_BYTES.load(Ordering::Relaxed) / 8 {
+        return Error::Arg.code();
+    }
+    let cap = MAX_DRAW_POINTS.load(Ordering::Relaxed);
+    if n > cap / crate::smooth::MAX_SEGMENTS {
+        return Error::Output.code();
+    }
+    // SAFETY: td_reserve aligns the three disjoint arenas. The checks
+    // above bound the input and both outputs by the reserved sizes.
+    let (src, dst, distances) = unsafe {
+        (
+            core::slice::from_raw_parts(base as *const f32, 2 * n),
+            core::slice::from_raw_parts_mut((base + l.points as usize) as *mut f32, 2 * cap),
+            core::slice::from_raw_parts_mut((base + l.distances as usize) as *mut f32, 2 * cap),
+        )
+    };
+    let written = crate::smooth::line(src, dst);
+    crate::chunk_v3::arc_lengths(&dst[..2 * written], &mut distances[..2 * written]);
+    POINT_COUNT.store(written as u32, Ordering::Relaxed);
+    DIST_COUNT.store(written as u32, Ordering::Relaxed);
+    written as i32
+}
+
 /// Decodes the chunk in the first `chunk_len` bytes of the input arena into
 /// the output arena. The number of indices, or a negative error code
 /// ([`crate::Error::code`]).
@@ -619,6 +697,7 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
     let max_points = MAX_POINTS.load(Ordering::Relaxed);
     let max = MAX_INDICES.load(Ordering::Relaxed);
     let max_features = MAX_FEATURES.load(Ordering::Relaxed);
+    let draw = MAX_DRAW_POINTS.load(Ordering::Relaxed);
     if base == 0 || chunk_len > in_bytes {
         return Err(Error::Arg.code());
     }
@@ -627,6 +706,7 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
         max_points as u64,
         max as u64,
         max_features as u64,
+        draw as u64,
     );
     let gl = groups_len(in_bytes as u64) as usize;
     let max_groups = gl / 9;
@@ -661,7 +741,7 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
             core::slice::from_raw_parts(at(0) as *const u8, chunk_len),
             core::slice::from_raw_parts_mut(
                 at(l.points) as *mut f32,
-                2 * (max_points + ROW_PAD as usize),
+                2 * (draw + ROW_PAD as usize),
             ),
             core::slice::from_raw_parts_mut(at(l.indices) as *mut u8, 4 * max),
             core::slice::from_raw_parts_mut(at(l.feat_point) as *mut u32, max_features),
@@ -684,11 +764,11 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
             core::slice::from_raw_parts_mut(at(l.group_offset_ranges) as *mut u32, 2 * max_groups),
             core::slice::from_raw_parts_mut(
                 at(l.distances) as *mut f32,
-                2 * (max_points + ROW_PAD as usize),
+                2 * (draw + ROW_PAD as usize),
             ),
             core::slice::from_raw_parts_mut(
                 at(l.offset_points) as *mut f32,
-                2 * offset_points_cap(max_points as u64) as usize,
+                2 * offset_points_cap(draw as u64) as usize,
             ),
             core::slice::from_raw_parts_mut(
                 at(l.offset_slices) as *mut u32,
@@ -721,7 +801,12 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
         }
         let dashed_mask = load_mask(&DASHED_MASK);
         let offset_mask = load_mask(&OFFSET_MASK);
+        let roads = ROAD_CLASSES.each_ref().map(|w| w.load(Ordering::Relaxed));
+        let smooth = expect_v3.is_some() && chunk.tier() == SMOOTH_TIER.load(Ordering::Relaxed);
+        let ng = chunk.group_count();
+        let mut smooth_counts = smooth.then(|| [0; crate::chunk_v3::MAX_GROUPS]);
         let mut aux = crate::chunk_v3::PointsAux {
+            smoothing: smooth_counts.as_mut().map(|counts| (&roads, counts)),
             group_boxes,
             group_dist_shifts,
             group_offset_ranges,
@@ -762,6 +847,17 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
         DIST_COUNT.store(counts.dist_points as u32, Ordering::Relaxed);
         OFFSET_POINT_COUNT.store(counts.offset_points as u32, Ordering::Relaxed);
         OFFSET_SLICE_COUNT.store(counts.offset_slices as u32, Ordering::Relaxed);
+        // Keep the original groups intact until triangle decoding has finished.
+        if let Some(ref sizes) = smooth_counts {
+            let mut first = chunk.points() as u32;
+            for (g, &count) in groups.chunks_exact_mut(9).zip(&sizes[..ng]) {
+                if count != 0 {
+                    g[3] = first.to_le();
+                    g[4] = count.to_le();
+                    first += count;
+                }
+            }
+        }
         Ok(n)
     } else if expect_v3.is_some() {
         Err(Error::Container.code())
@@ -809,6 +905,7 @@ pub extern "C" fn td_bench_rice(src: u32, len: u32, count: u32) -> i32 {
         max_points as u64,
         MAX_INDICES.load(Ordering::Relaxed) as u64,
         MAX_FEATURES.load(Ordering::Relaxed) as u64,
+        MAX_DRAW_POINTS.load(Ordering::Relaxed) as u64,
     );
     // SAFETY: within the input, values, quot and escm arenas (see decode_arenas).
     let (input, values, quot, escm) = unsafe {
@@ -878,6 +975,7 @@ fn bench_bp32(src: u32, len: u32, count: u32, old: bool) -> i32 {
         max_points as u64,
         MAX_INDICES.load(Ordering::Relaxed) as u64,
         MAX_FEATURES.load(Ordering::Relaxed) as u64,
+        MAX_DRAW_POINTS.load(Ordering::Relaxed) as u64,
     );
     // SAFETY: within the input and values arenas (checked above; see decode_arenas).
     let (input, values) = unsafe {
@@ -911,13 +1009,14 @@ mod tests {
             (1 << 20, 3, 1 << 20, 70000),
             (1, 1 << 24, 9, 1 << 22),
         ] {
-            let l = layout(i, p, n, f);
+            let draw = p * 5;
+            let l = layout(i, p, n, f, draw);
             let s = super::scratch_len(n as usize) as u64;
             let gl = super::groups_len(i);
             let mg = gl / 9;
             let arenas = [
                 (0, i),
-                (l.points, 8 * (p + super::ROW_PAD)),
+                (l.points, 8 * (draw + super::ROW_PAD)),
                 (l.indices, 4 * n),
                 (l.feat_point, 4 * f),
                 (l.extra, 4 * f),
@@ -931,8 +1030,8 @@ mod tests {
                 (l.group_boxes, 16 * mg),
                 (l.group_dist_shifts, 4 * mg),
                 (l.group_offset_ranges, 8 * mg),
-                (l.distances, 8 * (p + super::ROW_PAD)),
-                (l.offset_points, 8 * super::offset_points_cap(p)),
+                (l.distances, 8 * (draw + super::ROW_PAD)),
+                (l.offset_points, 8 * super::offset_points_cap(draw)),
                 (l.offset_slices, 16 * super::offset_slices_cap(p)),
             ];
             for w in arenas.windows(2) {

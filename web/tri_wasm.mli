@@ -10,6 +10,7 @@ open Js_of_ocaml
 
 type t
 type module_ = Js.Unsafe.any
+type smoothing = { smooth_tier : int; smooth_classes : int array }
 
 val compile : Typed_array.arrayBuffer Js.t -> module_ Promise.t
 (** Compiles [data/tricodec.wasm] once into a [WebAssembly.Module] that can be
@@ -31,9 +32,10 @@ val set_masks :
   buckets:int ->
   dashed:bool array ->
   has_offset:bool array ->
+  smoothing:smoothing option ->
   unit
-(** Configures the decoder's dashed and offset `(cls, bucket)` bitsets for
-    [owner] (no-op if [owner] is already active). *)
+(** Configures the decoder's road smoothing, dashed and offset `(cls, bucket)`
+    bitsets for [owner] (no-op if [owner] is already active). *)
 
 val decode :
   t ->
@@ -49,6 +51,14 @@ val decode :
     module's memory (valid until the next call) and whether its indices are
     [u32] (else [u16]).
     @raise Map_format.Container.Format_error on a decoding error. *)
+
+val smooth_line :
+  t ->
+  Typed_array.float32Array Js.t ->
+  points:int ->
+  (Typed_array.float32Array Js.t * Typed_array.float32Array Js.t) option
+(** Smoothed xy and arc length pairs for one planned route, valid until the next
+    decoder call. [None] keeps the original polyline. *)
 
 type decoded = {
   tier : int;

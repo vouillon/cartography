@@ -214,7 +214,13 @@ let update_route t =
         dst
       end
     in
-    Overlay.set_points t.overlays t.route_layer pts ~points:n;
+    let smooth =
+      match String.lowercase_ascii (profile_names t).(t.profile) with
+      | "car" | "bicycle" | "bike" | "cycling" | "foot" | "walk" | "walking" ->
+          true
+      | _ -> false
+    in
+    let n = Overlay.set_route t.overlays t.route_layer pts ~points:n ~smooth in
     Overlay.set_batches t.route_layer
       [
         {

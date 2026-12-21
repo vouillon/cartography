@@ -878,3 +878,109 @@ fn densest_chunks_accepted() {
         );
     }
 }
+
+#[test]
+fn smoothed_roads_keep_source_indices_and_rebuild_stroke_data() {
+    use tricodec::chunk_v3::BREAK;
+    use tricodec::ffi::*;
+    let _lock = FFI.lock().unwrap_or_else(|e| e.into_inner());
+    // Two groups: a one-way loop and an unrelated, dashed line.
+    let sections = [
+        bp32(&[6, 2]),
+        vec![],
+        rice_encode(&[0, 0, 0, 0]),
+        rice_encode(&[200, 40, 0, 360, 399, 0, 0, 359, 200, 39, 20, 0]),
+        vec![],
+        vec![],
+    ];
+    let bytes = write(
+        4,
+        None,
+        &[(1, 0x14, 7, 0, 1), (2, 0x10, 3, 0, 1)],
+        None,
+        &sections,
+        &[],
+    );
+    let len = bytes.len() as u32;
+    td_clear_masks();
+    td_set_smooth(2, 1);
+    td_set_dashed(2, 0);
+    td_set_offset(1, 4);
+    assert_eq!(td_reserve(len, 10, 0, 2), 1);
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), td_input(), bytes.len()) };
+    assert_eq!(td_decode_v3(len, 10, 2), 0);
+    assert_eq!(td_point_count(), 10); // Different tier.
+    let original = unsafe { std::slice::from_raw_parts(td_points(), 20) }.to_vec();
+
+    td_set_smooth(3, 1);
+    assert_eq!(td_decode_v3(len, 10, 2), 0);
+    let groups = unsafe { std::slice::from_raw_parts(td_groups(), 18) };
+    let count = groups[4] as usize;
+    assert!(count > 7);
+    assert_eq!(groups[3], 10);
+    assert_eq!(&groups[12..14], &[7, 3]);
+    assert_eq!(td_point_count() as usize, 10 + count);
+    let points = unsafe { std::slice::from_raw_parts(td_points(), 2 * (10 + count)) };
+    assert_eq!(original, &points[..20]);
+    let road = &points[20..];
+    assert_eq!(&road[road.len() - 4..], &[0., 0., BREAK, BREAK]);
+    assert_eq!(td_dist_count() as usize, count + 3);
+    let shifts = unsafe { std::slice::from_raw_parts(td_group_dist_shifts(), 2) };
+    assert_eq!(shifts, &[-10, count as i32 - 7]);
+    let dist = unsafe { std::slice::from_raw_parts(td_distances(), 2 * (count + 3)) };
+    let mut length = 0f64;
+    for i in 1..count - 1 {
+        let j = 2 * i;
+        length +=
+            (road[j] as f64 - road[j - 2] as f64).hypot(road[j + 1] as f64 - road[j - 1] as f64);
+        assert_eq!(dist[j], length as f32);
+        assert_eq!(dist[j + 1], dist[1]);
+    }
+    assert_eq!(dist[1], length as f32);
+    assert_eq!(&dist[2 * count..], &[0., 1., 1., 1., 0., 0.]);
+    assert_eq!(td_offset_point_count() as usize, count + 1);
+    let offset = unsafe { std::slice::from_raw_parts(td_offset_points(), 2 * (count + 1)) };
+    assert_eq!(&offset[2..2 * count], &road[..2 * count - 2]);
+    assert_eq!(&offset[..2], &road[2 * count - 6..2 * count - 4]);
+    assert_eq!(&offset[2 * count..], &road[2..4]);
+    td_clear_masks();
+    assert_eq!(td_decode_v3(len, 10, 2), 0);
+    assert_eq!(td_point_count(), 10);
+}
+
+#[test]
+fn planner_line_matches_the_smoothed_route_layer() {
+    use tricodec::ffi::*;
+    let _lock = FFI.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = chunk(1, &[3], &[], &[200, 0, 300, 120]);
+    let len = (bytes.len() - tail(1).len()) as u32;
+    td_clear_masks();
+    td_set_smooth(3, 1);
+    td_set_dashed(1, 0);
+    assert_eq!(td_reserve(len, 4, 0, 1), 1);
+    assert_eq!(td_smooth_line(1), Error::Arg.code());
+    assert_eq!(td_smooth_line(u32::MAX), Error::Arg.code());
+    let route = [0f32, 0., 10., 0., 25., 6.];
+    unsafe { std::ptr::copy_nonoverlapping(route.as_ptr(), td_input().cast(), route.len()) };
+    let n = td_smooth_line(3);
+    assert!(n > 3);
+    assert_eq!(td_point_count(), n as u32);
+    assert_eq!(td_dist_count(), n as u32);
+    let len_xy = 2 * n as usize;
+    let xy = unsafe { std::slice::from_raw_parts(td_points(), len_xy) }.to_vec();
+    let dist = unsafe { std::slice::from_raw_parts(td_distances(), len_xy) }.to_vec();
+    assert_eq!(xy[..2], route[..2]);
+    assert_eq!(xy[len_xy - 2..], route[4..]);
+    // The next synchronous chunk upload reuses the planner's arenas.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), td_input(), len as usize) };
+    assert_eq!(td_decode_v3(len, 4, 1), 0);
+    assert_eq!(td_point_count(), n as u32 + 5);
+    assert_eq!(td_dist_count(), n as u32 + 1);
+    assert_eq!(xy, unsafe {
+        std::slice::from_raw_parts(td_points().add(8), len_xy)
+    });
+    assert_eq!(dist, unsafe {
+        std::slice::from_raw_parts(td_distances(), len_xy)
+    });
+    td_clear_masks();
+}

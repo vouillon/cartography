@@ -22,7 +22,7 @@ type batch = {
 }
 (** Points [first .. first + count - 1]; [width_px] in CSS pixels. *)
 
-val create : Gl.ctx -> t
+val create : ?smoother:Tri_wasm.t -> Gl.ctx -> t
 
 val layer : t -> capacity:int -> layer
 (** A new layer, drawn after those created before, with a texture for [capacity]
@@ -33,6 +33,16 @@ val set_points :
 (** Uploads the first [points] points (x, y interleaved) of the array. Above the
     capacity, the texture is replaced by one twice as large (or of [points]
     points). *)
+
+val set_route :
+  t ->
+  layer ->
+  Typed_array.float32Array Js.t ->
+  points:int ->
+  smooth:bool ->
+  int
+(** Upload a route, optionally smoothing it and measuring distances for
+    chevrons. Returns the point count for the drawing batches. *)
 
 val set_batches : layer -> batch list -> unit
 

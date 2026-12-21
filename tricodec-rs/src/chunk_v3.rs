@@ -110,6 +110,8 @@ pub struct ChunkV3<'a, 'g> {
 /// Renderer-ready auxiliary buffers populated alongside unpacked points by
 /// [`ChunkV3::decode_points_ex`].
 pub struct PointsAux<'o> {
+    /// Road class mask and output point counts per group (zero if unchanged).
+    pub smoothing: Option<(&'o [u32; 8], &'o mut [u32; MAX_GROUPS])>,
     /// Per-group tight bounding boxes: `[min_x, min_y, max_x, max_y]` (4 `f32` per group).
     pub group_boxes: &'o mut [f32],
     /// Per-group shift into `distances` (`i32::MIN` when the group is not dashed).
@@ -144,7 +146,7 @@ pub struct AuxCounts {
 /// Exact `f64` square root in `no_std`: `std` natively, hardware `f64x2.sqrt`
 /// on `wasm32+simd128`, Newton-Raphson fallback on scalar `wasm32`.
 #[inline(always)]
-fn sqrt_f64(x: f64) -> f64 {
+pub(crate) fn sqrt_f64(x: f64) -> f64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         x.sqrt()
@@ -164,6 +166,21 @@ fn sqrt_f64(x: f64) -> f64 {
             g = 0.5 * (g + x / g);
         }
         g
+    }
+}
+
+/// Interleaved (distance, total length) pairs for a single stroke without breaks.
+pub(crate) fn arc_lengths(xy: &[f32], dst: &mut [f32]) {
+    let mut length = 0.0;
+    dst[0] = 0.0;
+    for i in (2..xy.len()).step_by(2) {
+        let dx = xy[i] as f64 - xy[i - 2] as f64;
+        let dy = xy[i + 1] as f64 - xy[i - 1] as f64;
+        length += sqrt_f64(dx * dx + dy * dy);
+        dst[i] = length as f32;
+    }
+    for total in dst.iter_mut().skip(1).step_by(2) {
+        *total = length as f32;
     }
 }
 
@@ -697,7 +714,7 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         let (anchors, deltas) = values[..nv].split_at(na);
         let q = self.quantum;
         let scale = |v: i32| (v as f64 * q) as f32;
-        let out = &mut out[..2 * self.points];
+        let mut appended = self.points;
         let mut point = 0usize;
         let mut d = 0usize;
         let mut part = 0usize;
@@ -707,10 +724,20 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         for k in 0..self.groups_count {
             let g = self.group(k);
             let layout = g.layout;
-            let is_dashed = g.point_count > 0 && mask_has(aux.dashed_mask, g.cls, g.bucket);
+            let smooth = layout == 1
+                && g.index_count == 0
+                && aux.smoothing.as_ref().is_some_and(|(roads, _)| {
+                    let cls = g.cls as usize;
+                    roads[cls / 32] & (1 << (cls % 32)) != 0
+                });
+            let first = if smooth { appended } else { point };
+            // One-way bit (Map_manifest.oneway): arrows on short subdivisions
+            // use the same arc length texture as dashes.
+            let needs_distances = g.point_count > 0
+                && (mask_has(aux.dashed_mask, g.cls, g.bucket) || (smooth && g.bucket & 4 != 0));
             let is_offset = g.point_count > 3 && mask_has(aux.offset_mask, g.cls, g.bucket);
-            if is_dashed {
-                aux.group_dist_shifts[k] = (dist_pos as i32).wrapping_sub(g.point_first as i32);
+            if needs_distances {
+                aux.group_dist_shifts[k] = (dist_pos as i32).wrapping_sub(first as i32);
             } else {
                 aux.group_dist_shifts[k] = i32::MIN;
             }
@@ -775,35 +802,40 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
                         }
                         _ => {}
                     }
-                    if is_dashed {
-                        let pstart = dist_pos;
-                        let mut s = 0.0_f64;
-                        let mut px = verts[0] as f64;
-                        let mut py = verts[1] as f64;
-                        aux.distances[2 * dist_pos] = 0.0;
-                        dist_pos += 1;
-                        for j in 1..l {
-                            let fx = verts[2 * j] as f64;
-                            let fy = verts[2 * j + 1] as f64;
-                            let dx = fx - px;
-                            let dy = fy - py;
-                            s += sqrt_f64(dx * dx + dy * dy);
-                            aux.distances[2 * dist_pos] = s as f32;
-                            px = fx;
-                            py = fy;
-                            dist_pos += 1;
+                    // Append road groups, leaving the source point numbering
+                    // untouched for polygon indices. All derived stroke data
+                    // below must refer to the same subdivided centre line.
+                    let (part_point_first, l) = if smooth {
+                        let (src, dst) = out.split_at_mut(2 * appended);
+                        if (dst.len() / 2).saturating_sub(2) / crate::smooth::MAX_SEGMENTS < l - 1 {
+                            return Err(Error::Output);
                         }
-                        if layout == 2 {
-                            let dx = verts[0] as f64 - px;
-                            let dy = verts[1] as f64 - py;
-                            s += sqrt_f64(dx * dx + dy * dy);
-                            aux.distances[2 * dist_pos] = s as f32;
-                            dist_pos += 1;
+                        let n =
+                            crate::smooth::line(&src[2 * part_point_first..2 * (point - 1)], dst);
+                        dst[2 * n..2 * n + 2].fill(BREAK);
+                        for xy in dst[..2 * n].chunks_exact(2) {
+                            min_x = min_x.min(xy[0]);
+                            min_y = min_y.min(xy[1]);
+                            max_x = max_x.max(xy[0]);
+                            max_y = max_y.max(xy[1]);
                         }
-                        let total_s = s as f32;
-                        for q in pstart..dist_pos {
-                            aux.distances[2 * q + 1] = total_s;
+                        let start = appended;
+                        appended += n + 1;
+                        (start, n)
+                    } else {
+                        (part_point_first, l)
+                    };
+                    if needs_distances {
+                        if aux.distances.len() / 2 < dist_pos + l + layout_extra(layout) {
+                            return Err(Error::Output);
                         }
+                        // Closed layouts already have the first vertex repeated.
+                        let n = l + usize::from(layout == 2);
+                        arc_lengths(
+                            &out[2 * part_point_first..2 * (part_point_first + n)],
+                            &mut aux.distances[2 * dist_pos..2 * (dist_pos + n)],
+                        );
+                        dist_pos += n;
                         if layout == 1 || layout == 2 {
                             aux.distances[2 * dist_pos] = 0.0;
                             aux.distances[2 * dist_pos + 1] = 0.0;
@@ -881,6 +913,9 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
                 }
                 part += 1 + extra[f] as usize;
             }
+            if let Some((_, counts)) = &mut aux.smoothing {
+                counts[k] = if smooth { (appended - first) as u32 } else { 0 };
+            }
             aux.group_boxes[4 * k] = min_x;
             aux.group_boxes[4 * k + 1] = min_y;
             aux.group_boxes[4 * k + 2] = max_x;
@@ -905,7 +940,7 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         }
         debug_assert!(point == self.points && d == nv - na);
         Ok(AuxCounts {
-            points: point,
+            points: appended,
             dist_points: dist_pos,
             offset_points: off_pos,
             offset_slices: slice_count,

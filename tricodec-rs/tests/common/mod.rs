@@ -460,21 +460,21 @@ pub fn decode_u32s(chunk: &[u8]) -> Result<Vec<u32>, tricodec::Error> {
 }
 
 /// Every chunk record `(offset, length, prefix)` of a map `NAME.map` in `dir`
-/// (manifest of version 5, 6 or 7: the records in it and those of the pages of its
-/// index file; `prefix`, the geometry prefix of version 7's records, else the length)
-/// and its geometry chunk format (2, or meta slot 2 of a version 6 or 7 manifest).
+/// (manifest of version 5 through 13: the records in it and those of the pages of its
+/// index file; `prefix`, the geometry prefix of version 7+ records, else the length)
+/// and its geometry chunk format (2, or meta slot 2 of a version 6+ manifest).
 /// `None` if the manifest is absent.
 pub fn map_records(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, usize, usize)>)> {
     use tricodec::container::{Container, DType};
     let map = std::fs::read(dir.join(format!("{name}.map"))).ok()?;
-    let (c, version) = [7, 6, 5]
-        .into_iter()
+    let (c, version) = (5..=13)
+        .rev()
         .find_map(|v| {
             Container::parse(&map, b"OSMMAP\0\0", v)
                 .ok()
                 .map(|c| (c, v))
         })
-        .expect("manifest of version 5, 6 or 7");
+        .expect("manifest of version 5 through 13");
     let f64s = |b: &[u8]| -> Vec<f64> {
         b.chunks_exact(8)
             .map(|x| f64::from_le_bytes(x.try_into().unwrap()))
@@ -482,7 +482,7 @@ pub fn map_records(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, usize, us
     };
     let meta = f64s(c.section(b"meta", DType::F64).expect("meta").bytes);
     let format = if version >= 6 { meta[2] as u32 } else { 2 };
-    let w = if version == 7 { 9 } else { 8 };
+    let w = if version >= 7 { 9 } else { 8 };
     let records = |v: Vec<f64>| -> Vec<(usize, usize, usize)> {
         v.chunks_exact(w)
             .map(|r| {
@@ -508,7 +508,7 @@ pub fn map_records(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, usize, us
             let page = Container::parse(
                 &idx[off..off + len],
                 b"OSMMPAGE",
-                if version == 7 { 2 } else { 1 },
+                if version >= 7 { 2 } else { 1 },
             )
             .expect("page");
             all.extend(records(f64s(

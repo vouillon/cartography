@@ -28,6 +28,7 @@ val create :
   buckets:int ->
   dashed:bool array ->
   has_offset:bool array ->
+  smoothing:Tri_wasm.smoothing option ->
   unit ->
   t option
 (** Initializes a pool of decode workers with the pre-compiled [wasm_module],

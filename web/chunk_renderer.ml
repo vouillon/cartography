@@ -341,6 +341,7 @@ type t = {
   has_offset : bool array;
       (** By key: the group has an offset stroke layer (none with offsets off).
       *)
+  smoothing : Tri_wasm.smoothing option;
   contraflow : bool array;
       (** By key: the group is a one-way road allowing two-way cycling (bucket
           bit 8, confirmed by a matching non-contraflow arrows layer for
@@ -419,8 +420,8 @@ let next_renderer_id = ref 0
 
 let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     ?(patterns = true) ?(pattern_band = Pattern.default_band) ?(offsets = true)
-    ?(shadows = true) ?(grain = true) ?(depth = true) ?(multidraw = true)
-    (gl : Gl.ctx) (m : Map_manifest.t) =
+    ?(smooth = false) ?(shadows = true) ?(grain = true) ?(depth = true)
+    ?(multidraw = true) (gl : Gl.ctx) (m : Map_manifest.t) =
   incr next_renderer_id;
   let id = !next_renderer_id in
   let fp =
@@ -569,6 +570,36 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
          (mask_words (Array.length flat_runs)))
       0
   in
+  let smoothing =
+    if smooth && m.chunk_format = 3 then begin
+      let smooth_class = function
+        | "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary"
+        | "primary_link" | "secondary" | "secondary_link" | "tertiary"
+        | "tertiary_link" | "minor" | "minor_private" | "minor_unpaved"
+        | "cyclestreet" | "living_street" | "pedestrian" | "service"
+        | "service_private" | "service_minor" | "tunnel_major" | "tunnel_minor"
+        | "footway" | "sidewalk" | "alpine_path" | "cycle_path"
+        | "tunnel_footway" | "cycleway" | "tunnel_cycleway" | "track"
+        | "track_paved" | "tunnel_track" | "bicycle_route" | "hiking_route"
+        | "rail" | "rail_service" | "tram" | "subway" | "tunnel_rail" | "river"
+        | "river_intermittent" | "stream" | "stream_intermittent"
+        | "tunnel_water" | "running_track_line" ->
+            true
+        | name ->
+            String.ends_with ~suffix:"_lanes" name
+            || String.ends_with ~suffix:"_lane_right" name
+            || String.ends_with ~suffix:"_lane_left" name
+      in
+      let smooth_classes =
+        Array.to_seqi m.classes
+        |> Seq.filter_map (fun (i, name) ->
+            if smooth_class name then Some i else None)
+        |> Array.of_seq
+      in
+      Some { Tri_wasm.smooth_tier = Array.length m.tiers - 1; smooth_classes }
+    end
+    else None
+  in
   let dashed =
     let d = Array.make (Array.length m.classes * m.buckets) false in
     if dashes then
@@ -610,6 +641,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
   (match decoder with
   | Wasm w ->
       Tri_wasm.set_masks w ~owner:id ~buckets:m.buckets ~dashed ~has_offset
+        ~smoothing
   | Direct | Via_bytes -> ());
   {
     id;
@@ -631,7 +663,12 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     pattern_band;
     line = Line_program.create gl;
     vao = gl##createVertexArray;
-    overlays = Overlay.create gl;
+    overlays =
+      Overlay.create gl
+        ?smoother:
+          (match (smoothing, decoder) with
+          | Some _, Wasm w -> Some w
+          | _ -> None);
     decoder;
     kinds = [ Triangles; Segments ];
     layering = true;
@@ -647,6 +684,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     pass_mask;
     dashed;
     has_offset;
+    smoothing;
     contraflow;
     dash_fit;
     dash_ms = 0.;
@@ -1065,7 +1103,7 @@ let upload ?raw t ~index (c : Map_chunk.t) =
 let wasm t =
   match t.decoder with Wasm w -> Some w | Direct | Via_bytes -> None
 
-let masks t = (t.manifest.buckets, t.dashed, t.has_offset)
+let masks t = (t.manifest.buckets, t.dashed, t.has_offset, t.smoothing)
 
 let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
   let m = t.manifest in
@@ -1074,7 +1112,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
   let nkeys = nclasses * nbuckets in
   let groups_arr = Array.make nkeys None in
   let has_dist = Option.is_some d.distances in
-  let dist_shift = if has_dist then Array.make nkeys 0 else no_shift in
+  let dist_shift = if has_dist then Array.make nkeys min_int else no_shift in
   let get_i32 a i =
     int_of_float (Js.float_of_number (Typed_array.unsafe_get a i))
   in
@@ -1208,7 +1246,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
 let upload_v3 t w ~index ~expected_points ~expected_features buf ~pos ~len =
   let m = t.manifest in
   Tri_wasm.set_masks w ~owner:t.id ~buckets:m.buckets ~dashed:t.dashed
-    ~has_offset:t.has_offset;
+    ~has_offset:t.has_offset ~smoothing:t.smoothing;
   let t0 = now () in
   let d =
     Tri_wasm.decode_v3 w buf ~pos ~len ~points:expected_points
@@ -2255,7 +2293,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     && l.cls < Array.length m.classes
                     &&
                     match m.classes.(l.cls) with
-                    | "tunnel_major" | "tunnel_minor" -> true
+                    | "tunnel_major" | "tunnel_minor" | "footway" | "sidewalk"
+                    | "alpine_path" | "cycle_path" | "tunnel_footway" ->
+                        true
                     | _ -> false
                   in
                   List.iter
@@ -2281,6 +2321,20 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                   Line_program.bind_points t.line
                                     ~texture:c.texture ~width:c.width;
                                   Line_program.set_centre t.line cx cy;
+                                  (* Arrows are never coalesced with another layer.
+                                     Let the segment containing each centre draw it. *)
+                                  let arrow_shift =
+                                    match
+                                      (l.pass, t.smoothing, c.distances)
+                                    with
+                                    | Arrows, Some s, Some (texture, width)
+                                      when c.tier = s.smooth_tier
+                                           && c.dist_shift.(key) <> min_int ->
+                                        Line_program.bind_distances t.line
+                                          ~texture ~width;
+                                        Some c.dist_shift.(key)
+                                    | _ -> None
+                                  in
                                   (match (dash, c.distances) with
                                   | Some _, Some (texture, width) ->
                                       Line_program.bind_distances t.line
@@ -2293,7 +2347,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                     | _ -> None
                                   in
                                   Line_program.draw t.line ~butt:(butt l)
-                                    ?arrows:(arrows l)
+                                    ?arrows:(arrows l) ?arrow_shift
                                     ~double_arrows:(double_arrows l) ?dash
                                     ?offset ~depth:(seg_depth ())
                                     ~first:gr.point_first ~count:gr.point_count

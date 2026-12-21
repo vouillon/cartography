@@ -344,6 +344,9 @@ self.onmessage = (ev) => {
         }
         exports_ = e;
         applyMasks(msg.dashed, msg.offset);
+        if (msg.smoothClasses) {
+          for (const cls of msg.smoothClasses) exports_.td_set_smooth(msg.smoothTier, cls);
+        }
         const q = pending;
         pending = [];
         for (const m of q) {

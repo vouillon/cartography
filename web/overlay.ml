@@ -6,6 +6,7 @@ type layer = {
   mutable texture : WebGL.texture Js.t;
   width : int;
   mutable capacity : int;
+  mutable distances : WebGL.texture Js.t option;
   mutable batches : batch list;
 }
 
@@ -17,9 +18,13 @@ and batch = {
   style : style;
 }
 
-type t = { gl : Gl.ctx; mutable layers : layer list }
+type t = {
+  gl : Gl.ctx;
+  smoother : Tri_wasm.t option;
+  mutable layers : layer list;
+}
 
-let create gl = { gl; layers = [] }
+let create ?smoother gl = { gl; smoother; layers = [] }
 
 let layer t ~capacity =
   let gl = t.gl in
@@ -31,6 +36,7 @@ let layer t ~capacity =
       texture = Line_program.storage gl ~width ~capacity;
       width;
       capacity;
+      distances = None;
       batches = [];
     }
   in
@@ -47,6 +53,8 @@ let set_points t l view ~points =
     gl##activeTexture gl##._TEXTURE0;
     if points > l.capacity then begin
       let capacity = max points (2 * l.capacity) in
+      Option.iter (fun tex -> gl##deleteTexture tex) l.distances;
+      l.distances <- None;
       gl##deleteTexture l.texture;
       l.texture <- Line_program.storage gl ~width:l.width ~capacity;
       l.capacity <- capacity
@@ -54,6 +62,29 @@ let set_points t l view ~points =
     gl##bindTexture gl##._TEXTURE_2D_ l.texture;
     Line_program.upload gl ~width:l.width view points
   end
+
+let set_route t l view ~points ~smooth =
+  let result =
+    if smooth then
+      Option.bind t.smoother (fun w -> Tri_wasm.smooth_line w view ~points)
+    else None
+  in
+  match result with
+  | None ->
+      Option.iter (fun tex -> t.gl##deleteTexture tex) l.distances;
+      l.distances <- None;
+      set_points t l view ~points;
+      points
+  | Some (xy, distances) ->
+      let n = xy##.length / 2 in
+      set_points t l xy ~points:n;
+      (match l.distances with
+      | Some tex -> t.gl##bindTexture t.gl##._TEXTURE_2D_ tex
+      | None ->
+          l.distances <-
+            Some (Line_program.storage t.gl ~width:l.width ~capacity:l.capacity));
+      Line_program.upload t.gl ~width:l.width distances n;
+      n
 
 let set_batches l b = l.batches <- b
 
@@ -79,7 +110,14 @@ let draw t lp ~cx ~cy ~ppu ~w ~h ~dpr =
                 Line_program.draw lp ~bridge_shadow:(spread *. dpr)
                   ~first:b.first ~count:b.count ~colour:b.colour ~half_width:hw
             | Chevrons spacing ->
-                Line_program.draw lp
+                let arrow_shift =
+                  Option.map
+                    (fun texture ->
+                      Line_program.bind_distances lp ~texture ~width:l.width;
+                      0)
+                    l.distances
+                in
+                Line_program.draw lp ?arrow_shift
                   ~chevrons:(spacing *. dpr, dpr)
                   ~first:b.first ~count:b.count ~colour:b.colour ~half_width:hw);
             incr calls;
