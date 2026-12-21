@@ -606,6 +606,7 @@ let synthetic_manifest ~fanout ~counts =
     label_nodes = Array.of_list (List.rev !label_nodes);
     data = "x.chunks";
     data_length = !offset;
+    data_parts = [||];
     chunk_format = 2;
     content_hash = Blake2b_128;
     paging = Map_manifest.unpaged;
@@ -1404,13 +1405,101 @@ let test_manifest () =
     && raises (fun () ->
         Map_manifest.check { m with content_hash = Sha256_128 }))
     "accepted";
-  (let b15 = Bytes.copy b8 in
-   Bytes.set_int32_le b15 8 15l;
-   bad_bytes "manifest version 15" b15;
+  (let b16 = Bytes.copy b8 in
+   Bytes.set_int32_le b16 8 16l;
+   bad_bytes "manifest version 16" b16;
    (* Version 8 bytes called version 9: no label sets nor icons. *)
    let b9 = Bytes.copy b8 in
    Bytes.set_int32_le b9 8 9l;
    bad_bytes "manifest version 9 without its sections" b9);
+  (* Version 15: multi-part data cut points (Parts + Chunk_policy + Map_manifest). *)
+  (let parts_url_ok =
+     String.equal (Parts.part_url "data/france.chunks" 0) "data/france.chunks"
+     && String.equal (Parts.part_url "data/france.chunks" 1) "data/france.001.chunks"
+     && String.equal (Parts.part_url "https://cdn.example/x.dempack?v=2#h" 12)
+          "https://cdn.example/x.012.dempack?v=2#h"
+     && String.equal (Parts.part_url "data/noext" 3) "data/noext.003"
+   in
+   check "Parts.part_url" parts_url_ok "mismatch";
+   let spans =
+     List.init (Array.length m8.chunks) (fun i ->
+         let c = m8.chunks.(i) in
+         (c.offset, c.length))
+   in
+   let max_chunk =
+     List.fold_left (fun acc (_, l) -> max acc l) 0 spans
+   in
+   let cuts =
+     Parts.plan_cuts
+       ~max_bytes:(float (max (max_chunk * 2) 2048))
+       ~total:m8.data_length spans
+   in
+   check "Parts.plan_cuts splits into multiple parts"
+     (Array.length cuts >= 2
+     && Parts.check ~total:m8.data_length cuts = Ok ()
+     && Array.for_all
+          (fun (c : Map_manifest.chunk) ->
+            Parts.check_span ~total:m8.data_length cuts ~offset:c.offset
+              ~length:c.length)
+          m8.chunks)
+     "bad cuts";
+   (* Coalescing must never cross a cut point even with max_gap = 0. *)
+   let ranges =
+     Chunk_policy.coalesce ~parts:cuts ~max_gap:1_000_000
+       (List.mapi (fun i (o, l) -> (o, l, i)) spans)
+   in
+   check "Chunk_policy.coalesce respects part boundaries"
+     (List.length ranges >= Array.length cuts + 1
+     && List.for_all
+          (fun (r : int Chunk_policy.range) ->
+            fst (Parts.of_offset cuts r.first)
+            = fst (Parts.of_offset cuts r.last))
+          ranges)
+     "crossed boundary";
+   (* Manifest v15 round-trip (inline and paged, keeping .mapidx identical). *)
+   let m15 = { m8 with data_parts = cuts } in
+   Map_manifest.check m15;
+   let b15 = Map_manifest.to_bytes m15 in
+   let r15 = Map_manifest.read (Container.source_of_string (Bytes.unsafe_to_string b15)) in
+   check "manifest version 15 (data_parts): version, read back, rewrite identical"
+     (Int32.to_int (Bytes.get_int32_le b15 8) = 15
+     && Array.length r15.data_parts = Array.length cuts
+     && Array.for_all2 Float.equal r15.data_parts cuts
+     && Bytes.equal (Map_manifest.to_bytes r15) b15)
+     "differs";
+   let pm8, idx8 =
+     Map_manifest.paginate ~page_chunks:16 ~digest:Map_digest.digest m8
+       ~index:"x.mapidx"
+   in
+   let pm15 = { pm8 with data_parts = cuts } in
+   Map_manifest.check pm15;
+   let bp15 = Map_manifest.to_bytes pm15 in
+   let rp15 = Map_manifest.read (Container.source_of_string (Bytes.unsafe_to_string bp15)) in
+   Map_manifest.load_index ~digest:Map_digest.digest rp15
+     (Container.source_of_string idx8);
+   check "manifest version 15 paged loads unchanged .mapidx"
+     (Array.length rp15.data_parts = Array.length cuts
+     && Map_manifest.complete rp15)
+     "failed";
+   (* Validation rejects bad data_parts and crossing chunks. *)
+   check "data_parts with format 2 refused"
+     ((match Map_manifest.to_bytes { m with data_parts = [| 64. |] } with
+      | _ -> false
+      | exception Invalid_argument _ -> true)
+     && raises (fun () ->
+            Map_manifest.check { m with data_parts = [| 64. |] }))
+     "accepted";
+   bad "data_parts out of order"
+     { m8 with data_parts = [| cuts.(1); cuts.(0) |] };
+   bad "data_parts past data_length"
+     { m8 with data_parts = [| m8.data_length |] };
+   let mid = m8.chunks.(0).offset +. float (m8.chunks.(0).length / 2) in
+   bad "chunk crossing data_parts boundary" { m8 with data_parts = [| mid |] };
+   check "version_of data_parts"
+     (Map_manifest.version_of ~data_parts:true ~chunk_format:3
+        ~content_hash:Sha256_128 ()
+      = 15)
+     "wrong version");
   (* Version 9 (points of interest): a label set of the last tier (three label chunks after
      the others), an icon, a class of the second pass with it. *)
   let m9 =

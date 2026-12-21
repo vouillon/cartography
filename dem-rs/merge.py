@@ -44,20 +44,19 @@ def merge(sources, out, *, allow_identical=False, footprint=None):
             lo, hi = 15, 0
 
             for path in sources:
-                with path.open("rb") as f:
-                    d = Directory(f)
+                with path.open("rb") as f, Directory(f) as d:
                     lo = min(lo, d.minimum)
                     hi = max(hi, d.maximum)
                     # Map source byte offset -> staged (pos, size, digest) within this file.
                     mapped = {}
-                    for key, entry in iter_pack(f, d):
+                    for key, entry in iter_pack(d.reader, d):
                         if isinstance(entry, int):
                             staged = entry
                         else:
                             src_pos, size, digest = entry
                             staged = mapped.get(src_pos)
                             if staged is None:
-                                blob = read(f, src_pos, size)
+                                blob = read(d.reader, src_pos, size)
                                 if hashlib.sha256(blob).digest()[:16] != digest:
                                     raise ValueError(f"DEM payload checksum mismatch in {path}")
                                 positions = candidates.setdefault((digest, size), [])

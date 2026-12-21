@@ -260,6 +260,7 @@ type cells_manifest = {
   c_points : int;
   c_max_edge_points : int;
   c_chunks_bytes : float;
+  c_chunk_parts : float array;
   c_index_bytes : float;
   c_bytes : int;
 }
@@ -284,7 +285,7 @@ let u64_of_lo_hi (lo : int32) (hi : int32) =
   in
   u32_f lo +. (u32_f hi *. 4294967296.)
 
-let parse_chunk_table c ~total_chunks ~chunks_bytes =
+let parse_chunk_table c ~total_chunks ~chunks_bytes ~chunk_parts =
   let ids = get_u32 c "chunk_id" (-1) in
   let n = Array.length ids in
   let kinds = Container.bytes c "chunk_kind" in
@@ -302,6 +303,12 @@ let parse_chunk_table c ~total_chunks ~chunks_bytes =
       let off = offsets.{i} and len = lens.(i) in
       if off <. 0. || off +. float len >. chunks_bytes then
         fail "chunk %d past chunks file" id;
+      if
+        Array.length chunk_parts > 0
+        && not
+             (Parts.check_span ~total:chunks_bytes chunk_parts ~offset:off
+                ~length:len)
+      then fail "chunk %d crosses a chunk_parts boundary" id;
       ( id,
         {
           ck_kind = Char.code kinds.[i];
@@ -417,8 +424,23 @@ let read_cells_manifest (src : Container.source) =
           p_arcs = p_arcs.(p);
         })
   in
+  let chunk_parts =
+    match Container.find c "chunk_parts" with
+    | None -> [||]
+    | Some _ ->
+        let pf = Container.f64s c "chunk_parts" in
+        let n = Array1.dim pf in
+        if n = 0 then fail "chunk_parts: empty";
+        let arr = Array.init n (fun i -> pf.{i}) in
+        (match Parts.check ~total:chunks_bytes arr with
+        | Ok () -> ()
+        | Error msg -> fail "chunk_parts: %s" msg);
+        arr
+  in
   let chunks = Array.make nc None in
-  let root_entries = parse_chunk_table c ~total_chunks:nc ~chunks_bytes in
+  let root_entries =
+    parse_chunk_table c ~total_chunks:nc ~chunks_bytes ~chunk_parts
+  in
   if Array.length root_entries <> nrc then
     fail "chunk_id: %d root chunks, expected %d" (Array.length root_entries) nrc;
   Array.iter (fun (id, meta) -> chunks.(id) <- Some meta) root_entries;
@@ -497,6 +519,7 @@ let read_cells_manifest (src : Container.source) =
     c_points = sz 1;
     c_max_edge_points = sz 4;
     c_chunks_bytes = chunks_bytes;
+    c_chunk_parts = chunk_parts;
     c_index_bytes = index_bytes;
     c_bytes = src.length;
   }
@@ -514,7 +537,7 @@ let load_cells_page m pg (src : Container.source) =
   then fail "page %d header mismatch" pg;
   let entries =
     parse_chunk_table c ~total_chunks:(Array.length m.c_chunks)
-      ~chunks_bytes:m.c_chunks_bytes
+      ~chunks_bytes:m.c_chunks_bytes ~chunk_parts:m.c_chunk_parts
   in
   let cells =
     parse_cells_sections c pd.pg_cell_count

@@ -9,7 +9,8 @@ import struct
 import tempfile
 
 from dempack import (HEADER, LIMIT, Layout, directory_layout,
-                     footprint_field, region_bounds, tile_id, write_indexed)
+                     footprint_field, part_end, part_of, part_path,
+                     region_bounds, tile_id, write_indexed)
 
 
 def check(ok):
@@ -25,6 +26,72 @@ def read(f, pos, size):
     return data
 
 
+def _span_fits_part(parts, total, pos, size):
+    if not parts or size == 0:
+        return pos + size <= total
+    p, _ = part_of(parts, pos)
+    return pos + size <= part_end(parts, total, p)
+
+
+class PartReader:
+    """File-like virtual byte reader over a single or multi-part DEMPACK2."""
+
+    def __init__(self, f, parts, total):
+        self.f = f
+        self.parts = list(parts)
+        self.total = total
+        self._pos = 0
+        self._handles = {0: f}
+        self._base = Path(f.name) if getattr(f, "name", None) else None
+
+    def _handle(self, p):
+        h = self._handles.get(p)
+        if h is None:
+            if self._base is None:
+                raise ValueError("split DEMPACK2 requires a file path on disk")
+            h = part_path(self._base, p).open("rb")
+            self._handles[p] = h
+        return h
+
+    def seek(self, pos, whence=0):
+        if whence == 0:
+            self._pos = pos
+        elif whence == 1:
+            self._pos += pos
+        elif whence == 2:
+            self._pos = self.total + pos
+        else:
+            raise ValueError(f"unsupported whence {whence}")
+        return self._pos
+
+    def read(self, size):
+        if size <= 0:
+            return b""
+        if not self.parts:
+            data = read(self.f, self._pos, size)
+            self._pos += len(data)
+            return data
+        p, base = part_of(self.parts, self._pos)
+        stop = part_end(self.parts, self.total, p)
+        if self._pos + size > stop:
+            raise ValueError(f"DEMPACK2 read {self._pos}+{size} crosses part {p} end {stop}")
+        data = read(self._handle(p), self._pos - base, size)
+        self._pos += len(data)
+        return data
+
+    def close(self):
+        for p, h in list(self._handles.items()):
+            if p != 0:
+                h.close()
+        self._handles = {0: self.f}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
 class Directory:
     """Read only the DEMPACK2 directory pages covering the requested crop."""
 
@@ -33,7 +100,7 @@ class Directory:
         (magic, self.minimum, self.maximum, pitch, gutter, self.flags, self.page_size,
          self.pages, self.runs, self.leaves, self.data, self.length, self.count,
          self.unique, rect) = HEADER.unpack(read(f, 0, HEADER.size))
-        check(magic == b"DEMPACK2" and pitch == 256 and gutter == 2 and self.flags == 0)
+        check(magic == b"DEMPACK2" and pitch == 256 and gutter == 2 and self.flags in (0, 1))
         check(self.minimum <= self.maximum <= 15 and 1 <= self.page_size <= 65535)
         self.footprint = None
         if rect:
@@ -42,19 +109,45 @@ class Directory:
         check(0 < self.pages <= self.runs <= self.count <= LIMIT)
         check((self.pages - 1) * self.page_size < self.runs <= self.pages * self.page_size)
         check(self.unique <= self.runs)
-        check(self.leaves == HEADER.size + 32 * self.pages)
+        root_end = HEADER.size + 32 * self.pages
+        total = self.data + self.length
+        if self.flags == 0:
+            self.parts = []
+            check(self.leaves == root_end)
+        else:
+            check(self.leaves >= root_end + 16 and (self.leaves - root_end) % 8 == 0)
+            table = read(f, root_end, self.leaves - root_end)
+            (part_count,) = struct.unpack_from("<Q", table, 0)
+            check(1 <= part_count <= 65535 and self.leaves == root_end + 8 + 8 * part_count)
+            self.parts = list(struct.unpack_from(f"<{part_count}Q", table, 8))
+            prev = self.leaves
+            for idx, cut in enumerate(self.parts):
+                check((cut >= prev if idx == 0 else cut > prev) and cut < total)
+                prev = cut
         check(self.data == self.leaves + 36 * self.runs)
-        check(self.data + self.length == f.seek(0, 2))
+        part0_size = self.parts[0] if self.parts else total
+        check(part0_size == f.seek(0, 2))
         check(20 * self.unique <= self.length <= ((1 << 19) - 1) * self.unique)
 
         self.low, self.high = (4**self.minimum-1)//3, (4**(self.maximum+1)-1)//3
-        self.prefix = read(f, HEADER.size, self.leaves - HEADER.size)
+        self.prefix = read(f, HEADER.size, root_end - HEADER.size)
+        self.reader = PartReader(f, self.parts, total)
+
+    def close(self):
+        self.reader.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
     def paged_runs(self, wanted):
         # Each leaf carries content keys, so unrelated pages need no I/O,
         # even when two pages share the same payload.
         low = self.low
         cursor = 0
+        total = self.data + self.length
         for idx, (first, stop, run_offset, run_count, key) in enumerate(struct.iter_unpack("<IIII16s", self.prefix)):
             check(low <= first < stop <= self.high and run_offset == cursor)
             check(run_count == self.page_size if idx + 1 < self.pages else 0 < run_count <= self.page_size)
@@ -64,13 +157,19 @@ class Directory:
             i = bisect_left(wanted, first)
             if i == len(wanted) or wanted[i] >= stop:
                 continue
-            page = read(self.f, self.leaves + run_offset * 36, run_count * 36)
+            page_off = self.leaves + run_offset * 36
+            page_len = run_count * 36
+            check(_span_fits_part(self.parts, total, page_off, page_len))
+            page = read(self.reader, page_off, page_len)
             if hashlib.sha256(page).digest()[:16] != key:
                 raise ValueError("DEM page checksum mismatch")
             end = first
             for i, (start, run, ref, index, digest) in enumerate(struct.iter_unpack("<IIQI16s", page)):
                 check((i or start == first) and start >= end and start+run <= stop and run <= self.count)
                 check((index == 0 and digest == bytes(16)) if ref >> 63 else index < self.unique)
+                if not (ref >> 63):
+                    pos, size = ref & ((1 << 44) - 1), ref >> 44
+                    check(_span_fits_part(self.parts, total, self.data + pos, size))
                 end = start+run
                 yield start, run, ref, digest
             check(end == stop)
@@ -127,8 +226,8 @@ class Directory:
 
 def sizes(source, bbox, lo=None, hi=None):
     """Exact cumulative pack sizes through each zoom, using only the directory."""
-    with source.open("rb", buffering=0) as f:
-        index, lo, hi = Directory(f).select(bbox, lo, hi, allow_sparse=True)
+    with source.open("rb", buffering=0) as f, Directory(f) as d:
+        index, lo, hi = d.select(bbox, lo, hi, allow_sparse=True)
     # Each zoom occupies a consecutive Hilbert ID range. Keep a single
     # layout so shared payloads and merged runs can span zoom boundaries.
     layout = Layout()
@@ -149,13 +248,12 @@ def sizes(source, bbox, lo=None, hi=None):
 def extract(source, target, bbox, lo=None, hi=None):
     if target.exists() and source.samefile(target):
         raise ValueError("output must differ from the source pack")
-    with source.open("rb") as f:
-        directory = Directory(f)
+    with source.open("rb") as f, Directory(f) as directory:
         index, lo, hi = directory.select(bbox, lo, hi, allow_sparse=True)
         with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
             tmp = Path(scratch) / target.name
             with tmp.open("wb") as out:
-                write_indexed(out, f, index, lo, hi, verify=True,
+                write_indexed(out, directory.reader, index, lo, hi, verify=True,
                               footprint=directory.crop_footprint(bbox, hi))
                 size = out.tell()
             tmp.replace(target)

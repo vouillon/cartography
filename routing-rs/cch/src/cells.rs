@@ -327,6 +327,46 @@ pub struct Manifest {
     pub page_box_first: Vec<u32>,
     /// Tight k-d cover boxes for each manifest page (at most 4 per page).
     pub page_boxes: Vec<[f32; 4]>,
+    /// Optional strictly increasing cut points `[B_1, B_2, ...]` splitting
+    /// `NAME.rchunks` at chunk boundaries into `NAME.rchunks`,
+    /// `NAME.001.rchunks`, ... (empty when unsplit).
+    pub chunk_parts: Vec<u64>,
+}
+
+/// Returns `(part_index, part_base_offset)` for virtual byte `offset`.
+pub fn part_of(parts: &[u64], offset: u64) -> (usize, u64) {
+    let p = parts.partition_point(|&b| b <= offset);
+    let base = if p == 0 { 0 } else { parts[p - 1] };
+    (p, base)
+}
+
+/// Virtual end offset (exclusive) of part `p`.
+pub fn part_end(parts: &[u64], total: u64, p: usize) -> u64 {
+    if p < parts.len() { parts[p] } else { total }
+}
+
+/// Returns the filename for part `p` of `base` (`p == 0` returns `base`;
+/// `p >= 1` inserts `.%03d` before the extension).
+pub fn part_path(base: &str, p: usize) -> String {
+    if p == 0 {
+        return String::from(base);
+    }
+    let slash = base.rfind('/').map_or(0, |i| i + 1);
+    let tag = alloc::format!(".{p:03}");
+    if let Some(dot) = base.rfind('.')
+        && dot > slash
+    {
+        let mut s = String::with_capacity(base.len() + tag.len());
+        s.push_str(&base[..dot]);
+        s.push_str(&tag);
+        s.push_str(&base[dot..]);
+        s
+    } else {
+        let mut s = String::with_capacity(base.len() + tag.len());
+        s.push_str(base);
+        s.push_str(&tag);
+        s
+    }
 }
 
 fn profile_names(c: &Container<'_>) -> Result<Vec<String>, Error> {
@@ -364,6 +404,7 @@ fn parse_chunk_table(
     total_cells: usize,
     total_metrics: usize,
     chunks_bytes: u64,
+    chunk_parts: &[u64],
 ) -> Result<Vec<(u32, ChunkMeta)>, Error> {
     let ids = c.u32s("chunk_id", None)?;
     let n = ids.len();
@@ -385,8 +426,17 @@ fn parse_chunk_table(
         }
         let off = off_f as u64;
         let len = lens[i];
-        if off.checked_add(len as u64).is_none_or(|e| e > chunks_bytes) {
+        let Some(end) = off.checked_add(len as u64) else {
+            return Err(Error::Invalid("chunk range overflow"));
+        };
+        if end > chunks_bytes {
             return Err(Error::Invalid("chunk range past chunks file"));
+        }
+        if !chunk_parts.is_empty() && len > 0 {
+            let (p, _) = part_of(chunk_parts, off);
+            if end > part_end(chunk_parts, chunks_bytes, p) {
+                return Err(Error::Invalid("chunk crosses chunk_parts boundary"));
+            }
         }
         let (kind, geom_edges) = match kinds[i] {
             CHUNK_GEOM => {
@@ -708,8 +758,34 @@ impl Manifest {
         }
         anc_first.push(anc_pieces.len() as u32);
 
+        // Optional multi-part cut points.
+        let chunk_parts = match c.f64s("chunk_parts", None) {
+            Ok(pf) => {
+                if pf.is_empty() {
+                    return Err(Error::BadSection("chunk_parts"));
+                }
+                let mut parts = Vec::with_capacity(pf.len());
+                let mut prev = 0u64;
+                for &v in pf.iter() {
+                    if !(v > 0.0 && v <= 9.0e15 && v.fract() == 0.0) {
+                        return Err(Error::Invalid("chunk_parts offset"));
+                    }
+                    let b = v as u64;
+                    if b <= prev || b >= chunks_bytes {
+                        return Err(Error::Invalid("chunk_parts order"));
+                    }
+                    parts.push(b);
+                    prev = b;
+                }
+                parts
+            }
+            Err(Error::MissingSection(_)) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+
         // Root chunk table.
-        let root_entries = parse_chunk_table(&c, nc, nq, ns, nm, metrics, chunks_bytes)?;
+        let root_entries =
+            parse_chunk_table(&c, nc, nq, ns, nm, metrics, chunks_bytes, &chunk_parts)?;
         if root_entries.len() != nrc {
             return Err(Error::BadSection("chunk_id"));
         }
@@ -888,6 +964,7 @@ impl Manifest {
             anc_voff,
             page_box_first,
             page_boxes,
+            chunk_parts,
         };
 
         // Unpaged (inline cells directly in OSMRCMAN).
@@ -1004,6 +1081,7 @@ impl Manifest {
             self.cells.len(),
             self.metrics(),
             self.chunks_bytes(),
+            &self.chunk_parts,
         )?;
         let cells = parse_cells_sections(
             &c,

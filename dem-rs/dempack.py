@@ -4,14 +4,51 @@ import hashlib
 import io
 import math
 import os
+from pathlib import Path
 import struct
 import tempfile
+from bisect import bisect_right
 
 HEADER = struct.Struct("<8sBBHBBHIIQQQIIQ")
 PAGE = 1024
 LIMIT = (4**16 - 1) // 3  # all possible z0..z15 Web Mercator tiles (< 2^32)
 MAX_LAT = math.degrees(math.atan(math.sinh(math.pi)))
 LATITUDE_CAPS = {11: 75.0, 12: 60.0}
+
+
+def part_path(base, part):
+    """Return the path/URL/key for part `part` (0 = base, >=1 inserts .%03d before ext)."""
+    if part <= 0:
+        return base
+    if isinstance(base, Path):
+        if base.suffix:
+            return base.with_name(f"{base.stem}.{part:03d}{base.suffix}")
+        return base.with_name(f"{base.name}.{part:03d}")
+    cut = len(base)
+    for ch in ("?", "#"):
+        idx = base.find(ch)
+        if idx != -1 and idx < cut:
+            cut = idx
+    path, suffix = base[:cut], base[cut:]
+    slash = path.rfind("/")
+    dot = path.rfind(".")
+    tag = f".{part:03d}"
+    if dot > slash + 1:
+        path = path[:dot] + tag + path[dot:]
+    else:
+        path = path + tag
+    return path + suffix
+
+
+def part_of(parts, offset):
+    """Return (part_index, part_base_offset) for virtual byte `offset`."""
+    p = bisect_right(parts, offset)
+    return p, (0 if p == 0 else parts[p - 1])
+
+
+def part_end(parts, total, p):
+    """Virtual exclusive end offset of part `p`."""
+    return parts[p] if p < len(parts) else total
 
 
 def tile_id(z, x, y):

@@ -992,6 +992,7 @@ let chunk_range_tests () =
       c_points = 0;
       c_max_edge_points = 0;
       c_chunks_bytes = offsets.(5);
+      c_chunk_parts = [||];
       c_index_bytes = 0.;
       c_bytes = 0;
     }

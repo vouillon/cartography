@@ -384,6 +384,7 @@ type item = { key : string; offset : float; length : int }
 type plan = {
   page_items : item list;  (** Pages of the map index file (M10). *)
   map_items : item list;
+  map_parts : float array;  (** Cut points of the map data file (version 15). *)
   routing_page_items : item list;
       (** Pages of the routing index file (format 7). *)
   routing_items : item list;
@@ -699,6 +700,7 @@ and plan_loaded store ?rings (m : Map_manifest.t) ps r_pages (x0, y0, x1, y1)
   {
     page_items;
     map_items;
+    map_parts = m.data_parts;
     routing_page_items;
     routing_items;
     dem_sources;
@@ -727,8 +729,8 @@ let pool ~aborted n (jobs : (unit -> unit Promise.t) list) =
   Promise.all (List.init n (fun _ -> lane ())) |> Promise.map ignore
 
 (* Requests for the items not stored: spans at most [gap] bytes apart, up to 4 MB. *)
-let requests store ~seen ~url ~gap items =
-  Chunk_policy.coalesce
+let requests store ?(parts = [||]) ~seen ~url ~gap items =
+  Chunk_policy.coalesce ~parts
     ~max_length:(4 * 1024 * 1024)
     ~max_gap:gap
     (List.filter_map
@@ -738,7 +740,22 @@ let requests store ~seen ~url ~gap items =
            String_tbl.add seen it.key ();
            Some (it.offset, it.length, it)))
        items)
-  |> List.map (fun (r : item Chunk_policy.range) -> (url, r))
+  |> List.map (fun (r : item Chunk_policy.range) ->
+      let part, part_base = Parts.of_offset parts r.first in
+      let url = Parts.part_url url part in
+      let r =
+        if part = 0 then r
+        else
+          {
+            first = r.first -. part_base;
+            last = r.last -. part_base;
+            items =
+              List.map
+                (fun it -> { it with offset = it.offset -. part_base })
+                r.items;
+          }
+      in
+      (url, r))
 
 let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
   let t0 = now () in
@@ -768,7 +785,8 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
     (* Built after Store.pin so every prior eviction event is reflected in Store.has
        and pinned entries cannot be evicted before commit. *)
     (requests store ~seen ~url:index_url ~gap:4096 p.page_items
-    @ requests store ~seen ~url:data_url ~gap:(32 * 1024) p.map_items
+    @ requests store ~parts:p.map_parts ~seen ~url:data_url ~gap:(32 * 1024)
+        p.map_items
     @ List.concat_map
         (fun (url, items) -> requests store ~seen ~url ~gap:0 items)
         p.dem_sources
@@ -776,7 +794,8 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
     match Option.bind routing Routing.cells with
     | Some c ->
         requests store ~seen ~url:c.index_url ~gap:4096 p.routing_page_items
-        @ requests store ~seen ~url:c.chunks_url ~gap:16384 p.routing_items
+        @ requests store ~parts:c.manifest.c_chunk_parts ~seen ~url:c.chunks_url
+            ~gap:16384 p.routing_items
     | None -> [])
     |> List.map (fun (url, (r : item Chunk_policy.range)) () ->
         if !aborted then Promise.resolve ()

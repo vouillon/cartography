@@ -19,6 +19,10 @@
 //! cch cells PACK.routing OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]
 //!         [--share-min B] [--estimate format5|phase1] [--est-* X]
 //!     the pack in cells (OUT.rcells, OUT.rchunks), cells of at most N vertices
+//! cch cell-split PREFIX OUT [--max-mb 480] [--max-bytes B]
+//!     splits PREFIX.rchunks at chunk boundaries into OUT.rchunks, OUT.001.rchunks, ...
+//!     of at most --max-mb MiB, recording `chunk_parts` in OUT.rcells without rewriting
+//!     OUT.rcellsidx
 //! cch cell-curve PACK.routing --max-bytes B1,B2,... [--max N]
 //!     figures of the cut for several cell sizes (bytes, gzip, boundaries)
 //! cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]
@@ -59,7 +63,7 @@ fn die(msg: &str) -> ! {
 
 fn usage() -> ! {
     die(
-        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T] [--region-size N]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
+        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T] [--region-size N]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X]\n       cch cell-split PREFIX OUT [--max-mb 480] [--max-bytes B]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
     )
 }
 
@@ -1717,6 +1721,139 @@ fn cmd_route(pack_path: &str, queries: &str, o: &[(String, String)]) {
 /// than `--budget` MB (default 2000), it is opened again with only the
 /// skeletons and defaults (a country's random queries would load it all).
 /// Prints its counts on stderr.
+struct ChunkParts {
+    maps: Vec<cch_build::Mapped>,
+    cuts: Vec<u64>,
+}
+
+impl ChunkParts {
+    fn open(prefix: &str, mf: &cch_build::cch::cells::Manifest) -> Self {
+        let base = format!("{prefix}.rchunks");
+        let n_parts = mf.chunk_parts.len() + 1;
+        let maps = (0..n_parts)
+            .map(|p| map(&cch_build::cch::cells::part_path(&base, p)))
+            .collect();
+        ChunkParts {
+            maps,
+            cuts: mf.chunk_parts.clone(),
+        }
+    }
+
+    fn slice(&self, b: u64, e: u64) -> &[u8] {
+        let (p, base) = cch_build::cch::cells::part_of(&self.cuts, b);
+        &self.maps[p][(b - base) as usize..(e - base) as usize]
+    }
+}
+
+fn cmd_cell_split(prefix: &str, out: &str, o: &[(String, String)]) {
+    use cch_build::cch::cells::{Manifest, part_end, part_path};
+    use std::io::{Read, Write};
+
+    let max_bytes: u64 = if o.iter().any(|(k, _)| k == "max-bytes") {
+        num(o, "max-bytes", 0u64)
+    } else {
+        num(o, "max-mb", 480u64)
+            .checked_mul(1024 * 1024)
+            .unwrap_or_else(|| die("--max-mb overflow"))
+    };
+    if max_bytes == 0 {
+        die("max part size must be positive");
+    }
+    let src_man = format!("{prefix}.rcells");
+    let dst_man = format!("{out}.rcells");
+    let src_chunks = format!("{prefix}.rchunks");
+    let dst_chunks = format!("{out}.rchunks");
+    if std::path::Path::new(&src_man) == std::path::Path::new(&dst_man)
+        || std::path::Path::new(&src_chunks) == std::path::Path::new(&dst_chunks)
+    {
+        die("OUT must differ from PREFIX");
+    }
+    let manifest_bytes = read(&src_man);
+    let mut mf = Manifest::from_bytes(&manifest_bytes)
+        .unwrap_or_else(|e| die(&format!("{src_man}: {e}")));
+    if !mf.chunk_parts.is_empty() {
+        die(&format!("{src_man} is already split; split from the unsplit .rchunks"));
+    }
+    let index_bytes = read_index(prefix, &mf);
+    for pg in 0..mf.pages.len() {
+        let pd = mf.pages[pg];
+        mf.load_page(
+            pg,
+            &index_bytes[pd.offset as usize..(pd.offset + pd.length as u64) as usize],
+            true,
+        )
+        .unwrap_or_else(|e| die(&format!("page {pg}: {e}")));
+    }
+    let total = mf.chunks_bytes();
+    let meta = std::fs::metadata(&src_chunks)
+        .unwrap_or_else(|e| die(&format!("{src_chunks}: {e}")));
+    if meta.len() != total {
+        die(&format!(
+            "{src_chunks}: {} bytes on disk, manifest says {total}",
+            meta.len()
+        ));
+    }
+    let cuts = cch_build::cells::plan_chunk_cuts(&mf, max_bytes)
+        .unwrap_or_else(|e| die(&e));
+    let new_manifest = cch_build::cells::rewrite_manifest_with_parts(&manifest_bytes, &cuts)
+        .unwrap_or_else(|e| die(&format!("rewrite manifest: {e}")));
+    // Verify the rewritten manifest parses cleanly with all index pages.
+    let mut check_mf = Manifest::from_bytes(&new_manifest)
+        .unwrap_or_else(|e| die(&format!("verification failed: {e}")));
+    for pg in 0..check_mf.pages.len() {
+        let pd = check_mf.pages[pg];
+        check_mf
+            .load_page(
+                pg,
+                &index_bytes[pd.offset as usize..(pd.offset + pd.length as u64) as usize],
+                true,
+            )
+            .unwrap_or_else(|e| die(&format!("verification page {pg}: {e}")));
+    }
+
+    let n_parts = cuts.len() + 1;
+    let mut src = std::fs::File::open(&src_chunks)
+        .unwrap_or_else(|e| die(&format!("{src_chunks}: {e}")));
+    let mut buf = vec![0u8; 1 << 20];
+    let mut max_part = 0u64;
+    for p in 0..n_parts {
+        let start = if p == 0 { 0 } else { cuts[p - 1] };
+        let stop = part_end(&cuts, total, p);
+        let len = stop - start;
+        max_part = max_part.max(len);
+        let path = part_path(&dst_chunks, p);
+        let mut dst = std::fs::File::create(&path)
+            .unwrap_or_else(|e| die(&format!("{path}: {e}")));
+        let mut rem = len;
+        while rem > 0 {
+            let want = (buf.len() as u64).min(rem) as usize;
+            src.read_exact(&mut buf[..want])
+                .unwrap_or_else(|e| die(&format!("{src_chunks}: {e}")));
+            dst.write_all(&buf[..want])
+                .unwrap_or_else(|e| die(&format!("{path}: {e}")));
+            rem -= want as u64;
+        }
+    }
+    if !index_bytes.is_empty() {
+        let dst_idx = format!("{out}.rcellsidx");
+        std::fs::write(&dst_idx, &index_bytes)
+            .unwrap_or_else(|e| die(&format!("{dst_idx}: {e}")));
+    }
+    std::fs::write(&dst_man, &new_manifest)
+        .unwrap_or_else(|e| die(&format!("{dst_man}: {e}")));
+    println!(
+        "wrote {dst_man} ({} bytes) and {n_parts} part(s) of {dst_chunks} (total {:.2} MiB, max part {:.2} MiB){}",
+        new_manifest.len(),
+        total as f64 / 1048576.0,
+        max_part as f64 / 1048576.0,
+        if index_bytes.is_empty() {
+            ""
+        } else {
+            "; copied .rcellsidx unchanged"
+        }
+    );
+}
+
 fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
     use cch_build::cch::cells::Manifest;
     use cch_build::cch::ffi::*;
@@ -1725,12 +1862,12 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
     let all_fields = o.iter().any(|(k, v)| k == "fields" && v == "all");
     let budget = num(o, "budget", 2000.0f64) * 1e6;
     let manifest = read(&format!("{prefix}.rcells"));
-    let chunks = map(&format!("{prefix}.rchunks"));
     let mut mf = Manifest::from_bytes(&manifest).unwrap_or_else(|e| {
         die(&format!(
             "{prefix}.rcells: {e} (an older cell pack: rebuild it with cch cells)"
         ))
     });
+    let chunks = ChunkParts::open(prefix, &mf);
     let index = read_index(prefix, &mf);
     for pg in 0..mf.pages.len() {
         let pd = mf.pages[pg];
@@ -1791,7 +1928,7 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
                     let ch = id as usize;
                     if !loaded_chunks[ch] {
                         let (b, e) = mf.range(ch).unwrap();
-                        let st = rt.load(id, &chunks[b as usize..e as usize]);
+                        let st = rt.load(id, chunks.slice(b, e));
                         if st != OK {
                             die(&format!("load of chunk {ch}: status {st}"));
                         }
@@ -2249,6 +2386,9 @@ fn main() {
         Some("stats") if args.len() == 2 => cmd_stats(&args[1]),
         Some("filter") if args.len() == 4 => cmd_filter(&args[1], &args[2], &args[3]),
         Some("cells") if args.len() >= 3 => cmd_cells(&args[1], &args[2], &opts(&args[3..])),
+        Some("cell-split") if args.len() >= 3 => {
+            cmd_cell_split(&args[1], &args[2], &opts(&args[3..]))
+        }
         Some("regroup") if args.len() >= 3 => cmd_regroup(&args[1], &args[2], &opts(&args[3..])),
         Some("perfect") if args.len() >= 3 => cmd_perfect(&args[1], &args[2], &opts(&args[3..])),
         Some("cell-fetch") if args.len() >= 2 => cmd_cell_fetch(&args[1], &opts(&args[2..])),

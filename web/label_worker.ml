@@ -605,6 +605,10 @@ and finish_live st r =
 and fetch_net st (range : int Chunk_policy.range) =
   mark "fetch";
   st.requests <- st.requests + 1;
+  let part, part_base = Parts.of_offset st.m.data_parts range.first in
+  let url = Parts.part_url st.data_url part in
+  let local_first = range.first -. part_base
+  and local_last = range.last -. part_base in
   List.iter (fun i -> Int_tbl.replace st.loading i ()) range.items;
   let fail r msg =
     if not r.over then begin
@@ -625,7 +629,11 @@ and fetch_net st (range : int Chunk_policy.range) =
                   let r = Int_tbl.find st.records i in
                   inj
                     (Js.array
-                       [| str r.key; num r.offset; num (float r.length) |]))
+                       [|
+                         str r.key;
+                         num (r.offset -. part_base);
+                         num (float r.length);
+                       |]))
                 range.items))
       in
       let id = pt.next in
@@ -633,9 +641,9 @@ and fetch_net st (range : int Chunk_policy.range) =
         port_request pt
           [
             ("op", str "fetch");
-            ("url", str st.data_url);
-            ("first", num range.first);
-            ("last", num range.last);
+            ("url", str url);
+            ("first", num local_first);
+            ("last", num local_last);
             ("items", inj items);
             ("store", inj Js._true);
           ]
@@ -742,14 +750,14 @@ and fetch_net st (range : int Chunk_policy.range) =
       let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
       init##.headers :=
         Fetch.headers_of_list
-          [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" range.first range.last) ];
+          [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" local_first local_last) ];
       init##.signal := controller##.signal;
       ignore
-        (Fetch.fetch_with_init (Js.string st.data_url) init
+        (Fetch.fetch_with_init (Js.string url) init
         |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
             let status = resp##.status in
             if status <> 206 && status <> 200 then
-              reject_msg (Printf.sprintf "%s: HTTP %d" st.data_url status)
+              reject_msg (Printf.sprintf "%s: HTTP %d" url status)
             else Promise.map (fun b -> (b, status = 200)) resp##arrayBuffer)
         |> Promise.map (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
             if not r.over then begin
@@ -758,7 +766,7 @@ and fetch_net st (range : int Chunk_policy.range) =
                  overflow 31-bit OCaml int under wasm_of_ocaml. *)
               let blen_f = to_float (field (inj buf) "byteLength") in
               st.fetched_bytes <- st.fetched_bytes +. blen_f;
-              let base = if whole then 0. else range.first in
+              let base = if whole then part_base else range.first in
               let bad = ref [] in
               List.iter
                 (fun i ->
@@ -919,7 +927,8 @@ and refill st =
               incr net;
               fetch_net st r
             end)
-          (Chunk_policy.coalesce ~max_length:(1024 * 1024) ~max_gap:(32 * 1024)
+          (Chunk_policy.coalesce ~parts:st.m.data_parts
+             ~max_length:(1024 * 1024) ~max_gap:(32 * 1024)
              (List.map
                 (fun i ->
                   let r = Int_tbl.find st.records i in

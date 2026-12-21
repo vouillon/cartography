@@ -885,9 +885,9 @@ let rec dispatch_decode t i buf ~pos ~transfer =
           end)
 
 (* A whole answer (no store): every chunk read in place from the response. *)
-and receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole =
+and receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole ~part_base =
   let src = Pack_source.of_array_buffer buf in
-  let base = if whole then 0. else r.range.first in
+  let base = if whole then part_base else r.range.first in
   List.iter
     (fun i ->
       let pos = int_of_float (t.m.chunks.(i).offset -. base) in
@@ -910,6 +910,10 @@ and start t (range : int Chunk_policy.range) =
   match t.store with
   | Some store -> start_checked t store range
   | None ->
+      let part, part_base = Parts.of_offset t.m.data_parts range.first in
+      let url = Parts.part_url t.data_url part in
+      let local_first = range.first -. part_base
+      and local_last = range.last -. part_base in
       let controller = new%js Abort.controller in
       let r =
         {
@@ -927,21 +931,21 @@ and start t (range : int Chunk_policy.range) =
       let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
       init##.headers :=
         Fetch.headers_of_list
-          [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" range.first range.last) ];
+          [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" local_first local_last) ];
       init##.signal := controller##.signal;
       ignore
-        (Fetch.fetch_with_init (Js.string t.data_url) init
+        (Fetch.fetch_with_init (Js.string url) init
         |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
             let status = resp##.status in
             if status <> 206 && status <> 200 then
-              reject_msg (Printf.sprintf "%s: HTTP %d" t.data_url status)
+              reject_msg (Printf.sprintf "%s: HTTP %d" url status)
             else Promise.map (fun b -> (b, status = 200)) resp##arrayBuffer)
         |> Promise.map (fun (buf, whole) ->
             if r.status = 0 then begin
               finish t r 1;
               t.fetched <- t.fetched +. float buf##.byteLength;
               deliver t ~source:Network ~bytes:buf##.byteLength (fun () ->
-                  receive t r buf ~whole)
+                  receive t r buf ~whole ~part_base)
             end)
         |> Promise.catch (fun e -> failed t r e))
 
@@ -951,6 +955,10 @@ and start t (range : int Chunk_policy.range) =
    [MessagePort] to [store_worker], the buffers stream straight between the two
    workers without waking the main thread until decoded. *)
 and start_checked t store (range : int Chunk_policy.range) =
+  let part, part_base = Parts.of_offset t.m.data_parts range.first in
+  let url = Parts.part_url t.data_url part in
+  let local_first = range.first -. part_base
+  and local_last = range.last -. part_base in
   match
     ( direct_store_worker t,
       List.for_all
@@ -970,12 +978,12 @@ and start_checked t store (range : int Chunk_policy.range) =
         List.map
           (fun i ->
             let e = t.m.chunks.(i) in
-            (i, key t i, e.offset, e.prefix, e.points, e.features))
+            (i, key t i, e.offset -. part_base, e.prefix, e.points, e.features))
           range.items
       in
       let abort =
-        Decode_worker.fetch_decode dw ~generation:gen ~url:t.data_url
-          ~first:range.first ~last:range.last ~items
+        Decode_worker.fetch_decode dw ~generation:gen ~url ~first:local_first
+          ~last:local_last ~items
           ~on_fetch_done:(fun ~bytes ~ok_chunks ~stale_chunks ->
             if gen = t.generation && r.status = 0 then begin
               finish t r 1;
@@ -1052,12 +1060,14 @@ and start_checked t store (range : int Chunk_policy.range) =
   | _ ->
       let items =
         List.map
-          (fun i -> (key t i, t.m.chunks.(i).offset, t.m.chunks.(i).prefix))
+          (fun i ->
+            ( key t i,
+              t.m.chunks.(i).offset -. part_base,
+              t.m.chunks.(i).prefix ))
           range.items
       in
       let p, abort =
-        Store.fetch store ~url:t.data_url ~first:range.first ~last:range.last
-          items
+        Store.fetch store ~url ~first:local_first ~last:local_last items
       in
       let r = { range; abort; stored = false; status = 0; started = now () } in
       List.iter (fun i -> t.states.(i) <- Loading) range.items;
@@ -1327,7 +1337,8 @@ and refill t =
     | None -> ());
     if net < t.max_in_flight && not (List.is_empty from_net) then begin
       let ranges =
-        Chunk_policy.coalesce ~max_length:t.max_length ~max_gap:t.max_gap
+        Chunk_policy.coalesce ~parts:t.m.data_parts ~max_length:t.max_length
+          ~max_gap:t.max_gap
           (List.map
              (fun i -> (t.m.chunks.(i).offset, t.m.chunks.(i).prefix, i))
              from_net)

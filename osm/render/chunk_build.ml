@@ -4415,6 +4415,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
       label_nodes = Array.of_list (List.rev !label_nodes);
       data = Filename.basename data;
       data_length = float !offset;
+      data_parts = [||];
       chunk_format =
         (if options.format_v3 then Map_chunk_v3.format else Map_chunk.version);
       content_hash;

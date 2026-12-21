@@ -1890,3 +1890,90 @@ pub fn split_into<W: Write>(
     stats.index_bytes = index_bytes_buf.len();
     Ok((manifest, index_bytes_buf, stats))
 }
+
+/// Computes greedy chunk-aligned cut points `[B_1, B_2, ...]` from a loaded
+/// cell-pack manifest (with all index pages already loaded) so that every part
+/// is at most `max_bytes` bytes and no chunk crosses a cut point.
+pub fn plan_chunk_cuts(
+    mf: &cch::cells::Manifest,
+    max_bytes: u64,
+) -> Result<Vec<u64>, String> {
+    if max_bytes == 0 {
+        return Err(String::from("max_bytes must be positive"));
+    }
+    let total = mf.chunks_bytes();
+    let mut spans: Vec<(u64, u32)> = Vec::with_capacity(mf.chunk_count());
+    for (i, ch) in mf.chunks.iter().enumerate() {
+        let Some(ck) = ch else {
+            return Err(format!("chunk {i} metadata not loaded"));
+        };
+        spans.push((ck.offset, ck.length));
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    if total <= max_bytes {
+        return Ok(Vec::new());
+    }
+    let mut part_start = 0u64;
+    let mut prev_end = 0u64;
+    let mut cuts = Vec::new();
+    for &(o, len) in &spans {
+        let end = o
+            .checked_add(len as u64)
+            .ok_or_else(|| format!("chunk offset overflow at {o}"))?;
+        if end > total {
+            return Err(format!("chunk {o}+{len} exceeds total {total}"));
+        }
+        if o < prev_end {
+            return Err(format!("overlapping chunk at {o}"));
+        }
+        if len as u64 > max_bytes {
+            return Err(format!("chunk of {len} bytes exceeds max_bytes {max_bytes}"));
+        }
+        if end - part_start > max_bytes {
+            let cut = if o - part_start <= max_bytes {
+                o
+            } else {
+                prev_end
+            };
+            if cut <= part_start || cut - part_start > max_bytes || end - cut > max_bytes {
+                return Err(format!(
+                    "cannot cut before offset {o} within {max_bytes} bytes"
+                ));
+            }
+            cuts.push(cut);
+            part_start = cut;
+        }
+        prev_end = end;
+    }
+    if total - part_start > max_bytes {
+        if prev_end > part_start && total - prev_end <= max_bytes {
+            cuts.push(prev_end);
+        } else {
+            return Err(format!(
+                "trailing {} bytes exceed max_bytes {max_bytes}",
+                total - part_start
+            ));
+        }
+    }
+    Ok(cuts)
+}
+
+/// Rewrites a format-7 `OSMRCMAN` manifest copying all sections verbatim and
+/// replacing (or appending) the optional `chunk_parts` section when `cuts` is
+/// non-empty.
+pub fn rewrite_manifest_with_parts(manifest: &[u8], cuts: &[u64]) -> Result<Vec<u8>, cch::Error> {
+    let c = cch::flat::Container::parse(manifest, MANIFEST_MAGIC, VERSION)?;
+    let mut w = Writer::new(MANIFEST_MAGIC, VERSION);
+    for s in c.sections() {
+        if s.name == "chunk_parts" {
+            continue;
+        }
+        w.raw(s.name, s.dtype, s.count, s.bytes);
+    }
+    if !cuts.is_empty() {
+        let f: Vec<f64> = cuts.iter().map(|&b| b as f64).collect();
+        w.f64s("chunk_parts", &f);
+    }
+    Ok(w.finish())
+}

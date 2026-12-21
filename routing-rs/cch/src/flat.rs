@@ -408,6 +408,13 @@ impl Writer {
         self
     }
 
+    /// Adds a pre-encoded section verbatim (for copying sections between containers).
+    pub fn raw(&mut self, name: &str, dtype: DType, count: usize, bytes: &[u8]) -> &mut Self {
+        assert_eq!(bytes.len(), count * dtype.size(), "raw section length");
+        self.add(name, dtype, count, bytes.to_vec());
+        self
+    }
+
     /// Serialises the container.
     pub fn finish(&self) -> Vec<u8> {
         let align = |x: usize| x.div_ceil(ALIGN) * ALIGN;

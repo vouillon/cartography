@@ -304,6 +304,10 @@ type t = {
       (** The trees of the label chunks, as [nodes]. *)
   data : string;
   data_length : float;
+  data_parts : float array;
+      (** Version 15: strictly increasing cut points [B_1, B_2, ...] splitting
+          [data] at chunk boundaries into [NAME.chunks], [NAME.001.chunks], ...;
+          empty when unsplit. *)
   chunk_format : int;
       (** Of the geometry chunks: 2 ({!Map_chunk}) or 3 ({!Map_chunk_v3}). *)
   content_hash : content_hash;  (** [Sha256_128] only with chunk format 3. *)
@@ -319,7 +323,7 @@ type t = {
 val magic : string
 
 val version : int
-(** The latest: 14. *)
+(** The latest: 15. *)
 
 val version_of :
   ?extras:bool ->
@@ -329,6 +333,7 @@ val version_of :
   ?patterns:bool ->
   ?offsets:bool ->
   ?label_ext:bool ->
+  ?data_parts:bool ->
   chunk_format:int ->
   content_hash:content_hash ->
   unit ->
@@ -341,10 +346,14 @@ val version_of :
     set's [set_chunk_bytes] not 0) 12 (format 3, SHA-256/128), with an area
     pattern ([patterns]) or a stroke beside its line ([offsets]) 13 (format 3,
     SHA-256/128), with extended label styles ([label_ext]) 14 (format 3,
+    SHA-256/128), with multi-part data cut points ([data_parts]) 15 (format 3,
     SHA-256/128).
     @raise Invalid_argument
-      for format 2 with SHA-256/128, or extras, dashes, patterns, offsets or
-      extended label styles otherwise. *)
+      for format 2 with SHA-256/128, or extras, dashes, patterns, offsets,
+      extended label styles or data parts otherwise. *)
+
+val has_data_parts : t -> bool
+(** The data file is split into multiple parts (written as version 15). *)
 
 val has_dashes : t -> bool
 (** A layer has a dash. *)

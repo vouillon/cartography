@@ -104,6 +104,7 @@ type t = {
   label_nodes : box array array array;
   data : string;
   data_length : float;
+  data_parts : float array;
   chunk_format : int;
   content_hash : content_hash;
   paging : paging;
@@ -111,7 +112,7 @@ type t = {
 }
 
 let magic = "OSMMAP\000\000"
-let version = 14
+let version = 15
 let chunk_formats = [ 2; 3 ]
 let page_magic = "OSMMPAGE"
 let page_version = 2
@@ -126,19 +127,24 @@ let page_version = 2
    patterns (the optional section [patterns]) or strokes beside their lines (the
    optional section [offsets]) as version 13; with extended label typography (uppercase,
    tracking, wrap width, line offset, road ref shields in the optional section
-   [label_style_ext]) as version 14. *)
+   [label_style_ext]) as version 14; with multi-part data cut points (the optional
+   section [data_parts]) as version 15. *)
 let version_of ?(extras = false) ?(dashes = false) ?(dash_widths = false)
     ?(merged_sets = false) ?(patterns = false) ?(offsets = false)
-    ?(label_ext = false) ~chunk_format ~content_hash () =
+    ?(label_ext = false) ?(data_parts = false) ~chunk_format ~content_hash () =
   match (chunk_format, content_hash) with
   | 3, Sha256_128 ->
-      if label_ext then 14
+      if data_parts then 15
+      else if label_ext then 14
       else if patterns || offsets then 13
       else if merged_sets then 12
       else if dash_widths then 11
       else if dashes then 10
       else if extras then 9
       else 8
+  | _ when data_parts ->
+      invalid_arg
+        "Map_manifest: data_parts needs chunk format 3 with SHA-256/128 hashes"
   | _ when label_ext ->
       invalid_arg
         "Map_manifest: extended label styles need chunk format 3 with \
@@ -209,6 +215,11 @@ let offset_floats = 6
 let label_ext_in v = v >= 14
 let has_label_ext t = Array.exists Map_labels.has_ext t.label_classes
 let label_ext_floats = 17
+
+(* Version 15: multi-part data file cut points (optional section [data_parts],
+   f64 byte offsets where overflow parts begin). *)
+let data_parts_in v = v >= 15
+let has_data_parts t = Array.length t.data_parts > 0
 
 let pattern_kind_code : Map_pack.pattern_kind -> int = function
   | Hatch -> 1
@@ -367,8 +378,8 @@ let to_bytes t =
     version_of ~extras:v9 ~dashes:(has_dashes t)
       ~dash_widths:(has_dash_widths t) ~merged_sets:(has_merged_sets t.extras)
       ~patterns:(has_patterns t) ~offsets:(has_offsets t)
-      ~label_ext:(has_label_ext t) ~chunk_format:t.chunk_format
-      ~content_hash:t.content_hash ()
+      ~label_ext:(has_label_ext t) ~data_parts:(has_data_parts t)
+      ~chunk_format:t.chunk_format ~content_hash:t.content_hash ()
   in
   let dash l = if dashes_in file_version then l.paint.dash else None in
   let widths f l =
@@ -633,75 +644,87 @@ let to_bytes t =
                                    |])
                            (Array.to_list p))))) );
          ])
+    @ (if not (has_label_ext t) then []
+       else
+         [
+           ( "label_style_ext",
+             Container.F32
+               (f32
+                  (Array.concat
+                     (List.filter_map Fun.id
+                        (List.mapi
+                           (fun i (s : Map_labels.style) ->
+                             if not (Map_labels.has_ext s) then None
+                             else
+                               let flags =
+                                 (if s.uppercase then 1 else 0)
+                                 lor if Option.is_some s.shield then 2 else 0
+                               in
+                               let ( fr,
+                                     fg,
+                                     fb,
+                                     fa,
+                                     br,
+                                     bg,
+                                     bb,
+                                     ba,
+                                     bw,
+                                     px,
+                                     py,
+                                     rad ) =
+                                 match s.shield with
+                                 | None ->
+                                     ( 0.,
+                                       0.,
+                                       0.,
+                                       0.,
+                                       0.,
+                                       0.,
+                                       0.,
+                                       0.,
+                                       0.,
+                                       0.,
+                                       0.,
+                                       0. )
+                                 | Some sh ->
+                                     ( sh.fill.r,
+                                       sh.fill.g,
+                                       sh.fill.b,
+                                       sh.fill.a,
+                                       sh.border.r,
+                                       sh.border.g,
+                                       sh.border.b,
+                                       sh.border.a,
+                                       sh.border_px,
+                                       sh.pad_x,
+                                       sh.pad_y,
+                                       sh.radius_px )
+                               in
+                               Some
+                                 [|
+                                   float i;
+                                   float flags;
+                                   s.tracking_px;
+                                   float s.wrap_chars;
+                                   s.offset_px;
+                                   fr;
+                                   fg;
+                                   fb;
+                                   fa;
+                                   br;
+                                   bg;
+                                   bb;
+                                   ba;
+                                   bw;
+                                   px;
+                                   py;
+                                   rad;
+                                 |])
+                           (Array.to_list t.label_classes))))) );
+         ])
     @
-    if not (has_label_ext t) then []
-    else
-      [
-        ( "label_style_ext",
-          Container.F32
-            (f32
-               (Array.concat
-                  (List.filter_map Fun.id
-                     (List.mapi
-                        (fun i (s : Map_labels.style) ->
-                          if not (Map_labels.has_ext s) then None
-                          else
-                            let flags =
-                              (if s.uppercase then 1 else 0)
-                              lor if Option.is_some s.shield then 2 else 0
-                            in
-                            let fr, fg, fb, fa, br, bg, bb, ba, bw, px, py, rad
-                                =
-                              match s.shield with
-                              | None ->
-                                  ( 0.,
-                                    0.,
-                                    0.,
-                                    0.,
-                                    0.,
-                                    0.,
-                                    0.,
-                                    0.,
-                                    0.,
-                                    0.,
-                                    0.,
-                                    0. )
-                              | Some sh ->
-                                  ( sh.fill.r,
-                                    sh.fill.g,
-                                    sh.fill.b,
-                                    sh.fill.a,
-                                    sh.border.r,
-                                    sh.border.g,
-                                    sh.border.b,
-                                    sh.border.a,
-                                    sh.border_px,
-                                    sh.pad_x,
-                                    sh.pad_y,
-                                    sh.radius_px )
-                            in
-                            Some
-                              [|
-                                float i;
-                                float flags;
-                                s.tracking_px;
-                                float s.wrap_chars;
-                                s.offset_px;
-                                fr;
-                                fg;
-                                fb;
-                                fa;
-                                br;
-                                bg;
-                                bb;
-                                ba;
-                                bw;
-                                px;
-                                py;
-                                rad;
-                              |])
-                        (Array.to_list t.label_classes))))) );
-      ])
+    if not (has_data_parts t) then []
+    else [ ("data_parts", Container.F64 (f64 t.data_parts)) ])
 
 (* ---- Checking ---- *)
 
@@ -725,6 +748,12 @@ let check_chunk t i c =
     fail "chunk %d: offset %.0f" i c.offset;
   if c.offset +. float c.length >. t.data_length then
     fail "chunk %d: beyond the data (%.0f bytes)" i t.data_length;
+  if
+    has_data_parts t
+    && not
+         (Parts.check_span ~total:t.data_length t.data_parts ~offset:c.offset
+            ~length:c.length)
+  then fail "chunk %d: crosses a data_parts boundary" i;
   if String.length c.hash <> hash_len || String.length c.tail_hash <> hash_len
   then fail "chunk %d: hash of %d bytes" i (String.length c.hash);
   (* The geometry prefix: a format-3 geometry chunk has a tail (at least its length);
@@ -910,6 +939,13 @@ let check t =
       t.chunk_format;
   if t.chunk_format <> 3 && is_sha256 t.content_hash then
     fail "chunks of format %d with SHA-256/128 hashes" t.chunk_format;
+  if has_data_parts t then begin
+    if not (t.chunk_format = 3 && is_sha256 t.content_hash) then
+      fail "data_parts with chunks of format %d" t.chunk_format;
+    match Parts.check ~total:t.data_length t.data_parts with
+    | Ok () -> ()
+    | Error msg -> fail "data_parts: %s" msg
+  end;
   if t.fanout < 2 then fail "fanout %d" t.fanout;
   if t.buckets < 1 then fail "buckets %d" t.buckets;
   Array.iteri
@@ -1681,6 +1717,17 @@ let read src =
           hash = String.sub phashes (j * hash_len) hash_len;
         })
   in
+  let data_parts =
+    match
+      if data_parts_in file_version then Container.find c "data_parts" else None
+    with
+    | None -> [||]
+    | Some _ ->
+        let pf = Container.f64s c "data_parts" in
+        let n = Array1.dim pf in
+        if n = 0 then fail "data_parts: empty";
+        Array.init n (fun i -> pf.{i})
+  in
   let t =
     {
       frame;
@@ -1689,6 +1736,7 @@ let read src =
       layers;
       fanout;
       data_length = meta.{3};
+      data_parts;
       chunk_format;
       content_hash;
       buckets = int_of meta.{4};

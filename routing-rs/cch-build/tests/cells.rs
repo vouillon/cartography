@@ -913,3 +913,135 @@ fn corrupt_part_chunks() {
         );
     }
 }
+
+#[test]
+fn chunk_parts_split_and_validation() {
+    use cch_build::cch::cells::{part_end, part_of, part_path};
+    use cch_build::cch::ffi::OK;
+    use cch_build::cells::{plan_chunk_cuts, rewrite_manifest_with_parts};
+    use cch_build::runtime::Runtime;
+
+    assert_eq!(part_path("data/france.rchunks", 0), "data/france.rchunks");
+    assert_eq!(
+        part_path("data/france.rchunks", 1),
+        "data/france.001.rchunks"
+    );
+    assert_eq!(
+        part_path("data/france.rchunks", 12),
+        "data/france.012.rchunks"
+    );
+
+    let mut rng = Rng::new(42);
+    let sy = synth::pack_grouped(&mut rng, 400, 1000.0, false, &[0, 1, 1, 1]);
+    let pack_bytes = sy.bytes;
+    let pack = Pack::from_bytes(&pack_bytes).expect("pack");
+    let cp = split_with(
+        &pack,
+        &CutOptions {
+            max_vertices: 30,
+            max_bytes: u64::MAX,
+            cells: 0,
+            piece_max_arcs: 64,
+            page_cells: 4,
+            ..Default::default()
+        },
+    );
+    let mut mf = Manifest::from_bytes(&cp.manifest).unwrap();
+    assert!(mf.chunk_parts.is_empty());
+    for pg in 0..mf.pages.len() {
+        let pd = mf.pages[pg];
+        mf.load_page(
+            pg,
+            &cp.index[pd.offset as usize..(pd.offset + pd.length as u64) as usize],
+            true,
+        )
+        .unwrap();
+    }
+    let max_chunk = (0..mf.chunk_count())
+        .map(|i| mf.chunk(i).unwrap().length as u64)
+        .max()
+        .unwrap();
+    let max_bytes = (max_chunk * 2).max(mf.chunks_bytes() / 4);
+    let cuts = plan_chunk_cuts(&mf, max_bytes).expect("plan_chunk_cuts");
+    assert!(!cuts.is_empty(), "expected multi-part cut");
+    let total = mf.chunks_bytes();
+    let n_parts = cuts.len() + 1;
+    let parts: Vec<&[u8]> = (0..n_parts)
+        .map(|p| {
+            let start = if p == 0 { 0 } else { cuts[p - 1] };
+            let stop = part_end(&cuts, total, p);
+            assert!(stop - start <= max_bytes);
+            &cp.chunks[start as usize..stop as usize]
+        })
+        .collect();
+    // Concatenation equals original .rchunks verbatim.
+    let joined: Vec<u8> = parts.iter().flat_map(|s| s.iter().copied()).collect();
+    assert_eq!(joined, cp.chunks);
+
+    // Rewritten manifest loads unchanged .rcellsidx pages and validates every chunk.
+    let split_manifest = rewrite_manifest_with_parts(&cp.manifest, &cuts).unwrap();
+    let mut mf2 = Manifest::from_bytes(&split_manifest).unwrap();
+    assert_eq!(mf2.chunk_parts, cuts);
+    for pg in 0..mf2.pages.len() {
+        let pd = mf2.pages[pg];
+        mf2.load_page(
+            pg,
+            &cp.index[pd.offset as usize..(pd.offset + pd.length as u64) as usize],
+            true,
+        )
+        .unwrap();
+    }
+    // Load every chunk via part_of / local slice into CellRouter and verify routes match.
+    let mut rt = Runtime::open_cells(&split_manifest).unwrap();
+    for pg in 0..mf2.pages.len() {
+        let pd = mf2.pages[pg];
+        assert_eq!(
+            rt.load_page(
+                pg as u32,
+                &cp.index[pd.offset as usize..(pd.offset + pd.length as u64) as usize]
+            ),
+            OK
+        );
+    }
+    for ch in 0..mf2.chunk_count() {
+        let (b, e) = mf2.range(ch).unwrap();
+        let (p, base) = part_of(&mf2.chunk_parts, b);
+        let slice = &parts[p][(b - base) as usize..(e - base) as usize];
+        assert_eq!(rt.load(ch as u32, slice), OK);
+    }
+    let mut mono = Runtime::open(&pack_bytes).unwrap();
+    let mut rng = Rng::new(7);
+    for k in 0..pack.metric_count() as u32 {
+        assert_eq!(mono.customize(k), OK);
+        assert_eq!(rt.customize(k), OK);
+        for _ in 0..20 {
+            let x0 = rng.below_u32(1000) as f64;
+            let y0 = rng.below_u32(1000) as f64;
+            let x1 = rng.below_u32(1000) as f64;
+            let y1 = rng.below_u32(1000) as f64;
+            let sm = mono.snap(0, k, x0, y0, f64::INFINITY);
+            let sc = rt.snap(0, k, x0, y0, f64::INFINITY);
+            assert_eq!(sm, sc);
+            let sm1 = mono.snap(1, k, x1, y1, f64::INFINITY);
+            let sc1 = rt.snap(1, k, x1, y1, f64::INFINITY);
+            assert_eq!(sm1, sc1);
+            if sm == OK && sm1 == OK {
+                assert_eq!(mono.route(k), rt.route(k));
+                assert_eq!(mono.out()[9], rt.out()[9]);
+            }
+        }
+    }
+
+    // Invalid cut points (crossing a root chunk, out of order, past total) are rejected.
+    let first_root = (0..mf.chunk_count())
+        .find(|&i| mf.chunk(i).is_some())
+        .unwrap();
+    let (rb, re) = mf.range(first_root).unwrap();
+    let mid = rb + (re - rb) / 2;
+    let bad_cross = rewrite_manifest_with_parts(&cp.manifest, &[mid]).unwrap();
+    assert!(Manifest::from_bytes(&bad_cross).is_err());
+    let bad_order = rewrite_manifest_with_parts(&cp.manifest, &[cuts[0], cuts[0]]).unwrap();
+    assert!(Manifest::from_bytes(&bad_order).is_err());
+    let bad_past = rewrite_manifest_with_parts(&cp.manifest, &[total]).unwrap();
+    assert!(Manifest::from_bytes(&bad_past).is_err());
+}

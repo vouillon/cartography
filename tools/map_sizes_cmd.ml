@@ -700,8 +700,8 @@ let map_sizes manifest every dump limit variants values triangles label_variants
          ~dash_widths:(M.has_dash_widths m)
          ~merged_sets:(M.has_merged_sets m.extras)
          ~patterns:(M.has_patterns m) ~offsets:(M.has_offsets m)
-         ~label_ext:(M.has_label_ext m) ~chunk_format:m.chunk_format
-         ~content_hash:m.content_hash ())
+         ~label_ext:(M.has_label_ext m) ~data_parts:(M.has_data_parts m)
+         ~chunk_format:m.chunk_format ~content_hash:m.content_hash ())
       !hashed
       (if m.paging.index = "" then ""
        else
@@ -1026,8 +1026,8 @@ let map_index manifest out_dir name page_chunks =
          ~dash_widths:(M.has_dash_widths m)
          ~merged_sets:(M.has_merged_sets m.extras)
          ~patterns:(M.has_patterns m) ~offsets:(M.has_offsets m)
-         ~label_ext:(M.has_label_ext m) ~chunk_format:m.chunk_format
-         ~content_hash:m.content_hash ())
+         ~label_ext:(M.has_label_ext m) ~data_parts:(M.has_data_parts m)
+         ~chunk_format:m.chunk_format ~content_hash:m.content_hash ())
       (M.content_hash_name m.content_hash)
       (if m.paging.index = "" then "no index file (no tier has pages)"
        else
@@ -1092,3 +1092,178 @@ let index_cmd =
           manifest and an index file of pages (NAME.mapidx) holding the chunk \
           records of the large tiers. The data file is not rewritten.")
     Term.(const map_index $ manifest $ out $ name $ page_chunks)
+
+(* ---- osmq map-split ---- *)
+
+let same_file a b =
+  if not (Sys.file_exists a && Sys.file_exists b) then false
+  else
+    let sa = Unix.stat a and sb = Unix.stat b in
+    sa.st_dev = sb.st_dev && sa.st_ino = sb.st_ino
+
+let copy_file ~src ~dst =
+  if same_file src dst then ()
+  else
+    let buf = Bytes.create (1 lsl 20) in
+    In_channel.with_open_bin src (fun ic ->
+        Out_channel.with_open_bin dst (fun oc ->
+            let rec loop () =
+              let n = In_channel.input ic buf 0 (Bytes.length buf) in
+              if n > 0 then begin
+                Out_channel.output oc buf 0 n;
+                loop ()
+              end
+            in
+            loop ()))
+
+let stream_range ~ic ~oc ~length =
+  let buf = Bytes.create (1 lsl 20) in
+  let rem = ref length in
+  while !rem > 0. do
+    let want = int_of_float (Float.min (float (Bytes.length buf)) !rem) in
+    let n = In_channel.input ic buf 0 want in
+    if n = 0 then failwith "truncated source .chunks file";
+    Out_channel.output oc buf 0 n;
+    rem := !rem -. float n
+  done
+
+let map_split manifest out_dir name max_mb max_bytes =
+  try
+    let max_bytes =
+      match max_bytes with
+      | Some b -> b
+      | None -> float max_mb *. 1048576.
+    in
+    if not (Float.is_finite max_bytes && max_bytes > 0.) then
+      failwith "max part size must be positive";
+    let m = read_map manifest in
+    let src_dir = Filename.dirname manifest in
+    let name =
+      match name with
+      | Some n -> n
+      | None -> Filename.remove_extension (Filename.basename manifest)
+    in
+    let dst_manifest = Filename.concat out_dir (name ^ ".map") in
+    let dst_data_name = name ^ ".chunks" in
+    let dst_data = Filename.concat out_dir dst_data_name in
+    let src_data = Filename.concat src_dir m.data in
+    if same_file manifest dst_manifest || same_file src_data dst_data then
+      failwith "output must be in a different directory or use another --name";
+    if Array.length m.data_parts > 0 then
+      failwith "source map is already split; split from the unsplit .chunks";
+    let src_size = Int64.to_float (Unix.LargeFile.stat src_data).st_size in
+    if src_size <> m.data_length then
+      failwith
+        (Printf.sprintf "%s: %.0f bytes on disk, manifest says %.0f" src_data
+           src_size m.data_length);
+    let spans =
+      List.init (Array.length m.chunks) (fun i ->
+          let c = m.chunks.(i) in
+          (c.offset, c.length))
+    in
+    let cuts =
+      Map_format.Parts.plan_cuts ~max_bytes ~total:m.data_length spans
+    in
+    let n_parts = Array.length cuts + 1 in
+    let dst_index_name =
+      if String.equal m.paging.index "" then "" else name ^ ".mapidx"
+    in
+    let m' =
+      {
+        m with
+        data = dst_data_name;
+        data_parts = cuts;
+        paging = { m.paging with index = dst_index_name };
+      }
+    in
+    M.check m';
+    (* Stream-slice source .chunks into part files. *)
+    In_channel.with_open_bin src_data (fun ic ->
+        for p = 0 to n_parts - 1 do
+          let start = if p = 0 then 0. else cuts.(p - 1) in
+          let stop = Map_format.Parts.part_end cuts ~total:m.data_length p in
+          let part_path = Map_format.Parts.part_url dst_data p in
+          Out_channel.with_open_bin part_path (fun oc ->
+              stream_range ~ic ~oc ~length:(stop -. start))
+        done);
+    if not (String.equal m.paging.index "") then
+      copy_file
+        ~src:(Filename.concat src_dir m.paging.index)
+        ~dst:(Filename.concat out_dir dst_index_name);
+    let src_regions = Filename.remove_extension manifest ^ ".regions.json" in
+    let dst_regions = Filename.concat out_dir (name ^ ".regions.json") in
+    if Sys.file_exists src_regions then copy_file ~src:src_regions ~dst:dst_regions;
+    let root = M.to_bytes m' in
+    Out_channel.with_open_bin dst_manifest (fun oc ->
+        Out_channel.output_bytes oc root);
+    let sizes =
+      Array.init n_parts (fun p ->
+          let start = if p = 0 then 0. else cuts.(p - 1) in
+          let stop = Map_format.Parts.part_end cuts ~total:m.data_length p in
+          stop -. start)
+    in
+    let max_part = Array.fold_left Float.max 0. sizes in
+    Printf.printf
+      "wrote %s (%d bytes, version %d) and %d part(s) of %s (total %.2f MiB, \
+       max part %.2f MiB)%s\n"
+      dst_manifest (Bytes.length root)
+      (M.version_of ~extras:(M.has_extras m'.extras) ~dashes:(M.has_dashes m')
+         ~dash_widths:(M.has_dash_widths m')
+         ~merged_sets:(M.has_merged_sets m'.extras)
+         ~patterns:(M.has_patterns m') ~offsets:(M.has_offsets m')
+         ~label_ext:(M.has_label_ext m') ~data_parts:(M.has_data_parts m')
+         ~chunk_format:m'.chunk_format ~content_hash:m'.content_hash ())
+      n_parts dst_data_name
+      (m.data_length /. 1048576.)
+      (max_part /. 1048576.)
+      (if String.equal dst_index_name "" then ""
+       else Printf.sprintf "; copied %s unchanged" dst_index_name);
+    0
+  with
+  | C.Format_error msg | Sys_error msg | Failure msg | Invalid_argument msg ->
+    prerr_endline ("osmq: " ^ msg);
+    1
+
+let split_cmd =
+  let manifest =
+    Arg.(
+      required
+      & pos 0 (some file) None
+      & info [] ~docv:"NAME.map" ~doc:"The map manifest to split.")
+  in
+  let out =
+    Arg.(
+      required
+      & opt (some dir) None
+      & info [ "out" ] ~docv:"DIR"
+          ~doc:"Output directory for the manifest, index, and part files.")
+  in
+  let name =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "name" ] ~docv:"NAME"
+          ~doc:"Base name of the files written (default: the manifest's).")
+  in
+  let max_mb =
+    Arg.(
+      value & opt int 480
+      & info [ "max-mb" ] ~docv:"MIB"
+          ~doc:
+            "Maximum part size in MiB (default 480, below Cloudflare's 512 MB \
+             cacheable limit).")
+  in
+  let max_bytes =
+    Arg.(
+      value
+      & opt (some float) None
+      & info [ "max-bytes" ] ~docv:"BYTES"
+          ~doc:"Exact maximum part size in bytes (overrides --max-mb).")
+  in
+  Cmd.v
+    (Cmd.info "map-split"
+       ~doc:
+         "Split a chunked map's .chunks file at chunk boundaries into parts of \
+          at most --max-mb MiB (NAME.chunks, NAME.001.chunks, ...), recording \
+          cut points in NAME.map (version 15) without rewriting NAME.mapidx.")
+    Term.(const map_split $ manifest $ out $ name $ max_mb $ max_bytes)

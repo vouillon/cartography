@@ -19,10 +19,11 @@ let choose_tier (tiers : Map_manifest.tier array) ~current ~hysteresis ~zoom =
 
 type 'a range = { first : float; last : float; items : 'a list }
 
-let coalesce ?(max_length = max_int) ~max_gap spans =
+let coalesce ?(parts = [||]) ?(max_length = max_int) ~max_gap spans =
   let spans =
     List.stable_sort (fun (a, _, _) (b, _, _) -> Float.compare a b) spans
   in
+  let part_of off = fst (Parts.of_offset parts off) in
   let close r = { r with items = List.rev r.items } in
   let rec go acc cur = function
     | [] -> List.rev (match cur with None -> acc | Some r -> close r :: acc)
@@ -30,7 +31,8 @@ let coalesce ?(max_length = max_int) ~max_gap spans =
         let last = off +. float len -. 1. in
         match cur with
         | Some r
-          when off -. r.last -. 1. <=. float max_gap
+          when part_of r.first = part_of off
+               && off -. r.last -. 1. <=. float max_gap
                && last -. r.first +. 1. <=. float max_length ->
             go acc
               (Some

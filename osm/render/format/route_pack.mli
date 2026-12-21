@@ -126,6 +126,10 @@ type cells_manifest = {
   c_points : int;
   c_max_edge_points : int;
   c_chunks_bytes : float;
+  c_chunk_parts : float array;
+      (** Optional strictly increasing cut points [B_1, B_2, ...] splitting
+          [NAME.rchunks] into [NAME.rchunks], [NAME.001.rchunks], ...; empty
+          when unsplit. *)
   c_index_bytes : float;
   c_bytes : int;  (** Root manifest length. *)
 }

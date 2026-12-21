@@ -73,8 +73,9 @@ val region :
   halo:bool ->
   Map_format.Map_pack.frame ->
   Map_format.Map_chunk.box ->
-  (string * (string * float * int) list * (string * float * int) list) Promise.t
-(** The URL and distinct (store key, offset, length) triples for payloads and
-    pages at all zoom levels intersecting a map-relative region. [halo] includes
-    one extra cell of directory pages only. A whole-file download is already
-    held as the manifest and has no separate blobs to pin. *)
+  (string * (string * float * int) list * (string * float * int) list) list
+  Promise.t
+(** Per-part URLs and distinct (store key, part-local offset, length) triples
+    for payloads and pages at all zoom levels intersecting a map-relative
+    region. [halo] includes one extra cell of directory pages only. A whole-file
+    download is already held as the manifest and has no separate blobs to pin. *)

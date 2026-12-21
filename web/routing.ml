@@ -350,13 +350,15 @@ let fetch_range url (offset, len) =
 let gap = 16384
 let max_run = 4 * 1024 * 1024
 
-let runs ~gap ~range ids =
+let runs ?(parts = [||]) ~gap ~range ids =
+  let part_of off = fst (Map_format.Parts.of_offset parts off) in
   List.fold_left
     (fun acc id ->
       let o, len = range id in
       match acc with
       | (a, b, l) :: rest
-        when o -. (fst (range b) +. float (snd (range b))) <=. float gap
+        when part_of (fst (range a)) = part_of o
+             && o -. (fst (range b) +. float (snd (range b))) <=. float gap
              && o +. float len -. fst (range a) <=. float max_run ->
           (a, id, id :: l) :: rest
       | _ -> (id, id, [ id ]) :: acc)
@@ -546,12 +548,15 @@ let rec fetch_chunks t chunks =
   if List.is_empty todo then Promise.all waits |> Promise.map ignore
   else begin
     let range = Route_pack.chunk_range c.manifest in
+    let parts = c.manifest.c_chunk_parts in
     let fetch_run (a, b, l) =
       let o = fst (range a) in
       let e = fst (range b) +. float (snd (range b)) in
+      let part, part_base = Map_format.Parts.of_offset parts o in
+      let url = Map_format.Parts.part_url c.chunks_url part in
       match c.store with
       | None ->
-          fetch_range c.chunks_url (o, int_of_float (e -. o))
+          fetch_range url (o -. part_base, int_of_float (e -. o))
           |> Promise.then_ (fun (buf : Typed_array.arrayBuffer Js.t) ->
               c.fetched <- c.fetched +. float buf##.byteLength;
               c.fetches <- c.fetches + 1;
@@ -571,10 +576,13 @@ let rec fetch_chunks t chunks =
       | Some s ->
           let items =
             List.map
-              (fun ch -> (chunk_key c ch, fst (range ch), snd (range ch)))
+              (fun ch ->
+                (chunk_key c ch, fst (range ch) -. part_base, snd (range ch)))
               l
           in
-          fst (Store.fetch s ~url:c.chunks_url ~first:o ~last:(e -. 1.) items)
+          fst
+            (Store.fetch s ~url ~first:(o -. part_base)
+               ~last:(e -. 1. -. part_base) items)
           |> Promise.then_ (fun (r : Store.fetched) ->
               c.fetched <- c.fetched +. float r.bytes;
               c.fetches <- c.fetches + 1;
@@ -673,7 +681,7 @@ let rec fetch_chunks t chunks =
           in
           Promise.all
             (List.map fetch_run
-               (runs ~gap ~range (List.sort compare (net @ missed))))
+               (runs ~parts ~gap ~range (List.sort compare (net @ missed))))
           |> Promise.map (fun l -> found @ List.concat l))
       |> Promise.then_ (fun l -> Promise.all waits |> Promise.map (fun _ -> l))
       |> Promise.then_ (fun bufs ->

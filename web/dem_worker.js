@@ -40,37 +40,79 @@ function footprint(view, max) {
   return {left, top, right, bottom};
 }
 
+// Binary search for the part holding virtual byte offset.
+function partOf(parts, offset) {
+  let lo = 0, hi = parts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (parts[mid] <= offset) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function spanFitsPart(parts, total, offset, len) {
+  if (!parts.length || len === 0) return offset + len <= total;
+  const p = partOf(parts, offset);
+  const stop = p < parts.length ? parts[p] : total;
+  return offset + len <= stop;
+}
+
 // Only this root needs to be present at open. Each root record describes a
 // disjoint Hilbert interval and authenticates one leaf of up to pageSize runs.
 function pagedRoot(buffer) {
   const v = new DataView(buffer);
   check(buffer.byteLength >= 96 && new TextDecoder().decode(new Uint8Array(buffer, 0, 8)) === 'DEMPACK2');
   const min = v.getUint8(8), max = v.getUint8(9);
+  const flags = v.getUint8(13);
   const pageSize = v.getUint16(14, true);
   const n = v.getUint32(16, true), runs = v.getUint32(20, true);
   const u64 = i => Number(v.getBigUint64(i, true));
   const leaves = u64(24), data = u64(32), length = u64(40), size = data + length;
   const count = v.getUint32(48, true), unique = v.getUint32(52, true);
   check(min <= max && max <= 15 && v.getUint16(10, true) === 256 && v.getUint8(12) === 2);
-  check(v.getUint8(13) === 0 && pageSize > 0 && n > 0 && n <= runs && runs <= count);
+  check((flags === 0 || flags === 1) && pageSize > 0 && n > 0 && n <= runs && runs <= count);
   check(runs > (n - 1) * pageSize && runs <= n * pageSize && count <= MAX_TILES && unique <= runs);
-  check(leaves === 64 + n * 32 && data === leaves + runs * 36 && leaves <= buffer.byteLength);
-  check(buffer.byteLength === leaves || buffer.byteLength === data || buffer.byteLength === size);
+  const rootEnd = 64 + n * 32;
+  const parts = [];
+  if (flags === 0) {
+    check(leaves === rootEnd);
+  } else {
+    check(leaves >= rootEnd + 16 && (leaves - rootEnd) % 8 === 0 && leaves <= buffer.byteLength);
+    const partCount = u64(rootEnd);
+    check(partCount >= 1 && partCount <= 65535 && leaves === rootEnd + 8 + partCount * 8);
+    let prev = leaves;
+    for (let i = 0; i < partCount; i++) {
+      const cut = u64(rootEnd + 8 + i * 8);
+      check(cut >= prev && (i === 0 ? cut >= leaves : cut > prev) && cut < size);
+      parts.push(cut);
+      prev = cut;
+    }
+  }
+  check(data === leaves + runs * 36 && leaves <= buffer.byteLength);
+  const part0End = parts.length ? parts[0] : size;
+  check(
+    buffer.byteLength === leaves ||
+    (flags === 0 && (buffer.byteLength === data || buffer.byteLength === size)) ||
+    (flags === 1 && buffer.byteLength === part0End)
+  );
   check(length >= 20 * unique && length <= 524287 * unique);
   let end = (4 ** min - 1) / 3, cursor = 0;
   const pages = [];
-  for (let p = 64; p < leaves; p += 32) {
+  for (let p = 64; p < rootEnd; p += 32) {
     const first = v.getUint32(p, true), stop = v.getUint32(p + 4, true);
     const runOffset = v.getUint32(p + 8, true), runCount = v.getUint32(p + 12, true);
     check(first >= end && first < stop && stop <= (4 ** (max + 1) - 1) / 3);
-    check(runOffset === cursor && (p + 32 < leaves ? runCount === pageSize : runCount > 0 && runCount <= pageSize));
-    pages.push({first, stop, offset: leaves + runOffset * 36, len: runCount * 36, key: storeKey(buffer, p + 16)});
+    check(runOffset === cursor && (p + 32 < rootEnd ? runCount === pageSize : runCount > 0 && runCount <= pageSize));
+    const pageOffset = leaves + runOffset * 36, pageLen = runCount * 36;
+    check(spanFitsPart(parts, size, pageOffset, pageLen));
+    pages.push({first, stop, offset: pageOffset, len: pageLen, key: storeKey(buffer, p + 16)});
     end = stop;
     cursor += runCount;
   }
   check(cursor === runs);
-  return {min, max, pageSize, runs, leaves, data, size, count, unique, pages,
-          footprint: footprint(v, max), whole: buffer.byteLength === size};
+  return {min, max, flags, pageSize, runs, leaves, data, size, count, unique, pages, parts,
+          footprint: footprint(v, max), whole: flags === 0 && buffer.byteLength === size};
 }
 
 function readLeaf(root, page, buffer) {
@@ -90,6 +132,7 @@ function readLeaf(root, page, buffer) {
     } else {
       const offset = root.data + v.getUint32(p + 8, true) + (hi & 4095) * 2 ** 32, len = hi >>> 12;
       check(index < root.unique && len >= 20 && offset + len <= root.size);
+      check(spanFitsPart(root.parts, root.size, offset, len));
       rows.push({first, end, blob: {index, offset, len, key: storeKey(buffer, p + 20)}});
     }
   }
@@ -276,7 +319,7 @@ else {
         const root = pagedRoot(data.open);
         query = pager(root, load, data.includeFlat);
         pack = {min: root.min, max: root.max, footprint: root.footprint, whole: root.whole,
-                unique: root.unique, paged: true, tiles: [], blobs: []};
+                unique: root.unique, paged: true, parts: root.parts, tiles: [], blobs: []};
         if (pack.whole) file = data.open;
         const response = await fetch('data/dem.wasm');
         if (!response.ok) throw Error('dem.wasm HTTP ' + response.status);

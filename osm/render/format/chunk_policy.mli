@@ -27,10 +27,15 @@ type 'a range = {
 }
 
 val coalesce :
-  ?max_length:int -> max_gap:int -> (float * int * 'a) list -> 'a range list
-(** [coalesce ~max_gap spans]: spans [(offset, length, item)] (any order) merged
-    into ranges, in increasing order: two spans are in one range when the gap
-    between them is at most [max_gap] bytes (adjacent spans have a gap of 0) and
+  ?parts:float array ->
+  ?max_length:int ->
+  max_gap:int ->
+  (float * int * 'a) list ->
+  'a range list
+(** [coalesce ?parts ~max_gap spans]: spans [(offset, length, item)] (any order)
+    merged into ranges, in increasing order: two spans are in one range when
+    they belong to the same part of [parts] (default [[||]], one part), the gap
+    between them is at most [max_gap] bytes (adjacent spans have a gap of 0), and
     the merged range is at most [max_length] bytes long (a single longer span is
     a range of its own). Each range lists its items in offset order. *)
 

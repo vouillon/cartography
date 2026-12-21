@@ -12,7 +12,7 @@ import subprocess
 import urllib.error
 import urllib.request
 
-from dempack import HEADER
+from dempack import HEADER, part_end, part_of, part_path
 from extract import Directory, read
 
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
@@ -40,9 +40,21 @@ def cors_policy(origins):
 
 
 def validate_pack(path, *, full=False):
-    """Verify DEMPACK2 header, root directory, and optionally all leaf/payload hashes."""
-    with Path(path).open("rb") as f:
-        d = Directory(f)
+    """Verify DEMPACK2 header, root directory, part sizes, and optionally all leaf/payload hashes."""
+    path = Path(path)
+    with path.open("rb") as f, Directory(f) as d:
+        total = d.data + d.length
+        n_parts = len(d.parts) + 1
+        part_sizes = []
+        for p in range(n_parts):
+            p_path = part_path(path, p)
+            if not p_path.exists():
+                raise ValueError(f"missing DEMPACK2 part {p}: {p_path}")
+            expected = part_end(d.parts, total, p) - (0 if p == 0 else d.parts[p - 1])
+            actual = p_path.stat().st_size
+            if actual != expected:
+                raise ValueError(f"part {p} ({p_path}): {actual} bytes, expected {expected}")
+            part_sizes.append(actual)
         cursor = 0
         low = d.low
         for idx, (first, stop, run_offset, run_count, page_key) in enumerate(
@@ -56,8 +68,14 @@ def validate_pack(path, *, full=False):
                 raise ValueError(f"invalid final page run count")
             low = stop
             cursor += run_count
+            page_off = d.leaves + run_offset * 36
+            page_len = run_count * 36
+            if d.parts:
+                p_idx, _ = part_of(d.parts, page_off)
+                if page_off + page_len > part_end(d.parts, total, p_idx):
+                    raise ValueError(f"page {idx} crosses part boundary")
             if full:
-                page = read(f, d.leaves + run_offset * 36, run_count * 36)
+                page = read(d.reader, page_off, page_len)
                 if hashlib.sha256(page).digest()[:16] != page_key:
                     raise ValueError(f"page {idx} checksum mismatch")
                 checked = set()
@@ -66,7 +84,7 @@ def validate_pack(path, *, full=False):
                         continue
                     pos, size = ref & ((1 << 44) - 1), ref >> 44
                     if pos not in checked:
-                        blob = read(f, d.data + pos, size)
+                        blob = read(d.reader, d.data + pos, size)
                         if hashlib.sha256(blob).digest()[:16] != digest:
                             raise ValueError(f"payload checksum mismatch at offset {pos}")
                         checked.add(pos)
@@ -82,7 +100,9 @@ def validate_pack(path, *, full=False):
             "unique": d.unique,
             "root_bytes": d.leaves,
             "one_rtt_open": d.leaves <= INITIAL_PROBE,
-            "size": d.data + d.length,
+            "size": total,
+            "parts": n_parts,
+            "part_sizes": part_sizes,
         }
 
 
@@ -117,8 +137,10 @@ def upload_command(pack, bucket, key, endpoint, *, cache_control=IMMUTABLE_CACHE
 
 def upload_pack(pack, bucket, key, endpoint, *, cache_control=IMMUTABLE_CACHE,
                 chunk_mb=64, dry_run=False, tool=None):
-    """Validate a DEMPACK2 locally, then multipart-upload it to Cloudflare R2."""
+    """Validate a DEMPACK2 locally, then multipart-upload all part files to Cloudflare R2."""
+    pack = Path(pack)
     info = validate_pack(pack)
+    pairs = [(part_path(pack, p), part_path(key, p)) for p in range(info["parts"])]
     if tool is None:
         try:
             import boto3  # type: ignore
@@ -132,20 +154,27 @@ def upload_pack(pack, bucket, key, endpoint, *, cache_control=IMMUTABLE_CACHE,
                 multipart_chunksize=chunk_mb * 1024 * 1024,
                 max_concurrency=8,
             )
-            client.upload_file(
-                str(pack), bucket, key,
-                ExtraArgs={
-                    "ContentType": "application/octet-stream",
-                    "CacheControl": cache_control,
-                },
-                Config=cfg,
-            )
-            return info, ["boto3.upload_file", f"s3://{bucket}/{key}"]
-    cmd = upload_command(pack, bucket, key, endpoint, cache_control=cache_control,
-                         chunk_mb=chunk_mb, tool=tool)
+            uploaded = []
+            for p_pack, p_key in pairs:
+                client.upload_file(
+                    str(p_pack), bucket, p_key,
+                    ExtraArgs={
+                        "ContentType": "application/octet-stream",
+                        "CacheControl": cache_control,
+                    },
+                    Config=cfg,
+                )
+                uploaded.append(f"s3://{bucket}/{p_key}")
+            return info, ["boto3.upload_file", *uploaded]
+    cmds = [
+        upload_command(p_pack, bucket, p_key, endpoint, cache_control=cache_control,
+                       chunk_mb=chunk_mb, tool=tool)
+        for p_pack, p_key in pairs
+    ]
     if not dry_run:
-        subprocess.run(cmd, check=True)
-    return info, cmd
+        for cmd in cmds:
+            subprocess.run(cmd, check=True)
+    return info, (cmds[0] if len(cmds) == 1 else cmds)
 
 
 def verify_remote(url, *, origin=None, timeout=30):
@@ -164,10 +193,15 @@ def verify_remote(url, *, origin=None, timeout=30):
         raise ValueError("short DEMPACK2 header response")
     (magic, lo, hi, pitch, gutter, flags, page_size, pages, runs,
      leaves, data, length, count, unique, _) = HEADER.unpack_from(buf, 0)
-    if magic != b"DEMPACK2" or pitch != 256 or gutter != 2 or flags != 0:
+    if magic != b"DEMPACK2" or pitch != 256 or gutter != 2 or flags not in (0, 1):
         raise ValueError("invalid DEMPACK2 header")
-    if leaves != HEADER.size + 32 * pages or data != leaves + 36 * runs:
-        raise ValueError("inconsistent DEMPACK2 directory offsets")
+    root_end = HEADER.size + 32 * pages
+    if flags == 0:
+        if leaves != root_end or data != leaves + 36 * runs:
+            raise ValueError("inconsistent DEMPACK2 directory offsets")
+    else:
+        if leaves < root_end + 16 or (leaves - root_end) % 8 != 0 or data != leaves + 36 * runs:
+            raise ValueError("inconsistent split DEMPACK2 directory offsets")
 
     if origin:
         acao = resp_headers.get("access-control-allow-origin", "")
@@ -182,13 +216,25 @@ def verify_remote(url, *, origin=None, timeout=30):
         r2 = urllib.request.Request(url, headers={"Range": f"bytes=0-{leaves - 1}"})
         with urllib.request.urlopen(r2, timeout=timeout) as resp:
             buf = resp.read()
+    parts = []
+    if flags == 1:
+        (part_count,) = struct.unpack_from("<Q", buf, root_end)
+        if not (1 <= part_count <= 65535 and leaves == root_end + 8 + 8 * part_count):
+            raise ValueError("invalid split DEMPACK2 cut table")
+        parts = list(struct.unpack_from(f"<{part_count}Q", buf, root_end + 8))
     first, stop, run_offset, run_count, page_key = struct.unpack_from("<IIII16s", buf, HEADER.size)
     leaf_start = leaves + run_offset * 36
     leaf_len = run_count * 36
-    if len(buf) >= leaf_start + leaf_len:
+    p_idx, p_base = part_of(parts, leaf_start)
+    if p_idx == 0 and len(buf) >= leaf_start + leaf_len:
         leaf = buf[leaf_start:leaf_start + leaf_len]
     else:
-        r3 = urllib.request.Request(url, headers={"Range": f"bytes={leaf_start}-{leaf_start + leaf_len - 1}"})
+        leaf_url = part_path(url, p_idx)
+        local_start = leaf_start - p_base
+        r3 = urllib.request.Request(
+            leaf_url,
+            headers={"Range": f"bytes={local_start}-{local_start + leaf_len - 1}"},
+        )
         with urllib.request.urlopen(r3, timeout=timeout) as resp:
             if resp.status not in (200, 206):
                 raise ValueError(f"leaf fetch failed with HTTP {resp.status}")
@@ -205,6 +251,7 @@ def verify_remote(url, *, origin=None, timeout=30):
         "count": count,
         "unique": unique,
         "size": data + length,
+        "parts": len(parts) + 1,
         "root_bytes": leaves,
         "one_rtt_open": leaves <= INITIAL_PROBE,
         "cache_control": resp_headers.get("cache-control"),

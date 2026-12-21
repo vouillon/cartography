@@ -43,6 +43,7 @@ type t = {
   mutable descriptors : blob Int_tbl.t;
   worker : Js.Unsafe.any;
   url : string;
+  parts : float array;
   store : Store.t option;
   whole : bool;
   tiles : tile array;
@@ -132,21 +133,27 @@ let load url =
         let length = Int64.to_float (String.get_int64_le h 40) in
         let size = data +. length in
         let count = u32_le h 48 and unique = u32_le h 52 in
+        let root_end = 64. +. (32. *. pages) in
+        let root_ok =
+          (flags = 0 && root =. root_end)
+          || flags = 1
+             && root >=. root_end +. 16.
+             && Float.rem (root -. root_end) 8. =. 0.
+        in
         let valid =
           String.starts_with ~prefix:"DEMPACK2" h
           && min_z <= max_z && max_z <= 15 && pitch = 256 && gutter = 2
-          && flags = 0 && page_size > 0 && pages >=. 1. && runs >=. pages
-          && count >=. runs
+          && (flags = 0 || flags = 1)
+          && page_size > 0 && pages >=. 1. && runs >=. pages && count >=. runs
           && runs >. (pages -. 1.) *. float page_size
           && runs <=. pages *. float page_size
-          && unique <=. runs
-          && root =. 64. +. (32. *. pages)
+          && unique <=. runs && root_ok
           && data =. root +. (36. *. runs)
           && length >=. 20. *. unique
           && length <=. 524287. *. unique
         in
         if not valid then reject_msg "invalid DEM header"
-        else if whole || got =. size then Promise.resolve buf
+        else if flags = 0 && (whole || got =. size) then Promise.resolve buf
         else if got >=. root then
           match slice_checked buf ~offset:0. ~len:(int_of_float root) with
           | Some prefix -> Promise.resolve prefix
@@ -163,24 +170,27 @@ let blob v =
 let tile v =
   { z = int v "z"; x = int v "x"; y = int v "y"; index = int v "index" }
 
-let page_request worker dead store url msg =
+let page_request worker dead store url parts msg =
   let b = blob msg in
-  let last = b.offset +. float b.len -. 1. in
+  let part, part_base = Parts.of_offset parts b.offset in
+  let part_url = Parts.part_url url part in
+  let local_off = b.offset -. part_base in
+  let local_last = local_off +. float b.len -. 1. in
   let page = ("page", field msg "page") in
   let missing () = if not !dead then post worker [| page |] [||] in
   let read =
     match store with
     | None ->
-        range url b.offset last
+        range part_url local_off local_last
         |> Promise.map (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
-            if whole then slice_checked buf ~offset:b.offset ~len:b.len
+            if whole then slice_checked buf ~offset:local_off ~len:b.len
             else if buf##.byteLength = b.len then Some buf
             else None)
     | Some s ->
         let fetch () =
           fst
-            (Store.fetch s ~url ~first:b.offset ~last
-               [ (b.key, b.offset, b.len) ])
+            (Store.fetch s ~url:part_url ~first:local_off ~last:local_last
+               [ (b.key, local_off, b.len) ])
           |> Promise.map (fun (r : Store.fetched) -> snd (List.hd r.chunks))
         in
         if not (Store.has s b.key) then fetch ()
@@ -341,6 +351,7 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
         let waiting = Int_tbl.create 4 in
         let inflight = Int_tbl.create 16 in
         let dead = ref false in
+        let parts_ref = ref [||] in
         let fail reason =
           if not !dead then (
             dead := true;
@@ -362,7 +373,7 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
             let msg = field ev "data" in
             let error = field msg "error" in
             if not (Js.Unsafe.equals (field msg "page") Js.null) then
-              page_request worker dead store url msg
+              page_request worker dead store url !parts_ref msg
             else if not (Js.Unsafe.equals (field msg "query") Js.null) then
               let id = int msg "query" in
               match Int_tbl.find_opt waiting id with
@@ -394,6 +405,13 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
             else begin
               let tiles = Array.map tile (Js.to_array (field msg "tiles")) in
               let blobs = Array.map blob (Js.to_array (field msg "blobs")) in
+              let parts =
+                let raw = field msg "parts" in
+                if Js.Unsafe.equals raw Js.null || Js.Unsafe.equals raw Js.undefined
+                then [||]
+                else Array.map Js.float_of_number (Js.to_array raw)
+              in
+              parts_ref := parts;
               let paged = Js.strict_equals (field msg "paged") Js._true in
               let whole = Js.to_bool (field msg "whole") in
               let registered = String_tbl.create 64 in
@@ -429,6 +447,7 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
                   worker;
                   store;
                   url;
+                  parts;
                   whole;
                   tiles;
                   levels = (int msg "min", int msg "max");
@@ -522,21 +541,31 @@ let request t ~retain ~wanted indices =
       else fail_tile i
     in
     let fetch (r : (int * blob) Chunk_policy.range) =
+      let part, part_base = Parts.of_offset t.parts r.first in
+      let part_url = Parts.part_url t.url part in
+      let local_first = r.first -. part_base
+      and local_last = r.last -. part_base in
       let result =
         match t.store with
         | Some s ->
             let items =
-              List.map (fun (_, b) -> (b.key, b.offset, b.len)) r.items
+              List.map
+                (fun (_, b) -> (b.key, b.offset -. part_base, b.len))
+                r.items
             in
-            fst (Store.fetch s ~url:t.url ~first:r.first ~last:r.last items)
+            fst
+              (Store.fetch s ~url:part_url ~first:local_first ~last:local_last
+                 items)
             |> Promise.map (fun (res : Store.fetched) ->
                 List.map snd res.chunks)
         | None ->
-            range t.url r.first r.last
+            range part_url local_first local_last
             |> Promise.map (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
                 List.map
                   (fun (_, b) ->
-                    let offset = b.offset -. if whole then 0. else r.first in
+                    let offset =
+                      b.offset -. if whole then part_base else r.first
+                    in
                     slice_checked buf ~offset ~len:b.len)
                   r.items)
       in
@@ -558,7 +587,7 @@ let request t ~retain ~wanted indices =
     in
     let network items =
       List.map (fun ((_, b) as item) -> (b.offset, b.len, item)) items
-      |> Chunk_policy.coalesce ~max_length:1048576 ~max_gap:0
+      |> Chunk_policy.coalesce ~parts:t.parts ~max_length:1048576 ~max_gap:0
       |> List.iter fetch
     in
     if t.whole then List.iter (fun (i, b) -> deliver i b None) valid
@@ -585,7 +614,29 @@ let request t ~retain ~wanted indices =
   end
 
 let region t ~halo (frame : Map_pack.frame) (bounds : Map_chunk.box) =
-  if t.whole then Promise.resolve (t.url, [], [])
+  let group_by_part blobs pages =
+    if Array.length t.parts = 0 then [ (t.url, blobs, pages) ]
+    else
+      let tbl = Int_tbl.create 8 in
+      let add is_page (key, offset, len) =
+        let p, base = Parts.of_offset t.parts offset in
+        let it = (key, offset -. base, len) in
+        let bs, ps =
+          match Int_tbl.find_opt tbl p with Some x -> x | None -> ([], [])
+        in
+        Int_tbl.replace tbl p
+          (if is_page then (bs, it :: ps) else (it :: bs, ps))
+      in
+      List.iter (add false) blobs;
+      List.iter (add true) pages;
+      Int_tbl.fold
+        (fun p (bs, ps) acc ->
+          (p, (Parts.part_url t.url p, List.rev bs, List.rev ps)) :: acc)
+        tbl []
+      |> List.sort (fun (a, _) (b, _) -> Int.compare a b)
+      |> List.map snd
+  in
+  if t.whole then Promise.resolve [ (t.url, [], []) ]
   else
     let world = 2. *. Float.pi *. Mercator.radius in
     let left = 0.5 +. ((frame.origin_x +. bounds.min_x) /. world)
@@ -607,9 +658,9 @@ let region t ~halo (frame : Map_pack.frame) (bounds : Map_chunk.box) =
       let item b = (b.key, b.offset, b.len) in
       query t ~region:true ~halo boxes
       |> Promise.map (fun (_, blobs, pages) ->
-          ( t.url,
-            Array.to_list (Array.map (fun (_, b) -> item b) blobs),
-            Array.to_list (Array.map item pages) ))
+          group_by_part
+            (Array.to_list (Array.map (fun (_, b) -> item b) blobs))
+            (Array.to_list (Array.map item pages)))
     else
       let hits = Array.make (count t) false in
       Array.iter
@@ -632,4 +683,4 @@ let region t ~halo (frame : Map_pack.frame) (bounds : Map_chunk.box) =
             else None)
           (List.init (count t) Fun.id)
       in
-      Promise.resolve (t.url, items, [])
+      Promise.resolve (group_by_part items [])

@@ -603,4 +603,5 @@ let render_chunks_cmd =
       $ join_lines $ labels $ label_kb $ format_v3 $ check_fills $ work $ memory
       $ domains $ no_pois $ poi_label_kb $ drop_intermediate)
 
-let cmds = [ render_chunks_cmd; Map_sizes_cmd.cmd; Map_sizes_cmd.index_cmd ]
+let cmds =
+  [ render_chunks_cmd; Map_sizes_cmd.cmd; Map_sizes_cmd.index_cmd; Map_sizes_cmd.split_cmd ]

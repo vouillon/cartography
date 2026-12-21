@@ -323,3 +323,4 @@ let region t frame bounds =
   in
   Promise.all
     (List.map (fun p -> Dem_source.region p.source ~halo frame bounds) t.packs)
+  |> Promise.map List.concat
