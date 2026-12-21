@@ -87,6 +87,10 @@ type candidate = {
           if any ([text] may be [""]; of several lines, {!wrap}), centred below
           it ({!icon_gap} between them); its boxes ({!poi_boxes}): the icon's
           and the text's, each with the padding. *)
+  corners : int array;
+      (** Line labels whose path was smoothed ({!Line_smooth}): the indices in
+          [xs] of the original vertices, the only ones where the path is taken
+          to turn, so that the curves do not hide labels. [[||]]: all. *)
   xs : float array;  (** Frame coordinates: the anchor, or the path. *)
   ys : float array;
 }

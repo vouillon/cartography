@@ -7,7 +7,8 @@
    and sends back the labels placed at the step asked for. The page keeps the text
    atlas, the items and the drawing. See web/README.md, "Label placement in a worker".
 
-   Protocol (page -> worker): init {manifest, url, dpr, ah, port, fail}; view {key?,
+   Protocol (page -> worker): init {manifest, url, dpr, ah, port, fail,
+   smoothTier}; view {key?,
    recs?, keys?, stored?, pagesOk, mapOk, zoom, dpr, ah}; ping. Worker -> page: ready
    {urls}; inited; result {gen, key, base, k, placed, own, meta, texts, xy, dropped,
    counts, stats}; pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
@@ -340,6 +341,7 @@ type img_item = (int * string) * int * float * int * int
 
 type st = {
   m : Map_manifest.t;
+  smooth_tier : int;  (** As Label_layer's. *)
   styles : Map_labels.style array;
   pen_paths : Js.Unsafe.any option array;
   data_url : string;
@@ -965,6 +967,7 @@ and decode st ~pass i (ch : Map_labels.t) =
       offset = 0.;
       shield = false;
       icon = 0.;
+      corners = [||];
       xs = [||];
       ys = [||];
     }
@@ -985,6 +988,10 @@ and decode st ~pass i (ch : Map_labels.t) =
         let ys =
           Array.init np (fun k ->
               ch.origin_y +. ch.points.{(2 * (l.point_first + k)) + 1})
+        in
+        let xs, ys, corners =
+          if line && ch.tier = st.smooth_tier then Line_smooth.path xs ys
+          else (xs, ys, [||])
         in
         let icon =
           match Map_manifest.class_icon m l.cls with
@@ -1014,6 +1021,7 @@ and decode st ~pass i (ch : Map_labels.t) =
             offset = s.offset_px;
             shield = Option.is_some s.shield;
             icon;
+            corners;
             xs;
             ys;
           };
@@ -1825,6 +1833,7 @@ let on_init (d : Js.Unsafe.any) =
   let st =
     {
       m;
+      smooth_tier = to_int (field d "smoothTier");
       styles = m.label_classes;
       pen_paths = Array.make (Array.length m.extras.icons) None;
       data_url = to_string (field d "url");

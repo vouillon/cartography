@@ -186,6 +186,7 @@ let read t e =
             | Some s -> Option.is_some s.shield
             | None -> false);
           icon = g 13;
+          corners = [||];
           xs;
           ys;
         }
@@ -553,8 +554,8 @@ let prestart ~js ~fail =
              p.early_error <- Some (message ev)));
       Some p
 
-let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
-    ~on_change ~on_width ~on_urls () =
+let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
+    ~data_url ?store ~js ~fail ~on_change ~on_width ~on_urls () =
   let pre = match pre with Some p -> Some p | None -> prestart ~js ~fail in
   let t =
     {
@@ -653,6 +654,7 @@ let create ?pre ?hold ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail
         ("url", str (absolute data_url));
         ("dpr", num 1.);
         ("ah", inj 1024);
+        ("smoothTier", inj smooth_tier);
         ("port", match port with Some p -> p | None -> inj Js.null);
         ("verify", inj (Js.bool verify));
         ("fail", match fail with Some f -> str f | None -> inj Js.null);

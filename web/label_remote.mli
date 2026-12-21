@@ -55,6 +55,7 @@ val discard_pre : pre -> unit
 val create :
   ?pre:pre ->
   ?hold:float ->
+  ?smooth_tier:int ->
   manifest:Typed_array.arrayBuffer Js.t ->
   Map_manifest.t ->
   data_url:string ->

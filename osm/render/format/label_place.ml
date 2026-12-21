@@ -14,6 +14,7 @@ type candidate = {
   offset : float;
   shield : bool;
   icon : float;
+  corners : int array;
   xs : float array;
   ys : float array;
 }
@@ -110,7 +111,12 @@ type geom = { cum : float array; turn_d : float array; turn_a : float array }
 
 let geom c =
   let cum = cumulative c.xs c.ys in
-  let turn_d, turn_a = turns_arrays cum c.xs c.ys in
+  let turn_d, turn_a =
+    if Array.length c.corners = 0 then turns_arrays cum c.xs c.ys
+    else
+      let at a = Array.map (fun i -> a.(i)) c.corners in
+      turns_arrays (at cum) (at c.xs) (at c.ys)
+  in
   { cum; turn_d; turn_a }
 
 (* ---- The collision grid ---- *)

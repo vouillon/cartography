@@ -90,9 +90,15 @@
 
 type t
 
-val create : ?atlas_rows:int -> Gl.ctx -> Map_format.Map_manifest.t -> t
+val create :
+  ?atlas_rows:int ->
+  ?smooth_tier:int ->
+  Gl.ctx ->
+  Map_format.Map_manifest.t ->
+  t
 (** [atlas_rows]: the atlas's height, instead of 1024 or 2048 (tests of a full
-    atlas).
+    atlas). [smooth_tier]: the tier whose lines are drawn as curves
+    ({!Chunk_renderer.smooth_tier}), which its line labels follow.
     @raise Invalid_argument with more than 512 label classes. *)
 
 val update :

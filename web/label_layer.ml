@@ -229,6 +229,9 @@ and frame = {
 type t = {
   gl : Gl.ctx;
   manifest : Map_manifest.t;
+  smooth_tier : int;
+      (** The tier whose lines are drawn as curves, which line labels follow;
+          -1: none. *)
   styles : Map_labels.style array;
   atlas_styles : Map_labels.style array;
   atlas : Text_atlas.t;
@@ -402,7 +405,7 @@ let contour_style : Map_labels.style =
     shield = None;
   }
 
-let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
+let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
   let styles = m.label_classes in
   if Array.length styles > max_classes then
     invalid_arg
@@ -471,6 +474,7 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
   {
     gl;
     manifest = m;
+    smooth_tier;
     styles;
     atlas_styles;
     atlas =
@@ -653,6 +657,10 @@ let decode t ~pass i (ch : Map_labels.t) =
           Array.init n (fun k ->
               ch.origin_y +. ch.points.{(2 * (l.point_first + k)) + 1})
         in
+        let xs, ys, corners =
+          if line && ch.tier = t.smooth_tier then Line_smooth.path xs ys
+          else (xs, ys, [||])
+        in
         let icon =
           match Map_manifest.class_icon m l.cls with
           | -1 -> 0.
@@ -680,6 +688,7 @@ let decode t ~pass i (ch : Map_labels.t) =
             offset = s.offset_px;
             shield = Option.is_some s.shield;
             icon;
+            corners;
             xs;
             ys;
           }

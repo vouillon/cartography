@@ -36,6 +36,7 @@ let cand ?(priority = 0) ?(osm_type = 0) ?(piece = 0) ?(cls = 0) ?(line = false)
     icon;
     offset;
     shield;
+    corners = [||];
     xs = Array.of_list xs;
     ys = Array.of_list ys;
   }
@@ -2053,7 +2054,123 @@ let test_tier_paths () =
     (points { last with Osm_render.Tiers.tolerance_px = 0.5 } = 2)
     ""
 
+(* The curves of the lines drawn: points given by the decoder (tricodec.wasm,
+   td_smooth_line, four decimals). *)
+let test_smooth () =
+  let split a =
+    let n = Array.length a / 2 in
+    (Array.init n (fun i -> a.(2 * i)), Array.init n (fun i -> a.((2 * i) + 1)))
+  in
+  let same name src expected =
+    let xs, ys = split src and ex, ey = split expected in
+    let sx, sy, corners = Line_smooth.path xs ys in
+    let close = Array.for_all2 (fun a b -> Float.abs (a -. b) < 1e-3) in
+    check name
+      (Array.length sx = Array.length ex
+      && close sx ex && close sy ey
+      && (corners = [||]
+         || Array.map (fun i -> sx.(i)) corners = xs
+            && Array.map (fun i -> sy.(i)) corners = ys))
+      (Printf.sprintf "%d points" (Array.length sx))
+  in
+  same "smoothed bends"
+    [| 0.; 0.; 10.; 0.; 25.; 6.; 40.; 20.; 60.; 24. |]
+    [|
+      0.;
+      0.;
+      4.8513;
+      -0.3897;
+      7.3699;
+      -0.341;
+      10.;
+      0.;
+      13.607;
+      0.8862;
+      17.4391;
+      2.2028;
+      21.3017;
+      3.9179;
+      25.;
+      6.;
+      28.9156;
+      8.8708;
+      32.6892;
+      12.2809;
+      40.;
+      20.;
+      60.;
+      24.;
+    |];
+  same "smoothed loop"
+    [| 0.; 0.; 10.; 2.; 10.; 20.; -10.; 20.; -10.; 2.; 0.; 0. |]
+    [|
+      0.;
+      0.;
+      2.5;
+      0.1719;
+      5.;
+      0.625;
+      7.5;
+      1.2656;
+      10.;
+      2.;
+      10.;
+      20.;
+      -10.;
+      20.;
+      -10.;
+      2.;
+      -7.5;
+      1.2656;
+      -5.;
+      0.625;
+      -2.5;
+      0.1719;
+      0.;
+      0.;
+    |];
+  same "smoothed up to a corner"
+    [| 0.; 0.; 30.; 2.; 60.; 10.; 60.; 40. |]
+    [|
+      0.;
+      0.;
+      15.0445;
+      0.4539;
+      22.5389;
+      1.0221;
+      30.;
+      2.;
+      37.5402;
+      3.5065;
+      45.0459;
+      5.436;
+      60.;
+      10.;
+      60.;
+      40.;
+    |];
+  (* Bends of 25 degrees left and right, 50 in all, under a text allowed 50.1:
+     the curve overshoots, yet the label must stay. *)
+  let xs = [| 0.; 20.; 26.04; 46.04 |] and ys = [| 0.; 0.; 2.816; 2.816 |] in
+  let placed corners xs ys =
+    let c =
+      cand ~id:1 ~line:true ~width:100. ~max_angle:25.05 (Array.to_list xs)
+        (Array.to_list ys)
+    in
+    Array.length (P.place ~ppu:3. [| { c with P.corners } |])
+  in
+  let sx, sy, corners = Line_smooth.path xs ys in
+  let a = placed [||] xs ys
+  and b = placed [||] sx sy
+  and c = placed corners sx sy in
+  check "smoothing hides no label"
+    (Array.length sx > 4 && a = 1 && b = 0 && c = 1)
+    (Printf.sprintf "%d points, placed %d %d %d" (Array.length sx) a b c);
+  let straight = [| 0.; 0.; 10.; 0.; 20.; 0. |] in
+  same "straight line unchanged" straight straight
+
 let () =
+  test_smooth ();
   test_tier_paths ();
   test_wrap ();
   test_poi_icon_fallback ();

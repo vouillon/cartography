@@ -1270,6 +1270,11 @@ let upload ?(routes = "") ?raw t ~index (c : Map_chunk.t) =
 let wasm t =
   match t.decoder with Wasm w -> Some w | Direct | Via_bytes -> None
 
+let smooth_tier t =
+  match (t.smoothing, t.decoder) with
+  | Some s, Wasm _ -> Some s.smooth_tier
+  | _ -> None
+
 let masks t = (t.manifest.buckets, t.dashed, t.has_offset, t.smoothing)
 
 let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =

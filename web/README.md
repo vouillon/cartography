@@ -74,7 +74,9 @@ the tunnel footway class. The separate steps layer keeps its original shape. Smo
 stops at the ends of independently stored lines.
 
 Railways, trams, subways, rivers, streams and running track lines also use
-the smoother. Rail ties and intermittent waterway dashes follow the curves.
+the smoother. Rail ties and intermittent waterway dashes follow the curves. So
+do street and river names: `Line_smooth` applies the same interpolation to their
+paths, in the page and in the label worker.
 Filled areas, including track polygons and riverbanks, retain their original
 geometry so that their outlines and fills stay aligned.
 

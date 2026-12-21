@@ -3049,6 +3049,7 @@ let start_map hud url buf ~fetch_ms ~routing =
         let ll =
           Label_layer.create
             ?atlas_rows:(Option.bind (param "labelatlas") int_of_string_opt)
+            ?smooth_tier:(Chunk_renderer.smooth_tier renderer)
             gl m
         in
         if theme != Map_theme.General then Label_layer.set_theme ll theme;
@@ -3075,6 +3076,7 @@ let start_map hud url buf ~fetch_ms ~routing =
         Label_remote.create ?pre:!label_worker ~manifest:buf m ~data_url
           ?store:!Offline.store ~js:worker_js ~fail:(param "labelworkerfail")
           ?hold:(Option.bind (param "labelworkerhold") float_of_string_opt)
+          ?smooth_tier:(Chunk_renderer.smooth_tier renderer)
           ~on_change
           ~on_width:(Label_layer.seed_width ll)
           ~on_urls:Offline.add_shell_urls ()

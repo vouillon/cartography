@@ -122,6 +122,9 @@ val upload :
 val wasm : t -> Tri_wasm.t option
 (** The wasm decoder, with [Wasm]. *)
 
+val smooth_tier : t -> int option
+(** The tier whose roads, railways and rivers are drawn as curves, if any. *)
+
 val masks : t -> int * bool array * bool array * Tri_wasm.smoothing option
 (** [(buckets, dashed, has_offset, smoothing)] masks for configuring an
     off-thread [tricodec.wasm] decoder. *)
