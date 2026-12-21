@@ -149,6 +149,12 @@ python3 web/deploy.py --profile cloudflare --dry-run
 python3 web/deploy.py --profile cloudflare
 ```
 
+## Downloaded regions on the map
+
+Regions kept for offline use are tinted and outlined up to z8.5, fading out by z9.5
+(`region_overlay.ml`). A named region shows its boundary from `NAME.regions.json`, which
+the service worker keeps for offline reloads; other downloads show their box.
+
 ## Shaded relief and contours (regional prototype)
 
 Add `&dem=data/liechtenstein.dempack` to a chunked map URL. Repeat

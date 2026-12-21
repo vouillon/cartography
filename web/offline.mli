@@ -93,5 +93,6 @@ val install_regions :
     & cache drawer, keeps the hidden [#offline] panel and test hooks
     ([__map.regionPlan()], [__map.downloadRegion(name)], [__map.regions()]).
     Returns [(update_cta, toggle_drawer)] where [update_cta ()] refreshes the
-    floating region button for the current camera and [toggle_drawer ()] opens
-    or closes the Offline Maps drawer. *)
+    floating region button and the outlines of the downloaded regions
+    ({!Region_overlay}) for the current camera and [toggle_drawer ()] opens or
+    closes the Offline Maps drawer. *)

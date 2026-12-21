@@ -63,6 +63,23 @@
   }
   #map:active { cursor: grabbing; }
   #map.picking { cursor: crosshair; }
+  #region-overlay {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 1;
+  }
+  #region-overlay .fills { fill: var(--ui-accent); fill-rule: evenodd; opacity: 0.16; }
+  #region-overlay .lines {
+    fill: none;
+    stroke: var(--ui-accent);
+    stroke-width: 1.5px;
+    stroke-linejoin: round;
+    opacity: 0.85;
+  }
+  #region-overlay .lines path { vector-effect: non-scaling-stroke; }
   #location-overlay {
     position: fixed;
     inset: 0;
@@ -778,7 +795,7 @@
   const params = new URLSearchParams(location.search);
   if (params.get('hud') === '0') {
     document.head.insertAdjacentHTML('beforeend',
-      '<style>#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#region-cta,#offline-backdrop,#offline-drawer,#location-overlay,#map-toast{display:none!important}</style>');
+      '<style>#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#region-cta,#offline-backdrop,#offline-drawer,#region-overlay,#location-overlay,#map-toast{display:none!important}</style>');
   }
   const script = document.createElement('script');
   script.src = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';

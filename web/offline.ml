@@ -958,9 +958,15 @@ let fetch_regions ~(frame : Map_pack.frame) ~map_url =
   let url = Filename.remove_extension map_url ^ ".regions.json" in
   Fetch.fetch (Js.string url)
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
-      if Js.to_bool r##.ok then
+      if Js.to_bool r##.ok then begin
+        (* The outlines of the regions kept are needed offline too. *)
+        add_shell_urls
+          (inj
+             (Js.array
+                [| (Js.Unsafe.get r (Js.string "url") : Js.js_string Js.t) |]));
         (Js.Unsafe.meth_call r "json" [||] : Js.Unsafe.any Promise.t)
         |> Promise.map (fun raw -> try parse_regions ~frame raw with _ -> [])
+      end
       else Promise.resolve [])
   |> Promise.catch (fun _ -> Promise.resolve [])
 
@@ -1110,6 +1116,29 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
       let catalog : named_region list ref = ref [] in
       let saved : saved_region list ref = ref [] in
       let saved_names : unit String_tbl.t = String_tbl.create 16 in
+      let overlay = Region_overlay.create () in
+      (* The outline of a named region; the box downloaded for any other. *)
+      let show_saved () =
+        Region_overlay.set_regions overlay
+          (List.filter_map
+             (fun sr ->
+               match
+                 List.find_opt
+                   (fun (r : named_region) -> String.equal r.name sr.s_name)
+                   !catalog
+               with
+               | Some r -> Some r.rings
+               | None when Array.length sr.s_box = 4 ->
+                   let x k = Mercator.x_of_lon sr.s_box.(k) -. m.frame.origin_x
+                   and y k =
+                     Mercator.y_of_lat (clamp_lat sr.s_box.(k))
+                     -. m.frame.origin_y
+                   in
+                   Some [ [| (x 0, y 1); (x 2, y 1); (x 2, y 3); (x 0, y 3) |] ]
+               | None -> None)
+             !saved);
+        Region_overlay.update overlay cam
+      in
       let total_bytes = ref 0. and pinned_bytes = ref 0. in
       let active_dl : (string * string * (unit -> unit)) option ref =
         ref None
@@ -1360,6 +1389,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
               (fun (sr : saved_region) ->
                 String_tbl.replace saved_names sr.s_name ())
               rs;
+            show_saved ();
             refresh_cta ();
             refresh_drawer ())
       and start_region_download (r : named_region) =
@@ -1447,7 +1477,9 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
         (Promise.all
            [
              fetch_regions ~frame:m.frame ~map_url
-             |> Promise.map (fun rs -> catalog := rs);
+             |> Promise.map (fun rs ->
+                 catalog := rs;
+                 show_saved ());
              sync_stats ();
            ]
         |> Promise.map (fun _ ->
@@ -1533,4 +1565,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                               ("level", inj r.level);
                             |])
                         !catalog)))));
-      (refresh_cta, fun () -> set_drawer (not !drawer_open))
+      ( (fun () ->
+          refresh_cta ();
+          Region_overlay.update overlay cam),
+        fun () -> set_drawer (not !drawer_open) )
