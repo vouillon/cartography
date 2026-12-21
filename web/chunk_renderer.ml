@@ -259,6 +259,13 @@ type offset_slice = {
   s_orig_first : int;
 }
 
+type route_range = {
+  source_key : int;
+  start : int;
+  count : int;
+  bounds : Map_chunk.box;
+}
+
 type group = {
   point_first : int;
   point_count : int;
@@ -269,6 +276,7 @@ type group = {
   max_x : float;
   max_y : float;
   offset_slices : offset_slice list option;
+  route_ranges : route_range list;
 }
 
 type chunk = {
@@ -295,6 +303,7 @@ type chunk = {
       (** Compact RG32F texture holding closed offset rings wrapped with ghost
           neighbour vertices [P_prev, P_0 .. P_0, P_next], plus its width.
           [None] on chunks with no closed offset rings. *)
+  roads : Route_alignment.roads list;
   bytes : int;
 }
 
@@ -342,6 +351,9 @@ type t = {
       (** By key: the group has an offset stroke layer (none with offsets off).
       *)
   smoothing : Tri_wasm.smoothing option;
+  road_classes : bool array;
+  bike_key : int option;
+  hike_key : int option;
   contraflow : bool array;
       (** By key: the group is a one-way road allowing two-way cycling (bucket
           bit 8, confirmed by a matching non-contraflow arrows layer for
@@ -570,25 +582,33 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
          (mask_words (Array.length flat_runs)))
       0
   in
+  let road_class = function
+    | "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary"
+    | "primary_link" | "secondary" | "secondary_link" | "tertiary"
+    | "tertiary_link" | "minor" | "minor_private" | "minor_unpaved"
+    | "cyclestreet" | "living_street" | "pedestrian" | "service"
+    | "service_private" | "service_minor" | "tunnel_major" | "tunnel_minor"
+    | "footway" | "sidewalk" | "alpine_path" | "cycle_path" | "tunnel_footway"
+    | "cycleway" | "tunnel_cycleway" | "track" | "track_paved" | "tunnel_track"
+      ->
+        true
+    | name ->
+        String.ends_with ~suffix:"_lanes" name
+        || String.ends_with ~suffix:"_lane_right" name
+        || String.ends_with ~suffix:"_lane_left" name
+  in
+  let road_classes = Array.map road_class m.classes in
   let smoothing =
     if smooth && m.chunk_format = 3 then begin
-      let smooth_class = function
-        | "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary"
-        | "primary_link" | "secondary" | "secondary_link" | "tertiary"
-        | "tertiary_link" | "minor" | "minor_private" | "minor_unpaved"
-        | "cyclestreet" | "living_street" | "pedestrian" | "service"
-        | "service_private" | "service_minor" | "tunnel_major" | "tunnel_minor"
-        | "footway" | "sidewalk" | "alpine_path" | "cycle_path"
-        | "tunnel_footway" | "cycleway" | "tunnel_cycleway" | "track"
-        | "track_paved" | "tunnel_track" | "bicycle_route" | "hiking_route"
-        | "rail" | "rail_service" | "tram" | "subway" | "tunnel_rail" | "river"
-        | "river_intermittent" | "stream" | "stream_intermittent"
-        | "tunnel_water" | "running_track_line" ->
+      let smooth_class name =
+        road_class name
+        ||
+        match name with
+        | "bicycle_route" | "hiking_route" | "rail" | "rail_service" | "tram"
+        | "subway" | "tunnel_rail" | "river" | "river_intermittent" | "stream"
+        | "stream_intermittent" | "tunnel_water" | "running_track_line" ->
             true
-        | name ->
-            String.ends_with ~suffix:"_lanes" name
-            || String.ends_with ~suffix:"_lane_right" name
-            || String.ends_with ~suffix:"_lane_left" name
+        | _ -> false
       in
       let smooth_classes =
         Array.to_seqi m.classes
@@ -685,6 +705,15 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     dashed;
     has_offset;
     smoothing;
+    road_classes;
+    bike_key =
+      Option.map
+        (fun cls -> cls * m.buckets)
+        (Array.find_index (String.equal "bicycle_route") m.classes);
+    hike_key =
+      Option.map
+        (fun cls -> cls * m.buckets)
+        (Array.find_index (String.equal "hiking_route") m.classes);
     contraflow;
     dash_fit;
     dash_ms = 0.;
@@ -920,10 +949,80 @@ let groups_by_key t (xy : Map_pack.float32s)
             min_y = !min_y;
             max_x = !max_x;
             max_y = !max_y;
+            route_ranges = [];
             offset_slices;
           })
     gs;
   groups
+
+(* A marked route reuses the actual point ranges of its ways. Keep the
+   route layer's own paint, visibility and z order. Adjacent ranges in one
+   group share a distance shift and can be drawn in a single call. *)
+let add_route t groups get flags key first count =
+  (* A road group can cover much more of the chunk than its marked
+     sections. Cull those sections using the actual drawn points. *)
+  let min_x = ref infinity and min_y = ref infinity in
+  let max_x = ref neg_infinity and max_y = ref neg_infinity in
+  for i = first to first + count - 1 do
+    let x = get (2 * i) in
+    if not (Map_pack.is_break x) then begin
+      let y = get ((2 * i) + 1) in
+      if x <. !min_x then min_x := x;
+      if x >. !max_x then max_x := x;
+      if y <. !min_y then min_y := y;
+      if y >. !max_y then max_y := y
+    end
+  done;
+  let bounds =
+    { Map_chunk.min_x = !min_x; min_y = !min_y; max_x = !max_x; max_y = !max_y }
+  in
+  let add dest =
+    match dest with
+    | None -> ()
+    | Some dst ->
+        let g =
+          match groups.(dst) with
+          | None ->
+              {
+                point_first = first;
+                point_count = 0;
+                index_first = 0;
+                index_count = 0;
+                min_x = infinity;
+                min_y = infinity;
+                max_x = neg_infinity;
+                max_y = neg_infinity;
+                offset_slices = None;
+                route_ranges = [];
+              }
+          | Some g -> g
+        in
+        let route_ranges =
+          match g.route_ranges with
+          | r :: rest when r.source_key = key && r.start + r.count = first ->
+              {
+                r with
+                count = r.count + count;
+                bounds = Map_chunk.union r.bounds bounds;
+              }
+              :: rest
+          | ranges ->
+              { source_key = key; start = first; count; bounds } :: ranges
+        in
+        groups.(dst) <-
+          Some
+            {
+              g with
+              route_ranges;
+              point_count = g.point_count + count;
+              min_x = Float.min g.min_x bounds.min_x;
+              min_y = Float.min g.min_y bounds.min_y;
+              max_x = Float.max g.max_x bounds.max_x;
+              max_y = Float.max g.max_y bounds.max_y;
+            }
+  in
+  if flags land 1 <> 0 then add t.bike_key;
+  if flags land 2 <> 0 then add t.hike_key
 
 let run_mask (m : Map_manifest.t) (layers : Map_manifest.layer array)
     (runs : (int * int) array) has_elements (groups : group option array) =
@@ -968,10 +1067,17 @@ let no_shift = [||]
 
 (* The distances along the lines of the groups with a dashed layer, from the chunk's
    points: a texture (as wide as the points'), the shift of each group, the points. *)
-let distances t (xy : Map_pack.float32s) (groups : Map_chunk.group array) =
+let distances t ~routes (xy : Map_pack.float32s)
+    (groups : Map_chunk.group array) =
   let m = t.manifest in
   let dashed (g : Map_chunk.group) =
-    g.point_count > 0 && t.dashed.((g.cls * m.buckets) + g.bucket)
+    let rec hiking i =
+      i < g.feature_first + g.feature_count
+      && (Map_chunk_v3.route_flags routes i land 2 <> 0 || hiking (i + 1))
+    in
+    g.point_count > 0
+    && (t.dashed.((g.cls * m.buckets) + g.bucket)
+       || (String.length routes > 0 && hiking g.feature_first))
   in
   let n =
     Array.fold_left
@@ -1010,8 +1116,8 @@ let distances t (xy : Map_pack.float32s) (groups : Map_chunk.group array) =
   end
 
 let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
-    ~xy groups =
-  let distances, dist_shift, dist_points = distances t xy groups in
+    ~xy ~routes ~feat_point groups =
+  let distances, dist_shift, dist_points = distances t ~routes xy groups in
   let offset_tex, offset_points, slices_by_key = offset_rings t xy groups in
   if t.check_uploads then begin
     let t0 = now () in
@@ -1020,6 +1126,24 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
   end
   else t.last_check_ms <- 0.;
   let groups_arr = groups_by_key t xy slices_by_key groups in
+  if String.length routes > 0 then
+    Array.iter
+      (fun (g : Map_chunk.group) ->
+        let key = (g.cls * t.manifest.buckets) + g.bucket in
+        let last = g.feature_first + g.feature_count - 1 in
+        for i = g.feature_first to last do
+          let flags = Map_chunk_v3.route_flags routes i in
+          if flags <> 0 then begin
+            let first = Int32.to_int feat_point.{i} in
+            let stop =
+              if i = last then g.point_first + g.point_count
+              else Int32.to_int feat_point.{i + 1}
+            in
+            add_route t groups_arr (Bigarray.Array1.get xy) flags key first
+              (stop - first)
+          end
+        done)
+      groups;
   let has_elements = Option.is_some elements in
   let layered_mask =
     run_mask t.manifest t.manifest.layers t.layered_runs has_elements groups_arr
@@ -1035,6 +1159,7 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     width;
     elements;
     groups = groups_arr;
+    roads = [];
     layered_mask;
     flat_mask;
     distances;
@@ -1053,7 +1178,7 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
       + match elements with Some (_, _, s) -> s * indices | None -> 0);
   }
 
-let upload ?raw t ~index (c : Map_chunk.t) =
+let upload ?(routes = "") ?raw t ~index (c : Map_chunk.t) =
   let gl = t.gl in
   let n = Map_chunk.points c in
   let texture = Line_program.texture gl ~width c.points in
@@ -1098,7 +1223,7 @@ let upload ?raw t ~index (c : Map_chunk.t) =
   make t ~index ~tier:c.tier ~origin_x:c.origin_x ~origin_y:c.origin_y ~texture
     ~points:n ~elements
     ~indices:(3 * Map_chunk.triangle_count c)
-    ~xy:c.points c.groups
+    ~xy:c.points ~routes ~feat_point:c.feat_point c.groups
 
 let wasm t =
   match t.decoder with Wasm w -> Some w | Direct | Via_bytes -> None
@@ -1117,6 +1242,8 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
     int_of_float (Js.float_of_number (Typed_array.unsafe_get a i))
   in
   let get_f32 a i = Js.float_of_number (Typed_array.unsafe_get a i) in
+  let roads = ref [] and road_bytes = ref 0 in
+  let xy = Bigarray.array1_of_genarray (Typed_array.to_genarray d.points) in
   for k = 0 to d.group_count - 1 do
     let o = 9 * k in
     let cls = get_i32 d.groups o
@@ -1130,6 +1257,20 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
         (Container.Format_error
            (Printf.sprintf "chunk group (%d, %d) out of manifest range" cls
               bucket));
+    (* The decoder memory/worker buffer is reused after upload. Retain
+       only routable groups, and charge them against the chunk cache. *)
+    let source_first = get_i32 d.source_ranges (2 * k) in
+    if t.road_classes.(cls) && point_first <> source_first then begin
+      let source_count = get_i32 d.source_ranges ((2 * k) + 1) in
+      match
+        Route_alignment.roads xy ~source_first ~source_count ~first:point_first
+          ~count:point_count
+      with
+      | None -> ()
+      | Some r ->
+          roads := r :: !roads;
+          road_bytes := !road_bytes + Route_alignment.bytes r
+    end;
     let key = (cls * nbuckets) + bucket in
     if has_dist then begin
       let sf =
@@ -1167,8 +1308,19 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
           min_y = get_f32 d.group_boxes (bo + 1);
           max_x = get_f32 d.group_boxes (bo + 2);
           max_y = get_f32 d.group_boxes (bo + 3);
+          route_ranges = [];
           offset_slices;
         }
+  done;
+  for i = 0 to (d.route_ranges##.length / 4) - 1 do
+    let at = i * 4 in
+    let g = 9 * get_i32 d.route_ranges (at + 1) in
+    let key = (get_i32 d.groups g * nbuckets) + get_i32 d.groups (g + 1) in
+    add_route t groups_arr (get_f32 d.points)
+      (get_i32 d.route_ranges at)
+      key
+      (get_i32 d.route_ranges (at + 2))
+      (get_i32 d.route_ranges (at + 3))
   done;
   (* Upload all textures and index buffer straight from Wasm memory (row-padded
      for a single texSubImage2D call per texture). *)
@@ -1228,8 +1380,10 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
       distances;
       dist_shift;
       offset_tex;
+      roads = !roads;
       bytes =
-        (Line_program.texture_bytes ~width ~points:d.point_count
+        (!road_bytes
+        + Line_program.texture_bytes ~width ~points:d.point_count
         + (match distances with
           | Some (_, dw) ->
               Line_program.texture_bytes ~width:dw ~points:dist_points
@@ -2315,7 +2469,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                               match (offset, gr.offset_slices) with
                               | Some _, Some slices ->
                                   draw_offset_slices c cx cy key slices
-                              | _ ->
+                              | _ -> (
                                   begin_cov ();
                                   use `Line;
                                   Line_program.bind_points t.line
@@ -2340,20 +2494,34 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                       Line_program.bind_distances t.line
                                         ~texture ~width
                                   | _ -> ());
-                                  let dash =
-                                    match (dash, c.distances) with
-                                    | Some d, Some _ ->
-                                        Some (d, c.dist_shift.(key))
-                                    | _ -> None
+                                  let draw key first count =
+                                    let dash =
+                                      match (dash, c.distances) with
+                                      | Some d, Some _ ->
+                                          Some (d, c.dist_shift.(key))
+                                      | _ -> None
+                                    in
+                                    Line_program.draw t.line ~butt:(butt l)
+                                      ?arrows:(arrows l) ?arrow_shift
+                                      ~double_arrows:(double_arrows l) ?dash
+                                      ?offset ~depth:(seg_depth ()) ~first
+                                      ~count ~colour:(seg_colour ())
+                                      ~half_width:half;
+                                    incr calls;
+                                    segments := !segments + count - 1
                                   in
-                                  Line_program.draw t.line ~butt:(butt l)
-                                    ?arrows:(arrows l) ?arrow_shift
-                                    ~double_arrows:(double_arrows l) ?dash
-                                    ?offset ~depth:(seg_depth ())
-                                    ~first:gr.point_first ~count:gr.point_count
-                                    ~colour:(seg_colour ()) ~half_width:half;
-                                  incr calls;
-                                  segments := !segments + gr.point_count - 1)
+                                  match gr.route_ranges with
+                                  | [] -> draw key gr.point_first gr.point_count
+                                  | ranges ->
+                                      List.iter
+                                        (fun r ->
+                                          let b = r.bounds in
+                                          if
+                                            b.max_x >=. vx0 && b.min_x <=. vx1
+                                            && b.max_y >=. vy0
+                                            && b.min_y <=. vy1
+                                          then draw r.source_key r.start r.count)
+                                        ranges))
                           | _ -> ()
                           end
                         else begin
@@ -2510,6 +2678,13 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       draw_layers (fun l -> not (landcover l))
   | _ -> draw_layers (fun _ -> true));
   let lc = match labels with Some f -> f () | None -> 0 in
+  Overlay.align t.overlays (fun add ->
+      List.iter
+        (List.iter (fun c ->
+             if not (List.is_empty c.roads) then
+               add ~index:c.index ~origin_x:c.origin_x ~origin_y:c.origin_y
+                 c.roads))
+        passes);
   let oc, os =
     Overlay.draw t.overlays t.line ~cx:cam.cx ~cy:cam.cy ~ppu ~w ~h ~dpr:cam.dpr
   in

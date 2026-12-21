@@ -26,6 +26,7 @@ type head = {
 type t = {
   head : head;
   part_lens : int array;
+  routes : string;
   multi_parts : (int * int) array;
   anchors : int array;
   deltas : int array;
@@ -35,7 +36,7 @@ type t = {
 }
 
 let magic = "OSMCHUNK"
-let version = 4
+let version = 5
 let format = 3
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 let layout_code = function Raw -> 0 | Open -> 1 | Closed -> 2
@@ -58,7 +59,7 @@ let index_count h = Array.fold_left (fun n g -> n + g.index_count) 0 h.groups
    Geometry prefix: magic (8), version (u32), the chunk header (8 f64), the groups
    (uleb128 count, then per group: cls uleb128, bucket lor (layout lsl 4) in a byte,
    point_count, index_count, feature_count uleb128), the byte lengths of the six
-   sections (uleb128, in order), the six sections. Tail: the length of feat_info_rle
+   sections (uleb128, in order), the six sections. Version 5 adds a seventh section with two route bits per feature (low bits first). Tail: the length of feat_info_rle
    (uleb128), feat_info_rle, feat_id_delta (to the chunk's end). *)
 
 let header_len = 76
@@ -128,6 +129,29 @@ let check_groups groups =
       add ni g.index_count;
       add nf g.feature_count)
     groups
+
+(* Version 4 stays byte-identical where there are no marked lines. The
+   route bits refer to entire features, including all their clipped parts. *)
+let route_flags routes f =
+  if String.length routes = 0 then 0
+  else (Char.code routes.[f / 4] lsr (2 * (f mod 4))) land 3
+
+let check_routes head routes =
+  if String.length routes <> 0 then begin
+    let nf = features head in
+    if String.length routes <> (nf + 3) / 4 then fail "route flags: wrong size";
+    for f = nf to (4 * String.length routes) - 1 do
+      if route_flags routes f <> 0 then fail "route flags: nonzero padding"
+    done;
+    Array.iter
+      (fun g ->
+        if g.layout != Open || g.index_count <> 0 then
+          for f = g.feature_first to g.feature_first + g.feature_count - 1 do
+            if route_flags routes f <> 0 then
+              fail "route flags on non-line feature %d" f
+          done)
+      head.groups
+  end
 
 (* Per feature, its extra parts (§4.7.4), over [multi_parts.(0 .. mp_len - 1)]. *)
 let extra_parts_len multi_parts mp_len nf =
@@ -209,7 +233,8 @@ let check_geometry t =
   check_geometry_sub ~head:t.head ~part_lens:t.part_lens
     ~part_lens_len:(Array.length t.part_lens) ~multi_parts:t.multi_parts
     ~multi_parts_len:(Array.length t.multi_parts)
-    ~anchors_len:(Array.length t.anchors) ~deltas_len:(Array.length t.deltas)
+    ~anchors_len:(Array.length t.anchors) ~deltas_len:(Array.length t.deltas);
+  check_routes t.head t.routes
 
 let check_sub ~head ~part_lens ~part_lens_len ~multi_parts ~multi_parts_len
     ~anchors_len ~deltas_len ~feat_info ~feat_id ~nf =
@@ -231,11 +256,12 @@ let check t =
     ~part_lens_len:(Array.length t.part_lens) ~multi_parts:t.multi_parts
     ~multi_parts_len:(Array.length t.multi_parts)
     ~anchors_len:(Array.length t.anchors) ~deltas_len:(Array.length t.deltas)
-    ~feat_info:t.feat_info ~feat_id:t.feat_id ~nf
+    ~feat_info:t.feat_info ~feat_id:t.feat_id ~nf;
+  check_routes t.head t.routes
 
 (* ---- Writing ---- *)
 
-let to_bytes_sub ~encode_rice_zigzag ~head ~part_lens ~part_lens_len
+let to_bytes_sub ~encode_rice_zigzag ~routes ~head ~part_lens ~part_lens_len
     ~multi_parts ~multi_parts_len ~anchors ~anchors_len ~deltas ~deltas_len
     ~coded ~feat_info ~feat_id ~nf =
   check_sub ~head ~part_lens ~part_lens_len ~multi_parts ~multi_parts_len
@@ -243,7 +269,9 @@ let to_bytes_sub ~encode_rice_zigzag ~head ~part_lens ~part_lens_len
   let h = head in
   let b = Buffer.create 4096 in
   Buffer.add_string b magic;
-  Buffer.add_int32_le b (Int32.of_int version);
+  check_routes head routes;
+  Buffer.add_int32_le b
+    (Int32.of_int (if String.length routes = 0 then 4 else version));
   List.iter
     (fun v -> Buffer.add_int64_le b (Int64.bits_of_float v))
     [
@@ -274,6 +302,7 @@ let to_bytes_sub ~encode_rice_zigzag ~head ~part_lens ~part_lens_len
       coded.topology;
       coded.bits;
     ]
+    @ if String.length routes = 0 then [] else [ routes ]
   in
   List.iter (fun s -> Bp32.put_uleb_int b (String.length s)) sections;
   List.iter (Buffer.add_string b) sections;
@@ -283,9 +312,9 @@ let to_bytes_sub ~encode_rice_zigzag ~head ~part_lens ~part_lens_len
   Buffer.add_string b (Bp32.encode_deltas64_len feat_id nf);
   Buffer.to_bytes b
 
-let to_bytes_flat ~encode_rice_zigzag ~head ~part_lens ~part_lens_len ~mp_feat
-    ~mp_extra ~multi_parts_len ~anchors ~anchors_len ~deltas ~deltas_len ~coded
-    ~feat_info ~feat_id ~nf =
+let to_bytes_flat ~encode_rice_zigzag ~routes ~head ~part_lens ~part_lens_len
+    ~mp_feat ~mp_extra ~multi_parts_len ~anchors ~anchors_len ~deltas
+    ~deltas_len ~coded ~feat_info ~feat_id ~nf =
   check_header head;
   check_groups head.groups;
   let h_nf = features head in
@@ -314,7 +343,9 @@ let to_bytes_flat ~encode_rice_zigzag ~head ~part_lens ~part_lens_len ~mp_feat
   let h = head in
   let b = Buffer.create 4096 in
   Buffer.add_string b magic;
-  Buffer.add_int32_le b (Int32.of_int version);
+  check_routes head routes;
+  Buffer.add_int32_le b
+    (Int32.of_int (if String.length routes = 0 then 4 else version));
   List.iter
     (fun v -> Buffer.add_int64_le b (Int64.bits_of_float v))
     [
@@ -345,6 +376,7 @@ let to_bytes_flat ~encode_rice_zigzag ~head ~part_lens ~part_lens_len ~mp_feat
       coded.topology;
       coded.bits;
     ]
+    @ if String.length routes = 0 then [] else [ routes ]
   in
   List.iter (fun s -> Bp32.put_uleb_int b (String.length s)) sections;
   List.iter (Buffer.add_string b) sections;
@@ -357,7 +389,7 @@ let to_bytes_flat ~encode_rice_zigzag ~head ~part_lens ~part_lens_len ~mp_feat
 let to_bytes_with ~encode_rice_zigzag t =
   to_bytes_sub
     ~encode_rice_zigzag:(fun a _ -> encode_rice_zigzag a)
-    ~head:t.head ~part_lens:t.part_lens
+    ~routes:t.routes ~head:t.head ~part_lens:t.part_lens
     ~part_lens_len:(Array.length t.part_lens) ~multi_parts:t.multi_parts
     ~multi_parts_len:(Array.length t.multi_parts)
     ~anchors:t.anchors ~anchors_len:(Array.length t.anchors) ~deltas:t.deltas
@@ -396,11 +428,11 @@ let parse_prefix (src : Container.source) =
     fail "bad magic %S (expected %S)" (String.sub h 0 8) magic;
   let v = Int32.to_int (String.get_int32_le h 8) in
   if v = 2 || v = 3 then fail "chunk version %d: %s" v older;
-  if v <> version then
+  if v <> 4 && v <> version then
     fail "unsupported chunk version %d (expected %d)" v version;
   if src.length < header_len then
     fail "truncated chunk header (%d bytes)" src.length;
-  (* The tables: at most 10 bytes for the group count, then 41 per group and 60. *)
+  (* The tables: at most 10 bytes for the group count, then 41 per group and 70. *)
   let window =
     src.sub_string ~pos:12 ~len:(min (src.length - 12) (header_len - 12 + 10))
   in
@@ -411,7 +443,7 @@ let parse_prefix (src : Container.source) =
     fail "groups: %d for %d bytes" ng src.length;
   let start = 12 + !pos in
   let s =
-    src.sub_string ~pos:start ~len:(min (src.length - start) ((41 * ng) + 60))
+    src.sub_string ~pos:start ~len:(min (src.length - start) ((41 * ng) + 70))
   in
   let pos = ref 0 in
   let np = ref 0 and ni = ref 0 and nf = ref 0 in
@@ -462,6 +494,10 @@ let parse_prefix (src : Container.source) =
   in
   check_header head;
   check_groups groups;
+  let prefix_sections =
+    if v = 4 then prefix_sections
+    else Array.append prefix_sections [| "routes" |]
+  in
   let n = Array.length prefix_sections in
   let lengths = Array.make n 0 and offsets = Array.make n 0 in
   for i = 0 to n - 1 do
@@ -489,6 +525,8 @@ let parse_prefix (src : Container.source) =
   if over (!ni - len 4) 12 (len 5) then
     fail "%d indices for %d bytes of tri_bits and %d of tri_topology" !ni
       (len 5) (len 4);
+  if v = 5 && (nf = 0 || len 6 <> (nf + 3) / 4) then
+    fail "route flags: wrong size";
   { head; offsets; lengths; length = !at }
 
 let section src p i =
@@ -535,8 +573,10 @@ let geometry src p =
       let deltas =
         Rice32.decode_zigzag (section src p 3) ~count:(2 * (stored - nf))
       in
+      let routes = if Array.length p.lengths = 6 then "" else section src p 6 in
       {
         head;
+        routes;
         part_lens;
         multi_parts;
         anchors;
@@ -574,6 +614,7 @@ let sections (src : Container.source) =
   ]
   @ Array.to_list
       (Array.mapi (fun i name -> (name, section src p i)) prefix_sections)
+  @ (if Array.length p.lengths = 6 then [] else [ ("routes", section src p 6) ])
   @ [
       ("tail length", String.sub tail 0 n);
       ("feat_info_rle", info);
@@ -778,6 +819,7 @@ let of_chunk ~quantum (c : Map_chunk.t) =
       head =
         { tier = c.tier; origin_x = ox; origin_y = oy; box; quantum; groups };
       part_lens = Ints.contents part_lens;
+      routes = "";
       multi_parts =
         Array.init
           (Array.length multi / 2)

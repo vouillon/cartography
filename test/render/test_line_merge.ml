@@ -222,6 +222,15 @@ let test_runs () =
   let show l =
     String.concat " " (List.map (fun (a, b) -> Printf.sprintf "%d-%d" a b) l)
   in
+  let marked =
+    LM.split_routes
+      (fun id -> id mod 4)
+      [| 4; 2; 6; 10; 3; 1; 5; 8 |]
+      [ (0, 2); (3, 7) ]
+  in
+  check "route runs: keep cuts, split on either bit, retain shared ways"
+    (marked = [ (0, 0); (1, 2); (3, 3); (4, 4); (5, 6); (7, 7) ])
+    (show marked);
   let runs e = LM.runs ~max_extent:(e *. m) lons lats starts in
   check "runs: infinity: one run"
     (LM.runs ~max_extent:infinity lons lats starts = [ (0, 5) ])

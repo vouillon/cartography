@@ -144,6 +144,14 @@ let snapped_for t slot (p : point) =
           }
     else None
 
+let marker_position t slot (p : point) =
+  match Overlay.endpoint t.route_layer slot with
+  | Some xy -> xy
+  | None -> (
+      match snapped_for t slot p with
+      | Some s -> (s.x, s.y)
+      | None -> (p.qx, p.qy))
+
 let update_markers t =
   let set i x y =
     Typed_array.set t.markers (2 * i) (Js.number_of_float x);
@@ -154,11 +162,7 @@ let update_markers t =
     (fun slot p ->
       Option.iter
         (fun (p : point) ->
-          let x, y =
-            match snapped_for t slot p with
-            | Some s -> (s.x, s.y)
-            | None -> (p.qx, p.qy)
-          in
+          let x, y = marker_position t slot p in
           set (3 * slot) x y;
           set ((3 * slot) + 1) x y;
           set ((3 * slot) + 2) Map_pack.break Map_pack.break;
@@ -220,7 +224,10 @@ let update_route t =
           true
       | _ -> false
     in
-    let n = Overlay.set_route t.overlays t.route_layer pts ~points:n ~smooth in
+    let n =
+      Overlay.set_route t.overlays t.route_layer pts ~points:n ~smooth
+        ~on_align:(fun () -> update_markers t)
+    in
     Overlay.set_batches t.route_layer
       [
         {
@@ -585,11 +592,7 @@ let marker_at t cam (px, py) =
     match t.points.(slot) with
     | None -> false
     | Some p ->
-        let x, y =
-          match snapped_for t slot p with
-          | Some s -> (s.x, s.y)
-          | None -> (p.qx, p.qy)
-        in
+        let x, y = marker_position t slot p in
         let sx, sy = Camera.to_screen cam (x, y) in
         Float.hypot (sx -. px) (sy -. py) <=. marker_radius +. 6.
   in
@@ -728,6 +731,7 @@ let state t =
          ("cost", jfloat (Routing.cost r));
          ("lengthDm", jfloat (Routing.length_dm r));
          ("points", jfloat (float (Routing.points r)));
+         ("alignedSegments", jfloat (float (Overlay.matched t.route_layer)));
          ("snapMs", jfloat t.snap_ms);
          ("routeMs", jfloat t.route_ms);
          ( "customizeMs",

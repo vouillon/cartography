@@ -1,5 +1,5 @@
 (** The Rust chunk decoder ([tricodec-rs], compiled to [data/tricodec.wasm],
-    interface version 4): from the chunk's bytes as fetched (format 3: its
+    interface version 5): from the chunk's bytes as fetched (format 3: its
     geometry prefix), produces renderer-ready unpacked points (row-padded for
     single-call texture upload), triangle indices, parsed group records, tight
     per-group bounding boxes, dashed polyline arc lengths, and wrapped closed
@@ -77,6 +77,9 @@ type decoded = {
   groups : Typed_array.int32Array Js.t;
       (** 9 ints per group: cls, bucket, layout, point_first, point_count,
           index_first, index_count, feature_first, feature_count. *)
+  source_ranges : Typed_array.int32Array Js.t;
+      (* pre-smoothing first, count per group *)
+  route_ranges : Typed_array.int32Array Js.t; (* flags, group, first, count *)
   group_boxes : Typed_array.float32Array Js.t;
       (** 4 floats per group: min_x, min_y, max_x, max_y. *)
   group_dist_shifts : Typed_array.int32Array Js.t;

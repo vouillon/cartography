@@ -54,6 +54,7 @@ const sections3 = (c) => {
   let nf = 0;
   for (let g = 0; g < ng; g++) { uleb(); at++; uleb(); uleb(); nf += uleb(); }
   const names = ['part_lens', 'multi_parts', 'pt_anchors_rice', 'pt_deltas_rice', 'tri_topology', 'tri_bits'];
+  if (b[8] === 5) names.push("routes");
   const lens = names.map(() => uleb());
   const s = {};
   names.forEach((n, i) => { s[n] = { offset: at, count: lens[i] }; at += lens[i]; });

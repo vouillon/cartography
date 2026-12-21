@@ -88,7 +88,7 @@ use crate::decode::scratch_len;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// Version of this interface.
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 /// Return code of [`td_decode_v3`] when the parsed chunk needs a larger reservation
 /// (call [`td_reserve`] using [`td_point_count`], [`td_index_count`], [`td_feature_count`]
@@ -112,6 +112,7 @@ static POINT_COUNT: AtomicU32 = AtomicU32::new(0);
 static INDEX_COUNT: AtomicU32 = AtomicU32::new(0);
 static INDEX_BYTES: AtomicU32 = AtomicU32::new(0);
 static FEATURE_COUNT: AtomicU32 = AtomicU32::new(0);
+static ROUTE_COUNT: AtomicU32 = AtomicU32::new(0);
 static GROUP_COUNT: AtomicU32 = AtomicU32::new(0);
 static PREFIX_LEN: AtomicU32 = AtomicU32::new(0);
 static TIER: AtomicU32 = AtomicU32::new(0);
@@ -201,12 +202,14 @@ struct Layout {
     walk: u64,
     stack: u64,
     groups: u64,
+    source_ranges: u64,
     group_boxes: u64,
     group_dist_shifts: u64,
     group_offset_ranges: u64,
     distances: u64,
     offset_points: u64,
     offset_slices: u64,
+    route_ranges: u64,
     end: u64,
     scratch: u64,
 }
@@ -232,13 +235,15 @@ fn layout(
     let walk = escm + round(4 * escm_len(max_points));
     let stack = walk + round(4 * scratch);
     let groups = stack + round(4 * scratch);
-    let group_boxes = groups + round(4 * gl);
+    let source_ranges = groups + round(4 * gl);
+    let group_boxes = source_ranges + round(8 * max_groups);
     let group_dist_shifts = group_boxes + round(16 * max_groups);
     let group_offset_ranges = group_dist_shifts + round(4 * max_groups);
     let distances = group_offset_ranges + round(8 * max_groups);
     let offset_points = distances + round(8 * (draw_points + ROW_PAD));
     let offset_slices = offset_points + round(8 * offset_points_cap(draw_points));
-    let end = offset_slices + round(16 * offset_slices_cap(max_points));
+    let route_ranges = offset_slices + round(16 * offset_slices_cap(max_points));
+    let end = route_ranges + round(16 * max_features);
     Layout {
         points,
         indices,
@@ -251,12 +256,14 @@ fn layout(
         walk,
         stack,
         groups,
+        source_ranges,
         group_boxes,
         group_dist_shifts,
         group_offset_ranges,
         distances,
         offset_points,
         offset_slices,
+        route_ranges,
         end,
         scratch,
     }
@@ -485,6 +492,15 @@ pub extern "C" fn td_groups() -> *const u32 {
     }
 }
 
+/// Original point ranges before smoothing (two u32 per group).
+#[unsafe(no_mangle)]
+pub extern "C" fn td_source_ranges() -> *const u32 {
+    match current_layout() {
+        Some((base, l)) => (base + l.source_ranges as usize) as *const u32,
+        None => core::ptr::null(),
+    }
+}
+
 /// Per-group tight bounding boxes (`4 * td_group_count()` `f32`s: min_x, min_y, max_x, max_y).
 #[unsafe(no_mangle)]
 pub extern "C" fn td_group_boxes() -> *const f32 {
@@ -611,7 +627,23 @@ pub extern "C" fn td_offset_slice_count() -> u32 {
     OFFSET_SLICE_COUNT.load(Ordering::Relaxed)
 }
 
+/// Four u32 per marked line: membership, group, first draw point, count.
+#[unsafe(no_mangle)]
+pub extern "C" fn td_route_ranges() -> *const u32 {
+    match current_layout() {
+        Some((base, l)) => (base + l.route_ranges as usize) as *const u32,
+        None => core::ptr::null(),
+    }
+}
+
+#[unsafe(no_mangle)]
+/// Number of four-word records in td_route_ranges().
+pub extern "C" fn td_route_count() -> u32 {
+    ROUTE_COUNT.load(Ordering::Relaxed)
+}
+
 fn clear_outputs() {
+    ROUTE_COUNT.store(0, Ordering::Relaxed);
     POINT_COUNT.store(0, Ordering::Relaxed);
     INDEX_COUNT.store(0, Ordering::Relaxed);
     INDEX_BYTES.store(0, Ordering::Relaxed);
@@ -730,12 +762,14 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
         walk,
         stack,
         groups,
+        source_ranges,
         group_boxes,
         group_dist_shifts,
         group_offset_ranges,
         distances,
         offset_points,
         offset_slices,
+        route_ranges,
     ) = unsafe {
         (
             core::slice::from_raw_parts(at(0) as *const u8, chunk_len),
@@ -759,6 +793,7 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
             core::slice::from_raw_parts_mut(at(l.walk) as *mut u32, l.scratch as usize),
             core::slice::from_raw_parts_mut(at(l.stack) as *mut u32, l.scratch as usize),
             core::slice::from_raw_parts_mut(at(l.groups) as *mut u32, gl),
+            core::slice::from_raw_parts_mut(at(l.source_ranges) as *mut u32, 2 * max_groups),
             core::slice::from_raw_parts_mut(at(l.group_boxes) as *mut f32, 4 * max_groups),
             core::slice::from_raw_parts_mut(at(l.group_dist_shifts) as *mut i32, max_groups),
             core::slice::from_raw_parts_mut(at(l.group_offset_ranges) as *mut u32, 2 * max_groups),
@@ -774,12 +809,16 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
                 at(l.offset_slices) as *mut u32,
                 4 * offset_slices_cap(max_points as u64) as usize,
             ),
+            core::slice::from_raw_parts_mut(at(l.route_ranges) as *mut u32, 4 * max_features),
         )
     };
     if input.len() < 12 {
         return Err(Error::Arg.code());
     }
-    let is_v3 = u32::from_le_bytes(input[8..12].try_into().unwrap()) == crate::chunk_v3::VERSION;
+    let is_v3 = matches!(
+        u32::from_le_bytes(input[8..12].try_into().unwrap()),
+        crate::chunk_v3::VERSION | crate::chunk_v3::ROUTE_VERSION
+    );
     if is_v3 {
         let chunk = crate::chunk_v3::ChunkV3::parse(input, groups).map_err(Error::code)?;
         if let Some((exp_pts, exp_feats)) = expect_v3 {
@@ -806,6 +845,7 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
         let ng = chunk.group_count();
         let mut smooth_counts = smooth.then(|| [0; crate::chunk_v3::MAX_GROUPS]);
         let mut aux = crate::chunk_v3::PointsAux {
+            route_ranges,
             smoothing: smooth_counts.as_mut().map(|counts| (&roads, counts)),
             group_boxes,
             group_dist_shifts,
@@ -844,12 +884,20 @@ fn decode_arenas(chunk_len: usize, expect_v3: Option<(usize, usize)>) -> Result<
         TIER.store(chunk.tier(), Ordering::Relaxed);
         store_f64(&ORIGIN_X_LO, &ORIGIN_X_HI, chunk.origin_x());
         store_f64(&ORIGIN_Y_LO, &ORIGIN_Y_HI, chunk.origin_y());
+        ROUTE_COUNT.store(counts.route_count as u32, Ordering::Relaxed);
         DIST_COUNT.store(counts.dist_points as u32, Ordering::Relaxed);
         OFFSET_POINT_COUNT.store(counts.offset_points as u32, Ordering::Relaxed);
         OFFSET_SLICE_COUNT.store(counts.offset_slices as u32, Ordering::Relaxed);
         // Keep the original groups intact until triangle decoding has finished.
+        let mut first = chunk.points() as u32;
+        for (src, g) in source_ranges
+            .chunks_exact_mut(2)
+            .zip(groups.chunks_exact(9))
+            .take(ng)
+        {
+            src.copy_from_slice(&g[3..5]);
+        }
         if let Some(ref sizes) = smooth_counts {
-            let mut first = chunk.points() as u32;
             for (g, &count) in groups.chunks_exact_mut(9).zip(&sizes[..ng]) {
                 if count != 0 {
                     g[3] = first.to_le();
@@ -1027,12 +1075,14 @@ mod tests {
                 (l.walk, 4 * s),
                 (l.stack, 4 * s),
                 (l.groups, 4 * gl),
+                (l.source_ranges, 8 * mg),
                 (l.group_boxes, 16 * mg),
                 (l.group_dist_shifts, 4 * mg),
                 (l.group_offset_ranges, 8 * mg),
                 (l.distances, 8 * (draw + super::ROW_PAD)),
                 (l.offset_points, 8 * super::offset_points_cap(draw)),
                 (l.offset_slices, 16 * super::offset_slices_cap(p)),
+                (l.route_ranges, 16 * f),
             ];
             for w in arenas.windows(2) {
                 assert!(w[0].0 + w[0].1 <= w[1].0, "{w:?}");

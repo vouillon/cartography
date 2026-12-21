@@ -40,11 +40,30 @@ val set_route :
   Typed_array.float32Array Js.t ->
   points:int ->
   smooth:bool ->
+  on_align:(unit -> unit) ->
   int
 (** Upload a route, optionally smoothing it and measuring distances for
     chevrons. Returns the point count for the drawing batches. *)
 
 val set_batches : layer -> batch list -> unit
+
+val endpoint : layer -> int -> (float * float) option
+(** Display position of a marker on the matched curve. *)
+
+val matched : layer -> int
+(** Number of planner segments currently using the map geometry. *)
+
+val align :
+  t ->
+  ((index:int ->
+   origin_x:float ->
+   origin_y:float ->
+   Map_format.Route_alignment.roads list ->
+   unit) ->
+  unit) ->
+  unit
+(** Supply visible roads before drawing. Refresh the route and chevrons once if
+    newly loaded chunks supplied additional matches. *)
 
 val draw :
   t ->

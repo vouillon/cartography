@@ -109,13 +109,15 @@ type chunk
 (** A chunk on the GPU. *)
 
 val upload :
+  ?routes:string ->
   ?raw:Js_of_ocaml.Typed_array.arrayBuffer Js_of_ocaml.Js.t * int * int ->
   t ->
   index:int ->
   Map_format.Map_chunk.t ->
   chunk
-(** [raw]: the buffer the chunk was read from, its position and length (for the
-    wasm decoder). *)
+(** [routes] gives packed route membership from a format 3 chunk. [raw]: the
+    buffer the chunk was read from, its position and length (for the wasm
+    decoder). *)
 
 val wasm : t -> Tri_wasm.t option
 (** The wasm decoder, with [Wasm]. *)
@@ -151,7 +153,7 @@ val upload_v3 :
 val free : t -> chunk -> unit
 
 val bytes : chunk -> int
-(** GPU bytes (texture, element buffer). *)
+(** Cache bytes including GPU buffers and retained road geometry. *)
 
 val index : chunk -> int
 val tier : chunk -> int

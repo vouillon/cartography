@@ -78,11 +78,24 @@ the smoother. Rail ties and intermittent waterway dashes follow the curves.
 Filled areas, including track polygons and riverbanks, retain their original
 geometry so that their outlines and fills stay aligned.
 
-Marked bicycle and hiking routes in the Cycling and Outdoor themes use the
-same smoothing as roads, cycleways and tracks. For planned car, bike and walking
-routes the viewer smooths the display line once per route and positions
-direction chevrons by distance along it. Snapping, routing, elevation and
-distance calculations keep the original geometry.
+Rebuild a format 3 map with `osmq render-chunks --format-v3` to align marked
+bicycle and hiking routes with the underlying ways. In the full-detail tier,
+Cycling and Outdoor reuse the ways’ exact GPU points and distances, including
+at forks, class changes and bridges. A change of route membership starts a new
+line and resets the dash pattern. Coarser tiers retain independent route lines
+so routes remain visible when the underlying ways are omitted. Older maps
+continue to draw their independent lines at every zoom.
+
+For planned car, bike and walking routes, `smooth=1` starts with a smoothed
+planner line. As full-detail chunks become visible, the viewer matches each
+segment to road and path vertices in either direction, allowing 12 cm per
+coordinate in Mercator space for map rounding. Matching segments use the
+displayed curves. Markers partway along a segment follow its curve too.
+Unmatched segments retain the planner line, for example when a chunk boundary
+cuts an edge or the map and routing extracts differ. The viewer recomputes
+chevron positions on the resulting display line. Snapping, routing, elevation
+and distance calculations keep the original geometry. The chunk cache budget
+includes the retained road points. This works with older format 3 maps too.
 
 Controls: drag to pan, wheel or pinch to zoom around the cursor, double-click to zoom
 in. The overlay shows the zoom, draw calls, triangles and segments drawn, the mean CPU
@@ -1372,7 +1385,7 @@ container change computed from the same sections; measurements, not formats:
 `bench/m10-france.md`, "Map chunk v3, phase 1" and "Container change").
 
 **Chunk format 3** (experimental, `osmq render-chunks ... --format-v3`; the user's
-document "Map Chunk Format v3", phases 1 and 2): the geometry chunks are `OSMCHUNK` version 4
+document "Map Chunk Format v3", phases 1 and 2): the geometry chunks are `OSMCHUNK` version 4 or 5
 (`osm/render/format/map_chunk_v3.mli`): points on a grid of the tier's quantum
 (10 m for tiers 0 and 1, 1 m for tier 2, 0.1 m for tier 3, in chunk-local integers;
 since 2026-12-08 the builder snaps to it before shattering and triangulating, `tiers.mli`,
@@ -1390,12 +1403,15 @@ piece, id) RLE- and delta-coded, decoded only when asked
 (`Map_chunk_v3.read_metadata`). Luxembourg's data file is 30.1 MB instead of 93.3 MB.
 
 *Chunk layout* (since the container change of 2026-12-08; the spec's §4.1): not the
-section container of the other files, but a 76-byte header (magic, version 4, the 8
+section container of the other files, but a 76-byte header (magic, version 4 or 5, the 8
 `f64` of the chunk header), the groups as varints (count; per group the class, bucket
 and layout in a byte, the point, index and feature counts: the firsts are running
 sums), a varint length per section, and the sections back to back, unpadded, in a fixed
 order: `part_lens`, `multi_parts`, `pt_anchors_rice`, `pt_deltas_rice`,
-`tri_topology`, `tri_bits` — the **geometry prefix**, which describes itself and
+`tri_topology`, `tri_bits`, plus `routes` in version 5. This last section uses
+two bits per feature (bicycle 1, hiking 2), four features per byte from the
+low bits up. Only open line groups can carry route flags. Chunks without
+marked ways use version 4. These sections form the **geometry prefix**, which describes itself and
 decodes alone — then the **tail**: the length of `feat_info_rle`, `feat_info_rle`,
 `feat_id_delta`, the metadata, never fetched for drawing. Chunks of the earlier layout
 (version 3, in the section container) are refused by every decoder, and their maps with a

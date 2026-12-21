@@ -8,7 +8,7 @@
 // to the main thread so the UI thread only performs WebGL uploads.
 'use strict';
 
-const ABI_VERSION = 4;
+const ABI_VERSION = 5;
 const NEED_RESERVE = -12;
 
 let exports_ = null;
@@ -147,6 +147,7 @@ function handleDecode(msg) {
     const np = exports_.td_point_count();
     const paddedPoints = Math.max(1024, padRow(np, 1024));
     const gc = exports_.td_group_count();
+    const routeCount = exports_.td_route_count();
     const wide = exports_.td_index_bytes() === 4;
     const distCount = exports_.td_dist_count();
     const distPadded =
@@ -171,6 +172,8 @@ function handleDecode(msg) {
     let total = 0;
     const oPoints = total; total += align4(pointsLen);
     const oIndices = total; total += align4(indicesLen);
+    const oSources = total; total += 8 * gc;
+    const oRoutes = total; total += 16 * routeCount;
     const oGroups = total; total += align4(groupsLen);
     const oGroupBoxes = total; total += align4(groupBoxesLen);
     const oGroupDistShifts = total; total += align4(groupDistShiftsLen);
@@ -186,6 +189,8 @@ function handleDecode(msg) {
     };
     copy(exports_.td_points(), pointsLen, oPoints);
     copy(exports_.td_indices(), indicesLen, oIndices);
+    copy(exports_.td_source_ranges(), 8 * gc, oSources);
+    copy(exports_.td_route_ranges(), 16 * routeCount, oRoutes);
     copy(exports_.td_groups(), groupsLen, oGroups);
     copy(exports_.td_group_boxes(), groupBoxesLen, oGroupBoxes);
     copy(exports_.td_group_dist_shifts(), groupDistShiftsLen, oGroupDistShifts);
@@ -210,6 +215,9 @@ function handleDecode(msg) {
         indexCount: n,
         wide,
         groupCount: gc,
+        routeCount,
+        oSources,
+        oRoutes,
         distCount,
         distPadded,
         offCount,

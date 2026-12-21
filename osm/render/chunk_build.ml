@@ -739,8 +739,9 @@ let[@inline] ensure_i64_ba_scratch (cur : Engine_buffer.int64s) need =
     next
   end
 
-let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
-    ~coded_stats (c : v3_chunk_buf) : Map_chunk_v3.head * int * bytes =
+let encode_v3_flat_to_bytes ~route_flags ~tier ~quantum
+    ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c : v3_chunk_buf) :
+    Map_chunk_v3.head * int * bytes =
   let x0 = int_of_float bx0
   and y0 = int_of_float by0
   and x1 = int_of_float bx1
@@ -764,17 +765,41 @@ let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
   and c_iys = c.c_iys
   and c_parts = c.c_parts
   and c_tris = c.c_tris in
-  (* Stable sort 0 .. nf - 1 by (cls, bucket). *)
+  (* Within each (class, bucket), order features by membership: neither,
+     bike, both, hike. Either route then occupies just one contiguous draw
+     range per group. Ignore area ids, which can coincide with way ids. *)
+  let masks =
+    match route_flags with
+    | None -> Bytes.empty
+    | Some flags ->
+        let masks = Bytes.make nf '\000' and any = ref false in
+        for i = 0 to nf - 1 do
+          if Style.classes.(i32_get cm (o_cls + i)).geometry == Style.Line then begin
+            let mask = flags (Int64.to_int c_id.{i}) in
+            if mask <> 0 then begin
+              Bytes.set_uint8 masks i mask;
+              any := true
+            end
+          end
+        done;
+        if !any then masks else Bytes.empty
+  in
+  let sort_bucket i =
+    let b = i32_get cm (o_bucket + i) in
+    if Bytes.length masks = 0 then b
+    else
+      let mask = Bytes.get_uint8 masks i in
+      (b lsl 2) lor (mask lxor (mask lsr 1))
+  in
   let sorted = ref true and can_pack = ref (nf < 1 lsl 24) in
   let total_points = ref 0 in
   for i = 0 to nf - 1 do
-    let ci = i32_get cm (o_cls + i) and bi = i32_get cm (o_bucket + i) in
+    let ci = i32_get cm (o_cls + i) and bi = sort_bucket i in
     total_points := !total_points + i32_get cm (o_pts + i);
     if ci < 0 || ci >= 1024 || bi < 0 || bi >= 65536 then can_pack := false;
     if !sorted && i > 0 then begin
       let cp = i32_get cm (o_cls + i - 1) in
-      if ci < cp || (ci = cp && bi < i32_get cm (o_bucket + i - 1)) then
-        sorted := false
+      if ci < cp || (ci = cp && bi < sort_bucket (i - 1)) then sorted := false
     end
   done;
   let scratch = Domain.DLS.get encode_v3_scratch_key in
@@ -792,9 +817,7 @@ let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
       scratch.order <- a;
       for i = 0 to nf - 1 do
         Array.unsafe_set a i
-          ((i32_get cm (o_cls + i) lsl 40)
-          lor (i32_get cm (o_bucket + i) lsl 24)
-          lor i)
+          ((i32_get cm (o_cls + i) lsl 40) lor (sort_bucket i lsl 24) lor i)
       done;
       Int_sort.sort_range a 0 nf;
       for i = 0 to nf - 1 do
@@ -809,9 +832,7 @@ let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
           let cmp =
             Int.compare (i32_get cm (o_cls + i)) (i32_get cm (o_cls + j))
           in
-          if cmp <> 0 then cmp
-          else
-            Int.compare (i32_get cm (o_bucket + i)) (i32_get cm (o_bucket + j)))
+          if cmp <> 0 then cmp else Int.compare (sort_bucket i) (sort_bucket j))
         a;
       a
     end
@@ -1234,8 +1255,20 @@ let encode_v3_flat_to_bytes ~tier ~quantum ~bounds:(bx0, by0, bx1, by1)
     { topology = Tri_codec.topology writer; bits = Tri_codec.bits writer }
   in
   let coded_bytes = String.length coded.topology + String.length coded.bits in
+  let routes =
+    if Bytes.length masks = 0 then ""
+    else
+      String.init
+        ((nf + 3) / 4)
+        (fun k ->
+          let v = ref 0 in
+          for i = 4 * k to min ((4 * k) + 3) (nf - 1) do
+            v := !v lor (Bytes.get_uint8 masks order.(i) lsl (2 * (i mod 4)))
+          done;
+          Char.chr !v)
+  in
   let bytes =
-    Map_chunk_v3.to_bytes_flat
+    Map_chunk_v3.to_bytes_flat ~routes
       ~encode_rice_zigzag:Engine_kernels.Active.rice32_encode_zigzag_len ~head
       ~part_lens ~part_lens_len ~mp_feat ~mp_extra ~multi_parts_len ~anchors
       ~anchors_len ~deltas ~deltas_len ~coded ~feat_info ~feat_id ~nf
@@ -2395,6 +2428,15 @@ let build ?(options = default_options) db tables ~manifest ~data =
             (fun index (tr : Tiers.tier) ->
               let c0 = Sys.time () in
               let lines = if Tiers.directed tr then lines else coarse_lines in
+              (* Keep independent routes below full detail, where some
+                 underlying ways may not even be present. *)
+              let shared_routes =
+                options.format_v3 && index = last_tier && tr.tolerance_px =. 0.
+                && tr.drop_px =. 0. && tr.max_zoom =. infinity
+              in
+              let route_flags =
+                if shared_routes then Some (Build.route_flags tables) else None
+              in
               let cp = if index < last_tier then !coarse_polygons else None in
               let grid =
                 if options.format_v3 then
@@ -2409,7 +2451,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
                     started_chunks ) =
                 if options.drop_intermediate then
                   let q, finish_s =
-                    Tiers.query ?coarse_polygons:cp ?lines ?grid tables tr
+                    Tiers.query ~shared_routes ?coarse_polygons:cp ?lines ?grid
+                      tables tr
                   in
                   ( q,
                     finish_s,
@@ -2419,8 +2462,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
                     ref false )
                 else
                   let table, s =
-                    Tiers.build ?coarse_polygons:cp ?lines ?grid db tables
-                      ~index tr
+                    Tiers.build ~shared_routes ?coarse_polygons:cp ?lines ?grid
+                      db tables ~index tr
                   in
                   let c1 = Sys.time () and w1 = Unix.gettimeofday () in
                   ( Q.scan table,
@@ -2657,7 +2700,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   let flush_chunk () =
                     if !p_nf > 0 then begin
                       let h, coded_bytes, bytes =
-                        encode_v3_flat_to_bytes ~tier:index ~quantum
+                        encode_v3_flat_to_bytes ~route_flags ~tier:index
+                          ~quantum
                           ~bounds:(!p_bx0, !p_by0, !p_bx1, !p_by1)
                           ~coded_stats:cs chunk_buf
                       in

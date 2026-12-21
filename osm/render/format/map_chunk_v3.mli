@@ -13,10 +13,11 @@
     break.
 
     The chunk (§4.1, "Container change" of 2026-12-08): a {e geometry prefix}
-    (magic ["OSMCHUNK"], version 4 as a u32, the header of 8 f64, the groups as
-    varints, the byte lengths of its six sections, then [part_lens],
-    [multi_parts], [pt_anchors_rice], [pt_deltas_rice], [tri_topology] and
-    [tri_bits], unpadded), everything drawing needs, decodable alone; then a
+    (magic ["OSMCHUNK"], version 4 or 5 as a u32, the header of 8 f64, the
+    groups as varints, the byte lengths of its six or seven sections, then
+    [part_lens], [multi_parts], [pt_anchors_rice], [pt_deltas_rice],
+    [tri_topology] and [tri_bits], with an additional [routes] section in
+    version 5, unpadded), everything drawing needs, decodable alone; then a
     {e tail} (the length of [feat_info_rle], [feat_info_rle], [feat_id_delta] to
     the chunk's end), fetched only for the metadata. Version 2 (format 2) and
     version 3 (format 3 in the shared {!Container}, either coding of the points)
@@ -51,6 +52,8 @@ type head = {
 type t = {
   head : head;
   part_lens : int array;  (** Stored vertices per part. *)
+  routes : string;
+      (** Empty, or two membership bits per feature, low bits first. *)
   multi_parts : (int * int) array;
       (** [(feature, extra parts)] of the features of 2 parts or more,
           ascending. *)
@@ -66,7 +69,10 @@ type t = {
 val magic : string
 
 val version : int
-(** Of the chunk's header: 4. *)
+(** Latest header version. Chunks without routes still use version 4. *)
+
+val route_flags : string -> int -> int
+(** Bicycle (1) and hiking (2) membership of a feature. *)
 
 val format : int
 (** The manifest's chunk format of these chunks: 3. *)
@@ -88,6 +94,7 @@ val to_bytes_with : encode_rice_zigzag:(int array -> string) -> t -> bytes
 
 val to_bytes_sub :
   encode_rice_zigzag:(int array -> int -> string) ->
+  routes:string ->
   head:head ->
   part_lens:int array ->
   part_lens_len:int ->
@@ -107,6 +114,7 @@ val to_bytes_sub :
 
 val to_bytes_flat :
   encode_rice_zigzag:(int array -> int -> string) ->
+  routes:string ->
   head:head ->
   part_lens:int array ->
   part_lens_len:int ->
@@ -152,7 +160,7 @@ val read_metadata : Container.source -> head -> int array * int64 array
 val sections : Container.source -> (string * string) list
 (** The bytes of a whole chunk in order (their concatenation is the chunk):
     ["header"] (magic, version, the chunk header), ["groups and lengths"], the
-    six sections of the prefix, ["tail length"], ["feat_info_rle"],
+    six or seven sections of the prefix, ["tail length"], ["feat_info_rle"],
     ["feat_id_delta"]. *)
 
 val check : t -> unit

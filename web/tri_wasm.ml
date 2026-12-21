@@ -12,7 +12,7 @@ type t = {
 type module_ = Js.Unsafe.any
 type smoothing = { smooth_tier : int; smooth_classes : int array }
 
-let abi_version = 4
+let abi_version = 5
 let need_reserve = -12
 let num i = Js.Unsafe.inject (Js.number_of_float (float_of_int i))
 
@@ -180,7 +180,7 @@ let decode t buf ~pos ~len ~points ~features ~indices =
   index_view t (memory e) n
 
 let smooth_line t (src : Typed_array.float32Array Js.t) ~points =
-  if points < 3 || points > max_int / 8 || points > src##.length / 2 then None
+  if points < 2 || points > max_int / 8 || points > src##.length / 2 then None
   else
     try
       (* The decoder is shared with synchronous uploads. Both consume their
@@ -210,6 +210,9 @@ type decoded = {
   wide : bool;
   group_count : int;
   groups : Typed_array.int32Array Js.t;
+  source_ranges : Typed_array.int32Array Js.t;
+      (* pre-smoothing first, count per group *)
+  route_ranges : Typed_array.int32Array Js.t; (* flags, group, first, count *)
   group_boxes : Typed_array.float32Array Js.t;
   group_dist_shifts : Typed_array.int32Array Js.t;
   group_offset_ranges : Typed_array.int32Array Js.t;
@@ -321,6 +324,16 @@ let decode_v3 t buf ~pos ~len ~points ~features =
     groups =
       new%js Typed_array.int32Array_inBuffer
         mem (call e "td_groups" [||]) (9 * gc);
+    source_ranges =
+      new%js Typed_array.int32Array_inBuffer
+        mem
+        (call e "td_source_ranges" [||])
+        (2 * gc);
+    route_ranges =
+      new%js Typed_array.int32Array_inBuffer
+        mem
+        (call e "td_route_ranges" [||])
+        (4 * call e "td_route_count" [||]);
     group_boxes =
       new%js Typed_array.float32Array_inBuffer
         mem

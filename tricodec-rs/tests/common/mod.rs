@@ -460,21 +460,21 @@ pub fn decode_u32s(chunk: &[u8]) -> Result<Vec<u32>, tricodec::Error> {
 }
 
 /// Every chunk record `(offset, length, prefix)` of a map `NAME.map` in `dir`
-/// (manifest of version 5 through 13: the records in it and those of the pages of its
+/// (manifest of version 5 through 14: the records in it and those of the pages of its
 /// index file; `prefix`, the geometry prefix of version 7+ records, else the length)
 /// and its geometry chunk format (2, or meta slot 2 of a version 6+ manifest).
 /// `None` if the manifest is absent.
 pub fn map_records(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, usize, usize)>)> {
     use tricodec::container::{Container, DType};
     let map = std::fs::read(dir.join(format!("{name}.map"))).ok()?;
-    let (c, version) = (5..=13)
+    let (c, version) = (5..=14)
         .rev()
         .find_map(|v| {
             Container::parse(&map, b"OSMMAP\0\0", v)
                 .ok()
                 .map(|c| (c, v))
         })
-        .expect("manifest of version 5 through 13");
+        .expect("manifest of version 5 through 14");
     let f64s = |b: &[u8]| -> Vec<f64> {
         b.chunks_exact(8)
             .map(|x| f64::from_le_bytes(x.try_into().unwrap()))

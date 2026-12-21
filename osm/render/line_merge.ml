@@ -397,6 +397,21 @@ let runs ~max_extent lons lats starts =
     List.rev ((!first, k - 1) :: !out)
   end
 
+let split_routes flags ways runs =
+  List.concat_map
+    (fun (a, b) ->
+      let first = ref a and prev = ref (flags ways.(a)) and rev = ref [] in
+      for i = a + 1 to b do
+        let bits = flags ways.(i) in
+        if bits <> !prev then begin
+          rev := (!first, i - 1) :: !rev;
+          first := i;
+          prev := bits
+        end
+      done;
+      List.rev ((!first, b) :: !rev))
+    runs
+
 (* ---- Tags ---- *)
 
 let rec assoc_str (key : string) = function

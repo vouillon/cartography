@@ -260,3 +260,8 @@ val materialize_both :
     [render/lines] and [render/lines_undirected], skips writing
     [render/line_chains_undirected], and (when [coarse_keep] is given) restricts
     [render/lines_undirected] to classes used by undirected tiers. *)
+
+val split_routes :
+  (int -> int) -> int array -> (int * int) list -> (int * int) list
+(** Split inclusive member runs at changes of marked-route membership, keeping
+    the existing cuts and the order of the joined ways. *)

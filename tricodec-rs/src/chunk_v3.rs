@@ -8,12 +8,13 @@
 //! after the geometry prefix, only by [`ChunkV3::check_metadata`]: not read on the
 //! upload path).
 //!
-//! The chunk (§4.1, the compact layout of 2026-12-08): magic `OSMCHUNK`, version 4
+//! The chunk (§4.1, the compact layout of 2026-12-08): magic `OSMCHUNK`, version 4 or 5
 //! (`u32`), the header (8 `f64`), the groups (uleb128 count, then per group: class
 //! uleb128, `bucket | layout << 4` in a byte, point, index and feature counts uleb128;
-//! the `*_first` fields are their running sums), the byte lengths of the six prefix
+//! the `*_first` fields are their running sums), the byte lengths of the six or seven prefix
 //! sections (uleb128), then `part_lens`, `multi_parts`, `pt_anchors_rice`,
-//! `pt_deltas_rice`, `tri_topology` and `tri_bits` unpadded: the geometry prefix,
+//! `pt_deltas_rice`, `tri_topology` and `tri_bits`, plus packed route membership
+//! in version 5, unpadded: the geometry prefix,
 //! everything the decoding reads. The tail follows (the uleb128 length of
 //! `feat_info_rle`, `feat_info_rle`, `feat_id_delta`); the decoding is given the prefix
 //! alone or the whole chunk. Chunks of version 3 (format 3 in the shared container) or
@@ -44,6 +45,8 @@ const GROUP_INTS: usize = 9;
 
 /// Version of the chunk header of this layout.
 pub const VERSION: u32 = 4;
+/// Version with a seventh section: two route membership bits per feature.
+pub const ROUTE_VERSION: u32 = 5;
 
 /// Bytes of magic, version and header.
 pub const HEADER_LEN: usize = 76;
@@ -95,6 +98,7 @@ pub struct ChunkV3<'a, 'g> {
     deltas: &'a [u8],
     topology: &'a [u8],
     bits: &'a [u8],
+    routes: &'a [u8],
     tail: &'a [u8],
     prefix: usize,
     points: usize,
@@ -110,6 +114,8 @@ pub struct ChunkV3<'a, 'g> {
 /// Renderer-ready auxiliary buffers populated alongside unpacked points by
 /// [`ChunkV3::decode_points_ex`].
 pub struct PointsAux<'o> {
+    /// Draw ranges [membership, group index, first point, point count].
+    pub route_ranges: &'o mut [u32],
     /// Road class mask and output point counts per group (zero if unchanged).
     pub smoothing: Option<(&'o [u32; 8], &'o mut [u32; MAX_GROUPS])>,
     /// Per-group tight bounding boxes: `[min_x, min_y, max_x, max_y]` (4 `f32` per group).
@@ -133,6 +139,8 @@ pub struct PointsAux<'o> {
 /// Counts of outputs written by [`ChunkV3::decode_points_ex`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AuxCounts {
+    /// Number of marked line draw ranges.
+    pub route_count: usize,
     /// Unpacked points written to `out`.
     pub points: usize,
     /// Distance texels written to `distances`.
@@ -182,6 +190,11 @@ pub(crate) fn arc_lengths(xy: &[f32], dst: &mut [f32]) {
     for total in dst.iter_mut().skip(1).step_by(2) {
         *total = length as f32;
     }
+}
+
+#[inline(always)]
+fn route_flags(routes: &[u8], f: usize) -> u32 {
+    ((routes[f / 4] >> (2 * (f % 4))) & 3) as u32
 }
 
 #[inline(always)]
@@ -348,7 +361,7 @@ fn min_part(layout: u32) -> u32 {
 impl<'a, 'g> ChunkV3<'a, 'g> {
     /// Checks the geometry prefix at the start of `bytes` (the prefix alone, or the
     /// whole chunk: the bytes after the prefix are its tail, not read here): magic and
-    /// version 4, the header (finite origin and box, quantum finite and positive, tier
+    /// version 4 or 5, the header (finite origin and box, quantum finite and positive, tier
     /// an integer in 0..256), the groups (at most [`MAX_GROUPS`] and 5 bytes each;
     /// sorted by class and bucket, class below 256, layout 0 to 2, counts below 2^31,
     /// whole triangles; totals of points and features below 2^31, of indices below
@@ -362,9 +375,8 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         if bytes.len() < 12 || &bytes[..8] != CHUNK_MAGIC {
             return Err(Error::Container);
         }
-        if u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION
-            || bytes.len() < HEADER_LEN
-        {
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if !matches!(version, VERSION | ROUTE_VERSION) || bytes.len() < HEADER_LEN {
             return Err(Error::Container);
         }
         let quantum = f64_at(bytes, 7);
@@ -442,6 +454,15 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         for l in lengths.iter_mut() {
             *l = count(bytes, &mut at)? as usize;
         }
+        let route_len = if version == ROUTE_VERSION {
+            let n = count(bytes, &mut at)? as usize;
+            if n == 0 || n != (features as usize).div_ceil(4) {
+                return Err(Error::Groups);
+            }
+            n
+        } else {
+            0
+        };
         let mut sections: [&'a [u8]; 6] = [&[]; 6];
         for (s, &l) in sections.iter_mut().zip(&lengths) {
             if l > bytes.len() - at {
@@ -463,6 +484,22 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         {
             return Err(Error::Groups);
         }
+        let routes = bytes[at..].get(..route_len).ok_or(Error::Container)?;
+        at += route_len;
+        if !routes.is_empty() {
+            if (features % 4 != 0) && routes[route_len - 1] >> (2 * (features % 4)) != 0 {
+                return Err(Error::Groups);
+            }
+            for k in 0..groups_count {
+                let g = Self::group_at(groups, k);
+                if (g.layout != 1 || g.index_count != 0)
+                    && (g.feature_first..g.feature_first + g.feature_count)
+                        .any(|f| route_flags(routes, f as usize) != 0)
+                {
+                    return Err(Error::Groups);
+                }
+            }
+        }
         let groups: &'g [u32] = groups;
         Ok(Self {
             groups,
@@ -472,6 +509,7 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
             deltas,
             topology,
             bits,
+            routes,
             tail: &bytes[at..],
             prefix: at,
             points: points as usize,
@@ -506,7 +544,7 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         self.prefix
     }
 
-    /// The sections of the geometry prefix, in order: `part_lens`, `multi_parts`,
+    /// The six common sections of the geometry prefix, in order: `part_lens`, `multi_parts`,
     /// `pt_anchors_rice`, `pt_deltas_rice`, `tri_topology`, `tri_bits`.
     pub fn streams(&self) -> [&'a [u8]; 6] {
         [
@@ -721,6 +759,7 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         let mut dist_pos = 0usize;
         let mut off_pos = 0usize;
         let mut slice_count = 0usize;
+        let mut route_count = 0usize;
         for k in 0..self.groups_count {
             let g = self.group(k);
             let layout = g.layout;
@@ -733,8 +772,15 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
             let first = if smooth { appended } else { point };
             // One-way bit (Map_manifest.oneway): arrows on short subdivisions
             // use the same arc length texture as dashes.
+            // The marked hiking layer is dashed even on solid roads.
+            let has_routes = !self.routes.is_empty() && layout == 1;
+            let hiking = has_routes
+                && (g.feature_first..g.feature_first + g.feature_count)
+                    .any(|f| route_flags(self.routes, f as usize) & 2 != 0);
             let needs_distances = g.point_count > 0
-                && (mask_has(aux.dashed_mask, g.cls, g.bucket) || (smooth && g.bucket & 4 != 0));
+                && (hiking
+                    || mask_has(aux.dashed_mask, g.cls, g.bucket)
+                    || (smooth && g.bucket & 4 != 0));
             let is_offset = g.point_count > 3 && mask_has(aux.offset_mask, g.cls, g.bucket);
             if needs_distances {
                 aux.group_dist_shifts[k] = (dist_pos as i32).wrapping_sub(first as i32);
@@ -751,6 +797,7 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
             let (mut ax, mut ay) = (0i32, 0i32);
             let f0 = g.feature_first as usize;
             for f in f0..f0 + g.feature_count as usize {
+                let start = if smooth { appended } else { point };
                 ax = ax.wrapping_add(unzigzag32(anchors[2 * f]));
                 ay = ay.wrapping_add(unzigzag32(anchors[2 * f + 1]));
                 let (mut x, mut y) = (ax, ay);
@@ -911,6 +958,23 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
                         }
                     }
                 }
+                if has_routes {
+                    let flags = route_flags(self.routes, f);
+                    if flags != 0 {
+                        let end = if smooth { appended } else { point };
+                        let range = aux
+                            .route_ranges
+                            .get_mut(4 * route_count..4 * route_count + 4)
+                            .ok_or(Error::Output)?;
+                        range.copy_from_slice(&[
+                            flags,
+                            k as u32,
+                            start as u32,
+                            (end - start) as u32,
+                        ]);
+                        route_count += 1;
+                    }
+                }
                 part += 1 + extra[f] as usize;
             }
             if let Some((_, counts)) = &mut aux.smoothing {
@@ -940,6 +1004,7 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         }
         debug_assert!(point == self.points && d == nv - na);
         Ok(AuxCounts {
+            route_count,
             points: appended,
             dist_points: dist_pos,
             offset_points: off_pos,

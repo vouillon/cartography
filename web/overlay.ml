@@ -1,4 +1,5 @@
 open Js_of_ocaml
+open Map_format
 
 type style = Stroke | Shadow of float | Chevrons of float
 
@@ -8,6 +9,8 @@ type layer = {
   mutable capacity : int;
   mutable distances : WebGL.texture Js.t option;
   mutable batches : batch list;
+  mutable alignment : Route_alignment.t option;
+  mutable on_align : unit -> unit;
 }
 
 and batch = {
@@ -38,6 +41,8 @@ let layer t ~capacity =
       capacity;
       distances = None;
       batches = [];
+      alignment = None;
+      on_align = ignore;
     }
   in
   Gl.check gl "creating an overlay";
@@ -63,7 +68,20 @@ let set_points t l view ~points =
     Line_program.upload gl ~width:l.width view points
   end
 
-let set_route t l view ~points ~smooth =
+let upload_route t l xy distances =
+  let n = xy##.length / 2 in
+  set_points t l xy ~points:n;
+  (match l.distances with
+  | Some tex -> t.gl##bindTexture t.gl##._TEXTURE_2D_ tex
+  | None ->
+      l.distances <-
+        Some (Line_program.storage t.gl ~width:l.width ~capacity:l.capacity));
+  Line_program.upload t.gl ~width:l.width distances n;
+  n
+
+let set_route t l view ~points ~smooth ~on_align =
+  l.on_align <- on_align;
+  l.alignment <- None;
   let result =
     if smooth then
       Option.bind t.smoother (fun w -> Tri_wasm.smooth_line w view ~points)
@@ -76,17 +94,43 @@ let set_route t l view ~points ~smooth =
       set_points t l view ~points;
       points
   | Some (xy, distances) ->
-      let n = xy##.length / 2 in
-      set_points t l xy ~points:n;
-      (match l.distances with
-      | Some tex -> t.gl##bindTexture t.gl##._TEXTURE_2D_ tex
-      | None ->
-          l.distances <-
-            Some (Line_program.storage t.gl ~width:l.width ~capacity:l.capacity));
-      Line_program.upload t.gl ~width:l.width distances n;
-      n
+      let ba a = Bigarray.array1_of_genarray (Typed_array.to_genarray a) in
+      l.alignment <- Route_alignment.create (ba view) ~points (ba xy);
+      upload_route t l xy distances
 
-let set_batches l b = l.batches <- b
+let set_batches l b =
+  if List.is_empty b then l.alignment <- None;
+  l.batches <- b
+
+let matched l =
+  match l.alignment with None -> 0 | Some a -> Route_alignment.matched a
+
+let endpoint l slot =
+  Option.bind l.alignment (fun a -> Route_alignment.endpoint a slot)
+
+let align t iter_chunks =
+  List.iter
+    (fun l ->
+      Option.iter
+        (fun a ->
+          let changed = ref false in
+          iter_chunks (fun ~index ~origin_x ~origin_y roads ->
+              if Route_alignment.add_chunk a ~index ~origin_x ~origin_y roads
+              then changed := true);
+          if !changed then begin
+            let xy = Route_alignment.polyline a in
+            let len = Bigarray.Array1.dim xy in
+            let dist =
+              Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout len
+            in
+            Dash.arc_lengths xy ~first:0 ~count:(len / 2) dist ~pos:0;
+            let view = Gl.typed_array Typed_array.Float32 in
+            let count = upload_route t l (view xy) (view dist) in
+            l.batches <- List.map (fun b -> { b with count }) l.batches;
+            l.on_align ()
+          end)
+        l.alignment)
+    t.layers
 
 let draw t lp ~cx ~cy ~ppu ~w ~h ~dpr =
   let calls = ref 0 and segments = ref 0 and used = ref false in

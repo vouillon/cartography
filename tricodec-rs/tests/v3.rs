@@ -358,7 +358,7 @@ fn decodes_sparse_multipart_feature() {
 }
 
 #[test]
-fn decodes_v3_through_abi_v4() {
+fn decodes_v3_through_abi_v5() {
     use tricodec::ffi::*;
     let _lock = FFI.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = chunk(0, &[3], &[], &[20, 0, 0, 20]);
@@ -603,7 +603,7 @@ fn mutated_chunks() {
 }
 
 /// Chunks of the earlier layouts (the shared container: version 3, with BP32 or Rice32
-/// points; and a version 5) are refused by the library ([`Error::Container`]) and the
+/// points; and a version 6) are refused by the library ([`Error::Container`]) and the
 /// export table (version 3 goes to the v2 decoder, which refuses it); real ones too
 /// when `$TRICODEC_OLD_V3_DIR` holds maps of format 3 built before the compact layout
 /// (`monaco`, `liechtenstein`, `luxembourg`; each of its subdirectories as well).
@@ -611,9 +611,9 @@ fn mutated_chunks() {
 fn older_layouts_refused() {
     let _lock = FFI.lock().unwrap_or_else(|e| e.into_inner());
     let mut chunks = vec![container_chunk(3, true), container_chunk(3, false)];
-    let mut version5 = chunk(0, &[3], &[], &[20, 0, 0, 20]);
-    version5[8] = 5;
-    chunks.push(version5);
+    let mut version6 = chunk(0, &[3], &[], &[20, 0, 0, 20]);
+    version6[8] = 6;
+    chunks.push(version6);
     let mut real = 0;
     if let Some(d) = std::env::var_os("TRICODEC_OLD_V3_DIR") {
         let d = PathBuf::from(d);
@@ -982,5 +982,77 @@ fn planner_line_matches_the_smoothed_route_layer() {
     assert_eq!(dist, unsafe {
         std::slice::from_raw_parts(td_distances(), len_xy)
     });
+    td_clear_masks();
+}
+
+#[test]
+fn shared_routes_follow_the_draw_ranges_of_their_ways() {
+    use tricodec::ffi::*;
+    let _lock = FFI.lock().unwrap_or_else(|e| e.into_inner());
+    // An unmarked way, a bend shared by both routes, a hiking-only way
+    // and a cycling-only way of a different (unsmoothed) class.
+    let sections = [
+        bp32(&[2, 3, 2, 2]),
+        vec![],
+        rice_encode(&[0; 8]),
+        rice_encode(&[20, 0, 200, 0, 300, 120, 20, 0, 0, 20]),
+        vec![],
+        vec![],
+    ];
+    let mut bytes = write(
+        5,
+        None,
+        &[(1, 0x10, 10, 0, 3), (2, 0x10, 3, 0, 1)],
+        None,
+        &sections,
+        &[],
+    );
+    let len_at = bytes.len() - sections.iter().map(Vec::len).sum::<usize>();
+    bytes.insert(len_at, 1);
+    bytes.push(0b01_10_11_00);
+    let len = bytes.len() as u32;
+    td_clear_masks();
+    for smooth in [false, true] {
+        if smooth {
+            td_set_smooth(3, 1);
+        }
+        assert_eq!(td_reserve(len, 13, 0, 4), 1);
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), td_input(), bytes.len()) };
+        assert_eq!(td_decode_v3(len, 13, 4), 0);
+        let groups = unsafe { std::slice::from_raw_parts(td_groups(), 18) };
+        let (first, n) = (groups[3], groups[4]);
+        if smooth {
+            assert!(n > 10);
+            assert_eq!(first, 13);
+        } else {
+            assert_eq!((first, n), (0, 10));
+        }
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(td_source_ranges(), 4) },
+            &[0, 10, 10, 3]
+        );
+        assert_eq!(td_route_count(), 3);
+        let ranges = unsafe { std::slice::from_raw_parts(td_route_ranges(), 12) };
+        assert_eq!(
+            ranges,
+            &[3, 0, first + 3, n - 6, 2, 0, first + n - 3, 3, 1, 1, 10, 3]
+        );
+        // Even a solid base road needs distances for hiking dashes.
+        assert_eq!(td_dist_count(), n);
+        assert_eq!(unsafe { *td_group_dist_shifts() }, -(first as i32));
+        assert_eq!(td_point_count(), if smooth { 13 + n } else { 13 });
+    }
+    // A reference cannot point beyond the feature table or at a polygon.
+    bytes[len_at] = 2;
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), td_input(), bytes.len()) };
+    assert_eq!(td_decode_v3(len, 13, 4), Error::Groups.code());
+    assert_eq!(td_route_count(), 0);
+    bytes[len_at] = 1;
+    bytes[78] = 0;
+    let mut groups = vec![0; groups_len(bytes.len())];
+    assert_eq!(
+        ChunkV3::parse(&bytes, &mut groups).err(),
+        Some(Error::Groups)
+    );
     td_clear_masks();
 }

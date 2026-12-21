@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 const [wasmPath, dataPath, dumpPath] = process.argv.slice(2);
 const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {});
 const e = instance.exports;
-if (e.td_version() !== 4) throw new Error(`interface version ${e.td_version()}`);
+if (e.td_version() !== 5) throw new Error(`interface version ${e.td_version()}`);
 const data = readFileSync(dataPath);
 const dump = readFileSync(dumpPath);
 const u32 = (i) => dump.readUInt32LE(4 * i);
@@ -46,7 +46,7 @@ const sectionCount = (c, wanted) => {
 };
 const maxLen = Math.max(...chunks.map((c) => c.len));
 // Format 3 (map chunk v3 §4.1): the features (the groups' counts, varints after the
-// 76 bytes of magic, version and header) and the geometry prefix's length (the six
+// 76 bytes of magic, version and header) and the geometry prefix's length (the six or seven
 // section lengths after the groups).
 const prefix3 = (c) => {
   const b = data.subarray(c.off, c.off + c.len);
@@ -56,7 +56,7 @@ const prefix3 = (c) => {
   let nf = 0;
   for (let g = 0; g < ng; g++) { uleb(); at++; uleb(); uleb(); nf += uleb(); }
   let prefix = 0;
-  for (let i = 0; i < 6; i++) prefix += uleb();
+  for (let i = 0; i < (b[8] === 5 ? 7 : 6); i++) prefix += uleb();
   return { nf, prefix: at + prefix };
 };
 if (v3) for (const c of chunks) Object.assign(c, prefix3(c));

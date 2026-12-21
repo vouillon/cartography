@@ -495,6 +495,7 @@ val materialize_coarse_polygons :
     there are fewer than two tiers or the polygon table is small. *)
 
 val query :
+  ?shared_routes:bool ->
   ?coarse_polygons:Table.t ->
   ?lines:Table.t ->
   ?grid:grid ->
@@ -503,9 +504,12 @@ val query :
   Q.t * (unit -> stats)
 (** The sorted tier query of {!build} (without materialising
     [render/tier<index>] to disk), together with a function that finalises the
-    per-tier statistics once the query has been consumed. *)
+    per-tier statistics once the query has been consumed. With [shared_routes],
+    split runs when route membership changes and omit the standalone route
+    lines. *)
 
 val build :
+  ?shared_routes:bool ->
   ?coarse_polygons:Table.t ->
   ?lines:Table.t ->
   ?grid:grid ->

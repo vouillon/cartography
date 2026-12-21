@@ -608,18 +608,19 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
            if t.m.chunk_format = 3 then begin
              let s = sub () in
              ignore (head s);
-             (Map_chunk_v3.to_chunk (Map_chunk_v3.read_geometry s), false)
+             let v = Map_chunk_v3.read_geometry s in
+             (Map_chunk_v3.to_chunk v, false, v.routes)
            end
-           else (Map_chunk.read (sub ()), true)
+           else (Map_chunk.read (sub ()), true, "")
          with
-         | c, raw -> (
+         | c, raw, routes -> (
              read_ms := now () -. t0;
              triangles := Map_chunk.triangle_count c;
              (* Format 2: the points section viewed in the fetched bytes. *)
              t.zero_copy <-
                Option.is_some (Pack_source.shares_buffer buf c.points);
              match
-               Chunk_renderer.upload
+               Chunk_renderer.upload ~routes
                  ?raw:(if raw then Some (buf, pos, len) else None)
                  t.renderer ~index:i c
              with

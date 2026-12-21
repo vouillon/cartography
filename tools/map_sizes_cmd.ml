@@ -523,6 +523,7 @@ let print_v3 (m : M.t) v3s =
       "pt_deltas_rice";
       "tri_topology";
       "tri_bits";
+      "routes";
       "tail length";
       "feat_info_rle";
       "feat_id_delta";
@@ -533,8 +534,8 @@ let print_v3 (m : M.t) v3s =
   Printf.printf
     "\n\
      Format 3 (%s; MB = 10^6 bytes), per part of the chunk in order (header: \
-     magic, version and the 8 f64; (prefix): the geometry prefix, up to \
-     tri_bits, what drawing fetches):\n\
+     magic, version and the 8 f64; (prefix): the geometry prefix, including \
+     route flags when present):\n\
      | %-18s |"
     (if m.chunk_format = 3 then "the chunks as stored"
      else "the chunks converted")

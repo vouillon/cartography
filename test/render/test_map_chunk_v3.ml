@@ -830,6 +830,7 @@ let fixed_hostile_counts () =
             |];
         };
       part_lens = [| 3 |];
+      routes = "";
       multi_parts = [||];
       anchors = [| 1; 2 |];
       deltas = [| 1; 1; 1; 1 |];
@@ -841,6 +842,25 @@ let fixed_hostile_counts () =
   let bytes = Map_chunk_v3.to_bytes t in
   check "hostile counts: the chunk reads back"
     (Map_chunk_v3.read (source bytes) = t);
+  let open_group = { t.head.groups.(0) with layout = Open; point_count = 4 } in
+  let marked =
+    { t with head = { t.head with groups = [| open_group |] }; routes = "\003" }
+  in
+  let marked_bytes = Map_chunk_v3.to_bytes marked in
+  check "v5: both routes share one line, prefix and tail round trip"
+    (Map_chunk_v3.read (source marked_bytes) = marked
+    && (Map_chunk_v3.read_geometry (source marked_bytes)).routes = "\003"
+    && Map_chunk_v3.geometry_length (source marked_bytes)
+       = Map_chunk_v3.geometry_length (source bytes) + 2);
+  List.iter
+    (fun (what, invalid) ->
+      check what (refused_cheaply (fun () -> Map_chunk_v3.to_bytes invalid)))
+    [
+      ("v5: reject routes on a fill", { t with routes = "\001" });
+      ("v5: reject nonzero padding", { marked with routes = "\004" });
+      ( "v5: reject wrong number of route bits",
+        { marked with routes = "\001\000" } );
+    ];
   (* The chunk rewritten field by field, unchecked. *)
   let secs = Map_chunk_v3.sections (source bytes) in
   let sec n = List.assoc n secs in
@@ -934,12 +954,13 @@ let fixed_hostile_counts () =
        ~groups:[ [ V 0; B 0; V 3; V 0; V 1 ] ]
        ~sections:(List.mapi (fun i s -> if i = 2 then "" else s) six)
        ());
-  (* Bad magic, version 5, and every truncation of the geometry prefix. *)
+  (* Bad magic, version 6, and every truncation of the geometry prefix. *)
   refused "v3: bad magic"
     (let b = chunk () in
      Bytes.set b 0 'X';
      b);
-  refused "v3: version 5" (chunk ~version:5 ());
+  refused "v3: version 6" (chunk ~version:6 ());
+  refused "v5: missing route section" (chunk ~version:5 ());
   let plen = Map_chunk_v3.geometry_length (source bytes) in
   check "v3: geometry prefix of the chunk"
     (plen = Bytes.length bytes - String.length tail);
@@ -1021,6 +1042,7 @@ let fixed_hostile_counts () =
             |];
         };
       part_lens = Array.make n len;
+      routes = "";
       multi_parts = [||];
       anchors = Array.make (2 * n) 0;
       deltas = Array.make (2 * n * (len - 1)) 0;
@@ -1139,6 +1161,7 @@ let gen_v3 =
             groups = Array.of_list groups;
           };
         part_lens;
+        routes = "";
         multi_parts = Array.of_list (List.rev !multi);
         anchors;
         deltas;

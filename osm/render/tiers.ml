@@ -323,8 +323,9 @@ end
    a finite [chain_px], cut into runs at their members' junctions (bridges, level > 0,
    are left whole: their square ends would show at the cut; so are the lines of classes
    with a stroke beside them (Layering.beside), which would show a notch at a cut on a
-   bend: the client joins the offset segments only within a polyline). *)
-let joined ?tier table =
+   bend: the client joins the offset segments only within a polyline). In the
+   shared-route tier only a change of membership can split these lines. *)
+let joined ?route_flags ?tier table =
   let module J = Line_merge.Joined in
   let max_extent = match tier with Some t -> chain_m t | None -> infinity in
   let lines ~osm_id ~lons ~lats ~box ~hilbert q =
@@ -333,7 +334,7 @@ let joined ?tier table =
       ~osm_type:(E.string "way") ~osm_id ~closed:(E.bool false) ~lons ~lats
       ~parts:(one_part_of lons) ~polygons:no_polygon_const ~box ~hilbert q
   in
-  if max_extent <. infinity then
+  if max_extent <. infinity || Option.is_some route_flags then
     Q.scan table
     |> Q.flat_map_batch "runs" Run.def
          [
@@ -385,10 +386,20 @@ let joined ?tier table =
                    Slice.Int.get max_lat_v row )
                  (Slice.Int.get hilbert_v row)
              in
-             if
+             let keep_whole =
                Slice.Int.get bucket_v row land 3 > 0
                || Layering.beside (Slice.Int.get cls_v row)
-               || Slice.list_length starts_c row = 1
+             in
+             if
+               Option.is_some route_flags
+               &&
+               match Style.name (Slice.Int.get cls_v row) with
+               | "bicycle_route" | "hiking_route" -> true
+               | _ -> false
+             then ()
+             else if
+               Slice.list_length starts_c row = 1
+               || (keep_whole && Option.is_none route_flags)
              then begin
                let o = Rows.record out in
                Record.set_int o Run.osm_id (Slice.Int.get osm_id_v row);
@@ -405,11 +416,22 @@ let joined ?tier table =
                let starts = Slice.get_int_array starts_c row in
                let lons = Slice.get_int_array lons_c row
                and lats = Slice.get_int_array lats_c row in
-               match Line_merge.runs ~max_extent lons lats starts with
+               let max_extent = if keep_whole then infinity else max_extent in
+               let runs = Line_merge.runs ~max_extent lons lats starts in
+               let ways = lazy (Slice.get_int_array ways_c row) in
+               (* Split only where membership changes. Each output run, and
+                  every piece clipped from it, can use its representative
+                  way id to recover both bits without another tier column. *)
+               let runs =
+                 match route_flags with
+                 | None -> runs
+                 | Some flags ->
+                     Line_merge.split_routes flags (Lazy.force ways) runs
+               in
+               match runs with
                | [ _ ] -> whole ~lons ~lats ()
                | runs ->
-                   let ways = Slice.get_int_array ways_c row
-                   and n = Array.length lons in
+                   let ways = Lazy.force ways and n = Array.length lons in
                    List.iter
                      (fun (a, b) ->
                        let v0 = starts.(a)
@@ -535,7 +557,8 @@ let materialize_coarse_polygons db (t : Build.tables) (tiers : tier array) =
       Some (Db.table db coarse_polygons_path ~def:Coarse_poly.def)
     end
 
-let sources_with ~filter_tier ?coarse_polygons ?lines ?tier (t : Build.tables) =
+let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
+    ?tier (t : Build.tables) =
   let keep =
     match (filter_tier, tier) with
     | true, Some tr -> Some (fun c -> c >= 0 && in_tier tr c)
@@ -587,12 +610,20 @@ let sources_with ~filter_tier ?coarse_polygons ?lines ?tier (t : Build.tables) =
               ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
               ~hilbert:P.hilbert)
   in
+  let flags = Build.route_flags t in
   [ poly_source ]
   @ (match lines with
-    | Some table -> [ joined ?tier table ]
+    | Some table ->
+        [
+          joined
+            ?route_flags:(if shared_routes then Some flags else None)
+            ?tier table;
+        ]
     | None ->
         [
-          raw_lines ~route_flags:(Build.route_flags t) ?tier
+          raw_lines
+            ?route_flags:(if shared_routes then None else Some flags)
+            ?tier
             (module F.Lines)
             t.lines;
           raw_lines ?tier (module F.Coastlines) t.coastlines;
@@ -3962,7 +3993,7 @@ let transformed ?grid stats tier q =
          Piece.fallback;
        ]
 
-let query ?coarse_polygons ?lines ?grid tables tier =
+let query ?(shared_routes = false) ?coarse_polygons ?lines ?grid tables tier =
   let stats = new_collector () in
   let all_classes =
     Array.for_all (in_tier tier) (Array.init Style.count Fun.id)
@@ -3981,15 +4012,18 @@ let query ?coarse_polygons ?lines ?grid tables tier =
                     (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
            in
            s |> transformed ?grid stats tier)
-         (sources_with ~filter_tier:true ?coarse_polygons ?lines ~tier tables))
+         (sources_with ~shared_routes ~filter_tier:true ?coarse_polygons ?lines
+            ~tier tables))
     |> Q.bind Feature.def
     |> Q.order_by
          [ Feature.hilbert; Feature.osm_type; Feature.osm_id; Feature.piece ]
   in
   (q, fun () -> finalize_stats stats)
 
-let build ?coarse_polygons ?lines ?grid db tables ~index tier =
+let build ?shared_routes ?coarse_polygons ?lines ?grid db tables ~index tier =
   let path = Printf.sprintf "render/tier%d" index in
-  let q, finish_stats = query ?coarse_polygons ?lines ?grid tables tier in
+  let q, finish_stats =
+    query ?shared_routes ?coarse_polygons ?lines ?grid tables tier
+  in
   Db.materialize db path q;
   (Db.table db path ~def:Feature.def, finish_stats ())

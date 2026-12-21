@@ -176,6 +176,16 @@ let decode_reply s (d : Js.Unsafe.any) : Tri_wasm.decoded * (unit -> unit) =
           buf
           (to_int (get d "oGroups"))
           (9 * group_count);
+      source_ranges =
+        new%js Typed_array.int32Array_inBuffer
+          buf
+          (to_int (get d "oSources"))
+          (2 * group_count);
+      route_ranges =
+        new%js Typed_array.int32Array_inBuffer
+          buf
+          (to_int (get d "oRoutes"))
+          (4 * to_int (get d "routeCount"));
       group_boxes =
         new%js Typed_array.float32Array_inBuffer
           buf

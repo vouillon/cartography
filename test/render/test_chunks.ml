@@ -4133,7 +4133,18 @@ let check_shared name ~v2 ~v3 (m : Map_manifest.t) =
       let path = Printf.sprintf "render/tier%d" k in
       let owners = Hashtbl.create 65536 in
       let open Tiers.Feature in
-      Q.scan (Db.table v2 path ~def)
+      (* Compare the same runs on each side of snapping. At full detail
+         the format 2 table joins across route boundaries, so its smallest
+         way id can refer to a longer run than the same id in format 3. *)
+      let unsnapped =
+        if k = Array.length m.tiers - 1 then
+          let lines = Db.table v2 "render/lines" ~def:Line_merge.Joined.def in
+          fst
+            (Tiers.query ~shared_routes:true ~lines (Build.tables_of_db v2)
+               Tiers.defaults.(k))
+        else Q.scan (Db.table v2 path ~def)
+      in
+      unsnapped
       |> Q.filter E.(piece = int 0)
       |> Q.iter_rows (fun r ->
           let f = (Row.get r osm_type, Row.get r osm_id) in
@@ -5282,6 +5293,53 @@ let test_extract pbf =
 
 (* Dashed strokes: the distances along the lines (the client's, at upload) and the
    pattern the stroke shader draws (Map_format.Dash, its reference). *)
+let test_route_alignment () =
+  let module A = Route_alignment in
+  let road src draw =
+    let n = Array.length src / 2 in
+    let storage = f32 (Array.append src draw) in
+    let r =
+      Option.get
+        (A.roads storage ~source_first:0 ~source_count:n ~first:n
+           ~count:(Array.length draw / 2))
+    in
+    Bigarray.Array1.fill storage 0.;
+    r
+  in
+  let match_chunk t index r =
+    A.add_chunk t ~index ~origin_x:100. ~origin_y:20. [ r ]
+  in
+  let path t expected =
+    let p = A.polyline t in
+    Bigarray.Array1.dim p = Array.length expected
+    && Array.for_all2
+         (fun a b -> Float.abs (a -. b) <= 1e-4)
+         (Array.init (Array.length expected) (Bigarray.Array1.get p))
+         expected
+  in
+  let first = road [| 10.; 0.; 0.; 0.; br; br |]
+      [| 10.; 0.; 5.; 1.; 0.; 0.; br; br |] in
+  let next = road [| 10.; 0.; 20.; 0.; br; br |]
+      [| 10.; 0.; 15.; -1.; 20.; 0.; br; br |] in
+  let src = f32 [| 102.; 20.; 110.03; 20.; 118.; 20. |] in
+  let t = Option.get (A.create src ~points:3 src) in
+  check "route: reverse span, partial start and unmatched fallback"
+    (match_chunk t 1 first && A.matched t = 1
+     && path t [| 102.; 20.4; 105.; 21.; 110.; 20.; 118.; 20. |]) "";
+  check "route: adjacent chunk replaces the fallback and moves the marker"
+    (not (match_chunk t 1 first) && match_chunk t 2 next && A.matched t = 2
+     && path t [| 102.; 20.4; 105.; 21.; 110.; 20.; 115.; 19.; 118.; 19.6 |]
+     && A.endpoint t 1 = Some (118., 19.6)) "";
+  let two = f32 [| 108.; 20.; 102.; 20. |] in
+  let u = Option.get (A.create two ~points:2 two) in
+  check "route: both ends inside a single span"
+    (match_chunk u 0 first && path u [| 108.; 20.4; 105.; 21.; 102.; 20.4 |])
+    "";
+  let apart = [| 0.; 0.; 2.; 0.; br; br; 8.; 0.; 10.; 0.; br; br |] in
+  let v = Option.get (A.create two ~points:2 two) in
+  check "route: no match across a break"
+    (not (match_chunk v 0 (road apart apart)) && A.matched v = 0) ""
+
 let test_dash () =
   let module Dash = Map_format.Dash in
   let xy =
@@ -5838,6 +5896,7 @@ let () =
       test_db_processes dir ~work;
       print_peak "phases' parent"
   | None -> ());
+  test_route_alignment ();
   test_dash ();
   test_pattern ();
   test_offset ();
