@@ -838,6 +838,16 @@ let test_classifier () =
             = (false, false))
        T.all)
     "";
+  let off = { T.cycling = Some false; hiking = Some true } in
+  check "Map_theme routes: a theme switched to turns its own on"
+    (T.shows_routes T.Cycling (T.switch_routes ~from:T.General T.Cycling off)
+     = (true, true)
+    && T.shows_routes T.General
+         (T.switch_routes ~from:T.Cycling T.General
+            { off with cycling = Some true })
+       = (false, true)
+    && T.switch_routes ~from:T.General T.Dark off = off)
+    "";
   check "Map_theme POI zoom promotion/demotion"
     (T.label_zoom T.Outdoor "poi_peak" 14. < 14.
     && T.label_zoom T.Outdoor "poi_restaurant" 17. > 17.

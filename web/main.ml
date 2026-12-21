@@ -1486,11 +1486,13 @@ let sync_theme_chrome th =
   | None -> ()
 
 let apply_theme ?(auto = false) app th =
+  app.routes <- Map_theme.switch_routes ~from:app.theme th app.routes;
   app.theme <- th;
   app.theme_auto <- auto;
   sync_theme_chrome th;
   (match app.scene with
   | Chunked (r, _) ->
+      Chunk_renderer.set_routes r app.routes;
       Chunk_renderer.set_theme r th;
       app.background <- Chunk_renderer.background r
   | Pack _ -> ());
@@ -2614,6 +2616,7 @@ let install_controls app =
       app.sync_route_toggles <-
         (fun () ->
           let cycling, hiking = shown () in
+          save_display app;
           set_cycling cycling;
           set_hiking hiking));
   Option.iter

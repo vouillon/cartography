@@ -410,6 +410,13 @@ let shows_routes theme routes =
   ( Option.value routes.cycling ~default:(theme == Cycling),
     Option.value routes.hiking ~default:(theme == Outdoor) )
 
+let switch_routes ~from theme routes =
+  let involves t = from == t || theme == t in
+  {
+    cycling = (if involves Cycling then None else routes.cycling);
+    hiking = (if involves Outdoor then None else routes.hiking);
+  }
+
 let apply_routes theme routes classes layers =
   match routes with
   | { cycling = None; hiking = None } -> layers

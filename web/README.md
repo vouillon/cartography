@@ -46,7 +46,8 @@ order without a depth buffer), `multidraw=0` (disable `WEBGL_multi_draw` batchin
 opaque fills), `smooth=0` (do not smooth the lines and route overlays of format 3 maps),
 `cycleroutes=0|1` and `hikingroutes=0|1` (marked routes hidden or shown in any map style;
 by default cycle routes in Cycling and hiking routes in Outdoor), `textscale=K` (labels K
-times larger, 0.5 to 3; the Layers menu sets these three too, and remembers them), `casing=0` (no road casings: to
+times larger, 0.5 to 3; the Layers menu sets these three too, and remembers them;
+picking or leaving Cycling or Outdoor there resets the routes of that style), `casing=0` (no road casings: to
 measure their cost), `dash=0` (dashed layers drawn solid, their ornaments left out), `dashfit=0` (no whole number of dash
 periods per line: the pattern starts at each line's first point; below, "Dashed
 strokes"), `labels=0` (no labels: none fetched
