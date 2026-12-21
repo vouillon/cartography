@@ -89,10 +89,6 @@ let bounds_slice lons_v lats_v row =
   done;
   (!x0, !y0, !x1, !y1)
 
-let hilbert_of xs ys =
-  let x0, y0, x1, y1 = bounds xs ys in
-  Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2)
-
 let hilbert_of_slice lons_v lats_v row =
   let x0, y0, x1, y1 = bounds_slice lons_v lats_v row in
   Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2)
@@ -141,21 +137,6 @@ module Label = struct
   let lats = Table.list def Type.int "lats"
   let hilbert = Table.int def "hilbert"
 end
-
-let emit out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id ~lons
-    ~lats =
-  let o = Rows.record out in
-  Record.set_int o Label.cls cls;
-  Record.set_int o Label.priority priority;
-  Record.set_float o Label.min_zoom min_zoom;
-  Record.set_float o Label.max_zoom max_zoom;
-  Record.set_string o Label.text text;
-  Record.set_int o Label.osm_type osm_type;
-  Record.set_int o Label.osm_id osm_id;
-  Record.set_int_array o Label.lons lons;
-  Record.set_int_array o Label.lats lats;
-  Record.set_int o Label.hilbert (hilbert_of lons lats);
-  Rows.commit out
 
 let emit_point out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id
     ~lon ~lat =

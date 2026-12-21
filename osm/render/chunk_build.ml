@@ -301,20 +301,14 @@ let[@inline always] i32_set (a : Engine_buffer.int32s) i v =
 let[@inline always] fits_i32 (x : int) =
   (x + 0x80000000) land lnot 0xffffffff = 0
 
-let empty_i32 = Engine_buffer.create Engine_buffer.int32 0
-
-(* Slice metadata packed into one int32s of length [8 * s_stride] where [s_stride = sn + 1]:
+(* Slice metadata packed into one int32s of length [8 * s_stride] where [s_stride] is
+   the number of features + 1:
    slot 0: cls, 1: bucket, 2: flags ((info_code lsl 1) lor closed), 3: points,
    4: bytes, 5: v_off, 6: p_off, 7: t_off. *)
 type v3_slice = {
-  sn : int;
   s_stride : int;
   s_meta : Engine_buffer.int32s;
   s_id : Engine_buffer.int64s;
-  s_bx0 : float array;
-  s_by0 : float array;
-  s_bx1 : float array;
-  s_by1 : float array;
   s_ixs : Engine_buffer.int32s;
   s_iys : Engine_buffer.int32s;
   s_parts : Engine_buffer.int32s;
@@ -376,18 +370,18 @@ let destroy_v3_chunk_buf (c : v3_chunk_buf) =
   ignore (Engine_buffer.try_destroy c.c_tris)
 
 type v3_slice_buf = {
-  mutable sb_cap : int;
-  mutable sb_meta : Engine_buffer.int32s;
-  mutable sb_id : Engine_buffer.int64s;
-  mutable sb_bx0 : float array;
-  mutable sb_by0 : float array;
-  mutable sb_bx1 : float array;
-  mutable sb_by1 : float array;
+  sb_cap : int;
+  sb_meta : Engine_buffer.int32s;
+  sb_id : Engine_buffer.int64s;
+  sb_bx0 : float array;
+  sb_by0 : float array;
+  sb_bx1 : float array;
+  sb_by1 : float array;
   mutable sb_ixs : Engine_buffer.int32s;
   mutable sb_iys : Engine_buffer.int32s;
   mutable sb_parts : Engine_buffer.int32s;
   mutable sb_tris : Engine_buffer.int32s;
-  mutable sb_fb : bytes;
+  sb_fb : bytes;
 }
 
 let new_v3_slice_buf ~cap ~v_cap ~p_cap ~t_cap =
@@ -3167,14 +3161,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
                             done;
                             let slice : v3_slice =
                               {
-                                sn = len;
                                 s_stride = ss;
                                 s_meta = sm;
                                 s_id;
-                                s_bx0;
-                                s_by0;
-                                s_bx1;
-                                s_by1;
                                 s_ixs;
                                 s_iys;
                                 s_parts;
