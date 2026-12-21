@@ -26,11 +26,12 @@
     full detail, sorted by Hilbert key, type and id); per tier
     [render/labels<k>]: the labels whose zooms meet the tier's (with a margin of
     0.5 levels, beyond the loader's hysteresis), line paths simplified at a
-    pixel of the tier's detail zoom, dropped when shorter than a guess of their
-    text's width at the tier's most detailed zoom, and cut into pieces of at
-    most 1024 pixels at the detail zoom ([piece] numbers them). Every UDF is a
-    pure function of its row: the tables, hence the files, are the same on any
-    number of domains. *)
+    pixel of the tier's detail zoom (kept exact in a tier without
+    simplification, to stay on its roads when overzoomed), dropped when shorter
+    than a guess of their text's width at the tier's most detailed zoom, and cut
+    into pieces of at most 1024 pixels at the detail zoom ([piece] numbers
+    them). Every UDF is a pure function of its row: the tables, hence the files,
+    are the same on any number of domains. *)
 
 open Engine
 

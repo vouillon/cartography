@@ -2036,7 +2036,25 @@ let test_primitives () =
     && has u0 0 && has u1 0 && no_overlaps u1)
     ""
 
+(* The last tier draws exact roads up to z22: its label paths must keep a bend of
+   about 1 m, below a pixel of its detail zoom. *)
+let test_tier_paths () =
+  let cls = Osm_render.Label_style.index "road_minor" in
+  let lons = [| 0; 10_000; 20_000 |] and lats = [| 0; 90; 0 |] in
+  let points tr =
+    match Osm_render.Labels.tier_pieces tr ~cls ~text:"A" lons lats with
+    | [ (xs, _) ] -> Array.length xs
+    | _ -> -1
+  in
+  let tiers = Osm_render.Tiers.defaults in
+  let last = tiers.(Array.length tiers - 1) in
+  check "exact label path in the last tier" (points last = 3) "";
+  check "simplified label path in the other tiers"
+    (points { last with Osm_render.Tiers.tolerance_px = 0.5 } = 2)
+    ""
+
 let () =
+  test_tier_paths ();
   test_wrap ();
   test_poi_icon_fallback ();
   test_primitives ();

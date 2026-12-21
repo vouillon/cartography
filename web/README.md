@@ -1912,7 +1912,8 @@ wood areas (at the pole of inaccessibility of their largest polygon, from the zo
 they are about 80 by 80 pixels) and named roads, rivers and streams (motorways by `ref`),
 whose ways of one class and text are joined end to end (`Line_merge`, keyed by the text,
 across bridges) so that a street is one label path. Per tier, the labels whose zooms
-meet the tier's, line paths simplified at a pixel of the tier's detail zoom, dropped when
+meet the tier's, line paths simplified at a pixel of the tier's detail zoom (exact in the
+last tier, as its roads are: a pixel at z16 is 64 at z22), dropped when
 shorter than their text, and cut into pieces of 1024 pixels; sorted by the tiers' key
 (Hilbert in Web Mercator) and stored as label chunks (cut by size only; in format 3 also
 at jumps, and deflated: above) (`osm/render/format/map_labels.mli`) after the geometry chunks

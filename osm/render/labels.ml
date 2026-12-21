@@ -2049,13 +2049,16 @@ let placement cls : Map_labels.placement =
   if is_poi cls then Point else Label_style.classes.(cls).style.placement
 
 (* The pieces of one label in a tier: a point label as it is; a line label simplified (1
-   pixel at the tier's detail zoom), dropped when shorter than a guess of its text at
-   the most detailed zoom the tier is drawn at, and cut into pieces of at most 1024
-   pixels at the detail zoom. *)
+   pixel at the tier's detail zoom; not at all in a tier whose geometry is exact: it is
+   drawn far beyond its detail zoom, where the text would leave its road), dropped when
+   shorter than a guess of its text at the most detailed zoom the tier is drawn at, and
+   cut into pieces of at most 1024 pixels at the detail zoom. *)
 let tier_pieces_line_n (tr : Tiers.tier) ~cls ~text px_in lats_in n_in =
   let c = Label_style.classes.(cls) in
   let py_in = project_y_scratch lats_in n_in in
-  let tolerance = pixel_m tr.detail_zoom /. unit_m in
+  let tolerance =
+    if tr.tolerance_px =. 0. then 0. else pixel_m tr.detail_zoom /. unit_m
+  in
   let kept =
     Spatial_geom.Simplify.line_arrays ~tolerance px_in py_in ~off:0 ~len:n_in
   in
