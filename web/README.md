@@ -144,6 +144,15 @@ Every fifth contour is heavier and carries occasional elevation numbers
 in metres. Below z9 only hillshade is drawn. Use `contourlabels=0` to hide
 just the numbers, or `labels=0` to hide all labels.
 
+Atmospheric shading gives low slopes bluer shadows and high slopes
+warmer, brighter highlights. The transition uses absolute elevation from
+300 to 2,600 metres, so a high valley receives the same treatment as a ridge
+at the same elevation. Flat ground stays transparent. From z9 to z15,
+hillshade contrast rises smoothly from 75% to 100% while vertical exaggeration
+decreases continuously from 1.5× to 1×. Contour positions and colours are
+independent of these adjustments. Append `&atmosphere=0` to compare with
+the original lighting and stepped exaggeration.
+
 The shader estimates spacing from the local height gradient. It fades minor
 lines as their spacing drops from 8 to 4 CSS pixels. Major lines remain
 until their own spacing falls from 6 to 3 CSS pixels. A high-DPI screen

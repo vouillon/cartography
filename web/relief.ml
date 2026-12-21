@@ -34,8 +34,8 @@ uniform float u_blendWidth;     // native detail texels
 uniform int u_parentSlot;
 uniform vec3 u_parentUV;
 uniform vec2 u_parentHeight;    // base relative to detail base, step
-uniform float u_step;           // height step in metres
-uniform vec3 u_style;           // exaggeration, minor interval, device pixel ratio
+uniform vec2 u_height;          // tile base and height step, metres
+uniform vec4 u_style;           // exaggeration, minor interval, DPR, contrast (0: original shading)
 uniform float u_texelsPerPx;    // texels per device pixel
 uniform vec2 u_phase;           // CPU float64: fract(base / vec2(minor, major))
 uniform vec4 u_stepSplit;       // CPU float64: (minorHi, minorLo, majorHi, majorLo)
@@ -98,7 +98,7 @@ vec3 detailWeight(vec2 pos) {
   return vec3(outer.x*gap.x, outer.yz*gap.x + gap.yz*outer.x);
 }
 
-vec4 shade(vec3 n) {
+vec4 shade(vec3 n, float elevation) {
   // SW, W, NW and N, weighted by the squared slope in each direction.
   vec4 d = vec4(-0.707107*(n.x+n.y), -n.x, 0.707107*(n.y-n.x), n.y);
   vec4 w = d*d * vec4(0.85, 1., 1.15, 1.) + 1e-6;
@@ -107,10 +107,22 @@ vec4 shade(vec3 n) {
   float delta = dot(light, w)/dot(w, vec4(1.)) - sin(alt);
   float lit = 0.34 * max(0., delta/(1.-sin(alt)));
   float dark = 0.45 * max(0., -delta/sin(alt));
-  const vec3 shadow = vec3(0.16, 0.20, 0.29);
-  vec4 relief = vec4(lit*vec3(1., 0.98, 0.89) + dark*shadow, lit+dark);
+  vec3 shadow = vec3(0.16, 0.20, 0.29);
+  vec3 sun = vec3(1., 0.98, 0.89);
+  float contrast = u_style.w;
+  if (contrast > 0.) {
+    // Absolute heights keep the same tint across tiles and DEM levels.
+    // Modulate only the existing slope lighting, leaving flats transparent.
+    float high = smoothstep(300., 2600., elevation);
+    shadow = mix(vec3(0.16, 0.24, 0.40), vec3(0.14, 0.18, 0.27), high);
+    sun = mix(sun, vec3(1., 0.96, 0.82), high);
+    lit *= 1. + 0.20 * high;
+  } else {
+    contrast = 1.;
+  }
+  vec4 relief = vec4(lit*sun + dark*shadow, lit+dark);
   float cliff = 0.22 * smoothstep(0.08, 0.72, 1.-n.z);
-  return cliff*vec4(shadow*0.55, 1.) + (1.-cliff)*relief;
+  return contrast * (cliff*vec4(shadow*0.55, 1.) + (1.-cliff)*relief);
 }
 
 float line(float h0, float relH, float grad, float worldSlope,
@@ -147,14 +159,14 @@ float inkMask() {
 void main() {
   vec2 p = 2. + 256.*uv;
   float h0;
-  vec3 h = surface(p, u_slot, u_step, h0);
+  vec3 h = surface(p, u_slot, u_height.y, h0);
   if (u_edges != 0) {
     vec3 w = detailWeight(256.*uv);
     if (w.x < 1.) {
       float anchor;
       vec2 parent = u_parentUV.xy + u_parentUV.z * uv;
       vec3 coarse = surface(2. + 256.*parent, u_parentSlot, u_parentHeight.y, anchor);
-      float delta = u_parentHeight.x + (anchor*u_parentHeight.y - h0*u_step)
+      float delta = u_parentHeight.x + (anchor*u_parentHeight.y - h0*u_height.y)
                     + (coarse.x - h.x);
       // Differentiate the blended elevation, including the changing weight.
       // Retain the fine anchor for phase-reduced contour calculations.
@@ -164,7 +176,9 @@ void main() {
   }
   vec2 rawSlope = h.yz * v_invMetres;
   vec2 slope = rawSlope * u_style.x;
-  colour = shade(normalize(vec3(-slope.x, slope.y, 1.)));
+  // Only shading needs absolute elevation. Keep the relative height for contours.
+  float elevation = u_height.x + h0*u_height.y + h.x;
+  colour = shade(normalize(vec3(-slope.x, slope.y, 1.)), elevation);
   if (u_style.y > 0.) {
     float worldSlope = length(rawSlope);
     if (worldSlope > 0.005) {
@@ -239,9 +253,9 @@ type layer = {
   mutable retry_timer : bool;
   bounds : [ `vec4 ] WebGL.uniformLocation Js.t;
   uv : [ `vec3 ] WebGL.uniformLocation Js.t;
-  step : Js.number_t WebGL.uniformLocation Js.t;
+  height : [ `vec2 ] WebGL.uniformLocation Js.t;
   scale : [ `vec3 ] WebGL.uniformLocation Js.t;
-  style : [ `vec3 ] WebGL.uniformLocation Js.t;
+  style : [ `vec4 ] WebGL.uniformLocation Js.t;
   texels_per_px : Js.number_t WebGL.uniformLocation Js.t;
   phase : [ `vec2 ] WebGL.uniformLocation Js.t;
   step_split : [ `vec4 ] WebGL.uniformLocation Js.t;
@@ -276,6 +290,7 @@ type state = Loading | Loaded of layer | Empty
 
 type t = {
   gl : Gl.ctx;
+  atmosphere : bool;
   mutable state : state;
   directory : Dem_stack.t option Promise.t;
   on_change : unit -> unit;
@@ -341,7 +356,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     source;
     bounds = uniform "u_bounds";
     uv = uniform "u_uv";
-    step = uniform "u_step";
+    height = uniform "u_height";
     scale = uniform "u_scale";
     style = uniform "u_style";
     texels_per_px = uniform "u_texelsPerPx";
@@ -379,9 +394,11 @@ let status l i =
 
 let wanted l i = Int_tbl.mem l.wanted i
 
-let create gl ~labels ~store ~urls ~capacity ~on_change =
+let create ?(atmosphere = true) gl ~labels ~store ~urls ~capacity ~on_change =
   let directory, resolve, _ = Promise.with_resolvers () in
-  let t = { gl; state = Loading; on_change; settled = false; directory } in
+  let t =
+    { gl; atmosphere; state = Loading; on_change; settled = false; directory }
+  in
   let empty () =
     t.state <- Empty;
     t.settled <- true;
@@ -923,6 +940,14 @@ let draw t frame (cam : Camera.t) =
         let gl = t.gl in
         let x, y, _, _ = geometry frame cam first.z in
         let ex, interval = style cam in
+        (* Fade from regional to local contrast independently of the contour
+           interval. Ease the slope exaggeration down continuously as well. *)
+        let ex, contrast =
+          if t.atmosphere then
+            let z = Float.max 0. (Float.min 1. ((cam.zoom -. 9.) /. 6.)) in
+            (1.5 -. (0.5 *. z), 0.75 +. (0.25 *. z *. z *. (3. -. (2. *. z))))
+          else (ex, 0.)
+        in
         let dev_ppu = Camera.pixels_per_unit cam *. cam.dpr in
         gl##useProgram l.program;
         gl##bindVertexArray_ Js.null;
@@ -935,8 +960,8 @@ let draw t frame (cam : Camera.t) =
         end;
         gl##activeTexture gl##._TEXTURE0;
         gl##bindTexture gl##._TEXTURE_2D_ARRAY_ l.texture;
-        gl##uniform3f l.style (Js.float ex) (Js.float interval)
-          (Js.float cam.dpr);
+        gl##uniform4f l.style (Js.float ex) (Js.float interval)
+          (Js.float cam.dpr) (Js.float contrast);
         l.fallbacks <- 0;
         l.blended <- 0;
         let calls = ref 0 and last_tpp_z = ref (-1) in
@@ -958,7 +983,7 @@ let draw t frame (cam : Camera.t) =
                   (Js.float (y tile.y))
                   (Js.float (x (tile.x + 1)))
                   (Js.float (y (tile.y + 1)));
-                gl##uniform1f l.step (Js.float r.step);
+                gl##uniform2f l.height (Js.float r.base) (Js.float r.step);
                 gl##uniform3f l.scale
                   (Js.float (Float.pi -. (float ay *. span)))
                   (Js.float span) (Js.float texels_per_m);

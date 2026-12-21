@@ -175,6 +175,8 @@ try {
   // a zoom, even on a vector-only map. Isolate terrain for this comparison.
   const noLabels = '&dem=' + file + '&store=0&labels=0';
   assert.equal(await frame(noLabels, true), withoutLabels);
+  assert.notEqual(await frame(noLabels + '&atmosphere=0', true), withoutLabels,
+                  'atmospheric shading should change the slopes around Steg');
   assert.equal(await frame(noLabels, true, {zoom: true}), withoutLabels);
   assert.notEqual(await frame(query + '&target=js', true), await frame('&target=js', true));
   if (min <= 6) {

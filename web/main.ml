@@ -3151,7 +3151,10 @@ let start_map hud url buf ~fetch_ms ~routing =
             !app
         in
         Some
-          (Relief.create gl ~labels ~store:!Offline.store ~urls ~capacity
+          (Relief.create
+             ~atmosphere:
+               (not (Option.equal String.equal (param "atmosphere") (Some "0")))
+             gl ~labels ~store:!Offline.store ~urls ~capacity
              ~on_change:on_relief_change)
   in
   let a =

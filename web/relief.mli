@@ -5,6 +5,7 @@
 type t
 
 val create :
+  ?atmosphere:bool ->
   Gl.ctx ->
   labels:bool ->
   store:Store.t option ->
