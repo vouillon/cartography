@@ -20,6 +20,26 @@ val apply_manifest : t -> Map_manifest.t -> Map_manifest.t
 (** Returns [m] with themed [background] and [layers]. Identity for {!General}.
 *)
 
+type routes = { cycling : bool option; hiking : bool option }
+(** Marked cycle and hiking routes: shown or hidden whatever the theme, or
+    ([None]) as the theme has them. *)
+
+val theme_routes : routes
+(** As the theme has them: cycle routes in {!Cycling}, hiking routes in
+    {!Outdoor}. *)
+
+val shows_routes : t -> routes -> bool * bool
+(** Whether cycle and hiking routes are shown. *)
+
+val apply_routes :
+  t ->
+  routes ->
+  string array ->
+  Map_manifest.layer array ->
+  Map_manifest.layer array
+(** Applies the choice to the layers of theme [t] ({!apply_layers}), adding and
+    removing none. *)
+
 val layer_colour :
   t -> string -> Map_manifest.layer -> zoom:float -> Map_pack.colour
 (** [layer_colour theme cls layer ~zoom]: effective base colour for [layer] at

@@ -264,15 +264,24 @@ let reset t =
   clear t;
   t.resets <- t.resets + 1
 
+let forget_fonts t =
+  Pair_tbl.reset t.widths;
+  Pair_tbl.reset t.widths_old;
+  Array.fill t.font_cache 0 (Array.length t.font_cache) "";
+  t.font <- "";
+  t.tracking <- nan
+
+let restyled t =
+  forget_fonts t;
+  Pair_tbl.reset t.pre;
+  t.pre_bytes <- 0;
+  reset t
+
 let set_dpr t dpr =
   if dpr =. t.dpr then false
   else begin
     t.dpr <- dpr;
-    Pair_tbl.reset t.widths;
-    Pair_tbl.reset t.widths_old;
-    Array.fill t.font_cache 0 (Array.length t.font_cache) "";
-    t.font <- "";
-    t.tracking <- nan;
+    forget_fonts t;
     let h = atlas_height ?rows:t.rows dpr in
     if h <> t.ah then begin
       if Option.is_none t.drawer then t.canvas##.height := h;

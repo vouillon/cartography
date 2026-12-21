@@ -43,8 +43,10 @@ instead of the Rust decoder) or `decoder=bytes` (the same, through OCaml bytes),
 (draw tier K at every zoom), `cache=MB` (the cache limit, default 96), `layering=0`
 (ignore the bridge layers: the M6a drawing order), `depth=0` (draw fills in painter's
 order without a depth buffer), `multidraw=0` (disable `WEBGL_multi_draw` batching for
-opaque fills), `smooth=1` (smooth lines and route overlays in format 3 maps,
-off by default), `casing=0` (no road casings: to
+opaque fills), `smooth=0` (do not smooth the lines and route overlays of format 3 maps),
+`cycleroutes=0|1` and `hikingroutes=0|1` (marked routes hidden or shown in any map style;
+by default cycle routes in Cycling and hiking routes in Outdoor), `textscale=K` (labels K
+times larger, 0.5 to 3; the Layers menu sets these three too, and remembers them), `casing=0` (no road casings: to
 measure their cost), `dash=0` (dashed layers drawn solid, their ornaments left out), `dashfit=0` (no whole number of dash
 periods per line: the pattern starts at each line's first point; below, "Dashed
 strokes"), `labels=0` (no labels: none fetched
@@ -63,7 +65,7 @@ release stops the map dead and a wheel notch zooms at once, as before),
 `flingdecay=MS` (the time constant of a pan fling, default 300), `pinchdecay=MS` (of a
 pinch's, default 200), `wheelease=MS` (a wheel notch's ease, default 150; 0: none).
 
-**Line and route smoothing** (`smooth=1`). Run `tricodec-rs/build-wasm.sh` before
+**Line and route smoothing** (`smooth=0` disables it). Run `tricodec-rs/build-wasm.sh` before
 building the site to update the decoder. Existing maps work unchanged. The decoder
 interpolates gentle bends with centripetal Catmull–Rom curves once per chunk at
 full detail (normally z14+). It retains original vertices, leaves sharp turns alone,

@@ -142,6 +142,10 @@ val set_theme : t -> Map_format.Map_theme.t -> unit
 (** Sets the active runtime theme for label/POI zoom filtering (locally and in
     the worker, if attached), resetting placement chains cleanly. *)
 
+val set_text_scale : t -> float -> unit
+(** The size of every text, relative to the map's styles (1 at first). Also in
+    the worker, if attached. *)
+
 type stats = {
   candidates : int;
       (** Labels of the set eligible at the step shown (points of interest

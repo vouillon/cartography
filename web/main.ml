@@ -50,6 +50,9 @@ type app = {
   mutable needs_resize : bool;
   mutable context_lost : bool;
   mutable hud_hidden : bool;
+  mutable routes : Map_theme.routes;
+  mutable text_scale : float;
+  mutable sync_route_toggles : unit -> unit;
   mutable relief_enabled : bool;
   mutable last_hud_ms : float;
   dpr_override : float option;
@@ -1500,6 +1503,7 @@ let apply_theme ?(auto = false) app th =
       btn##.className :=
         Js.string (if active then "style-btn active" else "style-btn"))
     app.theme_buttons;
+  app.sync_route_toggles ();
   Js.Unsafe.set
     (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
     (Js.string "theme")
@@ -2065,6 +2069,54 @@ let load_saved_state url =
         | _ -> None)
     | _ -> None
 
+let persists () =
+  (not (Option.equal String.equal (param "hud") (Some "0")))
+  && Option.is_none (param "bench")
+
+(* The display choices (Layers menu), for every map: key=value, separated by ';'. *)
+let display_key = "osm-ng:display"
+
+let load_display () =
+  let raw : Js.Unsafe.any =
+    Js.Unsafe.fun_call
+      (Js.Unsafe.js_expr
+         "(function(k){ try { return localStorage.getItem(k); } catch(e){ \
+          return null; } })")
+      [| Js.Unsafe.inject (Js.string display_key) |]
+  in
+  if Js.Unsafe.equals raw Js.null then []
+  else
+    String.split_on_char ';' (Js.to_string (Js.Unsafe.coerce raw))
+    |> List.filter_map (fun kv ->
+        match String.split_on_char '=' kv with
+        | [ k; v ] -> Some (k, v)
+        | _ -> None)
+
+let save_display app =
+  let route name = function
+    | None -> []
+    | Some b -> [ (name ^ if b then "=1" else "=0") ]
+  in
+  let v =
+    String.concat ";"
+      (route "cycleroutes" app.routes.cycling
+      @ route "hikingroutes" app.routes.hiking
+      @
+      if app.text_scale =. 1. then []
+      else [ Printf.sprintf "textscale=%g" app.text_scale ])
+  in
+  if persists () then
+    ignore
+      (Js.Unsafe.fun_call
+         (Js.Unsafe.js_expr
+            "(function(k,v){ try { localStorage.setItem(k,v); } catch(e){} })")
+         [|
+           Js.Unsafe.inject (Js.string display_key);
+           Js.Unsafe.inject (Js.string v);
+         |])
+
+let large_text = 1.3
+
 let make_saver ~enabled app =
   if not enabled then fun () -> ()
   else
@@ -2530,16 +2582,57 @@ let install_controls app =
           sync ();
           on_toggle !state;
           Js._false);
-    Dom.appendChild pop btn
+    Dom.appendChild pop btn;
+    fun on ->
+      state := on;
+      sync ()
   in
+  let add_toggle ~id ~label ~initial ~on_toggle =
+    let _set : bool -> unit = make_toggle ~id ~label ~initial ~on_toggle in
+    ()
+  in
+  (match app.scene with
+  | Pack _ -> ()
+  | Chunked (r, _) ->
+      let shown () = Map_theme.shows_routes app.theme app.routes in
+      let choose routes =
+        app.routes <- routes;
+        Chunk_renderer.set_routes r routes;
+        save_display app;
+        request app
+      in
+      let set_cycling =
+        make_toggle ~id:"toggle-cycle-routes" ~label:"Cycle routes"
+          ~initial:(fst (shown ()))
+          ~on_toggle:(fun on -> choose { app.routes with cycling = Some on })
+      in
+      let set_hiking =
+        make_toggle ~id:"toggle-hiking-routes" ~label:"Hiking routes"
+          ~initial:(snd (shown ()))
+          ~on_toggle:(fun on -> choose { app.routes with hiking = Some on })
+      in
+      app.sync_route_toggles <-
+        (fun () ->
+          let cycling, hiking = shown () in
+          set_cycling cycling;
+          set_hiking hiking));
+  Option.iter
+    (fun ll ->
+      add_toggle ~id:"toggle-large-text" ~label:"Larger text"
+        ~initial:(app.text_scale >. 1.) ~on_toggle:(fun on ->
+          app.text_scale <- (if on then large_text else 1.);
+          Label_layer.set_text_scale ll app.text_scale;
+          save_display app;
+          request app))
+    app.labels;
   (match app.relief with
   | None -> ()
   | Some _ ->
-      make_toggle ~id:"toggle-relief" ~label:"Terrain relief"
+      add_toggle ~id:"toggle-relief" ~label:"Terrain relief"
         ~initial:app.relief_enabled ~on_toggle:(fun on ->
           app.relief_enabled <- on;
           request app));
-  make_toggle ~id:"toggle-hud" ~label:"Debug HUD" ~initial:(not app.hud_hidden)
+  add_toggle ~id:"toggle-hud" ~label:"Debug HUD" ~initial:(not app.hud_hidden)
     ~on_toggle:(fun on ->
       app.hud_hidden <- not on;
       Hud.set_visible app.hud on;
@@ -2559,6 +2652,13 @@ let install_controls app =
   let set_open v =
     is_open := v;
     pop##.className := Js.string (if v then "open" else "");
+    (* Level with its button, or lower where its top would leave the screen. *)
+    pop##.style##.bottom := Js.string "0px";
+    if v then begin
+      let top = Js.to_float pop##getBoundingClientRect##.top in
+      if top <. 8. then
+        pop##.style##.bottom := Js.string (Printf.sprintf "%.0fpx" (top -. 8.))
+    end;
     layers_btn##.className :=
       Js.string (if v then "map-btn active" else "map-btn");
     layers_btn##setAttribute
@@ -2638,7 +2738,8 @@ let install_controls app =
   Dom.appendChild bar loc_btn;
   Dom.appendChild document##.body bar
 
-let start ?(theme = Map_theme.General) ?(theme_auto = false) ?labels ?relief hud
+let start ?(theme = Map_theme.General) ?(theme_auto = false)
+    ?(routes = Map_theme.theme_routes) ?(text_scale = 1.) ?labels ?relief hud
     ~url ~scene ~gl ~canvas ~(frame : Map_pack.frame) ~background ~info
     ~overlays ~zero_copy ~routing =
   let cam = Camera.create () in
@@ -2687,6 +2788,9 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false) ?labels ?relief hud
       needs_resize = true;
       context_lost = false;
       hud_hidden;
+      routes;
+      text_scale;
+      sync_route_toggles = ignore;
       relief_enabled = true;
       last_hud_ms = neg_infinity;
       dpr_override = dpr_param ();
@@ -2714,10 +2818,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false) ?labels ?relief hud
     }
   in
   app_ref := Some app;
-  let persist_enabled =
-    (not (Option.equal String.equal (param "hud") (Some "0")))
-    && Option.is_none (param "bench")
-  in
+  let persist_enabled = persists () in
   app.schedule_save <- make_saver ~enabled:persist_enabled app;
   app.update_scale <- install_meta app;
   let inspect_at, inspect_point, refresh_inspect, close_inspect =
@@ -2956,10 +3057,7 @@ let start_map hud url buf ~fetch_ms ~routing =
         && match param "shadows" with Some "0" -> false | _ -> true)
       ~depth ~multidraw gl m
   in
-  let persist_enabled =
-    (not (Option.equal String.equal (param "hud") (Some "0")))
-    && Option.is_none (param "bench")
-  in
+  let persist_enabled = persists () in
   let theme, theme_auto =
     match param "theme" with
     | Some s when String.equal (String.lowercase_ascii s) "auto" ->
@@ -2976,6 +3074,28 @@ let start_map hud url buf ~fetch_ms ~routing =
     | None -> (Map_theme.General, false)
   in
   if theme != Map_theme.General then Chunk_renderer.set_theme renderer theme;
+  (* cycleroutes=0|1, hikingroutes=0|1, textscale=K: else as last chosen. *)
+  let saved = if persist_enabled then load_display () else [] in
+  let display name =
+    match param name with
+    | Some _ as v -> v
+    | None -> Poly.List.assoc_opt name saved
+  in
+  let route name =
+    match display name with
+    | Some "1" -> Some true
+    | Some "0" -> Some false
+    | _ -> None
+  in
+  let routes : Map_theme.routes =
+    { cycling = route "cycleroutes"; hiking = route "hikingroutes" }
+  in
+  Chunk_renderer.set_routes renderer routes;
+  let text_scale =
+    match Option.bind (display "textscale") float_of_string_opt with
+    | Some k when k >=. 0.5 && k <=. 3. -> k
+    | _ -> 1.
+  in
   (* M9: [casing=0] leaves road casings out (to measure their cost). *)
   (match param "casing" with
   | Some "0" -> Chunk_renderer.set_casing renderer false
@@ -3053,6 +3173,7 @@ let start_map hud url buf ~fetch_ms ~routing =
             gl m
         in
         if theme != Map_theme.General then Label_layer.set_theme ll theme;
+        Label_layer.set_text_scale ll text_scale;
         Some ll
   in
   if Option.is_none labels then Chunk_loader.set_labels loader false;
@@ -3160,7 +3281,7 @@ let start_map hud url buf ~fetch_ms ~routing =
              ~on_change:on_relief_change)
   in
   let a =
-    start ~theme ~theme_auto ?labels ?relief hud ~url
+    start ~theme ~theme_auto ~routes ~text_scale ?labels ?relief hud ~url
       ~scene:(Chunked (renderer, loader))
       ~gl ~canvas ~frame:m.frame
       ~background:(Chunk_renderer.background renderer)

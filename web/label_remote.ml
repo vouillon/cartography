@@ -78,6 +78,8 @@ type t = {
   mutable ah : int;
   mutable theme : Map_theme.t;
   mutable theme_sent : Map_theme.t;
+  mutable text_scale : float;
+  mutable text_scale_sent : float;
   mutable pages_ok : bool;
   mutable map_ok : bool;
   mutable want : (int list * bool * bool * float * float * int) option;
@@ -231,6 +233,10 @@ let set_images t ~box ~inner ~ppu ~atlas_gen =
   t.atlas_gen <- atlas_gen
 
 let set_theme t theme = t.theme <- theme
+let set_text_scale t k = t.text_scale <- k
+
+(* Images of texts of another size are not the page's. *)
+let offer t d = to_float (field d "textScale") =. t.text_scale && t.on_offer d
 
 (* The view left the box last sent, or the atlas was emptied: sent again. *)
 let images_moved t =
@@ -299,6 +305,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
         || (not (Bool.equal pages_ok t.pages_ok))
         || (not (Bool.equal map_ok t.map_ok))
         || dpr <>. t.dpr || ah <> t.ah || t.theme != t.theme_sent
+        || t.text_scale <>. t.text_scale_sent
         || images_moved t
       then begin
         let box =
@@ -325,6 +332,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
             ("dpr", num dpr);
             ("ah", inj ah);
             ("theme", str (Map_theme.to_string t.theme));
+            ("textScale", num t.text_scale);
           ]
         in
         let fields, transfer =
@@ -370,8 +378,10 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
             )
           end
         in
-        if dpr <>. t.dpr || ah <> t.ah || t.theme != t.theme_sent then
-          t.reset_gen <- t.gen + 1;
+        if
+          dpr <>. t.dpr || ah <> t.ah || t.theme != t.theme_sent
+          || t.text_scale <>. t.text_scale_sent
+        then t.reset_gen <- t.gen + 1;
         t.key <- Some key;
         t.zoom <- zoom;
         t.pages_ok <- pages_ok;
@@ -379,6 +389,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
         t.dpr <- dpr;
         t.ah <- ah;
         t.theme_sent <- t.theme;
+        t.text_scale_sent <- t.text_scale;
         t.views <- t.views + 1;
         t.gen <- t.gen + 1;
         post ~transfer t fields
@@ -504,7 +515,7 @@ let on_result t d =
   in
   t.worker_stats <- field d "stats";
   mark t "result";
-  ignore (t.on_offer d : bool);
+  ignore (offer t d : bool);
   t.results <- t.results + 1;
   t.new_cands <- t.new_cands + n_new;
   t.result_bytes <-
@@ -598,6 +609,8 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
       ah = 0;
       theme = Map_theme.General;
       theme_sent = Map_theme.General;
+      text_scale = 1.;
+      text_scale_sent = 1.;
       pages_ok = false;
       map_ok = false;
       want = None;
@@ -709,7 +722,7 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
                                (Js.Unsafe.get (Js.Unsafe.get bufs i)
                                   (Js.string "byteLength"))
                       done);
-                     if t.on_offer d then t.on_change ()
+                     if offer t d then t.on_change ()
                  | "drawn", _ ->
                      mark t "drawn";
                      t.draw_ms <- t.draw_ms +. to_float (field d "ms");

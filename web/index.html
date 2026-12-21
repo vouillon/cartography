@@ -448,8 +448,12 @@
     display: none;
     flex-direction: column;
     gap: 4px;
+    max-height: calc(100dvh - 16px);
+    box-sizing: border-box;
+    overflow-y: auto;
   }
   #layers-popover.open { display: flex; }
+  #layers-popover > * { flex-shrink: 0; }
   .layers-title {
     font-size: 11px;
     font-weight: 600;

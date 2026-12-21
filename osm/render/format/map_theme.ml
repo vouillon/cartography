@@ -402,6 +402,42 @@ let apply_layers theme classes layers =
           { l with paint = dark_paint cls l })
         layers
 
+type routes = { cycling : bool option; hiking : bool option }
+
+let theme_routes = { cycling = None; hiking = None }
+
+let shows_routes theme routes =
+  ( Option.value routes.cycling ~default:(theme == Cycling),
+    Option.value routes.hiking ~default:(theme == Outdoor) )
+
+let apply_routes theme routes classes layers =
+  match routes with
+  | { cycling = None; hiking = None } -> layers
+  | _ ->
+      let cycling, hiking = shows_routes theme routes in
+      (* The paint of the theme that shows them, lighter on the dark map. *)
+      let paint shown th cls dark (l : Map_manifest.layer) =
+        let p =
+          (apply_layers th [| cls |] [| { l with cls = 0 } |]).(0).paint
+        in
+        let colour =
+          if not shown then { p.colour with a = 0. }
+          else if theme == Dark then hex ~a:0.8 dark
+          else p.colour
+        in
+        { l with paint = { p with colour } }
+      in
+      Array.map
+        (fun (l : Map_manifest.layer) ->
+          if l.cls < 0 || l.cls >= Array.length classes then l
+          else
+            match (classes.(l.cls), l.pass) with
+            | ("bicycle_route" as c), Inline ->
+                paint cycling Cycling c 0xb794f6 l
+            | ("hiking_route" as c), Inline -> paint hiking Outdoor c 0xff8a70 l
+            | _ -> l)
+        layers
+
 let apply_manifest theme (m : Map_manifest.t) =
   match theme with
   | General -> m
@@ -476,8 +512,8 @@ let label_zoom theme style_name min_zoom =
       | "poi_aerialway_station" ->
           Float.min min_zoom 13.5
       | "poi_shelter" | "poi_spring" | "poi_hot_spring" | "poi_ford"
-      | "poi_cave" | "poi_lighthouse" | "poi_ruins" | "poi_beach"
-      | "poi_marina" | "poi_caravan_site" ->
+      | "poi_cave" | "poi_lighthouse" | "poi_ruins" | "poi_beach" | "poi_marina"
+      | "poi_caravan_site" ->
           Float.min min_zoom 14.
       | "poi_information" -> Float.min min_zoom 14.5
       | "poi_picnic_site" | "poi_bbq" | "poi_campfire" | "poi_guidepost"

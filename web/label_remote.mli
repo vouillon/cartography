@@ -121,6 +121,9 @@ val set_images :
   atlas_gen:int ->
   unit
 
+val set_text_scale : t -> float -> unit
+(** As {!Label_layer.set_text_scale}, from the next {!view} on. *)
+
 val set_theme : t -> Map_theme.t -> unit
 (** Sets the active runtime theme for label/POI zoom filtering in the worker.
 

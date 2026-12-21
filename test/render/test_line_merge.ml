@@ -817,6 +817,27 @@ let test_classifier () =
   check "Map_theme preserves dash/offset masks"
     (check_theme T.General && check_theme T.Outdoor && check_theme T.Cycling)
     "";
+  let alphas th routes =
+    let tl =
+      T.apply_routes th routes classes (T.apply_layers th classes layers)
+    in
+    let alpha name =
+      Array.fold_left
+        (fun a (l : Map_format.Map_manifest.layer) ->
+          if classes.(l.cls) = name then Float.max a l.paint.colour.a else a)
+        0. tl
+    in
+    (alpha "bicycle_route" > 0., alpha "hiking_route" > 0.)
+  in
+  check "Map_theme routes: the theme's, or as chosen in every theme"
+    (List.for_all
+       (fun th ->
+         alphas th T.theme_routes = T.shows_routes th T.theme_routes
+         && alphas th { cycling = Some true; hiking = Some true } = (true, true)
+         && alphas th { cycling = Some false; hiking = Some false }
+            = (false, false))
+       T.all)
+    "";
   check "Map_theme POI zoom promotion/demotion"
     (T.label_zoom T.Outdoor "poi_peak" 14. < 14.
     && T.label_zoom T.Outdoor "poi_restaurant" 17. > 17.

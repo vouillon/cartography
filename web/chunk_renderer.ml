@@ -365,6 +365,7 @@ type t = {
   offsets : bool;  (** Strokes beside their line drawn (else left out). *)
   shadows : bool;  (** Subtle 2.5D building drop-shadows at high zoom. *)
   mutable theme : Map_theme.t;
+  mutable routes : Map_theme.routes;
   pattern_band : float;  (** {!Map_format.Pattern.steps}'s crossfade band. *)
   line : Line_program.t;
   vao : WebGL2.vertexArrayObject Js.t;
@@ -722,6 +723,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     offsets;
     shadows;
     theme = Map_theme.General;
+    routes = Map_theme.theme_routes;
     pattern_band;
     line = Line_program.create gl;
     vao = gl##createVertexArray;
@@ -779,11 +781,21 @@ let overlays t = t.overlays
 let set_kinds t k = t.kinds <- k
 let set_layering t b = t.layering <- b
 
+let restyle t =
+  let classes = t.base_manifest.classes in
+  let routes = Map_theme.apply_routes t.theme t.routes classes in
+  let m = Map_theme.apply_manifest t.theme t.base_manifest in
+  t.manifest <- { m with layers = routes m.layers };
+  t.flat_layers <-
+    routes (Map_theme.apply_layers t.theme classes t.base_flat_layers)
+
 let set_theme t theme =
   t.theme <- theme;
-  t.manifest <- Map_theme.apply_manifest theme t.base_manifest;
-  t.flat_layers <-
-    Map_theme.apply_layers theme t.base_manifest.classes t.base_flat_layers
+  restyle t
+
+let set_routes t routes =
+  t.routes <- routes;
+  restyle t
 
 let background t = t.manifest.background
 let set_casing t b = t.casing <- b

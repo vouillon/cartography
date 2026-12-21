@@ -233,7 +233,12 @@ type t = {
       (** The tier whose lines are drawn as curves, which line labels follow;
           -1: none. *)
   styles : Map_labels.style array;
+      (** The manifest's own array, which {!Label_remote} reads too: scaled in
+          place by {!set_text_scale}. *)
   atlas_styles : Map_labels.style array;
+  base_styles : Map_labels.style array;
+      (** Those of [atlas_styles] at a text scale of 1. *)
+  mutable text_scale : float;
   atlas : Text_atlas.t;
   program : WebGL.program Js.t;
   ubo : WebGL.buffer Js.t;
@@ -477,6 +482,8 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     smooth_tier;
     styles;
     atlas_styles;
+    base_styles = Array.copy atlas_styles;
+    text_scale = 1.;
     atlas =
       Text_atlas.create ?rows:atlas_rows ~icons:m.extras.icons gl atlas_styles;
     program = p;
@@ -627,6 +634,41 @@ let set_theme t theme =
     t.pending <- true;
     t.dirty <- true;
     Option.iter (fun rem -> Label_remote.set_theme rem.r theme) t.remote
+  end
+
+(* Every width changes: nothing placed stays. *)
+let drop_placed t =
+  t.shown <- None;
+  t.step <- None;
+  t.n_placed <- 0;
+  t.n_pois <- 0;
+  t.eligible_pending <- None;
+  t.items <- [];
+  t.drawn <- [];
+  t.has_lines <- false;
+  t.raster_pending <- false;
+  t.dropped <- 0;
+  t.dirty <- true
+
+let set_text_scale t k =
+  if k <>. t.text_scale then begin
+    t.text_scale <- k;
+    let n = Array.length t.styles in
+    Array.iteri
+      (fun i s ->
+        let s = Map_labels.scale_text k s in
+        t.atlas_styles.(i) <- s;
+        if i < n then t.styles.(i) <- s)
+      t.base_styles;
+    Text_atlas.restyled t.atlas;
+    Int_tbl.reset t.chunks;
+    t.job <- None;
+    t.prep <- None;
+    t.last_own <- None;
+    t.last_pois <- None;
+    drop_placed t;
+    t.pending <- true;
+    Option.iter (fun rem -> Label_remote.set_text_scale rem.r k) t.remote
   end
 
 (* ---- Candidates ---- *)
@@ -1379,19 +1421,7 @@ let remote_shown t (cam : Camera.t) =
 let update_remote t rm (cam : Camera.t) =
   let r = rm.r in
   let t_start = now () in
-  if Text_atlas.set_dpr t.atlas cam.dpr then begin
-    t.shown <- None;
-    t.step <- None;
-    t.n_placed <- 0;
-    t.n_pois <- 0;
-    t.eligible_pending <- None;
-    t.items <- [];
-    t.drawn <- [];
-    t.has_lines <- false;
-    t.raster_pending <- false;
-    t.dropped <- 0;
-    t.dirty <- true
-  end;
+  if Text_atlas.set_dpr t.atlas cam.dpr then drop_placed t;
   let q : Chunk_loader.label_request = rm.source () in
   let key, pages_ok =
     if q.view_requested then (q.key, q.pages_ok) else (t.remote_key, false)
@@ -1486,17 +1516,7 @@ let update_local t (cam : Camera.t) set =
   if Text_atlas.set_dpr t.atlas cam.dpr then begin
     t.job <- None;
     t.prep <- None;
-    t.shown <- None;
-    t.step <- None;
-    t.n_placed <- 0;
-    t.n_pois <- 0;
-    t.eligible_pending <- None;
-    t.items <- [];
-    t.drawn <- [];
-    t.has_lines <- false;
-    t.raster_pending <- false;
-    t.dropped <- 0;
-    t.dirty <- true
+    drop_placed t
   end;
   let deadline =
     t_start
@@ -2388,6 +2408,7 @@ let set_remote t r ~source ~on_fallback =
   t.remote <- Some { r; source; on_fallback };
   t.worker <- Some r;
   Label_remote.set_theme r t.theme;
+  Label_remote.set_text_scale r t.text_scale;
   if t.remote_draw then begin
     Text_atlas.set_drawer t.atlas (Some (Label_remote.draw r));
     Label_remote.set_on_drawn r (Text_atlas.receive t.atlas);

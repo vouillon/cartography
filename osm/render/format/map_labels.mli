@@ -89,6 +89,9 @@ type style = {
 val has_ext : style -> bool
 (** [true] when [s] uses any manifest v14 extended typography field. *)
 
+val scale_text : float -> style -> style
+(** The style with its text (and shield) so many times larger. *)
+
 val plain_style : style -> style
 (** Strips manifest v14 extended typography fields (for format-2 manifests). *)
 

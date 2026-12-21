@@ -45,6 +45,24 @@ let plain_style s =
     shield = None;
   }
 
+let scale_text k s =
+  {
+    s with
+    size_px = s.size_px *. k;
+    tracking_px = s.tracking_px *. k;
+    offset_px = s.offset_px *. k;
+    shield =
+      Option.map
+        (fun b ->
+          {
+            b with
+            pad_x = b.pad_x *. k;
+            pad_y = b.pad_y *. k;
+            radius_px = b.radius_px *. k;
+          })
+        s.shield;
+  }
+
 type label = {
   cls : int;
   priority : int;

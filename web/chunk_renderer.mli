@@ -177,6 +177,9 @@ val set_theme : t -> Map_format.Map_theme.t -> unit
 (** Applies a runtime theme ({!Map_format.Map_theme}) to the renderer's layers
     and background without re-uploading chunks. *)
 
+val set_routes : t -> Map_format.Map_theme.routes -> unit
+(** Marked routes shown or hidden in every theme. *)
+
 val background : t -> Map_format.Map_pack.colour
 (** Current themed background colour. *)
 

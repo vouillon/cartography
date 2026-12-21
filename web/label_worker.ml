@@ -9,7 +9,8 @@
 
    Protocol (page -> worker): init {manifest, url, dpr, ah, port, fail,
    smoothTier}; view {key?,
-   recs?, keys?, stored?, pagesOk, mapOk, zoom, dpr, ah}; ping. Worker -> page: ready
+   recs?, keys?, stored?, pagesOk, mapOk, zoom, dpr, ah, theme, textScale};
+   ping. Worker -> page: ready
    {urls}; inited; result {gen, key, base, k, placed, own, meta, texts, xy, dropped,
    counts, stats}; pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
    page's fallback): "init" fails the init; once it has sent a result (labelworkerfail=
@@ -342,7 +343,9 @@ type img_item = (int * string) * int * float * int * int
 type st = {
   m : Map_manifest.t;
   smooth_tier : int;  (** As Label_layer's. *)
-  styles : Map_labels.style array;
+  styles : Map_labels.style array;  (** Scaled in place, from [base_styles]. *)
+  base_styles : Map_labels.style array;
+  mutable text_scale : float;
   pen_paths : Js.Unsafe.any option array;
   data_url : string;
   port : port option;
@@ -1358,6 +1361,7 @@ and draw_batch st (batch : img_item list) =
     set "icls" (inj cls);
     set "itexts" (inj txt);
     set "dpr" (num dpr);
+    set "textScale" (num st.text_scale);
     set "n" (inj n);
     let dt = now () -. t0 in
     set "ms" (num dt);
@@ -1537,6 +1541,7 @@ and send st (j : job) k own_placed poi_placed =
       ("key", inj key_a);
       ("base", num j.base);
       ("dpr", num st.ms.dpr);
+      ("textScale", num st.text_scale);
       ("k", inj k);
       ("own", inj n0);
       ("placed", inj placed);
@@ -1659,8 +1664,15 @@ let on_view st (d : Js.Unsafe.any) =
         ~default:Map_theme.General
     else st.theme
   in
-  if dpr <>. st.ms.dpr || ah <> st.ms.ah then begin
+  let text_scale = to_float (field d "textScale") in
+  if dpr <>. st.ms.dpr || ah <> st.ms.ah || text_scale <>. st.text_scale then begin
     (* Every width changes: everything placed is dropped. *)
+    if text_scale <>. st.text_scale then begin
+      st.text_scale <- text_scale;
+      Array.iteri
+        (fun i s -> st.styles.(i) <- Map_labels.scale_text text_scale s)
+        st.base_styles
+    end;
     st.ms.dpr <- dpr;
     st.ms.ah <- ah;
     st.theme <- theme;
@@ -1835,6 +1847,8 @@ let on_init (d : Js.Unsafe.any) =
       m;
       smooth_tier = to_int (field d "smoothTier");
       styles = m.label_classes;
+      base_styles = Array.copy m.label_classes;
+      text_scale = 1.;
       pen_paths = Array.make (Array.length m.extras.icons) None;
       data_url = to_string (field d "url");
       port = (if present port_v then Some (make_port port_v) else None);

@@ -48,6 +48,10 @@ val create :
 (** [rows]: the atlas's height in pixels, instead of 1024 or 2048 (tests).
     [icons]: those of the manifest (points of interest). *)
 
+val restyled : t -> unit
+(** The array of styles was changed in place: the atlas and the measures are
+    reset. *)
+
 val set_dpr : t -> float -> bool
 (** The device pixel ratio to rasterise at; [true] if it changed (the atlas and
     the measures are then reset). *)
