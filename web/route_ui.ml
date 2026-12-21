@@ -516,76 +516,38 @@ let route_bounds t =
     Some (!min_x, !min_y, !max_x, !max_y)
   else None
 
-let elevation_stats t sample =
-  if t.status <> 0 then None
-  else
-    let n = Routing.points t.routing in
-    if n < 2 then None
-    else
-      let xy = Routing.polyline_xy t.routing in
-      let dx = t.dx and dy = t.dy in
-      let total = ref 0 and hits = ref 0 in
-      let ascent = ref 0. and descent = ref 0. in
-      let anchor = ref nan in
-      let feed fx fy =
-        incr total;
-        match sample ~fx ~fy with
-        | None -> ()
-        | Some h when Float.is_finite h ->
-            incr hits;
-            if Float.is_nan !anchor then anchor := h
-            else
-              let dh = h -. !anchor in
-              if dh >=. 3. then begin
-                ascent := !ascent +. dh;
-                anchor := h
-              end
-              else if dh <=. -3. then begin
-                descent := !descent -. dh;
-                anchor := h
-              end
-        | Some _ -> ()
-      in
-      let step_m = 30. in
-      let acc_d = ref step_m in
-      let prev_x = ref nan and prev_y = ref nan in
-      for i = 0 to n - 1 do
-        let x = xy.{2 * i} +. dx and y = xy.{(2 * i) + 1} +. dy in
-        if Float.is_finite x && Float.is_finite y then
-          begin if Float.is_nan !prev_x then begin
-            feed x y;
-            acc_d := 0.;
-            prev_x := x;
-            prev_y := y
-          end
-          else begin
-            let seg = Float.hypot (x -. !prev_x) (y -. !prev_y) in
-            if seg >. 0. then begin
-              let rem = ref seg in
-              let cur_x = ref !prev_x and cur_y = ref !prev_y in
-              let ux = (x -. !prev_x) /. seg and uy = (y -. !prev_y) /. seg in
-              while !acc_d +. !rem >=. step_m do
-                let take = step_m -. !acc_d in
-                cur_x := !cur_x +. (ux *. take);
-                cur_y := !cur_y +. (uy *. take);
-                rem := !rem -. take;
-                acc_d := 0.;
-                feed !cur_x !cur_y
-              done;
-              acc_d := !acc_d +. !rem;
-              prev_x := x;
-              prev_y := y
-            end
-          end
-          end
-        else begin
-          prev_x := nan;
-          prev_y := nan
-        end
-      done;
-      if Float.is_finite !prev_x then feed !prev_x !prev_y;
-      if !total >= 2 && !hits * 4 >= !total * 3 then Some (!ascent, !descent)
-      else None
+let route_key t =
+  (t.logged, Routing.points t.routing, Routing.length_dm t.routing)
+
+let samples t =
+  let n = Routing.points t.routing in
+  let xy = Routing.polyline_xy t.routing in
+  let segments f =
+    for i = 1 to n - 1 do
+      let x0 = xy.{(2 * i) - 2} +. t.dx and y0 = xy.{(2 * i) - 1} +. t.dy in
+      let x1 = xy.{2 * i} +. t.dx and y1 = xy.{(2 * i) + 1} +. t.dy in
+      let d = Float.hypot (x1 -. x0) (y1 -. y0) in
+      (* Not finite: a break. *)
+      if Float.is_finite d && d >. 0. then f x0 y0 x1 y1 d
+    done
+  in
+  let total = ref 0. in
+  segments (fun _ _ _ _ d -> total := !total +. d);
+  if t.status <> 0 || !total <=. 0. then []
+  else begin
+    let count = max 1 (min 4000 (int_of_float (Float.ceil (!total /. 30.)))) in
+    let step = !total /. float count in
+    let acc = ref [] and k = ref 0 and start = ref 0. and last = ref (0., 0.) in
+    segments (fun x0 y0 x1 y1 d ->
+        while !k < count && (float !k *. step) -. !start <=. d do
+          let q = ((float !k *. step) -. !start) /. d in
+          acc := (x0 +. (q *. (x1 -. x0)), y0 +. (q *. (y1 -. y0))) :: !acc;
+          incr k
+        done;
+        start := !start +. d;
+        last := (x1, y1));
+    List.rev (!last :: !acc)
+  end
 
 let marker_at t cam (px, py) =
   let near slot =

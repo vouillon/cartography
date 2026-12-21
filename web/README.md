@@ -160,6 +160,14 @@ Save adds the place to the favourites (`favourites.ml`): starred on the map, and
 by the star button. They are kept in this browser only (`localStorage`), so clearing the
 site's data deletes them.
 
+## Elevation profile
+
+With a terrain pack, the route panel charts the heights along the route
+(`elevation_profile.ml`); pointing at the chart, or the arrow keys on it, marks the place
+on the map. Heights are read from the terrain tiles in memory, at the level of the view:
+a long route seen whole has coarse heights, refined where it is zoomed in. Every sample
+keeps the finest height seen while the route lasts.
+
 ## Downloaded regions on the map
 
 Regions kept for offline use are tinted and outlined up to z8.5, fading out by z9.5

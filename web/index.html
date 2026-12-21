@@ -126,7 +126,10 @@
     display: none;
     flex-direction: column;
     gap: 10px;
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
   }
+  #route-panel > * { flex-shrink: 0; }
   #route-panel.open { display: flex; }
   .route-head {
     display: flex;
@@ -301,6 +304,31 @@
     font-size: 12px;
     color: var(--ui-muted);
     font-variant-numeric: tabular-nums;
+  }
+  /* The elevation profile, and the place pointed at on the map */
+  .elevation-text { font-size: 12px; color: var(--ui-muted); font-variant-numeric: tabular-nums; }
+  .elevation-chart { cursor: crosshair; touch-action: none; border-radius: 4px; }
+  .elevation-chart svg { display: block; width: 100%; height: auto; pointer-events: none; }
+  .elevation-chart text { font-size: 10px; fill: var(--ui-muted); }
+  .elevation-chart .grid { stroke: var(--ui-border); stroke-width: 1; }
+  .elevation-chart .area { fill: var(--ui-accent); opacity: 0.12; }
+  .elevation-chart .line { fill: none; stroke: var(--ui-accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .elevation-chart .cursor line { stroke: var(--ui-muted); stroke-width: 1; }
+  .elevation-chart .cursor circle { fill: var(--ui-accent); stroke: var(--ui-bg); stroke-width: 2; }
+  #elevation-dot {
+    position: fixed;
+    left: -9px;
+    top: -9px;
+    z-index: 1;
+    width: 18px;
+    height: 18px;
+    box-sizing: border-box;
+    border: 3px solid #fff;
+    border-radius: 50%;
+    background: var(--ui-accent);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+    display: none;
+    pointer-events: none;
   }
   .route-badge {
     display: inline-flex;
@@ -834,7 +862,7 @@
   const params = new URLSearchParams(location.search);
   if (params.get('hud') === '0') {
     document.head.insertAdjacentHTML('beforeend',
-      '<style>#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#map-pin,#favourites,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#region-overlay,#location-overlay,#map-toast{display:none!important}</style>');
+      '<style>#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#map-pin,#elevation-dot,#favourites,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#region-overlay,#location-overlay,#map-toast{display:none!important}</style>');
   }
   const script = document.createElement('script');
   script.src = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';

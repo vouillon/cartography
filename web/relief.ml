@@ -628,6 +628,7 @@ let update t frame cam =
               | _ -> ())
           previous;
         let budget = ref 4
+        and uploaded = ref false
         and missing = ref []
         and next_retry = ref Float.infinity
         and time = now () in
@@ -638,7 +639,8 @@ let update t frame cam =
               match status l i with
               | Queued d when !budget > 0 ->
                   decr budget;
-                  upload t.gl l d
+                  upload t.gl l d;
+                  uploaded := true
               | Queued _ ->
                   t.settled <- false;
                   t.on_change ()
@@ -659,6 +661,8 @@ let update t frame cam =
                   else next_retry := Float.min !next_retry until
               | Resident _ -> ())
             l.visible;
+        (* Their heights can be read now ({!elevation_at}), not when they arrived. *)
+        if !uploaded then t.on_change ();
         if not (List.is_empty !missing) then
           Dem_stack.request l.source ~wanted:(wanted l) !missing;
         if !next_retry <. Float.infinity && not l.retry_timer then (
@@ -1065,7 +1069,7 @@ let stats t ~labels =
       );
     |]
 
-let elevation_at t (frame : Map_pack.frame) ~fx ~fy =
+let elevation_level_at t (frame : Map_pack.frame) ~fx ~fy =
   match t.state with
   | Loaded l ->
       let world = Mercator.radius *. 2. *. Float.pi in
@@ -1104,9 +1108,12 @@ let elevation_at t (frame : Map_pack.frame) ~fx ~fy =
                     let s0 = s00 +. ((s10 -. s00) *. fx_t)
                     and s1 = s01 +. ((s11 -. s01) *. fx_t) in
                     let s = s0 +. ((s1 -. s0) *. fy_t) in
-                    Some (r.base +. (s *. r.step))
+                    Some (r.base +. (s *. r.step), z)
                 | _ -> find_z (z - 1))
             | None -> find_z (z - 1)
         in
         find_z hi
   | _ -> None
+
+let elevation_at t frame ~fx ~fy =
+  Option.map fst (elevation_level_at t frame ~fx ~fy)

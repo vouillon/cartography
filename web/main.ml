@@ -79,6 +79,7 @@ type app = {
   mutable refresh_inspect : unit -> unit;
   mutable close_inspect : unit -> unit;
   mutable update_pin : unit -> unit;
+  mutable update_profile : unit -> unit;
   mutable open_place : cat:string -> Favourites.place -> unit;
   favourites : Favourites.t;
   mutable favourites_changed : unit -> unit;
@@ -208,6 +209,7 @@ let rec render app =
     app.update_scale ();
     app.update_offline_cta ();
     app.update_pin ();
+    app.update_profile ();
     Favourites.update app.favourites;
     let t1 = now () in
     Hud.record_frame app.hud (t1 -. t0);
@@ -889,6 +891,10 @@ let install_panel app r =
 
   Dom.appendChild summary metrics_row;
   Dom.appendChild summary meta_row;
+  let elevation = Elevation_profile.create app.cam in
+  Dom.appendChild summary (Elevation_profile.element elevation);
+  app.update_profile <-
+    (fun () -> Elevation_profile.update elevation ~visible:!panel_open);
   Dom.appendChild summary status_el;
   Dom.appendChild summary actions_row;
 
@@ -1003,10 +1009,11 @@ let install_panel app r =
           match app.relief with
           | None -> ""
           | Some rel -> (
-              match
-                Route_ui.elevation_stats r (fun ~fx ~fy ->
-                    Relief.elevation_at rel app.frame ~fx ~fy)
-              with
+              Elevation_profile.set_route elevation ~key:(Route_ui.route_key r)
+                ~length_m:dist_m (fun () -> Route_ui.samples r);
+              Elevation_profile.sample elevation (fun ~fx ~fy ->
+                  Relief.elevation_level_at rel app.frame ~fx ~fy);
+              match Elevation_profile.climb elevation with
               | Some (up, dn) ->
                   Printf.sprintf "· ↑ %.0f m ↓ %.0f m" (Float.round up)
                     (Float.round dn)
@@ -1021,6 +1028,7 @@ let install_panel app r =
         fit_btn##.style##.display := Js.string "";
         clear_btn##.style##.display := Js.string ""
     | _ ->
+        Elevation_profile.clear elevation;
         metrics_row##.style##.display := Js.string "none";
         meta_row##.style##.display := Js.string "none";
         status_el##.style##.display := Js.string "";
@@ -1076,7 +1084,14 @@ let install_panel app r =
         let pad_l =
           if app.cam.width >=. 640. && !panel_open then 340. else 40.
         in
-        let pad_r = 68. and pad_t = 60. and pad_b = 60. in
+        (* On a narrow screen the panel is above the route, not beside it. *)
+        let pad_t =
+          if app.cam.width <. 640. && !panel_open then
+            Float.min (0.6 *. app.cam.height)
+              (Js.to_float panel##getBoundingClientRect##.bottom +. 24.)
+          else 60.
+        in
+        let pad_r = 68. and pad_b = 60. in
         let avail_w = Float.max 120. (app.cam.width -. pad_l -. pad_r)
         and avail_h = Float.max 120. (app.cam.height -. pad_t -. pad_b) in
         let dx = Float.max 200. (max_x -. min_x)
@@ -1086,7 +1101,9 @@ let install_panel app r =
         let s_clamped = Mercator.pixels_per_unit ~zoom in
         let shift_x = (pad_l -. pad_r) /. (2. *. s_clamped) in
         let cx = ((min_x +. max_x) /. 2.) -. shift_x
-        and cy = (min_y +. max_y) /. 2. in
+        and cy =
+          ((min_y +. max_y) /. 2.) +. ((pad_t -. pad_b) /. (2. *. s_clamped))
+        in
         Motion.move_to app.motion ~time:(now ()) ~duration_ms:320. ~cx ~cy ~zoom;
         app.schedule_save ();
         request app
@@ -3086,6 +3103,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       refresh_inspect = ignore;
       close_inspect = (fun () -> ());
       update_pin = ignore;
+      update_profile = ignore;
       open_place = (fun ~cat:_ _ -> ());
       favourites;
       favourites_changed = ignore;

@@ -18,4 +18,3 @@
 
 - search/geocoding
 
-- elevation profile
