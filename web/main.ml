@@ -2943,7 +2943,7 @@ let start_map hud url buf ~fetch_ms ~routing =
      painter's order without a depth buffer; multidraw=0: disable WEBGL_multi_draw. *)
   let renderer =
     Chunk_renderer.create ~decoder
-      ~smooth:(Option.equal String.equal (param "smooth") (Some "1"))
+      ~smooth:(not (Option.equal String.equal (param "smooth") (Some "0")))
       ~dashes:(match param "dash" with Some "0" -> false | _ -> true)
       ~dash_fit:(match param "dashfit" with Some "0" -> false | _ -> true)
       ~patterns:(match param "pattern" with Some "0" -> false | _ -> true)
