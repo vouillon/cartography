@@ -78,6 +78,10 @@ type app = {
   mutable inspect_point : float * float -> unit;
   mutable refresh_inspect : unit -> unit;
   mutable close_inspect : unit -> unit;
+  mutable update_pin : unit -> unit;
+  mutable open_place : cat:string -> Favourites.place -> unit;
+  favourites : Favourites.t;
+  mutable favourites_changed : unit -> unit;
 }
 
 (* ---- Drawing ---- *)
@@ -203,6 +207,8 @@ let rec render app =
     Location.update_overlay app.location;
     app.update_scale ();
     app.update_offline_cta ();
+    app.update_pin ();
+    Favourites.update app.favourites;
     let t1 = now () in
     Hud.record_frame app.hud (t1 -. t0);
     let label_anim =
@@ -552,9 +558,14 @@ let install_input app =
       long_pressed := false;
       Js._false);
   on Dom_html.Event.dblclick (fun e ->
-      Motion.finish motion;
       app.close_inspect ();
-      Camera.zoom_at app.cam (position app e) 1.;
+      let p = position app e in
+      if config.enabled && config.ease_ms >. 0. then
+        Motion.wheel_notch motion ~time:(now ()) p 1.
+      else begin
+        Motion.finish motion;
+        Camera.zoom_at app.cam p 1.
+      end;
       app.schedule_save ();
       request app;
       Js._false);
@@ -2026,7 +2037,7 @@ let parse_view_triple s =
       | _ -> None)
   | _ -> None
 
-let hash_view () =
+let hash_param name =
   let h = Js.to_string window##.location##.hash in
   let h =
     if String.length h > 0 && Char.equal h.[0] '#' then
@@ -2037,11 +2048,45 @@ let hash_view () =
     | [] -> None
     | kv :: rest -> (
         match String.index_opt kv '=' with
-        | Some i when String.equal (String.sub kv 0 i) "view" ->
-            parse_view_triple (String.sub kv (i + 1) (String.length kv - i - 1))
+        | Some i when String.equal (String.sub kv 0 i) name ->
+            Some (String.sub kv (i + 1) (String.length kv - i - 1))
         | _ -> find rest)
   in
   find (String.split_on_char '&' h)
+
+let hash_view () = Option.bind (hash_param "view") parse_view_triple
+
+(* The title of a card for a place without a name. *)
+let dropped_pin = "Dropped pin"
+
+(* pin=lon,lat and name=NAME: the place of a shared link. *)
+let open_hash_pin app =
+  match
+    Option.map
+      (fun s -> List.map float_of_string_opt (String.split_on_char ',' s))
+      (hash_param "pin")
+  with
+  | Some [ Some lon; Some lat ] when Float.is_finite lon && Float.is_finite lat
+    ->
+      let name =
+        match hash_param "name" with
+        | None -> ""
+        | Some s ->
+            Js.to_string
+              (Js.Unsafe.fun_call
+                 (Js.Unsafe.js_expr
+                    "(function(s){ try { return \
+                     decodeURIComponent(s).trim().slice(0, 200); } catch(e){ \
+                     return ''; } })")
+                 [| Js.Unsafe.inject (Js.string s) |])
+      in
+      app.open_place ~cat:"Shared place"
+        {
+          name = (if String.equal name "" then dropped_pin else name);
+          lon;
+          lat;
+        }
+  | _ -> ()
 
 let load_saved_state url =
   let raw : Js.Unsafe.any =
@@ -2103,9 +2148,9 @@ let save_display app =
     String.concat ";"
       (route "cycleroutes" app.routes.cycling
       @ route "hikingroutes" app.routes.hiking
-      @
-      if app.text_scale =. 1. then []
-      else [ Printf.sprintf "textscale=%g" app.text_scale ])
+      @ (if app.text_scale =. 1. then []
+         else [ Printf.sprintf "textscale=%g" app.text_scale ])
+      @ if app.relief_enabled then [] else [ "relief=0" ])
   in
   if persists () then
     ignore
@@ -2236,6 +2281,9 @@ let install_meta app =
 
 (* ---- Tap-to-inspect feature card ---- *)
 
+let svg_pin =
+  {|<svg viewBox="0 0 26 36" width="26" height="36"><path d="M13 35C13 35 24.5 20.5 24.5 12.8A11.5 11.5 0 0 0 1.5 12.8C1.5 20.5 13 35 13 35Z" fill="#d93025" stroke="#fff" stroke-width="1.5"/><circle cx="13" cy="12.8" r="4.2" fill="#fff"/></svg>|}
+
 let pretty_style s =
   let strip p s =
     if String.starts_with ~prefix:p s then
@@ -2272,6 +2320,12 @@ let install_inspect app ~toast =
   let copy_btn = Dom_html.createButton document in
   copy_btn##.textContent := Js.some (Js.string "Copy coords");
   Dom.appendChild actions copy_btn;
+  let share_btn = Dom_html.createButton document in
+  share_btn##.textContent := Js.some (Js.string "Share");
+  Dom.appendChild actions share_btn;
+  let fav_btn = Dom_html.createButton document in
+  fav_btn##.id := Js.string "btn-favourite";
+  Dom.appendChild actions fav_btn;
   let route_to_btn = Dom_html.createButton document in
   route_to_btn##.className := Js.string "primary";
   route_to_btn##.textContent := Js.some (Js.string "Directions");
@@ -2283,13 +2337,123 @@ let install_inspect app ~toast =
   Dom.appendChild sheet coords_el;
   Dom.appendChild sheet actions;
   Dom.appendChild document##.body sheet;
+  let pin = Dom_html.createDiv document in
+  pin##.id := Js.string "map-pin";
+  pin##.innerHTML := Js.string svg_pin;
+  Dom.appendChild document##.body pin;
   let current : (string * float * float * float * float) option ref =
     ref None
   in
+  let update_pin () =
+    match !current with
+    | None -> pin##.style##.display := Js.string "none"
+    | Some (_, _, _, fx, fy) ->
+        let x, y = Camera.to_screen app.cam (fx, fy) in
+        let w = app.cam.width and h = app.cam.height in
+        if x <. -20. || y <. 0. || x >. w +. 20. || y >. h +. 40. then
+          pin##.style##.display := Js.string "none"
+        else begin
+          pin##.style##.display := Js.string "block";
+          Js.Unsafe.set pin##.style (Js.string "transform")
+            (Js.string (Printf.sprintf "translate(%.1fpx,%.1fpx)" x y))
+        end
+  in
+  app.update_pin <- update_pin;
   let close () =
     current := None;
+    update_pin ();
     sheet##.className := Js.string ""
   in
+  share_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        (match !current with
+        | None -> ()
+        | Some (title, lon, lat, _, _) ->
+            let hash =
+              Printf.sprintf "#view=%.5f,%.5f,%.2f&pin=%.5f,%.5f%s" lon lat
+                app.cam.zoom lon lat
+                (if String.equal title dropped_pin then ""
+                 else
+                   "&name="
+                   ^ Js.to_string (Js.encodeURIComponent (Js.string title)))
+            in
+            (* The system's share sheet on a phone, else the link copied. *)
+            ignore
+              (Js.Unsafe.fun_call
+                 (Js.Unsafe.js_expr
+                    {|(function (hash, title, toast) {
+                        var url = location.origin + location.pathname + location.search + hash;
+                        function copy() {
+                          if (!navigator.clipboard) { toast('Cannot copy the link'); return; }
+                          navigator.clipboard.writeText(url).then(
+                            function () { toast('Link copied'); },
+                            function () { toast('Cannot copy the link'); });
+                        }
+                        if (navigator.share && matchMedia('(pointer: coarse)').matches)
+                          navigator.share({ title: title, url: url }).catch(function (e) {
+                            if (e.name !== 'AbortError') copy();
+                          });
+                        else copy();
+                      })|})
+                 [|
+                   Js.Unsafe.inject (Js.string hash);
+                   Js.Unsafe.inject (Js.string title);
+                   Js.Unsafe.inject
+                     (Js.wrap_callback (fun s -> toast (Js.to_string s)));
+                 |]));
+        Js._false);
+  (* The card follows the list: its name and button. *)
+  let sync_favourite () =
+    match !current with
+    | None -> ()
+    | Some (_, lon, lat, fx, fy) ->
+        let saved = Favourites.find app.favourites ~lon ~lat in
+        Option.iter
+          (fun (p : Favourites.place) ->
+            current := Some (p.name, lon, lat, fx, fy);
+            title_el##.textContent := Js.some (Js.string p.name))
+          saved;
+        let on = Option.is_some saved in
+        fav_btn##.textContent :=
+          Js.some (Js.string (if on then "★ Saved" else "☆ Save"));
+        fav_btn##setAttribute (Js.string "aria-pressed")
+          (Js.string (if on then "true" else "false"))
+  in
+  fav_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        (match !current with
+        | None -> ()
+        | Some (title, lon, lat, _, _) -> (
+            let refused = "The browser refused to store the place" in
+            match Favourites.find app.favourites ~lon ~lat with
+            | Some _ ->
+                toast
+                  (if Favourites.remove app.favourites ~lon ~lat then
+                     "Removed from favourites"
+                   else refused)
+            | None ->
+                let name =
+                  if not (String.equal title dropped_pin) then Some title
+                  else
+                    Js.Opt.to_option
+                      (Dom_html.window##prompt
+                         (Js.string "Name of the place")
+                         (Js.string ""))
+                    |> Option.map (fun s ->
+                        let s = String.trim (Js.to_string s) in
+                        if String.equal s "" then
+                          Printf.sprintf "%.5f, %.5f" lat lon
+                        else s)
+                in
+                Option.iter
+                  (fun name ->
+                    toast
+                      (if Favourites.save app.favourites { name; lon; lat } then
+                         "Saved to favourites"
+                       else refused))
+                  name));
+        Js._false);
+  app.favourites_changed <- sync_favourite;
   close_btn##.onclick :=
     Dom_html.handler (fun _ ->
         close ();
@@ -2351,8 +2515,16 @@ let install_inspect app ~toast =
     let rdisp = if Option.is_some app.route then "" else "none" in
     route_to_btn##.style##.display := Js.string rdisp;
     route_from_btn##.style##.display := Js.string rdisp;
-    sheet##.className := Js.string "open"
+    sheet##.className := Js.string "open";
+    sync_favourite ();
+    update_pin ()
   in
+  let open_place ~cat (p : Favourites.place) =
+    open_inspect ~title:p.name ~cat
+      ~fx:(Mercator.x_of_lon p.lon -. app.frame.origin_x)
+      ~fy:(Mercator.y_of_lat (clamp_lat p.lat) -. app.frame.origin_y)
+  in
+  app.open_place <- open_place;
   let refresh () =
     match !current with
     | Some (_, lon, lat, fx, fy) ->
@@ -2361,9 +2533,12 @@ let install_inspect app ~toast =
     | None -> ()
   in
   let inspect p =
-    match app.labels with
-    | None -> false
-    | Some ll -> (
+    match (Favourites.pick app.favourites p, app.labels) with
+    | Some place, _ ->
+        open_place ~cat:"Favourite" place;
+        true
+    | None, None -> false
+    | None, Some ll -> (
         match Label_layer.pick ll app.cam p with
         | None -> false
         | Some pk ->
@@ -2376,7 +2551,7 @@ let install_inspect app ~toast =
   in
   let inspect_point p =
     let fx, fy = Camera.of_screen app.cam p in
-    open_inspect ~title:"Dropped pin" ~cat:"Location" ~fx ~fy
+    open_inspect ~title:dropped_pin ~cat:"Location" ~fx ~fy
   in
   (inspect, inspect_point, refresh, close)
 
@@ -2407,6 +2582,9 @@ let svg_layers =
 let svg_locate =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>|}
 
+let svg_star =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5l2.9 6.1 6.7.9-4.9 4.6 1.2 6.7-5.9-3.2-5.9 3.2 1.2-6.7-4.9-4.6 6.7-.9z"/></svg>|}
+
 let svg_offline =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>|}
 
@@ -2417,6 +2595,8 @@ let install_controls app =
   let zoom_box = Dom_html.createDiv document in
   zoom_box##.id := Js.string "zoom-controls";
   let zoom_step dz =
+    (* From the target of the step in progress, if any. *)
+    Motion.finish app.motion;
     let target = Camera.clamp_zoom (app.cam.zoom +. dz) in
     Motion.move_to app.motion ~time:(now ()) ~duration_ms:220. ~cx:app.cam.cx
       ~cy:app.cam.cy ~zoom:target;
@@ -2444,6 +2624,52 @@ let install_controls app =
   Dom.appendChild zoom_box zin;
   Dom.appendChild zoom_box zout;
   Dom.appendChild bar zoom_box;
+  (* Keyboard: arrows pan, + and - zoom (not while typing or in a menu). *)
+  let pan_step dx dy =
+    Motion.finish app.motion;
+    Location.on_user_pan app.location;
+    let s = Camera.pixels_per_unit app.cam in
+    Motion.move_to app.motion ~time:(now ()) ~duration_ms:150.
+      ~cx:(app.cam.cx +. (dx /. s))
+      ~cy:(app.cam.cy +. (dy /. s))
+      ~zoom:app.cam.zoom;
+    app.schedule_save ();
+    request app
+  in
+  ignore
+    (Dom_html.addEventListener document Dom_html.Event.keydown
+       (Dom_html.handler (fun e ->
+            let elsewhere =
+              Js.to_bool e##.ctrlKey
+              || Js.to_bool e##.metaKey
+              || Js.to_bool e##.altKey
+              || Js.to_bool
+                   (Js.Unsafe.fun_call
+                      (Js.Unsafe.js_expr
+                         "(function(e){ return Boolean(e.defaultPrevented || \
+                          (e.target && e.target.closest && \
+                          e.target.closest('input,select,textarea,#layers-popover,#offline-drawer,#fav-drawer,#route-panel'))); \
+                          })")
+                      [| Js.Unsafe.inject e |])
+            in
+            let act f =
+              f ();
+              Js._false
+            in
+            if elsewhere then Js._true
+            else
+              match
+                Js.to_string
+                  (Js.Unsafe.get e (Js.string "key") : Js.js_string Js.t)
+              with
+              | "ArrowLeft" -> act (fun () -> pan_step (-120.) 0.)
+              | "ArrowRight" -> act (fun () -> pan_step 120. 0.)
+              | "ArrowUp" -> act (fun () -> pan_step 0. 120.)
+              | "ArrowDown" -> act (fun () -> pan_step 0. (-120.))
+              | "+" | "=" -> act (fun () -> zoom_step 1.)
+              | "-" | "_" -> act (fun () -> zoom_step (-1.))
+              | _ -> Js._true))
+       Js._false);
   (* Fullscreen toggle (hidden on platforms without Fullscreen API or already fullscreen PWA). *)
   let can_fs =
     Js.to_bool
@@ -2634,6 +2860,7 @@ let install_controls app =
       add_toggle ~id:"toggle-relief" ~label:"Terrain relief"
         ~initial:app.relief_enabled ~on_toggle:(fun on ->
           app.relief_enabled <- on;
+          save_display app;
           request app));
   add_toggle ~id:"toggle-hud" ~label:"Debug HUD" ~initial:(not app.hud_hidden)
     ~on_toggle:(fun on ->
@@ -2694,6 +2921,28 @@ let install_controls app =
   Dom.appendChild wrap pop;
   Dom.appendChild wrap layers_btn;
   Dom.appendChild bar wrap;
+  (* Favourite places (shown once there is one). *)
+  let fav_btn = Dom_html.createButton document in
+  fav_btn##.id := Js.string "btn-favourites";
+  fav_btn##.className := Js.string "map-btn";
+  fav_btn##.innerHTML := Js.string svg_star;
+  fav_btn##.title := Js.string "Favourite places";
+  fav_btn##setAttribute (Js.string "aria-label") (Js.string "Favourite places");
+  fav_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        Favourites.toggle_drawer app.favourites;
+        Js._false);
+  let sync () =
+    fav_btn##.style##.display
+    := Js.string (if Favourites.is_empty app.favourites then "none" else "")
+  in
+  sync ();
+  let sync_card = app.favourites_changed in
+  app.favourites_changed <-
+    (fun () ->
+      sync ();
+      sync_card ());
+  Dom.appendChild bar fav_btn;
   (* Dedicated Offline maps & cache button (shown when OPFS store is active). *)
   (match app.scene with
   | Pack _ -> ()
@@ -2768,6 +3017,19 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
           !app_ref)
       ~on_toast:toast
   in
+  let favourites =
+    Favourites.create ~cam ~frame
+      ~on_change:(fun () ->
+        Option.iter (fun a -> a.favourites_changed ()) !app_ref)
+      ~on_open:(fun p ->
+        Option.iter
+          (fun a ->
+            set_view a ~lon:p.lon ~lat:p.lat ~zoom:(Float.max cam.zoom 15.);
+            a.open_place ~cat:"Favourite" p;
+            a.schedule_save ();
+            request a)
+          !app_ref)
+  in
   let hud_hidden = not (Option.equal String.equal (param "hud") (Some "1")) in
   Hud.set_visible hud (not hud_hidden);
   sync_theme_chrome theme;
@@ -2794,7 +3056,12 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       routes;
       text_scale;
       sync_route_toggles = ignore;
-      relief_enabled = true;
+      relief_enabled =
+        not
+          (persists ()
+          && Option.equal String.equal
+               (Poly.List.assoc_opt "relief" (load_display ()))
+               (Some "0"));
       last_hud_ms = neg_infinity;
       dpr_override = dpr_param ();
       route = None;
@@ -2818,6 +3085,10 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       inspect_point = ignore;
       refresh_inspect = ignore;
       close_inspect = (fun () -> ());
+      update_pin = ignore;
+      open_place = (fun ~cat:_ _ -> ());
+      favourites;
+      favourites_changed = ignore;
     }
   in
   app_ref := Some app;
@@ -2879,6 +3150,20 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   Option.iter
     (fun (lon, lat, zoom) -> set_view app ~lon ~lat ~zoom)
     initial_view;
+  open_hash_pin app;
+  (* A link to another view pasted in the address bar. *)
+  ignore
+    (Dom_html.addEventListener window
+       (Dom_html.Event.make "hashchange")
+       (Dom_html.handler (fun _ ->
+            Option.iter
+              (fun (lon, lat, zoom) -> set_view app ~lon ~lat ~zoom)
+              (hash_view ());
+            app.close_inspect ();
+            open_hash_pin app;
+            request app;
+            Js._true))
+       Js._false);
   install_input app;
   install_controls app;
   if

@@ -592,15 +592,15 @@
     cursor: pointer;
   }
   #region-cta-cancel:hover { background: rgba(255, 255, 255, 0.16); }
-  #offline-backdrop {
+  #offline-backdrop, #fav-backdrop {
     position: fixed;
     inset: 0;
     z-index: 5;
     background: rgba(0, 0, 0, 0.35);
     display: none;
   }
-  #offline-backdrop.open { display: block; }
-  #offline-drawer {
+  #offline-backdrop.open, #fav-backdrop.open { display: block; }
+  #offline-drawer, #fav-drawer {
     position: fixed;
     left: 50%;
     top: 50%;
@@ -617,7 +617,7 @@
     overflow: hidden;
     font: 13px/1.35 ui-sans-serif, system-ui, -apple-system, sans-serif;
   }
-  #offline-drawer.open { display: flex; }
+  #offline-drawer.open, #fav-drawer.open { display: flex; }
   .drawer-head {
     display: flex;
     align-items: center;
@@ -705,7 +705,42 @@
   .drawer-empty { padding: 16px 0; text-align: center; color: var(--ui-muted); }
   /* Hidden compatibility panel for offline.mjs */
   #offline { display: none; }
-  /* Tap-to-inspect bottom card */
+  /* Stars of the favourite places, and their names in the drawer */
+  .fav-star {
+    position: fixed;
+    left: -11px;
+    top: -11px;
+    z-index: 1;
+    display: none;
+    pointer-events: none;
+    line-height: 0;
+    filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.35));
+  }
+  .fav-name {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--ui-text);
+    padding: 6px 0;
+    font: 500 14px/1.3 ui-sans-serif, system-ui, sans-serif;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .fav-name:hover { color: var(--ui-accent); }
+  /* Tap-to-inspect bottom card, and the pin at its place */
+  #map-pin {
+    position: fixed;
+    left: -13px;
+    top: -35px;
+    z-index: 1;
+    display: none;
+    pointer-events: none;
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.4));
+  }
   #inspect-sheet {
     position: fixed;
     left: 50%;
@@ -752,7 +787,7 @@
     font: 11px/1.2 ui-monospace, monospace;
     color: var(--ui-muted);
   }
-  .inspect-actions { display: flex; gap: 6px; margin-top: 2px; }
+  .inspect-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
   .inspect-actions button {
     border: 1px solid var(--ui-border);
     background: transparent;
@@ -786,6 +821,10 @@
     white-space: nowrap;
   }
   #map-toast.visible { opacity: 1; }
+  /* Short windows: room for the other buttons (the wheel and + and - zoom). */
+  @media (max-height: 420px) { #zoom-controls { display: none !important; } }
+  /* Clear of the card's buttons. */
+  body:has(#inspect-sheet.open) #map-toast { bottom: calc(220px + env(safe-area-inset-bottom)); }
 </style>
 </head>
 <body>
@@ -795,7 +834,7 @@
   const params = new URLSearchParams(location.search);
   if (params.get('hud') === '0') {
     document.head.insertAdjacentHTML('beforeend',
-      '<style>#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#region-cta,#offline-backdrop,#offline-drawer,#region-overlay,#location-overlay,#map-toast{display:none!important}</style>');
+      '<style>#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#map-pin,#favourites,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#region-overlay,#location-overlay,#map-toast{display:none!important}</style>');
   }
   const script = document.createElement('script');
   script.src = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';

@@ -150,6 +150,16 @@ python3 web/deploy.py --profile cloudflare --dry-run
 python3 web/deploy.py --profile cloudflare
 ```
 
+## Places, sharing, keyboard
+
+The card of a place (tap a label, or press long or right-click anywhere) marks it with a
+pin; Share gives a link `#view=LON,LAT,ZOOM&pin=LON,LAT&name=NAME` that opens the same card. The
+arrow keys pan, `+` and `-` zoom.
+
+Save adds the place to the favourites (`favourites.ml`): starred on the map, and listed
+by the star button. They are kept in this browser only (`localStorage`), so clearing the
+site's data deletes them.
+
 ## Downloaded regions on the map
 
 Regions kept for offline use are tinted and outlined up to z8.5, fading out by z9.5

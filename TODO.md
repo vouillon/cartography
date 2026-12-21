@@ -3,7 +3,6 @@
 - metro lines
 - i18n
 
-- favorite locations
 
 - whole world map
 - map data updates
