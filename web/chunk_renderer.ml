@@ -37,7 +37,7 @@ float hash21(vec2 p) {
   p3 += dot(p3, p3.yzx + 33.33);
   return fract((p3.x + p3.y) * p3.z);
 }
-// A lattice step of 4 keeps the coarser landcover noise periodic in the
+// Lattice steps of 2 and 4 keep the coarser landcover noise periodic in the
 // same 256 units as the paper, even when the camera phase wraps.
 float noiseGrid(vec2 p, float stepSize, bool facets) {
   vec2 i = floor(p);
@@ -80,7 +80,8 @@ float landcover(vec2 q, float grain, float surface) {
   // Integer transforms preserve the wrapping period. Tilt the canopies
   // away from the paper grid and stretch the fractures along the strata.
   vec2 p = vec2(q.x + q.y, (rock ? 2.0 : 1.0) * q.y - q.x);
-  float n = noiseGrid(p * 0.25, 4.0, rock) - 0.5;
+  // Keep the crowns smaller than the hills, or they hide the relief shading.
+  float n = noiseGrid(p * (rock ? 0.25 : 0.5), rock ? 4.0 : 2.0, rock) - 0.5;
   if (rock) {
     // Break the seams into short marks so they don't read as contours.
     float crack = (1.0 - smoothstep(0.01, 0.14, abs(n)))
@@ -88,7 +89,7 @@ float landcover(vec2 q, float grain, float surface) {
     return 0.085 * n - 0.095 * (crack - 0.13);
   }
   // Small variations in the paper break up the edges of the crowns.
-  return 0.083 * (smoothstep(-0.15, 0.15, n + 0.32 * grain) - 0.5);
+  return 0.05 * (smoothstep(-0.15, 0.15, n + 0.32 * grain) - 0.5);
 }
 vec4 paper_fill(vec4 colour) {
   if (colour.a < 0.99) return colour;

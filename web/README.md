@@ -1738,7 +1738,8 @@ The same fill pass adds rounded canopy patches to woodland, broken fracture
 lines to bare rock, angular fragments to scree and fine rounded pebbles to
 shingle. The textures follow the paper's Mercator coordinates across chunk
 boundaries and fade in smoothly between these zoom levels. The strength of
-the paper grain itself stays unchanged.
+the paper grain itself stays unchanged. Canopy patches are kept smaller and
+fainter than small hills, so that hillshade stays legible under woodland.
 
 | Surface | z10 and below | z11 | z12 | z13 | z14 | z15 and above |
 |---|---:|---:|---:|---:|---:|---:|
