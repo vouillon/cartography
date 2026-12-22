@@ -27,7 +27,7 @@
     gallery, manor, tower or memorial that is also an attraction is in a group 1
     twin of its category ([major_theatre]...), with the same icon. A place with
     no other category, or whose category has no twin (a restaurant), is an
-    [attraction].
+    [attraction]. A tree stays a tree.
 
     {b Names.} A point of interest is drawn with its [name]. Without one, it is
     dropped, but for a few categories drawn as an icon alone ([unnamed]):

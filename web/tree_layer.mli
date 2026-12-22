@@ -1,4 +1,4 @@
-(** Trees, seen from above: a crown of about 6 metres with its shadow, at its
+(** Trees, seen from above: a crown of about 4.5 metres with its shadow, at its
     size on the ground, over the map and under the labels. From zoom 16.5
     ({!opacity}), those mapped one by one and those along the lines of trees
     ({!Map_format.Trees}). *)

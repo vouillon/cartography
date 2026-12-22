@@ -65,13 +65,14 @@ let crown ~crown ~circumference ~trunk ~height ~conifer =
         | Some c -> Some (c /. Float.pi)
         | None -> trunk_of 4. (get trunk)
       in
+      (* On the small side: many trees stand a few metres from a building. *)
       let by_trunk =
         Option.map
-          (fun d -> if conifer then 1.5 +. (10. *. d) else 1.5 +. (15. *. d))
+          (fun d -> if conifer then 1. +. (7.5 *. d) else 1.1 +. (11. *. d))
           around
       and by_height =
         Option.map
-          (fun h -> if conifer then 0.35 *. h else 0.55 *. h)
+          (fun h -> if conifer then 0.25 *. h else 0.4 *. h)
           (between 0.5 60. (get height))
       in
       match (by_trunk, by_height) with

@@ -1498,15 +1498,23 @@ let test_trees () =
     Trees.crown ~crown ~circumference ~trunk ~height ~conifer
   in
   let is v = function Some w -> Float.abs (v -. w) < 0.05 | None -> false in
+  check "trees: a remarkable tree is a tree, not an attraction"
+    (let tags = [ ("natural", "tree"); ("tourism", "attraction") ] in
+     let module P = Osm_render.Poi_style in
+     P.classify ~named:true tags = P.index "tree"
+     && P.classify ~named:false (List.rev tags) = P.index "tree"
+     && P.classify ~named:true [ ("tourism", "attraction") ]
+        = P.index "attraction")
+    "";
   check "trees: the crown as measured, else from the trunk and the height"
     (is 7.5 (crown ~crown:"7,5 m" ~height:"30" ())
-    && is 5.5 (crown ~height:"10" ())
-    && is 3.5 (crown ~height:"10" ~conifer:true ())
-    && is 6.27 (crown ~circumference:"1" ())
-    && is 6.27 (crown ~circumference:"100 cm" ())
-    && is 6.27 (crown ~circumference:"100" ())
-    && is 5.89 (crown ~circumference:"1" ~height:"10" ())
-    && is 6. (crown ~trunk:"30" ())
+    && is 4. (crown ~height:"10" ())
+    && is 2.5 (crown ~height:"10" ~conifer:true ())
+    && is 4.6 (crown ~circumference:"1" ())
+    && is 4.6 (crown ~circumference:"100 cm" ())
+    && is 4.6 (crown ~circumference:"100" ())
+    && is 4.3 (crown ~circumference:"1" ~height:"10" ())
+    && is 4.4 (crown ~trunk:"30" ())
     && crown ~height:"0" () = None
     && crown ~height:"30+" () = None
     && crown ~circumference:"" () = None

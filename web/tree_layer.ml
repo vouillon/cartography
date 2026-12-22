@@ -2,7 +2,7 @@ open Js_of_ocaml
 open Map_format
 
 let spacing = 8.
-let radius = 3.
+let radius = 2.25
 
 (* Metres on the ground: a tree of a line is left out this close to one mapped alone. *)
 let near = 5.
@@ -62,8 +62,8 @@ float noise(vec2 p) {
              mix(hash(i + vec2(0., 1.)), hash(i + vec2(1., 1.)), f.x), f.y);
 }
 void main() {
-  // Small crowns are plain discs.
-  float detail = smoothstep(4., 10., v_radius);
+  // Small crowns are plain discs; a conifer is told by its outline, sooner.
+  float detail = v_conifer > 0.5 ? smoothstep(2.5, 6., v_radius) : smoothstep(4., 10., v_radius);
   float a = atan(v_g.y, v_g.x);
   float edge = 1. + detail * (0.055 * sin(5. * a + v_seed * 40.)
                               + 0.045 * sin(8. * a + v_seed * 97.)

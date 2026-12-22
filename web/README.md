@@ -214,7 +214,7 @@ turned by 35 degrees (`Camera.label_bearing`).
 ## Trees
 
 From zoom 16.5 to 17 the dots of the lines of trees give way to trees seen from above
-(`Tree_layer`): crowns of about 6 metres, at their size on the ground, with a shadow, lit
+(`Tree_layer`): crowns of about 4.5 metres, at their size on the ground, with a shadow, lit
 from the top left of the screen as the relief is. The size, shade and outline vary from
 one tree to another and are always the same for a tree. They are over the map and under
 the labels; their shadows are not drawn on buildings (a mask in the stencil buffer).
@@ -222,7 +222,7 @@ the labels; their shadows are not drawn on buildings (a mask in the stencil buff
 Conifers are stars of a bluer green, the others round. They are told apart by `leaf_type`,
 else by the `genus` or `species`. A crown has its mapped diameter (`diameter_crown`), else
 one estimated from the `circumference` (or `diameter`) of the trunk and the `height`, else
-about 6 metres. The map file has both in the priority of the tree's label, the rest of its
+about 4.5 metres. The map file has both in the priority of the tree's label, the rest of its
 division by 500 (`Trees.code`): the format is the same, and with an older map all the trees
 are round and of about the same size. Lines of conifers are a class of their own,
 `tree_row_conifer`.

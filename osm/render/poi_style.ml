@@ -396,6 +396,7 @@ let slipway = index "slipway"
 let caravan_site = index "caravan_site"
 let hot_spring = index "hot_spring"
 let attraction = index "attraction"
+let tree = index "tree"
 
 (* The category of group 1 standing for a category that is also an attraction. *)
 let promoted =
@@ -459,7 +460,7 @@ let better a b =
 
 let classify ~named tags =
   (* [best]: the best category but [attraction], which only says that a place is worth
-     a visit: it stands when nothing more precise is known, and otherwise promotes the
+     a visit: it stands when nothing more precise is known, and otherwise (but for a tree) promotes the
      precise category to group 1 when it has a twin there. *)
   let best = ref (-1) and is_attraction = ref false in
   List.iter
@@ -506,6 +507,8 @@ let classify ~named tags =
   let cat =
     if not !is_attraction then !best
     else if !best < 0 then attraction
+      (* A remarkable tree is still a tree, drawn as the others, with its name. *)
+    else if !best = tree then tree
     else if categories.(!best).group = 1 then !best
     else if promoted.(!best) >= 0 then promoted.(!best)
     else attraction
@@ -679,8 +682,6 @@ let priority ~cat ~group ~named ~ground_m2 =
   900_000 - (group * 100_000) - (rank * 1_000)
   + (if named then 500 else 0)
   + size
-
-let tree = index "tree"
 
 let detail ~cat tags =
   if cat = tree then
