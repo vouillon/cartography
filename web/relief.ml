@@ -37,6 +37,7 @@ uniform vec2 u_parentHeight;    // base relative to detail base, step
 uniform vec2 u_height;          // tile base and height step, metres
 uniform vec4 u_style;           // exaggeration, minor interval, DPR, contrast (0: original shading)
 uniform float u_texelsPerPx;    // texels per device pixel
+uniform int u_dark;             // dark map
 uniform vec2 u_phase;           // CPU float64: fract(base / vec2(minor, major))
 uniform vec4 u_stepSplit;       // CPU float64: (minorHi, minorLo, majorHi, majorLo)
 uniform int u_hasGaps;
@@ -192,7 +193,9 @@ void main() {
       float a = major*0.44 + (1.-major)*minor*0.28;
       if (u_hasGaps != 0 && a > 0.) a *= inkMask();
       // Follow the hillshade's light without changing line coverage or gaps.
-      vec3 ink = vec3(0.54, 0.34, 0.18) * (1. + 0.42 * lightDelta);
+      // On a dark map brighten both sides: darker ink sinks into the ground.
+      float tint = u_dark != 0 ? abs(lightDelta) : lightDelta;
+      vec3 ink = vec3(0.54, 0.34, 0.18) * (1. + 0.7 * tint);
       colour = vec4(ink*a, a) + (1.-a)*colour;
     }
   }
@@ -261,6 +264,7 @@ type layer = {
   scale : [ `vec3 ] WebGL.uniformLocation Js.t;
   style : [ `vec4 ] WebGL.uniformLocation Js.t;
   texels_per_px : Js.number_t WebGL.uniformLocation Js.t;
+  dark : int WebGL.uniformLocation Js.t;
   phase : [ `vec2 ] WebGL.uniformLocation Js.t;
   step_split : [ `vec4 ] WebGL.uniformLocation Js.t;
   slot : int WebGL.uniformLocation Js.t;
@@ -364,6 +368,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     scale = uniform "u_scale";
     style = uniform "u_style";
     texels_per_px = uniform "u_texelsPerPx";
+    dark = uniform "u_dark";
     phase = uniform "u_phase";
     step_split = uniform "u_stepSplit";
     slot = uniform "u_slot";
@@ -940,7 +945,7 @@ let bind_mask (gl : Gl.ctx) l (cam : Camera.t) =
     l.mask_view <- Some ({ cam with cx = cam.cx }, w, h)
   end
 
-let draw t frame (cam : Camera.t) =
+let draw t frame ~dark (cam : Camera.t) =
   if cam.width <=. 0. || cam.height <=. 0. || cam.dpr <=. 0. then 0
   else
     match t.state with
@@ -970,6 +975,7 @@ let draw t frame (cam : Camera.t) =
         gl##bindTexture gl##._TEXTURE_2D_ARRAY_ l.texture;
         gl##uniform4f l.style (Js.float ex) (Js.float interval)
           (Js.float cam.dpr) (Js.float contrast);
+        gl##uniform1i l.dark (if dark then 1 else 0);
         l.fallbacks <- 0;
         l.blended <- 0;
         let calls = ref 0 and last_tpp_z = ref (-1) in

@@ -840,6 +840,8 @@ let test_classifier () =
                 let fg, bg = colours th name white in
                 fg = ink && bg.a = white.a)
               [ "river"; "park"; "village"; "road_minor" ]
+         && halo "square" = grey
+         && halo "pedestrian_area" = grey
          && colours th "river" green = (ink, green)
          && colours th "poi_peak" white = (ink, white))
        [ T.General; T.Outdoor; T.Cycling ])

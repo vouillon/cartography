@@ -488,7 +488,8 @@ let paper_halo name (halo : colour) =
     | "locality" ->
         hex ~a:halo.a 0xfff7e6
     | "road_major" | "road_primary" | "road_secondary" | "road_tertiary"
-    | "road_minor" | "road_track" | "road_path" ->
+    | "road_minor" | "road_track" | "road_path" | "square" | "pedestrian_area"
+      ->
         hex ~a:halo.a 0xf8f5ef
     | _ -> halo
 

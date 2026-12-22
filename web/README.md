@@ -220,7 +220,8 @@ at the same elevation. Flat ground stays transparent. From z9 to z15,
 hillshade contrast rises smoothly from 75% to 100% while vertical exaggeration
 decreases continuously from 1.5× to 1×. Contour ink follows the same light
 as the hillshade, with a lighter brown on sunlit slopes and a deeper brown
-in shadow. This reuses the shader's existing light calculation and leaves
+in shadow. In dark mode it is brighter on both, as darker ink would sink into
+the ground. This reuses the shader's existing light calculation and leaves
 line positions, widths, opacity and label gaps unchanged. Append
 `&atmosphere=0` for the original lighting, uniform contour ink and stepped
 exaggeration.
@@ -1994,10 +1995,11 @@ is 526 kB), 3% of its label chunks (2.92 MB), and 237 kB in Ile-de-France (`zh` 
 25 kB, `ru` 22 kB; `name` 4.83 MB), 1.4% of its label chunks (16.8 MB); `name:etymology:*`
 keys, about 40% of the raw `name:*` bytes, are not languages.
 
-**Label halos**. In the General, Outdoor and Cycling themes, water names have
-pale blue halos, parks and protected areas pale green, settlements ivory and
-roads warm grey. The palette tints only white halos and keeps their original
-opacity. Dark mode uses its own palette. The same text atlas serves all themes.
+**Label halos**. In the General, Outdoor and Cycling themes, water names have pale
+blue halos, parks and protected areas pale green, settlements ivory, roads,
+squares and pedestrian areas warm grey. The palette tints only white halos and
+keeps their original opacity. Dark mode uses its own palette. The same text atlas
+serves all themes.
 
 **Text** (`web/text_atlas.mli`): each label's whole text is drawn by the browser's 2D
 canvas (shaping, bidi, font fallback: Arabic, Hebrew, Devanagari, Thai, CJK and the

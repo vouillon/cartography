@@ -122,8 +122,15 @@ vec4 paper_fill(vec4 colour) {
   if (colour.a > 1.0) {
     float fade = (colour.a == 4.0 || colour.a == 5.0) ? u_terrain.y : u_terrain.x;
     float textureStrength = mix(0.6, 1.0, smoothstep(0.20, 0.65, colour.g));
-    g += fade * textureStrength * (u_grain0.w * landcover(q0, g0, colour.a)
-                                + u_grain1.w * landcover(q1, g1, colour.a));
+    vec2 w = vec2(u_grain0.w, u_grain1.w);
+    if (colour.a == 6.0) {
+      // The ripples are sparse: half of each scale would look like none between
+      // two zooms. Cross over faster, at a constant overall contrast.
+      float t = smoothstep(0.25, 0.75, w.y);
+      w = normalize(vec2(1.0 - t, t));
+    }
+    g += fade * textureStrength * (w.x * landcover(q0, g0, colour.a)
+                                + w.y * landcover(q1, g1, colour.a));
   }
   return vec4(clamp(colour.rgb + g, 0.0, 1.0), min(colour.a, 1.0));
 }
@@ -2832,7 +2839,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
          above terrain. Composite once even with a fallback tier. *)
       let landcover (l : Map_manifest.layer) = l.z >= 10 && l.z < 20 in
       draw_layers landcover;
-      let n = Relief.draw dem m.frame cam in
+      let n = Relief.draw dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
       Line_program.invalidate_tex1 t.line;
       current := `None;
       calls := !calls + n;
