@@ -77,13 +77,14 @@ let sync_button t =
         | Some f ->
             let acc =
               if f.accuracy_m >=. 1000. then
-                Printf.sprintf "±%.1f km" (f.accuracy_m /. 1000.)
+                Tr.num (Printf.sprintf "±%.1f km" (f.accuracy_m /. 1000.))
               else Printf.sprintf "±%.0f m" (Float.round f.accuracy_m)
             in
-            if t.following then Printf.sprintf "Following location (%s)" acc
-            else Printf.sprintf "Recenter on location (%s)" acc
+            if t.following then Tr.f "Following location (%s)" [ acc ]
+            else Tr.f "Recenter on location (%s)" [ acc ]
         | None ->
-            if t.locating then "Locating…" else "Center on current location"
+            if t.locating then Tr.s "Locating…"
+            else Tr.s "Center on current location"
       in
       btn##.title := Js.string title;
       btn##setAttribute (Js.string "aria-label") (Js.string title))
@@ -382,7 +383,7 @@ let start_watch t ~interactive =
         t.locating <- false;
         t.following <- false;
         sync_button t;
-        if interactive then t.on_toast "Geolocation is not supported"
+        if interactive then t.on_toast (Tr.s "Geolocation is not supported")
       end
       else begin
         let on_pos =
@@ -426,10 +427,10 @@ let start_watch t ~interactive =
               if was_waiting then
                 let msg =
                   match code with
-                  | 1 -> "Location permission denied"
-                  | 2 -> "Location unavailable"
-                  | 3 -> "Location timed out"
-                  | _ -> "Unable to determine location"
+                  | 1 -> Tr.s "Location permission denied"
+                  | 2 -> Tr.s "Location unavailable"
+                  | 3 -> Tr.s "Location timed out"
+                  | _ -> Tr.s "Unable to determine location"
                 in
                 t.on_toast msg)
         in

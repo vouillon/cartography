@@ -392,6 +392,7 @@
   .route-status.error { color: #d93025; font-weight: 500; }
   .route-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
     margin-top: 2px;
@@ -403,6 +404,7 @@
     padding: 5px 10px;
     border-radius: 7px;
     font: 500 12px/1.2 ui-sans-serif, system-ui, sans-serif;
+    white-space: nowrap;
     cursor: pointer;
   }
   .route-actions button:hover { background: var(--ui-border); }
@@ -686,12 +688,13 @@
     z-index: 2;
     display: none;
     align-items: center;
-    border-radius: 999px;
+    border-radius: 20px;
     background: var(--ui-bg);
     color: var(--ui-text);
     box-shadow: var(--ui-shadow);
     overflow: hidden;
     /* Between the menu and the search. */
+    width: max-content;
     max-width: calc(100vw - 136px);
     font: 500 13px/1.2 ui-sans-serif, system-ui, -apple-system, sans-serif;
   }
@@ -706,10 +709,11 @@
     gap: 7px;
     cursor: pointer;
     font: inherit;
-    white-space: nowrap;
+    text-align: left;
     min-width: 0;
   }
-  #region-cta-btn span { overflow: hidden; text-overflow: ellipsis; }
+  /* Two lines for a long name. */
+  #region-cta-btn span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
   #region-cta-btn:hover { background: var(--ui-border); }
   #region-cta-btn svg { width: 16px; height: 16px; color: var(--ui-accent); flex: none; }
   #region-cta.downloading { background: var(--ui-accent); color: #fff; }
@@ -1015,8 +1019,8 @@
     font-size: 11px;
     font-weight: 500;
     color: var(--ui-muted);
-    text-transform: capitalize;
   }
+  .inspect-cat::first-letter { text-transform: uppercase; }
   .inspect-close {
     border: none;
     background: transparent;
@@ -1042,6 +1046,7 @@
     font-size: 11px;
     color: var(--ui-muted);
   }
+  .inspect-routes:lang(fr)::before { content: "Aussi sur ce chemin"; }
   .inspect-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
   .inspect-actions button {
     border: 1px solid var(--ui-border);

@@ -44,7 +44,7 @@ let x_of t w i =
 
 let format_distance m =
   if m <. 1000. then Printf.sprintf "%.0f m" m
-  else if m <. 100_000. then Printf.sprintf "%.1f km" (m /. 1000.)
+  else if m <. 100_000. then Tr.num (Printf.sprintf "%.1f km" (m /. 1000.))
   else Printf.sprintf "%.0f km" (m /. 1000.)
 
 (* The scale: at least 40 m, so that a flat route looks flat. *)
@@ -93,19 +93,23 @@ let show_text t =
           (format_distance (distance t i)
            ::
            (if Float.is_finite h then [ Printf.sprintf "%.0f m" h ]
-            else [ "height unknown" ])
+            else [ Tr.s "height unknown" ])
           @
           match slope t i with
           | Some p when Float.is_finite h ->
               [
                 (let p = Float.round p in
-                 if p =. 0. then "flat" else Printf.sprintf "slope %+.0f%%" p);
+                 if p =. 0. then Tr.s "flat"
+                 else Tr.f "slope %s%%" [ Printf.sprintf "%+.0f" p ]);
               ]
           | _ -> [])
-    | None, Some (lo, hi) -> Printf.sprintf "Elevation %.0f to %.0f m" lo hi
+    | None, Some (lo, hi) ->
+        Tr.f "Elevation %s to %s m"
+          [ Printf.sprintf "%.0f" lo; Printf.sprintf "%.0f" hi ]
     | _, None ->
-        "Elevation is known for part of the way only. Show it whole to load \
-         the rest."
+        Tr.s
+          "Elevation is known for part of the way only. Show it whole to load \
+           the rest."
   in
   t.text##.textContent := Js.some (Js.string s);
   set_attr t.chart "aria-valuenow"
@@ -358,7 +362,7 @@ let create cam =
       ("role", "slider");
       ("tabindex", "0");
       ("aria-valuemin", "0");
-      ("aria-label", "Elevation along the way");
+      ("aria-label", Tr.s "Elevation along the way");
     ];
   Dom.appendChild root text;
   Dom.appendChild root chart;

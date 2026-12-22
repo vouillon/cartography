@@ -128,7 +128,8 @@ let set_drag t ~close =
 let attach panel ~close =
   let handle = Dom_html.createButton document in
   handle##.className := Js.string "sheet-handle";
-  handle##setAttribute (Js.string "aria-label") (Js.string "Show more or less");
+  handle##setAttribute (Js.string "aria-label")
+    (Js.string (Tr.s "Show more or less"));
   Dom.insertBefore panel handle panel##.firstChild;
   let t = { panel; handle } in
   collapse t false;

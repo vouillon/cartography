@@ -42,7 +42,7 @@ let create ?(on_close = ignore) ~id ~title () =
   let close_btn = Dom_html.createButton document in
   close_btn##.className := Js.string "drawer-close";
   close_btn##.textContent := Js.some (Js.string "×");
-  close_btn##setAttribute (Js.string "aria-label") (Js.string "Close");
+  close_btn##setAttribute (Js.string "aria-label") (Js.string (Tr.s "Close"));
   let t =
     {
       backdrop = div "";

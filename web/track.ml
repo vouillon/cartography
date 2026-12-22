@@ -260,13 +260,17 @@ let summary l =
         (if m < 60 then Printf.sprintf "%d min" m
          else if m < 60 * 48 then
            Printf.sprintf "%d h %02d min" (m / 60) (m mod 60)
-         else Printf.sprintf "%d days" (m / 1440));
+         else Tr.f "%s days" [ string_of_int (m / 1440) ]);
       ]
     else []
   in
   match List.length l.waypoints with
   | n when l.points = 0 ->
-      [ Printf.sprintf (if n = 1 then "%d waypoint" else "%d waypoints") n ]
+      [
+        Tr.f
+          (if n = 1 then "%s waypoint" else "%s waypoints")
+          [ string_of_int n ];
+      ]
   | _ -> Elevation_profile.format_distance l.length_m :: duration
 
 let set_text (e : #Dom_html.element Js.t) s =
@@ -310,7 +314,9 @@ let save t tr =
     |> Promise.map (fun ok ->
         if not ok then
           t.toast
-            "This browser cannot keep the trace: it will be gone after a reload")
+            (Tr.s
+               "This browser cannot keep the trace: it will be gone after a \
+                reload"))
     |> ignore
 
 let set tr k v = Js.Unsafe.set tr.record (Js.string k) (Js.Unsafe.inject v)
@@ -350,7 +356,8 @@ let rec fill t =
   in
   if List.is_empty t.traces then begin
     let e = div "drawer-empty" in
-    set_text e "No traces yet. A GPX file can also be dropped on the map.";
+    set_text e
+      (Tr.s "No traces yet. A GPX file can also be dropped on the map.");
     Dom.appendChild t.list e
   end;
   List.iter
@@ -367,20 +374,20 @@ let rec fill t =
             fill t)
       in
       swatch##.style##.backgroundColor := css tr;
-      named swatch "Change the colour";
+      named swatch (Tr.s "Change the colour");
       let name = button ~cls:"fav-name" "" (fun () -> go_to t tr) in
       let title = div "region-name" and sub = div "region-sub" in
       set_text title tr.name;
       set_text sub
-        (if confirming then "Delete this trace?"
+        (if confirming then Tr.s "Delete this trace?"
          else String.concat " · " (summary tr.line));
       Dom.appendChild name title;
       Dom.appendChild name sub;
       if confirming then begin
         Dom.appendChild acts
-          (button ~cls:"danger" "Delete" (fun () -> remove t tr));
+          (button ~cls:"danger" (Tr.s "Delete") (fun () -> remove t tr));
         Dom.appendChild acts
-          (button "Cancel" (fun () ->
+          (button (Tr.s "Cancel") (fun () ->
                t.confirming <- None;
                fill t))
       end
@@ -398,12 +405,12 @@ let rec fill t =
               fill t)
         in
         Dom.appendChild on pill;
-        named on "On the map";
+        named on (Tr.s "On the map");
         on##setAttribute (Js.string "aria-pressed")
           (Js.string (if tr.active then "true" else "false"));
         Dom.appendChild acts on;
         Dom.appendChild acts
-          (button ~cls:"danger" "Delete" (fun () ->
+          (button ~cls:"danger" (Tr.s "Delete") (fun () ->
                t.confirming <- Some tr.id;
                fill t))
       end;
@@ -462,7 +469,7 @@ and go_to t tr =
 let rename t tr =
   Js.Opt.iter
     (Dom_html.window##prompt
-       (Js.string "Name of the trace")
+       (Js.string (Tr.s "Name of the trace"))
        (Js.string tr.name))
     (fun s ->
       let name = String.trim (Js.to_string (s##substring 0 200)) in
@@ -570,7 +577,7 @@ let add_all t files =
            (fun (a, b, c, d) { line = { bounds = a', b', c', d'; _ }; _ } ->
              (Float.min a a', Float.min b b', Float.max c c', Float.max d d'))
            tr.line.bounds rest);
-      t.toast (Printf.sprintf "%d traces added" (List.length added)));
+      t.toast (Tr.f "%s traces added" [ string_of_int (List.length added) ]));
   if failed then begin
     t.confirming <- None;
     fill t;
@@ -720,16 +727,16 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
   let with_current f () = Option.iter (f t) t.current in
   let head = div "route-head" and actions = div "route-actions" in
   let x = button ~cls:"route-close" "×" (fun () -> close t) in
-  x##setAttribute (Js.string "aria-label") (Js.string "Close");
+  x##setAttribute (Js.string "aria-label") (Js.string (Tr.s "Close"));
   Dom.appendChild head swatch;
   Dom.appendChild head t.title;
   Dom.appendChild head x;
   List.iter (Dom.appendChild actions)
     [
-      button ~cls:"primary" "Fit" (with_current fit);
-      button "Rename" (with_current rename);
-      button "Hide" (with_current (fun t tr -> set_active t tr false));
-      button "All traces" (fun () -> open_list t);
+      button ~cls:"primary" (Tr.s "Fit") (with_current fit);
+      button (Tr.s "Rename") (with_current rename);
+      button (Tr.s "Hide") (with_current (fun t tr -> set_active t tr false));
+      button (Tr.s "All traces") (fun () -> open_list t);
     ];
   Dom.appendChild panel head;
   Dom.appendChild panel t.info;
@@ -739,11 +746,12 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
   Dom.appendChild document##.body panel;
   t.sheet <- Some (Sheet.attach panel ~close:(fun () -> close t));
   Dom.appendChild document##.body input;
-  let drawer = Drawer.create ~id:"trace-drawer" ~title:"GPX traces" () in
+  let drawer = Drawer.create ~id:"trace-drawer" ~title:(Tr.s "GPX traces") () in
   t.drawer <- Some drawer;
   let body = Drawer.body drawer in
   Dom.appendChild body
-    (button ~cls:"drawer-main" "Open GPX files…" (fun () -> t.input##click));
+    (button ~cls:"drawer-main" (Tr.s "Open GPX files…") (fun () ->
+         t.input##click));
   Dom.appendChild body t.errors;
   Dom.appendChild body t.list;
   (* What is added waits for what is there: colours, files already open. *)
@@ -765,7 +773,7 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
       |> Promise.then_ (fun () -> files)
       |> Promise.map (add_all t)
       |> Promise.catch (fun _ ->
-          t.toast "Cannot open these files";
+          t.toast (Tr.s "Cannot open these files");
           Promise.resolve ()))
   in
   let open_files (l : File.fileList Js.t) =
@@ -773,7 +781,7 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
     for k = 0 to l##.length - 1 do
       Js.Opt.iter (l##item k) (fun f -> size := !size + f##.size)
     done;
-    if !size > 3_000_000 then t.toast "Opening…";
+    if !size > 3_000_000 then t.toast (Tr.s "Opening…");
     receive (Trace_store.read l)
   in
   input##.onchange :=

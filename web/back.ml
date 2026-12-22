@@ -6,6 +6,7 @@ let layers : (string * (unit -> unit)) list ref = ref []
 let added = ref false
 let leaving = ref false
 let scheduled = ref false
+let stopped = ref false
 let base = ref ""
 
 (* The address as the page last set it: going back brings that of the entry before. *)
@@ -36,7 +37,7 @@ let rec sync () =
       (window##setTimeout
          (Js.wrap_callback (fun () ->
               scheduled := false;
-              if not !leaving then
+              if not (!leaving || !stopped) then
                 match !layers with
                 | _ :: _ when not !added ->
                     base := href ();
@@ -74,6 +75,8 @@ let set key is_open close =
       else List.filter (fun (k, _) -> not (String.equal k key)) !layers;
     sync ()
   end
+
+let stop () = stopped := true
 
 let replace_hash hash =
   (* Not while the entry changes: the next move of the map sets it. *)

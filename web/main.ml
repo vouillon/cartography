@@ -726,7 +726,7 @@ let svg_directions =
 let format_distance m =
   if (not (Float.is_finite m)) || m <. 0. then "-"
   else if m <. 950. then Printf.sprintf "%.0f m" (Float.round m)
-  else if m <. 100_000. then Printf.sprintf "%.1f km" (m /. 1000.)
+  else if m <. 100_000. then Tr.num (Printf.sprintf "%.1f km" (m /. 1000.))
   else Printf.sprintf "%.0f km" (Float.round (m /. 1000.))
 
 let format_duration s =
@@ -750,14 +750,23 @@ let format_eta s =
             String(d.getMinutes()).padStart(2,'0'); return h + ':' + m; })")
         [| Js.Unsafe.inject (Js.number_of_float s) |]
     in
-    "Arrive " ^ Js.to_string js_s
+    Tr.f "Arrive %s" [ Js.to_string js_s ]
 
 let profile_meta name =
   match String.lowercase_ascii name with
-  | "car" -> (svg_car, "Car")
-  | "bicycle" | "bike" | "cycling" -> (svg_bike, "Bike")
-  | "foot" | "walk" | "walking" -> (svg_foot, "Foot")
+  | "car" -> (svg_car, Tr.s "Car")
+  | "bicycle" | "bike" | "cycling" -> (svg_bike, Tr.s "Bike")
+  | "foot" | "walk" | "walking" -> (svg_foot, Tr.s "Foot")
   | other -> ("", String.capitalize_ascii other)
+
+(* As in "by bike". *)
+let mode name =
+  Tr.s
+    (match String.lowercase_ascii name with
+    | "car" -> "car"
+    | "bicycle" | "bike" | "cycling" -> "bike"
+    | "foot" | "walk" | "walking" -> "foot"
+    | other -> other)
 
 let profile_rank name =
   match String.lowercase_ascii name with
@@ -869,9 +878,9 @@ let install_panel app r =
   let close_btn = Dom_html.createButton document in
   close_btn##.className := Js.string "route-close";
   close_btn##.textContent := Js.some (Js.string "×");
-  close_btn##.title := Js.string "Close directions";
+  close_btn##.title := Js.string (Tr.s "Close directions");
   close_btn##setAttribute (Js.string "aria-label")
-    (Js.string "Close directions");
+    (Js.string (Tr.s "Close directions"));
   Dom.appendChild head prof_wrap;
   Dom.appendChild head close_btn;
 
@@ -891,10 +900,10 @@ let install_panel app r =
   let origin_gps_btn = Dom_html.createButton document in
   origin_gps_btn##.className := Js.string "route-slot-action gps-btn";
   origin_gps_btn##.innerHTML := Js.string svg_gps_sm;
-  origin_gps_btn##.title := Js.string "Use current location";
+  origin_gps_btn##.title := Js.string (Tr.s "Use current location");
   origin_gps_btn##setAttribute
     (Js.string "aria-label")
-    (Js.string "Use current location");
+    (Js.string (Tr.s "Use current location"));
   Dom.appendChild origin_row origin_dot;
   Dom.appendChild origin_row origin_text;
   Dom.appendChild origin_row origin_gps_btn;
@@ -909,10 +918,10 @@ let install_panel app r =
   let dest_clear_btn = Dom_html.createButton document in
   dest_clear_btn##.className := Js.string "route-slot-action";
   dest_clear_btn##.textContent := Js.some (Js.string "×");
-  dest_clear_btn##.title := Js.string "Clear destination";
+  dest_clear_btn##.title := Js.string (Tr.s "Clear destination");
   dest_clear_btn##setAttribute
     (Js.string "aria-label")
-    (Js.string "Clear destination");
+    (Js.string (Tr.s "Clear destination"));
   Dom.appendChild dest_row dest_dot;
   Dom.appendChild dest_row dest_text;
   Dom.appendChild dest_row dest_clear_btn;
@@ -955,9 +964,9 @@ let install_panel app r =
     dot##.className := Js.string "route-dot via";
     dot##.textContent := Js.some (Js.string (string_of_int i));
     let text = Dom_html.createSpan document in
-    let up = action "" "Move earlier" "↑" (fun () -> move_earlier i) in
+    let up = action "" (Tr.s "Move earlier") "↑" (fun () -> move_earlier i) in
     let x =
-      action "" "Remove stop" "×" (fun () ->
+      action "" (Tr.s "Remove stop") "×" (fun () ->
           picking := None;
           Route_ui.clear_point r i)
     in
@@ -980,7 +989,7 @@ let install_panel app r =
     (row, text, time)
   in
   let dest_up =
-    action "" "Move earlier" "↑" (fun () -> move_earlier (dest ()))
+    action "" (Tr.s "Move earlier") "↑" (fun () -> move_earlier (dest ()))
   in
   Dom.insertBefore dest_row dest_up (Js.some (dest_clear_btn :> Dom.node Js.t));
   let dest_time = time_el dest_row (dest_up :> Dom.node Js.t) in
@@ -1004,9 +1013,9 @@ let install_panel app r =
   let swap_btn = Dom_html.createButton document in
   swap_btn##.className := Js.string "route-swap";
   swap_btn##.innerHTML := Js.string svg_swap;
-  swap_btn##.title := Js.string "Reverse the route";
+  swap_btn##.title := Js.string (Tr.s "Reverse the route");
   swap_btn##setAttribute (Js.string "aria-label")
-    (Js.string "Reverse the route");
+    (Js.string (Tr.s "Reverse the route"));
   Dom.appendChild points_box slots_col;
   Dom.appendChild points_box swap_btn;
 
@@ -1028,7 +1037,7 @@ let install_panel app r =
   let elev_el = Dom_html.createSpan document in
   let live_badge = Dom_html.createSpan document in
   live_badge##.className := Js.string "route-badge";
-  live_badge##.textContent := Js.some (Js.string "Live GPS");
+  live_badge##.textContent := Js.some (Js.string (Tr.s "Live GPS"));
   Dom.appendChild meta_row eta_el;
   Dom.appendChild meta_row speed_el;
   Dom.appendChild meta_row elev_el;
@@ -1039,18 +1048,17 @@ let install_panel app r =
   actions_row##.className := Js.string "route-actions";
   let fit_btn = Dom_html.createButton document in
   fit_btn##.className := Js.string "primary";
-  fit_btn##.textContent := Js.some (Js.string "Fit route");
+  fit_btn##.textContent := Js.some (Js.string (Tr.s "Fit route"));
   let clear_btn = Dom_html.createButton document in
-  clear_btn##.textContent := Js.some (Js.string "Clear");
+  clear_btn##.textContent := Js.some (Js.string (Tr.s "Clear"));
   Dom.appendChild actions_row fit_btn;
   Dom.appendChild actions_row clear_btn;
   let gpx_btn = Dom_html.createButton document in
-  gpx_btn##.textContent := Js.some (Js.string "Save GPX");
+  gpx_btn##.textContent := Js.some (Js.string (Tr.s "Save GPX"));
   gpx_btn##.onclick :=
     Dom_html.handler (fun _ ->
-        let _, label = profile_meta names.(Route_ui.profile r) in
         Track.export
-          ~name:("Route " ^ String.lowercase_ascii label)
+          ~name:(Tr.f "Route %s" [ mode names.(Route_ui.profile r) ])
           ~frame:app.frame
           ~height:(fun ~fx ~fy ->
             Option.bind app.relief (fun rel ->
@@ -1123,18 +1131,18 @@ let install_panel app r =
     origin_row##.className :=
       Js.string (if is_picking 0 then "route-slot picking" else "route-slot");
     let o_txt, o_placeholder =
-      if is_picking 0 then ("Tap map to set origin…", true)
+      if is_picking 0 then (Tr.s "Tap map to set origin…", true)
       else if !origin_use_gps then
         if Option.is_some (Location.position app.location) then
-          ("Current location", false)
+          (Tr.s "Current location", false)
         else if Location.is_locating app.location then
-          ("Current location (locating…)", true)
-        else ("Current location (tap to pick)", true)
+          (Tr.s "Current location (locating…)", true)
+        else (Tr.s "Current location (tap to pick)", true)
       else
         match (Route_ui.label r 0, p0) with
         | Some lbl, Some _ -> (lbl, false)
         | None, Some pt -> (format_coord pt, false)
-        | _ -> ("Choose starting point", true)
+        | _ -> (Tr.s "Choose starting point", true)
     in
     origin_text##.textContent := Js.some (Js.string o_txt);
     origin_text##.className :=
@@ -1150,12 +1158,12 @@ let install_panel app r =
       Js.string
         (if is_picking (dest ()) then "route-slot picking" else "route-slot");
     let d_txt, d_placeholder =
-      if is_picking (dest ()) then ("Tap map to set destination…", true)
+      if is_picking (dest ()) then (Tr.s "Tap map to set destination…", true)
       else
         match (Route_ui.label r (dest ()), p1) with
         | Some lbl, Some _ -> (lbl, false)
         | None, Some pt -> (format_coord pt, false)
-        | _ -> ("Choose destination", true)
+        | _ -> (Tr.s "Choose destination", true)
     in
     dest_text##.textContent := Js.some (Js.string d_txt);
     dest_text##.className :=
@@ -1191,7 +1199,7 @@ let install_panel app r =
           text##.textContent :=
             Js.some
               (Js.string
-                 (if picking then "Tap map to move this stop…"
+                 (if picking then Tr.s "Tap map to move this stop…"
                   else
                     match (Route_ui.label r i, Route_ui.point r i) with
                     | Some l, _ -> l
@@ -1209,7 +1217,8 @@ let install_panel app r =
       Js.string (if adding then "route-add picking" else "route-add");
     add_btn##.textContent :=
       Js.some
-        (Js.string (if adding then "Tap map to add a stop…" else "+ Add stop"));
+        (Js.string
+           (if adding then Tr.s "Tap map to add a stop…" else Tr.s "+ Add stop"));
 
     (* Summary & actions *)
     let st = Route_ui.status r and pend = Route_ui.pending r in
@@ -1224,7 +1233,7 @@ let install_panel app r =
         let spd =
           if dur_s >. 1. && dist_m >. 0. then
             let kmh = dist_m /. 1000. /. (dur_s /. 3600.) in
-            if kmh <. 10. then Printf.sprintf "· %.1f km/h" kmh
+            if kmh <. 10. then Tr.num (Printf.sprintf "· %.1f km/h" kmh)
             else Printf.sprintf "· %.0f km/h" kmh
           else ""
         in
@@ -1258,27 +1267,29 @@ let install_panel app r =
         meta_row##.style##.display := Js.string "none";
         status_el##.style##.display := Js.string "";
         let msg, is_err =
-          if pend > 0 then ("Calculating route…", false)
+          if pend > 0 then (Tr.s "Calculating route…", false)
           else if st = 1 then
-            let _, pname = profile_meta names.(cur_prof) in
             let stop i =
-              if i = 0 then "the start"
-              else if i = dest () then "the destination"
-              else Printf.sprintf "stop %d" i
+              if i = 0 then Tr.s "the start"
+              else if i = dest () then Tr.s "the destination"
+              else Tr.f "stop %s" [ string_of_int i ]
             in
-            ( Printf.sprintf "No %s route found between %s"
-                (String.lowercase_ascii pname)
-                (match Route_ui.failed_leg r with
-                | Some i when n_via > 0 -> stop i ^ " and " ^ stop (i + 1)
-                | _ -> "these points"),
+            ( Tr.f "No %s route found between %s"
+                [
+                  mode names.(cur_prof);
+                  (match Route_ui.failed_leg r with
+                  | Some i when n_via > 0 ->
+                      Tr.f "%s and %s" [ stop i; stop (i + 1) ]
+                  | _ -> Tr.s "these points");
+                ],
               true )
-          else if st < 0 then ("Could not compute route", true)
+          else if st < 0 then (Tr.s "Could not compute route", true)
           else if Option.is_none p1 then
-            ("Tap anywhere on the map to set destination", false)
+            (Tr.s "Tap anywhere on the map to set destination", false)
           else if Option.is_none p0 then
             if !origin_use_gps && Location.is_locating app.location then
-              ("Waiting for GPS… or tap map to set origin", false)
-            else ("Tap anywhere on the map to set origin", false)
+              (Tr.s "Waiting for GPS… or tap map to set origin", false)
+            else (Tr.s "Tap anywhere on the map to set origin", false)
           else ("", false)
         in
         status_el##.textContent := Js.some (Js.string msg);
@@ -2271,7 +2282,7 @@ let inertia_config () : Inertia.config =
 let fail hud msg =
   Gl.report msg;
   Hud.show_errors hud;
-  Notice.show ~dismissable:false "The map could not start";
+  Notice.show ~dismissable:false (Tr.s "The map could not start");
   Js.Unsafe.set
     (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
     (Js.string "failed")
@@ -2316,7 +2327,7 @@ let hash_param name =
 let hash_view () = Option.bind (hash_param "view") parse_view_triple
 
 (* The title of a card for a place without a name. *)
-let dropped_pin = "Dropped pin"
+let dropped_pin = Tr.s "Dropped pin"
 
 (* pin=lon,lat and name=NAME: the place of a shared link. *)
 let open_hash_pin app =
@@ -2339,7 +2350,7 @@ let open_hash_pin app =
                      return ''; } })")
                  [| Js.Unsafe.inject (Js.string s) |])
       in
-      app.open_place ~cat:"Shared place"
+      app.open_place ~cat:(Tr.s "Shared place")
         {
           name = (if String.equal name "" then dropped_pin else name);
           lon;
@@ -2425,7 +2436,12 @@ let save_display app =
          |])
 
 let text_sizes =
-  [ ("Small", 0.85); ("Normal", 1.); ("Large", 1.3); ("Largest", 1.6) ]
+  [
+    (Tr.s "Small", 0.85);
+    (Tr.s "Normal", 1.);
+    (Tr.s "Large", 1.3);
+    (Tr.s "Largest", 1.6);
+  ]
 
 let make_saver ~enabled app =
   if not enabled then fun () -> ()
@@ -2566,7 +2582,7 @@ let pretty_style s =
   let s =
     s |> strip "poi_" |> strip "road_" |> strip "place_" |> strip "admin_"
   in
-  String.map (function '_' -> ' ' | c -> c) s
+  Tr.s (String.map (function '_' -> ' ' | c -> c) s)
 
 let install_inspect app ~toast =
   let sheet = Dom_html.createDiv document in
@@ -2583,7 +2599,7 @@ let install_inspect app ~toast =
   let close_btn = Dom_html.createButton document in
   close_btn##.className := Js.string "inspect-close";
   close_btn##.textContent := Js.some (Js.string "×");
-  close_btn##setAttribute (Js.string "aria-label") (Js.string "Close");
+  close_btn##setAttribute (Js.string "aria-label") (Js.string (Tr.s "Close"));
   Dom.appendChild head titles;
   Dom.appendChild head close_btn;
   let coords_el = Dom_html.createDiv document in
@@ -2591,23 +2607,23 @@ let install_inspect app ~toast =
   let actions = Dom_html.createDiv document in
   actions##.className := Js.string "inspect-actions";
   let copy_btn = Dom_html.createButton document in
-  copy_btn##.textContent := Js.some (Js.string "Copy coords");
+  copy_btn##.textContent := Js.some (Js.string (Tr.s "Copy coords"));
   Dom.appendChild actions copy_btn;
   let share_btn = Dom_html.createButton document in
-  share_btn##.textContent := Js.some (Js.string "Share");
+  share_btn##.textContent := Js.some (Js.string (Tr.s "Share"));
   Dom.appendChild actions share_btn;
   let fav_btn = Dom_html.createButton document in
   fav_btn##.id := Js.string "btn-favourite";
   Dom.appendChild actions fav_btn;
   let route_to_btn = Dom_html.createButton document in
   route_to_btn##.className := Js.string "primary";
-  route_to_btn##.textContent := Js.some (Js.string "Directions");
+  route_to_btn##.textContent := Js.some (Js.string (Tr.s "Directions"));
   Dom.appendChild actions route_to_btn;
   let route_from_btn = Dom_html.createButton document in
-  route_from_btn##.textContent := Js.some (Js.string "From here");
+  route_from_btn##.textContent := Js.some (Js.string (Tr.s "From here"));
   Dom.appendChild actions route_from_btn;
   let route_add_btn = Dom_html.createButton document in
-  route_add_btn##.textContent := Js.some (Js.string "Add stop");
+  route_add_btn##.textContent := Js.some (Js.string (Tr.s "Add stop"));
   Dom.appendChild actions route_add_btn;
   route_add_btn##.onclick :=
     Dom_html.handler (fun _ ->
@@ -2665,13 +2681,13 @@ let install_inspect app ~toast =
             ignore
               (Js.Unsafe.fun_call
                  (Js.Unsafe.js_expr
-                    {|(function (hash, title, toast) {
+                    {|(function (hash, title, toast, copied, failed) {
                         var url = location.origin + location.pathname + location.search + hash;
                         function copy() {
-                          if (!navigator.clipboard) { toast('Cannot copy the link'); return; }
+                          if (!navigator.clipboard) { toast(failed); return; }
                           navigator.clipboard.writeText(url).then(
-                            function () { toast('Link copied'); },
-                            function () { toast('Cannot copy the link'); });
+                            function () { toast(copied); },
+                            function () { toast(failed); });
                         }
                         if (navigator.share && matchMedia('(pointer: coarse)').matches)
                           navigator.share({ title: title, url: url }).catch(function (e) {
@@ -2684,6 +2700,8 @@ let install_inspect app ~toast =
                    Js.Unsafe.inject (Js.string title);
                    Js.Unsafe.inject
                      (Js.wrap_callback (fun s -> toast (Js.to_string s)));
+                   Js.Unsafe.inject (Js.string (Tr.s "Link copied"));
+                   Js.Unsafe.inject (Js.string (Tr.s "Cannot copy the link"));
                  |]));
         Js._false);
   (* The card follows the list: its name and button. *)
@@ -2699,7 +2717,7 @@ let install_inspect app ~toast =
           saved;
         let on = Option.is_some saved in
         fav_btn##.textContent :=
-          Js.some (Js.string (if on then "★ Saved" else "☆ Save"));
+          Js.some (Js.string (if on then Tr.s "★ Saved" else Tr.s "☆ Save"));
         fav_btn##setAttribute (Js.string "aria-pressed")
           (Js.string (if on then "true" else "false"))
   in
@@ -2708,12 +2726,12 @@ let install_inspect app ~toast =
         (match !current with
         | None -> ()
         | Some (title, lon, lat, _, _) -> (
-            let refused = "The browser refused to store the place" in
+            let refused = Tr.s "The browser refused to store the place" in
             match Favourites.find app.favourites ~lon ~lat with
             | Some _ ->
                 toast
                   (if Favourites.remove app.favourites ~lon ~lat then
-                     "Removed from favourites"
+                     Tr.s "Removed from favourites"
                    else refused)
             | None ->
                 let name =
@@ -2721,7 +2739,7 @@ let install_inspect app ~toast =
                   else
                     Js.Opt.to_option
                       (Dom_html.window##prompt
-                         (Js.string "Name of the place")
+                         (Js.string (Tr.s "Name of the place"))
                          (Js.string ""))
                     |> Option.map (fun s ->
                         let s = String.trim (Js.to_string s) in
@@ -2733,7 +2751,7 @@ let install_inspect app ~toast =
                   (fun name ->
                     toast
                       (if Favourites.save app.favourites { name; lon; lat } then
-                         "Saved to favourites"
+                         Tr.s "Saved to favourites"
                        else refused))
                   name));
         Js._false);
@@ -2753,7 +2771,7 @@ let install_inspect app ~toast =
                     "(function(s){ try { if (navigator.clipboard) \
                      navigator.clipboard.writeText(s); } catch(e){} })")
                  [| Js.Unsafe.inject (Js.string txt) |]);
-            toast "Coordinates copied"
+            toast (Tr.s "Coordinates copied")
         | None -> ());
         Js._false);
   route_to_btn##.onclick :=
@@ -2850,6 +2868,8 @@ let install_inspect app ~toast =
       | None -> List.nth_opt mine 0
     in
     let cat =
+      Tr.s
+      @@
       match route with
       | None -> kind ^ " route"
       | Some r ->
@@ -2861,7 +2881,9 @@ let install_inspect app ~toast =
           ^ kind ^ " route"
     in
     let title =
-      match route with Some r when named r -> r.name | _ -> "Unnamed route"
+      match route with
+      | Some r when named r -> r.name
+      | _ -> Tr.s "Unnamed route"
     in
     let others =
       List.fold_left
@@ -2897,11 +2919,11 @@ let install_inspect app ~toast =
     | None, _ when match track with Some (`Waypoint _) -> true | _ -> false -> (
         match track with
         | Some (`Waypoint (name, lon, lat)) ->
-            open_place ~cat:"Waypoint" { name; lon; lat };
+            open_place ~cat:(Tr.s "Waypoint") { name; lon; lat };
             true
         | _ -> false)
     | Some place, _ ->
-        open_place ~cat:"Favourite" place;
+        open_place ~cat:(Tr.s "Favourite") place;
         true
     | None, None -> line ()
     | None, Some ll -> (
@@ -2920,7 +2942,7 @@ let install_inspect app ~toast =
   in
   let inspect_point p =
     let fx, fy = Camera.of_screen app.cam p in
-    open_inspect ~title:dropped_pin ~cat:"Location" ~fx ~fy ()
+    open_inspect ~title:dropped_pin ~cat:(Tr.s "Location") ~fx ~fy ()
   in
   (inspect, inspect_point, refresh, close)
 
@@ -3004,11 +3026,13 @@ let section parent cls text =
   Dom.appendChild parent d
 
 let install_settings app =
-  let drawer = Drawer.create ~id:"settings-drawer" ~title:"Settings" () in
+  let drawer =
+    Drawer.create ~id:"settings-drawer" ~title:(Tr.s "Settings") ()
+  in
   let body = Drawer.body drawer in
   Option.iter
     (fun ll ->
-      section body "drawer-section" "Text size on the map";
+      section body "drawer-section" (Tr.s "Text size on the map");
       let row = Dom_html.createDiv document in
       row##.id := Js.string "text-sizes";
       let buttons =
@@ -3043,9 +3067,9 @@ let install_settings app =
       sync ();
       Dom.appendChild body row)
     app.labels;
-  section body "drawer-section" "For developers";
+  section body "drawer-section" (Tr.s "For developers");
   let _set : bool -> unit =
-    make_toggle body ~id:"toggle-hud" ~label:"Debug display"
+    make_toggle body ~id:"toggle-hud" ~label:(Tr.s "Debug display")
       ~initial:(not app.hud_hidden) ~on_toggle:(fun on ->
         app.hud_hidden <- not on;
         Hud.set_visible app.hud on;
@@ -3057,7 +3081,7 @@ let install_settings app =
   drawer
 
 let install_credits () =
-  let drawer = Drawer.create ~id:"credits-drawer" ~title:"Credits" () in
+  let drawer = Drawer.create ~id:"credits-drawer" ~title:(Tr.s "Credits") () in
   let body = Drawer.body drawer in
   List.iter
     (fun (title, text, label, url) ->
@@ -3071,14 +3095,15 @@ let install_credits () =
       a##.textContent := Js.some (Js.string label);
       Dom.appendChild body a)
     [
-      ( "Map",
-        "© OpenStreetMap contributors, under the Open Database License.",
+      ( Tr.s "Map",
+        Tr.s "© OpenStreetMap contributors, under the Open Database License.",
         "openstreetmap.org/copyright",
         "https://www.openstreetmap.org/copyright" );
-      ( "Terrain",
-        "Relief, contour lines and heights from Mapterhorn, built from open \
-         elevation data.",
-        "Mapterhorn and its sources",
+      ( Tr.s "Terrain",
+        Tr.s
+          "Relief, contour lines and heights from Mapterhorn, built from open \
+           elevation data.",
+        Tr.s "Mapterhorn and its sources",
         "https://mapterhorn.com/attribution/" );
     ];
   drawer
@@ -3087,7 +3112,9 @@ let install_menu app =
   let menu = Menu.create () in
   let item id icon label f = Menu.item menu ~id ~icon ~label f in
   (* Once the notice is dismissed. *)
-  let update = item "btn-update" svg_reload "Reload to update" Notice.reload in
+  let update =
+    item "btn-update" svg_reload (Tr.s "Reload to update") Notice.reload
+  in
   update##.style##.display := Js.string "none";
   app.update_ready <-
     (fun message ->
@@ -3101,23 +3128,24 @@ let install_menu app =
   Option.iter
     (fun t ->
       ignore
-        (item "btn-gpx" svg_gpx "GPX traces" (fun () -> Track.open_list t)
+        (item "btn-gpx" svg_gpx (Tr.s "GPX traces") (fun () ->
+             Track.open_list t)
           : Dom_html.buttonElement Js.t))
     app.track;
   ignore
-    (item "btn-favourites" svg_star "Favourite places" (fun () ->
+    (item "btn-favourites" svg_star (Tr.s "Favourite places") (fun () ->
          Favourites.toggle_drawer app.favourites)
       : Dom_html.buttonElement Js.t);
   (* Shown when the offline store is there. *)
   let offline =
-    item "btn-offline" svg_offline "Offline maps" (fun () ->
+    item "btn-offline" svg_offline (Tr.s "Offline maps") (fun () ->
         app.toggle_offline ())
   in
   Menu.on_open menu (fun () -> Menu.set_note offline (app.offline_here ()));
   offline##.style##.display := Js.string "none";
   app.offline_btn <- Some offline;
-  drawer "btn-settings" svg_settings "Settings" (install_settings app);
-  drawer "btn-credits" svg_info "Credits" (install_credits ())
+  drawer "btn-settings" svg_settings (Tr.s "Settings") (install_settings app);
+  drawer "btn-credits" svg_info (Tr.s "Credits") (install_credits ())
 
 let install_controls app =
   let bar = Dom_html.createDiv document in
@@ -3137,8 +3165,8 @@ let install_controls app =
   let zin = Dom_html.createButton document in
   zin##.id := Js.string "btn-zoom-in";
   zin##.textContent := Js.some (Js.string "+");
-  zin##.title := Js.string "Zoom in";
-  zin##setAttribute (Js.string "aria-label") (Js.string "Zoom in");
+  zin##.title := Js.string (Tr.s "Zoom in");
+  zin##setAttribute (Js.string "aria-label") (Js.string (Tr.s "Zoom in"));
   zin##.onclick :=
     Dom_html.handler (fun _ ->
         zoom_step 1.;
@@ -3146,8 +3174,8 @@ let install_controls app =
   let zout = Dom_html.createButton document in
   zout##.id := Js.string "btn-zoom-out";
   zout##.textContent := Js.some (Js.string "−");
-  zout##.title := Js.string "Zoom out";
-  zout##setAttribute (Js.string "aria-label") (Js.string "Zoom out");
+  zout##.title := Js.string (Tr.s "Zoom out");
+  zout##setAttribute (Js.string "aria-label") (Js.string (Tr.s "Zoom out"));
   zout##.onclick :=
     Dom_html.handler (fun _ ->
         zoom_step (-1.);
@@ -3218,7 +3246,9 @@ let install_controls app =
       in
       fs_btn##.innerHTML :=
         Js.string (if active then svg_compress else svg_expand);
-      let label = if active then "Exit fullscreen" else "Fullscreen" in
+      let label =
+        if active then Tr.s "Exit fullscreen" else Tr.s "Fullscreen"
+      in
       fs_btn##.title := Js.string label;
       fs_btn##setAttribute (Js.string "aria-label") (Js.string label)
     in
@@ -3253,14 +3283,14 @@ let install_controls app =
   | Chunked _ ->
       let title = Dom_html.createDiv document in
       title##.className := Js.string "layers-title";
-      title##.textContent := Js.some (Js.string "Map style");
+      title##.textContent := Js.some (Js.string (Tr.s "Map style"));
       Dom.appendChild pop title;
       let auto_btn =
         let btn = Dom_html.createButton document in
         let sw = Dom_html.createSpan document in
         sw##.className := Js.string "style-swatch swatch-auto";
         let lbl = Dom_html.createSpan document in
-        lbl##.textContent := Js.some (Js.string "Auto");
+        lbl##.textContent := Js.some (Js.string (Tr.s "Auto"));
         Dom.appendChild btn sw;
         Dom.appendChild btn lbl;
         btn##.className :=
@@ -3281,7 +3311,8 @@ let install_controls app =
                sw##.className :=
                  Js.string ("style-swatch swatch-" ^ Map_theme.to_string th);
                let lbl = Dom_html.createSpan document in
-               lbl##.textContent := Js.some (Js.string (Map_theme.label th));
+               lbl##.textContent :=
+                 Js.some (Js.string (Tr.s (Map_theme.label th)));
                Dom.appendChild btn sw;
                Dom.appendChild btn lbl;
                btn##.className :=
@@ -3316,7 +3347,7 @@ let install_controls app =
       Dom.appendChild pop sep);
   let disp_title = Dom_html.createDiv document in
   disp_title##.className := Js.string "layers-title";
-  disp_title##.textContent := Js.some (Js.string "Display");
+  disp_title##.textContent := Js.some (Js.string (Tr.s "Display"));
   Dom.appendChild pop disp_title;
   let make_toggle = make_toggle pop in
   let add_toggle ~id ~label ~initial ~on_toggle =
@@ -3335,12 +3366,12 @@ let install_controls app =
         request app
       in
       let set_cycling =
-        make_toggle ~id:"toggle-cycle-routes" ~label:"Cycle routes"
+        make_toggle ~id:"toggle-cycle-routes" ~label:(Tr.s "Cycle routes")
           ~initial:(fst (shown ()))
           ~on_toggle:(fun on -> choose { app.routes with cycling = Some on })
       in
       let set_hiking =
-        make_toggle ~id:"toggle-hiking-routes" ~label:"Hiking routes"
+        make_toggle ~id:"toggle-hiking-routes" ~label:(Tr.s "Hiking routes")
           ~initial:(snd (shown ()))
           ~on_toggle:(fun on -> choose { app.routes with hiking = Some on })
       in
@@ -3353,7 +3384,7 @@ let install_controls app =
   Option.iter
     (fun t ->
       let id = "toggle-metro" in
-      add_toggle ~id ~label:"Metro and tram lines"
+      add_toggle ~id ~label:(Tr.s "Metro and tram lines")
         ~initial:(Transit_layer.visible t) ~on_toggle:(fun on ->
           Transit_layer.set_visible t on;
           save_display app);
@@ -3368,7 +3399,7 @@ let install_controls app =
   (match app.relief with
   | None -> ()
   | Some _ ->
-      add_toggle ~id:"toggle-relief" ~label:"Terrain relief"
+      add_toggle ~id:"toggle-relief" ~label:(Tr.s "Terrain relief")
         ~initial:app.relief_enabled ~on_toggle:(fun on ->
           app.relief_enabled <- on;
           save_display app;
@@ -3377,9 +3408,9 @@ let install_controls app =
   layers_btn##.id := Js.string "btn-layers";
   layers_btn##.className := Js.string "map-btn";
   layers_btn##.innerHTML := Js.string svg_layers;
-  layers_btn##.title := Js.string "Layers & map style";
+  layers_btn##.title := Js.string (Tr.s "Layers & map style");
   layers_btn##setAttribute (Js.string "aria-label")
-    (Js.string "Layers & map style");
+    (Js.string (Tr.s "Layers & map style"));
   layers_btn##setAttribute (Js.string "aria-expanded") (Js.string "false");
   let is_open = ref false in
   let rec set_open v =
@@ -3444,8 +3475,9 @@ let install_controls app =
         rbtn##.id := Js.string "btn-route";
         rbtn##.className := Js.string "map-btn";
         rbtn##.innerHTML := Js.string svg_directions;
-        rbtn##.title := Js.string "Directions";
-        rbtn##setAttribute (Js.string "aria-label") (Js.string "Directions");
+        rbtn##.title := Js.string (Tr.s "Directions");
+        rbtn##setAttribute (Js.string "aria-label")
+          (Js.string (Tr.s "Directions"));
         rbtn##.onclick :=
           Dom_html.handler (fun _ ->
               app.route_toggle ();
@@ -3563,7 +3595,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
         Option.iter
           (fun a ->
             set_view a ~lon:p.lon ~lat:p.lat ~zoom:(Float.max cam.zoom 15.);
-            a.open_place ~cat:"Favourite" p;
+            a.open_place ~cat:(Tr.s "Favourite") p;
             a.schedule_save ();
             request a)
           !app_ref)
@@ -3643,6 +3675,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   in
   app_ref := Some app;
   Back.init ();
+  Tr.init ();
   let persist_enabled = persists () in
   app.schedule_save <- make_saver ~enabled:persist_enabled app;
   app.update_scale <- install_meta app;
@@ -3732,7 +3765,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   (* M8: the offline store's hooks, the service worker of the app shell. *)
   Offline.install_hook ();
   Offline.register_shell param ~on_update:(fun () ->
-      app.update_ready "New version of the app");
+      app.update_ready (Tr.s "New version of the app"));
   (* bench=NAME (benchmode=warm|cold, frames=N): the benchmark mode, once loaded. *)
   (match param "bench" with
   | Some name -> (
@@ -4187,7 +4220,7 @@ let start_map hud url buf ~fetch_ms ~routing =
   | _ -> ());
   update_cta ();
   if Map_manifest.has_icons_file m then load_icons a m ~url;
-  Offline.set_on_later (fun () -> a.update_ready "New map version");
+  Offline.set_on_later (fun () -> a.update_ready (Tr.s "New map version"));
   a
 
 (* Looks for a newer build now, then when the user comes back to the page, at most once

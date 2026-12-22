@@ -1,7 +1,11 @@
 open Js_of_ocaml
 
 let document = Dom_html.document
-let reload () = Dom_html.window##.location##reload
+
+let reload () =
+  Back.stop ();
+  Dom_html.window##.location##reload
+
 let shown = ref false
 
 let button cls label f =
@@ -24,7 +28,7 @@ let show ?(dismissable = true) ?(on_dismiss = ignore) message =
     let text = Dom_html.createSpan document in
     text##.textContent := Js.some (Js.string message);
     Dom.appendChild el text;
-    Dom.appendChild el (button "notice-reload" "Reload" reload);
+    Dom.appendChild el (button "notice-reload" (Tr.s "Reload") reload);
     if dismissable then begin
       let x =
         button "notice-close" "×" (fun () ->
@@ -32,7 +36,7 @@ let show ?(dismissable = true) ?(on_dismiss = ignore) message =
             Dom.removeChild document##.body el;
             on_dismiss ())
       in
-      x##setAttribute (Js.string "aria-label") (Js.string "Later");
+      x##setAttribute (Js.string "aria-label") (Js.string (Tr.s "Later"));
       Dom.appendChild el x
     end;
     Dom.appendChild document##.body el

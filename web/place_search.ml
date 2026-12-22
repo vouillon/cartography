@@ -110,7 +110,7 @@ let find t text =
       let str i = Js.to_string (Js.Unsafe.get r i) in
       let k = int_of_float (num 3) in
       let kind, zoom = if k < 0 then ("Coordinates", 16.) else kinds.(k) in
-      ({ name = str 0; lon = num 1; lat = num 2; kind; zoom }, str 4))
+      ({ name = str 0; lon = num 1; lat = num 2; kind = Tr.s kind; zoom }, str 4))
 
 let select t i =
   t.selected <- i;
@@ -178,9 +178,9 @@ let refresh t =
   let note s = Dom.appendChild t.list (div "search-note" s) in
   if Array.length found = 0 && not (String.equal text "") then
     match t.state with
-    | Ready _ -> note "No place found"
-    | Failed -> note "The list of places could not be loaded"
-    | Idle | Loading -> note "Loading…"
+    | Ready _ -> note (Tr.s "No place found")
+    | Failed -> note (Tr.s "The list of places could not be loaded")
+    | Idle | Loading -> note (Tr.s "Loading…")
 
 let load t =
   t.state <- Loading;
@@ -221,8 +221,8 @@ let build ~url ~on_open =
   btn##.id := Js.string "btn-search";
   btn##.className := Js.string "map-btn";
   btn##.innerHTML := Js.string icon;
-  btn##.title := Js.string "Search a place";
-  btn##setAttribute (Js.string "aria-label") (Js.string "Search a place");
+  btn##.title := Js.string (Tr.s "Search a place");
+  btn##setAttribute (Js.string "aria-label") (Js.string (Tr.s "Search a place"));
   let box = Dom_html.createDiv document in
   box##.id := Js.string "search-box";
   let input = Dom_html.createInput ~_type:(Js.string "search") document in
@@ -231,8 +231,8 @@ let build ~url ~on_open =
     e##setAttribute (Js.string k) (Js.string v)
   in
   let i = (input :> Dom_html.element Js.t) in
-  attr i "placeholder" "Search a town, a station…";
-  attr i "aria-label" "Search a place";
+  attr i "placeholder" (Tr.s "Search a town, a station…");
+  attr i "aria-label" (Tr.s "Search a place");
   attr i "autocomplete" "off";
   attr i "autocorrect" "off";
   attr i "spellcheck" "false";
@@ -246,7 +246,7 @@ let build ~url ~on_open =
   let close = Dom_html.createButton document in
   close##.className := Js.string "drawer-close";
   close##.textContent := Js.some (Js.string "×");
-  attr (close :> Dom_html.element Js.t) "aria-label" "Close";
+  attr (close :> Dom_html.element Js.t) "aria-label" (Tr.s "Close");
   let t =
     {
       url;

@@ -178,7 +178,8 @@ and fill t =
     let e = div "drawer-empty" in
     e##.textContent :=
       Js.some
-        (Js.string "No favourite places yet. Tap a place on the map, then Save.");
+        (Js.string
+           (Tr.s "No favourite places yet. Tap a place on the map, then Save."));
     Dom.appendChild t.body e
   end
   else
@@ -192,17 +193,17 @@ and fill t =
         in
         go##.className := Js.string "fav-name";
         Dom.appendChild acts
-          (button "Rename" (fun () ->
+          (button (Tr.s "Rename") (fun () ->
                Js.Opt.iter
                  (Dom_html.window##prompt
-                    (Js.string "Name of the place")
+                    (Js.string (Tr.s "Name of the place"))
                     (Js.string p.name))
                  (fun s ->
                    let name = String.trim (Js.to_string s) in
                    if not (String.equal name "") then
                      ignore (save t { p with name } : bool))));
         let del =
-          button "Delete" (fun () ->
+          button (Tr.s "Delete") (fun () ->
               ignore (remove t ~lon:p.lon ~lat:p.lat : bool))
         in
         del##.className := Js.string "danger";
@@ -231,7 +232,7 @@ let create ~cam ~frame ~on_open ~on_change =
   and body = Dom_html.createDiv document in
   head##.className := Js.string "drawer-head";
   title##.className := Js.string "drawer-title";
-  title##.textContent := Js.some (Js.string "Favourite places");
+  title##.textContent := Js.some (Js.string (Tr.s "Favourite places"));
   body##.className := Js.string "drawer-body";
   let t =
     {
@@ -249,7 +250,7 @@ let create ~cam ~frame ~on_open ~on_change =
   in
   let x = button "×" (fun () -> close t) in
   x##.className := Js.string "drawer-close";
-  x##setAttribute (Js.string "aria-label") (Js.string "Close");
+  x##setAttribute (Js.string "aria-label") (Js.string (Tr.s "Close"));
   Dom.appendChild head title;
   Dom.appendChild head x;
   Dom.appendChild drawer head;

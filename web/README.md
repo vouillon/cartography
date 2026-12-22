@@ -189,8 +189,20 @@ pin; Share gives a link `#view=LON,LAT,ZOOM&pin=LON,LAT&name=NAME` that opens th
 arrow keys pan, `+` and `-` zoom.
 
 Save adds the place to the favourites (`favourites.ml`): starred on the map, and listed
-by the star button. They are kept in this browser only (`localStorage`), so clearing the
+by "Favourite places" in the menu. They are kept in this browser only (`localStorage`), so clearing the
 site's data deletes them.
+
+## Panels and language
+
+Back (Android's too) closes what is open over the map, the last opened first
+(`back.ml`: one more entry in the history while something is open). On a phone the
+route and trace panels are at the bottom, with a handle to shrink or close them
+(`sheet.ml`).
+
+The interface is in French when the browser prefers it, else in English; `lang=fr` or
+`lang=en` chooses. The English texts in the code are the keys of the table of `tr.ml`:
+`Tr.s "Text"`, `Tr.f "Download %s" [ name ]`. `web/test/translations.py` finds those
+without a translation.
 
 ## Elevation profile
 
@@ -229,6 +241,13 @@ terrain's; tapping it on the map opens its panel. Traces are kept in this browse
 nothing is sent anywhere. The installed app
 also takes GPX files shared by other apps (Android) or opened from the file manager
 (`manifest.webmanifest`, `sw.js`). "Save GPX" in the route panel downloads the route.
+
+## Choosing a region to download
+
+"Offline maps" in the menu names the region in view and says whether it is downloaded;
+its panel lists the regions in view, those downloaded, and searches the others.
+"Download <region>" shows at the top of the map for 12 seconds a visit, until a region is
+downloaded or the button is closed.
 
 ## Downloaded regions on the map
 

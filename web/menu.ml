@@ -56,8 +56,8 @@ let create () =
   button##.id := Js.string "btn-menu";
   button##.className := Js.string "map-btn";
   button##.innerHTML := Js.string icon;
-  button##.title := Js.string "Menu";
-  button##setAttribute (Js.string "aria-label") (Js.string "Menu");
+  button##.title := Js.string (Tr.s "Menu");
+  button##setAttribute (Js.string "aria-label") (Js.string (Tr.s "Menu"));
   let list = Dom_html.createDiv document in
   list##.id := Js.string "menu-list";
   let t = { button; list; is_open = false; on_open = ignore } in

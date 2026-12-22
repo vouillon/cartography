@@ -8,6 +8,7 @@ let now () = Js.to_float Performance.performance##now
 let hook () = Js.Unsafe.get Js.Unsafe.global (Js.string "__map")
 let set_hook name v = Js.Unsafe.set (hook ()) (Js.string name) v
 let mb x = x /. 1048576.
+let mb_text x = Tr.num (Printf.sprintf "%.1f" x)
 
 let error_text e : string =
   Js.to_string
@@ -1249,8 +1250,9 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
       let cta_cancel = Dom_html.createButton document in
       cta_cancel##.id := Js.string "region-cta-cancel";
       cta_cancel##.textContent := Js.some (Js.string "×");
-      cta_cancel##.title := Js.string "Cancel download";
-      cta_cancel##setAttribute (Js.string "aria-label") (Js.string "Close");
+      cta_cancel##.title := Js.string (Tr.s "Cancel download");
+      cta_cancel##setAttribute (Js.string "aria-label")
+        (Js.string (Tr.s "Close"));
       Dom.appendChild cta cta_btn;
       Dom.appendChild cta cta_cancel;
       Dom.appendChild document##.body cta;
@@ -1264,11 +1266,11 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
       head##.className := Js.string "drawer-head";
       let htitle = Dom_html.createDiv document in
       htitle##.className := Js.string "drawer-title";
-      htitle##.textContent := Js.some (Js.string "Offline maps");
+      htitle##.textContent := Js.some (Js.string (Tr.s "Offline maps"));
       let hclose = Dom_html.createButton document in
       hclose##.className := Js.string "drawer-close";
       hclose##.textContent := Js.some (Js.string "×");
-      hclose##setAttribute (Js.string "aria-label") (Js.string "Close");
+      hclose##setAttribute (Js.string "aria-label") (Js.string (Tr.s "Close"));
       Dom.appendChild head htitle;
       Dom.appendChild head hclose;
       let storage_bar = Dom_html.createDiv document in
@@ -1276,7 +1278,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
       let storage_text = Dom_html.createSpan document in
       let clear_btn = Dom_html.createButton document in
       clear_btn##.id := Js.string "btn-clear-cache";
-      clear_btn##.textContent := Js.some (Js.string "Clear cache");
+      clear_btn##.textContent := Js.some (Js.string (Tr.s "Clear cache"));
       Dom.appendChild storage_bar storage_text;
       Dom.appendChild storage_bar clear_btn;
       let body = Dom_html.createDiv document in
@@ -1295,13 +1297,13 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
       let saved_box = part () in
       let filter_title = part () in
       filter_title##.className := Js.string "drawer-section";
-      filter_title##.textContent := Js.some (Js.string "Elsewhere");
+      filter_title##.textContent := Js.some (Js.string (Tr.s "Elsewhere"));
       let filter = Dom_html.createInput ~_type:(Js.string "search") document in
       filter##.id := Js.string "region-filter";
       filter##setAttribute (Js.string "placeholder")
-        (Js.string "Search a region…");
+        (Js.string (Tr.s "Search a region…"));
       filter##setAttribute (Js.string "aria-label")
-        (Js.string "Search a region");
+        (Js.string (Tr.s "Search a region"));
       filter##setAttribute (Js.string "autocomplete") (Js.string "off");
       Dom.appendChild body filter;
       let found_box = part () in
@@ -1362,7 +1364,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
               let sp = Dom_html.createSpan document in
               sp##.textContent := Js.some (Js.string status);
               Dom.appendChild cta_btn sp;
-              cta_cancel##.title := Js.string "Cancel download"
+              cta_cancel##.title := Js.string (Tr.s "Cancel download")
             end
         | None -> (
             match suggested_region () with
@@ -1389,9 +1391,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                   cta##.className := Js.string "visible";
                   cta_btn##.innerHTML := Js.string svg_download;
                   let sp = Dom_html.createSpan document in
-                  sp##.textContent := Js.some (Js.string ("Download " ^ r.name));
+                  sp##.textContent :=
+                    Js.some (Js.string (Tr.f "Download %s" [ r.name ]));
                   Dom.appendChild cta_btn sp;
-                  cta_cancel##.title := Js.string "Do not suggest again"
+                  cta_cancel##.title := Js.string (Tr.s "Do not suggest again")
                 end)
       and refresh_drawer () =
         if !drawer_open then begin
@@ -1399,8 +1402,8 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
           storage_text##.textContent :=
             Js.some
               (Js.string
-                 (Printf.sprintf "Saved: %.1f MB · Cache: %.1f MB"
-                    (mb !pinned_bytes) (mb cache_b)));
+                 (Tr.f "Saved: %s MB · Cache: %s MB"
+                    [ mb_text (mb !pinned_bytes); mb_text (mb cache_b) ]));
           clear_btn##.disabled := Js.bool (cache_b <. 1024.);
           here_box##.innerHTML := Js.string "";
           saved_box##.innerHTML := Js.string "";
@@ -1408,7 +1411,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
           if not (List.is_empty !saved) then begin
             let st = Dom_html.createDiv document in
             st##.className := Js.string "drawer-section";
-            st##.textContent := Js.some (Js.string "Downloaded");
+            st##.textContent := Js.some (Js.string (Tr.s "Downloaded"));
             Dom.appendChild saved_box st;
             List.iter
               (fun (sr : saved_region) ->
@@ -1422,26 +1425,26 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                 let sub = Dom_html.createDiv document in
                 sub##.className := Js.string "region-sub";
                 sub##.textContent :=
-                  Js.some (Js.string (Printf.sprintf "%.1f MB" (mb sr.s_bytes)));
+                  Js.some (Js.string (Tr.f "%s MB" [ mb_text (mb sr.s_bytes) ]));
                 Dom.appendChild info nm;
                 Dom.appendChild info sub;
                 let acts = Dom_html.createDiv document in
                 acts##.className := Js.string "region-actions";
                 if Array.length sr.s_box = 4 then begin
-                  let show_b = button "Show" in
+                  let show_b = button (Tr.s "Show") in
                   on show_b (fun () ->
                       on_focus sr.s_box;
                       set_drawer false);
                   Dom.appendChild acts show_b
                 end;
-                let del_b = button "Delete" in
+                let del_b = button (Tr.s "Delete") in
                 del_b##.className := Js.string "danger";
                 on del_b (fun () ->
                     ignore
                       (Store.delete_region store sr.s_name
                       |> Promise.then_ (fun () -> sync_stats ())
                       |> Promise.map (fun () ->
-                          on_toast (sr.s_name ^ " removed"))));
+                          on_toast (Tr.f "%s removed" [ sr.s_name ]))));
                 Dom.appendChild acts del_b;
                 Dom.appendChild row info;
                 Dom.appendChild row acts;
@@ -1460,13 +1463,14 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
           if has_catalog then begin
             let st = Dom_html.createDiv document in
             st##.className := Js.string "drawer-section";
-            st##.textContent := Js.some (Js.string "In view");
+            st##.textContent := Js.some (Js.string (Tr.s "In view"));
             Dom.appendChild here_box st;
             (match by_zoom (covering ()) with
             | [] ->
                 note here_box
-                  "Nothing to download here. Move the map to the area you \
-                   want, or search for it below."
+                  (Tr.s
+                     "Nothing to download here. Move the map to the area you \
+                      want, or search for it below.")
             | l ->
                 List.iter
                   (fun r ->
@@ -1481,7 +1485,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
               match
                 List.filter (fun r -> has_word (fold r.name) text) !catalog
               with
-              | [] -> note found_box "No region of this name."
+              | [] -> note found_box (Tr.s "No region of this name.")
               | l ->
                   List.iteri
                     (fun i r ->
@@ -1489,7 +1493,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                     l
           end
           else if List.is_empty !saved then
-            note here_box "No named regions available for this map."
+            note here_box (Tr.s "No named regions available for this map.")
         end
       and region_row box ~saved (r : named_region) =
         let row = Dom_html.createDiv document in
@@ -1503,10 +1507,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
         sub##.className := Js.string "region-sub";
         let kind =
           match r.level with
-          | 2 -> "Country"
-          | 4 -> "Region"
-          | 6 -> "Department"
-          | l -> Printf.sprintf "Level %d" l
+          | 2 -> Tr.s "Country"
+          | 4 -> Tr.s "Region"
+          | 6 -> Tr.s "Department"
+          | l -> Tr.f "Level %s" [ string_of_int l ]
         in
         sub##.textContent := Js.some (Js.string kind);
         Dom.appendChild info nm;
@@ -1517,18 +1521,26 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
         | Some (aname, astatus, abort) when String.equal aname r.name ->
             let prog = Dom_html.createSpan document in
             prog##.className := Js.string "region-progress";
-            prog##.textContent := Js.some (Js.string astatus);
-            let cb = button "Cancel" in
+            (* The figures alone: the name is beside. *)
+            let figures =
+              match String.rindex_opt astatus '\xb7' with
+              | Some i ->
+                  String.trim
+                    (String.sub astatus (i + 1) (String.length astatus - i - 1))
+              | None -> "…"
+            in
+            prog##.textContent := Js.some (Js.string figures);
+            let cb = button (Tr.s "Cancel") in
             on cb abort;
             Dom.appendChild acts prog;
             Dom.appendChild acts cb
         | _ when saved ->
             let badge = Dom_html.createSpan document in
             badge##.className := Js.string "region-saved";
-            badge##.textContent := Js.some (Js.string "Saved ✓");
+            badge##.textContent := Js.some (Js.string (Tr.s "Saved ✓"));
             Dom.appendChild acts badge
         | _ ->
-            let db = button "Download" in
+            let db = button (Tr.s "Download") in
             db##.className := Js.string "primary";
             db##.disabled := Js.bool (Option.is_some !active_dl);
             on db (fun () -> start_region_download r);
@@ -1565,7 +1577,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
             refresh_cta ();
             refresh_drawer ()
           in
-          set_status ("Preparing " ^ r.name ^ "…");
+          set_status (Tr.f "Preparing %s…" [ r.name ]);
           ignore
             (plan_box store ~rings:r.rings r.frame_box pages (routing ()) dem
             |> Promise.then_ (fun p ->
@@ -1576,16 +1588,16 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                     download store p ~name:r.name ~map_url ~data_url ~index_url
                       ~routing:(routing ()) ~progress:(fun d ->
                         set_status
-                          (Printf.sprintf "Downloading %s · %.1f / %.1f MB"
-                             r.name (mb d) total_mb))
+                          (Tr.f "Downloading %s · %s / %s MB"
+                             [ r.name; mb_text (mb d); mb_text total_mb ]))
                   in
                   (abort_fn :=
                      fun () ->
                        cancelled := true;
                        abort ());
                   set_status
-                    (Printf.sprintf "Downloading %s · 0.0 / %.1f MB" r.name
-                       total_mb);
+                    (Tr.f "Downloading %s · %s / %s MB"
+                       [ r.name; mb_text 0.; mb_text total_mb ]);
                   dl
                 end)
             |> Promise.then_ (fun res ->
@@ -1593,14 +1605,15 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                 sync_stats ()
                 |> Promise.map (fun () ->
                     match res with
-                    | Ok _ -> on_toast (r.name ^ " saved for offline use")
-                    | Error "cancelled" -> on_toast "Download cancelled"
-                    | Error e -> on_toast ("Download failed: " ^ e)))
+                    | Ok _ ->
+                        on_toast (Tr.f "%s saved for offline use" [ r.name ])
+                    | Error "cancelled" -> on_toast (Tr.s "Download cancelled")
+                    | Error e -> on_toast (Tr.f "Download failed: %s" [ e ])))
             |> Promise.catch (fun e ->
                 active_dl := None;
                 refresh_cta ();
                 refresh_drawer ();
-                on_toast ("Download failed: " ^ error_text e);
+                on_toast (Tr.f "Download failed: %s" [ error_text e ]);
                 Promise.resolve ()))
         end
       and set_drawer v =
@@ -1630,7 +1643,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
               intro := `Over;
               dismiss_intro ();
               refresh_cta ();
-              on_toast "Offline maps are in the menu");
+              on_toast (Tr.s "Offline maps are in the menu"));
       on hclose (fun () -> set_drawer false);
       ignore
         (Dom_html.addEventListener backdrop Dom_html.Event.click
@@ -1648,7 +1661,8 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
           ignore
             (Store.clear_cache store
             |> Promise.then_ (fun () -> sync_stats ())
-            |> Promise.map (fun () -> on_toast "Browsing cache cleared")));
+            |> Promise.map (fun () -> on_toast (Tr.s "Browsing cache cleared"))
+            ));
 
       (* Initial async load of regions.json and existing Store regions. *)
       ignore
@@ -1753,6 +1767,6 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
           | None -> (
               let l = covering () in
               match (List.find_opt is_saved l, by_zoom l) with
-              | Some r, _ -> r.name ^ ": downloaded"
-              | None, r :: _ -> r.name ^ ": not downloaded"
+              | Some r, _ -> Tr.f "%s: downloaded" [ r.name ]
+              | None, r :: _ -> Tr.f "%s: not downloaded" [ r.name ]
               | None, [] -> "") ))

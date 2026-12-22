@@ -11,6 +11,10 @@ val set : string -> bool -> (unit -> unit) -> unit
     each change (again without one does nothing). [close] must call this in
     turn. *)
 
+val stop : unit -> unit
+(** The page is being reloaded: a move in the history would cancel that. The
+    next one removes the entry. *)
+
 val replace_hash : string -> unit
 (** Changes the fragment of the page's address ([#...]), in the same entry. *)
 

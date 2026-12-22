@@ -136,7 +136,7 @@ let load t =
   t.state <- Loading;
   let failed () =
     t.state <- Idle;
-    if t.visible then t.toast "Metro lines could not be loaded"
+    if t.visible then t.toast (Tr.s "Metro lines could not be loaded")
   in
   ignore
     (Fetch.fetch (Js.string t.url)
