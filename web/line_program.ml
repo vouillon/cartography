@@ -100,7 +100,7 @@ vec2 turned(vec2 v) { return vec2(v.x * u_rot.x - v.y * u_rot.y, v.x * u_rot.y +
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
 uniform float u_half_width;    // device pixels
 uniform int u_butt;            // 1: butt caps at polyline ends; 2: wrapped closed ring (ghosts at u_first-1, u_last+1)
-uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows, 4: tunnel portals, 5: soft bridge shadow, 7/8: single/double arrows by arc length, 9: route chevrons
+uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows, 4: tunnel portals, 5: soft bridge shadow, 6: hedge, 7/8: single/double arrows by arc length, 9: route chevrons
 uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel); mode 9: the spacing in Mercator metres
 uniform highp sampler2D u_dist; // mode 2: (distance along the polyline, its length) per point
 uniform int u_dist_shift;      // mode 2: the texel of point i is i + u_dist_shift
@@ -115,6 +115,7 @@ flat out vec2 v_butt;          // butt flags (mode 0) or (tip, shaft half-width)
 flat out vec4 v_arrow;         // join bisectors (mode 0) or (u0, hh, hl, 1 / hypot(hh, hl)) (mode 1)
 flat out vec2 v_dash;          // mode 2: (pattern phase at the segment's start, period), pixels; mode 9: (rank of the first chevron modulo 2, opacity of the odd ones)
 flat out float v_scale;        // mode 2: the segment's length on the line over its drawn length
+out vec2 v_ground;             // mode 6: metres, as the points
 const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
 vec2 point(int i) { return texelFetch(u_points, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy; }
 // The point at distance o to the left of the polyline at q (pixels), between the
@@ -154,10 +155,12 @@ void main() {
     v_arrow = vec4(0.0);
     v_dash = vec2(0.0, 1.0);
     v_scale = 1.0;
+    v_ground = vec2(0.0);
     return;
   }
   v_dash = vec2(0.0, 1.0);
   v_scale = 1.0;
+  v_ground = vec2(0.0);
   vec2 pa = turned(a - u_centre) * u_ppu;
   vec2 pb = turned(b - u_centre) * u_ppu;
   float rc = max(u_half_width, 0.5) + 2.0 * abs(u_offset) + (u_mode == 4 ? 6.0 * u_arrow.y : (u_mode == 5 ? 1.5 * u_arrow.y + 2.5 : 2.5));
@@ -363,13 +366,19 @@ void main() {
     float dir_bias = dot(n, normalize(vec2(0.85, -1.0)));
     v_dash = vec2(spread, dir_bias);
   }
-  float r = (u_mode == 5) ? (u_half_width + 1.35 * u_arrow.y + 1.0) : (max(u_half_width, 0.5) + 1.0);
+  if (u_mode == 6) {
+    // The side of the hedge in the light, from the top left of the screen.
+    v_dash = vec2(dot(n, vec2(-0.64, 0.77)), 0.0);
+  }
+  float r = (u_mode == 6) ? 1.25 * u_half_width + 1.0 : (u_mode == 5) ? (u_half_width + 1.35 * u_arrow.y + 1.0) : (max(u_half_width, 0.5) + 1.0);
   float ea = butt_a ? 0.0 : r, eb = butt_b ? 0.0 : r;
   vec2 p = (at_b ? pb + t * eb : pa - t * ea) + n * (side * r);
   v_pos = vec2(at_b ? len + eb : -ea, side * r);
   v_len = len;
   v_butt = vec2(butt_a ? 1.0 : 0.0, butt_b ? 1.0 : 0.0);
   v_arrow = vec4(clip_a, clip_b);
+  if (u_mode == 6)
+    v_ground = u_centre + vec2(p.x * u_rot.x + p.y * u_rot.y, p.y * u_rot.x - p.x * u_rot.y) / u_ppu;
   gl_Position = vec4(p / u_half_viewport, u_depth, 1.0);
 }
 |}
@@ -400,12 +409,24 @@ flat in vec2 v_butt;
 flat in vec4 v_arrow;
 flat in vec2 v_dash;
 flat in float v_scale;
+in vec2 v_ground;
 uniform vec4 u_colour;  // premultiplied
 uniform float u_half_width;
 uniform highp int u_mode;
 uniform vec4 u_dash;
 uniform float u_offset;
 out vec4 o_colour;
+float hash(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+float noise(vec2 p) {
+  vec2 i = floor(p), f = p - i;
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
 void main() {
   if (u_mode == 1 || u_mode == 3 || u_mode == 7 || u_mode == 8) {
     float period = v_len;
@@ -490,6 +511,17 @@ void main() {
     float alpha = t * t;
     if (alpha <= 0.0) discard;
     o_colour = u_colour * alpha;
+    return;
+  }
+  if (u_mode == 6) {
+    // Leaves: an uneven edge and shades that stay in place on the ground.
+    float detail = smoothstep(1.2, 4.0, u_half_width);
+    float w = u_half_width * (1.0 + detail * 0.45 * (noise(v_ground * 0.9) - 0.5));
+    float alpha = clamp(w + 0.5 - d, 0.0, 1.0);
+    if (alpha <= 0.0) discard;
+    float light = v_pos.y / w * v_dash.x;
+    float leaves = 0.6 * noise(v_ground * 1.3 + 17.0) + 0.4 * noise(v_ground * 3.1) - 0.5;
+    o_colour = vec4(min(u_colour.rgb * (1.0 + detail * (0.18 * light + 0.30 * leaves)), 1.0), 1.0) * alpha;
     return;
   }
   float cover = 1.0;
@@ -830,8 +862,8 @@ let chevron_step ~spacing ~ppu =
   (Float.pow 2. level, 1. -. (f *. f *. (3. -. (2. *. f))))
 
 let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
-    ?arrow_shift ?chevrons ?portals ?bridge_shadow ?dash ?(offset = 0.)
-    ?(depth = 0.) t ~first ~count ~colour ~half_width =
+    ?arrow_shift ?chevrons ?portals ?bridge_shadow ?(hedge = false) ?dash
+    ?(offset = 0.) ?(depth = 0.) t ~first ~count ~colour ~half_width =
   if count >= 2 && half_width >. 0.01 && colour.Map_format.Map_pack.a >. 0.001
   then begin
     let gl = t.gl in
@@ -839,7 +871,7 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
       (not butt) && (not wrapped) && Option.is_none arrows
       && Option.is_none chevrons && Option.is_none portals
       && Option.is_none bridge_shadow
-      && Option.is_none dash && offset =. 0.
+      && (not hedge) && Option.is_none dash && offset =. 0.
     then begin
       let s = t.solid in
       if t.active_prog != `Solid then begin
@@ -1039,9 +1071,10 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
             t.last_dash_fit <- df
           end
       | None, None, None, None, None ->
-          if t.last_mode <> 0 then begin
-            gl##uniform1i t.mode 0;
-            t.last_mode <- 0
+          let mode = if hedge then 6 else 0 in
+          if t.last_mode <> mode then begin
+            gl##uniform1i t.mode mode;
+            t.last_mode <- mode
           end);
       if half_width <>. t.last_half_width then begin
         gl##uniform1f t.half_width (Js.float half_width);

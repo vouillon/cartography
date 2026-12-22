@@ -49,8 +49,21 @@ val decode : int -> kind * float option
 
 (** {1 Positions} *)
 
+val is_tree : Map_labels.style array -> Map_labels.label -> bool
+
 val is_plain : Map_labels.style array -> Map_labels.label -> bool
 (** A tree without a name: drawn as a tree only, not placed as a label. *)
+
+val no_icon : float
+(** The size of the icon of a tree with a name, for its placement: too small to
+    be drawn ([icon < 1]), since its name is on its crown, but the points of
+    interest without an icon are placed after the others. *)
+
+val label_priority : Map_labels.style array -> Map_labels.label -> int
+(** The priority of a label for its placement: a tree with a name is a
+    remarkable one, before the other points of interest of the last group (the
+    boards that tell about it), which its category is the last of; that of the
+    file for any other label. *)
 
 val of_labels : Map_labels.style array -> Map_labels.t -> float array
 (** Every tree of a label chunk, named or not, in frame coordinates. *)

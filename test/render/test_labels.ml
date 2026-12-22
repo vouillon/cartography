@@ -1498,6 +1498,41 @@ let test_trees () =
     Trees.crown ~crown ~circumference ~trunk ~height ~conifer
   in
   let is v = function Some w -> Float.abs (v -. w) < 0.05 | None -> false in
+  check "trees: a tree with a name is placed before the last points of interest"
+    (let module P = Osm_render.Poi_style in
+     let styles = P.styles () in
+     let priority ?(text = "") name =
+       let cls = P.index name in
+       let priority =
+         P.priority ~cat:cls ~group:P.categories.(cls).group ~named:(text <> "")
+           ~ground_m2:0.
+       in
+       ( priority,
+         Trees.label_priority styles
+           {
+             Map_labels.cls;
+             priority;
+             min_zoom = 17.;
+             max_zoom = infinity;
+             text;
+             osm_type = 0;
+             id = 1.;
+             piece = 0;
+             point_first = 0;
+             point_count = 1;
+           } )
+     in
+     let _, tree = priority ~text:"Robinier" "tree" in
+     let same (a, b) = a = b in
+     same (priority "tree")
+     && Array.for_all Fun.id
+          (Array.map
+             (fun (c : P.category) ->
+               let ((_, p) as q) = priority ~text:"A" c.name in
+               c.name = "tree"
+               || (same q && if c.group = 3 then p < tree else p > tree))
+             P.categories))
+    "";
   check "trees: a remarkable tree is a tree, not an attraction"
     (let tags = [ ("natural", "tree"); ("tourism", "attraction") ] in
      let module P = Osm_render.Poi_style in

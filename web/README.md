@@ -235,6 +235,20 @@ it when its chunk is uploaded, but within 5 metres of a tree mapped alone
 `__map.trees()` gives the number of trees and the longest time that took. In the densest
 place of Île-de-France (5,000 trees in the buffer), a frame takes 0.3 ms more at most.
 
+A tree with a name has it on its crown, without an icon, placed before the other small
+points of interest (`Trees.label_priority`). The hedges are strokes of the map drawn as
+leaves by the line shader (`Line_program.draw ~hedge`), at their size on the ground, with
+the colour and the shadow of the trees.
+
+## Shadows of the buildings
+
+Buildings have three heights, by their class: light, ordinary and major ones. A shadow
+falls on the ground and on the roofs of lower buildings, as long as the difference of
+height; two buildings of the same height have none between them. `Chunk_renderer` first
+puts the height seen at each pixel in the stencil buffer, then draws, for the ground and
+for each height, the higher buildings moved away from the light where that height is seen.
+The light comes from the top left of the screen however the map is turned.
+
 ## Places, sharing, keyboard
 
 The card of a place (tap a label, or press long or right-click anywhere) marks it with a

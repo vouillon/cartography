@@ -102,6 +102,13 @@ let is_tree (styles : Map_labels.style array) (l : Map_labels.label) =
 let is_plain styles (l : Map_labels.label) =
   String.equal l.text "" && is_tree styles l
 
+let no_icon = 0.01
+
+let label_priority styles (l : Map_labels.label) =
+  if (not (String.equal l.text "")) && is_tree styles l then
+    max l.priority 625_000
+  else l.priority
+
 let of_labels styles (ch : Map_labels.t) =
   let n = ref 0 in
   Array.iter (fun l -> if is_tree styles l then incr n) ch.labels;

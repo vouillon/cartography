@@ -218,6 +218,12 @@ let build t (cam : Camera.t) rows =
   t.count <- n;
   t.build_ms <- Float.max t.build_ms (now () -. t0)
 
+let leaves : Map_theme.t -> Map_pack.colour = function
+  | Dark -> { r = 0.22; g = 0.32; b = 0.24; a = 1. }
+  | _ -> { r = 0.52; g = 0.68; b = 0.46; a = 1. }
+
+let shadow : Map_theme.t -> float = function Dark -> 0.35 | _ -> 0.2
+
 let draw t (cam : Camera.t) ~(theme : Map_theme.t) ~rows ~mask =
   let o = opacity ~zoom:cam.zoom in
   if o <=. 0. then 0
@@ -244,10 +250,11 @@ let draw t (cam : Camera.t) ~(theme : Map_theme.t) ~rows ~mask =
       gl##uniform1f t.u_ppu (Js.float (Camera.pixels_per_unit cam *. cam.dpr));
       gl##uniform2f t.u_half (Js.float (w /. 2.)) (Js.float (h /. 2.));
       gl##uniform1f t.u_min_radius (Js.float (2.2 *. cam.dpr));
-      let (r, g, b), (r', g', b'), alpha, shadow =
+      let { Map_pack.r; g; b; _ } = leaves theme and shadow = shadow theme in
+      let (r', g', b'), alpha =
         match theme with
-        | Dark -> ((0.22, 0.32, 0.24), (0.17, 0.27, 0.25), 0.85, 0.35)
-        | _ -> ((0.52, 0.68, 0.46), (0.40, 0.57, 0.46), 0.86, 0.2)
+        | Dark -> ((0.17, 0.27, 0.25), 0.85)
+        | _ -> ((0.40, 0.57, 0.46), 0.86)
       in
       gl##uniform4f t.u_colour (Js.float r) (Js.float g) (Js.float b)
         (Js.float (alpha *. o));

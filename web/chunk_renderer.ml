@@ -382,6 +382,9 @@ type chunk = {
   bytes : int;
 }
 
+(* Of a building, by its class, from the lowest. *)
+type height = Light | Ordinary | Major
+
 type t = {
   id : int;
   gl : Gl.ctx;
@@ -1872,6 +1875,13 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     | "building" | "building_major" | "building_light" -> true
     | _ -> false
   in
+  let last_bldg_r =
+    let r1 = ref (-1) in
+    Array.iteri
+      (fun r (fl, _) -> if is_building_fill layers.(fl) then r1 := r)
+      runs;
+    !r1
+  in
   let first_bldg_r =
     let r0 = ref (-1) in
     for r = 0 to n_runs - 1 do
@@ -2213,77 +2223,134 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             let shadow_col : Map_pack.colour =
               { r = 0.06; g = 0.05; b = 0.04; a = shadow_alpha }
             in
-            let z_shadow =
+            (* In front of [k] runs. *)
+            let z_after k =
               if n_opaque > 0 then
-                1. -. (2. *. (float first_bldg_r +. 0.5) /. float (n_runs + 2))
+                1. -. (2. *. (float k +. 0.5) /. float (n_runs + 2))
               else 0.
             in
-            let used_shadow = ref false in
-            for r = first_bldg_r to n_runs - 1 do
-              let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
-              if pass_mask.(w_idx) land bit <> 0 then begin
-                let fl, _ = runs.(r) in
-                let l = layers.(fl) in
-                if
-                  is_building_fill l && accept l
-                  && cam.zoom >=. l.paint.min_zoom
-                then begin
-                  (* A height cue per class. Shift both the culling box and
-                     the draw, keeping the sun direction and roof bevel fixed. *)
-                  let scale =
-                    match m.classes.(l.cls) with
-                    | "building_major" -> 1.6
-                    | "building_light" -> 0.4
-                    | _ -> 1.
-                  in
-                  let dy = shift_px *. scale /. ppu in
-                  let dx, dy = on_ground (0.85 *. dy) dy in
-                  let key = (l.cls * m.buckets) + l.bucket in
-                  List.iter
-                    (fun c ->
-                      if (chunk_mask c).(w_idx) land bit <> 0 then
-                        match (c.groups.(key), c.elements) with
-                        | Some gr, Some (buf, ty, size) when gr.index_count > 0
-                          ->
-                            let cx, cy = centre c in
-                            let sx = cx -. dx and sy = cy +. dy in
-                            if
-                              gr.max_x >=. sx -. fill_hw
-                              && gr.min_x <=. sx +. fill_hw
-                              && gr.max_y >=. sy -. fill_hh
-                              && gr.min_y <=. sy +. fill_hh
-                            then begin
-                              if not !used_shadow then begin
-                                if t.depth then begin
-                                  gl##clearStencil 0;
-                                  gl##clear gl##._STENCIL_BUFFER_BIT_;
-                                  gl##enable gl##._STENCIL_TEST_;
-                                  gl##stencilMask 0xff;
-                                  gl##stencilFunc gl##._NOTEQUAL 1 0xff;
-                                  gl##stencilOp gl##._KEEP gl##._KEEP
-                                    gl##._REPLACE
-                                end;
-                                use `Fill;
-                                Line_program.set_colour gl t.fp.f_colour
-                                  shadow_col;
-                                gl##uniform1f t.fp.f_depth (Js.float z_shadow);
-                                used_shadow := true
-                              end;
-                              gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                              gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                              gl##uniform2f t.fp.f_centre (Js.float sx)
-                                (Js.float sy);
-                              gl##drawElements gl##._TRIANGLES gr.index_count ty
-                                (size * gr.index_first);
-                              incr calls;
-                              triangles := !triangles + (gr.index_count / 3)
-                            end
-                        | _ -> ())
-                    chunks
+            let height (l : Map_manifest.layer) =
+              match m.classes.(l.cls) with
+              | "building_major" -> Major
+              | "building_light" -> Light
+              | _ -> Ordinary
+            in
+            (* The buildings of a height, moved by [shift] pixels away from the light. *)
+            let draw_height h ~shift ~start =
+              let dy = shift /. ppu in
+              let dx, dy = on_ground (0.85 *. dy) dy in
+              for r = first_bldg_r to n_runs - 1 do
+                let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
+                if pass_mask.(w_idx) land bit <> 0 then begin
+                  let fl, _ = runs.(r) in
+                  let l = layers.(fl) in
+                  if
+                    is_building_fill l && accept l
+                    && height l == h
+                    && cam.zoom >=. l.paint.min_zoom
+                  then
+                    let key = (l.cls * m.buckets) + l.bucket in
+                    List.iter
+                      (fun c ->
+                        if (chunk_mask c).(w_idx) land bit <> 0 then
+                          match (c.groups.(key), c.elements) with
+                          | Some gr, Some (buf, ty, size)
+                            when gr.index_count > 0 ->
+                              let cx, cy = centre c in
+                              let sx = cx -. dx and sy = cy +. dy in
+                              if
+                                gr.max_x >=. sx -. fill_hw
+                                && gr.min_x <=. sx +. fill_hw
+                                && gr.max_y >=. sy -. fill_hh
+                                && gr.min_y <=. sy +. fill_hh
+                              then begin
+                                start ();
+                                gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                                gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                                gl##uniform2f t.fp.f_centre (Js.float sx)
+                                  (Js.float sy);
+                                gl##drawElements gl##._TRIANGLES gr.index_count
+                                  ty (size * gr.index_first);
+                                incr calls;
+                                triangles := !triangles + (gr.index_count / 3)
+                              end
+                          | _ -> ())
+                      chunks
                 end
-              end
-            done;
-            if !used_shadow && t.depth then gl##disable gl##._STENCIL_TEST_;
+              done
+            in
+            (* The length of a shadow on the ground, from the lowest. *)
+            let heights = [ (Light, 0.4); (Ordinary, 1.); (Major, 2.2) ] in
+            let ink depth =
+              use `Fill;
+              Line_program.set_colour gl t.fp.f_colour shadow_col;
+              gl##uniform1f t.fp.f_depth (Js.float depth)
+            in
+            let ground = z_after first_bldg_r in
+            if not t.depth then begin
+              ink ground;
+              List.iter
+                (fun (h, len) ->
+                  draw_height h ~shift:(shift_px *. len) ~start:ignore)
+                heights
+            end
+            else begin
+              (* What is seen at each pixel, in the stencil: 0 the ground, else the
+                 rank of a building's height, the highest where they overlap. A
+                 shadow falls on what is lower, as long as the difference of height;
+                 the top bit marks a pixel in the shade: it gets no darker. *)
+              let used = ref false in
+              gl##colorMask Js._false Js._false Js._false Js._false;
+              List.iteri
+                (fun i (h, _) ->
+                  draw_height h ~shift:0. ~start:(fun () ->
+                      if not !used then begin
+                        used := true;
+                        gl##clearStencil 0;
+                        gl##stencilMask 0xff;
+                        gl##clear gl##._STENCIL_BUFFER_BIT_;
+                        gl##enable gl##._STENCIL_TEST_;
+                        gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
+                        gl##disable gl##._DEPTH_TEST_;
+                        use `Fill
+                      end;
+                      gl##stencilFunc gl##._ALWAYS (i + 1) 0xff))
+                heights;
+              gl##colorMask Js._true Js._true Js._true Js._true;
+              (* A building out of the view may have its shadow in it. *)
+              if not !used then begin
+                gl##clearStencil 0;
+                gl##stencilMask 0xff;
+                gl##clear gl##._STENCIL_BUFFER_BIT_;
+                gl##enable gl##._STENCIL_TEST_
+              end;
+              if n_opaque > 0 then gl##enable gl##._DEPTH_TEST_;
+              gl##stencilMask 0x80;
+              gl##stencilOp gl##._KEEP gl##._KEEP gl##._INVERT;
+              let cast ~rank ~below ~depth casters =
+                gl##stencilFunc gl##._EQUAL rank 0xff;
+                ink depth;
+                List.iter
+                  (fun (h, len) ->
+                    draw_height h
+                      ~shift:(shift_px *. (len -. below))
+                      ~start:ignore)
+                  casters
+              in
+              cast ~rank:0 ~below:0. ~depth:ground heights;
+              if n_opaque > 0 then begin
+                let roofs = z_after (last_bldg_r + 1) in
+                let rec go rank = function
+                  | (_, len) :: (_ :: _ as higher) ->
+                      cast ~rank ~below:len ~depth:roofs higher;
+                      go (rank + 1) higher
+                  | _ -> ()
+                in
+                go 1 heights
+              end;
+              gl##stencilMask 0xff;
+              gl##disable gl##._STENCIL_TEST_
+            end;
             (* Sunlit ~1 px inner top-left roof bevel on high-zoom buildings:
                stencil out buildings shifted down-right by (bdx, bdy), then draw
                the unshifted building fills where stencil != 1, strictly in front
@@ -2478,6 +2545,38 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   let half =
                     Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
                     *. cam.dpr /. 2.
+                  in
+                  (* Hedges turn leafy as the trees appear, at their size on the
+                     ground. *)
+                  let leafy =
+                    if
+                      l.cls >= 0 && l.pass == Inline
+                      && String.equal m.classes.(l.cls) "hedge"
+                      && colour.a >=. 1.
+                    then Tree_layer.opacity ~zoom:cam.zoom
+                    else 0.
+                  in
+                  let hedge = leafy >. 0. in
+                  let half =
+                    if hedge then
+                      half
+                      +. leafy
+                         *. Float.max 0.
+                              ((0.6 *. Tree_layer.ground m.frame cam.cy *. ppu)
+                              -. half)
+                    else half
+                  in
+                  let colour =
+                    if hedge then
+                      let g = Tree_layer.leaves t.theme in
+                      let mix a b = a +. (leafy *. (b -. a)) in
+                      {
+                        colour with
+                        r = mix colour.r g.r;
+                        g = mix colour.g g.g;
+                        b = mix colour.b g.b;
+                      }
+                    else colour
                   in
                   (* Translucent strokes (e.g. protected_area, fading strokes): accumulate
                      union SDF coverage in an R8 FBO with gl.MAX so overlapping segments
@@ -2693,6 +2792,62 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                       chunks;
                     if !used_bs && t.depth then gl##disable gl##._STENCIL_TEST_
                   end;
+                  if hedge && t.shadows && t.depth && first_bldg_r >= 0 then begin
+                    (* On the ground: behind the buildings. *)
+                    let shift = 0.7 *. half /. ppu in
+                    let dx, dy = on_ground (0.85 *. shift) shift in
+                    let col : Map_pack.colour =
+                      {
+                        r = 0.;
+                        g = 0.;
+                        b = 0.;
+                        a = Tree_layer.shadow t.theme *. leafy;
+                      }
+                    in
+                    let depth =
+                      if n_opaque > 0 then
+                        1.
+                        -. 2.
+                           *. (float first_bldg_r +. 0.5)
+                           /. float (n_runs + 2)
+                      else 0.
+                    in
+                    gl##clearStencil 0;
+                    gl##stencilMask 0xff;
+                    gl##clear gl##._STENCIL_BUFFER_BIT_;
+                    gl##enable gl##._STENCIL_TEST_;
+                    gl##stencilFunc gl##._NOTEQUAL 1 0xff;
+                    gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
+                    use `Line;
+                    List.iter
+                      (fun c ->
+                        if (chunk_mask c).(w_idx) land bit <> 0 then
+                          let cx, cy = centre c in
+                          for j = first_layer to last do
+                            let lj = layers.(j) in
+                            match
+                              c.groups.((lj.cls * m.buckets) + lj.bucket)
+                            with
+                            | Some gr
+                              when gr.point_count > 1
+                                   && gr.max_x >=. cx -. hw_pad -. shift
+                                   && gr.min_x <=. cx +. hw_pad +. shift
+                                   && gr.max_y >=. cy -. hh_pad -. shift
+                                   && gr.min_y <=. cy +. hh_pad +. shift ->
+                                Line_program.bind_points t.line
+                                  ~texture:c.texture ~width:c.width;
+                                Line_program.set_centre t.line (cx -. dx)
+                                  (cy +. dy);
+                                Line_program.draw t.line ~depth
+                                  ~first:gr.point_first ~count:gr.point_count
+                                  ~colour:col ~half_width:half;
+                                incr calls;
+                                segments := !segments + gr.point_count - 1
+                            | _ -> ()
+                          done)
+                      chunks;
+                    gl##disable gl##._STENCIL_TEST_
+                  end;
                   let is_tunnel_portal =
                     t.shadows && cam.zoom >=. 15.0 && Option.is_none offset
                     && l.pass == Casing && l.cls >= 0
@@ -2757,7 +2912,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                       ?arrows:(arrows l) ?arrow_shift
                                       ~double_arrows:(double_arrows l) ?dash
                                       ?offset ~depth:(seg_depth ()) ~first
-                                      ~count ~colour:(seg_colour ())
+                                      ~count ~colour:(seg_colour ()) ~hedge
                                       ~half_width:half;
                                     incr calls;
                                     segments := !segments + count - 1
@@ -2830,7 +2985,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                 Line_program.draw t.line ~butt:(butt l)
                                   ?arrows:(arrows l)
                                   ~double_arrows:(double_arrows l) ?dash ?offset
-                                  ~depth:sd ~first ~count ~colour:sc
+                                  ~depth:sd ~first ~count ~colour:sc ~hedge
                                   ~half_width:half;
                                 incr calls;
                                 segments := !segments + count - 1)

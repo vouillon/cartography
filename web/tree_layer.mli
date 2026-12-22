@@ -22,6 +22,12 @@ val set_trees : t -> version:int -> (unit -> float array list) -> unit
 (** Those mapped one by one, in frame coordinates, read again when [version]
     changes. *)
 
+val leaves : Map_theme.t -> Map_pack.colour
+(** The colour of the broadleaved trees, and of the hedges. *)
+
+val shadow : Map_theme.t -> float
+(** The opacity of the shadows (black). *)
+
 val draw :
   t ->
   Camera.t ->

@@ -522,6 +522,9 @@ let paper_halo name (halo : colour) =
 
 let label_colours theme style_name ~(colour : colour) ~(halo : colour) =
   match theme with
+  | (General | Outdoor | Cycling) when String.equal style_name "poi_tree" ->
+      (* Darker than the crown it is written on. *)
+      (hex ~a:colour.a 0x2f6b2f, paper_halo style_name halo)
   | General | Outdoor | Cycling -> (colour, paper_halo style_name halo)
   | Dark ->
       (* Lift dark text/icon inks for crisp contrast on dark basemaps while preserving

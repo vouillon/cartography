@@ -1014,9 +1014,11 @@ and decode st ~pass i (ch : Map_labels.t) =
           else (xs, ys, [||])
         in
         let icon =
-          match Map_manifest.class_icon m l.cls with
-          | -1 -> 0.
-          | ic -> m.extras.icons.(ic).icon_px
+          if Trees.is_tree st.styles l then Trees.no_icon
+          else
+            match Map_manifest.class_icon m l.cls with
+            | -1 -> 0.
+            | ic -> m.extras.icons.(ic).icon_px
         in
         let text, note =
           if Text_atlas.is_signs s then Route_sign.split l.text else (l.text, "")
@@ -1028,7 +1030,7 @@ and decode st ~pass i (ch : Map_labels.t) =
         let q = !idx in
         cands.(q) <-
           {
-            P.priority = l.priority;
+            P.priority = Trees.label_priority st.styles l;
             osm_type = l.osm_type;
             id = l.id;
             piece = l.piece;
@@ -1324,7 +1326,7 @@ and images_of st (j : job) own_placed poi_placed : img_item list =
                        (key, -1, st.styles.(c.cls).halo_px *. dpr, w, h)
                    end
                  end);
-              if c.icon >. 0. then
+              if c.icon >=. 1. then
                 match Map_manifest.class_icon st.m c.cls with
                 | -1 -> ()
                 (* Not drawn before their drawings came (on_icons). *)

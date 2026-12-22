@@ -749,9 +749,11 @@ let decode t ~pass i (ch : Map_labels.t) =
           else (xs, ys, [||])
         in
         let icon =
-          match Map_manifest.class_icon m l.cls with
-          | -1 -> 0.
-          | i -> m.extras.icons.(i).icon_px
+          if Trees.is_tree t.styles l then Trees.no_icon
+          else
+            match Map_manifest.class_icon m l.cls with
+            | -1 -> 0.
+            | i -> m.extras.icons.(i).icon_px
         in
         let text, note =
           if Text_atlas.is_signs s then Route_sign.split l.text else (l.text, "")
@@ -762,7 +764,7 @@ let decode t ~pass i (ch : Map_labels.t) =
         in
         let c =
           {
-            P.priority = l.priority;
+            P.priority = Trees.label_priority t.styles l;
             osm_type = l.osm_type;
             id = l.id;
             piece = l.piece;
@@ -861,7 +863,7 @@ let ready t it =
     (not (has_text it))
     || Option.is_some (Text_atlas.find t.atlas ~cls:c.cls c.text)
   and icon_ok =
-    c.icon <=. 0. || Option.is_some (Text_atlas.find_icon t.atlas (icon_of t c))
+    c.icon <. 1. || Option.is_some (Text_atlas.find_icon t.atlas (icon_of t c))
   in
   text_ok && icon_ok
 
@@ -922,7 +924,7 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
                         `Waiting
                       else `Full
               and icon_res =
-                if c.icon <=. 0. then `Ready
+                if c.icon <. 1. then `Ready
                 else
                   let ic = icon_of t c in
                   match Text_atlas.get_icon t.atlas ic with
@@ -2091,12 +2093,12 @@ let layout t (cam : Camera.t) =
           else Text_atlas.find t.atlas ~cls:c.cls c.text
         in
         let icon =
-          if c.icon >. 0. then Text_atlas.find_icon t.atlas (icon_of t c)
+          if c.icon >=. 1. then Text_atlas.find_icon t.atlas (icon_of t c)
           else None
         in
         if
           (has_text it && Option.is_none text)
-          || (c.icon >. 0. && Option.is_none icon)
+          || (c.icon >=. 1. && Option.is_none icon)
         then None
         else begin
           if it.awaited then begin
