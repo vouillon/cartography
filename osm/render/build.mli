@@ -36,6 +36,21 @@ val route_flags : tables -> int -> int
     = hiking/foot route; proposed routes excluded). Returns [0] when no base
     relation tables are available. *)
 
+type route_sign = {
+  cycle : bool;  (** A cycle route, else a hiking route. *)
+  rank : int;  (** Of its network ({!Map_format.Route_sign.rank}). *)
+  sign : string;  (** {!Map_format.Route_sign.to_string}. *)
+}
+
+val sign_of_tags : (string * string) list -> route_sign option
+(** The sign of a route relation: the waymark of a hiking route ([osmc:symbol]),
+    else its [ref]; the [ref] of a cycle route, else its waymark. [None] when it
+    is not a route of {!route_flags}, or has neither. *)
+
+val route_signs : tables -> int -> route_sign list
+(** [route_signs t way_id]: the signs of the marked routes covering a way, by
+    rank, each once. *)
+
 (** {1 The queries} *)
 
 val style_class :

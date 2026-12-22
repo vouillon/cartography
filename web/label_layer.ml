@@ -253,6 +253,8 @@ type t = {
   mutable base : float;
   mutable enabled : bool;
   mutable theme : Map_theme.t;
+  mutable routes : bool * bool;
+      (** Whether the signs of cycle and hiking routes are shown. *)
   mutable job : job option;
   mutable prep : prep option;
   chunks : chunk Int_tbl.t;  (** Decoded, by number. *)
@@ -501,6 +503,7 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     base = now ();
     enabled = true;
     theme = Map_theme.General;
+    routes = (false, false);
     job = None;
     prep = None;
     chunks = Int_tbl.create 512;
@@ -624,20 +627,32 @@ let upload_palette t =
   t.gl##bufferSubData ubo_target 0 t.palette;
   t.gl##bindBuffer_ ubo_target Js.null
 
+(* Other labels are shown, or from other zooms. *)
+let choose_again t =
+  Int_tbl.reset t.chunks;
+  t.job <- None;
+  t.prep <- None;
+  t.last_own <- None;
+  t.last_pois <- None;
+  t.shown <- None;
+  t.step <- None;
+  t.pending <- true;
+  t.dirty <- true
+
 let set_theme t theme =
   if t.theme != theme then begin
     t.theme <- theme;
     upload_palette t;
-    Int_tbl.reset t.chunks;
-    t.job <- None;
-    t.prep <- None;
-    t.last_own <- None;
-    t.last_pois <- None;
-    t.shown <- None;
-    t.step <- None;
-    t.pending <- true;
-    t.dirty <- true;
+    choose_again t;
     Option.iter (fun rem -> Label_remote.set_theme rem.r theme) t.remote
+  end
+
+let set_routes t (cycling, hiking) =
+  let c, h = t.routes in
+  if not (Bool.equal c cycling && Bool.equal h hiking) then begin
+    t.routes <- (cycling, hiking);
+    choose_again t;
+    Option.iter (fun rem -> Label_remote.set_routes rem.r t.routes) t.remote
   end
 
 (* Every width changes: nothing placed stays. *)
@@ -691,6 +706,7 @@ let decode t ~pass i (ch : Map_labels.t) =
         l.cls >= 0
         && l.cls < Array.length t.styles
         && Map_manifest.class_pass m l.cls = pass
+        && Map_theme.shows_label t.routes t.styles.(l.cls).name
       then begin
         let s = t.styles.(l.cls) in
         let line = s.placement == Line && l.point_count >= 2 in
@@ -1728,8 +1744,7 @@ let set_contours t cam ~step candidates =
               (string_of_int a.metres)
           in
           span
-          >=. Float.max 5.
-                ((width /. 2.) -. contour_style.halo_px -. 1. -. 6.)
+          >=. Float.max 5. ((width /. 2.) -. contour_style.halo_px -. 1. -. 6.)
           && not (overlaps a)
     in
     List.iter (fun a -> if free a then accepted := a :: !accepted) list;
@@ -2437,6 +2452,7 @@ let set_remote t r ~source ~on_fallback =
   t.remote <- Some { r; source; on_fallback };
   t.worker <- Some r;
   Label_remote.set_theme r t.theme;
+  Label_remote.set_routes r t.routes;
   Label_remote.set_text_scale r t.text_scale;
   if t.remote_draw then begin
     Text_atlas.set_drawer t.atlas (Some (Label_remote.draw r));
@@ -2691,7 +2707,11 @@ let pick t (cam : Camera.t) (sx, sy) =
     let c = it.c in
     if String.length c.text > 0 then begin
       let style = t.styles.(c.cls).name in
-      if not (String.equal style "contour") then begin
+      if
+        not
+          (String.equal style "contour"
+          || Option.is_some (Route_sign.kind style))
+      then begin
         let is_poi = c.icon >. 0. || String.starts_with ~prefix:"poi_" style in
         let tier =
           if is_poi then 0

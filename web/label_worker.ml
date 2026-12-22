@@ -9,7 +9,8 @@
 
    Protocol (page -> worker): init {manifest, url, dpr, ah, port, fail,
    smoothTier}; view {key?,
-   recs?, keys?, stored?, pagesOk, mapOk, zoom, dpr, ah, theme, textScale};
+   recs?, keys?, stored?, pagesOk, mapOk, zoom, dpr, ah, theme, routes,
+   textScale};
    ping. Worker -> page: ready
    {urls}; inited; result {gen, key, base, k, placed, own, meta, texts, xy, dropped,
    counts, stats}; pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
@@ -164,15 +165,20 @@ let rec text_width ms styles ~cls text =
         Js.Unsafe.set ms.ctx (Js.string "font") (str f);
         ms.font <- f
       end;
-      let tr = styles.(cls).tracking_px *. ms.dpr in
+      let s = styles.(cls) in
+      let tr = s.tracking_px *. ms.dpr in
       if tr <>. ms.tracking then begin
         Js.Unsafe.set ms.ctx
           (Js.string "letterSpacing")
           (str (if tr >. 0. then Printf.sprintf "%.2fpx" tr else "0px"));
         ms.tracking <- tr
       end;
-      let m = Js.Unsafe.meth_call ms.ctx "measureText" [| str text |] in
-      let w = Js.float_of_number (Js.Unsafe.get m (Js.string "width")) in
+      let f = Text_atlas.measure_text ms.ctx in
+      let w =
+        if Text_atlas.is_signs s then
+          Text_atlas.signs_width s ~dpr:ms.dpr f text
+        else f text
+      in
       widths_put ms (cls, text) w;
       ms.measured <- ms.measured + 1;
       ms.measure_ms <- ms.measure_ms +. (now () -. t0);
@@ -367,6 +373,8 @@ type st = {
   mutable pages_ok : bool;
   mutable zoom : float;
   mutable theme : Map_theme.t;
+  mutable routes : bool * bool;
+      (** Whether the signs of cycle and hiking routes are shown. *)
   mutable job : job option;
   mutable prep : prep option;
   mutable last_own : P.ranking option;
@@ -949,7 +957,10 @@ and decode st ~pass i (ch : Map_labels.t) =
   let count = ref 0 in
   Array.iter
     (fun (l : Map_labels.label) ->
-      if l.cls >= 0 && l.cls < nstyles && Map_manifest.class_pass m l.cls = pass
+      if
+        l.cls >= 0 && l.cls < nstyles
+        && Map_manifest.class_pass m l.cls = pass
+        && Map_theme.shows_label st.routes st.styles.(l.cls).name
       then incr count)
     ch.labels;
   let n = !count in
@@ -979,7 +990,10 @@ and decode st ~pass i (ch : Map_labels.t) =
   let idx = ref 0 in
   Array.iter
     (fun (l : Map_labels.label) ->
-      if l.cls >= 0 && l.cls < nstyles && Map_manifest.class_pass m l.cls = pass
+      if
+        l.cls >= 0 && l.cls < nstyles
+        && Map_manifest.class_pass m l.cls = pass
+        && Map_theme.shows_label st.routes st.styles.(l.cls).name
       then begin
         let s = st.styles.(l.cls) in
         let line = s.placement == Line && l.point_count >= 2 in
@@ -1664,6 +1678,15 @@ let on_view st (d : Js.Unsafe.any) =
         ~default:Map_theme.General
     else st.theme
   in
+  let routes =
+    let r = to_int (field d "routes") in
+    (r land 1 <> 0, r land 2 <> 0)
+  in
+  let routes_changed =
+    let c, h = routes and c', h' = st.routes in
+    not (Bool.equal c c' && Bool.equal h h')
+  in
+  st.routes <- routes;
   let text_scale = to_float (field d "textScale") in
   if dpr <>. st.ms.dpr || ah <> st.ms.ah || text_scale <>. st.text_scale then begin
     (* Every width changes: everything placed is dropped. *)
@@ -1689,8 +1712,8 @@ let on_view st (d : Js.Unsafe.any) =
     st.last_pois <- None;
     drop_chunks st (Int_tbl.create 1)
   end
-  else if theme != st.theme then begin
-    (* Theme changed: keep decoded label chunks & measured widths, rebuild zooms/chains. *)
+  else if theme != st.theme || routes_changed then begin
+    (* Theme or routes changed: keep decoded label chunks & measured widths, rebuild zooms/chains. *)
     st.theme <- theme;
     st.img_queue <- [];
     st.job <- None;
@@ -1870,6 +1893,7 @@ let on_init (d : Js.Unsafe.any) =
       pages_ok = false;
       zoom = 0.;
       theme = Map_theme.General;
+      routes = (false, false);
       job = None;
       prep = None;
       last_own = None;

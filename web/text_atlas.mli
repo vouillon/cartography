@@ -66,6 +66,20 @@ val block_px :
 val widest : (string -> float) -> string -> float
 (** [widest f text]: the largest [f] of the lines of [text]. *)
 
+val measure_text : Js_of_ocaml.Js.Unsafe.any -> string -> float
+(** With the font of a 2D context, in its pixels. *)
+
+val is_signs : Map_format.Map_labels.style -> bool
+(** The labels of the class are signs of routes ({!Map_format.Route_sign}). *)
+
+val signs_width :
+  Map_format.Map_labels.style ->
+  dpr:float ->
+  (string -> float) ->
+  string ->
+  float
+(** Their width, device pixels, given that of the text on a sign. *)
+
 val least_width : Map_format.Map_labels.style -> dpr:float -> string -> float
 (** A lower bound of a text's width (its widest line), device pixels, without
     measuring it. *)

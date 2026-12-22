@@ -417,6 +417,12 @@ let switch_routes ~from theme routes =
     hiking = (if involves Outdoor then None else routes.hiking);
   }
 
+let shows_label (cycling, hiking) name =
+  match Route_sign.kind name with
+  | None -> true
+  | Some `Cycling -> cycling
+  | Some `Hiking -> hiking
+
 let apply_routes theme routes classes layers =
   match routes with
   | { cycling = None; hiking = None } -> layers

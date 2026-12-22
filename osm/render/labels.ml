@@ -1073,7 +1073,20 @@ let text_key s =
    [Line_merge.places] pass with strictly disjoint, order-preserving ids. *)
 let ref_id_offset = 1 lsl 48
 
+(* The rows of the signs of marked routes, further offsets of the same kind. *)
+let sign_classes =
+  List.mapi
+    (fun k (name, cycle, max_rank) ->
+      ((k + 2) * ref_id_offset, Label_style.index name, cycle, max_rank))
+    [
+      (Route_sign.cycling_major, true, 2);
+      (Route_sign.hiking_major, false, 2);
+      (Route_sign.cycling, true, 3);
+      (Route_sign.hiking, false, 3);
+    ]
+
 let label_ways (t : Build.tables) =
+  let signs_of = Build.route_signs t in
   let source (module M : F.LINES) table =
     Q.scan table
     |> Q.flat_map_batch "label_way" Way.def
@@ -1126,7 +1139,28 @@ let label_ways (t : Build.tables) =
              Record.set_bool o Way.complete (Slice.Bool.get complete_v row);
              Rows.commit out
            in
+           let emit_signs out row =
+             let osm_id = Slice.Int.get osm_id_v row in
+             match signs_of osm_id with
+             | [] -> ()
+             | signs ->
+                 List.iter
+                   (fun (offset, cls, cycle, max_rank) ->
+                     let l =
+                       List.filter
+                         (fun (s : Build.route_sign) ->
+                           Bool.equal s.cycle cycle && s.rank <= max_rank)
+                         signs
+                       |> List.filteri (fun i _ -> i < Route_sign.max_signs)
+                       |> List.map (fun (s : Build.route_sign) -> s.sign)
+                     in
+                     if not (List.is_empty l) then
+                       emit_way out row ~osm_id:(osm_id + offset) ~cls
+                         ~text:(Route_sign.join l))
+                   sign_classes
+           in
            fun row ->
+             emit_signs out row;
              if k_name >= 0 || k_ref >= 0 then begin
                let k0 = Slice.String_list_codes.row_start kc row
                and k1 = Slice.String_list_codes.row_end kc row in
@@ -1205,10 +1239,7 @@ let chains ways places =
              let len_m = length_lon_lat_slice lons_v lats_v row *. unit_m in
              let h = hilbert_of_slice lons_v lats_v row in
              let raw_id = Slice.Int.get id_v row in
-             let osm_id =
-               if raw_id >= ref_id_offset then raw_id - ref_id_offset
-               else raw_id
-             in
+             let osm_id = raw_id land (ref_id_offset - 1) in
              let o = Rows.record out in
              Record.set_int o Label.cls cls;
              Record.set_int o Label.priority
@@ -2059,7 +2090,11 @@ let tier_pieces_line_n (tr : Tiers.tier) ~cls ~text px_in lats_in n_in =
     done;
     let len_m = !total_len *. unit_m in
     let zmax = Float.min 19. (tr.max_zoom +. margin) in
-    let text_px = (0.55 *. c.style.size_px *. float (utf8_length text)) +. 8. in
+    let text_px =
+      if Option.is_some (Route_sign.kind c.style.name) then
+        Route_sign.least_width c.style text
+      else (0.55 *. c.style.size_px *. float (utf8_length text)) +. 8.
+    in
     if len_m /. pixel_m zmax <. text_px then []
     else begin
       let px = Array.make nk 0 and py = Array.make nk 0 in
@@ -2083,6 +2118,11 @@ let tier_pieces (tr : Tiers.tier) ~cls ~text lons lats =
   match placement cls with
   | Point -> [ (lons, lats) ]
   | Line -> tier_pieces_line_n tr ~cls ~text lons lats (Array.length lons)
+
+(* About the width of the text of a shield, or of the signs of a route, CSS pixels. *)
+let shield_text_px (s : Map_labels.style) text =
+  if Option.is_some (Route_sign.kind s.name) then Route_sign.guess_width s text
+  else 0.65 *. s.size_px *. float (utf8_length text)
 
 (* The reach of a label beyond its points, Mercator metres on each axis: half its text
    (a guess from its length, wider than the canvas's measure for Latin text) and its
@@ -2128,9 +2168,8 @@ let reach (tr : Tiers.tier) ~cls ~min_zoom ~text =
     | Line -> (
         match s.shield with
         | Some sh ->
-            let n = float (utf8_length text) in
             let rx =
-              ((0.65 *. s.size_px *. n /. 2.)
+              ((shield_text_px s text /. 2.)
               +. sh.pad_x +. sh.border_px +. s.padding_px +. 2.)
               *. p
             and ry =
@@ -2206,9 +2245,8 @@ let compile_reach_into (tr : Tiers.tier) =
         | Line -> (
             match s.shield with
             | Some sh ->
-                let n = float (utf8_length text) in
                 let rx =
-                  ((0.65 *. s.size_px *. n /. 2.)
+                  ((shield_text_px s text /. 2.)
                   +. sh.pad_x +. sh.border_px +. s.padding_px +. 2.)
                   *. p
                 and ry =

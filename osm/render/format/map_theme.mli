@@ -31,6 +31,10 @@ val theme_routes : routes
 val shows_routes : t -> routes -> bool * bool
 (** Whether cycle and hiking routes are shown. *)
 
+val shows_label : bool * bool -> string -> bool
+(** Whether the labels of a class (its name) are shown, given {!shows_routes}:
+    the signs of the routes ({!Route_sign}) go with them. *)
+
 val switch_routes : from:t -> t -> routes -> routes
 (** The choice left when the theme is switched: entering or leaving {!Cycling}
     drops that of the cycle routes, {!Outdoor} that of the hiking routes, so

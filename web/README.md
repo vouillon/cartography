@@ -91,6 +91,18 @@ line and resets the dash pattern. Coarser tiers retain independent route lines
 so routes remain visible when the underlying ways are omitted. Older maps
 continue to draw their independent lines at every zoom.
 
+**Signs of the marked routes** (`osm/render/format/route_sign.mli`). Along the paths,
+with the hiking routes: their waymarks, drawn from `osmc:symbol` (white over red for a
+French GR), else their `ref`; with the cycle routes: their `ref` on a sign with round
+ends, coloured by network (blue international, red national, purple regional, grey
+local), else their waymark. At most three side by side, the wider networks first; from
+zoom 11 those of the international, national and regional routes, from 14 all. A symbol
+with a shape or colour not known gives no sign (then the `ref`), and the `ref` of a link
+of a node network ("12-34") is not shown. They are labels of four classes of their own,
+whose text says what to draw, so the file format is the same; `osmq render-chunks` joins
+the ways having the same signs. Luxembourg's data file grows by 3% (36.5 MB). A map must
+be rebuilt to have them, and a viewer older than them would show their text.
+
 For planned car, bike and walking routes, `smooth=1` starts with a smoothed
 planner line. As full-detail chunks become visible, the viewer matches each
 segment to road and path vertices in either direction, allowing 12 cm per

@@ -60,6 +60,13 @@ let road_shield ?(size = 10.) ?(repeat_px = 360.) ~min_zoom ~base ~text_colour
   label name text_colour ~kind:Road ~bold:true ~size ~halo_px:0. ~repeat_px
     ~padding_px:3. ~min_zoom ~base ~shield:(shield ~fill ~border ())
 
+let route_sign ~min_zoom ?max_zoom ~base name =
+  label name (hex 0x1a1a1a) ~kind:Road ~bold:true ~size:9. ~halo_px:0.
+    ~repeat_px:260. ~padding_px:4. ~min_zoom ?max_zoom ~base
+    ~shield:
+      (shield ~fill:(hex 0xffffff) ~border:(hex 0x555555) ~pad_x:0. ~pad_y:2.2
+         ())
+
 (* Colours: places dark grey (countries and states purple, as the boundaries), water
    blue, parks green, landforms brown, roads dark grey, after OSM Carto. Repeat
    distances: places of the same name (a node and a duplicate) 200 px apart; roads
@@ -155,6 +162,15 @@ let classes =
     road_shield "ref_secondary" ~size:10. ~repeat_px:400. ~min_zoom:12.
       ~base:605_000 ~text_colour:dark ~fill:(hex 0xf2d06b)
       ~border:(hex 0x9a7e2c);
+    (* The signs of marked routes (Route_sign draws them; these colours are only for a
+       client that does not know them). From zoom 14 all those of a way, before that
+       those of the routes that are not local; after the names of the roads, which
+       would else be gone from the streets of a town. *)
+    route_sign Route_sign.cycling_major ~min_zoom:11. ~max_zoom:14.
+      ~base:602_000;
+    route_sign Route_sign.hiking_major ~min_zoom:11. ~max_zoom:14. ~base:601_000;
+    route_sign Route_sign.cycling ~min_zoom:14. ~base:546_000;
+    route_sign Route_sign.hiking ~min_zoom:14. ~base:545_000;
   |]
 
 let count = Array.length classes

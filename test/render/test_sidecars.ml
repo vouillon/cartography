@@ -264,6 +264,94 @@ let test_transit db =
       ("\"><script>", None);
     ]
 
+(* ---- The signs of marked routes ---- *)
+
+let test_route_signs db =
+  let hiking ?(more = []) network =
+    [ ("network", network); ("route", "hiking"); ("type", "route") ] @ more
+  in
+  let rels =
+    [
+      (1, hiking "lwn" ~more:[ ("osmc:symbol", "yellow::yellow_bar") ]);
+      ( 2,
+        hiking "nwn"
+          ~more:
+            [ ("osmc:symbol", "red::white_upper:red_lower"); ("ref", "GR 5") ]
+      );
+      (* Another stage of it. *)
+      (3, hiking "nwn" ~more:[ ("osmc:symbol", "red::white_upper:red_lower") ]);
+      (4, hiking "rwn" ~more:[ ("ref", "T1") ]);
+      ( 5,
+        [
+          ("network", "icn");
+          ("osmc:symbol", "blue:blue:white_dot");
+          ("ref", "EV6;V50");
+          ("route", "bicycle");
+          ("type", "route");
+        ] );
+      ( 6,
+        [
+          ("network", "rcn");
+          ("network:type", "node_network");
+          ("ref", "12-34");
+          ("route", "bicycle");
+          ("type", "route");
+        ] );
+      ( 7,
+        hiking "nwn"
+          ~more:[ ("osmc:symbol", "::red_bar"); ("state", "proposed") ] );
+    ]
+  in
+  let tags =
+    List.concat_map (fun (r, l) -> List.map (fun (k, v) -> (r, k, v)) l) rels
+  in
+  let members =
+    [ (1, 10); (2, 10); (3, 10); (4, 10); (5, 10); (6, 11); (7, 11); (1, 12) ]
+  in
+  Db.materialize db RT.path
+    (Q.scan
+       (build RT.def tags
+          [
+            col RT.rel (fun (r, _, _) -> r);
+            col RT.key (fun (_, k, _) -> k);
+            col RT.value (fun (_, _, v) -> v);
+          ]));
+  Db.materialize db RM.path
+    (Q.scan
+       (build RM.def members
+          [
+            col RM.rel fst;
+            col RM.seq snd;
+            col RM.member_type (fun _ -> "way");
+            col RM.member snd;
+            col RM.role (fun _ -> "");
+          ]));
+  let t = tables () in
+  List.iter
+    (fun (path, table) -> Db.materialize db path (Q.scan table))
+    [
+      (F.Points.path, t.points);
+      (F.Polygons.path, t.polygons);
+      (F.Lines.path, t.lines);
+      (F.Coastlines.path, t.coastlines);
+    ];
+  let signs = Build.route_signs (Build.tables_of_db db) in
+  let of_way w =
+    List.map (fun (s : Build.route_sign) -> (s.cycle, s.rank, s.sign)) (signs w)
+  in
+  check "route signs: by rank, each once, the waymark or the number"
+    (of_way 10
+    = [
+        (true, 0, "#i:=EV6");
+        (false, 1, "white:white_upper:red_lower");
+        (false, 2, "#h:=T1");
+        (false, 3, "white:yellow_bar");
+      ]);
+  check "route signs: no link of a node network, nothing proposed"
+    (of_way 11 = []);
+  check "route signs: one route, none"
+    (of_way 12 = [ (false, 3, "white:yellow_bar") ] && of_way 13 = [])
+
 let () =
   test_places ();
   let dir = Filename.temp_dir "osm-ng-sidecars-" "" in
@@ -276,5 +364,6 @@ let () =
       let path = Filename.concat dir "x.transit.json" in
       check "transit: file written"
         (Transit.write_json db (tables ()) path = 0
-        && not (Sys.file_exists path)));
+        && not (Sys.file_exists path));
+      test_route_signs (Db.create (Filename.concat dir "routes")));
   if !failures > 0 then exit 1

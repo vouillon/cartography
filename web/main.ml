@@ -1732,7 +1732,11 @@ let apply_theme ?(auto = false) app th =
       Chunk_renderer.set_theme r th;
       app.background <- Chunk_renderer.background r
   | Pack _ -> ());
-  Option.iter (fun ll -> Label_layer.set_theme ll th) app.labels;
+  Option.iter
+    (fun ll ->
+      Label_layer.set_theme ll th;
+      Label_layer.set_routes ll (Map_theme.shows_routes th app.routes))
+    app.labels;
   List.iter
     (fun (choice, btn) ->
       let active =
@@ -3094,6 +3098,7 @@ let install_controls app =
       let choose routes =
         app.routes <- routes;
         Chunk_renderer.set_routes r routes;
+        Option.iter (fun ll -> Label_layer.set_routes ll (shown ())) app.labels;
         save_display app;
         request app
       in
@@ -3795,6 +3800,7 @@ let start_map hud url buf ~fetch_ms ~routing =
             gl m
         in
         if theme != Map_theme.General then Label_layer.set_theme ll theme;
+        Label_layer.set_routes ll (Map_theme.shows_routes theme routes);
         Label_layer.set_text_scale ll text_scale;
         Some ll
   in

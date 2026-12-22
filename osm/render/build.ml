@@ -18,7 +18,15 @@ type tables = {
 
 module Int_tbl = Hashtbl.Make (Int)
 
-type route_cache = { tbl : Table.t; flags : int Int_tbl.t Lazy.t }
+(* A marked route: whether a cycle route, its network's rank, and its sign. *)
+type route_sign = { cycle : bool; rank : int; sign : string }
+
+type route_cache = {
+  tbl : Table.t;
+  flags : int Int_tbl.t Lazy.t;
+  signs : (route_sign array * int list Int_tbl.t) Lazy.t;
+      (** The routes with a sign, and those of each way. *)
+}
 
 let last_routes : route_cache option Atomic.t = Atomic.make None
 
@@ -105,6 +113,138 @@ let compute_route_flags db =
   end;
   way_flags
 
+(* The sign of a route from its tags: a hiking route's waymark ([osmc:symbol]), else its
+   number; a cycle route's number, else its waymark. The [ref] of a link of a node network
+   is its two ends ("12-34"), not a number painted along the way. *)
+let sign_of_tags tags =
+  let module S = Route_sign in
+  let get k =
+    List.find_map
+      (fun (k', v) -> if String.equal k k' then Some v else None)
+      tags
+  in
+  let is k v = Option.equal String.equal (get k) (Some v) in
+  let cycle = is "route" "bicycle" || is "route" "mtb" in
+  if
+    not
+      (is "type" "route"
+      && (cycle || is "route" "hiking" || is "route" "foot")
+      && not (is "state" "proposed"))
+  then None
+  else
+    let network = S.network (get "network") in
+    let waymark () = Option.bind (get "osmc:symbol") S.of_osmc
+    and number () =
+      if is "network:type" "node_network" then None
+      else
+        Option.bind (get "ref")
+          (S.number (if cycle then Cycle_number network else Hiking_number))
+    in
+    let first, second =
+      if cycle then (number, waymark) else (waymark, number)
+    in
+    let sign = match first () with Some _ as s -> s | None -> second () in
+    Option.map
+      (fun s -> { cycle; rank = S.rank network; sign = S.to_string s })
+      sign
+
+let compute_route_signs db =
+  let module RT = Osm_base.Rel_tags in
+  let module RM = Osm_base.Rel_members in
+  let ways = Int_tbl.create 4096 in
+  if not (Db.mem db RT.path && Db.mem db RM.path) then ([||], ways)
+  else begin
+    let tags = Int_tbl.create 1024 in
+    Q.scan (RT.table db)
+    |> Q.select [ RT.rel; RT.key; RT.value ]
+    |> Q.iter_batches (fun b ->
+        let rel_c = Slice.Int.of_slice (Batch.column b RT.rel) in
+        let kc = Slice.String_codes.of_slice (Batch.column b RT.key) in
+        let vc = Slice.String_codes.of_slice (Batch.column b RT.value) in
+        let keys =
+          List.filter_map
+            (fun k ->
+              let c = Slice.String_codes.find_code kc k in
+              if c < 0 then None else Some (c, k))
+            [
+              "type";
+              "route";
+              "state";
+              "network";
+              "network:type";
+              "ref";
+              "osmc:symbol";
+            ]
+        in
+        for i = 0 to Batch.length b - 1 do
+          let c = Slice.String_codes.code kc i in
+          match List.find_opt (fun (c', _) -> c = c') keys with
+          | None -> ()
+          | Some (_, k) ->
+              let r = Slice.Int.get rel_c i in
+              let v = Slice.String_codes.(get_string vc (code vc i)) in
+              Int_tbl.replace tags r
+                ((k, v) :: Option.value (Int_tbl.find_opt tags r) ~default:[])
+        done);
+    let routes = Int_tbl.create 1024 in
+    let signs = ref [] and n = ref 0 in
+    Int_tbl.iter
+      (fun r tags ->
+        match sign_of_tags tags with
+        | None -> ()
+        | Some s ->
+            Int_tbl.replace routes r !n;
+            signs := s :: !signs;
+            incr n)
+      tags;
+    if !n > 0 then
+      Q.scan (RM.table db)
+      |> Q.select [ RM.rel; RM.member_type; RM.member ]
+      |> Q.iter_batches (fun b ->
+          let rel_c = Slice.Int.of_slice (Batch.column b RM.rel) in
+          let mt_c =
+            Slice.String_codes.of_slice (Batch.column b RM.member_type)
+          in
+          let mem_c = Slice.Int.of_slice (Batch.column b RM.member) in
+          let v_way = Slice.String_codes.find_code mt_c "way" in
+          if v_way >= 0 then
+            for i = 0 to Batch.length b - 1 do
+              if Slice.String_codes.code mt_c i = v_way then
+                match Int_tbl.find_opt routes (Slice.Int.get rel_c i) with
+                | None -> ()
+                | Some s ->
+                    let w = Slice.Int.get mem_c i in
+                    let l =
+                      Option.value (Int_tbl.find_opt ways w) ~default:[]
+                    in
+                    if not (List.exists (Int.equal s) l) then
+                      Int_tbl.replace ways w (s :: l)
+            done);
+    (Array.of_list (List.rev !signs), ways)
+  end
+
+let route_signs (t : tables) =
+  match Atomic.get last_routes with
+  | Some c when c.tbl == t.lines -> (
+      let signs, ways = Lazy.force c.signs in
+      if Int_tbl.length ways = 0 then fun _ -> []
+      else fun w ->
+        match Int_tbl.find_opt ways w with
+        | None -> []
+        | Some l ->
+            (* An order of their own: neighbouring ways join when they have the same
+                signs, whatever the order of the relations. *)
+            List.sort_uniq
+              (fun a b ->
+                match Int.compare a.rank b.rank with
+                | 0 -> (
+                    match String.compare a.sign b.sign with
+                    | 0 -> Bool.compare a.cycle b.cycle
+                    | c -> c)
+                | c -> c)
+              (List.map (fun i -> signs.(i)) l))
+  | _ -> fun _ -> []
+
 let route_flags (t : tables) =
   match Atomic.get last_routes with
   | Some c when c.tbl == t.lines ->
@@ -121,7 +261,12 @@ let tables_of_db db =
   in
   let lines = L.table db in
   Atomic.set last_routes
-    (Some { tbl = lines; flags = lazy (compute_route_flags db) });
+    (Some
+       {
+         tbl = lines;
+         flags = lazy (compute_route_flags db);
+         signs = lazy (compute_route_signs db);
+       });
   {
     points = F.Points.table db;
     polygons = P.table db;

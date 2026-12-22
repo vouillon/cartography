@@ -2180,8 +2180,69 @@ let test_smooth () =
   let straight = [| 0.; 0.; 10.; 0.; 20.; 0. |] in
   same "straight line unchanged" straight straight
 
+let test_route_sign () =
+  let module S = Route_sign in
+  let osmc (s, want) =
+    let got = Option.map S.to_string (S.of_osmc s) in
+    check ("route sign: " ^ s) (got = want) (Option.value got ~default:"none")
+  in
+  List.iter osmc
+    [
+      ("red:white:red_bar", Some "white:red_bar");
+      ("yellow::yellow_bar::", Some "white:yellow_bar");
+      ("yellow::yellow_bar::black", Some "white:yellow_bar");
+      ("red::white_upper:red_lower", Some "white:white_upper:red_lower");
+      (":blue:yellow_circle:3:white", Some "blue:yellow_circle:=3:~white");
+      ("blue:blue_round::1:white", Some "white:blue_dot:=1:~white");
+      ("orange:white::M:orange", Some "white:=M:~orange");
+      ("yellow:white:yellow_lower:04:black", Some "white:yellow_lower:=04");
+      ("a:white:white_red_bar", Some "white:red_bar");
+      ("a::white_dot", Some "gray:white_dot");
+      ("blue:blue:shell_modern", Some "blue:yellow_shell");
+      ("a:grey:cyan_dot", Some "gray:aqua_dot");
+      (* Not understood: no sign rather than a wrong one. *)
+      ("yellow::yellow_hiker", None);
+      ("a:white:wheel", None);
+      ("a:whilte:red_bar", None);
+      ("a:white:red_bar:123456789:black", None);
+      ("a:white", None);
+      ("red", None);
+      ("", None);
+      ("a:white:red_bar:a|b:black", None);
+    ];
+  let number g s = Option.map S.to_string (S.number g s) in
+  check "route sign: numbers"
+    (number (S.Cycle_number S.National) " V50 ; x" = Some "#n:=V50"
+    && number S.Hiking_number "" = None
+    && number S.Hiking_number "far too long" = None)
+    "";
+  let text =
+    S.join [ "white:white_upper:red_lower"; "#i:=EV6"; "blue:=1:~white" ]
+  in
+  check "route sign: a label's text, there and back"
+    (S.join (List.map S.to_string (S.signs text)) = text)
+    text;
+  let style =
+    Osm_render.Label_style.classes.(Osm_render.Label_style.index S.hiking).style
+  in
+  let measure = String.fold_left (fun a _ -> a +. (0.6 *. style.size_px)) 0. in
+  List.iter
+    (fun t ->
+      check
+        ("route sign: widths of " ^ t)
+        (S.least_width style t <= S.total_width style measure t
+        && S.total_width style measure t <= S.guess_width style t)
+        "")
+    [ "white:red_bar"; "#i:=EV6"; text ];
+  check "route sign: shown with its routes"
+    (Map_theme.shows_label (true, false) S.cycling
+    && (not (Map_theme.shows_label (true, false) S.hiking_major))
+    && Map_theme.shows_label (false, false) "city")
+    ""
+
 let () =
   test_smooth ();
+  test_route_sign ();
   test_tier_paths ();
   test_wrap ();
   test_poi_icon_fallback ();

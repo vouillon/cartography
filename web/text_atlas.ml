@@ -339,16 +339,30 @@ let widest f text =
 (* A lower bound of a text's width, device pixels: every ASCII alphanumeric glyph in
    sans-serif is well above 0.18 em even in narrow fonts (Arial 'i'/'l' is 0.222 em). *)
 let least_width (s : Map_labels.style) ~dpr text =
-  widest
-    (fun l ->
-      let n = ref 0 in
-      for i = 0 to String.length l - 1 do
-        let c = Char.code (String.unsafe_get l i) in
-        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
-        then incr n
-      done;
-      float !n *. s.size_px *. dpr *. 0.18)
-    text
+  if Option.is_some (Route_sign.kind s.name) then
+    Route_sign.least_width s text *. dpr
+  else
+    widest
+      (fun l ->
+        let n = ref 0 in
+        for i = 0 to String.length l - 1 do
+          let c = Char.code (String.unsafe_get l i) in
+          if
+            (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+          then incr n
+        done;
+        float !n *. s.size_px *. dpr *. 0.18)
+      text
+
+let is_signs (s : Map_labels.style) = Option.is_some (Route_sign.kind s.name)
+
+let measure_text ctx text =
+  let m = Js.Unsafe.meth_call ctx "measureText" [| str text |] in
+  Js.float_of_number (Js.Unsafe.get m (Js.string "width"))
+
+(* The width of the signs of routes, device pixels, [f] that of the text on one. *)
+let signs_width (s : Map_labels.style) ~dpr f text =
+  dpr *. Route_sign.total_width s (fun t -> f t /. dpr) text
 
 let set_tracking ctx tr =
   set ctx "letterSpacing"
@@ -396,6 +410,11 @@ let rec text_width t ~cls text =
   | Some w -> w
   | None when String.contains text '\n' ->
       let w = widest (text_width t ~cls) text in
+      widths_put t (cls, text) w;
+      w
+  | None when is_signs t.styles.(cls) ->
+      set_font t cls;
+      let w = signs_width t.styles.(cls) ~dpr:t.dpr (measure_text t.ctx) text in
       widths_put t (cls, text) w;
       w
   | None ->
@@ -574,6 +593,236 @@ let draw_shield (c : Js.Unsafe.any) ~font ~tracking ~(sh : Map_labels.shield)
   call "fillText" [| str text; num tx; num ty |];
   call "restore" [||]
 
+(* The signs of marked routes ({!Route_sign}), side by side, [h] less a pixel on each side
+   high, each with a thin edge. The font is the class's. *)
+let draw_signs (c : Js.Unsafe.any) ~font (s : Map_labels.style) ~dpr text ~x0
+    ~y0 ~w ~h ~cw ~ch =
+  let module S = Route_sign in
+  let call name args =
+    ignore (Js.Unsafe.meth_call c name (Array.map num args) : Js.Unsafe.any)
+  in
+  let paint colour = set c "fillStyle" (str (css_colour (S.colour colour))) in
+  let poly l =
+    call "beginPath" [||];
+    List.iteri
+      (fun i (x, y) -> call (if i = 0 then "moveTo" else "lineTo") [| x; y |])
+      l;
+    call "closePath" [||];
+    call "fill" [||]
+  in
+  let line width l =
+    call "beginPath" [||];
+    List.iteri
+      (fun i (x, y) -> call (if i = 0 then "moveTo" else "lineTo") [| x; y |])
+      l;
+    set c "lineWidth" (num width);
+    call "stroke" [||]
+  in
+  let disc r x y =
+    call "beginPath" [||];
+    call "arc" [| x; y; r; 0.; 2. *. Float.pi |]
+  in
+  call "save" [||];
+  set c "globalCompositeOperation" (str "source-over");
+  call "clearRect" [| float x0; float y0; float cw; float ch |];
+  set c "font" (str font);
+  set_tracking c 0.;
+  set c "textBaseline" (str "alphabetic");
+  set c "textAlign" (str "center");
+  set c "direction" (str "ltr");
+  let measured t : Js.Unsafe.any =
+    Js.Unsafe.meth_call c "measureText" [| str t |]
+  in
+  let metric m k =
+    Js.float_of_number (Js.Unsafe.coerce (Js.Unsafe.get m (Js.string k)))
+  in
+  (* As measured: the image is no wider than that. *)
+  let side = S.side s *. dpr in
+  let top = float y0 +. ((float h -. side) /. 2.) in
+  let draw (t : S.t) left width =
+    let x f = left +. (f *. width) and y f = top +. (f *. side) in
+    let cx = x 0.5 and cy = y 0.5 in
+    (* In a square at the middle, whatever the width of the sign. *)
+    let q f = cx +. ((f -. 0.5) *. side) in
+    (* Round ends for the cycle routes, not to be taken for the numbers of roads. *)
+    let radius =
+      match t.ground with
+      | Cycle_number _ -> 0.5 *. side
+      | Colour _ | Hiking_number -> 0.18 *. side
+    in
+    let rounded inset =
+      let l = left +. inset
+      and tp = top +. inset
+      and w = width -. (2. *. inset)
+      and h = side -. (2. *. inset) in
+      let r = Float.max 0. (radius -. inset) in
+      call "beginPath" [||];
+      call "moveTo" [| l +. r; tp |];
+      call "arcTo" [| l +. w; tp; l +. w; tp +. h; r |];
+      call "arcTo" [| l +. w; tp +. h; l; tp +. h; r |];
+      call "arcTo" [| l; tp +. h; l; tp; r |];
+      call "arcTo" [| l; tp; l +. w; tp; r |];
+      call "closePath" [||]
+    in
+    let rect a b c d =
+      call "fillRect" [| x a; y b; (c -. a) *. width; (d -. b) *. side |]
+    in
+    let ground, edge = S.ground_colours t in
+    call "save" [||];
+    rounded 0.;
+    call "clip" [||];
+    set c "fillStyle" (str (css_colour ground));
+    call "fillRect" [| left; top; width; side |];
+    List.iter
+      (fun (colour, (shape : S.shape)) ->
+        paint colour;
+        set c "strokeStyle" (str (css_colour (S.colour colour)));
+        let thick = 0.16 *. side in
+        match shape with
+        | Bar -> rect 0. 0.33 1. 0.67
+        | Stripe -> call "fillRect" [| q 0.33; y 0.; 0.34 *. side; side |]
+        | Upper -> rect 0. 0. 1. 0.5
+        | Lower -> rect 0. 0.5 1. 1.
+        | Left -> rect 0. 0. 0.5 1.
+        | Right -> rect 0.5 0. 1. 1.
+        | Frame ->
+            let t = 0.15 *. side in
+            call "fillRect" [| left; top; width; t |];
+            call "fillRect" [| left; top +. side -. t; width; t |];
+            call "fillRect" [| left; top; t; side |];
+            call "fillRect" [| left +. width -. t; top; t; side |]
+        | Circle ->
+            disc (0.32 *. side) cx cy;
+            set c "lineWidth" (num (0.14 *. side));
+            call "stroke" [||]
+        | Dot ->
+            disc (0.34 *. side) cx cy;
+            call "fill" [||]
+        | Cross ->
+            let a = 0.14 and b = 0.13 in
+            call "fillRect"
+              [|
+                q a; y (0.5 -. b); (1. -. (2. *. a)) *. side; 2. *. b *. side;
+              |];
+            call "fillRect"
+              [|
+                q (0.5 -. b); y a; 2. *. b *. side; (1. -. (2. *. a)) *. side;
+              |]
+        | X ->
+            line thick [ (q 0.18, y 0.18); (q 0.82, y 0.82) ];
+            line thick [ (q 0.82, y 0.18); (q 0.18, y 0.82) ]
+        | Slash -> line thick [ (q 0., y 1.); (q 1., y 0.) ]
+        | Backslash -> line thick [ (q 0., y 0.); (q 1., y 1.) ]
+        | Diamond ->
+            poly
+              [
+                (q 0.5, y 0.12);
+                (q 0.88, y 0.5);
+                (q 0.5, y 0.88);
+                (q 0.12, y 0.5);
+              ]
+        | Diamond_line ->
+            line (0.12 *. side)
+              [
+                (q 0.5, y 0.15);
+                (q 0.85, y 0.5);
+                (q 0.5, y 0.85);
+                (q 0.15, y 0.5);
+                (q 0.5, y 0.15);
+                (q 0.85, y 0.5);
+              ]
+        | Triangle -> poly [ (q 0.5, y 0.14); (q 0.9, y 0.84); (q 0.1, y 0.84) ]
+        | Triangle_turned ->
+            poly [ (q 0.5, y 0.86); (q 0.9, y 0.16); (q 0.1, y 0.16) ]
+        | Triangle_line ->
+            line (0.12 *. side)
+              [
+                (q 0.5, y 0.2);
+                (q 0.84, y 0.8);
+                (q 0.16, y 0.8);
+                (q 0.5, y 0.2);
+                (q 0.84, y 0.8);
+              ]
+        | Rectangle ->
+            call "fillRect" [| q 0.2; y 0.2; 0.6 *. side; 0.6 *. side |]
+        | Rectangle_line ->
+            set c "lineWidth" (num (0.12 *. side));
+            call "strokeRect" [| q 0.22; y 0.22; 0.56 *. side; 0.56 *. side |]
+        | Corner -> poly [ (x 0., y 0.); (x 1., y 0.); (x 0., y 1.) ]
+        | Hexagon ->
+            poly
+              (List.init 6 (fun i ->
+                   let a = float i *. Float.pi /. 3. in
+                   ( cx +. (0.38 *. side *. Float.cos a),
+                     cy +. (0.38 *. side *. Float.sin a) )))
+        | Pointer ->
+            poly [ (q 0.14, y 0.14); (q 0.88, y 0.5); (q 0.14, y 0.86) ]
+        | Left_pointer ->
+            poly [ (q 0.86, y 0.14); (q 0.12, y 0.5); (q 0.86, y 0.86) ]
+        | Arrow ->
+            line thick [ (q 0.1, y 0.5); (q 0.6, y 0.5) ];
+            poly [ (q 0.5, y 0.2); (q 0.92, y 0.5); (q 0.5, y 0.8) ]
+        | Left_arrow ->
+            line thick [ (q 0.9, y 0.5); (q 0.4, y 0.5) ];
+            poly [ (q 0.5, y 0.2); (q 0.08, y 0.5); (q 0.5, y 0.8) ]
+        | Fork ->
+            line thick [ (q 0.1, y 0.5); (q 0.5, y 0.5); (q 0.9, y 0.2) ];
+            line thick [ (q 0.5, y 0.5); (q 0.9, y 0.8) ]
+        | Shell ->
+            (* Rays from a point, as the scallop of the ways of St James. *)
+            List.iter
+              (fun (a, b) ->
+                line (0.09 *. side) [ (q 0.12, y 0.5); (q a, y b) ])
+              [
+                (0.5, 0.1);
+                (0.75, 0.2);
+                (0.88, 0.36);
+                (0.92, 0.5);
+                (0.88, 0.64);
+                (0.75, 0.8);
+                (0.5, 0.9);
+              ])
+      t.shapes;
+    call "restore" [||];
+    let ew = Float.max 1. (0.8 *. dpr) in
+    rounded (ew /. 2.);
+    set c "lineWidth" (num ew);
+    set c "strokeStyle" (str (css_colour edge));
+    call "stroke" [||];
+    if not (String.equal t.text "") then begin
+      paint t.ink;
+      let m = measured t.text in
+      let asc = metric m "actualBoundingBoxAscent"
+      and desc = metric m "actualBoundingBoxDescent" in
+      let y = cy +. ((asc -. desc) /. 2.) in
+      let write name =
+        ignore
+          (Js.Unsafe.meth_call c name [| str t.text; num cx; num y |]
+            : Js.Unsafe.any)
+      in
+      (* On a shape of its own colour, cut out of it. *)
+      if List.exists (fun (n, _) -> String.equal n t.ink) t.shapes then begin
+        set c "lineWidth" (num (0.2 *. side));
+        set c "lineJoin" (str "round");
+        set c "strokeStyle" (str (css_colour ground));
+        write "strokeText"
+      end;
+      write "fillText"
+    end
+  in
+  let measure t = metric (measured t) "width" /. dpr in
+  let signs = S.signs text in
+  let total = S.total_width s measure text *. dpr in
+  ignore
+    (List.fold_left
+       (fun left t ->
+         let width = S.width s measure t *. dpr in
+         draw t left width;
+         left +. width +. (S.gap s *. dpr))
+       (float x0 +. Float.max 1. ((float w -. total) /. 2.))
+       signs);
+  call "restore" [||]
+
 let draw_text (c : Js.Unsafe.any) ~font ~halo ?(tracking = 0.) text ~x0 ~y0 ~w
     ~h ~cw ~ch =
   let call name args =
@@ -643,6 +892,9 @@ let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
   let cw, ch = clear_size t ~x0 ~y0 ~sh w in
   let tracking = s.tracking_px *. t.dpr in
   (match s.shield with
+  | Some _ when is_signs s ->
+      draw_signs t.ctx ~font:(font t cls) s ~dpr:t.dpr text ~x0 ~y0 ~w ~h ~cw
+        ~ch
   | Some sh ->
       draw_shield t.ctx ~font:(font t cls) ~tracking ~sh ~text_colour:s.colour
         ~dpr:t.dpr text ~x0 ~y0 ~w ~h ~cw ~ch
@@ -902,6 +1154,9 @@ let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
                match style with Some s -> s.tracking_px *. dpr | None -> 0.
              in
              match style with
+             | Some s when is_signs s ->
+                 draw_signs ctx ~font:(get_s fonts i) s ~dpr (get_s texts i)
+                   ~x0:0 ~y0:0 ~w ~h ~cw ~ch
              | Some ({ shield = Some sh; colour; _ } : Map_labels.style) ->
                  draw_shield ctx ~font:(get_s fonts i) ~tracking ~sh
                    ~text_colour:colour ~dpr (get_s texts i) ~x0:0 ~y0:0 ~w ~h

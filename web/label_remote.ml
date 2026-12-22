@@ -78,6 +78,8 @@ type t = {
   mutable ah : int;
   mutable theme : Map_theme.t;
   mutable theme_sent : Map_theme.t;
+  mutable routes : int;  (** Signs shown: 1, of cycle routes; 2, of hiking. *)
+  mutable routes_sent : int;
   mutable text_scale : float;
   mutable text_scale_sent : float;
   mutable pages_ok : bool;
@@ -233,6 +235,10 @@ let set_images t ~box ~inner ~ppu ~atlas_gen =
   t.atlas_gen <- atlas_gen
 
 let set_theme t theme = t.theme <- theme
+
+let set_routes t (cycling, hiking) =
+  t.routes <- ((if cycling then 1 else 0) lor if hiking then 2 else 0)
+
 let set_text_scale t k = t.text_scale <- k
 
 (* Images of texts of another size are not the page's. *)
@@ -305,6 +311,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
         || (not (Bool.equal pages_ok t.pages_ok))
         || (not (Bool.equal map_ok t.map_ok))
         || dpr <>. t.dpr || ah <> t.ah || t.theme != t.theme_sent
+        || t.routes <> t.routes_sent
         || t.text_scale <>. t.text_scale_sent
         || images_moved t
       then begin
@@ -332,6 +339,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
             ("dpr", num dpr);
             ("ah", inj ah);
             ("theme", str (Map_theme.to_string t.theme));
+            ("routes", inj t.routes);
             ("textScale", num t.text_scale);
           ]
         in
@@ -380,6 +388,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
         in
         if
           dpr <>. t.dpr || ah <> t.ah || t.theme != t.theme_sent
+          || t.routes <> t.routes_sent
           || t.text_scale <>. t.text_scale_sent
         then t.reset_gen <- t.gen + 1;
         t.key <- Some key;
@@ -389,6 +398,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
         t.dpr <- dpr;
         t.ah <- ah;
         t.theme_sent <- t.theme;
+        t.routes_sent <- t.routes;
         t.text_scale_sent <- t.text_scale;
         t.views <- t.views + 1;
         t.gen <- t.gen + 1;
@@ -609,6 +619,8 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
       ah = 0;
       theme = Map_theme.General;
       theme_sent = Map_theme.General;
+      routes = 0;
+      routes_sent = 0;
       text_scale = 1.;
       text_scale_sent = 1.;
       pages_ok = false;

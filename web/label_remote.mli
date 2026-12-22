@@ -124,6 +124,10 @@ val set_images :
 val set_text_scale : t -> float -> unit
 (** As {!Label_layer.set_text_scale}, from the next {!view} on. *)
 
+val set_routes : t -> bool * bool -> unit
+(** Whether the signs of cycle and hiking routes ({!Map_format.Route_sign}) are
+    shown: {!Map_format.Map_theme.shows_routes}. At first, neither. *)
+
 val set_theme : t -> Map_theme.t -> unit
 (** Sets the active runtime theme for label/POI zoom filtering in the worker.
 
