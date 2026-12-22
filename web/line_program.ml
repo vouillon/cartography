@@ -96,20 +96,20 @@ uniform float u_ppu;           // device pixels per Mercator metre
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
 uniform float u_half_width;    // device pixels
 uniform int u_butt;            // 1: butt caps at polyline ends; 2: wrapped closed ring (ghosts at u_first-1, u_last+1)
-uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows, 4: tunnel portals, 5: soft bridge shadow, 6: route chevrons, 7/8/9: single/double arrows or chevrons by arc length
-uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel)
+uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows, 4: tunnel portals, 5: soft bridge shadow, 7/8: single/double arrows by arc length, 9: route chevrons
+uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel); mode 9: the spacing in Mercator metres
 uniform highp sampler2D u_dist; // mode 2: (distance along the polyline, its length) per point
 uniform int u_dist_shift;      // mode 2: the texel of point i is i + u_dist_shift
 uniform int u_dist_mask;       // mode 2: the distances texture's width - 1
 uniform int u_dist_wshift;     // mode 2: and its log2
-uniform vec4 u_dash;           // mode 2: (period in device pixels, dash fraction, round, fit)
+uniform vec4 u_dash;           // mode 2: (period in device pixels, dash fraction, round, fit); mode 9: (opacity of the odd chevrons, -, -, -)
 uniform float u_offset;        // modes 0 and 2: device pixels to the left of the line (0: on it)
 uniform float u_depth;         // NDC z for depth testing against opaque fills (0.0 when depth off)
 out vec2 v_pos;                // position in the segment frame: along, across (pixels)
 flat out float v_len;          // segment length (mode 0) or arrow period (mode 1)
 flat out vec2 v_butt;          // butt flags (mode 0) or (tip, shaft half-width) (mode 1)
 flat out vec4 v_arrow;         // join bisectors (mode 0) or (u0, hh, hl, 1 / hypot(hh, hl)) (mode 1)
-flat out vec2 v_dash;          // mode 2: (pattern phase at the segment's start, period), pixels
+flat out vec2 v_dash;          // mode 2: (pattern phase at the segment's start, period), pixels; mode 9: (rank of the first chevron modulo 2, opacity of the odd ones)
 flat out float v_scale;        // mode 2: the segment's length on the line over its drawn length
 const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
 vec2 point(int i) { return texelFetch(u_points, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy; }
@@ -174,8 +174,8 @@ void main() {
   vec2 t0 = t;  // the segment's direction on the line (the joins' bisectors)
   bool at_b = (corner & 1) == 1;
   float side = (corner & 2) == 2 ? 1.0 : -1.0;
-  if (u_mode == 1 || u_mode == 3 || u_mode >= 6) {
-    bool chevron = u_mode == 6 || u_mode == 9;
+  if (u_mode == 1 || u_mode == 3 || u_mode >= 7) {
+    bool chevron = u_mode == 9;
     bool dbl = u_mode == 3 || u_mode == 8;
     float hw = u_half_width;
     float k = u_arrow.y;
@@ -186,23 +186,41 @@ void main() {
     float cl = 3.8 * k;
     float cw = min(2.4 * k, max(0.0, hw - 0.5 * k));
     float ct = 0.80 * k;
-    if (chevron) spacing = max(u_arrow.x, 36.0 * k);
     float extent = len;
     float start = 0.0, end = len;
+    float period, first, after, origin;  // origin: of the first period, along the segment
     if (u_mode >= 7) {
       // The segment containing the centre owns the entire arrow, even if
       // both ends of the arrow lie on neighbouring subdivisions.
       int j = seg + u_dist_shift;
       vec2 sl = texelFetch(u_dist, ivec2(j & u_dist_mask, j >> u_dist_wshift), 0).xy;
-      start = sl.x * u_ppu;
-      end = texelFetch(u_dist, ivec2((j+1) & u_dist_mask, (j+1) >> u_dist_wshift), 0).x * u_ppu;
-      extent = sl.y * u_ppu;
+      start = sl.x;
+      end = texelFetch(u_dist, ivec2((j+1) & u_dist_mask, (j+1) >> u_dist_wshift), 0).x;
+      extent = sl.y;
     }
-    float period = extent / max(1.0, floor(extent / spacing));
-    float first = ceil(start / max(period, 1e-6) - 0.5);
-    float after = ceil(end / max(period, 1e-6) - 0.5);
+    if (chevron) {
+      // Pinned to the ground: chevron i is i periods from the start, but at
+      // the very ends. The distances may be those of another shape of the
+      // line (Route_alignment): scale them to this segment.
+      float scale = len / max(end - start, 1e-6);
+      first = max(1.0, ceil(start / u_arrow.x));
+      after = min(ceil(end / u_arrow.x), ceil((extent - 6.0 * k / u_ppu) / u_arrow.x));
+      period = u_arrow.x * scale;
+      origin = (first * u_arrow.x - start) * scale - 0.5 * period;
+      v_dash = vec2(mod(first, 2.0), u_dash.x);
+    } else {
+      if (u_mode >= 7) {
+        start *= u_ppu;
+        end *= u_ppu;
+        extent *= u_ppu;
+      }
+      period = extent / max(1.0, floor(extent / spacing));
+      first = ceil(start / max(period, 1e-6) - 0.5);
+      after = ceil(end / max(period, 1e-6) - 0.5);
+      origin = first * period - start;
+    }
     bool hidden = chevron
-      ? cw <= 0.5 * k || extent < max(cl + 6.0 * k, 0.45 * spacing)
+      ? cw <= 0.5 * k
       : hh <= 0.0 || extent < max(L + 4.0 * k, 0.4 * spacing);
     if (hidden || after <= first || len < 1e-6) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -221,7 +239,7 @@ void main() {
     if (u_mode >= 7) {
       float margin = (chevron ? cl + ct : 0.5 * L) + 1.0;
       x = at_b ? (after - first - 0.5) * period + margin : 0.5 * period - margin;
-      p = pa + t * (first * period - start + x);
+      p = pa + t * (origin + x);
     }
     p += n * (side * ry);
     v_pos = vec2(x, side * ry);
@@ -409,8 +427,9 @@ void main() {
     o_colour = col * alpha;
     return;
   }
-  if (u_mode == 6 || u_mode == 9) {
-    float u = v_pos.x - (floor(v_pos.x / v_len) + 0.5) * v_len;
+  if (u_mode == 9) {
+    float i = floor(v_pos.x / v_len);
+    float u = v_pos.x - (i + 0.5) * v_len;
     float v = abs(v_pos.y);
     float cl = v_arrow.x, cw = v_arrow.y, ct = v_arrow.z;
     vec2 a_pt = vec2(-0.30 * cl, cw);
@@ -420,6 +439,7 @@ void main() {
     float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
     float d = length(pa - ba * h);
     float alpha = clamp(ct + 0.5 - d, 0.0, 1.0);
+    if (mod(v_dash.x + i, 2.0) > 0.5) alpha *= v_dash.y;
     if (alpha <= 0.0) discard;
     o_colour = u_colour * alpha;
     return;
@@ -778,6 +798,15 @@ let set_centre t x y =
 
 type dash = { period : float; fraction : float; round : bool; fit : bool }
 
+(* The distance on the ground between two chevrons, a power of two so that those of a
+   level are the even ones of the level below: zooming never moves them, the odd ones
+   fade in or out when half as many (or twice as many) are closer to [spacing]. *)
+let chevron_step ~spacing ~ppu =
+  let l = Float.log2 (spacing /. ppu) in
+  let level = Float.floor l in
+  let f = Float.max 0. (Float.min 1. ((l -. level -. 0.4) /. 0.2)) in
+  (Float.pow 2. level, 1. -. (f *. f *. (3. -. (2. *. f))))
+
 let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
     ?arrow_shift ?chevrons ?portals ?bridge_shadow ?dash ?(offset = 0.)
     ?(depth = 0.) t ~first ~count ~colour ~half_width =
@@ -901,16 +930,19 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
       in
       (match (chevrons, bridge_shadow, portals, arrows, dash) with
       | Some (spacing, dpr), _, _, _, _ ->
-          let mode =
-            match arrow_shift with
-            | None -> 6
-            | Some shift ->
-                set_distances shift;
-                9
-          in
-          if t.last_mode <> mode then begin
-            gl##uniform1i t.mode mode;
-            t.last_mode <- mode
+          set_distances (Option.value ~default:0 arrow_shift);
+          if t.last_mode <> 9 then begin
+            gl##uniform1i t.mode 9;
+            t.last_mode <- 9
+          end;
+          let spacing, odd = chevron_step ~spacing ~ppu:t.cur_ppu in
+          if odd <>. t.last_dash_p then begin
+            gl##uniform4f t.dash (Js.float odd) (Js.float 0.) (Js.float 0.)
+              (Js.float 0.);
+            t.last_dash_p <- odd;
+            t.last_dash_f <- 0.;
+            t.last_dash_r <- 0.;
+            t.last_dash_fit <- 0.
           end;
           if spacing <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
             gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr);

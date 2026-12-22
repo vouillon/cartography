@@ -68,16 +68,15 @@ let set_points t l view ~points =
     Line_program.upload gl ~width:l.width view points
   end
 
-let upload_route t l xy distances =
-  let n = xy##.length / 2 in
+(* [xy] may be a larger buffer than the [n] points in use. *)
+let upload_route t l xy distances ~points:n =
   set_points t l xy ~points:n;
   (match l.distances with
   | Some tex -> t.gl##bindTexture t.gl##._TEXTURE_2D_ tex
   | None ->
       l.distances <-
         Some (Line_program.storage t.gl ~width:l.width ~capacity:l.capacity));
-  Line_program.upload t.gl ~width:l.width distances n;
-  n
+  Line_program.upload t.gl ~width:l.width distances n
 
 let set_track t l view ~points =
   let n = 2 * points in
@@ -85,7 +84,7 @@ let set_track t l view ~points =
   let ba a = Bigarray.array1_of_genarray (Typed_array.to_genarray a) in
   Dash.arc_lengths (ba view) ~first:0 ~count:points (ba out) ~pos:0;
   l.alignment <- None;
-  ignore (upload_route t l view out : int)
+  upload_route t l view out ~points
 
 let set_route t l view ~points ~smooth ~on_align =
   l.on_align <- on_align;
@@ -97,14 +96,14 @@ let set_route t l view ~points ~smooth ~on_align =
   in
   match result with
   | None ->
-      Option.iter (fun tex -> t.gl##deleteTexture tex) l.distances;
-      l.distances <- None;
-      set_points t l view ~points;
+      set_track t l view ~points;
       points
   | Some (xy, distances) ->
       let ba a = Bigarray.array1_of_genarray (Typed_array.to_genarray a) in
       l.alignment <- Route_alignment.create (ba view) ~points (ba xy);
-      upload_route t l xy distances
+      let points = xy##.length / 2 in
+      upload_route t l xy distances ~points;
+      points
 
 let set_batches l b =
   if List.is_empty b then l.alignment <- None;
@@ -126,14 +125,10 @@ let align t iter_chunks =
               if Route_alignment.add_chunk a ~index ~origin_x ~origin_y roads
               then changed := true);
           if !changed then begin
-            let xy = Route_alignment.polyline a in
-            let len = Bigarray.Array1.dim xy in
-            let dist =
-              Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout len
-            in
-            Dash.arc_lengths xy ~first:0 ~count:(len / 2) dist ~pos:0;
+            let xy, dist = Route_alignment.polyline a in
             let view = Gl.typed_array Typed_array.Float32 in
-            let count = upload_route t l (view xy) (view dist) in
+            let count = Bigarray.Array1.dim xy / 2 in
+            upload_route t l (view xy) (view dist) ~points:count;
             l.batches <- List.map (fun b -> { b with count }) l.batches;
             l.on_align ()
           end)
@@ -162,16 +157,14 @@ let draw t lp ~cx ~cy ~ppu ~w ~h ~dpr =
                 Line_program.draw lp ~bridge_shadow:(spread *. dpr)
                   ~first:b.first ~count:b.count ~colour:b.colour ~half_width:hw
             | Chevrons spacing ->
-                let arrow_shift =
-                  Option.map
-                    (fun texture ->
-                      Line_program.bind_distances lp ~texture ~width:l.width;
-                      0)
-                    l.distances
-                in
-                Line_program.draw lp ?arrow_shift
-                  ~chevrons:(spacing *. dpr, dpr)
-                  ~first:b.first ~count:b.count ~colour:b.colour ~half_width:hw);
+                Option.iter
+                  (fun texture ->
+                    Line_program.bind_distances lp ~texture ~width:l.width;
+                    Line_program.draw lp
+                      ~chevrons:(spacing *. dpr, dpr)
+                      ~first:b.first ~count:b.count ~colour:b.colour
+                      ~half_width:hw)
+                  l.distances);
             incr calls;
             segments := !segments + b.count - 1
           end)

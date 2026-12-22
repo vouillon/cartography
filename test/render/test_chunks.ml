@@ -5313,7 +5313,7 @@ let test_route_alignment () =
     A.add_chunk t ~index ~origin_x:100. ~origin_y:20. [ r ]
   in
   let path t expected =
-    let p = A.polyline t in
+    let p, _ = A.polyline t in
     Bigarray.Array1.dim p = Array.length expected
     && Array.for_all2
          (fun a b -> Float.abs (a -. b) <= 1e-4)
@@ -5333,6 +5333,13 @@ let test_route_alignment () =
     (not (match_chunk t 1 first) && match_chunk t 2 next && A.matched t = 2
      && path t [| 102.; 20.4; 105.; 21.; 110.; 20.; 115.; 19.; 118.; 19.6 |]
      && A.endpoint t 1 = Some (118., 19.6)) "";
+  check "route: distances of the planner line kept on the matched one"
+    (let _, d = A.polyline t in
+     let at i = d.{2 * i} and near a b = Float.abs (a -. b) < 1e-3 in
+     (* 102, 105 (halfway of the curve), 110.03, 115, 118 on the planner line *)
+     near (at 0) 0. && at 1 > 0. && at 1 < at 2
+     && near (at 2) 8.03 && at 2 < at 3 && at 3 < at 4 && near (at 4) 16.
+     && List.for_all (fun i -> near d.{(2 * i) + 1} 16.) [ 0; 1; 2; 3; 4 ]) "";
   let two = f32 [| 108.; 20.; 102.; 20. |] in
   let u = Option.get (A.create two ~points:2 two) in
   check "route: both ends inside a single span"

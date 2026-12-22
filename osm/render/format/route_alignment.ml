@@ -40,6 +40,7 @@ let roads points ~source_first ~source_count ~first ~count =
 type t = {
   source : Map_pack.float32s;
   fallback : roads;
+  lengths : Map_pack.float32s;  (** {!Dash.arc_lengths} of the fallback. *)
   starts : int list Table.t;
   seen : unit Table.t;
   replacements : float array option array;
@@ -59,6 +60,9 @@ let create source ~points xy =
     let xy = copy xy 0 (Array1.dim xy / 2) in
     Option.map
       (fun vertices ->
+        let n = Array1.dim xy / 2 in
+        let lengths = Array1.create float32 c_layout (2 * n) in
+        Dash.arc_lengths xy ~first:0 ~count:n lengths ~pos:0;
         let starts = Table.create points in
         for i = 1 to points - 2 do
           let x = source.{2 * i} and y = source.{(2 * i) + 1} in
@@ -73,6 +77,7 @@ let create source ~points xy =
         {
           source;
           fallback = { xy; vertices };
+          lengths;
           starts;
           seen = Table.create 8;
           replacements = Array.make (points - 1) None;
@@ -225,6 +230,12 @@ let polyline t =
         | None -> at (i + 1) - at i)
     t.replacements;
   let dst = Array1.create float32 c_layout (2 * !n) and pos = ref 0 in
+  let dist = Array1.create float32 c_layout (2 * !n) in
+  let total = t.lengths.{1} in
+  let set_dist p s =
+    dist.{p} <- s;
+    dist.{p + 1} <- total
+  in
   Array.iteri
     (fun i span ->
       match span with
@@ -232,13 +243,30 @@ let polyline t =
           (* Replace the shared endpoint too, including when the preceding
            span used its fallback. Never append a connector across a turn. *)
           Array.iteri (fun k x -> dst.{!pos + k} <- x) a;
+          let s0 = t.lengths.{2 * at i} and s1 = t.lengths.{2 * at (i + 1)} in
+          let m = Array.length a / 2 in
+          let along = Array.make m 0. in
+          for k = 1 to m - 1 do
+            along.(k) <-
+              along.(k - 1)
+              +. Float.hypot
+                   (a.(2 * k) -. a.((2 * k) - 2))
+                   (a.((2 * k) + 1) -. a.((2 * k) - 1))
+          done;
+          let len = along.(m - 1) in
+          Array.iteri
+            (fun k u ->
+              let f = if len >. 0. then u /. len else 0. in
+              set_dist (!pos + (2 * k)) (s0 +. (f *. (s1 -. s0))))
+            along;
           pos := !pos + Array.length a - 2
       | None ->
           let a = at i and b = at (i + 1) in
           let start = if i = 0 then 0 else 2 in
           for k = start to (2 * (b - a)) + 1 do
-            dst.{!pos + k} <- xy.{(2 * a) + k}
+            dst.{!pos + k} <- xy.{(2 * a) + k};
+            dist.{!pos + k} <- t.lengths.{(2 * a) + k}
           done;
           pos := !pos + (2 * (b - a)))
     t.replacements;
-  dst
+  (dst, dist)

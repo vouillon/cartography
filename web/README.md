@@ -97,8 +97,11 @@ segment to road and path vertices in either direction, allowing 12 cm per
 coordinate in Mercator space for map rounding. Matching segments use the
 displayed curves. Markers partway along a segment follow its curve too.
 Unmatched segments retain the planner line, for example when a chunk boundary
-cuts an edge or the map and routing extracts differ. The viewer recomputes
-chevron positions on the resulting display line. Snapping, routing, elevation
+cuts an edge or the map and routing extracts differ. Chevrons are
+pinned to the ground: they stand at multiples of a power of two (in Mercator
+metres) along the planner line, and keep these distances when segments are
+matched. Zooming never moves them: every other one fades out when they get
+too close, or in when there is room, for 50 to 100 pixels between two. Snapping, routing, elevation
 and distance calculations keep the original geometry. The chunk cache budget
 includes the retained road points. This works with older format 3 maps too.
 

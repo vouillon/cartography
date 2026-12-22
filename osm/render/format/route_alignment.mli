@@ -29,5 +29,8 @@ val matched : t -> int
 val endpoint : t -> int -> (float * float) option
 (** Displayed marker coordinate, if the adjacent segment was matched. *)
 
-val polyline : t -> Map_pack.float32s
-(** A continuous line in the original route frame and direction. *)
+val polyline : t -> Map_pack.float32s * Map_pack.float32s
+(** A continuous line in the original route frame and direction, and its
+    distances as {!Dash.arc_lengths} gives them, but measured on the fallback: a
+    place on the route keeps its distance when segments are matched, so that
+    what is drawn along the line does not move. *)
