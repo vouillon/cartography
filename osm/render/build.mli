@@ -46,11 +46,14 @@ type route_sign = {
 val sign_of_tags : (string * string) list -> route_sign option
 (** The sign of a route relation: the waymark of a hiking route ([osmc:symbol]),
     else its [ref]; the [ref] of a cycle route, else its waymark. [None] when it
-    is not a route of {!route_flags}, or has neither. *)
+    is not a route of {!route_flags} (or a [superroute] of them), or has
+    neither. *)
 
 val route_signs : tables -> int -> route_sign list
 (** [route_signs t way_id]: the signs of the marked routes covering a way, by
-    rank, each once; several routes may have the same sign. *)
+    rank, each once; several routes may have the same sign. A section of a long
+    route has the number and the name of the route, and the signs of all the
+    routes it is part of. *)
 
 (** {1 The queries} *)
 

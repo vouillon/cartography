@@ -1122,23 +1122,32 @@ let attempt r i =
               iter_prior !l
           | None -> ())
       | None -> ());
-      if not (single && !placed) then
-        begin if single then
+      if not (single && !placed) then begin
+        let at s =
           try_line_anchor r i c g n ppu total half_w hh single has_repeat
-            same_bucket placed mid
-        else begin
+            same_bucket placed s
+        in
+        (* The signs of a route (the labels with a note) are placed after the names,
+             often at the same places of the path: beside them, then. *)
+        let at =
+          if String.equal c.note "" then at
+          else
+            let shift = Float.min total c.repeat /. 4. in
+            fun s ->
+              let before = r.out in
+              at s;
+              if r.out == before then at (s -. shift);
+              if r.out == before then at (s +. shift)
+        in
+        at mid;
+        if not single then
           let k = int_of_float (Float.floor ((mid -. half_w) /. c.repeat)) in
-          try_line_anchor r i c g n ppu total half_w hh single has_repeat
-            same_bucket placed mid;
           for j = 1 to k do
             let off = float j *. c.repeat in
-            try_line_anchor r i c g n ppu total half_w hh single has_repeat
-              same_bucket placed (mid -. off);
-            try_line_anchor r i c g n ppu total half_w hh single has_repeat
-              same_bucket placed (mid +. off)
+            at (mid -. off);
+            at (mid +. off)
           done
-        end
-        end
+      end
     end;
     built_geom
   end

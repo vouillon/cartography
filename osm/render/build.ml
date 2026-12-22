@@ -127,7 +127,7 @@ let sign_of_tags tags =
   let cycle = is "route" "bicycle" || is "route" "mtb" in
   if
     not
-      (is "type" "route"
+      ((is "type" "route" || is "type" "superroute")
       && (cycle || is "route" "hiking" || is "route" "foot")
       && not (is "state" "proposed"))
   then None
@@ -155,6 +155,65 @@ let sign_of_tags tags =
         in
         { cycle; rank = S.rank network; sign = S.to_string s; name })
       sign
+
+(* Whether two texts of signs are the same number: "GR 1" is also written "1". *)
+let same_number a b =
+  let squeeze s = String.concat "" (String.split_on_char ' ' s) in
+  let a = squeeze a and b = squeeze b in
+  let short, long =
+    if String.length a <= String.length b then (a, b) else (b, a)
+  in
+  let digit c = Char.compare c '0' >= 0 && Char.compare c '9' <= 0 in
+  let n = String.length short and m = String.length long in
+  n > 0
+  && (String.equal short long
+     || String.for_all digit short
+        && String.ends_with ~suffix:short long
+        && not (digit long.[m - n - 1]))
+
+(* A long route is mapped in sections, members of a relation with its number and name.
+   The one sign of the section [c] and of the route [p] it is part of, or [None] when
+   they are two (a GR path that a European path follows). *)
+let join_parent c p =
+  let module S = Route_sign in
+  match (S.of_string c.sign, S.of_string p.sign) with
+  | Some cs, Some ps when Bool.equal c.cycle p.cycle -> (
+      let whole sign =
+        let name = if String.equal p.name "" then c.name else p.name in
+        Some { p with rank = Int.min c.rank p.rank; sign; name }
+      in
+      let blank (s : S.t) = String.equal s.text "" in
+      let mark s = S.to_string { s with S.text = "" } in
+      let same_text = same_number cs.text ps.text in
+      match (cs.ground, ps.ground) with
+      | Cycle_number _, Cycle_number _ | Hiking_number, Hiking_number ->
+          if same_text then whole p.sign else None
+      | Colour _, Colour _ when String.equal (mark cs) (mark ps) ->
+          if blank ps && not (blank cs) then Some c
+          else if blank cs || same_text then whole p.sign
+          else None
+      (* The waymark is on the section only. *)
+      | Colour _, Hiking_number when c.rank = p.rank ->
+          if blank cs then
+            whole (S.to_string { cs with text = ps.text; ink = "black" })
+          else if same_text then whole c.sign
+          else None
+      | Hiking_number, Colour _ when same_text -> whole p.sign
+      | _ -> None)
+  | _ -> None
+
+(* The signs along a section: its own, and those of the routes it is part of, nearest
+   first. *)
+let with_parents own parents =
+  List.fold_left
+    (fun acc p ->
+      let rec go = function
+        | [] -> [ p ]
+        | c :: l -> (
+            match join_parent c p with Some s -> s :: l | None -> c :: go l)
+      in
+      go acc)
+    (Option.to_list own) parents
 
 let compute_route_signs db =
   let module RT = Osm_base.Rel_tags in
@@ -197,18 +256,19 @@ let compute_route_signs db =
               Int_tbl.replace tags r
                 ((k, v) :: Option.value (Int_tbl.find_opt tags r) ~default:[])
         done);
-    let routes = Int_tbl.create 1024 in
-    let signs = ref [] and n = ref 0 in
-    Int_tbl.iter
-      (fun r tags ->
-        match sign_of_tags tags with
-        | None -> ()
-        | Some s ->
-            Int_tbl.replace routes r !n;
-            signs := s :: !signs;
-            incr n)
-      tags;
-    if !n > 0 then
+    let find l k =
+      List.find_map
+        (fun (k', v) -> if String.equal k k' then Some v else None)
+        l
+    in
+    (* 0: a cycle route, 1: a hiking route; its parents must be of the same kind. *)
+    let kind tags =
+      match find tags "route" with
+      | Some ("bicycle" | "mtb") -> 0
+      | Some ("hiking" | "foot") -> 1
+      | _ -> 2
+    in
+    let members member_type f =
       Q.scan (RM.table db)
       |> Q.select [ RM.rel; RM.member_type; RM.member ]
       |> Q.iter_batches (fun b ->
@@ -217,20 +277,75 @@ let compute_route_signs db =
             Slice.String_codes.of_slice (Batch.column b RM.member_type)
           in
           let mem_c = Slice.Int.of_slice (Batch.column b RM.member) in
-          let v_way = Slice.String_codes.find_code mt_c "way" in
-          if v_way >= 0 then
+          let code = Slice.String_codes.find_code mt_c member_type in
+          if code >= 0 then
             for i = 0 to Batch.length b - 1 do
-              if Slice.String_codes.code mt_c i = v_way then
-                match Int_tbl.find_opt routes (Slice.Int.get rel_c i) with
-                | None -> ()
-                | Some s ->
-                    let w = Slice.Int.get mem_c i in
-                    let l =
-                      Option.value (Int_tbl.find_opt ways w) ~default:[]
-                    in
-                    if not (List.exists (Int.equal s) l) then
-                      Int_tbl.replace ways w (s :: l)
-            done);
+              if Slice.String_codes.code mt_c i = code then
+                f (Slice.Int.get rel_c i) (Slice.Int.get mem_c i)
+            done)
+    in
+    let add tbl k x =
+      let l = Option.value (Int_tbl.find_opt tbl k) ~default:[] in
+      if not (List.exists (Int.equal x) l) then Int_tbl.replace tbl k (x :: l)
+    in
+    let parents = Int_tbl.create 1024 in
+    members "relation" (fun r m ->
+        match (Int_tbl.find_opt tags r, Int_tbl.find_opt tags m) with
+        | Some tr, Some tm when kind tr < 2 && kind tr = kind tm ->
+            add parents m r
+        | _ -> ());
+    (* Nearest first, each once: a relation may be its own ancestor. *)
+    let ancestors r =
+      let rec go seen = function
+        | [] -> List.rev seen
+        | level ->
+            let seen, next =
+              List.fold_left
+                (fun acc r ->
+                  List.fold_left
+                    (fun (seen, next) p ->
+                      if p = r || List.exists (Int.equal p) seen then
+                        (seen, next)
+                      else (p :: seen, p :: next))
+                    acc
+                    (List.sort Int.compare
+                       (Option.value (Int_tbl.find_opt parents r) ~default:[])))
+                (seen, []) level
+            in
+            go seen (List.rev next)
+      in
+      List.filter (fun p -> p <> r) (go [] [ r ])
+    in
+    let routes = Int_tbl.create 1024 in
+    let signs = ref [] and n = ref 0 in
+    Int_tbl.iter
+      (fun r tags' ->
+        if kind tags' < 2 then
+          let sign r = Option.bind (Int_tbl.find_opt tags r) sign_of_tags in
+          (* Nothing of a route only proposed, whatever it is part of. *)
+          if
+            not
+              (Option.equal String.equal (find tags' "state") (Some "proposed"))
+          then
+            match
+              with_parents (sign_of_tags tags')
+                (List.filter_map sign (ancestors r))
+            with
+            | [] -> ()
+            | l ->
+                Int_tbl.replace routes r
+                  (List.map
+                     (fun s ->
+                       signs := s :: !signs;
+                       incr n;
+                       !n - 1)
+                     l))
+      tags;
+    if !n > 0 then
+      members "way" (fun r w ->
+          match Int_tbl.find_opt routes r with
+          | None -> ()
+          | Some l -> List.iter (add ways w) l);
     (Array.of_list (List.rev !signs), ways)
   end
 

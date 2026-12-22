@@ -270,6 +270,9 @@ let test_route_signs db =
   let hiking ?(more = []) network =
     [ ("network", network); ("route", "hiking"); ("type", "route") ] @ more
   in
+  let super route network more =
+    [ ("network", network); ("route", route); ("type", "superroute") ] @ more
+  in
   let rels =
     [
       ( 1,
@@ -302,6 +305,57 @@ let test_route_signs db =
       ( 7,
         hiking "nwn"
           ~more:[ ("osmc:symbol", "::red_bar"); ("state", "proposed") ] );
+      (* Sections of longer routes: the GR 1 in Fontainebleau, part of the E3, itself
+         part of a longer one (and, by mistake, of its own part). *)
+      ( 20,
+        hiking "nwn"
+          ~more:
+            [
+              ("osmc:symbol", "red::white_upper:red_lower");
+              ("from", "Franchard");
+              ("to", "Chartrettes");
+            ] );
+      ( 21,
+        super "hiking" "nwn"
+          [
+            ("osmc:symbol", "red::white_upper:red_lower:1:black");
+            ("ref", "GR 1");
+            ("name", "Tour");
+          ] );
+      ( 22,
+        super "hiking" "iwn"
+          [
+            ("osmc:symbol", "blue:blue::E3:yellow");
+            ("ref", "E3");
+            ("name", "France");
+          ] );
+      ( 23,
+        super "hiking" "iwn"
+          [
+            ("osmc:symbol", "blue:blue::E3:yellow");
+            ("ref", "E3");
+            ("name", "Europe");
+          ] );
+      (* Without a sign of its own; proposed. *)
+      (24, hiking "nwn");
+      (25, hiking "nwn" ~more:[ ("state", "proposed") ]);
+      (* The waymark on the section, the number on the route. *)
+      (26, hiking "nwn" ~more:[ ("osmc:symbol", "red::white_upper:red_lower") ]);
+      (27, super "hiking" "nwn" [ ("ref", "GR 7"); ("name", "Vosges") ]);
+      (* Another number: two routes. *)
+      ( 28,
+        hiking "nwn"
+          ~more:[ ("osmc:symbol", "red::white_upper:red_lower:11:black") ] );
+      (* Cycle routes; a hiking route with a cycle route as member. *)
+      ( 29,
+        [
+          ("network", "ncn");
+          ("ref", "EV3");
+          ("name", "Section");
+          ("route", "bicycle");
+          ("type", "route");
+        ] );
+      (30, super "bicycle" "icn" [ ("ref", "EV3"); ("name", "Pilgrims") ]);
     ]
   in
   let tags =
@@ -309,6 +363,15 @@ let test_route_signs db =
   in
   let members =
     [ (1, 10); (2, 10); (3, 10); (4, 10); (5, 10); (6, 11); (7, 11); (1, 12) ]
+    @ [ (20, 20); (24, 24); (25, 25); (26, 26); (28, 28); (29, 29) ]
+  in
+  let sections =
+    [ (21, 20); (22, 20); (23, 22); (22, 23) ]
+    @ [ (21, 24); (21, 25); (27, 26); (21, 28); (30, 29); (21, 29) ]
+  in
+  let members =
+    List.map (fun (r, w) -> (r, "way", w)) members
+    @ List.map (fun (r, m) -> (r, "relation", m)) sections
   in
   Db.materialize db RT.path
     (Q.scan
@@ -322,10 +385,10 @@ let test_route_signs db =
     (Q.scan
        (build RM.def members
           [
-            col RM.rel fst;
-            col RM.seq snd;
-            col RM.member_type (fun _ -> "way");
-            col RM.member snd;
+            col RM.rel (fun (r, _, _) -> r);
+            col RM.seq (fun (_, _, m) -> m);
+            col RM.member_type (fun (_, t, _) -> t);
+            col RM.member (fun (_, _, m) -> m);
             col RM.role (fun _ -> "");
           ]));
   let t = tables () in
@@ -355,7 +418,20 @@ let test_route_signs db =
   check "route signs: no link of a node network, nothing proposed"
     (of_way 11 = []);
   check "route signs: one route, none"
-    (of_way 12 = [ (false, 3, "white:yellow_bar", "Lake") ] && of_way 13 = [])
+    (of_way 12 = [ (false, 3, "white:yellow_bar", "Lake") ] && of_way 13 = []);
+  let gr n = "white:white_upper:red_lower:=" ^ n in
+  let gr1 = (false, 1, gr "1", "GR 1 · Tour") in
+  check
+    "route signs: a section has those of the routes it is part of, each once"
+    (of_way 20 = [ (false, 0, "blue:=E3:~yellow", "E3 · Europe"); gr1 ]);
+  check "route signs: a section without a sign; proposed"
+    (of_way 24 = [ gr1 ] && of_way 25 = []);
+  check "route signs: the waymark of the section with the number of the route"
+    (of_way 26 = [ (false, 1, gr "GR 7", "GR 7 · Vosges") ]);
+  check "route signs: another number"
+    (of_way 28 = [ gr1; (false, 1, gr "11", "") ]);
+  check "route signs: cycle routes, not as hiking ones"
+    (of_way 29 = [ (true, 0, "#i:=EV3", "EV3 · Pilgrims") ])
 
 let () =
   test_places ();

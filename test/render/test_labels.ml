@@ -1932,6 +1932,40 @@ let test_primitives () =
          (fun (q : P.placed) -> (not q.reversed) && List.length q.boxes = 1)
          ps)
     "";
+  (* The signs of a route (with a note) go beside a name that has their place, on a short
+     path and on a long one; a road's ref does not. *)
+  let beside len =
+    let name =
+      cand ~id:3 ~cls:1 ~line:true ~width:60. ~height:12. ~text:"Path"
+        [ (len /. 2.) -. 40.; (len /. 2.) +. 40. ]
+        [ 0.; 0. ]
+    and sign =
+      {
+        (cand ~id:4 ~cls:11 ~line:true ~shield:true ~width:20. ~height:18.
+           ~repeat:260. ~text:"white" [ 0.; len ] [ 0.; 0. ])
+        with
+        note = "\t1GR 1";
+      }
+    in
+    let signs c =
+      Array.to_list (P.place ~ppu [| name; c |])
+      |> List.filter (fun (q : P.placed) -> q.cand = 1)
+    in
+    (signs sign, signs { sign with note = "" })
+  in
+  let short, short_ref = beside 300. and long, _ = beside 560. in
+  let xs =
+    List.sort Float.compare (List.map (fun (q : P.placed) -> q.x) long)
+  in
+  check "signs of a route placed beside the name of its path"
+    (List.length short = 1
+    && List.is_empty short_ref
+    && List.length xs >= 1
+    && fst
+         (List.fold_left
+            (fun (ok, prev) x -> (ok && x -. prev >= 260., x))
+            (true, neg_infinity) xs))
+    "";
   let parallel =
     cand ~id:2 ~cls:10 ~line:true ~shield:true ~width:34. ~height:18.
       ~repeat:280. ~text:"A 6" [ 0.; 500. ] [ 25.; 25. ]
