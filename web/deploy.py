@@ -89,9 +89,9 @@ def build_list(files):
     return json.dumps({"id": ident, "files": shas}, indent=1).encode()
 
 
-def brotli(body):
+def brotli(body, mode="--quality=11"):
     """Cloudflare would compress faster but less: a fifth more bytes."""
-    return subprocess.run(["brotli", "-q", "11", "-c"], input=body, check=True,
+    return subprocess.run(["brotli", mode, "-c"], input=body, check=True,
                           stdout=subprocess.PIPE).stdout
 
 
@@ -103,11 +103,17 @@ def verify(url, plan, wait=330):
     while True:
         stale = []
         for item in left:
+            # As browsers ask: Cloudflare would keep the file uncompressed for a client
+            # that does not know Brotli, and compress it less for the next ones.
             req = urllib.request.Request(f"{url}/{item[0]}",
-                                         headers={"User-Agent": "osm-ng-deploy"})
+                                         headers={"User-Agent": "osm-ng-deploy",
+                                                  "Accept-Encoding": "br"})
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
-                    if resp.read() != item[1]:
+                    got = resp.read()
+                    if resp.headers.get("Content-Encoding") == "br":
+                        got = brotli(got, "-d")
+                    if got != item[1]:
                         stale.append(item)
             except OSError as e:
                 print(f"  {item[0]}: {e}")
