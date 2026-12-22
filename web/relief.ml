@@ -98,15 +98,15 @@ vec3 detailWeight(vec2 pos) {
   return vec3(outer.x*gap.x, outer.yz*gap.x + gap.yz*outer.x);
 }
 
-vec4 shade(vec3 n, float elevation) {
+vec4 shade(vec3 n, float elevation, out float lightDelta) {
   // SW, W, NW and N, weighted by the squared slope in each direction.
   vec4 d = vec4(-0.707107*(n.x+n.y), -n.x, 0.707107*(n.y-n.x), n.y);
   vec4 w = d*d * vec4(0.85, 1., 1.15, 1.) + 1e-6;
   const float alt = 0.65;
   vec4 light = clamp(d*cos(alt) + n.z*sin(alt), 0., 1.);
-  float delta = dot(light, w)/dot(w, vec4(1.)) - sin(alt);
-  float lit = 0.34 * max(0., delta/(1.-sin(alt)));
-  float dark = 0.45 * max(0., -delta/sin(alt));
+  lightDelta = dot(light, w)/dot(w, vec4(1.)) - sin(alt);
+  float lit = 0.34 * max(0., lightDelta/(1.-sin(alt)));
+  float dark = 0.45 * max(0., -lightDelta/sin(alt));
   vec3 shadow = vec3(0.16, 0.20, 0.29);
   vec3 sun = vec3(1., 0.98, 0.89);
   float contrast = u_style.w;
@@ -119,6 +119,7 @@ vec4 shade(vec3 n, float elevation) {
     lit *= 1. + 0.20 * high;
   } else {
     contrast = 1.;
+    lightDelta = 0.; // Original lighting uses flat contour ink.
   }
   vec4 relief = vec4(lit*sun + dark*shadow, lit+dark);
   float cliff = 0.22 * smoothstep(0.08, 0.72, 1.-n.z);
@@ -178,7 +179,8 @@ void main() {
   vec2 slope = rawSlope * u_style.x;
   // Only shading needs absolute elevation. Keep the relative height for contours.
   float elevation = u_height.x + h0*u_height.y + h.x;
-  colour = shade(normalize(vec3(-slope.x, slope.y, 1.)), elevation);
+  float lightDelta;
+  colour = shade(normalize(vec3(-slope.x, slope.y, 1.)), elevation, lightDelta);
   if (u_style.y > 0.) {
     float worldSlope = length(rawSlope);
     if (worldSlope > 0.005) {
@@ -189,7 +191,9 @@ void main() {
       float minor = line(h0, h.x, grad, worldSlope,    u_style.y, u_phase.x, u_stepSplit.xy, 0.80, vec2(1./8., 1./4.));
       float a = major*0.44 + (1.-major)*minor*0.28;
       if (u_hasGaps != 0 && a > 0.) a *= inkMask();
-      colour = vec4(vec3(0.54, 0.34, 0.18)*a, a) + (1.-a)*colour;
+      // Follow the hillshade's light without changing line coverage or gaps.
+      vec3 ink = vec3(0.54, 0.34, 0.18) * (1. + 0.42 * lightDelta);
+      colour = vec4(ink*a, a) + (1.-a)*colour;
     }
   }
 }

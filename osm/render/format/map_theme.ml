@@ -475,9 +475,26 @@ let layer_colour theme cls (l : Map_manifest.layer) ~zoom =
       | _ -> l.paint.colour)
   | _ -> l.paint.colour
 
-let label_colours theme _style_name ~(colour : colour) ~(halo : colour) =
+(* Tint the standard white halo only. Keep the pack's opacity and any
+   purpose-made halo, including the one used for contour numbers. *)
+let paper_halo name (halo : colour) =
+  if halo.r <>. 1. || halo.g <>. 1. || halo.b <>. 1. || halo.a <=. 0. then halo
+  else
+    match name with
+    | "ocean" | "sea" | "bay" | "water" | "river" | "stream" | "glacier" ->
+        hex ~a:halo.a 0xdff4fa
+    | "park" | "protected_area" -> hex ~a:halo.a 0xe9f6e1
+    | "city" | "town" | "village" | "suburb" | "hamlet" | "neighbourhood"
+    | "locality" ->
+        hex ~a:halo.a 0xfff7e6
+    | "road_major" | "road_primary" | "road_secondary" | "road_tertiary"
+    | "road_minor" | "road_track" | "road_path" ->
+        hex ~a:halo.a 0xf8f5ef
+    | _ -> halo
+
+let label_colours theme style_name ~(colour : colour) ~(halo : colour) =
   match theme with
-  | General | Outdoor | Cycling -> (colour, halo)
+  | General | Outdoor | Cycling -> (colour, paper_halo style_name halo)
   | Dark ->
       (* Lift dark text/icon inks for crisp contrast on dark basemaps while preserving
          hue (blue water/transit, green parks, red health, amber food, purple admin). *)

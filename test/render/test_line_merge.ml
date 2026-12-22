@@ -817,6 +817,37 @@ let test_classifier () =
   check "Map_theme preserves dash/offset masks"
     (check_theme T.General && check_theme T.Outdoor && check_theme T.Cycling)
     "";
+  let ink : Map_format.Map_pack.colour =
+    { r = 0.2; g = 0.2; b = 0.2; a = 1. }
+  in
+  let white : Map_format.Map_pack.colour =
+    { r = 1.; g = 1.; b = 1.; a = 0.75 }
+  in
+  let colours th name halo = T.label_colours th name ~colour:ink ~halo in
+  check "Map_theme tints white halos by class without changing ink or opacity"
+    (List.for_all
+       (fun th ->
+         let halo name = snd (colours th name white) in
+         let water = halo "river"
+         and green = halo "park"
+         and ivory = halo "village"
+         and grey = halo "road_minor" in
+         water.b > water.g && water.g > water.r && green.g > green.r
+         && green.g > green.b && ivory.r > ivory.g && ivory.g > ivory.b
+         && grey.r < ivory.r && grey.r > grey.b
+         && List.for_all
+              (fun name ->
+                let fg, bg = colours th name white in
+                fg = ink && bg.a = white.a)
+              [ "river"; "park"; "village"; "road_minor" ]
+         && colours th "river" green = (ink, green)
+         && colours th "poi_peak" white = (ink, white))
+       [ T.General; T.Outdoor; T.Cycling ])
+    "";
+  check "Map_theme keeps dark halos independent of label class"
+    (let fg, bg = colours T.Dark "water" white in
+     bg.r < fg.r && (fg, bg) = colours T.Dark "road_minor" white)
+    "";
   let alphas th routes =
     let tl =
       T.apply_routes th routes classes (T.apply_layers th classes layers)

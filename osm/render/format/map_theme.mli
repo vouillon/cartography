@@ -64,5 +64,5 @@ val label_colours :
   halo:Map_pack.colour ->
   Map_pack.colour * Map_pack.colour
 (** [label_colours theme style_name ~colour ~halo]: themed text/icon fill and
-    halo colours. Identity for light themes; lifts dark inks and darkens halos
-    for {!Dark}. *)
+    halo colours. Light themes tint white halos by label class and preserve ink
+    and opacity. {!Dark} lifts dark inks and darkens halos. *)

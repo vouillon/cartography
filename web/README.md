@@ -218,9 +218,12 @@ warmer, brighter highlights. The transition uses absolute elevation from
 300 to 2,600 metres, so a high valley receives the same treatment as a ridge
 at the same elevation. Flat ground stays transparent. From z9 to z15,
 hillshade contrast rises smoothly from 75% to 100% while vertical exaggeration
-decreases continuously from 1.5× to 1×. Contour positions and colours are
-independent of these adjustments. Append `&atmosphere=0` to compare with
-the original lighting and stepped exaggeration.
+decreases continuously from 1.5× to 1×. Contour ink follows the same light
+as the hillshade, with a lighter brown on sunlit slopes and a deeper brown
+in shadow. This reuses the shader's existing light calculation and leaves
+line positions, widths, opacity and label gaps unchanged. Append
+`&atmosphere=0` for the original lighting, uniform contour ink and stepped
+exaggeration.
 
 The shader estimates spacing from the local height gradient. It fades minor
 lines as their spacing drops from 8 to 4 CSS pixels. Major lines remain
@@ -1981,6 +1984,11 @@ Measured (`test/render/name_sizes.exe DB`, per labelled way: an upper bound): ev
 is 526 kB), 3% of its label chunks (2.92 MB), and 237 kB in Ile-de-France (`zh` 78 kB, `br`
 25 kB, `ru` 22 kB; `name` 4.83 MB), 1.4% of its label chunks (16.8 MB); `name:etymology:*`
 keys, about 40% of the raw `name:*` bytes, are not languages.
+
+**Label halos**. In the General, Outdoor and Cycling themes, water names have
+pale blue halos, parks and protected areas pale green, settlements ivory and
+roads warm grey. The palette tints only white halos and keeps their original
+opacity. Dark mode uses its own palette. The same text atlas serves all themes.
 
 **Text** (`web/text_atlas.mli`): each label's whole text is drawn by the browser's 2D
 canvas (shaping, bidi, font fallback: Arabic, Hebrew, Devanagari, Thai, CJK and the
