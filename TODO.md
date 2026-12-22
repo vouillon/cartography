@@ -12,7 +12,6 @@
   - alternatives
   - more realistics metrics
     - altimetry
-  - multi-stop routes
 
 
 - search: streets and addresses

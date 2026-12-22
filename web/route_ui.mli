@@ -1,7 +1,7 @@
-(** Routing on the map: origin and destination markers, the profile, the route
-    drawn as an overlay, and what the HUD and the test hook report. Calls
-    {!Routing} synchronously (the main thread: a snap and a route take well
-    under a frame, see web/README.md).
+(** Routing on the map: an origin, a destination and up to 8 stops between them,
+    in order, their markers, the profile, the route drawn as an overlay, and
+    what the HUD and the test hook report. Calls {!Routing} synchronously (the
+    main thread: a snap and a route take well under a frame, see web/README.md).
 
     Every route computed is logged in a preallocated ring (the last 4096), with
     what the native reference ([cch route]) needs to recompute it: the metric
@@ -35,9 +35,17 @@ val set_profile : t -> int -> unit
 (** Customises if needed, snaps both points again for this profile and routes.
 *)
 
-val set_point : t -> int -> float -> float -> unit
-(** [set_point t slot x y]: snaps the point (frame coordinates; slot 0 origin, 1
-    destination) and routes if both are set. Updates the overlays. *)
+(** {1 Stops}
+
+    Numbered from 0, the origin, to {!last}, the destination; there are always
+    these two places, set or not. The route is computed one leg at a time, and
+    the legs between stops that did not change are kept. *)
+
+val last : t -> int
+
+val set_point : ?label:string -> t -> int -> float -> float -> unit
+(** [set_point t i x y]: moves stop [i] (frame coordinates), and routes if every
+    stop is set. Updates the overlays. *)
 
 val click : t -> float -> float -> unit
 (** The origin if not set, else the destination. *)
@@ -45,10 +53,27 @@ val click : t -> float -> float -> unit
 val clear : t -> unit
 
 val clear_point : t -> int -> unit
-(** Clears slot 0 (origin) or slot 1 (destination) and the active route. *)
+(** Removes a stop; of the last two, only empties its place. *)
 
 val swap : t -> unit
-(** Swaps origin and destination and reroutes if both are set. *)
+(** The stops in the other order. *)
+
+val move_earlier : t -> int -> unit
+(** Exchanges a stop with the one before it. *)
+
+val can_add_stop : t -> bool
+(** The origin and the destination are set, and there is room. *)
+
+val insert_stop : ?label:string -> t -> int -> float -> float -> unit
+(** [insert_stop t i x y]: a new stop [i], before the one of that number (from 1
+    to {!last}). *)
+
+val best_place : t -> float -> float -> int
+(** Where to insert this stop for the shortest detour, as the crow flies. *)
+
+val leg_at : t -> Camera.t -> float * float -> int option
+(** The leg of the route under a screen position, if a stop can be added to it.
+*)
 
 val status : t -> int
 (** Status of the last route: [0] found, [1] no route, [2] incomplete or
@@ -60,11 +85,20 @@ val pending : t -> int
 val distance_m : t -> float option
 (** Route length in metres when [status = 0]. *)
 
+val duration_to : t -> int -> float option
+(** Travel duration in seconds from the origin to a stop, when [status = 0]. *)
+
+val failed_leg : t -> int option
+(** The first leg without a route, when [status = 1]. *)
+
 val duration_s : t -> float option
 (** Estimated travel duration in seconds when [status = 0]. *)
 
 val point : t -> int -> (float * float) option
-(** Query coordinates [(qx, qy)] of slot 0 or 1, if set. *)
+(** Query coordinates [(qx, qy)] of a stop, if set. *)
+
+val label : t -> int -> string option
+(** The name it was set with. *)
 
 val route_bounds : t -> (float * float * float * float) option
 (** [(min_x, min_y, max_x, max_y)] in frame metres of the active route polyline

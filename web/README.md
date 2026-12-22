@@ -2660,7 +2660,13 @@ routing-graph` left them instead of extracting the graph again.
 URL parameters: `routing=` (the routing pack; by default the file next to the map pack
 with the extension `.routing`, when it exists; `routing=0` gives the plain viewer),
 `wasm=` (default `data/routing.wasm`), `profile=car|bicycle|foot`,
-`route=lon,lat;lon,lat` (sets both points at load).
+`route=lon,lat;lon,lat` (the points at load, the stops between the first and the last).
+
+**Stops.** A route can have up to 8 stops between its ends: "Add stop" in the panel (then a
+tap on the map) or in a place's card puts one where it costs the shortest detour, and
+dragging the route with the mouse adds one there. The panel's rows move a stop earlier or
+remove it; markers can be dragged. The route is computed leg by leg with the runtime's two
+points, and the legs between stops that did not change are kept (`route_ui.ml`).
 
 **Cell packs** (`routing=data/NAME.rcells`; M8, format 6 since December 15; `cch
 cells PACK.routing NAME`, documented in `routing-rs/cch/src/cells.rs` and

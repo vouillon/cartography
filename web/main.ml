@@ -69,6 +69,9 @@ type app = {
   mutable route_btn : Dom_html.buttonElement Js.t option;
   mutable route_toggle : unit -> unit;
   mutable route_open_with : slot:int -> ?label:string -> float -> float -> unit;
+      (** Slot 0: the origin; 1: the destination. *)
+  mutable add_inspected_stop : unit -> unit;
+  mutable route_add_stop : ?label:string -> float -> float -> unit;
   mutable route_map_click : float * float -> float * float -> bool;
   mutable route_on_drag : int -> float -> float -> unit;
   mutable route_sync : unit -> unit;
@@ -292,6 +295,8 @@ let install_input app =
   and pinch_end = ref None
   and last_touch_tap = ref None
   and one_hand = ref None
+  (* A mouse press on the route, on this leg: a drag adds a stop there. *)
+  and on_leg = ref None
   and wheel = Inertia.Wheel.classifier () in
   let long_press_timer : Dom_html.timeout_id option ref = ref None in
   let long_pressed = ref false in
@@ -357,6 +362,10 @@ let install_input app =
             dragging := Route_ui.marker_at r app.cam p
         | _ -> dragging := None);
         on_marker := Option.is_some !dragging;
+        on_leg :=
+          if is_mouse && Option.is_none !dragging then
+            Option.bind app.route (fun r -> Route_ui.leg_at r app.cam p)
+          else None;
         if
           is_touch
           && Int_tbl.length pointers = 0
@@ -382,7 +391,19 @@ let install_input app =
       else begin
         let id = e##.pointerId in
         (match Int_tbl.find_opt pointers id with
-        | None -> ()
+        | None -> (
+            (* The pointer over what can be dragged. *)
+            match app.route with
+            | Some r when Int_tbl.length pointers = 0 ->
+                let p = position app e in
+                canvas##.style##.cursor
+                := Js.string
+                     (if
+                        Option.is_some (Route_ui.marker_at r app.cam p)
+                        || Option.is_some (Route_ui.leg_at r app.cam p)
+                      then "grab"
+                      else "")
+            | _ -> ())
         | Some (x0, y0) ->
             let rect = app.canvas##getBoundingClientRect in
             let left = Js.to_float rect##.left
@@ -394,7 +415,16 @@ let install_input app =
               Float.max !moved
                 (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
             if !moved >. 12. then cancel_long_press ();
+            (match (!on_leg, app.route) with
+            | Some leg, Some r when !moved >. 4. ->
+                let x, y = frame_point p1 in
+                on_leg := None;
+                on_marker := true;
+                dragging := Some (leg + 1);
+                Route_ui.insert_stop r (leg + 1) x y
+            | _ -> ());
             (match (!dragging, app.route) with
+            | _ when Option.is_some !on_leg -> ()
             | Some slot, Some _ ->
                 let x, y = frame_point p1 in
                 app.route_on_drag slot x y
@@ -519,6 +549,7 @@ let install_input app =
                   request app
               | None -> ()));
         Inertia.Velocity.clear samples;
+        on_leg := None;
         dragging := None
       end
     end;
@@ -528,6 +559,7 @@ let install_input app =
     cancel_long_press ();
     Int_tbl.clear pointers;
     Inertia.Velocity.clear samples;
+    on_leg := None;
     dragging := None;
     pinch_end := None;
     one_hand := None
@@ -772,7 +804,9 @@ let install_panel app r =
   let last_gps_origin : (float * float) option ref = ref None in
   let picking : int option ref = ref None in
   let legacy_pick = ref false in
-  let slot_labels : string option array = [| None; None |] in
+  let dest () = Route_ui.last r in
+  (* The value of [picking] for a stop to add. *)
+  let new_stop = -1 in
 
   (* Hidden compatibility wrapper for web/test/route.mjs & offline.mjs:
      document.getElementById('profile') and document.querySelector('#routing button'). *)
@@ -873,15 +907,96 @@ let install_panel app r =
   Dom.appendChild dest_row dest_text;
   Dom.appendChild dest_row dest_clear_btn;
 
+  (* A row per stop between them, made when first needed. *)
+  let via_box = Dom_html.createDiv document in
+  via_box##.className := Js.string "route-vias";
+  let vias = ref [||] in
+  let action cls title text f =
+    let b = Dom_html.createButton document in
+    b##.className := Js.string ("route-slot-action" ^ cls);
+    b##.textContent := Js.some (Js.string text);
+    b##.title := Js.string title;
+    b##setAttribute (Js.string "aria-label") (Js.string title);
+    b##.onclick :=
+      Dom_html.handler (fun e ->
+          Dom_html.stopPropagation e;
+          f ();
+          Js._false);
+    b
+  in
+  let time_el (row : Dom_html.divElement Js.t) before =
+    let e = Dom_html.createSpan document in
+    e##.className := Js.string "route-slot-time";
+    Dom.insertBefore row e (Js.some before);
+    e
+  in
+  let origin_moved () =
+    origin_use_gps := false;
+    last_gps_origin := None
+  in
+  let move_earlier i =
+    if i = 1 then origin_moved ();
+    picking := None;
+    Route_ui.move_earlier r i
+  in
+  let via_row i =
+    let row = Dom_html.createDiv document in
+    let dot = Dom_html.createSpan document in
+    dot##.className := Js.string "route-dot via";
+    dot##.textContent := Js.some (Js.string (string_of_int i));
+    let text = Dom_html.createSpan document in
+    let up = action "" "Move earlier" "↑" (fun () -> move_earlier i) in
+    let x =
+      action "" "Remove stop" "×" (fun () ->
+          picking := None;
+          Route_ui.clear_point r i)
+    in
+    List.iter
+      (fun e -> Dom.appendChild row e)
+      [
+        (dot :> Dom.node Js.t);
+        (text :> Dom.node Js.t);
+        (up :> Dom.node Js.t);
+        (x :> Dom.node Js.t);
+      ];
+    let time = time_el row (up :> Dom.node Js.t) in
+    row##.onclick :=
+      Dom_html.handler (fun _ ->
+          (picking :=
+             match !picking with Some k when k = i -> None | _ -> Some i);
+          app.route_sync ();
+          Js._false);
+    Dom.appendChild via_box row;
+    (row, text, time)
+  in
+  let dest_up =
+    action "" "Move earlier" "↑" (fun () -> move_earlier (dest ()))
+  in
+  Dom.insertBefore dest_row dest_up (Js.some (dest_clear_btn :> Dom.node Js.t));
+  let dest_time = time_el dest_row (dest_up :> Dom.node Js.t) in
+  let add_btn = Dom_html.createButton document in
+  add_btn##.id := Js.string "route-add-stop";
+  add_btn##.className := Js.string "route-add";
+  add_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        legacy_pick := false;
+        (picking :=
+           match !picking with
+           | Some k when k = new_stop -> None
+           | _ -> Some new_stop);
+        app.route_sync ();
+        Js._false);
   Dom.appendChild slots_col origin_row;
+  Dom.appendChild slots_col via_box;
   Dom.appendChild slots_col dest_row;
+  Dom.appendChild slots_col add_btn;
 
   let swap_btn = Dom_html.createButton document in
   swap_btn##.className := Js.string "route-swap";
   swap_btn##.innerHTML := Js.string svg_swap;
-  swap_btn##.title := Js.string "Swap origin and destination";
+  swap_btn##.title := Js.string "Reverse the route";
   swap_btn##setAttribute (Js.string "aria-label")
-    (Js.string "Swap origin and destination");
+    (Js.string "Reverse the route");
   Dom.appendChild points_box slots_col;
   Dom.appendChild points_box swap_btn;
 
@@ -966,7 +1081,8 @@ let install_panel app r =
       prof_btns;
     panel##.className := Js.string (if !panel_open then "open" else "");
     let has_any =
-      Option.is_some (Route_ui.point r 0) || Option.is_some (Route_ui.point r 1)
+      Option.is_some (Route_ui.point r 0)
+      || Option.is_some (Route_ui.point r (dest ()))
     in
     Option.iter
       (fun b ->
@@ -1000,7 +1116,7 @@ let install_panel app r =
           ("Current location (locating…)", true)
         else ("Current location (tap to pick)", true)
       else
-        match (slot_labels.(0), p0) with
+        match (Route_ui.label r 0, p0) with
         | Some lbl, Some _ -> (lbl, false)
         | None, Some pt -> (format_coord pt, false)
         | _ -> ("Choose starting point", true)
@@ -1014,13 +1130,14 @@ let install_panel app r =
     := Js.string (if !origin_use_gps then "none" else "");
 
     (* Destination row *)
-    let p1 = Route_ui.point r 1 in
+    let p1 = Route_ui.point r (dest ()) in
     dest_row##.className :=
-      Js.string (if is_picking 1 then "route-slot picking" else "route-slot");
+      Js.string
+        (if is_picking (dest ()) then "route-slot picking" else "route-slot");
     let d_txt, d_placeholder =
-      if is_picking 1 then ("Tap map to set destination…", true)
+      if is_picking (dest ()) then ("Tap map to set destination…", true)
       else
-        match (slot_labels.(1), p1) with
+        match (Route_ui.label r (dest ()), p1) with
         | Some lbl, Some _ -> (lbl, false)
         | None, Some pt -> (format_coord pt, false)
         | _ -> ("Choose destination", true)
@@ -1032,6 +1149,52 @@ let install_panel app r =
          else "route-slot-text");
     dest_clear_btn##.style##.display
     := Js.string (if Option.is_some p1 then "" else "none");
+
+    (* Stops between them *)
+    let n_via = dest () - 1 in
+    while Array.length !vias < n_via do
+      vias := Array.append !vias [| via_row (Array.length !vias + 1) |]
+    done;
+    let set_time el i =
+      let t = if n_via > 0 then Route_ui.duration_to r i else None in
+      el##.textContent :=
+        Js.some
+          (Js.string (match t with Some s -> format_duration s | None -> ""))
+    in
+    Array.iteri
+      (fun k (row, text, time) ->
+        let i = k + 1 in
+        row##.style##.display := Js.string (if i <= n_via then "" else "none");
+        if i <= n_via then begin
+          let picking = is_picking i in
+          row##.className :=
+            Js.string (if picking then "route-slot picking" else "route-slot");
+          text##.className :=
+            Js.string
+              (if picking then "route-slot-text placeholder"
+               else "route-slot-text");
+          text##.textContent :=
+            Js.some
+              (Js.string
+                 (if picking then "Tap map to move this stop…"
+                  else
+                    match (Route_ui.label r i, Route_ui.point r i) with
+                    | Some l, _ -> l
+                    | None, Some p -> format_coord p
+                    | None, None -> ""));
+          set_time time i
+        end)
+      !vias;
+    set_time dest_time (dest ());
+    dest_up##.style##.display := Js.string (if n_via > 0 then "" else "none");
+    let adding = is_picking new_stop in
+    add_btn##.style##.display
+    := Js.string (if Route_ui.can_add_stop r then "" else "none");
+    add_btn##.className :=
+      Js.string (if adding then "route-add picking" else "route-add");
+    add_btn##.textContent :=
+      Js.some
+        (Js.string (if adding then "Tap map to add a stop…" else "+ Add stop"));
 
     (* Summary & actions *)
     let st = Route_ui.status r and pend = Route_ui.pending r in
@@ -1083,8 +1246,16 @@ let install_panel app r =
           if pend > 0 then ("Calculating route…", false)
           else if st = 1 then
             let _, pname = profile_meta names.(cur_prof) in
-            ( Printf.sprintf "No %s route found between these points"
-                (String.lowercase_ascii pname),
+            let stop i =
+              if i = 0 then "the start"
+              else if i = dest () then "the destination"
+              else Printf.sprintf "stop %d" i
+            in
+            ( Printf.sprintf "No %s route found between %s"
+                (String.lowercase_ascii pname)
+                (match Route_ui.failed_leg r with
+                | Some i when n_via > 0 -> stop i ^ " and " ^ stop (i + 1)
+                | _ -> "these points"),
               true )
           else if st < 0 then ("Could not compute route", true)
           else if Option.is_none p1 then
@@ -1108,7 +1279,6 @@ let install_panel app r =
 
   let apply_gps_origin ~interactive =
     origin_use_gps := true;
-    slot_labels.(0) <- None;
     match Location.position app.location with
     | Some (fx, fy) ->
         last_gps_origin := Some (fx, fy);
@@ -1116,7 +1286,8 @@ let install_panel app r =
         (match !picking with
         | Some 0 ->
             picking :=
-              if Option.is_none (Route_ui.point r 1) then Some 1 else None
+              if Option.is_none (Route_ui.point r (dest ())) then Some (dest ())
+              else None
         | _ -> ());
         request app
     | None ->
@@ -1158,8 +1329,6 @@ let install_panel app r =
        (Dom_html.handler (fun _ ->
             origin_use_gps := false;
             last_gps_origin := None;
-            slot_labels.(0) <- None;
-            slot_labels.(1) <- None;
             picking := None;
             legacy_pick := true;
             Route_ui.clear r;
@@ -1193,16 +1362,20 @@ let install_panel app r =
   dest_row##.onclick :=
     Dom_html.handler (fun _ ->
         legacy_pick := false;
-        (picking := match !picking with Some 1 -> None | _ -> Some 1);
+        (picking :=
+           match !picking with
+           | Some k when k = dest () -> None
+           | _ -> Some (dest ()));
         sync ();
         Js._false);
 
   dest_clear_btn##.onclick :=
     Dom_html.handler (fun e ->
         Dom_html.stopPropagation e;
-        slot_labels.(1) <- None;
-        Route_ui.clear_point r 1;
-        picking := Some 1;
+        Route_ui.clear_point r (dest ());
+        picking :=
+          if Option.is_none (Route_ui.point r (dest ())) then Some (dest ())
+          else None;
         sync ();
         request app;
         Js._false);
@@ -1212,9 +1385,6 @@ let install_panel app r =
         legacy_pick := false;
         origin_use_gps := false;
         last_gps_origin := None;
-        let l0 = slot_labels.(0) in
-        slot_labels.(0) <- slot_labels.(1);
-        slot_labels.(1) <- l0;
         Route_ui.swap r;
         picking := None;
         sync ();
@@ -1229,16 +1399,14 @@ let install_panel app r =
   clear_btn##.onclick :=
     Dom_html.handler (fun _ ->
         legacy_pick := false;
-        slot_labels.(0) <- None;
-        slot_labels.(1) <- None;
         last_gps_origin := None;
         origin_use_gps := true;
         Route_ui.clear r;
         if Option.is_some (Location.position app.location) then begin
           apply_gps_origin ~interactive:false;
-          picking := Some 1
+          picking := Some (dest ())
         end
-        else picking := Some 1;
+        else picking := Some (dest ());
         sync ();
         request app;
         Js._false);
@@ -1260,7 +1428,7 @@ let install_panel app r =
         !origin_use_gps
         && (!panel_open
            || Option.is_some (Route_ui.point r 0)
-           || Option.is_some (Route_ui.point r 1))
+           || Option.is_some (Route_ui.point r (dest ())))
       in
       if should_track then begin
         let moved_enough =
@@ -1270,12 +1438,13 @@ let install_panel app r =
         in
         if moved_enough then begin
           last_gps_origin := Some (fx, fy);
-          slot_labels.(0) <- None;
           Route_ui.set_point r 0 fx fy;
           match !picking with
           | Some 0 ->
               picking :=
-                if Option.is_none (Route_ui.point r 1) then Some 1 else None
+                if Option.is_none (Route_ui.point r (dest ())) then
+                  Some (dest ())
+                else None
           | _ -> ()
         end
       end;
@@ -1297,7 +1466,8 @@ let install_panel app r =
       if !panel_open then begin
         if Option.is_none (Route_ui.point r 0) && !origin_use_gps then
           apply_gps_origin ~interactive:true;
-        if Option.is_none (Route_ui.point r 1) then picking := Some 1
+        if Option.is_none (Route_ui.point r (dest ())) then
+          picking := Some (dest ())
         else if Option.is_none (Route_ui.point r 0) then picking := Some 0
         else picking := None
       end
@@ -1307,15 +1477,16 @@ let install_panel app r =
     (fun ~slot ?label fx fy ->
       legacy_pick := false;
       panel_open := true;
-      slot_labels.(slot) <- label;
       if slot = 0 then begin
         origin_use_gps := false;
         last_gps_origin := None;
-        Route_ui.set_point r 0 fx fy;
-        picking := if Option.is_none (Route_ui.point r 1) then Some 1 else None
+        Route_ui.set_point ?label r 0 fx fy;
+        picking :=
+          if Option.is_none (Route_ui.point r (dest ())) then Some (dest ())
+          else None
       end
       else begin
-        Route_ui.set_point r 1 fx fy;
+        Route_ui.set_point ?label r (dest ()) fx fy;
         if Option.is_none (Route_ui.point r 0) && !origin_use_gps then begin
           apply_gps_origin ~interactive:true;
           if Option.is_none (Route_ui.point r 0) then picking := Some 0
@@ -1326,13 +1497,20 @@ let install_panel app r =
       end;
       sync ();
       request app);
+  app.route_add_stop <-
+    (fun ?label fx fy ->
+      legacy_pick := false;
+      panel_open := true;
+      picking := None;
+      Route_ui.insert_stop ?label r (Route_ui.best_place r fx fy) fx fy;
+      sync ();
+      request app);
   app.route_on_drag <-
     (fun slot fx fy ->
       if slot = 0 then begin
         origin_use_gps := false;
         last_gps_origin := None
       end;
-      slot_labels.(slot) <- None;
       Route_ui.set_point r slot fx fy;
       sync ());
   app.route_map_click <-
@@ -1355,15 +1533,15 @@ let install_panel app r =
                         (String.map (function '\n' -> ' ' | c -> c) pk.text)
                   | _ -> None)
             in
-            slot_labels.(slot) <- picked_label;
-            if slot = 0 then begin
-              origin_use_gps := false;
-              last_gps_origin := None
-            end;
-            Route_ui.set_point r slot fx fy;
-            let other = 1 - slot in
+            let label = picked_label in
+            if slot = 0 then origin_moved ();
+            if slot = new_stop then
+              Route_ui.insert_stop ?label r (Route_ui.best_place r fx fy) fx fy
+            else Route_ui.set_point ?label r slot fx fy;
             picking :=
-              if Option.is_none (Route_ui.point r other) then Some other
+              if Option.is_none (Route_ui.point r 0) then Some 0
+              else if Option.is_none (Route_ui.point r (dest ())) then
+                Some (dest ())
               else None;
             sync ();
             true
@@ -2383,6 +2561,13 @@ let install_inspect app ~toast =
   let route_from_btn = Dom_html.createButton document in
   route_from_btn##.textContent := Js.some (Js.string "From here");
   Dom.appendChild actions route_from_btn;
+  let route_add_btn = Dom_html.createButton document in
+  route_add_btn##.textContent := Js.some (Js.string "Add stop");
+  Dom.appendChild actions route_add_btn;
+  route_add_btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        app.add_inspected_stop ();
+        Js._false);
   Dom.appendChild sheet head;
   Dom.appendChild sheet coords_el;
   Dom.appendChild sheet actions;
@@ -2530,6 +2715,16 @@ let install_inspect app ~toast =
             app.route_open_with ~slot:1 ~label fx fy
         | _ -> ());
         Js._false);
+  app.add_inspected_stop <-
+    (fun () ->
+      Option.iter
+        (fun (label, _, _, fx, fy) ->
+          close ();
+          let label =
+            if String.equal label dropped_pin then None else Some label
+          in
+          app.route_add_stop ?label fx fy)
+        !current);
   route_from_btn##.onclick :=
     Dom_html.handler (fun _ ->
         (match (!current, app.route) with
@@ -2565,6 +2760,11 @@ let install_inspect app ~toast =
     let rdisp = if Option.is_some app.route then "" else "none" in
     route_to_btn##.style##.display := Js.string rdisp;
     route_from_btn##.style##.display := Js.string rdisp;
+    route_add_btn##.style##.display
+    := Js.string
+         (match app.route with
+         | Some r when Route_ui.can_add_stop r -> ""
+         | _ -> "none");
     sheet##.className := Js.string "open";
     sync_favourite ();
     update_pin ()
@@ -3165,6 +3365,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       route_btn = None;
       route_toggle = ignore;
       route_open_with = (fun ~slot:_ ?label:_ _ _ -> ());
+      add_inspected_stop = ignore;
+      route_add_stop = (fun ?label:_ _ _ -> ());
       route_map_click = (fun _ _ -> false);
       route_on_drag = (fun _ _ _ -> ());
       route_sync = ignore;
@@ -3291,9 +3493,9 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
     (not (Option.equal String.equal (param "hud") (Some "0")))
     && Option.is_none (param "bench")
   then Location.start_if_granted app.location;
-  (* route=lon,lat;lon,lat *)
+  (* route=lon,lat;lon,lat;... *)
   (match (app.route, param "route") with
-  | Some _, Some spec -> (
+  | Some r, Some spec -> (
       let point s =
         match List.map float_of_string_opt (String.split_on_char ',' s) with
         | [ Some lon; Some lat ] when Float.is_finite lon && Float.is_finite lat
@@ -3303,10 +3505,20 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
                 Mercator.y_of_lat (clamp_lat lat) -. f.origin_y )
         | _ -> None
       in
-      match List.map point (String.split_on_char ';' spec) with
-      | [ Some (x0, y0); Some (x1, y1) ] ->
+      let points = List.map point (String.split_on_char ';' spec) in
+      match (List.filter_map Fun.id points, List.rev points) with
+      | (x0, y0) :: _ :: _, Some (x1, y1) :: _
+        when List.for_all Option.is_some points ->
           app.route_open_with ~slot:0 x0 y0;
-          app.route_open_with ~slot:1 x1 y1
+          app.route_open_with ~slot:1 x1 y1;
+          List.iteri
+            (fun i p ->
+              Option.iter
+                (fun (x, y) ->
+                  if i > 0 && i < List.length points - 1 then
+                    Route_ui.insert_stop r i x y)
+                p)
+            points
       | _ -> Gl.report ("bad route parameter: " ^ spec))
   | _ -> ());
   app.route_sync ();

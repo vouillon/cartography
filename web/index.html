@@ -224,6 +224,31 @@
   .route-dot.origin { background: #00a050; }
   .route-dot.origin.gps { background: var(--ui-accent); }
   .route-dot.dest { background: #e8380d; }
+  .route-dot.via {
+    width: 16px;
+    height: 16px;
+    margin: 0 -3px;
+    background: #146edc;
+    color: #fff;
+    font: 700 10px/16px ui-sans-serif, system-ui, sans-serif;
+    text-align: center;
+  }
+  .route-vias { display: flex; flex-direction: column; gap: 6px; max-height: max(84px, calc(100dvh - 460px)); overflow-y: auto; }
+  .route-vias .route-slot { flex: none; }
+  .route-vias:empty { display: none; }
+  .route-slot-time { flex: none; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .route-slot-time:empty { display: none; }
+  .route-add {
+    align-self: flex-start;
+    padding: 3px 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--ui-accent);
+    font: 500 13px ui-sans-serif, system-ui, sans-serif;
+    cursor: pointer;
+  }
+  .route-add:hover, .route-add.picking { background: var(--ui-accent-soft); }
   .route-slot-text {
     flex: 1;
     min-width: 0;
