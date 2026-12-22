@@ -131,6 +131,8 @@
   }
   #route-panel > *, #track-panel > * { flex-shrink: 0; }
   #route-panel.open, #track-panel.open { display: flex; }
+  /* The handle of the panels at the bottom of a phone's screen (web/sheet.ml) */
+  .sheet-handle { display: none; }
   .route-head {
     display: flex;
     align-items: center;
@@ -1074,6 +1076,55 @@
     white-space: nowrap;
   }
   #map-toast.visible { opacity: 1; }
+  /* On a phone, the panels are at the bottom, with the buttons of the map above. */
+  @media (max-width: 639px) {
+    #route-panel, #track-panel {
+      left: 0;
+      right: 0;
+      top: auto;
+      bottom: 0;
+      width: auto;
+      max-height: 58dvh;
+      padding: 0 14px calc(12px + env(safe-area-inset-bottom));
+      border-radius: 16px 16px 0 0;
+    }
+    #route-panel.dragged, #track-panel.dragged { overflow: hidden; }
+    .sheet-handle {
+      display: block;
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      height: 28px;
+      margin: 0 -14px -10px;
+      border: none;
+      padding: 0;
+      background: var(--ui-bg);
+      cursor: grab;
+      touch-action: none;
+    }
+    .sheet-handle::before {
+      content: "";
+      display: block;
+      width: 40px;
+      height: 5px;
+      margin: 0 auto 6px;
+      border-radius: 3px;
+      background: var(--ui-muted);
+      opacity: 0.5;
+    }
+    [data-collapsed] > .route-points,
+    [data-collapsed] .route-meta,
+    [data-collapsed] .route-elevation,
+    [data-collapsed] .route-actions { display: none !important; }
+    [data-collapsed] .route-summary { border-top: none; padding-top: 0; }
+    .route-vias { max-height: none; }
+    #controls { bottom: calc(max(var(--sheet, 0px), env(safe-area-inset-bottom)) + 16px); }
+    #map-meta { bottom: calc(max(var(--sheet, 0px), env(safe-area-inset-bottom)) + 12px); }
+    #map-toast { bottom: calc(max(var(--sheet, 0px), env(safe-area-inset-bottom)) + 20px); }
+    #inspect-sheet { bottom: calc(max(var(--sheet, 0px), env(safe-area-inset-bottom)) + 12px); }
+    /* Short of room then. */
+    body:has(#route-panel.open) #btn-fullscreen, body:has(#track-panel.open) #btn-fullscreen { display: none; }
+  }
   /* Under the menu, the download and search buttons, clear of the cards below. */
   #notice {
     position: fixed;
@@ -1100,7 +1151,7 @@
   /* Short windows: room for the other buttons (the wheel and + and - zoom). */
   @media (max-height: 420px) { #zoom-controls { display: none !important; } }
   /* Clear of the card's buttons. */
-  body:has(#inspect-sheet.open) #map-toast { bottom: calc(220px + env(safe-area-inset-bottom)); }
+  body:has(#inspect-sheet.open) #map-toast { bottom: calc(220px + max(var(--sheet, 0px), env(safe-area-inset-bottom))); }
 </style>
 </head>
 <body>

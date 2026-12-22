@@ -51,6 +51,7 @@ type t = {
   errors : Dom_html.divElement Js.t;
   list : Dom_html.divElement Js.t;
   mutable drawer : Drawer.t option;
+  mutable sheet : Sheet.t option;
   mutable traces : trace list;  (** Oldest first. *)
   mutable current : trace option;  (** The panel's; active. *)
   mutable confirming : string option;  (** The trace to delete, if confirmed. *)
@@ -298,6 +299,8 @@ let rec set_open t v =
   Elevation_profile.update t.profile ~visible:v
 
 let close t = set_open t false
+let collapse t v = Option.iter (fun s -> Sheet.collapse s v) t.sheet
+let shrink t = collapse t true
 
 (* ---- Changes ---- *)
 
@@ -444,6 +447,7 @@ and show t tr =
       set_active t tr true;
       draw t);
   show_head t tr;
+  collapse t false;
   set_open t true;
   refresh t;
   Elevation_profile.redraw t.profile
@@ -705,6 +709,7 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
       errors = div "trace-errors";
       list = div "trace-list";
       drawer = None;
+      sheet = None;
       traces = [];
       current = None;
       confirming = None;
@@ -732,6 +737,7 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
   Dom.appendChild panel actions;
   Dom.appendChild document##.body marks;
   Dom.appendChild document##.body panel;
+  t.sheet <- Some (Sheet.attach panel ~close:(fun () -> close t));
   Dom.appendChild document##.body input;
   let drawer = Drawer.create ~id:"trace-drawer" ~title:"GPX traces" () in
   t.drawer <- Some drawer;

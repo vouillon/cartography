@@ -30,6 +30,9 @@ val open_list : t -> unit
 val close : t -> unit
 (** The panel only: the trace stays on the map. *)
 
+val shrink : t -> unit
+(** The panel to its main lines, on a phone ({!Sheet}). *)
+
 val pick :
   t ->
   float * float ->

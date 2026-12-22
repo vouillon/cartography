@@ -93,6 +93,7 @@ type app = {
   mutable track : Track.t option;
   mutable transit : Transit_layer.t option;
   mutable close_route : unit -> unit;
+  mutable shrink_panels : unit -> unit;
   mutable open_place : cat:string -> Favourites.place -> unit;
   favourites : Favourites.t;
   mutable favourites_changed : unit -> unit;
@@ -783,14 +784,16 @@ let fit_bounds app ?panel (min_x, min_y, max_x, max_y) =
   Location.on_user_pan app.location;
   let beside = app.cam.width >=. 640. in
   let pad_l = if beside && Option.is_some panel then 340. else 40. in
-  let pad_t =
+  let pad_t = 60. in
+  let pad_r = 68.
+  and pad_b =
     match panel with
     | Some p when not beside ->
+        (* At the bottom ({!Sheet}). *)
         Float.min (0.6 *. app.cam.height)
-          (Js.to_float p##getBoundingClientRect##.bottom +. 24.)
+          (app.cam.height -. Js.to_float p##getBoundingClientRect##.top +. 24.)
     | _ -> 60.
   in
-  let pad_r = 68. and pad_b = 60. in
   let avail_w = Float.max 120. (app.cam.width -. pad_l -. pad_r)
   and avail_h = Float.max 120. (app.cam.height -. pad_t -. pad_b) in
   let dx = Float.max 200. (max_x -. min_x)
@@ -1069,6 +1072,8 @@ let install_panel app r =
   Dom.appendChild panel points_box;
   Dom.appendChild panel summary;
   Dom.appendChild document##.body panel;
+  let sheet = Sheet.attach panel ~close:(fun () -> app.close_route ()) in
+  let was_open = ref false in
 
   let format_coord (fx, fy) =
     let lon = Mercator.lon_of_x (fx +. app.frame.origin_x)
@@ -1078,6 +1083,8 @@ let install_panel app r =
 
   let sync () =
     if !panel_open then Option.iter Track.close app.track;
+    if !panel_open && not !was_open then Sheet.collapse sheet false;
+    was_open := !panel_open;
     Back.set "route" !panel_open app.close_route;
     let cur_prof = Route_ui.profile r in
     select##.value := Js.string (string_of_int cur_prof);
@@ -1459,6 +1466,10 @@ let install_panel app r =
       sync ());
 
   app.route_sync <- sync;
+  app.shrink_panels <-
+    (fun () ->
+      Sheet.collapse sheet true;
+      Option.iter Track.shrink app.track);
   app.close_route <-
     (fun () ->
       if !panel_open then begin
@@ -2817,6 +2828,7 @@ let install_inspect app ~toast =
       Js.some (Js.string (format_coords_elev lat lon fx fy));
     sync_route_buttons ();
     sheet##.className := Js.string "open";
+    app.shrink_panels ();
     Back.set "place" true (fun () -> app.close_inspect ());
     sync_favourite ();
     update_pin ()
@@ -3623,6 +3635,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       track = None;
       transit = None;
       close_route = ignore;
+      shrink_panels = ignore;
       open_place = (fun ~cat:_ _ -> ());
       favourites;
       favourites_changed = ignore;
@@ -3668,6 +3681,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
            app.close_inspect ())
          ~request:(fun () -> request app)
          ~toast);
+  app.shrink_panels <- (fun () -> Option.iter Track.shrink app.track);
   app.attach_route <- attach_route app overlays;
   Option.iter app.attach_route routing;
   resize app;
