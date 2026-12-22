@@ -7,6 +7,31 @@
   "display_override": ["fullscreen", "standalone"],
   "background_color": "#f2efe9",
   "theme_color": "#f2efe9",
+  "file_handlers": [
+    {
+      "action": "./",
+      "accept": { "application/gpx+xml": [".gpx"] }
+    }
+  ],
+  "share_target": {
+    "action": "./share-target",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [
+        {
+          "name": "gpx",
+          "accept": [
+            "application/gpx+xml",
+            "application/xml",
+            "text/xml",
+            "application/octet-stream",
+            ".gpx"
+          ]
+        }
+      ]
+    }
+  },
   "icons": [
     {
       "src": "icon.svg",

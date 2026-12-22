@@ -16,6 +16,8 @@
 //   without build.json (dune's): the network first (and its answer cached), the cache when
 //   the network fails. A navigation matches any cached copy of the page whatever its query
 //   string (?map=..., ?view=...).
+// - Files shared by other apps (the manifest's share_target) come as a form posted here:
+//   they are put in a cache, from which the page takes them (web/trace_store.ml).
 // - Never answered here: range requests, the data files (.map .mapidx .chunks .rcells .rchunks
 //   .routing .pack .dempack), other origins, pages opened with sw=0. The browser then
 //   fetches them itself.
@@ -257,8 +259,26 @@ async function networkFirst(event) {
   }
 }
 
+// The form's files, then the app, whatever happens.
+async function receive(req) {
+  try {
+    const cache = await caches.open('osm-ng-shared');
+    let n = Date.now();
+    for (const f of (await req.formData()).values())
+      if (f instanceof File)
+        await cache.put(absolute(`shared/${n++}?name=${encodeURIComponent(f.name)}`), new Response(f));
+  } catch (e) {
+    console.warn('shared files:', e);
+  }
+  return Response.redirect(scope, 303);
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+  if (req.method === 'POST' && req.url === absolute('share-target')) {
+    event.respondWith(receive(req));
+    return;
+  }
   if (req.method !== 'GET' || req.headers.has('range')) return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin || DATA.test(url.pathname)) return;

@@ -46,7 +46,7 @@ order without a depth buffer), `multidraw=0` (disable `WEBGL_multi_draw` batchin
 opaque fills), `smooth=0` (do not smooth the lines and route overlays of format 3 maps),
 `cycleroutes=0|1` and `hikingroutes=0|1` (marked routes hidden or shown in any map style;
 by default cycle routes in Cycling and hiking routes in Outdoor), `textscale=K` (labels K
-times larger, 0.5 to 3; the Layers menu sets these three too, and remembers them;
+times larger, 0.5 to 3; the Layers menu and the settings set these too, and remember them;
 picking or leaving Cycling or Outdoor there resets the routes of that style), `casing=0` (no road casings: to
 measure their cost), `dash=0` (dashed layers drawn solid, their ornaments left out), `dashfit=0` (no whole number of dash
 periods per line: the pattern starts at each line's first point; below, "Dashed
@@ -221,11 +221,13 @@ them to a map already built, from the same database.
 
 ## GPX tracks
 
-"Open a GPX file…" in the Layers menu, or a file dropped on the page, shows a track
-(`track.ml`): its line, waypoints, length, time, climb and elevation profile, with the
-file's heights or else the terrain's. One track at a time; tapping it opens its panel
-again. It is kept in this browser (`localStorage`) until removed, unless too large (a few
-megabytes). Nothing is sent anywhere. "Save GPX" in the route panel downloads the route.
+"GPX traces" in the menu lists the traces (`track.ml`), adds files and shows, hides,
+recolours or deletes each; files dropped on the page are added too. A trace has its line,
+waypoints, length, time, climb and elevation profile, with the file's heights or else the
+terrain's; tapping it on the map opens its panel. Traces are kept in this browser
+(IndexedDB, `trace_store.ml`) until deleted; nothing is sent anywhere. The installed app
+also takes GPX files shared by other apps (Android) or opened from the file manager
+(`manifest.webmanifest`, `sw.js`). "Save GPX" in the route panel downloads the route.
 
 ## Downloaded regions on the map
 

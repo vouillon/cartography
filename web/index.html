@@ -92,8 +92,8 @@
   #hud {
     display: none;
     position: fixed;
-    left: calc(8px + env(safe-area-inset-left));
-    top: calc(8px + env(safe-area-inset-top));
+    left: calc(12px + env(safe-area-inset-left));
+    top: calc(64px + env(safe-area-inset-top));
     z-index: 3;
     padding: 4px 6px;
     white-space: pre;
@@ -555,7 +555,7 @@
     margin: 4px 2px;
   }
   #layers-popover .style-btn,
-  #layers-popover .toggle-btn {
+  .toggle-btn {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -570,14 +570,14 @@
     text-align: left;
   }
   #layers-popover .style-btn:hover,
-  #layers-popover .toggle-btn:hover { background: var(--ui-border); }
+  .toggle-btn:hover { background: var(--ui-border); }
   #layers-popover .style-btn.active {
     background: var(--ui-accent-soft);
     color: var(--ui-accent);
     border-color: var(--ui-accent-border);
     font-weight: 600;
   }
-  #layers-popover .toggle-btn {
+  .toggle-btn {
     justify-content: space-between;
   }
   .toggle-pill {
@@ -687,7 +687,8 @@
     color: var(--ui-text);
     box-shadow: var(--ui-shadow);
     overflow: hidden;
-    max-width: calc(100vw - 32px);
+    /* Between the menu and the search. */
+    max-width: calc(100vw - 136px);
     font: 500 13px/1.2 ui-sans-serif, system-ui, -apple-system, sans-serif;
   }
   #region-cta.visible { display: inline-flex; }
@@ -702,7 +703,9 @@
     cursor: pointer;
     font: inherit;
     white-space: nowrap;
+    min-width: 0;
   }
+  #region-cta-btn span { overflow: hidden; text-overflow: ellipsis; }
   #region-cta-btn:hover { background: var(--ui-border); }
   #region-cta-btn svg { width: 16px; height: 16px; color: var(--ui-accent); flex: none; }
   #region-cta.downloading { background: var(--ui-accent); color: #fff; }
@@ -717,15 +720,15 @@
     cursor: pointer;
   }
   #region-cta-cancel:hover { background: rgba(255, 255, 255, 0.16); }
-  #offline-backdrop, #fav-backdrop {
+  #offline-backdrop, #fav-backdrop, .drawer-backdrop {
     position: fixed;
     inset: 0;
     z-index: 5;
     background: rgba(0, 0, 0, 0.35);
     display: none;
   }
-  #offline-backdrop.open, #fav-backdrop.open { display: block; }
-  #offline-drawer, #fav-drawer {
+  #offline-backdrop.open, #fav-backdrop.open, .drawer-backdrop.open { display: block; }
+  #offline-drawer, #fav-drawer, .drawer {
     position: fixed;
     left: 50%;
     top: 50%;
@@ -742,7 +745,7 @@
     overflow: hidden;
     font: 13px/1.35 ui-sans-serif, system-ui, -apple-system, sans-serif;
   }
-  #offline-drawer.open, #fav-drawer.open { display: flex; }
+  #offline-drawer.open, #fav-drawer.open, .drawer.open { display: flex; }
   .drawer-head {
     display: flex;
     align-items: center;
@@ -828,6 +831,84 @@
   .region-saved { font-size: 12px; font-weight: 600; color: #1e8e3e; padding: 0 4px; }
   .region-progress { font-size: 11px; color: var(--ui-accent); max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .drawer-empty { padding: 16px 0; text-align: center; color: var(--ui-muted); }
+  .drawer-main {
+    border: none;
+    border-radius: 8px;
+    padding: 10px 12px;
+    background: var(--ui-accent);
+    color: #fff;
+    font: 600 13px/1.2 ui-sans-serif, system-ui, sans-serif;
+    cursor: pointer;
+  }
+  .drawer-body > * { flex-shrink: 0; }
+  .drawer .toggle-btn { padding: 7px 0; }
+  .drawer .toggle-btn:hover { background: transparent; }
+  /* The menu, under the panels of the same corner */
+  #menu {
+    position: fixed;
+    left: calc(12px + env(safe-area-inset-left));
+    top: calc(12px + env(safe-area-inset-top));
+    z-index: 2;
+  }
+  #menu-list {
+    display: none;
+    flex-direction: column;
+    width: max-content;
+    min-width: 180px;
+    margin-top: 8px;
+    padding: 6px;
+    border-radius: 12px;
+    background: var(--ui-bg);
+    box-shadow: var(--ui-popover-shadow);
+  }
+  #menu-list.open { display: flex; }
+  .menu-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    border: none;
+    border-radius: 8px;
+    padding: 11px 12px;
+    background: transparent;
+    color: var(--ui-text);
+    font: 500 14px/1.2 ui-sans-serif, system-ui, sans-serif;
+    text-align: left;
+    cursor: pointer;
+  }
+  .menu-item:hover { background: var(--ui-border); }
+  .menu-item svg { width: 20px; height: 20px; flex: none; color: var(--ui-muted); }
+  /* Settings and credits */
+  #text-sizes { display: flex; border: 1px solid var(--ui-border); border-radius: 8px; overflow: hidden; }
+  #text-sizes button {
+    flex: 1;
+    border: none;
+    padding: 9px 4px;
+    background: transparent;
+    color: var(--ui-text);
+    font: 500 13px/1.2 ui-sans-serif, system-ui, sans-serif;
+    cursor: pointer;
+  }
+  #text-sizes button + button { border-left: 1px solid var(--ui-border); }
+  #text-sizes button.active { background: var(--ui-accent-soft); color: var(--ui-accent); font-weight: 600; }
+  .credit-link { color: var(--ui-accent); margin-bottom: 8px; }
+  /* The list of the GPX traces */
+  .trace-swatch {
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    flex: none;
+    box-sizing: border-box;
+    border: 2px solid #fff;
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+  }
+  button.trace-swatch { cursor: pointer; }
+  .route-head .trace-swatch { width: 14px; height: 14px; }
+  .trace-row .fav-name { white-space: normal; }
+  .drawer .trace-toggle { width: auto; border: none; padding: 8px 4px; }
+  .trace-errors { color: #d93025; font-size: 12px; overflow-wrap: anywhere; }
+  .trace-errors:empty { display: none; }
+  body.theme-dark .trace-errors { color: #ff8a80; }
   /* Hidden compatibility panel for offline.mjs */
   #offline { display: none; }
   /* Stars of the favourite places, and their names in the drawer */
@@ -971,7 +1052,7 @@
   const params = new URLSearchParams(location.search);
   if (params.get('hud') === '0') {
     document.head.insertAdjacentHTML('beforeend',
-      '<style>#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#map-pin,.elevation-dot,#track-panel,#track-waypoints,#transit-badges,#place-search,#favourites,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#region-overlay,#location-overlay,#map-toast{display:none!important}</style>');
+      '<style>#menu,.drawer,.drawer-backdrop,#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#map-pin,.elevation-dot,#track-panel,#track-waypoints,#transit-badges,#place-search,#favourites,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#region-overlay,#location-overlay,#map-toast{display:none!important}</style>');
   }
   const script = document.createElement('script');
   script.src = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';

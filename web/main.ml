@@ -2403,7 +2403,8 @@ let save_display app =
            Js.Unsafe.inject (Js.string v);
          |])
 
-let large_text = 1.3
+let text_sizes =
+  [ ("Small", 0.85); ("Normal", 1.); ("Large", 1.3); ("Largest", 1.6) ]
 
 let make_saver ~enabled app =
   if not enabled then fun () -> ()
@@ -2853,8 +2854,8 @@ let install_inspect app ~toast =
     let track = Option.bind app.track (fun t -> Track.pick t p) in
     let line () =
       match (track, app.track) with
-      | Some `Track, Some t ->
-          Track.show t;
+      | Some (`Track tr), Some t ->
+          Track.show t tr;
           true
       | _ -> false
     in
@@ -2919,8 +2920,155 @@ let svg_locate =
 let svg_star =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5l2.9 6.1 6.7.9-4.9 4.6 1.2 6.7-5.9-3.2-5.9 3.2 1.2-6.7-4.9-4.6 6.7-.9z"/></svg>|}
 
+let svg_gpx =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="5.5" r="2.5"/><path d="M8 18.5h7.5a3.25 3.25 0 0 0 0-6.5h-7a3.25 3.25 0 0 1 0-6.5H16"/></svg>|}
+
+let svg_settings =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/></svg>|}
+
+let svg_info =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5v.01"/></svg>|}
+
 let svg_offline =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>|}
+
+let make_toggle parent ~id ~label ~initial ~on_toggle =
+  let btn = Dom_html.createButton document in
+  btn##.id := Js.string id;
+  let lbl = Dom_html.createSpan document in
+  lbl##.textContent := Js.some (Js.string label);
+  let pill = Dom_html.createSpan document in
+  pill##.className := Js.string "toggle-pill";
+  Dom.appendChild btn lbl;
+  Dom.appendChild btn pill;
+  let state = ref initial in
+  let sync () =
+    btn##.className :=
+      Js.string (if !state then "toggle-btn active" else "toggle-btn");
+    btn##setAttribute (Js.string "aria-pressed")
+      (Js.string (if !state then "true" else "false"))
+  in
+  sync ();
+  btn##.onclick :=
+    Dom_html.handler (fun _ ->
+        state := not !state;
+        sync ();
+        on_toggle !state;
+        Js._false);
+  Dom.appendChild parent btn;
+  fun on ->
+    state := on;
+    sync ()
+
+let section parent cls text =
+  let d = Dom_html.createDiv document in
+  d##.className := Js.string cls;
+  d##.textContent := Js.some (Js.string text);
+  Dom.appendChild parent d
+
+let install_settings app =
+  let drawer = Drawer.create ~id:"settings-drawer" ~title:"Settings" () in
+  let body = Drawer.body drawer in
+  Option.iter
+    (fun ll ->
+      section body "drawer-section" "Text size on the map";
+      let row = Dom_html.createDiv document in
+      row##.id := Js.string "text-sizes";
+      let buttons =
+        List.map
+          (fun (label, k) ->
+            let b = Dom_html.createButton document in
+            b##.textContent := Js.some (Js.string label);
+            Dom.appendChild row b;
+            (b, k))
+          text_sizes
+      in
+      let sync () =
+        List.iter
+          (fun (b, k) ->
+            let on = Float.abs (app.text_scale -. k) <. 0.01 in
+            b##.className := Js.string (if on then "active" else "");
+            b##setAttribute (Js.string "aria-pressed")
+              (Js.string (if on then "true" else "false")))
+          buttons
+      in
+      List.iter
+        (fun (b, k) ->
+          b##.onclick :=
+            Dom_html.handler (fun _ ->
+                app.text_scale <- k;
+                Label_layer.set_text_scale ll k;
+                sync ();
+                save_display app;
+                request app;
+                Js._false))
+        buttons;
+      sync ();
+      Dom.appendChild body row)
+    app.labels;
+  section body "drawer-section" "For developers";
+  let _set : bool -> unit =
+    make_toggle body ~id:"toggle-hud" ~label:"Debug display"
+      ~initial:(not app.hud_hidden) ~on_toggle:(fun on ->
+        app.hud_hidden <- not on;
+        Hud.set_visible app.hud on;
+        if on then begin
+          app.last_hud_ms <- neg_infinity;
+          request app
+        end)
+  in
+  drawer
+
+let install_credits () =
+  let drawer = Drawer.create ~id:"credits-drawer" ~title:"Credits" () in
+  let body = Drawer.body drawer in
+  List.iter
+    (fun (title, text, label, url) ->
+      section body "drawer-section" title;
+      section body "credit-text" text;
+      let a = Dom_html.createA document in
+      a##.className := Js.string "credit-link";
+      a##.href := Js.string url;
+      a##.target := Js.string "_blank";
+      a##setAttribute (Js.string "rel") (Js.string "noopener");
+      a##.textContent := Js.some (Js.string label);
+      Dom.appendChild body a)
+    [
+      ( "Map",
+        "© OpenStreetMap contributors, under the Open Database License.",
+        "openstreetmap.org/copyright",
+        "https://www.openstreetmap.org/copyright" );
+      ( "Terrain",
+        "Relief, contour lines and heights from Mapterhorn, built from open \
+         elevation data.",
+        "Mapterhorn and its sources",
+        "https://mapterhorn.com/attribution/" );
+    ];
+  drawer
+
+let install_menu app =
+  let menu = Menu.create () in
+  let item id icon label f = Menu.item menu ~id ~icon ~label f in
+  let drawer id icon label d =
+    ignore
+      (item id icon label (fun () -> Drawer.show d)
+        : Dom_html.buttonElement Js.t)
+  in
+  Option.iter
+    (fun t ->
+      ignore
+        (item "btn-gpx" svg_gpx "GPX traces" (fun () -> Track.open_list t)
+          : Dom_html.buttonElement Js.t))
+    app.track;
+  (* Shown when the offline store is there. *)
+  let offline =
+    item "btn-offline" svg_offline "Offline maps" (fun () ->
+        app.toggle_offline ())
+  in
+  offline##.style##.display := Js.string "none";
+  app.offline_btn <- Some offline;
+  drawer "btn-settings" svg_settings "Settings" (install_settings app);
+  drawer "btn-credits" svg_info "Credits" (install_credits ())
 
 let install_controls app =
   let bar = Dom_html.createDiv document in
@@ -3121,38 +3269,7 @@ let install_controls app =
   disp_title##.className := Js.string "layers-title";
   disp_title##.textContent := Js.some (Js.string "Display");
   Dom.appendChild pop disp_title;
-  let make_toggle ~id ~label ~initial ~on_toggle =
-    let btn = Dom_html.createButton document in
-    btn##.id := Js.string id;
-    let lbl = Dom_html.createSpan document in
-    lbl##.textContent := Js.some (Js.string label);
-    let pill = Dom_html.createSpan document in
-    pill##.className := Js.string "toggle-pill";
-    Dom.appendChild btn lbl;
-    Dom.appendChild btn pill;
-    let state = ref initial in
-    let sync () =
-      btn##.className :=
-        Js.string (if !state then "toggle-btn active" else "toggle-btn");
-      btn##setAttribute (Js.string "aria-pressed")
-        (Js.string (if !state then "true" else "false"))
-    in
-    sync ();
-    btn##.onclick :=
-      Dom_html.handler (fun _ ->
-          state := not !state;
-          sync ();
-          on_toggle !state;
-          Js._false);
-    Dom.appendChild pop btn;
-    fun on ->
-      state := on;
-      sync ()
-  in
-  let gpx_btn = Dom_html.createButton document in
-  gpx_btn##.id := Js.string "btn-gpx";
-  gpx_btn##.className := Js.string "toggle-btn";
-  gpx_btn##.textContent := Js.some (Js.string "Open a GPX file…");
+  let make_toggle = make_toggle pop in
   let add_toggle ~id ~label ~initial ~on_toggle =
     let _set : bool -> unit = make_toggle ~id ~label ~initial ~on_toggle in
     ()
@@ -3199,15 +3316,6 @@ let install_controls app =
       if not (Transit_layer.visible t) then show "none";
       Transit_layer.when_available t (fun () -> show ""))
     app.transit;
-  Option.iter
-    (fun ll ->
-      add_toggle ~id:"toggle-large-text" ~label:"Larger text"
-        ~initial:(app.text_scale >. 1.) ~on_toggle:(fun on ->
-          app.text_scale <- (if on then large_text else 1.);
-          Label_layer.set_text_scale ll app.text_scale;
-          save_display app;
-          request app))
-    app.labels;
   (match app.relief with
   | None -> ()
   | Some _ ->
@@ -3216,15 +3324,6 @@ let install_controls app =
           app.relief_enabled <- on;
           save_display app;
           request app));
-  add_toggle ~id:"toggle-hud" ~label:"Debug HUD" ~initial:(not app.hud_hidden)
-    ~on_toggle:(fun on ->
-      app.hud_hidden <- not on;
-      Hud.set_visible app.hud on;
-      if on then begin
-        app.last_hud_ms <- neg_infinity;
-        request app
-      end);
-  Dom.appendChild pop gpx_btn;
   let layers_btn = Dom_html.createButton document in
   layers_btn##.id := Js.string "btn-layers";
   layers_btn##.className := Js.string "map-btn";
@@ -3250,11 +3349,6 @@ let install_controls app =
       (Js.string "aria-expanded")
       (Js.string (if v then "true" else "false"))
   in
-  gpx_btn##.onclick :=
-    Dom_html.handler (fun _ ->
-        set_open false;
-        Option.iter Track.choose_file app.track;
-        Js._false);
   layers_btn##.onclick :=
     Dom_html.handler (fun e ->
         Dom_html.stopPropagation e;
@@ -3303,24 +3397,6 @@ let install_controls app =
       sync ();
       sync_card ());
   Dom.appendChild bar fav_btn;
-  (* Dedicated Offline maps & cache button (shown when OPFS store is active). *)
-  (match app.scene with
-  | Pack _ -> ()
-  | Chunked _ ->
-      let off_btn = Dom_html.createButton document in
-      off_btn##.id := Js.string "btn-offline";
-      off_btn##.className := Js.string "map-btn";
-      off_btn##.innerHTML := Js.string svg_offline;
-      off_btn##.title := Js.string "Offline maps & cache";
-      off_btn##setAttribute (Js.string "aria-label")
-        (Js.string "Offline maps & cache");
-      off_btn##.style##.display := Js.string "none";
-      off_btn##.onclick :=
-        Dom_html.handler (fun _ ->
-            app.toggle_offline ();
-            Js._false);
-      app.offline_btn <- Some off_btn;
-      Dom.appendChild bar off_btn);
   (* Recenter / current location button. *)
   let loc_btn = Dom_html.createButton document in
   loc_btn##.id := Js.string "btn-locate";
@@ -3563,7 +3639,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   app.track <-
     Some
       (Track.create ~cam ~frame ~overlays ~keep:(persists ())
-         ~fit:(fun ~panel b -> fit_bounds app ~panel b)
+         ~fit:(fun ?panel b -> fit_bounds app ?panel b)
          ~lookup:(fun ~fx ~fy ->
            Option.bind app.relief (fun rel ->
                Relief.elevation_level_at rel frame ~fx ~fy))
@@ -3608,6 +3684,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
        Js._false);
   install_input app;
   install_controls app;
+  install_menu app;
   if
     (not (Option.equal String.equal (param "hud") (Some "0")))
     && Option.is_none (param "bench")
