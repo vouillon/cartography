@@ -49,6 +49,19 @@ let with_min_zoom z (p : paint) =
     { p with min_zoom = z; fade_zoom = z +. span }
   else { p with min_zoom = z }
 
+(* The lines of the marked routes grow from [min_px] when they appear (as the map says,
+   by network: Style); the local ones are lighter. *)
+let local_alpha = 0.75
+
+let route_paint name (p : paint) (colour : colour) ~metres ~min_px ~max_px =
+  let local = String.ends_with ~suffix:"_local" name in
+  {
+    p with
+    colour =
+      (if local then { colour with a = local_alpha *. colour.a } else colour);
+    width = { metres; min_px; max_px };
+  }
+
 let is_lane_class name =
   String.ends_with ~suffix:"_lanes" name
   || String.ends_with ~suffix:"_lane_left" name
@@ -117,14 +130,10 @@ let outdoor_paint cls (l : Map_manifest.layer) =
       with_min_zoom 12. { p with colour = hex 0x2648d9 }
   | "steps" when is_inline -> with_min_zoom 13. { p with colour = hex 0xc83c28 }
   | "ford" when is_inline -> with_min_zoom 12.5 { p with colour = hex 0x2478cc }
-  | "hiking_route" when is_inline ->
-      with_min_zoom 10.
-        {
-          p with
-          colour = hex ~a:0.82 0xd9381e;
-          width = { metres = 0.; min_px = 2.6; max_px = 3.8 };
-        }
-  | "bicycle_route" when is_inline ->
+  | name when is_inline && Route_sign.is_line ~cycle:false name ->
+      route_paint name p (hex ~a:0.82 0xd9381e) ~metres:150. ~min_px:1.4
+        ~max_px:2.6
+  | name when is_inline && Route_sign.is_line ~cycle:true name ->
       { p with colour = { p.colour with a = 0. } }
   | "embankment" when is_inline && Option.is_none p.offset ->
       with_min_zoom (Float.min p.min_zoom 12.) { p with colour = hex 0x5c5c5c }
@@ -219,14 +228,10 @@ let cycling_paint cls (l : Map_manifest.layer) =
     | "cyclestreet" when is_inline ->
         with_min_zoom 11.5 { p with colour = hex 0xbcd8ff }
     | "cyclestreet" when is_casing -> { p with colour = hex 0x1240e6 }
-    | "bicycle_route" when is_inline ->
-        with_min_zoom 10.
-          {
-            p with
-            colour = hex ~a:0.72 0x7b2cbf;
-            width = { metres = 0.; min_px = 3.2; max_px = 4.5 };
-          }
-    | "hiking_route" when is_inline ->
+    | name when is_inline && Route_sign.is_line ~cycle:true name ->
+        route_paint name p (hex ~a:0.72 0x7b2cbf) ~metres:180. ~min_px:1.6
+          ~max_px:3.2
+    | name when is_inline && Route_sign.is_line ~cycle:false name ->
         { p with colour = { p.colour with a = 0. } }
     | "pedestrian" when is_inline -> { p with colour = hex 0xdfe2f0 }
     | "pedestrian_area" when is_fill -> { p with colour = hex 0xdfe2f0 }
@@ -347,7 +352,9 @@ let dark_paint cls (l : Map_manifest.layer) =
     | "runway" | "taxiway" -> { p with colour = hex 0x3b404d }
     | "ferry" -> { p with colour = hex 0x6c7ac4 }
     | "ford" -> { p with colour = hex 0x3b86d1 }
-    | "bicycle_route" | "hiking_route" ->
+    | name
+      when Route_sign.is_line ~cycle:true name
+           || Route_sign.is_line ~cycle:false name ->
         { p with colour = { p.colour with a = 0. } }
     | "protected_area" when is_outline ->
         { p with colour = hex ~a:p.colour.a 0x3c8c49 }
@@ -435,7 +442,7 @@ let apply_routes theme routes classes layers =
         in
         let colour =
           if not shown then { p.colour with a = 0. }
-          else if theme == Dark then hex ~a:0.8 dark
+          else if theme == Dark then hex ~a:p.colour.a dark
           else p.colour
         in
         { l with paint = { p with colour } }
@@ -445,9 +452,10 @@ let apply_routes theme routes classes layers =
           if l.cls < 0 || l.cls >= Array.length classes then l
           else
             match (classes.(l.cls), l.pass) with
-            | ("bicycle_route" as c), Inline ->
+            | c, Inline when Route_sign.is_line ~cycle:true c ->
                 paint cycling Cycling c 0xb794f6 l
-            | ("hiking_route" as c), Inline -> paint hiking Outdoor c 0xff8a70 l
+            | c, Inline when Route_sign.is_line ~cycle:false c ->
+                paint hiking Outdoor c 0xff8a70 l
             | _ -> l)
         layers
 
@@ -475,6 +483,18 @@ let apply_manifest theme (m : Map_manifest.t) =
 
 let layer_colour theme cls (l : Map_manifest.layer) ~zoom =
   match theme with
+  | _
+    when zoom >. 13.
+         && (match l.pass with Inline -> true | _ -> false)
+         && String.ends_with ~suffix:"_route_local" cls ->
+      (* From zoom 14, the ways do not tell the local routes from the others. *)
+      let c = l.paint.colour in
+      {
+        c with
+        a =
+          c.a
+          *. (1. +. (Float.min 1. (zoom -. 13.) *. ((1. /. local_alpha) -. 1.)));
+      }
   | Outdoor when zoom >=. 16. -> (
       match (cls, l.pass) with
       | "cliff", Inline -> hex ~a:l.paint.colour.a 0x5c5c5c

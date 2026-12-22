@@ -91,14 +91,23 @@ line and resets the dash pattern. Coarser tiers retain independent route lines
 so routes remain visible when the underlying ways are omitted. Older maps
 continue to draw their independent lines at every zoom.
 
+In the coarser tiers the routes have a class for each network
+(`Route_sign.line_class`), and a way that of its widest one, so that the many local
+loops do not hide the long routes. Hiking routes appear from zoom 8 (international
+and national), 10 (regional) and 12.5 (local); cycle routes from 7, 9 and 11.5. A
+section of a long route counts as the route it is part of. The lines are thin at first
+and the local ones lighter. A viewer older than these classes only draws the first below
+zoom 14.
+
 **Signs of the marked routes** (`osm/render/format/route_sign.mli`). Along the paths,
 with the hiking routes: their waymarks, drawn from `osmc:symbol` (white over red for a
 French GR), else their `ref`; with the cycle routes: their `ref` on a sign with round
 ends, coloured by network (blue international, red national, purple regional, grey
 local), else their waymark. At most three side by side, the wider networks first; from
-zoom 11 those of the international, national and regional routes, from 14 all. A symbol
+zoom 10 those of the international and national routes, from 11 also the regional ones,
+from 14 all. A symbol
 with a shape or colour not known gives no sign (then the `ref`), and the `ref` of a link
-of a node network ("12-34") is not shown. They are labels of four classes of their own,
+of a node network ("12-34") is not shown. They are labels of classes of their own,
 whose text says what to draw, so the file format is the same; `osmq render-chunks` joins
 the ways having the same signs and routes. The text also has the names of the routes of
 each sign (`name`, after the `ref` unless it says it; else the `ref`, or the two ends):

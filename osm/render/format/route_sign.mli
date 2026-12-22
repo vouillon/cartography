@@ -114,6 +114,19 @@ val ground_colours : t -> Map_pack.colour * Map_pack.colour
 
 (** {1 Label classes} *)
 
+val line_class : cycle:bool -> network -> string
+(** The class of the lines of the routes below full detail: one for the
+    international and national ones (the only class, of all the routes, in maps
+    before December 22, 2026), one for the regional ones and one for the local
+    ones. A way has the one of its widest network. In full detail, all are drawn
+    as the first. *)
+
+val line_classes : cycle:bool -> string list
+(** All of them. *)
+
+val is_line : cycle:bool -> string -> bool
+(** Whether this class is one of those. *)
+
 val hiking : string
 val hiking_major : string
 val cycling : string

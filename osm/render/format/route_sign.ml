@@ -429,6 +429,21 @@ let routes note =
   | _ :: l ->
       List.map (fun s -> List.filter_map route (String.split_on_char '|' s)) l
 
+(* ---- The lines of the routes ---- *)
+
+let line_class ~cycle network =
+  (if cycle then "bicycle_route" else "hiking_route")
+  ^
+  match network with
+  | International | National -> ""
+  | Regional -> "_regional"
+  | Local -> "_local"
+
+let line_classes ~cycle =
+  List.map (line_class ~cycle) [ National; Regional; Local ]
+
+let is_line ~cycle name = List.exists (String.equal name) (line_classes ~cycle)
+
 (* ---- Label classes ---- *)
 
 let hiking = "hiking_sign"

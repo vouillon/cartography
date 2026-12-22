@@ -243,8 +243,6 @@ end
    one-way roads mapped against their direction ([oneway=-1]) reversed (Line_merge). *)
 let raw_lines ?route_flags ?tier (module M : F.LINES) table =
   let max_zoom = max_zoom_of tier in
-  let bike_route_cls = Style.classify Line [ ("__route_rel", "bicycle") ]
-  and hike_route_cls = Style.classify Line [ ("__route_rel", "hiking") ] in
   let bucket =
     E.func "bucket" Type.int
       [
@@ -280,15 +278,17 @@ let raw_lines ?route_flags ?tier (module M : F.LINES) table =
              match route_flags with
              | Some rf_fn ->
                  let rf = rf_fn oid in
-                 if rf land 1 <> 0 && bike_route_cls >= 0 then begin
+                 let cls = Build.route_class rf ~cycle:true in
+                 if cls >= 0 then begin
                    let o = Rows.record out in
-                   Record.set_int o Raw_line_out.cls bike_route_cls;
+                   Record.set_int o Raw_line_out.cls cls;
                    Record.set_int o Raw_line_out.out_osm_id (oid + (1 lsl 48));
                    Rows.commit out
                  end;
-                 if rf land 2 <> 0 && hike_route_cls >= 0 then begin
+                 let cls = Build.route_class rf ~cycle:false in
+                 if cls >= 0 then begin
                    let o = Rows.record out in
-                   Record.set_int o Raw_line_out.cls hike_route_cls;
+                   Record.set_int o Raw_line_out.cls cls;
                    Record.set_int o Raw_line_out.out_osm_id (oid + (2 lsl 48));
                    Rows.commit out
                  end
@@ -393,9 +393,9 @@ let joined ?route_flags ?tier table =
              if
                Option.is_some route_flags
                &&
-               match Style.name (Slice.Int.get cls_v row) with
-               | "bicycle_route" | "hiking_route" -> true
-               | _ -> false
+               let name = Style.name (Slice.Int.get cls_v row) in
+               Route_sign.is_line ~cycle:true name
+               || Route_sign.is_line ~cycle:false name
              then ()
              else if
                Slice.list_length starts_c row = 1
@@ -610,7 +610,7 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
               ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
               ~hilbert:P.hilbert)
   in
-  let flags = Build.route_flags t in
+  let flags = Build.route_flags t and networks = Build.route_networks t in
   [ poly_source ]
   @ (match lines with
     | Some table ->
@@ -622,7 +622,7 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
     | None ->
         [
           raw_lines
-            ?route_flags:(if shared_routes then None else Some flags)
+            ?route_flags:(if shared_routes then None else Some networks)
             ?tier
             (module F.Lines)
             t.lines;

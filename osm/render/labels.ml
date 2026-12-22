@@ -1076,14 +1076,9 @@ let ref_id_offset = 1 lsl 48
 (* The rows of the signs of marked routes, further offsets of the same kind. *)
 let sign_classes =
   List.mapi
-    (fun k (name, cycle, max_rank) ->
-      ((k + 2) * ref_id_offset, Label_style.index name, cycle, max_rank))
-    [
-      (Route_sign.cycling_major, true, 2);
-      (Route_sign.hiking_major, false, 2);
-      (Route_sign.cycling, true, 3);
-      (Route_sign.hiking, false, 3);
-    ]
+    (fun k (cls, cycle, max_rank) ->
+      ((k + 2) * ref_id_offset, cls, cycle, max_rank))
+    Label_style.route_signs
 
 let label_ways (t : Build.tables) =
   let signs_of = Build.route_signs t in

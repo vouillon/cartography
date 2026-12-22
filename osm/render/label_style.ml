@@ -163,9 +163,13 @@ let classes =
       ~base:605_000 ~text_colour:dark ~fill:(hex 0xf2d06b)
       ~border:(hex 0x9a7e2c);
     (* The signs of marked routes (Route_sign draws them; these colours are only for a
-       client that does not know them). From zoom 14 all those of a way, before that
-       those of the routes that are not local; after the names of the roads, which
+       client that does not know them). From zoom 14 all those of a way, from 11 those
+       of the routes that are not local, from 10 those of the international and national
+       ones (in a class of the same name, for the clients that know the others); after the names of the roads, which
        would else be gone from the streets of a town. *)
+    route_sign Route_sign.cycling_major ~min_zoom:10. ~max_zoom:11.
+      ~base:602_000;
+    route_sign Route_sign.hiking_major ~min_zoom:10. ~max_zoom:11. ~base:601_000;
     route_sign Route_sign.cycling_major ~min_zoom:11. ~max_zoom:14.
       ~base:602_000;
     route_sign Route_sign.hiking_major ~min_zoom:11. ~max_zoom:14. ~base:601_000;
@@ -182,6 +186,23 @@ let index name =
     else go (i + 1)
   in
   go 0
+
+let route_signs =
+  let at name min_zoom =
+    Option.get
+      (Array.find_index
+         (fun c -> String.equal c.style.name name && c.min_zoom =. min_zoom)
+         classes)
+  in
+  Route_sign.
+    [
+      (at cycling_major 10., true, 1);
+      (at hiking_major 10., false, 1);
+      (at cycling_major 11., true, 2);
+      (at hiking_major 11., false, 2);
+      (at cycling 14., true, 3);
+      (at hiking 14., false, 3);
+    ]
 
 let styles () = Array.map (fun c -> c.style) classes
 

@@ -1205,13 +1205,34 @@ let class_defs =
        and bridges, which reach z=231, and below power lines/aerialways).
        Hidden by default in General/Dark (alpha 0) and highlighted in
        Cycling / Outdoor themes. *)
+    (* By network (Route_sign.line_class), the widest first on the map and drawn last:
+       the many local routes would hide the long ones. From zoom 14 the ways have two
+       bits instead, and all the routes are drawn as the first class. *)
+    line "bicycle_route_local"
+      (is "__route_rel" [ "bicycle_local" ])
+      [ stroke ~min_zoom:11.5 ~z:232 (hex ~a:0. 0x6b28d9) (pixels 3.2) ];
+    line "hiking_route_local"
+      (is "__route_rel" [ "hiking_local" ])
+      [
+        stroke ~min_zoom:12.5 ~z:232 ~dash:(dashes 7. 4.) (hex ~a:0. 0xd9381e)
+          (pixels 2.6);
+      ];
+    line "bicycle_route_regional"
+      (is "__route_rel" [ "bicycle_regional" ])
+      [ stroke ~min_zoom:9. ~z:232 (hex ~a:0. 0x6b28d9) (pixels 3.2) ];
+    line "hiking_route_regional"
+      (is "__route_rel" [ "hiking_regional" ])
+      [
+        stroke ~min_zoom:10. ~z:232 ~dash:(dashes 7. 4.) (hex ~a:0. 0xd9381e)
+          (pixels 2.6);
+      ];
     line "bicycle_route"
       (is "__route_rel" [ "bicycle" ])
-      [ stroke ~min_zoom:10. ~z:232 (hex ~a:0. 0x6b28d9) (pixels 3.2) ];
+      [ stroke ~min_zoom:7. ~z:232 (hex ~a:0. 0x6b28d9) (pixels 3.2) ];
     line "hiking_route"
       (is "__route_rel" [ "hiking" ])
       [
-        stroke ~min_zoom:10. ~z:232 ~dash:(dashes 7. 4.) (hex ~a:0. 0xd9381e)
+        stroke ~min_zoom:8. ~z:232 ~dash:(dashes 7. 4.) (hex ~a:0. 0xd9381e)
           (pixels 2.6);
       ];
     line "tunnel_water"
@@ -2009,6 +2030,16 @@ let compile_classifier geometry ~keys:kc ~values:vc =
     let k0 = C.row_start kc row and k1 = C.row_end kc row in
     let v0 = C.row_start vc row in
     run kc vc k0 v0 (k1 - k0)
+
+let route_class =
+  let classes cycle =
+    Array.init 4 (fun rank ->
+        let name = Route_sign.line_class ~cycle (Route_sign.of_rank rank) in
+        Option.value ~default:(-1)
+          (Array.find_index (fun c -> String.equal c.name name) classes))
+  in
+  let cycling = classes true and hiking = classes false in
+  fun ~cycle rank -> (if cycle then cycling else hiking).(rank)
 
 let has_fill i =
   List.exists

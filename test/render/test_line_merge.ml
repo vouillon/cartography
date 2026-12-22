@@ -860,7 +860,16 @@ let test_classifier () =
           if classes.(l.cls) = name then Float.max a l.paint.colour.a else a)
         0. tl
     in
-    (alpha "bicycle_route" > 0., alpha "hiking_route" > 0.)
+    let all cycle =
+      let shown =
+        List.map
+          (fun c -> alpha c > 0.)
+          (Map_format.Route_sign.line_classes ~cycle)
+      in
+      assert (List.for_all (Bool.equal (List.hd shown)) shown);
+      List.hd shown
+    in
+    (all true, all false)
   in
   check "Map_theme routes: the theme's, or as chosen in every theme"
     (List.for_all
@@ -880,6 +889,20 @@ let test_classifier () =
             { off with cycling = Some true })
        = (false, true)
     && T.switch_routes ~from:T.General T.Dark off = off)
+    "";
+  check "marked routes: the wider the network, the sooner; a way has the widest"
+    (let zoom ~cycle rank =
+       Style.classes.(Style.route_class ~cycle rank).layers
+       |> List.fold_left
+            (fun z (l : Style.layer) -> Float.min z l.paint.min_zoom)
+            infinity
+     in
+     List.map (zoom ~cycle:false) [ 0; 1; 2; 3 ] = [ 8.; 8.; 10.; 12.5 ]
+     && List.map (zoom ~cycle:true) [ 0; 1; 2; 3 ] = [ 7.; 7.; 9.; 11.5 ]
+     && Osm_render.Build.join_flags 0b001101 0b101010 = 0b101111
+     && Osm_render.Build.join_flags 0b001101 0b000101 = 0b000101
+     && Osm_render.Build.network_rank 0b101010 ~cycle:false = Some 2
+     && Osm_render.Build.network_rank 0b101010 ~cycle:true = None)
     "";
   check "Map_theme POI zoom promotion/demotion"
     (T.label_zoom T.Outdoor "poi_peak" 14. < 14.

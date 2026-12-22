@@ -47,6 +47,11 @@ val count : int
 val index : string -> int
 (** @raise Not_found *)
 
+val route_signs : (int * bool * int) list
+(** The classes of the signs of marked routes: the class, whether of cycle
+    routes, the greatest rank of their networks ({!Map_format.Route_sign.rank}).
+*)
+
 val styles : unit -> Map_format.Map_labels.style array
 
 val place_class : Style.tags -> int option

@@ -53,6 +53,10 @@ val compile_classifier :
   int
 (** Zero-allocation {!classify} over dictionary-coded tag slices. *)
 
+val route_class : cycle:bool -> int -> int
+(** The class of the lines of the marked routes of a network
+    ({!Map_format.Route_sign.rank}). *)
+
 val has_fill : int -> bool
 (** The class has a [Fill] layer (its polygons are triangulated). *)
 

@@ -805,14 +805,19 @@ let test_style () =
     (Label_style.area_min_zoom ~cls:water ~area_m2:1e10
     < Label_style.area_min_zoom ~cls:water ~area_m2:1e5)
     "";
-  check "styles: one per class, names unique"
+  check "styles: one per class, names unique but for the signs of main routes"
     (let s = Label_style.styles () in
+     let names =
+       Array.to_list (Array.map (fun (s : Map_labels.style) -> s.name) s)
+     in
+     let twice =
+       List.filter
+         (fun n -> List.length (List.filter (String.equal n) names) > 1)
+         (List.sort_uniq compare names)
+     in
      Array.length s = Label_style.count
-     && List.length
-          (List.sort_uniq compare
-             (Array.to_list
-                (Array.map (fun (s : Map_labels.style) -> s.name) s)))
-        = Array.length s)
+     && twice = List.sort compare Route_sign.[ cycling_major; hiking_major ]
+     && List.length names = List.length (List.sort_uniq compare names) + 2)
     "";
   check "road ref shields: class, first-ref extraction and style"
     (let styles = Label_style.styles () in

@@ -478,10 +478,8 @@ let rev_in_place a =
 
 let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
   let route_flags =
-    if only_directed_classes then fun _ -> 0 else Build.route_flags t
+    if only_directed_classes then fun _ -> 0 else Build.route_networks t
   in
-  let bike_route_cls = Style.classify Line [ ("__route_rel", "bicycle") ]
-  and hike_route_cls = Style.classify Line [ ("__route_rel", "hiking") ] in
   let source ~with_routes (module M : F.LINES) table =
     Q.scan table
     |> Q.flat_map_batch ~at_most_one:(not with_routes) "classify_line" Line.def
@@ -574,8 +572,8 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                        Rows.commit out
                      end
                    in
-                   if rf land 1 <> 0 then emit_route bike_route_cls (1 lsl 48);
-                   if rf land 2 <> 0 then emit_route hike_route_cls (2 lsl 48)
+                   emit_route (Build.route_class rf ~cycle:true) (1 lsl 48);
+                   emit_route (Build.route_class rf ~cycle:false) (2 lsl 48)
                  end
              end)
     |> Q.select

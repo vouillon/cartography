@@ -36,6 +36,21 @@ val route_flags : tables -> int -> int
     = hiking/foot route; proposed routes excluded). Returns [0] when no base
     relation tables are available. *)
 
+val route_networks : tables -> int -> int
+(** The same bits, with the networks of the routes ({!network_rank}). *)
+
+val join_flags : int -> int -> int
+(** Of a way on two routes: the bits of both, with the widest networks. *)
+
+val network_rank : int -> cycle:bool -> int option
+(** The least rank ({!Map_format.Route_sign.rank}: the widest network) of the
+    cycle or hiking routes, if any, from {!route_networks}. A section of a long
+    route has at least the rank of the route. *)
+
+val route_class : int -> cycle:bool -> int
+(** The {!Style} class of its line, from {!route_networks}; -1: no such route.
+*)
+
 type route_sign = {
   cycle : bool;  (** A cycle route, else a hiking route. *)
   rank : int;  (** Of its network ({!Map_format.Route_sign.rank}). *)

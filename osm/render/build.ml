@@ -30,12 +30,32 @@ type route_cache = {
 
 let last_routes : route_cache option Atomic.t = Atomic.make None
 
+(* The flags of a way: bit 0 a cycle route, bit 1 a hiking route, then the rank of the
+   widest network of each, on two bits. *)
+let rank_shift bit = if bit = 1 then 2 else 4
+
+let join_flags a b =
+  let kind bit =
+    let rank f = (f lsr rank_shift bit) land 3 in
+    match (a land bit <> 0, b land bit <> 0) with
+    | false, false -> 0
+    | true, false -> bit lor (rank a lsl rank_shift bit)
+    | false, true -> bit lor (rank b lsl rank_shift bit)
+    | true, true -> bit lor (min (rank a) (rank b) lsl rank_shift bit)
+  in
+  kind 1 lor kind 2
+
+let network_rank flags ~cycle =
+  let bit = if cycle then 1 else 2 in
+  if flags land bit = 0 then None else Some ((flags lsr rank_shift bit) land 3)
+
 let compute_route_flags db =
   let way_flags = Int_tbl.create 4096 in
   let module RT = Osm_base.Rel_tags in
   let module RM = Osm_base.Rel_members in
   if Db.mem db RT.path && Db.mem db RM.path then begin
     let rel_bits = Int_tbl.create 1024 in
+    let ranks = Int_tbl.create 1024 in
     Q.scan (RT.table db)
     |> Q.select [ RT.rel; RT.key; RT.value ]
     |> Q.iter_batches (fun b ->
@@ -45,8 +65,10 @@ let compute_route_flags db =
         let vc = Slice.String_codes.of_slice (Batch.column b RT.value) in
         let k_type = Slice.String_codes.find_code kc "type"
         and k_route = Slice.String_codes.find_code kc "route"
-        and k_state = Slice.String_codes.find_code kc "state" in
+        and k_state = Slice.String_codes.find_code kc "state"
+        and k_network = Slice.String_codes.find_code kc "network" in
         let v_route = Slice.String_codes.find_code vc "route"
+        and v_superroute = Slice.String_codes.find_code vc "superroute"
         and v_bicycle = Slice.String_codes.find_code vc "bicycle"
         and v_mtb = Slice.String_codes.find_code vc "mtb"
         and v_hiking = Slice.String_codes.find_code vc "hiking"
@@ -54,9 +76,16 @@ let compute_route_flags db =
         and v_proposed = Slice.String_codes.find_code vc "proposed" in
         for i = 0 to n - 1 do
           let k = Slice.String_codes.code kc i in
+          if k >= 0 && k = k_network then begin
+            let v = Slice.String_codes.(get_string vc (code vc i)) in
+            Int_tbl.replace ranks (Slice.Int.get rel_c i)
+              Route_sign.(rank (network (Some v)))
+          end;
           let bit =
             if k >= 0 && k = k_type then
-              if v_route >= 0 && Slice.String_codes.code vc i = v_route then 1
+              let v = Slice.String_codes.code vc i in
+              if v_route >= 0 && v = v_route then 1
+              else if v_superroute >= 0 && v = v_superroute then 16
               else 0
             else if k >= 0 && k = k_route then
               let v = Slice.String_codes.code vc i in
@@ -77,13 +106,51 @@ let compute_route_flags db =
             let prev = Option.value (Int_tbl.find_opt rel_bits r) ~default:0 in
             Int_tbl.replace rel_bits r (prev lor bit)
         done);
+    (* A section of a long route has the rank of the route, if wider. *)
+    let bits r = Option.value (Int_tbl.find_opt rel_bits r) ~default:0 in
+    let rank r = Option.value (Int_tbl.find_opt ranks r) ~default:3 in
+    let parts = ref [] in
+    Q.scan (RM.table db)
+    |> Q.select [ RM.rel; RM.member_type; RM.member ]
+    |> Q.iter_batches (fun b ->
+        let rel_c = Slice.Int.of_slice (Batch.column b RM.rel) in
+        let mt_c =
+          Slice.String_codes.of_slice (Batch.column b RM.member_type)
+        in
+        let mem_c = Slice.Int.of_slice (Batch.column b RM.member) in
+        let v_rel = Slice.String_codes.find_code mt_c "relation" in
+        if v_rel >= 0 then
+          for i = 0 to Batch.length b - 1 do
+            if Slice.String_codes.code mt_c i = v_rel then begin
+              let whole = Slice.Int.get rel_c i
+              and part = Slice.Int.get mem_c i in
+              let w = bits whole in
+              if w land 17 <> 0 && w land 8 = 0 && w land bits part land 6 <> 0
+              then parts := (whole, part) :: !parts
+            end
+          done);
+    let rec spread () =
+      let changed =
+        List.fold_left
+          (fun changed (whole, part) ->
+            let r = rank whole in
+            if r < rank part then begin
+              Int_tbl.replace ranks part r;
+              true
+            end
+            else changed)
+          false !parts
+      in
+      if changed then spread ()
+    in
+    spread ();
     let rel_route = Int_tbl.create 512 in
     Int_tbl.iter
       (fun r bits ->
         if bits land 1 <> 0 && bits land 8 = 0 then
           let f =
-            (if bits land 2 <> 0 then 1 else 0)
-            lor if bits land 4 <> 0 then 2 else 0
+            (if bits land 2 <> 0 then 1 lor (rank r lsl rank_shift 1) else 0)
+            lor if bits land 4 <> 0 then 2 lor (rank r lsl rank_shift 2) else 0
           in
           if f <> 0 then Int_tbl.replace rel_route r f)
       rel_bits;
@@ -108,7 +175,7 @@ let compute_route_flags db =
                     let prev =
                       Option.value (Int_tbl.find_opt way_flags w) ~default:0
                     in
-                    Int_tbl.replace way_flags w (prev lor f)
+                    Int_tbl.replace way_flags w (join_flags prev f)
             done)
   end;
   way_flags
@@ -374,13 +441,22 @@ let route_signs (t : tables) =
               (List.map (fun i -> signs.(i)) l))
   | _ -> fun _ -> []
 
-let route_flags (t : tables) =
+let route_networks (t : tables) =
   match Atomic.get last_routes with
   | Some c when c.tbl == t.lines ->
       let tbl = Lazy.force c.flags in
       if Int_tbl.length tbl = 0 then fun _ -> 0
       else fun w -> Option.value (Int_tbl.find_opt tbl w) ~default:0
   | _ -> fun _ -> 0
+
+let route_class flags ~cycle =
+  match network_rank flags ~cycle with
+  | Some rank -> Style.route_class ~cycle rank
+  | None -> -1
+
+let route_flags t =
+  let networks = route_networks t in
+  fun w -> networks w land 3
 
 let tables_of_db db =
   let sea =

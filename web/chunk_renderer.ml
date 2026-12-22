@@ -683,11 +683,13 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     if smooth && m.chunk_format = 3 then begin
       let smooth_class name =
         road_class name
+        || Route_sign.is_line ~cycle:true name
+        || Route_sign.is_line ~cycle:false name
         ||
         match name with
-        | "bicycle_route" | "hiking_route" | "rail" | "rail_service" | "tram"
-        | "subway" | "tunnel_rail" | "river" | "river_intermittent" | "stream"
-        | "stream_intermittent" | "tunnel_water" | "running_track_line" ->
+        | "rail" | "rail_service" | "tram" | "subway" | "tunnel_rail" | "river"
+        | "river_intermittent" | "stream" | "stream_intermittent"
+        | "tunnel_water" | "running_track_line" ->
             true
         | _ -> false
       in
