@@ -67,6 +67,8 @@ type app = {
   mutable update_offline_cta : unit -> unit;
   mutable toggle_offline : unit -> unit;
   mutable map_shown : unit -> unit;
+  mutable update_ready : string -> unit;
+      (** A reload would bring a new version, of what the message says. *)
   mutable route_btn : Dom_html.buttonElement Js.t option;
   mutable route_toggle : unit -> unit;
   mutable attach_route : Routing.t * string -> unit;
@@ -2252,6 +2254,7 @@ let inertia_config () : Inertia.config =
 let fail hud msg =
   Gl.report msg;
   Hud.show_errors hud;
+  Notice.show ~dismissable:false "The map could not start";
   Js.Unsafe.set
     (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
     (Js.string "failed")
@@ -2936,6 +2939,9 @@ let svg_locate =
 let svg_star =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5l2.9 6.1 6.7.9-4.9 4.6 1.2 6.7-5.9-3.2-5.9 3.2 1.2-6.7-4.9-4.6 6.7-.9z"/></svg>|}
 
+let svg_reload =
+  {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.6-5.9L20 8.5"/><path d="M20 3.5v5h-5"/></svg>|}
+
 let svg_gpx =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="5.5" r="2.5"/><path d="M8 18.5h7.5a3.25 3.25 0 0 0 0-6.5h-7a3.25 3.25 0 0 1 0-6.5H16"/></svg>|}
 
@@ -3065,6 +3071,13 @@ let install_credits () =
 let install_menu app =
   let menu = Menu.create () in
   let item id icon label f = Menu.item menu ~id ~icon ~label f in
+  (* Once the notice is dismissed. *)
+  let update = item "btn-update" svg_reload "Reload to update" Notice.reload in
+  update##.style##.display := Js.string "none";
+  app.update_ready <-
+    (fun message ->
+      Notice.show message ~on_dismiss:(fun () ->
+          update##.style##.display := Js.string ""));
   let drawer id icon label d =
     ignore
       (item id icon label (fun () -> Drawer.show d)
@@ -3600,6 +3613,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       update_offline_cta = ignore;
       toggle_offline = ignore;
       map_shown = ignore;
+      update_ready = Notice.show;
       route_btn = None;
       route_toggle = ignore;
       attach_route = ignore;
@@ -3713,7 +3727,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   (* M8: the offline store's hooks, the service worker of the app shell. *)
   Offline.install_hook ();
   Offline.register_shell param ~on_update:(fun () ->
-      app.toast "New version of the app: reload to use it");
+      app.update_ready "New version of the app");
   (* bench=NAME (benchmode=warm|cold, frames=N): the benchmark mode, once loaded. *)
   (match param "bench" with
   | Some name -> (
@@ -4167,8 +4181,27 @@ let start_map hud url buf ~fetch_ms ~routing =
   | _ -> ());
   update_cta ();
   if Map_manifest.has_icons_file m then load_icons a m ~url;
-  Offline.set_on_later (fun () -> a.toast "New map version: reload to see it");
+  Offline.set_on_later (fun () -> a.update_ready "New map version");
   a
+
+(* Looks for a newer build now, then when the user comes back to the page, at most once
+   an hour: an installed app may stay open for days. *)
+let keep_up_to_date () =
+  let last = ref (now ()) in
+  Offline.check_update ();
+  ignore
+    (Dom_html.addEventListener document
+       (Dom_html.Event.make "visibilitychange")
+       (Dom_html.handler (fun _ ->
+            let hidden =
+              Js.to_bool (Js.Unsafe.get document (Js.string "hidden"))
+            in
+            if (not hidden) && now () -. !last >. 3_600_000. then begin
+              last := now ();
+              Offline.check_update ()
+            end;
+            Js._true))
+       Js._false)
 
 (* Calls [k] once the view's chunks are drawn, or after 10 s. *)
 let when_shown app k =
@@ -4339,7 +4372,7 @@ let () =
                         load_routing ~pack:url
                         |> Promise.map (Option.iter (attach_late app))
                       else Promise.resolve ())
-                     |> Promise.map Offline.check_update
+                     |> Promise.map keep_up_to_date
                      |> ignore)
                end
                else begin

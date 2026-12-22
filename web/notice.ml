@@ -1,0 +1,39 @@
+open Js_of_ocaml
+
+let document = Dom_html.document
+let reload () = Dom_html.window##.location##reload
+let shown = ref false
+
+let button cls label f =
+  let b = Dom_html.createButton document in
+  b##.className := Js.string cls;
+  b##.textContent := Js.some (Js.string label);
+  b##.onclick :=
+    Dom_html.handler (fun _ ->
+        f ();
+        Js._false);
+  b
+
+let show ?(dismissable = true) ?(on_dismiss = ignore) message =
+  if not !shown then begin
+    shown := true;
+    let el = Dom_html.createDiv document in
+    el##.id := Js.string "notice";
+    if not dismissable then el##.className := Js.string "alone";
+    el##setAttribute (Js.string "role") (Js.string "status");
+    let text = Dom_html.createSpan document in
+    text##.textContent := Js.some (Js.string message);
+    Dom.appendChild el text;
+    Dom.appendChild el (button "notice-reload" "Reload" reload);
+    if dismissable then begin
+      let x =
+        button "notice-close" "×" (fun () ->
+            shown := false;
+            Dom.removeChild document##.body el;
+            on_dismiss ())
+      in
+      x##setAttribute (Js.string "aria-label") (Js.string "Later");
+      Dom.appendChild el x
+    end;
+    Dom.appendChild document##.body el
+  end
