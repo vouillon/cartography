@@ -2304,6 +2304,15 @@ group 2; the Opéra Garnier from
 16.25 (17.5 before), Notre-Dame de Paris from 17 (16.25 before: its three lines reach the
 quay below it).
 
+**Balanced multiline labels** (December 22, 2026). The page and label worker use
+the same line breaks for points of interest, areas and other styles with a positive
+`wrap_chars`. At the narrowest width that respects the style and line limit,
+`Label_place.wrap` chooses the fewest lines, then minimises the sum of their
+squared lengths, including the last line. For example, `Palais de Justice de Paris`
+wraps as `Palais de\nJustice\nde Paris`. The wrapper counts Unicode code points
+so it needs no extra font measurements. Placement still uses the measured width
+of the widest line.
+
 **Tests and benchmarks**: `__map.labelStats()` and the benchmark's results add
 `poiCandidates` and `pois` (points of interest eligible and placed, those with an icon;
 `placed` and `candidates` count the labels only, the house numbers of the second pass

@@ -139,13 +139,13 @@ val max_lines : int
 (** 3: the most lines of a wrapped label's name. *)
 
 val wrap : ?chars:int -> ?lines:int -> string -> string
-(** [wrap ~chars ~lines text]: [text] cut into lines ([\n] between them) of at
-    most [chars] (default {!wrap_chars}) code points where it can: at its spaces
-    and after its hyphens, never within a word (a longer word is a line of its
-    own), the lines filled in turn. If that makes more than [lines] (default
-    {!max_lines}) lines, the lines are widened, one code point at a time, until
-    it does not (nothing is cut off). [chars <= 0]: unchanged; [lines <= 0]: no
-    limit. *)
+(** [wrap ~chars ~lines text] breaks [text] at spaces and after hyphens. Lines
+    fit [chars] code points (default {!wrap_chars}) where possible, with longer
+    unbreakable words on their own. The width increases only enough to fit
+    [lines] (default {!max_lines}) without truncation. Among layouts with the
+    fewest lines, minimise the sum of squared line lengths, favouring fuller
+    earlier lines on ties. [chars <= 0] disables wrapping and [lines <= 0]
+    removes the line limit. *)
 
 val is_area_class : string -> bool
 (** [true] for area label classes whose names wrap onto multiple lines. *)

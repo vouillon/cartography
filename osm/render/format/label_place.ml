@@ -618,67 +618,119 @@ let utf8_length s =
   String.iter (fun ch -> if Char.code ch land 0xC0 <> 0x80 then incr n) s;
   !n
 
-let wrap_at ~chars text =
-  if chars <= 0 || utf8_length text <= chars then text
-  else begin
-    (* The pieces: the words, cut after their hyphens; [true] for a word's last. *)
-    let pieces =
-      List.concat_map
-        (fun w ->
-          let parts = String.split_on_char '-' w in
-          let n = List.length parts in
-          List.mapi
-            (fun k p -> if k < n - 1 then (p ^ "-", false) else (p, true))
-            parts)
-        (List.filter
-           (fun w -> not (String.equal w ""))
-           (String.split_on_char ' ' text))
-    in
-    let b = Buffer.create (String.length text + 4) in
-    let cur = ref 0 and space = ref false in
-    List.iter
-      (fun (p, last) ->
-        let l = utf8_length p in
-        (* The empty piece after a word's final hyphen: no break for it. *)
-        if l = 0 then ()
-        else if Buffer.length b = 0 then begin
-          Buffer.add_string b p;
-          cur := l
-        end
-        else begin
-          let sep = if !space then 1 else 0 in
-          if !cur + sep + l <= chars then begin
-            if !space then Buffer.add_char b ' ';
-            Buffer.add_string b p;
-            cur := !cur + sep + l
-          end
-          else begin
-            Buffer.add_char b '\n';
-            Buffer.add_string b p;
-            cur := l
-          end
-        end;
-        space := last)
-      pieces;
-    Buffer.contents b
-  end
-
 let line_count text =
   let n = ref 1 in
   String.iter (fun ch -> if Char.equal ch '\n' then incr n) text;
   !n
 
+(* A break is possible before each piece. A space disappears at a break,
+   whereas a hyphen stays on the preceding piece. *)
+type wrap_piece = { first : int; bytes : int; len : int; space : int }
+
+let wrap_pieces text =
+  let pieces = ref [] and first = ref 0 and len = ref 0 in
+  let finish stop =
+    if stop > !first then begin
+      let space =
+        if !first > 0 && Char.equal text.[!first - 1] ' ' then 1 else 0
+      in
+      pieces :=
+        { first = !first; bytes = stop - !first; len = !len; space } :: !pieces;
+      len := 0
+    end
+  in
+  String.iteri
+    (fun i ch ->
+      if Char.equal ch ' ' then begin
+        finish i;
+        first := i + 1
+      end
+      else begin
+        if Char.code ch land 0xC0 <> 0x80 then incr len;
+        if Char.equal ch '-' then begin
+          finish (i + 1);
+          first := i + 1
+        end
+      end)
+    text;
+  finish (String.length text);
+  Array.of_list (List.rev !pieces)
+
+(* Greedy packing gives the minimum line count for a given width. Widen
+   only if needed, without rebuilding the text at every trial width. *)
+let wrap_width ~chars ~lines pieces n =
+  let fits width =
+    let count = ref 1 and used = ref 0 in
+    Array.iter
+      (fun p ->
+        let width' = !used + p.space + p.len in
+        if !used = 0 then used := p.len
+        else if width' <= width then used := width'
+        else begin
+          incr count;
+          used := p.len
+        end)
+      pieces;
+    !count <= lines
+  in
+  let rec search lo hi =
+    if lo = hi then lo
+    else
+      let mid = lo + ((hi - lo) / 2) in
+      if fits mid then search lo mid else search (mid + 1) hi
+  in
+  if lines <= 0 || fits chars then chars else search (chars + 1) n
+
 let wrap ?(chars = wrap_chars) ?(lines = max_lines) text =
-  let w = wrap_at ~chars text in
-  if lines <= 0 || line_count w <= lines then w
+  if chars <= 0 || lines = 1 then text
   else
-    (* Wider lines, as narrow as gives at most [lines]. *)
     let n = utf8_length text in
-    let rec go c =
-      let w = wrap_at ~chars:c text in
-      if c >= n || line_count w <= lines then w else go (c + 1)
-    in
-    go (chars + 1)
+    if n <= chars then text
+    else begin
+      let pieces = wrap_pieces text in
+      let width = wrap_width ~chars ~lines pieces n in
+      (* For each suffix, prefer the fewest lines, then the least sum of
+         squared lengths, including the last line. On a tie fill the earlier
+         line more. An oversized piece always fits on its own. *)
+      let m = Array.length pieces in
+      let count = Array.make (m + 1) 0 and cost = Array.make (m + 1) 0. in
+      let next = Array.make m 0 in
+      for i = m - 1 downto 0 do
+        let rec consider j used =
+          if j < m then begin
+            let p = pieces.(j) in
+            let len = if i = j then p.len else used + p.space + p.len in
+            if i = j || len <= width then begin
+              let k = j + 1 in
+              let lines = 1 + count.(k)
+              and score = cost.(k) +. (float len *. float len) in
+              if
+                i = j
+                || lines < count.(i)
+                || (lines = count.(i) && score <=. cost.(i))
+              then begin
+                count.(i) <- lines;
+                cost.(i) <- score;
+                next.(i) <- k
+              end;
+              consider k len
+            end
+          end
+        in
+        consider i 0
+      done;
+      let b = Buffer.create (String.length text + 4) and start = ref 0 in
+      Array.iteri
+        (fun i p ->
+          if i = !start then begin
+            if i > 0 then Buffer.add_char b '\n';
+            start := next.(i)
+          end
+          else if p.space > 0 then Buffer.add_char b ' ';
+          Buffer.add_substring b text p.first p.bytes)
+        pieces;
+      Buffer.contents b
+    end
 
 let is_area_class = function
   | "water" | "protected_area" | "glacier" | "park" | "pedestrian_area"

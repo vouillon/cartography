@@ -1762,7 +1762,11 @@ let test_wrap () =
       ("Pharmacie", "Pharmacie");
       ("Opéra Garnier", "Opéra\nGarnier");
       ("Cathédrale Notre-Dame de Paris", "Cathédrale\nNotre-Dame\nde Paris");
-      ("Saint-Germain-des-Prés", "Saint-\nGermain-des-\nPrés");
+      ("Musée de la Mer", "Musée de\nla Mer");
+      ("Palais de Justice de Paris", "Palais de\nJustice\nde Paris");
+      ("Saint-Germain-des-Prés", "Saint-\nGermain-\ndes-Prés");
+      (* Equally balanced breaks favour the fuller first line. *)
+      ("Grande rue Royale", "Grande rue\nRoyale");
       ("Supercalifragilistic", "Supercalifragilistic");
       ("Hôtel Supercalifragilistic", "Hôtel\nSupercalifragilistic");
       ( "Institut Supérieur du Management Public et Politique",
@@ -1814,6 +1818,13 @@ let test_wrap () =
     && String.equal (P.wrap ~chars:0 "Opéra Garnier") "Opéra Garnier"
     && P.line_count "a\nb\nc" = 3)
     (String.concat "; " bad);
+  check "balanced breaks respect the requested line limit and word boundaries"
+    (let name = "Musée de la Mer" in
+     String.equal (P.wrap ~chars:5 ~lines:1 name) name
+     && String.equal (P.wrap ~chars:5 ~lines:2 name) "Musée de\nla Mer"
+     && String.equal (P.wrap ~chars:5 ~lines:0 name) "Musée\nde la\nMer"
+     && String.equal (P.wrap ~chars:10 "Nord- Est Paris") "Nord- Est\nParis")
+    "";
   check "area labels wrapped at 14 characters; non-area point/road unchanged"
     (String.equal
        (P.label_text ~icon:0. ~cls_name:"park" "Jardin du Luxembourg")
@@ -1900,7 +1911,7 @@ let test_primitives () =
     (String.equal
        (P.label_text ~wrap_chars:14 ~icon:0. ~cls_name:"village"
           "Saint-Rémy-en-Bouzemont")
-       "Saint-Rémy-en-\nBouzemont"
+       "Saint-Rémy-\nen-Bouzemont"
     && String.equal
          (P.label_text ~wrap_chars:10 ~icon:0. ~cls_name:"city" "New York City")
          "New York\nCity")
