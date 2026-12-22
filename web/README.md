@@ -1807,16 +1807,22 @@ line-joining key of their own, and their labels are gone): Île-de-France 140,58
 
 The chunked viewer draws paper grain on the background and opaque fills.
 The same fill pass adds rounded canopy patches to woodland, broken fracture
-lines to bare rock, angular fragments to scree and fine rounded pebbles to
-shingle. The textures follow the paper's Mercator coordinates across chunk
+lines to bare rock, angular fragments to scree, fine rounded pebbles to
+shingle and short horizontal ripples to water and sea polygons. The textures
+follow the paper's Mercator coordinates across chunk
 boundaries and fade in smoothly between these zoom levels. The strength of
 the paper grain itself stays unchanged. Canopy patches are kept smaller and
 fainter than small hills, so that hillshade stays legible under woodland.
 
 | Surface | z10 and below | z11 | z12 | z13 | z14 | z15 and above |
 |---|---:|---:|---:|---:|---:|---:|
-| Woodland and bare rock | 0% | 10% | 30% | 60% | 85% | 100% |
+| Woodland, bare rock and water | 0% | 10% | 30% | 60% | 85% | 100% |
 | Scree and shingle | 0% | 0% | 10% | 30% | 65% | 100% |
+
+River and canal centrelines use the same grain and ripples as the surrounding
+water, so a line crossing a water polygon leaves its texture continuous.
+They use a separate solid stroke shader in the existing line pass. Streams,
+intermittent water and swimming pools keep their previous styling.
 
 Older maps group all three stone surfaces under `rock` and display the
 bare-rock texture for them. Rebuild with `osmq render-chunks` to distinguish

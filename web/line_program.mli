@@ -15,10 +15,19 @@ type t
 
 val create : Gl.ctx -> t
 
-val use : t -> ppu:float -> w:float -> h:float -> unit
+type solid_prog
+
+val create_solid :
+  Gl.ctx -> name:string -> shade:string -> solid_prog * WebGL.program Js.t
+(** A variant for plain round-cap strokes. [shade] defines the GLSL function
+    [vec4 stroke_colour(vec4 colour)] applied before edge antialiasing. The
+    returned WebGL program allows looking up its extra uniforms. *)
+
+val use : ?solid:solid_prog -> t -> ppu:float -> w:float -> h:float -> unit
 (** Makes it current (program, its empty vertex array, texture unit 0) for a
     drawing buffer of [w] by [h] device pixels at [ppu] device pixels per
-    Mercator metre. *)
+    Mercator metre. With [solid], binds that variant for setting its uniforms
+    and drawing solid strokes until the next [use]. *)
 
 val bind_points : t -> texture:WebGL.texture Js.t -> width:int -> unit
 

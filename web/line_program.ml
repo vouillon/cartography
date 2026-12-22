@@ -7,7 +7,7 @@ open Js_of_ocaml
    lanes (measured faster than 4-vertex [drawElementsInstanced] on both Intel Xe and
    Pixel 8a Mali G715).
 
-   Two programs share the same VAO:
+   The stroke programs share the same VAO:
    - [solid_vertex]/[solid_fragment]: plain solid round-cap strokes (mode 0, butt 0,
      offset 0 — ~80-85% of strokes). Minimal VS (2 texelFetches, no u_last), 3 varying
      floats, mediump FP16 distance/alpha, and NO discard (keeps Mali Early-Z / FPK
@@ -63,7 +63,7 @@ void main() {
 }
 |}
 
-let solid_fragment =
+let solid_fragment shade =
   {|#version 300 es
 precision mediump float;
 in highp vec2 v_pos;
@@ -71,13 +71,16 @@ flat in highp float v_len;
 uniform mediump vec4 u_colour;  // premultiplied
 uniform mediump float u_half_width;
 out mediump vec4 o_colour;
+|}
+  ^ shade
+  ^ {|
 void main() {
   highp float ax = v_pos.x < 0.0 ? v_pos.x : (v_pos.x > v_len ? v_pos.x - v_len : 0.0);
   mediump vec2 q = vec2(ax, v_pos.y);
   mediump float d = length(q);
   mediump float alpha = clamp(u_half_width + 0.5 - d, 0.0, 1.0)
                       - clamp(0.5 - u_half_width - d, 0.0, 1.0);
-  o_colour = u_colour * alpha;
+  o_colour = stroke_colour(u_colour) * alpha;
 }
 |}
 
@@ -513,7 +516,8 @@ type solid_prog = {
 
 type t = {
   gl : Gl.ctx;
-  solid : solid_prog;
+  default_solid : solid_prog;
+  mutable solid : solid_prog;
   program : WebGL.program Js.t;
   width_mask : int WebGL.uniformLocation Js.t;
   width_shift : int WebGL.uniformLocation Js.t;
@@ -585,10 +589,9 @@ let storage (gl : Gl.ctx) ~width ~capacity =
     ];
   tex
 
-let create (gl : Gl.ctx) =
+let create_solid (gl : Gl.ctx) ~name ~shade =
   let sp =
-    Gl.program gl ~name:"line solid" ~vertex:solid_vertex
-      ~fragment:solid_fragment
+    Gl.program gl ~name ~vertex:solid_vertex ~fragment:(solid_fragment shade)
   in
   gl##useProgram sp;
   gl##uniform1i (Gl.uniform gl sp "u_points") 0;
@@ -618,6 +621,13 @@ let create (gl : Gl.ctx) =
       s_last_half_width = nan;
     }
   in
+  (solid, sp)
+
+let create (gl : Gl.ctx) =
+  let solid, _ =
+    create_solid gl ~name:"line solid"
+      ~shade:"vec4 stroke_colour(vec4 c) { return c; }"
+  in
   let p = Gl.program gl ~name:"line" ~vertex ~fragment in
   let points = Gl.uniform gl p "u_points" in
   gl##useProgram p;
@@ -634,6 +644,7 @@ let create (gl : Gl.ctx) =
   let vao = gl##createVertexArray in
   {
     gl;
+    default_solid = solid;
     solid;
     program = p;
     width_mask = Gl.uniform gl p "u_width_mask";
@@ -711,7 +722,7 @@ let invalidate_tex1 t =
   t.tex1_dirty <- true;
   t.bound_dist <- None
 
-let use t ~ppu ~w ~h =
+let use ?solid t ~ppu ~w ~h =
   let gl = t.gl in
   gl##bindVertexArray t.vao;
   (* A texture on unit 1 whatever is drawn (the sampler is part of the full program). *)
@@ -726,7 +737,14 @@ let use t ~ppu ~w ~h =
   t.cur_ppu <- ppu;
   t.cur_w <- w;
   t.cur_h <- h;
-  t.active_prog <- `None
+  match solid with
+  | None ->
+      t.solid <- t.default_solid;
+      t.active_prog <- `None
+  | Some s ->
+      t.solid <- s;
+      gl##useProgram s.s_program;
+      t.active_prog <- `Solid
 
 let bind_points t ~texture ~width =
   (match t.bound_points with

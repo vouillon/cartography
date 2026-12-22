@@ -30,7 +30,7 @@ let paper_grain_glsl =
   {|uniform vec2 u_grain_vp;
 uniform vec4 u_grain0;
 uniform vec4 u_grain1;
-uniform vec2 u_terrain; // woodland and rock, scree and shingle
+uniform vec2 u_terrain; // woodland, rock and water; scree and shingle
 float hash21(vec2 p) {
   p = mod(p, 256.0);
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -74,7 +74,25 @@ float stones(vec2 q, bool shingle) {
   float chip = 1.0 - smoothstep(radius - 0.075, radius + 0.075, edge);
   return chip * mix(0.045, -0.17, smoothstep(-0.15, 0.02, p.x - p.y)) + 0.006;
 }
+float ripples(vec2 q, float grain) {
+  // Stagger the rows and keep each tapered stroke inside its cell. Both
+  // cell dimensions divide the paper's 256-unit period.
+  vec2 size = vec2(8., 2.);
+  q.x += 4. * mod(floor(q.y / size.y), 2.);
+  vec2 cell = floor(q / size) * size;
+  float seed = hash21(cell + vec2(13., 41.));
+  float jitter = hash21(cell + vec2(71., 23.));
+  float halfWidth = 1. + 2.25 * fract(17. * jitter);
+  vec2 p = q - cell - 0.5 * size;
+  p.x -= (7.5 - 2. * halfWidth) * (fract(11. * seed) - 0.5);
+  p.y -= 1.1 * (jitter - 0.5) + 0.18 * grain;
+  float x = p.x / halfWidth;
+  float stroke = 1. - smoothstep(0., 0.34, abs(p.y) + 0.34 * x*x);
+  // Alternate glints and darker ink without shifting the water's mean tint.
+  return 0.075 * (2. * seed - 1.) * stroke;
+}
 float landcover(vec2 q, float grain, float surface) {
+  if (surface == 6.0) return ripples(q, grain);
   if (surface >= 4.0) return stones(q, surface == 5.0);
   bool rock = surface == 3.0;
   // Integer transforms preserve the wrapping period. Tilt the canopies
@@ -102,7 +120,7 @@ vec4 paper_fill(vec4 colour) {
   float g1 = 0.70 * mid + 0.30 * (noiseGrid(q1 * 2.0, 1.0, false) - 0.5);
   float g = 0.068 * (u_grain0.w * g0 + u_grain1.w * g1);
   if (colour.a > 1.0) {
-    float fade = colour.a >= 4.0 ? u_terrain.y : u_terrain.x;
+    float fade = (colour.a == 4.0 || colour.a == 5.0) ? u_terrain.y : u_terrain.x;
     float textureStrength = mix(0.6, 1.0, smoothstep(0.20, 0.65, colour.g));
     g += fade * textureStrength * (u_grain0.w * landcover(q0, g0, colour.a)
                                 + u_grain1.w * landcover(q1, g1, colour.a));
@@ -357,6 +375,7 @@ type t = {
   pat : pattern_program;
   cov : cov_program;
   bg_grain : bg_program option;
+  river : (Line_program.solid_prog * grain_locs) option;
   blend_max : WebGL.blendMode;
   mutable cov_target : cov_target option;
   depth : bool;
@@ -559,6 +578,18 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
           b_grain = grain_locs gl bp;
         }
   in
+  (* A river centreline often runs over a water polygon. Use the same
+     paper coordinates on both, without adding noise to the road shader. *)
+  let river =
+    if not grain then None
+    else
+      let shade =
+        "precision highp float;\n" ^ paper_grain_glsl
+        ^ "vec4 stroke_colour(vec4 c) { return paper_fill(vec4(c.rgb, 6.0)); }"
+      in
+      let solid, p = Line_program.create_solid gl ~name:"river" ~shade in
+      Some (solid, grain_locs gl p)
+  in
   let blend_max : WebGL.blendMode = Js.Unsafe.get gl "MAX" in
   (* Layering off is M6a's drawing: no bridge levels, and no arrows (a pack has none). *)
   let flat_layers =
@@ -715,6 +746,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     pat;
     cov;
     bg_grain;
+    river;
     blend_max;
     cov_target = None;
     depth;
@@ -1533,7 +1565,7 @@ let ensure_cov t bw bh =
 
 (* Strength at z10 through z15. Ease between stops independently of the
    crossfade between world-anchored paper grain scales. *)
-let woodland_rock = [| 0.; 0.1; 0.3; 0.6; 0.85; 1. |]
+let woodland_rock_water = [| 0.; 0.1; 0.3; 0.6; 0.85; 1. |]
 let scree_shingle = [| 0.; 0.; 0.1; 0.3; 0.65; 1. |]
 
 let terrain_strength stops zoom =
@@ -1553,7 +1585,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   gl##clear gl##._COLOR_BUFFER_BIT_;
   let ppu = Camera.pixels_per_unit cam *. cam.dpr in
   let sx = 2. *. ppu /. w and sy = 2. *. ppu /. h in
-  let cover = terrain_strength woodland_rock cam.zoom
+  let cover = terrain_strength woodland_rock_water cam.zoom
   and stones = terrain_strength scree_shingle cam.zoom in
   (* For opaque fills the fourth component is free to identify the surface
      after premultiplication. Both grain shaders restore alpha to 1. This
@@ -1568,6 +1600,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
         | "rock" when cover >. 0. -> 3.
         | "scree" when stones >. 0. -> 4.
         | "shingle" when stones >. 0. -> 5.
+        | ("water" | "sea") when cover >. 0. -> 6.
         | _ -> a
     in
     (r, g, b, tag)
@@ -1655,6 +1688,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             pattern_scale_set := true
           end
       | `Line -> Line_program.use t.line ~ppu ~w ~h
+      | `River ->
+          let solid, locs = Option.get t.river in
+          Line_program.use ~solid t.line ~ppu ~w ~h;
+          set_grain locs
       | `None -> ()
     end
   in
@@ -2343,6 +2380,13 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   let translucent =
                     colour.a <. 0.999 && not (double_arrows l)
                   in
+                  let stroke =
+                    if
+                      cover >. 0. && Option.is_some t.river && colour.a >=. 1.
+                      && String.equal m.classes.(l.cls) "river"
+                    then `River
+                    else `Line
+                  in
                   let cov_ct = ref None in
                   let begin_cov () =
                     if translucent && Option.is_none !cov_ct then
@@ -2574,7 +2618,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                   draw_offset_slices c cx cy key slices
                               | _ -> (
                                   begin_cov ();
-                                  use `Line;
+                                  use stroke;
                                   Line_program.bind_points t.line
                                     ~texture:c.texture ~width:c.width;
                                   Line_program.set_centre t.line cx cy;
@@ -2658,7 +2702,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                           done;
                           if not (List.is_empty !ranges) then begin
                             begin_cov ();
-                            use `Line;
+                            use stroke;
                             Line_program.bind_points t.line ~texture:c.texture
                               ~width:c.width;
                             Line_program.set_centre t.line cx cy;
