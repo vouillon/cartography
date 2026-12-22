@@ -604,6 +604,17 @@ let draw_shield (c : Js.Unsafe.any) ~font ~tracking ~(sh : Map_labels.shield)
   call "fillText" [| str text; num tx; num ty |];
   call "restore" [||]
 
+(* Between two colours, from 1 to 21 (WCAG 2). *)
+let contrast (a : Map_pack.colour) (b : Map_pack.colour) =
+  let f v =
+    if v <=. 0.04045 then v /. 12.92 else ((v +. 0.055) /. 1.055) ** 2.4
+  in
+  let lum (c : Map_pack.colour) =
+    0.05 +. (0.2126 *. f c.r) +. (0.7152 *. f c.g) +. (0.0722 *. f c.b)
+  in
+  let a = lum a and b = lum b in
+  Float.max a b /. Float.min a b
+
 (* The signs of marked routes ({!Route_sign}), side by side, [h] less a pixel on each side
    high, each with a thin edge. The font is the class's. *)
 let draw_signs (c : Js.Unsafe.any) ~font (s : Map_labels.style) ~dpr text ~x0
@@ -679,6 +690,16 @@ let draw_signs (c : Js.Unsafe.any) ~font (s : Map_labels.style) ~dpr text ~x0
       call "fillRect" [| x a; y b; (c -. a) *. width; (d -. b) *. side |]
     in
     let ground, edge = S.ground_colours t in
+    (* A text on a colour too close to its own would not be read. *)
+    let hard c =
+      (not (String.equal t.text "")) && contrast (S.colour t.ink) c <. 3.
+    in
+    (* Then a bar goes under it, whole, rather than behind. *)
+    let under =
+      match t.shapes with
+      | [ (n, S.Bar) ] -> hard (S.colour n) && not (hard ground)
+      | _ -> false
+    in
     call "save" [||];
     rounded 0.;
     call "clip" [||];
@@ -690,6 +711,7 @@ let draw_signs (c : Js.Unsafe.any) ~font (s : Map_labels.style) ~dpr text ~x0
         set c "strokeStyle" (str (css_colour (S.colour colour)));
         let thick = 0.16 *. side in
         match shape with
+        | Bar when under -> rect 0. 0.7 1. 0.9
         | Bar -> rect 0. 0.33 1. 0.67
         | Stripe -> call "fillRect" [| q 0.33; y 0.; 0.34 *. side; side |]
         | Upper -> rect 0. 0. 1. 0.5
@@ -805,17 +827,29 @@ let draw_signs (c : Js.Unsafe.any) ~font (s : Map_labels.style) ~dpr text ~x0
       let m = measured t.text in
       let asc = metric m "actualBoundingBoxAscent"
       and desc = metric m "actualBoundingBoxDescent" in
+      let cy = if under then y 0.38 else cy in
       let y = cy +. ((asc -. desc) /. 2.) in
       let write name =
         ignore
           (Js.Unsafe.meth_call c name [| str t.text; num cx; num y |]
             : Js.Unsafe.any)
       in
-      (* On a shape of its own colour, cut out of it. *)
-      if List.exists (fun (n, _) -> String.equal n t.ink) t.shapes then begin
+      (* Else it is cut out of the shape. *)
+      if
+        hard ground
+        || (not under)
+           && List.exists (fun (n, _) -> hard (S.colour n)) t.shapes
+      then begin
+        let ink = S.colour t.ink in
+        let white = S.colour "white" and black = S.colour "black" in
+        let halo =
+          if not (hard ground) then ground
+          else if contrast ink white >. contrast ink black then white
+          else black
+        in
         set c "lineWidth" (num (0.2 *. side));
         set c "lineJoin" (str "round");
-        set c "strokeStyle" (str (css_colour ground));
+        set c "strokeStyle" (str (css_colour halo));
         write "strokeText"
       end;
       write "fillText"
