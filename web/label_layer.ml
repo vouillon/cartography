@@ -269,6 +269,8 @@ type t = {
   mutable contours : Relief.contour list;
   mutable contours_stale : bool;
   mutable contour_step : int;
+  mutable contour_ppu : float;
+  mutable contour_declutter_ppu : float;
   mutable gaps : (Relief.contour * float) list;
   mutable drawn : item list;  (** Of the last layout. *)
   mutable raster_box : float * float * float * float;
@@ -514,6 +516,8 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     contours = [];
     contours_stale = false;
     contour_step = 0;
+    contour_ppu = nan;
+    contour_declutter_ppu = nan;
     gaps = [];
     raster_box = (0., 0., 0., 0.);
     dropped = 0;
@@ -1616,9 +1620,162 @@ let set_contours t cam ~step candidates =
     t.previous_contours <- [];
     t.contours_stale <- false;
     t.contour_step <- 0;
+    t.contour_ppu <- nan;
+    t.contour_declutter_ppu <- nan;
     if not (List.is_empty t.contours) then begin
       t.contours <- [];
       t.dirty <- true
+    end
+  in
+  let same (a : Relief.contour) (b : Relief.contour) =
+    a.x =. b.x && a.y =. b.y && a.metres = b.metres && a.tx =. b.tx
+    && a.ty =. b.ty
+  in
+  let select_contours ~ppu ~span_scale ~step list =
+    let accepted = ref [] in
+    (* Precompute obstacle shapes once for active, visible, non-hidden vector
+       labels so [set_contours] does not reallocate [P.icon_box] tuples or test
+       hidden/off-screen items on every contour candidate. *)
+    let vx0, vy0, vx1, vy1 = view_box cam 0.25 in
+    let obstacles =
+      if List.is_empty list then [||]
+      else
+        List.filter_map
+          (fun it ->
+            if it.dir <. 0. || not (Float.is_nan it.hid) then None
+            else
+              let c = it.c in
+              let r =
+                (21. +. c.padding +. reach ~icon_only:it.p.icon_only c) /. ppu
+              in
+              if
+                it.p.x <. vx0 -. r
+                || it.p.x >. vx1 +. r
+                || it.p.y <. vy0 -. r
+                || it.p.y >. vy1 +. r
+              then None
+              else
+                let radius = 21. +. c.padding in
+                if c.line && not c.shield then
+                  let rr = radius +. (c.width /. 2.) +. (c.height /. 2.) in
+                  Some (`Circle (it.p.x, it.p.y, rr *. rr))
+                else if c.icon >. 0. then
+                  let x0, y0, x1, y1 =
+                    P.icon_box ~icon_only:it.p.icon_only c 0. 0.
+                  in
+                  Some
+                    (`Icon
+                       ( it.p.x,
+                         it.p.y,
+                         x0 -. radius,
+                         y0 -. radius,
+                         x1 +. radius,
+                         y1 +. radius ))
+                else
+                  Some
+                    (`Box
+                       ( it.p.x,
+                         it.p.y,
+                         radius +. (c.width /. 2.),
+                         radius +. (c.height /. 2.) )))
+          t.items
+        |> Array.of_list
+    in
+    let n_obs = Array.length obstacles in
+    let overlaps (a : Relief.contour) =
+      let rec go i =
+        if i >= n_obs then false
+        else
+          let hit =
+            match Array.unsafe_get obstacles i with
+            | `Circle (px, py, r2) ->
+                let dx = (a.x -. px) *. ppu and dy = (a.y -. py) *. ppu in
+                (dx *. dx) +. (dy *. dy) <. r2
+            | `Icon (px, py, x0, y0, x1, y1) ->
+                let dx = (a.x -. px) *. ppu and dy = (a.y -. py) *. ppu in
+                dx >. x0 && dx <. x1 && -.dy >. y0 && -.dy <. y1
+            | `Box (px, py, hw, hh) ->
+                let dx = (a.x -. px) *. ppu and dy = (a.y -. py) *. ppu in
+                abs_float dx <. hw && abs_float dy <. hh
+          in
+          hit || go (i + 1)
+      in
+      go 0
+    in
+    let interval = 5 * step in
+    let free (a : Relief.contour) =
+      let span = a.span *. span_scale in
+      if span <. 5. then false
+      else
+        let is_major = a.metres mod interval = 0 in
+        let close (b : Relief.contour) =
+          let d =
+            if not is_major then
+              if a.metres = b.metres then contour_style.repeat_px *. 1.4
+              else 190.
+            else if a.metres = b.metres then contour_style.repeat_px
+            else 110.
+          in
+          let dx = (a.x -. b.x) *. ppu and dy = (a.y -. b.y) *. ppu in
+          (dx *. dx) +. (dy *. dy) <. d *. d
+        in
+        if List.exists close !accepted then false
+        else
+          (* Long spans have first choice. In the remaining space allow the
+             contour to bend within the rounded ends of the gap. *)
+          let width, _ =
+            Text_atlas.size t.atlas ~cls:(Array.length t.styles)
+              (string_of_int a.metres)
+          in
+          span
+          >=. Float.max 5.
+                ((width /. 2.) -. contour_style.halo_px -. 1. -. 6.)
+          && not (overlaps a)
+    in
+    List.iter (fun a -> if free a then accepted := a :: !accepted) list;
+    !accepted
+  in
+  let hold_contours () =
+    t.contours_stale <- true;
+    if not (List.is_empty t.contours) then begin
+      let ppu = Camera.pixels_per_unit cam in
+      let step_grew = t.contour_step > 0 && step > t.contour_step in
+      let zoomed_out =
+        Float.is_finite t.contour_declutter_ppu
+        && ppu <. t.contour_declutter_ppu
+      in
+      if step_grew || zoomed_out then begin
+        let interval = 5 * step in
+        let valid =
+          List.filter
+            (fun (a : Relief.contour) ->
+              if step > 50 then a.metres mod interval = 0
+              else a.metres mod step = 0)
+            (List.rev t.contours)
+        in
+        let ordered =
+          if step_grew then
+            let majors, minors =
+              List.partition
+                (fun (a : Relief.contour) -> a.metres mod interval = 0)
+                valid
+            in
+            majors @ minors
+          else valid
+        in
+        let span_scale =
+          if Float.is_finite t.contour_ppu && t.contour_ppu >. 0. then
+            ppu /. t.contour_ppu
+          else 1.
+        in
+        let kept = select_contours ~ppu ~span_scale ~step ordered in
+        t.contour_declutter_ppu <- ppu;
+        if step_grew then t.contour_step <- step;
+        if not (List.equal same kept t.contours) then begin
+          t.contours <- kept;
+          t.dirty <- true
+        end
+      end
     end
   in
   if not (t.enabled && Array.length t.styles < max_classes) then ()
@@ -1626,147 +1783,19 @@ let set_contours t cam ~step candidates =
   else
     match candidates with
     | Some [] -> clear ()
-    | None ->
-        t.contours_stale <- true;
-        if t.contour_step > 0 && step > t.contour_step then begin
-          let kept =
-            List.filter
-              (fun (a : Relief.contour) -> a.metres mod step = 0)
-              t.contours
-          in
-          if List.length kept <> List.length t.contours then begin
-            t.contours <- kept;
-            t.dirty <- true
-          end;
-          t.contour_step <- step
-        end
-    | Some _ when t.pending || t.raster_pending ->
-        t.contours_stale <- true;
-        if t.contour_step > 0 && step > t.contour_step then begin
-          let kept =
-            List.filter
-              (fun (a : Relief.contour) -> a.metres mod step = 0)
-              t.contours
-          in
-          if List.length kept <> List.length t.contours then begin
-            t.contours <- kept;
-            t.dirty <- true
-          end;
-          t.contour_step <- step
-        end
+    | None -> hold_contours ()
+    | Some _ when t.pending || t.raster_pending -> hold_contours ()
     | Some candidates
       when t.dirty || t.contours_stale || t.previous_contours != candidates ->
         t.previous_contours <- candidates;
         t.contours_stale <- false;
         t.contour_step <- step;
         let ppu = Camera.pixels_per_unit cam in
-        let accepted = ref [] in
-        (* Precompute obstacle shapes once for active, visible, non-hidden vector
-           labels so [set_contours] does not reallocate [P.icon_box] tuples or test
-           hidden/off-screen items on every contour candidate. *)
-        let vx0, vy0, vx1, vy1 = view_box cam 0.25 in
-        let obstacles =
-          if List.is_empty candidates then [||]
-          else
-            List.filter_map
-              (fun it ->
-                if it.dir <. 0. || not (Float.is_nan it.hid) then None
-                else
-                  let c = it.c in
-                  let r =
-                    (21. +. c.padding +. reach ~icon_only:it.p.icon_only c)
-                    /. ppu
-                  in
-                  if
-                    it.p.x <. vx0 -. r
-                    || it.p.x >. vx1 +. r
-                    || it.p.y <. vy0 -. r
-                    || it.p.y >. vy1 +. r
-                  then None
-                  else
-                    let radius = 21. +. c.padding in
-                    if c.line && not c.shield then
-                      let rr = radius +. (c.width /. 2.) +. (c.height /. 2.) in
-                      Some (`Circle (it.p.x, it.p.y, rr *. rr))
-                    else if c.icon >. 0. then
-                      let x0, y0, x1, y1 =
-                        P.icon_box ~icon_only:it.p.icon_only c 0. 0.
-                      in
-                      Some
-                        (`Icon
-                           ( it.p.x,
-                             it.p.y,
-                             x0 -. radius,
-                             y0 -. radius,
-                             x1 +. radius,
-                             y1 +. radius ))
-                    else
-                      Some
-                        (`Box
-                           ( it.p.x,
-                             it.p.y,
-                             radius +. (c.width /. 2.),
-                             radius +. (c.height /. 2.) )))
-              t.items
-            |> Array.of_list
-        in
-        let n_obs = Array.length obstacles in
-        let overlaps (a : Relief.contour) =
-          let rec go i =
-            if i >= n_obs then false
-            else
-              let hit =
-                match Array.unsafe_get obstacles i with
-                | `Circle (px, py, r2) ->
-                    let dx = (a.x -. px) *. ppu and dy = (a.y -. py) *. ppu in
-                    (dx *. dx) +. (dy *. dy) <. r2
-                | `Icon (px, py, x0, y0, x1, y1) ->
-                    let dx = (a.x -. px) *. ppu and dy = (a.y -. py) *. ppu in
-                    dx >. x0 && dx <. x1 && -.dy >. y0 && -.dy <. y1
-                | `Box (px, py, hw, hh) ->
-                    let dx = (a.x -. px) *. ppu and dy = (a.y -. py) *. ppu in
-                    abs_float dx <. hw && abs_float dy <. hh
-              in
-              hit || go (i + 1)
-          in
-          go 0
-        in
-        let free (a : Relief.contour) =
-          if a.span <. 5. then false
-          else
-            let close (b : Relief.contour) =
-              let d =
-                if not a.major then
-                  if a.metres = b.metres then contour_style.repeat_px *. 1.4
-                  else 190.
-                else if a.metres = b.metres then contour_style.repeat_px
-                else 110.
-              in
-              let dx = (a.x -. b.x) *. ppu and dy = (a.y -. b.y) *. ppu in
-              (dx *. dx) +. (dy *. dy) <. d *. d
-            in
-            if List.exists close !accepted then false
-            else
-              (* Long spans have first choice. In the remaining space allow the
-                 contour to bend within the rounded ends of the gap. *)
-              let width, _ =
-                Text_atlas.size t.atlas ~cls:(Array.length t.styles)
-                  (string_of_int a.metres)
-              in
-              a.span
-              >=. Float.max 5.
-                    ((width /. 2.) -. contour_style.halo_px -. 1. -. 6.)
-              && not (overlaps a)
-        in
-        List.iter
-          (fun a -> if free a then accepted := a :: !accepted)
-          candidates;
-        let same (a : Relief.contour) (b : Relief.contour) =
-          a.x =. b.x && a.y =. b.y && a.metres = b.metres && a.tx =. b.tx
-          && a.ty =. b.ty
-        in
-        if not (List.equal same !accepted t.contours) then begin
-          t.contours <- !accepted;
+        let accepted = select_contours ~ppu ~span_scale:1. ~step candidates in
+        t.contour_ppu <- ppu;
+        t.contour_declutter_ppu <- ppu;
+        if not (List.equal same accepted t.contours) then begin
+          t.contours <- accepted;
           t.dirty <- true
         end
     | Some _ -> ()
