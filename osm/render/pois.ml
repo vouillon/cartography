@@ -91,6 +91,7 @@ module Row = struct
   let x1 = Table.int def "x1"
   let y1 = Table.int def "y1"
   let area = Table.float def "area"
+  let detail = Table.int def "detail"
 end
 
 module Kept = struct
@@ -126,7 +127,7 @@ let[@inline] floor_div x d =
 let[@inline] pack_tile tx ty = ((tx + 0x10000) lsl 17) lor (ty + 0x10000)
 
 let set_row out ~cat ~tile ~is_halo ~named ~text ~osm_type ~osm_id ~lon ~lat
-    ~box:(x0, y0, x1, y1) ~area =
+    ~box:(x0, y0, x1, y1) ~area ~detail =
   Rows.add out (fun o ->
       Record.set o Row.cat cat;
       Record.set o Row.tile tile;
@@ -141,7 +142,8 @@ let set_row out ~cat ~tile ~is_halo ~named ~text ~osm_type ~osm_id ~lon ~lat
       Record.set o Row.y0 y0;
       Record.set o Row.x1 x1;
       Record.set o Row.y1 y1;
-      Record.set o Row.area area)
+      Record.set o Row.area area;
+      Record.set o Row.detail detail)
 
 let row_cols : Exprs.t =
   [
@@ -159,6 +161,7 @@ let row_cols : Exprs.t =
     Row.x1;
     Row.y1;
     Row.area;
+    Row.detail;
   ]
 
 (* The name, cleaned as a label's text ({!Label_style.text}). *)
@@ -213,6 +216,7 @@ let nodes (t : Build.tables) =
                set_row out ~cat ~tile ~is_halo:false ~named ~text ~osm_type:0
                  ~osm_id:(Slice.Int.get osm_id_v row)
                  ~lon ~lat ~box:(lon, lat, lon, lat) ~area:0.
+                 ~detail:(Poi_style.detail ~cat tags)
            end)
   |> Q.select row_cols
 
@@ -263,7 +267,7 @@ let areas (t : Build.tables) =
           let osm_id = Slice.get osm_id_c row in
           let tx_h = floor_div x tile_size and ty_h = floor_div y tile_size in
           set_row out ~cat ~tile:(pack_tile tx_h ty_h) ~is_halo:false ~named
-            ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area;
+            ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area ~detail:0;
           (* Emit halo copies into any neighboring 1-degree tile overlapped by
              the 30 m-grown box so node-in-area dedup stays exact across edges. *)
           let my = int_of_float (Float.ceil (30. /. 111_195. *. 1e7)) in
@@ -298,6 +302,7 @@ let areas (t : Build.tables) =
                   if tx <> tx_h || ty <> ty_h then
                     set_row out ~cat ~tile:(pack_tile tx ty) ~is_halo:true
                       ~named ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area
+                      ~detail:0
                 done
               done
   in
@@ -513,6 +518,7 @@ let step1_cols : Exprs.t =
     Row.x1;
     Row.y1;
     Row.area;
+    Row.detail;
   ]
 
 let materialize ?(sort = true) db (t : Build.tables) =
@@ -533,6 +539,7 @@ let materialize ?(sort = true) db (t : Build.tables) =
         let named = Array.init n (Slice.get (col Row.named)) in
         let text = Array.init n (Slice.get (col Row.text)) in
         let area = Array.init n (Slice.get (col Row.area)) in
+        let detail = ints Row.detail in
         let has_node = ref false and has_area = ref false in
         let n_nodes = ref 0 and n_areas = ref 0 in
         for i = 0 to n - 1 do
@@ -654,7 +661,8 @@ let materialize ?(sort = true) db (t : Build.tables) =
                let c = Float.cos (float la *. 1e-7 *. Float.pi /. 180.) in
                Poi_style.priority ~cat:cat_val ~group:grp
                  ~named:(Array.unsafe_get named i)
-                 ~ground_m2:(Array.unsafe_get area i *. c *. c)));
+                 ~ground_m2:(Array.unsafe_get area i *. c *. c)
+               + Array.unsafe_get detail i));
         Record.set_float_array o Kept.min_zoom (Array.make klen mz_val);
         Record.set o Kept.text
           (List.init klen (fun k ->

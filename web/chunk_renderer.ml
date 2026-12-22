@@ -406,7 +406,8 @@ type t = {
   vao : WebGL2.vertexArrayObject Js.t;
   overlays : Overlay.t;
   trees : Tree_layer.t;
-  row_class : int option;  (** The class of the lines of trees. *)
+  row_codes : int array;
+      (** By class: that of the trees along it ({!Trees.code}), or -1. *)
   decoder : decoder;
   mutable kinds : Map_pack.kind list;
   mutable layering : bool;
@@ -782,8 +783,14 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     line = Line_program.create gl;
     vao = gl##createVertexArray;
     trees = Tree_layer.create gl m.frame;
-    row_class =
-      Array.find_index (fun c -> String.equal c Trees.row_class) m.classes;
+    row_codes =
+      Array.map
+        (fun c ->
+          if String.equal c Trees.row_class then Trees.code Unknown None
+          else if String.equal c Trees.conifer_row_class then
+            Trees.code Conifer None
+          else -1)
+        m.classes;
     overlays =
       Overlay.create gl
         ?smoother:
@@ -1229,12 +1236,19 @@ let distances t ~routes (xy : Map_pack.float32s)
 
 (* The trees along the lines of trees of a chunk, in the frame. *)
 let row_trees t ~cls ~origin_x ~origin_y xy ~first ~count =
-  if Option.equal Int.equal t.row_class (Some cls) && count > 1 then begin
+  let code = t.row_codes.(cls) in
+  if code >= 0 && count > 1 then begin
     let spacing =
       Tree_layer.spacing *. Tree_layer.ground t.manifest.frame origin_y
     in
     let a = Trees.along xy ~first ~count ~spacing in
-    Array.mapi (fun i v -> v +. if i land 1 = 0 then origin_x else origin_y) a
+    Array.init
+      (Array.length a / 2 * 3)
+      (fun i ->
+        match i mod 3 with
+        | 0 -> origin_x +. a.(i / 3 * 2)
+        | 1 -> origin_y +. a.((i / 3 * 2) + 1)
+        | _ -> float code)
   end
   else [||]
 
@@ -1406,7 +1420,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
           roads := r :: !roads;
           road_bytes := !road_bytes + Route_alignment.bytes r
     end;
-    if Option.equal Int.equal t.row_class (Some cls) then
+    if t.row_codes.(cls) >= 0 then
       rows :=
         row_trees t ~cls ~origin_x:d.origin_x ~origin_y:d.origin_y xy
           ~first:point_first ~count:point_count
@@ -1848,6 +1862,32 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     Camera.extent cam (w /. 2. /. ppu) (h /. 2. /. ppu)
   in
   let fill_hw = half_w_m +. (2. /. ppu) and fill_hh = half_h_m +. (2. /. ppu) in
+  let is_building_fill (l : Map_manifest.layer) =
+    l.kind == Triangles && l.pass == Fill
+    && Option.is_none l.paint.pattern
+    && l.cls >= 0
+    && l.cls < Array.length m.classes
+    &&
+    match m.classes.(l.cls) with
+    | "building" | "building_major" | "building_light" -> true
+    | _ -> false
+  in
+  let first_bldg_r =
+    let r0 = ref (-1) in
+    for r = 0 to n_runs - 1 do
+      if !r0 < 0 then
+        let fl, _ = runs.(r) in
+        if is_building_fill layers.(fl) then r0 := r
+    done;
+    !r0
+  in
+  (* The light comes from the top left of the screen however the map is turned, as for
+     the relief: a shift of [x] to the right and [y] down on the screen, to the east and
+     the south. *)
+  let on_ground x y =
+    let e, n = Camera.unturn cam x (-.y) in
+    (e, -.n)
+  in
   let draw_layers accept =
     let draw_chunks chunks =
       if not (List.is_empty chunks) then begin
@@ -2042,6 +2082,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             && List.memq Map_pack.Triangles t.kinds
           then begin
             let draw_rim ?(pool_scale = 1.) ~dx ~dy (col : Map_pack.colour) =
+              let dx, dy = on_ground dx dy in
               let used = ref false and ink_scale = ref 1. in
               let draw_water_fills ~shifted =
                 for r = first_water_r to n_runs - 1 do
@@ -2157,25 +2198,6 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             end
           end
         in
-        let is_building_fill (l : Map_manifest.layer) =
-          l.kind == Triangles && l.pass == Fill
-          && Option.is_none l.paint.pattern
-          && l.cls >= 0
-          && l.cls < Array.length m.classes
-          &&
-          match m.classes.(l.cls) with
-          | "building" | "building_major" | "building_light" -> true
-          | _ -> false
-        in
-        let first_bldg_r =
-          let r0 = ref (-1) in
-          for r = 0 to n_runs - 1 do
-            if !r0 < 0 then
-              let fl, _ = runs.(r) in
-              if is_building_fill layers.(fl) then r0 := r
-          done;
-          !r0
-        in
         let draw_building_shadows () =
           if
             t.shadows && first_bldg_r >= 0 && cam.zoom >=. 15.5
@@ -2215,7 +2237,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     | _ -> 1.
                   in
                   let dy = shift_px *. scale /. ppu in
-                  let dx = 0.85 *. dy in
+                  let dx, dy = on_ground (0.85 *. dy) dy in
                   let key = (l.cls * m.buckets) + l.bucket in
                   List.iter
                     (fun c ->
@@ -2271,7 +2293,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             if t.depth && cam.zoom >=. 16.2 && n_opaque > 0 then begin
               let bf = Float.min 1. ((cam.zoom -. 16.2) /. 0.8) in
               let bshift = 1.6 *. cam.dpr in
-              let bdx = bshift *. 0.85 /. ppu and bdy = bshift /. ppu in
+              let bdx, bdy =
+                on_ground (bshift *. 0.85 /. ppu) (bshift /. ppu)
+              in
               let bcol : Map_pack.colour =
                 match t.theme with
                 | Map_theme.Dark ->
@@ -2390,7 +2414,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                 let o = Map_pack.opacity l.paint ~zoom:cam.zoom in
                 let o =
                   (* The dots of a line of trees give way to the trees. *)
-                  if Option.equal Int.equal t.row_class (Some l.cls) then
+                  if t.row_codes.(l.cls) >= 0 then
                     o *. (1. -. Tree_layer.opacity ~zoom:cam.zoom)
                   else o
                 in
@@ -2905,6 +2929,53 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       triangles := !triangles + (2 * n);
       draw_layers (fun l -> not (landcover l))
   | _ -> draw_layers (fun _ -> true));
+  (* The stencil at 1 where there is a building, for the shadows of the trees. Not by the
+     order of the layers: the roads, that have them too, are over the buildings. *)
+  let mask_buildings () =
+    t.depth && first_bldg_r >= 0
+    && List.memq Map_pack.Triangles t.kinds
+    && begin
+      gl##clearStencil 0;
+      gl##stencilMask 0xff;
+      gl##clear gl##._STENCIL_BUFFER_BIT_;
+      gl##enable gl##._STENCIL_TEST_;
+      gl##stencilFunc gl##._ALWAYS 1 0xff;
+      gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
+      gl##colorMask Js._false Js._false Js._false Js._false;
+      current := `None;
+      use `Fill;
+      gl##uniform1f t.fp.f_depth (Js.float 0.);
+      for r = first_bldg_r to n_runs - 1 do
+        let l = layers.(fst runs.(r)) in
+        if is_building_fill l && cam.zoom >=. l.paint.min_zoom then
+          let key = (l.cls * m.buckets) + l.bucket in
+          List.iter
+            (List.iter (fun c ->
+                 match (c.groups.(key), c.elements) with
+                 | Some gr, Some (buf, ty, size) when gr.index_count > 0 ->
+                     let cx, cy = centre c in
+                     if
+                       gr.max_x >=. cx -. fill_hw
+                       && gr.min_x <=. cx +. fill_hw
+                       && gr.max_y >=. cy -. fill_hh
+                       && gr.min_y <=. cy +. fill_hh
+                     then begin
+                       gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                       gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                       gl##uniform2f t.fp.f_centre (Js.float cx) (Js.float cy);
+                       gl##drawElements gl##._TRIANGLES gr.index_count ty
+                         (size * gr.index_first);
+                       incr calls;
+                       triangles := !triangles + (gr.index_count / 3)
+                     end
+                 | _ -> ()))
+            passes
+      done;
+      gl##colorMask Js._true Js._true Js._true Js._true;
+      gl##disable gl##._STENCIL_TEST_;
+      true
+    end
+  in
   let tc =
     Tree_layer.draw t.trees cam ~theme:t.theme
       ~rows:
@@ -2913,6 +2984,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                 if Array.length c.row_trees = 0 then None
                 else Some (c.index, c.row_trees)))
            passes)
+      ~mask:mask_buildings
   in
   let lc = match labels with Some f -> f () | None -> 0 in
   Overlay.align t.overlays (fun add ->

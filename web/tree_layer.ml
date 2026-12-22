@@ -13,7 +13,7 @@ let vertex =
   {|#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_corner;
-layout(location = 1) in vec4 a_tree;   // position, radius (metres), seed
+layout(location = 1) in vec4 a_tree;   // position, radius (metres), seed (+ 1: a conifer)
 uniform vec2 u_centre;
 uniform vec2 u_rot;          // cosine and sine of the bearing
 uniform float u_ppu;         // device pixels per metre
@@ -24,6 +24,7 @@ out vec2 v_q;                // from the centre of the crown, on the screen: its
 out vec2 v_g;                // the same, on the ground
 flat out float v_radius;     // device pixels
 flat out float v_seed;
+flat out float v_conifer;
 void main() {
   vec2 d = (a_tree.xy - u_centre) * u_ppu;
   vec2 p = vec2(d.x * u_rot.x - d.y * u_rot.y, d.x * u_rot.y + d.y * u_rot.x);
@@ -32,7 +33,8 @@ void main() {
   v_q = a_corner * k;
   v_g = vec2(v_q.x * u_rot.x + v_q.y * u_rot.y, v_q.y * u_rot.x - v_q.x * u_rot.y);
   v_radius = r;
-  v_seed = a_tree.w;
+  v_seed = fract(a_tree.w);
+  v_conifer = step(1., a_tree.w);
   // The light comes from the top left of the screen, as the relief's.
   p += u_shadow * r * vec2(0.30, -0.36);
   gl_Position = vec4((p + v_q * r) / u_half, 0., 1.);
@@ -46,7 +48,9 @@ in vec2 v_q;
 in vec2 v_g;
 flat in float v_radius;
 flat in float v_seed;
+flat in float v_conifer;
 uniform vec4 u_colour;       // not premultiplied
+uniform vec4 u_conifer;
 uniform vec4 u_shadow_colour;
 uniform float u_shadow;
 out vec4 o;
@@ -64,6 +68,13 @@ void main() {
   float edge = 1. + detail * (0.055 * sin(5. * a + v_seed * 40.)
                               + 0.045 * sin(8. * a + v_seed * 97.)
                               + 0.025 * sin(13. * a + v_seed * 61.));
+  // A conifer: pointed branches around the top of the tree.
+  float ray = 0.;
+  if (v_conifer > 0.5) {
+    float n = 9. + floor(v_seed * 3.99);
+    ray = abs(fract(a * n / 6.2831853 + v_seed * 5.) - 0.5) * 2.;
+    edge = 1.04 - detail * (0.30 * ray + 0.05 * sin(3. * a + v_seed * 40.));
+  }
   float len = length(v_q);
   if (u_shadow > 0.5) {
     float soft = max(1., 0.12 * v_radius);
@@ -77,9 +88,14 @@ void main() {
   float light = dot(v_q, vec2(-0.62, 0.78));
   float k = 1. + (v_seed - 0.5) * 0.14
           + detail * (0.17 * light + 0.38 * leaves - 0.12 * smoothstep(0.75, 1., len / edge));
-  vec3 c = clamp(u_colour.rgb * k, 0., 1.);
+  if (v_conifer > 0.5)
+    k = 1. + (v_seed - 0.5) * 0.12
+      + detail * (0.20 * light + 0.14 * leaves + 0.20 * (0.5 - ray) * smoothstep(0.1, 0.5, len)
+                  + 0.22 * (1. - smoothstep(0., 0.35, len)));
+  vec4 u = v_conifer > 0.5 ? u_conifer : u_colour;
+  vec3 c = clamp(u.rgb * k, 0., 1.);
   // Some a little yellower.
-  c.r *= 1. + 0.14 * (fract(v_seed * 7.3) - 0.5);
+  c.r *= 1. + 0.09 * (fract(v_seed * 7.3) - 0.5);
   o = vec4(c, 1.) * (u_colour.a * cover);
 }
 |}
@@ -97,6 +113,7 @@ type t = {
   u_min_radius : Js.number_t WebGL.uniformLocation Js.t;
   u_shadow : Js.number_t WebGL.uniformLocation Js.t;
   u_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u_conifer : [ `vec4 ] WebGL.uniformLocation Js.t;
   u_shadow_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   mutable version : int;
   mutable trees : unit -> float array list;
@@ -139,6 +156,7 @@ let create (gl : Gl.ctx) frame =
     u_min_radius = Gl.uniform gl p "u_min_radius";
     u_shadow = Gl.uniform gl p "u_shadow";
     u_colour = Gl.uniform gl p "u_colour";
+    u_conifer = Gl.uniform gl p "u_conifer";
     u_shadow_colour = Gl.uniform gl p "u_shadow_colour";
     version = 0;
     trees = (fun () -> []);
@@ -168,18 +186,31 @@ let build t (cam : Camera.t) rows =
   let a =
     Trees.merge ~near:(near *. g) ~trees:(t.trees ()) ~rows:(List.map snd rows)
   in
-  let n = Array.length a / 2 in
+  let n = Array.length a / 3 in
   let data = new%js Typed_array.float32Array (4 * n) in
   t.ref_x <- cam.cx;
   t.ref_y <- cam.cy;
   for i = 0 to n - 1 do
-    let x = a.(2 * i) and y = a.((2 * i) + 1) in
+    let x = a.(3 * i) and y = a.((3 * i) + 1) in
+    let kind, diameter = Trees.decode (int_of_float a.((3 * i) + 2)) in
     let s = seed x y in
     let put k v = Typed_array.set data ((4 * i) + k) (Js.float v) in
     put 0 (x -. t.ref_x);
     put 1 (y -. t.ref_y);
-    put 2 (radius *. g *. (0.85 +. (0.35 *. seed y x)));
-    put 3 s
+    let r =
+      match diameter with
+      | Some d -> d /. 2. *. (0.95 +. (0.1 *. seed y x))
+      | None -> (
+          (* Conifers are narrower. *)
+          radius
+          *. (0.85 +. (0.35 *. seed y x))
+          *. match kind with Conifer -> 0.85 | Unknown | Broadleaved -> 1.)
+    in
+    put 2 (r *. g);
+    put 3
+      (match kind with
+      | Conifer -> 1. +. Float.min 0.999 s
+      | Unknown | Broadleaved -> Float.min 0.999 s)
   done;
   let gl = t.gl in
   gl##bindBuffer gl##._ARRAY_BUFFER_ t.buffer;
@@ -187,7 +218,7 @@ let build t (cam : Camera.t) rows =
   t.count <- n;
   t.build_ms <- Float.max t.build_ms (now () -. t0)
 
-let draw t (cam : Camera.t) ~(theme : Map_theme.t) ~rows =
+let draw t (cam : Camera.t) ~(theme : Map_theme.t) ~rows ~mask =
   let o = opacity ~zoom:cam.zoom in
   if o <=. 0. then 0
   else begin
@@ -200,6 +231,8 @@ let draw t (cam : Camera.t) ~(theme : Map_theme.t) ~rows =
     if t.count = 0 then 0
     else begin
       let gl = t.gl in
+      (* Before this layer's own state: it draws. *)
+      let masked = mask () in
       let w = float gl##.drawingBufferWidth
       and h = float gl##.drawingBufferHeight in
       gl##useProgram t.program;
@@ -211,21 +244,30 @@ let draw t (cam : Camera.t) ~(theme : Map_theme.t) ~rows =
       gl##uniform1f t.u_ppu (Js.float (Camera.pixels_per_unit cam *. cam.dpr));
       gl##uniform2f t.u_half (Js.float (w /. 2.)) (Js.float (h /. 2.));
       gl##uniform1f t.u_min_radius (Js.float (2.2 *. cam.dpr));
-      let (r, g, b), alpha, shadow =
+      let (r, g, b), (r', g', b'), alpha, shadow =
         match theme with
-        | Dark -> ((0.21, 0.36, 0.23), 0.85, 0.35)
-        | _ -> ((0.47, 0.69, 0.39), 0.86, 0.2)
+        | Dark -> ((0.22, 0.32, 0.24), (0.17, 0.27, 0.25), 0.85, 0.35)
+        | _ -> ((0.52, 0.68, 0.46), (0.40, 0.57, 0.46), 0.86, 0.2)
       in
       gl##uniform4f t.u_colour (Js.float r) (Js.float g) (Js.float b)
         (Js.float (alpha *. o));
+      gl##uniform4f t.u_conifer (Js.float r') (Js.float g') (Js.float b')
+        (Js.float (alpha *. o));
       gl##uniform4f t.u_shadow_colour (Js.float 0.) (Js.float 0.) (Js.float 0.)
         (Js.float (shadow *. o));
-      (* Every shadow under every crown. *)
-      List.iter
-        (fun s ->
-          gl##uniform1f t.u_shadow (Js.float s);
-          gl##drawArraysInstanced gl##._TRIANGLE_STRIP_ 0 4 t.count)
-        [ 1.; 0. ];
+      (* Every shadow under every crown, and none on the buildings. *)
+      let draw ~shadow =
+        gl##uniform1f t.u_shadow (Js.float (if shadow then 1. else 0.));
+        gl##drawArraysInstanced gl##._TRIANGLE_STRIP_ 0 4 t.count
+      in
+      if masked then begin
+        gl##enable gl##._STENCIL_TEST_;
+        gl##stencilFunc gl##._NOTEQUAL 1 0xff;
+        gl##stencilOp gl##._KEEP gl##._KEEP gl##._KEEP
+      end;
+      draw ~shadow:true;
+      if masked then gl##disable gl##._STENCIL_TEST_;
+      draw ~shadow:false;
       gl##bindVertexArray_ Js.null;
       2
     end

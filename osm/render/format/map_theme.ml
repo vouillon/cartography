@@ -363,7 +363,8 @@ let dark_paint cls (l : Map_manifest.layer) =
     | "cliff" | "embankment" | "city_wall" | "wall" | "fence" | "power_line"
     | "power_minor" | "aerialway" | "dam" | "pier_line" ->
         { p with colour = hex 0x5c6473 }
-    | "hedge" | "tree_row" -> { p with colour = hex 0x3a5c3e }
+    | "hedge" | "tree_row" | "tree_row_conifer" ->
+        { p with colour = hex 0x3a5c3e }
     | _ ->
         (* Fallback for lane variants and tunnels: darken light colours smoothly. *)
         let base =

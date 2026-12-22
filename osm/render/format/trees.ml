@@ -1,5 +1,97 @@
 let tree_class = "poi_tree"
 let row_class = "tree_row"
+let conifer_row_class = "tree_row_conifer"
+
+type kind = Unknown | Broadleaved | Conifer
+
+let conifer_genera =
+  [
+    "Abies"; "Araucaria"; "Calocedrus"; "Cedrus"; "Chamaecyparis";
+    "Cryptomeria"; "Cupressocyparis"; "Cupressus"; "Hesperocyparis";
+    "Juniperus"; "Larix"; "Metasequoia"; "Picea"; "Pinus"; "Platycladus";
+    "Pseudotsuga"; "Sequoia"; "Sequoiadendron"; "Taxodium"; "Taxus"; "Thuja";
+    "Thujopsis"; "Tsuga";
+  ]
+[@@ocamlformat "disable"]
+
+let kind ~leaf_type ~genus ~species =
+  match leaf_type with
+  | Some "needleleaved" -> Conifer
+  | Some "broadleaved" -> Broadleaved
+  | _ -> (
+      let first s = List.hd (String.split_on_char ' ' (String.trim s)) in
+      match
+        match genus with Some _ -> genus | None -> Option.map first species
+      with
+      | Some g when List.exists (String.equal (String.trim g)) conifer_genera ->
+          Conifer
+      | Some g when not (String.equal (String.trim g) "") -> Broadleaved
+      | _ -> Unknown)
+
+(* A length in metres: "12", "12.5 m", "0,8", "80 cm". *)
+let metres s =
+  let s =
+    String.trim (String.map (fun c -> if Char.equal c ',' then '.' else c) s)
+  in
+  let n = String.length s in
+  let rec digits i =
+    if i < n then match s.[i] with '0' .. '9' | '.' -> digits (i + 1) | _ -> i
+    else i
+  in
+  let k = digits 0 in
+  match
+    ( float_of_string_opt (String.sub s 0 k),
+      String.trim (String.sub s k (n - k)) )
+  with
+  | Some v, ("" | "m") -> Some v
+  | Some v, "cm" -> Some (v /. 100.)
+  | _ -> None
+
+let between lo hi v =
+  match v with Some v when v >=. lo && v <=. hi -> Some v | _ -> None
+
+let crown ~crown ~circumference ~trunk ~height ~conifer =
+  let get v = Option.bind v metres in
+  match between 0.5 40. (get crown) with
+  | Some _ as d -> d
+  | None -> (
+      (* Centimetres without their unit, over the largest trunks there are. *)
+      let trunk_of largest v =
+        between 0.02 largest
+          (Option.map (fun v -> if v >. largest then v /. 100. else v) v)
+      in
+      let around =
+        match trunk_of 12. (get circumference) with
+        | Some c -> Some (c /. Float.pi)
+        | None -> trunk_of 4. (get trunk)
+      in
+      let by_trunk =
+        Option.map
+          (fun d -> if conifer then 1.5 +. (10. *. d) else 1.5 +. (15. *. d))
+          around
+      and by_height =
+        Option.map
+          (fun h -> if conifer then 0.35 *. h else 0.55 *. h)
+          (between 0.5 60. (get height))
+      in
+      match (by_trunk, by_height) with
+      | Some a, Some b -> Some ((a +. b) /. 2.)
+      | (Some _ as a), None | None, a -> a)
+
+(* Diameters by half metres from 1.5 to 20: 3 to 40, 0 when unknown. *)
+let code kind diameter =
+  let size =
+    match diameter with
+    | None -> 0
+    | Some d -> max 3 (min 40 (int_of_float (Float.round (2. *. d))))
+  in
+  (3 * size) + match kind with Unknown -> 0 | Broadleaved -> 1 | Conifer -> 2
+
+let decode c =
+  let kind =
+    match c mod 3 with 1 -> Broadleaved | 2 -> Conifer | _ -> Unknown
+  in
+  (kind, if c < 3 then None else Some (float (c / 3) /. 2.))
 
 let is_tree (styles : Map_labels.style array) (l : Map_labels.label) =
   l.cls >= 0
@@ -12,14 +104,18 @@ let is_plain styles (l : Map_labels.label) =
 let of_labels styles (ch : Map_labels.t) =
   let n = ref 0 in
   Array.iter (fun l -> if is_tree styles l then incr n) ch.labels;
-  let a = Array.make (2 * !n) 0. in
+  let a = Array.make (3 * !n) 0. in
   n := 0;
   Array.iter
     (fun (l : Map_labels.label) ->
       if is_tree styles l then begin
         a.(!n) <- ch.origin_x +. ch.points.{2 * l.point_first};
         a.(!n + 1) <- ch.origin_y +. ch.points.{(2 * l.point_first) + 1};
-        n := !n + 2
+        (* The priorities of the class start at multiples of 500 ([Poi_style]),
+           but that of a tree mapped as an area may count its size. *)
+        a.(!n + 2) <-
+          (if l.osm_type = 0 then float (l.priority mod 500) else 0.);
+        n := !n + 3
       end)
     ch.labels;
   a
@@ -81,8 +177,8 @@ let merge ~near ~trees ~rows =
     let cell v = int_of_float (Float.floor (v /. near)) in
     List.iter
       (fun a ->
-        for i = 0 to (Array.length a / 2) - 1 do
-          let x = a.(2 * i) and y = a.((2 * i) + 1) in
+        for i = 0 to (Array.length a / 3) - 1 do
+          let x = a.(3 * i) and y = a.((3 * i) + 1) in
           Cells.add cells (cell x, cell y) (x, y)
         done)
       trees;
@@ -103,9 +199,9 @@ let merge ~near ~trees ~rows =
     in
     let kept a =
       let l = ref [] in
-      for i = 0 to (Array.length a / 2) - 1 do
-        let x = a.(2 * i) and y = a.((2 * i) + 1) in
-        if free x y then l := y :: x :: !l
+      for i = 0 to (Array.length a / 3) - 1 do
+        let x = a.(3 * i) and y = a.((3 * i) + 1) in
+        if free x y then l := a.((3 * i) + 2) :: y :: x :: !l
       done;
       Array.of_list (List.rev !l)
     in

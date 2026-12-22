@@ -511,6 +511,12 @@ let minor =
     ~m:6.5 ~min_px:0.8 ~max_px:17. ~casing_zoom:13. ~min_zoom:11. ~lanes:true
     ~colour:(hex 0xffffff) ~casing:(hex 0xa8a8a8) ()
 
+let tree_row =
+  stroke ~min_zoom:16. ~z:43
+    ~dash:(dashes ~round:true ~widths:(0., 2.2) 1. 4.5)
+    (hex 0x7cb86a)
+    (metres 2.5 ~min_px:2. ~max_px:5.)
+
 let class_defs =
   [|
     (* Areas, most specific first. *)
@@ -1115,14 +1121,18 @@ let class_defs =
     line "coastline"
       (is "natural" [ "coastline" ])
       [ stroke ~z:145 (hex 0x4a7fae) (pixels 1.5) ];
-    line "tree_row"
-      (is "natural" [ "tree_row" ])
-      [
-        stroke ~min_zoom:16. ~z:43
-          ~dash:(dashes ~round:true ~widths:(0., 2.2) 1. 4.5)
-          (hex 0x7cb86a)
-          (metres 2.5 ~min_px:2. ~max_px:5.);
-      ];
+    line Trees.conifer_row_class
+      (all
+         [
+           is "natural" [ "tree_row" ];
+           any
+             [
+               is "leaf_type" [ "needleleaved" ];
+               all [ not_ (has "leaf_type"); is "genus" Trees.conifer_genera ];
+             ];
+         ])
+      [ tree_row ];
+    line Trees.row_class (is "natural" [ "tree_row" ]) [ tree_row ];
     line "city_wall"
       (is "barrier" [ "city_wall" ])
       [

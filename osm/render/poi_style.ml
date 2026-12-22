@@ -680,6 +680,23 @@ let priority ~cat ~group ~named ~ground_m2 =
   + (if named then 500 else 0)
   + size
 
+let tree = index "tree"
+
+let detail ~cat tags =
+  if cat = tree then
+    let v key = Poly.List.assoc_opt key tags in
+    let leaf_type = v "leaf_type"
+    and genus = v "genus"
+    and species = v "species" in
+    let kind = Trees.kind ~leaf_type ~genus ~species in
+    Trees.code kind
+      (Trees.crown ~crown:(v "diameter_crown")
+         ~circumference:(v "circumference") ~trunk:(v "diameter")
+         ~height:(v "height")
+         ~conifer:
+           (match kind with Conifer -> true | Unknown | Broadleaved -> false))
+  else 0
+
 let set_count = 2
 let set_of_zoom z = if z >=. 17. then 1 else 0
 let set_bounds = function 0 -> (neg_infinity, 17.) | _ -> (17., infinity)

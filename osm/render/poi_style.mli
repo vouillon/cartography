@@ -101,6 +101,11 @@ val priority : cat:int -> group:int -> named:bool -> ground_m2:float -> int
     806,500; group 2, from 669,000 to 706,500; group 3, below 606,500 and above
     the house numbers' 100,000). *)
 
+val detail : cat:int -> (string * string) list -> int
+(** Added to the priority of a point of interest: the kind and size of a tree
+    ({!Map_format.Trees.code}, below 500: it stays within its category's), 0 for
+    any other. *)
+
 (** {1 Sets of label chunks}
 
     The points of interest are stored in label chunks of their own, apart from

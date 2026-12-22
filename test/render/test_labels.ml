@@ -1476,12 +1476,55 @@ let test_trees () =
     = 8)
     "";
   check "trees: a tree of a line near one mapped alone is left out"
-    (near
-       (pairs
-          (Trees.merge ~near:5.
-             ~trees:[ [| 7.; 1. |]; [| -30.; -30. |] ]
-             ~rows:[ [| 0.; 0.; 8.; 0.; 16.; 0. |]; [||] ]))
-       [ (7., 1.); (-30., -30.); (0., 0.); (16., 0.) ])
+    (Trees.merge ~near:5.
+       ~trees:[ [| 7.; 1.; 4. |]; [| -30.; -30.; 0. |] ]
+       ~rows:[ [| 0.; 0.; 2.; 8.; 0.; 2.; 16.; 0.; 2. |]; [||] ]
+    = [| 7.; 1.; 4.; -30.; -30.; 0.; 0.; 0.; 2.; 16.; 0.; 2. |])
+    "";
+  let kind ?leaf_type ?genus ?species () =
+    Trees.kind ~leaf_type ~genus ~species
+  in
+  check
+    "trees: broadleaved or conifer, by the leaves, else the genus or species"
+    (kind ~leaf_type:"needleleaved" () = Conifer
+    && kind ~leaf_type:"broadleaved" ~genus:"Pinus" () = Broadleaved
+    && kind ~genus:"Cedrus" () = Conifer
+    && kind ~species:"Pinus nigra" () = Conifer
+    && kind ~species:"Acer campestre" () = Broadleaved
+    && kind () = Unknown
+    && kind ~species:"" () = Unknown)
+    "";
+  let crown ?crown ?circumference ?trunk ?height ?(conifer = false) () =
+    Trees.crown ~crown ~circumference ~trunk ~height ~conifer
+  in
+  let is v = function Some w -> Float.abs (v -. w) < 0.05 | None -> false in
+  check "trees: the crown as measured, else from the trunk and the height"
+    (is 7.5 (crown ~crown:"7,5 m" ~height:"30" ())
+    && is 5.5 (crown ~height:"10" ())
+    && is 3.5 (crown ~height:"10" ~conifer:true ())
+    && is 6.27 (crown ~circumference:"1" ())
+    && is 6.27 (crown ~circumference:"100 cm" ())
+    && is 6.27 (crown ~circumference:"100" ())
+    && is 5.89 (crown ~circumference:"1" ~height:"10" ())
+    && is 6. (crown ~trunk:"30" ())
+    && crown ~height:"0" () = None
+    && crown ~height:"30+" () = None
+    && crown ~circumference:"" () = None
+    && crown () = None)
+    "";
+  check "trees: what is known of a tree, kept in its number"
+    (List.for_all
+       (fun k ->
+         Trees.decode (Trees.code k None) = (k, None)
+         && Trees.decode (Trees.code k (Some 0.3)) = (k, Some 1.5)
+         && Trees.decode (Trees.code k (Some 90.)) = (k, Some 20.)
+         && List.for_all
+              (fun i ->
+                let d = float i /. 2. in
+                let c = Trees.code k (Some d) in
+                c < 500 && Trees.decode c = (k, Some d))
+              (List.init 38 (fun i -> i + 3)))
+       [ Trees.Unknown; Broadleaved; Conifer ])
     ""
 
 (* On a turned map: as the candidates themselves turned the other way are placed on a map

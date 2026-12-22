@@ -23,8 +23,15 @@ val set_trees : t -> version:int -> (unit -> float array list) -> unit
     changes. *)
 
 val draw :
-  t -> Camera.t -> theme:Map_theme.t -> rows:(int * float array) list -> int
-(** The draw calls. [rows]: by geometry chunk, frame coordinates. *)
+  t ->
+  Camera.t ->
+  theme:Map_theme.t ->
+  rows:(int * float array) list ->
+  mask:(unit -> bool) ->
+  int
+(** The draw calls. [rows]: by geometry chunk, frame coordinates. [mask], called
+    only if there are trees to draw, puts 1 in the stencil buffer where the
+    shadows must not be drawn (the buildings); false if it could not. *)
 
 val count : t -> int
 (** Trees in the last buffer. *)
