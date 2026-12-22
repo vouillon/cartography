@@ -1822,7 +1822,10 @@ fainter than small hills, so that hillshade stays legible under woodland.
 River and canal centrelines use the same grain and ripples as the surrounding
 water, so a line crossing a water polygon leaves its texture continuous.
 They use a separate solid stroke shader in the existing line pass. Streams,
-intermittent water and swimming pools keep their previous styling.
+intermittent water and swimming pools have no ripples. Swimming pools use
+half the usual shoreline shadow offset and opacity, keeping the outline
+and sunlit edge unchanged. Older maps that group pools with ordinary water
+need a rebuild with `osmq render-chunks` to distinguish `swimming_pool`.
 
 Older maps group all three stone surfaces under `rock` and display the
 bare-rock texture for them. Rebuild with `osmq render-chunks` to distinguish

@@ -1981,8 +1981,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             && n_opaque > 0
             && List.memq Map_pack.Triangles t.kinds
           then begin
-            let draw_rim ~dx ~dy col =
-              let used = ref false in
+            let draw_rim ?(pool_scale = 1.) ~dx ~dy (col : Map_pack.colour) =
+              let used = ref false and ink_scale = ref 1. in
               let draw_water_fills ~shifted =
                 for r = first_water_r to n_runs - 1 do
                   let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
@@ -1993,6 +1993,19 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                       is_water_fill l && accept l
                       && cam.zoom >=. l.paint.min_zoom
                     then begin
+                      (* Pools have their own outline and little room for a
+                         shadow. Scale the stencil shift and ink together. *)
+                      let scale =
+                        if String.equal m.classes.(l.cls) "swimming_pool" then
+                          pool_scale
+                        else 1.
+                      in
+                      let dx = dx *. scale and dy = dy *. scale in
+                      if (not shifted) && scale <>. !ink_scale then begin
+                        Line_program.set_colour gl t.fp.f_colour
+                          { col with a = col.a *. scale };
+                        ink_scale := scale
+                      end;
                       let key = (l.cls * m.buckets) + l.bucket in
                       let z_rim =
                         1. -. (2. *. (float r +. 1.5) /. float (n_runs + 2))
@@ -2065,7 +2078,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   { r = 0.01; g = 0.03; b = 0.07; a = 0.48 *. wfade }
               | _ -> { r = 0.08; g = 0.28; b = 0.40; a = 0.22 *. wfade }
             in
-            draw_rim ~dx:(wshift *. 0.85 /. ppu) ~dy:(wshift /. ppu) wcol;
+            draw_rim ~pool_scale:0.5
+              ~dx:(wshift *. 0.85 /. ppu)
+              ~dy:(wshift /. ppu) wcol;
             (* Subtle sunlit bottom-right waterline highlight: W \ W_up_left. *)
             if cam.zoom >=. 14.5 then begin
               let gfade = Float.min 1. ((cam.zoom -. 14.5) /. 1.0) in
