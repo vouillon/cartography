@@ -359,21 +359,6 @@
   }
   .track-title { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .track-info { color: var(--ui-muted); font-variant-numeric: tabular-nums; }
-  .track-waypoint {
-    position: fixed;
-    left: -6px;
-    top: -6px;
-    z-index: 0; /* Under the pin. */
-    width: 12px;
-    height: 12px;
-    box-sizing: border-box;
-    border: 2px solid #fff;
-    border-radius: 3px;
-    background: #e20074;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
-    display: none;
-    pointer-events: none;
-  }
   .route-badge {
     display: inline-flex;
     align-items: center;
@@ -1166,7 +1151,7 @@
   const params = new URLSearchParams(location.search);
   if (params.get('hud') === '0') {
     document.head.insertAdjacentHTML('beforeend',
-      '<style>#notice,#menu,.drawer,.drawer-backdrop,#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#map-pin,.elevation-dot,#track-panel,#track-waypoints,#transit-badges,#place-search,#favourites,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#region-overlay,#location-overlay,#map-toast{display:none!important}</style>');
+      '<style>#notice,#menu,.drawer,.drawer-backdrop,#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#map-pin,.elevation-dot,#track-panel,#transit-badges,#place-search,#favourites,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#region-overlay,#location-overlay,#map-toast{display:none!important}</style>');
   }
   const script = document.createElement('script');
   script.src = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';

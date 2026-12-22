@@ -7,7 +7,6 @@ type waypoint = {
   w_lat : float;
   w_fx : float;
   w_fy : float;
-  w_el : Dom_html.divElement Js.t;
 }
 
 type line = {
@@ -18,6 +17,7 @@ type line = {
   seconds : float;  (** From the first to the last time; 0: none. *)
   bounds : float * float * float * float;
   waypoints : waypoint list;
+  lod : Polyline_lod.t Lazy.t;  (** For drawing. *)
 }
 
 type trace = {
@@ -27,6 +27,13 @@ type trace = {
   mutable active : bool;  (** On the map. *)
   mutable colour : int;  (** In {!colours}. *)
   line : line;
+}
+
+type placed = {
+  tr : trace;
+  points : int;  (** Its first point in [layer]. *)
+  rank : int;  (** Among the lines, for the discs of its ends. *)
+  marks : int;  (** The first point of its waypoints in [ends]. *)
 }
 
 type t = {
@@ -41,7 +48,8 @@ type t = {
   toast : string -> unit;
   layer : Overlay.layer;
   ends : Overlay.layer;
-  marks : Dom_html.divElement Js.t;
+  mutable placed : placed list;
+      (** The traces in the layers, in the order of drawing. *)
   panel : Dom_html.divElement Js.t;
   swatch : Dom_html.element Js.t;
   title : Dom_html.divElement Js.t;
@@ -137,15 +145,12 @@ let to_line t (d : Js.Unsafe.any) =
     |> List.map (fun w ->
         let w_lon = Js.float_of_number (Js.Unsafe.get w 1)
         and w_lat = Js.float_of_number (Js.Unsafe.get w 2) in
-        let w_el = Dom_html.createDiv document in
-        w_el##.className := Js.string "track-waypoint";
         {
           w_name = Js.to_string (Js.Unsafe.get w 0);
           w_lon;
           w_lat;
           w_fx = Mercator.x_of_lon w_lon -. t.frame.origin_x;
           w_fy = Mercator.y_of_lat w_lat -. t.frame.origin_y;
-          w_el;
         })
   in
   if points = 0 then List.iter (fun w -> extend w.w_fx w.w_fy) waypoints;
@@ -157,6 +162,11 @@ let to_line t (d : Js.Unsafe.any) =
     seconds = Js.float_of_number (get d "seconds");
     bounds = (!min_x, !min_y, !max_x, !max_y);
     waypoints;
+    lod =
+      lazy
+        (Polyline_lod.create
+           (Bigarray.array1_of_genarray (Typed_array.to_genarray xy))
+           ~points);
   }
 
 (* ---- Showing ---- *)
@@ -175,82 +185,169 @@ let drawn t =
   in
   under @ over
 
-(* The active traces one after the other in one layer, which stays under the route's
-   whatever is added later. *)
-let draw t =
-  let traces = drawn t in
-  t.marks##.innerHTML := Js.string "";
-  List.iter
-    (fun tr ->
-      List.iter
-        (fun w ->
-          w.w_el##.style##.backgroundColor := css tr;
-          Dom.appendChild t.marks w.w_el)
-        tr.line.waypoints)
-    traces;
+(* Their points in the two layers, which stay under the route's whatever is added
+   later. *)
+let place t =
+  let traces = List.filter (fun tr -> tr.active) t.traces in
   let lines = List.filter (fun tr -> tr.line.points > 1) traces in
-  let total = List.fold_left (fun n tr -> n + tr.line.points + 1) 0 lines in
+  let n = List.length lines in
+  let sum f l = List.fold_left (fun n x -> n + f x) 0 l in
+  let size tr = Polyline_lod.size (Lazy.force tr.line.lod) in
+  let total = sum size lines in
   let xy = new%js Typed_array.float32Array (2 * total)
-  and ends = new%js Typed_array.float32Array (12 * List.length lines) in
-  let batches = ref [] and discs = ref [] and first = ref 0 in
-  List.iteri
-    (fun k tr ->
-      let l = tr.line in
-      xy##set_fromTypedArray l.xy (2 * !first);
-      let stop = !first + l.points in
-      Typed_array.set xy (2 * stop) (Js.number_of_float Map_pack.break);
-      Typed_array.set xy ((2 * stop) + 1) (Js.number_of_float Map_pack.break);
-      let r, g, b = rgb tr in
-      let batch colour width_px style : Overlay.batch =
-        { first = !first; count = l.points; colour; width_px; style }
-      in
-      batches :=
-        batch { white with a = 0.95 } 5. (Chevrons 90.)
-        :: batch (colour r g b) 4.5 Stroke
-        :: batch white 7.5 Stroke :: !batches;
-      List.iteri
-        (fun i (x, y) ->
-          Typed_array.set ends ((12 * k) + (2 * i)) (Js.number_of_float x);
-          Typed_array.set ends ((12 * k) + (2 * i) + 1) (Js.number_of_float y))
-        (let a = coord l 0 and b = coord l (l.points - 1) in
-         let cut = (Map_pack.break, Map_pack.break) in
-         [ a; a; cut; b; b; cut ]);
-      let disc i colour width_px : Overlay.batch =
-        { first = (6 * k) + i; count = 2; colour; width_px; style = Stroke }
-      in
-      discs :=
-        disc 0 start_colour 12. :: disc 0 white 16. :: disc 3 end_colour 12.
-        :: disc 3 white 16. :: !discs;
-      first := stop + 1)
-    lines;
-  if total > 0 then begin
-    Overlay.set_track t.overlays t.layer xy ~points:total;
-    Overlay.set_points t.overlays t.ends ends ~points:(6 * List.length lines)
-  end;
-  Overlay.set_batches t.layer (List.rev !batches);
-  Overlay.set_batches t.ends (List.rev !discs);
-  t.request ()
-
-let update t =
-  List.iter
-    (fun tr ->
-      if tr.active then
+  and distances = new%js Typed_array.float32Array (2 * total) in
+  (* The discs: the ends of all the lines, their starts, then the waypoints; each is a
+     segment of no length, and a break. *)
+  let discs = (2 * n) + sum (fun tr -> List.length tr.line.waypoints) traces in
+  let ends = new%js Typed_array.float32Array (6 * discs) in
+  let ba a = Bigarray.array1_of_genarray (Typed_array.to_genarray a) in
+  let disc k (x, y) =
+    List.iteri
+      (fun i v -> Typed_array.set ends ((6 * k) + i) (Js.number_of_float v))
+      [ x; y; x; y; Map_pack.break; Map_pack.break ]
+  in
+  let first = ref 0 and line = ref 0 and mark = ref (2 * n) in
+  let xy_ba = ba xy and distances_ba = ba distances in
+  let placed =
+    List.map
+      (fun tr ->
+        let l = tr.line in
+        let points = !first and marks = !mark and rank = !line in
+        if l.points > 1 then begin
+          Polyline_lod.write (Lazy.force l.lod) ~xy:xy_ba
+            ~distances:distances_ba ~first:points;
+          first := points + size tr;
+          disc !line (coord l (l.points - 1));
+          disc (n + !line) (coord l 0);
+          incr line
+        end;
         List.iter
           (fun w ->
-            let x, y = Camera.to_screen t.cam (w.w_fx, w.w_fy) in
-            let shown =
-              x >. -10. && y >. -10.
-              && x <. t.cam.width +. 10.
-              && y <. t.cam.height +. 10.
-            in
-            w.w_el##.style##.display
-            := Js.string (if shown then "block" else "none");
-            if shown then
-              Js.Unsafe.set w.w_el##.style (Js.string "transform")
-                (Js.string (Printf.sprintf "translate(%.1fpx,%.1fpx)" x y)))
-          tr.line.waypoints)
-    t.traces;
-  Elevation_profile.update t.profile ~visible:t.is_open
+            disc !mark (w.w_fx, w.w_fy);
+            incr mark)
+          l.waypoints;
+        { tr; points; rank; marks = 3 * marks })
+      traces
+  in
+  Overlay.set_lines t.overlays t.layer xy distances ~points:total;
+  Overlay.set_points t.overlays t.ends ends ~points:(3 * discs);
+  placed
+
+let draw t =
+  let same =
+    let active = List.filter (fun tr -> tr.active) t.traces in
+    List.length active = List.length t.placed
+    && List.for_all
+         (fun tr -> List.exists (fun p -> String.equal p.tr.id tr.id) t.placed)
+         active
+  in
+  let placed = if same then t.placed else place t in
+  t.placed <-
+    List.filter_map
+      (fun tr -> List.find_opt (fun p -> String.equal p.tr.id tr.id) placed)
+      (drawn t);
+  t.request ()
+
+(* The discs of a trace only a few pixels large would hide it. *)
+let shows_discs t tr ~px_per_unit =
+  let min_x, min_y, max_x, max_y = tr.line.bounds in
+  tr.line.points <= 1
+  || Float.max (max_x -. min_x) (max_y -. min_y) *. px_per_unit >=. 80.
+  || match t.current with Some c -> String.equal c.id tr.id | None -> false
+
+(* Whether the view may show something of it, [margin] pixels wide. *)
+let in_view tr (v : Overlay.view) ~margin =
+  let min_x, min_y, max_x, max_y = tr.line.bounds in
+  let m = margin /. v.px_per_unit in
+  min_x -. m <=. v.max_x
+  && max_x +. m >=. v.min_x
+  && min_y -. m <=. v.max_y
+  && max_y +. m >=. v.min_y
+
+let chevron_spacing = 90.
+
+let line_batches t (v : Overlay.view) =
+  let m = 6. /. v.px_per_unit in
+  List.concat_map
+    (fun { tr; points = first; _ } ->
+      if tr.line.points <= 1 || not (in_view tr v ~margin:6.) then []
+      else
+        let lod = Lazy.force tr.line.lod in
+        let runs =
+          Polyline_lod.runs lod ~min_x:(v.min_x -. m) ~min_y:(v.min_y -. m)
+            ~max_x:(v.max_x +. m) ~max_y:(v.max_y +. m)
+            ~tolerance:(0.3 /. v.px_per_unit)
+        in
+        let batches colour width_px style =
+          List.map
+            (fun (i, count) : Overlay.batch ->
+              { first = first + i; count; colour; width_px; style })
+            runs
+        in
+        let r, g, b = rgb tr in
+        batches white 7.5 Stroke
+        @ batches (colour r g b) 4.5 Stroke
+        @
+        if Polyline_lod.length lod *. v.px_per_unit <. chevron_spacing then []
+        else batches { white with a = 0.95 } 5. (Chevrons chevron_spacing))
+    t.placed
+
+let disc_batches t (v : Overlay.view) =
+  let batch first discs colour width_px : Overlay.batch =
+    { first; count = 3 * discs; colour; width_px; style = Stroke }
+  in
+  let m = 6. /. v.px_per_unit in
+  let seen w =
+    w.w_fx >=. v.min_x -. m
+    && w.w_fx <=. v.max_x +. m
+    && w.w_fy >=. v.min_y -. m
+    && w.w_fy <=. v.max_y +. m
+  in
+  let lines =
+    List.length (List.filter (fun p -> p.tr.line.points > 1) t.placed)
+  in
+  (* Together for all the lines, but those too small. *)
+  let rec ranges = function
+    | (a, n) :: (b, m) :: l when a + n = b -> ranges ((a, n + m) :: l)
+    | range :: l -> range :: ranges l
+    | [] -> []
+  in
+  let shown =
+    List.filter_map
+      (fun p ->
+        if
+          p.tr.line.points > 1
+          && shows_discs t p.tr ~px_per_unit:v.px_per_unit
+          && in_view p.tr v ~margin:10.
+        then Some (p.rank, 1)
+        else None)
+      t.placed
+    |> List.sort (fun (a, _) (b, _) -> Int.compare a b)
+    |> ranges
+  in
+  let ends =
+    List.concat_map
+      (fun (from, colour) ->
+        let all colour width =
+          List.map (fun (k, n) -> batch (3 * (from + k)) n colour width) shown
+        in
+        all white 16. @ all colour 12.)
+      [ (0, end_colour); (lines, start_colour) ]
+  in
+  List.concat_map
+    (fun { tr; marks = first; _ } ->
+      match List.length tr.line.waypoints with
+      | n
+        when n > 0
+             && shows_discs t tr ~px_per_unit:v.px_per_unit
+             && List.exists seen tr.line.waypoints ->
+          let r, g, b = rgb tr in
+          [ batch first n white 12.; batch first n (colour r g b) 8. ]
+      | _ -> [])
+    t.placed
+  @ ends
+
+let update t = Elevation_profile.update t.profile ~visible:t.is_open
 
 let summary l =
   let duration =
@@ -625,7 +722,11 @@ let pick t (px, py) =
   match
     List.find_map
       (fun tr ->
-        List.find_opt (fun w -> near (w.w_fx, w.w_fy) <=. 14.) tr.line.waypoints)
+        if shows_discs t tr ~px_per_unit:(Camera.pixels_per_unit t.cam) then
+          List.find_opt
+            (fun w -> near (w.w_fx, w.w_fy) <=. 14.)
+            tr.line.waypoints
+        else None)
       traces
   with
   | Some w -> Some (`Waypoint (w.w_name, w.w_lon, w.w_lat))
@@ -682,10 +783,11 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
     d##.className := Js.string cls;
     d
   in
-  let panel = Dom_html.createDiv document
-  and marks = Dom_html.createDiv document in
+  (* The discs over the lines. *)
+  let layer = Overlay.layer overlays ~capacity:1024 in
+  let ends = Overlay.layer overlays ~capacity:6 in
+  let panel = Dom_html.createDiv document in
   panel##.id := Js.string "track-panel";
-  marks##.id := Js.string "track-waypoints";
   let input = Dom_html.createInput ~_type:(Js.string "file") document in
   input##.id := Js.string "track-file";
   input##.multiple := Js._true;
@@ -704,9 +806,9 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
       on_open;
       request;
       toast;
-      layer = Overlay.layer overlays ~capacity:1024;
-      ends = Overlay.layer overlays ~capacity:6;
-      marks;
+      layer;
+      ends;
+      placed = [];
       panel;
       swatch;
       title = div "track-title";
@@ -724,6 +826,8 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
       is_open = false;
     }
   in
+  Overlay.set_select t.layer (line_batches t);
+  Overlay.set_select t.ends (disc_batches t);
   let with_current f () = Option.iter (f t) t.current in
   let head = div "route-head" and actions = div "route-actions" in
   let x = button ~cls:"route-close" "×" (fun () -> close t) in
@@ -742,7 +846,6 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
   Dom.appendChild panel t.info;
   Dom.appendChild panel (Elevation_profile.element t.profile);
   Dom.appendChild panel actions;
-  Dom.appendChild document##.body marks;
   Dom.appendChild document##.body panel;
   t.sheet <- Some (Sheet.attach panel ~close:(fun () -> close t));
   Dom.appendChild document##.body input;

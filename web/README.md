@@ -242,6 +242,13 @@ nothing is sent anywhere. The installed app
 also takes GPX files shared by other apps (Android) or opened from the file manager
 (`manifest.webmanifest`, `sw.js`). "Save GPX" in the route panel downloads the route.
 
+Each trace is stored in several simplified versions (`polyline_lod.ml`: Douglas-Peucker
+within blocks of 256 segments), one after the other in a texture. A frame draws the
+simplest one within 0.3 pixel of the trace, and only its blocks near the view. The start,
+the end and the waypoints are discs, left out while the trace is under 80 pixels wide.
+With 200 traces of 3,000 points in view at z8.5, a frame went from 150 to 8 ms (4 to 8
+without any trace; desktop GPU, 412x850 at 2.6).
+
 ## Choosing a region to download
 
 "Offline maps" in the menu names the region in view and says whether it is downloaded;

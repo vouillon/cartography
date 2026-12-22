@@ -34,10 +34,15 @@ val set_points :
     capacity, the texture is replaced by one twice as large (or of [points]
     points). *)
 
-val set_track :
-  t -> layer -> Typed_array.float32Array Js.t -> points:int -> unit
-(** As {!set_points} for the whole array ([points] points), with the distances
-    along the line that chevrons need. *)
+val set_lines :
+  t ->
+  layer ->
+  Typed_array.float32Array Js.t ->
+  Typed_array.float32Array Js.t ->
+  points:int ->
+  unit
+(** As {!set_points}, with the distances that chevrons need: (from the start,
+    length of the line) per point. *)
 
 val set_route :
   t ->
@@ -51,6 +56,17 @@ val set_route :
     chevrons. Returns the point count for the drawing batches. *)
 
 val set_batches : layer -> batch list -> unit
+
+type view = {
+  min_x : float;
+  min_y : float;
+  max_x : float;
+  max_y : float;
+  px_per_unit : float;  (** CSS pixels. *)
+}
+
+val set_select : layer -> (view -> batch list) -> unit
+(** The batches chosen at each frame, for what it shows. *)
 
 val endpoint : layer -> int -> (float * float) option
 (** Display position of a marker on the matched curve. *)

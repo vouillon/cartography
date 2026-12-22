@@ -216,3 +216,11 @@
   (glob_files %{project_root}/web/data/luxembourg.*))
  (action
   (run %{test} %{project_root}/web/data/luxembourg.map)))
+
+; The simplified versions of GPS traces: no point further than the tolerance, nothing in
+; the view left out.
+
+(test
+ (name test_polyline_lod)
+ (modules test_polyline_lod)
+ (libraries map_format))

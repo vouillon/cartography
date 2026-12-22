@@ -9,8 +9,17 @@ type layer = {
   mutable capacity : int;
   mutable distances : WebGL.texture Js.t option;
   mutable batches : batch list;
+  mutable select : (view -> batch list) option;
   mutable alignment : Route_alignment.t option;
   mutable on_align : unit -> unit;
+}
+
+and view = {
+  min_x : float;
+  min_y : float;
+  max_x : float;
+  max_y : float;
+  px_per_unit : float;
 }
 
 and batch = {
@@ -41,6 +50,7 @@ let layer t ~capacity =
       capacity;
       distances = None;
       batches = [];
+      select = None;
       alignment = None;
       on_align = ignore;
     }
@@ -109,6 +119,9 @@ let set_batches l b =
   if List.is_empty b then l.alignment <- None;
   l.batches <- b
 
+let set_lines = upload_route
+let set_select l f = l.select <- Some f
+
 let matched l =
   match l.alignment with None -> 0 | Some a -> Route_alignment.matched a
 
@@ -136,6 +149,16 @@ let align t iter_chunks =
     t.layers
 
 let draw t lp ~cx ~cy ~ppu ~w ~h ~dpr =
+  let view =
+    let x = w /. (2. *. ppu) and y = h /. (2. *. ppu) in
+    {
+      min_x = cx -. x;
+      min_y = cy -. y;
+      max_x = cx +. x;
+      max_y = cy +. y;
+      px_per_unit = ppu /. dpr;
+    }
+  in
   let calls = ref 0 and segments = ref 0 and used = ref false in
   List.iter
     (fun l ->
@@ -168,6 +191,6 @@ let draw t lp ~cx ~cy ~ppu ~w ~h ~dpr =
             incr calls;
             segments := !segments + b.count - 1
           end)
-        l.batches)
+        (match l.select with None -> l.batches | Some f -> f view))
     t.layers;
   (!calls, !segments)
