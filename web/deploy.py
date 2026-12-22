@@ -4,7 +4,7 @@
   python3 web/deploy.py --profile cloudflare --dry-run
   python3 web/deploy.py --profile cloudflare
 
-Needs boto3 and the R2 endpoint, https://<account-id>.r2.cloudflarestorage.com:
+Needs boto3, the brotli command and the R2 endpoint, https://<account-id>.r2.cloudflarestorage.com:
 --endpoint, $R2_ENDPOINT or endpoint_url in the AWS profile. Files whose checksum
 and headers match the bucket are skipped. Nothing is deleted: open pages may still
 load the previous build's modules.
@@ -12,6 +12,7 @@ load the previous build's modules.
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -24,6 +25,7 @@ BUILD = "_build-web-release"
 JS = "application/javascript; charset=utf-8"
 REVALIDATE = "public, max-age=300, must-revalidate"
 HOUR = "public, max-age=3600"
+JSON = "application/json; charset=utf-8"
 
 STATIC = ["icon.svg", "manifest.webmanifest", "store_worker.js", "store_hash.js",
           "decode_worker.js", "dem_worker.js"]
@@ -76,6 +78,21 @@ def site():
     if missing:
         sys.exit("missing: " + ", ".join(missing))
     return files
+
+
+def build_list(files):
+    """build.json: the files of the build and their SHA-256, which the service worker
+    (sw.js) keeps together. Not the JavaScript build, which few use."""
+    shas = {rel: hashlib.sha256(body).hexdigest() for rel, body in files
+            if rel != "sw.js" and not rel.endswith(".bc.js")}
+    ident = hashlib.sha256(json.dumps(shas, sort_keys=True).encode()).hexdigest()[:20]
+    return json.dumps({"id": ident, "files": shas}, indent=1).encode()
+
+
+def brotli(body):
+    """Cloudflare would compress faster but less: a fifth more bytes."""
+    return subprocess.run(["brotli", "-q", "11", "-c"], input=body, check=True,
+                          stdout=subprocess.PIPE).stdout
 
 
 def verify(url, plan, wait=330):
@@ -137,26 +154,31 @@ def main():
     for rel, path in site():
         body = path.read_bytes()
         plan.append((rel, body, *headers(rel)))
+    # Last: it names all the others.
+    plan.append(("build.json", build_list([item[:2] for item in plan]), JSON, "no-cache"))
 
     # Compare checksums: a new main.bc.wasm.js can have the size of the old one.
     changed = []
     for item in plan:
         rel, body, ctype, cache = item
+        packed = brotli(body)
         try:
             head = client.head_object(Bucket=args.bucket, Key=rel)
         except ClientError as e:
             if e.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
                 raise
             head = {}
-        if (head.get("ETag", "").strip('"') != hashlib.md5(body).hexdigest()
+        if (head.get("ETag", "").strip('"') != hashlib.md5(packed).hexdigest()
+                or head.get("ContentEncoding") != "br"
                 or head.get("ContentType") != ctype or head.get("CacheControl") != cache):
-            changed.append(item)
+            changed.append((*item, packed))
     print(f"{len(changed)} of {len(plan)} files to upload to {args.bucket}")
-    for rel, body, ctype, cache in changed:
-        print(f"  {rel} ({len(body):,} bytes)", flush=True)
+    for rel, body, ctype, cache, packed in changed:
+        print(f"  {rel} ({len(packed):,} bytes, {len(body):,} uncompressed)", flush=True)
         if not args.dry_run:
-            client.put_object(Bucket=args.bucket, Key=rel, Body=body,
-                              ContentType=ctype, CacheControl=cache)
+            client.put_object(Bucket=args.bucket, Key=rel, Body=packed,
+                              ContentType=ctype, CacheControl=cache,
+                              ContentEncoding="br")
     if args.dry_run:
         return
     bad = verify(args.url, plan)

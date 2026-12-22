@@ -3618,7 +3618,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   install_hook app ~zero_copy;
   (* M8: the offline store's hooks, the service worker of the app shell. *)
   Offline.install_hook ();
-  Offline.register_shell param;
+  Offline.register_shell param ~on_update:(fun () ->
+      app.toast "New version of the app: reload to use it");
   (* bench=NAME (benchmode=warm|cold, frames=N): the benchmark mode, once loaded. *)
   (match param "bench" with
   | Some name -> (
@@ -4234,11 +4235,13 @@ let () =
            | [ `Map (buf, fetch_ms); `Routing routing; `Tricodec ] ->
                if chunked then begin
                  let app = start_map hud url buf ~fetch_ms ~routing in
-                 if late_routing then
-                   when_shown app (fun () ->
-                       load_routing ~pack:url
-                       |> Promise.map (Option.iter (attach_late app))
-                       |> ignore)
+                 when_shown app (fun () ->
+                     (if late_routing then
+                        load_routing ~pack:url
+                        |> Promise.map (Option.iter (attach_late app))
+                      else Promise.resolve ())
+                     |> Promise.map Offline.check_update
+                     |> ignore)
                end
                else begin
                  discard_prestarted_workers ();

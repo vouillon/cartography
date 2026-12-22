@@ -161,7 +161,10 @@ is idle again once the motion ends.
 Cloudflare R2, leaving the map data alone. It needs boto3, an AWS credentials
 profile for R2 and the bucket's endpoint (`R2_ENDPOINT` or `endpoint_url` in
 the profile). It refuses uncommitted changes to tracked files, skips files
-whose checksum is unchanged, and checks the public site afterwards.
+whose checksum is unchanged, and checks the public site afterwards. Files are
+stored compressed (Brotli at its highest level: Cloudflare's own is faster but a
+quarter larger). `build.json`, uploaded last, lists the files with their SHA-256: browsers
+keep whole builds, and use a new one from the next page they open ("Service worker").
 
 ```sh
 python3 web/deploy.py --profile cloudflare --dry-run
@@ -2946,8 +2949,16 @@ on the store's cap (a route near the loaded cells would refetch them).
 
 **Service worker** (`sw.js`): registered at start; the page then sends it the URLs it
 loaded (page, wasm or js build and its modules, decoders, store worker), which it
-caches. Network first for same-origin GETs, cache when the network fails (a navigation
-matches the cached page whatever its query); never the data files nor range requests.
+caches. On a deployed site, which has a `build.json` (`web/deploy.py`), it caches the files
+listed there, each checked against its SHA-256, in a cache for that build. A page then
+gets all its files from one build without asking the network. Once the map is shown, a
+newer build is fetched (only the files that changed); the page says so, and the next page
+opened uses it. A build is used only when complete, so a page never mixes two; other open
+tabs keep theirs. The worker also looks for a new build 20 s after a page is opened, in
+case the build is broken and the page never asks. Files not listed, and every file of a
+site without `build.json` (dune's): network first for same-origin GETs, cache when the
+network fails (a navigation matches the cached page whatever its query). Never the data
+files, range requests, nor a page opened with `sw=0`.
 
 **Region download** (panel bottom left): `offline: this view…` shows what a download
 of the view would fetch and how much is not stored yet; `download` fetches every

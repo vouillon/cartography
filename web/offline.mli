@@ -70,7 +70,12 @@ val install_hook : unit -> unit
     read latency seen by the page over [n] stored files read one after the
     other: [{ reads, meanBytes, meanMs, p50, p90, max }]). *)
 
-val register_shell : (string -> string option) -> unit
+val check_update : unit -> unit
+(** Has the service worker fetch the site's build if it is a newer one, for the
+    next page opened. *)
+
+val register_shell :
+  on_update:(unit -> unit) -> (string -> string option) -> unit
 (** Registers the service worker ([sw=0]: none) and, once it is active, has it
     cache the resources this page loaded. *)
 

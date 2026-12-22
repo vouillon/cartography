@@ -367,13 +367,29 @@ let add_shell_urls (urls : Js.Unsafe.any) =
   | Some a -> ignore (send_shell a urls : unit Promise.t)
   | None -> shell_extra := urls :: !shell_extra
 
-let register_shell param =
+let check_update () =
+  Option.iter
+    (fun a ->
+      ignore
+        (Js.Unsafe.meth_call a "postMessage"
+           [| inj (Js.Unsafe.obj [| ("op", inj (Js.string "update")) |]) |]
+          : Js.Unsafe.any))
+    !shell_active
+
+let register_shell ~on_update param =
   match param "sw" with
   | Some "0" -> ()
   | _ ->
       let nav = Js.Unsafe.get Js.Unsafe.global "navigator" in
       let sw : Js.Unsafe.any = Js.Unsafe.get nav "serviceWorker" in
-      if not (Js.Unsafe.equals sw Js.null) then
+      if not (Js.Unsafe.equals sw Js.null) then begin
+        Js.Unsafe.set sw (Js.string "onmessage")
+          (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+               let op : Js.js_string Js.t Js.optdef =
+                 Js.Unsafe.get (Js.Unsafe.get ev "data") "op"
+               in
+               Js.Optdef.iter op (fun op ->
+                   if String.equal (Js.to_string op) "updated" then on_update ())));
         ignore
           (Promise.of_any
              (Js.Unsafe.meth_call sw "register" [| inj (Js.string "sw.js") |])
@@ -397,6 +413,7 @@ let register_shell param =
               Console.console##warn
                 (Js.string ("service worker: " ^ error_text e));
               Promise.resolve ()))
+      end
 
 (* ---- Regions ---- *)
 
