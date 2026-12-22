@@ -80,61 +80,10 @@ let end_colour = colour 232 56 13
 
 (* ---- Reading ---- *)
 
-(* A file as { name, seconds, segs: [[lon, lat, ele or null, ...]], wpts: [[name, lon,
-   lat]] }, or a string: what is wrong. *)
-let parse =
-  Js.Unsafe.pure_js_expr
-    {|(function (text, fallback) {
-        var doc = new DOMParser().parseFromString(text, 'application/xml');
-        if (!doc.documentElement || doc.documentElement.localName !== 'gpx' ||
-            doc.getElementsByTagName('parsererror').length)
-          return 'This is not a GPX file';
-        function all(e, n) { return Array.from(e.getElementsByTagNameNS('*', n)); }
-        function child(e, n) {
-          for (var c = e.firstElementChild; c; c = c.nextElementSibling)
-            if (c.localName === n) return c.textContent.trim();
-          return '';
-        }
-        function round(x, k) { return Math.round(x * k) / k; }
-        function place(e) {
-          var a = e.getAttribute('lon'), b = e.getAttribute('lat');
-          if (!a || !b) return null;
-          var lon = Number(a), lat = Number(b);
-          return Math.abs(lon) <= 180 && Math.abs(lat) <= 85
-            ? [round(lon, 1e6), round(lat, 1e6)] : null;
-        }
-        var first = Infinity, last = -Infinity;
-        function line(points) {
-          var out = [];
-          points.forEach(function (e) {
-            var p = place(e);
-            if (!p) return;
-            var h = child(e, 'ele'), t = Date.parse(child(e, 'time'));
-            out.push(p[0], p[1], h !== '' && Number.isFinite(Number(h)) ? round(Number(h), 10) : null);
-            if (Number.isFinite(t)) { first = Math.min(first, t); last = Math.max(last, t); }
-          });
-          return out;
-        }
-        var segs = all(doc, 'trkseg').map(function (s) { return line(all(s, 'trkpt')); });
-        // Routes only without tracks: a file with both has the same way twice.
-        if (!segs.some(function (s) { return s.length > 3; }))
-          segs = all(doc, 'rte').map(function (r) { return line(all(r, 'rtept')); });
-        segs = segs.filter(function (s) { return s.length > 3; });
-        var wpts = all(doc, 'wpt').map(function (e) {
-          var p = place(e);
-          return p && [(child(e, 'name') || 'Waypoint').slice(0, 200), p[0], p[1]];
-        }).filter(Boolean).slice(0, 300);
-        if (!segs.length && !wpts.length) return 'No track in this file';
-        var trk = all(doc, 'trk')[0] || all(doc, 'rte')[0], meta = all(doc, 'metadata')[0];
-        var name = (trk && child(trk, 'name')) || (meta && child(meta, 'name')) || fallback;
-        return { name: name.slice(0, 200), seconds: last > first ? (last - first) / 1000 : 0,
-                 segs: segs, wpts: wpts };
-      })|}
-
 let get o k = Js.Unsafe.get o (Js.string k)
 
 let to_line t (d : Js.Unsafe.any) =
-  let segs : Js.Unsafe.any Js.js_array Js.t Js.js_array Js.t = get d "segs" in
+  let segs : Typed_array.float64Array Js.t Js.js_array Js.t = get d "segs" in
   let segs = Js.to_array segs in
   let points =
     max 0 (Array.fold_left (fun n s -> n + (s##.length / 3) + 1) (-1) segs)
@@ -164,16 +113,12 @@ let to_line t (d : Js.Unsafe.any) =
       end;
       let last = ref None in
       for p = 0 to (s##.length / 3) - 1 do
-        let v q = Js.Unsafe.get s ((3 * p) + q) in
-        let lon = Js.float_of_number (v 0) and lat = Js.float_of_number (v 1) in
+        let v q = Js.float_of_number (Typed_array.unsafe_get s ((3 * p) + q)) in
+        let lon = v 0 and lat = v 1 in
         let x = Mercator.x_of_lon lon -. t.frame.origin_x
         and y = Mercator.y_of_lat lat -. t.frame.origin_y in
         set !i x y;
-        ele.(!i) <-
-          Js.Opt.case
-            (v 2 : Js.number Js.t Js.opt)
-            (fun () -> nan)
-            Js.float_of_number;
+        ele.(!i) <- v 2;
         extend x y;
         Option.iter
           (fun (x0, y0) ->
@@ -555,8 +500,11 @@ let same_places : Js.Unsafe.any =
   Js.Unsafe.js_expr
     {|(function (a, b) {
         return a.segs.length === b.segs.length && a.wpts.length === b.wpts.length &&
-          a.segs.every(function (s, i) { return s.length === b.segs[i].length; }) &&
-          JSON.stringify([a.segs, a.wpts]) === JSON.stringify([b.segs, b.wpts]);
+          a.segs.every(function (s, i) {
+            var o = b.segs[i];
+            // Object.is: NaN is a height missing.
+            return s.length === o.length && s.every(function (v, k) { return Object.is(v, o[k]); });
+          }) && JSON.stringify(a.wpts) === JSON.stringify(b.wpts);
       })|}
 
 let new_id : Js.Unsafe.any =
@@ -566,34 +514,28 @@ let new_id : Js.Unsafe.any =
 
 (* A file already there is not added twice. *)
 let add t (f : Trace_store.file) =
-  Result.bind f.text (fun text ->
-      let base = Filename.remove_extension (Filename.basename f.name) in
-      let d : Js.Unsafe.any =
-        Js.Unsafe.fun_call parse
-          [| Js.Unsafe.inject text; Js.Unsafe.inject (Js.string base) |]
-      in
-      if String.equal (Js.to_string (Js.typeof d)) "string" then
-        Error (Js.to_string (Js.Unsafe.coerce d))
-      else
-        match
-          List.find_opt
-            (fun tr ->
-              Js.to_bool (Js.Unsafe.fun_call same_places [| tr.record; d |]))
-            t.traces
-        with
-        | Some tr ->
-            set_active t tr true;
-            Ok tr
-        | None ->
-            let put k v = Js.Unsafe.set d (Js.string k) v in
-            put "id" (Js.Unsafe.fun_call new_id [||]);
-            put "added" (Js.Unsafe.inject (new%js Js.date_now)##getTime);
-            put "colour" (Js.Unsafe.inject (next_colour t));
-            put "active" (Js.Unsafe.inject Js._true);
-            let tr = of_record t d in
-            t.traces <- t.traces @ [ tr ];
-            save t tr;
-            Ok tr)
+  Result.map
+    (fun d ->
+      match
+        List.find_opt
+          (fun tr ->
+            Js.to_bool (Js.Unsafe.fun_call same_places [| tr.record; d |]))
+          t.traces
+      with
+      | Some tr ->
+          set_active t tr true;
+          tr
+      | None ->
+          let put k v = Js.Unsafe.set d (Js.string k) v in
+          put "id" (Js.Unsafe.fun_call new_id [||]);
+          put "added" (Js.Unsafe.inject (new%js Js.date_now)##getTime);
+          put "colour" (Js.Unsafe.inject (next_colour t));
+          put "active" (Js.Unsafe.inject Js._true);
+          let tr = of_record t d in
+          t.traces <- t.traces @ [ tr ];
+          save t tr;
+          tr)
+    f.trace
 
 let add_all t files =
   t.errors##.innerHTML := Js.string "";
@@ -819,9 +761,17 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
           t.toast "Cannot open these files";
           Promise.resolve ()))
   in
+  let open_files (l : File.fileList Js.t) =
+    let size = ref 0 in
+    for k = 0 to l##.length - 1 do
+      Js.Opt.iter (l##item k) (fun f -> size := !size + f##.size)
+    done;
+    if !size > 3_000_000 then t.toast "Opening…";
+    receive (Trace_store.read l)
+  in
   input##.onchange :=
     Dom_html.handler (fun _ ->
-        Js.Opt.iter input##.files (fun l -> receive (Trace_store.read l));
+        Js.Opt.iter input##.files open_files;
         (* The same file can be chosen again. *)
         input##.value := Js.string "";
         Js._true);
@@ -842,7 +792,7 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
       Js.Opt.case (files e)
         (fun () -> Js._true)
         (fun l ->
-          receive (Trace_store.read l);
+          open_files l;
           Js._false));
   on "keydown" (fun e ->
       if t.is_open && (Js.Unsafe.coerce e)##.keyCode = 27 then close t;

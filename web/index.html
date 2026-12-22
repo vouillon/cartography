@@ -450,7 +450,9 @@
     color: var(--ui-scale-ink);
     text-decoration: none;
     opacity: 0.86;
+    transition: opacity 400ms ease, visibility 400ms;
   }
+  #attribution.gone { opacity: 0; visibility: hidden; }
   #attribution:hover { opacity: 1; text-decoration: underline; }
   #controls {
     position: fixed;

@@ -225,7 +225,8 @@ them to a map already built, from the same database.
 recolours or deletes each; files dropped on the page are added too. A trace has its line,
 waypoints, length, time, climb and elevation profile, with the file's heights or else the
 terrain's; tapping it on the map opens its panel. Traces are kept in this browser
-(IndexedDB, `trace_store.ml`) until deleted; nothing is sent anywhere. The installed app
+(IndexedDB, `trace_store.ml`, which also reads the files, in a worker) until deleted;
+nothing is sent anywhere. The installed app
 also takes GPX files shared by other apps (Android) or opened from the file manager
 (`manifest.webmanifest`, `sw.js`). "Save GPX" in the route panel downloads the route.
 

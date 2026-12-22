@@ -66,6 +66,7 @@ type app = {
   mutable offline_btn : Dom_html.buttonElement Js.t option;
   mutable update_offline_cta : unit -> unit;
   mutable toggle_offline : unit -> unit;
+  mutable map_shown : unit -> unit;
   mutable route_btn : Dom_html.buttonElement Js.t option;
   mutable route_toggle : unit -> unit;
   mutable attach_route : Routing.t * string -> unit;
@@ -2493,6 +2494,21 @@ let install_meta app =
   Dom.appendChild meta scale;
   Dom.appendChild meta attr;
   Dom.appendChild document##.body meta;
+  (* As OpenStreetMap's attribution guidelines allow, since the menu has the credits:
+     gone 5 s after the map is shown or once it is touched. *)
+  let hide () = attr##.className := Js.string "gone" in
+  List.iter
+    (fun (typ : Dom_html.event Js.t Dom_html.Event.typ) ->
+      ignore
+        (Dom_html.addEventListener app.canvas typ
+           (Dom_html.handler (fun _ ->
+                hide ();
+                Js._true))
+           Js._false))
+    [ Dom_html.Event.make "pointerdown"; Dom_html.Event.make "wheel" ];
+  app.map_shown <-
+    (fun () ->
+      ignore (window##setTimeout (Js.wrap_callback hide) (Js.float 5000.)));
   let last_px = ref (-1) and last_lbl = ref "" in
   fun () ->
     let lat = Mercator.lat_of_y (app.cam.cy +. app.frame.origin_y) in
@@ -3583,6 +3599,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       offline_btn = None;
       update_offline_cta = ignore;
       toggle_offline = ignore;
+      map_shown = ignore;
       route_btn = None;
       route_toggle = ignore;
       attach_route = ignore;
@@ -4317,6 +4334,7 @@ let () =
                if chunked then begin
                  let app = start_map hud url buf ~fetch_ms ~routing in
                  when_shown app (fun () ->
+                     app.map_shown ();
                      (if late_routing then
                         load_routing ~pack:url
                         |> Promise.map (Option.iter (attach_late app))

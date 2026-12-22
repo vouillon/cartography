@@ -5,7 +5,7 @@ open Js_of_ocaml
 
 type record = Js.Unsafe.any
 (** [{ id, added, name, seconds, colour, active, segs, wpts }]: [segs] has the
-    [lon, lat, height or null, ...] of each segment, [wpts] the
+    [lon, lat, height or NaN, ...] of each segment ([Float64Array]), [wpts] the
     [[name, lon, lat]]. Checked when read: safe to convert. *)
 
 val load : unit -> record list Promise.t
@@ -17,9 +17,12 @@ val write : record -> bool Promise.t
 
 val remove : string -> unit Promise.t
 
-type file = { name : string; text : (Js.js_string Js.t, string) result }
+type file = { name : string; trace : (record, string) result }
+(** A trace read, without [id], [added], [colour] and [active], or what is
+    wrong. *)
 
 val read : File.fileList Js.t -> file list Promise.t
+(** In a worker: the page goes on meanwhile. *)
 
 val shared : unit -> file list Promise.t
 (** The files other apps shared with this one, received by the service worker
