@@ -1011,14 +1011,15 @@ let map_index manifest out_dir name page_chunks =
     let root = M.to_bytes m in
     Out_channel.with_open_bin target (fun oc ->
         Out_channel.output_bytes oc root);
-    let src_regions = Filename.remove_extension manifest ^ ".regions.json" in
-    let dst_regions = Filename.concat out_dir (name ^ ".regions.json") in
-    if Sys.file_exists src_regions && not (String.equal src_regions dst_regions)
-    then begin
-      let body = In_channel.with_open_bin src_regions In_channel.input_all in
-      Out_channel.with_open_bin dst_regions (fun oc ->
-          Out_channel.output_string oc body)
-    end;
+    List.iter
+      (fun ext ->
+        let src = Filename.remove_extension manifest ^ ext in
+        let dst = Filename.concat out_dir (name ^ ext) in
+        if Sys.file_exists src && not (String.equal src dst) then
+          let body = In_channel.with_open_bin src In_channel.input_all in
+          Out_channel.with_open_bin dst (fun oc ->
+              Out_channel.output_string oc body))
+      Map_extras_cmd.sidecars;
     Printf.printf
       "wrote %s (%d bytes, version %d, %s) and %s; data file %s (not \
        rewritten: it must be next to the manifest)\n"
@@ -1131,9 +1132,7 @@ let stream_range ~ic ~oc ~length =
 let map_split manifest out_dir name max_mb max_bytes =
   try
     let max_bytes =
-      match max_bytes with
-      | Some b -> b
-      | None -> float max_mb *. 1048576.
+      match max_bytes with Some b -> b | None -> float max_mb *. 1048576.
     in
     if not (Float.is_finite max_bytes && max_bytes > 0.) then
       failwith "max part size must be positive";
@@ -1191,9 +1190,12 @@ let map_split manifest out_dir name max_mb max_bytes =
       copy_file
         ~src:(Filename.concat src_dir m.paging.index)
         ~dst:(Filename.concat out_dir dst_index_name);
-    let src_regions = Filename.remove_extension manifest ^ ".regions.json" in
-    let dst_regions = Filename.concat out_dir (name ^ ".regions.json") in
-    if Sys.file_exists src_regions then copy_file ~src:src_regions ~dst:dst_regions;
+    List.iter
+      (fun ext ->
+        let src = Filename.remove_extension manifest ^ ext in
+        if Sys.file_exists src then
+          copy_file ~src ~dst:(Filename.concat out_dir (name ^ ext)))
+      Map_extras_cmd.sidecars;
     let root = M.to_bytes m' in
     Out_channel.with_open_bin dst_manifest (fun oc ->
         Out_channel.output_bytes oc root);

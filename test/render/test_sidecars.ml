@@ -1,0 +1,280 @@
+(* The files beside a map: the places to search for and the metro lines, on synthetic
+   tables with known answers. *)
+
+open Engine
+module F = Osm_geometry.Feature_tables
+module Build = Osm_render.Build
+module Places = Osm_render.Places
+module Transit = Osm_render.Transit
+module RT = Osm_base.Rel_tags
+module RM = Osm_base.Rel_members
+
+let failures = ref 0
+
+let check name ok =
+  Printf.printf "%s %s\n%!" (if ok then "ok  " else "FAIL") name;
+  if not ok then incr failures
+
+let e7 v = int_of_float (Float.round (v *. 1e7))
+let build def rows cols = Table.build def (List.map (fun c -> c rows) cols)
+let col e f rows = Table.values e (List.map f rows)
+
+(* ---- Tables ---- *)
+
+(* (level, name, rings of (lon, lat) in degrees), the first ring the outer one *)
+let polygons rows =
+  let module P = F.Polygons in
+  let pts (_, _, rings) = List.concat rings in
+  let xs r = List.map (fun (x, _) -> e7 x) (pts r)
+  and ys r = List.map (fun (_, y) -> e7 y) (pts r) in
+  let fold f l = List.fold_left f (List.hd l) l in
+  build P.def rows
+    [
+      col P.osm_type (fun _ -> "relation");
+      col P.osm_id (fun (l, n, _) -> Hashtbl.hash (l, n));
+      col P.lons xs;
+      col P.lats ys;
+      col P.rings (fun (_, _, rings) ->
+          List.rev
+            (List.fold_left
+               (fun acc r -> (List.hd acc + List.length r) :: acc)
+               [ 0 ] rings));
+      col P.polygons (fun (_, _, rings) -> [ 0; List.length rings ]);
+      col P.complete (fun _ -> true);
+      col P.diagnostics (fun _ -> "");
+      col P.tag_keys (fun _ -> [ "admin_level"; "boundary"; "name" ]);
+      col P.tag_values (fun (l, n, _) -> [ l; "administrative"; n ]);
+      col P.min_lon (fun r -> fold min (xs r));
+      col P.min_lat (fun r -> fold min (ys r));
+      col P.max_lon (fun r -> fold max (xs r));
+      col P.max_lat (fun r -> fold max (ys r));
+      col P.hilbert (fun _ -> 0);
+    ]
+
+(* (lon, lat, tags sorted by key) *)
+let points rows =
+  let module N = F.Points in
+  let rows = List.mapi (fun i r -> (i, r)) rows in
+  build N.def rows
+    [
+      col N.osm_id fst;
+      col N.lon (fun (_, (x, _, _)) -> e7 x);
+      col N.lat (fun (_, (_, y, _)) -> e7 y);
+      col N.tag_keys (fun (_, (_, _, t)) -> List.map fst t);
+      col N.tag_values (fun (_, (_, _, t)) -> List.map snd t);
+      col N.hilbert (fun _ -> 0);
+    ]
+
+let lines rows =
+  let module L = F.Lines in
+  let xs (_, p) = List.map (fun (x, _) -> e7 x) p
+  and ys (_, p) = List.map (fun (_, y) -> e7 y) p in
+  let fold f l = List.fold_left f (List.hd l) l in
+  build L.def rows
+    [
+      col L.osm_id fst;
+      col L.lons xs;
+      col L.lats ys;
+      col L.first_node (fun _ -> 0);
+      col L.last_node (fun _ -> 1);
+      col L.complete (fun _ -> true);
+      col L.tag_keys (fun _ -> [ "railway" ]);
+      col L.tag_values (fun _ -> [ "subway" ]);
+      col L.min_lon (fun r -> fold min (xs r));
+      col L.min_lat (fun r -> fold min (ys r));
+      col L.max_lon (fun r -> fold max (xs r));
+      col L.max_lat (fun r -> fold max (ys r));
+      col L.hilbert (fun _ -> 0);
+    ]
+
+let square x0 y0 x1 y1 = [ (x0, y0); (x1, y0); (x1, y1); (x0, y1); (x0, y0) ]
+
+let tables ?(areas = [ ("4", "Region", [ square 0. 0. 10. 10. ]) ])
+    ?(nodes = []) ?(ways = [ (999, [ (0., 0.); (0.1, 0.) ]) ]) () : Build.tables
+    =
+  let nodes = if nodes = [] then [ (0., 0., []) ] else nodes in
+  let lines = lines ways in
+  {
+    polygons = polygons areas;
+    lines;
+    coastlines = lines;
+    sea = lines;
+    points = points nodes;
+  }
+
+(* ---- Places ---- *)
+
+let place ?population kind name x y =
+  ( x,
+    y,
+    [ ("name", name); ("place", kind) ]
+    @ match population with None -> [] | Some p -> [ ("population", p) ] )
+
+let test_places () =
+  let t =
+    tables
+      ~areas:
+        [
+          ("4", "Region", [ square 0. 0. 10. 10. ]);
+          (* With a hole, and a slanted side. *)
+          ( "6",
+            "Department",
+            [ [ (1., 1.); (5., 1.); (1., 5.); (1., 1.) ]; square 1.5 1.5 2. 2. ]
+          );
+          ("8", "Commune", [ square 0. 0. 10. 10. ]);
+        ]
+      ~nodes:
+        [
+          place "hamlet" "Hamlet" 1.2 1.2;
+          place "village" "Small" 2.9 2.9 ~population:"900";
+          place "village" "Beyond" 3.1 3.1 ~population:"1 200";
+          place "city" "Hole" 1.7 1.7 ~population:"5,000";
+          place "town" "Outside" 11. 11.;
+          place "village" "  " 1.2 1.3;
+          place "farm" "Farm" 1.2 1.3;
+          place "hamlet" "Hamlet" 1.205 1.2;
+          place "hamlet" "Hamlet" 4. 1.5;
+          (2., 3., [ ("name", "Halt"); ("railway", "station") ]);
+          (2.001, 3., [ ("name", "Halt"); ("railway", "station") ]);
+          (2., 3., [ ("name", "Entrance"); ("railway", "subway_entrance") ]);
+        ]
+      ()
+  in
+  let got =
+    List.map (fun (p : Places.place) -> (p.name, p.area)) (Places.extract t)
+  in
+  check
+    "places: order, area (hole, slanted side, coarser level, none), duplicates"
+    (got
+    = [
+        ("Hole", "Region");
+        ("Outside", "");
+        ("Beyond", "Region");
+        ("Small", "Department");
+        ("Halt", "Department");
+        ("Hamlet", "Department");
+        ("Hamlet", "Department");
+      ])
+
+(* ---- Metro lines ---- *)
+
+let test_transit db =
+  let rels =
+    [
+      (* Two directions, sharing way 1; the colour is the master's. *)
+      (10, [ ("ref", "A"); ("route", "subway"); ("type", "route") ]);
+      (11, [ ("ref", "A"); ("route", "subway"); ("type", "route") ]);
+      ( 12,
+        [
+          ("colour", "#F80");
+          ("route_master", "subway");
+          ("type", "route_master");
+        ] );
+      (13, [ ("route", "bus"); ("type", "route") ]);
+      ( 14,
+        [
+          ("ref", "B");
+          ("route", "tram");
+          ("state", "proposed");
+          ("type", "route");
+        ] );
+      ( 15,
+        [
+          ("colour", "navy"); ("ref", "C"); ("route", "tram"); ("type", "route");
+        ] );
+    ]
+  in
+  let members =
+    [
+      (10, "way", 1, "");
+      (10, "way", 2, "forward");
+      (10, "way", 5, "platform");
+      (10, "node", 1, "stop");
+      (11, "way", 3, "");
+      (11, "way", 1, "");
+      (12, "relation", 10, "");
+      (12, "relation", 11, "");
+      (13, "way", 4, "");
+      (14, "way", 4, "");
+      (15, "way", 4, "");
+      (15, "way", 77, "");
+    ]
+  in
+  let tags =
+    List.concat_map (fun (r, l) -> List.map (fun (k, v) -> (r, k, v)) l) rels
+  in
+  let members =
+    List.mapi (fun i (r, ty, m, role) -> (r, i, ty, m, role)) members
+  in
+  Db.materialize db RT.path
+    (Q.scan
+       (build RT.def tags
+          [
+            col RT.rel (fun (r, _, _) -> r);
+            col RT.key (fun (_, k, _) -> k);
+            col RT.value (fun (_, _, v) -> v);
+          ]));
+  Db.materialize db RM.path
+    (Q.scan
+       (build RM.def members
+          [
+            col RM.rel (fun (r, _, _, _, _) -> r);
+            col RM.seq (fun (_, s, _, _, _) -> s);
+            col RM.member_type (fun (_, _, t, _, _) -> t);
+            col RM.member (fun (_, _, _, m, _) -> m);
+            col RM.role (fun (_, _, _, _, r) -> r);
+          ]));
+  let t =
+    tables
+      ~ways:
+        [
+          (1, [ (0.1, 0.); (0., 0.) ]);
+          (* On the way: a point in line, which is dropped, and one that is not. *)
+          (2, [ (0.1, 0.); (0.15, 0.); (0.2, 0.); (0.3, 0.1) ]);
+          (3, [ (0.3, 0.1); (0.1, 0.) ]);
+          (4, [ (1., 1.); (1.1, 1.) ]);
+          (5, [ (5., 5.); (5.1, 5.) ]);
+        ]
+      ()
+  in
+  let ls = Transit.extract db t in
+  check "transit: lines A and C only (no bus, nothing proposed)"
+    (List.map (fun (l : Transit.line) -> l.label) ls = [ "A"; "C" ]);
+  let a = List.hd ls and c = List.nth ls 1 in
+  let p l = Array.of_list (List.map (fun (x, y) -> (e7 x, e7 y)) l) in
+  check "transit: ways joined end to end, turned, each once, simplified"
+    (a.paths
+    = [ p [ (0., 0.); (0.2, 0.); (0.3, 0.1) ]; p [ (0.3, 0.1); (0.1, 0.) ] ]);
+  check "transit: the ends, once for both directions"
+    (List.sort compare a.ends = [ (0, 0); (e7 0.3, e7 0.1) ]);
+  check "transit: colours, from the master too"
+    (a.colour = Some (0xff, 0x88, 0) && c.colour = Some (0, 0, 0x80));
+  check "transit: modes" (a.mode = Transit.Metro && c.mode = Transit.Tram);
+  check "transit: a missing way is left out" (List.length c.paths = 1);
+  List.iter
+    (fun (s, want) ->
+      check ("transit: colour " ^ s) (Transit.parse_colour s = want))
+    [
+      ("#A1b2C3", Some (0xa1, 0xb2, 0xc3));
+      (" Red ", Some (255, 0, 0));
+      ("", None);
+      ("#12", None);
+      ("#ggg", None);
+      ("a1b2c3", None);
+      ("\"><script>", None);
+    ]
+
+let () =
+  test_places ();
+  let dir = Filename.temp_dir "osm-ng-sidecars-" "" in
+  Fun.protect
+    ~finally:(fun () ->
+      ignore (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote dir))))
+    (fun () ->
+      let db = Db.create (Filename.concat dir "db") in
+      test_transit db;
+      let path = Filename.concat dir "x.transit.json" in
+      check "transit: file written"
+        (Transit.write_json db (tables ()) path = 0
+        && not (Sys.file_exists path)));
+  if !failures > 0 then exit 1

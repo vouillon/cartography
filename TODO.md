@@ -1,10 +1,10 @@
 
 - rotate map
-- metro lines
 - i18n
 
 
 - whole world map
+  - places.json, transit.json and regions.json are read whole: page them
 - map data updates
 
 - routing improvements
@@ -15,5 +15,5 @@
   - multi-stop routes
 
 
-- search/geocoding
+- search: streets and addresses
 

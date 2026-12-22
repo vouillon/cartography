@@ -45,6 +45,13 @@
  (modules test_line_merge)
  (libraries engine spatial osm_geometry osm_render))
 
+; The search index and the metro lines, on synthetic tables.
+
+(test
+ (name test_sidecars)
+ (modules test_sidecars)
+ (libraries engine osm_base osm_geometry osm_render))
+
 ; M6c: the two-bit triangle codec on fixed and random polygons, and malformed streams.
 
 (test

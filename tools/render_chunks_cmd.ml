@@ -104,6 +104,7 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain
       let n_regions =
         Osm_render.Regions.write_json ~frame:m.frame tables regions_path
       in
+      Map_extras_cmd.write db tables ~stem:(Filename.remove_extension manifest);
       let manifest_bytes = (Unix.stat manifest).st_size in
       Printf.printf
         "wrote %s (%s, %d chunks), %s (%s), and %s (%d regions): %.2f s CPU, \
@@ -604,4 +605,10 @@ let render_chunks_cmd =
       $ domains $ no_pois $ poi_label_kb $ drop_intermediate)
 
 let cmds =
-  [ render_chunks_cmd; Map_sizes_cmd.cmd; Map_sizes_cmd.index_cmd; Map_sizes_cmd.split_cmd ]
+  [
+    render_chunks_cmd;
+    Map_extras_cmd.cmd;
+    Map_sizes_cmd.cmd;
+    Map_sizes_cmd.index_cmd;
+    Map_sizes_cmd.split_cmd;
+  ]

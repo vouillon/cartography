@@ -24,3 +24,6 @@ val extract : frame:Map_pack.frame -> Build.tables -> region list
 val write_json : frame:Map_pack.frame -> Build.tables -> string -> int
 (** Extracts regions and writes them as compact JSON to [path], returning the
     number of regions written. *)
+
+val json_escape : string -> string
+(** The contents of a JSON string (without its quotes). *)

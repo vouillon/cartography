@@ -81,6 +81,7 @@ type app = {
   mutable update_pin : unit -> unit;
   mutable update_profile : unit -> unit;
   mutable track : Track.t option;
+  mutable transit : Transit_layer.t option;
   mutable close_route : unit -> unit;
   mutable open_place : cat:string -> Favourites.place -> unit;
   favourites : Favourites.t;
@@ -213,6 +214,7 @@ let rec render app =
     app.update_pin ();
     app.update_profile ();
     Option.iter Track.update app.track;
+    Option.iter Transit_layer.update app.transit;
     Favourites.update app.favourites;
     let t1 = now () in
     Hud.record_frame app.hud (t1 -. t0);
@@ -2193,6 +2195,9 @@ let save_display app =
     String.concat ";"
       (route "cycleroutes" app.routes.cycling
       @ route "hikingroutes" app.routes.hiking
+      @ (match app.transit with
+        | Some t when Transit_layer.visible t -> [ "metro=1" ]
+        | _ -> [])
       @ (if app.text_scale =. 1. then []
          else [ Printf.sprintf "textscale=%g" app.text_scale ])
       @ if app.relief_enabled then [] else [ "relief=0" ])
@@ -2707,7 +2712,7 @@ let install_controls app =
                       (Js.Unsafe.js_expr
                          "(function(e){ return Boolean(e.defaultPrevented || \
                           (e.target && e.target.closest && \
-                          e.target.closest('input,select,textarea,#layers-popover,#offline-drawer,#fav-drawer,#route-panel,#track-panel'))); \
+                          e.target.closest('input,select,textarea,#layers-popover,#offline-drawer,#fav-drawer,#route-panel,#track-panel,#place-search'))); \
                           })")
                       [| Js.Unsafe.inject e |])
             in
@@ -2909,6 +2914,21 @@ let install_controls app =
           set_cycling cycling;
           set_hiking hiking));
   Option.iter
+    (fun t ->
+      let id = "toggle-metro" in
+      add_toggle ~id ~label:"Metro and tram lines"
+        ~initial:(Transit_layer.visible t) ~on_toggle:(fun on ->
+          Transit_layer.set_visible t on;
+          save_display app);
+      let show v =
+        Js.Opt.iter
+          (pop##querySelector (Js.string ("#" ^ id)))
+          (fun b -> b##.style##.display := Js.string v)
+      in
+      if not (Transit_layer.visible t) then show "none";
+      Transit_layer.when_available t (fun () -> show ""))
+    app.transit;
+  Option.iter
     (fun ll ->
       add_toggle ~id:"toggle-large-text" ~label:"Larger text"
         ~initial:(app.text_scale >. 1.) ~on_toggle:(fun on ->
@@ -3060,9 +3080,9 @@ let install_controls app =
   Dom.appendChild document##.body bar
 
 let start ?(theme = Map_theme.General) ?(theme_auto = false)
-    ?(routes = Map_theme.theme_routes) ?(text_scale = 1.) ?labels ?relief hud
-    ~url ~scene ~gl ~canvas ~(frame : Map_pack.frame) ~background ~info
-    ~overlays ~zero_copy ~routing =
+    ?(routes = Map_theme.theme_routes) ?(text_scale = 1.) ?(metro = false)
+    ?labels ?relief hud ~url ~scene ~gl ~canvas ~(frame : Map_pack.frame)
+    ~background ~info ~overlays ~zero_copy ~routing =
   let cam = Camera.create () in
   let motion =
     Motion.create cam
@@ -3157,6 +3177,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       update_pin = ignore;
       update_profile = ignore;
       track = None;
+      transit = None;
       close_route = ignore;
       open_place = (fun ~cat:_ _ -> ());
       favourites;
@@ -3174,7 +3195,22 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   app.inspect_point <- inspect_point;
   app.refresh_inspect <- refresh_inspect;
   app.close_inspect <- close_inspect;
-  (* Before the route's layers: a route is drawn over the track. *)
+  (* In drawing order: metro lines, the track, the route. *)
+  (match app.scene with
+  | Pack _ -> ()
+  | Chunked _ ->
+      let t =
+        Transit_layer.create ~cam ~frame ~overlays ~map_url:url
+          ~request:(fun () -> request app)
+          ~toast
+      in
+      app.transit <- Some t;
+      if metro then Transit_layer.set_visible t true;
+      Place_search.install ~map_url:url ~on_open:(fun p ->
+          set_view app ~lon:p.lon ~lat:p.lat ~zoom:p.zoom;
+          app.open_place ~cat:p.kind { name = p.name; lon = p.lon; lat = p.lat };
+          app.schedule_save ();
+          request app));
   app.track <-
     Some
       (Track.create ~cam ~frame ~overlays ~keep:(persists ())
@@ -3447,7 +3483,7 @@ let start_map hud url buf ~fetch_ms ~routing =
     | None -> (Map_theme.General, false)
   in
   if theme != Map_theme.General then Chunk_renderer.set_theme renderer theme;
-  (* cycleroutes=0|1, hikingroutes=0|1, textscale=K: else as last chosen. *)
+  (* cycleroutes=0|1, hikingroutes=0|1, metro=0|1, textscale=K: else as last chosen. *)
   let saved = if persist_enabled then load_display () else [] in
   let display name =
     match param name with
@@ -3464,6 +3500,7 @@ let start_map hud url buf ~fetch_ms ~routing =
     { cycling = route "cycleroutes"; hiking = route "hikingroutes" }
   in
   Chunk_renderer.set_routes renderer routes;
+  let metro = Option.equal String.equal (display "metro") (Some "1") in
   let text_scale =
     match Option.bind (display "textscale") float_of_string_opt with
     | Some k when k >=. 0.5 && k <=. 3. -> k
@@ -3655,7 +3692,7 @@ let start_map hud url buf ~fetch_ms ~routing =
              ~on_change:on_relief_change)
   in
   let a =
-    start ~theme ~theme_auto ~routes ~text_scale ?labels ?relief hud ~url
+    start ~theme ~theme_auto ~routes ~text_scale ~metro ?labels ?relief hud ~url
       ~scene:(Chunked (renderer, loader))
       ~gl ~canvas ~frame:m.frame
       ~background:(Chunk_renderer.background renderer)

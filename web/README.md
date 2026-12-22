@@ -168,6 +168,25 @@ on the map. Heights are read from the terrain tiles in memory, at the level of t
 a long route seen whole has coarse heights, refined where it is zoomed in. Every sample
 keeps the finest height seen while the route lasts.
 
+## Search
+
+The button at the top right (or `/`) searches the map's places by name
+(`place_search.ml`): cities to hamlets, neighbourhoods and railway stations, without
+regard for accents, case or hyphens, with the department to tell namesakes apart ("saint
+denis reunion"). Coordinates ("48.85, 2.35") work too. The search runs in the browser, on
+`NAME.places.json` (`osm/render/places.ml`), read when the box first opens; the button is
+hidden for a map without that file. Streets and addresses are not in it.
+
+## Metro and tram lines
+
+"Metro and tram lines" in the Layers menu (`metro=1`) draws each line in its own colour,
+its number at its ends (`transit_layer.ml`), from `NAME.transit.json`
+(`osm/render/transit.ml`: the `route=subway|light_rail|tram` relations). Lines that share
+a track are drawn over each other: only the last is seen there.
+
+`osmq render-chunks` writes both files; `osmq map-extras DB --out DIR --name NAME` adds
+them to a map already built, from the same database.
+
 ## GPX tracks
 
 "Open a GPX file…" in the Layers menu, or a file dropped on the page, shows a track
