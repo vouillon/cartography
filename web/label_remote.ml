@@ -55,6 +55,7 @@ type t = {
   on_change : unit -> unit;
   on_width : cls:int -> string -> float -> unit;
   mutable on_drawn : Js.Unsafe.any -> unit;
+  mutable on_trees : int -> float array option -> unit;
       (** Images the worker drew for the page's atlas. *)
   mutable on_offer : Js.Unsafe.any -> bool;
       (** Images it announced with a result, and drew after it; returns [true]
@@ -227,6 +228,7 @@ let reach ?(icon_only = false) e =
 
 let frame_read_ms t = t.read_frame_ms
 let set_on_drawn t f = t.on_drawn <- f
+let set_on_trees t f = t.on_trees <- f
 let set_on_offer t f = t.on_offer <- f
 
 let mark t name =
@@ -617,6 +619,7 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
       on_change;
       on_width;
       on_drawn = (fun _ -> ());
+      on_trees = (fun _ _ -> ());
       on_offer = (fun _ -> false);
       img_box = [||];
       img_inner = [||];
@@ -755,6 +758,20 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
                                   (Js.string "byteLength"))
                       done);
                      if offer t d then t.on_change ()
+                 | "trees", _ ->
+                     let xy = field d "xy" in
+                     t.on_trees
+                       (to_int (field d "chunk"))
+                       (if Js.Unsafe.equals xy Js.null then None
+                        else
+                          let xy : Typed_array.float64Array Js.t =
+                            Js.Unsafe.coerce xy
+                          in
+                          Some
+                            (Array.init xy##.length (fun k ->
+                                 Js.float_of_number
+                                   (Typed_array.unsafe_get xy k))));
+                     t.on_change ()
                  | "drawn", _ ->
                      mark t "drawn";
                      t.draw_ms <- t.draw_ms +. to_float (field d "ms");

@@ -264,6 +264,8 @@ type t = {
   mutable last_own : P.ranking option;  (** Of the last job made. *)
   mutable last_pois : P.ranking option;
   mutable shown : (int list * int) option;  (** The job and step of [items]. *)
+  trees : float array Int_tbl.t;  (** By label chunk. *)
+  mutable trees_version : int;
   mutable shown_bearing : float;
       (** The bearing ({!Camera.t.label_bearing}) they were placed for. *)
   mutable chain_bearing : float;
@@ -519,6 +521,8 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     last_own = None;
     last_pois = None;
     shown = None;
+    trees = Int_tbl.create 64;
+    trees_version = 0;
     shown_bearing = 0.;
     chain_bearing = 0.;
     step = None;
@@ -613,6 +617,7 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
   }
 
 let set_enabled t b =
+  t.trees_version <- t.trees_version + 1;
   t.enabled <- b;
   t.dirty <- true
 
@@ -726,6 +731,7 @@ let decode t ~pass i (ch : Map_labels.t) =
         && l.cls < Array.length t.styles
         && Map_manifest.class_pass m l.cls = pass
         && Map_theme.shows_label t.routes t.styles.(l.cls).name
+        && not (Trees.is_plain t.styles l)
       then begin
         let s = t.styles.(l.cls) in
         let line = s.placement == Line && l.point_count >= 2 in
@@ -1264,6 +1270,17 @@ let make_chain ?under t ~base (pass : pass) =
     (P.ranking_cands pass.ranking)
     pass.zooms
 
+let set_trees t i trees =
+  (match trees with
+  | Some a -> Int_tbl.replace t.trees i a
+  | None -> Int_tbl.remove t.trees i);
+  t.trees_version <- t.trees_version + 1
+
+let trees t =
+  ( t.trees_version,
+    fun () ->
+      if t.enabled then Int_tbl.fold (fun _ a l -> a :: l) t.trees [] else [] )
+
 (* A chunk decoded, if it is the same one. *)
 let lookup t i (l : Map_labels.t) =
   match Int_tbl.find_opt t.chunks i with
@@ -1305,6 +1322,10 @@ let start_prep t (s : (int * Map_labels.t) list) key =
   Int_tbl.filter_map_inplace
     (fun i c -> if Int_tbl.mem wanted i then Some c else None)
     t.chunks;
+  Int_tbl.fold
+    (fun i _ l -> if Int_tbl.mem wanted i then l else i :: l)
+    t.trees []
+  |> List.iter (fun i -> set_trees t i None);
   let todo pass l = List.map (fun (i, ch) -> (pass, i, ch)) l in
   {
     set_key = key;
@@ -1376,6 +1397,10 @@ let prepare t (p : prep) ~deadline =
           let td = now () in
           let c, sort_ms = decode t ~pass i l in
           Int_tbl.replace t.chunks i c;
+          (if pass = 1 && not (Int_tbl.mem t.trees i) then
+             match Trees.of_labels t.styles l with
+             | [||] -> ()
+             | a -> set_trees t i (Some a));
           t.decoded <- t.decoded + 1;
           t.candidates_ms <- t.candidates_ms +. (now () -. td -. sort_ms);
           t.order_ms <- t.order_ms +. sort_ms;
@@ -2503,6 +2528,7 @@ let note_contour_ms t dt =
 let set_remote t r ~source ~on_fallback =
   t.remote <- Some { r; source; on_fallback };
   t.worker <- Some r;
+  Label_remote.set_on_trees r (set_trees t);
   Label_remote.set_theme r t.theme;
   Label_remote.set_routes r t.routes;
   Label_remote.set_text_scale r t.text_scale;

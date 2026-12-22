@@ -200,6 +200,8 @@ let draw_scene app =
           (fun ll ->
             let chunks = Chunk_loader.labels l in
             Label_layer.update ll app.cam chunks;
+            (let version, trees = Label_layer.trees ll in
+             Tree_layer.set_trees (Chunk_renderer.trees r) ~version trees);
             (match active_relief with
             | Some d ->
                 let t0 = now () in
@@ -1999,6 +2001,18 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             Motion.stop app.motion;
             Camera.set_bearing app.cam (Js.to_float bearing);
             render app)));
+  (match app.scene with
+  | Chunked (r, _) ->
+      set "trees"
+        (f
+           (Js.wrap_callback (fun () ->
+                let t = Chunk_renderer.trees r in
+                Js.array
+                  [|
+                    Js.float (float (Tree_layer.count t));
+                    Js.float (Tree_layer.build_ms t);
+                  |])))
+  | Pack _ -> ());
   set "bearing" (f (Js.wrap_callback (fun () -> Js.float app.cam.bearing)));
   set "setLocation"
     (f

@@ -136,6 +136,10 @@ val complete : t -> Camera.t -> bool
 (** As {!settled}, fades apart: the labels of the view all drawn (their images
     uploaded). *)
 
+val trees : t -> int * (unit -> float array list)
+(** The trees of the label chunks in view ({!Map_format.Trees.of_labels}), for
+    {!Tree_layer.set_trees}: a number that changes when they do. *)
+
 val set_enabled : t -> bool -> unit
 
 val set_theme : t -> Map_format.Map_theme.t -> unit

@@ -1438,6 +1438,52 @@ let test_kept_band () =
      the step below (one chain)"
     one ""
 
+let test_trees () =
+  let points l =
+    Bigarray.Array1.of_array Bigarray.float32 Bigarray.c_layout
+      (Array.of_list (List.concat_map (fun (x, y) -> [ x; y ]) l))
+  in
+  let pairs a =
+    List.init (Array.length a / 2) (fun i -> (a.(2 * i), a.((2 * i) + 1)))
+  in
+  let near l m =
+    List.length l = List.length m
+    && List.for_all2
+         (fun (a, b) (c, d) -> Float.hypot (a -. c) (b -. d) < 1e-3)
+         l m
+  in
+  let along ?(first = 0) l ~count =
+    pairs (Trees.along (points l) ~first ~count ~spacing:8.)
+  in
+  let brk = (1e30, 1e30) in
+  check "trees: at both ends of a line, equally spaced around a corner"
+    (near
+       (along [ (0., 0.); (10., 0.); (10., 6.) ] ~count:3)
+       [ (0., 0.); (8., 0.); (10., 6.) ])
+    "";
+  check "trees: each line on its own, one with a single point left out"
+    (near
+       (along ~first:1
+          [
+            (9., 9.); (0., 0.); (16., 0.); brk; (5., 5.); brk; (0., 9.); (1., 9.);
+          ]
+          ~count:7)
+       [ (0., 0.); (8., 0.); (16., 0.); (0., 9.); (1., 9.) ])
+    "";
+  check "trees: a closed line does not have its first tree twice"
+    (List.length
+       (along [ (0., 0.); (16., 0.); (16., 16.); (0., 16.); (0., 0.) ] ~count:5)
+    = 8)
+    "";
+  check "trees: a tree of a line near one mapped alone is left out"
+    (near
+       (pairs
+          (Trees.merge ~near:5.
+             ~trees:[ [| 7.; 1. |]; [| -30.; -30. |] ]
+             ~rows:[ [| 0.; 0.; 8.; 0.; 16.; 0. |]; [||] ]))
+       [ (7., 1.); (-30., -30.); (0., 0.); (16., 0.) ])
+    ""
+
 (* On a turned map: as the candidates themselves turned the other way are placed on a map
    north up, with the same boxes, and the texts warped the same; and a text that would be
    upside down is reversed. *)
@@ -2400,6 +2446,7 @@ let () =
   test_two_pass ();
   test_kept_band ();
   test_rotation ();
+  test_trees ();
   test_kept_class ();
   test_format ();
   test_format_v2 ();

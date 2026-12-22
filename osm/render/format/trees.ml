@@ -1,0 +1,114 @@
+let tree_class = "poi_tree"
+let row_class = "tree_row"
+
+let is_tree (styles : Map_labels.style array) (l : Map_labels.label) =
+  l.cls >= 0
+  && l.cls < Array.length styles
+  && String.equal styles.(l.cls).name tree_class
+
+let is_plain styles (l : Map_labels.label) =
+  String.equal l.text "" && is_tree styles l
+
+let of_labels styles (ch : Map_labels.t) =
+  let n = ref 0 in
+  Array.iter (fun l -> if is_tree styles l then incr n) ch.labels;
+  let a = Array.make (2 * !n) 0. in
+  n := 0;
+  Array.iter
+    (fun (l : Map_labels.label) ->
+      if is_tree styles l then begin
+        a.(!n) <- ch.origin_x +. ch.points.{2 * l.point_first};
+        a.(!n + 1) <- ch.origin_y +. ch.points.{(2 * l.point_first) + 1};
+        n := !n + 2
+      end)
+    ch.labels;
+  a
+
+let along (xy : Map_pack.float32s) ~first ~count ~spacing =
+  let out = ref [] in
+  let x i = xy.{2 * i} and y i = xy.{(2 * i) + 1} in
+  let step i = Float.hypot (x (i + 1) -. x i) (y (i + 1) -. y i) in
+  let line a b =
+    let length = ref 0. in
+    for i = a to b - 1 do
+      length := !length +. step i
+    done;
+    if !length >. 0. then begin
+      let n = max 1 (int_of_float (Float.round (!length /. spacing))) in
+      let d = !length /. float n in
+      let closed = x a =. x b && y a =. y b in
+      let last = if closed then n - 1 else n in
+      (* [i]: the segment of the next tree; [before]: the length up to it. *)
+      let i = ref a and before = ref 0. in
+      for k = 0 to last do
+        let s = float k *. d in
+        while !i < b - 1 && !before +. step !i <. s do
+          before := !before +. step !i;
+          incr i
+        done;
+        let l = step !i in
+        let u =
+          if l >. 0. then Float.max 0. (Float.min 1. ((s -. !before) /. l))
+          else 0.
+        in
+        out := (x !i +. (u *. (x (!i + 1) -. x !i))) :: !out;
+        out := (y !i +. (u *. (y (!i + 1) -. y !i))) :: !out
+      done
+    end
+  in
+  let start = ref first in
+  for i = first to first + count - 1 do
+    if Map_pack.is_break (x i) then begin
+      if i - 1 > !start then line !start (i - 1);
+      start := i + 1
+    end
+  done;
+  if first + count - 1 > !start then line !start (first + count - 1);
+  Array.of_list (List.rev !out)
+
+module Cells = Hashtbl.Make (struct
+  type t = int * int
+
+  let equal (a, b) (c, d) = a = c && b = d
+  let hash (a, b) = a * 73856093 lxor (b * 19349663) land max_int
+end)
+
+let merge ~near ~trees ~rows =
+  let rows = List.filter (fun a -> Array.length a > 0) rows in
+  if List.is_empty rows then Array.concat trees
+  else begin
+    let cells = Cells.create 1024 in
+    let cell v = int_of_float (Float.floor (v /. near)) in
+    List.iter
+      (fun a ->
+        for i = 0 to (Array.length a / 2) - 1 do
+          let x = a.(2 * i) and y = a.((2 * i) + 1) in
+          Cells.add cells (cell x, cell y) (x, y)
+        done)
+      trees;
+    let free x y =
+      let cx = cell x and cy = cell y in
+      let ok = ref true in
+      for i = cx - 1 to cx + 1 do
+        for j = cy - 1 to cy + 1 do
+          if
+            !ok
+            && List.exists
+                 (fun (u, v) -> Float.hypot (u -. x) (v -. y) <. near)
+                 (Cells.find_all cells (i, j))
+          then ok := false
+        done
+      done;
+      !ok
+    in
+    let kept a =
+      let l = ref [] in
+      for i = 0 to (Array.length a / 2) - 1 do
+        let x = a.(2 * i) and y = a.((2 * i) + 1) in
+        if free x y then l := y :: x :: !l
+      done;
+      Array.of_list (List.rev !l)
+    in
+    let rows = List.map kept rows in
+    Array.concat (trees @ rows)
+  end

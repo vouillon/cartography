@@ -11,7 +11,7 @@
    smoothTier}; view {key?,
    recs?, keys?, stored?, pagesOk, mapOk, zoom, bearing, dpr, ah, theme, routes,
    textScale}; ping. Worker -> page: ready {urls}; inited; result {gen, key, base, k,
-   bearing, placed, own, meta, texts, xy, dropped, counts, stats}; pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
+   bearing, placed, own, meta, texts, xy, dropped, counts, stats}; trees {chunk, xy} (null: no longer in view); pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
    page's fallback): "init" fails the init; once it has sent a result (labelworkerfail=
    MODE:N, N results), "crash" throws at the next view message with a new set of
    chunks (uncaught: an error event on the page), "silent" answers nothing more (but
@@ -367,6 +367,7 @@ type st = {
   mutable live : live list;
   chunks : chunk Int_tbl.t;  (** Ranked, by chunk. *)
   mutable dropped : int list;
+  trees : unit Int_tbl.t;  (** The chunks whose trees the page has. *)
   mutable want : int list;
   mutable pages_ok : bool;
   mutable zoom : float;
@@ -960,6 +961,7 @@ and decode st ~pass i (ch : Map_labels.t) =
         l.cls >= 0 && l.cls < nstyles
         && Map_manifest.class_pass m l.cls = pass
         && Map_theme.shows_label st.routes st.styles.(l.cls).name
+        && not (Trees.is_plain st.styles l)
       then incr count)
     ch.labels;
   let n = !count in
@@ -994,6 +996,7 @@ and decode st ~pass i (ch : Map_labels.t) =
         l.cls >= 0 && l.cls < nstyles
         && Map_manifest.class_pass m l.cls = pass
         && Map_theme.shows_label st.routes st.styles.(l.cls).name
+        && not (Trees.is_plain st.styles l)
       then begin
         let s = st.styles.(l.cls) in
         let line = s.placement == Line && l.point_count >= 2 in
@@ -1067,7 +1070,26 @@ and lookup st i (l : Map_labels.t) =
   | Some c when c.labels == l -> Some c
   | _ -> None
 
+(* The trees of a chunk, for the page to draw ([None]: no longer in view). *)
+and send_trees i trees =
+  match trees with
+  | None -> post [ ("op", str "trees"); ("chunk", inj i); ("xy", inj Js.null) ]
+  | Some a ->
+      let xy = new%js Typed_array.float64Array (Array.length a) in
+      Array.iteri (fun k v -> Typed_array.set xy k (Js.number_of_float v)) a;
+      post
+        ~transfer:[| inj xy##.buffer |]
+        [ ("op", str "trees"); ("chunk", inj i); ("xy", inj xy) ]
+
 and drop_chunks st keep =
+  Int_tbl.filter_map_inplace
+    (fun i () ->
+      if Int_tbl.mem keep i then Some ()
+      else begin
+        send_trees i None;
+        None
+      end)
+    st.trees;
   Int_tbl.filter_map_inplace
     (fun i c ->
       if Int_tbl.mem keep i then Some c
@@ -1186,6 +1208,12 @@ and prepare st (p : prep) ~deadline =
         if Option.is_none (lookup st i l) then begin
           let td = now () in
           let c, sort_ms = decode st ~pass i l in
+          (if pass = 1 && not (Int_tbl.mem st.trees i) then
+             match Trees.of_labels st.styles l with
+             | [||] -> ()
+             | a ->
+                 Int_tbl.replace st.trees i ();
+                 send_trees i (Some a));
           Int_tbl.replace st.chunks i c;
           st.decoded <- st.decoded + 1;
           st.candidates_ms <- st.candidates_ms +. (now () -. td -. sort_ms);
@@ -1910,6 +1938,7 @@ let on_init (d : Js.Unsafe.any) =
       live = [];
       chunks = Int_tbl.create 1024;
       dropped = [];
+      trees = Int_tbl.create 64;
       want = [];
       pages_ok = false;
       zoom = 0.;

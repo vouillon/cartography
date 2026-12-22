@@ -211,6 +211,22 @@ below, hills look like hollows. Labels are placed for a bearing (`Label_place`'s
 upright, those that meet being hidden; they are placed again when it stops, or once it has
 turned by 35 degrees (`Camera.label_bearing`).
 
+## Trees
+
+From zoom 16.5 to 17 the dots of the lines of trees give way to trees seen from above
+(`Tree_layer`): crowns of about 6 metres, at their size on the ground, with a shadow, lit
+from the top left of the screen as the relief is. The size, shade and outline vary from
+one tree to another and are always the same for a tree. They are over the map and under
+the labels.
+
+The trees mapped one by one are points of interest of the map file. Those without a name
+are no longer placed as labels, so that no text hides them: the label worker (or the page)
+gives their positions to the layer. Those of a line of trees are put 8 metres apart along
+it when its chunk is uploaded, but within 5 metres of a tree mapped alone
+(`Map_format.Trees`). The layer's buffer is made again when the chunks in view change.
+`__map.trees()` gives the number of trees and the longest time that took. In the densest
+place of Île-de-France (5,000 trees in the buffer), a frame takes 0.3 ms more at most.
+
 ## Places, sharing, keyboard
 
 The card of a place (tap a label, or press long or right-click anywhere) marks it with a

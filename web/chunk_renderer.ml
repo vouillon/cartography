@@ -377,6 +377,8 @@ type chunk = {
           neighbour vertices [P_prev, P_0 .. P_0, P_next], plus its width.
           [None] on chunks with no closed offset rings. *)
   roads : Route_alignment.roads list;
+  row_trees : float array;
+      (** The trees along its lines of trees, frame coordinates ({!Trees}). *)
   bytes : int;
 }
 
@@ -403,6 +405,8 @@ type t = {
   line : Line_program.t;
   vao : WebGL2.vertexArrayObject Js.t;
   overlays : Overlay.t;
+  trees : Tree_layer.t;
+  row_class : int option;  (** The class of the lines of trees. *)
   decoder : decoder;
   mutable kinds : Map_pack.kind list;
   mutable layering : bool;
@@ -777,6 +781,9 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     pattern_band;
     line = Line_program.create gl;
     vao = gl##createVertexArray;
+    trees = Tree_layer.create gl m.frame;
+    row_class =
+      Array.find_index (fun c -> String.equal c Trees.row_class) m.classes;
     overlays =
       Overlay.create gl
         ?smoother:
@@ -828,6 +835,7 @@ let decoder_name t =
   | Wasm _ -> "wasm"
 
 let overlays t = t.overlays
+let trees t = t.trees
 let set_kinds t k = t.kinds <- k
 let set_layering t b = t.layering <- b
 
@@ -1219,6 +1227,17 @@ let distances t ~routes (xy : Map_pack.float32s)
     (Some (tex, width), shift, n)
   end
 
+(* The trees along the lines of trees of a chunk, in the frame. *)
+let row_trees t ~cls ~origin_x ~origin_y xy ~first ~count =
+  if Option.equal Int.equal t.row_class (Some cls) && count > 1 then begin
+    let spacing =
+      Tree_layer.spacing *. Tree_layer.ground t.manifest.frame origin_y
+    in
+    let a = Trees.along xy ~first ~count ~spacing in
+    Array.mapi (fun i v -> v +. if i land 1 = 0 then origin_x else origin_y) a
+  end
+  else [||]
+
 let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     ~xy ~routes ~feat_point groups =
   let distances, dist_shift, dist_points = distances t ~routes xy groups in
@@ -1264,6 +1283,13 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     elements;
     groups = groups_arr;
     roads = [];
+    row_trees =
+      Array.concat
+        (List.map
+           (fun (g : Map_chunk.group) ->
+             row_trees t ~cls:g.cls ~origin_x ~origin_y xy ~first:g.point_first
+               ~count:g.point_count)
+           (Array.to_list groups));
     layered_mask;
     flat_mask;
     distances;
@@ -1351,7 +1377,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
     int_of_float (Js.float_of_number (Typed_array.unsafe_get a i))
   in
   let get_f32 a i = Js.float_of_number (Typed_array.unsafe_get a i) in
-  let roads = ref [] and road_bytes = ref 0 in
+  let roads = ref [] and road_bytes = ref 0 and rows = ref [] in
   let xy = Bigarray.array1_of_genarray (Typed_array.to_genarray d.points) in
   for k = 0 to d.group_count - 1 do
     let o = 9 * k in
@@ -1380,6 +1406,11 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
           roads := r :: !roads;
           road_bytes := !road_bytes + Route_alignment.bytes r
     end;
+    if Option.equal Int.equal t.row_class (Some cls) then
+      rows :=
+        row_trees t ~cls ~origin_x:d.origin_x ~origin_y:d.origin_y xy
+          ~first:point_first ~count:point_count
+        :: !rows;
     let key = (cls * nbuckets) + bucket in
     if has_dist then begin
       let sf =
@@ -1490,6 +1521,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
       dist_shift;
       offset_tex;
       roads = !roads;
+      row_trees = Array.concat !rows;
       bytes =
         (!road_bytes
         + Line_program.texture_bytes ~width ~points:d.point_count
@@ -2356,6 +2388,12 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   Map_theme.layer_colour t.theme cls l ~zoom:cam.zoom
                 in
                 let o = Map_pack.opacity l.paint ~zoom:cam.zoom in
+                let o =
+                  (* The dots of a line of trees give way to the trees. *)
+                  if Option.equal Int.equal t.row_class (Some l.cls) then
+                    o *. (1. -. Tree_layer.opacity ~zoom:cam.zoom)
+                  else o
+                in
                 if o >=. 1. then base else { base with a = base.a *. o }
               in
               let z = if n_opaque > 0 then ndc_z r else 0. in
@@ -2867,6 +2905,15 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       triangles := !triangles + (2 * n);
       draw_layers (fun l -> not (landcover l))
   | _ -> draw_layers (fun _ -> true));
+  let tc =
+    Tree_layer.draw t.trees cam ~theme:t.theme
+      ~rows:
+        (List.concat_map
+           (List.filter_map (fun c ->
+                if Array.length c.row_trees = 0 then None
+                else Some (c.index, c.row_trees)))
+           passes)
+  in
   let lc = match labels with Some f -> f () | None -> 0 in
   Overlay.align t.overlays (fun add ->
       List.iter
@@ -2883,7 +2930,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   t.draws <- t.draws + 1;
   if t.draws land 63 = 1 then Gl.check gl "drawing";
   {
-    Renderer.draw_calls = !calls + lc + oc;
+    Renderer.draw_calls = !calls + tc + lc + oc;
     triangles = !triangles;
     segments = !segments + os;
   }

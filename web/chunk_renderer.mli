@@ -105,6 +105,10 @@ val set_check_uploads : t -> bool -> unit
 
 val overlays : t -> Overlay.t
 
+val trees : t -> Tree_layer.t
+(** Drawn over the map, under the labels: the lines of trees of the chunks, and
+    the trees given by {!Tree_layer.set_trees}. *)
+
 type chunk
 (** A chunk on the GPU. *)
 

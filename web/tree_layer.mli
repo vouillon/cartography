@@ -1,0 +1,33 @@
+(** Trees, seen from above: a crown of about 6 metres with its shadow, at its
+    size on the ground, over the map and under the labels. From zoom 16.5
+    ({!opacity}), those mapped one by one and those along the lines of trees
+    ({!Map_format.Trees}). *)
+
+open Map_format
+
+type t
+
+val create : Gl.ctx -> Map_pack.frame -> t
+
+val opacity : zoom:float -> float
+(** 0 up to zoom 16.5, 1 from 17: lines of trees are drawn as dots before. *)
+
+val ground : Map_pack.frame -> float -> float
+(** Mercator metres per metre on the ground, at a [y] of the frame. *)
+
+val spacing : float
+(** Metres on the ground between two trees of a line. *)
+
+val set_trees : t -> version:int -> (unit -> float array list) -> unit
+(** Those mapped one by one, in frame coordinates, read again when [version]
+    changes. *)
+
+val draw :
+  t -> Camera.t -> theme:Map_theme.t -> rows:(int * float array) list -> int
+(** The draw calls. [rows]: by geometry chunk, frame coordinates. *)
+
+val count : t -> int
+(** Trees in the last buffer. *)
+
+val build_ms : t -> float
+(** The longest time spent making it. *)
