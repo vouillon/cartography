@@ -4193,6 +4193,10 @@ let () =
     decode_prestarted :=
       Decode_worker.prestart ~count:(decode_worker_count ()) ();
   let t0 = now () in
+  let fail hud m =
+    Offline.update_and_reload ();
+    fail hud m
+  in
   let guard f x =
     try f x with
     | Container.Format_error m ->

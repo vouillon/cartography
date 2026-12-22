@@ -74,6 +74,11 @@ val check_update : unit -> unit
 (** Has the service worker fetch the site's build if it is a newer one, for the
     next page opened. *)
 
+val update_and_reload : unit -> unit
+(** The page could not start: if the service worker gave it an older build than
+    the site's, which may not know the format of the map, gets the newer one and
+    reloads (once a session). *)
+
 val register_shell :
   on_update:(unit -> unit) -> (string -> string option) -> unit
 (** Registers the service worker ([sw=0]: none) and, once it is active, has it

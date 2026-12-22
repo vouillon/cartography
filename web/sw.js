@@ -71,13 +71,21 @@ async function fetchFile(cache, kept, path, hash) {
   for (const get of tries) {
     const resp = await get();
     if (!resp || resp.status !== 200) continue;
-    const body = await resp.clone().arrayBuffer();
-    if ((await sha256(body)) !== hash) continue;
-    // Under its own name, whatever was asked.
-    const own = resp.url === url;
+    const named = path.includes('.wasm.assets/') && resp.url === url;
+    const whole = named ? resp.clone() : null;
+    const body = await resp.arrayBuffer();
+    if ((await sha256(body)) !== hash) {
+      if (whole) whole.body?.cancel().catch(() => {});
+      continue;
+    }
+    // As it came if named after its contents (the browser then keeps its compiled code).
+    // Else under its own name, whatever was asked, and never reused without asking here:
+    // a page reloaded with the next build would find this one's in the browser's memory.
+    const type = resp.headers.get('Content-Type') || '';
     await cache.put(
       url,
-      own ? resp : new Response(body, { headers: { 'Content-Type': resp.headers.get('Content-Type') || '' } }),
+      whole ||
+        new Response(body, { headers: { 'Content-Type': type, 'Cache-Control': 'no-cache' } }),
     );
     return;
   }

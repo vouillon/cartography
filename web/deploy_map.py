@@ -11,7 +11,7 @@ still find the old files. Nothing is deleted. Deploy the viewer first when the
 manifest's version is new to it.
 
 Needs boto3, the brotli command and the R2 endpoint (see deploy.py). Files already
-in the bucket are skipped.
+in the bucket are skipped, or copied there when they have another name.
 """
 
 import argparse
@@ -93,21 +93,33 @@ def main():
             return {}
 
     # Large files, named for ever: other contents under the name are an error.
+    pages = client.get_paginator("list_objects_v2").paginate(Bucket=args.bucket,
+                                                             Prefix="data/")
+    there = {o["Key"]: o["ETag"].strip('"') for page in pages
+             for o in page.get("Contents", [])}
     todo = []
     for p in data:
-        old = head(f"data/{p.name}").get("ETag", "").strip('"')
+        old, new = there.get(f"data/{p.name}"), etag(p)
         if not old:
-            todo.append(p)
-        elif old != etag(p):
+            # Often in the bucket already, as a file of the previous map.
+            todo.append((p, next((k for k, e in there.items() if e == new), None)))
+        elif old != new:
             sys.exit(f"data/{p.name} is in the bucket with other contents: use another name")
     print(f"{len(todo)} of {len(data)} data files to upload to {args.bucket}")
     config = TransferConfig(multipart_threshold=PART, multipart_chunksize=PART)
-    for p in todo:
-        print(f"  data/{p.name} ({p.stat().st_size:,} bytes)", flush=True)
+    extra = {"ContentType": BINARY, "CacheControl": FOREVER}
+    for p, same in todo:
+        print(f"  data/{p.name} ({p.stat().st_size:,} bytes)"
+              + (f", copied from {same}" if same else ""), flush=True)
         if not args.dry_run:
             start = time.monotonic()
-            client.upload_file(str(p), args.bucket, f"data/{p.name}", Config=config,
-                               ExtraArgs={"ContentType": BINARY, "CacheControl": FOREVER})
+            if same:
+                client.copy({"Bucket": args.bucket, "Key": same}, args.bucket,
+                            f"data/{p.name}", Config=config,
+                            ExtraArgs={**extra, "MetadataDirective": "REPLACE"})
+            else:
+                client.upload_file(str(p), args.bucket, f"data/{p.name}", Config=config,
+                                   ExtraArgs=extra)
             print(f"    {time.monotonic() - start:.0f} s", flush=True)
 
     # Small files, compressed; the manifest last.

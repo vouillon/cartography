@@ -376,6 +376,24 @@ let check_update () =
           : Js.Unsafe.any))
     !shell_active
 
+(* Once a session: a page that fails with the newest build too must not reload for ever. *)
+let update_and_reload () =
+  ignore
+    (Js.Unsafe.js_expr
+       {|(function () {
+           try {
+             var sw = navigator.serviceWorker, key = 'osm-ng-reloaded';
+             if (!sw || !sw.controller || sessionStorage.getItem(key)) return;
+             sw.onmessage = function (ev) {
+               if (!ev.data || ev.data.op !== 'updated') return;
+               sessionStorage.setItem(key, '1');
+               location.reload();
+             };
+             sw.controller.postMessage({ op: 'update' });
+           } catch (e) {}
+         })()|}
+      : Js.Unsafe.any)
+
 let register_shell ~on_update param =
   match param "sw" with
   | Some "0" -> ()
