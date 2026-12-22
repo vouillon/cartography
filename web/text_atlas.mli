@@ -48,6 +48,9 @@ val create :
 (** [rows]: the atlas's height in pixels, instead of 1024 or 2048 (tests).
     [icons]: those of the manifest (points of interest). *)
 
+val icons_changed : t -> unit
+(** The paths of the icons were filled in: their images are drawn again. *)
+
 val restyled : t -> unit
 (** The array of styles was changed in place: the atlas and the measures are
     reset. *)

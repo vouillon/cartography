@@ -168,6 +168,17 @@ python3 web/deploy.py --profile cloudflare --dry-run
 python3 web/deploy.py --profile cloudflare
 ```
 
+`web/deploy_map.py` uploads a map. Its data files get a dated name and are cached for
+ever; `data/france.map`, small and uploaded last, names them. Replacing it switches the
+site to the new map at once, while open pages and the manifests that browsers have stored
+still find the previous files: keep those for some weeks. The manifest and the JSON files
+are stored compressed (Brotli). Deploy the viewer first when the format changed.
+
+```sh
+osmq map-split france.map --out DIR --name france-20261222 --icons-file
+python3 web/deploy_map.py DIR/france-20261222.map --as france --profile cloudflare
+```
+
 ## Places, sharing, keyboard
 
 The card of a place (tap a label, or press long or right-click anywhere) marks it with a
@@ -2238,7 +2249,10 @@ reads versions 11 and 12 alike (records and chunks unchanged; a version 11 map r
 more label bytes of the sets (a merged chunk reaches further outside it), fewer chunks
 (measured: `bench/m10-france.md`, "Label sets merged up to a stored size").
 
-**Icons**: SVG path data in the manifest (`icon_names`, `icon_paths`, `icon_boxes`: the
+**Icons**: SVG path data in the manifest, or since version 16 (December 22, 2026; `osmq
+map-split --icons-file`) in a file it names (`icons_file`), 40 % of the compressed
+manifest: the map starts without it, the icons appear when it arrives (`icon_names`,
+`icon_paths`, `icon_boxes`: the
 view box, the side on the map, 15 CSS pixels, and a halo of 1.5), 48 icons, 21 kB: no
 request of their own, and offline with the manifest. Checked by the reader
 (`Map_manifest.check_path`: SVG path commands, argument counts, finite numbers). From
@@ -2845,7 +2859,8 @@ service worker registration, region panel, hooks), `sw.js` (the service worker).
 URL parameters: `store=0` (no store: everything from the network, as before),
 `storecap=MB` (a byte cap, least recently used files evicted beyond it; downloaded
 regions excepted), `storeclear=1` (empty it at start), `storeverify=1` (hash every file
-read too, not only its length), `sw=0` (no service worker).
+read too, not only its length), `sw=0` (no service worker), `manifestwait=MS` (how long
+the network may answer before the stored manifests are used, default 250).
 
 **Keys: content, not byte ranges.** A map or label chunk is stored under `s` + the
 SHA-256/128 of its bytes (a map of manifest version 8) or `m` + their BLAKE2b-128 (older
@@ -2868,7 +2883,10 @@ exists only in a secure context (https, or http on localhost): elsewhere the sto
 not start and the page runs from the network only.
 
 **Manifests and identities.** `NAME.map` and `NAME.rcells` are always asked to the
-network first (`cache: no-store`); their identity is the hash of their bytes
+network (`cache: no-cache`: a few bytes when unchanged). If it has not answered after
+250 ms, the page starts from the stored copies; the answer, when it is another version,
+is kept aside for the next visit with a network (`d/ID.next`) and a message says so. The page never
+changes version while open. Their identity is the hash of their bytes
 (SHA-256/128 for a map manifest of version 8, read from its header; BLAKE2b-128 for older
 map manifests and `.rcells`, so that a file unchanged since an older store keeps its
 identity). A new
@@ -3276,7 +3294,7 @@ error otherwise):
 | `classes` | style class names |
 | `frameToScreen(x, y)`, `screenToFrame(x, y)` | between frame coordinates (Mercator metres from the pack's origin) and CSS pixels |
 | `pixels([[x, y], ...])` | draws, returns the `[r, g, b]` under each CSS position |
-| `routing`, `routingInfo` | whether routing is on; sizes and load times of the routing pack |
+| `routing`, `routingInfo` | whether routing is on (without `routing=` or `route=` in the URL, it is loaded once the map is shown: false at first); sizes and load times of the routing pack |
 | `routeState()` | profile, the two points (query and snapped), the last route, timings, `viewsMade`, wasm memory size |
 | `routeLog()`, `clearRouteLog()` | every route computed (21 values each: metric, query points, then the fields of a `cch route` line) |
 | `setProfile(name)`, `setRoute(x0, y0, x1, y1)`, `clearRoute()` | as the controls (frame coordinates) |

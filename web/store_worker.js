@@ -24,6 +24,8 @@
 //                getFile().slice().arrayBuffer() read-only).
 //   c/KEY        legacy per-file entries (read transparently if upgrading from index v1).
 //   d/ID         the last manifest seen for a URL (ID: BLAKE2b-128 of the URL).
+//   d/ID.next    a newer one, received by a page already started on d/ID: takes its
+//                place at the next visit with a network.
 //   t/           files being written; emptied at start.
 //   index.json   version 2: sizes, atimes, slab name & offset of every entry, the
 //                datasets (URL -> manifest identity and keys), and downloaded regions.
@@ -760,6 +762,8 @@ async function get(m) {
 // ---- Manifests ----
 
 const datasetFile = (url) => 'd' + blake2b128(new TextEncoder().encode(url));
+const nextFile = (url) => datasetFile(url) + '.next';
+const dropNext = (url) => ddir.removeEntry(nextFile(url)).catch(() => {});
 
 // The identity of a manifest: SHA-256/128 of its bytes for a map manifest of version 8
 // or later (magic "OSMMAP\0\0", version at byte 8) and a routing cell manifest of version 7
@@ -776,7 +780,19 @@ function identityOf(bytes) {
 
 async function manifest(m) {
   const old = datasets[m.url];
+  if (m.later) {
+    // The page runs on the stored copy, and the network's answer came after: kept
+    // aside for the next visit, so that nothing changes under this page.
+    const bytes = new Uint8Array(m.bytes);
+    const identity = await identityOf(bytes);
+    const changed = !old || old.identity !== identity;
+    if (changed) await enqueue(() => writeAtomic(ddir, nextFile(m.url), bytes));
+    else await dropNext(m.url);
+    post({ id: m.id, identity, previous: old ? old.identity : null, changed });
+    return;
+  }
   if (m.bytes) {
+    await dropNext(m.url);
     // Online: this is the current manifest. A new identity replaces the stored copy
     // (atomically), then the index.
     const bytes = new Uint8Array(m.bytes);
@@ -797,7 +813,23 @@ async function manifest(m) {
     post({ id: m.id, identity, previous: old ? old.identity : null, changed });
     return;
   }
-  // Offline: the stored copy, if any.
+  // The stored copy, if any: first, the one the last visit kept for this one (but not
+  // offline, where its files could not be fetched).
+  try {
+    if (m.offline) throw null;
+    const buf = await (await (await ddir.getFileHandle(nextFile(m.url))).getFile()).arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const identity = await identityOf(bytes);
+    await enqueue(() => writeAtomic(ddir, datasetFile(m.url), bytes));
+    if (!old || old.identity !== identity)
+      datasets[m.url] = { identity, keys: old ? old.keys : [], previous: old ? old.identity : null };
+    await persistNow();
+    await dropNext(m.url);
+    post({ id: m.id, buf, identity, previous: old ? old.identity : null }, [buf]);
+    return;
+  } catch {
+    // None (or not readable, or offline): the current one.
+  }
   try {
     const f = await (await ddir.getFileHandle(datasetFile(m.url))).getFile();
     const buf = await f.arrayBuffer();

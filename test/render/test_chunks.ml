@@ -1405,9 +1405,9 @@ let test_manifest () =
     && raises (fun () ->
         Map_manifest.check { m with content_hash = Sha256_128 }))
     "accepted";
-  (let b16 = Bytes.copy b8 in
-   Bytes.set_int32_le b16 8 16l;
-   bad_bytes "manifest version 16" b16;
+  (let b17 = Bytes.copy b8 in
+   Bytes.set_int32_le b17 8 17l;
+   bad_bytes "manifest version 17" b17;
    (* Version 8 bytes called version 9: no label sets nor icons. *)
    let b9 = Bytes.copy b8 in
    Bytes.set_int32_le b9 8 9l;
@@ -1545,12 +1545,34 @@ let test_manifest () =
             |];
           class_icon = [| -1; 0 |];
           class_pass = [| 0; 1 |];
+          icons_file = "";
         };
     }
   in
   let b9 = Map_manifest.to_bytes m9 in
   let r9 = Map_manifest.read (src_of b9) in
   let nt = Array.length m9.tiers and n8 = Array.length m8.chunks in
+  (* Version 16: the paths of the icons in a file of their own. *)
+  let m16 = { m9 with extras = { m9.extras with icons_file = "icons-x.txt" } } in
+  let b16 = Map_manifest.to_bytes m16 in
+  let r16 = Map_manifest.read (src_of b16) in
+  let blank = Array.for_all (fun (i : Map_manifest.icon) -> i.path = "") r16.extras.icons in
+  let refused text =
+    match Map_manifest.set_icon_paths r16 text with
+    | () -> false
+    | exception Container.Format_error _ -> true
+  in
+  let refusals =
+    refused "" && refused "M0 0" && refused "M0 0\nM0 0\n" && refused "<svg>\n"
+  in
+  let kept = Array.for_all (fun (i : Map_manifest.icon) -> i.path = "") r16.extras.icons in
+  Map_manifest.set_icon_paths r16 (Map_manifest.icon_paths m9.extras);
+  check "manifest of version 16: icons in another file, read back, filled in"
+    (Bytes.get_int32_le b16 8 = 16l
+    && blank && refusals && kept
+    && r16.extras = m16.extras
+    && Bytes.equal b16 (Map_manifest.to_bytes r16))
+    "differs";
   check
     "manifest of version 9: label sets and icons read back, rewrite identical"
     (Bytes.get_int32_le b9 8 = 9l

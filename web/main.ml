@@ -68,6 +68,8 @@ type app = {
   mutable toggle_offline : unit -> unit;
   mutable route_btn : Dom_html.buttonElement Js.t option;
   mutable route_toggle : unit -> unit;
+  mutable attach_route : Routing.t * string -> unit;
+  mutable show_route_btn : unit -> unit;
   mutable route_open_with : slot:int -> ?label:string -> float -> float -> unit;
       (** Slot 0: the origin; 1: the destination. *)
   mutable add_inspected_stop : unit -> unit;
@@ -1753,6 +1755,57 @@ let apply_theme ?(auto = false) app th =
   app.schedule_save ();
   request app
 
+(* The part of the hook that needs the routing: again when it arrives late. *)
+let install_route_hook app =
+  let f = Js.Unsafe.inject in
+  let hook = Js.Unsafe.get Js.Unsafe.global (Js.string "__map") in
+  let set name v = Js.Unsafe.set hook (Js.string name) v in
+  set "routing" (f (Js.bool (Option.is_some app.route)));
+  Option.iter
+    (fun r ->
+      set "routeState" (f (Js.wrap_callback (fun () -> Route_ui.state r)));
+      set "routeLog" (f (Js.wrap_callback (fun () -> Route_ui.log r)));
+      set "clearRouteLog"
+        (f (Js.wrap_callback (fun () -> Route_ui.clear_log r)));
+      set "setProfile"
+        (f
+           (Js.wrap_callback (fun name ->
+                (match
+                   Array.find_index
+                     (fun s -> String.equal s (Js.to_string name))
+                     (Route_ui.profile_names r)
+                 with
+                | Some k -> Route_ui.set_profile r k
+                | None -> ());
+                render app)));
+      set "setRoute"
+        (f
+           (Js.wrap_callback (fun x0 y0 x1 y1 ->
+                Route_ui.set_point r 0 (Js.to_float x0) (Js.to_float y0);
+                Route_ui.set_point r 1 (Js.to_float x1) (Js.to_float y1);
+                render app)));
+      set "clearRoute"
+        (f
+           (Js.wrap_callback (fun () ->
+                Route_ui.clear r;
+                render app)));
+      set "routeTimings"
+        (f
+           (Js.wrap_callback (fun queries runs ->
+                let res =
+                  Route_ui.timings r queries
+                    ~runs:(int_of_float (Js.float_of_number runs))
+                in
+                render app;
+                res)));
+      set "routeMany"
+        (f
+           (Js.wrap_callback (fun queries ->
+                let res = Route_ui.route_many r queries in
+                render app;
+                res))))
+    app.route
+
 let install_hook app ~(zero_copy : Js.Unsafe.any) =
   let f = Js.Unsafe.inject in
   let hook = Js.Unsafe.get Js.Unsafe.global (Js.string "__map") in
@@ -2140,51 +2193,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             Js.array [| Js.float fx; Js.float fy |])));
   set "pixels" (f (Js.wrap_callback (fun points -> pixels app points)));
   set "readCanvas" (f (Js.wrap_callback (fun () -> read_canvas app)));
-  set "routing" (f (Js.bool (Option.is_some app.route)));
-  Option.iter
-    (fun r ->
-      set "routeState" (f (Js.wrap_callback (fun () -> Route_ui.state r)));
-      set "routeLog" (f (Js.wrap_callback (fun () -> Route_ui.log r)));
-      set "clearRouteLog"
-        (f (Js.wrap_callback (fun () -> Route_ui.clear_log r)));
-      set "setProfile"
-        (f
-           (Js.wrap_callback (fun name ->
-                (match
-                   Array.find_index
-                     (fun s -> String.equal s (Js.to_string name))
-                     (Route_ui.profile_names r)
-                 with
-                | Some k -> Route_ui.set_profile r k
-                | None -> ());
-                render app)));
-      set "setRoute"
-        (f
-           (Js.wrap_callback (fun x0 y0 x1 y1 ->
-                Route_ui.set_point r 0 (Js.to_float x0) (Js.to_float y0);
-                Route_ui.set_point r 1 (Js.to_float x1) (Js.to_float y1);
-                render app)));
-      set "clearRoute"
-        (f
-           (Js.wrap_callback (fun () ->
-                Route_ui.clear r;
-                render app)));
-      set "routeTimings"
-        (f
-           (Js.wrap_callback (fun queries runs ->
-                let res =
-                  Route_ui.timings r queries
-                    ~runs:(int_of_float (Js.float_of_number runs))
-                in
-                render app;
-                res)));
-      set "routeMany"
-        (f
-           (Js.wrap_callback (fun queries ->
-                let res = Route_ui.route_many r queries in
-                render app;
-                res))))
-    app.route;
+  install_route_hook app;
   set "zeroCopy" zero_copy;
   set "classes"
     (f
@@ -2756,6 +2765,16 @@ let install_inspect app ~toast =
             Printf.sprintf "%s · %.0f m" base (Float.round h)
         | _ -> base)
   in
+  let sync_route_buttons () =
+    let rdisp = if Option.is_some app.route then "" else "none" in
+    route_to_btn##.style##.display := Js.string rdisp;
+    route_from_btn##.style##.display := Js.string rdisp;
+    route_add_btn##.style##.display
+    := Js.string
+         (match app.route with
+         | Some r when Route_ui.can_add_stop r -> ""
+         | _ -> "none")
+  in
   (* [others]: the other routes along the same path. *)
   let open_inspect ?(others = []) ~title ~cat ~fx ~fy () =
     let lon = Mercator.lon_of_x (fx +. app.frame.origin_x)
@@ -2774,14 +2793,7 @@ let install_inspect app ~toast =
     := Js.string (if List.is_empty others then "none" else "");
     coords_el##.textContent :=
       Js.some (Js.string (format_coords_elev lat lon fx fy));
-    let rdisp = if Option.is_some app.route then "" else "none" in
-    route_to_btn##.style##.display := Js.string rdisp;
-    route_from_btn##.style##.display := Js.string rdisp;
-    route_add_btn##.style##.display
-    := Js.string
-         (match app.route with
-         | Some r when Route_ui.can_add_stop r -> ""
-         | _ -> "none");
+    sync_route_buttons ();
     sheet##.className := Js.string "open";
     sync_favourite ();
     update_pin ()
@@ -2832,6 +2844,7 @@ let install_inspect app ~toast =
   let refresh () =
     match !current with
     | Some (_, lon, lat, fx, fy) ->
+        sync_route_buttons ();
         coords_el##.textContent :=
           Js.some (Js.string (format_coords_elev lat lon fx fy))
     | None -> ()
@@ -3308,22 +3321,6 @@ let install_controls app =
             Js._false);
       app.offline_btn <- Some off_btn;
       Dom.appendChild bar off_btn);
-  (* Directions / routing toggle button (when a routing pack is loaded). *)
-  (match app.route with
-  | None -> ()
-  | Some _ ->
-      let rbtn = Dom_html.createButton document in
-      rbtn##.id := Js.string "btn-route";
-      rbtn##.className := Js.string "map-btn";
-      rbtn##.innerHTML := Js.string svg_directions;
-      rbtn##.title := Js.string "Directions";
-      rbtn##setAttribute (Js.string "aria-label") (Js.string "Directions");
-      rbtn##.onclick :=
-        Dom_html.handler (fun _ ->
-            app.route_toggle ();
-            Js._false);
-      app.route_btn <- Some rbtn;
-      Dom.appendChild bar rbtn);
   (* Recenter / current location button. *)
   let loc_btn = Dom_html.createButton document in
   loc_btn##.id := Js.string "btn-locate";
@@ -3335,7 +3332,97 @@ let install_controls app =
         Js._false);
   Location.set_button app.location loc_btn;
   Dom.appendChild bar loc_btn;
+  (* Directions / routing toggle button, once a routing pack is loaded. *)
+  app.show_route_btn <-
+    (fun () ->
+      if Option.is_some app.route && Option.is_none app.route_btn then begin
+        let rbtn = Dom_html.createButton document in
+        rbtn##.id := Js.string "btn-route";
+        rbtn##.className := Js.string "map-btn";
+        rbtn##.innerHTML := Js.string svg_directions;
+        rbtn##.title := Js.string "Directions";
+        rbtn##setAttribute (Js.string "aria-label") (Js.string "Directions");
+        rbtn##.onclick :=
+          Dom_html.handler (fun _ ->
+              app.route_toggle ();
+              Js._false);
+        app.route_btn <- Some rbtn;
+        Dom.insertBefore bar rbtn (Js.some loc_btn)
+      end);
+  app.show_route_btn ();
   Dom.appendChild document##.body bar
+
+(* The routing once loaded: before the map starts, or later ({!attach_late}). *)
+let attach_route app overlays (r, routing_info) =
+  let h = Routing.header r in
+  let frame = app.frame in
+  let dx = h.h_frame.origin_x -. frame.origin_x
+  and dy = h.h_frame.origin_y -. frame.origin_y in
+  let profile =
+    match param "profile" with
+    | Some p ->
+        Option.value
+          (Array.find_index (fun s -> String.equal s p) h.h_profiles)
+          ~default:(default_profile h.h_profiles)
+    | None -> default_profile h.h_profiles
+  in
+  (* routeprefetch=1: the skeleton fetched at load, not at the first point (M10). *)
+  let ru =
+    Route_ui.create ~dx ~dy
+      ~prefetch:
+        (match param "routeprefetch" with Some "1" -> true | _ -> false)
+      ~on_change:(fun () ->
+        app.route_sync ();
+        request app)
+      overlays r ~profile
+  in
+  app.route <- Some ru;
+  install_panel app ru;
+  Js.Unsafe.set
+    (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
+    (Js.string "routingInfo")
+    (Js.Unsafe.inject (Js.string routing_info))
+
+(* route=lon,lat;lon,lat;... *)
+let route_of_url app =
+  let f = app.frame in
+  match (app.route, param "route") with
+  | Some r, Some spec -> (
+      let point s =
+        match List.map float_of_string_opt (String.split_on_char ',' s) with
+        | [ Some lon; Some lat ] when Float.is_finite lon && Float.is_finite lat
+          ->
+            Some
+              ( Mercator.x_of_lon lon -. f.origin_x,
+                Mercator.y_of_lat (clamp_lat lat) -. f.origin_y )
+        | _ -> None
+      in
+      let points = List.map point (String.split_on_char ';' spec) in
+      match (List.filter_map Fun.id points, List.rev points) with
+      | (x0, y0) :: _ :: _, Some (x1, y1) :: _
+        when List.for_all Option.is_some points ->
+          app.route_open_with ~slot:0 x0 y0;
+          app.route_open_with ~slot:1 x1 y1;
+          List.iteri
+            (fun i p ->
+              Option.iter
+                (fun (x, y) ->
+                  if i > 0 && i < List.length points - 1 then
+                    Route_ui.insert_stop r i x y)
+                p)
+            points
+      | _ -> Gl.report ("bad route parameter: " ^ spec))
+  | _ -> ()
+
+(* The routing arrived after the map started. *)
+let attach_late app routing =
+  app.attach_route routing;
+  app.show_route_btn ();
+  install_route_hook app;
+  app.refresh_inspect ();
+  app.route_sync ();
+  app.update_offline_cta ();
+  request app
 
 let start ?(theme = Map_theme.General) ?(theme_auto = false)
     ?(routes = Map_theme.theme_routes) ?(text_scale = 1.) ?(metro = false)
@@ -3422,6 +3509,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       toggle_offline = ignore;
       route_btn = None;
       route_toggle = ignore;
+      attach_route = ignore;
+      show_route_btn = ignore;
       route_open_with = (fun ~slot:_ ?label:_ _ _ -> ());
       add_inspected_stop = ignore;
       route_add_stop = (fun ?label:_ _ _ -> ());
@@ -3483,36 +3572,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
            app.close_inspect ())
          ~request:(fun () -> request app)
          ~toast);
-  (match routing with
-  | None -> ()
-  | Some (r, routing_info) ->
-      let h = Routing.header r in
-      let dx = h.h_frame.origin_x -. frame.origin_x
-      and dy = h.h_frame.origin_y -. frame.origin_y in
-      let profile =
-        match param "profile" with
-        | Some p ->
-            Option.value
-              (Array.find_index (fun s -> String.equal s p) h.h_profiles)
-              ~default:(default_profile h.h_profiles)
-        | None -> default_profile h.h_profiles
-      in
-      (* routeprefetch=1: the skeleton fetched at load, not at the first point (M10). *)
-      let ru =
-        Route_ui.create ~dx ~dy
-          ~prefetch:
-            (match param "routeprefetch" with Some "1" -> true | _ -> false)
-          ~on_change:(fun () ->
-            app.route_sync ();
-            request app)
-          overlays r ~profile
-      in
-      app.route <- Some ru;
-      install_panel app ru;
-      Js.Unsafe.set
-        (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
-        (Js.string "routingInfo")
-        (Js.Unsafe.inject (Js.string routing_info)));
+  app.attach_route <- attach_route app overlays;
+  Option.iter app.attach_route routing;
   resize app;
   let f = frame in
   Camera.fit app.cam ~min_x:f.min_x ~min_y:f.min_y ~max_x:f.max_x ~max_y:f.max_y;
@@ -3551,34 +3612,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
     (not (Option.equal String.equal (param "hud") (Some "0")))
     && Option.is_none (param "bench")
   then Location.start_if_granted app.location;
-  (* route=lon,lat;lon,lat;... *)
-  (match (app.route, param "route") with
-  | Some r, Some spec -> (
-      let point s =
-        match List.map float_of_string_opt (String.split_on_char ',' s) with
-        | [ Some lon; Some lat ] when Float.is_finite lon && Float.is_finite lat
-          ->
-            Some
-              ( Mercator.x_of_lon lon -. f.origin_x,
-                Mercator.y_of_lat (clamp_lat lat) -. f.origin_y )
-        | _ -> None
-      in
-      let points = List.map point (String.split_on_char ';' spec) in
-      match (List.filter_map Fun.id points, List.rev points) with
-      | (x0, y0) :: _ :: _, Some (x1, y1) :: _
-        when List.for_all Option.is_some points ->
-          app.route_open_with ~slot:0 x0 y0;
-          app.route_open_with ~slot:1 x1 y1;
-          List.iteri
-            (fun i p ->
-              Option.iter
-                (fun (x, y) ->
-                  if i > 0 && i < List.length points - 1 then
-                    Route_ui.insert_stop r i x y)
-                p)
-            points
-      | _ -> Gl.report ("bad route parameter: " ^ spec))
-  | _ -> ());
+  route_of_url app;
   app.route_sync ();
   render app;
   install_hook app ~zero_copy;
@@ -3700,6 +3734,42 @@ let discard_prestarted_workers () =
   decode_prestarted := None;
   Option.iter Label_remote.discard_pre !label_worker;
   label_worker := None
+
+(* The drawings of the icons of a manifest that has them in a file of their own: blank
+   until then. Tried again when it fails. *)
+let load_icons app m ~url =
+  let file =
+    Filename.concat (Filename.dirname url) m.Map_manifest.extras.icons_file
+  in
+  let rec attempt delay =
+    Fetch.fetch (Js.string file)
+    |> Promise.then_ (fun (r : Fetch.response Js.t) ->
+        if Js.to_bool r##.ok then r##text
+        else
+          Promise.reject
+            (Promise.error_of_any (Js.Unsafe.inject (Js.string "HTTP error"))))
+    |> Promise.map (fun text ->
+        match
+          Option.iter
+            (fun ll -> Label_layer.set_icon_paths ll (Js.to_string text))
+            app.labels
+        with
+        | () ->
+            Offline.add_shell_urls
+              (Js.Unsafe.inject
+                 (Js.array [| Js.string (Store.absolute file) |]));
+            request app
+        | exception Container.Format_error e -> Gl.report e)
+    |> Promise.catch (fun _ ->
+        ignore
+          (window##setTimeout
+             (Js.wrap_callback (fun () ->
+                  attempt (Float.min 60000. (2. *. delay))))
+             (Js.float delay));
+        Promise.resolve ())
+    |> ignore
+  in
+  attempt 2000.
 
 let start_map hud url buf ~fetch_ms ~routing =
   let t0 = now () in
@@ -4000,7 +4070,27 @@ let start_map hud url buf ~fetch_ms ~routing =
   (match (!Offline.store, a.offline_btn) with
   | Some _, Some btn -> btn##.style##.display := Js.string ""
   | _ -> ());
-  update_cta ()
+  update_cta ();
+  if Map_manifest.has_icons_file m then load_icons a m ~url;
+  Offline.set_on_later (fun () -> a.toast "New map version: reload to see it");
+  a
+
+(* Calls [k] once the view's chunks are drawn, or after 10 s. *)
+let when_shown app k =
+  let t0 = now () in
+  let shown () =
+    match app.scene with
+    | Pack _ -> true
+    | Chunked (_, l) -> Chunk_loader.settled l
+  in
+  let rec poll () =
+    ignore
+      (window##setTimeout
+         (Js.wrap_callback (fun () ->
+              if shown () || now () -. t0 >. 10000. then k () else poll ()))
+         (Js.float 100.))
+  in
+  poll ()
 
 let fetch_buffer url =
   Fetch.fetch (Js.string url)
@@ -4121,7 +4211,17 @@ let () =
   let map =
     Offline.fetch_manifest url |> Promise.map (fun buf -> (buf, now () -. t0))
   in
-  let routing = load_routing ~pack:url in
+  (* Asked for by the URL: there when the map starts. Else once the map is shown,
+     which does not wait for it. *)
+  let late_routing =
+    chunked
+    && List.for_all
+         (fun p -> Option.is_none (param p))
+         [ "routing"; "route"; "bench" ]
+  in
+  let routing =
+    if late_routing then Promise.resolve None else load_routing ~pack:url
+  in
   ignore
     (Promise.all
        [
@@ -4132,7 +4232,14 @@ let () =
     |> Promise.map
          (guard (function
            | [ `Map (buf, fetch_ms); `Routing routing; `Tricodec ] ->
-               if chunked then start_map hud url buf ~fetch_ms ~routing
+               if chunked then begin
+                 let app = start_map hud url buf ~fetch_ms ~routing in
+                 if late_routing then
+                   when_shown app (fun () ->
+                       load_routing ~pack:url
+                       |> Promise.map (Option.iter (attach_late app))
+                       |> ignore)
+               end
                else begin
                  discard_prestarted_workers ();
                  start_pack hud url buf ~fetch_ms ~routing

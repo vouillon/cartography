@@ -357,7 +357,7 @@ let opt_string d name =
 
 let fetch_network url =
   let init : Fetch.requestInit Js.t =
-    Js.Unsafe.obj [| ("cache", str "no-store") |]
+    Js.Unsafe.obj [| ("cache", str "no-cache") |]
   in
   Fetch.fetch_with_init (Js.string url) init
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
@@ -365,7 +365,15 @@ let fetch_network url =
         reject_msg (Printf.sprintf "%s: HTTP %d" url r##.status)
       else r##arrayBuffer)
 
-let fetch_manifest ?(load = fetch_network) store url =
+let after ms =
+  Promise.make (fun ~resolve ~reject:_ ->
+      ignore
+        (Dom_html.window##setTimeout (Js.wrap_callback resolve) (Js.float ms)))
+
+let default_wait = 250.
+
+let fetch_manifest ?(load = fetch_network) ?(wait = default_wait)
+    ?(on_later = ignore) store url =
   match store with
   | None ->
       load url
@@ -373,41 +381,99 @@ let fetch_manifest ?(load = fetch_network) store url =
           { buf; origin = Network; identity = ""; previous = None })
   | Some t ->
       let key = absolute url in
-      load url
-      |> Promise.then_
-           ~on_error:(fun e ->
-             request t [ ("op", str "manifest"); ("url", str key) ]
-             |> Promise.then_ (fun d ->
-                 if defined d "miss" || defined d "error" then Promise.reject e
-                 else
-                   Promise.resolve
-                     {
-                       buf = Js.Unsafe.coerce (get_field d "buf");
-                       origin = Stored;
-                       identity = to_string (get_field d "identity");
-                       previous = None;
-                     })
-             |> Promise.catch (fun _ -> Promise.reject e))
-           (fun (buf : Typed_array.arrayBuffer Js.t) ->
-             (* The worker gets a copy: the page keeps reading this buffer in place. *)
-             let copy = buf##slice 0 buf##.byteLength in
-             let fallback =
-               { buf; origin = Network; identity = ""; previous = None }
-             in
-             request t
-               ~transfer:[| inj copy |]
-               [ ("op", str "manifest"); ("url", str key); ("bytes", inj copy) ]
-             |> Promise.map (fun d ->
-                 if defined d "error" then fallback
-                 else
-                   let identity = to_string (get_field d "identity") in
-                   let previous =
-                     match opt_string d "previous" with
-                     | Some p when not (String.equal p identity) -> Some p
-                     | _ -> None
-                   in
-                   { buf; origin = Network; identity; previous })
-             |> Promise.catch (fun _ -> Promise.resolve fallback))
+      let net =
+        load url
+        |> Promise.then_
+             ~on_error:(fun e -> Promise.resolve (Error e))
+             (fun b -> Promise.resolve (Ok b))
+      in
+      (* [offline]: not the version kept for this visit, whose files could not be
+         fetched. *)
+      let stored ~offline =
+        request t
+          [
+            ("op", str "manifest");
+            ("url", str key);
+            ("offline", inj (Js.bool offline));
+          ]
+        |> Promise.map (fun d ->
+            if defined d "miss" || defined d "error" then None
+            else
+              Some
+                {
+                  buf = Js.Unsafe.coerce (get_field d "buf");
+                  origin = Stored;
+                  identity = to_string (get_field d "identity");
+                  previous = opt_string d "previous";
+                })
+        |> Promise.catch (fun _ -> Promise.resolve None)
+      in
+      (* The worker gets a copy: the page keeps reading this buffer in place. *)
+      let send ?(more = []) (buf : Typed_array.arrayBuffer Js.t) =
+        let copy = buf##slice 0 buf##.byteLength in
+        request t
+          ~transfer:[| inj copy |]
+          ([ ("op", str "manifest"); ("url", str key); ("bytes", inj copy) ]
+          @ more)
+      in
+      let from_network (buf : Typed_array.arrayBuffer Js.t) =
+        let fallback =
+          { buf; origin = Network; identity = ""; previous = None }
+        in
+        send buf
+        |> Promise.map (fun d ->
+            if defined d "error" then fallback
+            else
+              let identity = to_string (get_field d "identity") in
+              let previous =
+                match opt_string d "previous" with
+                | Some p when not (String.equal p identity) -> Some p
+                | _ -> None
+              in
+              { buf; origin = Network; identity; previous })
+        |> Promise.catch (fun _ -> Promise.resolve fallback)
+      in
+      (* The network's answer when it comes in time; else the stored copy, without
+         waiting for a slow network: its answer is then for the next visit. *)
+      Promise.race
+        [
+          Promise.map (fun r -> `Net r) net;
+          Promise.map (fun () -> `Late) (after wait);
+        ]
+      |> Promise.then_ (function
+        | `Net (Ok buf) -> from_network buf
+        | `Net (Error e) ->
+            stored ~offline:true
+            |> Promise.then_ (function
+              | Some m -> Promise.resolve m
+              | None -> Promise.reject e)
+        | `Late ->
+            stored
+              ~offline:(not (Js.to_bool Dom_html.window##.navigator##.onLine))
+            |> Promise.then_ (function
+              | None ->
+                  Promise.then_
+                    (function
+                      | Ok buf -> from_network buf | Error e -> Promise.reject e)
+                    net
+              | Some m ->
+                  ignore
+                    (Promise.then_
+                       (function
+                         | Error _ -> Promise.resolve ()
+                         | Ok buf ->
+                             send ~more:[ ("later", inj Js._true) ] buf
+                             |> Promise.map (fun d ->
+                                 if
+                                   (not (defined d "error"))
+                                   && Js.to_bool
+                                        (Js.Unsafe.coerce
+                                           (get_field d "changed"))
+                                 then on_later ()))
+                       net
+                     |> Promise.catch (fun _ -> Promise.resolve ())
+                      : unit Promise.t);
+                  Promise.resolve m))
 
 let dataset t ~url ~identity keys =
   request t

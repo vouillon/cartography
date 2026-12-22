@@ -277,6 +277,11 @@ let restyled t =
   t.pre_bytes <- 0;
   reset t
 
+(* The images drawn without them are dropped. *)
+let icons_changed t =
+  Array.fill t.paths 0 (Array.length t.paths) None;
+  reset t
+
 let set_dpr t dpr =
   if dpr =. t.dpr then false
   else begin

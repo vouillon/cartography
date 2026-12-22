@@ -124,17 +124,26 @@ type manifest = {
   previous : string option;  (** The identity stored before, if different. *)
 }
 
+val absolute : string -> string
+(** A URL relative to the page, made absolute: the store's names. *)
+
 val fetch_manifest :
   ?load:(string -> Typed_array.arrayBuffer Js.t Promise.t) ->
+  ?wait:float ->
+  ?on_later:(unit -> unit) ->
   t option ->
   string ->
   manifest Promise.t
-(** The manifest at a URL: fetched from the network when it answers (its copy in
-    the store replaced, atomically, when its identity changed); otherwise
-    (network error or an HTTP error) the copy stored at the last online visit.
-    Rejected when neither is available. Without a store: the network only.
-    [load] overrides the network read, for a manifest embedded as a prefix of a
-    larger archive. *)
+(** The manifest at a URL: fetched from the network when it answers within
+    [wait] ms (default 250; its copy in the store replaced, atomically, when its
+    identity changed); otherwise (a slow network, a network or HTTP error) the
+    copy stored at the last visit. The answer of a slow network is then kept
+    aside, for the next visit, and [on_later] called if it is another version:
+    the data files that the stored copy names must stay on the server for a
+    while. Without a stored copy, the network's answer is waited for. Rejected
+    when neither is available. Without a store: the network only. [load]
+    overrides the network read, for a manifest embedded as a prefix of a larger
+    archive. *)
 
 val dataset : t -> url:string -> identity:string -> string list -> int Promise.t
 (** Keys the manifest at [url] (of this identity) names. With the identity

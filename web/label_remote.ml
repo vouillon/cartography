@@ -81,6 +81,7 @@ type t = {
   mutable routes : int;  (** Signs shown: 1, of cycle routes; 2, of hiking. *)
   mutable routes_sent : int;
   mutable text_scale : float;
+  mutable icon_paths : string option;  (** To send to the worker. *)
   mutable text_scale_sent : float;
   mutable pages_ok : bool;
   mutable map_ok : bool;
@@ -246,6 +247,7 @@ let set_routes t (cycling, hiking) =
   t.routes <- ((if cycling then 1 else 0) lor if hiking then 2 else 0)
 
 let set_text_scale t k = t.text_scale <- k
+let set_icon_paths t text = t.icon_paths <- Some text
 
 (* Images of texts of another size are not the page's. *)
 let offer t d = to_float (field d "textScale") =. t.text_scale && t.on_offer d
@@ -307,6 +309,11 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
   | Failed _ -> ()
   | Starting -> t.want <- Some (key, pages_ok, map_ok, zoom, dpr, ah)
   | Ready ->
+      Option.iter
+        (fun text ->
+          t.icon_paths <- None;
+          post t [ ("op", str "icons"); ("paths", str text) ])
+        t.icon_paths;
       let key_changed =
         match t.key with
         | Some k -> not (List.equal Int.equal k key)
@@ -628,6 +635,7 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
       routes = 0;
       routes_sent = 0;
       text_scale = 1.;
+      icon_paths = None;
       text_scale_sent = 1.;
       pages_ok = false;
       map_ok = false;

@@ -235,8 +235,9 @@ type label_set = {
 type icon = {
   icon_name : string;
   view : box;  (** The view box of its path. *)
-  path : string;
-      (** SVG path data (filled, nonzero), in the view box's units. *)
+  mutable path : string;
+      (** SVG path data (filled, nonzero), in the view box's units; [""] until
+          {!set_icon_paths}, with an [icons_file]. *)
   icon_px : float;
       (** Its side on the map, CSS pixels (the view box's larger side). *)
   icon_halo_px : float;  (** The halo stroked around it. *)
@@ -253,6 +254,9 @@ type label_extras = {
           2026, the house numbers (no icon; maps written before have only
           classes with an icon there, which readers before that date required).
       *)
+  icons_file : string;
+      (** The file holding the paths of the icons, next to the manifest; [""]:
+          they are in the manifest. *)
 }
 (** Version 9 (December 12, 2026): the points of interest. [no_extras] in
     versions 5 to 8. *)
@@ -323,7 +327,7 @@ type t = {
 val magic : string
 
 val version : int
-(** The latest: 15. *)
+(** The latest: 16. *)
 
 val version_of :
   ?extras:bool ->
@@ -334,6 +338,7 @@ val version_of :
   ?offsets:bool ->
   ?label_ext:bool ->
   ?data_parts:bool ->
+  ?icons_file:bool ->
   chunk_format:int ->
   content_hash:content_hash ->
   unit ->
@@ -347,6 +352,7 @@ val version_of :
     pattern ([patterns]) or a stroke beside its line ([offsets]) 13 (format 3,
     SHA-256/128), with extended label styles ([label_ext]) 14 (format 3,
     SHA-256/128), with multi-part data cut points ([data_parts]) 15 (format 3,
+    SHA-256/128), with the icons in another file ([icons_file]) 16 (format 3,
     SHA-256/128).
     @raise Invalid_argument
       for format 2 with SHA-256/128, or extras, dashes, patterns, offsets,
@@ -354,6 +360,16 @@ val version_of :
 
 val has_data_parts : t -> bool
 (** The data file is split into multiple parts (written as version 15). *)
+
+val has_icons_file : t -> bool
+(** The paths of the icons are in another file (written as version 16). *)
+
+val icon_paths : label_extras -> string
+(** The contents of that file: the paths, each followed by a newline. *)
+
+val set_icon_paths : t -> string -> unit
+(** Fills in the paths of the icons from that file.
+    @raise Container.Format_error when it is not for these icons. *)
 
 val has_dashes : t -> bool
 (** A layer has a dash. *)

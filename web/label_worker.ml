@@ -1299,6 +1299,8 @@ and images_of st (j : job) own_placed poi_placed : img_item list =
               if c.icon >. 0. then
                 match Map_manifest.class_icon st.m c.cls with
                 | -1 -> ()
+                (* Not drawn before their drawings came (on_icons). *)
+                | ic when String.equal icons.(ic).path "" -> ()
                 | ic ->
                     let key = (-1 - ic, "") in
                     if not (Pair_tbl.mem st.shipped key) then begin
@@ -1810,6 +1812,10 @@ let on_view st (d : Js.Unsafe.any) =
 
 let state = ref None
 
+let on_icons st (d : Js.Unsafe.any) =
+  Map_manifest.set_icon_paths st.m (to_string (field d "paths"));
+  Array.fill st.pen_paths 0 (Array.length st.pen_paths) None
+
 let on_draw st (d : Js.Unsafe.any) =
   let t0 = now () in
   let canvas, ctx = Lazy.force pen in
@@ -1980,6 +1986,7 @@ let () =
                    ("fatal", inj Js._true);
                  ])
          | "view", Some st, _ -> on_view st d
+         | "icons", Some st, _ -> on_icons st d
          | "draw", st, _ -> on_draw st d
          | "ping", _, _ -> post [ ("op", str "pong") ]
          | _ -> ()));

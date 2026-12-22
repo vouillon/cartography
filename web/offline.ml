@@ -30,6 +30,10 @@ let strip_query url =
 (* ---- The store and the manifests ---- *)
 
 let store : Store.t option ref = ref None
+
+(* manifestwait=MS: how long the network may answer before the stored manifests are
+   used ({!Store.fetch_manifest}). *)
+let manifest_wait : float option ref = ref None
 let started = ref None
 
 let start param =
@@ -44,6 +48,8 @@ let start param =
               Option.bind (param "storecap") float_of_string_opt
               |> Option.map (fun m -> m *. 1048576.)
             in
+            manifest_wait :=
+              Option.bind (param "manifestwait") float_of_string_opt;
             Store.create ?cap
               ~clear:
                 (match param "storeclear" with Some "1" -> true | _ -> false)
@@ -64,13 +70,21 @@ let routing_url = ref None
 
 let fetch_network url =
   let init : Fetch.requestInit Js.t =
-    Js.Unsafe.obj [| ("cache", inj (Js.string "no-store")) |]
+    (* Checked with the server, which answers in a few bytes when it is the same. *)
+    Js.Unsafe.obj [| ("cache", inj (Js.string "no-cache")) |]
   in
   Fetch.fetch_with_init (Js.string url) init
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       if not (Js.to_bool r##.ok) then
         reject_msg (Printf.sprintf "%s: HTTP %d" url r##.status)
       else r##arrayBuffer)
+
+let later = ref false
+let on_later = ref ignore
+
+let set_on_later f =
+  on_later := f;
+  if !later then f ()
 
 let fetch_manifest url =
   let base = strip_query url in
@@ -95,7 +109,14 @@ let fetch_manifest url =
   let ready = Option.value !started ~default:(Promise.resolve ()) in
   ready
   |> Promise.then_ (fun () ->
-      Store.fetch_manifest ~load (if is_manifest then !store else None) url)
+      Store.fetch_manifest ~load ?wait:!manifest_wait
+        ~on_later:(fun () ->
+          if Filename.check_suffix base ".map" && not !later then begin
+            later := true;
+            !on_later ()
+          end)
+        (if is_manifest then !store else None)
+        url)
   |> Promise.map (fun (m : Store.manifest) ->
       String_tbl.replace manifests url m;
       if m.origin == Stored then

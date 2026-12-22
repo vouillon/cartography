@@ -241,6 +241,11 @@ val stats : t -> stats
 
 (** {1 The label worker ([labelworker=1])} *)
 
+val set_icon_paths : t -> string -> unit
+(** The drawings of the icons, for a manifest that has them in a file of its own
+    ({!Map_format.Map_manifest.set_icon_paths}).
+    @raise Map_format.Container.Format_error when they are not its icons. *)
+
 val set_remote :
   t ->
   Label_remote.t ->

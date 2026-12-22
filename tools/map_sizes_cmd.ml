@@ -702,7 +702,8 @@ let map_sizes manifest every dump limit variants values triangles label_variants
          ~merged_sets:(M.has_merged_sets m.extras)
          ~patterns:(M.has_patterns m) ~offsets:(M.has_offsets m)
          ~label_ext:(M.has_label_ext m) ~data_parts:(M.has_data_parts m)
-         ~chunk_format:m.chunk_format ~content_hash:m.content_hash ())
+         ~icons_file:(M.has_icons_file m) ~chunk_format:m.chunk_format
+         ~content_hash:m.content_hash ())
       !hashed
       (if m.paging.index = "" then ""
        else
@@ -1029,7 +1030,8 @@ let map_index manifest out_dir name page_chunks =
          ~merged_sets:(M.has_merged_sets m.extras)
          ~patterns:(M.has_patterns m) ~offsets:(M.has_offsets m)
          ~label_ext:(M.has_label_ext m) ~data_parts:(M.has_data_parts m)
-         ~chunk_format:m.chunk_format ~content_hash:m.content_hash ())
+         ~icons_file:(M.has_icons_file m) ~chunk_format:m.chunk_format
+         ~content_hash:m.content_hash ())
       (M.content_hash_name m.content_hash)
       (if m.paging.index = "" then "no index file (no tier has pages)"
        else
@@ -1129,7 +1131,7 @@ let stream_range ~ic ~oc ~length =
     rem := !rem -. float n
   done
 
-let map_split manifest out_dir name max_mb max_bytes =
+let map_split manifest out_dir name max_mb max_bytes icons =
   try
     let max_bytes =
       match max_bytes with Some b -> b | None -> float max_mb *. 1048576.
@@ -1168,9 +1170,22 @@ let map_split manifest out_dir name max_mb max_bytes =
     let dst_index_name =
       if String.equal m.paging.index "" then "" else name ^ ".mapidx"
     in
+    (* Named after its contents: the same file for all the maps with these icons. *)
+    let icon_paths = M.icon_paths m.extras in
+    let icons =
+      icons && Array.length m.extras.icons > 0 && not (M.has_icons_file m)
+    in
+    let icons_file =
+      if icons then
+        "icons-"
+        ^ String.sub Digest.BLAKE128.(to_hex (string icon_paths)) 0 16
+        ^ ".txt"
+      else m.extras.icons_file
+    in
     let m' =
       {
         m with
+        extras = { m.extras with icons_file };
         data = dst_data_name;
         data_parts = cuts;
         paging = { m.paging with index = dst_index_name };
@@ -1196,6 +1211,13 @@ let map_split manifest out_dir name max_mb max_bytes =
         if Sys.file_exists src then
           copy_file ~src ~dst:(Filename.concat out_dir (name ^ ext)))
       Map_extras_cmd.sidecars;
+    if icons then
+      Out_channel.with_open_bin (Filename.concat out_dir icons_file) (fun oc ->
+          Out_channel.output_string oc icon_paths)
+    else if M.has_icons_file m then
+      copy_file
+        ~src:(Filename.concat src_dir icons_file)
+        ~dst:(Filename.concat out_dir icons_file);
     let root = M.to_bytes m' in
     Out_channel.with_open_bin dst_manifest (fun oc ->
         Out_channel.output_bytes oc root);
@@ -1215,7 +1237,8 @@ let map_split manifest out_dir name max_mb max_bytes =
          ~merged_sets:(M.has_merged_sets m'.extras)
          ~patterns:(M.has_patterns m') ~offsets:(M.has_offsets m')
          ~label_ext:(M.has_label_ext m') ~data_parts:(M.has_data_parts m')
-         ~chunk_format:m'.chunk_format ~content_hash:m'.content_hash ())
+         ~icons_file:(M.has_icons_file m') ~chunk_format:m'.chunk_format
+         ~content_hash:m'.content_hash ())
       n_parts dst_data_name
       (m.data_length /. 1048576.)
       (max_part /. 1048576.)
@@ -1263,10 +1286,19 @@ let split_cmd =
       & info [ "max-bytes" ] ~docv:"BYTES"
           ~doc:"Exact maximum part size in bytes (overrides --max-mb).")
   in
+  let icons =
+    Arg.(
+      value & flag
+      & info [ "icons-file" ]
+          ~doc:
+            "Move the paths of the icons of the points of interest out of the \
+             manifest, to icons-HASH.txt next to it (version 16): the client \
+             loads them once the map has started.")
+  in
   Cmd.v
     (Cmd.info "map-split"
        ~doc:
          "Split a chunked map's .chunks file at chunk boundaries into parts of \
           at most --max-mb MiB (NAME.chunks, NAME.001.chunks, ...), recording \
           cut points in NAME.map (version 15) without rewriting NAME.mapidx.")
-    Term.(const map_split $ manifest $ out $ name $ max_mb $ max_bytes)
+    Term.(const map_split $ manifest $ out $ name $ max_mb $ max_bytes $ icons)

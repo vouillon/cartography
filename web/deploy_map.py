@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Upload a map to Cloudflare R2, its manifest last. The viewer is deploy.py's.
+
+  osmq map-split france.map --out DIR --name france-20261222 --icons-file
+  python3 web/deploy_map.py DIR/france-20261222.map --as france --profile cloudflare
+
+The data files keep their dated names and are cached for ever: never the name of
+other data. The manifest, data/france.map, names them, so replacing it switches
+the site to the new map at once, and pages and stored copies on the old manifest
+still find the old files. Nothing is deleted. Deploy the viewer first when the
+manifest's version is new to it.
+
+Needs boto3, the brotli command and the R2 endpoint (see deploy.py). Files already
+in the bucket are skipped.
+"""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+BINARY = "application/octet-stream"
+JSON = "application/json; charset=utf-8"
+TEXT = "text/plain; charset=utf-8"
+FOREVER = "public, max-age=31536000, immutable"
+HOUR = "public, max-age=3600"
+PART = 64 << 20
+MAX_FILE = 512_000_000  # Cloudflare caches no larger file
+
+
+def etag(path):
+    """The ETag of the file once uploaded, in parts of PART bytes if larger."""
+    with open(path, "rb") as f:
+        if path.stat().st_size < PART:
+            return hashlib.md5(f.read()).hexdigest()
+        parts = []
+        while block := f.read(PART):
+            parts.append(hashlib.md5(block).digest())
+    return f"{hashlib.md5(b''.join(parts)).hexdigest()}-{len(parts)}"
+
+
+def brotli(path):
+    return subprocess.run(["brotli", "-q", "11", "-c", str(path)], check=True,
+                          stdout=subprocess.PIPE).stdout
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("manifest", type=Path, help="NAME.map, its other files next to it")
+    ap.add_argument("--as", dest="public", required=True, metavar="MAP",
+                    help="the public name: data/MAP.map")
+    ap.add_argument("--bucket", default="map-vouillon-org")
+    ap.add_argument("--endpoint", default=os.environ.get("R2_ENDPOINT"))
+    ap.add_argument("--profile", help="AWS credentials profile")
+    ap.add_argument("--dry-run", action="store_true", help="compare without uploading")
+    args = ap.parse_args()
+
+    folder, name = args.manifest.parent, args.manifest.stem
+    if name == args.public:
+        sys.exit(f"name the data after its date (osmq map-split --name): not {name}")
+    manifest = args.manifest.read_bytes()
+    data = sorted(folder.glob(f"{name}.chunks")) + sorted(folder.glob(f"{name}.*.chunks"))
+    data += folder.glob(f"{name}.mapidx")
+    icons = [p for p in folder.glob("icons-*.txt") if p.name.encode() in manifest]
+    if not data or f"{name}.chunks".encode() not in manifest:
+        sys.exit(f"{args.manifest} does not name {name}.chunks, or it is missing")
+    big = [p.name for p in data if p.stat().st_size >= MAX_FILE]
+    if big:
+        sys.exit("too large to be cached: " + ", ".join(big))
+
+    import boto3
+    from boto3.s3.transfer import TransferConfig
+    from botocore.config import Config
+    from botocore.exceptions import ClientError
+    client = boto3.Session(profile_name=args.profile).client(
+        "s3", endpoint_url=args.endpoint, region_name="auto",
+        config=Config(request_checksum_calculation="when_required",
+                      response_checksum_validation="when_required",
+                      retries={"max_attempts": 6, "mode": "adaptive"}))
+    if "amazonaws.com" in client.meta.endpoint_url:
+        sys.exit("no R2 endpoint: set --endpoint, $R2_ENDPOINT or the profile's endpoint_url")
+
+    def head(key):
+        try:
+            return client.head_object(Bucket=args.bucket, Key=key)
+        except ClientError as e:
+            if e.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+                raise
+            return {}
+
+    # Large files, named for ever: other contents under the name are an error.
+    todo = []
+    for p in data:
+        old = head(f"data/{p.name}").get("ETag", "").strip('"')
+        if not old:
+            todo.append(p)
+        elif old != etag(p):
+            sys.exit(f"data/{p.name} is in the bucket with other contents: use another name")
+    print(f"{len(todo)} of {len(data)} data files to upload to {args.bucket}")
+    config = TransferConfig(multipart_threshold=PART, multipart_chunksize=PART)
+    for p in todo:
+        print(f"  data/{p.name} ({p.stat().st_size:,} bytes)", flush=True)
+        if not args.dry_run:
+            start = time.monotonic()
+            client.upload_file(str(p), args.bucket, f"data/{p.name}", Config=config,
+                               ExtraArgs={"ContentType": BINARY, "CacheControl": FOREVER})
+            print(f"    {time.monotonic() - start:.0f} s", flush=True)
+
+    # Small files, compressed; the manifest last.
+    small = [(p, p.name, TEXT, FOREVER) for p in icons]
+    small += [(p, f"{args.public}.{kind}.json", JSON, HOUR)
+              for kind in ("regions", "places", "transit")
+              if (p := folder / f"{name}.{kind}.json").is_file()]
+    small += [(args.manifest, f"{args.public}.map", BINARY, HOUR)]
+    for p, public, ctype, cache in small:
+        body, key = brotli(p), f"data/{public}"
+        old = head(key)
+        if (old.get("ETag", "").strip('"') == hashlib.md5(body).hexdigest()
+                and old.get("ContentEncoding") == "br" and old.get("CacheControl") == cache):
+            continue
+        print(f"  {key} ({len(body):,} bytes, {p.stat().st_size:,} uncompressed)", flush=True)
+        if not args.dry_run:
+            client.put_object(Bucket=args.bucket, Key=key, Body=body, ContentType=ctype,
+                              CacheControl=cache, ContentEncoding="br")
+    if not args.dry_run:
+        print(f"uploaded; caches may serve the previous {args.public}.map for an hour")
+
+
+if __name__ == "__main__":
+    main()

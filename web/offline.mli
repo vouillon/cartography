@@ -42,9 +42,13 @@ val start : (string -> string option) -> unit Promise.t
 
 val fetch_manifest : string -> Typed_array.arrayBuffer Js.t Promise.t
 (** A manifest ([NAME.map], [NAME.rcells]) through {!Store.fetch_manifest}: the
-    network, else the stored copy; its identity and origin are kept for
-    {!register_map} and the hook. Other URLs (a monolithic [.routing] pack): the
-    network only. *)
+    network if it answers at once, else the stored copy; its identity and origin
+    are kept for {!register_map} and the hook. Other URLs (a monolithic
+    [.routing] pack): the network only. *)
+
+val set_on_later : (unit -> unit) -> unit
+(** Called once if the network has another version of the map than the stored
+    copy shown: the next visit uses it. *)
 
 val register_map : url:string -> Map_pages.t -> unit
 (** Tells the store which pages and chunks the map's manifest names (see

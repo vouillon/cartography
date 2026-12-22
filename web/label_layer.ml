@@ -655,6 +655,13 @@ let set_routes t (cycling, hiking) =
     Option.iter (fun rem -> Label_remote.set_routes rem.r t.routes) t.remote
   end
 
+let set_icon_paths t text =
+  Map_manifest.set_icon_paths t.manifest text;
+  Text_atlas.icons_changed t.atlas;
+  Option.iter (fun rem -> Label_remote.set_icon_paths rem.r text) t.remote;
+  t.dirty <- true;
+  t.raster_pending <- true
+
 (* Every width changes: nothing placed stays. *)
 let drop_placed t =
   t.shown <- None;

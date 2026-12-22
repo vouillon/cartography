@@ -3860,6 +3860,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 (Array.init Label_style.count (fun c ->
                      if c = housenumber_cls then 1 else 0))
                 (Array.make Poi_style.count 1);
+            icons_file = "";
           }
       in
       let icons = if options.pois then Some extras.class_icon else None in

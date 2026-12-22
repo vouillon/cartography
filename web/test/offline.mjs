@@ -181,8 +181,9 @@ async function open(b, query, { width = 800, height = 600, timeout = 120000 } = 
   for (const d of ['Runtime', 'Log', 'Page']) await bounded(cdp.send(`${d}.enable`, {}, sessionId), callTimeout, `${d}.enable`);
   await bounded(cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }, sessionId), callTimeout, 'setDeviceMetricsOverride');
   const t0 = Date.now();
-  // plan.query (OFFLINE_QUERY): parameters added to every page, e.g. chunkbudget=0.
-  await bounded(cdp.send('Page.navigate', { url: `${plan.base}?${query}${plan.query ? '&' + plan.query : ''}` }, sessionId), callTimeout, 'Page.navigate');
+  // manifestwait: the server's manifests, however loaded the machine; the stored ones only
+  // when it is stopped. plan.query (OFFLINE_QUERY): parameters added to every page, e.g. chunkbudget=0.
+  await bounded(cdp.send('Page.navigate', { url: `${plan.base}?manifestwait=20000&${query}${plan.query ? '&' + plan.query : ''}` }, sessionId), callTimeout, 'Page.navigate');
   let state = null;
   while (Date.now() - t0 < timeout) {
     // Each poll bounded too: a page whose main thread is stuck never answers.

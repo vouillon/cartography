@@ -47,7 +47,7 @@ type label_set = { set_tier : int; set_min_zoom : float; set_chunk_bytes : int }
 type icon = {
   icon_name : string;
   view : box;
-  path : string;
+  mutable path : string;
   icon_px : float;
   icon_halo_px : float;
 }
@@ -57,10 +57,17 @@ type label_extras = {
   icons : icon array;
   class_icon : int array;
   class_pass : int array;
+  icons_file : string;
 }
 
 let no_extras =
-  { sets = [||]; icons = [||]; class_icon = [||]; class_pass = [||] }
+  {
+    sets = [||];
+    icons = [||];
+    class_icon = [||];
+    class_pass = [||];
+    icons_file = "";
+  }
 
 let has_extras e =
   Array.length e.sets > 0
@@ -112,7 +119,7 @@ type t = {
 }
 
 let magic = "OSMMAP\000\000"
-let version = 15
+let version = 16
 let chunk_formats = [ 2; 3 ]
 let page_magic = "OSMMPAGE"
 let page_version = 2
@@ -128,13 +135,16 @@ let page_version = 2
    optional section [offsets]) as version 13; with extended label typography (uppercase,
    tracking, wrap width, line offset, road ref shields in the optional section
    [label_style_ext]) as version 14; with multi-part data cut points (the optional
-   section [data_parts]) as version 15. *)
+   section [data_parts]) as version 15; with the paths of the icons in a file of their own
+   (the section [icons_file] instead of [icon_paths]) as version 16. *)
 let version_of ?(extras = false) ?(dashes = false) ?(dash_widths = false)
     ?(merged_sets = false) ?(patterns = false) ?(offsets = false)
-    ?(label_ext = false) ?(data_parts = false) ~chunk_format ~content_hash () =
+    ?(label_ext = false) ?(data_parts = false) ?(icons_file = false)
+    ~chunk_format ~content_hash () =
   match (chunk_format, content_hash) with
   | 3, Sha256_128 ->
-      if data_parts then 15
+      if icons_file then 16
+      else if data_parts then 15
       else if label_ext then 14
       else if patterns || offsets then 13
       else if merged_sets then 12
@@ -142,6 +152,9 @@ let version_of ?(extras = false) ?(dashes = false) ?(dash_widths = false)
       else if dashes then 10
       else if extras then 9
       else 8
+  | _ when icons_file ->
+      invalid_arg
+        "Map_manifest: icons_file needs chunk format 3 with SHA-256/128 hashes"
   | _ when data_parts ->
       invalid_arg
         "Map_manifest: data_parts needs chunk format 3 with SHA-256/128 hashes"
@@ -220,6 +233,9 @@ let label_ext_floats = 17
    f64 byte offsets where overflow parts begin). *)
 let data_parts_in v = v >= 15
 let has_data_parts t = Array.length t.data_parts > 0
+
+(* Version 16: the icons drawn from another file. *)
+let has_icons_file t = not (String.equal t.extras.icons_file "")
 
 let pattern_kind_code : Map_pack.pattern_kind -> int = function
   | Hatch -> 1
@@ -327,10 +343,10 @@ let tail_hashes format cs =
 
 (* Version 9: the label sets, the icon and pass of each label class, the icons; version
    12: a third value per label set, its chunks' stored size. *)
+let lines l = String.concat "" (List.map (fun s -> s ^ "\n") (Array.to_list l))
+let icon_paths e = lines (Array.map (fun i -> i.path) e.icons)
+
 let extras_sections ~file_version e =
-  let lines l =
-    String.concat "" (List.map (fun s -> s ^ "\n") (Array.to_list l))
-  in
   [
     ( "label_sets",
       Container.F64
@@ -353,7 +369,8 @@ let extras_sections ~file_version e =
                  (Array.to_list e.class_icon)
                  (Array.to_list e.class_pass)))) );
     ("icon_names", Bytes (lines (Array.map (fun i -> i.icon_name) e.icons)));
-    ("icon_paths", Bytes (lines (Array.map (fun i -> i.path) e.icons)));
+    (if String.equal e.icons_file "" then ("icon_paths", Bytes (icon_paths e))
+     else ("icons_file", Bytes e.icons_file));
     ( "icon_boxes",
       F32
         (f32
@@ -379,7 +396,8 @@ let to_bytes t =
       ~dash_widths:(has_dash_widths t) ~merged_sets:(has_merged_sets t.extras)
       ~patterns:(has_patterns t) ~offsets:(has_offsets t)
       ~label_ext:(has_label_ext t) ~data_parts:(has_data_parts t)
-      ~chunk_format:t.chunk_format ~content_hash:t.content_hash ()
+      ~icons_file:(has_icons_file t) ~chunk_format:t.chunk_format
+      ~content_hash:t.content_hash ()
   in
   let dash l = if dashes_in file_version then l.paint.dash else None in
   let widths f l =
@@ -880,6 +898,7 @@ let box_levels_equal (a : box array array) (b : box array array) =
 
 let check_extras t =
   let e = t.extras in
+  if String.contains e.icons_file '/' then fail "icons_file %S" e.icons_file;
   if has_extras e && not (t.chunk_format = 3 && is_sha256 t.content_hash) then
     fail "label sets and icons with chunks of format %d" t.chunk_format;
   Array.iteri
@@ -917,7 +936,8 @@ let check_extras t =
       then fail "icon %d: name %S" j i.icon_name;
       String_tbl.replace names i.icon_name ();
       if String.contains i.path '\n' then fail "icon %s: path" i.icon_name;
-      check_path i.icon_name i.path;
+      if not (has_icons_file t && String.equal i.path "") then
+        check_path i.icon_name i.path;
       let v = i.view in
       if
         not
@@ -1634,7 +1654,16 @@ let read src =
       and li = Container.i32s c "label_icons" in
       let nb = Container.f32s c "icon_boxes" in
       let inames = names_of (Container.bytes c "icon_names")
-      and paths = names_of (Container.bytes c "icon_paths") in
+      and icons_file =
+        if file_version >= 16 && Option.is_some (Container.find c "icons_file")
+        then Container.bytes c "icons_file"
+        else ""
+      in
+      let paths =
+        if String.equal icons_file "" then
+          names_of (Container.bytes c "icon_paths")
+        else Array.make (Array.length inames) ""
+      in
       let per_set = if set_bytes_in file_version then 3 else 2 in
       if Array1.dim ls mod per_set <> 0 then
         fail "label_sets: %d values" (Array1.dim ls);
@@ -1678,6 +1707,7 @@ let read src =
         class_pass =
           Array.init (Array.length label_classes) (fun k ->
               Int32.to_int li.{(2 * k) + 1});
+        icons_file;
       }
     end
   in
@@ -2241,3 +2271,13 @@ let check_labels t i (l : Map_labels.t) =
       if class_pass t lb.cls <> pass then
         fail "label chunk %d: a label of class %d in label tier %d" i lb.cls j)
     l.labels
+
+let set_icon_paths t text =
+  let e = t.extras in
+  let l = Array.of_list (String.split_on_char '\n' text) in
+  (* Each followed by a newline. *)
+  let n = Array.length e.icons in
+  if Array.length l <> n + 1 || not (String.equal l.(n) "") then
+    fail "%s: %d paths for %d icons" e.icons_file (Array.length l - 1) n;
+  Array.iteri (fun j i -> check_path i.icon_name l.(j)) e.icons;
+  Array.iteri (fun j i -> i.path <- l.(j)) e.icons
