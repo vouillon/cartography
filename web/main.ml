@@ -2572,7 +2572,10 @@ let install_inspect app ~toast =
     Dom_html.handler (fun _ ->
         app.add_inspected_stop ();
         Js._false);
+  let routes_el = Dom_html.createUl document in
+  routes_el##.className := Js.string "inspect-routes";
   Dom.appendChild sheet head;
+  Dom.appendChild sheet routes_el;
   Dom.appendChild sheet coords_el;
   Dom.appendChild sheet actions;
   Dom.appendChild document##.body sheet;
@@ -2753,12 +2756,22 @@ let install_inspect app ~toast =
             Printf.sprintf "%s · %.0f m" base (Float.round h)
         | _ -> base)
   in
-  let open_inspect ~title ~cat ~fx ~fy =
+  (* [others]: the other routes along the same path. *)
+  let open_inspect ?(others = []) ~title ~cat ~fx ~fy () =
     let lon = Mercator.lon_of_x (fx +. app.frame.origin_x)
     and lat = Mercator.lat_of_y (fy +. app.frame.origin_y) in
     current := Some (title, lon, lat, fx, fy);
     title_el##.textContent := Js.some (Js.string title);
     cat_el##.textContent := Js.some (Js.string cat);
+    routes_el##.textContent := Js.null;
+    List.iter
+      (fun name ->
+        let li = Dom_html.createLi document in
+        li##.textContent := Js.some (Js.string name);
+        Dom.appendChild routes_el li)
+      others;
+    routes_el##.style##.display
+    := Js.string (if List.is_empty others then "none" else "");
     coords_el##.textContent :=
       Js.some (Js.string (format_coords_elev lat lon fx fy));
     let rdisp = if Option.is_some app.route then "" else "none" in
@@ -2777,6 +2790,43 @@ let install_inspect app ~toast =
     open_inspect ~title:p.name ~cat
       ~fx:(Mercator.x_of_lon p.lon -. app.frame.origin_x)
       ~fy:(Mercator.y_of_lat (clamp_lat p.lat) -. app.frame.origin_y)
+      ()
+  in
+  (* The route of the sign tapped, then the others along the path. *)
+  let open_route kind (pk : Label_layer.picked) =
+    let kind = match kind with `Hiking -> "hiking" | `Cycling -> "cycle" in
+    let mine = Option.value (List.nth_opt pk.routes pk.sign) ~default:[] in
+    let named (r : Route_sign.route) = not (String.equal r.name "") in
+    let route =
+      match List.find_opt named mine with
+      | Some _ as r -> r
+      | None -> List.nth_opt mine 0
+    in
+    let cat =
+      match route with
+      | None -> kind ^ " route"
+      | Some r ->
+          (match r.network with
+            | International -> "international "
+            | National -> "national "
+            | Regional -> "regional "
+            | Local -> "local ")
+          ^ kind ^ " route"
+    in
+    let title =
+      match route with Some r when named r -> r.name | _ -> "Unnamed route"
+    in
+    let others =
+      List.fold_left
+        (fun acc (r : Route_sign.route) ->
+          if named r && not (List.exists (String.equal r.name) (title :: acc))
+          then r.name :: acc
+          else acc)
+        []
+        (mine @ List.concat pk.routes)
+      |> List.rev
+    in
+    open_inspect ~others ~title ~cat ~fx:pk.x ~fy:pk.y ()
   in
   app.open_place <- open_place;
   let refresh () =
@@ -2810,16 +2860,19 @@ let install_inspect app ~toast =
         match Label_layer.pick ll app.cam p with
         | None -> line ()
         | Some pk ->
-            let title_text =
-              String.map (function '\n' -> ' ' | c -> c) pk.text
-            in
-            open_inspect ~title:title_text ~cat:(pretty_style pk.style) ~fx:pk.x
-              ~fy:pk.y;
+            (match Route_sign.kind pk.style with
+            | Some kind -> open_route kind pk
+            | None ->
+                let title_text =
+                  String.map (function '\n' -> ' ' | c -> c) pk.text
+                in
+                open_inspect ~title:title_text ~cat:(pretty_style pk.style)
+                  ~fx:pk.x ~fy:pk.y ());
             true)
   in
   let inspect_point p =
     let fx, fy = Camera.of_screen app.cam p in
-    open_inspect ~title:dropped_pin ~cat:"Location" ~fx ~fy
+    open_inspect ~title:dropped_pin ~cat:"Location" ~fx ~fy ()
   in
   (inspect, inspect_point, refresh, close)
 

@@ -5,6 +5,7 @@ type candidate = {
   piece : int;
   cls : int;
   text : string;
+  note : string;
   line : bool;
   width : float;
   height : float;

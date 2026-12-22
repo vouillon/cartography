@@ -288,6 +288,7 @@ let chunk_cands t i =
                   offset = st.offset_px;
                   shield = Option.is_some st.shield;
                   corners = [||];
+                  note = "";
                   xs =
                     Array.init n (fun q ->
                         l.origin_x +. l.points.{2 * (b.point_first + q)});
@@ -608,6 +609,7 @@ let replay ?map ?view_at file =
                offset = 0.;
                shield = false;
                corners = [||];
+               note = "";
                xs = fl xs;
                ys = fl ys;
              }

@@ -2724,6 +2724,7 @@ let check_labels name (m : Map_manifest.t) src =
               offset = st.offset_px;
               shield = Option.is_some st.shield;
               corners = [||];
+              note = "";
               xs =
                 Array.init n (fun q ->
                     l.origin_x +. l.points.{2 * (b.point_first + q)});
@@ -2791,6 +2792,7 @@ let check_labels name (m : Map_manifest.t) src =
               offset = st.offset_px;
               shield = Option.is_some st.shield;
               corners = [||];
+              note = "";
               xs =
                 Array.init n (fun q ->
                     l.origin_x +. l.points.{2 * (b.point_first + q)});
@@ -4644,6 +4646,7 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
                   offset = st.offset_px;
                   shield = Option.is_some st.shield;
                   corners = [||];
+                  note = "";
                   xs =
                     Array.init n (fun q ->
                         l.origin_x +. l.points.{2 * (b.point_first + q)});

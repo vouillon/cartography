@@ -427,6 +427,12 @@ let rec text_width t ~cls text =
       t.measure_ms <- t.measure_ms +. (now () -. t0);
       w
 
+let sign_at t ~cls text x =
+  set_font t cls;
+  Route_sign.index_at t.styles.(cls)
+    (fun s -> measure_text t.ctx s /. t.dpr)
+    text x
+
 let text_px t ~cls text =
   pixel_size t ~cls
     ~lines:(Label_place.line_count text)

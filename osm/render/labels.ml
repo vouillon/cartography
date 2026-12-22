@@ -1151,12 +1151,16 @@ let label_ways (t : Build.tables) =
                          (fun (s : Build.route_sign) ->
                            Bool.equal s.cycle cycle && s.rank <= max_rank)
                          signs
-                       |> List.filteri (fun i _ -> i < Route_sign.max_signs)
-                       |> List.map (fun (s : Build.route_sign) -> s.sign)
+                       |> List.map (fun (s : Build.route_sign) ->
+                           ( s.sign,
+                             {
+                               Route_sign.network = Route_sign.of_rank s.rank;
+                               name = s.name;
+                             } ))
                      in
                      if not (List.is_empty l) then
                        emit_way out row ~osm_id:(osm_id + offset) ~cls
-                         ~text:(Route_sign.join l))
+                         ~text:(Route_sign.label l))
                    sign_classes
            in
            fun row ->

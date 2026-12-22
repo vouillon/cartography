@@ -170,6 +170,11 @@ let read t e =
           Some t.m.label_classes.(cls)
         else None
       in
+      let text, note =
+        match style with
+        | Some s when Text_atlas.is_signs s -> Route_sign.split text
+        | _ -> (text, "")
+      in
       let c =
         {
           P.priority = int_of_float (g 2);
@@ -178,6 +183,7 @@ let read t e =
           piece = int_of_float (g 5);
           cls;
           text;
+          note;
           line = g 7 >. 0.;
           width = g 8;
           height = g 9;

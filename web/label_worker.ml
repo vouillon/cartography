@@ -982,6 +982,7 @@ and decode st ~pass i (ch : Map_labels.t) =
       shield = false;
       icon = 0.;
       corners = [||];
+      note = "";
       xs = [||];
       ys = [||];
     }
@@ -1015,9 +1016,12 @@ and decode st ~pass i (ch : Map_labels.t) =
           | -1 -> 0.
           | ic -> m.extras.icons.(ic).icon_px
         in
+        let text, note =
+          if Text_atlas.is_signs s then Route_sign.split l.text else (l.text, "")
+        in
         let raw =
-          if s.uppercase then Js.to_string (Js.string l.text)##toUpperCase
-          else l.text
+          if s.uppercase then Js.to_string (Js.string text)##toUpperCase
+          else text
         in
         let q = !idx in
         cands.(q) <-
@@ -1029,6 +1033,7 @@ and decode st ~pass i (ch : Map_labels.t) =
             cls = l.cls;
             text =
               P.label_text ~wrap_chars:s.wrap_chars ~icon ~cls_name:s.name raw;
+            note;
             line;
             width = 0.;
             height = 0.;
@@ -1453,7 +1458,8 @@ and send st (j : job) k own_placed poi_placed =
         | Some w -> w
         | None -> -1.);
       put_m (o + 15) (float np);
-      texts_arr.(idx) <- Js.string c.text;
+      (* The note starts with a tab, if any (Route_sign.split). *)
+      texts_arr.(idx) <- Js.string (c.text ^ c.note);
       o_xy := !o_xy - (2 * np);
       for p = 0 to np - 1 do
         Typed_array.set xy_a (!o_xy + (2 * p)) (Js.number_of_float c.xs.(p));

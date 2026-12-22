@@ -100,7 +100,10 @@ zoom 11 those of the international, national and regional routes, from 14 all. A
 with a shape or colour not known gives no sign (then the `ref`), and the `ref` of a link
 of a node network ("12-34") is not shown. They are labels of four classes of their own,
 whose text says what to draw, so the file format is the same; `osmq render-chunks` joins
-the ways having the same signs. Luxembourg's data file grows by 3% (36.5 MB). A map must
+the ways having the same signs and routes. The text also has the names of the routes of
+each sign (`name`, after the `ref` unless it says it; else the `ref`, or the two ends):
+tapping a sign opens the card of its route, with the others along the path.
+Luxembourg's data file grows by 3% (36.6 MB, 0.1 of it for the names). A map must
 be rebuilt to have them, and a viewer older than them would show their text.
 
 For planned car, bike and walking routes, `smooth=1` starts with a smoothed

@@ -40,6 +40,7 @@ type route_sign = {
   cycle : bool;  (** A cycle route, else a hiking route. *)
   rank : int;  (** Of its network ({!Map_format.Route_sign.rank}). *)
   sign : string;  (** {!Map_format.Route_sign.to_string}. *)
+  name : string;  (** {!Map_format.Route_sign.route_name}. *)
 }
 
 val sign_of_tags : (string * string) list -> route_sign option
@@ -49,7 +50,7 @@ val sign_of_tags : (string * string) list -> route_sign option
 
 val route_signs : tables -> int -> route_sign list
 (** [route_signs t way_id]: the signs of the marked routes covering a way, by
-    rank, each once. *)
+    rank, each once; several routes may have the same sign. *)
 
 (** {1 The queries} *)
 

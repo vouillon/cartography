@@ -56,6 +56,12 @@ let rank = function
   | Regional -> 2
   | Local -> 3
 
+let of_rank = function
+  | 0 -> International
+  | 1 -> National
+  | 2 -> Regional
+  | _ -> Local
+
 (* The first name of a shape is the one written. *)
 let shapes =
   [
@@ -314,8 +320,114 @@ let of_string s =
             rest)
         ground
 
-let join = String.concat "|"
-let signs s = List.filter_map of_string (String.split_on_char '|' s)
+(* ---- The routes of the signs ---- *)
+
+type route = { network : network; name : string }
+
+let max_routes = 4
+let max_name = 100
+
+let split s =
+  match String.index_opt s '\t' with
+  | None -> (s, "")
+  | Some i -> (String.sub s 0 i, String.sub s i (String.length s - i))
+
+let signs s =
+  List.filter_map of_string (String.split_on_char '|' (fst (split s)))
+
+(* Without the separators, and cut to [max_name] code points. *)
+let clean s =
+  let s =
+    String.trim
+      (String.map
+         (fun c -> if Char.code c < 32 || Char.equal c '|' then ' ' else c)
+         s)
+  in
+  if utf8_length s <= max_name then s
+  else begin
+    let n = ref 0 and i = ref 0 in
+    while !n < max_name do
+      incr i;
+      if Char.code s.[!i] land 0xc0 <> 0x80 then incr n
+    done;
+    String.trim (String.sub s 0 !i) ^ "…"
+  end
+
+(* [name] says [ref] already, whatever the spaces and signs ("GR® 5" and "GR5"), but not
+   as the start or the end of another number. *)
+let mentions name ref =
+  let compact s =
+    let b = Buffer.create 32 in
+    String.iter
+      (function
+        | ('a' .. 'z' | '0' .. '9') as c -> Buffer.add_char b c | _ -> ())
+      (String.lowercase_ascii s);
+    Buffer.contents b
+  in
+  let digit s i =
+    i >= 0
+    && i < String.length s
+    && match s.[i] with '0' .. '9' -> true | _ -> false
+  in
+  let n = compact name and r = compact ref in
+  let k = String.length r in
+  let rec at i =
+    i + k <= String.length n
+    && (String.equal (String.sub n i k) r
+        && (not (digit r 0 && digit n (i - 1)))
+        && not (digit r (k - 1) && digit n (i + k))
+       || at (i + 1))
+  in
+  k > 0 && at 0
+
+let route_name ?name ?ref ?from ?to_ () =
+  let get v =
+    match Option.map clean v with
+    | Some s when not (String.equal s "") -> Some s
+    | _ -> None
+  in
+  match (get name, get ref, get from, get to_) with
+  | Some n, Some r, _, _ when not (mentions n r) -> clean (r ^ " · " ^ n)
+  | Some n, _, _, _ -> n
+  | None, Some r, _, _ -> r
+  | None, None, Some a, Some b -> clean (a ^ " – " ^ b)
+  | _ -> ""
+
+let label l =
+  let take n = List.filteri (fun i _ -> i < n) in
+  let signs =
+    List.fold_left
+      (fun acc (s, _) ->
+        if List.exists (String.equal s) acc then acc else s :: acc)
+      [] l
+    |> List.rev |> take max_signs
+  in
+  let same a b =
+    rank a.network = rank b.network && String.equal a.name b.name
+  in
+  let routes s =
+    List.fold_left
+      (fun acc (s', r) ->
+        if String.equal s s' && not (List.exists (same r) acc) then r :: acc
+        else acc)
+      [] l
+    |> List.rev |> take max_routes
+    |> List.map (fun r -> string_of_int (rank r.network) ^ r.name)
+    |> String.concat "|"
+  in
+  String.concat "\t" (String.concat "|" signs :: List.map routes signs)
+
+let routes note =
+  let route s =
+    if String.equal s "" then None
+    else
+      let network = of_rank (Char.code s.[0] - Char.code '0') in
+      Some { network; name = String.sub s 1 (String.length s - 1) }
+  in
+  match String.split_on_char '\t' note with
+  | [] | [ _ ] -> []
+  | _ :: l ->
+      List.map (fun s -> List.filter_map route (String.split_on_char '|' s)) l
 
 (* ---- Label classes ---- *)
 
@@ -351,6 +463,15 @@ let total_width s measure text =
   | l ->
       List.fold_left (fun a t -> a +. width s measure t) 0. l
       +. (gap s *. float (List.length l - 1))
+
+let index_at s measure text x =
+  let rec go i left = function
+    | [] | [ _ ] -> i
+    | t :: l ->
+        let right = left +. width s measure t in
+        if x <. right +. (gap s /. 2.) then i else go (i + 1) (right +. gap s) l
+  in
+  go 0 (-.total_width s measure text /. 2.) (signs text)
 
 let least_width s text = total_width s (fun _ -> 0.) text
 

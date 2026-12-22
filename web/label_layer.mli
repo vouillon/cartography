@@ -334,6 +334,9 @@ type picked = {
   x : float;
   y : float;
   is_poi : bool;
+  routes : Map_format.Route_sign.route list list;
+      (** Of the signs of a route: those of each sign. *)
+  sign : int;  (** The sign nearest to the place, from 0. *)
 }
 
 val pick : t -> Camera.t -> float * float -> picked option

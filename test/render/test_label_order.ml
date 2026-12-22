@@ -68,6 +68,7 @@ let random_chunk st id =
           offset = 0.;
           shield = false;
           corners = [||];
+          note = "";
           xs = [| 0. |];
           ys = [| 0. |];
         })
@@ -154,6 +155,7 @@ let test_random () =
       offset = 0.;
       shield = false;
       corners = [||];
+      note = "";
       xs = [| 0. |];
       ys = [| 0. |];
     }
@@ -224,6 +226,7 @@ let test_map map =
                   offset = st.offset_px;
                   shield = Option.is_some st.shield;
                   corners = [||];
+                  note = "";
                   xs =
                     Array.init n (fun q ->
                         l.origin_x +. l.points.{2 * (b.point_first + q)});

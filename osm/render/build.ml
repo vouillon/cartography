@@ -19,7 +19,7 @@ type tables = {
 module Int_tbl = Hashtbl.Make (Int)
 
 (* A marked route: whether a cycle route, its network's rank, and its sign. *)
-type route_sign = { cycle : bool; rank : int; sign : string }
+type route_sign = { cycle : bool; rank : int; sign : string; name : string }
 
 type route_cache = {
   tbl : Table.t;
@@ -145,7 +145,15 @@ let sign_of_tags tags =
     in
     let sign = match first () with Some _ as s -> s | None -> second () in
     Option.map
-      (fun s -> { cycle; rank = S.rank network; sign = S.to_string s })
+      (fun s ->
+        let ref =
+          if is "network:type" "node_network" then None else get "ref"
+        in
+        let name =
+          S.route_name ?name:(get "name") ?ref ?from:(get "from")
+            ?to_:(get "to") ()
+        in
+        { cycle; rank = S.rank network; sign = S.to_string s; name })
       sign
 
 let compute_route_signs db =
@@ -174,6 +182,9 @@ let compute_route_signs db =
               "network:type";
               "ref";
               "osmc:symbol";
+              "name";
+              "from";
+              "to";
             ]
         in
         for i = 0 to Batch.length b - 1 do
@@ -239,7 +250,10 @@ let route_signs (t : tables) =
                 match Int.compare a.rank b.rank with
                 | 0 -> (
                     match String.compare a.sign b.sign with
-                    | 0 -> Bool.compare a.cycle b.cycle
+                    | 0 -> (
+                        match String.compare a.name b.name with
+                        | 0 -> Bool.compare a.cycle b.cycle
+                        | c -> c)
                     | c -> c)
                 | c -> c)
               (List.map (fun i -> signs.(i)) l))

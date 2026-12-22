@@ -272,7 +272,9 @@ let test_route_signs db =
   in
   let rels =
     [
-      (1, hiking "lwn" ~more:[ ("osmc:symbol", "yellow::yellow_bar") ]);
+      ( 1,
+        hiking "lwn"
+          ~more:[ ("osmc:symbol", "yellow::yellow_bar"); ("name", "Lake") ] );
       ( 2,
         hiking "nwn"
           ~more:
@@ -337,20 +339,23 @@ let test_route_signs db =
     ];
   let signs = Build.route_signs (Build.tables_of_db db) in
   let of_way w =
-    List.map (fun (s : Build.route_sign) -> (s.cycle, s.rank, s.sign)) (signs w)
+    List.map
+      (fun (s : Build.route_sign) -> (s.cycle, s.rank, s.sign, s.name))
+      (signs w)
   in
   check "route signs: by rank, each once, the waymark or the number"
     (of_way 10
     = [
-        (true, 0, "#i:=EV6");
-        (false, 1, "white:white_upper:red_lower");
-        (false, 2, "#h:=T1");
-        (false, 3, "white:yellow_bar");
+        (true, 0, "#i:=EV6", "EV6;V50");
+        (false, 1, "white:white_upper:red_lower", "");
+        (false, 1, "white:white_upper:red_lower", "GR 5");
+        (false, 2, "#h:=T1", "T1");
+        (false, 3, "white:yellow_bar", "Lake");
       ]);
   check "route signs: no link of a node network, nothing proposed"
     (of_way 11 = []);
   check "route signs: one route, none"
-    (of_way 12 = [ (false, 3, "white:yellow_bar") ] && of_way 13 = [])
+    (of_way 12 = [ (false, 3, "white:yellow_bar", "Lake") ] && of_way 13 = [])
 
 let () =
   test_places ();

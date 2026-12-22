@@ -80,6 +80,9 @@ val signs_width :
   float
 (** Their width, device pixels, given that of the text on a sign. *)
 
+val sign_at : t -> cls:int -> string -> float -> int
+(** {!Map_format.Route_sign.index_at}, in CSS pixels. *)
+
 val least_width : Map_format.Map_labels.style -> dpr:float -> string -> float
 (** A lower bound of a text's width (its widest line), device pixels, without
     measuring it. *)

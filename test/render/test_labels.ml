@@ -37,6 +37,7 @@ let cand ?(priority = 0) ?(osm_type = 0) ?(piece = 0) ?(cls = 0) ?(line = false)
     offset;
     shield;
     corners = [||];
+    note = "";
     xs = Array.of_list xs;
     ys = Array.of_list ys;
   }
@@ -2216,12 +2217,50 @@ let test_route_sign () =
     && number S.Hiking_number "" = None
     && number S.Hiking_number "far too long" = None)
     "";
-  let text =
-    S.join [ "white:white_upper:red_lower"; "#i:=EV6"; "blue:=1:~white" ]
-  in
+  let text = "white:white_upper:red_lower|#i:=EV6|blue:=1:~white" in
   check "route sign: a label's text, there and back"
-    (S.join (List.map S.to_string (S.signs text)) = text)
+    (String.concat "|" (List.map S.to_string (S.signs text)) = text)
     text;
+  let route network name = { S.network; name } in
+  let gr = route S.National "GR 5 · A: b" and lake = route S.Local "Lake" in
+  let label =
+    S.label
+      [
+        ("white:red_bar", gr);
+        ("#i:=EV6", route S.International "");
+        ("white:red_bar", lake);
+        ("white:red_bar", lake);
+        ("blue:=1", lake);
+        ("blue:=2", lake);
+      ]
+  in
+  let shown, note = S.split label in
+  check "route sign: a label's signs, each once, three at most"
+    (shown = "white:red_bar|#i:=EV6|blue:=1"
+    && List.map S.to_string (S.signs label)
+       = List.map S.to_string (S.signs shown))
+    (String.escaped label);
+  check "route sign: and their routes"
+    (S.routes note = [ [ gr; lake ]; [ route S.International "" ]; [ lake ] ]
+    && S.routes "" = []
+    && S.split "white:red_bar" = ("white:red_bar", ""))
+    (String.escaped note);
+  let called ?name ?ref ?from ?to_ want =
+    let got = S.route_name ?name ?ref ?from ?to_ () in
+    check ("route name: " ^ want) (got = want) got
+  in
+  called ~name:"Sentier du Nord" ~ref:"GR 5" "GR 5 · Sentier du Nord";
+  called ~name:"Sentier GR®5 Nord" ~ref:"GR 5" "Sentier GR®5 Nord";
+  called ~name:"Circuit 12" ~ref:"1" "1 · Circuit 12";
+  called ~name:"Circuit 12" ~ref:"2" "2 · Circuit 12";
+  called ~name:" A|B\tC" "A B C";
+  called ~ref:"V50" ~from:"A" ~to_:"B" "V50";
+  called ~from:"A" ~to_:"B" "A – B";
+  called ~from:"A" "";
+  check "route name: cut between characters"
+    (S.route_name ~name:(String.concat "" (List.init 150 (fun _ -> "é"))) ()
+    = String.concat "" (List.init 100 (fun _ -> "é")) ^ "…")
+    "";
   let style =
     Osm_render.Label_style.classes.(Osm_render.Label_style.index S.hiking).style
   in
@@ -2234,6 +2273,10 @@ let test_route_sign () =
         && S.total_width style measure t <= S.guess_width style t)
         "")
     [ "white:red_bar"; "#i:=EV6"; text ];
+  check "route sign: the one at a place"
+    (List.map (S.index_at style measure text) [ -100.; -1.; 100. ] = [ 0; 1; 2 ]
+    && S.index_at style measure "white:red_bar" 9. = 0)
+    "";
   check "route sign: shown with its routes"
     (Map_theme.shows_label (true, false) S.cycling
     && (not (Map_theme.shows_label (true, false) S.hiking_major))

@@ -728,9 +728,12 @@ let decode t ~pass i (ch : Map_labels.t) =
           | -1 -> 0.
           | i -> m.extras.icons.(i).icon_px
         in
+        let text, note =
+          if Text_atlas.is_signs s then Route_sign.split l.text else (l.text, "")
+        in
         let raw =
-          if s.uppercase then Js.to_string (Js.string l.text)##toUpperCase
-          else l.text
+          if s.uppercase then Js.to_string (Js.string text)##toUpperCase
+          else text
         in
         let c =
           {
@@ -741,6 +744,7 @@ let decode t ~pass i (ch : Map_labels.t) =
             cls = l.cls;
             text =
               P.label_text ~wrap_chars:s.wrap_chars ~icon ~cls_name:s.name raw;
+            note;
             line;
             width = 0.;
             height = 0.;
@@ -2696,6 +2700,8 @@ type picked = {
   x : float;
   y : float;
   is_poi : bool;
+  routes : Route_sign.route list list;
+  sign : int;
 }
 
 let pick t (cam : Camera.t) (sx, sy) =
@@ -2703,15 +2709,12 @@ let pick t (cam : Camera.t) (sx, sy) =
   let cx = cam.cx and cy = cam.cy in
   let qx = sx -. (cam.width /. 2.) and qy = (cam.height /. 2.) -. sy in
   let best = ref None in
-  let consider it dist2 =
+  let consider it dx dy =
+    let dist2 = (dx *. dx) +. (dy *. dy) in
     let c = it.c in
     if String.length c.text > 0 then begin
       let style = t.styles.(c.cls).name in
-      if
-        not
-          (String.equal style "contour"
-          || Option.is_some (Route_sign.kind style))
-      then begin
+      if not (String.equal style "contour") then begin
         let is_poi = c.icon >. 0. || String.starts_with ~prefix:"poi_" style in
         let tier =
           if is_poi then 0
@@ -2728,7 +2731,18 @@ let pick t (cam : Camera.t) (sx, sy) =
             Some
               ( tier,
                 dist2,
-                { text = c.text; style; x = it.p.x; y = it.p.y; is_poi } )
+                {
+                  text = c.text;
+                  style;
+                  x = it.p.x;
+                  y = it.p.y;
+                  is_poi;
+                  routes = Route_sign.routes c.note;
+                  sign =
+                    (if Text_atlas.is_signs t.styles.(c.cls) then
+                       Text_atlas.sign_at t.atlas ~cls:c.cls c.text dx
+                     else 0);
+                } )
       end
     end
   in
@@ -2753,7 +2767,7 @@ let pick t (cam : Camera.t) (sx, sy) =
         if !hit then
           let ix = (it.p.x -. cx) *. ppu and iy = (it.p.y -. cy) *. ppu in
           let dx = qx -. ix and dy = qy -. iy in
-          consider it ((dx *. dx) +. (dy *. dy))
+          consider it dx dy
       end)
     t.drawn;
   Option.map (fun (_, _, pk) -> pk) !best

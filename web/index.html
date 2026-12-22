@@ -912,6 +912,18 @@
     font: 11px/1.2 ui-monospace, monospace;
     color: var(--ui-muted);
   }
+  .inspect-routes {
+    margin: 0;
+    padding: 4px 0 0;
+    border-top: 1px solid var(--ui-border);
+    list-style: none;
+    font-size: 12px;
+  }
+  .inspect-routes::before {
+    content: "Also along this path";
+    font-size: 11px;
+    color: var(--ui-muted);
+  }
   .inspect-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
   .inspect-actions button {
     border: 1px solid var(--ui-border);

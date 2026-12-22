@@ -68,6 +68,9 @@ type candidate = {
   piece : int;
   cls : int;
   text : string;
+  note : string;
+      (** Not drawn, and of no effect on the placement: the routes of signs
+          ({!Route_sign.split}). *)
   line : bool;
   width : float;  (** Of the text's image, CSS pixels. *)
   height : float;

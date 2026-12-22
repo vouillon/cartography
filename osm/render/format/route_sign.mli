@@ -14,7 +14,11 @@
       number of a cycle route, else black).
 
     So [white:white_upper:red_lower|white:yellow_bar] is the sign of a French GR
-    path beside that of a local walk. *)
+    path beside that of a local walk.
+
+    Then the routes, not drawn: for each sign, a tab and its routes, separated
+    by ['|'], each the {!rank} of its network and its name
+    ([...<TAB>1GR 5 · Sentier du Nord<TAB>3Tour du lac]). *)
 
 type shape =
   | Bar  (** Across the middle. *)
@@ -65,6 +69,8 @@ val network : string option -> network
 val rank : network -> int
 (** From 0, international, to 3. *)
 
+val of_rank : int -> network
+
 val of_osmc : string -> t option
 (** Of an [osmc:symbol] ([waycolour:ground:shape:shape:text:colour], the last
     ones optional; the colour of the way is not used). [None] when it has
@@ -77,11 +83,28 @@ val number : ground -> string -> t option
 val to_string : t -> string
 val of_string : string -> t option
 
-val join : string list -> string
-(** The text of a label, from those of its signs. *)
-
 val signs : string -> t list
 (** Of the text of a label; signs not understood are left out. *)
+
+(** {1 The routes of the signs} *)
+
+type route = { network : network; name : string  (** [""] when it has none. *) }
+
+val route_name :
+  ?name:string -> ?ref:string -> ?from:string -> ?to_:string -> unit -> string
+(** What to call a route, from its tags: its name, after its [ref] unless the
+    name says it; else its [ref], or its ends; else [""]. *)
+
+val label : (string * route) list -> string
+(** The text of a label, from signs ({!to_string}) and a route of each, the most
+    important first: at most {!max_signs} signs, each once with its routes (a
+    few). *)
+
+val split : string -> string * string
+(** The text of a label: what is drawn, and the rest, for {!routes}. *)
+
+val routes : string -> route list list
+(** Of the second part of {!split}: those of each sign. *)
 
 val colour : string -> Map_pack.colour
 (** Of a name (black if not known). *)
@@ -115,6 +138,9 @@ val width : Map_labels.style -> (string -> float) -> t -> float
 
 val total_width : Map_labels.style -> (string -> float) -> string -> float
 (** Of the text of a label. *)
+
+val index_at : Map_labels.style -> (string -> float) -> string -> float -> int
+(** The sign at a place, given from the middle of the signs: the nearest. *)
 
 val least_width : Map_labels.style -> string -> float
 (** A lower bound of {!total_width}, without measuring. *)
