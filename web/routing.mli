@@ -30,6 +30,9 @@ type cells = {
   pending : unit Promise.t Int_tbl.t;
   pending_pages : unit Promise.t Int_tbl.t;
   mutable on_page_load : (int list -> unit) list;
+  mutable loads : int;  (** Pages and chunks loaded so far. *)
+  mutable on_load : (unit -> unit) list;
+      (** Called once, at the next load ({!fetch_some}). *)
   mutable fetched : float;  (** Bytes fetched, root manifest included. *)
   mutable fetches : int;  (** HTTP requests, root manifest excluded. *)
   mutable cell_ms : float;  (** Last customisation: ms. *)
@@ -82,6 +85,16 @@ val fetch_chunks : t -> int list -> unit Promise.t
 
 val fetch_needed : t -> need list -> unit Promise.t
 (** Fetches all needed pages and chunks reported by {!needed}. *)
+
+val fetch_some :
+  t -> need list -> after:float -> unit Promise.t * unit Promise.t
+(** As {!fetch_needed} (the first promise). The second one resolves earlier:
+    [after] milliseconds after the first page or chunk is loaded, whoever asked
+    for it, so that the caller can try again and ask for what comes next while
+    the rest is on its way (asking again for that costs nothing). *)
+
+val loads : t -> int
+(** Pages and chunks loaded so far. *)
 
 val fetch_all : t -> unit Promise.t
 (** Loads every page and every chunk of every group (test hook). *)

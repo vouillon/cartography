@@ -2697,6 +2697,17 @@ cells, with the skeleton T above them. The page fetches by range what a route ne
   metric (`routemode=hybrid`);
 - the cells that unpacking reaches.
 
+What a route needs is only known step by step: each part expanded names the next ones.
+So the page does not wait for a whole round of answers: it loads each answer as it comes
+and tries again at once (`Routing.fetch_some`, `Route_ui.drive`), asking for the next
+parts while the others are on their way. Both ends of a leg are snapped at the same time,
+and a snap asks together for every index page, cell and piece whose boxes contain the
+point (it needs them all). No byte more is fetched. Paris–Nantes by bicycle on the site
+(377.6 km, 16 MB, December 22, 2026; four runs of each, alternating, no offline store):
+9.9 to 16.6 s before, 6.0 to 8.1 s after; by car (6.6 MB, one run) 4.9 s and 3.1 s. The
+line's speed is then the limit, about 2.6 MB/s in this test. For the bicycle route, 9.1 MB
+are the pieces' metrics (`OSMRSEPM`), about half of it weights and half unpacking data.
+
 A geometry chunk shared by two groups is stored once, next to the first part that needs
 it. A later group reads it from there, but gets its own copy of the chunks of its T (so
 that T stays one range) and of chunks under 32 kB (16 kB before the retuning that followed format 6's phase 1: the

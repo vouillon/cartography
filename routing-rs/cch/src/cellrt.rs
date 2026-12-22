@@ -449,6 +449,8 @@ pub struct CellRouter {
     path: Vec<PathEdge>,
     polyline: Vec<f32>,
     snap_cand: Vec<(f64, u32)>,
+    /// Unloaded pages, cells and pieces (0, 1, 2) whose boxes contain the point.
+    snap_around: Vec<(u8, u32)>,
     pts: Vec<[f32; 2]>,
     cust: CustScratch,
     /// Tree nodes visited by the last query.
@@ -519,6 +521,7 @@ impl CellRouter {
             path: Vec::new(),
             polyline: Vec::new(),
             snap_cand: Vec::new(),
+            snap_around: Vec::new(),
             pts: Vec::new(),
             cust: CustScratch::default(),
             visited: 0,
@@ -616,6 +619,7 @@ impl CellRouter {
             + 12 * self.path.capacity()
             + 4 * self.polyline.capacity()
             + 16 * self.snap_cand.capacity()
+            + 8 * self.snap_around.capacity()
             + 8 * self.pts.capacity()
     }
 
@@ -1555,7 +1559,9 @@ impl CellRouter {
 
     /// Snaps `(x, y)` for metric `k` into `slot`. When an unloaded page, cell,
     /// or piece may hold a nearer road, populates [`CellRouter::needed`] and
-    /// returns [`SnapResult::Need`].
+    /// returns [`SnapResult::Need`]: everything whose boxes contain the point (no
+    /// road can rule those out, so asking for them together costs no extra byte), or
+    /// else the nearest one.
     pub fn snap(
         &mut self,
         slot: usize,
@@ -1633,8 +1639,12 @@ impl CellRouter {
         let near = |d2: f64| d2 <= bound * (1.0 + 1e-9) + 1e-12;
         let bit = 1u32 << k;
         let mut need: Option<(f64, u8, u32)> = None;
+        let mut around = core::mem::take(&mut self.snap_around);
+        around.clear();
         let mut consider = |d2: f64, prio: u8, id: u32| {
-            if near(d2)
+            if d2 == 0.0 {
+                around.push((prio, id));
+            } else if near(d2)
                 && need.is_none_or(|(nd, np, nid)| {
                     d2 < nd || (d2 == nd && (prio < np || (prio == np && id < nid)))
                 })
@@ -1704,12 +1714,19 @@ impl CellRouter {
             consider(box_d2(&pi.bbox, x, y), 2, p as u32);
         }
 
-        if let Some((_, prio, id)) = need {
+        if around.is_empty() {
+            around.extend(need.map(|(_, prio, id)| (prio, id)));
+        }
+        let missing = !around.is_empty();
+        for &(prio, id) in &around {
             match prio {
                 0 => self.push_need(NEED_PAGE, id),
                 1 => self.need_cell(id as usize),
                 _ => self.need_piece(id as usize, None),
             }
+        }
+        self.snap_around = around;
+        if missing {
             return Ok(SnapResult::Need);
         }
 

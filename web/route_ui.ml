@@ -280,43 +280,73 @@ let log_entry t status =
 
 (* ---- Snapping and routing, fetching cells as needed (cell packs) ---- *)
 
-(* Runs [step] until it is done; [`Fetch f] fetches what [f] says (a cell, or the
-   skeleton of the profile's group), customises the profile and tries again (unless a
-   newer request came meanwhile). Bounded to avoid looping forever if the runtime keeps
-   asking for cells already loaded. *)
+(* Runs [step] until it is done. [`Fetch items]: these are missing. The step is tried
+   again as soon as some of them are there, the rest still on its way: a long route
+   learns what it needs next from each piece it expands, so waiting for the slowest
+   answer of every round would leave the network idle. Trying again waits twice as long
+   as the last try took, for the page to stay responsive. Stops if a newer request came
+   meanwhile, or if the runtime keeps asking although nothing gets loaded. *)
 let max_drive_steps = 64
+let min_retry_ms = 30.
 
 let drive t gen step k =
-  let rec loop async n =
+  let failure = ref None in
+  let fail e =
+    report_fetch_error e;
+    t.on_change ()
+  in
+  let rec loop async n loads =
+    let t0 = now () in
     match step () with
     | `Done -> k async
     | `Fetch _ when n >= max_drive_steps ->
         Gl.report "routing: exceeded cell fetch limit while resolving route";
         t.status <- -1;
         finish ~notify:async t
-    | `Fetch f ->
+    | `Fetch items ->
+        let after = Float.max min_retry_ms (2. *. (now () -. t0)) in
+        let all, some = Routing.fetch_some t.routing items ~after in
+        (* An answer that fails after [some] is settled is seen at the next one. *)
+        ignore
+          (Promise.catch
+             (fun e ->
+               failure := Some e;
+               Promise.resolve ())
+             all);
         t.pending <- t.pending + 1;
         ignore
-          (f ()
+          (some
           |> Promise.map (fun () ->
               t.pending <- t.pending - 1;
               if gen = t.gen then
-                match customize t t.profile with
-                | () -> loop true (n + 1)
-                | exception Failure msg ->
-                    Gl.report msg;
-                    t.status <- -1;
-                    finish ~notify:true t)
+                match !failure with
+                | Some e -> fail e
+                | None -> (
+                    match customize t t.profile with
+                    | () ->
+                        let l = Routing.loads t.routing in
+                        loop true (if l > loads then 0 else n + 1) l
+                    | exception Failure msg ->
+                        Gl.report msg;
+                        t.status <- -1;
+                        finish ~notify:true t))
           |> Promise.catch (fun e ->
               t.pending <- t.pending - 1;
-              report_fetch_error e;
-              t.on_change ();
+              fail e;
               Promise.resolve ()))
   in
-  loop false 0
+  loop false 0 (Routing.loads t.routing)
 
-let fetch_needed t () =
-  Routing.fetch_needed t.routing (Routing.needed t.routing)
+(* Two of these at the same time. *)
+let drive_both t gen step0 step1 k =
+  let left = ref 2 and async = ref false in
+  let one a =
+    async := !async || a;
+    decr left;
+    if !left = 0 then k !async
+  in
+  drive t gen step0 one;
+  drive t gen step1 one
 
 (* Puts a stop in a slot of the runtime, unless it is there already. *)
 let snap_step t slot (p : stop) () =
@@ -330,7 +360,7 @@ let snap_step t slot (p : stop) () =
           ~y:(p.qy -. t.dy) ~max_dist:Float.infinity
       in
       t.snap_ms <- now () -. t0;
-      if s = 2 then `Fetch (fetch_needed t)
+      if s = 2 then `Fetch (Routing.needed t.routing)
       else begin
         p.tried <- true;
         if s < 0 then Gl.report (Printf.sprintf "routing: rt_snap error %d" s)
@@ -366,7 +396,7 @@ let route_step t (a : stop) (b : stop) () =
     (* The status is that of the whole route: 2 until every leg is there. *)
     let st = Routing.route r ~metric:t.profile in
     t.route_ms <- now () -. t0;
-    if st = 2 then `Fetch (fetch_needed t)
+    if st = 2 then `Fetch (Routing.needed t.routing)
     else begin
       if st < 0 then Gl.report (Printf.sprintf "routing: rt_route error %d" st);
       log_entry t st;
@@ -445,10 +475,9 @@ let update t =
     if i < last t then
       match (t.stops.(i), t.stops.(i + 1)) with
       | Some a, Some b when Option.is_none (leg_of t a b) ->
-          drive t gen (snap_step t 0 a) (fun a0 ->
-              drive t gen (snap_step t 1 b) (fun a1 ->
-                  drive t gen (route_step t a b) (fun a2 ->
-                      go (async || a0 || a1 || a2) (i + 1))))
+          drive_both t gen (snap_step t 0 a) (snap_step t 1 b) (fun a0 ->
+              drive t gen (route_step t a b) (fun a1 ->
+                  go (async || a0 || a1) (i + 1)))
       | Some p, None when not p.tried ->
           drive t gen (snap_step t 0 p) (fun a -> go (async || a) (i + 1))
       | None, Some p when not p.tried ->

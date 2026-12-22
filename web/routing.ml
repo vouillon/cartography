@@ -36,6 +36,9 @@ type cells = {
   pending : unit Promise.t Int_tbl.t;
   pending_pages : unit Promise.t Int_tbl.t;
   mutable on_page_load : (int list -> unit) list;
+  mutable loads : int;  (** Pages and chunks loaded so far. *)
+  mutable on_load : (unit -> unit) list;
+      (** Called once, at the next load ({!fetch_some}). *)
   mutable fetched : float;
   mutable fetches : int;
   mutable cell_ms : float;
@@ -203,6 +206,8 @@ let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t)
             pending = Int_tbl.create 16;
             pending_pages = Int_tbl.create 8;
             on_page_load = [];
+            loads = 0;
+            on_load = [];
             fetched = float len;
             fetches = 0;
             cell_ms = 0.;
@@ -245,6 +250,12 @@ let on_page_load t f =
   | Some c -> c.on_page_load <- f :: c.on_page_load
   | None -> ()
 
+let note_load c =
+  c.loads <- c.loads + 1;
+  let l = c.on_load in
+  c.on_load <- [];
+  List.iter (fun f -> f ()) l
+
 let load_page_buf t pg (buf : Typed_array.arrayBuffer Js.t) ~verified =
   let c = cells_exn t in
   let ptr, len = copy_in t.exports buf in
@@ -272,6 +283,7 @@ let load_page_buf t pg (buf : Typed_array.arrayBuffer Js.t) ~verified =
         | None -> ())
       ids;
   c.page_loaded.(pg) <- true;
+  note_load c;
   ids
 
 let load_chunk t chunk (buf : Typed_array.arrayBuffer Js.t) ~verified =
@@ -291,7 +303,8 @@ let load_chunk t chunk (buf : Typed_array.arrayBuffer Js.t) ~verified =
   make_views t;
   if s <> 0 then
     failwith (Printf.sprintf "routing: chunk %d rejected (%d)" chunk s);
-  c.loaded.(chunk) <- true
+  c.loaded.(chunk) <- true;
+  note_load c
 
 let is_loaded t chunk =
   match t.cells with Some c -> c.loaded.(chunk) | None -> true
@@ -534,6 +547,18 @@ let chunk_key c ch =
   | Some k -> k
   | None -> failwith (Printf.sprintf "routing: chunk %d key not loaded" ch)
 
+(* Whether a chunk can be loaded: the geometry of a piece or a cell comes first. *)
+let geometry_there c ch =
+  let there = Array.for_all (fun g -> not (Int_tbl.mem c.pending g)) in
+  match c.manifest.c_chunks.(ch) with
+  | Some { ck_kind = 1; ck_arg0 = p; _ } ->
+      there c.manifest.c_pieces_arr.(p).p_geom_chunks
+  | Some { ck_kind = 3; ck_arg0 = cell; _ } -> (
+      match c.manifest.c_cells_arr.(cell) with
+      | Some ci -> there ci.cl_geom_chunks
+      | None -> false)
+  | _ -> true
+
 let rec fetch_chunks t chunks =
   let c = cells_exn t in
   let chunks = List.sort_uniq compare chunks in
@@ -582,7 +607,8 @@ let rec fetch_chunks t chunks =
           in
           fst
             (Store.fetch s ~url ~first:(o -. part_base)
-               ~last:(e -. 1. -. part_base) items)
+               ~last:(e -. 1. -. part_base)
+               items)
           |> Promise.then_ (fun (r : Store.fetched) ->
               c.fetched <- c.fetched +. float r.bytes;
               c.fetches <- c.fetches + 1;
@@ -619,6 +645,37 @@ let rec fetch_chunks t chunks =
                  |> Promise.map (fun b -> (ch, b, ver)))
                stored)
     in
+    let count_stored (buf : Typed_array.arrayBuffer Js.t) =
+      c.store_hits <- c.store_hits + 1;
+      c.store_bytes <- c.store_bytes +. float buf##.byteLength
+    in
+    let by_kind =
+      List.sort (fun (a, _, _, _) (b, _, _, _) ->
+          let d = compare (chunk_kind c a) (chunk_kind c b) in
+          if d <> 0 then d else compare a b)
+    in
+    (* What arrived and is not loaded yet. Each answer is loaded as it comes, for
+       {!fetch_some}; what cannot be (its geometry is still on its way, or it is
+       damaged) is left to [load_sorted], once everything is there. *)
+    let waiting = ref [] in
+    let arrived items =
+      waiting :=
+        List.filter
+          (fun (ch, buf, from_store, verified) ->
+            if c.loaded.(ch) then begin
+              Int_tbl.remove c.pending ch;
+              false
+            end
+            else if not (geometry_there c ch) then true
+            else
+              match load_chunk t ch buf ~verified with
+              | () ->
+                  Int_tbl.remove c.pending ch;
+                  if from_store then count_stored buf;
+                  false
+              | exception Failure _ -> true)
+          (by_kind (items @ !waiting))
+    in
     let rec load_sorted sorted =
       let retry = ref [] in
       let deferred = ref [] in
@@ -639,9 +696,7 @@ let rec fetch_chunks t chunks =
                 end
               else
                 match load_chunk t ch buf ~verified with
-                | () ->
-                    c.store_hits <- c.store_hits + 1;
-                    c.store_bytes <- c.store_bytes +. float buf##.byteLength
+                | () -> count_stored buf
                 | exception Failure msg ->
                     Console.console##warn
                       (Js.string
@@ -666,7 +721,13 @@ let rec fetch_chunks t chunks =
                 if List.is_empty rest then Promise.resolve ()
                 else load_sorted rest)
     in
-    let p =
+    let from_net =
+      Promise.all
+        (List.map
+           (fun run -> fetch_run run |> Promise.map arrived)
+           (runs ~parts ~gap ~range (List.sort compare net)))
+    in
+    let from_store =
       from_store
       |> Promise.then_ (fun hits ->
           let found =
@@ -674,23 +735,21 @@ let rec fetch_chunks t chunks =
               (fun (ch, b, ver) -> Option.map (fun b -> (ch, b, true, ver)) b)
               hits
           in
+          arrived found;
           let missed =
             List.filter_map
               (fun (ch, b, _) -> if Option.is_none b then Some ch else None)
               hits
           in
           Promise.all
-            (List.map fetch_run
-               (runs ~parts ~gap ~range (List.sort compare (net @ missed))))
-          |> Promise.map (fun l -> found @ List.concat l))
-      |> Promise.then_ (fun l -> Promise.all waits |> Promise.map (fun _ -> l))
-      |> Promise.then_ (fun bufs ->
-          load_sorted
-            (List.sort
-               (fun (a, _, _, _) (b, _, _, _) ->
-                 let d = compare (chunk_kind c a) (chunk_kind c b) in
-                 if d <> 0 then d else compare a b)
-               bufs))
+            (List.map
+               (fun run -> fetch_run run |> Promise.map arrived)
+               (runs ~parts ~gap ~range (List.sort compare missed))))
+    in
+    let p =
+      Promise.all [ from_store; from_net ]
+      |> Promise.then_ (fun _ -> Promise.all waits)
+      |> Promise.then_ (fun _ -> load_sorted (by_kind !waiting))
     in
     List.iter (fun ch -> Int_tbl.replace c.pending ch p) todo;
     ignore
@@ -725,6 +784,23 @@ let fetch_needed t items =
     if List.is_empty chunks then Promise.resolve () else fetch_chunks t chunks
   in
   Promise.all [ p_pages; p_chunks ] |> Promise.map ignore
+
+let fetch_some t items ~after =
+  let c = cells_exn t in
+  let progress =
+    Promise.make (fun ~resolve ~reject:_ ->
+        c.on_load <-
+          (fun () ->
+            ignore
+              (Dom_html.window##setTimeout
+                 (Js.wrap_callback (fun () -> resolve ()))
+                 (Js.float after)))
+          :: c.on_load)
+  in
+  let all = fetch_needed t items in
+  (all, Promise.race [ all; progress ])
+
+let loads t = match t.cells with Some c -> c.loads | None -> 0
 
 let fetch_all t =
   let c = cells_exn t in
