@@ -1057,14 +1057,52 @@ let parse_saved_regions (d : Js.Unsafe.any) : saved_region list =
   end;
   List.rev !out
 
+(* Without accents, case or punctuation, a space before each word. *)
+let fold s =
+  Js.to_string
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.js_expr
+          {|(function (s) {
+              s = s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+                .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+              return s && ' ' + s; })|})
+       [| inj (Js.string s) |])
+
+(* Whether a word of [name] starts with [text]. *)
+let has_word name text =
+  let n = String.length name and k = String.length text in
+  let rec at i =
+    i + k <= n && (String.equal (String.sub name i k) text || at (i + 1))
+  in
+  at 0
+
+let intro_key = "osm-ng:offline-intro"
+
+let intro_dismissed () =
+  Js.to_bool
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.js_expr
+          "(function (k) { try { return localStorage.getItem(k) === '0'; } \
+           catch (e) { return false; } })")
+       [| inj (Js.string intro_key) |])
+
+let dismiss_intro () =
+  ignore
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.js_expr
+          "(function (k) { try { localStorage.setItem(k, '0'); } catch (e) {} \
+           })")
+       [| inj (Js.string intro_key) |]
+      : Js.Unsafe.any)
+
 let svg_download =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>|}
 
 let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
     ~map_url ~data_url pages ~routing ~dem () =
   match !store with
-  | None -> (ignore, ignore)
-  | Some store ->
+  | None -> (ignore, ignore, fun () -> "")
+  | Some store -> (
       let m = Map_pages.manifest pages in
       let index_url =
         Filename.concat (Filename.dirname map_url) m.paging.index
@@ -1196,6 +1234,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
         Region_overlay.update overlay cam
       in
       let total_bytes = ref 0. and pinned_bytes = ref 0. in
+      let stats_known = ref false in
       let active_dl : (string * string * (unit -> unit)) option ref =
         ref None
       in
@@ -1211,8 +1250,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
       cta_cancel##.id := Js.string "region-cta-cancel";
       cta_cancel##.textContent := Js.some (Js.string "×");
       cta_cancel##.title := Js.string "Cancel download";
-      cta_cancel##setAttribute (Js.string "aria-label")
-        (Js.string "Cancel download");
+      cta_cancel##setAttribute (Js.string "aria-label") (Js.string "Close");
       Dom.appendChild cta cta_btn;
       Dom.appendChild cta cta_cancel;
       Dom.appendChild document##.body cta;
@@ -1246,36 +1284,69 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
       Dom.appendChild drawer head;
       Dom.appendChild drawer storage_bar;
       Dom.appendChild drawer body;
+      (* What is in view, what is downloaded, and a search for the rest: there may be
+         thousands of regions. The field stays as the rest is redrawn. *)
+      let part () =
+        let d = Dom_html.createDiv document in
+        Dom.appendChild body d;
+        d
+      in
+      let here_box = part () in
+      let saved_box = part () in
+      let filter_title = part () in
+      filter_title##.className := Js.string "drawer-section";
+      filter_title##.textContent := Js.some (Js.string "Elsewhere");
+      let filter = Dom_html.createInput ~_type:(Js.string "search") document in
+      filter##.id := Js.string "region-filter";
+      filter##setAttribute (Js.string "placeholder")
+        (Js.string "Search a region…");
+      filter##setAttribute (Js.string "aria-label")
+        (Js.string "Search a region");
+      filter##setAttribute (Js.string "autocomplete") (Js.string "off");
+      Dom.appendChild body filter;
+      let found_box = part () in
       Dom.appendChild document##.body backdrop;
       Dom.appendChild document##.body drawer;
 
-      let suggested_region () =
+      (* The regions at the middle of the view. *)
+      let covering () =
         let cx = cam.cx and cy = cam.cy in
-        let covering =
-          List.filter
-            (fun r ->
-              let x0, y0, x1, y1 = r.frame_box in
-              cx >=. x0 && cx <=. x1 && cy >=. y0 && cy <=. y1
-              && point_in_rings cx cy r.rings)
-            !catalog
-        in
-        match covering with
-        | [] -> None
-        | _ ->
-            (* If any covering region (either this department or its enclosing
+        List.filter
+          (fun r ->
+            let x0, y0, x1, y1 = r.frame_box in
+            cx >=. x0 && cx <=. x1 && cy >=. y0 && cy <=. y1
+            && point_in_rings cx cy r.rings)
+          !catalog
+      in
+      let is_saved r = String_tbl.mem saved_names r.name in
+      (* The size that suits the zoom first. *)
+      let by_zoom l =
+        let want_fine = cam.zoom >=. 10.5 in
+        List.sort
+          (fun a b ->
+            if want_fine then Int.compare b.level a.level
+            else Int.compare a.level b.level)
+          l
+      in
+      (* The suggestion at the top of the map only introduces the feature: a few seconds
+         a visit, until something is downloaded or it is dismissed. The menu has it
+         always. *)
+      let intro = ref (if intro_dismissed () then `Over else `Waiting) in
+      let suggested_region () =
+        if (not !stats_known) || !intro == `Over || not (List.is_empty !saved)
+        then None
+        else
+          match covering () with
+          | [] -> None
+          | covering ->
+              (* If any covering region (either this department or its enclosing
                parent region, e.g. Île-de-France) is already saved, hide CTA. *)
-            if List.exists (fun r -> String_tbl.mem saved_names r.name) covering
-            then None
-            else
-              let want_fine = cam.zoom >=. 10.5 in
-              let by_level =
-                List.sort
-                  (fun a b ->
-                    if want_fine then Int.compare b.level a.level
-                    else Int.compare a.level b.level)
+              if
+                List.exists
+                  (fun r -> String_tbl.mem saved_names r.name)
                   covering
-              in
-              List.nth_opt by_level 0
+              then None
+              else List.nth_opt (by_zoom covering) 0
       in
 
       let current_target : named_region option ref = ref None in
@@ -1291,7 +1362,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
               let sp = Dom_html.createSpan document in
               sp##.textContent := Js.some (Js.string status);
               Dom.appendChild cta_btn sp;
-              cta_cancel##.style##.display := Js.string ""
+              cta_cancel##.title := Js.string "Cancel download"
             end
         | None -> (
             match suggested_region () with
@@ -1303,6 +1374,15 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                 end
             | Some r ->
                 current_target := Some r;
+                if !intro == `Waiting then begin
+                  intro := `Shown;
+                  ignore
+                    (Dom_html.window##setTimeout
+                       (Js.wrap_callback (fun () ->
+                            intro := `Over;
+                            refresh_cta ()))
+                       (Js.float 12_000.))
+                end;
                 let key = "sug:" ^ r.name in
                 if not (String.equal key !last_cta_key) then begin
                   last_cta_key := key;
@@ -1311,7 +1391,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                   let sp = Dom_html.createSpan document in
                   sp##.textContent := Js.some (Js.string ("Download " ^ r.name));
                   Dom.appendChild cta_btn sp;
-                  cta_cancel##.style##.display := Js.string "none"
+                  cta_cancel##.title := Js.string "Do not suggest again"
                 end)
       and refresh_drawer () =
         if !drawer_open then begin
@@ -1322,13 +1402,14 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                  (Printf.sprintf "Saved: %.1f MB · Cache: %.1f MB"
                     (mb !pinned_bytes) (mb cache_b)));
           clear_btn##.disabled := Js.bool (cache_b <. 1024.);
-          body##.innerHTML := Js.string "";
-          (* Saved regions section *)
+          here_box##.innerHTML := Js.string "";
+          saved_box##.innerHTML := Js.string "";
+          found_box##.innerHTML := Js.string "";
           if not (List.is_empty !saved) then begin
             let st = Dom_html.createDiv document in
             st##.className := Js.string "drawer-section";
             st##.textContent := Js.some (Js.string "Downloaded");
-            Dom.appendChild body st;
+            Dom.appendChild saved_box st;
             List.iter
               (fun (sr : saved_region) ->
                 let row = Dom_html.createDiv document in
@@ -1364,71 +1445,97 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                 Dom.appendChild acts del_b;
                 Dom.appendChild row info;
                 Dom.appendChild row acts;
-                Dom.appendChild body row)
+                Dom.appendChild saved_box row)
               !saved
           end;
-          (* Available named regions section *)
-          if not (List.is_empty !catalog) then begin
+          let has_catalog = not (List.is_empty !catalog) in
+          show filter_title has_catalog;
+          show filter has_catalog;
+          let note box text =
+            let e = Dom_html.createDiv document in
+            e##.className := Js.string "drawer-empty";
+            e##.textContent := Js.some (Js.string text);
+            Dom.appendChild box e
+          in
+          if has_catalog then begin
             let st = Dom_html.createDiv document in
             st##.className := Js.string "drawer-section";
-            st##.textContent := Js.some (Js.string "Available regions");
-            Dom.appendChild body st;
-            List.iter
-              (fun (r : named_region) ->
-                let row = Dom_html.createDiv document in
-                row##.className := Js.string "region-row";
-                let info = Dom_html.createDiv document in
-                info##.className := Js.string "region-info";
-                let nm = Dom_html.createDiv document in
-                nm##.className := Js.string "region-name";
-                nm##.textContent := Js.some (Js.string r.name);
-                let sub = Dom_html.createDiv document in
-                sub##.className := Js.string "region-sub";
-                let kind =
-                  match r.level with
-                  | 2 -> "Country"
-                  | 4 -> "Region"
-                  | 6 -> "Department"
-                  | l -> Printf.sprintf "Level %d" l
-                in
-                sub##.textContent := Js.some (Js.string kind);
-                Dom.appendChild info nm;
-                Dom.appendChild info sub;
-                let acts = Dom_html.createDiv document in
-                acts##.className := Js.string "region-actions";
-                (match !active_dl with
-                | Some (aname, astatus, abort) when String.equal aname r.name ->
-                    let prog = Dom_html.createSpan document in
-                    prog##.className := Js.string "region-progress";
-                    prog##.textContent := Js.some (Js.string astatus);
-                    let cb = button "Cancel" in
-                    on cb abort;
-                    Dom.appendChild acts prog;
-                    Dom.appendChild acts cb
-                | _ when String_tbl.mem saved_names r.name ->
-                    let badge = Dom_html.createSpan document in
-                    badge##.className := Js.string "region-saved";
-                    badge##.textContent := Js.some (Js.string "Saved ✓");
-                    Dom.appendChild acts badge
-                | _ ->
-                    let db = button "Download" in
-                    db##.className := Js.string "primary";
-                    db##.disabled := Js.bool (Option.is_some !active_dl);
-                    on db (fun () -> start_region_download r);
-                    Dom.appendChild acts db);
-                Dom.appendChild row info;
-                Dom.appendChild row acts;
-                Dom.appendChild body row)
-              !catalog
+            st##.textContent := Js.some (Js.string "In view");
+            Dom.appendChild here_box st;
+            (match by_zoom (covering ()) with
+            | [] ->
+                note here_box
+                  "Nothing to download here. Move the map to the area you \
+                   want, or search for it below."
+            | l ->
+                List.iter
+                  (fun r ->
+                    (* A region comes with those inside it. *)
+                    let saved =
+                      List.exists (fun o -> o.level <= r.level && is_saved o) l
+                    in
+                    region_row here_box ~saved r)
+                  l);
+            let text = fold (Js.to_string filter##.value) in
+            if not (String.equal text "") then
+              match
+                List.filter (fun r -> has_word (fold r.name) text) !catalog
+              with
+              | [] -> note found_box "No region of this name."
+              | l ->
+                  List.iteri
+                    (fun i r ->
+                      if i < 8 then region_row found_box ~saved:(is_saved r) r)
+                    l
           end
-          else if List.is_empty !saved then begin
-            let empty = Dom_html.createDiv document in
-            empty##.className := Js.string "drawer-empty";
-            empty##.textContent :=
-              Js.some (Js.string "No named regions available for this map.");
-            Dom.appendChild body empty
-          end
+          else if List.is_empty !saved then
+            note here_box "No named regions available for this map."
         end
+      and region_row box ~saved (r : named_region) =
+        let row = Dom_html.createDiv document in
+        row##.className := Js.string "region-row";
+        let info = Dom_html.createDiv document in
+        info##.className := Js.string "region-info";
+        let nm = Dom_html.createDiv document in
+        nm##.className := Js.string "region-name";
+        nm##.textContent := Js.some (Js.string r.name);
+        let sub = Dom_html.createDiv document in
+        sub##.className := Js.string "region-sub";
+        let kind =
+          match r.level with
+          | 2 -> "Country"
+          | 4 -> "Region"
+          | 6 -> "Department"
+          | l -> Printf.sprintf "Level %d" l
+        in
+        sub##.textContent := Js.some (Js.string kind);
+        Dom.appendChild info nm;
+        Dom.appendChild info sub;
+        let acts = Dom_html.createDiv document in
+        acts##.className := Js.string "region-actions";
+        (match !active_dl with
+        | Some (aname, astatus, abort) when String.equal aname r.name ->
+            let prog = Dom_html.createSpan document in
+            prog##.className := Js.string "region-progress";
+            prog##.textContent := Js.some (Js.string astatus);
+            let cb = button "Cancel" in
+            on cb abort;
+            Dom.appendChild acts prog;
+            Dom.appendChild acts cb
+        | _ when saved ->
+            let badge = Dom_html.createSpan document in
+            badge##.className := Js.string "region-saved";
+            badge##.textContent := Js.some (Js.string "Saved ✓");
+            Dom.appendChild acts badge
+        | _ ->
+            let db = button "Download" in
+            db##.className := Js.string "primary";
+            db##.disabled := Js.bool (Option.is_some !active_dl);
+            on db (fun () -> start_region_download r);
+            Dom.appendChild acts db);
+        Dom.appendChild row info;
+        Dom.appendChild row acts;
+        Dom.appendChild box row
       and sync_stats () =
         Store.stats store
         |> Promise.map (fun d ->
@@ -1438,6 +1545,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
             pinned_bytes :=
               Js.float_of_number
                 (Js.Unsafe.coerce (Js.Unsafe.get d (Js.string "pinnedBytes")));
+            stats_known := true;
             let rs = parse_saved_regions d in
             saved := rs;
             String_tbl.reset saved_names;
@@ -1496,19 +1604,33 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
                 Promise.resolve ()))
         end
       and set_drawer v =
+        if v then filter##.value := Js.string "";
         drawer_open := v;
+        Back.set "offline" v (fun () -> set_drawer false);
         backdrop##.className := Js.string (if v then "open" else "");
         drawer##.className := Js.string (if v then "open" else "");
         if v then ignore (sync_stats () : unit Promise.t)
       in
 
+      ignore
+        (Dom_html.addEventListener filter Dom_html.Event.input
+           (Dom_html.handler (fun _ ->
+                refresh_drawer ();
+                Js._true))
+           Js._false);
       on cta_btn (fun () ->
           match (!active_dl, !current_target) with
           | None, Some r -> start_region_download r
           | Some _, _ -> set_drawer true
           | None, None -> ());
       on cta_cancel (fun () ->
-          match !active_dl with Some (_, _, abort) -> abort () | None -> ());
+          match !active_dl with
+          | Some (_, _, abort) -> abort ()
+          | None ->
+              intro := `Over;
+              dismiss_intro ();
+              refresh_cta ();
+              on_toast "Offline maps are in the menu");
       on hclose (fun () -> set_drawer false);
       ignore
         (Dom_html.addEventListener backdrop Dom_html.Event.click
@@ -1624,4 +1746,13 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore) ~cam
       ( (fun () ->
           refresh_cta ();
           Region_overlay.update overlay cam),
-        fun () -> set_drawer (not !drawer_open) )
+        (fun () -> set_drawer (not !drawer_open)),
+        fun () ->
+          match !active_dl with
+          | Some (_, status, _) -> status
+          | None -> (
+              let l = covering () in
+              match (List.find_opt is_saved l, by_zoom l) with
+              | Some r, _ -> r.name ^ ": downloaded"
+              | None, r :: _ -> r.name ^ ": not downloaded"
+              | None, [] -> "") ))

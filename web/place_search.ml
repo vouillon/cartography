@@ -129,8 +129,9 @@ let select t i =
       (Js.string (Printf.sprintf "search-row-%d" i))
   else t.input##removeAttribute (Js.string "aria-activedescendant")
 
-let set_open t v =
+let rec set_open t v =
   t.is_open <- v;
+  Back.set "search" v (fun () -> set_open t false);
   t.root##.className := Js.string (if v then "open" else "");
   t.input##setAttribute
     (Js.string "aria-expanded")

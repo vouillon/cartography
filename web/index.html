@@ -155,7 +155,7 @@
     border-radius: 8px;
     background: transparent;
     color: var(--ui-muted);
-    font: 500 12px/1.1 inherit;
+    font: 500 12px/1.1 ui-sans-serif, system-ui, sans-serif;
     cursor: pointer;
     white-space: nowrap;
     transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
@@ -400,7 +400,7 @@
     color: var(--ui-text);
     padding: 5px 10px;
     border-radius: 7px;
-    font: 500 12px/1.2 inherit;
+    font: 500 12px/1.2 ui-sans-serif, system-ui, sans-serif;
     cursor: pointer;
   }
   .route-actions button:hover { background: var(--ui-border); }
@@ -711,10 +711,11 @@
   #region-cta-btn:hover { background: var(--ui-border); }
   #region-cta-btn svg { width: 16px; height: 16px; color: var(--ui-accent); flex: none; }
   #region-cta.downloading { background: var(--ui-accent); color: #fff; }
+  #region-cta.downloading #region-cta-cancel { border-left-color: rgba(255, 255, 255, 0.25); }
   #region-cta.downloading #region-cta-btn:hover { background: rgba(255,255,255,0.12); }
   #region-cta-cancel {
     border: none;
-    border-left: 1px solid rgba(255, 255, 255, 0.25);
+    border-left: 1px solid var(--ui-border);
     background: transparent;
     color: inherit;
     padding: 8px 12px 8px 10px;
@@ -781,7 +782,7 @@
     color: var(--ui-text);
     padding: 4px 9px;
     border-radius: 6px;
-    font: 500 12px/1.2 inherit;
+    font: 500 12px/1.2 ui-sans-serif, system-ui, sans-serif;
     cursor: pointer;
   }
   .drawer-storage button:disabled { opacity: 0.45; cursor: default; }
@@ -819,7 +820,7 @@
     color: var(--ui-text);
     padding: 5px 10px;
     border-radius: 7px;
-    font: 500 12px/1.2 inherit;
+    font: 500 12px/1.2 ui-sans-serif, system-ui, sans-serif;
     cursor: pointer;
   }
   .region-actions button:hover { background: var(--ui-border); }
@@ -877,8 +878,40 @@
     text-align: left;
     cursor: pointer;
   }
+  .menu-item > span { display: flex; flex-direction: column; gap: 2px; }
+  .menu-note { font-size: 12px; font-weight: 400; color: var(--ui-muted); }
+  .menu-note:empty { display: none; }
   .menu-item:hover { background: var(--ui-border); }
   .menu-item svg { width: 20px; height: 20px; flex: none; color: var(--ui-muted); }
+  #region-filter {
+    border: 1px solid var(--ui-border);
+    border-radius: 8px;
+    padding: 9px 12px;
+    background: transparent;
+    color: inherit;
+    /* 16px: iOS zooms the page in on a smaller input. */
+    font: 16px ui-sans-serif, system-ui, sans-serif;
+  }
+  /* For fingers: what can be pressed is 44px, or near it, whatever is drawn. */
+  .drawer-close, .route-close, .inspect-close {
+    position: relative;
+  }
+  .drawer-close::after, .route-close::after, .inspect-close::after, .notice-close::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+  }
+  .notice-close { position: relative; }
+  .inspect-close { font-size: 22px; }
+  @media (pointer: coarse) {
+    .route-slot-action { width: 32px; height: 32px; }
+    .inspect-actions button, .route-actions button, .region-actions button { min-height: 38px; padding-left: 12px; padding-right: 12px; }
+    .drawer .trace-toggle { padding: 12px 6px; }
+  }
   /* Settings and credits */
   #text-sizes { display: flex; border: 1px solid var(--ui-border); border-radius: 8px; overflow: hidden; }
   #text-sizes button {

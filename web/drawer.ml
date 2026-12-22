@@ -19,15 +19,17 @@ let set_open t v =
   t.backdrop##.className := cls "drawer-backdrop";
   t.root##.className := cls "drawer"
 
-let show t =
-  set_open t true;
-  t.close_btn##focus
-
 let close t =
   if t.is_open then begin
     set_open t false;
+    Back.set (Js.to_string t.root##.id) false ignore;
     t.on_close ()
   end
+
+let show t =
+  set_open t true;
+  Back.set (Js.to_string t.root##.id) true (fun () -> close t);
+  t.close_btn##focus
 
 let create ?(on_close = ignore) ~id ~title () =
   let div cls =

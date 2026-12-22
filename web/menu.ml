@@ -4,6 +4,7 @@ type t = {
   button : Dom_html.buttonElement Js.t;
   list : Dom_html.divElement Js.t;
   mutable is_open : bool;
+  mutable on_open : unit -> unit;
 }
 
 let document = Dom_html.document
@@ -11,8 +12,10 @@ let document = Dom_html.document
 let icon =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6.5h16M4 12h16M4 17.5h16"/></svg>|}
 
-let set_open t v =
+let rec set_open t v =
+  if v && not t.is_open then t.on_open ();
   t.is_open <- v;
+  Back.set "menu" v (fun () -> set_open t false);
   t.list##.className := Js.string (if v then "open" else "");
   t.button##setAttribute
     (Js.string "aria-expanded")
@@ -23,9 +26,14 @@ let item t ~id ~icon ~label f =
   b##.id := Js.string id;
   b##.className := Js.string "menu-item";
   b##.innerHTML := Js.string icon;
+  let texts = Dom_html.createSpan document in
   let text = Dom_html.createSpan document in
   text##.textContent := Js.some (Js.string label);
-  Dom.appendChild b text;
+  let note = Dom_html.createSpan document in
+  note##.className := Js.string "menu-note";
+  Dom.appendChild texts text;
+  Dom.appendChild texts note;
+  Dom.appendChild b texts;
   b##.onclick :=
     Dom_html.handler (fun _ ->
         set_open t false;
@@ -33,6 +41,13 @@ let item t ~id ~icon ~label f =
         Js._false);
   Dom.appendChild t.list b;
   b
+
+let set_note (b : Dom_html.buttonElement Js.t) text =
+  Js.Opt.iter
+    (b##querySelector (Js.string ".menu-note"))
+    (fun e -> e##.textContent := Js.some (Js.string text))
+
+let on_open t f = t.on_open <- f
 
 let create () =
   let root = Dom_html.createDiv document in
@@ -45,7 +60,7 @@ let create () =
   button##setAttribute (Js.string "aria-label") (Js.string "Menu");
   let list = Dom_html.createDiv document in
   list##.id := Js.string "menu-list";
-  let t = { button; list; is_open = false } in
+  let t = { button; list; is_open = false; on_open = ignore } in
   set_open t false;
   Dom.appendChild root button;
   Dom.appendChild root list;

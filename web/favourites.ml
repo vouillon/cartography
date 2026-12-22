@@ -114,12 +114,13 @@ let button label f =
         Js._false);
   b
 
-let set_drawer_class t =
+let rec set_drawer_class t =
   let c = Js.string (if t.drawer_open then "open" else "") in
+  Back.set "favourites" t.drawer_open (fun () -> close t);
   t.backdrop##.className := c;
   t.drawer##.className := c
 
-let close t =
+and close t =
   t.drawer_open <- false;
   set_drawer_class t
 
@@ -175,7 +176,9 @@ and fill t =
   in
   if is_empty t then begin
     let e = div "drawer-empty" in
-    e##.textContent := Js.some (Js.string "No favourite places yet.");
+    e##.textContent :=
+      Js.some
+        (Js.string "No favourite places yet. Tap a place on the map, then Save.");
     Dom.appendChild t.body e
   end
   else

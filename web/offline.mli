@@ -100,13 +100,15 @@ val install_regions :
   routing:(unit -> Routing.t option) ->
   dem:Dem_stack.t option Promise.t option ->
   unit ->
-  (unit -> unit) * (unit -> unit)
+  (unit -> unit) * (unit -> unit) * (unit -> string)
 (** Installs the offline regions system: loads [<stem>.regions.json] if present,
-    installs the context-aware floating "Download <Region>" button (hidden once
-    that region or an enclosing region is saved) and the dedicated Offline Maps
-    & cache drawer, keeps the hidden [#offline] panel and test hooks
-    ([__map.regionPlan()], [__map.downloadRegion(name)], [__map.regions()]).
-    Returns [(update_cta, toggle_drawer)] where [update_cta ()] refreshes the
+    installs the floating "Download <Region>" button (a few seconds a visit,
+    until a region is downloaded or the button dismissed; then for the progress
+    of downloads) and the dedicated Offline Maps & cache drawer, keeps the
+    hidden [#offline] panel and test hooks ([__map.regionPlan()],
+    [__map.downloadRegion(name)], [__map.regions()]). Returns
+    [(update_cta, toggle_drawer, here)] where [update_cta ()] refreshes the
     floating region button and the outlines of the downloaded regions
     ({!Region_overlay}) for the current camera and [toggle_drawer ()] opens or
-    closes the Offline Maps drawer. *)
+    closes the Offline Maps drawer; [here ()] says what the region in view is
+    and whether it is downloaded. *)

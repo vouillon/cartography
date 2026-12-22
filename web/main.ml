@@ -66,6 +66,8 @@ type app = {
   mutable offline_btn : Dom_html.buttonElement Js.t option;
   mutable update_offline_cta : unit -> unit;
   mutable toggle_offline : unit -> unit;
+  mutable offline_here : unit -> string;
+      (** The region in view, and whether it is downloaded. *)
   mutable map_shown : unit -> unit;
   mutable update_ready : string -> unit;
       (** A reload would bring a new version, of what the message says. *)
@@ -1076,6 +1078,7 @@ let install_panel app r =
 
   let sync () =
     if !panel_open then Option.iter Track.close app.track;
+    Back.set "route" !panel_open app.close_route;
     let cur_prof = Route_ui.profile r in
     select##.value := Js.string (string_of_int cur_prof);
     Array.iter
@@ -1533,7 +1536,10 @@ let install_panel app r =
               | None -> None
               | Some ll -> (
                   match Label_layer.pick ll app.cam screen_p with
-                  | Some pk when String.length pk.text > 0 ->
+                  (* The text of a sign is a code. *)
+                  | Some pk
+                    when String.length pk.text > 0
+                         && Option.is_none (Route_sign.kind pk.style) ->
                       Some
                         (String.map (function '\n' -> ' ' | c -> c) pk.text)
                   | _ -> None)
@@ -2435,12 +2441,7 @@ let make_saver ~enabled app =
                Js.Unsafe.inject (Js.string v);
              |]);
         let hash = Printf.sprintf "#view=%.5f,%.5f,%.2f" lon lat zoom in
-        ignore
-          (Js.Unsafe.fun_call
-             (Js.Unsafe.js_expr
-                "(function(h){ try { history.replaceState(null, '', \
-                 location.pathname + location.search + h); } catch(e){} })")
-             [| Js.Unsafe.inject (Js.string hash) |])
+        Back.replace_hash hash
       end
     in
     fun () ->
@@ -2632,6 +2633,7 @@ let install_inspect app ~toast =
   app.update_pin <- update_pin;
   let close () =
     current := None;
+    Back.set "place" false ignore;
     update_pin ();
     sheet##.className := Js.string ""
   in
@@ -2815,6 +2817,7 @@ let install_inspect app ~toast =
       Js.some (Js.string (format_coords_elev lat lon fx fy));
     sync_route_buttons ();
     sheet##.className := Js.string "open";
+    Back.set "place" true (fun () -> app.close_inspect ());
     sync_favourite ();
     update_pin ()
   in
@@ -3089,11 +3092,16 @@ let install_menu app =
         (item "btn-gpx" svg_gpx "GPX traces" (fun () -> Track.open_list t)
           : Dom_html.buttonElement Js.t))
     app.track;
+  ignore
+    (item "btn-favourites" svg_star "Favourite places" (fun () ->
+         Favourites.toggle_drawer app.favourites)
+      : Dom_html.buttonElement Js.t);
   (* Shown when the offline store is there. *)
   let offline =
     item "btn-offline" svg_offline "Offline maps" (fun () ->
         app.toggle_offline ())
   in
+  Menu.on_open menu (fun () -> Menu.set_note offline (app.offline_here ()));
   offline##.style##.display := Js.string "none";
   app.offline_btn <- Some offline;
   drawer "btn-settings" svg_settings "Settings" (install_settings app);
@@ -3362,8 +3370,9 @@ let install_controls app =
     (Js.string "Layers & map style");
   layers_btn##setAttribute (Js.string "aria-expanded") (Js.string "false");
   let is_open = ref false in
-  let set_open v =
+  let rec set_open v =
     is_open := v;
+    Back.set "layers" v (fun () -> set_open false);
     pop##.className := Js.string (if v then "open" else "");
     (* Level with its button, or lower where its top would leave the screen. *)
     pop##.style##.bottom := Js.string "0px";
@@ -3404,28 +3413,6 @@ let install_controls app =
   Dom.appendChild wrap pop;
   Dom.appendChild wrap layers_btn;
   Dom.appendChild bar wrap;
-  (* Favourite places (shown once there is one). *)
-  let fav_btn = Dom_html.createButton document in
-  fav_btn##.id := Js.string "btn-favourites";
-  fav_btn##.className := Js.string "map-btn";
-  fav_btn##.innerHTML := Js.string svg_star;
-  fav_btn##.title := Js.string "Favourite places";
-  fav_btn##setAttribute (Js.string "aria-label") (Js.string "Favourite places");
-  fav_btn##.onclick :=
-    Dom_html.handler (fun _ ->
-        Favourites.toggle_drawer app.favourites;
-        Js._false);
-  let sync () =
-    fav_btn##.style##.display
-    := Js.string (if Favourites.is_empty app.favourites then "none" else "")
-  in
-  sync ();
-  let sync_card = app.favourites_changed in
-  app.favourites_changed <-
-    (fun () ->
-      sync ();
-      sync_card ());
-  Dom.appendChild bar fav_btn;
   (* Recenter / current location button. *)
   let loc_btn = Dom_html.createButton document in
   loc_btn##.id := Js.string "btn-locate";
@@ -3612,6 +3599,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       offline_btn = None;
       update_offline_cta = ignore;
       toggle_offline = ignore;
+      offline_here = (fun () -> "");
       map_shown = ignore;
       update_ready = Notice.show;
       route_btn = None;
@@ -3641,6 +3629,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
     }
   in
   app_ref := Some app;
+  Back.init ();
   let persist_enabled = persists () in
   app.schedule_save <- make_saver ~enabled:persist_enabled app;
   app.update_scale <- install_meta app;
@@ -3705,12 +3694,14 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
     (Dom_html.addEventListener window
        (Dom_html.Event.make "hashchange")
        (Dom_html.handler (fun _ ->
-            Option.iter
-              (fun (lon, lat, zoom) -> set_view app ~lon ~lat ~zoom)
-              (hash_view ());
-            app.close_inspect ();
-            open_hash_pin app;
-            request app;
+            if Back.moved () then begin
+              Option.iter
+                (fun (lon, lat, zoom) -> set_view app ~lon ~lat ~zoom)
+                (hash_view ());
+              app.close_inspect ();
+              open_hash_pin app;
+              request app
+            end;
             Js._true))
        Js._false);
   install_input app;
@@ -4153,7 +4144,7 @@ let start_map hud url buf ~fetch_ms ~routing =
   app := Some a;
   (* M8: the manifest's chunks for the offline store, named regions CTA and drawer. *)
   Offline.register_map ~url pages;
-  let update_cta, toggle_drawer =
+  let update_cta, toggle_drawer, here =
     Offline.install_regions ~on_toast:a.toast
       ~on_focus:(fun box ->
         if Array.length box = 4 then begin
@@ -4176,6 +4167,7 @@ let start_map hud url buf ~fetch_ms ~routing =
   in
   a.update_offline_cta <- update_cta;
   a.toggle_offline <- toggle_drawer;
+  a.offline_here <- here;
   (match (!Offline.store, a.offline_btn) with
   | Some _, Some btn -> btn##.style##.display := Js.string ""
   | _ -> ());

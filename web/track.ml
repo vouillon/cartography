@@ -291,8 +291,9 @@ let refresh t =
       set_text t.info (String.concat " · " (summary l @ climb)))
     t.current
 
-let set_open t v =
+let rec set_open t v =
   t.is_open <- v;
+  Back.set "trace" v (fun () -> set_open t false);
   t.panel##.className := Js.string (if v then "open" else "");
   Elevation_profile.update t.profile ~visible:v
 
