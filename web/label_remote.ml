@@ -23,6 +23,7 @@ type result = {
   base : float;
   k : int;
   dpr : float;
+  bearing : float;
   own : entry array;
   own_placed : P.placed array;
   pois : entry array;
@@ -74,6 +75,7 @@ type t = {
   mutable state : state;
   mutable key : int list option;  (** Sent. *)
   mutable zoom : float;
+  mutable bearing : float;
   mutable dpr : float;
   mutable ah : int;
   mutable theme : Map_theme.t;
@@ -85,7 +87,7 @@ type t = {
   mutable text_scale_sent : float;
   mutable pages_ok : bool;
   mutable map_ok : bool;
-  mutable want : (int list * bool * bool * float * float * int) option;
+  mutable want : (int list * bool * bool * float * float * float * int) option;
       (** Asked before the worker was ready. *)
   mutable first_want : float;  (** When the page first asked (nan: not yet). *)
   mutable gen : int;  (** View messages sent (the worker counts them too). *)
@@ -303,11 +305,11 @@ let give_up t msg =
 
 let failed t = match t.state with Failed m -> Some m | _ -> None
 
-let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
+let view t ~key ~pages_ok ~map_ok ~zoom ~bearing ~dpr ~ah =
   if Float.is_nan t.first_want then t.first_want <- now ();
   match t.state with
   | Failed _ -> ()
-  | Starting -> t.want <- Some (key, pages_ok, map_ok, zoom, dpr, ah)
+  | Starting -> t.want <- Some (key, pages_ok, map_ok, zoom, bearing, dpr, ah)
   | Ready ->
       Option.iter
         (fun text ->
@@ -320,7 +322,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
         | None -> true
       in
       if
-        key_changed || zoom <>. t.zoom
+        key_changed || zoom <>. t.zoom || bearing <>. t.bearing
         || (not (Bool.equal pages_ok t.pages_ok))
         || (not (Bool.equal map_ok t.map_ok))
         || dpr <>. t.dpr || ah <> t.ah || t.theme != t.theme_sent
@@ -349,6 +351,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
             ("pagesOk", inj (Js.bool pages_ok));
             ("mapOk", inj (Js.bool map_ok));
             ("zoom", num zoom);
+            ("bearing", num bearing);
             ("dpr", num dpr);
             ("ah", inj ah);
             ("theme", str (Map_theme.to_string t.theme));
@@ -406,6 +409,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah =
         then t.reset_gen <- t.gen + 1;
         t.key <- Some key;
         t.zoom <- zoom;
+        t.bearing <- bearing;
         t.pages_ok <- pages_ok;
         t.map_ok <- map_ok;
         t.dpr <- dpr;
@@ -515,6 +519,7 @@ let on_result t d =
       base = to_float (field d "base");
       k = to_int (field d "k");
       dpr = to_float (field d "dpr");
+      bearing = to_float (field d "bearing");
       own;
       own_placed;
       pois;
@@ -628,6 +633,7 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
       state = Starting;
       key = None;
       zoom = nan;
+      bearing = nan;
       dpr = nan;
       ah = 0;
       theme = Map_theme.General;
@@ -723,9 +729,9 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
                      t.inited_at <- now ();
                      t.state <- Ready;
                      Option.iter
-                       (fun (key, pages_ok, map_ok, zoom, dpr, ah) ->
+                       (fun (key, pages_ok, map_ok, zoom, bearing, dpr, ah) ->
                          t.want <- None;
-                         view t ~key ~pages_ok ~map_ok ~zoom ~dpr ~ah)
+                         view t ~key ~pages_ok ~map_ok ~zoom ~bearing ~dpr ~ah)
                        t.want;
                      t.on_change ()
                  | "result", _ -> (

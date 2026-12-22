@@ -1,5 +1,4 @@
 
-- rotate map
 - i18n
 
 

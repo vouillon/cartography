@@ -78,7 +78,10 @@ let update t (cam : Camera.t) =
   if show then begin
     let s = Camera.pixels_per_unit cam in
     let x, y = Camera.to_screen cam (0., 0.) in
-    let transform = Printf.sprintf "matrix(%.9g 0 0 %.9g %.2f %.2f)" s (-.s) x y
+    let c = s *. cam.cos and d = s *. cam.sin in
+    let transform =
+      Printf.sprintf "matrix(%.9g %.9g %.9g %.9g %.2f %.2f)" c (-.d) (-.d) (-.c)
+        x y
     and opacity = Printf.sprintf "%.2f" (opacity cam.zoom) in
     let key = transform ^ opacity in
     if not (String.equal key t.last) then begin

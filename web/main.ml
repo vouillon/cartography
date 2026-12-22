@@ -89,6 +89,8 @@ type app = {
   mutable refresh_inspect : unit -> unit;
   mutable close_inspect : unit -> unit;
   mutable update_pin : unit -> unit;
+  mutable update_compass : unit -> unit;
+  mutable turning : bool;  (** By a gesture in progress. *)
   mutable update_profile : unit -> unit;
   mutable track : Track.t option;
   mutable transit : Transit_layer.t option;
@@ -176,7 +178,17 @@ let chunk_lines app =
               (100. *. ls.atlas.used) ls.atlas.resets;
           ])
 
+(* While the map turns, its labels only follow it; they are placed again once it stops, or
+   before some are too far from upright along their streets. *)
+let sync_label_bearing app =
+  let cam = app.cam in
+  if
+    (not (app.turning || Motion.turning app.motion))
+    || Float.abs (Camera.difference cam.label_bearing cam.bearing) >. 35.
+  then cam.label_bearing <- cam.bearing
+
 let draw_scene app =
+  sync_label_bearing app;
   match app.scene with
   | Pack (r, _) -> Renderer.draw r app.cam
   | Chunked (r, l) ->
@@ -223,6 +235,7 @@ let rec render app =
     app.update_scale ();
     app.update_offline_cta ();
     app.update_pin ();
+    app.update_compass ();
     app.update_profile ();
     Option.iter Track.update app.track;
     Option.iter Transit_layer.update app.transit;
@@ -287,6 +300,14 @@ module Int_tbl = Hashtbl.Make (Int)
    velocity nor jumps. Two fingers lifted within [Inertia.pinch_grace] fling with the
    pinch's velocity, measured at the first lift. Never after a click, a marker drag
    or a pointercancel. A press stops any motion at once (and is then not a click). *)
+(* Degrees: the fingers turn by so much before the map does; so close to north, a map
+   left there goes back to it. *)
+let twist_start = 12.
+let north_snap = 7.
+
+(* A drag of the right button. *)
+let degrees_per_px = 0.5
+
 let install_input app =
   let pointers = Int_tbl.create 4 in
   let canvas = app.canvas in
@@ -303,6 +324,12 @@ let install_input app =
   and pinch_end = ref None
   and last_touch_tap = ref None
   and one_hand = ref None
+  (* Two fingers: how much they have turned; the map turns past [twist_start]. *)
+  and twist = ref 0.
+  (* A drag of the right button, or with Ctrl: its pointer, its last abscissa, and
+     whether the click it may be asks for the menu (what is there). *)
+  and turn_drag : (int * float * bool ref) option ref = ref None
+  and turn_end = ref neg_infinity
   (* A mouse press on the route, on this leg: a drag adds a stop there. *)
   and on_leg = ref None
   and wheel = Inertia.Wheel.classifier () in
@@ -335,7 +362,25 @@ let install_input app =
       let ptype = Js.to_string (Js.Unsafe.get e (Js.string "pointerType")) in
       let is_mouse = String.equal ptype "mouse"
       and is_touch = String.equal ptype "touch" in
-      if is_mouse && e##.button <> 0 then Js._true
+      let secondary = is_mouse && e##.button = 2 in
+      if
+        is_mouse
+        && Int_tbl.length pointers = 0
+        && (secondary || (e##.button = 0 && Js.to_bool e##.ctrlKey))
+      then begin
+        Motion.stop motion;
+        (try canvas##setPointerCapture e##.pointerId with _ -> ());
+        let p = position app e in
+        down_at := p;
+        moved := 0.;
+        stopped := false;
+        long_pressed := false;
+        on_marker := false;
+        turn_drag := Some (e##.pointerId, fst p, ref secondary);
+        request app;
+        Js._false
+      end
+      else if is_mouse && e##.button <> 0 then Js._true
       else begin
         (* A press stops a fling or an ease where it is. *)
         let was_moving = Motion.flinging motion in
@@ -396,6 +441,23 @@ let install_input app =
       end);
   on Dom_html.Event.pointermove (fun e ->
       if !long_pressed then Js._false
+      else if Option.is_some !turn_drag then begin
+        (match !turn_drag with
+        | Some (id, x0, menu) when id = e##.pointerId ->
+            let x, y = position app e in
+            moved :=
+              Float.max !moved
+                (Float.hypot (x -. fst !down_at) (y -. snd !down_at));
+            if !moved >. 4. then begin
+              app.turning <- true;
+              Camera.set_bearing app.cam
+                (app.cam.bearing +. ((x -. x0) *. degrees_per_px));
+              turn_drag := Some (id, x, menu);
+              request app
+            end
+        | _ -> ());
+        Js._false
+      end
       else begin
         let id = e##.pointerId in
         (match Int_tbl.find_opt pointers id with
@@ -487,6 +549,22 @@ let install_input app =
                       if d0 >. 1. && d1 >. 1. then Float.log2 (d1 /. d0) else 0.
                     in
                     if dz <>. 0. then Camera.zoom_at app.cam (mx1, my1) dz;
+                    (* And their angle turns, once clearly meant. *)
+                    if d0 >. 1. && d1 >. 1. then begin
+                      let degrees y x = Float.atan2 y x *. 180. /. Float.pi in
+                      let da =
+                        Camera.difference
+                          (degrees (y0 -. oy) (x0 -. ox))
+                          (degrees (y1 -. oy) (x1 -. ox))
+                      in
+                      if app.turning then
+                        Camera.turn_at app.cam (mx1, my1) (-.da)
+                      else begin
+                        twist := !twist +. da;
+                        if Float.abs !twist >. twist_start then
+                          app.turning <- true
+                      end
+                    end;
                     app.schedule_save ();
                     let px, py, pz = !pinch_pan in
                     let px = px +. (mx1 -. mx0)
@@ -500,6 +578,41 @@ let install_input app =
             request app);
         Js._false
       end);
+  (* The gesture is over: the labels are placed for the bearing, and a map left almost
+     north up goes back to it. *)
+  let settle_north () =
+    if app.turning then begin
+      app.turning <- false;
+      app.schedule_save ();
+      request app
+    end;
+    twist := 0.;
+    let c = app.cam in
+    let north =
+      c.bearing <>. 0.
+      && Float.abs (Camera.difference c.bearing 0.) <. north_snap
+    in
+    if north then begin
+      Motion.stop motion;
+      Motion.move_to motion ~bearing:0. ~time:(now ()) ~duration_ms:200.
+        ~cx:c.cx ~cy:c.cy ~zoom:c.zoom;
+      app.schedule_save ();
+      request app
+    end
+  in
+  let end_turn ~cancel e =
+    match !turn_drag with
+    | Some (id, _, menu) when id = e##.pointerId ->
+        turn_drag := None;
+        turn_end := time e;
+        if (not cancel) && !menu && !moved <=. 4. then begin
+          let p = position app e in
+          if not (app.inspect_at p) then app.inspect_point p
+        end;
+        settle_north ();
+        true
+    | _ -> false
+  in
   let release ~cancel e =
     let id = e##.pointerId in
     if Int_tbl.mem pointers id then begin
@@ -558,13 +671,17 @@ let install_input app =
               | None -> ()));
         Inertia.Velocity.clear samples;
         on_leg := None;
-        dragging := None
+        dragging := None;
+        settle_north ()
       end
     end;
     Js._false
   in
   let clear_pointers () =
     cancel_long_press ();
+    turn_drag := None;
+    twist := 0.;
+    app.turning <- false;
     Int_tbl.clear pointers;
     Inertia.Velocity.clear samples;
     on_leg := None;
@@ -574,19 +691,29 @@ let install_input app =
   in
   on Dom_html.Event.pointerup (fun e ->
       cancel_long_press ();
-      release ~cancel:false e);
+      if end_turn ~cancel:false e then Js._false else release ~cancel:false e);
   on Dom_html.Event.pointercancel (fun e ->
       cancel_long_press ();
-      release ~cancel:true e);
+      if end_turn ~cancel:true e then Js._false else release ~cancel:true e);
   on (Dom_html.Event.make "lostpointercapture") (fun e ->
       cancel_long_press ();
-      release ~cancel:true e);
+      if end_turn ~cancel:true e then Js._false else release ~cancel:true e);
   on (Dom_html.Event.make "contextmenu") (fun e ->
       Dom.preventDefault e;
       cancel_long_press ();
       let was_long = !long_pressed in
       if Int_tbl.length pointers > 0 then long_pressed := true;
-      if not was_long then begin
+      (* That of a press that may turn the map comes when it starts (Linux, macOS) or
+         after it ends (Windows): what is there is shown when it ends, if it was only a
+         click. *)
+      let turn =
+        match !turn_drag with
+        | Some (_, _, menu) ->
+            menu := true;
+            true
+        | None -> time e -. !turn_end <. 300.
+      in
+      if not (was_long || turn) then begin
         let p = position app (Js.Unsafe.coerce e) in
         if not (app.inspect_at p) then app.inspect_point p
       end;
@@ -805,13 +932,21 @@ let fit_bounds app ?panel (min_x, min_y, max_x, max_y) =
   in
   let avail_w = Float.max 120. (app.cam.width -. pad_l -. pad_r)
   and avail_h = Float.max 120. (app.cam.height -. pad_t -. pad_b) in
-  let dx = Float.max 200. (max_x -. min_x)
-  and dy = Float.max 200. (max_y -. min_y) in
+  let dx, dy =
+    Camera.extent app.cam
+      (Float.max 200. (max_x -. min_x))
+      (Float.max 200. (max_y -. min_y))
+  in
   let s = Float.min (avail_w /. dx) (avail_h /. dy) *. 0.9 in
   let zoom = Camera.clamp_zoom (Mercator.zoom_of_pixels_per_unit s) in
   let s = Mercator.pixels_per_unit ~zoom in
-  let cx = ((min_x +. max_x) /. 2.) -. ((pad_l -. pad_r) /. (2. *. s))
-  and cy = ((min_y +. max_y) /. 2.) +. ((pad_t -. pad_b) /. (2. *. s)) in
+  let ox, oy =
+    Camera.unturn app.cam
+      ((pad_l -. pad_r) /. (2. *. s))
+      ((pad_b -. pad_t) /. (2. *. s))
+  in
+  let cx = ((min_x +. max_x) /. 2.) -. ox
+  and cy = ((min_y +. max_y) /. 2.) -. oy in
   Motion.move_to app.motion ~time:(now ()) ~duration_ms:320. ~cx ~cy ~zoom;
   app.schedule_save ();
   request app
@@ -1585,14 +1720,15 @@ let install_panel app r =
 (* ---- The debug and test hook: window.__map ---- *)
 
 (* A scripted move: any motion in progress stops, the view is exactly the one set. *)
-let set_view app ~lon ~lat ~zoom =
+let set_view ?bearing app ~lon ~lat ~zoom =
   if Float.is_finite lon && Float.is_finite lat && Float.is_finite zoom then begin
     Location.on_user_pan app.location;
     Motion.stop app.motion;
     let f = app.frame in
     app.cam.cx <- Mercator.x_of_lon lon -. f.origin_x;
     app.cam.cy <- Mercator.y_of_lat (clamp_lat lat) -. f.origin_y;
-    app.cam.zoom <- Camera.clamp_zoom zoom
+    app.cam.zoom <- Camera.clamp_zoom zoom;
+    Option.iter (Camera.set_bearing app.cam) bearing
   end
 
 let project app lon lat =
@@ -1857,6 +1993,13 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             set_view app ~lon:(Js.to_float lon) ~lat:(Js.to_float lat)
               ~zoom:(Js.to_float zoom);
             render app)));
+  set "setBearing"
+    (f
+       (Js.wrap_callback (fun bearing ->
+            Motion.stop app.motion;
+            Camera.set_bearing app.cam (Js.to_float bearing);
+            render app)));
+  set "bearing" (f (Js.wrap_callback (fun () -> Js.float app.cam.bearing)));
   set "setLocation"
     (f
        (Js.wrap_callback (fun lon lat acc (hdg : Js.Unsafe.any) ->
@@ -2292,20 +2435,28 @@ let fail hud msg =
 
 let storage_key url = "osm-ng:view:" ^ url
 
-let parse_view_triple s =
+(* lon,lat,zoom, and the bearing (degrees) unless north is up. *)
+let parse_view s =
+  let view lon lat zoom bearing =
+    match
+      ( float_of_string_opt lon,
+        float_of_string_opt lat,
+        float_of_string_opt zoom,
+        float_of_string_opt bearing )
+    with
+    | Some lon, Some lat, Some zoom, Some bearing
+      when Float.is_finite lon && Float.is_finite lat && Float.is_finite zoom
+           && Float.is_finite bearing ->
+        Some (lon, lat, zoom, bearing)
+    | _ -> None
+  in
   match String.split_on_char ',' s with
-  | [ lon; lat; zoom ] -> (
-      match
-        ( float_of_string_opt lon,
-          float_of_string_opt lat,
-          float_of_string_opt zoom )
-      with
-      | Some lon, Some lat, Some zoom
-        when Float.is_finite lon && Float.is_finite lat && Float.is_finite zoom
-        ->
-          Some (lon, lat, zoom)
-      | _ -> None)
+  | [ lon; lat; zoom ] -> view lon lat zoom "0"
+  | [ lon; lat; zoom; bearing ] -> view lon lat zoom bearing
   | _ -> None
+
+let bearing_suffix (cam : Camera.t) =
+  if cam.bearing =. 0. then "" else Printf.sprintf ",%.1f" cam.bearing
 
 let hash_param name =
   let h = Js.to_string window##.location##.hash in
@@ -2324,7 +2475,7 @@ let hash_param name =
   in
   find (String.split_on_char '&' h)
 
-let hash_view () = Option.bind (hash_param "view") parse_view_triple
+let hash_view () = Option.bind (hash_param "view") parse_view
 
 (* The title of a card for a place without a name. *)
 let dropped_pin = Tr.s "Dropped pin"
@@ -2369,20 +2520,16 @@ let load_saved_state url =
   if Js.Unsafe.equals raw Js.null then None
   else
     match String.split_on_char ',' (Js.to_string (Js.Unsafe.coerce raw)) with
-    | [ lon; lat; zoom; th ] -> (
+    | lon :: lat :: zoom :: th :: bearing -> (
         match
-          ( float_of_string_opt lon,
-            float_of_string_opt lat,
-            float_of_string_opt zoom )
+          parse_view (String.concat "," (lon :: lat :: zoom :: bearing))
         with
-        | Some lon, Some lat, Some zoom
-          when Float.is_finite lon && Float.is_finite lat
-               && Float.is_finite zoom ->
+        | Some view ->
             let th_opt =
               if String.equal (String.lowercase_ascii th) "auto" then Some `Auto
               else Option.map (fun t -> `Fixed t) (Map_theme.of_string th)
             in
-            Some (lon, lat, zoom, th_opt)
+            Some (view, th_opt)
         | _ -> None)
     | _ -> None
 
@@ -2455,8 +2602,9 @@ let make_saver ~enabled app =
       and zoom = app.cam.zoom in
       if Float.is_finite lon && Float.is_finite lat && Float.is_finite zoom then begin
         let v =
-          Printf.sprintf "%.5f,%.5f,%.2f,%s" lon lat zoom
+          Printf.sprintf "%.5f,%.5f,%.2f,%s%s" lon lat zoom
             (if app.theme_auto then "auto" else Map_theme.to_string app.theme)
+            (bearing_suffix app.cam)
         in
         ignore
           (Js.Unsafe.fun_call
@@ -2467,7 +2615,10 @@ let make_saver ~enabled app =
                Js.Unsafe.inject (Js.string (storage_key app.info_url));
                Js.Unsafe.inject (Js.string v);
              |]);
-        let hash = Printf.sprintf "#view=%.5f,%.5f,%.2f" lon lat zoom in
+        let hash =
+          Printf.sprintf "#view=%.5f,%.5f,%.2f%s" lon lat zoom
+            (bearing_suffix app.cam)
+        in
         Back.replace_hash hash
       end
     in
@@ -2670,8 +2821,8 @@ let install_inspect app ~toast =
         | None -> ()
         | Some (title, lon, lat, _, _) ->
             let hash =
-              Printf.sprintf "#view=%.5f,%.5f,%.2f&pin=%.5f,%.5f%s" lon lat
-                app.cam.zoom lon lat
+              Printf.sprintf "#view=%.5f,%.5f,%.2f%s&pin=%.5f,%.5f%s" lon lat
+                app.cam.zoom (bearing_suffix app.cam) lon lat
                 (if String.equal title dropped_pin then ""
                  else
                    "&name="
@@ -2970,6 +3121,9 @@ let svg_compress =
 let svg_layers =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg>|}
 
+let svg_compass =
+  {|<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5 16 12H8z" fill="#d9381e"/><path d="M12 21.5 8 12h8z" fill="currentColor" opacity=".55"/></svg>|}
+
 let svg_locate =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>|}
 
@@ -3162,6 +3316,55 @@ let install_controls app =
     app.schedule_save ();
     request app
   in
+  let turn_to bearing =
+    let c = app.cam in
+    if c.bearing <>. bearing then begin
+      Motion.finish app.motion;
+      Motion.move_to app.motion ~bearing ~time:(now ()) ~duration_ms:300.
+        ~cx:c.cx ~cy:c.cy ~zoom:c.zoom;
+      app.schedule_save ();
+      request app
+    end
+  in
+  let turn_step d =
+    Motion.finish app.motion;
+    turn_to (app.cam.bearing +. d)
+  in
+  (* The compass, only on a map that is turned: it shows the north, and goes back to it. *)
+  let compass = Dom_html.createButton document in
+  compass##.id := Js.string "btn-compass";
+  compass##.className := Js.string "map-btn";
+  compass##.innerHTML := Js.string svg_compass;
+  compass##.title :=
+    Js.string
+      (if
+         Js.to_bool
+           (Js.Unsafe.js_expr
+              "Boolean(window.matchMedia && window.matchMedia('(hover: hover) \
+               and (pointer: fine)').matches)")
+       then Tr.s "Back to north (drag with the right button to turn the map)"
+       else Tr.s "Back to north");
+  compass##setAttribute (Js.string "aria-label")
+    (Js.string (Tr.s "Back to north"));
+  compass##.style##.display := Js.string "none";
+  compass##.onclick :=
+    Dom_html.handler (fun _ ->
+        turn_to 0.;
+        Js._false);
+  Dom.appendChild bar compass;
+  let shown_bearing = ref 0. in
+  app.update_compass <-
+    (fun () ->
+      let b = app.cam.bearing in
+      if b <>. !shown_bearing then begin
+        shown_bearing := b;
+        compass##.style##.display := Js.string (if b =. 0. then "none" else "");
+        Js.Opt.iter
+          (compass##querySelector (Js.string "svg"))
+          (fun svg ->
+            svg##setAttribute (Js.string "style")
+              (Js.string (Printf.sprintf "transform:rotate(%.1fdeg)" (-.b))))
+      end);
   let zin = Dom_html.createButton document in
   zin##.id := Js.string "btn-zoom-in";
   zin##.textContent := Js.some (Js.string "+");
@@ -3183,15 +3386,15 @@ let install_controls app =
   Dom.appendChild zoom_box zin;
   Dom.appendChild zoom_box zout;
   Dom.appendChild bar zoom_box;
-  (* Keyboard: arrows pan, + and - zoom (not while typing or in a menu). *)
+  (* Keyboard: arrows pan, + and - zoom, Shift and the arrows turn, N goes back to north
+     (not while typing or in a menu). *)
   let pan_step dx dy =
     Motion.finish app.motion;
     Location.on_user_pan app.location;
     let s = Camera.pixels_per_unit app.cam in
+    let dx, dy = Camera.unturn app.cam (dx /. s) (dy /. s) in
     Motion.move_to app.motion ~time:(now ()) ~duration_ms:150.
-      ~cx:(app.cam.cx +. (dx /. s))
-      ~cy:(app.cam.cy +. (dy /. s))
-      ~zoom:app.cam.zoom;
+      ~cx:(app.cam.cx +. dx) ~cy:(app.cam.cy +. dy) ~zoom:app.cam.zoom;
     app.schedule_save ();
     request app
   in
@@ -3221,6 +3424,11 @@ let install_controls app =
                 Js.to_string
                   (Js.Unsafe.get e (Js.string "key") : Js.js_string Js.t)
               with
+              | "ArrowLeft" when Js.to_bool e##.shiftKey ->
+                  act (fun () -> turn_step (-15.))
+              | "ArrowRight" when Js.to_bool e##.shiftKey ->
+                  act (fun () -> turn_step 15.)
+              | "n" | "N" -> act (fun () -> turn_to 0.)
               | "ArrowLeft" -> act (fun () -> pan_step (-120.) 0.)
               | "ArrowRight" -> act (fun () -> pan_step 120. 0.)
               | "ArrowUp" -> act (fun () -> pan_step 0. 120.)
@@ -3657,6 +3865,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       route_on_drag = (fun _ _ _ -> ());
       route_sync = ignore;
       update_scale = (fun () -> ());
+      update_compass = ignore;
+      turning = false;
       schedule_save = (fun () -> ());
       inspect_at = (fun _ -> false);
       inspect_point = ignore;
@@ -3721,19 +3931,19 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   let f = frame in
   Camera.fit app.cam ~min_x:f.min_x ~min_y:f.min_y ~max_x:f.max_x ~max_y:f.max_y;
   let initial_view =
-    match Option.bind (param "view") parse_view_triple with
+    match Option.bind (param "view") parse_view with
     | Some v -> Some v
     | None -> (
         match hash_view () with
         | Some v -> Some v
         | None when persist_enabled -> (
             match load_saved_state url with
-            | Some (lon, lat, zoom, _) -> Some (lon, lat, zoom)
+            | Some (view, _) -> Some view
             | None -> None)
         | None -> None)
   in
   Option.iter
-    (fun (lon, lat, zoom) -> set_view app ~lon ~lat ~zoom)
+    (fun (lon, lat, zoom, bearing) -> set_view app ~bearing ~lon ~lat ~zoom)
     initial_view;
   open_hash_pin app;
   (* A link to another view pasted in the address bar. *)
@@ -3743,7 +3953,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
        (Dom_html.handler (fun _ ->
             if Back.moved () then begin
               Option.iter
-                (fun (lon, lat, zoom) -> set_view app ~lon ~lat ~zoom)
+                (fun (lon, lat, zoom, bearing) ->
+                  set_view app ~bearing ~lon ~lat ~zoom)
                 (hash_view ());
               app.close_inspect ();
               open_hash_pin app;
@@ -3964,9 +4175,8 @@ let start_map hud url buf ~fetch_ms ~routing =
         | None -> (Map_theme.General, false))
     | None when persist_enabled -> (
         match load_saved_state url with
-        | Some (_, _, _, Some (`Fixed th)) -> (th, false)
-        | Some (_, _, _, Some `Auto) | Some (_, _, _, None) | None ->
-            (auto_theme (), true))
+        | Some (_, Some (`Fixed th)) -> (th, false)
+        | Some (_, Some `Auto) | Some (_, None) | None -> (auto_theme (), true))
     | None -> (Map_theme.General, false)
   in
   if theme != Map_theme.General then Chunk_renderer.set_theme renderer theme;

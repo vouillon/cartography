@@ -453,10 +453,7 @@ type plan = {
   missing : float;  (** Of which not stored yet. *)
 }
 
-let view_box (cam : Camera.t) =
-  let s = Camera.pixels_per_unit cam in
-  let hw = cam.width /. 2. /. s and hh = cam.height /. 2. /. s in
-  (cam.cx -. hw, cam.cy -. hh, cam.cx +. hw, cam.cy +. hh)
+let view_box cam = Camera.view_box cam ~margin:0.
 
 (* ---- Polygon containment & intersection (frame coordinates) ---- *)
 

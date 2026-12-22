@@ -9,11 +9,9 @@
 
    Protocol (page -> worker): init {manifest, url, dpr, ah, port, fail,
    smoothTier}; view {key?,
-   recs?, keys?, stored?, pagesOk, mapOk, zoom, dpr, ah, theme, routes,
-   textScale};
-   ping. Worker -> page: ready
-   {urls}; inited; result {gen, key, base, k, placed, own, meta, texts, xy, dropped,
-   counts, stats}; pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
+   recs?, keys?, stored?, pagesOk, mapOk, zoom, bearing, dpr, ah, theme, routes,
+   textScale}; ping. Worker -> page: ready {urls}; inited; result {gen, key, base, k,
+   bearing, placed, own, meta, texts, xy, dropped, counts, stats}; pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
    page's fallback): "init" fails the init; once it has sent a result (labelworkerfail=
    MODE:N, N results), "crash" throws at the next view message with a new set of
    chunks (uncaught: an error event on the page), "silent" answers nothing more (but
@@ -372,6 +370,7 @@ type st = {
   mutable want : int list;
   mutable pages_ok : bool;
   mutable zoom : float;
+  mutable bearing : float;  (** To place for. *)
   mutable theme : Map_theme.t;
   mutable routes : bool * bool;
       (** Whether the signs of cycle and hiking routes are shown. *)
@@ -1123,8 +1122,9 @@ and start_prep st key =
   }
 
 and make_chain ?under st ~base (pass : pass) =
-  P.chain ?under ~measure:(measure st.ms st.styles)
-    ~min_size:(min_size st.ms st.styles)
+  P.chain ?under
+    ~rotation:(Camera.rotation st.bearing)
+    ~measure:(measure st.ms st.styles) ~min_size:(min_size st.ms st.styles)
     ~order:(P.ranking_order pass.ranking)
     ~base
     (P.ranking_cands pass.ranking)
@@ -1562,6 +1562,7 @@ and send st (j : job) k own_placed poi_placed =
       ("gen", inj st.gen);
       ("key", inj key_a);
       ("base", num j.base);
+      ("bearing", num st.bearing);
       ("dpr", num st.ms.dpr);
       ("textScale", num st.text_scale);
       ("k", inj k);
@@ -1808,6 +1809,14 @@ let on_view st (d : Js.Unsafe.any) =
   if st.map_ok && not map_ok then st.hold_until <- now () +. !hold_ms;
   st.map_ok <- map_ok;
   st.zoom <- to_float (field d "zoom");
+  (let bearing = to_float (field d "bearing") in
+   if bearing <>. st.bearing then begin
+     (* The same labels, in the same order, placed again on the map turned. *)
+     st.bearing <- bearing;
+     st.job <- None;
+     st.prep <- None;
+     st.shown <- None
+   end);
   schedule st
 
 let state = ref None
@@ -1904,6 +1913,7 @@ let on_init (d : Js.Unsafe.any) =
       want = [];
       pages_ok = false;
       zoom = 0.;
+      bearing = 0.;
       theme = Map_theme.General;
       routes = (false, false);
       job = None;

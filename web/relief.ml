@@ -2,10 +2,11 @@ open Js_of_ocaml
 open Map_format
 
 (* Draw the native tile directly, including when overzoomed. Adjacent quads
-   share endpoints computed in double precision before conversion to clip space. *)
+   share endpoints computed in double precision. *)
 let vertex =
   {|#version 300 es
-uniform vec4 u_bounds;
+uniform vec4 u_bounds; // device pixels from the centre of the view, north up
+uniform mat2 u_view;   // to clip space, turned by the bearing
 uniform vec3 u_uv;    // offset and scale within the resident ancestor
 uniform vec3 u_scale; // top Mercator ordinate (radians), span, texels/equatorial metre
 out vec2 uv;
@@ -14,7 +15,7 @@ void main() {
   vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
   uv = u_uv.xy + u_uv.z * corner;
   v_invMetres = u_scale.z * cosh(u_scale.x - u_scale.y * uv.y);
-  gl_Position = vec4(mix(u_bounds.xy, u_bounds.zw, corner), 0., 1.);
+  gl_Position = vec4(u_view * mix(u_bounds.xy, u_bounds.zw, corner), 0., 1.);
 }
 |}
 
@@ -41,6 +42,7 @@ uniform int u_dark;             // dark map
 uniform vec2 u_phase;           // CPU float64: fract(base / vec2(minor, major))
 uniform vec4 u_stepSplit;       // CPU float64: (minorHi, minorLo, majorHi, majorLo)
 uniform int u_hasGaps;
+uniform vec2 u_rot;             // cosine and sine of the bearing
 in vec2 uv;
 in float v_invMetres;
 out vec4 colour;
@@ -181,7 +183,10 @@ void main() {
   // Only shading needs absolute elevation. Keep the relative height for contours.
   float elevation = u_height.x + h0*u_height.y + h.x;
   float lightDelta;
-  colour = shade(normalize(vec3(-slope.x, slope.y, 1.)), elevation, lightDelta);
+  // The light stays at the top left of the screen: from below, hills look hollow.
+  vec2 facing = vec2(-slope.x, slope.y);
+  facing = vec2(facing.x*u_rot.x - facing.y*u_rot.y, facing.x*u_rot.y + facing.y*u_rot.x);
+  colour = shade(normalize(vec3(facing, 1.)), elevation, lightDelta);
   if (u_style.y > 0.) {
     float worldSlope = length(rawSlope);
     if (worldSlope > 0.005) {
@@ -259,6 +264,8 @@ type layer = {
   mutable last_view : Camera.t option;
   mutable retry_timer : bool;
   bounds : [ `vec4 ] WebGL.uniformLocation Js.t;
+  view : [ `mat2 ] WebGL.uniformLocation Js.t;
+  rot : [ `vec2 ] WebGL.uniformLocation Js.t;
   uv : [ `vec3 ] WebGL.uniformLocation Js.t;
   height : [ `vec2 ] WebGL.uniformLocation Js.t;
   scale : [ `vec3 ] WebGL.uniformLocation Js.t;
@@ -363,6 +370,8 @@ let make_layer (gl : Gl.ctx) source capacity =
     texture;
     source;
     bounds = uniform "u_bounds";
+    view = uniform "u_view";
+    rot = uniform "u_rot";
     uv = uniform "u_uv";
     height = uniform "u_height";
     scale = uniform "u_scale";
@@ -466,16 +475,16 @@ let geometry (frame : Map_pack.frame) (cam : Camera.t) z =
   let cx = ((cam.cx +. frame.origin_x) /. size) +. (n /. 2.)
   and cy = (n /. 2.) -. ((cam.cy +. frame.origin_y) /. size) in
   let px = size *. Camera.pixels_per_unit cam *. cam.dpr in
-  let sx = 2. *. px /. Float.round (cam.width *. cam.dpr)
-  and sy = 2. *. px /. Float.round (cam.height *. cam.dpr) in
-  let bounds c s =
-    ( max 0 (int_of_float (floor (c -. (1. /. s)))),
-      min (1 lsl z) (int_of_float (ceil (c +. (1. /. s)))) )
+  let half v = Float.round (v *. cam.dpr) /. (2. *. px) in
+  let hx, hy = Camera.extent cam (half cam.width) (half cam.height) in
+  let bounds c h =
+    ( max 0 (int_of_float (floor (c -. h))),
+      min (1 lsl z) (int_of_float (ceil (c +. h))) )
   in
-  ( (fun i -> (float i -. cx) *. sx),
-    (fun j -> (cy -. float j) *. sy),
-    bounds cx sx,
-    bounds cy sy )
+  ( (fun i -> (float i -. cx) *. px),
+    (fun j -> (cy -. float j) *. px),
+    bounds cx hx,
+    bounds cy hy )
 
 (* Choose a uniform zoom that fits the cache, even on a large display.
    A pack with no sufficiently coarse overview stays hidden at that scale. *)
@@ -609,7 +618,7 @@ let prepare_labels t l =
 
 let same_view (a : Camera.t) (b : Camera.t) =
   a.cx =. b.cx && a.cy =. b.cy && a.zoom =. b.zoom && a.dpr =. b.dpr
-  && a.width =. b.width && a.height =. b.height
+  && a.width =. b.width && a.height =. b.height && a.bearing =. b.bearing
 
 (* A frame first protects its entire target set, then uploads, then resolves
    fallbacks. No asynchronous callback changes texture contents during drawing. *)
@@ -917,12 +926,12 @@ let bind_mask (gl : Gl.ctx) l (cam : Camera.t) =
             : Js.Unsafe.any);
         buf
     in
-    let ppu = Camera.pixels_per_unit cam in
     let cell x = int_of_float (floor (x /. 32.)) in
     List.iter
       (fun ((a : contour), half) ->
-        let x = (w /. 2.) +. ((a.x -. cam.cx) *. ppu)
-        and y = (h /. 2.) +. ((a.y -. cam.cy) *. ppu) in
+        let x, y = Camera.offset cam (a.x, a.y) in
+        let x = (w /. 2.) +. x and y = (h /. 2.) +. y in
+        let tx, ty = Camera.turn cam a.tx (-.a.ty) in
         let length = Float.min 15. (Float.max 1. (half -. 4.)) in
         let r = length +. 7. in
         for j = max 0 (cell (y -. r)) to min (rows - 1) (cell (y +. r)) do
@@ -930,8 +939,8 @@ let bind_mask (gl : Gl.ctx) l (cam : Camera.t) =
             let k = 4 * ((j * cols) + i) in
             Typed_array.set data k (Js.float x);
             Typed_array.set data (k + 1) (Js.float y);
-            Typed_array.set data (k + 2) (Js.float (length *. a.tx));
-            Typed_array.set data (k + 3) (Js.float (-.length *. a.ty))
+            Typed_array.set data (k + 2) (Js.float (length *. tx));
+            Typed_array.set data (k + 3) (Js.float (length *. ty))
           done
         done)
       l.gaps;
@@ -976,6 +985,10 @@ let draw t frame ~dark (cam : Camera.t) =
         gl##uniform4f l.style (Js.float ex) (Js.float interval)
           (Js.float cam.dpr) (Js.float contrast);
         gl##uniform1i l.dark (if dark then 1 else 0);
+        gl##uniform2f l.rot (Js.float cam.cos) (Js.float cam.sin);
+        Gl.turned_scale gl l.view ~cos:cam.cos ~sin:cam.sin
+          ~sx:(2. /. Float.round (cam.width *. cam.dpr))
+          ~sy:(2. /. Float.round (cam.height *. cam.dpr));
         l.fallbacks <- 0;
         l.blended <- 0;
         let calls = ref 0 and last_tpp_z = ref (-1) in

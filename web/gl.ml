@@ -134,3 +134,10 @@ let renderer_name (gl : ctx) =
         (Js.Unsafe.meth_call gl "getParameter"
            [| Js.Unsafe.inject gl##._RENDERER |])
         ~default:"unknown"
+
+(* From metres to clip units on the turned map: [sx] and [sy] clip units per metre along
+   the screen's axes. *)
+let turned_scale (gl : ctx) loc ~cos ~sin ~sx ~sy =
+  gl##uniformMatrix2fv loc Js._false
+    (Js.array
+       (Array.map Js.float [| cos *. sx; sin *. sy; -.sin *. sx; cos *. sy |]))

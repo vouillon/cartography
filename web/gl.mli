@@ -52,3 +52,15 @@ val report : string -> unit
 val renderer_name : ctx -> string
 (** The GPU, from [WEBGL_debug_renderer_info] when available (it tells a real
     GPU from SwiftShader), else [RENDERER]. *)
+
+val turned_scale :
+  ctx ->
+  [ `mat2 ] WebGL.uniformLocation Js.t ->
+  cos:float ->
+  sin:float ->
+  sx:float ->
+  sy:float ->
+  unit
+(** Sets the matrix from metres (east, north) to clip units on the map turned by
+    a bearing, [sx] and [sy] being the clip units per metre along the screen's
+    axes. *)

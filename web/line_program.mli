@@ -23,11 +23,19 @@ val create_solid :
     [vec4 stroke_colour(vec4 colour)] applied before edge antialiasing. The
     returned WebGL program allows looking up its extra uniforms. *)
 
-val use : ?solid:solid_prog -> t -> ppu:float -> w:float -> h:float -> unit
+val use :
+  ?solid:solid_prog ->
+  t ->
+  ppu:float ->
+  rotation:float * float ->
+  w:float ->
+  h:float ->
+  unit
 (** Makes it current (program, its empty vertex array, texture unit 0) for a
     drawing buffer of [w] by [h] device pixels at [ppu] device pixels per
-    Mercator metre. With [solid], binds that variant for setting its uniforms
-    and drawing solid strokes until the next [use]. *)
+    Mercator metre, the map turned by a bearing (its cosine and sine,
+    {!Camera.rotation}). With [solid], binds that variant for setting its
+    uniforms and drawing solid strokes until the next [use]. *)
 
 val bind_points : t -> texture:WebGL.texture Js.t -> width:int -> unit
 

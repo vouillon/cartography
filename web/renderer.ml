@@ -5,9 +5,9 @@ let fill_vertex =
   {|#version 300 es
 in vec2 a_pos;
 uniform vec2 u_centre;  // view centre, Mercator metres from the pack origin
-uniform vec2 u_scale;   // clip units per Mercator metre
+uniform mat2 u_scale;   // clip units per Mercator metre, turned by the bearing
 void main() {
-  gl_Position = vec4((a_pos - u_centre) * u_scale, 0.0, 1.0);
+  gl_Position = vec4(u_scale * (a_pos - u_centre), 0.0, 1.0);
 }
 |}
 
@@ -22,7 +22,7 @@ void main() { o_colour = u_colour; }
 type fill_program = {
   fp : WebGL.program Js.t;
   f_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
-  f_scale : [ `vec2 ] WebGL.uniformLocation Js.t;
+  f_scale : [ `mat2 ] WebGL.uniformLocation Js.t;
   f_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
 }
 
@@ -116,13 +116,13 @@ let draw t (cam : Camera.t) =
           gl##bindVertexArray t.fill_vao;
           if not !fill_set then begin
             gl##uniform2f t.fill.f_centre cx cy;
-            gl##uniform2f t.fill.f_scale
-              (Js.float (2. *. ppu /. w))
-              (Js.float (2. *. ppu /. h));
+            Gl.turned_scale gl t.fill.f_scale ~cos:cam.cos ~sin:cam.sin
+              ~sx:(2. *. ppu /. w)
+              ~sy:(2. *. ppu /. h);
             fill_set := true
           end
       | `Line ->
-          Line_program.use t.line ~ppu ~w ~h;
+          Line_program.use t.line ~ppu ~rotation:(cam.cos, cam.sin) ~w ~h;
           Line_program.bind_points t.line ~texture:t.points
             ~width:t.points_width;
           if not !line_set then begin
@@ -157,9 +157,7 @@ let draw t (cam : Camera.t) =
             segments := !segments + bt.count - 1
         | _ -> ())
     t.pack.batches;
-  let oc, os =
-    Overlay.draw t.overlays t.line ~cx:cam.cx ~cy:cam.cy ~ppu ~w ~h ~dpr:cam.dpr
-  in
+  let oc, os = Overlay.draw t.overlays t.line cam ~ppu ~w ~h in
   gl##bindVertexArray_ Js.null;
   Gl.check gl "drawing";
   {

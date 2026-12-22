@@ -11,9 +11,11 @@ type glide = {
   from_cx : float;
   from_cy : float;
   from_zoom : float;
+  from_bearing : float;
   to_cx : float;
   to_cy : float;
   to_zoom : float;
+  to_bearing : float;
   duration : float;
   mutable elapsed : float;
 }
@@ -36,6 +38,9 @@ let config m = m.config
 let active m =
   Option.is_some m.fling || Option.is_some m.ease || Option.is_some m.glide
 
+let turning m =
+  match m.glide with Some g -> g.from_bearing <>. g.to_bearing | None -> false
+
 let flinging m = Option.is_some m.fling
 
 let apply_ease m e z =
@@ -50,7 +55,8 @@ let end_glide m =
     (fun g ->
       m.cam.cx <- g.to_cx;
       m.cam.cy <- g.to_cy;
-      m.cam.zoom <- g.to_zoom)
+      m.cam.zoom <- g.to_zoom;
+      Camera.set_bearing m.cam g.to_bearing)
     m.glide;
   m.glide <- None
 
@@ -70,7 +76,14 @@ let fling m ~time f ~anchor =
   m.last <- time;
   m.fling <- Some (f, anchor)
 
-let move_to m ~time ~duration_ms ~cx ~cy ~zoom =
+let move_to ?bearing m ~time ~duration_ms ~cx ~cy ~zoom =
+  (* A turn in progress goes on to where it was going. *)
+  let bearing =
+    match (bearing, m.glide) with
+    | Some b, _ -> b
+    | None, Some g -> g.to_bearing
+    | None, None -> m.cam.bearing
+  in
   m.fling <- None;
   m.ease <- None;
   let to_zoom = Camera.clamp_zoom zoom in
@@ -78,7 +91,8 @@ let move_to m ~time ~duration_ms ~cx ~cy ~zoom =
     m.glide <- None;
     m.cam.cx <- cx;
     m.cam.cy <- cy;
-    m.cam.zoom <- to_zoom
+    m.cam.zoom <- to_zoom;
+    Camera.set_bearing m.cam bearing
   end
   else begin
     m.last <- time;
@@ -88,9 +102,11 @@ let move_to m ~time ~duration_ms ~cx ~cy ~zoom =
           from_cx = m.cam.cx;
           from_cy = m.cam.cy;
           from_zoom = m.cam.zoom;
+          from_bearing = m.cam.bearing;
           to_cx = cx;
           to_cy = cy;
           to_zoom;
+          to_bearing = m.cam.bearing +. Camera.difference m.cam.bearing bearing;
           duration = duration_ms;
           elapsed = 0.;
         }
@@ -174,6 +190,8 @@ let step m ts =
       m.cam.cx <- g.from_cx +. ((g.to_cx -. g.from_cx) *. k);
       m.cam.cy <- g.from_cy +. ((g.to_cy -. g.from_cy) *. k);
       m.cam.zoom <- g.from_zoom +. ((g.to_zoom -. g.from_zoom) *. k);
+      Camera.set_bearing m.cam
+        (g.from_bearing +. ((g.to_bearing -. g.from_bearing) *. k));
       if u >=. 1. then m.glide <- None
   | None -> ());
   active m

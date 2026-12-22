@@ -487,6 +487,8 @@ end
    work can be cut anywhere and resumed (an attempt is never cut). *)
 type run = {
   ppu : float;
+  cos : float;
+  sin : float;  (** Of the bearing. *)
   cands : candidate array;
   measure : (int -> candidate -> candidate) option;
   min_size : (int -> candidate -> float * float) option;
@@ -510,14 +512,16 @@ type run = {
   mutable tmp_by : float array;
 }
 
-let start ?prior ?measure ?min_size ?(measured = [||]) ?under_grid ?grid
-    ?(n_kept_points = 0) ~ppu cands geoms order =
+let start ?(rotation = (1., 0.)) ?prior ?measure ?min_size ?(measured = [||])
+    ?under_grid ?grid ?(n_kept_points = 0) ~ppu cands geoms order =
   (match under_grid with
   | Some ug -> ug.Grid.readers <- ug.Grid.readers + 1
   | None -> ());
   let grid = match grid with Some g -> g | None -> Grid.create () in
   {
     ppu;
+    cos = fst rotation;
+    sin = snd rotation;
     cands;
     measure;
     min_size;
@@ -535,6 +539,14 @@ let start ?prior ?measure ?min_size ?(measured = [||]) ?under_grid ?grid
     tmp_bx = Array.make 32 0.;
     tmp_by = Array.make 32 0.;
   }
+
+(* The world pixel of a frame point, on the turned map. *)
+let[@inline always] world_x r x y = ((x *. r.cos) -. (y *. r.sin)) *. r.ppu
+let[@inline always] world_y r x y = -.((x *. r.sin) +. (y *. r.cos)) *. r.ppu
+
+(* And back. *)
+let[@inline always] frame_x r x y = ((x *. r.cos) -. (y *. r.sin)) /. r.ppu
+let[@inline always] frame_y r x y = -.((x *. r.sin) +. (y *. r.cos)) /. r.ppu
 
 let[@inline always] set_q (q : bbox) x0 y0 x1 y1 =
   q.qx0 <- x0;
@@ -849,12 +861,13 @@ let ensure_tmp r need =
   end
 
 (* Interpolate a world-pixel point along [cum]/[xs]/[ys] at arc length [dm] (metres). *)
-let[@inline] point_at cum xs ys ppu dm =
+let[@inline] point_at r cum xs ys dm =
   let si = segment cum dm in
   let l = cum.(si) -. cum.(si - 1) in
   let t = if l >. 0. then (dm -. cum.(si - 1)) /. l else 0. in
-  ( (xs.(si - 1) +. (t *. (xs.(si) -. xs.(si - 1)))) *. ppu,
-    -.(ys.(si - 1) +. (t *. (ys.(si) -. ys.(si - 1)))) *. ppu )
+  let x = xs.(si - 1) +. (t *. (xs.(si) -. xs.(si - 1)))
+  and y = ys.(si - 1) +. (t *. (ys.(si) -. ys.(si - 1))) in
+  (world_x r x y, world_y r x y)
 
 (* Try a single anchor [s] (world pixels) for line candidate [i]. *)
 let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
@@ -866,7 +879,7 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
       (* Upright shield pill centred on the path at [s]: no curvature limit,
          single upright collision box. *)
       let sm = s /. ppu in
-      let cx, cy = point_at cum xs ys ppu sm in
+      let cx, cy = point_at r cum xs ys sm in
       let too_close =
         match !same_bucket with
         | Some sb -> Same.coords_too_close sb cx cy c.repeat
@@ -886,8 +899,8 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
           r.out <-
             {
               cand = i;
-              x = cx /. ppu;
-              y = -.cy /. ppu;
+              x = frame_x r cx cy;
+              y = frame_y r cx cy;
               s = sm;
               reversed = false;
               icon_only = false;
@@ -903,7 +916,7 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
       let too_close =
         match !same_bucket with
         | Some sb ->
-            let cx, cy = point_at cum xs ys ppu (s /. ppu) in
+            let cx, cy = point_at r cum xs ys (s /. ppu) in
             has_centre := true;
             cx_ref := cx;
             cy_ref := cy;
@@ -915,8 +928,8 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
         let rev_off =
           if not has_off then false
           else
-            let px0, py0 = point_at cum xs ys ppu (a /. ppu) in
-            let px1, py1 = point_at cum xs ys ppu (b /. ppu) in
+            let px0, py0 = point_at r cum xs ys (a /. ppu) in
+            let px1, py1 = point_at r cum xs ys (b /. ppu) in
             px1 <. px0 || (px1 =. px0 && py1 <. py0)
         in
         (* Boxes: squares of the text's height, every half height along it.
@@ -948,12 +961,15 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
             let cb = cum.(si - 1) in
             let l = cum.(si) -. cb in
             c_base := cb;
-            x_base := xs.(si - 1);
-            y_base := ys.(si - 1);
+            let bx = xs.(si - 1) and by = ys.(si - 1) in
+            x_base := (bx *. r.cos) -. (by *. r.sin);
+            y_base := (bx *. r.sin) +. (by *. r.cos);
             if l >. 0. then begin
               let inv_l = 1. /. l in
-              let dx = (xs.(si) -. xs.(si - 1)) *. inv_l
-              and dy = (ys.(si) -. ys.(si - 1)) *. inv_l in
+              let ex = (xs.(si) -. xs.(si - 1)) *. inv_l
+              and ey = (ys.(si) -. ys.(si - 1)) *. inv_l in
+              let dx = (ex *. r.cos) -. (ey *. r.sin)
+              and dy = (ex *. r.sin) +. (ey *. r.cos) in
               dx_pm := dx;
               dy_pm := dy;
               if has_off then begin
@@ -1003,7 +1019,7 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
               cy_ref := by.(mid_k)
             end
             else begin
-              let cx, cy = point_at cum xs ys ppu (s /. ppu) in
+              let cx, cy = point_at r cum xs ys (s /. ppu) in
               cx_ref := cx;
               cy_ref := cy
             end
@@ -1032,8 +1048,8 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
           r.out <-
             {
               cand = i;
-              x = cx /. ppu;
-              y = -.cy /. ppu;
+              x = frame_x r cx cy;
+              y = frame_y r cx cy;
               s = s /. ppu;
               reversed;
               icon_only = false;
@@ -1052,7 +1068,7 @@ let attempt r i =
     (* A point of interest: its icon alone (unnamed, or fallback when its text
        collides / does not fit), or its icon and its text. *)
     if n >= 1 && Array.length c.ys = n then begin
-      let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
+      let x = world_x r c.xs.(0) c.ys.(0) and y = world_y r c.xs.(0) c.ys.(0) in
       let ib = icon_part c x y in
       if not (hits_box r ib) then
         begin if String.equal c.text "" then
@@ -1080,7 +1096,7 @@ let attempt r i =
     n = 0 || Array.length c.ys <> n || not (c.width >. 0. && c.height >. 0.)
   then false
   else if (not c.line) || n < 2 then begin
-    let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
+    let x = world_x r c.xs.(0) c.ys.(0) and y = world_y r c.xs.(0) c.ys.(0) in
     let hw = (c.width /. 2.) +. c.padding
     and hh = (c.height /. 2.) +. c.padding in
     set_q r.q (x -. hw) (y -. hh) (x +. hw) (y +. hh);
@@ -1156,8 +1172,8 @@ let attempt r i =
    step [k - 1] (and [under = None]): anchors only move apart as zoom grows while boxes
    and [repeat] stay constant, so they fit again together. *)
 let place_kept_point r i =
-  let c = r.cands.(i) and ppu = r.ppu in
-  let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
+  let c = r.cands.(i) in
+  let x = world_x r c.xs.(0) c.ys.(0) and y = world_y r c.xs.(0) c.ys.(0) in
   if c.icon >. 0. then
     let icon_only = String.equal c.text "" in
     take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y ~icon_only
@@ -1183,7 +1199,8 @@ let skip_before_measure r i =
       begin if String.equal c.text "" then (`Try, false)
       else if n < 1 || Array.length c.ys <> n then (`Skip, false)
       else
-        let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu in
+        let x = world_x r c.xs.(0) c.ys.(0)
+        and y = world_y r c.xs.(0) c.ys.(0) in
         let ib = icon_part c x y in
         if hits_box r ib then (`Skip, false)
         else if Same.too_close r.same c.cls c.text x y c.repeat then
@@ -1198,7 +1215,7 @@ let skip_before_measure r i =
       end
     else if n = 0 || Array.length c.ys <> n then (`Skip, false)
     else if (not c.line) || n < 2 then begin
-      let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu in
+      let x = world_x r c.xs.(0) c.ys.(0) and y = world_y r c.xs.(0) c.ys.(0) in
       if Same.too_close r.same c.cls c.text x y c.repeat then (`Skip, false)
       else
         let min_w, min_h =
@@ -1245,7 +1262,8 @@ let resume r ~continue =
         | `Skip, built1 -> built1
         | `Icon_only, built1 ->
             let c = r.cands.(i) in
-            let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu in
+            let x = world_x r c.xs.(0) c.ys.(0)
+            and y = world_y r c.xs.(0) c.ys.(0) in
             take_poi r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y ~icon_only:true
               [ icon_part c x y ];
             built1
@@ -1277,9 +1295,11 @@ let sorted cands =
   Array.stable_sort (fun i j -> compare_candidates cands.(i) cands.(j)) order;
   order
 
-let place ~ppu cands =
+let place ?rotation ~ppu cands =
   let r =
-    start ~ppu cands (Array.make (Array.length cands) None) (sorted cands)
+    start ?rotation ~ppu cands
+      (Array.make (Array.length cands) None)
+      (sorted cands)
   in
   ignore (resume r ~continue:(fun () -> true) : bool);
   finish_run r
@@ -1470,6 +1490,7 @@ let step = 0.25
 
 type chain = {
   base : float;
+  rotation : float * float;
   all : candidate array;
   zooms : (float * float) array;
   by_rank : int array;
@@ -1523,7 +1544,8 @@ let compute_min_step ~base zooms =
   done;
   !best
 
-let chain ?under ?measure ?min_size ?order ~base cands zooms =
+let chain ?under ?(rotation = (1., 0.)) ?measure ?min_size ?order ~base cands
+    zooms =
   if Array.length zooms <> Array.length cands then
     invalid_arg "Label_place.chain";
   (match order with
@@ -1561,6 +1583,7 @@ let chain ?under ?measure ?min_size ?order ~base cands zooms =
   in
   {
     base;
+    rotation;
     all = cands;
     zooms;
     by_rank = (match order with Some o -> o | None -> sorted cands);
@@ -1872,9 +1895,9 @@ let rec advance c k ~continue =
                       in
                       let grid = acquire_grid c in
                       let r =
-                        start ?prior ?measure:c.measure ?min_size:c.min_size
-                          ~measured:c.measured ?under_grid ~grid
-                          ~n_kept_points:kept ~ppu c.all c.shared order
+                        start ~rotation:c.rotation ?prior ?measure:c.measure
+                          ?min_size:c.min_size ~measured:c.measured ?under_grid
+                          ~grid ~n_kept_points:kept ~ppu c.all c.shared order
                       in
                       if need_copy then
                         Array.iter
@@ -1913,7 +1936,8 @@ let computed c = Int_tbl.length c.steps
 (* Work directly in frame metres along [c.xs, c.ys] with monotonic segment cursors: avoids
    allocating scaled [wx, wy] arrays, avoids [Float.hypot], and walks [cum] in O(k + n)
    instead of 3 * (k + 1) binary searches. *)
-let ribbon ~ppu c p ~step =
+let ribbon ?(rotation = (1., 0.)) ~ppu c p ~step =
+  let cos, sin = rotation in
   let xs = c.xs and ys = c.ys in
   let n = Array.length xs in
   let cum = cumulative xs ys in
@@ -1978,10 +2002,17 @@ let ribbon ~ppu c p ~step =
       in
       let tx, ty = if rev then (-.tx, -.ty) else (tx, ty) in
       let nx = -.ty and ny = tx in
+      (* The offset is in the frame, the normal on the turned map. *)
       let px, py =
         if c.offset <>. 0. then
           let off_m = c.offset /. ppu in
           (px -. (nx *. off_m), py +. (ny *. off_m))
         else (px, py)
       in
-      { px; py; nx; ny; u })
+      {
+        px;
+        py;
+        nx = (nx *. cos) +. (ny *. sin);
+        ny = (ny *. cos) -. (nx *. sin);
+        u;
+      })

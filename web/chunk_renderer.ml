@@ -9,11 +9,11 @@ let fill_vertex =
     {|#version 300 es
 uniform highp sampler2D u_points;
 uniform vec2 u_centre;  // view centre, Mercator metres from the chunk's origin
-uniform vec2 u_scale;   // clip units per Mercator metre
+uniform mat2 u_scale;   // clip units per Mercator metre, turned by the bearing
 uniform float u_depth;  // NDC z (0.0 when depth buffer is off)
 void main() {
   vec2 p = texelFetch(u_points, ivec2(gl_VertexID & %d, gl_VertexID >> %d), 0).xy;
-  gl_Position = vec4((p - u_centre) * u_scale, u_depth, 1.0);
+  gl_Position = vec4(u_scale * (p - u_centre), u_depth, 1.0);
 }
 |}
     (width - 1) width_shift
@@ -28,6 +28,7 @@ void main() { o_colour = u_colour; }
 
 let paper_grain_glsl =
   {|uniform vec2 u_grain_vp;
+uniform vec2 u_grain_rot;  // cosine and sine of the bearing
 uniform vec4 u_grain0;
 uniform vec4 u_grain1;
 uniform vec2 u_terrain; // woodland, rock and water; scree and shingle
@@ -111,7 +112,9 @@ float landcover(vec2 q, float grain, float surface) {
 }
 vec4 paper_fill(vec4 colour) {
   if (colour.a < 0.99) return colour;
+  // The paper turns with the map.
   vec2 d = gl_FragCoord.xy - u_grain_vp;
+  d = vec2(d.x * u_grain_rot.x + d.y * u_grain_rot.y, d.y * u_grain_rot.x - d.x * u_grain_rot.y);
   vec2 q0 = d * u_grain0.z + u_grain0.xy;
   vec2 q1 = d * u_grain1.z + u_grain1.xy;
   // q1 is twice q0 modulo 256. Both steps share the middle octave.
@@ -153,13 +156,13 @@ let multi_fill_vertex =
 #extension GL_ANGLE_multi_draw : require
 uniform highp sampler2D u_points;
 uniform vec2 u_centre;
-uniform vec2 u_scale;
+uniform mat2 u_scale;
 uniform vec4 u_colours[%d];
 uniform float u_depths[%d];
 flat out mediump vec4 v_colour;
 void main() {
   vec2 p = texelFetch(u_points, ivec2(gl_VertexID & %d, gl_VertexID >> %d), 0).xy;
-  gl_Position = vec4((p - u_centre) * u_scale, u_depths[gl_DrawID], 1.0);
+  gl_Position = vec4(u_scale * (p - u_centre), u_depths[gl_DrawID], 1.0);
   v_colour = u_colours[gl_DrawID];
 }
 |}
@@ -194,6 +197,7 @@ let pattern_fragment =
 precision highp float;
 uniform vec4 u_colour;         // premultiplied
 uniform vec2 u_half_viewport;  // device pixels
+uniform vec2 u_rot;            // cosine and sine of the bearing
 uniform highp int u_kind;      // 1 hatch, 2 dots, 3 bars, 4 crosses
 uniform vec4 u_pat;            // spacing, row, size, thickness (CSS pixels at the step)
 uniform vec3 u_dir;            // cos angle, sin angle, stagger
@@ -228,6 +232,7 @@ float cover(vec2 f, vec4 st) {
 }
 void main() {
   vec2 f = gl_FragCoord.xy - u_half_viewport;
+  f = vec2(f.x * u_rot.x + f.y * u_rot.y, f.y * u_rot.x - f.x * u_rot.y);
   float c = u_step0.w * cover(f, u_step0);
   if (u_step1.w > 0.0) c += u_step1.w * cover(f, u_step1);
   if (c <= 0.0) discard;
@@ -239,6 +244,7 @@ type decoder = Direct | Via_bytes | Wasm of Tri_wasm.t
 
 type grain_locs = {
   g_vp : [ `vec2 ] WebGL.uniformLocation Js.t;
+  g_rot : [ `vec2 ] WebGL.uniformLocation Js.t;
   g_terrain : [ `vec2 ] WebGL.uniformLocation Js.t;
   g_step0 : [ `vec4 ] WebGL.uniformLocation Js.t;
   g_step1 : [ `vec4 ] WebGL.uniformLocation Js.t;
@@ -247,7 +253,7 @@ type grain_locs = {
 type fill_program = {
   fp : WebGL.program Js.t;
   f_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
-  f_scale : [ `vec2 ] WebGL.uniformLocation Js.t;
+  f_scale : [ `mat2 ] WebGL.uniformLocation Js.t;
   f_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   f_depth : Js.number_t WebGL.uniformLocation Js.t;
   f_grain : grain_locs option;
@@ -298,7 +304,7 @@ type multi_draw = {
   ext : Js.Unsafe.any;
   mp : WebGL.program Js.t;
   m_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
-  m_scale : [ `vec2 ] WebGL.uniformLocation Js.t;
+  m_scale : [ `mat2 ] WebGL.uniformLocation Js.t;
   m_colours : [ `vec4 ] WebGL.uniformLocation Js.t;
   m_depths : Js.number_t WebGL.uniformLocation Js.t;
   m_grain : grain_locs option;
@@ -311,6 +317,7 @@ type multi_draw = {
 type pattern_program = {
   pp : fill_program;
   p_half_viewport : [ `vec2 ] WebGL.uniformLocation Js.t;
+  p_rot : [ `vec2 ] WebGL.uniformLocation Js.t;
   p_kind : int WebGL.uniformLocation Js.t;
   p_pat : [ `vec4 ] WebGL.uniformLocation Js.t;
   p_dir : [ `vec3 ] WebGL.uniformLocation Js.t;
@@ -479,6 +486,7 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
 let grain_locs gl p =
   {
     g_vp = Gl.uniform gl p "u_grain_vp";
+    g_rot = Gl.uniform gl p "u_grain_rot";
     g_terrain = Gl.uniform gl p "u_terrain";
     g_step0 = Gl.uniform gl p "u_grain0";
     g_step1 = Gl.uniform gl p "u_grain1";
@@ -550,6 +558,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     {
       pp;
       p_half_viewport = Gl.uniform gl pp.fp "u_half_viewport";
+      p_rot = Gl.uniform gl pp.fp "u_rot";
       p_kind = Gl.uniform gl pp.fp "u_kind";
       p_pat = Gl.uniform gl pp.fp "u_pat";
       p_dir = Gl.uniform gl pp.fp "u_dir";
@@ -1593,7 +1602,11 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   if t.depth then gl##clearDepth (Js.float 1.);
   gl##clear gl##._COLOR_BUFFER_BIT_;
   let ppu = Camera.pixels_per_unit cam *. cam.dpr in
-  let sx = 2. *. ppu /. w and sy = 2. *. ppu /. h in
+  let set_scale loc =
+    Gl.turned_scale gl loc ~cos:cam.cos ~sin:cam.sin
+      ~sx:(2. *. ppu /. w)
+      ~sy:(2. *. ppu /. h)
+  in
   let cover = terrain_strength woodland_rock_water cam.zoom
   and stones = terrain_strength scree_shingle cam.zoom in
   (* For opaque fills the fourth component is free to identify the surface
@@ -1639,6 +1652,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     fun (locs : grain_locs) ->
       gl##uniform2f locs.g_terrain (Js.float cover) (Js.float stones);
       gl##uniform2f locs.g_vp (Js.float (w /. 2.)) (Js.float (h /. 2.));
+      gl##uniform2f locs.g_rot (Js.float cam.cos) (Js.float cam.sin);
       gl##uniform4f locs.g_step0 (Js.float gx0) (Js.float gy0) (Js.float ik0)
         (Js.float w0);
       gl##uniform4f locs.g_step1 (Js.float gx1) (Js.float gy1) (Js.float ik1)
@@ -1656,6 +1670,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   gl##enable gl##._BLEND;
   gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
   let calls = ref 0 and triangles = ref 0 and segments = ref 0 in
+  let rotation = (cam.cos, cam.sin) in
   let current = ref `None
   and fill_scale_set = ref false
   and multi_scale_set = ref false
@@ -1669,7 +1684,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           gl##bindVertexArray t.vao;
           gl##activeTexture gl##._TEXTURE0;
           if not !fill_scale_set then begin
-            gl##uniform2f t.fp.f_scale (Js.float sx) (Js.float sy);
+            set_scale t.fp.f_scale;
             Option.iter set_grain t.fp.f_grain;
             fill_scale_set := true
           end
@@ -1680,7 +1695,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               gl##bindVertexArray t.vao;
               gl##activeTexture gl##._TEXTURE0;
               if not !multi_scale_set then begin
-                gl##uniform2f md.m_scale (Js.float sx) (Js.float sy);
+                set_scale md.m_scale;
                 Option.iter set_grain md.m_grain;
                 multi_scale_set := true
               end
@@ -1690,16 +1705,17 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           gl##bindVertexArray t.vao;
           gl##activeTexture gl##._TEXTURE0;
           if not !pattern_scale_set then begin
-            gl##uniform2f t.pat.pp.f_scale (Js.float sx) (Js.float sy);
+            set_scale t.pat.pp.f_scale;
+            gl##uniform2f t.pat.p_rot (Js.float cam.cos) (Js.float cam.sin);
             gl##uniform2f t.pat.p_half_viewport
               (Js.float (w /. 2.))
               (Js.float (h /. 2.));
             pattern_scale_set := true
           end
-      | `Line -> Line_program.use t.line ~ppu ~w ~h
+      | `Line -> Line_program.use t.line ~ppu ~rotation ~w ~h
       | `River ->
           let solid, locs = Option.get t.river in
-          Line_program.use ~solid t.line ~ppu ~w ~h;
+          Line_program.use ~solid t.line ~ppu ~rotation ~w ~h;
           set_grain locs
       | `None -> ()
     end
@@ -1795,7 +1811,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   let pass_mask = t.pass_mask in
   let chunk_mask c = if t.layering then c.layered_mask else c.flat_mask in
   let ndc_z r = 1. -. (2. *. float (r + 1) /. float (n_runs + 2)) in
-  let half_w_m = w /. 2. /. ppu and half_h_m = h /. 2. /. ppu in
+  (* Of the box around the view: what is outside it is not drawn. *)
+  let half_w_m, half_h_m =
+    Camera.extent cam (w /. 2. /. ppu) (h /. 2. /. ppu)
+  in
   let fill_hw = half_w_m +. (2. /. ppu) and fill_hh = half_h_m +. (2. /. ppu) in
   let draw_layers accept =
     let draw_chunks chunks =
@@ -2856,9 +2875,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                add ~index:c.index ~origin_x:c.origin_x ~origin_y:c.origin_y
                  c.roads))
         passes);
-  let oc, os =
-    Overlay.draw t.overlays t.line ~cx:cam.cx ~cy:cam.cy ~ppu ~w ~h ~dpr:cam.dpr
-  in
+  let oc, os = Overlay.draw t.overlays t.line cam ~ppu ~w ~h in
   gl##bindVertexArray_ Js.null;
   (* getError waits for the GPU process: a stall of 1 to 5 ms per frame when it is busy
      (measured on the zoom benchmark, more while label images are uploaded). Checked

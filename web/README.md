@@ -130,7 +130,7 @@ and distance calculations keep the original geometry. The chunk cache budget
 includes the retained road points. This works with older format 3 maps too.
 
 Controls: drag to pan, wheel or pinch to zoom around the cursor, double-click to zoom
-in. The overlay shows the zoom, draw calls, triangles and segments drawn, the mean CPU
+in, twist or right-drag to turn. The overlay shows the zoom, draw calls, triangles and segments drawn, the mean CPU
 time to issue a frame (last 60 frames), and the load timings.
 
 **Inertia** (December 15, 2026; `web/inertia/inertia.mli`, the physics, pure and tested
@@ -191,11 +191,32 @@ osmq map-split france.map --out DIR --name france-20261222 --icons-file
 python3 web/deploy_map.py DIR/france-20261222.map --as france --profile cloudflare
 ```
 
+## Turning the map
+
+Two fingers turn the map as they twist, once they have turned by 12 degrees (so that a
+pinch does not), about the point between them; a map left within 7 degrees of north goes
+back to it. With a mouse, drag with the right button, or with Ctrl held: 0.5 degrees per
+pixel, about the centre. A right click without a drag still opens the card of the place,
+when the button is released. On a turned map a compass shows the north; a press on it goes
+back. Links and the saved view keep the angle: `#view=LON,LAT,ZOOM,BEARING`, the bearing
+being the direction at the top of the screen, in degrees clockwise from north, left out
+when it is 0.
+
+`Camera` holds the bearing, with its cosine and sine; `to_screen`, `of_screen`, `offset`
+and `turn` are the only places where it is applied outside the shaders. The chunks are
+looked up by the box around the view (`view_box`), then those outside the view itself are
+left out (`sees`). The light of the relief stays at the top left of the screen: lit from
+below, hills look like hollows. Labels are placed for a bearing (`Label_place`'s
+`rotation`), as they are laid out on the screen. While the map turns they only follow it,
+upright, those that meet being hidden; they are placed again when it stops, or once it has
+turned by 35 degrees (`Camera.label_bearing`).
+
 ## Places, sharing, keyboard
 
 The card of a place (tap a label, or press long or right-click anywhere) marks it with a
 pin; Share gives a link `#view=LON,LAT,ZOOM&pin=LON,LAT&name=NAME` that opens the same card. The
-arrow keys pan, `+` and `-` zoom.
+arrow keys pan, `+` and `-` zoom, Shift with the left or right arrow turns the map by 15
+degrees, and `N` puts north back at the top.
 
 Save adds the place to the favourites (`favourites.ml`): starred on the map, and listed
 by "Favourite places" in the menu. They are kept in this browser only (`localStorage`), so clearing the
@@ -2437,6 +2458,7 @@ tier, with its hysteresis, and the index pages), but does not fetch them
 (`Chunk_loader.set_remote_labels`; `label_request` gives the set and whether its pages
 are in). `Label_remote` (page side) sends the set when it changes, with the records of
 chunks the worker does not know yet (offset, length, store key, whether stored), the zoom,
+the bearing to place for,
 the device pixel ratio and the atlas height. The worker reads each chunk once (by HTTP
 range, coalesced with gaps up to 32 kB into ranges up to 1 MB, at most 6 requests in
 flight; or from the offline
@@ -2459,7 +2481,8 @@ y, scale, reversed), in a `Float64Array`, and for the candidates the page does n
 yet, 16 floats each (their fields and measured width) with their texts and points; the
 typed arrays are transferred, not copied. The worker forgets a chunk's rows when it drops
 the chunk and tells the page (`dropped`). A view message is sent only when the set, the
-zoom, the pages, the ratio or the atlas height change.
+zoom, the bearing, the pages, the ratio or the atlas height change. A result tells the
+bearing it was placed for.
 
 **Staleness.** Each view message bumps a generation (sent back with each result); the
 worker works in slices of 8 ms,

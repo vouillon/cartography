@@ -22,6 +22,8 @@ uniform int u_width_shift;
 uniform int u_first;
 uniform vec2 u_centre;         // view centre, in the coordinates of the points
 uniform float u_ppu;           // device pixels per Mercator metre
+uniform vec2 u_rot;             // cosine and sine of the bearing
+vec2 turned(vec2 v) { return vec2(v.x * u_rot.x - v.y * u_rot.y, v.x * u_rot.y + v.y * u_rot.x); }
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
 uniform mediump float u_half_width;  // device pixels
 uniform float u_depth;         // NDC z for depth testing against opaque fills
@@ -40,8 +42,8 @@ void main() {
     v_len = 0.0;
     return;
   }
-  vec2 pa = (a - u_centre) * u_ppu;
-  vec2 pb = (b - u_centre) * u_ppu;
+  vec2 pa = turned(a - u_centre) * u_ppu;
+  vec2 pb = turned(b - u_centre) * u_ppu;
   float r = max(u_half_width, 0.5) + 1.5;
   if (max(pa.x, pb.x) < -u_half_viewport.x - r || min(pa.x, pb.x) > u_half_viewport.x + r ||
       max(pa.y, pb.y) < -u_half_viewport.y - r || min(pa.y, pb.y) > u_half_viewport.y + r) {
@@ -93,6 +95,8 @@ uniform int u_first;
 uniform int u_last;
 uniform vec2 u_centre;         // view centre, in the coordinates of the points
 uniform float u_ppu;           // device pixels per Mercator metre
+uniform vec2 u_rot;             // cosine and sine of the bearing
+vec2 turned(vec2 v) { return vec2(v.x * u_rot.x - v.y * u_rot.y, v.x * u_rot.y + v.y * u_rot.x); }
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
 uniform float u_half_width;    // device pixels
 uniform int u_butt;            // 1: butt caps at polyline ends; 2: wrapped closed ring (ghosts at u_first-1, u_last+1)
@@ -154,8 +158,8 @@ void main() {
   }
   v_dash = vec2(0.0, 1.0);
   v_scale = 1.0;
-  vec2 pa = (a - u_centre) * u_ppu;
-  vec2 pb = (b - u_centre) * u_ppu;
+  vec2 pa = turned(a - u_centre) * u_ppu;
+  vec2 pb = turned(b - u_centre) * u_ppu;
   float rc = max(u_half_width, 0.5) + 2.0 * abs(u_offset) + (u_mode == 4 ? 6.0 * u_arrow.y : (u_mode == 5 ? 1.5 * u_arrow.y + 2.5 : 2.5));
   if (u_mode >= 7) rc += 12.0 * u_arrow.y;
   if (max(pa.x, pb.x) < -u_half_viewport.x - rc || min(pa.x, pb.x) > u_half_viewport.x + rc ||
@@ -290,12 +294,12 @@ void main() {
   float lp = 0.0, ln = 0.0;
   vec2 tin = vec2(0.0), tout = vec2(0.0);
   if (has_prev) {
-    vec2 dp = (a - prev_pt) * u_ppu;
+    vec2 dp = turned(a - prev_pt) * u_ppu;
     lp = length(dp);
     if (lp > 1e-6) tin = dp / lp;
   }
   if (has_next) {
-    vec2 dn = (next_pt - b) * u_ppu;
+    vec2 dn = turned(next_pt - b) * u_ppu;
     ln = length(dn);
     if (ln > 1e-6) tout = dn / ln;
   }
@@ -521,7 +525,10 @@ type solid_prog = {
   s_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   s_depth : Js.number_t WebGL.uniformLocation Js.t;
   mutable s_last_width : int;
+  s_rot : [ `vec2 ] WebGL.uniformLocation Js.t;
   mutable s_last_ppu : float;
+  mutable s_last_cos : float;
+  mutable s_last_sin : float;
   mutable s_last_w : float;
   mutable s_last_h : float;
   mutable s_last_cx : float;
@@ -576,6 +583,11 @@ type t = {
   mutable last_width : int;
   mutable last_dist_width : int;
   mutable last_ppu : float;
+  rot : [ `vec2 ] WebGL.uniformLocation Js.t;
+  mutable cur_cos : float;
+  mutable cur_sin : float;
+  mutable last_cos : float;
+  mutable last_sin : float;
   mutable last_w : float;
   mutable last_h : float;
   mutable last_cx : float;
@@ -628,7 +640,10 @@ let create_solid (gl : Gl.ctx) ~name ~shade =
       s_colour = Gl.uniform gl sp "u_colour";
       s_depth = Gl.uniform gl sp "u_depth";
       s_last_width = 0;
+      s_rot = Gl.uniform gl sp "u_rot";
       s_last_ppu = nan;
+      s_last_cos = nan;
+      s_last_sin = nan;
       s_last_w = nan;
       s_last_h = nan;
       s_last_cx = nan;
@@ -703,6 +718,11 @@ let create (gl : Gl.ctx) =
     last_width = 0;
     last_dist_width = 0;
     last_ppu = nan;
+    rot = Gl.uniform gl p "u_rot";
+    cur_cos = 1.;
+    cur_sin = 0.;
+    last_cos = nan;
+    last_sin = nan;
     last_w = nan;
     last_h = nan;
     last_cx = nan;
@@ -742,7 +762,7 @@ let invalidate_tex1 t =
   t.tex1_dirty <- true;
   t.bound_dist <- None
 
-let use ?solid t ~ppu ~w ~h =
+let use ?solid t ~ppu ~rotation:(cos, sin) ~w ~h =
   let gl = t.gl in
   gl##bindVertexArray t.vao;
   (* A texture on unit 1 whatever is drawn (the sampler is part of the full program). *)
@@ -755,6 +775,8 @@ let use ?solid t ~ppu ~w ~h =
   gl##activeTexture gl##._TEXTURE0;
   t.bound_points <- None;
   t.cur_ppu <- ppu;
+  t.cur_cos <- cos;
+  t.cur_sin <- sin;
   t.cur_w <- w;
   t.cur_h <- h;
   match solid with
@@ -828,6 +850,11 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
         gl##uniform1f s.s_ppu (Js.float t.cur_ppu);
         s.s_last_ppu <- t.cur_ppu
       end;
+      if t.cur_cos <>. s.s_last_cos || t.cur_sin <>. s.s_last_sin then begin
+        gl##uniform2f s.s_rot (Js.float t.cur_cos) (Js.float t.cur_sin);
+        s.s_last_cos <- t.cur_cos;
+        s.s_last_sin <- t.cur_sin
+      end;
       if t.cur_w <>. s.s_last_w || t.cur_h <>. s.s_last_h then begin
         gl##uniform2f s.s_half_viewport
           (Js.float (t.cur_w /. 2.))
@@ -875,6 +902,11 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
       if t.cur_ppu <>. t.last_ppu then begin
         gl##uniform1f t.ppu (Js.float t.cur_ppu);
         t.last_ppu <- t.cur_ppu
+      end;
+      if t.cur_cos <>. t.last_cos || t.cur_sin <>. t.last_sin then begin
+        gl##uniform2f t.rot (Js.float t.cur_cos) (Js.float t.cur_sin);
+        t.last_cos <- t.cur_cos;
+        t.last_sin <- t.cur_sin
       end;
       if t.cur_w <>. t.last_w || t.cur_h <>. t.last_h then begin
         gl##uniform2f t.half_viewport

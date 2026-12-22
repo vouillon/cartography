@@ -12,6 +12,7 @@ let vertex =
     {|#version 300 es
 uniform vec2 u_centre;     // view centre - reference point, frame metres
 uniform float u_ppu;       // device pixels per metre
+uniform vec2 u_rot;        // cosine and sine of the bearing
 uniform vec2 u_half;       // half the drawing buffer, device pixels
 uniform float u_now;       // ms
 uniform vec2 u_atlas;      // atlas size, pixels
@@ -41,7 +42,8 @@ void main() {
     return;
   }
   vec2 p = (a_anchor - u_centre) * u_ppu;
-  p.y = -p.y;
+  // The texts are laid out for the bearing; only the anchors turn.
+  p = vec2(p.x * u_rot.x - p.y * u_rot.y, -(p.x * u_rot.y + p.y * u_rot.x));
   if (a_misc.w > 0.5) p = floor(p + u_half + 0.5) - u_half;
   p += a_offset;
   gl_Position = vec4(p.x / u_half.x, -p.y / u_half.y, 0.0, 1.0);
@@ -245,6 +247,7 @@ type t = {
   palette : Typed_array.float32Array Js.t;
   u_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_ppu : Js.number_t WebGL.uniformLocation Js.t;
+  u_rot : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_half : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_now : Js.number_t WebGL.uniformLocation Js.t;
   u_atlas : [ `vec2 ] WebGL.uniformLocation Js.t;
@@ -261,6 +264,10 @@ type t = {
   mutable last_own : P.ranking option;  (** Of the last job made. *)
   mutable last_pois : P.ranking option;
   mutable shown : (int list * int) option;  (** The job and step of [items]. *)
+  mutable shown_bearing : float;
+      (** The bearing ({!Camera.t.label_bearing}) they were placed for. *)
+  mutable chain_bearing : float;
+      (** That of the job and of the set being prepared, without the worker. *)
   mutable step : step option;  (** Its labels. *)
   mutable n_placed : int;  (** In [step], points of interest apart. *)
   mutable n_pois : int;
@@ -282,6 +289,7 @@ type t = {
   mutable raster_pending : bool;
   mutable reset_in_box : bool;
       (** Texts near the view left for the next frames. *)
+  mutable layout_bearing : float;
   mutable layout_zoom : float;
   mutable dirty : bool;
   mutable pending : bool;  (** The view's step is not shown yet. *)
@@ -495,6 +503,7 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     palette;
     u_centre = Gl.uniform gl p "u_centre";
     u_ppu = Gl.uniform gl p "u_ppu";
+    u_rot = Gl.uniform gl p "u_rot";
     u_half = Gl.uniform gl p "u_half";
     u_now = Gl.uniform gl p "u_now";
     u_atlas = Gl.uniform gl p "u_atlas";
@@ -510,6 +519,8 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     last_own = None;
     last_pois = None;
     shown = None;
+    shown_bearing = 0.;
+    chain_bearing = 0.;
     step = None;
     n_placed = 0;
     n_pois = 0;
@@ -526,6 +537,7 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     dropped = 0;
     raster_pending = false;
     reset_in_box = false;
+    layout_bearing = 0.;
     layout_zoom = nan;
     dirty = false;
     pending = false;
@@ -785,11 +797,7 @@ let decode t ~pass i (ch : Map_labels.t) =
 (* ---- Placement ---- *)
 
 (* The view box widened by [margin] of its size on each side, frame coordinates. *)
-let view_box (cam : Camera.t) margin =
-  let s = Camera.pixels_per_unit cam in
-  let hw = cam.width /. 2. /. s *. (1. +. (2. *. margin))
-  and hh = cam.height /. 2. /. s *. (1. +. (2. *. margin)) in
-  (cam.cx -. hw, cam.cy -. hh, cam.cx +. hw, cam.cy +. hh)
+let view_box (cam : Camera.t) margin = Camera.view_box cam ~margin
 
 (* How far it reaches from its anchor, CSS pixels ({!P.reach}). *)
 let reach ?(icon_only = false) (c : P.candidate) =
@@ -1031,10 +1039,15 @@ let is_below t (cam : Camera.t) =
       cam.zoom <. P.step_zoom ~base:(base_of t key) k -. hide_margin
   | None -> false
 
+(* The view has turned since the labels shown were placed: they follow it, upright, and
+   may meet until placed again. *)
+let is_turned t (cam : Camera.t) =
+  t.hide && Option.is_some t.shown && cam.bearing <>. t.shown_bearing
+
 (* The labels of step [k] of the job replace those shown: kept ones keep their fade,
    new ones fade in, the others fade out; near a new box around the view (as the
    unrestricted list of all the labels placed, there). *)
-let apply_step t (cam : Camera.t) ~key ~k ~cand ~reach
+let apply_step t (cam : Camera.t) ~key ~k ~bearing ~cand ~reach
     (own_placed : P.placed array) (poi_placed : P.placed array) =
   let time = now () -. t.base in
   let ppu = Camera.pixels_per_unit cam in
@@ -1120,7 +1133,8 @@ let apply_step t (cam : Camera.t) ~key ~k ~cand ~reach
   t.step <- Some s;
   t.raster_box <- box;
   t.reset_in_box <- false;
-  t.shown <- Some (key, k)
+  t.shown <- Some (key, k);
+  t.shown_bearing <- bearing
 
 let apply t (cam : Camera.t) j k (own_placed : P.placed array)
     (poi_placed : P.placed array) =
@@ -1134,7 +1148,7 @@ let apply t (cam : Camera.t) j k (own_placed : P.placed array)
     else poi_cands.(poi_placed.(r - n0).cand)
   in
   let placed_of r = if r < n0 then own_placed.(r) else poi_placed.(r - n0) in
-  apply_step t cam ~key:j.key ~k ~cand
+  apply_step t cam ~bearing:t.chain_bearing ~key:j.key ~k ~cand
     ~reach:(fun r -> reach ~icon_only:(placed_of r).icon_only (cand r))
     own_placed poi_placed;
   (* After a worker fallback, once a local step replaces [t.step] we can release
@@ -1175,7 +1189,11 @@ let work t (cam : Camera.t) (j : job) ~deadline =
   let k = P.level ~base:j.base cam.zoom in
   let applied = ref false in
   begin match t.shown with
-  | Some (key, k') when List.equal Int.equal key j.key && k' = k -> ()
+  | Some (key, k')
+    when List.equal Int.equal key j.key
+         && k' = k
+         && t.shown_bearing =. t.chain_bearing ->
+      ()
   | _ -> (
       j.frames <- j.frames + 1;
       (* The points of interest's chain advances the labels' first (under it). *)
@@ -1238,7 +1256,9 @@ let min_size t _ (c : P.candidate) =
 (* A chain over the candidates of a pass, in their order (merged, not sorted again). *)
 let make_chain ?under t ~base (pass : pass) =
   t.chains <- t.chains + 1;
-  P.chain ?under ~measure:(measure t) ~min_size:(min_size t)
+  P.chain ?under
+    ~rotation:(Camera.rotation t.chain_bearing)
+    ~measure:(measure t) ~min_size:(min_size t)
     ~order:(P.ranking_order pass.ranking)
     ~base
     (P.ranking_cands pass.ranking)
@@ -1443,6 +1463,7 @@ let remote_shown t (cam : Camera.t) =
   | Some (key, k) ->
       List.equal Int.equal key t.remote_key
       && k = P.level ~base:(base_of t key) cam.zoom
+      && t.shown_bearing =. cam.label_bearing
   | None -> false
 
 (* With the worker (labelworker=1): the view's label chunks and zoom sent; a result of
@@ -1486,7 +1507,7 @@ let update_remote t rm (cam : Camera.t) =
       ~atlas_gen:(Text_atlas.generation t.atlas)
   end;
   Label_remote.view r ~key ~pages_ok ~map_ok:q.map_ok ~zoom:cam.zoom
-    ~dpr:cam.dpr
+    ~bearing:cam.label_bearing ~dpr:cam.dpr
     ~ah:(Text_atlas.height t.atlas);
   let applied = ref false in
   (match Label_remote.take r with
@@ -1504,7 +1525,7 @@ let update_remote t rm (cam : Camera.t) =
       in
       let r0 = Label_remote.frame_read_ms r in
       Label_remote.mark r "apply";
-      apply_step t cam ~key:res.key ~k:res.k
+      apply_step t cam ~key:res.key ~k:res.k ~bearing:res.bearing
         ~cand:(fun i -> Label_remote.read r (entry i))
         ~reach:(fun i ->
           Label_remote.reach ~icon_only:(placed_of i).icon_only (entry i))
@@ -1548,6 +1569,11 @@ let update_local t (cam : Camera.t) set =
     t.job <- None;
     t.prep <- None;
     drop_placed t
+  end;
+  if cam.label_bearing <>. t.chain_bearing then begin
+    t.job <- None;
+    t.prep <- None;
+    t.chain_bearing <- cam.label_bearing
   end;
   let deadline =
     t_start
@@ -1593,7 +1619,8 @@ let update_local t (cam : Camera.t) set =
         | Some (key, k) ->
             not
               (List.equal Int.equal key j.key
-              && k = P.level ~base:j.base cam.zoom)
+              && k = P.level ~base:j.base cam.zoom
+              && t.shown_bearing =. t.chain_bearing)
         | None -> true)
     | None -> false);
   tidy t cam ~raster:(not applied) t_start
@@ -1719,10 +1746,14 @@ let set_contours t cam ~step candidates =
                 let dx = (a.x -. px) *. ppu and dy = (a.y -. py) *. ppu in
                 (dx *. dx) +. (dy *. dy) <. r2
             | `Icon (px, py, x0, y0, x1, y1) ->
-                let dx = (a.x -. px) *. ppu and dy = (a.y -. py) *. ppu in
+                let dx, dy =
+                  Camera.turn cam ((a.x -. px) *. ppu) ((a.y -. py) *. ppu)
+                in
                 dx >. x0 && dx <. x1 && -.dy >. y0 && -.dy <. y1
             | `Box (px, py, hw, hh) ->
-                let dx = (a.x -. px) *. ppu and dy = (a.y -. py) *. ppu in
+                let dx, dy =
+                  Camera.turn cam ((a.x -. px) *. ppu) ((a.y -. py) *. ppu)
+                in
                 abs_float dx <. hw && abs_float dy <. hh
           in
           hit || go (i + 1)
@@ -1854,9 +1885,9 @@ let grow t ~vertices ~indices =
 (* [f x0 y0 x1 y1] for the boxes of an item (CSS pixels from the view's centre, y up), with
    [pad] times its padding: an icon's and text's, a text's, or along a line label's
    ribbon (every other strip, from [strips]). *)
-let item_boxes ~ppu ~cx ~cy ~pad it (strips : P.strip array) f =
+let item_boxes cam ~pad it (strips : P.strip array) f =
   let c = it.c in
-  let x = (it.p.x -. cx) *. ppu and y = (it.p.y -. cy) *. ppu in
+  let x, y = Camera.offset cam (it.p.x, it.p.y) in
   let pd = pad *. c.padding in
   if Array.length strips > 0 then begin
     let hh = (c.height /. 2.) +. pd in
@@ -1864,7 +1895,7 @@ let item_boxes ~ppu ~cx ~cy ~pad it (strips : P.strip array) f =
     let i = ref 0 in
     while !i < n do
       let (s : P.strip) = strips.(!i) in
-      let sx = (s.px -. cx) *. ppu and sy = (s.py -. cy) *. ppu in
+      let sx, sy = Camera.offset cam (s.px, s.py) in
       f (sx -. hh) (sy -. hh) (sx +. hh) (sy +. hh);
       i := if !i = n - 1 then n else min (n - 1) (!i + 2)
     done
@@ -1900,7 +1931,6 @@ let declutter t (cam : Camera.t) ~below entries =
     begin if cam.width >. 0. && cam.height >. 0. then begin
       let t0 = now () in
       let ppu = Camera.pixels_per_unit cam in
-      let cx = cam.cx and cy = cam.cy in
       (* The grid: over twice the view around its centre, boxes beyond its edges in its
          edge cells. *)
       let gw = max 1 (int_of_float (Float.ceil (2. *. cam.width /. dc_cell)))
@@ -1960,7 +1990,7 @@ let declutter t (cam : Camera.t) ~below entries =
         (it.c.line && path_length it *. ppu <. it.c.width)
         ||
         let hit = ref false in
-        item_boxes ~ppu ~cx ~cy ~pad:1. it strips (fun x0 y0 x1 y1 ->
+        item_boxes cam ~pad:1. it strips (fun x0 y0 x1 y1 ->
             if not !hit then hit := meets x0 y0 x1 y1);
         !hit
       in
@@ -1973,14 +2003,14 @@ let declutter t (cam : Camera.t) ~below entries =
               it.hid <- hidden_now;
               incr hidden
             end
-            else item_boxes ~ppu ~cx ~cy ~pad:1. it strips add
+            else item_boxes cam ~pad:1. it strips add
           else if it.dir <. 0. then
             if not (Float.is_nan it.hid) then ()
             else if collides it strips then begin
               it.hid <- hidden_now;
               it.t0 <- hidden_now
             end
-            else item_boxes ~ppu ~cx ~cy ~pad:1. it strips add)
+            else item_boxes cam ~pad:1. it strips add)
         entries;
       t.hidden <- !hidden;
       let dt = now () -. t0 in
@@ -2021,7 +2051,7 @@ let layout t (cam : Camera.t) =
       t.step
   end;
   let time = t0 -. t.base in
-  let below = is_below t cam in
+  let below = is_below t cam || is_turned t cam in
   let ppu = Camera.pixels_per_unit cam and dpr = cam.dpr in
   t.ref_x <- cam.cx;
   t.ref_y <- cam.cy;
@@ -2055,7 +2085,8 @@ let layout t (cam : Camera.t) =
           in
           let strips =
             if c.line && (not c.shield) && not already_hidden then
-              P.ribbon ~ppu c it.p ~step:(Float.max 3. (c.height /. 2.5))
+              P.ribbon ~rotation:(cam.cos, cam.sin) ~ppu c it.p
+                ~step:(Float.max 3. (c.height /. 2.5))
             else [||]
           in
           Some (it, text, icon, strips)
@@ -2143,12 +2174,17 @@ let layout t (cam : Camera.t) =
   in
   List.iter
     (fun ((a : Relief.contour), (e : Text_atlas.entry)) ->
+      let tx, ty =
+        (* Along the contour (down), on the turned map; read from left to right. *)
+        let x, y = Camera.turn cam a.tx (-.a.ty) in
+        if cam.bearing <>. 0. && x <. 0. then (-.x, y) else (x, -.y)
+      in
       let corner x y =
         let dx = float x -. (float e.w /. 2.)
         and dy = float y -. (float e.h /. 2.) in
         vert ~ax:a.x ~ay:a.y
-          ~ox:((dx *. a.tx) -. (dy *. a.ty))
-          ~oy:((dx *. a.ty) +. (dy *. a.tx))
+          ~ox:((dx *. tx) -. (dy *. ty))
+          ~oy:((dx *. ty) +. (dy *. tx))
           ~u:(float (e.x + x))
           ~w:(float (e.y + y))
           ~cls ~t0:(-.fade_in_ms) ~dir:1. ~snap:0.
@@ -2239,6 +2275,7 @@ let layout t (cam : Camera.t) =
   t.n_indices <- !ni;
   t.n_vertices <- !nv;
   t.layout_zoom <- cam.zoom;
+  t.layout_bearing <- cam.bearing;
   t.dirty <- false;
   t.layouts <- t.layouts + 1;
   t.layout_ms <- now () -. t0;
@@ -2249,6 +2286,7 @@ let layout t (cam : Camera.t) =
    rescale via uniform [u_ppu] alone. *)
 let needs_layout t (cam : Camera.t) =
   t.dirty
+  || cam.bearing <>. t.layout_bearing
   || cam.zoom <>. t.layout_zoom
      && (t.has_lines || t.hidden > 0 || is_below t cam)
 
@@ -2288,6 +2326,7 @@ let draw t (cam : Camera.t) =
           (Js.float (cam.cx -. t.ref_x))
           (Js.float (cam.cy -. t.ref_y));
         gl##uniform1f t.u_ppu (Js.float (Camera.pixels_per_unit cam *. cam.dpr));
+        gl##uniform2f t.u_rot (Js.float cam.cos) (Js.float cam.sin);
         gl##uniform2f t.u_half (Js.float (w /. 2.)) (Js.float (h /. 2.));
         gl##uniform1f t.u_now (Js.float (now () -. t.base));
         gl##uniform2f t.u_atlas
@@ -2334,7 +2373,9 @@ let shown_current t (cam : Camera.t) =
     | Some j when Option.is_none t.prep -> (
         match t.shown with
         | Some (key, k) ->
-            List.equal Int.equal key j.key && k = P.level ~base:j.base cam.zoom
+            List.equal Int.equal key j.key
+            && k = P.level ~base:j.base cam.zoom
+            && t.shown_bearing =. cam.label_bearing
         | None -> false)
     | _ -> false
 
@@ -2498,7 +2539,6 @@ let declutter_stats (t : t) : declutter_stats =
 
 let overlaps t (cam : Camera.t) =
   let ppu = Camera.pixels_per_unit cam in
-  let cx = cam.cx and cy = cam.cy in
   let hw = cam.width /. 2. and hh = cam.height /. 2. in
   let boxes =
     List.filter_map
@@ -2506,11 +2546,12 @@ let overlaps t (cam : Camera.t) =
         let c = it.c in
         let strips =
           if c.line && not c.shield then
-            P.ribbon ~ppu c it.p ~step:(Float.max 3. (c.height /. 2.5))
+            P.ribbon ~rotation:(cam.cos, cam.sin) ~ppu c it.p
+              ~step:(Float.max 3. (c.height /. 2.5))
           else [||]
         in
         let l = ref [] in
-        item_boxes ~ppu ~cx ~cy ~pad:0. it strips (fun x0 y0 x1 y1 ->
+        item_boxes cam ~pad:0. it strips (fun x0 y0 x1 y1 ->
             if x0 <. hw && x1 >. -.hw && y0 <. hh && y1 >. -.hh then
               l := (x0, y0, x1, y1) :: !l);
         if List.is_empty !l then None else Some (Array.of_list !l))
@@ -2713,7 +2754,6 @@ type picked = {
 
 let pick t (cam : Camera.t) (sx, sy) =
   let ppu = Camera.pixels_per_unit cam in
-  let cx = cam.cx and cy = cam.cy in
   let qx = sx -. (cam.width /. 2.) and qy = (cam.height /. 2.) -. sy in
   let best = ref None in
   let consider it dx dy =
@@ -2760,11 +2800,12 @@ let pick t (cam : Camera.t) (sx, sy) =
         let c = it.c in
         let strips =
           if c.line && not c.shield then
-            P.ribbon ~ppu c it.p ~step:(Float.max 3. (c.height /. 2.5))
+            P.ribbon ~rotation:(cam.cos, cam.sin) ~ppu c it.p
+              ~step:(Float.max 3. (c.height /. 2.5))
           else [||]
         in
         let hit = ref false in
-        item_boxes ~ppu ~cx ~cy ~pad:0. it strips (fun x0 y0 x1 y1 ->
+        item_boxes cam ~pad:0. it strips (fun x0 y0 x1 y1 ->
             if
               qx >=. x0 -. pad_px
               && qx <=. x1 +. pad_px
@@ -2772,7 +2813,7 @@ let pick t (cam : Camera.t) (sx, sy) =
               && qy <=. y1 +. pad_px
             then hit := true);
         if !hit then
-          let ix = (it.p.x -. cx) *. ppu and iy = (it.p.y -. cy) *. ppu in
+          let ix, iy = Camera.offset cam (it.p.x, it.p.y) in
           let dx = qx -. ix and dy = qy -. iy in
           consider it dx dy
       end)

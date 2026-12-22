@@ -28,6 +28,7 @@ type result = {
   base : float;  (** The base zoom of its chains. *)
   k : int;  (** The step. *)
   dpr : float;  (** The pixel ratio its texts were measured at. *)
+  bearing : float;  (** The bearing they were placed for. *)
   own : entry array;  (** Of the first chain, one per label placed. *)
   own_placed : Label_place.placed array;
       (** [cand] indexes [own]; [boxes] empty. *)
@@ -80,13 +81,15 @@ val view :
   pages_ok:bool ->
   map_ok:bool ->
   zoom:float ->
+  bearing:float ->
   dpr:float ->
   ah:int ->
   unit
 (** The label chunks of the view (the loader's, with the margin), whether their
     pages are all loaded, whether the view's geometry is loaded (the worker
-    counts the label chunks it reads before), the zoom, the pixel ratio and the
-    atlas's height: sent when one of them changed. *)
+    counts the label chunks it reads before), the zoom, the bearing to place
+    for, the pixel ratio and the atlas's height: sent when one of them changed.
+*)
 
 val take : t -> result option
 (** The last result received, once. Results sent before the last change of ratio

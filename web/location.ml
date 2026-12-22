@@ -254,7 +254,9 @@ let update_overlay t =
         | Some deg when Float.is_finite deg ->
             t.heading_el##removeAttribute (Js.string "display");
             t.heading_el##setAttribute (Js.string "transform")
-              (Js.string (Printf.sprintf "rotate(%.1f)" (norm_deg deg)))
+              (Js.string
+                 (Printf.sprintf "rotate(%.1f)"
+                    (norm_deg (deg -. t.cam.bearing))))
         | _ ->
             t.heading_el##setAttribute (Js.string "display") (Js.string "none")
       end

@@ -1,4 +1,4 @@
-(** The view: Web Mercator, north up, no rotation.
+(** The view: Web Mercator, turned by a bearing (0: north up), seen from above.
 
     Positions are Mercator metres relative to the pack's origin
     ({!Map_format.Map_pack.frame}), in float64; only the small differences to
@@ -14,6 +14,14 @@ type t = {
   mutable width : float;
   mutable height : float;  (** Canvas size, CSS pixels. *)
   mutable dpr : float;
+  mutable bearing : float;
+      (** The direction at the top of the screen, degrees clockwise from north,
+          in [\[0, 360)]. Change it with {!set_bearing}. *)
+  mutable cos : float;
+  mutable sin : float;  (** Of the bearing; exactly 1 and 0 to the north. *)
+  mutable label_bearing : float;
+      (** The bearing the labels are placed for: that of the view, but while it
+          turns, when they only follow it ({!Label_layer}). *)
 }
 
 val create : unit -> t
@@ -22,6 +30,25 @@ val max_zoom : float
 
 val pixels_per_unit : t -> float
 (** CSS pixels per Mercator metre. *)
+
+val set_bearing : t -> float -> unit
+(** About the centre of the view. *)
+
+val difference : float -> float -> float
+(** [difference a b]: from bearing [a] to [b] the shortest way, in
+    [(-180, 180\]]. *)
+
+val rotation : float -> float * float
+(** The cosine and the sine of a bearing. *)
+
+val turn : t -> float -> float -> float * float
+(** From east and north to right and up on the screen (no change of scale). *)
+
+val unturn : t -> float -> float -> float * float
+(** The inverse of {!turn}. *)
+
+val offset : t -> float * float -> float * float
+(** A frame point from the centre of the screen: CSS pixels, right and up. *)
 
 val to_screen : t -> float * float -> float * float
 val of_screen : t -> float * float -> float * float
@@ -32,6 +59,10 @@ val pan : t -> dx:float -> dy:float -> unit
 
 val zoom_at : t -> float * float -> float -> unit
 (** [zoom_at c p dz] changes the zoom by [dz], keeping the point under the
+    screen position [p] in place. *)
+
+val turn_at : t -> float * float -> float -> unit
+(** [turn_at c p d] adds [d] degrees to the bearing, keeping the point under the
     screen position [p] in place. *)
 
 val clamp_zoom : float -> float
@@ -49,6 +80,25 @@ val zoom_to :
     [centre] and [anchor] taken before a change of zoom, the result does not
     depend on the camera in between, and is exactly that of {!zoom_at} for the
     same change (the wheel's easing lands where a direct zoom would). *)
+
+val extent : t -> float -> float -> float * float
+(** The width and height, along east and north, of the box around a box of the
+    given width and height on the screen (or the reverse). *)
+
+val view_box : t -> margin:float -> float * float * float * float
+(** The box [(min_x, min_y, max_x, max_y)], in the frame, around the view
+    widened by [margin] of its size on each side. *)
+
+val sees :
+  t ->
+  margin:float ->
+  min_x:float ->
+  min_y:float ->
+  max_x:float ->
+  max_y:float ->
+  bool
+(** Whether a box of the frame that meets {!view_box} also meets the view
+    itself, which is smaller when turned. *)
 
 val fit : t -> min_x:float -> min_y:float -> max_x:float -> max_y:float -> unit
 (** Centres on a box and zooms so that it fills the canvas (with a small

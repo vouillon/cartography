@@ -38,6 +38,9 @@ let texts =
        données d'altitude ouvertes." );
     ("Mapterhorn and its sources", "Mapterhorn et ses sources");
     ("Zoom in", "Zoom avant");
+    ("Back to north", "Revenir au nord");
+    ( "Back to north (drag with the right button to turn the map)",
+      "Revenir au nord (glisser avec le bouton droit pour tourner la carte)" );
     ("Zoom out", "Zoom arrière");
     ("Fullscreen", "Plein écran");
     ("Exit fullscreen", "Quitter le plein écran");

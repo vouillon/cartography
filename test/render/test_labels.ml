@@ -1438,6 +1438,71 @@ let test_kept_band () =
      the step below (one chain)"
     one ""
 
+(* On a turned map: as the candidates themselves turned the other way are placed on a map
+   north up, with the same boxes, and the texts warped the same; and a text that would be
+   upside down is reversed. *)
+let test_rotation () =
+  let ppu = 0.8 in
+  let turned bearing (c : P.candidate) =
+    let a = bearing *. Float.pi /. 180. in
+    let cos = Float.cos a and sin = Float.sin a in
+    {
+      c with
+      xs = Array.map2 (fun x y -> (x *. cos) -. (y *. sin)) c.xs c.ys;
+      ys = Array.map2 (fun x y -> (x *. sin) +. (y *. cos)) c.xs c.ys;
+    }
+  in
+  let near a b = Float.abs (a -. b) < 1e-3 in
+  let same_boxes a b =
+    List.length a = List.length b
+    && List.for_all2
+         (fun (a, b, c, d) (e, f, g, h) ->
+           near a e && near b f && near c g && near d h)
+         a b
+  in
+  List.iter
+    (fun bearing ->
+      let a = bearing *. Float.pi /. 180. in
+      let cos = Float.cos a and sin = Float.sin a in
+      let rotation = (cos, sin) in
+      let cands = random_cands (Random.State.make [| 11 |]) 400 in
+      let there = Array.map (turned bearing) cands in
+      let p = P.place ~rotation ~ppu cands and q = P.place ~ppu there in
+      let same (p : P.placed) (q : P.placed) =
+        p.cand = q.cand
+        && Bool.equal p.reversed q.reversed
+        && near ((p.x *. cos) -. (p.y *. sin)) q.x
+        && near ((p.x *. sin) +. (p.y *. cos)) q.y
+        && near p.s q.s && same_boxes p.boxes q.boxes
+        && ((not cands.(p.cand).line)
+           ||
+           let r = P.ribbon ~rotation ~ppu cands.(p.cand) p ~step:4.
+           and t = P.ribbon ~ppu there.(q.cand) q ~step:4. in
+           Array.length r = Array.length t
+           && Array.for_all2
+                (fun (r : P.strip) (t : P.strip) ->
+                  near ((r.px *. cos) -. (r.py *. sin)) t.px
+                  && near ((r.px *. sin) +. (r.py *. cos)) t.py
+                  && near r.nx t.nx && near r.ny t.ny)
+                r t)
+      in
+      check
+        (Printf.sprintf "placed on a map turned by %g degrees" bearing)
+        (Array.length p > 50
+        && Array.length p = Array.length q
+        && Array.for_all2 same p q)
+        (Printf.sprintf "%d and %d placed" (Array.length p) (Array.length q)))
+    [ 30.; 135.; 200.; 300. ];
+  let road = cand ~id:1 ~line:true ~width:80. [ 0.; 400. ] [ 0.; 0. ] in
+  let reversed bearing =
+    let a = bearing *. Float.pi /. 180. in
+    (P.place ~rotation:(Float.cos a, Float.sin a) ~ppu:1. [| road |]).(0)
+      .reversed
+  in
+  check "a street's name turned upside down is reversed"
+    ((not (reversed 0.)) && (not (reversed 60.)) && reversed 180.)
+    ""
+
 (* Kept by class (December 15, 2026): among the labels with an icon, one kept from the
    step below is tried ahead of the labels of its class (category) not kept only: just
    before the best of them when it outranks it; the others by priority. A café kept
@@ -2334,6 +2399,7 @@ let () =
   test_instances ();
   test_two_pass ();
   test_kept_band ();
+  test_rotation ();
   test_kept_class ();
   test_format ();
   test_format_v2 ();

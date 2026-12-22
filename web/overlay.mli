@@ -89,12 +89,10 @@ val align :
 val draw :
   t ->
   Line_program.t ->
-  cx:float ->
-  cy:float ->
+  Camera.t ->
   ppu:float ->
   w:float ->
   h:float ->
-  dpr:float ->
   int * int
-(** Draws every layer, the view centred on [(cx, cy)] (frame coordinates):
-    returns the draw calls and the segments. Leaves the line program current. *)
+(** Draws every layer in the view: returns the draw calls and the segments.
+    Leaves the line program current. *)

@@ -148,9 +148,10 @@ let align t iter_chunks =
         l.alignment)
     t.layers
 
-let draw t lp ~cx ~cy ~ppu ~w ~h ~dpr =
+let draw t lp (cam : Camera.t) ~ppu ~w ~h =
+  let cx = cam.cx and cy = cam.cy and dpr = cam.dpr in
   let view =
-    let x = w /. (2. *. ppu) and y = h /. (2. *. ppu) in
+    let x, y = Camera.extent cam (w /. (2. *. ppu)) (h /. (2. *. ppu)) in
     {
       min_x = cx -. x;
       min_y = cy -. y;
@@ -166,7 +167,7 @@ let draw t lp ~cx ~cy ~ppu ~w ~h ~dpr =
         (fun b ->
           if b.count > 1 then begin
             if not !used then begin
-              Line_program.use lp ~ppu ~w ~h;
+              Line_program.use lp ~ppu ~rotation:(cam.cos, cam.sin) ~w ~h;
               Line_program.set_centre lp cx cy;
               used := true
             end;

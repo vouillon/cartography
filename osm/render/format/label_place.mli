@@ -9,6 +9,11 @@
     candidates changes, never while panning, and labels never flicker under a
     pan.
 
+    {b Turned map} (December 23, 2026). With a [rotation], the cosine and the
+    sine of the bearing at the top of the screen (default: north), the world
+    pixels are those of the map turned so: the texts are upright, or read left
+    to right, on the turned screen. What is placed stays in frame coordinates.
+
     {b Order.} Candidates are taken by decreasing priority, then increasing OSM
     type, id and piece ({!Map_format.Map_labels.compare_label}): the result
     depends on the set of candidates, not on their order in the array (so not on
@@ -114,7 +119,8 @@ type placed = {
       (** The boxes it occupies, world pixels: [x0, y0, x1, y1]. *)
 }
 
-val place : ppu:float -> candidate array -> placed array
+val place :
+  ?rotation:float * float -> ppu:float -> candidate array -> placed array
 (** In placement order. *)
 
 val compare_candidates : candidate -> candidate -> int
@@ -265,6 +271,7 @@ type chain
 
 val chain :
   ?under:chain ->
+  ?rotation:float * float ->
   ?measure:(int -> candidate -> candidate) ->
   ?min_size:(int -> candidate -> float * float) ->
   ?order:int array ->
@@ -358,7 +365,13 @@ type strip = {
   u : float;  (** Position across the text, 0 (left edge) to 1 (right edge). *)
 }
 
-val ribbon : ppu:float -> candidate -> placed -> step:float -> strip array
+val ribbon :
+  ?rotation:float * float ->
+  ppu:float ->
+  candidate ->
+  placed ->
+  step:float ->
+  strip array
 (** The text's image warped along the path: boundaries every [step] CSS pixels
     (and at both ends) across the text's width; the image's column [u] goes from
     [p - n h / 2] to [p + n h / 2]. Normals are averaged over the text's height,

@@ -32,7 +32,11 @@ val wheel_notch : t -> time:float -> float * float -> float -> unit
     the ease's target (from the current zoom when none is in progress), anchored
     at what is under [p] now. Stops a fling. *)
 
+val turning : t -> bool
+(** {!move_to} is changing the bearing. *)
+
 val move_to :
+  ?bearing:float ->
   t ->
   time:float ->
   duration_ms:float ->
@@ -41,9 +45,10 @@ val move_to :
   zoom:float ->
   unit
 (** [move_to m ~time ~duration_ms ~cx ~cy ~zoom]: smoothly eases the camera to
-    [(cx, cy, zoom)] over [duration_ms] milliseconds (or snaps at once when
-    inertia is disabled or [duration_ms <= 0]). Stops any fling or wheel ease.
-*)
+    [(cx, cy, zoom)], and to [bearing] the shortest way (default: that of the
+    camera, or of the move in progress), over [duration_ms] milliseconds (or
+    snaps at once when inertia is disabled or [duration_ms <= 0]). Stops any
+    fling or wheel ease. *)
 
 val stop : t -> unit
 (** Stops everything where it is (a press; a scripted move). *)

@@ -125,7 +125,7 @@ type t = {
   mutable want_mark : int;
   mutable wanted_list : int list;
   dirty : bool ref;
-  mutable last_cam : (float * float * float * float * float) option;
+  mutable last_cam : (float * float * float * float * float * float) option;
   mutable visible : int list;
       (** Of the current tier, in the view (no margin). *)
   mutable label_view : int list;
@@ -361,15 +361,8 @@ let push_delivery t x =
   end
 
 let view_box (cam : Camera.t) ~margin =
-  let s = Camera.pixels_per_unit cam in
-  let hw = cam.width /. 2. /. s *. (1. +. (2. *. margin))
-  and hh = cam.height /. 2. /. s *. (1. +. (2. *. margin)) in
-  {
-    Map_chunk.min_x = cam.cx -. hw;
-    min_y = cam.cy -. hh;
-    max_x = cam.cx +. hw;
-    max_y = cam.cy +. hh;
-  }
+  let min_x, min_y, max_x, max_y = Camera.view_box cam ~margin in
+  { Map_chunk.min_x; min_y; max_x; max_y }
 
 (* ---- Eviction ---- *)
 
@@ -1062,9 +1055,7 @@ and start_checked t store (range : int Chunk_policy.range) =
       let items =
         List.map
           (fun i ->
-            ( key t i,
-              t.m.chunks.(i).offset -. part_base,
-              t.m.chunks.(i).prefix ))
+            (key t i, t.m.chunks.(i).offset -. part_base, t.m.chunks.(i).prefix))
           range.items
       in
       let p, abort =
@@ -1364,7 +1355,20 @@ and refill t =
 
 (* ---- Selection ---- *)
 
-let tier_chunks t k box = Map_manifest.search t.m ~tier:k box
+(* Of the chunks meeting the box around the view, those meeting the view: on a phone
+   turned by 45 degrees the box is over twice as large. *)
+let in_view t (cam : Camera.t) ~margin l =
+  if cam.bearing =. 0. then l
+  else
+    List.filter
+      (fun i ->
+        let b : Map_chunk.box = t.m.chunks.(i).box in
+        Camera.sees cam ~margin ~min_x:b.min_x ~min_y:b.min_y ~max_x:b.max_x
+          ~max_y:b.max_y)
+      l
+
+let tier_chunks t cam k ~margin box =
+  in_view t cam ~margin (Map_manifest.search t.m ~tier:k box)
 
 (* The pages the view needs (M10): those of tier [k] (with the margin), of tier 0, and
    of the label chunks of tier [k]; asked for, and the view waits for them to look
@@ -1413,15 +1417,16 @@ let update t (cam : Camera.t) =
   t.spent <- 0.;
   let same_cam =
     match t.last_cam with
-    | Some (cx, cy, zoom, w, h) ->
+    | Some (cx, cy, zoom, w, h, bearing) ->
         cx =. cam.cx && cy =. cam.cy && zoom =. cam.zoom && w =. cam.width
-        && h =. cam.height
+        && h =. cam.height && bearing =. cam.bearing
     | None -> false
   in
   if same_cam && not !(t.dirty) then schedule_slice t
   else begin
     t.dirty := false;
-    t.last_cam <- Some (cam.cx, cam.cy, cam.zoom, cam.width, cam.height);
+    t.last_cam <-
+      Some (cam.cx, cam.cy, cam.zoom, cam.width, cam.height, cam.bearing);
     let tiers = t.m.tiers in
     let k =
       match t.forced with
@@ -1453,14 +1458,16 @@ let update t (cam : Camera.t) =
         wl := i :: !wl
       end
     in
-    let wide_chunks = tier_chunks t k wide in
+    let wide_chunks = tier_chunks t cam k ~margin:t.margin wide in
     List.iter mark wide_chunks;
-    let tier0_view = tier_chunks t 0 view in
+    let tier0_view = tier_chunks t cam 0 ~margin:0. view in
     List.iter mark tier0_view;
     let label_view =
       if t.labels_on then
         List.concat_map
-          (fun j -> Map_manifest.search_labels t.m ~tier:j wide)
+          (fun j ->
+            in_view t cam ~margin:t.margin
+              (Map_manifest.search_labels t.m ~tier:j wide))
           t.label_tiers_on
       else []
     in
@@ -1468,7 +1475,9 @@ let update t (cam : Camera.t) =
     t.wanted_list <- !wl;
     let visible =
       if k = 0 then tier0_view
-      else List.filter (fun i -> meets t.m.chunks.(i).box view) wide_chunks
+      else
+        List.filter (fun i -> meets t.m.chunks.(i).box view) wide_chunks
+        |> in_view t cam ~margin:0.
     in
     t.visible <- visible;
     t.label_view <- label_view;
@@ -1525,7 +1534,9 @@ let update t (cam : Camera.t) =
       let found =
         List.find_map
           (fun j ->
-            let cs = if j = 0 then tier0_view else tier_chunks t j view in
+            let cs =
+              if j = 0 then tier0_view else tier_chunks t cam j ~margin:0. view
+            in
             if complete j cs then Some (j, cs) else None)
           others
       in
