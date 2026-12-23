@@ -78,6 +78,7 @@ val draw :
   ?hedge:bool ->
   ?crossing:float ->
   ?dash:dash * int ->
+  ?ramp:bool ->
   ?offset:float ->
   ?depth:float ->
   t ->
@@ -86,19 +87,21 @@ val draw :
   colour:Map_format.Map_pack.colour ->
   half_width:float ->
   unit
-(** [half_width] in device pixels; [count >= 2]. With [~hedge:true], a hedge
-    from above: uneven edges and leaves (an opaque [colour]). With
-    [~crossing:dpr], each polyline is one segment along a road of [half_width]:
-    a pedestrian crossing there, stripes of [colour] over the road's width and
-    darker ground between them. With [~butt:true], the ends of the polylines
-    (next to a break point) are cut square at the end point instead of rounded
-    (joins stay round); every polyline must then be followed by a break point.
-    With [~wrapped:true], the range is a single closed ring whose ghost
-    neighbour vertices sit at [first - 1] and [first + count], so the start/end
-    vertex forms a seamless offset miter join and bisector clip identical to
-    interior vertices. With [~arrows:(spacing, dpr)] (spacing in device pixels),
-    one-way arrows instead of the stroke: within a road of [half_width] (half a
-    CSS pixel of road left on each side of the head), in the direction of the
+(** [half_width] in device pixels; [count >= 2]. With [~ramp:true], the colours
+    are those of the texture of unit 4, a row stretched along the line (by the
+    bound distances), instead of [colour]. With [~hedge:true], a hedge from
+    above: uneven edges and leaves (an opaque [colour]). With [~crossing:dpr],
+    each polyline is one segment along a road of [half_width]: a pedestrian
+    crossing there, stripes of [colour] over the road's width and darker ground
+    between them. With [~butt:true], the ends of the polylines (next to a break
+    point) are cut square at the end point instead of rounded (joins stay
+    round); every polyline must then be followed by a break point. With
+    [~wrapped:true], the range is a single closed ring whose ghost neighbour
+    vertices sit at [first - 1] and [first + count], so the start/end vertex
+    forms a seamless offset miter join and bisector clip identical to interior
+    vertices. With [~arrows:(spacing, dpr)] (spacing in device pixels), one-way
+    arrows instead of the stroke: within a road of [half_width] (half a CSS
+    pixel of road left on each side of the head), in the direction of the
     points, 10 to 15 CSS pixels long, about one per [spacing] pixels (at least 8
     lengths) of each segment at least 0.4 [spacing] long (none on shorter
     segments: arrows are placed per segment, in the fragment shader, so the cost

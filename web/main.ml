@@ -1379,10 +1379,13 @@ let install_panel app r =
           match app.relief with
           | None -> ""
           | Some rel -> (
-              Elevation_profile.set_route elevation ~key:(Route_ui.route_key r)
+              Elevation_profile.set_route elevation
+                ~coloured:(Route_ui.shows_climbs r) ~key:(Route_ui.route_key r)
                 ~length_m:dist_m (fun () -> Route_ui.samples r);
-              Elevation_profile.sample elevation (fun ~fx ~fy ->
-                  Relief.elevation_level_at rel app.frame ~fx ~fy);
+              if
+                Elevation_profile.sample elevation (fun ~fx ~fy ->
+                    Relief.elevation_level_at rel app.frame ~fx ~fy)
+              then Route_ui.set_climbs r (Elevation_profile.climbs elevation);
               match Elevation_profile.climb elevation with
               | Some (up, dn) ->
                   Printf.sprintf "· ↑ %.0f m ↓ %.0f m" (Float.round up)
@@ -3780,6 +3783,7 @@ let attach_route app overlays (r, routing_info) =
   (* routeprefetch=1: the skeleton fetched at load, not at the first point (M10). *)
   let ru =
     Route_ui.create ~dx ~dy
+      ~slopes:(match param "slopes" with Some "0" -> false | _ -> true)
       ~prefetch:
         (match param "routeprefetch" with Some "1" -> true | _ -> false)
       ~on_change:(fun () ->

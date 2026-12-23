@@ -390,6 +390,13 @@ void main() {
   v_len = len;
   v_butt = vec2(butt_a ? 1.0 : 0.0, butt_b ? 1.0 : 0.0);
   v_arrow = vec4(clip_a, clip_b);
+  if (u_mode == -3) {
+    // The place of both ends along the line, from 0 to 1.
+    int j = seg + u_dist_shift;
+    vec2 sl = texelFetch(u_dist, ivec2(j & u_dist_mask, j >> u_dist_wshift), 0).xy;
+    float e = texelFetch(u_dist, ivec2((j+1) & u_dist_mask, (j+1) >> u_dist_wshift), 0).x;
+    v_ground = vec2(sl.x, e) / max(sl.y, 1e-6);
+  }
   if (u_mode == 6)
     v_ground = u_centre + vec2(p.x * u_rot.x + p.y * u_rot.y, p.y * u_rot.x - p.x * u_rot.y) / u_ppu;
   gl_Position = vec4(p / u_half_viewport, u_depth, 1.0);
@@ -428,6 +435,7 @@ uniform float u_half_width;
 uniform highp int u_mode;
 uniform vec4 u_dash;
 uniform float u_offset;
+uniform mediump sampler2D u_ramp;  // mode -3: colours along the line
 out vec4 o_colour;
 float hash(vec2 p) {
   vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -568,6 +576,12 @@ void main() {
   float alpha = (clamp(u_half_width + 0.5 - d, 0.0, 1.0)
               - clamp(0.5 - u_half_width - d, 0.0, 1.0)) * cover;
   if (alpha <= 0.0) discard;
+  if (u_mode == -3) {
+    float n = float(textureSize(u_ramp, 0).x);
+    float s = mix(v_ground.x, v_ground.y, clamp(v_pos.x / max(v_len, 1e-3), 0.0, 1.0));
+    o_colour = textureLod(u_ramp, vec2((s * (n - 1.0) + 0.5) / n, 0.5), 0.0) * alpha;
+    return;
+  }
   o_colour = u_colour * alpha;
 }
 |}
@@ -727,6 +741,7 @@ let create (gl : Gl.ctx) =
   gl##useProgram p;
   gl##uniform1i points 0;
   gl##uniform1i (Gl.uniform gl p "u_dist") 1;
+  gl##uniform1i (Gl.uniform gl p "u_ramp") 4;
   gl##activeTexture gl##._TEXTURE1;
   let empty = storage gl ~width:1 ~capacity:1 in
   let float_texels : WebGL.pixelType = Js.Unsafe.get gl (Js.string "FLOAT") in
@@ -890,7 +905,8 @@ let chevron_step ~spacing ~ppu =
 
 let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
     ?arrow_shift ?chevrons ?portals ?bridge_shadow ?(hedge = false) ?crossing
-    ?dash ?(offset = 0.) ?(depth = 0.) t ~first ~count ~colour ~half_width =
+    ?dash ?(ramp = false) ?(offset = 0.) ?(depth = 0.) t ~first ~count ~colour
+    ~half_width =
   if count >= 2 && half_width >. 0.01 && colour.Map_format.Map_pack.a >. 0.001
   then begin
     let gl = t.gl in
@@ -898,8 +914,8 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
       (not butt) && (not wrapped) && Option.is_none arrows
       && Option.is_none chevrons && Option.is_none portals
       && Option.is_none bridge_shadow
-      && (not hedge) && Option.is_none crossing && Option.is_none dash
-      && offset =. 0.
+      && (not hedge) && (not ramp) && Option.is_none crossing
+      && Option.is_none dash && offset =. 0.
     then begin
       let s = t.solid in
       if t.active_prog != `Solid then begin
@@ -1105,7 +1121,13 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
                 gl##uniform2f t.arrow (Js.float 0.) (Js.float dpr);
                 t.last_arrow_s <- nan;
                 -2
-            | None -> if hedge then 6 else 0
+            | None ->
+                if ramp then begin
+                  set_distances 0;
+                  -3
+                end
+                else if hedge then 6
+                else 0
           in
           if t.last_mode <> mode then begin
             gl##uniform1i t.mode mode;

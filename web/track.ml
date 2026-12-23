@@ -384,7 +384,7 @@ let refresh t =
               Elevation_profile.resample l.points (fun i ->
                   let x, y = coord l i in
                   (x, y, l.ele.(i))));
-          Elevation_profile.sample t.profile t.lookup;
+          ignore (Elevation_profile.sample t.profile t.lookup : bool);
           match Elevation_profile.climb t.profile with
           | Some (up, down) -> [ Printf.sprintf "↑ %.0f m ↓ %.0f m" up down ]
           | None -> []

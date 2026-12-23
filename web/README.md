@@ -328,6 +328,15 @@ on the map. Heights are read from the terrain tiles in memory, at the level of t
 a long route seen whole has coarse heights, refined where it is zoomed in. Every sample
 keeps the finest height seen while the route lasts.
 
+On foot and by bike, the climbs are in colour, on the map and in the chart, with a key below
+it: from 3%, 6% and 10%; the flat, the descents and what has no known height keep the colour
+of the route (`slopes=0`: all of it). A stretch shorter than a fortieth of the route (250 m
+to 1 km) is merged with its neighbour of the closest slope, and the colour of a block is that
+of its slope from end to end: a short wall in a gentle climb does not show, pointing at the
+chart gives the slope there. The colours are a row of texels stretched along the line drawn,
+by the distances that place the chevrons (`Line_program`, `~ramp`), so that they follow it
+where it is smoothed or moved onto the roads. GPX traces are not coloured.
+
 ## Search
 
 The button at the top right (or `/`) searches the map's places by name

@@ -11,7 +11,12 @@ type t
 (** The layers of one map, drawn in creation order. *)
 
 type layer
-type style = Stroke | Shadow of float | Chevrons of float
+
+type style =
+  | Stroke
+  | Shadow of float
+  | Chevrons of float
+  | Ramp  (** As [Stroke], in the colours of {!set_ramp} if any. *)
 
 type batch = {
   first : int;
@@ -54,6 +59,10 @@ val set_route :
   int
 (** Upload a route, optionally smoothing it and measuring distances for
     chevrons. Returns the point count for the drawing batches. *)
+
+val set_ramp : t -> layer -> Typed_array.uint8Array Js.t option -> unit
+(** RGBA colours at equal steps along the line, for the batches of style [Ramp].
+*)
 
 val set_batches : layer -> batch list -> unit
 

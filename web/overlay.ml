@@ -1,13 +1,14 @@
 open Js_of_ocaml
 open Map_format
 
-type style = Stroke | Shadow of float | Chevrons of float
+type style = Stroke | Shadow of float | Chevrons of float | Ramp
 
 type layer = {
   mutable texture : WebGL.texture Js.t;
   width : int;
   mutable capacity : int;
   mutable distances : WebGL.texture Js.t option;
+  mutable ramp : WebGL.texture Js.t option;
   mutable batches : batch list;
   mutable select : (view -> batch list) option;
   mutable alignment : Route_alignment.t option;
@@ -49,6 +50,7 @@ let layer t ~capacity =
       width;
       capacity;
       distances = None;
+      ramp = None;
       batches = [];
       select = None;
       alignment = None;
@@ -115,6 +117,38 @@ let set_route t l view ~points ~smooth ~on_align =
       upload_route t l xy distances ~points;
       points
 
+let set_ramp t l colours =
+  let gl = t.gl in
+  Option.iter (fun tex -> gl##deleteTexture tex) l.ramp;
+  l.ramp <- None;
+  Option.iter
+    (fun (a : Typed_array.uint8Array Js.t) ->
+      let tex = gl##createTexture in
+      gl##activeTexture gl##._TEXTURE4;
+      gl##bindTexture gl##._TEXTURE_2D_ tex;
+      let i = Js.Unsafe.inject in
+      ignore
+        (Js.Unsafe.meth_call gl "texImage2D"
+           [|
+             i gl##._TEXTURE_2D_;
+             i 0;
+             i gl##._RGBA;
+             i (a##.length / 4);
+             i 1;
+             i 0;
+             i gl##._RGBA;
+             i gl##._UNSIGNED_BYTE_;
+             i a;
+           |]);
+      let p k v = gl##texParameteri gl##._TEXTURE_2D_ k v in
+      p gl##._TEXTURE_MIN_FILTER_ gl##._LINEAR;
+      p gl##._TEXTURE_MAG_FILTER_ gl##._LINEAR;
+      p gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
+      p gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
+      gl##activeTexture gl##._TEXTURE0;
+      l.ramp <- Some tex)
+    colours
+
 let set_batches l b =
   if List.is_empty b then l.alignment <- None;
   l.batches <- b
@@ -174,7 +208,16 @@ let draw t lp (cam : Camera.t) ~ppu ~w ~h =
             Line_program.bind_points lp ~texture:l.texture ~width:l.width;
             let hw = b.width_px *. dpr /. 2. in
             (match b.style with
-            | Stroke ->
+            | Ramp when Option.is_some l.ramp && Option.is_some l.distances ->
+                let gl = t.gl in
+                gl##activeTexture gl##._TEXTURE4;
+                gl##bindTexture gl##._TEXTURE_2D_ (Option.get l.ramp);
+                gl##activeTexture gl##._TEXTURE0;
+                Line_program.bind_distances lp ~texture:(Option.get l.distances)
+                  ~width:l.width;
+                Line_program.draw lp ~ramp:true ~first:b.first ~count:b.count
+                  ~colour:b.colour ~half_width:hw
+            | Stroke | Ramp ->
                 Line_program.draw lp ~first:b.first ~count:b.count
                   ~colour:b.colour ~half_width:hw
             | Shadow spread ->

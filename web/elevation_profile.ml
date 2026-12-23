@@ -3,9 +3,11 @@ open Map_format
 
 type t = {
   cam : Camera.t;
+  id : int;  (** Of the gradient of its chart. *)
   root : Dom_html.divElement Js.t;
   text : Dom_html.divElement Js.t;
   chart : Dom_html.divElement Js.t;
+  legend : Dom_html.divElement Js.t;
   dot : Dom_html.divElement Js.t;  (** On the map. *)
   mutable key : (int * int * float) option;
   mutable xs : float array;  (** Frame coordinates. *)
@@ -14,6 +16,9 @@ type t = {
   mutable levels : int array;
   mutable length_m : float;
   mutable fresh : bool;  (** Heights given with the line, not drawn yet. *)
+  mutable coloured : bool;
+  mutable climbs : int array;
+      (** The level of each sample; empty: not shown. *)
   mutable climb : (float * float) option;
   mutable span : (float * float) option;  (** The lowest and highest. *)
   mutable at : int option;  (** The sample pointed at. *)
@@ -62,6 +67,93 @@ let slope t i =
   let a = max 0 (i - k) and b = min (n - 1) (i + k) in
   let d = float (b - a) *. step and dh = t.heights.(b) -. t.heights.(a) in
   if d >. 1. && Float.is_finite dh then Some (100. *. dh /. d) else None
+
+(* From yellow to crimson, darker as it is steeper: told apart without seeing the hues,
+   and lighter than the edge of the route. *)
+let climb_levels =
+  [| (3., (255, 214, 10)); (6., (250, 95, 35)); (10., (200, 10, 50)) |]
+
+let level_of s =
+  Array.fold_left
+    (fun n (from, _) -> if s >=. from then n + 1 else n)
+    0 climb_levels
+
+let climb_colour level =
+  if level <= 0 then None else Some (snd climb_levels.(level - 1))
+
+(* A stretch of samples [first] to [last]; [slope] is nan where heights are unknown. *)
+type stretch = { first : int; last : int; slope : float }
+
+(* The climbs in blocks: stretches of one level, the shortest merged with its neighbour
+   of the closest slope until none is too short to be seen as such. The level of a block
+   is that of its slope from end to end. *)
+let find_climbs t =
+  let n = count t in
+  let step = t.length_m /. float (max 1 (n - 1)) in
+  let mean first last =
+    let a = max 0 (first - 1) in
+    let d = float (last - a) *. step in
+    if d >. 0. then 100. *. (t.heights.(last) -. t.heights.(a)) /. d else nan
+  in
+  let make first last known =
+    { first; last; slope = (if known then mean first last else nan) }
+  in
+  let known i = Option.is_some (slope t i) in
+  let level i = match slope t i with Some s -> level_of s | None -> -1 in
+  let runs =
+    let acc = ref [] and first = ref 0 in
+    for i = 1 to n do
+      if i = n || level i <> level !first then begin
+        acc := make !first (i - 1) (known !first) :: !acc;
+        first := i
+      end
+    done;
+    ref (Array.of_list (List.rev !acc))
+  in
+  let least =
+    let m = Float.max 250. (Float.min 1000. (t.length_m /. 40.)) in
+    int_of_float (Float.ceil (m /. Float.max 0.1 step))
+  in
+  let size r = r.last - r.first + 1 in
+  let rec merge () =
+    let a = !runs in
+    let far i k =
+      if k < 0 || k >= Array.length a || Float.is_nan a.(k).slope then infinity
+      else Float.abs (a.(k).slope -. a.(i).slope)
+    in
+    let best = ref (-1) in
+    Array.iteri
+      (fun i r ->
+        if
+          size r < least
+          && Float.is_finite (Float.min (far i (i - 1)) (far i (i + 1)))
+          && (!best < 0 || size r < size a.(!best))
+        then best := i)
+      a;
+    if !best >= 0 then begin
+      let i = !best in
+      let k = if far i (i - 1) <=. far i (i + 1) then i - 1 else i in
+      let one = make a.(k).first a.(k + 1).last true in
+      runs :=
+        Array.concat
+          [
+            Array.sub a 0 k;
+            [| one |];
+            Array.sub a (k + 2) (Array.length a - k - 2);
+          ];
+      merge ()
+    end
+  in
+  merge ();
+  let levels = Array.make n 0 in
+  Array.iter
+    (fun r ->
+      if Float.is_finite r.slope then
+        Array.fill levels r.first (size r) (level_of r.slope))
+    !runs;
+  levels
+
+let climbs t = t.climbs
 
 let place_dot t ~visible =
   let hide () = t.dot##.style##.display := Js.string "none" in
@@ -158,7 +250,33 @@ let ticks lo hi =
   in
   from (Float.ceil (lo /. step) *. step) []
 
+let css_colour level =
+  match climb_colour level with
+  | Some (r, g, b) -> Printf.sprintf "rgb(%d,%d,%d)" r g b
+  | None -> "var(--ui-accent)"
+
+(* What the colours of the climbs mean, when there are some. *)
+let show_key t =
+  let some = Array.exists (fun l -> l > 0) t.climbs in
+  t.legend##.style##.display := Js.string (if some then "" else "none");
+  if some then begin
+    let n = Array.length climb_levels in
+    let entry i (from, _) =
+      let percent s = Tr.f "%s%%" [ s ] in
+      let from = Printf.sprintf "%.0f" from in
+      Printf.sprintf {|<span><i style="background:%s"></i>%s</span>|}
+        (css_colour (i + 1))
+        (if i = n - 1 then percent (from ^ "+")
+         else percent (Printf.sprintf "%s–%.0f" from (fst climb_levels.(i + 1))))
+    in
+    t.legend##.innerHTML :=
+      Js.string
+        (Printf.sprintf "<span>%s</span>%s" (Tr.s "Climbs")
+           (String.concat "" (Array.to_list (Array.mapi entry climb_levels))))
+  end
+
 let draw t =
+  show_key t;
   match t.span with
   | None ->
       t.chart##.style##.display := Js.string "none";
@@ -213,8 +331,32 @@ let draw t =
         end
       done;
       stop ();
-      add {|<path class="area" d="%s"/><path class="line" d="%s"/>|}
-        (Buffer.contents area) (Buffer.contents line);
+      (* The line in the colours of the climbs: a stop on each side of a change. *)
+      let coloured = Array.length t.climbs = n in
+      if coloured then begin
+        add
+          {|<defs><linearGradient id="climbs%d" gradientUnits="userSpaceOnUse" x1="%.0f" y1="0" x2="%.0f" y2="0">|}
+          t.id left (w -. 6.);
+        let stop i level =
+          add {|<stop offset="%.4f" style="stop-color:%s"/>|}
+            (float i /. float (max 1 (n - 1)))
+            (css_colour level)
+        in
+        Array.iteri
+          (fun i level ->
+            if i = 0 || i = n - 1 then stop i level
+            else if level <> t.climbs.(i - 1) then begin
+              stop i t.climbs.(i - 1);
+              stop i level
+            end)
+          t.climbs;
+        add "</linearGradient></defs>"
+      end;
+      add {|<path class="area" d="%s"/><path class="line" %s d="%s"/>|}
+        (Buffer.contents area)
+        (if coloured then Printf.sprintf {|style="stroke:url(#climbs%d)"|} t.id
+         else "")
+        (Buffer.contents line);
       add
         {|<text x="%.0f" y="%.0f">0</text><text x="%.0f" y="%.0f" text-anchor="end">%s</text><g class="cursor"></g></svg>|}
         left (height -. 3.) (w -. 6.) (height -. 3.)
@@ -223,6 +365,7 @@ let draw t =
       set_attr t.chart "aria-valuemax" (string_of_int (max 0 (n - 1)))
 
 let forget t =
+  t.climbs <- [||];
   t.climb <- None;
   t.span <- None;
   t.at <- None;
@@ -275,7 +418,8 @@ let resample n point =
     List.rev (!last :: !acc)
   end
 
-let set_route t ~key ~length_m points =
+let set_route ?(coloured = false) t ~key ~length_m points =
+  t.coloured <- coloured;
   let same (a, b, c) (a', b', c') = a = a' && b = b' && c =. c' in
   if not (Option.equal same t.key (Some key)) then begin
     let pts = Array.of_list (points ()) in
@@ -332,11 +476,13 @@ let sample t lookup =
     t.xs;
   if !changed then begin
     let known = measure t in
+    t.climbs <- (if t.coloured && count t > 1 then find_climbs t else [||]);
     if Option.is_none t.span then t.at <- None;
     t.root##.style##.display := Js.string (if known > 0 then "" else "none");
     draw t;
     show_cursor t
-  end
+  end;
+  !changed
 
 let redraw t =
   if Option.is_some t.span then begin
@@ -344,7 +490,10 @@ let redraw t =
     show_cursor t
   end
 
+let created = ref 0
+
 let create cam =
+  incr created;
   let div cls =
     let d = Dom_html.createDiv document in
     d##.className := Js.string cls;
@@ -353,6 +502,7 @@ let create cam =
   let root = div "route-elevation"
   and text = div "elevation-text"
   and chart = div "elevation-chart"
+  and legend = div "elevation-key"
   and dot = Dom_html.createDiv document in
   dot##.className := Js.string "elevation-dot";
   root##.style##.display := Js.string "none";
@@ -366,13 +516,16 @@ let create cam =
     ];
   Dom.appendChild root text;
   Dom.appendChild root chart;
+  Dom.appendChild root legend;
   Dom.appendChild document##.body dot;
   let t =
     {
       cam;
+      id = !created;
       root;
       text;
       chart;
+      legend;
       dot;
       key = None;
       xs = [||];
@@ -381,6 +534,8 @@ let create cam =
       levels = [||];
       length_m = 0.;
       fresh = false;
+      coloured = false;
+      climbs = [||];
       climb = None;
       span = None;
       at = None;

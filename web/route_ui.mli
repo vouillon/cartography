@@ -15,6 +15,7 @@ type t
 val create :
   ?dx:float ->
   ?dy:float ->
+  ?slopes:bool ->
   ?prefetch:bool ->
   ?on_change:(unit -> unit) ->
   Overlay.t ->
@@ -106,6 +107,13 @@ val route_bounds : t -> (float * float * float * float) option
 
 val route_key : t -> int * int * float
 (** Differs from one route computed to the next. *)
+
+val shows_climbs : t -> bool
+(** Climbs are in colour: not by car, nor with [slopes:false] at {!create}. *)
+
+val set_climbs : t -> int array -> unit
+(** Colours the climbs, from their levels ({!Elevation_profile.climbs}) at the
+    {!samples}. *)
 
 val samples : t -> (float * float * float) list
 (** The route for {!Elevation_profile.set_route}; empty without a route. *)

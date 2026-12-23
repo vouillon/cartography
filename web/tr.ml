@@ -166,6 +166,8 @@ let texts =
     ("height unknown", "altitude inconnue");
     ("flat", "plat");
     ("slope %s%%", "pente %s %%");
+    ("Climbs", "Montées");
+    ("%s%%", "%s %%");
     ( "This browser cannot keep the trace: it will be gone after a reload",
       "Ce navigateur ne peut pas garder la trace : elle disparaîtra au \
        rechargement" );

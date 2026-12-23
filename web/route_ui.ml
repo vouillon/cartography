@@ -68,6 +68,8 @@ type t = {
   mutable status : int;  (** Of the last route; 2: none attempted. *)
   mutable failed_leg : int;  (** The first without a route when [status = 1]. *)
   mutable version : int;  (** Of [poly]. *)
+  slopes : bool;  (** Climbs in colour. *)
+  mutable climbs_of : int;  (** The version whose climbs are shown. *)
   log : (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t;
   mutable logged : int;
   mutable gen : int;
@@ -94,8 +96,8 @@ let report_fetch_error e =
   in
   Gl.report ("routing: fetching routing data: " ^ Js.to_string text)
 
-let create ?(dx = 0.) ?(dy = 0.) ?(prefetch = false) ?(on_change = Fun.id)
-    overlays routing ~profile =
+let create ?(dx = 0.) ?(dy = 0.) ?(slopes = true) ?(prefetch = false)
+    ?(on_change = Fun.id) overlays routing ~profile =
   (* In drawing order: the markers over the route. The texture grows with the routes
      (Overlay.set_points): the bound on a route's points, all of the pack's shape points,
      is too large a texture for a country. *)
@@ -125,6 +127,8 @@ let create ?(dx = 0.) ?(dy = 0.) ?(prefetch = false) ?(on_change = Fun.id)
       slots = [| None; None |];
       route_layer;
       marker_layer;
+      slopes;
+      climbs_of = -1;
       snap_ms = nan;
       route_ms = nan;
       customize_ms = Array.make (Routing.metric_count routing) nan;
@@ -213,7 +217,35 @@ let update_markers t =
             (2. *. marker_radius))
         shown)
 
+(* Climbs are for those who feel them. *)
+let shows_climbs t =
+  t.slopes
+  && not
+       (String.equal
+          (String.lowercase_ascii (profile_names t).(t.profile))
+          "car")
+
+let set_climbs t levels =
+  t.climbs_of <- t.version;
+  let n = Array.length levels in
+  if t.status = 0 && n > 1 && shows_climbs t then begin
+    let a = new%js Typed_array.uint8Array (4 * n) in
+    Array.iteri
+      (fun i level ->
+        let r, g, b =
+          Option.value ~default:(138, 43, 226)
+            (Elevation_profile.climb_colour level)
+        in
+        List.iteri
+          (fun k v -> Typed_array.set a ((4 * i) + k) v)
+          [ r; g; b; 255 ])
+      levels;
+    Overlay.set_ramp t.overlays t.route_layer (Some a)
+  end
+  else Overlay.set_ramp t.overlays t.route_layer None
+
 let update_route t =
+  if t.climbs_of <> t.version then set_climbs t [||];
   if t.status = 0 then begin
     let smooth =
       match String.lowercase_ascii (profile_names t).(t.profile) with
@@ -232,7 +264,7 @@ let update_route t =
       [
         batch route_shadow 9. (Shadow 3.5);
         batch route_casing 9. Stroke;
-        batch route_inline 5.5 Stroke;
+        batch route_inline 5.5 Ramp;
         batch route_chevron 5.8 (Chevrons 72.);
       ]
   end

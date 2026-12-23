@@ -23,19 +23,28 @@ val resample :
     included. *)
 
 val set_route :
+  ?coloured:bool ->
   t ->
   key:int * int * float ->
   length_m:float ->
   (unit -> (float * float * float) list) ->
   unit
 (** The line {!resample}d, asked for only when [key] is not that of the last.
-    Heights known are kept; the others are for {!sample} to find. *)
+    Heights known are kept; the others are for {!sample} to find. With
+    [coloured] (default [false]), the climbs show in colour, with a key. *)
 
 val clear : t -> unit
 
-val sample : t -> (fx:float -> fy:float -> (float * int) option) -> unit
-(** Looks the heights up again (with their level: finer replaces coarser) and
-    redraws the chart if some changed. *)
+val climb_colour : int -> (int * int * int) option
+(** Of a level of {!climbs}; none for 0: flat, downhill or unknown. *)
+
+val climbs : t -> int array
+(** The level of steepness at each sample, in blocks long enough to be seen;
+    empty for a route not [coloured]. *)
+
+val sample : t -> (fx:float -> fy:float -> (float * int) option) -> bool
+(** Whether some changed. Looks the heights up again (with their level: finer
+    replaces coarser) and redraws the chart if some changed. *)
 
 val redraw : t -> unit
 (** The panel was shown: its width may differ. *)
