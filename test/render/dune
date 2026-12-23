@@ -224,3 +224,10 @@
  (name test_polyline_lod)
  (modules test_polyline_lod)
  (libraries map_format))
+
+; The lines of the pitches, the crossings, the heights of the buildings: synthetic tables.
+
+(test
+ (name test_markings)
+ (modules test_markings)
+ (libraries engine osm_geometry osm_render map_format))

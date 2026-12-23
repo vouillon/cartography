@@ -383,7 +383,63 @@ type chunk = {
 }
 
 (* Of a building, by its class, from the lowest. *)
-type height = Light | Ordinary | Major
+(* The height of a building, from the level its map gives (Building_height), else from
+   its class. *)
+type height = Known of int | Light | Ordinary | Major
+
+let same_height a b =
+  match (a, b) with
+  | Known a, Known b -> a = b
+  | Light, Light | Ordinary, Ordinary | Major, Major -> true
+  | _ -> false
+
+let is_building_class = function
+  | "building" | "building_major" | "building_light" -> true
+  | _ -> false
+
+let building_height (m : Map_manifest.t) (l : Map_manifest.layer) =
+  if l.bucket > 0 then Known l.bucket
+  else
+    match m.classes.(l.cls) with
+    | "building_major" -> Major
+    | "building_light" -> Light
+    | _ -> Ordinary
+
+(* The length of its shadow on the ground. *)
+let shadow_length = function
+  | Known l when l < Building_height.levels -> Building_height.shadow l
+  | Known _ | Ordinary -> 1.
+  | Light -> 0.4
+  | Major -> 2.2
+
+(* From the lowest. *)
+let building_heights =
+  [ Light; Ordinary; Major ]
+  @ List.init (Building_height.levels - 1) (fun l -> Known (l + 1))
+  |> List.sort (fun a b -> Float.compare (shadow_length a) (shadow_length b))
+
+(* The length of the shadow of a building on the roof of another, [below]: their
+   difference when it is known, or likely from the classes. Most often nothing is known
+   of the neighbour of a building of known height, in a street where all are as high. *)
+let shadow_on_roof h ~below =
+  let likely =
+    match (h, below) with
+    | Known _, Known _
+    | (Light | Ordinary | Major), (Light | Ordinary | Major)
+    | Known _, Light ->
+        true
+    | Major, Known _ -> shadow_length below <=. 1.
+    | _ -> false
+  in
+  if likely then Float.max 0. (shadow_length h -. shadow_length below) else 0.
+
+(* The level of a bridge: of the roads, paths and railways only. *)
+let level (m : Map_manifest.t) (l : Map_manifest.layer) =
+  match l.pass with
+  | (Casing | Inline | Arrows)
+    when not (String.equal m.classes.(l.cls) "crossing") ->
+      Map_manifest.level l.bucket
+  | _ -> 0
 
 type t = {
   id : int;
@@ -620,9 +676,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     Array.to_list m.layers
     |> List.filter (fun (l : Map_manifest.layer) -> l.pass != Arrows)
     |> List.stable_sort (fun (a : Map_manifest.layer) b ->
-        let flat (l : Map_manifest.layer) =
-          l.z - (Map_manifest.level l.bucket * m.layer_step)
-        in
+        let flat (l : Map_manifest.layer) = l.z - (level m l * m.layer_step) in
         let c = compare (flat a) (flat b) in
         if c <> 0 then c
         else
@@ -652,7 +706,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     in
     let is_butt (l : Map_manifest.layer) =
       (l.pass == Casing || l.pass == Inline)
-      && (Map_manifest.level l.bucket > 0 || is_tunnel_cls l.cls)
+      && (level m l > 0 || is_tunnel_cls l.cls)
     in
     let same (a : Map_manifest.layer) (b : Map_manifest.layer) =
       a.kind == Segments && b.kind == Segments && a.cls = b.cls
@@ -1667,7 +1721,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       if a <. 1. || Option.is_none t.fp.f_grain then a
       else
         match m.classes.(key / m.buckets) with
-        | "wood" when cover >. 0. -> 2.
+        | ("wood" | "wood_mixed" | "wood_conifer") when cover >. 0. -> 2.
         | "rock" when cover >. 0. -> 3.
         | "scree" when stones >. 0. -> 4.
         | "shingle" when stones >. 0. -> 5.
@@ -1837,7 +1891,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   in
   let butt (l : Map_manifest.layer) =
     (l.pass == Casing || l.pass == Inline)
-    && ((t.layering && Map_manifest.level l.bucket > 0) || is_tunnel_cls l.cls)
+    && ((t.layering && level m l > 0) || is_tunnel_cls l.cls)
   in
   (* One-way arrows at least every 100 CSS pixels along a segment (more for the longer
      arrows of wide roads: Line_program), none on roads narrower than
@@ -1870,10 +1924,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     && Option.is_none l.paint.pattern
     && l.cls >= 0
     && l.cls < Array.length m.classes
-    &&
-    match m.classes.(l.cls) with
-    | "building" | "building_major" | "building_light" -> true
-    | _ -> false
+    && is_building_class m.classes.(l.cls)
   in
   let last_bldg_r =
     let r1 = ref (-1) in
@@ -2229,11 +2280,21 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                 1. -. (2. *. (float k +. 0.5) /. float (n_runs + 2))
               else 0.
             in
-            let height (l : Map_manifest.layer) =
-              match m.classes.(l.cls) with
-              | "building_major" -> Major
-              | "building_light" -> Light
-              | _ -> Ordinary
+            (* The heights of the buildings in view, from the lowest. *)
+            let heights =
+              List.filter
+                (fun h ->
+                  let rec any r =
+                    r <= last_bldg_r
+                    && ((pass_mask.(r / 30) land (1 lsl (r mod 30)) <> 0
+                        &&
+                        let l = layers.(fst runs.(r)) in
+                        is_building_fill l && accept l
+                        && same_height (building_height m l) h)
+                       || any (r + 1))
+                  in
+                  any first_bldg_r)
+                building_heights
             in
             (* The buildings of a height, moved by [shift] pixels away from the light. *)
             let draw_height h ~shift ~start =
@@ -2246,7 +2307,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   let l = layers.(fl) in
                   if
                     is_building_fill l && accept l
-                    && height l == h
+                    && same_height (building_height m l) h
                     && cam.zoom >=. l.paint.min_zoom
                   then
                     let key = (l.cls * m.buckets) + l.bucket in
@@ -2279,8 +2340,6 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                 end
               done
             in
-            (* The length of a shadow on the ground, from the lowest. *)
-            let heights = [ (Light, 0.4); (Ordinary, 1.); (Major, 2.2) ] in
             let ink depth =
               use `Fill;
               Line_program.set_colour gl t.fp.f_colour shadow_col;
@@ -2290,8 +2349,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             if not t.depth then begin
               ink ground;
               List.iter
-                (fun (h, len) ->
-                  draw_height h ~shift:(shift_px *. len) ~start:ignore)
+                (fun h ->
+                  draw_height h
+                    ~shift:(shift_px *. shadow_length h)
+                    ~start:ignore)
                 heights
             end
             else begin
@@ -2302,7 +2363,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               let used = ref false in
               gl##colorMask Js._false Js._false Js._false Js._false;
               List.iteri
-                (fun i (h, _) ->
+                (fun i h ->
                   draw_height h ~shift:0. ~start:(fun () ->
                       if not !used then begin
                         used := true;
@@ -2327,26 +2388,37 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               if n_opaque > 0 then gl##enable gl##._DEPTH_TEST_;
               gl##stencilMask 0x80;
               gl##stencilOp gl##._KEEP gl##._KEEP gl##._INVERT;
-              let cast ~rank ~below ~depth casters =
-                gl##stencilFunc gl##._EQUAL rank 0xff;
-                ink depth;
+              (* The shadows on what has this rank; [length]: how far that of each
+                 building goes there. A long one is drawn in several steps, or it
+                 would leave its building when this is narrow. *)
+              let cast ~rank ~depth length =
+                let started = ref false in
                 List.iter
-                  (fun (h, len) ->
-                    draw_height h
-                      ~shift:(shift_px *. (len -. below))
-                      ~start:ignore)
-                  casters
+                  (fun h ->
+                    let len = length h in
+                    if len >. 0. then begin
+                      if not !started then begin
+                        started := true;
+                        gl##stencilFunc gl##._EQUAL rank 0xff;
+                        ink depth
+                      end;
+                      let steps = Float.to_int (Float.ceil (len /. 2.5)) in
+                      for i = 1 to steps do
+                        draw_height h
+                          ~shift:(shift_px *. len *. float i /. float steps)
+                          ~start:ignore
+                      done
+                    end)
+                  heights
               in
-              cast ~rank:0 ~below:0. ~depth:ground heights;
+              cast ~rank:0 ~depth:ground shadow_length;
               if n_opaque > 0 then begin
                 let roofs = z_after (last_bldg_r + 1) in
-                let rec go rank = function
-                  | (_, len) :: (_ :: _ as higher) ->
-                      cast ~rank ~below:len ~depth:roofs higher;
-                      go (rank + 1) higher
-                  | _ -> ()
-                in
-                go 1 heights
+                List.iteri
+                  (fun i below ->
+                    cast ~rank:(i + 1) ~depth:roofs (fun h ->
+                        shadow_on_roof h ~below))
+                  heights
               end;
               gl##stencilMask 0xff;
               gl##disable gl##._STENCIL_TEST_
@@ -2557,6 +2629,11 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     else 0.
                   in
                   let hedge = leafy >. 0. in
+                  let crossing =
+                    if l.cls >= 0 && String.equal m.classes.(l.cls) "crossing"
+                    then Some cam.dpr
+                    else None
+                  in
                   let half =
                     if hedge then
                       half
@@ -2582,7 +2659,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                      union SDF coverage in an R8 FBO with gl.MAX so overlapping segments
                      and vertex joins never stack alpha, then composite once at [z]. *)
                   let translucent =
-                    colour.a <. 0.999 && not (double_arrows l)
+                    colour.a <. 0.999
+                    && (not (double_arrows l))
+                    && Option.is_none crossing
                   in
                   let stroke =
                     if
@@ -2700,7 +2779,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   let is_bridge_shadow =
                     t.shadows && t.layering && cam.zoom >=. 14.5
                     && Option.is_none offset && (not translucent)
-                    && Map_manifest.level l.bucket > 0
+                    && level m l > 0
                     && (l.pass == Casing
                        || (l.pass == Inline && is_rail_cls l.cls))
                   in
@@ -2913,7 +2992,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                       ~double_arrows:(double_arrows l) ?dash
                                       ?offset ~depth:(seg_depth ()) ~first
                                       ~count ~colour:(seg_colour ()) ~hedge
-                                      ~half_width:half;
+                                      ?crossing ~half_width:half;
                                     incr calls;
                                     segments := !segments + count - 1
                                   in
@@ -2986,7 +3065,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                                   ?arrows:(arrows l)
                                   ~double_arrows:(double_arrows l) ?dash ?offset
                                   ~depth:sd ~first ~count ~colour:sc ~hedge
-                                  ~half_width:half;
+                                  ?crossing ~half_width:half;
                                 incr calls;
                                 segments := !segments + count - 1)
                               (List.rev !ranges)

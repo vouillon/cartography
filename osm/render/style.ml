@@ -198,6 +198,8 @@ let cyclestreet_highways =
     "service";
   ]
 
+let woodland = any [ is "natural" [ "wood" ]; is "landuse" [ "forest" ] ]
+
 (* ---- Paints ---- *)
 
 let hex ?(a = 1.) c =
@@ -618,9 +620,15 @@ let class_defs =
         fill ~min_zoom:14. ~z:13 (hex 0xe2d8e4);
         stroke ~pass:Outline ~min_zoom:15.5 ~z:13 (hex 0xa898ab) (pixels 1.);
       ];
-    area "wood"
-      (any [ is "natural" [ "wood" ]; is "landuse" [ "forest" ] ])
-      [ fill ~min_zoom:8. ~z:14 (hex 0xadd19e) ];
+    (* The kind of the trees: a slight change of tint only, the relief shows through
+       the forests. *)
+    area "wood_conifer"
+      (all [ woodland; is "leaf_type" [ "needleleaved" ] ])
+      [ fill ~min_zoom:8. ~z:14 (hex 0xa3cba2) ];
+    area "wood_mixed"
+      (all [ woodland; is "leaf_type" [ "mixed" ] ])
+      [ fill ~min_zoom:8. ~z:14 (hex 0xa8cea0) ];
+    area "wood" woodland [ fill ~min_zoom:8. ~z:14 (hex 0xadd19e) ];
     area "scrub" (is "natural" [ "scrub" ])
       [
         fill ~min_zoom:10. ~z:14 (hex 0xc8d7ab);
@@ -1324,6 +1332,20 @@ let class_defs =
          area "shingle"
            (is "natural" [ "shingle" ])
            [ fill ~min_zoom:10. ~z:14 (hex 0xe8dfc9) ];
+         (* Made by {!Markings}: no tags select them. Over the pitch, under the
+            buildings. *)
+         line "pitch_marking" (any [])
+           [
+             stroke ~min_zoom:16.5 ~fade:17. ~z:17 (hex 0xf6fbf8)
+               (metres 0.12 ~min_px:0.8 ~max_px:1.6);
+           ];
+         (* Over the roads of the ground level and their arrows (Layering), under the
+            bridges. Its width is that of the road, by bucket ({!crossing_widths}). *)
+         line "crossing" (any [])
+           [
+             stroke ~min_zoom:17.5 ~fade:18. ~z:(78 + 50) (hex 0xffffff)
+               (metres 6.5 ~min_px:0.8 ~max_px:17.);
+           ];
        |]
 
 let classes = Array.map snd class_defs
@@ -1740,6 +1762,9 @@ let build_line_classifier kc vc =
                           else if !v_leis >= 0 then map_find leis_map !v_leis
                           else -1
 
+let area_class name =
+  Option.get (Array.find_index (fun c -> String.equal c.name name) classes)
+
 let build_area_classifier kc vc =
   let v_no = C.find_code vc "no" in
   let v_yes = C.find_code vc "yes" in
@@ -1755,6 +1780,12 @@ let build_area_classifier kc vc =
   let k_indoor = C.find_code kc "indoor" in
   let k_intermittent = C.find_code kc "intermittent" in
   let v_admin = C.find_code vc "administrative" in
+  let k_leaf = C.find_code kc "leaf_type" in
+  let v_needle = C.find_code vc "needleleaved" in
+  let v_mixed = C.find_code vc "mixed" in
+  let wood = area_class "wood"
+  and wood_conifer = area_class "wood_conifer"
+  and wood_mixed = area_class "wood_mixed" in
   let key_info : (int ref * int Int_tbl.t) String_tbl.t =
     String_tbl.create 32
   in
@@ -1818,6 +1849,9 @@ let build_area_classifier kc vc =
             ];
         ] ->
         register cls p
+    | All [ _; Is ("leaf_type", _) ] ->
+        (* The kinds of wood: after the class, below. *)
+        ()
     | All [ _; Is ("intermittent", [ "yes" ]) ] ->
         (* Handled via exact fallback whenever intermittent=yes is present. *)
         ()
@@ -1906,6 +1940,7 @@ let build_area_classifier kc vc =
     let has_intermittent = ref false in
     let has_admin = ref false in
     let admin_lv_code = ref (-1) in
+    let leaf = ref (-1) in
     for idx = 0 to len - 1 do
       let k = C.code kc (k0 + idx) in
       if k = k_building then
@@ -1925,6 +1960,7 @@ let build_area_classifier kc vc =
         begin if !layer_code < 0 then layer_code := C.code vc (v0 + idx)
         end
       else if k = k_level then has_subsurface := true
+      else if k = k_leaf then leaf := C.code vc (v0 + idx)
       else if k = k_tunnel then begin
         let v = C.code vc (v0 + idx) in
         if v = v_yes || v = v_culvert || v = v_bldg_pass || v = v_flooded then
@@ -1989,7 +2025,12 @@ let build_area_classifier kc vc =
                if cls < !best && low <= n && n <= high then best := cls
              done
          | None -> ());
-      if !best = max_int then -1 else !best
+      if !best = max_int then -1
+      else if !best = wood && !leaf >= 0 then
+        if !leaf = v_needle then wood_conifer
+        else if !leaf = v_mixed then wood_mixed
+        else wood
+      else !best
     end
 
 type compiled_table = {
@@ -2060,5 +2101,84 @@ let has_stroke i =
   List.exists
     (fun l -> match l.pass with Fill -> false | _ -> true)
     classes.(i).layers
+
+let index name =
+  match Array.find_index (fun c -> String.equal c.name name) classes with
+  | Some i -> i
+  | None -> invalid_arg ("Style.index: " ^ name)
+
+(* The width of the roads that may have a pedestrian crossing: the classes with a
+   casing among the vehicle roads. *)
+let crossing_width c =
+  let find pass =
+    List.find_map
+      (fun l -> if pass l.pass then Some l.paint.width else None)
+      c.layers
+  in
+  match
+    (road_of_lanes c.name, find (function Casing -> true | _ -> false))
+  with
+  | ( ( "trunk" | "trunk_link" | "primary" | "primary_link" | "secondary"
+      | "secondary_link" | "tertiary" | "tertiary_link" | "cyclestreet"
+      | "minor" | "minor_unpaved" | "minor_private" | "living_street"
+      | "service" | "service_minor" | "service_private" ),
+      Some _ ) ->
+      find (function Inline -> true | _ -> false)
+  | _ -> None
+
+let same_width (a : Map_pack.width) (b : Map_pack.width) =
+  a.metres =. b.metres && a.max_px =. b.max_px
+
+let crossing_widths =
+  Array.to_list classes
+  |> List.filter_map crossing_width
+  |> List.fold_left
+       (fun l w -> if List.exists (same_width w) l then l else w :: l)
+       []
+  |> List.sort (fun (a : Map_pack.width) (b : Map_pack.width) ->
+      match Float.compare a.metres b.metres with
+      | 0 -> Float.compare a.max_px b.max_px
+      | c -> c)
+  |> Array.of_list
+
+let crossing_bucket =
+  let bucket =
+    Array.map
+      (fun c ->
+        match crossing_width c with
+        | None -> -1
+        | Some w -> Option.get (Array.find_index (same_width w) crossing_widths))
+      classes
+  in
+  fun c -> if c < 0 then -1 else bucket.(c)
+
+let is_building =
+  let t =
+    Array.map
+      (fun c ->
+        match c.name with
+        | "building" | "building_major" | "building_light" -> true
+        | _ -> false)
+      classes
+  in
+  fun c -> c >= 0 && t.(c)
+
+let compile_building_level ~keys:kc ~values:vc =
+  let k_height = C.find_code kc "height"
+  and k_storeys = C.find_code kc "building:levels" in
+  if k_height < 0 && k_storeys < 0 then fun _ -> 0
+  else fun row ->
+    let k0 = C.row_start kc row and k1 = C.row_end kc row in
+    let v0 = C.row_start vc row in
+    let find k =
+      let rec go j =
+        if j >= k1 then None
+        else if C.code kc j = k then
+          Some (C.get_string vc (C.code vc (v0 + j - k0)))
+        else go (j + 1)
+      in
+      if k < 0 then None else go k0
+    in
+    Building_height.of_tags ~height:(find k_height) ~storeys:(find k_storeys)
 
 let background = hex 0xf2efe9

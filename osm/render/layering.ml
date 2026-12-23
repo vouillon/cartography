@@ -600,6 +600,8 @@ let bridge_casing : Map_format.Map_pack.colour =
 let bridge_deck : Map_format.Map_pack.colour =
   { r = 0.94; g = 0.94; b = 0.94; a = 1. }
 
+let crossing = Style.index "crossing"
+
 let layers ?(dashes = true) () =
   Style.classes |> Array.to_list
   |> List.mapi (fun c (cls : Style.style_class) ->
@@ -614,7 +616,11 @@ let layers ?(dashes = true) () =
       in
       let bs =
         let ls = if layered c then List.init levels Fun.id else [ 0 ] in
-        if directed c then
+        if Style.is_building c then
+          List.init Map_format.Building_height.levels Fun.id
+        else if c = crossing then
+          List.init (Array.length Style.crossing_widths) Fun.id
+        else if directed c then
           let ow = List.map (fun l -> l + oneway_bit) ls in
           if has_arrows c then
             ls @ ow @ List.map (fun l -> l + oneway_bit + contraflow_bit) ls
@@ -623,8 +629,13 @@ let layers ?(dashes = true) () =
       in
       List.concat_map
         (fun b ->
-          let level = b land 3 and oneway = b land oneway_bit <> 0 in
-          let signed_level = if level = underpass_level then -1 else level in
+          let level = b land 3
+          and oneway = directed c && b land oneway_bit <> 0 in
+          let signed_level =
+            if not (layered c) then 0
+            else if level = underpass_level then -1
+            else level
+          in
           let is_bridge = signed_level > 0 in
           let z_offset = if layered c then (signed_level + 1) * step else 0 in
           List.concat_map
@@ -680,7 +691,13 @@ let layers ?(dashes = true) () =
                       { l.paint with colour = darker l.paint.colour }
                     in
                     [ make ~pass:Casing ~z ~paint ]
-                | pass -> [ make ~pass ~z ~paint:l.paint ])
+                | pass ->
+                    let paint =
+                      if c = crossing then
+                        { l.paint with width = Style.crossing_widths.(b) }
+                      else l.paint
+                    in
+                    [ make ~pass ~z ~paint ])
             cls_layers)
         bs)
   |> List.concat

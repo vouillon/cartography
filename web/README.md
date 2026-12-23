@@ -242,12 +242,37 @@ the colour and the shadow of the trees.
 
 ## Shadows of the buildings
 
-Buildings have three heights, by their class: light, ordinary and major ones. A shadow
-falls on the ground and on the roofs of lower buildings, as long as the difference of
-height; two buildings of the same height have none between them. `Chunk_renderer` first
+A building has one of seven heights when OSM gives it (`height`, else `building:levels`:
+`Building_height`), in the bucket of its group in the map file; else one of three, by its
+class: light, ordinary and major ones. A shadow falls on the ground and on the roofs of
+lower buildings, as long as the difference of height; two buildings of the same height have
+none between them. Between a building whose height is known and one whose height is not,
+there is none either, except from a major building on a low one and from a high building on
+a light one: a street where a few heights are missing would have false steps
+(`shadow_on_roof`). In Paris 57% of the buildings have a height, much fewer elsewhere. `Chunk_renderer` first
 puts the height seen at each pixel in the stencil buffer, then draws, for the ground and
 for each height, the higher buildings moved away from the light where that height is seen.
 The light comes from the top left of the screen however the map is turned.
+
+## Crossings, pitches, forests
+
+`Markings` makes two kinds of lines when the map is built, for the last tier only:
+
+- pedestrian crossings (class `crossing`), at the nodes `highway=crossing` whose tags say
+  that there are stripes, on roads at ground level and not at junctions: a segment of 4
+  metres along the road, whose bucket gives the width of the road
+  (`Style.crossing_widths`). The line shader draws the stripes over the width at which the
+  road is drawn (`Line_program.draw ~crossing`), from zoom 17.5 to 18, with darker ground
+  between them so that they show on white roads;
+- the lines of the pitches (class `pitch_marking`), from zoom 16.5: tennis, football,
+  basketball, handball, rugby, volleyball and padel, at the size of the rules, in the
+  rectangle of the pitch. Nothing is drawn when the outline is not a rectangle, when its
+  size does not suit the sport, or when the direction of the courts is not known (two
+  tennis courts side by side make a square).
+
+The forests of conifers (`leaf_type=needleleaved`) are slightly bluer, the mixed ones in
+between (`wood_conifer`, `wood_mixed`): a change of tint more than of brightness, so that
+the relief stays readable.
 
 ## Places, sharing, keyboard
 
@@ -1835,11 +1860,8 @@ from its `min_zoom` to its `fade_zoom`, the client scaling the colour's alpha fr
 camera's zoom (no geometry, no work per feature). Buildings: fill from 14 to 14.5,
 outline from 16 to 16.5.
 
-Building shadows fade in from z15.5 to z16.2. The chunked viewer uses
-building class as a rough height cue. Major buildings such as schools and
-churches cast shadows 1.6 times the normal length, while sheds, greenhouses
-and other light structures cast shadows 0.4 times the normal length.
-Roof highlights keep the same width across all three classes.
+Building shadows fade in from z15.5 to z16.2; their length is described in "Shadows of
+the buildings". Roof highlights keep the same width whatever the height.
 
 ### Dashed strokes (December 15, 2026)
 

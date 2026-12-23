@@ -91,6 +91,8 @@ let outdoor_paint cls (l : Map_manifest.layer) =
   | ("building" | "building_major" | "building_light") when is_outline ->
       { p with colour = hex 0xc4b8ae }
   | "wood" when is_fill -> { p with colour = hex 0xc0ddad }
+  | "wood_mixed" when is_fill -> { p with colour = hex 0xbbdaaf }
+  | "wood_conifer" when is_fill -> { p with colour = hex 0xb6d7b1 }
   | "scrub" when is_fill && not is_pattern -> { p with colour = hex 0xd4e0be }
   | "park" when is_fill -> { p with colour = hex 0xd4f4d6 }
   | "grass" when is_fill -> { p with colour = hex 0xd9efc4 }
@@ -282,6 +284,10 @@ let dark_paint cls (l : Map_manifest.layer) =
         { p with colour = (if is_casing then hex 0x3b6998 else hex 0x182636) }
     | "coastline" -> { p with colour = hex 0x3b6998 }
     | ("wood" | "scrub") when is_fill -> { p with colour = hex 0x1f2e23 }
+    | "wood_mixed" when is_fill -> { p with colour = hex 0x1d2d25 }
+    | "wood_conifer" when is_fill -> { p with colour = hex 0x1b2c27 }
+    | "pitch_marking" -> { p with colour = hex 0x55675b }
+    | "crossing" -> { p with colour = hex 0x8b93a1 }
     | "park" | "grass" | "pitch" | "cemetery" | "orchard" | "vineyard"
     | "allotments" | "heath"
       when is_fill ->

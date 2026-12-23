@@ -104,6 +104,10 @@ val poly_flag_poi_labelled : int
     non-building, non-landuse area label (suppressing an area POI when named).
 *)
 
+val poly_decode_height : int -> int
+(** The level of a building's height ({!Map_format.Building_height}) in a byte
+    of {!cached_polygon_flags}. *)
+
 val poly_decode_style : int -> int
 (** Decodes the {!Style} class id ([-1] when unclassified) from a cached byte.
 *)

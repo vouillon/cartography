@@ -197,11 +197,12 @@ let cls_col = col ~ty:Type.int "cls"
 module Cls_out = struct
   let def = Table.define "tier_cls"
   let cls = Table.int def "cls"
+  let bucket = Table.int def "bucket"
 end
 
 (* A table of areas (multipolygons), classified by dictionary-coded tags. *)
-let areas ?keep table ~keys ~values ~osm_type ~osm_id ~lons ~lats ~rings
-    ~polygons ~box ~hilbert =
+let areas ?keep ?(heights = false) table ~keys ~values ~osm_type ~osm_id ~lons
+    ~lats ~rings ~polygons ~box ~hilbert =
   let keep = match keep with Some f -> f | None -> fun c -> c >= 0 in
   Q.scan table
   |> Q.flat_map_batch ~at_most_one:true "classify_area" Cls_out.def
@@ -209,10 +210,15 @@ let areas ?keep table ~keys ~values ~osm_type ~osm_id ~lons ~lats ~rings
          let kc = Slice.String_list_codes.of_slice (Batch.column b keys) in
          let vc = Slice.String_list_codes.of_slice (Batch.column b values) in
          let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
+         let height = Style.compile_building_level ~keys:kc ~values:vc in
          fun row ->
            let c = classify row in
-           if keep c then Rows.add out (fun o -> Record.set o Cls_out.cls c))
-  |> common ~cls:Cls_out.cls ~bucket:(E.int 0) ~osm_type ~osm_id
+           if keep c then
+             Rows.add out (fun o ->
+                 Record.set o Cls_out.cls c;
+                 Record.set o Cls_out.bucket
+                   (if heights && Style.is_building c then height row else 0)))
+  |> common ~cls:Cls_out.cls ~bucket:Cls_out.bucket ~osm_type ~osm_id
        ~closed:(E.bool true) ~lons ~lats ~parts:rings ~polygons ~box ~hilbert
 
 (* The tier's bucket of a feature ({!Layering.tier_bucket}): no one-way bit in a tier
@@ -535,7 +541,9 @@ let materialize_coarse_polygons db (t : Build.tables) (tiers : tier array) =
                    fun row ->
                      let c = classify row in
                      if keep c then
-                       Rows.add out (fun o -> Record.set o Cls_out.cls c))
+                       Rows.add out (fun o ->
+                           Record.set o Cls_out.cls c;
+                           Record.set o Cls_out.bucket 0))
             |> Q.select
                  [
                    Cls_out.cls;
@@ -563,6 +571,10 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
     match (filter_tier, tier) with
     | true, Some tr -> Some (fun c -> c >= 0 && in_tier tr c)
     | _ -> None
+  in
+  (* The last tier has the heights of the buildings, and the markings. *)
+  let detailed =
+    match tier with Some tr -> tr.max_zoom =. infinity | None -> true
   in
   let poly_source =
     match coarse_polygons with
@@ -597,16 +609,30 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
               Table.with_int8_column t.polygons ~name:"cls" cls_ba
                 ~decode:Build.poly_decode_style ~keep:pred ()
             in
+            let poly_tbl, poly_cls, bucket =
+              match Build.cached_polygon_flags t.polygons with
+              | Some flags when detailed ->
+                  let tbl, height =
+                    Table.with_int8_column t.polygons ~name:"height" flags
+                      ~decode:Build.poly_decode_height ()
+                  in
+                  let tbl, cls =
+                    Table.with_int8_column tbl ~name:"cls" cls_ba
+                      ~decode:Build.poly_decode_style ~keep:pred ()
+                  in
+                  (tbl, cls, height)
+              | _ -> (poly_tbl, poly_cls, E.int 0)
+            in
             Q.scan poly_tbl
-            |> common ~cls:poly_cls ~bucket:(E.int 0) ~osm_type:P.osm_type
+            |> common ~cls:poly_cls ~bucket ~osm_type:P.osm_type
                  ~osm_id:P.osm_id ~closed:(E.bool true) ~lons:P.lons
                  ~lats:P.lats ~parts:P.rings ~polygons:P.polygons
                  ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
                  ~hilbert:P.hilbert
         | None ->
-            areas ?keep t.polygons ~keys:P.tag_keys ~values:P.tag_values
-              ~osm_type:P.osm_type ~osm_id:P.osm_id ~lons:P.lons ~lats:P.lats
-              ~rings:P.rings ~polygons:P.polygons
+            areas ?keep ~heights:detailed t.polygons ~keys:P.tag_keys
+              ~values:P.tag_values ~osm_type:P.osm_type ~osm_id:P.osm_id
+              ~lons:P.lons ~lats:P.lats ~rings:P.rings ~polygons:P.polygons
               ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
               ~hilbert:P.hilbert)
   in
@@ -635,6 +661,19 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
         ~box:(F.Sea.min_lon, F.Sea.min_lat, F.Sea.max_lon, F.Sea.max_lat)
         ~hilbert:F.Sea.hilbert;
     ]
+  @
+  if detailed then
+    List.map
+      (fun q ->
+        let module M = Markings in
+        q
+        |> common ~cls:M.cls ~bucket:M.bucket ~osm_type:M.osm_type
+             ~osm_id:M.osm_id ~closed:(E.bool false) ~lons:M.lons ~lats:M.lats
+             ~parts:M.parts ~polygons:M.polygons
+             ~box:(M.min_lon, M.min_lat, M.max_lon, M.max_lat)
+             ~hilbert:M.hilbert)
+      [ Markings.pitches t; Markings.crossings t ]
+  else []
 
 let sources ?lines ?tier t = sources_with ~filter_tier:false ?lines ?tier t
 let classified ?lines ?tier t = Q.union (sources ?lines ?tier t)

@@ -74,6 +74,27 @@ val undashed : layer list -> layer list
     packs, format-2 chunked maps: their files have none): the ornaments left
     out, the other layers solid. *)
 
+val index : string -> int
+(** The class of a name. *)
+
+val crossing_widths : Map_pack.width array
+(** The widths of the roads that have pedestrian crossings: a crossing (class
+    ["crossing"]) is a stroke along the road, over its whole width, and its
+    bucket is the index of that width. *)
+
+val crossing_bucket : int -> int
+(** The bucket of the crossings of a road of this class, [-1] when none is drawn
+    on it. *)
+
+val is_building : int -> bool
+
+val compile_building_level :
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  int ->
+  int
+(** {!Map_format.Building_height.of_tags} of a row: the bucket of a building. *)
+
 val background : Map_pack.colour
 (** The colour of land where nothing is drawn: neutral. The sea is drawn by the
     class ["sea"] (the pieces of geometry/sea), when the database was assembled

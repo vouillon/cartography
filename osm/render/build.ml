@@ -527,7 +527,7 @@ let class_has f = E.func1 "class_has" Type.int Type.bool f (col "style_class")
    zoom tiers, {!Labels} and {!Pois}: [cls] (1 byte/row: bits 0..6 hold a compact area
    style code with 127 = unclassified, bit 7 = named area label) and [flags] (1 byte/row:
    bit 0 = maybe_poi, bit 1 = unnamed housenumber, bit 2 = non-building/landuse area
-   label). Keyed by physical identity of [tables.polygons] and capped at 100M rows. *)
+   label, bits 3 to 5 = level of a building's height). Keyed by physical identity of [tables.polygons] and capped at 100M rows. *)
 type poly_cls_cache = {
   tbl : Table.t;
   cls : Engine_buffer.uint8s;
@@ -538,6 +538,10 @@ let poly_flag_area_label = 0x80
 let poly_flag_maybe_poi = 0x01
 let poly_flag_hn_unnamed = 0x02
 let poly_flag_poi_labelled = 0x04
+
+(* Bits 3 to 5: the height of a building (Building_height). *)
+let poly_height_shift = 3
+let[@inline] poly_decode_height b = (b lsr poly_height_shift) land 7
 let poly_unclassified_code = 0x7f
 
 let poly_area_code_of_style, poly_style_of_area_code, poly_area_count =
@@ -589,6 +593,7 @@ end
 (* Classify every polygon once (reading only tags and bounding box, never coordinates).
    Packs low byte = area class (bits 0..6) + [poly_flag_area_label] (bit 7), and high
    byte = [poly_flag_maybe_poi] | [poly_flag_hn_unnamed] | [poly_flag_poi_labelled],
+   and the level of a building's height,
    allowing {!Labels.areas}, {!Labels.fixed_point_labels} and {!Pois.areas} to skip
    >90-99% of polygons before decoding geometry or re-classifying tags. *)
 let area_label_mask =
@@ -621,6 +626,7 @@ let polygon_classes_and_centres t =
          let k_hn = Slice.String_list_codes.find_code kc "addr:housenumber" in
          let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
          let maybe_poi = Poi_style.compile ~keys:kc ~values:vc in
+         let height = Style.compile_building_level ~keys:kc ~values:vc in
          fun row ->
            let c = classify row in
            let code =
@@ -647,6 +653,8 @@ let polygon_classes_and_centres t =
            if maybe_poi row then flg_byte := !flg_byte lor poly_flag_maybe_poi;
            if c >= 0 && Array.unsafe_get poi_labelled_mask c then
              flg_byte := !flg_byte lor poly_flag_poi_labelled;
+           if Style.is_building c then
+             flg_byte := !flg_byte lor (height row lsl poly_height_shift);
            let packed = !cls_byte lor (!flg_byte lsl 8) in
            let o = Rows.record out in
            Record.set_int o Cls_centre.cls packed;

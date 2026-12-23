@@ -100,7 +100,7 @@ vec2 turned(vec2 v) { return vec2(v.x * u_rot.x - v.y * u_rot.y, v.x * u_rot.y +
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
 uniform float u_half_width;    // device pixels
 uniform int u_butt;            // 1: butt caps at polyline ends; 2: wrapped closed ring (ghosts at u_first-1, u_last+1)
-uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows, 4: tunnel portals, 5: soft bridge shadow, 6: hedge, 7/8: single/double arrows by arc length, 9: route chevrons
+uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows, 4: tunnel portals, 5: soft bridge shadow, 6: hedge, 7/8: single/double arrows by arc length, 9: route chevrons, -2: pedestrian crossing
 uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel); mode 9: the spacing in Mercator metres
 uniform highp sampler2D u_dist; // mode 2: (distance along the polyline, its length) per point
 uniform int u_dist_shift;      // mode 2: the texel of point i is i + u_dist_shift
@@ -178,6 +178,19 @@ void main() {
   float len = length(d);
   vec2 t = len > 1e-6 ? d / len : vec2(1.0, 0.0);
   vec2 n = vec2(-t.y, t.x);
+  if (u_mode == -2) {
+    // A crossing: a rectangle over the width of the road, no longer along it than
+    // it is wide.
+    float hl = min(0.5 * len, 0.8 * u_half_width);
+    float s = (corners[gl_VertexID % 6] & 1) == 1 ? 1.0 : -1.0;
+    float side = (corners[gl_VertexID % 6] & 2) == 2 ? 1.0 : -1.0;
+    v_pos = vec2(s * (hl + 1.0), side * (u_half_width + 1.0));
+    v_len = hl;
+    v_butt = vec2(u_arrow.y, 0.0);
+    v_arrow = vec4(0.0);
+    gl_Position = vec4((0.5 * (pa + pb) + t * v_pos.x + n * v_pos.y) / u_half_viewport, u_depth, 1.0);
+    return;
+  }
   vec2 t0 = t;  // the segment's direction on the line (the joins' bisectors)
   bool at_b = (corner & 1) == 1;
   float side = (corner & 2) == 2 ? 1.0 : -1.0;
@@ -428,6 +441,20 @@ float noise(vec2 p) {
              mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
 void main() {
+  if (u_mode == -2) {
+    // White stripes along the road, the ground between them darker: they show on a
+    // white road too.
+    float w = 2.0 * u_half_width;
+    float n = max(2.0, round(w / (4.4 * v_butt.x) - 0.5)) + 0.5;  // a stripe at each edge
+    float period = w / n;
+    float x = mod(v_pos.y + u_half_width + 0.25 * period, period) - 0.5 * period;
+    float stripe = clamp(0.5 + 0.25 * period - abs(x), 0.0, 1.0);
+    float inside = clamp(v_len + 0.5 - abs(v_pos.x), 0.0, 1.0)
+                 * clamp(u_half_width + 0.5 - abs(v_pos.y), 0.0, 1.0);
+    if (inside <= 0.0) discard;
+    o_colour = mix(vec4(0.0, 0.0, 0.0, 0.30 * u_colour.a), u_colour, stripe) * inside;
+    return;
+  }
   if (u_mode == 1 || u_mode == 3 || u_mode == 7 || u_mode == 8) {
     float period = v_len;
     float u = v_pos.x - (floor(v_pos.x / period) + 0.5) * period;
@@ -862,8 +889,8 @@ let chevron_step ~spacing ~ppu =
   (Float.pow 2. level, 1. -. (f *. f *. (3. -. (2. *. f))))
 
 let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
-    ?arrow_shift ?chevrons ?portals ?bridge_shadow ?(hedge = false) ?dash
-    ?(offset = 0.) ?(depth = 0.) t ~first ~count ~colour ~half_width =
+    ?arrow_shift ?chevrons ?portals ?bridge_shadow ?(hedge = false) ?crossing
+    ?dash ?(offset = 0.) ?(depth = 0.) t ~first ~count ~colour ~half_width =
   if count >= 2 && half_width >. 0.01 && colour.Map_format.Map_pack.a >. 0.001
   then begin
     let gl = t.gl in
@@ -871,7 +898,8 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
       (not butt) && (not wrapped) && Option.is_none arrows
       && Option.is_none chevrons && Option.is_none portals
       && Option.is_none bridge_shadow
-      && (not hedge) && Option.is_none dash && offset =. 0.
+      && (not hedge) && Option.is_none crossing && Option.is_none dash
+      && offset =. 0.
     then begin
       let s = t.solid in
       if t.active_prog != `Solid then begin
@@ -1071,7 +1099,14 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
             t.last_dash_fit <- df
           end
       | None, None, None, None, None ->
-          let mode = if hedge then 6 else 0 in
+          let mode =
+            match crossing with
+            | Some dpr ->
+                gl##uniform2f t.arrow (Js.float 0.) (Js.float dpr);
+                t.last_arrow_s <- nan;
+                -2
+            | None -> if hedge then 6 else 0
+          in
           if t.last_mode <> mode then begin
             gl##uniform1i t.mode mode;
             t.last_mode <- mode

@@ -698,6 +698,11 @@ let test_classifier () =
       [ ("boundary", "administrative"); ("admin_level", "4") ];
       [ ("boundary", "administrative"); ("admin_level", "8") ];
       [ ("boundary", "national_park") ];
+      [ ("landuse", "forest") ];
+      [ ("landuse", "forest"); ("leaf_type", "needleleaved") ];
+      [ ("leaf_type", "mixed"); ("natural", "wood") ];
+      [ ("leaf_type", "mixed"); ("natural", "scrub") ];
+      [ ("leaf_type", "broadleaved"); ("natural", "wood") ];
     ]
   in
   let area_ways =
@@ -758,6 +763,11 @@ let test_classifier () =
       "admin_boundary";
       "admin_local";
       "protected_area";
+      "wood";
+      "wood_conifer";
+      "wood_mixed";
+      "scrub";
+      "wood";
     ]
   in
   check "area classes match expected"

@@ -26,9 +26,9 @@ let group cls =
   | "vineyard" | "allotments" | "quarry" | "brownfield" | "institution"
   | "power_substation" ->
       "landuse"
-  | "wood" | "scrub" | "grass" | "heath" | "park" | "cemetery" | "rock" | "sand"
-  | "glacier" | "water" | "water_intermittent" | "swimming_pool" | "scree"
-  | "shingle" ->
+  | "wood" | "wood_conifer" | "wood_mixed" | "scrub" | "grass" | "heath"
+  | "park" | "cemetery" | "rock" | "sand" | "glacier" | "water"
+  | "water_intermittent" | "swimming_pool" | "scree" | "shingle" ->
       "natural"
   | "admin_national" | "admin_boundary" | "admin_local" -> "admin"
   | _ -> "other"

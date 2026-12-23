@@ -234,7 +234,8 @@ let area_class cls =
   | "water" | "water_intermittent" -> Some (index "water")
   | "glacier" -> Some (index "glacier")
   | "protected_area" -> Some (index "protected_area")
-  | "park" | "wood" | "scrub" | "grass" | "heath" | "cemetery" | "allotments" ->
+  | "park" | "wood" | "wood_conifer" | "wood_mixed" | "scrub" | "grass"
+  | "heath" | "cemetery" | "allotments" ->
       Some (index "park")
   | "pedestrian_area" -> Some (index "pedestrian_area")
   | "sand" -> Some (index "beach")
