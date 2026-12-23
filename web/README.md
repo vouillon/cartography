@@ -2023,6 +2023,13 @@ fainter than small hills, so that hillshade stays legible under woodland.
 | Woodland, bare rock and water | 0% | 10% | 30% | 60% | 85% | 100% |
 | Scree and shingle | 0% | 0% | 10% | 30% | 65% | 100% |
 
+The noise comes from a texture of 256 by 256 hashes made at start-up
+(`Chunk_renderer.noise_texture`), a cell of the lattice per fetch. Hashing in the
+fragment shader, as before December 23, 2026, took over a third of the GPU time: on a
+Pixel 8a (1079 x 1922, median of three rounds) a frame went from 8.4 to 5.4 ms over
+Paris at zoom 13 (4.8 with `grain=0`) and from 5.1 to 2.9 ms over Luxembourg at zoom 9.3
+(2.6).
+
 River and canal centrelines use the same grain and ripples as the surrounding
 water, so a line crossing a water polygon leaves its texture continuous.
 They use a separate solid stroke shader in the existing line pass. Streams,

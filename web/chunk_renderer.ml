@@ -26,27 +26,93 @@ out vec4 o_colour;
 void main() { o_colour = u_colour; }
 |}
 
+(* The noise of the paper and of the land cover, a hash of the points of a lattice that
+   repeats every 256 units, computed once: hashing in the fragment shader took 3 ms a
+   frame on a Pixel 8a. In a texel (x, y) of level l, the hashes at 2^l (x, y) and at the
+   points 2^l further along x, along y and along both: a cell of the lattice in one
+   fetch. *)
+let noise_size = 256
+let noise_levels = 3
+
+let noise_texture (gl : Gl.ctx) =
+  let f32 x = Int32.float_of_bits (Int32.bits_of_float x) in
+  let fract x = x -. Float.floor x in
+  let hash =
+    Array.init (noise_size * noise_size) (fun i ->
+        let x = float (i mod noise_size) and y = float (i / noise_size) in
+        let a = fract (f32 (x *. f32 0.1031))
+        and b = fract (f32 (y *. f32 0.1031)) in
+        (* (a, b, a) + dot((a, b, a), (b, a, a) + 33.33) *)
+        let d =
+          f32
+            ((a *. f32 (b +. 33.33))
+            +. (b *. f32 (a +. 33.33))
+            +. (a *. f32 (a +. 33.33)))
+        in
+        let a = f32 (a +. d) and b = f32 (b +. d) in
+        let h = fract (f32 (f32 (a +. b) *. a)) in
+        int_of_float ((h *. 255.) +. 0.5))
+  in
+  let tex = gl##createTexture in
+  gl##activeTexture gl##._TEXTURE2;
+  gl##bindTexture gl##._TEXTURE_2D_ tex;
+  gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_MIN_FILTER_
+    gl##._NEAREST_MIPMAP_NEAREST_;
+  gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_MAG_FILTER_ gl##._NEAREST;
+  gl##texStorage2D gl##._TEXTURE_2D_ noise_levels gl##._RGBA8_ noise_size
+    noise_size;
+  for level = 0 to noise_levels - 1 do
+    let n = noise_size lsr level in
+    let data = new%js Typed_array.uint8Array (4 * n * n) in
+    let at x y =
+      hash.(((y land (n - 1) * noise_size) + (x land (n - 1))) lsl level)
+    in
+    for y = 0 to n - 1 do
+      for x = 0 to n - 1 do
+        let o = 4 * ((y * n) + x) in
+        Typed_array.set data o (at x y);
+        Typed_array.set data (o + 1) (at (x + 1) y);
+        Typed_array.set data (o + 2) (at x (y + 1));
+        Typed_array.set data (o + 3) (at (x + 1) (y + 1))
+      done
+    done;
+    let inj = Js.Unsafe.inject in
+    ignore
+      (Js.Unsafe.meth_call gl "texSubImage2D"
+         [|
+           inj gl##._TEXTURE_2D_;
+           inj level;
+           inj 0;
+           inj 0;
+           inj n;
+           inj n;
+           inj gl##._RGBA;
+           inj gl##._UNSIGNED_BYTE_;
+           inj data;
+         |]
+        : Js.Unsafe.any)
+  done;
+  (* It stays bound to its unit, that nothing else uses. *)
+  gl##activeTexture gl##._TEXTURE0
+
 let paper_grain_glsl =
-  {|uniform vec2 u_grain_vp;
+  {|uniform mediump sampler2D u_noise;
+uniform vec2 u_grain_vp;
 uniform vec2 u_grain_rot;  // cosine and sine of the bearing
 uniform vec4 u_grain0;
 uniform vec4 u_grain1;
 uniform vec2 u_terrain; // woodland, rock and water; scree and shingle
+// At a point of the lattice (whole coordinates).
 float hash21(vec2 p) {
-  p = mod(p, 256.0);
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
+  return texelFetch(u_noise, ivec2(p) & 255, 0).r;
 }
-// Lattice steps of 2 and 4 keep the coarser landcover noise periodic in the
+// Lattice steps of 2 and 4 (levels 1 and 2) keep the coarser landcover noise periodic in the
 // same 256 units as the paper, even when the camera phase wraps.
-float noiseGrid(vec2 p, float stepSize, bool facets) {
+float noiseGrid(vec2 p, int level, bool facets) {
   vec2 i = floor(p);
   vec2 f = fract(p);
-  float a = hash21(stepSize * i);
-  float b = hash21(stepSize * (i + vec2(1.0, 0.0)));
-  float c = hash21(stepSize * (i + vec2(0.0, 1.0)));
-  float d = hash21(stepSize * (i + vec2(1.0, 1.0)));
+  vec4 h = texelFetch(u_noise, ivec2(i) & (255 >> level), level);
+  float a = h.r, b = h.g, c = h.b, d = h.a;
   if (facets) {
     // Linear interpolation on the two triangles gives straight fracture edges.
     return a + (b-a)*f.x + (c-a)*f.y + (a-b-c+d)*max(f.x+f.y-1.0, 0.0);
@@ -100,7 +166,7 @@ float landcover(vec2 q, float grain, float surface) {
   // away from the paper grid and stretch the fractures along the strata.
   vec2 p = vec2(q.x + q.y, (rock ? 2.0 : 1.0) * q.y - q.x);
   // Keep the crowns smaller than the hills, or they hide the relief shading.
-  float n = noiseGrid(p * (rock ? 0.25 : 0.5), rock ? 4.0 : 2.0, rock) - 0.5;
+  float n = noiseGrid(p * (rock ? 0.25 : 0.5), rock ? 2 : 1, rock) - 0.5;
   if (rock) {
     // Break the seams into short marks so they don't read as contours.
     float crack = (1.0 - smoothstep(0.01, 0.14, abs(n)))
@@ -118,9 +184,9 @@ vec4 paper_fill(vec4 colour) {
   vec2 q0 = d * u_grain0.z + u_grain0.xy;
   vec2 q1 = d * u_grain1.z + u_grain1.xy;
   // q1 is twice q0 modulo 256. Both steps share the middle octave.
-  float mid = noiseGrid(q1, 1.0, false) - 0.5;
-  float g0 = 0.70 * (noiseGrid(q0, 1.0, false) - 0.5) + 0.30 * mid;
-  float g1 = 0.70 * mid + 0.30 * (noiseGrid(q1 * 2.0, 1.0, false) - 0.5);
+  float mid = noiseGrid(q1, 0, false) - 0.5;
+  float g0 = 0.70 * (noiseGrid(q0, 0, false) - 0.5) + 0.30 * mid;
+  float g1 = 0.70 * mid + 0.30 * (noiseGrid(q1 * 2.0, 0, false) - 0.5);
   float g = 0.068 * (u_grain0.w * g0 + u_grain1.w * g1);
   if (colour.a > 1.0) {
     float fade = (colour.a == 4.0 || colour.a == 5.0) ? u_terrain.y : u_terrain.x;
@@ -549,7 +615,9 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
       && Bool.equal x.ornament y.ornament
   | _ -> false
 
-let grain_locs gl p =
+let grain_locs (gl : Gl.ctx) p =
+  gl##useProgram p;
+  gl##uniform1i (Gl.uniform gl p "u_noise") 2;
   {
     g_vp = Gl.uniform gl p "u_grain_vp";
     g_rot = Gl.uniform gl p "u_grain_rot";
@@ -590,6 +658,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     ?(multidraw = true) (gl : Gl.ctx) (m : Map_manifest.t) =
   incr next_renderer_id;
   let id = !next_renderer_id in
+  if grain then noise_texture gl;
   let fp =
     fill_program gl ~name:"chunk fill" ~has_grain:grain
       ~fragment:(if grain then fill_fragment_grain else fill_fragment)
