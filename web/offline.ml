@@ -40,6 +40,17 @@ let started = ref None
 (* The longest request of a download (rangemax=BYTES, as for the map's chunks). *)
 let range_max = ref (4 * 1024 * 1024)
 
+(* An update of the downloaded regions of at most that many bytes is installed by itself
+   (autoupdate=MB; 0: only on demand). *)
+let auto_limit = ref (10. *. 1048576.)
+
+(* When it is looked for again, in a page left open. *)
+let auto_period = 3_600_000.
+
+(* Before another try: after a failure (doubled each time), or when another tab is busy. *)
+let auto_retry = 10_000.
+let auto_busy = 60_000.
+
 let start param =
   match !started with
   | Some p -> p
@@ -59,6 +70,10 @@ let start param =
               (Option.bind (param "rangemax") int_of_string_opt);
             manifest_wait :=
               Option.bind (param "manifestwait") float_of_string_opt;
+            Option.iter
+              (fun m -> auto_limit := m *. 1048576.)
+              (Option.bind (param "autoupdate") float_of_string_opt);
+            if Option.is_some (param "bench") then auto_limit := 0.;
             Store.create ?cap
               ~clear:
                 (match param "storeclear" with Some "1" -> true | _ -> false)
@@ -1014,14 +1029,16 @@ let fetch_bytes store p src ~jobs =
 
 (* The chunks of [jobs] are made from their patches first, then what is missing is
    fetched whole. [progress] is given the bytes fetched and to fetch in all: more than
-   announced only if patches fail. [commit ~tag] records what was downloaded, once all
-   of it is stored. *)
-let download store p src ~name ~jobs ~commit ~progress =
+   announced only if patches fail; it stops there if this total is not [allowed].
+   [commit ~tag] records what was downloaded, once all of it is stored. *)
+let download ?(allowed = fun _ -> true) store p src ~name ~jobs ~commit
+    ~progress =
   let t0 = now () in
   let tag = Printf.sprintf "download-%s-%.0f" name t0 in
   let keys = plan_keys p in
   let done_bytes = ref 0. and fetched = ref 0. in
-  let aborted = ref false and next_job = ref 0 in
+  (* [aborted]: by a failure too. *)
+  let aborted = ref false and cancelled = ref false and next_job = ref 0 in
   let active : (int * (unit -> unit)) list ref = ref [] in
   let start abort =
     let jid = !next_job in
@@ -1058,7 +1075,8 @@ let download store p src ~name ~jobs ~commit ~progress =
   let fetch_whole made =
     let requests = whole_requests store p src ~made in
     let total = !done_bytes +. requests_bytes requests in
-    pool ~aborted 4
+    (if allowed total then pool ~aborted 4
+     else fun _ -> reject_msg "more to fetch than announced")
       (List.map
          (fun (url, (r : item Chunk_policy.range)) () ->
            if !aborted then Promise.resolve ()
@@ -1115,9 +1133,13 @@ let download store p src ~name ~jobs ~commit ~progress =
         Store.unpin store ~tag
         |> Promise.catch (fun _ -> Promise.resolve ())
         |> Promise.map (fun () ->
-            if !aborted then Error "cancelled" else Error (error_text e)))
+            if !cancelled then Error "cancelled" else Error (error_text e)))
   in
-  (p_done, abort_all)
+  let cancel () =
+    cancelled := true;
+    abort_all ()
+  in
+  (p_done, cancel)
 
 (* What several regions need, each thing once ({!download} sees to it). *)
 let merge store plans =
@@ -1165,6 +1187,75 @@ type version = {
       (** To it from the version of the regions, if the server has them. *)
   v_routing_patches : Patches.t option;  (** The same for the routing. *)
 }
+
+(* ---- Updates without the user ---- *)
+
+(* The tab updating by itself holds [auto_lock]; a page downloading on demand holds
+   [download_lock], shared, then takes the other one over. Whichever comes first, either
+   the first sees the second lock, or it loses its own. *)
+let auto_lock = "osm-ng-auto-update"
+let download_lock = "osm-ng-download"
+
+(* Runs [f] if no other tab is updating or downloading; [None] otherwise. [stolen]: a tab
+   now downloads on demand. *)
+let alone_updating ~stolen (f : unit -> 'a Promise.t) : 'a option Promise.t =
+  let result = ref None in
+  let run () =
+    f () |> Promise.map (fun x -> result := Some x) |> Promise.to_any
+  in
+  let p : Js.Unsafe.any Promise.t =
+    Promise.of_any
+      (Js.Unsafe.fun_call
+         (Js.Unsafe.js_expr
+            {|(function (mine, other, run, stolen) {
+                var running = null;
+                return navigator.locks.request(mine, { ifAvailable: true }, function (lock) {
+                  return lock && navigator.locks.query().then(function (q) {
+                    if (!q.held.some(function (l) { return l.name === other; })) return (running = run());
+                  });
+                }).catch(function (e) {
+                  if (!running) return null;
+                  stolen();
+                  return running;
+                }); })|})
+         [|
+           inj (Js.string auto_lock);
+           inj (Js.string download_lock);
+           inj (Js.wrap_callback run);
+           inj (Js.wrap_callback stolen);
+         |])
+  in
+  Promise.map (fun _ -> !result) p
+
+(* A download on demand: the automatic update of any tab stops. The JavaScript function to
+   call at its end (an OCaml one does not go through a promise). *)
+let hold_download () : Js.Unsafe.any Promise.t =
+  Promise.of_any
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.js_expr
+          {|(function (mine, other) {
+              if (!navigator.locks) return Promise.resolve(function () {});
+              return new Promise(function (resolve) {
+                navigator.locks.request(mine, { mode: 'shared' }, function () {
+                  return new Promise(function (release) {
+                    function go() { resolve(release); }
+                    navigator.locks.request(other, { steal: true }, function () {}).then(go, go);
+                  });
+                }).catch(function () { resolve(function () {}); });
+              }); })|})
+       [| inj (Js.string download_lock); inj (Js.string auto_lock) |])
+
+(* Without locks, two tabs could fetch the same, and the store does not know when to remove
+   the version before. *)
+let auto_allowed () =
+  !auto_limit >. 0.
+  && Js.to_bool
+       (Js.Unsafe.js_expr
+          "Boolean(navigator.locks && navigator.onLine !== false && \
+           !(navigator.connection && navigator.connection.saveData))")
+
+let page_hidden () =
+  Js.to_bool (Js.Unsafe.get Dom_html.document (Js.string "hidden"))
 
 type fallback = {
   needs : unit -> [ `Nothing | `View | `Route of (float * float) list ];
@@ -1372,7 +1463,8 @@ let svg_download =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>|}
 
 let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
-    ?fallback ~cam ~map_url ~data_url ~open_routing pages ~routing ~dem () =
+    ?fallback ?(idle = fun () -> true) ~cam ~map_url ~data_url ~open_routing
+    pages ~routing ~dem () =
   match !store with
   | None -> (ignore, ignore, fun () -> "")
   | Some store -> (
@@ -1399,8 +1491,9 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
           v_routing_patches = None;
         }
       in
-      (* The regions downloaded are recorded with the version they are of. *)
-      let commit v regions ~tag =
+      (* The regions downloaded are recorded with the version they are of, those [known]
+         before only if they were not removed meanwhile. *)
+      let commit ?(known = []) v regions ~tag =
         Store.commit_regions store ~tag ~current:v.v_page
           {
             map = (map_url, v.v_buf);
@@ -1408,7 +1501,13 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
           }
           (List.map
              (fun (name, (p : plan)) ->
-               { Store.name; box = p.box; bytes = p.bytes; keys = plan_keys p })
+               {
+                 Store.name;
+                 box = p.box;
+                 bytes = p.bytes;
+                 keys = plan_keys p;
+                 update = List.exists (String.equal name) known;
+               })
              regions)
       in
       let sources_here () = { data_url; index_url; routing = routing () } in
@@ -1551,10 +1650,21 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
       in
       let total_bytes = ref 0. and pinned_bytes = ref 0. in
       let stats_known = ref false in
+      (* The files of a version before are kept, for an open page. *)
+      let kept = ref false in
       let active_dl : (string * string * (unit -> unit)) option ref =
         ref None
       in
       let drawer_open = ref false in
+      (* [quiet]: the transfer in progress is an automatic update that the user has not
+         asked for since. *)
+      let quiet = ref false in
+      let automatic : (float * float, string) result Promise.t option ref =
+        ref None
+      in
+      let stop_automatic = ref ignore in
+      (* Cancelled by the user: not again in this page. *)
+      let auto_off = ref false in
       (* ---- The newest version for the regions ---- *)
       let here = Store.absolute map_url in
       let mine () = List.filter (fun sr -> String.equal sr.s_map here) !saved in
@@ -1720,9 +1830,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             (p, jobs, fetch_bytes store p (sources v) ~jobs))
       in
       (* Fetches it, then has the regions all change to this version at once. *)
-      let download_all v plans (p, jobs, _) ~name ~progress =
+      let download_all ~allowed v plans (p, jobs, _) ~name ~progress =
         if not v.v_page then
           Store.add_held_keys store ~url:map_url (plan_keys p);
+        let known = List.map (fun sr -> sr.s_name) (mine ()) in
         let vm = Map_pages.manifest v.v_pages in
         let dir = Filename.dirname map_url in
         let icons =
@@ -1730,9 +1841,9 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             Promise.resolve ()
           else cache_shell_url (Filename.concat dir vm.extras.icons_file)
         in
-        download store p (sources v) ~name ~jobs
+        download ~allowed store p (sources v) ~name ~jobs
           ~commit:(fun ~tag ->
-            Promise.then_ (fun () -> commit v plans ~tag) icons)
+            Promise.then_ (fun () -> commit ~known v plans ~tag) icons)
           ~progress
       in
       (* The regions to change to the server's version, and the bytes to fetch. *)
@@ -1743,6 +1854,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
         Option.iter (fun (v, _, _) -> close_version v) !update;
         update := u
       in
+      let finding : bool Promise.t option ref = ref None in
+      (* The version whose update is not to be made without being asked. *)
+      let refused = ref "" in
+      let version_id v = v.v_id ^ routing_id v in
       let last_cta_key = ref "" in
 
       (* Floating Download <Region> pill at top-center *)
@@ -1894,7 +2009,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
 
       let rec refresh_cta () =
         match !active_dl with
-        | Some (name, status, _) ->
+        | Some (name, status, _) when not !quiet ->
             let key = "dl:" ^ name ^ ":" ^ status in
             if not (String.equal key !last_cta_key) then begin
               last_cta_key := key;
@@ -1905,7 +2020,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
               Dom.appendChild cta_btn sp;
               cta_cancel##.title := Js.string (Tr.s "Cancel download")
             end
-        | None -> (
+        | _ -> (
             match suggested_region () with
             | None ->
                 current_target := None;
@@ -1998,6 +2113,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                          sr.s_name
                       |> Promise.then_ (fun () -> sync_stats ())
                       |> Promise.map (fun () ->
+                          if List.is_empty (mine ()) then !stop_automatic ();
                           on_toast (Tr.f "%s removed" [ sr.s_name ]))));
                 Dom.appendChild acts del_b;
                 Dom.appendChild saved_box row)
@@ -2067,12 +2183,13 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
         | _ ->
             let db = button (Tr.s "Download") in
             db##.className := Js.string "primary";
-            db##.disabled := Js.bool (Option.is_some !active_dl);
+            db##.disabled := Js.bool (Option.is_some !active_dl && not !quiet);
             on db (fun () -> start_region_download r);
             Dom.appendChild acts db);
         Dom.appendChild box row
       and sync_stats () =
-        Store.stats store
+        Store.sync store
+        |> Promise.then_ (fun () -> Store.stats store)
         |> Promise.map (fun d ->
             total_bytes :=
               Js.float_of_number
@@ -2081,6 +2198,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
               Js.float_of_number
                 (Js.Unsafe.coerce (Js.Unsafe.get d (Js.string "pinnedBytes")));
             stats_known := true;
+            kept := Js.to_bool (Js.Unsafe.get d (Js.string "kept"));
             let rs = parse_saved_regions d in
             saved := rs;
             String_tbl.reset saved_names;
@@ -2091,28 +2209,64 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             show_saved ();
             refresh_cta ();
             refresh_drawer ())
-      (* [prepare] gives a version and the regions planned in it. *)
-      and transfer ~name ~preparing ~status ~finished prepare =
+      (* [prepare] gives a version and the regions planned in it. [auto]: an update that
+         nobody asked for, of at most [auto_limit]: silent, and it leaves the place to the
+         downloads on demand. *)
+      and transfer ?(auto = false) ~name ~preparing ~status ~finished prepare =
         if Option.is_some !active_dl then Promise.resolve (Error "busy")
         else begin
           let cancelled = ref false in
           let abort_fn = ref (fun () -> cancelled := true) in
+          let cancel () =
+            if auto then auto_off := true;
+            quiet := false;
+            !abort_fn ()
+          in
+          quiet := auto;
+          (if auto then stop_automatic := fun () -> !abort_fn ());
           let set_status s =
-            active_dl := Some (name, s, fun () -> !abort_fn ());
+            active_dl := Some (name, s, cancel);
             refresh_cta ();
             refresh_drawer ()
           in
+          let release : Js.Unsafe.any option ref = ref None in
+          let allowed version total =
+            (* No limit once the user has asked for it. *)
+            let ok = (not !quiet) || total <=. !auto_limit in
+            if not ok then refused := version_id version;
+            ok
+          in
+          let over () =
+            active_dl := None;
+            stop_automatic := ignore;
+            Option.iter
+              (fun f -> ignore (Js.Unsafe.fun_call f [||] : Js.Unsafe.any))
+              !release;
+            release := None
+          in
+          let failed e =
+            if !quiet then
+              Console.console##warn
+                (Js.string ("offline: update of the regions: " ^ e))
+            else on_toast (Tr.f "Download failed: %s" [ e ])
+          in
           set_status preparing;
-          prepare ()
+          (if auto then Promise.resolve ()
+           else hold_download () |> Promise.map (fun f -> release := Some f))
+          |> Promise.then_ prepare
           |> Promise.then_ (fun (v, plans) ->
               to_fetch v plans |> Promise.map (fun need -> (v, plans, need)))
           |> Promise.then_ (fun (v, plans, ((_, _, total) as need)) ->
               if !cancelled then Promise.resolve (Error "cancelled")
+              else if not (allowed v total) then
+                Promise.resolve (Error "larger than announced")
               else begin
                 let progress d total =
                   set_status (status (mb_text (mb d)) (mb_text (mb total)))
                 in
-                let dl, abort = download_all v plans need ~name ~progress in
+                let dl, abort =
+                  download_all ~allowed:(allowed v) v plans need ~name ~progress
+                in
                 (abort_fn :=
                    fun () ->
                      cancelled := true;
@@ -2121,77 +2275,115 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                 Promise.map
                   (fun res ->
                     (* The page stays on its version: the next one has the new one. *)
-                    if Result.is_ok res && not v.v_page then !on_later ();
+                    if Result.is_ok res && (not v.v_page) && not !quiet then
+                      !on_later ();
                     res)
                   dl
               end)
           |> Promise.catch (fun e -> Promise.resolve (Error (error_text e)))
           |> Promise.then_ (fun res ->
-              active_dl := None;
+              over ();
               if Result.is_ok res then set_update None;
               sync_stats ()
               |> Promise.map (fun () ->
                   (match res with
-                  | Ok _ -> on_toast finished
-                  | Error "cancelled" -> on_toast (Tr.s "Download cancelled")
-                  | Error e -> on_toast (Tr.f "Download failed: %s" [ e ]));
+                  | Ok _ ->
+                      if (not !quiet) || !drawer_open then on_toast finished
+                  | Error "cancelled" ->
+                      if not !quiet then on_toast (Tr.s "Download cancelled")
+                  | Error e -> failed e);
                   res))
           |> Promise.catch (fun e ->
-              active_dl := None;
+              over ();
               refresh_cta ();
               refresh_drawer ();
-              on_toast (Tr.f "Download failed: %s" [ error_text e ]);
+              failed (error_text e);
               Promise.resolve (Error (error_text e)))
         end
       and start_region_download (r : named_region) =
         let prepare () =
-          let v = page_version () in
-          let others =
-            List.filter
-              (fun sr -> not (String.equal sr.s_name r.name))
-              (mine ())
-          in
-          let one v =
-            let f = (Map_pages.manifest v.v_pages).frame in
-            let dx = m.frame.origin_x -. f.origin_x
-            and dy = m.frame.origin_y -. f.origin_y in
-            let x0, y0, x1, y1 = r.frame_box in
-            plan_box store ?patches:v.v_patches
-              ?routing_patches:v.v_routing_patches
-              ~rings:
-                (List.map
-                   (Array.map (fun (x, y) -> (x +. dx, y +. dy)))
-                   r.rings)
-              (x0 +. dx, y0 +. dy, x1 +. dx, y1 +. dy)
-              v.v_pages
-              (Option.map (fun (_, _, _, r) -> r) v.v_routing)
-              dem
-            |> Promise.map (fun p -> (r.name, p))
-          in
-          if List.for_all (of_version v) others then
-            one v |> Promise.map (fun p -> (v, [ p ]))
-          else
-            (* The regions are all of one version: the others are updated with it. *)
-            newest_version ()
-            |> Promise.then_ (fun v ->
-                one v
-                |> Promise.then_ (fun p ->
-                    plan_regions v others |> Promise.map (fun l -> (v, p :: l))))
+          (* Another tab may have updated the regions. *)
+          sync_stats ()
+          |> Promise.then_ @@ fun () ->
+             let v = page_version () in
+             let others =
+               List.filter
+                 (fun sr -> not (String.equal sr.s_name r.name))
+                 (mine ())
+             in
+             let one v =
+               let f = (Map_pages.manifest v.v_pages).frame in
+               let dx = m.frame.origin_x -. f.origin_x
+               and dy = m.frame.origin_y -. f.origin_y in
+               let x0, y0, x1, y1 = r.frame_box in
+               plan_box store ?patches:v.v_patches
+                 ?routing_patches:v.v_routing_patches
+                 ~rings:
+                   (List.map
+                      (Array.map (fun (x, y) -> (x +. dx, y +. dy)))
+                      r.rings)
+                 (x0 +. dx, y0 +. dy, x1 +. dx, y1 +. dy)
+                 v.v_pages
+                 (Option.map (fun (_, _, _, r) -> r) v.v_routing)
+                 dem
+               |> Promise.map (fun p -> (r.name, p))
+             in
+             if List.for_all (of_version v) others then
+               one v |> Promise.map (fun p -> (v, [ p ]))
+             else
+               (* The regions are all of one version: the others are updated with it. *)
+               newest_version ()
+               |> Promise.then_ (fun v ->
+                   one v
+                   |> Promise.then_ (fun p ->
+                       plan_regions v others
+                       |> Promise.map (fun l -> (v, p :: l))))
+        in
+        let go () =
+          transfer ~name:r.name
+            ~preparing:(Tr.f "Preparing %s…" [ r.name ])
+            ~status:(fun d total ->
+              Tr.f "Downloading %s · %s / %s MB" [ r.name; d; total ])
+            ~finished:(Tr.f "%s saved for offline use" [ r.name ])
+            prepare
         in
         ignore
-          (transfer ~name:r.name
-             ~preparing:(Tr.f "Preparing %s…" [ r.name ])
-             ~status:(fun d total ->
-               Tr.f "Downloading %s · %s / %s MB" [ r.name; d; total ])
-             ~finished:(Tr.f "%s saved for offline use" [ r.name ])
-             prepare
+          (match !automatic with
+           | None -> go ()
+           | Some p ->
+               !stop_automatic ();
+               Promise.then_ (fun _ -> go ()) p
             : _ result Promise.t)
       (* Whether the server has a newer version than the regions', and what it takes to
          have them in it (their index pages are fetched for that). *)
-      and find_update () =
+      and find_update ?(auto = false) () =
+        match !finding with
+        | Some p -> p
+        | None ->
+            let p =
+              look_for_update ~auto
+              |> Promise.map (fun () -> true)
+              |> Promise.catch (fun _ -> Promise.resolve false)
+              |> Promise.map (fun ok ->
+                  finding := None;
+                  ok)
+            in
+            finding := Some p;
+            p
+      and look_for_update ~auto =
+        (* A transfer started meanwhile goes on with the version it has. *)
+        let found v u =
+          if Option.is_some !active_dl then close_version v
+          else begin
+            if Option.is_none u then close_version v;
+            set_update u;
+            refresh_drawer ()
+          end
+        in
         match mine () with
         | [] ->
-            set_update None;
+            if Option.is_none !active_dl then set_update None;
+            refresh_drawer ();
             Promise.resolve ()
         | regions ->
             newest_version ()
@@ -2200,28 +2392,39 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                   List.for_all
                     (fun sr -> sr.s_complete && of_version v sr)
                     regions
-                then begin
-                  close_version v;
-                  set_update None;
-                  Promise.resolve ()
-                end
+                then Promise.resolve (found v None)
+                else if
+                  auto
+                  && String.equal !refused (version_id v)
+                  && Option.is_some !update
+                then Promise.resolve (close_version v)
                 else
                   plan_regions v regions
                   |> Promise.then_ (fun plans ->
                       to_fetch v plans
                       |> Promise.map (fun (_, _, bytes) ->
-                          set_update (Some (v, plans, bytes)))))
-            |> Promise.map refresh_drawer
-            |> Promise.catch (fun _ -> Promise.resolve ())
-      and start_update () =
-        transfer ~name:""
+                          found v (Some (v, plans, bytes)))))
+      and update_regions ~auto =
+        transfer ~auto ~name:""
           ~preparing:(Tr.s "Preparing the update…")
           ~status:(fun d total -> Tr.f "Updating · %s / %s MB" [ d; total ])
           ~finished:(Tr.s "Downloaded maps updated")
           (fun () ->
-            match !update with
-            | Some (v, plans, _) -> Promise.resolve (v, plans)
-            | None -> reject_msg "no update")
+            (* Another tab may have fetched some of it. *)
+            Store.sync store
+            |> Promise.then_ (fun () ->
+                match !update with
+                | Some (v, plans, _) -> Promise.resolve (v, plans)
+                | None -> reject_msg "no update"))
+      and start_update () =
+        match !automatic with
+        | Some p ->
+            (* The one in progress, now as if asked for. *)
+            quiet := false;
+            refresh_cta ();
+            refresh_drawer ();
+            p
+        | None -> update_regions ~auto:false
       and set_drawer v =
         if v then filter##.value := Js.string "";
         drawer_open := v;
@@ -2232,7 +2435,8 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
           ignore
             (sync_stats ()
              |> Promise.then_ (fun () ->
-                 if Option.is_none !active_dl then find_update ()
+                 if Option.is_none !active_dl then
+                   Promise.map ignore (find_update ())
                  else Promise.resolve ())
               : unit Promise.t)
       in
@@ -2256,7 +2460,9 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                             |> Promise.then_ (fun (name, p) ->
                                 if p.missing >. 0. then Promise.resolve ()
                                 else
-                                  commit v [ (name, p) ] ~tag:"verify"
+                                  commit ~known:[ name ] v
+                                    [ (name, p) ]
+                                    ~tag:"verify"
                                   |> Promise.map ignore)
                             |> Promise.catch (fun _ -> Promise.resolve ())
                             |> Promise.then_ (fun () -> go rest)
@@ -2264,6 +2470,137 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                       go regions |> Promise.map (fun () -> close_version v))
                   |> Promise.then_ sync_stats)
       in
+      (* ---- Updates without the user ---- *)
+      let next = ref 0. and not_before = ref 0. in
+      let failures = ref 0 and checking = ref false and loaded = ref false in
+      let timer = ref None in
+      (* Once the page is visible and idle, and the view still, for three seconds; [false]
+         if it is hidden first, or after [timeout]. *)
+      let when_quiet ~timeout =
+        let t0 = now () in
+        let view = ref (0., 0., 0., 0.) and still = ref 0 in
+        Promise.make (fun ~resolve ~reject:_ ->
+            let rec poll () =
+              let v = (cam.cx, cam.cy, cam.zoom, cam.bearing) in
+              if Poly.(v = !view) && Option.is_none !active_dl && idle () then
+                incr still
+              else still := 0;
+              view := v;
+              if page_hidden () || !auto_off || now () -. t0 >. timeout then
+                resolve false
+              else if !still >= 3 then resolve true
+              else
+                ignore
+                  (Dom_html.window##setTimeout
+                     (Js.wrap_callback poll) (Js.float 1000.))
+            in
+            poll ())
+      in
+      let auto_check () =
+        let stolen = ref false in
+        alone_updating
+          ~stolen:(fun () ->
+            stolen := true;
+            !stop_automatic ())
+          (fun () ->
+            (* Another tab may have done it. *)
+            sync_stats ()
+            |> Promise.then_ (fun () ->
+                if !kept then Promise.resolve true
+                else find_update ~auto:true ())
+            |> Promise.then_ (fun ok ->
+                match !update with
+                | _ when !kept ->
+                    (* The files of the version before are kept for a page still open:
+                       those of one version at most, however long it stays so. *)
+                    Promise.resolve `Done
+                | _ when not ok -> Promise.resolve `Failed
+                | None -> Promise.resolve `Done
+                | Some (v, _, _) when String.equal !refused (version_id v) ->
+                    Promise.resolve `Done
+                | Some (v, _, bytes) when bytes >. !auto_limit ->
+                    refused := version_id v;
+                    Promise.resolve `Done
+                | Some _ ->
+                    when_quiet ~timeout:20_000.
+                    |> Promise.then_ (fun quiet_now ->
+                        if
+                          (not quiet_now) || !stolen
+                          || Option.is_some !active_dl || Option.is_none !update
+                          || not (auto_allowed ())
+                        then Promise.resolve `Busy
+                        else begin
+                          let p =
+                            update_regions ~auto:true
+                            |> Promise.map (fun res ->
+                                automatic := None;
+                                res)
+                          in
+                          automatic := Some p;
+                          Promise.map
+                            (function
+                              | Ok _ -> `Done
+                              | Error "cancelled" -> `Busy
+                              | Error _ -> `Failed)
+                            p
+                        end)))
+        |> Promise.map (Option.value ~default:`Busy)
+        |> Promise.catch (fun _ -> Promise.resolve `Failed)
+      in
+      let rec auto_tick () =
+        Option.iter (fun id -> Dom_html.window##clearTimeout id) !timer;
+        timer := None;
+        let wait = !next -. now () in
+        if
+          (not !loaded) || !checking || !auto_off || !auto_limit <=. 0.
+          || page_hidden ()
+        then ()
+        else if wait >. 0. then
+          timer :=
+            Some
+              (Dom_html.window##setTimeout
+                 (Js.wrap_callback auto_tick)
+                 (Js.float wait))
+        else begin
+          let later = now () +. auto_period in
+          next := later;
+          if List.is_empty (mine ()) || not (auto_allowed ()) then auto_tick ()
+          else begin
+            checking := true;
+            ignore
+              (when_quiet ~timeout:Float.infinity
+               |> Promise.then_ (fun ok ->
+                   if ok then auto_check () else Promise.resolve `Hidden)
+               |> Promise.map (fun outcome ->
+                   (match outcome with
+                   | `Done -> failures := 0
+                   | `Hidden -> next := now ()
+                   | `Busy -> next := Float.min !next (now () +. auto_busy)
+                   | `Failed ->
+                       (* At the next check, or sooner if the network came back. *)
+                       not_before :=
+                         now ()
+                         +. Float.min auto_period
+                              (auto_retry *. Float.pow 2. (float !failures));
+                       incr failures;
+                       next := Float.max !next !not_before);
+                   checking := false;
+                   auto_tick ())
+                : unit Promise.t)
+          end
+        end
+      in
+      let auto_soon () =
+        next := Float.min !next (Float.max (now ()) !not_before);
+        auto_tick ()
+      in
+      ignore
+        (Dom_html.addEventListener document
+           (Dom_html.Event.make "visibilitychange")
+           (Dom_html.handler (fun _ ->
+                auto_tick ();
+                Js._true))
+           Js._false);
       (* ---- Without a network ---- *)
       (* The page runs on the newest version and its requests fail: a view (or a route)
          which needs some of them, within a region downloaded in another version, is only
@@ -2342,7 +2679,8 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
       Store.set_on_network store (function
         | `Back ->
             lost := false;
-            look_for_newer ()
+            look_for_newer ();
+            auto_soon ()
         | `Lost _ ->
             (* Once until the network is back, whatever the user answers. *)
             if (not !lost) && not (List.is_empty (elsewhere ())) then begin
@@ -2360,6 +2698,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
            (Dom_html.Event.make "online")
            (Dom_html.handler (fun _ ->
                 look_for_newer ();
+                auto_soon ();
                 Js._true))
            Js._false);
 
@@ -2416,7 +2755,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             refresh_cta ();
             refresh_drawer ();
             verify ())
-        |> Promise.catch (fun _ -> Promise.resolve ()));
+        |> Promise.catch (fun _ -> Promise.resolve ())
+        |> Promise.map (fun () ->
+            loaded := true;
+            auto_tick ()));
 
       set_hook "regionPlan"
         (inj
@@ -2485,11 +2827,24 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
         (inj
            (Js.wrap_callback (fun () ->
                 Promise.to_any
-                  (sync_stats () |> Promise.then_ find_update
-                  |> Promise.map (fun () ->
+                  (sync_stats ()
+                  |> Promise.then_ (fun () -> find_update ())
+                  |> Promise.map (fun (_ : bool) ->
                       match !update with
                       | None -> inj Js.null
                       | Some (_, _, missing) -> num missing)))));
+      (* What the automatic update is at: tests. *)
+      set_hook "autoUpdate"
+        (inj
+           (Js.wrap_callback (fun () ->
+                Js.Unsafe.obj
+                  [|
+                    ("checking", inj (Js.bool !checking));
+                    ("updating", inj (Js.bool (Option.is_some !automatic)));
+                    ("off", inj (Js.bool !auto_off));
+                    ("failures", inj !failures);
+                    ("next", num (!next -. now ()));
+                  |])));
       set_hook "updateRegions"
         (inj
            (Js.wrap_callback (fun () ->

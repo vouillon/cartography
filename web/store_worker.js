@@ -31,7 +31,8 @@
 //   index.json   version 2: sizes, atimes, slab name & offset of every entry, the
 //                datasets (URL -> manifest identity and keys), the downloaded regions, the
 //                version they are of ("held") and the keys left by the one before
-//                ("retired").
+//                ("retired"). Its first bytes name the last change of these three
+//                ("revision").
 //
 // Two versions of a map: d/ID, the newest seen, is what a page uses online, and what it
 // browses goes to its dataset. The regions of a map are all of one version, held: the
@@ -57,10 +58,12 @@
 //
 // Several tabs: each has its own worker and index in memory; files are only ever added
 // whole or removed, so a tab finding a file gone treats it as a miss (refetch), and the
-// index written last wins (it is reconciled with c/ at the next start). So a tab opened
-// before the regions were updated in another may write back the version before: what that
-// one needs, manifests included, is only removed when no other tab is open (each worker
-// holds a shared Web Lock), and the regions stay whole, in one version or the other.
+// index written last wins (it is reconciled with c/ at the next start). But the regions
+// may be updated in a tab by itself, while the others are open: a worker takes over the
+// regions of the index on disk, and the files it names, before it writes it when they have
+// changed since it read it (catchUp), under an exclusive Web Lock. What the version before
+// needs, manifests included, is only removed when no other tab is open (each worker holds
+// a shared Web Lock): a page goes on with the version it started on.
 'use strict';
 importScripts('store_hash.js');
 const { blake2b128, hash64 } = self.StoreHash;
@@ -91,6 +94,9 @@ let regions = {};
 // the version of the regions of the map; keys: what else pages running on it fetched.
 let held = {};
 let retired = []; // keys of versions no longer held, pinned until release()
+// Names the last change, in any tab, that regions, held and retired come from ('': an index
+// of an older build).
+let revision = '';
 const pins = new Map(); // key -> count (regions, downloads in progress)
 const pending = new Map(); // download tag -> keys pinned
 let totalBytes = 0;
@@ -341,8 +347,13 @@ function scheduleCompact() {
       retired.push(old);
     }
     if (retired.length) {
-      // Flush new slabs and atomically persist index.json BEFORE deleting retired slabs.
-      await persist();
+      // Flush new slabs and atomically persist index.json BEFORE deleting retired slabs. A
+      // new revision: the other tabs know the files of the regions by their old places.
+      await exclusively(async () => {
+        await catchUp();
+        revision = crypto.randomUUID();
+        await writeIndex();
+      });
       for (const old of retired) {
         if (old.handle) {
           try { old.handle.close(); } catch {}
@@ -460,10 +471,38 @@ function schedulePersist(delay = 1000) {
   }, delay);
 }
 
-async function persist() {
+// Runs f while no other tab reads the index to change it. Not nested. Called in the queue
+// (or before it starts), never the other way: f must not wait for the queue. A tab that
+// keeps the lock (suspended by the system) is not waited for.
+async function exclusively(f) {
+  if (!navigator.locks) return f();
+  const patience = new AbortController();
+  const timer = setTimeout(() => patience.abort(), 5000);
+  let entered = false;
+  try {
+    return await navigator.locks.request(LOCK + '-index', { signal: patience.signal }, () => {
+      entered = true;
+      clearTimeout(timer);
+      return f();
+    });
+  } catch (e) {
+    if (entered) throw e;
+    return f();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const persist = () => exclusively(async () => {
+  await catchUp();
+  await writeIndex();
+});
+
+async function writeIndex() {
   flushDirtySlabs();
   const index = {
     version: 2,
+    revision, // here: see revisionStored
     entries: [...entries].map(([k, e]) => [k, e.size, e.atime, e.slab, e.offset]),
     datasets,
     regions,
@@ -498,6 +537,99 @@ async function readIndex() {
   } catch {
     return null;
   }
+}
+
+// The revision of the index on disk, without reading it all.
+async function revisionStored() {
+  try {
+    const f = await (await root.getFileHandle('index.json')).getFile();
+    const m = /^\{"version":2,"revision":"([^"]*)"/.exec(await f.slice(0, 100).text());
+    return m ? m[1] : '';
+  } catch {
+    return '';
+  }
+}
+
+// The regions of an index, and the versions held.
+function regionsOf(index) {
+  const regions = {};
+  if (index && index.regions && typeof index.regions === 'object' && !Array.isArray(index.regions)) {
+    for (const [n, r] of Object.entries(index.regions)) {
+      if (r && typeof r === 'object' && Array.isArray(r.keys)) {
+        // Older stores: as the page was given them.
+        r.map = r.map ? new URL(r.map, self.location.href).href : '';
+        r.routing = r.routing ? new URL(r.routing, self.location.href).href : '';
+        regions[n] = r;
+      }
+    }
+  }
+  const held = {};
+  const version = (v) => v && typeof v.identity === 'string' && typeof v.file === 'string';
+  for (const [u, h] of Object.entries((index && index.held) || {}))
+    if (h && version(h.map) && (h.routing === null || version(h.routing)) && Array.isArray(h.keys)) held[u] = h;
+  return { regions, held, retired: index && Array.isArray(index.retired) ? index.retired : [] };
+}
+
+// Another tab changed the regions (an update, a download, a removal) since this one read or
+// wrote the index: they are taken as they are there, with the files that this one does not
+// know. The version that the regions were of here, which this page may run on, is kept.
+async function catchUp() {
+  const stored = await revisionStored();
+  if (!stored || stored === revision) return;
+  const index = await readIndex();
+  if (!index || index.version !== 2) return;
+  const rows = index.entries.filter((e) => Array.isArray(e) && typeof e[0] === 'string' && e[1] >= 0 && typeof e[3] === 'string' && e[3] && e[4] >= 0);
+  // The files of the other tabs are only read.
+  for (const name of new Set(rows.map((e) => e[3]))) {
+    const slab = slabs.get(name);
+    if (slab && slab.handle) continue;
+    try {
+      const fh = slab ? slab.fh : await sdir.getFileHandle(name);
+      const { size } = await fh.getFile();
+      if (slab) slab.size = size;
+      else slabs.set(name, { name, fh, handle: null, size, liveBytes: 0, dirty: false, closed: false });
+    } catch {}
+  }
+  // From here on, nothing else runs.
+  const added = [];
+  for (const [key, size, atime, name, offset] of rows) {
+    const slab = slabs.get(name);
+    if (!slab || slab.closed || offset + size > slab.size) continue;
+    const e = entries.get(key);
+    if (e) {
+      const own = slabs.get(e.slab);
+      if (!e.slab || e.size !== size || (own && own.handle) || (e.slab === name && e.offset === offset)) continue;
+      if (own) own.liveBytes = Math.max(0, own.liveBytes - size);
+      e.slab = name;
+      e.offset = offset;
+    } else {
+      entries.set(key, { size, atime: atime || 0, slab: name, offset });
+      totalBytes += size;
+      added.push(key);
+    }
+    slab.liveBytes += size;
+  }
+  const now = regionsOf(index);
+  const same = (a, b) => (a ? a.identity : '') === (b ? b.identity : '');
+  const left = [];
+  for (const [u, h] of Object.entries(held)) {
+    const n = now.held[u];
+    if (n && same(n.map, h.map) && same(n.routing, h.routing)) {
+      n.keys = [...new Set(n.keys.concat(h.keys))];
+      continue;
+    }
+    for (const v of [h.map, h.routing]) if (v) former.add(v.identity);
+    left.push(...h.keys);
+    for (const r of Object.values(regions)) if (r.map === u) left.push(...r.keys);
+  }
+  left.push(...retired);
+  ({ regions, held, retired } = now);
+  // A file that is not there after all: the update is offered again.
+  for (const r of Object.values(regions)) if (r.complete && r.keys.some((k) => !entries.has(k))) r.complete = false;
+  retire(left);
+  revision = stored;
+  repin();
+  if (added.length) post({ ev: 'added', keys: added });
 }
 
 async function open(clear) {
@@ -679,25 +811,9 @@ async function open(clear) {
       }
     }
   }
-  regions = {};
-  if (index && index.regions && typeof index.regions === 'object' && !Array.isArray(index.regions)) {
-    for (const [n, r] of Object.entries(index.regions)) {
-      if (r && typeof r === 'object' && Array.isArray(r.keys)) {
-        regions[n] = r;
-      }
-    }
-  }
-  for (const r of Object.values(regions)) {
-    // Older stores: as the page was given them.
-    r.map = r.map ? new URL(r.map, self.location.href).href : '';
-    r.routing = r.routing ? new URL(r.routing, self.location.href).href : '';
-  }
-  held = {};
-  const version = (v) => v && typeof v.identity === 'string' && typeof v.file === 'string';
-  for (const [u, h] of Object.entries((index && index.held) || {}))
-    if (h && version(h.map) && (h.routing === null || version(h.routing)) && Array.isArray(h.keys)) held[u] = h;
-  retired = index && Array.isArray(index.retired) ? index.retired : [];
-  if (await adopt()) await persist().catch(() => {});
+  ({ regions, held, retired } = regionsOf(index));
+  revision = index && typeof index.revision === 'string' ? index.revision : '';
+  if (await adopt()) await writeIndex().catch(() => {});
   repin();
 }
 
@@ -771,6 +887,7 @@ async function release() {
     if (!releaseTimer) releaseTimer = setTimeout(release, 30000);
     return;
   }
+  if (former.size) return; // changed by a tab closed since
   if (retired.length) {
     const live = named();
     const keys = retired;
@@ -1083,31 +1200,26 @@ async function regionCommit(m) {
   const routing = m.routing ? await version(m.routing) : null;
   const files = [map, routing].filter((v) => v).map((v) => v.file);
   for (const f of files) writing.add(f);
-  const before = { regions, held, retired };
-  try {
-    for (const v of [map, routing]) if (v) await enqueue(() => writeAtomic(ddir, v.file, v.bytes));
+  // Its error, or { moved, h }: whether the version changed, from h.
+  const change = async () => {
+    await catchUp();
     // From here to the write of the index, nothing else runs.
-    before.regions = regions;
-    before.held = held;
-    before.retired = retired;
-    const missing = m.regions.flatMap((r) => r.keys).filter((k) => !entries.has(k));
-    if (missing.length) {
-      post({ id: m.id, error: `${missing.length} chunks missing`, missing: missing.slice(0, 20) });
-      return;
-    }
+    const before = { regions, held, retired, revision };
+    const given = m.regions.filter((r) => !r.update || regions[r.name]);
+    if (!given.length) return { error: 'the regions were removed' };
+    const missing = given.flatMap((r) => r.keys).filter((k) => !entries.has(k));
+    if (missing.length) return { error: `${missing.length} chunks missing`, missing: missing.slice(0, 20) };
     const h = held[map.url];
     const moved =
       !!h &&
       (h.map.identity !== map.identity ||
         (!!h.routing && !!routing && (h.routing.url !== routing.url || h.routing.identity !== routing.identity)));
-    const names = new Set(m.regions.map((r) => r.name));
-    if (moved && Object.values(regions).some((r) => r.map === map.url && !names.has(r.name))) {
-      post({ id: m.id, error: 'the other regions are of another version of the map' });
-      return;
-    }
-    const old = m.regions.map((r) => regions[r.name]).filter((r) => r);
+    const names = new Set(given.map((r) => r.name));
+    if (moved && Object.values(regions).some((r) => r.map === map.url && !names.has(r.name)))
+      return { error: 'the other regions are of another version of the map' };
+    const old = given.map((r) => regions[r.name]).filter((r) => r);
     regions = { ...regions };
-    for (const r of m.regions)
+    for (const r of given)
       regions[r.name] = { name: r.name, box: r.box, map: map.url, routing: routing ? routing.url : '', keys: r.keys, bytes: r.bytes, created: now(), complete: true };
     held = {
       ...held,
@@ -1122,13 +1234,23 @@ async function regionCommit(m) {
     const tagged = pending.get(m.tag);
     pending.delete(m.tag);
     repin();
+    revision = crypto.randomUUID();
     try {
-      await persistNow(); // the commit: the regions are of this version once index.json says so
+      await writeIndex(); // the commit: the regions are of this version once index.json says so
     } catch (e) {
-      ({ regions, held, retired } = before);
+      ({ regions, held, retired, revision } = before);
       if (tagged) pending.set(m.tag, tagged);
       repin();
       throw e;
+    }
+    return { moved, h };
+  };
+  try {
+    for (const v of [map, routing]) if (v) await enqueue(() => writeAtomic(ddir, v.file, v.bytes));
+    const { error, missing, moved, h } = await enqueue(() => exclusively(change));
+    if (error) {
+      post({ id: m.id, error, missing });
+      return;
     }
     if (moved) {
       // m.current: the page that asks runs on the new version, not on the one before.
@@ -1153,9 +1275,13 @@ function dropHeld() {
   }
 }
 
-function regionDelete(m) {
-  const r = regions[m.name];
-  if (r) {
+async function regionDelete(m) {
+  let found = false;
+  const change = async () => {
+    await catchUp();
+    const r = regions[m.name];
+    if (!r) return;
+    found = true;
     const h = held[r.map];
     const is = (u, v) => !v || (!!datasets[u] && datasets[u].identity === v.identity);
     delete regions[m.name];
@@ -1164,10 +1290,18 @@ function regionDelete(m) {
     dropHeld();
     repin();
     evict();
-    if (!m.running) releaseSoon();
-    schedulePersist();
-  }
-  post({ id: m.id, ok: !!r });
+    const before = revision;
+    revision = crypto.randomUUID();
+    try {
+      await writeIndex();
+    } catch {
+      revision = before;
+      schedulePersist();
+    }
+  };
+  await enqueue(() => exclusively(change));
+  if (found && !m.running) releaseSoon();
+  post({ id: m.id, ok: found });
 }
 
 async function stats(m) {
@@ -1189,6 +1323,7 @@ async function stats(m) {
       complete: !!r.complete, version: held[r.map] ? held[r.map].map.identity : '',
       routingVersion: held[r.map] && held[r.map].routing ? held[r.map].routing.identity : '' })),
     retired: retired.length,
+    kept: retired.length > 0 || former.size > 0, // files of a version before, for an open page
     datasets: Object.entries(datasets).map(([url, d]) => ({ url, identity: d.identity, keys: d.keys.length })),
     // The keys themselves, when asked (tests).
     keys: m.keys ? [...entries.keys()] : undefined,
@@ -1217,7 +1352,9 @@ onmessage = (ev) => {
       post({ id: m.id, error: initError });
       return;
     }
-    ready = lock().then(() => open(!!m.clear)).then(
+    // Exclusively: else another tab could commit files after the index was read here, and
+    // close: they would be removed as nobody's.
+    ready = lock().then(() => exclusively(() => open(!!m.clear))).then(
       () => {
         evict();
         releaseSoon();
@@ -1260,7 +1397,7 @@ onmessage = (ev) => {
         await checked();
         await queue;
         const keys = [...entries.keys()];
-        await open(true);
+        await exclusively(() => open(true));
         regions = {};
         datasets = {};
         held = {};
@@ -1325,6 +1462,7 @@ onmessage = (ev) => {
         case 'region': return regionCommit(m);
         case 'regionDelete': return regionDelete(m);
         case 'cap': cap = m.cap >= 0 ? m.cap : Infinity; evict(); return post({ id: m.id });
+        case 'sync': return enqueue(() => exclusively(catchUp)).then(() => post({ id: m.id }));
         case 'stats': return stats(m);
         case 'idle': return (async () => {
           await checked();

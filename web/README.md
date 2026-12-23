@@ -3120,7 +3120,8 @@ URL parameters: `store=0` (no store: everything from the network, as before),
 `storecap=MB` (a byte cap, least recently used files evicted beyond it; downloaded
 regions excepted), `storeclear=1` (empty it at start), `storeverify=1` (hash every file
 read too, not only its length), `sw=0` (no service worker), `manifestwait=MS` (how long
-the network may answer before the stored manifests are used, default 250).
+the network may answer before the stored manifests are used, default 250), `autoupdate=MB`
+(the largest update of downloaded regions installed by itself, default 10; 0: none).
 
 **Keys: content, not byte ranges.** A map or label chunk is stored under `s` + the
 SHA-256/128 of its bytes (a map of manifest version 8) or `m` + their BLAKE2b-128 (older
@@ -3185,16 +3186,48 @@ together:
   `osm-ng:resume`).
 
 The drawer of the offline maps shows "Update available" with the bytes to fetch (for which
-it reads the new version's index pages) and an "Update" button; nothing is downloaded by
-itself. The update fetches the missing keys only, so an interrupted one goes on from
+it reads the new version's index pages) and an "Update" button; a small update does not wait
+for it (below). The update fetches the missing keys only, so an interrupted one goes on from
 there. Once all the regions are there, the manifests are written, then the regions' keys
 and the version held change in one atomic write of `index.json`: a crash leaves the old
 version or the new one, whole. The files only the old version named are removed when no
 page can be using it (each store worker holds a shared Web Lock; until then they are
-`retired`: still pinned). A tab opened before the update may write back the index it knew,
-hence the old version: the regions are then offered the update again. Downloading a new
+`retired`: still pinned). Downloading a new
 region when the server has another version updates the others with it. A third version
 replaces the newest, never the held one.
+
+**Updates without asking.** An update of at most 10 MB, as the drawer would announce it
+(patches included), is installed by itself, by the same path as the button's. The page
+looks for one after its start, when the network is back, and every hour if it stays open;
+each time once it is visible and has been idle for three seconds (nothing loading, no
+route being computed, the view still). This costs the two manifests, a few bytes when
+unchanged, and for a new version its index pages. Nothing is asked nor announced: the page
+stays on its version, the next one has the new one. The drawer, if open, shows the
+progress and "Cancel" as for the button.
+
+- Larger updates, and all of them when the browser saves data
+  (`navigator.connection.saveData`), are only offered. So is one whose patches turn out to
+  be unusable, if the whole chunks would exceed the limit: it stops there.
+- A hidden page does not start one, but finishes it. Nor does one start beside a download.
+  A region downloaded meanwhile, in any tab, takes the place of the automatic update, and
+  brings the other regions to its version if it is another one. The "Update" asked for
+  during it is the same one, shown.
+- One tab at a time does it (the Web Lock `osm-ng-auto-update`); the others look again
+  after a minute. Without Web Locks there is no automatic update.
+- Nor is there one while the files of the version before are kept for an open page: a page
+  open for weeks does not add those of every version, and the following updates are only
+  offered until it is closed or reloaded.
+- After a failure (reported in the console only), it goes on from what is stored at the
+  next check, or when the network is back, at the soonest 10 s later, a delay that doubles
+  each time. Once cancelled, it does not start again by itself in this page.
+
+A tab opened before an update has an index of its own in memory, and would write back the
+old version: new visits would then fetch the update again and again. So `index.json`
+starts with a `revision`, which changes with the regions; before it writes the index, a
+store worker compares it with its own and, if another tab changed the regions, takes them
+over, with the files they name (under the Web Lock `osm-ng-store-index`). The page itself
+goes on with the version it started on, whose files stay until no tab is open. A region
+removed during its update does not come back.
 
 A store from before (regions without a version): the manifests stored are taken to be the
 regions', set apart at the first start, before the network's can replace them. If they
@@ -3357,7 +3390,9 @@ missing or damaged, of the map, of the routing or of both (whole chunks instead)
 in parts, whole then with one missing, cut short or damaged, then (g)
 with patches, and with `OFFLINE_PAIR="OLD.map NEW.map LON,LAT,ZOOM"`
 (`OFFLINE_PAIR_ROUTING="OLD.rcells NEW.rcells"` for its routing too) the update of a whole
-map, measured; (bench) a cold benchmark path with chunks from the network and from the
+map, measured; (i) a small update installed by itself: the page open meanwhile, two tabs, the
+limit, a browser that saves data, the server lost or the browser killed on the way, "Cancel", a
+download or a removal during it (e, g and h have `autoupdate=0`); (bench) a cold benchmark path with chunks from the network and from the
 store. Every wait is bounded: a page that fails or is not ready fails its check with the
 page's errors, a DevTools call without an answer fails after 300 s, and the run stops
 after `OFFLINE_TIMEOUT` seconds (5400) with the report so far; `OFFLINE_QUERY` adds URL

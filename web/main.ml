@@ -4574,8 +4574,18 @@ let start_map hud url buf ~fetch_ms ~routing =
   app := Some a;
   (* M8: the manifest's chunks for the offline store, named regions CTA and drawer. *)
   Offline.register_map ~url pages;
+  let installed = now () in
   let update_cta, toggle_drawer, here =
     Offline.install_regions ~on_toast:a.toast
+      ~idle:(fun () ->
+        Chunk_loader.settled loader
+        && (not (Motion.active a.motion))
+        &&
+        match a.route with
+        | Some r -> Route_ui.pending r = 0
+        | None ->
+            (* The routing comes once the map is shown, if there is one. *)
+            now () -. installed >. 15_000.)
       ~on_focus:(fun box ->
         if Array.length box = 4 then begin
           Motion.stop a.motion;

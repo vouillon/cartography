@@ -59,6 +59,14 @@
 //      damaged: whole chunks instead of its patches only. Then g with patches. With
 //      OFFLINE_PAIR, the update of a whole map, measured: bytes, time, the page's longest
 //      task, the worker's memory.
+//   i  a small update of a region installed by itself, without any action, dialog nor notice:
+//      offline v2's pixels and routes, v1's files gone; the page open meanwhile stays on
+//      v1 and goes on, even without the network, and leaves it at that. Only offered when it is larger than the limit (or
+//      turns out to be, its patches being damaged) or when the browser saves data; not started by a
+//      hidden page. Two tabs: one update, nothing asked twice, and the tab that did not
+//      make it, writing the index last, keeps it. The server lost on the way, then back; the button
+//      Cancel; the update asked for, or another region downloaded, during it; the region
+//      removed in another tab during it. (In e, g and h: autoupdate=0.)
 //   bench  a cold benchmark path (plan.bench), chunks from the network (store=0) then
 //      from the store, alternating; the store rounds must make no range request.
 //
@@ -183,7 +191,10 @@ async function close(b) {
 // apart from the other errors.
 const offlineNoise = (e) => /ERR_CONNECTION_REFUSED|Failed to fetch|NetworkError|net::ERR_FAILED|fetching chunks|fetching routing data|Failed to load resource|from the store/.test(e);
 
-async function open(b, query, { width = 800, height = 600, timeout = 120000, wait = 20000 } = {}) {
+// Whether small updates of the regions are installed by themselves (autoupdate): only where
+// a check is not about the update on demand.
+let byItself = true;
+async function open(b, query, { width = 800, height = 600, timeout = 120000, wait = 20000, before = '' } = {}) {
   const cdp = b.cdp;
   const { targetId } = await bounded(cdp.send('Target.createTarget', { url: 'about:blank' }), callTimeout, 'Target.createTarget');
   const { sessionId } = await bounded(cdp.send('Target.attachToTarget', { targetId, flatten: true }), callTimeout, 'Target.attachToTarget');
@@ -205,10 +216,11 @@ async function open(b, query, { width = 800, height = 600, timeout = 120000, wai
   cdp.listeners.push(listener);
   for (const d of ['Runtime', 'Log', 'Page']) await bounded(cdp.send(`${d}.enable`, {}, sessionId), callTimeout, `${d}.enable`);
   await bounded(cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }, sessionId), callTimeout, 'setDeviceMetricsOverride');
+  if (before) await bounded(cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: before }, sessionId), callTimeout, 'addScriptToEvaluateOnNewDocument');
   const t0 = Date.now();
   // manifestwait: the server's manifests, however loaded the machine; the stored ones only
   // when it is stopped. plan.query (OFFLINE_QUERY): parameters added to every page, e.g. chunkbudget=0.
-  await bounded(cdp.send('Page.navigate', { url: `${plan.base}?manifestwait=${wait}&${query}${plan.query ? '&' + plan.query : ''}` }, sessionId), callTimeout, 'Page.navigate');
+  await bounded(cdp.send('Page.navigate', { url: `${plan.base}?manifestwait=${wait}&${query}${byItself ? '' : '&autoupdate=0'}${plan.query ? '&' + plan.query : ''}` }, sessionId), callTimeout, 'Page.navigate');
   let state = null;
   while (Date.now() - t0 < timeout) {
     // Each poll bounded too: a page whose main thread is stuck never answers.
@@ -1176,6 +1188,371 @@ async function throughPatches() {
   for (const d of [base, profile]) rmSync(d, { recursive: true, force: true });
 }
 
+// i: a small update installed by itself, each case from a copy of the same profile.
+async function installedByItself() {
+  const what = 'i';
+  report.push('a small update installed by itself:');
+  const pub = publisher('dated');
+  const g = plan.regen;
+  const id = { v1: pub.id('v1'), v2: pub.id('v2') };
+  const base = join(plan.work, 'profile-auto'), profile = join(plan.work, 'profile-auto-run');
+  rmSync(base, { recursive: true, force: true });
+  let b = await launch(base);
+  const before = await regionOfV1(b, what, pub);
+  pub.use('v2');
+  await startServer();
+  const ref2 = await look(b, what, 'v2 without the store', { extra: '&store=0' });
+  await close(b);
+  await stopServer();
+  const plain = { ...regenRoute(), route: null };
+  const page = async (extra = '', opts = {}) => {
+    const p = await load(b, query({ ...plain, view: opts.view ?? g.view }, extra), opts);
+    if (p.state !== 'ready') throw new Error(`${what}: ${p.state}`);
+    // What is shown over the map from now on, however briefly.
+    await p.ev(`(() => { window.__shown = []; const see = () => { for (const e of document.querySelectorAll('#notice, #region-cta.visible, #map-toast.visible, dialog[open]')) { const t = e.id + ' ' + e.textContent; if (!__shown.includes(t)) __shown.push(t); } };
+      see(); new MutationObserver(see).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'open'] }); })()`);
+    return p;
+  };
+  const fresh = async () => {
+    rmSync(profile, { recursive: true, force: true });
+    cpSync(base, profile, { recursive: true });
+    b = await launch(profile);
+  };
+  const isOf = (v) => `__map.regions().then((l) => l.length > 0 && l.every((r) => r.version === '${id[v]}' && r.complete))`;
+  // A check ended, whatever it did.
+  const checked = '(() => { const a = __map.autoUpdate(); return !a.checking && a.next > 0; })()';
+  const updating = '__map.autoUpdate().updating';
+  // The files of v2, its patches included.
+  const data = (mark) => requestsSince(mark).filter((x) => x.range && /\.(chunks|mapidx|rchunks|rcellsidx|patches|patchidx)$/.test(x.path));
+  const twice = (rs) => { const l = rs.filter((x) => x.status === 206).map((x) => `${x.path} ${x.range}`); return l.length - new Set(l).size; };
+  const online = (p) => p.ev("void window.dispatchEvent(new Event('online'))");
+  // Nothing shown: no notice, no progress over the map, no message.
+  const silent = async (p, name) => {
+    const shown = await p.ev('window.__shown');
+    if (shown.length) fail(`${what} ${name}: shown: ${shown}`);
+  };
+  const drawer = (p) => p.ev("document.getElementById('btn-offline').click()");
+  const offered = async (p, name) => {
+    await drawer(p);
+    if (!(await becomes(p, "!!document.getElementById('btn-update-regions')", 20000))) fail(`${what} ${name}: no Update button`);
+    if (!(await p.ev(isOf('v1')))) fail(`${what} ${name}: the region is no longer of v1`);
+  };
+  const errors = async (p, name, but = /^$/) => {
+    const err = (await realErrors(p, false)).filter((e) => !but.test(e));
+    if (err.length) fail(`${what} ${name}: errors ${JSON.stringify(err).slice(0, 300)}`);
+  };
+  // Every page closed: offline the region is v2's, whole; then online, v1's files go.
+  const whole = async (name, { n = 1 } = {}) => {
+    if (browsers.has(b)) await close(b);
+    await stopServer();
+    b = await launch(profile);
+    sameLook(what, `${name}: offline = v2 without the store`, await look(b, what, name, { offline: true, id: id.v2, n }), ref2.slice(0, n));
+    await startServer();
+    const mark = logLines().length;
+    const p = await page('&storeverify=1');
+    await becomes(p, `(${checked}) && __map.store().then((s) => s.retired === 0)`, 40000);
+    await p.ev('__map.storeIdle()');
+    const all2 = new Set(pub.of('v2').map.keys.concat(pub.of('v2').cells.keys));
+    const s = await p.ev('__map.store(true)');
+    const left = s.keys.filter((k) => !all2.has(k));
+    if (left.length || s.retired || s.corrupt) fail(`${what} ${name}: ${left.length} files of v1 only left, ${s.retired} retired, ${s.corrupt} damaged`);
+    if (data(mark).length) fail(`${what} ${name}: ${data(mark).length} requests for data on the next visit`);
+    if (!(await p.ev(isOf('v2')))) fail(`${what} ${name}: the region is not of v2 on the next visit`);
+    await p.detach();
+    await close(b);
+    await stopServer();
+  };
+  // Once its writes are on disk: the regions are of the new version a little before the index is.
+  const leave = async (p) => { await p.ev('__map.storeIdle()'); await p.detach(); };
+  const step = (name) => progress(`i: ${name}`);
+
+  // The page open on v1 when v2 is published.
+  step('by itself');
+  await fresh();
+  pub.use('v1');
+  pub.patches(true);
+  await startServer();
+  let p = await page();
+  if (!(await becomes(p, checked))) fail(`${what}: no check after the start`);
+  let mark = logLines().length;
+  pub.use('v2');
+  await p.ev('window.__same = true');
+  await online(p);
+  if (!(await becomes(p, isOf('v2')))) fail(`${what}: not updated by itself`);
+  await silent(p, 'by itself');
+  let got = data(mark);
+  if (!got.some((x) => x.path.endsWith('.patches')) || twice(got)) fail(`${what}: ${got.length} requests, ${twice(got)} made twice, ${got.filter((x) => x.path.endsWith('.patches')).length} for patches`);
+  if ((await mapIdentity(p)) !== id.v1 || !(await p.ev('window.__same'))) fail(`${what}: the page changed version`);
+  await errors(p, 'by itself');
+  // The version after: not by itself, v1's files being kept for this page.
+  pub.use('v3');
+  await sleep(1000);
+  await online(p);
+  await sleep(500);
+  await becomes(p, checked);
+  if (!(await p.ev(isOf('v2')))) fail(`${what}: a second update by itself while v1 is kept`);
+  pub.use('v2');
+  // It goes on in v1, without the network too.
+  await p.ev('__map.storeIdle()');
+  await stopServer();
+  for (const [i, v] of regionViews().entries()) {
+    await p.ev(`__map.setView(${v.join(',')})`);
+    const settled = await p.ev('__map.settled(20000)');
+    const st = await p.ev('__map.stats()');
+    if (!settled || !st.complete) fail(`${what}: the page on v1 after the update, offline, view ${v}: settled ${settled}, complete ${st.complete}`);
+    if (i === 0) await sleep(500);
+  }
+  const f = await p.ev(`(() => { const a = __map.project(${g.route[0].join(',')}), b = __map.project(${g.route[1].join(',')}); return [__map.screenToFrame(a[0], a[1]), __map.screenToFrame(b[0], b[1])]; })()`);
+  await p.ev(`__map.clearRouteLog(); __map.setRoute(${f[0].join(',')}, ${f[1].join(',')}) || 0`);
+  await routeDone(p);
+  const e = (await routeLog(p)).slice(-1)[0];
+  if (!e || e[7] !== 0) fail(`${what}: no route on the page on v1 after the update, offline: ${routeText(e)}`);
+  if (!(await p.ev('window.__same'))) fail(`${what}: the page on v1 was opened again`);
+  note(`by itself: ${kB(sum(got))} in ${got.length} requests; the page goes on in v1 offline (route ${routeText(e)}, ${routeText(before[0].route)} before)`);
+  await leave(p);
+  await whole('by itself', { n: 3 });
+
+  // The page on the version held, the network having been slow at the start.
+  step('on the version held');
+  await fresh();
+  await startServer(3000, '.map');
+  p = await page('', { wait: 50 });
+  if ((await mapIdentity(p)) !== id.v1) fail(`${what} on the version held: not on v1`);
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} on the version held: not updated`);
+  const said = await p.ev('window.__shown');
+  if (said.length !== 1 || !said[0].startsWith('notice')) fail(`${what} on the version held: shown: ${said}`);
+  await p.ev('__map.storeIdle()');
+  await stopServer();
+  for (const v of regionViews()) {
+    await p.ev(`__map.setView(${v.join(',')})`);
+    if (!(await p.ev('__map.settled(20000)')) || !(await p.ev('__map.stats()')).complete) fail(`${what} on the version held: after the update, offline, view ${v}: not complete`);
+  }
+  note('the page on the version held (slow network): updated, it goes on in v1 offline');
+  await leave(p);
+  await whole('on the version held');
+
+  // Above the limit; below it as announced, but not once the patches are found damaged.
+  const flipped = (s) => { const t = Buffer.from(s); for (let i = 1000; i < t.length; i += 1500) t[i] ^= 0x55; return t; };
+  step('above the limit');
+  await fresh();
+  await startServer();
+  mark = logLines().length;
+  p = await page('&autoupdate=0.001');
+  if (!(await becomes(p, checked))) fail(`${what} above the limit: no check`);
+  await silent(p, 'above the limit');
+  got = data(mark).filter((x) => /\.(patches|rchunks)$/.test(x.path) && x.bytes > 20000);
+  if (got.length) fail(`${what} above the limit: ${got.length} requests for data`);
+  await offered(p, 'above the limit');
+  const announced = await p.ev('__map.regionUpdate()');
+  note(`above the limit: only offered (${kB(announced)})`);
+  await leave(p);
+  await close(b);
+  await fresh();
+  pub.patches(true, { set: flipped });
+  const limit = (1.2 * announced / 1048576).toFixed(4);
+  mark = logLines().length;
+  p = await page(`&autoupdate=${limit}`);
+  await becomes(p, checked);
+  await silent(p, 'damaged patches');
+  // (The page itself is on v2: what it loaded came before the patches.)
+  got = data(mark);
+  got = got.slice(got.findIndex((x) => x.path.endsWith('.patches') && x.bytes > 20000));
+  if (!got.length || got.some((x) => /chunks$/.test(x.path)) || sum(got) > announced) fail(`${what} damaged patches: ${kB(sum(got))} fetched for ${kB(announced)} announced, ${got.filter((x) => /chunks$/.test(x.path)).length} requests for whole chunks`);
+  await offered(p, 'damaged patches');
+  note(`damaged patches: stopped after ${kB(sum(got))}, then only offered`);
+  await leave(p);
+  await close(b);
+  pub.patches(true);
+
+  step('saveData, hidden');
+  await fresh();
+  mark = logLines().length;
+  p = await page('', { before: "Object.defineProperty(navigator, 'connection', { value: { saveData: true }, configurable: true })" });
+  await sleep(6000);
+  const asked = requestsSince(mark).filter((x) => /patchidx$/.test(x.path)).length;
+  if (asked || !(await p.ev(checked))) fail(`${what} saveData: an update looked for (${asked} requests)`);
+  await silent(p, 'saveData');
+  await offered(p, 'saveData');
+  await p.ev("document.getElementById('btn-update-regions').click()");
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} saveData: the button did not update`);
+  await leave(p);
+  await close(b);
+  await fresh();
+  p = await page('', { before: "window.__hidden = true; Object.defineProperty(document, 'hidden', { get: () => window.__hidden })" });
+  await sleep(6000);
+  if (!(await p.ev(isOf('v1')))) fail(`${what} hidden: updated`);
+  await p.ev("window.__hidden = false; void document.dispatchEvent(new Event('visibilitychange'))");
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} hidden: not updated once visible`);
+  note('saveData: only offered, then updated by the button; hidden: only once visible');
+  await leave(p);
+  await close(b);
+
+  // Two tabs on v1 when v2 is published. Both take themselves for visible.
+  step('two tabs');
+  const visible = { before: "Object.defineProperty(document, 'hidden', { get: () => false })" };
+  await stopServer();
+  await fresh();
+  pub.use('v1');
+  await startServer(50);
+  const tabs = [await page('', visible), await page('', visible)];
+  for (const t of tabs) if (!(await becomes(t, checked))) fail(`${what} two tabs: no check`);
+  mark = logLines().length;
+  pub.use('v2');
+  await Promise.all(tabs.map(online));
+  const did = [false, false];
+  for (let i = 0; i < 1200; i++) {
+    const now = await Promise.all(tabs.map((t) => t.ev('__map.autoUpdate()')));
+    if (now.every((x) => x.updating)) fail(`${what} two tabs: both at once`);
+    now.forEach((x, k) => { did[k] ||= x.updating; });
+    if (did.some((x) => x) && now.every((x) => !x.checking)) break;
+    await sleep(20);
+  }
+  if (did.filter((x) => x).length !== 1) fail(`${what} two tabs: ${did} have updated`);
+  const other = tabs[did[0] ? 1 : 0], first = tabs[did[0] ? 0 : 1];
+  got = data(mark);
+  if (!got.length || twice(got)) fail(`${what} two tabs: ${twice(got)} of ${got.length} requests made twice`);
+  // The other one goes on in v1, and writes the index last.
+  await b.cdp.send('Page.bringToFront', {}, other.s); // else it draws no frame
+  for (const v of regionViews()) {
+    await other.ev(`__map.setView(${v.join(',')})`);
+    if (!(await other.ev('__map.settled(20000)')) || !(await other.ev('__map.stats()')).complete) fail(`${what} two tabs: the other one, on v1, view ${v}: not complete`);
+  }
+  await first.ev('__map.storeIdle()');
+  await first.detach();
+  await sleep(500);
+  await other.ev('__map.storeIdle()');
+  if (!(await other.ev(isOf('v2')))) fail(`${what} two tabs: the other one did not learn of the update`);
+  // A third, opened beside the old one, has nothing to do.
+  const mark3 = logLines().length;
+  const third = await page('', visible);
+  await becomes(third, checked);
+  const again = data(mark3);
+  if (again.length || !(await third.ev(isOf('v2')))) fail(`${what} two tabs: ${again.length} requests by a third one`);
+  await third.ev('__map.storeIdle()');
+  await third.detach();
+  await errors(other, 'two tabs');
+  await sleep(500);
+  await other.ev('__map.storeIdle()');
+  await other.detach();
+  note(`two tabs: one update, ${kB(sum(got))} in ${got.length} requests, none twice; the other tab goes on in v1, writes last, and keeps it; a third one asks for nothing`);
+  await whole('two tabs');
+
+  // On the way: a slow server, small requests.
+  let mark0 = 0; // once the update has started
+  const slowly = async (name, extra = '', opts = {}) => {
+    step(name);
+    await stopServer();
+    await fresh();
+    pub.patches(false);
+    await startServer(500, 'chunks');
+    const p = await page('&rangemax=2048' + extra, opts);
+    if (!(await becomes(p, updating))) fail(`${what} ${name}: no update`);
+    mark0 = logLines().length;
+    const puts = (await p.ev('__map.store()')).puts;
+    await becomes(p, `__map.store().then((s) => s.puts > ${puts + 5})`);
+    if (!(await p.ev(updating))) fail(`${what} ${name}: over too soon`);
+    return p;
+  };
+
+  p = await slowly('server lost');
+  const cut = b.cdp.send('Network.enable', {}, p.s).then(() => (offline) =>
+    b.cdp.send('Network.emulateNetworkConditions', { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, p.s));
+  await (await cut)(true);
+  await stopServer();
+  if (!(await becomes(p, `!${updating} && __map.autoUpdate().failures === 1`))) fail(`${what} server lost: ${JSON.stringify(await p.ev('__map.autoUpdate()'))}`);
+  if (!(await p.ev(isOf('v1')))) fail(`${what} server lost: not on v1`);
+  await silent(p, 'server lost');
+  await startServer();
+  mark = logLines().length;
+  await (await cut)(false);
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} server lost: not finished once back: ${JSON.stringify(await p.ev('__map.autoUpdate()'))}`);
+  got = data(mark);
+  await silent(p, 'server back');
+  // By its keys: what was stored before is not fetched again.
+  const cells = (rs) => new Set(rs.filter((x) => x.status === 206 && /\.(chunks|rchunks)$/.test(x.path)).map((x) => `${x.path} ${x.range}`));
+  const after = cells(got), kept = [...cells(data(mark0))].filter((x) => !after.has(x));
+  if (!kept.length) fail(`${what} server lost: nothing kept`);
+  note(`server lost: silent, then finished once back (${kB(sum(got))} more, ${kept.length} requests of before not made again)`);
+  await leave(p);
+  await whole('server lost');
+
+  p = await slowly('tab closed');
+  await leave(p);
+  b.proc.kill('SIGKILL');
+  browsers.delete(b);
+  await sleep(500);
+  await stopServer();
+  b = await launch(profile);
+  sameLook(what, 'closed on the way: offline = v1', await look(b, what, 'closed on the way', { offline: true, id: id.v1, n: 1 }), before.slice(0, 1));
+  await startServer();
+  p = await page();
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} tab closed: not finished on the next visit`);
+  await leave(p);
+  await whole('tab closed');
+
+  p = await slowly('cancelled');
+  await drawer(p);
+  const row = "[...document.querySelectorAll('#offline-drawer .region-row')].find((r) => r.querySelector('.region-progress'))";
+  if (!(await becomes(p, `/\\d \\/ \\d/.test((${row})?.querySelector('.region-progress').textContent)`))) fail(`${what} cancelled: no progress in the drawer`);
+  if (await p.ev("document.getElementById('region-cta').className")) fail(`${what} cancelled: progress over the map`);
+  await p.ev(`(${row}).querySelector('button').click()`);
+  if (!(await becomes(p, `!${updating} && __map.autoUpdate().off`))) fail(`${what} cancelled: not stopped`);
+  if (!(await becomes(p, "!!document.getElementById('btn-update-regions')"))) fail(`${what} cancelled: no Update button`);
+  await sleep(1500); // the requests given up are logged once answered
+  mark = logLines().length;
+  await online(p);
+  await sleep(6000);
+  if (data(mark).length || !(await p.ev(isOf('v1')))) fail(`${what} cancelled: started again`);
+  await p.ev("document.getElementById('btn-update-regions').click()");
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} cancelled: the button did not update`);
+  note('cancelled in the drawer: not started again by itself, the button does it');
+  await leave(p);
+  await whole('cancelled');
+
+  // Asked for during it: the same update goes on, now shown.
+  p = await slowly('asked for');
+  mark = logLines().length;
+  const res = await p.ev('__map.updateRegions()');
+  if (typeof res !== 'number' || !(await p.ev(isOf('v2')))) fail(`${what} asked for: ${res}`);
+  if (twice(data(mark))) fail(`${what} asked for: ${twice(data(mark))} requests made twice`);
+  await leave(p);
+  await whole('asked for');
+
+  // Another region downloaded during it, and one removed in another tab.
+  const json = join(plan.site, 'data', 'regen.regions.json');
+  writeFileSync(json, JSON.stringify({ regions: [{ id: 1, name: 'East', level: 8, box: [7.427, 43.72, 7.445, 43.755], rings: [[[7.427, 43.72], [7.445, 43.72], [7.445, 43.755], [7.427, 43.755], [7.427, 43.72]]] }] }));
+  p = await slowly('another region', '', { view: [7.436, 43.7375, 17] });
+  await drawer(p);
+  const get = "[...document.querySelectorAll('#offline-drawer .region-row')].filter((r) => r.querySelector('.region-name').textContent === 'East').flatMap((r) => [...r.querySelectorAll('button')]).find((x) => x.className === 'primary' && !x.disabled)";
+  if (!(await becomes(p, `!!(${get})`, 20000))) fail(`${what} another region: no Download button during the update`);
+  else await p.ev(`(${get}).click()`);
+  if (!(await becomes(p, `__map.regions().then((l) => l.length === 2 && l.every((r) => r.version === '${id.v2}' && r.complete))`))) fail(`${what} another region: ${JSON.stringify(await p.ev('__map.regions()'))}`);
+  note('another region downloaded during it: both of v2');
+  await leave(p);
+  await whole('another region');
+  rmSync(json, { force: true });
+
+  p = await slowly('removed', '', visible);
+  const q = await page('', visible);
+  await drawer(q);
+  const del = "document.querySelector('#offline-drawer .region-row button.danger')";
+  if (!(await becomes(q, `!!${del}`))) fail(`${what} removed: no Delete button`);
+  await q.ev(`${del}.click()`);
+  await becomes(q, '__map.regions().then((l) => l.length === 0)');
+  if (!(await p.ev(updating))) fail(`${what} removed: too late`);
+  if (!(await becomes(p, `!${updating}`))) fail(`${what} removed: the update goes on`);
+  for (const t of [p, q]) {
+    await t.ev('__map.storeIdle()');
+    const l = await t.ev('__map.regions()');
+    if (l.length) fail(`${what} removed: the region came back: ${JSON.stringify(l)}`);
+    await t.detach();
+  }
+  note('removed in another tab during it: it does not come back');
+  await close(b);
+  await stopServer();
+  for (const d of [base, profile]) rmSync(d, { recursive: true, force: true });
+}
+
 // h, measured: a map downloaded whole, then its next version.
 async function pairMeasured() {
   const { old, next, view, views, dir, routing } = plan.pair;
@@ -1628,6 +2005,7 @@ try {
   if (plan.checks.includes('b') && plan.regions.length) { progress('b: control'); await swControl(plan.regions[0]); }
   if (plan.checks.includes('c') && plan.regen) { progress('c'); await regenerated(); }
   if (plan.checks.includes('d') && plan.cap) { progress('d'); await smallCap(); }
+  byItself = false;
   if (plan.checks.includes('e') && plan.regen)
     for (const kind of ['dated', 'replaced']) { progress(`e: ${kind}`); await updated(kind); }
   if (plan.checks.includes('g') && plan.regen) { progress('g'); await severalRegions(); }
@@ -1635,6 +2013,8 @@ try {
     for (const newer of [false, true]) { progress(`e: older store${newer ? ', newer manifests' : ''}`); await oldStore(newer); }
   if (plan.checks.includes('h') && plan.regen) { progress('h'); await throughPatches(); await severalRegions(true); }
   if (plan.checks.includes('h') && plan.pair) { progress('h: pair'); await pairMeasured(); }
+  byItself = true;
+  if (plan.checks.includes('i') && plan.regen) { progress('i'); await installedByItself(); }
   if (plan.checks.includes('f') && plan.region) { progress('f'); await region(); }
   if (plan.checks.includes('bench') && plan.bench) { progress('bench'); await benchStore(); }
 } catch (e) {
