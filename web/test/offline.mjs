@@ -55,8 +55,10 @@
 //      and routes, v1's files gone; the server lost and the browser killed on the way, then
 //      only the rest fetched; patches or their index damaged or missing: whole chunks
 //      instead, the same update; the map and the cell pack each with patches of its own,
-//      used without the other's. Then g with patches. With OFFLINE_PAIR, the update of a
-//      whole map, measured: bytes, time, the page's longest task, the worker's memory.
+//      used without the other's; both in several files, one of them missing, cut short or
+//      damaged: whole chunks instead of its patches only. Then g with patches. With
+//      OFFLINE_PAIR, the update of a whole map, measured: bytes, time, the page's longest
+//      task, the worker's memory.
 //   bench  a cold benchmark path (plan.bench), chunks from the network (store=0) then
 //      from the store, alternating; the store rounds must make no range request.
 //
@@ -589,6 +591,7 @@ async function regenerated() {
 
 // e: a map updated on the server while a region of the version before is downloaded.
 // The two ways to publish: use(version) switches the server, path(version) is the manifest.
+const partOf = (f) => Number(/\.(\d{3})\.patches$/.exec(f)?.[1] ?? 0);
 function publisher(kind) {
   const g = plan.regen;
   const dated = kind === 'dated';
@@ -601,15 +604,17 @@ function publisher(kind) {
   for (const f of ['regen.map', 'regen.mapidx', 'regen.chunks', 'regen.rcellsidx']) try { unlinkSync(data(f)); } catch {}
   if (dated) for (const v of ['v1', 'v2', 'v3']) for (const x of ['chunks', 'mapidx']) link(join(g.dated, `regen-${v}.${x}`), `regen-${v}.${x}`);
   // The patches between the versions: from their files, unlinked, or files of our own (idx
-  // and set make them of the content and whether it is the routing's; null: none).
-  const patches = (on, { idx, set } = {}) => {
-    const names = readdirSync(g.dated).filter((f) => /\.(patchidx|patches)$/.test(f));
-    for (const f of names) {
-      try { unlinkSync(data(f)); } catch {}
+  // and set make them of the content, whether it is the routing's and which part it is;
+  // null: none); parts: those cut into several files.
+  const patches = (on, { idx, set, parts } = {}) => {
+    const all = (dir) => readdirSync(dir).filter((f) => /\.(patchidx|patches)$/.test(f));
+    for (const f of all(join(plan.site, 'data'))) if (/^regen/.test(f)) unlinkSync(data(f));
+    const dir = parts ? join(g.dated, 'parts') : g.dated;
+    for (const f of on ? all(dir) : []) {
       const own = f.endsWith('.patchidx') ? idx : set;
-      if (!on || own === null) continue;
-      const file = join(g.dated, f), routing = !/^regen-/.test(f);
-      const content = own ? own(readFileSync(file), routing) : undefined;
+      if (own === null) continue;
+      const file = join(dir, f), routing = !/^regen-/.test(f), part = partOf(f);
+      const content = own ? own(readFileSync(file), routing, part) : undefined;
       if (content === null) continue;
       if (content) writeFileSync(data(f), content);
       else link(file, f);
@@ -1080,6 +1085,30 @@ async function throughPatches() {
   await run('truncated patches', () => pub.patches(true, { set: (s) => s.subarray(0, s.length / 2) }), (r) => {
     if (!r.got.chunks.length) fail(`${what}: truncated patches: no whole chunk fetched`);
   });
+  // In parts: as many bytes as announced, so no request across two; then one part of the map
+  // and one of the routing lost or bad, whose patches only are replaced by whole chunks.
+  const split = (rs, r) => [rs.filter((x) => !r.got.ofRouting.includes(x)), rs.filter((x) => r.got.ofRouting.includes(x))];
+  const parted = await run('patches in parts', () => pub.patches(true, { parts: true }), (r) => {
+    exact('patches in parts', r);
+    if (sum(r.got.chunks) !== sum(good.got.chunks) || sum(r.got.cells) !== sum(good.got.cells)) fail(`${what}: patches in parts: ${sum(r.got.chunks)} and ${sum(r.got.cells)} bytes of whole chunks`);
+    const counts = split(r.got.patches, r).map((rs) => new Set(rs.map((x) => x.path)).size);
+    if (counts.some((n) => n < 3) || r.got.patches.some((x) => x.status !== 206)) fail(`${what}: patches in parts: files ${counts}`);
+    note(`  ${counts[0]} files of patches of the map, ${counts[1]} of the routing`);
+  });
+  // The second part that each asks for (the region does not need them all).
+  const lost = split(parted.got.patches, parted).map((rs) => [...new Set(rs.map((x) => partOf(x.path)))].sort((a, b) => a - b)[1]);
+  for (const [name, bad] of [['a part missing', () => null], ['a part cut short', (s) => s.subarray(0, s.length / 2)], ['a part damaged', (s) => { const t = Buffer.from(s); for (let i = 5; i < t.length; i += 100) t[i] ^= 0x55; return t; }]])
+    await run(name, () => pub.patches(true, { parts: true, set: (s, routing, k) => (k === lost[+routing] ? bad(s) : s) }), (r) => {
+      if (r.size !== parted.size) fail(`${what}: ${name}: ${r.size} announced`);
+      const [map, cells] = [sum(r.got.chunks), sum(r.got.cells)];
+      if (map <= sum(parted.got.chunks) || map >= wholeMap) fail(`${what}: ${name}: ${map} bytes of whole map chunks`);
+      if (cells <= sum(parted.got.cells) || cells >= wholeCells) fail(`${what}: ${name}: ${cells} bytes of whole routing chunks`);
+      // The other parts: the same requests. This one, when missing: a single one each.
+      const list = (r) => JSON.stringify(split(r.got.patches, r).map((rs, i) => rs.filter((x) => partOf(x.path) !== lost[i]).map((x) => [x.path, x.bytes]).sort()));
+      if (list(r) !== list(parted)) fail(`${what}: ${name}: the other parts: ${list(r).slice(0, 300)}`);
+      const asked = split(r.got.patches, r).map((rs, i) => rs.filter((x) => partOf(x.path) === lost[i]).length);
+      if (name === 'a part missing' && asked.some((n) => n !== 1)) fail(`${what}: ${name}: ${asked} requests for it`);
+    });
   for (const [name, idx] of [['a damaged index', (s) => { const t = Buffer.from(s); t[100] ^= 1; return t; }], ['an index cut short', (s) => s.subarray(0, 90)], ['another file as index', () => Buffer.from('<!DOCTYPE html>'.repeat(100))]])
     await run(name, () => pub.patches(true, { idx }), (r) => {
       exact(name, r);

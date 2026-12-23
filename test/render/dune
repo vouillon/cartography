@@ -254,3 +254,26 @@
    %{test}
    %{project_root}/data/monaco-latest.osm.pbf
    %{project_root}/data/liechtenstein-latest.osm.pbf)))
+
+; Its index where integers have 31 bits, as in the browser (modes js and wasm: by hand,
+; with node), its size and the time to read it for the planet:
+;   test_patch_set.{exe,bc.js,bc.wasm.js} [ITEMS]
+
+(executable
+ (name test_patch_set)
+ (modules test_patch_set)
+ (modes exe js wasm)
+ (libraries map_format))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./test_patch_set.exe)))
+
+; What osmq map-patch does with the whole of two builds, on made-up ones of any size:
+;   bench_patch_scale search|map|write N ...
+
+(executable
+ (name bench_patch_scale)
+ (modules bench_patch_scale)
+ (libraries engine_pool map_format osm_render unix))

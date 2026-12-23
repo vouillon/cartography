@@ -4,8 +4,6 @@ module Unpack = Map_format.Chunk_unpack
 module Patch = Map_format.Chunk_patch
 module Set = Map_format.Patch_set
 module Pool = Engine_pool.Pool
-
-(* Hash tables of items and hashes. *)
 module Item_tbl = Hashtbl.Make (Int)
 module String_tbl = Hashtbl.Make (String)
 
@@ -69,6 +67,40 @@ let cached capacity f =
         Queue.push item order;
         Item_tbl.replace values item v;
         v
+
+(* The first item with each hash: open addressing on 32-bit numbers, 8 to 16 bytes per item,
+   as a build of the planet has millions. *)
+module By_hash = struct
+  open Bigarray
+
+  type t = {
+    slots : (int32, int32_elt, c_layout) Array1.t;  (** -1: free. *)
+    hash : int -> string;
+  }
+
+  (* The slot of [h], or the free one where it would be. *)
+  let slot t h =
+    let mask = Array1.dim t.slots - 1 in
+    let rec go k =
+      let i = Int32.to_int t.slots.{k} in
+      if i < 0 || String.equal (t.hash i) h then k else go ((k + 1) land mask)
+    in
+    go (Int64.to_int (String.get_int64_le h 0) land mask)
+
+  let create items hash =
+    let rec size n = if n >= 2 * items then n else size (2 * n) in
+    let slots = Array1.create int32 c_layout (size 16) in
+    Array1.fill slots (-1l);
+    let t = { slots; hash } in
+    for i = 0 to items - 1 do
+      let k = slot t (hash i) in
+      if Int32.compare slots.{k} 0l < 0 then slots.{k} <- Int32.of_int i
+    done;
+    t
+
+  (* -1: none. *)
+  let find t h = Int32.to_int t.slots.{slot t h}
+end
 
 (* ---- Patches ---- *)
 
@@ -159,6 +191,7 @@ type counts = {
 
 type result = {
   patches_file : string;
+  parts : int;
   index_file : string;
   index_bytes : int;
   counts : (string * counts) list;
@@ -178,30 +211,26 @@ let add a b =
   }
 
 let total r = List.fold_left (fun a (_, c) -> add a c) none r.counts
+let default_max_bytes = 480 * 1024 * 1024
 
-(* Larger than the largest file that is cached (web/deploy_map.py). *)
-let max_patches = 480 * 1024 * 1024
-
-let write ~old side ~name ~dir ~task_items ~classes ~class_of ~once ~references
-    =
+let write ?(max_bytes = default_max_bytes) ~old side ~name ~dir ~task_items
+    ~classes ~class_of ~once ~references () =
   if String.equal old.identity side.identity then
     fail "%s and %s are the same" old.file side.file;
-  let held = String_tbl.create 65536 in
-  for i = 0 to old.items - 1 do
-    String_tbl.replace held (old.hash i) ()
-  done;
+  let index = Set.writer ~max_bytes () in
+  let held = By_hash.create old.items old.hash in
   let items = side.items in
-  let first_of = String_tbl.create 1024 in
-  if once then
-    for i = items - 1 downto 0 do
-      String_tbl.replace first_of (side.hash i) i
-    done;
-  let repeated i =
-    match String_tbl.find_opt first_of (side.hash i) with
-    | Some first -> first <> i
-    | None -> false
+  let firsts = if once then Some (By_hash.create items side.hash) else None in
+  (* The first item with the same bytes, if another. *)
+  let same item =
+    match firsts with
+    | None -> None
+    | Some t ->
+        let first = By_hash.find t (side.hash item) in
+        if first = item then None else Some first
   in
-  let entries = Array.make items None in
+  (* The items that have a patch. *)
+  let patched = Bytes.make items '\000' in
   let path f = Filename.concat dir (f ~data:name ~old_identity:old.identity) in
   let patches_file = path Set.patches_name
   and index_file = path Set.index_name in
@@ -221,8 +250,10 @@ let write ~old side ~name ~dir ~task_items ~classes ~class_of ~once ~references
               (min task_items (items - first))
               (fun j ->
                 let item = first + j in
-                if String_tbl.mem held (side.hash item) || repeated item then
-                  Held
+                if
+                  By_hash.find held (side.hash item) >= 0
+                  || Option.is_some (same item)
+                then Held
                 else make ~old_unpacked ~references side r item)))
   in
   let counts = Array.make (List.length classes) none in
@@ -231,53 +262,79 @@ let write ~old side ~name ~dir ~task_items ~classes ~class_of ~once ~references
     let k = class_of item in
     counts.(k) <- add counts.(k) c
   in
-  let tmp = patches_file ^ ".tmp" and offset = ref 0 in
+  let left item reason =
+    count item { none with left = 1; left_bytes = side.length item };
+    String_tbl.replace why reason
+      (1 + Option.value ~default:0 (String_tbl.find_opt why reason))
+  in
+  let part = Parts.part_url patches_file in
+  let tmp p = part p ^ ".tmp" in
+  (* The part being written. *)
+  let last = ref 0 and oc = ref (Out_channel.open_bin (tmp 0)) in
+  let entry item = function
+    | Held -> (
+        match same item with
+        | Some first when Bytes.get_uint8 patched first = 1 ->
+            ignore (Set.add index (Same first) : int)
+        | _ -> ignore (Set.add index Nothing : int))
+    | Whole reason ->
+        left item reason;
+        ignore (Set.add index Nothing : int)
+    | Patch { patch; _ } when String.length patch > max_bytes ->
+        left item "larger than a file of patches";
+        ignore (Set.add index Nothing : int)
+    | Patch { patch; references } ->
+        let n = String.length patch in
+        count item
+          {
+            none with
+            patches = 1;
+            whole_bytes = side.length item;
+            patch_bytes = n;
+          };
+        let p = Set.add index (Patched { length = n; references }) in
+        if p <> !last then begin
+          Out_channel.close !oc;
+          oc := Out_channel.open_bin (tmp p);
+          last := p
+        end;
+        Out_channel.output_string !oc patch;
+        Bytes.set_uint8 patched item 1
+  in
   Fun.protect
-    ~finally:(fun () -> if Sys.file_exists tmp then Sys.remove tmp)
+    ~finally:(fun () ->
+      Out_channel.close_noerr !oc;
+      for p = 0 to !last do
+        if Sys.file_exists (tmp p) then Sys.remove (tmp p)
+      done)
     (fun () ->
-      Out_channel.with_open_bin tmp (fun oc ->
-          Pool.map_ordered
-            ~n:((items + task_items - 1) / task_items)
-            task
-            (fun k made ->
-              Array.iteri
-                (fun j m ->
-                  let item = (k * task_items) + j in
-                  match m with
-                  | Held -> ()
-                  | Whole reason ->
-                      count item
-                        { none with left = 1; left_bytes = side.length item };
-                      String_tbl.replace why reason
-                        (1
-                        + Option.value ~default:0
-                            (String_tbl.find_opt why reason))
-                  | Patch { patch; references } ->
-                      let n = String.length patch in
-                      count item
-                        {
-                          none with
-                          patches = 1;
-                          whole_bytes = side.length item;
-                          patch_bytes = n;
-                        };
-                      offset := !offset + n;
-                      if !offset > max_patches then
-                        fail "more than %d MB of patches: too large a file"
-                          (max_patches / 1048576);
-                      Out_channel.output_string oc patch;
-                      entries.(item) <- Some (n, references))
-                made));
+      Pool.map_ordered
+        ~n:((items + task_items - 1) / task_items)
+        task
+        (fun k made ->
+          Array.iteri (fun j m -> entry ((k * task_items) + j) m) made);
+      Out_channel.close !oc;
       let index =
-        Set.to_string ~old_identity:old.identity ~new_identity:side.identity
-          ~old_runs:(runs old) ~new_runs:(runs side) entries
+        Set.finish index ~old_identity:old.identity ~new_identity:side.identity
+          ~old_runs:(runs old) ~new_runs:(runs side)
       in
       (* The patches first: a client finds them by the index. *)
-      Sys.rename tmp patches_file;
+      for p = 0 to !last do
+        Sys.rename (tmp p) (part p)
+      done;
       Out_channel.with_open_bin index_file (fun oc ->
           Out_channel.output_string oc index);
+      (* Those of a run before that made more parts: they would be published. *)
+      let rec clean p =
+        if Sys.file_exists (part p) then begin
+          Sys.remove (part p);
+          clean (p + 1)
+        end
+      in
+      clean (!last + 1);
       {
         patches_file;
+        parts = !last + 1;
         index_file;
         index_bytes = String.length index;
         counts = List.mapi (fun k name -> (name, counts.(k))) classes;
@@ -285,3 +342,11 @@ let write ~old side ~name ~dir ~task_items ~classes ~class_of ~once ~references
           String_tbl.fold (fun reason n l -> (reason, n) :: l) why []
           |> List.sort (fun (a, _) (b, _) -> String.compare a b);
       })
+
+module For_testing = struct
+  let first_with items hash =
+    let t = By_hash.create items hash in
+    fun h ->
+      let i = By_hash.find t h in
+      if i < 0 then None else Some i
+end

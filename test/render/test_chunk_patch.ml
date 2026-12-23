@@ -258,45 +258,94 @@ let test_patches () =
 
 (* ---- The index ---- *)
 
+let index ?max_bytes ~old_identity ~new_identity ~old_runs ~new_runs entries =
+  let w = Set.writer ?max_bytes () in
+  let parts = Array.map (Set.add w) entries in
+  (parts, Set.finish w ~old_identity ~new_identity ~old_runs ~new_runs)
+
+(* All that an index says. *)
+let read_all s =
+  let t = Set.read s in
+  let rec go k l =
+    if k > 5000 then List.concat (List.rev l)
+    else
+      match (Set.block t k, Set.kind t (k * Set.block_items)) with
+      | _, None -> List.concat (List.rev l)
+      | None, _ -> go (k + 1) l
+      | Some (offset, length), _ ->
+          if offset + length > String.length s then
+            raise (Container.Format_error "block");
+          go (k + 1) (Set.read_block t k (String.sub s offset length) :: l)
+  in
+  go 0 []
+
+(* What [entries] should read as: by Parts.plan_cuts, which cuts the maps. *)
+let expected_items ~max_bytes entries =
+  let at = ref 0. and spans = ref [] in
+  let offsets =
+    Array.map
+      (fun e ->
+        let start = !at in
+        (match e with
+        | Set.Patched { length; _ } ->
+            spans := (start, length) :: !spans;
+            at := start +. float length
+        | _ -> ());
+        start)
+      entries
+  in
+  let cuts = Parts.plan_cuts ~max_bytes:(float max_bytes) ~total:!at !spans in
+  let l = ref [] in
+  Array.iteri
+    (fun i -> function
+      | Set.Nothing -> ()
+      | Same j -> l := (i, Set.Same_as j) :: !l
+      | Patched { length; references } ->
+          let part, base = Parts.of_offset cuts offsets.(i) in
+          let offset = Float.to_int (offsets.(i) -. base) in
+          l := (i, Set.Patch { part; offset; length; references }) :: !l)
+    entries;
+  (!at, cuts, List.rev !l)
+
+(* (Empty arrays of floats are not all equal.) *)
+let same_cuts t cuts = Array.to_list (Set.parts t) = Array.to_list cuts
+
+let random_entries ~items ~longest =
+  let patched = ref [||] in
+  Array.init items (fun i ->
+      if (i >= 256 && i < 512) || int 3 = 0 then Set.Nothing
+      else if int 5 = 0 && !patched <> [||] then
+        Same !patched.(int (Array.length !patched))
+      else begin
+        if Array.length !patched < 500 then
+          patched := Array.append !patched [| i |];
+        Patched
+          {
+            length = 1 + int longest;
+            references = List.init (1 + int 8) (fun _ -> int 100_000);
+          }
+      end)
+
 let test_index () =
   let id c = String.make 16 c in
   let items = 1300 in
-  let patches =
-    Array.init items (fun i ->
-        if (i >= 256 && i < 512) || int 3 = 0 then None
-        else Some (1 + int 5000, List.init (1 + int 8) (fun _ -> int 100_000)))
-  in
-  let s =
-    Set.to_string ~old_identity:(id 'a') ~new_identity:(id 'b')
+  let entries = random_entries ~items ~longest:5000 in
+  let make ?max_bytes entries =
+    index ?max_bytes ~old_identity:(id 'a') ~new_identity:(id 'b')
       ~old_runs:[ (U.Geometry, 90_000); (Labels, 10_000) ]
       ~new_runs:[ (U.Geometry, 1000); (Labels, 290); (Raw, 10) ]
-      patches
+      entries
   in
-  let all s =
-    let t = Set.read s in
-    List.concat
-      (List.init 6 (fun k ->
-           match Set.block t k with
-           | None -> []
-           | Some (offset, length) ->
-               if offset + length > String.length s then
-                 raise (Container.Format_error "block");
-               Set.read_block t k (String.sub s offset length)))
-  in
-  let expected =
-    let at = ref 0 and l = ref [] in
-    Array.iteri
-      (fun i -> function
-        | None -> ()
-        | Some (length, references) ->
-            l := (i, { Set.offset = !at; length; references }) :: !l;
-            at := !at + length)
-      patches;
-    List.rev !l
-  in
+  let max_bytes = 400_000 in
+  let _, s = make ~max_bytes entries in
+  let total, cuts, expected = expected_items ~max_bytes entries in
   let t = Set.read s in
-  check "index: round trip"
-    (all s = expected
+  check
+    (Printf.sprintf "index: round trip, %d parts" (1 + Array.length cuts))
+    (read_all s = expected
+    && Set.patches_length t = total
+    && same_cuts t cuts
+    && Array.length cuts > 1
     && Set.old_identity t = id 'a'
     && Set.new_identity t = id 'b'
     && Set.block t 1 = None
@@ -314,18 +363,62 @@ let test_index () =
          ]
     && Set.old_kind t 95_000 = Some Labels)
     "";
+  (* One part, no patch at all, patches as long as a part, more than 2^30 bytes. *)
+  let same ?(max_bytes = (1 lsl 30) - 1) entries =
+    let parts, s = make ~max_bytes entries in
+    let total, cuts, expected = expected_items ~max_bytes entries in
+    let t = Set.read s in
+    read_all s = expected
+    && same_cuts t cuts
+    && Set.patches_length t = total
+    && List.for_all
+         (function
+           | i, Set.Patch p ->
+               parts.(i) = p.part && p.offset + p.length <= max_bytes
+           | _ -> true)
+         expected
+  in
+  let ok = ref (same entries && same (Array.make items Set.Nothing)) in
+  for _ = 1 to 200 do
+    let longest = 1 + int 5000 in
+    let entries = random_entries ~items ~longest in
+    ok :=
+      !ok
+      && same ~max_bytes:(longest + int 100_000) entries
+      && same ~max_bytes:longest entries
+  done;
+  check "index: 400 others, cut as Parts.plan_cuts does" !ok "";
+  check "index: 200 GB of patches, in parts"
+    (same (random_entries ~items ~longest:(480 * 1024 * 1024)))
+    "";
+  let refused f =
+    match f () with _ -> false | exception Invalid_argument _ -> true
+  in
+  let one length = [| Set.Patched { length; references = [ 0 ] } |] in
+  check "index: a patch longer than a part, bad references refused"
+    (List.for_all
+       (fun (max_bytes, entries) -> refused (fun () -> make ~max_bytes entries))
+       [
+         (10, one 11);
+         (10, one 0);
+         (0, one 1);
+         (1 lsl 30, one 1);
+         (10, [| Same 0 |]);
+         (10, [| Patched { length = 1; references = [] } |]);
+         (10, [| Patched { length = 1; references = List.init 9 Fun.id } |]);
+       ])
+    "";
   (* The head alone, as the first request may give. *)
   let head = Set.fixed + Set.head_length s in
   check "index: its head alone is read"
-    (Set.patches_length (Set.read (String.sub s 0 head))
-    = List.fold_left (fun n (_, (p : Set.patch)) -> n + p.length) 0 expected)
+    (Set.patches_length (Set.read (String.sub s 0 head)) = total)
     "";
   let wrong = ref 0 in
   for _ = 1 to 20_000 do
     let m = mutate s in
     match
       survives ~what:"corrupt indexes: Format_error, little memory" ~limit:1e8
-        (fun () -> all m)
+        (fun () -> read_all m)
     with
     | Some l when l <> expected -> incr wrong
     | _ -> ()
@@ -343,15 +436,224 @@ let test_index () =
     ^ head
   in
   let the_head = String.sub s Set.fixed (head - Set.fixed) in
+  let blocks = String.sub s head (String.length s - head) in
+  (* Whatever they say, no patch across two parts. *)
+  let crossing = ref 0 and read = ref 0 in
   for _ = 1 to 20_000 do
-    ignore
-      (survives ~what:"wrong heads: Format_error, little memory" ~limit:1e8
-         (fun () ->
-           let t = Set.read (put_head s (mutate the_head)) in
-           List.init 8 (Set.block t))
-        : _ option)
+    let head =
+      if int 2 = 0 then mutate the_head
+      else
+        (* The parts, at its start: their number, and three or four bytes each. *)
+        let b = Bytes.of_string the_head in
+        let at = int 12 in
+        Bytes.set_uint8 b at (Bytes.get_uint8 b at lxor (1 lsl int 7));
+        Bytes.to_string b
+    in
+    match
+      survives ~what:"wrong heads: Format_error, little memory" ~limit:1e8
+        (fun () ->
+          let s = put_head s head ^ blocks in
+          (Set.read s, read_all s))
+    with
+    | None -> ()
+    | Some (t, l) ->
+        incr read;
+        let cuts = Set.parts t and total = Set.patches_length t in
+        List.iter
+          (function
+            | _, Set.Same_as _ -> ()
+            | _, Patch p ->
+                let base = if p.part = 0 then 0. else cuts.(p.part - 1) in
+                if
+                  p.offset < 0
+                  || base +. float (p.offset + p.length)
+                     > Parts.part_end cuts ~total p.part
+                then incr crossing)
+          l
   done;
-  check "20,000 wrong heads" true ""
+  check
+    (Printf.sprintf "20,000 wrong heads, %d read" !read)
+    (!crossing = 0)
+    (Printf.sprintf "%d patches across parts" !crossing);
+  (* Parts of as many bytes in all, cut elsewhere: at the end of a patch, or refused. *)
+  let rest =
+    let pos = ref 0 in
+    for _ = 0 to Array.length cuts + 1 do
+      ignore (Bp32.get_uleb_int the_head ~pos : int)
+    done;
+    String.sub the_head !pos (String.length the_head - !pos)
+  in
+  let ends =
+    let at = ref 0. in
+    Array.to_list entries
+    |> List.filter_map (function
+      | Set.Patched { length; _ } ->
+          at := !at +. float length;
+          Some !at
+      | _ -> None)
+    |> Array.of_list
+  in
+  let wrong = ref 0 and whole = ref 0 in
+  for _ = 1 to 5_000 do
+    let cuts =
+      List.init
+        (1 + int 5)
+        (fun _ ->
+          if int 4 > 0 then ends.(int (Array.length ends - 1))
+          else float (1 + int (Float.to_int total - 1)))
+      |> List.sort_uniq compare
+    in
+    let b = Buffer.create 100 in
+    Bp32.put_uleb_int b (1 + List.length cuts);
+    ignore
+      (List.fold_left
+         (fun before cut ->
+           Bp32.put_uleb_int b (Float.to_int (cut -. before));
+           cut)
+         0. (cuts @ [ total ])
+        : float);
+    let s = put_head s (Buffer.contents b ^ rest) ^ blocks in
+    let fair = List.for_all (fun c -> Array.mem c ends) cuts in
+    if fair then incr whole;
+    match read_all s with
+    | l ->
+        let places l =
+          List.filter_map
+            (function
+              | _, Set.Same_as _ -> None
+              | _, Patch p ->
+                  let base =
+                    if p.part = 0 then 0. else List.nth cuts (p.part - 1)
+                  in
+                  Some (base +. float (p.offset + p.length)))
+            l
+        in
+        if (not fair) || places l <> Array.to_list ends then incr wrong
+    | exception Container.Format_error _ -> if fair then incr wrong
+  done;
+  check
+    (Printf.sprintf
+       "index: 5000 other cuts, the %d within a patch refused, the others read"
+       (5000 - !whole))
+    (!wrong = 0 && !whole > 1000 && !whole < 4500)
+    (Printf.sprintf "%d wrong" !wrong);
+  let raw_head l =
+    let b = Buffer.create 100 in
+    List.iter (Bp32.put_uleb_int b) l;
+    put_head s (Buffer.contents b)
+  in
+  let reads l =
+    match Set.read (raw_head l) with
+    | _ -> true
+    | exception Container.Format_error _ -> false
+  in
+  check "index: wrong parts refused"
+    (reads [ 1; 0; 0; 0 ]
+    && not
+         (List.exists reads
+            [
+              [ 0; 0; 0 ];
+              [ 2; 0; 0; 0; 0 ];
+              [ 1; 1; 0; 0 ];
+              [ 1 lsl 40; 0; 0; 0 ];
+              [ 1; 1 lsl 30; 0; 0 ];
+              [ 1; max_int; 0; 0 ];
+            ]))
+    ""
+
+(* ---- The search of references ---- *)
+
+(* The comparison with every box, as the tool first had it: the [n] items with the least
+   [cost], those of a same cost in the order of [items]. *)
+let least n cost items =
+  let best = Array.make n (-1) and costs = Array.make n max_int in
+  let count = ref 0 in
+  Array.iter
+    (fun i ->
+      let c = cost i in
+      if !count < n || c < costs.(n - 1) then begin
+        let k = ref (min !count (n - 1)) in
+        while !k > 0 && c < costs.(!k - 1) do
+          costs.(!k) <- costs.(!k - 1);
+          best.(!k) <- best.(!k - 1);
+          decr k
+        done;
+        costs.(!k) <- c;
+        best.(!k) <- i;
+        if !count < n then incr count
+      end)
+    items;
+  Array.to_list (Array.sub best 0 !count)
+
+let brute_force boxes items n (box : Box_index.box) =
+  let empty (b : Box_index.box) = b.x0 > b.x1 in
+  let distance (a : Box_index.box) (b : Box_index.box) =
+    if empty a || empty b then if empty a && empty b then 0 else max_int
+    else
+      abs (a.x0 - b.x0)
+      + abs (a.y0 - b.y0)
+      + abs (a.x1 - b.x1)
+      + abs (a.y1 - b.y1)
+  in
+  least n (fun i -> distance boxes.(i) box) items
+
+let test_box_index () =
+  let wrong = ref 0 and total = ref 0 and ties = ref 0 in
+  for round = 1 to 600 do
+    let count =
+      match round mod 6 with 0 -> int 4 | 1 -> 14 + int 6 | _ -> int 1500
+    in
+    (* Few places: many ties, and boxes that are the same. *)
+    let range = [| 1; 3; 30; 3000; 1_000_000; 0x1fff_ffff |].(int 6) in
+    let size = [| 1; 5; 1 + (range / 50); range |].(int 4) in
+    let empties = [| 0; 0; 50; 2; 1 |].(int 5) in
+    let clusters =
+      Array.init (1 + int 10) (fun _ -> (int range - (range / 2), int range))
+    in
+    let box () : Box_index.box =
+      if empties > 0 && int empties = 0 then
+        if int 2 = 0 then Box_index.nothing
+        else { x0 = 5; y0 = 0; x1 = 4; y1 = 9 }
+      else
+        let x, y = clusters.(int (Array.length clusters)) in
+        let x0 = x + int (1 + (range / (1 + int 20)))
+        and y0 = y - int (1 + (range / (1 + int 20))) in
+        { x0; y0; x1 = x0 + int size; y1 = y0 + int size }
+    in
+    let boxes = Array.init count (fun _ -> box ()) in
+    let items =
+      List.init count Fun.id
+      |> List.filter (fun _ -> round mod 3 > 0 || int 3 > 0)
+      |> Array.of_list
+    in
+    let t = Box_index.create boxes items in
+    for _ = 1 to 60 do
+      let q = if count > 0 && int 2 = 0 then boxes.(int count) else box () in
+      let n = [| 1; 8; 32; 1 + int 50 |].(int 4) in
+      let expected = brute_force boxes items n q in
+      incr total;
+      if Box_index.nearest t n q <> expected then incr wrong;
+      let d = List.map (fun i -> Box_index.distance boxes.(i) q) expected in
+      if List.length (List.sort_uniq compare d) < List.length d then incr ties
+    done
+  done;
+  check
+    (Printf.sprintf
+       "%d searches of the nearest boxes, %d with ties, as by comparing all"
+       !total !ties)
+    (!wrong = 0 && !ties > 10_000)
+    (Printf.sprintf "%d differ" !wrong);
+  let ok = ref true in
+  for _ = 1 to 300 do
+    let n = int 400 in
+    let hashes = Array.init n (fun _ -> digest (string_of_int (int 300))) in
+    let find = Patch_build.For_testing.first_with n (Array.get hashes) in
+    for k = 0 to 320 do
+      let h = digest (string_of_int k) in
+      if find h <> Array.find_index (String.equal h) hashes then ok := false
+    done
+  done;
+  check "the first item with a hash" !ok ""
 
 (* ---- Maps ---- *)
 
@@ -703,16 +1005,149 @@ let build_of_pack file =
         if i < chunks then (meta i).ck_hash else m.c_pages.(i - chunks).pg_hash);
   }
 
+(* What a client that holds all of [old] makes, from the index and the parts it can fetch:
+   the patches used, and the items made with the right bytes. *)
+let client ~old ~map index part =
+  let t = Set.read index in
+  let patches = ref [] and made = Hashtbl.create 1000 in
+  let apply_to i (p : Set.patch) =
+    let kind = Option.get (Set.kind t i) in
+    let references =
+      List.map
+        (fun j ->
+          let k, s = old.item j in
+          if Set.old_kind t j <> Some k then failwith "a reference's kind";
+          unpack k s)
+        p.references
+    in
+    match part p.part with
+    | Some s when p.offset + p.length <= String.length s -> (
+        let patch = String.sub s p.offset p.length in
+        patches := (i, kind, references, patch, p) :: !patches;
+        match U.repack kind (apply ~references patch) with
+        | s when digest s = map.hash_of i -> Hashtbl.replace made i ()
+        | _ | (exception Container.Format_error _) -> ())
+    | _ -> ()
+  in
+  let said = read_all index in
+  List.iter (function i, Set.Patch p -> apply_to i p | _ -> ()) said;
+  List.iter
+    (function
+      | i, Set.Same_as j
+        when Hashtbl.mem made j && map.hash_of i = map.hash_of j ->
+          Hashtbl.replace made i ()
+      | _ -> ())
+    said;
+  (List.rev !patches, made, said)
+
+let parts_of (r : Patch_build.result) =
+  Array.init r.parts (fun p -> read_file (Parts.part_url r.patches_file p))
+
+let no_more_parts (r : Patch_build.result) =
+  not (Sys.file_exists (Parts.part_url r.patches_file r.parts))
+
+(* The same patches in parts: the files, then a part lost, cut short or damaged. *)
+let check_parts name ~old ~map ~write ~patches ~used ~made =
+  let total = String.length patches in
+  let run max_bytes =
+    let r : Patch_build.result = write (Some max_bytes) in
+    Config.set_domains 4;
+    let before = (read_file r.index_file, parts_of r) in
+    let r4 : Patch_build.result = write (Some max_bytes) in
+    Config.set_domains 1;
+    let index = read_file r.index_file and parts = parts_of r in
+    check
+      (Printf.sprintf "%s: %d parts of at most %d bytes" name r.parts max_bytes)
+      (r4 = r
+      && before = (index, parts)
+      && Array.for_all (fun s -> String.length s <= max_bytes) parts
+      && no_more_parts r)
+      "";
+    (r, index, parts)
+  in
+  let lengths =
+    List.map (fun (_, _, _, patch, _) -> String.length patch) used
+  in
+  let longest = List.fold_left max 0 lengths in
+  let r, index, parts = run (max longest (total / 4)) in
+  let _, all, said = client ~old ~map index (fun p -> Some parts.(p)) in
+  check
+    (name ^ ": the patches of the parts are those of one file")
+    (r.parts > 1
+    && String.concat "" (Array.to_list parts) = patches
+    && Hashtbl.length all = Hashtbl.length made
+    && Hashtbl.fold (fun i () ok -> ok && Hashtbl.mem made i) all true)
+    (Printf.sprintf "%d made, not %d" (Hashtbl.length all) (Hashtbl.length made));
+  (* The part of the patch of each item. *)
+  let part_of = Hashtbl.create 1000 in
+  List.iter
+    (function i, Set.Patch p -> Hashtbl.replace part_of i p.part | _ -> ())
+    said;
+  List.iter
+    (function
+      | i, Set.Same_as j -> Hashtbl.replace part_of i (Hashtbl.find part_of j)
+      | _ -> ())
+    said;
+  let lost = 1 in
+  let half s = String.sub s 0 (String.length s / 2) in
+  let flipped s =
+    String.mapi
+      (fun i c -> if i mod 50 = 7 then Char.chr (Char.code c lxor 0x55) else c)
+      s
+  in
+  List.iter
+    (fun (what, bad, some) ->
+      let _, got, _ =
+        client ~old ~map index (fun p ->
+            if p = lost then bad parts.(p) else Some parts.(p))
+      in
+      let others = ref true and of_lost = ref 0 and kept = ref 0 in
+      Hashtbl.iter
+        (fun i p ->
+          let ok = Hashtbl.mem got i in
+          if p <> lost then others := !others && ok
+          else begin
+            incr of_lost;
+            if ok then incr kept
+          end)
+        part_of;
+      check
+        (Printf.sprintf "%s: a part %s: %d of its %d items made, all the others"
+           name what !kept !of_lost)
+        (!others && !of_lost > 0 && !kept < !of_lost && (some || !kept = 0))
+        "")
+    [
+      ("missing", (fun _ -> None), false);
+      ("cut short", (fun s -> Some (half s)), true);
+      ("damaged", (fun s -> Some (flipped s)), true);
+    ];
+  (* A patch longer than a part: its item has none. *)
+  let r, index, parts = run (longest - 1) in
+  let _, got, said = client ~old ~map index (fun p -> Some parts.(p)) in
+  let left = List.length (List.filter (( = ) longest) lengths) in
+  check
+    (Printf.sprintf "%s: %d patches longer than a part left out" name left)
+    (List.assoc_opt "larger than a file of patches" r.reasons = Some left
+    && (Patch_build.total r).patches = List.length lengths - left
+    && Hashtbl.length got = List.length said)
+    "";
+  (* One file again: the other parts are gone. *)
+  let r : Patch_build.result = write None in
+  check
+    (name ^ ": the parts of the run before deleted")
+    (r.parts = 1 && no_more_parts r && read_file r.patches_file = patches)
+    ""
+
 (* The update of a client that holds all of [old], from the files alone. *)
 let check_update ?(once = false) name ~old ~map ~write =
-  let r : Patch_build.result = write () in
+  let r : Patch_build.result = write None in
   let index = read_file r.index_file and patches = read_file r.patches_file in
   Config.set_domains 4;
-  let r4 = write () in
+  let r4 = write None in
   Config.set_domains 1;
   check
     (name ^ ": the same files with 4 domains")
-    (r4 = r
+    (r4 = r && r.parts = 1
     && read_file r.index_file = index
     && read_file r.patches_file = patches)
     "";
@@ -733,39 +1168,46 @@ let check_update ?(once = false) name ~old ~map ~write =
   for i = 0 to old.items - 1 do
     Hashtbl.replace held (old.hash_of i) ()
   done;
-  let made = ref 0 and bad = ref 0 and unchanged = ref 0 in
+  let used, all_made, said = client ~old ~map index (fun _ -> Some patches) in
+  let made = List.length used and unchanged = ref 0 in
+  let bad = List.length said - Hashtbl.length all_made in
   let refused = ref 0 and same = ref 0 in
-  for k = 0 to (items - 1) / Set.block_items do
-    match Set.block t k with
-    | None -> ()
-    | Some (offset, length) ->
-        List.iter
-          (fun (i, (p : Set.patch)) ->
-            incr made;
-            if Hashtbl.mem held (hash i) then incr unchanged;
-            let kind = Option.get (Set.kind t i) in
-            let references =
-              List.map
-                (fun j ->
-                  let k, s = old.item j in
-                  if Set.old_kind t j <> Some k then incr bad;
-                  unpack k s)
-                p.references
-            in
-            let patch = String.sub patches p.offset p.length in
-            if digest (U.repack kind (apply ~references patch)) <> hash i then
-              incr bad;
-            for _ = 1 to 3 do
-              match
-                survives ~what:(name ^ ": corrupt patches: Format_error")
-                  ~limit:5e8 (fun () ->
-                    U.repack kind (apply ~references (mutate patch)))
-              with
-              | None -> incr refused
-              | Some s -> if digest s = hash i then incr same else incr refused
-            done)
-          (Set.read_block t k (String.sub index offset length))
+  List.iter
+    (fun (i, kind, references, patch, _) ->
+      if Hashtbl.mem held (hash i) then incr unchanged;
+      for _ = 1 to 3 do
+        match
+          survives ~what:(name ^ ": corrupt patches: Format_error") ~limit:5e8
+            (fun () -> U.repack kind (apply ~references (mutate patch)))
+        with
+        | None -> incr refused
+        | Some s -> if digest s = hash i then incr same else incr refused
+      done)
+    used;
+  (* The copies: named by the index if the first has a patch, and no other. *)
+  let firsts = Hashtbl.create 1000 and copies = ref 0 and wrong = ref 0 in
+  let entries = Hashtbl.of_seq (List.to_seq said) in
+  for i = 0 to items - 1 do
+    match Hashtbl.find_opt firsts (hash i) with
+    | None -> Hashtbl.replace firsts (hash i) i
+    | Some first when once ->
+        let expected =
+          match Hashtbl.find_opt entries first with
+          | Some (Set.Patch _) ->
+              incr copies;
+              Some (Set.Same_as first)
+          | _ -> None
+        in
+        if Hashtbl.find_opt entries i <> expected then incr wrong
+    | Some _ -> (
+        match Hashtbl.find_opt entries i with
+        | Some (Set.Same_as _) -> incr wrong
+        | _ -> ())
   done;
+  check
+    (Printf.sprintf "%s: %d copies of an item, which has the patch" name !copies)
+    (!wrong = 0)
+    (Printf.sprintf "%d wrong" !wrong);
   let changed = ref 0 and seen = Hashtbl.create 1000 in
   for i = 0 to items - 1 do
     if not (Hashtbl.mem held (hash i) || (once && Hashtbl.mem seen (hash i)))
@@ -777,28 +1219,29 @@ let check_update ?(once = false) name ~old ~map ~write =
     (Printf.sprintf
        "%s: %d patches of %d changed items give their bytes: %d kB for %d, %d \
         items left (%d kB)"
-       name !made !changed (all.patch_bytes / 1000) (all.whole_bytes / 1000)
+       name made !changed (all.patch_bytes / 1000) (all.whole_bytes / 1000)
        all.left (all.left_bytes / 1000))
-    (!bad = 0 && !unchanged = 0 && !made = all.patches && !made > 0
-    && !made + all.left = !changed
+    (bad = 0 && !unchanged = 0 && made = all.patches && made > 0
+    && made + all.left = !changed
     && all.patch_bytes = String.length patches)
-    (Printf.sprintf "%d bad, %d of unchanged items" !bad !unchanged);
+    (Printf.sprintf "%d bad, %d of unchanged items" bad !unchanged);
   check
     (Printf.sprintf "%s: %d corrupt patches refused, %d harmless" name !refused
        !same)
-    true ""
+    true "";
+  check_parts name ~old ~map ~write ~patches ~used ~made:all_made
 
 let refuses_itself name write =
   check
     (name ^ ": no patches from a build to itself")
-    (match write () with
+    (match write None with
     | (_ : Patch_build.result) -> false
     | exception Failure _ -> true)
     ""
 
 let check_map_update name ~old_file ~new_file ~dir =
-  let write old_file () =
-    Map_patch.write
+  let write old_file max_bytes =
+    Map_patch.write ?max_bytes
       ~old:(Map_patch.read_map old_file)
       (Map_patch.read_map new_file)
       ~dir
@@ -836,9 +1279,9 @@ let check_packs ~old_file ~new_file ~dir =
     b
   in
   let old = one "old pack" old_file and map = one "new pack" new_file in
-  let write a b () =
-    Route_patch.write ~old:(Route_patch.read_pack a) (Route_patch.read_pack b)
-      ~dir
+  let write a b max_bytes =
+    Route_patch.write ?max_bytes ~old:(Route_patch.read_pack a)
+      (Route_patch.read_pack b) ~dir
   in
   check_update ~once:true "old to new" ~old ~map
     ~write:(write old_file new_file);
@@ -898,6 +1341,19 @@ let test_extract pbf =
   in
   check_chunks (name ^ ", 32 kB") (read_map old_file);
   check_chunks (name ^ ", 20 kB") (read_map other);
+  let m = (read_map old_file).m in
+  let pages = m.paging.pages in
+  check
+    (name ^ ": the page of each chunk")
+    (Array.length pages > 0
+    && List.for_all
+         (fun i ->
+           M.page_of_chunk m i
+           = Array.find_index
+               (fun (p : M.page) -> i >= p.first && i < p.first + p.count)
+               pages)
+         (List.init (Array.length m.chunks + 2) (fun i -> i - 1)))
+    "";
   check_map_update (name ^ ", 32 to 20 kB") ~old_file ~new_file:other ~dir:work;
   check_map_update (name ^ ", 20 to 32 kB") ~old_file:other ~new_file:old_file
     ~dir:work
@@ -921,6 +1377,7 @@ let () =
       test_zlib ();
       test_patches ();
       test_index ();
+      test_box_index ();
       test_routing ();
       List.iter
         (fun f ->

@@ -4,6 +4,7 @@ module Labels = Map_format.Map_labels
 module C = Map_format.Container
 module Unpack = Map_format.Chunk_unpack
 module Build = Patch_build
+module Kind_tbl = Hashtbl.Make (Int)
 
 let fail fmt = Printf.ksprintf failwith fmt
 
@@ -160,22 +161,39 @@ let references ~old_features ~features old m item =
 
 (* The old pages that hold the chunks at the same places: of the same tier and kind, the
    one at the same rank and its neighbours. *)
-let page_references old map item =
-  let p = map.m.paging.pages.(item - map.chunks) in
-  let same (q : M.page) = Bool.equal q.labels p.labels && q.tier = p.tier in
-  let rank pages =
-    let n = ref 0 in
-    Array.iter
-      (fun (q : M.page) -> if same q && q.first < p.first then incr n)
-      pages;
-    !n
+let page_references old map =
+  let key (p : M.page) = (2 * p.tier) + if p.labels then 1 else 0 in
+  (* The pages of each kind, by number. *)
+  let kinds (m : M.t) =
+    let t = Kind_tbl.create 16 in
+    Array.iteri
+      (fun i p ->
+        Kind_tbl.replace t (key p)
+          (i :: Option.value ~default:[] (Kind_tbl.find_opt t (key p))))
+      m.paging.pages;
+    fun k ->
+      Array.of_list
+        (List.rev (Option.value ~default:[] (Kind_tbl.find_opt t k)))
   in
-  let rank = rank map.m.paging.pages in
-  let all = ref [] in
-  Array.iteri
-    (fun i (q : M.page) -> if same q then all := (old.chunks + i) :: !all)
-    old.m.paging.pages;
-  List.rev !all |> List.filteri (fun k _ -> abs (k - rank) <= 1)
+  let pages = map.m.paging.pages in
+  let ranks = Array.make (Array.length pages) 0 in
+  let of_old = kinds old.m and of_new = kinds map.m in
+  let olds =
+    Array.init
+      (2 * (1 + Array.fold_left (fun n (p : M.page) -> max n p.tier) 0 pages))
+      (fun k ->
+        (* In the order of their chunks, as Map_manifest checks. *)
+        Array.iteri (fun rank i -> ranks.(i) <- rank) (of_new k);
+        of_old k)
+  in
+  fun item ->
+    let i = item - map.chunks in
+    let same = olds.(key pages.(i)) in
+    List.filter_map
+      (fun k ->
+        if k >= 0 && k < Array.length same then Some (old.chunks + same.(k))
+        else None)
+      [ ranks.(i) - 1; ranks.(i); ranks.(i) + 1 ]
 
 (* ---- *)
 
@@ -192,8 +210,9 @@ let side map =
     bytes = bytes map;
   }
 
-let write ~old map ~dir =
-  Build.write ~old:(side old) (side map) ~name:map.m.data ~dir
+let write ?max_bytes ~old map ~dir =
+  let page_references = page_references old map in
+  Build.write ?max_bytes ~old:(side old) (side map) ~name:map.m.data ~dir
     ~task_items:Map_format.Patch_set.block_items
     ~classes:[ "geometry"; "labels"; "index pages" ]
     ~class_of:(fun item ->
@@ -202,5 +221,6 @@ let write ~old map ~dir =
     ~references:(fun ~old:o r ->
       let old_features = Build.cached 128 (features old o) in
       fun item ->
-        if item >= map.chunks then page_references old map item
+        if item >= map.chunks then page_references item
         else references ~old_features ~features:(features map r) old map.m item)
+    ()

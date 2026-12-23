@@ -9,7 +9,9 @@ module Map = Osm_render.Map_patch
 module Route = Osm_render.Route_patch
 
 let print old_file new_file (r : Patch.result) =
-  Printf.printf "%s -> %s: %s, %s (%d bytes)\n" old_file new_file r.patches_file
+  Printf.printf "%s -> %s: %s%s, %s (%d bytes)\n" old_file new_file
+    r.patches_file
+    (if r.parts = 1 then "" else Printf.sprintf " in %d parts" r.parts)
     r.index_file r.index_bytes;
   Printf.printf "%-12s %8s %12s %12s %7s   %s\n" "changed" "patches" "whole"
     "patches" "" "without a patch";
@@ -30,20 +32,24 @@ let is_routing file =
       | Some s -> String.equal s magic
       | None -> false)
 
-let map_patch files out domains =
+let map_patch files out max_mb max_bytes domains =
   try
     match List.rev files with
     | [] | [ _ ] -> failwith "give at least two maps, the new one last"
     | last :: olds ->
         Engine_pool.Pool.set_domains domains;
         let dir = Option.value ~default:(Filename.dirname last) out in
+        let max_bytes =
+          match max_bytes with Some b -> b | None -> max_mb * 1024 * 1024
+        in
         let write =
           if is_routing last then
             let pack = Route.read_pack last in
-            fun file -> Route.write ~old:(Route.read_pack file) pack ~dir
+            fun file ->
+              Route.write ~max_bytes ~old:(Route.read_pack file) pack ~dir
           else
             let map = Map.read_map last in
-            fun file -> Map.write ~old:(Map.read_map file) map ~dir
+            fun file -> Map.write ~max_bytes ~old:(Map.read_map file) map ~dir
         in
         List.iter (fun file -> print file last (write file)) (List.rev olds);
         0
@@ -74,6 +80,21 @@ let cmd =
       & info [ "out" ] ~docv:"DIR"
           ~doc:"Where to write (default: next to the new manifest).")
   in
+  let max_mb =
+    Arg.(
+      value & opt int 480
+      & info [ "max-mb" ] ~docv:"MIB"
+          ~doc:
+            "Largest file of patches, in MiB: beyond it they are cut into \
+             NAME.OLD.patches, NAME.OLD.001.patches, ...")
+  in
+  let max_bytes =
+    Arg.(
+      value
+      & opt (some int) None
+      & info [ "max-bytes" ] ~docv:"BYTES"
+          ~doc:"The same in bytes (overrides $(b,--max-mb)).")
+  in
   let domains =
     Arg.(
       value & opt int 4
@@ -92,4 +113,4 @@ let cmd =
           name, NAME.NEW.OLD.patches, NEW being the identity of the new \
           manifest). Each patch is checked by applying it. A chunk whose patch \
           is not at least a quarter smaller has none.")
-    Term.(const map_patch $ files $ out $ domains)
+    Term.(const map_patch $ files $ out $ max_mb $ max_bytes $ domains)

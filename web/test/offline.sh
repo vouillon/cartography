@@ -109,12 +109,16 @@ if [ -n "$REGEN" ] && { has "$CHECKS" e || has "$CHECKS" g || has "$CHECKS" h; }
   done
   # A third version: another manifest for the first one's content.
   "$ROOT/$BUILD/default/tools/osmq.exe" map-split "$REGEN/v1/regen.map" --out "$WORK/dated" --name regen-v3 > /dev/null
-  # h: the patches from each version to the next, and those of the routing (v3 has v1's).
-  for v in "v1 v2" "v2 v3"; do
-    "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$WORK/dated/regen-${v% *}.map" "$WORK/dated/regen-${v#* }.map" > /dev/null
-  done
-  for v in "v1 v2" "v2 v1"; do
-    "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$REGEN/${v% *}/regen.rcells" "$REGEN/${v#* }/regen.rcells" --out "$WORK/dated" > /dev/null
+  # h: the patches from each version to the next, and those of the routing (v3 has v1's);
+  # the same in parts of 10 kB, as those of a large map are in parts of 480 MB.
+  mkdir -p "$WORK/dated/parts"
+  for out in "$WORK/dated" "$WORK/dated/parts --max-bytes 10000"; do
+    for v in "v1 v2" "v2 v3"; do
+      "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$WORK/dated/regen-${v% *}.map" "$WORK/dated/regen-${v#* }.map" --out $out > /dev/null
+    done
+    for v in "v1 v2" "v2 v1"; do
+      "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$REGEN/${v% *}/regen.rcells" "$REGEN/${v#* }/regen.rcells" --out $out > /dev/null
+    done
   done
 fi
 if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then

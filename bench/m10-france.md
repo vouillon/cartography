@@ -11709,3 +11709,74 @@ new graph.
 Making the patches: 0.7 s (2.5 s CPU, 4 domains), 91 MB; 2.1 s with 1 domain, 45 MB, the
 same files. Not measured: France, a phone. Two packs cut otherwise have less in common:
 Monaco in cells of 64 then 32 kB, 35%.
+
+## The patches at the size of the planet (December 23, 2026)
+
+What the two sections above left to do for a map of the whole planet: some 70 GB of map
+and 18 GB of routing, hence 1 to 3 GB of patches from each old version. No planet was
+built: what follows is measured on Luxembourg and on builds made up at any size
+(`test/render/bench_patch_scale.ml`), the rest is said to be extrapolated.
+
+**Parts.** `map-patch` stopped at 480 MB of patches, the largest file that the CDN caches.
+It now cuts them between two patches, as `map-split` and `cell-split` cut the data
+(`NAME.OLD.patches`, `NAME.OLD.001.patches`, ...; `--max-mb`). The head of the index gives
+the length of each part. The page now counts from the start of a part: a position in all
+the patches does not fit in the 31 bits of its integers beyond 1 GB, and the index was
+refused there. When a part cannot be fetched, its chunks only are fetched whole.
+
+**Search of the references.** Each new geometry chunk was compared with all the old ones,
+for the 32 whose boxes are the nearest, as were cells and pieces. A k-d tree
+(`box_index.ml`) gives the same, ties included: 36,000 random searches in the tests, and
+the patches of Luxembourg, map and routing, are the same to the byte as before, with 1 and
+4 domains. Boxes made up (towns and deserts, 39% of copies), one domain:
+
+| boxes | tree made | a search | all the searches | a comparison with all | for all |
+|---|---|---|---|---|---|
+| 100,000 | 0.09 s | 9.1 µs | 0.9 s | 1.16 ms | 116 s |
+| 1,000,000 | 0.47 s | 6.9 µs | 6.9 s | 12.4 ms | 3.4 h (extrapolated) |
+| 7,000,000 | 3.6 s | 9.5 µs | 66 s (from 1,000,000) | 96 ms | 187 h (extrapolated) |
+
+The list of the old geometry chunks was also made again for each task of 32 chunks. The
+search of the chunks of a map that meet a box was a tree already: 3 to 5 µs in a tier of 1
+or 2 million. The rank of an index page, found by going through all the pages for each, is
+now found once.
+
+**The tables, the index and the files**, 4 domains, all items changed, chunks of 200 bytes
+(so without what a real chunk costs):
+
+| items | | time | peak memory | index | its head |
+|---|---|---|---|---|---|
+| 1,000,000 | | 3.4 to 5.2 s | 1.2 GB | 2.7 MB | 30 kB |
+| 1,000,000 | `OCAMLRUNPARAM=o=40` | 7.7 s | 620 MB | the same | |
+| 7,000,000 | `o=40` | 72 s | 4.2 GB | 18.6 MB | 208 kB |
+
+The records of the chunks of both packs and their boxes stay in memory: 0.32 GB per
+million chunks, 2.25 GB for 7. The garbage collector lets the heap grow to more than twice
+that (by default 120% more): 7 million did not fit in 6 GB. With `OCAMLRUNPARAM=o=40` they
+do, but on Luxembourg the whole tool then takes 17 to 27% more CPU: not the default. The
+entries of the index are written as they come, and the tables of hashes are 32-bit numbers.
+
+**In the browser.** The page fetches the head of the index whole. For the routing of 7
+million chunks, with 3 GB of patches (made up, `test_patch_set.ml`, run in node), that is
+246 kB, read in 4 to 21 ms by the wasm build and 12 to 36 ms by the JavaScript one; a block
+(256 chunks, 1.2 kB) takes 0.03 to 0.2 ms. Left as it is. Three things depended on the whole
+pack rather than on the region:
+
+- a table of all the chunks known, made again for each region, to find the first copy of a
+  chunk, which has the patch. The index now names it (Luxembourg: 2,772 bytes instead of
+  2,408), also when the index page of the first copy is not loaded;
+- the index page of a chunk of the map, looked for among all of them, for each reference:
+  by halves now;
+- the index pages of the old routing, all loaded when a reference is in none of those
+  loaded. Only those of the regions held are in the store, and their update needs nearly
+  all: left. For all of France, 367 pages, 8.3 MB, 79,309 chunks: 94 ms to decode (wasm in
+  node), reading them from the store not included.
+
+**Extrapolated to the planet.** By the bytes of data, 1,890 times Luxembourg's for the map
+(some 4 million chunks) and 1,850 for the routing (1.3 million, by France's pack, 16 times
+smaller), if everything changes as there: 50 to 65 minutes for the map and 25 to 30 for the
+routing with 4 domains of this laptop, nearly all of it to read, unpack, compare and check
+the chunks; by the records of the chunks, 4 and 1 GB of memory. With 7 million chunks of
+routing, 6 to 8 GB, or 4.5 with `o=40`. The index of the patches: 10 to 35 MB, in one file.
+The disk was not taken into account (twice 70 GB to read), nor were other sizes of chunks
+or other rates of change.

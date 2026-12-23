@@ -9,8 +9,9 @@
     back. Every patch is applied, as the client does, before it is written.
 
     {b Cost.} The items are read as they are needed, some consecutive ones a
-    task: memory is a few MB per domain, whatever the size of the builds. The
-    files do not depend on the number of domains ([Engine_pool.Pool]). *)
+    task: memory is a few MB per domain, whatever the size of the builds, and
+    some 30 bytes per item, index included. The files do not depend on the
+    number of domains ([Engine_pool.Pool]). *)
 
 module Unpack = Map_format.Chunk_unpack
 
@@ -50,7 +51,8 @@ type counts = {
 }
 
 type result = {
-  patches_file : string;
+  patches_file : string;  (** The first part. *)
+  parts : int;
   index_file : string;
   index_bytes : int;
   counts : (string * counts) list;  (** By class, as given. *)
@@ -59,7 +61,11 @@ type result = {
 
 val total : result -> counts
 
+val default_max_bytes : int
+(** 480 MB: below the largest file that is cached (web/deploy_map.py). *)
+
 val write :
+  ?max_bytes:int ->
   old:side ->
   side ->
   name:string ->
@@ -69,13 +75,22 @@ val write :
   class_of:(int -> int) ->
   once:bool ->
   references:(old:reader -> reader -> int -> int list) ->
+  unit ->
   result
-(** Writes the two files in [dir], named after [name] (a data file) as
-    {!Map_format.Patch_set} says, making the patches of [task_items] items a
-    task: [references ~old r], called once for each, gives the old items to make
-    a new one from. [class_of]: the position in [classes] of the class where an
-    item is counted. [once]: of the items with the same bytes, only the first is
-    given a patch and counted, and the client looks there for the others.
+(** Writes the index and the patches in [dir], these in as many parts as it
+    takes for none to exceed [max_bytes] (an item whose patch alone does has
+    none), named after [name] (a data file) as {!Map_format.Patch_set} says,
+    making the patches of [task_items] items a task: [references ~old r], called
+    once for each, gives the old items to make a new one from. [class_of]: the
+    position in [classes] of the class where an item is counted. [once]: of the
+    items with the same bytes, only the first is given a patch and counted, and
+    the index names it for the others. The parts that a run before left beyond
+    the last one are deleted.
     @raise Failure
-      if the builds are the same, if an item differs from its hash, or if the
-      patches would make a file too large to be cached (480 MB). *)
+      if the builds are the same, or if an item differs from its hash.
+    @raise Invalid_argument as {!Map_format.Patch_set.writer} and [finish]. *)
+
+module For_testing : sig
+  val first_with : int -> (int -> string) -> string -> int option
+  (** [first_with n hash]: finds the first of [n] items with a hash. *)
+end

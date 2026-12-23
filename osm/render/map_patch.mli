@@ -15,6 +15,7 @@ val read_map : string -> map
     @raise Failure if it is not of chunk format 3 with SHA-256/128 hashes.
     @raise Map_format.Container.Format_error *)
 
-val write : old:map -> map -> dir:string -> Patch_build.result
-(** Writes the two files in [dir], named as {!Map_format.Patch_set} says.
+val write : ?max_bytes:int -> old:map -> map -> dir:string -> Patch_build.result
+(** Writes the index and the patches in [dir], named as {!Map_format.Patch_set}
+    says.
     @raise Failure as {!Patch_build.write}. *)

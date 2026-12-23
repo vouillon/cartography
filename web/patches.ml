@@ -11,14 +11,12 @@ type items = int -> (string * int) option
 type t = {
   store : Store.t;
   index_url : string;
-  patches_url : string;
+  patches_url : string;  (** Of the first part. *)
   start : string;  (** The first bytes of the index. *)
   set : Set.t;
-  blocks : (int * Set.patch) list Int_tbl.t;
+  blocks : (int * Set.item) list Int_tbl.t;
   first_page : int;  (** The item of the first page of the new manifest. *)
   items : items;
-  twin : unit -> int -> int;
-      (** The first item with the same bytes, where its patch is. *)
   old_items : items;
   load_old : int list -> unit Promise.t;
       (** Loads the pages of the old manifest that name these items, from the
@@ -28,8 +26,8 @@ type t = {
 type job = {
   key : string;
   kind : Chunk_unpack.kind;
-  url : string;
-  offset : int;
+  url : string;  (** Of the part where the patch is. *)
+  offset : int;  (** In this part. *)
   length : int;
   references : (string * Chunk_unpack.kind * int) list;
 }
@@ -84,8 +82,7 @@ let of_hex s =
     with Failure _ | Invalid_argument _ -> ""
 
 (* Those of the data file named [data] in [dir], from a version to another. *)
-let find_set store ~dir ~data ~old_identity ~identity ~first_page ~items ~twin
-    ~old =
+let find_set store ~dir ~data ~old_identity ~identity ~first_page ~items ~old =
   let url name = Store.absolute (Filename.concat dir name) in
   let index_url = url (Set.index_name ~data ~old_identity) in
   fetch_range ~fresh:true index_url ~first:0 ~length:first_bytes
@@ -96,8 +93,7 @@ let find_set store ~dir ~data ~old_identity ~identity ~first_page ~items ~twin
         | exception Container.Format_error e ->
             warn "%s" e;
             Promise.resolve None
-        | n when n <= String.length start || n > 1 lsl 20 ->
-            Promise.resolve (Some start)
+        | n when n <= String.length start -> Promise.resolve (Some start)
         | n -> fetch_range index_url ~first:0 ~length:n))
   |> Promise.map (function
     | None -> None
@@ -119,7 +115,6 @@ let find_set store ~dir ~data ~old_identity ~identity ~first_page ~items ~twin
             blocks = Int_tbl.create 16;
             first_page;
             items;
-            twin;
             old_items;
             load_old;
           }
@@ -179,7 +174,6 @@ let find store ~map_url ~identity (m : Map_manifest.t) =
         find_set store ~dir:(Filename.dirname map_url) ~data:m.data
           ~old_identity:(of_hex h.h_identity) ~identity
           ~first_page:(Array.length m.chunks) ~items:(map_items m)
-          ~twin:(fun () -> Fun.id)
           ~old:(fun () ->
             let old = Map_manifest.read (Pack_source.of_array_buffer h.h_buf) in
             (map_items old, load_map_pages store old))
@@ -200,21 +194,9 @@ let routing_items (m : Route_pack.cells_manifest) item =
     Some (Store.routing_key p.pg_hash, p.pg_length)
   else None
 
-(* Among the items of the pages loaded. *)
-let routing_twin (m : Route_pack.cells_manifest) () =
-  let first = String_tbl.create 1024 in
-  for i = Route_pack.chunk_count m + Array.length m.c_pages - 1 downto 0 do
-    match routing_items m i with
-    | Some (key, _) -> String_tbl.replace first key i
-    | None -> ()
-  done;
-  fun item ->
-    match routing_items m item with
-    | None -> item
-    | Some (key, _) ->
-        Option.value ~default:item (String_tbl.find_opt first key)
-
-(* Nothing says in which page a chunk is: when one is not known, all those there are. *)
+(* Nothing says in which page a chunk is: when one is not known, all those of the regions
+   held, the only ones in the store. An update of these regions needs nearly all of them
+   anyway. *)
 let load_routing_pages store (m : Route_pack.cells_manifest) items =
   let unknown i =
     i >= 0
@@ -247,7 +229,6 @@ let find_routing store ~map_url ~chunks_url ~identity
                ~identity:(of_hex identity))
           ~old_identity:(of_hex old) ~identity
           ~first_page:(Route_pack.chunk_count m) ~items:(routing_items m)
-          ~twin:(routing_twin m)
           ~old:(fun () ->
             let old =
               Route_pack.read_cells_manifest (Pack_source.of_array_buffer buf)
@@ -308,31 +289,57 @@ let all_some l =
   if List.for_all Option.is_some l then Some (List.filter_map Fun.id l)
   else None
 
-let jobs t ~chunks ~pages =
-  let wanted = Int_tbl.create 256 and twin = t.twin () in
-  List.iter
-    (fun item ->
-      match t.items item with
-      | Some (key, _) when not (Store.has t.store key) ->
-          Int_tbl.replace wanted (twin item) key
-      | _ -> ())
-    (chunks @ List.map (fun p -> t.first_page + p) pages);
+(* What the index says of the items of [wanted], a table from them to the keys to make. *)
+let find_wanted t wanted =
   let blocks =
     distinct (Int_tbl.fold (fun item _ l -> Set.block_of item :: l) wanted [])
   in
   load_blocks t blocks
-  |> Promise.then_ (fun () ->
-      let patches =
-        List.concat_map
-          (fun k ->
-            List.filter_map
-              (fun (item, p) ->
-                Option.map
-                  (fun key -> (item, key, p))
-                  (Int_tbl.find_opt wanted item))
-              (Option.value ~default:[] (Int_tbl.find_opt t.blocks k)))
-          blocks
-      in
+  |> Promise.map (fun () ->
+      List.concat_map
+        (fun k ->
+          List.filter_map
+            (fun (item, p) ->
+              Option.map
+                (fun key -> (item, key, p))
+                (Int_tbl.find_opt wanted item))
+            (Option.value ~default:[] (Int_tbl.find_opt t.blocks k)))
+        blocks)
+
+(* Those with a patch of their own, by item, and those that have the patch of another,
+   by that one. *)
+let split found =
+  let same = Int_tbl.create 16 in
+  let own =
+    List.filter_map
+      (fun (item, key, p) ->
+        match p with
+        | Set.Patch p -> Some (item, key, p)
+        | Same_as first ->
+            Int_tbl.replace same first key;
+            None)
+      found
+  in
+  (own, same)
+
+let jobs t ~chunks ~pages =
+  let wanted = Int_tbl.create 256 in
+  List.iter
+    (fun item ->
+      match t.items item with
+      | Some (key, _) when not (Store.has t.store key) ->
+          Int_tbl.replace wanted item key
+      | _ -> ())
+    (chunks @ List.map (fun p -> t.first_page + p) pages);
+  find_wanted t wanted
+  |> Promise.then_ (fun found ->
+      let own, same = split found in
+      find_wanted t same
+      |> Promise.map (fun found ->
+          List.sort
+            (fun (i, _, _) (j, _, _) -> Int.compare i j)
+            (own @ fst (split found))))
+  |> Promise.then_ (fun patches ->
       t.load_old
         (List.concat_map (fun (_, _, (p : Set.patch)) -> p.references) patches)
       |> Promise.map (fun () ->
@@ -355,7 +362,7 @@ let jobs t ~chunks ~pages =
                     {
                       key;
                       kind;
-                      url = t.patches_url;
+                      url = Parts.part_url t.patches_url p.part;
                       offset = p.offset;
                       length = p.length;
                       references;
@@ -363,7 +370,7 @@ let jobs t ~chunks ~pages =
               | _ -> None)
             patches))
 
-(* Those of a file, then those of the next. *)
+(* Those of a file, or of a part, then those of the next: no request crosses a part. *)
 let rec ranges = function
   | [] -> []
   | first :: _ as jobs ->
@@ -442,11 +449,13 @@ let run store jobs ~progress =
   in
   (* The bytes of the ranges dealt with, and the ranges left. *)
   let before = ref 0. and left = ref (ranges jobs) in
+  let current = ref [||] in
   let next w =
     calm ();
     match !left with
     | [] -> finish ()
     | r :: _ ->
+        current := Array.of_list r.items;
         let item j =
           let reference (key, kind, length) =
             inj
@@ -471,7 +480,7 @@ let run store jobs ~progress =
             ("url", str (List.hd r.items).url);
             ("first", inj (int_of_float r.first));
             ("last", inj (int_of_float r.last));
-            ("items", inj (Js.array (Array.of_list (List.map item r.items))));
+            ("items", inj (Js.array (Array.map item !current)));
           ]
   in
   let on_message w port (d : Js.Unsafe.any) =
@@ -484,7 +493,7 @@ let run store jobs ~progress =
         watch ()
     | "item", r :: _ ->
         watch ();
-        let j = List.nth r.items (to_int (field d "index")) in
+        let j = !current.(to_int (field d "index")) in
         let error = field d "error" in
         if present error then
           warn "%s: %s" j.key (Js.to_string (Js.Unsafe.coerce error))
@@ -500,7 +509,7 @@ let run store jobs ~progress =
           finish ~lost:error ()
         else begin
           warn "%s" error;
-          (* Nor would the other ranges of this file be there. *)
+          (* Nor would the other ranges of this file be there; the other parts may be. *)
           let url (r : job Chunk_policy.range) = (List.hd r.items).url in
           let gone, rest =
             List.partition (fun r' -> String.equal (url r') (url r)) !left

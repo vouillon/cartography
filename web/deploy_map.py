@@ -52,6 +52,15 @@ def brotli(path):
                           stdout=subprocess.PIPE).stdout
 
 
+def data_files(folder, name):
+    """The large files of the map, in the order to upload them: a client finds the patches
+    by their index, so all their parts (NAME.OLD.patches, NAME.OLD.001.patches...) first."""
+    data = sorted(folder.glob(f"{name}.chunks")) + sorted(folder.glob(f"{name}.*.chunks"))
+    data += folder.glob(f"{name}.mapidx")
+    return (data + sorted(folder.glob(f"{name}.*.patches"))
+            + sorted(folder.glob(f"{name}.*.patchidx")))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -68,9 +77,7 @@ def main():
     if name == args.public:
         sys.exit(f"name the data after its date (osmq map-split --name): not {name}")
     manifest = args.manifest.read_bytes()
-    data = sorted(folder.glob(f"{name}.chunks")) + sorted(folder.glob(f"{name}.*.chunks"))
-    data += folder.glob(f"{name}.mapidx")
-    data += sorted(folder.glob(f"{name}.*.patches")) + sorted(folder.glob(f"{name}.*.patchidx"))
+    data = data_files(folder, name)
     icons = [p for p in folder.glob("icons-*.txt") if p.name.encode() in manifest]
     if not data or f"{name}.chunks".encode() not in manifest:
         sys.exit(f"{args.manifest} does not name {name}.chunks, or it is missing")

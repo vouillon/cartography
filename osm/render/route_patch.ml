@@ -3,6 +3,7 @@ module C = Map_format.Container
 module Bp32 = Map_format.Bp32
 module Unpack = Map_format.Chunk_unpack
 module Build = Patch_build
+module Pool = Engine_pool.Pool
 module String_set = Set.Make (String)
 
 let fail fmt = Printf.ksprintf failwith fmt
@@ -12,9 +13,9 @@ let read_file f = In_channel.with_open_bin f In_channel.input_all
 (* ---- A pack ---- *)
 
 (* On the grid of the geometry, tenths of a unit of the frame. *)
-type box = { x0 : int; y0 : int; x1 : int; y1 : int }
+type box = Box_index.box = { x0 : int; y0 : int; x1 : int; y1 : int }
 
-let nothing = { x0 = max_int; y0 = max_int; x1 = min_int; y1 = min_int }
+let nothing = Box_index.nothing
 
 let union a b =
   {
@@ -59,6 +60,19 @@ let box_of_head (h : C.int32s) =
 let read_chunk m r i =
   let c = meta m i in
   Build.read r ~offset:c.ck_offset ~length:c.ck_length
+
+(* The box of a geometry chunk: from its first bytes, where the head is, as a pack can have
+   millions. *)
+let read_box m r i =
+  let c = meta m i in
+  let start = Build.read r ~offset:c.ck_offset ~length:(min 1024 c.ck_length) in
+  let source = { (C.source_of_string start) with length = c.ck_length } in
+  match
+    C.u32s (C.read ~magic:"OSMRGEOM" ~version:R.cells_version source) "head"
+  with
+  | h -> box_of_head h
+  | exception C.Format_error _ ->
+      box_of_head (snd (geometry_head (read_chunk m r i)))
 
 let side pack =
   let page i = pack.m.c_pages.(i - pack.chunks) in
@@ -119,13 +133,21 @@ let read_pack file =
       pieces = [||];
     }
   in
-  let geometry =
-    Build.with_reader (side pack) (fun r ->
-        Array.init chunks (fun i ->
-            if (meta m i).ck_kind = kind_geometry then
-              box_of_head (snd (geometry_head (read_chunk m r i)))
-            else nothing))
-  in
+  let geometry = Array.make chunks nothing in
+  let per_task = 1024 in
+  Pool.map_ordered
+    ~n:((chunks + per_task - 1) / per_task)
+    (fun k ->
+      Build.with_reader (side pack) (fun r ->
+          let first = k * per_task in
+          Array.init
+            (min per_task (chunks - first))
+            (fun j ->
+              let i = first + j in
+              if (meta m i).ck_kind = kind_geometry then read_box m r i
+              else nothing)))
+    (fun k boxes ->
+      Array.blit boxes 0 geometry (k * per_task) (Array.length boxes));
   let all ids = Array.fold_left (fun b i -> union b geometry.(i)) nothing ids in
   let cell c =
     match m.c_cells_arr.(c) with
@@ -149,39 +171,16 @@ let read_pack file =
 let max_references = 3
 
 let shift dx dy b =
-  if b.x0 > b.x1 then b
+  if Box_index.is_empty b then b
   else { x0 = b.x0 + dx; y0 = b.y0 + dy; x1 = b.x1 + dx; y1 = b.y1 + dy }
 
-let distance a b =
-  let empty b = b.x0 > b.x1 in
-  if empty a || empty b then if empty a && empty b then 0 else max_int
-  else
-    abs (a.x0 - b.x0) + abs (a.y0 - b.y0) + abs (a.x1 - b.x1) + abs (a.y1 - b.y1)
+(* The [n] greatest of the counts of [items], which come in the order to keep between equal
+   ones. *)
+let greatest n items =
+  List.stable_sort (fun (_, a) (_, b) -> Int.compare b a) items
+  |> List.filteri (fun k _ -> k < n)
+  |> List.map fst
 
-(* The [n] items with the least [cost], those of a same cost in the order of [items].
-   Of a large pack, all the chunks are looked at for each: nothing is allocated. *)
-let least n cost items =
-  let best = Array.make n (-1) and costs = Array.make n max_int in
-  let count = ref 0 in
-  Array.iter
-    (fun i ->
-      let c = cost i in
-      if !count < n || c < costs.(n - 1) then begin
-        let k = ref (min !count (n - 1)) in
-        while !k > 0 && c < costs.(!k - 1) do
-          costs.(!k) <- costs.(!k - 1);
-          best.(!k) <- best.(!k - 1);
-          decr k
-        done;
-        costs.(!k) <- c;
-        best.(!k) <- i;
-        if !count < n then incr count
-      end)
-    items;
-  Array.to_list (Array.sub best 0 !count)
-
-(* Those of [items] whose boxes are the nearest. *)
-let nearest n boxes box items = least n (fun i -> distance boxes.(i) box) items
 let interval first count = Array.init count (fun i -> first + i)
 
 (* The first points of the edges of a geometry chunk, each once, increasing. *)
@@ -219,17 +218,12 @@ let common a b =
 
 (* Those of [candidates] with the most points of [mine]. *)
 let most_common ~points mine candidates =
-  let shared =
-    Array.of_list
-      (List.filter_map
-         (fun i ->
-           let n = common mine (points i) in
-           if n = 0 then None else Some (i, n))
-         candidates)
-  in
-  interval 0 (Array.length shared)
-  |> least max_references (fun k -> -snd shared.(k))
-  |> List.map (fun k -> fst shared.(k))
+  List.filter_map
+    (fun i ->
+      let n = common mine (points i) in
+      if n = 0 then None else Some (i, n))
+    candidates
+  |> greatest max_references
 
 let profile pack k =
   if k < Array.length pack.m.c_profiles then pack.m.c_profiles.(k) else ""
@@ -255,21 +249,51 @@ let group_of first counts i =
   let rec go g = if i < first.(g) + counts.(g) then g else go (g + 1) in
   go 0
 
-let references ~old pack ~old_reader ~reader =
+(* What the tasks share: made once, from the whole of both packs. *)
+type search = {
+  dx : int;
+  dy : int;  (** From the grid of the new pack to that of the old one. *)
+  groups : int option array;  (** The old group of each. *)
+  near_geometry : Box_index.t;
+  near_cells : Box_index.t array;  (** By old group. *)
+  near_pieces : Box_index.t array;
+}
+
+let search ~old pack =
   let m = pack.m and om = old.m in
   let tenths a b = Float.to_int (Float.round ((a -. b) *. 10.)) in
-  let dx = tenths m.c_frame.origin_x om.c_frame.origin_x
-  and dy = tenths m.c_frame.origin_y om.c_frame.origin_y in
-  let groups = Array.init m.c_groups (same_group old pack) in
+  let geometry = ref 0 in
+  let is_geometry i = (meta om i).ck_kind = kind_geometry in
+  for i = 0 to old.chunks - 1 do
+    if is_geometry i then incr geometry
+  done;
+  let geometries = Array.make !geometry 0 and k = ref 0 in
+  for i = 0 to old.chunks - 1 do
+    if is_geometry i then begin
+      geometries.(!k) <- i;
+      incr k
+    end
+  done;
+  let by_group boxes first count =
+    Array.init om.c_groups (fun g ->
+        Box_index.create boxes (interval first.(g) count.(g)))
+  in
+  {
+    dx = tenths m.c_frame.origin_x om.c_frame.origin_x;
+    dy = tenths m.c_frame.origin_y om.c_frame.origin_y;
+    groups = Array.init m.c_groups (same_group old pack);
+    near_geometry = Box_index.create old.geometry geometries;
+    near_cells = by_group old.cells om.c_group_first_cell om.c_group_cells;
+    near_pieces = by_group old.pieces om.c_group_first_piece om.c_group_pieces;
+  }
+
+let references { dx; dy; groups; near_geometry; near_cells; near_pieces } ~old
+    pack ~old_reader ~reader =
+  let m = pack.m and om = old.m in
   let old_points =
     Build.cached 256 (fun i -> ordered (points old old_reader i))
   in
   let points i = shifted dx dy (points pack reader i) in
-  let geometries =
-    interval 0 old.chunks |> Array.to_list
-    |> List.filter (fun i -> (meta om i).ck_kind = kind_geometry)
-    |> Array.of_list
-  in
   (* A chunk that two groups have a copy of counts once. *)
   let distinct l =
     List.fold_left
@@ -286,9 +310,7 @@ let references ~old pack ~old_reader ~reader =
     | None -> None
     | Some g ->
         List.nth_opt
-          (nearest 1 old.pieces
-             (shift dx dy pack.pieces.(p))
-             (interval om.c_group_first_piece.(g) om.c_group_pieces.(g)))
+          (Box_index.nearest near_pieces.(g) 1 (shift dx dy pack.pieces.(p)))
           0
   in
   fun item ->
@@ -307,7 +329,7 @@ let references ~old pack ~old_reader ~reader =
       let l =
         if c.ck_kind = kind_geometry then
           let box = shift dx dy pack.geometry.(item) in
-          nearest 32 old.geometry box geometries
+          Box_index.nearest near_geometry 32 box
           |> distinct
           |> most_common ~points:old_points (ordered (points item))
         else if c.ck_kind = kind_piece then
@@ -336,8 +358,7 @@ let references ~old pack ~old_reader ~reader =
                 | Some c -> c
                 | None -> assert false
               in
-              nearest 8 old.cells box
-                (interval om.c_group_first_cell.(g) om.c_group_cells.(g))
+              Box_index.nearest near_cells.(g) 8 box
               |> most_common
                    ~points:(fun i ->
                      Array.concat
@@ -353,11 +374,12 @@ let references ~old pack ~old_reader ~reader =
 
 (* ---- *)
 
-let write ~old pack ~dir =
+let write ?max_bytes ~old pack ~dir =
+  let search = search ~old pack in
   let class_of item =
     if item >= pack.chunks then 4 else min 3 (max 0 (meta pack.m item).ck_kind)
   in
-  Build.write ~old:(side old) (side pack)
+  Build.write ?max_bytes ~old:(side old) (side pack)
     ~name:
       (Map_format.Patch_set.undated
          ~data:(Filename.basename pack.data)
@@ -366,4 +388,5 @@ let write ~old pack ~dir =
     ~classes:[ "geometry"; "pieces"; "metrics"; "cells"; "index pages" ]
     ~class_of ~once:true
     ~references:(fun ~old:old_reader reader ->
-      references ~old pack ~old_reader ~reader)
+      references search ~old pack ~old_reader ~reader)
+    ()

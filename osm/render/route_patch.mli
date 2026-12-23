@@ -28,7 +28,8 @@ val read_pack : string -> pack
     @raise Failure if an index page differs from its hash.
     @raise Map_format.Container.Format_error *)
 
-val write : old:pack -> pack -> dir:string -> Patch_build.result
-(** Writes the two files in [dir], named as {!Map_format.Patch_set.undated}
-    says.
+val write :
+  ?max_bytes:int -> old:pack -> pack -> dir:string -> Patch_build.result
+(** Writes the index and the patches in [dir], named as
+    {!Map_format.Patch_set.undated} says.
     @raise Failure as {!Patch_build.write}. *)

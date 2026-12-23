@@ -2183,12 +2183,15 @@ let missing_pages t ~labels ~tier q =
   List.filter (fun j -> not t.paging.loaded.(j)) (pages_in t ~labels ~tier q)
 
 let page_of_chunk t i =
-  let r = ref (-1) in
-  Array.iteri
-    (fun j (pg : page) ->
-      if i >= pg.first && i < pg.first + pg.count then r := j)
-    t.paging.pages;
-  if !r < 0 then None else Some !r
+  let pages = t.paging.pages in
+  (* They are in the order of their chunks (check_pages). *)
+  let lo = ref 0 and hi = ref (Array.length pages) in
+  while !lo < !hi do
+    let mid = (!lo + !hi) / 2 in
+    if pages.(mid).first <= i then lo := mid + 1 else hi := mid
+  done;
+  let j = !lo - 1 in
+  if j >= 0 && i < pages.(j).first + pages.(j).count then Some j else None
 
 let search_labels t ~tier q =
   let lt = t.label_tiers.(tier) in

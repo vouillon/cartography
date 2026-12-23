@@ -212,6 +212,10 @@ the two manifests, so these names are never used twice: cache them for ever, del
 when you like. The patches are small only if the new pack was built from the partition of
 the old one (`osmq routing-pack --previous`).
 
+No file of patches is larger than 480 MB (`--max-mb`), for the CDN to cache it: beyond
+that they are cut as the data is, into `NAME.OLD.patches`, `NAME.OLD.001.patches`, ...
+Publish all the parts, before the index (`deploy_map.py` does).
+
 ## Turning the map
 
 Two fingers turn the map as they twist, once they have turned by 12 degrees (so that a
@@ -3201,9 +3205,11 @@ without a network, a region whose files are all there is marked complete.
 `osmq map-patch OLD.map... NEW.map` writes, for each old map, two files beside the new one,
 published as its data files are (`map_format/patch_set.mli`):
 `NAME.OLD.patches`, the patches one after the other, and `NAME.OLD.patchidx`, their index
-(NAME: of the new map's data; OLD: the identity of the old manifest). A patch makes a chunk,
-or an index page, from up to three of the old map (`chunk_patch.mli`: copies and literals,
-deflated). Both sides are taken unpacked (`chunk_unpack.mli`): the bit-packed columns as
+(NAME: of the new map's data; OLD: the identity of the old manifest). Patches of more than
+480 MB are in several files, `NAME.OLD.patches`, `NAME.OLD.001.patches`, ..., as the data
+of a map (`map_format/parts.mli`), each patch whole in one of them; the index says where
+they are cut. A patch makes a chunk, or an index page, from up to three of the old map
+(`chunk_patch.mli`: copies and literals, deflated). Both sides are taken unpacked (`chunk_unpack.mli`): the bit-packed columns as
 bytes, the labels inflated. There is no patch when it would take more than three quarters
 of the chunk, nor for tails, which regions do not hold.
 
@@ -3211,19 +3217,24 @@ The routing cell pack has its own two files, made by the same command from the t
 `.rcells`. As its files keep their names from a build to the next, the patches have both
 identities in theirs: `NAME.NEW.OLD.patches` and `NAME.NEW.OLD.patchidx`. A geometry
 chunk or a cell is made from up to three old ones, those with the most of its edges; a
-separator piece, its metrics and an index page from the one at the same place. A chunk
-shared by two groups of profiles has one patch, found from either. Unpacked
+separator piece, its metrics and an index page from the one at the same place. The old
+chunks to compare are those whose boxes are the nearest, found in a k-d tree
+(`box_index.mli`). A chunk shared by two groups of profiles has one patch, and the index
+says so for its copies. Unpacked
 (`route_unpack.mli`), a cell or a piece gives only the arcs that the hierarchy does not
 imply, and ranks as differences: a vertex added shifts all those after it, and would
 otherwise change every value.
 
 - When the regions are of another version than the server's, of the map or of its routing,
-  the page asks for the index of what changed, once: a 404 means no patches, and everything is as before. It then takes the patches of
+  the page asks for the index of what changed, once: a 404 means no patches, and
+  everything is as before. Of a large index it reads the head (some 250 kB for the routing
+  of the planet), then the blocks of the chunks it lacks. It then takes the patches of
   the missing chunks whose references are all in the store; the bytes shown are those of
-  the requests it will make.
+  the requests it will make, none of which spans two parts.
 - A worker (`patch_worker.ml`), started for the update, fetches the patches by ranges of at
   most 512 kB, reads the references from the store and puts the chunks there, one after the
-  other. What could not be made, for whatever reason, is then fetched whole. If the network
+  other. What could not be made, for whatever reason, is then fetched whole: when a part
+  is missing, the chunks whose patches are in it, no others. If the network
   is lost the update stops, to go on later from what is stored.
 - A chunk made is the published one to the byte, and the store checks its hash as for any
   other: a patch is not trusted. For the labels, which are stored deflated, this asks for
@@ -3342,7 +3353,8 @@ routes equal the native full-graph routes (hybrid) and the online strict routes
 (strict); (g) several regions updated at once, then with a new one downloaded; (h) an
 update through patches: as many bytes as announced, the same pixels and routes offline as
 the new version, the server lost and the browser killed on the way, patches or their index
-missing or damaged, of the map, of the routing or of both (whole chunks instead), then (g)
+missing or damaged, of the map, of the routing or of both (whole chunks instead), patches
+in parts, whole then with one missing, cut short or damaged, then (g)
 with patches, and with `OFFLINE_PAIR="OLD.map NEW.map LON,LAT,ZOOM"`
 (`OFFLINE_PAIR_ROUTING="OLD.rcells NEW.rcells"` for its routing too) the update of a whole
 map, measured; (bench) a cold benchmark path with chunks from the network and from the

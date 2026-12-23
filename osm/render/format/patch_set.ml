@@ -1,27 +1,33 @@
 let magic = "OSMPATCH"
-let version = 1
+let version = 2
 let fixed = 64
 let block_items = 256
 let max_references = 8
 
-(* More than any map needs (France: 5 kB). *)
-let max_head = 1 lsl 24
+(* More than any map needs (the planet: some 300 kB): a client fetches it whole. *)
+let max_head = 1 lsl 22
+
+(* Below 2^30: a position in a part is an [int] of the browser's too (31 bits), which one
+   in the patches as a whole is not. *)
+let max_part = (1 lsl 30) - 1
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 
 type block = {
   offset : int;
   length : int;
-  first_patch : int;
+  first_patch : float;
   bytes : int;
   sum : string;
 }
 
-type patch = { offset : int; length : int; references : int list }
+type patch = { part : int; offset : int; length : int; references : int list }
+type item = Patch of patch | Same_as of int
 
 type t = {
   old_identity : string;
   new_identity : string;
-  patches_length : int;
+  patches_length : float;
+  parts : float array;  (** {!Parts}. *)
   old_runs : (int * int) list;  (** Kind, count. *)
   new_runs : (int * int) list;
   blocks : block array;
@@ -47,6 +53,7 @@ let patches_name ~data ~old_identity = name ~data ~old_identity "patches"
 let old_identity t = t.old_identity
 let new_identity t = t.new_identity
 let patches_length t = t.patches_length
+let parts t = t.parts
 
 let get s ~pos =
   try Bp32.get_uleb_int s ~pos
@@ -78,7 +85,23 @@ let read s =
   then fail "patch index: wrong checksum";
   let pos = ref 0 in
   let get () = get head ~pos in
-  let patches_length = get () in
+  let patches_length, parts =
+    let n = get () in
+    (* A byte each at least. *)
+    if n < 1 || n > length - !pos then fail "patch index: %d parts" n;
+    let stop = ref 0. in
+    let ends =
+      Array.init n (fun _ ->
+          let bytes = get () in
+          if bytes > max_part then fail "patch index: a part of %d bytes" bytes;
+          stop := !stop +. float bytes;
+          !stop)
+    in
+    let parts = Array.sub ends 0 (n - 1) in
+    match Parts.check ~total:!stop parts with
+    | Ok () -> (!stop, parts)
+    | Error e -> fail "patch index: %s" e
+  in
   let runs () =
     let n = get () in
     (* Two bytes each. *)
@@ -93,7 +116,7 @@ let read s =
   ignore (List.fold_left (fun n (_, c) -> sum n c) 0 old_runs : int);
   let count = (items / block_items) + min 1 (items mod block_items) in
   if count > (length - !pos) / 2 then fail "patch index: %d items" items;
-  let offset = ref (fixed + length) and first_patch = ref 0 in
+  let offset = ref (fixed + length) and first_patch = ref 0. in
   let blocks =
     Array.init count (fun _ ->
         let length = get () in
@@ -117,16 +140,18 @@ let read s =
           }
         in
         offset := sum !offset length;
-        first_patch := sum !first_patch bytes;
+        first_patch := !first_patch +. float bytes;
         b)
   in
   if !pos <> length then fail "patch index: %d bytes too many" (length - !pos);
-  if !first_patch <> patches_length then
-    fail "patch index: %d bytes of patches, not %d" !first_patch patches_length;
+  if !first_patch <>. patches_length then
+    fail "patch index: %.0f bytes of patches, not %.0f" !first_patch
+      patches_length;
   {
     old_identity = String.sub s 16 16;
     new_identity = String.sub s 32 16;
     patches_length;
+    parts;
     old_runs;
     new_runs;
     blocks;
@@ -158,41 +183,148 @@ let read_block t k s =
   then fail "patch index: block %d: wrong checksum" k;
   let items = List.fold_left (fun n (_, c) -> n + c) 0 t.new_runs in
   let first = k * block_items in
-  let pos = ref 0 and at = ref b.first_patch and before = ref 0 in
+  let pos = ref 0 and at = ref 0 and before = ref 0 and same = ref 0 in
   let found = ref [] in
   for item = first to min items (first + block_items) - 1 do
-    let length = get s ~pos in
-    if length > 0 then begin
-      let n = get s ~pos in
-      if n < 1 || n > max_references then fail "patch index: %d references" n;
-      let references =
-        List.init n (fun _ ->
-            before := !before + Bp32.unzigzag32 (get s ~pos);
-            !before)
-      in
-      if length > b.first_patch + b.bytes - !at then
-        fail "patch index: block %d: patches too long" k;
-      found := (item, { offset = !at; length; references }) :: !found;
-      at := !at + length
-    end
+    match get s ~pos with
+    | 0 -> ()
+    | 1 ->
+        let i = !same + Bp32.unzigzag32 (get s ~pos) in
+        if i < 0 || i >= item then
+          fail "patch index: item %d the same as %d" item i;
+        same := i + 1;
+        found := (item, Same_as i) :: !found
+    | code ->
+        let length = code - 1 in
+        let n = get s ~pos in
+        if n < 1 || n > max_references then fail "patch index: %d references" n;
+        let references =
+          List.init n (fun _ ->
+              before := !before + Bp32.unzigzag32 (get s ~pos);
+              !before)
+        in
+        if length > b.bytes - !at then
+          fail "patch index: block %d: patches too long" k;
+        let start = b.first_patch +. float !at in
+        if
+          not
+            (Parts.check_span ~total:t.patches_length t.parts ~offset:start
+               ~length)
+        then fail "patch index: the patch of item %d in two parts" item;
+        let part, base = Parts.of_offset t.parts start in
+        let offset = Float.to_int (start -. base) in
+        found := (item, Patch { part; offset; length; references }) :: !found;
+        at := !at + length
   done;
-  if !pos <> String.length s || !at <> b.first_patch + b.bytes then
+  if !pos <> String.length s || !at <> b.bytes then
     fail "patch index: block %d: wrong lengths" k;
   List.rev !found
 
-let to_string ~old_identity ~new_identity ~old_runs ~new_runs patches =
-  let count runs = List.fold_left (fun n (_, c) -> n + c) 0 runs in
+(* ---- Writing ---- *)
+
+type entry =
+  | Nothing
+  | Patched of { length : int; references : int list }
+  | Same of int
+
+type writer = {
+  max_bytes : int;
+  mutable items : int;
+  mutable ends : int list;  (** The lengths of the parts before the last. *)
+  mutable part : int;
+  mutable last : int;  (** The length of the last part. *)
+  heads : Buffer.t;  (** Of the blocks, in the head. *)
+  written : Buffer.t;  (** The blocks. *)
+  (* The block being written. *)
+  block : Buffer.t;
+  mutable some : bool;
+  mutable bytes : int;
+  mutable before : int;
+  mutable same : int;
+}
+
+let writer ?(max_bytes = max_part) () =
+  if max_bytes < 1 || max_bytes > max_part then
+    invalid_arg "Patch_set.writer: max_bytes";
+  {
+    max_bytes;
+    items = 0;
+    ends = [];
+    part = 0;
+    last = 0;
+    heads = Buffer.create 4096;
+    written = Buffer.create 65536;
+    block = Buffer.create 2048;
+    some = false;
+    bytes = 0;
+    before = 0;
+    same = 0;
+  }
+
+let uleb = Bp32.put_uleb_int
+
+let end_block w =
+  if w.some then begin
+    let s = Buffer.contents w.block in
+    uleb w.heads (String.length s);
+    uleb w.heads w.bytes;
+    Buffer.add_string w.heads (String.sub (Digest.string s) 0 4);
+    Buffer.add_string w.written s
+  end
+  else begin
+    uleb w.heads 0;
+    uleb w.heads 0
+  end;
+  Buffer.clear w.block;
+  w.some <- false;
+  w.bytes <- 0;
+  w.before <- 0;
+  w.same <- 0
+
+let add w entry =
+  let b = w.block in
+  (match entry with
+  | Nothing -> uleb b 0
+  | Same i ->
+      if i < 0 || i >= w.items then invalid_arg "Patch_set.add: same";
+      w.some <- true;
+      uleb b 1;
+      uleb b (Bp32.zigzag32 (i - w.same));
+      w.same <- i + 1
+  | Patched { length; references } ->
+      let n = List.length references in
+      if length < 1 || length > w.max_bytes || n < 1 || n > max_references then
+        invalid_arg "Patch_set.add: patch";
+      (* As Parts.plan_cuts. *)
+      if length > w.max_bytes - w.last then begin
+        w.ends <- w.last :: w.ends;
+        w.part <- w.part + 1;
+        w.last <- 0
+      end;
+      w.last <- w.last + length;
+      w.some <- true;
+      w.bytes <- w.bytes + length;
+      uleb b (length + 1);
+      uleb b n;
+      List.iter
+        (fun r ->
+          uleb b (Bp32.zigzag32 (r - w.before));
+          w.before <- r)
+        references);
+  w.items <- w.items + 1;
+  if w.items mod block_items = 0 then end_block w;
+  w.part
+
+let finish w ~old_identity ~new_identity ~old_runs ~new_runs =
   if
     String.length old_identity <> 16
     || String.length new_identity <> 16
-    || count new_runs <> Array.length patches
-  then invalid_arg "Patch_set.to_string";
-  let uleb = Bp32.put_uleb_int in
-  let head = Buffer.create 4096 and blocks = Buffer.create 65536 in
-  uleb head
-    (Array.fold_left
-       (fun n p -> match p with None -> n | Some (length, _) -> n + length)
-       0 patches);
+    || List.fold_left (fun n (_, c) -> n + c) 0 new_runs <> w.items
+  then invalid_arg "Patch_set.finish";
+  if w.items mod block_items <> 0 then end_block w;
+  let head = Buffer.create (4096 + Buffer.length w.heads) in
+  uleb head (w.part + 1);
+  List.iter (uleb head) (List.rev (w.last :: w.ends));
   List.iter
     (fun runs ->
       uleb head (List.length runs);
@@ -202,41 +334,13 @@ let to_string ~old_identity ~new_identity ~old_runs ~new_runs patches =
           uleb head count)
         runs)
     [ new_runs; old_runs ];
-  let items = Array.length patches in
-  for k = 0 to ((items + block_items - 1) / block_items) - 1 do
-    let first = k * block_items in
-    let these = Array.sub patches first (min block_items (items - first)) in
-    if Array.for_all Option.is_none these then begin
-      uleb head 0;
-      uleb head 0
-    end
-    else begin
-      let b = Buffer.create 2048 and before = ref 0 and bytes = ref 0 in
-      Array.iter
-        (function
-          | None -> uleb b 0
-          | Some (length, references) ->
-              let n = List.length references in
-              if length < 1 || n < 1 || n > max_references then
-                invalid_arg "Patch_set.to_string: patch";
-              bytes := !bytes + length;
-              uleb b length;
-              uleb b n;
-              List.iter
-                (fun r ->
-                  uleb b (Bp32.zigzag32 (r - !before));
-                  before := r)
-                references)
-        these;
-      let s = Buffer.contents b in
-      uleb head (String.length s);
-      uleb head !bytes;
-      Buffer.add_string head (String.sub (Digest.string s) 0 4);
-      Buffer.add_string blocks s
-    end
-  done;
+  Buffer.add_buffer head w.heads;
   let head = Buffer.contents head in
-  let b = Buffer.create (fixed + String.length head + Buffer.length blocks) in
+  if String.length head > max_head then
+    invalid_arg "Patch_set.finish: a head too long";
+  let b =
+    Buffer.create (fixed + String.length head + Buffer.length w.written)
+  in
   Buffer.add_string b magic;
   Buffer.add_int32_le b (Int32.of_int version);
   Buffer.add_int32_le b (Int32.of_int (String.length head));
@@ -244,5 +348,5 @@ let to_string ~old_identity ~new_identity ~old_runs ~new_runs patches =
   Buffer.add_string b new_identity;
   Buffer.add_string b (Digest.string (old_identity ^ new_identity ^ head));
   Buffer.add_string b head;
-  Buffer.add_buffer b blocks;
+  Buffer.add_buffer b w.written;
   Buffer.contents b
