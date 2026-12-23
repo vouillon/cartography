@@ -115,6 +115,22 @@ impl OrderConfig {
             ..OrderConfig::default()
         }
     }
+
+    /// The options that shape the order (all but the threads), as text: a
+    /// partition made with others is not reused ([`crate::partition`]).
+    pub fn key(&self) -> String {
+        format!(
+            "leaf {} fraction {} cutter {:?} dirs {} reduce {} balance {} init {} region {}",
+            self.leaf_size,
+            self.source_fraction,
+            self.cutter,
+            self.directions,
+            self.reduce,
+            self.min_balance,
+            self.init_fraction,
+            self.region_size
+        )
+    }
 }
 
 /// An order and the dissection tree that produced it.

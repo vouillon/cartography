@@ -18,7 +18,9 @@ pub mod group;
 pub mod oracle;
 pub mod order;
 pub mod parallel;
+pub mod partition;
 pub mod reduce;
+pub mod reuse;
 pub mod rng;
 pub mod runtime;
 pub mod stats;
@@ -32,7 +34,7 @@ pub use order::{Cutter, NestedDissection, OrderConfig, nested_dissection};
 pub use undirected::SymGraph;
 
 use cch::{Cch, Graph};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Wall-clock times of a build.
 #[derive(Clone, Copy, Debug, Default)]
@@ -47,37 +49,7 @@ pub struct BuildTimes {
 
 /// Orders and contracts `graph`: the whole metric-independent build.
 pub fn build(graph: &Graph, cfg: &OrderConfig) -> (Cch<'static>, BuildTimes) {
-    let t0 = Instant::now();
-    let sym = SymGraph::from_graph(graph);
-    crate::memtrace("sym");
-    let t1 = Instant::now();
-    let nd = nested_dissection(&sym, &graph.lon, &graph.lat, cfg);
-    crate::memtrace("order");
-    // The ordering's temporary parts and cutters are freed by now, in pieces
-    // scattered over the heap: give the pages back before the contraction
-    // allocates its own arrays.
-    trim();
-    crate::memtrace("order trimmed");
-    let t2 = Instant::now();
-    let cch = contract::contract_owned_with_threads(
-        graph,
-        None,
-        None,
-        sym,
-        nd.order,
-        nd.tree,
-        cfg.threads,
-    );
-    crate::memtrace("contract");
-    let t3 = Instant::now();
-    (
-        cch,
-        BuildTimes {
-            symmetrize: t1 - t0,
-            order: t2 - t1,
-            contract: t3 - t2,
-        },
-    )
+    group::build_group(graph, &[], cfg).expect("no attribute asked for")
 }
 
 /// Returns the free memory of the allocator to the system (glibc's

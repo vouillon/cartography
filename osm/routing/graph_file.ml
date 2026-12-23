@@ -1015,3 +1015,21 @@ let write_with_edge_map ?stripe_bytes ~arc_edge_file ~vertices ~edges graph_file
     =
   write_streamed ~stripe_bytes ~graph_file ~arc_edge_file:(Some arc_edge_file)
     ~need_edge_map:true ~vertices ~edges
+
+let write_node_ids file ~vertices =
+  let columns = [ col_pos vertices "vertex"; col_pos vertices "node" ] in
+  Out_channel.with_open_bin file (fun oc ->
+      let next = ref 0 in
+      for c = 0 to PT.chunk_count vertices - 1 do
+        let cols = PT.read_chunk ~columns vertices c in
+        let len = col_length cols.(0) in
+        let vertex = int_view cols.(0) and node = int_view cols.(1) in
+        let buf = Bytes.create (8 * len) in
+        for i = 0 to len - 1 do
+          if S.Int.get vertex i <> !next then
+            invalid_arg "Graph_file.write_node_ids: vertices not dense";
+          incr next;
+          Bytes.set_int64_le buf (8 * i) (Int64.of_int (S.Int.get node i))
+        done;
+        Out_channel.output_bytes oc buf
+      done)

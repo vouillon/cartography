@@ -6,6 +6,7 @@
 //! manifest (`NAME.rcells`) and optional spatial index pages
 //! (`NAME.rcellsidx`, `OSMRCPAG`), all content-hashed with `SHA-256/128`.
 
+use crate::partition::tree_cells;
 use cch::bp32::{self, zigzag32};
 use cch::cells::{
     CELL_MAGIC, CHUNK_CELL, CHUNK_GEOM, CHUNK_PIECE, CHUNK_PIECE_METRIC, E_BWD, E_FWD,
@@ -87,6 +88,89 @@ pub fn choose_cells_by(tree: &SeparatorTree, fits: impl Fn(u32, u32) -> bool) ->
     out
 }
 
+/// Kept cells may grow to this many times the size limit...
+const KEEP_UP_TO: f64 = 1.25;
+/// ... and are merged with a neighbour or with the separator above them
+/// when the whole is at most this share of it. Between the two, a cell stays
+/// as it is: near the limit, an edit would otherwise split a cell and the
+/// next one merge it again.
+const MERGE_UP_TO: f64 = 0.75;
+
+/// Cells as [`choose_cells_by`], keeping those of `kept` (ascending rank
+/// ranges made of whole sibling subtrees, the cells of the previous build):
+/// `fits(b, e, s)`: the range is within `s` times the size limit. The parts
+/// without a kept cell are cut as [`choose_cells_by`] does.
+pub fn choose_cells_keeping(
+    tree: &SeparatorTree,
+    kept: &[(u32, u32)],
+    fits: impl Fn(u32, u32, f64) -> bool,
+) -> Vec<(u32, u32)> {
+    let k = tree.len();
+    if kept.is_empty() || k == 0 {
+        return choose_cells_by(tree, |b, e| fits(b, e, 1.0));
+    }
+    let of = tree_cells(tree, kept);
+    // Whether a subtree has a kept cell below it.
+    let mut above = vec![false; k];
+    let mut children: Vec<Vec<u32>> = vec![Vec::new(); k];
+    for i in (1..k).rev() {
+        let p = tree.parent[i] as usize;
+        above[p] |= above[i] || (of[i] != INVALID && of[p] == INVALID);
+        children[p].push(i as u32);
+    }
+    let range = |i: u32| (tree.begin[i as usize], tree.end[i as usize]);
+    let keeps = |i: u32| {
+        let c = of[i as usize];
+        c != INVALID && fits(kept[c as usize].0, kept[c as usize].1, KEEP_UP_TO)
+    };
+    let small = |i: u32| {
+        let (b, e) = range(i);
+        let limit = if above[i as usize] { MERGE_UP_TO } else { 1.0 };
+        keeps(i) || children[i as usize].is_empty() || fits(b, e, limit)
+    };
+    if small(0) {
+        return vec![range(0)];
+    }
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut stack = vec![0u32];
+    while let Some(i) = stack.pop() {
+        // The small children: the ranks and the kept cell of each, those of
+        // one kept cell together.
+        let mut parts: Vec<(u32, u32, u32)> = Vec::new();
+        // `children` were pushed last first.
+        for &c in children[i as usize].iter().rev() {
+            let (b, e) = range(c);
+            if !small(c) {
+                stack.push(c);
+                continue;
+            }
+            let cell = if keeps(c) { of[c as usize] } else { INVALID };
+            match parts.last_mut() {
+                Some(p) if cell != INVALID && p.2 == cell => p.1 = e,
+                _ => parts.push((b, e, cell)),
+            }
+        }
+        // Neighbours are joined while they fit.
+        let mut run: Option<(u32, u32, bool)> = None;
+        for (b, e, cell) in parts {
+            let is_kept = cell != INVALID;
+            if let Some((rb, re, run_kept)) = run {
+                let any = run_kept || is_kept;
+                if re == b && fits(rb, e, if any { MERGE_UP_TO } else { 1.0 }) {
+                    run = Some((rb, e, any));
+                    continue;
+                }
+                out.push((rb, re));
+            }
+            run = Some((b, e, is_kept));
+        }
+        out.extend(run.map(|r| (r.0, r.1)));
+    }
+    out.retain(|r| r.0 < r.1);
+    out.sort_unstable();
+    out
+}
+
 /// Figures of the cut of one group, for the reports.
 #[derive(Clone, Debug, Default)]
 pub struct GroupStats {
@@ -112,6 +196,8 @@ pub struct GroupStats {
     pub piece_metric_bytes: usize,
     /// Cell boxes.
     pub boxes: usize,
+    /// The rank range of each cell.
+    pub cell_ranks: Vec<(u32, u32)>,
     /// Per cell: vertices, boundary vertices, arcs, cell bytes, bytes with its
     /// geometry chunks.
     pub per_cell: Vec<[usize; 5]>,
@@ -726,6 +812,17 @@ impl Default for CutOptions {
     }
 }
 
+impl CutOptions {
+    /// The options that shape the cells, as text: the cells of a partition
+    /// made with others are not kept ([`crate::partition`]).
+    pub fn key(&self) -> String {
+        format!(
+            "vertices {} bytes {} cells {} {:?}",
+            self.max_vertices, self.max_bytes, self.cells, self.estimate
+        )
+    }
+}
+
 /// Splits a monolithic pack into cells of at most `max_cell` vertices per
 /// group.
 pub fn split(pack: &Pack, max_cell: u32) -> CellPack {
@@ -989,6 +1086,17 @@ pub fn split_into<W: Write>(
     opt: &CutOptions,
     out: &mut W,
 ) -> std::io::Result<(Vec<u8>, Vec<u8>, CellStats)> {
+    split_into_keeping(pack, opt, &[], out)
+}
+
+/// [`split_into`], keeping the cells `kept` of each group where their sizes
+/// allow ([`choose_cells_keeping`]; a group past the end: none).
+pub fn split_into_keeping<W: Write>(
+    pack: &Pack,
+    opt: &CutOptions,
+    kept: &[Vec<(u32, u32)>],
+    out: &mut W,
+) -> std::io::Result<(Vec<u8>, Vec<u8>, CellStats)> {
     let ng = pack.group_count();
     let nk = pack.metric_count();
     let ne = pack.edge_count();
@@ -1078,9 +1186,11 @@ pub fn split_into<W: Write>(
             } else {
                 opt.max_bytes.max(total / u64::from(opt.cells))
             };
-            let cells = choose_cells_by(&cch.tree, |b, e| {
-                e - b <= opt.max_vertices.max(1)
-                    && prefix[e as usize] - prefix[b as usize] <= max_bytes
+            let kept = kept.get(g).map_or(&[][..], |k| k);
+            let cells = choose_cells_keeping(&cch.tree, kept, |b, e, s| {
+                let scaled = |x: u64| (x as f64 * s) as u64;
+                (e - b) as u64 <= scaled(opt.max_vertices.max(1) as u64)
+                    && prefix[e as usize] - prefix[b as usize] <= scaled(max_bytes)
             });
             cut(cch, cells, opt.piece_max_arcs)
         })
@@ -1445,6 +1555,7 @@ pub fn split_into<W: Write>(
             t_nodes: cutg.pieces.iter().map(|p| p.ranks.len()).sum(),
             t_arcs: cutg.pieces.iter().map(|p| p.head.len()).sum(),
             boxes: (box_first[first_cell[g] + nm_g] - box_first[first_cell[g]]) as usize,
+            cell_ranks: cutg.cells.clone(),
             ..Default::default()
         };
 
@@ -1894,10 +2005,7 @@ pub fn split_into<W: Write>(
 /// Computes greedy chunk-aligned cut points `[B_1, B_2, ...]` from a loaded
 /// cell-pack manifest (with all index pages already loaded) so that every part
 /// is at most `max_bytes` bytes and no chunk crosses a cut point.
-pub fn plan_chunk_cuts(
-    mf: &cch::cells::Manifest,
-    max_bytes: u64,
-) -> Result<Vec<u64>, String> {
+pub fn plan_chunk_cuts(mf: &cch::cells::Manifest, max_bytes: u64) -> Result<Vec<u64>, String> {
     if max_bytes == 0 {
         return Err(String::from("max_bytes must be positive"));
     }
@@ -1928,7 +2036,9 @@ pub fn plan_chunk_cuts(
             return Err(format!("overlapping chunk at {o}"));
         }
         if len as u64 > max_bytes {
-            return Err(format!("chunk of {len} bytes exceeds max_bytes {max_bytes}"));
+            return Err(format!(
+                "chunk of {len} bytes exceeds max_bytes {max_bytes}"
+            ));
         }
         if end - part_start > max_bytes {
             let cut = if o - part_start <= max_bytes {

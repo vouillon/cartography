@@ -2876,6 +2876,29 @@ through `FILE.routing.tmp.*` next to it), so that a country's pack (gigabytes) d
 sit in memory; `--reuse` takes `routing/vertices` and `routing/edges` as `osmq
 routing-graph` left them instead of extracting the graph again.
 
+**Updating a pack.** Each build cuts the graph afresh, and a few new roads are enough to
+move cells and separators elsewhere. To keep two successive packs alike where the roads
+are the same, write the partition of a build and give it to the next one:
+
+```sh
+$OSMQ routing-pack NEW.db --map NEW.map --out NEW.routing --cells \
+  --previous OLD.partition --partition-out NEW.partition
+```
+
+(the first time without `--previous`). The partition file holds the separator tree, the
+order of the vertices, by OSM node id, and the cells of each profile group; about a tenth
+of the size of `.rchunks`, it stays with the builds and is not published
+(`routing-rs/cch-build/src/partition.rs`). The vertices of both graphs keep their place,
+the new ones are fitted in, and the parts whose separators have grown too much are cut
+again (`routing-rs/cch-build/src/reuse.rs`); a cell is split when it exceeds the target
+size by a quarter, and merged with a neighbour when both take less than three quarters of
+it. The build prints what it kept. A damaged file, or the one of another map, is an error.
+A group that the file does not have, or made with other options, is cut afresh with a
+message; other cell options cut the cells afresh and keep the tree. Without `--previous`
+the pack is the same as before, to the byte. Pass the same `--map` frame (origin) as the
+old build, or all shapes move. Measurements: `bench/m10-france.md`, "Routing: reusing
+the partition".
+
 URL parameters: `routing=` (the routing pack; by default the file next to the map pack
 with the extension `.routing`, when it exists; `routing=0` gives the plain viewer),
 `wasm=` (default `data/routing.wasm`), `profile=car|bicycle|foot`,

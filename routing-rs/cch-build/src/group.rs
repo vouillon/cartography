@@ -3,10 +3,13 @@
 //! the vertices of those arcs, and vertex and arc ids kept those of the
 //! whole graph ([`cch::topology`]).
 
-use crate::{BuildTimes, OrderConfig, build};
+use crate::partition::GroupPartition;
+use crate::reuse::{Limits, Stats, reuse, separator_sizes};
+use crate::{BuildTimes, NestedDissection, OrderConfig, SymGraph, nested_dissection};
 use cch::topology::DIR_NONE;
 use cch::{Cch, Graph, INF, INVALID};
 use std::borrow::Cow;
+use std::time::Instant;
 
 /// Arcs open to some of the named attributes (weight not [`INF`]).
 pub fn open_arcs(g: &Graph, names: &[&str]) -> Result<Vec<bool>, String> {
@@ -112,42 +115,111 @@ pub fn build_group(
     names: &[&str],
     cfg: &OrderConfig,
 ) -> Result<(Cch<'static>, BuildTimes), String> {
-    if names.is_empty() {
-        return Ok(build(g, cfg));
+    let fresh = |sym: &SymGraph, lon: &[i32], lat: &[i32], _: Option<&[u32]>| {
+        Ok((nested_dissection(sym, lon, lat, cfg), ()))
+    };
+    build_group_with(g, names, cfg, fresh).map(|(cch, times, ())| (cch, times))
+}
+
+/// [`build_group`] and the partition it leaves for the next build: `nodes`
+/// is the OSM node id of each vertex of `g`, `previous` the partition of the
+/// group in the previous build, if it can be used ([`crate::reuse`]). With
+/// it, also says what was reused.
+pub fn build_group_reusing(
+    g: &Graph,
+    names: &[&str],
+    cfg: &OrderConfig,
+    nodes: &[u64],
+    previous: Option<&GroupPartition>,
+) -> Result<(Cch<'static>, BuildTimes, GroupPartition, Option<Stats>), String> {
+    let order = |sym: &SymGraph, lon: &[i32], lat: &[i32], vertex: Option<&[u32]>| {
+        let ids: Vec<u64> = match vertex {
+            None => nodes.to_vec(),
+            Some(v) => v.iter().map(|&u| nodes[u as usize]).collect(),
+        };
+        let (nd, base, cells, cut_options, stats) = match previous {
+            Some(prev) => {
+                let r = reuse(sym, &ids, lon, lat, prev, cfg, &Limits::default())?;
+                let cut = prev.cut_options.clone();
+                (r.nd, r.base, r.cells, cut, Some(r.stats))
+            }
+            None => {
+                let nd = nested_dissection(sym, lon, lat, cfg);
+                let base = separator_sizes(sym, &nd);
+                (nd, base, Vec::new(), String::new(), None)
+            }
+        };
+        let partition = GroupPartition {
+            profiles: names.join(","),
+            order_options: cfg.key(),
+            nodes: nd.order.iter().map(|&u| ids[u as usize]).collect(),
+            tree: nd.tree.clone(),
+            base,
+            cut_options,
+            cells,
+        };
+        Ok((nd, (partition, stats)))
+    };
+    build_group_with(g, names, cfg, order).map(|(cch, times, (p, s))| (cch, times, p, s))
+}
+
+/// Builds a topology with the order `order` gives for its undirected graph,
+/// the coordinates and the ids (`None`: all) of its vertices.
+fn build_group_with<T>(
+    g: &Graph,
+    names: &[&str],
+    cfg: &OrderConfig,
+    order: impl FnOnce(
+        &SymGraph,
+        &[i32],
+        &[i32],
+        Option<&[u32]>,
+    ) -> Result<(NestedDissection, T), String>,
+) -> Result<(Cch<'static>, BuildTimes, T), String> {
+    let mut keep = if names.is_empty() {
+        None
+    } else {
+        Some(open_arcs(g, names)?)
+    };
+    if keep.as_ref().is_some_and(|k| k.iter().all(|&k| k)) {
+        keep = None;
     }
-    let keep = open_arcs(g, names)?;
-    if keep.iter().all(|&k| k) {
-        drop(keep);
-        return Ok(build(g, cfg));
-    }
-    let t0 = std::time::Instant::now();
-    let (sym, vertex, lon, lat) = crate::SymGraph::from_graph_filtered(g, &keep);
+    let t0 = Instant::now();
+    let (sym, vertex, lon, lat) = match &keep {
+        None => (SymGraph::from_graph(g), None, Vec::new(), Vec::new()),
+        Some(keep) => {
+            let (sym, vertex, lon, lat) = SymGraph::from_graph_filtered(g, keep);
+            (sym, Some(vertex), lon, lat)
+        }
+    };
     crate::memtrace("sym");
-    let t1 = std::time::Instant::now();
-    let nd = crate::nested_dissection(&sym, &lon, &lat, cfg);
-    drop(lon);
-    drop(lat);
+    let t1 = Instant::now();
+    let (nd, rest) = match &vertex {
+        None => order(&sym, &g.lon, &g.lat, None)?,
+        Some(v) => order(&sym, &lon, &lat, Some(v))?,
+    };
+    drop((lon, lat));
     crate::memtrace("order");
+    // The ordering's temporary parts and cutters are freed by now, in pieces
+    // scattered over the heap: give the pages back before the contraction
+    // allocates its own arrays.
     crate::trim();
     crate::memtrace("order trimmed");
-    let t2 = std::time::Instant::now();
+    let t2 = Instant::now();
     let cch = crate::contract::contract_owned_with_threads(
         g,
-        Some(&keep),
-        Some(&vertex),
+        keep.as_deref(),
+        vertex.as_deref(),
         sym,
         nd.order,
         nd.tree,
         cfg.threads,
     );
     crate::memtrace("contract");
-    let t3 = std::time::Instant::now();
-    Ok((
-        cch,
-        BuildTimes {
-            symmetrize: t1 - t0,
-            order: t2 - t1,
-            contract: t3 - t2,
-        },
-    ))
+    let times = BuildTimes {
+        symmetrize: t1 - t0,
+        order: t2 - t1,
+        contract: t2.elapsed(),
+    };
+    Ok((cch, times, rest))
 }

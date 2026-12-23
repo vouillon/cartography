@@ -11546,3 +11546,56 @@ to the pixel, on a map with the new one.
 
 The format is unchanged (manifest version 14). The first update to a map built this way
 fetches everything once more. France was not built.
+
+## Routing: reusing the partition (December 23, 2026)
+
+`osmq routing-pack --partition-out FILE --previous OLD` (`web/README.md`, "Updating a
+pack") starts from the separator tree, the order and the cells of the previous build.
+Measured on eight extracts of Luxembourg, from January 1, 2025 to December 22, 2026, each
+pack built from the partition of the one before, and compared with a fresh order of the
+same graph, for the groups car / bicycle and foot. *Search space*: arcs relaxed by a
+query, upward from both ends. *Patch*: compressed difference (zstd, from the old chunk of
+the same cell, references made relative), % of the new pack: what a format with patches
+would fetch, not what the client fetches today.
+
+| Extract | vertices new | gone | raised | ordered again | arcs, % | search space, mean, % | max, % | `.rchunks`, % | patch, % | patch, fresh orders, % |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-01-01 | 3,753 / 10,052 | 1,599 / 2,758 | 29 / 757 | 157 / 81,798 | +1.0 / +0.7 | -1.9 / -0.9 | +0.5 / -9.3 | +0.8 | 32.3 | 50.8 |
+| 2026-10-01 | 2,379 / 5,779 | 896 / 2,022 | 42 / 377 | 2,059 / 64,554 | +2.0 / +1.5 | +1.6 / -1.3 | +5.7 / -12.9 | -1.6 | 29.9 | 44.6 |
+| 2026-11-01 | 335 / 612 | 84 / 205 | 4 / 57 | 208 / 586 | +2.0 / +1.8 | +1.7 / -1.1 | +5.7 / -12.9 | -1.7 | 4.6 | 11.6 |
+| 2026-12-01 | 220 / 543 | 136 / 502 | 0 / 35 | 0 / 55 | +2.2 / +2.0 | +3.2 / -1.1 | +5.7 / -12.9 | -1.6 | 4.7 | 12.9 |
+| 2026-12-16 | 275 / 620 | 203 / 669 | 3 / 83 | 0 / 542 | +2.2 / +2.0 | +3.2 / -0.3 | +5.7 / +5.5 | +0.3 | 4.5 | 39.1 |
+| 2026-12-19 | 57 / 79 | 6 / 12 | 1 / 1 | 0 / 0 | +2.3 / +2.0 | +3.3 / -0.3 | +5.7 / +5.5 | +0.3 | 0.7 | 3.3 |
+| 2026-12-22 | 53 / 118 | 20 / 45 | 1 / 4 | 0 / 190 | +2.3 / +2.1 | +3.2 / -0.2 | +5.7 / +5.5 | +0.3 | 1.1 | 2.2 |
+
+From January 2025 to December 22, 2026 in one step: arcs +2.1 / +1.6%, mean search space
++1.2 / 0.0%, `.rchunks` +0.2%: many steps cost little more than one. The metrics of the
+separator vertices stay within 5% of the fresh ones, and all cells were kept from
+November on (26 / 78; 26 / 53 in October, 26 / 40 in January).
+
+**Ageing.** A fresh order is not a fixed reference: its own mean moved from 6,839 to 7,622
+arcs over the two years for bicycle and foot, and its largest fell by 15% in
+December, while the reused one hardly moved. Going back and forth over the
+eight extracts, 63 steps, the mean search space stayed within 3.3 / 1.5% of the fresh one,
+rising ever less (by quarters -0.8, -0.3, +0.1, +0.2% for bicycle and foot). What reuse does not find is a better cut of the whole
+map: the fresh order of December 2026, taken back step by step to January 2025, is 19% above
+the fresh one of that date for bicycle and foot; and one step from January to
+December 2026, from a fresh order, gave +6.2% for car. Without freeing the components that
+new roads join, the search space doubled in two years; without ordering degraded subtrees
+again it was +4 / +14%. A new order from time to time (without `--previous`) sets all this
+right, at the price of one update that is nearly a full download.
+
+**Limits.** A subtree is ordered again when its separator exceeds the size it had when
+computed by 5% and two vertices. With 10% instead of 5%, half as many vertices are ordered
+again a step, and the largest excess in the 63 steps is 1.8 instead of 1.5%; with 3%, or
+one vertex instead of two, large parts are ordered again at an unlucky moment (+19%).
+
+**Check.** For each of the seven packs and the one-step one, 10,000 queries (2,500 a
+metric) on the fresh pack, the reused one and its cells: status and cost equal in all; 46
+to 84 have another path of equal cost. Packs built with 1, 2, 4 and 8 threads are the same
+to the byte, as are those without `--previous` and those of the tools before the change.
+
+**Build time** (`routing-pack --cells`, December 22, 4 threads, builds alternating, mean of
+the last five of seven rounds): 1.19 s before, 1.20 s fresh, 1.24 s with the partition
+written, 0.93 s reused (orders: 304, 309, 315 and 57 ms). The partition file is 0.89 MB,
+for 9.57 MB of `.rchunks`. France was not built.

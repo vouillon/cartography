@@ -43,19 +43,32 @@ let cch_binary given =
 
 let read_file f = In_channel.with_open_bin f In_channel.input_all
 
-(* [cch build GRAPH OUT --open P,.. --threads T]: one topology. *)
-let run_cch binary ~threads ~graph ~open_ out =
+(* The partition of one topology, written by [cch build] next to it and read by
+   [cch cells], which gathers them all in the file of [--partition-out]. *)
+let group_partition cch_file = cch_file ^ ".partition"
+
+(* [cch build GRAPH OUT --open P,.. --threads T]: one topology. [nodes]: the file of the
+   vertices' OSM node ids, when a partition is written. *)
+let run_cch binary ~nodes ~previous ~threads ~graph ~open_ out =
+  let partition =
+    match nodes with
+    | None -> []
+    | Some nodes -> (
+        [ "--nodes"; nodes; "--partition-out"; group_partition out ]
+        @ match previous with None -> [] | Some f -> [ "--previous"; f ])
+  in
   let cmd =
     Filename.quote_command binary
-      [
-        "build";
-        graph;
-        out;
-        "--open";
-        String.concat "," open_;
-        "--threads";
-        string_of_int threads;
-      ]
+      ([
+         "build";
+         graph;
+         out;
+         "--open";
+         String.concat "," open_;
+         "--threads";
+         string_of_int threads;
+       ]
+      @ partition)
   in
   Printf.printf "running %s\n%!" cmd;
   match Unix.system cmd with
@@ -90,21 +103,32 @@ let frame_of db map =
       | None -> failwith "no filled area to frame the pack: pass --map PACK")
 
 (* The cell pack (format 6) of the pack, by the Rust tool; [kib]: the cells' target
-   size (0: the tool's default). *)
-let run_cells binary pack ~kib =
+   size (0: the tool's default); [partition]: the partitions of the groups and the file
+   to gather them in. *)
+let run_cells binary pack ~kib ~partition =
   let prefix = Filename.remove_extension pack in
   let size =
     if kib > 0 then
       [ "--max-bytes"; string_of_int (kib * 1024); "--cells"; "0" ]
     else []
   in
-  let cmd = Filename.quote_command binary ([ "cells"; pack; prefix ] @ size) in
+  let partition =
+    match partition with
+    | None -> []
+    | Some (parts, out) ->
+        List.concat_map (fun p -> [ "--partition"; p ]) parts
+        @ [ "--partition-out"; out ]
+  in
+  let cmd =
+    Filename.quote_command binary ([ "cells"; pack; prefix ] @ size @ partition)
+  in
   Printf.printf "running %s\n%!" cmd;
   match Unix.system cmd with
   | Unix.WEXITED 0 -> ()
   | _ -> failwith (Printf.sprintf "%s failed" cmd)
 
-let routing_pack memory domains dir out map cch cells groups reuse =
+let routing_pack memory domains dir out map cch cells groups reuse partition_out
+    previous =
   Option.iter Config.set_domains domains;
   Option.iter
     (fun m ->
@@ -116,6 +140,16 @@ let routing_pack memory domains dir out map cch cells groups reuse =
     memory;
   guard (fun () ->
       let open Osm_routing in
+      if partition_out <> None && cells = None then
+        failwith "--partition-out needs --cells: the cells are part of it";
+      if previous <> None && partition_out = None then
+        failwith
+          "--previous needs --partition-out: the partition of this build is \
+           the one the next build reads";
+      (match previous with
+      | Some f when not (Sys.file_exists f) ->
+          failwith ("--previous " ^ f ^ ": no such file")
+      | _ -> ());
       let db = Db.open_ dir in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
       let vertices, edges =
@@ -130,10 +164,24 @@ let routing_pack memory domains dir out map cch cells groups reuse =
           (r.vertices, r.edges)
       in
       let frame = frame_of db map in
+      let tmp = out ^ ".tmp" in
+      let nodes = Option.map (fun _ -> tmp ^ ".nodes") partition_out in
+      let partitions = ref [] and lock = Mutex.create () in
+      let build_cch ~threads ~graph ~open_ file =
+        if nodes <> None then
+          Mutex.protect lock (fun () ->
+              partitions := group_partition file :: !partitions);
+        run_cch (cch_binary cch) ~nodes ~previous ~threads ~graph ~open_ file
+      in
+      Fun.protect ~finally:(fun () ->
+          List.iter
+            (fun f -> try Sys.remove f with Sys_error _ -> ())
+            (Option.to_list nodes @ !partitions))
+      @@ fun () ->
+      Option.iter (fun f -> Graph_file.write_node_ids f ~vertices) nodes;
       let s, sizes =
-        Routing_pack.write ~frame ~groups
-          ~cch:(run_cch (cch_binary cch))
-          ~vertices ~edges ~tmp:(out ^ ".tmp") out
+        Routing_pack.write ~frame ~groups ~cch:build_cch ~vertices ~edges ~tmp
+          out
       in
       Printf.printf "wrote %s: %d bytes, %.2f s CPU (osmq), %.2f s wall\n" out
         sizes.file_bytes
@@ -162,7 +210,14 @@ let routing_pack memory domains dir out map cch cells groups reuse =
         | Some f -> "from " ^ f
         | None -> "computed from the geometry tables");
       Gc.full_major ();
-      Option.iter (fun kib -> run_cells (cch_binary cch) out ~kib) cells)
+      let partition =
+        Option.map
+          (fun f -> (List.sort String.compare !partitions, f))
+          partition_out
+      in
+      Option.iter
+        (fun kib -> run_cells (cch_binary cch) out ~kib ~partition)
+        cells)
 
 let routing_pack_cmd =
   let out =
@@ -240,6 +295,29 @@ let routing_pack_cmd =
              database (from $(b,routing-graph)) instead of extracting the \
              graph again.")
   in
+  let partition_out =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "partition-out" ] ~docv:"FILE.partition"
+          ~doc:
+            "Also write the partition of the graph (per profile group: the \
+             separator tree, the order of the vertices by OSM node id, the \
+             cells), for the $(b,--previous) of the next build. A build file, \
+             not to be published. Needs $(b,--cells).")
+  in
+  let previous =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "previous" ] ~docv:"FILE.partition"
+          ~doc:
+            "Cut the graph as the build that wrote this file did, so that the \
+             two packs differ only where the roads changed; the parts whose \
+             separators have grown too much are cut again. A group or options \
+             the file does not have are cut afresh, with a message. Without \
+             it, the whole graph is cut afresh. Needs $(b,--partition-out).")
+  in
   Cmd.v
     (Cmd.info "routing-pack"
        ~doc:
@@ -251,6 +329,6 @@ let routing_pack_cmd =
           pack is written as it is built (streamed).")
     Term.(
       const routing_pack $ memory $ domains $ db_arg $ out $ map_pack $ cch
-      $ cells $ groups $ reuse)
+      $ cells $ groups $ reuse $ partition_out $ previous)
 
 let cmds = [ routing_pack_cmd ]

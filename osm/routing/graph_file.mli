@@ -49,6 +49,12 @@ val write_with_edge_map :
     memory via vertex-striped out-of-core CSR construction when above the memory
     budget. *)
 
+val write_node_ids : string -> vertices:Table.t -> unit
+(** [write_node_ids file ~vertices] writes the OSM node id of each vertex, in
+    vertex order, as little-endian 64-bit integers: what [cch build --nodes]
+    reads to recognise the vertices of the previous build
+    ([routing-rs/cch-build/src/partition.rs]). *)
+
 (** {1 In memory} *)
 
 type t = {

@@ -259,6 +259,21 @@ let check_export ~name (reference : Ref.graph) ~vertices ~edges =
       let node =
         Array.of_list (List.map (fun (_, n, _, _) -> n) expected.vertices)
       in
+      let ids_file = Filename.temp_file "test_routing" ".nodes" in
+      Fun.protect
+        ~finally:(fun () -> Sys.remove ids_file)
+        (fun () ->
+          Graph_file.write_node_ids ids_file ~vertices;
+          let ids = In_channel.with_open_bin ids_file In_channel.input_all in
+          if
+            String.length ids <> 8 * Array.length node
+            || not
+                 (Array.for_all Fun.id
+                    (Array.mapi
+                       (fun i n ->
+                         Int64.to_int (String.get_int64_le ids (8 * i)) = n)
+                       node))
+          then failwith (name ^ ": write_node_ids"));
       let first_out = get "first_out" and head = get "head" in
       let metrics =
         List.map (fun (p : Profile.t) -> get ("edge:" ^ p.name)) Profile.all

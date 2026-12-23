@@ -3,10 +3,17 @@
 //! ```text
 //! cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K]
 //!           [--reduce 0|1] [--balance B] [--init F] [--threads T] [--fraction F]
+//!           [--nodes IDS --partition-out P [--previous F]]
 //!     order (FlowCutter on the reduced graph by default; --legacy 1: the M7
 //!     inertial flow) + contract, write the topology, print stats; with
 //!     --open, the topology of the arcs open to one of those profiles (a
-//!     profile group), on the vertices of those arcs only
+//!     profile group), on the vertices of those arcs only; with
+//!     --partition-out, also the partition of the group (`cch_build::partition`),
+//!     named by the OSM node ids of the vertices of GRAPH (IDS: 64-bit
+//!     little-endian integers); with --previous, ordered as the partition file
+//!     F of the previous build did where the graph still allows it
+//!     (`cch_build::reuse`), afresh if F has no such group or was made with
+//!     other options (it says so)
 //! cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]
 //!     customisation timings (T > 1: parallel over separator subtrees)
 //! cch filter GRAPH P1,P2 OUT.graph
@@ -18,7 +25,11 @@
 //!     `car;bicycle,foot,length`)
 //! cch cells PACK.routing OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]
 //!         [--share-min B] [--estimate format5|phase1] [--est-* X]
-//!     the pack in cells (OUT.rcells, OUT.rchunks), cells of at most N vertices
+//!         [--partition P]... [--partition-out F]
+//!     the pack in cells (OUT.rcells, OUT.rchunks), cells of at most N vertices;
+//!     --partition: what `cch build --partition-out` wrote for each group, with
+//!     the cells of the previous build to keep; --partition-out: all of them in
+//!     one file with the cells, for the --previous of the next build
 //! cch cell-split PREFIX OUT [--max-mb 480] [--max-bytes B]
 //!     splits PREFIX.rchunks at chunk boundaries into OUT.rchunks, OUT.001.rchunks, ...
 //!     of at most --max-mb MiB, recording `chunk_parts` in OUT.rcells without rewriting
@@ -49,6 +60,7 @@
 
 use cch_build::cch::{Cch, Graph, INF, INVALID, Metric, Query};
 use cch_build::dijkstra::Dijkstra;
+use cch_build::partition::Partition;
 use cch_build::rng::Rng;
 use cch_build::stats::cch_stats;
 use cch_build::{Cutter, OrderConfig};
@@ -63,7 +75,7 @@ fn die(msg: &str) -> ! {
 
 fn usage() -> ! {
     die(
-        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T] [--region-size N]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X]\n       cch cell-split PREFIX OUT [--max-mb 480] [--max-bytes B]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
+        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T] [--region-size N] [--nodes IDS --partition-out P [--previous F]]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X] [--partition P]... [--partition-out F]\n       cch cell-split PREFIX OUT [--max-mb 480] [--max-bytes B]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
     )
 }
 
@@ -86,6 +98,14 @@ fn opts(args: &[String]) -> Vec<(String, String)> {
             None => usage(),
         })
         .collect()
+}
+
+/// The last value given to an option.
+fn text<'o>(o: &'o [(String, String)], k: &str) -> Option<&'o str> {
+    o.iter()
+        .rev()
+        .find(|(n, _)| n == k)
+        .map(|(_, v)| v.as_str())
 }
 
 fn num<T: std::str::FromStr>(o: &[(String, String)], k: &str, default: T) -> T {
@@ -142,6 +162,91 @@ fn map(path: &str) -> cch_build::Mapped {
     cch_build::Mapped::open(path).unwrap_or_else(|e| die(&format!("{path}: {e}")))
 }
 
+fn read_partition(path: &str) -> Partition {
+    Partition::from_bytes(&read(path)).unwrap_or_else(|e| die(&format!("{path}: {e}")))
+}
+
+/// The OSM node ids of the `n` vertices of a graph (`cch build --nodes`).
+fn read_nodes(path: &str, n: usize) -> Vec<u64> {
+    let bytes = map(path);
+    if bytes.len() != 8 * n {
+        die(&format!(
+            "{path}: {} bytes, not the 64-bit ids of the {n} vertices of the graph",
+            bytes.len()
+        ));
+    }
+    let ids: Vec<u64> = bytes
+        .chunks_exact(8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|w| w[0] == w[1]) {
+        die(&format!("{path}: a node id twice"));
+    }
+    ids
+}
+
+/// Writes the partition of a topology and says what it reuses of `previous`.
+fn build_with_partition(
+    g: &Graph,
+    open: &[&str],
+    cfg: &OrderConfig,
+    o: &[(String, String)],
+    out: &str,
+) -> (Cch<'static>, cch_build::BuildTimes) {
+    let nodes = text(o, "nodes").unwrap_or_else(|| die("--partition-out needs --nodes"));
+    let nodes = read_nodes(nodes, g.node_count());
+    let previous = text(o, "previous").map(|f| (f, read_partition(f)));
+    let name = open.join(",");
+    let group = previous.as_ref().and_then(|(f, p)| {
+        let Some(group) = p.group(&name) else {
+            let has: Vec<&str> = p.groups.iter().map(|g| g.profiles.as_str()).collect();
+            println!(
+                "partition: ordered afresh: {f} has no group {name}, only {}",
+                has.join("; ")
+            );
+            return None;
+        };
+        if group.order_options != cfg.key() {
+            println!(
+                "partition: ordered afresh: {f} was made with other options ({}; now {})",
+                group.order_options,
+                cfg.key()
+            );
+            return None;
+        }
+        Some(group)
+    });
+    let (cch, t, partition, stats) =
+        cch_build::group::build_group_reusing(g, open, cfg, &nodes, group).unwrap_or_else(|e| {
+            die(&match &previous {
+                Some((f, _)) => format!("{f}: {e}"),
+                None => e,
+            })
+        });
+    if let Some(s) = stats {
+        let most = s.redone.iter().max().unwrap_or(&0);
+        println!(
+            "partition: {} vertices kept, {} new, {} gone; {} of joined components placed again; {} edges across the tree, {} vertices raised ({} new), {} lowered; {} subtrees ordered again ({} vertices, the largest {most})",
+            s.kept,
+            s.new,
+            s.gone,
+            s.joined,
+            s.crossing,
+            s.raised,
+            s.raised_new,
+            s.lowered,
+            s.redone.len(),
+            s.redone.iter().sum::<usize>()
+        );
+    }
+    let groups = vec![partition];
+    std::fs::write(out, Partition { groups }.to_bytes())
+        .unwrap_or_else(|e| die(&format!("{out}: {e}")));
+    (cch, t)
+}
+
 fn cmd_build(graph_path: &str, out: &str, o: &[(String, String)]) {
     let cfg = order_config(o);
     let bytes = map(graph_path);
@@ -158,7 +263,11 @@ fn cmd_build(graph_path: &str, out: &str, o: &[(String, String)]) {
         .rev()
         .find(|(k, _)| k == "open")
         .map_or_else(Vec::new, |(_, v)| v.split(',').collect());
-    let (cch, t) = cch_build::group::build_group(&g, &open, &cfg).unwrap_or_else(|e| die(&e));
+    let (cch, t) = match text(o, "partition-out") {
+        Some(p) => build_with_partition(&g, &open, &cfg, o, p),
+        None if text(o, "previous").is_some() => die("--previous needs --partition-out"),
+        None => cch_build::group::build_group(&g, &open, &cfg).unwrap_or_else(|e| die(&e)),
+    };
     cch_build::memtrace("grouped");
     if !open.is_empty() {
         let arcs = cch
@@ -299,6 +408,35 @@ fn read_index(prefix: &str, mf: &cch_build::cch::cells::Manifest) -> Vec<u8> {
     }
 }
 
+/// The partitions of the groups of `pack` (`--partition`, one file per
+/// `cch build`), in its order, each checked against its topology.
+fn group_partitions(pack: &cch_build::cch::pack::Pack, o: &[(String, String)]) -> Partition {
+    let files = o.iter().filter(|(k, _)| k == "partition");
+    let given = Partition {
+        groups: files.flat_map(|(_, f)| read_partition(f).groups).collect(),
+    };
+    let groups = pack.cchs.iter().enumerate().map(|(g, cch)| {
+        let of_group = |k: &usize| pack.metric_group[*k] == g;
+        let names: Vec<&str> = (0..pack.profiles.len())
+            .filter(of_group)
+            .map(|k| pack.profiles[k])
+            .collect();
+        let name = names.join(",");
+        let p = given
+            .group(&name)
+            .unwrap_or_else(|| die(&format!("no --partition for the group {name}")));
+        if p.nodes.len() != cch.node_count() || p.tree != cch.tree {
+            die(&format!(
+                "the --partition of the group {name} is not the one of the pack's topology"
+            ));
+        }
+        p.clone()
+    });
+    Partition {
+        groups: groups.collect(),
+    }
+}
+
 /// Cuts a routing pack into cells (format 7): writes OUT.rcells (manifest),
 /// optional OUT.rcellsidx (when paged), and OUT.rchunks; see [`cut_options`].
 fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
@@ -307,6 +445,24 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
         .unwrap_or_else(|e| die(&format!("{pack_path}: {e}")));
     cch_build::memtrace("pack");
     let t = Instant::now();
+    let opt = cut_options(o);
+    let partition_out = text(o, "partition-out");
+    if partition_out.is_none() && text(o, "partition").is_some() {
+        die("--partition needs --partition-out");
+    }
+    let mut partition = partition_out.map(|_| group_partitions(&pack, o));
+    let kept: Vec<Vec<(u32, u32)>> = partition.iter().flat_map(|p| &p.groups).map(|g| {
+        if !g.cells.is_empty() && g.cut_options != opt.key() {
+            println!(
+                "partition: cells of {} cut afresh: the previous ones were cut with other options ({}; now {})",
+                g.profiles,
+                g.cut_options,
+                opt.key()
+            );
+            return Vec::new();
+        }
+        g.cells.clone()
+    }).collect();
     let (m, idx, c) = (
         format!("{out}.rcells"),
         format!("{out}.rcellsidx"),
@@ -315,7 +471,7 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
     let (manifest, index, stats) = std::fs::File::create(&c)
         .and_then(|f| {
             let mut w = std::io::BufWriter::new(f);
-            let r = cch_build::cells::split_into(&pack, &cut_options(o), &mut w)?;
+            let r = cch_build::cells::split_into_keeping(&pack, &opt, &kept, &mut w)?;
             std::io::Write::flush(&mut w)?;
             Ok(r)
         })
@@ -344,6 +500,24 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
         );
     }
     print_cell_stats(&stats);
+    if let (Some(f), Some(p)) = (partition_out, &mut partition) {
+        for ((g, s), kept) in p.groups.iter_mut().zip(&stats.groups).zip(&kept) {
+            let same = s.cell_ranks.iter().filter(|r| kept.contains(r)).count();
+            if !kept.is_empty() {
+                println!(
+                    "partition: {}: {same} of {} cells kept from the previous build ({} there)",
+                    g.profiles,
+                    s.cells,
+                    kept.len()
+                );
+            }
+            g.cut_options = opt.key();
+            g.cells = s.cell_ranks.clone();
+        }
+        let bytes = p.to_bytes();
+        std::fs::write(f, &bytes).unwrap_or_else(|e| die(&format!("{f}: {e}")));
+        println!("wrote {f}: {} bytes", bytes.len());
+    }
 }
 
 /// Parses a profile group spec: groups separated by `;`, profiles by `,`;
@@ -1769,10 +1943,12 @@ fn cmd_cell_split(prefix: &str, out: &str, o: &[(String, String)]) {
         die("OUT must differ from PREFIX");
     }
     let manifest_bytes = read(&src_man);
-    let mut mf = Manifest::from_bytes(&manifest_bytes)
-        .unwrap_or_else(|e| die(&format!("{src_man}: {e}")));
+    let mut mf =
+        Manifest::from_bytes(&manifest_bytes).unwrap_or_else(|e| die(&format!("{src_man}: {e}")));
     if !mf.chunk_parts.is_empty() {
-        die(&format!("{src_man} is already split; split from the unsplit .rchunks"));
+        die(&format!(
+            "{src_man} is already split; split from the unsplit .rchunks"
+        ));
     }
     let index_bytes = read_index(prefix, &mf);
     for pg in 0..mf.pages.len() {
@@ -1785,16 +1961,15 @@ fn cmd_cell_split(prefix: &str, out: &str, o: &[(String, String)]) {
         .unwrap_or_else(|e| die(&format!("page {pg}: {e}")));
     }
     let total = mf.chunks_bytes();
-    let meta = std::fs::metadata(&src_chunks)
-        .unwrap_or_else(|e| die(&format!("{src_chunks}: {e}")));
+    let meta =
+        std::fs::metadata(&src_chunks).unwrap_or_else(|e| die(&format!("{src_chunks}: {e}")));
     if meta.len() != total {
         die(&format!(
             "{src_chunks}: {} bytes on disk, manifest says {total}",
             meta.len()
         ));
     }
-    let cuts = cch_build::cells::plan_chunk_cuts(&mf, max_bytes)
-        .unwrap_or_else(|e| die(&e));
+    let cuts = cch_build::cells::plan_chunk_cuts(&mf, max_bytes).unwrap_or_else(|e| die(&e));
     let new_manifest = cch_build::cells::rewrite_manifest_with_parts(&manifest_bytes, &cuts)
         .unwrap_or_else(|e| die(&format!("rewrite manifest: {e}")));
     // Verify the rewritten manifest parses cleanly with all index pages.
@@ -1812,8 +1987,8 @@ fn cmd_cell_split(prefix: &str, out: &str, o: &[(String, String)]) {
     }
 
     let n_parts = cuts.len() + 1;
-    let mut src = std::fs::File::open(&src_chunks)
-        .unwrap_or_else(|e| die(&format!("{src_chunks}: {e}")));
+    let mut src =
+        std::fs::File::open(&src_chunks).unwrap_or_else(|e| die(&format!("{src_chunks}: {e}")));
     let mut buf = vec![0u8; 1 << 20];
     let mut max_part = 0u64;
     for p in 0..n_parts {
@@ -1822,8 +1997,7 @@ fn cmd_cell_split(prefix: &str, out: &str, o: &[(String, String)]) {
         let len = stop - start;
         max_part = max_part.max(len);
         let path = part_path(&dst_chunks, p);
-        let mut dst = std::fs::File::create(&path)
-            .unwrap_or_else(|e| die(&format!("{path}: {e}")));
+        let mut dst = std::fs::File::create(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
         let mut rem = len;
         while rem > 0 {
             let want = (buf.len() as u64).min(rem) as usize;
@@ -1836,11 +2010,9 @@ fn cmd_cell_split(prefix: &str, out: &str, o: &[(String, String)]) {
     }
     if !index_bytes.is_empty() {
         let dst_idx = format!("{out}.rcellsidx");
-        std::fs::write(&dst_idx, &index_bytes)
-            .unwrap_or_else(|e| die(&format!("{dst_idx}: {e}")));
+        std::fs::write(&dst_idx, &index_bytes).unwrap_or_else(|e| die(&format!("{dst_idx}: {e}")));
     }
-    std::fs::write(&dst_man, &new_manifest)
-        .unwrap_or_else(|e| die(&format!("{dst_man}: {e}")));
+    std::fs::write(&dst_man, &new_manifest).unwrap_or_else(|e| die(&format!("{dst_man}: {e}")));
     println!(
         "wrote {dst_man} ({} bytes) and {n_parts} part(s) of {dst_chunks} (total {:.2} MiB, max part {:.2} MiB){}",
         new_manifest.len(),
