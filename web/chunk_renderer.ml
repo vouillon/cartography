@@ -398,7 +398,8 @@ let is_building_class = function
   | _ -> false
 
 let building_height (m : Map_manifest.t) (l : Map_manifest.layer) =
-  if l.bucket > 0 then Known l.bucket
+  let level = Building_height.level_of_bucket l.bucket in
+  if level > 0 then Known level
   else
     match m.classes.(l.cls) with
     | "building_major" -> Major

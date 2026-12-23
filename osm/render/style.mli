@@ -88,12 +88,14 @@ val crossing_bucket : int -> int
 
 val is_building : int -> bool
 
-val compile_building_level :
+val compile_building_bucket :
+  id:Engine.Slice.Int.view ->
   keys:Engine.Slice.String_list_codes.codes ->
   values:Engine.Slice.String_list_codes.codes ->
   int ->
   int
-(** {!Map_format.Building_height.of_tags} of a row: the bucket of a building. *)
+(** The bucket of the building of a row ({!Map_format.Building_height}): its
+    height from its tags, its tone (0 to 3) from its OSM id. *)
 
 val background : Map_pack.colour
 (** The colour of land where nothing is drawn: neutral. The sea is drawn by the

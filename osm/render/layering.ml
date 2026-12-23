@@ -617,7 +617,7 @@ let layers ?(dashes = true) () =
       let bs =
         let ls = if layered c then List.init levels Fun.id else [ 0 ] in
         if Style.is_building c then
-          List.init Map_format.Building_height.levels Fun.id
+          List.init Map_format.Building_height.buckets Fun.id
         else if c = crossing then
           List.init (Array.length Style.crossing_widths) Fun.id
         else if directed c then

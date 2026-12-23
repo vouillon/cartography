@@ -48,9 +48,24 @@ let test_heights () =
   in
   check "heights: the buildings from the lowest, over nothing else"
     (List.for_all
-       (fun c -> buckets c Map_format.Map_pack.Fill = List.init H.levels Fun.id)
+       (fun c ->
+         buckets c Map_format.Map_pack.Fill = List.init H.buckets Fun.id)
        [ "building"; "building_major"; "building_light" ]
     && buckets "wood" Fill = [ 0 ])
+    "";
+  check "heights: a bucket keeps the level, each is used"
+    (let all =
+       List.concat_map
+         (fun level ->
+           List.init 4 (fun tone ->
+               let b = H.bucket ~level ~tone in
+               if H.level_of_bucket b = level then b else -1))
+         (List.init H.levels Fun.id)
+     in
+     List.sort_uniq compare all = List.init H.buckets Fun.id
+     && List.for_all
+          (fun b -> Float.abs (H.shade_of_bucket b) <= 1.)
+          (List.init H.buckets Fun.id))
     "";
   check "crossings: the width of the road by bucket"
     (Array.for_all

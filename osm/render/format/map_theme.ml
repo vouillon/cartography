@@ -385,7 +385,7 @@ let dark_paint cls (l : Map_manifest.layer) =
         in
         { p with colour = base }
 
-let apply_layers theme classes layers =
+let theme_layers theme classes layers =
   match theme with
   | General -> layers
   | Outdoor ->
@@ -415,6 +415,67 @@ let apply_layers theme classes layers =
           in
           { l with paint = dark_paint cls l })
         layers
+
+let shift dr dg db (c : colour) =
+  let f x d = Float.max 0. (Float.min 1. (x +. d)) in
+  { c with r = f c.r dr; g = f c.g dg; b = f c.b db }
+
+(* The roofs of a block are not all of one colour: from warmer and darker to cooler and
+   lighter, by the tone of the building (Building_height), and a little by its height. *)
+let roof theme bucket c =
+  let level = Building_height.level_of_bucket bucket in
+  let t = Building_height.shade_of_bucket bucket in
+  let k = match theme with Dark -> 0.8 | _ -> 1. in
+  let h = if level = 0 then 0. else 0.003 *. float (4 - level) in
+  let d r g b = shift (k *. (r +. h)) (k *. (g +. h)) (k *. (b +. h)) c in
+  if t <. 0. then d (0.010 *. t) (0.027 *. t) (0.040 *. t)
+  else d (0.016 *. t) (0.018 *. t) (0.018 *. t)
+
+let minor_roads =
+  [
+    "tertiary";
+    "tertiary_link";
+    "minor";
+    "minor_private";
+    "minor_unpaved";
+    "living_street";
+    "pedestrian";
+    "service";
+    "service_private";
+    "service_minor";
+  ]
+
+(* The grey edges of the minor roads warmer, as light as they were. *)
+let warm_casing name (c : colour) =
+  let base =
+    List.fold_left
+      (fun n suffix ->
+        if String.ends_with ~suffix n then
+          String.sub n 0 (String.length n - String.length suffix)
+        else n)
+      name
+      [ "_lanes"; "_lane_left"; "_lane_right" ]
+  in
+  if List.exists (String.equal base) minor_roads && c.r =. c.g && c.g =. c.b
+  then shift 0.045 (-0.005) (-0.055) c
+  else c
+
+let apply_layers theme classes layers =
+  theme_layers theme classes layers
+  |> Array.map (fun (l : Map_manifest.layer) ->
+      let name =
+        if l.cls >= 0 && l.cls < Array.length classes then classes.(l.cls)
+        else ""
+      in
+      let recolour f =
+        { l with paint = { l.paint with colour = f l.paint.colour } }
+      in
+      match (name, l.pass) with
+      | ("building" | "building_major" | "building_light"), Fill
+        when Option.is_none l.paint.pattern ->
+          recolour (roof theme l.bucket)
+      | _, Casing when theme != Dark -> recolour (warm_casing name)
+      | _ -> l)
 
 type routes = { cycling : bool option; hiking : bool option }
 
@@ -468,7 +529,7 @@ let apply_routes theme routes classes layers =
 
 let apply_manifest theme (m : Map_manifest.t) =
   match theme with
-  | General -> m
+  | General -> { m with layers = apply_layers General m.classes m.layers }
   | Outdoor ->
       {
         m with

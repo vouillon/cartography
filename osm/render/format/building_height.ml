@@ -7,6 +7,25 @@ let level h =
   Array.fold_left (fun l bound -> if h >=. bound then l + 1 else l) 1 bounds
 
 let shadow l = lengths.(l)
+let buckets = 16
+
+(* 0 to 7: a level, the first tone; 8 to 10: an unknown height, the other tones; 11 to
+   15: the levels 1 to 5, the second tone. *)
+let bucket ~level ~tone =
+  if level = 0 then if tone = 0 then 0 else 7 + tone
+  else if level <= 5 && tone land 1 = 1 then 10 + level
+  else level
+
+let level_of_bucket b = if b < 8 then b else if b < 11 then 0 else b - 10
+
+let shade_of_bucket b =
+  match b with
+  | 0 -> 1. /. 3.
+  | 8 -> -1.
+  | 9 -> -1. /. 3.
+  | 10 -> 1.
+  | 6 | 7 -> 0.
+  | _ -> if b < 8 then 0.6 else -0.6
 
 (* The number at the start of [s]. *)
 let number s =

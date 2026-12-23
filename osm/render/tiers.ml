@@ -206,18 +206,19 @@ let areas ?keep ?(heights = false) table ~keys ~values ~osm_type ~osm_id ~lons
   let keep = match keep with Some f -> f | None -> fun c -> c >= 0 in
   Q.scan table
   |> Q.flat_map_batch ~at_most_one:true "classify_area" Cls_out.def
-       [ keys; values ] (fun b out ->
+       [ osm_id; keys; values ] (fun b out ->
+         let id = Slice.Int.of_slice (Batch.column b osm_id) in
          let kc = Slice.String_list_codes.of_slice (Batch.column b keys) in
          let vc = Slice.String_list_codes.of_slice (Batch.column b values) in
          let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
-         let height = Style.compile_building_level ~keys:kc ~values:vc in
+         let building = Style.compile_building_bucket ~id ~keys:kc ~values:vc in
          fun row ->
            let c = classify row in
            if keep c then
              Rows.add out (fun o ->
                  Record.set o Cls_out.cls c;
                  Record.set o Cls_out.bucket
-                   (if heights && Style.is_building c then height row else 0)))
+                   (if heights && Style.is_building c then building row else 0)))
   |> common ~cls:Cls_out.cls ~bucket:Cls_out.bucket ~osm_type ~osm_id
        ~closed:(E.bool true) ~lons ~lats ~parts:rings ~polygons ~box ~hilbert
 
@@ -614,7 +615,7 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
               | Some flags when detailed ->
                   let tbl, height =
                     Table.with_int8_column t.polygons ~name:"height" flags
-                      ~decode:Build.poly_decode_height ()
+                      ~decode:Build.poly_decode_building ()
                   in
                   let tbl, cls =
                     Table.with_int8_column tbl ~name:"cls" cls_ba

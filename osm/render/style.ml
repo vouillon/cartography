@@ -2163,10 +2163,20 @@ let is_building =
   in
   fun c -> c >= 0 && t.(c)
 
-let compile_building_level ~keys:kc ~values:vc =
+(* The buildings of a street often have consecutive ids: their bits are mixed. *)
+let roof_tone id =
+  let h = id * 0x9E3779B1 in
+  let h = h lxor (h lsr 15) * 0x85EBCA6B in
+  (h lsr 13) land 3
+
+let compile_building_bucket ~id ~keys:kc ~values:vc =
   let k_height = C.find_code kc "height"
   and k_storeys = C.find_code kc "building:levels" in
-  if k_height < 0 && k_storeys < 0 then fun _ -> 0
+  let bucket row level =
+    Building_height.bucket ~level
+      ~tone:(roof_tone (Engine.Slice.Int.get id row))
+  in
+  if k_height < 0 && k_storeys < 0 then fun row -> bucket row 0
   else fun row ->
     let k0 = C.row_start kc row and k1 = C.row_end kc row in
     let v0 = C.row_start vc row in
@@ -2179,6 +2189,7 @@ let compile_building_level ~keys:kc ~values:vc =
       in
       if k < 0 then None else go k0
     in
-    Building_height.of_tags ~height:(find k_height) ~storeys:(find k_storeys)
+    bucket row
+      (Building_height.of_tags ~height:(find k_height) ~storeys:(find k_storeys))
 
 let background = hex 0xf2efe9

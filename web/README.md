@@ -1863,6 +1863,17 @@ outline from 16 to 16.5.
 Building shadows fade in from z15.5 to z16.2; their length is described in "Shadows of
 the buildings". Roof highlights keep the same width whatever the height.
 
+**Roofs and minor roads (December 23, 2026).** The buildings of a block were all of one
+colour. Each now has one of four tones, drawn from its OSM id by the map's build
+(`Style.roof_tone`) and kept with its height in its bucket (`Building_height.bucket`). The
+format has 16 buckets at most: 4 tones for the unknown heights (95% of the buildings of
+Île-de-France), 2 for the levels 1 to 5, 1 for the two highest. `Map_theme.roof` goes from
+warmer and darker to lighter, and makes the high ones a little darker. The spread stays
+below the difference with `building_major`. An older map has only the first tone. The grey casings of the minor roads (tertiary and below)
+are warmer and as light as before (`Map_theme.warm_casing`), except in the dark style;
+those of the major roads are unchanged. Île-de-France: +0.9% in size; no difference
+measured in the time to draw Paris.
+
 ### Dashed strokes (December 15, 2026)
 
 A stroke layer may carry a dash pattern (`Map_pack.dash`: dash and gap lengths in CSS
