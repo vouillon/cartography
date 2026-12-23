@@ -134,6 +134,26 @@ async function readyPhone() {
   return { ok: true, state: st, thermal: th, note: th.status > cfg.thermalMax ? 'throttled' : '' };
 }
 
+// A new tab in front, on a blank page of the server. On Android, neither
+// Target.activateTarget nor Page.bringToFront shows a tab made by Target.createTarget
+// (Chrome 159: it says it is visible but gets no animation frame, and the benchmark never
+// ends); a tab opened by an intent is shown.
+let tabs = 0;
+async function newTab() {
+  if (!cfg.adb) return (await cdp.send('Target.createTarget', { url: 'about:blank' })).targetId;
+  const url = `${cfg.base}icon.svg?tab=${process.pid}-${++tabs}`;
+  const top = phoneState().top;
+  const pkg = chromeInFront(top) ? top.split('/')[0] : 'com.android.chrome';
+  sh(`am start -a android.intent.action.VIEW -d '${url}' ${pkg}`);
+  for (let i = 0; i < 40; i++) {
+    await sleep(250);
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const t = targetInfos.find((t) => t.type === 'page' && t.url === url);
+    if (t) return t.targetId;
+  }
+  throw new Error('the tab did not open on the phone');
+}
+
 // ---- Runs ----
 
 const variantQuery = (variant) => (variant.includes('?') ? variant.slice(variant.indexOf('?') + 1) : null);
@@ -174,7 +194,7 @@ async function run({ mode, path, dpr, variant, round }) {
   const pre = cfg.adb ? await readyPhone() : { ok: true, state: {}, thermal: {}, note: '' };
   const row = { round, mode, path, dpr, variant, map, query, before: pre, load: loadavg().map((l) => l.toFixed(1)).join(' ') };
   if (!pre.ok) return { ...row, error: pre.note };
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const targetId = await newTab();
   current = targetId;
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const errors = [];
@@ -200,17 +220,22 @@ async function run({ mode, path, dpr, variant, round }) {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: d, mobile: true }, sessionId);
     }
     try { await cdp.send('Target.activateTarget', { targetId }); } catch {}
-    // On Android, activateTarget alone left Chrome drawing another tab (the new page
-    // reported itself visible but got no animation frame): bring the page to the front too.
     try { await cdp.send('Page.bringToFront', {}, sessionId); } catch {}
     await cdp.send('Page.navigate', { url: `${cfg.base}?${query}` }, sessionId);
     const t0 = Date.now();
+    let drawn = !cfg.adb;
     while (Date.now() - t0 < cfg.timeout) {
       await sleep(500);
       const s = await evaluate(cdp, sessionId,
         'window.__map ? (window.__map.benchResult ? JSON.stringify(window.__map.benchResult) : (window.__map.failed || null)) : null').catch(() => null);
       if (s && s.startsWith('{')) { result = JSON.parse(s); break; }
       if (s) { failed = s; break; }
+      if (!drawn && Date.now() - t0 > 10000) {
+        // A tab that is not shown gets no frame: say so now, not after the timeout.
+        drawn = await evaluate(cdp, sessionId,
+          'new Promise((r) => { requestAnimationFrame(() => r(true)); setTimeout(() => r(false), 3000); })').catch(() => true);
+        if (!drawn) { failed = 'the tab gets no animation frame: not in front on the phone?'; break; }
+      }
     }
     if (!result && !failed) failed = `no result after ${cfg.timeout / 1000} s`;
     // The WebGL error flags (getContext returns the page's own context) and context loss.
