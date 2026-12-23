@@ -917,6 +917,7 @@ let test_classifier () =
   check "Map_theme POI zoom promotion/demotion"
     (T.label_zoom T.Outdoor "poi_peak" 14. < 14.
     && T.label_zoom T.Outdoor "poi_restaurant" 17. > 17.
+    && List.for_all (fun t -> T.label_zoom t "housenumber" 17. >= 18.) T.all
     && T.label_zoom T.Cycling "poi_bicycle_shop" 15.5 < 15.5
     && T.label_zoom T.Cycling "poi_fuel" 15.5 > 15.5)
     "";

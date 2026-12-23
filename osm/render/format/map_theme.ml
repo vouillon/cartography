@@ -623,8 +623,13 @@ let label_colours theme style_name ~(colour : colour) ~(halo : colour) =
       in
       (fg, bg)
 
+(* The house numbers: where the buildings are wide enough for them not to fill the map. *)
+let housenumber_zoom = 18.5
+
 let label_zoom theme style_name min_zoom =
   match theme with
+  | _ when String.equal style_name "housenumber" ->
+      Float.max min_zoom housenumber_zoom
   | General | Dark -> min_zoom
   | Outdoor -> (
       match style_name with

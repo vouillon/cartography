@@ -2372,7 +2372,9 @@ icon (manifest version 9 unchanged; a client from before this date refuses such 
 `--no-pois`) they stay in the tier's own label chunks, in the first pass, byte for byte as
 before. Luxembourg: the last tier's own label chunks 2.54 → 1.15 MB, and the set of zoom 16.5
 grows from 80 to 1,276 chunks; a view at zoom 14.5 or 15.5 fetches 35 to 51% fewer label
-bytes (Luxembourg-Ville and Châtelet, 1280×800 and 411×788).
+bytes (Luxembourg-Ville and Châtelet, 1280×800 and 411×788). The viewer shows them from
+zoom 18.5 only (`Map_theme.housenumber_zoom`, December 23, 2026): from 17, they filled a
+dense street, for buildings some 15 pixels wide.
 
 **Label sets merged** (manifest version 12, December 16, 2026): the chunks of the label
 sets were far below `--poi-label-kb`: the builder cut them at 8 kB of its format-1
