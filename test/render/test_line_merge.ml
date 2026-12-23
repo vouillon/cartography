@@ -605,6 +605,10 @@ let test_classifier () =
       [ ("highway", "track"); ("surface", "asphalt") ];
       [ ("highway", "track"); ("tracktype", "grade3") ];
       [ ("waterway", "river"); ("intermittent", "yes") ];
+      [ ("waterway", "canal"); ("tunnel", "yes") ];
+      [ ("man_made", "tunnel"); ("tunnel", "yes"); ("waterway", "canal") ];
+      [ ("man_made", "tunnel"); ("tunnel", "yes"); ("waterway", "drain") ];
+      [ ("man_made", "pier"); ("waterway", "canal") ];
       [ ("waterway", "stream"); ("intermittent", "yes") ];
       [ ("barrier", "city_wall") ];
       [ ("barrier", "wall") ];
@@ -666,6 +670,11 @@ let test_classifier () =
       [ ("building", "train_station") ];
       [ ("building", "church"); ("location", "underground") ];
       [ ("building", "church"); ("layer", "-1") ];
+      [ ("waterway", "canal") ];
+      [ ("man_made", "tunnel"); ("tunnel", "yes"); ("waterway", "canal") ];
+      [ ("layer", "-2"); ("natural", "water") ];
+      [ ("natural", "water"); ("tunnel", "culvert") ];
+      [ ("intermittent", "yes"); ("natural", "water"); ("tunnel", "yes") ];
       [ ("building", "roof") ];
       [ ("building", "no"); ("amenity", "school") ];
       [ ("amenity", "school") ];
@@ -734,6 +743,11 @@ let test_classifier () =
     [
       "building";
       "building_major";
+      "-";
+      "-";
+      "water";
+      "-";
+      "water";
       "-";
       "-";
       "building_light";

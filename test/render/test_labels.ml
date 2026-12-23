@@ -772,7 +772,11 @@ let test_style () =
     && road [ ("highway", "residential"); ("tunnel", "yes") ]
        = Some (Label_style.index "road_minor")
     && road [ ("highway", "primary") ] = Some (Label_style.index "road_primary")
-    && road [ ("waterway", "river") ] = Some (Label_style.index "river"))
+    && road [ ("waterway", "river") ] = Some (Label_style.index "river")
+    && road [ ("tunnel", "yes"); ("waterway", "canal") ]
+       = Some (Label_style.index "river")
+    && road [ ("man_made", "tunnel"); ("tunnel", "yes"); ("waterway", "canal") ]
+       = None)
     "";
   let p pop = Label_style.place_priority ~cls:city [ ("population", pop) ] in
   check "larger population, higher priority; capitals higher"

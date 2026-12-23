@@ -126,14 +126,19 @@ let platform_pred =
       is "highway" [ "platform" ];
     ]
 
+(* Not the outline of a canal in a tunnel, nor a covered basin. *)
 let water_pred =
-  any
+  all
     [
-      is "natural" [ "water" ];
-      has "water";
-      is "landuse" [ "reservoir"; "basin" ];
-      is "amenity" [ "fountain" ];
-      is "waterway" [ "riverbank"; "dock"; "canal" ];
+      any
+        [
+          is "natural" [ "water" ];
+          has "water";
+          is "landuse" [ "reservoir"; "basin" ];
+          is "amenity" [ "fountain" ];
+          is "waterway" [ "riverbank"; "dock"; "canal" ];
+        ];
+      not_ in_tunnel;
     ]
 
 let not_underground =
@@ -1258,14 +1263,16 @@ let class_defs =
          [
            in_tunnel;
            is "waterway" [ "river"; "canal" ];
+           (* The outline of the tunnel, beside the line of the water. *)
+           not_ (is "man_made" [ "tunnel" ]);
            not_ (is "disused" [ "yes" ]);
            not_ (is "abandoned" [ "yes" ]);
          ])
       [
-        stroke ~pass:Casing ~min_zoom:12. ~extra_px:2. ~z:21
+        stroke ~pass:Casing ~min_zoom:10. ~extra_px:2. ~z:21
           ~dash:(dashes 4. 3.) (hex 0x8ec3d6)
           (metres 10. ~min_px:1.2 ~max_px:24.);
-        stroke ~min_zoom:12. ~z:22 (hex 0xf0f7fa)
+        stroke ~min_zoom:10. ~z:22 (hex 0xf0f7fa)
           (metres 10. ~min_px:1.2 ~max_px:24.);
       ];
     line "tunnel_cycleway"
@@ -1674,7 +1681,7 @@ let build_line_classifier kc vc =
            || !v_svc = v_crossover)
       || (!v_hw >= 0 && !v_rw >= 0)
       || (!v_hw >= 0 && !v_pt >= 0)
-      || (!has_disused && !v_ww >= 0)
+      || ((!has_disused || !v_mm >= 0) && !v_ww >= 0)
     in
     if needs_slow then classify Line (row_tags kc vc k0 v0 len)
     else
@@ -1848,6 +1855,9 @@ let build_area_classifier kc vc =
               Not (Is ("indoor", [ "yes" ]));
             ];
         ] ->
+        register cls p
+    | All [ p; Not (Is ("tunnel", _)) ] ->
+        (* Exact fallback for the rows in a tunnel. *)
         register cls p
     | All [ _; Is ("leaf_type", _) ] ->
         (* The kinds of wood: after the class, below. *)
