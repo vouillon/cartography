@@ -1,8 +1,10 @@
 open Js_of_ocaml
 
 let document = Dom_html.document
+let before_reload = ref ignore
 
 let reload () =
+  !before_reload ();
   Back.stop ();
   Dom_html.window##.location##reload
 

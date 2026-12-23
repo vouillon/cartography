@@ -32,9 +32,11 @@ CHECK=
 if [ "${1:-}" = --check ]; then CHECK=1; shift; fi
 WHAT=${*:-luxembourg paris regen}
 
-# The current versions, from the sources: map manifests (Map_manifest.version), routing
-# packs (pack.rs VERSION) and cell pack manifests (cells.rs MANIFEST_VERSION).
-MAP_V=$(sed -n 's/^let version = \([0-9]*\)$/\1/p' osm/render/format/map_manifest.ml)
+# The current versions, from the sources: routing packs (pack.rs VERSION) and cell pack
+# manifests (cells.rs MANIFEST_VERSION). Map manifests: the version of a map as
+# render-chunks writes it; Map_manifest.version (16) is only that of maps with their icons
+# in a file, 15 that of split ones (osmq map-split), which these are not.
+MAP_V=14
 ROUTING_V=$(sed -n 's/^pub const VERSION: u32 = \([0-9]*\);$/\1/p' routing-rs/cch/src/pack.rs)
 CELLS_V=$(sed -n 's/^pub const VERSION: u32 = \([0-9]*\);$/\1/p' routing-rs/cch/src/cells.rs)
 # version FILE MAGIC: the version of a container file (u32 after its 8-byte magic), or
@@ -80,14 +82,14 @@ present() {
     luxembourg) need_map "$DATA/maps/luxembourg" luxembourg; a=$?; need_pack "$PACKS/luxembourg" luxembourg || a=1; return $a ;;
     paris) need_map "$DATA/maps/idf/paris" paris; a=$?; need_pack "$PACKS/idf" paris || a=1; return $a ;;
     regen)
-      ok=0
+      a=0  # not ok, which need_map and need_pack set
       for v in 1 2; do
-        need_map "$DATA/regen/v$v/regen" regen || ok=1
-        need "$DATA/regen/v$v/regen.rcells" OSMRCMAN "$CELLS_V" regen || ok=1
-        exists "$DATA/regen/v$v/regen.rchunks" regen || ok=1
+        need_map "$DATA/regen/v$v/regen" regen || a=1
+        need "$DATA/regen/v$v/regen.rcells" OSMRCMAN "$CELLS_V" regen || a=1
+        exists "$DATA/regen/v$v/regen.rchunks" regen || a=1
       done
-      need_pack "$PACKS/monaco" regen || ok=1
-      return $ok ;;
+      need_pack "$PACKS/monaco" regen || a=1
+      return $a ;;
     *) echo "offline_data.sh: unknown data set $1 (luxembourg, paris, regen)" >&2; exit 2 ;;
   esac
 }

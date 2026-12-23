@@ -127,6 +127,9 @@ type manifest = {
 val absolute : string -> string
 (** A URL relative to the page, made absolute: the store's names. *)
 
+val default_wait : float
+val after : float -> unit Promise.t
+
 val fetch_manifest :
   ?load:(string -> Typed_array.arrayBuffer Js.t Promise.t) ->
   ?wait:float ->
@@ -145,6 +148,12 @@ val fetch_manifest :
     overrides the network read, for a manifest embedded as a prefix of a larger
     archive. *)
 
+val keep_aside :
+  t -> url:string -> Typed_array.arrayBuffer Js.t -> string Promise.t
+(** Keeps the network's manifest at a URL for the next visit, if it is another
+    than the stored one, which stays: nothing changes under the pages open. Its
+    identity. *)
+
 val dataset : t -> url:string -> identity:string -> string list -> int Promise.t
 (** Keys the manifest at [url] (of this identity) names. With the identity
     already recorded, they are added to its keys (a map manifest with pages
@@ -161,21 +170,59 @@ val pin : t -> tag:string -> string list -> unit Promise.t
 
 val unpin : t -> tag:string -> unit Promise.t
 
-val commit_region :
+type region = {
+  name : string;
+  box : float array;
+  bytes : float;
+  keys : string list;
+}
+
+type manifests = {
+  map : string * Typed_array.arrayBuffer Js.t;
+  routing : (string * Typed_array.arrayBuffer Js.t) option;
+}
+(** The manifests of a version of a map, with their URLs. *)
+
+val commit_regions :
   t ->
   tag:string ->
-  name:string ->
-  box:float array ->
-  map:string ->
-  routing:string ->
-  bytes:float ->
-  string list ->
+  current:bool ->
+  manifests ->
+  region list ->
   (unit, string) result Promise.t
-(** Records a downloaded region (its keys must all be stored): from then on, its
-    keys are never evicted. One write of the index, atomic: a crash before it
-    leaves no region and the downloaded files as ordinary cache entries. *)
+(** Records downloaded regions of a map (their keys must all be stored) and the
+    version they are of: from then on, their keys are never evicted, and the
+    manifests are kept with them ({!held}). All the regions of a map are of one
+    version: refused if it changes and one of them is not given. One write of
+    the index, atomic: a crash before it leaves the regions as they were, in the
+    version they were of, and the downloaded files as ordinary cache entries.
+    What only the version before needed is removed later, once no page may run
+    on it; [current]: this page does not. *)
 
-val delete_region : t -> string -> unit Promise.t
+val delete_region : t -> running:bool -> string -> unit Promise.t
+(** [running]: this page runs on the version of the regions, not on the newest
+    ({!held}). *)
+
+type held = {
+  h_identity : string;
+  h_buf : Typed_array.arrayBuffer Js.t;
+  h_routing : (string * string * Typed_array.arrayBuffer Js.t) option;
+      (** URL (absolute), identity, bytes. *)
+  h_same : bool;  (** It is the newest version seen, too. *)
+}
+
+val held : t -> string -> held option Promise.t
+(** The version of the downloaded regions of the map at a URL: the only one
+    known to be whole there without a network. *)
+
+val add_held_keys : t -> url:string -> string list -> unit
+(** Keys fetched for a version of the map that is not the newest one the store
+    has seen: removed when the regions change version, unless they name them. *)
+
+val set_on_network : t -> ([ `Lost of string | `Back ] -> unit) -> unit
+(** [`Lost url]: a request of the worker for [url] failed for lack of an answer
+    (not aborted, not an HTTP error), whoever made it (the page, the label or
+    decode workers). [`Back]: the first answer after that. *)
 
 (** {1 Control, statistics} *)
 

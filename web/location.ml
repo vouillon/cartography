@@ -521,6 +521,7 @@ let clear t =
   t.on_change ()
 
 let position t = match t.fix with Some f -> Some (f.fx, f.fy) | None -> None
+let is_following t = t.following
 let is_locating t = t.locating
 
 let ensure_watching t ~interactive =

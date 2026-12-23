@@ -3,8 +3,9 @@
 # service worker, manifests and identities, eviction, region download. See offline.mjs
 # for the checks (a: warm reload without range requests; b: the server stopped, same
 # pixels and route; c: a regenerated map and cell pack, nothing stale drawn nor routed
-# on; d: eviction under a small cap; f: region download, then offline views and routes
-# equal to native full-graph routes; bench: frame times of a cold benchmark path with
+# on; d: eviction under a small cap; e: a map updated on the server while a region of the
+# version before is downloaded; f: region download, then offline views and routes
+# equal to native full-graph routes; g: several regions updated together; bench: frame times of a cold benchmark path with
 # the chunks from the network and from the store).
 #
 # Data (not in web/data): OFFLINE_DATA (default _build-offline/data at the root, ignored
@@ -21,11 +22,12 @@
 # (WORK, default _build-offline/run): the server log, the browser profiles (OPFS lives
 # there, hence not under /tmp), deleted at the end.
 #
-#   web/test/offline.sh                 (CHECKS="a b c d f bench" by default;
+#   web/test/offline.sh                 (CHECKS="a b c d e f g bench" by default;
 #                                        REGIONS="luxembourg paris" for a and b;
 #                                        OSM_NG_GL as the other tests, OSM_NG_BUILD_DIR;
 #                                        OFFLINE_TIMEOUT, default 5400 s: the whole run;
 #                                        OFFLINE_QUERY=K=V&...: added to every page's URL;
+#                                        OFFLINE_SHOT=FILE.png: the drawer with an update, in g;
 #                                        OFFLINE_POIS, OFFLINE_REGION_VIEWS: check f, below)
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}
@@ -35,18 +37,18 @@ DATA=${OFFLINE_DATA:-$ROOT/_build-offline/data}
 PACKS=${PACKS:-$DATA/packs}
 WORK=${WORK:-$ROOT/_build-offline/run}
 export OFFLINE_DATA="$DATA" PACKS
-CHECKS=${CHECKS:-a b c d f bench}
+CHECKS=${CHECKS:-a b c d e f g bench}
 REGIONS=${REGIONS:-luxembourg paris}
 dune build --root . --build-dir "$BUILD" @web/site
 (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
-# The data sets the checks need: a and b each region, c the two versions of Monaco, d, f
+# The data sets the checks need: a and b each region, c and e the two versions of Monaco, d, f
 # and bench Luxembourg.
 sets=
 has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 for c in $CHECKS; do
   case $c in
     a|b) for r in $REGIONS; do has "$sets" "$r" || sets="$sets $r"; done ;;
-    c) has "$sets" regen || sets="$sets regen" ;;
+    c|e|g) has "$sets" regen || sets="$sets regen" ;;
     d|f|bench) has "$sets" luxembourg || sets="$sets luxembourg" ;;
     *) echo "offline.sh: unknown check $c" >&2; exit 2 ;;
   esac
@@ -92,6 +94,15 @@ if has "$ready" paris; then
 fi
 REGEN=
 has "$ready" regen && REGEN=$DATA/regen
+# e, g: the versions under names of their own, as web/deploy_map.py publishes a map.
+if [ -n "$REGEN" ] && { has "$CHECKS" e || has "$CHECKS" g; }; then
+  mkdir -p "$WORK/dated"
+  for v in 1 2; do
+    "$ROOT/$BUILD/default/tools/osmq.exe" map-split "$REGEN/v$v/regen.map" --out "$WORK/dated" --name "regen-v$v" > /dev/null
+  done
+  # A third version: another manifest for the first one's content.
+  "$ROOT/$BUILD/default/tools/osmq.exe" map-split "$REGEN/v1/regen.map" --out "$WORK/dated" --name regen-v3 > /dev/null
+fi
 PORT=${PORT:-8843}
 python3 - "$WORK" "$PORT" "$ROOT" "$REGEN" "$PACKS" "${OSM_NG_GL:-swiftshader}" "$CHECKS" "$REGIONS" <<'PY'
 import json, os, sys
@@ -100,7 +111,7 @@ site = f'{work}/site'
 plan = {'base': f'http://127.0.0.1:{port}/', 'port': int(port), 'site': site, 'serve': f'{root}/web/serve.py',
         'log': f'{work}/http.log', 'work': work, 'gl': gl, 'relay': f'{work}/relay',
         'checks': checks.split(), 'regions': [], 'timeout_s': int(os.environ.get('OFFLINE_TIMEOUT', '5400')),
-        'query': os.environ.get('OFFLINE_QUERY', '')}
+        'query': os.environ.get('OFFLINE_QUERY', ''), 'shot': os.environ.get('OFFLINE_SHOT', '')}
 lux_native = f'{packs}/luxembourg.routing'
 if 'luxembourg' in regions.split() and os.path.exists(f'{site}/data/luxembourg.rcells'):
     plan['regions'].append({'name': 'luxembourg', 'map': 'data/luxembourg.map', 'routing': 'data/luxembourg.rcells',
@@ -113,7 +124,8 @@ if 'paris' in regions.split() and os.path.exists(f'{site}/data/idf/paris.rcells'
 if regen:
     plan['regen'] = {'dir': regen, 'view': [7.4225, 43.7342, 16], 'route': [[7.4206, 43.7312], [7.4235, 43.7355]],
                      'midView': [7.4180, 43.7320, 17], 'panTo': [[7.4330, 43.7470, 17], [7.4250, 43.7400, 13], [7.4250, 43.7400, 11]],
-                     'midRoute': [[7.4130, 43.7280], [7.4380, 43.7480]], 'native': f'{packs}/monaco.routing'}
+                     'midRoute': [[7.4130, 43.7280], [7.4380, 43.7480]], 'native': f'{packs}/monaco.routing',
+                     'dated': f'{work}/dated', 'regionView': [7.4225, 43.7342, 15]}
 if os.path.exists(f'{site}/data/luxembourg.rcells'):
     # d: a cap between the first view and route (1.25 MB stored) and the whole path (3.46
     # MB on December 16, under the 4 MB cap of before, which evicted 40 files with cell
@@ -156,7 +168,7 @@ if [ -n "$skipped" ]; then
   for c in $CHECKS; do
     case $c in
       a|b) for r in $REGIONS; do has "$skipped" "$r" && missed="$missed $c($r)"; done ;;
-      c) has "$skipped" regen && missed="$missed c" ;;
+      c|e|g) has "$skipped" regen && missed="$missed $c" ;;
       *) has "$skipped" luxembourg && missed="$missed $c" ;;
     esac
   done

@@ -209,6 +209,15 @@ let texts =
     ("Department", "Département");
     ("Level %s", "Niveau %s");
     ("Saved ✓", "Enregistrée ✓");
+    ("Update available", "Mise à jour disponible");
+    ("%s MB to download", "%s Mo à télécharger");
+    ("Update", "Mettre à jour");
+    ("Preparing the update…", "Préparation de la mise à jour…");
+    ("Updating · %s / %s MB", "Mise à jour · %s / %s Mo");
+    ("Downloaded maps updated", "Cartes hors ligne mises à jour");
+    ("%s: update available", "%s : mise à jour disponible");
+    ( "No connection: this area is in your downloaded maps",
+      "Pas de connexion : cette zone est dans vos cartes hors ligne" );
     ("Preparing %s…", "Préparation : %s…");
     ("Downloading %s · %s / %s MB", "Téléchargement : %s · %s / %s Mo");
     ("%s saved for offline use", "%s : carte disponible hors ligne");

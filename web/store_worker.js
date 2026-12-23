@@ -26,9 +26,22 @@
 //   d/ID         the last manifest seen for a URL (ID: BLAKE2b-128 of the URL).
 //   d/ID.next    a newer one, received by a page already started on d/ID: takes its
 //                place at the next visit with a network.
+//   d/ID.HASH    a manifest of the version downloaded regions are of (HASH: its identity).
 //   t/           files being written; emptied at start.
 //   index.json   version 2: sizes, atimes, slab name & offset of every entry, the
-//                datasets (URL -> manifest identity and keys), and downloaded regions.
+//                datasets (URL -> manifest identity and keys), the downloaded regions, the
+//                version they are of ("held") and the keys left by the one before
+//                ("retired").
+//
+// Two versions of a map: d/ID, the newest seen, is what a page uses online, and what it
+// browses goes to its dataset. The regions of a map are all of one version, held: the
+// manifests of the map and of its routing, in files of their own (d/ID.HASH), which only
+// a download replaces. A page without network starts from them, not from d/ID, whose
+// chunks may not be there. A download commits (op "region") the manifests' files first,
+// then the regions' keys and the version held in one write of index.json: before it, the
+// version before is whole; after it, the new one. The keys that only the version before
+// named are retired: still pinned, they go once no page that may run on it is open (see
+// release).
 //
 // Crash safety: a file is written under t/, flushed, then moved into c/ or d/ (an
 // atomic rename), so c/KEY is either absent or complete; index.json is written the same
@@ -44,7 +57,10 @@
 //
 // Several tabs: each has its own worker and index in memory; files are only ever added
 // whole or removed, so a tab finding a file gone treats it as a miss (refetch), and the
-// index written last wins (it is reconciled with c/ at the next start).
+// index written last wins (it is reconciled with c/ at the next start). So a tab opened
+// before the regions were updated in another may write back the version before: what that
+// one needs, manifests included, is only removed when no other tab is open (each worker
+// holds a shared Web Lock), and the regions stay whole, in one version or the other.
 'use strict';
 importScripts('store_hash.js');
 const { blake2b128, hash64 } = self.StoreHash;
@@ -68,7 +84,13 @@ let activeSlab = null;
 let slabSeq = 0;
 let compactScheduled = false;
 let datasets = {}; // url -> { identity, keys: [key] }
-let regions = {}; // name -> { name, box, map, routing, keys, bytes, created }
+// name -> { name, box, map, routing, keys, bytes, created, complete }: map and routing are
+// URLs; complete is missing in the regions of older stores, whose version was not known.
+let regions = {};
+// map URL -> { map: { identity, file }, routing: { url, identity, file } or null, keys }:
+// the version of the regions of the map; keys: what else pages running on it fetched.
+let held = {};
+let retired = []; // keys of versions no longer held, pinned until release()
 const pins = new Map(); // key -> count (regions, downloads in progress)
 const pending = new Map(); // download tag -> keys pinned
 let totalBytes = 0;
@@ -85,6 +107,7 @@ let persistTimer = null;
 let persistAt = Infinity;
 let ready = null;
 let initError = null;
+let network = true; // whether the last request got an answer
 
 const now = () => Date.now();
 const post = (msg, transfer) => postMessage(msg, transfer || []);
@@ -125,6 +148,16 @@ function tracked(p) {
 }
 const checked = () => Promise.all([...checking]);
 
+// The keys that a manifest or a region names.
+function named() {
+  const live = new Set();
+  const add = (keys) => { for (const k of keys) live.add(k); };
+  for (const d of Object.values(datasets)) add(d.keys);
+  for (const h of Object.values(held)) add(h.keys);
+  for (const r of Object.values(regions)) add(r.keys);
+  return live;
+}
+
 const pinned = (key) => (pins.get(key) || 0) > 0;
 const pinnedBytes = () => pinnedTotalBytes;
 function pin(keys, d) {
@@ -139,6 +172,14 @@ function pin(keys, d) {
       else if (prev > 0 && n <= 0) pinnedTotalBytes -= e.size;
     }
   }
+}
+
+function repin() {
+  pins.clear();
+  pinnedTotalBytes = 0;
+  for (const r of Object.values(regions)) pin(r.keys, 1);
+  for (const keys of pending.values()) pin(keys, 1);
+  pin(retired, 1);
 }
 
 // ---- The serial queue of writes and removals ----
@@ -426,6 +467,8 @@ async function persist() {
     entries: [...entries].map(([k, e]) => [k, e.size, e.atime, e.slab, e.offset]),
     datasets,
     regions,
+    held,
+    retired,
   };
   await writeAtomic(root, 'index.json', new TextEncoder().encode(JSON.stringify(index)));
 }
@@ -644,10 +687,107 @@ async function open(clear) {
       }
     }
   }
-  pins.clear();
-  pinnedTotalBytes = 0;
-  for (const r of Object.values(regions)) pin(r.keys, 1);
+  for (const r of Object.values(regions)) {
+    // Older stores: as the page was given them.
+    r.map = r.map ? new URL(r.map, self.location.href).href : '';
+    r.routing = r.routing ? new URL(r.routing, self.location.href).href : '';
+  }
+  held = {};
+  const version = (v) => v && typeof v.identity === 'string' && typeof v.file === 'string';
+  for (const [u, h] of Object.entries((index && index.held) || {}))
+    if (h && version(h.map) && (h.routing === null || version(h.routing)) && Array.isArray(h.keys)) held[u] = h;
+  retired = index && Array.isArray(index.retired) ? index.retired : [];
+  if (await adopt()) await persist().catch(() => {});
+  repin();
 }
+
+// Regions of an older store, without a version: they are taken to be of the manifests
+// stored, the only ones there are, set apart before the network's replace them. They may
+// be newer than the regions; the page checks (complete).
+async function adopt() {
+  let any = false;
+  for (const url of new Set(Object.values(regions).map((r) => r.map))) {
+    if (held[url]) continue;
+    const keep = async (u) => {
+      try {
+        const bytes = new Uint8Array(await (await (await ddir.getFileHandle(datasetFile(u))).getFile()).arrayBuffer());
+        const identity = await identityOf(bytes);
+        await writeAtomic(ddir, heldFile(u, identity), bytes);
+        return { identity, file: heldFile(u, identity) };
+      } catch {
+        return null;
+      }
+    };
+    const map = await keep(url);
+    if (!map) continue;
+    const r = Object.values(regions).find((o) => o.map === url && o.routing);
+    const routing = r ? await keep(r.routing) : null;
+    held[url] = { map, routing: routing && { url: r.routing, ...routing }, keys: [] };
+    any = true;
+  }
+  return any;
+}
+
+// ---- Other tabs, and the version before ----
+
+const LOCK = 'osm-ng-store';
+// Held as long as this worker lives; before it reads the index.
+const lock = () =>
+  navigator.locks
+    ? new Promise((granted) => {
+        navigator.locks
+          .request(LOCK, { mode: 'shared' }, () => {
+            granted();
+            return new Promise(() => {});
+          })
+          .catch(granted);
+      })
+    : Promise.resolve();
+
+// Whether no other tab has the store open (one of an older build has no lock, but the
+// slabs it opened first).
+async function alone() {
+  if (!navigator.locks) return false;
+  const { held: locks } = await navigator.locks.query();
+  return locks.filter((l) => l.name === LOCK).length === 1 && [...slabs.values()].every((s) => s.handle);
+}
+
+const former = new Set(); // identities held when this page started, no longer
+const writing = new Set(); // manifests written, not in the index yet
+let releaseTimer = null;
+// Removes the retired keys and the manifests no longer held, when no page may need them:
+// neither this one (it runs on them if they changed under it) nor another tab.
+async function release() {
+  releaseTimer = null;
+  if (former.size) return;
+  if (!(await alone())) {
+    releaseTimer = setTimeout(release, 30000);
+    return;
+  }
+  // The index first: a crash must not leave it naming what is removed below.
+  try {
+    await persistNow();
+  } catch {
+    if (!releaseTimer) releaseTimer = setTimeout(release, 30000);
+    return;
+  }
+  if (retired.length) {
+    const live = named();
+    const keys = retired;
+    retired = [];
+    pin(keys, -1);
+    remove(keys.filter((k) => !live.has(k) && !pinned(k)));
+    schedulePersist();
+  }
+  await enqueue(async () => {
+    const files = new Set(writing);
+    for (const h of Object.values(held)) for (const v of [h.map, h.routing]) if (v) files.add(v.file);
+    const old = [];
+    for await (const [name] of ddir.entries()) if (/^d[0-9a-f]+\.[0-9a-f]+$/.test(name) && !files.has(name)) old.push(name);
+    for (const name of old) await ddir.removeEntry(name).catch(() => {});
+  }).catch(() => {});
+}
+const releaseSoon = () => { if (!releaseTimer) releaseTimer = setTimeout(release, 0); };
 
 // ---- Fetching through the worker: hashed before it reaches the page or the disk ----
 
@@ -662,6 +802,8 @@ async function fetchRange(m) {
     if (resp.status !== 206 && resp.status !== 200) throw new Error(`${m.url}: HTTP ${resp.status}`);
     const buf = await resp.arrayBuffer();
     if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (!network) post({ ev: 'reachable' });
+    network = true;
     counters.fetches++;
     counters.fetchedBytes += buf.byteLength;
     const base = resp.status === 200 ? 0 : m.first;
@@ -697,6 +839,11 @@ async function fetchRange(m) {
     }));
     reply(m, { id: m.id, status: resp.status, bytes: buf.byteLength, chunks }, transfer);
   } catch (e) {
+    // fetch, and the reading of the body, throw a TypeError for lack of network only.
+    if (e instanceof TypeError) {
+      network = false;
+      post({ ev: 'unreachable', url: m.url });
+    }
     reply(m, { id: m.id, error: String(e && e.message ? e.message : e), aborted: e && e.name === 'AbortError' });
   } finally {
     aborts.delete(ak);
@@ -763,6 +910,7 @@ async function get(m) {
 
 const datasetFile = (url) => 'd' + blake2b128(new TextEncoder().encode(url));
 const nextFile = (url) => datasetFile(url) + '.next';
+const heldFile = (url, identity) => `${datasetFile(url)}.${identity}`;
 const dropNext = (url) => ddir.removeEntry(nextFile(url)).catch(() => {});
 
 // The identity of a manifest: SHA-256/128 of its bytes for a map manifest of version 8
@@ -840,6 +988,36 @@ async function manifest(m) {
   }
 }
 
+// The version of the regions of a map: its manifests, and whether it is the newest seen.
+async function heldVersion(m) {
+  const h = held[m.url];
+  const read = async (v) => (await (await ddir.getFileHandle(v.file)).getFile()).arrayBuffer();
+  try {
+    if (!h) throw null;
+    const buf = await read(h.map);
+    const same = !!datasets[m.url] && datasets[m.url].identity === h.map.identity;
+    const bufs = [buf];
+    let routing = null;
+    try {
+      if (h.routing) {
+        const b = await read(h.routing);
+        routing = { url: h.routing.url, identity: h.routing.identity, buf: b };
+        bufs.push(b);
+      }
+    } catch {}
+    post({ id: m.id, identity: h.map.identity, buf, routing, same }, bufs);
+  } catch {
+    post({ id: m.id, miss: true });
+  }
+}
+
+// Keys fetched by a page for the version held, or for one no dataset is of yet.
+function addHeld(url, keys) {
+  const have = new Set(held[url].keys);
+  held[url].keys = held[url].keys.concat(keys.filter((k) => !have.has(k) && (have.add(k), true)));
+  schedulePersist();
+}
+
 // The keys of a dataset's current manifest. When its identity changed, the keys of the
 // previous version that nothing else names (another dataset, a region) are removed:
 // the old map is dropped once the new one is in use. With the same identity, the keys
@@ -847,6 +1025,14 @@ async function manifest(m) {
 // its chunks as its pages load, over several visits.
 function dataset(m) {
   const existing = datasets[m.url];
+  if (existing && existing.identity !== m.identity) {
+    // A page running on the version held, or on the one it replaced.
+    const is = (v) => v && v.identity === m.identity;
+    const u = Object.keys(held).find((k) => (k === m.url && is(held[k].map)) || (held[k].routing && held[k].routing.url === m.url && is(held[k].routing)));
+    if (u) addHeld(u, m.keys);
+    else if (former.has(m.identity)) retire(m.keys);
+    if (u || former.has(m.identity)) return post({ id: m.id, dropped: 0 });
+  }
   const d = existing || (datasets[m.url] = { identity: m.identity, keys: [] });
   const before = d.keys;
   const replace = !existing || d.identity !== m.identity || (d.previous && d.previous !== m.identity);
@@ -866,10 +1052,8 @@ function dataset(m) {
   d.identity = m.identity;
   let dropped = 0;
   if (before.length && prevId && prevId !== m.identity) {
-    const live = new Set(m.keys);
-    for (const [u, o] of Object.entries(datasets)) if (u !== m.url) for (const k of o.keys) live.add(k);
-    for (const r of Object.values(regions)) for (const k of r.keys) live.add(k);
-    dropped = remove(before.filter((k) => !live.has(k))).length;
+    const live = named();
+    dropped = remove(before.filter((k) => !live.has(k) && !pinned(k))).length;
   }
   delete d.previous;
   if (changed) schedulePersist();
@@ -878,45 +1062,109 @@ function dataset(m) {
 
 // ---- Regions ----
 
+// Keys that no manifest nor region names any more, but a page still open may use.
+function retire(keys) {
+  const live = named();
+  for (const k of retired) live.add(k);
+  const more = keys.filter((k) => !live.has(k) && live.add(k));
+  retired = retired.concat(more);
+  pin(more, 1);
+}
+
+// Records regions of a map with the version of the map and of its routing that they are
+// of. All the regions of a map are of one version: to change it, all must be given.
 async function regionCommit(m) {
-  const missing = m.keys.filter((k) => !entries.has(k));
-  if (missing.length) {
-    post({ id: m.id, error: `${missing.length} chunks missing`, missing: missing.slice(0, 20) });
-    return;
-  }
-  const hadPending = pending.has(m.tag);
-  const keys = pending.get(m.tag) || [];
-  pending.delete(m.tag);
-  const old = regions[m.name];
-  regions[m.name] = { name: m.name, box: m.box, map: m.map, routing: m.routing, keys: m.keys, bytes: m.bytes, created: now() };
-  pin(m.keys, 1);
-  pin(keys, -1);
-  if (old) pin(old.keys, -1);
+  const version = async (v) => {
+    const bytes = new Uint8Array(v.bytes);
+    const identity = await identityOf(bytes);
+    return { url: v.url, identity, file: heldFile(v.url, identity), bytes };
+  };
+  const map = await version(m.map);
+  const routing = m.routing ? await version(m.routing) : null;
+  const files = [map, routing].filter((v) => v).map((v) => v.file);
+  for (const f of files) writing.add(f);
+  const before = { regions, held, retired };
   try {
-    await persistNow(); // the commit: the region exists once index.json says so
+    for (const v of [map, routing]) if (v) await enqueue(() => writeAtomic(ddir, v.file, v.bytes));
+    // From here to the write of the index, nothing else runs.
+    before.regions = regions;
+    before.held = held;
+    before.retired = retired;
+    const missing = m.regions.flatMap((r) => r.keys).filter((k) => !entries.has(k));
+    if (missing.length) {
+      post({ id: m.id, error: `${missing.length} chunks missing`, missing: missing.slice(0, 20) });
+      return;
+    }
+    const h = held[map.url];
+    const moved =
+      !!h &&
+      (h.map.identity !== map.identity ||
+        (!!h.routing && !!routing && (h.routing.url !== routing.url || h.routing.identity !== routing.identity)));
+    const names = new Set(m.regions.map((r) => r.name));
+    if (moved && Object.values(regions).some((r) => r.map === map.url && !names.has(r.name))) {
+      post({ id: m.id, error: 'the other regions are of another version of the map' });
+      return;
+    }
+    const old = m.regions.map((r) => regions[r.name]).filter((r) => r);
+    regions = { ...regions };
+    for (const r of m.regions)
+      regions[r.name] = { name: r.name, box: r.box, map: map.url, routing: routing ? routing.url : '', keys: r.keys, bytes: r.bytes, created: now(), complete: true };
+    held = {
+      ...held,
+      [map.url]: {
+        map: { identity: map.identity, file: map.file },
+        routing: routing ? { url: routing.url, identity: routing.identity, file: routing.file } : h && !moved ? h.routing : null,
+        keys: h && !moved ? h.keys : [],
+      },
+    };
+    if (moved) retire(old.flatMap((r) => r.keys).concat(h.keys));
+    dropHeld();
+    const tagged = pending.get(m.tag);
+    pending.delete(m.tag);
+    repin();
+    try {
+      await persistNow(); // the commit: the regions are of this version once index.json says so
+    } catch (e) {
+      ({ regions, held, retired } = before);
+      if (tagged) pending.set(m.tag, tagged);
+      repin();
+      throw e;
+    }
+    if (moved) {
+      // m.current: the page that asks runs on the new version, not on the one before.
+      if (!m.current) for (const v of [h.map, h.routing]) if (v) former.add(v.identity);
+      releaseSoon();
+    }
     post({ id: m.id, ok: true });
   } catch (e) {
-    if (old) {
-      regions[m.name] = old;
-      pin(old.keys, 1);
-    } else {
-      delete regions[m.name];
-    }
-    pin(m.keys, -1);
-    if (hadPending) {
-      pending.set(m.tag, keys);
-      pin(keys, 1);
-    }
     post({ id: m.id, error: String(e && e.message ? e.message : e) });
+  } finally {
+    for (const f of files) writing.delete(f);
+  }
+}
+
+// The versions held for maps without a region left.
+function dropHeld() {
+  const maps = new Set(Object.values(regions).map((r) => r.map));
+  for (const [u, h] of Object.entries(held)) {
+    if (maps.has(u)) continue;
+    held = Object.fromEntries(Object.entries(held).filter(([k]) => k !== u));
+    retire(h.keys);
   }
 }
 
 function regionDelete(m) {
   const r = regions[m.name];
   if (r) {
+    const h = held[r.map];
+    const is = (u, v) => !v || (!!datasets[u] && datasets[u].identity === v.identity);
     delete regions[m.name];
-    pin(r.keys, -1);
+    // Of the newest version, its files are the cache's again; else nothing names them.
+    if (h && !(is(r.map, h.map) && is(r.routing, h.routing))) retire(r.keys);
+    dropHeld();
+    repin();
     evict();
+    if (!m.running) releaseSoon();
     schedulePersist();
   }
   post({ id: m.id, ok: !!r });
@@ -937,7 +1185,10 @@ async function stats(m) {
     ...counters,
     usage: estimate ? estimate.usage : -1,
     quota: estimate ? estimate.quota : -1,
-    regions: Object.values(regions).map((r) => ({ name: r.name, box: r.box, map: r.map, routing: r.routing, keys: r.keys.length, bytes: r.bytes, created: r.created })),
+    regions: Object.values(regions).map((r) => ({ name: r.name, box: r.box, map: r.map, routing: r.routing, keys: r.keys.length, bytes: r.bytes, created: r.created,
+      complete: !!r.complete, version: held[r.map] ? held[r.map].map.identity : '',
+      routingVersion: held[r.map] && held[r.map].routing ? held[r.map].routing.identity : '' })),
+    retired: retired.length,
     datasets: Object.entries(datasets).map(([url, d]) => ({ url, identity: d.identity, keys: d.keys.length })),
     // The keys themselves, when asked (tests).
     keys: m.keys ? [...entries.keys()] : undefined,
@@ -966,9 +1217,10 @@ onmessage = (ev) => {
       post({ id: m.id, error: initError });
       return;
     }
-    ready = open(!!m.clear).then(
+    ready = lock().then(() => open(!!m.clear)).then(
       () => {
         evict();
+        releaseSoon();
         post({ id: m.id, keys: [...entries.keys()], bytes: totalBytes, datasets: Object.fromEntries(Object.entries(datasets).map(([u, d]) => [u, d.identity])) });
       },
       (e) => {
@@ -1011,9 +1263,10 @@ onmessage = (ev) => {
         await open(true);
         regions = {};
         datasets = {};
-        pins.clear();
-        pinnedTotalBytes = 0;
+        held = {};
+        retired = [];
         pending.clear();
+        repin();
         post({ ev: 'removed', keys });
         await persistNow().catch(() => {});
         post({ id: m.id });
@@ -1055,6 +1308,8 @@ onmessage = (ev) => {
           return post({ id: m.id, removed: unpinned.length });
         }
         case 'manifest': return manifest(m);
+        case 'held': return heldVersion(m);
+        case 'heldKeys': if (held[m.url]) addHeld(m.url, m.keys); return post({ id: m.id });
         case 'dataset': return dataset(m);
         case 'pin': {
           pending.set(m.tag, (pending.get(m.tag) || []).concat(m.keys));

@@ -3062,6 +3062,49 @@ per visit can be older in the least-recently-used order than the chunks it names
 under a cap it may be evicted first (it is then fetched again; within a downloaded
 region it is pinned).
 
+**Downloaded regions and map updates.** With a downloaded region, the store keeps up to
+two versions of a map: the newest seen, and the one *held*, which the regions are of
+(all the regions of a map are of one version). The held manifests, of the map and of its
+routing, are files of their own (`d/ID.HASH`, named in `index.json` under `held`), that
+only a download replaces; the regions' keys (index pages, map and label chunks, routing,
+elevation) are pinned. The version is chosen once per page, for the map and its routing
+together:
+
+- the network answers in time: the newest, as without a region. What is browsed goes to
+  the store as usual, which leaves less for the update to fetch;
+- no answer, or not within `manifestwait`: the held version. If the network then turns out
+  to have a newer one, now or once the connection is back, a message offers to reload;
+- the connection lost while on the newest version: when a request has failed for lack of
+  network (not one aborted, nor an HTTP error), the view still for a second or two is not
+  complete (or the route lacks data) within a downloaded region, and one more request
+  fails too, the page is opened again on the held version, at the same view. By itself
+  only if nothing else would be lost: with a route, a panel open, the location followed or
+  the full screen, or if that already happened within five minutes, a message offers it
+  instead. Nothing is done without the service worker in control of the page. The view,
+  the points of the route and its profile are kept over these reloads (`sessionStorage`,
+  `osm-ng:resume`).
+
+The drawer of the offline maps shows "Update available" with the bytes to fetch (for which
+it reads the new version's index pages) and an "Update" button; nothing is downloaded by
+itself. The update fetches the missing keys only, so an interrupted one goes on from
+there. Once all the regions are there, the manifests are written, then the regions' keys
+and the version held change in one atomic write of `index.json`: a crash leaves the old
+version or the new one, whole. The files only the old version named are removed when no
+page can be using it (each store worker holds a shared Web Lock; until then they are
+`retired`: still pinned). A tab opened before the update may write back the index it knew,
+hence the old version: the regions are then offered the update again. Downloading a new
+region when the server has another version updates the others with it. A third version
+replaces the newest, never the held one.
+
+A store from before (regions without a version): the manifests stored are taken to be the
+regions', set apart at the first start, before the network's can replace them. If they
+were newer already, the region stays incomplete offline, as it was, until it is updated;
+without a network, a region whose files are all there is marked complete.
+
+The routing's files are not dated: when `NAME.rchunks` is replaced, a page still open on
+the version before has its new range requests refused (state `Stale`), and the held
+version routes from the store only.
+
 **Architecture: a dedicated worker, one OPFS file per chunk.** Measured in headless
 Chrome (200 files of 128 KiB, main-thread time from CDP `Performance.getMetrics`):
 
@@ -3156,9 +3199,13 @@ log); (b) server killed: reload and browser restart give the same pixels and rou
 files removed, the drawing and route equal the new version without the store, and a page
 holding the old manifest when the server switches refuses the new bytes; (d) a 2 MB
 cap (the path of views and routes stores 3.5 MB): evictions, the store under the cap, the first view and route unchanged after;
+(e) a map updated with a region downloaded, its data files under new names or replaced in
+place: the newest version online, the region's whole offline, a slow network, the
+connection lost while on the newest, the update killed on the way then resumed, a second
+tab, a third version, stores without a version recorded;
 (f) region download, then offline: views and pans inside the region complete, random
 routes equal the native full-graph routes (hybrid) and the online strict routes
-(strict); (bench) a cold benchmark path with chunks from the network and from the
+(strict); (g) several regions updated at once, then with a new one downloaded; (bench) a cold benchmark path with chunks from the network and from the
 store. Every wait is bounded: a page that fails or is not ready fails its check with the
 page's errors, a DevTools call without an answer fails after 300 s, and the run stops
 after `OFFLINE_TIMEOUT` seconds (5400) with the report so far; `OFFLINE_QUERY` adds URL

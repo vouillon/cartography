@@ -2,13 +2,14 @@
 """A static file server with HTTP range requests (the chunked maps of M6b are fetched
 by range), threaded, for the viewer and its tests.
 
-    python3 web/serve.py DIR [--port 8000] [--bind ADDR] [--latency MS] [--log FILE]
+    python3 web/serve.py DIR [--port 8000] [--bind ADDR] [--latency MS] [--slow EXT] [--log FILE]
 
 Serves DIR on 127.0.0.1 (--bind 0.0.0.0: on every interface, for a phone on the same
 network; anyone who can reach the machine can then read DIR, so use it on a trusted
 network only, and prefer `adb reverse` over USB). A request with "Range: bytes=a-b" (one range; "a-" and "-n"
 too) gets 206 Partial Content with Content-Range, or 416 when out of the file; other
-requests get the whole file. --latency delays every response by MS milliseconds (to
+requests get the whole file. --latency delays every response (with --slow, those of the
+files ending in EXT only) by MS milliseconds (to
 test fallbacks and cancellation, which a local server is too fast to exercise).
 --log appends one line per request: method, path, range, status, bytes sent, and
 "aborted" when the client went away before the body was sent."""
@@ -24,7 +25,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 RANGE = re.compile(r'^bytes=(\d*)-(\d*)$')
 
 
-def make_handler(directory, latency, log):
+def make_handler(directory, latency, log, slow=''):
     lock = threading.Lock()
 
     class Handler(SimpleHTTPRequestHandler):
@@ -47,7 +48,7 @@ def make_handler(directory, latency, log):
             super().end_headers()
 
         def do_GET(self):
-            if latency:
+            if latency and self.path.split('?')[0].endswith(slow):
                 time.sleep(latency / 1000)
             path = self.translate_path(self.path)
             rng = self.headers.get('Range')
@@ -108,9 +109,10 @@ def main():
     p.add_argument('--port', type=int, default=8000)
     p.add_argument('--bind', default='127.0.0.1', help='address to listen on (default 127.0.0.1)')
     p.add_argument('--latency', type=float, default=0)
+    p.add_argument('--slow', default='', metavar='EXT')
     p.add_argument('--log')
     a = p.parse_args()
-    server = ThreadingHTTPServer((a.bind, a.port), make_handler(a.directory, a.latency, a.log))
+    server = ThreadingHTTPServer((a.bind, a.port), make_handler(a.directory, a.latency, a.log, a.slow))
     server.daemon_threads = True
     if a.bind != '127.0.0.1':
         print(f'WARNING: serving {a.directory} to every host that can reach {a.bind}:{a.port}', file=sys.stderr, flush=True)

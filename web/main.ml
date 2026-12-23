@@ -2417,6 +2417,57 @@ let params name =
 
 let param name = List.nth_opt (params name) 0
 
+(* What a page opened again by itself or by a notice ({!Notice.reload}) keeps of the one
+   before, in the tab's storage: the exact view, the points of the route and its profile
+   (the address has the view it was opened with, or a rounded one). Read once, at most a
+   minute after. *)
+type resumed = {
+  r_newest : bool;  (** For a newer version, not for lack of a network. *)
+  r_view : string;
+  r_route : string option;
+  r_profile : string option;
+}
+
+let resume_key = "osm-ng:resume"
+
+let resumed =
+  let raw : Js.Unsafe.any =
+    Js.Unsafe.fun_call
+      (Js.Unsafe.js_expr
+         "(function(k){ try { var v = sessionStorage.getItem(k); \
+          sessionStorage.removeItem(k); return v; } catch(e){ return null; } \
+          })")
+      [| Js.Unsafe.inject (Js.string resume_key) |]
+  in
+  if Js.Unsafe.equals raw Js.null then None
+  else
+    match String.split_on_char '|' (Js.to_string (Js.Unsafe.coerce raw)) with
+    | [ time; newest; view; route; profile ]
+      when Option.fold ~none:false
+             ~some:(fun t ->
+               Js.to_float (new%js Js.date_now)##getTime -. t <. 60_000.)
+             (float_of_string_opt time) ->
+        let some s = if String.equal s "" then None else Some s in
+        Some
+          {
+            r_newest = String.equal newest "1";
+            r_view = view;
+            r_route = some route;
+            r_profile = some profile;
+          }
+    | _ -> None
+
+let start_view () =
+  match resumed with Some r -> Some r.r_view | None -> param "view"
+
+let start_route () =
+  match resumed with Some r -> r.r_route | None -> param "route"
+
+let start_profile () =
+  match resumed with
+  | Some { r_profile = Some p; _ } -> Some p
+  | _ -> param "profile"
+
 let dpr_param () =
   match Option.bind (param "dpr") float_of_string_opt with
   | Some d when Float.is_finite d -> Some (Float.max 0.25 d)
@@ -3719,7 +3770,7 @@ let attach_route app overlays (r, routing_info) =
   let dx = h.h_frame.origin_x -. frame.origin_x
   and dy = h.h_frame.origin_y -. frame.origin_y in
   let profile =
-    match param "profile" with
+    match start_profile () with
     | Some p ->
         Option.value
           (Array.find_index (fun s -> String.equal s p) h.h_profiles)
@@ -3746,7 +3797,7 @@ let attach_route app overlays (r, routing_info) =
 (* route=lon,lat;lon,lat;... *)
 let route_of_url app =
   let f = app.frame in
-  match (app.route, param "route") with
+  match (app.route, start_route ()) with
   | Some r, Some spec -> (
       let point s =
         match List.map float_of_string_opt (String.split_on_char ',' s) with
@@ -3947,7 +3998,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   let f = frame in
   Camera.fit app.cam ~min_x:f.min_x ~min_y:f.min_y ~max_x:f.max_x ~max_y:f.max_y;
   let initial_view =
-    match Option.bind (param "view") parse_view with
+    match Option.bind (start_view ()) parse_view with
     | Some v -> Some v
     | None -> (
         match hash_view () with
@@ -4015,6 +4066,89 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
               : Js.Unsafe.any Promise.t))
   | None -> ());
   app
+
+(* The points of the route, in frame coordinates. *)
+let route_points app =
+  match app.route with
+  | None -> []
+  | Some r ->
+      List.filter_map (Route_ui.point r)
+        (List.init (Route_ui.last r + 1) Fun.id)
+
+let save_resume app ~newest =
+  let f = app.frame in
+  let lon x = Mercator.lon_of_x (x +. f.origin_x)
+  and lat y = Mercator.lat_of_y (y +. f.origin_y) in
+  let point (x, y) = Printf.sprintf "%.7f,%.7f" (lon x) (lat y) in
+  let route =
+    match route_points app with
+    | _ :: _ :: _ as l -> String.concat ";" (List.map point l)
+    | _ -> ""
+  and profile =
+    match app.route with
+    | Some r -> (Route_ui.profile_names r).(Route_ui.profile r)
+    | None -> ""
+  in
+  let v =
+    Printf.sprintf "%.0f|%d|%.9f,%.9f,%.6f,%.4f|%s|%s"
+      (Js.to_float (new%js Js.date_now)##getTime)
+      (if newest then 1 else 0)
+      (lon app.cam.cx) (lat app.cam.cy) app.cam.zoom app.cam.bearing route
+      profile
+  in
+  ignore
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.js_expr
+          "(function(k,v){ try { sessionStorage.setItem(k,v); } catch(e){} })")
+       [|
+         Js.Unsafe.inject (Js.string resume_key); Js.Unsafe.inject (Js.string v);
+       |])
+
+(* Without a network, on a version of the map which is not that of the downloaded regions
+   ({!Offline.fallback}): the page opened again uses theirs. By itself if there is nothing
+   to lose but the view, which is kept, and at most once in five minutes; else a notice
+   offers it. Not without the service worker, which gives the page. *)
+let fallback app loader : Offline.fallback =
+  let needs () =
+    match route_points app with
+    | _ :: _ :: _ as l
+      when Option.fold ~none:false
+             ~some:(fun r -> Option.is_none (Route_ui.distance_m r))
+             app.route ->
+        `Route l
+    | _ -> if (Chunk_loader.stats loader).complete then `Nothing else `View
+  in
+  let switch () =
+    let can_reload =
+      Js.to_bool
+        (Js.Unsafe.js_expr
+           "Boolean(navigator.serviceWorker && \
+            navigator.serviceWorker.controller)")
+    in
+    let recently () =
+      Js.to_bool
+        (Js.Unsafe.js_expr
+           "(function(){ try { var k = 'osm-ng:fallback', t = Date.now(), l = \
+            Number(sessionStorage.getItem(k)); if (l && t - l < 300000) return \
+            true; sessionStorage.setItem(k, String(t)); return false; } \
+            catch(e){ return true; } })()")
+    and fullscreen =
+      Js.to_bool (Js.Unsafe.js_expr "Boolean(document.fullscreenElement)")
+    in
+    if can_reload then begin
+      (Notice.before_reload := fun () -> save_resume app ~newest:false);
+      if
+        fullscreen || Back.is_open ()
+        || (not (List.is_empty (route_points app)))
+        || Location.is_following app.location
+        || recently ()
+      then
+        app.update_ready
+          (Tr.s "No connection: this area is in your downloaded maps")
+      else Notice.reload ()
+    end
+  in
+  { needs; switch }
 
 let new_canvas ?(depth = false) () =
   let canvas = Dom_html.createCanvas document in
@@ -4144,6 +4278,23 @@ let load_icons app m ~url =
     |> ignore
   in
   attempt 2000.
+
+let fetch_buffer url =
+  Fetch.fetch (Js.string url)
+  |> Promise.then_ (fun (r : Fetch.response Js.t) ->
+      if not (Js.to_bool r##.ok) then
+        reject_msg (Printf.sprintf "%s: HTTP %d" url r##.status)
+      else r##arrayBuffer)
+
+(* The routing of another version than the page's, in a runtime of its own. *)
+let open_routing ~url buf =
+  fetch_buffer (Option.value (param "wasm") ~default:"data/routing.wasm")
+  |> Promise.then_ Routing.instantiate
+  |> Promise.then_ (fun exports ->
+      match Routing.open_any ?store:!Offline.store exports buf ~url with
+      | r -> r
+      | exception (Container.Format_error m | Failure m) ->
+          reject_msg (url ^ ": " ^ m))
 
 let start_map hud url buf ~fetch_ms ~routing =
   let t0 = now () in
@@ -4433,7 +4584,8 @@ let start_map hud url buf ~fetch_ms ~routing =
           a.schedule_save ();
           request a
         end)
-      ~cam:a.cam ~map_url:url ~data_url pages
+      ~fallback:(fallback a loader) ~cam:a.cam ~map_url:url ~data_url
+      ~open_routing pages
       ~dem:(Option.map Relief.directory relief)
       ~routing:(fun () -> Option.map Route_ui.routing a.route)
       ()
@@ -4446,6 +4598,7 @@ let start_map hud url buf ~fetch_ms ~routing =
   | _ -> ());
   update_cta ();
   if Map_manifest.has_icons_file m then load_icons a m ~url;
+  (Notice.before_reload := fun () -> save_resume a ~newest:true);
   Offline.set_on_later (fun () -> a.update_ready (Tr.s "New map version"));
   a
 
@@ -4484,13 +4637,6 @@ let when_shown app k =
          (Js.float 100.))
   in
   poll ()
-
-let fetch_buffer url =
-  Fetch.fetch (Js.string url)
-  |> Promise.then_ (fun (r : Fetch.response Js.t) ->
-      if not (Js.to_bool r##.ok) then
-        reject_msg (Printf.sprintf "%s: HTTP %d" url r##.status)
-      else r##arrayBuffer)
 
 let load_tricodec ~chunked =
   match (chunked, param "decoder") with
@@ -4604,6 +4750,8 @@ let () =
   (* Start OPFS store, manifest fetch, routing fetch, and tricodec compile all
      in parallel; Offline.fetch_manifest awaits Offline.start internally before
      writing/falling back to the store. *)
+  Offline.want_newest :=
+    Option.fold ~none:false ~some:(fun r -> r.r_newest) resumed;
   ignore (Offline.start param : unit Promise.t);
   let map =
     Offline.fetch_manifest url |> Promise.map (fun buf -> (buf, now () -. t0))
@@ -4612,9 +4760,8 @@ let () =
      which does not wait for it. *)
   let late_routing =
     chunked
-    && List.for_all
-         (fun p -> Option.is_none (param p))
-         [ "routing"; "route"; "bench" ]
+    && List.for_all Option.is_none
+         [ param "routing"; start_route (); param "bench" ]
   in
   let routing =
     if late_routing then Promise.resolve None else load_routing ~pack:url

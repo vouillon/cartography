@@ -10,6 +10,7 @@ type t = {
   keys : unit String_tbl.t;  (** The keys present, as the worker last said. *)
   mutable persisted : bool option;
   verify : bool;  (** Hash what is read, too. *)
+  mutable on_network : [ `Lost of string | `Back ] -> unit;
 }
 
 let get_field (o : Js.Unsafe.any) name : Js.Unsafe.any =
@@ -66,6 +67,8 @@ let on_message t (ev : Js.Unsafe.any) =
       | "stored" -> String_tbl.replace t.keys (to_string (get_field d "key")) ()
       | "removed" ->
           List.iter (String_tbl.remove t.keys) (strings (get_field d "keys"))
+      | "unreachable" -> t.on_network (`Lost (to_string (get_field d "url")))
+      | "reachable" -> t.on_network `Back
       | _ -> ()
     else
       let id = int_of_float (to_float (get_field d "id")) in
@@ -131,6 +134,7 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
             keys = String_tbl.create 4096;
             persisted = None;
             verify;
+            on_network = ignore;
           }
         in
         let failed, fail_init, _ = Promise.with_resolvers () in
@@ -208,6 +212,7 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
 let has t k = String_tbl.mem t.keys k
 let forget t k = String_tbl.remove t.keys k
 let verify t = t.verify
+let set_on_network t f = t.on_network <- f
 let key_count t = String_tbl.length t.keys
 
 let get t key ~length =
@@ -475,6 +480,20 @@ let fetch_manifest ?(load = fetch_network) ?(wait = default_wait)
                       : unit Promise.t);
                   Promise.resolve m))
 
+let keep_aside t ~url (buf : Typed_array.arrayBuffer Js.t) =
+  let copy = buf##slice 0 buf##.byteLength in
+  request t
+    ~transfer:[| inj copy |]
+    [
+      ("op", str "manifest");
+      ("url", str (absolute url));
+      ("bytes", inj copy);
+      ("later", inj Js._true);
+    ]
+  |> Promise.then_ (fun d ->
+      if defined d "error" then reject_msg (to_string (get_field d "error"))
+      else Promise.resolve (to_string (get_field d "identity")))
+
 let dataset t ~url ~identity keys =
   request t
     [
@@ -496,25 +515,100 @@ let pin t ~tag keys =
 let unpin t ~tag =
   request t [ ("op", str "unpin"); ("tag", str tag) ] |> Promise.map ignore
 
-let commit_region t ~tag ~name ~box ~map ~routing ~bytes keys =
-  request t
+type region = {
+  name : string;
+  box : float array;
+  bytes : float;
+  keys : string list;
+}
+
+type manifests = {
+  map : string * Typed_array.arrayBuffer Js.t;
+  routing : (string * Typed_array.arrayBuffer Js.t) option;
+}
+
+let commit_regions t ~tag ~current v regions =
+  let transfer = ref [] in
+  let manifest (url, (buf : Typed_array.arrayBuffer Js.t)) =
+    let copy = buf##slice 0 buf##.byteLength in
+    transfer := inj copy :: !transfer;
+    inj (Js.Unsafe.obj [| ("url", str (absolute url)); ("bytes", inj copy) |])
+  in
+  let map = manifest v.map in
+  let routing =
+    match v.routing with None -> inj Js.null | Some r -> manifest r
+  in
+  let region r =
+    Js.Unsafe.obj
+      [|
+        ("name", str r.name);
+        ("box", inj (Js.array (Array.map Js.number_of_float r.box)));
+        ("bytes", num r.bytes);
+        ("keys", js_strings r.keys);
+      |]
+  in
+  request t ~transfer:(Array.of_list !transfer)
     [
       ("op", str "region");
       ("tag", str tag);
-      ("name", str name);
-      ("box", inj (Js.array (Array.map Js.number_of_float box)));
-      ("map", str map);
-      ("routing", str routing);
-      ("bytes", num bytes);
-      ("keys", js_strings keys);
+      ("map", map);
+      ("routing", routing);
+      ("current", inj (Js.bool current));
+      ("regions", inj (Js.array (Array.of_list (List.map region regions))));
     ]
   |> Promise.map (fun d ->
       if defined d "error" then Error (to_string (get_field d "error"))
       else Ok ())
 
-let delete_region t name =
-  request t [ ("op", str "regionDelete"); ("name", str name) ]
+let delete_region t ~running name =
+  request t
+    [
+      ("op", str "regionDelete");
+      ("name", str name);
+      ("running", inj (Js.bool running));
+    ]
   |> Promise.map ignore
+
+type held = {
+  h_identity : string;
+  h_buf : Typed_array.arrayBuffer Js.t;
+  h_routing : (string * string * Typed_array.arrayBuffer Js.t) option;
+  h_same : bool;
+}
+
+let held t url =
+  request t [ ("op", str "held"); ("url", str (absolute url)) ]
+  |> Promise.map (fun d ->
+      if defined d "miss" || defined d "error" then None
+      else
+        let buf o : Typed_array.arrayBuffer Js.t =
+          Js.Unsafe.coerce (get_field o "buf")
+        in
+        Some
+          {
+            h_identity = to_string (get_field d "identity");
+            h_buf = buf d;
+            h_routing =
+              (if defined d "routing" then
+                 let r = get_field d "routing" in
+                 Some
+                   ( to_string (get_field r "url"),
+                     to_string (get_field r "identity"),
+                     buf r )
+               else None);
+            h_same = Js.to_bool (Js.Unsafe.coerce (get_field d "same"));
+          })
+  |> Promise.catch (fun _ -> Promise.resolve None)
+
+let add_held_keys t ~url keys =
+  ignore
+    (request t
+       [
+         ("op", str "heldKeys");
+         ("url", str (absolute url));
+         ("keys", js_strings keys);
+       ]
+    |> Promise.catch (fun _ -> Promise.resolve (inj Js.null)))
 
 (* ---- Control ---- *)
 
@@ -522,7 +616,7 @@ let idle t = request t [ ("op", str "idle") ] |> Promise.map ignore
 
 let clear t =
   request t [ ("op", str "clear") ]
-  |> Promise.map (fun _ -> String_tbl.reset t.keys)
+  |> Promise.map (fun _ -> String_tbl.reset (t : t).keys)
 
 let clear_cache t = request t [ ("op", str "clearCache") ] |> Promise.map ignore
 

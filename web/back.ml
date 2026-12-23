@@ -76,6 +76,7 @@ let set key is_open close =
     sync ()
   end
 
+let is_open () = not (List.is_empty !layers)
 let stop () = stopped := true
 
 let replace_hash hash =

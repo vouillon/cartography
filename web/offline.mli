@@ -43,8 +43,14 @@ val start : (string -> string option) -> unit Promise.t
 val fetch_manifest : string -> Typed_array.arrayBuffer Js.t Promise.t
 (** A manifest ([NAME.map], [NAME.rcells]) through {!Store.fetch_manifest}: the
     network if it answers at once, else the stored copy; its identity and origin
-    are kept for {!register_map} and the hook. Other URLs (a monolithic
-    [.routing] pack): the network only. *)
+    are kept for {!register_map} and the hook. When regions of the map are
+    downloaded, their version ({!Store.held}) is used instead of the stored
+    copy, and the routing's manifest is always of the version chosen for the
+    map. Other URLs (a monolithic [.routing] pack): the network only. *)
+
+val want_newest : bool ref
+(** Set before {!fetch_manifest}: the page was reloaded for a newer version, the
+    network has 10 s to answer. *)
 
 val set_on_later : (unit -> unit) -> unit
 (** Called once if the network has another version of the map than the stored
@@ -89,13 +95,27 @@ val add_shell_urls : Js.Unsafe.any -> unit
     which the page's own list does not see: the worker loads them): cached with
     the page's, or at once if those already were. *)
 
+type fallback = {
+  needs : unit -> [ `Nothing | `View | `Route of (float * float) list ];
+      (** What of the view, or of the route between these points, is missing. *)
+  switch : unit -> unit;  (** Opens the page again, or offers to. *)
+}
+(** The page runs on the newest version of the map, the downloaded regions are
+    of an older one, and the network is lost (a request failed, and another one
+    after it): [switch] is called, once until the network is back, when a region
+    covers what [needs] says. Without a network, the page opened again runs on
+    the version of the regions ({!fetch_manifest}). *)
+
 val install_regions :
   ?container:Js_of_ocaml.Dom.node Js_of_ocaml.Js.t ->
   ?on_focus:(float array -> unit) ->
   ?on_toast:(string -> unit) ->
+  ?fallback:fallback ->
   cam:Camera.t ->
   map_url:string ->
   data_url:string ->
+  open_routing:
+    (url:string -> Typed_array.arrayBuffer Js.t -> Routing.t Promise.t) ->
   Map_pages.t ->
   routing:(unit -> Routing.t option) ->
   dem:Dem_stack.t option Promise.t option ->
@@ -111,4 +131,13 @@ val install_regions :
     floating region button and the outlines of the downloaded regions
     ({!Region_overlay}) for the current camera and [toggle_drawer ()] opens or
     closes the Offline Maps drawer; [here ()] says what the region in view is
-    and whether it is downloaded. *)
+    and whether it is downloaded.
+
+    The regions of a map are all of one version. When the server has another
+    one, the drawer says so, with the bytes to fetch, and updates them on
+    demand: what is missing is fetched, then all of them change version at once
+    ({!Store.commit_regions}); what an interrupted update fetched is not fetched
+    again. [open_routing] opens the routing of another version than the page's,
+    to know its cells. Test hooks: [__map.regionUpdate()] (a promise of the
+    bytes to fetch, null without an update), then [__map.updateRegions()] (of
+    the bytes fetched, or an error). *)

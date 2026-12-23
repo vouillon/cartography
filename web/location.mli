@@ -54,6 +54,9 @@ val position : t -> (float * float) option
 val is_locating : t -> bool
 (** True while waiting for an initial geolocation fix. *)
 
+val is_following : t -> bool
+(** True while the map stays centred on the location. *)
+
 val ensure_watching : t -> interactive:bool -> unit
 (** Starts watching GPS position (without changing camera follow mode or panning
     the map). When [interactive] is true, shows a toast on geolocation error. *)
