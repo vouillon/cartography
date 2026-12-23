@@ -4,7 +4,7 @@
 ; README.md.
 
 (executables
- (names main label_worker)
+ (names main label_worker patch_worker)
  (modes js wasm)
  (flags
   (:standard -open Prelude -alert ++poly))
@@ -43,6 +43,10 @@
   label_worker.bc.js
   label_worker.bc.wasm.js
   (glob_files_rec label_worker.bc.wasm.assets/**)
+  ; The worker of the updates of downloaded regions
+  patch_worker.bc.js
+  patch_worker.bc.wasm.js
+  (glob_files_rec patch_worker.bc.wasm.assets/**)
   (glob_files data/*.pack)
   (glob_files data/*.dempack)
   dem_worker.js

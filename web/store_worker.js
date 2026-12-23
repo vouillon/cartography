@@ -1230,14 +1230,14 @@ onmessage = (ev) => {
     );
     return;
   }
-  // A port of another worker (the label worker's): its requests are handled as the
-  // page's, answered on the port.
+  // A port of another worker (the label worker's, the patch worker's): its requests are
+  // handled as the page's, answered on the port.
   if (m.op === 'port') {
     const port = m.port;
     const portId = nextPortId++;
     port.onmessage = (e) => {
       const r = e.data;
-      if (r.op !== 'get' && r.op !== 'fetch' && r.op !== 'abort') return;
+      if (r.op !== 'get' && r.op !== 'put' && r.op !== 'fetch' && r.op !== 'abort') return;
       r.port = port;
       r.portId = portId;
       onmessage({ data: r });
@@ -1295,9 +1295,9 @@ onmessage = (ev) => {
           return tracked(verify(m.key, bytes).then((ok) => {
             if (!ok) {
               counters.stale++;
-              return post({ id: m.id, ok: false });
+              return reply(m, { id: m.id, ok: false });
             }
-            return store(m.key, bytes).then((saved) => post({ id: m.id, ok: saved }));
+            return store(m.key, bytes).then((saved) => reply(m, { id: m.id, ok: saved }));
           }));
         }
         case 'remove': remove(m.keys); return post({ id: m.id });

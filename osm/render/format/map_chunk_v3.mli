@@ -133,6 +133,19 @@ val to_bytes_flat :
 (** Like {!to_bytes_sub}, with unboxed [feat_id] bigarray and flat [mp_feat] /
     [mp_extra] arrays to avoid per-feature heap boxing. *)
 
+val geometry_to_string : t -> string
+(** The geometry prefix alone, from what {!read_geometry} gives: the same bytes
+    (the coding has no choice left).
+    @raise Container.Format_error if {!check_geometry} fails. *)
+
+val tail_to_string : info:int array -> ids:string -> string
+(** The tail from the [feat_info] codes and the bytes of [feat_id_delta], as
+    {!read_tail} gives them. *)
+
+val read_tail : string -> int array * string
+(** The inverse, from the tail alone; the ids are counted, not decoded.
+    @raise Container.Format_error *)
+
 val read : Container.source -> t
 (** The whole chunk (prefix and tail, exactly) decoded, every check of §4.7
     made.

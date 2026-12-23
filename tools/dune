@@ -3,6 +3,7 @@
  (public_name osmq)
  (libraries
   engine
+  engine_pool
   osm_base
   osm_pbf
   osm_routing

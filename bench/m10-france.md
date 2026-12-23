@@ -11599,3 +11599,50 @@ to the byte, as are those without `--previous` and those of the tools before the
 the last five of seven rounds): 1.19 s before, 1.20 s fresh, 1.24 s with the partition
 written, 0.93 s reused (orders: 304, 309, 315 and 57 ms). The partition file is 0.89 MB,
 for 9.57 MB of `.rchunks`. France was not built.
+
+## Patches for the updates of downloaded map regions (December 23, 2026)
+
+`osmq map-patch OLD.map NEW.map` makes, of each chunk that changed, a patch from the old
+map's chunks, which an update of a downloaded region fetches instead (`web/README.md`,
+"Offline (M8)", "Patches"). Measured on the two extracts of Luxembourg of the section
+above, every changed chunk of the new map:
+
+| | changed | whole, bytes | patches, bytes | |
+|---|---|---|---|---|
+| geometry (prefixes) | 586 | 19,720,349 | 468,365 | 2.4% |
+| labels (deflated) | 482 | 3,876,164 | 150,091 | 3.9% |
+| index pages | 7 | 130,208 | 33,222 | 25.5% |
+| **all** | **1,075** | **23,726,721** | **651,678** | **2.7%** |
+
+None is left without a patch. The index of the patches takes 5,437 bytes more. The new
+manifest is fetched whole (267,096 bytes): it is what tells that there is an update.
+
+**An update in the browser** (`offline.sh`, check h with `OFFLINE_PAIR`: the whole country
+as one region, headless Chrome on the laptop, a local server, no routing):
+
+| bytes fetched | whole chunks | patches |
+|---|---|---|
+| chunks, or their patches | 26,551,817 | 614,914 |
+| index pages, or their patches | 130,208 | 33,222 |
+| index of the patches | 0 | 5,437 |
+| manifest (uncompressed) | 267,096 | 267,096 |
+| **all** | **26,949,121** | **920,669** |
+| requests, without the manifest | 133 | 4 |
+
+The whole chunks are 23.6 MB, but requests span the short gaps between them: 3.0 MB more,
+tails and chunks already there. Likewise the first download of the region (33.5 MB of
+chunks and pages) fetches 36.8 MB: nearly all of the tails (3.3 MB), which the store does
+not keep. Not changed; so tails have no patches.
+
+**Time and memory.** Making the patches: 1.6 s (5.3 s CPU, 4 domains), 98 MB; the files are
+the same with 1 domain. Applying them: 3.3 s for the 1,068 chunks with a release build
+(3 ms each, one after the other; unpacking the references 0.9 s, applying and packing
+1.5 s), against 0.8 s for the whole chunks, whose 26 MB cost nothing here: on this machine
+patches are the faster below some 80 Mbit/s. It is done in a worker, whose heap stayed under 45 MB, garbage
+included; the page had no task over 50 ms. Not measured on a phone.
+
+**Choices.** Up to 3 references a chunk: 5 give 652,971 bytes, 2 give 650,421. Labels are
+compared inflated and deflated again to zlib's bytes, so that the manifest's hash proves
+them as it does the geometry; all 482 come out the same. The routing chunks are still
+fetched whole. France was not run: the files are written as they are made and the memory
+is the two manifests and a few MB a domain, but neither was checked at that size.

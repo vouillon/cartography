@@ -5,7 +5,8 @@
 # pixels and route; c: a regenerated map and cell pack, nothing stale drawn nor routed
 # on; d: eviction under a small cap; e: a map updated on the server while a region of the
 # version before is downloaded; f: region download, then offline views and routes
-# equal to native full-graph routes; g: several regions updated together; bench: frame times of a cold benchmark path with
+# equal to native full-graph routes; g: several regions updated together; h: an
+# update through patches; bench: frame times of a cold benchmark path with
 # the chunks from the network and from the store).
 #
 # Data (not in web/data): OFFLINE_DATA (default _build-offline/data at the root, ignored
@@ -22,13 +23,16 @@
 # (WORK, default _build-offline/run): the server log, the browser profiles (OPFS lives
 # there, hence not under /tmp), deleted at the end.
 #
-#   web/test/offline.sh                 (CHECKS="a b c d e f g bench" by default;
+#   web/test/offline.sh                 (CHECKS="a b c d e f g h bench" by default;
 #                                        REGIONS="luxembourg paris" for a and b;
 #                                        OSM_NG_GL as the other tests, OSM_NG_BUILD_DIR;
 #                                        OFFLINE_TIMEOUT, default 5400 s: the whole run;
 #                                        OFFLINE_QUERY=K=V&...: added to every page's URL;
 #                                        OFFLINE_SHOT=FILE.png: the drawer with an update, in g;
-#                                        OFFLINE_POIS, OFFLINE_REGION_VIEWS: check f, below)
+#                                        OFFLINE_POIS, OFFLINE_REGION_VIEWS: check f, below;
+#                                        OFFLINE_PAIR="OLD.map NEW.map LON,LAT,ZOOM": two versions
+#                                        of a map (their other files beside) and a view of all
+#                                        of it, whose update h measures)
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}
 cd "$(dirname "$0")/../.."
@@ -37,18 +41,18 @@ DATA=${OFFLINE_DATA:-$ROOT/_build-offline/data}
 PACKS=${PACKS:-$DATA/packs}
 WORK=${WORK:-$ROOT/_build-offline/run}
 export OFFLINE_DATA="$DATA" PACKS
-CHECKS=${CHECKS:-a b c d e f g bench}
+CHECKS=${CHECKS:-a b c d e f g h bench}
 REGIONS=${REGIONS:-luxembourg paris}
 dune build --root . --build-dir "$BUILD" @web/site
 (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
-# The data sets the checks need: a and b each region, c and e the two versions of Monaco, d, f
+# The data sets the checks need: a and b each region, c, e, g and h the two versions of Monaco, d, f
 # and bench Luxembourg.
 sets=
 has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 for c in $CHECKS; do
   case $c in
     a|b) for r in $REGIONS; do has "$sets" "$r" || sets="$sets $r"; done ;;
-    c|e|g) has "$sets" regen || sets="$sets regen" ;;
+    c|e|g|h) has "$sets" regen || sets="$sets regen" ;;
     d|f|bench) has "$sets" luxembourg || sets="$sets luxembourg" ;;
     *) echo "offline.sh: unknown check $c" >&2; exit 2 ;;
   esac
@@ -94,14 +98,26 @@ if has "$ready" paris; then
 fi
 REGEN=
 has "$ready" regen && REGEN=$DATA/regen
-# e, g: the versions under names of their own, as web/deploy_map.py publishes a map.
-if [ -n "$REGEN" ] && { has "$CHECKS" e || has "$CHECKS" g; }; then
+# e, g, h: the versions under names of their own, as web/deploy_map.py publishes a map.
+if [ -n "$REGEN" ] && { has "$CHECKS" e || has "$CHECKS" g || has "$CHECKS" h; }; then
   mkdir -p "$WORK/dated"
   for v in 1 2; do
     "$ROOT/$BUILD/default/tools/osmq.exe" map-split "$REGEN/v$v/regen.map" --out "$WORK/dated" --name "regen-v$v" > /dev/null
   done
   # A third version: another manifest for the first one's content.
   "$ROOT/$BUILD/default/tools/osmq.exe" map-split "$REGEN/v1/regen.map" --out "$WORK/dated" --name regen-v3 > /dev/null
+  # h: the patches from each version to the next.
+  for v in "v1 v2" "v2 v3"; do
+    "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$WORK/dated/regen-${v% *}.map" "$WORK/dated/regen-${v#* }.map" > /dev/null
+  done
+fi
+if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then
+  mkdir -p "$WORK/pair"
+  set -- $OFFLINE_PAIR
+  for f in "$1" "$2"; do
+    for x in map mapidx chunks; do ln -s "$(realpath "${f%.map}.$x")" "$WORK/pair/"; done
+  done
+  "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$1" "$2" --out "$WORK/pair" > /dev/null
 fi
 PORT=${PORT:-8843}
 python3 - "$WORK" "$PORT" "$ROOT" "$REGEN" "$PACKS" "${OSM_NG_GL:-swiftshader}" "$CHECKS" "$REGIONS" <<'PY'
@@ -121,6 +137,11 @@ if 'paris' in regions.split() and os.path.exists(f'{site}/data/idf/paris.rcells'
     # No native reference: the IdF pack takes more memory than the test's budget.
     plan['regions'].append({'name': 'paris', 'map': 'data/idf/paris.map', 'routing': 'data/idf/paris.rcells',
                             'view': [2.3475, 48.8550, 15], 'route': [[2.3380, 48.8530], [2.3560, 48.8580]], 'profile': 'car'})
+if os.environ.get('OFFLINE_PAIR') and 'h' in checks.split():
+    old, new, view = os.environ['OFFLINE_PAIR'].split()
+    x, y, z = map(float, view.split(','))
+    plan['pair'] = {'dir': f'{work}/pair', 'old': os.path.basename(old), 'next': os.path.basename(new), 'view': [x, y, z],
+                    'views': [[x, y, 14], [x + .03, y - .05, 16], [x - .05, y + .08, 12]]}
 if regen:
     plan['regen'] = {'dir': regen, 'view': [7.4225, 43.7342, 16], 'route': [[7.4206, 43.7312], [7.4235, 43.7355]],
                      'midView': [7.4180, 43.7320, 17], 'panTo': [[7.4330, 43.7470, 17], [7.4250, 43.7400, 13], [7.4250, 43.7400, 11]],
@@ -168,7 +189,7 @@ if [ -n "$skipped" ]; then
   for c in $CHECKS; do
     case $c in
       a|b) for r in $REGIONS; do has "$skipped" "$r" && missed="$missed $c($r)"; done ;;
-      c|e|g) has "$skipped" regen && missed="$missed $c" ;;
+      c|e|g|h) has "$skipped" regen && missed="$missed $c" ;;
       *) has "$skipped" luxembourg && missed="$missed $c" ;;
     esac
   done

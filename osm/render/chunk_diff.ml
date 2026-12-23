@@ -1,0 +1,144 @@
+module P = Map_format.Chunk_patch
+module Bp32 = Map_format.Bp32
+
+(* The least bytes that a copy is looked for of (what is hashed), and that a copy resumed
+   where the last one would be without the literals between must have: its operation is
+   short, the literals took the place of as many bytes. *)
+let least = 8
+let least_resumed = 4
+let max_tries = 64
+
+(* A copy as long is taken without looking further. *)
+let long = 512
+
+let hash s i bits =
+  let h = Int64.mul (String.get_int64_le s i) 0x9E3779B97F4A7C15L in
+  Int64.to_int (Int64.shift_right_logical h (64 - bits))
+
+(* The operations and literals to make [b] from [a]. *)
+let diff a b =
+  let na = String.length a and nb = String.length b in
+  let bits =
+    let rec go k = if k < 20 && 1 lsl k < na then go (k + 1) else k in
+    go 10
+  in
+  let head = Array.make (1 lsl bits) (-1)
+  and next = Array.make (max 1 na) (-1) in
+  for i = na - least downto 0 do
+    let h = hash a i bits in
+    next.(i) <- head.(h);
+    head.(h) <- i
+  done;
+  let common i j =
+    let most = min (na - i) (nb - j) in
+    let l = ref 0 in
+    while
+      !l + 8 <= most
+      && Int64.equal
+           (String.get_int64_le a (i + !l))
+           (String.get_int64_le b (j + !l))
+    do
+      l := !l + 8
+    done;
+    while !l < most && Char.equal a.[i + !l] b.[j + !l] do
+      incr l
+    done;
+    !l
+  in
+  let ops = Buffer.create 1024 and literals = Buffer.create 1024 in
+  (* [first]: the literals not written yet; [end_]: of the last copy, in [a]. *)
+  let first = ref 0 and end_ = ref 0 in
+  let best = ref 0 and best_at = ref 0 in
+  (* The longest copy for [j], the one of the least move of equals. *)
+  let search j =
+    best := 0;
+    let resumed = !end_ + j - !first in
+    (if resumed < na then
+       let l = common resumed j in
+       if l >= least_resumed then begin
+         best := l;
+         best_at := resumed
+       end);
+    if !best < long && j + least <= nb then begin
+      let rec go i tries =
+        if i >= 0 && tries > 0 then begin
+          let l = common i j in
+          if
+            l >= least
+            && (l > !best
+               || (l = !best && abs (i - !end_) < abs (!best_at - !end_)))
+          then begin
+            best := l;
+            best_at := i
+          end;
+          go next.(i) (tries - 1)
+        end
+      in
+      go head.(hash b j bits) max_tries
+    end
+  in
+  let j = ref 0 in
+  while !j < nb do
+    search !j;
+    if !best = 0 then incr j
+    else begin
+      (* A longer one from the next byte is better. *)
+      let l = !best and at = !best_at in
+      let wait =
+        l < 32
+        && !j + 1 < nb
+        && begin
+          search (!j + 1);
+          !best > l + 1
+        end
+      in
+      if wait then incr j
+      else begin
+        Bp32.put_uleb_int ops (!j - !first);
+        Buffer.add_substring literals b !first (!j - !first);
+        Bp32.put_uleb_int ops (Bp32.zigzag32 (at - !end_));
+        Bp32.put_uleb_int ops l;
+        j := !j + l;
+        first := !j;
+        end_ := at + l
+      end
+    end
+  done;
+  Bp32.put_uleb_int ops (nb - !first);
+  Buffer.add_substring literals b !first (nb - !first);
+  (Buffer.contents ops, Buffer.contents literals)
+
+(* Which references the operations copy from. *)
+let used references ops =
+  let lengths = Array.of_list (List.map String.length references) in
+  let used = Array.map (fun _ -> false) lengths in
+  let pos = ref 0 and end_ = ref 0 in
+  let get () = Bp32.get_uleb_int ops ~pos in
+  ignore (get () : int);
+  while !pos < String.length ops do
+    let start = !end_ + Bp32.unzigzag32 (get ()) in
+    end_ := start + get ();
+    let first = ref 0 in
+    Array.iteri
+      (fun k l ->
+        if start < !first + l && !end_ > !first then used.(k) <- true;
+        first := !first + l)
+      lengths;
+    ignore (get () : int)
+  done;
+  used
+
+let patch ~references chunk =
+  let make (ops, literals) =
+    P.to_string ~size:(String.length chunk) ~ops ~literals
+      ~deflate:(Deflate.deflate_raw ~level:9)
+  in
+  let d = diff (String.concat "" references) chunk in
+  let used = used references (fst d) in
+  let all = List.mapi (fun k r -> (k, r)) references in
+  let kept = List.filter (fun (k, _) -> used.(k)) all in
+  if List.length kept = List.length all then (make d, List.map fst all)
+  else
+    (* Without the others: what is left may still be used less (then given for
+       nothing). *)
+    (make (diff (String.concat "" (List.map snd kept)) chunk), List.map fst kept)

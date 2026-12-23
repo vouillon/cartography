@@ -261,13 +261,9 @@ let check t =
 
 (* ---- Writing ---- *)
 
-let to_bytes_sub ~encode_rice_zigzag ~routes ~head ~part_lens ~part_lens_len
-    ~multi_parts ~multi_parts_len ~anchors ~anchors_len ~deltas ~deltas_len
-    ~coded ~feat_info ~feat_id ~nf =
-  check_sub ~head ~part_lens ~part_lens_len ~multi_parts ~multi_parts_len
-    ~anchors_len ~deltas_len ~feat_info ~feat_id ~nf;
+(* The geometry prefix: [sections] its first six, in order. *)
+let put_prefix b ~routes ~(head : head) sections =
   let h = head in
-  let b = Buffer.create 4096 in
   Buffer.add_string b magic;
   check_routes head routes;
   Buffer.add_int32_le b
@@ -294,6 +290,23 @@ let to_bytes_sub ~encode_rice_zigzag ~routes ~head ~part_lens ~part_lens_len
       Bp32.put_uleb_int b g.feature_count)
     h.groups;
   let sections =
+    sections @ if String.length routes = 0 then [] else [ routes ]
+  in
+  List.iter (fun s -> Bp32.put_uleb_int b (String.length s)) sections;
+  List.iter (Buffer.add_string b) sections
+
+let put_tail b ~info ~ids =
+  Bp32.put_uleb_int b (String.length info);
+  Buffer.add_string b info;
+  Buffer.add_string b ids
+
+let to_bytes_sub ~encode_rice_zigzag ~routes ~head ~part_lens ~part_lens_len
+    ~multi_parts ~multi_parts_len ~anchors ~anchors_len ~deltas ~deltas_len
+    ~coded ~feat_info ~feat_id ~nf =
+  check_sub ~head ~part_lens ~part_lens_len ~multi_parts ~multi_parts_len
+    ~anchors_len ~deltas_len ~feat_info ~feat_id ~nf;
+  let b = Buffer.create 4096 in
+  put_prefix b ~routes ~head
     [
       Bp32.encode_len part_lens part_lens_len;
       Bp32.encode_multi_parts_len multi_parts multi_parts_len;
@@ -301,15 +314,10 @@ let to_bytes_sub ~encode_rice_zigzag ~routes ~head ~part_lens ~part_lens_len
       encode_rice_zigzag deltas deltas_len;
       coded.topology;
       coded.bits;
-    ]
-    @ if String.length routes = 0 then [] else [ routes ]
-  in
-  List.iter (fun s -> Bp32.put_uleb_int b (String.length s)) sections;
-  List.iter (Buffer.add_string b) sections;
-  let info = Bp32.encode_rle3_len feat_info nf in
-  Bp32.put_uleb_int b (String.length info);
-  Buffer.add_string b info;
-  Buffer.add_string b (Bp32.encode_deltas64_len feat_id nf);
+    ];
+  put_tail b
+    ~info:(Bp32.encode_rle3_len feat_info nf)
+    ~ids:(Bp32.encode_deltas64_len feat_id nf);
   Buffer.to_bytes b
 
 let to_bytes_flat ~encode_rice_zigzag ~routes ~head ~part_lens ~part_lens_len
@@ -340,34 +348,8 @@ let to_bytes_flat ~encode_rice_zigzag ~routes ~head ~part_lens ~part_lens_len
     let v = Array.unsafe_get feat_info i in
     if v < 0 || v > 7 then fail "feature info %d outside 3 bits" i
   done;
-  let h = head in
   let b = Buffer.create 4096 in
-  Buffer.add_string b magic;
-  check_routes head routes;
-  Buffer.add_int32_le b
-    (Int32.of_int (if String.length routes = 0 then 4 else version));
-  List.iter
-    (fun v -> Buffer.add_int64_le b (Int64.bits_of_float v))
-    [
-      float h.tier;
-      h.origin_x;
-      h.origin_y;
-      h.box.min_x;
-      h.box.min_y;
-      h.box.max_x;
-      h.box.max_y;
-      h.quantum;
-    ];
-  Bp32.put_uleb_int b (Array.length h.groups);
-  Array.iter
-    (fun g ->
-      Bp32.put_uleb_int b g.cls;
-      Buffer.add_uint8 b (g.bucket lor (layout_code g.layout lsl 4));
-      Bp32.put_uleb_int b g.point_count;
-      Bp32.put_uleb_int b g.index_count;
-      Bp32.put_uleb_int b g.feature_count)
-    h.groups;
-  let sections =
+  put_prefix b ~routes ~head
     [
       Bp32.encode_len part_lens part_lens_len;
       Bp32.encode_multi_parts_flat mp_feat mp_extra multi_parts_len;
@@ -375,15 +357,10 @@ let to_bytes_flat ~encode_rice_zigzag ~routes ~head ~part_lens ~part_lens_len
       encode_rice_zigzag deltas deltas_len;
       coded.topology;
       coded.bits;
-    ]
-    @ if String.length routes = 0 then [] else [ routes ]
-  in
-  List.iter (fun s -> Bp32.put_uleb_int b (String.length s)) sections;
-  List.iter (Buffer.add_string b) sections;
-  let info = Bp32.encode_rle3_len feat_info nf in
-  Bp32.put_uleb_int b (String.length info);
-  Buffer.add_string b info;
-  Buffer.add_string b (Bp32.encode_deltas64_ba feat_id nf);
+    ];
+  put_tail b
+    ~info:(Bp32.encode_rle3_len feat_info nf)
+    ~ids:(Bp32.encode_deltas64_ba feat_id nf);
   Buffer.to_bytes b
 
 let to_bytes_with ~encode_rice_zigzag t =
@@ -397,6 +374,25 @@ let to_bytes_with ~encode_rice_zigzag t =
     ~feat_id:t.feat_id ~nf:(Array.length t.feat_info)
 
 let to_bytes t = to_bytes_with ~encode_rice_zigzag:Rice32.encode_zigzag t
+
+let geometry_to_string t =
+  check_geometry t;
+  let b = Buffer.create 65536 in
+  put_prefix b ~routes:t.routes ~head:t.head
+    [
+      Bp32.encode t.part_lens;
+      Bp32.encode_multi_parts t.multi_parts;
+      Rice32.encode_zigzag t.anchors;
+      Rice32.encode_zigzag t.deltas;
+      t.coded.topology;
+      t.coded.bits;
+    ];
+  Buffer.contents b
+
+let tail_to_string ~info ~ids =
+  let b = Buffer.create (String.length ids + 256) in
+  put_tail b ~info:(Bp32.encode_rle3 info) ~ids;
+  Buffer.contents b
 
 (* ---- Reading ---- *)
 
@@ -544,6 +540,13 @@ let tail_sections tail =
   ( String.sub tail !pos n,
     String.sub tail (!pos + n) (String.length tail - !pos - n),
     !pos )
+
+(* The features are not told by the tail: counted from its ids. *)
+let read_tail tail =
+  let info, ids, _ = tail_sections tail in
+  let nf = ref 0 in
+  String.iter (fun c -> if Char.code c < 128 then incr nf) ids;
+  wrap (fun () -> (Bp32.decode_rle3 info ~count:!nf, ids))
 
 let metadata tail head =
   let nf = features head in

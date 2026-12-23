@@ -137,7 +137,8 @@ val install_regions :
     one, the drawer says so, with the bytes to fetch, and updates them on
     demand: what is missing is fetched, then all of them change version at once
     ({!Store.commit_regions}); what an interrupted update fetched is not fetched
-    again. [open_routing] opens the routing of another version than the page's,
-    to know its cells. Test hooks: [__map.regionUpdate()] (a promise of the
-    bytes to fetch, null without an update), then [__map.updateRegions()] (of
-    the bytes fetched, or an error). *)
+    again. The map's chunks are made from patches when the server has some
+    ({!Patches}). [open_routing] opens the routing of another version than the
+    page's, to know its cells. Test hooks: [__map.regionUpdate()] (a promise of
+    the bytes to fetch, null without an update), then [__map.updateRegions()]
+    (of the bytes fetched, or an error). *)

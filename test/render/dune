@@ -238,3 +238,19 @@
  (name test_markings)
  (modules test_markings)
  (libraries engine osm_geometry osm_render map_format))
+
+; The patches between two builds of a map (Chunk_unpack, Chunk_patch, Patch_set,
+; Map_patch), and zlib's compressor in OCaml against the library.
+
+(test
+ (name test_chunk_patch)
+ (modules test_chunk_patch)
+ (libraries engine osm_base osm_geometry osm_render map_format)
+ (deps
+  (glob_files %{project_root}/data/monaco-latest.osm.pbf)
+  (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))
+ (action
+  (run
+   %{test}
+   %{project_root}/data/monaco-latest.osm.pbf
+   %{project_root}/data/liechtenstein-latest.osm.pbf)))

@@ -53,7 +53,9 @@ let start param =
               |> Option.map (fun m -> m *. 1048576.)
             in
             Option.iter
-              (fun n -> range_max := max 1 n)
+              (fun n ->
+                range_max := max 1 n;
+                Patches.max_range := min !Patches.max_range !range_max)
               (Option.bind (param "rangemax") int_of_string_opt);
             manifest_wait :=
               Option.bind (param "manifestwait") float_of_string_opt;
@@ -577,6 +579,8 @@ let register_shell ~on_update param =
 type item = { key : string; offset : float; length : int }
 
 type plan = {
+  pages : int list;  (** Of the map: their numbers in the manifest. *)
+  chunks : int list;
   page_items : item list;  (** Pages of the map index file (M10). *)
   map_items : item list;
   map_parts : float array;  (** Cut points of the map data file (version 15). *)
@@ -695,7 +699,7 @@ let pages_of (m : Map_manifest.t) box =
    is given, map/label chunks and routing pages/cells whose boxes (grown by the
    routing margin for routing) do not intersect the region's polygon are omitted
    so curved regions don't pull neighbouring areas. *)
-let rec plan_box store ?rings (x0, y0, x1, y1) pages
+let rec plan_box store ?rings ?patches (x0, y0, x1, y1) pages
     (routing : Routing.t option) dem =
   let box = { Map_chunk.min_x = x0; min_y = y0; max_x = x1; max_y = y1 } in
   let m = Map_pages.manifest pages in
@@ -731,7 +735,13 @@ let rec plan_box store ?rings (x0, y0, x1, y1) pages
     | Some r, _ :: _ -> Routing.fetch_pages r r_pages
     | _ -> Promise.resolve ()
   in
-  Promise.all [ Map_pages.load pages ps; load_r_pages ]
+  Promise.all
+    [
+      Promise.then_
+        (fun () -> Map_pages.load pages ps)
+        (Patches.make_pages store patches ps);
+      load_r_pages;
+    ]
   |> Promise.then_ (fun _ ->
       match dem with None -> Promise.resolve None | Some p -> p)
   |> Promise.then_ (function
@@ -890,6 +900,8 @@ and plan_loaded store ?rings (m : Map_manifest.t) ps r_pages (x0, y0, x1, y1)
   let lon x = Mercator.lon_of_x (x +. f.origin_x)
   and lat y = Mercator.lat_of_y (y +. f.origin_y) in
   {
+    pages = ps;
+    chunks = map_chunks;
     page_items;
     map_items;
     map_parts = m.data_parts;
@@ -959,86 +971,132 @@ let plan_keys p =
     (p.page_items @ p.map_items @ p.routing_page_items @ p.routing_items
    @ p.dem_items @ p.dem_pages)
 
-(* [commit ~tag] records what was downloaded, once all of it is stored. *)
-let download store p ~name ~data_url ~index_url ~routing ~commit ~progress =
+(* Where the files of a version of the map are fetched. *)
+type sources = {
+  data_url : string;
+  index_url : string;
+  routing : Routing.t option;
+}
+
+(* The requests for what is not stored, but the keys of [made]. *)
+let whole_requests store p src ~made =
+  let seen = String_tbl.create 64 in
+  List.iter (fun k -> String_tbl.replace seen k ()) made;
+  requests store ~seen ~url:src.index_url ~gap:4096 p.page_items
+  @ requests store ~parts:p.map_parts ~seen ~url:src.data_url ~gap:(32 * 1024)
+      p.map_items
+  @ List.concat_map
+      (fun (url, items) -> requests store ~seen ~url ~gap:0 items)
+      p.dem_sources
+  @
+  match Option.bind src.routing Routing.cells with
+  | Some c ->
+      requests store ~seen ~url:c.index_url ~gap:4096 p.routing_page_items
+      @ requests store ~parts:c.manifest.c_chunk_parts ~seen ~url:c.chunks_url
+          ~gap:16384 p.routing_items
+  | None -> []
+
+let range_bytes (r : item Chunk_policy.range) = r.last -. r.first +. 1.
+let requests_bytes l = List.fold_left (fun n (_, r) -> n +. range_bytes r) 0. l
+
+(* What {!download} fetches: the patches, the chunks without, and what lies between
+   those fetched together. *)
+let fetch_bytes store p src ~jobs =
+  Patches.bytes jobs
+  +. requests_bytes
+       (whole_requests store p src ~made:(List.map Patches.key jobs))
+
+(* The chunks of [jobs] are made from their patches first, then what is missing is
+   fetched whole. [progress] is given the bytes fetched and to fetch in all: more than
+   announced only if patches fail. [commit ~tag] records what was downloaded, once all
+   of it is stored. *)
+let download store p src ~name ~jobs ~commit ~progress =
   let t0 = now () in
   let tag = Printf.sprintf "download-%s-%.0f" name t0 in
   let keys = plan_keys p in
   let done_bytes = ref 0. and fetched = ref 0. in
   let aborted = ref false and next_job = ref 0 in
   let active : (int * (unit -> unit)) list ref = ref [] in
+  let start abort =
+    let jid = !next_job in
+    incr next_job;
+    active := (jid, abort) :: !active;
+    fun () -> active := List.filter (fun (id, _) -> id <> jid) !active
+  in
   let abort_all () =
     aborted := true;
     let live = !active in
     active := [];
     List.iter (fun (_, f) -> f ()) live
   in
-  let make_jobs () =
-    let seen = String_tbl.create 64 in
-    (* Built after Store.pin so every prior eviction event is reflected in Store.has
-       and pinned entries cannot be evicted before commit. *)
-    (requests store ~seen ~url:index_url ~gap:4096 p.page_items
-    @ requests store ~parts:p.map_parts ~seen ~url:data_url ~gap:(32 * 1024)
-        p.map_items
-    @ List.concat_map
-        (fun (url, items) -> requests store ~seen ~url ~gap:0 items)
-        p.dem_sources
-    @
-    match Option.bind routing Routing.cells with
-    | Some c ->
-        requests store ~seen ~url:c.index_url ~gap:4096 p.routing_page_items
-        @ requests store ~parts:c.manifest.c_chunk_parts ~seen ~url:c.chunks_url
-            ~gap:16384 p.routing_items
-    | None -> [])
-    |> List.map (fun (url, (r : item Chunk_policy.range)) () ->
-        if !aborted then Promise.resolve ()
-        else
-          let items =
-            List.map (fun it -> (it.key, it.offset, it.length)) r.items
-          in
-          let jid = !next_job in
-          incr next_job;
-          let req, abort =
-            Store.fetch store ~url ~first:r.first ~last:r.last items
-          in
-          active := (jid, abort) :: !active;
-          let drop () =
-            active := List.filter (fun (id, _) -> id <> jid) !active
-          in
-          req
-          |> Promise.then_
-               ~on_error:(fun e ->
-                 drop ();
-                 abort_all ();
-                 Promise.reject e)
-               (fun (res : Store.fetched) ->
-                 drop ();
-                 if !aborted then Promise.resolve ()
-                 else begin
-                   fetched := !fetched +. float res.bytes;
-                   match
-                     List.find_opt (fun (_, b) -> Option.is_none b) res.chunks
-                   with
-                   | Some (k, _) ->
-                       abort_all ();
-                       reject_msg
-                         (Printf.sprintf
-                            "%s: chunk %s differs from its manifest (rebuilt \
-                             on the server: reload)"
-                            url k)
-                   | None ->
-                       done_bytes :=
-                         !done_bytes
-                         +. List.fold_left
-                              (fun a it -> a +. float it.length)
-                              0. r.items;
-                       progress !done_bytes;
-                       Promise.resolve ()
-                 end))
+  let make_chunks () =
+    if List.is_empty jobs || !aborted then Promise.resolve []
+    else
+      let total = fetch_bytes store p src ~jobs in
+      let r =
+        Patches.run store jobs ~progress:(fun d ->
+            if not !aborted then progress d total)
+      in
+      let drop = start r.abort in
+      r.result
+      |> Promise.then_ (fun (r : Patches.result) ->
+          drop ();
+          fetched := r.received;
+          done_bytes := Patches.bytes jobs;
+          match r.lost with
+          | Some e -> reject_msg e
+          | None -> Promise.resolve r.made)
+  in
+  (* Built after Store.pin so every prior eviction event is reflected in Store.has
+     and pinned entries cannot be evicted before commit. *)
+  let fetch_whole made =
+    let requests = whole_requests store p src ~made in
+    let total = !done_bytes +. requests_bytes requests in
+    pool ~aborted 4
+      (List.map
+         (fun (url, (r : item Chunk_policy.range)) () ->
+           if !aborted then Promise.resolve ()
+           else
+             let items =
+               List.map (fun it -> (it.key, it.offset, it.length)) r.items
+             in
+             let req, abort =
+               Store.fetch store ~url ~first:r.first ~last:r.last items
+             in
+             let drop = start abort in
+             req
+             |> Promise.then_
+                  ~on_error:(fun e ->
+                    drop ();
+                    abort_all ();
+                    Promise.reject e)
+                  (fun (res : Store.fetched) ->
+                    drop ();
+                    if !aborted then Promise.resolve ()
+                    else begin
+                      fetched := !fetched +. float res.bytes;
+                      match
+                        List.find_opt
+                          (fun (_, b) -> Option.is_none b)
+                          res.chunks
+                      with
+                      | Some (k, _) ->
+                          abort_all ();
+                          reject_msg
+                            (Printf.sprintf
+                               "%s: chunk %s differs from its manifest \
+                                (rebuilt on the server: reload)"
+                               url k)
+                      | None ->
+                          done_bytes := !done_bytes +. range_bytes r;
+                          progress !done_bytes total;
+                          Promise.resolve ()
+                    end))
+         requests)
   in
   let p_done =
-    Store.pin store ~tag keys
-    |> Promise.then_ (fun () -> pool ~aborted 4 (make_jobs ()))
+    Store.pin store ~tag keys |> Promise.then_ make_chunks
+    |> Promise.then_ fetch_whole
     |> Promise.then_ (fun () ->
         if !aborted then reject_msg "cancelled" else Store.idle store)
     |> Promise.then_ (fun () ->
@@ -1074,6 +1132,8 @@ let merge store plans =
   | first :: _ ->
       {
         first with
+        pages = all (fun p -> p.pages);
+        chunks = all (fun p -> p.chunks);
         page_items = all (fun p -> p.page_items);
         map_items = all (fun p -> p.map_items);
         routing_page_items = all (fun p -> p.routing_page_items);
@@ -1093,6 +1153,8 @@ type version = {
   v_routing :
     (string * Typed_array.arrayBuffer Js.t * string * Routing.t) option;
   v_page : bool;  (** The page's. *)
+  v_patches : Patches.t option;
+      (** To it from the version of the regions, if the server has them. *)
 }
 
 type fallback = {
@@ -1324,6 +1386,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
           v_pages = pages;
           v_routing;
           v_page = true;
+          v_patches = None;
         }
       in
       (* The regions downloaded are recorded with the version they are of. *)
@@ -1341,7 +1404,9 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
       (* Of the page's version. *)
       let download_here p ~name ~progress =
         let v = page_version () in
-        download store p ~name ~data_url ~index_url ~routing:(routing ())
+        download store p
+          { data_url; index_url; routing = routing () }
+          ~name ~jobs:[]
           ~commit:(commit v [ (name, p) ])
           ~progress
       in
@@ -1415,10 +1480,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                   p.box.(2) p.box.(3)
               in
               let dl, _abort =
-                download_here p ~name ~progress:(fun d ->
+                download_here p ~name ~progress:(fun d total ->
                     set_text
                       (Printf.sprintf "downloading: %.1f / %.1f MB" (mb d)
-                         (mb p.missing)))
+                         (mb total)))
               in
               ignore
                 (dl
@@ -1514,7 +1579,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
       in
       let plan_region v sr =
         let rings, box = area (Map_pages.manifest v.v_pages).frame sr in
-        plan_box store ?rings box v.v_pages
+        plan_box store ?rings ?patches:v.v_patches box v.v_pages
           (Option.map (fun (_, _, _, r) -> r) v.v_routing)
           dem
         |> Promise.map (fun p -> (sr.s_name, p))
@@ -1552,6 +1617,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                   v_pages;
                   v_routing;
                   v_page = same_map && same;
+                  v_patches = None;
                 })
       in
       (* The server's version now. *)
@@ -1580,6 +1646,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                 get u
                 |> Promise.then_ (fun (b, id) ->
                     open_version map (Some (u, b, id))))
+        |> Promise.then_ (fun v ->
+            Patches.find store ~map_url ~identity:v.v_id
+              (Map_pages.manifest v.v_pages)
+            |> Promise.map (fun v_patches -> { v with v_patches }))
       in
       let close_version v =
         match v.v_routing with
@@ -1591,10 +1661,30 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             Routing.close r
         | _ -> ()
       in
-      (* Fetches what is missing for the regions planned in a version, then has them all
-         change to it at once. *)
-      let download_all v plans ~name ~progress =
+      let sources v =
+        let vm = Map_pages.manifest v.v_pages in
+        let dir = Filename.dirname map_url in
+        {
+          data_url = Filename.concat dir vm.data;
+          index_url = Filename.concat dir vm.paging.index;
+          routing = Option.map (fun (_, _, _, r) -> r) v.v_routing;
+        }
+      in
+      (* What the regions planned in a version need, the patches to use for it, and the
+         bytes to fetch. *)
+      let to_fetch v plans =
         let p = merge store (List.map snd plans) in
+        (* The pages just loaded may still be on their way to the store. *)
+        Store.idle store
+        |> Promise.then_ (fun () ->
+            match v.v_patches with
+            | None -> Promise.resolve []
+            | Some t -> Patches.jobs t ~chunks:p.chunks ~pages:p.pages)
+        |> Promise.map (fun jobs ->
+            (p, jobs, fetch_bytes store p (sources v) ~jobs))
+      in
+      (* Fetches it, then has the regions all change to this version at once. *)
+      let download_all v plans (p, jobs, _) ~name ~progress =
         if not v.v_page then
           Store.add_held_keys store ~url:map_url (plan_keys p);
         let vm = Map_pages.manifest v.v_pages in
@@ -1604,14 +1694,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             Promise.resolve ()
           else cache_shell_url (Filename.concat dir vm.extras.icons_file)
         in
-        ( p,
-          download store p ~name
-            ~data_url:(Filename.concat dir vm.data)
-            ~index_url:(Filename.concat dir vm.paging.index)
-            ~routing:(Option.map (fun (_, _, _, r) -> r) v.v_routing)
-            ~commit:(fun ~tag ->
-              Promise.then_ (fun () -> commit v plans ~tag) icons)
-            ~progress )
+        download store p (sources v) ~name ~jobs
+          ~commit:(fun ~tag ->
+            Promise.then_ (fun () -> commit v plans ~tag) icons)
+          ~progress
       in
       (* The regions to change to the server's version, and the bytes to fetch. *)
       let update : (version * (string * plan) list * float) option ref =
@@ -1983,17 +2069,19 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
           set_status preparing;
           prepare ()
           |> Promise.then_ (fun (v, plans) ->
+              to_fetch v plans |> Promise.map (fun need -> (v, plans, need)))
+          |> Promise.then_ (fun (v, plans, ((_, _, total) as need)) ->
               if !cancelled then Promise.resolve (Error "cancelled")
               else begin
-                let total = ref "" in
-                let progress d = set_status (status (mb_text (mb d)) !total) in
-                let p, (dl, abort) = download_all v plans ~name ~progress in
-                total := mb_text (mb p.missing);
+                let progress d total =
+                  set_status (status (mb_text (mb d)) (mb_text (mb total)))
+                in
+                let dl, abort = download_all v plans need ~name ~progress in
                 (abort_fn :=
                    fun () ->
                      cancelled := true;
                      abort ());
-                progress 0.;
+                progress 0. total;
                 Promise.map
                   (fun res ->
                     (* The page stays on its version: the next one has the new one. *)
@@ -2032,7 +2120,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             let dx = m.frame.origin_x -. f.origin_x
             and dy = m.frame.origin_y -. f.origin_y in
             let x0, y0, x1, y1 = r.frame_box in
-            plan_box store
+            plan_box store ?patches:v.v_patches
               ~rings:
                 (List.map
                    (Array.map (fun (x, y) -> (x +. dx, y +. dy)))
@@ -2082,11 +2170,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                 end
                 else
                   plan_regions v regions
-                  |> Promise.map (fun plans ->
-                      let missing =
-                        (merge store (List.map snd plans)).missing
-                      in
-                      set_update (Some (v, plans, missing))))
+                  |> Promise.then_ (fun plans ->
+                      to_fetch v plans
+                      |> Promise.map (fun (_, _, bytes) ->
+                          set_update (Some (v, plans, bytes)))))
             |> Promise.map refresh_drawer
             |> Promise.catch (fun _ -> Promise.resolve ())
       and start_update () =
@@ -2330,7 +2417,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                   |> Promise.then_ (fun p ->
                       let dl, _ =
                         download_here p ~name:(Js.to_string name)
-                          ~progress:ignore
+                          ~progress:(fun _ _ -> ())
                       in
                       dl |> Promise.map (fun r -> (p, r)))
                   |> Promise.map (fun (p, r) ->

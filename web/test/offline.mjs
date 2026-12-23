@@ -50,6 +50,12 @@
 //      the endpoints, so they need not be the full graph's).
 //   g  several regions of one map, by the drawer's buttons: updated at once, then with a
 //      new one downloaded while they are of an older version; all whole offline each time.
+//   h  an update through patches (osmq map-patch), the server without any, then with them:
+//      one request for their index, fewer bytes, as many as announced, offline v2's pixels
+//      and routes, v1's files gone; the server lost and the browser killed on the way, then
+//      only the rest fetched; patches or their index damaged or missing: whole chunks
+//      instead, the same update. Then g with patches. With OFFLINE_PAIR, the update of a
+//      whole map, measured: bytes, time, the page's longest task, the worker's memory.
 //   bench  a cold benchmark path (plan.bench), chunks from the network (store=0) then
 //      from the store, alternating; the store rounds must make no range request.
 //
@@ -62,7 +68,7 @@
 
 import { spawn } from 'node:child_process';
 import { cchRoute } from './native.mjs';
-import { readFileSync, writeFileSync, existsSync, rmSync, mkdirSync, symlinkSync, renameSync, unlinkSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, rmSync, mkdirSync, symlinkSync, renameSync, readdirSync, unlinkSync, statSync, cpSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -254,8 +260,8 @@ async function load(b, query, opts = {}) {
   p.stats = await p.ev('__map.stats()');
   return p;
 }
-// The files beside a map that may be missing (places, metro lines, named regions).
-const optional = (e) => /404 .*\.(places|transit|regions)\.json/.test(e);
+// The files beside a map that may be missing (places, metro lines, named regions, patches).
+const optional = (e) => /404 .*\.((places|transit|regions)\.json|patchidx)/.test(e);
 // The app shell wholly in the service worker's cache (the label worker's part, sent once it
 // started, too): before the server stops.
 const shellCached = async (p) => {
@@ -593,6 +599,18 @@ function publisher(kind) {
   };
   for (const f of ['regen.map', 'regen.mapidx', 'regen.chunks', 'regen.rcellsidx']) try { unlinkSync(data(f)); } catch {}
   if (dated) for (const v of ['v1', 'v2', 'v3']) for (const x of ['chunks', 'mapidx']) link(join(g.dated, `regen-${v}.${x}`), `regen-${v}.${x}`);
+  // The patches between the versions: from their files, unlinked, or files of our own.
+  const patches = (on, { idx, set } = {}) => {
+    const names = readdirSync(g.dated).filter((f) => /\.(patchidx|patches)$/.test(f));
+    for (const f of names) {
+      try { unlinkSync(data(f)); } catch {}
+      const own = f.endsWith('.patchidx') ? idx : set;
+      if (!on || own === null) continue;
+      if (own) writeFileSync(data(f), own(readFileSync(join(g.dated, f))));
+      else link(join(g.dated, f), f);
+    }
+  };
+  if (dated) patches(false);
   const path = (v) => (dated ? join(g.dated, `regen-${v}.map`) : join(g.dir, v, 'regen.map'));
   const cells = (v, f) => join(g.dir, v === 'v3' ? 'v1' : v, f);
   const use = (v) => {
@@ -601,7 +619,7 @@ function publisher(kind) {
     link(path(v), 'regen.map');
   };
   const of = (v) => ({ map: manifestKeys(path(v)), cells: manifestKeys(cells(v, 'regen.rcells')) });
-  return { use, path, of, id: (v) => manifestKeys(path(v)).identity };
+  return { use, path, of, patches, id: (v) => manifestKeys(path(v)).identity };
 }
 const regenRoute = () => ({ map: 'data/regen.map', routing: 'data/regen.rcells', route: plan.regen.route, profile: 'foot' });
 // Three views of the region, the last two not opened on v2 by the checks before the update.
@@ -787,9 +805,9 @@ async function updated(kind) {
   if (!(await becomes(p, `__map.regions().then((l) => l.length === 1 && l[0].version === '${id.v2}')`))) fail(`${what}: the region is not of v2 after the update`);
   const ranges = requestsSince(mark).filter((x) => x.range);
   const fetched = ranges.reduce((a, x) => a + x.bytes, 0);
-  if (size2 > size1 - got) fail(`${what}: ${size2} bytes to fetch after the interruption, ${size1} before, ${got} stored`);
-  // Besides what is missing, only the short gaps (rangemax / 4) that requests span.
-  if (fetched < size2 || fetched > size2 + 4 * 2048 * ranges.length || fetched >= size1) fail(`${what}: ${fetched} bytes fetched, ${size2} missing`);
+  // What was stored may lie in the short gaps (rangemax / 4) that requests span.
+  if (size2 > size1 - got + 2048 * ranges.length || size2 >= size1) fail(`${what}: ${size2} bytes to fetch after the interruption, ${size1} before, ${got} stored`);
+  if (fetched !== size2) fail(`${what}: ${fetched} bytes fetched, ${size2} announced`);
   note(`update: ${kB(size1)} to fetch, killed with ${kB(got)} stored; then ${kB(size2)} to fetch, ${kB(fetched)} fetched (${k1.size} files were there)`);
   if (!(await becomes(p, "!document.getElementById('btn-update-regions')", 10000))) fail(`${what}: the update still offered after it`);
   await p.ev('__map.storeIdle()');
@@ -857,10 +875,12 @@ async function updated(kind) {
 
 // g: several regions, by the drawer's buttons: the update of two at once, then a new
 // region downloaded while they are of an older version, which updates them with it.
-async function severalRegions() {
-  const what = 'g';
-  report.push('several regions of a map updated:');
+async function severalRegions(patches = false) {
+  const what = patches ? 'h (g)' : 'g';
+  report.push(`several regions of a map updated${patches ? ', with patches' : ''}:`);
   const pub = publisher('dated');
+  pub.patches(patches);
+  const mark = logLines().length;
   const box = (x0, x1) => ({ box: [x0, 43.72, x1, 43.755], rings: [[[x0, 43.72], [x1, 43.72], [x1, 43.755], [x0, 43.755], [x0, 43.72]]] });
   const named = [['West', 7.405, 7.419], ['Middle', 7.419, 7.427], ['East', 7.427, 7.445]];
   const json = join(plan.site, 'data', 'regen.regions.json');
@@ -935,9 +955,246 @@ async function severalRegions() {
   await versions(p, ['West', 'Middle', 'East'], 'v3', 'a region added');
   await done(p);
   await offlineOn('v3', ['West', 'Middle', 'East'], 'a region added on a newer version');
+  const made = requestsSince(mark).filter((x) => x.path.endsWith('.patches') && x.status === 206);
+  if (patches ? !['v2', 'v3'].every((v) => made.some((x) => x.path.includes(`regen-${v}.`))) : made.length) fail(`${what}: ${made.length} requests for patches`);
+  pub.patches(false);
   await close(b);
   rmSync(profile, { recursive: true, force: true });
   rmSync(json, { force: true });
+}
+
+// h: an update through patches, each case from a copy of the same profile.
+const sum = (rs) => rs.reduce((a, x) => a + x.bytes, 0);
+async function throughPatches() {
+  const what = 'h';
+  report.push('a region updated through patches:');
+  const pub = publisher('dated');
+  const id = { v1: pub.id('v1'), v2: pub.id('v2') };
+  const old = { v1: pub.of('v1'), v2: pub.of('v2') };
+  const base = join(plan.work, 'profile-patches');
+  rmSync(base, { recursive: true, force: true });
+  let b = await launch(base);
+  const before = await regionOfV1(b, what, pub);
+  pub.use('v2');
+  await startServer();
+  const ref2 = await look(b, what, 'v2 without the store', { extra: '&store=0' });
+  await close(b);
+  await stopServer();
+  const plain = { ...regenRoute(), route: null };
+  const page = (b, extra = '') => load(b, query({ ...plain, view: plan.regen.view }, extra));
+  // The requests for the map of v2 and its patches.
+  const seen = (mark) => {
+    const rs = requestsSince(mark); // (serve.py logs a missing file as -1 byte, without a range)
+    const of = (re) => rs.filter((x) => re.test(x.path));
+    return { all: rs.filter((x) => x.range), idx: of(/\.patchidx$/), patches: of(/\.patches$/), chunks: of(/regen-v2\.chunks$/), pages: of(/regen-v2\.mapidx$/) };
+  };
+  const check = async (b, name) => {
+    let p = await page(b);
+    await becomes(p, '__map.store().then((s) => s.retired === 0)', 40000);
+    await p.ev('__map.storeIdle()');
+    const all2 = new Set(old.v2.map.keys.concat(old.v2.cells.keys));
+    const left = (await p.ev('__map.store(true)')).keys.filter((k) => !all2.has(k));
+    if (left.length) fail(`${what} ${name}: ${left.length} files of v1 only left`);
+    const l = await p.ev('__map.regions()');
+    if (l.length !== 1 || l[0].version !== id.v2 || !l[0].complete) fail(`${what} ${name}: regions ${JSON.stringify(l)}`);
+    await p.detach();
+    await close(b);
+    await stopServer();
+    b = await launch(join(plan.work, 'profile-patches-run'));
+    sameLook(what, `${name}: offline = v2 without the store`, await look(b, what, name, { offline: true, id: id.v2 }), ref2);
+    // Every file read again and hashed.
+    p = await page(b, '&storeverify=1');
+    const s = await p.ev('__map.store()');
+    if (s.corrupt) fail(`${what} ${name}: ${s.corrupt} damaged files`);
+    await p.detach();
+    await close(b);
+  };
+  const run = async (name, publish, expect) => {
+    progress(`h: ${name}`);
+    const profile = join(plan.work, 'profile-patches-run');
+    rmSync(profile, { recursive: true, force: true });
+    cpSync(base, profile, { recursive: true });
+    publish();
+    await startServer();
+    const b = await launch(profile);
+    const p = await page(b);
+    const mark = logLines().length;
+    const size = await p.ev('__map.regionUpdate()');
+    const looked = seen(mark);
+    const mark2 = logLines().length;
+    const res = await p.ev('__map.updateRegions()');
+    if (typeof res !== 'number') fail(`${what} ${name}: update: ${res}`);
+    await p.ev('__map.storeIdle()');
+    const got = seen(mark2);
+    const err = await realErrors(p, false);
+    if (err.filter((e) => !/(404|416) .*\.(patches|patchidx)/.test(e)).length) fail(`${what} ${name}: errors ${JSON.stringify(err).slice(0, 300)}`);
+    await p.detach();
+    // (A second one for an index cut after its head.)
+    if (!looked.idx.length || looked.idx.length > (name === 'an index cut short' ? 2 : 1) || got.idx.length) fail(`${what} ${name}: ${looked.idx.length} and ${got.idx.length} requests for the index of the patches`);
+    note(`${name}: ${kB(size)} announced, ${kB(sum(got.all))} fetched (patches ${kB(sum(got.patches.filter((x) => x.status === 206)))} in ${got.patches.length} requests, whole map chunks ${kB(sum(got.chunks))} in ${got.chunks.length}); before, index pages ${kB(sum(looked.pages))}, patches of pages ${kB(sum(looked.patches.filter((x) => x.status === 206)))}, their index ${kB(sum(looked.idx.filter((x) => x.status === 206)))}`);
+    expect({ size, got, looked, fetched: sum(got.all.filter((x) => x.status === 206)) });
+    await check(b, name);
+    return { size, got, looked };
+  };
+  const flipped = (s) => { const t = Buffer.from(s); for (let i = 1000; i < t.length; i += 1500) t[i] ^= 0x55; return t; };
+  const exact = (name, r) => { if (r.fetched !== r.size) fail(`${what} ${name}: ${r.fetched} bytes fetched, ${r.size} announced`); };
+  const whole = await run('no patches on the server', () => pub.patches(false), (r) => {
+    exact('no patches on the server', r);
+    if (r.got.patches.length || !r.got.chunks.length) fail(`${what}: no patches on the server, but ${r.got.patches.length} requests for them`);
+  });
+  const wholeMap = sum(whole.got.chunks);
+  const good = await run('patches', () => pub.patches(true), (r) => {
+    exact('patches', r);
+    const map = sum(r.got.patches) + sum(r.got.chunks);
+    if (!r.got.patches.length || map > wholeMap / 2) fail(`${what}: ${map} bytes for the map with patches, ${wholeMap} without`);
+  });
+  await run('damaged patches', () => pub.patches(true, { set: flipped }), (r) => {
+    if (r.size !== good.size) fail(`${what}: damaged patches: ${r.size} announced`);
+    if (!r.got.patches.length || !r.got.chunks.length || sum(r.got.chunks) > wholeMap) fail(`${what}: damaged patches: ${r.got.chunks.length} requests for whole chunks`);
+  });
+  await run('no file of patches', () => pub.patches(true, { set: null }), (r) => {
+    if (r.got.patches.length !== 1 || r.got.patches[0].bytes !== -1 || sum(r.got.chunks) !== wholeMap) fail(`${what}: no file of patches: ${r.got.patches.length} requests for it, ${sum(r.got.chunks)} bytes of whole chunks`);
+  });
+  await run('truncated patches', () => pub.patches(true, { set: (s) => s.subarray(0, s.length / 2) }), (r) => {
+    if (!r.got.chunks.length) fail(`${what}: truncated patches: no whole chunk fetched`);
+  });
+  for (const [name, idx] of [['a damaged index', (s) => { const t = Buffer.from(s); t[100] ^= 1; return t; }], ['an index cut short', (s) => s.subarray(0, 90)], ['another file as index', () => Buffer.from('<!DOCTYPE html>'.repeat(100))]])
+    await run(name, () => pub.patches(true, { idx }), (r) => {
+      exact(name, r);
+      if (r.got.patches.length || sum(r.got.chunks) !== wholeMap) fail(`${what}: ${name}: ${r.got.patches.length} requests for patches`);
+    });
+
+  // The server lost, then the browser killed, on the way.
+  progress('h: interrupted');
+  const profile = join(plan.work, 'profile-patches-run');
+  rmSync(profile, { recursive: true, force: true });
+  cpSync(base, profile, { recursive: true });
+  pub.patches(true);
+  const part = async (stop) => {
+    await startServer(200, '.patches');
+    b = await launch(profile);
+    const p = await page(b, '&rangemax=2048');
+    const size = await p.ev('__map.regionUpdate()');
+    const puts = (await p.ev('__map.store()')).puts;
+    const mark = logLines().length;
+    await p.ev('void (window.__done = null, __map.updateRegions().then((r) => { window.__done = r; }))');
+    let got = 0;
+    for (let i = 0; i < 400 && got < 10; i++) { await sleep(20); got = (await p.ev('__map.store()')).puts - puts; }
+    if (!got || (await p.ev('window.__done')) !== null) fail(`${what}: ${stop}: not interrupted on the way (${got} chunks)`);
+    if (stop === 'server lost') {
+      await stopServer();
+      if (!(await becomes(p, "typeof window.__done === 'string'"))) fail(`${what}: ${stop}: no error`);
+      if (seen(mark).chunks.length) fail(`${what}: ${stop}: whole chunks fetched`);
+      await p.ev('__map.storeIdle()');
+      await p.detach();
+      await close(b);
+    } else {
+      await p.ev('__map.storeIdle()');
+      b.proc.kill('SIGKILL');
+      browsers.delete(b);
+      await sleep(500);
+      await stopServer();
+    }
+    b = await launch(profile);
+    sameLook(what, `${stop} on the way: offline = v1`, await look(b, what, stop, { offline: true, id: id.v1 }), before);
+    await close(b);
+    note(`${stop}: ${kB(size)} announced, ${got} chunks made`);
+    return size;
+  };
+  const size1 = await part('server lost'), size2 = await part('browser killed');
+  await startServer();
+  b = await launch(profile);
+  const p = await page(b, '&rangemax=2048');
+  const mark = logLines().length;
+  const size3 = await p.ev('__map.regionUpdate()');
+  const mark2 = logLines().length;
+  const res = await p.ev('__map.updateRegions()');
+  if (typeof res !== 'number') fail(`${what}: resumed: ${res}`);
+  await p.ev('__map.storeIdle()');
+  await p.detach();
+  const got = seen(mark2);
+  if (!(size1 > size2 && size2 > size3)) fail(`${what}: ${size1}, ${size2}, then ${size3} bytes to fetch after interruptions`);
+  if (sum(got.all) !== size3) fail(`${what}: resumed: ${sum(got.all)} bytes fetched, ${size3} announced`);
+  note(`resumed: ${kB(size3)} to fetch, as fetched`);
+  await check(b, 'resumed');
+  pub.patches(false);
+  await stopServer();
+  for (const d of [base, profile]) rmSync(d, { recursive: true, force: true });
+}
+
+// h, measured: a map downloaded whole, then its next version.
+async function pairMeasured() {
+  const { old, next, view, views, dir } = plan.pair;
+  const what = 'h (pair)';
+  report.push(`the update of a whole map, ${old} to ${next}:`);
+  const data = (f) => join(plan.site, 'data', f);
+  for (const f of readdirSync(dir)) { try { unlinkSync(data(f)); } catch {} symlinkSync(join(dir, f), data(f)); }
+  const use = (f) => { try { unlinkSync(data('pair.map')); } catch {} symlinkSync(join(dir, f), data('pair.map')); };
+  const q = (v, extra = '') => `map=data/pair.map&view=${v.join(',')}${extra}`;
+  const base = join(plan.work, 'profile-pair');
+  use(old);
+  await startServer();
+  let b = await launch(base);
+  let p = await load(b, q(view));
+  const dl = await p.ev("__map.downloadRegion('all')", 600000);
+  if (!dl.ok) fail(`${what}: download: ${dl.error}`);
+  await p.ev('__map.storeIdle()');
+  await p.detach();
+  await close(b);
+  use(next);
+  const ref = [];
+  b = await launch(join(plan.work, 'profile-pair-ref'));
+  for (const v of views) { const x = await load(b, q(v, '&store=0')); ref.push(await canvas(x)); await x.detach(); }
+  await close(b);
+  note(`the region: ${dl.bytes} bytes, ${dl.missing} not stored; ${dl.fetched} fetched (with the gaps between the chunks: tails) in ${(dl.ms / 1000).toFixed(1)} s`);
+  for (const patches of [false, true]) {
+    const profile = join(plan.work, 'profile-pair-run');
+    rmSync(profile, { recursive: true, force: true });
+    cpSync(base, profile, { recursive: true });
+    for (const f of readdirSync(dir).filter((f) => /\.(patchidx|patches)$/.test(f))) { try { unlinkSync(data(f)); } catch {} if (patches) symlinkSync(join(dir, f), data(f)); }
+    b = await launch(profile);
+    p = await load(b, q(view));
+    // The worker's heap (the OCaml values are there), garbage included.
+    let peak = 0, worker = null;
+    const listener = (msg) => { if (msg.method === 'Target.attachedToTarget' && /patch_worker/.test(msg.params.targetInfo.url)) worker = msg.params.sessionId; if (msg.method === 'Target.detachedFromTarget' && msg.params.sessionId === worker) worker = null; };
+    b.cdp.listeners.push(listener);
+    await b.cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, p.s);
+    await p.ev("void (window.__long = [], new PerformanceObserver((l) => { for (const e of l.getEntries()) __long.push(e.duration); }).observe({ entryTypes: ['longtask'] }))");
+    const m0 = logLines().length;
+    const t0 = Date.now();
+    const size = await p.ev('__map.regionUpdate()', 600000);
+    const t1 = Date.now();
+    const m1 = logLines().length;
+    await p.ev('void (window.__done = null, __map.updateRegions().then((r) => { window.__done = r; }))');
+    let done = null;
+    while (done === null && Date.now() - t1 < 600000) {
+      if (worker) { const h = await bounded(b.cdp.send('Runtime.getHeapUsage', {}, worker), 5000, 'heap').catch(() => null); if (h) peak = Math.max(peak, h.usedSize + (h.backingStorageSize || 0)); }
+      done = await p.ev('window.__done');
+      await sleep(20);
+    }
+    const t2 = Date.now();
+    if (typeof done !== 'number') fail(`${what}: ${done}`);
+    const long = await p.ev('Math.max(0, ...__long)');
+    b.cdp.listeners = b.cdp.listeners.filter((l) => l !== listener);
+    await p.ev('__map.storeIdle()');
+    await p.detach();
+    const all = requestsSince(m0), after = requestsSince(m1).filter((x) => x.range);
+    const by = (re) => { const l = all.filter((x) => re.test(x.path) && x.bytes >= 0); return `${sum(l)} (${l.length})`; };
+    if (patches && by(/\.mapidx$/) !== '0 (0)') fail(`${what}: whole index pages fetched: ${by(/\.mapidx$/)}`);
+    if (sum(after) !== size) fail(`${what}: ${sum(after)} bytes fetched, ${size} announced`);
+    note(`${patches ? 'patches' : 'whole chunks'}: ${size} bytes announced; in all (requests) patches ${by(/\.patches$/)}, their index ${by(/\.patchidx$/)}, whole chunks ${by(/\.chunks$/)}, index pages ${by(/\.mapidx$/)}`);
+    note(`  ${((t1 - t0) / 1000).toFixed(1)} s to know it, ${((t2 - t1) / 1000).toFixed(1)} s to update; the page's longest task ${long ? `${long.toFixed(0)} ms` : 'under 50 ms'}${patches ? `; the worker's heap at most ${MB(peak)}` : ''}`);
+    await close(b);
+    await stopServer();
+    b = await launch(profile);
+    const px = [];
+    for (const [i, v] of views.entries()) { const x = await load(b, q(v)); const st = await x.ev('__map.stats()'); if (!st.complete) fail(`${what}: offline, view ${v}: not complete`); px.push(pixelDiff(await canvas(x), ref[i]).differ); await x.detach(); }
+    if (px.some((d) => d)) fail(`${what}: offline, pixels differ: ${px}`);
+    note(`  offline: ${px.filter((d) => !d).length} of ${px.length} views with the pixels of the new map without the store`);
+    await close(b);
+    await startServer();
+  }
+  await stopServer();
 }
 
 // e, the stores of before regions had a version: the index and d/ as they were then.
@@ -1295,6 +1552,8 @@ try {
   if (plan.checks.includes('g') && plan.regen) { progress('g'); await severalRegions(); }
   if (plan.checks.includes('e') && plan.regen)
     for (const newer of [false, true]) { progress(`e: older store${newer ? ', newer manifests' : ''}`); await oldStore(newer); }
+  if (plan.checks.includes('h') && plan.regen) { progress('h'); await throughPatches(); await severalRegions(true); }
+  if (plan.checks.includes('h') && plan.pair) { progress('h: pair'); await pairMeasured(); }
   if (plan.checks.includes('f') && plan.region) { progress('f'); await region(); }
   if (plan.checks.includes('bench') && plan.bench) { progress('bench'); await benchStore(); }
 } catch (e) {

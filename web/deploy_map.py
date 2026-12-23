@@ -10,6 +10,11 @@ the site to the new map at once, and pages and stored copies on the old manifest
 still find the old files. Nothing is deleted. Deploy the viewer first when the
 manifest's version is new to it.
 
+The patches from the maps published before, for the updates of downloaded regions,
+are uploaded as the data files. Made from the manifests exactly as published:
+
+  osmq map-patch OLD-DIR/france-20261201.map DIR/france-20261222.map
+
 Needs boto3, the brotli command and the R2 endpoint (see deploy.py). Files already
 in the bucket are skipped, or copied there when they have another name.
 """
@@ -65,6 +70,7 @@ def main():
     manifest = args.manifest.read_bytes()
     data = sorted(folder.glob(f"{name}.chunks")) + sorted(folder.glob(f"{name}.*.chunks"))
     data += folder.glob(f"{name}.mapidx")
+    data += sorted(folder.glob(f"{name}.*.patches")) + sorted(folder.glob(f"{name}.*.patchidx"))
     icons = [p for p in folder.glob("icons-*.txt") if p.name.encode() in manifest]
     if not data or f"{name}.chunks".encode() not in manifest:
         sys.exit(f"{args.manifest} does not name {name}.chunks, or it is missing")

@@ -1,0 +1,103 @@
+(** The patches from one version of a map to another ([osmq map-patch]), and how
+    a client finds them.
+
+    Two files next to the data of the new map, named after it and the identity
+    of the manifest of the old one (what the offline store calls the version
+    held: the first 16 bytes of the SHA-256 of the manifest, in hexadecimal):
+    [NAME.OLD.patchidx], the index, and [NAME.OLD.patches], the patches
+    ({!Chunk_patch}) one after the other. A client which holds the old version
+    asks for the index, once; when there is none (404) it updates without
+    patches. Several old versions can have their patches to a new one.
+
+    {b Items.} The chunks of a manifest by number, then the pages of its index
+    file: [chunks + p] for page [p]. An item of the new map has a patch or none
+    (unchanged, or not worth one); a patch names its references, items of the
+    old map. A client fetches the hashes from the manifests it has.
+
+    {b The index}:
+
+    {v
+    offset  size
+    0       8     magic "OSMPATCH"
+    8       4     version, u32: 1
+    12      4     H, u32: length of the head
+    16      16    identity of the old manifest
+    32      16    identity of the new manifest
+    48      16    MD5 of the identities and the head
+    64      H     the head
+            ...   the blocks, one after the other
+    v}
+
+    The head, all uleb but the checksums: the length of the file of patches; the
+    {e runs} of the new items, then those of the old ones: their number, then
+    per run its kind ({!Chunk_unpack.code}) and its count of items (a kind not
+    known: a client leaves the run alone); then for each block of 256 new items:
+    the length of the block (0: no patch), the bytes of its patches, and, unless
+    it is empty, the first 4 bytes of its MD5.
+
+    A block, per item: the length of its patch (uleb, 0: none); if there is one,
+    the number of references (uleb, 1 to 8) and each (zigzag, from the reference
+    before it in the block, the first from 0). The patches are in the order of
+    the items, those of a block after those of the blocks before.
+
+    So a client reads the head and the blocks of the items it needs, by range:
+    France's index would be about 1 MB, its head 5 kB. The checksums only spare
+    requests for nothing: what proves a chunk is its hash. *)
+
+type t
+
+type patch = {
+  offset : int;  (** In the file of patches. *)
+  length : int;
+  references : int list;  (** Old items, 1 to 8. *)
+}
+
+val block_items : int
+(** 256. *)
+
+val index_name : data:string -> old_identity:string -> string
+(** The name of the index, from the data file of the new manifest ([data]) and
+    the 16 bytes of the identity. *)
+
+val patches_name : data:string -> old_identity:string -> string
+
+val fixed : int
+(** The bytes before the head: 64. *)
+
+val head_length : string -> int
+(** From the first {!fixed} bytes at least.
+    @raise Container.Format_error *)
+
+val read : string -> t
+(** The start of an index, up to the end of its head at least.
+    @raise Container.Format_error *)
+
+val old_identity : t -> string
+val new_identity : t -> string
+val patches_length : t -> int
+
+val kind : t -> int -> Chunk_unpack.kind option
+(** Of a new item; [None] also if there is no such item. *)
+
+val old_kind : t -> int -> Chunk_unpack.kind option
+
+val block_of : int -> int
+(** The block of a new item. *)
+
+val block : t -> int -> (int * int) option
+(** The range of a block in the index (offset, length); [None]: no patch in it,
+    or no such block. *)
+
+val read_block : t -> int -> string -> (int * patch) list
+(** The patches of a block, by item, from its bytes.
+    @raise Container.Format_error *)
+
+val to_string :
+  old_identity:string ->
+  new_identity:string ->
+  old_runs:(Chunk_unpack.kind * int) list ->
+  new_runs:(Chunk_unpack.kind * int) list ->
+  (int * int list) option array ->
+  string
+(** The index, from the length and the references of the patch of each new item.
+    @raise Invalid_argument *)

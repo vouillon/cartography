@@ -191,6 +191,14 @@ osmq map-split france.map --out DIR --name france-20261222 --icons-file
 python3 web/deploy_map.py DIR/france-20261222.map --as france --profile cloudflare
 ```
 
+With `osmq map-patch`, run between the two, browsers update their downloaded regions from
+patches ("Offline" below) instead of whole chunks. It needs the previous map's files as
+they were published, its manifest above all: keep them.
+
+```sh
+osmq map-patch OLD-DIR/france-20261201.map DIR/france-20261222.map
+```
+
 ## Turning the map
 
 Two fingers turn the map as they twist, once they have turned by 12 degrees (so that a
@@ -1775,8 +1783,8 @@ chunk ends depends on the OSM ids of the features around its end, not on what co
 before, and the coordinates are relative to a round origin (the centre of the data to 100
 km), so that two builds of a map from OSM data some weeks apart have chunks in common,
 which the offline store does not fetch again ("Offline" below); `osmq map-diff OLD.map
-NEW.map` tells how many, and `render-chunks --origin X,Y` keeps the origin of the previous
-build if it ever moves (`osm/render/content_cuts.mli`; `bench/m10-france.md`, "Chunks
+NEW.map` tells how many (`osmq map-patch` makes patches of the others), and
+`render-chunks --origin X,Y` keeps the origin of the previous build if it ever moves (`osm/render/content_cuts.mli`; `bench/m10-france.md`, "Chunks
 shared between two builds"). A chunk is also cut
 short before a row across a gap of the curve, when its box grown to that row and by a
 square of 2048 pixels at the tier's detail zoom would double in area
@@ -3132,6 +3140,32 @@ regions', set apart at the first start, before the network's can replace them. I
 were newer already, the region stays incomplete offline, as it was, until it is updated;
 without a network, a region whose files are all there is marked complete.
 
+**Patches.** Most chunks change from a build to the next, but little in each.
+`osmq map-patch OLD.map... NEW.map` writes, for each old map, two files beside the new one,
+published as its data files are (`map_format/patch_set.mli`):
+`NAME.OLD.patches`, the patches one after the other, and `NAME.OLD.patchidx`, their index
+(NAME: of the new map's data; OLD: the identity of the old manifest). A patch makes a chunk,
+or an index page, from up to three of the old map (`chunk_patch.mli`: copies and literals,
+deflated). Both sides are taken unpacked (`chunk_unpack.mli`): the bit-packed columns as
+bytes, the labels inflated. There is no patch when it would take more than three quarters
+of the chunk, nor for tails, which regions do not hold.
+
+- When the regions are of another version than the server's, the page asks for the index,
+  once: a 404 means no patches, and everything is as before. It then takes the patches of
+  the missing chunks whose references are all in the store; the bytes shown are those of
+  the requests it will make.
+- A worker (`patch_worker.ml`), started for the update, fetches the patches by ranges of at
+  most 512 kB, reads the references from the store and puts the chunks there, one after the
+  other. What could not be made, for whatever reason, is then fetched whole. If the network
+  is lost the update stops, to go on later from what is stored.
+- A chunk made is the published one to the byte, and the store checks its hash as for any
+  other: a patch is not trusted. For the labels, which are stored deflated, this asks for
+  zlib's very bytes: `zlib_deflate.ml` is its compressor (level 6) in OCaml. Were a map
+  written with a zlib that compresses otherwise, `map-patch`, which makes every chunk from
+  its patch before writing it, would leave its labels without patches, and say so.
+- The kind of each chunk is in the index; a page leaves alone those of a kind it does not
+  know. The routing has no patches yet.
+
 The routing's files are not dated: when `NAME.rchunks` is replaced, a page still open on
 the version before has its new range requests refused (state `Stale`), and the held
 version routes from the store only.
@@ -3236,7 +3270,11 @@ connection lost while on the newest, the update killed on the way then resumed, 
 tab, a third version, stores without a version recorded;
 (f) region download, then offline: views and pans inside the region complete, random
 routes equal the native full-graph routes (hybrid) and the online strict routes
-(strict); (g) several regions updated at once, then with a new one downloaded; (bench) a cold benchmark path with chunks from the network and from the
+(strict); (g) several regions updated at once, then with a new one downloaded; (h) an
+update through patches: as many bytes as announced, the same pixels and routes offline as
+the new version, the server lost and the browser killed on the way, patches or their index
+missing or damaged (whole chunks instead), then (g) with patches, and with
+`OFFLINE_PAIR="OLD.map NEW.map LON,LAT,ZOOM"` the update of a whole map, measured; (bench) a cold benchmark path with chunks from the network and from the
 store. Every wait is bounded: a page that fails or is not ready fails its check with the
 page's errors, a DevTools call without an answer fails after 300 s, and the run stops
 after `OFFLINE_TIMEOUT` seconds (5400) with the report so far; `OFFLINE_QUERY` adds URL

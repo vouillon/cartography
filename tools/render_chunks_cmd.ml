@@ -624,4 +624,5 @@ let cmds =
     Map_sizes_cmd.index_cmd;
     Map_sizes_cmd.split_cmd;
     Map_diff_cmd.cmd;
+    Map_patch_cmd.cmd;
   ]

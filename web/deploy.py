@@ -30,7 +30,7 @@ JSON = "application/json; charset=utf-8"
 STATIC = ["icon.svg", "manifest.webmanifest", "store_worker.js", "store_hash.js",
           "decode_worker.js", "dem_worker.js"]
 DECODERS = ["data/dem.wasm", "data/tricodec.wasm", "data/routing.wasm"]
-PROGRAMS = ["label_worker", "main"]
+PROGRAMS = ["label_worker", "patch_worker", "main"]
 # After everything they refer to.
 LAST = ["index.html", "sw.js"]
 
