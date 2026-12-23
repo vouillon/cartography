@@ -2029,8 +2029,11 @@ boundaries that follow the coast, which it covered, stay hidden: it is still dra
 depth buffer, 6 pixels wide, before them.
 
 On a Pixel 8a (medians of three rounds, December 23, 2026) the shade takes 0.3 to 0.7 ms
-of GPU time a frame over Paris, at zooms 13 and 16.5. Nothing is drawn without water in
-view.
+of GPU time a frame over Paris, at zooms 13 and 16.5, and with the fade of the line 1.0 ms
+over Las Palmas at zoom 11.5 (3.6 to 4.7 ms), nothing measurable at 14.6. Nothing is drawn
+without water in view. What stays of the line in the dark theme is opaque, mixed with the
+colour of the sea: translucent, it took 0.7 ms more at zoom 14.6 (a translucent stroke
+takes a pass over the whole screen).
 
 ### Paper grain and land cover
 

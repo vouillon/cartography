@@ -2152,6 +2152,21 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       let least = match t.theme with Map_theme.Dark -> 0.4 | _ -> 0. in
       Float.max least (Float.min 1. ((13. -. cam.zoom) /. 3.))
   in
+  (* What stays of it in the dark theme is mixed with the colour of the sea rather than
+     translucent: a translucent stroke takes a pass over the whole screen. *)
+  let sea_colour =
+    match t.theme with
+    | Map_theme.Dark when coastline <. 1. ->
+        Array.find_opt
+          (fun (l : Map_manifest.layer) ->
+            l.kind == Triangles && l.cls >= 0
+            && l.cls < Array.length m.classes
+            && String.equal m.classes.(l.cls) "sea")
+          layers
+        |> Option.map (fun l ->
+            Map_theme.layer_colour t.theme "sea" l ~zoom:cam.zoom)
+    | _ -> None
+  in
   let is_coastline (l : Map_manifest.layer) =
     l.kind == Segments && l.cls >= 0
     && l.cls < Array.length m.classes
@@ -2862,8 +2877,21 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   (* The dots of a line of trees give way to the trees. *)
                   if t.row_codes.(l.cls) >= 0 then
                     o *. (1. -. Tree_layer.opacity ~zoom:cam.zoom)
-                  else if is_coastline l then o *. coastline
+                  else if is_coastline l && Option.is_none sea_colour then
+                    o *. coastline
                   else o
+                in
+                let base =
+                  match sea_colour with
+                  | Some sea when is_coastline l ->
+                      let mix a b = b +. (coastline *. (a -. b)) in
+                      {
+                        base with
+                        r = mix base.r sea.r;
+                        g = mix base.g sea.g;
+                        b = mix base.b sea.b;
+                      }
+                  | _ -> base
                 in
                 if o >=. 1. then base else { base with a = base.a *. o }
               in
