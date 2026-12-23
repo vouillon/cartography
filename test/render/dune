@@ -38,6 +38,13 @@
    %{project_root}/data/monaco-latest.osm.pbf
    %{project_root}/data/liechtenstein-latest.osm.pbf)))
 
+; Where the chunks are cut (Content_cuts): the rule, its limits, its stability.
+
+(test
+ (name test_content_cuts)
+ (modules test_content_cuts)
+ (libraries osm_render))
+
 ; Lines joined end to end (Line_merge): pure core and synthetic extract.
 
 (test

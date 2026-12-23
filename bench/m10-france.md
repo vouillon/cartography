@@ -11452,3 +11452,97 @@ the `paris-zoom` benchmark was run again after it (below).
 word ending with a hyphen and longer than a line, followed by another word, made an
 empty line ("Informations-", "", " und"): fixed (no name of the central Paris table is
 affected, so the measures above stand), with cases in `test_labels`.
+
+## Chunks shared between two builds (December 23, 2026)
+
+The offline store fetches only the chunks whose content hash it lacks (`web/README.md`,
+"Offline (M8)"), so an update of a downloaded region costs what the two builds do not
+share. Measured on two extracts of Luxembourg three weeks apart (December 1 and 22), with
+`osmq map-diff OLD.map NEW.map --tables OLD_DB,NEW_DB`: bytes of the new map that the old
+one does not hold, as fetched (the geometry prefixes, the label chunks as stored), 33.7 MB
+in all. The floor is the share of the *rows* that differ, as stored: what a format with
+one row a chunk would fetch at best.
+
+| Changed, % of the bytes | before | round origin | + cuts by content | + segments | + labels | final window | rows (floor) |
+|---|---|---|---|---|---|---|---|
+| tier 0, tier 1 | 100 | 100 | 100 | 100 | 100 | 100 | 0.7, 3.0 |
+| tier 2 | 100 | 100 | 82.4 | 82.4 | 82.4 | 79.9 | 2.5 |
+| tier 3 | 100 | 100 | 78.1 | 74.1 | 74.1 | 74.6 | 2.1 |
+| tier 4 | 100 | 99.2 | 68.4 | 65.5 | 65.5 | 67.1 | 1.6 |
+| labels 1, 2 | 100 | 100 | 100 | 100 | 67.0, 92.0 | 100, 91.9 | 4.9, 5.6 |
+| labels 3, 4 | 100 | 98.2, 98.8 | 98.2, 98.8 | 98.2, 98.8 | 84.5, 79.3 | 87.4, 80.0 | 9.1, 9.6 |
+| points of interest | 100 | 94.8 | 94.8 | 94.8 | 83.0 | 89.1 | 0.6 |
+| house numbers | 100 | 93.9 | 93.9 | 93.9 | 48.4 | 52.6 | 0.8 |
+| **all** | **100** | **99.0** | **76.0** | **73.6** | **68.8** | **70.1** | |
+
+(Labels 0: one chunk of a few bytes, the same in both.) The update fetches 23.6 MB of
+33.7 instead of all of it: 30% less, 1,068 chunks of 1,577.
+
+**The rules.**
+- *Origin* (`Build.frame_of_extent`): the centre of the extent rounded to 100 km, instead
+  of to the metre. Between the two extracts the centre moved by (-1, +3) m, enough to
+  change every coordinate. 100 km is a multiple of every tier's grid. `render-chunks
+  --origin X,Y` pins the origin if the centre ever crosses the middle between two
+  multiples. The origin of Web Mercator itself was rejected: the client's own float32
+  coordinates (routes, tracks, transit) would be 0.5 m apart at 50 degrees north. The M6a
+  pack keeps the centre: its points are float32 and the round origin made 119 triangles
+  of Liechtenstein clockwise instead of 14.
+- *Cuts* (`Content_cuts`): among the rows before which the chunk holds from 0.75 to 1.2
+  times the target, before the one of least hash of (OSM type, id, piece). A cut depends
+  only on the rows near it, so the cuts meet again soon after an edit: on synthetic rows,
+  one insertion, deletion or change of size changes 1.1 chunks on average (at most 9 of
+  670), against 15 to 65 when chunks are filled to the target. Jumps still cut.
+- *Segments* (the units encoded in parallel): the same rule on their vertices.
+- *Label sets*: the same rule twice, for the pieces, then for the pieces merged by stored
+  size, around 11/12 of `--poi-label-kb`.
+
+A wider window (0.6 to 1.4, the columns before the last two) shares 1.3 points more, but
+took 5 to 14% more bytes per view at street level, and up to 20% more for the house
+numbers; the final one is within 3% but for the points of interest (below).
+
+**What limits it: the edits are spread out.** In three weeks, 24,312 nodes, 7,854 ways and
+461 relations changed, 1.6% of the rows of tier 4, but some row in 61% of its chunks: no
+way of cutting can keep those. Only 1.6% more of the tier's chunks change for another
+reason (7% in tier 3, 6% in tier 2). Reusing the cuts of the old map, simulated, does no
+better: 66.1% for tier 4, 71.0% for tier 3, 80.6% for tier 2. In labels 4, 56% of the
+chunks hold an edited row and 22% more change in consequence (pieces and priorities
+derived from chains of streets). What would help is smaller chunks, simulated by the same
+rule:
+
+| Changed, % | chunks ×0.25 | ×0.5 | today's (built) | ×2 |
+|---|---|---|---|---|
+| tier 4 | 33.9 | 47.7 | 67.1 | 80.9 |
+| tier 3 | 41.8 | 55.9 | 74.6 | 89.0 |
+| labels 4 | 51.6 | 66.6 | 80.0 | 90.4 |
+
+at the cost of more requests, records and overhead (not measured), or deltas inside the
+chunks.
+
+**Index and manifest**: the index pages (130 kB) all change, as does the manifest (267 kB,
+always fetched): 1.2% of the map. Left as they are.
+
+**Sizes** (extract of December 1): map 35.31 → 35.32 MB, 1,539 → 1,572 chunks. Median and
+largest prefix, bytes: tier 4 36,479 / 42,209 → 34,454 / 49,874; tier 3 31,845 / 34,087 →
+30,801 / 39,053; tier 2 35,318 / 37,612 → 33,433 / 42,566; tier 1 (6 chunks) 30,387 /
+31,173 → 27,178 / 36,581; labels 4 9,786 / 10,466 → 9,316 / 12,227; points of interest
+6,664 / 7,245 → 6,723 / 8,051; house numbers 6,584 / 7,295 → 6,386 / 7,994.
+
+**Bytes per view** (2,000 views modelled per zoom and screen, against before): tier 1 -1.2
+to +2.2%, tier 2 +0.1 to +2.3%, tier 3 -2.6 to -0.5%, tier 4 -1.2 to +0.1%, labels 4 -4.1
+to -0.4%, house numbers -5.7 to +0.1%, points of interest +0.6 to +9.0% (23 chunks, some
+hundred bytes a view).
+
+**Build time** (Luxembourg, 4 domains, builds alternating, mean of the last five of seven
+rounds): 4.74 → 4.92 s wall (+3.8%), 12.3 → 13.0 s CPU (+5.7%).
+
+**In the browser** (the client of the commit before, on both maps of December 1, zooms 8.5
+to 20, 1000×700): every view complete. The paper's grain starts at the frame's origin, so
+it moves; with `grain=0`, 0 to 2.7% of the pixels differ: points on the moved grid, the
+sizes and shapes of the trees (drawn from their coordinates in the frame), and at zoom 14 a
+few labels placed otherwise (which chunks around the view are loaded). Panning by whole
+pixels at zoom 20, up to 53 km from the origin, gives the same image to 0.02% of the
+pixels, as before: no jitter. A routing pack built for the old origin draws the same route,
+to the pixel, on a map with the new one.
+
+The format is unchanged (manifest version 14). The first update to a map built this way
+fetches everything once more. France was not built.

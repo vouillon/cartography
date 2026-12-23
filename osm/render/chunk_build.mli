@@ -9,18 +9,18 @@
     (Hilbert key, then OSM type, id and piece), with the triangles of the filled
     areas computed by an engine row function ({!Build.triangles}, the same as
     the M6a pack); features are projected to the frame (Mercator metres from the
-    origin of {!Build.extent}, the frame of the M6a pack, so routing packs built
-    for it overlay the map) and appended to the current chunk until it would
-    exceed the target size (or 65,535 points, beyond which indices would not fit
-    in 16 bits; a single larger feature gets a chunk of its own, with 32-bit
-    indices); its size is estimated from its points and coded triangles. The
-    triangles are coded ({!Map_format.Tri_codec}); each feature is decoded again
-    right after it is coded and compared with the triangulation (a mismatch
-    would keep it as explicit indices, counted as [Round_trip] in
-    [explicit_features]). A chunk is therefore a contiguous run of the tier's
-    features, and a leaf of the tier's tree in the manifest. Each chunk is
-    written at the next multiple of 64 bytes of the data file; its hash is
-    BLAKE2b-128 of its bytes.
+    origin of {!Build.frame_of_extent}, which the manifest gives: a client
+    places routing packs built for another origin by the difference) and cut
+    into chunks of about the target size (at most 65,535 points, beyond which
+    indices would not fit in 16 bits; a single larger feature gets a chunk of
+    its own, with 32-bit indices), estimated from their points and triangles;
+    where, see {!build}. The triangles are coded ({!Map_format.Tri_codec}); each
+    feature is decoded again right after it is coded and compared with the
+    triangulation (a mismatch would keep it as explicit indices, counted as
+    [Round_trip] in [explicit_features]). A chunk is therefore a contiguous run
+    of the tier's features, and a leaf of the tier's tree in the manifest. Each
+    chunk is written at the next multiple of 64 bytes of the data file; its hash
+    is BLAKE2b-128 of its bytes.
 
     Then the labels ({!Labels}, unless [labels] is off): their sources once
     ([render/labels]), then per tier the table [render/labels<k>], read in its
@@ -39,21 +39,28 @@
     [closed] flags: a class with a stroke whose features in the chunk are all
     rings, [Closed]; a fill alone, [Raw] (one part per feature, its rings one
     run); else [Open], an outline's ring then storing its closing vertex. The
-    GPU points unpacked are those of format 2's layout ({!point_layout}), so
-    chunks are cut at the same estimated sizes. The label chunks are of format 2
+    GPU points unpacked are those of format 2's layout ({!point_layout}), and
+    the chunks' sizes are estimated alike. The label chunks are of format 2
     ({!Map_format.Map_labels}: points on the tier's grid, compact, deflated),
-    cut at the same estimated sizes (format 1's bytes) and also at jumps as the
-    geometry chunks ({!jump}, the margin in Mercator metres, the boxes those of
-    the manifest: the labels' points grown by their reach); a map of format 2
-    keeps label chunks of format 1, cut by size alone, as before.
+    cut as the geometry chunks are, for sizes in format 1's bytes (at jumps too:
+    {!jump}, the margin in Mercator metres, the boxes those of the manifest: the
+    labels' points grown by their reach); a map of format 2 keeps label chunks
+    of format 1, filled up to the size, as before.
 
     The output depends only on the database's tables and the options: the same
-    input gives byte-identical files. *)
+    input gives byte-identical files. Two builds of a map from OSM data some
+    weeks apart have many chunks in common, byte for byte (format v3), which the
+    client does not fetch again: their coordinates are from the same origin
+    ({!options.origin}), and the chunks are cut where the rows' ids say
+    ({!Content_cuts}), not where the rows before them end. [osmq map-diff] tells
+    how many. *)
 
 open Engine
 
 type options = {
-  target_bytes : int;  (** Chunk size to aim for (default 128 KB). *)
+  target_bytes : int;
+      (** Chunk size to aim for (default 128 KB; format v3: from 0.75 to 1.2 of
+          it, {!Content_cuts}). *)
   fanout : int;  (** Of the chunk tree (default 16). *)
   tiers : Tiers.tier array;  (** Default {!Tiers.defaults}. *)
   join_lines : bool;
@@ -78,14 +85,20 @@ type options = {
       (** The stored size of the label sets' chunks (default 8 kB; December 16,
           2026). Their rows are first cut into pieces of about as many of format
           1's bytes (as [label_bytes]) and at jumps, then consecutive pieces are
-          merged while the sum of their stored lengths stays within it and the
-          next piece is no jump away ({!label_cut}); the manifest gives it per
-          set ([Map_manifest.label_set.set_chunk_bytes], version 12). Before,
-          the pieces were the chunks: 8 kB of format 1's bytes, about 2 kB
-          stored for points of interest and 1.2 kB with house numbers. *)
+          merged into chunks, cut between two pieces as the pieces are between
+          two rows ({!Content_cuts}, the size of a piece its stored length, its
+          hash its first row's), for chunks of about {!merge_target} and at most
+          {!merged_max} bytes ({!label_cut}); the manifest gives
+          [poi_label_bytes] per set ([Map_manifest.label_set.set_chunk_bytes],
+          version 12). Before, the pieces were the chunks: 8 kB of format 1's
+          bytes, about 2 kB stored for points of interest and 1.2 kB with house
+          numbers. *)
   drop_intermediate : bool;
       (** Drop intermediate [render/*] tables as soon as their last consumer
           finishes (default [false]). *)
+  origin : (float * float) option;
+      (** The frame's origin, Mercator metres (default [None]: the centre of the
+          extent rounded to 100 km, {!Build.frame_of_extent}). *)
 }
 
 val default_options : options
@@ -162,11 +175,19 @@ type label_cut = {
   barrier : bool;  (** That piece's first row is a jump away ({!jump}). *)
   fallback : bool;
       (** A piece written alone because the chunk merged from it and its
-          neighbours was longer than the target. *)
+          neighbours was longer than {!merged_max}. *)
 }
-(** Why a label set's chunk ends where it does: the next piece did not fit
-    ([piece_bytes + next_piece_bytes] over the target), or was a jump away
-    ([barrier]), or the set ended. *)
+(** Why a label set's chunk ends where it does: the piece after it was a jump
+    away ([barrier]), or the set ended ([next_piece_bytes = 0]), or it is where
+    {!Content_cuts} cuts: the chunk holds enough, or that piece did not fit. *)
+
+val merge_target : int -> int
+(** The size a label set's chunks are cut around, for a [poi_label_bytes]: 11/12
+    of it (as large on average as when they were filled up to it). *)
+
+val merged_max : int -> int
+(** The most that the pieces merged into one chunk hold, stored: 1.1 times
+    [poi_label_bytes]. *)
 
 type label_stats = {
   labels : int;  (** Labels (pieces) of the tier. *)
@@ -178,8 +199,8 @@ type label_stats = {
       (** Format v3: pieces cut at a jump ({!jump}); the label chunks of a tier
           are its pieces. *)
   label_target : int;
-      (** Label sets: the stored size the pieces are merged up to
-          ([poi_label_bytes]); 0 for a tier's own label chunks (not merged). *)
+      (** Label sets: the stored size the chunks are for ([poi_label_bytes]); 0
+          for a tier's own label chunks (not merged). *)
   label_pieces : int;  (** The pieces cut (before merging). *)
   label_merge_jumps : int;  (** Merges stopped by a jump. *)
   label_fallbacks : int;  (** Chunks written alone ({!label_cut.fallback}). *)
@@ -222,15 +243,24 @@ val build :
     database.
 
     The chunks of a tier are runs of its table's rows, in the table's order (by
-    key, {!Tiers.Feature.hilbert}: a Hilbert curve in Web Mercator), cut when
-    the run reaches about [target_bytes] (an estimate of its bytes) or
-    {!Map_format.Map_chunk.max_u16_points} points, and also, short of these,
-    before a row that would grow the run's box too much (a jump of the curve
-    over a region without data): when the run's box, grown to the row's nearest
-    point and then by a square of 2048 pixels at the tier's detail zoom, would
-    be more than twice as large in area as without it ({!jump}). These cuts
-    depend on the rows alone, in order: the chunks do not depend on the number
-    of domains. *)
+    key, {!Tiers.Feature.hilbert}: a Hilbert curve in Web Mercator). In format
+    v3, {!Content_cuts} says where they are cut: among the rows before which the
+    run holds from 0.75 to 1.2 of [target_bytes] (an estimate of its bytes, its
+    triangles counted from its vertices and rings) and at most
+    {!Map_format.Map_chunk.max_u16_points} points, before the one of least hash
+    of OSM type, id and piece. In format 2 a run is cut when the next row would
+    take it over [target_bytes] or that number of points. In both, it is also
+    cut, short of these, before a row that would grow the run's box too much (a
+    jump of the curve over a region without data): when the run's box, grown to
+    the row's nearest point and then by a square of 2048 pixels at the tier's
+    detail zoom, would be more than twice as large in area as without it
+    ({!jump}).
+
+    Format v3's rows are encoded in parallel by segments, runs of rows of at
+    most four times [target_bytes] vertices (65,536 for small targets; a row
+    counts for four more) that end a chunk; they are cut by the same rule, on
+    their vertices. All these cuts depend on the rows alone, in order: not on
+    the number of domains nor on the memory budget. *)
 
 val jump :
   margin:float ->

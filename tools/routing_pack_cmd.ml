@@ -86,7 +86,7 @@ let frame_of db map =
       let open Osm_render in
       match Build.extent (Build.tables_of_db db) with
       | Some (min_lon, min_lat, max_lon, max_lat) ->
-          Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
+          Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat ()
       | None -> failwith "no filled area to frame the pack: pass --map PACK")
 
 (* The cell pack (format 6) of the pack, by the Rust tool; [kib]: the cells' target

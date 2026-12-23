@@ -168,10 +168,33 @@ val triangles_sub_i32_into :
 
 (** {1 Projection} *)
 
+val origin_step : float
+(** 100 km (Mercator metres). *)
+
 val frame_of_extent :
-  min_lon:int -> min_lat:int -> max_lon:int -> max_lat:int -> Map_pack.frame
-(** Coordinates in 1e-7 degree. The origin is the centre of the extent in
-    Mercator metres, rounded to the metre. *)
+  ?origin:[ `Stable | `Centre | `At of float * float ] ->
+  min_lon:int ->
+  min_lat:int ->
+  max_lon:int ->
+  max_lat:int ->
+  unit ->
+  Map_pack.frame
+(** Coordinates in 1e-7 degree; origins in Mercator metres.
+    - [`Stable] (the default; chunked maps): the centre of the extent rounded to
+      a multiple of {!origin_step} on each axis. Every coordinate of a map is
+      relative to the origin, so two builds share chunks only if they have the
+      same one, and the centre moves by some metres from one extract of a region
+      to the next. This origin can still change when the centre is that close to
+      the middle between two multiples; [`At] then keeps the previous one. It is
+      at most 50 km per axis from the centre: the clients' float32 coordinates
+      relative to it (routes, tracks, metro lines) are as fine as those of a
+      slightly larger region. With the origin of Web Mercator itself, which
+      would never change, they would be 0.5 m apart at 50 degrees north.
+    - [`Centre] (the M6a pack, whose points are all float32 from its origin):
+      the centre rounded to the metre.
+    - [`At (x, y)]: that origin.
+
+    @raise Invalid_argument if [`At] is not finite. *)
 
 val project : Map_pack.frame -> lon:int -> lat:int -> float * float
 (** Mercator metres relative to the origin (float64, before rounding to

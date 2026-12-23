@@ -46,7 +46,7 @@ let lat0 = 496_000_000
 
 let frame =
   Build.frame_of_extent ~min_lon:(lon0 - 1_000_000) ~min_lat:(lat0 - 1_000_000)
-    ~max_lon:(lon0 + 1_000_000) ~max_lat:(lat0 + 1_000_000)
+    ~max_lon:(lon0 + 1_000_000) ~max_lat:(lat0 + 1_000_000) ()
 
 let grid q = { Tiers.frame; quantum = q }
 
@@ -815,7 +815,7 @@ let test_cells_by_latitude () =
   let frame_at lat =
     let lat = int_of_float (lat *. 1e7) in
     Build.frame_of_extent ~min_lon:(lon0 - 1_000_000) ~min_lat:(lat - 1_000_000)
-      ~max_lon:(lon0 + 1_000_000) ~max_lat:(lat + 1_000_000)
+      ~max_lon:(lon0 + 1_000_000) ~max_lat:(lat + 1_000_000) ()
   in
   let lats = [ 0.; 49.6; 65.; 70.; 80. ] in
   Array.iteri

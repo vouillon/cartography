@@ -1217,7 +1217,7 @@ let test_grid_repair () =
 let frame =
   Osm_render.Build.frame_of_extent ~min_lon:(lon0 - 1_000_000)
     ~min_lat:(lat0 - 1_000_000) ~max_lon:(lon0 + 1_000_000)
-    ~max_lat:(lat0 + 1_000_000)
+    ~max_lat:(lat0 + 1_000_000) ()
 
 let grid_transform_topo = Tiers.new_topo_stats ()
 

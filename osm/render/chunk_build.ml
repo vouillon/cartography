@@ -14,6 +14,7 @@ type options = {
   pois : bool;
   poi_label_bytes : int;
   drop_intermediate : bool;
+  origin : (float * float) option;
 }
 
 let default_options =
@@ -29,6 +30,7 @@ let default_options =
     pois = false;
     poi_label_bytes = 8 * 1024;
     drop_intermediate = false;
+    origin = None;
   }
 
 type fill_stats = {
@@ -154,6 +156,12 @@ let[@inline always] feature_bytes_raw ~points ~np ~nt_indices =
   let nt = nt_indices / 3 in
   (8 * points) + (if nt > 0 then (4 * np) + 1 + ((nt + 3) / 4) else 0) + 16
 
+(* [3 * triangles] of a fill of [nv] vertices, [nr] rings and [npoly] polygons, before
+   triangulating it: a simple polygon of [v] vertices and [h] holes has [v + 2 h - 2].
+   The builder drops the few of zero area, so this is an estimate. *)
+let[@inline always] fill_indices ~nv ~nr ~npoly =
+  max 0 (3 * (nv + (2 * nr) - (4 * npoly)))
+
 let feature_bytes f =
   feature_bytes_raw ~points:f.points
     ~np:(Array.length f.parts - 1)
@@ -169,7 +177,7 @@ let v3_quantum tier = match tier with 0 | 1 -> 10. | 2 | 3 -> 1. | _ -> 0.1
    both gets a box spanning the gap, which every view over it fetches (a chunk of 990 x 861
    km at Iceland's tier 2). So a chunk is also cut before a row across a gap: when its box, grown to
    the row's nearest point and then by a square of [jump_px] pixels at the tier's detail
-   zoom, would be more than [jump_factor] times as large in area as without the row. The
+   zoom, would be more than twice ([Content_cuts.jump_factor]) as large in area as without the row. The
    box grown by a view has an area proportional to the number of views, placed uniformly,
    that meet it: such a row would double the fetches of the chunk's bytes. The square is
    of the order of a view at the tier's zooms (a view 800 pixels wide is 800 to 2263
@@ -178,19 +186,14 @@ let v3_quantum tier = match tier with 0 | 1 -> 10. | 2 | 3 -> 1. | _ -> 0.1
    (not its nearest point) cut a chunk before every large row next to small ones. Measured in bench/m10-france.md,
    "Chunk order in Mercator and cuts at jumps". *)
 let jump_px = 2048.
-let jump_factor = 2.
 
 (* Whether adding a row of box [r] to a chunk of box [b] (min_x, min_y, max_x, max_y) is a
    jump, [margin] the side of the square in the boxes' units. Only the gap counts: the box
    is grown to the row's nearest point, not to the whole row (a row as large as a cell
    next to a chunk of small rows is no jump). *)
+let jump_coords = Content_cuts.jump_coords
 let[@inline always] fmin (a : float) (b : float) = if a <. b then a else b
 let[@inline always] fmax (a : float) (b : float) = if a >. b then a else b
-
-let[@inline always] jump_coords ~margin x0 y0 x1 y1 a0 b0 a1 b1 =
-  let area x0 y0 x1 y1 = (x1 -. x0 +. margin) *. (y1 -. y0 +. margin) in
-  area (fmin x0 a1) (fmin y0 b1) (fmax x1 a0) (fmax y1 b0)
-  >. jump_factor *. area x0 y0 x1 y1
 
 let jump ~margin (x0, y0, x1, y1) (a0, b0, a1, b1) =
   jump_coords ~margin x0 y0 x1 y1 a0 b0 a1 b1
@@ -301,10 +304,10 @@ let[@inline always] i32_set (a : Engine_buffer.int32s) i v =
 let[@inline always] fits_i32 (x : int) =
   (x + 0x80000000) land lnot 0xffffffff = 0
 
-(* Slice metadata packed into one int32s of length [8 * s_stride] where [s_stride] is
+(* Slice metadata packed into one int32s of length [7 * s_stride] where [s_stride] is
    the number of features + 1:
    slot 0: cls, 1: bucket, 2: flags ((info_code lsl 1) lor closed), 3: points,
-   4: bytes, 5: v_off, 6: p_off, 7: t_off. *)
+   4: v_off, 5: p_off, 6: t_off. *)
 type v3_slice = {
   s_stride : int;
   s_meta : Engine_buffer.int32s;
@@ -388,7 +391,7 @@ let new_v3_slice_buf ~cap ~v_cap ~p_cap ~t_cap =
   let stride = cap + 1 in
   {
     sb_cap = cap;
-    sb_meta = Engine_buffer.create Engine_buffer.int32 (8 * stride);
+    sb_meta = Engine_buffer.create Engine_buffer.int32 (7 * stride);
     sb_id = Engine_buffer.create Engine_buffer.int64 cap;
     sb_bx0 = Array.create_float cap;
     sb_by0 = Array.create_float cap;
@@ -532,7 +535,7 @@ let append_slice_run (c : v3_chunk_buf) (s : v3_slice) k0 k1 =
     Engine_buffer.unsafe_blit_i32 sm ((2 * ss) + k0) cm ((2 * cs) + nf0) m;
     Engine_buffer.unsafe_blit_i32 sm ((3 * ss) + k0) cm ((3 * cs) + nf0) m;
     Engine_buffer.unsafe_blit_i64 s.s_id k0 c.c_id nf0 m;
-    let sv_base = 5 * ss and cv_base = 4 * cs in
+    let sv_base = 4 * ss and cv_base = 4 * cs in
     let vs = i32_get sm (sv_base + k0) in
     let vc = i32_get sm (sv_base + k1) - vs in
     if vc > 0 then begin
@@ -549,7 +552,7 @@ let append_slice_run (c : v3_chunk_buf) (s : v3_slice) k0 k1 =
       i32_set cm (cv_base + nf0 + 1 + i) (i32_get sm (sv_base + k0 + 1 + i) + dv)
     done;
     c.c_v_len <- c.c_v_len + vc;
-    let sp_base = 6 * ss and cp_base = 5 * cs in
+    let sp_base = 5 * ss and cp_base = 5 * cs in
     let ps = i32_get sm (sp_base + k0) in
     let pc = i32_get sm (sp_base + k1) - ps in
     if pc > 0 then begin
@@ -563,7 +566,7 @@ let append_slice_run (c : v3_chunk_buf) (s : v3_slice) k0 k1 =
       i32_set cm (cp_base + nf0 + 1 + i) (i32_get sm (sp_base + k0 + 1 + i) + dp)
     done;
     c.c_p_len <- c.c_p_len + pc;
-    let st_base = 7 * ss and ct_base = 6 * cs in
+    let st_base = 6 * ss and ct_base = 6 * cs in
     let ts = i32_get sm (st_base + k0) in
     let tc = i32_get sm (st_base + k1) - ts in
     if tc > 0 then begin
@@ -1644,6 +1647,27 @@ let dummy_label : Map_labels.label =
     point_count = 0;
   }
 
+(* The size the chunks of a label set are cut around, for a size [limit] of these chunks
+   ([poi_label_bytes]): filled up to [limit] with whole pieces, as they were before
+   [Content_cuts], they were a little smaller. *)
+let merge_target limit = limit * 11 / 12
+let merged_max limit = Content_cuts.high_of (merge_target limit)
+
+let label_hash (l : Map_labels.label) =
+  Content_cuts.row_hash ~osm_type:l.osm_type ~id:(Float.to_int l.id)
+    ~piece:l.piece
+
+(* A run of labels encoded: a label chunk, or what those of a label set are merged from
+   (then with its labels, to encode them again together). *)
+type label_piece = {
+  items : pending_label list;
+  written : label_chunk_meta * Bytes.t * float array * string;
+      (** Its bytes, the union of its labels' boxes, its content hash ([""]: not
+          computed). *)
+  first_box : float array;  (** Of its first label. *)
+  first_hash : int;  (** {!label_hash} of its first label. *)
+}
+
 type encode_labels_v2_scratch = {
   mutable l_xs : int array;
   mutable l_ys : int array;
@@ -1813,6 +1837,109 @@ let encode_labels_v2_pieces ?classes ?icons ~tier ~quantum
   ( meta,
     Map_labels.stored_v2 ~body
       ~deflated:(Deflate.deflate_raw ~level:label_deflate_level body) )
+
+(* ---- The cuts of format v3 ---- *)
+
+(* The type of a row, as the code [Content_cuts.row_hash] takes, from the codes of its
+   dictionary. *)
+let hash_type_codes v_type =
+  let find = Slice.String_codes.find_code v_type in
+  let node = find "node" and way = find "way" and relation = find "relation" in
+  fun i ->
+    let c = Slice.String_codes.code v_type i in
+    if c = node then 0 else if c = way then 1 else if c = relation then 2 else 3
+
+(* The chunks of a segment (runs of rows of batches, in order): the rows (counted from
+   the segment's first) before which it is cut, and how many of these cuts are at a jump.
+   From the columns alone, before the triangulation, whose result is not needed: the
+   triangles are counted from the vertices and rings. *)
+let plan_cuts ~target ~margin (seg : (Batch.t * int * int) list) =
+  let module T = Tiers.Feature in
+  let box = Array.make 4 0. in
+  let cuts = ref [] and at = ref 0 and jumps = ref 0 in
+  let cutter =
+    Content_cuts.create ~margin ~max_points:Map_chunk.max_u16_points
+      ~low:(Content_cuts.low_of target) ~high:(Content_cuts.high_of target)
+      (fun ~rows ~jump _ ->
+        at := !at + rows;
+        if jump then incr jumps;
+        cuts := !at :: !cuts)
+  in
+  List.iter
+    (fun (b, lo, len) ->
+      let ints c = Slice.Int_list.of_slice (Batch.column b c) in
+      let v_cls = Slice.Int.of_slice (Batch.column b T.cls)
+      and v_closed = Slice.Bool.of_slice (Batch.column b T.closed)
+      and v_id = Slice.Int.of_slice (Batch.column b T.osm_id)
+      and v_piece = Slice.Int.of_slice (Batch.column b T.piece)
+      and osm_type =
+        hash_type_codes
+          (Slice.String_codes.of_slice (Batch.column b T.osm_type))
+      in
+      let v_xs = ints T.lons
+      and v_ys = ints T.lats
+      and v_parts = ints T.parts
+      and v_polys = ints T.polygons
+      and v_fb = ints T.fallback in
+      let length v i =
+        Slice.Int_list.row_end v i - Slice.Int_list.row_start v i
+      in
+      (* The range of a row's coordinates into [box.(at)] and [box.(at + 2)]. *)
+      let range v at =
+        let least = ref max_int and most = ref min_int in
+        let[@inline always] see x =
+          if x < !least then least := x;
+          if x > !most then most := x
+        in
+        let scan =
+          match Slice.Int_list.elems v with
+          | I32 e ->
+              fun a stop ->
+                for k = a to stop - 1 do
+                  see (Int32.to_int (Bigarray.Array1.unsafe_get e k))
+                done
+          | I64 e ->
+              fun a stop ->
+                for k = a to stop - 1 do
+                  see (Int64.to_int (Bigarray.Array1.unsafe_get e k))
+                done
+        in
+        fun i ->
+          least := max_int;
+          most := min_int;
+          scan (Slice.Int_list.row_start v i) (Slice.Int_list.row_end v i);
+          let empty = !least > !most in
+          box.(at) <- (if empty then infinity else float !least);
+          box.(at + 2) <- (if empty then neg_infinity else float !most)
+      in
+      let x_range = range v_xs 0 and y_range = range v_ys 1 in
+      for i = lo to lo + len - 1 do
+        let cls = Slice.Int.get v_cls i
+        and closed = Slice.Bool.get v_closed i in
+        let nv = length v_xs i and np = max 0 (length v_parts i - 1) in
+        let points =
+          nv + (np * if closed then if Style.has_stroke cls then 2 else 0 else 1)
+        in
+        let nt_indices =
+          if not (closed && Style.has_fill cls) then 0
+          else
+            match length v_fb i with
+            | 0 -> fill_indices ~nv ~nr:np ~npoly:(max 0 (length v_polys i - 1))
+            | n -> n
+        in
+        x_range i;
+        y_range i;
+        Content_cuts.add cutter ~box
+          ~size:(feature_bytes_raw ~points ~np ~nt_indices)
+          ~points
+          ~hash:
+            (Content_cuts.row_hash ~osm_type:(osm_type i)
+               ~id:(Slice.Int.get v_id i) ~piece:(Slice.Int.get v_piece i))
+          ()
+      done)
+    seg;
+  Content_cuts.finish cutter;
+  (Array.of_list (List.rev !cuts), !jumps)
 
 (* ---- The map ---- *)
 
@@ -2337,7 +2464,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
   let frame =
     match Build.extent tables with
     | Some (min_lon, min_lat, max_lon, max_lat) ->
-        Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
+        Build.frame_of_extent
+          ?origin:(Option.map (fun o -> `At o) options.origin)
+          ~min_lon ~min_lat ~max_lon ~max_lat ()
     | None -> failwith "render-chunks: no filled area to frame the map"
   in
   let c0 = Sys.time () in
@@ -2649,12 +2778,14 @@ let build ?(options = default_options) db tables ~manifest ~data =
               in
               if format_v3 then begin
                 (* Phase 2A parallel segment-partitioned format v3 chunk building:
-               partition the sorted Hilbert stream into deterministic vertex-weighted
-               segments (independent of domains, memory budget, and batch sizes), and
-               process each segment end-to-end (prepare -> triangulate -> cut chunks ->
-               encode -> SHA-256) on a worker domain using domain-local scratch buffers
-               with zero cross-domain locks or coordinator row loops. Encoded chunk
-               bytes stream in exact segment order into the buffered async writer. *)
+               partition the sorted Hilbert stream into segments, and process each
+               segment end-to-end (cut chunks -> prepare -> triangulate -> encode ->
+               SHA-256) on a worker domain using domain-local scratch buffers with zero
+               cross-domain locks. A segment ends a chunk, so the segments are cut as the
+               chunks are ([Content_cuts], on the vertices): they depend on the rows alone
+               (not on domains, memory budget or batch sizes), one is at most
+               [seg_vert_limit], and an edit moves few of their ends. Encoded chunk bytes
+               stream in exact segment order into the buffered async writer. *)
                 let ic_way_f = Map_chunk_v3.info_code Map_chunk.Way ~piece:false
                 and ic_way_t = Map_chunk_v3.info_code Map_chunk.Way ~piece:true
                 and ic_rel_f =
@@ -2682,11 +2813,13 @@ let build ?(options = default_options) db tables ~manifest ~data =
                       explicit = Array.make (List.length Tri_codec.failures) 0;
                     }
                   in
-                  let seg_jump_cuts = ref 0 in
+                  let cuts, seg_jump_cuts =
+                    plan_cuts ~target:target_bytes ~margin seg
+                  in
+                  (* The segment's row being added, the next cut. *)
+                  let seg_row = ref 0 and next_cut = ref 0 in
                   let out_chunks = ref [] in
                   let p_nf = ref 0
-                  and p_bytes = ref 0
-                  and p_pts = ref 0
                   and p_bx0 = ref 0.
                   and p_by0 = ref 0.
                   and p_bx1 = ref 0.
@@ -2718,9 +2851,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                       out_chunks :=
                         (counts, bytes, prefix, h.box, hashes) :: !out_chunks;
                       reset_v3_chunk_buf chunk_buf;
-                      p_nf := 0;
-                      p_bytes := 0;
-                      p_pts := 0
+                      p_nf := 0
                     end
                   in
                   Fun.protect
@@ -2791,10 +2922,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
                             and o_bucket = ss
                             and o_flags = 2 * ss
                             and o_pts = 3 * ss in
-                            let o_bytes = 4 * ss
-                            and o_voff = 5 * ss
-                            and o_poff = 6 * ss
-                            and o_toff = 7 * ss in
+                            let o_voff = 4 * ss
+                            and o_poff = 5 * ss
+                            and o_toff = 6 * ss in
                             i32_set sm o_voff 0;
                             i32_set sm o_poff 0;
                             i32_set sm o_toff 0;
@@ -3144,21 +3274,6 @@ let build ?(options = default_options) db tables ~manifest ~data =
                                     tris_arr)
                               end
                             in
-                            for k = 0 to len - 1 do
-                              let np =
-                                i32_get sm (o_poff + k + 1)
-                                - i32_get sm (o_poff + k)
-                                - 1
-                              in
-                              let nt_indices =
-                                i32_get sm (o_toff + k + 1)
-                                - i32_get sm (o_toff + k)
-                              in
-                              i32_set sm (o_bytes + k)
-                                (feature_bytes_raw
-                                   ~points:(i32_get sm (o_pts + k))
-                                   ~np ~nt_indices)
-                            done;
                             let slice : v3_slice =
                               {
                                 s_stride = ss;
@@ -3172,35 +3287,18 @@ let build ?(options = default_options) db tables ~manifest ~data =
                             in
                             let run_start = ref 0 in
                             for k = 0 to len - 1 do
-                              let fb = i32_get sm (o_bytes + k) in
-                              let pts = i32_get sm (o_pts + k) in
                               let a0 = Array.unsafe_get s_bx0 k
                               and b0 = Array.unsafe_get s_by0 k
                               and a1 = Array.unsafe_get s_bx1 k
                               and b1 = Array.unsafe_get s_by1 k in
-                              if !p_nf > 0 then begin
-                                let cut =
-                                  if
-                                    !p_bytes + fb > target_bytes
-                                    || !p_pts + pts > Map_chunk.max_u16_points
-                                  then true
-                                  else if
-                                    jump_coords ~margin !p_bx0 !p_by0 !p_bx1
-                                      !p_by1 a0 b0 a1 b1
-                                  then begin
-                                    incr seg_jump_cuts;
-                                    true
-                                  end
-                                  else false
-                                in
-                                if cut then begin
-                                  if k > !run_start then
-                                    append_slice_run chunk_buf slice !run_start
-                                      k;
-                                  flush_chunk ();
-                                  run_start := k
-                                end
+                              if !seg_row = cuts.(!next_cut) then begin
+                                if k > !run_start then
+                                  append_slice_run chunk_buf slice !run_start k;
+                                flush_chunk ();
+                                run_start := k;
+                                incr next_cut
                               end;
+                              incr seg_row;
                               if !p_nf = 0 then begin
                                 p_bx0 := a0;
                                 p_by0 := b0;
@@ -3213,16 +3311,14 @@ let build ?(options = default_options) db tables ~manifest ~data =
                                 p_bx1 := fmax !p_bx1 a1;
                                 p_by1 := fmax !p_by1 b1
                               end;
-                              p_nf := !p_nf + 1;
-                              p_bytes := !p_bytes + fb;
-                              p_pts := !p_pts + pts
+                              p_nf := !p_nf + 1
                             done;
                             if len > !run_start then
                               append_slice_run chunk_buf slice !run_start len
                           done)
                         seg;
                       flush_chunk ();
-                      (List.rev !out_chunks, !seg_jump_cuts, cs))
+                      (List.rev !out_chunks, seg_jump_cuts, cs))
                 in
                 let commit_segment (chunks, seg_jc, (cs : coded_stats)) =
                   jump_cuts := !jump_cuts + seg_jc;
@@ -3279,24 +3375,39 @@ let build ?(options = default_options) db tables ~manifest ~data =
                       (Engine_pool.Pool.await (Queue.pop seg_in_flight))
                   done
                 in
-                let seg_acc : (Batch.t * int * int) list ref = ref [] in
-                let seg_w = ref 0 and seg_rows = ref 0 in
-                let emit_seg () =
-                  if !seg_rows > 0 then begin
-                    let seg = List.rev !seg_acc in
-                    seg_acc := [];
-                    seg_w := 0;
-                    seg_rows := 0;
-                    if n_workers <= 1 then
-                      commit_segment (process_segment_v3 seg)
-                    else begin
-                      Queue.push
-                        (Engine_pool.Pool.async (fun () ->
-                             process_segment_v3 seg))
-                        seg_in_flight;
-                      drain_segs max_in_flight_segs
-                    end
+                let run_segment seg =
+                  if n_workers <= 1 then commit_segment (process_segment_v3 seg)
+                  else begin
+                    Queue.push
+                      (Engine_pool.Pool.async (fun () -> process_segment_v3 seg))
+                      seg_in_flight;
+                    drain_segs max_in_flight_segs
                   end
+                in
+                (* The runs of rows (batch, first, length) in no segment yet. *)
+                let waiting = Queue.create () in
+                let take_rows rows =
+                  let rec go rows acc =
+                    if rows = 0 then List.rev acc
+                    else
+                      let b, lo, len = Queue.peek waiting in
+                      if !lo + rows < len then begin
+                        let first = !lo in
+                        lo := first + rows;
+                        List.rev ((b, first, rows) :: acc)
+                      end
+                      else begin
+                        ignore (Queue.pop waiting);
+                        go (rows - (len - !lo)) ((b, !lo, len - !lo) :: acc)
+                      end
+                  in
+                  go rows []
+                in
+                let segments =
+                  Content_cuts.create
+                    ~low:(seg_vert_limit * 5 / 8)
+                    ~high:seg_vert_limit
+                    (fun ~rows ~jump:_ _ -> run_segment (take_rows rows))
                 in
                 Fun.protect
                   ~finally:(fun () ->
@@ -3312,74 +3423,32 @@ let build ?(options = default_options) db tables ~manifest ~data =
                         if n > 0 then begin
                           let v_lons =
                             Slice.Int_list.of_slice (Batch.column b T.lons)
+                          and v_id =
+                            Slice.Int.of_slice (Batch.column b T.osm_id)
+                          and v_piece =
+                            Slice.Int.of_slice (Batch.column b T.piece)
+                          and osm_type =
+                            hash_type_codes
+                              (Slice.String_codes.of_slice
+                                 (Batch.column b T.osm_type))
                           in
-                          if Slice.Int_list.is_contiguous v_lons then begin
-                            let pos = ref 0 in
-                            while !pos < n do
-                              let p0 = !pos in
-                              let base_off =
-                                Slice.Int_list.row_start v_lons p0
-                              in
-                              let cum j =
-                                Slice.Int_list.row_end v_lons j
-                                - base_off
-                                + (4 * (j - p0 + 1))
-                              in
-                              let all_w = cum (n - 1) in
-                              if !seg_w + all_w <= seg_vert_limit then begin
-                                seg_acc := (b, p0, n - p0) :: !seg_acc;
-                                seg_w := !seg_w + all_w;
-                                seg_rows := !seg_rows + (n - p0);
-                                pos := n
-                              end
-                              else begin
-                                let w0 = cum p0 in
-                                if !seg_rows > 0 && !seg_w + w0 > seg_vert_limit
-                                then emit_seg ()
-                                else begin
-                                  let rem = seg_vert_limit - !seg_w in
-                                  let lo = ref p0 and hi = ref (n - 1) in
-                                  while !lo < !hi do
-                                    let mid = (!lo + !hi + 1) lsr 1 in
-                                    if cum mid <= rem then lo := mid
-                                    else hi := mid - 1
-                                  done;
-                                  let end_row = !lo in
-                                  let take = end_row - p0 + 1 in
-                                  seg_acc := (b, p0, take) :: !seg_acc;
-                                  seg_w := !seg_w + cum end_row;
-                                  seg_rows := !seg_rows + take;
-                                  pos := end_row + 1;
-                                  if !pos < n then emit_seg ()
-                                end
-                              end
-                            done
-                          end
-                          else begin
-                            let run_lo = ref 0 in
-                            for i = 0 to n - 1 do
-                              let w =
-                                Slice.Int_list.row_end v_lons i
+                          Queue.push (b, ref 0, n) waiting;
+                          for i = 0 to n - 1 do
+                            Content_cuts.add segments
+                              ~size:
+                                (Slice.Int_list.row_end v_lons i
                                 - Slice.Int_list.row_start v_lons i
-                                + 4
-                              in
-                              if !seg_rows > 0 && !seg_w + w > seg_vert_limit
-                              then begin
-                                if i > !run_lo then
-                                  seg_acc :=
-                                    (b, !run_lo, i - !run_lo) :: !seg_acc;
-                                emit_seg ();
-                                run_lo := i
-                              end;
-                              seg_w := !seg_w + w;
-                              seg_rows := !seg_rows + 1
-                            done;
-                            if n > !run_lo then
-                              seg_acc := (b, !run_lo, n - !run_lo) :: !seg_acc
-                          end
+                                + 4)
+                              ~points:0
+                              ~hash:
+                                (Content_cuts.row_hash ~osm_type:(osm_type i)
+                                   ~id:(Slice.Int.get v_id i)
+                                   ~piece:(Slice.Int.get v_piece i))
+                              ()
+                          done
                         end)
                       tier_source;
-                    emit_seg ();
+                    Content_cuts.finish segments;
                     drain_segs 0)
               end
               else begin
@@ -3945,15 +4014,6 @@ let build ?(options = default_options) db tables ~manifest ~data =
           in
           let run_label_tier ~emit_chunk
               (tier_index, query_opt, _table_opt, target, merge, _path) =
-            let pending = ref [] and pending_bytes = ref 0 in
-            let p_bx0 = ref 0.
-            and p_by0 = ref 0.
-            and p_bx1 = ref 0.
-            and p_by1 = ref 0. in
-            let pf_bx0 = ref 0.
-            and pf_by0 = ref 0.
-            and pf_bx1 = ref 0.
-            and pf_by1 = ref 0. in
             let label_jump_cuts = ref 0 in
             let label_jumps = options.format_v3 in
             let margin =
@@ -4003,122 +4063,106 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   (Engine_pool.Pool.await (Queue.pop out_q))
               done
             in
-            let group = ref [] and group_bytes = ref 0 in
-            let g_bx0 = ref 0.
-            and g_by0 = ref 0.
-            and g_bx1 = ref 0.
-            and g_by1 = ref 0. in
-            let flush_group ~next ~barrier =
-              match List.rev !group with
-              | [] -> ()
-              | ps ->
-                  let sum = !group_bytes
-                  and box = (!g_bx0, !g_by0, !g_bx1, !g_by1) in
-                  group := [];
-                  group_bytes := 0;
-                  let cut =
-                    {
-                      pieces = List.length ps;
-                      piece_bytes = sum;
-                      next_piece_bytes = next;
-                      barrier;
-                      fallback = false;
-                    }
-                  in
-                  let with_hash (meta, b, pbox, h) =
-                    ( meta,
-                      b,
-                      pbox,
-                      if String.length h = 0 then hash_bytes b else h )
-                  in
-                  let alone () =
-                    List.map
-                      (fun (_, ((_, b, _, _) as w), _) ->
-                        ( with_hash w,
-                          {
-                            pieces = 1;
-                            piece_bytes = Bytes.length b;
-                            next_piece_bytes = 0;
-                            barrier = false;
-                            fallback = true;
-                          } ))
-                      ps
-                  in
-                  Queue.push
-                    (Engine_pool.Pool.async (fun () ->
-                         match ps with
-                         | [ (_, w, _) ] -> [ (with_hash w, cut) ]
-                         | _ ->
-                             let pieces =
-                               List.map (fun (items, _, _) -> items) ps
-                             in
-                             let meta, bytes, hash =
-                               encode_pieces ~need_hash:true pieces
-                             in
-                             if Bytes.length bytes <= Option.get merge then
-                               [ ((meta, bytes, box, hash), cut) ]
-                             else alone ()))
-                    out_q;
-                  drain_out max_out_q
+            (* Label sets: the pieces in no chunk yet, merged into chunks cut between two
+               pieces as the pieces are between two labels. *)
+            let group = Queue.create () in
+            let merge_pieces limit ~rows:n ~jump:barrier box =
+              let box = Array.copy box in
+              let ps = List.init n (fun _ -> Queue.pop group) in
+              let length p =
+                let _, b, _, _ = p.written in
+                Bytes.length b
+              in
+              let next =
+                match Queue.peek_opt group with Some p -> length p | None -> 0
+              in
+              if barrier then incr merge_jumps;
+              let cut =
+                {
+                  pieces = n;
+                  piece_bytes = List.fold_left (fun a p -> a + length p) 0 ps;
+                  next_piece_bytes = next;
+                  barrier;
+                  fallback = false;
+                }
+              in
+              let with_hash (meta, b, pbox, h) =
+                (meta, b, pbox, if String.length h = 0 then hash_bytes b else h)
+              in
+              let alone () =
+                List.map
+                  (fun p ->
+                    ( with_hash p.written,
+                      {
+                        pieces = 1;
+                        piece_bytes = length p;
+                        next_piece_bytes = 0;
+                        barrier = false;
+                        fallback = true;
+                      } ))
+                  ps
+              in
+              Queue.push
+                (Engine_pool.Pool.async (fun () ->
+                     match ps with
+                     | [ p ] -> [ (with_hash p.written, cut) ]
+                     | _ ->
+                         let meta, bytes, hash =
+                           encode_pieces ~need_hash:true
+                             (List.map (fun p -> p.items) ps)
+                         in
+                         if Bytes.length bytes <= merged_max limit then
+                           [ ((meta, bytes, box, hash), cut) ]
+                         else alone ()))
+                out_q;
+              drain_out max_out_q
             in
-            let take
-                (( _,
-                   ((_, bytes, ((px0, py0, px1, py1) as pbox), _) as w),
-                   (fx0, fy0, fx1, fy1) ) as piece) =
+            let merger =
+              Option.map
+                (fun limit ->
+                  let target = merge_target limit in
+                  Content_cuts.create
+                    ?margin:(if label_jumps then Some margin else None)
+                    ~low:(Content_cuts.low_of target)
+                    ~high:(Content_cuts.high_of target)
+                    (merge_pieces limit))
+                merge
+            in
+            let take piece =
               incr n_pieces;
-              match merge with
-              | None -> emit_chunk w
-              | Some limit ->
-                  let size = Bytes.length bytes in
-                  (match !group with
-                  | [] -> ()
-                  | _ ->
-                      let barrier =
-                        label_jumps
-                        && jump_coords ~margin !g_bx0 !g_by0 !g_bx1 !g_by1 fx0
-                             fy0 fx1 fy1
-                      in
-                      if barrier || !group_bytes + size > limit then begin
-                        if barrier then incr merge_jumps;
-                        flush_group ~next:size ~barrier
-                      end);
-                  (match !group with
-                  | [] ->
-                      g_bx0 := px0;
-                      g_by0 := py0;
-                      g_bx1 := px1;
-                      g_by1 := py1
-                  | _ ->
-                      g_bx0 := fmin !g_bx0 px0;
-                      g_by0 := fmin !g_by0 py0;
-                      g_bx1 := fmax !g_bx1 px1;
-                      g_by1 := fmax !g_by1 py1);
-                  let _ = pbox in
-                  group := piece :: !group;
-                  group_bytes := !group_bytes + size
+              let _, bytes, box, _ = piece.written in
+              match merger with
+              | None -> emit_chunk piece.written
+              | Some merger ->
+                  Queue.push piece group;
+                  Content_cuts.add merger ~near:piece.first_box ~box
+                    ~size:(Bytes.length bytes) ~points:0 ~hash:piece.first_hash
+                    ()
             in
             let drain_labels k =
               while Queue.length label_in_flight > k do
                 take (Engine_pool.Pool.await (Queue.pop label_in_flight))
               done
             in
-            let emit () =
-              if match !pending with [] -> false | _ -> true then begin
-                let items = List.rev !pending in
-                let pbox = (!p_bx0, !p_by0, !p_bx1, !p_by1)
-                and first_box = (!pf_bx0, !pf_by0, !pf_bx1, !pf_by1) in
-                pending := [];
-                pending_bytes := 0;
-                let need_hash = Option.is_none merge in
-                Queue.push
-                  (Engine_pool.Pool.async (fun () ->
-                       let meta, bytes, hash = encode ~need_hash items in
-                       ( (match merge with Some _ -> items | None -> []),
-                         (meta, bytes, pbox, hash),
-                         first_box )))
-                  label_in_flight;
-                drain_labels max_label_q
-              end
+            (* A run of labels (each with its box) cut from the others: a piece, encoded. *)
+            let emit labels box =
+              match labels with
+              | [] -> ()
+              | ((first : pending_label), first_box) :: _ ->
+                  let items = List.map fst labels in
+                  let hash = label_hash first.label in
+                  let need_hash = Option.is_none merge in
+                  Queue.push
+                    (Engine_pool.Pool.async (fun () ->
+                         let meta, bytes, digest = encode ~need_hash items in
+                         {
+                           items = (if need_hash then [] else items);
+                           written = (meta, bytes, box, digest);
+                           first_box;
+                           first_hash = hash;
+                         }))
+                    label_in_flight;
+                  drain_labels max_label_q
             in
             let module L = Labels.Tier in
             let module T = Labels.Tier in
@@ -4137,36 +4181,29 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 let tr = options.tiers.(tier_index) in
                 let reach_into = Labels.compile_reach_into tr in
                 let prep_q = Queue.create () in
+                (* The labels in no piece yet, the first first. *)
+                let waiting = Queue.create () in
+                let cutter =
+                  (* Format 2 fills its chunks up to the size, as before. *)
+                  let low, high =
+                    if options.format_v3 then
+                      (Content_cuts.low_of target, Content_cuts.high_of target)
+                    else (target, target)
+                  in
+                  Content_cuts.create
+                    ?margin:(if label_jumps then Some margin else None)
+                    ~low ~high
+                    (fun ~rows ~jump box ->
+                      if jump then incr label_jump_cuts;
+                      emit
+                        (List.init rows (fun _ -> Queue.pop waiting))
+                        (Array.copy box))
+                in
                 let push_one l lb a0 b0 a1 b1 =
-                  if match !pending with [] -> false | _ -> true then
-                    begin if !pending_bytes + lb > target then emit ()
-                    else if
-                      label_jumps
-                      && jump_coords ~margin !p_bx0 !p_by0 !p_bx1 !p_by1 a0 b0
-                           a1 b1
-                    then begin
-                      incr label_jump_cuts;
-                      emit ()
-                    end
-                    end;
-                  if match !pending with [] -> true | _ -> false then begin
-                    pf_bx0 := a0;
-                    pf_by0 := b0;
-                    pf_bx1 := a1;
-                    pf_by1 := b1;
-                    p_bx0 := a0;
-                    p_by0 := b0;
-                    p_bx1 := a1;
-                    p_by1 := b1
-                  end
-                  else begin
-                    p_bx0 := fmin !p_bx0 a0;
-                    p_by0 := fmin !p_by0 b0;
-                    p_bx1 := fmax !p_bx1 a1;
-                    p_by1 := fmax !p_by1 b1
-                  end;
-                  pending := l :: !pending;
-                  pending_bytes := !pending_bytes + lb
+                  let box = [| a0; b0; a1; b1 |] in
+                  Queue.push (l, box) waiting;
+                  Content_cuts.add cutter ~box ~size:lb ~points:0
+                    ~hash:(label_hash l.label) ()
                 in
                 let push_slice (ls, lbs, bx0s, by0s, bx1s, by1s) =
                   for k = 0 to Array.length ls - 1 do
@@ -4323,24 +4360,24 @@ let build ?(options = default_options) db tables ~manifest ~data =
                             end))
                       query_opt;
                     drain_prep 0);
-                emit ();
+                Content_cuts.finish cutter;
                 drain_labels 0;
-                flush_group ~next:0 ~barrier:false;
+                Option.iter Content_cuts.finish merger;
                 drain_out 0);
             (!label_jump_cuts, !n_pieces, !merge_jumps, !fallbacks, !cuts)
           in
           let write_label_chunk n_labels n_points n_bytes n_text
-              (meta, bytes, (bx0, by0, bx1, by1), hash) =
+              (meta, bytes, reach, hash) =
             let len = Bytes.length bytes in
             let pad = ((!offset + 63) / 64 * 64) - !offset in
             offset := !offset + pad;
             Chunk_writer.write_one writer ~pad bytes;
             let box =
               {
-                Map_chunk.min_x = fmin meta.lbox.min_x bx0;
-                min_y = fmin meta.lbox.min_y by0;
-                max_x = fmax meta.lbox.max_x bx1;
-                max_y = fmax meta.lbox.max_y by1;
+                Map_chunk.min_x = fmin meta.lbox.min_x reach.(0);
+                min_y = fmin meta.lbox.min_y reach.(1);
+                max_x = fmax meta.lbox.max_x reach.(2);
+                max_y = fmax meta.lbox.max_y reach.(3);
               }
             in
             Grow.add entries

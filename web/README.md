@@ -1770,7 +1770,14 @@ tier: 2.4 km) are cut on a grid (`Spatial_geom.Clip`); outline-only areas (bound
 are cut as lines. Each tier is sorted by a Hilbert key in Web Mercator (of the centre
 of each row's box, so that the curve's cells are square on the screen at every latitude)
 and cut into chunks of about 128 kB (a chunk is a contiguous run of features: a leaf of
-the tier's packed R-tree, whose upper levels are in the manifest). A chunk is also cut
+the tier's packed R-tree, whose upper levels are in the manifest). In format 3, where a
+chunk ends depends on the OSM ids of the features around its end, not on what comes
+before, and the coordinates are relative to a round origin (the centre of the data to 100
+km), so that two builds of a map from OSM data some weeks apart have chunks in common,
+which the offline store does not fetch again ("Offline" below); `osmq map-diff OLD.map
+NEW.map` tells how many, and `render-chunks --origin X,Y` keeps the origin of the previous
+build if it ever moves (`osm/render/content_cuts.mli`; `bench/m10-france.md`, "Chunks
+shared between two builds"). A chunk is also cut
 short before a row across a gap of the curve, when its box grown to that row and by a
 square of 2048 pixels at the tier's detail zoom would double in area
 (`bench/m10-france.md`, "Chunk order in Mercator and cuts at jumps").
@@ -2385,7 +2392,8 @@ rows), while a row stores in about 9 bytes (format 2, deflated): Luxembourg's se
 16.5 had 1,276 chunks of 1.2 kB on average. The rows of a set are still cut into the same
 pieces (same estimate, same cuts at jumps in the chunk-id order), then consecutive pieces
 are merged, in that order, while the sum of their stored lengths stays within
-`--poi-label-kb` (8 kB) and the next piece does not start with a jump; the merged rows are
+`--poi-label-kb` (8 kB; since December 23, 2026 up to 1.1 times it, the end chosen as that
+of the other chunks, "Chunked maps" above) and the next piece does not start with a jump; the merged rows are
 encoded again (never longer than the target so far; else the pieces would be written
 alone). Luxembourg: set 0 50 → 19 chunks, set 1 1,276 → 217 (6.4 kB on average), the
 index file 192 → 55 kB; Île-de-France: 481 → 159 and 8,719 → 1,517, index 1.47 → 0.64 MB.

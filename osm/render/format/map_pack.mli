@@ -29,7 +29,9 @@
     at zoom 20 (0.15 Mercator metre per pixel), and finer near the origin, where
     the data is. The client keeps the camera relative to the same origin in
     float64 and passes only differences of the order of the extent to the GPU.
-    Larger regions (M6b) need one origin per chunk.
+    Larger regions (M6b) need one origin per chunk; the origin of their frame is
+    not the centre but a round place near it
+    ([Osm_render.Build.frame_of_extent]).
 
     {b Batches} are the draw calls, in drawing order (increasing [z], each one a
     layer of a style class): the style table compiled to what the client needs,
@@ -169,7 +171,8 @@ type frame = {
           client frames initially. Features may lie outside it (the build trims
           the outermost 0.1% of the filled areas, see
           [Osm_render.Build.extent]). *)
-  units_per_metre : float;  (** {!Mercator.units_per_metre} at the origin. *)
+  units_per_metre : float;
+      (** {!Mercator.units_per_metre} at the middle of the extent. *)
 }
 
 type float32s = Container.float32s

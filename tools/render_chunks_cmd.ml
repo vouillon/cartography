@@ -31,7 +31,7 @@ let memory (m : Memory.usage) =
 
 let render_chunks dir out name chunk_kb fanout snap min_area drop chain
     join_lines labels label_kb format_v3 check_fills work memory_budget domains
-    no_pois poi_label_kb drop_intermediate =
+    no_pois poi_label_kb drop_intermediate origin =
   guard (fun () ->
       Option.iter Config.set_domains domains;
       Option.iter
@@ -91,6 +91,7 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain
           pois = format_v3 && labels && not no_pois;
           poi_label_bytes = poi_label_kb * 1024;
           drop_intermediate;
+          origin;
         }
       in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
@@ -365,8 +366,8 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain
             let n = Array.length sizes in
             let q f = if n = 0 then 0 else sizes.(min (n - 1) (f * n / 100)) in
             Printf.printf
-              "  merged from %d pieces up to %d bytes stored: %d stopped at a \
-               jump, %d written alone (merged too long); pieces per chunk \
+              "  merged from %d pieces to about %d bytes stored: %d stopped at \
+               a jump, %d written alone (merged too long); pieces per chunk \
                %.1f; their pieces' bytes per chunk (the chunk, encoded again, \
                is smaller) p10 %d, p50 %d, p90 %d, max %d\n"
               s.label_pieces s.label_target s.label_merge_jumps
@@ -564,8 +565,8 @@ let render_chunks_cmd =
             "Stored size of a label chunk of the label sets (points of \
              interest, house numbers): their rows are cut into pieces of about \
              as many bytes before compression (as --label-kb), then \
-             neighbouring pieces are merged while their stored bytes stay \
-             within it (manifest version 12).")
+             neighbouring pieces are merged into chunks of about as many \
+             stored bytes, at most 1.1 times (manifest version 12).")
   in
   let drop_intermediate =
     Arg.(
@@ -576,6 +577,17 @@ let render_chunks_cmd =
              without writing render/tier<k>, render/labels<k> or \
              render/poi_labels<k>, and drop other intermediate render/* tables \
              as soon as they are no longer needed.")
+  in
+  let origin =
+    Arg.(
+      value
+      & opt (some (pair float float)) None
+      & info [ "origin" ] ~docv:"X,Y"
+          ~doc:
+            "The origin of the map's coordinates, Web Mercator metres \
+             (default: the centre of the data rounded to 100 km). Two builds \
+             share chunks only if they have the same origin: give the previous \
+             build's (printed by $(b,osmq map-diff)) if the default moved.")
   in
   Cmd.v
     (Cmd.info "render-chunks"
@@ -602,7 +614,7 @@ let render_chunks_cmd =
           & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
       $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ chain
       $ join_lines $ labels $ label_kb $ format_v3 $ check_fills $ work $ memory
-      $ domains $ no_pois $ poi_label_kb $ drop_intermediate)
+      $ domains $ no_pois $ poi_label_kb $ drop_intermediate $ origin)
 
 let cmds =
   [
@@ -611,4 +623,5 @@ let cmds =
     Map_sizes_cmd.cmd;
     Map_sizes_cmd.index_cmd;
     Map_sizes_cmd.split_cmd;
+    Map_diff_cmd.cmd;
   ]

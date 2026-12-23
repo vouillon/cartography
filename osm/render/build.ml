@@ -949,14 +949,26 @@ let extent t =
     end
 
 let deg x = float x *. 1e-7
+let origin_step = 100_000.
 
-let frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat : Map_pack.frame =
+let frame_of_extent ?(origin = `Stable) ~min_lon ~min_lat ~max_lon ~max_lat () :
+    Map_pack.frame =
   let x0 = Mercator.x_of_lon (deg min_lon)
   and x1 = Mercator.x_of_lon (deg max_lon) in
   let y0 = Mercator.y_of_lat (deg min_lat)
   and y1 = Mercator.y_of_lat (deg max_lat) in
-  let origin_x = Float.round ((x0 +. x1) /. 2.)
-  and origin_y = Float.round ((y0 +. y1) /. 2.) in
+  let mid_x = (x0 +. x1) /. 2. and mid_y = (y0 +. y1) /. 2. in
+  let origin_x, origin_y =
+    match origin with
+    | `Centre -> (Float.round mid_x, Float.round mid_y)
+    | `At (x, y) ->
+        if not (Float.is_finite x && Float.is_finite y) then
+          invalid_arg "Build.frame_of_extent: origin not finite";
+        (x, y)
+    | `Stable ->
+        let snap v = (Float.round (v /. origin_step) *. origin_step) +. 0. in
+        (snap mid_x, snap mid_y)
+  in
   {
     origin_x;
     origin_y;
@@ -964,7 +976,7 @@ let frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat : Map_pack.frame =
     min_y = y0 -. origin_y;
     max_x = x1 -. origin_x;
     max_y = y1 -. origin_y;
-    units_per_metre = Mercator.units_per_metre (Mercator.lat_of_y origin_y);
+    units_per_metre = Mercator.units_per_metre (Mercator.lat_of_y mid_y);
   }
 
 let project = Map_pack.project
@@ -1538,7 +1550,7 @@ let pack t =
   let frame =
     match extent t with
     | Some (min_lon, min_lat, max_lon, max_lat) ->
-        frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
+        frame_of_extent ~origin:`Centre ~min_lon ~min_lat ~max_lon ~max_lat ()
     | None -> failwith "render-pack: no filled area to draw"
   in
   let features = Array.make Style.count 0 in

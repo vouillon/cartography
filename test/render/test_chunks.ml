@@ -19,6 +19,7 @@ module Build = Osm_render.Build
 module Tiers = Osm_render.Tiers
 module Chunk_build = Osm_render.Chunk_build
 module Line_merge = Osm_render.Line_merge
+module Content_cuts = Osm_render.Content_cuts
 module Style = Osm_render.Style
 module Geom = Spatial_geom.Geom
 module Measure = Spatial_geom.Measure
@@ -3760,9 +3761,18 @@ let check_map ?(v3 = false) name db ~tables ~dir =
           Hashtbl.replace expected k
             (1 + Option.value ~default:0 (Hashtbl.find_opt expected k)));
       let found = Hashtbl.create 1024 and wrong_tier = ref 0 in
+      let too_many_points = ref 0 in
       for i = tr.chunk_first to tr.chunk_first + tr.chunk_count - 1 do
         let c = chunks.(i) in
         if c.tier <> k then incr wrong_tier;
+        let features, points =
+          Array.fold_left
+            (fun (nf, np) (g : Map_chunk.group) ->
+              (nf + g.feature_count, np + g.point_count))
+            (0, 0) c.groups
+        in
+        if features > 1 && points > Map_chunk.max_u16_points then
+          incr too_many_points;
         Array.iter
           (fun (g : Map_chunk.group) ->
             for f = g.feature_first to g.feature_first + g.feature_count - 1 do
@@ -3802,7 +3812,13 @@ let check_map ?(v3 = false) name db ~tables ~dir =
            name k (Table.length table))
         (same && !wrong_tier = 0)
         (Printf.sprintf "%d distinct expected, %d found"
-           (Hashtbl.length expected) (Hashtbl.length found)))
+           (Hashtbl.length expected) (Hashtbl.length found));
+      check
+        (Printf.sprintf
+           "%s: tier %d: no chunk of several rows over %d points (%d chunks)"
+           name k Map_chunk.max_u16_points tr.chunk_count)
+        (!too_many_points = 0)
+        (Printf.sprintf "%d chunks" !too_many_points))
     m.tiers;
   if v3 then check_v3_rows name ~base db m;
   (* Tree search on the real manifest. *)
@@ -4298,9 +4314,10 @@ let check_shared name ~v2 ~v3 (m : Map_manifest.t) =
 (* The label sets merged up to a stored size (December 16, 2026; manifest version 12):
    each set's chunks hold the rows of its table (render/poi_labels<k>) exactly once and
    in their order, fields, texts and points on the grid; a chunk merged from several
-   pieces is within the set's stored size, and none ends where the next piece would
-   have fitted but for a jump (the builder's account of its cuts, Chunk_build.label_cut,
-   against the manifest's lengths); the chunks under the set in the manifest, found by
+   pieces is within Chunk_build.merged_max of the set's stored size, and none ends below
+   the window of Content_cuts where the next piece would have fitted but for a jump (the
+   builder's account of its cuts, Chunk_build.label_cut, against the manifest's
+   lengths); the chunks under the set in the manifest, found by
    a search on their boxes. Leftovers (chunks under half the size) are counted. *)
 (* The rows of the chunks of label set [s] in order, with their points in frame
    coordinates as the client computes them (the chunk's origin plus the point,
@@ -4341,6 +4358,8 @@ let check_set_merge name db (m : Map_manifest.t) src (stats : Chunk_build.stats)
       let lt = m.label_tiers.(j) in
       let st = stats.label_tiers.(j) in
       let target = set.set_chunk_bytes in
+      let most = Chunk_build.merged_max target
+      and least = Content_cuts.low_of (Chunk_build.merge_target target) in
       let q = Chunk_build.v3_quantum set.set_tier in
       let chunk_rows = ref [] in
       for i = lt.label_first to lt.label_first + lt.label_count - 1 do
@@ -4401,12 +4420,13 @@ let check_set_merge name db (m : Map_manifest.t) src (stats : Chunk_build.stats)
       and leftover_jump = ref 0 in
       Array.iteri
         (fun i (c : Chunk_build.label_cut) ->
-          if c.pieces > 1 && len i > target then incr over;
-          if c.pieces = 1 && len i > target then incr single_over;
+          if c.pieces > 1 && len i > most then incr over;
+          if c.pieces = 1 && len i > most then incr single_over;
           if c.pieces > 1 && len i > c.piece_bytes then incr longer_than_sum;
           if
             (not c.barrier) && (not c.fallback) && c.next_piece_bytes > 0
-            && c.piece_bytes + c.next_piece_bytes <= target
+            && c.piece_bytes < least
+            && c.piece_bytes + c.next_piece_bytes <= most
           then incr not_maximal;
           if 2 * len i < target then begin
             incr leftovers;
@@ -4416,13 +4436,13 @@ let check_set_merge name db (m : Map_manifest.t) src (stats : Chunk_build.stats)
         cuts;
       check
         (Printf.sprintf
-           "%s: label set %d merged up to %d bytes stored: %d pieces in %d \
+           "%s: label set %d merged to about %d bytes stored: %d pieces in %d \
             chunks (%d merges stopped at a jump, %d written alone), none \
-            merged over the size (%d single pieces over it), none short but at \
-            a jump or the end; %d under half the size (%d at the end, %d \
-            before a jump); merged longer than the sum of its pieces: %d"
+            merged over %d (%d single pieces over it), none under %d but at a \
+            jump or the end; %d under half the size (%d at the end, %d before \
+            a jump); merged longer than the sum of its pieces: %d"
            name s target st.label_pieces lt.label_count st.label_merge_jumps
-           st.label_fallbacks !single_over !leftovers !leftover_end
+           st.label_fallbacks most !single_over least !leftovers !leftover_end
            !leftover_jump !longer_than_sum)
         (target > 0 && st.label_target = target
         && Array.length cuts = lt.label_count

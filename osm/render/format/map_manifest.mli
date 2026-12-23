@@ -127,7 +127,7 @@
     before): a map with such a dash is written as version 11, and a version 10
     map is read with its dashes in pixels alone ([dash_w = gap_w = 0]). Version
     12 (December 16, 2026) is version 11 with a third value per label set in
-    [label_sets], the stored size its chunks were merged up to
+    [label_sets], the stored size its chunks were merged for
     ([label_set.set_chunk_bytes]): a map whose label sets were merged is written
     as version 12; the chunk records and the chunks are as in version 11, so a
     version 11 map is read as before (its sets' [set_chunk_bytes] 0). Version 13
@@ -222,11 +222,12 @@ type label_set = {
   set_min_zoom : float;
       (** The client loads it from this zoom (0: with the tier). *)
   set_chunk_bytes : int;
-      (** Version 12: the stored size its chunks were merged up to (pieces of
+      (** Version 12: the stored size its chunks were merged for (pieces of
           consecutive rows, cut by size and at jumps, then merged in their order
-          while the sum of their stored lengths stays within it); 0: not merged
-          (a map of version 9 to 11). Information only: a client reads the
-          chunks the same way. *)
+          into chunks of about that size, at most 1.1 times it:
+          [Osm_render.Chunk_build.options.poi_label_bytes]); 0: not merged (a
+          map of version 9 to 11). Information only: a client reads the chunks
+          the same way. *)
 }
 (** A label set (version 9): label chunks of a tier besides its own (label tier
     [k] of a tier [k]), loaded with the tier from a zoom: the points of interest
