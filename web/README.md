@@ -2007,6 +2007,31 @@ line-joining key of their own, and their labels are gone): Île-de-France 140,58
 "Pavements and one-way arrows"). Routing reads its own tables (`osm/routing`, no use of
 `Style`): unchanged.
 
+### Shade along the shores
+
+From zoom 7 (in full from 8.5), the water darkens softly towards its shores (`web/shore.ml`;
+`shore=0` turns it off). The water polygons in view, swimming pools apart, are drawn as a
+mask, a texel for 1.5 CSS pixels (at least 2 device pixels), and blurred in two passes
+(standard deviation 6 to 10 CSS pixels): at a straight shore the result is a half, and it
+tends to 1 away from it. A last pass turns it into a strength, a quarter as much where there
+is no open water around, or a river would be dark from bank to bank. The water is then drawn
+again with that strength, after the centrelines of the rivers.
+
+There is one mask for all the tiers drawn: with one for each, a chunk not loaded yet looked
+like land, with a shade along its border. For the same reason the mask stops at the border of
+the screen, and the blur repeats its last texels: the shade of a shore just off the screen is
+missing, and changes a little as it enters.
+
+The blue line of the coast, 1.5 pixels wide and over everything else, gives way to the
+shade: it fades from zoom 10 and is gone at 13 (kept with `shore=0`), but for 40% of it in
+the dark theme, where the land is hardly lighter than the sea. The local and regional
+boundaries that follow the coast, which it covered, stay hidden: it is still drawn in the
+depth buffer, 6 pixels wide, before them.
+
+On a Pixel 8a (medians of three rounds, December 23, 2026) the shade takes 0.3 to 0.7 ms
+of GPU time a frame over Paris, at zooms 13 and 16.5. Nothing is drawn without water in
+view.
+
 ### Paper grain and land cover
 
 The chunked viewer draws paper grain on the background and opaque fills.

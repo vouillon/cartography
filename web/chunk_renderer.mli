@@ -67,6 +67,7 @@ val create :
   ?grain:bool ->
   ?depth:bool ->
   ?multidraw:bool ->
+  ?shore:bool ->
   Gl.ctx ->
   Map_format.Map_manifest.t ->
   t
@@ -84,7 +85,8 @@ val create :
     all opaque fill layers of a chunk together), then translucent fills,
     patterns, and strokes back-to-front with depth testing. [multidraw] (default
     [true]): use [WEBGL_multi_draw] when supported to issue all opaque fills of
-    a chunk in one call. *)
+    a chunk in one call. [shore] (default [true]): shade the water along its
+    shores ({!Shore}); needs [depth]. *)
 
 val dash_stats : t -> float * int * int
 (** Since creation: milliseconds computing distances along lines at upload,

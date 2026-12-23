@@ -4315,7 +4315,8 @@ let start_map hud url buf ~fetch_ms ~routing =
      polyline (the pattern starts at each polyline's first point); pattern=0: no area
      patterns; patband=B: their crossfade band at half levels (0: a jump); offset=0: no
      strokes beside their line (cycle lanes, cliffs' ticks, reserves' bands); depth=0:
-     painter's order without a depth buffer; multidraw=0: disable WEBGL_multi_draw. *)
+     painter's order without a depth buffer; shore=0: no shade along the
+     shores; multidraw=0: disable WEBGL_multi_draw. *)
   let renderer =
     Chunk_renderer.create ~decoder
       ~smooth:(not (Option.equal String.equal (param "smooth") (Some "0")))
@@ -4329,6 +4330,7 @@ let start_map hud url buf ~fetch_ms ~routing =
         ((match param "grain" with Some "0" -> false | _ -> true)
         && (match param "pattern" with Some "0" -> false | _ -> true)
         && match param "shadows" with Some "0" -> false | _ -> true)
+      ~shore:(match param "shore" with Some "0" -> false | _ -> true)
       ~depth ~multidraw gl m
   in
   let persist_enabled = persists () in

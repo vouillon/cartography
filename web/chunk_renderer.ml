@@ -359,6 +359,15 @@ type bg_program = {
   b_grain : grain_locs;
 }
 
+(* The shade along the shores ({!Shore}): the programs that draw the water in its mask
+   and on the screen. *)
+type shore = {
+  sh : Shore.t;
+  mask : fill_program;
+  tint : fill_program;
+  tint_map : [ `vec4 ] WebGL.uniformLocation Js.t;
+}
+
 type cov_target = {
   fbo : WebGL.framebuffer Js.t;
   tex : WebGL.texture Js.t;
@@ -520,6 +529,7 @@ type t = {
   river : (Line_program.solid_prog * grain_locs) option;
   blend_max : WebGL.blendMode;
   mutable cov_target : cov_target option;
+  shore : shore option;
   depth : bool;
   multi_draw : multi_draw option;
   patterns : bool;  (** Pattern layers drawn (else left out). *)
@@ -655,7 +665,7 @@ let restyle t =
 let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     ?(patterns = true) ?(pattern_band = Pattern.default_band) ?(offsets = true)
     ?(smooth = false) ?(shadows = true) ?(grain = true) ?(depth = true)
-    ?(multidraw = true) (gl : Gl.ctx) (m : Map_manifest.t) =
+    ?(multidraw = true) ?(shore = true) (gl : Gl.ctx) (m : Map_manifest.t) =
   incr next_renderer_id;
   let id = !next_renderer_id in
   if grain then noise_texture gl;
@@ -751,6 +761,25 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       in
       let solid, p = Line_program.create_solid gl ~name:"river" ~shade in
       Some (solid, grain_locs gl p)
+  in
+  let shore =
+    if not (shore && depth) then None
+    else
+      let mask =
+        fill_program gl ~name:"shore mask" ~has_grain:false
+          ~fragment:fill_fragment
+      in
+      let tint =
+        fill_program gl ~name:"shore tint" ~has_grain:false ~fragment:Shore.tint
+      in
+      gl##uniform1i (Gl.uniform gl tint.fp "u_shore") 3;
+      Some
+        {
+          sh = Shore.create gl;
+          mask;
+          tint;
+          tint_map = Gl.uniform gl tint.fp "u_map";
+        }
   in
   let blend_max : WebGL.blendMode = Js.Unsafe.get gl "MAX" in
   (* Layering off is M6a's drawing: no bridge levels, and no arrows (a pack has none). *)
@@ -912,6 +941,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       river;
       blend_max;
       cov_target = None;
+      shore;
       depth;
       multi_draw;
       patterns;
@@ -2028,6 +2058,105 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     let e, n = Camera.unturn cam x (-.y) in
     (e, -.n)
   in
+  let is_water_fill (l : Map_manifest.layer) =
+    l.kind == Triangles && l.pass == Fill
+    && Option.is_none l.paint.pattern
+    && l.cls >= 0
+    && l.cls < Array.length m.classes
+    &&
+    match m.classes.(l.cls) with
+    | "water" | "sea" | "swimming_pool" -> true
+    | _ -> false
+  in
+  (* The fills of the water of [chunks] in view, but for the pools. *)
+  let each_water ?(accept = fun _ -> true) chunks f =
+    if List.memq Map_pack.Triangles t.kinds then
+      for r = 0 to n_runs - 1 do
+        let l = layers.(fst runs.(r)) in
+        if
+          is_water_fill l && accept l
+          && cam.zoom >=. l.paint.min_zoom
+          && not (String.equal m.classes.(l.cls) "swimming_pool")
+        then
+          let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
+          let key = (l.cls * m.buckets) + l.bucket in
+          List.iter
+            (fun c ->
+              if (chunk_mask c).(w_idx) land bit <> 0 then
+                match (c.groups.(key), c.elements) with
+                | Some gr, Some (buf, ty, size) when gr.index_count > 0 ->
+                    let cx, cy = centre c in
+                    if
+                      gr.max_x >=. cx -. fill_hw
+                      && gr.min_x <=. cx +. fill_hw
+                      && gr.max_y >=. cy -. fill_hh
+                      && gr.min_y <=. cy +. fill_hh
+                    then begin
+                      f r cx cy c.texture buf;
+                      gl##drawElements gl##._TRIANGLES gr.index_count ty
+                        (size * gr.index_first);
+                      incr calls;
+                      triangles := !triangles + (gr.index_count / 3)
+                    end
+                | _ -> ())
+            chunks
+      done
+  in
+  let water_fill fp r cx cy texture buf =
+    gl##bindTexture gl##._TEXTURE_2D_ texture;
+    gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+    gl##uniform1f fp.f_depth
+      (Js.float (1. -. (2. *. (float r +. 1.5) /. float (n_runs + 2))));
+    gl##uniform2f fp.f_centre (Js.float cx) (Js.float cy)
+  in
+  (* One mask for all the passes: the chunks of a tier not there yet are no land,
+     the tier standing in for them has their water. Without water in view, nothing
+     is drawn, not even the empty mask. *)
+  let shore =
+    match t.shore with
+    | Some sh when cam.zoom >. 7. ->
+        let seen = ref false in
+        List.iter
+          (fun chunks ->
+            each_water chunks (fun r cx cy texture buf ->
+                if not !seen then begin
+                  seen := true;
+                  current := `None;
+                  let sw, shh = Shore.extent ~w ~h ~dpr:cam.dpr in
+                  Shore.begin_mask sh.sh ~w ~h ~dpr:cam.dpr;
+                  gl##disable gl##._BLEND;
+                  gl##useProgram sh.mask.fp;
+                  gl##bindVertexArray t.vao;
+                  Gl.turned_scale gl sh.mask.f_scale ~cos:cam.cos ~sin:cam.sin
+                    ~sx:(2. *. ppu /. sw)
+                    ~sy:(2. *. ppu /. shh);
+                  let one = Js.float 1. in
+                  gl##uniform4f sh.mask.f_colour one one one one
+                end;
+                water_fill sh.mask r cx cy texture buf))
+          passes;
+        if !seen then begin
+          let sigma = 6. +. Float.max 0. (Float.min 4. (cam.zoom -. 12.)) in
+          Shore.end_mask sh.sh ~sigma ~dpr:cam.dpr ~bw ~bh;
+          Some sh
+        end
+        else None
+    | _ -> None
+  in
+  (* The line of the coast gives way to the shade of the water, that marks the shore of
+     the lakes as well. Afar, it shows the small islands and the spits. In the dark
+     theme, where the land is hardly lighter than the sea, some of it stays. *)
+  let coastline =
+    if Option.is_none t.shore then 1.
+    else
+      let least = match t.theme with Map_theme.Dark -> 0.4 | _ -> 0. in
+      Float.max least (Float.min 1. ((13. -. cam.zoom) /. 3.))
+  in
+  let is_coastline (l : Map_manifest.layer) =
+    l.kind == Segments && l.cls >= 0
+    && l.cls < Array.length m.classes
+    && String.equal m.classes.(l.cls) "coastline"
+  in
   let draw_layers accept =
     let draw_chunks chunks =
       if not (List.is_empty chunks) then begin
@@ -2068,143 +2197,135 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             Array.of_list !acc
         in
         let n_opaque = Array.length opaque_runs in
-        if n_opaque > 0 then begin
-          gl##depthMask Js._true;
-          gl##clear gl##._DEPTH_BUFFER_BIT_;
-          gl##disable gl##._BLEND;
-          gl##enable gl##._DEPTH_TEST_;
-          gl##depthFunc gl##._LESS;
-          (match t.multi_draw with
-          | Some md ->
-              use `Multi_fill;
-              let rec batch base =
-                if base < n_opaque then begin
-                  let len = min max_multi_batch (n_opaque - base) in
-                  for j = 0 to len - 1 do
-                    let key, colour, z = opaque_runs.(base + j) in
-                    let cr, cg, cb, ca = fill_rgba key colour in
-                    let o = 4 * j in
-                    Typed_array.set md.colours o (Js.float cr);
-                    Typed_array.set md.colours (o + 1) (Js.float cg);
-                    Typed_array.set md.colours (o + 2) (Js.float cb);
-                    Typed_array.set md.colours (o + 3) (Js.float ca);
-                    Typed_array.set md.depths j (Js.float z)
-                  done;
-                  let inj = Js.Unsafe.inject in
-                  ignore
-                    (Js.Unsafe.meth_call gl "uniform4fv"
-                       [|
-                         inj md.m_colours; inj md.colours; inj 0; inj (4 * len);
-                       |]
-                      : Js.Unsafe.any);
-                  ignore
-                    (Js.Unsafe.meth_call gl "uniform1fv"
-                       [| inj md.m_depths; inj md.depths; inj 0; inj len |]
-                      : Js.Unsafe.any);
-                  List.iter
-                    (fun c ->
-                      match c.elements with
-                      | None -> ()
-                      | Some (buf, ty, size) ->
-                          let cx, cy = centre c in
-                          let vx0 = cx -. fill_hw
-                          and vx1 = cx +. fill_hw
-                          and vy0 = cy -. fill_hh
-                          and vy1 = cy +. fill_hh in
-                          let last_nz = ref (-1) in
-                          for j = 0 to len - 1 do
-                            let key, _, _ = opaque_runs.(base + j) in
-                            match c.groups.(key) with
-                            | Some gr
-                              when gr.index_count > 0 && gr.max_x >=. vx0
-                                   && gr.min_x <=. vx1 && gr.max_y >=. vy0
-                                   && gr.min_y <=. vy1 ->
-                                Typed_array.set md.counts j
-                                  (Js.number_of_float (float gr.index_count));
-                                Typed_array.set md.offsets j
-                                  (Js.number_of_float
-                                     (float (size * gr.index_first)));
-                                last_nz := j;
-                                triangles := !triangles + (gr.index_count / 3)
-                            | _ ->
-                                Typed_array.set md.counts j
-                                  (Js.number_of_float 0.);
-                                Typed_array.set md.offsets j
-                                  (Js.number_of_float 0.)
-                          done;
-                          if !last_nz >= 0 then begin
-                            gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                            gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                            gl##uniform2f md.m_centre (Js.float cx)
-                              (Js.float cy);
-                            ignore
-                              (Js.Unsafe.meth_call md.ext
-                                 "multiDrawElementsWEBGL"
-                                 [|
-                                   inj gl##._TRIANGLES;
-                                   inj md.counts;
-                                   inj 0;
-                                   inj ty;
-                                   inj md.offsets;
-                                   inj 0;
-                                   inj (!last_nz + 1);
-                                 |]
-                                : Js.Unsafe.any);
-                            incr calls
-                          end)
-                    chunks;
-                  batch (base + len)
-                end
-              in
-              batch 0
-          | None ->
-              use `Fill;
-              List.iter
-                (fun c ->
-                  match c.elements with
-                  | None -> ()
-                  | Some (buf, ty, size) ->
-                      let cx, cy = centre c in
-                      let vx0 = cx -. fill_hw
-                      and vx1 = cx +. fill_hw
-                      and vy0 = cy -. fill_hh
-                      and vy1 = cy +. fill_hh in
-                      let bound = ref false in
-                      for j = 0 to n_opaque - 1 do
-                        let key, colour, z = opaque_runs.(j) in
-                        match c.groups.(key) with
-                        | Some gr
-                          when gr.index_count > 0 && gr.max_x >=. vx0
-                               && gr.min_x <=. vx1 && gr.max_y >=. vy0
-                               && gr.min_y <=. vy1 ->
-                            if not !bound then begin
+        let draw_opaque () =
+          if n_opaque > 0 then begin
+            gl##depthMask Js._true;
+            gl##clear gl##._DEPTH_BUFFER_BIT_;
+            gl##disable gl##._BLEND;
+            gl##enable gl##._DEPTH_TEST_;
+            gl##depthFunc gl##._LESS;
+            (match t.multi_draw with
+            | Some md ->
+                use `Multi_fill;
+                let rec batch base =
+                  if base < n_opaque then begin
+                    let len = min max_multi_batch (n_opaque - base) in
+                    for j = 0 to len - 1 do
+                      let key, colour, z = opaque_runs.(base + j) in
+                      let cr, cg, cb, ca = fill_rgba key colour in
+                      let o = 4 * j in
+                      Typed_array.set md.colours o (Js.float cr);
+                      Typed_array.set md.colours (o + 1) (Js.float cg);
+                      Typed_array.set md.colours (o + 2) (Js.float cb);
+                      Typed_array.set md.colours (o + 3) (Js.float ca);
+                      Typed_array.set md.depths j (Js.float z)
+                    done;
+                    let inj = Js.Unsafe.inject in
+                    ignore
+                      (Js.Unsafe.meth_call gl "uniform4fv"
+                         [|
+                           inj md.m_colours; inj md.colours; inj 0; inj (4 * len);
+                         |]
+                        : Js.Unsafe.any);
+                    ignore
+                      (Js.Unsafe.meth_call gl "uniform1fv"
+                         [| inj md.m_depths; inj md.depths; inj 0; inj len |]
+                        : Js.Unsafe.any);
+                    List.iter
+                      (fun c ->
+                        match c.elements with
+                        | None -> ()
+                        | Some (buf, ty, size) ->
+                            let cx, cy = centre c in
+                            let vx0 = cx -. fill_hw
+                            and vx1 = cx +. fill_hw
+                            and vy0 = cy -. fill_hh
+                            and vy1 = cy +. fill_hh in
+                            let last_nz = ref (-1) in
+                            for j = 0 to len - 1 do
+                              let key, _, _ = opaque_runs.(base + j) in
+                              match c.groups.(key) with
+                              | Some gr
+                                when gr.index_count > 0 && gr.max_x >=. vx0
+                                     && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                                     && gr.min_y <=. vy1 ->
+                                  Typed_array.set md.counts j
+                                    (Js.number_of_float (float gr.index_count));
+                                  Typed_array.set md.offsets j
+                                    (Js.number_of_float
+                                       (float (size * gr.index_first)));
+                                  last_nz := j;
+                                  triangles := !triangles + (gr.index_count / 3)
+                              | _ ->
+                                  Typed_array.set md.counts j
+                                    (Js.number_of_float 0.);
+                                  Typed_array.set md.offsets j
+                                    (Js.number_of_float 0.)
+                            done;
+                            if !last_nz >= 0 then begin
                               gl##bindTexture gl##._TEXTURE_2D_ c.texture;
                               gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                              gl##uniform2f t.fp.f_centre (Js.float cx)
+                              gl##uniform2f md.m_centre (Js.float cx)
                                 (Js.float cy);
-                              bound := true
-                            end;
-                            set_fill key colour;
-                            gl##uniform1f t.fp.f_depth (Js.float z);
-                            gl##drawElements gl##._TRIANGLES gr.index_count ty
-                              (size * gr.index_first);
-                            incr calls;
-                            triangles := !triangles + (gr.index_count / 3)
-                        | _ -> ()
-                      done)
-                chunks);
-          gl##enable gl##._BLEND;
-          gl##depthMask Js._false
-        end;
-        let is_water_fill (l : Map_manifest.layer) =
-          l.kind == Triangles && l.pass == Fill
-          && Option.is_none l.paint.pattern
-          && l.cls >= 0
-          && l.cls < Array.length m.classes
-          &&
-          match m.classes.(l.cls) with
-          | "water" | "sea" | "swimming_pool" -> true
-          | _ -> false
+                              ignore
+                                (Js.Unsafe.meth_call md.ext
+                                   "multiDrawElementsWEBGL"
+                                   [|
+                                     inj gl##._TRIANGLES;
+                                     inj md.counts;
+                                     inj 0;
+                                     inj ty;
+                                     inj md.offsets;
+                                     inj 0;
+                                     inj (!last_nz + 1);
+                                   |]
+                                  : Js.Unsafe.any);
+                              incr calls
+                            end)
+                      chunks;
+                    batch (base + len)
+                  end
+                in
+                batch 0
+            | None ->
+                use `Fill;
+                List.iter
+                  (fun c ->
+                    match c.elements with
+                    | None -> ()
+                    | Some (buf, ty, size) ->
+                        let cx, cy = centre c in
+                        let vx0 = cx -. fill_hw
+                        and vx1 = cx +. fill_hw
+                        and vy0 = cy -. fill_hh
+                        and vy1 = cy +. fill_hh in
+                        let bound = ref false in
+                        for j = 0 to n_opaque - 1 do
+                          let key, colour, z = opaque_runs.(j) in
+                          match c.groups.(key) with
+                          | Some gr
+                            when gr.index_count > 0 && gr.max_x >=. vx0
+                                 && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                                 && gr.min_y <=. vy1 ->
+                              if not !bound then begin
+                                gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                                gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                                gl##uniform2f t.fp.f_centre (Js.float cx)
+                                  (Js.float cy);
+                                bound := true
+                              end;
+                              set_fill key colour;
+                              gl##uniform1f t.fp.f_depth (Js.float z);
+                              gl##drawElements gl##._TRIANGLES gr.index_count ty
+                                (size * gr.index_first);
+                              incr calls;
+                              triangles := !triangles + (gr.index_count / 3)
+                          | _ -> ()
+                        done)
+                  chunks);
+            gl##enable gl##._BLEND;
+            gl##depthMask Js._false
+          end
         in
         let first_water_r =
           let r0 = ref (-1) in
@@ -2214,6 +2335,108 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               if is_water_fill layers.(fl) && accept layers.(fl) then r0 := r
           done;
           !r0
+        in
+        let draw_shore () =
+          match shore with
+          | Some { tint = fp; tint_map; _ }
+            when n_opaque > 0 && first_water_r >= 0 ->
+              current := `None;
+              gl##useProgram fp.fp;
+              gl##bindVertexArray t.vao;
+              gl##activeTexture gl##._TEXTURE0;
+              set_scale fp.f_scale;
+              let sx, sy, ox, oy = Shore.mapping ~w ~h ~dpr:cam.dpr in
+              gl##uniform4f tint_map (Js.float sx) (Js.float sy) (Js.float ox)
+                (Js.float oy);
+              let k = Float.min 1. ((cam.zoom -. 7.) /. 1.5) in
+              Line_program.set_colour gl fp.f_colour
+                (match t.theme with
+                | Map_theme.Dark ->
+                    { r = 0.; g = 0.02; b = 0.05; a = 0.45 *. k }
+                | _ -> { r = 0.20; g = 0.47; b = 0.62; a = 0.38 *. k });
+              (* Each pixel once, where polygons overlap. *)
+              gl##clearStencil 0;
+              gl##stencilMask 0xff;
+              gl##clear gl##._STENCIL_BUFFER_BIT_;
+              gl##enable gl##._STENCIL_TEST_;
+              gl##stencilFunc gl##._NOTEQUAL 1 0xff;
+              gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
+              each_water ~accept chunks (water_fill fp);
+              gl##disable gl##._STENCIL_TEST_
+          | _ -> ()
+        in
+        (* After the centrelines of the rivers, which run over their polygons. *)
+        let shore_r =
+          let r1 = ref first_water_r in
+          Array.iteri
+            (fun r (fl, _) ->
+              let l = layers.(fl) in
+              if
+                l.kind == Segments && l.cls >= 0 && accept l
+                && String.equal m.classes.(l.cls) "river"
+              then r1 := max !r1 r)
+            runs;
+          !r1
+        in
+        draw_opaque ();
+        (* A municipality often ends at the shore: its boundary, along the coast, was
+           hidden by the line there. Where that line fades, it still hides the boundary,
+           in the depth buffer only. *)
+        let first_local_r, last_local_r =
+          let r0 = ref (-1) and r1 = ref (-1) in
+          Array.iteri
+            (fun r (fl, _) ->
+              let l = layers.(fl) in
+              if l.kind == Segments && l.cls >= 0 && accept l then
+                match m.classes.(l.cls) with
+                | "admin_local" | "admin_boundary" ->
+                    if !r0 < 0 then r0 := r;
+                    r1 := r
+                | _ -> ())
+            runs;
+          (!r0, !r1)
+        in
+        let hide_shore_boundaries () =
+          if coastline <. 1. && n_opaque > 0 then begin
+            let half_width = 3. *. cam.dpr in
+            let depth =
+              1. -. (2. *. (float last_local_r +. 1.5) /. float (n_runs + 2))
+            in
+            let pad = (half_width +. 4.) /. ppu in
+            let hw = half_w_m +. pad and hh = half_h_m +. pad in
+            gl##colorMask Js._false Js._false Js._false Js._false;
+            gl##depthMask Js._true;
+            use `Line;
+            Array.iter
+              (fun (fl, _) ->
+                let l = layers.(fl) in
+                if is_coastline l then
+                  List.iter
+                    (fun c ->
+                      match c.groups.((l.cls * m.buckets) + l.bucket) with
+                      | Some gr when gr.point_count > 1 ->
+                          let cx, cy = centre c in
+                          if
+                            gr.max_x >=. cx -. hw
+                            && gr.min_x <=. cx +. hw
+                            && gr.max_y >=. cy -. hh
+                            && gr.min_y <=. cy +. hh
+                          then begin
+                            Line_program.bind_points t.line ~texture:c.texture
+                              ~width:c.width;
+                            Line_program.set_centre t.line cx cy;
+                            Line_program.draw t.line ~depth
+                              ~first:gr.point_first ~count:gr.point_count
+                              ~colour:cov_white ~half_width;
+                            incr calls;
+                            segments := !segments + gr.point_count - 1
+                          end
+                      | _ -> ())
+                    chunks)
+              runs;
+            gl##depthMask Js._false;
+            gl##colorMask Js._true Js._true Js._true Js._true
+          end
         in
         let draw_water_depth () =
           if
@@ -2598,6 +2821,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
         for r = 0 to n_runs - 1 do
           if r = first_water_r then draw_water_depth ();
           if r = first_bldg_r then draw_building_shadows ();
+          if r = shore_r + 1 then draw_shore ();
+          if r = first_local_r then hide_shore_boundaries ();
           let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
           if pass_mask.(w_idx) land bit <> 0 then begin
             let first_layer, last = runs.(r) in
@@ -2608,6 +2833,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               && l.paint.colour.a >. 0. && List.memq l.kind t.kinds
               && (t.casing || l.pass != Casing)
               && arrows_drawn l
+              && (coastline >. 0. || not (is_coastline l))
               && (l.kind == Triangles
                  || Appear.width_px t.appear m.frame l ~zoom:cam.zoom >. 0.)
               (* An ornament is drawn dashed or not at all (dash=0); a pattern layer
@@ -2636,6 +2862,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   (* The dots of a line of trees give way to the trees. *)
                   if t.row_codes.(l.cls) >= 0 then
                     o *. (1. -. Tree_layer.opacity ~zoom:cam.zoom)
+                  else if is_coastline l then o *. coastline
                   else o
                 in
                 if o >=. 1. then base else { base with a = base.a *. o }
@@ -3233,6 +3460,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             end
           end
         done;
+        if shore_r + 1 >= n_runs then draw_shore ();
         if n_opaque > 0 then begin
           gl##disable gl##._DEPTH_TEST_;
           gl##depthMask Js._true
