@@ -10,10 +10,7 @@ let choose_tier (tiers : Map_manifest.tier array) ~current ~hysteresis ~zoom =
   | Some c when c >= 0 && c < Array.length tiers ->
       let t = tiers.(c) in
       let low = if c = 0 then neg_infinity else t.min_zoom -. hysteresis in
-      let high =
-        if c = Array.length tiers - 1 then infinity
-        else t.max_zoom +. hysteresis
-      in
+      let high = if c = Array.length tiers - 1 then infinity else t.max_zoom in
       if zoom >=. low && zoom <. high then c else tier_for_zoom tiers ~zoom
   | _ -> tier_for_zoom tiers ~zoom
 

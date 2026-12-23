@@ -2052,6 +2052,65 @@ let test_pages () =
     (raises (fun () -> Map_manifest.load_page r3 0 (src_of v1)))
     "accepted"
 
+let test_appear () =
+  let m = synthetic_manifest ~fanout:4 ~counts:[ 1; 1; 1; 1 ] in
+  let layer cls pass ?(fade = 0.) ?(extra_px = 0.) min_zoom :
+      Map_manifest.layer =
+    let kind : Map_pack.kind =
+      match pass with Map_pack.Fill -> Triangles | _ -> Segments
+    in
+    {
+      cls;
+      bucket = 0;
+      kind;
+      pass;
+      z = 0;
+      paint =
+        {
+          colour = { r = 0.; g = 0.; b = 0.; a = 1. };
+          width = { metres = 0.; min_px = 4.; max_px = 4. };
+          extra_px;
+          min_zoom;
+          fade_zoom = fade;
+          dash = None;
+          pattern = None;
+          offset = None;
+        };
+    }
+  in
+  let styled =
+    [|
+      layer 0 Inline 2.;
+      layer 0 Casing ~extra_px:2. 2.6;
+      layer 1 Fill 1.;
+      layer 1 Fill ~fade:2.3 2.1;
+      layer 2 Fill 0.;
+    |]
+  in
+  let m = { m with classes = [| "road"; "wood"; "land" |]; layers = styled } in
+  let t = Appear.create m styled in
+  let l = Appear.layers t styled in
+  let near a b = Float.abs (a -. b) < 1e-9 in
+  let zooms i = (l.(i).paint.min_zoom, l.(i).paint.fade_zoom) in
+  let is i (a, b) =
+    let x, y = zooms i in
+    near x a && near y b
+  in
+  check "appear: around the zoom of the style, not before its tier"
+    (near (fst (zooms 0)) 2. && near (fst (zooms 1)) 2.35 && is 2 (1., 1.5))
+    "";
+  check "appear: a fade of the style and what is always there unchanged"
+    (is 3 (2.1, 2.3) && is 4 (0., 0.))
+    "";
+  let w i zoom = Appear.width_px t m.frame l.(i) ~zoom in
+  check "appear: a road grows, its edges from under it"
+    (near (w 0 2.) 0.
+    && near (w 0 2.25) 2.
+    && near (w 0 3.) 4.
+    && w 1 2.35 < w 0 2.35
+    && near (w 1 2.85) 6.)
+    (Printf.sprintf "%g %g %g %g" (w 0 2.25) (w 1 2.35) (w 0 2.35) (w 1 2.85))
+
 let test_policy () =
   let tiers = (synthetic_manifest ~fanout:4 ~counts:[ 1; 1; 1; 1 ]).tiers in
   let choose current zoom =
@@ -2064,10 +2123,10 @@ let test_policy () =
     = [ 0; 0; 0; 1; 2; 3; 3 ])
     "";
   check "hysteresis keeps the tier near a boundary"
-    (choose (Some 1) 2.2 = 1 && choose (Some 2) 1.8 = 2)
+    (choose (Some 1) 1.9 = 1 && choose (Some 2) 1.8 = 2)
     "";
   check "hysteresis lets go beyond the margin"
-    (choose (Some 1) 2.3 = 2 && choose (Some 2) 1.7 = 1)
+    (choose (Some 1) 2. = 2 && choose (Some 2) 1.7 = 1)
     "";
   check "first view: no hysteresis" (choose None 2.1 = 2) "";
   let r =
@@ -5941,6 +6000,7 @@ let () =
   test_sha256 ();
   test_pages ();
   test_policy ();
+  test_appear ();
   test_layering ();
   test_clip_lines ();
   test_chains ();

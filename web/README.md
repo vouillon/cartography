@@ -1780,7 +1780,7 @@ OSM id, and one range per draw group (class, layering bucket).
 
 **Client** (`chunk_loader.mli`, `chunk_renderer.mli`, policies in
 `osm/render/format/chunk_policy.mli`, shared with the native tests): the tier from the
-zoom with 0.3 levels of hysteresis; the chunks of the view (plus 10% on each side) by a
+zoom with 0.3 levels of hysteresis when zooming out; the chunks of the view (plus 10% on each side) by a
 walk of the manifest's tree, and those of tier 0; missing ones fetched by HTTP range,
 adjacent ones coalesced (gaps up to 32 kB, up to 1 MB per request), tier 0 first, then
 the geometry in the view, its label chunks, the geometry of the margin and its label
@@ -1862,6 +1862,17 @@ outline from 16 to 16.5.
 
 Building shadows fade in from z15.5 to z16.2; their length is described in "Shadows of
 the buildings". Roof highlights keep the same width whatever the height.
+
+**Appearing (December 23, 2026).** The other layers appeared at once at their `min_zoom`:
+zooming over Paris, 57% of the pixels changed at 10.3 (the change of tier), 36% at 8
+(woods, railways), 27 and 36% at 12 and 13 (the casings). They now appear over half a
+level around that zoom (`Map_format.Appear`), or from where the map has them if that is
+later (the least zoom of the first tier of the class). The areas fade in; the strokes grow
+from nothing, as a translucent stroke costs a pass of the whole screen per class; the
+casings come out from under their road. For this the tier changes at its least zoom when
+zooming in (0.3 later before) and still 0.3 below it when zooming out. At most 12% change
+now, at 14, all roads and tracks moving by a fraction of a pixel; no difference measured
+in the time to draw.
 
 **Roofs and minor roads (December 23, 2026).** The buildings of a block were all of one
 colour. Each now has one of four tones, drawn from its OSM id by the map's build

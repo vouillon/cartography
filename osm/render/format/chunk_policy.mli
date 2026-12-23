@@ -15,7 +15,8 @@ val choose_tier :
   zoom:float ->
   int
 (** With hysteresis: the current tier is kept while [zoom] is within its range
-    widened by [hysteresis] on both sides; otherwise {!tier_for_zoom}. With
+    widened by [hysteresis] below it; otherwise {!tier_for_zoom}. Not above:
+    what the finer tier adds appears from its least zoom ({!Appear}). With
     [current = None] (the first view), {!tier_for_zoom}. *)
 
 (** {1 Requests} *)
@@ -35,9 +36,9 @@ val coalesce :
 (** [coalesce ?parts ~max_gap spans]: spans [(offset, length, item)] (any order)
     merged into ranges, in increasing order: two spans are in one range when
     they belong to the same part of [parts] (default [[||]], one part), the gap
-    between them is at most [max_gap] bytes (adjacent spans have a gap of 0), and
-    the merged range is at most [max_length] bytes long (a single longer span is
-    a range of its own). Each range lists its items in offset order. *)
+    between them is at most [max_gap] bytes (adjacent spans have a gap of 0),
+    and the merged range is at most [max_length] bytes long (a single longer
+    span is a range of its own). Each range lists its items in offset order. *)
 
 (** {1 Cache} *)
 

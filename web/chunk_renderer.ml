@@ -461,6 +461,7 @@ type t = {
   shadows : bool;  (** Subtle 2.5D building drop-shadows at high zoom. *)
   mutable theme : Map_theme.t;
   mutable routes : Map_theme.routes;
+  mutable appear : Appear.t;
   pattern_band : float;  (** {!Map_format.Pattern.steps}'s crossfade band. *)
   line : Line_program.t;
   vao : WebGL2.vertexArrayObject Js.t;
@@ -571,6 +572,17 @@ let fill_program gl ~name ~fragment ~has_grain =
   }
 
 let next_renderer_id = ref 0
+
+let restyle t =
+  let classes = t.base_manifest.classes in
+  let routes = Map_theme.apply_routes t.theme t.routes classes in
+  let m = Map_theme.apply_manifest t.theme t.base_manifest in
+  let layers = routes m.layers in
+  t.appear <- Appear.create t.base_manifest layers;
+  t.manifest <- { m with layers = Appear.layers t.appear layers };
+  t.flat_layers <-
+    Appear.layers t.appear
+      (routes (Map_theme.apply_layers t.theme classes t.base_flat_layers))
 
 let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     ?(patterns = true) ?(pattern_band = Pattern.default_band) ?(offsets = true)
@@ -818,75 +830,80 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       Tri_wasm.set_masks w ~owner:id ~buckets:m.buckets ~dashed ~has_offset
         ~smoothing
   | Direct | Via_bytes -> ());
-  {
-    id;
-    gl;
-    base_manifest = m;
-    manifest = m;
-    fp;
-    pat;
-    cov;
-    bg_grain;
-    river;
-    blend_max;
-    cov_target = None;
-    depth;
-    multi_draw;
-    patterns;
-    offsets;
-    shadows;
-    theme = Map_theme.General;
-    routes = Map_theme.theme_routes;
-    pattern_band;
-    line = Line_program.create gl;
-    vao = gl##createVertexArray;
-    trees = Tree_layer.create gl m.frame;
-    row_codes =
-      Array.map
-        (fun c ->
-          if String.equal c Trees.row_class then Trees.code Unknown None
-          else if String.equal c Trees.conifer_row_class then
-            Trees.code Conifer None
-          else -1)
-        m.classes;
-    overlays =
-      Overlay.create gl
-        ?smoother:
-          (match (smoothing, decoder) with
-          | Some _, Wasm w -> Some w
-          | _ -> None);
-    decoder;
-    kinds = [ Triangles; Segments ];
-    layering = true;
-    casing = true;
-    last_decode_ms = 0.;
-    check_uploads = false;
-    last_check_ms = 0.;
-    draws = 0;
-    base_flat_layers = flat_layers;
-    flat_layers;
-    layered_runs;
-    flat_runs;
-    pass_mask;
-    dashed;
-    has_offset;
-    smoothing;
-    road_classes;
-    bike_key =
-      Option.map
-        (fun cls -> cls * m.buckets)
-        (Array.find_index (String.equal "bicycle_route") m.classes);
-    hike_key =
-      Option.map
-        (fun cls -> cls * m.buckets)
-        (Array.find_index (String.equal "hiking_route") m.classes);
-    contraflow;
-    dash_fit;
-    dash_ms = 0.;
-    dash_points = 0;
-    dash_bytes = 0;
-    dash_scratch = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0;
-  }
+  let t =
+    {
+      id;
+      gl;
+      base_manifest = m;
+      manifest = m;
+      fp;
+      pat;
+      cov;
+      bg_grain;
+      river;
+      blend_max;
+      cov_target = None;
+      depth;
+      multi_draw;
+      patterns;
+      offsets;
+      shadows;
+      theme = Map_theme.General;
+      appear = Appear.create m m.layers;
+      routes = Map_theme.theme_routes;
+      pattern_band;
+      line = Line_program.create gl;
+      vao = gl##createVertexArray;
+      trees = Tree_layer.create gl m.frame;
+      row_codes =
+        Array.map
+          (fun c ->
+            if String.equal c Trees.row_class then Trees.code Unknown None
+            else if String.equal c Trees.conifer_row_class then
+              Trees.code Conifer None
+            else -1)
+          m.classes;
+      overlays =
+        Overlay.create gl
+          ?smoother:
+            (match (smoothing, decoder) with
+            | Some _, Wasm w -> Some w
+            | _ -> None);
+      decoder;
+      kinds = [ Triangles; Segments ];
+      layering = true;
+      casing = true;
+      last_decode_ms = 0.;
+      check_uploads = false;
+      last_check_ms = 0.;
+      draws = 0;
+      base_flat_layers = flat_layers;
+      flat_layers;
+      layered_runs;
+      flat_runs;
+      pass_mask;
+      dashed;
+      has_offset;
+      smoothing;
+      road_classes;
+      bike_key =
+        Option.map
+          (fun cls -> cls * m.buckets)
+          (Array.find_index (String.equal "bicycle_route") m.classes);
+      hike_key =
+        Option.map
+          (fun cls -> cls * m.buckets)
+          (Array.find_index (String.equal "hiking_route") m.classes);
+      contraflow;
+      dash_fit;
+      dash_ms = 0.;
+      dash_points = 0;
+      dash_bytes = 0;
+      dash_scratch = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0;
+    }
+  in
+  restyle t;
+  t
 
 let last_decode_ms t = t.last_decode_ms
 let dash_stats t = (t.dash_ms, t.dash_points, t.dash_bytes)
@@ -903,14 +920,6 @@ let overlays t = t.overlays
 let trees t = t.trees
 let set_kinds t k = t.kinds <- k
 let set_layering t b = t.layering <- b
-
-let restyle t =
-  let classes = t.base_manifest.classes in
-  let routes = Map_theme.apply_routes t.theme t.routes classes in
-  let m = Map_theme.apply_manifest t.theme t.base_manifest in
-  t.manifest <- { m with layers = routes m.layers };
-  t.flat_layers <-
-    routes (Map_theme.apply_layers t.theme classes t.base_flat_layers)
 
 let set_theme t theme =
   t.theme <- theme;
@@ -2530,6 +2539,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               && l.paint.colour.a >. 0. && List.memq l.kind t.kinds
               && (t.casing || l.pass != Casing)
               && arrows_drawn l
+              && (l.kind == Triangles
+                 || Appear.width_px t.appear m.frame l ~zoom:cam.zoom >. 0.)
               (* An ornament is drawn dashed or not at all (dash=0); a pattern layer
                  not at all with pattern=0. *)
               && (t.patterns || Option.is_none l.paint.pattern)
@@ -2615,8 +2626,15 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                       chunks
                   end
               | Segments ->
+                  let crossing =
+                    if l.cls >= 0 && String.equal m.classes.(l.cls) "crossing"
+                    then Some cam.dpr
+                    else None
+                  in
                   let half =
-                    Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
+                    (if Option.is_some crossing then
+                       Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
+                     else Appear.width_px t.appear m.frame l ~zoom:cam.zoom)
                     *. cam.dpr /. 2.
                   in
                   (* Hedges turn leafy as the trees appear, at their size on the
@@ -2630,11 +2648,6 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     else 0.
                   in
                   let hedge = leafy >. 0. in
-                  let crossing =
-                    if l.cls >= 0 && String.equal m.classes.(l.cls) "crossing"
-                    then Some cam.dpr
-                    else None
-                  in
                   let half =
                     if hedge then
                       half
