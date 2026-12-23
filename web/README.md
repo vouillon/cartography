@@ -262,8 +262,10 @@ The light comes from the top left of the screen however the map is turned.
   that there are stripes, on roads at ground level and not at junctions: a segment of 4
   metres along the road, whose bucket gives the width of the road
   (`Style.crossing_widths`). The line shader draws the stripes over the width at which the
-  road is drawn (`Line_program.draw ~crossing`), from zoom 17.5 to 18, with darker ground
-  between them so that they show on white roads;
+  road is drawn, less a margin on each side (14% of its half width, at least a pixel: the
+  stripes were partly over the casing where the road bends) (`Line_program.draw
+  ~crossing`), from zoom 17.5 to 18, with darker ground between them so that they show on
+  white roads;
 - the lines of the pitches (class `pitch_marking`), from zoom 16.5: tennis, football,
   basketball, handball, rugby, volleyball and padel, at the size of the rules, in the
   rectangle of the pitch. Nothing is drawn when the outline is not a rectangle, when its

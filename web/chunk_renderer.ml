@@ -2632,10 +2632,18 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     else None
                   in
                   let half =
-                    (if Option.is_some crossing then
-                       Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
-                     else Appear.width_px t.appear m.frame l ~zoom:cam.zoom)
-                    *. cam.dpr /. 2.
+                    match crossing with
+                    | Some dpr ->
+                        (* Short of the edges of the road: its curve is not
+                           exactly through the crossing's place. *)
+                        let half =
+                          Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
+                          *. dpr /. 2.
+                        in
+                        half -. Float.max dpr (0.14 *. half)
+                    | None ->
+                        Appear.width_px t.appear m.frame l ~zoom:cam.zoom
+                        *. cam.dpr /. 2.
                   in
                   (* Hedges turn leafy as the trees appear, at their size on the
                      ground. *)
