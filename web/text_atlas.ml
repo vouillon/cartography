@@ -24,6 +24,7 @@ type stats = {
   measured : int;
   measure_ms : float;
   resets : int;
+  compactions : int;
   evictions : int;
   uploads : int;
   upload_bytes : int;
@@ -50,6 +51,9 @@ type t = {
   canvas : Dom_html.canvasElement Js.t;
   ctx : Js.Unsafe.any;
   mutable texture : WebGL.texture Js.t;
+  mutable spare : WebGL.texture Js.t option;
+      (** The texture before the last {!compact}, for the next one. *)
+  mutable packer : packer option;
   aw : int;
   rows : int option;
   mutable ah : int;
@@ -72,6 +76,7 @@ type t = {
   mutable measured : int;
   mutable measure_ms : float;
   mutable resets : int;
+  mutable compactions : int;
   mutable evictions : int;
   mutable pass : int;
   mutable uploads : int;
@@ -95,6 +100,14 @@ type t = {
   mutable predrawn : int;
   mutable generation : int;  (** Times emptied. *)
   mutable zeros : Typed_array.uint8Array Js.t;
+}
+
+and packer = {
+  program : WebGL.program Js.t;
+  vao : WebGL2.vertexArrayObject Js.t;
+  vbuf : WebGL.buffer Js.t;
+  u_atlas : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_old : int WebGL.uniformLocation Js.t;
 }
 
 and slot = {
@@ -193,6 +206,8 @@ let create ?rows ?(icons = [||]) gl styles =
     canvas;
     ctx;
     texture = make_texture gl atlas_w h0;
+    spare = None;
+    packer = None;
     aw = atlas_w;
     ah = h0;
     rows;
@@ -213,6 +228,7 @@ let create ?rows ?(icons = [||]) gl styles =
     measured = 0;
     measure_ms = 0.;
     resets = 0;
+    compactions = 0;
     evictions = 0;
     pass = 0;
     uploads = 0;
@@ -257,6 +273,8 @@ let clear t =
   t.bottom <- 0;
   if Option.is_none t.drawer then clear_canvas t;
   t.gl##deleteTexture t.texture;
+  Option.iter (fun s -> t.gl##deleteTexture s) t.spare;
+  t.spare <- None;
   t.texture <- make_texture t.gl t.aw t.ah;
   t.reset_ms <- t.reset_ms +. (now () -. t0)
 
@@ -1031,6 +1049,163 @@ let register t key (s : shelf) ~x ~y ~w ~h =
   Int_tbl.replace t.sent t.seq sl;
   (t.seq, sl)
 
+(* Rectangles of a texture copied elsewhere in another of the same size by one draw of
+   instanced quads: a call for each ([copyTexSubImage2D]) took 2 to 4 times as long. *)
+let make_packer (gl : Gl.ctx) =
+  let program =
+    Gl.program gl ~name:"atlas_pack"
+      ~vertex:
+        {|#version 300 es
+in vec4 a_places; // to, from
+in vec2 a_size;
+uniform vec2 u_atlas;
+flat out ivec2 v_from;
+void main() {
+  vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  v_from = ivec2(a_places.zw - a_places.xy);
+  gl_Position = vec4((a_places.xy + corner * a_size) / u_atlas * 2. - 1., 0., 1.);
+}|}
+      ~fragment:
+        {|#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D u_old;
+flat in ivec2 v_from;
+out vec4 color;
+void main() { color = texelFetch(u_old, ivec2(gl_FragCoord.xy) + v_from, 0); }|}
+  in
+  let vao = gl##createVertexArray and vbuf = gl##createBuffer in
+  gl##bindVertexArray vao;
+  gl##bindBuffer gl##._ARRAY_BUFFER_ vbuf;
+  List.iter
+    (fun (name, size, offset) ->
+      let a = Gl.attrib gl program name in
+      gl##enableVertexAttribArray a;
+      gl##vertexAttribPointer a size gl##._FLOAT Js._false 24 offset;
+      gl##vertexAttribDivisor a 1)
+    [ ("a_places", 4, 0); ("a_size", 2, 16) ];
+  gl##bindVertexArray_ Js.null;
+  {
+    program;
+    vao;
+    vbuf;
+    u_atlas = Gl.uniform gl program "u_atlas";
+    u_old = Gl.uniform gl program "u_old";
+  }
+
+let copy_rectangles t ~old (rects : (entry * int * int) list) =
+  let gl = t.gl in
+  let packer =
+    match t.packer with
+    | Some p -> p
+    | None ->
+        let p = make_packer gl in
+        t.packer <- Some p;
+        p
+  in
+  let n = List.length rects in
+  let data = new%js Typed_array.float32Array (6 * n) in
+  List.iteri
+    (fun i ((e : entry), x, y) ->
+      List.iteri
+        (fun j v -> Typed_array.set data ((6 * i) + j) (Js.float (float v)))
+        [ x; y; e.x; e.y; e.w; e.h ])
+    rects;
+  let constant name = Js.Unsafe.get gl (Js.string name) in
+  let call name args = (Js.Unsafe.meth_call gl name args : Js.Unsafe.any) in
+  let target = constant "FRAMEBUFFER" in
+  let previous = call "getParameter" [| constant "FRAMEBUFFER_BINDING" |] in
+  let viewport = call "getParameter" [| constant "VIEWPORT" |] in
+  let enabled =
+    List.filter
+      (fun c -> Js.to_bool (Js.Unsafe.coerce (call "isEnabled" [| c |])))
+      (List.map constant
+         [ "BLEND"; "DEPTH_TEST"; "STENCIL_TEST"; "SCISSOR_TEST" ])
+  in
+  List.iter (fun c -> ignore (call "disable" [| c |])) enabled;
+  let fbo = gl##createFramebuffer in
+  gl##bindFramebuffer gl##._FRAMEBUFFER fbo;
+  gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
+    gl##._TEXTURE_2D_ t.texture 0;
+  gl##viewport 0 0 t.aw t.ah;
+  (* The images it had, when it is the spare one: the gutters must be empty. *)
+  ignore
+    (call "clearBufferfv"
+       [|
+         constant "COLOR";
+         num 0.;
+         Js.Unsafe.inject (new%js Typed_array.float32Array 4);
+       |]);
+  if n > 0 then begin
+    gl##useProgram packer.program;
+    gl##uniform2f packer.u_atlas (Js.float (float t.aw)) (Js.float (float t.ah));
+    gl##uniform1i packer.u_old 0;
+    gl##activeTexture gl##._TEXTURE0;
+    gl##bindTexture gl##._TEXTURE_2D_ old;
+    gl##bindVertexArray packer.vao;
+    gl##bindBuffer gl##._ARRAY_BUFFER_ packer.vbuf;
+    gl##bufferData gl##._ARRAY_BUFFER_ data gl##._DYNAMIC_DRAW_;
+    gl##drawArraysInstanced gl##._TRIANGLE_STRIP_ 0 4 n;
+    gl##bindVertexArray_ Js.null
+  end;
+  ignore (call "bindFramebuffer" [| target; previous |]);
+  gl##deleteFramebuffer fbo;
+  ignore (call "viewport" (Array.init 4 (fun i -> Js.Unsafe.get viewport i)));
+  List.iter (fun c -> ignore (call "enable" [| c |])) enabled
+
+(* The images [keep] accepts packed again, into the other texture (made the first time:
+   most pages never need it, and it is 16 MB on a phone), copied by the GPU; the others
+   are forgotten. An image waited for keeps its request and gets a new place. Only with
+   a drawer: without, the canvas would have to follow. *)
+let compact t ~keep =
+  let t0 = now () in
+  let kept =
+    Pair_tbl.fold
+      (fun k (e, _) l -> if keep k then (k, e) :: l else l)
+      t.entries []
+    (* The highest first: the shelves are better filled. *)
+    |> List.sort (fun (_, (a : entry)) (_, (b : entry)) -> Int.compare b.h a.h)
+  in
+  let old = t.texture in
+  t.texture <-
+    (match t.spare with Some s -> s | None -> make_texture t.gl t.aw t.ah);
+  t.spare <- Some old;
+  Pair_tbl.reset t.entries;
+  t.shelves <- [];
+  t.bottom <- 0;
+  let waiting = Pair_tbl.copy t.waiting and slots = Int_tbl.copy t.sent in
+  Pair_tbl.reset t.waiting;
+  Int_tbl.reset t.sent;
+  let rects = ref [] in
+  List.iter
+    (fun (k, (e : entry)) ->
+      match alloc t e.w e.h with
+      | None -> ()
+      | Some (s, x, y) -> (
+          Pair_tbl.replace t.entries k ({ e with x; y }, s);
+          s.keys <- k :: s.keys;
+          match Pair_tbl.find_opt waiting k with
+          | Some seq ->
+              Pair_tbl.replace t.waiting k seq;
+              Option.iter
+                (fun sl ->
+                  let cw, ch = clear_size t ~x0:x ~y0:y ~sh:s.sh e.w in
+                  Int_tbl.replace t.sent seq { sl with px = x; py = y; cw; ch })
+                (Int_tbl.find_opt slots seq)
+          | None -> rects := (e, x, y) :: !rects))
+    kept;
+  (* Not used by a pass yet. *)
+  List.iter (fun s -> s.stamp <- 0) t.shelves;
+  Pair_tbl.filter_map_inplace
+    (fun k p -> if Pair_tbl.mem t.waiting k then Some p else None)
+    t.promised;
+  copy_rectangles t ~old !rects;
+  t.reset_ms <- t.reset_ms +. (now () -. t0);
+  t.compactions <- t.compactions + 1
+
+let make_room t ~keep =
+  if Option.is_some t.drawer then compact t ~keep else reset t
+
 let request t (seq, sl) =
   let cls, text = sl.key in
   let icon, font, halo =
@@ -1562,6 +1737,7 @@ let stats t =
     measured = t.measured;
     measure_ms = t.measure_ms;
     resets = t.resets;
+    compactions = t.compactions;
     evictions = t.evictions;
     uploads = t.uploads;
     upload_bytes = t.upload_bytes;

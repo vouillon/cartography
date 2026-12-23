@@ -2589,6 +2589,16 @@ unchanged: a result whose images exceed the cap is drawn in parts, each label ap
 evicted image is asked again); the images are the same pixels as those asked for (0
 pixels differ at four views). `labelworkerpre=0`: only when asked, as before.
 
+**A full atlas (December 23, 2026).** When no shelf can be reused (the labels shown have
+images in all of those of the height wanted), the atlas was emptied: every label vanished
+until its image was sent and uploaded again. Panning over Paris on a phone (pixel ratio
+2.625, the 2048 x 2048 atlas) did it 3 or 4 times in 6 s with the largest text, and
+now and then with the normal one. The images of the labels near the view are now packed
+again into a second texture (`Text_atlas.make_room`), by one draw of instanced quads, and
+stay on the screen; the two textures are then swapped each time. The second one (16 MB)
+is made the first time it is needed. `labelStats()`: `atlasCompactions`, and `atlasResets`
+for the atlas emptied (still the case on the page's own drawing, without a worker).
+
 **Fallback.** If the worker cannot start (no `Worker`, its script fails to load or its
 `init` throws; 5 s to start), throws later (an `error` event), or stops answering (the
 page pings it after 1 s of silence while it waits for labels or images, and gives up 2 s

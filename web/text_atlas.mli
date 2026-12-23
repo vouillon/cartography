@@ -139,6 +139,16 @@ val begin_pass : t -> unit
 
 val reset : t -> unit
 
+val make_room : t -> keep:(int * string -> bool) -> unit
+(** Frees the atlas of all but the images [keep] accepts (their class and text;
+    {!icon_key} for an icon): packed again in a second texture (kept for the
+    next time), still drawn and never missing from the screen. Without a drawer,
+    {!reset}. *)
+
+val icon_key : int -> int * string
+
+module Pair_tbl : Hashtbl.S with type key = int * string
+
 (** {1 Drawing elsewhere (the label worker)}
 
     The texts and icons can be drawn by another thread (a worker's
@@ -227,6 +237,7 @@ type stats = {
   measured : int;
   measure_ms : float;
   resets : int;
+  compactions : int;  (** Times packed again ({!make_room}). *)
   evictions : int;  (** Shelves emptied for others. *)
   uploads : int;
   upload_bytes : int;

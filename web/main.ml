@@ -2256,6 +2256,8 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                            ("atlasBytes", float s.atlas.bytes);
                            ("atlasUsed", s.atlas.used);
                            ("atlasResets", float s.atlas.resets);
+                           ("atlasCompactions", float s.atlas.compactions);
+                           ("atlasResetMs", s.atlas.reset_ms);
                            ("atlasUploads", float s.atlas.uploads);
                            ("rasterised", float s.atlas.rasterised);
                            ("rasterMs", s.atlas.raster_ms);

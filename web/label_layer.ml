@@ -955,13 +955,26 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
     in
     let missing, pending, added = fill () in
     (* The atlas evicts its least recently used shelves; when that is not enough (what
-       the view needs fills it), it is emptied, at most once per box: what then does
-       not fit is dropped (no reset loop). *)
+       the view needs is in every shelf), the images of the labels shown are packed
+       again, at most once per box: what then does not fit is dropped (no loop). It was
+       emptied before December 23, 2026: every label then vanished until drawn again,
+       every second or two of panning with large text on a phone. *)
     let did_reset = missing > 0 && not t.reset_in_box in
     let missing, pending, added =
       if not did_reset then (missing, pending, added)
       else begin
-        Text_atlas.reset t.atlas;
+        let used = Text_atlas.Pair_tbl.create 512 in
+        let use k = Text_atlas.Pair_tbl.replace used k () in
+        List.iter
+          (fun it ->
+            if has_text it then use (it.c.cls, it.c.text);
+            if it.c.icon >=. 1. then use (Text_atlas.icon_key (icon_of t it.c)))
+          t.items;
+        List.iter
+          (fun (a : Relief.contour) ->
+            use (Array.length t.styles, string_of_int a.metres))
+          t.contours;
+        Text_atlas.make_room t.atlas ~keep:(Text_atlas.Pair_tbl.mem used);
         t.reset_in_box <- true;
         fill ()
       end
