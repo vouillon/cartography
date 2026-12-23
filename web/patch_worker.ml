@@ -1,5 +1,5 @@
-(* The worker that applies the patches of a map's chunks (Map_format.Patch_set) when
-   downloaded regions are updated. The page (patches.ml) starts it for an update and
+(* The worker that applies the patches of the chunks of a map and of its routing
+   (Map_format.Patch_set) when downloaded regions are updated. The page (patches.ml) starts it for an update and
    chooses the patches; the worker fetches them by range, reads their references from the
    offline store and puts the chunks it makes there, through a port of its own. The store
    checks each against its hash, as any chunk: what this worker does is not trusted.

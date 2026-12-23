@@ -9,6 +9,11 @@
     asks for the index, once; when there is none (404) it updates without
     patches. Several old versions can have their patches to a new one.
 
+    The routing cell pack ({!Route_pack}) has its own two files, made and found
+    in the same way, from the identities of its manifests ({!undated}). Groups
+    of profiles have copies of the same chunks: only the first, by number, has a
+    patch, to be looked for there.
+
     {b Items.} The chunks of a manifest by number, then the pages of its index
     file: [chunks + p] for page [p]. An item of the new map has a patch or none
     (unchanged, or not worth one); a patch names its references, items of the
@@ -60,6 +65,12 @@ val index_name : data:string -> old_identity:string -> string
     the 16 bytes of the identity. *)
 
 val patches_name : data:string -> old_identity:string -> string
+
+val undated : data:string -> identity:string -> string
+(** The [data] to give the two functions above when the data file keeps its name
+    from a build to the next, as the routing's: with the identity of the new
+    manifest in it. So the files are [NAME.NEW.OLD.patchidx] and
+    [NAME.NEW.OLD.patches], and one never replaces another. *)
 
 val fixed : int
 (** The bytes before the head: 64. *)

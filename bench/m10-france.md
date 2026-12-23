@@ -11644,5 +11644,68 @@ included; the page had no task over 50 ms. Not measured on a phone.
 **Choices.** Up to 3 references a chunk: 5 give 652,971 bytes, 2 give 650,421. Labels are
 compared inflated and deflated again to zlib's bytes, so that the manifest's hash proves
 them as it does the geometry; all 482 come out the same. The routing chunks are still
-fetched whole. France was not run: the files are written as they are made and the memory
-is the two manifests and a few MB a domain, but neither was checked at that size.
+fetched whole (but see the next section). France was not run: the files are written as they
+are made and the memory is the two manifests and a few MB a domain, but neither was checked at that size.
+
+## Patches for the routing of downloaded regions (December 23, 2026)
+
+`osmq map-patch OLD.rcells NEW.rcells` does for the routing cell pack what it does for a
+map (section above; `web/README.md`, "Patches"). Same two extracts of Luxembourg, the new
+pack built from the partition of the old one (`--previous`). Every chunk changed, for few
+changes in each: a vertex added shifts the ranks after it. Bytes, each distinct chunk once;
+the reference is zstd at its highest level (`--ultra -22`), given up to three old chunks
+and, for the ranks, those of the old pack translated to the new one:
+
+| | changed | whole | patches | | zstd |
+|---|---|---|---|---|---|
+| geometry | 368 | 4,670,130 | 98,338 | 2.1% | 110,934 |
+| separator pieces | 2 | 20,214 | 504 | 2.5% | 1,414 |
+| their metrics | 4 | 1,071,795 | 129,674 | 12.1% | 166,504 |
+| cells | 103 | 2,982,893 | 127,994 | 4.3% | 173,262 |
+| **chunks** | **477** | **8,745,032** | **356,510** | **4.1%** | **452,114** |
+| index pages | 4 | 72,996 | 24,553 | 33.6% | |
+
+One geometry chunk (792 bytes) has nothing in common with the old ones and is left. The
+index of the patches takes 2,408 bytes more, and the new manifest (4,352) is fetched whole.
+The other way, from December 22 to December 1: 375 kB, pages included. In some 200 pieces
+of 500 arcs and cells of 40 kB, a shape nearer that of a large pack: 591 kB of 10,459.
+
+**An update in the browser**, of the map and its routing (`offline.sh`, check h with
+`OFFLINE_PAIR` and `OFFLINE_PAIR_ROUTING`; the rest as above):
+
+| bytes fetched | whole chunks | patches | of which routing: whole | patches |
+|---|---|---|---|---|
+| chunks, or their patches | 35,600,797 | 972,216 | 9,048,980 | 357,302 |
+| index pages, or their patches | 203,204 | 57,775 | 72,996 | 24,553 |
+| index of the patches | 0 | 7,845 | 0 | 2,408 |
+| manifests (uncompressed) | 271,448 | 271,448 | 4,352 | 4,352 |
+| **all** | **36,075,449** | **1,309,284** | **9,126,328** | **388,615** |
+| requests, without the manifests | 165 | 8 | 32 | 4 |
+
+As many bytes as announced each time. Once the update is known, 5.4 s with patches and
+1.0 s without, from a local server (two runs alike); the worker's heap stayed under 52 MB,
+the page had no task over 50 ms. Offline after it: the pixels of the new map in three
+views, and a route by car, by foot and by bicycle equal to the native ones on the whole
+new graph.
+
+**Choices.**
+
+- No context: a chunk is unpacked and packed again from its own bytes. Translating the
+  ranks of the old pack was the other way, and needs all the pieces above a cell. It is
+  not needed: of the arcs of a cell or a piece, only those the hierarchy does not imply
+  are written (595,000 of 1,661,000, old and new), which alone brings them from 91 kB to
+  37 (zstd); and a middle vertex, or the end of an edge, is the difference with the nearest
+  of the last eight.
+- The ids of the edges of a geometry chunk are sorted, with their order beside: 35 kB
+  instead of 52. An edge added shifts all the ids after it by as much, which shows once
+  when they are in order.
+- Of the 600 geometry chunks listed, 232 are copies of others, for the other group of
+  profiles. They have one patch: 22 kB less to fetch.
+- The index pages are compared as they are, bit-packed: a third of their size. A form of
+  their own was not tried.
+- What is not rebuilt to the byte gets no patch, and the tool says how many: none here,
+  nor in the packs of Monaco.
+
+Making the patches: 0.7 s (2.5 s CPU, 4 domains), 91 MB; 2.1 s with 1 domain, 45 MB, the
+same files. Not measured: France, a phone. Two packs cut otherwise have less in common:
+Monaco in cells of 64 then 32 kB, 35%.

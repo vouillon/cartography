@@ -14,7 +14,8 @@
 open Js_of_ocaml
 
 type t
-(** The patches from the version held of a map to another one. *)
+(** The patches from the version held of a map, or of its routing, to another
+    one. *)
 
 val find :
   Store.t ->
@@ -26,6 +27,16 @@ val find :
     another version of the map and the server has them: one request, for the
     start of their index ([None] when it answers 404). Rejected for lack of
     network. *)
+
+val find_routing :
+  Store.t ->
+  map_url:string ->
+  chunks_url:string ->
+  identity:string ->
+  Map_format.Route_pack.cells_manifest ->
+  t option Promise.t
+(** The same for the routing cell pack of the regions of the map: those to this
+    manifest, whose chunks are at [chunks_url]. *)
 
 type job
 (** A chunk, or a page, to make. *)

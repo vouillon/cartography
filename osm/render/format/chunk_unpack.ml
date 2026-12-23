@@ -1,59 +1,26 @@
 module V = Map_chunk_v3
 
-type kind = Raw | Geometry | Labels | Tail
+type kind = Raw | Geometry | Labels | Tail | Routing
 
-let code = function Raw -> 0 | Geometry -> 1 | Labels -> 2 | Tail -> 3
+let code = function
+  | Raw -> 0
+  | Geometry -> 1
+  | Labels -> 2
+  | Tail -> 3
+  | Routing -> 4
 
 let of_code = function
   | 0 -> Some Raw
   | 1 -> Some Geometry
   | 2 -> Some Labels
   | 3 -> Some Tail
+  | 4 -> Some Routing
   | _ -> None
 
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 let uleb = Bp32.put_uleb_int
 
-(* ---- Reading an unpacked chunk ---- *)
-
-type reader = { s : string; mutable pos : int }
-
-let left r = String.length r.s - r.pos
-
-let byte r =
-  if left r < 1 then fail "unpacked chunk: truncated";
-  let c = Char.code (String.unsafe_get r.s r.pos) in
-  r.pos <- r.pos + 1;
-  c
-
-(* Mostly of a byte. *)
-let get r =
-  let c = byte r in
-  if c < 128 then c
-  else begin
-    let pos = ref (r.pos - 1) in
-    let v = Bp32.get_uleb_int r.s ~pos in
-    r.pos <- !pos;
-    v
-  end
-
-(* [n] values of a byte at least each: refused before they are allocated. *)
-let values r n f =
-  if n < 0 || n > left r then
-    fail "unpacked chunk: %d values, %d bytes" n (left r);
-  Array.init n (fun _ -> f r)
-
-let signed r = Bp32.unzigzag32 (get r)
-
-let bytes r n =
-  if n < 0 || n > left r then
-    fail "unpacked chunk: %d bytes, %d left" n (left r);
-  let s = String.sub r.s r.pos n in
-  r.pos <- r.pos + n;
-  s
-
-let finish r =
-  if left r <> 0 then fail "unpacked chunk: %d bytes too many" (left r)
+open Unpacked
 
 (* ---- Two bits a byte ---- *)
 
@@ -144,7 +111,7 @@ let unpack_geometry s =
   Buffer.contents b
 
 let repack_geometry s =
-  let r = { s; pos = 0 } in
+  let r = reader s in
   let flags = byte r in
   if flags > 1 then fail "unpacked chunk: flags %d" flags;
   let tier = byte r in
@@ -257,10 +224,10 @@ let label_head r =
   (n, points)
 
 let unpack_labels body =
-  let r = { s = body; pos = 0 } in
+  let r = reader body in
   let n, points = label_head r in
   let b = Buffer.create (2 * String.length body) in
-  Buffer.add_substring b body 0 r.pos;
+  Buffer.add_substring b body 0 (pos r);
   let stream count =
     let len = get r in
     let s = bytes r len in
@@ -270,14 +237,14 @@ let unpack_labels body =
   in
   stream (2 * n);
   stream (2 * (points - n));
-  Buffer.add_substring b body r.pos (left r);
+  Buffer.add_substring b body (pos r) (left r);
   Buffer.contents b
 
 let repack_labels s =
-  let r = { s; pos = 0 } in
+  let r = reader s in
   let n, points = label_head r in
   let b = Buffer.create (String.length s) in
-  Buffer.add_substring b s 0 r.pos;
+  Buffer.add_substring b s 0 (pos r);
   let stream count =
     if count > left r / 2 then fail "unpacked labels: %d points" count;
     let coded = Rice32.encode (values r (2 * count) get) in
@@ -286,7 +253,7 @@ let repack_labels s =
   in
   stream n;
   stream (points - n);
-  Buffer.add_substring b s r.pos (left r);
+  Buffer.add_substring b s (pos r) (left r);
   let body = Buffer.contents b in
   Map_labels.stored_v2 ~body ~deflated:(Zlib_deflate.raw body)
 
@@ -302,7 +269,7 @@ let unpack_tail s =
   Buffer.contents b
 
 let repack_tail s =
-  let r = { s; pos = 0 } in
+  let r = reader s in
   let nf = get r in
   let info = values r nf byte in
   V.tail_to_string ~info ~ids:(bytes r (left r))
@@ -311,7 +278,7 @@ let repack_tail s =
 
 let deflated kind s =
   match kind with
-  | Raw | Geometry | Tail -> None
+  | Raw | Geometry | Tail | Routing -> None
   | Labels -> Some (Map_labels.deflated_v2 (Container.source_of_string s))
 
 (* A value out of the range of a coding, whatever it is. *)
@@ -326,7 +293,8 @@ let unpack kind s =
     | Raw -> Fun.id
     | Geometry -> unpack_geometry
     | Labels -> unpack_labels
-    | Tail -> unpack_tail)
+    | Tail -> unpack_tail
+    | Routing -> Route_unpack.unpack)
     s
 
 let repack kind s =
@@ -335,5 +303,6 @@ let repack kind s =
     | Raw -> Fun.id
     | Geometry -> repack_geometry
     | Labels -> repack_labels
-    | Tail -> repack_tail)
+    | Tail -> repack_tail
+    | Routing -> Route_unpack.repack)
     s

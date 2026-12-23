@@ -32,7 +32,10 @@
 #                                        OFFLINE_POIS, OFFLINE_REGION_VIEWS: check f, below;
 #                                        OFFLINE_PAIR="OLD.map NEW.map LON,LAT,ZOOM": two versions
 #                                        of a map (their other files beside) and a view of all
-#                                        of it, whose update h measures)
+#                                        of it, whose update h measures;
+#                                        OFFLINE_PAIR_ROUTING="OLD.rcells NEW.rcells": with their
+#                                        cell packs (not split; the native reference is
+#                                        NEW.routing, if there))
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}
 cd "$(dirname "$0")/../.."
@@ -43,7 +46,7 @@ WORK=${WORK:-$ROOT/_build-offline/run}
 export OFFLINE_DATA="$DATA" PACKS
 CHECKS=${CHECKS:-a b c d e f g h bench}
 REGIONS=${REGIONS:-luxembourg paris}
-dune build --root . --build-dir "$BUILD" @web/site
+dune build --root . --build-dir "$BUILD" @web/site ./tools/osmq.exe
 (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
 # The data sets the checks need: a and b each region, c, e, g and h the two versions of Monaco, d, f
 # and bench Luxembourg.
@@ -106,9 +109,12 @@ if [ -n "$REGEN" ] && { has "$CHECKS" e || has "$CHECKS" g || has "$CHECKS" h; }
   done
   # A third version: another manifest for the first one's content.
   "$ROOT/$BUILD/default/tools/osmq.exe" map-split "$REGEN/v1/regen.map" --out "$WORK/dated" --name regen-v3 > /dev/null
-  # h: the patches from each version to the next.
+  # h: the patches from each version to the next, and those of the routing (v3 has v1's).
   for v in "v1 v2" "v2 v3"; do
     "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$WORK/dated/regen-${v% *}.map" "$WORK/dated/regen-${v#* }.map" > /dev/null
+  done
+  for v in "v1 v2" "v2 v1"; do
+    "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$REGEN/${v% *}/regen.rcells" "$REGEN/${v#* }/regen.rcells" --out "$WORK/dated" > /dev/null
   done
 fi
 if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then
@@ -118,6 +124,18 @@ if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then
     for x in map mapidx chunks; do ln -s "$(realpath "${f%.map}.$x")" "$WORK/pair/"; done
   done
   "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$1" "$2" --out "$WORK/pair" > /dev/null
+  if [ -n "${OFFLINE_PAIR_ROUTING:-}" ]; then
+    # As published: the files of both versions have the same names.
+    set -- $OFFLINE_PAIR_ROUTING
+    for v in old next; do
+      mkdir -p "$WORK/pair-routing/$v"
+      for x in rcells rcellsidx rchunks; do
+        [ ! -f "${1%.rcells}.$x" ] || ln -s "$(realpath "${1%.rcells}.$x")" "$WORK/pair-routing/$v/pair.$x"
+      done
+      shift
+    done
+    "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$WORK/pair-routing/old/pair.rcells" "$WORK/pair-routing/next/pair.rcells" --out "$WORK/pair" > /dev/null
+  fi
 fi
 PORT=${PORT:-8843}
 python3 - "$WORK" "$PORT" "$ROOT" "$REGEN" "$PACKS" "${OSM_NG_GL:-swiftshader}" "$CHECKS" "$REGIONS" <<'PY'
@@ -142,6 +160,10 @@ if os.environ.get('OFFLINE_PAIR') and 'h' in checks.split():
     x, y, z = map(float, view.split(','))
     plan['pair'] = {'dir': f'{work}/pair', 'old': os.path.basename(old), 'next': os.path.basename(new), 'view': [x, y, z],
                     'views': [[x, y, 14], [x + .03, y - .05, 16], [x - .05, y + .08, 12]]}
+    if os.environ.get('OFFLINE_PAIR_ROUTING'):
+        native = os.environ['OFFLINE_PAIR_ROUTING'].split()[1][:-len('.rcells')] + '.routing'
+        plan['pair']['routing'] = {'dir': f'{work}/pair-routing', 'native': native if os.path.exists(native) else None,
+                                   'route': [[x, y], [x + .06, y - .04]]}
 if regen:
     plan['regen'] = {'dir': regen, 'view': [7.4225, 43.7342, 16], 'route': [[7.4206, 43.7312], [7.4235, 43.7355]],
                      'midView': [7.4180, 43.7320, 17], 'panTo': [[7.4330, 43.7470, 17], [7.4250, 43.7400, 13], [7.4250, 43.7400, 11]],

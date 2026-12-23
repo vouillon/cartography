@@ -10,7 +10,7 @@
 
 (** What the bytes are, and so how they are unpacked. The code is that of a
     patch set ({!Patch_set}): a code never changes meaning, and a client leaves
-    alone those it does not know. The chunks of the routing will have theirs. *)
+    alone those it does not know. *)
 type kind =
   | Raw  (** As they are: the pages of an index file ({!Map_manifest}). *)
   | Geometry  (** The geometry prefix of a chunk of format 3. *)
@@ -18,6 +18,9 @@ type kind =
   | Tail
       (** The tail of a chunk of format 3, its metadata. A region downloaded
           does not have them: no patch is made of them. *)
+  | Routing
+      (** A chunk of the routing cell pack, format 7 ({!Route_unpack}). Its
+          index pages are {!Raw}. *)
 
 val code : kind -> int
 val of_code : int -> kind option
@@ -56,6 +59,8 @@ val unpack : kind -> string -> string
       features     uleb
       feat_info    u8       per feature
       ids          bytes    feat_id_delta as it is
+
+    Routing: see Route_unpack
     v}
     @raise Container.Format_error *)
 

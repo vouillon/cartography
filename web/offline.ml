@@ -587,6 +587,8 @@ type plan = {
   routing_page_items : item list;
       (** Pages of the routing index file (format 7). *)
   routing_items : item list;
+  routing_pages : int list;  (** Their numbers. *)
+  routing_chunks : int list;
   dem_sources : (string * item list) list;
   dem_items : item list;
   dem_pages : item list;
@@ -699,7 +701,7 @@ let pages_of (m : Map_manifest.t) box =
    is given, map/label chunks and routing pages/cells whose boxes (grown by the
    routing margin for routing) do not intersect the region's polygon are omitted
    so curved regions don't pull neighbouring areas. *)
-let rec plan_box store ?rings ?patches (x0, y0, x1, y1) pages
+let rec plan_box store ?rings ?patches ?routing_patches (x0, y0, x1, y1) pages
     (routing : Routing.t option) dem =
   let box = { Map_chunk.min_x = x0; min_y = y0; max_x = x1; max_y = y1 } in
   let m = Map_pages.manifest pages in
@@ -732,7 +734,9 @@ let rec plan_box store ?rings ?patches (x0, y0, x1, y1) pages
   in
   let load_r_pages =
     match (routing, r_pages) with
-    | Some r, _ :: _ -> Routing.fetch_pages r r_pages
+    | Some r, _ :: _ ->
+        Patches.make_pages store routing_patches r_pages
+        |> Promise.then_ (fun () -> Routing.fetch_pages r r_pages)
     | _ -> Promise.resolve ()
   in
   Promise.all
@@ -787,11 +791,11 @@ and plan_loaded store ?rings (m : Map_manifest.t) ps r_pages (x0, y0, x1, y1)
         })
       map_chunks
   in
-  let routing_page_items, routing_items =
+  let routing_page_items, routing_chunks, routing_items =
     match routing with
     | Some r -> (
         match Routing.cells r with
-        | None -> ([], [])
+        | None -> ([], [], [])
         | Some c ->
             let cm = c.manifest in
             let dx = cm.c_frame.origin_x -. m.frame.origin_x
@@ -855,8 +859,8 @@ and plan_loaded store ?rings (m : Map_manifest.t) ps r_pages (x0, y0, x1, y1)
                   | _ -> None)
                 ch_ids
             in
-            (r_pg_items, r_ch_items))
-    | None -> ([], [])
+            (r_pg_items, ch_ids, r_ch_items))
+    | None -> ([], [], [])
   in
   (* Content keys are shared across packs, offsets belong to one URL.
      Pin each key once and fetch it from the first archive that has it. *)
@@ -907,6 +911,8 @@ and plan_loaded store ?rings (m : Map_manifest.t) ps r_pages (x0, y0, x1, y1)
     map_parts = m.data_parts;
     routing_page_items;
     routing_items;
+    routing_pages = r_pages;
+    routing_chunks;
     dem_sources;
     dem_items;
     dem_pages;
@@ -1138,6 +1144,8 @@ let merge store plans =
         map_items = all (fun p -> p.map_items);
         routing_page_items = all (fun p -> p.routing_page_items);
         routing_items = all (fun p -> p.routing_items);
+        routing_pages = all (fun p -> p.routing_pages);
+        routing_chunks = all (fun p -> p.routing_chunks);
         dem_sources = all (fun p -> p.dem_sources);
         dem_items = all (fun p -> p.dem_items);
         dem_pages = all (fun p -> p.dem_pages);
@@ -1155,6 +1163,7 @@ type version = {
   v_page : bool;  (** The page's. *)
   v_patches : Patches.t option;
       (** To it from the version of the regions, if the server has them. *)
+  v_routing_patches : Patches.t option;  (** The same for the routing. *)
 }
 
 type fallback = {
@@ -1387,6 +1396,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
           v_routing;
           v_page = true;
           v_patches = None;
+          v_routing_patches = None;
         }
       in
       (* The regions downloaded are recorded with the version they are of. *)
@@ -1401,12 +1411,11 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                { Store.name; box = p.box; bytes = p.bytes; keys = plan_keys p })
              regions)
       in
+      let sources_here () = { data_url; index_url; routing = routing () } in
       (* Of the page's version. *)
       let download_here p ~name ~progress =
         let v = page_version () in
-        download store p
-          { data_url; index_url; routing = routing () }
-          ~name ~jobs:[]
+        download store p (sources_here ()) ~name ~jobs:[]
           ~commit:(commit v [ (name, p) ])
           ~progress
       in
@@ -1448,8 +1457,13 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
           set_text "looking up the view's chunks…";
           ignore
             (plan store cam pages (routing ()) dem
+            |> Promise.then_ (fun p ->
+                (* The pages just loaded may still be on their way to the store. *)
+                Store.idle store |> Promise.map (fun () -> p))
             |> Promise.map (fun p ->
                 current := Some p;
+                (* As the progress counts them. *)
+                let total = fetch_bytes store p (sources_here ()) ~jobs:[] in
                 set_text
                   (Printf.sprintf
                      "%d map + %d routing%s chunks · %.1f MB to download (%.1f \
@@ -1459,7 +1473,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                      (if Option.is_some dem then
                         Printf.sprintf " + %d terrain" (List.length p.dem_items)
                       else "")
-                     (mb p.missing) (mb p.bytes));
+                     (mb total) (mb p.bytes));
                 show go true;
                 show cancel true)
             |> Promise.catch (fun e ->
@@ -1579,7 +1593,8 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
       in
       let plan_region v sr =
         let rings, box = area (Map_pages.manifest v.v_pages).frame sr in
-        plan_box store ?rings ?patches:v.v_patches box v.v_pages
+        plan_box store ?rings ?patches:v.v_patches
+          ?routing_patches:v.v_routing_patches box v.v_pages
           (Option.map (fun (_, _, _, r) -> r) v.v_routing)
           dem
         |> Promise.map (fun p -> (sr.s_name, p))
@@ -1618,6 +1633,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                   v_routing;
                   v_page = same_map && same;
                   v_patches = None;
+                  v_routing_patches = None;
                 })
       in
       (* The server's version now. *)
@@ -1647,9 +1663,22 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                 |> Promise.then_ (fun (b, id) ->
                     open_version map (Some (u, b, id))))
         |> Promise.then_ (fun v ->
+            let find_routing =
+              match v.v_routing with
+              | None -> Promise.resolve None
+              | Some (_, _, identity, r) -> (
+                  match Routing.cells r with
+                  | None -> Promise.resolve None
+                  | Some c ->
+                      Patches.find_routing store ~map_url
+                        ~chunks_url:c.chunks_url ~identity c.manifest)
+            in
             Patches.find store ~map_url ~identity:v.v_id
               (Map_pages.manifest v.v_pages)
-            |> Promise.map (fun v_patches -> { v with v_patches }))
+            |> Promise.then_ (fun v_patches ->
+                find_routing
+                |> Promise.map (fun v_routing_patches ->
+                    { v with v_patches; v_routing_patches })))
       in
       let close_version v =
         match v.v_routing with
@@ -1677,9 +1706,16 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
         (* The pages just loaded may still be on their way to the store. *)
         Store.idle store
         |> Promise.then_ (fun () ->
-            match v.v_patches with
-            | None -> Promise.resolve []
-            | Some t -> Patches.jobs t ~chunks:p.chunks ~pages:p.pages)
+            let jobs patches ~chunks ~pages =
+              match patches with
+              | None -> Promise.resolve []
+              | Some t -> Patches.jobs t ~chunks ~pages
+            in
+            jobs v.v_patches ~chunks:p.chunks ~pages:p.pages
+            |> Promise.then_ (fun l ->
+                jobs v.v_routing_patches ~chunks:p.routing_chunks
+                  ~pages:p.routing_pages
+                |> Promise.map (fun l' -> l @ l')))
         |> Promise.map (fun jobs ->
             (p, jobs, fetch_bytes store p (sources v) ~jobs))
       in
@@ -2121,6 +2157,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             and dy = m.frame.origin_y -. f.origin_y in
             let x0, y0, x1, y1 = r.frame_box in
             plan_box store ?patches:v.v_patches
+              ?routing_patches:v.v_routing_patches
               ~rings:
                 (List.map
                    (Array.map (fun (x, y) -> (x +. dx, y +. dy)))

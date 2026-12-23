@@ -27,12 +27,20 @@ type t = {
   blocks : block array;
 }
 
+let hex identity =
+  let b = Buffer.create 32 in
+  String.iter (fun c -> Printf.bprintf b "%02x" (Char.code c)) identity;
+  Buffer.contents b
+
 let name ~data ~old_identity ext =
-  let hex = Buffer.create 32 in
-  String.iter (fun c -> Printf.bprintf hex "%02x" (Char.code c)) old_identity;
   Printf.sprintf "%s.%s.%s"
     (Filename.remove_extension data)
-    (Buffer.contents hex) ext
+    (hex old_identity) ext
+
+let undated ~data ~identity =
+  Printf.sprintf "%s.%s%s"
+    (Filename.remove_extension data)
+    (hex identity) (Filename.extension data)
 
 let index_name ~data ~old_identity = name ~data ~old_identity "patchidx"
 let patches_name ~data ~old_identity = name ~data ~old_identity "patches"

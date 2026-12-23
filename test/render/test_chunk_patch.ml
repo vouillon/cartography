@@ -1,13 +1,16 @@
 (* The patches between two builds of a map (Chunk_unpack, Chunk_patch, Patch_set,
-   Map_patch), and zlib's compressor in OCaml (Zlib_deflate): the compressor against the
-   library's on synthetic strings; patches of synthetic strings; then, on maps built from
+   Map_patch, Route_patch), and zlib's compressor in OCaml (Zlib_deflate): the compressor
+   against the library's on synthetic strings; patches of synthetic strings; synthetic
+   routing chunks of the four kinds; then, on maps built from
    the data files (missing ones print SKIP), every chunk unpacked and packed again to its
    very bytes (prefixes, tails, labels), and an update between two builds made with other
    options, item by item as the client does it. Corrupt patches, unpacked chunks and
    indexes: Format_error only, or bytes that the hash refuses.
 
      test_chunk_patch.exe [FILE.osm.pbf ...]
-     test_chunk_patch.exe maps OLD.map NEW.map   (the same checks on these maps) *)
+     test_chunk_patch.exe maps OLD.map NEW.map   (the same checks on these maps)
+     test_chunk_patch.exe packs OLD.rcells NEW.rcells   (and on routing cell packs,
+       which only cch makes: not run by dune) *)
 
 open Engine
 open Map_format
@@ -441,52 +444,295 @@ let check_chunks name map =
   done;
   check (Printf.sprintf "%s: %d corrupt references" name n) true ""
 
-(* The update of a client that holds all of [old], from the files alone. *)
-let check_update name ~old_file ~new_file ~dir =
-  let old = read_map old_file and map = read_map new_file in
-  let write () =
-    Map_patch.write
-      ~old:(Map_patch.read_map old_file)
-      (Map_patch.read_map new_file)
-      ~dir
+(* ---- Routing chunks ---- *)
+
+(* The four kinds, as routing-rs/cch/src/cells.rs writes them: of [n] vertices, the first
+   ones below the others, arcs to 0-3 vertices drawn at random and those that the
+   hierarchy implies. *)
+let synthetic_chunks n =
+  let packed name a = (name, Container.Bytes (Bp32.encode a)) in
+  let head l =
+    ( "head",
+      Container.U32
+        (Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout
+           (Array.of_list (List.map Int32.of_int l))) )
   in
-  let r = write () in
+  let write magic sections =
+    Bytes.to_string
+      (Container.to_bytes ~magic ~version:Route_pack.cells_version sections)
+  in
+  let ints k f = Array.init k (fun _ -> f ()) in
+  let some () = if int 4 = 0 then int 300_000 else int 200 in
+  let geometry =
+    let counts = ints n (fun () -> 1 + int 5) in
+    let ids = Buffer.create n and id = ref 0 in
+    for _ = 1 to n do
+      let next = if int 5 = 0 then int 1_000_000 else !id + 1 in
+      Bp32.put_uleb_int ids (Bp32.zigzag32 (next - !id));
+      id := next
+    done;
+    let points = Array.fold_left ( + ) 0 counts in
+    write "OSMRGEOM"
+      [
+        head [ 3; n; points; 7; -50_000; 20; 1_000_000; 2_000_000 ];
+        ("e_mask", Bytes (bytes_of ((n + 7) / 8) (fun _ -> int 256)));
+        packed "e_len" (ints n some);
+        ("e_id", Bytes (Buffer.contents ids));
+        packed "shape_counts" counts;
+        packed "pt_anchors" (ints (2 * n) some);
+        packed "pt_deltas" (ints (2 * (points - n)) (fun () -> int 300));
+      ]
+  in
+  let part ~drop ~cell =
+    let up = Array.make n [] in
+    for x = 0 to n - 1 do
+      let own =
+        List.init (int 4) (fun _ -> x + 1 + int (min 40 (n + 20 - x)))
+      in
+      up.(x) <- List.sort_uniq compare (own @ up.(x));
+      match up.(x) with
+      | first :: rest when first < n -> up.(first) <- rest @ up.(first)
+      | _ -> ()
+    done;
+    (* An arc that the hierarchy implies left out. *)
+    (if drop then
+       match
+         List.find_opt
+           (fun x ->
+             match up.(x) with
+             | f :: _ :: _ -> f < n - 1 && List.length up.(f) > 1
+             | _ -> false)
+           (List.init n Fun.id)
+       with
+       | Some x ->
+           let f = List.hd up.(x) and lost = List.nth up.(x) 1 in
+           up.(f) <- List.filter (( <> ) lost) up.(f)
+       | None -> ());
+    let degree = Array.map List.length up in
+    let gaps =
+      List.concat
+        (List.mapi
+           (fun x heads ->
+             List.rev
+               (snd
+                  (List.fold_left
+                     (fun (before, l) v -> (v, (v - before - 1) :: l))
+                     (x, []) heads)))
+           (Array.to_list up))
+    in
+    let arcs = List.length gaps in
+    (* 0-1-2-4 StreamVByte of values below 256. *)
+    let svb =
+      let control = Bytes.make ((arcs + 3) / 4) '\000'
+      and b = Buffer.create arcs in
+      List.iteri
+        (fun i v ->
+          if v > 0 then begin
+            Bytes.set_uint8 control (i / 4)
+              (Bytes.get_uint8 control (i / 4) lor (1 lsl (2 * (i land 3))));
+            Buffer.add_uint8 b v
+          end)
+        gaps;
+      Bytes.to_string control ^ Buffer.contents b
+    in
+    let ne = 2 * n in
+    let e_arc =
+      ints ne (fun () -> if int 9 = 0 || arcs = 0 then 0 else 1 + int arcs)
+    in
+    let loops =
+      Array.fold_left (fun k a -> if a = 0 then k + 1 else k) 0 e_arc
+    in
+    let listed = if cell then 12 else n in
+    let h = if cell then [ 1; 2; 3; n; listed; ne ] else [ 1; 2; n; ne ] in
+    write
+      (if cell then "OSMRCELL" else "OSMRSEPP")
+      (head h
+      :: packed (if cell then "boundary" else "rank") (ints listed some)
+      :: packed "up_degree" degree :: ("up_head", Bytes svb)
+      :: packed "e_arc" e_arc
+      :: packed "e_loop" (ints loops (fun () -> int n))
+      :: packed "e_flags" (ints ne (fun () -> int 4))
+      :: List.map
+           (fun name -> packed ("e_w:" ^ name) (ints (2 * ne) some))
+           [ "car"; "foot" ])
+  in
+  let metric =
+    let up = ints n some in
+    let how () = if int 5 = 0 then 0 else some () in
+    let how_up = ints n how in
+    write "OSMRSEPM"
+      [
+        head [ 1; 0; n ];
+        packed "w_up" up;
+        packed "w_down"
+          (Array.map (fun w -> if int 9 = 0 then some () else w) up);
+        packed "how_up" how_up;
+        packed "how_down"
+          (Array.map (fun v -> if int 3 = 0 then how () else v) how_up);
+      ]
+  in
+  ( [
+      geometry; part ~drop:false ~cell:false; metric; part ~drop:false ~cell:true;
+    ],
+    part ~drop:true ~cell:true )
+
+let corrupt_routing name chunks =
+  let n = Array.length chunks and gave = ref 0 in
+  for _ = 1 to 6000 do
+    let s = chunks.(int n) in
+    (match
+       survives ~what:(name ^ ": corrupt unpacked chunks: Format_error")
+         ~limit:5e8 (fun () ->
+           U.repack U.Routing (mutate (U.unpack U.Routing s)))
+     with
+    | Some _ -> incr gave
+    | None -> ());
+    ignore
+      (survives ~what:(name ^ ": corrupt references: Format_error") ~limit:5e8
+         (fun () -> U.unpack U.Routing (mutate s))
+        : string option)
+  done;
+  check
+    (Printf.sprintf
+       "%s: 6000 corrupt unpacked chunks (%d packed to other bytes), 6000 \
+        corrupt references"
+       name !gave)
+    true ""
+
+let test_routing () =
+  let bad = ref 0 and refused = ref 0 and total = ref 0 in
+  let sizes = List.init 60 Fun.id @ [ 500; 1500; 3000 ] in
+  let all =
+    List.concat_map
+      (fun n ->
+        let chunks, broken = synthetic_chunks n in
+        List.iter
+          (fun s ->
+            incr total;
+            match U.repack U.Routing (U.unpack U.Routing s) with
+            | back -> if back <> s then incr bad
+            | exception Container.Format_error e ->
+                if !bad = 0 then Printf.printf "     %s\n" e;
+                incr bad)
+          chunks;
+        (match U.unpack U.Routing broken with
+        | _ -> ()
+        | exception Container.Format_error _ -> incr refused);
+        chunks)
+      sizes
+  in
+  check
+    (Printf.sprintf "%d synthetic routing chunks packed again to their bytes"
+       !total)
+    (!bad = 0)
+    (Printf.sprintf "%d differ" !bad);
+  check
+    (Printf.sprintf "%d chunks without an arc of the hierarchy refused" !refused)
+    (!refused > 40) "";
+  corrupt_routing "synthetic routing" (Array.of_list all)
+
+(* ---- Updates ---- *)
+
+(* A build, read from its files by other means than the tool's. *)
+type build = {
+  id : string;
+  named : string;  (** The data file, as Patch_set names the patches. *)
+  items : int;
+  item : int -> U.kind * string;
+  hash_of : int -> string;
+}
+
+let build_of_map map =
+  let chunks = Array.length map.m.chunks and pages = map.m.paging.pages in
+  {
+    id = map.identity;
+    named = map.m.data;
+    items = chunks + Array.length pages;
+    item =
+      (fun i ->
+        if i < chunks then (kind map i, prefix map i)
+        else
+          let p = pages.(i - chunks) in
+          (U.Raw, String.sub map.index (Float.to_int p.offset) p.length));
+    hash_of =
+      (fun i ->
+        if i < chunks then map.m.chunks.(i).hash else pages.(i - chunks).hash);
+  }
+
+let build_of_pack file =
+  let s = read_file file in
+  let m = Route_pack.read_cells_manifest (Container.source_of_string s) in
+  let base = Filename.remove_extension file in
+  let index =
+    if Array.length m.c_pages = 0 then "" else read_file (base ^ ".rcellsidx")
+  in
+  let page p =
+    let p = m.c_pages.(p) in
+    String.sub index (Float.to_int p.pg_offset) p.pg_length
+  in
+  Array.iteri
+    (fun p _ ->
+      ignore
+        (Route_pack.load_cells_page m p (Container.source_of_string (page p))
+          : int list))
+    m.c_pages;
+  (* The parts one after the other, as the offsets count. *)
+  let data =
+    String.concat ""
+      (List.init
+         (1 + Array.length m.c_chunk_parts)
+         (fun k -> read_file (Parts.part_url (base ^ ".rchunks") k)))
+  in
+  let chunks = Route_pack.chunk_count m in
+  let meta i = Option.get (Route_pack.chunk_meta m i) in
+  {
+    id = digest s;
+    named =
+      Set.undated
+        ~data:(Filename.basename base ^ ".rchunks")
+        ~identity:(digest s);
+    items = chunks + Array.length m.c_pages;
+    item =
+      (fun i ->
+        if i < chunks then
+          let c = meta i in
+          (U.Routing, String.sub data (Float.to_int c.ck_offset) c.ck_length)
+        else (U.Raw, page (i - chunks)));
+    hash_of =
+      (fun i ->
+        if i < chunks then (meta i).ck_hash else m.c_pages.(i - chunks).pg_hash);
+  }
+
+(* The update of a client that holds all of [old], from the files alone. *)
+let check_update ?(once = false) name ~old ~map ~write =
+  let r : Patch_build.result = write () in
   let index = read_file r.index_file and patches = read_file r.patches_file in
-  Config.set_domains 3;
-  let r3 = write () in
+  Config.set_domains 4;
+  let r4 = write () in
   Config.set_domains 1;
   check
-    (name ^ ": the same files with 3 domains")
-    (r3 = r
+    (name ^ ": the same files with 4 domains")
+    (r4 = r
     && read_file r.index_file = index
     && read_file r.patches_file = patches)
     "";
   check
     (name ^ ": the names of the files")
     (Filename.basename r.index_file
-     = Set.index_name ~data:map.m.data ~old_identity:old.identity
+     = Set.index_name ~data:map.named ~old_identity:old.id
     && Filename.basename r.patches_file
-       = Set.patches_name ~data:map.m.data ~old_identity:old.identity)
+       = Set.patches_name ~data:map.named ~old_identity:old.id)
     "";
   let t = Set.read index in
-  let chunks m = Array.length m.m.chunks in
-  let item m i =
-    if i < chunks m then
-      if m == map then failwith "a new chunk" else (kind m i, prefix m i)
-    else
-      let p = m.m.paging.pages.(i - chunks m) in
-      (U.Raw, String.sub m.index (Float.to_int p.offset) p.length)
-  in
-  let hash i =
-    if i < chunks map then map.m.chunks.(i).hash
-    else map.m.paging.pages.(i - chunks map).hash
-  in
-  let items = chunks map + Array.length map.m.paging.pages in
+  check
+    (name ^ ": the identities of the index")
+    (Set.old_identity t = old.id && Set.new_identity t = map.id)
+    "";
+  let hash = map.hash_of and items = map.items in
   let held = Hashtbl.create 1000 in
-  Array.iter (fun (c : M.chunk) -> Hashtbl.replace held c.hash ()) old.m.chunks;
-  Array.iter
-    (fun (p : M.page) -> Hashtbl.replace held p.hash ())
-    old.m.paging.pages;
+  for i = 0 to old.items - 1 do
+    Hashtbl.replace held (old.hash_of i) ()
+  done;
   let made = ref 0 and bad = ref 0 and unchanged = ref 0 in
   let refused = ref 0 and same = ref 0 in
   for k = 0 to (items - 1) / Set.block_items do
@@ -501,7 +747,7 @@ let check_update name ~old_file ~new_file ~dir =
             let references =
               List.map
                 (fun j ->
-                  let k, s = item old j in
+                  let k, s = old.item j in
                   if Set.old_kind t j <> Some k then incr bad;
                   unpack k s)
                 p.references
@@ -520,11 +766,13 @@ let check_update name ~old_file ~new_file ~dir =
             done)
           (Set.read_block t k (String.sub index offset length))
   done;
-  let changed = ref 0 in
+  let changed = ref 0 and seen = Hashtbl.create 1000 in
   for i = 0 to items - 1 do
-    if not (Hashtbl.mem held (hash i)) then incr changed
+    if not (Hashtbl.mem held (hash i) || (once && Hashtbl.mem seen (hash i)))
+    then incr changed;
+    Hashtbl.replace seen (hash i) ()
   done;
-  let all = Map_patch.total r in
+  let all = Patch_build.total r in
   check
     (Printf.sprintf
        "%s: %d patches of %d changed items give their bytes: %d kB for %d, %d \
@@ -538,19 +786,65 @@ let check_update name ~old_file ~new_file ~dir =
   check
     (Printf.sprintf "%s: %d corrupt patches refused, %d harmless" name !refused
        !same)
-    true "";
-  (* Another map under the identity: nothing. *)
+    true ""
+
+let refuses_itself name write =
   check
-    (name ^ ": no patches from a map to itself")
-    (match
-       Map_patch.write
-         ~old:(Map_patch.read_map new_file)
-         (Map_patch.read_map new_file)
-         ~dir
-     with
-    | _ -> false
+    (name ^ ": no patches from a build to itself")
+    (match write () with
+    | (_ : Patch_build.result) -> false
     | exception Failure _ -> true)
     ""
+
+let check_map_update name ~old_file ~new_file ~dir =
+  let write old_file () =
+    Map_patch.write
+      ~old:(Map_patch.read_map old_file)
+      (Map_patch.read_map new_file)
+      ~dir
+  in
+  check_update name
+    ~old:(build_of_map (read_map old_file))
+    ~map:(build_of_map (read_map new_file))
+    ~write:(write old_file);
+  refuses_itself name (write new_file)
+
+let check_packs ~old_file ~new_file ~dir =
+  let one name file =
+    let b = build_of_pack file in
+    let bad = ref 0 and bytes = ref 0 and unpacked = ref 0 in
+    let chunks =
+      List.init b.items (fun i ->
+          match b.item i with
+          | U.Routing, s ->
+              let u = U.unpack U.Routing s in
+              bytes := !bytes + String.length s;
+              unpacked := !unpacked + String.length u;
+              let back = U.repack U.Routing u in
+              if back <> s || digest back <> b.hash_of i then incr bad;
+              Some s
+          | _ -> None)
+      |> List.filter_map Fun.id
+    in
+    check
+      (Printf.sprintf
+         "%s: %d chunks packed again to their bytes (%d kB, unpacked %d kB)"
+         name (List.length chunks) (!bytes / 1000) (!unpacked / 1000))
+      (!bad = 0 && chunks <> [])
+      (Printf.sprintf "%d differ" !bad);
+    corrupt_routing name (Array.of_list chunks);
+    b
+  in
+  let old = one "old pack" old_file and map = one "new pack" new_file in
+  let write a b () =
+    Route_patch.write ~old:(Route_patch.read_pack a) (Route_patch.read_pack b)
+      ~dir
+  in
+  check_update ~once:true "old to new" ~old ~map
+    ~write:(write old_file new_file);
+  check_update ~once:true "new to old" ~old:map ~map:old
+    ~write:(write new_file old_file);
+  refuses_itself "new pack" (write new_file new_file)
 
 let test_extract pbf =
   let name = List.hd (String.split_on_char '-' (Filename.basename pbf)) in
@@ -604,8 +898,8 @@ let test_extract pbf =
   in
   check_chunks (name ^ ", 32 kB") (read_map old_file);
   check_chunks (name ^ ", 20 kB") (read_map other);
-  check_update (name ^ ", 32 to 20 kB") ~old_file ~new_file:other ~dir:work;
-  check_update (name ^ ", 20 to 32 kB") ~old_file:other ~new_file:old_file
+  check_map_update (name ^ ", 32 to 20 kB") ~old_file ~new_file:other ~dir:work;
+  check_map_update (name ^ ", 20 to 32 kB") ~old_file:other ~new_file:old_file
     ~dir:work
 
 let () =
@@ -617,11 +911,17 @@ let () =
       @@ fun () ->
       check_chunks old_file (read_map old_file);
       check_chunks new_file (read_map new_file);
-      check_update "update" ~old_file ~new_file ~dir
+      check_map_update "update" ~old_file ~new_file ~dir
+  | [ _; "packs"; old_file; new_file ] ->
+      let dir = Filename.temp_dir "osm-ng-patch-test-" "" in
+      Fun.protect ~finally:(fun () ->
+          ignore (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote dir))))
+      @@ fun () -> check_packs ~old_file ~new_file ~dir
   | _ :: files ->
       test_zlib ();
       test_patches ();
       test_index ();
+      test_routing ();
       List.iter
         (fun f ->
           if Sys.file_exists f then test_extract f

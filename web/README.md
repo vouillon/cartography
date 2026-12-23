@@ -199,6 +199,19 @@ they were published, its manifest above all: keep them.
 osmq map-patch OLD-DIR/france-20261201.map DIR/france-20261222.map
 ```
 
+The same for the routing, from the three files of each version as they were published
+(after `cch cell-split`, if it was run):
+
+```sh
+osmq map-patch OLD-DIR/france.rcells DIR/france.rcells
+```
+
+It writes `france.NEW.OLD.patches` and `france.NEW.OLD.patchidx` in `DIR`, to publish next
+to `france.rchunks`, before the new `france.rcells`. `NEW` and `OLD` are the identities of
+the two manifests, so these names are never used twice: cache them for ever, delete them
+when you like. The patches are small only if the new pack was built from the partition of
+the old one (`osmq routing-pack --previous`).
+
 ## Turning the map
 
 Two fingers turn the map as they twist, once they have turned by 12 degrees (so that a
@@ -3086,9 +3099,9 @@ network (`cache: no-cache`: a few bytes when unchanged). If it has not answered 
 250 ms, the page starts from the stored copies; the answer, when it is another version,
 is kept aside for the next visit with a network (`d/ID.next`) and a message says so. The page never
 changes version while open. Their identity is the hash of their bytes
-(SHA-256/128 for a map manifest of version 8, read from its header; BLAKE2b-128 for older
-map manifests and `.rcells`, so that a file unchanged since an older store keeps its
-identity). A new
+(SHA-256/128 for a map manifest of version 8 and a `.rcells` of version 7, read from their
+headers; BLAKE2b-128 for older ones, so that a file unchanged since an older store keeps
+its identity). A new
 identity replaces the stored copy (one atomic write) and the previous version's files
 no longer named by any manifest or region are removed. With the network down (or an HTTP
 error) the stored copy is used. A manifest and its chunks always come from the same
@@ -3150,8 +3163,18 @@ deflated). Both sides are taken unpacked (`chunk_unpack.mli`): the bit-packed co
 bytes, the labels inflated. There is no patch when it would take more than three quarters
 of the chunk, nor for tails, which regions do not hold.
 
-- When the regions are of another version than the server's, the page asks for the index,
-  once: a 404 means no patches, and everything is as before. It then takes the patches of
+The routing cell pack has its own two files, made by the same command from the two
+`.rcells`. As its files keep their names from a build to the next, the patches have both
+identities in theirs: `NAME.NEW.OLD.patches` and `NAME.NEW.OLD.patchidx`. A geometry
+chunk or a cell is made from up to three old ones, those with the most of its edges; a
+separator piece, its metrics and an index page from the one at the same place. A chunk
+shared by two groups of profiles has one patch, found from either. Unpacked
+(`route_unpack.mli`), a cell or a piece gives only the arcs that the hierarchy does not
+imply, and ranks as differences: a vertex added shifts all those after it, and would
+otherwise change every value.
+
+- When the regions are of another version than the server's, of the map or of its routing,
+  the page asks for the index of what changed, once: a 404 means no patches, and everything is as before. It then takes the patches of
   the missing chunks whose references are all in the store; the bytes shown are those of
   the requests it will make.
 - A worker (`patch_worker.ml`), started for the update, fetches the patches by ranges of at
@@ -3164,7 +3187,9 @@ of the chunk, nor for tails, which regions do not hold.
   written with a zlib that compresses otherwise, `map-patch`, which makes every chunk from
   its patch before writing it, would leave its labels without patches, and say so.
 - The kind of each chunk is in the index; a page leaves alone those of a kind it does not
-  know. The routing has no patches yet.
+  know.
+- The patches of the map and those of the routing do not depend on each other: without the
+  ones, or if their file cannot be fetched, the others are used all the same.
 
 The routing's files are not dated: when `NAME.rchunks` is replaced, a page still open on
 the version before has its new range requests refused (state `Stale`), and the held
@@ -3273,8 +3298,10 @@ routes equal the native full-graph routes (hybrid) and the online strict routes
 (strict); (g) several regions updated at once, then with a new one downloaded; (h) an
 update through patches: as many bytes as announced, the same pixels and routes offline as
 the new version, the server lost and the browser killed on the way, patches or their index
-missing or damaged (whole chunks instead), then (g) with patches, and with
-`OFFLINE_PAIR="OLD.map NEW.map LON,LAT,ZOOM"` the update of a whole map, measured; (bench) a cold benchmark path with chunks from the network and from the
+missing or damaged, of the map, of the routing or of both (whole chunks instead), then (g)
+with patches, and with `OFFLINE_PAIR="OLD.map NEW.map LON,LAT,ZOOM"`
+(`OFFLINE_PAIR_ROUTING="OLD.rcells NEW.rcells"` for its routing too) the update of a whole
+map, measured; (bench) a cold benchmark path with chunks from the network and from the
 store. Every wait is bounded: a page that fails or is not ready fails its check with the
 page's errors, a DevTools call without an answer fails after 300 s, and the run stops
 after `OFFLINE_TIMEOUT` seconds (5400) with the report so far; `OFFLINE_QUERY` adds URL
