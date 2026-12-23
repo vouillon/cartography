@@ -3121,7 +3121,8 @@ URL parameters: `store=0` (no store: everything from the network, as before),
 regions excepted), `storeclear=1` (empty it at start), `storeverify=1` (hash every file
 read too, not only its length), `sw=0` (no service worker), `manifestwait=MS` (how long
 the network may answer before the stored manifests are used, default 250), `autoupdate=MB`
-(the largest update of downloaded regions installed by itself, default 10; 0: none).
+(the largest update of downloaded regions installed by itself, default 50, and 10 over
+mobile data; `MB,MB` for both; 0: none).
 
 **Keys: content, not byte ranges.** A map or label chunk is stored under `s` + the
 SHA-256/128 of its bytes (a map of manifest version 8) or `m` + their BLAKE2b-128 (older
@@ -3196,15 +3197,25 @@ page can be using it (each store worker holds a shared Web Lock; until then they
 region when the server has another version updates the others with it. A third version
 replaces the newest, never the held one.
 
-**Updates without asking.** An update of at most 10 MB, as the drawer would announce it
-(patches included), is installed by itself, by the same path as the button's. The page
-looks for one after its start, when the network is back, and every hour if it stays open;
+**Updates without asking.** An update of at most 50 MB, or 10 MB over mobile data
+(`navigator.connection.type` is `cellular`; Safari, Firefox and computers do not tell, and
+have the general limit), as the drawer would announce it (patches included), is installed
+by itself, by the same path as the button's. The page looks for one after its start, when the network is back, and every hour if it stays open;
 each time once it is visible and has been idle for three seconds (nothing loading, no
 route being computed, the view still). This costs the two manifests, a few bytes when
 unchanged, and for a new version its index pages. Nothing is asked nor announced: the page
 stays on its version, the next one has the new one. The drawer, if open, shows the
 progress and "Cancel" as for the button.
 
+- Two settings in the drawer, under the downloaded regions: "Update automatically" (on by
+  default; off, nothing is looked for unless the drawer is open, and an update in progress
+  stops) and, where the browser tells the type of the connection, "Large updates over
+  mobile data" (off by default: the general limit there too). They are in `localStorage`
+  (`osm-ng:auto-update`, `osm-ng:auto-update-mobile`: `1` or `0`), and the other tabs
+  follow.
+- The limit is read when an update is found, and again when it starts. When the connection
+  or a setting changes, an update in progress stops if what is left is above the new
+  limit, and one refused under a lower limit is made. What was fetched is kept.
 - Larger updates, and all of them when the browser saves data
   (`navigator.connection.saveData`), are only offered. So is one whose patches turn out to
   be unusable, if the whole chunks would exceed the limit: it stops there.
@@ -3219,7 +3230,8 @@ progress and "Cancel" as for the button.
   offered until it is closed or reloaded.
 - After a failure (reported in the console only), it goes on from what is stored at the
   next check, or when the network is back, at the soonest 10 s later, a delay that doubles
-  each time. Once cancelled, it does not start again by itself in this page.
+  each time. Once cancelled, it does not start again by itself in this page, unless
+  the setting is turned off and on.
 
 A tab opened before an update has an index of its own in memory, and would write back the
 old version: new visits would then fetch the update again and again. So `index.json`
@@ -3391,8 +3403,8 @@ in parts, whole then with one missing, cut short or damaged, then (g)
 with patches, and with `OFFLINE_PAIR="OLD.map NEW.map LON,LAT,ZOOM"`
 (`OFFLINE_PAIR_ROUTING="OLD.rcells NEW.rcells"` for its routing too) the update of a whole
 map, measured; (i) a small update installed by itself: the page open meanwhile, two tabs, the
-limit, a browser that saves data, the server lost or the browser killed on the way, "Cancel", a
-download or a removal during it (e, g and h have `autoupdate=0`); (bench) a cold benchmark path with chunks from the network and from the
+limits, mobile data, the settings, a browser that saves data, the server lost or the
+browser killed on the way, "Cancel", a download or a removal during it (e, g and h have `autoupdate=0`); (bench) a cold benchmark path with chunks from the network and from the
 store. Every wait is bounded: a page that fails or is not ready fails its check with the
 page's errors, a DevTools call without an answer fails after 300 s, and the run stops
 after `OFFLINE_TIMEOUT` seconds (5400) with the report so far; `OFFLINE_QUERY` adds URL

@@ -65,7 +65,9 @@
 //      turns out to be, its patches being damaged) or when the browser saves data; not started by a
 //      hidden page. Two tabs: one update, nothing asked twice, and the tab that did not
 //      make it, writing the index last, keeps it. The server lost on the way, then back; the button
-//      Cancel; the update asked for, or another region downloaded, during it; the region
+//      Cancel; the limit of mobile data (a simulated navigator.connection), the network
+//      changing before or during it, and the two settings, kept for the next visit and
+//      followed by the other tabs; the update asked for, or another region downloaded, during it; the region
 //      removed in another tab during it. (In e, g and h: autoupdate=0.)
 //   bench  a cold benchmark path (plan.bench), chunks from the network (store=0) then
 //      from the store, alternating; the store rounds must make no range request.
@@ -1364,6 +1366,64 @@ async function installedByItself() {
   await close(b);
   pub.patches(true);
 
+  // The limit of mobile data, and the settings. Chrome gives no type on a computer.
+  const on = (type, more = '') => ({ before: `{ const c = Object.assign(new EventTarget(), { type: '${type}', saveData: false }); Object.defineProperty(navigator, 'connection', { value: c, configurable: true }); } ${more}` });
+  const network = (p, type) => p.ev(`(navigator.connection.type = '${type}', void navigator.connection.dispatchEvent(new Event('change')))`);
+  // 'on', 'off', or 'hidden'.
+  const setting = (p, key) => p.ev(`(() => { const e = document.getElementById('${key}'); return !e?.offsetParent ? 'hidden' : e.getAttribute('aria-pressed') === 'true' ? 'on' : 'off'; })()`);
+  const settings = async (p, name, auto, mobile) => {
+    if (!(await p.ev("document.getElementById('offline-drawer').className === 'open'"))) await drawer(p);
+    await becomes(p, "document.querySelector('#offline-drawer .region-row')", 20000);
+    const got = [await setting(p, 'auto-update'), await setting(p, 'auto-update-mobile')];
+    if (got[0] !== auto || got[1] !== mobile) fail(`${what} ${name}: settings ${got}, not ${[auto, mobile]}`);
+  };
+  const press = (p, key) => p.ev(`document.getElementById('${key}').click()`);
+  const tight = `&autoupdate=${limit},0.001`; // over mobile data, only what is asked for
+  step('mobile data');
+  await fresh();
+  p = await page(tight, on('cellular'));
+  if (!(await becomes(p, checked))) fail(`${what} mobile data: no check`);
+  await silent(p, 'mobile data');
+  await offered(p, 'mobile data');
+  await settings(p, 'mobile data', 'on', 'off');
+  await network(p, 'wifi');
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} mobile data: not updated once on Wi-Fi: ${JSON.stringify(await p.ev('__map.autoUpdate()'))}`);
+  await errors(p, 'mobile data');
+  await leave(p);
+  await close(b);
+  await fresh();
+  // Below its limit; nor does the browser store anything for the page.
+  p = await page(`&autoupdate=1,${limit}`, on('cellular', "Object.defineProperty(window, 'localStorage', { get() { throw new Error('denied'); } });"));
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} mobile data: not updated below the limit`);
+  await settings(p, 'without localStorage', 'on', 'off');
+  await leave(p);
+  await close(b);
+  await fresh();
+  p = await page(tight, on('cellular'));
+  await becomes(p, checked);
+  await offered(p, 'mobile data, before the option');
+  await press(p, 'auto-update-mobile');
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} mobile data: not updated with the option`);
+  await leave(p);
+  p = await page(tight, on('cellular'));
+  await settings(p, 'option remembered', 'on', 'on');
+  if (plan.shot) {
+    await leave(p);
+    for (const theme of ['light', 'dark']) {
+      p = await page('', { ...on('cellular'), width: 360, height: 740 });
+      await b.cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] }, p.s);
+      await settings(p, theme, 'on', 'on');
+      await p.ev('__map.settled(20000)');
+      await sleep(500);
+      const { data: png } = await b.cdp.send('Page.captureScreenshot', { format: 'png' }, p.s);
+      writeFileSync(plan.shot.replace(/(\.png)?$/, `-${theme}.png`), Buffer.from(png, 'base64'));
+      if (theme === 'light') await leave(p);
+    }
+  }
+  await leave(p);
+  await close(b);
+  note('mobile data: only offered above its limit, made once on Wi-Fi or with the option; made below it');
+
   step('saveData, hidden');
   await fresh();
   mark = logLines().length;
@@ -1509,6 +1569,56 @@ async function installedByItself() {
   await leave(p);
   await whole('cancelled');
 
+  // The network becomes mobile during it: it stops if what is left is above the limit.
+  p = await slowly('to mobile data', '&autoupdate=1,0.001', on('wifi'));
+  await network(p, 'cellular');
+  if (!(await becomes(p, `!${updating}`, 5000)) || !(await p.ev(isOf('v1')))) fail(`${what} to mobile data: not stopped`);
+  await sleep(1500);
+  mark = logLines().length;
+  await online(p);
+  await becomes(p, checked);
+  if (data(mark).some((x) => /chunks$/.test(x.path))) fail(`${what} to mobile data: started again`);
+  await silent(p, 'to mobile data');
+  await network(p, 'wifi');
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} to mobile data: not finished back on Wi-Fi: ${JSON.stringify(await p.ev('__map.autoUpdate()'))}`);
+  await leave(p);
+  await whole('to mobile data');
+  p = await slowly('to mobile data, little left', '&autoupdate=1,0.9', on('wifi'));
+  await network(p, 'cellular');
+  await sleep(500);
+  if (!(await p.ev(updating)) && !(await p.ev(isOf('v2')))) fail(`${what} to mobile data, little left: stopped`);
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} to mobile data, little left: not finished`);
+  await leave(p);
+  await close(b);
+  note('to mobile data during it: stopped, then finished back on Wi-Fi; it goes on if little is left');
+
+  // Turned off, in this tab or another one, and on again.
+  p = await slowly('turned off', '', visible);
+  const tab = await page('', visible);
+  await settings(tab, 'turned off', 'on', 'hidden');
+  await press(tab, 'auto-update');
+  if (!(await becomes(p, `!${updating} && __map.autoUpdate().off`))) fail(`${what} turned off: not stopped by the other tab`);
+  await settings(tab, 'turned off', 'off', 'hidden');
+  await tab.detach();
+  await leave(p);
+  mark = logLines().length;
+  p = await page('&rangemax=2048', on('cellular'));
+  await sleep(6000);
+  if (requestsSince(mark).some((x) => /patchidx$/.test(x.path)) || !(await p.ev(isOf('v1')))) fail(`${what} turned off: looked for, or updated`);
+  await silent(p, 'turned off');
+  await settings(p, 'off remembered', 'off', 'hidden');
+  await press(p, 'auto-update');
+  await settings(p, 'on again', 'on', 'off');
+  if (!(await becomes(p, updating))) fail(`${what} turned off: no update once on again`);
+  await p.ev(`(${row})?.querySelector('button').click()`);
+  if (!(await becomes(p, `!${updating} && __map.autoUpdate().off`))) fail(`${what} turned off: not cancelled`);
+  await press(p, 'auto-update');
+  await press(p, 'auto-update');
+  if (!(await becomes(p, isOf('v2')))) fail(`${what} turned off: no update after "Cancel", off and on: ${JSON.stringify(await p.ev('__map.autoUpdate()'))}`);
+  await leave(p);
+  await whole('turned off');
+  note('turned off: stopped, in every tab, and nothing looked for on the next visit; on again: done, even after "Cancel"');
+
   // Asked for during it: the same update goes on, now shown.
   p = await slowly('asked for');
   mark = logLines().length;
@@ -1539,6 +1649,7 @@ async function installedByItself() {
   if (!(await becomes(q, `!!${del}`))) fail(`${what} removed: no Delete button`);
   await q.ev(`${del}.click()`);
   await becomes(q, '__map.regions().then((l) => l.length === 0)');
+  if (!(await becomes(q, "!document.getElementById('auto-update').offsetParent", 10000))) fail(`${what} removed: the settings are shown without a region`);
   if (!(await p.ev(updating))) fail(`${what} removed: too late`);
   if (!(await becomes(p, `!${updating}`))) fail(`${what} removed: the update goes on`);
   for (const t of [p, q]) {

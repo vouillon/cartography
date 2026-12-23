@@ -10,7 +10,7 @@
     [storeverify=1]: hash every chunk read from the store too (by default its
     length is checked); [sw=0]: no service worker; [autoupdate=MB]: the size up
     to which an update of the downloaded regions is installed by itself (default
-    10; 0: never).
+    50, and 10 over mobile data, or [MB,MB] for both; 0: never).
 
     {b Service worker} ([web/sw.js]): registered at start; once it is active,
     the page sends it the list of what it loaded (the page, its scripts and wasm

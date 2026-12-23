@@ -28,7 +28,8 @@
 #                                        OSM_NG_GL as the other tests, OSM_NG_BUILD_DIR;
 #                                        OFFLINE_TIMEOUT, default 5400 s: the whole run;
 #                                        OFFLINE_QUERY=K=V&...: added to every page's URL;
-#                                        OFFLINE_SHOT=FILE.png: the drawer with an update, in g;
+#                                        OFFLINE_SHOT=FILE.png: the drawer with an update, in g,
+#                                        and FILE-light.png, FILE-dark.png: with the settings, in i;
 #                                        OFFLINE_POIS, OFFLINE_REGION_VIEWS: check f, below;
 #                                        OFFLINE_PAIR="OLD.map NEW.map LON,LAT,ZOOM": two versions
 #                                        of a map (their other files beside) and a view of all

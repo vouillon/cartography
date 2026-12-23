@@ -40,9 +40,10 @@ let started = ref None
 (* The longest request of a download (rangemax=BYTES, as for the map's chunks). *)
 let range_max = ref (4 * 1024 * 1024)
 
-(* An update of the downloaded regions of at most that many bytes is installed by itself
-   (autoupdate=MB; 0: only on demand). *)
-let auto_limit = ref (10. *. 1048576.)
+(* An update of the downloaded regions of at most that many bytes is installed by itself;
+   over mobile data, of at most the second (autoupdate=MB or MB,MB; 0: only on demand). *)
+let auto_limit = ref (50. *. 1048576.)
+let auto_limit_mobile = ref (10. *. 1048576.)
 
 (* When it is looked for again, in a page left open. *)
 let auto_period = 3_600_000.
@@ -70,9 +71,16 @@ let start param =
               (Option.bind (param "rangemax") int_of_string_opt);
             manifest_wait :=
               Option.bind (param "manifestwait") float_of_string_opt;
-            Option.iter
-              (fun m -> auto_limit := m *. 1048576.)
-              (Option.bind (param "autoupdate") float_of_string_opt);
+            (match
+               List.filter_map float_of_string_opt
+                 (String.split_on_char ','
+                    (Option.value ~default:"" (param "autoupdate")))
+             with
+            | [] -> ()
+            | m :: rest -> (
+                auto_limit := m *. 1048576.;
+                auto_limit_mobile :=
+                  match rest with [] -> !auto_limit | n :: _ -> n *. 1048576.));
             if Option.is_some (param "bench") then auto_limit := 0.;
             Store.create ?cap
               ~clear:
@@ -1247,12 +1255,63 @@ let hold_download () : Js.Unsafe.any Promise.t =
 
 (* Without locks, two tabs could fetch the same, and the store does not know when to remove
    the version before. *)
-let auto_allowed () =
-  !auto_limit >. 0.
-  && Js.to_bool
+let auto_possible () =
+  Js.to_bool
+    (Js.Unsafe.js_expr "Boolean(navigator.locks && navigator.onLine !== false)")
+
+(* The connection, as far as the browser tells: not in Safari nor Firefox, and no type on
+   a computer. *)
+let connection () : Js.Unsafe.any option =
+  let c =
+    Js.Unsafe.get (Js.Unsafe.get Js.Unsafe.global "navigator") "connection"
+  in
+  if Js.Unsafe.equals c Js.null then None else Some c
+
+let connection_type () =
+  Option.bind (connection ()) (fun c ->
+      let t : Js.js_string Js.t Js.optdef = Js.Unsafe.get c "type" in
+      Option.map Js.to_string (Js.Optdef.to_option t))
+
+let saves_data () =
+  Js.to_bool
+    (Js.Unsafe.js_expr
+       "Boolean(navigator.connection && navigator.connection.saveData)")
+
+(* The settings of the updates, of the drawer: kept for this page when the browser stores
+   nothing. *)
+let auto_key = "osm-ng:auto-update"
+let auto_mobile_key = "osm-ng:auto-update-mobile"
+
+let stored_setting key ~default =
+  let v : Js.js_string Js.t Js.opt =
+    Js.Unsafe.fun_call
+      (Js.Unsafe.js_expr
+         "(function (k) { try { return localStorage.getItem(k); } catch (e) { \
+          return null; } })")
+      [| inj (Js.string key) |]
+  in
+  Js.Opt.case v (fun () -> default) (fun v -> String.equal (Js.to_string v) "1")
+
+let store_setting key on =
+  ignore
+    (Js.Unsafe.fun_call
        (Js.Unsafe.js_expr
-          "Boolean(navigator.locks && navigator.onLine !== false && \
-           !(navigator.connection && navigator.connection.saveData))")
+          "(function (k, v) { try { localStorage.setItem(k, v); } catch (e) {} \
+           })")
+       [| inj (Js.string key); inj (Js.string (if on then "1" else "0")) |]
+      : Js.Unsafe.any)
+
+let auto_wanted = ref (stored_setting auto_key ~default:true)
+let auto_mobile = ref (stored_setting auto_mobile_key ~default:false)
+
+(* The limit now: the connection and the settings may change at any time. *)
+let auto_limit_now () =
+  if (not !auto_wanted) || saves_data () then 0.
+  else if
+    Option.equal String.equal (connection_type ()) (Some "cellular")
+    && not !auto_mobile
+  then Float.min !auto_limit !auto_limit_mobile
+  else !auto_limit
 
 let page_hidden () =
   Js.to_bool (Js.Unsafe.get Dom_html.document (Js.string "hidden"))
@@ -1665,6 +1724,8 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
       let stop_automatic = ref ignore in
       (* Cancelled by the user: not again in this page. *)
       let auto_off = ref false in
+      (* What the transfer in progress has still to fetch. *)
+      let left_to_fetch = ref 0. in
       (* ---- The newest version for the regions ---- *)
       let here = Store.absolute map_url in
       let mine () = List.filter (fun sr -> String.equal sr.s_map here) !saved in
@@ -1855,9 +1916,14 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
         update := u
       in
       let finding : bool Promise.t option ref = ref None in
-      (* The version whose update is not to be made without being asked. *)
-      let refused = ref "" in
+      (* The version whose update was above the limit, and its bytes: the limit may be
+         another one later. *)
+      let refused = ref ("", 0.) in
       let version_id v = v.v_id ^ routing_id v in
+      let is_refused v =
+        let id, bytes = !refused in
+        String.equal id (version_id v) && bytes >. auto_limit_now ()
+      in
       let last_cta_key = ref "" in
 
       (* Floating Download <Region> pill at top-center *)
@@ -1913,6 +1979,50 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
       in
       let here_box = part () in
       let saved_box = part () in
+      (* The settings of the updates: not drawn again, for the focus. *)
+      let settings_box = part () in
+      let setting ~id ~label =
+        let btn = Dom_html.createButton document in
+        btn##.id := Js.string id;
+        let text = Dom_html.createSpan document in
+        let name = Dom_html.createDiv document
+        and detail = Dom_html.createDiv document in
+        name##.textContent := Js.some (Js.string label);
+        detail##.className := Js.string "region-sub";
+        Dom.appendChild text name;
+        Dom.appendChild text detail;
+        let pill = Dom_html.createSpan document in
+        pill##.className := Js.string "toggle-pill";
+        Dom.appendChild btn text;
+        Dom.appendChild btn pill;
+        Dom.appendChild settings_box btn;
+        let set ~on ~detail:d =
+          btn##.className :=
+            Js.string (if on then "toggle-btn active" else "toggle-btn");
+          btn##setAttribute (Js.string "aria-pressed")
+            (Js.string (string_of_bool on));
+          detail##.textContent := Js.some (Js.string d)
+        in
+        (btn, set)
+      in
+      let auto_btn, set_auto_btn =
+        setting ~id:"auto-update" ~label:(Tr.s "Update automatically")
+      in
+      let mobile_btn, set_mobile_btn =
+        setting ~id:"auto-update-mobile"
+          ~label:(Tr.s "Large updates over mobile data")
+      in
+      let show_settings () =
+        let size x = Tr.num (Printf.sprintf "%g" (mb x)) in
+        show settings_box (not (List.is_empty (mine ())));
+        set_auto_btn ~on:!auto_wanted
+          ~detail:(Tr.f "Up to %s MB" [ size !auto_limit ]);
+        show mobile_btn (!auto_wanted && Option.is_some (connection_type ()));
+        set_mobile_btn ~on:!auto_mobile
+          ~detail:
+            (Tr.f "Up to %s MB instead of %s"
+               [ size !auto_limit; size !auto_limit_mobile ])
+      in
       let filter_title = part () in
       filter_title##.className := Js.string "drawer-section";
       filter_title##.textContent := Js.some (Js.string (Tr.s "Elsewhere"));
@@ -2061,6 +2171,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
           clear_btn##.disabled := Js.bool (cache_b <. 1024.);
           here_box##.innerHTML := Js.string "";
           saved_box##.innerHTML := Js.string "";
+          show_settings ();
           found_box##.innerHTML := Js.string "";
           if not (List.is_empty !saved) then begin
             let st = Dom_html.createDiv document in
@@ -2210,7 +2321,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             refresh_cta ();
             refresh_drawer ())
       (* [prepare] gives a version and the regions planned in it. [auto]: an update that
-         nobody asked for, of at most [auto_limit]: silent, and it leaves the place to the
+         nobody asked for, of at most [auto_limit_now]: silent, and it leaves the place to the
          downloads on demand. *)
       and transfer ?(auto = false) ~name ~preparing ~status ~finished prepare =
         if Option.is_some !active_dl then Promise.resolve (Error "busy")
@@ -2232,12 +2343,13 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
           let release : Js.Unsafe.any option ref = ref None in
           let allowed version total =
             (* No limit once the user has asked for it. *)
-            let ok = (not !quiet) || total <=. !auto_limit in
-            if not ok then refused := version_id version;
+            let ok = (not !quiet) || total <=. auto_limit_now () in
+            if not ok then refused := (version_id version, total);
             ok
           in
           let over () =
             active_dl := None;
+            left_to_fetch := 0.;
             stop_automatic := ignore;
             Option.iter
               (fun f -> ignore (Js.Unsafe.fun_call f [||] : Js.Unsafe.any))
@@ -2262,6 +2374,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                 Promise.resolve (Error "larger than announced")
               else begin
                 let progress d total =
+                  left_to_fetch := total -. d;
                   set_status (status (mb_text (mb d)) (mb_text (mb total)))
                 in
                 let dl, abort =
@@ -2393,11 +2506,8 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                     (fun sr -> sr.s_complete && of_version v sr)
                     regions
                 then Promise.resolve (found v None)
-                else if
-                  auto
-                  && String.equal !refused (version_id v)
-                  && Option.is_some !update
-                then Promise.resolve (close_version v)
+                else if auto && is_refused v && Option.is_some !update then
+                  Promise.resolve (close_version v)
                 else
                   plan_regions v regions
                   |> Promise.then_ (fun plans ->
@@ -2474,6 +2584,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
       let next = ref 0. and not_before = ref 0. in
       let failures = ref 0 and checking = ref false and loaded = ref false in
       let timer = ref None in
+      let auto_on () = !auto_wanted && !auto_limit >. 0. && not !auto_off in
       (* Once the page is visible and idle, and the view still, for three seconds; [false]
          if it is hidden first, or after [timeout]. *)
       let when_quiet ~timeout =
@@ -2486,8 +2597,8 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                 incr still
               else still := 0;
               view := v;
-              if page_hidden () || !auto_off || now () -. t0 >. timeout then
-                resolve false
+              if page_hidden () || (not (auto_on ())) || now () -. t0 >. timeout
+              then resolve false
               else if !still >= 3 then resolve true
               else
                 ignore
@@ -2516,18 +2627,18 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                     Promise.resolve `Done
                 | _ when not ok -> Promise.resolve `Failed
                 | None -> Promise.resolve `Done
-                | Some (v, _, _) when String.equal !refused (version_id v) ->
+                | Some (v, _, _) when is_refused v -> Promise.resolve `Done
+                | Some (v, _, bytes) when bytes >. auto_limit_now () ->
+                    refused := (version_id v, bytes);
                     Promise.resolve `Done
-                | Some (v, _, bytes) when bytes >. !auto_limit ->
-                    refused := version_id v;
-                    Promise.resolve `Done
-                | Some _ ->
+                | Some (_, _, bytes) ->
                     when_quiet ~timeout:20_000.
                     |> Promise.then_ (fun quiet_now ->
                         if
                           (not quiet_now) || !stolen
                           || Option.is_some !active_dl || Option.is_none !update
-                          || not (auto_allowed ())
+                          || bytes >. auto_limit_now ()
+                          || not (auto_possible ())
                         then Promise.resolve `Busy
                         else begin
                           let p =
@@ -2551,9 +2662,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
         Option.iter (fun id -> Dom_html.window##clearTimeout id) !timer;
         timer := None;
         let wait = !next -. now () in
-        if
-          (not !loaded) || !checking || !auto_off || !auto_limit <=. 0.
-          || page_hidden ()
+        if (not !loaded) || !checking || (not (auto_on ())) || page_hidden ()
         then ()
         else if wait >. 0. then
           timer :=
@@ -2564,7 +2673,11 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
         else begin
           let later = now () +. auto_period in
           next := later;
-          if List.is_empty (mine ()) || not (auto_allowed ()) then auto_tick ()
+          if
+            List.is_empty (mine ())
+            || auto_limit_now () <=. 0.
+            || not (auto_possible ())
+          then auto_tick ()
           else begin
             checking := true;
             ignore
@@ -2594,6 +2707,53 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
         next := Float.min !next (Float.max (now ()) !not_before);
         auto_tick ()
       in
+      (* The connection or a setting changed: an automatic update in progress stops if it is
+         no longer wanted, or if what is left is above the limit; what was not is looked
+         at again if the limit rose. *)
+      let last_limit = ref (auto_limit_now ()) in
+      let reconsider () =
+        let limit = auto_limit_now () in
+        if !quiet && (limit <=. 0. || !left_to_fetch >. limit) then
+          !stop_automatic ();
+        if limit >. !last_limit then auto_soon ();
+        last_limit := limit
+      in
+      let set_settings ~wanted ~mobile =
+        if wanted && not !auto_wanted then begin
+          auto_off := false;
+          not_before := 0.;
+          failures := 0
+        end;
+        auto_wanted := wanted;
+        auto_mobile := mobile;
+        show_settings ();
+        reconsider ()
+      in
+      on auto_btn (fun () ->
+          store_setting auto_key (not !auto_wanted);
+          set_settings ~wanted:(not !auto_wanted) ~mobile:!auto_mobile);
+      on mobile_btn (fun () ->
+          store_setting auto_mobile_key (not !auto_mobile);
+          set_settings ~wanted:!auto_wanted ~mobile:(not !auto_mobile));
+      let listen target name f =
+        ignore
+          (Js.Unsafe.meth_call target "addEventListener"
+             [| inj (Js.string name); inj (Js.wrap_callback f) |]
+            : Js.Unsafe.any)
+      in
+      (* Changed in another tab. *)
+      listen Js.Unsafe.global "storage" (fun (_ : Js.Unsafe.any) ->
+          set_settings
+            ~wanted:(stored_setting auto_key ~default:true)
+            ~mobile:(stored_setting auto_mobile_key ~default:false));
+      Option.iter
+        (fun c ->
+          if not (Js.Unsafe.equals (Js.Unsafe.get c "addEventListener") Js.null)
+          then
+            listen c "change" (fun (_ : Js.Unsafe.any) ->
+                show_settings ();
+                reconsider ()))
+        (connection ());
       ignore
         (Dom_html.addEventListener document
            (Dom_html.Event.make "visibilitychange")
@@ -2841,7 +3001,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                   [|
                     ("checking", inj (Js.bool !checking));
                     ("updating", inj (Js.bool (Option.is_some !automatic)));
-                    ("off", inj (Js.bool !auto_off));
+                    ("off", inj (Js.bool (not (auto_on ()))));
                     ("failures", inj !failures);
                     ("next", num (!next -. now ()));
                   |])));
