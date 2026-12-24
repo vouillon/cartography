@@ -47,6 +47,11 @@ val draw : t -> Map_format.Map_pack.frame -> dark:bool -> Camera.t -> int
     blending. Changes the program, VAO and texture units 0 and 1. [dark]: the
     contour ink is for a dark map. *)
 
+val draw_heights :
+  t -> Map_format.Map_pack.frame -> Camera.t -> h0:float -> unit
+(** The heights above [h0], metres, of the tiles of the last {!update}, in a
+    target of floats. *)
+
 val elevation_level_at :
   t -> Map_format.Map_pack.frame -> fx:float -> fy:float -> (float * int) option
 (** {!elevation_at} with the zoom level of the tile it comes from. *)

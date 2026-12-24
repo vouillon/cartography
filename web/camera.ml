@@ -11,6 +11,10 @@ type t = {
   mutable cos : float;
   mutable sin : float;
   mutable label_bearing : float;
+  mutable pitch : float;
+  mutable tcos : float;
+  mutable tsin : float;
+  mutable ground : float -> float -> float;
 }
 
 let create () =
@@ -25,6 +29,10 @@ let create () =
     cos = 1.;
     sin = 0.;
     label_bearing = 0.;
+    pitch = 0.;
+    tcos = 1.;
+    tsin = 0.;
+    ground = (fun _ _ -> 0.);
   }
 
 let min_zoom = 3.
@@ -58,6 +66,20 @@ let set_bearing c bearing =
     c.sin <- sin
   end
 
+let max_pitch = 65.
+
+let set_pitch c pitch =
+  let pitch = Float.max 0. (Float.min max_pitch pitch) in
+  let a = pitch *. Float.pi /. 180. in
+  c.pitch <- pitch;
+  c.tcos <- (if pitch =. 0. then 1. else Float.cos a);
+  c.tsin <- (if pitch =. 0. then 0. else Float.sin a)
+
+let tilted c = c.pitch >. 0.
+
+(* A vertical angle of view of 37 degrees. *)
+let eye_distance c = 1.5 *. c.height
+
 let turn c x y = ((x *. c.cos) -. (y *. c.sin), (x *. c.sin) +. (y *. c.cos))
 let unturn c x y = ((x *. c.cos) +. (y *. c.sin), (y *. c.cos) -. (x *. c.sin))
 
@@ -65,21 +87,65 @@ let unturn c x y = ((x *. c.cos) +. (y *. c.sin), (y *. c.cos) -. (x *. c.sin))
 
 let offset c (x, y) =
   let s = pixels_per_unit c in
-  turn c ((x -. c.cx) *. s) ((y -. c.cy) *. s)
+  let px, py = turn c ((x -. c.cx) *. s) ((y -. c.cy) *. s) in
+  if not (tilted c) then (px, py)
+  else
+    let d = eye_distance c and z = c.ground x y *. s in
+    let away = d +. (py *. c.tsin) -. (z *. c.tcos) in
+    (* Behind the eye: far below the screen. *)
+    let k = d /. Float.max (0.02 *. d) away in
+    (px *. k, ((py *. c.tcos) +. (z *. c.tsin)) *. k)
 
 let to_screen c p =
   let x, y = offset c p in
   ((c.width /. 2.) +. x, (c.height /. 2.) -. y)
 
-let of_screen c (px, py) =
+(* The point of the plane [z] CSS pixels above the centre that is seen there. *)
+let on_plane c z (px, py) =
   let s = pixels_per_unit c in
+  let x = px -. (c.width /. 2.) and y = (c.height /. 2.) -. py in
   let x, y =
-    unturn c ((px -. (c.width /. 2.)) /. s) (((c.height /. 2.) -. py) /. s)
+    if not (tilted c) then (x, y)
+    else
+      let d = eye_distance c in
+      let h = d -. (z *. c.tcos) in
+      let y' =
+        ((y *. h) -. (d *. z *. c.tsin))
+        /. Float.max (0.05 *. d) ((d *. c.tcos) -. (y *. c.tsin))
+      in
+      (x *. (h +. (y' *. c.tsin)) /. d, y')
   in
+  let x, y = unturn c (x /. s) (y /. s) in
   (c.cx +. x, c.cy +. y)
+
+(* The first ground met from the eye. *)
+let of_screen c p =
+  if not (tilted c) then on_plane c 0. p
+  else
+    let s = pixels_per_unit c in
+    let over z =
+      let x, y = on_plane c z p in
+      z -. (c.ground x y *. s)
+    in
+    let top = 0.9 *. eye_distance c *. c.tcos in
+    let step = top /. 40. in
+    let rec search z =
+      if z <. -.top then on_plane c 0. p
+      else if over z >. 0. then search (z -. step)
+      else
+        let rec refine lo hi n =
+          let m = (lo +. hi) /. 2. in
+          if n = 0 then on_plane c m p
+          else if over m >. 0. then refine lo m (n - 1)
+          else refine m hi (n - 1)
+        in
+        refine z (z +. step) 12
+    in
+    search top
 
 let pan c ~dx ~dy =
   let s = pixels_per_unit c in
+  let dy = dy /. c.tcos in
   let x, y = unturn c (dx /. s) (-.dy /. s) in
   c.cx <- c.cx -. x;
   c.cy <- c.cy -. y
@@ -88,9 +154,13 @@ let clamp_zoom z = Float.min max_zoom (Float.max min_zoom z)
 
 (* Put the point [(x, y)] back under [p]. *)
 let hold c (x, y) p =
-  let x', y' = of_screen c p in
+  let z = if tilted c then c.ground x y *. pixels_per_unit c else 0. in
+  let x', y' = on_plane c z p in
   c.cx <- c.cx +. (x -. x');
   c.cy <- c.cy +. (y -. y')
+
+let drag c p p' = if tilted c then hold c (of_screen c p) p'
+  else pan c ~dx:(fst p' -. fst p) ~dy:(snd p' -. snd p)
 
 let zoom_to c ~centre:(cx, cy) ~anchor p z =
   c.cx <- cx;
@@ -119,12 +189,31 @@ let half_view c ~margin =
   (c.width /. 2. /. s *. k, c.height /. 2. /. s *. k)
 
 let view_box c ~margin =
+  if tilted c then begin
+    let w = c.width and h = c.height in
+    let m = margin in
+    let corners =
+      List.map (on_plane c 0.)
+        [
+          (-.m *. w, -.m *. h);
+          ((1. +. m) *. w, -.m *. h);
+          (-.m *. w, (1. +. m) *. h);
+          ((1. +. m) *. w, (1. +. m) *. h);
+        ]
+    in
+    List.fold_left
+      (fun (x0, y0, x1, y1) (x, y) ->
+        (Float.min x0 x, Float.min y0 y, Float.max x1 x, Float.max y1 y))
+      (infinity, infinity, neg_infinity, neg_infinity)
+      corners
+  end
+  else
   let hw, hh = half_view c ~margin in
   let hw, hh = extent c hw hh in
   (c.cx -. hw, c.cy -. hh, c.cx +. hw, c.cy +. hh)
 
 let sees c ~margin ~min_x ~min_y ~max_x ~max_y =
-  c.bearing =. 0.
+  c.bearing =. 0. || tilted c
   ||
   let hw, hh = half_view c ~margin in
   let x, y =

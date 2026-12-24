@@ -23,31 +23,8 @@ void main() {
    The shader uses the nearest side on each axis, so ramps must not overlap. *)
 let blend_width (b : Dem_stack.blend) = Float.min 128. (12. /. b.scale)
 
-let fragment =
-  {|#version 300 es
-precision highp float;
-precision highp int;
-uniform highp usampler2DArray u_grid;
-uniform highp sampler2D u_gaps; // one label per 32 CSS pixel cell
-uniform int u_slot;
-uniform int u_edges;            // W E N S NW NE SW SE
-uniform float u_blendWidth;     // native detail texels
-uniform int u_parentSlot;
-uniform vec3 u_parentUV;
-uniform vec2 u_parentHeight;    // base relative to detail base, step
-uniform vec2 u_height;          // tile base and height step, metres
-uniform vec4 u_style;           // exaggeration, minor interval, DPR, contrast (0: original shading)
-uniform float u_texelsPerPx;    // texels per device pixel
-uniform int u_dark;             // dark map
-uniform vec2 u_phase;           // CPU float64: fract(base / vec2(minor, major))
-uniform vec4 u_stepSplit;       // CPU float64: (minorHi, minorLo, majorHi, majorLo)
-uniform int u_hasGaps;
-uniform vec2 u_rot;             // cosine and sine of the bearing
-in vec2 uv;
-in float v_invMetres;
-out vec4 colour;
-
-void weights(float t, out vec4 w, out vec4 dw) {
+let surface_glsl =
+  {|void weights(float t, out vec4 w, out vec4 dw) {
   float s = 1. - t, t2 = t*t, t3 = t2*t;
   w = vec4(s*s*s, 3.*t3 - 6.*t2 + 4., -3.*t3 + 3.*t2 + 3.*t + 1., t3) / 6.;
   dw = 0.5 * vec4(-s*s, 3.*t2 - 4.*t, -3.*t2 + 2.*t + 1., t2);
@@ -76,7 +53,34 @@ vec3 surface(vec2 p, int slot, float stepM, out float h0) {
   return stepM * vec3(dot(rows, wy), dot(slopes, wy), dot(rows, dy));
 }
 
-// Detail weight and its derivatives in native texels. Only the nearest
+|}
+
+let fragment =
+  {|#version 300 es
+precision highp float;
+precision highp int;
+uniform highp usampler2DArray u_grid;
+uniform highp sampler2D u_gaps; // one label per 32 CSS pixel cell
+uniform int u_slot;
+uniform int u_edges;            // W E N S NW NE SW SE
+uniform float u_blendWidth;     // native detail texels
+uniform int u_parentSlot;
+uniform vec3 u_parentUV;
+uniform vec2 u_parentHeight;    // base relative to detail base, step
+uniform vec2 u_height;          // tile base and height step, metres
+uniform vec4 u_style;           // exaggeration, minor interval, DPR, contrast (0: original shading)
+uniform float u_texelsPerPx;    // texels per device pixel
+uniform int u_dark;             // dark map
+uniform vec2 u_phase;           // CPU float64: fract(base / vec2(minor, major))
+uniform vec4 u_stepSplit;       // CPU float64: (minorHi, minorLo, majorHi, majorLo)
+uniform int u_hasGaps;
+uniform vec2 u_rot;             // cosine and sine of the bearing
+in vec2 uv;
+in float v_invMetres;
+out vec4 colour;
+
+|}
+  ^ surface_glsl ^ {|// Detail weight and its derivatives in native texels. Only the nearest
 // corner can contribute. Two exposed sides multiply their smoothsteps,
 // while a diagonal-only contact must match each adjoining side's ramp.
 vec3 edgeWeight(vec2 pos, int mask, float width) {
@@ -218,6 +222,26 @@ type resident = {
   anchors : Typed_array.float32Array Js.t;
   payload : Typed_array.arrayBuffer Js.t option;
 }
+
+(* The heights of the tiles alone, above that of the centre of the view. *)
+let height_fragment =
+  {|#version 300 es
+precision highp float;
+precision highp int;
+uniform highp usampler2DArray u_grid;
+uniform int u_slot;
+uniform vec2 u_height;
+in vec2 uv;
+in float v_invMetres;
+out vec4 o_height;
+|}
+  ^ surface_glsl
+  ^ {|void main() {
+  float h0;
+  vec3 s = surface(uv * 256. + 2., u_slot, u_height.y, h0);
+  o_height = vec4(u_height.x + h0 * u_height.y + s.x + v_invMetres * 0., 0., 0., 1.);
+}
+|}
 
 type status =
   | Missing
@@ -1052,6 +1076,55 @@ let draw t frame ~dark (cam : Camera.t) =
           l.visible;
         !calls
     | _ -> 0
+
+let heights_program : WebGL.program Js.t option ref = ref None
+
+let draw_heights t frame (cam : Camera.t) ~h0 =
+  match t.state with
+  | Loaded ({ visible = first :: _; _ } as l) ->
+      let gl = t.gl in
+      let p =
+        match !heights_program with
+        | Some p -> p
+        | None ->
+            let p =
+              Gl.program gl ~name:"heights" ~vertex ~fragment:height_fragment
+            in
+            heights_program := Some p;
+            p
+      in
+      let u name = Gl.uniform_if_used gl p name in
+      let x, y, _, _ = geometry frame cam first.z in
+      gl##useProgram p;
+      gl##bindVertexArray_ Js.null;
+      gl##activeTexture gl##._TEXTURE0;
+      gl##bindTexture gl##._TEXTURE_2D_ARRAY_ l.texture;
+      gl##uniform1i (u "u_grid") 0;
+      Gl.turned_scale gl (u "u_view") ~cos:cam.cos ~sin:cam.sin
+        ~sx:(2. /. Float.round (cam.width *. cam.dpr))
+        ~sy:(2. /. Float.round (cam.height *. cam.dpr));
+      List.iter
+        (fun (tile : Dem_stack.tile) ->
+          match resolve l tile with
+          | None -> ()
+          | Some (r, z, ax, ay) ->
+              let dz = tile.z - z in
+              let scale = 1. /. float (1 lsl dz) in
+              let offset v a = Js.float (float (v - (a lsl dz)) *. scale) in
+              gl##uniform3f (u "u_uv") (offset tile.x ax) (offset tile.y ay)
+                (Js.float scale);
+              gl##uniform4f (u "u_bounds")
+                (Js.float (x tile.x))
+                (Js.float (y tile.y))
+                (Js.float (x (tile.x + 1)))
+                (Js.float (y (tile.y + 1)));
+              gl##uniform2f (u "u_height")
+                (Js.float (r.base -. h0))
+                (Js.float r.step);
+              gl##uniform1i (u "u_slot") r.slot;
+              gl##drawArrays gl##._TRIANGLE_STRIP_ 0 4)
+        l.visible
+  | _ -> ()
 
 let stats t ~labels =
   let resident, evictions, visible, fallbacks =

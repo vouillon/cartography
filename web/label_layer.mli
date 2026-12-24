@@ -119,7 +119,7 @@ val contour_gaps : t -> Camera.t -> (Relief.contour * float) list
 (** Prepare the layout before drawing the terrain. Only labels with a text image
     in this frame get a gap. *)
 
-val draw : t -> Camera.t -> int
+val draw : ?tilt:Perspective.t -> t -> Camera.t -> int
 (** Draws the labels (blending as the map: premultiplied); the draw calls (0 or
     1). *)
 

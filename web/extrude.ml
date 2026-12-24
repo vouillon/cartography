@@ -14,8 +14,9 @@ let from_zoom = 15.5
 let styles_width = 64
 
 let common ~mask ~shift =
-  Printf.sprintf
-    {|#version 300 es
+  "#version 300 es\n" ^ Perspective.glsl
+  ^ Printf.sprintf
+    {|
 uniform highp sampler2D u_points;
 uniform mediump sampler2D u_rows;
 uniform highp sampler2D u_styles;
@@ -39,6 +40,11 @@ vec4 colour_of(vec4 style) {
 float lift_of(float metres) { return min(0.6, u_rate * metres); }
 // NDC z from 0.99 on the ground to -0.99 at 0.6 of the way to the eye
 vec4 placed(vec2 p, float lift) {
+  if (u_tilted == 1) {
+    // The true height: undoes [drawn].
+    float metres = 1000.0 * lift;
+    return tilted(p, metres > 60.0 ? 60.0 + (metres - 60.0) / 0.4 : metres);
+  }
   float w = 1.0 - lift;
   return vec4(p, -1.32 + 2.31 * w, w);
 }
@@ -64,6 +70,7 @@ void grain(float lift) {
   float unit = u_seen.z * exp2(z - u_seen.y) * (1.0 - lift);
   v_grain0 = vec4(u_phases[k], unit, 1.0 - (zoom - z));
   v_grain1 = vec4(u_phases[k + 1], 2.0 * unit, zoom - z);
+  if (u_tilted == 1) v_grain0.w = v_grain1.w = 0.0;
 }
 |}
   else "\nvoid grain(float lift) {}\n"
@@ -224,11 +231,12 @@ void main() {
   b = u_scale * (b - u_centre);
   vec2 d = (b - a) * u_half_viewport;
   vec2 n = vec2(-d.y, d.x) / max(length(d), 1e-6);
-  if (dot(n, a * u_half_viewport) > 0.0) n = -n;
+  vec2 eye = u_tilted == 1 ? u_eye.xy : vec2(0.0);
+  if (dot(n, (a - eye) * u_half_viewport) > 0.0) n = -n;
   bool up = (corner & 2) == 2;
   // The small recesses of a front, of one shade: they would shimmer as the map moves.
   float seen = smoothstep(small.x, small.y, length(d));
-  v_light = vec2(0.5 + 0.5 * seen * dot(n, vec2(-0.65, 0.76)), up ? 1.0 : 0.0);
+  v_light = vec2(0.5 + 0.5 * seen * dot(n, u_tilted == 1 ? vec2(-0.93, -0.1) : vec2(-0.65, 0.76)), up ? 1.0 : 0.0);
   gl_Position = placed((corner & 1) == 1 ? b : a, up ? top((corner & 1) == 1 ? seg + 1 : seg, foot, roof) : foot);
   // Behind the roofs they carry; of two walls at the same place, a tower on the front of
   // its building, the higher one is seen.
@@ -571,6 +579,7 @@ type view = {
   w : float;
   h : float;
   px_per_metre : float;
+  tilt : Perspective.t option;
   dark : bool;
   towards : float * float;
       (** Where a shadow goes on the ground, Mercator metres a pixel. *)
@@ -615,7 +624,10 @@ let use t part v =
     (fun l -> gl##uniform2f l (Js.float (v.w /. 2.)) (Js.float (v.h /. 2.)))
     p.half_viewport;
   let grown = grown ~zoom in
+  Perspective.set gl p.p v.tilt;
   let rate () =
+    if Option.is_some v.tilt then one "u_rate" (0.001 *. grown)
+    else
     one "u_rate"
       (grown *. v.px_per_metre
       *. Float.pow 2. (Float.min 0. (still_zoom -. zoom))

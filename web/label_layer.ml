@@ -8,8 +8,9 @@ module P = Label_place
 let max_classes = 512
 
 let vertex =
-  Printf.sprintf
-    {|#version 300 es
+  "#version 300 es\n" ^ Perspective.glsl
+  ^ Printf.sprintf
+    {|
 uniform vec2 u_centre;     // view centre - reference point, frame metres
 uniform float u_ppu;       // device pixels per metre
 uniform vec2 u_rot;        // cosine and sine of the bearing
@@ -44,9 +45,24 @@ void main() {
   vec2 p = (a_anchor - u_centre) * u_ppu;
   // The texts are laid out for the bearing; only the anchors turn.
   p = vec2(p.x * u_rot.x - p.y * u_rot.y, -(p.x * u_rot.y + p.y * u_rot.x));
+  if (u_tilted == 1) {
+    vec2 flip = vec2(1.0, -1.0);
+    vec2 at = p * flip / u_half;
+    // Along a line, the text lies on the ground; else it stands.
+    vec4 c = tilted(a_misc.w > 0.5 ? at : at + a_offset * flip / u_half, 0.0);
+    if (c.w <= 0.0 || hidden(at)) { alpha = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }
+    else {
+      if (a_misc.w > 0.5) {
+        vec2 q = floor(c.xy / c.w * u_half + 0.5) + a_offset * flip;
+        c.xy = q / u_half * c.w;
+      }
+      gl_Position = vec4(c.xy, 0.0, c.w);
+    }
+  } else {
   if (a_misc.w > 0.5) p = floor(p + u_half + 0.5) - u_half;
   p += a_offset;
   gl_Position = vec4(p.x / u_half.x, -p.y / u_half.y, 0.0, 1.0);
+  }
   v_uv = a_uv / u_atlas;
   int cls = clamp(int(a_misc.x + 0.5), 0, %d);
   v_fill = u_fill[cls];
@@ -292,6 +308,10 @@ type t = {
   mutable reset_in_box : bool;
       (** Texts near the view left for the next frames. *)
   mutable layout_bearing : float;
+  mutable tilt_x : float;
+  mutable tilt_y : float;
+  mutable tilt_pitch : float;
+  mutable tilt_at : float;  (** The view tilted they were laid out for. *)
   mutable layout_zoom : float;
   mutable dirty : bool;
   mutable pending : bool;  (** The view's step is not shown yet. *)
@@ -542,6 +562,10 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     raster_pending = false;
     reset_in_box = false;
     layout_bearing = 0.;
+    tilt_x = 0.;
+    tilt_y = 0.;
+    tilt_pitch = 0.;
+    tilt_at = 0.;
     layout_zoom = nan;
     dirty = false;
     pending = false;
@@ -2037,13 +2061,21 @@ let declutter t (cam : Camera.t) ~below entries =
       List.iter
         (fun (it, _, _, strips) ->
           if it.dir >. 0. && it.rank >= 0 then
-            if not (Float.is_nan it.hid) then incr hidden
+            if (not (Float.is_nan it.hid)) && not (Camera.tilted cam) then
+              incr hidden
             else if collides it strips then begin
               (* Hide immediately rather than fading over 150 ms while converging. *)
-              it.hid <- hidden_now;
+              if not (Camera.tilted cam) then it.hid <- hidden_now
+              else if Float.is_nan it.hid then it.hid <- time;
               incr hidden
             end
-            else item_boxes cam ~pad:1. it strips add
+            else begin
+              if not (Float.is_nan it.hid) then begin
+                it.hid <- Float.nan;
+                it.t0 <- time
+              end;
+              item_boxes cam ~pad:1. it strips add
+            end
           else if it.dir <. 0. then
             if not (Float.is_nan it.hid) then ()
             else if collides it strips then begin
@@ -2091,7 +2123,11 @@ let layout t (cam : Camera.t) =
       t.step
   end;
   let time = t0 -. t.base in
-  let below = is_below t cam || is_turned t cam in
+  let below = is_below t cam || is_turned t cam || Camera.tilted cam in
+  t.tilt_x <- cam.cx;
+  t.tilt_y <- cam.cy;
+  t.tilt_pitch <- cam.pitch;
+  t.tilt_at <- t0;
   let ppu = Camera.pixels_per_unit cam and dpr = cam.dpr in
   t.ref_x <- cam.cx;
   t.ref_y <- cam.cy;
@@ -2120,6 +2156,7 @@ let layout t (cam : Camera.t) =
           end;
           let already_hidden =
             below
+            && (not (Camera.tilted cam))
             && (not (Float.is_nan it.hid))
             && time -. it.hid >=. fade_out_ms
           in
@@ -2326,6 +2363,9 @@ let layout t (cam : Camera.t) =
    rescale via uniform [u_ppu] alone. *)
 let needs_layout t (cam : Camera.t) =
   t.dirty
+  || Camera.tilted cam
+     && (cam.cx <>. t.tilt_x || cam.cy <>. t.tilt_y || cam.pitch <>. t.tilt_pitch)
+     && now () -. t.tilt_at >. 120.
   || cam.bearing <>. t.layout_bearing
   || cam.zoom <>. t.layout_zoom
      && (t.has_lines || t.hidden > 0 || is_below t cam)
@@ -2344,7 +2384,7 @@ let contour_gaps t (cam : Camera.t) =
     t.gaps
   end
 
-let draw t (cam : Camera.t) =
+let draw ?tilt t (cam : Camera.t) =
   let t_start = now () in
   t.draw_ms <- 0.;
   if not t.enabled then 0
@@ -2358,6 +2398,7 @@ let draw t (cam : Camera.t) =
       if w <=. 0. || h <=. 0. then 0
       else begin
         gl##useProgram t.program;
+        Perspective.set gl t.program tilt;
         gl##bindVertexArray t.vao;
         Text_atlas.flush t.atlas;
         gl##activeTexture gl##._TEXTURE0;

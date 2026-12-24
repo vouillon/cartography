@@ -42,6 +42,8 @@ let turning m =
   match m.glide with Some g -> g.from_bearing <>. g.to_bearing | None -> false
 
 let flinging m = Option.is_some m.fling
+let easing m = Option.is_some m.ease
+let gliding m = Option.is_some m.glide
 
 let apply_ease m e z =
   Camera.zoom_to m.cam ~centre:e.centre ~anchor:e.anchor e.screen z

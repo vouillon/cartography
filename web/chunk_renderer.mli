@@ -202,9 +202,17 @@ val set_routes : t -> Map_format.Map_theme.routes -> unit
 val background : t -> Map_format.Map_pack.colour
 (** Current themed background colour. *)
 
+type stage =
+  | All
+  | Ground  (** Without the buildings raised: a picture of the ground. *)
+  | Raised of Perspective.t
+      (** Only them, over what is there; the camera is of the view from above
+          that the perspective places. *)
+
 val draw :
   ?labels:(unit -> int) ->
   ?relief:Relief.t ->
+  ?stage:stage ->
   t ->
   Camera.t ->
   chunk list list ->

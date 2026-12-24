@@ -22,6 +22,13 @@ type t = {
   mutable label_bearing : float;
       (** The bearing the labels are placed for: that of the view, but while it
           turns, when they only follow it ({!Label_layer}). *)
+  mutable pitch : float;
+      (** Degrees from the vertical; 0: seen from above. {!set_pitch}. *)
+  mutable tcos : float;
+  mutable tsin : float;  (** Of the pitch. *)
+  mutable ground : float -> float -> float;
+      (** The ground at a point of the frame above that at the centre, Mercator
+          metres; only when tilted. *)
 }
 
 val create : unit -> t
@@ -33,6 +40,20 @@ val pixels_per_unit : t -> float
 
 val set_bearing : t -> float -> unit
 (** About the centre of the view. *)
+
+val max_pitch : float
+val set_pitch : t -> float -> unit
+val tilted : t -> bool
+
+val eye_distance : t -> float
+(** From the centre of the view, CSS pixels. *)
+
+val drag : t -> float * float -> float * float -> unit
+(** What was under the first position is then under the second. *)
+
+val on_plane : t -> float -> float * float -> float * float
+(** The point of the frame seen at a position of the screen, were the ground
+    flat, so many CSS pixels above the centre. *)
 
 val difference : float -> float -> float
 (** [difference a b]: from bearing [a] to [b] the shortest way, in

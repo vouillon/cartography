@@ -32,6 +32,12 @@ val wheel_notch : t -> time:float -> float * float -> float -> unit
     the ease's target (from the current zoom when none is in progress), anchored
     at what is under [p] now. Stops a fling. *)
 
+val easing : t -> bool
+(** A wheel ease is in progress. *)
+
+val gliding : t -> bool
+(** {!move_to} is in progress. *)
+
 val turning : t -> bool
 (** {!move_to} is changing the bearing. *)
 

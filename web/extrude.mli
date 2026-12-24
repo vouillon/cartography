@@ -49,6 +49,7 @@ type view = {
   w : float;
   h : float;
   px_per_metre : float;
+  tilt : Perspective.t option;
   dark : bool;
   towards : float * float;
       (** Where a shadow goes on the ground, Mercator metres a pixel. *)

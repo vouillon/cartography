@@ -2074,7 +2074,10 @@ let terrain_strength stops zoom =
   let t = z -. float i in
   stops.(i) +. ((stops.(i + 1) -. stops.(i)) *. t *. t *. (3. -. (2. *. t)))
 
-let draw ?labels ?relief t (cam : Camera.t) passes =
+type stage = All | Ground | Raised of Perspective.t
+
+let draw ?labels ?relief ?(stage = All) t (cam : Camera.t) passes =
+  let raised_only = match stage with Raised _ -> true | _ -> false in
   let gl = t.gl and m = t.manifest in
   let bw = gl##.drawingBufferWidth and bh = gl##.drawingBufferHeight in
   let w = float bw and h = float bh in
@@ -2082,7 +2085,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   let r, g, b, a = Line_program.premultiplied m.background in
   gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
   if t.depth then gl##clearDepth (Js.float 1.);
-  gl##clear gl##._COLOR_BUFFER_BIT_;
+  if not raised_only then gl##clear gl##._COLOR_BUFFER_BIT_;
   let ppu = Camera.pixels_per_unit cam *. cam.dpr in
   let set_scale loc =
     Gl.turned_scale gl loc ~cos:cam.cos ~sin:cam.sin
@@ -2125,16 +2128,17 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       let zoom = cam.zoom -. Float.log2 rise and ppu = ppu /. rise in
       let z0 = Float.floor zoom in
       let blend = zoom -. z0 in
+      let shown = if raised_only then 0. else 1. in
       let ppu0 = Mercator.pixels_per_unit ~zoom:z0 *. 0.32 in
       let ppu1 = ppu0 *. 2. in
       let gx0 = reduce (cam.cx *. ppu0)
       and gy0 = reduce (cam.cy *. ppu0)
       and ik0 = ppu0 /. ppu
-      and w0 = 1. -. blend
+      and w0 = shown *. (1. -. blend)
       and gx1 = reduce (cam.cx *. ppu1)
       and gy1 = reduce (cam.cy *. ppu1)
       and ik1 = ppu1 /. ppu
-      and w1 = blend in
+      and w1 = shown *. blend in
       gl##uniform2f locs.g_terrain (Js.float cover) (Js.float stones);
       gl##uniform2f locs.g_vp (Js.float (w /. 2.)) (Js.float (h /. 2.));
       gl##uniform2f locs.g_rot (Js.float cam.cos) (Js.float cam.sin);
@@ -2144,6 +2148,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
         (Js.float w1)
   in
   (match t.bg_grain with
+  | _ when raised_only -> ()
   | None -> ()
   | Some bg ->
       gl##disable gl##._BLEND;
@@ -2390,7 +2395,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
      is drawn, not even the empty mask. *)
   let shore =
     match t.shore with
-    | Some sh when cam.zoom >. 7. ->
+    | Some sh when cam.zoom >. 7. && not raised_only ->
         let seen = ref false in
         List.iter
           (fun chunks ->
@@ -3778,6 +3783,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     List.iter draw_chunks passes
   in
   (match relief with
+  | _ when raised_only -> ()
   | Some dem when Relief.ready dem ->
       (* Style: landcover at 10..18. Keep the sea (5) with water (20)
          above terrain. Composite once even with a fallback tier. *)
@@ -3838,6 +3844,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     end
   in
   let tc =
+    if raised_only then 0
+    else
     Tree_layer.draw t.trees cam ~theme:t.theme
       ~rows:
         (List.concat_map
@@ -3892,6 +3900,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           w;
           h;
           px_per_metre;
+          tilt = (match stage with Raised p -> Some p | _ -> None);
           dark;
           towards =
             (* Away from the light, that comes from the top left. *)
@@ -3959,7 +3968,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       gl##bindVertexArray t.vao;
       gl##activeTexture gl##._TEXTURE0;
       gl##disable gl##._DEPTH_TEST_;
-      if t.shadows && (part 'a' || part 'c') then begin
+      if (not raised_only) && t.shadows && (part 'a' || part 'c') then begin
         Extrude.draw_shade ex ~w:bw ~h:bh ~blend_max:t.blend_max ~dark
           (fun () ->
             if part 'a' then outlines Contact;
@@ -3972,7 +3981,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       gl##enable gl##._DEPTH_TEST_;
       gl##depthMask Js._true;
       gl##depthFunc gl##._LESS;
-      gl##clear gl##._DEPTH_BUFFER_BIT_;
+      if stage == All then gl##clear gl##._DEPTH_BUFFER_BIT_;
+      if stage != Ground then begin
       roofs ();
       outlines Walls;
       roofs ~part:Slopes ();
@@ -3980,7 +3990,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       gl##depthMask Js._false;
       (* The sunlit edge of the roofs, as that of the flat ones: what the same roofs
          moved away from the light do not cover. *)
-      if part 'r' && cam.zoom >=. 16.2 then begin
+      if stage == All && part 'r' && cam.zoom >=. 16.2 then begin
         let bf = Float.min 1. ((cam.zoom -. 16.2) /. 0.8) in
         let b = 1.6 *. cam.dpr /. ppu in
         let dx, dy = on_ground (0.85 *. b) b in
@@ -4005,7 +4015,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
         gl##disable gl##._STENCIL_TEST_;
         gl##depthFunc gl##._LESS
       end;
-      if part 'e' then outlines Edges;
+      if part 'e' then outlines Edges
+      end;
       gl##depthMask Js._true;
       gl##disable gl##._DEPTH_TEST_;
       current := `None
@@ -4020,7 +4031,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                add ~index:c.index ~origin_x:c.origin_x ~origin_y:c.origin_y
                  c.roads))
         passes);
-  let oc, os = Overlay.draw t.overlays t.line cam ~ppu ~w ~h in
+  let oc, os =
+    if raised_only then (0, 0)
+    else Overlay.draw t.overlays t.line cam ~ppu ~w ~h
+  in
   gl##bindVertexArray_ Js.null;
   (* getError waits for the GPU process: a stall of 1 to 5 ms per frame when it is busy
      (measured on the zoom benchmark, more while label images are uploaded). Checked

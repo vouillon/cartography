@@ -30,6 +30,13 @@ type scene =
   | Pack of Renderer.t * Map_pack.t
   | Chunked of Chunk_renderer.t * Chunk_loader.t
 
+(* The map tilted ({!Terrain_view}): what it needs besides, made when first tilted. *)
+type tilt = {
+  view : Terrain_view.t;
+  afar_loader : Chunk_loader.t;
+  afar_relief : Relief.t;
+}
+
 type app = {
   canvas : Dom_html.canvasElement Js.t;
   cam : Camera.t;
@@ -91,6 +98,14 @@ type app = {
   mutable update_pin : unit -> unit;
   mutable update_compass : unit -> unit;
   mutable turning : bool;  (** By a gesture in progress. *)
+  mutable pitch : float;  (** Wanted; the camera's follows. *)
+  mutable base : float;
+      (** The height of the centre of the view tilted, metres; nan: that of the
+          ground there. *)
+  mutable tilting : bool;  (** The camera's still moves. *)
+  mutable tilt : tilt option;
+  mutable make_tilt : unit -> tilt option;
+  mutable update_tilt : unit -> unit;
   mutable update_profile : unit -> unit;
   mutable track : Track.t option;
   mutable transit : Transit_layer.t option;
@@ -187,13 +202,152 @@ let sync_label_bearing app =
     || Float.abs (Camera.difference cam.label_bearing cam.bearing) >. 35.
   then cam.label_bearing <- cam.bearing
 
+(* The ground around the centre, and no hill between the eye and it. *)
+let set_ground app tilt =
+  let cam = app.cam in
+  let at fx fy = Relief.elevation_at tilt.afar_relief app.frame ~fx ~fy in
+  if (not (Camera.tilted cam)) || Motion.gliding app.motion then
+    app.base <- Float.nan;
+  if Float.is_nan app.base then
+    Option.iter (fun h -> app.base <- h) (at cam.cx cam.cy);
+  let k = Tree_layer.ground app.frame cam.cy in
+  let around h0 =
+    cam.ground <-
+      (fun x y ->
+        match at x y with Some h -> (h -. h0) *. k | None -> -.h0 *. k)
+  in
+  let base () = if Float.is_nan app.base then 0. else app.base in
+  around (base ());
+  let d = Camera.eye_distance cam in
+  (* The centre has left the ground as the map moved: it goes to the ground seen in the
+     middle of the screen, from the same eye. *)
+  if
+    Camera.tilted cam
+    && (not (Float.is_nan app.base))
+    && (not (Motion.easing app.motion))
+    && Float.abs (cam.ground cam.cx cam.cy *. Camera.pixels_per_unit cam) >. 0.5
+  then begin
+    let x, y = Camera.of_screen cam (cam.width /. 2., cam.height /. 2.) in
+    let up = cam.ground x y in
+    let d' = d -. (up *. Camera.pixels_per_unit cam /. cam.tcos) in
+    let zoom = cam.zoom +. Float.log2 (d /. Float.max (0.05 *. d) d') in
+    if zoom >. Camera.min_zoom && zoom <. Camera.max_zoom then begin
+      cam.cx <- x;
+      cam.cy <- y;
+      cam.zoom <- zoom;
+      app.base <- app.base +. (up /. k);
+      around app.base
+    end
+  end;
+  let h0 = base () in
+  let s = Camera.pixels_per_unit cam in
+  let free pitch =
+    let a = pitch *. Float.pi /. 180. in
+    List.for_all
+      (fun t ->
+        let x, y = Camera.unturn cam 0. (-.t *. d *. Float.sin a /. s) in
+        (cam.ground (cam.cx +. x) (cam.cy +. y) *. s) +. (0.3 *. t *. d)
+        <. t *. d *. Float.cos a)
+      [ 0.3; 0.45; 0.6; 0.8; 1. ]
+  in
+  let rec allowed p = if p <=. 10. || free p then p else allowed (p -. 2.) in
+  let target = allowed app.pitch in
+  let step = target -. cam.pitch in
+  let moving = Float.abs step >. 0.3 in
+  Camera.set_pitch cam (if moving then cam.pitch +. (0.18 *. step) else target);
+  (h0, moving)
+
+let wide_camera app =
+  if Camera.tilted app.cam then (Terrain_view.views app.cam).middle else app.cam
+
+let draw_tilted app tilt r l =
+  let cam = app.cam in
+  let h0, moving = set_ground app tilt in
+  let v = Terrain_view.views cam in
+  let relief = if app.relief_enabled then app.relief else None in
+  Chunk_loader.update l v.middle;
+  Chunk_loader.update tilt.afar_loader v.afar;
+  Option.iter
+    (fun d ->
+      Relief.update d app.frame v.middle;
+      Relief.set_gaps d [])
+    relief;
+  Relief.update tilt.afar_relief app.frame v.afar;
+  Option.iter
+    (fun ll ->
+      Label_layer.update ll cam (Chunk_loader.labels l);
+      let version, trees = Label_layer.trees ll in
+      Tree_layer.set_trees (Chunk_renderer.trees r) ~version trees;
+      Label_layer.set_contours ll cam ~step:0 (Some []))
+    app.labels;
+  Terrain_view.draw_heights tilt.view (fun () ->
+      Relief.draw_heights tilt.afar_relief app.frame v.afar ~h0);
+  let picture i cam relief loader =
+    let s =
+      Chunk_renderer.draw ?relief ~stage:Ground r cam (Chunk_loader.passes loader)
+    in
+    Terrain_view.take tilt.view i;
+    s
+  in
+  let add (a : Renderer.stats) (b : Renderer.stats) : Renderer.stats =
+    {
+      draw_calls = a.draw_calls + b.draw_calls;
+      triangles = a.triangles + b.triangles;
+      segments = a.segments + b.segments;
+    }
+  in
+  let afar =
+    picture 2 v.afar
+      (if app.relief_enabled then Some tilt.afar_relief else None)
+      tilt.afar_loader
+  in
+  let middle = picture 1 v.middle relief l in
+  let near = picture 0 v.near relief l in
+  let px_per_metre =
+    Tree_layer.ground app.frame cam.cy *. Camera.pixels_per_unit cam
+  in
+  let place = Terrain_view.perspective tilt.view cam v ~px_per_metre in
+  let haze =
+    match app.theme with
+    | Map_theme.Dark -> (0.09, 0.11, 0.15)
+    | _ -> (0.80, 0.87, 0.93)
+  in
+  Terrain_view.draw tilt.view cam v (place v.afar_box) ~haze;
+  let raised =
+    Chunk_renderer.draw
+      ~stage:(Raised (place v.middle_box))
+      r v.middle (Chunk_loader.passes l)
+  in
+  let n =
+    match app.labels with
+    | None -> 0
+    | Some ll ->
+        app.gl##disable app.gl##._DEPTH_TEST_;
+        Label_layer.draw
+          ~tilt:(place (cam.width /. 2., cam.height /. 2., 0.))
+          ll cam
+  in
+  let s = add (add afar middle) (add near raised) in
+  ({ s with draw_calls = s.draw_calls + n + 1 }, moving)
+
 let draw_scene app =
   sync_label_bearing app;
+  if app.pitch >. 0. && Option.is_none app.tilt then begin
+    app.tilt <- app.make_tilt ();
+    if Option.is_none app.tilt then app.pitch <- 0.
+  end;
   match app.scene with
+  | Chunked (r, l)
+    when (app.pitch >. 0. || Camera.tilted app.cam) && Option.is_some app.tilt
+    ->
+      let s, moving = draw_tilted app (Option.get app.tilt) r l in
+      app.tilting <- moving;
+      s
   | Pack (r, _) -> Renderer.draw r app.cam
   | Chunked (r, l) ->
       Chunk_loader.update l app.cam;
       let active_relief = if app.relief_enabled then app.relief else None in
+      app.tilting <- false;
       Option.iter (fun d -> Relief.update d app.frame app.cam) active_relief;
       let labels =
         Option.map
@@ -238,6 +392,7 @@ let rec render app =
     app.update_offline_cta ();
     app.update_pin ();
     app.update_compass ();
+    app.update_tilt ();
     app.update_profile ();
     Option.iter Track.update app.track;
     Option.iter Transit_layer.update app.transit;
@@ -260,7 +415,7 @@ let rec render app =
       end
     end;
     (* Label fades, or runnable time-sliced placement/raster work: another frame. *)
-    if label_anim then request app
+    if label_anim || app.tilting then request app
   end
 
 (* Redraws at the next animation frame, once, only when something changed; while
@@ -331,6 +486,9 @@ let install_input app =
   (* A drag of the right button, or with Ctrl: its pointer, its last abscissa, and
      whether the click it may be asks for the menu (what is there). *)
   and turn_drag : (int * float * bool ref) option ref = ref None
+  and turn_y = ref 0.
+  (* Two fingers side by side that move up or down together tilt the map. *)
+  and tilting = ref `No
   and turn_end = ref neg_infinity
   (* A mouse press on the route, on this leg: a drag adds a stop there. *)
   and on_leg = ref None
@@ -365,11 +523,16 @@ let install_input app =
   (* The samples restart whenever the number of pointers changes. *)
   let restart t =
     Inertia.Velocity.clear samples;
+    tilting := `No;
     match Int_tbl.fold (fun _ p acc -> p :: acc) pointers [] with
     | [ (x, y) ] -> Inertia.Velocity.add samples ~time:t x y 0.
     | [ (x0, y0); (x1, y1) ] ->
         pinch_pan := (0., 0., 0.);
         pinch_centre := ((x0 +. x1) /. 2., (y0 +. y1) /. 2.);
+        if Float.abs (y1 -. y0) <. 0.5 *. Float.abs (x1 -. x0) then
+          tilting :=
+            `Maybe
+              ((y0 +. y1) /. 2., Float.hypot (x1 -. x0) (y1 -. y0), Float.abs (y1 -. y0));
         Inertia.Velocity.add samples ~time:t 0. 0. 0.
     | _ -> ()
   in
@@ -392,6 +555,7 @@ let install_input app =
         long_pressed := false;
         on_marker := false;
         turn_drag := Some (e##.pointerId, fst p, ref secondary);
+        turn_y := snd p;
         request app;
         Js._false
       end
@@ -476,6 +640,12 @@ let install_input app =
               Camera.set_bearing app.cam
                 (app.cam.bearing +. ((x -. x0) *. degrees_per_px));
               turn_drag := Some (id, x, menu);
+              app.pitch <-
+                Float.max 0.
+                  (Float.min Camera.max_pitch
+                     (app.pitch -. ((y -. !turn_y) *. 0.35)));
+              if app.pitch <. 3. && y >. !turn_y then app.pitch <- 0.;
+              turn_y := y;
               request app
             end
         | _ -> ());
@@ -539,7 +709,7 @@ let install_input app =
                         end
                     | None ->
                         if !moved >. 4. then Location.on_user_pan app.location;
-                        Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
+                        Camera.drag app.cam (x0, y0) (x1, y1);
                         app.schedule_save ();
                         (* Every position the pointer went through since the last
                          event, with its time. *)
@@ -560,6 +730,26 @@ let install_input app =
                                   (Js.to_float c##.clientY -. top)
                                   0.)
                           done)
+                | [ (ox, oy) ]
+                  when (match !tilting with
+                       | `Yes -> true
+                       | `No -> false
+                       | `Maybe (sy, sd, turned) ->
+                           let my = (y1 +. oy) /. 2.
+                           and d = Float.hypot (x1 -. ox) (y1 -. oy) in
+                           if
+                             Float.abs (d -. sd) >. 24.
+                             || Float.abs (y1 -. oy)
+                                >. turned +. (0.35 *. Float.abs (x1 -. ox))
+                           then tilting := `No
+                           else if Float.abs (my -. sy) >. 14. then
+                             tilting := `Yes;
+                           (match !tilting with `Yes -> true | _ -> false)) ->
+                    app.pitch <-
+                      Float.max 0.
+                        (Float.min Camera.max_pitch
+                           (app.pitch -. ((y1 -. y0) *. 0.2)));
+                    if app.pitch <. 2. && y1 >. y0 then app.pitch <- 0.
                 | [ (ox, oy) ] ->
                     (* Two-finger pinch: the midpoint pans, the distance zooms. *)
                     Location.on_user_pan app.location;
@@ -1733,6 +1923,7 @@ let set_view ?bearing app ~lon ~lat ~zoom =
   if Float.is_finite lon && Float.is_finite lat && Float.is_finite zoom then begin
     Location.on_user_pan app.location;
     Motion.stop app.motion;
+    app.base <- Float.nan;
     let f = app.frame in
     app.cam.cx <- Mercator.x_of_lon lon -. f.origin_x;
     app.cam.cy <- Mercator.y_of_lat (clamp_lat lat) -. f.origin_y;
@@ -2020,6 +2211,14 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                     Js.float (Tree_layer.build_ms t);
                   |])))
   | Pack _ -> ());
+  set "setPitch"
+    (f
+       (Js.wrap_callback (fun pitch ->
+            app.pitch <-
+              Float.max 0. (Float.min Camera.max_pitch (Js.to_float pitch));
+            Camera.set_pitch app.cam app.pitch;
+            render app)));
+  set "pitch" (f (Js.wrap_callback (fun () -> Js.float app.cam.pitch)));
   set "bearing" (f (Js.wrap_callback (fun () -> Js.float app.cam.bearing)));
   set "setLocation"
     (f
@@ -2168,7 +2367,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
           [|
             f
               (Js.wrap_callback (fun () ->
-                   Chunk_loader.update l app.cam;
+                   Chunk_loader.update l (wide_camera app);
                    Option.iter
                      (fun ll ->
                        Label_layer.update ll app.cam (Chunk_loader.labels l))
@@ -2180,6 +2379,12 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                    Js.bool
                      (Option.fold ~none:true ~some:Relief.settled app.relief
                      && Chunk_loader.settled l
+                     && Option.fold ~none:true
+                          ~some:(fun t ->
+                            (not (Camera.tilted app.cam))
+                            || Chunk_loader.settled t.afar_loader
+                               && Relief.settled t.afar_relief)
+                          app.tilt
                      &&
                      match app.labels with
                      | Some ll -> Label_layer.settled ll app.cam
@@ -3447,6 +3652,32 @@ let install_controls app =
             svg##setAttribute (Js.string "style")
               (Js.string (Printf.sprintf "transform:rotate(%.1fdeg)" (-.b))))
       end);
+  (match app.scene with
+  | Pack _ -> ()
+  | Chunked _ when Option.is_none app.relief -> ()
+  | Chunked _ ->
+      let b = Dom_html.createButton document in
+      b##.id := Js.string "btn-tilt";
+      b##.className := Js.string "map-btn";
+      b##.style##.fontWeight := Js.string "600";
+      b##.style##.fontSize := Js.string "14px";
+      b##.textContent := Js.some (Js.string "3D");
+      b##.title := Js.string (Tr.s "3D view");
+      b##setAttribute (Js.string "aria-label") (Js.string (Tr.s "3D view"));
+      b##.onclick :=
+        Dom_html.handler (fun _ ->
+            app.pitch <- (if app.pitch >. 0. then 0. else 55.);
+            request app;
+            Js._false);
+      Dom.appendChild bar b;
+      let shown = ref false in
+      app.update_tilt <-
+        (fun () ->
+          let tilted = app.pitch >. 0. in
+          if not (Bool.equal !shown tilted) then begin
+            shown := tilted;
+            b##.textContent := Js.some (Js.string (if tilted then "2D" else "3D"))
+          end));
   let zin = Dom_html.createButton document in
   zin##.id := Js.string "btn-zoom-in";
   zin##.textContent := Js.some (Js.string "+");
@@ -3957,6 +4188,12 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       route_sync = ignore;
       update_scale = (fun () -> ());
       update_compass = ignore;
+      pitch = 0.;
+      base = Float.nan;
+      tilting = false;
+      tilt = None;
+      make_tilt = (fun () -> None);
+      update_tilt = ignore;
       turning = false;
       schedule_save = (fun () -> ());
       inspect_at = (fun _ -> false);
@@ -4507,6 +4744,29 @@ let start_map hud url buf ~fetch_ms ~routing =
         Option.iter Decode_worker.discard_prestarted pre;
         None
   in
+  let afar_loader () =
+    let pages =
+      Map_pages.create ?store:!Offline.store m
+        ~url:(Filename.concat (Filename.dirname url) m.paging.index)
+    in
+    let decode_worker =
+      match (Chunk_renderer.wasm renderer, !tricodec, m.chunk_format) with
+      | Some _, Some (_, wasm_module), 3 ->
+          let buckets, dashed, has_offset, smoothing =
+            Chunk_renderer.masks renderer
+          in
+          let make_store_port () = Option.bind !Offline.store Store.port in
+          Decode_worker.create ~count:1 ~make_store_port ~wasm_module ~buckets
+            ~dashed ~has_offset ~smoothing ()
+      | _ -> None
+    in
+    let l =
+      Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages ?limit
+        ?budget ~check ?max_length renderer m ~data_url ~on_change
+    in
+    Chunk_loader.set_labels l false;
+    l
+  in
   let loader =
     Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages ?limit
       ?budget ~check ?max_length renderer m ~data_url ~on_change
@@ -4646,6 +4906,24 @@ let start_map hud url buf ~fetch_ms ~routing =
       ~zero_copy ~routing
   in
   app := Some a;
+  a.make_tilt <-
+    (fun () ->
+      match (relief, dem_urls) with
+      | None, _ | _, [] -> None
+      | Some _, urls ->
+          Option.map
+            (fun view ->
+              {
+                view;
+                afar_loader = afar_loader ();
+                afar_relief =
+                  Relief.create gl ~labels:false ~store:!Offline.store ~urls
+                    ~capacity:96 ~on_change;
+              })
+            (Terrain_view.create gl));
+  (match Option.bind (param "pitch") float_of_string_opt with
+  | Some p when p >. 0. -> a.pitch <- Float.min Camera.max_pitch p
+  | _ -> ());
   install_context_loss a;
   (* M8: the manifest's chunks for the offline store, named regions CTA and drawer. *)
   Offline.register_map ~url pages;
