@@ -335,6 +335,7 @@ let install_input app =
   (* A mouse press on the route, on this leg: a drag adds a stop there. *)
   and on_leg = ref None
   and wheel = Inertia.Wheel.classifier () in
+  let long_press_ms = 500. in
   let long_press_timer : Dom_html.timeout_id option ref = ref None in
   let long_pressed = ref false in
   let cancel_long_press () =
@@ -345,6 +346,18 @@ let install_input app =
     | None -> ()
   in
   let time (e : #Dom_html.event Js.t) = Js.to_float e##.timeStamp in
+  (* The time of the press that the timer took for a long one. On a busy page, the timer
+     may run before the moves and the release made in time, which still wait: by their
+     own times, it was no long press. *)
+  let long_press = ref None in
+  let undo_long_press e =
+    match !long_press with
+    | Some t when time e -. t <. long_press_ms ->
+        long_press := None;
+        long_pressed := false;
+        app.close_inspect ()
+    | _ -> ()
+  in
   let on typ f =
     ignore (Dom_html.addEventListener canvas typ (Dom_html.handler f) Js._false)
   in
@@ -394,6 +407,7 @@ let install_input app =
           moved := 0.;
           stopped := was_moving;
           long_pressed := false;
+          long_press := None;
           pinch_end := None;
           cancel_long_press ();
           (* Touch double-tap-and-drag one-handed zoom. *)
@@ -426,7 +440,8 @@ let install_input app =
           && Int_tbl.length pointers = 0
           && Option.is_none !dragging && Option.is_none !one_hand
           && not was_moving
-        then
+        then begin
+          let pressed = time e in
           long_press_timer :=
             Some
               (Dom_html.window##setTimeout
@@ -434,14 +449,20 @@ let install_input app =
                       long_press_timer := None;
                       if !moved <=. 12. && Int_tbl.length pointers = 1 then begin
                         long_pressed := true;
+                        long_press := Some pressed;
                         if not (app.inspect_at p) then app.inspect_point p
                       end))
-                 (Js.float 500.));
+                 (Js.float long_press_ms))
+        end;
         Int_tbl.replace pointers e##.pointerId p;
         restart (time e);
         Js._false
       end);
   on Dom_html.Event.pointermove (fun e ->
+      (if !long_pressed && Int_tbl.mem pointers e##.pointerId then
+         let x, y = position app e in
+         if Float.hypot (x -. fst !down_at) (y -. snd !down_at) >. 12. then
+           undo_long_press e);
       if !long_pressed then Js._false
       else if Option.is_some !turn_drag then begin
         (match !turn_drag with
@@ -693,6 +714,7 @@ let install_input app =
   in
   on Dom_html.Event.pointerup (fun e ->
       cancel_long_press ();
+      if Int_tbl.mem pointers e##.pointerId then undo_long_press e;
       if end_turn ~cancel:false e then Js._false else release ~cancel:false e);
   on Dom_html.Event.pointercancel (fun e ->
       cancel_long_press ();

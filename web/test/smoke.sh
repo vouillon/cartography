@@ -182,8 +182,9 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     for sfx, extra in [('', '&labelworker=0'), ('-worker', ''), ('-worker-nohide', '&labelhide=0')]:
         shots.append({'name': f'luxembourg-m9-zoomout{sfx}', 'query': f'{lux}&view=6.1290,49.6105,16.6{extra}',
                       'width': 800, 'height': 600, 'evals': [zoomout]})
-    for z in ['14.02', '14.6']:
-        shots.append({'name': f'luxembourg-m9-buildings-{z}', 'query': f'{lux}&view=6.1300,49.6116,{z}', 'width': 800,
+    # At 14.02 without the casings of the roads: their antialiased edges take that colour.
+    for z, extra in [('14.02', '&casing=0'), ('14.6', '')]:
+        shots.append({'name': f'luxembourg-m9-buildings-{z}', 'query': f'{lux}&view=6.1300,49.6116,{z}{extra}', 'width': 800,
                       'height': 600, 'evals': [colour_count(0xd9d0c9, 1)]})
     # The buildings with their height, then flat, then with it again, by the switch of the
     # Layers menu: [pixels changed by the switch, pixels changed once it is back].

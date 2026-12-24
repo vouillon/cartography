@@ -149,6 +149,11 @@ export async function stop(browser) {
   rmSync(browser.profile, { recursive: true, force: true });
 }
 
+// The files a map can do without, which the page looks for: a 404 for them is no error.
+// (Without a cell pack, NAME.rcells, it takes NAME.routing; a pack named in the URL must
+// load, or the page is not ready.)
+export const optional = (e) => /404 .*\.((regions|places|transit)\.json|rcells|routing)$/.test(e.trim());
+
 // Opens a page in a new target and waits for window.__map.ready (or failed):
 // { targetId, sessionId, state, errors, load_ms, detach }. With emulate: false (an
 // attached phone), the page keeps the device's own viewport and pixel ratio.
@@ -161,7 +166,10 @@ export async function openPage(cdp, url, { width, height, dpr = 1, timeout_ms = 
     if (msg.method === 'Runtime.consoleAPICalled' && (msg.params.type === 'error' || msg.params.type === 'assert'))
       errors.push(msg.params.args.map((a) => a.value ?? a.description).join(' '));
     if (msg.method === 'Runtime.exceptionThrown') errors.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
-    if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') errors.push(`${msg.params.entry.text} ${msg.params.entry.url || ''}`);
+    if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') {
+      const e = `${msg.params.entry.text} ${msg.params.entry.url || ''}`;
+      if (!optional(e)) errors.push(e);
+    }
   };
   cdp.listeners.push(listener);
   for (const d of ['Runtime', 'Log', 'Page']) await cdp.send(`${d}.enable`, {}, sessionId);

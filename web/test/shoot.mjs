@@ -28,7 +28,9 @@ async function interact(cdp, session) {
   const L = await evaluate(cdp, session, '__map.unproject(300, 200)');
   const proj = () => evaluate(cdp, session, `__map.project(${L[0]}, ${L[1]})`);
   const still = async () => {
-    for (let i = 0; i < 100 && (await evaluate(cdp, session, '__map.moving ? __map.moving() : false')); i++) await sleep(20);
+    // An ease takes seconds with the long frames of software GL on a busy machine.
+    const t0 = Date.now();
+    while (Date.now() - t0 < 30000 && (await evaluate(cdp, session, '__map.moving ? __map.moving() : false'))) await sleep(20);
   };
   const z0 = (await evaluate(cdp, session, '__map.stats()')).zoom;
   await mouse('mousePressed', 300, 200, { clickCount: 1, buttons: 1 });

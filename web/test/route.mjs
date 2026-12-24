@@ -36,8 +36,6 @@ import { loadavg as osLoad } from 'node:os';
 import { join } from 'node:path';
 import { Cdp, evaluate, openPage, sleep, start, stop } from './cdp.mjs';
 
-// The files a map can do without: a 404 for them is no error.
-const required = (e) => !/404 .*\.(regions|places|transit)\.json/.test(e);
 const plan = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const ROUTE = [138, 43, 226]; // Route_ui.route_inline
 const failures = [];
@@ -247,7 +245,7 @@ async function region(cdp, r, target) {
       `CCH queries ${tm.queryUs.toFixed(1)} µs, unpack + polyline ${tm.unpackUs.toFixed(1)} µs, route ${tm.routeUs.toFixed(1)} µs; ` +
       `customise ${tm.customizeMs.map((m) => m.toFixed(1)).join(' / ')} ms (car / bicycle / foot / length, min of 5)`);
   }
-  const errors = page.errors.filter(required).concat(await evaluate(cdp, s, '__map.errors()'));
+  const errors = page.errors.concat(await evaluate(cdp, s, '__map.errors()'));
   if (errors.length) fail(`${r.name} ${target}: errors ${JSON.stringify(errors).slice(0, 500)}`);
   await page.detach();
 }
@@ -407,7 +405,7 @@ async function cellsRegion(cdp, r, target) {
     note(`  in-page timings (cells, all loaded): snap ${tm.snapUs.toFixed(1)} µs, CCH queries ${tm.queryUs.toFixed(1)} µs, unpack + polyline ${tm.unpackUs.toFixed(1)} µs ` +
       `(customisation: see the HUD figures above; here it is a no-op, every part being up to date)`);
   }
-  const errors = page.errors.filter(required).concat(await evaluate(cdp, s, '__map.errors()'));
+  const errors = page.errors.concat(await evaluate(cdp, s, '__map.errors()'));
   if (errors.length) fail(`${r.name} cells: errors ${JSON.stringify(errors).slice(0, 500)}`);
   await page.detach();
 }
@@ -440,7 +438,7 @@ async function cellsBytes(cdp, r) {
       st.cells.groups.forEach((x, i) => {
         if (i !== g && (x.skeleton || x.loaded)) fail(`${r.name} bytes ${profile} ${what}: group ${i} fetched`);
       });
-      const errors = page.errors.filter(required).concat(await evaluate(cdp, s, '__map.errors()'));
+      const errors = page.errors.concat(await evaluate(cdp, s, '__map.errors()'));
       if (errors.length) fail(`${r.name} cells bytes: errors ${JSON.stringify(errors).slice(0, 500)}`);
       await page.detach();
       return { g, cells: st.cells.groups[g].cells, start: st0.cells.fetched, startReq: st0.cells.fetches, bytes: st.cells.fetched - st0.cells.fetched,
