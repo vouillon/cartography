@@ -314,6 +314,7 @@ type layer = {
   states : status Int_tbl.t;
   wanted : unit Int_tbl.t;
   mutable pending : int;
+  mutable level : int;  (** Of the last view, before any limit. *)
   mutable reserve : Dem_stack.tile list;  (** Coarser ones, kept too. *)
   mutable visible : Dem_stack.tile list;
   mutable evictions : int;
@@ -423,6 +424,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     pending = 0;
     visible = [];
     reserve = [];
+    level = 0;
     evictions = 0;
     fallbacks = 0;
     cached = None;
@@ -514,7 +516,7 @@ let geometry (frame : Map_pack.frame) (cam : Camera.t) z =
 
 (* Choose a uniform zoom that fits the cache, even on a large display.
    A pack with no sufficiently coarse overview stays hidden at that scale. *)
-let visible l frame (cam : Camera.t) ~on_change =
+let visible l frame (cam : Camera.t) ~steady ~on_change =
   if cam.width <=. 0. || cam.height <=. 0. || cam.dpr <=. 0. then ([], true)
   else
     let lo, hi = Dem_stack.levels l.source in
@@ -544,7 +546,19 @@ let visible l frame (cam : Camera.t) ~on_change =
               done;
               (!pending, false)
     in
-    select (max lo (min hi (int_of_float cam.zoom)))
+    (* In a tilted view, the level stays for a zoom a little out of it: the zoom changes as
+       the view moves over the relief, that would change each time. *)
+    let z = int_of_float cam.zoom in
+    let z =
+      if
+        steady && l.level > 0
+        && cam.zoom >. float l.level -. 0.3
+        && cam.zoom <. float l.level +. 1.3
+      then l.level
+      else z
+    in
+    l.level <- z;
+    select (max lo (min hi z))
 
 let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
   let slot =
@@ -682,7 +696,7 @@ let update ?(reserve = false) t frame cam =
           t.on_change ()
         in
         let previous = l.visible in
-        let tiles, ready = visible l frame cam ~on_change:on_window in
+        let tiles, ready = visible l frame cam ~steady:reserve ~on_change:on_window in
         l.visible <- tiles;
         Int_tbl.clear l.wanted;
         iter_indices (fun i -> Int_tbl.replace l.wanted i ()) tiles;

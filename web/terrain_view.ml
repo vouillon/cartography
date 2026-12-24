@@ -25,6 +25,7 @@ type t = {
   height_views : Camera.t option array;
       (** North up; of the layers, of the pictures from the third. *)
   waiting : float array;  (** Since when each waits for its heights, or [nan]. *)
+  mutable cell : float;
   drawn_h0 : float array;  (** Of the heights, drawn with their picture. *)
   anisotropy : (int * float) option;
 }
@@ -167,7 +168,7 @@ let create (gl : Gl.ctx) =
                 8. ))
         in
         Some
-          { gl; program; vao; meshes; heights; heights_fbo; pictures = [||]; turn = 0; height_views = Array.make 3 None; drawn_h0 = Array.make 3 0.; waiting = Array.make 5 Float.nan; anisotropy }
+          { gl; program; vao; meshes; heights; heights_fbo; pictures = [||]; turn = 0; height_views = Array.make 3 None; cell = 0.; drawn_h0 = Array.make 3 0.; waiting = Array.make 5 Float.nan; anisotropy }
       with Failure e ->
         Gl.report e;
         None)
@@ -252,6 +253,13 @@ let affine (cam : Camera.t) (c : Camera.t) =
   ( ((x1 -. x0) /. 1000., (x2 -. x0) /. 1000., x0),
     ((y1 -. y0) /. 1000., (y2 -. y0) /. 1000., y0) )
 
+let ahead (cam : Camera.t) up =
+  let e, n = Camera.unturn cam 0. (up /. Camera.pixels_per_unit cam) in
+  (cam.cx +. e, cam.cy +. n)
+
+(* Where the middle of each layer of the heights is, screens before the centre. *)
+let heights_ahead = [| 0.9; 2.5; 10. |]
+
 (* The pictures that are there: the further ones wait for their heights. *)
 let shown (t : t) (v : views) =
   let n = min (Array.length v.pictures) (Array.length t.pictures) in
@@ -275,7 +283,20 @@ let perspective (t : t) (cam : Camera.t) (v : views) ~h0 ~px_per_metre
           | None -> v.pictures.(i + 2)
         in
         let mx, my = affine cam c in
-        ((of_box mx, of_box my), t.drawn_h0.(i) -. h0))
+        let bx, by = affine cam v.pictures.(i + 2) in
+        let middle =
+          let x, y = Camera.offset c (ahead cam (heights_ahead.(i) *. cam.height)) in
+          let at v =
+            0.5 +. Float.max (-0.04) (Float.min 0.04 (v /. float heights_size))
+          in
+          (at x, at y)
+        in
+        {
+          Perspective.map = (of_box mx, of_box my);
+          above = t.drawn_h0.(i) -. h0;
+          box = (of_box bx, of_box by);
+          middle;
+        })
   in
   Perspective.make cam ~half_width ~half_height ~y ~px_per_metre
     ~heights:t.heights ~layers
@@ -347,22 +368,22 @@ let take t i =
 (* The size of the cells of the first square and of the heights, Mercator metres: a power of
    2, so the same places as the view moves. The heights reach from under the eye to
    almost three screens away. *)
-let cell (cam : Camera.t) =
+let cell (t : t) (cam : Camera.t) =
   let px = Float.hypot (1.4 *. cam.width) (1.9 *. cam.height) in
   let least =
     2. *. px /. float (heights_size - 32) /. Camera.pixels_per_unit cam
   in
-  Float.pow 2. (Float.ceil (Float.log2 least))
-
-let ahead (cam : Camera.t) up =
-  let e, n = Camera.unturn cam 0. (up /. Camera.pixels_per_unit cam) in
-  (cam.cx +. e, cam.cy +. n)
+  (* The same for some zoom around: over a relief the zoom changes a little as the view
+     moves, and the ridges would go up and down with the size. *)
+  if not (t.cell >=. least && t.cell <=. 2.7 *. least) then
+    t.cell <- Float.pow 2. (Float.ceil (Float.log2 (1.15 *. least)));
+  t.cell
 
 let snap x step = step *. Float.round (x /. step)
 
-let heights_from_above (cam : Camera.t) layer =
-  let size = cell cam *. Float.pow 4. (float layer) in
-  let x, y = ahead cam ([| 0.9; 2.5; 10. |].(layer) *. cam.height) in
+let heights_from_above t (cam : Camera.t) layer =
+  let size = cell t cam *. Float.pow 4. (float layer) in
+  let x, y = ahead cam (heights_ahead.(layer) *. cam.height) in
   let c =
     {
       cam with
@@ -430,7 +451,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ready ~heights ~pi
   let draw i =
     if i >= 2 then begin
       let layer = i - 2 in
-      let above = heights_from_above cam layer in
+      let above = heights_from_above t cam layer in
       draw_heights t layer ~h0 (fun () -> heights i above);
       t.height_views.(layer) <- Some above;
       t.drawn_h0.(layer) <- h0
@@ -503,7 +524,7 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~px_per_metre ~haze:(r, g, b)
   gl##uniform2f (u "u_rot") (Js.float cam.cos) (Js.float cam.sin);
   let scale = Camera.pixels_per_unit cam in
   let mx, my = ahead cam (0.3 *. cam.height) in
-  let first = cell cam in
+  let first = cell t cam in
   let centre k =
     let step = 2. *. first *. Float.pow 2. (float k) in
     (step *. Float.floor (mx /. step), step *. Float.floor (my /. step))

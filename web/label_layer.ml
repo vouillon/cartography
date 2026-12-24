@@ -1144,6 +1144,11 @@ let apply_step t (cam : Camera.t) ~key ~k ~bearing ~cand ~reach
           Item_tbl.remove old it;
           kept.(i) <- true;
           if Float.is_nan prev.(i).hid then it.t0 <- prev.(i).t0
+          else if Camera.tilted cam then begin
+            (* Hidden for want of room: not shown for a moment by each placement. *)
+            it.hid <- prev.(i).hid;
+            it.t0 <- prev.(i).t0
+          end
           else if below_new then
             (* Still zoomed out below the arriving step: keep hidden so an
                intermediate step never flashes occluded labels back in. *)
@@ -2063,7 +2068,7 @@ let declutter t (cam : Camera.t) ~below entries =
            back later, with room around it, and one shown may come closer. *)
         let more =
           if not (Camera.tilted cam) then 0.
-          else if Float.is_nan it.hid then -3.
+          else if Float.is_nan it.hid then if time -. it.t0 <. 1. then 4. else -3.
           else 14.
         in
         let shown = Float.is_nan it.hid in
@@ -2087,7 +2092,11 @@ let declutter t (cam : Camera.t) ~below entries =
             else if collides it strips then begin
               (* Hide immediately rather than fading over 150 ms while converging. *)
               if not (Camera.tilted cam) then it.hid <- hidden_now
-              else if Float.is_nan it.hid then it.hid <- time;
+              else if Float.is_nan it.hid then begin
+                (* It fades out from what it was, nothing for a new one. *)
+                let seen = Float.min 1. ((time -. it.t0) /. fade_in_ms) in
+                it.hid <- time -. (fade_out_ms *. (1. -. Float.max 0. seen))
+              end;
               incr hidden
             end
             else begin

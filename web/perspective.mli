@@ -2,14 +2,21 @@ open Js_of_ocaml
 
 (** The view tilted, for the shaders that place things from above ({!Terrain_view}). *)
 
+type layer = {
+  map : (float * float * float) * (float * float * float);
+      (** From [(x, y, 1)] in the clip space of the view from above to the texture. *)
+  above : float;  (** To add to the heights read. *)
+  box : (float * float * float) * (float * float * float);
+      (** Likewise, to the part of the ground it is there for, from 0 to 1. *)
+  middle : float * float;  (** In the texture, of the view as it is now. *)
+}
+
 type t = {
   matrix : float array;
       (** From the clip space of a view from above and metres above the ground at the
           centre. *)
   heights : WebGL.texture Js.t;  (** Of the ground, metres. *)
-  layers : (((float * float * float) * (float * float * float)) * float) list;
-      (** Those of the texture, the finest first: from [(x, y, 1)] in this clip space to
-          it, and what to add to the heights read. *)
+  layers : layer list;  (** Those of the texture, the finest first. *)
   eye : float * float * float;  (** In this space. *)
 }
 
@@ -26,7 +33,7 @@ val make :
   y:float ->
   px_per_metre:float ->
   heights:WebGL.texture Js.t ->
-  layers:(((float * float * float) * (float * float * float)) * float) list ->
+  layers:layer list ->
   t
 (** Of a view from above of these dimensions, whose centre is [y] above that of the
     camera. CSS pixels at the camera's zoom. *)

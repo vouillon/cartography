@@ -1,9 +1,16 @@
 open Js_of_ocaml
 
+type layer = {
+  map : (float * float * float) * (float * float * float);
+  above : float;
+  box : (float * float * float) * (float * float * float);
+  middle : float * float;
+}
+
 type t = {
   matrix : float array;
   heights : WebGL.texture Js.t;
-  layers : (((float * float * float) * (float * float * float)) * float) list;
+  layers : layer list;
   eye : float * float * float;
 }
 
@@ -17,6 +24,9 @@ uniform mediump int u_layers;
 uniform highp vec3 u_height_x[3];
 uniform highp vec3 u_height_y[3];
 uniform highp float u_above[3];
+uniform highp vec3 u_box_x[3];
+uniform highp vec3 u_box_y[3];
+uniform highp vec2 u_middle_at[3];
 uniform highp vec3 u_eye;
 highp float ground(highp vec2 p) {
   highp vec3 q = vec3(p, 1.0);
@@ -25,8 +35,13 @@ highp float ground(highp vec2 p) {
   float left = 1.0;
   for (int i = 0; i < u_layers && left > 0.0; i++) {
     highp vec2 uv = vec2(dot(q, u_height_x[i]), dot(q, u_height_y[i]));
-    vec2 e = abs(uv - 0.5);
-    float inside = i == u_layers - 1 ? 1.0 : 1.0 - smoothstep(0.45, 0.49, max(e.x, e.y));
+    // The next one takes over little by little, at places that follow the view: not the
+    // texture nor its tiles, that move by steps, and the far ridges with them.
+    vec2 e = abs(uv - u_middle_at[i]);
+    vec2 b = abs(vec2(dot(q, u_box_x[i]), dot(q, u_box_y[i])) - 0.5);
+    float inside = i == u_layers - 1 ? 1.0
+      : (1.0 - smoothstep(0.32, 0.45, max(e.x, e.y)))
+        * (1.0 - smoothstep(0.38, 0.49, max(b.x, b.y)));
     if (inside > 0.0) {
       highp vec2 h = textureLod(u_heights, vec3(uv, float(i)), 0.0).rg;
       sum += left * inside * vec2(h.r + u_above[i] * h.g, h.g);
@@ -80,10 +95,13 @@ let set (gl : Gl.ctx) p tilt =
       in
       gl##uniform1i (u "u_layers") (List.length t.layers);
       List.iteri
-        (fun i ((x, y), above) ->
+        (fun i { map = x, y; above; box = bx, by; middle = mx, my } ->
           let name = Printf.sprintf "%s[%d]" in
           three (name "u_height_x" i) x;
           three (name "u_height_y" i) y;
+          three (name "u_box_x" i) bx;
+          three (name "u_box_y" i) by;
+          gl##uniform2f (u (name "u_middle_at" i)) (Js.float mx) (Js.float my);
           gl##uniform1f (u (name "u_above" i)) (Js.float above))
         t.layers;
       let x, y, z = t.eye in
