@@ -216,6 +216,11 @@ let texts =
     ("Update", "Mettre à jour");
     ("Preparing the update…", "Préparation de la mise à jour…");
     ("Updating · %s / %s MB", "Mise à jour · %s / %s Mo");
+    ("Update automatically", "Mettre à jour automatiquement");
+    ("Up to %s MB", "Jusqu'à %s Mo");
+    ( "Large updates over mobile data",
+      "Grosses mises à jour sur le réseau mobile" );
+    ("Up to %s MB instead of %s", "Jusqu'à %s Mo au lieu de %s");
     ("Downloaded maps updated", "Cartes hors ligne mises à jour");
     ("%s: update available", "%s : mise à jour disponible");
     ( "No connection: this area is in your downloaded maps",

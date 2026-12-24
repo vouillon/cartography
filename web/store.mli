@@ -175,6 +175,8 @@ type region = {
   box : float array;
   bytes : float;
   keys : string list;
+  update : bool;
+      (** Of a region already there: not recorded if it was removed since. *)
 }
 
 type manifests = {
@@ -225,6 +227,12 @@ val set_on_network : t -> ([ `Lost of string | `Back ] -> unit) -> unit
     decode workers). [`Back]: the first answer after that. *)
 
 (** {1 Control, statistics} *)
+
+val sync : t -> unit Promise.t
+(** Takes over the changes made to the downloaded regions by the other tabs
+    since the store was opened: their files, and the version they are of. Also
+    done before each write of the index. The files of the version before stay
+    for this page. *)
 
 val idle : t -> unit Promise.t
 (** Resolved once every write is on disk and the index written. *)

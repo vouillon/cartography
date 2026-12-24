@@ -192,29 +192,47 @@ python3 web/deploy_map.py DIR/france-20261222.map --as france --profile cloudfla
 ```
 
 With `osmq map-patch`, run between the two, browsers update their downloaded regions from
-patches ("Offline" below) instead of whole chunks. It needs the previous map's files as
-they were published, its manifest above all: keep them.
+patches ("Offline" below) instead of whole chunks:
 
 ```sh
 osmq map-patch OLD-DIR/france-20261201.map DIR/france-20261222.map
 ```
 
-The same for the routing, from the three files of each version as they were published
-(after `cch cell-split`, if it was run):
+Each release makes patches from the version published just before it, and from no other: a
+browser several versions behind applies those of each release in turn. So of the older
+versions, keep:
+
+- the last version published, as it was: its manifest above all, its data files, and its
+  `NAME.NEW.patchchain` (NEW: the identity of its manifest), which this command wrote for it
+  and reads again (next to the old manifest, or `--chain FILE`). Without that file the chain
+  begins again there, and the command says so: browsers that hold a version before that one
+  fetch whole chunks;
+- on the server, the patches of the releases before (`*.patches`, `*.patchidx`), as long as
+  browsers that old are to update through them. Once some are deleted, the browsers that
+  would need them fetch whole chunks.
+
+The same for the routing, from the files of each version as they were published (after
+`cch cell-split`, if it was run):
 
 ```sh
 osmq map-patch OLD-DIR/france.rcells DIR/france.rcells
 ```
 
-It writes `france.NEW.OLD.patches` and `france.NEW.OLD.patchidx` in `DIR`, to publish next
-to `france.rchunks`, before the new `france.rcells`. `NEW` and `OLD` are the identities of
-the two manifests, so these names are never used twice: cache them for ever, delete them
-when you like. The patches are small only if the new pack was built from the partition of
-the old one (`osmq routing-pack --previous`).
+It writes in `DIR`, to publish next to `france.rchunks`, in this order, before the new
+`france.rcells`: `france.NEW.OLD.patches`, `france.NEW.OLD.patchidx`, then
+`france.NEW.patchchain`. `NEW` and `OLD` are the identities of the two manifests. The first
+two names are never used twice: cache them for ever. The last one is written again if a
+version is published again after another one: cache it as the manifest, not for ever. The
+patches are small only if the new pack was built from the partition of the old one (`osmq
+routing-pack --previous`).
+
+The map and its routing have separate chains: when only one of them changes, run the command
+for that one only. Between two files with the same content it makes no patches, and says so.
 
 No file of patches is larger than 480 MB (`--max-mb`), for the CDN to cache it: beyond
 that they are cut as the data is, into `NAME.OLD.patches`, `NAME.OLD.001.patches`, ...
-Publish all the parts, before the index (`deploy_map.py` does).
+Publish all the parts, and those of `NAME.OLD.aside.patches`, before the index, and the
+chain after it (`deploy_map.py` does).
 
 ## Turning the map
 
@@ -333,7 +351,8 @@ a long route seen whole has coarse heights, refined where it is zoomed in. Every
 keeps the finest height seen while the route lasts.
 
 On foot and by bike, the climbs are in colour, on the map and in the chart, with a key below
-it: from 3%, 6% and 10%; the flat, the descents and what has no known height keep the colour
+it: from 3%, 6% and 10% by bike, from 10%, 20% and 30% on foot
+(`Elevation_profile.climb_scale`); the flat, the descents and what has no known height keep the colour
 of the route (`slopes=0`: all of it). A stretch shorter than a fortieth of the route (250 m
 to 1 km) is merged with its neighbour of the closest slope, and the colour of a block is that
 of its slope from end to end: a short wall in a gentle climb does not show, pointing at the
@@ -3165,7 +3184,9 @@ URL parameters: `store=0` (no store: everything from the network, as before),
 `storecap=MB` (a byte cap, least recently used files evicted beyond it; downloaded
 regions excepted), `storeclear=1` (empty it at start), `storeverify=1` (hash every file
 read too, not only its length), `sw=0` (no service worker), `manifestwait=MS` (how long
-the network may answer before the stored manifests are used, default 250).
+the network may answer before the stored manifests are used, default 250), `autoupdate=MB`
+(the largest update of downloaded regions installed by itself, default 50, and 10 over
+mobile data; `MB,MB` for both; 0: none).
 
 **Keys: content, not byte ranges.** A map or label chunk is stored under `s` + the
 SHA-256/128 of its bytes (a map of manifest version 8) or `m` + their BLAKE2b-128 (older
@@ -3230,16 +3251,59 @@ together:
   `osm-ng:resume`).
 
 The drawer of the offline maps shows "Update available" with the bytes to fetch (for which
-it reads the new version's index pages) and an "Update" button; nothing is downloaded by
-itself. The update fetches the missing keys only, so an interrupted one goes on from
+it reads the new version's index pages) and an "Update" button; a small update does not wait
+for it (below). The update fetches the missing keys only, so an interrupted one goes on from
 there. Once all the regions are there, the manifests are written, then the regions' keys
 and the version held change in one atomic write of `index.json`: a crash leaves the old
 version or the new one, whole. The files only the old version named are removed when no
 page can be using it (each store worker holds a shared Web Lock; until then they are
-`retired`: still pinned). A tab opened before the update may write back the index it knew,
-hence the old version: the regions are then offered the update again. Downloading a new
+`retired`: still pinned). Downloading a new
 region when the server has another version updates the others with it. A third version
 replaces the newest, never the held one.
+
+**Updates without asking.** An update of at most 50 MB, or 10 MB over mobile data
+(`navigator.connection.type` is `cellular`; Safari, Firefox and computers do not tell, and
+have the general limit), as the drawer would announce it (patches included), is installed
+by itself, by the same path as the button's. The page looks for one after its start, when the network is back, and every hour if it stays open;
+each time once it is visible and has been idle for three seconds (nothing loading, no
+route being computed, the view still). This costs the two manifests, a few bytes when
+unchanged, and for a new version its index pages and the indexes of the patches. Nothing is asked nor announced: the page
+stays on its version, the next one has the new one. The drawer, if open, shows the
+progress and "Cancel" as for the button.
+
+- Two settings in the drawer, under the downloaded regions: "Update automatically" (on by
+  default; off, nothing is looked for unless the drawer is open, and an update in progress
+  stops) and, where the browser tells the type of the connection, "Large updates over
+  mobile data" (off by default: the general limit there too). They are in `localStorage`
+  (`osm-ng:auto-update`, `osm-ng:auto-update-mobile`: `1` or `0`), and the other tabs
+  follow.
+- The limit is read when an update is found, and again when it starts. When the connection
+  or a setting changes, an update in progress stops if what is left is above the new
+  limit, and one refused under a lower limit is made. What was fetched is kept.
+- Larger updates, and all of them when the browser saves data
+  (`navigator.connection.saveData`), are only offered. So is one whose patches turn out to
+  be unusable, if the whole chunks would exceed the limit: it stops there.
+- A hidden page does not start one, but finishes it. Nor does one start beside a download.
+  A region downloaded meanwhile, in any tab, takes the place of the automatic update, and
+  brings the other regions to its version if it is another one. The "Update" asked for
+  during it is the same one, shown.
+- One tab at a time does it (the Web Lock `osm-ng-auto-update`); the others look again
+  after a minute. Without Web Locks there is no automatic update.
+- Nor is there one while the files of the version before are kept for an open page: a page
+  open for weeks does not add those of every version, and the following updates are only
+  offered until it is closed or reloaded.
+- After a failure (reported in the console only), it goes on from what is stored at the
+  next check, or when the network is back, at the soonest 10 s later, a delay that doubles
+  each time. Once cancelled, it does not start again by itself in this page, unless
+  the setting is turned off and on.
+
+A tab opened before an update has an index of its own in memory, and would write back the
+old version: new visits would then fetch the update again and again. So `index.json`
+starts with a `revision`, which changes with the regions; before it writes the index, a
+store worker compares it with its own and, if another tab changed the regions, takes them
+over, with the files they name (under the Web Lock `osm-ng-store-index`). The page itself
+goes on with the version it started on, whose files stay until no tab is open. A region
+removed during its update does not come back.
 
 A store from before (regions without a version): the manifests stored are taken to be the
 regions', set apart at the first start, before the network's can replace them. If they
@@ -3247,40 +3311,73 @@ were newer already, the region stays incomplete offline, as it was, until it is 
 without a network, a region whose files are all there is marked complete.
 
 **Patches.** Most chunks change from a build to the next, but little in each.
-`osmq map-patch OLD.map... NEW.map` writes, for each old map, two files beside the new one,
-published as its data files are (`map_format/patch_set.mli`):
-`NAME.OLD.patches`, the patches one after the other, and `NAME.OLD.patchidx`, their index
-(NAME: of the new map's data; OLD: the identity of the old manifest). Patches of more than
-480 MB are in several files, `NAME.OLD.patches`, `NAME.OLD.001.patches`, ..., as the data
-of a map (`map_format/parts.mli`), each patch whole in one of them; the index says where
-they are cut. A patch makes a chunk, or an index page, from up to three of the old map
-(`chunk_patch.mli`: copies and literals, deflated). Both sides are taken unpacked (`chunk_unpack.mli`): the bit-packed columns as
-bytes, the labels inflated. There is no patch when it would take more than three quarters
-of the chunk, nor for tails, which regions do not hold.
+`osmq map-patch OLD.map NEW.map` writes beside the new map, published as its data files are
+(`map_format/patch_set.mli`): `NAME.OLD.patches`, the patches one after the other, and
+`NAME.OLD.patchidx`, their index (NAME: of the new map's data; OLD: the identity of the old
+manifest). Patches of more than 480 MB are in several files, `NAME.OLD.patches`,
+`NAME.OLD.001.patches`, ..., as the data of a map (`map_format/parts.mli`), each patch whole
+in one of them; the index says where they are cut. A patch makes a chunk, or an index page,
+from one or two of the old map (`chunk_patch.mli`: copies and literals, deflated). Both sides
+are taken unpacked (`chunk_unpack.mli`): the bit-packed columns as bytes, the labels inflated.
+There is no patch when it would take more than three quarters of the chunk, nor for tails,
+which regions do not hold.
 
-The routing cell pack has its own two files, made by the same command from the two
-`.rcells`. As its files keep their names from a build to the next, the patches have both
-identities in theirs: `NAME.NEW.OLD.patches` and `NAME.NEW.OLD.patchidx`. A geometry
-chunk or a cell is made from up to three old ones, those with the most of its edges; a
-separator piece, its metrics and an index page from the one at the same place. The old
-chunks to compare are those whose boxes are the nearest, found in a k-d tree
-(`box_index.mli`). A chunk shared by two groups of profiles has one patch, and the index
-says so for its copies. Unpacked
+At the edge of a region, one of the two old chunks may not have been downloaded. So a patch
+is made from one alone when that costs at most 5% more; else the one from two has another
+beside it, from the one of them that gives the shortest, when that is worth it, in
+`NAME.OLD.aside.patches`: a client takes the cheapest that it can apply. They are apart so
+that the others stay next to one another and are fetched by long ranges.
+
+The routing cell pack has its own files, made by the same command from the two `.rcells`. As
+its files keep their names from a build to the next, the patches have both identities in
+theirs: `NAME.NEW.OLD.patches` and `NAME.NEW.OLD.patchidx`. A chunk is made from a single old
+one: a geometry chunk or a cell from the one with the most of its edges; a separator piece,
+its metrics and an index page from the one at the same place. The old chunks to compare are
+those whose boxes are the nearest, found in a k-d tree (`box_index.mli`). A chunk shared by
+two groups of profiles has one patch, and the index says so for its copies. Unpacked
 (`route_unpack.mli`), a cell or a piece gives only the arcs that the hierarchy does not
 imply, and ranks as differences: a vertex added shifts all those after it, and would
 otherwise change every value.
 
+**Several versions behind.** A release makes patches from the version before it only (a
+*step*); a client behind by several versions goes through them all. For that:
+
+- the index of a step also says which items are unchanged, and from which old one: a client
+  goes through a version whose manifest it never had. For Luxembourg, some 5 kB a step for the
+  map, 2.4 for its routing.
+- `NAME.NEW.patchchain` (`patch_chain.mli`), NEW being the identity of the new manifest,
+  lists the steps that lead to it, some 60 to 80 bytes each: made from that of the version
+  before, with one more step. The path is found by identities, so a version published again
+  after another one is no trouble: the client takes the fewest steps. The map and the routing
+  have a chain each.
+- A chunk of a version between is made from its patches but has no known hash, and is not
+  stored. That of the final chunk proves it all.
+
+What the page does (`patches.ml`, `patch_plan.mli`):
+
 - When the regions are of another version than the server's, of the map or of its routing,
-  the page asks for the index of what changed, once: a 404 means no patches, and
-  everything is as before. Of a large index it reads the head (some 250 kB for the routing
-  of the planet), then the blocks of the chunks it lacks. It then takes the patches of
-  the missing chunks whose references are all in the store; the bytes shown are those of
-  the requests it will make, none of which spans two parts.
+  the page asks for the chain of what changed, once: a 404, or no path from the version held,
+  means no patches, and everything is as before. Then for the index of each step, together:
+  whole if it is small (32 kB), else its head (2 kB for the planet). If one is missing, no
+  patches either. More than 100 steps are not followed: each one asks for a request or two
+  after those of the next one, and its patches take time to apply.
+- For the chunks it lacks, it reads the last index, then the one before for what that one
+  names, and so on back to the version held: of a large index, only the pages of its
+  directory (2.5 kB for 65,536 chunks) and the blocks (256 chunks, 1 to 2 kB) concerned.
+- Knowing which old chunks are in the store, it takes for each chunk the cheapest patches that
+  lead to it. A patch that several chunks need, whatever the step, is fetched once. A chunk is
+  fetched whole when it cannot be made, or when the patches that it alone needs are not
+  smaller than itself. The bytes shown are those of the requests it will make, none of
+  which spans two files.
 - A worker (`patch_worker.ml`), started for the update, fetches the patches by ranges of at
-  most 512 kB, reads the references from the store and puts the chunks there, one after the
-  other. What could not be made, for whatever reason, is then fetched whole: when a part
-  is missing, the chunks whose patches are in it, no others. If the network
-  is lost the update stops, to go on later from what is stored.
+  most 512 kB, three at a time, reads the references from the store and puts the chunks
+  there, one after the other. Its memory is bounded, whatever the size of the regions and the
+  number of steps: patches are fetched by windows of 2 MB; what later windows need is kept,
+  up to 4 MB (beyond, it is fetched again, as announced); of the chunks unpacked, the last 6
+  MB, and one that is needed again after that is made again from its patches.
+- What could not be made, for whatever reason, is then fetched whole: when a file is missing
+  or damaged, the chunks whose patches are in it, or that are made from one of those, no
+  others. If the network is lost the update stops, to go on later from what is stored.
 - A chunk made is the published one to the byte, and the store checks its hash as for any
   other: a patch is not trusted. For the labels, which are stored deflated, this asks for
   zlib's very bytes: `zlib_deflate.ml` is its compressor (level 6) in OCaml. Were a map
@@ -3399,10 +3496,15 @@ routes equal the native full-graph routes (hybrid) and the online strict routes
 update through patches: as many bytes as announced, the same pixels and routes offline as
 the new version, the server lost and the browser killed on the way, patches or their index
 missing or damaged, of the map, of the routing or of both (whole chunks instead), patches
-in parts, whole then with one missing, cut short or damaged, then (g)
-with patches, and with `OFFLINE_PAIR="OLD.map NEW.map LON,LAT,ZOOM"`
-(`OFFLINE_PAIR_ROUTING="OLD.rcells NEW.rcells"` for its routing too) the update of a whole
-map, measured; (bench) a cold benchmark path with chunks from the network and from the
+in parts, whole then with one missing, cut short or damaged, the same from two versions
+behind (the patches or the index of the first step missing, no chain for the map or for the
+routing), then (g) with patches, those aside among them, and with
+`OFFLINE_PAIR="OLD.map ... NEW.map LON,LAT,ZOOM"`
+(`OFFLINE_PAIR_ROUTING="OLD.rcells ... NEW.rcells"` for its routing too) the update of a whole
+map from the first version to the last, measured; (i) a small update installed by itself: the
+page open meanwhile, two versions behind, two tabs, the limits, mobile data, the settings, a
+browser that saves data, the server lost or the browser killed on the way, "Cancel", a
+download or a removal during it (e, g and h have `autoupdate=0`); (bench) a cold benchmark path with chunks from the network and from the
 store. Every wait is bounded: a page that fails or is not ready fails its check with the
 page's errors, a DevTools call without an answer fails after 300 s, and the run stops
 after `OFFLINE_TIMEOUT` seconds (5400) with the report so far; `OFFLINE_QUERY` adds URL
@@ -3421,10 +3523,10 @@ it). Île-de-France needs about 6 GB: build it beforehand, under that cap, with
 `OFFLINE_DBS=DIR web/test/offline_data.sh paris`. The files:
 - `maps/{luxembourg,idf/paris}.{map,mapidx,chunks}` (`osmq render-chunks DB
   --format-v3`: manifest version 11);
-- `regen/v{1,2}/regen.*`: Monaco rendered twice, `--chunk-kb 16` and `8`, each manifest
+- `regen/v{1,2,4}/regen.*`: Monaco rendered three times, `--chunk-kb 16`, `8` and `9`, each manifest
   cut into pages of 16 chunks (`osmq map-index --page-chunks 16`) so that the store's
   handling of pages is exercised, and `cch cells monaco.routing OUT --max-bytes 65536
-  --cells 0` and `32768`;
+  --cells 0`, `32768` and `36864`;
 - `PACKS/NAME.{rcells,rchunks,routing}` (`PACKS` by default `OFFLINE_DATA/packs`; NAME
   `luxembourg`, `idf`, `monaco`): `osmq routing-pack` framed as the map (`--map`; on a
   copy of the database, into which it writes the routing graph, and which needs its

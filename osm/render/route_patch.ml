@@ -168,7 +168,7 @@ let read_pack file =
 
 (* ---- The references of an item ---- *)
 
-let max_references = 3
+let max_references = 1
 
 let shift dx dy b =
   if Box_index.is_empty b then b
@@ -370,23 +370,33 @@ let references { dx; dy; groups; near_geometry; near_cells; near_pieces } ~old
               |> List.map (fun i -> (cells i).cl_chunk)
           | _ -> []
       in
-      List.sort Int.compare l
+      l
 
 (* ---- *)
 
-let write ?max_bytes ~old pack ~dir =
+let chain_file pack ~dir =
+  Filename.concat dir
+    (Map_format.Patch_chain.name
+       ~data:(Filename.basename pack.data)
+       ~identity:pack.identity)
+
+let identity pack = pack.identity
+
+let write ?max_bytes ?steps ~old pack ~dir =
   let search = search ~old pack in
   let class_of item =
     if item >= pack.chunks then 4 else min 3 (max 0 (meta pack.m item).ck_kind)
   in
-  Build.write ?max_bytes ~old:(side old) (side pack)
+  Build.write ?max_bytes ?steps ~old:(side old) (side pack)
     ~name:
       (Map_format.Patch_set.undated
          ~data:(Filename.basename pack.data)
          ~identity:pack.identity)
+    ~chain_name:(Filename.basename (chain_file pack ~dir))
     ~dir ~task_items:32
     ~classes:[ "geometry"; "pieces"; "metrics"; "cells"; "index pages" ]
     ~class_of ~once:true
     ~references:(fun ~old:old_reader reader ->
-      references search ~old pack ~old_reader ~reader)
+      let references = references search ~old pack ~old_reader ~reader in
+      fun item -> [ references item ])
     ()

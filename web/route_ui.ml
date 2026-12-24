@@ -218,17 +218,16 @@ let update_markers t =
         shown)
 
 (* Climbs are for those who feel them. *)
-let shows_climbs t =
-  t.slopes
-  && not
-       (String.equal
-          (String.lowercase_ascii (profile_names t).(t.profile))
-          "car")
+let climb_scale t =
+  if t.slopes then
+    Elevation_profile.climb_scale
+      ~profile:(String.lowercase_ascii (profile_names t).(t.profile))
+  else [||]
 
 let set_climbs t levels =
   t.climbs_of <- t.version;
   let n = Array.length levels in
-  if t.status = 0 && n > 1 && shows_climbs t then begin
+  if t.status = 0 && n > 1 && Array.length (climb_scale t) > 0 then begin
     let a = new%js Typed_array.uint8Array (4 * n) in
     Array.iteri
       (fun i level ->

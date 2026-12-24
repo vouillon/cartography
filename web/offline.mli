@@ -8,7 +8,9 @@
     which the least recently used files are evicted (downloaded regions
     excepted; default: none); [storeclear=1]: empty the store at start;
     [storeverify=1]: hash every chunk read from the store too (by default its
-    length is checked); [sw=0]: no service worker.
+    length is checked); [sw=0]: no service worker; [autoupdate=MB]: the size up
+    to which an update of the downloaded regions is installed by itself (default
+    50, and 10 over mobile data, or [MB,MB] for both; 0: never).
 
     {b Service worker} ([web/sw.js]): registered at start; once it is active,
     the page sends it the list of what it loaded (the page, its scripts and wasm
@@ -111,6 +113,7 @@ val install_regions :
   ?on_focus:(float array -> unit) ->
   ?on_toast:(string -> unit) ->
   ?fallback:fallback ->
+  ?idle:(unit -> bool) ->
   cam:Camera.t ->
   map_url:string ->
   data_url:string ->
@@ -135,10 +138,13 @@ val install_regions :
 
     The regions of a map are all of one version. When the server has another
     one, the drawer says so, with the bytes to fetch, and updates them on
-    demand: what is missing is fetched, then all of them change version at once
-    ({!Store.commit_regions}); what an interrupted update fetched is not fetched
-    again. The map's chunks are made from patches when the server has some
-    ({!Patches}). [open_routing] opens the routing of another version than the
-    page's, to know its cells. Test hooks: [__map.regionUpdate()] (a promise of
-    the bytes to fetch, null without an update), then [__map.updateRegions()]
-    (of the bytes fetched, or an error). *)
+    demand; a small update is installed without asking, silently, when the page
+    is visible and [idle] (nothing loading, nothing moving), at most in one tab,
+    not when the browser saves data. In both cases, what is missing is fetched,
+    then all of them change version at once ({!Store.commit_regions}); what an
+    interrupted update fetched is not fetched again. The map's chunks are made
+    from patches when the server has some ({!Patches}). [open_routing] opens the
+    routing of another version than the page's, to know its cells. Test hooks:
+    [__map.regionUpdate()] (a promise of the bytes to fetch, null without an
+    update), then [__map.updateRegions()] (of the bytes fetched, or an error).
+*)

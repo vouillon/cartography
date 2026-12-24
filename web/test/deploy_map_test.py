@@ -17,6 +17,8 @@ UPLOADED = [
     "france-20261222.mapidx",
     f"france-20261222.{A}.001.patches",
     f"france-20261222.{A}.002.patches",
+    f"france-20261222.{A}.aside.001.patches",
+    f"france-20261222.{A}.aside.patches",
     f"france-20261222.{A}.patches",
     f"france-20261222.{B}.patches",
     f"france-20261222.{A}.patchidx",
@@ -27,12 +29,15 @@ OTHERS = [
     f"france-20261201.{B}.patches", f"france-20261201.{B}.patchidx",
     f"france-20261222.{A}.patches.tmp", f"france-20261222.{A}.001.patches.tmp",
     f"france-20261222b.{A}.001.patches",
+    f"france-20261201.{A}.patchchain", f"france-20261222b.{A}.patchchain",
 ]
+CHAINS = [f"france-20261222.{A}.patchchain"]
 
 with tempfile.TemporaryDirectory() as d:
-    for name in UPLOADED + OTHERS:
+    for name in UPLOADED + CHAINS + OTHERS:
         (Path(d) / name).touch()
     got = [p.name for p in deploy_map.data_files(Path(d), "france-20261222")]
-if got != UPLOADED:
-    sys.exit(f"FAIL: {got}")
-print(f"ok: {len(got)} files, the parts of the patches before their index")
+    chains = [p.name for p in deploy_map.chain_files(Path(d), "france-20261222")]
+if got != UPLOADED or chains != CHAINS:
+    sys.exit(f"FAIL: {got}, {chains}")
+print(f"ok: {len(got)} files, the parts of the patches before their index, and the chain")

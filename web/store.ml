@@ -65,6 +65,10 @@ let on_message t (ev : Js.Unsafe.any) =
     if defined d "ev" then
       match to_string (get_field d "ev") with
       | "stored" -> String_tbl.replace t.keys (to_string (get_field d "key")) ()
+      | "added" ->
+          List.iter
+            (fun k -> String_tbl.replace t.keys k ())
+            (strings (get_field d "keys"))
       | "removed" ->
           List.iter (String_tbl.remove t.keys) (strings (get_field d "keys"))
       | "unreachable" -> t.on_network (`Lost (to_string (get_field d "url")))
@@ -520,6 +524,7 @@ type region = {
   box : float array;
   bytes : float;
   keys : string list;
+  update : bool;
 }
 
 type manifests = {
@@ -545,6 +550,7 @@ let commit_regions t ~tag ~current v regions =
         ("box", inj (Js.array (Array.map Js.number_of_float r.box)));
         ("bytes", num r.bytes);
         ("keys", js_strings r.keys);
+        ("update", inj (Js.bool r.update));
       |]
   in
   request t ~transfer:(Array.of_list !transfer)
@@ -611,6 +617,11 @@ let add_held_keys t ~url keys =
     |> Promise.catch (fun _ -> Promise.resolve (inj Js.null)))
 
 (* ---- Control ---- *)
+
+let sync t =
+  request t [ ("op", str "sync") ]
+  |> Promise.map ignore
+  |> Promise.catch (fun _ -> Promise.resolve ())
 
 let idle t = request t [ ("op", str "idle") ] |> Promise.map ignore
 

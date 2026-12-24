@@ -242,11 +242,13 @@ let write n domains =
   peak ();
   let (r : Patch_build.result), _ =
     time "Patch_build.write" (fun () ->
-        Patch_build.write ~old map ~name:"bench.data" ~dir:"." ~task_items:32
+        Patch_build.write ~old map ~name:"bench.data"
+          ~chain_name:"bench.patchchain" ~dir:"." ~task_items:32
           ~classes:[ "all" ]
           ~class_of:(fun _ -> 0)
           ~once:true
-          ~references:(fun ~old:_ _ item -> [ item; min (n - 1) (item + 1) ])
+          ~references:(fun ~old:_ _ item ->
+            [ [ item; min (n - 1) (item + 1) ] ])
           ())
   in
   let t = Patch_build.total r in

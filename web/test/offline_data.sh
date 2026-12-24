@@ -6,9 +6,10 @@
 #       osmq render-chunks DB --format-v3 (points of interest, dashes: manifest 11);
 #   packs/NAME.routing, packs/NAME.{rcells,rchunks} (NAME: luxembourg, idf, monaco)
 #       osmq routing-pack DB --map MAP (the map's frame), then cch cells (format 6);
-#   regen/v{1,2}/regen.{map,mapidx,chunks,rcells,rchunks}
-#       Monaco twice: --chunk-kb 16 and 8, manifests cut into pages of 16 chunks (osmq
-#       map-index --page-chunks 16), cells of 64 and 32 kB.
+#   regen/v{1,2,4}/regen.{map,mapidx,chunks,rcells,rchunks}
+#       Monaco three times: --chunk-kb 16, 8 and 9, manifests cut into pages of 16 chunks
+#       (osmq map-index --page-chunks 16), cells of 64, 32 and 36 kB (v3 is v1 again, made
+#       by offline.sh).
 # Only what is missing or not of the current formats is built (OFFLINE_REBUILD=1:
 # everything asked). The databases are read only: routing-pack writes the routing graph
 # into its database, so it runs on a copy (deleted after), and needs the base tables
@@ -83,7 +84,7 @@ present() {
     paris) need_map "$DATA/maps/idf/paris" paris; a=$?; need_pack "$PACKS/idf" paris || a=1; return $a ;;
     regen)
       a=0  # not ok, which need_map and need_pack set
-      for v in 1 2; do
+      for v in 1 2 4; do
         need_map "$DATA/regen/v$v/regen" regen || a=1
         need "$DATA/regen/v$v/regen.rcells" OSMRCMAN "$CELLS_V" regen || a=1
         exists "$DATA/regen/v$v/regen.rchunks" regen || a=1
@@ -104,7 +105,7 @@ fi
 [ -n "${OFFLINE_DBS:-}" ] || { echo "offline_data.sh: OFFLINE_DBS (a directory of NAME.db) is not set" >&2; exit 2; }
 dune build --root . --build-dir "$BUILD" ./tools/osmq.exe
 (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
-mkdir -p "$DATA/maps/idf" "$DATA/regen/v1" "$DATA/regen/v2" "$PACKS"
+mkdir -p "$DATA/maps/idf" "$DATA/regen/v1" "$DATA/regen/v2" "$DATA/regen/v4" "$PACKS"
 TMP=$(mktemp -d "$DATA/tmp.XXXXXX")  # this run's own: the only directory it deletes
 trap 'rm -rf "$TMP"' EXIT INT TERM
 db() {
@@ -141,8 +142,8 @@ for w in $WHAT; do
       map "$src" "$DATA/maps/idf" paris
       routing "$src" "$DATA/maps/idf/paris.map" "$PACKS/idf" ;;
     regen)
-      for v in 1 2; do
-        if [ $v = 1 ]; then kb=16; cell=65536; else kb=8; cell=32768; fi
+      for v in 1 2 4; do
+        case $v in 1) kb=16 cell=65536 ;; 2) kb=8 cell=32768 ;; 4) kb=9 cell=36864 ;; esac
         map "$src" "$TMP" regen --chunk-kb $kb
         "$OSMQ" map-index "$TMP/regen.map" --out "$DATA/regen/v$v" --page-chunks 16 > /dev/null
         mv "$TMP/regen.chunks" "$DATA/regen/v$v/regen.chunks"

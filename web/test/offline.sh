@@ -6,13 +6,13 @@
 # on; d: eviction under a small cap; e: a map updated on the server while a region of the
 # version before is downloaded; f: region download, then offline views and routes
 # equal to native full-graph routes; g: several regions updated together; h: an
-# update through patches; bench: frame times of a cold benchmark path with
+# update through patches; i: a small update installed by itself; bench: frame times of a cold benchmark path with
 # the chunks from the network and from the store).
 #
 # Data (not in web/data): OFFLINE_DATA (default _build-offline/data at the root, ignored
 # by git) holds maps/NAME.{map,mapidx,chunks} (luxembourg, idf/paris) and
-# regen/{v1,v2}/regen.{map,mapidx,chunks,rcells,rchunks} (two versions of Monaco: map
-# chunks of 16 and 8 kB with manifests in pages of 16 chunks, cells of 64 and 32 kB);
+# regen/{v1,v2,v4}/regen.{map,mapidx,chunks,rcells,rchunks} (three versions of Monaco: map
+# chunks of 16, 8 and 9 kB with manifests in pages of 16 chunks, cells of 64, 32 and 36 kB);
 # PACKS (default OFFLINE_DATA/packs) the cell packs NAME.{rcells,rchunks} and the
 # monolithic packs NAME.routing of the native reference. web/test/offline_data.sh builds
 # them with this tree's osmq and cch: with OFFLINE_DBS=DIR (a directory of NAME.db:
@@ -23,18 +23,21 @@
 # (WORK, default _build-offline/run): the server log, the browser profiles (OPFS lives
 # there, hence not under /tmp), deleted at the end.
 #
-#   web/test/offline.sh                 (CHECKS="a b c d e f g h bench" by default;
+#   web/test/offline.sh                 (CHECKS="a b c d e f g h i bench" by default;
 #                                        REGIONS="luxembourg paris" for a and b;
 #                                        OSM_NG_GL as the other tests, OSM_NG_BUILD_DIR;
 #                                        OFFLINE_TIMEOUT, default 5400 s: the whole run;
 #                                        OFFLINE_QUERY=K=V&...: added to every page's URL;
-#                                        OFFLINE_SHOT=FILE.png: the drawer with an update, in g;
+#                                        OFFLINE_SHOT=FILE.png: the drawer with an update, in g,
+#                                        and FILE-light.png, FILE-dark.png: with the settings, in i;
 #                                        OFFLINE_POIS, OFFLINE_REGION_VIEWS: check f, below;
-#                                        OFFLINE_PAIR="OLD.map NEW.map LON,LAT,ZOOM": two versions
-#                                        of a map (their other files beside) and a view of all
-#                                        of it, whose update h measures;
-#                                        OFFLINE_PAIR_ROUTING="OLD.rcells NEW.rcells": with their
-#                                        cell packs (not split; the native reference is
+#                                        OFFLINE_PAIR="OLD.map ... NEW.map LON,LAT,ZOOM": versions
+#                                        of a map (their other files beside, of other names) and
+#                                        a view of all of it: h measures the update from the
+#                                        first to the last, through the patches of each to the
+#                                        next;
+#                                        OFFLINE_PAIR_ROUTING="OLD.rcells ... NEW.rcells": with
+#                                        as many cell packs (not split; the native reference is
 #                                        NEW.routing, if there))
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}
@@ -44,18 +47,18 @@ DATA=${OFFLINE_DATA:-$ROOT/_build-offline/data}
 PACKS=${PACKS:-$DATA/packs}
 WORK=${WORK:-$ROOT/_build-offline/run}
 export OFFLINE_DATA="$DATA" PACKS
-CHECKS=${CHECKS:-a b c d e f g h bench}
+CHECKS=${CHECKS:-a b c d e f g h i bench}
 REGIONS=${REGIONS:-luxembourg paris}
 dune build --root . --build-dir "$BUILD" @web/site ./tools/osmq.exe
 (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
-# The data sets the checks need: a and b each region, c, e, g and h the two versions of Monaco, d, f
+# The data sets the checks need: a and b each region, c, e, g, h and i the versions of Monaco, d, f
 # and bench Luxembourg.
 sets=
 has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 for c in $CHECKS; do
   case $c in
     a|b) for r in $REGIONS; do has "$sets" "$r" || sets="$sets $r"; done ;;
-    c|e|g|h) has "$sets" regen || sets="$sets regen" ;;
+    c|e|g|h|i) has "$sets" regen || sets="$sets regen" ;;
     d|f|bench) has "$sets" luxembourg || sets="$sets luxembourg" ;;
     *) echo "offline.sh: unknown check $c" >&2; exit 2 ;;
   esac
@@ -99,47 +102,55 @@ if has "$ready" paris; then
   link "$DATA/maps/idf/paris.map" idf/paris.map; link "$DATA/maps/idf/paris.mapidx" idf/paris.mapidx; link "$DATA/maps/idf/paris.chunks" idf/paris.chunks
   link "$PACKS/idf.rcells" idf/paris.rcells; link "$PACKS/idf.rcellsidx" idf/paris.rcellsidx; link "$PACKS/idf.rchunks" idf/paris.rchunks
 fi
+# map_patch OLD NEW DIR [OPTIONS]: the patches in DIR, where the chain of OLD is, if it has one.
+map_patch() {
+  p_old=$1 p_new=$2 p_dir=$3; shift 3
+  p_chain=$p_dir/$(basename "${p_old%.*}").$(sha256sum "$p_old" | cut -c1-32).patchchain
+  [ ! -f "$p_chain" ] || set -- --chain "$p_chain" "$@"
+  "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$p_old" "$p_new" --out "$p_dir" "$@" > /dev/null
+}
 REGEN=
 has "$ready" regen && REGEN=$DATA/regen
-# e, g, h: the versions under names of their own, as web/deploy_map.py publishes a map.
-if [ -n "$REGEN" ] && { has "$CHECKS" e || has "$CHECKS" g || has "$CHECKS" h; }; then
+# e, g, h, i: the versions under names of their own, as web/deploy_map.py publishes a map.
+if [ -n "$REGEN" ] && { has "$CHECKS" e || has "$CHECKS" g || has "$CHECKS" h || has "$CHECKS" i; }; then
   mkdir -p "$WORK/dated"
-  for v in 1 2; do
+  for v in 1 2 4; do
     "$ROOT/$BUILD/default/tools/osmq.exe" map-split "$REGEN/v$v/regen.map" --out "$WORK/dated" --name "regen-v$v" > /dev/null
   done
   # A third version: another manifest for the first one's content.
   "$ROOT/$BUILD/default/tools/osmq.exe" map-split "$REGEN/v1/regen.map" --out "$WORK/dated" --name regen-v3 > /dev/null
-  # h: the patches from each version to the next, and those of the routing (v3 has v1's);
-  # the same in parts of 10 kB, as those of a large map are in parts of 480 MB.
+  # h, i: the patches from each version to the next (v4 comes after v2 too), and those of the
+  # routing (v3 has v1's); the same in parts of 10 kB, as those of a large map are in parts
+  # of 480 MB.
   mkdir -p "$WORK/dated/parts"
   for out in "$WORK/dated" "$WORK/dated/parts --max-bytes 10000"; do
-    for v in "v1 v2" "v2 v3"; do
-      "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$WORK/dated/regen-${v% *}.map" "$WORK/dated/regen-${v#* }.map" --out $out > /dev/null
+    for v in "v1 v2" "v2 v3" "v2 v4"; do
+      map_patch "$WORK/dated/regen-${v% *}.map" "$WORK/dated/regen-${v#* }.map" $out
     done
-    for v in "v1 v2" "v2 v1"; do
-      "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$REGEN/${v% *}/regen.rcells" "$REGEN/${v#* }/regen.rcells" --out $out > /dev/null
+    for v in "v1 v2" "v2 v1" "v2 v4"; do
+      map_patch "$REGEN/${v% *}/regen.rcells" "$REGEN/${v#* }/regen.rcells" $out
     done
   done
 fi
 if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then
   mkdir -p "$WORK/pair"
-  set -- $OFFLINE_PAIR
-  for f in "$1" "$2"; do
+  before=
+  for f in $OFFLINE_PAIR; do
+    case $f in *.map) ;; *) continue ;; esac
     for x in map mapidx chunks; do ln -s "$(realpath "${f%.map}.$x")" "$WORK/pair/"; done
+    [ -z "$before" ] || map_patch "$before" "$f" "$WORK/pair"
+    before=$f
   done
-  "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$1" "$2" --out "$WORK/pair" > /dev/null
-  if [ -n "${OFFLINE_PAIR_ROUTING:-}" ]; then
-    # As published: the files of both versions have the same names.
-    set -- $OFFLINE_PAIR_ROUTING
-    for v in old next; do
-      mkdir -p "$WORK/pair-routing/$v"
-      for x in rcells rcellsidx rchunks; do
-        [ ! -f "${1%.rcells}.$x" ] || ln -s "$(realpath "${1%.rcells}.$x")" "$WORK/pair-routing/$v/pair.$x"
-      done
-      shift
+  # As published: the files of all the versions have the same names.
+  before= n=0
+  for f in ${OFFLINE_PAIR_ROUTING:-}; do
+    mkdir -p "$WORK/pair-routing/$n"
+    for x in rcells rcellsidx rchunks; do
+      [ ! -f "${f%.rcells}.$x" ] || ln -s "$(realpath "${f%.rcells}.$x")" "$WORK/pair-routing/$n/pair.$x"
     done
-    "$ROOT/$BUILD/default/tools/osmq.exe" map-patch "$WORK/pair-routing/old/pair.rcells" "$WORK/pair-routing/next/pair.rcells" --out "$WORK/pair" > /dev/null
-  fi
+    [ -z "$before" ] || map_patch "$before" "$WORK/pair-routing/$n/pair.rcells" "$WORK/pair"
+    before=$WORK/pair-routing/$n/pair.rcells n=$((n + 1))
+  done
 fi
 PORT=${PORT:-8843}
 python3 - "$WORK" "$PORT" "$ROOT" "$REGEN" "$PACKS" "${OSM_NG_GL:-swiftshader}" "$CHECKS" "$REGIONS" <<'PY'
@@ -160,13 +171,15 @@ if 'paris' in regions.split() and os.path.exists(f'{site}/data/idf/paris.rcells'
     plan['regions'].append({'name': 'paris', 'map': 'data/idf/paris.map', 'routing': 'data/idf/paris.rcells',
                             'view': [2.3475, 48.8550, 15], 'route': [[2.3380, 48.8530], [2.3560, 48.8580]], 'profile': 'car'})
 if os.environ.get('OFFLINE_PAIR') and 'h' in checks.split():
-    old, new, view = os.environ['OFFLINE_PAIR'].split()
+    *maps, view = os.environ['OFFLINE_PAIR'].split()
+    old, new = maps[0], maps[-1]
     x, y, z = map(float, view.split(','))
-    plan['pair'] = {'dir': f'{work}/pair', 'old': os.path.basename(old), 'next': os.path.basename(new), 'view': [x, y, z],
+    plan['pair'] = {'dir': f'{work}/pair', 'steps': len(maps) - 1, 'old': os.path.basename(old), 'next': os.path.basename(new), 'view': [x, y, z],
                     'views': [[x, y, 14], [x + .03, y - .05, 16], [x - .05, y + .08, 12]]}
     if os.environ.get('OFFLINE_PAIR_ROUTING'):
-        native = os.environ['OFFLINE_PAIR_ROUTING'].split()[1][:-len('.rcells')] + '.routing'
-        plan['pair']['routing'] = {'dir': f'{work}/pair-routing', 'native': native if os.path.exists(native) else None,
+        packs_ = os.environ['OFFLINE_PAIR_ROUTING'].split()
+        native = packs_[-1][:-len('.rcells')] + '.routing'
+        plan['pair']['routing'] = {'old': f'{work}/pair-routing/0', 'next': f'{work}/pair-routing/{len(packs_) - 1}', 'native': native if os.path.exists(native) else None,
                                    'route': [[x, y], [x + .06, y - .04]]}
 if regen:
     plan['regen'] = {'dir': regen, 'view': [7.4225, 43.7342, 16], 'route': [[7.4206, 43.7312], [7.4235, 43.7355]],
@@ -215,7 +228,7 @@ if [ -n "$skipped" ]; then
   for c in $CHECKS; do
     case $c in
       a|b) for r in $REGIONS; do has "$skipped" "$r" && missed="$missed $c($r)"; done ;;
-      c|e|g|h) has "$skipped" regen && missed="$missed $c" ;;
+      c|e|g|h|i) has "$skipped" regen && missed="$missed $c" ;;
       *) has "$skipped" luxembourg && missed="$missed $c" ;;
     esac
   done

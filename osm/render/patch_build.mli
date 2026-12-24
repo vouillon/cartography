@@ -6,7 +6,11 @@
     An item that the old build does not have is given a patch from at most a few
     of its items; none if the patch is not a quarter smaller than the item, if
     nothing old resembles it, or if the client's code does not give its bytes
-    back. Every patch is applied, as the client does, before it is written.
+    back. One from a single old item is taken when it is at most 5% longer than
+    the best from several. Else there is also a patch aside, on the same
+    condition, from the one of them that gives the shortest, for the clients
+    that lack the others. Every patch is applied, as the client does, before it
+    is written.
 
     {b Cost.} The items are read as they are needed, some consecutive ones a
     task: memory is a few MB per domain, whatever the size of the builds, and
@@ -46,6 +50,8 @@ type counts = {
   patches : int;
   whole_bytes : int;  (** What a client fetches of these chunks without. *)
   patch_bytes : int;
+  aside : int;  (** The patches aside. *)
+  aside_bytes : int;
   left : int;  (** The changed chunks without a patch. *)
   left_bytes : int;
 }
@@ -53,8 +59,12 @@ type counts = {
 type result = {
   patches_file : string;  (** The first part. *)
   parts : int;
+  aside_file : string;  (** Of the patches aside: there if they have parts. *)
+  aside_parts : int;
   index_file : string;
   index_bytes : int;
+  chain_file : string;
+  steps : int;  (** In this file. *)
   counts : (string * counts) list;  (** By class, as given. *)
   reasons : (string * int) list;  (** Why chunks have none, and how many. *)
 }
@@ -66,26 +76,32 @@ val default_max_bytes : int
 
 val write :
   ?max_bytes:int ->
+  ?steps:Map_format.Patch_chain.step list ->
   old:side ->
   side ->
   name:string ->
+  chain_name:string ->
   dir:string ->
   task_items:int ->
   classes:string list ->
   class_of:(int -> int) ->
   once:bool ->
-  references:(old:reader -> reader -> int -> int list) ->
+  references:(old:reader -> reader -> int -> int list list) ->
   unit ->
   result
-(** Writes the index and the patches in [dir], these in as many parts as it
-    takes for none to exceed [max_bytes] (an item whose patch alone does has
-    none), named after [name] (a data file) as {!Map_format.Patch_set} says,
-    making the patches of [task_items] items a task: [references ~old r], called
-    once for each, gives the old items to make a new one from. [class_of]: the
-    position in [classes] of the class where an item is counted. [once]: of the
-    items with the same bytes, only the first is given a patch and counted, and
-    the index names it for the others. The parts that a run before left beyond
-    the last one are deleted.
+(** Writes in [dir] the patches, in as many parts as it takes for none to exceed
+    [max_bytes] (an item whose patch alone does has none), then their index,
+    named after [name] (a data file) as {!Map_format.Patch_set} says, then
+    [chain_name], the {!Map_format.Patch_chain}: [steps], those to the old
+    build, and this one.
+
+    The patches of [task_items] items are a task: [references ~old r], called
+    once for each, gives sets of old items to make a new one from; the set that
+    gives the smallest patch is taken. [class_of]: the position in [classes] of
+    the class where an item is counted. [once]: of the items with the same
+    bytes, only the first is given a patch and counted, and the index names it
+    for the others. The parts that a run before left beyond the last one are
+    deleted.
     @raise Failure
       if the builds are the same, or if an item differs from its hash.
     @raise Invalid_argument as {!Map_format.Patch_set.writer} and [finish]. *)
