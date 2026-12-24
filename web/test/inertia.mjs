@@ -21,7 +21,7 @@
 // cap, which slows a fling down without changing its distance). Exit 1 on a failure, 2
 // when no browser starts.
 
-import { Cdp, evaluate, openPage, sleep, start, stop } from './cdp.mjs';
+import { Cdp, evaluate, openPage, sleep, startFast, stop } from './cdp.mjs';
 
 const base = process.argv[2];
 const problems = [];
@@ -539,7 +539,7 @@ async function touchTests(cdp) {
 }
 
 const tried = [];
-const browser = await start({}, tried);
+const browser = await startFast({}, tried);
 if (!browser) {
   console.log(`SKIP: no headless browser (${tried.join('; ')})`);
   process.exit(2);
@@ -554,6 +554,7 @@ const watchdog = setTimeout(async () => {
 try {
   const cdp = new Cdp(browser.ws);
   await cdp.open();
+  console.log(`GL: ${browser.gl}`);
   console.log('inertia, mouse (800 x 600):');
   await mouseTests(cdp);
   console.log('inertia, touch (412 x 915):');

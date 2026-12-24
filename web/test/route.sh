@@ -19,9 +19,11 @@
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-routing-rs/build-wasm.sh > /dev/null   # cargo does nothing when it is up to date
-(cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
-dune build --root . --build-dir "$BUILD" @web/site
+if [ -z "${NO_BUILD:-}" ]; then
+  routing-rs/build-wasm.sh > /dev/null   # cargo does nothing when it is up to date
+  (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
+  dune build --root . --build-dir "$BUILD" @web/site
+fi
 SITE=$BUILD/default/web
 CCH=${CARGO_TARGET_DIR:-routing-rs/target}/release/cch; export CCH
 # Cell packs (M8) of the routing packs, written into the site (they are derived from
@@ -44,7 +46,7 @@ for r in monaco liechtenstein luxembourg; do
     $CCH cells $pack "$SITE/data/$r" $size > /dev/null
   fi
 done
-PORT=${PORT:-8768}
+PORT=${PORT:-$(python3 web/test/free_port.py)}
 python3 web/serve.py "$SITE" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 # The native reference: cch route, run by this relay for route.mjs (node never starts it).
@@ -52,6 +54,9 @@ mkdir -p "$WORK/relay"
 web/test/native_relay.sh "$WORK/relay" "$CCH" &
 RELAY=$!
 sleep 1
+for p in $SERVER; do
+  kill -0 "$p" 2> /dev/null || { echo "route.sh: a server did not start (port $PORT taken?)" >&2; exit 1; }
+done
 python3 - "$WORK" "$PORT" "$SITE" "${OSM_NG_GL:-}" "${SHOTS:-}" "${RANDOM_QUERIES:-10000}" "${MAP:-map}" "${CELLS:-1}" "${REGIONS:-monaco liechtenstein luxembourg}" "${ROUTING_DATA:-}" <<'PY'
 import json, os, sys
 work, port, site, gl, shots, random, map_kind, cells, wanted, extra = sys.argv[1:11]

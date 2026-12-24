@@ -50,8 +50,10 @@ WORK=${WORK:-$ROOT/_build-offline/run}
 export OFFLINE_DATA="$DATA" PACKS
 CHECKS=${CHECKS:-a b c d e f g h i bench}
 REGIONS=${REGIONS:-luxembourg paris}
-dune build --root . --build-dir "$BUILD" @web/site ./tools/osmq.exe
-(cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
+if [ -z "${NO_BUILD:-}" ]; then
+  dune build --root . --build-dir "$BUILD" @web/site ./tools/osmq.exe
+  (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
+fi
 # The data sets the checks need: a and b each region, c, e, g, h and i the versions of Monaco, d, f
 # and bench Luxembourg.
 sets=
@@ -169,7 +171,7 @@ if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then
     before=$WORK/pair-routing/$n/pair.rcells n=$((n + 1))
   done
 fi
-PORT=${PORT:-8843}
+PORT=${PORT:-$(python3 web/test/free_port.py)}
 python3 - "$WORK" "$PORT" "$ROOT" "$REGEN" "$PACKS" "${OSM_NG_GL:-swiftshader}" "$CHECKS" "$REGIONS" <<'PY'
 import json, os, sys
 work, port, root, regen, packs, gl, checks, regions = sys.argv[1:9]

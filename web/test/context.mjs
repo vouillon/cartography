@@ -8,7 +8,7 @@
 // but shows a notice, whose button does; a context never restored: the notice after 3 s,
 // whose button works too. Exit 1 on a failure, 2 when no browser starts.
 
-import { Cdp, evaluate, openPage, sleep, start, stop } from './cdp.mjs';
+import { Cdp, evaluate, openPage, sleep, startFast, stop } from './cdp.mjs';
 
 const base = process.argv[2];
 const problems = [];
@@ -110,7 +110,7 @@ async function tests(cdp) {
 }
 
 const tried = [];
-const browser = await start({}, tried);
+const browser = await startFast({}, tried);
 if (!browser) {
   console.log(`SKIP: no headless browser (${tried.join('; ')})`);
   process.exit(2);
@@ -123,6 +123,7 @@ const watchdog = setTimeout(async () => {
 try {
   const cdp = new Cdp(browser.ws);
   await cdp.open();
+  console.log(`GL: ${browser.gl}`);
   console.log('context lost:');
   await tests(cdp);
 } catch (e) {

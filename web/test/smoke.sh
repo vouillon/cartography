@@ -33,16 +33,18 @@
 # on DIR and requires the same labels (text, class, position) at every stop. Then
 # web/test/inertia.mjs (flings and wheel easing through real mouse and touch events,
 # on Monaco's chunked map) and web/test/context.mjs (a lost WebGL context).
+# The pages are drawn in software GL, the same everywhere; these two on the GPU when there
+# is one (OSM_NG_GL forces either for all). NO_BUILD=1: see build.sh.
 # Prints SKIP and exits 0 when no headless browser starts.
 #
 #   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-dune build --root . --build-dir "$BUILD" @web/site
+[ -n "${NO_BUILD:-}" ] || dune build --root . --build-dir "$BUILD" @web/site
 SITE=$BUILD/default/web
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-smoke-XXXXXX")
-PORT=${PORT:-8765}
+PORT=${PORT:-$(python3 web/test/free_port.py)}
 python3 web/serve.py "$SITE" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 REF_SERVER=
@@ -52,6 +54,9 @@ if [ -n "${LABELS_REF:-}" ]; then
 fi
 trap 'kill $SERVER $REF_SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1
+for p in $SERVER $REF_SERVER; do
+  kill -0 "$p" 2> /dev/null || { echo "smoke.sh: a server did not start (port $PORT taken?)" >&2; exit 1; }
+done
 python3 - "$WORK" "$PORT" "$SITE" "${LABELS_REF:+$((PORT + 1))}" <<'PY'
 import json, math, os, sys
 work, port, site, ref_port = sys.argv[1:5]

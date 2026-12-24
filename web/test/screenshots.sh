@@ -5,15 +5,18 @@
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-dune build --root . --build-dir "$BUILD" @web/site
+[ -n "${NO_BUILD:-}" ] || dune build --root . --build-dir "$BUILD" @web/site
 OUT=web/screenshots
 mkdir -p "$OUT"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-shots-XXXXXX")
-PORT=${PORT:-8766}
+PORT=${PORT:-$(python3 web/test/free_port.py)}
 python3 web/serve.py "$BUILD/default/web" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1
+for p in $SERVER; do
+  kill -0 "$p" 2> /dev/null || { echo "screenshots.sh: a server did not start (port $PORT taken?)" >&2; exit 1; }
+done
 cat > "$WORK/plan.json" <<JSON
 { "base": "http://127.0.0.1:$PORT/", "out": "$OUT", "tmp": "$WORK", "timeout_ms": 120000,
   "shots": [

@@ -33,10 +33,10 @@
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-dune build --root . --build-dir "$BUILD" @web/site
+[ -n "${NO_BUILD:-}" ] || dune build --root . --build-dir "$BUILD" @web/site
 SITE=$BUILD/default/web
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-chunks-XXXXXX")
-PORT=${PORT:-8772}
+PORT=${PORT:-$(python3 web/test/free_port.py)}
 SLOW=$((PORT + 1))
 python3 web/serve.py "$SITE" --port "$PORT" > "$WORK/http.log" 2>&1 &
 FAST_PID=$!
@@ -44,6 +44,9 @@ python3 web/serve.py "$SITE" --port "$SLOW" --latency 40 --log "$WORK/slow.log" 
 SLOW_PID=$!
 trap 'kill $FAST_PID $SLOW_PID 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1
+for p in $FAST_PID $SLOW_PID; do
+  kill -0 "$p" 2> /dev/null || { echo "chunks.sh: a server did not start (port $PORT taken?)" >&2; exit 1; }
+done
 python3 - "$WORK" "$PORT" "$SLOW" "$SITE" "${OSM_NG_GL:-}" "${SHOTS:-}" <<'PY'
 import json, os, sys
 work, port, slow, site, gl, shots = sys.argv[1:7]

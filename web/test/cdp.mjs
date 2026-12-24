@@ -116,6 +116,26 @@ export async function start(plan, tried, gl = defaultGl) {
   return null;
 }
 
+// As start, for the suites that check motion and state rather than pixels: on the GPU when
+// the browser has WebGL2 with it, else in software, several times slower. OSM_NG_GL forces one.
+export async function startFast(plan, tried) {
+  for (const gl of process.env.OSM_NG_GL ? [process.env.OSM_NG_GL] : ['gpu', 'swiftshader']) {
+    const browser = await start(plan, tried, gl);
+    if (!browser) continue;
+    const cdp = new Cdp(browser.ws);
+    await cdp.open();
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    const ok = await evaluate(cdp, sessionId, "!!document.createElement('canvas').getContext('webgl2')").catch(() => false);
+    await cdp.send('Target.closeTarget', { targetId });
+    cdp.ws.close();
+    if (ok) return browser;
+    tried.push(`${gl}: no WebGL2`);
+    await stop(browser);
+  }
+  return null;
+}
+
 // Attaches to a running browser: its WebSocket endpoint from
 // http://HOST:PORT/json/version (a desktop Chrome started with --remote-debugging-port,
 // or Chrome on a phone through `adb forward tcp:PORT localabstract:chrome_devtools_remote`).

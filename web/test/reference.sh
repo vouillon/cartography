@@ -10,14 +10,17 @@ DB=$1
 [ -d "$DB" ] || { echo "usage: $0 MONACO_DB"; exit 2; }
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-dune build --root . --build-dir "$BUILD" ./tools/osmq.exe @web/site
+[ -n "${NO_BUILD:-}" ] || dune build --root . --build-dir "$BUILD" ./tools/osmq.exe @web/site
 OSMQ=$PWD/$BUILD/default/tools/osmq.exe
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-reference-XXXXXX")
-PORT=${PORT:-8767}
+PORT=${PORT:-$(python3 web/test/free_port.py)}
 python3 web/serve.py "$BUILD/default/web" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1
+for p in $SERVER; do
+  kill -0 "$p" 2> /dev/null || { echo "reference.sh: a server did not start (port $PORT taken?)" >&2; exit 1; }
+done
 VIEWS="whole:7.4200:43.7380:14.3 harbour:7.4245:43.7350:16.2 street:7.4275:43.7395:18.2"
 python3 - "$WORK" "$PORT" $VIEWS <<'PY'
 import json, sys
