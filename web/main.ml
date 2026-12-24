@@ -4339,6 +4339,20 @@ let load_icons app m ~url =
   in
   attempt 2000.
 
+(* The name on the site of a file that web/deploy.py names after its contents: it puts
+   them at the head of this program's script. Its own name on a site not deployed. *)
+let deployed file =
+  let names = Js.Unsafe.get Js.Unsafe.global (Js.string "osmNgFiles") in
+  if not (Js.Optdef.test names) then file
+  else
+    Js.Optdef.case
+      (Js.Unsafe.get names (Js.string file))
+      (fun () -> file)
+      Js.to_string
+
+let routing_wasm () =
+  Option.value (param "wasm") ~default:(deployed "data/routing.wasm")
+
 let fetch_buffer url =
   Fetch.fetch (Js.string url)
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
@@ -4348,7 +4362,7 @@ let fetch_buffer url =
 
 (* The routing of another version than the page's, in a runtime of its own. *)
 let open_routing ~url buf =
-  fetch_buffer (Option.value (param "wasm") ~default:"data/routing.wasm")
+  fetch_buffer (routing_wasm ())
   |> Promise.then_ Routing.instantiate
   |> Promise.then_ (fun exports ->
       match Routing.open_any ?store:!Offline.store exports buf ~url with
@@ -4720,7 +4734,8 @@ let load_tricodec ~chunked =
   | false, _ | _, Some ("ocaml" | "bytes") -> Promise.resolve ()
   | _ ->
       fetch_buffer
-        (Option.value (param "tricodec") ~default:"data/tricodec.wasm")
+        (Option.value (param "tricodec")
+           ~default:(deployed "data/tricodec.wasm"))
       |> Promise.then_ (fun buf ->
           Tri_wasm.compile buf
           |> Promise.then_ (fun m ->
@@ -4744,7 +4759,7 @@ let rec load_routing ~pack =
   | Some url -> load_routing_from url
 
 and load_routing_from url =
-  let wasm = Option.value (param "wasm") ~default:"data/routing.wasm" in
+  let wasm = routing_wasm () in
   let t0 = now () in
   Promise.all
     [

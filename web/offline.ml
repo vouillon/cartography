@@ -470,7 +470,7 @@ let shell_urls () =
                       new URL('store_worker.js', location.href).href, new URL('store_hash.js', location.href).href,
                       new URL('decode_worker.js', location.href).href];
           if (new URL(location.href).searchParams.has('dem')) {
-            urls.push(new URL('dem_worker.js', location.href).href, new URL('data/dem.wasm', location.href).href);
+            urls.push(new URL('dem_worker.js', location.href).href, new URL((globalThis.osmNgFiles || {})['data/dem.wasm'] || 'data/dem.wasm', location.href).href);
           }
           performance.getEntriesByType('resource').forEach(function (e) {
             var u = new URL(e.name);

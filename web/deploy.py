@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -30,6 +31,9 @@ JSON = "application/json; charset=utf-8"
 STATIC = ["icon.svg", "manifest.webmanifest", "store_worker.js", "store_hash.js",
           "decode_worker.js", "dem_worker.js"]
 DECODERS = ["data/dem.wasm", "data/tricodec.wasm", "data/routing.wasm"]
+# Those that load them, and find their names there (names).
+LOADERS = ["main.bc.js", "main.bc.wasm.js", "dem_worker.js"]
+HASHED = re.compile(r"data/\w+-[0-9a-f]{16}\.wasm")
 PROGRAMS = ["label_worker", "patch_worker", "main"]
 # After everything they refer to.
 LAST = ["index.html", "sw.js"]
@@ -47,10 +51,8 @@ def headers(rel):
         return "application/manifest+json; charset=utf-8", HOUR
     if rel.endswith(".svg"):
         return "image/svg+xml", "public, max-age=86400"
-    if ".wasm.assets/" in rel:  # named after their contents
+    if ".wasm.assets/" in rel or HASHED.fullmatch(rel):  # named after their contents
         return "application/wasm", "public, max-age=31536000, immutable"
-    if rel.endswith(".wasm"):
-        return "application/wasm", HOUR
     raise ValueError(f"unclassified file: {rel}")
 
 
@@ -61,8 +63,8 @@ def build():
                     "--profile", "release", *targets], cwd=ROOT, check=True)
 
 
-def site():
-    """(served path, local file) in upload order."""
+def files_of_site():
+    """(path, local file) in upload order."""
     web, out = ROOT / "web", ROOT / BUILD / "default/web"
     files = []
     for p in PROGRAMS:
@@ -78,6 +80,18 @@ def site():
     if missing:
         sys.exit("missing: " + ", ".join(missing))
     return files
+
+
+def site():
+    """(served path, contents) in upload order. The decoders and the routing runtime are
+    named after their contents, so that no cache gives a page those of another build;
+    the scripts that load them begin with their names, and are never served with others."""
+    files = [(rel, path.read_bytes()) for rel, path in files_of_site()]
+    names = {rel: f"{rel[:-5]}-{hashlib.sha256(body).hexdigest()[:16]}.wasm"
+             for rel, body in files if rel in DECODERS}
+    line = f"globalThis.osmNgFiles={json.dumps(names, separators=(',', ':'))};\n".encode()
+    return [(names.get(rel, rel), line + body if rel in LOADERS else body)
+            for rel, body in files]
 
 
 def build_list(files):
@@ -157,8 +171,7 @@ def main():
     if not args.no_build:
         build()
     plan = []
-    for rel, path in site():
-        body = path.read_bytes()
+    for rel, body in site():
         plan.append((rel, body, *headers(rel)))
     # Last: it names all the others.
     plan.append(("build.json", build_list([item[:2] for item in plan]), JSON, "no-cache"))

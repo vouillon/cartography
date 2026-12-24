@@ -175,6 +175,13 @@ stored compressed (Brotli at its highest level: Cloudflare's own is faster but a
 quarter larger). `build.json`, uploaded last, lists the files with their SHA-256: browsers
 keep whole builds, and use a new one from the next page they open ("Service worker").
 
+`routing.wasm`, `tricodec.wasm` and `dem.wasm` are published under names with a hash of
+their contents (`data/routing-0123456789abcdef.wasm`), which caches keep for ever: a page
+never gets one of another build. The scripts that load them begin with a line that gives
+their names (`osmNgFiles`); without it, on a site that is not deployed, they load the plain
+names. `python3 web/test/deploy_test.py` publishes two builds in a directory and opens them
+in a browser.
+
 ```sh
 python3 web/deploy.py --profile cloudflare --dry-run
 python3 web/deploy.py --profile cloudflare
@@ -3123,7 +3130,7 @@ the partition".
 
 URL parameters: `routing=` (the routing pack; by default the file next to the map pack
 with the extension `.routing`, when it exists; `routing=0` gives the plain viewer),
-`wasm=` (default `data/routing.wasm`), `profile=car|bicycle|foot`,
+`wasm=` (default `data/routing.wasm`, or its published name), `profile=car|bicycle|foot`,
 `route=lon,lat;lon,lat` (the points at load, the stops between the first and the last).
 
 **Names.** The chunks and the index of `NAME.rcells` are `NAME.rchunks` and `NAME.rcellsidx`,
