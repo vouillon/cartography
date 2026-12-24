@@ -108,8 +108,9 @@ val route_bounds : t -> (float * float * float * float) option
 val route_key : t -> int * int * float
 (** Differs from one route computed to the next. *)
 
-val shows_climbs : t -> bool
-(** Climbs are in colour: not by car, nor with [slopes:false] at {!create}. *)
+val climb_scale : t -> float array
+(** {!Elevation_profile.climb_scale} of the profile; empty too with
+    [slopes:false] at {!create}. *)
 
 val set_climbs : t -> int array -> unit
 (** Colours the climbs, from their levels ({!Elevation_profile.climbs}) at the

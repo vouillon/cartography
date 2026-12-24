@@ -1380,7 +1380,7 @@ let install_panel app r =
           | None -> ""
           | Some rel -> (
               Elevation_profile.set_route elevation
-                ~coloured:(Route_ui.shows_climbs r) ~key:(Route_ui.route_key r)
+                ~scale:(Route_ui.climb_scale r) ~key:(Route_ui.route_key r)
                 ~length_m:dist_m (fun () -> Route_ui.samples r);
               if
                 Elevation_profile.sample elevation (fun ~fx ~fy ->

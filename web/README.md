@@ -333,7 +333,8 @@ a long route seen whole has coarse heights, refined where it is zoomed in. Every
 keeps the finest height seen while the route lasts.
 
 On foot and by bike, the climbs are in colour, on the map and in the chart, with a key below
-it: from 3%, 6% and 10%; the flat, the descents and what has no known height keep the colour
+it: from 3%, 6% and 10% by bike, from 10%, 20% and 30% on foot
+(`Elevation_profile.climb_scale`); the flat, the descents and what has no known height keep the colour
 of the route (`slopes=0`: all of it). A stretch shorter than a fortieth of the route (250 m
 to 1 km) is merged with its neighbour of the closest slope, and the colour of a block is that
 of its slope from end to end: a short wall in a gentle climb does not show, pointing at the

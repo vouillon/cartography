@@ -23,15 +23,19 @@ val resample :
     included. *)
 
 val set_route :
-  ?coloured:bool ->
+  ?scale:float array ->
   t ->
   key:int * int * float ->
   length_m:float ->
   (unit -> (float * float * float) list) ->
   unit
 (** The line {!resample}d, asked for only when [key] is not that of the last.
-    Heights known are kept; the others are for {!sample} to find. With
-    [coloured] (default [false]), the climbs show in colour, with a key. *)
+    Heights known are kept; the others are for {!sample} to find. With [scale]
+    ({!climb_scale}; default empty), the climbs show in colour, with a key. *)
+
+val climb_scale : profile:string -> float array
+(** The slopes, in %, from which a climb has the first, second and third colour
+    for a routing profile; empty by car. *)
 
 val clear : t -> unit
 
@@ -40,7 +44,7 @@ val climb_colour : int -> (int * int * int) option
 
 val climbs : t -> int array
 (** The level of steepness at each sample, in blocks long enough to be seen;
-    empty for a route not [coloured]. *)
+    empty for a route without [scale]. *)
 
 val sample : t -> (fx:float -> fy:float -> (float * int) option) -> bool
 (** Whether some changed. Looks the heights up again (with their level: finer
