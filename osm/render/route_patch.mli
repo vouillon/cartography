@@ -26,7 +26,8 @@
 type pack
 
 val read_pack : string -> pack
-(** From the manifest, [NAME.rcells], the other files next to it.
+(** From the manifest, [NAME.rcells], the other files next to it, of the same
+    name or of that which it gives.
     @raise Failure if an index page differs from its hash.
     @raise Map_format.Container.Format_error *)
 

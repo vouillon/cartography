@@ -979,7 +979,7 @@ fn chunk_parts_split_and_validation() {
     assert_eq!(joined, cp.chunks);
 
     // Rewritten manifest loads unchanged .rcellsidx pages and validates every chunk.
-    let split_manifest = rewrite_manifest_with_parts(&cp.manifest, &cuts).unwrap();
+    let split_manifest = rewrite_manifest_with_parts(&cp.manifest, &cuts, None).unwrap();
     let mut mf2 = Manifest::from_bytes(&split_manifest).unwrap();
     assert_eq!(mf2.chunk_parts, cuts);
     for pg in 0..mf2.pages.len() {
@@ -1038,10 +1038,151 @@ fn chunk_parts_split_and_validation() {
         .unwrap();
     let (rb, re) = mf.range(first_root).unwrap();
     let mid = rb + (re - rb) / 2;
-    let bad_cross = rewrite_manifest_with_parts(&cp.manifest, &[mid]).unwrap();
+    let bad_cross = rewrite_manifest_with_parts(&cp.manifest, &[mid], None).unwrap();
     assert!(Manifest::from_bytes(&bad_cross).is_err());
-    let bad_order = rewrite_manifest_with_parts(&cp.manifest, &[cuts[0], cuts[0]]).unwrap();
+    let bad_order = rewrite_manifest_with_parts(&cp.manifest, &[cuts[0], cuts[0]], None).unwrap();
     assert!(Manifest::from_bytes(&bad_order).is_err());
-    let bad_past = rewrite_manifest_with_parts(&cp.manifest, &[total]).unwrap();
+    let bad_past = rewrite_manifest_with_parts(&cp.manifest, &[total], None).unwrap();
     assert!(Manifest::from_bytes(&bad_past).is_err());
+}
+
+/// A manifest that names its data (`data_file`): the rest as without, whatever
+/// the number of parts; a reader from before refuses it; bad names, names in
+/// the wrong version and damaged manifests are errors, not panics.
+#[test]
+fn named_manifest() {
+    use cch_build::cch::cells::{MANIFEST_MAGIC, NAMED_VERSION, VERSION, is_data_name};
+    use cch_build::cch::flat::Container;
+    use cch_build::cells::rewrite_manifest_with_parts;
+    use cch_build::runtime::Runtime;
+
+    let mut rng = Rng::new(43);
+    let sy = synth::pack_grouped(&mut rng, 400, 1000.0, false, &[0, 1, 1, 1]);
+    let pack = Pack::from_bytes(&sy.bytes).expect("pack");
+    let cp = split_with(
+        &pack,
+        &CutOptions {
+            max_vertices: 30,
+            max_bytes: u64::MAX,
+            cells: 0,
+            piece_max_arcs: 64,
+            page_cells: 4,
+            ..Default::default()
+        },
+    );
+    let plain = Manifest::from_bytes(&cp.manifest).unwrap();
+    assert_eq!(plain.data_file, None);
+    assert_eq!(plain.data_prefix("d/france"), "d/france");
+    assert_eq!(
+        rewrite_manifest_with_parts(&cp.manifest, &[], None).unwrap(),
+        cp.manifest,
+        "without a name, the same bytes"
+    );
+    let first_root = (0..plain.chunk_count()).find(|&i| plain.chunk(i).is_some());
+    let cut = plain.range(first_root.unwrap()).unwrap().1;
+    let name = "france-20261222.rchunks";
+    for cuts in [vec![], vec![cut]] {
+        let named = rewrite_manifest_with_parts(&cp.manifest, &cuts, Some(name)).unwrap();
+        let mf = Manifest::from_bytes(&named).unwrap();
+        assert_eq!(mf.data_file.as_deref(), Some(name));
+        assert_eq!(mf.chunk_parts, cuts);
+        assert_eq!(mf.data_prefix("d/france"), "d/france-20261222");
+        assert_eq!(mf.data_prefix("france"), "france-20261222");
+        assert_eq!(mf.pages.len(), plain.pages.len());
+        assert_eq!(mf.chunks, plain.chunks);
+        assert!(Runtime::open_cells(&named).is_ok());
+        // What a reader from before does.
+        assert!(matches!(
+            Container::parse(&named, MANIFEST_MAGIC, VERSION),
+            Err(cch_build::cch::Error::BadVersion(NAMED_VERSION))
+        ));
+        // Named again, or no longer.
+        let again = rewrite_manifest_with_parts(&named, &cuts, Some("b.rchunks")).unwrap();
+        let mf = Manifest::from_bytes(&again).unwrap();
+        assert_eq!(mf.data_file.as_deref(), Some("b.rchunks"));
+        assert_eq!(
+            rewrite_manifest_with_parts(&named, &cuts, None).unwrap(),
+            rewrite_manifest_with_parts(&cp.manifest, &cuts, None).unwrap()
+        );
+    }
+
+    let named = rewrite_manifest_with_parts(&cp.manifest, &[], Some(name)).unwrap();
+    let at = named
+        .windows(name.len())
+        .position(|w| w == name.as_bytes())
+        .unwrap();
+    let long = format!("{}.rchunks", "a".repeat(248));
+    let bad = [
+        "",
+        ".rchunks",
+        "france",
+        "france.chunks",
+        "../france.rchunks",
+        "/etc/france.rchunks",
+        "a\\france.rchunks",
+        "https:france.rchunks",
+        "france?.rchunks",
+        "france#.rchunks",
+        "france%2f.rchunks",
+        "fran ce.rchunks",
+        "france\n.rchunks",
+        "france\0.rchunks",
+        "france\x7f.rchunks",
+        ".france.rchunks",
+        &long,
+    ];
+    for s in bad {
+        assert!(!is_data_name(s), "{s:?}");
+        assert!(rewrite_manifest_with_parts(&cp.manifest, &[], Some(s)).is_err());
+        // In a file, where there is room for it.
+        if s.len() == name.len() {
+            let mut b = named.clone();
+            b[at..at + s.len()].copy_from_slice(s.as_bytes());
+            assert!(Manifest::from_bytes(&b).is_err(), "{s:?}");
+        }
+    }
+    for c in [b'/', b'\\', b'?', b'#', b'%', b':', b' ', 0, 0x7f, 0xff] {
+        for i in [0, 7, name.len() - 1] {
+            let mut b = named.clone();
+            b[at + i] = c;
+            assert!(Manifest::from_bytes(&b).is_err(), "{c} at {i}");
+        }
+    }
+    assert!(is_data_name("Île-de-France.rchunks"));
+    assert!(is_data_name(&long[1..]));
+
+    // The version without the section, the section without the version.
+    let mut b = named.clone();
+    b[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    assert!(Manifest::from_bytes(&b).is_err());
+    let mut b = cp.manifest.clone();
+    b[8..12].copy_from_slice(&NAMED_VERSION.to_le_bytes());
+    assert!(Manifest::from_bytes(&b).is_err());
+
+    // Damaged anywhere: refused, or read with a good name.
+    let mut read = 0;
+    for round in 0..4000 {
+        let mut b = named.clone();
+        for _ in 0..1 + rng.below(3) {
+            let i = if rng.chance(0.3) {
+                at + rng.below(name.len() as u64) as usize
+            } else {
+                rng.below(b.len() as u64) as usize
+            };
+            b[i] = if rng.chance(0.5) {
+                b[i] ^ (1 << rng.below(8))
+            } else {
+                rng.next_u64() as u8
+            };
+        }
+        if round % 10 == 0 {
+            b.truncate(rng.below(b.len() as u64) as usize);
+        }
+        if let Ok(mf) = Manifest::from_bytes(&b) {
+            read += 1;
+            assert!(is_data_name(mf.data_file.as_deref().unwrap()));
+        }
+    }
+    eprintln!("{read} of 4000 damaged manifests read");
+    assert!(read < 4000);
 }

@@ -4,8 +4,8 @@
 # for the checks (a: warm reload without range requests; b: the server stopped, same
 # pixels and route; c: a regenerated map and cell pack, nothing stale drawn nor routed
 # on; d: eviction under a small cap; e: a map updated on the server while a region of the
-# version before is downloaded; f: region download, then offline views and routes
-# equal to native full-graph routes; g: several regions updated together; h: an
+# version before is downloaded, and its cell pack replaced by ones that name their data;
+# f: region download, then offline views and routes equal to native full-graph routes; g: several regions updated together; h: an
 # update through patches; i: a small update installed by itself; bench: frame times of a cold benchmark path with
 # the chunks from the network and from the store).
 #
@@ -132,6 +132,17 @@ if [ -n "$REGEN" ] && { has "$CHECKS" e || has "$CHECKS" g || has "$CHECKS" h ||
     done
   done
 fi
+# e: cell packs with names of their own, after v1's which has none: with an index, v4 in parts.
+if [ -n "$REGEN" ] && has "$CHECKS" e; then
+  mkdir -p "$WORK/named" "$WORK/paged"
+  CCH=${CARGO_TARGET_DIR:-$ROOT/routing-rs/target}/release/cch
+  "$CCH" cells "$PACKS/monaco.routing" "$WORK/paged/v2" --max-bytes 32768 --cells 0 --page-cells 4 > /dev/null
+  "$CCH" cells "$PACKS/monaco.routing" "$WORK/paged/v4" --max-bytes 36864 --cells 0 --page-cells 4 > /dev/null
+  "$CCH" cell-split "$WORK/paged/v2" "$WORK/named" --name regen-v2 > /dev/null
+  "$CCH" cell-split "$WORK/paged/v4" "$WORK/named" --name regen-v4 --max-bytes 80000 > /dev/null
+  map_patch "$REGEN/v1/regen.rcells" "$WORK/named/regen-v2.rcells" "$WORK/named"
+  map_patch "$WORK/named/regen-v2.rcells" "$WORK/named/regen-v4.rcells" "$WORK/named"
+fi
 if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then
   mkdir -p "$WORK/pair"
   before=
@@ -185,7 +196,7 @@ if regen:
     plan['regen'] = {'dir': regen, 'view': [7.4225, 43.7342, 16], 'route': [[7.4206, 43.7312], [7.4235, 43.7355]],
                      'midView': [7.4180, 43.7320, 17], 'panTo': [[7.4330, 43.7470, 17], [7.4250, 43.7400, 13], [7.4250, 43.7400, 11]],
                      'midRoute': [[7.4130, 43.7280], [7.4380, 43.7480]], 'native': f'{packs}/monaco.routing',
-                     'dated': f'{work}/dated', 'regionView': [7.4225, 43.7342, 15]}
+                     'dated': f'{work}/dated', 'named': f'{work}/named', 'regionView': [7.4225, 43.7342, 15]}
 if os.path.exists(f'{site}/data/luxembourg.rcells'):
     # d: a cap between the first view and route (1.25 MB stored) and the whole path (3.46
     # MB on December 16, under the 4 MB cap of before, which evicted 40 files with cell

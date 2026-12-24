@@ -1,3 +1,17 @@
+let max_name = 255
+
+(* In the directory of the manifest, whatever a file says: these names are put in URLs. *)
+let is_name s =
+  let n = String.length s in
+  n > 0 && n <= max_name
+  && (not (Char.equal s.[0] '.'))
+  && String.for_all
+       (function
+         | '/' | '\\' | '?' | '#' | '%' | ':' | '\000' .. '\032' | '\127' ->
+             false
+         | _ -> true)
+       s
+
 let of_offset (parts : float array) offset =
   let n = Array.length parts in
   if n = 0 then (0, 0.)

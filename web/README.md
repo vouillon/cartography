@@ -180,59 +180,107 @@ python3 web/deploy.py --profile cloudflare --dry-run
 python3 web/deploy.py --profile cloudflare
 ```
 
-`web/deploy_map.py` uploads a map. Its data files get a dated name and are cached for
-ever; `data/france.map`, small and uploaded last, names them. Replacing it switches the
-site to the new map at once, while open pages and the manifests that browsers have stored
-still find the previous files: keep those for some weeks. The manifest and the JSON files
-are stored compressed (Brotli). Deploy the viewer first when the format changed.
+## Publishing a map and its routing
+
+`web/deploy_map.py` uploads a map, its routing cell pack, or both. Their data files get a dated
+name and are cached for ever; the manifests, `data/france.map` and `data/france.rcells`, small
+and uploaded last, name them. Replacing these switches the site to the new version at once,
+while open pages and the manifests that browsers have stored still find the previous files.
+
+A release of both, from the new map and cell pack to the cleanup (`NEW` and `OLD` are
+directories, one per release; `OLD` is that of the version on the site):
 
 ```sh
-osmq map-split france.map --out DIR --name france-20261222 --icons-file
-python3 web/deploy_map.py DIR/france-20261222.map --as france --profile cloudflare
+# 1. The packs, the routing from the partition of the one before ("Updating a pack" below).
+osmq routing-pack NEW.db --map NEW/france.map --out NEW/france.routing --cells \
+  --previous OLD/france.partition --partition-out NEW/france.partition
+# 2. As published: dated names, parts of at most 480 MB. NEW/france.* are not needed after,
+#    but the partition.
+osmq map-split NEW/france.map --out NEW --name france-20261222 --icons-file
+cch cell-split NEW/france NEW --name france-20261222
+# 3. The patches from the version on the site, and the chains.
+osmq map-patch OLD/france-20261201.map NEW/france-20261222.map
+osmq map-patch OLD/france-20261201.rcells NEW/france-20261222.rcells
+# 4. The viewer first, if the version of a manifest is new to it (with routing.wasm, which
+#    deploy.py does not build), then the data.
+routing-rs/build-wasm.sh
+python3 web/deploy.py --profile cloudflare
+python3 web/deploy_map.py NEW/france-20261222.map NEW/france-20261222.rcells \
+  --as france --profile cloudflare --dry-run        # then without --dry-run
+# 5. Later: what is no longer used.
+python3 web/clean_map.py --map france --profile cloudflare           # only lists
+python3 web/clean_map.py --map france --profile cloudflare --delete
 ```
 
-With `osmq map-patch`, run between the two, browsers update their downloaded regions from
-patches ("Offline" below) instead of whole chunks:
+When only the map or only the routing changes, leave out the lines of the other; for the first
+release, those with `OLD`.
+A cell pack on the site without a name (before `cell-split --name`) is updated in the same way:
+its manifest is `OLD/france.rcells`, as it was uploaded.
 
-```sh
-osmq map-patch OLD-DIR/france-20261201.map DIR/france-20261222.map
-```
+**Keep here**, until the next release: the directory of the last version published, whole, as it
+was published: its manifests above all, its data files, its two `*.patchchain`, and the partition
+of its routing. Nothing from before. Without a `.patchchain`, the chain begins again there, and
+`map-patch` says so: browsers that hold a version before that one fetch whole chunks. Without the
+partition, the new pack is cut afresh and its patches are large.
 
-Each release makes patches from the version published just before it, and from no other: a
-browser several versions behind applies those of each release in turn. So of the older
-versions, keep:
+**The patches.** Each release makes them from the version published just before it, and from no
+other: a browser several versions behind applies those of each release in turn ("Offline" below).
+The map and its routing have separate chains. Between two files with the same content `map-patch`
+makes no patches, and says so. No file of patches is larger than 480 MB (`--max-mb`), for the CDN
+to cache it: beyond that they are cut as the data is. The names of the files of patches are never
+used twice: they are cached for ever. That of a chain is, if a version is published again after
+another one: it is cached as the manifest, for an hour.
 
-- the last version published, as it was: its manifest above all, its data files, and its
-  `NAME.NEW.patchchain` (NEW: the identity of its manifest), which this command wrote for it
-  and reads again (next to the old manifest, or `--chain FILE`). Without that file the chain
-  begins again there, and the command says so: browsers that hold a version before that one
-  fetch whole chunks;
-- on the server, the patches of the releases before (`*.patches`, `*.patchidx`), as long as
-  browsers that old are to update through them. Once some are deleted, the browsers that
-  would need them fetch whole chunks.
+**What `deploy_map.py` does**, in this order, so that nothing is named before it is there:
 
-The same for the routing, from the files of each version as they were published (after
-`cch cell-split`, if it was run):
+1. the data, then the patches, then their indexes (`NAME.OLD.patchidx`), by which clients find
+   the patches. Those already in the bucket are skipped, so a run cut short goes on where it was;
+2. the icons, and the lists of regions, places and metro lines;
+3. the chains (`NAME.NEW.patchchain`), by which they find the indexes;
+4. the manifest of the routing, then the map's. The update of the regions reads the map's first:
+   when it finds the new map, it finds the new routing too, and there is one update, not two. A
+   page opened in between gets the old map with the new routing, which is no worse than a day
+   when only one of them changed: each names its own files, which are all there, and both are in
+   their own coordinates. The caches of the CDN make such pairs, in either order, for up to an
+   hour anyway;
+5. a copy of each manifest, `data/versions/france/NAME.map`, for `clean_map.py`. Nothing else
+   reads it. After the manifest, as it tells that the version was served, and since when: it is
+   written again when a version is published again. That of the version replaced is written
+   before step 4 if it is missing.
 
-```sh
-osmq map-patch OLD-DIR/france.rcells DIR/france.rcells
-```
+It refuses, before uploading anything: a name without a date, a manifest that does not name its
+data, a file missing or of another length, one of 512 MB or more (Cloudflare would not cache it),
+other contents under a name already used, a chain that does not end at the manifest, or whose
+last step lacks a file. It only warns when no patches lead from the version on the site to the
+new one, or when those of an earlier step have gone: browsers then fetch whole the chunks that
+changed in their regions, by themselves only if that is a small update. `--dry-run` reads the
+bucket and says each file that would be written. The manifests, the chains and the JSON files are
+stored compressed (Brotli), those of the map and of the routing alike.
 
-It writes in `DIR`, to publish next to `france.rchunks`, in this order, before the new
-`france.rcells`: `france.NEW.OLD.patches`, `france.NEW.OLD.patchidx`, then
-`france.NEW.patchchain`. `NEW` and `OLD` are the identities of the two manifests. The first
-two names are never used twice: cache them for ever. The last one is written again if a
-version is published again after another one: cache it as the manifest, not for ever. The
-patches are small only if the new pack was built from the partition of the old one (`osmq
-routing-pack --previous`).
+**What `clean_map.py` removes**: the data files (chunks, their parts, indexes, icons) of the
+versions of one map, and separately of its routing, which are not
 
-The map and its routing have separate chains: when only one of them changes, run the command
-for that one only. Between two files with the same content it makes no patches, and says so.
+- the current one, or the one before;
+- published after the current one (which then came back, or is about to be replaced);
+- served or uploaded in the last 30 days (`--days`): open pages and stored manifests may still
+  use them. The bucket has the dates of the uploads only; nothing says when a file was last used.
 
-No file of patches is larger than 480 MB (`--max-mb`), for the CDN to cache it: beyond
-that they are cut as the data is, into `NAME.OLD.patches`, `NAME.OLD.001.patches`, ...
-Publish all the parts, and those of `NAME.OLD.aside.patches`, before the index, and the
-chain after it (`deploy_map.py` does).
+The order of the versions and the time each was served come from the copies of the manifests and
+their dates; for those from before the copies, from the names and the dates of their files.
+
+**Check the first cleanups**: without a copy, the files of an upload that was given up look like
+those of a version that was served. They can then be taken for the version before, and the real one
+be listed for deletion. Before confirming, check that the line "the version before" names the
+version that was really on the site before the current one. This cannot happen once both were
+published with their copies.
+
+The patches stay, unless `--patches-older-than MONTHS` is given: then the steps
+older than that go, from the old end of the chain, never the last one; browsers with an older
+version than what remains fetch whole chunks. It never touches what another manifest of the bucket
+names (maps can share files), nor what it does not know to be of this map, which it lists. It
+stops if a manifest cannot be read, or if the current version is not whole. It always prints
+everything first; it deletes only with `--delete`, and once the sentence it asks for is typed in
+the terminal.
 
 ## Turning the map
 
@@ -2992,6 +3040,13 @@ with the extension `.routing`, when it exists; `routing=0` gives the plain viewe
 `wasm=` (default `data/routing.wasm`), `profile=car|bicycle|foot`,
 `route=lon,lat;lon,lat` (the points at load, the stops between the first and the last).
 
+**Names.** The chunks and the index of `NAME.rcells` are `NAME.rchunks` and `NAME.rcellsidx`,
+unless the manifest names them: with `cch cell-split PACK DIR --name france-20261222` (even if
+there is only one part), it has a section `data_file`, `france-20261222.rchunks`, and its version
+is 8 instead of 7; the chunks and the index are the same. So the manifest can be published under
+another name, as a map's. A viewer from before that refuses it, and shows the map without
+routing: it never looks for the chunks in the wrong files.
+
 **Stops.** A route can have up to 8 stops between its ends: "Add stop" in the panel (then a
 tap on the map) or in a place's card puts one where it costs the shortest detour, and
 dragging the route with the mouse adds one there. The panel's rows move a stop earlier or
@@ -3168,7 +3223,7 @@ network (`cache: no-cache`: a few bytes when unchanged). If it has not answered 
 250 ms, the page starts from the stored copies; the answer, when it is another version,
 is kept aside for the next visit with a network (`d/ID.next`) and a message says so. The page never
 changes version while open. Their identity is the hash of their bytes
-(SHA-256/128 for a map manifest of version 8 and a `.rcells` of version 7, read from their
+(SHA-256/128 for a map manifest of version 8 and a `.rcells` of version 7 or 8, read from their
 headers; BLAKE2b-128 for older ones, so that a file unchanged since an older store keeps
 its identity). A new
 identity replaces the stored copy (one atomic write) and the previous version's files
@@ -3284,7 +3339,7 @@ beside it, from the one of them that gives the shortest, when that is worth it, 
 that the others stay next to one another and are fetched by long ranges.
 
 The routing cell pack has its own files, made by the same command from the two `.rcells`. As
-its files keep their names from a build to the next, the patches have both identities in
+its files may keep their names from a build to the next, the patches have both identities in
 theirs: `NAME.NEW.OLD.patches` and `NAME.NEW.OLD.patchidx`. A chunk is made from a single old
 one: a geometry chunk or a cell from the one with the most of its edges; a separator piece,
 its metrics and an index page from the one at the same place. The old chunks to compare are
@@ -3343,9 +3398,10 @@ What the page does (`patches.ml`, `patch_plan.mli`):
 - The patches of the map and those of the routing do not depend on each other: without the
   ones, or if their file cannot be fetched, the others are used all the same.
 
-The routing's files are not dated: when `NAME.rchunks` is replaced, a page still open on
-the version before has its new range requests refused (state `Stale`), and the held
-version routes from the store only.
+The routing's files have names of their own too, when its manifest names them (`cch cell-split
+--name`). For a pack without, when `NAME.rchunks` is replaced, a page still open on the version
+before has its new range requests refused (state `Stale`), and the held version routes from the
+store only.
 
 **Architecture: a dedicated worker, one OPFS file per chunk.** Measured in headless
 Chrome (200 files of 128 KiB, main-thread time from CDP `Performance.getMetrics`):
@@ -3444,7 +3500,8 @@ cap (the path of views and routes stores 3.5 MB): evictions, the store under the
 (e) a map updated with a region downloaded, its data files under new names or replaced in
 place: the newest version online, the region's whole offline, a slow network, the
 connection lost while on the newest, the update killed on the way then resumed, a second
-tab, a third version, stores without a version recorded;
+tab, a third version, stores without a version recorded; its cell pack replaced by one that
+names its data, then by another: a page open on each goes on routing, the region is updated;
 (f) region download, then offline: views and pans inside the region complete, random
 routes equal the native full-graph routes (hybrid) and the online strict routes
 (strict); (g) several regions updated at once, then with a new one downloaded; (h) an
@@ -3512,6 +3569,7 @@ web/test/route.sh                                # routing in both builds agains
 SHOTS=1 web/test/route.sh                        # also writes web/screenshots/*-route*.png
 MAP=pack web/test/route.sh                       # the same on the M6a packs
 (cd routing-rs && cargo test --offline)          # runtime against Dijkstra, brute force
+python3 web/test/deploy_map_test.py              # publishing and cleanup, on a bucket in memory
 node routing-rs/cch/wasm-smoke.mjs web/data/routing.wasm web/data/monaco.routing \
   routing-rs/target/release/cch                  # the wasm module = native, under Node
                                                  # (2000 queries per metric by default)

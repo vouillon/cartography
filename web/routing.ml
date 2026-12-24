@@ -152,10 +152,10 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
 
 (* ---- Cell packs (format 7) ---- *)
 
-let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t)
-    ~index_url ~chunks_url =
+let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t) ~url =
   let src = Pack_source.of_array_buffer manifest in
   let m = Route_pack.read_cells_manifest src in
+  let index_url, chunks_url = Route_pack.cells_files m ~manifest:url in
   let page_keys =
     match store with
     | Some _ ->
@@ -953,21 +953,6 @@ let close t =
     t.out <- Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout 0
   end
 
-let replace_ext url ext =
-  let cut =
-    match (String.index_opt url '?', String.index_opt url '#') with
-    | Some q, Some h -> Some (min q h)
-    | Some q, None -> Some q
-    | None, Some h -> Some h
-    | None, None -> None
-  in
-  match cut with
-  | None -> Filename.remove_extension url ^ ext
-  | Some i ->
-      let base = String.sub url 0 i in
-      let suffix = String.sub url i (String.length url - i) in
-      Filename.remove_extension base ^ ext ^ suffix
-
 let open_any ?store exports (buf : Typed_array.arrayBuffer Js.t) ~url =
   let magic =
     Js.to_string
@@ -979,8 +964,4 @@ let open_any ?store exports (buf : Typed_array.arrayBuffer Js.t) ~url =
   in
   if not (String.equal magic Route_pack.cells_magic) then
     Promise.resolve (open_ exports buf)
-  else
-    Promise.resolve
-      (open_cells ?store exports buf
-         ~index_url:(replace_ext url ".rcellsidx")
-         ~chunks_url:(replace_ext url ".rchunks"))
+  else Promise.resolve (open_cells ?store exports buf ~url)

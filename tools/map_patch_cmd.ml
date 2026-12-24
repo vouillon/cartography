@@ -177,7 +177,7 @@ let cmd =
           is updated: NAME.OLD.patches, NAME.OLD.aside.patches (for the edges \
           of regions) and their index NAME.OLD.patchidx, NAME being that of \
           the new map's data and OLD the identity of the old manifest (for \
-          routing, whose files keep their name, NAME.NEW.OLD.patches, NEW \
+          routing, whose files may keep their name, NAME.NEW.OLD.patches, NEW \
           being the identity of the new manifest). Clients of older versions \
           apply the patches of each release in turn: NAME.NEW.patchchain lists \
           them, made from that of the old version. So only the last version \

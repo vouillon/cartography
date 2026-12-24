@@ -124,7 +124,10 @@ for (const file of process.argv.slice(2)) {
     closeSync(fd);
     console.log(`${file}: version ${version}, ${n} chunks${pages ? ` and ${pages} index pages` : ''}, ${v8 ? 'SHA-256/128' : 'BLAKE2b-128'} equal to the manifest's: ${failures === 0}; ${(bytes / 1048576 / (ms / 1000)).toFixed(0)} MB/s`);
   } else {
-    const fd = openSync(file.replace(/\.rcells$/, '.rchunks'), 'r');
+    // The files the manifest names, else those of its name.
+    const named = out.data_file && new TextDecoder().decode(man.subarray(out.data_file.offset, out.data_file.offset + out.data_file.count));
+    const data = named ? join(dirname(file), named) : file.replace(/\.rcells$/, '.rchunks');
+    const fd = openSync(data, 'r');
     const hex = (buf, o) => Array.from(buf.subarray(o, o + 16), (b) => b.toString(16).padStart(2, '0')).join('');
     const version = dv.getUint32(8, true);
     const checkChunks = async (buf, dv, out, where) => {
@@ -144,7 +147,7 @@ for (const file of process.argv.slice(2)) {
     await checkChunks(man, dv, out, file);
     let pages = 0;
     if (out.page_offset && out.page_offset.count > 0) {
-      const ifd = openSync(file.replace(/\.rcells$/, '.rcellsidx'), 'r');
+      const ifd = openSync(data.replace(/\.rchunks$/, '.rcellsidx'), 'r');
       for (let j = 0; j < out.page_offset.count; j++) {
         const off = dv.getFloat64(out.page_offset.offset + 8 * j, true);
         const len = dv.getUint32(out.page_len.offset + 4 * j, true);

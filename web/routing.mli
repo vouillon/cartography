@@ -53,16 +53,12 @@ val open_any :
   url:string ->
   t Promise.t
 (** Opens a monolithic pack ({!open_}), or a format-7 cell pack manifest
-    ([NAME.rcells]; index [NAME.rcellsidx], chunks [NAME.rchunks]). *)
+    ([NAME.rcells]; index and chunks: {!Route_pack.cells_files}). *)
 
 val open_cells :
-  ?store:Store.t ->
-  exports ->
-  Typed_array.arrayBuffer Js.t ->
-  index_url:string ->
-  chunks_url:string ->
-  t
-(** Opens a format-7 cell pack's root manifest; nothing is loaded yet. *)
+  ?store:Store.t -> exports -> Typed_array.arrayBuffer Js.t -> url:string -> t
+(** Opens a format-7 cell pack's root manifest, found at [url]; nothing is
+    loaded yet. *)
 
 val cells : t -> cells option
 

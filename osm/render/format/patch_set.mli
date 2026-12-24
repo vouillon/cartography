@@ -125,10 +125,11 @@ val aside_name : data:string -> old_identity:string -> string
 (** The same for the patches aside. *)
 
 val undated : data:string -> identity:string -> string
-(** The [data] to give the two functions above when the data file keeps its name
-    from a build to the next, as the routing's: with the identity of the new
-    manifest in it. So the files are [NAME.NEW.OLD.patchidx],
-    [NAME.NEW.OLD.patches]..., and one never replaces another. *)
+(** The [data] to give the two functions above when the data file may keep its
+    name from a build to the next, as the routing's when its manifest does not
+    name it ({!Route_pack}): with the identity of the new manifest in it. So the
+    files are [NAME.NEW.OLD.patchidx], [NAME.NEW.OLD.patches]..., and one never
+    replaces another. *)
 
 val fixed : int
 (** The bytes before the head: 64. *)

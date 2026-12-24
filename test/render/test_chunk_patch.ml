@@ -1147,10 +1147,8 @@ let build_of_map map =
 let build_of_pack file =
   let s = read_file file in
   let m = Route_pack.read_cells_manifest (Container.source_of_string s) in
-  let base = Filename.remove_extension file in
-  let index =
-    if Array.length m.c_pages = 0 then "" else read_file (base ^ ".rcellsidx")
-  in
+  let index_file, data_file = Route_pack.cells_files m ~manifest:file in
+  let index = if Array.length m.c_pages = 0 then "" else read_file index_file in
   let page p =
     let p = m.c_pages.(p) in
     String.sub index (Float.to_int p.pg_offset) p.pg_length
@@ -1166,20 +1164,14 @@ let build_of_pack file =
     String.concat ""
       (List.init
          (1 + Array.length m.c_chunk_parts)
-         (fun k -> read_file (Parts.part_url (base ^ ".rchunks") k)))
+         (fun k -> read_file (Parts.part_url data_file k)))
   in
   let chunks = Route_pack.chunk_count m in
   let meta i = Option.get (Route_pack.chunk_meta m i) in
   {
     id = digest s;
-    named =
-      Set.undated
-        ~data:(Filename.basename base ^ ".rchunks")
-        ~identity:(digest s);
-    chain =
-      Chain.name
-        ~data:(Filename.basename base ^ ".rchunks")
-        ~identity:(digest s);
+    named = Set.undated ~data:(Filename.basename data_file) ~identity:(digest s);
+    chain = Chain.name ~data:(Filename.basename data_file) ~identity:(digest s);
     items = chunks + Array.length m.c_pages;
     item =
       (fun i ->
@@ -2237,7 +2229,7 @@ let items_of file box =
       Route_pack.read_cells_manifest
         (Container.source_of_string (read_file file))
     in
-    let index = read_file (Filename.remove_extension file ^ ".rcellsidx") in
+    let index = read_file (fst (Route_pack.cells_files m ~manifest:file)) in
     Array.iteri
       (fun i (p : Route_pack.page_dir) ->
         ignore

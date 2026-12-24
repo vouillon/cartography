@@ -188,6 +188,7 @@ let parse_groups spec profiles =
 let cells_magic = "OSMRCMAN"
 let page_magic = "OSMRCPAG"
 let cells_version = 7
+let named_version = 8
 let hash_bytes = 16
 
 let cells_older =
@@ -261,6 +262,7 @@ type cells_manifest = {
   c_max_edge_points : int;
   c_chunks_bytes : float;
   c_chunk_parts : float array;
+  c_data : string option;
   c_index_bytes : float;
   c_bytes : int;
 }
@@ -361,10 +363,38 @@ let parse_cells_sections c m ~total_chunks =
         cl_geom_chunks = gcs;
       })
 
+let data_ext = ".rchunks"
+
+let is_data_name s =
+  Parts.is_name s
+  && Filename.check_suffix s data_ext
+  && String.length s > String.length data_ext
+  && String.is_valid_utf_8 s
+
 let read_cells_manifest (src : Container.source) =
+  let named =
+    src.length >= 12
+    && Int32.equal
+         (String.get_int32_le (src.sub_string ~pos:8 ~len:4) 0)
+         (Int32.of_int named_version)
+  in
   let c =
-    Container.read ~older:cells_older ~magic:cells_magic ~version:cells_version
+    Container.read ~older:cells_older ~magic:cells_magic
+      ~version:(if named then named_version else cells_version)
       src
+  in
+  let data =
+    if named then begin
+      let s = Container.bytes c "data_file" in
+      if not (is_data_name s) then fail "data_file: not a name: %S" s;
+      Some s
+    end
+    else begin
+      (* An older client would not see it, and read other files. *)
+      if Option.is_some (Container.find c "data_file") then
+        fail "data_file: in a manifest of version %d" cells_version;
+      None
+    end
   in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let profiles = profiles_of c in
@@ -380,6 +410,14 @@ let read_cells_manifest (src : Container.source) =
   and nc = sz 9
   and nrc = sz 10
   and npg = sz 11 in
+  (* The limits of the runtime (cells.rs): no more is allocated for a damaged file. *)
+  if
+    ns >= 1 lsl 22
+    || nm >= 1 lsl 24
+    || nc >= 1 lsl 26
+    || nrc > nc
+    || npg >= 1 lsl 20
+  then fail "sizes: too large";
   let index_bytes = u64_of_lo_hi sizes_raw.{12} sizes_raw.{13}
   and chunks_bytes = u64_of_lo_hi sizes_raw.{14} sizes_raw.{15} in
   let metric_group = get_u32 c "metric_group" metrics in
@@ -520,9 +558,26 @@ let read_cells_manifest (src : Container.source) =
     c_max_edge_points = sz 4;
     c_chunks_bytes = chunks_bytes;
     c_chunk_parts = chunk_parts;
+    c_data = data;
     c_index_bytes = index_bytes;
     c_bytes = src.length;
   }
+
+let cells_files m ~manifest =
+  let index_ext = ".rcellsidx" in
+  let i =
+    let stop c = Option.value ~default:max_int (String.index_opt manifest c) in
+    min (String.length manifest) (min (stop '?') (stop '#'))
+  in
+  let path = String.sub manifest 0 i in
+  match m.c_data with
+  | Some data ->
+      let file = Filename.concat (Filename.dirname path) data in
+      (Filename.chop_suffix file data_ext ^ index_ext, file)
+  | None ->
+      let query = String.sub manifest i (String.length manifest - i) in
+      let base = Filename.remove_extension path in
+      (base ^ index_ext ^ query, base ^ data_ext ^ query)
 
 let load_cells_page m pg (src : Container.source) =
   if pg < 0 || pg >= Array.length m.c_pages then fail "no such page %d" pg;

@@ -10,8 +10,8 @@ use crate::partition::tree_cells;
 use cch::bp32::{self, zigzag32};
 use cch::cells::{
     CELL_MAGIC, CHUNK_CELL, CHUNK_GEOM, CHUNK_PIECE, CHUNK_PIECE_METRIC, E_BWD, E_FWD,
-    E_SOURCE_LOW, GEOM_MAGIC, HASH_BYTES, MANIFEST_MAGIC, PAGE_MAGIC, PIECE_LEAF, PIECE_MAGIC,
-    PIECE_METRIC_MAGIC, QUANTUM_MM, SIZE_CELLS, SIZE_CHUNKS, SIZE_CHUNKS_BYTES_HI,
+    E_SOURCE_LOW, GEOM_MAGIC, HASH_BYTES, MANIFEST_MAGIC, NAMED_VERSION, PAGE_MAGIC, PIECE_LEAF,
+    PIECE_MAGIC, PIECE_METRIC_MAGIC, QUANTUM_MM, SIZE_CELLS, SIZE_CHUNKS, SIZE_CHUNKS_BYTES_HI,
     SIZE_CHUNKS_BYTES_LO, SIZE_EDGES, SIZE_GEOMS, SIZE_GROUPS, SIZE_INDEX_BYTES_HI,
     SIZE_INDEX_BYTES_LO, SIZE_MAX_EDGE_POINTS, SIZE_METRICS, SIZE_PAGES, SIZE_PIECES, SIZE_POINTS,
     SIZE_ROOT_CHUNKS, SIZE_SEGMENTS, SIZES, VERSION, encode_piece_how, gaps, gaps_from, grid_of,
@@ -2069,14 +2069,23 @@ pub fn plan_chunk_cuts(mf: &cch::cells::Manifest, max_bytes: u64) -> Result<Vec<
     Ok(cuts)
 }
 
-/// Rewrites a format-7 `OSMRCMAN` manifest copying all sections verbatim and
-/// replacing (or appending) the optional `chunk_parts` section when `cuts` is
-/// non-empty.
-pub fn rewrite_manifest_with_parts(manifest: &[u8], cuts: &[u64]) -> Result<Vec<u8>, cch::Error> {
-    let c = cch::flat::Container::parse(manifest, MANIFEST_MAGIC, VERSION)?;
-    let mut w = Writer::new(MANIFEST_MAGIC, VERSION);
+/// Rewrites a format-7 `OSMRCMAN` manifest copying all sections verbatim but
+/// the optional ones: `chunk_parts` when `cuts` is non-empty, and `data_file`,
+/// the name of the file of chunks (without which it is that of the manifest).
+pub fn rewrite_manifest_with_parts(
+    manifest: &[u8],
+    cuts: &[u64],
+    data: Option<&str>,
+) -> Result<Vec<u8>, cch::Error> {
+    let (c, _) = cch::cells::parse_manifest(manifest)?;
+    let version = if data.is_some() {
+        NAMED_VERSION
+    } else {
+        VERSION
+    };
+    let mut w = Writer::new(MANIFEST_MAGIC, version);
     for s in c.sections() {
-        if s.name == "chunk_parts" {
+        if s.name == "chunk_parts" || s.name == "data_file" {
             continue;
         }
         w.raw(s.name, s.dtype, s.count, s.bytes);
@@ -2084,6 +2093,12 @@ pub fn rewrite_manifest_with_parts(manifest: &[u8], cuts: &[u64]) -> Result<Vec<
     if !cuts.is_empty() {
         let f: Vec<f64> = cuts.iter().map(|&b| b as f64).collect();
         w.f64s("chunk_parts", &f);
+    }
+    if let Some(name) = data {
+        if !cch::cells::is_data_name(name) {
+            return Err(cch::Error::BadSection("data_file"));
+        }
+        w.u8s("data_file", name.as_bytes());
     }
     Ok(w.finish())
 }

@@ -646,7 +646,7 @@ function publisher(kind) {
     link(path(v), 'regen.map');
   };
   const of = (v) => ({ map: manifestKeys(path(v)), cells: manifestKeys(cells(v, 'regen.rcells')) });
-  return { use, path, of, patches, id: (v) => manifestKeys(path(v)).identity };
+  return { use, path, of, patches, link, id: (v) => manifestKeys(path(v)).identity };
 }
 const regenRoute = () => ({ map: 'data/regen.map', routing: 'data/regen.rcells', route: plan.regen.route, profile: 'foot' });
 // Three views of the region, the last two not opened on v2 by the checks before the update.
@@ -908,6 +908,101 @@ async function updated(kind) {
   await close(b);
   await stopServer();
   rmSync(profile, { recursive: true, force: true });
+}
+
+// Cell packs that name their data (cch cell-split --name), as web/deploy_map.py publishes them,
+// after one that does not: v1 without a name, v2 with one, v4 with one and in parts, the last
+// two with an index. The files of all the versions stay; only the manifests are replaced.
+async function namedRouting() {
+  const what = 'e (named)';
+  const g = plan.regen;
+  report.push('cell packs that name their data, published over one that does not:');
+  const pub = publisher('dated');
+  const manifest = (v) => (v === 'v1' ? join(g.dir, 'v1', 'regen.rcells') : join(g.named, `regen-${v}.rcells`));
+  const publish = (v) => {
+    pub.use(v);
+    pub.link(join(g.dir, 'v1', 'regen.rchunks'), 'regen.rchunks');
+    pub.link(manifest(v), 'regen.rcells');
+  };
+  pub.patches(true);
+  const files = readdirSync(g.named).filter((f) => !f.endsWith('.rcells'));
+  for (const f of files) pub.link(join(g.named, f), f);
+  if (!files.includes('regen-v4.001.rchunks') || !files.includes('regen-v4.rcellsidx')) fail(`${what}: not in parts, or without an index: ${files}`);
+  const ofRouting = (rs) => rs.filter((x) => /\.(rchunks|rcellsidx)$/.test(x.path));
+  const packIdentity = (p) => p.ev("Object.entries(__map.manifests).find(([u]) => u.endsWith('.rcells'))[1].identity");
+  const profile = join(plan.work, 'profile-named'), copy = join(plan.work, 'profile-named-copy');
+  for (const d of [profile, copy]) rmSync(d, { recursive: true, force: true });
+
+  // A page open on a version goes on routing once the next one is published.
+  let b = await launch(profile);
+  await startServer();
+  for (const [v, next, its] of [['v1', 'v2', /\/regen\.rchunks$/], ['v2', 'v4', /\/regen-v2\.(rchunks|rcellsidx)$/], ['v4', 'v1', /\/regen-v4\.(001\.|002\.|003\.)?(rchunks|rcellsidx)$/]]) {
+    publish(v);
+    const p = await load(b, query({ ...regenRoute(), route: null, view: g.view }, '&store=0'));
+    if (p.state !== 'ready') { fail(`${what}: ${v}: ${p.state}`); await p.detach(); continue; }
+    publish(next);
+    const mark = logLines().length;
+    const f = await p.ev(`(() => { const a = __map.project(${g.midRoute[0].join(',')}), b = __map.project(${g.midRoute[1].join(',')}); return [__map.screenToFrame(a[0], a[1]), __map.screenToFrame(b[0], b[1])]; })()`);
+    await p.ev(`__map.clearRouteLog(); __map.setRoute(${f[0].join(',')}, ${f[1].join(',')}) || 0`);
+    await routeDone(p, 1, 30000);
+    const r = (await routeLog(p)).slice(-1)[0];
+    const wrong = !r || r[7] !== 0 ? ['no route'] : g.native ? differences(r, native(g.native, [r])[0]) : ['no native pack'];
+    if (wrong.length) fail(`${what}: a page of ${v}, ${next} published: ${wrong.join(', ')}`);
+    const got = ofRouting(requestsSince(mark)), paths = new Set(got.map((x) => x.path));
+    if (!got.length || got.some((x) => !its.test(x.path) || x.status !== 206)) fail(`${what}: a page of ${v}: ${JSON.stringify(got).slice(0, 300)}`);
+    if (v !== 'v1' && ![...paths].some((x) => x.endsWith('idx'))) fail(`${what}: a page of ${v}: no index read`);
+    if (v === 'v4' && ![...paths].some((x) => /\.00\d\.rchunks$/.test(x))) fail(`${what}: a page of ${v}: one part only`);
+    const err = await realErrors(p, false);
+    if (err.length) fail(`${what}: a page of ${v}: errors ${JSON.stringify(err).slice(0, 300)}`);
+    note(`a page open on ${v} when ${next} is published: route ${routeText(r)}, = native: ${!wrong.length}, from ${[...paths].map((x) => x.split('/').pop()).join(', ')}`);
+    await p.detach();
+  }
+  await stopServer();
+
+  // A region of the version without a name, updated.
+  const before = await regionOfV1(b, what, { use: publish, id: pub.id });
+  const ref = {};
+  await startServer();
+  for (const v of ['v2', 'v4']) {
+    publish(v);
+    ref[v] = await look(b, what, `${v} without the store`, { extra: '&store=0' });
+  }
+  await stopServer();
+  await close(b);
+  cpSync(profile, copy, { recursive: true });
+  const update = async (dir, v, old) => {
+    b = await launch(dir);
+    publish(v);
+    sameLook(what, `${v} published: offline = ${old.name}`, await look(b, what, `offline, ${v} published`, { offline: true, id: old.id, n: 1 }), old.look.slice(0, 1));
+    await startServer();
+    const p = await load(b, query({ ...regenRoute(), route: null, view: g.view }));
+    const size = await p.ev('__map.regionUpdate()');
+    const mark = logLines().length;
+    const res = await p.ev('__map.updateRegions()');
+    if (typeof res !== 'number') fail(`${what}: update to ${v}: ${res}`);
+    await p.ev('__map.storeIdle()');
+    const got = requestsSince(mark).filter((x) => x.range), id = manifestKeys(manifest(v)).identity;
+    const patches = got.filter((x) => x.path.includes(`/regen-${v}.${id}.`) && x.path.endsWith('.patches'));
+    if (sum(got) !== size || got.some((x) => x.status !== 206)) fail(`${what}: update to ${v}: ${sum(got)} bytes fetched, ${size} announced`);
+    if (!patches.length) fail(`${what}: update to ${v}: no patch of the routing`);
+    const err = await realErrors(p, false);
+    if (err.length) fail(`${what}: update to ${v}: errors ${JSON.stringify(err).slice(0, 300)}`);
+    await p.detach();
+    await stopServer();
+    const seen = await look(b, what, `updated to ${v}`, { offline: true, id: pub.id(v) });
+    sameLook(what, `updated from ${old.name} to ${v}: offline = ${v} without the store`, seen, ref[v]);
+    const q = await load(b, query({ ...regenRoute(), view: g.view }));
+    if ((await packIdentity(q)) !== id) fail(`${what}: updated to ${v}: another cell pack offline`);
+    await q.detach();
+    await close(b);
+    note(`update from ${old.name} to ${v}: ${kB(size)}, patches of the routing ${kB(sum(patches))} in ${patches.length} requests, whole routing chunks ${kB(sum(ofRouting(got)))}`);
+  };
+  await update(profile, 'v2', { name: 'v1', id: pub.id('v1'), look: before });
+  await update(profile, 'v4', { name: 'v2', id: pub.id('v2'), look: ref.v2 });
+  await update(copy, 'v4', { name: 'v1', id: pub.id('v1'), look: before });
+  pub.patches(false);
+  for (const f of files) try { unlinkSync(join(plan.site, 'data', f)); } catch {}
+  for (const d of [profile, copy]) rmSync(d, { recursive: true, force: true });
 }
 
 // g: several regions, by the drawer's buttons: the update of two at once, then a new
@@ -2209,6 +2304,7 @@ try {
   byItself = false;
   if (plan.checks.includes('e') && plan.regen)
     for (const kind of ['dated', 'replaced']) { progress(`e: ${kind}`); await updated(kind); }
+  if (plan.checks.includes('e') && plan.regen) { progress('e: named'); await namedRouting(); }
   if (plan.checks.includes('g') && plan.regen) { progress('g'); await severalRegions(); }
   if (plan.checks.includes('e') && plan.regen)
     for (const newer of [false, true]) { progress(`e: older store${newer ? ', newer manifests' : ''}`); await oldStore(newer); }
