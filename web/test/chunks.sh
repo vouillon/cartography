@@ -1,6 +1,6 @@
 #!/bin/sh
 # Headless tests and measurements of the chunked maps (M6b), driver chunks.mjs:
-# - Monaco: the chunked renderer (tier 3, layering off) against the M6a renderer at the
+# - Monaco: the chunked renderer (the last tier, layering off) against the M6a renderer at the
 #   three reference views, pixel by pixel (differences only on antialiased edges);
 # - Luxembourg, served with 40 ms of latency: a scripted path from the country to the
 #   street and back with a small cache (16 MB): never a blank frame once the first tier
@@ -53,10 +53,11 @@ work, port, slow, site, gl, shots = sys.argv[1:7]
 has = lambda f: os.path.exists(f'{site}/data/{f}')
 suites = []
 if has('monaco.map') and has('monaco.pack'):
+    # The street below zoom 17.5, where the pedestrian crossings appear, not in the pack.
     # Port Hercule is sea (when the database was assembled with --pbf), the Palace land.
-    suites.append({'kind': 'equivalence', 'pack': 'data/monaco.pack', 'map': 'data/monaco.map', 'tier': 3, 'max_far': 0.0005,
+    suites.append({'kind': 'equivalence', 'pack': 'data/monaco.pack', 'map': 'data/monaco.map', 'tier': 4, 'max_far': 0.0005,
                    'points': [[7.4265, 43.7350, [170, 211, 223], 'sea (Port Hercule)', 14], [7.4203, 43.7312, [242, 239, 233], 'land (Palace)', 16]],
-                   'views': [['whole', 7.4200, 43.7380, 14.3], ['harbour', 7.4245, 43.7350, 16.2], ['street', 7.4275, 43.7395, 18.2]]})
+                   'views': [['whole', 7.4200, 43.7380, 14.3], ['harbour', 7.4245, 43.7350, 16.2], ['street', 7.4275, 43.7395, 17.4]]})
     if shots:
         suites.append({'kind': 'views', 'map': 'data/monaco.map', 'views': [['harbour', 7.4245, 43.7350, 16.2]], 'frames': 5,
                        'shots': True, 'shot_prefix': 'monaco-map-', 'name': 'monaco'})
@@ -73,7 +74,7 @@ if has('luxembourg.map'):
     lerp([6.1420, 49.6050, 11.5], [5.98, 49.50, 11.5], 8); lerp([5.98, 49.50, 11.5], [5.98, 49.50, 16.0], 6)
     lerp([5.98, 49.50, 16.0], [6.10, 49.75, 8.0], 6)
     suites.append({'kind': 'path', 'map': 'data/luxembourg.map', 'cache_mb': 16, 'steps': steps,
-                   'fast_pan': {'from': [6.10, 49.60], 'to': [6.20, 49.62], 'zoom': 16.5, 'moves': 24}})
+                   'fast_pan': {'from': [6.00, 49.60], 'to': [6.30, 49.62], 'zoom': 16.5, 'moves': 24}})
     views = [['country', 6.13, 49.78, 9.3], ['region', 5.98, 49.50, 11.8], ['city', 6.1300, 49.6116, 13.0],
              ['street', 6.1310, 49.6110, 16.5]]
     size = os.path.getsize(f'{site}/data/luxembourg.chunks')
@@ -90,7 +91,7 @@ if has('luxembourg.map'):
     # spreads the work over frames: once settled, the same pixels.
     suites.append({'kind': 'compare', 'a': ['data/luxembourg.map', 'chunkbudget=0'], 'b': ['data/luxembourg.map', 'chunkbudget=1'],
                    'views': views, 'exact': True})
-    suites.append({'kind': 'tiers', 'map': 'data/luxembourg.map', 'full': 3,
+    suites.append({'kind': 'tiers', 'map': 'data/luxembourg.map', 'full': 4,
                    'views': [['tier1', 6.13, 49.70, 10.9, 1], ['tier2', 6.1300, 49.6116, 13.9, 2]]})
     # A track crossing the tier-3 cell border at 6.15234375 E. Its pattern (Style): dashes
     # of max(6 px, 3.5 widths), gaps of max(3 px, 1.5 widths); its width 2.5 m (3.24 px at
@@ -161,12 +162,13 @@ if has('luxembourg.map'):
     # The label worker failing at its start and later: the page places the labels.
     suites.append({'kind': 'fallback', 'map': 'data/luxembourg.map', 'views': [[6.1300, 49.6110, 17], [6.1400, 49.6080, 17]],
                    'modes': ['start', 'init', 'crash', 'silent', 'kill']})
-# The Rust decoder against the OCaml one: the same indices, so the same pixels.
+# The Rust decoder against the OCaml one: the same indices, so the same pixels, but for
+# the smoothed lines, which only the Rust one makes (smooth=0).
 li_views = [['country', 9.53, 47.17, 11.0], ['city', 9.5209, 47.1410, 14.5], ['street', 9.5215, 47.1395, 17.0]]
 mc_views = [['whole', 7.4200, 43.7380, 14.3], ['harbour', 7.4245, 43.7350, 16.2], ['street', 7.4275, 43.7395, 18.2]]
 for name, views in [('monaco', mc_views), ('liechtenstein', li_views)]:
     if has(f'{name}.map'):
-        suites.append({'kind': 'compare', 'a': [f'data/{name}.map', ''], 'b': [f'data/{name}.map', 'decoder=ocaml'],
+        suites.append({'kind': 'compare', 'a': [f'data/{name}.map', 'smooth=0'], 'b': [f'data/{name}.map', 'smooth=0&decoder=ocaml'],
                        'views': views, 'exact': True})
 only = os.environ.get('ONLY')
 if only:
