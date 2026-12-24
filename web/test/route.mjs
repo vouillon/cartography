@@ -223,9 +223,10 @@ async function region(cdp, r, target) {
     const [x1, y0] = await toFrame(cdp, s, await px(cdp, s, [r.box[2], r.box[3]]));
     let seed = 2463534242;
     const rnd = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };
+    const metrics = await evaluate(cdp, s, `document.getElementById('profile').options.length`);
     const queries = [];
     for (let i = 0; i < plan.random; i++)
-      queries.push([i % 4, x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), 1e300]);
+      queries.push([i % metrics, x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), 1e300]);
     const res = await evaluate(cdp, s, `(() => { const r = __map.routeMany(${JSON.stringify(queries)}); r.results = Array.from(r.results); return r; })()`);
     const ref = native(pack, queries, false);
     let bad = 0, sumCost = 0, sumLength = 0, routes = 0;
@@ -239,13 +240,13 @@ async function region(cdp, r, target) {
     if (!sums) fail(`${r.name} ${target}: checksums page ${res.routes} ${res.sumCost} ${res.sumLength}, native ${routes} ${sumCost} ${sumLength}`);
     if (res.viewsMade !== 1 || before.viewsMade !== 1) fail(`${r.name} ${target}: views made ${res.viewsMade} times`);
     if (res.memoryBytes !== before.memoryBytes) fail(`${r.name} ${target}: wasm memory grew from ${before.memoryBytes} to ${res.memoryBytes}`);
-    note(`random: ${queries.length} queries (4 metrics), ${res.routes} routes; every field = native: ${bad === 0 ? 'yes' : `NO (${bad})`}; ` +
+    note(`random: ${queries.length} queries (${metrics} profiles), ${res.routes} routes; every field = native: ${bad === 0 ? 'yes' : `NO (${bad})`}; ` +
       `checksums (count, sum of costs, sum of lengths) ${res.routes} ${res.sumCost} ${res.sumLength} = native: ${sums}; ` +
       `views made once: ${res.viewsMade === 1}, wasm memory ${(res.memoryBytes / 1048576).toFixed(1)} MB unchanged: ${res.memoryBytes === before.memoryBytes}`);
     const tm = await evaluate(cdp, s, `__map.routeTimings(${JSON.stringify(queries.slice(0, 4000))}, 5)`);
     note(`  in-page timings (OCaml -> JS -> wasm, mean over ${tm.count} queries, each step timed as one block, min of 5 blocks; load ${loadavg()}): snap ${tm.snapUs.toFixed(1)} µs, ` +
       `CCH queries ${tm.queryUs.toFixed(1)} µs, unpack + polyline ${tm.unpackUs.toFixed(1)} µs, route ${tm.routeUs.toFixed(1)} µs; ` +
-      `customise ${tm.customizeMs.map((m) => m.toFixed(1)).join(' / ')} ms (car / bicycle / foot / length, min of 5)`);
+      `customise ${tm.customizeMs.map((m) => m.toFixed(1)).join(' / ')} ms (per metric, min of 5)`);
   }
   const errors = page.errors.filter(required).concat(await evaluate(cdp, s, '__map.errors()'));
   if (errors.length) fail(`${r.name} ${target}: errors ${JSON.stringify(errors).slice(0, 500)}`);
@@ -392,9 +393,10 @@ async function cellsRegion(cdp, r, target) {
     const [x1, y0] = await toFrame(cdp, s, await px(cdp, s, [r.box[2], r.box[3]]));
     let seed = 2463534242;
     const rnd = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };
+    const metrics = await evaluate(cdp, s, `document.getElementById('profile').options.length`);
     const queries = [];
     for (let i = 0; i < plan.random; i++)
-      queries.push([i % 4, x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), 1e300]);
+      queries.push([i % metrics, x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), 1e300]);
     const res = await evaluate(cdp, s, `(() => { const r = __map.routeMany(${JSON.stringify(queries)}); r.results = Array.from(r.results); return r; })()`);
     const ref = native(pack, queries, false);
     let bad = 0;

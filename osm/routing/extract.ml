@@ -7,6 +7,8 @@ type base = {
   node_tags : Table.t;
   way_nodes : Table.t;
   way_tags : Table.t;
+  rel_tags : Table.t;
+  rel_members : Table.t;
 }
 
 let base_of_db db =
@@ -15,6 +17,8 @@ let base_of_db db =
     node_tags = Node_tags.table db;
     way_nodes = Way_nodes.table db;
     way_tags = Way_tags.table db;
+    rel_tags = Rel_tags.table db;
+    rel_members = Rel_members.table db;
   }
 
 type store = path:string -> Table.def -> Q.t -> Table.t
@@ -28,7 +32,7 @@ let in_memory ~path:_ def q = Q.to_table ~def q
 (* ---- Profiles as aggregates over the tags of an element ---- *)
 
 let dir_name = function Profile.Forward -> "fwd" | Profile.Backward -> "bwd"
-let time_name (p : Profile.t) d = p.name ^ "_" ^ dir_name d ^ "_ds"
+let time_name (p : Profile.t) d = p.name ^ "_" ^ dir_name d ^ "_time"
 let speed_name (p : Profile.t) d = p.name ^ "_" ^ dir_name d ^ "_kmh"
 
 module Int_tbl = Hashtbl.Make (Int)
@@ -46,6 +50,8 @@ module Way_speeds = struct
   let traffic = Table.int def "traffic"
   let flow = Table.int def "flow"
   let slope = Table.int def "slope"
+  let stress_fwd = Table.int def "stress_fwd"
+  let stress_bwd = Table.int def "stress_bwd"
 end
 
 module Node_flags = struct
@@ -169,7 +175,9 @@ let way_speeds =
       set Way_speeds.foot w.foot;
       Record.set_int out Way_speeds.traffic w.traffic;
       Record.set_int out Way_speeds.flow w.flow;
-      Record.set_int out Way_speeds.slope (Slope.kind_code w.slope))
+      Record.set_int out Way_speeds.slope (Slope.kind_code w.slope);
+      Record.set_int out Way_speeds.stress_fwd (fst w.stress);
+      Record.set_int out Way_speeds.stress_bwd (snd w.stress))
 
 let node_flags =
   let read = slot_reader Profile.node_keys in
@@ -193,6 +201,19 @@ let both_directions f = [ f Profile.Forward; f Profile.Backward ]
 
 (* ---- Routable ways ---- *)
 
+(* The ways of the signed cycle routes. *)
+let signed_ways base =
+  Q.scan base.rel_members
+  |> Q.filter E.(Rel_members.member_type = string "way")
+  |> Q.semi_join
+       ~on:[ (Rel_members.rel, Rel_tags.rel) ]
+       (Q.scan base.rel_tags
+       |> Q.filter
+            E.(
+              Rel_tags.key = string "route" && Rel_tags.value = string "bicycle")
+       )
+  |> Q.group_by [ Rel_members.member ] []
+
 let ways base =
   let open_somewhere =
     List.concat_map
@@ -202,11 +223,28 @@ let ways base =
     | [] -> E.bool false
     | c :: cs -> List.fold_left (fun a b -> E.(a || b)) c cs
   in
+  let stress d =
+    E.func "signed_stress" Type.int
+      [ (Type.int, Ways.stress d); (Type.bool, E.is_null Rel_members.member) ]
+      (fun stress other ->
+        if other then stress else Profile.signed_stress stress)
+  in
   Q.scan base.way_tags
   |> Q.filter
        (E.func1 "routing_way_key" Type.string Type.bool is_way_key Way_tags.key)
   |> Q.group_by [ Way_tags.way ] [ way_speeds ]
   |> Q.bind Ways.def |> Q.filter open_somewhere
+  |> Q.left_join ~on:[ (Ways.way, Rel_members.member) ] (signed_ways base)
+  |> Q.select
+       (Exprs.of_list
+          (E.Any Ways.way
+           :: List.concat_map
+                (fun p -> both_directions (fun d -> E.Any (Ways.speed p d)))
+                Profile.all
+          @ [ E.Any Ways.traffic; E.Any Ways.flow; E.Any Ways.slope ]
+          @ both_directions (fun d ->
+              E.Any (stress d |> as_ ("stress_" ^ dir_name d)))))
+  |> Q.order_by [ Ways.way ]
 
 (* ---- Points: the way nodes, flagged where ways are cut ---- *)
 
@@ -928,19 +966,26 @@ let edges_of_raw ?heights ~ways ~vertices raw_edges =
       (fun all near_start approaches own ->
         Delay.total { all; near_start } ~approaches ~own)
   in
+  (* The light passed just before is that of the crossing. *)
+  let bicycle_crossing d =
+    let lit =
+      match d with
+      | Profile.Forward -> Raw_edges.lit_target
+      | Profile.Backward -> Raw_edges.lit_source
+    in
+    E.(if_ lit ~then_:(int 0) ~else_:(crossing d))
+  in
   let delay (p : Profile.t) d =
     match (p.name, d) with
     | "car", Profile.Forward -> controls Raw_edges.car_forward d
     | "car", Profile.Backward -> controls Raw_edges.car_backward d
     | "bicycle", d ->
-        (* The light passed just before is that of the crossing. *)
-        let lit, travel =
+        let travel =
           match d with
-          | Profile.Forward -> (Raw_edges.lit_target, Raw_edges.bicycle_forward)
-          | Profile.Backward ->
-              (Raw_edges.lit_source, Raw_edges.bicycle_backward)
+          | Profile.Forward -> Raw_edges.bicycle_forward
+          | Profile.Backward -> Raw_edges.bicycle_backward
         in
-        E.(controls travel d + if_ lit ~then_:(int 0) ~else_:(crossing d))
+        E.(controls travel d + bicycle_crossing d)
     | _ -> crossing d
   in
   let travel_time_raw (p : Profile.t) d =
@@ -970,38 +1015,60 @@ let edges_of_raw ?heights ~ways ~vertices raw_edges =
       q
       (List.mapi (fun i p -> (i, p)) Profile.all)
   in
-  let columns ~time =
-    [
-      E.Any (col "source");
-      E.Any (col "target");
-      E.Any (col "way");
-      E.Any (col "piece");
-      E.Any (col "source_node");
-      E.Any (col "target_node");
-      E.Any (col "length_dm");
-    ]
-    @ List.concat_map
-        (fun p -> both_directions (fun d -> E.Any (time p d)))
-        Profile.all
-    @ [ E.Any (col "lons"); E.Any (col "lats") ]
+  let int name = col ~ty:Type.int name in
+  let delay_name d = "bicycle_" ^ dir_name d ^ "_delay"
+  and crossing_name d = "bicycle_" ^ dir_name d ^ "_crossing"
+  and stress_name d = "stress_" ^ dir_name d in
+  (* The costs, given the travel times. *)
+  let costs ~time q =
+    let cost (m : Profile.metric) d =
+      let time = time m.profile d in
+      (if m.aversion = 0 then time
+       else
+         E.func "cost_ds" Type.int
+           [
+             (Type.int, time);
+             (Type.int, int (delay_name d));
+             (Type.int, int (crossing_name d));
+             (Type.int, int (stress_name d));
+           ]
+           (fun time delay crossing stress ->
+             Profile.cost_ds ~aversion:m.aversion ~stress ~delay ~crossing time))
+      |> as_ (m.metric ^ "_" ^ dir_name d ^ "_ds")
+    in
+    q
+    |> Q.select
+         (Exprs.of_list
+            ([
+               E.Any (int "source");
+               E.Any (int "target");
+               E.Any (int "way");
+               E.Any (int "piece");
+               E.Any (int "source_node");
+               E.Any (int "target_node");
+               E.Any (int "length_dm");
+             ]
+            @ List.concat_map
+                (fun m -> both_directions (fun d -> E.Any (cost m d)))
+                Profile.metrics
+            @ [ E.Any (col "lons"); E.Any (col "lats") ]))
   in
-  let slopes q =
+  let time p d = int (time_name p d) in
+  let costs q =
     match heights with
-    | None -> q
+    | None -> costs ~time q
     | Some heights ->
         let inside = bridge_heights ~heights ~ways raw_edges in
         with_slopes ~heights ~inside q
-        |> Q.select
-             (Exprs.of_list
-                (columns ~time:(fun p d ->
-                     match
-                       List.find_opt
-                         (fun ((p', d'), _) ->
-                           String.equal (time_name p' d') (time_name p d))
-                         Sloped.times
-                     with
-                     | Some (_, c) -> c
-                     | None -> col ~ty:Type.int (time_name p d))))
+        |> costs ~time:(fun p d ->
+            match
+              List.find_opt
+                (fun ((p', d'), _) ->
+                  String.equal (time_name p' d') (time_name p d))
+                Sloped.times
+            with
+            | Some (_, c) -> c
+            | None -> time p d)
   in
   (* What the slopes need, kept through the sort. *)
   let for_slopes =
@@ -1019,6 +1086,8 @@ let edges_of_raw ?heights ~ways ~vertices raw_edges =
        |> Q.select
             (Exprs.of_list
                (E.Any Ways.way :: E.Any Ways.slope
+               :: E.Any (Ways.stress Forward)
+               :: E.Any (Ways.stress Backward)
                :: List.concat_map
                     (fun p -> both_directions (fun d -> E.Any (Ways.speed p d)))
                     Profile.all)))
@@ -1047,10 +1116,18 @@ let edges_of_raw ?heights ~ways ~vertices raw_edges =
           @ List.concat_map
               (fun p -> both_directions (fun d -> E.Any (travel_time_raw p d)))
               Profile.all
+          @ List.concat_map
+              (fun d ->
+                [
+                  E.Any (delay Profile.bicycle d |> as_ (delay_name d));
+                  E.Any (bicycle_crossing d |> as_ (crossing_name d));
+                  E.Any (Ways.stress d |> as_ (stress_name d));
+                ])
+              [ Profile.Forward; Profile.Backward ]
           @ [ E.Any Raw_edges.lons; E.Any Raw_edges.lats ]
           @ for_slopes))
   |> Q.order_by [ col "source"; Raw_edges.way; Raw_edges.piece ]
-  |> slopes
+  |> costs
 
 let vertices ~ways ~points = vertices_of_raw (raw_edges_of_points ~ways ~points)
 

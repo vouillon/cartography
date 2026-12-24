@@ -9,7 +9,15 @@ type t = {
   frame : Map_pack.frame;
   profiles : string array;
   graph : string;  (** The OSMGRAPH file. *)
-  groups : int array;  (** Group of each metric (profiles, then length). *)
+  groups : int array;
+      (** Group of each metric: the profiles, then the length of the edges if
+          the pack has that metric (it finds the shortest routes, and is not
+          needed to tell the length of a route). *)
+  time_metric : int array;
+      (** For each metric, the one, of the same group, whose weights are the
+          travel times: itself unless its costs count more than the time.
+          Section [time_metric], optional: without it, every metric is its own.
+      *)
   cchs : string array;  (** The OSMCCH file of each group. *)
   arc_edge : int32s;
   shape_first : int32s;
@@ -25,6 +33,7 @@ type header = {
   h_frame : Map_pack.frame;
   h_profiles : string array;
   h_groups : int array;  (** Group of each metric. *)
+  h_time_metric : int array;
   h_bytes : int;  (** File length. *)
   h_arcs : int;
   h_edges : int;
@@ -42,7 +51,7 @@ val read : Container.source -> t
 
 val parse_groups : string -> string array -> int array
 (** [parse_groups spec profiles]: the group of each metric from a spec such as
-    ["car;bicycle,foot,length"].
+    ["car;bicycle,foot"]; with the length metric if the spec names [length].
     @raise Failure otherwise. *)
 
 (** {1 The routing pack in cells (format 7, M10 phase 3)}
@@ -108,6 +117,7 @@ type cells_manifest = {
   c_frame : Map_pack.frame;
   c_profiles : string array;
   c_metric_group : int array;
+  c_time_metric : int array;  (** As in {!t}, from the same optional section. *)
   c_groups : int;
   c_group_first_piece : int array;
   c_group_pieces : int array;

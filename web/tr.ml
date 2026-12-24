@@ -65,6 +65,15 @@ let texts =
     ("car", "en voiture");
     ("bike", "à vélo");
     ("foot", "à pied");
+    ("Route by bike", "Itinéraire à vélo");
+    ("Fast", "Rapide");
+    ("Balanced", "Équilibré");
+    ("Safe", "Sûr");
+    ("The shortest time", "Le trajet le plus rapide");
+    ( "Quieter roads and cycle paths when they are not much longer",
+      "Rues calmes et pistes cyclables si le détour reste modéré" );
+    ( "Quiet roads and cycle paths, even if they are longer",
+      "Rues calmes et pistes cyclables, même avec un détour" );
     ("Directions", "Itinéraire");
     ("Close directions", "Fermer l'itinéraire");
     ("Use current location", "Utiliser ma position");

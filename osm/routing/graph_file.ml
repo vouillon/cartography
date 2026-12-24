@@ -304,7 +304,9 @@ let build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges
     head;
     length;
     metrics =
-      List.mapi (fun k (p : Profile.t) -> (p.name, metrics.(k))) Profile.all;
+      List.mapi
+        (fun k (m : Profile.metric) -> (m.metric, metrics.(k)))
+        Profile.metrics;
     arc_edge;
     edge_rows;
     total_length_dm;
@@ -328,7 +330,7 @@ let build_gen ~need_edge_map ~vertices ~edges =
     | Rust -> true
     | Ocaml -> false
   in
-  let profiles = Array.of_list Profile.all in
+  let profiles = Array.of_list Profile.metrics in
   let np = Array.length profiles in
   let edge_cols =
     [
@@ -336,11 +338,11 @@ let build_gen ~need_edge_map ~vertices ~edges =
     ]
     @ Array.to_list
         (Array.map
-           (fun (p : Profile.t) -> col_pos edges (p.name ^ "_fwd_ds"))
+           (fun (m : Profile.metric) -> col_pos edges (m.metric ^ "_fwd_ds"))
            profiles)
     @ Array.to_list
         (Array.map
-           (fun (p : Profile.t) -> col_pos edges (p.name ^ "_bwd_ds"))
+           (fun (m : Profile.metric) -> col_pos edges (m.metric ^ "_bwd_ds"))
            profiles)
   in
   let deg, first_out, m, chunk_e0, kept_total, total_length_dm =
@@ -419,7 +421,7 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
     | Rust -> true
     | Ocaml -> false
   in
-  let profiles = Array.of_list Profile.all in
+  let profiles = Array.of_list Profile.metrics in
   let np = Array.length profiles in
   let edge_cols =
     [
@@ -427,11 +429,11 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
     ]
     @ Array.to_list
         (Array.map
-           (fun (p : Profile.t) -> col_pos edges (p.name ^ "_fwd_ds"))
+           (fun (m : Profile.metric) -> col_pos edges (m.metric ^ "_fwd_ds"))
            profiles)
     @ Array.to_list
         (Array.map
-           (fun (p : Profile.t) -> col_pos edges (p.name ^ "_bwd_ds"))
+           (fun (m : Profile.metric) -> col_pos edges (m.metric ^ "_bwd_ds"))
            profiles)
   in
   let deg, first_out, m, chunk_e0, kept_total, total_length_dm =
@@ -476,7 +478,9 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
           ("lat", 5, n);
           ("edge:length_dm", 4, m);
         ]
-        @ List.map (fun (p : Profile.t) -> ("edge:" ^ p.name, 4, m)) Profile.all
+        @ List.map
+            (fun (k : Profile.metric) -> ("edge:" ^ k.metric, 4, m))
+            Profile.metrics
       in
       let layout = Flat_out.plan ~magic:"OSMGRAPH" ~version:1 section_specs in
       let edge_rows =
@@ -991,8 +995,8 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
           length_dm = total_length_dm;
           open_arcs =
             List.mapi
-              (fun k (p : Profile.t) -> (p.name, open_counts.(k)))
-              Profile.all;
+              (fun k (m : Profile.metric) -> (m.metric, open_counts.(k)))
+              Profile.metrics;
         },
         edge_rows,
         m )

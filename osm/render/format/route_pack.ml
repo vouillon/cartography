@@ -8,6 +8,7 @@ type t = {
   profiles : string array;
   graph : string;
   groups : int array;
+  time_metric : int array;
   cchs : string array;
   arc_edge : int32s;
   shape_first : int32s;
@@ -39,6 +40,10 @@ let to_bytes t =
        ( "groups",
          U32 (Array1.of_array int32 c_layout (Array.map Int32.of_int t.groups))
        );
+       ( "time_metric",
+         U32
+           (Array1.of_array int32 c_layout
+              (Array.map Int32.of_int t.time_metric)) );
      ]
     @ List.mapi
         (fun g c -> (Printf.sprintf "cch:%d" g, Container.Bytes c))
@@ -54,6 +59,7 @@ type header = {
   h_frame : Map_pack.frame;
   h_profiles : string array;
   h_groups : int array;
+  h_time_metric : int array;
   h_bytes : int;
   h_arcs : int;
   h_edges : int;
@@ -76,19 +82,35 @@ let profiles_of c =
 let groups_of c profiles =
   let n = Array.length profiles in
   let a = Container.u32s c "groups" in
-  if Array1.dim a <> n + 1 then
-    fail "groups: %d values for %d metrics" (Array1.dim a) (n + 1);
-  let g = Array.init (n + 1) (fun i -> Container.to_u32 a.{i}) in
+  let metrics = Array1.dim a in
+  if metrics <> n && metrics <> n + 1 then
+    fail "groups: %d values for %d profiles" metrics n;
+  let g = Array.init metrics (fun i -> Container.to_u32 a.{i}) in
   let ng = Array.fold_left max (-1) (Array.sub g 0 n) + 1 in
   for i = 0 to ng - 1 do
     if not (Array.exists (( = ) i) (Array.sub g 0 n)) then
       fail "groups: group %d has no profile" i
   done;
-  if g.(n) >= max ng 1 then fail "groups: the length metric in no group";
+  if metrics > n && g.(n) >= max ng 1 then
+    fail "groups: the length metric in no group";
   g
 
-let group_count groups =
-  Array.fold_left max (-1) (Array.sub groups 0 (Array.length groups - 1)) + 1
+let group_count groups = Array.fold_left max (-1) groups + 1
+
+(* The section [time_metric], of the metrics of the groups [groups]. *)
+let time_metric_of c groups =
+  let n = Array.length groups in
+  match Container.find c "time_metric" with
+  | None -> Array.init n Fun.id
+  | Some _ ->
+      let a = Container.u32s c "time_metric" in
+      if Array1.dim a <> n then
+        fail "time_metric: %d values for %d metrics" (Array1.dim a) n;
+      Array.init n (fun k ->
+          let t = Container.to_u32 a.{k} in
+          if t >= n || groups.(t) <> groups.(k) then
+            fail "time_metric: that of metric %d is not in its group" k;
+          t)
 
 let read_header (src : Container.source) =
   let c = Container.read ~older ~magic ~version src in
@@ -107,6 +129,7 @@ let read_header (src : Container.source) =
     h_frame = frame;
     h_profiles = profiles;
     h_groups = groups;
+    h_time_metric = time_metric_of c groups;
     h_bytes = src.length;
     h_arcs = count c "arc_edge" U32;
     h_edges = edges;
@@ -123,6 +146,7 @@ let read (src : Container.source) =
       profiles = h.h_profiles;
       graph = Container.bytes c "graph";
       groups = h.h_groups;
+      time_metric = h.h_time_metric;
       cchs =
         Array.init (group_count h.h_groups) (fun g ->
             Container.bytes c (Printf.sprintf "cch:%d" g));
@@ -169,7 +193,6 @@ let parse_groups spec profiles =
           groups.(k) <- g)
         (String.split_on_char ',' names))
     parts;
-  if groups.(n) < 0 then groups.(n) <- max 0 (List.length parts - 1);
   Array.iteri
     (fun k g ->
       if k < n && g < 0 then
@@ -181,7 +204,7 @@ let parse_groups spec profiles =
       if not (Array.exists (( = ) g) (Array.sub groups 0 n)) then
         failwith "--groups: a group without a profile")
     parts;
-  groups
+  if groups.(n) < 0 then Array.sub groups 0 n else groups
 
 (* ---- The pack in cells (format 7) ---- *)
 
@@ -242,6 +265,7 @@ type cells_manifest = {
   c_frame : Map_pack.frame;
   c_profiles : string array;
   c_metric_group : int array;
+  c_time_metric : int array;
   c_groups : int;
   c_group_first_piece : int array;
   c_group_pieces : int array;
@@ -372,8 +396,9 @@ let read_cells_manifest (src : Container.source) =
   if Array1.dim sizes_raw <> 16 then
     fail "section sizes: %d elements, expected 16" (Array1.dim sizes_raw);
   let sz i = Container.to_u32 sizes_raw.{i} in
-  let metrics = Array.length profiles + 1 in
-  if sz 3 <> metrics then fail "sizes: metric count";
+  let metrics = sz 3 in
+  if metrics <> Array.length profiles && metrics <> Array.length profiles + 1
+  then fail "sizes: metric count";
   let ng = sz 5
   and ns = sz 6
   and nm = sz 7
@@ -501,6 +526,7 @@ let read_cells_manifest (src : Container.source) =
     c_frame = frame;
     c_profiles = profiles;
     c_metric_group = metric_group;
+    c_time_metric = time_metric_of c metric_group;
     c_groups = ng;
     c_group_first_piece = g_first_piece;
     c_group_pieces = g_pieces;

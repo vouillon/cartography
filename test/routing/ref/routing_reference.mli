@@ -8,8 +8,9 @@ type edge = {
   shape : (int * int) list;
       (** (lon, lat) in 1e-7 degree, source first, target last *)
   times : (int option * int option) array;
-      (** One entry per profile, in the order car, bicycle, foot: (forward =
-          source->target, backward), deciseconds; None = closed. *)
+      (** The costs by car, by bicycle, on foot, by bicycle (fast), by bicycle
+          (safe): (forward = source->target, backward), deciseconds; None =
+          closed. *)
 }
 
 type graph = {
@@ -19,7 +20,13 @@ type graph = {
 }
 
 type node = { id : int; lon : int; lat : int; tags : (string * string) list }
-type way = { wid : int; refs : int list; wtags : (string * string) list }
+
+type way = {
+  wid : int;
+  refs : int list;
+  wtags : (string * string) list;
+  signed : bool;  (** In a relation [route=bicycle]. *)
+}
 
 val of_elements :
   ?height:(lon:int -> lat:int -> float) ->
@@ -37,6 +44,9 @@ val of_pbf : ?height:(lon:int -> lat:int -> float) -> string -> graph
 val profile_speeds : (string * string) list -> (int option * int option) array
 (** Per profile (car, bicycle, foot): the way's (forward, backward) speeds in
     km/h, for unit tests. *)
+
+val way_stress : signed:bool -> (string * string) list -> forward:bool -> int
+(** What cyclists would give not to ride there, in percent of the time. *)
 
 val node_blocks : (string * string) list -> bool array
 (** Per profile: whether a node with these tags blocks it. *)

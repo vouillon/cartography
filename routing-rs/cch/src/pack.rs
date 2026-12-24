@@ -10,15 +10,16 @@
 //! | `frame`       | f64  | 8           | origin x, y, extent, units per metre, 0: the map pack's frame |
 //! | `profiles`    | u8   | bytes       | profile names, each followed by `\n`      |
 //! | `graph`       | u8   | bytes       | an `OSMGRAPH` file ([`crate::graph`]) with `edge:length_dm` and `edge:<profile>` |
-//! | `groups`      | u32  | metrics     | the group of each metric (profiles, then the length metric): groups are `0..G`, each with a profile |
+//! | `groups`      | u32  | metrics     | the group of each metric (profiles, then the length metric if the pack has it): groups are `0..G`, each with a profile |
+//! | `time_metric` | u32  | metrics     | optional: the metric, of the same group, whose weights are the travel times of each metric; without it, each is its own |
 //! | `cch:<g>`     | u8   | bytes       | for each group `g`, an `OSMCCH` file ([`crate::topology`]): the topology of the arcs open to some profile of the group, on their vertices, in the graph's ids |
 //! | `arc_edge`    | u32  | m           | `2 e + r`: edge of each arc, `r = 1` when the arc runs against the shape |
 //! | `shape_first` | u32  | E + 1       | offsets of each edge's points in `shape_xy` |
 //! | `shape_xy`    | f32  | 2 P         | edge shapes, frame coordinates (Mercator metres from the origin) |
 //! | `snap_seg`    | u32  | S           | snappable segments (index of their first point), in Hilbert order |
 //!
-//! Metric `k` routes on the topology of its group. The length metric is the
-//! arcs' length on the arcs of its group (open to some profile of the
+//! Metric `k` routes on the topology of its group. The length metric, only
+//! of use for the shortest routes, is the arcs' length on the arcs of its group (open to some profile of the
 //! group); the profiles' arcs are their open arcs, all in their group.
 //! Vertex, arc and edge ids are those of the graph for every group, so
 //! snapping, the edge ids it reports and the shapes are shared.
@@ -58,10 +59,12 @@ pub struct Pack<'a> {
     pub graph: Graph<'a>,
     /// Group of each metric.
     pub metric_group: Vec<usize>,
+    /// The metric whose weights are the travel times of each metric.
+    pub time_metric: Vec<usize>,
     /// The CCH topology of each group.
     pub cchs: Vec<Cch<'a>>,
     /// The length metric's weights: the arcs' length on the arcs of its
-    /// group, [`INF`] elsewhere. Derived.
+    /// group, [`INF`] elsewhere; empty without this metric. Derived.
     pub length_weights: Vec<u32>,
     /// Arc → `2 e + r`.
     pub arc_edge: Cow<'a, [u32]>,
@@ -71,9 +74,8 @@ pub struct Pack<'a> {
     pub shape_xy: Cow<'a, [f32]>,
     /// Snappable segments, by first point.
     pub snap_seg: Cow<'a, [u32]>,
-    /// For metric `k` (profiles, then the length metric), the index of its
-    /// weights in `graph.attrs`.
-    pub metric_attr: Vec<usize>,
+    /// For profile `k`, the index of its weights in `graph.attrs`.
+    pub profile_attr: Vec<usize>,
     /// Per edge: the arc along its shape and the arc against it
     /// ([`INVALID`] when absent). Derived.
     pub edge_arcs: Vec<[u32; 2]>,
@@ -98,9 +100,9 @@ impl<'a> Pack<'a> {
         self.shape_first.len() - 1
     }
 
-    /// Number of metrics: the profiles, then the length metric.
+    /// Number of metrics: the profiles, then the length metric if any.
     pub fn metric_count(&self) -> usize {
-        self.profiles.len() + 1
+        self.metric_group.len()
     }
 
     /// Weights of metric `k` (one per arc).
@@ -108,7 +110,7 @@ impl<'a> Pack<'a> {
         if k == self.profiles.len() {
             &self.length_weights
         } else {
-            &self.graph.attrs[self.metric_attr[k]].1
+            &self.graph.attrs[self.profile_attr[k]].1
         }
     }
 
@@ -201,30 +203,35 @@ impl<'a> Pack<'a> {
         }
         let graph = Graph::from_bytes(c.u8s("graph", None)?)?;
         let m = graph.edge_count();
-        let mut metric_attr = Vec::with_capacity(profiles.len() + 1);
-        for name in profiles.iter().copied().chain(core::iter::once(LENGTH)) {
-            let k = graph
-                .attrs
-                .iter()
-                .position(|(n, _)| n == name)
-                .ok_or(Error::MissingSection("edge:<profile>"))?;
-            metric_attr.push(k);
-        }
+        let attr = |name: &str| {
+            let k = graph.attrs.iter().position(|(n, _)| n == name);
+            k.ok_or(Error::MissingSection("edge:<profile>"))
+        };
+        let profile_attr = profiles
+            .iter()
+            .map(|name| attr(name))
+            .collect::<Result<Vec<usize>, Error>>()?;
+        let length = &*graph.attrs[attr(LENGTH)?].1;
         // Groups and their topologies.
         let metric_group: Vec<usize> = c
-            .u32s("groups", Some(profiles.len() + 1))?
+            .u32s("groups", None)?
             .iter()
             .map(|&g| g as usize)
             .collect();
+        let has_length = metric_group.len() == profiles.len() + 1;
+        if !has_length && metric_group.len() != profiles.len() {
+            return Err(Error::BadSection("groups"));
+        }
         let ng = metric_group[..profiles.len()]
             .iter()
             .max()
             .map_or(0, |&g| g + 1);
         if (0..ng).any(|g| !metric_group[..profiles.len()].contains(&g))
-            || metric_group[profiles.len()] >= ng.max(1)
+            || (has_length && metric_group[profiles.len()] >= ng.max(1))
         {
             return Err(Error::Invalid("groups: each group needs a profile"));
         }
+        let time_metric = time_metrics(&c, &metric_group)?;
         let tails = graph.tails();
         let mut cchs = Vec::with_capacity(ng);
         let mut name = alloc::string::String::new();
@@ -244,7 +251,7 @@ impl<'a> Pack<'a> {
             // The arcs of the group: open to one of its profiles.
             let ws: Vec<&[u32]> = (0..profiles.len())
                 .filter(|&k| metric_group[k] == g)
-                .map(|k| &*graph.attrs[metric_attr[k]].1)
+                .map(|k| &*graph.attrs[profile_attr[k]].1)
                 .collect();
             let open = |a: usize| ws.iter().any(|w| w[a] != INF);
             for a in 0..m {
@@ -272,9 +279,10 @@ impl<'a> Pack<'a> {
                     return Err(Error::Invalid("a topology does not match its group's arcs"));
                 }
             }
-            if metric_group[profiles.len()] == g {
-                let len = &graph.attrs[metric_attr[profiles.len()]].1;
-                length_weights = (0..m).map(|a| if open(a) { len[a] } else { INF }).collect();
+            if has_length && metric_group[profiles.len()] == g {
+                length_weights = (0..m)
+                    .map(|a| if open(a) { length[a] } else { INF })
+                    .collect();
             }
             cchs.push(cch);
         }
@@ -302,7 +310,6 @@ impl<'a> Pack<'a> {
         let mut edge_arcs = vec![[INVALID; 2]; ne];
         let mut edge_ends = vec![[INVALID; 2]; ne];
         let mut edge_length = vec![0u32; ne];
-        let length = &*graph.attrs[metric_attr[profiles.len()]].1;
         for (a, &ae) in arc_edge.iter().enumerate() {
             let (e, r) = ((ae / 2) as usize, (ae % 2) as usize);
             if e >= ne {
@@ -327,11 +334,11 @@ impl<'a> Pack<'a> {
             return Err(Error::Invalid("edge without arc"));
         }
         let mut edge_mask = vec![0u32; ne];
-        for k in 0..metric_attr.len() {
+        for k in 0..metric_group.len() {
             let w: &[u32] = if k == profiles.len() {
                 &length_weights
             } else {
-                &graph.attrs[metric_attr[k]].1
+                &graph.attrs[profile_attr[k]].1
             };
             let main = largest_scc(&graph.first_out, &graph.head, |a| w[a] != INF);
             for (e, arcs) in edge_arcs.iter().enumerate() {
@@ -359,13 +366,14 @@ impl<'a> Pack<'a> {
             profiles,
             graph,
             metric_group,
+            time_metric,
             cchs,
             length_weights,
             arc_edge,
             shape_first,
             shape_xy,
             snap_seg,
-            metric_attr,
+            profile_attr,
             edge_arcs,
             edge_ends,
             edge_length,
@@ -373,6 +381,24 @@ impl<'a> Pack<'a> {
             seg_edge,
         })
     }
+}
+
+/// The optional section `time_metric` of a pack, monolithic or in cells, for
+/// metrics of these groups.
+pub(crate) fn time_metrics(c: &Container, groups: &[usize]) -> Result<Vec<usize>, Error> {
+    let time = match c.u32s("time_metric", Some(groups.len())) {
+        Err(Error::MissingSection(_)) => return Ok((0..groups.len()).collect()),
+        r => r?,
+    };
+    let time: Vec<usize> = time.iter().map(|&k| k as usize).collect();
+    if time
+        .iter()
+        .zip(groups)
+        .any(|(&t, g)| groups.get(t) != Some(g))
+    {
+        return Err(Error::Invalid("time_metric: of another group"));
+    }
+    Ok(time)
 }
 
 /// Decimal digits of `x` (section names without `format!`).
@@ -480,6 +506,8 @@ pub struct Parts<'p> {
     pub graph: &'p [u8],
     /// Group of each metric.
     pub groups: &'p [u32],
+    /// See [`Pack::time_metric`]; the section is left out if empty.
+    pub time_metric: &'p [u32],
     /// The OSMCCH file of each group.
     pub cchs: &'p [&'p [u8]],
     /// See [`Pack::arc_edge`].
@@ -505,6 +533,9 @@ impl Parts<'_> {
             .u8s("profiles", &names)
             .u8s("graph", self.graph)
             .u32s("groups", self.groups);
+        if !self.time_metric.is_empty() {
+            w.u32s("time_metric", self.time_metric);
+        }
         for (g, c) in self.cchs.iter().enumerate() {
             w.u8s(&alloc::format!("cch:{g}"), c);
         }

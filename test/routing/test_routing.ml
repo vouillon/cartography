@@ -14,7 +14,7 @@ module G = QCheck.Gen
 
 type edge =
   int * int * int * int * (int option * int option) list * (int * int) list
-(* way, source node, target node, length, times per profile, shape *)
+(* way, source node, target node, length, costs per metric, shape *)
 
 type graph = { vertices : (int * int * int * int) list; edges : edge list }
 (* (dense id, node, lon, lat) in id order; edges sorted *)
@@ -49,7 +49,7 @@ let of_tables ~vertices ~edges =
   List.iter (fun (v, n, _, _) -> Hashtbl.replace node_of v n) !vs;
   Q.scan edges
   |> Q.iter_rows (fun r ->
-      let time p d = Row.get_opt r (Edges.time p d) in
+      let cost m d = Row.get_opt r (Edges.cost m d) in
       let s = Row.get r Edges.source and t = Row.get r Edges.target in
       let sn = Row.get r Edges.source_node
       and tn = Row.get r Edges.target_node in
@@ -60,7 +60,7 @@ let of_tables ~vertices ~edges =
           sn,
           tn,
           Row.get r Edges.length_dm,
-          List.map (fun p -> (time p Forward, time p Backward)) Profile.all,
+          List.map (fun m -> (cost m Forward, cost m Backward)) Profile.metrics,
           List.combine (Row.get r Edges.lons) (Row.get r Edges.lats) )
         :: !es);
   { vertices = List.sort compare !vs; edges = List.sort compare !es }
@@ -125,6 +125,21 @@ let base_of_elements ~(nodes : Ref.node list) ~(ways : Ref.way list) :
       (fun (w : Ref.way) -> List.mapi (fun i n -> (w.wid, i, n)) w.refs)
       ways
   in
+  (* A relation of signed ways, one of others, and one of a way that is not there. *)
+  let members =
+    List.mapi
+      (fun i (w : Ref.way) -> ((if w.signed then 1 else 2), i, w.wid))
+      ways
+    @ [ (3, 0, 1_000_000) ]
+    |> List.sort compare
+  and rel_tags =
+    [
+      (1, "network", "lcn");
+      (1, "route", "bicycle");
+      (2, "route", "hiking");
+      (3, "route", "bicycle");
+    ]
+  in
   let first (a, _, _) = a and second (_, b, _) = b and third (_, _, c) = c in
   {
     nodes =
@@ -158,6 +173,24 @@ let base_of_elements ~(nodes : Ref.node list) ~(ways : Ref.way list) :
             Table.values way (List.map first way_nodes);
             Table.values seq (List.map second way_nodes);
             Table.values node (List.map third way_nodes);
+          ]);
+    rel_tags =
+      Rel_tags.(
+        Table.build def ~sorted_by:[ rel; key ]
+          [
+            Table.values rel (List.map first rel_tags);
+            Table.values key (List.map second rel_tags);
+            Table.values value (List.map third rel_tags);
+          ]);
+    rel_members =
+      Rel_members.(
+        Table.build def ~sorted_by:[ rel; seq ] ~unique:[ rel; seq ]
+          [
+            Table.values rel (List.map first members);
+            Table.values seq (List.map second members);
+            Table.values member_type (List.map (fun _ -> "way") members);
+            Table.values member (List.map third members);
+            Table.values role (List.map (fun _ -> "") members);
           ]);
   }
 
@@ -277,7 +310,9 @@ let check_export ~name (reference : Ref.graph) ~vertices ~edges =
           then failwith (name ^ ": write_node_ids"));
       let first_out = get "first_out" and head = get "head" in
       let metrics =
-        List.map (fun (p : Profile.t) -> get ("edge:" ^ p.name)) Profile.all
+        List.map
+          (fun (m : Profile.metric) -> get ("edge:" ^ m.metric))
+          Profile.metrics
       in
       let arcs = ref [] in
       Array.iteri
@@ -335,7 +370,7 @@ let node ?(tags = []) k =
   }
 
 let way ?(tags = [ ("highway", "residential") ]) wid refs =
-  { Ref.wid; refs; wtags = tags }
+  { Ref.wid; refs; wtags = tags; signed = false }
 
 let cases =
   let nodes l = List.map (fun k -> node k) l in
@@ -431,7 +466,7 @@ let detail_tests () =
    with
   | [ e ] ->
       let car, bike, foot =
-        match times e with [ c; b; f ] -> (c, b, f) | _ -> assert false
+        match times e with c :: b :: f :: _ -> (c, b, f) | _ -> assert false
       in
       check "oneway=-1: car backward only" (fst car = None && snd car <> None);
       check "oneway=-1: bicycle backward only"
@@ -447,7 +482,7 @@ let detail_tests () =
     (List.for_all
        (fun e ->
          match times e with
-         | [ (None, None); (Some _, Some _); _ ] -> true
+         | (None, None) :: (Some _, Some _) :: _ -> true
          | _ -> false)
        es);
   (match edges [ node 1; node 2; node 3 ] [ way 1 [ 1; 2; 3; 1 ] ] with
@@ -478,7 +513,8 @@ let delay_tests () =
         ( (w, s, t),
           List.concat_map
             (fun (f, b) -> List.map (Option.value ~default:0) [ f; b ])
-            times ))
+            (* By car, by bicycle (fast), on foot. *)
+            [ List.nth times 0; List.nth times 3; List.nth times 2 ] ))
       (extract_elements ~nodes ~ways ()).edges
   in
   let plain = List.map (fun (n : Ref.node) -> { n with tags = [] }) in
@@ -646,7 +682,7 @@ let delay_tests () =
           | _ -> Some ((w, s, t), d))
         (extract_elements ~nodes ~ways ()).edges
     in
-    if delays 2 5 <> expected || delays 1 18 <> expected then
+    if delays 2 5 <> expected || delays 3 18 <> expected then
       failwith (name ^ ": unexpected delays to cross")
   in
   let residential = [ ("highway", "residential") ]
@@ -751,7 +787,7 @@ let check_routing_pack ~name ~vertices ~edges =
       }
   in
   let pack, stats =
-    Routing_pack.build ~frame ~groups:"car;bicycle,foot,length"
+    Routing_pack.build ~frame ~groups:Routing_pack.default_groups
       ~cch:(fun g ~open_ ->
         Printf.sprintf "cch of %d for %s" (String.length g)
           (String.concat "," open_))
@@ -777,7 +813,7 @@ let check_routing_pack ~name ~vertices ~edges =
                    (String.concat "," open_)))
         in
         ignore
-          (Routing_pack.write ~frame ~groups:"car;bicycle,foot,length" ~cch
+          (Routing_pack.write ~frame ~groups:Routing_pack.default_groups ~cch
              ~vertices ~edges ~tmp:out out);
         In_channel.with_open_bin out In_channel.input_all)
   in
@@ -801,11 +837,14 @@ let check_routing_pack ~name ~vertices ~edges =
   try
     if
       back.frame <> frame
-      || back.profiles <> [| "car"; "bicycle"; "foot" |]
+      || back.profiles
+         <> [| "car"; "bicycle"; "foot"; "bicycle_fast"; "bicycle_safe" |]
       || back.graph <> pack.graph || back.cchs <> pack.cchs
-      || back.groups <> [| 0; 1; 1; 1 |]
+      || back.groups <> [| 0; 1; 1; 1; 1 |]
+      || back.time_metric <> [| 0; 3; 2; 3; 3 |]
       || pack.cchs.(1)
-         <> Printf.sprintf "cch of %d for bicycle,foot"
+         <> Printf.sprintf
+              "cch of %d for bicycle,foot,bicycle_fast,bicycle_safe"
               (String.length pack.graph)
     then raise (Failure "header or nested files differ after the round trip");
     if streamed <> Bytes.to_string (Route_pack.to_bytes pack) then
@@ -925,7 +964,7 @@ let way_vocabulary =
     ("foot", [ "no"; "yes" ]);
     ("maxspeed", [ "50"; "30 mph"; "none"; "walk"; "fast"; "20 km/h"; "0" ]);
     ("oneway:bicycle", [ "no"; "yes" ]);
-    ("cycleway", [ "opposite"; "lane" ]);
+    ("cycleway", [ "opposite"; "lane"; "opposite_lane"; "opposite_track" ]);
     ("area", [ "yes"; "no" ]);
     ("route", [ "ferry"; "bus" ]);
     ("highway", [ "primary"; "secondary"; "trunk"; "path"; "living_street" ]);
@@ -956,7 +995,12 @@ let way_vocabulary =
         "alpine_hiking";
         "difficult_alpine_hiking";
       ] );
-    ("cycleway:right", [ "track"; "opposite_track"; "lane" ]);
+    ("cycleway:right", [ "track"; "opposite_track"; "lane"; "separate" ]);
+    ("cycleway:left", [ "lane"; "share_busway"; "shared_lane"; "track"; "no" ]);
+    ("cycleway:both", [ "separate"; "lane"; "no" ]);
+    ("cycleway:right:oneway", [ "no"; "-1"; "yes" ]);
+    ("cycleway:left:oneway", [ "no"; "yes" ]);
+    ("bicycle", [ "use_sidepath" ]);
     ("bicycle_road", [ "yes"; "no" ]);
     ("cyclestreet", [ "yes" ]);
     ("bicycle", [ "yes"; "dismount"; "official" ]);
@@ -1035,12 +1079,14 @@ let gen_elements =
     list_size (return nw)
       (let* refs = list_size (int_range 0 8) (int_range 1 n) in
        let* wtags = gen_way_tags in
-       return (refs, wtags))
+       let* signed = oneof_weighted [ (4, return false); (1, return true) ] in
+       return (refs, wtags, signed))
   in
   return
     ( nodes,
       List.mapi
-        (fun i (refs, wtags) -> { Ref.wid = (i * 3) + 1; refs; wtags })
+        (fun i (refs, wtags, signed) ->
+          { Ref.wid = (i * 3) + 1; refs; wtags; signed })
         ways )
 
 let random_test =
@@ -1596,7 +1642,7 @@ let group_tests () =
   in
   ok "car;bicycle,foot,length" [| 0; 1; 1; 1 |];
   ok "car;bicycle;foot,length" [| 0; 1; 2; 2 |];
-  ok "car;bicycle,foot" [| 0; 1; 1; 1 |];
+  ok "car;bicycle,foot" [| 0; 1; 1 |];
   ok "car,bicycle,foot,length" [| 0; 0; 0; 0 |];
   ok "length,car;bicycle,foot" [| 0; 1; 1; 0 |];
   List.iter
@@ -1661,6 +1707,7 @@ let chunk_range_tests () =
       c_frame = frame;
       c_profiles = [||];
       c_metric_group = [||];
+      c_time_metric = [||];
       c_groups = 0;
       c_group_first_piece = [||];
       c_group_pieces = [||];

@@ -12,7 +12,7 @@
 # Data (not in web/data): OFFLINE_DATA (default _build-offline/data at the root, ignored
 # by git) holds maps/NAME.{map,mapidx,chunks} (luxembourg, idf/paris) and
 # regen/{v1,v2,v4}/regen.{map,mapidx,chunks,rcells,rchunks} (three versions of Monaco: map
-# chunks of 16, 8 and 9 kB with manifests in pages of 16 chunks, cells of 64, 32 and 36 kB);
+# chunks of 16, 8 and 9 kB with manifests in pages of 16 chunks, cells of 64, 32 and 40 kB);
 # PACKS (default OFFLINE_DATA/packs) the cell packs NAME.{rcells,rchunks} and the
 # monolithic packs NAME.routing of the native reference. web/test/offline_data.sh builds
 # them with this tree's osmq and cch: with OFFLINE_DBS=DIR (a directory of NAME.db:

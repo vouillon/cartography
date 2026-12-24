@@ -12039,3 +12039,73 @@ With 3 domains instead of 1: 3.9 s instead of 5.2, the decoder being one process
 France, not built, by the edges (22.4 million, some 8 µs more each): 3 minutes more on one
 domain, for an extraction that takes 12 to 22; the caches of tiles are bounded, only the
 edges of the bridges and tunnels are held in memory (some 0.1 to 0.2 GB, not measured).
+
+## Three profiles by bicycle (December 24, 2026)
+
+`bicycle_fast` is the profile `bicycle` of before, to the byte of its weights; `bicycle`
+(balanced, the default) and `bicycle_safe` weigh the time by the traffic
+(`web/README.md`, "Three profiles by bicycle"). The metric `length`, which nothing used but the
+tests, is no longer in the packs. `bench/routes.py --roads`, distances, real times and the
+share of the distance on busy roads (tertiary and more, above 30 km/h, without a cycle lane or
+track):
+
+| from | to | fast: km | min | busy | balanced: km | min | busy | safe: km | min | busy |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Luxembourg, Gare | Luxembourg, Kirchberg | 5.0 | 24.6 | 9% | 5.0 | 24.8 | 1% | 5.2 | 25.0 | 1% |
+| Luxembourg, Gare | Esch-sur-Alzette | 17.8 | 63.5 | 67% | 18.7 | 66.7 | 45% | 21.8 | 79.4 | 10% |
+| Ettelbruck | Diekirch | 5.4 | 19.1 | 73% | 5.7 | 20.9 | 5% | 5.7 | 20.9 | 5% |
+| Echternach | Diekirch | 27.6 | 97.8 | 78% | 28.2 | 101.2 | 5% | 28.6 | 103.3 | 2% |
+| Remich | Schengen | 8.6 | 30.1 | 72% | 8.6 | 30.4 | 1% | 8.7 | 30.5 | 2% |
+| Michelau | Bourscheid | 3.4 | 31.5 | 34% | 3.4 | 32.5 | 16% | 3.4 | 32.5 | 16% |
+| Bourscheid | Michelau | 3.8 | 16.5 | 52% | 3.4 | 16.6 | 34% | 3.4 | 17.8 | 19% |
+| Santa Brigida | Cruz de Tejeda | 15.0 | 126.2 | 56% | 15.6 | 130.1 | 18% | 16.1 | 134.4 | 7% |
+| Cruz de Tejeda | Santa Brigida | 15.3 | 55.9 | 58% | 15.1 | 56.2 | 58% | 16.0 | 70.7 | 6% |
+| Teror | Cruz de Tejeda | 12.5 | 109.3 | 39% | 12.2 | 111.8 | 26% | 12.6 | 115.1 | 18% |
+| Nation | Etoile | 8.9 | 35.7 | 0% | 9.0 | 35.8 | 0% | 9.3 | 37.7 | 1% |
+
+All the bicycle routes of each set, the times against the fast ones:
+
+| | busy: fast | balanced | safe | time: balanced | safe | most: balanced | safe |
+|---|---|---|---|---|---|---|---|
+| Luxembourg (8) | 60.0% | 15.0% | 5.4% | +3% | +9% | +9% | +25% |
+| Canary Islands (4) | 50.7% | 33.7% | 10.8% | +2% | +9% | +3% | +26% |
+| Paris (9) | 0.4% | 0.3% | 0.4% | +1% | +2% | +2% | +6% |
+| Paris, the roads at 30 km/h too | 9.7% | 3.8% | 2.3% | | | | |
+
+**The balanced setting.** The safe profile counts the whole stress of the roads (an aversion of
+100%), the balanced one a part of it, chosen by the detours between random points 1.5 to 20 km
+apart (12 in Paris; 691 routes in Luxembourg, 1010 in Paris, 499 in the Canary Islands). Real
+times against the fast route: mean, 99% below, most; and the share on busy roads of the first
+40 routes:
+
+| aversion | Luxembourg: mean | 99% | most | busy | Paris: mean | 99% | most | busy | Canary: mean | 99% | most | busy |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0, fast | 1 | 1 | 1 | 64.5% | 1 | 1 | 1 | 2.2% | 1 | 1 | 1 | 45.6% |
+| 15% | 1.02 | 1.14 | 1.17 | 45.1% | 1.00 | 1.03 | 1.05 | 1.2% | 1.01 | 1.14 | 1.17 | 33.9% |
+| 20% | 1.04 | 1.17 | 1.19 | 37.6% | 1.01 | 1.04 | 1.05 | 1.1% | 1.02 | 1.17 | 1.20 | 30.1% |
+| **25%, balanced** | 1.05 | 1.20 | 1.31 | 32.9% | 1.01 | 1.04 | 1.07 | 1.0% | 1.03 | 1.24 | 1.47 | 28.8% |
+| 30% | 1.06 | 1.24 | 1.31 | 30.8% | 1.01 | 1.05 | 1.07 | 1.0% | 1.04 | 1.26 | 1.47 | 27.7% |
+| 35% | 1.07 | 1.29 | 1.34 | 29.8% | 1.01 | 1.06 | 1.12 | 1.0% | 1.04 | 1.30 | 1.47 | 24.0% |
+| 40% | 1.08 | 1.31 | 1.36 | 27.6% | 1.01 | 1.07 | 1.12 | 0.9% | 1.05 | 1.32 | 1.47 | 23.4% |
+| 50% | 1.10 | 1.36 | 1.76 | 24.5% | 1.02 | 1.09 | 1.14 | 0.9% | 1.06 | 1.36 | 1.47 | 20.3% |
+| 100%, safe | 1.16 | 1.57 | 1.76 | 15.9% | 1.03 | 1.15 | 1.20 | 0.3% | 1.10 | 1.47 | 1.68 | 12.7% |
+
+At 25% the distance on busy roads is halved in Luxembourg for 5% more time; beyond, each point costs
+more. From 40% up, the route to Esch-sur-Alzette is nearly the safe one (78.3 minutes against 79.4).
+
+**Sizes** of `.rchunks`, in bytes, against the packs before the slopes and the delays:
+
+| | before | slopes | three profiles | with `length` too | without `bicycle_safe` |
+|---|---|---|---|---|---|
+| Luxembourg | 9,702,722 | 9,748,406 | 11,546,923 (+19.0%) | 11,923,908 (+22.9%) | 10,368,418 (+6.9%) |
+| Paris | 14,503,470 | 14,562,168 | 18,273,047 (+26.0%) | 20,313,064 (+40.1%) | 15,419,722 (+6.3%) |
+| Canary Islands | | 17,087,194 | 19,851,679 (+16.2%) | | |
+| Liechtenstein | | 971,813 | 1,137,558 (+17.1%) | | |
+
+(the last two against the slopes). A bicycle route fetches 669 kB in Luxembourg (`cch
+cell-fetch`, 1.5 km; 669 before) and 994 in Paris (1,094): the metrics of the pieces are chunks of their own, only that of
+the profile is fetched, and the cells, larger with two more weights by edge, are cut smaller. A
+route of 100 km, 1,982 kB instead of 1,857, through 15 cells instead of 14. The time of a route comes from the cells that it has already loaded. Graph
+and pack: 3.1 and 1.9 s in Luxembourg, 2.0 and 3.1 in Paris, 5.3 and 3.4 in the Canary
+Islands (graph with the slopes only: 2.8, 1.7 and 4.8). A query takes the same time for the
+three profiles.

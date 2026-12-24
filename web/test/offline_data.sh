@@ -8,8 +8,8 @@
 #       osmq routing-pack DB --map MAP (the map's frame), then cch cells (format 6);
 #   regen/v{1,2,4}/regen.{map,mapidx,chunks,rcells,rchunks}
 #       Monaco three times: --chunk-kb 16, 8 and 9, manifests cut into pages of 16 chunks
-#       (osmq map-index --page-chunks 16), cells of 64, 32 and 36 kB (v3 is v1 again, made
-#       by offline.sh).
+#       (osmq map-index --page-chunks 16), cells of 64, 32 and 40 kB (v3 is v1 again, made
+#       by offline.sh). The three must differ: two of them alike is an error.
 # Only what is missing or not of the current formats is built (OFFLINE_REBUILD=1:
 # everything asked). The databases are read only: routing-pack writes the routing graph
 # into its database, so it runs on a copy (deleted after), and needs the base tables
@@ -143,13 +143,22 @@ for w in $WHAT; do
       routing "$src" "$DATA/maps/idf/paris.map" "$PACKS/idf" ;;
     regen)
       for v in 1 2 4; do
-        case $v in 1) kb=16 cell=65536 ;; 2) kb=8 cell=32768 ;; 4) kb=9 cell=36864 ;; esac
+        case $v in 1) kb=16 cell=65536 ;; 2) kb=8 cell=32768 ;; 4) kb=9 cell=40960 ;; esac
         map "$src" "$TMP" regen --chunk-kb $kb
         "$OSMQ" map-index "$TMP/regen.map" --out "$DATA/regen/v$v" --page-chunks 16 > /dev/null
         mv "$TMP/regen.chunks" "$DATA/regen/v$v/regen.chunks"
         rm -f "$TMP/regen.map" "$TMP/regen.mapidx"
         [ $v = 1 ] && routing "$src" "$DATA/regen/v1/regen.map" "$PACKS/monaco" --max-bytes 65536 --cells 0
         "$CCH" cells "$PACKS/monaco.routing" "$DATA/regen/v$v/regen" --max-bytes $cell --cells 0 > /dev/null
+      done
+      # An update between two versions with the same files would test nothing.
+      for f in regen.map regen.chunks regen.rcells regen.rchunks; do
+        for v in "1 2" "1 4" "2 4"; do
+          if cmp -s "$DATA/regen/v${v% *}/$f" "$DATA/regen/v${v#* }/$f"; then
+            echo "offline_data.sh: $f is the same in regen v${v% *} and v${v#* }: change the sizes of chunks or cells" >&2
+            exit 1
+          fi
+        done
       done ;;
   esac
   problems=

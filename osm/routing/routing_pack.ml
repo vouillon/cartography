@@ -644,14 +644,31 @@ let split_group_threads ~total group_arcs =
   end;
   threads
 
+let default_groups = "car;bicycle,foot,bicycle_fast,bicycle_safe"
+
 let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
   let graph_file = tmp ^ ".graph" in
   let arc_edge_file = tmp ^ ".arc_edge" in
   let cch_file g = Printf.sprintf "%s.%d.cch" tmp g in
   let profiles =
-    Array.of_list (List.map (fun (p : Profile.t) -> p.name) Profile.all)
+    Array.of_list
+      (List.map (fun (m : Profile.metric) -> m.metric) Profile.metrics)
   in
   let groups = Route_pack.parse_groups groups profiles in
+  let time_metric = Array.init (Array.length groups) Fun.id in
+  List.iteri
+    (fun k m ->
+      let time = Profile.time_metric m in
+      Array.iteri
+        (fun t name ->
+          if String.equal name time.metric then
+            if groups.(t) = groups.(k) then time_metric.(k) <- t
+            else
+              failwith
+                (Printf.sprintf "--groups: %s and %s in two groups" m.metric
+                   name))
+        profiles)
+    Profile.metrics;
   let ng =
     Array.fold_left max (-1) (Array.sub groups 0 (Array.length profiles)) + 1
   in
@@ -780,6 +797,8 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
                 file "graph" graph_file;
                 section "groups" 4 (Array.length groups)
                   (Flat_out.ints_u32 groups);
+                section "time_metric" 4 (Array.length time_metric)
+                  (Flat_out.ints_u32 time_metric);
               ]
               @ List.init ng (fun g ->
                   file (Printf.sprintf "cch:%d" g) (cch_file g))

@@ -137,6 +137,46 @@ let more_speeds () =
     [ ("route", "ferry"); ("surface", "mud") ]
     [| Some 10; Some 10; Some 10 |]
 
+let stresses () =
+  let check ?(signed = false) c tags expected =
+    let tags = ("highway", c) :: tags in
+    check
+      (String.concat ";" (List.map (fun (k, v) -> k ^ "=" ^ v) tags))
+      (( way_stress ~signed tags ~forward:true,
+         way_stress ~signed tags ~forward:false )
+      = expected)
+  in
+  let one_way = ("oneway", "yes") in
+  let two_way = [ one_way; ("oneway:bicycle", "no") ] in
+  check "cycleway" [] (0, 0);
+  check "primary" [] (200, 200);
+  check "primary" ~signed:true [] (133, 133);
+  check "primary" [ ("maxspeed", "80"); ("lanes", "4") ] (300, 300);
+  check "primary" [ ("maxspeed", "30") ] (120, 120);
+  check "secondary" [ one_way; ("lanes", "3") ] (175, 175);
+  check "secondary" [ ("motor_vehicle", "no") ] (10, 10);
+  check "tertiary" [ ("cyclestreet", "yes") ] (10, 10);
+  check "residential" [ ("surface", "cobblestone") ] (40, 40);
+  check "path" [ ("bicycle", "designated") ] (5, 5);
+  (* The side of the cycleway. *)
+  check "primary" [ ("cycleway", "lane") ] (80, 80);
+  check "primary" [ ("cycleway:both", "track") ] (30, 30);
+  check "primary" [ ("cycleway:right", "track") ] (30, 200);
+  check "primary" [ ("cycleway:left", "lane") ] (200, 80);
+  check "primary"
+    [ ("cycleway:right", "track"); ("cycleway:right:oneway", "no") ]
+    (30, 30);
+  check "primary"
+    [ ("cycleway:right", "track"); ("cycleway:left", "shared_lane") ]
+    (30, 180);
+  check "primary" (("cycleway:left", "lane") :: [ one_way ]) (80, 80);
+  check "primary" (("cycleway:left", "lane") :: two_way) (200, 80);
+  check "primary" (("cycleway", "opposite_lane") :: two_way) (200, 80);
+  (* The cycle track is another way. *)
+  check "residential" [ ("bicycle", "use_sidepath") ] (100, 100);
+  check "tertiary" [ ("cycleway:right", "separate") ] (100, 70);
+  check "primary" [ ("cycleway:both", "separate") ] (200, 200)
+
 let barriers () =
   check "bollard"
     (node_blocks [ ("barrier", "bollard") ] = [| true; false; false |]);
@@ -156,7 +196,9 @@ let barriers () =
 let node ?(tags = []) id = { id; lon = id * 10000; lat = id * 3000; tags }
 
 let ways_of l =
-  List.mapi (fun i (refs, wtags) -> { wid = 100 + i; refs; wtags }) l
+  List.mapi
+    (fun i (refs, wtags) -> { wid = 100 + i; refs; wtags; signed = false })
+    l
 
 let res = [ ("highway", "residential") ]
 
@@ -221,7 +263,8 @@ let graphs () =
     (fun e ->
       let t s = Some (((e.length_dm * 36) + (5 * s)) / (10 * s)) in
       check "barrier times"
-        (e.times = [| (None, None); (t 18, t 18); (t 5, t 5) |]))
+        (Array.sub e.times 2 2 = [| (t 5, t 5); (t 18, t 18) |]
+        && e.times.(0) = (None, None)))
     g.edges;
   (* oneway=-1, lengths, shape *)
   let g =
@@ -235,7 +278,16 @@ let graphs () =
   | [ e ] ->
       let t s = Some (((e.length_dm * 36) + (5 * s)) / (10 * s)) in
       check "oneway=-1 times"
-        (e.times = [| (None, t 25); (None, t 18); (t 5, t 5) |]);
+        (e.times.(0) = (None, t 25)
+        && e.times.(2) = (t 5, t 5)
+        && e.times.(3) = (None, t 18));
+      (* A fifth more, or a twentieth, on a residential street. *)
+      let near p x =
+        match (x, t 18) with
+        | (None, Some x), Some t -> abs ((x * 100) - (t * p)) <= 50
+        | _ -> false
+      in
+      check "costs by bicycle" (near 105 e.times.(1) && near 120 e.times.(4));
       check "shape" (e.shape = [ (10000, 3000); (20000, 6000); (30000, 9000) ]);
       (* two equal hops of about 116 m each *)
       check "length" (e.length_dm > 2300 && e.length_dm < 2340)
@@ -251,6 +303,7 @@ let () =
   maxspeed ();
   speeds ();
   more_speeds ();
+  stresses ();
   barriers ();
   graphs ();
   if !failures > 0 then exit 1 else print_endline "ref_test: all checks passed"

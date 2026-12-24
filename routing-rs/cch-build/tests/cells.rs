@@ -335,7 +335,7 @@ fn synthetic_cells() {
         let mut rng = Rng::new(seed + 500);
         let n = [3, 10, 40, 200, 800, 1500][seed as usize % 6];
         let groups = synth::groups_of_seed(seed);
-        let s = synth::pack_grouped(&mut rng, n, 1000.0, seed % 2 == 1, &groups);
+        let s = synth::pack_grouped(&mut rng, n, 1000.0, seed % 2 == 1, groups);
         run_all(
             &format!("synthetic {seed} groups {groups:?}"),
             &s.bytes,
@@ -534,7 +534,14 @@ fn ffi_lazy_with(
         }
         if r == OK {
             routes += 1;
-            for f in [OUT_COST, OUT_LENGTH_DM, OUT_POINTS, OUT_PATH_ARCS, OUT_KIND] {
+            for f in [
+                OUT_COST,
+                OUT_LENGTH_DM,
+                OUT_TIME,
+                OUT_POINTS,
+                OUT_PATH_ARCS,
+                OUT_KIND,
+            ] {
                 assert_eq!(got[f], expect[f], "{name}: query {q} metric {k} field {f}");
             }
             assert_eq!(
@@ -562,7 +569,7 @@ fn ffi_routes_equal_monolithic() {
             [40, 300, 1200][seed as usize % 3],
             1000.0,
             seed % 2 == 0,
-            &synth::groups_of_seed(seed),
+            synth::groups_of_seed(seed),
         );
         let pack = Pack::from_bytes(&s.bytes).unwrap();
         for (max, page_cells, piece_max_arcs) in [(30, 4, 32), (200, 0, 128)] {
@@ -632,7 +639,7 @@ fn version_and_sha256_integrity() {
     use cch_build::cch::ffi::{ERR_FORMAT, OK};
     use cch_build::runtime::Runtime;
     let mut rng = Rng::new(1300);
-    let sy = synth::pack_grouped(&mut rng, 800, 1000.0, false, &synth::groups_of_seed(1));
+    let sy = synth::pack_grouped(&mut rng, 800, 1000.0, false, synth::groups_of_seed(1));
     let pack = Pack::from_bytes(&sy.bytes).unwrap();
     let cp = split_with(
         &pack,
@@ -690,7 +697,7 @@ fn corrupt_geometry_chunks() {
     use cch_build::cch::cells::Geom;
     for seed in 0..3u64 {
         let mut rng = Rng::new(seed + 1700);
-        let sy = synth::pack_grouped(&mut rng, 600, 1000.0, false, &synth::groups_of_seed(seed));
+        let sy = synth::pack_grouped(&mut rng, 600, 1000.0, false, synth::groups_of_seed(seed));
         let pack = Pack::from_bytes(&sy.bytes).unwrap();
         let cp = split(&pack, 100);
         let mut mf = Manifest::from_bytes(&cp.manifest).unwrap();
@@ -778,7 +785,7 @@ fn coordinates_past_2_20_metres() {
     assert_eq!(grid_of(0.05), None);
     for seed in 0..2u64 {
         let mut rng = Rng::new(seed + 1810);
-        let sy = synth::pack_grouped(&mut rng, 400, 3.0e6, false, &synth::groups_of_seed(seed));
+        let sy = synth::pack_grouped(&mut rng, 400, 3.0e6, false, synth::groups_of_seed(seed));
         let pack = Pack::from_bytes(&sy.bytes).unwrap();
         let cp = split(&pack, 60);
         let mut mf = Manifest::from_bytes(&cp.manifest).unwrap();
@@ -835,7 +842,7 @@ fn corrupt_part_chunks() {
     use cch_build::runtime::Runtime;
     for seed in 0..2u64 {
         let mut rng = Rng::new(seed + 1900);
-        let sy = synth::pack_grouped(&mut rng, 400, 1000.0, false, &synth::groups_of_seed(seed));
+        let sy = synth::pack_grouped(&mut rng, 400, 1000.0, false, synth::groups_of_seed(seed));
         let pack = Pack::from_bytes(&sy.bytes).unwrap();
         let cp = split_with(
             &pack,
@@ -932,7 +939,7 @@ fn chunk_parts_split_and_validation() {
     );
 
     let mut rng = Rng::new(42);
-    let sy = synth::pack_grouped(&mut rng, 400, 1000.0, false, &[0, 1, 1, 1]);
+    let sy = synth::pack_grouped(&mut rng, 400, 1000.0, false, &synth::GROUPS);
     let pack_bytes = sy.bytes;
     let pack = Pack::from_bytes(&pack_bytes).expect("pack");
     let cp = split_with(

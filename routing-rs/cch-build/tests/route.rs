@@ -97,6 +97,7 @@ struct Tally {
     direct: usize,
     same_edge: usize,
     no_route: usize,
+    other_times: usize,
     max_len_err: f64,
     allocs: u64,
 }
@@ -219,7 +220,7 @@ fn check_pack(
         .collect();
     let (out_ptr, poly_ptr) = (rt.out().as_ptr(), rt.polyline_ptr());
     let metrics = pack.metric_count() as u32;
-    assert_eq!(rt.out()[OUT_PROFILES], (metrics - 1) as f64);
+    assert_eq!(rt.out()[OUT_PROFILES], pack.profiles.len() as f64);
     // rt_alloc buffers are 8-aligned: every section is used in place.
     assert_eq!(
         rt.out()[OUT_ZERO_COPY],
@@ -239,7 +240,7 @@ fn check_pack(
             }
         }
     }
-    let length_metric = metrics - 1;
+    let length_metric = pack.profiles.len() as u32; // if the pack has it
     for q in 0..queries * metrics as usize {
         let k = (q % metrics as usize) as u32;
         t.queries += 1;
@@ -300,6 +301,12 @@ fn check_pack(
                 "length metric: cost is the length"
             );
         }
+        if pack.time_metric[k as usize] == k as usize {
+            assert_eq!(o[OUT_TIME], o[OUT_COST], "{name}: time of metric {k}");
+        } else {
+            t.other_times += 1;
+            assert!(o[OUT_TIME] <= o[OUT_COST], "{name}: more than the cost");
+        }
         // Polyline: from the snapped origin to the snapped destination, through
         // shape points, as long as the route.
         let p = rt.polyline();
@@ -359,7 +366,8 @@ fn synthetic_packs() {
     for seed in 0..24u64 {
         let mut rng = Rng::new(seed);
         let n = [2, 3, 10, 40, 200, 800][seed as usize % 6];
-        let s = synth::pack(&mut rng, n, 1000.0, seed % 2 == 1);
+        let groups = synth::groups_of_seed(seed);
+        let s = synth::pack_grouped(&mut rng, n, 1000.0, seed % 2 == 1, groups);
         // One pack in three opened in place: the same answers as copied.
         let open = if seed % 3 == 0 {
             Open::InPlace
@@ -380,11 +388,12 @@ fn synthetic_packs() {
         total.direct += t.direct;
         total.same_edge += t.same_edge;
         total.no_route += t.no_route;
+        total.other_times += t.other_times;
         total.max_len_err = total.max_len_err.max(t.max_len_err);
     }
     let _ = writeln!(std::io::stderr(), "synthetic packs: {total:?}");
     assert!(
-        total.direct > 50 && total.routes > 2000,
+        total.direct > 50 && total.routes > 2000 && total.other_times > 1000,
         "coverage: {total:?}"
     );
     // Snapping keeps to the largest strongly connected component of each metric.
@@ -474,6 +483,120 @@ fn luxembourg() {
 #[ignore]
 fn idf() {
     real("idf", 1000);
+}
+
+/// The travel time of a route is the sum of the weights of the time metric over
+/// the arcs of its path and the parts of its first and last edges.
+#[test]
+fn times_are_sums_over_the_path() {
+    use cch_build::cch::route::{Kind, Router, part};
+    let (mut graph, mut direct) = (0, 0);
+    for seed in 0..12u64 {
+        let mut rng = Rng::new(seed + 300);
+        let n = [10, 60, 400][seed as usize % 3];
+        let groups = synth::groups_of_seed(seed);
+        let s = synth::pack_grouped(&mut rng, n, 1000.0, false, groups);
+        let pack = Pack::from_bytes(&s.bytes).unwrap();
+        let k = 3; // its times are those of the bicycle
+        let (cost, time) = (pack.weights(k), pack.weights(1));
+        let mut r = Router::new(Pack::from_bytes(&s.bytes).unwrap());
+        r.customize(k).unwrap();
+        for q in 0..300 {
+            let a = query_point(&mut rng, &pack, s.extent);
+            let snapped = r.snap(0, k, a.0, a.1, f64::INFINITY).unwrap();
+            let b = if snapped && q % 4 == 0 {
+                let e = pack.points(r.endpoints[0].unwrap().snap.edge);
+                on_segment(&mut rng, &pack, e.start)
+            } else {
+                query_point(&mut rng, &pack, s.extent)
+            };
+            if !snapped || !r.snap(1, k, b.0, b.1, f64::INFINITY).unwrap() {
+                continue;
+            }
+            let got = r.route(k, true).unwrap();
+            let [s, t] = r.endpoints.map(Option::unwrap);
+            let (es, et) = (s.snap.edge as usize, t.snap.edge as usize);
+            let weight = |w: &[u32], a: u32, x: f64| match a {
+                cch_build::cch::INVALID => u64::from(cch_build::cch::INF),
+                a => u64::from(part(w[a as usize], x)),
+            };
+            // Every way to leave and to arrive along the path, as (cost, time).
+            let mut ways = Vec::new();
+            if got.kind == Kind::Direct {
+                direct += 1;
+                let x = t.frac - s.frac;
+                for (a, ok) in [(0, x >= 0.0), (1, x <= 0.0)] {
+                    if ok {
+                        let a = pack.edge_arcs[es][a];
+                        ways.push((weight(cost, a, x.abs()), weight(time, a, x.abs())));
+                    }
+                }
+            } else {
+                graph += 1;
+                let path = r.path(got.arcs);
+                let tails = pack.graph.tails();
+                let sum = |w: &[u32]| path.iter().map(|&a| u64::from(w[a as usize])).sum::<u64>();
+                for (out, x) in [(0, 1.0 - s.frac), (1, s.frac)] {
+                    for (enter, y) in [(0, t.frac), (1, 1.0 - t.frac)] {
+                        let from = pack.edge_ends[es][1 - out];
+                        let to = pack.edge_ends[et][enter];
+                        let joined = match (path.first(), path.last()) {
+                            (Some(&f), Some(&l)) => {
+                                tails[f as usize] == from && pack.graph.head[l as usize] == to
+                            }
+                            _ => from == to,
+                        };
+                        if joined {
+                            let (a, b) = (pack.edge_arcs[es][out], pack.edge_arcs[et][enter]);
+                            let of = |w: &[u32]| weight(w, a, x) + sum(w) + weight(w, b, y);
+                            ways.push((of(cost), of(time)));
+                        }
+                    }
+                }
+            }
+            ways.retain(|w| w.0 == u64::from(got.cost));
+            assert!(
+                ways.iter().any(|w| w.1 == u64::from(got.time)),
+                "seed {seed}: {got:?}, expected one of {ways:?}"
+            );
+            assert!(ways.len() == 1 || got.arcs < 2);
+        }
+    }
+    assert!(graph > 1000 && direct > 100, "{graph} {direct}");
+}
+
+/// A pack of before the section `time_metric`: the time is the cost.
+#[test]
+fn time_without_its_section() {
+    let mut rng = Rng::new(77);
+    let s = synth::pack(&mut rng, 100, 1000.0, false);
+    let at = s.bytes.windows(12).position(|w| w == b"time_metric\0");
+    let mut old = s.bytes.clone();
+    old[at.unwrap()] = b'x';
+    let pack = Pack::from_bytes(&old).unwrap();
+    assert_eq!(pack.time_metric, [0, 1, 2, 3, 4]);
+    let cells = cch_build::cells::split(&pack, 50);
+    let mf = cch_build::cch::cells::Manifest::from_bytes(&cells.manifest).unwrap();
+    assert_eq!(mf.time_metric, [0, 1, 2, 3, 4]);
+    let mut rt = Runtime::open(&old).unwrap();
+    assert_eq!(rt.customize(3), OK);
+    assert_eq!(rt.snap(0, 3, 0.0, 0.0, f64::INFINITY), OK);
+    assert_eq!(rt.snap(1, 3, 900.0, 900.0, f64::INFINITY), OK);
+    assert_eq!(rt.route(3), OK);
+    assert!(rt.out()[OUT_COST] > 0.0);
+    assert_eq!(rt.out()[OUT_TIME], rt.out()[OUT_COST]);
+    // A time metric of another group is refused.
+    let c = |g: &[u8]| Pack::from_bytes(g).is_ok();
+    let mut bad = s.bytes.clone();
+    let packed = cch_build::cch::flat::Container::parse(
+        &s.bytes,
+        cch_build::cch::pack::MAGIC,
+        cch_build::cch::pack::VERSION,
+    )
+    .unwrap();
+    let sec = packed.get("time_metric").unwrap().bytes.as_ptr() as usize;
+    bad[sec - s.bytes.as_ptr() as usize] = 1;
+    assert!(c(&s.bytes) && !c(&bad));
 }
 
 #[test]

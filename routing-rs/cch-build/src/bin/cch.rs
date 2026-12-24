@@ -21,8 +21,8 @@
 //! cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T] ...
 //!     a routing pack (format 1 or 3) rewritten in format 3 with one topology
 //!     per profile group: SPEC is `;`-separated groups of `,`-separated
-//!     profiles, `length` naming the group of the length metric (default
-//!     `car;bicycle,foot,length`)
+//!     profiles, `length` naming the group of the length metric, left out
+//!     without it (default: the car, then the other profiles together)
 //! cch cells PACK.routing OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]
 //!         [--share-min B] [--estimate format5|phase1] [--est-* X]
 //!         [--partition P]... [--partition-out F]
@@ -521,8 +521,9 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
 }
 
 /// Parses a profile group spec: groups separated by `;`, profiles by `,`;
-/// `length` names the group of the length metric (default: the last one).
-/// Returns the group of each metric (profiles in pack order, then length).
+/// `length` names the group of the length metric (which the pack does not have
+/// without it). Returns the group of each metric (profiles in pack order, then
+/// length).
 fn parse_groups(spec: &str, profiles: &[&str]) -> Vec<u32> {
     let mut groups = vec![u32::MAX; profiles.len() + 1];
     let parts: Vec<&str> = spec.split(';').filter(|g| !g.is_empty()).collect();
@@ -543,7 +544,7 @@ fn parse_groups(spec: &str, profiles: &[&str]) -> Vec<u32> {
         }
     }
     if groups[profiles.len()] == u32::MAX {
-        groups[profiles.len()] = parts.len().saturating_sub(1) as u32;
+        groups.pop();
     }
     if let Some(k) = groups[..profiles.len()].iter().position(|&g| g == u32::MAX) {
         die(&format!("--groups: profile {} in no group", profiles[k]));
@@ -555,8 +556,8 @@ fn parse_groups(spec: &str, profiles: &[&str]) -> Vec<u32> {
 }
 
 /// Rewrites a routing pack of format 1 or 3 into format 3 with the profile
-/// groups `--groups SPEC` (default `car;bicycle,foot,length`), one topology
-/// built per group (`--threads T` and the other build options).
+/// groups `--groups SPEC` (default: car, then the other profiles, without the
+/// length metric), one topology built per group (`--threads T` and the other build options).
 fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
     use cch_build::cch::flat::Container;
     use cch_build::cch::pack::{MAGIC, Parts};
@@ -577,12 +578,21 @@ fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
         .u8s("graph", None)
         .unwrap_or_else(|e| die(&format!("{old}: {e}")));
     let g = load_graph(graph_bytes, old);
-    let spec = o
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "groups")
-        .map_or("car;bicycle,foot,length", |(_, v)| v.as_str());
-    let groups = parse_groups(spec, &profiles);
+    let spec = match o.iter().rev().find(|(k, _)| k == "groups") {
+        Some((_, v)) => v.clone(),
+        None => profiles.join(",").replacen("car,", "car;", 1),
+    };
+    let groups = parse_groups(&spec, &profiles);
+    let old_time = match c.u32s("time_metric", None) {
+        Ok(t) => t.to_vec(),
+        Err(_) => Vec::new(),
+    };
+    let time_metric: Vec<u32> = (0..groups.len())
+        .map(|k| match old_time.get(k) {
+            Some(&t) if k < profiles.len() => t,
+            _ => k as u32,
+        })
+        .collect();
     let cfg = order_config(o);
     let ng = groups[..profiles.len()]
         .iter()
@@ -620,6 +630,7 @@ fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
         profiles: &profiles,
         graph: graph_bytes,
         groups: &groups,
+        time_metric: &time_metric,
         cchs: &cch_refs,
         arc_edge: &arc_edge,
         shape_first: &shape_first,
@@ -1770,6 +1781,7 @@ fn route_line(
                 sn(slot, SNAP_FRAC)
             );
         }
+        let _ = write!(out, " {:?}", g(OUT_TIME));
     }
     out.push('\n');
     let poly = if r == OK { poly } else { &[] };
@@ -1826,7 +1838,7 @@ fn parse_queries(path: &str) -> Vec<(u32, [f64; 5])> {
 /// (statuses as in `cch::ffi`; route fields 0 unless both snaps were found;
 /// the snapped points last, shortest round-trip `f64`); with `--fields all`,
 /// then per slot `found t dist frac` (every snap field the cell runtime
-/// must give back). Then with `--polyline 1` a line `P x y x y ...` (the
+/// must give back) and the travel time. Then with `--polyline 1` a line `P x y x y ...` (the
 /// polyline's `f32` values), with `--polyline 2` a line `H hash points` (the
 /// [`hash64`](cch_build::cch::cells::hash64) of the polyline's `f32` bytes:
 /// long routes of a country).

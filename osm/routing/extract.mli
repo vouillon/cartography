@@ -21,9 +21,11 @@
     haversine over the shape ({!Geo.length_dm}). Travel time: from the way's
     speed ({!Profile.time_ds}), plus the delays at the nodes ({!Delay}; a light
     inside an edge counts in its time and does not cut the way) and, given the
-    heights, what the slopes add ({!Slope}); null (closed) where the way is
-    closed for the profile in that direction or where either end is a barrier
-    blocking it. *)
+    heights, what the slopes add ({!Slope}). Cost of each metric: from it, the
+    stress of the way, less along a signed cycle route (a [route=bicycle]
+    relation), and the crossings ({!Profile.cost_ds}); null (closed) where the
+    way is closed for the profile in that direction or where either end is a
+    barrier blocking it. *)
 
 open Engine
 
@@ -32,6 +34,8 @@ type base = {
   node_tags : Table.t;
   way_nodes : Table.t;
   way_tags : Table.t;
+  rel_tags : Table.t;
+  rel_members : Table.t;
 }
 (** The base tables used (bound to the {!Osm_base} declarations). *)
 

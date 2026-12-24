@@ -1,6 +1,7 @@
 (** The tables of the routing graph, stored under [routing/] (all sorted, see
     each). Per-profile columns are named after the profile: [car_fwd_kmh],
-    [car_blocked], [car_fwd_ds], ... *)
+    [car_blocked], ..., those of the costs after the metric: [car_fwd_ds],
+    [bicycle_safe_fwd_ds], ... *)
 
 open Engine
 
@@ -21,6 +22,10 @@ module Ways : sig
 
   val slope : int E.t
   (** {!Slope.kind_code}. *)
+
+  val stress : Profile.direction -> int E.t
+  (** See {!Profile.way}; {!Profile.signed_stress} on the signed cycle routes.
+  *)
 
   val table : Db.t -> Table.t
 end
@@ -96,9 +101,9 @@ module Edges : sig
   val target_node : int E.t
   val length_dm : int E.t
 
-  val time : Profile.t -> Profile.direction -> int E.t
-  (** Deciseconds, delays included, [Forward] from source to target; null when
-      closed. *)
+  val cost : Profile.metric -> Profile.direction -> int E.t
+  (** {!Profile.cost_ds}: deciseconds, delays included, [Forward] from source to
+      target; null when closed. *)
 
   val lons : int list E.t
 

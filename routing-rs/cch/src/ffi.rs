@@ -4,7 +4,7 @@
 //! of the `cch route` reference tool, so the browser and the native runs
 //! execute the same code.
 //!
-//! # Calls (ABI 4, cell pack format 7)
+//! # Calls (ABI 5, cell pack format 7)
 //!
 //! | function | grows memory | returns |
 //! | :-- | :-- | :-- |
@@ -33,10 +33,10 @@ use crate::route::{Kind, Route, RouteError, Router};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI32, Ordering};
 
-/// Version of this interface, in `out[OUT_VERSION]`. 4 (cell pack format 7:
-/// path-wise precomputed separator pieces, paged manifest index, SHA-256/128,
-/// unified `NEED_PAGE`/`NEED_CHUNK` list).
-pub const ABI_VERSION: u32 = 4;
+/// Version of this interface, in `out[OUT_VERSION]`. 5: [`OUT_TIME`]; 4: cell
+/// pack format 7 (path-wise precomputed separator pieces, paged manifest index,
+/// SHA-256/128, unified `NEED_PAGE`/`NEED_CHUNK` list).
+pub const ABI_VERSION: u32 = 5;
 
 /// Status: success.
 pub const OK: i32 = 0;
@@ -73,7 +73,7 @@ pub const FFI_NEED_CHUNK: u32 = NEED_CHUNK;
 pub const OUT_LEN: usize = 64;
 /// [`ABI_VERSION`].
 pub const OUT_VERSION: usize = 0;
-/// Number of profiles (metrics are these, then the length metric).
+/// Number of profiles (metrics are these, then the length metric if the pack has it).
 pub const OUT_PROFILES: usize = 1;
 /// Polyline capacity, in points.
 pub const OUT_POLY_CAPACITY: usize = 2;
@@ -153,6 +153,9 @@ pub const OUT_PAGES: usize = 55;
 pub const OUT_LOADED_PAGES: usize = 56;
 /// Cell packs: number of `(kind, id)` pairs at `rt_cells_needed` after `NEEDS_DATA`, else 0.
 pub const OUT_NEED_COUNT: usize = 57;
+/// Travel time of the route, deciseconds: the cost, unless the metric has
+/// another one for the time ([`Pack::time_metric`]).
+pub const OUT_TIME: usize = 58;
 
 enum Engine {
     Mono(Owned<Router<'static>>),
@@ -731,6 +734,7 @@ pub unsafe extern "C" fn rt_route(h: *mut Handle, metric: u32, flags: u32) -> i3
         Ok(r) => {
             h.out[OUT_COST] = r.cost as f64;
             h.out[OUT_LENGTH_DM] = r.length_dm as f64;
+            h.out[OUT_TIME] = r.time as f64;
             h.out[OUT_POINTS] = r.points as f64;
             h.out[OUT_PATH_ARCS] = r.arcs as f64;
             h.out[OUT_KIND] = match r.kind {
@@ -745,6 +749,7 @@ pub unsafe extern "C" fn rt_route(h: *mut Handle, metric: u32, flags: u32) -> i3
         Err(e) => {
             h.out[OUT_COST] = 0.0;
             h.out[OUT_LENGTH_DM] = 0.0;
+            h.out[OUT_TIME] = 0.0;
             h.out[OUT_POINTS] = 0.0;
             h.out[OUT_PATH_ARCS] = 0.0;
             h.out[OUT_KIND] = 0.0;

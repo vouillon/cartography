@@ -12,7 +12,13 @@ type edge = {
 
 type graph = { vertices : (int * int * int) list; edges : edge list }
 type node = { id : int; lon : int; lat : int; tags : (string * string) list }
-type way = { wid : int; refs : int list; wtags : (string * string) list }
+
+type way = {
+  wid : int;
+  refs : int list;
+  wtags : (string * string) list;
+  signed : bool;
+}
 
 (* ---------- Tags ---------- *)
 
@@ -537,6 +543,124 @@ let holds tags ~forward ~one_way ~at_end ~before ~after =
           || (match c with Light _ -> min before after > 40. | _ -> false)
           || after <= before = forward)
 
+(* ---------- What cyclists avoid ---------- *)
+
+(* Class, stress, whether there are cars. *)
+let stress_classes =
+  let link (c, s) = [ (c, s, true); (c ^ "_link", s, true) ] in
+  List.concat_map link
+    [ ("trunk", 300); ("primary", 200); ("secondary", 140); ("tertiary", 70) ]
+  @ [
+      ("unclassified", 40, true);
+      ("road", 40, true);
+      ("residential", 20, true);
+      ("service", 20, true);
+      ("living_street", 10, true);
+      ("track", 10, false);
+      ("path", 10, false);
+      ("footway", 30, false);
+      ("pedestrian", 30, false);
+      ("cycleway", 0, false);
+    ]
+
+(* Percent of the time, riding forward or backward. *)
+let way_stress ~signed tags ~forward =
+  let is k v = tag tags k = Some v in
+  let cls = Option.value (way_class tags) ~default:"" in
+  match List.find_opt (fun (c, _, _) -> c = cls) stress_classes with
+  | None -> 0
+  | Some (_, stress, cars) ->
+      let car_f, car_b = profile_speed tags Car in
+      let bike_f, bike_b = profile_speed tags Bicycle in
+      let base =
+        if not cars then
+          if
+            List.mem cls [ "path"; "footway"; "pedestrian" ]
+            && (is "bicycle" "designated" || is "bicycle" "official")
+          then 5
+          else stress
+        else if
+          (car_f = None && car_b = None)
+          || tag_in tags "bicycle_road" yes
+          || tag_in tags "cyclestreet" yes
+        then min 10 stress
+        else
+          let limit = Option.bind (tag tags "maxspeed") parse_maxspeed in
+          let limit = Option.value limit ~default:50 in
+          let stress =
+            if limit >= 70 then stress * 3 / 2
+            else if limit <= 30 then stress * 3 / 5
+            else stress
+          in
+          let few =
+            if car_f = None || car_b = None then [ "1"; "2" ]
+            else [ "1"; "2"; "3" ]
+          in
+          let wide =
+            match tag tags "lanes" with
+            | Some l ->
+                l <> "" && String.for_all is_digit l && not (List.mem l few)
+            | None -> false
+          in
+          min 300 (if wide then stress * 5 / 4 else stress)
+      in
+      (* Does the value of this key hold for this direction? *)
+      let serves key v =
+        if
+          List.mem v
+            [ "opposite_track"; "opposite_lane"; "opposite_share_busway" ]
+        then (if forward then car_f else car_b) = None
+        else
+          let own_way =
+            match tag tags (key ^ ":oneway") with
+            | Some o when List.mem o fwd_set -> Some forward
+            | Some o when List.mem o bwd_set -> Some (not forward)
+            | Some o when List.mem o closed_set -> Some false
+            | Some o when List.mem o both_set -> Some true
+            | _ -> None
+          in
+          let only_one = bike_f = None || bike_b = None in
+          match (key, own_way) with
+          | ("cycleway:left" | "cycleway:right"), Some serves -> serves
+          | "cycleway:left", None -> only_one || not forward
+          | "cycleway:right", None -> only_one || forward
+          | _ -> true
+      in
+      let values =
+        List.filter_map
+          (fun k ->
+            match tag tags k with Some v when serves k v -> Some v | _ -> None)
+          [ "cycleway"; "cycleway:left"; "cycleway:right"; "cycleway:both" ]
+      in
+      let one_of l = List.exists (fun v -> List.mem v l) values in
+      let rough =
+        List.exists
+          (fun (k, v, _, bicycle, _) ->
+            k = "surface" && bicycle > 0 && bicycle <= 10 && is k v)
+          slow_values
+        || tag_in tags "smoothness"
+             [ "bad"; "very_bad"; "horrible"; "very_horrible"; "impassable" ]
+      in
+      let rough = if rough then 20 else 0 in
+      let stress =
+        if one_of [ "track"; "opposite_track" ] then base * 15 / 100
+        else if one_of [ "lane"; "opposite_lane" ] then (base * 2 / 5) + rough
+        else if one_of [ "share_busway"; "opposite_share_busway" ] then
+          (base / 2) + rough
+        else if one_of [ "shared_lane" ] then (base * 9 / 10) + rough
+        else if one_of [ "separate" ] || is "bicycle" "use_sidepath" then
+          max 100 base + rough
+        else base + rough
+      in
+      if signed then stress * 2 / 3 else stress
+
+(* The costs of a time by bicycle, balanced and safe. *)
+let bicycle_costs ~stress ~controls ~to_cross time =
+  let riding = max 0 (time - controls - to_cross) in
+  let extra = (riding * stress) + (200 * to_cross) in
+  (* Halves go up. *)
+  (time + ((extra + 200) / 400), time + ((extra + 50) / 100))
+
 (* ---------- Graph ---------- *)
 
 let distance_m lon1 lat1 lon2 lat2 =
@@ -968,7 +1092,7 @@ let of_elements ?height ~nodes ~ways () =
         then min d 100
         else d
     in
-    controls + to_cross
+    (controls, to_cross)
   in
   let edges = ref [] in
   let each_edge ~first_pass (w, speeds) =
@@ -1051,29 +1175,43 @@ let of_elements ?height ~nodes ~ways () =
                   ~from:(height_at height source)
                   ~until:(height_at height target)
           in
-          Array.mapi
-            (fun i p ->
-              let fs, bs = speeds.(i) in
-              let ok =
-                (not (node_blocks_p p source)) && not (node_blocks_p p target)
-              in
-              let t forward = function
-                | Some s when ok ->
-                    let time =
-                      time_ds length_dm s
-                      + delay p w.wtags speeds nodes ~edge ~forward
-                    in
-                    if p = Car || height = None then Some time
+          let costs i p =
+            let fs, bs = speeds.(i) in
+            let ok =
+              (not (node_blocks_p p source)) && not (node_blocks_p p target)
+            in
+            let t forward = function
+              | Some s when ok ->
+                  let controls, to_cross =
+                    delay p w.wtags speeds nodes ~edge ~forward
+                  in
+                  let time = time_ds length_dm s + controls + to_cross in
+                  let time =
+                    if p = Car || height = None then time
                     else
                       List.map
                         (fun (m, slope) ->
                           (m, if forward then slope else -.slope))
                         slopes
-                      |> sloped p s time |> Option.some
-                | _ -> None
-              in
-              (t true fs, t false bs))
-            profiles
+                      |> sloped p s time
+                  in
+                  let stress = way_stress ~signed:w.signed w.wtags ~forward in
+                  Some (time, bicycle_costs ~stress ~controls ~to_cross time)
+              | _ -> None
+            in
+            (t true fs, t false bs)
+          in
+          let pick f (a, b) = (Option.map f a, Option.map f b) in
+          let car = costs 0 Car
+          and bicycle = costs 1 Bicycle
+          and foot = costs 2 Foot in
+          [|
+            pick fst car;
+            pick (fun (_, (balanced, _)) -> balanced) bicycle;
+            pick fst foot;
+            pick fst bicycle;
+            pick (fun (_, (_, safe)) -> safe) bicycle;
+          |]
         in
         if first_pass then begin
           if is_bridge w.wtags then
@@ -1130,6 +1268,7 @@ let of_elements ?height ~nodes ~ways () =
 
 let of_pbf ?height path =
   let nodes = ref [] and ways = ref [] in
+  let signed = Hashtbl.create 1024 in
   Osm_pbf.Reader.with_file path (fun r ->
       Osm_pbf.Reader.iter ~domains:1 r (fun (b : Osm_pbf.Block.t) ->
           let strings =
@@ -1161,7 +1300,26 @@ let of_pbf ?height path =
               List.init (hi - lo) (fun j -> Int64.to_int ws.refs.{lo + j})
             in
             ways :=
-              { wid = Int64.to_int ws.ids.{i}; refs; wtags = tags_of ws.tags i }
+              {
+                wid = Int64.to_int ws.ids.{i};
+                refs;
+                wtags = tags_of ws.tags i;
+                signed = false;
+              }
               :: !ways
+          done;
+          let rs = b.relations in
+          for i = 0 to Osm_pbf.Block.relation_count b - 1 do
+            if List.mem ("route", "bicycle") (tags_of rs.tags i) then
+              for
+                j = Int32.to_int rs.member_offsets.{i}
+                to Int32.to_int rs.member_offsets.{i + 1} - 1
+              do
+                if rs.member_types.{j} = 1 then
+                  Hashtbl.replace signed (Int64.to_int rs.member_ids.{j}) ()
+              done
           done));
+  let ways =
+    ref (List.map (fun w -> { w with signed = Hashtbl.mem signed w.wid }) !ways)
+  in
   of_elements ?height ~nodes:(List.rev !nodes) ~ways:(List.rev !ways) ()

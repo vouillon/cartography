@@ -1,4 +1,4 @@
-(** Routing profiles: from the tags of a way, whether it may be used in each
+(** Travel modes: from the tags of a way, whether it may be used in each
     direction and at what speed; from the tags of a node, whether it blocks the
     way.
 
@@ -57,7 +57,7 @@ type speeds = { forward : int option; backward : int option }
 
 type t = {
   name : string;
-      (** ["car"], ["bicycle"], ["foot"]: used in column and metric names. *)
+      (** ["car"], ["bicycle"], ["foot"]: used in the names of columns. *)
   way : tags -> speeds;
   blocks : tags -> bool;  (** For node tags. *)
 }
@@ -68,6 +68,22 @@ val foot : t
 
 val all : t list
 (** [car; bicycle; foot]. *)
+
+type metric = {
+  metric : string;  (** Its name in the graph and in the packs. *)
+  profile : t;
+  aversion : int;
+      (** How much of the [stress] of the ways counts, in percent. *)
+}
+(** What a route minimises: the travel time, plus what the traffic on the way is
+    worth avoiding ({!cost_ds}). *)
+
+val metrics : metric list
+(** The choices of the user, in the order of the packs: [car]; [bicycle],
+    balanced; [foot]; [bicycle_fast], the time alone; [bicycle_safe]. *)
+
+val time_metric : metric -> metric
+(** That with the travel time of the same mode ([aversion] = 0). *)
 
 val routable : tags -> bool
 (** Open to some profile in some direction. *)
@@ -108,10 +124,34 @@ type way = {
       (** The directions of the traffic: 1 forward only, 2 backward only, 3
           both; that of the cars, or of the bicycles where there are none. *)
   slope : slope;  (** How its heights are found ({!Slope}). *)
+  stress : int * int;
+      (** Forward, backward: what cyclists would give not to ride there, in
+          percent of the time spent; from 0, on cycleways, to 320. By class:
+          trunk 300, primary 200, secondary 140, tertiary 70, unclassified 40,
+          residential and service 20; half more from 70 km/h, 3/5 up to 30, a
+          quarter more from 4 [lanes] (3 one way), 300 at most; 10 without cars
+          and on [bicycle_road] and [cyclestreet]. What remains with a cycle
+          track: 15%, lane 40%, bus lane 50%, shared lane 90%, in the direction
+          of its side ([cycleway:left], [:right], as where one drives on the
+          right; [:oneway] there, [opposite_*]). At least 100 where the cycle
+          track is another way ([cycleway=separate], [bicycle=use_sidepath]).
+          Footways 30, paths and tracks 10, 5 if designated. A rough surface
+          adds 20. *)
 }
 
 val way_keys : string array
 val way_of_slots : string option array -> way
+
+val signed_stress : int -> int
+(** The [stress] of a way of a signed cycle route. *)
+
+val cost_ds :
+  aversion:int -> stress:int -> delay:int -> crossing:int -> int -> int
+(** The cost of an arc given its travel time, all in deciseconds: the time
+    outside of its delays, multiplied according to the [stress] of the way, and
+    three times the delay to cross a busy road ([crossing], included in
+    [delay]), for an [aversion] of 100%. Never less than the time. *)
+
 val traffic_rank_of : int -> int
 val traffic_delay_ds : int -> int
 val node_keys : string array

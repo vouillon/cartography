@@ -170,6 +170,31 @@
     font-weight: 600;
   }
   .route-prof-btn svg { width: 16px; height: 16px; flex: none; pointer-events: none; }
+  .route-choices {
+    display: flex;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--ui-border);
+  }
+  .route-choice {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 4px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ui-muted);
+    font: 500 12px/1.1 ui-sans-serif, system-ui, sans-serif;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .route-choice:hover { color: var(--ui-text); }
+  .route-choice.active {
+    background: var(--ui-bg);
+    color: var(--ui-accent);
+    font-weight: 600;
+  }
   .route-close {
     width: 28px;
     height: 28px;
@@ -902,6 +927,7 @@
   .notice-close { position: relative; }
   .inspect-close { font-size: 22px; }
   @media (pointer: coarse) {
+    .route-choice { min-height: 36px; }
     .route-slot-action { width: 32px; height: 32px; }
     .inspect-actions button, .route-actions button, .region-actions button { min-height: 38px; padding-left: 12px; padding-right: 12px; }
     .drawer .trace-toggle { padding: 12px 6px; }

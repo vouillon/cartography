@@ -129,6 +129,12 @@ val route : ?cost_only:bool -> t -> metric:int -> int
 (** {1 The result record} *)
 
 val cost : t -> float
+
+val time : t -> float
+(** The travel time of the last route, in the same unit as {!cost}: what it
+    costs in the metric which the pack gives for that
+    ({!Map_format.Route_pack.t}). *)
+
 val length_dm : t -> float
 val points : t -> int
 val path_arcs : t -> int

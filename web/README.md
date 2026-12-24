@@ -6,7 +6,7 @@ with `js_of_ocaml` (`main.bc.js`, loaded with `?target=js`). It draws either one
 pack built by `osmq render-pack` (M6a, the whole extract in one file), or a chunked map
 built by `osmq render-chunks` (M6b: a manifest, then only the chunks the view needs,
 fetched by HTTP range; see "Chunked maps" below), with pan and zoom. With a routing pack built
-by `osmq routing-pack`, it routes between clicked points (car, bicycle, foot) with the
+by `osmq routing-pack`, it routes between clicked points (car, foot, three profiles by bicycle) with the
 Rust routing runtime (`routing-rs/cch`, compiled to `wasm32`), all from static files.
 
 ## Build a pack and open the map
@@ -3022,12 +3022,34 @@ around, then along each edge between its ends: the noise of the terrain would ad
 everywhere, and a road is smoother than the hillside that it follows. Bridges and tunnels go
 straight from one end to the other, ferries are flat.
 
+**Three profiles by bicycle.** `bicycle_fast` takes the shortest time; `bicycle` (balanced,
+the default) and `bicycle_safe` also avoid the traffic. For these two the weight of an edge
+is not a time but a cost (`Profile.cost_ds`):
+
+    cost = time + aversion × (stress × (time without the delays) + 2 × delay of the crossings)
+
+with an aversion of 0 (fast), 25% (balanced) and 100% (safe). The stress is that of the
+traffic along the way, in percent, for each direction: 300 on a trunk road, 200 on a primary
+one, 140, 70 and 40 on secondary, tertiary and unclassified ones, 20 on residential streets,
+10 or less away from cars; more from 70 km/h or with several lanes each way, less up to
+30 km/h; 15% of that on a cycle track of its own, 40% on a lane, 50% on a bus lane, 90% where
+the lane is only painted for show (`shared_lane`), each on the side of its direction (traffic on the
+right); two thirds along a signed cycle route (`route=bicycle`). A bad surface adds 20. A
+road costs at most some four times its time, and never less than it: the best cycle path
+is only what it is, and a detour has to be paid for in minutes. The three profiles are open
+to the same roads, and share a topology.
+
+The pack says which metric gives the time of each profile (section `time_metric`): that of
+`bicycle_fast` for all three. The runtime adds its weights along the route found, so that the page
+shows a real travel time and not the cost. A pack without this section (made before it) has
+the time equal to the cost.
+
 `python3 bench/routes.py luxembourg PACK.routing` prints the distances and times of some
-real routes.
+real routes; with `--roads`, also their share on busy roads.
 
 URL parameters: `routing=` (the routing pack; by default the file next to the map pack
 with the extension `.routing`, when it exists; `routing=0` gives the plain viewer),
-`wasm=` (default `data/routing.wasm`), `profile=car|bicycle|foot`,
+`wasm=` (default `data/routing.wasm`), `profile=car|foot|bicycle|bicycle_fast|bicycle_safe`,
 `route=lon,lat;lon,lat` (the points at load, the stops between the first and the last).
 
 **Stops.** A route can have up to 8 stops between its ends: "Add stop" in the panel (then a
@@ -3103,13 +3125,16 @@ selector (top right) changes the profile (the points are snapped again for it), 
 removes the route. Drag elsewhere pans, as before; double-click still zooms (its first
 click also places a point). The HUD shows the distance and the travel time, and the
 times of the last snap, the last route (CCH queries, unpacking, polyline) and of each
-customisation (each profile is customised when first selected).
+customisation (each profile is customised when first selected). In the panel, a row under the
+buttons chooses between Fast, Balanced and Safe by bicycle, when the pack has them; the choice
+is kept (`localStorage`, `osm-ng:bicycle`).
 
 The routing pack (`osm/render/format/route_pack.mli`, one file): the routing graph
-(`OSMGRAPH`, with `edge:length_dm` and one travel-time metric per profile) and one CCH
+(`OSMGRAPH`, with `edge:length_dm` and one metric per profile) and one CCH
 topology (`OSMCCH`) per profile group (`osmq routing-pack --groups`, default
-`car;bicycle,foot,length`: the car network alone, the bicycle and foot networks
-together with the length metric) as nested files, the arc -> edge map, the edge shapes in the map's
+`car;bicycle,foot,bicycle_fast,bicycle_safe`: the car network alone, the bicycle and foot
+networks together; with `length` in a group, also the metric of the shortest routes, which the
+page does not use) as nested files, the arc -> edge map, the edge shapes in the map's
 frame (`float32`, as `line_xy`, rounded to 0.1), and the snappable segments in Hilbert
 order. The runtime
 (`routing-rs/cch/src/ffi.rs`, which documents the export table and the memory protocol)
@@ -3526,7 +3551,7 @@ it). Île-de-France needs about 6 GB: build it beforehand, under that cap, with
 - `regen/v{1,2,4}/regen.*`: Monaco rendered three times, `--chunk-kb 16`, `8` and `9`, each manifest
   cut into pages of 16 chunks (`osmq map-index --page-chunks 16`) so that the store's
   handling of pages is exercised, and `cch cells monaco.routing OUT --max-bytes 65536
-  --cells 0`, `32768` and `36864`;
+  --cells 0`, `32768` and `40960` (the three must differ: `offline_data.sh` checks it);
 - `PACKS/NAME.{rcells,rchunks,routing}` (`PACKS` by default `OFFLINE_DATA/packs`; NAME
   `luxembourg`, `idf`, `monaco`): `osmq routing-pack` framed as the map (`--map`; on a
   copy of the database, into which it writes the routing graph, and which needs its
@@ -3626,7 +3651,7 @@ statuses, all equal; then the route's colour must be under at least 90% of point
 sampled along the native polyline; then drags a marker (the destination, or the
 origin) through N positions (mouse events) and checks that each move rerouted, that the
 map did not move, and that every route equals the native one. Changing the profile
-reroutes the previous case's route, which must equal the native one too. Then 10,000 random queries (4 metrics) through `__map.routeMany` (OCaml
+reroutes the previous case's route, which must equal the native one too. Then 10,000 random queries (all profiles) through `__map.routeMany` (OCaml
 -> wasm, with the views): every result field and the checksums (count, sum of costs, sum
 of lengths) equal the native run, the views were made once and the wasm memory did not
 grow. Fails on any console or WebGL error. Also prints timings measured in the page.

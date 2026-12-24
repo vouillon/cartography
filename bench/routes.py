@@ -3,18 +3,26 @@
 
     python3 bench/routes.py luxembourg|paris|canary|liechtenstein PACK.routing...
         [--cch routing-rs/target/release/cch] [--dem FILE.dempack] [--dem-tool dem]
+        [--roads FILE.geojsonseq] [--modes car,bike,foot]
 
 Compares builds of the same extract (`osmq routing-pack`) before and after a change of the
-metrics; bench/m10-france.md, "Realistic times" and "Slopes in the travel times", has its results. With --dem,
-also the climb and the descent of each route, computed from the pack as the panel of the
-route does (web/elevation_profile.ml), at zoom 12.
+metrics; bench/m10-france.md, "Realistic times", "Slopes in the travel times" and "Three
+profiles by bicycle", has its results. The routes by bicycle are given for each profile (the
+only one of an older pack stands for all three). With --dem, also the climb and the descent
+of each route, computed from the pack as the panel of the route does
+(web/elevation_profile.ml), at zoom 12. With --roads, also the share of the distance on busy
+roads without anything for bicycles, the ways of the file:
+
+    osmium tags-filter EXTRACT.osm.pbf w/highway -o highways.osm.pbf
+    osmium export highways.osm.pbf --geometry-types linestring -f geojsonseq -o FILE.geojsonseq
 """
-import argparse, math, os, struct, subprocess, sys, tempfile
+import argparse, json, math, os, struct, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../dem-rs"))
 
 CAR, BIKE, FOOT = 0, 1, 2
 NAMES = ["car", "bike", "foot"]
+PROFILES = [["car"], ["bicycle_fast", "bicycle", "bicycle_safe"], ["foot"]]
 P = {  # lat, lon
     "Luxembourg, Gare": (49.6003, 6.1335),
     "Luxembourg, Kirchberg": (49.6297, 6.1590),
@@ -139,21 +147,25 @@ ROUTES = {
 }
 
 
-def origin(pack):
-    """The first two numbers of the section `frame` (routing-rs/cch/src/flat.rs)."""
+def section(pack, wanted, width):
+    """The bytes of a section of elements of [width] bytes (routing-rs/cch/src/flat.rs)."""
     with open(pack, "rb") as f:
         count = struct.unpack("<8sII", f.read(16))[2]
         f.seek(32)
         for _ in range(count):
-            name, _, _, at, _ = struct.unpack("<24sIIQQ", f.read(48))
-            if name.rstrip(b"\0") == b"frame":
+            name, _, _, at, n = struct.unpack("<24sIIQQ", f.read(48))
+            if name.rstrip(b"\0") == wanted:
                 f.seek(at)
-                return struct.unpack("<2d", f.read(16))
-    raise SystemExit(f"{pack}: no frame")
+                return f.read(width * n)
+    raise SystemExit(f"{pack}: no section {wanted.decode()}")
 
 
-def routes(cch, pack, queries, terrain):
-    x0, y0 = origin(pack)
+def routes(cch, pack, queries, terrain, roads):
+    x0, y0 = struct.unpack("<2d", section(pack, b"frame", 8)[:16])
+    metrics = section(pack, b"profiles", 1).decode().rstrip("\0\n").split("\n")
+
+    def metric(profile):
+        return metrics.index(profile if profile in metrics else "bicycle")
 
     def xy(name):
         lat, lon = P[name]
@@ -162,18 +174,84 @@ def routes(cch, pack, queries, terrain):
         return f"{r * math.radians(lon) - x0} {y - y0}"
 
     with tempfile.NamedTemporaryFile("w") as f:
-        for metric, a, b in queries:
-            print(metric, xy(a), xy(b), 1000, file=f)
+        for profile, a, b in queries:
+            print(metric(profile), xy(a), xy(b), 1000, file=f)
         f.flush()
-        out = subprocess.run([cch, "route", pack, f.name, "--polyline", "1"], check=True, capture_output=True, text=True)
+        out = subprocess.run([cch, "route", pack, f.name, "--polyline", "1", "--fields", "all"], check=True, capture_output=True, text=True)
     for line in out.stdout.splitlines():
         if line.startswith("P"):
             v = [float(s) for s in line.split()[1:]]
             line_xy = [(x + x0, y + y0) for x, y in zip(v[::2], v[1::2]) if math.isfinite(x)]
-            yield route and route + (climb(terrain, line_xy) if terrain else ())
+            yield route and route + (
+                climb(terrain, line_xy) if terrain else None,
+                roads.busy(line_xy) if roads else None,
+            )
         else:
-            code, cost, length = line.split()[2:5]
-            route = (float(length) / 1e4, float(cost) / 600) if code == "0" else None
+            fields = line.split()
+            code, length, time = fields[2], fields[4], fields[-1]
+            route = (float(length) / 1e4, float(time) / 600) if code == "0" else None
+
+
+class Roads:
+    """The ways of a file of `osmium export`, by the squares of a grid."""
+
+    CELL = 100
+
+    def __init__(self, path):
+        self.grid = {}
+        r = 6378137.0
+        with open(path, encoding="utf-8") as f:
+            for text in f:
+                way = json.loads(text.lstrip("\x1e"))
+                busy = is_busy(way["properties"])
+                line = [
+                    (r * math.radians(lon), r * math.log(math.tan(math.pi / 4 + math.radians(lat) / 2)))
+                    for lon, lat in way["geometry"]["coordinates"]
+                ]
+                for a, b in zip(line, line[1:]):
+                    n = 1 + int(math.dist(a, b) / self.CELL * 2)
+                    at = {self.cell(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n) for i in range(n + 1)}
+                    for c in at:
+                        self.grid.setdefault(c, []).append((a, b, busy))
+
+    def cell(self, x, y):
+        return int(x // self.CELL), int(y // self.CELL)
+
+    def at(self, a, b):
+        """Whether the road along the short segment is busy: the nearest one, by both ends."""
+        i, j = self.cell(*a)
+        near = (s for di in (-1, 0, 1) for dj in (-1, 0, 1) for s in self.grid.get((i + di, j + dj), ()))
+        return min(((distance(a, s) + distance(b, s), s[2]) for s in near), default=(0, False))[1]
+
+    def busy(self, line):
+        total = busy = 0.0
+        for a, b in zip(line, line[1:]):
+            d = math.dist(a, b)
+            n = 1 + int(d / 50)
+            for i in range(n if d else 0):
+                p, q = ((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t) for t in ((i + 0.3) / n, (i + 0.7) / n))
+                total += d / n
+                busy += self.at(p, q) * d / n
+        return 100 * busy / total if total else 0.0
+
+
+def distance(p, segment):
+    (x0, y0), (x1, y1), _ = segment
+    dx, dy = x1 - x0, y1 - y0
+    n = dx * dx + dy * dy
+    t = max(0.0, min(1.0, ((p[0] - x0) * dx + (p[1] - y0) * dy) / n)) if n else 0.0
+    return math.hypot(p[0] - x0 - t * dx, p[1] - y0 - t * dy)
+
+
+def is_busy(tags):
+    """Tertiary and more, not limited to 30 km/h, without a cycle lane or track of its own."""
+    kind = tags.get("highway", "").removesuffix("_link")
+    if kind not in ("trunk", "primary", "secondary", "tertiary"):
+        return False
+    if tags.get("maxspeed") in ("5", "10", "15", "20", "30", "walk", "FR:zone30", "FR:30"):
+        return False
+    sides = [v for k, v in tags.items() if k in ("cycleway", "cycleway:left", "cycleway:right", "cycleway:both")]
+    return not any(v in ("lane", "track", "share_busway", "opposite_lane", "opposite_track") for v in sides)
 
 
 class Terrain:
@@ -266,22 +344,40 @@ def main():
     p.add_argument("--cch", default="routing-rs/target/release/cch")
     p.add_argument("--dem")
     p.add_argument("--dem-tool", default="dem-rs/target/release/dem")
+    p.add_argument("--roads")
+    p.add_argument("--modes", default="car,bike,foot")
     a = p.parse_args()
-    queries = ROUTES[a.set]
+    modes = [NAMES.index(m) for m in a.modes.split(",")]
+    queries = [(p, start, end) for mode, start, end in ROUTES[a.set] if mode in modes for p in PROFILES[mode]]
     terrain = Terrain(a.dem, a.dem_tool) if a.dem else None
-    results = [list(routes(a.cch, pack, queries, terrain)) for pack in a.packs]
-    print("| | from | to |" + (" km | up, down (m) | min | km/h |" if terrain else " km | min | km/h |") * len(a.packs))
-    print("|---|---|---|" + "---|" * (4 if terrain else 3) * len(a.packs))
-    for i, (metric, start, end) in enumerate(queries):
+    roads = Roads(a.roads) if a.roads else None
+    results = [list(routes(a.cch, pack, queries, terrain, roads)) for pack in a.packs]
+    columns = ["km"] + ["up, down (m)"] * bool(terrain) + ["min", "km/h"] + ["busy"] * bool(roads)
+    print("| | from | to |" + "".join(f" {c} |" for c in columns) * len(a.packs))
+    print("|---|---|---|" + "---|" * len(columns) * len(a.packs))
+    for i, (profile, start, end) in enumerate(queries):
         cells = []
         for r in results:
             if r[i] is None:
-                cells.append(" none | | |" + " |" * bool(terrain))
+                cells.append(" none |" + " |" * (len(columns) - 1))
                 continue
-            km, minutes, *up_down = r[i]
-            climbs = "".join(f" {up:.0f}, {down:.0f} |" for up, down in [up_down][: len(up_down)])
-            cells.append(f" {km:.1f} |{climbs} {minutes:.1f} | {km / minutes * 60:.1f} |")
-        print(f"| {NAMES[metric]} | {start} | {end} |" + "".join(cells))
+            km, minutes, up_down, busy = r[i]
+            climbs = f" {up_down[0]:.0f}, {up_down[1]:.0f} |" if terrain else ""
+            shares = f" {busy:.0f}% |" if roads else ""
+            cells.append(f" {km:.1f} |{climbs} {minutes:.1f} | {km / minutes * 60:.1f} |{shares}")
+        print(f"| {profile} | {start} | {end} |" + "".join(cells))
+    if roads:
+        # Of all the routes by bicycle: the distance and the time against those of the fast
+        # one, the largest of these ratios, and the share of the distance on busy roads.
+        print("\n| | km | min | most km | most min | busy |\n|---|---|---|---|---|---|")
+        for pack, r in zip(a.packs, results):
+            of = {p: [x for (q, _, _), x in zip(queries, r) if q == p] for p in PROFILES[BIKE]}
+            fast = of["bicycle_fast"]
+            for p, rs in of.items():
+                km, minutes = (sum(x[k] for x in rs) / sum(x[k] for x in fast) for k in (0, 1))
+                most = [max(x[k] / y[k] for x, y in zip(rs, fast)) for k in (0, 1)]
+                busy = sum(x[0] * x[3] for x in rs) / sum(x[0] for x in rs)
+                print(f"| {pack} {p} | {km:.3f} | {minutes:.3f} | {most[0]:.2f} | {most[1]:.2f} | {busy:.1f}% |")
 
 
 main()

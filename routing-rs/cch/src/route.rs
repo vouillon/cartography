@@ -22,7 +22,8 @@
 //! exit (via `v`, then via `u`) and each entry (from `u'`, then `v'`), exit +
 //! CCH distance + entry; the first candidate of least cost wins. Its distance
 //! in decimetres adds the same parts of `length_dm` (with the same fractions)
-//! to the lengths of the arcs of the unpacked path. This is exactly a
+//! to the lengths of the arcs of the unpacked path, and so does its travel
+//! time with the weights of the pack's [`Pack::time_metric`]. This is exactly a
 //! shortest path on the graph with two virtual vertices joined to the ends of
 //! their edges (the oracle in the tests), which allows a U-turn at a vertex
 //! next to an endpoint but not in the middle of an edge.
@@ -78,6 +79,9 @@ pub struct Route {
     pub cost: u32,
     /// Length in decimetres.
     pub length_dm: u32,
+    /// Travel time, deciseconds: the same path in the metric's
+    /// [`Pack::time_metric`]. The cost if that is the metric itself.
+    pub time: u32,
     /// Polyline points written.
     pub points: u32,
     /// Arcs of the graph path (0 for a direct route).
@@ -205,6 +209,11 @@ impl<'a> Router<'a> {
         &self.polyline
     }
 
+    /// The arcs of the last route unpacked, of [`Route::arcs`] arcs (tests).
+    pub fn path(&self, arcs: u32) -> &[u32] {
+        &self.path[..arcs as usize]
+    }
+
     /// Bytes allocated by the router beyond the pack's own arrays (estimate).
     pub fn bytes(&self) -> usize {
         (0..self.metrics.len())
@@ -325,7 +334,8 @@ impl<'a> Router<'a> {
     }
 
     /// Routes from slot 0 to slot 1 with metric `k` and, if `path`, unpacks
-    /// the path, measures it and writes the polyline (otherwise only `cost`,
+    /// the path, measures it (length and travel time) and writes the polyline
+    /// (otherwise only `cost`,
     /// `kind`, `queries` and `visited` are set). `Ok` with [`Kind::None`] when
     /// there is no route.
     pub fn route(&mut self, k: usize, path: bool) -> Result<Route, RouteError> {
@@ -413,7 +423,17 @@ impl<'a> Router<'a> {
             return Ok(route);
         }
         let len = |e: usize, x: f64| u64::from(part(pack.edge_length[e], x));
+        // The time is only summed if it is not the cost.
+        let tw: &[u32] = match pack.time_metric[k] {
+            t if t == k => &[],
+            t => pack.weights(t),
+        };
+        let time_of = |a: u32, x: f64| match tw.get(a as usize) {
+            Some(&w) => u64::from(part(w, x)),
+            None => 0,
+        };
         let mut length: u64;
+        let mut time: u64;
         let mut out = Poly {
             buf: &mut self.polyline,
             n: 0,
@@ -422,6 +442,7 @@ impl<'a> Router<'a> {
             Kind::Direct => {
                 let forward = best.1 == 0;
                 length = len(es, (t.frac - s.frac).abs());
+                time = time_of(if forward { sf } else { sb }, (t.frac - s.frac).abs());
                 out.push(s.snap.x, s.snap.y)?;
                 if forward {
                     for p in s.snap.seg + 1..=t.snap.seg {
@@ -455,11 +476,13 @@ impl<'a> Router<'a> {
                 let rs = pack.points(es as u32);
                 if best.1 == 0 {
                     length = len(es, 1.0 - s.frac);
+                    time = time_of(sf, 1.0 - s.frac);
                     for p in s.snap.seg + 1..rs.end {
                         out.point(pack, p)?;
                     }
                 } else {
                     length = len(es, s.frac);
+                    time = time_of(sb, s.frac);
                     let mut p = s.snap.seg + 1;
                     while p > rs.start {
                         p -= 1;
@@ -472,6 +495,7 @@ impl<'a> Router<'a> {
                     let ae = pack.arc_edge[a as usize];
                     let e = ae / 2;
                     length += u64::from(pack.edge_length[e as usize]);
+                    time += time_of(a, 1.0);
                     let r = pack.points(e);
                     if ae.is_multiple_of(2) {
                         for p in r.start + 1..r.end {
@@ -489,11 +513,13 @@ impl<'a> Router<'a> {
                 let rt = pack.points(et as u32);
                 if best.2 == 0 {
                     length += len(et, t.frac);
+                    time += time_of(tf, t.frac);
                     for p in rt.start + 1..=t.snap.seg {
                         out.point(pack, p)?;
                     }
                 } else {
                     length += len(et, 1.0 - t.frac);
+                    time += time_of(tb, 1.0 - t.frac);
                     let mut p = rt.end - 1;
                     while p > t.snap.seg + 1 {
                         p -= 1;
@@ -505,6 +531,11 @@ impl<'a> Router<'a> {
         }
         route.points = out.n as u32;
         route.length_dm = length.min(u64::from(INF - 1)) as u32;
+        route.time = if tw.is_empty() {
+            route.cost
+        } else {
+            time.min(u64::from(INF - 1)) as u32
+        };
         Ok(route)
     }
 }

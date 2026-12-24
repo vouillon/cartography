@@ -4,9 +4,10 @@
 
    URL parameters: [map] (default data/france.map) or [pack], [view=lon,lat,zoom]
    (default: the whole extent), [routing] (a routing pack: enables routing), [wasm] (the
-   routing runtime, default data/routing.wasm), [profile] (car, bicycle, foot),
-   [route=lon,lat;lon,lat]; chunked maps: [decoder=ocaml|bytes] (the coded triangles
-   decoded by OCaml instead of the Rust wasm module), [tier=K] (force a tier),
+   routing runtime, default data/routing.wasm), [profile] (car, foot, bicycle,
+   bicycle_fast, bicycle_safe), [route=lon,lat;lon,lat]; chunked maps:
+   [decoder=ocaml|bytes] (the coded triangles decoded by OCaml instead of the Rust wasm
+   module), [tier=K] (force a tier),
    [cache=MB], [layering=0], [casing=0] (no road casings: to measure their cost);
    [inertia=0] (no fling nor wheel easing), [flingdecay=MS], [pinchdecay=MS],
    [wheelease=MS] (web/inertia/inertia.mli). [window.__map] is a debug and test hook (see
@@ -881,28 +882,32 @@ let format_eta s =
     in
     Tr.f "Arrive %s" [ Js.to_string js_s ]
 
-let profile_meta name =
+type travel = Foot | Bike | Car | Other of string
+
+let travel name =
   match String.lowercase_ascii name with
-  | "car" -> (svg_car, Tr.s "Car")
-  | "bicycle" | "bike" | "cycling" -> (svg_bike, Tr.s "Bike")
-  | "foot" | "walk" | "walking" -> (svg_foot, Tr.s "Foot")
-  | other -> ("", String.capitalize_ascii other)
+  | "foot" | "walk" | "walking" -> Foot
+  | "bicycle" | "bicycle_fast" | "bicycle_safe" | "bike" | "cycling" -> Bike
+  | "car" -> Car
+  | other -> Other other
+
+let profile_meta name =
+  match travel name with
+  | Car -> (svg_car, Tr.s "Car")
+  | Bike -> (svg_bike, Tr.s "Bike")
+  | Foot -> (svg_foot, Tr.s "Foot")
+  | Other name -> ("", String.capitalize_ascii name)
 
 (* As in "by bike". *)
 let mode name =
-  Tr.s
-    (match String.lowercase_ascii name with
-    | "car" -> "car"
-    | "bicycle" | "bike" | "cycling" -> "bike"
-    | "foot" | "walk" | "walking" -> "foot"
-    | other -> other)
+  match travel name with
+  | Car -> Tr.s "car"
+  | Bike -> Tr.s "bike"
+  | Foot -> Tr.s "foot"
+  | Other name -> name
 
 let profile_rank name =
-  match String.lowercase_ascii name with
-  | "foot" | "walk" | "walking" -> 0
-  | "bicycle" | "bike" | "cycling" -> 1
-  | "car" -> 2
-  | _ -> 3
+  match travel name with Foot -> 0 | Bike -> 1 | Car -> 2 | Other _ -> 3
 
 let default_profile names =
   let best = ref 0 and best_rank = ref max_int in
@@ -915,6 +920,48 @@ let default_profile names =
       end)
     names;
   !best
+
+(* Another choice by bicycle than the one asked for if the pack does not have it. *)
+let find_profile names name =
+  let index name = Array.find_index (fun s -> String.equal s name) names in
+  match (index name, travel name) with
+  | None, Bike -> index "bicycle"
+  | k, _ -> k
+
+(* The choices by bicycle: name, label, what it does. Shown if the pack has several. *)
+let bicycle_choices () =
+  [
+    ("bicycle_fast", Tr.s "Fast", Tr.s "The shortest time");
+    ( "bicycle",
+      Tr.s "Balanced",
+      Tr.s "Quieter roads and cycle paths when they are not much longer" );
+    ( "bicycle_safe",
+      Tr.s "Safe",
+      Tr.s "Quiet roads and cycle paths, even if they are longer" );
+  ]
+
+let bicycle_key = "osm-ng:bicycle"
+
+let stored_bicycle () =
+  let v : Js.js_string Js.t Js.opt =
+    Js.Unsafe.fun_call
+      (Js.Unsafe.js_expr
+         "(function(k){ try { return localStorage.getItem(k); } catch(e){ \
+          return null; } })")
+      [| Js.Unsafe.inject (Js.string bicycle_key) |]
+  in
+  Js.Opt.case v (fun () -> "bicycle") Js.to_string
+
+let store_bicycle name =
+  ignore
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.js_expr
+          "(function(k,v){ try { localStorage.setItem(k,v); } catch(e){} })")
+       [|
+         Js.Unsafe.inject (Js.string bicycle_key);
+         Js.Unsafe.inject (Js.string name);
+       |]
+      : Js.Unsafe.any)
 
 (* Interactive routing card (#route-panel) + hidden #routing compatibility wrapper. *)
 (* Shows the bounds, clear of the panel: beside it, or below it on a narrow screen. *)
@@ -999,9 +1046,33 @@ let install_panel app r =
       let c = Int.compare (profile_rank n0) (profile_rank n1) in
       if c <> 0 then c else Int.compare k0 k1)
     ordered;
+  let bicycle_choices =
+    match
+      List.filter_map
+        (fun (name, label, title) ->
+          Array.find_index (String.equal name) names
+          |> Option.map (fun k -> (k, name, label, title)))
+        (bicycle_choices ())
+    with
+    | _ :: _ :: _ as l -> l
+    | _ -> []
+  in
+  let is_bicycle_choice k =
+    List.exists (fun (k', _, _, _) -> k' = k) bicycle_choices
+  in
+  (* A single button for the choices by bicycle: that of the first one. *)
   let prof_btns =
-    Array.map
-      (fun (k, name) ->
+    let first = ref true in
+    Array.of_list
+      (List.filter
+         (fun (k, _) ->
+           (not (is_bicycle_choice k))
+           || !first
+              &&
+              (first := false;
+               true))
+         (Array.to_list ordered))
+    |> Array.map (fun (k, name) ->
         let icon, label = profile_meta name in
         let b = Dom_html.createButton document in
         b##.className := Js.string "route-prof-btn";
@@ -1010,7 +1081,23 @@ let install_panel app r =
         b##.innerHTML := Js.string (icon ^ "<span>" ^ label ^ "</span>");
         Dom.appendChild prof_wrap b;
         (k, b))
-      ordered
+  in
+  let choice_row = Dom_html.createDiv document in
+  choice_row##.className := Js.string "route-choices";
+  choice_row##setAttribute (Js.string "role") (Js.string "group");
+  choice_row##setAttribute (Js.string "aria-label")
+    (Js.string (Tr.s "Route by bike"));
+  let choice_btns =
+    List.map
+      (fun (k, name, label, title) ->
+        let b = Dom_html.createButton document in
+        b##.className := Js.string "route-choice";
+        b##.title := Js.string title;
+        b##setAttribute (Js.string "data-choice") (Js.string name);
+        b##.textContent := Js.some (Js.string label);
+        Dom.appendChild choice_row b;
+        (k, name, b))
+      bicycle_choices
   in
   let close_btn = Dom_html.createButton document in
   close_btn##.className := Js.string "route-close";
@@ -1214,6 +1301,7 @@ let install_panel app r =
   Dom.appendChild summary actions_row;
 
   Dom.appendChild panel head;
+  if not (List.is_empty choice_btns) then Dom.appendChild panel choice_row;
   Dom.appendChild panel points_box;
   Dom.appendChild panel summary;
   Dom.appendChild document##.body panel;
@@ -1233,12 +1321,23 @@ let install_panel app r =
     Back.set "route" !panel_open app.close_route;
     let cur_prof = Route_ui.profile r in
     select##.value := Js.string (string_of_int cur_prof);
+    let by_choice = is_bicycle_choice cur_prof in
     Array.iter
       (fun (k, b) ->
+        let active = k = cur_prof || (by_choice && is_bicycle_choice k) in
         b##.className :=
           Js.string
-            (if k = cur_prof then "route-prof-btn active" else "route-prof-btn"))
+            (if active then "route-prof-btn active" else "route-prof-btn"))
       prof_btns;
+    choice_row##.style##.display := Js.string (if by_choice then "" else "none");
+    List.iter
+      (fun (k, _, b) ->
+        let active = k = cur_prof in
+        b##.className :=
+          Js.string (if active then "route-choice active" else "route-choice");
+        b##setAttribute (Js.string "aria-pressed")
+          (Js.string (string_of_bool active)))
+      choice_btns;
     panel##.className := Js.string (if !panel_open then "open" else "");
     let has_any =
       Option.is_some (Route_ui.point r 0)
@@ -1478,15 +1577,30 @@ let install_panel app r =
             request app;
             Js._true))
        Js._false);
+  let choose k =
+    if k <> Route_ui.profile r then Route_ui.set_profile r k;
+    sync ();
+    request app
+  in
   Array.iter
     (fun (k, b) ->
       b##.onclick :=
         Dom_html.handler (fun _ ->
-            Route_ui.set_profile r k;
-            sync ();
-            request app;
+            if not (is_bicycle_choice k) then choose k
+            else if not (is_bicycle_choice (Route_ui.profile r)) then
+              choose
+                (Option.value ~default:k
+                   (find_profile names (stored_bicycle ())));
             Js._false))
     prof_btns;
+  List.iter
+    (fun (k, name, b) ->
+      b##.onclick :=
+        Dom_html.handler (fun _ ->
+            store_bicycle name;
+            choose k;
+            Js._false))
+    choice_btns;
 
   (* Hidden compat clear button (used by web/test/route.mjs): clears and arms
      legacy click-to-route on the canvas without needing the panel open. *)
@@ -3776,7 +3890,7 @@ let attach_route app overlays (r, routing_info) =
     match start_profile () with
     | Some p ->
         Option.value
-          (Array.find_index (fun s -> String.equal s p) h.h_profiles)
+          (find_profile h.h_profiles p)
           ~default:(default_profile h.h_profiles)
     | None -> default_profile h.h_profiles
   in

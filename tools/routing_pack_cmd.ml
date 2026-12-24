@@ -190,12 +190,16 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
         (Unix.gettimeofday () -. t0);
       Printf.printf "  graph: %d nodes, %d arcs (%d bytes)\n" s.graph.nodes
         s.graph.arcs sizes.graph_bytes;
-      let profiles = List.map (fun (p : Profile.t) -> p.name) Profile.all in
+      let profiles =
+        List.map (fun (m : Profile.metric) -> m.metric) Profile.metrics
+      in
       let groups = Route_pack.parse_groups groups (Array.of_list profiles) in
       List.iteri
         (fun g c ->
           let names =
-            List.filteri (fun k _ -> groups.(k) = g) (profiles @ [ "length" ])
+            List.filteri
+              (fun k _ -> k < Array.length groups && groups.(k) = g)
+              (profiles @ [ "length" ])
           in
           Printf.printf "  group %d (%s): topology %d bytes\n" g
             (String.concat "," names) c)
@@ -262,13 +266,14 @@ let routing_pack_cmd =
   let groups =
     Arg.(
       value
-      & opt string "car;bicycle,foot,length"
+      & opt string Osm_routing.Routing_pack.default_groups
       & info [ "groups" ] ~docv:"SPEC"
           ~doc:
             "Profile groups, one CCH topology each: groups separated by ';', \
-             profiles by ','; $(b,length) names the group of the length metric \
-             (default: the last group). $(b,car;bicycle;foot,length) gives one \
-             topology per profile, $(b,car,bicycle,foot,length) a single one.")
+             profiles by ','. $(b,length) is the metric of the shortest \
+             routes, left out unless named; the length of a route is known \
+             without it. The profiles of a group share a topology: those by \
+             bicycle must be together.")
   in
   let memory =
     Arg.(

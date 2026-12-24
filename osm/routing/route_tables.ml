@@ -29,6 +29,26 @@ let per_direction def suffix =
     | Some (_, c) -> c
     | None -> raise Not_found
 
+let per_metric def suffix =
+  let cols =
+    List.concat_map
+      (fun (m : Profile.metric) ->
+        List.map
+          (fun d ->
+            ( (m.metric, d),
+              Table.int def (m.metric ^ "_" ^ dir_name d ^ "_" ^ suffix) ))
+          [ Profile.Forward; Profile.Backward ])
+      Profile.metrics
+  in
+  fun (m : Profile.metric) d ->
+    match
+      List.find_opt
+        (fun ((n, d'), _) -> String.equal n m.metric && dir_equal d' d)
+        cols
+    with
+    | Some (_, c) -> c
+    | None -> raise Not_found
+
 let per_profile def suffix =
   let cols =
     List.map
@@ -49,6 +69,12 @@ module Ways = struct
   let traffic = Table.int def "traffic"
   let flow = Table.int def "flow"
   let slope = Table.int def "slope"
+  let stress_fwd = Table.int def "stress_fwd"
+  let stress_bwd = Table.int def "stress_bwd"
+
+  let stress = function
+    | Profile.Forward -> stress_fwd
+    | Profile.Backward -> stress_bwd
 end
 
 module Points = struct
@@ -96,7 +122,7 @@ module Edges = struct
   let source_node = Table.int def "source_node"
   let target_node = Table.int def "target_node"
   let length_dm = Table.int def "length_dm"
-  let time = per_direction def "ds"
+  let cost = per_metric def "ds"
   let lons = Table.list def Type.int "lons"
   let lats = Table.list def Type.int "lats"
 end

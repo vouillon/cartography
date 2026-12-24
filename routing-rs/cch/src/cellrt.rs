@@ -488,7 +488,7 @@ impl CellRouter {
         let weight_slot: Vec<usize> = (0..metrics)
             .map(|k| {
                 let g = group[k];
-                if k + 1 == metrics {
+                if k >= mf.profiles.len() {
                     group_profile_count[g]
                 } else {
                     mf.group_profiles(g).position(|j| j == k).unwrap_or(0)
@@ -1868,25 +1868,14 @@ impl CellRouter {
 
         // 3. Extract endpoint edge weights and handles.
         let edge_info = |e: &CEndpoint| -> (u32, u32, Handle, Handle) {
-            let i = e.edge as usize;
-            let (wf, wb, ul, vl) = if e.part < ns {
-                let pp = self.piece(e.part as usize);
-                (
-                    pp.p.edges.weight(wsl, i, true, pp.edge_len[i]),
-                    pp.p.edges.weight(wsl, i, false, pp.edge_len[i]),
-                    pp.p.edges.end[2 * i],
-                    pp.p.edges.end[2 * i + 1],
-                )
-            } else {
-                let cp = self.cell((e.part - ns) as usize);
-                (
-                    cp.c.edges.weight(wsl, i, true, cp.edge_len[i]),
-                    cp.c.edges.weight(wsl, i, false, cp.edge_len[i]),
-                    cp.c.edges.end[2 * i],
-                    cp.c.edges.end[2 * i + 1],
-                )
-            };
-            (wf, wb, self.resolve(e.part, ul), self.resolve(e.part, vl))
+            let i = 2 * e.edge as usize;
+            let end = &self.edges(e.part).0.end;
+            (
+                self.edge_weight(wsl, e.part, e.edge, true),
+                self.edge_weight(wsl, e.part, e.edge, false),
+                self.resolve(e.part, end[i]),
+                self.resolve(e.part, end[i + 1]),
+            )
         };
         let (sf, sb, su, sv) = edge_info(&s);
         let (tf, tb, tu, tv) = edge_info(&t);
@@ -1980,7 +1969,70 @@ impl CellRouter {
         self.polyline = buf;
         self.pts = pts;
         route.length_dm = r?.min(u64::from(INF - 1)) as u32;
+        let time_metric = self.mf.time_metric[k];
+        route.time = if time_metric == k {
+            route.cost
+        } else {
+            let time = self.time(
+                self.weight_slot[time_metric],
+                &s,
+                &t,
+                route.kind,
+                best.1,
+                best.2,
+                route.arcs as usize,
+            );
+            time.min(u64::from(INF - 1)) as u32
+        };
         Ok(route)
+    }
+
+    /// The edges of a loaded part, and their lengths.
+    fn edges(&self, part: u32) -> (&Edges<'static>, &[u32]) {
+        let ns = self.pieces.len() as u32;
+        if part < ns {
+            let pp = self.piece(part as usize);
+            (&pp.p.edges, &pp.edge_len)
+        } else {
+            let cp = self.cell((part - ns) as usize);
+            (&cp.c.edges, &cp.edge_len)
+        }
+    }
+
+    /// Weight of an edge, forward or backward, for a weight slot of its group.
+    fn edge_weight(&self, slot: usize, part: u32, edge: u32, fwd: bool) -> u32 {
+        let (edges, len) = self.edges(part);
+        edges.weight(slot, edge as usize, fwd, len[edge as usize])
+    }
+
+    /// The weights of the route for a weight slot: its parts are loaded, and
+    /// have those of every profile of the group.
+    #[allow(clippy::too_many_arguments)]
+    fn time(
+        &self,
+        slot: usize,
+        s: &CEndpoint,
+        t: &CEndpoint,
+        kind: Kind,
+        exit: usize,
+        entry: usize,
+        arcs: usize,
+    ) -> u64 {
+        let along = |e: &CEndpoint, fwd: bool, x: f64| {
+            u64::from(part(self.edge_weight(slot, e.part, e.edge, fwd), x))
+        };
+        if kind == Kind::Direct {
+            return along(s, exit == 0, (t.frac - s.frac).abs());
+        }
+        let start = along(s, exit == 0, if exit == 0 { 1.0 - s.frac } else { s.frac });
+        let end = along(
+            t,
+            entry == 0,
+            if entry == 0 { t.frac } else { 1.0 - t.frac },
+        );
+        self.path[..arcs].iter().fold(start + end, |sum, pe| {
+            sum + u64::from(self.edge_weight(slot, pe.part, pe.edge, pe.along))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -109,16 +109,20 @@ fn bp(values: &[u32]) -> Vec<u8> {
 }
 
 impl Partition {
-    /// The partition of the group of `profiles` (in any order).
+    /// The partition of the group of `profiles` (in any order), else of a group
+    /// of some of them: a profile more may leave the roads as they are.
     pub fn group(&self, profiles: &str) -> Option<&GroupPartition> {
         let set = |s: &str| {
             let mut v: Vec<String> = s.split(',').map(str::to_string).collect();
             v.sort();
             v
         };
-        self.groups
-            .iter()
-            .find(|g| set(&g.profiles) == set(profiles))
+        let wanted = set(profiles);
+        let same = self.groups.iter().find(|g| set(&g.profiles) == wanted);
+        same.or_else(|| {
+            let some = |g: &&GroupPartition| set(&g.profiles).iter().all(|p| wanted.contains(p));
+            self.groups.iter().find(some)
+        })
     }
 
     /// The file.
@@ -404,6 +408,7 @@ mod tests {
         let p = sample();
         assert_eq!(p.group("foot,bicycle"), Some(&p.groups[1]));
         assert_eq!(p.group("foot"), None);
+        assert_eq!(p.group("bicycle,foot,safe"), Some(&p.groups[1]));
     }
 
     #[test]

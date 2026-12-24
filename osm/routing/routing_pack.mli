@@ -22,6 +22,9 @@ type sizes = {
   cch_bytes : int list;  (** Per group. *)
 }
 
+val default_groups : string
+(** ["car;bicycle,foot,bicycle_fast,bicycle_safe"]. *)
+
 val write :
   frame:Map_format.Map_pack.frame ->
   groups:string ->
@@ -34,7 +37,7 @@ val write :
 (** [write ~frame ~groups ~cch ~vertices ~edges ~tmp file] writes the pack to
     [file], streamed: the bytes of {!Map_format.Route_pack.to_bytes} without
     holding the pack in memory. [groups] is the profile group spec
-    ({!Map_format.Route_pack.parse_groups}, e.g. ["car;bicycle,foot,length"]).
+    ({!Map_format.Route_pack.parse_groups}, e.g. {!default_groups}).
     [cch ~threads ~graph ~open_ out] writes to [out] the OSMCCH file of the
     topology of the arcs of the OSMGRAPH file [graph] open to some profile of
     [open_], using at most [threads] worker threads; it is called after the

@@ -8,17 +8,21 @@ use crate::rng::Rng;
 use cch::pack::{LENGTH, Parts};
 use cch::{Graph, INF};
 
-/// Profiles of the synthetic packs.
-pub const PROFILES: [&str; 3] = ["car", "bicycle", "foot"];
+/// Profiles of the synthetic packs. The costs of the last one are the times of
+/// the second one and more.
+pub const PROFILES: [&str; 4] = ["car", "bicycle", "foot", "safe"];
 
-/// The default groups of the metrics (car, bicycle, foot, length): car
+/// See [`cch::pack::Pack::time_metric`], for the profiles and the length.
+pub const TIME_METRIC: [u32; 5] = [0, 1, 2, 1, 4];
+
+/// The default groups of the metrics (car, bicycle, foot, safe, length): car
 /// alone, the others together.
-pub const GROUPS: [u32; 4] = [0, 1, 1, 1];
+pub const GROUPS: [u32; 5] = [0, 1, 1, 1, 1];
 
-/// The groups of the tests: by seed, one topology, the default two, or one
-/// per profile (the length metric with foot).
-pub fn groups_of_seed(seed: u64) -> [u32; 4] {
-    [[0, 1, 1, 1], [0, 0, 0, 0], [0, 1, 2, 2]][seed as usize % 3]
+/// The groups of the tests: by seed, the default two, a single one without the
+/// length metric, or three (the length metric with foot).
+pub fn groups_of_seed(seed: u64) -> &'static [u32] {
+    [&GROUPS[..], &[0, 0, 0, 0], &[0, 1, 2, 1, 2]][seed as usize % 3]
 }
 
 /// A generated pack and what it was made of.
@@ -49,13 +53,13 @@ pub fn pack(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool) -> Synth {
     pack_grouped(rng, n, size, shuffle_segments, &GROUPS)
 }
 
-/// [`pack`] with the groups of the metrics.
+/// [`pack`] with the groups of the metrics (the length metric is optional).
 pub fn pack_grouped(
     rng: &mut Rng,
     n: u32,
     size: f64,
     shuffle_segments: bool,
-    groups: &[u32; 4],
+    groups: &[u32],
 ) -> Synth {
     // Coordinates on the 0.1 grid, as osmq routing-pack writes them (cell
     // pack format 6), before the lengths are measured.
@@ -130,8 +134,8 @@ pub fn pack_grouped(
         let l = len_dm(&s);
         // Per profile and direction: open (time proportional to length, with
         // a per-profile speed and some noise) or closed.
-        let mut w = [[INF; 2]; 3];
-        for (p, wp) in w.iter_mut().enumerate() {
+        let mut w = [[INF; 2]; 4];
+        for (p, wp) in w.iter_mut().take(3).enumerate() {
             let oneway = rng.below_u32(4) == 0;
             let closed = rng.below_u32(10) < [3, 1, 1][p];
             if closed {
@@ -147,6 +151,11 @@ pub fn pack_grouped(
                 wp.swap(0, 1);
             }
         }
+        for d in 0..2 {
+            if w[1][d] != INF {
+                w[3][d] = w[1][d] + rng.below_u32(2 * w[1][d] + 2);
+            }
+        }
         let open = |d: usize| w.iter().any(|wp| wp[d] != INF);
         if !open(0) && !open(1) {
             continue;
@@ -156,7 +165,7 @@ pub fn pack_grouped(
             if open(d) {
                 arcs.push((t, h));
                 arc_edge.push(2 * e + d as u32);
-                for p in 0..3 {
+                for p in 0..PROFILES.len() {
                     weights[p].push(w[p][d]);
                 }
                 length.push(l);
@@ -180,10 +189,10 @@ pub fn pack_grouped(
         g.set_attr(name, permute(&weights[p])).unwrap();
     }
     let arc_edge = permute(&arc_edge);
-    let ng = groups[..3].iter().max().map_or(0, |&x| x + 1) as usize;
+    let ng = groups.iter().max().map_or(0, |&x| x + 1) as usize;
     let cchs: Vec<Vec<u8>> = (0..ng as u32)
         .map(|gr| {
-            let names: Vec<&str> = (0..3)
+            let names: Vec<&str> = (0..PROFILES.len())
                 .filter(|&k| groups[k] == gr)
                 .map(|k| PROFILES[k])
                 .collect();
@@ -208,7 +217,8 @@ pub fn pack_grouped(
         frame: [0.0, 0.0, 0.0, 0.0, size, size, 1.0, 0.0],
         profiles: &PROFILES,
         graph: &g.to_bytes(),
-        groups: groups,
+        groups,
+        time_metric: &TIME_METRIC[..groups.len()],
         cchs: &cch_refs,
         arc_edge: &arc_edge,
         shape_first: &shape_first,

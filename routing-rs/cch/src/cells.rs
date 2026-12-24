@@ -290,8 +290,11 @@ pub struct Manifest {
     pub profiles: Vec<String>,
     /// See `SIZE_*` constants.
     pub sizes: [u32; SIZES],
-    /// Group of each metric (profiles, then length).
+    /// Group of each metric (profiles, then length if the pack has it).
     pub metric_group: Vec<u32>,
+    /// The metric whose weights are the travel times of each metric (optional
+    /// section `time_metric`; without it, itself).
+    pub time_metric: Vec<usize>,
     /// Slot of each metric within its group (`0..GROUP_METRICS`).
     pub metric_slot: Vec<u32>,
     /// Per group, `GROUP_FIELDS` values (`GROUP_*`).
@@ -583,7 +586,7 @@ impl Manifest {
         let sizes_s = c.u32s("sizes", Some(SIZES))?;
         let mut sizes = [0u32; SIZES];
         sizes.copy_from_slice(&sizes_s);
-        let metrics = profiles.len() + 1;
+        let metrics = sizes[SIZE_METRICS] as usize;
         let ng = sizes[SIZE_GROUPS] as usize;
         let ns = sizes[SIZE_PIECES] as usize;
         let nm = sizes[SIZE_CELLS] as usize;
@@ -591,7 +594,7 @@ impl Manifest {
         let nc = sizes[SIZE_CHUNKS] as usize;
         let nrc = sizes[SIZE_ROOT_CHUNKS] as usize;
         let npg = sizes[SIZE_PAGES] as usize;
-        if sizes[SIZE_METRICS] as usize != metrics
+        if !(profiles.len()..=profiles.len() + 1).contains(&metrics)
             || ng > metrics
             || ns >= (1 << 22)
             || nm >= (1 << 24)
@@ -608,10 +611,12 @@ impl Manifest {
             (sizes[SIZE_CHUNKS_BYTES_LO] as u64) | ((sizes[SIZE_CHUNKS_BYTES_HI] as u64) << 32);
         let metric_group = c.u32s("metric_group", Some(metrics))?.into_owned();
         if metric_group.iter().any(|&g| g as usize >= ng)
-            || (0..ng as u32).any(|g| !metric_group[..metrics - 1].contains(&g))
+            || (0..ng as u32).any(|g| !metric_group[..profiles.len()].contains(&g))
         {
             return Err(Error::Invalid("metric groups"));
         }
+        let groups: Vec<usize> = metric_group.iter().map(|&g| g as usize).collect();
+        let time_metric = crate::pack::time_metrics(&c, &groups)?;
         let mut g_counts = vec![0u32; ng];
         let mut metric_slot = Vec::with_capacity(metrics);
         for &g in &metric_group {
@@ -950,6 +955,7 @@ impl Manifest {
             profiles,
             sizes,
             metric_group,
+            time_metric,
             metric_slot,
             group,
             pieces,
@@ -1142,7 +1148,7 @@ impl Manifest {
 
     /// Number of metrics.
     pub fn metrics(&self) -> usize {
-        self.profiles.len() + 1
+        self.metric_group.len()
     }
 
     /// Number of groups.

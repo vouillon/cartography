@@ -118,6 +118,8 @@ let way_keys =
     "lanes";
     "bridge";
     "tunnel";
+    "cycleway:left:oneway";
+    "cycleway:right:oneway";
   |]
 
 let s_route = 0
@@ -128,7 +130,14 @@ let s_oneway = 4
 let s_junction = 5
 let s_bicycle = 10
 let s_oneway_bicycle = 11
-let s_cycleways = [ 12; 13; 14; 15 ]
+let s_cycleway = 12
+let s_cycleway_left = 13
+let s_cycleway_right = 14
+let s_cycleway_both = 15
+
+let s_cycleways =
+  [ s_cycleway; s_cycleway_left; s_cycleway_right; s_cycleway_both ]
+
 let s_oneway_foot = 17
 let s_maxspeed_forward = 18
 let s_maxspeed_backward = 19
@@ -141,6 +150,8 @@ let s_cyclestreet = 25
 let s_lanes = 26
 let s_bridge = 27
 let s_tunnel = 28
+let s_cycleway_left_oneway = 29
+let s_cycleway_right_oneway = 30
 let car_access = [ 6; 7; 8; 9 ]
 let bike_access = [ 10; 8; 9 ]
 let foot_access = [ 16; 9 ]
@@ -359,6 +370,123 @@ let foot_surface_cap = function
   | "mud" | "sand" -> 3
   | _ -> no_cap
 
+(* ---- What cyclists would rather avoid ---- *)
+
+(* In percent of the time spent there: 100 is a road that they would take only to save half
+   of the time. The orders of magnitude are those of BRouter (trekking.brf: cost by metre
+   1 on a cycleway, 1.3 unclassified, 1.4 tertiary, 1.6 secondary, 3 primary, 10 trunk) and
+   of CycleStreets (a busy road is twice as long as a cycle track, a quiet street a third
+   longer), for the safe profile; the balanced one counts a quarter of them. *)
+let class_stress = function
+  | "trunk" | "trunk_link" -> 300
+  | "primary" | "primary_link" -> 200
+  | "secondary" | "secondary_link" -> 140
+  | "tertiary" | "tertiary_link" -> 70
+  | "unclassified" | "road" -> 40
+  (* The pedestrians there. *)
+  | "footway" | "pedestrian" -> 30
+  | "residential" | "service" -> 20
+  | "living_street" | "track" | "path" -> 10
+  | _ -> 0
+
+let max_stress = 300
+
+(* Where cars do not go, or behind bicycles. *)
+let calm_stress = 10
+
+(* Beside a cycle track mapped as a way of its own, compulsory or not: also what is asked of
+   a street, which has it for a reason. *)
+let beside_track_stress = 100
+let rough_stress = 20
+
+(* The part of the stress that remains, in percent, with a cycle track or lane: Valhalla's
+   (bicyclecost.cc, use_roads = 0), and half for a bus lane. *)
+let cycleway_percent = function
+  | "track" | "opposite_track" -> 15
+  | "lane" | "opposite_lane" -> 40
+  | "share_busway" | "opposite_share_busway" -> 50
+  | "shared_lane" -> 90
+  | _ -> 100
+
+(* The directions of travel for which there is a cycleway, given the tag [i] and its value:
+   the side of the road where one drives on the right. *)
+let cycleway_directions s i v ~(car : speeds) ~(bicycle : speeds) : directions =
+  match v with
+  | "opposite_track" | "opposite_lane" | "opposite_share_busway" ->
+      (Option.is_none car.forward, Option.is_none car.backward)
+  | _ -> (
+      let side own ~right =
+        match oneway_rule (slot s own) with
+        | Some d -> d
+        | None ->
+            if Option.is_none bicycle.forward || Option.is_none bicycle.backward
+            then (true, true)
+            else (right, not right)
+      in
+      match i with
+      | i when i = s_cycleway_left -> side s_cycleway_left_oneway ~right:false
+      | i when i = s_cycleway_right -> side s_cycleway_right_oneway ~right:true
+      | _ -> (true, true))
+
+let is_rough s =
+  cap bike_surface_cap (slot s s_surface) <= 10
+  || bike_smoothness_percent (slot s s_smoothness) <= 70
+
+(* Forward, backward. *)
+let stress s cls ~(car : speeds) ~(bicycle : speeds) ~maxspeed ~is_wide =
+  let calm =
+    (Option.is_none car.forward && Option.is_none car.backward)
+    || is_yes (slot s s_bicycle_road)
+    || is_yes (slot s s_cyclestreet)
+  in
+  let base = class_stress cls in
+  let base =
+    match (cls, slot s s_bicycle) with
+    | ("path" | "footway" | "pedestrian"), Some ("designated" | "official") -> 5
+    | ("path" | "footway" | "pedestrian" | "track" | "cycleway"), _ -> base
+    | _ when calm -> min calm_stress base
+    | _ ->
+        let base =
+          match maxspeed with
+          | Some m when m >= 70 -> base * 3 / 2
+          | Some m when m <= 30 -> base * 3 / 5
+          | _ -> base
+        in
+        min max_stress (if is_wide then base * 5 / 4 else base)
+  in
+  let rough = if is_rough s then rough_stress else 0 in
+  let along pick =
+    let kept, separate =
+      List.fold_left
+        (fun ((kept, separate) as acc) i ->
+          match slot s i with
+          | Some v when pick (cycleway_directions s i v ~car ~bicycle) ->
+              ( min kept (cycleway_percent v),
+                separate || String.equal v "separate" )
+          | _ -> acc)
+        (100, false) s_cycleways
+    in
+    let separate =
+      separate
+      || match slot s s_bicycle with Some "use_sidepath" -> true | _ -> false
+    in
+    if kept < 100 then (base * kept / 100) + if kept = 15 then 0 else rough
+    else (if separate then max beside_track_stress base else base) + rough
+  in
+  (along fst, along snd)
+
+(* On the signed cycle routes, which are chosen for that. *)
+let signed_stress d = d * 2 / 3
+
+(* The delay to cross a busy road, once more and twice more. *)
+let crossing_stress = 200
+
+let cost_ds ~aversion ~stress ~delay ~crossing time =
+  let motion = max 0 (time - delay) in
+  time
+  + ((aversion * ((stress * motion) + (crossing_stress * crossing))) + 5000)
+    / 10000
+
 (* ---- Traffic to cross ---- *)
 
 (* The delay of a pedestrian or cyclist who crosses or joins the road where nothing helps,
@@ -374,26 +502,30 @@ let traffic_rank = function
   | "tertiary" | "tertiary_link" -> 1
   | _ -> 0
 
+let is_one_way (car : speeds) =
+  Option.is_none car.forward || Option.is_none car.backward
+
+(* At least 4 lanes, 3 one way. *)
+let is_wide s car =
+  let lanes =
+    match slot s s_lanes with
+    | Some ("1" | "2") | None -> 2
+    | Some "3" -> 3
+    | Some v when digits v -> 4
+    | Some _ -> 2
+  in
+  lanes >= if is_one_way car then 3 else 4
+
 (* 1000 * rank + delay, so that the busier of two roads has the greater value. A road closed
    to cars has no traffic. *)
-let traffic s cls (car : speeds) ~maxspeed =
+let traffic cls (car : speeds) ~maxspeed ~is_wide =
   match (traffic_rank cls, car) with
   | 0, _ | _, { forward = None; backward = None } -> 0
   | rank, _ ->
-      let one_way = Option.is_none car.forward || Option.is_none car.backward in
-      let lanes =
-        match slot s s_lanes with
-        | Some ("1" | "2") | None -> 2
-        | Some "3" -> 3
-        | Some v when digits v -> 4
-        | Some _ -> 2
-      in
       let delay = crossing_ds rank in
       (* One direction to watch at a time. *)
-      let delay = if one_way then delay / 2 else delay in
-      let delay =
-        if lanes >= if one_way then 3 else 4 then delay * 3 / 2 else delay
-      in
+      let delay = if is_one_way car then delay / 2 else delay in
+      let delay = if is_wide then delay * 3 / 2 else delay in
       let delay =
         match maxspeed with
         | Some m when m >= 70 -> delay * 3 / 2
@@ -416,6 +548,7 @@ type way = {
   traffic : int;
   flow : int;
   slope : slope;
+  stress : int * int;
 }
 
 let closed_way =
@@ -426,6 +559,7 @@ let closed_way =
     traffic = 0;
     flow = 3;
     slope = Ground;
+    stress = (0, 0);
   }
 
 let flow car bicycle =
@@ -516,13 +650,17 @@ let way_of_slots s =
               |> min (cap foot_sac_cap (slot s s_sac_scale))
               |> min (cap foot_surface_cap (slot s s_surface)))
       in
+      let is_wide = is_wide s car in
       {
         car;
         bicycle;
         foot;
-        traffic = traffic s cls car ~maxspeed;
+        traffic = traffic cls car ~maxspeed ~is_wide;
         flow = flow car bicycle;
         slope = slope s ~is_ferry;
+        stress =
+          (if is_ferry then (0, 0)
+           else stress s cls ~car ~bicycle ~maxspeed ~is_wide);
       }
 
 (* ---- Nodes ---- *)
@@ -651,6 +789,22 @@ let car = profile "car" (fun w -> w.car) 2
 let bicycle = profile "bicycle" (fun w -> w.bicycle) 3
 let foot = profile "foot" (fun w -> w.foot) 4
 let all = [ car; bicycle; foot ]
+
+type metric = { metric : string; profile : t; aversion : int }
+
+let metric ?(aversion = 0) metric profile = { metric; profile; aversion }
+let bicycle_fast = metric "bicycle_fast" bicycle
+
+let metrics =
+  [
+    metric "car" car;
+    metric "bicycle" bicycle ~aversion:25;
+    metric "foot" foot;
+    bicycle_fast;
+    metric "bicycle_safe" bicycle ~aversion:100;
+  ]
+
+let time_metric m = if m.aversion = 0 then m else bicycle_fast
 
 let routable tags =
   let w = way_of_slots (slots_of_tags way_keys tags) in

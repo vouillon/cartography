@@ -39,6 +39,7 @@ type leg = {
   l_status : int;
   xy : float array;  (** x, y interleaved, in the map's frame. *)
   cost : float;
+  time : float;  (** Deciseconds. *)
   length_dm : float;
 }
 
@@ -248,7 +249,8 @@ let update_route t =
   if t.status = 0 then begin
     let smooth =
       match String.lowercase_ascii (profile_names t).(t.profile) with
-      | "car" | "bicycle" | "bike" | "cycling" | "foot" | "walk" | "walking" ->
+      | "car" | "bicycle" | "bicycle_fast" | "bicycle_safe" | "bike" | "cycling"
+      | "foot" | "walk" | "walking" ->
           true
       | _ -> false
     in
@@ -416,11 +418,12 @@ let snap_step t slot (p : stop) () =
 (* Between the stops in the runtime's slots. *)
 let route_step t (a : stop) (b : stop) () =
   let r = t.routing in
-  let leg l_status xy cost length_dm =
-    t.legs <- { a; b; l_status; xy; cost; length_dm } :: t.legs;
+  let leg l_status xy ~cost ~time length_dm =
+    t.legs <- { a; b; l_status; xy; cost; time; length_dm } :: t.legs;
     `Done
   in
-  if Option.is_none a.snap || Option.is_none b.snap then leg 1 [||] 0. 0.
+  if Option.is_none a.snap || Option.is_none b.snap then
+    leg 1 [||] ~cost:0. ~time:0. 0.
   else begin
     customize t t.profile;
     let t0 = now () in
@@ -431,7 +434,7 @@ let route_step t (a : stop) (b : stop) () =
     else begin
       if st < 0 then Gl.report (Printf.sprintf "routing: rt_route error %d" st);
       log_entry t st;
-      if st <> 0 then leg st [||] 0. 0.
+      if st <> 0 then leg st [||] ~cost:0. ~time:0. 0.
       else
         let src = Routing.polyline_xy r in
         let xy =
@@ -439,7 +442,8 @@ let route_step t (a : stop) (b : stop) () =
             (2 * Routing.points r)
             (fun i -> src.{i} +. if i land 1 = 0 then t.dx else t.dy)
         in
-        leg 0 xy (Routing.cost r) (Routing.length_dm r)
+        leg 0 xy ~cost:(Routing.cost r) ~time:(Routing.time r)
+          (Routing.length_dm r)
     end
   end
 
@@ -624,7 +628,7 @@ let sum t f =
   else Option.map (List.fold_left (fun acc l -> acc +. f l) 0.) (all_legs t)
 
 let distance_m t = sum t (fun l -> l.length_dm /. 10.)
-let duration_s t = sum t (fun l -> l.cost /. 10.)
+let duration_s t = sum t (fun l -> l.time /. 10.)
 
 let duration_to t i =
   if t.status <> 0 then None
@@ -632,7 +636,7 @@ let duration_to t i =
     Option.map
       (fun legs ->
         List.filteri (fun j _ -> j < i) legs
-        |> List.fold_left (fun acc l -> acc +. (l.cost /. 10.)) 0.)
+        |> List.fold_left (fun acc l -> acc +. (l.time /. 10.)) 0.)
       (all_legs t)
 
 let stop_at t i = if i >= 0 && i <= last t then t.stops.(i) else None
@@ -852,7 +856,8 @@ let state t =
          ("destination", slot (last t));
          ("stops", inj (Js.array (Array.init (last t + 1) slot)));
          ("status", jfloat (float t.status));
-         ("cost", jfloat (Option.value (duration_s t) ~default:0. *. 10.));
+         ("cost", jfloat (Option.value (sum t (fun l -> l.cost)) ~default:0.));
+         ("time", jfloat (Option.value (duration_s t) ~default:0. *. 10.));
          ("lengthDm", jfloat (Option.value (distance_m t) ~default:0. *. 10.));
          ("points", jfloat (float (if t.status = 0 then t.poly_n else 0)));
          ("alignedSegments", jfloat (float (Overlay.matched t.route_layer)));

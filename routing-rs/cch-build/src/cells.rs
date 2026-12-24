@@ -1910,6 +1910,7 @@ pub fn split_into_keeping<W: Write>(
         names.push(b'\n');
     }
     let metric_group: Vec<u32> = pack.metric_group.iter().map(|&g| g as u32).collect();
+    let time_metric: Vec<u32> = pack.time_metric.iter().map(|&k| k as u32).collect();
     let group: Vec<u32> = (0..ng)
         .flat_map(|g| {
             [
@@ -1965,6 +1966,7 @@ pub fn split_into_keeping<W: Write>(
         .u8s("profiles", &names)
         .u32s("sizes", &sizes)
         .u32s("metric_group", &metric_group)
+        .u32s("time_metric", &time_metric)
         .u32s("group", &group)
         .u32s("piece_parent", &p_parent)
         .u32s("piece_range", &p_range)
