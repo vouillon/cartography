@@ -11,6 +11,7 @@ type t = {
   mutable cos : float;
   mutable sin : float;
   mutable label_bearing : float;
+  mutable label_zoom : float;
   mutable pitch : float;
   mutable tcos : float;
   mutable tsin : float;
@@ -29,6 +30,7 @@ let create () =
     cos = 1.;
     sin = 0.;
     label_bearing = 0.;
+    label_zoom = 14.;
     pitch = 0.;
     tcos = 1.;
     tsin = 0.;

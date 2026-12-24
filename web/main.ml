@@ -33,8 +33,8 @@ type scene =
 (* The map tilted ({!Terrain_view}): what it needs besides, made when first tilted. *)
 type tilt = {
   view : Terrain_view.t;
-  afar_loader : Chunk_loader.t;
-  afar_relief : Relief.t;
+  distant : (Chunk_loader.t * Relief.t) Lazy.t array;
+      (** Of the pictures from the third, made when first needed. *)
 }
 
 type app = {
@@ -200,7 +200,14 @@ let chunk_lines app =
    before some are too far from upright along their streets. *)
 let sync_label_bearing app =
   let cam = app.cam in
+  (* Over a relief, the zoom of a tilted view changes all the time: not its names. *)
   if
+    (not (Camera.tilted cam))
+    || Float.abs (cam.zoom -. cam.label_zoom) >. 0.4
+  then cam.label_zoom <- cam.zoom;
+  if Camera.tilted cam && Float.abs (Camera.difference cam.label_bearing cam.bearing) <. 25.
+  then ()
+  else if
     (not (app.turning || Motion.turning app.motion))
     || Float.abs (Camera.difference cam.label_bearing cam.bearing) >. 35.
   then cam.label_bearing <- cam.bearing
@@ -208,7 +215,15 @@ let sync_label_bearing app =
 (* The ground around the centre, and no hill between the eye and it. *)
 let set_ground app tilt =
   let cam = app.cam in
-  let at fx fy = Relief.elevation_at tilt.afar_relief app.frame ~fx ~fy in
+  let at fx fy =
+    Array.fold_left
+      (fun h l ->
+        match h with
+        | None when Lazy.is_val l ->
+            Relief.elevation_at (snd (Lazy.force l)) app.frame ~fx ~fy
+        | _ -> h)
+      None tilt.distant
+  in
   if (not (Camera.tilted cam)) || Motion.gliding app.motion then
     app.base <- Float.nan;
   if Float.is_nan app.base then
@@ -283,22 +298,35 @@ let set_ground app tilt =
   end;
   (h0, moving)
 
+let tilted_views app =
+  let cam = app.cam in
+  let base = if Float.is_nan app.base then 0. else app.base in
+  let below =
+    Float.max 0. (Float.min 2500. base)
+    *. Tree_layer.ground app.frame cam.cy
+    *. Camera.pixels_per_unit cam
+  in
+  Terrain_view.views cam ~below
+
 let wide_camera app =
-  if Camera.tilted app.cam then (Terrain_view.views app.cam).middle else app.cam
+  if Camera.tilted app.cam then (tilted_views app).pictures.(1) else app.cam
 
 let draw_tilted app tilt r l =
   let cam = app.cam in
   let h0, moving = set_ground app tilt in
-  let v = Terrain_view.views cam in
+  let v = tilted_views app in
   let relief = if app.relief_enabled then app.relief else None in
-  Chunk_loader.update l v.middle;
-  Chunk_loader.update tilt.afar_loader v.afar;
+  Chunk_loader.update l v.pictures.(1);
   Option.iter
     (fun d ->
-      Relief.update d app.frame v.middle;
+      Relief.update d app.frame v.pictures.(1);
       Relief.set_gaps d [])
     relief;
-  Relief.update tilt.afar_relief app.frame v.afar;
+  for i = 2 to Array.length v.pictures - 1 do
+    let loader, relief = Lazy.force tilt.distant.(i - 2) in
+    Chunk_loader.update loader v.pictures.(i);
+    Relief.update relief app.frame v.pictures.(i)
+  done;
   Option.iter
     (fun ll ->
       Label_layer.update ll cam (Chunk_loader.labels l);
@@ -318,13 +346,16 @@ let draw_tilted app tilt r l =
   in
   let pending =
     Terrain_view.update tilt.view cam v ~version:app.version ~h0
-      ~heights:(fun c -> Relief.draw_heights tilt.afar_relief app.frame c ~h0)
+      ~heights:(fun i c ->
+        Relief.draw_heights
+          (snd (Lazy.force tilt.distant.(i - 2)))
+          app.frame c ~h0)
       ~picture:(fun i c ->
         let relief, loader =
           if i < 2 then (relief, l)
           else
-            ( (if app.relief_enabled then Some tilt.afar_relief else None),
-              tilt.afar_loader )
+            let loader, relief = Lazy.force tilt.distant.(i - 2) in
+            ((if app.relief_enabled then Some relief else None), loader)
         in
         count
           (Chunk_renderer.draw ?relief ~stage:Ground r c
@@ -339,11 +370,13 @@ let draw_tilted app tilt r l =
     | Map_theme.Dark -> (0.09, 0.11, 0.15)
     | _ -> (0.80, 0.87, 0.93)
   in
-  Terrain_view.draw tilt.view cam v (place v.afar_box) ~haze;
+  Terrain_view.draw tilt.view cam v (place v.afar_box) ~px_per_metre ~haze;
   count
     (Chunk_renderer.draw
        ~stage:(Raised (place v.middle_box))
-       r v.middle (Chunk_loader.passes l));
+       r
+       v.pictures.(1)
+       (Chunk_loader.passes l));
   let n =
     match app.labels with
     | None -> 0
@@ -2428,8 +2461,18 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                      && Option.fold ~none:true
                           ~some:(fun t ->
                             (not (Camera.tilted app.cam))
-                            || Chunk_loader.settled t.afar_loader
-                               && Relief.settled t.afar_relief)
+                            ||
+                            (* Those of the view: one may have been left halfway. *)
+                            let used =
+                              Array.length (tilted_views app).pictures - 2
+                            in
+                            Array.for_all
+                                 (fun d ->
+                                   (not (Lazy.is_val d))
+                                   ||
+                                   let l, r = Lazy.force d in
+                                   Chunk_loader.settled l && Relief.settled r)
+                                 (Array.sub t.distant 0 used))
                           app.tilt
                      &&
                      match app.labels with
@@ -4964,10 +5007,12 @@ let start_map hud url buf ~fetch_ms ~routing =
             (fun view ->
               {
                 view;
-                afar_loader = afar_loader ();
-                afar_relief =
-                  Relief.create gl ~labels:false ~store:!Offline.store ~urls
-                    ~capacity:96 ~on_change;
+                distant =
+                  Array.init 3 (fun _ ->
+                      lazy
+                        ( afar_loader (),
+                          Relief.create gl ~labels:false ~store:!Offline.store
+                            ~urls ~capacity:64 ~on_change ));
               })
             (Terrain_view.create gl));
   (match Option.bind (param "pitch") float_of_string_opt with

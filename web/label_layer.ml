@@ -50,10 +50,13 @@ void main() {
     vec2 at = p * flip / u_half;
     // Along a line, the text lies on the ground; else it stands.
     vec4 c = tilted(a_misc.w > 0.5 ? at : at + a_offset * flip / u_half, 0.0);
-    if (c.w <= 0.0 || hidden(at)) { alpha = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }
+    alpha *= in_sight(at);
+    if (c.w <= 0.0 || alpha <= 0.0) { alpha = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }
     else {
       if (a_misc.w > 0.5) {
-        vec2 q = floor(c.xy / c.w * u_half + 0.5) + a_offset * flip;
+        vec2 q = c.xy / c.w * u_half;
+        if (u_snap > 0.5) q = floor(q + 0.5);
+        q += a_offset * flip;
         c.xy = q / u_half * c.w;
       }
       gl_Position = vec4(c.xy, 0.0, c.w);
@@ -308,6 +311,10 @@ type t = {
   mutable reset_in_box : bool;
       (** Texts near the view left for the next frames. *)
   mutable layout_bearing : float;
+  mutable drawn_x : float;
+  mutable drawn_y : float;
+  mutable drawn_zoom : float;
+  mutable drawn_pitch : float;
   mutable tilt_x : float;
   mutable tilt_y : float;
   mutable tilt_pitch : float;
@@ -562,6 +569,10 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     raster_pending = false;
     reset_in_box = false;
     layout_bearing = 0.;
+    drawn_x = 0.;
+    drawn_y = 0.;
+    drawn_zoom = 0.;
+    drawn_pitch = 0.;
     tilt_x = 0.;
     tilt_y = 0.;
     tilt_pitch = 0.;
@@ -1526,7 +1537,7 @@ let remote_shown t (cam : Camera.t) =
   match t.shown with
   | Some (key, k) ->
       List.equal Int.equal key t.remote_key
-      && k = P.level ~base:(base_of t key) cam.zoom
+      && k = P.level ~base:(base_of t key) cam.label_zoom
       && t.shown_bearing =. cam.label_bearing
   | None -> false
 
@@ -1570,7 +1581,7 @@ let update_remote t rm (cam : Camera.t) =
       ~ppu:(Camera.pixels_per_unit cam)
       ~atlas_gen:(Text_atlas.generation t.atlas)
   end;
-  Label_remote.view r ~key ~pages_ok ~map_ok:q.map_ok ~zoom:cam.zoom
+  Label_remote.view r ~key ~pages_ok ~map_ok:q.map_ok ~zoom:cam.label_zoom
     ~bearing:cam.label_bearing ~dpr:cam.dpr
     ~ah:(Text_atlas.height t.atlas);
   let applied = ref false in
@@ -2054,9 +2065,20 @@ let declutter t (cam : Camera.t) ~below entries =
         (it.c.line && path_length it *. ppu <. it.c.width)
         ||
         let hit = ref false in
-        item_boxes cam ~pad:1. it strips (fun x0 y0 x1 y1 ->
-            if not !hit then hit := meets x0 y0 x1 y1);
-        !hit
+        (* In a tilted view, two names must not take turns as it moves: one hidden comes
+           back later, with room around it, and one shown may come closer. *)
+        let more =
+          if not (Camera.tilted cam) then 0.
+          else if Float.is_nan it.hid then -3.
+          else 14.
+        in
+        (more >. 0. && time -. it.hid <. 600.)
+        ||
+        (item_boxes cam ~pad:1. it strips (fun x0 y0 x1 y1 ->
+             if not !hit then
+               hit :=
+                 meets (x0 -. more) (y0 -. more) (x1 +. more) (y1 +. more));
+         !hit)
       in
       List.iter
         (fun (it, _, _, strips) ->
@@ -2400,6 +2422,18 @@ let draw ?tilt t (cam : Camera.t) =
       else begin
         gl##useProgram t.program;
         Perspective.set gl t.program tilt;
+        (* To whole pixels only when still, or each would tremble on its own. *)
+        let still =
+          cam.cx =. t.drawn_x && cam.cy =. t.drawn_y && cam.zoom =. t.drawn_zoom
+          && cam.pitch =. t.drawn_pitch
+        in
+        t.drawn_x <- cam.cx;
+        t.drawn_y <- cam.cy;
+        t.drawn_zoom <- cam.zoom;
+        t.drawn_pitch <- cam.pitch;
+        gl##uniform1f
+          (Gl.uniform_if_used gl t.program "u_snap")
+          (Js.float (if still then 1. else 0.));
         gl##bindVertexArray t.vao;
         Text_atlas.flush t.atlas;
         gl##activeTexture gl##._TEXTURE0;

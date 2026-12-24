@@ -22,6 +22,7 @@ type t = {
   mutable label_bearing : float;
       (** The bearing the labels are placed for: that of the view, but while it
           turns, when they only follow it ({!Label_layer}). *)
+  mutable label_zoom : float;  (** Likewise, the zoom. *)
   mutable pitch : float;
       (** Degrees from the vertical; 0: seen from above. {!set_pitch}. *)
   mutable tcos : float;

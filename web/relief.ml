@@ -239,7 +239,7 @@ out vec4 o_height;
   ^ {|void main() {
   float h0;
   vec3 s = surface(uv * 256. + 2., u_slot, u_height.y, h0);
-  o_height = vec4(u_height.x + h0 * u_height.y + s.x + v_invMetres * 0., 0., 0., 1.);
+  o_height = vec4(u_height.x + h0 * u_height.y + s.x + v_invMetres * 0., 1., 0., 1.);
 }
 |}
 

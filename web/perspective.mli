@@ -7,9 +7,9 @@ type t = {
       (** From the clip space of a view from above and metres above the ground at the
           centre. *)
   heights : WebGL.texture Js.t;  (** Of the ground, metres. *)
-  map : (float * float * float) * (float * float * float);
-      (** From [(x, y, 1)] in this clip space to the texture. *)
-  above : float;  (** To add to the heights read. *)
+  layers : (((float * float * float) * (float * float * float)) * float) list;
+      (** Those of the texture, the finest first: from [(x, y, 1)] in this clip space to
+          it, and what to add to the heights read. *)
   eye : float * float * float;  (** In this space. *)
 }
 
@@ -18,7 +18,7 @@ val unit_ : int
 
 val glsl : string
 (** For a vertex shader: [int u_tilted], [vec4 tilted(vec2 p, float metres)] and
-    [bool hidden(vec2 p)]. *)
+    [float in_sight(vec2 p)]. *)
 
 val make :
   Camera.t ->
@@ -27,8 +27,7 @@ val make :
   y:float ->
   px_per_metre:float ->
   heights:WebGL.texture Js.t ->
-  map:(float * float * float) * (float * float * float) ->
-  above:float ->
+  layers:(((float * float * float) * (float * float * float)) * float) list ->
   t
 (** Of a view from above of these dimensions, whose centre is [y] above that of the
     camera. CSS pixels at the camera's zoom. *)

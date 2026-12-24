@@ -7,18 +7,16 @@ type t
 val create : Gl.ctx -> t option
 
 type views = {
-  near : Camera.t;
-  middle : Camera.t;
-  afar : Camera.t;
-  near_box : float * float * float;
+  pictures : Camera.t array;
   middle_box : float * float * float;
   afar_box : float * float * float;
 }
-(** Views from above: around the centre, twice as wide at half the resolution, and four
-    times from the zoom below. The boxes: half the sizes and how far the centre is up,
-    CSS pixels. *)
+(** Views from above, 3 to 5: around the centre; twice as wide at half the resolution;
+    four times from the zoom below; and further ones for the horizon. The boxes, of the
+    second and of the third: half the sizes and how far the centre is up, CSS pixels. *)
 
-val views : Camera.t -> views
+val views : Camera.t -> below:float -> views
+(** [below]: how far under the centre the ground may be, CSS pixels. *)
 
 val perspective :
   t ->
@@ -36,13 +34,12 @@ val update :
   views ->
   version:int ->
   h0:float ->
-  heights:(Camera.t -> unit) ->
+  heights:(int -> Camera.t -> unit) ->
   picture:(int -> Camera.t -> unit) ->
   bool
-(** Draws again some of the pictures, on the canvas: that of [near] (0), [middle] (1) or
-    [afar] (2, with the heights, above [h0]); whether others are still of another view or
-    version. *)
+(** Draws again some of the pictures, on the canvas, with their heights above [h0] from the
+    third; whether others are still of another view or version. *)
 
 val draw :
-  t -> Camera.t -> views -> Perspective.t -> haze:float * float * float -> unit
+  t -> Camera.t -> views -> Perspective.t -> px_per_metre:float -> haze:float * float * float -> unit
 (** The ground. The perspective: of [afar]. *)
