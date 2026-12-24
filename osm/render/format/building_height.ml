@@ -51,3 +51,175 @@ let of_tags ~height ~storeys =
       match Option.bind storeys number with
       | Some n when n <. 200. -> level ((3. *. n) +. 1.)
       | _ -> 0)
+
+let suffix = "_with_parts"
+let with_parts c = c ^ suffix
+let has_parts c = String.ends_with ~suffix c
+
+(* The bases and the tops of the parts, metres: the same, that a part stands on the one
+   that carries it. *)
+let heights =
+  [|
+    0.;
+    3.;
+    6.;
+    9.;
+    12.;
+    15.;
+    18.;
+    22.;
+    26.;
+    30.;
+    36.;
+    43.;
+    51.;
+    60.;
+    72.;
+    86.;
+    100.;
+    115.;
+    135.;
+    158.;
+    185.;
+    215.;
+    245.;
+    276.;
+    330.;
+  |]
+
+let last = Array.length heights - 1
+
+(* The bucket is the number of levels above that of the class, less one; two classes for
+   those from the ground: the second one 8 levels higher. *)
+let high = 8
+
+let part_class = function
+  | 0 -> "building_part"
+  | -1 -> "building_part_high"
+  | i -> Printf.sprintf "building_part_%.0f" heights.(i)
+
+let part_codes = -1 :: List.init last Fun.id
+
+(* Not drawn: a part that is all slopes. *)
+let hidden_part = "building_part_hidden"
+
+(* The pieces of the roofs that are not flat, in classes by the part of a level they are:
+   all of it, its halves, its quarters, and what fills the inside of a slope; two classes
+   each, as from the ground. *)
+let pieces =
+  [|
+    (0., 1.);
+    (0., 0.5);
+    (0.5, 1.);
+    (0., 0.25);
+    (0.25, 0.5);
+    (0.5, 0.75);
+    (0.75, 1.);
+    (0., 1.);
+  |]
+
+let filling = Array.length pieces - 1
+
+(* The piece [i] of [n] in a level. *)
+let piece ~n i = n - 1 + i
+
+let slope_class ~piece ~upper =
+  Printf.sprintf "building_slope_%d%s" piece (if upper then "_high" else "")
+
+let slope ~piece ~level =
+  if level <= 16 then (slope_class ~piece ~upper:false, level - 1)
+  else (slope_class ~piece ~upper:true, level - 1 - high)
+
+let slope_prefix = "building_slope_"
+
+let slope_piece cls =
+  if String.starts_with ~prefix:slope_prefix cls then
+    Some (Char.code cls.[String.length slope_prefix] - Char.code '0')
+  else None
+
+(* Of glass: the same classes, but from every second level only, for their number is
+   limited. *)
+let glass_suffix = "_glass"
+let glass c = c ^ glass_suffix
+let is_glass c = String.ends_with ~suffix:glass_suffix c
+
+let without_glass c =
+  if is_glass c then
+    String.sub c 0 (String.length c - String.length glass_suffix)
+  else c
+
+let glass_part_of_levels part_of_levels (b, t) =
+  let b = b land lnot 1 in
+  (* At most 16 levels, from an even one. *)
+  let b = if b = 0 && t > 16 then 0 else max b ((t - 15) land lnot 1) in
+  let cls, bucket = part_of_levels (b, t) in
+  (glass cls, bucket)
+
+let part_classes =
+  let slopes =
+    List.concat
+      (List.init (Array.length pieces) (fun piece ->
+           [ slope_class ~piece ~upper:false; slope_class ~piece ~upper:true ]))
+  in
+  List.map part_class part_codes
+  @ (hidden_part :: slopes)
+  @ List.map glass
+      (List.filter_map
+         (fun i -> if i <= 0 || i land 1 = 0 then Some (part_class i) else None)
+         part_codes
+      @ slopes)
+
+(* The nearest, in proportion, from 1. *)
+let nearest h =
+  let far i = Float.abs (Float.log (Float.max 1. h /. heights.(i))) in
+  let n = ref 1 in
+  for i = 2 to last do
+    if far i <. far !n then n := i
+  done;
+  !n
+
+let part_levels ~base ~top =
+  let t = nearest top in
+  (* One level at least from the one to the other. *)
+  let b =
+    if base <. 1.5 || base >=. top then 0 else min (t - 1) (nearest base)
+  in
+  (b, t)
+
+let plain_part_of_levels (b, t) =
+  if b = 0 && t > 16 then (part_class (-1), t - 1 - high)
+  else
+    let b = max b (t - 16) in
+    (part_class b, t - 1 - b)
+
+let part_of_levels ?glass:(g = false) levels =
+  if g then glass_part_of_levels plain_part_of_levels levels
+  else plain_part_of_levels levels
+
+let part_extent ~cls ~bucket =
+  let cls = without_glass cls in
+  match slope_piece cls with
+  | Some piece ->
+      let level =
+        (bucket land 15) + 1
+        + if String.ends_with ~suffix:"_high" cls then high else 0
+      in
+      let base = heights.(level - 1) and top = heights.(min last level) in
+      let from, upto = pieces.(piece) in
+      Some (base +. (from *. (top -. base)), base +. (upto *. (top -. base)))
+  | None ->
+      if String.starts_with ~prefix:"building_part" cls then
+        List.find_opt (fun i -> String.equal cls (part_class i)) part_codes
+        |> Option.map (fun i ->
+            let bucket = bucket land 15 in
+            if i < 0 then (0., heights.(min last (high + 1 + bucket)))
+            else (heights.(i), heights.(min last (i + 1 + bucket))))
+      else None
+
+let flat_class c =
+  if has_parts c then String.sub c 0 (String.length c - String.length suffix)
+  else if
+    String.starts_with ~prefix:"building_part" c
+    || Option.is_some (slope_piece c)
+  then "building"
+  else c

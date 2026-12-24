@@ -22,6 +22,17 @@ val max_lon : int E.t
 val max_lat : int E.t
 val hilbert : int E.t
 
+val set_feature :
+  Record.t ->
+  cls:int ->
+  bucket:int ->
+  osm_type:string ->
+  osm_id:int ->
+  int array ->
+  int array ->
+  int array ->
+  unit
+
 val pitches : Build.tables -> Q.t
 (** One feature per pitch ([leisure=pitch]) whose [sport] is known, whose
     outline is close to a rectangle and whose size suits the sport: nothing is

@@ -3617,6 +3617,7 @@ let check_map ?(v3 = false) name db ~tables ~dir =
         Chunk_build.jump_margin ~format_v3:v3 ~index:k Tiers.defaults.(k)
       in
       let last_key = ref min_int and box = ref None in
+      let roofs = Hashtbl.create 16 in
       Q.scan table
       |> Q.iter_rows (fun r ->
           let open Tiers.Feature in
@@ -3627,7 +3628,20 @@ let check_map ?(v3 = false) name db ~tables ~dir =
             key
             <> Tiers.box_key (Row.get r min_lon) (Row.get r min_lat)
                  (Row.get r max_lon) (Row.get r max_lat)
-          then incr bad_key;
+          then begin
+            (* The pieces of a roof are all at its place (Building_parts.place). *)
+            let id = (Row.get r osm_type, Row.get r osm_id) in
+            if
+              not
+                (List.mem
+                   (Style.name (Row.get r cls))
+                   Building_height.part_classes)
+            then incr bad_key
+            else
+              match Hashtbl.find_opt roofs id with
+              | None -> Hashtbl.add roofs id key
+              | Some k -> if k <> key then incr bad_key
+          end;
           let xs =
             List.map
               (fun x -> if v3 then float x else Map_pack.x_of_lon m.frame x)

@@ -352,8 +352,8 @@ These are the shadows of the flat buildings.
 From zoom 15.5 the buildings are drawn with their height (`Extrude`), over the map and the
 trees and under the names and the routes, fully from zoom 16.2. *3D buildings* in the
 Layers menu goes back to flat ones; the choice is kept (`tall=0` in the URL is the same).
-Nothing is added to the map files: the vertex shaders read the points of the fills, and
-the height is that of the shadows above, one of seven or else by class.
+The vertex shaders read the points of the fills, and the height is that of the shadows
+above, one of seven or else by class; only the parts below are added to the map files.
 
 - **Perspective**: the map is seen from above its centre, so a roof moves away from the
   centre and nothing outside the view leans into it. Beyond zoom 18 the roofs lean no
@@ -368,11 +368,43 @@ the height is that of the shadows above, one of seven or else by class.
   together in a target of half the resolution (maximum blending), composited once.
   Shadows do not fall on roofs or walls.
 
-`tall=LETTERS` keeps only some parts, to time them: `a` ambient occlusion, `c` cast
+- **Flicker**: of two walls at the same place, a tower on the front of its building, the
+  higher one is drawn in front, and recesses of a few pixels share one shade.
+
+`tall=LETTERS` keeps only some of this, to time it: `a` ambient occlusion, `c` cast
 shadows, `r` sunlit rims of the roofs, `e` their edges. On an Android phone (1079x1922, a dense
 street of Paris at zoom 16.5, median of three runs; roofs then slightly translucent), the
 GPU takes 6.5 ms per frame with flat buildings, 8.8 with `tall=ac` and 10.0 with all of
 it, at 60 frames per second; the 95th percentile with all of it is about 15 ms.
+
+### Parts of buildings, roofs, glass
+
+`Building_parts` reads the parts (`building:part`) when the map is built, for the last
+tier. A building at least 75% covered by its parts, or tagged `building:part=no`, is
+drawn by them: its class becomes `building_with_parts` (or `_major`, `_light`), which is
+only drawn flat, and the parts are only drawn with their height. The others keep both. A
+part without height takes that of its building.
+
+- **Heights** (`Building_height`): 24 levels, up to 330 m. The class of a part gives its base and
+  the bucket its top, so the format of the maps is the same. Above 60 m the heights
+  are drawn at 40%, or the Eiffel Tower would cover its gardens.
+- **Roofs**: `roof:shape` `pyramidal`, `cone`, `dome`, `onion` and, with a
+  `roof:direction`, `skillion`, of the parts and of the whole buildings, when their outline
+  is a single ring. They are cut by level into faces (`building_slope_*`), whose first edge is the low
+  one: the viewer finds the height of the other corners from their distance to that edge
+  when it loads the chunk (`Slopes`), and lights them by their slope. All the pieces of a
+  roof are at one place in the map (`Building_parts.place`), for the light only blends
+  within a chunk. Faces turned
+  about the same way are lit as a round surface, and an outline that is a circle gets up to
+  48 sides. The other shapes, gabled and hipped roofs among them, are flat.
+- **Glass**: `building:material` or `building:facade:material` `glass` or `mirror`,
+  and `roof:material` for the roofs that are not flat. The other materials are too rarely
+  mapped: they would make spots.
+
+On the same phone and street (median of three runs, 80 frames), a frame takes 10.3 ms of GPU with the parts
+and 9.8 without (95th percentiles 15.5 and 12.7), at 60 frames per second. The map of
+Île-de-France is less than 1% larger. **Publish the application before such
+maps**: an older one draws the parts as flat buildings over the others.
 
 ## Crossings, pitches, forests
 

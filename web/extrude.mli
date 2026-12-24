@@ -17,6 +17,11 @@ val metres : cls:string -> level:int -> float
 (** The height drawn, from the level of {!Map_format.Building_height}, else
     likely for the class. *)
 
+val extent : cls:string -> bucket:int -> (float * float) option
+(** The heights drawn of the foot and of the roof of a building or a part
+    ({!Map_format.Building_height.part}); [None] for a building drawn by its
+    parts. *)
+
 val lift :
   metres:float -> px_per_metre:float -> dpr:float -> zoom:float -> float
 (** Of a roof: the part of the distance from the ground to the eye. *)
@@ -30,6 +35,8 @@ type part =
   | Roofs
   | Walls
   | Edges
+  | Slopes  (** The roofs that are not flat ({!Slopes}). *)
+  | Slope_walls
 
 val program : t -> part -> WebGL.program Js.t
 val use : t -> part -> cam:Camera.t -> ppu:float -> w:float -> h:float -> unit
@@ -48,8 +55,17 @@ val set_chunk :
 val draw_outlines : t -> part -> first:int -> count:int -> unit
 (** The walls or edges along these points. *)
 
-val set_walls : t -> dark:bool -> metres:float -> unit
-(** Their shades, darker with the height. *)
+val corners_texture : Gl.ctx -> width:int -> Bytes.t -> WebGL.texture Js.t
+(** Of {!Slopes.corners}, as wide as those of points. *)
+
+val set_corners : t -> part -> texture:WebGL.texture Js.t -> shift:int -> unit
+(** For the last two parts: the corner of the point [i] is at [i + shift]. *)
+
+val set_slope : t -> Camera.t -> dark:bool -> base:float -> unit
+(** For {!Slopes}: the light, and the lift of their low edge. *)
+
+val set_walls : t -> part -> dark:bool -> base:float -> metres:float -> unit
+(** Their shades, darker with the height; the lift of their foot. *)
 
 val shadow_px : metres:float -> px_per_metre:float -> dpr:float -> float
 (** The length of a shadow, device pixels. *)

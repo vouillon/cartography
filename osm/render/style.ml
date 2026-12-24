@@ -524,6 +524,32 @@ let tree_row =
     (hex 0x7cb86a)
     (metres 2.5 ~min_px:2. ~max_px:5.)
 
+(* Made by {!Building_parts}: of the buildings drawn by their parts, the layers of their
+   class; of the parts, those the client raises from zoom 15.5. No tags select them but
+   the first one of the parts. *)
+let building_parts buildings =
+  let buildings =
+    List.map
+      (fun (_, (c : style_class)) ->
+        (any [], { c with name = Map_format.Building_height.with_parts c.name }))
+      buildings
+  and parts =
+    List.map
+      (fun name ->
+        area name
+          (if String.equal name "building_part" then
+             above_ground_building (has "building:part")
+           else any [])
+          [
+            fill ~min_zoom:15.5 ~z:40 (hex 0xd9d0c9);
+            (* Not drawn: for the ends of their rings, that the walls need. *)
+            stroke ~pass:Outline ~min_zoom:16. ~fade:16.5 ~z:41 (hex 0xb9a99c)
+              (pixels 1.);
+          ])
+      Map_format.Building_height.part_classes
+  in
+  Array.of_list (buildings @ parts)
+
 let class_defs =
   [|
     (* Areas, most specific first. *)
@@ -1354,6 +1380,14 @@ let class_defs =
                (metres 6.5 ~min_px:0.8 ~max_px:17.);
            ];
        |]
+  |> fun defs ->
+  Array.append defs
+    (building_parts
+       (List.filter
+          (fun (_, (c : style_class)) ->
+            List.exists (String.equal c.name)
+              [ "building"; "building_major"; "building_light" ])
+          (Array.to_list defs)))
 
 let classes = Array.map snd class_defs
 
@@ -1831,11 +1865,11 @@ let build_area_classifier kc vc =
         if cls < !cls_admin_min then cls_admin_min := cls
     | All
         [
-          Has "building";
+          Has (("building" | "building:part") as k);
           Not (Is ("location", [ "underground" ]));
           Not (Int_tag ("layer", _, -1));
         ] ->
-        register cls (Has "building")
+        register cls (Has k)
     | All
         [
           Is ("building", vs);
@@ -2168,7 +2202,9 @@ let is_building =
       (fun c ->
         match c.name with
         | "building" | "building_major" | "building_light" -> true
-        | _ -> false)
+        | n ->
+            Building_height.has_parts n
+            || List.exists (String.equal n) Building_height.part_classes)
       classes
   in
   fun c -> c >= 0 && t.(c)

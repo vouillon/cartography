@@ -1,0 +1,406 @@
+(* The parts of the buildings (Building_height, Building_parts): their classes, which
+   buildings they replace and the steps of their roofs, on synthetic tables. *)
+
+open Engine
+module F = Osm_geometry.Feature_tables
+module B = Osm_render.Building_parts
+module M = Osm_render.Markings
+module Style = Osm_render.Style
+module H = Map_format.Building_height
+
+let failures = ref 0
+
+let check name ok detail =
+  if ok then Printf.printf "ok   %s\n" name
+  else begin
+    incr failures;
+    Printf.printf "FAIL %s %s\n" name detail
+  end
+
+let extent (cls, bucket) = H.part_extent ~cls ~bucket
+let last = Array.length H.heights - 1
+
+let test_levels () =
+  let all =
+    List.concat_map
+      (fun t -> List.init t (fun b -> (b, t)))
+      (List.init last (fun i -> i + 1))
+  in
+  check "levels: a class and a bucket that give them back"
+    (List.for_all
+       (fun (b, t) ->
+         let cls, bucket = H.part_of_levels (b, t) in
+         bucket >= 0 && bucket < H.buckets
+         && List.mem cls H.part_classes
+         &&
+         match extent (cls, bucket) with
+         | Some (base, top) ->
+             top = H.heights.(t)
+             (* 16 levels at most: from higher. *)
+             &&
+             if t - b <= 16 || b = 0 then
+               base = H.heights.(b) || (t > 16 && b = 0)
+             else base > H.heights.(b)
+         | None -> false)
+       all)
+    "";
+  check "levels: from the ground to the highest"
+    (List.for_all
+       (fun t ->
+         match extent (H.part_of_levels (0, t)) with
+         | Some (base, top) -> base = 0. && top = H.heights.(t)
+         | None -> false)
+       (List.init last (fun i -> i + 1)))
+    "";
+  check "levels: never flat, nor upside down"
+    (List.for_all
+       (fun (base, top) ->
+         let b, t = H.part_levels ~base ~top in
+         b >= 0 && b < t && t <= last)
+       [
+         (0., 0.5);
+         (57.63, 60.63);
+         (115.7, 120.);
+         (300., 330.);
+         (400., 500.);
+         (20., 10.);
+       ])
+    "";
+  check "glass: as the others, from the same level or the one under it"
+    (List.for_all
+       (fun (b, t) ->
+         let cls, bucket = H.part_of_levels ~glass:true (b, t) in
+         H.is_glass cls && bucket >= 0 && bucket < H.buckets
+         && List.mem cls H.part_classes
+         &&
+         match (extent (cls, bucket), extent (H.part_of_levels (b, t))) with
+         | Some (base, top), Some (base', top') ->
+             top = top'
+             && (t - b >= 15 || base = base' || base = H.heights.(b - 1))
+         | _ -> false)
+       all)
+    "";
+  check "slopes: their pieces are one level high together"
+    (List.for_all
+       (fun level ->
+         let extent piece = extent (H.slope ~piece ~level) in
+         let lo = H.heights.(level - 1) and hi = H.heights.(level) in
+         extent H.filling = Some (lo, hi)
+         && List.for_all
+              (fun n ->
+                let l =
+                  List.init n (fun i -> Option.get (extent (H.piece ~n i)))
+                in
+                fst (List.hd l) = lo
+                && snd (List.nth l (n - 1)) = hi
+                && List.for_all2
+                     (fun (_, top) (base, _) -> top = base)
+                     (List.filteri (fun i _ -> i < n - 1) l)
+                     (List.tl l))
+              [ 1; 2; 4 ]
+         && List.for_all
+              (fun piece ->
+                let cls, bucket = H.slope ~piece ~level in
+                bucket < H.buckets
+                && List.mem cls H.part_classes
+                && List.mem (H.glass cls) H.part_classes
+                && H.slope_piece cls = Some piece)
+              (List.init (H.filling + 1) Fun.id))
+       (List.init last (fun i -> i + 1)))
+    "";
+  check "classes: in the style, of the colours of the buildings"
+    (List.for_all
+       (fun c -> Style.index c >= 0 && H.flat_class c = "building")
+       H.part_classes
+    && List.for_all
+         (fun c ->
+           let p = H.with_parts c in
+           Style.index p >= 0 && H.has_parts p && H.flat_class p = c)
+         [ "building"; "building_major"; "building_light" ]
+    && H.flat_class "wood" = "wood"
+    && H.part_extent ~cls:"building" ~bucket:3 = None)
+    ""
+
+(* ---- Tables ---- *)
+
+(* In about 10 cm, near Paris. *)
+let x0 = 23_000_000
+let y0 = 488_000_000
+let box x y w h = [ (x, y); (x + w, y); (x + w, y + h); (x, y + h) ]
+
+let polygons l =
+  let module P = F.Polygons in
+  let col d f = Table.values d (List.map f l) in
+  let xs (_, _, p) = List.map (fun (x, _) -> x0 + (10 * x)) p
+  and ys (_, _, p) = List.map (fun (_, y) -> y0 + (10 * y)) p in
+  let tags (_, t, _) = List.sort compare t in
+  let least = List.fold_left min max_int
+  and most = List.fold_left max min_int in
+  Table.build P.def
+    [
+      col P.osm_type (fun _ -> "way");
+      col P.osm_id (fun (id, _, _) -> id);
+      col P.lons xs;
+      col P.lats ys;
+      col P.complete (fun _ -> true);
+      col P.diagnostics (fun _ -> "");
+      col P.rings (fun w -> [ 0; List.length (xs w) ]);
+      col P.polygons (fun _ -> [ 0; 1 ]);
+      col P.tag_keys (fun w -> List.map fst (tags w));
+      col P.tag_values (fun w -> List.map snd (tags w));
+      col P.min_lon (fun w -> least (xs w));
+      col P.min_lat (fun w -> least (ys w));
+      col P.max_lon (fun w -> most (xs w));
+      col P.max_lat (fun w -> most (ys w));
+      col P.hilbert (fun _ -> 0);
+    ]
+
+let features =
+  let b l = ("building", "yes") :: l and p l = ("building:part", "yes") :: l in
+  [
+    (* By its two parts, one over a passage. *)
+    (1, b [ ("height", "30") ], box 0 0 1000 1000);
+    (2, p [ ("height", "60") ], box 0 0 500 1000);
+    (3, p [ ("height", "30"); ("min_height", "9") ], box 500 0 500 1000);
+    (* Itself: its part covers a quarter of it, and takes its height. *)
+    (4, b [ ("height", "15") ], box 3000 0 1000 1000);
+    (5, p [], box 3000 0 500 500);
+    (* Said to be all in its parts. *)
+    (6, ("building:part", "no") :: b [ ("height", "300") ], box 6000 0 1000 1000);
+    (7, p [ ("building:levels", "2") ], box 6400 400 300 300);
+    (* Alone. *)
+    (8, b [], box 9000 0 1000 1000);
+    (* Up to the north from the ground, 30 m. *)
+    ( 9,
+      p
+        [
+          ("height", "30");
+          ("roof:height", "30");
+          ("roof:shape", "skillion");
+          ("roof:direction", "180");
+        ],
+      box 12000 0 1000 1000 );
+    (* A spire over a tower. *)
+    ( 10,
+      p [ ("height", "60"); ("roof:height", "30"); ("roof:shape", "pyramidal") ],
+      box 15000 0 1000 1000 );
+    (* An arch, up to the north over it: 10 m wide legs. *)
+    ( 12,
+      p
+        [
+          ("height", "30");
+          ("roof:height", "30");
+          ("roof:shape", "skillion");
+          ("roof:direction", "180");
+        ],
+      [
+        (21000, 0);
+        (21100, 0);
+        (21100, 700);
+        (21900, 700);
+        (21900, 0);
+        (22000, 0);
+        (22000, 1000);
+        (21000, 1000);
+      ] );
+    (* A whole building of glass, a pyramid; one under the ground. *)
+    ( 13,
+      b
+        [
+          ("height", "21.65");
+          ("roof:height", "21.65");
+          ("roof:shape", "pyramidal");
+          ("building:material", "glass");
+        ],
+      box 24000 0 350 350 );
+    ( 14,
+      b [ ("building:material", "glass"); ("location", "underground") ],
+      box 27000 0 350 350 );
+    (* Low roofs stay flat. *)
+    ( 11,
+      p [ ("height", "9"); ("roof:height", "1"); ("roof:shape", "pyramidal") ],
+      box 18000 0 1000 1000 );
+  ]
+
+let tables : Osm_render.Build.tables =
+  let none = polygons [] in
+  {
+    points = none;
+    lines = none;
+    polygons = polygons features;
+    coastlines = none;
+    sea = none;
+  }
+
+(* By feature: the class and the bucket it gets. *)
+let classes parts =
+  let got = Hashtbl.create 16 in
+  let given =
+    E.func "given" Type.int
+      [ (Type.int, F.Polygons.osm_id) ]
+      (fun id ->
+        let _, tags, _ = List.find (fun (i, _, _) -> i = id) features in
+        Style.index
+          (if List.mem_assoc "building" tags then "building"
+           else "building_part"))
+  in
+  let id = E.as_ "id" F.Polygons.osm_id
+  and cls = E.as_ "cls" (B.cls parts given)
+  and bucket = E.as_ "bucket" (B.bucket parts (E.int 5)) in
+  Q.scan tables.polygons
+  |> Q.select [ id; cls; bucket ]
+  |> Q.iter_batches (fun b ->
+      let get c i = Slice.get (Batch.column b c) i in
+      let id = E.col ~ty:Type.int "id"
+      and cls = E.col ~ty:Type.int "cls"
+      and bucket = E.col ~ty:Type.int "bucket" in
+      for i = 0 to Batch.length b - 1 do
+        Hashtbl.replace got (get id i) (Style.name (get cls i), get bucket i)
+      done);
+  got
+
+(* The steps of the roofs: the feature, the class, the bucket, the ring in metres of the
+   feature's units (10 cm east at the equator). *)
+let steps parts =
+  let got = ref [] in
+  B.steps tables parts
+  |> Q.iter_batches (fun b ->
+      let get c i = Slice.get (Batch.column b c) i in
+      for i = 0 to Batch.length b - 1 do
+        let ring =
+          List.combine
+            (List.map (fun x -> float (x - x0) /. 10.) (get M.lons i))
+            (List.map (fun y -> float (y - y0) /. 10.) (get M.lats i))
+        in
+        got :=
+          (get M.osm_id i, Style.name (get M.cls i), get M.bucket i, ring)
+          :: !got
+      done);
+  List.rev !got
+
+let test_matching () =
+  let parts = B.find tables in
+  let cls = classes parts in
+  let is id want =
+    let name, bucket = Hashtbl.find cls id in
+    let show = function
+      | None -> "none"
+      | Some (a, b) -> Printf.sprintf "%g-%g" a b
+    in
+    let got =
+      if List.mem name H.part_classes then extent (name, bucket) else None
+    in
+    check
+      (Printf.sprintf "matching: feature %d" id)
+      (match want with
+      | `Building -> name = "building" && bucket = 5
+      | `By_parts -> name = "building_with_parts"
+      | `Part e -> got = Some e
+      | `Hidden -> name = H.hidden_part)
+      (name ^ " " ^ show got)
+  in
+  is 1 `By_parts;
+  is 2 (`Part (0., 60.));
+  is 3 (`Part (9., 30.));
+  is 4 `Building;
+  is 5 (`Part (0., 15.));
+  is 6 `By_parts;
+  is 7 (`Part (0., 6.));
+  is 8 `Building;
+  is 9 `Hidden;
+  is 10 (`Part (0., 30.));
+  is 11 (`Part (0., 9.));
+  is 12 `Hidden;
+  is 13 `By_parts;
+  is 14 `Building
+
+let test_steps () =
+  let all = steps (B.find tables) in
+  let of_ id = List.filter (fun (i, _, _, _) -> i = id) all in
+  check "steps: only of the roofs that are not flat"
+    (List.sort_uniq compare (List.map (fun (i, _, _, _) -> i) all)
+    = [ 9; 10; 12; 13 ])
+    (String.concat ","
+       (List.map string_of_int
+          (List.sort_uniq compare (List.map (fun (i, _, _, _) -> i) all))));
+  (* The height of the corners as the viewer works them out: the roof of the feature 9
+     is that of a plane, 30 m high in 1000 units. *)
+  let plane id =
+    List.for_all
+      (fun (_, cls, bucket, ring) ->
+        match (H.slope_piece cls, extent (cls, bucket)) with
+        | Some p, Some (base, top) when p <> H.filling ->
+            let p = Array.of_list ring in
+            let (xa, ya), (xb, yb) = (p.(0), p.(1)) in
+            let l = Float.hypot (xb -. xa) (yb -. ya) in
+            let h (x, y) =
+              ((-.(yb -. ya) *. (x -. xa)) +. ((xb -. xa) *. (y -. ya))) /. l
+            in
+            let high = Array.fold_left (fun m q -> Float.max m (h q)) 0. p in
+            Array.for_all
+              (fun ((_, y) as q) ->
+                let z = base +. (h q /. high *. (top -. base)) in
+                Float.abs (z -. (30. *. y /. 1000.)) < 0.02)
+              p
+        | Some _, Some _ -> true
+        | _ -> false)
+      (of_ id)
+  in
+  check "steps: a slope is a plane" (plane 9) "";
+  check "steps: so is that of an arch, and nothing is over its gap"
+    (plane 12
+    && List.for_all
+         (fun (_, _, _, ring) ->
+           let y = List.map snd ring and x = List.map fst ring in
+           List.exists (fun y -> y > 699.) y
+           || List.for_all (fun x -> x < 21100.5) x
+           || List.for_all (fun x -> x > 21899.5) x)
+         (of_ 12))
+    "";
+  let faces =
+    List.filter (fun (_, cls, _, _) -> H.slope_piece cls <> None) (of_ 13)
+  in
+  (* In the map: a roof after the other, each at one place, in the order they are made. *)
+  let placed = ref [] in
+  let module T = Osm_render.Tiers in
+  T.roofs tables (B.find tables) T.defaults.(Array.length T.defaults - 1)
+  |> Q.iter_batches (fun b ->
+      let get c i = Slice.get (Batch.column b c) i in
+      for i = 0 to Batch.length b - 1 do
+        placed :=
+          ( get T.Feature.osm_id i,
+            get T.Feature.hilbert i,
+            Style.name (get T.Feature.cls i) )
+          :: !placed
+      done);
+  let placed = List.rev !placed in
+  check "steps: those of a roof all at one place, in order"
+    (List.length placed = List.length all
+    && List.length
+         (List.sort_uniq compare (List.map (fun (i, h, _) -> (i, h)) placed))
+       = 4
+    && List.for_all
+         (fun id ->
+           List.filter_map
+             (fun (i, _, c) -> if i = id then Some c else None)
+             placed
+           = List.map (fun (_, c, _, _) -> c) (of_ id))
+         [ 9; 10; 12; 13 ])
+    "";
+  check "steps: a pyramid of glass on its four sides"
+    (faces <> []
+    && List.length faces mod 4 = 0
+    && List.for_all (fun (_, cls, _, _) -> H.is_glass cls) (of_ 13)
+    && List.exists
+         (fun (_, _, _, ring) -> List.length (List.sort_uniq compare ring) = 3)
+         faces)
+    (string_of_int (List.length faces))
+
+let () =
+  test_levels ();
+  test_matching ();
+  test_steps ();
+  if !failures > 0 then begin
+    Printf.printf "%d failures\n" !failures;
+    exit 1
+  end

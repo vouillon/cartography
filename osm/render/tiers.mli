@@ -494,6 +494,9 @@ val materialize_coarse_polygons :
     of re-decoding all detail-only buildings on every tier. Returns [None] when
     there are fewer than two tiers or the polygon table is small. *)
 
+val roofs : Build.tables -> Building_parts.t -> tier -> Q.t
+(** Only the pieces of the roofs, as {!query} gives them. *)
+
 val query :
   ?shared_routes:bool ->
   ?coarse_polygons:Table.t ->
