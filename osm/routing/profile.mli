@@ -14,8 +14,8 @@
       [military], [delivery]) closes the way, a known permission ([yes],
       [permissive], [designated], [destination], [customers], [official],
       [permit]) opens it, other values are skipped. Default: open.
-    - Speed: whole km/h, the speed driven between the stops ({!Delay} has the
-      stops); the sources of the values are in [profile.ml]. Speed limits:
+    - Speed: in tenths of km/h, the speed driven between the stops ({!Delay} has
+      the stops); the sources of the values are in [profile.ml]. Speed limits:
       [maxspeed:forward] or [maxspeed:backward] in its direction, else
       [maxspeed] (["50"], ["30 mph"], ["50 km/h"], ["walk"] = 5; ["none"] and
       unparsable values ignored). Ferries: 10 km/h, whatever the other tags.
@@ -30,7 +30,7 @@
       [tracktype] and lowered according to [smoothness], but not below 4 (also
       the speed of [bicycle=dismount]), nor where a [cycleway=track] has its own
       surface. The limit caps it.
-    - Speed on foot: 5, steps 3, less on a rough [surface] or with a
+    - Speed on foot: 4.5, steps 3, less on a rough [surface] or with a
       [sac_scale]. No speed limit.
     - Direction: [oneway] = [yes]/[true]/[1] forward only, [-1]/[reverse]
       backward only, [reversible]/[alternating] closed, [no]/[false]/[0] both;
@@ -53,7 +53,7 @@ type tags = (string * string) list
 type direction = Forward | Backward
 
 type speeds = { forward : int option; backward : int option }
-(** Speeds in km/h; [None]: closed in that direction. *)
+(** Speeds in tenths of km/h; [None]: closed in that direction. *)
 
 type t = {
   name : string;
@@ -91,7 +91,7 @@ val routable : tags -> bool
 val parse_maxspeed : string -> int option
 (** km/h, between 1 and 300. *)
 
-val time_ds : length_dm:int -> speed_kmh:int -> int
+val time_ds : length_dm:int -> speed:int -> int
 (** Travel time in deciseconds, rounded to nearest. *)
 
 val find : tags -> string -> string option

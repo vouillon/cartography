@@ -33,7 +33,7 @@ let in_memory ~path:_ def q = Q.to_table ~def q
 
 let dir_name = function Profile.Forward -> "fwd" | Profile.Backward -> "bwd"
 let time_name (p : Profile.t) d = p.name ^ "_" ^ dir_name d ^ "_time"
-let speed_name (p : Profile.t) d = p.name ^ "_" ^ dir_name d ^ "_kmh"
+let speed_name (p : Profile.t) d = p.name ^ "_" ^ dir_name d ^ "_speed"
 
 module Int_tbl = Hashtbl.Make (Int)
 
@@ -41,8 +41,8 @@ module Way_speeds = struct
   let def = Table.define "way_speeds"
 
   let mk_cols (p : Profile.t) =
-    ( Table.int def (p.name ^ "_" ^ dir_name Profile.Forward ^ "_kmh"),
-      Table.int def (p.name ^ "_" ^ dir_name Profile.Backward ^ "_kmh") )
+    ( Table.int def (p.name ^ "_" ^ dir_name Profile.Forward ^ "_speed"),
+      Table.int def (p.name ^ "_" ^ dir_name Profile.Backward ^ "_speed") )
 
   let car = mk_cols Profile.car
   let bicycle = mk_cols Profile.bicycle
@@ -920,7 +920,7 @@ let with_slopes ~(heights : heights) ~inside q =
                  if not (Slice.Int.is_null time row) then
                    Record.set_int o out
                      (Slope.time_ds pace ~backward
-                        ~speed_kmh:(Slice.Int.get speed row)
+                        ~speed:(Slice.Int.get speed row)
                         ~time:(Slice.Int.get time row) pieces))
                columns
            end;
@@ -998,7 +998,7 @@ let edges_of_raw ?heights ~ways ~vertices raw_edges =
           (Type.int, delay p d);
         ]
         (fun length speed delay ->
-          Profile.time_ds ~length_dm:length ~speed_kmh:speed + delay)
+          Profile.time_ds ~length_dm:length ~speed + delay)
     in
     E.(if_ blocked ~then_:(null Type.int) ~else_:time) |> as_ (time_name p d)
   in

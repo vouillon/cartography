@@ -43,7 +43,7 @@ val of_pbf : ?height:(lon:int -> lat:int -> float) -> string -> graph
 
 val profile_speeds : (string * string) list -> (int option * int option) array
 (** Per profile (car, bicycle, foot): the way's (forward, backward) speeds in
-    km/h, for unit tests. *)
+    tenths of km/h, for unit tests. *)
 
 val way_stress : signed:bool -> (string * string) list -> forward:bool -> int
 (** What cyclists would give not to ride there, in percent of the time. *)

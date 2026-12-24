@@ -669,12 +669,10 @@ let delay_tests () =
         at 6 200. ~y:100. [];
       ]
     in
-    let delays index speed_kmh =
+    let delays index speed =
       List.filter_map
         (fun ((w, s, t, length_dm, times, _) : edge) ->
-          let less =
-            Option.map (( + ) (-Profile.time_ds ~length_dm ~speed_kmh))
-          in
+          let less = Option.map (( + ) (-Profile.time_ds ~length_dm ~speed)) in
           let f, b = List.nth times index in
           let d = (less f, less b) in
           match d with
@@ -682,7 +680,7 @@ let delay_tests () =
           | _ -> Some ((w, s, t), d))
         (extract_elements ~nodes ~ways ()).edges
     in
-    if delays 2 5 <> expected || delays 3 18 <> expected then
+    if delays 2 45 <> expected || delays 3 180 <> expected then
       failwith (name ^ ": unexpected delays to cross")
   in
   let residential = [ ("highway", "residential") ]
@@ -1219,13 +1217,13 @@ let near ?(within = 1e-6) a b = Float.abs (a -. b) <= within
 
 let slope_model_tests () =
   let steps = List.init 81 (fun i -> float (i - 40) /. 100.) in
-  let kmh pace speed_kmh slope = 3.6 /. pace ~speed_kmh slope in
-  let foot = kmh Slope.foot_pace and bicycle = kmh Slope.bicycle_pace in
+  let foot v slope =
+    3.6 /. Slope.foot_pace ~speed:(Float.to_int (10. *. v)) slope
+  and bicycle v slope = 3.6 /. Slope.bicycle_pace ~speed:(10 * v) slope in
   let speeds = List.init 18 (fun i -> i + 1) in
   List.iter
     (fun v ->
       expect "flat by bicycle" (near (bicycle v 0.) (float v));
-      if v <= 5 then expect "flat on foot" (near (foot v 0.) (float v));
       List.iter
         (fun s ->
           let b = bicycle v s in
@@ -1242,11 +1240,16 @@ let slope_model_tests () =
           end
           else
             expect "no more than half faster down"
-              (b <= (1.5 *. float v) +. 1e-9);
-          (* The slopes only make slow walkers slower. *)
-          if v < 5 then expect "steep path" (foot v s <= float v +. 1e-9))
+              (b <= (1.5 *. float v) +. 1e-9))
         steps)
     speeds;
+  List.iter
+    (fun v ->
+      expect "flat on foot" (near (foot v 0.) v);
+      (* The slopes only make slow walkers slower. *)
+      if v < 4.5 then
+        List.iter (fun s -> expect "steep path" (foot v s <= v +. 1e-9)) steps)
+    [ 1.; 2.; 3.; 4.; 4.5; 10. ];
   let about name x y = expect name (near ~within:(0.02 *. y) x y) in
   (* The values of the comments, and of web/README.md. *)
   about "10% up on foot" (Slope.foot_factor 0.1) 1.40;
@@ -1259,12 +1262,12 @@ let slope_model_tests () =
   about "10% down on a track" (bicycle 10 (-0.1)) 11.7;
   (* Times: what they add, and their bounds. *)
   let time pieces ?(backward = false) time =
-    Slope.time_ds Slope.foot_pace ~backward ~speed_kmh:5 ~time pieces
+    Slope.time_ds Slope.foot_pace ~backward ~speed:45 ~time pieces
   in
   let climb = [ { Slope.metres = 100.; slope = 0.1 } ] in
-  expect "flat: as given" (time [] 720 = 720 && time [] 0 = 0);
-  expect "delays stay" (time climb 770 - time climb 720 = 50);
-  expect "up is longer" (time climb 720 > time ~backward:true climb 720);
+  expect "flat: as given" (time [] 800 = 800 && time [] 0 = 0);
+  expect "delays stay" (time climb 850 - time climb 800 = 50);
+  expect "up is longer" (time climb 800 > time ~backward:true climb 800);
   expect "never zero" (time [ { Slope.metres = 0.2; slope = -0.05 } ] 1 = 1)
 
 (* East along the equator: [metres] to 1e-7 degree. *)

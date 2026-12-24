@@ -132,32 +132,33 @@ let speed_table = function
         ("ferry", 10);
       ]
   | Foot ->
+      (* In tenths of km/h. *)
       [
-        ("trunk", 5);
-        ("trunk_link", 5);
-        ("primary", 5);
-        ("primary_link", 5);
-        ("secondary", 5);
-        ("secondary_link", 5);
-        ("tertiary", 5);
-        ("tertiary_link", 5);
-        ("unclassified", 5);
-        ("residential", 5);
-        ("road", 5);
-        ("living_street", 5);
-        ("service", 5);
-        ("track", 5);
-        ("path", 5);
-        ("cycleway", 5);
-        ("footway", 5);
-        ("pedestrian", 5);
-        ("bridleway", 5);
-        ("steps", 3);
-        ("ferry", 10);
+        ("trunk", 45);
+        ("trunk_link", 45);
+        ("primary", 45);
+        ("primary_link", 45);
+        ("secondary", 45);
+        ("secondary_link", 45);
+        ("tertiary", 45);
+        ("tertiary_link", 45);
+        ("unclassified", 45);
+        ("residential", 45);
+        ("road", 45);
+        ("living_street", 45);
+        ("service", 45);
+        ("track", 45);
+        ("path", 45);
+        ("cycleway", 45);
+        ("footway", 45);
+        ("pedestrian", 45);
+        ("bridleway", 45);
+        ("steps", 30);
+        ("ferry", 100);
       ]
 
-(* Greatest speed by value of a key: (key, value, car, bicycle, foot), 0 for no
-   effect. *)
+(* Greatest speed by value of a key: (key, value, car, bicycle, foot in
+   tenths), 0 for no effect. *)
 let slow_values =
   [
     ("surface", "cement", 80, 0, 0);
@@ -174,11 +175,11 @@ let slow_values =
     ("surface", "woodchips", 0, 14, 0);
     ("surface", "sett", 40, 12, 0);
     ("surface", "grass_paver", 40, 8, 0);
-    ("surface", "gravel", 40, 12, 4);
+    ("surface", "gravel", 40, 12, 40);
     ("surface", "unpaved", 40, 12, 0);
     ("surface", "ground", 40, 10, 0);
     ("surface", "dirt", 40, 10, 0);
-    ("surface", "pebblestone", 40, 14, 4);
+    ("surface", "pebblestone", 40, 14, 40);
     ("surface", "tartan", 40, 0, 0);
     ("surface", "cobblestone", 30, 8, 0);
     ("surface", "unhewn_cobblestone", 30, 10, 0);
@@ -188,8 +189,8 @@ let slow_values =
     ("surface", "stone", 20, 8, 0);
     ("surface", "rock", 20, 8, 0);
     ("surface", "rocky", 20, 0, 0);
-    ("surface", "sand", 20, 4, 3);
-    ("surface", "mud", 10, 4, 3);
+    ("surface", "sand", 20, 4, 30);
+    ("surface", "mud", 10, 4, 30);
     ("smoothness", "intermediate", 80, 0, 0);
     ("smoothness", "bad", 40, 0, 0);
     ("smoothness", "very_bad", 20, 0, 0);
@@ -201,11 +202,11 @@ let slow_values =
     ("tracktype", "grade3", 30, 12, 0);
     ("tracktype", "grade4", 25, 10, 0);
     ("tracktype", "grade5", 20, 4, 0);
-    ("sac_scale", "mountain_hiking", 0, 0, 4);
-    ("sac_scale", "demanding_mountain_hiking", 0, 0, 3);
-    ("sac_scale", "alpine_hiking", 0, 0, 2);
-    ("sac_scale", "demanding_alpine_hiking", 0, 0, 1);
-    ("sac_scale", "difficult_alpine_hiking", 0, 0, 1);
+    ("sac_scale", "mountain_hiking", 0, 0, 40);
+    ("sac_scale", "demanding_mountain_hiking", 0, 0, 30);
+    ("sac_scale", "alpine_hiking", 0, 0, 20);
+    ("sac_scale", "demanding_alpine_hiking", 0, 0, 10);
+    ("sac_scale", "difficult_alpine_hiking", 0, 0, 10);
   ]
 
 let slowed p tags speed =
@@ -369,7 +370,7 @@ let profile_speed tags p =
   | Some _ when decision p tags = Denied -> closed
   | Some cls ->
       let speed own =
-        if cls = "ferry" then 10
+        if cls = "ferry" then 100
         else
           let limit =
             match Option.bind (tag tags own) parse_maxspeed with
@@ -377,8 +378,8 @@ let profile_speed tags p =
             | None -> Option.bind (tag tags "maxspeed") parse_maxspeed
           in
           match p with
-          | Car -> car_speed tags cls limit
-          | Bicycle -> bicycle_speed tags cls limit
+          | Car -> 10 * car_speed tags cls limit
+          | Bicycle -> 10 * bicycle_speed tags cls limit
           | Foot -> slowed Foot tags (List.assoc cls (speed_table Foot))
       in
       let f, b =
@@ -672,7 +673,8 @@ let distance_m lon1 lat1 lon2 lat2 =
   let a = (s1 *. s1) +. (cos p1 *. cos p2 *. s2 *. s2) in
   2. *. r *. asin (sqrt a)
 
-let time_ds length_dm s = ((length_dm * 36) + (5 * s)) / (10 * s)
+(* [s]: tenths of km/h. *)
+let time_ds length_dm s = ((length_dm * 360) + (5 * s)) / (10 * s)
 
 (* ---------- Slopes ---------- *)
 
@@ -781,9 +783,10 @@ let swiss_minutes_per_km slope =
 let walking slope = swiss_minutes_per_km slope /. swiss_minutes_per_km 0.
 
 (* Seconds per metre on foot. *)
-let foot_pace kmh slope =
-  let pace = 0.72 *. walking slope in
-  if kmh >= 5 then pace *. 5. /. float kmh else Float.max pace (3.6 /. float kmh)
+let foot_pace speed slope =
+  let kmh = float speed /. 10. in
+  let pace = 0.8 *. walking slope in
+  if speed >= 45 then pace *. 4.5 /. kmh else Float.max pace (3.6 /. kmh)
 
 let bicycle_speed kmh slope =
   let flat = float kmh /. 3.6 in
@@ -829,8 +832,10 @@ let bicycle_pace kmh slope =
   if x = low then at low
   else (at low *. (low +. 1. -. x)) +. (at (low +. 1.) *. (x -. low))
 
-let sloped p kmh time slopes =
-  let pace = match p with Bicycle -> bicycle_pace kmh | _ -> foot_pace kmh in
+let sloped p speed time slopes =
+  let pace =
+    match p with Bicycle -> bicycle_pace (speed / 10) | _ -> foot_pace speed
+  in
   let extra =
     List.map (fun (m, slope) -> m *. (pace slope -. pace 0.)) slopes
     |> List.fold_left ( +. ) 0.

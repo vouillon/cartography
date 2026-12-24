@@ -104,7 +104,8 @@ function compareLog(pack, entries, what) {
 
 // Samples interior points of a polyline (frame coordinates) and reads the pixels under
 // them; returns the share with the route colour, among those in the view and away from
-// the markers.
+// the markers. Those on the white chevrons of the route (on its colour mixed with white)
+// are left out, if they are no more than a fifth.
 async function routePixels(cdp, s, poly, width, height, ends) {
   const n = poly.length / 2;
   const samples = [];
@@ -119,7 +120,12 @@ async function routePixels(cdp, s, poly, width, height, ends) {
   if (keep.length === 0) return { share: 0, sampled: 0 };
   const colours = await evaluate(cdp, s, `__map.pixels(${JSON.stringify(keep)})`);
   const ok = colours.filter((c) => Math.abs(c[0] - ROUTE[0]) + Math.abs(c[1] - ROUTE[1]) + Math.abs(c[2] - ROUTE[2]) <= 30);
-  return { share: ok.length / keep.length, sampled: keep.length, colours: colours.slice(0, 3) };
+  const chevrons = colours.filter((c) => {
+    const t = (c[1] - ROUTE[1]) / (255 - ROUTE[1]);
+    return !ok.includes(c) && ROUTE.every((v, i) => Math.abs(c[i] - v - t * (255 - v)) <= 6);
+  });
+  const sampled = keep.length - (chevrons.length <= keep.length / 5 ? chevrons.length : 0);
+  return { share: ok.length / sampled, sampled, colours: colours.slice(0, 3) };
 }
 
 // ---- One page: a region with a target build ----

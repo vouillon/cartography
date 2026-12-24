@@ -11981,26 +11981,27 @@ Canary Islands:
 | foot | Pont de Bercy | Pont d'Iena (riverside) | 7.1 | 170, 170 | 86.2 | 7.2 | 114, 114 | 87.0 |
 
 **Against signposts** (`tourism=information` of Liechtenstein, in the style of the Swiss
-ones; the last is a published time). Minutes, flat, with the slopes, on the post:
+ones; the last is a published time). Minutes, flat and
+with the slopes at 5 km/h, with the slopes at 4.5 (kept, see "Walking at 4.5 km/h"), on the post:
 
-| from | to | flat | slopes | post |
-|---|---|---|---|---|
-| Triesenberg | Steinort | 12 | 18 | 30 |
-| Steinort | Triesenberg | 12 | 13 | 25 |
-| Triesenberg | Schloss Vaduz | 40 | 42 | 70 |
-| Triesenberg | Vaduz | 53 | 58 | 90 |
-| Triesenberg | Silum | 61 | 97 | 135 |
-| Triesenberg | Gaflei | 64 | 97 | 160 |
-| Steinort | Silum | 49 | 80 | 120 |
-| Steinort | Gaflei | 54 | 84 | 150 |
-| Planken | Gafadurahütte | 41 | 91 | 110 |
-| Planken | Schaan | 53 | 56 | 80 |
-| Planken | Vaduz | 80 | 89 | 110 |
-| Sareis | Pfälzerhütte | 71 | 100 | 120 |
+| from | to | flat | slopes | at 4.5 | post |
+|---|---|---|---|---|---|
+| Triesenberg | Steinort | 12 | 18 | 20 | 30 |
+| Steinort | Triesenberg | 12 | 13 | 14 | 25 |
+| Triesenberg | Schloss Vaduz | 40 | 42 | 47 | 70 |
+| Triesenberg | Vaduz | 53 | 58 | 65 | 90 |
+| Triesenberg | Silum | 61 | 97 | 108 | 135 |
+| Triesenberg | Gaflei | 64 | 97 | 108 | 160 |
+| Steinort | Silum | 49 | 80 | 89 | 120 |
+| Steinort | Gaflei | 54 | 84 | 93 | 150 |
+| Planken | Gafadurahütte | 41 | 91 | 101 | 110 |
+| Planken | Schaan | 53 | 56 | 62 | 80 |
+| Planken | Vaduz | 80 | 89 | 98 | 110 |
+| Sareis | Pfälzerhütte | 71 | 100 | 109 | 120 |
 
-All of them: 49% of the time of the posts on the flat, 69% with the slopes. The formula of
-the posts has 4.2 km/h on the flat, not 5: that is 13 points of the 31 missing. The posts may
-also follow other paths than the shortest one.
+All of them: 49% of the time of the posts on the flat, 69% with the slopes, 76% at 4.5 km/h.
+The formula of the posts has 4.2 km/h on the flat: that is 5 points of the 24 missing. The
+posts may also follow other paths than the shortest one.
 
 **The noise.** Heights every 20 m along bicycle routes, climb in metres by the deviation of
 the average around (sigma) and along the route:
@@ -12109,3 +12110,28 @@ route of 100 km, 1,982 kB instead of 1,857, through 15 cells instead of 14. The 
 and pack: 3.1 and 1.9 s in Luxembourg, 2.0 and 3.1 in Paris, 5.3 and 3.4 in the Canary
 Islands (graph with the slopes only: 2.8, 1.7 and 4.8). A query takes the same time for the
 three profiles.
+
+## Walking at 4.5 km/h (December 24, 2026)
+
+The speed on foot is 4.5 km/h on the flat instead of 5, the slopes following
+(`osm/routing/profile.mli`,
+speeds in tenths of km/h; `slope.mli`). Steps (3 km/h), ferries, gravel (4) and the difficult
+paths (`sac_scale`, 4 to 1) keep theirs. The weights of cars and of the three bicycle profiles
+are the same to the byte in the five extracts built. With the slopes, minutes:
+
+| from | to | km | at 5 | at 4.5 |
+|---|---|---|---|---|
+| Luxembourg, Gare | Luxembourg, Kirchberg | 4.5 | 62.0 | 68.8 |
+| Echternach | Berdorf | 6.1 | 83.9 | 93.1 |
+| Berdorf | Echternach | 6.1 | 73.0 | 81.1 |
+| Remich | Schengen (riverside) | 8.6 | 103.1 | 114.5 |
+| Michelau | Bourscheid | 3.4 | 56.4 | 62.6 |
+| Montparnasse | Hotel de Ville | 3.3 | 41.3 | 45.9 |
+| Pont de Bercy | Pont d'Iena | 7.2 | 87.0 | 96.7 |
+| Gare du Nord | Sacre-Coeur | 1.4 | 19.8 | 21.8 |
+| Santa Brigida | Cruz de Tejeda | 13.5 | 224.2 | 248.9 |
+| Cruz de Tejeda | Santa Brigida | 13.5 | 171.7 | 190.4 |
+| La Goleta | Roque Nublo | 1.9 | 34.7 | 38.5 |
+
+The packs grow by 0.1% (`.rchunks`: Luxembourg 11,556,771 bytes, Paris 18,293,755, Canary
+Islands 19,867,811, Liechtenstein 1,138,646).

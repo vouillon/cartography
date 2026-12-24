@@ -107,10 +107,11 @@ let pieces ~height (kind : Profile.slope) ~length_dm ~lons ~lats ~source ~target
 
 (* The minutes per kilometre of the Swiss hiking network (Schweizer Wanderwege, the time on
    its signposts; map.geo.admin.ch has the same), a polynomial of the slope in tenths,
-   valid up to 40%. Only its shape is used, as the flat has its own speed, 5 km/h rather
-   than 4.2. At 10, 20 and 30% up it takes 1.40, 2.27 and 3.42 times as long; Tobler's
-   function 1.42, 2.01 and 2.86, but it lets one climb 530 m an hour, against 440 here
-   and 300 for DIN 33466 (1.83, 3.17 and 4.50), made for long walks in mountains. *)
+   valid up to 40%. Only its shape is used, as the flat has its own speed, 4.5 km/h
+   rather than 4.2. At 10, 20 and 30% up it takes 1.40, 2.27 and 3.42 times as long;
+   Tobler's function 1.42, 2.01 and 2.86, but it lets one climb 530 m an hour, against
+   440 here and 300 for DIN 33466 (1.83, 3.17 and 4.50), made for long walks in
+   mountains. *)
 let swiss =
   [|
     14.271;
@@ -135,14 +136,15 @@ let foot_factor slope =
   let s = 10. *. slope in
   Array.fold_right (fun c acc -> (acc *. s) +. c) swiss 0. /. swiss.(0)
 
-let walk_kmh = 5
+(* 4.5 km/h: speeds are in tenths of km/h. *)
+let walk = 45
 
 (* Of steps, rough ground and paths by their sac_scale, which are slower already because
    they are steep: the slower of the two, not both. *)
-let foot_pace ~speed_kmh slope =
-  let pace = 3.6 /. float walk_kmh *. foot_factor slope in
-  if speed_kmh >= walk_kmh then pace *. float walk_kmh /. float speed_kmh
-  else Float.max pace (3.6 /. float speed_kmh)
+let foot_pace ~speed slope =
+  let pace = 36. /. float walk *. foot_factor slope in
+  if speed >= walk then pace *. float walk /. float speed
+  else Float.max pace (36. /. float speed)
 
 (* ---- By bicycle ---- *)
 
@@ -192,15 +194,16 @@ let bicycle_speed flat slope =
     let cap = cap +. (steep *. (push -. cap)) in
     Float.min cap (Float.max flat ride)
 
-(* Paces at every percent of slope, by speed on the flat. *)
+(* Paces at every percent of slope, by speed on the flat in km/h: those by bicycle are
+   whole. *)
 let bicycle_paces =
   Array.init 31 (fun kmh ->
       Array.init 81 (fun i ->
           if kmh = 0 then infinity
           else 1. /. bicycle_speed (float kmh /. 3.6) (float (i - 40) /. 100.)))
 
-let bicycle_pace ~speed_kmh slope =
-  let paces = bicycle_paces.(min 30 speed_kmh) in
+let bicycle_pace ~speed slope =
+  let paces = bicycle_paces.(min 30 (speed / 10)) in
   let x = (100. *. slope) +. 40. in
   let i = max 0 (min 79 (Float.to_int x)) in
   let q = x -. float i in
@@ -208,13 +211,13 @@ let bicycle_pace ~speed_kmh slope =
 
 (* ---- Times ---- *)
 
-let time_ds pace ~backward ~speed_kmh ~time pieces =
-  let flat = pace ~speed_kmh 0. in
+let time_ds pace ~backward ~speed ~time pieces =
+  let flat = pace ~speed 0. in
   let extra =
     List.fold_left
       (fun acc p ->
         let slope = if backward then -.p.slope else p.slope in
-        acc +. (p.metres *. (pace ~speed_kmh slope -. flat)))
+        acc +. (p.metres *. (pace ~speed slope -. flat)))
       0. pieces
   in
   (* Descents at the capped speed often give an exact half: always up, whatever the errors

@@ -3003,17 +3003,17 @@ flat. Give it to each build: the packs with and without slopes have little in co
 
 **Travel times.** The weight of an edge, in tenths of a second, is its length at the speed
 driven there plus the delays of the nodes passed. The speed (`osm/routing/profile.mli`,
-whole km/h) comes from the class of the road, a part of its speed limit for cars, its
-surface, smoothness and track type, and the difficulty of the path on foot. The delays
-(`osm/routing/delay.mli`): 12 s at traffic lights, less by bicycle where
-`red_turn:*:bicycle` allows some turns, 5 s at stop signs and level crossings, 2 s at
+whole km/h by car and by bicycle, 4.5 on foot) comes from the class of the road, a part of
+its speed limit for cars, its surface, smoothness and track type, and the difficulty of the
+path on foot. The delays (`osm/routing/delay.mli`): 12 s at traffic lights, less by bicycle
+where `red_turn:*:bicycle` allows some turns, 5 s at stop signs and level crossings, 2 s at
 give-way signs; and up to 25 s, on foot and by bicycle, to cross or join a busier road (56 s
 if it is also wide and fast) which passes through the junction (not one which ends there),
 less with a marked crossing, an island or lights. The arc arriving at the crossing bears it.
 
 With `--dem`, each edge is followed in steps of 20 m and each part takes the time of its
 slope, in each direction (`osm/routing/slope.mli`). On foot, the curve of the signposts of
-the Swiss hiking network, for 5 km/h on the flat: 1.4 times as long at 10% up, 2.3 at 20%,
+the Swiss hiking network, for 4.5 km/h on the flat: 1.4 times as long at 10% up, 2.3 at 20%,
 7% less at 5% down. By bicycle, the speed that an ordinary rider keeps up (85 kg with the
 bicycle, 75 W at the wheel on the flat, 160 from 4% up): on a good road 11.2 km/h at 5%
 up, 6.3 at 10%, never less than pushing it, and at most 27 down, less on poor ground and beyond 10%.

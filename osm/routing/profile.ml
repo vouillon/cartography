@@ -344,30 +344,31 @@ let bike_speed s cls class_speed =
         |> percent (bike_smoothness_percent (slot s s_smoothness))
         |> max bike_min_speed
 
+(* On foot, in tenths of km/h. *)
 let foot_class_speed = function
   | "trunk" | "trunk_link" | "primary" | "primary_link" | "secondary"
   | "secondary_link" | "tertiary" | "tertiary_link" | "unclassified"
   | "residential" | "road" | "living_street" | "service" | "track" | "path"
   | "cycleway" | "footway" | "pedestrian" | "bridleway" ->
-      5
-  | "steps" -> 3
-  | "ferry" -> 10
+      45
+  | "steps" -> 30
+  | "ferry" -> 100
   | _ -> 0
 
 (* 5 km/h by Valhalla's factors (pedestriancost.cc: 90%, 80%, 65%, 40%, 25%, 15%), to the
    nearest km/h. *)
 let foot_sac_cap = function
-  | "mountain_hiking" -> 4
-  | "demanding_mountain_hiking" -> 3
-  | "alpine_hiking" -> 2
-  | "demanding_alpine_hiking" | "difficult_alpine_hiking" -> 1
+  | "mountain_hiking" -> 40
+  | "demanding_mountain_hiking" -> 30
+  | "alpine_hiking" -> 20
+  | "demanding_alpine_hiking" | "difficult_alpine_hiking" -> 10
   | _ -> no_cap
 
-(* OSRM's factors (foot.lua: 0.75 and 0.5), to the nearest km/h; it also slows down on fine
-   gravel. *)
+(* 5 km/h by OSRM's factors (foot.lua: 0.75 and 0.5), to the nearest km/h; it also slows
+   down on fine gravel. *)
 let foot_surface_cap = function
-  | "gravel" | "pebblestone" -> 4
-  | "mud" | "sand" -> 3
+  | "gravel" | "pebblestone" -> 40
+  | "mud" | "sand" -> 30
   | _ -> no_cap
 
 (* ---- What cyclists would rather avoid ---- *)
@@ -585,6 +586,10 @@ let slope s ~is_ferry =
         Ground
     | _ -> Bridge
 
+let tenths { forward; backward } =
+  let tenths = Option.map (( * ) 10) in
+  { forward = tenths forward; backward = tenths backward }
+
 let way_of_slots s =
   let cls =
     match slot s s_route with
@@ -652,8 +657,8 @@ let way_of_slots s =
       in
       let is_wide = is_wide s car in
       {
-        car;
-        bicycle;
+        car = tenths car;
+        bicycle = tenths bicycle;
         foot;
         traffic = traffic cls car ~maxspeed ~is_wide;
         flow = flow car bicycle;
@@ -812,5 +817,4 @@ let routable tags =
     (fun s -> Option.is_some s.forward || Option.is_some s.backward)
     [ w.car; w.bicycle; w.foot ]
 
-let time_ds ~length_dm ~speed_kmh =
-  ((length_dm * 36) + (5 * speed_kmh)) / (10 * speed_kmh)
+let time_ds ~length_dm ~speed = ((length_dm * 360) + (5 * speed)) / (10 * speed)

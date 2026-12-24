@@ -1,5 +1,5 @@
 (** The tables of the routing graph, stored under [routing/] (all sorted, see
-    each). Per-profile columns are named after the profile: [car_fwd_kmh],
+    each). Per-profile columns are named after the profile: [car_fwd_speed],
     [car_blocked], ..., those of the costs after the metric: [car_fwd_ds],
     [bicycle_safe_fwd_ds], ... *)
 
@@ -13,7 +13,7 @@ module Ways : sig
   val way : int E.t
 
   val speed : Profile.t -> Profile.direction -> int E.t
-  (** km/h, null when closed. *)
+  (** Tenths of km/h, null when closed. *)
 
   val traffic : int E.t
 

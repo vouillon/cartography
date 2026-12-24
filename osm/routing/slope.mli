@@ -36,15 +36,15 @@ val pieces :
 val foot_factor : float -> float
 (** The time to walk up (or down, if negative) a slope, relative to the flat. *)
 
-val foot_pace : speed_kmh:int -> float -> float
-(** Seconds per metre on a slope, for a speed on the flat. *)
+val foot_pace : speed:int -> float -> float
+(** Seconds per metre on a slope, for a speed on the flat in tenths of km/h. *)
 
-val bicycle_pace : speed_kmh:int -> float -> float
+val bicycle_pace : speed:int -> float -> float
 
 val time_ds :
-  (speed_kmh:int -> float -> float) ->
+  (speed:int -> float -> float) ->
   backward:bool ->
-  speed_kmh:int ->
+  speed:int ->
   time:int ->
   piece list ->
   int

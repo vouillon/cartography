@@ -50,31 +50,31 @@ let speeds () =
   let s tags = profile_speeds tags in
   check "residential oneway=-1"
     (s [ ("highway", "residential"); ("oneway", "-1") ]
-    = [| (None, Some 25); (None, Some 18); (Some 5, Some 5) |]);
+    = [| (None, Some 250); (None, Some 180); (Some 45, Some 45) |]);
   check "motorway"
     (s [ ("highway", "motorway") ]
-    = [| (Some 110, None); (None, None); (None, None) |]);
+    = [| (Some 1100, None); (None, None); (None, None) |]);
   check "primary maxspeed"
     (s [ ("highway", "primary"); ("maxspeed", "120") ]
-    = [| (Some 102, Some 102); (Some 18, Some 18); (Some 5, Some 5) |]);
+    = [| (Some 1020, Some 1020); (Some 180, Some 180); (Some 45, Some 45) |]);
   check "primary maxspeed low"
     (s [ ("highway", "primary"); ("maxspeed", "10") ]
-    = [| (Some 8, Some 8); (Some 10, Some 10); (Some 5, Some 5) |]);
+    = [| (Some 80, Some 80); (Some 100, Some 100); (Some 45, Some 45) |]);
   check "cycleway opposite"
     (s
        [
          ("highway", "residential"); ("oneway", "yes"); ("cycleway", "opposite");
        ]
-    = [| (Some 25, None); (Some 18, Some 18); (Some 5, Some 5) |]);
+    = [| (Some 250, None); (Some 180, Some 180); (Some 45, Some 45) |]);
   check "oneway:bicycle=no wins"
     (s
        [
          ("highway", "residential"); ("oneway", "yes"); ("oneway:bicycle", "no");
        ]
-    = [| (Some 25, None); (Some 18, Some 18); (Some 5, Some 5) |]);
+    = [| (Some 250, None); (Some 180, Some 180); (Some 45, Some 45) |]);
   check "footway access=no foot=yes"
     (s [ ("highway", "footway"); ("access", "no"); ("foot", "yes") ]
-    = [| (None, None); (None, None); (Some 5, Some 5) |]);
+    = [| (None, None); (None, None); (Some 45, Some 45) |]);
   check "unknown access value falls through"
     (s [ ("highway", "path"); ("bicycle", "dismount"); ("access", "no") ]
     = [| (None, None); (None, None); (None, None) |]);
@@ -83,16 +83,16 @@ let speeds () =
     = [| (None, None); (None, None); (None, None) |]);
   check "ferry ignores maxspeed"
     (s [ ("route", "ferry"); ("maxspeed", "50") ]
-    = [| (Some 10, Some 10); (Some 10, Some 10); (Some 10, Some 10) |]);
+    = [| (Some 100, Some 100); (Some 100, Some 100); (Some 100, Some 100) |]);
   check "roundabout"
     (s [ ("highway", "primary"); ("junction", "roundabout") ]
-    = [| (Some 65, None); (Some 18, None); (Some 5, Some 5) |]);
+    = [| (Some 650, None); (Some 180, None); (Some 45, Some 45) |]);
   check "duplicate keys: smallest value"
     (s [ ("highway", "residential"); ("oneway", "yes"); ("oneway", "-1") ]
-    = [| (None, Some 25); (None, Some 18); (Some 5, Some 5) |]);
+    = [| (None, Some 250); (None, Some 180); (Some 45, Some 45) |]);
   check "oneway:foot reversible"
     (s [ ("highway", "path"); ("oneway:foot", "reversible") ]
-    = [| (None, None); (Some 12, Some 12); (None, None) |])
+    = [| (None, None); (Some 120, Some 120); (None, None) |])
 
 (* The speeds from the tags of the surface, and per direction. *)
 let more_speeds () =
@@ -103,39 +103,41 @@ let more_speeds () =
       (Array.map fst s = expected)
   in
   let way c l = ("highway", c) :: l in
-  check (way "secondary" [ ("maxspeed", "50") ]) [| Some 40; Some 18; Some 5 |];
+  check
+    (way "secondary" [ ("maxspeed", "50") ])
+    [| Some 400; Some 180; Some 45 |];
   check
     (way "secondary"
        [ ("maxspeed", "50"); ("maxspeed:forward", "90"); ("lanes", "2") ])
-    [| Some 72; Some 18; Some 5 |];
+    [| Some 720; Some 180; Some 45 |];
   check
     (way "residential" [ ("maxspeed", "30") ])
-    [| Some 24; Some 18; Some 5 |];
-  check (way "service" [ ("maxspeed", "50") ]) [| Some 15; Some 15; Some 5 |];
+    [| Some 240; Some 180; Some 45 |];
+  check (way "service" [ ("maxspeed", "50") ]) [| Some 150; Some 150; Some 45 |];
   check
     (way "residential" [ ("surface", "sett") ])
-    [| Some 25; Some 12; Some 5 |];
+    [| Some 250; Some 120; Some 45 |];
   check
     (way "primary" [ ("surface", "sett"); ("cycleway:right", "track") ])
-    [| Some 40; Some 18; Some 5 |];
+    [| Some 400; Some 180; Some 45 |];
   check
     (way "track" [ ("tracktype", "grade5"); ("surface", "mud") ])
-    [| None; Some 4; Some 3 |];
-  check (way "track" [ ("tracktype", "grade1") ]) [| None; Some 18; Some 5 |];
-  check (way "path" [ ("surface", "asphalt") ]) [| None; Some 12; Some 5 |];
+    [| None; Some 40; Some 30 |];
+  check (way "track" [ ("tracktype", "grade1") ]) [| None; Some 180; Some 45 |];
+  check (way "path" [ ("surface", "asphalt") ]) [| None; Some 120; Some 45 |];
   check
     (way "path" [ ("bicycle", "designated"); ("smoothness", "bad") ])
-    [| None; Some 13; Some 5 |];
-  check (way "footway" [ ("bicycle", "yes") ]) [| None; Some 12; Some 5 |];
+    [| None; Some 130; Some 45 |];
+  check (way "footway" [ ("bicycle", "yes") ]) [| None; Some 120; Some 45 |];
   check
     (way "path" [ ("sac_scale", "alpine_hiking") ])
-    [| None; Some 12; Some 2 |];
+    [| None; Some 120; Some 20 |];
   check
     (way "living_street" [ ("bicycle_road", "yes") ])
-    [| Some 10; Some 18; Some 5 |];
+    [| Some 100; Some 180; Some 45 |];
   check
     [ ("route", "ferry"); ("surface", "mud") ]
-    [| Some 10; Some 10; Some 10 |]
+    [| Some 100; Some 100; Some 100 |]
 
 let stresses () =
   let check ?(signed = false) c tags expected =
@@ -261,9 +263,9 @@ let graphs () =
   check "barrier edges" (ends g = [ (100, 1, 2, 2); (100, 2, 3, 2) ]);
   List.iter
     (fun e ->
-      let t s = Some (((e.length_dm * 36) + (5 * s)) / (10 * s)) in
+      let t s = Some (((e.length_dm * 360) + (5 * s)) / (10 * s)) in
       check "barrier times"
-        (Array.sub e.times 2 2 = [| (t 5, t 5); (t 18, t 18) |]
+        (Array.sub e.times 2 2 = [| (t 45, t 45); (t 180, t 180) |]
         && e.times.(0) = (None, None)))
     g.edges;
   (* oneway=-1, lengths, shape *)
@@ -276,14 +278,14 @@ let graphs () =
   in
   (match g.edges with
   | [ e ] ->
-      let t s = Some (((e.length_dm * 36) + (5 * s)) / (10 * s)) in
+      let t s = Some (((e.length_dm * 360) + (5 * s)) / (10 * s)) in
       check "oneway=-1 times"
-        (e.times.(0) = (None, t 25)
-        && e.times.(2) = (t 5, t 5)
-        && e.times.(3) = (None, t 18));
+        (e.times.(0) = (None, t 250)
+        && e.times.(2) = (t 45, t 45)
+        && e.times.(3) = (None, t 180));
       (* A fifth more, or a twentieth, on a residential street. *)
       let near p x =
-        match (x, t 18) with
+        match (x, t 180) with
         | (None, Some x), Some t -> abs ((x * 100) - (t * p)) <= 50
         | _ -> false
       in
