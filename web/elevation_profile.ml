@@ -16,7 +16,8 @@ type t = {
   mutable levels : int array;
   mutable length_m : float;
   mutable fresh : bool;  (** Heights given with the line, not drawn yet. *)
-  mutable coloured : bool;
+  mutable scale : float array;
+      (** The slopes the levels start from, in %; empty: no colours. *)
   mutable climbs : int array;
       (** The level of each sample; empty: not shown. *)
   mutable climb : (float * float) option;
@@ -70,16 +71,20 @@ let slope t i =
 
 (* From yellow to crimson, darker as it is steeper: told apart without seeing the hues,
    and lighter than the edge of the route. *)
-let climb_levels =
-  [| (3., (255, 214, 10)); (6., (250, 95, 35)); (10., (200, 10, 50)) |]
+let climb_colours = [| (255, 214, 10); (250, 95, 35); (200, 10, 50) |]
 
-let level_of s =
-  Array.fold_left
-    (fun n (from, _) -> if s >=. from then n + 1 else n)
-    0 climb_levels
+let level_of t s =
+  Array.fold_left (fun n from -> if s >=. from then n + 1 else n) 0 t.scale
+
+(* What is a hard climb by bike is hardly felt on foot, where paths often rise by 15%. *)
+let climb_scale ~profile =
+  match profile with
+  | "car" -> [||]
+  | "foot" -> [| 10.; 20.; 30. |]
+  | _ -> [| 3.; 6.; 10. |]
 
 let climb_colour level =
-  if level <= 0 then None else Some (snd climb_levels.(level - 1))
+  if level <= 0 then None else Some climb_colours.(level - 1)
 
 (* A stretch of samples [first] to [last]; [slope] is nan where heights are unknown. *)
 type stretch = { first : int; last : int; slope : float }
@@ -99,7 +104,7 @@ let find_climbs t =
     { first; last; slope = (if known then mean first last else nan) }
   in
   let known i = Option.is_some (slope t i) in
-  let level i = match slope t i with Some s -> level_of s | None -> -1 in
+  let level i = match slope t i with Some s -> level_of t s | None -> -1 in
   let runs =
     let acc = ref [] and first = ref 0 in
     for i = 1 to n do
@@ -149,7 +154,7 @@ let find_climbs t =
   Array.iter
     (fun r ->
       if Float.is_finite r.slope then
-        Array.fill levels r.first (size r) (level_of r.slope))
+        Array.fill levels r.first (size r) (level_of t r.slope))
     !runs;
   levels
 
@@ -260,19 +265,19 @@ let show_key t =
   let some = Array.exists (fun l -> l > 0) t.climbs in
   t.legend##.style##.display := Js.string (if some then "" else "none");
   if some then begin
-    let n = Array.length climb_levels in
-    let entry i (from, _) =
+    let n = Array.length t.scale in
+    let entry i from =
       let percent s = Tr.f "%s%%" [ s ] in
       let from = Printf.sprintf "%.0f" from in
       Printf.sprintf {|<span><i style="background:%s"></i>%s</span>|}
         (css_colour (i + 1))
         (if i = n - 1 then percent (from ^ "+")
-         else percent (Printf.sprintf "%s–%.0f" from (fst climb_levels.(i + 1))))
+         else percent (Printf.sprintf "%s–%.0f" from t.scale.(i + 1)))
     in
     t.legend##.innerHTML :=
       Js.string
         (Printf.sprintf "<span>%s</span>%s" (Tr.s "Climbs")
-           (String.concat "" (Array.to_list (Array.mapi entry climb_levels))))
+           (String.concat "" (Array.to_list (Array.mapi entry t.scale))))
   end
 
 let draw t =
@@ -418,8 +423,15 @@ let resample n point =
     List.rev (!last :: !acc)
   end
 
-let set_route ?(coloured = false) t ~key ~length_m points =
-  t.coloured <- coloured;
+let set_route ?(scale = [||]) t ~key ~length_m points =
+  if
+    not
+      (Array.length scale = Array.length t.scale
+      && Array.for_all2 ( =. ) scale t.scale)
+  then begin
+    t.scale <- scale;
+    t.fresh <- true
+  end;
   let same (a, b, c) (a', b', c') = a = a' && b = b' && c =. c' in
   if not (Option.equal same t.key (Some key)) then begin
     let pts = Array.of_list (points ()) in
@@ -476,7 +488,8 @@ let sample t lookup =
     t.xs;
   if !changed then begin
     let known = measure t in
-    t.climbs <- (if t.coloured && count t > 1 then find_climbs t else [||]);
+    t.climbs <-
+      (if Array.length t.scale > 0 && count t > 1 then find_climbs t else [||]);
     if Option.is_none t.span then t.at <- None;
     t.root##.style##.display := Js.string (if known > 0 then "" else "none");
     draw t;
@@ -534,7 +547,7 @@ let create cam =
       levels = [||];
       length_m = 0.;
       fresh = false;
-      coloured = false;
+      scale = [||];
       climbs = [||];
       climb = None;
       span = None;
