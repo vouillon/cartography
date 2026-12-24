@@ -797,24 +797,6 @@ let install_input app =
       ignore
         (Js.Unsafe.meth_call ro "observe" [| Js.Unsafe.inject canvas |]
           : Js.Unsafe.any));
-  ignore
-    (Dom_html.addEventListener canvas
-       (Dom_html.Event.make "webglcontextlost")
-       (Dom_html.handler (fun e ->
-            Dom.preventDefault e;
-            app.context_lost <- true;
-            Motion.stop motion;
-            Gl.report "WebGL context lost";
-            Hud.show_errors app.hud;
-            Js._false))
-       Js._false);
-  ignore
-    (Dom_html.addEventListener canvas
-       (Dom_html.Event.make "webglcontextrestored")
-       (Dom_html.handler (fun _ ->
-            window##.location##reload;
-            Js._false))
-       Js._false);
   (* A hidden tab or unfocused window draws no frame: clear pointers and end motion. *)
   ignore
     (Dom_html.addEventListener window Dom_html.Event.blur
@@ -2429,6 +2411,7 @@ type resumed = {
   r_view : string;
   r_route : string option;
   r_profile : string option;
+  r_following : bool;  (** The location was followed. *)
 }
 
 let resume_key = "osm-ng:resume"
@@ -2445,7 +2428,7 @@ let resumed =
   if Js.Unsafe.equals raw Js.null then None
   else
     match String.split_on_char '|' (Js.to_string (Js.Unsafe.coerce raw)) with
-    | [ time; newest; view; route; profile ]
+    | time :: newest :: view :: route :: profile :: rest
       when Option.fold ~none:false
              ~some:(fun t ->
                Js.to_float (new%js Js.date_now)##getTime -. t <. 60_000.)
@@ -2457,6 +2440,8 @@ let resumed =
             r_view = view;
             r_route = some route;
             r_profile = some profile;
+            (* Not given by the versions before December 24, 2026. *)
+            r_following = (match rest with "1" :: _ -> true | _ -> false);
           }
     | _ -> None
 
@@ -4054,6 +4039,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
     && Option.is_none (param "bench")
   then Location.start_if_granted app.location;
   route_of_url app;
+  if Option.fold ~none:false ~some:(fun r -> r.r_following) resumed then
+    Location.follow app.location;
   app.route_sync ();
   render app;
   install_hook app ~zero_copy;
@@ -4107,11 +4094,12 @@ let save_resume app ~newest =
     | None -> ""
   in
   let v =
-    Printf.sprintf "%.0f|%d|%.9f,%.9f,%.6f,%.4f|%s|%s"
+    Printf.sprintf "%.0f|%d|%.9f,%.9f,%.6f,%.4f|%s|%s|%d"
       (Js.to_float (new%js Js.date_now)##getTime)
       (if newest then 1 else 0)
       (lon app.cam.cx) (lat app.cam.cy) app.cam.zoom app.cam.bearing route
       profile
+      (if Location.is_following app.location then 1 else 0)
   in
   ignore
     (Js.Unsafe.fun_call
@@ -4120,6 +4108,47 @@ let save_resume app ~newest =
        [|
          Js.Unsafe.inject (Js.string resume_key); Js.Unsafe.inject (Js.string v);
        |])
+
+(* Whether this was already asked for [key] within [ms], in this tab (or cannot be known):
+   what the page does by itself must not repeat for ever. *)
+let recently key ~ms =
+  Js.to_bool
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.js_expr
+          "(function(k,ms){ try { var t = Date.now(), l = \
+           Number(sessionStorage.getItem(k)); if (l && t - l < ms) return \
+           true; sessionStorage.setItem(k, String(t)); return false; } \
+           catch(e){ return true; } })")
+       [| Js.Unsafe.inject (Js.string key); Js.Unsafe.inject (Js.float ms) |])
+
+(* The GPU's objects are gone with the WebGL context (a phone short of memory, a driver
+   that restarts): once the browser gives the context back, the page is opened again as it
+   was, rather than every object made again. By itself at most once a minute, as the view
+   itself may be too much for the GPU; else, or when the context does not come back within
+   3 s, a notice offers it. Nothing is drawn meanwhile. *)
+let install_context_loss app =
+  let offer () =
+    Notice.show ~dismissable:false (Tr.s "The map display was interrupted")
+  in
+  let on name f =
+    ignore
+      (Dom_html.addEventListener app.canvas (Dom_html.Event.make name)
+         (Dom_html.handler (fun e ->
+              f e;
+              Js._false))
+         Js._false)
+  in
+  on "webglcontextlost" (fun e ->
+      (* Else the browser never gives it back. *)
+      Dom.preventDefault e;
+      app.context_lost <- true;
+      Motion.stop app.motion;
+      Gl.report "WebGL context lost";
+      (Notice.before_reload := fun () -> save_resume app ~newest:false);
+      ignore (window##setTimeout (Js.wrap_callback offer) (Js.float 3000.)));
+  on "webglcontextrestored" (fun _ ->
+      if recently "osm-ng:context" ~ms:60_000. then offer ()
+      else Notice.reload ())
 
 (* Without a network, on a version of the map which is not that of the downloaded regions
    ({!Offline.fallback}): the page opened again uses theirs. By itself if there is nothing
@@ -4142,14 +4171,7 @@ let fallback app loader : Offline.fallback =
            "Boolean(navigator.serviceWorker && \
             navigator.serviceWorker.controller)")
     in
-    let recently () =
-      Js.to_bool
-        (Js.Unsafe.js_expr
-           "(function(){ try { var k = 'osm-ng:fallback', t = Date.now(), l = \
-            Number(sessionStorage.getItem(k)); if (l && t - l < 300000) return \
-            true; sessionStorage.setItem(k, String(t)); return false; } \
-            catch(e){ return true; } })()")
-    and fullscreen =
+    let fullscreen =
       Js.to_bool (Js.Unsafe.js_expr "Boolean(document.fullscreenElement)")
     in
     if can_reload then begin
@@ -4158,7 +4180,7 @@ let fallback app loader : Offline.fallback =
         fullscreen || Back.is_open ()
         || (not (List.is_empty (route_points app)))
         || Location.is_following app.location
-        || recently ()
+        || recently "osm-ng:fallback" ~ms:300_000.
       then
         app.update_ready
           (Tr.s "No connection: this area is in your downloaded maps")
@@ -4208,14 +4230,13 @@ let start_pack hud url buf ~fetch_ms ~routing =
       (float buf##.byteLength /. 1e3)
       fetch_ms read_ms upload_ms zero_copy (Gl.renderer_name gl)
   in
-  ignore
+  install_context_loss
     (start hud ~url
        ~scene:(Pack (renderer, pack))
        ~gl ~canvas ~frame:pack.frame ~background:pack.background ~info
        ~overlays:(Renderer.overlays renderer)
        ~zero_copy:(Js.Unsafe.inject (Js.bool zero_copy))
-       ~routing
-      : app)
+       ~routing)
 
 (* The Rust decoder of coded triangles (data/tricodec.wasm, decoder=wasm, the default when
    it loads), for chunked maps; decoder=ocaml or bytes: the OCaml one. The compiled
@@ -4589,6 +4610,7 @@ let start_map hud url buf ~fetch_ms ~routing =
       ~zero_copy ~routing
   in
   app := Some a;
+  install_context_loss a;
   (* M8: the manifest's chunks for the offline store, named regions CTA and drawer. *)
   Offline.register_map ~url pages;
   let installed = now () in

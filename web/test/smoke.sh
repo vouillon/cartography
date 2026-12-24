@@ -32,7 +32,7 @@
 # directory holding the same maps, e.g. a build of the commit before) also runs the stops
 # on DIR and requires the same labels (text, class, position) at every stop. Then
 # web/test/inertia.mjs (flings and wheel easing through real mouse and touch events,
-# on Monaco's chunked map).
+# on Monaco's chunked map) and web/test/context.mjs (a lost WebGL context).
 # Prints SKIP and exits 0 when no headless browser starts.
 #
 #   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
@@ -384,5 +384,8 @@ if [ -f "$SITE/data/monaco.map" ]; then
   node web/test/inertia.mjs "http://127.0.0.1:$PORT/"
   icode=$?
   if [ $icode -eq 1 ]; then code=1; fi
+  node web/test/context.mjs "http://127.0.0.1:$PORT/"
+  ccode=$?
+  if [ $ccode -eq 1 ]; then code=1; fi
 fi
 exit $code

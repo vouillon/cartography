@@ -3286,8 +3286,8 @@ together:
   only if nothing else would be lost: with a route, a panel open, the location followed or
   the full screen, or if that already happened within five minutes, a message offers it
   instead. Nothing is done without the service worker in control of the page. The view,
-  the points of the route and its profile are kept over these reloads (`sessionStorage`,
-  `osm-ng:resume`).
+  the points of the route and its profile, and whether the location is followed, are kept
+  over these reloads (`sessionStorage`, `osm-ng:resume`).
 
 The drawer of the offline maps shows "Update available" with the bytes to fetch (for which
 it reads the new version's index pages) and an "Update" button; a small update does not wait
@@ -3804,7 +3804,8 @@ a pause, a press stopping a fling, clicks and taps placing points without moving
 map, wheel notches eased to exactly the zoom and view of `inertia=0`, trackpad deltas
 and ctrl+wheel applied at once, scripted moves stopping a fling, pinch flings anchored at
 their centre, two fingers then one without a jump or a fling, `inertia=0` as before,
-and no frame drawn for a second once everything is still.
+and no frame drawn for a second once everything is still. Then `web/test/context.mjs`
+(see "A lost WebGL context").
 
 `web/test/reference.sh DB` (DB: the Monaco database the pack was built from) takes
 three `hud=0` screenshots of Monaco (whole, harbour, street level) and runs
@@ -3818,6 +3819,16 @@ projection.
 
 `web/test/shoot.mjs PLAN.json` is the driver of both: Chrome DevTools protocol over
 Node's built-in WebSocket, no dependency.
+
+## A lost WebGL context
+
+The browser takes the context back when the GPU's driver restarts or a phone runs short of
+memory. Nothing is drawn from then on, and once the context is given back the page is
+opened again rather than each GPU object made again, with the view, the route and its
+profile, and the following of the location kept as for the reloads above. By itself at
+most once a minute (the view itself may be too much for the GPU); else, or without the
+context after 3 s, a notice offers to reload. `web/test/context.mjs` checks these cases on
+Monaco with `WEBGL_lose_context`; it is run by `web/test/smoke.sh`.
 
 ## The debug hook `window.__map`
 

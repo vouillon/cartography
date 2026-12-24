@@ -28,6 +28,10 @@ val recenter : t -> unit
 (** Centers the map on the current location and enables follow mode, requesting
     geolocation (and iOS compass permission) on first use. *)
 
+val follow : t -> unit
+(** Follows the location again, at the current zoom, in a page opened again by
+    itself: as {!recenter}, without what needs a gesture of the user. *)
+
 val on_user_pan : t -> unit
 (** Leaves follow mode when the user pans the map manually, while keeping the
     live location marker visible. *)

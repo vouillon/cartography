@@ -501,6 +501,13 @@ let recenter t =
       sync_button t;
       start_watch t ~interactive:true
 
+let follow t =
+  t.following <- true;
+  t.first_center <- false;
+  if Option.is_none t.fix then t.locating <- true;
+  sync_button t;
+  start_watch t ~interactive:false
+
 let on_user_pan t =
   if t.following then begin
     t.following <- false;
