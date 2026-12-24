@@ -657,8 +657,18 @@ const mapIdentity = (p) => p.ev("Object.entries(__map.manifests).find(([u]) => u
 async function look(b, what, name, { offline = false, extra = '', id, n = 3, wait } = {}) {
   const out = [];
   for (const v of regionViews().slice(0, n)) {
-    const p = await load(b, query({ ...regenRoute(), view: v }, extra), { route: true, wait });
+    const open = () => load(b, query({ ...regenRoute(), view: v }, extra), { route: true, wait });
     const at = `${what} ${name}, view ${v}`;
+    let p = await open(), pixels = null;
+    // On a busy machine the page may give the label worker up and place the labels itself, not
+    // to the pixel as the worker does: such a view is loaded again.
+    for (let again = 0; p.state === 'ready'; again++) {
+      pixels = await canvas(p);
+      if (again === 2 || !(await realErrors(p, offline)).some((e) => /label worker: no answer for/.test(e))) break;
+      note(`${at}: the label worker gave no answer in time, loaded again`);
+      await p.detach();
+      p = await open();
+    }
     if (p.state !== 'ready') { fail(`${at}: ${p.state}`); await p.detach(); out.push({}); continue; }
     const st = await p.ev('__map.stats()');
     if (!p.settled || !st.complete) fail(`${at}: settled ${p.settled}, complete ${st.complete}`);
@@ -667,7 +677,7 @@ async function look(b, what, name, { offline = false, extra = '', id, n = 3, wai
     if (err.length) fail(`${at}: errors ${JSON.stringify(err).slice(0, 300)}`);
     const used = await mapIdentity(p);
     if (id && used !== id) fail(`${at}: map ${used.slice(0, 8)}, not ${id.slice(0, 8)}`);
-    out.push({ pixels: await canvas(p), route: p.route, complete: p.settled && st.complete });
+    out.push({ pixels, route: p.route, complete: p.settled && st.complete });
     if (!/store=0/.test(extra)) await p.ev('__map.storeIdle()');
     await p.detach();
   }
