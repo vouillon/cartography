@@ -6,6 +6,7 @@
 
 import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -34,34 +35,76 @@ const profileRoot = () => {
   return dir;
 };
 
-export async function launch(bin, plan, gl = defaultGl) {
-  const profile = mkdtempSync(join(profileRoot(), 'osm-ng-chrome-'));
-  const proc = spawn(
-    bin,
-    [
-      '--headless=new',
-      '--no-sandbox',
-      '--no-first-run',
-      '--disable-gpu-sandbox',
-      ...glFlags(gl),
-      '--hide-scrollbars',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${profile}`,
-      'about:blank',
-    ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  );
-  let stderr = '';
-  proc.stderr.on('data', (d) => (stderr += d));
-  for (let i = 0; i < 300; i++) {
-    const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-    if (m) return { proc, profile, ws: m[1] };
-    if (proc.exitCode !== null) break;
-    await sleep(100);
+// Software GL takes several cores per browser: with too many at once, on this machine and
+// whatever the worktree, everything is slower and checks time out. Each such browser holds
+// one of these slots (a quarter of the cores; OSM_NG_SOFTWARE_BROWSERS=N, 0: no limit), a
+// lock that flock takes and the browser keeps until it dies.
+const slots = Number(process.env.OSM_NG_SOFTWARE_BROWSERS ?? Math.max(1, Math.floor(availableParallelism() / 4)));
+const slotDir = join(process.env.XDG_RUNTIME_DIR || tmpdir(), `osm-ng-browsers-${process.getuid?.() ?? ''}`);
+const BUSY = 75;
+let open = 0; // this process's browsers in software
+
+// Starts a browser: { proc, ws }, ws its DevTools endpoint, or null when no slot is free
+// and wait is false. A process that has a browser does not wait for a slot, which could be
+// for ever if another did the same: without one free, it goes on without (or null).
+export async function spawnBrowser(bin, args, gl, { wait = true } = {}) {
+  const software = gl === 'swiftshader';
+  const attempt = async (cmd, argv) => {
+    const proc = spawn(cmd, argv, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '', error = null;
+    proc.on('error', (e) => (error = e));
+    proc.stderr.on('data', (d) => (stderr += d));
+    for (let i = 0; i < 600; i++) {
+      const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) {
+        if (software) {
+          open++;
+          proc.once('exit', () => open--);
+        }
+        return { proc, ws: m[1] };
+      }
+      if (error || proc.exitCode !== null) break;
+      await sleep(50);
+    }
+    if (proc.exitCode === BUSY) return null;
+    proc.kill('SIGKILL');
+    throw new Error(`${bin} did not start: ${error || stderr.slice(0, 500)}`);
+  };
+  if (!software || !slots || !existsSync('/usr/bin/flock')) return attempt(bin, args);
+  mkdirSync(slotDir, { recursive: true });
+  for (let told = false; ; ) {
+    for (let i = 0; i < slots; i++) {
+      const b = await attempt('/usr/bin/flock', ['-n', '-E', String(BUSY), '-F', join(slotDir, `slot${i}`), bin, ...args]);
+      if (b) return b;
+    }
+    if (!wait) return null;
+    if (open > 0) return attempt(bin, args);
+    if (!told) console.error(`waiting for one of the ${slots} software browsers of other tests to end`);
+    told = true;
+    await sleep(1000);
   }
-  proc.kill('SIGKILL');
-  rmSync(profile, { recursive: true, force: true });
-  throw new Error(`${bin} did not start: ${stderr.slice(0, 500)}`);
+}
+
+export async function launch(bin, plan, gl = defaultGl, options) {
+  const profile = mkdtempSync(join(profileRoot(), 'osm-ng-chrome-'));
+  const args = [
+    '--headless=new',
+    '--no-sandbox',
+    '--no-first-run',
+    '--disable-gpu-sandbox',
+    ...glFlags(gl),
+    '--hide-scrollbars',
+    '--remote-debugging-port=0',
+    `--user-data-dir=${profile}`,
+    'about:blank',
+  ];
+  let b = null;
+  try {
+    b = await spawnBrowser(bin, args, gl, options);
+  } finally {
+    if (!b) rmSync(profile, { recursive: true, force: true });
+  }
+  return b && { ...b, profile };
 }
 
 export class Cdp {
@@ -101,11 +144,12 @@ export async function evaluate(cdp, session, expression) {
 
 
 // Starts the first browser of the candidates that works: { proc, profile, ws, bin },
-// or null with the reasons in tried.
-export async function start(plan, tried, gl = defaultGl) {
+// or null with the reasons in tried. options: spawnBrowser's.
+export async function start(plan, tried, gl = defaultGl, options) {
   for (const bin of candidates(plan)) {
     try {
-      const b = await launch(bin, plan, gl);
+      const b = await launch(bin, plan, gl, options);
+      if (!b) return null;
       b.bin = bin;
       b.gl = gl;
       return b;

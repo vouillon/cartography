@@ -3655,8 +3655,9 @@ the maps in both builds, with both decoders, and runs the benchmark mode (warm a
 on Monaco.
 
 To run several suites at once, build first, as dune refuses to run twice in a directory:
-`web/test/build.sh`, then each with `NO_BUILD=1`. Software GL takes several cores per browser:
-too many at once make the timings, and some checks, unreliable.
+`web/test/build.sh`, then each with `NO_BUILD=1`. Software GL takes several cores per browser,
+so at most a quarter as many such browsers as cores run at once, in all the worktrees of a
+user; the others wait (`OSM_NG_SOFTWARE_BROWSERS=N` for another limit, 0 for none).
 Each suite takes a free port for its server (`PORT` to choose it).
 
 The scripts build into `_build-web` (set `OSM_NG_BUILD_DIR` to use another dune build

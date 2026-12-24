@@ -34,7 +34,8 @@
 # web/test/inertia.mjs (flings and wheel easing through real mouse and touch events,
 # on Monaco's chunked map) and web/test/context.mjs (a lost WebGL context).
 # The pages are drawn in software GL, the same everywhere; these two on the GPU when there
-# is one (OSM_NG_GL forces either for all). NO_BUILD=1: see build.sh.
+# is one (OSM_NG_GL forces either for all). The pages in two browsers (SMOKE_BROWSERS=1:
+# one) when the limit of cdp.mjs allows the second. NO_BUILD=1: see build.sh.
 # Prints SKIP and exits 0 when no headless browser starts.
 #
 #   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
@@ -243,7 +244,8 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
         v = ','.join(map(str, stops[NEAR_PANS]))
         shots.append({'name': f'luxembourg-near-{dev}-direct', 'query': f'map=data/luxembourg.map&routing=0&view={v}',
                       'width': w, 'height': h, 'dpr': dpr, 'evals': [near_here]})
-json.dump({'base': f'http://127.0.0.1:{port}/', 'out': work, 'tmp': work, 'timeout_ms': 120000, 'shots': shots},
+json.dump({'base': f'http://127.0.0.1:{port}/', 'out': work, 'tmp': work, 'timeout_ms': 120000, 'shots': shots,
+           'browsers': int(os.environ.get('SMOKE_BROWSERS', '2'))},
           open(f'{work}/plan.json', 'w'))
 if not shots:
     print('SKIP: no pack in web/data/ (osmq render-pack DB --out web/data/monaco.pack)')

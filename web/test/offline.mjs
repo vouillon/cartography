@@ -89,7 +89,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { createHash } from 'node:crypto';
-import { Cdp, evaluate, sleep, candidates } from './cdp.mjs';
+import { Cdp, evaluate, sleep, candidates, spawnBrowser } from './cdp.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const plan = JSON.parse(readFileSync(process.argv[2], 'utf8'));
@@ -164,24 +164,14 @@ async function launch(profile) {
   const bin = candidates(plan)[0];
   if (!bin) return null;
   mkdirSync(profile, { recursive: true });
-  const proc = spawn(bin, ['--headless=new', '--no-sandbox', '--no-first-run', '--disable-gpu-sandbox', ...glFlags(plan.gl), '--hide-scrollbars',
-    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
-  let stderr = '';
-  proc.stderr.on('data', (d) => (stderr += d));
-  for (let i = 0; i < 300; i++) {
-    const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-    if (m) {
-      const cdp = new Cdp(m[1]);
-      await cdp.open();
-      const b = { proc, cdp, profile };
-      browsers.add(b);
-      return b;
-    }
-    if (proc.exitCode !== null) break;
-    await sleep(100);
-  }
-  proc.kill('SIGKILL');
-  return null;
+  const started = await spawnBrowser(bin, ['--headless=new', '--no-sandbox', '--no-first-run', '--disable-gpu-sandbox', ...glFlags(plan.gl), '--hide-scrollbars',
+    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], plan.gl).catch(() => null);
+  if (!started) return null;
+  const cdp = new Cdp(started.ws);
+  await cdp.open();
+  const b = { proc: started.proc, cdp, profile };
+  browsers.add(b);
+  return b;
 }
 async function close(b) {
   // A clean exit, so that the profile (OPFS, service worker) is written out.

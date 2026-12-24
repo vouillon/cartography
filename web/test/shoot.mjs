@@ -105,14 +105,31 @@ if (!browser) {
   console.log(JSON.stringify({ skipped: 'no headless browser started', tried }, null, 2));
   process.exit(2);
 }
+// plan.browsers: 2 to draw the pages in two browsers, if there is a slot for the second.
+const others = [];
+for (let i = 1; i < (plan.browsers || 1); i++) {
+  const b = await start(plan, tried, undefined, { wait: false });
+  if (b) others.push(b);
+}
 const results = [];
 try {
   const cdp = new Cdp(browser.ws);
   await cdp.open();
   const version = await cdp.send('Browser.getVersion');
-  for (const shot of plan.shots) results.push(await shoot(cdp, shot));
+  let next = 0;
+  const draw = async (c) => {
+    while (next < plan.shots.length) {
+      const i = next++;
+      results[i] = await shoot(c, plan.shots[i]);
+    }
+  };
+  await Promise.all([draw(cdp), ...others.map(async (b) => {
+    const c = new Cdp(b.ws);
+    await c.open();
+    await draw(c);
+  })]);
   console.log(JSON.stringify({ browser: version.product, bin: browser.bin, results }, null, 2));
 } finally {
-  await stop(browser);
+  for (const b of [browser, ...others]) await stop(b);
 }
 process.exit(0);
