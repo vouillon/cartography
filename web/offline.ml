@@ -1032,8 +1032,7 @@ let requests_bytes l = List.fold_left (fun n (_, r) -> n +. range_bytes r) 0. l
    those fetched together. *)
 let fetch_bytes store p src ~jobs =
   Patches.bytes jobs
-  +. requests_bytes
-       (whole_requests store p src ~made:(List.map Patches.key jobs))
+  +. requests_bytes (whole_requests store p src ~made:(Patches.keys jobs))
 
 (* The chunks of [jobs] are made from their patches first, then what is missing is
    fetched whole. [progress] is given the bytes fetched and to fetch in all: more than
@@ -1061,7 +1060,7 @@ let download ?(allowed = fun _ -> true) store p src ~name ~jobs ~commit
     List.iter (fun (_, f) -> f ()) live
   in
   let make_chunks () =
-    if List.is_empty jobs || !aborted then Promise.resolve []
+    if Patches.is_empty jobs || !aborted then Promise.resolve []
     else
       let total = fetch_bytes store p src ~jobs in
       let r =
@@ -1573,7 +1572,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
       (* Of the page's version. *)
       let download_here p ~name ~progress =
         let v = page_version () in
-        download store p (sources_here ()) ~name ~jobs:[]
+        download store p (sources_here ()) ~name ~jobs:Patches.nothing
           ~commit:(commit v [ (name, p) ])
           ~progress
       in
@@ -1621,7 +1620,9 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             |> Promise.map (fun p ->
                 current := Some p;
                 (* As the progress counts them. *)
-                let total = fetch_bytes store p (sources_here ()) ~jobs:[] in
+                let total =
+                  fetch_bytes store p (sources_here ()) ~jobs:Patches.nothing
+                in
                 set_text
                   (Printf.sprintf
                      "%d map + %d routing%s chunks · %.1f MB to download (%.1f \
@@ -1879,14 +1880,14 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
         |> Promise.then_ (fun () ->
             let jobs patches ~chunks ~pages =
               match patches with
-              | None -> Promise.resolve []
-              | Some t -> Patches.jobs t ~chunks ~pages
+              | None -> Promise.resolve Patches.nothing
+              | Some t -> Patches.plan t ~chunks ~pages
             in
             jobs v.v_patches ~chunks:p.chunks ~pages:p.pages
             |> Promise.then_ (fun l ->
                 jobs v.v_routing_patches ~chunks:p.routing_chunks
                   ~pages:p.routing_pages
-                |> Promise.map (fun l' -> l @ l')))
+                |> Promise.map (Patches.both l)))
         |> Promise.map (fun jobs ->
             (p, jobs, fetch_bytes store p (sources v) ~jobs))
       in

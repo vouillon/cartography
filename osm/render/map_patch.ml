@@ -103,7 +103,7 @@ let common a b =
 
 (* ---- The references of a chunk ---- *)
 
-let max_references = 3
+let max_references = 2
 
 (* The old chunks looked into for the features of a new one: those of the same tier whose
    box meets its box, the nearest boxes first beyond so many. *)
@@ -160,7 +160,7 @@ let references ~old_features ~features old m item =
   |> List.map snd |> List.sort Int.compare
 
 (* The old pages that hold the chunks at the same places: of the same tier and kind, the
-   one at the same rank and its neighbours. *)
+   one at the same rank, with the one before or the one after. *)
 let page_references old map =
   let key (p : M.page) = (2 * p.tier) + if p.labels then 1 else 0 in
   (* The pages of each kind, by number. *)
@@ -189,11 +189,12 @@ let page_references old map =
   fun item ->
     let i = item - map.chunks in
     let same = olds.(key pages.(i)) in
-    List.filter_map
-      (fun k ->
-        if k >= 0 && k < Array.length same then Some (old.chunks + same.(k))
-        else None)
-      [ ranks.(i) - 1; ranks.(i); ranks.(i) + 1 ]
+    let page k =
+      if k >= 0 && k < Array.length same then Some (old.chunks + same.(k))
+      else None
+    in
+    let k = ranks.(i) in
+    List.map (List.filter_map page) [ [ k - 1; k ]; [ k; k + 1 ] ]
 
 (* ---- *)
 
@@ -210,10 +211,17 @@ let side map =
     bytes = bytes map;
   }
 
-let write ?max_bytes ~old map ~dir =
+let chain_file map ~dir =
+  Filename.concat dir
+    (Map_format.Patch_chain.name ~data:map.m.data ~identity:map.identity)
+
+let identity map = map.identity
+
+let write ?max_bytes ?steps ~old map ~dir =
   let page_references = page_references old map in
-  Build.write ?max_bytes ~old:(side old) (side map) ~name:map.m.data ~dir
-    ~task_items:Map_format.Patch_set.block_items
+  Build.write ?max_bytes ?steps ~old:(side old) (side map) ~name:map.m.data
+    ~chain_name:(Filename.basename (chain_file map ~dir))
+    ~dir ~task_items:Map_format.Patch_set.block_items
     ~classes:[ "geometry"; "labels"; "index pages" ]
     ~class_of:(fun item ->
       match kind_of map item with Labels -> 1 | Raw -> 2 | _ -> 0)
@@ -222,5 +230,6 @@ let write ?max_bytes ~old map ~dir =
       let old_features = Build.cached 128 (features old o) in
       fun item ->
         if item >= map.chunks then page_references item
-        else references ~old_features ~features:(features map r) old map.m item)
+        else
+          [ references ~old_features ~features:(features map r) old map.m item ])
     ()

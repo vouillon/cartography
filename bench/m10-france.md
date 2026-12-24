@@ -11780,3 +11780,94 @@ the chunks; by the records of the chunks, 4 and 1 GB of memory. With 7 million c
 routing, 6 to 8 GB, or 4.5 with `o=40`. The index of the patches: 10 to 35 MB, in one file.
 The disk was not taken into account (twice 70 GB to read), nor were other sizes of chunks
 or other rates of change.
+
+## Chains of patches (December 24, 2026)
+
+A release now makes patches from the version before it only; a client several versions behind
+applies those of each release in turn (`web/README.md`, "Several versions behind"). Data: six
+versions of Luxembourg, of October 1, November 1, and December 1, 16, 19 and 22, the routing
+on the partition of the first. `test_chunk_patch.exe measure V0 V1 ...` makes the patches with
+the code of `osmq map-patch`, chooses and applies them with that of the browser, and checks
+each chunk; the regions are selected as the page does (canton 5.95,49.55,6.25,49.75, city
+6.0957,49.5943,6.1643,49.6277, village 5.99,49.93,6.05,49.97), the client holding only what
+the same region had in the first version. In kB, whole chunks still needed included, the
+indexes not: 5 kB a release for the map, 2.4 for the routing.
+
+Map:
+
+| to December 22 from | | country | canton | city | village |
+|---|---|---|---|---|---|
+| December 1 | whole chunks | 23,727 | 7,495 | 2,007 | 998 |
+| | direct | 647 | 244 | 85 | 53 |
+| | 3 steps | 676 (×1.04) | 279 (×1.14) | 118 (×1.39) | 60 (×1.13) |
+| November 1 | whole chunks | 29,852 | 8,887 | 2,312 | 1,200 |
+| | direct | 1,293 | 408 | 120 | 84 |
+| | 2 steps | 1,449 (×1.12) | 495 (×1.21) | 167 (×1.39) | 115 (×1.37) |
+| October 1 | whole chunks | 32,433 | 9,707 | 2,400 | 1,213 |
+| | direct | 2,139 | 689 | 208 | 139 |
+| | 5 steps | 2,619 (×1.22) | 969 (×1.41) | 335 (×1.61) | 234 (×1.68) |
+
+Routing:
+
+| to December 22 from | | country | canton | city | village |
+|---|---|---|---|---|---|
+| December 1 | whole chunks | 8,823 | 7,172 | 3,125 | 2,172 |
+| | direct | 372 | 337 | 219 | 210 |
+| | 3 steps | 455 (×1.22) | 423 (×1.26) | 298 (×1.36) | 292 (×1.39) |
+| November 1 | direct | 593 | 515 | 318 | 282 |
+| | 2 steps | 700 (×1.18) | 616 (×1.20) | 408 (×1.28) | 374 (×1.33) |
+| October 1 | direct | 794 | 682 | 403 | 319 |
+| | 5 steps | 1,087 (×1.37) | 973 (×1.43) | 663 (×1.64) | 604 (×1.89) |
+
+So 3 to 20% of the whole chunks for the map (country to village), 5 to 28% for the routing.
+Published for December 22 from October 1, 5 steps: 2,493 kB of patches and 4,490 aside for the
+map, 1,116 for the routing; a set straight from each of the older versions would have to be
+made again at each release, from their full files.
+
+**One old chunk or two.** The routing's patches use one (they used up to 3); the map's one or
+two. A second one makes the patches of chunks whose limits moved much shorter, but at the edge
+of a region it may never have been downloaded. December 1 to 22, map, kB:
+
+| | published | country | canton | city | village |
+|---|---|---|---|---|---|
+| one reference | 1,521 | 1,521 | 564 | 206 | 97 |
+| two, the shortest patch | 650 | 650 | 890 | 444 | 291 |
+| one if at most 5% longer than two | 648 | 647 | 280 | 96 | 96 |
+| the same, and a patch aside from one for the others | 648 + 1,054 | 647 | 244 | 85 | 53 |
+
+Most of the gain is in the third line: 892 patches of 1,075 do as well with one chunk as with
+two, or never had two (at 0% instead of 5, a region without those aside fetches 317, 179 and
+104; at 10 and 25%, the same as at 5). The 183 others are long when made from one chunk:
+their patches aside weigh more than all the main ones, and save a region 11 to 43 kB of 96 to
+280 (from October 1, 5 steps: 1,111, 404 and 291 kB without them, 969, 335 and 234 with).
+Two patches aside, one from each old chunk, instead of the shortest: twice as many bytes, and
+less than 5% less to fetch through 5 steps, nothing through one.
+
+**In the browser.** All of Luxembourg, map and routing, headless Chrome on this laptop, from a
+local server (`offline.sh` h with `OFFLINE_PAIR`); each time the new map offline has the pixels
+and the routes of the one without the store:
+
+| to December 22 from | steps | announced | patches fetched | indexes | time | worker's heap |
+|---|---|---|---|---|---|---|
+| December 1 | whole chunks | 35.6 MB | | | 0.9 s | |
+| | 1 | 960 kB | 1,016 kB, 5 requests | 8 kB | 4.6 s | 65 MB |
+| | 3 | 1,030 kB | 1,128 kB, 13 requests | 14 kB | 4.5 and 6.0 s | 60 MB |
+| October 1 | whole chunks | 44.7 MB | | | 0.5 s | |
+| | 5 | 3,507 kB | 3,617 kB, 47 requests | 29 kB | 6.6 and 11.3 s | 63 and 68 MB |
+
+(What is fetched and not announced is the patches of the index pages, needed to know the size;
+0.5 to 0.7 s for that, 0.1 to 0.2 without patches.) So the whole chunks come sooner above some
+50 to 80 Mbit/s, as with one step before. The page's longest task: under 90 ms. The heap
+includes the garbage; it does not grow with the number of steps, the patches being fetched by
+windows of 2 MB, with 4 MB kept between them and 6 MB of unpacked chunks. Tried first: 4, 8
+and 16 MB, which gave 90 MB with 1 step, 91 with 3, 89 and 110 with 5, in about the same
+time.
+
+**Making them.** Luxembourg, December 1 to 22, 4 domains: 1.9 s and 95 MB for the map, 0.6 s
+and 74 MB for the routing; the same files with 1 and 4 domains. A million items made up
+(`bench_patch_scale write`, `OCAMLRUNPARAM=o=40`): 7.3 s, 630 MB, as before.
+
+**The index at the size of the planet.** It is now in three levels: of 7 million items (made
+up, two thirds of them with a patch from three references and one aside, 42 MB in all), a
+client reads a head of 1.9 kB (208 to 246 kB before), then the pages of the directory that it
+needs, of 65,536 items each, and the blocks. In wasm, 0.4 ms, 0.05 ms and 0.09 ms each.

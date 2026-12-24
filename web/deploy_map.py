@@ -10,10 +10,14 @@ the site to the new map at once, and pages and stored copies on the old manifest
 still find the old files. Nothing is deleted. Deploy the viewer first when the
 manifest's version is new to it.
 
-The patches from the maps published before, for the updates of downloaded regions,
-are uploaded as the data files. Made from the manifests exactly as published:
+The patches from the map published before, for the updates of downloaded regions,
+are uploaded as the data files. Made from the manifests exactly as published, and
+from the chain of the old one (OLD-DIR/france-20261201.*.patchchain):
 
   osmq map-patch OLD-DIR/france-20261201.map DIR/france-20261222.map
+
+The new chain, by which clients find these patches and those of the maps before, goes
+after them and before the manifest.
 
 Needs boto3, the brotli command and the R2 endpoint (see deploy.py). Files already
 in the bucket are skipped, or copied there when they have another name.
@@ -54,11 +58,17 @@ def brotli(path):
 
 def data_files(folder, name):
     """The large files of the map, in the order to upload them: a client finds the patches
-    by their index, so all their parts (NAME.OLD.patches, NAME.OLD.001.patches...) first."""
+    by their index, so all their parts (NAME.OLD.patches, NAME.OLD.001.patches..., and
+    NAME.OLD.aside.patches...) first."""
     data = sorted(folder.glob(f"{name}.chunks")) + sorted(folder.glob(f"{name}.*.chunks"))
     data += folder.glob(f"{name}.mapidx")
     return (data + sorted(folder.glob(f"{name}.*.patches"))
             + sorted(folder.glob(f"{name}.*.patchidx")))
+
+
+def chain_files(folder, name):
+    """The steps from the maps before, by which a client finds the indexes: after them."""
+    return sorted(folder.glob(f"{name}.*.patchchain"))
 
 
 def main():
@@ -135,11 +145,13 @@ def main():
                                    ExtraArgs=extra)
             print(f"    {time.monotonic() - start:.0f} s", flush=True)
 
-    # Small files, compressed; the manifest last.
+    # Small files, compressed; the manifest last. The chain has the identity of the map in its
+    # name, but is written again if this map is published again after another one.
     small = [(p, p.name, TEXT, FOREVER) for p in icons]
     small += [(p, f"{args.public}.{kind}.json", JSON, HOUR)
               for kind in ("regions", "places", "transit")
               if (p := folder / f"{name}.{kind}.json").is_file()]
+    small += [(p, p.name, BINARY, HOUR) for p in chain_files(folder, name)]
     small += [(args.manifest, f"{args.public}.map", BINARY, HOUR)]
     for p, public, ctype, cache in small:
         body, key = brotli(p), f"data/{public}"
