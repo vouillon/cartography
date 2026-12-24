@@ -109,6 +109,11 @@ let uniform (gl : ctx) p name =
   in
   Js.Opt.get u (fun () -> failwith ("no uniform " ^ name))
 
+(* Null, that setting ignores, when the program does without it. *)
+let uniform_if_used (gl : ctx) p name : 'a WebGL.uniformLocation Js.t =
+  Js.Unsafe.meth_call gl "getUniformLocation"
+    [| Js.Unsafe.inject p; Js.Unsafe.inject (Js.string name) |]
+
 let typed_array kind ba =
   Typed_array.from_genarray kind (Bigarray.genarray_of_array1 ba)
 

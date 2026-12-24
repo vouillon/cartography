@@ -24,6 +24,11 @@ val uniform :
   ctx -> WebGL.program Js.t -> string -> 'a WebGL.uniformLocation Js.t
 (** @raise Failure if the program has no such active uniform. *)
 
+val uniform_if_used :
+  ctx -> WebGL.program Js.t -> string -> 'a WebGL.uniformLocation Js.t
+(** The same, but to set it does nothing when the program does not use it: a
+    driver removes those whose value cannot matter. *)
+
 val typed_array :
   ('t, 'b, 'e) Typed_array.kind ->
   ('b, 'e, Bigarray.c_layout) Bigarray.Array1.t ->

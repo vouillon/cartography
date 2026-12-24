@@ -371,6 +371,13 @@ above, one of seven or else by class; only the parts below are added to the map 
 - **Flicker**: of two walls at the same place, a tower on the front of its building, the
   higher one is drawn in front, and recesses of a few pixels share one shade.
 
+- **Draw calls**: the raised buildings of a chunk are drawn together. A texture gives the
+  row of each point in a table (`Extrude.set_styles`) with the metres of the foot and of the
+  roof, the colour, and the rank that decides between two roofs at the same place; the
+  shaders derive the rest. The groups out of the view are left out (`spans`). While the
+  roofs fade in (zoom 15.5 to 16.2), those that overlap may blend in another order than the
+  layers'.
+
 `tall=LETTERS` keeps only some of this, to time it: `a` ambient occlusion, `c` cast
 shadows, `r` sunlit rims of the roofs, `e` their edges. On an Android phone (1079x1922, a dense
 street of Paris at zoom 16.5, median of three runs; roofs then slightly translucent), the
@@ -405,6 +412,19 @@ On the same phone and street (median of three runs, 80 frames), a frame takes 10
 and 9.8 without (95th percentiles 15.5 and 12.7), at 60 frames per second. The map of
 Île-de-France is less than 1% larger. **Publish the application before such
 maps**: an older one draws the parts as flat buildings over the others.
+
+Those times are with a draw call for each class and height. Drawn together, in the same
+street (median of four runs, one version after the other), with the parts and without:
+
+| | with parts, before | after | without, before | after |
+|---|---|---|---|---|
+| CPU, 95th percentile | 7.7 ms | 5.9 ms | 6.8 ms | 6.1 ms |
+| GPU, median | 10.8 ms | 11.1 ms | 9.9 ms | 10.3 ms |
+| GPU, 95th percentile | 15.2 ms | 14.8 ms | 13.1 ms | 13.9 ms |
+
+The differences of the GPU are about those between two runs. What counts most there is the
+ambient occlusion, whose bands overlap: one more value read by its fragment shader, and the
+groups out of the view drawn too, cost 1.5 to 2 ms.
 
 ## Crossings, pitches, forests
 

@@ -22,16 +22,13 @@ val extent : cls:string -> bucket:int -> (float * float) option
     ({!Map_format.Building_height.part}); [None] for a building drawn by its
     parts. *)
 
-val lift :
-  metres:float -> px_per_metre:float -> dpr:float -> zoom:float -> float
-(** Of a roof: the part of the distance from the ground to the eye. *)
-
 val grown : zoom:float -> float
 (** From 0 at {!from_zoom} to 1. *)
 
 type part =
   | Contact  (** The soft shade on the ground around them. *)
-  | Shadow  (** Theirs on the ground. *)
+  | Shadow  (** Those of the walls on the ground. *)
+  | Shadow_ends  (** Those of the roofs: fills. *)
   | Roofs
   | Walls
   | Edges
@@ -39,43 +36,61 @@ type part =
   | Slope_walls
 
 val program : t -> part -> WebGL.program Js.t
-val use : t -> part -> cam:Camera.t -> ppu:float -> w:float -> h:float -> unit
 
-val set_colour : t -> part -> Map_format.Map_pack.colour -> lift:float -> unit
-(** That of the roof, for the last three parts. *)
+val set_styles :
+  t -> (float * float * Map_format.Map_pack.colour * int) array -> unit
+(** The rows of {!rows_texture}: the metres of the foot and of the roof
+    ({!extent}), the colour, and the rank: of two at the same place the lowest
+    is seen. *)
 
-val set_contact :
-  t -> metres:float -> px_per_metre:float -> dpr:float -> zoom:float -> unit
-(** The reach and the strength, as a coverage. *)
+type view = {
+  cam : Camera.t;
+  ppu : float;
+  w : float;
+  h : float;
+  px_per_metre : float;
+  dark : bool;
+  towards : float * float;
+      (** Where a shadow goes on the ground, Mercator metres a pixel. *)
+  phase : float -> float * float;
+      (** Of the grain on the ground at a whole zoom. *)
+  grain_px : float -> float;  (** The units of the grain a pixel, there. *)
+}
+
+val use : t -> part -> view -> unit
+(** Before the chunks and the runs of a part. *)
+
+val set_over : t -> Map_format.Map_pack.colour option -> unit
+(** For {!Roofs}, after {!use}: all of this colour instead of theirs. *)
 
 val set_chunk :
-  t -> part -> texture:WebGL.texture Js.t -> float -> float -> unit
-(** The points, and the centre of the view in their coordinates. *)
+  t ->
+  part ->
+  points:WebGL.texture Js.t ->
+  rows:WebGL.texture Js.t ->
+  corners:WebGL.texture Js.t option ->
+  float ->
+  float ->
+  unit
+(** The textures, and the centre of the view in the coordinates of the points.
+*)
+
+val set_run : t -> part -> rows:int -> corners:int -> unit
+(** The point [i] is at [i + rows] in its texture, [i + corners] in that of the
+    corners. *)
 
 val draw_outlines : t -> part -> first:int -> count:int -> unit
 (** The walls or edges along these points. *)
 
+val rows_texture : Gl.ctx -> width:int -> Bytes.t -> WebGL.texture Js.t
+(** Two bytes per point, the low one first: the row of its style. As wide as the
+    textures of points. *)
+
 val corners_texture : Gl.ctx -> width:int -> Bytes.t -> WebGL.texture Js.t
-(** Of {!Slopes.corners}, as wide as those of points. *)
-
-val set_corners : t -> part -> texture:WebGL.texture Js.t -> shift:int -> unit
-(** For the last two parts: the corner of the point [i] is at [i + shift]. *)
-
-val set_slope : t -> Camera.t -> dark:bool -> base:float -> unit
-(** For {!Slopes}: the light, and the lift of their low edge. *)
-
-val set_walls : t -> part -> dark:bool -> base:float -> metres:float -> unit
-(** Their shades, darker with the height; the lift of their foot. *)
+(** Of {!Slopes.corners}. *)
 
 val shadow_px : metres:float -> px_per_metre:float -> dpr:float -> float
 (** The length of a shadow, device pixels. *)
-
-val set_shadow : t -> zoom:float -> float * float -> unit
-(** For {!Shadow}: where the shadows end, Mercator metres from the building; a
-    coverage as {!set_contact}. *)
-
-val set_shadow_end : t -> zoom:float -> unit
-(** For {!Roofs}: the fills, moved there, as the ends of the shadows. *)
 
 val draw_shade :
   t ->
@@ -86,4 +101,5 @@ val draw_shade :
   (unit -> unit) ->
   unit
 (** The shade on the ground, from the coverage that the function draws
-    ({!Contact} and {!Shadow}), in a target of half this size. *)
+    ({!Contact}, {!Shadow} and {!Shadow_ends}), in a target of half this size.
+*)

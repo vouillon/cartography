@@ -7,50 +7,134 @@ open Map_format
 let eye = 1500.
 let from_zoom = 15.5
 
-let common =
+(* All the buildings of a chunk are drawn at once: each point has the row of its group in
+   a table (u_rows), that gives the metres of the foot and of the roof and the colour. The
+   rest follows from the metres. Before, each group, of a height and a kind, was drawn
+   apart, with its uniforms: half more draw calls with the parts of the buildings. *)
+let styles_width = 64
+
+let common ~mask ~shift =
   Printf.sprintf
     {|#version 300 es
 uniform highp sampler2D u_points;
+uniform mediump sampler2D u_rows;
+uniform highp sampler2D u_styles;
+uniform int u_row_shift;
 uniform vec2 u_centre;  // view centre, Mercator metres from the chunk's origin
 uniform mat2 u_scale;   // clip units per Mercator metre, turned by the bearing
-uniform float u_lift;
+uniform float u_rate;   // lift per metre
 vec2 point(int i) { return texelFetch(u_points, ivec2(i & %d, i >> %d), 0).xy; }
+// Metres of the foot, of the roof; the colour; the rank
+vec4 style_of(int i) {
+  i += u_row_shift;
+  ivec2 b = ivec2(texelFetch(u_rows, ivec2(i & %d, i >> %d), 0).xy * 255.0 + 0.5);
+  int row = b.x + (b.y << 8);
+  return texelFetch(u_styles, ivec2(row & %d, row / %d), 0);
+}
+vec4 colour_of(vec4 style) {
+  int c = int(style.z);
+  return vec4(vec3(c & 255, (c >> 8) & 255, c >> 16) / 255.0, 1.0);
+}
+// Of a roof: the part of the distance from the ground to the eye
+float lift_of(float metres) { return min(0.6, u_rate * metres); }
 // NDC z from 0.99 on the ground to -0.99 at 0.6 of the way to the eye
 vec4 placed(vec2 p, float lift) {
   float w = 1.0 - lift;
   return vec4(p, -1.32 + 2.31 * w, w);
 }
+// Of two roofs, or walls, at the same place the one of the first layer is seen, in
+// whatever order they are drawn.
+float behind(vec4 style) { return 4e-7 * style.w; }
+const vec4 nowhere = vec4(2.0, 2.0, 2.0, 1.0);
+|}
+    mask shift mask shift (styles_width - 1) styles_width
+
+(* The grain of a roof stays on it as it leans, that of the zoom it is seen at: as
+   [Chunk_renderer]'s for the map, but from the lift. *)
+let roof_grain has =
+  if has then
+    {|
+uniform vec4 u_seen;  // the zoom, its whole part, grain units per pixel there
+uniform vec2 u_phases[5];
+flat out highp vec4 v_grain0;
+flat out highp vec4 v_grain1;
+void grain(float lift) {
+  float zoom = u_seen.x - log2(1.0 - lift), z = floor(zoom);
+  int k = clamp(int(z - u_seen.y), 0, 3);
+  float unit = u_seen.z * exp2(z - u_seen.y) * (1.0 - lift);
+  v_grain0 = vec4(u_phases[k], unit, 1.0 - (zoom - z));
+  v_grain1 = vec4(u_phases[k + 1], 2.0 * unit, zoom - z);
+}
+|}
+  else "\nvoid grain(float lift) {}\n"
+
+let roof_vertex ~has_grain ~mask ~shift =
+  common ~mask ~shift ^ roof_grain has_grain
+  ^ {|
+uniform vec4 u_over;  // instead of its colour, but for a negative alpha
+flat out mediump vec4 v_colour;
+void main() {
+  vec4 style = style_of(gl_VertexID);
+  float lift = lift_of(style.y);
+  v_colour = u_over.a < 0.0 ? colour_of(style) : u_over;
+  grain(lift);
+  gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), lift);
+  gl_Position.z += behind(style) * gl_Position.w;
+}
 |}
 
-let roof_vertex ~mask ~shift =
-  common mask shift
+(* How far the shadow of a roof goes, Mercator metres. *)
+let shadow_shift =
+  {|
+uniform vec4 u_shadow;  // its direction, pixels per metre, the most pixels
+vec2 shift_of(float metres) { return u_shadow.xy * min(u_shadow.w, u_shadow.z * metres); }
+|}
+
+(* The fills, moved there, as the ends of the shadows. *)
+let shadow_end_vertex ~mask ~shift =
+  common ~mask ~shift ^ shadow_shift
   ^ {|
-void main() { gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), u_lift); }
+void main() {
+  vec2 p = point(gl_VertexID) + shift_of(style_of(gl_VertexID).y);
+  gl_Position = placed(u_scale * (p - u_centre), 0.0);
+}
+|}
+
+let plain_fragment =
+  {|#version 300 es
+precision mediump float;
+uniform vec4 u_colour;
+out vec4 o_colour;
+void main() { o_colour = u_colour; }
 |}
 
 (* The roofs that are not flat ({!Slopes}): of each corner, the part of the way from
-   [u_base] to [u_lift] and the normal. *)
+   the foot to the roof and the normal. *)
 let corners ~mask ~shift =
   Printf.sprintf
     {|
 uniform mediump sampler2D u_corners;
 uniform int u_shift;
-uniform highp float u_base;
 vec4 corner_of(int i) { i += u_shift; return texelFetch(u_corners, ivec2(i & %d, i >> %d), 0); }
 |}
     mask shift
 
-let slope_vertex ~mask ~shift =
-  common mask shift ^ corners ~mask ~shift
+let slope_vertex ~has_grain ~mask ~shift =
+  common ~mask ~shift ^ corners ~mask ~shift ^ roof_grain has_grain
   ^ {|
 uniform vec3 u_light;  // east, north, up
 uniform float u_diffuse;
+flat out mediump vec4 v_colour;
 out mediump float v_shade;
 void main() {
   vec4 c = corner_of(gl_VertexID);
+  vec4 style = style_of(gl_VertexID);
+  float lift = lift_of(style.y);
+  v_colour = colour_of(style);
+  grain(lift);
   vec3 n = normalize(2.0 * c.yzw - 1.0);
   v_shade = max(0.66, 1.0 + u_diffuse * (dot(n, u_light) - u_light.z));
-  gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), mix(u_base, u_lift, c.x));
+  gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), mix(lift_of(style.x), lift, c.x));
 }
 |}
 
@@ -58,15 +142,27 @@ let paper = function
   | Some glsl -> glsl
   | None -> "vec4 paper_fill(vec4 colour) { return colour; }\n"
 
+(* With the steps of the grain from the vertices ({!roof_grain}). *)
+let leaning_paper grain =
+  let given = "uniform vec4 u_grain" in
+  paper grain |> String.split_on_char '\n'
+  |> List.map (fun line ->
+      if String.starts_with ~prefix:given line then
+        let i = line.[String.length given] in
+        Printf.sprintf
+          "flat in highp vec4 v_grain%c;\n#define u_grain%c v_grain%c" i i i
+      else line)
+  |> String.concat "\n"
+
 let roof_fragment grain =
   {|#version 300 es
 precision highp float;
-uniform vec4 u_colour;
+flat in mediump vec4 v_colour;
 out vec4 o_colour;
 |}
-  ^ paper grain
+  ^ leaning_paper grain
   ^ {|uniform float u_opacity;
-void main() { o_colour = paper_fill(u_colour) * u_opacity; }
+void main() { o_colour = paper_fill(v_colour) * u_opacity; }
 |}
 
 let segment =
@@ -79,36 +175,51 @@ const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
 let slope_fragment grain =
   {|#version 300 es
 precision highp float;
-uniform vec4 u_colour;
+flat in mediump vec4 v_colour;
 in mediump float v_shade;
 out vec4 o_colour;
 |}
-  ^ paper grain
+  ^ leaning_paper grain
   ^ {|uniform float u_opacity;
-void main() { o_colour = paper_fill(vec4(min(vec3(1.0), u_colour.rgb * v_shade), u_colour.a)) * u_opacity; }
+void main() { o_colour = paper_fill(vec4(min(vec3(1.0), v_colour.rgb * v_shade), v_colour.a)) * u_opacity; }
 |}
 
 (* Only the walls facing the centre are seen: the others are under their roof. So a
    wall is lit as if it faced the centre, whatever the direction of its ring. *)
 let wall_vertex ~slopes ~mask ~shift =
-  common mask shift ^ segment
+  common ~mask ~shift ^ segment
   ^ (if slopes then
        corners ~mask ~shift
-       ^ "float top(int i) { return mix(u_base, u_lift, corner_of(i).x); }\n\
-          // cut by level: their length means nothing\n\
-          const vec2 small = vec2(0.3, 1.0);\n"
+       ^ {|
+float top(int i, float foot, float roof) { return mix(foot, roof, corner_of(i).x); }
+// Cut by level: the length of a piece means nothing, nor does its height.
+const vec2 small = vec2(0.3, 1.0);
+float darker(float metres) { return 0.6; }
+const float at_foot = 0.0;
+|}
      else
-       "uniform highp float u_base;  // the lift of its foot\n\
-        float top(int i) { return u_lift; }\n\
-        const vec2 small = vec2(3.0, 9.0);\n")
+       {|
+float top(int i, float foot, float roof) { return roof; }
+const vec2 small = vec2(3.0, 9.0);
+float darker(float metres) { return clamp((metres - 10.0) / 35.0, 0.0, 1.0); }
+const float at_foot = 1.0;
+|})
   ^ {|
-uniform highp float u_behind;
+// Of the walls in the shade and in the light, more at the foot: of a low one, a high one.
+uniform vec3 u_low;
+uniform vec3 u_high;
+flat out mediump vec4 v_colour;
+flat out mediump vec3 v_shades;
 out mediump vec2 v_light;  // of the wall, height on it
 void main() {
   int seg = u_first + gl_VertexID / 6, corner = corners[gl_VertexID % 6];
   vec2 a = point(seg), b = point(seg + 1);
   v_light = vec2(0.0);
-  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  vec4 style = style_of(seg);
+  v_colour = colour_of(style);
+  v_shades = mix(u_low, u_high, darker(style.y)) * vec3(1.0, 1.0, at_foot);
+  float foot = lift_of(style.x), roof = lift_of(style.y);
+  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
   a = u_scale * (a - u_centre);
   b = u_scale * (b - u_centre);
   vec2 d = (b - a) * u_half_viewport;
@@ -118,8 +229,10 @@ void main() {
   // The small recesses of a front, of one shade: they would shimmer as the map moves.
   float seen = smoothstep(small.x, small.y, length(d));
   v_light = vec2(0.5 + 0.5 * seen * dot(n, vec2(-0.65, 0.76)), up ? 1.0 : 0.0);
-  gl_Position = placed((corner & 1) == 1 ? b : a, up ? top((corner & 1) == 1 ? seg + 1 : seg) : u_base);
-  gl_Position.z += u_behind * gl_Position.w;  // the roofs they carry
+  gl_Position = placed((corner & 1) == 1 ? b : a, up ? top((corner & 1) == 1 ? seg + 1 : seg, foot, roof) : foot);
+  // Behind the roofs they carry; of two walls at the same place, a tower on the front of
+  // its building, the higher one is seen.
+  gl_Position.z += 1e-4 * (1.5 - style.y / 330.0) * gl_Position.w + behind(style) * gl_Position.w;
 }
 |}
 
@@ -127,70 +240,78 @@ void main() {
 let wall_fragment grain =
   {|#version 300 es
 precision highp float;
-uniform vec4 u_colour;
-uniform vec3 u_shades;  // of the walls in the shade and in the light; more at the foot
+flat in mediump vec4 v_colour;
+flat in mediump vec3 v_shades;
 in mediump vec2 v_light;
 out vec4 o_colour;
 |}
   ^ paper grain
   ^ {|void main() {
   float low = 1.0 - v_light.y;
-  float shade = mix(u_shades.x, u_shades.y, v_light.x) * (1.0 - u_shades.z * low * low);
-  o_colour = paper_fill(vec4(u_colour.rgb * shade, u_colour.a));
+  float shade = mix(v_shades.x, v_shades.y, v_light.x) * (1.0 - v_shades.z * low * low);
+  o_colour = paper_fill(vec4(v_colour.rgb * shade, v_colour.a));
 }
 |}
 
 (* The ground sees less of the sky near a building: a soft shade around its outline,
    whose segments are joined by keeping the darkest. *)
 let contact_vertex ~mask ~shift =
-  common mask shift ^ segment
+  common ~mask ~shift ^ segment
   ^ {|
-uniform mediump float u_half_width;
+uniform vec3 u_reach;  // pixels per metre, the most pixels; the strength
+// In reaches: little is left to do by pixel, as they overlap much.
 out vec2 v_pos;
-flat out float v_len;
+flat out vec2 v_wall;  // its length, the strength
 void main() {
   int seg = u_first + gl_VertexID / 6, corner = corners[gl_VertexID % 6];
   vec2 a = point(seg), b = point(seg + 1);
   v_pos = vec2(0.0);
-  v_len = 0.0;
-  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  v_wall = vec2(0.0);
+  vec4 style = style_of(seg);
+  float r = min(u_reach.y, u_reach.x * (1.5 + 0.25 * min(style.y, 20.0)));
+  // The parts above the ground have none.
+  if (style.x > 0.0) { gl_Position = nowhere; return; }
+  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
   vec2 pa = u_scale * (a - u_centre) * u_half_viewport;
   vec2 pb = u_scale * (b - u_centre) * u_half_viewport;
-  v_len = length(pb - pa);
-  vec2 t = v_len > 1e-6 ? (pb - pa) / v_len : vec2(1.0, 0.0);
-  float r = u_half_width;
-  v_pos = vec2((corner & 1) == 1 ? v_len + r : -r, (corner & 2) == 2 ? r : -r);
-  gl_Position = placed((pa + t * v_pos.x + vec2(-t.y, t.x) * v_pos.y) / u_half_viewport, u_lift);
+  float len = length(pb - pa);
+  vec2 t = len > 1e-6 ? (pb - pa) / len : vec2(1.0, 0.0);
+  float k = len / r;
+  v_wall = vec2(k, u_reach.z * min(1.0, 0.45 + style.y / 35.0));
+  v_pos = vec2((corner & 1) == 1 ? k + 1.0 : -1.0, (corner & 2) == 2 ? 1.0 : -1.0);
+  gl_Position = placed((pa + r * (t * v_pos.x + vec2(-t.y, t.x) * v_pos.y)) / u_half_viewport, 0.0);
 }
 |}
 
 let contact_fragment =
   {|#version 300 es
 precision highp float;
-uniform vec4 u_colour;
-uniform mediump float u_half_width;
 in vec2 v_pos;
-flat in float v_len;
+flat in vec2 v_wall;
 out vec4 o_colour;
 void main() {
-  float along = v_pos.x - clamp(v_pos.x, 0.0, v_len);
-  float c = max(0.0, 1.0 - length(vec2(along, v_pos.y)) / u_half_width);
-  o_colour = u_colour * c * c;
+  float along = v_pos.x - clamp(v_pos.x, 0.0, v_wall.x);
+  float c = max(0.0, 1.0 - length(vec2(along, v_pos.y)));
+  o_colour = vec4(v_wall.y * c * c);
 }
 |}
 
 (* Around the roofs: also their antialiasing. *)
 let edge_vertex ~mask ~shift =
-  common mask shift ^ segment
+  common ~mask ~shift ^ segment
   ^ {|
 uniform mediump float u_half_width;
+flat out mediump vec4 v_colour;
 out float v_across;
 void main() {
   int seg = u_first + gl_VertexID / 6, corner = corners[gl_VertexID % 6];
   vec2 a = point(seg), b = point(seg + 1);
   v_across = 0.0;
-  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-  float k = 1.0 / (1.0 - u_lift);
+  vec4 style = style_of(seg);
+  float lift = lift_of(style.y);
+  v_colour = colour_of(style);
+  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
+  float k = 1.0 / (1.0 - lift);
   vec2 pa = u_scale * (a - u_centre) * u_half_viewport * k;
   vec2 pb = u_scale * (b - u_centre) * u_half_viewport * k;
   vec2 t = (pb - pa) / max(length(pb - pa), 1e-6);
@@ -198,7 +319,7 @@ void main() {
   v_across = (corner & 2) == 2 ? r : -r;
   vec2 p = ((corner & 1) == 1 ? pb + t * u_half_width : pa - t * u_half_width)
          + vec2(-t.y, t.x) * v_across;
-  gl_Position = placed(p / (u_half_viewport * k), u_lift);
+  gl_Position = placed(p / (u_half_viewport * k), lift);
   gl_Position.z -= 1e-4 * gl_Position.w;
 }
 |}
@@ -206,31 +327,30 @@ void main() {
 let edge_fragment =
   {|#version 300 es
 precision mediump float;
-uniform vec4 u_colour;
+flat in mediump vec4 v_colour;
 uniform mediump float u_half_width;
 in highp float v_across;
 out vec4 o_colour;
 void main() {
   float alpha = clamp(u_half_width + 0.5 - abs(v_across), 0.0, 1.0);
-  o_colour = vec4(u_colour.rgb * 0.82, u_colour.a) * (0.7 * alpha);
+  o_colour = vec4(v_colour.rgb * 0.82, v_colour.a) * (0.7 * alpha);
 }
 |}
 
-(* The shadow of a wall on the ground: what it sweeps when moved by [u_shift], paler
+(* The shadow of a wall on the ground: what it sweeps when moved by [shift_of], paler
    further from the building. *)
 let shadow_vertex ~mask ~shift =
-  common mask shift ^ segment
+  common ~mask ~shift ^ segment ^ shadow_shift
   ^ {|
-uniform vec2 u_shift;  // Mercator metres
 out mediump float v_strength;
 void main() {
   int seg = u_first + gl_VertexID / 6, corner = corners[gl_VertexID % 6];
   vec2 a = point(seg), b = point(seg + 1);
   v_strength = 0.0;
-  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
   bool far = (corner & 2) == 2;
   v_strength = far ? 0.5 : 1.0;  // [tip]
-  gl_Position = placed(u_scale * (((corner & 1) == 1 ? b : a) + (far ? u_shift : vec2(0.0)) - u_centre), u_lift);
+  gl_Position = placed(u_scale * (((corner & 1) == 1 ? b : a) + (far ? shift_of(style_of(seg).y) : vec2(0.0)) - u_centre), 0.0);
 }
 |}
 
@@ -275,27 +395,27 @@ void main() {
 }
 |}
 
-type part = Contact | Shadow | Roofs | Walls | Edges | Slopes | Slope_walls
+type part =
+  | Contact
+  | Shadow
+  | Shadow_ends
+  | Roofs
+  | Walls
+  | Edges
+  | Slopes
+  | Slope_walls
+
+module Names = Hashtbl.Make (String)
 
 type prog = {
   p : WebGL.program Js.t;
+  uniforms : Js.Unsafe.any Names.t;
   centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   scale : [ `mat2 ] WebGL.uniformLocation Js.t;
-  lift : Js.number_t WebGL.uniformLocation Js.t;
-  colour : [ `vec4 ] WebGL.uniformLocation Js.t;
-}
-
-(* The uniforms of the walls. *)
-type wall = {
-  shades : [ `vec3 ] WebGL.uniformLocation Js.t;
-  base : Js.number_t WebGL.uniformLocation Js.t;
-  behind : Js.number_t WebGL.uniformLocation Js.t;
-}
-
-type outline = {
-  prog : prog;
-  first : int WebGL.uniformLocation Js.t;
-  half_viewport : [ `vec2 ] WebGL.uniformLocation Js.t;
+  row_shift : int WebGL.uniformLocation Js.t;
+  first : int WebGL.uniformLocation Js.t option;  (** Of the walls and lines. *)
+  half_viewport : [ `vec2 ] WebGL.uniformLocation Js.t option;
+  corner_shift : int WebGL.uniformLocation Js.t option;  (** Of the slopes. *)
 }
 
 type target = {
@@ -307,109 +427,77 @@ type target = {
 
 type t = {
   gl : Gl.ctx;
-  mutable target : target option;
-  roofs : prog;
-  walls : outline;
-  edges : outline;
-  contact : outline;
-  shadow : outline;
-  shift : [ `vec2 ] WebGL.uniformLocation Js.t;
-  opacity : Js.number_t WebGL.uniformLocation Js.t;
+  progs : (part * prog) list;
+  has_grain : bool;
   shade : WebGL.program Js.t;
   shade_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   shade_step : [ `vec2 ] WebGL.uniformLocation Js.t;
-  half_width : Js.number_t WebGL.uniformLocation Js.t;
-  reach : Js.number_t WebGL.uniformLocation Js.t;
-  wall : wall;
-  slope_walls : outline;
-  slope_wall : wall;
-  slopes : prog;
-  slope_base : Js.number_t WebGL.uniformLocation Js.t;
-  slope_opacity : Js.number_t WebGL.uniformLocation Js.t;
-  light : [ `vec3 ] WebGL.uniformLocation Js.t;
-  diffuse : Js.number_t WebGL.uniformLocation Js.t;
-  slope_shift : int WebGL.uniformLocation Js.t;
-  slope_wall_shift : int WebGL.uniformLocation Js.t;
+  mutable target : target option;
+  mutable styles : WebGL.texture Js.t option;
 }
 
 (* The units before are those of the map and of the routes. *)
 let corners_unit = 5
+let rows_unit = 6
+let styles_unit = 7
 
 let create gl ~width ~grain =
   let mask = width - 1 and shift = Line_program.width_shift width in
-  let prog name vertex fragment =
+  let has_grain = Option.is_some grain in
+  let prog part name vertex fragment =
     let p = Gl.program gl ~name ~vertex:(vertex ~mask ~shift) ~fragment in
     gl##useProgram p;
-    gl##uniform1i (Gl.uniform gl p "u_points") 0;
-    {
-      p;
-      centre = Gl.uniform gl p "u_centre";
-      scale = Gl.uniform gl p "u_scale";
-      lift = Gl.uniform gl p "u_lift";
-      colour = Gl.uniform gl p "u_colour";
-    }
+    let unit name u = gl##uniform1i (Gl.uniform gl p name) u in
+    unit "u_points" 0;
+    unit "u_rows" rows_unit;
+    unit "u_styles" styles_unit;
+    let lines, slopes =
+      match part with
+      | Contact | Walls | Edges -> (true, false)
+      | Shadow | Shadow_ends | Roofs -> (false, false)
+      | Slopes -> (false, true)
+      | Slope_walls -> (true, true)
+    in
+    if slopes then unit "u_corners" corners_unit;
+    let given b name = if b then Some (Gl.uniform gl p name) else None in
+    ( part,
+      {
+        p;
+        uniforms = Names.create 8;
+        centre = Gl.uniform gl p "u_centre";
+        scale = Gl.uniform gl p "u_scale";
+        row_shift = Gl.uniform gl p "u_row_shift";
+        first = given (lines || part == Shadow) "u_first";
+        half_viewport = given lines "u_half_viewport";
+        corner_shift = given slopes "u_shift";
+      } )
   in
-  let outline prog =
-    {
-      prog;
-      first = Gl.uniform gl prog.p "u_first";
-      half_viewport = Gl.uniform gl prog.p "u_half_viewport";
-    }
-  in
-  let edges = prog "roof edges" edge_vertex edge_fragment in
-  let shadow = prog "shadows of buildings" shadow_vertex shadow_fragment in
   let shade =
     Gl.program gl ~name:"shade of buildings" ~vertex:shade_vertex
       ~fragment:shade_fragment
   in
   gl##useProgram shade;
   gl##uniform1i (Gl.uniform gl shade "u_cov") 0;
-  let roofs = prog "roofs" roof_vertex (roof_fragment grain) in
-  let contact = prog "foot of buildings" contact_vertex contact_fragment in
-  let walls = prog "walls" (wall_vertex ~slopes:false) (wall_fragment grain) in
-  let slopes = prog "slopes" slope_vertex (slope_fragment grain) in
-  gl##uniform1i (Gl.uniform gl slopes.p "u_corners") corners_unit;
-  let slope_walls =
-    prog "walls of slopes" (wall_vertex ~slopes:true) (wall_fragment grain)
-  in
-  gl##uniform1i (Gl.uniform gl slope_walls.p "u_corners") corners_unit;
-  let wall p =
-    {
-      shades = Gl.uniform gl p "u_shades";
-      base = Gl.uniform gl p "u_base";
-      behind = Gl.uniform gl p "u_behind";
-    }
-  in
   {
     gl;
-    target = None;
-    roofs;
-    walls = outline walls;
-    edges = outline edges;
-    contact = outline contact;
-    shadow =
-      {
-        prog = shadow;
-        first = Gl.uniform gl shadow.p "u_first";
-        half_viewport = Gl.uniform gl edges.p "u_half_viewport";
-      };
-    shift = Gl.uniform gl shadow.p "u_shift";
-    opacity = Gl.uniform gl roofs.p "u_opacity";
+    has_grain;
+    progs =
+      [
+        prog Contact "foot of buildings" contact_vertex contact_fragment;
+        prog Shadow "shadows of buildings" shadow_vertex shadow_fragment;
+        prog Shadow_ends "shadows of roofs" shadow_end_vertex plain_fragment;
+        prog Roofs "roofs" (roof_vertex ~has_grain) (roof_fragment grain);
+        prog Walls "walls" (wall_vertex ~slopes:false) (wall_fragment grain);
+        prog Edges "roof edges" edge_vertex edge_fragment;
+        prog Slopes "slopes" (slope_vertex ~has_grain) (slope_fragment grain);
+        prog Slope_walls "walls of slopes" (wall_vertex ~slopes:true)
+          (wall_fragment grain);
+      ];
     shade;
     shade_colour = Gl.uniform gl shade "u_colour";
     shade_step = Gl.uniform gl shade "u_step";
-    reach = Gl.uniform gl contact.p "u_half_width";
-    wall = wall walls.p;
-    slope_walls = outline slope_walls;
-    slope_wall = wall slope_walls.p;
-    slopes;
-    slope_base = Gl.uniform gl slopes.p "u_base";
-    slope_opacity = Gl.uniform gl slopes.p "u_opacity";
-    light = Gl.uniform gl slopes.p "u_light";
-    diffuse = Gl.uniform gl slopes.p "u_diffuse";
-    slope_shift = Gl.uniform gl slopes.p "u_shift";
-    slope_wall_shift = Gl.uniform gl slope_walls.p "u_shift";
-    half_width = Gl.uniform gl edges.p "u_half_width";
+    target = None;
+    styles = None;
   }
 
 let metres ~cls ~level =
@@ -436,100 +524,60 @@ let grown ~zoom = Float.max 0. (Float.min 1. ((zoom -. from_zoom) /. 0.7))
 
 (* From this zoom on, they lean no more: a roof would hide what is around it. *)
 let still_zoom = 18.
-
-let lift ~metres ~px_per_metre ~dpr ~zoom =
-  let px_per_metre =
-    px_per_metre *. Float.pow 2. (Float.min 0. (still_zoom -. zoom))
-  in
-  Float.min 0.6 (grown ~zoom *. metres *. px_per_metre /. (eye *. dpr))
-
-let prog t = function
-  | Contact -> t.contact.prog
-  | Shadow -> t.shadow.prog
-  | Roofs -> t.roofs
-  | Walls -> t.walls.prog
-  | Edges -> t.edges.prog
-  | Slopes -> t.slopes
-  | Slope_walls -> t.slope_walls.prog
-
+let prog t part = List.assq part t.progs
 let program t part = (prog t part).p
 
-let use t part ~(cam : Camera.t) ~ppu ~w ~h =
-  let gl = t.gl and p = prog t part in
-  gl##useProgram p.p;
-  Gl.turned_scale gl p.scale ~cos:cam.cos ~sin:cam.sin
-    ~sx:(2. *. ppu /. w)
-    ~sy:(2. *. ppu /. h);
-  let viewport o =
-    gl##uniform2f o.half_viewport (Js.float (w /. 2.)) (Js.float (h /. 2.))
-  in
-  match part with
-  | Roofs -> gl##uniform1f t.opacity (Js.float (grown ~zoom:cam.zoom))
-  | Shadow -> ()
-  | Contact -> viewport t.contact
-  | Walls -> viewport t.walls
-  | Slopes -> gl##uniform1f t.slope_opacity (Js.float (grown ~zoom:cam.zoom))
-  | Slope_walls -> viewport t.slope_walls
-  | Edges ->
-      viewport t.edges;
-      gl##uniform1f t.half_width (Js.float (0.5 *. cam.dpr))
+(* Asked once. *)
+let uniform t p name =
+  match Names.find_opt p.uniforms name with
+  | Some l -> Js.Unsafe.coerce l
+  | None ->
+      let l = Gl.uniform t.gl p.p name in
+      Names.add p.uniforms name (Js.Unsafe.inject l);
+      l
 
-let set_colour t part colour ~lift =
-  let p = prog t part in
-  Line_program.set_colour t.gl p.colour colour;
-  t.gl##uniform1f p.lift (Js.float lift)
+(* Of a texture read by texel. *)
+let nearest (gl : Gl.ctx) =
+  let set k v = gl##texParameteri gl##._TEXTURE_2D_ k v in
+  set gl##._TEXTURE_MIN_FILTER_ gl##._NEAREST;
+  set gl##._TEXTURE_MAG_FILTER_ gl##._NEAREST
 
-(* The higher they are, the more the walls differ from the roof, that a tower keeps its
-   shape; low ones stay light. *)
-(* The light comes from the top left of the screen, 40 degrees over the horizon. *)
-let set_slope t (cam : Camera.t) ~dark ~base =
-  let e, n = Camera.unturn cam (-0.5) 0.58 in
-  t.gl##uniform3f t.light (Js.float e) (Js.float n) (Js.float 0.643);
-  t.gl##uniform1f t.diffuse (Js.float (if dark then 0.5 else 0.3));
-  t.gl##uniform1f t.slope_base (Js.float base)
-
-let set_corners t part ~texture ~shift =
+let set_styles t rows =
   let gl = t.gl in
-  gl##activeTexture (gl##._TEXTURE0 + corners_unit);
-  gl##bindTexture gl##._TEXTURE_2D_ texture;
-  gl##activeTexture gl##._TEXTURE0;
-  gl##uniform1i
-    (match part with Slopes -> t.slope_shift | _ -> t.slope_wall_shift)
-    shift
-
-let corners_texture (gl : Gl.ctx) ~width data =
-  let n = Bytes.length data / 4 in
-  let height = max 1 ((n + width - 1) / width) in
-  let padded = Bytes.make (4 * width * height) (Char.chr 0) in
-  Bytes.blit data 0 padded 0 (Bytes.length data);
+  Option.iter (fun tex -> gl##deleteTexture tex) t.styles;
+  let height = max 1 ((Array.length rows + styles_width - 1) / styles_width) in
+  let a = new%js Typed_array.float32Array (4 * styles_width * height) in
+  Array.iteri
+    (fun i (foot, roof, (c : Map_pack.colour), rank) ->
+      let byte v = Float.round (255. *. Float.max 0. (Float.min 1. v)) in
+      let set k v = Typed_array.set a ((4 * i) + k) (Js.float v) in
+      set 0 foot;
+      set 1 roof;
+      set 2 (byte c.r +. (256. *. byte c.g) +. (65536. *. byte c.b));
+      set 3 (float rank))
+    rows;
   let tex = gl##createTexture in
   gl##activeTexture gl##._TEXTURE0;
   gl##bindTexture gl##._TEXTURE_2D_ tex;
-  let set k v = gl##texParameteri gl##._TEXTURE_2D_ k v in
-  set gl##._TEXTURE_MIN_FILTER_ gl##._NEAREST;
-  set gl##._TEXTURE_MAG_FILTER_ gl##._NEAREST;
-  gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RGBA8_ width height;
-  gl##texSubImage2D_fromView gl##._TEXTURE_2D_ 0 0 0 width height gl##._RGBA
-    gl##._UNSIGNED_BYTE_
-    (Typed_array.Bytes.to_uint8Array padded);
-  tex
+  nearest gl;
+  let float_texels : WebGL.pixelType = Js.Unsafe.get gl (Js.string "FLOAT") in
+  gl##texImage2D_fromView gl##._TEXTURE_2D_ 0 gl##._RGBA32F_ styles_width height
+    0 gl##._RGBA float_texels a;
+  t.styles <- Some tex
 
-let set_walls t part ~dark ~base ~metres =
-  let u = match part with Slope_walls -> t.slope_wall | _ -> t.wall in
-  t.gl##uniform1f u.base (Js.float base);
-  (* Of two walls at the same place, a tower on the front of its building, the higher one
-     is seen. *)
-  t.gl##uniform1f u.behind (Js.float (1e-4 *. (1.5 -. (metres /. 330.))));
-  (* A slope is made of several levels: their walls are one, without a foot each. *)
-  let slope = part == Slope_walls in
-  let k =
-    if slope then 0.6 else Float.max 0. (Float.min 1. ((metres -. 10.) /. 35.))
-  in
-  let mix a b = Js.float (a +. (k *. (b -. a))) in
-  let foot a b = if slope then Js.float 0. else mix a b in
-  if dark then
-    t.gl##uniform3f u.shades (mix 0.8 0.62) (mix 1.5 1.8) (foot 0.2 0.35)
-  else t.gl##uniform3f u.shades (mix 0.8 0.56) (mix 0.98 0.88) (foot 0.2 0.3)
+type view = {
+  cam : Camera.t;
+  ppu : float;
+  w : float;
+  h : float;
+  px_per_metre : float;
+  dark : bool;
+  towards : float * float;
+      (** Where a shadow goes on the ground, Mercator metres a pixel. *)
+  phase : float -> float * float;
+      (** Of the grain on the ground at a whole zoom. *)
+  grain_px : float -> float;  (** The units of the grain a pixel, there. *)
+}
 
 (* Paler than the shade at the foot of the walls. *)
 let shadow_strength ~zoom = 0.85 *. grown ~zoom
@@ -537,18 +585,144 @@ let shadow_strength ~zoom = 0.85 *. grown ~zoom
 let shadow_px ~metres ~px_per_metre ~dpr =
   Float.min (36. *. dpr) (0.6 *. metres *. px_per_metre)
 
-let set_shadow t ~zoom (x, y) =
-  let c = shadow_strength ~zoom in
-  Line_program.set_colour t.gl t.shadow.prog.colour
-    { r = 1.; g = 1.; b = 1.; a = c };
-  t.gl##uniform1f t.shadow.prog.lift (Js.float 0.);
-  t.gl##uniform2f t.shift (Js.float x) (Js.float y)
+(* The higher they are, the more the walls differ from the roof, that a tower keeps its
+   shape; low ones stay light. *)
+let walls_shades ~dark =
+  if dark then ((0.8, 1.5, 0.2), (0.62, 1.8, 0.35))
+  else ((0.8, 0.98, 0.2), (0.56, 0.88, 0.3))
 
-let set_shadow_end t ~zoom =
-  let c = tip *. shadow_strength ~zoom in
-  Line_program.set_colour t.gl t.roofs.colour { r = c; g = c; b = c; a = 1. };
-  t.gl##uniform1f t.opacity (Js.float 1.);
-  t.gl##uniform1f t.roofs.lift (Js.float 0.)
+let use t part v =
+  let gl = t.gl and p = prog t part in
+  let zoom = v.cam.zoom and dpr = v.cam.dpr in
+  gl##useProgram p.p;
+  let loc name = uniform t p name in
+  let one name x = gl##uniform1f (loc name) (Js.float x) in
+  let three name (x, y, z) =
+    gl##uniform3f (loc name) (Js.float x) (Js.float y) (Js.float z)
+  and four name (x, y, z, w) =
+    gl##uniform4f (loc name) (Js.float x) (Js.float y) (Js.float z) (Js.float w)
+  in
+  Option.iter
+    (fun tex ->
+      gl##activeTexture (gl##._TEXTURE0 + styles_unit);
+      gl##bindTexture gl##._TEXTURE_2D_ tex;
+      gl##activeTexture gl##._TEXTURE0)
+    t.styles;
+  Gl.turned_scale gl p.scale ~cos:v.cam.cos ~sin:v.cam.sin
+    ~sx:(2. *. v.ppu /. v.w)
+    ~sy:(2. *. v.ppu /. v.h);
+  Option.iter
+    (fun l -> gl##uniform2f l (Js.float (v.w /. 2.)) (Js.float (v.h /. 2.)))
+    p.half_viewport;
+  let grown = grown ~zoom in
+  let rate () =
+    one "u_rate"
+      (grown *. v.px_per_metre
+      *. Float.pow 2. (Float.min 0. (still_zoom -. zoom))
+      /. (eye *. dpr))
+  and shadow () =
+    let x, y = v.towards in
+    four "u_shadow" (x, y, 0.6 *. v.px_per_metre, 36. *. dpr)
+  and roof () =
+    one "u_opacity" grown;
+    if t.has_grain then begin
+      let z0 = Float.floor zoom in
+      four "u_seen" (zoom, z0, v.grain_px z0, 0.);
+      let phases =
+        Array.init 5 (fun i -> v.phase (z0 +. float i))
+        |> Array.to_list
+        |> List.concat_map (fun (x, y) -> [ Js.float x; Js.float y ])
+      in
+      gl##uniform2fv (loc "u_phases") (Js.array (Array.of_list phases))
+    end
+  and walls () =
+    let low, high = walls_shades ~dark:v.dark in
+    three "u_low" low;
+    three "u_high" high
+  in
+  match part with
+  | Contact -> three "u_reach" (v.px_per_metre, 18. *. dpr, grown)
+  | Shadow ->
+      shadow ();
+      let c = shadow_strength ~zoom in
+      four "u_colour" (c, c, c, c)
+  | Shadow_ends ->
+      shadow ();
+      let c = tip *. shadow_strength ~zoom in
+      four "u_colour" (c, c, c, 1.)
+  | Roofs ->
+      rate ();
+      roof ()
+  | Walls | Slope_walls ->
+      rate ();
+      walls ()
+  | Edges ->
+      rate ();
+      one "u_half_width" (0.5 *. dpr)
+  | Slopes ->
+      rate ();
+      roof ();
+      (* The light comes from the top left of the screen, 40 degrees over the horizon. *)
+      let e, n = Camera.unturn v.cam (-0.5) 0.58 in
+      three "u_light" (e, n, 0.643);
+      one "u_diffuse" (if v.dark then 0.5 else 0.3)
+
+let set_over t colour =
+  let c : Map_pack.colour =
+    match colour with
+    | Some (c : Map_pack.colour) ->
+        (* Written as it is: premultiplied, unlike a fill. *)
+        { c with r = c.r *. c.a; g = c.g *. c.a; b = c.b *. c.a }
+    | None -> { r = 0.; g = 0.; b = 0.; a = -1. }
+  in
+  t.gl##uniform4f
+    (uniform t (prog t Roofs) "u_over")
+    (Js.float c.r) (Js.float c.g) (Js.float c.b) (Js.float c.a)
+
+(* [data]: [size] bytes a point. *)
+let bytes_texture (gl : Gl.ctx) ~width ~size ~internal ~format data =
+  let n = Bytes.length data / size in
+  let height = max 1 ((n + width - 1) / width) in
+  let padded = Bytes.make (size * width * height) (Char.chr 0) in
+  Bytes.blit data 0 padded 0 (Bytes.length data);
+  let tex = gl##createTexture in
+  gl##activeTexture gl##._TEXTURE0;
+  gl##bindTexture gl##._TEXTURE_2D_ tex;
+  nearest gl;
+  gl##texStorage2D gl##._TEXTURE_2D_ 1 internal width height;
+  if size = 2 then gl##pixelStorei gl##._UNPACK_ALIGNMENT_ 2;
+  gl##texSubImage2D_fromView gl##._TEXTURE_2D_ 0 0 0 width height format
+    gl##._UNSIGNED_BYTE_
+    (Typed_array.Bytes.to_uint8Array padded);
+  if size = 2 then gl##pixelStorei gl##._UNPACK_ALIGNMENT_ 4;
+  tex
+
+let corners_texture (gl : Gl.ctx) ~width data =
+  bytes_texture gl ~width ~size:4 ~internal:gl##._RGBA8_ ~format:gl##._RGBA data
+
+let rows_texture (gl : Gl.ctx) ~width data =
+  bytes_texture gl ~width ~size:2 ~internal:gl##._RG8_
+    ~format:(Js.Unsafe.get gl (Js.string "RG"))
+    data
+
+let set_chunk t part ~points ~rows ~corners x y =
+  let gl = t.gl in
+  let bind unit tex =
+    gl##activeTexture (gl##._TEXTURE0 + unit);
+    gl##bindTexture gl##._TEXTURE_2D_ tex
+  in
+  bind rows_unit rows;
+  (match part with
+  | Slopes | Slope_walls -> Option.iter (bind corners_unit) corners
+  | _ -> ());
+  gl##activeTexture gl##._TEXTURE0;
+  gl##bindTexture gl##._TEXTURE_2D_ points;
+  gl##uniform2f (prog t part).centre (Js.float x) (Js.float y)
+
+let set_run t part ~rows ~corners =
+  let p = prog t part in
+  t.gl##uniform1i p.row_shift rows;
+  Option.iter (fun l -> t.gl##uniform1i l corners) p.corner_shift
 
 let target t ~w ~h =
   let tw = max 1 ((w + 1) / 2) and th = max 1 ((h + 1) / 2) in
@@ -600,31 +774,9 @@ let draw_shade t ~w ~h ~blend_max ~dark f =
      else { r = 0.20; g = 0.15; b = 0.12; a = 0.34 });
   gl##drawArrays gl##._TRIANGLES 0 3
 
-let set_contact t ~metres ~px_per_metre ~dpr ~zoom =
-  let c = grown ~zoom *. Float.min 1. (0.45 +. (metres /. 35.)) in
-  Line_program.set_colour t.gl t.contact.prog.colour
-    { r = 1.; g = 1.; b = 1.; a = c };
-  t.gl##uniform1f t.contact.prog.lift (Js.float 0.);
-  let reach =
-    Float.min (18. *. dpr)
-      (px_per_metre *. (1.5 +. (0.25 *. Float.min metres 20.)))
-  in
-  t.gl##uniform1f t.reach (Js.float reach)
-
-let set_chunk t part ~texture x y =
-  t.gl##bindTexture t.gl##._TEXTURE_2D_ texture;
-  t.gl##uniform2f (prog t part).centre (Js.float x) (Js.float y)
-
 let draw_outlines t part ~first ~count =
-  let draw o =
-    t.gl##uniform1i o.first first;
-    t.gl##drawArrays t.gl##._TRIANGLES 0 (6 * (count - 1))
-  in
-  match part with
-  | Roofs -> ()
-  | Contact -> draw t.contact
-  | Shadow -> draw t.shadow
-  | Walls -> draw t.walls
-  | Edges -> draw t.edges
-  | Slopes -> ()
-  | Slope_walls -> draw t.slope_walls
+  Option.iter
+    (fun l ->
+      t.gl##uniform1i l first;
+      t.gl##drawArrays t.gl##._TRIANGLES 0 (6 * (count - 1)))
+    (prog t part).first
