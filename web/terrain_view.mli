@@ -24,17 +24,23 @@ val perspective :
   t ->
   Camera.t ->
   views ->
+  h0:float ->
   px_per_metre:float ->
   float * float * float ->
   Perspective.t
 (** For things placed in the box of a view. *)
 
-val draw_heights : t -> (unit -> unit) -> unit
-(** The function draws those of [afar]. *)
-
-val take : t -> int -> unit
-(** The picture just drawn on the canvas is that of [near] (0), [middle] (1) or [afar]
-    (2). *)
+val update :
+  t ->
+  views ->
+  version:int ->
+  h0:float ->
+  heights:(Camera.t -> unit) ->
+  picture:(int -> Camera.t -> unit) ->
+  bool
+(** Draws again some of the pictures, on the canvas: that of [near] (0), [middle] (1) or
+    [afar] (2, with the heights, above [h0]); whether others are still of another view or
+    version. *)
 
 val draw :
   t -> Camera.t -> views -> Perspective.t -> haze:float * float * float -> unit

@@ -7,8 +7,9 @@ type t = {
       (** From the clip space of a view from above and metres above the ground at the
           centre. *)
   heights : WebGL.texture Js.t;  (** Of the ground, metres. *)
-  map : float * float * float * float;
-      (** From this clip space to the texture: scales and offsets. *)
+  map : (float * float * float) * (float * float * float);
+      (** From [(x, y, 1)] in this clip space to the texture. *)
+  above : float;  (** To add to the heights read. *)
   eye : float * float * float;  (** In this space. *)
 }
 
@@ -26,10 +27,11 @@ val make :
   y:float ->
   px_per_metre:float ->
   heights:WebGL.texture Js.t ->
-  height_view:float * float * float ->
+  map:(float * float * float) * (float * float * float) ->
+  above:float ->
   t
 (** Of a view from above of these dimensions, whose centre is [y] above that of the
-    camera; [height_view]: those of the texture. CSS pixels at the camera's zoom. *)
+    camera. CSS pixels at the camera's zoom. *)
 
 val set : Gl.ctx -> WebGL.program Js.t -> t option -> unit
 (** For the program in use. *)

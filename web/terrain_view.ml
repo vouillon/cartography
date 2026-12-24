@@ -3,7 +3,13 @@ open Js_of_ocaml
 (* The map seen from above is drawn three times, as pictures laid on the ground: near the
    centre, around it at half the resolution, and afar from the zoom below. *)
 
-type target = { tex : WebGL.texture Js.t; tw : int; th : int }
+type target = {
+  tex : WebGL.texture Js.t;
+  tw : int;
+  th : int;
+  mutable drawn : (Camera.t * int) option;
+      (** The view from above, and the version of what it shows. *)
+}
 
 type t = {
   gl : Gl.ctx;
@@ -12,6 +18,8 @@ type t = {
   heights : WebGL.texture Js.t;
   heights_fbo : WebGL.framebuffer Js.t;
   mutable pictures : target array;
+  mutable turn : int;
+  mutable drawn_h0 : float;  (** Of the heights, drawn with the last picture. *)
   anisotropy : (int * float) option;
 }
 
@@ -48,22 +56,23 @@ precision highp float;
 uniform sampler2D u_near;
 uniform sampler2D u_middle;
 uniform sampler2D u_afar;
-uniform vec4 u_views[3];  // half sizes, ordinate of the centre
+uniform vec3 u_views[6];  // to the clip space of each picture
 uniform vec4 u_haze;      // colour, distance
 in vec2 v_at;
 in float v_away;
 out vec4 o_colour;
-vec3 look(sampler2D s, vec4 v, out float inside) {
-  vec2 q = (v_at - vec2(0.0, v.z)) / v.xy;
+vec3 look(sampler2D s, vec3 vx, vec3 vy, out float inside) {
+  vec3 at = vec3(v_at, 1.0);
+  vec2 q = vec2(dot(at, vx), dot(at, vy));
   vec2 e = abs(q);
   inside = 1.0 - smoothstep(0.90, 0.98, max(e.x, e.y));
   return texture(s, 0.5 + 0.5 * q).rgb;
 }
 void main() {
   float a, b, c;
-  vec3 near = look(u_near, u_views[0], a);
-  vec3 middle = look(u_middle, u_views[1], b);
-  vec3 afar = look(u_afar, u_views[2], c);
+  vec3 near = look(u_near, u_views[0], u_views[1], a);
+  vec3 middle = look(u_middle, u_views[2], u_views[3], b);
+  vec3 afar = look(u_afar, u_views[4], u_views[5], c);
   vec3 colour = mix(mix(afar, middle, b), near, a);
   float haze = 1.0 - exp(-pow(max(0.0, v_away / u_haze.w - 1.0) * 0.45, 1.6));
   o_colour = vec4(mix(colour, u_haze.rgb, haze), 1.0);
@@ -123,7 +132,7 @@ let create (gl : Gl.ctx) =
                 8. ))
         in
         Some
-          { gl; program; vao; heights; heights_fbo; pictures = [||]; anisotropy }
+          { gl; program; vao; heights; heights_fbo; pictures = [||]; turn = 0; drawn_h0 = 0.; anisotropy }
       with Failure e ->
         Gl.report e;
         None)
@@ -170,9 +179,36 @@ let views (cam : Camera.t) =
     afar_box = (2. *. w, 2. *. h, y2);
   }
 
-let perspective t (cam : Camera.t) v ~px_per_metre (half_width, half_height, y) =
+(* From (x, y, 1), CSS pixels from the centre of the view, to the clip space of a view
+   from above, that may be of a moment before. *)
+let affine (cam : Camera.t) (c : Camera.t) =
+  let s = Camera.pixels_per_unit cam and s' = Camera.pixels_per_unit c in
+  let at x y =
+    let e, n = Camera.unturn cam (x /. s) (y /. s) in
+    let x, y =
+      Camera.turn c ((cam.cx +. e -. c.cx) *. s') ((cam.cy +. n -. c.cy) *. s')
+    in
+    (2. *. x /. c.width, 2. *. y /. c.height)
+  in
+  let x0, y0 = at 0. 0. and x1, y1 = at 1000. 0. and x2, y2 = at 0. 1000. in
+  ( ((x1 -. x0) /. 1000., (x2 -. x0) /. 1000., x0),
+    ((y1 -. y0) /. 1000., (y2 -. y0) /. 1000., y0) )
+
+let perspective t (cam : Camera.t) v ~h0 ~px_per_metre
+    (half_width, half_height, y) =
+  let drawn =
+    match t.pictures.(2).drawn with Some (c, _) -> c | None -> v.afar
+  in
+  let mx, my = affine cam drawn in
+  let of_box (a, b, c) =
+    ( 0.5 *. a *. half_width,
+      0.5 *. b *. half_height,
+      0.5 +. (0.5 *. (c +. (b *. y))) )
+  in
   Perspective.make cam ~half_width ~half_height ~y ~px_per_metre
-    ~heights:t.heights ~height_view:v.afar_box
+    ~heights:t.heights
+    ~map:(of_box mx, of_box my)
+    ~above:(t.drawn_h0 -. h0)
 
 let draw_heights t f =
   let gl = t.gl in
@@ -186,8 +222,7 @@ let draw_heights t f =
   gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
   gl##enable gl##._BLEND
 
-(* Keeps what was just drawn. *)
-let take t i =
+let make_pictures t =
   let gl = t.gl in
   let w = gl##.drawingBufferWidth and h = gl##.drawingBufferHeight in
   gl##activeTexture gl##._TEXTURE0;
@@ -216,11 +251,70 @@ let take t i =
                   : Js.Unsafe.any))
             t.anisotropy;
           gl##texStorage2D gl##._TEXTURE_2D_ levels gl##._RGB8_ w h;
-          { tex; tw = w; th = h })
-  end;
-  gl##bindTexture gl##._TEXTURE_2D_ t.pictures.(i).tex;
-  gl##copyTexSubImage2D gl##._TEXTURE_2D_ 0 0 0 0 0 w h;
+          { tex; tw = w; th = h; drawn = None })
+  end
+
+(* Keeps what was just drawn. *)
+let take t i =
+  let gl = t.gl in
+  let p = t.pictures.(i) in
+  gl##activeTexture gl##._TEXTURE0;
+  gl##bindTexture gl##._TEXTURE_2D_ p.tex;
+  gl##copyTexSubImage2D gl##._TEXTURE_2D_ 0 0 0 0 0 p.tw p.th;
   gl##generateMipmap gl##._TEXTURE_2D_
+
+(* The pictures lie on the ground: they stay right as the view moves, as far as they
+   reach. So at most one is drawn a frame, the near one every other time, but for those
+   that would be missed. *)
+let update t v ~version ~h0 ~heights ~picture =
+  make_pictures t;
+  let wanted = [| v.near; v.middle; v.afar |] in
+  let same (a : Camera.t) (b : Camera.t) =
+    a.cx =. b.cx && a.cy =. b.cy && a.zoom =. b.zoom && a.bearing =. b.bearing
+  in
+  let fresh i =
+    match t.pictures.(i).drawn with
+    | Some (c, n) -> n = version && same c wanted.(i)
+    | None -> false
+  and missed i =
+    match t.pictures.(i).drawn with
+    | None -> true
+    | Some (c, _) ->
+        let w = wanted.(i) in
+        let x, y = Camera.offset w (c.cx, c.cy) in
+        let reach = if i = 0 then 0.45 else 0.12 in
+        Float.abs (c.zoom -. w.zoom) >. 0.5
+        || Float.abs x >. reach *. w.width
+        || Float.abs y >. reach *. w.height
+        || i > 0
+           && Float.abs (Camera.difference c.bearing w.bearing) >. 15.
+  in
+  let draw i =
+    if i = 2 then begin
+      draw_heights t (fun () -> heights v.afar);
+      t.drawn_h0 <- h0
+    end;
+    picture i wanted.(i);
+    take t i;
+    let c = wanted.(i) in
+    t.pictures.(i).drawn <- Some ({ c with cx = c.cx }, version)
+  in
+  let all = [ 2; 1; 0 ] in
+  (match List.filter missed all with
+  | [] ->
+      let order = [| 0; 1; 0; 2 |] in
+      let rec next n =
+        if n < 4 then
+          let i = order.((t.turn + n) land 3) in
+          if fresh i then next (n + 1)
+          else begin
+            t.turn <- (t.turn + n + 1) land 3;
+            draw i
+          end
+      in
+      next 0
+  | l -> List.iter draw l);
+  not (List.for_all fresh all)
 
 let draw t (cam : Camera.t) v tilt ~haze:(r, g, b) =
   let gl = t.gl in
@@ -238,18 +332,26 @@ let draw t (cam : Camera.t) v tilt ~haze:(r, g, b) =
   let four name x y z w =
     gl##uniform4f (u name) (Js.float x) (Js.float y) (Js.float z) (Js.float w)
   in
+  let three name (x, y, z) =
+    gl##uniform3f (u name) (Js.float x) (Js.float y) (Js.float z)
+  in
   let d = Camera.eye_distance cam in
   let _, hh, y = v.afar_box in
   four "u_grid" (cam.width /. 2.) (y -. hh) (y +. hh) (cam.tsin /. d);
   let hw, hh, y = v.afar_box in
   four "u_far" hw hh y 0.;
   List.iteri
-    (fun i (name, (w, h, y)) ->
+    (fun i (name, wanted) ->
       gl##activeTexture (gl##._TEXTURE0 + first_unit + i);
       gl##bindTexture gl##._TEXTURE_2D_ t.pictures.(i).tex;
       gl##uniform1i (u name) (first_unit + i);
-      four (Printf.sprintf "u_views[%d]" i) w h y 0.)
-    [ ("u_near", v.near_box); ("u_middle", v.middle_box); ("u_afar", v.afar_box) ];
+      let c =
+        match t.pictures.(i).drawn with Some (c, _) -> c | None -> wanted
+      in
+      let mx, my = affine cam c in
+      three (Printf.sprintf "u_views[%d]" (2 * i)) mx;
+      three (Printf.sprintf "u_views[%d]" ((2 * i) + 1)) my)
+    [ ("u_near", v.near); ("u_middle", v.middle); ("u_afar", v.afar) ];
   four "u_haze" r g b (1.25 *. d);
   gl##bindVertexArray t.vao;
   gl##drawElements gl##._TRIANGLES (6 * columns * rows) gl##._UNSIGNED_INT_ 0;

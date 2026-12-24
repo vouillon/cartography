@@ -3,7 +3,8 @@ open Js_of_ocaml
 type t = {
   matrix : float array;
   heights : WebGL.texture Js.t;
-  map : float * float * float * float;
+  map : (float * float * float) * (float * float * float);
+  above : float;
   eye : float * float * float;
 }
 
@@ -13,10 +14,13 @@ let glsl =
   {|uniform mediump int u_tilted;
 uniform highp mat4 u_tilt;
 uniform highp sampler2D u_heights;
-uniform highp vec4 u_height_map;
+uniform highp vec3 u_height_x;
+uniform highp vec3 u_height_y;
+uniform highp float u_above;
 uniform highp vec3 u_eye;
 highp float ground(highp vec2 p) {
-  return textureLod(u_heights, p * u_height_map.xy + u_height_map.zw, 0.0).r;
+  highp vec3 q = vec3(p, 1.0);
+  return textureLod(u_heights, vec2(dot(q, u_height_x), dot(q, u_height_y)), 0.0).r + u_above;
 }
 // From the clip space of the view from above, and metres over the ground
 highp vec4 tilted(highp vec2 p, highp float metres) {
@@ -38,7 +42,7 @@ bool hidden(highp vec2 p) {
 (* From the ground, as the screen when seen from above: CSS pixels to the right, up and
    above, from the centre. *)
 let make (cam : Camera.t) ~half_width ~half_height ~y ~px_per_metre ~heights
-    ~height_view:(hw, hh, hy) =
+    ~map ~above =
   let d = Camera.eye_distance cam in
   let c = cam.tcos and s = cam.tsin in
   let near = 0.05 *. d and far = 12. *. d in
@@ -56,11 +60,8 @@ let make (cam : Camera.t) ~half_width ~half_height ~y ~px_per_metre ~heights
         0.; y *. c *. sy; (a *. d0) +. b; d0;
       |] [@ocamlformat "disable"];
     heights;
-    map =
-      ( half_width /. hw /. 2.,
-        half_height /. hh /. 2.,
-        0.5,
-        0.5 +. ((y -. hy) /. hh /. 2.) );
+    map;
+    above;
     eye = (0., ((-.d *. s) -. y) /. half_height, d *. c /. k);
   }
 
@@ -73,9 +74,12 @@ let set (gl : Gl.ctx) p tilt =
       gl##uniform1i (u "u_tilted") 1;
       gl##uniformMatrix4fv (u "u_tilt") Js._false
         (Js.array (Array.map Js.float t.matrix));
-      let x, y, z, w = t.map in
-      gl##uniform4f (u "u_height_map") (Js.float x) (Js.float y) (Js.float z)
-        (Js.float w);
+      let three name (x, y, z) =
+        gl##uniform3f (u name) (Js.float x) (Js.float y) (Js.float z)
+      in
+      three "u_height_x" (fst t.map);
+      three "u_height_y" (snd t.map);
+      gl##uniform1f (u "u_above") (Js.float t.above);
       let x, y, z = t.eye in
       gl##uniform3f (u "u_eye") (Js.float x) (Js.float y) (Js.float z);
       gl##activeTexture (gl##._TEXTURE0 + unit_);

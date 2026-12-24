@@ -51,6 +51,9 @@ val eye_distance : t -> float
 val drag : t -> float * float -> float * float -> unit
 (** What was under the first position is then under the second. *)
 
+val near_screen : t -> margin:float -> float * float -> bool
+(** In the view tilted or this close, and not too far away for a name. *)
+
 val on_plane : t -> float -> float * float -> float * float
 (** The point of the frame seen at a position of the screen, were the ground
     flat, so many CSS pixels above the centre. *)

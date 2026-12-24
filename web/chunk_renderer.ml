@@ -4039,8 +4039,8 @@ let draw ?labels ?relief ?(stage = All) t (cam : Camera.t) passes =
   (* getError waits for the GPU process: a stall of 1 to 5 ms per frame when it is busy
      (measured on the zoom benchmark, more while label images are uploaded). Checked
      every 64 frames, and when the errors are read (__map.errors). *)
-  t.draws <- t.draws + 1;
-  if t.draws land 63 = 1 then Gl.check gl "drawing";
+  if stage != Ground then t.draws <- t.draws + 1;
+  if stage != Ground && t.draws land 63 = 1 then Gl.check gl "drawing";
   {
     Renderer.draw_calls = !calls + tc + lc + oc;
     triangles = !triangles;

@@ -102,7 +102,9 @@ type app = {
   mutable base : float;
       (** The height of the centre of the view tilted, metres; nan: that of the
           ground there. *)
-  mutable tilting : bool;  (** The camera's still moves. *)
+  mutable tilting : bool;  (** The camera's still moves, or a picture is late. *)
+  mutable version : int;  (** Of what the map shows. *)
+  mutable changed : bool;  (** Since the last frame, maybe. *)
   mutable tilt : tilt option;
   mutable make_tilt : unit -> tilt option;
   mutable update_tilt : unit -> unit;
@@ -280,44 +282,44 @@ let draw_tilted app tilt r l =
       Tree_layer.set_trees (Chunk_renderer.trees r) ~version trees;
       Label_layer.set_contours ll cam ~step:0 (Some []))
     app.labels;
-  Terrain_view.draw_heights tilt.view (fun () ->
-      Relief.draw_heights tilt.afar_relief app.frame v.afar ~h0);
-  let picture i cam relief loader =
-    let s =
-      Chunk_renderer.draw ?relief ~stage:Ground r cam (Chunk_loader.passes loader)
-    in
-    Terrain_view.take tilt.view i;
-    s
+  let stats = ref Renderer.{ draw_calls = 0; triangles = 0; segments = 0 } in
+  let count (b : Renderer.stats) =
+    let a = !stats in
+    stats :=
+      {
+        draw_calls = a.draw_calls + b.draw_calls;
+        triangles = a.triangles + b.triangles;
+        segments = a.segments + b.segments;
+      }
   in
-  let add (a : Renderer.stats) (b : Renderer.stats) : Renderer.stats =
-    {
-      draw_calls = a.draw_calls + b.draw_calls;
-      triangles = a.triangles + b.triangles;
-      segments = a.segments + b.segments;
-    }
+  let pending =
+    Terrain_view.update tilt.view v ~version:app.version ~h0
+      ~heights:(fun c -> Relief.draw_heights tilt.afar_relief app.frame c ~h0)
+      ~picture:(fun i c ->
+        let relief, loader =
+          if i < 2 then (relief, l)
+          else
+            ( (if app.relief_enabled then Some tilt.afar_relief else None),
+              tilt.afar_loader )
+        in
+        count
+          (Chunk_renderer.draw ?relief ~stage:Ground r c
+             (Chunk_loader.passes loader)))
   in
-  let afar =
-    picture 2 v.afar
-      (if app.relief_enabled then Some tilt.afar_relief else None)
-      tilt.afar_loader
-  in
-  let middle = picture 1 v.middle relief l in
-  let near = picture 0 v.near relief l in
   let px_per_metre =
     Tree_layer.ground app.frame cam.cy *. Camera.pixels_per_unit cam
   in
-  let place = Terrain_view.perspective tilt.view cam v ~px_per_metre in
+  let place = Terrain_view.perspective tilt.view cam v ~h0 ~px_per_metre in
   let haze =
     match app.theme with
     | Map_theme.Dark -> (0.09, 0.11, 0.15)
     | _ -> (0.80, 0.87, 0.93)
   in
   Terrain_view.draw tilt.view cam v (place v.afar_box) ~haze;
-  let raised =
-    Chunk_renderer.draw
-      ~stage:(Raised (place v.middle_box))
-      r v.middle (Chunk_loader.passes l)
-  in
+  count
+    (Chunk_renderer.draw
+       ~stage:(Raised (place v.middle_box))
+       r v.middle (Chunk_loader.passes l));
   let n =
     match app.labels with
     | None -> 0
@@ -327,8 +329,7 @@ let draw_tilted app tilt r l =
           ~tilt:(place (cam.width /. 2., cam.height /. 2., 0.))
           ll cam
   in
-  let s = add (add afar middle) (add near raised) in
-  ({ s with draw_calls = s.draw_calls + n + 1 }, moving)
+  ({ !stats with draw_calls = !stats.draw_calls + n + 1 }, moving || pending)
 
 let draw_scene app =
   sync_label_bearing app;
@@ -382,8 +383,10 @@ let draw_scene app =
       Chunk_renderer.draw ?labels ?relief:active_relief r app.cam
         (Chunk_loader.passes l)
 
-let rec render app =
+let rec render ?(changed = true) app =
   if not app.context_lost then begin
+    if changed then app.version <- app.version + 1;
+    app.changed <- false;
     resize app;
     let t0 = now () in
     app.stats <- draw_scene app;
@@ -415,13 +418,13 @@ let rec render app =
       end
     end;
     (* Label fades, or runnable time-sliced placement/raster work: another frame. *)
-    if label_anim || app.tilting then request app
+    if label_anim || app.tilting then request_frame app
   end
 
 (* Redraws at the next animation frame, once, only when something changed; while
    the camera is in motion (a fling, a wheel ease), it is advanced to the frame's
    time first and the next frame requested, until the motion ends. *)
-and request app =
+and request_frame app =
   if not (app.scheduled || app.held || app.context_lost) then begin
     app.scheduled <- true;
     ignore
@@ -430,10 +433,14 @@ and request app =
               app.scheduled <- false;
               if not (app.held || app.context_lost) then begin
                 let moving = Motion.step app.motion (Js.to_float ts) in
-                render app;
-                if moving then request app
+                render ~changed:app.changed app;
+                if moving then request_frame app
               end)))
   end
+
+let request app =
+  app.changed <- true;
+  request_frame app
 
 (* ---- Interaction: drag to pan, wheel or pinch to zoom ---- *)
 
@@ -4191,6 +4198,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       pitch = 0.;
       base = Float.nan;
       tilting = false;
+      version = 0;
+      changed = false;
       tilt = None;
       make_tilt = (fun () -> None);
       update_tilt = ignore;

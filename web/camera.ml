@@ -100,6 +100,14 @@ let to_screen c p =
   let x, y = offset c p in
   ((c.width /. 2.) +. x, (c.height /. 2.) -. y)
 
+let near_screen c ~margin p =
+  let x, y = offset c p in
+  let s = pixels_per_unit c in
+  let _, py = turn c ((fst p -. c.cx) *. s) ((snd p -. c.cy) *. s) in
+  Float.abs x <. (c.width /. 2.) +. margin
+  && Float.abs y <. (c.height /. 2.) +. margin
+  && py *. c.tsin <. 1.7 *. eye_distance c
+
 (* The point of the plane [z] CSS pixels above the centre that is seen there. *)
 let on_plane c z (px, py) =
   let s = pixels_per_unit c in

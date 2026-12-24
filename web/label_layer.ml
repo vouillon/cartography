@@ -2146,7 +2146,8 @@ let layout t (cam : Camera.t) =
           else None
         in
         if
-          (has_text it && Option.is_none text)
+          Camera.tilted cam && not (Camera.near_screen cam ~margin:200. (it.p.x, it.p.y))
+          || (has_text it && Option.is_none text)
           || (c.icon >=. 1. && Option.is_none icon)
         then None
         else begin
