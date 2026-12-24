@@ -104,6 +104,13 @@ let part_class = function
 
 let part_codes = -1 :: List.init last Fun.id
 
+module By_name = Hashtbl.Make (String)
+
+let part_code =
+  let codes = By_name.create 64 in
+  List.iter (fun i -> By_name.replace codes (part_class i) i) part_codes;
+  fun cls -> By_name.find_opt codes cls
+
 (* Not drawn: a part that is all slopes. *)
 let hidden_part = "building_part_hidden"
 
@@ -237,7 +244,7 @@ let part_extent ~cls ~bucket =
       Some (base +. (from *. (top -. base)), base +. (upto *. (top -. base)))
   | None ->
       if String.starts_with ~prefix:"building_part" cls then
-        List.find_opt (fun i -> String.equal cls (part_class i)) part_codes
+        part_code cls
         |> Option.map (fun i ->
             let bucket = bucket land 15 in
             if i < 0 then (0., heights.(min last (high + 1 + bucket)))

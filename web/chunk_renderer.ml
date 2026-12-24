@@ -609,6 +609,9 @@ type t = {
   extents : (float * float) option array;
       (* By class and bucket: {!Extrude.extent}. *)
   slopes : int option array; (* By class: {!Building_height.slope_piece}. *)
+  slope_extents : (float * float) option array;
+      (** By class and bucket: {!Building_height.part_extent} of the sloping
+          parts, too slow to find again for each chunk. *)
   shadows : bool;  (** Subtle 2.5D building drop-shadows at high zoom. *)
   mutable theme : Map_theme.t;
   mutable routes : Map_theme.routes;
@@ -1048,6 +1051,15 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
            extents);
       styled = None;
       slopes = Array.map Building_height.slope_piece m.classes;
+      slope_extents =
+        Array.init
+          (Array.length m.classes * m.buckets)
+          (fun key ->
+            let cls = m.classes.(key / m.buckets) in
+            match Building_height.slope_piece cls with
+            | None -> None
+            | Some _ ->
+                Building_height.part_extent ~cls ~bucket:(key mod m.buckets));
       tall =
         (if depth then begin
            let ex =
@@ -1573,7 +1585,9 @@ let restyle_tall t ex =
   end
 
 (* The runs of the buildings of a chunk: of flat roofs, and of the others. *)
-let tall_runs t ~origin_y get (groups : group option array) =
+(* [read ~first ~count]: the coordinates of these points of the chunk, by their place in
+   it. *)
+let tall_runs t ~origin_y read (groups : group option array) =
   let m = t.manifest in
   let found = ref [] and points = ref 0 in
   if Option.is_some t.tall then
@@ -1628,10 +1642,7 @@ let tall_runs t ~origin_y get (groups : group option array) =
           | Some piece ->
               at_corner := !at_corner + g.point_count;
               let base, top =
-                Option.value ~default:(0., 0.)
-                  (Building_height.part_extent
-                     ~cls:m.classes.(key / m.buckets)
-                     ~bucket:(key mod m.buckets))
+                Option.value ~default:(0., 0.) t.slope_extents.(key)
               in
               slopes :=
                 {
@@ -1650,7 +1661,17 @@ let tall_runs t ~origin_y get (groups : group option array) =
             let ground = 1. /. Tree_layer.ground m.frame origin_y in
             Some
               (Extrude.corners_texture t.gl ~width
-                 (Slopes.corners ~get ~ground l))
+                 (let first =
+                    List.fold_left
+                      (fun i (g : Slopes.group) -> min i g.first)
+                      max_int l
+                  and last =
+                    List.fold_left
+                      (fun i (g : Slopes.group) -> max i (g.first + g.count))
+                      0 l
+                  in
+                  let get = read ~first ~count:(last - first) in
+                  Slopes.corners ~get ~ground l))
       in
       let edge f pick =
         List.fold_left
@@ -1704,7 +1725,11 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
           end
         done)
       groups;
-  let tall_runs = tall_runs t ~origin_y (Bigarray.Array1.get xy) groups_arr in
+  let tall_runs =
+    tall_runs t ~origin_y
+      (fun ~first:_ ~count:_ -> Bigarray.Array1.get xy)
+      groups_arr
+  in
   let has_elements = Option.is_some elements in
   let layered_mask =
     run_mask t.manifest t.manifest.layers t.layered_runs has_elements groups_arr
@@ -1941,7 +1966,19 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
   end
   else t.last_check_ms <- 0.;
   let tall_runs =
-    tall_runs t ~origin_y:d.origin_y (get_f32 d.points) groups_arr
+    (* Copied at once: reading each number from the typed array is slow. *)
+    let read ~first ~count =
+      let bytes =
+        Typed_array.Bytes.of_uint8Array
+          (new%js Typed_array.uint8Array_inBuffer
+             d.points##.buffer
+             (d.points##.byteOffset + (8 * first))
+             (8 * count))
+      in
+      fun i ->
+        Int32.float_of_bits (Bytes.get_int32_le bytes (4 * (i - (2 * first))))
+    in
+    tall_runs t ~origin_y:d.origin_y read groups_arr
   in
   let has_elements = Option.is_some elements in
   let layered_mask = run_mask m m.layers t.layered_runs has_elements groups_arr
