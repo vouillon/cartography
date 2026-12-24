@@ -1601,6 +1601,12 @@ let stats t =
     early_labels = t.early_labels;
   }
 
+let complete t =
+  t.pages_ok
+  && (List.for_all (loaded t) t.visible
+     || t.fallback > 0
+        && abs (t.fallback - Option.value ~default:0 t.tier) <= 1)
+
 let settled t =
   List.is_empty t.live && t.queue_len = 0 && t.decoding = 0 && t.inflating = 0
   && t.wide_pages_ok

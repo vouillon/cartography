@@ -24,6 +24,7 @@ type t = {
   mutable turn : int;
   height_views : Camera.t option array;
       (** North up; of the layers, of the pictures from the third. *)
+  waiting : float array;  (** Since when each waits for its heights, or [nan]. *)
   drawn_h0 : float array;  (** Of the heights, drawn with their picture. *)
   anisotropy : (int * float) option;
 }
@@ -166,7 +167,7 @@ let create (gl : Gl.ctx) =
                 8. ))
         in
         Some
-          { gl; program; vao; meshes; heights; heights_fbo; pictures = [||]; turn = 0; height_views = Array.make 3 None; drawn_h0 = Array.make 3 0.; anisotropy }
+          { gl; program; vao; meshes; heights; heights_fbo; pictures = [||]; turn = 0; height_views = Array.make 3 None; drawn_h0 = Array.make 3 0.; waiting = Array.make 5 Float.nan; anisotropy }
       with Failure e ->
         Gl.report e;
         None)
@@ -195,7 +196,8 @@ let count (cam : Camera.t) ~below =
       0.
       [ (0., 0.); (cam.width, 0.) ]
   in
-  if most <=. 1. || cam.zoom <. 7. then 3
+  (* One more than needed, there already when the map is zoomed out. *)
+  if cam.zoom <. 7. then 3
   else if most <=. 4. || cam.zoom <. 9. then 4
   else 5
 
@@ -250,7 +252,15 @@ let affine (cam : Camera.t) (c : Camera.t) =
   ( ((x1 -. x0) /. 1000., (x2 -. x0) /. 1000., x0),
     ((y1 -. y0) /. 1000., (y2 -. y0) /. 1000., y0) )
 
-let perspective t (cam : Camera.t) (v : views) ~h0 ~px_per_metre
+(* The pictures that are there: the further ones wait for their heights. *)
+let shown (t : t) (v : views) =
+  let n = min (Array.length v.pictures) (Array.length t.pictures) in
+  let rec go i =
+    if i < n && Option.is_some t.pictures.(i).drawn then go (i + 1) else i
+  in
+  max 3 (go 0)
+
+let perspective (t : t) (cam : Camera.t) (v : views) ~h0 ~px_per_metre
     (half_width, half_height, y) =
   let of_box (a, b, c) =
     ( 0.5 *. a *. half_width,
@@ -258,7 +268,7 @@ let perspective t (cam : Camera.t) (v : views) ~h0 ~px_per_metre
       0.5 +. (0.5 *. (c +. (b *. y))) )
   in
   let layers =
-    List.init (Array.length v.pictures - 2) (fun i ->
+    List.init (shown t v - 2) (fun i ->
         let c =
           match t.height_views.(i) with
           | Some c -> c
@@ -372,7 +382,7 @@ let heights_from_above (cam : Camera.t) layer =
 (* The pictures lie on the ground: they stay right as the view moves, as far as they
    reach. So at most one is drawn a frame, the near one every other time, but for those
    that would be missed. *)
-let update t (cam : Camera.t) (v : views) ~version ~h0 ~heights ~picture =
+let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ready ~heights ~picture =
   let wanted = v.pictures in
   let n = Array.length wanted in
   make_pictures t n;
@@ -403,6 +413,20 @@ let update t (cam : Camera.t) (v : views) ~version ~h0 ~heights ~picture =
         || i > 0
            && Float.abs (Camera.difference c.bearing w.bearing) >. 15.
   in
+  let time = Js.to_float Performance.performance##now in
+  (* Drawn without its relief, the ground would be flat for a moment: rather what was drawn
+     before, or what is under it. Not for ever, should the heights never come. *)
+  let can i =
+    if ready i then begin
+      t.waiting.(i) <- Float.nan;
+      true
+    end
+    else begin
+      if Float.is_nan t.waiting.(i) then t.waiting.(i) <- time;
+      (i < 3 && Option.is_none t.pictures.(i).drawn)
+      || time -. t.waiting.(i) >. 4000.
+    end
+  in
   let draw i =
     if i >= 2 then begin
       let layer = i - 2 in
@@ -416,7 +440,7 @@ let update t (cam : Camera.t) (v : views) ~version ~h0 ~heights ~picture =
     let c = wanted.(i) in
     t.pictures.(i).drawn <- Some ({ c with cx = c.cx }, version)
   in
-  let all = List.init n (fun i -> n - 1 - i) in
+  let all = List.filter can (List.init n (fun i -> n - 1 - i)) in
   (match List.filter missed all with
   | [] ->
       let order = [| 0; 1; 0; 2; 0; 1; 3; 2; 0; 1; 4; 2 |] in
@@ -424,7 +448,7 @@ let update t (cam : Camera.t) (v : views) ~version ~h0 ~heights ~picture =
       let rec next k =
         if k < len then
           let i = order.((t.turn + k) mod len) in
-          if i >= n || fresh i then next (k + 1)
+          if i >= n || fresh i || not (List.memq i all) then next (k + 1)
           else begin
             t.turn <- (t.turn + k + 1) mod len;
             draw i
@@ -434,7 +458,7 @@ let update t (cam : Camera.t) (v : views) ~version ~h0 ~heights ~picture =
   | l -> List.iter draw l);
   not (List.for_all fresh all)
 
-let draw t (cam : Camera.t) (v : views) tilt ~px_per_metre ~haze:(r, g, b) =
+let draw (t : t) (cam : Camera.t) (v : views) tilt ~px_per_metre ~haze:(r, g, b) =
   let gl = t.gl in
   gl##viewport 0 0 gl##.drawingBufferWidth gl##.drawingBufferHeight;
   gl##disable gl##._BLEND;
@@ -456,7 +480,7 @@ let draw t (cam : Camera.t) (v : views) tilt ~px_per_metre ~haze:(r, g, b) =
   let d = Camera.eye_distance cam in
   let hw, hh, y = v.afar_box in
   four "u_far" hw hh y 0.;
-  let n = Array.length v.pictures in
+  let n = shown t v in
   gl##uniform1i (u "u_count") n;
   List.iteri
     (fun i name ->

@@ -236,6 +236,10 @@ type label_request = {
 val label_request : t -> label_request
 val stats : t -> stats
 
+val complete : t -> bool
+(** What {!passes} draws has everything for the view, perhaps from the next tier: not only
+    the main lines of the coarsest one. *)
+
 val settled : t -> bool
 (** Nothing in flight and the current tier complete, its label chunks included.
 *)

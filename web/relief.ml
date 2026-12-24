@@ -314,6 +314,7 @@ type layer = {
   states : status Int_tbl.t;
   wanted : unit Int_tbl.t;
   mutable pending : int;
+  mutable reserve : Dem_stack.tile list;  (** Coarser ones, kept too. *)
   mutable visible : Dem_stack.tile list;
   mutable evictions : int;
   mutable fallbacks : int;
@@ -421,6 +422,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     lru = Lru.create ();
     pending = 0;
     visible = [];
+    reserve = [];
     evictions = 0;
     fallbacks = 0;
     cached = None;
@@ -646,7 +648,29 @@ let same_view (a : Camera.t) (b : Camera.t) =
 
 (* A frame first protects its entire target set, then uploads, then resolves
    fallbacks. No asynchronous callback changes texture contents during drawing. *)
-let update t frame cam =
+(* Coarser tiles of the view and around it, a few: there when the map is zoomed out, before
+   those of the new level. *)
+let coarser l frame (cam : Camera.t) ~on_change =
+  let lo, hi = Dem_stack.levels l.source in
+  let z = min hi (int_of_float cam.zoom) in
+  let level dz =
+    let z = max lo (z - dz) in
+    let _, _, (left, right), (top, bottom) = geometry frame cam z in
+    let last = (1 lsl z) - 1 in
+    match
+      Dem_stack.window l.source z
+        (max 0 (left - 1))
+        (max 0 (top - 1))
+        (min last right + 1)
+        (min last bottom + 1)
+        ~capacity:30 ~on_change
+    with
+    | Ready hits -> hits
+    | Too_many | Pending -> []
+  in
+  if z <= lo then [] else level 4 @ level 2
+
+let update ?(reserve = false) t frame cam =
   match t.state with
   | Loading | Empty -> ()
   | Loaded l ->
@@ -662,19 +686,42 @@ let update t frame cam =
         l.visible <- tiles;
         Int_tbl.clear l.wanted;
         iter_indices (fun i -> Int_tbl.replace l.wanted i ()) tiles;
+        let kept = l.reserve in
+        l.reserve <-
+          (if reserve then coarser l frame cam ~on_change:on_window else []);
+        iter_indices (fun i -> Int_tbl.replace l.wanted i ()) l.reserve;
         iter_indices
           (fun i ->
             if not (wanted l i) then
               match status l i with
               | Queued _ | Failed _ -> Int_tbl.remove l.states i
               | _ -> ())
-          previous;
+          (kept @ previous);
         let budget = ref 4
         and uploaded = ref false
         and missing = ref []
         and next_retry = ref Float.infinity
         and time = now () in
         t.settled <- ready;
+        iter_indices
+          (fun i ->
+            match status l i with
+            | Queued d when !budget > 0 ->
+                decr budget;
+                upload t.gl l d;
+                uploaded := true
+            | Queued _ ->
+                t.settled <- false;
+                t.on_change ()
+            | Pending _ -> t.settled <- false
+            | Missing ->
+                t.settled <- false;
+                if l.pending < 12 then (
+                  Int_tbl.replace l.states i (Pending 0);
+                  l.pending <- l.pending + 1;
+                  missing := i :: !missing)
+            | Failed _ | Resident _ -> ())
+          l.reserve;
         if ready then
           iter_indices
             (fun i ->
@@ -1164,6 +1211,19 @@ let stats t ~labels =
         n (match t.state with Loaded l when visible > 0 -> l.blended | _ -> 0)
       );
     |]
+
+let covered t =
+  match t.state with
+  | Loading | Empty -> true
+  | Loaded l ->
+      List.for_all
+        (fun (tile : Dem_stack.tile) ->
+          Option.is_some (resolve l tile)
+          ||
+          match status l tile.index with
+          | Failed _ -> true
+          | Missing | Pending _ | Queued _ | Resident _ -> false)
+        l.visible
 
 let elevation_level_at t (frame : Map_pack.frame) ~fx ~fy =
   match t.state with

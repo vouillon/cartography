@@ -52,6 +52,13 @@ val eye_distance : t -> float
 val hold : t -> float * float -> float * float -> unit
 (** Moves the map: this point of the ground is then at this position. *)
 
+val behind : t -> float * float -> float
+(** Tilted: by how much the ground hides this point, over the height of the eye; negative
+    when it is in sight. *)
+
+val away : t -> float * float -> float
+(** Its distance from the eye, that of the centre being 1. *)
+
 val near_screen : t -> margin:float -> float * float -> bool
 (** In the view tilted or this close, and not too far away for a name. *)
 

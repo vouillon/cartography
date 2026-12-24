@@ -17,8 +17,7 @@ val unit_ : int
 (** The texture unit of the heights; {!Terrain_view} uses the next three. *)
 
 val glsl : string
-(** For a vertex shader: [int u_tilted], [vec4 tilted(vec2 p, float metres)] and
-    [float in_sight(vec2 p)]. *)
+(** For a vertex shader: [int u_tilted] and [vec4 tilted(vec2 p, float metres)]. *)
 
 val make :
   Camera.t ->

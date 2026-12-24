@@ -50,13 +50,11 @@ void main() {
     vec2 at = p * flip / u_half;
     // Along a line, the text lies on the ground; else it stands.
     vec4 c = tilted(a_misc.w > 0.5 ? at : at + a_offset * flip / u_half, 0.0);
-    alpha *= in_sight(at);
     if (c.w <= 0.0 || alpha <= 0.0) { alpha = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }
     else {
       if (a_misc.w > 0.5) {
-        vec2 q = c.xy / c.w * u_half;
-        if (u_snap > 0.5) q = floor(q + 0.5);
-        q += a_offset * flip;
+        // Not to whole pixels: as the view moves, each would tremble on its own.
+        vec2 q = c.xy / c.w * u_half + a_offset * flip;
         c.xy = q / u_half * c.w;
       }
       gl_Position = vec4(c.xy, 0.0, c.w);
@@ -311,10 +309,8 @@ type t = {
   mutable reset_in_box : bool;
       (** Texts near the view left for the next frames. *)
   mutable layout_bearing : float;
-  mutable drawn_x : float;
-  mutable drawn_y : float;
-  mutable drawn_zoom : float;
-  mutable drawn_pitch : float;
+  mutable tilt_recent : bool;  (** Some hidden a moment ago may come back. *)
+  mutable tilt_behind : bool;  (** Drawn since for another view tilted. *)
   mutable tilt_x : float;
   mutable tilt_y : float;
   mutable tilt_pitch : float;
@@ -569,10 +565,8 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     raster_pending = false;
     reset_in_box = false;
     layout_bearing = 0.;
-    drawn_x = 0.;
-    drawn_y = 0.;
-    drawn_zoom = 0.;
-    drawn_pitch = 0.;
+    tilt_recent = false;
+    tilt_behind = false;
     tilt_x = 0.;
     tilt_y = 0.;
     tilt_pitch = 0.;
@@ -2072,7 +2066,12 @@ let declutter t (cam : Camera.t) ~below entries =
           else if Float.is_nan it.hid then -3.
           else 14.
         in
+        let shown = Float.is_nan it.hid in
         (more >. 0. && time -. it.hid <. 600.)
+        || Camera.tilted cam
+           && (Camera.away cam (it.p.x, it.p.y) >. (if shown then 2.6 else 2.45)
+              || Camera.behind cam (it.p.x, it.p.y)
+                 >. if shown then 0.01 else -0.005)
         ||
         (item_boxes cam ~pad:1. it strips (fun x0 y0 x1 y1 ->
              if not !hit then
@@ -2107,6 +2106,11 @@ let declutter t (cam : Camera.t) ~below entries =
             else item_boxes cam ~pad:1. it strips add)
         entries;
       t.hidden <- !hidden;
+      t.tilt_recent <-
+        Camera.tilted cam
+        && List.exists
+             (fun (it, _, _, _) -> time -. it.hid <. 700.)
+             entries;
       let dt = now () -. t0 in
       t.declutter_ms <- dt;
       t.declutter_max_ms <- Float.max t.declutter_max_ms dt;
@@ -2384,10 +2388,14 @@ let layout t (cam : Camera.t) =
 (* Zoom-only frames only need [layout] when line ribbons must be re-tessellated
    or decluttering may hide/unhide labels; point labels and contour numbers
    rescale via uniform [u_ppu] alone. *)
+let behind_tilted t (cam : Camera.t) =
+  Camera.tilted cam
+  && (cam.cx <>. t.tilt_x || cam.cy <>. t.tilt_y
+     || cam.pitch <>. t.tilt_pitch || t.tilt_recent)
+
 let needs_layout t (cam : Camera.t) =
   t.dirty
-  || Camera.tilted cam
-     && (cam.cx <>. t.tilt_x || cam.cy <>. t.tilt_y || cam.pitch <>. t.tilt_pitch)
+  || behind_tilted t cam
      && now () -. t.tilt_at >. 120.
   || cam.bearing <>. t.layout_bearing
   || cam.zoom <>. t.layout_zoom
@@ -2413,6 +2421,7 @@ let draw ?tilt t (cam : Camera.t) =
   if not t.enabled then 0
   else begin
     if needs_layout t cam then layout t cam;
+    t.tilt_behind <- behind_tilted t cam;
     if t.n_indices = 0 then 0
     else begin
       let gl = t.gl in
@@ -2422,18 +2431,6 @@ let draw ?tilt t (cam : Camera.t) =
       else begin
         gl##useProgram t.program;
         Perspective.set gl t.program tilt;
-        (* To whole pixels only when still, or each would tremble on its own. *)
-        let still =
-          cam.cx =. t.drawn_x && cam.cy =. t.drawn_y && cam.zoom =. t.drawn_zoom
-          && cam.pitch =. t.drawn_pitch
-        in
-        t.drawn_x <- cam.cx;
-        t.drawn_y <- cam.cy;
-        t.drawn_zoom <- cam.zoom;
-        t.drawn_pitch <- cam.pitch;
-        gl##uniform1f
-          (Gl.uniform_if_used gl t.program "u_snap")
-          (Js.float (if still then 1. else 0.));
         gl##bindVertexArray t.vao;
         Text_atlas.flush t.atlas;
         gl##activeTexture gl##._TEXTURE0;
@@ -2477,7 +2474,8 @@ let fading t =
    while merely waiting on async worker/network replies (which invoke [on_change] or
    the worker watchdog timer). *)
 let animating t =
-  (Option.is_none t.remote && t.pending)
+  t.enabled && t.tilt_behind
+  ||   (Option.is_none t.remote && t.pending)
   || t.raster_pending || (t.enabled && t.dirty)
   || Text_atlas.has_arrived t.atlas
   || fading t

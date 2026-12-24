@@ -17,7 +17,6 @@ uniform mediump int u_layers;
 uniform highp vec3 u_height_x[3];
 uniform highp vec3 u_height_y[3];
 uniform highp float u_above[3];
-uniform mediump float u_snap;
 uniform highp vec3 u_eye;
 highp float ground(highp vec2 p) {
   highp vec3 q = vec3(p, 1.0);
@@ -39,19 +38,6 @@ highp float ground(highp vec2 p) {
 // From the clip space of the view from above, and metres over the ground
 highp vec4 tilted(highp vec2 p, highp float metres) {
   return u_tilt * vec4(p, ground(p) + metres, 1.0);
-}
-// Not behind a hill: 1, less when it is about to be
-float in_sight(highp vec2 p) {
-  highp vec3 a = vec3(p, ground(p));
-  highp float unit = 0.02 * u_eye.z;
-  a.z += unit;
-  float most = 0.0;
-  for (int i = 2; i <= 16; i++) {
-    highp float t = 0.7 * float(i * i) / 256.0;
-    highp vec3 q = mix(a, u_eye, t);
-    most = max(most, (ground(q.xy) - q.z) / unit);
-  }
-  return 1.0 - smoothstep(0.0, 1.0, most);
 }
 |}
 

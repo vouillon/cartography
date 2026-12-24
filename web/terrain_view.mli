@@ -34,10 +34,11 @@ val update :
   views ->
   version:int ->
   h0:float ->
+  ready:(int -> bool) ->
   heights:(int -> Camera.t -> unit) ->
   picture:(int -> Camera.t -> unit) ->
   bool
-(** Draws again some of the pictures, on the canvas, with their heights above [h0] from the
+(** Draws again some of the pictures whose heights are [ready], on the canvas, with their heights above [h0] from the
     third; whether others are still of another view or version. *)
 
 val draw :

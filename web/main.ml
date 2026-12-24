@@ -319,13 +319,13 @@ let draw_tilted app tilt r l =
   Chunk_loader.update l v.pictures.(1);
   Option.iter
     (fun d ->
-      Relief.update d app.frame v.pictures.(1);
+      Relief.update ~reserve:true d app.frame v.pictures.(1);
       Relief.set_gaps d [])
     relief;
   for i = 2 to Array.length v.pictures - 1 do
     let loader, relief = Lazy.force tilt.distant.(i - 2) in
     Chunk_loader.update loader v.pictures.(i);
-    Relief.update relief app.frame v.pictures.(i)
+    Relief.update ~reserve:true relief app.frame v.pictures.(i)
   done;
   Option.iter
     (fun ll ->
@@ -346,6 +346,15 @@ let draw_tilted app tilt r l =
   in
   let pending =
     Terrain_view.update tilt.view cam v ~version:app.version ~h0
+      ~ready:(fun i ->
+        let loader, relief =
+          if i < 2 then (l, relief)
+          else
+            let loader, relief = Lazy.force tilt.distant.(i - 2) in
+            (loader, Some relief)
+        in
+        Chunk_loader.complete loader
+        && Option.fold ~none:true ~some:Relief.covered relief)
       ~heights:(fun i c ->
         Relief.draw_heights
           (snd (Lazy.force tilt.distant.(i - 2)))
@@ -5012,7 +5021,7 @@ let start_map hud url buf ~fetch_ms ~routing =
                       lazy
                         ( afar_loader (),
                           Relief.create gl ~labels:false ~store:!Offline.store
-                            ~urls ~capacity:64 ~on_change ));
+                            ~urls ~capacity:96 ~on_change ));
               })
             (Terrain_view.create gl));
   (match Option.bind (param "pitch") float_of_string_opt with

@@ -17,7 +17,11 @@ val create :
 val directory : t -> Dem_stack.t option Js_of_ocaml.Promise.t
 val settled : t -> bool
 val ready : t -> bool
-val update : t -> Map_format.Map_pack.frame -> Camera.t -> unit
+
+val covered : t -> bool
+(** Heights are there for the whole view of the last {!update}, perhaps coarser ones. *)
+
+val update : ?reserve:bool -> t -> Map_format.Map_pack.frame -> Camera.t -> unit
 val stats : t -> labels:int -> Js_of_ocaml.Js.Unsafe.any
 
 type contour = {

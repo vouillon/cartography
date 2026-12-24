@@ -98,6 +98,28 @@ let offset c (x, y) =
     let k = d /. Float.max (0.02 *. d) away in
     (px *. k, ((py *. c.tcos) +. (z *. c.tsin)) *. k)
 
+(* By how much the ground hides the point, over the height of the eye: negative when it is
+   in sight. The point is taken a little above the ground. *)
+let behind c (x, y) =
+  let s = pixels_per_unit c and d = eye_distance c in
+  let ex, ey = unturn c 0. (-.d *. c.tsin /. s) in
+  let ex = c.cx +. ex and ey = c.cy +. ey and ez = d *. c.tcos /. s in
+  let z = c.ground x y +. (0.02 *. ez) in
+  let most = ref Float.neg_infinity in
+  let n = 40 in
+  for i = 2 to n do
+    let t = 0.7 *. float (i * i) /. float (n * n) in
+    let g = c.ground (x +. (t *. (ex -. x))) (y +. (t *. (ey -. y))) in
+    most := Float.max !most (g -. z -. (t *. (ez -. z)))
+  done;
+  !most /. ez
+
+(* How far it is from the eye, against the centre. *)
+let away c (x, y) =
+  let s = pixels_per_unit c in
+  let _, py = turn c ((x -. c.cx) *. s) ((y -. c.cy) *. s) in
+  1. +. (py *. c.tsin /. eye_distance c)
+
 let to_screen c p =
   let x, y = offset c p in
   ((c.width /. 2.) +. x, (c.height /. 2.) -. y)
@@ -108,7 +130,7 @@ let near_screen c ~margin p =
   let _, py = turn c ((fst p -. c.cx) *. s) ((snd p -. c.cy) *. s) in
   Float.abs x <. (c.width /. 2.) +. margin
   && Float.abs y <. (c.height /. 2.) +. margin
-  && py *. c.tsin <. 1.7 *. eye_distance c
+  && py *. c.tsin <. 2. *. eye_distance c
 
 (* The point of the plane [z] CSS pixels above the centre that is seen there. *)
 let on_plane c z (px, py) =
