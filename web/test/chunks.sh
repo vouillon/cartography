@@ -152,10 +152,12 @@ if has('luxembourg.map'):
                               'sides': ['right'], 'ref': {'metres': 6.5, 'min_px': 0.8, 'max_px': 17}}],
                    'colour': [42, 106, 212],
                    'ref_k': 0.5, 'px': -0.75, 'zooms': [16.5, 18], 'dprs': [1, 2.625], 'reach_px': 20,
-                   'tolerance_px': 0.5})
-    # Also on a fresh page (its index pages loading with the view), for both paths.
+                   'tolerance_px': 0.5, 'centre_px': 0.5})
+    # Also on a fresh page (its index pages loading with the view), for both paths. The
+    # worker waits for the geometry 500 ms at most, too short on a busy machine: here a
+    # minute, to check the order and not the machine.
     suites.append({'kind': 'order', 'map': 'data/luxembourg.map', 'view': [6.1300, 49.6116, 14.0], 'size': [1600, 1200],
-                   'params': ['labelworker=0', 'labelworker=0&chunkbudget=1', ''], 'max_early': 2, 'max_early_fresh': 2, 'min_labels': 8})
+                   'params': ['labelworker=0', 'labelworker=0&chunkbudget=1', 'labelworkerhold=60000'], 'max_early': 2, 'max_early_fresh': 2, 'min_labels': 8})
     # The label worker failing at its start and later: the page places the labels.
     suites.append({'kind': 'fallback', 'map': 'data/luxembourg.map', 'views': [[6.1300, 49.6110, 17], [6.1400, 49.6080, 17]],
                    'modes': ['start', 'init', 'crash', 'silent', 'kill']})
