@@ -26,3 +26,8 @@ val place : t -> int E.t
 (** The key by which the pieces of a roof are sorted in a map, from their
     columns ["hilbert"], ["osm_type"] and ["osm_id"]: the same one for all of
     them. *)
+
+val metal_roof :
+  (string -> string option) -> Map_format.Building_height.metal option
+(** From the tags of a building: a roof of gold or of old, green copper, by its
+    material or else by its colour. *)

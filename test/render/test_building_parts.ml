@@ -121,6 +121,64 @@ let test_levels () =
     && H.part_extent ~cls:"building" ~bucket:3 = None)
     ""
 
+let test_metals () =
+  let is tags want =
+    let got = B.metal_roof (fun k -> List.assoc_opt k tags) in
+    check
+      ("metal: "
+      ^ String.concat ", " (List.map (fun (k, v) -> k ^ "=" ^ v) tags))
+      (got = want) ""
+  in
+  let colour c = ("roof:colour", c) and material m = ("roof:material", m) in
+  let shape s = ("roof:shape", s) in
+  is [] None;
+  is [ material "gold"; colour "#F4FA00" ] (Some H.Gold);
+  is [ material "copper" ] (Some H.Copper);
+  is [ material "copper"; colour "#8A4B2A" ] None;
+  is [ colour "#ECC47F" ] (Some H.Gold);
+  is [ colour "Gold" ] (Some H.Gold);
+  is [ colour "#ECC47F"; shape "skillion" ] None;
+  is [ colour "#8DF0B8" ] (Some H.Copper);
+  is [ colour "#a3d8cc"; material "metal" ] (Some H.Copper);
+  is [ colour "#a3d8cc"; material "grass" ] None;
+  (* Painted, blue, slate, tiles, not a colour. *)
+  List.iter
+    (fun c -> is [ colour c ] None)
+    [
+      "#088a68";
+      "#1d4b23";
+      "#00ffff";
+      "#2A2E52";
+      "#aaaaaa";
+      "#b9897f";
+      "#faecbb";
+      "#000000";
+      "green";
+      "#12";
+      "#zzzzzz";
+      "";
+    ];
+  check "metals: the same extents as the other slopes, up to 115 m"
+    (List.for_all
+       (fun metal ->
+         List.for_all
+           (fun level ->
+             List.for_all
+               (fun piece ->
+                 let cls, bucket = H.slope ~piece ~level in
+                 let made = H.of_metal metal cls in
+                 List.mem made H.part_classes
+                 && (H.metal made = if level <= 16 then Some metal else None)
+                 && H.slope_piece made = Some piece
+                 && extent (made, bucket) = extent (cls, bucket))
+               (List.init (H.filling + 1) Fun.id))
+           (List.init last (fun i -> i + 1)))
+       [ H.Gold; H.Copper ]
+    && H.of_metal H.Gold "building_part" = "building_part")
+    "";
+  check "classes: a byte is enough" (Style.count <= 256)
+    (string_of_int Style.count)
+
 (* ---- Tables ---- *)
 
 (* In about 10 cm, near Paris. *)
@@ -182,7 +240,13 @@ let features =
       box 12000 0 1000 1000 );
     (* A spire over a tower. *)
     ( 10,
-      p [ ("height", "60"); ("roof:height", "30"); ("roof:shape", "pyramidal") ],
+      p
+        [
+          ("height", "60");
+          ("roof:height", "30");
+          ("roof:shape", "pyramidal");
+          ("roof:colour", "#ECC47F");
+        ],
       box 15000 0 1000 1000 );
     (* An arch, up to the north over it: 10 m wide legs. *)
     ( 12,
@@ -216,6 +280,11 @@ let features =
     ( 14,
       b [ ("building:material", "glass"); ("location", "underground") ],
       box 27000 0 350 350 );
+    (* A dome on a building that it covers little of: over its 30 m. *)
+    (15, b [ ("height", "30") ], box 30000 0 1000 1000);
+    (16, p [ ("roof:shape", "dome") ], box 30300 300 250 250);
+    (* A small one. *)
+    (17, p [ ("roof:shape", "onion") ], box 30901 901 40 40);
     (* Low roofs stay flat. *)
     ( 11,
       p [ ("height", "9"); ("roof:height", "1"); ("roof:shape", "pyramidal") ],
@@ -312,14 +381,17 @@ let test_matching () =
   is 11 (`Part (0., 9.));
   is 12 `Hidden;
   is 13 `By_parts;
-  is 14 `Building
+  is 14 `Building;
+  is 15 `Building;
+  is 16 (`Part (0., 30.));
+  is 17 (`Part (0., 30.))
 
 let test_steps () =
   let all = steps (B.find tables) in
   let of_ id = List.filter (fun (i, _, _, _) -> i = id) all in
   check "steps: only of the roofs that are not flat"
     (List.sort_uniq compare (List.map (fun (i, _, _, _) -> i) all)
-    = [ 9; 10; 12; 13 ])
+    = [ 9; 10; 12; 13; 16; 17 ])
     (String.concat ","
        (List.map string_of_int
           (List.sort_uniq compare (List.map (fun (i, _, _, _) -> i) all))));
@@ -378,14 +450,18 @@ let test_steps () =
     (List.length placed = List.length all
     && List.length
          (List.sort_uniq compare (List.map (fun (i, h, _) -> (i, h)) placed))
-       = 4
+       = 6
     && List.for_all
          (fun id ->
            List.filter_map
              (fun (i, _, c) -> if i = id then Some c else None)
              placed
            = List.map (fun (_, c, _, _) -> c) (of_ id))
-         [ 9; 10; 12; 13 ])
+         [ 9; 10; 12; 13; 16; 17 ])
+    "";
+  check "steps: a pyramid of gold"
+    (of_ 10 <> []
+    && List.for_all (fun (_, cls, _, _) -> H.metal cls = Some H.Gold) (of_ 10))
     "";
   check "steps: a pyramid of glass on its four sides"
     (faces <> []
@@ -398,6 +474,7 @@ let test_steps () =
 
 let () =
   test_levels ();
+  test_metals ();
   test_matching ();
   test_steps ();
   if !failures > 0 then begin

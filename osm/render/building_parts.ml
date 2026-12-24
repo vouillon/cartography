@@ -47,8 +47,10 @@ type part = {
   roof : (roof * float) option; (* Its height. *)
   glass : bool;
   glass_roof : bool;
+  metal_roof : H.metal option;
   whole : bool; (* A building without parts, drawn as if it were one. *)
   mutable around : float option; (* The height of its building. *)
+  mutable carried : bool; (* By its building, drawn too. *)
 }
 
 (* Even-odd over all the rings. *)
@@ -176,6 +178,55 @@ let of_glass find =
 
 let glass_roof find =
   match find "roof:material" with Some _ as m -> yes m | None -> of_glass find
+
+(* Hue (degrees), saturation, value of #rrggbb. *)
+let hsv s =
+  if String.length s <> 7 || not (Char.equal s.[0] '#') then None
+  else
+    Option.map
+      (fun c ->
+        let part k = float ((c lsr k) land 255) /. 255. in
+        let r = part 16 and g = part 8 and b = part 0 in
+        let v = Float.max r (Float.max g b) in
+        let d = v -. Float.min r (Float.min g b) in
+        let h =
+          if d <=. 0. then 0.
+          else if v =. r then 60. *. ((g -. b) /. d)
+          else if v =. g then 60. *. (2. +. ((b -. r) /. d))
+          else 60. *. (4. +. ((r -. g) /. d))
+        in
+        ((if h <. 0. then h +. 360. else h), (if v >. 0. then d /. v else 0.), v))
+      (int_of_string_opt ("0x" ^ String.sub s 1 6))
+
+(* Most often only the colour tells: that of gold, or of old copper, a pale green. Not a
+   stronger green, of a paint, nor the colours of a known material. *)
+let metal_roof find =
+  let within (a, b) x = x >=. a && x <=. b in
+  let coloured () =
+    match Option.map String.lowercase_ascii (find "roof:colour") with
+    | None -> None
+    | Some ("gold" | "golden") -> Some H.Gold
+    | Some c -> (
+        match hsv c with
+        | Some (h, s, v)
+          when within (36., 60.) h
+               && s >=. 0.4 && v >=. 0.6
+               && not
+                    (match find "roof:shape" with
+                    | Some "skillion" -> true
+                    | _ -> false) ->
+            Some H.Gold
+        | Some (h, s, v)
+          when within (135., 185.) h && within (0.12, 0.6) s && v >=. 0.5 ->
+            Some H.Copper
+        | _ -> None)
+  in
+  match find "roof:material" with
+  | Some "gold" -> Some H.Gold
+  (* New copper is brown. *)
+  | Some "copper" when Option.is_none (find "roof:colour") -> Some H.Copper
+  | None | Some ("copper" | "metal" | "metal_sheet") -> coloured ()
+  | Some _ -> None
 
 (* As the classes of the style: not drawn. *)
 let underground find =
@@ -482,7 +533,11 @@ let shape_up p ~top =
       let f h = (h -. H.heights.(e)) /. whole in
       let made ~piece ~level (sx, sy) =
         let name, bucket = H.slope ~piece ~level in
-        let name = if p.glass_roof then H.glass name else name in
+        let name =
+          if p.glass_roof then H.glass name
+          else
+            match p.metal_roof with Some m -> H.of_metal m name | None -> name
+        in
         {
           cls = Style.index name;
           bucket;
@@ -566,10 +621,12 @@ let find (t : Build.tables) : t =
             top = height find;
             glass = of_glass find;
             glass_roof = glass_roof find;
+            metal_roof = metal_roof find;
             whole = false;
             roof =
               roof find ~size:(1e-7 *. 111_200. *. float (shape.y1 - shape.y0));
             around = None;
+            carried = false;
           }
         in
         parts := p :: !parts;
@@ -596,7 +653,7 @@ let find (t : Build.tables) : t =
     (fun find s key ->
       let near = candidates s in
       let own = height find in
-      let n = ref 0 and covered = ref 0 in
+      let n = ref 0 and covered = ref 0 and on = ref [] in
       for i = 0 to samples - 1 do
         for j = 0 to samples - 1 do
           let at a b k = a + ((b - a) * ((2 * k) + 1) / (2 * samples)) in
@@ -608,11 +665,25 @@ let find (t : Build.tables) : t =
             | over ->
                 incr covered;
                 List.iter
-                  (fun p -> if Option.is_none p.around then p.around <- own)
+                  (fun p ->
+                    if Option.is_none p.around then p.around <- own;
+                    if not (List.memq p !on) then on := p :: !on)
                   over
           end
         done
       done;
+      (* The small ones, between the samples. *)
+      List.iter
+        (fun p ->
+          let b = p.shape in
+          if
+            (not (List.memq p !on))
+            && inside s ((b.x0 + b.x1) / 2) ((b.y0 + b.y1) / 2)
+          then begin
+            on := p :: !on;
+            if Option.is_none p.around then p.around <- own
+          end)
+        near;
       let whole =
         (* Said by the mapper: all of it is in its parts. *)
         match find "building:part" with
@@ -622,6 +693,7 @@ let find (t : Build.tables) : t =
       if whole || (!n > 0 && float !covered >=. covered_from *. float !n) then
         buildings := key :: !buildings
       else if not (underground find) then begin
+        List.iter (fun p -> p.carried <- true) !on;
         let roof =
           roof ~whole:true find ~size:(1e-7 *. 111_200. *. float (s.y1 - s.y0))
         and glass = of_glass find in
@@ -642,8 +714,10 @@ let find (t : Build.tables) : t =
               roof;
               glass;
               glass_roof = glass_roof find;
+              metal_roof = metal_roof find;
               whole = true;
               around = None;
+              carried = false;
             }
             :: !parts
       end);
@@ -655,6 +729,21 @@ let find (t : Build.tables) : t =
         match (p.top, p.around) with
         | Some h, _ | None, Some h -> h
         | None, None -> p.base +. 7.
+      in
+      (* A dome whose height is not said is on the roof, not in the building. *)
+      let top =
+        match (p.top, p.roof) with
+        | None, Some (_, height) when p.carried ->
+            (* As the building is drawn; a major one of unknown height is the
+               highest of those. *)
+            let floor =
+              match p.around with
+              | Some h -> Float.max h (H.metres (H.level h))
+              | None -> 12.
+            in
+            Float.max (floor +. height)
+              H.heights.(min (Array.length H.heights - 1) (H.nearest floor + 1))
+        | _ -> top
       in
       let levels, over = shape_up p ~top in
       let name, bucket =

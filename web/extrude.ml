@@ -501,7 +501,7 @@ let create gl ~width ~grain =
   }
 
 let metres ~cls ~level =
-  if level > 0 then [| 0.; 3.; 7.; 13.; 19.; 27.; 38.; 60. |].(min level 7)
+  if level > 0 then Building_height.metres level
   else
     match cls with "building_light" -> 3. | "building_major" -> 12. | _ -> 7.
 

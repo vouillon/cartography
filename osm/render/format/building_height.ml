@@ -7,6 +7,10 @@ let level h =
   Array.fold_left (fun l bound -> if h >=. bound then l + 1 else l) 1 bounds
 
 let shadow l = lengths.(l)
+
+(* The height a building is drawn with in 3D, by level from 1. *)
+let drawn = [| 0.; 3.; 7.; 13.; 19.; 27.; 38.; 60. |]
+let metres level = drawn.(min level (levels - 1))
 let buckets = 16
 
 (* 0 to 7: a level, the first tone; 8 to 10: an unknown height, the other tones; 11 to
@@ -143,10 +147,29 @@ let glass_suffix = "_glass"
 let glass c = c ^ glass_suffix
 let is_glass c = String.ends_with ~suffix:glass_suffix c
 
-let without_glass c =
-  if is_glass c then
-    String.sub c 0 (String.length c - String.length glass_suffix)
+type metal = Gold | Copper
+
+let metal_suffix = function Gold -> "_gold" | Copper -> "_copper"
+
+let metal c =
+  List.find_opt
+    (fun m -> String.ends_with ~suffix:(metal_suffix m) c)
+    [ Gold; Copper ]
+
+(* The roofs only, that are not flat, and up to the level of the first classes: 115 m. *)
+let of_metal m c =
+  if
+    String.starts_with ~prefix:slope_prefix c
+    && not (String.ends_with ~suffix:"_high" c)
+  then c ^ metal_suffix m
   else c
+
+let without_material c =
+  let without suffix =
+    String.sub c 0 (String.length c - String.length suffix)
+  in
+  if is_glass c then without glass_suffix
+  else match metal c with Some m -> without (metal_suffix m) | None -> c
 
 let glass_part_of_levels part_of_levels (b, t) =
   let b = b land lnot 1 in
@@ -168,6 +191,11 @@ let part_classes =
          (fun i -> if i <= 0 || i land 1 = 0 then Some (part_class i) else None)
          part_codes
       @ slopes)
+  @ List.concat_map
+      (fun m ->
+        List.init (Array.length pieces) (fun piece ->
+            of_metal m (slope_class ~piece ~upper:false)))
+      [ Gold; Copper ]
 
 (* The nearest, in proportion, from 1. *)
 let nearest h =
@@ -197,7 +225,7 @@ let part_of_levels ?glass:(g = false) levels =
   else plain_part_of_levels levels
 
 let part_extent ~cls ~bucket =
-  let cls = without_glass cls in
+  let cls = without_material cls in
   match slope_piece cls with
   | Some piece ->
       let level =

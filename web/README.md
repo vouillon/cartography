@@ -405,8 +405,13 @@ part without height takes that of its building.
   about the same way are lit as a round surface, and an outline that is a circle gets up to
   48 sides. The other shapes, gabled and hipped roofs among them, are flat.
 - **Glass**: `building:material` or `building:facade:material` `glass` or `mirror`,
-  and `roof:material` for the roofs that are not flat. The other materials are too rarely
-  mapped: they would make spots.
+  and `roof:material` for the roofs that are not flat.
+- **Gold and copper**, for the roofs that are not flat, up to 115 m: `roof:material`, or
+  more often `roof:colour`, a golden yellow or the pale green of old copper
+  (`Building_parts.metal_roof`). The other materials are too rarely mapped: they would make
+  spots.
+- **Domes without height** (nor levels), on a building that is drawn too: they stand on
+  its roof, one level high at least.
 
 On the same phone and street (median of three runs, 80 frames), a frame takes 10.3 ms of GPU with the parts
 and 9.8 without (95th percentiles 15.5 and 12.7), at 60 frames per second. The map of

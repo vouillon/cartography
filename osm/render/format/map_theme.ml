@@ -465,6 +465,7 @@ let apply_layers theme classes layers =
     Array.map (fun c -> Option.is_some (Building_height.slope_piece c)) classes
   in
   let glass = Array.map Building_height.is_glass classes in
+  let metal = Array.map Building_height.metal classes in
   let classes = Array.map Building_height.flat_class classes in
   theme_layers theme classes layers
   |> Array.map (fun (l : Map_manifest.layer) ->
@@ -478,6 +479,12 @@ let apply_layers theme classes layers =
       match (name, l.pass) with
       | "building", Fill when glass.(l.cls) ->
           recolour (fun _ -> hex (if theme == Dark then 0x2f4355 else 0xc3d6e0))
+      | "building", Fill when Option.is_some metal.(l.cls) ->
+          recolour (fun _ ->
+              hex
+                (match metal.(l.cls) with
+                | Some Gold -> if theme == Dark then 0x8c7233 else 0xe6c46a
+                | _ -> if theme == Dark then 0x40655a else 0xa9d0c0))
       | ("building" | "building_major" | "building_light"), Fill
         when Option.is_none l.paint.pattern && not slope.(l.cls) ->
           recolour (roof theme l.bucket)

@@ -36,6 +36,9 @@ val shadow : int -> float
     (level 2: 1). It grows more slowly than the height: the shadow of a tower
     must not hide the streets around it. *)
 
+val metres : int -> float
+(** The height a building is drawn with in 3D, from the level 1. *)
+
 (** {1 The parts of a building}
 
     A building whose parts are mapped ([building:part]) is drawn flat as any
@@ -67,6 +70,14 @@ val glass : string -> string
 (** The class of the parts of glass, from that of a part or a slope. *)
 
 val is_glass : string -> bool
+
+type metal = Gold | Copper
+
+val of_metal : metal -> string -> string
+(** The class of the slopes of a roof of this metal; others, and those above 115
+    metres, are unchanged. *)
+
+val metal : string -> metal option
 
 val hidden_part : string
 (** The class of a part that is all slopes, not drawn itself. *)
