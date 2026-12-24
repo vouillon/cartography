@@ -11903,3 +11903,6 @@ Mbit/s, on this laptop. The patches aside save 1.7 and 2.8% of the update, for f
 the others in the step where the cuts move.
 
 Not measured: the routing (one France pack only), an update of the OSM data, a phone.
+
+The patches aside were removed after these measurements: a chunk whose patch needs an old one
+that the client lacks is fetched whole.

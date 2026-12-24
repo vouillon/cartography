@@ -11,11 +11,7 @@
     hexadecimal):
 
     - [NAME.OLD.patchidx], the index;
-    - [NAME.OLD.patches], the patches ({!Chunk_patch}) one after the other;
-    - [NAME.OLD.aside.patches], if there are any: patches of some of the same
-      items that need fewer old ones, for the clients that lack the others (at
-      the edge of a region). They are apart so that the first ones are fetched
-      by long ranges.
+    - [NAME.OLD.patches], the patches ({!Chunk_patch}) one after the other.
 
     Patches of more than 480 MB are cut into several files, each patch whole in
     one of them, named as the parts of the data of a map ({!Parts}):
@@ -38,7 +34,7 @@
     {v
     offset  size
     0       8     magic "OSMPATCH"
-    8       4     version, u32: 3
+    8       4     version, u32: 4
     12      4     H, u32: length of the head
     16      16    identity of the old manifest
     32      16    identity of the new manifest
@@ -53,16 +49,14 @@
     bytes of an MD5.
 
     The head: the number of parts of the patches and the length of each (hence
-    the cut points; at least a byte each if there are several); the same for the
-    patches aside (0 parts: none); the {e runs} of the new items, then those of
-    the old ones: their number, then per run its kind ({!Chunk_unpack.code}) and
-    its count of items (a kind not known: a client leaves the run alone); then
-    per page of the directory: its length, the bytes of its blocks, of their
-    patches and of those aside, and its checksum.
+    the cut points; at least a byte each if there are several); the {e runs} of
+    the new items, then those of the old ones: their number, then per run its
+    kind ({!Chunk_unpack.code}) and its count of items (a kind not known: a
+    client leaves the run alone); then per page of the directory: its length,
+    the bytes of its blocks, those of their patches, and its checksum.
 
     A page of the directory, per block: its length (0: nothing known of its
-    items), the bytes of its patches, of those aside and, unless it is empty,
-    its checksum.
+    items), the bytes of its patches and, unless it is empty, its checksum.
 
     A block: entries, each of which begins with a number [t]. By [t mod 4], with
     [n = t / 4]:
@@ -73,15 +67,13 @@
     - 2: [n + 1] items with the same bytes as others before them in the new
       version, which have a patch: then the number of that of the first, those
       of the others follow it;
-    - 3: one item with a patch, which has [n mod 8 + 1] references, and [n / 8]
-      patches aside: then the length of its patch and each reference; then for
-      each patch aside its length and which of the references it is made from,
-      only one (0: the first).
+    - 3: one item with a patch, which has [n + 1] references, at most 8: then
+      the length of its patch and each reference.
 
     The number of an old item is a zigzag, from the one after the last named in
     the block, the first from the number of the first item of the block; that of
     a copy, in the same way, from the one after the last named so. The patches
-    are in the order of the items, whatever the parts, and so are those aside.
+    are in the order of the items, whatever the parts.
 
     So a client reads the head, then the pages of the directory and the blocks
     of the items it needs, by range. For the 7 million items of the routing of
@@ -91,7 +83,6 @@
 type t
 
 type patch = {
-  aside : bool;  (** In the files of patches aside. *)
   part : int;  (** The file of patches, 0 for the first. *)
   offset : int;  (** In this file. *)
   length : int;
@@ -101,8 +92,7 @@ type patch = {
 type item =
   | Unchanged of int  (** The bytes of this old item. *)
   | Same_as of int  (** The bytes of this item, before it, which has a patch. *)
-  | Patch of patch * patch list
-      (** Its patch, then those aside, each made from one of its references. *)
+  | Patch of patch
 
 val block_items : int
 (** 256. *)
@@ -120,9 +110,6 @@ val index_name : data:string -> old_identity:string -> string
 val patches_name : data:string -> old_identity:string -> string
 (** The name of the patches, or of their first part: {!Parts.part_url} gives the
     others. *)
-
-val aside_name : data:string -> old_identity:string -> string
-(** The same for the patches aside. *)
 
 val undated : data:string -> identity:string -> string
 (** The [data] to give the two functions above when the data file may keep its
@@ -148,10 +135,10 @@ val new_identity : t -> string
 val length : t -> int
 (** Of the whole index. *)
 
-val patches_length : t -> aside:bool -> float
+val patches_length : t -> float
 (** Of all the parts. *)
 
-val parts : t -> aside:bool -> float array
+val parts : t -> float array
 (** Where the parts after the first begin in the patches taken as a whole
     ({!Parts}). *)
 
@@ -190,13 +177,7 @@ val read_block : t -> page -> int -> string -> (int * item) list
 type entry =
   | Nothing
   | Old of int  (** Unchanged: this old item. *)
-  | Patched of {
-      length : int;
-      references : int list;
-      aside : (int * int) list;
-          (** The patches aside: length, position of the reference; at most 3.
-          *)
-    }
+  | Patched of { length : int; references : int list }
   | Same of int  (** An item before, which has a patch. *)
 
 type writer
@@ -206,10 +187,9 @@ val writer : ?max_bytes:int -> unit -> writer
 (** [max_bytes]: the longest part, at most {!max_part} (the default).
     @raise Invalid_argument *)
 
-val add : writer -> entry -> int * int list
+val add : writer -> entry -> int
 (** The entry of the next item. Returns the part that its patch goes to, at the
-    end, and that of each of those aside: the last one, or a new one when it
-    does not fit there.
+    end: the last one, or a new one when it does not fit there.
     @raise Invalid_argument
       if a patch is longer than a part, or on bad references. *)
 

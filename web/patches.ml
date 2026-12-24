@@ -12,7 +12,6 @@ type items = int -> (string * int) option
 type step = {
   index_url : string;
   patches_url : string;  (** Of the first part. *)
-  aside_url : string;
   start : string;  (** The first bytes of the index. *)
   set : Set.t;
   (* What was read of the rest of the index; [None]: it could not be. *)
@@ -120,7 +119,6 @@ let open_step ~dir (s : Patch_chain.step) =
           {
             index_url;
             patches_url = named Set.patches_name;
-            aside_url = named Set.aside_name;
             start;
             set;
             pages = Int_tbl.create 4;
@@ -433,8 +431,7 @@ let plan t ~chunks ~pages =
           | _ -> None
         in
         let url (f : Patch_plan.file) =
-          let s = t.steps.(f.of_step) in
-          Parts.part_url (if f.aside then s.aside_url else s.patches_url) f.part
+          Parts.part_url t.steps.(f.of_step).patches_url f.part
         in
         let windows =
           Patch_plan.finish p

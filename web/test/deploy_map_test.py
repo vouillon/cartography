@@ -149,7 +149,7 @@ def make(folder, name, kind, *, seed="", parts=2, icons=None, data_name=None):
     return path
 
 
-def patch(old, new, *, parts=(30, 20), aside=(10,)):
+def patch(old, new, *, parts=(30, 20)):
     """What osmq map-patch writes, the patches made up."""
     a, b = (map_files.Manifest(p.read_bytes(), p.stem) for p in (old, new))
     steps = []
@@ -162,15 +162,13 @@ def patch(old, new, *, parts=(30, 20), aside=(10,)):
         data = f"{b.stem}.{b.identity.hex()}.rchunks"
     if a.identity != b.identity:
         stem = f"{data.rpartition('.')[0]}.{a.identity.hex()}"
-        head = b""
-        for what, sizes in ("patches", parts), ("aside.patches", aside):
-            head += uleb(len(sizes)) + b"".join(map(uleb, sizes))
-            for p, n in enumerate(sizes):
-                k = f".{p:03d}" if p else ""
-                name = f"{stem}{'.aside' * (what != 'patches')}{k}.patches"
-                (new.parent / name).write_bytes((name * n).encode()[:n])
+        head = uleb(len(parts)) + b"".join(map(uleb, parts))
+        for p, n in enumerate(parts):
+            k = f".{p:03d}" if p else ""
+            name = f"{stem}{k}.patches"
+            (new.parent / name).write_bytes((name * n).encode()[:n])
         both = a.identity + b.identity
-        index = (b"OSMPATCH" + struct.pack("<II", 3, len(head)) + both
+        index = (b"OSMPATCH" + struct.pack("<II", 4, len(head)) + both
                  + hashlib.md5(both + head).digest() + head + b"the rest" * 20)
         (new.parent / f"{stem}.patchidx").write_bytes(index)
         steps.append((a.identity, b.identity, data, len(index)))
@@ -280,13 +278,13 @@ def test_order(d):
     map2 = make(d / "2", "france-20261222", "map", icons="b")
     routing2 = make(d / "2", "france-20261222", "routing", parts=1)
     patch(map1, map2)
-    patch(routing1, routing2, aside=())
+    patch(routing1, routing2)
     a, b, r, s = ids(map1, map2, routing1, routing2)
     n = "data/france-20261222"
     expected = [
         f"{n}.rchunks", f"{n}.rcellsidx", f"{n}.chunks", f"{n}.001.chunks", f"{n}.mapidx",
         f"{n}.{s}.{r}.patches", f"{n}.{s}.{r}.001.patches",
-        f"{n}.{a}.patches", f"{n}.{a}.001.patches", f"{n}.{a}.aside.patches",
+        f"{n}.{a}.patches", f"{n}.{a}.001.patches",
         f"{n}.{s}.{r}.patchidx", f"{n}.{a}.patchidx",
         "data/icons-92eb5ffee6ae2fec.txt",
         "data/france.regions.json", "data/france.places.json", "data/france.transit.json",
@@ -320,7 +318,7 @@ def test_order(d):
         assert not any(k.endswith((map_files.DATA["routing" if ext == ".map" else "map"],
                                    other)) for k in log)
         kept = [k for k in log if ".patch" in k]
-        equal(len(kept), 5 if ext == ".map" else 4)
+        equal(len(kept), 4)
         assert all((s in k) == (ext == ".rcells") for k in kept), kept
 
     # A version that comes back: only its manifests, whose copies take the new date.
@@ -466,11 +464,16 @@ def test_checks(d):
     a, b = ids(old, m)
     chain = d / "a" / f"france-20261222.{b}.patchchain"
     files = [f"france-20261222.{a}{x}" for x in
-             (".patches", ".001.patches", ".aside.patches", ".patchidx")]
+             (".patches", ".001.patches", ".patchidx")]
     for name in files:
         moved = (d / "a" / name).rename(d / "moved")
         bad("last step" if name.endswith("idx") else "is missing", m)
         moved.rename(d / "a" / name)
+    index = d / "a" / files[-1]
+    good = index.read_bytes()
+    index.write_bytes(good[:8] + struct.pack("<I", 3) + good[12:])
+    bad("of version 3", m)
+    index.write_bytes(good)
     good = chain.read_bytes()
     chain.write_bytes(good[:-1])
     bad("not a chain", m)
@@ -838,7 +841,7 @@ def test_clean_patches(d):
     assert "map: 2 of the 5 steps" in out and "routing: 2 of the 5 steps" in out, out
     # For each kind, two steps of 4 files, and the chain to the first of their versions.
     equal(sorted({k[5:20] for k in gone}), ["france-20251001", "france-20260201"])
-    equal(len(gone), 2 * (2 * 4 + 1))
+    equal(len(gone), 2 * (2 * 3 + 1))
     clean(client, typed=yes, months=8)
     for kind in "map", "routing":
         last = client.last["france", kind]
@@ -847,7 +850,7 @@ def test_clean_patches(d):
             client.bucket_get(f"data/{map_files.chain_name(m)}"))
         for i, s in enumerate(steps):
             files = [k for k in client.objects if s.owns(k[len("data/"):])]
-            equal(len(files), 0 if i < 2 else 4)
+            equal(len(files), 0 if i < 2 else 3)
             equal(map_files.path(steps, s.old, m.identity), steps[i:])
     # Once more: nothing.
     _, out = clean(client, months=8)
@@ -885,7 +888,7 @@ def test_names(d):
             "f-20261222.012.rchunks": ("f-20261222", "rchunks", False),
             "f-20261222.12.rchunks": None, "f.mapidx": ("f", "mapidx", False),
             "f.001.mapidx": None, f"f.{a}.patches": ("f", "patches", True),
-            f"f.{a}.{b}.aside.003.patches": ("f", "patches", True),
+            f"f.{a}.{b}.003.patches": ("f", "patches", True),
             f"f.{a}.{b}.patchidx": ("f", "patchidx", True),
             f"f.{a}.patchchain": ("f", "patchchain", True),
             f"f.{a}.{b}.patchchain": None, "f.patches": None, f"f.{a[1:]}.patches": None,

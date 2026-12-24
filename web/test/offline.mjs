@@ -58,9 +58,10 @@
 //      used without the other's; both in several files, one of them missing, cut short or
 //      damaged: whole chunks instead of its patches only. From v1 to v4 through the patches
 //      of v2: with those of both steps, the first ones missing or damaged, their index
-//      missing, no chain for the map or for the routing. Then g with patches, some of them
-//      aside (from one reference, at the edges of the regions). With OFFLINE_PAIR, the update
-//      of a whole map, measured: bytes, time, the page's longest task, the worker's memory.
+//      missing, no chain for the map or for the routing. Then g with patches: at the edges of
+//      the regions, the chunks whose patch needs one that is not there fetched whole. With
+//      OFFLINE_PAIR, the update of a whole map, measured: bytes, time, the page's longest task,
+//      the worker's memory.
 //   i  a small update of a region installed by itself, without any action, dialog nor notice:
 //      offline v2's pixels and routes, v1's files gone; the page open meanwhile stays on
 //      v1 and goes on, even without the network, and leaves it at that. From v1 to v4, two
@@ -350,6 +351,63 @@ function manifestKeys(file) {
     for (let i = 0; i < h.count / 2; i++) keys.push('r' + dv.getUint32(h.offset + 8 * i + 4, true).toString(16).padStart(8, '0') + dv.getUint32(h.offset + 8 * i, true).toString(16).padStart(8, '0'));
   }
   return { keys, identity: sha ? createHash('sha256').update(buf).digest('hex').slice(0, 32) : globalThis.StoreHash.blake2b128(buf) };
+}
+// The chunks of a paged map, by number: the key of each, its bytes in the data file.
+function mapChunks(file) {
+  const chunks = [];
+  const read = (buf, { dv, out }, first, at, count) => {
+    const f = (i) => dv.getFloat64(out.chunks.offset + 8 * i, true);
+    for (let i = 0; i < count; i++) {
+      const h = out.chunk_hash.offset + 16 * (at + i);
+      chunks[first + i] = { key: 's' + Buffer.from(buf.subarray(h, h + 16)).toString('hex'), offset: f(9 * (at + i)), length: f(9 * (at + i) + 8) };
+    }
+  };
+  const buf = new Uint8Array(readFileSync(file)), s = sections(buf);
+  const index = new Uint8Array(readFileSync(file.replace(/\.map$/, '.mapidx')));
+  const f = (name, i) => s.dv.getFloat64(s.out[name].offset + 8 * i, true);
+  for (let j = 0; j < s.out.pages.count / 4; j++) {
+    const page = index.slice(f('pages', 4 * j), f('pages', 4 * j) + f('pages', 4 * j + 1));
+    read(page, sections(page), f('pages', 4 * j + 2), 0, f('pages', 4 * j + 3));
+  }
+  // The tiers without pages.
+  for (const [name, n, first, inline] of [['tiers', 12, 4, 11], ['label_tiers', 8, 0, 7]])
+    for (let k = 0; k < s.out[name].count; k += n) if (f(name, k + inline) >= 0) read(buf, s, f(name, k + first), f(name, k + inline), f(name, k + first + 1));
+  return chunks;
+}
+
+// The items with a patch, from an index of patches (map_format/patch_set.mli) of less than
+// 65536 items, in one file: the references of each, where its patch is.
+function patchedItems(file) {
+  const s = readFileSync(file), items = new Map();
+  let pos = 64;
+  const num = () => { let n = 0, m = 1, b; do { b = s[pos++]; n += (b & 127) * m; m *= 128; } while (b > 127); return n; };
+  const zigzag = () => { const n = num(); return n % 2 ? -(n + 1) / 2 : n / 2; };
+  if (s.readUInt32LE(8) !== 4 || num() !== 1) throw new Error(`${file}: not read here`);
+  num();
+  let count = 0;
+  for (let n = num(); n > 0; n--) { num(); count += num(); }
+  pos = 64 + s.readUInt32LE(12);
+  const lengths = [];
+  for (let k = 0; k < count; k += 256) { const n = num(); num(); if (n) pos += 4; lengths.push(n); }
+  let offset = 0;
+  for (const [k, length] of lengths.entries()) {
+    const end = pos + length;
+    let item = 256 * k, old = item;
+    while (pos < end) {
+      const t = num(), n = Math.floor(t / 4);
+      if (t % 4 === 3) {
+        const patch = { offset, length: num(), references: [] };
+        for (let i = 0; i <= n; i++) { old += zigzag(); patch.references.push(old++); }
+        offset += patch.length;
+        items.set(item++, patch);
+      } else {
+        if (t % 4 === 1) old += zigzag() + n + 1;
+        else if (t % 4 === 2) zigzag();
+        item += n + 1;
+      }
+    }
+  }
+  return items;
 }
 
 // ---- Checks ----
@@ -939,7 +997,8 @@ async function namedRouting() {
     const wrong = !r || r[7] !== 0 ? ['no route'] : g.native ? differences(r, native(g.native, [r])[0]) : ['no native pack'];
     if (wrong.length) fail(`${what}: a page of ${v}, ${next} published: ${wrong.join(', ')}`);
     const got = ofRouting(requestsSince(mark)), paths = new Set(got.map((x) => x.path));
-    if (!got.length || got.some((x) => !its.test(x.path) || x.status !== 206)) fail(`${what}: a page of ${v}: ${JSON.stringify(got).slice(0, 300)}`);
+    const others = got.filter((x) => !its.test(x.path) || x.status !== 206);
+    if (!got.length || others.length) fail(`${what}: a page of ${v}: ${got.length} requests, of which wrong ${JSON.stringify(others).slice(0, 600)}`);
     if (v !== 'v1' && ![...paths].some((x) => x.endsWith('idx'))) fail(`${what}: a page of ${v}: no index read`);
     if (v === 'v4' && ![...paths].some((x) => /\.00\d\.rchunks$/.test(x))) fail(`${what}: a page of ${v}: one part only`);
     const err = await realErrors(p, false);
@@ -1034,8 +1093,11 @@ async function severalRegions(patches = false) {
     await stopServer();
     b = await launch(profile);
     for (const [name, x0, x1] of named.filter(([n]) => names.includes(n))) {
-      const p = await load(b, query({ ...regenRoute(), route: null, view: [(x0 + x1) / 2, 43.7375, 18] }));
+      // With patches, every file read again and hashed.
+      const p = await load(b, query({ ...regenRoute(), route: null, view: [(x0 + x1) / 2, 43.7375, 18] }, patches ? '&storeverify=1' : ''));
       const st = await p.ev('__map.stats()');
+      const { corrupt } = await p.ev('__map.store()');
+      if (corrupt) fail(`${what}: ${step}, offline, ${name}: ${corrupt} damaged files`);
       // The view and the margin loaded around it (10%) must be inside the region.
       const [w, e] = await p.ev('[__map.unproject(-80, 300)[0], __map.unproject(880, 300)[0]]');
       if (w < x0 || e > x1) fail(`${what}: ${name}: the view, ${w} to ${e}, leaves the region`);
@@ -1043,6 +1105,26 @@ async function severalRegions(patches = false) {
       await p.detach();
     }
     note(`${step}: ${names.join(', ')} opened offline on ${v}`);
+  };
+  // An update from a version to the next, by the keys stored before and after: the chunks whose patch has
+  // a reference that was not there, at the edges, fetched whole, the others from their patches.
+  const count = { whole: 0, patched: 0 };
+  const edges = (from, to, held, now, requests) => {
+    const old = mapChunks(pub.path(from)), chunks = mapChunks(pub.path(to));
+    const items = patchedItems(join(plan.regen.dated, `regen-${to}.${pub.id(from)}.patchidx`));
+    const asked = (ext, { offset, length }) => requests.some((x) => {
+      const [, a, b] = /(\d+)-(\d+)/.exec(x.range) ?? [];
+      return x.status === 206 && x.path.includes(`/regen-${to}.`) && x.path.endsWith(ext) && +a <= offset && offset + length - 1 <= +b;
+    });
+    const before = { ...count };
+    for (const [i, c] of chunks.entries()) {
+      const patch = items.get(i);
+      if (!patch || held.has(c.key) || !now.has(c.key)) continue;
+      const whole = patch.references.some((r) => !held.has(old[r].key));
+      count[whole ? 'whole' : 'patched']++;
+      if (whole ? !asked('.chunks', c) : !asked('.patches', patch)) fail(`${what}: chunk ${i} of ${to}, ${whole ? 'a reference missing, not fetched whole' : 'its references there, its patch not fetched'}`);
+    }
+    note(`${from} to ${to}: ${count.patched - before.patched} chunks from patches, ${count.whole - before.whole} fetched whole, a reference missing`);
   };
   const done = async (p) => { await p.ev('__map.storeIdle()'); await shellCached(p); await p.detach(); await close(b); };
 
@@ -1065,26 +1147,27 @@ async function severalRegions(patches = false) {
     const { data } = await b.cdp.send('Page.captureScreenshot', { format: 'png' }, p.s);
     writeFileSync(plan.shot, Buffer.from(data, 'base64'));
   }
+  const stored = async () => { await p.ev('__map.storeIdle()'); return new Set((await p.ev('__map.store(true)')).keys); };
+  let held = await stored(), clicked = logLines().length;
   await p.ev("document.getElementById('btn-update-regions').click()");
   if (!(await becomes(p, `__map.regions().then((l) => l.every((r) => r.version === '${pub.id('v2')}'))`))) fail(`${what}: not updated`);
+  if (patches) edges('v1', 'v2', held, await stored(), requestsSince(clicked));
   await versions(p, ['West', 'Middle'], 'v2', 'updated');
   await done(p);
   await offlineOn('v2', ['West', 'Middle'], 'updated');
   pub.use('v3');
   await startServer();
   p = await page('v3');
+  held = await stored();
+  clicked = logLines().length;
   await get(p, 'East');
+  if (patches) edges('v2', 'v3', held, await stored(), requestsSince(clicked));
+  if (patches && (!count.whole || !count.patched)) fail(`${what}: ${count.whole} chunks fetched whole for a reference missing, ${count.patched} from patches`);
   await versions(p, ['West', 'Middle', 'East'], 'v3', 'a region added');
   await done(p);
   await offlineOn('v3', ['West', 'Middle', 'East'], 'a region added on a newer version');
   const made = requestsSince(mark).filter((x) => x.path.endsWith('.patches') && x.status === 206);
   if (patches ? !['regen-v2.', 'regen-v3.', `regen.${pub.of('v2').cells.identity}.`, `regen.${pub.of('v3').cells.identity}.`].every((v) => made.some((x) => x.path.includes(v))) : made.length) fail(`${what}: ${made.length} requests for patches`);
-  // Two regions side by side: at their edges, some patches have a reference out of them.
-  if (patches) {
-    const aside = made.filter((x) => x.path.endsWith('.aside.patches'));
-    if (!aside.length) fail(`${what}: no patch aside`);
-    note(`patches aside: ${kB(sum(aside))} of ${kB(sum(made))}, in ${aside.length} requests of ${made.length}`);
-  }
   pub.patches(false);
   await close(b);
   rmSync(profile, { recursive: true, force: true });
@@ -1211,7 +1294,6 @@ async function throughPatches() {
   });
   // In parts: as many bytes as announced, so no request across two; then one part of the map
   // and one of the routing lost or bad, whose patches only are replaced by whole chunks.
-  const isAside = (x) => /\.aside\./.test(x.path);
   const split = (rs, r) => [rs.filter((x) => !r.got.ofRouting.includes(x)), rs.filter((x) => r.got.ofRouting.includes(x))];
   const parted = await run('patches in parts', () => pub.patches(true, { parts: true }), (r) => {
     exact('patches in parts', r);
@@ -1221,17 +1303,17 @@ async function throughPatches() {
     note(`  ${counts[0]} files of patches of the map, ${counts[1]} of the routing`);
   });
   // The second part that each asks for (the region does not need them all).
-  const lost = split(parted.got.patches, parted).map((rs) => [...new Set(rs.filter((x) => !isAside(x)).map((x) => partOf(x.path)))].sort((a, b) => a - b)[1]);
+  const lost = split(parted.got.patches, parted).map((rs) => [...new Set(rs.map((x) => partOf(x.path)))].sort((a, b) => a - b)[1]);
   for (const [name, bad] of [['a part missing', () => null], ['a part cut short', (s) => s.subarray(0, s.length / 2)], ['a part damaged', (s) => { const t = Buffer.from(s); for (let i = 5; i < t.length; i += 100) t[i] ^= 0x55; return t; }]])
-    await run(name, () => pub.patches(true, { parts: true, set: (s, routing, k, f) => (k === lost[+routing] && !/aside/.test(f) ? bad(s) : s) }), (r) => {
+    await run(name, () => pub.patches(true, { parts: true, set: (s, routing, k) => (k === lost[+routing] ? bad(s) : s) }), (r) => {
       if (r.size !== parted.size) fail(`${what}: ${name}: ${r.size} announced`);
       const [map, cells] = [sum(r.got.chunks), sum(r.got.cells)];
       if (map <= sum(parted.got.chunks) || map >= wholeMap) fail(`${what}: ${name}: ${map} bytes of whole map chunks`);
       if (cells <= sum(parted.got.cells) || cells >= wholeCells) fail(`${what}: ${name}: ${cells} bytes of whole routing chunks`);
       // The other parts: the same requests. This one, when missing: a single one each.
-      const list = (r) => JSON.stringify(split(r.got.patches, r).map((rs, i) => rs.filter((x) => isAside(x) || partOf(x.path) !== lost[i]).map((x) => [x.path, x.bytes]).sort()));
+      const list = (r) => JSON.stringify(split(r.got.patches, r).map((rs, i) => rs.filter((x) => partOf(x.path) !== lost[i]).map((x) => [x.path, x.bytes]).sort()));
       if (list(r) !== list(parted)) fail(`${what}: ${name}: the other parts: ${list(r).slice(0, 300)}`);
-      const asked = split(r.got.patches, r).map((rs, i) => rs.filter((x) => !isAside(x) && partOf(x.path) === lost[i]).length);
+      const asked = split(r.got.patches, r).map((rs, i) => rs.filter((x) => partOf(x.path) === lost[i]).length);
       if (name === 'a part missing' && asked.some((n) => n !== 1)) fail(`${what}: ${name}: ${asked} requests for it`);
     });
   for (const [name, idx] of [['a damaged index', (s) => { const t = Buffer.from(s); t[100] ^= 1; return t; }], ['an index cut short', (s) => s.subarray(0, 90)], ['another file as index', () => Buffer.from('<!DOCTYPE html>'.repeat(100))]])
@@ -1914,7 +1996,7 @@ async function pairMeasured() {
     // (Through several steps, the patches of a page may be longer than the page.)
     if (patches && plan.pair.steps === 1 && by(/\.(mapidx|rcellsidx)$/) !== '0 (0)') fail(`${what}: whole index pages fetched: ${by(/\.(mapidx|rcellsidx)$/)}`);
     if (sum(after) !== size) fail(`${what}: ${sum(after)} bytes fetched, ${size} announced`);
-    note(`${patches ? 'patches' : 'whole chunks'}: ${size} bytes announced; in all (requests) patches ${by(/\.patches$/)}, of which aside ${by(/\.aside(\.\d+)?\.patches$/)}, their index ${by(/\.patchidx$/)}, whole chunks ${by(/\.r?chunks$/)}, index pages ${by(/\.(mapidx|rcellsidx)$/)}`);
+    note(`${patches ? 'patches' : 'whole chunks'}: ${size} bytes announced; in all (requests) patches ${by(/\.patches$/)}, their index ${by(/\.patchidx$/)}, whole chunks ${by(/\.r?chunks$/)}, index pages ${by(/\.(mapidx|rcellsidx)$/)}`);
     if (routing) note(`  of which the routing: patches ${by(/\/pair\.[^/]*\.patches$/)}, their index ${by(/\/pair\.[^/]*\.patchidx$/)}, whole chunks ${by(/\.rchunks$/)}, index pages ${by(/\.rcellsidx$/)}; all range requests ${all.filter((x) => x.range).length}`);
     note(`  ${((t1 - t0) / 1000).toFixed(1)} s to know it, ${((t2 - t1) / 1000).toFixed(1)} s to update; the page's longest task ${long ? `${long.toFixed(0)} ms` : 'under 50 ms'}${patches ? `; the worker's heap at most ${MB(peak)}` : ''}`);
     await close(b);

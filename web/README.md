@@ -3425,11 +3425,8 @@ are taken unpacked (`chunk_unpack.mli`): the bit-packed columns as bytes, the la
 There is no patch when it would take more than three quarters of the chunk, nor for tails,
 which regions do not hold.
 
-At the edge of a region, one of the two old chunks may not have been downloaded. So a patch
-is made from one alone when that costs at most 5% more; else the one from two has another
-beside it, from the one of them that gives the shortest, when that is worth it, in
-`NAME.OLD.aside.patches`: a client takes the cheapest that it can apply. They are apart so
-that the others stay next to one another and are fetched by long ranges.
+At the edge of a region, one of the two old chunks may not have been downloaded: the new one
+is then fetched whole. So a patch is made from one alone when that costs at most 5% more.
 
 The routing cell pack has its own files, made by the same command from the two `.rcells`. As
 its files may keep their names from a build to the next, the patches have both identities in
@@ -3467,8 +3464,8 @@ What the page does (`patches.ml`, `patch_plan.mli`):
 - For the chunks it lacks, it reads the last index, then the one before for what that one
   names, and so on back to the version held: of a large index, only the pages of its
   directory (2.5 kB for 65,536 chunks) and the blocks (256 chunks, 1 to 2 kB) concerned.
-- Knowing which old chunks are in the store, it takes for each chunk the cheapest patches that
-  lead to it. A patch that several chunks need, whatever the step, is fetched once. A chunk is
+- Knowing which old chunks are in the store, it takes for each chunk the patches that lead to
+  it. A patch that several chunks need, whatever the step, is fetched once. A chunk is
   fetched whole when it cannot be made, or when the patches that it alone needs are not
   smaller than itself. The bytes shown are those of the requests it will make, none of
   which spans two files.
@@ -3603,7 +3600,8 @@ the new version, the server lost and the browser killed on the way, patches or t
 missing or damaged, of the map, of the routing or of both (whole chunks instead), patches
 in parts, whole then with one missing, cut short or damaged, the same from two versions
 behind (the patches or the index of the first step missing, no chain for the map or for the
-routing), then (g) with patches, those aside among them, and with
+routing), then (g) with patches, the chunks at the edges of the regions whose patch needs one
+that is not there fetched whole, and with
 `OFFLINE_PAIR="OLD.map ... NEW.map LON,LAT,ZOOM"`
 (`OFFLINE_PAIR_ROUTING="OLD.rcells ... NEW.rcells"` for its routing too) the update of a whole
 map from the first version to the last, measured; (i) a small update installed by itself: the

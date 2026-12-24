@@ -55,7 +55,7 @@ val finish : t -> held:(int -> bool) -> whole:(int -> int) -> (int * node) list
     of a window together, and what is needed again after its window is kept, up
     to a limit. *)
 
-type file = { of_step : int; aside : bool; part : int }
+type file = { of_step : int; part : int }
 (** A file of patches. *)
 
 type window = {
