@@ -56,6 +56,7 @@ let texts =
     ("Hiking routes", "Itinéraires de randonnée");
     ("Metro and tram lines", "Lignes de métro et de tram");
     ("Terrain relief", "Relief");
+    ("3D buildings", "Bâtiments en 3D");
     ( "Metro lines could not be loaded",
       "Impossible de charger les lignes de métro" );
     ("Show more or less", "Agrandir ou réduire");

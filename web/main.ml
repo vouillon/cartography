@@ -2640,6 +2640,11 @@ let save_display app =
         | _ -> [])
       @ (if app.text_scale =. 1. then []
          else [ Printf.sprintf "textscale=%g" app.text_scale ])
+      @ (match app.scene with
+        | Chunked (r, _)
+          when Chunk_renderer.can_tall r && not (Chunk_renderer.tall r) ->
+            [ "tall=0" ]
+        | _ -> [])
       @ if app.relief_enabled then [] else [ "relief=0" ])
   in
   if persists () then
@@ -3682,6 +3687,14 @@ let install_controls app =
           app.relief_enabled <- on;
           save_display app;
           request app));
+  (match app.scene with
+  | Chunked (r, _) when Chunk_renderer.can_tall r ->
+      add_toggle ~id:"toggle-buildings" ~label:(Tr.s "3D buildings")
+        ~initial:(Chunk_renderer.tall r) ~on_toggle:(fun on ->
+          Chunk_renderer.set_tall r on;
+          save_display app;
+          request app)
+  | _ -> ());
   let layers_btn = Dom_html.createButton document in
   layers_btn##.id := Js.string "btn-layers";
   layers_btn##.className := Js.string "map-btn";
@@ -4330,6 +4343,7 @@ let start_map hud url buf ~fetch_ms ~routing =
       ?pattern_band:(Option.bind (param "patband") float_of_string_opt)
       ~offsets:(match param "offset" with Some "0" -> false | _ -> true)
       ~shadows:(match param "shadows" with Some "0" -> false | _ -> true)
+      ?tall:(param "tall")
       ~grain:
         ((match param "grain" with Some "0" -> false | _ -> true)
         && (match param "pattern" with Some "0" -> false | _ -> true)
@@ -4370,6 +4384,9 @@ let start_map hud url buf ~fetch_ms ~routing =
     { cycling = route "cycleroutes"; hiking = route "hikingroutes" }
   in
   Chunk_renderer.set_routes renderer routes;
+  (* tall=0: flat buildings, else as last chosen; tall=LETTERS: with these parts only. *)
+  Chunk_renderer.set_tall renderer
+    (not (Option.equal String.equal (display "tall") (Some "0")));
   let metro = Option.equal String.equal (display "metro") (Some "1") in
   let text_scale =
     match Option.bind (display "textscale") float_of_string_opt with

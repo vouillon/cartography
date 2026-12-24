@@ -345,6 +345,35 @@ puts the height seen at each pixel in the stencil buffer, then draws, for the gr
 for each height, the higher buildings moved away from the light where that height is seen.
 The light comes from the top left of the screen however the map is turned.
 
+These are the shadows of the flat buildings.
+
+## Buildings with their height
+
+From zoom 15.5 the buildings are drawn with their height (`Extrude`), over the map and the
+trees and under the names and the routes, fully from zoom 16.2. *3D buildings* in the
+Layers menu goes back to flat ones; the choice is kept (`tall=0` in the URL is the same).
+Nothing is added to the map files: the vertex shaders read the points of the fills, and
+the height is that of the shadows above, one of seven or else by class.
+
+- **Perspective**: the map is seen from above its centre, so a roof moves away from the
+  centre and nothing outside the view leans into it. Beyond zoom 18 the roofs lean no
+  more: a tower would hide its street.
+- **Roofs** are opaque. At first they let the paths under them show, but the ground
+  and the outline of the building seen through the edge of a roof looked like a ledge. So a
+  passage under a building, an ordinary path drawn over it, is only seen with flat ones.
+- **Paper**: the grain of a roof moves with it and keeps its size on the screen.
+- **Walls** are darker the higher the building, so that towers keep their shape and
+  ordinary streets stay light.
+- **On the ground**: ambient occlusion along the walls and a short cast shadow, drawn
+  together in a target of half the resolution (maximum blending), composited once.
+  Shadows do not fall on roofs or walls.
+
+`tall=LETTERS` keeps only some parts, to time them: `a` ambient occlusion, `c` cast
+shadows, `r` sunlit rims of the roofs, `e` their edges. On an Android phone (1079x1922, a dense
+street of Paris at zoom 16.5, median of three runs; roofs then slightly translucent), the
+GPU takes 6.5 ms per frame with flat buildings, 8.8 with `tall=ac` and 10.0 with all of
+it, at 60 frames per second; the 95th percentile with all of it is about 15 ms.
+
 ## Crossings, pitches, forests
 
 `Markings` makes two kinds of lines when the map is built, for the last tier only:

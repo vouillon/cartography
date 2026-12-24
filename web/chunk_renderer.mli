@@ -64,6 +64,7 @@ val create :
   ?offsets:bool ->
   ?smooth:bool ->
   ?shadows:bool ->
+  ?tall:string ->
   ?grain:bool ->
   ?depth:bool ->
   ?multidraw:bool ->
@@ -86,7 +87,10 @@ val create :
     patterns, and strokes back-to-front with depth testing. [multidraw] (default
     [true]): use [WEBGL_multi_draw] when supported to issue all opaque fills of
     a chunk in one call. [shore] (default [true]): shade the water along its
-    shores ({!Shore}); needs [depth]. *)
+    shores ({!Shore}); needs [depth]. [tall]: the buildings with their height
+    ({!Extrude}); needs [depth]; ["0"]: flat, else some of ["acre"] (default),
+    to time them: the ambient occlusion and the cast shadows on the ground, the
+    sunlit rims and the edges of the roofs. *)
 
 val dash_stats : t -> float * int * int
 (** Since creation: milliseconds computing distances along lines at upload,
@@ -169,6 +173,15 @@ val tier : chunk -> int
 
 val set_kinds : t -> Map_format.Map_pack.kind list -> unit
 (** Draws only the layers of these kinds (debugging; default: both). *)
+
+val can_tall : t -> bool
+(** Whether the buildings can be drawn with their height (it needs [depth]). *)
+
+val tall : t -> bool
+(** Whether they are, from {!Extrude.from_zoom}; else they are flat. *)
+
+val set_tall : t -> bool -> unit
+(** Draws them so or flat, from the next frame. *)
 
 val set_casing : t -> bool -> unit
 (** [false]: road casings are not drawn (to measure their cost); default [true].

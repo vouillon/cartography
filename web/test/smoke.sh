@@ -20,7 +20,8 @@
 # chunk boxes by their labels' reach for the rarer case of a chunk beyond the margin);
 # one-way arrows drawn at z17.3 (at least 30, counted as shapes, at least 10 of them 8
 # pixels long or more), none at z15.5;
-# buildings fade in (none of their full colour at z14.02, plenty at 14.6); a small label
+# buildings fade in (none of their full colour at z14.02, plenty at 14.6) and the switch
+# between 3D and flat ones at z17; a small label
 # atlas (280 rows: each view fits, four do not) evicts shelves rather than being emptied,
 # also with the label worker drawing its images (labelworker=1).
 # Labels near the view (December 15, 2026: only the labels placed near the view have an
@@ -184,6 +185,16 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     for z in ['14.02', '14.6']:
         shots.append({'name': f'luxembourg-m9-buildings-{z}', 'query': f'{lux}&view=6.1300,49.6116,{z}', 'width': 800,
                       'height': 600, 'evals': [colour_count(0xd9d0c9, 1)]})
+    # The buildings with their height, then flat, then with it again, by the switch of the
+    # Layers menu: [pixels changed by the switch, pixels changed once it is back].
+    shots.append({'name': 'luxembourg-m9-tall', 'query': f'{lux}&view=6.1300,49.6116,17', 'width': 800, 'height': 600,
+                  'evals': ["(async () => { const shot = async () => { await __map.settled(60000); "
+                            "await new Promise(r => setTimeout(r, 300)); return atob(__map.readCanvas().rgba); }; "
+                            "const b = document.querySelector('#toggle-buildings'); if (!b) return null; "
+                            "const diff = (a, b) => { let n = 0; for (let i = 0; i < a.length; i += 4) "
+                            "if (Math.abs(a.charCodeAt(i) - b.charCodeAt(i)) > 8) n++; return n; }; "
+                            "const tall = await shot(); b.click(); const flat = await shot(); b.click(); "
+                            "return [diff(tall, flat), diff(tall, await shot())]; })()"]})
 if os.path.exists(f'{site}/data/monaco.routing') and os.path.exists(f'{site}/data/routing.wasm'):
     # Pan and zoom unchanged with routing on (a drag is not a click).
     shots.append({'name': 'monaco-routing', 'query': 'pack=data/monaco.pack&routing=data/monaco.routing', 'width': 800,
@@ -320,6 +331,9 @@ for r in d['results']:
         elif n.endswith('-edge'):
             if not v: problems.append('no label centred just outside the view')
             print(f'     labels centred just outside the view: {v}')
+        elif n.endswith('-tall'):
+            if not (isinstance(v, list) and v[0] > 20000 and v[1] < 100): problems.append(f'3D buildings: [pixels changed by the switch, once back] = {v}')
+            print(f'     3D buildings: [pixels changed by the switch, once back] = {v}')
         elif '-arrows-' in n:
             px, shapes, sizes = v if isinstance(v, list) else (0, 0, [])
             long = sum(1 for x in sizes if x >= 8)

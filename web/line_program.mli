@@ -160,3 +160,7 @@ val texture_of_view :
 
 val texture_bytes : width:int -> points:int -> int
 (** GPU bytes of such a texture. *)
+
+val width_shift : int -> int
+(** The log2 of the width of a texture of points.
+    @raise Invalid_argument if it is not a power of 2. *)
