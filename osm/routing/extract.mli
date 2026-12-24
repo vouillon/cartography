@@ -3,13 +3,13 @@
     Stages, each a query over the base tables and the previous stages,
     materialised as a table of {!Route_tables}:
     + [ways]: the routable ways (see {!Profile.routable}) with their speeds per
-      profile and direction, one aggregate per profile over the way's tags;
+      profile and direction, by one aggregate over the way's tags;
     + [points]: the way nodes of routable ways, located (joined with the nodes),
-      with their number of uses, barrier flags, neighbours along the way
-      (window), whether the way is cut there, and the number of the edge they
-      belong to (running count of cuts);
+      with their flags, neighbours along the way (window), whether the way is
+      cut there, and the number of the edge they belong to (running count of
+      cuts);
     + [vertices]: the nodes where edges start or end, with dense ids in Hilbert
-      order;
+      order and the busiest road passing through;
     + [edges]: runs of hops between consecutive cuts of a way, with length,
       per-profile travel times and shape.
 
@@ -19,8 +19,10 @@
     are both present and distinct (consecutive duplicate references are
     skipped). An edge is the run of hops from one cut to the next. Length:
     haversine over the shape ({!Geo.length_dm}). Travel time: from the way's
-    speed ({!Profile.time_ds}), null (closed) where the way is closed for the
-    profile in that direction or where either end is a barrier blocking it. *)
+    speed ({!Profile.time_ds}), plus the delays at the nodes ({!Delay}; a light
+    inside an edge counts in its time and does not cut the way), null (closed)
+    where the way is closed for the profile in that direction or where either
+    end is a barrier blocking it. *)
 
 open Engine
 
@@ -47,7 +49,7 @@ val in_memory : store
 
 val ways : base -> Q.t
 val points : base -> ways:Table.t -> Q.t
-val vertices : points:Table.t -> Q.t
+val vertices : ways:Table.t -> points:Table.t -> Q.t
 val edges : ways:Table.t -> points:Table.t -> vertices:Table.t -> Q.t
 
 (** {1 All stages} *)

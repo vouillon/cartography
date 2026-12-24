@@ -14,6 +14,11 @@ module Ways : sig
   val speed : Profile.t -> Profile.direction -> int E.t
   (** km/h, null when closed. *)
 
+  val traffic : int E.t
+
+  val flow : int E.t
+  (** See {!Profile.way}. *)
+
   val table : Db.t -> Table.t
 end
 
@@ -39,6 +44,11 @@ module Points : sig
   val next_lon : int E.t
   val next_lat : int E.t
 
+  val flags : int E.t
+  (** {!Profile.node_flags_of_slots}. *)
+
+  val next_flags : int E.t
+
   val hop_out : bool E.t
   (** A hop starts here: the next node of the way is located and is another
       node. *)
@@ -59,6 +69,14 @@ module Vertices : sig
   val lon : int E.t
   val lat : int E.t
   val blocked : Profile.t -> bool E.t
+
+  val crossing : int E.t
+  (** What is to be crossed here ({!Delay.crossing}). *)
+
+  val approaches : int E.t
+  (** The number of ends of edges here with a light just before
+      ({!Delay.total}). *)
+
   val table : Db.t -> Table.t
 end
 
@@ -76,7 +94,8 @@ module Edges : sig
   val length_dm : int E.t
 
   val time : Profile.t -> Profile.direction -> int E.t
-  (** Deciseconds, [Forward] from source to target; null when closed. *)
+  (** Deciseconds, delays included, [Forward] from source to target; null when
+      closed. *)
 
   val lons : int list E.t
 

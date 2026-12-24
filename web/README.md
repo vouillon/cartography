@@ -2968,6 +2968,18 @@ the pack is the same as before, to the byte. Pass the same `--map` frame (origin
 old build, or all shapes move. Measurements: `bench/m10-france.md`, "Routing: reusing
 the partition".
 
+**Travel times.** The weight of an edge, in tenths of a second, is its length at the speed
+driven there plus the delays of the nodes passed. The speed (`osm/routing/profile.mli`,
+whole km/h) comes from the class of the road, a part of its speed limit for cars, its
+surface, smoothness and track type, and the difficulty of the path on foot. The delays
+(`osm/routing/delay.mli`): 12 s at traffic lights, less by bicycle where
+`red_turn:*:bicycle` allows some turns, 5 s at stop signs and level crossings, 2 s at
+give-way signs; and up to 25 s, on foot and by bicycle, to cross or join a busier road (56 s
+if it is also wide and fast) which passes through the junction (not one which ends there),
+less with a marked crossing, an island or lights. The arc arriving at the crossing bears it.
+`python3 bench/routes.py luxembourg PACK.routing` prints the distances and times of some
+real routes.
+
 URL parameters: `routing=` (the routing pack; by default the file next to the map pack
 with the extension `.routing`, when it exists; `routing=0` gives the plain viewer),
 `wasm=` (default `data/routing.wasm`), `profile=car|bicycle|foot`,
@@ -3097,10 +3109,11 @@ on Monaco this sets aside 145 of 2136 car edges, 524 of 5625 bicycle edges and 8
 usable in one direction only from the rest (such a road is never snapped to, even as
 an origin).
 
-Known limits: no turn restrictions; barriers are folded onto edges at graph extraction,
+Known limits: no turn restrictions; no slopes; the lights of a junction delay all turns
+alike; barriers are folded onto edges at graph extraction,
 so a barrier at a junction closes all its edges for the profile; a route may make a
 U-turn at a vertex next to an endpoint, never in the middle of an edge; the travel time
-of a partial edge is proportional to its length; a click anywhere snaps (no distance
+of a partial edge is proportional to its length, the delays at its end included; a click anywhere snaps (no distance
 limit: a click in the sea snaps to the nearest open road or pier); the first click of a
 double-click places a point; a route runs up to five CCH queries (two exits by two
 entries, then the best one again to unpack it); no alternative routes or guidance.

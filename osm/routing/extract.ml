@@ -36,19 +36,19 @@ module Way_speeds = struct
     ( Table.int def (p.name ^ "_" ^ dir_name Profile.Forward ^ "_kmh"),
       Table.int def (p.name ^ "_" ^ dir_name Profile.Backward ^ "_kmh") )
 
-  let car_fwd, car_bwd = mk_cols Profile.car
-  let bike_fwd, bike_bwd = mk_cols Profile.bicycle
-  let foot_fwd, foot_bwd = mk_cols Profile.foot
+  let car = mk_cols Profile.car
+  let bicycle = mk_cols Profile.bicycle
+  let foot = mk_cols Profile.foot
+  let traffic = Table.int def "traffic"
+  let flow = Table.int def "flow"
 end
 
-(* Compact open-addressed code->slot map sized to Profile.way_keys (O(|way_keys|), not
-   O(|Dict|)), and holding only dict_key (not chunk Bigarrays) in DLS. *)
-let way_key_ht_size =
-  let need = max 64 (4 * Array.length Profile.way_keys) in
-  let rec p2 x = if x >= need then x else p2 (x * 2) in
-  p2 64
+module Node_flags = struct
+  let def = Table.define "node_flags"
+  let flags = Table.int def "node_flags"
+end
 
-type key_map_cache = {
+type slot_cache = {
   mutable last_dict : Slice.String_codes.dict_key option;
   mutable last_dict_size : int;
   ht_codes : int array;
@@ -57,204 +57,132 @@ type key_map_cache = {
   touched : int array;
 }
 
-let way_key_cache =
-  Domain.DLS.new_key (fun () ->
-      {
-        last_dict = None;
-        last_dict_size = 0;
-        ht_codes = Array.make way_key_ht_size (-1);
-        ht_slots = Array.make way_key_ht_size 0;
-        slots = Array.make (Array.length Profile.way_keys) None;
-        touched = Array.make (Array.length Profile.way_keys) 0;
-      })
-
-let refresh_way_slot_table cache (kc : Slice.String_codes.codes) =
-  let sz = Slice.String_codes.dict_size kc in
-  match cache.last_dict with
-  | Some prev
-    when Slice.String_codes.same_dict_key prev kc && cache.last_dict_size = sz
-    ->
-      ()
-  | _ ->
-      let mask = way_key_ht_size - 1 in
-      Array.fill cache.ht_codes 0 way_key_ht_size (-1);
-      Array.iteri
-        (fun idx k ->
-          let c = Slice.String_codes.find_code kc k in
-          if c >= 0 then begin
-            let p = ref (((c * 0x9e3779b9) lsr 16) land mask) in
-            while Array.unsafe_get cache.ht_codes !p >= 0 do
-              p := (!p + 1) land mask
-            done;
-            Array.unsafe_set cache.ht_codes !p c;
-            Array.unsafe_set cache.ht_slots !p (idx + 1)
-          end)
-        Profile.way_keys;
-      cache.last_dict <- Some (Slice.String_codes.dict_key kc);
-      cache.last_dict_size <- sz
-
-let[@inline always] lookup_way_slot (ht_codes : int array)
-    (ht_slots : int array) (c : int) =
-  let mask = way_key_ht_size - 1 in
-  let rec probe p =
-    let k = Array.unsafe_get ht_codes p in
-    if k = c then Array.unsafe_get ht_slots p
-    else if k < 0 then 0
-    else probe ((p + 1) land mask)
+(* [slot_reader keys]: from the key and value columns of the tags of an element, the
+   smallest value of each of [keys]. The dictionary codes of the keys are found once per
+   dictionary, in a compact open-addressed code->slot map sized to [keys] (not to the
+   dictionary); only dict_key (not chunk Bigarrays) is held in DLS. The other tags are
+   skipped without allocating a string. *)
+let slot_reader keys =
+  let size =
+    let need = 4 * Array.length keys in
+    let rec p2 x = if x >= need then x else p2 (x * 2) in
+    p2 32
   in
-  probe (((c * 0x9e3779b9) lsr 16) land mask)
+  let mask = size - 1 in
+  let[@inline always] hash c = ((c * 0x9e3779b9) lsr 16) land mask in
+  let key =
+    Domain.DLS.new_key (fun () ->
+        {
+          last_dict = None;
+          last_dict_size = 0;
+          ht_codes = Array.make size (-1);
+          ht_slots = Array.make size 0;
+          slots = Array.make (Array.length keys) None;
+          touched = Array.make (Array.length keys) 0;
+        })
+  in
+  let refresh cache (kc : Slice.String_codes.codes) =
+    let sz = Slice.String_codes.dict_size kc in
+    match cache.last_dict with
+    | Some prev
+      when Slice.String_codes.same_dict_key prev kc && cache.last_dict_size = sz
+      ->
+        ()
+    | _ ->
+        Array.fill cache.ht_codes 0 size (-1);
+        Array.iteri
+          (fun idx k ->
+            let c = Slice.String_codes.find_code kc k in
+            if c >= 0 then begin
+              let p = ref (hash c) in
+              while Array.unsafe_get cache.ht_codes !p >= 0 do
+                p := (!p + 1) land mask
+              done;
+              Array.unsafe_set cache.ht_codes !p c;
+              Array.unsafe_set cache.ht_slots !p idx
+            end)
+          keys;
+        cache.last_dict <- Some (Slice.String_codes.dict_key kc);
+        cache.last_dict_size <- sz
+  in
+  let[@inline always] lookup (ht_codes : int array) (ht_slots : int array)
+      (c : int) =
+    let rec probe p =
+      let k = Array.unsafe_get ht_codes p in
+      if k = c then Array.unsafe_get ht_slots p
+      else if k < 0 then -1
+      else probe ((p + 1) land mask)
+    in
+    probe (hash c)
+  in
+  fun ~keys:key_slice ~values f ->
+    let cache = Domain.DLS.get key in
+    let kc = Slice.String_codes.of_slice key_slice in
+    let vc = Slice.String_codes.of_slice values in
+    refresh cache kc;
+    let ht_codes = cache.ht_codes and ht_slots = cache.ht_slots in
+    let slots = cache.slots and touched = cache.touched in
+    let nt = ref 0 in
+    for i = 0 to Slice.length key_slice - 1 do
+      let idx = lookup ht_codes ht_slots (Slice.String_codes.code kc i) in
+      if idx >= 0 then begin
+        let v =
+          Slice.String_codes.get_string vc (Slice.String_codes.code vc i)
+        in
+        match Array.unsafe_get slots idx with
+        | None ->
+            Array.unsafe_set slots idx (Some v);
+            Array.unsafe_set touched !nt idx;
+            incr nt
+        | Some v' ->
+            if String.compare v v' < 0 then Array.unsafe_set slots idx (Some v)
+      end
+    done;
+    let r = f slots in
+    for i = 0 to !nt - 1 do
+      Array.unsafe_set slots (Array.unsafe_get touched i) None
+    done;
+    r
 
-(* All profile speeds (both directions) computed together once per way via dictionary-code
-   dispatch (skipping non-routing tags without string allocation or linear scans). *)
+(* The speeds of all profiles, computed together once per way. *)
 let way_speeds =
+  let read = slot_reader Profile.way_keys in
   Agg.udf_record "way_speeds" Way_speeds.def [ Way_tags.key; Way_tags.value ]
     (fun g out ->
-      let cache = Domain.DLS.get way_key_cache in
-      let kc = Slice.String_codes.of_slice (Group.column g Way_tags.key) in
-      let vc = Slice.String_codes.of_slice (Group.column g Way_tags.value) in
-      refresh_way_slot_table cache kc;
-      let ht_codes = cache.ht_codes and ht_slots = cache.ht_slots in
-      let slots = cache.slots and touched = cache.touched in
-      let nt = ref 0 in
-      let n = Group.length g in
-      for i = 0 to n - 1 do
-        let slot =
-          lookup_way_slot ht_codes ht_slots (Slice.String_codes.code kc i)
-        in
-        if slot > 0 then begin
-          let idx = slot - 1 in
-          let v =
-            Slice.String_codes.get_string vc (Slice.String_codes.code vc i)
-          in
-          match Array.unsafe_get slots idx with
-          | None ->
-              Array.unsafe_set slots idx (Some v);
-              Array.unsafe_set touched !nt idx;
-              incr nt
-          | Some v' ->
-              if String.compare v v' < 0 then
-                Array.unsafe_set slots idx (Some v)
-        end
-      done;
-      let car_sp, bike_sp, foot_sp = Profile.way_from_slots slots in
-      for i = 0 to !nt - 1 do
-        Array.unsafe_set slots (Array.unsafe_get touched i) None
-      done;
-      Record.set_opt out Way_speeds.car_fwd car_sp.forward;
-      Record.set_opt out Way_speeds.car_bwd car_sp.backward;
-      Record.set_opt out Way_speeds.bike_fwd bike_sp.forward;
-      Record.set_opt out Way_speeds.bike_bwd bike_sp.backward;
-      Record.set_opt out Way_speeds.foot_fwd foot_sp.forward;
-      Record.set_opt out Way_speeds.foot_bwd foot_sp.backward)
+      let w =
+        read
+          ~keys:(Group.column g Way_tags.key)
+          ~values:(Group.column g Way_tags.value)
+          Profile.way_of_slots
+      in
+      let set (fwd, bwd) (s : Profile.speeds) =
+        Record.set_opt out fwd s.forward;
+        Record.set_opt out bwd s.backward
+      in
+      set Way_speeds.car w.car;
+      set Way_speeds.bicycle w.bicycle;
+      set Way_speeds.foot w.foot;
+      Record.set_int out Way_speeds.traffic w.traffic;
+      Record.set_int out Way_speeds.flow w.flow)
 
-module Barrier_flags = struct
-  let def = Table.define "barrier_flags"
-  let blocked_bits = Table.int def "blocked_bits"
-end
-
-let barrier_key_ht_size =
-  let need = max 32 (4 * Array.length Profile.barrier_keys) in
-  let rec p2 x = if x >= need then x else p2 (x * 2) in
-  p2 32
-
-let barrier_key_cache =
-  Domain.DLS.new_key (fun () ->
-      {
-        last_dict = None;
-        last_dict_size = 0;
-        ht_codes = Array.make barrier_key_ht_size (-1);
-        ht_slots = Array.make barrier_key_ht_size 0;
-        slots = Array.make (Array.length Profile.barrier_keys) None;
-        touched = Array.make (Array.length Profile.barrier_keys) 0;
-      })
-
-let refresh_barrier_slot_table cache (kc : Slice.String_codes.codes) =
-  let sz = Slice.String_codes.dict_size kc in
-  match cache.last_dict with
-  | Some prev
-    when Slice.String_codes.same_dict_key prev kc && cache.last_dict_size = sz
-    ->
-      ()
-  | _ ->
-      let mask = barrier_key_ht_size - 1 in
-      Array.fill cache.ht_codes 0 barrier_key_ht_size (-1);
-      Array.iteri
-        (fun idx k ->
-          let c = Slice.String_codes.find_code kc k in
-          if c >= 0 then begin
-            let p = ref (((c * 0x9e3779b9) lsr 16) land mask) in
-            while Array.unsafe_get cache.ht_codes !p >= 0 do
-              p := (!p + 1) land mask
-            done;
-            Array.unsafe_set cache.ht_codes !p c;
-            Array.unsafe_set cache.ht_slots !p (idx + 1)
-          end)
-        Profile.barrier_keys;
-      cache.last_dict <- Some (Slice.String_codes.dict_key kc);
-      cache.last_dict_size <- sz
-
-let[@inline always] lookup_barrier_slot (ht_codes : int array)
-    (ht_slots : int array) (c : int) =
-  let mask = barrier_key_ht_size - 1 in
-  let rec probe p =
-    let k = Array.unsafe_get ht_codes p in
-    if k = c then Array.unsafe_get ht_slots p
-    else if k < 0 then 0
-    else probe ((p + 1) land mask)
-  in
-  probe (((c * 0x9e3779b9) lsr 16) land mask)
-
-let node_barrier_flags =
-  Agg.udf_record "node_barrier_flags" Barrier_flags.def
-    [ Node_tags.key; Node_tags.value ] (fun g out ->
-      let cache = Domain.DLS.get barrier_key_cache in
-      let kc = Slice.String_codes.of_slice (Group.column g Node_tags.key) in
-      let vc = Slice.String_codes.of_slice (Group.column g Node_tags.value) in
-      refresh_barrier_slot_table cache kc;
-      let ht_codes = cache.ht_codes and ht_slots = cache.ht_slots in
-      let slots = cache.slots and touched = cache.touched in
-      let nt = ref 0 in
-      let n = Group.length g in
-      for i = 0 to n - 1 do
-        let slot =
-          lookup_barrier_slot ht_codes ht_slots (Slice.String_codes.code kc i)
-        in
-        if slot > 0 then begin
-          let idx = slot - 1 in
-          let v =
-            Slice.String_codes.get_string vc (Slice.String_codes.code vc i)
-          in
-          match Array.unsafe_get slots idx with
-          | None ->
-              Array.unsafe_set slots idx (Some v);
-              Array.unsafe_set touched !nt idx;
-              incr nt
-          | Some v' ->
-              if String.compare v v' < 0 then
-                Array.unsafe_set slots idx (Some v)
-        end
-      done;
-      let bits = Profile.barrier_flags_from_slots slots in
-      for i = 0 to !nt - 1 do
-        Array.unsafe_set slots (Array.unsafe_get touched i) None
-      done;
-      Record.set_int out Barrier_flags.blocked_bits bits)
+let node_flags =
+  let read = slot_reader Profile.node_keys in
+  Agg.udf_record "node_flags" Node_flags.def [ Node_tags.key; Node_tags.value ]
+    (fun g out ->
+      Record.set_int out Node_flags.flags
+        (read
+           ~keys:(Group.column g Node_tags.key)
+           ~values:(Group.column g Node_tags.value)
+           Profile.node_flags_of_slots))
 
 module String_set = Set.Make (String)
 
-let is_way_key =
-  let set =
-    Array.fold_left (Fun.flip String_set.add) String_set.empty Profile.way_keys
-  in
+let is_one_of keys =
+  let set = String_set.of_list (Array.to_list keys) in
   fun k -> String_set.mem k set
 
-let is_barrier_key =
-  let set =
-    Array.fold_left (Fun.flip String_set.add) String_set.empty
-      Profile.barrier_keys
-  in
-  fun k -> String_set.mem k set
-
+let is_way_key = is_one_of Profile.way_keys
+let is_node_key = is_one_of Profile.node_keys
 let both_directions f = [ f Profile.Forward; f Profile.Backward ]
 
 (* ---- Routable ways ---- *)
@@ -276,39 +204,33 @@ let ways base =
 
 (* ---- Points: the way nodes, flagged where ways are cut ---- *)
 
-let barriers_flags base =
+(* The nodes with a flag of {!Profile.node_flags_of_slots}: barriers, lights, signs,
+   crossings. *)
+let flagged_nodes base =
   Q.scan base.node_tags
   |> Q.filter
-       (E.func1 "routing_barrier_key" Type.string Type.bool is_barrier_key
+       (E.func1 "routing_node_key" Type.string Type.bool is_node_key
           Node_tags.key)
-  |> Q.group_by [ Node_tags.node ] [ node_barrier_flags ]
-  |> Q.filter E.(Barrier_flags.blocked_bits >= int 0)
+  |> Q.group_by [ Node_tags.node ] [ node_flags ]
+  |> Q.filter E.(Node_flags.flags <> int 0)
 
-let barriers base =
-  let bf = Barrier_flags.blocked_bits in
-  barriers_flags base
-  |> Q.select
-       (Exprs.of_list
-          ([ E.Any Node_tags.node ]
-          @ List.mapi
-              (fun i (p : Profile.t) ->
-                let bit = 1 lsl (2 + i) in
-                E.Any
-                  (E.(bf / int bit mod int 2 <> int 0)
-                  |> as_ (p.name ^ "_blocked")))
-              Profile.all))
+let bit i flags = E.(flags / int (1 lsl i) mod int 2 <> int 0)
+let flags_col = col ~ty:Type.int "flags"
+
+let blocked_columns flags =
+  List.mapi
+    (fun i (p : Profile.t) ->
+      E.Any (bit (2 + i) flags |> as_ (p.name ^ "_blocked")))
+    Profile.all
 
 let points base ~ways =
-  let blocked (p : Profile.t) =
-    let name = p.name ^ "_blocked" in
-    E.(coalesce (col name) (bool false)) |> as_ name
-  in
   Q.scan base.way_nodes
   |> Q.semi_join ~on:[ (Way_nodes.way, Ways.way) ] (Q.scan ways)
   (* Sort once by node: mark junctions (has_peers <=> uses >= 2), then stream merge-join
-     nodes in node order and sort only the 6 core columns back to (way, seq). *)
+     nodes and flags in node order and sort only the 7 core columns back to (way, seq). *)
   |> Q.window ~within:[ Way_nodes.node ] ~order_by:[] [ Win.has_peers ]
   |> Q.left_join ~on:[ (Way_nodes.node, Nodes.id) ] (Q.scan base.nodes)
+  |> Q.left_join ~on:[ (Way_nodes.node, Node_tags.node) ] (flagged_nodes base)
   |> Q.select
        [
          Way_nodes.way;
@@ -316,15 +238,12 @@ let points base ~ways =
          Way_nodes.node;
          Nodes.lon;
          Nodes.lat;
+         E.coalesce Node_flags.flags (E.int 0) |> as_ "flags";
          col "has_peers";
        ]
   |> Q.order_by [ Way_nodes.way; Way_nodes.seq ]
-  (* Barriers is small (~0.1% of nodes): an in-memory lookup join here preserves (way, seq)
-     order while keeping barrier/profile flags out of the (way, seq) external sort. *)
-  |> Q.left_join ~on:[ (Way_nodes.node, Node_tags.node) ] (barriers base)
   |> Q.with_column "located" E.(not (is_null Nodes.lon))
-  |> Q.with_column "cut_node"
-       E.(col "has_peers" || not (is_null Node_tags.node))
+  |> Q.with_column "cut_node" E.(col "has_peers" || bit 1 flags_col)
   (* Neighbours along the way. *)
   |> Q.window ~within:[ Way_nodes.way ] ~order_by:[ Way_nodes.seq ]
        [
@@ -336,6 +255,7 @@ let points base ~ways =
          Win.lead Way_nodes.node |> as_ "next_node";
          Win.lead Nodes.lon |> as_ "next_lon";
          Win.lead Nodes.lat |> as_ "next_lat";
+         Win.lead flags_col |> as_ "next_flags";
        ]
   (* A way is cut at junctions, ends, barriers and next to missing nodes
      ([prev_located] is null only on the first row, which is a vertex anyway). *)
@@ -362,6 +282,8 @@ let points base ~ways =
              E.Any (col "next_node");
              E.Any (col "next_lon");
              E.Any (col "next_lat");
+             E.Any flags_col;
+             E.Any (col "next_flags");
              (* A hop joins two consecutive, located, distinct nodes. *)
              E.Any
                (E.(
@@ -374,49 +296,124 @@ let points base ~ways =
                   && Way_nodes.node <> col "prev_node")
                |> as_ "hop_in");
            ]
-          @ List.map (fun p -> E.Any (blocked p)) Profile.all))
+          @ blocked_columns flags_col))
 
-(* ---- Vertices: the ends of edges, numbered in Hilbert order ---- *)
+(* ---- Raw edges: runs of hops between vertices ---- *)
 
-let vertices ~points =
-  Q.scan points
-  |> Q.filter E.(Points.is_vertex && (Points.hop_in || Points.hop_out))
-  |> Q.group_by [ Points.node ]
-       (Exprs.of_list
-          ([ E.Any (Agg.first Points.lon); E.Any (Agg.first Points.lat) ]
-          @ List.map (fun p -> E.Any (Agg.first (Points.blocked p))) Profile.all
-          ))
-  |> Q.with_column "hilbert" (Spatial.Hilbert.expr (col "lon") (col "lat"))
-  |> Q.window ~within:[]
-       ~order_by:[ col "hilbert"; Points.node ]
-       [ Win.index |> as_ "vertex" ]
-  |> Q.select
-       (Exprs.of_list
-          ([
-             E.Any (col "vertex");
-             E.Any Points.node;
-             E.Any (col "lon");
-             E.Any (col "lat");
-           ]
-          @ List.map
-              (fun (p : Profile.t) -> E.Any (col (p.name ^ "_blocked")))
-              Profile.all))
+module Edge_columns (T : sig
+  val def : Table.def
+end) =
+struct
+  let int = Table.int T.def
+  let source_node = int "source_node"
+  let target_node = int "target_node"
+  let src_lon = int "src_lon"
+  let src_lat = int "src_lat"
+  let src_flags = int "src_flags"
+  let dst_lon = int "dst_lon"
+  let dst_lat = int "dst_lat"
+  let dst_flags = int "dst_flags"
+  let length_dm = int "length_dm"
+  let traffic = int "traffic"
 
-(* ---- Edges: runs of hops between vertices ---- *)
+  (* {!Delay.of_edge} *)
+  let travel name = (int name, int (name ^ "_near_start"))
+  let car_forward = travel "car_forward"
+  let car_backward = travel "car_backward"
+  let bicycle_forward = travel "bicycle_forward"
+  let bicycle_backward = travel "bicycle_backward"
+  let approach_source = Table.bool T.def "approach_source"
+  let approach_target = Table.bool T.def "approach_target"
+  let lit_source = Table.bool T.def "lit_source"
+  let lit_target = Table.bool T.def "lit_target"
+  let lons = Table.list T.def Type.int "lons"
+  let lats = Table.list T.def Type.int "lats"
+
+  let all =
+    [
+      E.Any source_node;
+      E.Any target_node;
+      E.Any src_lon;
+      E.Any src_lat;
+      E.Any src_flags;
+      E.Any dst_lon;
+      E.Any dst_lat;
+      E.Any dst_flags;
+      E.Any length_dm;
+      E.Any traffic;
+      E.Any (fst car_forward);
+      E.Any (snd car_forward);
+      E.Any (fst car_backward);
+      E.Any (snd car_backward);
+      E.Any (fst bicycle_forward);
+      E.Any (snd bicycle_forward);
+      E.Any (fst bicycle_backward);
+      E.Any (snd bicycle_backward);
+      E.Any approach_source;
+      E.Any approach_target;
+      E.Any lit_source;
+      E.Any lit_target;
+      E.Any lons;
+      E.Any lats;
+    ]
+
+  (* The edge through the first [len] nodes of the arrays. *)
+  let set o ~source ~target ~traffic:t ~flow ~flags ~lons:xs ~lats:ys ~len =
+    let last = len - 1 in
+    let d = Delay.of_edge ~flow ~flags ~lons:xs ~lats:ys ~len in
+    Record.set_int o source_node source;
+    Record.set_int o target_node target;
+    Record.set_int o src_lon xs.(0);
+    Record.set_int o src_lat ys.(0);
+    Record.set_int o src_flags flags.(0);
+    Record.set_int o dst_lon xs.(last);
+    Record.set_int o dst_lat ys.(last);
+    Record.set_int o dst_flags flags.(last);
+    Record.set_int o length_dm (Geo.length_dm_sub xs ys ~len);
+    Record.set_int o traffic t;
+    let set_travel (all, near_start) (t : Delay.travel) =
+      Record.set_int o all t.all;
+      Record.set_int o near_start t.near_start
+    in
+    set_travel car_forward d.car_forward;
+    set_travel car_backward d.car_backward;
+    set_travel bicycle_forward d.bicycle_forward;
+    set_travel bicycle_backward d.bicycle_backward;
+    Record.set_bool o approach_source d.approach_source;
+    Record.set_bool o approach_target d.approach_target;
+    Record.set_bool o lit_source d.lit_source;
+    Record.set_bool o lit_target d.lit_target;
+    Record.set_int_subarray o lons xs 0 len;
+    Record.set_int_subarray o lats ys 0 len
+end
 
 module Edge_geom = struct
   let def = Table.define "edge_geom"
-  let source_node = Table.int def "source_node"
-  let target_node = Table.int def "target_node"
-  let length_dm = Table.int def "length_dm"
-  let lons = Table.list def Type.int "lons"
-  let lats = Table.list def Type.int "lats"
+
+  include Edge_columns (struct
+    let def = def
+  end)
 end
 
-type edge_geom_scratch = { mutable xs : int array; mutable ys : int array }
+module Raw_edge_out = struct
+  let def = Table.define "raw_edge_out"
+  let piece = Table.int def "piece"
 
-let edge_geom_dls =
-  Domain.DLS.new_key (fun () -> { xs = Array.make 64 0; ys = Array.make 64 0 })
+  include Edge_columns (struct
+    let def = def
+  end)
+end
+
+module Raw_edges = struct
+  let path = "routing/raw_edges"
+  let def = Table.define "raw_edges"
+  let way = Table.int def "way"
+  let piece = Table.int def "piece"
+
+  include Edge_columns (struct
+    let def = def
+  end)
+end
 
 let edge_geom_agg =
   Agg.udf_record "edge_geom" Edge_geom.def
@@ -425,119 +422,39 @@ let edge_geom_agg =
       Points.next_node;
       Points.lon;
       Points.lat;
+      Points.flags;
       Points.next_lon;
       Points.next_lat;
+      Points.next_flags;
+      Ways.traffic;
+      Ways.flow;
     ] (fun g out ->
       let n = Group.length g in
-      let node_v = Slice.Int.of_slice (Group.column g Points.node) in
-      let next_node_v = Slice.Int.of_slice (Group.column g Points.next_node) in
-      let lon_v = Slice.Int.of_slice (Group.column g Points.lon) in
-      let lat_v = Slice.Int.of_slice (Group.column g Points.lat) in
-      let next_lon_v = Slice.Int.of_slice (Group.column g Points.next_lon) in
-      let next_lat_v = Slice.Int.of_slice (Group.column g Points.next_lat) in
-      let total = n + 1 in
-      let sc = Domain.DLS.get edge_geom_dls in
-      if total > Array.length sc.xs then begin
-        let cap = ref (max 64 (Array.length sc.xs)) in
-        while !cap < total do
-          cap := 2 * !cap
-        done;
-        sc.xs <- Array.make !cap 0;
-        sc.ys <- Array.make !cap 0
-      end;
-      let xs = sc.xs and ys = sc.ys in
-      for i = 0 to n - 1 do
-        Array.unsafe_set xs i (Slice.Int.get lon_v i);
-        Array.unsafe_set ys i (Slice.Int.get lat_v i)
-      done;
-      Array.unsafe_set xs n (Slice.Int.get next_lon_v (n - 1));
-      Array.unsafe_set ys n (Slice.Int.get next_lat_v (n - 1));
-      let dm = Geo.length_dm_sub xs ys ~len:total in
-      Record.set_int out Edge_geom.source_node (Slice.Int.get node_v 0);
-      Record.set_int out Edge_geom.target_node
-        (Slice.Int.get next_node_v (n - 1));
-      Record.set_int out Edge_geom.length_dm dm;
-      Record.set_int_subarray out Edge_geom.lons xs 0 total;
-      Record.set_int_subarray out Edge_geom.lats ys 0 total)
+      let get c =
+        let v = Slice.Int.of_slice (Group.column g c) in
+        fun i -> Slice.Int.get v i
+      in
+      (* The nodes where the hops start, then the end of the last one. *)
+      let nodes c next =
+        let c = get c and next = get next in
+        Array.init (n + 1) (fun i -> if i < n then c i else next (n - 1))
+      in
+      Edge_geom.set out ~source:(get Points.node 0)
+        ~target:(get Points.next_node (n - 1))
+        ~traffic:(get Ways.traffic 0) ~flow:(get Ways.flow 0)
+        ~flags:(nodes Points.flags Points.next_flags)
+        ~lons:(nodes Points.lon Points.next_lon)
+        ~lats:(nodes Points.lat Points.next_lat)
+        ~len:(n + 1))
 
-let travel_time_of length_col (p : Profile.t) d =
-  let blocked =
-    E.(
-      col ("source." ^ p.name ^ "_blocked")
-      || col ("target." ^ p.name ^ "_blocked"))
-  in
-  let time =
-    E.func2 "time_ds" Type.int Type.int Type.int
-      (fun length speed -> Profile.time_ds ~length_dm:length ~speed_kmh:speed)
-      length_col (Ways.speed p d)
-  in
-  E.(if_ blocked ~then_:(null Type.int) ~else_:time)
-  |> as_ (p.name ^ "_" ^ dir_name d ^ "_ds")
-
-let edges ~ways ~points ~vertices =
+(* The raw edges from the points, in no table. *)
+let raw_edges_of_points ~ways ~points =
   Q.scan points |> Q.filter Points.hop_out
-  |> Q.group_by [ Points.way; Points.piece ] [ edge_geom_agg ]
   |> Q.join ~on:[ (Points.way, Ways.way) ] (Q.scan ways)
-  |> Q.join
-       ~on:[ (Edge_geom.source_node, Vertices.node) ]
-       (Q.scan vertices |> Q.alias "source")
-  |> Q.join
-       ~on:[ (Edge_geom.target_node, Vertices.node) ]
-       (Q.scan vertices |> Q.alias "target")
-  |> Q.select
-       (Exprs.of_list
-          ([
-             E.Any (col "source.vertex" |> as_ "source");
-             E.Any (col "target.vertex" |> as_ "target");
-             E.Any Points.way;
-             E.Any Points.piece;
-             E.Any Edge_geom.source_node;
-             E.Any Edge_geom.target_node;
-             E.Any Edge_geom.length_dm;
-           ]
-          @ List.concat_map
-              (fun p ->
-                both_directions (fun d ->
-                    E.Any (travel_time_of Edge_geom.length_dm p d)))
-              Profile.all
-          @ [ E.Any Edge_geom.lons; E.Any Edge_geom.lats ]))
-  |> Q.order_by [ col "source"; Points.way; Points.piece ]
+  |> Q.group_by [ Points.way; Points.piece ] [ edge_geom_agg ]
+  |> Q.bind Raw_edges.def
 
-(* ---- Compact pipeline: way nodes -> raw edges -> vertices + edges ---- *)
-
-module Raw_edge_out = struct
-  let def = Table.define "raw_edge_out"
-  let piece = Table.int def "piece"
-  let source_node = Table.int def "source_node"
-  let target_node = Table.int def "target_node"
-  let src_lon = Table.int def "src_lon"
-  let src_lat = Table.int def "src_lat"
-  let src_flags = Table.int def "src_flags"
-  let dst_lon = Table.int def "dst_lon"
-  let dst_lat = Table.int def "dst_lat"
-  let dst_flags = Table.int def "dst_flags"
-  let length_dm = Table.int def "length_dm"
-  let lons = Table.list def Type.int "lons"
-  let lats = Table.list def Type.int "lats"
-end
-
-module Raw_edges = struct
-  let path = "routing/raw_edges"
-  let def = Table.define "raw_edges"
-  let way = Table.int def "way"
-  let piece = Table.int def "piece"
-  let source_node = Table.int def "source_node"
-  let target_node = Table.int def "target_node"
-  let src_lon = Table.int def "src_lon"
-  let src_lat = Table.int def "src_lat"
-  let src_flags = Table.int def "src_flags"
-  let dst_lon = Table.int def "dst_lon"
-  let dst_lat = Table.int def "dst_lat"
-  let dst_flags = Table.int def "dst_flags"
-  let length_dm = Table.int def "length_dm"
-  let lons = Table.list def Type.int "lons"
-  let lats = Table.list def Type.int "lats"
-end
+(* ---- Compact pipeline: way nodes -> raw edges, without the points ---- *)
 
 module Vertex_end = struct
   let def = Table.define "vertex_end"
@@ -545,6 +462,9 @@ module Vertex_end = struct
   let lon = Table.int def "lon"
   let lat = Table.int def "lat"
   let flags = Table.int def "flags"
+  let traffic = Table.int def "traffic"
+  let approach = Table.int def "approach"
+  let lit = Table.bool def "lit"
 end
 
 let way_to_raw_edges q =
@@ -554,13 +474,17 @@ let way_to_raw_edges q =
   and flags_col = col ~ty:Type.(list int) "flags_list" in
   q
   |> Q.flat_map_batch "way_to_raw_edges" Raw_edge_out.def
-       [ nodes_col; lons_col; lats_col; flags_col ] (fun b out ->
+       [ nodes_col; lons_col; lats_col; flags_col; Ways.traffic; Ways.flow ]
+       (fun b out ->
          let nodes_v = Slice.Int_list.of_slice (Batch.column b nodes_col) in
          let lons_v = Slice.Int_list.of_slice (Batch.column b lons_col) in
          let lats_v = Slice.Int_list.of_slice (Batch.column b lats_col) in
          let flags_v = Slice.Int_list.of_slice (Batch.column b flags_col) in
+         let traffic_v = Slice.Int.of_slice (Batch.column b Ways.traffic) in
+         let flow_v = Slice.Int.of_slice (Batch.column b Ways.flow) in
          let xs_buf = ref (Array.make 64 0)
-         and ys_buf = ref (Array.make 64 0) in
+         and ys_buf = ref (Array.make 64 0)
+         and fs_buf = ref (Array.make 64 0) in
          fun row ->
            let n0 = Slice.Int_list.row_start nodes_v row in
            let len = Slice.Int_list.row_end nodes_v row - n0 in
@@ -571,49 +495,34 @@ let way_to_raw_edges q =
            let in_edge = ref false in
            let edge_piece = ref 0 in
            let edge_src = ref 0 in
-           let edge_src_lon = ref 0 in
-           let edge_src_lat = ref 0 in
-           let edge_src_fl = ref 0 in
            let edge_dst = ref 0 in
-           let edge_dst_lon = ref 0 in
-           let edge_dst_lat = ref 0 in
-           let edge_dst_fl = ref 0 in
            let edge_len = ref 0 in
-           let ensure_cap need =
-             if need > Array.length !xs_buf then begin
-               let cap = ref (max 64 (Array.length !xs_buf)) in
-               while !cap < need do
-                 cap := 2 * !cap
-               done;
-               let nx = Array.make !cap 0 and ny = Array.make !cap 0 in
-               Array.blit !xs_buf 0 nx 0 !edge_len;
-               Array.blit !ys_buf 0 ny 0 !edge_len;
-               xs_buf := nx;
-               ys_buf := ny
-             end
+           let add x y f =
+             let n = !edge_len in
+             if n >= Array.length !xs_buf then begin
+               let grow b =
+                 let a = Array.make (2 * n) 0 in
+                 Array.blit !b 0 a 0 n;
+                 b := a
+               in
+               grow xs_buf;
+               grow ys_buf;
+               grow fs_buf
+             end;
+             Array.unsafe_set !xs_buf n x;
+             Array.unsafe_set !ys_buf n y;
+             Array.unsafe_set !fs_buf n f;
+             edge_len := n + 1
            in
+           (* The last node of the edge is already added. *)
            let flush_edge () =
              if !in_edge then begin
-               let n = !edge_len in
-               let total = n + 1 in
-               ensure_cap total;
-               let xs = !xs_buf and ys = !ys_buf in
-               Array.unsafe_set xs n !edge_dst_lon;
-               Array.unsafe_set ys n !edge_dst_lat;
-               let dm = Geo.length_dm_sub xs ys ~len:total in
                let o = Rows.record out in
                Record.set_int o Raw_edge_out.piece !edge_piece;
-               Record.set_int o Raw_edge_out.source_node !edge_src;
-               Record.set_int o Raw_edge_out.target_node !edge_dst;
-               Record.set_int o Raw_edge_out.src_lon !edge_src_lon;
-               Record.set_int o Raw_edge_out.src_lat !edge_src_lat;
-               Record.set_int o Raw_edge_out.src_flags !edge_src_fl;
-               Record.set_int o Raw_edge_out.dst_lon !edge_dst_lon;
-               Record.set_int o Raw_edge_out.dst_lat !edge_dst_lat;
-               Record.set_int o Raw_edge_out.dst_flags !edge_dst_fl;
-               Record.set_int o Raw_edge_out.length_dm dm;
-               Record.set_int_subarray o Raw_edge_out.lons xs 0 total;
-               Record.set_int_subarray o Raw_edge_out.lats ys 0 total;
+               Raw_edge_out.set o ~source:!edge_src ~target:!edge_dst
+                 ~traffic:(Slice.Int.get traffic_v row)
+                 ~flow:(Slice.Int.get flow_v row) ~flags:!fs_buf ~lons:!xs_buf
+                 ~lats:!ys_buf ~len:!edge_len;
                Rows.commit out;
                in_edge := false;
                edge_len := 0
@@ -643,64 +552,40 @@ let way_to_raw_edges q =
                  let nd = Slice.Int_list.elem nodes_v (n0 + k) in
                  let nnd = Slice.Int_list.elem nodes_v (n0 + k + 1) in
                  if nd <> nnd then begin
-                   let lx = Slice.Int_list.elem lons_v (x0 + k) in
-                   let ly = Slice.Int_list.elem lats_v (y0 + k) in
-                   let nlx = Slice.Int_list.elem lons_v (x0 + k + 1) in
-                   let nly = Slice.Int_list.elem lats_v (y0 + k + 1) in
-                   let nfl = Slice.Int_list.elem flags_v (f0 + k + 1) in
+                   let add k =
+                     add
+                       (Slice.Int_list.elem lons_v (x0 + k))
+                       (Slice.Int_list.elem lats_v (y0 + k))
+                       (Slice.Int_list.elem flags_v (f0 + k))
+                   in
                    if not !in_edge then begin
                      in_edge := true;
                      edge_piece := !piece;
                      edge_src := nd;
-                     edge_src_lon := lx;
-                     edge_src_lat := ly;
-                     edge_src_fl := fl;
-                     edge_len := 0
+                     add k
                    end;
-                   let idx = !edge_len in
-                   ensure_cap (idx + 1);
-                   Array.unsafe_set !xs_buf idx lx;
-                   Array.unsafe_set !ys_buf idx ly;
-                   edge_len := idx + 1;
-                   edge_dst := nnd;
-                   edge_dst_lon := nlx;
-                   edge_dst_lat := nly;
-                   edge_dst_fl := nfl
+                   add (k + 1);
+                   edge_dst := nnd
                  end
                end
              end
            done;
            flush_edge ())
   |> Q.select
-       [
-         Way_nodes.way;
-         Raw_edge_out.piece;
-         Raw_edge_out.source_node;
-         Raw_edge_out.target_node;
-         Raw_edge_out.src_lon;
-         Raw_edge_out.src_lat;
-         Raw_edge_out.src_flags;
-         Raw_edge_out.dst_lon;
-         Raw_edge_out.dst_lat;
-         Raw_edge_out.dst_flags;
-         Raw_edge_out.length_dm;
-         Raw_edge_out.lons;
-         Raw_edge_out.lats;
-       ]
+       (Exprs.of_list
+          ([ E.Any Way_nodes.way; E.Any Raw_edge_out.piece ] @ Raw_edge_out.all))
 
 let raw_edges_query base ~ways =
-  let bf = Barrier_flags.blocked_bits in
-  let cut_and_block =
-    E.(
-      coalesce bf
-        (if_ (col ~ty:Type.bool "has_peers") ~then_:(int 2) ~else_:(int 0)))
-  in
+  (* Bit 0: located; bit 1: cut here (a barrier or a junction). *)
   let loc_bit = E.(to_int (not (is_null Nodes.lon))) in
+  let cut_bit =
+    E.(if_ (col ~ty:Type.bool "has_peers") ~then_:(int 2) ~else_:(int 0))
+  in
   Q.scan base.way_nodes
   |> Q.semi_join ~on:[ (Way_nodes.way, Ways.way) ] (Q.scan ways)
   |> Q.window ~within:[ Way_nodes.node ] ~order_by:[] [ Win.has_peers ]
   |> Q.left_join ~on:[ (Way_nodes.node, Nodes.id) ] (Q.scan base.nodes)
-  |> Q.left_join ~on:[ (Way_nodes.node, Node_tags.node) ] (barriers_flags base)
+  |> Q.left_join ~on:[ (Way_nodes.node, Node_tags.node) ] (flagged_nodes base)
   |> Q.select
        [
          Way_nodes.way;
@@ -708,9 +593,13 @@ let raw_edges_query base ~ways =
          Way_nodes.node;
          E.coalesce Nodes.lon (E.int 0) |> as_ "lon0";
          E.coalesce Nodes.lat (E.int 0) |> as_ "lat0";
-         E.func2 "pack_flags" Type.int Type.int Type.int
-           (fun loc cb -> loc lor cb)
-           loc_bit cut_and_block
+         E.func "pack_flags" Type.int
+           [
+             (Type.int, loc_bit);
+             (Type.int, cut_bit);
+             (Type.int, E.coalesce Node_flags.flags (E.int 0));
+           ]
+           (fun loc cut flags -> loc lor cut lor flags)
          |> as_ "flags";
        ]
   |> Q.order_by [ Way_nodes.way; Way_nodes.seq ]
@@ -719,13 +608,33 @@ let raw_edges_query base ~ways =
          Agg.list Way_nodes.node |> as_ "nodes";
          Agg.list (col ~ty:Type.int "lon0") |> as_ "lons0";
          Agg.list (col ~ty:Type.int "lat0") |> as_ "lats0";
-         Agg.list (col ~ty:Type.int "flags") |> as_ "flags_list";
+         Agg.list flags_col |> as_ "flags_list";
        ]
+  |> Q.join
+       ~on:[ (Way_nodes.way, Ways.way) ]
+       (Q.scan ways |> Q.select [ Ways.way; Ways.traffic; Ways.flow ])
   |> way_to_raw_edges
 
-let vertices_of_raw ~raw_edges =
-  let fl = col ~ty:Type.int "flags" in
-  Q.scan raw_edges
+(* ---- Vertices: the ends of edges, numbered in Hilbert order ---- *)
+
+(* The second greatest traffic of the ends of edges at a vertex ({!Delay.crossing}). *)
+let through_traffic =
+  Agg.udf "through_traffic" Type.int [ Vertex_end.traffic ] (fun g out ->
+      let v = Slice.Int.of_slice (Group.column g Vertex_end.traffic) in
+      let first = ref 0 and second = ref 0 in
+      for i = 0 to Group.length g - 1 do
+        let t = Slice.Int.get v i in
+        if t > !first then begin
+          second := !first;
+          first := t
+        end
+        else if t > !second then second := t
+      done;
+      Builder.add out !second)
+  |> as_ "traffic"
+
+let vertices_of_raw raw_edges =
+  raw_edges
   |> Q.flat_map_batch "raw_edge_ends" Vertex_end.def
        [
          Raw_edges.source_node;
@@ -736,35 +645,54 @@ let vertices_of_raw ~raw_edges =
          Raw_edges.dst_lon;
          Raw_edges.dst_lat;
          Raw_edges.dst_flags;
+         Raw_edges.traffic;
+         Raw_edges.approach_source;
+         Raw_edges.approach_target;
+         Raw_edges.lit_source;
+         Raw_edges.lit_target;
        ] (fun b out ->
-         let sn_v = Slice.Int.of_slice (Batch.column b Raw_edges.source_node) in
-         let tn_v = Slice.Int.of_slice (Batch.column b Raw_edges.target_node) in
-         let sx_v = Slice.Int.of_slice (Batch.column b Raw_edges.src_lon) in
-         let sy_v = Slice.Int.of_slice (Batch.column b Raw_edges.src_lat) in
-         let sf_v = Slice.Int.of_slice (Batch.column b Raw_edges.src_flags) in
-         let dx_v = Slice.Int.of_slice (Batch.column b Raw_edges.dst_lon) in
-         let dy_v = Slice.Int.of_slice (Batch.column b Raw_edges.dst_lat) in
-         let df_v = Slice.Int.of_slice (Batch.column b Raw_edges.dst_flags) in
-         let emit out nd x y f =
-           let o = Rows.record out in
-           Record.set_int o Vertex_end.node nd;
-           Record.set_int o Vertex_end.lon x;
-           Record.set_int o Vertex_end.lat y;
-           Record.set_int o Vertex_end.flags f;
-           Rows.commit out
+         let ints c = Slice.Int.of_slice (Batch.column b c)
+         and bools c = Slice.Bool.of_slice (Batch.column b c) in
+         let traffic = ints Raw_edges.traffic in
+         let emit node lon lat flags approach lit =
+           let node = ints node
+           and lon = ints lon
+           and lat = ints lat
+           and flags = ints flags
+           and approach = bools approach
+           and lit = bools lit in
+           fun row ->
+             let o = Rows.record out in
+             Record.set_int o Vertex_end.node (Slice.Int.get node row);
+             Record.set_int o Vertex_end.lon (Slice.Int.get lon row);
+             Record.set_int o Vertex_end.lat (Slice.Int.get lat row);
+             Record.set_int o Vertex_end.flags (Slice.Int.get flags row);
+             Record.set_int o Vertex_end.traffic (Slice.Int.get traffic row);
+             Record.set_int o Vertex_end.approach
+               (Bool.to_int (Slice.Bool.get approach row));
+             Record.set_bool o Vertex_end.lit (Slice.Bool.get lit row);
+             Rows.commit out
+         in
+         let source =
+           Raw_edges.(
+             emit source_node src_lon src_lat src_flags approach_source
+               lit_source)
+         and target =
+           Raw_edges.(
+             emit target_node dst_lon dst_lat dst_flags approach_target
+               lit_target)
          in
          fun row ->
-           let sn = Slice.Int.get sn_v row and tn = Slice.Int.get tn_v row in
-           emit out sn (Slice.Int.get sx_v row) (Slice.Int.get sy_v row)
-             (Slice.Int.get sf_v row);
-           if tn <> sn then
-             emit out tn (Slice.Int.get dx_v row) (Slice.Int.get dy_v row)
-               (Slice.Int.get df_v row))
+           source row;
+           target row)
   |> Q.group_by [ Vertex_end.node ]
        [
          Agg.first Vertex_end.lon |> as_ "lon";
          Agg.first Vertex_end.lat |> as_ "lat";
          Agg.first Vertex_end.flags |> as_ "flags";
+         through_traffic;
+         Agg.sum Vertex_end.approach |> as_ "approaches";
+         Agg.max Vertex_end.lit |> as_ "lit";
        ]
   |> Q.with_column "hilbert" (Spatial.Hilbert.expr (col "lon") (col "lat"))
   |> Q.window ~within:[]
@@ -778,23 +706,87 @@ let vertices_of_raw ~raw_edges =
              E.Any (col "lon");
              E.Any (col "lat");
            ]
-          @ List.mapi
-              (fun i (p : Profile.t) ->
-                let bit = 1 lsl (2 + i) in
-                E.Any
-                  (E.(fl / int bit mod int 2 <> int 0)
-                  |> as_ (p.name ^ "_blocked")))
-              Profile.all))
+          @ blocked_columns flags_col
+          @ [
+              E.Any
+                (E.func "crossing" Type.int
+                   [
+                     (Type.int, col "traffic");
+                     (Type.int, flags_col);
+                     (Type.bool, col "lit");
+                   ]
+                   (fun traffic flags lit ->
+                     Delay.crossing ~traffic ~flags ~lit)
+                |> as_ "crossing");
+              E.Any (col "approaches");
+            ]))
 
-let edges_of_raw ~ways ~raw_edges ~vertices =
-  let v_map = Q.scan vertices |> Q.select [ Vertices.node; Vertices.vertex ] in
+(* ---- Edges ---- *)
+
+let edges_of_raw ~ways ~vertices raw_edges =
+  let v_map =
+    Q.scan vertices
+    |> Q.select
+         [
+           Vertices.node;
+           Vertices.vertex;
+           Vertices.crossing;
+           Vertices.approaches;
+         ]
+  in
   let edge_blocked = col ~ty:Type.int "edge_blocked" in
+  (* The delays at the end of the edge where the travel arrives: its lights and signs, and
+     the busier road that it meets there. *)
+  let crossing d =
+    let side = match d with Profile.Forward -> "target" | _ -> "source" in
+    E.func2 "crossing_ds" Type.int Type.int Type.int
+      (fun traffic crossing -> Delay.crossing_ds ~traffic ~crossing)
+      Raw_edges.traffic
+      (col (side ^ ".crossing"))
+  in
+  (* The lights and signs passed, but for those of the junction where it starts. *)
+  let controls (all, near_start) d =
+    let start, own =
+      match d with
+      | Profile.Forward -> ("source", Raw_edges.approach_source)
+      | Profile.Backward -> ("target", Raw_edges.approach_target)
+    in
+    E.func "controls_ds" Type.int
+      [
+        (Type.int, all);
+        (Type.int, near_start);
+        (Type.int, col (start ^ ".approaches"));
+        (Type.bool, own);
+      ]
+      (fun all near_start approaches own ->
+        Delay.total { all; near_start } ~approaches ~own)
+  in
+  let delay (p : Profile.t) d =
+    match (p.name, d) with
+    | "car", Profile.Forward -> controls Raw_edges.car_forward d
+    | "car", Profile.Backward -> controls Raw_edges.car_backward d
+    | "bicycle", d ->
+        (* The light passed just before is that of the crossing. *)
+        let lit, travel =
+          match d with
+          | Profile.Forward -> (Raw_edges.lit_target, Raw_edges.bicycle_forward)
+          | Profile.Backward ->
+              (Raw_edges.lit_source, Raw_edges.bicycle_backward)
+        in
+        E.(controls travel d + if_ lit ~then_:(int 0) ~else_:(crossing d))
+    | _ -> crossing d
+  in
   let travel_time_raw (p : Profile.t) d =
     let blocked = col ~ty:Type.bool (p.name ^ "_e_blocked") in
     let time =
-      E.func2 "time_ds" Type.int Type.int Type.int
-        (fun length speed -> Profile.time_ds ~length_dm:length ~speed_kmh:speed)
-        Raw_edges.length_dm (Ways.speed p d)
+      E.func "time_ds" Type.int
+        [
+          (Type.int, Raw_edges.length_dm);
+          (Type.int, Ways.speed p d);
+          (Type.int, delay p d);
+        ]
+        (fun length speed delay ->
+          Profile.time_ds ~length_dm:length ~speed_kmh:speed + delay)
     in
     E.(if_ blocked ~then_:(null Type.int) ~else_:time)
     |> as_ (p.name ^ "_" ^ dir_name d ^ "_ds")
@@ -812,8 +804,16 @@ let edges_of_raw ~ways ~raw_edges ~vertices =
       q
       (List.mapi (fun i p -> (i, p)) Profile.all)
   in
-  Q.scan raw_edges
-  |> Q.join ~on:[ (Raw_edges.way, Ways.way) ] (Q.scan ways)
+  raw_edges
+  |> Q.join
+       ~on:[ (Raw_edges.way, Ways.way) ]
+       (Q.scan ways
+       |> Q.select
+            (Exprs.of_list
+               (E.Any Ways.way
+               :: List.concat_map
+                    (fun p -> both_directions (fun d -> E.Any (Ways.speed p d)))
+                    Profile.all)))
   |> Q.join
        ~on:[ (Raw_edges.source_node, Vertices.node) ]
        (v_map |> Q.alias "source")
@@ -822,7 +822,7 @@ let edges_of_raw ~ways ~raw_edges ~vertices =
        (v_map |> Q.alias "target")
   |> Q.with_column "edge_blocked"
        (E.func2 "edge_blocked" Type.int Type.int Type.int
-          (fun a b -> (a lor b) lsr 2)
+          (fun a b -> ((a lor b) lsr 2) land 7)
           Raw_edges.src_flags Raw_edges.dst_flags)
   |> add_profile_blocked
   |> Q.select
@@ -841,6 +841,11 @@ let edges_of_raw ~ways ~raw_edges ~vertices =
               Profile.all
           @ [ E.Any Raw_edges.lons; E.Any Raw_edges.lats ]))
   |> Q.order_by [ col "source"; Raw_edges.way; Raw_edges.piece ]
+
+let vertices ~ways ~points = vertices_of_raw (raw_edges_of_points ~ways ~points)
+
+let edges ~ways ~points ~vertices =
+  edges_of_raw ~ways ~vertices (raw_edges_of_points ~ways ~points)
 
 (* ---- All of it ---- *)
 
@@ -861,7 +866,7 @@ let run ?(stage = fun _ f -> f ()) (store : store) base =
   in
   let vertices =
     stage "vertices" (fun () ->
-        store ~path:Vertices.path Vertices.def (vertices ~points))
+        store ~path:Vertices.path Vertices.def (vertices ~ways ~points))
   in
   let edges =
     stage "edges" (fun () ->
@@ -887,11 +892,12 @@ let run_compact ?(stage = fun _ f -> f ()) ?(drop = ignore) (store : store) base
     (fun () ->
       let vertices =
         stage "vertices" (fun () ->
-            store ~path:Vertices.path Vertices.def (vertices_of_raw ~raw_edges))
+            store ~path:Vertices.path Vertices.def
+              (vertices_of_raw (Q.scan raw_edges)))
       in
       let edges =
         stage "edges" (fun () ->
             store ~path:Edges.path Edges.def
-              (edges_of_raw ~ways ~raw_edges ~vertices))
+              (edges_of_raw ~ways ~vertices (Q.scan raw_edges)))
       in
       { ways; vertices; edges })

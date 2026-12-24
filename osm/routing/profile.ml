@@ -18,8 +18,6 @@ let find (tags : tags) (k : string) =
   in
   go None tags
 
-let closed = { forward = None; backward = None }
-
 let is_denied = function
   | "no" | "private" | "agricultural" | "forestry" | "emergency" | "psv"
   | "military" | "delivery" ->
@@ -31,18 +29,6 @@ let is_allowed = function
   | "official" | "permit" ->
       true
   | _ -> false
-
-(* [Some true] allowed, [Some false] denied, [None] undecided. *)
-let decision keys tags =
-  let rec go = function
-    | [] -> None
-    | k :: ks -> (
-        match find tags k with
-        | Some v when is_denied v -> Some false
-        | Some v when is_allowed v -> Some true
-        | _ -> go ks)
-  in
-  go keys
 
 (* ---- maxspeed ---- *)
 
@@ -81,277 +67,191 @@ let parse_maxspeed s =
               List.find_map with_unit [ "km/h"; "kmh"; "kph" ]
               |> Fun.flip Option.bind in_range))
 
+(* ---- Tags in slots ---- *)
+
+(* The tags of an element that the rules read, by position in a list of keys: each rule
+   names its slot. *)
+type slots = string option array
+
+let slot (s : slots) i = Array.unsafe_get s i
+let is_yes = function Some ("yes" | "true" | "1") -> true | _ -> false
+
+(* [Some true] allowed, [Some false] denied, [None] undecided. *)
+let rec decision (s : slots) = function
+  | [] -> None
+  | i :: rest -> (
+      match slot s i with
+      | Some v when is_denied v -> Some false
+      | Some v when is_allowed v -> Some true
+      | _ -> decision s rest)
+
 (* ---- Ways ---- *)
-
-let fwd s = { forward = Some s; backward = None }
-let bwd s = { forward = None; backward = Some s }
-let both s = { forward = Some s; backward = Some s }
-
-(* The oneway value sets; [None] for other values. *)
-let oneway_rule v s =
-  match v with
-  | Some ("yes" | "true" | "1") -> Some (fwd s)
-  | Some ("-1" | "reverse") -> Some (bwd s)
-  | Some ("reversible" | "alternating") -> Some closed
-  | Some ("no" | "false" | "0") -> Some (both s)
-  | _ -> None
-
-let vehicle_direction tags cls s =
-  match oneway_rule (find tags "oneway") s with
-  | Some d -> d
-  | None ->
-      let is_roundabout =
-        match find tags "junction" with
-        | Some ("roundabout" | "circular") -> true
-        | _ -> false
-      in
-      if
-        is_roundabout
-        || String.equal cls "motorway"
-        || String.equal cls "motorway_link"
-      then fwd s
-      else both s
-
-let mem_str (x : string) xs = List.exists (String.equal x) xs
-
-let assoc_str (x : string) xs =
-  let rec go = function
-    | [] -> None
-    | (k, v) :: rest -> if String.equal k x then Some v else go rest
-  in
-  go xs
-
-let profile ~name ~speeds ~access_keys ~speed ~direction ~blocked =
-  let way tags =
-    let cls =
-      match find tags "route" with
-      | Some "ferry" -> Some "ferry"
-      | _ -> find tags "highway"
-    in
-    match cls with
-    | None -> closed
-    | Some cls -> (
-        match find tags "area" with
-        | Some "yes" -> closed
-        | _ -> (
-            match assoc_str cls speeds with
-            | None -> closed
-            | Some class_speed -> (
-                match decision access_keys tags with
-                | Some false -> closed
-                | _ ->
-                    let maxspeed =
-                      if String.equal cls "ferry" then None
-                      else Option.bind (find tags "maxspeed") parse_maxspeed
-                    in
-                    direction tags cls (speed class_speed maxspeed))))
-  in
-  let blocks tags =
-    match find tags "barrier" with
-    | None -> false
-    | Some b -> (
-        match decision access_keys tags with
-        | Some ok -> not ok
-        | None -> mem_str b blocked)
-  in
-  { name; way; blocks }
-
-let car =
-  profile ~name:"car"
-    ~speeds:
-      [
-        ("motorway", 110);
-        ("motorway_link", 60);
-        ("trunk", 90);
-        ("trunk_link", 50);
-        ("primary", 70);
-        ("primary_link", 45);
-        ("secondary", 60);
-        ("secondary_link", 40);
-        ("tertiary", 50);
-        ("tertiary_link", 35);
-        ("unclassified", 40);
-        ("residential", 30);
-        ("living_street", 10);
-        ("service", 15);
-        ("road", 30);
-        ("ferry", 10);
-      ]
-    ~access_keys:[ "motorcar"; "motor_vehicle"; "vehicle"; "access" ]
-    ~speed:(fun s m -> Option.value m ~default:s)
-    ~direction:vehicle_direction
-    ~blocked:
-      [
-        "bollard";
-        "block";
-        "bus_trap";
-        "chain";
-        "cycle_barrier";
-        "debris";
-        "fence";
-        "full-height_turnstile";
-        "hedge";
-        "jersey_barrier";
-        "kissing_gate";
-        "log";
-        "motorcycle_barrier";
-        "stile";
-        "turnstile";
-        "wall";
-      ]
-
-let bicycle =
-  profile ~name:"bicycle"
-    ~speeds:
-      [
-        ("trunk", 18);
-        ("trunk_link", 18);
-        ("primary", 18);
-        ("primary_link", 18);
-        ("secondary", 18);
-        ("secondary_link", 18);
-        ("tertiary", 18);
-        ("tertiary_link", 18);
-        ("unclassified", 18);
-        ("residential", 18);
-        ("road", 15);
-        ("living_street", 10);
-        ("service", 15);
-        ("track", 12);
-        ("path", 12);
-        ("cycleway", 18);
-        ("footway", 6);
-        ("pedestrian", 6);
-        ("ferry", 10);
-      ]
-    ~access_keys:[ "bicycle"; "vehicle"; "access" ]
-    ~speed:(fun s m -> match m with Some m -> min s m | None -> s)
-    ~direction:(fun tags cls s ->
-      match oneway_rule (find tags "oneway:bicycle") s with
-      | Some d -> d
-      | None ->
-          if
-            List.exists
-              (fun k ->
-                match find tags k with
-                | Some ("opposite" | "opposite_lane" | "opposite_track") -> true
-                | _ -> false)
-              [ "cycleway"; "cycleway:left"; "cycleway:right"; "cycleway:both" ]
-          then both s
-          else vehicle_direction tags cls s)
-    ~blocked:
-      [
-        "fence";
-        "full-height_turnstile";
-        "hedge";
-        "kissing_gate";
-        "stile";
-        "turnstile";
-        "wall";
-      ]
-
-let foot =
-  profile ~name:"foot"
-    ~speeds:
-      [
-        ("trunk", 5);
-        ("trunk_link", 5);
-        ("primary", 5);
-        ("primary_link", 5);
-        ("secondary", 5);
-        ("secondary_link", 5);
-        ("tertiary", 5);
-        ("tertiary_link", 5);
-        ("unclassified", 5);
-        ("residential", 5);
-        ("road", 5);
-        ("living_street", 5);
-        ("service", 5);
-        ("track", 5);
-        ("path", 5);
-        ("cycleway", 5);
-        ("footway", 5);
-        ("pedestrian", 5);
-        ("bridleway", 5);
-        ("steps", 3);
-        ("ferry", 10);
-      ]
-    ~access_keys:[ "foot"; "access" ]
-    ~speed:(fun s _ -> s)
-    ~direction:(fun tags _ s ->
-      match find tags "oneway:foot" with
-      | Some ("yes" | "true" | "1") -> fwd s
-      | Some ("-1" | "reverse") -> bwd s
-      | Some ("reversible" | "alternating") -> closed
-      | _ -> both s)
-    ~blocked:[ "fence"; "hedge"; "wall" ]
-
-let all = [ car; bicycle; foot ]
-
-let routable tags =
-  List.exists
-    (fun p ->
-      let s = p.way tags in
-      Option.is_some s.forward || Option.is_some s.backward)
-    all
-
-let time_ds ~length_dm ~speed_kmh =
-  ((length_dm * 36) + (5 * speed_kmh)) / (10 * speed_kmh)
 
 let way_keys =
   [|
     "route";
-    (* 0 *)
     "highway";
-    (* 1 *)
     "area";
-    (* 2 *)
     "maxspeed";
-    (* 3 *)
     "oneway";
-    (* 4 *)
     "junction";
-    (* 5 *)
     "motorcar";
-    (* 6 *)
     "motor_vehicle";
-    (* 7 *)
     "vehicle";
-    (* 8 *)
     "access";
-    (* 9 *)
     "bicycle";
-    (* 10 *)
     "oneway:bicycle";
-    (* 11 *)
     "cycleway";
-    (* 12 *)
     "cycleway:left";
-    (* 13 *)
     "cycleway:right";
-    (* 14 *)
     "cycleway:both";
-    (* 15 *)
     "foot";
-    (* 16 *)
     "oneway:foot";
-    (* 17 *)
+    "maxspeed:forward";
+    "maxspeed:backward";
+    "surface";
+    "smoothness";
+    "tracktype";
+    "sac_scale";
+    "bicycle_road";
+    "cyclestreet";
+    "lanes";
   |]
 
+let s_route = 0
+let s_highway = 1
+let s_area = 2
+let s_maxspeed = 3
+let s_oneway = 4
+let s_junction = 5
+let s_bicycle = 10
+let s_oneway_bicycle = 11
+let s_cycleways = [ 12; 13; 14; 15 ]
+let s_oneway_foot = 17
+let s_maxspeed_forward = 18
+let s_maxspeed_backward = 19
+let s_surface = 20
+let s_smoothness = 21
+let s_tracktype = 22
+let s_sac_scale = 23
+let s_bicycle_road = 24
+let s_cyclestreet = 25
+let s_lanes = 26
+let car_access = [ 6; 7; 8; 9 ]
+let bike_access = [ 10; 8; 9 ]
+let foot_access = [ 16; 9 ]
+
+(* The open directions, forward then backward. *)
+type directions = bool * bool
+
+let closed = { forward = None; backward = None }
+
+(* [None] for other values. *)
+let oneway_rule v : directions option =
+  match v with
+  | Some ("yes" | "true" | "1") -> Some (true, false)
+  | Some ("-1" | "reverse") -> Some (false, true)
+  | Some ("reversible" | "alternating") -> Some (false, false)
+  | Some ("no" | "false" | "0") -> Some (true, true)
+  | _ -> None
+
+let car_directions s cls =
+  match oneway_rule (slot s s_oneway) with
+  | Some d -> d
+  | None -> (
+      match (slot s s_junction, cls) with
+      | Some ("roundabout" | "circular"), _ | _, ("motorway" | "motorway_link")
+        ->
+          (true, false)
+      | _ -> (true, true))
+
+let is_opposite s i =
+  match slot s i with
+  | Some ("opposite" | "opposite_lane" | "opposite_track") -> true
+  | _ -> false
+
+let bike_directions s cls =
+  match oneway_rule (slot s s_oneway_bicycle) with
+  | Some d -> d
+  | None ->
+      if List.exists (is_opposite s) s_cycleways then (true, true)
+      else car_directions s cls
+
+let foot_directions s =
+  match slot s s_oneway_foot with
+  | Some ("no" | "false" | "0") -> (true, true)
+  | v -> Option.value (oneway_rule v) ~default:(true, true)
+
+(* ---- Speeds ---- *)
+
+let percent p v = ((v * p) + 50) / 100
+
+(* The speed driven without a limit in the tags: OSRM's (profiles/car.lua), except on
+   motorways and their links, where it keeps to 90 and 45. *)
 let car_class_speed = function
   | "motorway" -> 110
-  | "motorway_link" | "secondary" -> 60
-  | "trunk" -> 90
-  | "trunk_link" | "tertiary" -> 50
-  | "primary" -> 70
-  | "primary_link" -> 45
-  | "secondary_link" | "unclassified" -> 40
-  | "tertiary_link" -> 35
-  | "residential" | "road" -> 30
+  | "trunk" -> 85
+  | "primary" -> 65
+  | "secondary" | "motorway_link" -> 55
+  | "trunk_link" | "tertiary" -> 40
+  | "primary_link" | "unclassified" | "road" -> 30
+  | "secondary_link" | "residential" -> 25
+  | "tertiary_link" -> 20
   | "service" -> 15
   | "living_street" | "ferry" -> 10
   | _ -> 0
 
+(* The part of the limit driven, in percent, between the stops: OSRM takes 80 everywhere,
+   GraphHopper 90 (CarAverageSpeedParser); here the large roads are nearer to the limit
+   than the small ones, with their bends, parked cars and side streets. *)
+let car_limit_percent = function
+  | "motorway" -> 92
+  | "trunk" -> 90
+  | "primary" -> 85
+  | "secondary" -> 80
+  | "tertiary" | "motorway_link" -> 75
+  | "residential" -> 65
+  | _ -> 70
+
+let car_limited cls m =
+  match cls with
+  | "service" | "living_street" -> min m (car_class_speed cls)
+  | _ -> max 1 (percent (if m <= 30 then 80 else car_limit_percent cls) m)
+
+let no_cap = max_int
+
+(* Caps of OSRM's car.lua. *)
+let car_surface_cap = function
+  | "cement" | "compacted" | "fine_gravel" -> 80
+  | "paving_stones" | "metal" | "bricks" -> 60
+  | "grass" | "wood" | "sett" | "grass_paver" | "gravel" | "unpaved" | "ground"
+  | "dirt" | "pebblestone" | "tartan" ->
+      40
+  | "cobblestone" | "unhewn_cobblestone" | "clay" -> 30
+  | "earth" | "stone" | "rocky" | "rock" | "sand" -> 20
+  | "mud" -> 10
+  | _ -> no_cap
+
+let car_smoothness_cap = function
+  | "intermediate" -> 80
+  | "bad" -> 40
+  | "very_bad" -> 20
+  | "horrible" -> 10
+  | "very_horrible" | "impassable" -> 5
+  | _ -> no_cap
+
+let car_tracktype_cap = function
+  | "grade1" -> 60
+  | "grade2" -> 40
+  | "grade3" -> 30
+  | "grade4" -> 25
+  | "grade5" -> 20
+  | _ -> no_cap
+
+let cap table = function None -> no_cap | Some v -> table v
+
+(* The speeds of bicycles, by class, surface, tracktype and smoothness, are near those of
+   GraphHopper (BikeCommonAverageSpeedParser): 18 km/h on a good road. *)
 let bike_class_speed = function
   | "trunk" | "trunk_link" | "primary" | "primary_link" | "secondary"
   | "secondary_link" | "tertiary" | "tertiary_link" | "unclassified"
@@ -363,6 +263,72 @@ let bike_class_speed = function
   | "footway" | "pedestrian" -> 6
   | _ -> 0
 
+let bike_surface_cap = function
+  | "paving_stones" | "concrete:lanes" | "concrete:plates" | "wood" -> 16
+  | "compacted" | "fine_gravel" | "pebblestone" | "woodchips" -> 14
+  | "sett" | "unpaved" | "gravel" -> 12
+  | "cobblestone:flattened" | "unhewn_cobblestone" | "dirt" | "earth" | "ground"
+  | "metal" | "metal_grid" ->
+      10
+  | "cobblestone" | "grass" | "grass_paver" | "clay" | "rock" | "stone" -> 8
+  | "mud" | "sand" -> 4
+  | _ -> no_cap
+
+let bike_tracktype_cap = function
+  | "grade2" -> 14
+  | "grade3" -> 12
+  | "grade4" -> 10
+  | "grade5" -> 4
+  | _ -> no_cap
+
+let bike_smoothness_percent = function
+  | Some "intermediate" -> 90
+  | Some "bad" -> 70
+  | Some "very_bad" -> 40
+  | Some ("horrible" | "very_horrible" | "impassable") -> 30
+  | _ -> 100
+
+(* Pushing the bicycle. *)
+let bike_min_speed = 4
+
+let bike_speed s cls class_speed =
+  match slot s s_bicycle with
+  | Some "dismount" -> min class_speed bike_min_speed
+  | bicycle ->
+      let designated =
+        match bicycle with
+        | Some ("designated" | "official") -> true
+        | _ -> false
+      in
+      let base =
+        if is_yes (slot s s_bicycle_road) || is_yes (slot s s_cyclestreet) then
+          18
+        else
+          match cls with
+          | ("path" | "footway" | "pedestrian") when designated -> 18
+          | ("footway" | "pedestrian") when is_yes bicycle -> 12
+          | "track"
+            when Option.is_some (slot s s_surface)
+                 || Option.is_some (slot s s_tracktype) ->
+              18
+          | "path" when is_yes bicycle && Option.is_some (slot s s_surface) ->
+              18
+          | _ -> class_speed
+      in
+      (* The surface is the carriageway's, not that of a separated cycle track. *)
+      let on_track i =
+        match slot s i with
+        | Some ("track" | "opposite_track") -> true
+        | _ -> false
+      in
+      if List.exists on_track s_cycleways then base
+      else
+        base
+        |> min (cap bike_surface_cap (slot s s_surface))
+        |> min (cap bike_tracktype_cap (slot s s_tracktype))
+        |> percent (bike_smoothness_percent (slot s s_smoothness))
+        |> max bike_min_speed
+
 let foot_class_speed = function
   | "trunk" | "trunk_link" | "primary" | "primary_link" | "secondary"
   | "secondary_link" | "tertiary" | "tertiary_link" | "unclassified"
@@ -373,125 +339,198 @@ let foot_class_speed = function
   | "ferry" -> 10
   | _ -> 0
 
-let rec decision_slots (s : string option array) = function
-  | [] -> None
-  | i :: rest -> (
-      match Array.unsafe_get s i with
-      | Some v when is_denied v -> Some false
-      | Some v when is_allowed v -> Some true
-      | _ -> decision_slots s rest)
+(* 5 km/h by Valhalla's factors (pedestriancost.cc: 90%, 80%, 65%, 40%, 25%, 15%), to the
+   nearest km/h. *)
+let foot_sac_cap = function
+  | "mountain_hiking" -> 4
+  | "demanding_mountain_hiking" -> 3
+  | "alpine_hiking" -> 2
+  | "demanding_alpine_hiking" | "difficult_alpine_hiking" -> 1
+  | _ -> no_cap
 
-let vehicle_dir_slots (s : string option array) cls sp =
-  match oneway_rule (Array.unsafe_get s 4) sp with
-  | Some d -> d
-  | None ->
-      let is_roundabout =
-        match Array.unsafe_get s 5 with
-        | Some ("roundabout" | "circular") -> true
-        | _ -> false
+(* OSRM's factors (foot.lua: 0.75 and 0.5), to the nearest km/h; it also slows down on fine
+   gravel. *)
+let foot_surface_cap = function
+  | "gravel" | "pebblestone" -> 4
+  | "mud" | "sand" -> 3
+  | _ -> no_cap
+
+(* ---- Traffic to cross ---- *)
+
+(* The delay of a pedestrian or cyclist who crosses or joins the road where nothing helps,
+   in deciseconds. Order of the mean wait for a gap of the Highway Capacity Manual,
+   (e^qt - qt - 1) / q, with a gap t of 8 to 9 s and a flow q of 250 (tertiary), 500, 700
+   and 900 vehicles an hour (trunk): 3, 8, 14 and 23 s. *)
+let crossing_ds = function 1 -> 40 | 2 -> 80 | 3 -> 150 | 4 -> 250 | _ -> 0
+
+let traffic_rank = function
+  | "motorway" | "motorway_link" | "trunk" | "trunk_link" -> 4
+  | "primary" | "primary_link" -> 3
+  | "secondary" | "secondary_link" -> 2
+  | "tertiary" | "tertiary_link" -> 1
+  | _ -> 0
+
+(* 1000 * rank + delay, so that the busier of two roads has the greater value. A road closed
+   to cars has no traffic. *)
+let traffic s cls (car : speeds) ~maxspeed =
+  match (traffic_rank cls, car) with
+  | 0, _ | _, { forward = None; backward = None } -> 0
+  | rank, _ ->
+      let one_way = Option.is_none car.forward || Option.is_none car.backward in
+      let lanes =
+        match slot s s_lanes with
+        | Some ("1" | "2") | None -> 2
+        | Some "3" -> 3
+        | Some v when digits v -> 4
+        | Some _ -> 2
       in
-      if
-        is_roundabout
-        || String.equal cls "motorway"
-        || String.equal cls "motorway_link"
-      then fwd sp
-      else both sp
+      let delay = crossing_ds rank in
+      (* One direction to watch at a time. *)
+      let delay = if one_way then delay / 2 else delay in
+      let delay =
+        if lanes >= if one_way then 3 else 4 then delay * 3 / 2 else delay
+      in
+      let delay =
+        match maxspeed with
+        | Some m when m >= 70 -> delay * 3 / 2
+        | Some m when m <= 30 -> delay / 2
+        | _ -> delay
+      in
+      (1000 * rank) + delay
 
-let is_opposite_cycleway = function
-  | Some ("opposite" | "opposite_lane" | "opposite_track") -> true
-  | _ -> false
+let traffic_rank_of t = t / 1000
+let traffic_delay_ds t = t mod 1000
 
-let bike_dir_slots (s : string option array) cls sp =
-  match oneway_rule (Array.unsafe_get s 11) sp with
-  | Some d -> d
-  | None ->
-      if
-        is_opposite_cycleway (Array.unsafe_get s 12)
-        || is_opposite_cycleway (Array.unsafe_get s 13)
-        || is_opposite_cycleway (Array.unsafe_get s 14)
-        || is_opposite_cycleway (Array.unsafe_get s 15)
-      then both sp
-      else vehicle_dir_slots s cls sp
+(* ---- A way ---- *)
 
-let foot_dir_slots (s : string option array) sp =
-  match Array.unsafe_get s 17 with
-  | Some ("yes" | "true" | "1") -> fwd sp
-  | Some ("-1" | "reverse") -> bwd sp
-  | Some ("reversible" | "alternating") -> closed
-  | _ -> both sp
+type way = {
+  car : speeds;
+  bicycle : speeds;
+  foot : speeds;
+  traffic : int;
+  flow : int;
+}
 
-let car_access_slots = [ 6; 7; 8; 9 ]
-let bike_access_slots = [ 10; 8; 9 ]
-let foot_access_slots = [ 16; 9 ]
+let closed_way =
+  { car = closed; bicycle = closed; foot = closed; traffic = 0; flow = 3 }
 
-let way_from_slots (s : string option array) =
+let flow car bicycle =
+  match (car, bicycle) with
+  | { forward = Some _; backward = None }, _
+  | { forward = None; backward = None }, { forward = Some _; backward = None }
+    ->
+      1
+  | { forward = None; backward = Some _ }, _
+  | { forward = None; backward = None }, { forward = None; backward = Some _ }
+    ->
+      2
+  | _ -> 3
+
+let way_of_slots s =
   let cls =
-    match Array.unsafe_get s 0 with
+    match slot s s_route with
     | Some "ferry" -> Some "ferry"
-    | _ -> Array.unsafe_get s 1
+    | _ -> slot s s_highway
   in
-  match cls with
-  | None -> (closed, closed, closed)
-  | Some cls -> (
-      match Array.unsafe_get s 2 with
-      | Some "yes" -> (closed, closed, closed)
-      | _ ->
-          let is_ferry = String.equal cls "ferry" in
-          let ms_parsed = ref false in
-          let ms_val = ref None in
-          let get_ms () =
-            if not !ms_parsed then begin
-              ms_parsed := true;
-              if not is_ferry then
-                match Array.unsafe_get s 3 with
-                | Some v -> ms_val := parse_maxspeed v
-                | None -> ()
-            end;
-            !ms_val
-          in
-          let is_denied_slots slots =
-            match decision_slots s slots with Some false -> true | _ -> false
-          in
-          let car_sp =
-            let base = car_class_speed cls in
-            if base = 0 || is_denied_slots car_access_slots then closed
+  match (cls, slot s s_area) with
+  | None, _ | _, Some "yes" -> closed_way
+  | Some cls, _ ->
+      let is_ferry = String.equal cls "ferry" in
+      let limit i =
+        if is_ferry then None else Option.bind (slot s i) parse_maxspeed
+      in
+      let maxspeed = limit s_maxspeed in
+      let either i = match limit i with None -> maxspeed | Some _ as m -> m in
+      let speeds access class_speed directions speed =
+        let denied =
+          match decision s access with Some false -> true | _ -> false
+        in
+        if class_speed = 0 || denied then closed
+        else
+          let f, b = directions () in
+          {
+            forward =
+              (if f then Some (speed (either s_maxspeed_forward)) else None);
+            backward =
+              (if b then Some (speed (either s_maxspeed_backward)) else None);
+          }
+      in
+      let car_base = car_class_speed cls in
+      let car =
+        speeds car_access car_base
+          (fun () -> car_directions s cls)
+          (fun limit ->
+            if is_ferry then car_base
             else
-              let sp = match get_ms () with Some m -> m | None -> base in
-              vehicle_dir_slots s cls sp
-          in
-          let bike_sp =
-            let base = bike_class_speed cls in
-            if base = 0 || is_denied_slots bike_access_slots then closed
+              (match limit with
+                | None -> car_base
+                | Some m -> car_limited cls m)
+              |> min (cap car_surface_cap (slot s s_surface))
+              |> min (cap car_smoothness_cap (slot s s_smoothness))
+              |> min (cap car_tracktype_cap (slot s s_tracktype)))
+      in
+      let bike_base = bike_class_speed cls in
+      let bicycle =
+        speeds bike_access bike_base
+          (fun () -> bike_directions s cls)
+          (fun limit ->
+            if is_ferry then bike_base
             else
-              let sp =
-                match get_ms () with Some m -> min base m | None -> base
-              in
-              bike_dir_slots s cls sp
-          in
-          let foot_sp =
-            let base = foot_class_speed cls in
-            if base = 0 || is_denied_slots foot_access_slots then closed
-            else foot_dir_slots s base
-          in
-          (car_sp, bike_sp, foot_sp))
+              min
+                (bike_speed s cls bike_base)
+                (Option.value limit ~default:no_cap))
+      in
+      let foot_base = foot_class_speed cls in
+      let foot =
+        speeds foot_access foot_base
+          (fun () -> foot_directions s)
+          (fun _ ->
+            if is_ferry then foot_base
+            else
+              foot_base
+              |> min (cap foot_sac_cap (slot s s_sac_scale))
+              |> min (cap foot_surface_cap (slot s s_surface)))
+      in
+      {
+        car;
+        bicycle;
+        foot;
+        traffic = traffic s cls car ~maxspeed;
+        flow = flow car bicycle;
+      }
 
-let barrier_keys =
+(* ---- Nodes ---- *)
+
+let node_keys =
   [|
     "barrier";
-    (* 0 *)
     "motorcar";
-    (* 1 *)
     "motor_vehicle";
-    (* 2 *)
     "vehicle";
-    (* 3 *)
     "access";
-    (* 4 *)
     "bicycle";
-    (* 5 *)
     "foot";
-    (* 6 *)
+    "highway";
+    "railway";
+    "crossing";
+    "crossing:island";
+    "traffic_signals";
+    "traffic_signals:direction";
+    "direction";
+    "red_turn:right:bicycle";
+    "red_turn:straight:bicycle";
+    "red_turn:left:bicycle";
   |]
+
+let n_barrier = 0
+let n_highway = 7
+let n_railway = 8
+let n_crossing = 9
+let n_island = 10
+let n_signals = 11
+let n_signals_direction = 12
+let n_direction = 13
+let n_red_turns = [ 14; 15; 16 ]
 
 let car_barrier_blocked = function
   | "bollard" | "block" | "bus_trap" | "chain" | "cycle_barrier" | "debris"
@@ -511,24 +550,87 @@ let foot_barrier_blocked = function
   | "fence" | "hedge" | "wall" -> true
   | _ -> false
 
-let car_b_access_slots = [ 1; 2; 3; 4 ]
-let bike_b_access_slots = [ 5; 3; 4 ]
-let foot_b_access_slots = [ 6; 4 ]
-
-let barrier_flags_from_slots (s : string option array) =
-  match Array.unsafe_get s 0 with
-  | None -> -1
+let barrier_bits s =
+  match slot s n_barrier with
+  | None -> 0
   | Some b ->
-      let check access_slots default_blocked =
-        match decision_slots s access_slots with
-        | Some ok -> not ok
-        | None -> default_blocked b
+      let bit i access blocked =
+        let closes =
+          match decision s access with Some ok -> not ok | None -> blocked b
+        in
+        if closes then 1 lsl i else 0
       in
-      let c = if check car_b_access_slots car_barrier_blocked then 4 else 0 in
-      let bi =
-        if check bike_b_access_slots bike_barrier_blocked then 8 else 0
-      in
-      let f =
-        if check foot_b_access_slots foot_barrier_blocked then 16 else 0
-      in
-      2 lor c lor bi lor f
+      2
+      lor bit 2 [ 1; 2; 3; 4 ] car_barrier_blocked
+      lor bit 3 [ 5; 3; 4 ] bike_barrier_blocked
+      lor bit 4 [ 6; 4 ] foot_barrier_blocked
+
+let control s =
+  match slot s n_highway with
+  | Some "traffic_signals" -> (
+      match slot s n_signals with
+      | Some ("blinker" | "blink_mode" | "emergency") -> 0
+      | _ ->
+          1 + List.length (List.filter (fun i -> is_yes (slot s i)) n_red_turns)
+      )
+  | Some "stop" -> 5
+  | Some "give_way" -> 6
+  | _ -> ( match slot s n_railway with Some "level_crossing" -> 7 | _ -> 0)
+
+let direction_code = function
+  | Some "forward" -> 1
+  | Some "backward" -> 2
+  | Some "both" -> 3
+  | _ -> 0
+
+let node_flags_of_slots s =
+  let control = control s in
+  let direction =
+    match (control, direction_code (slot s n_signals_direction)) with
+    | (0 | 7), _ -> 0
+    | _, 0 -> direction_code (slot s n_direction)
+    | _, d -> d
+  in
+  let island = is_yes (slot s n_island) in
+  let marked, signals =
+    match slot s n_crossing with
+    | Some "traffic_signals" -> (true, true)
+    | Some ("no" | "unmarked" | "informal") -> (false, false)
+    | Some _ -> (true, false)
+    | None -> (
+        match slot s n_highway with
+        | Some "crossing" -> (true, false)
+        | _ -> (false, false))
+  in
+  let bit i b = if b then 1 lsl i else 0 in
+  barrier_bits s lor (control lsl 5) lor (direction lsl 8) lor bit 10 marked
+  lor bit 11 signals lor bit 12 island
+
+(* ---- Profiles over lists of tags ---- *)
+
+let slots_of_tags keys tags = Array.map (find tags) keys
+
+let profile name speeds barrier_bit =
+  {
+    name;
+    way = (fun tags -> speeds (way_of_slots (slots_of_tags way_keys tags)));
+    blocks =
+      (fun tags ->
+        node_flags_of_slots (slots_of_tags node_keys tags)
+        land (1 lsl barrier_bit)
+        <> 0);
+  }
+
+let car = profile "car" (fun w -> w.car) 2
+let bicycle = profile "bicycle" (fun w -> w.bicycle) 3
+let foot = profile "foot" (fun w -> w.foot) 4
+let all = [ car; bicycle; foot ]
+
+let routable tags =
+  let w = way_of_slots (slots_of_tags way_keys tags) in
+  List.exists
+    (fun s -> Option.is_some s.forward || Option.is_some s.backward)
+    [ w.car; w.bicycle; w.foot ]
+
+let time_ds ~length_dm ~speed_kmh =
+  ((length_dm * 36) + (5 * speed_kmh)) / (10 * speed_kmh)

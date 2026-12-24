@@ -459,6 +459,255 @@ let detail_tests () =
   | [ (_, 1, 2, _, _, _); (_, 4, 5, _, _, _) ] -> ()
   | _ -> failwith "dangling: edges 1-2 and 4-5"
 
+(* The delays: what the tags of the nodes and the class of the crossing roads add to the
+   times of the same roads without them. *)
+let delay_tests () =
+  (* Node [k], [x] m to the north and [y] m to the east. *)
+  let at ?(y = 0.) k x tags =
+    {
+      Ref.id = k;
+      lat = 437_300_000 + Float.to_int (x *. 89.93);
+      lon = 74_200_000 + Float.to_int (y *. 124.4);
+      tags;
+    }
+  in
+  let times nodes ways =
+    List.map
+      (fun ((w, s, t, _, times, _) : edge) ->
+        ( (w, s, t),
+          List.concat_map
+            (fun (f, b) -> List.map (Option.value ~default:0) [ f; b ])
+            times ))
+      (extract_elements ~nodes ~ways).edges
+  in
+  let plain = List.map (fun (n : Ref.node) -> { n with tags = [] }) in
+  let check name nodes ways expected =
+    let without = times (plain nodes) ways in
+    let delays =
+      List.map
+        (fun (e, t) -> (e, List.map2 ( - ) t (List.assoc e without)))
+        (times nodes ways)
+      |> List.filter (fun (_, d) -> List.exists (( <> ) 0) d)
+    in
+    if delays <> expected then
+      failwith
+        (String.concat "\n"
+           ((name ^ ": unexpected delays")
+           :: List.map
+                (fun ((w, s, t), d) ->
+                  Printf.sprintf "way %d %d->%d [%s]" w s t
+                    (String.concat " " (List.map string_of_int d)))
+                delays))
+  in
+  let light = [ ("highway", "traffic_signals") ] in
+  let road = [ ("highway", "tertiary") ] in
+  let one_way = [ ("highway", "tertiary"); ("oneway", "yes") ] in
+  (* An approach light, 20 m before the end of the edge. *)
+  let approach tags = [ at 1 0. []; at 2 180. tags; at 3 200. [] ] in
+  check "approach light" (approach light)
+    [ way ~tags:road 1 [ 1; 2; 3 ] ]
+    [ ((1, 1, 3), [ 120; 0; 120; 0; 0; 0 ]) ];
+  check "light of the other direction"
+    (approach (("traffic_signals:direction", "backward") :: light))
+    [ way ~tags:road 1 [ 1; 2; 3 ] ]
+    [ ((1, 1, 3), [ 0; 120; 0; 120; 0; 0 ]) ];
+  check "light of a one-way road, after a crossing"
+    [ at 1 0. []; at 2 10. light; at 3 200. [] ]
+    [ way ~tags:one_way 1 [ 1; 2; 3 ] ]
+    [ ((1, 1, 3), [ 120; 0; 120; 0; 0; 0 ]) ];
+  check "light between junctions"
+    [ at 1 0. []; at 2 100. light; at 3 200. [] ]
+    [ way ~tags:road 1 [ 1; 2; 3 ] ]
+    [ ((1, 1, 3), [ 120; 120; 120; 120; 0; 0 ]) ];
+  List.iter
+    (fun (turns, delay) ->
+      check "red_turn"
+        (approach
+           (List.map (fun t -> ("red_turn:" ^ t ^ ":bicycle", "yes")) turns
+           @ light))
+        [ way ~tags:road 1 [ 1; 2; 3 ] ]
+        [ ((1, 1, 3), [ 120; 0; delay; 0; 0; 0 ]) ])
+    [
+      ([ "right" ], 80);
+      ([ "straight" ], 80);
+      ([ "right"; "straight" ], 50);
+      ([ "right"; "straight"; "left" ], 20);
+    ];
+  check "stop sign"
+    (approach [ ("highway", "stop") ])
+    [ way ~tags:road 1 [ 1; 2; 3 ] ]
+    [ ((1, 1, 3), [ 50; 0; 0; 0; 0; 0 ]) ];
+  check "level crossing"
+    (approach [ ("railway", "level_crossing") ])
+    [ way ~tags:road 1 [ 1; 2; 3 ] ]
+    [ ((1, 1, 3), [ 50; 50; 50; 50; 0; 0 ]) ];
+  (* Two carriageways 15 m apart, with a light at both crossings: only one counts, the
+     first met. *)
+  let two_carriageways d =
+    [
+      at 1 0. [];
+      at 2 200. light;
+      at 3 (200. +. d) light;
+      at 4 400. [];
+      at 5 200. ~y:100. [];
+      at 6 (200. +. d) ~y:100. [];
+    ]
+  and ways =
+    [
+      way ~tags:road 1 [ 1; 2; 3; 4 ];
+      way ~tags:one_way 2 [ 5; 2 ];
+      way ~tags:one_way 3 [ 3; 6 ];
+    ]
+  in
+  check "one junction, two lights" (two_carriageways 15.) ways
+    [
+      ((1, 1, 2), [ 120; 0; 120; 0; 0; 0 ]);
+      ((1, 3, 4), [ 0; 120; 0; 120; 0; 0 ]);
+      ((2, 5, 2), [ 120; 0; 120; 0; 0; 0 ]);
+    ];
+  check "two junctions" (two_carriageways 60.) ways
+    [
+      ((1, 1, 2), [ 120; 0; 120; 0; 0; 0 ]);
+      ((1, 2, 3), [ 120; 120; 120; 120; 0; 0 ]);
+      ((1, 3, 4), [ 0; 120; 0; 120; 0; 0 ]);
+      ((2, 5, 2), [ 120; 0; 120; 0; 0; 0 ]);
+    ];
+  (* The same, with the lights on the approaches, 10 m before each crossing. *)
+  let approaches first =
+    [
+      at 1 0. [];
+      at 7 190. (if first then light else []);
+      at 2 200. [];
+      at 8 205. (("direction", "forward") :: light);
+      at 3 215. [];
+      at 4 400. [];
+      at 5 200. ~y:100. [];
+      at 6 215. ~y:100. [];
+    ]
+  and ways = way ~tags:road 1 [ 1; 7; 2; 8; 3; 4 ] :: List.tl ways in
+  check "one junction, a light before each carriageway" (approaches true) ways
+    [ ((1, 1, 2), [ 120; 0; 120; 0; 0; 0 ]) ];
+  check "a light only before the second" (approaches false) ways
+    [ ((1, 2, 3), [ 120; 0; 120; 0; 0; 0 ]) ];
+  (* A path crossing a road at node 2. *)
+  let crossing name ?(node = []) ?(from = "path") tags delay =
+    let nodes =
+      [
+        at 1 0. [];
+        at 2 100. node;
+        at 3 200. [];
+        at 4 100. ~y:100. [];
+        at 5 100. ~y:(-100.) [];
+      ]
+    in
+    let of_path tags =
+      times nodes
+        [
+          way ~tags:[ ("highway", from) ] 1 [ 1; 2; 3 ]; way ~tags 2 [ 4; 2; 5 ];
+        ]
+      |> List.filter (fun ((w, _, _), _) -> w = 1)
+      |> List.map (fun (_, t) -> List.filteri (fun i _ -> i >= 2) t)
+    in
+    let delays =
+      List.map2 (List.map2 ( - )) (of_path tags)
+        (of_path [ ("highway", "residential") ])
+    in
+    if delays <> [ [ delay; 0; delay; 0 ]; [ 0; delay; 0; delay ] ] then
+      failwith
+        (Printf.sprintf "crossing %s: %s, expected %d" name
+           (String.concat " " (List.map string_of_int (List.concat delays)))
+           delay)
+  in
+  let primary = [ ("highway", "primary") ] in
+  (* The delays (forward, backward) of the edges where a road is to be crossed: the time on
+     foot less that of the length, the same by bicycle. *)
+  let to_cross name ways expected =
+    let nodes =
+      [
+        at 1 0. [];
+        at 2 100. [];
+        at 3 200. [];
+        at 4 100. ~y:100. [];
+        at 5 100. ~y:(-100.) [];
+        at 6 200. ~y:100. [];
+      ]
+    in
+    let delays index speed_kmh =
+      List.filter_map
+        (fun ((w, s, t, length_dm, times, _) : edge) ->
+          let less =
+            Option.map (( + ) (-Profile.time_ds ~length_dm ~speed_kmh))
+          in
+          let f, b = List.nth times index in
+          let d = (less f, less b) in
+          match d with
+          | (None | Some 0), (None | Some 0) -> None
+          | _ -> Some ((w, s, t), d))
+        (extract_elements ~nodes ~ways).edges
+    in
+    if delays 2 5 <> expected || delays 1 18 <> expected then
+      failwith (name ^ ": unexpected delays to cross")
+  in
+  let residential = [ ("highway", "residential") ]
+  and secondary = [ ("highway", "secondary") ] in
+  let arriving d = (Some d, Some 0) and leaving d = (Some 0, Some d) in
+  to_cross "class change: residential to primary"
+    [ way ~tags:residential 1 [ 1; 2 ]; way ~tags:primary 2 [ 2; 3 ] ]
+    [];
+  to_cross "class change: primary to secondary"
+    [ way ~tags:primary 1 [ 1; 2 ]; way ~tags:secondary 2 [ 2; 3 ] ]
+    [];
+  to_cross "class change with a side street"
+    [
+      way ~tags:primary 1 [ 1; 2 ];
+      way ~tags:secondary 2 [ 2; 3 ];
+      way ~tags:residential 3 [ 4; 2 ];
+    ]
+    [ ((3, 4, 2), arriving 80) ];
+  to_cross "a primary road ending on a street"
+    [ way ~tags:primary 1 [ 1; 2 ]; way ~tags:residential 2 [ 4; 2; 5 ] ]
+    [];
+  to_cross "plain crossing"
+    [ way ~tags:primary 1 [ 1; 2; 3 ]; way ~tags:residential 2 [ 4; 2; 5 ] ]
+    [ ((2, 2, 5), leaving 150); ((2, 4, 2), arriving 150) ];
+  to_cross "T junction"
+    [ way ~tags:primary 1 [ 1; 2; 3 ]; way ~tags:residential 2 [ 4; 2 ] ]
+    [ ((2, 4, 2), arriving 150) ];
+  to_cross "two carriageways becoming one road, with a side street"
+    [
+      way ~tags:primary 1 [ 1; 2 ];
+      way ~tags:(("oneway", "yes") :: primary) 2 [ 2; 3 ];
+      way ~tags:(("oneway", "yes") :: primary) 3 [ 6; 2 ];
+      way ~tags:residential 4 [ 4; 2 ];
+    ]
+    [ ((4, 4, 2), arriving 75) ];
+  to_cross "a loop"
+    [ way ~tags:residential 1 [ 1; 2 ]; way ~tags:primary 2 [ 2; 3; 6; 4; 2 ] ]
+    [ ((1, 1, 2), arriving 150) ];
+  crossing "a tertiary road" road 40;
+  crossing "a primary road" primary 150;
+  crossing "one way" (("oneway", "yes") :: primary) 75;
+  crossing "wide and fast" (("lanes", "4") :: ("maxspeed", "90") :: primary) 337;
+  crossing "slow" (("maxspeed", "30") :: primary) 75;
+  crossing "closed to cars" (("motor_vehicle", "no") :: primary) 0;
+  crossing "equal roads" ~from:"primary" primary 0;
+  crossing "marked" ~node:[ ("highway", "crossing") ] primary 75;
+  crossing "not marked"
+    ~node:[ ("highway", "crossing"); ("crossing", "unmarked") ]
+    primary 150;
+  crossing "with an island"
+    ~node:
+      [
+        ("highway", "crossing");
+        ("crossing", "marked");
+        ("crossing:island", "yes");
+      ]
+    primary 37;
+  crossing "with lights"
+    ~node:[ ("highway", "crossing"); ("crossing", "traffic_signals") ]
+    (("lanes", "4") :: primary)
+    100
+
 (* ---- The routing pack (osmq routing-pack, without the Rust CCH) ---- *)
 
 module Route_pack = Map_format.Route_pack
@@ -678,6 +927,38 @@ let way_vocabulary =
     ("cycleway", [ "opposite"; "lane" ]);
     ("area", [ "yes"; "no" ]);
     ("route", [ "ferry"; "bus" ]);
+    ("highway", [ "primary"; "secondary"; "trunk"; "path"; "living_street" ]);
+    ("maxspeed", [ "90"; "80"; "30" ]);
+    ("maxspeed:forward", [ "90"; "20"; "x" ]);
+    ("maxspeed:backward", [ "70" ]);
+    ("lanes", [ "1"; "2"; "3"; "4"; "6"; "1.5" ]);
+    ( "surface",
+      [
+        "asphalt";
+        "sett";
+        "cobblestone";
+        "gravel";
+        "sand";
+        "mud";
+        "ground";
+        "wood";
+        "?";
+      ] );
+    ( "smoothness",
+      [ "good"; "intermediate"; "bad"; "very_bad"; "horrible"; "impassable" ] );
+    ("tracktype", [ "grade1"; "grade2"; "grade3"; "grade4"; "grade5" ]);
+    ( "sac_scale",
+      [
+        "hiking";
+        "mountain_hiking";
+        "demanding_mountain_hiking";
+        "alpine_hiking";
+        "difficult_alpine_hiking";
+      ] );
+    ("cycleway:right", [ "track"; "opposite_track"; "lane" ]);
+    ("bicycle_road", [ "yes"; "no" ]);
+    ("cyclestreet", [ "yes" ]);
+    ("bicycle", [ "yes"; "dismount"; "official" ]);
   ]
 
 let node_vocabulary =
@@ -686,7 +967,37 @@ let node_vocabulary =
     ("access", [ "no"; "yes"; "private" ]);
     ("bicycle", [ "yes"; "no" ]);
     ("name", [ "x" ]);
+    ( "highway",
+      [ "traffic_signals"; "traffic_signals"; "stop"; "give_way"; "crossing" ]
+    );
+    ("railway", [ "level_crossing" ]);
+    ("direction", [ "forward"; "backward"; "both"; "90" ]);
+    ("traffic_signals:direction", [ "forward"; "backward" ]);
+    ("traffic_signals", [ "signal"; "blinker" ]);
+    ("red_turn:right:bicycle", [ "yes"; "no" ]);
+    ("red_turn:straight:bicycle", [ "yes" ]);
+    ("red_turn:left:bicycle", [ "yes" ]);
+    ("crossing", [ "traffic_signals"; "marked"; "unmarked"; "no" ]);
+    ("crossing:island", [ "yes"; "no" ]);
   ]
+
+(* Some tags, often with a [highway] among them. *)
+let gen_with_highway vocabulary =
+  let highways =
+    List.concat_map (fun (k, vs) -> if k = "highway" then vs else []) vocabulary
+  in
+  G.(
+    map2
+      (fun h tags ->
+        match h with
+        | Some h -> List.sort_uniq compare (("highway", h) :: tags)
+        | None -> tags)
+      (oneof_weighted
+         [ (3, map Option.some (oneof_list highways)); (1, return None) ])
+      (gen_tags vocabulary))
+
+let gen_way_tags = gen_with_highway way_vocabulary
+let gen_node_tags = gen_with_highway node_vocabulary
 
 let gen_elements =
   let open G in
@@ -696,9 +1007,10 @@ let gen_elements =
       (oneof_weighted [ (8, return true); (1, return false) ])
   in
   let* node_tags =
-    list_size (return n)
-      (oneof_weighted [ (5, return []); (1, gen_tags node_vocabulary) ])
+    list_size (return n) (oneof_weighted [ (3, return []); (1, gen_node_tags) ])
   in
+  (* The nodes some 8, 30 or 60 m apart: lights of one junction, or of several. *)
+  let* step = oneof_list [ 700; 3000; 6000 ] in
   let nodes =
     List.concat
       (List.mapi
@@ -707,8 +1019,8 @@ let gen_elements =
              [
                {
                  Ref.id = i + 1;
-                 lon = 74_200_000 + (i mod 5 * 700);
-                 lat = 437_300_000 + (i / 5 * 700);
+                 lon = 74_200_000 + (i mod 5 * step);
+                 lat = 437_300_000 + (i / 5 * step);
                  tags;
                };
              ]
@@ -719,7 +1031,7 @@ let gen_elements =
   let* ways =
     list_size (return nw)
       (let* refs = list_size (int_range 0 8) (int_range 1 n) in
-       let* wtags = gen_tags way_vocabulary in
+       let* wtags = gen_way_tags in
        return (refs, wtags))
   in
   return
@@ -772,7 +1084,7 @@ let random_test =
 let profile_test =
   QCheck.Test.make ~name:"profiles = reference profiles" ~count:3000
     (QCheck.make
-       G.(pair (gen_tags way_vocabulary) (gen_tags node_vocabulary))
+       G.(pair gen_way_tags gen_node_tags)
        ~print:(fun (w, n) ->
          let show l =
            String.concat "; " (List.map (fun (k, v) -> k ^ "=" ^ v) l)
@@ -1106,6 +1418,7 @@ let () =
     QCheck_base_runner.run_tests ~verbose:false
       (maxspeed_test :: profile_test
       :: unit "hand-checked details" detail_tests
+      :: unit "delays" delay_tests
       :: unit "profile groups and older packs" group_tests
       :: unit "chunk ranges past 2 GiB" chunk_range_tests
       :: unit "bucketed striped CSR (1 & 4 domains)" striped_bucketed_csr_test

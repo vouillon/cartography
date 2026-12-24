@@ -80,26 +80,29 @@ let decision p tags =
   in
   go (access_keys p)
 
+(* Class, speed without a limit, percentage of the limit driven (0: the limit only caps
+   the speed). *)
+let car_classes =
+  [
+    ("motorway", 110, 92);
+    ("motorway_link", 55, 75);
+    ("trunk", 85, 90);
+    ("trunk_link", 40, 70);
+    ("primary", 65, 85);
+    ("primary_link", 30, 70);
+    ("secondary", 55, 80);
+    ("secondary_link", 25, 70);
+    ("tertiary", 40, 75);
+    ("tertiary_link", 20, 70);
+    ("unclassified", 30, 70);
+    ("residential", 25, 65);
+    ("road", 30, 70);
+    ("living_street", 10, 0);
+    ("service", 15, 0);
+  ]
+
 let speed_table = function
-  | Car ->
-      [
-        ("motorway", 110);
-        ("motorway_link", 60);
-        ("trunk", 90);
-        ("trunk_link", 50);
-        ("primary", 70);
-        ("primary_link", 45);
-        ("secondary", 60);
-        ("secondary_link", 40);
-        ("tertiary", 50);
-        ("tertiary_link", 35);
-        ("unclassified", 40);
-        ("residential", 30);
-        ("living_street", 10);
-        ("service", 15);
-        ("road", 30);
-        ("ferry", 10);
-      ]
+  | Car -> ("ferry", 10) :: List.map (fun (c, s, _) -> (c, s)) car_classes
   | Bicycle ->
       [
         ("trunk", 18);
@@ -146,6 +149,69 @@ let speed_table = function
         ("steps", 3);
         ("ferry", 10);
       ]
+
+(* Greatest speed by value of a key: (key, value, car, bicycle, foot), 0 for no
+   effect. *)
+let slow_values =
+  [
+    ("surface", "cement", 80, 0, 0);
+    ("surface", "compacted", 80, 14, 0);
+    ("surface", "fine_gravel", 80, 14, 0);
+    ("surface", "paving_stones", 60, 16, 0);
+    ("surface", "concrete:lanes", 0, 16, 0);
+    ("surface", "concrete:plates", 0, 16, 0);
+    ("surface", "metal", 60, 10, 0);
+    ("surface", "metal_grid", 0, 10, 0);
+    ("surface", "bricks", 60, 0, 0);
+    ("surface", "grass", 40, 8, 0);
+    ("surface", "wood", 40, 16, 0);
+    ("surface", "woodchips", 0, 14, 0);
+    ("surface", "sett", 40, 12, 0);
+    ("surface", "grass_paver", 40, 8, 0);
+    ("surface", "gravel", 40, 12, 4);
+    ("surface", "unpaved", 40, 12, 0);
+    ("surface", "ground", 40, 10, 0);
+    ("surface", "dirt", 40, 10, 0);
+    ("surface", "pebblestone", 40, 14, 4);
+    ("surface", "tartan", 40, 0, 0);
+    ("surface", "cobblestone", 30, 8, 0);
+    ("surface", "unhewn_cobblestone", 30, 10, 0);
+    ("surface", "cobblestone:flattened", 0, 10, 0);
+    ("surface", "clay", 30, 8, 0);
+    ("surface", "earth", 20, 10, 0);
+    ("surface", "stone", 20, 8, 0);
+    ("surface", "rock", 20, 8, 0);
+    ("surface", "rocky", 20, 0, 0);
+    ("surface", "sand", 20, 4, 3);
+    ("surface", "mud", 10, 4, 3);
+    ("smoothness", "intermediate", 80, 0, 0);
+    ("smoothness", "bad", 40, 0, 0);
+    ("smoothness", "very_bad", 20, 0, 0);
+    ("smoothness", "horrible", 10, 0, 0);
+    ("smoothness", "very_horrible", 5, 0, 0);
+    ("smoothness", "impassable", 5, 0, 0);
+    ("tracktype", "grade1", 60, 0, 0);
+    ("tracktype", "grade2", 40, 14, 0);
+    ("tracktype", "grade3", 30, 12, 0);
+    ("tracktype", "grade4", 25, 10, 0);
+    ("tracktype", "grade5", 20, 4, 0);
+    ("sac_scale", "mountain_hiking", 0, 0, 4);
+    ("sac_scale", "demanding_mountain_hiking", 0, 0, 3);
+    ("sac_scale", "alpine_hiking", 0, 0, 2);
+    ("sac_scale", "demanding_alpine_hiking", 0, 0, 1);
+    ("sac_scale", "difficult_alpine_hiking", 0, 0, 1);
+  ]
+
+let slowed p tags speed =
+  List.fold_left
+    (fun speed (k, v, car, bicycle, foot) ->
+      let top = match p with Car -> car | Bicycle -> bicycle | Foot -> foot in
+      if top > 0 && tag tags k = Some v then min speed top else speed)
+    speed slow_values
+
+(* [p]% of [v], rounded to nearest. *)
+let percentage p v = Float.to_int (Float.round (float (p * v) /. 100.))
+let yes = [ "yes"; "true"; "1" ]
 
 (* ---------- maxspeed ---------- *)
 
@@ -233,48 +299,90 @@ let foot_direction tags =
   | Some o when List.mem o closed_set -> (false, false)
   | _ -> (true, true)
 
+let car_speed tags cls limit =
+  let _, free, part = List.find (fun (c, _, _) -> c = cls) car_classes in
+  let s =
+    match limit with
+    | None -> free
+    | Some m when part = 0 -> min m free
+    | Some m when m <= 30 -> max 1 (percentage 80 m)
+    | Some m -> percentage part m
+  in
+  slowed Car tags s
+
+let bicycle_speed tags cls limit =
+  let table = List.assoc cls (speed_table Bicycle) in
+  let known k = tag tags k <> None in
+  let s =
+    if tag tags "bicycle" = Some "dismount" then min table 4
+    else
+      let wish =
+        if tag_in tags "bicycle_road" yes || tag_in tags "cyclestreet" yes then
+          18
+        else if
+          List.mem cls [ "path"; "footway"; "pedestrian" ]
+          && tag_in tags "bicycle" [ "designated"; "official" ]
+        then 18
+        else if
+          List.mem cls [ "footway"; "pedestrian" ] && tag_in tags "bicycle" yes
+        then 12
+        else if cls = "track" && (known "surface" || known "tracktype") then 18
+        else if cls = "path" && known "surface" && tag_in tags "bicycle" yes
+        then 18
+        else table
+      in
+      let own_track =
+        List.exists
+          (fun k -> tag_in tags k [ "track"; "opposite_track" ])
+          [ "cycleway"; "cycleway:left"; "cycleway:right"; "cycleway:both" ]
+      in
+      if own_track then wish
+      else
+        let s = slowed Bicycle tags wish in
+        let part =
+          match tag tags "smoothness" with
+          | Some "intermediate" -> 90
+          | Some "bad" -> 70
+          | Some "very_bad" -> 40
+          | Some ("horrible" | "very_horrible" | "impassable") -> 30
+          | _ -> 100
+        in
+        max 4 (percentage part s)
+  in
+  match limit with Some m -> min m s | None -> s
+
+let way_class tags =
+  if tag tags "route" = Some "ferry" then Some "ferry" else tag tags "highway"
+
 let profile_speed tags p =
   let closed = (None, None) in
-  (* 1. *)
-  if tag tags "area" = Some "yes" then closed
-  else
-    (* 2. *)
-    let cls =
-      if tag tags "route" = Some "ferry" then Some "ferry"
-      else tag tags "highway"
-    in
-    match cls with
-    | None -> closed
-    | Some cls -> (
-        (* 3. *)
-        match List.assoc_opt cls (speed_table p) with
-        | None -> closed
-        | Some class_speed ->
-            (* 4. *)
-            if decision p tags = Denied then closed
-            else
-              (* 5. *)
-              let maxspeed =
-                if cls = "ferry" then None
-                else Option.bind (tag tags "maxspeed") parse_maxspeed
-              in
-              let speed =
-                match (p, maxspeed) with
-                | Car, Some m -> m
-                | Car, None -> class_speed
-                | Bicycle, Some m -> min class_speed m
-                | Bicycle, None -> class_speed
-                | Foot, _ -> class_speed
-              in
-              (* 6. *)
-              let f, b =
-                match p with
-                | Car -> car_direction tags cls
-                | Bicycle -> bicycle_direction tags cls
-                | Foot -> foot_direction tags
-              in
-              ((if f then Some speed else None), if b then Some speed else None)
-        )
+  match way_class tags with
+  | None -> closed
+  | Some _ when tag tags "area" = Some "yes" -> closed
+  | Some cls when not (List.mem_assoc cls (speed_table p)) -> closed
+  | Some _ when decision p tags = Denied -> closed
+  | Some cls ->
+      let speed own =
+        if cls = "ferry" then 10
+        else
+          let limit =
+            match Option.bind (tag tags own) parse_maxspeed with
+            | Some m -> Some m
+            | None -> Option.bind (tag tags "maxspeed") parse_maxspeed
+          in
+          match p with
+          | Car -> car_speed tags cls limit
+          | Bicycle -> bicycle_speed tags cls limit
+          | Foot -> slowed Foot tags (List.assoc cls (speed_table Foot))
+      in
+      let f, b =
+        match p with
+        | Car -> car_direction tags cls
+        | Bicycle -> bicycle_direction tags cls
+        | Foot -> foot_direction tags
+      in
+      ( (if f then Some (speed "maxspeed:forward") else None),
+        if b then Some (speed "maxspeed:backward") else None )
 
 let profile_speeds tags = Array.map (profile_speed tags) profiles
 
@@ -327,6 +435,108 @@ let blocks p tags =
 
 let node_blocks tags = Array.map (fun p -> blocks p tags) profiles
 
+(* ---------- Delays ---------- *)
+
+(* How busy a way is: its rank among the roads and the delay to cross it. *)
+let traffic tags =
+  let rank =
+    match tag tags "highway" with
+    | _ when tag tags "route" = Some "ferry" -> 0
+    | Some ("motorway" | "motorway_link" | "trunk" | "trunk_link") -> 4
+    | Some ("primary" | "primary_link") -> 3
+    | Some ("secondary" | "secondary_link") -> 2
+    | Some ("tertiary" | "tertiary_link") -> 1
+    | _ -> 0
+  in
+  match profile_speed tags Car with
+  | None, None -> (0, 0)
+  | _ when rank = 0 -> (0, 0)
+  | f, b ->
+      let one_way = f = None || b = None in
+      let times c (num, den) d = if c then d * num / den else d in
+      let lanes =
+        match tag tags "lanes" with
+        | Some l when l <> "" && String.for_all is_digit l ->
+            (* "0" or "05" is no usual number of lanes: many *)
+            if l = "1" || l = "2" then 2 else if l = "3" then 3 else 4
+        | _ -> 2
+      in
+      let limit = Option.bind (tag tags "maxspeed") parse_maxspeed in
+      let limit = Option.value limit ~default:50 in
+      ( rank,
+        List.assoc rank [ (1, 40); (2, 80); (3, 150); (4, 250) ]
+        |> times one_way (1, 2)
+        |> times (lanes = 4 || (one_way && lanes = 3)) (3, 2)
+        |> times (limit >= 70) (3, 2)
+        |> times (limit <= 30) (1, 2) )
+
+type control = Light of int | Stop | Give_way | Level_crossing
+
+let control tags =
+  match tag tags "highway" with
+  | Some "traffic_signals" ->
+      if tag_in tags "traffic_signals" [ "blinker"; "blink_mode"; "emergency" ]
+      then None
+      else
+        let turns =
+          List.filter
+            (fun turn -> tag_in tags ("red_turn:" ^ turn ^ ":bicycle") yes)
+            [ "right"; "straight"; "left" ]
+        in
+        Some (Light (List.length turns))
+  | Some "stop" -> Some Stop
+  | Some "give_way" -> Some Give_way
+  | _ ->
+      if tag tags "railway" = Some "level_crossing" then Some Level_crossing
+      else None
+
+let is_light tags =
+  match control tags with Some (Light _) -> true | _ -> false
+
+let has_signals tags = tag tags "crossing" = Some "traffic_signals"
+
+let is_marked tags =
+  match tag tags "crossing" with
+  | Some v -> not (List.mem v [ "no"; "unmarked"; "informal" ])
+  | None -> tag tags "highway" = Some "crossing"
+
+let control_delay p tags =
+  match (p, control tags) with
+  | Foot, _ | _, None -> 0
+  | Car, Some (Light _) -> 120
+  | Car, Some Stop -> 50
+  | Car, Some Give_way -> 20
+  | Bicycle, Some (Light n) -> List.nth [ 120; 80; 50; 20 ] n
+  | Bicycle, Some (Stop | Give_way) -> 0
+  | _, Some Level_crossing -> 50
+
+(* Whether the control of the [i]-th node of an edge holds back the travel in direction
+   [forward]; [before], [after]: metres to both ends; [one_way]: the direction of the
+   traffic when it has only one. *)
+let holds tags ~forward ~one_way ~at_end ~before ~after =
+  match control tags with
+  | None -> false
+  | Some Level_crossing -> true
+  | Some c -> (
+      let known k =
+        match tag tags k with
+        | Some ("forward" | "backward" | "both") as v -> v
+        | _ -> None
+      in
+      let direction =
+        match known "traffic_signals:direction" with
+        | Some _ as d -> d
+        | None -> known "direction"
+      in
+      match (direction, one_way) with
+      | Some "both", _ -> true
+      | Some d, _ -> d = "forward" = forward
+      | None, Some f -> f = forward
+      | None, None ->
+          at_end
+          || (match c with Light _ -> min before after > 40. | _ -> false)
+          || after <= before = forward)
+
 (* ---------- Graph ---------- *)
 
 let distance_m lon1 lat1 lon2 lat2 =
@@ -377,93 +587,245 @@ let of_elements ~nodes ~ways =
         w.refs)
     routable_ways;
   let uses_of n = Option.value (Hashtbl.find_opt uses n) ~default:0 in
-  let edges = ref [] in
-  List.iter
-    (fun (w, speeds) ->
-      let rows = Array.of_list w.refs in
-      let nrows = Array.length rows in
-      let loc = Array.map located rows in
-      let vertex_row =
-        Array.init nrows (fun r ->
-            loc.(r)
-            && (uses_of rows.(r) >= 2
-               || barrier rows.(r)
-               || r = 0
-               || r = nrows - 1
-               || (r > 0 && not loc.(r - 1))
-               || (r < nrows - 1 && not loc.(r + 1))))
-      in
-      (* inclusive running count of vertex rows *)
-      let number = Array.make nrows 0 in
-      let count = ref 0 in
-      for r = 0 to nrows - 1 do
-        if vertex_row.(r) then incr count;
-        number.(r) <- !count
-      done;
-      (* hops, in seq order: first row index *)
-      let hops = ref [] in
-      for r = 0 to nrows - 2 do
-        if loc.(r) && loc.(r + 1) && rows.(r) <> rows.(r + 1) then
-          hops := r :: !hops
-      done;
-      let hops = List.rev !hops in
-      (* group hops by the number of their first row, keeping hop order *)
-      let groups : (int, int list) Hashtbl.t = Hashtbl.create 16 in
-      let order = ref [] in
-      List.iter
-        (fun r ->
-          let k = number.(r) in
-          match Hashtbl.find_opt groups k with
-          | None ->
-              order := k :: !order;
-              Hashtbl.replace groups k [ r ]
-          | Some l -> Hashtbl.replace groups k (r :: l))
-        hops;
-      List.iter
-        (fun k ->
-          let hs = List.rev (Hashtbl.find groups k) in
-          (* consecutive check *)
-          let rec check = function
-            | a :: (b :: _ as rest) ->
-                if b <> a + 1 then
-                  failwith "routing_reference: non-consecutive hops";
-                check rest
-            | _ -> ()
-          in
-          check hs;
-          let first = List.hd hs in
-          let last = List.nth hs (List.length hs - 1) in
-          let source = rows.(first) and target = rows.(last + 1) in
-          let shape =
-            coords source :: List.map (fun r -> coords rows.(r + 1)) hs
-          in
-          let length_m =
+  let tags_of id = (Hashtbl.find node_tbl id).tags in
+  let metres a b =
+    let lon1, lat1 = coords a and lon2, lat2 = coords b in
+    distance_m lon1 lat1 lon2 lat2
+  in
+  (* Metres along the edge [nodes] from its start to its [i]-th node. *)
+  let along nodes i =
+    let d = ref 0. in
+    for k = 1 to i do
+      d := !d +. metres nodes.(k - 1) nodes.(k)
+    done;
+    !d
+  in
+  (* Every end of every edge: vertex -> tags of the way, whether a light is near, whether
+     one was just passed by those who arrive, and which end of which edge, filled by a first pass over the edges. *)
+  let ends = Hashtbl.create 1024 in
+  let last_of a = Array.length a - 1 in
+  (* A light holds the traffic back at the end [i] of the edge. *)
+  let lit nodes i =
+    let found = ref false in
+    Array.iteri
+      (fun k n ->
+        let t = tags_of n in
+        if
+          (is_light t || (k <> i && has_signals t))
+          && Float.abs (along nodes i -. along nodes k) <= 30.
+        then found := true)
+      nodes;
+    !found
+  in
+  (* The nodes that hold back the travel along an edge, in its order: (index, metres from
+     the source). *)
+  let held speeds nodes ~forward =
+    let n = last_of nodes in
+    let one_way =
+      let car = speeds.(0) and bicycle = speeds.(1) in
+      match if car = (None, None) then bicycle else car with
+      | Some _, None -> Some true
+      | None, Some _ -> Some false
+      | _ -> None
+    in
+    let list =
+      List.init (n + 1) (fun k -> if forward then k else n - k)
+      |> List.filter_map (fun k ->
+          let t = tags_of nodes.(k) in
+          if control t = None then None
+          else
+            let before = along nodes k and total = along nodes n in
+            if
+              holds t ~forward ~one_way
+                ~at_end:(k = 0 || k = n)
+                ~before ~after:(total -. before)
+            then Some (k, before)
+            else None)
+    in
+    (list, one_way)
+  in
+  (* Those who arrive by this edge in this direction have just passed a light. *)
+  let passed_light speeds nodes ~forward =
+    let held, one_way = held speeds nodes ~forward in
+    let arrival = if forward then last_of nodes else 0 in
+    one_way <> Some (not forward)
+    && List.exists
+         (fun (k, at) ->
+           k <> arrival
+           && is_light (tags_of nodes.(k))
+           && Float.abs (along nodes arrival -. at) <= 30.)
+         held
+  in
+  let delay p wtags speeds nodes ~edge ~forward =
+    let n = last_of nodes in
+    let held, _ = held speeds nodes ~forward in
+    let held =
+      List.map
+        (fun (k, at) -> (k, at, control_delay p (tags_of nodes.(k))))
+        held
+    in
+    let first = if forward then 0 else n in
+    let light_before =
+      List.exists
+        (fun (_, _, passed, name) -> passed && name <> (edge, first))
+        (Hashtbl.find_all ends nodes.(first))
+    in
+    let rec charge seen = function
+      | [] -> 0
+      | (k, at, d) :: rest ->
+          let excess =
             List.fold_left
-              (fun acc r ->
-                let lon1, lat1 = coords rows.(r)
-                and lon2, lat2 = coords rows.(r + 1) in
-                acc +. distance_m lon1 lat1 lon2 lat2)
-              0.0 hs
+              (fun d' (at', seen_d) ->
+                if Float.abs (at -. at') <= 30. then min d' (d - seen_d) else d')
+              d seen
           in
-          let length_dm = Float.to_int (Float.round (length_m *. 10.)) in
-          let times =
-            Array.mapi
-              (fun i p ->
-                let fs, bs = speeds.(i) in
-                let ok =
-                  (not (node_blocks_p p source)) && not (node_blocks_p p target)
-                in
-                let t = function
-                  | Some s when ok -> Some (time_ds length_dm s)
-                  | _ -> None
-                in
-                (t fs, t bs))
-              profiles
+          (if k = first then 0
+           else if
+             light_before
+             && is_light (tags_of nodes.(k))
+             && Float.abs (at -. along nodes first) <= 30.
+           then 0
+           else max 0 excess)
+          + charge ((at, d) :: seen) rest
+    in
+    let controls = charge [] held in
+    let arrival = if forward then n else 0 in
+    let vertex = nodes.(arrival) in
+    let around = Hashtbl.find_all ends vertex in
+    (* The busiest road with two ends here at least as busy: it passes through. *)
+    let busiest =
+      match
+        List.map (fun (t, _, _, _) -> traffic t) around
+        |> List.sort (fun a b -> compare b a)
+      with
+      | _ :: second :: _ -> second
+      | _ -> (0, 0)
+    in
+    let to_cross =
+      if p = Car || fst busiest <= fst (traffic wtags) then 0
+      else if p = Bicycle && lit nodes arrival then 0
+      else
+        let t = tags_of vertex in
+        let d = snd busiest in
+        let d = if is_marked t then d / 2 else d in
+        let d = if tag_in t "crossing:island" yes then d / 2 else d in
+        if
+          is_light t || has_signals t
+          || List.exists (fun (_, lit, _, _) -> lit) around
+        then min d 100
+        else d
+    in
+    controls + to_cross
+  in
+  let edges = ref [] in
+  let each_edge ~first_pass (w, speeds) =
+    let rows = Array.of_list w.refs in
+    let nrows = Array.length rows in
+    let loc = Array.map located rows in
+    let vertex_row =
+      Array.init nrows (fun r ->
+          loc.(r)
+          && (uses_of rows.(r) >= 2
+             || barrier rows.(r)
+             || r = 0
+             || r = nrows - 1
+             || (r > 0 && not loc.(r - 1))
+             || (r < nrows - 1 && not loc.(r + 1))))
+    in
+    (* inclusive running count of vertex rows *)
+    let number = Array.make nrows 0 in
+    let count = ref 0 in
+    for r = 0 to nrows - 1 do
+      if vertex_row.(r) then incr count;
+      number.(r) <- !count
+    done;
+    (* hops, in seq order: first row index *)
+    let hops = ref [] in
+    for r = 0 to nrows - 2 do
+      if loc.(r) && loc.(r + 1) && rows.(r) <> rows.(r + 1) then
+        hops := r :: !hops
+    done;
+    let hops = List.rev !hops in
+    (* group hops by the number of their first row, keeping hop order *)
+    let groups : (int, int list) Hashtbl.t = Hashtbl.create 16 in
+    let order = ref [] in
+    List.iter
+      (fun r ->
+        let k = number.(r) in
+        match Hashtbl.find_opt groups k with
+        | None ->
+            order := k :: !order;
+            Hashtbl.replace groups k [ r ]
+        | Some l -> Hashtbl.replace groups k (r :: l))
+      hops;
+    List.iter
+      (fun k ->
+        let hs = List.rev (Hashtbl.find groups k) in
+        (* consecutive check *)
+        let rec check = function
+          | a :: (b :: _ as rest) ->
+              if b <> a + 1 then
+                failwith "routing_reference: non-consecutive hops";
+              check rest
+          | _ -> ()
+        in
+        check hs;
+        let first = List.hd hs in
+        let last = List.nth hs (List.length hs - 1) in
+        let source = rows.(first) and target = rows.(last + 1) in
+        let shape =
+          coords source :: List.map (fun r -> coords rows.(r + 1)) hs
+        in
+        let length_m =
+          List.fold_left
+            (fun acc r ->
+              let lon1, lat1 = coords rows.(r)
+              and lon2, lat2 = coords rows.(r + 1) in
+              acc +. distance_m lon1 lat1 lon2 lat2)
+            0.0 hs
+        in
+        let length_dm = Float.to_int (Float.round (length_m *. 10.)) in
+        let nodes =
+          Array.of_list (source :: List.map (fun r -> rows.(r + 1)) hs)
+        in
+        let edge = (w.wid, k) in
+        let times () =
+          Array.mapi
+            (fun i p ->
+              let fs, bs = speeds.(i) in
+              let ok =
+                (not (node_blocks_p p source)) && not (node_blocks_p p target)
+              in
+              let t forward = function
+                | Some s when ok ->
+                    Some
+                      (time_ds length_dm s
+                      + delay p w.wtags speeds nodes ~edge ~forward)
+                | _ -> None
+              in
+              (t true fs, t false bs))
+            profiles
+        in
+        if first_pass then begin
+          let n = last_of nodes in
+          let add i ~forward =
+            Hashtbl.add ends nodes.(i)
+              ( w.wtags,
+                lit nodes i,
+                passed_light speeds nodes ~forward,
+                (edge, i) )
           in
+          add 0 ~forward:false;
+          add n ~forward:true
+        end
+        else
           edges :=
-            { way = w.wid; source; target; length_dm; shape; times } :: !edges)
-        (List.rev !order))
-    routable_ways;
+            { way = w.wid; source; target; length_dm; shape; times = times () }
+            :: !edges)
+      (List.rev !order)
+  in
+  List.iter (each_edge ~first_pass:true) routable_ways;
+  List.iter (each_edge ~first_pass:false) routable_ways;
   let edges = List.rev !edges in
   let seen : (int, unit) Hashtbl.t = Hashtbl.create 1024 in
   let vertices = ref [] in

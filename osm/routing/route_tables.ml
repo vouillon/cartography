@@ -46,6 +46,8 @@ module Ways = struct
   let table db = Db.table db path ~def
   let way = Table.int def "way"
   let speed = per_direction def "kmh"
+  let traffic = Table.int def "traffic"
+  let flow = Table.int def "flow"
 end
 
 module Points = struct
@@ -62,6 +64,8 @@ module Points = struct
   let next_node = Table.int def "next_node"
   let next_lon = Table.int def "next_lon"
   let next_lat = Table.int def "next_lat"
+  let flags = Table.int def "flags"
+  let next_flags = Table.int def "next_flags"
   let hop_out = Table.bool def "hop_out"
   let hop_in = Table.bool def "hop_in"
   let blocked = per_profile def "blocked"
@@ -76,6 +80,8 @@ module Vertices = struct
   let lon = Table.int def "lon"
   let lat = Table.int def "lat"
   let blocked = per_profile def "blocked"
+  let crossing = Table.int def "crossing"
+  let approaches = Table.int def "approaches"
 end
 
 module Edges = struct

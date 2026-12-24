@@ -50,28 +50,28 @@ let speeds () =
   let s tags = profile_speeds tags in
   check "residential oneway=-1"
     (s [ ("highway", "residential"); ("oneway", "-1") ]
-    = [| (None, Some 30); (None, Some 18); (Some 5, Some 5) |]);
+    = [| (None, Some 25); (None, Some 18); (Some 5, Some 5) |]);
   check "motorway"
     (s [ ("highway", "motorway") ]
     = [| (Some 110, None); (None, None); (None, None) |]);
   check "primary maxspeed"
     (s [ ("highway", "primary"); ("maxspeed", "120") ]
-    = [| (Some 120, Some 120); (Some 18, Some 18); (Some 5, Some 5) |]);
+    = [| (Some 102, Some 102); (Some 18, Some 18); (Some 5, Some 5) |]);
   check "primary maxspeed low"
     (s [ ("highway", "primary"); ("maxspeed", "10") ]
-    = [| (Some 10, Some 10); (Some 10, Some 10); (Some 5, Some 5) |]);
+    = [| (Some 8, Some 8); (Some 10, Some 10); (Some 5, Some 5) |]);
   check "cycleway opposite"
     (s
        [
          ("highway", "residential"); ("oneway", "yes"); ("cycleway", "opposite");
        ]
-    = [| (Some 30, None); (Some 18, Some 18); (Some 5, Some 5) |]);
+    = [| (Some 25, None); (Some 18, Some 18); (Some 5, Some 5) |]);
   check "oneway:bicycle=no wins"
     (s
        [
          ("highway", "residential"); ("oneway", "yes"); ("oneway:bicycle", "no");
        ]
-    = [| (Some 30, None); (Some 18, Some 18); (Some 5, Some 5) |]);
+    = [| (Some 25, None); (Some 18, Some 18); (Some 5, Some 5) |]);
   check "footway access=no foot=yes"
     (s [ ("highway", "footway"); ("access", "no"); ("foot", "yes") ]
     = [| (None, None); (None, None); (Some 5, Some 5) |]);
@@ -86,13 +86,56 @@ let speeds () =
     = [| (Some 10, Some 10); (Some 10, Some 10); (Some 10, Some 10) |]);
   check "roundabout"
     (s [ ("highway", "primary"); ("junction", "roundabout") ]
-    = [| (Some 70, None); (Some 18, None); (Some 5, Some 5) |]);
+    = [| (Some 65, None); (Some 18, None); (Some 5, Some 5) |]);
   check "duplicate keys: smallest value"
     (s [ ("highway", "residential"); ("oneway", "yes"); ("oneway", "-1") ]
-    = [| (None, Some 30); (None, Some 18); (Some 5, Some 5) |]);
+    = [| (None, Some 25); (None, Some 18); (Some 5, Some 5) |]);
   check "oneway:foot reversible"
     (s [ ("highway", "path"); ("oneway:foot", "reversible") ]
     = [| (None, None); (Some 12, Some 12); (None, None) |])
+
+(* The speeds from the tags of the surface, and per direction. *)
+let more_speeds () =
+  let check tags expected =
+    let s = profile_speeds tags in
+    check
+      (String.concat ";" (List.map (fun (k, v) -> k ^ "=" ^ v) tags))
+      (Array.map fst s = expected)
+  in
+  let way c l = ("highway", c) :: l in
+  check (way "secondary" [ ("maxspeed", "50") ]) [| Some 40; Some 18; Some 5 |];
+  check
+    (way "secondary"
+       [ ("maxspeed", "50"); ("maxspeed:forward", "90"); ("lanes", "2") ])
+    [| Some 72; Some 18; Some 5 |];
+  check
+    (way "residential" [ ("maxspeed", "30") ])
+    [| Some 24; Some 18; Some 5 |];
+  check (way "service" [ ("maxspeed", "50") ]) [| Some 15; Some 15; Some 5 |];
+  check
+    (way "residential" [ ("surface", "sett") ])
+    [| Some 25; Some 12; Some 5 |];
+  check
+    (way "primary" [ ("surface", "sett"); ("cycleway:right", "track") ])
+    [| Some 40; Some 18; Some 5 |];
+  check
+    (way "track" [ ("tracktype", "grade5"); ("surface", "mud") ])
+    [| None; Some 4; Some 3 |];
+  check (way "track" [ ("tracktype", "grade1") ]) [| None; Some 18; Some 5 |];
+  check (way "path" [ ("surface", "asphalt") ]) [| None; Some 12; Some 5 |];
+  check
+    (way "path" [ ("bicycle", "designated"); ("smoothness", "bad") ])
+    [| None; Some 13; Some 5 |];
+  check (way "footway" [ ("bicycle", "yes") ]) [| None; Some 12; Some 5 |];
+  check
+    (way "path" [ ("sac_scale", "alpine_hiking") ])
+    [| None; Some 12; Some 2 |];
+  check
+    (way "living_street" [ ("bicycle_road", "yes") ])
+    [| Some 10; Some 18; Some 5 |];
+  check
+    [ ("route", "ferry"); ("surface", "mud") ]
+    [| Some 10; Some 10; Some 10 |]
 
 let barriers () =
   check "bollard"
@@ -187,7 +230,7 @@ let graphs () =
   | [ e ] ->
       let t s = Some (((e.length_dm * 36) + (5 * s)) / (10 * s)) in
       check "oneway=-1 times"
-        (e.times = [| (None, t 30); (None, t 18); (t 5, t 5) |]);
+        (e.times = [| (None, t 25); (None, t 18); (t 5, t 5) |]);
       check "shape" (e.shape = [ (10000, 3000); (20000, 6000); (30000, 9000) ]);
       (* two equal hops of about 116 m each *)
       check "length" (e.length_dm > 2300 && e.length_dm < 2340)
@@ -202,6 +245,7 @@ let graphs () =
 let () =
   maxspeed ();
   speeds ();
+  more_speeds ();
   barriers ();
   graphs ();
   if !failures > 0 then exit 1 else print_endline "ref_test: all checks passed"

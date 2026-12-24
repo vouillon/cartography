@@ -315,7 +315,7 @@ let routing_graph dir out explain drop =
               [
                 ("ways", Extract.ways base);
                 ("points", Extract.points base ~ways:r.ways);
-                ("vertices", Extract.vertices ~points:r.points);
+                ("vertices", Extract.vertices ~ways:r.ways ~points:r.points);
                 ( "edges",
                   Extract.edges ~ways:r.ways ~points:r.points
                     ~vertices:r.vertices );

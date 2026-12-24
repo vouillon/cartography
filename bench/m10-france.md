@@ -11780,3 +11780,85 @@ the chunks; by the records of the chunks, 4 and 1 GB of memory. With 7 million c
 routing, 6 to 8 GB, or 4.5 with `o=40`. The index of the patches: 10 to 35 MB, in one file.
 The disk was not taken into account (twice 70 GB to read), nor were other sizes of chunks
 or other rates of change.
+
+## Realistic times: speeds and delays (December 24, 2026)
+
+The weights of the routing were length / speed, with the speed limit for cars. They now
+take more tags into account and bear the delays of the lights and of the busy roads to
+cross (`osm/routing/profile.mli` and `delay.mli`; `web/README.md`, "Travel times"). Same
+graph: only the weights change. Real routes, before and after (`bench/routes.py`; Paris is
+2.25,48.80,2.42,48.91 cut from Île-de-France):
+
+| | from | to | km | min | km/h | km | min | km/h |
+|---|---|---|---|---|---|---|---|---|
+| car | Luxembourg, Gare | Luxembourg, Kirchberg | 5.7 | 7.0 | 49.4 | 6.0 | 13.2 | 27.3 |
+| car | Luxembourg, Gare | Luxembourg, Limpertsberg | 3.1 | 4.1 | 45.3 | 3.1 | 7.9 | 23.5 |
+| car | Luxembourg, Gare | Esch-sur-Alzette | 18.3 | 12.0 | 91.2 | 18.3 | 16.6 | 66.2 |
+| car | Luxembourg, Gare | Clervaux | 69.0 | 49.9 | 82.9 | 73.5 | 56.3 | 78.3 |
+| car | Echternach | Diekirch | 29.3 | 24.3 | 72.3 | 28.8 | 29.7 | 58.2 |
+| car | Wiltz | Vianden | 33.9 | 25.9 | 78.4 | 33.9 | 31.8 | 64.0 |
+| bike | Luxembourg, Gare | Luxembourg, Kirchberg | 5.2 | 18.0 | 17.3 | 5.0 | 19.7 | 15.4 |
+| bike | Luxembourg, Gare | Esch-sur-Alzette | 17.7 | 59.8 | 17.8 | 17.8 | 61.5 | 17.4 |
+| bike | Ettelbruck | Diekirch | 5.6 | 18.5 | 18.0 | 5.4 | 19.0 | 17.1 |
+| bike | Echternach | Diekirch | 25.9 | 89.5 | 17.4 | 26.0 | 91.7 | 17.0 |
+| foot | Luxembourg, Gare | Luxembourg, Kirchberg | 4.5 | 53.8 | 5.0 | 4.5 | 54.8 | 4.9 |
+| foot | Luxembourg, Gare | Luxembourg, Limpertsberg | 2.5 | 29.8 | 5.0 | 2.5 | 30.5 | 4.9 |
+| foot | Echternach | Berdorf | 6.1 | 73.3 | 5.0 | 6.1 | 73.7 | 5.0 |
+| car | Nation | Etoile | 8.7 | 14.7 | 35.3 | 9.2 | 28.8 | 19.1 |
+| car | Gare du Nord | Place d'Italie | 6.1 | 12.3 | 30.0 | 7.0 | 22.2 | 19.0 |
+| car | Porte de Vincennes | Porte d'Orleans | 8.5 | 10.3 | 49.5 | 9.1 | 15.4 | 35.5 |
+| car | Montparnasse | Republique | 5.4 | 10.7 | 30.1 | 6.1 | 21.7 | 17.0 |
+| bike | Nation | Etoile | 8.1 | 27.6 | 17.7 | 9.1 | 34.8 | 15.7 |
+| bike | Bastille | Republique | 1.7 | 6.3 | 16.3 | 2.0 | 7.3 | 16.1 |
+| bike | Gare du Nord | Place d'Italie | 6.1 | 21.7 | 16.9 | 6.6 | 25.7 | 15.5 |
+| bike | Porte de Vincennes | Hotel de Ville | 4.8 | 16.1 | 18.0 | 5.0 | 17.9 | 16.6 |
+| bike | Montparnasse | Republique | 4.8 | 17.0 | 17.1 | 5.1 | 20.2 | 15.1 |
+| bike | Nation | Porte d'Orleans | 6.6 | 22.8 | 17.3 | 7.0 | 27.0 | 15.6 |
+| bike | Bastille | Porte d'Orleans | 5.3 | 18.2 | 17.6 | 5.6 | 20.3 | 16.5 |
+| foot | Bastille | Republique | 1.7 | 20.9 | 5.0 | 1.7 | 21.1 | 4.9 |
+| foot | Montparnasse | Hotel de Ville | 3.3 | 40.0 | 5.0 | 3.3 | 40.3 | 5.0 |
+| foot | Gare du Nord | Etoile | 4.7 | 56.0 | 5.0 | 4.7 | 56.4 | 5.0 |
+
+Plausible against the usual averages: by car 20 to 25 km/h in town (Paris: 17 to 19, the
+ring road at 35), 60 to 70 on rural roads; by bicycle 14 to 16 in town. Pedestrians avoid
+nearly all the delays: the lengths do not change, the times by a minute at most. The last
+two bicycle routes of Paris pass lights with `red_turn:*:bicycle=yes`. The hills are not counted, nor the traffic of the rush hours.
+
+**The road to cross** at a vertex is the second busiest of the ends of edges there: one that
+passes through has two. Taking the busiest charged those who came where a larger road only
+ends or changes class. Arcs charged, by bicycle and on foot: 23,443 and 25,510 with the
+busiest, 22,940 and 24,896 with the second in Luxembourg; 24,207 and 31,907, then 24,030 and
+31,511 in Paris. Of the arcs freed, 62 and 69 of 503 and 614 (Luxembourg), 15 and 24 of 177
+and 396 (Paris) were at vertices with two ends, the others at junctions; 600 to 1,400 more
+pay less, the road that passes being smaller.
+
+**The lights of one junction** are several nodes. Along 60 random car routes in each region,
+charges for each passage by a group of lights (nodes at most 30 m apart, one after the
+other), by a prototype of the three rules:
+
+| | rule | passages | charges | charged twice or more | not charged |
+|---|---|---|---|---|---|
+| Paris | every light | 1,043 | 1,171 | 11% | 0 |
+| | not within 30 m of the one before, on the same edge | 1,037 | 1,138 | 9% | 0 |
+| | nor after an edge with a light in its last 30 m | 1,046 | 1,071 | 5% | 2% |
+| Luxembourg | every light | 218 | 225 | 3% | 0 |
+| | on the same edge | 218 | 225 | 3% | 0 |
+| | and after another edge (kept) | 219 | 220 | 2% | 2% |
+
+With 50 m instead of 30, Paris has as many double charges and 6% of the passages free. What
+is left: junctions with two edges or more between their lights.
+
+**Sizes and times**, Luxembourg:
+
+| | before | after |
+|---|---|---|
+| vertices, edges, arcs | 179,725, 228,060, 452,165 | the same |
+| `.rchunks` | 9,702,722 | 9,719,207 (+0.2%) |
+| extraction (`osmq routing-graph`, 1 domain, median of 5) | 0.71 s | 0.91 s |
+| peak memory of the extraction | 0.25 GB | 0.31 GB |
+| route by car, by bicycle, on foot (`cch bench-pack`) | 37, 98, 99 µs | 38, 98, 99 µs |
+
+`.rchunks` of Paris: 14,503,470 then 14,545,495 bytes (+0.3%). The extraction reads more tags,
+and joins the lights, signs and crossings where it only joined the barriers, by the same
+merge join in the order of the nodes; the tables are the same with 1, 3 and 4 domains.
+France was not built.

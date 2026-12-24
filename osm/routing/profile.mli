@@ -14,9 +14,24 @@
       [military], [delivery]) closes the way, a known permission ([yes],
       [permissive], [designated], [destination], [customers], [official],
       [permit]) opens it, other values are skipped. Default: open.
-    - Speed: the class speed; [maxspeed] (["50"], ["30 mph"], ["50 km/h"],
-      ["walk"] = 5; ["none"] and unparsable values ignored) replaces it for cars
-      and caps it for bicycles, except on ferries. Foot ignores [maxspeed].
+    - Speed: whole km/h, the speed driven between the stops ({!Delay} has the
+      stops); the sources of the values are in [profile.ml]. Speed limits:
+      [maxspeed:forward] or [maxspeed:backward] in its direction, else
+      [maxspeed] (["50"], ["30 mph"], ["50 km/h"], ["walk"] = 5; ["none"] and
+      unparsable values ignored). Ferries: 10 km/h, whatever the other tags.
+    - Speed of cars: 65% (residential) to 92% (motorway) of the limit, 80% up to
+      30 km/h; without a limit, the class speed. [service] and [living_street]
+      ways: the class speed, or the limit if lower. Then capped according to
+      [surface], [smoothness] and [tracktype].
+    - Speed of bicycles: the class speed; 18 on [bicycle_road] and
+      [cyclestreet], and on paths and footways designated to bicycles; 12 on
+      footways where they are allowed; on tracks and allowed paths, that of the
+      surface when it is known. Then capped according to [surface] and
+      [tracktype] and lowered according to [smoothness], but not below 4 (also
+      the speed of [bicycle=dismount]), nor where a [cycleway=track] has its own
+      surface. The limit caps it.
+    - Speed on foot: 5, steps 3, less on a rough [surface] or with a
+      [sac_scale]. No speed limit.
     - Direction: [oneway] = [yes]/[true]/[1] forward only, [-1]/[reverse]
       backward only, [reversible]/[alternating] closed, [no]/[false]/[0] both;
       otherwise implied forward by [junction=roundabout|circular] and (cars)
@@ -66,20 +81,46 @@ val time_ds : length_dm:int -> speed_kmh:int -> int
 val find : tags -> string -> string option
 (** The value of a key (the smallest one if repeated). *)
 
+(** {1 All profiles at once}
+
+    The extraction reads the tags into an array with one slot per key of
+    {!way_keys} or {!node_keys}, holding the smallest value of the key, if any.
+    The profiles above are the same functions over lists of tags. *)
+
+type way = {
+  car : speeds;
+  bicycle : speeds;
+  foot : speeds;
+  traffic : int;
+      (** What it costs a pedestrian or a cyclist to cross or join this road:
+          [1000 * rank + delay] in deciseconds, so that the busier of two roads
+          has the greater value. Rank: 4 for motorways and trunk roads, 3
+          primary, 2 secondary, 1 tertiary, links included; 0, and no delay, for
+          the others and where cars are not allowed. Delay: 25, 15, 8, 4 s;
+          halved on a one-way road (one direction to watch); half more from 4
+          [lanes] (3 one way); half more from 70 km/h, halved up to 30. *)
+  flow : int;
+      (** The directions of the traffic: 1 forward only, 2 backward only, 3
+          both; that of the cars, or of the bicycles where there are none. *)
+}
+
 val way_keys : string array
-(** The 18 tag keys consulted by [car], [bicycle] and [foot] way evaluation. *)
+val way_of_slots : string option array -> way
+val traffic_rank_of : int -> int
+val traffic_delay_ds : int -> int
+val node_keys : string array
 
-val way_from_slots : string option array -> speeds * speeds * speeds
-(** Evaluates [(car, bicycle, foot)] speeds directly from an 18-slot array
-    indexed by {!way_keys}, where each slot holds the smallest value for that
-    key if present. *)
+val node_flags_of_slots : string option array -> int
+(** What a node does to the traffic, in bits (0: nothing):
+    - 1: it has a [barrier]; 2, 3, 4: which blocks cars, bicycles, pedestrians;
+    - 5 to 7: 1 to 4: a traffic light, plus the number of
+      [red_turn:right|straight|left:bicycle=yes] (not those which only blink or
+      serve emergency vehicles); 5: [highway=stop]; 6: [highway=give_way]; 7:
+      [railway=level_crossing];
+    - 8 and 9: the direction which the light or the sign holds back
+      ([traffic_signals:direction], [direction]): 1 forward, 2 backward, 3 both,
+      0 not told;
+    - 10: a marked pedestrian crossing; 11: with traffic lights; 12: with an
+      island.
 
-val barrier_keys : string array
-(** The 7 tag keys consulted by [car], [bicycle] and [foot] barrier evaluation.
-*)
-
-val barrier_flags_from_slots : string option array -> int
-(** Evaluates barrier flags directly from a 7-slot array indexed by
-    {!barrier_keys}. Returns [-1] when [barrier] is absent; otherwise returns
-    [2 lor (car_blocked lsl 2) lor (bicycle_blocked lsl 3) lor (foot_blocked lsl
-     4)]. *)
+    Bit 0 is left to the extraction. *)
