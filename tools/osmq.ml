@@ -281,8 +281,9 @@ let resume_opt =
 
 (* ---- routing-graph ---- *)
 
-let routing_graph dir out explain drop =
+let routing_graph dir out explain drop dem =
   guard (fun () ->
+      Dem_args.with_heights dem @@ fun heights ->
       let open Osm_routing in
       let db = Db.open_ dir in
       let base = Extract.base_of_db db in
@@ -302,13 +303,13 @@ let routing_graph dir out explain drop =
       let vertices, edges =
         if drop && not explain then
           let r =
-            Extract.run_compact ~stage
+            Extract.run_compact ~stage ?heights
               ~drop:(fun p -> if Db.mem db p then Db.drop db p)
               (Extract.in_db db) base
           in
           (r.vertices, r.edges)
         else begin
-          let r = Extract.run ~stage (Extract.in_db db) base in
+          let r = Extract.run ~stage ?heights (Extract.in_db db) base in
           if explain then
             List.iter
               (fun (name, q) -> Printf.printf "\n%s:\n%s" name (Q.explain q))
@@ -317,8 +318,8 @@ let routing_graph dir out explain drop =
                 ("points", Extract.points base ~ways:r.ways);
                 ("vertices", Extract.vertices ~ways:r.ways ~points:r.points);
                 ( "edges",
-                  Extract.edges ~ways:r.ways ~points:r.points
-                    ~vertices:r.vertices );
+                  Extract.edges ?heights ~ways:r.ways ~points:r.points
+                    ~vertices:r.vertices () );
               ];
           (* routing/points (the way nodes with their cuts) only feeds the edges. *)
           if drop then drop_tables db [ Route_tables.Points.path ];
@@ -361,7 +362,8 @@ let routing_graph_cmd =
           export it.")
     Term.(
       const (fun () -> routing_graph)
-      $ engine_options $ db_arg ~pos:0 $ out $ explain $ drop_opt)
+      $ engine_options $ db_arg ~pos:0 $ out $ explain $ drop_opt
+      $ Dem_args.term)
 
 (* ---- assemble ---- *)
 

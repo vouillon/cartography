@@ -171,19 +171,19 @@ let vids g = List.sort compare (List.map (fun (id, _, _) -> id) g.vertices)
 let graphs () =
   let nodes = List.map node [ 1; 2; 3; 4; 5 ] in
   (* loop way *)
-  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 3; 1 ], res) ]) in
+  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 3; 1 ], res) ]) () in
   check "loop edges" (ends g = [ (100, 1, 1, 4) ]);
   check "loop vertices" (vids g = [ 1 ]);
   (* revisiting a node *)
-  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 3; 2; 4 ], res) ]) in
+  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 3; 2; 4 ], res) ]) () in
   check "revisit edges"
     (ends g = [ (100, 1, 2, 2); (100, 2, 2, 3); (100, 2, 4, 2) ]);
   (* dangling ref *)
-  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 99; 3; 4 ], res) ]) in
+  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 99; 3; 4 ], res) ]) () in
   check "dangling edges" (ends g = [ (100, 1, 2, 2); (100, 3, 4, 2) ]);
   check "dangling vertices" (vids g = [ 1; 2; 3; 4 ]);
   (* duplicate consecutive refs *)
-  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 2; 3 ], res) ]) in
+  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 2; 3 ], res) ]) () in
   check "dup edges" (ends g = [ (100, 1, 2, 2); (100, 2, 3, 2) ]);
   (* intersection of two ways, non-routable way ignored *)
   let g =
@@ -195,6 +195,7 @@ let graphs () =
              ([ 4; 2; 5 ], res);
              ([ 1; 3 ], [ ("building", "yes") ]);
            ])
+      ()
   in
   check "crossing edges"
     (ends g = [ (100, 1, 2, 2); (100, 2, 3, 2); (101, 2, 5, 2); (101, 4, 2, 2) ]);
@@ -202,6 +203,7 @@ let graphs () =
     of_elements ~nodes
       ~ways:
         (ways_of [ ([ 1; 2; 3 ], res); ([ 1; 3 ], [ ("building", "yes") ]) ])
+      ()
   in
   check "non-routable ignored" (ends g = [ (100, 1, 3, 3) ]);
   (* barrier node *)
@@ -211,7 +213,9 @@ let graphs () =
         if id = 2 then node ~tags:[ ("barrier", "bollard") ] id else node id)
       [ 1; 2; 3 ]
   in
-  let g = of_elements ~nodes:nodes_b ~ways:(ways_of [ ([ 1; 2; 3 ], res) ]) in
+  let g =
+    of_elements ~nodes:nodes_b ~ways:(ways_of [ ([ 1; 2; 3 ], res) ]) ()
+  in
   check "barrier edges" (ends g = [ (100, 1, 2, 2); (100, 2, 3, 2) ]);
   List.iter
     (fun e ->
@@ -225,6 +229,7 @@ let graphs () =
       ~ways:
         (ways_of
            [ ([ 1; 2; 3 ], [ ("highway", "residential"); ("oneway", "-1") ]) ])
+      ()
   in
   (match g.edges with
   | [ e ] ->
@@ -236,10 +241,10 @@ let graphs () =
       check "length" (e.length_dm > 2300 && e.length_dm < 2340)
   | _ -> check "oneway=-1 single edge" false);
   (* single-node way and coincident nodes *)
-  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1 ], res) ]) in
+  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1 ], res) ]) () in
   check "single-node way" (g.edges = [] && g.vertices = []);
   let nodes_c = [ node 1; { (node 2) with lon = 10000; lat = 3000 } ] in
-  let g = of_elements ~nodes:nodes_c ~ways:(ways_of [ ([ 1; 2 ], res) ]) in
+  let g = of_elements ~nodes:nodes_c ~ways:(ways_of [ ([ 1; 2 ], res) ]) () in
   check "coincident nodes" (List.map (fun e -> e.length_dm) g.edges = [ 0 ])
 
 let () =

@@ -20,9 +20,10 @@
     skipped). An edge is the run of hops from one cut to the next. Length:
     haversine over the shape ({!Geo.length_dm}). Travel time: from the way's
     speed ({!Profile.time_ds}), plus the delays at the nodes ({!Delay}; a light
-    inside an edge counts in its time and does not cut the way), null (closed)
-    where the way is closed for the profile in that direction or where either
-    end is a barrier blocking it. *)
+    inside an edge counts in its time and does not cut the way) and, given the
+    heights, what the slopes add ({!Slope}); null (closed) where the way is
+    closed for the profile in that direction or where either end is a barrier
+    blocking it. *)
 
 open Engine
 
@@ -50,7 +51,20 @@ val in_memory : store
 val ways : base -> Q.t
 val points : base -> ways:Table.t -> Q.t
 val vertices : ways:Table.t -> points:Table.t -> Q.t
-val edges : ways:Table.t -> points:Table.t -> vertices:Table.t -> Q.t
+
+type heights = unit -> lon:int -> lat:int -> float
+(** Makes a function giving the height of a place (1e-7 degree) in metres, nan
+    if unknown: {!Dem.reader}. Each is used by one domain at a time. *)
+
+val edges :
+  ?heights:heights ->
+  ways:Table.t ->
+  points:Table.t ->
+  vertices:Table.t ->
+  unit ->
+  Q.t
+(** With [heights], the times by bicycle and on foot take the slopes into
+    account ({!Slope}). *)
 
 (** {1 All stages} *)
 
@@ -62,7 +76,11 @@ type result = {
 }
 
 val run :
-  ?stage:(string -> (unit -> Table.t) -> Table.t) -> store -> base -> result
+  ?stage:(string -> (unit -> Table.t) -> Table.t) ->
+  ?heights:heights ->
+  store ->
+  base ->
+  result
 (** Runs the stages in order; [stage name f] wraps each (e.g. to time it). *)
 
 type compact_result = { ways : Table.t; vertices : Table.t; edges : Table.t }
@@ -70,6 +88,7 @@ type compact_result = { ways : Table.t; vertices : Table.t; edges : Table.t }
 val run_compact :
   ?stage:(string -> (unit -> Table.t) -> Table.t) ->
   ?drop:(string -> unit) ->
+  ?heights:heights ->
   store ->
   base ->
   compact_result

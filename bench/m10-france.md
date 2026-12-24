@@ -11862,3 +11862,89 @@ is left: junctions with two edges or more between their lights.
 and joins the lights, signs and crossings where it only joined the barriers, by the same
 merge join in the order of the nodes; the tables are the same with 1, 3 and 4 domains.
 France was not built.
+
+## Slopes in the travel times (December 24, 2026)
+
+With `--dem` (`web/README.md`, "Slopes"), the times by bicycle and on foot follow the slopes
+of the terrain (`osm/routing/slope.mli`, `dem.mli`); cars, and everything without `--dem`, do
+not change by a byte. Before (flat) and after, `bench/routes.py`; climbs in metres, as the
+elevation profile of the page gives them; the terrain is `france.dempack`, and that of the
+Canary Islands:
+
+| | from | to | km | up, down | min | km | up, down | min |
+|---|---|---|---|---|---|---|---|---|
+| bike | Santa Brigida | Cruz de Tejeda | 14.7 | 1226, 211 | 54.3 | 15.0 | 1204, 189 | 126.2 |
+| bike | Cruz de Tejeda | Santa Brigida | 14.5 | 195, 1206 | 53.6 | 15.3 | 173, 1184 | 55.9 |
+| foot | Santa Brigida | Cruz de Tejeda | 13.5 | 1129, 114 | 163.9 | 13.5 | 1129, 114 | 224.2 |
+| foot | Cruz de Tejeda | Santa Brigida | 13.5 | 107, 1121 | 163.8 | 13.5 | 107, 1121 | 171.7 |
+| bike | Michelau | Bourscheid | 3.4 | 286, 43 | 15.5 | 3.4 | 286, 43 | 31.5 |
+| bike | Bourscheid | Michelau | 3.4 | 40, 284 | 15.4 | 3.8 | 45, 289 | 16.5 |
+| bike | Echternach | Diekirch | 26.0 | 722, 689 | 91.7 | 27.6 | 446, 413 | 97.8 |
+| bike | Luxembourg, Gare | Luxembourg, Kirchberg | 5.0 | 202, 137 | 19.7 | 5.0 | 201, 137 | 24.6 |
+| foot | Luxembourg, Gare | Luxembourg, Kirchberg | 4.5 | 185, 122 | 54.8 | 4.5 | 155, 91 | 62.0 |
+| foot | Echternach | Berdorf | 6.1 | 295, 84 | 73.7 | 6.1 | 295, 84 | 83.9 |
+| bike | Gare du Nord | Sacre-Coeur | 2.0 | 99, 28 | 8.9 | 2.0 | 99, 28 | 12.0 |
+| bike | Remich | Schengen (riverside) | 8.6 | 18, 19 | 29.8 | 8.6 | 19, 20 | 30.1 |
+| bike | Ettelbruck | Diekirch (riverside) | 5.4 | 17, 21 | 19.0 | 5.4 | 17, 21 | 19.1 |
+| bike | Pont de Bercy | Pont d'Iena (riverside) | 7.3 | 105, 104 | 27.9 | 7.2 | 109, 109 | 28.4 |
+| foot | Pont de Bercy | Pont d'Iena (riverside) | 7.1 | 170, 170 | 86.2 | 7.2 | 114, 114 | 87.0 |
+
+**Against signposts** (`tourism=information` of Liechtenstein, in the style of the Swiss
+ones; the last is a published time). Minutes, flat, with the slopes, on the post:
+
+| from | to | flat | slopes | post |
+|---|---|---|---|---|
+| Triesenberg | Steinort | 12 | 18 | 30 |
+| Steinort | Triesenberg | 12 | 13 | 25 |
+| Triesenberg | Schloss Vaduz | 40 | 42 | 70 |
+| Triesenberg | Vaduz | 53 | 58 | 90 |
+| Triesenberg | Silum | 61 | 97 | 135 |
+| Triesenberg | Gaflei | 64 | 97 | 160 |
+| Steinort | Silum | 49 | 80 | 120 |
+| Steinort | Gaflei | 54 | 84 | 150 |
+| Planken | Gafadurahütte | 41 | 91 | 110 |
+| Planken | Schaan | 53 | 56 | 80 |
+| Planken | Vaduz | 80 | 89 | 110 |
+| Sareis | Pfälzerhütte | 71 | 100 | 120 |
+
+All of them: 49% of the time of the posts on the flat, 69% with the slopes. The formula of
+the posts has 4.2 km/h on the flat, not 5: that is 13 points of the 31 missing. The posts may
+also follow other paths than the shortest one.
+
+**The noise.** Heights every 20 m along bicycle routes, climb in metres by the deviation of
+the average around (sigma) and along the route:
+
+| | none | 30 | 45 | 60 | 45, 50 along | page |
+|---|---|---|---|---|---|---|
+| Remich, Schengen | 89 | 43 | 35 | 30 | 25 | 18 |
+| Ettelbruck, Diekirch | 83 | 36 | 31 | 30 | 19 | 17 |
+| Pont de Bercy, Pont d'Iena | 206 | 88 | 66 | 52 | 43 | 109 |
+| Triesenberg, Silum (on foot) | 623 | 622 | 626 | 634 | 599 | 608 |
+| Cruz de Tejeda, Santa Brigida (down) | 1270 | 1262 | 1274 | 1275 | 1165 | 1187 |
+
+Kept: 45 m around, 60 along each edge, whose ends stay where they are. Without the average
+along the edges, a tenth of the 20 m steps of the road from Santa Brigida to Cruz de Tejeda
+are beyond 20%, which is its hillside and not the road; with it (50 m), beyond 16%. That and
+160 W uphill instead of 142, together, took this route from 149 to 126 minutes. A top is cut, by 0.8 times
+60 m times the slope. At the ends of bridges of 40 m or more over valleys deeper than 8 m, the
+height is 3 m too low on average in Luxembourg (132 ends) and 5 in the Canary Islands (168).
+
+**Sizes and times** of `osmq routing-graph` and of the pack:
+
+| | Luxembourg | Canary Islands | Paris | Liechtenstein |
+|---|---|---|---|---|
+| edges in the pack | 225,415 | 397,030 | 327,228 | 26,611 |
+| `.rchunks`, flat | 9,719,207 | 16,987,419 | 14,545,495 | 966,136 |
+| `.rchunks`, slopes | 9,748,406 (+0.3%) | 17,087,194 (+0.6%) | 14,562,168 (+0.1%) | 971,813 (+0.6%) |
+| graph, flat | 0.98 s, 395 MB | 1.70 s, 579 MB | 1.16 s, 344 MB | 0.12 s, 100 MB |
+| graph, slopes | 2.80 s, 323 MB | 4.78 s, 523 MB | 1.72 s, 289 MB | 0.28 s, 99 MB |
+| tiles decoded | 438 | 732 | 25 | 28 |
+| route by bicycle, flat, slopes | 101, 104 µs | 25, 19 µs | 370, 406 µs | 28, 33 µs |
+
+The queries differ by no more than two runs of the same pack do. The graph of the Canary
+Islands is the same with 1, 3 and 4 domains and with the terrain pack split in three.
+With 3 domains instead of 1: 3.9 s instead of 5.2, the decoder being one process.
+
+France, not built, by the edges (22.4 million, some 8 µs more each): 3 minutes more on one
+domain, for an extraction that takes 12 to 22; the caches of tiles are bounded, only the
+edges of the bridges and tunnels are held in memory (some 0.1 to 0.2 GB, not measured).

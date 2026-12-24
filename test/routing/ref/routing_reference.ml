@@ -550,7 +550,250 @@ let distance_m lon1 lat1 lon2 lat2 =
 
 let time_ds length_dm s = ((length_dm * 36) + (5 * s)) / (10 * s)
 
-let of_elements ~nodes ~ways =
+(* ---------- Slopes ---------- *)
+
+let is_ferry tags = tag tags "route" = Some "ferry"
+
+(* On a bridge or in a tunnel. *)
+let is_bridge tags =
+  let on k ground =
+    match tag tags k with None -> false | Some v -> not (List.mem v ground)
+  in
+  (not (is_ferry tags))
+  && (on "bridge" [ "no"; "boardwalk"; "low_water_crossing" ]
+     || on "tunnel" [ "no"; "building_passage"; "culvert" ])
+
+(* The heights every 20 m at most along [shape], ends included: [from], [until] at them. *)
+let heights_along ~height shape ~length_m ~from ~until =
+  let shape = Array.of_list shape in
+  let hop i =
+    let lon1, lat1 = shape.(i) and lon2, lat2 = shape.(i + 1) in
+    distance_m lon1 lat1 lon2 lat2
+  in
+  let hops = Array.init (Array.length shape - 1) hop in
+  let total = Array.fold_left ( +. ) 0. hops in
+  let count = int_of_float (ceil (length_m /. 20.)) in
+  let place d =
+    let rec go i d =
+      if i = Array.length hops - 1 || d <= hops.(i) then (i, d /. hops.(i))
+      else go (i + 1) (d -. hops.(i))
+    in
+    let i, q = go 0 d in
+    let mix a b = a + int_of_float (Float.round (q *. float (b - a))) in
+    let lon1, lat1 = shape.(i) and lon2, lat2 = shape.(i + 1) in
+    height ~lon:(mix lon1 lon2) ~lat:(mix lat1 lat2)
+  in
+  List.init (count + 1) (fun i ->
+      if i = 0 then from
+      else if i = count then until
+      else place (total *. float i /. float count))
+
+(* The heights [step] metres apart averaged along the edge, as if it went on beyond its
+   ends turned upside down: they do not move, nor does a constant slope. *)
+let averaged ~step heights =
+  let h = Array.of_list heights in
+  let n = Array.length h - 1 in
+  let rec beyond i =
+    if i < 0 then (2. *. h.(0)) -. beyond (-i)
+    else if i > n then (2. *. h.(n)) -. beyond ((2 * n) - i)
+    else h.(i)
+  in
+  let reach = int_of_float (ceil (180. /. step)) in
+  let around = List.init ((2 * reach) + 1) (fun k -> k - reach) in
+  let weight k = exp (-.((float k *. step /. 60.) ** 2.) /. 2.) in
+  let sum f = List.fold_left (fun acc k -> acc +. f k) 0. around in
+  List.init (n + 1) (fun i ->
+      if n < 2 then h.(i)
+      else sum (fun k -> weight k *. beyond (i + k)) /. sum weight)
+
+(* [(metres, slope)] of the parts of an edge; none where a height is missing. *)
+let slopes ~height tags shape ~length_dm ~from ~until =
+  let length_m = float length_dm /. 10. in
+  if length_dm = 0 || is_ferry tags then []
+  else
+    let heights =
+      if is_bridge tags then [ from; until ]
+      else heights_along ~height shape ~length_m ~from ~until
+    in
+    let step = length_m /. float (List.length heights - 1) in
+    let rec runs current = function
+      | [] -> [ current ]
+      | h :: rest when Float.is_nan h -> current :: runs [] rest
+      | h :: rest -> runs (h :: current) rest
+    in
+    runs [] heights
+    |> List.concat_map (fun run ->
+        let rec pairs = function
+          | h :: (h' :: _ as rest) ->
+              let slope = (h' -. h) /. step in
+              (step, Float.min 0.4 (Float.max (-0.4) slope)) :: pairs rest
+          | _ -> []
+        in
+        if run = [] then [] else pairs (averaged ~step (List.rev run)))
+
+let swiss_minutes_per_km slope =
+  let s = 10. *. slope in
+  [
+    14.271;
+    3.6992;
+    2.5922;
+    -1.4384;
+    0.32105;
+    0.81542;
+    -0.090261;
+    -0.20757;
+    0.010192;
+    0.028588;
+    -0.00057466;
+    -0.0021842;
+    1.5176e-5;
+    8.6894e-5;
+    -1.3584e-7;
+    -1.4026e-6;
+  ]
+  |> List.mapi (fun i c -> c *. (s ** float i))
+  |> List.fold_left ( +. ) 0.
+
+let walking slope = swiss_minutes_per_km slope /. swiss_minutes_per_km 0.
+
+(* Seconds per metre on foot. *)
+let foot_pace kmh slope =
+  let pace = 0.72 *. walking slope in
+  if kmh >= 5 then pace *. 5. /. float kmh else Float.max pace (3.6 /. float kmh)
+
+let bicycle_speed kmh slope =
+  let flat = float kmh /. 3.6 in
+  let weight = 85. *. 9.81 and air = 0.33 in
+  let rolling = (75. /. flat) -. (air *. flat *. flat) in
+  let power =
+    if slope >= 0.04 then 160.
+    else if slope >= 0. then 75. +. (85. *. slope /. 0.04)
+    else if slope >= -0.03 then 75. *. (1. +. (slope /. 0.03))
+    else 0.
+  in
+  let force = (weight *. slope /. sqrt (1. +. (slope *. slope))) +. rolling in
+  (* Newton from above the only root. *)
+  let rec newton k v =
+    if k = 0 then v
+    else
+      let f = (air *. (v ** 3.)) +. (force *. v) -. power
+      and f' = (3. *. air *. v *. v) +. force in
+      newton (k - 1) (v -. (f /. f'))
+  in
+  let ride = newton 200 50. in
+  let push = Float.min flat (4. /. 3.6) /. walking slope in
+  if slope >= 0. then Float.max push (Float.min flat ride)
+  else
+    let kmh = float kmh in
+    let most =
+      flat *. (1. +. (0.5 *. Float.max 0. (Float.min 1. ((kmh -. 6.) /. 12.))))
+    in
+    let most =
+      if slope >= -0.1 then most
+      else
+        let push = Float.min flat (4. /. 3.6 /. walking slope) in
+        let q = Float.min 1. ((-0.1 -. slope) /. 0.2) in
+        ((1. -. q) *. most) +. (q *. push)
+    in
+    Float.min most (Float.max flat ride)
+
+(* Straight between the whole percents. *)
+let bicycle_pace kmh slope =
+  let x = 100. *. slope in
+  let low = floor x in
+  let at percent = 1. /. bicycle_speed kmh (percent /. 100.) in
+  if x = low then at low
+  else (at low *. (low +. 1. -. x)) +. (at (low +. 1.) *. (x -. low))
+
+let sloped p kmh time slopes =
+  let pace = match p with Bicycle -> bicycle_pace kmh | _ -> foot_pace kmh in
+  let extra =
+    List.map (fun (m, slope) -> m *. (pace slope -. pace 0.)) slopes
+    |> List.fold_left ( +. ) 0.
+  in
+  (* Halves go up. *)
+  max (min time 1) (time + int_of_float (Float.round ((10. *. extra) +. 1e-6)))
+
+(* The heights of the vertices inside bridges, given the edges [(way, source, target,
+   length_dm)] of the bridges: as many linear equations, solved by elimination. *)
+let inside_bridges bridges ~on_ground ~ground =
+  let bridges = List.filter (fun (_, a, b, _) -> a <> b) bridges in
+  let at node =
+    List.concat_map
+      (fun (way, a, b, l) ->
+        let near = 10. /. float (max 1 l) in
+        (if a = node then [ (way, b, near) ] else [])
+        @ if b = node then [ (way, a, near) ] else [])
+      bridges
+  in
+  let nodes =
+    List.concat_map (fun (_, a, b, _) -> [ a; b ]) bridges
+    |> List.sort_uniq compare
+    |> List.filter (fun node ->
+        let ways = List.map (fun (way, _, _) -> way) (at node) in
+        (not (on_ground node))
+        || List.length (List.sort_uniq compare ways) < List.length ways)
+  in
+  let inside node = List.mem node nodes in
+  (* One bridge at a time. *)
+  let rec spread group =
+    let next =
+      List.concat_map (fun n -> List.map (fun (_, o, _) -> o) (at n)) group
+      |> List.filter inside |> List.append group |> List.sort_uniq compare
+    in
+    if List.length next = List.length group then group else spread next
+  in
+  let heights group =
+    let group = Array.of_list group in
+    let n = Array.length group in
+    let index node =
+      List.find_opt (fun i -> group.(i) = node) (List.init n Fun.id)
+    in
+    let m = Array.make_matrix n (n + 1) 0. in
+    let known = ref false in
+    Array.iteri
+      (fun i node ->
+        List.iter
+          (fun (_, other, near) ->
+            match index other with
+            | Some j ->
+                m.(i).(i) <- m.(i).(i) +. near;
+                m.(i).(j) <- m.(i).(j) -. near
+            | None ->
+                let h = ground other in
+                if not (Float.is_nan h) then begin
+                  known := true;
+                  m.(i).(i) <- m.(i).(i) +. near;
+                  m.(i).(n) <- m.(i).(n) +. (near *. h)
+                end)
+          (at node))
+      group;
+    if not !known then List.init n (fun i -> (group.(i), nan))
+    else begin
+      for k = 0 to n - 1 do
+        for i = 0 to n - 1 do
+          if i <> k then begin
+            let q = m.(i).(k) /. m.(k).(k) in
+            if q <> 0. then
+              for j = k to n do
+                m.(i).(j) <- m.(i).(j) -. (q *. m.(k).(j))
+              done
+          end
+        done
+      done;
+      List.init n (fun i -> (group.(i), m.(i).(n) /. m.(i).(i)))
+    end
+  in
+  let rec all done_ = function
+    | [] -> []
+    | node :: rest when List.mem node done_ -> all done_ rest
+    | node :: rest ->
+        let group = spread [ node ] in
+        heights group @ all (group @ done_) rest
+  in
+  all [] nodes
+
+let of_elements ?height ~nodes ~ways () =
   let node_tbl : (int, node) Hashtbl.t = Hashtbl.create 1024 in
   List.iter (fun (n : node) -> Hashtbl.replace node_tbl n.id n) nodes;
   let located id = Hashtbl.mem node_tbl id in
@@ -603,6 +846,16 @@ let of_elements ~nodes ~ways =
   (* Every end of every edge: vertex -> tags of the way, whether a light is near, whether
      one was just passed by those who arrive, and which end of which edge, filled by a first pass over the edges. *)
   let ends = Hashtbl.create 1024 in
+  (* The edges of bridges, and the vertices with another edge, by the same pass. *)
+  let bridges = ref [] and on_ground = Hashtbl.create 1024 in
+  let raised = Hashtbl.create 16 in
+  let height_at height id =
+    match Hashtbl.find_opt raised id with
+    | Some h -> h
+    | None ->
+        let lon, lat = coords id in
+        height ~lon ~lat
+  in
   let last_of a = Array.length a - 1 in
   (* A light holds the traffic back at the end [i] of the edge. *)
   let lit nodes i =
@@ -790,6 +1043,14 @@ let of_elements ~nodes ~ways =
         in
         let edge = (w.wid, k) in
         let times () =
+          let slopes =
+            match height with
+            | None -> []
+            | Some height ->
+                slopes ~height w.wtags shape ~length_dm
+                  ~from:(height_at height source)
+                  ~until:(height_at height target)
+          in
           Array.mapi
             (fun i p ->
               let fs, bs = speeds.(i) in
@@ -798,15 +1059,29 @@ let of_elements ~nodes ~ways =
               in
               let t forward = function
                 | Some s when ok ->
-                    Some
-                      (time_ds length_dm s
-                      + delay p w.wtags speeds nodes ~edge ~forward)
+                    let time =
+                      time_ds length_dm s
+                      + delay p w.wtags speeds nodes ~edge ~forward
+                    in
+                    if p = Car || height = None then Some time
+                    else
+                      List.map
+                        (fun (m, slope) ->
+                          (m, if forward then slope else -.slope))
+                        slopes
+                      |> sloped p s time |> Option.some
                 | _ -> None
               in
               (t true fs, t false bs))
             profiles
         in
         if first_pass then begin
+          if is_bridge w.wtags then
+            bridges := (w.wid, source, target, length_dm) :: !bridges
+          else
+            List.iter
+              (fun v -> Hashtbl.replace on_ground v ())
+              [ source; target ];
           let n = last_of nodes in
           let add i ~forward =
             Hashtbl.add ends nodes.(i)
@@ -825,6 +1100,14 @@ let of_elements ~nodes ~ways =
       (List.rev !order)
   in
   List.iter (each_edge ~first_pass:true) routable_ways;
+  Option.iter
+    (fun height ->
+      inside_bridges !bridges ~on_ground:(Hashtbl.mem on_ground)
+        ~ground:(fun id ->
+          let lon, lat = coords id in
+          height ~lon ~lat)
+      |> List.iter (fun (id, h) -> Hashtbl.replace raised id h))
+    height;
   List.iter (each_edge ~first_pass:false) routable_ways;
   let edges = List.rev !edges in
   let seen : (int, unit) Hashtbl.t = Hashtbl.create 1024 in
@@ -845,7 +1128,7 @@ let of_elements ~nodes ~ways =
 
 (* ---------- PBF ---------- *)
 
-let of_pbf path =
+let of_pbf ?height path =
   let nodes = ref [] and ways = ref [] in
   Osm_pbf.Reader.with_file path (fun r ->
       Osm_pbf.Reader.iter ~domains:1 r (fun (b : Osm_pbf.Block.t) ->
@@ -881,4 +1164,4 @@ let of_pbf path =
               { wid = Int64.to_int ws.ids.{i}; refs; wtags = tags_of ws.tags i }
               :: !ways
           done));
-  of_elements ~nodes:(List.rev !nodes) ~ways:(List.rev !ways)
+  of_elements ?height ~nodes:(List.rev !nodes) ~ways:(List.rev !ways) ()

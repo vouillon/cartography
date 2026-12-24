@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Distance and duration of a fixed set of real routes, for one or several routing packs.
 
-    python3 bench/routes.py luxembourg|paris PACK.routing... [--cch routing-rs/target/release/cch]
+    python3 bench/routes.py luxembourg|paris|canary|liechtenstein PACK.routing...
+        [--cch routing-rs/target/release/cch] [--dem FILE.dempack] [--dem-tool dem]
 
 Compares builds of the same extract (`osmq routing-pack`) before and after a change of the
-metrics; bench/m10-france.md, "Realistic times", has its results.
+metrics; bench/m10-france.md, "Realistic times" and "Slopes in the travel times", has its results. With --dem,
+also the climb and the descent of each route, computed from the pack as the panel of the
+route does (web/elevation_profile.ml), at zoom 12.
 """
-import argparse, math, struct, subprocess, tempfile
+import argparse, math, os, struct, subprocess, sys, tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../dem-rs"))
 
 CAR, BIKE, FOOT = 0, 1, 2
 NAMES = ["car", "bike", "foot"]
@@ -32,6 +37,32 @@ P = {  # lat, lon
     "Porte de Vincennes": (48.8470, 2.4140),
     "Porte d'Orleans": (48.8230, 2.3256),
     "Hotel de Ville": (48.8565, 2.3524),
+    "Pont de Bercy": (48.8383, 2.3745),
+    "Pont d'Iena": (48.8597, 2.2925),
+    "Sacre-Coeur": (48.8865, 2.3431),
+    "Remich": (49.5442, 6.3676),
+    "Schengen": (49.4716, 6.3659),
+    "Bourscheid": (49.9099, 6.0645),
+    "Michelau": (49.8996, 6.0903),
+    "Santa Brigida": (28.0357, -15.4975),
+    "Cruz de Tejeda": (28.0067, -15.5998),
+    "Teror": (28.0583, -15.5488),
+    "Artenara": (28.0203, -15.6469),
+    "La Goleta": (27.9636, -15.6004),
+    "Roque Nublo": (27.9708, -15.6126),
+    "Las Canteras, north": (28.1489, -15.4300),
+    "Las Canteras, south": (28.1322, -15.4440),
+    "Vaduz": (47.1393, 9.5228),
+    "Schaan": (47.1650, 9.5087),
+    "Planken": (47.1860, 9.5465),
+    "Gafadurahuette": (47.1861, 9.5685),
+    "Triesenberg": (47.1182, 9.5433),
+    "Steinort": (47.1135, 9.5495),
+    "Silum": (47.1311, 9.5549),
+    "Gaflei": (47.1420, 9.5445),
+    "Schloss Vaduz": (47.1395, 9.5245),
+    "Sareis": (47.1028, 9.6199),
+    "Pfaelzerhuette": (47.0711, 9.6134),
 }
 ROUTES = {
     "luxembourg": [
@@ -48,6 +79,13 @@ ROUTES = {
         (FOOT, "Luxembourg, Gare", "Luxembourg, Kirchberg"),
         (FOOT, "Luxembourg, Gare", "Luxembourg, Limpertsberg"),
         (FOOT, "Echternach", "Berdorf"),
+        (BIKE, "Remich", "Schengen"),
+        (BIKE, "Schengen", "Remich"),
+        (BIKE, "Michelau", "Bourscheid"),
+        (BIKE, "Bourscheid", "Michelau"),
+        (FOOT, "Remich", "Schengen"),
+        (FOOT, "Berdorf", "Echternach"),
+        (FOOT, "Michelau", "Bourscheid"),
     ],
     "paris": [
         (CAR, "Nation", "Etoile"),
@@ -65,6 +103,38 @@ ROUTES = {
         (FOOT, "Bastille", "Republique"),
         (FOOT, "Montparnasse", "Hotel de Ville"),
         (FOOT, "Gare du Nord", "Etoile"),
+        (BIKE, "Pont de Bercy", "Pont d'Iena"),
+        (FOOT, "Pont de Bercy", "Pont d'Iena"),
+        (BIKE, "Gare du Nord", "Sacre-Coeur"),
+        (FOOT, "Gare du Nord", "Sacre-Coeur"),
+    ],
+    "canary": [
+        (CAR, "Santa Brigida", "Cruz de Tejeda"),
+        (BIKE, "Santa Brigida", "Cruz de Tejeda"),
+        (BIKE, "Cruz de Tejeda", "Santa Brigida"),
+        (FOOT, "Santa Brigida", "Cruz de Tejeda"),
+        (FOOT, "Cruz de Tejeda", "Santa Brigida"),
+        (BIKE, "Teror", "Cruz de Tejeda"),
+        (FOOT, "Teror", "Cruz de Tejeda"),
+        (FOOT, "Cruz de Tejeda", "Artenara"),
+        (FOOT, "La Goleta", "Roque Nublo"),
+        (BIKE, "Las Canteras, north", "Las Canteras, south"),
+        (FOOT, "Las Canteras, north", "Las Canteras, south"),
+    ],
+    # With the times of the signposts in OpenStreetMap, but for the last one.
+    "liechtenstein": [
+        (FOOT, "Triesenberg", "Steinort"),  # 0:30
+        (FOOT, "Steinort", "Triesenberg"),  # 0:25
+        (FOOT, "Triesenberg", "Schloss Vaduz"),  # 1:10
+        (FOOT, "Triesenberg", "Vaduz"),  # 1:30
+        (FOOT, "Triesenberg", "Silum"),  # 2:15
+        (FOOT, "Triesenberg", "Gaflei"),  # 2:40
+        (FOOT, "Steinort", "Silum"),  # 2:00
+        (FOOT, "Steinort", "Gaflei"),  # 2:30
+        (FOOT, "Planken", "Gafadurahuette"),  # 1:50
+        (FOOT, "Planken", "Schaan"),  # 1:20
+        (FOOT, "Planken", "Vaduz"),  # 1:50
+        (FOOT, "Sareis", "Pfaelzerhuette"),  # 2:00, over the Augstenberg
     ],
 }
 
@@ -82,7 +152,7 @@ def origin(pack):
     raise SystemExit(f"{pack}: no frame")
 
 
-def routes(cch, pack, queries):
+def routes(cch, pack, queries, terrain):
     x0, y0 = origin(pack)
 
     def xy(name):
@@ -95,10 +165,98 @@ def routes(cch, pack, queries):
         for metric, a, b in queries:
             print(metric, xy(a), xy(b), 1000, file=f)
         f.flush()
-        out = subprocess.run([cch, "route", pack, f.name], check=True, capture_output=True, text=True)
+        out = subprocess.run([cch, "route", pack, f.name, "--polyline", "1"], check=True, capture_output=True, text=True)
     for line in out.stdout.splitlines():
-        code, cost, length = line.split()[2:5]
-        yield (float(length) / 1e4, float(cost) / 600) if code == "0" else None
+        if line.startswith("P"):
+            v = [float(s) for s in line.split()[1:]]
+            line_xy = [(x + x0, y + y0) for x, y in zip(v[::2], v[1::2]) if math.isfinite(x)]
+            yield route and route + (climb(terrain, line_xy) if terrain else ())
+        else:
+            code, cost, length = line.split()[2:5]
+            route = (float(length) / 1e4, float(cost) / 600) if code == "0" else None
+
+
+class Terrain:
+    """Heights at zoom 12, between the four samples around, as in web/relief.ml."""
+
+    def __init__(self, pack, tool):
+        from extract import Directory
+
+        self.file = open(pack, "rb")
+        self.directory = Directory(self.file)
+        self.filter = subprocess.Popen([tool, "--decode-stream"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.tiles = {}
+
+    def tile(self, x, y):
+        from dempack import tile_id
+        from extract import read
+
+        if (x, y) not in self.tiles:
+            d, key, ref = self.directory, tile_id(12, x, y), None
+            for first, end, at, count, _ in struct.iter_unpack("<IIII16s", d.prefix):
+                if first <= key < end:
+                    page = d.reader
+                    page.seek(d.leaves + 36 * at)
+                    for k, run, r, _, _ in struct.iter_unpack("<IIQI16s", page.read(36 * count)):
+                        if k <= key < k + run:
+                            ref = r
+            if ref is None:
+                tile = None
+            elif ref >> 63:
+                tile = [struct.unpack("<f", struct.pack("<I", ref & 0xFFFFFFFF))[0]] * (260 * 260)
+            else:
+                d.reader.seek(d.data + (ref & ((1 << 44) - 1)))
+                blob = d.reader.read(ref >> 44)
+                self.filter.stdin.write(struct.pack("<I", len(blob)) + blob)
+                self.filter.stdin.flush()
+                tile = struct.unpack("<67600f", read_all(self.filter.stdout, 270400))
+            self.tiles[x, y] = tile
+        return self.tiles[x, y]
+
+    def height(self, x, y):
+        world = 2 * math.pi * 6378137.0
+        fx, fy = (0.5 + x / world) * 4096, (0.5 - y / world) * 4096
+        t = self.tile(int(fx), int(fy))
+        if t is None:
+            return None
+        u, v = fx % 1 * 256 + 2, fy % 1 * 256 + 2
+        i, j = int(u), int(v)
+        u, v, k = u - i, v - j, j * 260 + i
+        return (1 - v) * ((1 - u) * t[k] + u * t[k + 1]) + v * ((1 - u) * t[k + 260] + u * t[k + 261])
+
+
+def read_all(f, n):
+    b = f.read(n)
+    if len(b) != n:
+        raise SystemExit("the decoder of the terrain stopped")
+    return b
+
+
+def climb(terrain, line):
+    """(up, down) in metres: a sample every 30 units of the map, changes of 3 m or more."""
+    total = sum(math.dist(a, b) for a, b in zip(line, line[1:]))
+    count = max(1, min(4000, math.ceil(total / 30)))
+    points, start, k = [], 0.0, 0
+    for a, b in zip(line, line[1:]):
+        d = math.dist(a, b)
+        while d and k < count and k * total / count - start <= d:
+            q = (k * total / count - start) / d
+            points.append((a[0] + q * (b[0] - a[0]), a[1] + q * (b[1] - a[1])))
+            k += 1
+        start += d
+    up = down = 0.0
+    anchor = None
+    for x, y in points + line[-1:]:
+        h = terrain.height(x, y)
+        if h is None:
+            continue
+        if anchor is None:
+            anchor = h
+        elif h - anchor >= 3:
+            up, anchor = up + h - anchor, h
+        elif anchor - h >= 3:
+            down, anchor = down + anchor - h, h
+    return up, down
 
 
 def main():
@@ -106,16 +264,23 @@ def main():
     p.add_argument("set", choices=ROUTES)
     p.add_argument("packs", nargs="+")
     p.add_argument("--cch", default="routing-rs/target/release/cch")
+    p.add_argument("--dem")
+    p.add_argument("--dem-tool", default="dem-rs/target/release/dem")
     a = p.parse_args()
     queries = ROUTES[a.set]
-    results = [list(routes(a.cch, pack, queries)) for pack in a.packs]
-    print("| | from | to |" + " km | min | km/h |" * len(a.packs))
-    print("|---|---|---|" + "---|---|---|" * len(a.packs))
+    terrain = Terrain(a.dem, a.dem_tool) if a.dem else None
+    results = [list(routes(a.cch, pack, queries, terrain)) for pack in a.packs]
+    print("| | from | to |" + (" km | up, down (m) | min | km/h |" if terrain else " km | min | km/h |") * len(a.packs))
+    print("|---|---|---|" + "---|" * (4 if terrain else 3) * len(a.packs))
     for i, (metric, start, end) in enumerate(queries):
-        cells = [
-            f" {r[i][0]:.1f} | {r[i][1]:.1f} | {r[i][0] / r[i][1] * 60:.1f} |" if r[i] else " none | | |"
-            for r in results
-        ]
+        cells = []
+        for r in results:
+            if r[i] is None:
+                cells.append(" none | | |" + " |" * bool(terrain))
+                continue
+            km, minutes, *up_down = r[i]
+            climbs = "".join(f" {up:.0f}, {down:.0f} |" for up, down in [up_down][: len(up_down)])
+            cells.append(f" {km:.1f} |{climbs} {minutes:.1f} | {km / minutes * 60:.1f} |")
         print(f"| {NAMES[metric]} | {start} | {end} |" + "".join(cells))
 
 

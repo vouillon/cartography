@@ -12,4 +12,5 @@
   engine_kernels
   osm_base
   spatial
-  map_format))
+  map_format
+  unix))

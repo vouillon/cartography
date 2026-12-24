@@ -87,6 +87,11 @@ val find : tags -> string -> string option
     {!way_keys} or {!node_keys}, holding the smallest value of the key, if any.
     The profiles above are the same functions over lists of tags. *)
 
+type slope =
+  | Ground
+  | Bridge  (** Or a tunnel ([bridge], [tunnel]). *)
+  | Level  (** A ferry. *)
+
 type way = {
   car : speeds;
   bicycle : speeds;
@@ -102,6 +107,7 @@ type way = {
   flow : int;
       (** The directions of the traffic: 1 forward only, 2 backward only, 3
           both; that of the cars, or of the bicycles where there are none. *)
+  slope : slope;  (** How its heights are found ({!Slope}). *)
 }
 
 val way_keys : string array

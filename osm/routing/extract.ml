@@ -28,6 +28,10 @@ let in_memory ~path:_ def q = Q.to_table ~def q
 (* ---- Profiles as aggregates over the tags of an element ---- *)
 
 let dir_name = function Profile.Forward -> "fwd" | Profile.Backward -> "bwd"
+let time_name (p : Profile.t) d = p.name ^ "_" ^ dir_name d ^ "_ds"
+let speed_name (p : Profile.t) d = p.name ^ "_" ^ dir_name d ^ "_kmh"
+
+module Int_tbl = Hashtbl.Make (Int)
 
 module Way_speeds = struct
   let def = Table.define "way_speeds"
@@ -41,6 +45,7 @@ module Way_speeds = struct
   let foot = mk_cols Profile.foot
   let traffic = Table.int def "traffic"
   let flow = Table.int def "flow"
+  let slope = Table.int def "slope"
 end
 
 module Node_flags = struct
@@ -163,7 +168,8 @@ let way_speeds =
       set Way_speeds.bicycle w.bicycle;
       set Way_speeds.foot w.foot;
       Record.set_int out Way_speeds.traffic w.traffic;
-      Record.set_int out Way_speeds.flow w.flow)
+      Record.set_int out Way_speeds.flow w.flow;
+      Record.set_int out Way_speeds.slope (Slope.kind_code w.slope))
 
 let node_flags =
   let read = slot_reader Profile.node_keys in
@@ -721,9 +727,170 @@ let vertices_of_raw raw_edges =
               E.Any (col "approaches");
             ]))
 
+(* ---- Slopes ---- *)
+
+type heights = unit -> lon:int -> lat:int -> float
+
+(* The heights of the vertices inside bridges and tunnels: only these edges are held in
+   memory. *)
+let bridge_heights ~(heights : heights) ~ways raw_edges =
+  let edges condition =
+    raw_edges
+    |> Q.join
+         ~on:[ (Raw_edges.way, Ways.way) ]
+         (Q.scan ways |> Q.filter condition |> Q.select [ Ways.way ])
+  in
+  let bridge = Slope.kind_code Profile.Bridge in
+  let bridges = ref [] in
+  let places = Int_tbl.create 64 in
+  edges E.(Ways.slope = int bridge)
+  |> Q.select
+       [
+         Raw_edges.way;
+         Raw_edges.source_node;
+         Raw_edges.target_node;
+         Raw_edges.src_lon;
+         Raw_edges.src_lat;
+         Raw_edges.dst_lon;
+         Raw_edges.dst_lat;
+         Raw_edges.length_dm;
+       ]
+  |> Q.iter_rows (fun r ->
+      let get c = Row.get r c in
+      let source = get Raw_edges.source_node
+      and target = get Raw_edges.target_node in
+      Int_tbl.replace places source
+        (get Raw_edges.src_lon, get Raw_edges.src_lat);
+      Int_tbl.replace places target
+        (get Raw_edges.dst_lon, get Raw_edges.dst_lat);
+      bridges :=
+        {
+          Slope.way = get Raw_edges.way;
+          source;
+          target;
+          length_dm = get Raw_edges.length_dm;
+        }
+        :: !bridges);
+  let on_ground = Int_tbl.create 64 in
+  if not (List.is_empty !bridges) then
+    edges E.(Ways.slope <> int bridge)
+    |> Q.select [ Raw_edges.source_node; Raw_edges.target_node ]
+    |> Q.iter_rows (fun r ->
+        let see node =
+          if Int_tbl.mem places node then Int_tbl.replace on_ground node ()
+        in
+        see (Row.get r Raw_edges.source_node);
+        see (Row.get r Raw_edges.target_node));
+  let height = heights () in
+  let inside = Int_tbl.create 64 in
+  Slope.between_ends !bridges ~on_ground:(Int_tbl.mem on_ground)
+    ~ground:(fun node ->
+      let lon, lat = Int_tbl.find places node in
+      height ~lon ~lat)
+  |> List.iter (fun (node, h) -> Int_tbl.replace inside node h);
+  inside
+
+module Sloped = struct
+  let def = Table.define "sloped"
+  let time = List.map (fun (p, d) -> ((p, d), Table.int def (time_name p d)))
+
+  let times =
+    time
+      [
+        (Profile.bicycle, Profile.Forward);
+        (Profile.bicycle, Profile.Backward);
+        (Profile.foot, Profile.Forward);
+        (Profile.foot, Profile.Backward);
+      ]
+end
+
+(* Replaces the times of the edges by bicycle and on foot. The edges come in the order of
+   their sources, so that neighbours read the same tiles. *)
+let with_slopes ~(heights : heights) ~inside q =
+  let int name = col ~ty:Type.int name in
+  let source_node = int "source_node" and target_node = int "target_node" in
+  let length_dm = int "length_dm" and way_slope = int "way_slope" in
+  let lons = col ~ty:Type.(list int) "lons"
+  and lats = col ~ty:Type.(list int) "lats" in
+  let columns =
+    List.map
+      (fun (((p : Profile.t), d), out) ->
+        let pace =
+          if String.equal p.name Profile.foot.name then Slope.foot_pace
+          else Slope.bicycle_pace
+        in
+        let backward =
+          match d with Profile.Forward -> false | Profile.Backward -> true
+        in
+        (pace, backward, int (time_name p d), int (speed_name p d), out))
+      Sloped.times
+  in
+  q
+  |> Q.flat_map_batch "slopes" Sloped.def
+       (Exprs.of_list
+          ([
+             E.Any source_node;
+             E.Any target_node;
+             E.Any length_dm;
+             E.Any way_slope;
+             E.Any lons;
+             E.Any lats;
+           ]
+          @ List.concat_map
+              (fun (_, _, time, speed, _) -> [ E.Any time; E.Any speed ])
+              columns))
+       (fun b out ->
+         let ints c = Slice.Int.of_slice (Batch.column b c) in
+         let sources = ints source_node
+         and targets = ints target_node
+         and lengths = ints length_dm
+         and kinds = ints way_slope in
+         let lons = Batch.column b lons and lats = Batch.column b lats in
+         let columns =
+           List.map
+             (fun (pace, backward, time, speed, out) ->
+               (pace, backward, ints time, ints speed, out))
+             columns
+         in
+         let height = heights () in
+         fun row ->
+           let o = Rows.record out in
+           let open_ =
+             List.exists
+               (fun (_, _, time, _, _) -> not (Slice.Int.is_null time row))
+               columns
+           in
+           if open_ then begin
+             let lons = Slice.get_int_array lons row
+             and lats = Slice.get_int_array lats row in
+             let vertex node i =
+               match Int_tbl.find_opt inside node with
+               | Some h -> h
+               | None -> height ~lon:lons.(i) ~lat:lats.(i)
+             in
+             let pieces =
+               Slope.pieces ~height
+                 (Slope.kind_of_code (Slice.Int.get kinds row))
+                 ~length_dm:(Slice.Int.get lengths row)
+                 ~lons ~lats
+                 ~source:(vertex (Slice.Int.get sources row) 0)
+                 ~target:
+                   (vertex (Slice.Int.get targets row) (Array.length lons - 1))
+             in
+             List.iter
+               (fun (pace, backward, time, speed, out) ->
+                 if not (Slice.Int.is_null time row) then
+                   Record.set_int o out
+                     (Slope.time_ds pace ~backward
+                        ~speed_kmh:(Slice.Int.get speed row)
+                        ~time:(Slice.Int.get time row) pieces))
+               columns
+           end;
+           Rows.commit out)
+
 (* ---- Edges ---- *)
 
-let edges_of_raw ~ways ~vertices raw_edges =
+let edges_of_raw ?heights ~ways ~vertices raw_edges =
   let v_map =
     Q.scan vertices
     |> Q.select
@@ -788,8 +955,7 @@ let edges_of_raw ~ways ~vertices raw_edges =
         (fun length speed delay ->
           Profile.time_ds ~length_dm:length ~speed_kmh:speed + delay)
     in
-    E.(if_ blocked ~then_:(null Type.int) ~else_:time)
-    |> as_ (p.name ^ "_" ^ dir_name d ^ "_ds")
+    E.(if_ blocked ~then_:(null Type.int) ~else_:time) |> as_ (time_name p d)
   in
   let add_profile_blocked q =
     List.fold_left
@@ -804,13 +970,55 @@ let edges_of_raw ~ways ~vertices raw_edges =
       q
       (List.mapi (fun i p -> (i, p)) Profile.all)
   in
+  let columns ~time =
+    [
+      E.Any (col "source");
+      E.Any (col "target");
+      E.Any (col "way");
+      E.Any (col "piece");
+      E.Any (col "source_node");
+      E.Any (col "target_node");
+      E.Any (col "length_dm");
+    ]
+    @ List.concat_map
+        (fun p -> both_directions (fun d -> E.Any (time p d)))
+        Profile.all
+    @ [ E.Any (col "lons"); E.Any (col "lats") ]
+  in
+  let slopes q =
+    match heights with
+    | None -> q
+    | Some heights ->
+        let inside = bridge_heights ~heights ~ways raw_edges in
+        with_slopes ~heights ~inside q
+        |> Q.select
+             (Exprs.of_list
+                (columns ~time:(fun p d ->
+                     match
+                       List.find_opt
+                         (fun ((p', d'), _) ->
+                           String.equal (time_name p' d') (time_name p d))
+                         Sloped.times
+                     with
+                     | Some (_, c) -> c
+                     | None -> col ~ty:Type.int (time_name p d))))
+  in
+  (* What the slopes need, kept through the sort. *)
+  let for_slopes =
+    if Option.is_none heights then []
+    else
+      E.Any (Ways.slope |> as_ "way_slope")
+      :: List.map
+           (fun ((p, d), _) -> E.Any (Ways.speed p d |> as_ (speed_name p d)))
+           Sloped.times
+  in
   raw_edges
   |> Q.join
        ~on:[ (Raw_edges.way, Ways.way) ]
        (Q.scan ways
        |> Q.select
             (Exprs.of_list
-               (E.Any Ways.way
+               (E.Any Ways.way :: E.Any Ways.slope
                :: List.concat_map
                     (fun p -> both_directions (fun d -> E.Any (Ways.speed p d)))
                     Profile.all)))
@@ -839,13 +1047,15 @@ let edges_of_raw ~ways ~vertices raw_edges =
           @ List.concat_map
               (fun p -> both_directions (fun d -> E.Any (travel_time_raw p d)))
               Profile.all
-          @ [ E.Any Raw_edges.lons; E.Any Raw_edges.lats ]))
+          @ [ E.Any Raw_edges.lons; E.Any Raw_edges.lats ]
+          @ for_slopes))
   |> Q.order_by [ col "source"; Raw_edges.way; Raw_edges.piece ]
+  |> slopes
 
 let vertices ~ways ~points = vertices_of_raw (raw_edges_of_points ~ways ~points)
 
-let edges ~ways ~points ~vertices =
-  edges_of_raw ~ways ~vertices (raw_edges_of_points ~ways ~points)
+let edges ?heights ~ways ~points ~vertices () =
+  edges_of_raw ?heights ~ways ~vertices (raw_edges_of_points ~ways ~points)
 
 (* ---- All of it ---- *)
 
@@ -856,7 +1066,7 @@ type result = {
   edges : Table.t;
 }
 
-let run ?(stage = fun _ f -> f ()) (store : store) base =
+let run ?(stage = fun _ f -> f ()) ?heights (store : store) base =
   let ways =
     stage "ways" (fun () -> store ~path:Ways.path Ways.def (ways base))
   in
@@ -870,14 +1080,15 @@ let run ?(stage = fun _ f -> f ()) (store : store) base =
   in
   let edges =
     stage "edges" (fun () ->
-        store ~path:Edges.path Edges.def (edges ~ways ~points ~vertices))
+        store ~path:Edges.path Edges.def
+          (edges ?heights ~ways ~points ~vertices ()))
   in
   { ways; points; vertices; edges }
 
 type compact_result = { ways : Table.t; vertices : Table.t; edges : Table.t }
 
-let run_compact ?(stage = fun _ f -> f ()) ?(drop = ignore) (store : store) base
-    =
+let run_compact ?(stage = fun _ f -> f ()) ?(drop = ignore) ?heights
+    (store : store) base =
   let ways =
     stage "ways" (fun () -> store ~path:Ways.path Ways.def (ways base))
   in
@@ -898,6 +1109,6 @@ let run_compact ?(stage = fun _ f -> f ()) ?(drop = ignore) (store : store) base
       let edges =
         stage "edges" (fun () ->
             store ~path:Edges.path Edges.def
-              (edges_of_raw ~ways ~vertices (Q.scan raw_edges)))
+              (edges_of_raw ?heights ~ways ~vertices (Q.scan raw_edges)))
       in
       { ways; vertices; edges })

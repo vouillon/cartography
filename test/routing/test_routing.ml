@@ -164,11 +164,12 @@ let base_of_elements ~(nodes : Ref.node list) ~(ways : Ref.way list) :
 let extract_tables ~nodes ~ways =
   Extract.run Extract.in_memory (base_of_elements ~nodes ~ways)
 
-let extract_elements ~nodes ~ways =
+let extract_elements ?height ~nodes ~ways () =
+  let heights = Option.map (fun h () -> h) height in
   let base = base_of_elements ~nodes ~ways in
-  let r = Extract.run Extract.in_memory base in
+  let r = Extract.run ?heights Extract.in_memory base in
   let g = of_tables ~vertices:r.vertices ~edges:r.edges in
-  let rc = Extract.run_compact Extract.in_memory base in
+  let rc = Extract.run_compact ?heights Extract.in_memory base in
   let gc = of_tables ~vertices:rc.vertices ~edges:rc.edges in
   (match compare_graphs ~name:"run_compact vs run" g gc with
   | Ok () -> ()
@@ -389,7 +390,7 @@ let cases =
 
 let case_test (name, nodes, ways, (nv, ne)) =
   QCheck.Test.make ~name:("case: " ^ name) ~count:1 QCheck.unit (fun () ->
-      let reference = Ref.of_elements ~nodes ~ways in
+      let reference = Ref.of_elements ~nodes ~ways () in
       let expected = of_reference reference in
       let r = extract_tables ~nodes ~ways in
       let actual = of_tables ~vertices:r.vertices ~edges:r.edges in
@@ -412,7 +413,7 @@ let case_test (name, nodes, ways, (nv, ne)) =
 (* Hand-checked details of some cases. *)
 let detail_tests () =
   let check name cond = if not cond then failwith name in
-  let edges nodes ways = (extract_elements ~nodes ~ways).edges in
+  let edges nodes ways = (extract_elements ~nodes ~ways ()).edges in
   let times ((_, _, _, _, t, _) : edge) = t in
   (* Shape coordinates on the 0.1 grid; 0, not -0, which the cell pack (format 6)
      would give back as 0. *)
@@ -478,7 +479,7 @@ let delay_tests () =
           List.concat_map
             (fun (f, b) -> List.map (Option.value ~default:0) [ f; b ])
             times ))
-      (extract_elements ~nodes ~ways).edges
+      (extract_elements ~nodes ~ways ()).edges
   in
   let plain = List.map (fun (n : Ref.node) -> { n with tags = [] }) in
   let check name nodes ways expected =
@@ -643,7 +644,7 @@ let delay_tests () =
           match d with
           | (None | Some 0), (None | Some 0) -> None
           | _ -> Some ((w, s, t), d))
-        (extract_elements ~nodes ~ways).edges
+        (extract_elements ~nodes ~ways ()).edges
     in
     if delays 2 5 <> expected || delays 1 18 <> expected then
       failwith (name ^ ": unexpected delays to cross")
@@ -959,6 +960,8 @@ let way_vocabulary =
     ("bicycle_road", [ "yes"; "no" ]);
     ("cyclestreet", [ "yes" ]);
     ("bicycle", [ "yes"; "dismount"; "official" ]);
+    ("bridge", [ "yes"; "yes"; "viaduct"; "no"; "boardwalk" ]);
+    ("tunnel", [ "yes"; "building_passage" ]);
   ]
 
 let node_vocabulary =
@@ -1058,7 +1061,7 @@ let random_test =
                       (List.map (fun (k, v) -> k ^ "=" ^ v) w.wtags)))
                ways)))
     (fun (nodes, ways) ->
-      let reference = Ref.of_elements ~nodes ~ways in
+      let reference = Ref.of_elements ~nodes ~ways () in
       let r = extract_tables ~nodes ~ways in
       match
         compare_graphs ~name:"random" (of_reference reference)
@@ -1078,6 +1081,26 @@ let random_test =
               with
               | Ok _ -> true
               | Error msg -> QCheck.Test.fail_report msg)))
+
+(* Hills, bumps and a place without heights. *)
+let hills ~lon ~lat =
+  let x = float (lon - 74_200_000) /. 1e4
+  and y = float (lat - 437_300_000) /. 1e4 in
+  if x > 1.9 && y > 1.9 then nan
+  else (90. *. sin (x *. 2.)) +. (60. *. cos (y *. 5.)) +. (4. *. sin (x *. 40.))
+
+let slopes_random_test =
+  QCheck.Test.make ~name:"random graphs with slopes: extraction = reference"
+    ~count:400 (QCheck.make gen_elements) (fun (nodes, ways) ->
+      let expected =
+        of_reference (Ref.of_elements ~height:hills ~nodes ~ways ())
+      in
+      match
+        compare_graphs ~name:"random with slopes" expected
+          (extract_elements ~height:hills ~nodes ~ways ())
+      with
+      | Error msg -> QCheck.Test.fail_report msg
+      | Ok () -> true)
 
 (* ---- Profiles: two implementations of the same rules ---- *)
 
@@ -1143,6 +1166,312 @@ let maxspeed_test =
        ~print:(fun s -> Printf.sprintf "%S" s))
     (fun s -> Profile.parse_maxspeed s = Ref.parse_maxspeed s)
 
+(* ---- Slopes ---- *)
+
+let expect name ok = if not ok then failwith (name ^ ": unexpected")
+let near ?(within = 1e-6) a b = Float.abs (a -. b) <= within
+
+let slope_model_tests () =
+  let steps = List.init 81 (fun i -> float (i - 40) /. 100.) in
+  let kmh pace speed_kmh slope = 3.6 /. pace ~speed_kmh slope in
+  let foot = kmh Slope.foot_pace and bicycle = kmh Slope.bicycle_pace in
+  let speeds = List.init 18 (fun i -> i + 1) in
+  List.iter
+    (fun v ->
+      expect "flat by bicycle" (near (bicycle v 0.) (float v));
+      if v <= 5 then expect "flat on foot" (near (foot v 0.) (float v));
+      List.iter
+        (fun s ->
+          let b = bicycle v s in
+          expect "by bicycle: pushed at least, 27 km/h at most"
+            (b
+             >= Float.min (float v)
+                  (Float.min (float v) 4. /. Slope.foot_factor s)
+                -. 1e-9
+            && b <= 27.0001);
+          if s >= 0. then begin
+            expect "no faster up" (b <= float v +. 1e-9);
+            expect "slower as it is steeper"
+              (bicycle v (s +. 0.01) <= b +. 1e-9 || s > 0.39)
+          end
+          else
+            expect "no more than half faster down"
+              (b <= (1.5 *. float v) +. 1e-9);
+          (* The slopes only make slow walkers slower. *)
+          if v < 5 then expect "steep path" (foot v s <= float v +. 1e-9))
+        steps)
+    speeds;
+  let about name x y = expect name (near ~within:(0.02 *. y) x y) in
+  (* The values of the comments, and of web/README.md. *)
+  about "10% up on foot" (Slope.foot_factor 0.1) 1.40;
+  about "20% up on foot" (Slope.foot_factor 0.2) 2.27;
+  about "30% up on foot" (Slope.foot_factor 0.3) 3.42;
+  about "5% down on foot" (Slope.foot_factor (-0.05)) 0.93;
+  about "5% up by bicycle" (bicycle 18 0.05) 11.2;
+  about "10% up by bicycle" (bicycle 18 0.1) 6.3;
+  about "5% down by bicycle" (bicycle 18 (-0.05)) 27.;
+  about "10% down on a track" (bicycle 10 (-0.1)) 11.7;
+  (* Times: what they add, and their bounds. *)
+  let time pieces ?(backward = false) time =
+    Slope.time_ds Slope.foot_pace ~backward ~speed_kmh:5 ~time pieces
+  in
+  let climb = [ { Slope.metres = 100.; slope = 0.1 } ] in
+  expect "flat: as given" (time [] 720 = 720 && time [] 0 = 0);
+  expect "delays stay" (time climb 770 - time climb 720 = 50);
+  expect "up is longer" (time climb 720 > time ~backward:true climb 720);
+  expect "never zero" (time [ { Slope.metres = 0.2; slope = -0.05 } ] 1 = 1)
+
+(* East along the equator: [metres] to 1e-7 degree. *)
+let east metres = Float.to_int (Float.round (metres /. 0.0111194926645))
+let metres lon = float lon *. 0.0111194926645
+
+let slope_pieces ?(slope = Profile.Ground) profile xs =
+  let height ~lon ~lat:_ = profile (metres lon) in
+  let lons = Array.map east xs in
+  let last = Array.length xs - 1 in
+  Slope.pieces ~height slope
+    ~length_dm:(Float.to_int (Float.round (10. *. (xs.(last) -. xs.(0)))))
+    ~lons
+    ~lats:(Array.map (fun _ -> 0) xs)
+    ~source:(profile xs.(0))
+    ~target:(profile xs.(last))
+
+let climbs pieces =
+  List.fold_left
+    (fun (up, down) (p : Slope.piece) ->
+      let d = p.metres *. p.slope in
+      if d > 0. then (up +. d, down) else (up, down -. d))
+    (0., 0.) pieces
+
+let slope_piece_tests () =
+  let check name ?(within = 0.1) pieces ~up ~down ~length =
+    let u, d = climbs pieces in
+    let l =
+      List.fold_left (fun l (p : Slope.piece) -> l +. p.metres) 0. pieces
+    in
+    if
+      not
+        (near ~within u up && near ~within d down && near ~within:0.11 l length)
+    then failwith (Printf.sprintf "%s: up %.2f, down %.2f, %.1f m" name u d l)
+  in
+  let line = [| 0.; 300.; 1000. |] in
+  let constant = slope_pieces (fun x -> 0.08 *. x) line in
+  check "constant slope" constant ~up:80. ~down:0. ~length:1000.;
+  expect "constant slope: everywhere"
+    (List.for_all
+       (fun (p : Slope.piece) -> near ~within:1e-3 p.slope 0.08)
+       constant);
+  (* Bumps of 1.5 m every 100 m: flat but at the ends. A hill in the middle of a straight
+     line is seen, without a node there. The average cuts its top, by 0.8 [along_m] times
+     the slope: 10 m of the 40 at 20%, 4 of the 80 at 8%. *)
+  let bumps x = 1.5 *. sin (x /. 100. *. 6.28) in
+  check "bumps" ~within:0.5 (slope_pieces bumps line) ~up:0. ~down:0.
+    ~length:1000.;
+  let hill x = bumps x +. Float.max 0. (40. -. (Float.abs (x -. 500.) /. 5.)) in
+  check "hill" ~within:1.
+    (slope_pieces hill [| 0.; 1000. |])
+    ~up:30.4 ~down:30.4 ~length:1000.;
+  let long x = Float.max 0. (80. -. (0.08 *. Float.abs (x -. 1500.))) in
+  check "long hill" ~within:0.5
+    (slope_pieces long [| 0.; 3000. |])
+    ~up:76.2 ~down:76.2 ~length:3000.;
+  (* Two edges have the climbs of both; the same edge the other way, the opposite ones. *)
+  let valley x = 0.0004 *. (x -. 500.) *. (x -. 500.) in
+  check "valley" ~within:2. (slope_pieces valley line) ~up:100. ~down:100.
+    ~length:1000.;
+  check "bridge over the valley"
+    (slope_pieces ~slope:Bridge valley line)
+    ~up:0. ~down:0. ~length:1000.;
+  check "tunnel under the hill, 2 m up"
+    (slope_pieces ~slope:Bridge (fun x -> hill x +. (0.002 *. x)) line)
+    ~up:2. ~down:0. ~length:1000.;
+  expect "ferry" (slope_pieces ~slope:Level valley line = []);
+  expect "no length" (slope_pieces valley [| 5.; 5. |] = []);
+  (* Unknown: flat there, the rest as it is. *)
+  check "no heights"
+    (slope_pieces (fun _ -> nan) line)
+    ~up:0. ~down:0. ~length:1000.;
+  check "no heights from 400 m on"
+    (slope_pieces (fun x -> if x > 405. then nan else 0.1 *. x) line)
+    ~up:40. ~down:0. ~length:1000.;
+  check "a cliff"
+    (slope_pieces (fun x -> 5. *. x) [| 0.; 10. |])
+    ~up:4. ~down:0. ~length:10.
+
+let bridge_tests () =
+  let bridge way source target length_dm =
+    { Slope.way; source; target; length_dm }
+  in
+  let heights ?(on_ground = []) bridges ground =
+    Slope.between_ends bridges
+      ~on_ground:(fun n -> List.mem n on_ground)
+      ~ground:(fun n -> List.assoc n ground)
+  in
+  let check name expected actual =
+    expect name
+      (List.length expected = List.length actual
+      && List.for_all2
+           (fun (n, h) (n', h') -> n = n' && near h h')
+           expected actual)
+  in
+  let valley = [ (1, 100.); (2, 20.); (3, 10.); (4, 110.) ] in
+  (* One way in three edges, with stairs to the ground in the middle (2). *)
+  check "a bridge in pieces"
+    [ (2, 105.); (3, 107.5) ]
+    (heights ~on_ground:[ 1; 2; 4 ]
+       [ bridge 7 1 2 1000; bridge 7 2 3 500; bridge 7 3 4 500 ]
+       valley);
+  (* Two bridges after each other: on the ground between them, or not. *)
+  let two = [ bridge 7 1 2 1000; bridge 8 2 4 1000 ] in
+  check "two bridges" [] (heights ~on_ground:[ 1; 2; 4 ] two valley);
+  check "a bridge of two ways"
+    [ (2, 105.) ]
+    (heights ~on_ground:[ 1; 4 ] two valley);
+  (* A loop, and a bridge with no end on the ground. *)
+  check "loop" [] (heights ~on_ground:[ 1 ] [ bridge 7 1 1 1000 ] valley);
+  match heights two (List.map (fun (n, _) -> (n, nan)) valley) with
+  | [ (1, a); (2, b); (4, c) ] ->
+      expect "no end" (Float.is_nan a && Float.is_nan b && Float.is_nan c)
+  | _ -> failwith "no end: unexpected"
+
+(* A tile of zoom 12 and its samples as places. *)
+let place x y =
+  let q = 4096. *. 256. in
+  let lon = (x /. q *. 360.) -. 180.
+  and lat =
+    Float.atan (Float.sinh (Float.pi *. (1. -. (2. *. y /. q))))
+    *. 180. /. Float.pi
+  in
+  ( Float.to_int (Float.round (lon *. 1e7)),
+    Float.to_int (Float.round (lat *. 1e7)) )
+
+let dem_tests () =
+  (* Of a height by sample of zoom 12, over the whole world. *)
+  let terrain ?(missing = fun _ _ _ -> false) f =
+    Dem.of_tiles (fun ~z ~x ~y ->
+        if missing z x y then None
+        else
+          let scale = 1 lsl (12 - z) in
+          Some
+            (fun i j ->
+              f
+                (float (((x * 256) + i) * scale))
+                (float (((y * 256) + j) * scale))))
+  in
+  let x0 = 2117. *. 256. and y0 = 1400. *. 256. in
+  let at t x y =
+    let lon, lat = place x y in
+    Dem.reader t ~lon ~lat
+  in
+  let below_12 z _ _ = z < 12 in
+  let same ?within name a b =
+    if not (near ?within a b) then
+      failwith (Printf.sprintf "%s: %f, expected %f" name a b)
+  in
+  (* The average keeps a slope as it is, across the edges of the tiles too. *)
+  let slope x y = 500. +. ((x -. x0) *. 2.) -. (y -. y0) in
+  let t = terrain ~missing:below_12 slope in
+  List.iter
+    (fun (x, y) ->
+      same ~within:0.01 "slope"
+        (at t (x0 +. x) (y0 +. y))
+        (slope (x0 +. x) (y0 +. y)))
+    [ (0., 0.); (0.5, 100.25); (255.9, 255.9); (256., 256.); (256.1, 3.) ];
+  (* Coarser tiles where there is none at 12. *)
+  same ~within:0.01 "from zoom 9"
+    (at (terrain ~missing:(fun z _ _ -> z > 9) slope) (x0 +. 77.) (y0 +. 13.))
+    (slope (x0 +. 77.) (y0 +. 13.));
+  (* A single sample is spread, equally on both sides of an edge. *)
+  let peak =
+    terrain ~missing:below_12 (fun x y ->
+        if x = x0 && y = y0 +. 9. then 100. else 0.)
+  in
+  let h d = at peak (x0 +. d) (y0 +. 9.) in
+  expect "peak" (h 0. > h 1. && h 1. > h 2. && h 0. < 20.);
+  same ~within:0.001 "peak: both sides" (h (-1.)) (h 1.);
+  (* Noise of 3 m from a sample to the next. *)
+  let noise x y =
+    let k = Hashtbl.hash (x, y) land 1023 in
+    float k /. 512. *. 3.
+  in
+  let noisy = terrain ~missing:below_12 noise in
+  for i = 0 to 100 do
+    same ~within:1.5 "noise" (at noisy (x0 +. float i) (y0 +. 50.)) 3.
+  done;
+  (* No tile: unknown there; its neighbours do without. *)
+  let holed =
+    terrain ~missing:(fun z x _ -> z < 12 || x = 2118) (fun _ _ -> 7.)
+  in
+  expect "missing tile" (Float.is_nan (at holed (x0 +. 300.) y0));
+  same "beside a missing tile" (at holed (x0 +. 255.) y0) 7.;
+  (* The world's edges. *)
+  let world = terrain (fun _ _ -> 7.) in
+  same "antimeridian" (Dem.reader world ~lon:(-1_800_000_000) ~lat:0) 7.;
+  same "antimeridian, east" (Dem.reader world ~lon:1_800_000_000 ~lat:0) 7.;
+  expect "pole" (Float.is_nan (Dem.reader world ~lon:0 ~lat:899_000_000));
+  (* The same heights in any order, once tiles have been forgotten and read again. *)
+  let first = at noisy x0 y0 in
+  for i = 1 to 200 do
+    ignore (at noisy (x0 +. float (i * 256)) y0 : float)
+  done;
+  expect "same again" (at noisy x0 y0 = first)
+
+(* A pack whose tiles are all flat, which needs no decoder. *)
+let dem_pack_tests () =
+  let file = Filename.temp_file "flat" ".dempack" in
+  Fun.protect ~finally:(fun () -> Sys.remove file) @@ fun () ->
+  let b = Buffer.create 256 in
+  let u8 = Buffer.add_uint8 b and u16 = Buffer.add_uint16_le b in
+  let u32 v = Buffer.add_int32_le b (Int32.of_int v)
+  and u64 v = Buffer.add_int64_le b (Int64.of_int v) in
+  (* The tiles of zoom 1 are 1 to 4: north-west, south-west, south-east, north-east. *)
+  Buffer.add_string b "DEMPACK2";
+  u8 1;
+  u8 1;
+  u16 256;
+  u8 2;
+  u8 0;
+  u16 1024;
+  u32 1;
+  u32 2;
+  u64 96;
+  u64 (96 + 72);
+  u64 0;
+  u32 3;
+  u32 0;
+  u64 0;
+  u32 1;
+  u32 5;
+  u32 0;
+  u32 2;
+  Buffer.add_string b (String.make 16 'k');
+  let run id count height =
+    u32 id;
+    u32 count;
+    Buffer.add_int64_le b
+      (Int64.logor Int64.min_int
+         (Int64.logand 0xFFFF_FFFFL
+            (Int64.of_int32 (Int32.bits_of_float height))));
+    u32 0;
+    Buffer.add_string b (String.make 16 '\000')
+  in
+  run 1 1 120.;
+  run 3 2 (-3.5);
+  Out_channel.with_open_bin file (fun oc -> Buffer.output_buffer oc b);
+  let dem = Dem.open_packs ~tool:"/nonexistent" [ file ] in
+  let height lon lat =
+    Dem.reader dem ~lon:(lon * 10_000_000) ~lat:(lat * 10_000_000)
+  in
+  expect "north-west" (near (height (-90) 45) 120.);
+  expect "south-west: no tile" (Float.is_nan (height (-90) (-45)));
+  expect "south-east" (near (height 90 (-45)) (-3.5));
+  expect "north-east" (near (height 90 45) (-3.5));
+  Dem.close dem;
+  Out_channel.with_open_bin file (fun oc -> output_string oc "DEMPACK1");
+  match Dem.open_packs [ file ] with
+  | _ -> failwith "a bad pack accepted"
+  | exception Failure _ -> ()
+
 (* ---- The data files ---- *)
 
 let rec remove path =
@@ -1153,7 +1482,37 @@ let rec remove path =
   | _ -> Sys.remove path
   | exception Unix.Unix_error _ -> ()
 
-let check_file file =
+(* With the heights of terrain packs: both extractions, on 1 and 4 domains. *)
+let check_slopes ~name ~packs db file =
+  if packs <> [] then begin
+    let dem = Dem.open_packs packs in
+    Fun.protect ~finally:(fun () ->
+        Dem.close dem;
+        Engine.Config.set_domains 1)
+    @@ fun () ->
+    let heights () = Dem.reader dem in
+    let base = Extract.base_of_db db in
+    let expected = of_reference (Ref.of_pbf ~height:(heights ()) file) in
+    let check how (vertices, edges) =
+      match compare_graphs ~name expected (of_tables ~vertices ~edges) with
+      | Ok () ->
+          Printf.printf "ok: %s with slopes, %s: same as the reference\n%!" name
+            how
+      | Error msg ->
+          print_endline msg;
+          exit 1
+    in
+    let r = Extract.run ~heights Extract.in_memory base in
+    check "in stages" (r.vertices, r.edges);
+    List.iter
+      (fun d ->
+        Engine.Config.set_domains d;
+        let r = Extract.run_compact ~heights Extract.in_memory base in
+        check (Printf.sprintf "compact, %d domains" d) (r.vertices, r.edges))
+      [ 1; 4 ]
+  end
+
+let check_file ~packs file =
   let name = Filename.basename file in
   if not (Sys.file_exists file) then
     Printf.printf "SKIP: %s (no data file)\n%!" name
@@ -1191,6 +1550,7 @@ let check_file file =
             check_routing_pack ~name ~vertices:r.vertices ~edges:r.edges )
         with
         | Ok (), Ok arcs, Ok ps ->
+            check_slopes ~name ~packs db file;
             Printf.printf
               "ok: %s: routing pack: %d edges, %d shape points, %d segments; \
                arcs, shapes and segments agree with the tables\n\
@@ -1413,7 +1773,10 @@ let striped_bucketed_csr_test () =
             [ (1, 16_384); (4, 16_384); (1, 1024); (4, 1024) ]))
 
 let () =
-  let files = List.tl (Array.to_list Sys.argv) in
+  let packs, files =
+    List.tl (Array.to_list Sys.argv)
+    |> List.partition (fun f -> Filename.check_suffix f ".dempack")
+  in
   let code =
     QCheck_base_runner.run_tests ~verbose:false
       (maxspeed_test :: profile_test
@@ -1422,7 +1785,12 @@ let () =
       :: unit "profile groups and older packs" group_tests
       :: unit "chunk ranges past 2 GiB" chunk_range_tests
       :: unit "bucketed striped CSR (1 & 4 domains)" striped_bucketed_csr_test
-      :: random_test :: List.map case_test cases)
+      :: unit "slopes: models" slope_model_tests
+      :: unit "slopes: profiles of edges" slope_piece_tests
+      :: unit "slopes: bridges and tunnels" bridge_tests
+      :: unit "terrain" dem_tests
+      :: unit "terrain packs" dem_pack_tests
+      :: random_test :: slopes_random_test :: List.map case_test cases)
   in
   if code <> 0 then exit code;
-  List.iter check_file files
+  List.iter (check_file ~packs) files

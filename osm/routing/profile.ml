@@ -116,6 +116,8 @@ let way_keys =
     "bicycle_road";
     "cyclestreet";
     "lanes";
+    "bridge";
+    "tunnel";
   |]
 
 let s_route = 0
@@ -137,6 +139,8 @@ let s_sac_scale = 23
 let s_bicycle_road = 24
 let s_cyclestreet = 25
 let s_lanes = 26
+let s_bridge = 27
+let s_tunnel = 28
 let car_access = [ 6; 7; 8; 9 ]
 let bike_access = [ 10; 8; 9 ]
 let foot_access = [ 16; 9 ]
@@ -403,16 +407,26 @@ let traffic_delay_ds t = t mod 1000
 
 (* ---- A way ---- *)
 
+type slope = Ground | Bridge | Level
+
 type way = {
   car : speeds;
   bicycle : speeds;
   foot : speeds;
   traffic : int;
   flow : int;
+  slope : slope;
 }
 
 let closed_way =
-  { car = closed; bicycle = closed; foot = closed; traffic = 0; flow = 3 }
+  {
+    car = closed;
+    bicycle = closed;
+    foot = closed;
+    traffic = 0;
+    flow = 3;
+    slope = Ground;
+  }
 
 let flow car bicycle =
   match (car, bicycle) with
@@ -425,6 +439,17 @@ let flow car bicycle =
     ->
       2
   | _ -> 3
+
+(* Not what lies on the ground: a boardwalk, the ford of a low water crossing, a passage
+   through a building; nor the road above a culvert. *)
+let slope s ~is_ferry =
+  if is_ferry then Level
+  else
+    match (slot s s_bridge, slot s s_tunnel) with
+    | ( (None | Some ("no" | "boardwalk" | "low_water_crossing")),
+        (None | Some ("no" | "building_passage" | "culvert")) ) ->
+        Ground
+    | _ -> Bridge
 
 let way_of_slots s =
   let cls =
@@ -497,6 +522,7 @@ let way_of_slots s =
         foot;
         traffic = traffic s cls car ~maxspeed;
         flow = flow car bicycle;
+        slope = slope s ~is_ferry;
       }
 
 (* ---- Nodes ---- *)

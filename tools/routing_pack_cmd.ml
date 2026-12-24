@@ -128,7 +128,7 @@ let run_cells binary pack ~kib ~partition =
   | _ -> failwith (Printf.sprintf "%s failed" cmd)
 
 let routing_pack memory domains dir out map cch cells groups reuse partition_out
-    previous =
+    previous dem =
   Option.iter Config.set_domains domains;
   Option.iter
     (fun m ->
@@ -157,7 +157,8 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
           (Route_tables.Vertices.table db, Route_tables.Edges.table db)
         else
           let r =
-            Extract.run_compact
+            Dem_args.with_heights dem @@ fun heights ->
+            Extract.run_compact ?heights
               ~drop:(fun p -> if Db.mem db p then Db.drop db p)
               (Extract.in_db db) (Extract.base_of_db db)
           in
@@ -293,7 +294,7 @@ let routing_pack_cmd =
           ~doc:
             "Take routing/vertices and routing/edges as they are in the \
              database (from $(b,routing-graph)) instead of extracting the \
-             graph again.")
+             graph again; $(b,--dem) is then of no use.")
   in
   let partition_out =
     Arg.(
@@ -329,6 +330,6 @@ let routing_pack_cmd =
           pack is written as it is built (streamed).")
     Term.(
       const routing_pack $ memory $ domains $ db_arg $ out $ map_pack $ cch
-      $ cells $ groups $ reuse $ partition_out $ previous)
+      $ cells $ groups $ reuse $ partition_out $ previous $ Dem_args.term)
 
 let cmds = [ routing_pack_cmd ]

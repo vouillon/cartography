@@ -2968,6 +2968,20 @@ the pack is the same as before, to the byte. Pass the same `--map` frame (origin
 old build, or all shapes move. Measurements: `bench/m10-france.md`, "Routing: reusing
 the partition".
 
+**Slopes.** Given a terrain pack (or several, the first one that has a tile gives it; the
+packs of "Relief and contours", split or not), the times by bicycle and on foot take the
+slopes into account:
+
+```sh
+cargo build --offline --release --manifest-path dem-rs/Cargo.toml   # dem-rs/target/release/dem
+$OSMQ routing-pack DB --map NAME.map --out NAME.routing --cells --dem NAME.dempack
+```
+
+`osmq routing-graph` has the same option. The tiles are decoded by `dem --decode-stream`
+(option `--dem-tool BINARY`, default `$OSM_NG_DEM`, else `dem-rs/target/release/dem`, else
+`dem` from the `PATH`). Without `--dem`, or where the packs have no tile, the ground is
+flat. Give it to each build: the packs with and without slopes have little in common.
+
 **Travel times.** The weight of an edge, in tenths of a second, is its length at the speed
 driven there plus the delays of the nodes passed. The speed (`osm/routing/profile.mli`,
 whole km/h) comes from the class of the road, a part of its speed limit for cars, its
@@ -2977,6 +2991,18 @@ surface, smoothness and track type, and the difficulty of the path on foot. The 
 give-way signs; and up to 25 s, on foot and by bicycle, to cross or join a busier road (56 s
 if it is also wide and fast) which passes through the junction (not one which ends there),
 less with a marked crossing, an island or lights. The arc arriving at the crossing bears it.
+
+With `--dem`, each edge is followed in steps of 20 m and each part takes the time of its
+slope, in each direction (`osm/routing/slope.mli`). On foot, the curve of the signposts of
+the Swiss hiking network, for 5 km/h on the flat: 1.4 times as long at 10% up, 2.3 at 20%,
+7% less at 5% down. By bicycle, the speed that an ordinary rider keeps up (85 kg with the
+bicycle, 75 W at the wheel on the flat, 160 from 4% up): on a good road 11.2 km/h at 5%
+up, 6.3 at 10%, never less than pushing it, and at most 27 down, less on poor ground and beyond 10%.
+The heights are those of zoom 12 (`osm/routing/dem.mli`), averaged over some 50 m
+around, then along each edge between its ends: the noise of the terrain would add climbs
+everywhere, and a road is smoother than the hillside that it follows. Bridges and tunnels go
+straight from one end to the other, ferries are flat.
+
 `python3 bench/routes.py luxembourg PACK.routing` prints the distances and times of some
 real routes.
 
@@ -3109,11 +3135,17 @@ on Monaco this sets aside 145 of 2136 car edges, 524 of 5625 bicycle edges and 8
 usable in one direction only from the rest (such a road is never snapped to, even as
 an origin).
 
-Known limits: no turn restrictions; no slopes; the lights of a junction delay all turns
-alike; barriers are folded onto edges at graph extraction,
+Known limits: no turn restrictions; the slopes are those of the terrain around, not of the
+road: too steep or too flat where it is cut into the hillside or stands on an embankment,
+some 3 to 5 m too low at the ends of a bridge over a deep valley (up to 15), and the top of
+a short steep bump is cut (a tenth of the height of a hill 800 m long, a quarter if it is a
+sharp edge between slopes of 20%); steps and paths with a `sac_scale` take the slower of
+their speed and of that of the slope; the lights of a junction delay all turns alike;
+barriers are folded onto edges at graph extraction,
 so a barrier at a junction closes all its edges for the profile; a route may make a
 U-turn at a vertex next to an endpoint, never in the middle of an edge; the travel time
-of a partial edge is proportional to its length, the delays at its end included; a click anywhere snaps (no distance
+of a partial edge is proportional to its length, the delays at its end and its slopes
+included; a click anywhere snaps (no distance
 limit: a click in the sea snaps to the nearest open road or pier); the first click of a
 double-click places a point; a route runs up to five CCH queries (two exits by two
 entries, then the best one again to unpack it); no alternative routes or guidance.

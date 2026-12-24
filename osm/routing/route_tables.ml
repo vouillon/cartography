@@ -48,6 +48,7 @@ module Ways = struct
   let speed = per_direction def "kmh"
   let traffic = Table.int def "traffic"
   let flow = Table.int def "flow"
+  let slope = Table.int def "slope"
 end
 
 module Points = struct

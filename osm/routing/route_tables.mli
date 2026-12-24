@@ -19,6 +19,9 @@ module Ways : sig
   val flow : int E.t
   (** See {!Profile.way}. *)
 
+  val slope : int E.t
+  (** {!Slope.kind_code}. *)
+
   val table : Db.t -> Table.t
 end
 

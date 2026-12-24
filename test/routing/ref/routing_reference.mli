@@ -21,11 +21,17 @@ type graph = {
 type node = { id : int; lon : int; lat : int; tags : (string * string) list }
 type way = { wid : int; refs : int list; wtags : (string * string) list }
 
-val of_elements : nodes:node list -> ways:way list -> graph
+val of_elements :
+  ?height:(lon:int -> lat:int -> float) ->
+  nodes:node list ->
+  ways:way list ->
+  unit ->
+  graph
 (** The rules applied to these elements (nodes and ways in any order; a ref to
-    an id not in [nodes] is an unlocated node). *)
+    an id not in [nodes] is an unlocated node). [height]: metres at a place
+    (1e-7 degree), nan if unknown; without it, the ground is flat. *)
 
-val of_pbf : string -> graph
+val of_pbf : ?height:(lon:int -> lat:int -> float) -> string -> graph
 (** [of_elements] on every node and way of the file. *)
 
 val profile_speeds : (string * string) list -> (int option * int option) array
