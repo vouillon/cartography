@@ -1924,7 +1924,7 @@ async function pairMeasured() {
     // (Through several steps, the patches of a page may be longer than the page.)
     if (patches && plan.pair.steps === 1 && by(/\.(mapidx|rcellsidx)$/) !== '0 (0)') fail(`${what}: whole index pages fetched: ${by(/\.(mapidx|rcellsidx)$/)}`);
     if (sum(after) !== size) fail(`${what}: ${sum(after)} bytes fetched, ${size} announced`);
-    note(`${patches ? 'patches' : 'whole chunks'}: ${size} bytes announced; in all (requests) patches ${by(/\.patches$/)}, their index ${by(/\.patchidx$/)}, whole chunks ${by(/\.r?chunks$/)}, index pages ${by(/\.(mapidx|rcellsidx)$/)}`);
+    note(`${patches ? 'patches' : 'whole chunks'}: ${size} bytes announced; in all (requests) patches ${by(/\.patches$/)}, of which aside ${by(/\.aside(\.\d+)?\.patches$/)}, their index ${by(/\.patchidx$/)}, whole chunks ${by(/\.r?chunks$/)}, index pages ${by(/\.(mapidx|rcellsidx)$/)}`);
     if (routing) note(`  of which the routing: patches ${by(/\/pair\.[^/]*\.patches$/)}, their index ${by(/\/pair\.[^/]*\.patchidx$/)}, whole chunks ${by(/\.rchunks$/)}, index pages ${by(/\.rcellsidx$/)}; all range requests ${all.filter((x) => x.range).length}`);
     note(`  ${((t1 - t0) / 1000).toFixed(1)} s to know it, ${((t2 - t1) / 1000).toFixed(1)} s to update; the page's longest task ${long ? `${long.toFixed(0)} ms` : 'under 50 ms'}${patches ? `; the worker's heap at most ${MB(peak)}` : ''}`);
     await close(b);

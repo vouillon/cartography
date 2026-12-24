@@ -36,6 +36,7 @@
 #                                        a view of all of it: h measures the update from the
 #                                        first to the last, through the patches of each to the
 #                                        next;
+#                                        OFFLINE_PAIR_PATCHES=DIR: their patches, made before
 #                                        OFFLINE_PAIR_ROUTING="OLD.rcells ... NEW.rcells": with
 #                                        as many cell packs (not split; the native reference is
 #                                        NEW.routing, if there))
@@ -148,9 +149,14 @@ if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then
   before=
   for f in $OFFLINE_PAIR; do
     case $f in *.map) ;; *) continue ;; esac
-    for x in map mapidx chunks; do ln -s "$(realpath "${f%.map}.$x")" "$WORK/pair/"; done
-    [ -z "$before" ] || map_patch "$before" "$f" "$WORK/pair"
+    for x in "${f%.map}".map "${f%.map}".mapidx "${f%.map}".chunks "${f%.map}".[0-9][0-9][0-9].chunks; do
+      [ ! -f "$x" ] || ln -s "$(realpath "$x")" "$WORK/pair/"
+    done
+    [ -z "$before" ] || [ -n "${OFFLINE_PAIR_PATCHES:-}" ] || map_patch "$before" "$f" "$WORK/pair"
     before=$f
+  done
+  for f in "${OFFLINE_PAIR_PATCHES:-/nonexistent}"/*.patch*; do
+    [ ! -f "$f" ] || ln -s "$(realpath "$f")" "$WORK/pair/"
   done
   # As published: the files of all the versions have the same names.
   before= n=0
