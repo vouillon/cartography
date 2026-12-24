@@ -225,6 +225,16 @@ async function open(b, query, { width = 800, height = 600, timeout = 120000, wai
     if (state) break;
     await sleep(50);
   }
+  if (!state) {
+    // Where it stopped: what the page has, its last requests, and the workers there are.
+    const seen = (e) => bounded(evaluate(cdp, sessionId, e), 10000, 'state').catch((x) => x.message);
+    const where = {
+      page: await seen("[document.readyState, typeof window.__map, window.__map ? Object.keys(window.__map).length : 0, !!navigator.serviceWorker?.controller, Math.round(performance.now()), document.body?.innerText.slice(0, 200)]"),
+      loaded: await seen("performance.getEntriesByType('resource').slice(-15).map((r) => [r.name.split('/').pop(), Math.round(r.startTime), Math.round(r.responseEnd), r.responseStatus].join(' '))"),
+      targets: await bounded(cdp.send('Target.getTargets', {}), 10000, 'targets').then((t) => t.targetInfos.map((i) => `${i.type} ${i.url.split('/').pop()}`), (x) => x.message),
+    };
+    report.push(`  not ready: ${JSON.stringify(where)}`);
+  }
   if (!state) state = `not ready after ${(timeout / 1000).toFixed(0)} s` + (errors.length ? `; page errors: ${JSON.stringify(errors).slice(0, 600)}` : '; no page error');
   else if (state !== 'ready') state = `failed: ${state}` + (errors.length ? `; page errors: ${JSON.stringify(errors).slice(0, 600)}` : '');
   const p = {
