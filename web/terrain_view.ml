@@ -15,17 +15,24 @@ type t = {
   gl : Gl.ctx;
   program : WebGL.program Js.t;
   vao : WebGL2.vertexArrayObject Js.t;
+  meshes : (WebGL.buffer Js.t * int) array;
+      (** Whole, then with the hole of the square inside, at its four places. *)
   heights : WebGL.texture Js.t;
   heights_fbo : WebGL.framebuffer Js.t;
   mutable pictures : target array;
   mutable turn : int;
+  mutable height_view : Camera.t option;  (** North up. *)
   mutable drawn_h0 : float;  (** Of the heights, drawn with the last picture. *)
   anisotropy : (int * float) option;
 }
 
-let columns = 160
-let rows = 220
-let heights_size = 512
+(* The mesh is fixed to the ground, as the points where the heights are: moving with the
+   view, it would meet other points of the ridges at every frame, that would tremble. It
+   is made of squares of [cells] cells a side around each other, each of cells twice as
+   large; near its edge, a square takes the shape of the next one. *)
+let cells = 128
+let squares = 5
+let heights_size = 1024
 
 (* The units before are those of the map, some of them bound once. *)
 let first_unit = Perspective.unit_ + 1
@@ -34,21 +41,23 @@ let vertex =
   "#version 300 es\n" ^ Perspective.glsl
   ^ Printf.sprintf
       {|
-uniform vec4 u_grid;   // half the width of the view, the least and the most ordinate; slope of the sides
+uniform vec4 u_square; // its centre from that of the view, its middle; east, north, CSS pixels
+uniform float u_cell;
+uniform vec2 u_rot;    // cosine and sine of the bearing
 uniform vec4 u_far;    // of the view from above: half sizes, ordinate
 out vec2 v_at;         // CSS pixels from the centre of the view
 out float v_away;
 void main() {
-  float u = float(gl_VertexID %% %d) / %d.0 * 2.0 - 1.0;
-  float t = float(gl_VertexID / %d) / %d.0;
-  float y = mix(u_grid.y, u_grid.z, t * (0.35 + 0.65 * t));
-  float x = u * u_grid.x * max(0.7, 1.0 + y * u_grid.w) * 1.35;
-  v_at = vec2(x, y);
-  gl_Position = tilted(vec2(x, y - u_far.z) / u_far.xy, 0.0);
+  ivec2 i = ivec2(gl_VertexID %% %d, gl_VertexID / %d);
+  vec2 g = u_square.xy + vec2(i - %d) * u_cell;
+  vec2 r = abs(g - u_square.zw) / (%d.0 * u_cell);
+  g -= vec2(i & 1) * u_cell * smoothstep(0.70, 0.92, max(r.x, r.y));
+  v_at = vec2(g.x * u_rot.x - g.y * u_rot.y, g.x * u_rot.y + g.y * u_rot.x);
+  gl_Position = tilted(vec2(v_at.x, v_at.y - u_far.z) / u_far.xy, 0.0);
   v_away = gl_Position.w;
 }
 |}
-      (columns + 1) columns (columns + 1) rows
+      (cells + 1) (cells + 1) (cells / 2) (cells / 2)
 
 let fragment =
   {|#version 300 es
@@ -73,6 +82,7 @@ void main() {
   vec3 near = look(u_near, u_views[0], u_views[1], a);
   vec3 middle = look(u_middle, u_views[2], u_views[3], b);
   vec3 afar = look(u_afar, u_views[4], u_views[5], c);
+  if (c == 0.0) discard;
   vec3 colour = mix(mix(afar, middle, b), near, a);
   float haze = 1.0 - exp(-pow(max(0.0, v_away / u_haze.w - 1.0) * 0.45, 1.6));
   o_colour = vec4(mix(colour, u_haze.rgb, haze), 1.0);
@@ -87,22 +97,36 @@ let create (gl : Gl.ctx) =
         let program = Gl.program gl ~name:"terrain view" ~vertex ~fragment in
         let vao = gl##createVertexArray in
         gl##bindVertexArray vao;
-        let index = new%js Typed_array.uint32Array (6 * columns * rows) in
-        let n = ref 0 in
-        let add i =
-          Typed_array.set index !n (Js.number_of_float (float i));
-          incr n
+        let mesh hole =
+          let l = ref [] and n = ref 0 in
+          let q = cells / 4 in
+          for j = cells - 1 downto 0 do
+            for i = cells - 1 downto 0 do
+              let inside =
+                match hole with
+                | None -> false
+                | Some (x, y) ->
+                    i >= q + x && i < (3 * q) + x && j >= q + y && j < (3 * q) + y
+              in
+              if not inside then begin
+                let a = (j * (cells + 1)) + i in
+                let b = a + cells + 1 in
+                l := a :: (a + 1) :: b :: b :: (a + 1) :: (b + 1) :: !l;
+                n := !n + 6
+              end
+            done
+          done;
+          let index = new%js Typed_array.uint16Array !n in
+          List.iteri (fun k v -> Typed_array.set index k v) !l;
+          let buf = gl##createBuffer in
+          gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+          gl##bufferData gl##._ELEMENT_ARRAY_BUFFER_ index gl##._STATIC_DRAW_;
+          (buf, !n)
         in
-        for j = 0 to rows - 1 do
-          for i = 0 to columns - 1 do
-            let a = (j * (columns + 1)) + i in
-            let b = a + columns + 1 in
-            List.iter add [ a; a + 1; b; b; a + 1; b + 1 ]
-          done
-        done;
-        let buf = gl##createBuffer in
-        gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-        gl##bufferData gl##._ELEMENT_ARRAY_BUFFER_ index gl##._STATIC_DRAW_;
+        let meshes =
+          Array.map mesh
+            [| None; Some (0, 0); Some (1, 0); Some (0, 1); Some (1, 1) |]
+        in
         gl##bindVertexArray_ Js.null;
         let heights = gl##createTexture in
         gl##activeTexture gl##._TEXTURE0;
@@ -132,7 +156,7 @@ let create (gl : Gl.ctx) =
                 8. ))
         in
         Some
-          { gl; program; vao; heights; heights_fbo; pictures = [||]; turn = 0; drawn_h0 = 0.; anisotropy }
+          { gl; program; vao; meshes; heights; heights_fbo; pictures = [||]; turn = 0; height_view = None; drawn_h0 = 0.; anisotropy }
       with Failure e ->
         Gl.report e;
         None)
@@ -196,9 +220,7 @@ let affine (cam : Camera.t) (c : Camera.t) =
 
 let perspective t (cam : Camera.t) v ~h0 ~px_per_metre
     (half_width, half_height, y) =
-  let drawn =
-    match t.pictures.(2).drawn with Some (c, _) -> c | None -> v.afar
-  in
+  let drawn = match t.height_view with Some c -> c | None -> v.afar in
   let mx, my = affine cam drawn in
   let of_box (a, b, c) =
     ( 0.5 *. a *. half_width,
@@ -263,10 +285,45 @@ let take t i =
   gl##copyTexSubImage2D gl##._TEXTURE_2D_ 0 0 0 0 0 p.tw p.th;
   gl##generateMipmap gl##._TEXTURE_2D_
 
+(* The size of the cells of the first square and of the heights, Mercator metres: a power of
+   2, so the same places as the view moves. The heights reach from under the eye to
+   almost three screens away. *)
+let cell (cam : Camera.t) =
+  let px = Float.hypot (1.4 *. cam.width) (1.9 *. cam.height) in
+  let least =
+    2. *. px /. float (heights_size - 32) /. Camera.pixels_per_unit cam
+  in
+  Float.pow 2. (Float.ceil (Float.log2 least))
+
+let ahead (cam : Camera.t) up =
+  let e, n = Camera.unturn cam 0. (up /. Camera.pixels_per_unit cam) in
+  (cam.cx +. e, cam.cy +. n)
+
+let snap x step = step *. Float.round (x /. step)
+
+let heights_from_above (cam : Camera.t) =
+  let size = cell cam in
+  let x, y = ahead cam (0.9 *. cam.height) in
+  let c =
+    {
+      cam with
+      (* The middles of the texels are at the corners of the cells. *)
+      cx = snap x (16. *. size) +. (size /. 2.);
+      cy = snap y (16. *. size) +. (size /. 2.);
+      zoom = Map_format.Mercator.zoom_of_pixels_per_unit (1. /. size);
+      width = float heights_size;
+      height = float heights_size;
+      dpr = 1.;
+    }
+  in
+  Camera.set_pitch c 0.;
+  Camera.set_bearing c 0.;
+  c
+
 (* The pictures lie on the ground: they stay right as the view moves, as far as they
    reach. So at most one is drawn a frame, the near one every other time, but for those
    that would be missed. *)
-let update t v ~version ~h0 ~heights ~picture =
+let update t cam v ~version ~h0 ~heights ~picture =
   make_pictures t;
   let wanted = [| v.near; v.middle; v.afar |] in
   let same (a : Camera.t) (b : Camera.t) =
@@ -291,7 +348,9 @@ let update t v ~version ~h0 ~heights ~picture =
   in
   let draw i =
     if i = 2 then begin
-      draw_heights t (fun () -> heights v.afar);
+      let above = heights_from_above cam in
+      draw_heights t (fun () -> heights above);
+      t.height_view <- Some above;
       t.drawn_h0 <- h0
     end;
     picture i wanted.(i);
@@ -336,8 +395,6 @@ let draw t (cam : Camera.t) v tilt ~haze:(r, g, b) =
     gl##uniform3f (u name) (Js.float x) (Js.float y) (Js.float z)
   in
   let d = Camera.eye_distance cam in
-  let _, hh, y = v.afar_box in
-  four "u_grid" (cam.width /. 2.) (y -. hh) (y +. hh) (cam.tsin /. d);
   let hw, hh, y = v.afar_box in
   four "u_far" hw hh y 0.;
   List.iteri
@@ -354,7 +411,36 @@ let draw t (cam : Camera.t) v tilt ~haze:(r, g, b) =
     [ ("u_near", v.near); ("u_middle", v.middle); ("u_afar", v.afar) ];
   four "u_haze" r g b (1.25 *. d);
   gl##bindVertexArray t.vao;
-  gl##drawElements gl##._TRIANGLES (6 * columns * rows) gl##._UNSIGNED_INT_ 0;
+  gl##uniform2f (u "u_rot") (Js.float cam.cos) (Js.float cam.sin);
+  let scale = Camera.pixels_per_unit cam in
+  let mx, my = ahead cam (0.3 *. cam.height) in
+  let first = cell cam in
+  let centre k =
+    let step = 2. *. first *. Float.pow 2. (float k) in
+    (step *. Float.floor (mx /. step), step *. Float.floor (my /. step))
+  in
+  for k = 0 to squares - 1 do
+    let size = first *. Float.pow 2. (float k) in
+    let x, y = centre k in
+    let mesh =
+      if k = 0 then 0
+      else
+        (* The square inside may be a cell further on. *)
+        let x', y' = centre (k - 1) in
+        let off a a' = int_of_float (Float.round ((a' -. a) /. size)) in
+        let ox = off x x' and oy = off y y' in
+        1 + ox + (2 * oy)
+    in
+    four "u_square"
+      ((x -. cam.cx) *. scale)
+      ((y -. cam.cy) *. scale)
+      ((mx -. cam.cx) *. scale)
+      ((my -. cam.cy) *. scale);
+    gl##uniform1f (u "u_cell") (Js.float (size *. scale));
+    let buf, n = t.meshes.(mesh) in
+    gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+    gl##drawElements gl##._TRIANGLES n gl##._UNSIGNED_SHORT_ 0
+  done;
   gl##bindVertexArray_ Js.null;
   List.iter
     (fun i ->

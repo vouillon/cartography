@@ -32,6 +32,7 @@ val perspective :
 
 val update :
   t ->
+  Camera.t ->
   views ->
   version:int ->
   h0:float ->

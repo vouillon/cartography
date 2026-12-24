@@ -48,8 +48,8 @@ val tilted : t -> bool
 val eye_distance : t -> float
 (** From the centre of the view, CSS pixels. *)
 
-val drag : t -> float * float -> float * float -> unit
-(** What was under the first position is then under the second. *)
+val hold : t -> float * float -> float * float -> unit
+(** Moves the map: this point of the ground is then at this position. *)
 
 val near_screen : t -> margin:float -> float * float -> bool
 (** In the view tilted or this close, and not too far away for a name. *)

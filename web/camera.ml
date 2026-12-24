@@ -167,9 +167,6 @@ let hold c (x, y) p =
   c.cx <- c.cx +. (x -. x');
   c.cy <- c.cy +. (y -. y')
 
-let drag c p p' = if tilted c then hold c (of_screen c p) p'
-  else pan c ~dx:(fst p' -. fst p) ~dy:(snd p' -. snd p)
-
 let zoom_to c ~centre:(cx, cy) ~anchor p z =
   c.cx <- cx;
   c.cy <- cy;

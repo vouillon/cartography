@@ -99,6 +99,7 @@ type app = {
   mutable update_compass : unit -> unit;
   mutable turning : bool;  (** By a gesture in progress. *)
   mutable pitch : float;  (** Wanted; the camera's follows. *)
+  mutable pitch_kept : float;  (** The one the camera has reached. *)
   mutable base : float;
       (** The height of the centre of the view tilted, metres; nan: that of the
           ground there. *)
@@ -243,20 +244,43 @@ let set_ground app tilt =
   end;
   let h0 = base () in
   let s = Camera.pixels_per_unit cam in
-  let free pitch =
+  (* The eye, and what is before it, this far above the ground. *)
+  let free ~least pitch =
     let a = pitch *. Float.pi /. 180. in
     List.for_all
       (fun t ->
         let x, y = Camera.unturn cam 0. (-.t *. d *. Float.sin a /. s) in
-        (cam.ground (cam.cx +. x) (cam.cy +. y) *. s) +. (0.3 *. t *. d)
+        (cam.ground (cam.cx +. x) (cam.cy +. y) *. s) +. (least *. t *. d)
         <. t *. d *. Float.cos a)
       [ 0.3; 0.45; 0.6; 0.8; 1. ]
   in
-  let rec allowed p = if p <=. 10. || free p then p else allowed (p -. 2.) in
-  let target = allowed app.pitch in
+  let allowed ~least p =
+    if p <=. 10. || free ~least p then p
+    else
+      let rec search lo hi n =
+        if n = 0 then lo
+        else
+          let m = (lo +. hi) /. 2. in
+          if free ~least m then search m hi (n - 1) else search lo m (n - 1)
+      in
+      search 10. p 9
+  in
+  (* Well above the ground when the tilt is chosen; then it stays the same as the map
+     moves, or the view would nod, but for a mountain about to be met. What it is lowered
+     to is what is wanted from then on. *)
+  let chosen = app.pitch <>. app.pitch_kept in
+  let target = allowed ~least:(if chosen then 0.3 else 0.1) app.pitch in
   let step = target -. cam.pitch in
-  let moving = Float.abs step >. 0.3 in
-  Camera.set_pitch cam (if moving then cam.pitch +. (0.18 *. step) else target);
+  let moving = Float.abs step >. 0.05 in
+  let step =
+    if chosen then 0.18 *. step
+    else Float.max (-0.6) (Float.min 0.6 (0.18 *. step))
+  in
+  Camera.set_pitch cam (if moving then cam.pitch +. step else target);
+  if (not moving) && not (Float.is_nan app.base) then begin
+    app.pitch <- target;
+    app.pitch_kept <- target
+  end;
   (h0, moving)
 
 let wide_camera app =
@@ -293,7 +317,7 @@ let draw_tilted app tilt r l =
       }
   in
   let pending =
-    Terrain_view.update tilt.view v ~version:app.version ~h0
+    Terrain_view.update tilt.view cam v ~version:app.version ~h0
       ~heights:(fun c -> Relief.draw_heights tilt.afar_relief app.frame c ~h0)
       ~picture:(fun i c ->
         let relief, loader =
@@ -494,6 +518,8 @@ let install_input app =
      whether the click it may be asks for the menu (what is there). *)
   and turn_drag : (int * float * bool ref) option ref = ref None
   and turn_y = ref 0.
+  (* The point of the ground that one finger holds. *)
+  and held = ref None
   (* Two fingers side by side that move up or down together tilt the map. *)
   and tilting = ref `No
   and turn_end = ref neg_infinity
@@ -531,6 +557,7 @@ let install_input app =
   let restart t =
     Inertia.Velocity.clear samples;
     tilting := `No;
+    held := None;
     match Int_tbl.fold (fun _ p acc -> p :: acc) pointers [] with
     | [ (x, y) ] -> Inertia.Velocity.add samples ~time:t x y 0.
     | [ (x0, y0); (x1, y1) ] ->
@@ -716,7 +743,19 @@ let install_input app =
                         end
                     | None ->
                         if !moved >. 4. then Location.on_user_pan app.location;
-                        Camera.drag app.cam (x0, y0) (x1, y1);
+                        if Camera.tilted app.cam then begin
+                          let point =
+                            match !held with
+                            | Some p -> p
+                            | None ->
+                                let p = Camera.of_screen app.cam (x0, y0) in
+                                held := Some p;
+                                p
+                          in
+                          Camera.hold app.cam point (x1, y1)
+                        end
+                        else
+                          Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
                         app.schedule_save ();
                         (* Every position the pointer went through since the last
                          event, with its time. *)
@@ -4196,6 +4235,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       update_scale = (fun () -> ());
       update_compass = ignore;
       pitch = 0.;
+      pitch_kept = 0.;
       base = Float.nan;
       tilting = false;
       version = 0;
