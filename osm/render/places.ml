@@ -144,18 +144,19 @@ let build_area ~a_name ~level ~osm_id ~x0 ~y0 ~x1 ~y1 xs ys rings =
 
 let areas (t : Build.tables) =
   let poly_len = Table.length t.polygons in
-  let admin_table =
-    if poly_len = 0 then None
+  let admin_table, owned_mask =
+    if poly_len = 0 then (None, None)
     else
       match Build.cached_polygon_classes t.polygons with
       | Some cls_ba ->
           let c_bnd = Style.index "admin_boundary" in
-          Some
-            (fst
-               (Table.with_int8_column t.polygons ~name:"place_admin" cls_ba
-                  ~decode:Build.poly_decode_style
-                  ~keep:(fun c -> c = c_bnd)
-                  ()))
+          ( Some
+              (fst
+                 (Table.with_int8_column t.polygons ~name:"place_admin" cls_ba
+                    ~decode:Build.poly_decode_style
+                    ~keep:(fun c -> c = c_bnd)
+                    ())),
+            None )
       | None ->
           let mask = Engine_buffer.create Engine_buffer.uint8 poly_len in
           let hits = ref 0 and row_idx = ref 0 in
@@ -212,14 +213,17 @@ let areas (t : Build.tables) =
                   mask.{!row_idx + row} <- 0
                 done;
               row_idx := !row_idx + n);
-          if !hits = 0 then None
+          if !hits = 0 then (
+            ignore (Engine_buffer.try_destroy mask);
+            (None, None))
           else
-            Some
-              (fst
-                 (Table.with_int8_column t.polygons ~name:"place_admin" mask
-                    ~decode:Fun.id
-                    ~keep:(fun v -> v <> 0)
-                    ()))
+            ( Some
+                (fst
+                   (Table.with_int8_column t.polygons ~name:"place_admin" mask
+                      ~decode:Fun.id
+                      ~keep:(fun v -> v <> 0)
+                      ())),
+              Some mask )
   in
   let found = ref [] in
   (match admin_table with
@@ -299,6 +303,7 @@ let areas (t : Build.tables) =
               | _ -> ()
             done));
   (* Finest admin_level first, then deterministic tie-breaking. *)
+  Option.iter (fun m -> ignore (Engine_buffer.try_destroy m)) owned_mask;
   let arr = Array.of_list !found in
   Array.sort
     (fun a b ->

@@ -731,8 +731,8 @@ let find (t : Build.tables) : t =
       !l
     end
   in
-  let pass2_table =
-    if Int_tbl.length cells = 0 then detail_table
+  let pass2_table, pass2_mask =
+    if Int_tbl.length cells = 0 then (detail_table, None)
     else
       match
         ( Build.cached_polygon_classes t.polygons,
@@ -765,12 +765,13 @@ let find (t : Build.tables) : t =
                 in
                 mask.{idx} <- keep
               done);
-          fst
-            (Table.with_int8_column t.polygons ~name:"bp_hit" mask
-               ~decode:Fun.id
-               ~keep:(fun v -> v <> 0)
-               ())
-      | _ -> t.polygons
+          ( fst
+              (Table.with_int8_column t.polygons ~name:"bp_hit" mask
+                 ~decode:Fun.id
+                 ~keep:(fun v -> v <> 0)
+                 ()),
+            Some mask )
+      | _ -> (t.polygons, None)
   in
   let buildings = ref [] in
   iter ~table:pass2_table "building"
@@ -850,6 +851,8 @@ let find (t : Build.tables) : t =
               :: !parts
         end
       end);
+  Option.iter (fun m -> ignore (Engine_buffer.try_destroy m)) pass2_mask;
+  Int_tbl.reset cells;
   (* -1: by its parts, whatever its class. *)
   List.iter (fun k -> Int_tbl.replace out k (-1, -1)) !buildings;
   List.iter

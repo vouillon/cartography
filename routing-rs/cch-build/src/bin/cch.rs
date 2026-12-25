@@ -495,7 +495,7 @@ fn group_partitions(pack: &cch_build::cch::pack::Pack, o: &[(String, String)]) -
 /// optional OUT.rcellsidx (when paged), and OUT.rchunks; see [`cut_options`].
 fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
     let bytes = map(pack_path);
-    let pack = cch_build::cch::pack::Pack::from_bytes(&bytes)
+    let pack = cch_build::cch::pack::Pack::from_bytes_for_cells(&bytes)
         .unwrap_or_else(|e| die(&format!("{pack_path}: {e}")));
     cch_build::memtrace("pack");
     let t = Instant::now();

@@ -1254,6 +1254,14 @@ let striped_bucketed_csr_test () =
               done)
             [ (1, 16_384); (4, 16_384); (1, 1024); (4, 1024) ]))
 
+let antipodal_geo_test () =
+  let d = Geo.distance_m 0 0 1_800_000_000 0 in
+  if not (Float.is_finite d && d > 20_000_000. && d < 20_030_000.) then
+    failwith (Printf.sprintf "antipodal distance_m = %g" d);
+  let dm = Geo.length_dm_sub [| 0; 1_800_000_000 |] [| 0; 0 |] ~len:2 in
+  if dm < 200_000_000 || dm > 200_300_000 then
+    failwith (Printf.sprintf "antipodal length_dm_sub = %d" dm)
+
 let () =
   let files = List.tl (Array.to_list Sys.argv) in
   let code =
@@ -1264,6 +1272,7 @@ let () =
       :: unit "chunk ranges past 2 GiB" chunk_range_tests
       :: unit "manifests that name their data" named_manifest_tests
       :: unit "bucketed striped CSR (1 & 4 domains)" striped_bucketed_csr_test
+      :: unit "antipodal haversine clamping" antipodal_geo_test
       :: random_test :: List.map case_test cases)
   in
   if code <> 0 then exit code;

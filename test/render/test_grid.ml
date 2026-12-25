@@ -1949,6 +1949,32 @@ let test_self_intersects () =
       check ("grid: self_intersects, " ^ name) (got = want && r = want) "")
     cases
 
+let test_planet_scale () =
+  (* Continent-scale 1e-7 deg polygon (span 3.5e9 x 1.5e9): dx * dy = 5.25e18
+     exceeds OCaml's 63-bit signed int (4.61e18). Must verify exact triangulation
+     with 128-bit arithmetic and not trigger bogus fallback or overflow. *)
+  let big_poly : Tiers.shape =
+    ( true,
+      [| -1_750_000_000; 1_750_000_000; 1_750_000_000; -1_750_000_000 |],
+      [| -750_000_000; -750_000_000; 750_000_000; 750_000_000 |],
+      [| 0; 4 |],
+      [| 0; 1 |] )
+  in
+  let tier0 = Tiers.defaults.(0) in
+  let global_frame =
+    Build.frame_of_extent ~min_lon:(-1_800_000_000) ~min_lat:(-850_000_000)
+      ~max_lon:1_800_000_000 ~max_lat:850_000_000 ()
+  in
+  let g0 = { Tiers.frame = global_frame; quantum = 10. } in
+  let st = Tiers.new_snap_stats () in
+  let rows, _ = Tiers.transform_full ~grid:(g0, st) tier0 ~cls:wood big_poly in
+  let has_fallback =
+    List.exists (fun (_, tris) -> Array.length tris > 0) rows
+  in
+  check "planet-scale 1e-7 deg polygon: 128-bit exact check avoids overflow"
+    (List.length rows > 0 && not has_fallback)
+    (Printf.sprintf "rows=%d has_fallback=%b" (List.length rows) has_fallback)
+
 let () =
   test_self_intersects ();
   test_clean_ring ();
@@ -1960,6 +1986,7 @@ let () =
   test_too_big ();
   test_lux_way ();
   test_valid_source ();
+  test_planet_scale ();
   if !failures > 0 then begin
     Printf.printf "%d failures\n" !failures;
     exit 1

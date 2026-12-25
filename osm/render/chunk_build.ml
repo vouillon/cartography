@@ -2466,7 +2466,8 @@ module Chunk_writer = struct
             try Domain.join dom with _ -> ()))
 end
 
-let build ?(options = default_options) db tables ~manifest ~data =
+let build ?(options = default_options) ?(keep_caches = false) db tables
+    ~manifest ~data =
   let drop_if path =
     if options.drop_intermediate && Db.mem db path then Db.drop db path
   in
@@ -3839,7 +3840,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
           end
           else begin
             let table, s =
-              Labels.materialize ~sort:false ~keep_cache:options.pois db tables
+              Labels.materialize ~sort:false
+                ~keep_cache:(options.pois || keep_caches)
+                db tables
             in
             drop_if "render/label_ways";
             drop_if "render/label_chains";
@@ -3877,7 +3880,10 @@ let build ?(options = default_options) db tables ~manifest ~data =
       let poi_sources, poi_tables, pois_table =
         if options.labels && options.pois then begin
           let table, s = Pois.materialize ~sort:false db tables in
-          Build.clear_polygon_classes ();
+          if not keep_caches then begin
+            Build.clear_polygon_classes ();
+            Build.clear_point_flags ()
+          end;
           let hn_set =
             Poi_style.set_of_zoom Label_style.classes.(housenumber_cls).min_zoom
           in
@@ -3908,7 +3914,13 @@ let build ?(options = default_options) db tables ~manifest ~data =
           in
           (Some s, tbls, Some table)
         end
-        else (None, [||], None)
+        else begin
+          if not keep_caches then begin
+            Build.clear_polygon_classes ();
+            Build.clear_point_flags ()
+          end;
+          (None, [||], None)
+        end
       in
       let label_classes =
         let base =

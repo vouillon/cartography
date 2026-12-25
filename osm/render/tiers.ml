@@ -624,10 +624,6 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
             let pred =
               match keep with Some f -> f | None -> fun c -> c >= 0
             in
-            let poly_tbl, poly_cls =
-              Table.with_int8_column t.polygons ~name:"cls" cls_ba
-                ~decode:Build.poly_decode_style ~keep:pred ()
-            in
             let poly_tbl, poly_cls, bucket =
               match Build.cached_polygon_flags t.polygons with
               | Some flags when detailed ->
@@ -640,7 +636,12 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
                       ~decode:Build.poly_decode_style ~keep:pred ()
                   in
                   (tbl, cls, height)
-              | _ -> (poly_tbl, poly_cls, E.int 0)
+              | _ ->
+                  let tbl, cls =
+                    Table.with_int8_column t.polygons ~name:"cls" cls_ba
+                      ~decode:Build.poly_decode_style ~keep:pred ()
+                  in
+                  (tbl, cls, E.int 0)
             in
             Q.scan poly_tbl
             |> common
@@ -685,8 +686,7 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
    @
    if detailed then
      [
-       made false (Markings.pitches t);
-       made false (Markings.crossings ~lines t);
+       made false (Markings.pitches t); made false (Markings.crossings ~lines t);
      ]
    else [])
   |> List.map (fun q -> (None, q)))
@@ -1962,7 +1962,13 @@ let shatter_full ~cell ?(ox = 0) ?(oy = 0) ~outline_only
     let mp = multi_polygon xs ys parts polygons in
     let np = Geom.Multi_polygon.num_polygons mp in
     let nj = j1 - j0 + 1 and ni = i1 - i0 + 1 in
-    let pieces = Array.make_matrix nj ni None in
+    let dense = ni <= 64 && nj <= 64 && ni * nj <= 64 in
+    let pieces = if dense then Array.make_matrix nj ni None else [||] in
+    let sparse = ref [] in
+    let record j i item =
+      if dense then pieces.(j - j0).(i - i0) <- Some item
+      else sparse := (j, i, item) :: !sparse
+    in
     let b =
       if Array.length xs <= 65_536 then Domain.DLS.get shatter_builder_key
       else Geom.Builder.create ()
@@ -1979,9 +1985,7 @@ let shatter_full ~cell ?(ox = 0) ?(oy = 0) ~outline_only
           let r = { Clip.xmin; xmax; ymin; ymax } in
           Geom.Builder.clear b;
           if Clip.polygon_in_column r col b && Geom.Builder.num_polygons b > 0
-          then
-            pieces.(j - j0).(i - i0) <-
-              Some (of_builder_polygon b, Some (r, src0))
+          then record j i (of_builder_polygon b, Some (r, src0))
         done
       done
     end
@@ -2044,23 +2048,33 @@ let shatter_full ~cell ?(ox = 0) ?(oy = 0) ~outline_only
                     if Clip.polygon_in_column r col b then Grow_int.add src p)
                 columns;
               if Geom.Builder.num_polygons b > 0 then
-                pieces.(j - j0).(i - i0) <-
-                  Some
-                    ( of_builder_polygon b,
-                      Some (r, Array.sub src.Grow_int.a 0 src.Grow_int.n) )
+                record j i
+                  ( of_builder_polygon b,
+                    Some (r, Array.sub src.Grow_int.a 0 src.Grow_int.n) )
             done
       done
     end;
-    let out = ref [] in
-    for j = nj - 1 downto 0 do
-      let row = Array.unsafe_get pieces j in
-      for i = ni - 1 downto 0 do
-        match Array.unsafe_get row i with
-        | Some item -> out := item :: !out
-        | None -> ()
-      done
-    done;
-    Some !out
+    if dense then begin
+      let out = ref [] in
+      for j = nj - 1 downto 0 do
+        let row = Array.unsafe_get pieces j in
+        for i = ni - 1 downto 0 do
+          match Array.unsafe_get row i with
+          | Some item -> out := item :: !out
+          | None -> ()
+        done
+      done;
+      Some !out
+    end
+    else
+      let sorted =
+        List.sort
+          (fun (j1, i1, _) (j2, i2, _) ->
+            let c = Int.compare j1 j2 in
+            if c <> 0 then c else Int.compare i1 i2)
+          !sparse
+      in
+      Some (List.map (fun (_, _, item) -> item) sorted)
   end
   else
     Some (shatter_lines_arrays ~cell ~ox ~oy ~i0 ~i1 ~j0 ~j1 closed xs ys parts)
@@ -2305,16 +2319,122 @@ let polygon_area2 xs ys rings =
 let earcut xs ys rings =
   Build.triangles_arrays xs ys rings [| 0; Array.length rings - 1 |]
 
+(* Exact 128-bit signed arithmetic for continent/antimeridian-spanning 1e-7 deg
+   polygons where dx * dy can exceed OCaml's 63-bit signed int (4.61e18). *)
+let add128 (hi1, lo1) (hi2, lo2) =
+  let lo = Int64.add lo1 lo2 in
+  let carry = if Int64.unsigned_compare lo lo1 < 0 then 1L else 0L in
+  (Int64.add (Int64.add hi1 hi2) carry, lo)
+
+let neg128 (hi, lo) =
+  if Int64.equal lo 0L then (Int64.neg hi, 0L)
+  else (Int64.lognot hi, Int64.neg lo)
+
+let sub128 a b = add128 a (neg128 b)
+
+let mul64_128 a b =
+  let neg_a = Int64.compare a 0L < 0 and neg_b = Int64.compare b 0L < 0 in
+  let neg = not (Bool.equal neg_a neg_b) in
+  let ua = if neg_a then Int64.neg a else a in
+  let ub = if neg_b then Int64.neg b else b in
+  let mask32 = 0xffff_ffffL in
+  let a0 = Int64.logand ua mask32 and a1 = Int64.shift_right_logical ua 32 in
+  let b0 = Int64.logand ub mask32 and b1 = Int64.shift_right_logical ub 32 in
+  let p00 = Int64.mul a0 b0 in
+  let p01 = Int64.mul a0 b1 in
+  let p10 = Int64.mul a1 b0 in
+  let p11 = Int64.mul a1 b1 in
+  let mid1 =
+    Int64.add (Int64.shift_right_logical p00 32) (Int64.logand p01 mask32)
+  in
+  let mid2 = Int64.add mid1 (Int64.logand p10 mask32) in
+  let lo =
+    Int64.logor (Int64.logand p00 mask32)
+      (Int64.shift_left (Int64.logand mid2 mask32) 32)
+  in
+  let hi =
+    Int64.add p11
+      (Int64.add
+         (Int64.shift_right_logical p01 32)
+         (Int64.add
+            (Int64.shift_right_logical p10 32)
+            (Int64.shift_right_logical mid2 32)))
+  in
+  if neg then neg128 (hi, lo) else (hi, lo)
+
+let orient2_128 xs ys a b c =
+  let dx1 = Int64.of_int (xs.(b) - xs.(a))
+  and dy1 = Int64.of_int (ys.(c) - ys.(a))
+  and dx2 = Int64.of_int (xs.(c) - xs.(a))
+  and dy2 = Int64.of_int (ys.(b) - ys.(a)) in
+  sub128 (mul64_128 dx1 dy1) (mul64_128 dx2 dy2)
+
+let ring_area2_128 xs ys a n =
+  let x0 = xs.(a) and y0 = ys.(a) in
+  let acc = ref (0L, 0L) in
+  for i = 1 to n - 2 do
+    let xi = Int64.of_int (xs.(a + i) - x0)
+    and yi = Int64.of_int (ys.(a + i) - y0)
+    and x1 = Int64.of_int (xs.(a + i + 1) - x0)
+    and y1 = Int64.of_int (ys.(a + i + 1) - y0) in
+    acc := add128 !acc (sub128 (mul64_128 xi y1) (mul64_128 x1 yi))
+  done;
+  !acc
+
+let polygon_area2_128 xs ys rings =
+  let acc = ref (0L, 0L) in
+  for k = 0 to Array.length rings - 2 do
+    let a = ring_area2_128 xs ys rings.(k) (rings.(k + 1) - rings.(k)) in
+    let abs_a = if Int64.compare (fst a) 0L < 0 then neg128 a else a in
+    acc := if k = 0 then add128 !acc abs_a else sub128 !acc abs_a
+  done;
+  !acc
+
 (* Triangles covering a polygon exactly: none clockwise, their area its area (zero-area
    ones allowed: the bridges of a clipped piece). *)
 let exact xs ys rings tris =
-  let got = ref 0 and cw = ref false in
-  for t = 0 to (Array.length tris / 3) - 1 do
-    let o = orient2 xs ys tris.(3 * t) tris.((3 * t) + 1) tris.((3 * t) + 2) in
-    if o < 0 then cw := true;
-    got := !got + o
-  done;
-  (not !cw) && !got = polygon_area2 xs ys rings
+  let n = Array.length xs in
+  let big =
+    if n = 0 then false
+    else
+      let x0 = ref xs.(0)
+      and x1 = ref xs.(0)
+      and y0 = ref ys.(0)
+      and y1 = ref ys.(0) in
+      for i = 1 to n - 1 do
+        let x = Array.unsafe_get xs i and y = Array.unsafe_get ys i in
+        if x < !x0 then x0 := x;
+        if x > !x1 then x1 := x;
+        if y < !y0 then y0 := y;
+        if y > !y1 then y1 := y
+      done;
+      !x1 - !x0 > 1_000_000_000 || !y1 - !y0 > 1_000_000_000
+  in
+  if not big then begin
+    let got = ref 0 and cw = ref false in
+    for t = 0 to (Array.length tris / 3) - 1 do
+      let o =
+        orient2 xs ys tris.(3 * t) tris.((3 * t) + 1) tris.((3 * t) + 2)
+      in
+      if o < 0 then cw := true;
+      got := !got + o
+    done;
+    (not !cw) && !got = polygon_area2 xs ys rings
+  end
+  else begin
+    let got = ref (0L, 0L) and cw = ref false in
+    for t = 0 to (Array.length tris / 3) - 1 do
+      let o =
+        orient2_128 xs ys tris.(3 * t) tris.((3 * t) + 1) tris.((3 * t) + 2)
+      in
+      if Int64.compare (fst o) 0L < 0 then cw := true;
+      got := add128 !got o
+    done;
+    let want = polygon_area2_128 xs ys rings in
+    (not !cw)
+    && Int64.equal (fst !got) (fst want)
+    && Int64.equal (snd !got) (snd want)
+  end
 
 (* A shape on the grid, with what the fallback needs: [src_x], [src_y], the positions
    before snapping (1e-7 degree) of the vertices kept, one to one with the shape's; and
