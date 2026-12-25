@@ -8942,15 +8942,14 @@ fn rice_choose_k(
         return 0;
     }
     let mut suf = [0u32; 38];
-    let mut s = 0u32;
-    let mut b = w;
-    loop {
-        s += cnt[b];
-        suf[b] = s;
-        if b == 0 {
-            break;
+    if w >= 5 {
+        let mut s = 0u32;
+        let mut b = w;
+        while b >= 5 {
+            s += cnt[b];
+            suf[b] = s;
+            b -= 1;
         }
-        b -= 1;
     }
     let guess = w.min(rice_bit_len32(sum));
     let mut best = guess;

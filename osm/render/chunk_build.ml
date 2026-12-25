@@ -4426,9 +4426,13 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                                 Slice.Int.of_slice (Batch.column b L.cls)
                               and priority_v =
                                 Slice.Int.of_slice (Batch.column b L.priority)
-                              and min_zoom_c = Batch.column b L.min_zoom
-                              and max_zoom_c = Batch.column b L.max_zoom
-                              and text_c = Batch.column b L.text
+                              and min_zoom_v =
+                                Slice.Float.of_slice (Batch.column b L.min_zoom)
+                              and max_zoom_v =
+                                Slice.Float.of_slice (Batch.column b L.max_zoom)
+                              and text_sc =
+                                Slice.String_codes.of_slice
+                                  (Batch.column b L.text)
                               and osm_type_v =
                                 Slice.Int.of_slice (Batch.column b L.osm_type)
                               and osm_id_v =
@@ -4499,8 +4503,13 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                                     end
                                   in
                                   let cls = Slice.Int.get cls_v row in
-                                  let min_zoom = Slice.get min_zoom_c row in
-                                  let text = Slice.get text_c row in
+                                  let min_zoom =
+                                    Slice.Float.get min_zoom_v row
+                                  in
+                                  let text =
+                                    Slice.String_codes.get_string text_sc
+                                      (Slice.String_codes.code text_sc row)
+                                  in
                                   let l =
                                     {
                                       label =
@@ -4509,7 +4518,8 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                                           priority =
                                             Slice.Int.get priority_v row;
                                           min_zoom;
-                                          max_zoom = Slice.get max_zoom_c row;
+                                          max_zoom =
+                                            Slice.Float.get max_zoom_v row;
                                           text;
                                           osm_type =
                                             Slice.Int.get osm_type_v row;

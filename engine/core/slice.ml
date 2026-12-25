@@ -134,6 +134,32 @@ module Bool = struct
   let get v k = Bigarray.Array1.unsafe_get v.data (physical v k) <> 0
 end
 
+module Float = struct
+  type view = {
+    data : Engine_buffer.float64s;
+    validity : Engine_buffer.uint8s option;
+    sel : Engine_buffer.int32s option;
+    pos : int;
+  }
+
+  let of_slice (s : float t) =
+    let (Column.Floats data) = Column.data s.column in
+    let sel = match s.batch with None -> None | Some b -> b.selection in
+    { data; validity = Column.validity s.column; sel; pos = s.pos }
+
+  let physical v k =
+    match v.sel with
+    | None -> v.pos + k
+    | Some s -> Int32.to_int (Bigarray.Array1.unsafe_get s k)
+
+  let is_null v k =
+    match v.validity with
+    | None -> false
+    | Some b -> Bigarray.Array1.unsafe_get b (physical v k) = 0
+
+  let get v k = Bigarray.Array1.unsafe_get v.data (physical v k)
+end
+
 module String_codes = struct
   type codes = {
     codes : Engine_buffer.int32s;

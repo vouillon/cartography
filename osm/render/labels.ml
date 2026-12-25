@@ -984,9 +984,14 @@ let areas (t : Build.tables) =
              P.tag_keys;
              P.tag_values;
            ] (fun b out ->
-             let cls_c = Batch.column b area_cls in
-             let osm_type_c = Batch.column b P.osm_type in
-             let osm_id_c = Batch.column b P.osm_id in
+             let cls_v = Slice.Int.of_slice (Batch.column b area_cls) in
+             let osm_type_sc =
+               Slice.String_codes.of_slice (Batch.column b P.osm_type)
+             in
+             let rel_code =
+               Slice.String_codes.find_code osm_type_sc "relation"
+             in
+             let osm_id_v = Slice.Int.of_slice (Batch.column b P.osm_id) in
              let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
              and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
              and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
@@ -1002,7 +1007,7 @@ let areas (t : Build.tables) =
                Label_style.compile_text ~lang:None ~keys:kc ~values:vc
              in
              fun row ->
-               let cls = Slice.get cls_c row in
+               let cls = Slice.Int.get cls_v row in
                match text_of ~cls row with
                | None -> ()
                | Some _ when is_poi_area ~maybe_poi ~keys_c ~vals_c ~cls row ->
@@ -1014,15 +1019,18 @@ let areas (t : Build.tables) =
                    | None -> ()
                    | Some (x, y, area_m2) ->
                        let osm_type =
-                         match Slice.get osm_type_c row with
-                         | "relation" -> 2
-                         | _ -> 1
+                         if
+                           rel_code >= 0
+                           && Slice.String_codes.code osm_type_sc row = rel_code
+                         then 2
+                         else 1
                        in
                        emit_point out ~cls
                          ~priority:(Label_style.size_priority ~cls area_m2)
                          ~min_zoom:(Label_style.area_min_zoom ~cls ~area_m2)
                          ~max_zoom:infinity ~text ~osm_type
-                         ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y))
+                         ~osm_id:(Slice.Int.get osm_id_v row)
+                         ~lon:x ~lat:y))
       |> finish
   | None ->
       Q.scan t.polygons
@@ -1326,23 +1334,23 @@ let chains ways places =
     Agg.udf_record "label_concat" Concat.def
       [ L.seq; L.reversed; Way.lons; Way.lats ] (fun g o ->
         let ng = Group.length g in
-        let revs = Group.column g L.reversed in
+        let revs = Slice.Bool.of_slice (Group.column g L.reversed) in
         let lons = Group.column g Way.lons and lats = Group.column g Way.lats in
-        if ng = 1 && not (Slice.get revs 0) then begin
+        if ng = 1 && not (Slice.Bool.get revs 0) then begin
           Record.copy_from o Concat.lons lons 0;
           Record.copy_from o Concat.lats lats 0
         end
         else begin
-          let seqs = Group.column g L.seq in
+          let seqs = Slice.Int.of_slice (Group.column g L.seq) in
           let order = Array.init ng Fun.id in
           if ng = 2 then
-            begin if Slice.get seqs 0 > Slice.get seqs 1 then begin
+            begin if Slice.Int.get seqs 0 > Slice.Int.get seqs 1 then begin
               Array.unsafe_set order 0 1;
               Array.unsafe_set order 1 0
             end
             end
           else if ng > 2 then begin
-            let keys = Array.init ng (fun i -> Slice.get seqs i) in
+            let keys = Array.init ng (fun i -> Slice.Int.get seqs i) in
             Int_sort.sort_by_key order keys ng
           end;
           let lv = Slice.Int_list.of_slice lons in
@@ -1364,7 +1372,7 @@ let chains ways places =
           let pos = ref 0 in
           for k = 0 to ng - 1 do
             let idx = Array.unsafe_get order k in
-            let rev = Slice.get revs idx in
+            let rev = Slice.Bool.get revs idx in
             let a = Slice.Int_list.row_start lv idx
             and b = Slice.Int_list.row_end lv idx in
             let la = Slice.Int_list.row_start tv idx in
@@ -1671,8 +1679,13 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
              P.tag_keys;
              P.tag_values;
            ] (fun b out ->
-             let osm_type_c = Batch.column b P.osm_type
-             and osm_id_c = Batch.column b P.osm_id in
+             let osm_type_sc =
+               Slice.String_codes.of_slice (Batch.column b P.osm_type)
+             in
+             let rel_code =
+               Slice.String_codes.find_code osm_type_sc "relation"
+             in
+             let osm_id_v = Slice.Int.of_slice (Batch.column b P.osm_id) in
              let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
              and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
              and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
@@ -1719,14 +1732,18 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
                        | None -> ()
                        | Some (x, y, _) ->
                            let osm_type =
-                             match Slice.get osm_type_c row with
-                             | "relation" -> 2
-                             | _ -> 1
+                             if
+                               rel_code >= 0
+                               && Slice.String_codes.code osm_type_sc row
+                                  = rel_code
+                             then 2
+                             else 1
                            in
                            emit_point out ~cls:housenumber_cls
                              ~priority:hn_c.base ~min_zoom:hn_c.min_zoom
                              ~max_zoom:hn_c.max_zoom ~text ~osm_type
-                             ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y))
+                             ~osm_id:(Slice.Int.get osm_id_v row)
+                             ~lon:x ~lat:y))
       |> finish
     in
     match Build.cached_polygon_flags t.polygons with
@@ -1936,7 +1953,7 @@ let materialize_split ?(keep_cache = false) ~coarse_max_zoom db
           let n = Batch.length b in
           if n > 0 then begin
             let cls_v = Slice.Int.of_slice (Batch.column b Label.cls) in
-            let mz_c = Batch.column b Label.min_zoom in
+            let mz_v = Slice.Float.of_slice (Batch.column b Label.min_zoom) in
             let ac = ensure idx_c n
             and am = ensure idx_m n
             and ah = ensure idx_h n in
@@ -1955,7 +1972,7 @@ let materialize_split ?(keep_cache = false) ~coarse_max_zoom db
               else begin
                 Array.unsafe_set am !nm i;
                 incr nm;
-                if Slice.get mz_c i <. coarse_max_zoom then begin
+                if Slice.Float.get mz_v i <. coarse_max_zoom then begin
                   Array.unsafe_set ac !nc i;
                   incr nc
                 end
