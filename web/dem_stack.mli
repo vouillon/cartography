@@ -52,6 +52,9 @@ val window :
 val find : t -> int -> int -> int -> int option
 (** Native lookup for resident ancestor fallback. *)
 
+val changes : int ref
+(** Different when {!find} may have another answer, in any stack. *)
+
 val request : t -> wanted:(int -> bool) -> int list -> unit
 
 val blended_labels :

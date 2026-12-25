@@ -102,6 +102,9 @@ let find t z x y =
   if z < 0 || z >= 16 then None
   else List.find_map (fun p -> Int_tbl.find_opt p.lookup.(z) (key x y)) t.packs
 
+(* Counts the changes of what {!find} sees. *)
+let changes = ref 0
+
 let prepare ~aside p level left top right bottom ~on_change =
   if not (Dem_source.paged p.source) then true
   else
@@ -111,6 +114,7 @@ let prepare ~aside p level left top right bottom ~on_change =
         let place = level + (16 * aside) in
         if hits != p.previous.(place) then (
           p.previous.(place) <- hits;
+          if aside = 0 then incr changes;
           Int_tbl.clear p.lookup.(place);
           List.iter (add ~aside p) hits);
         true

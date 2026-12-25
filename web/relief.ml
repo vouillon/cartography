@@ -305,8 +305,19 @@ type contour = {
   major : bool;
 }
 
+(* Of the square of cells of [places]. *)
+let places_side = 32
+
+(* The tile that gives the heights of a cell of the finest level. *)
+type place = Unknown | Nowhere | At of resident * int
+
 type layer = {
   source : Dem_stack.t;
+  place_keys : int array;
+  places : place array;
+      (** Those looked up last ({!elevation_level_at}), forgotten when a tile comes or
+          goes: the names of a tilted view ask for thousands of heights a frame. *)
+  mutable places_at : int;  (** [Dem_stack.changes] then. *)
   program : WebGL.program Js.t;
   texture : WebGL.texture Js.t;
   mask : WebGL.texture Js.t;
@@ -457,6 +468,9 @@ let make_layer (gl : Gl.ctx) source capacity =
     lru = Lru.create ();
     pending = 0;
     visible = [];
+    place_keys = Array.make (places_side * places_side) 0;
+    places = Array.make (places_side * places_side) Unknown;
+    places_at = 0;
     reserve = [];
     level = 0;
     used = 0;
@@ -471,6 +485,10 @@ let make_layer (gl : Gl.ctx) source capacity =
     mask_rows = 1;
     mask_buf;
   }
+
+let forget_places l =
+  Array.fill l.places 0 (Array.length l.places) Unknown;
+  l.places_at <- !Dem_stack.changes
 
 let status l i =
   match Int_tbl.find_opt l.states i with None -> Missing | Some s -> s
@@ -634,6 +652,7 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
         ushort d.samples;
       l.cached <- None;
       l.tile_cached <- None;
+      forget_places l;
       Lru.add l.lru d.index ~bytes:1;
       Int_tbl.replace l.states d.index
         (Resident
@@ -1369,41 +1388,54 @@ let elevation_level_at t (frame : Map_pack.frame) ~fx ~fy =
       if nx <. 0. || nx >=. 1. || ny <. 0. || ny >=. 1. then None
       else
         let lo, hi = Dem_stack.levels l.source in
+        let n = float (1 lsl hi) in
+        let cx = int_of_float (nx *. n) and cy = int_of_float (ny *. n) in
         let rec find_z z =
-          if z < lo then None
+          if z < lo then Nowhere
           else
-            let n = float (1 lsl z) in
-            let gx = nx *. n and gy = ny *. n in
-            let tx = int_of_float (Float.floor gx)
-            and ty = int_of_float (Float.floor gy) in
-            match Dem_stack.find l.source z tx ty with
+            match
+              Dem_stack.find l.source z (cx lsr (hi - z)) (cy lsr (hi - z))
+            with
             | Some idx -> (
                 match status l idx with
-                | Resident r ->
-                    let u = gx -. float tx and v = gy -. float ty in
-                    let px =
-                      Float.max 2. (Float.min 257.999 (2. +. (256. *. u)))
-                    and py =
-                      Float.max 2. (Float.min 257.999 (2. +. (256. *. v)))
-                    in
-                    let ix = int_of_float (Float.floor px)
-                    and iy = int_of_float (Float.floor py) in
-                    let fx_t = px -. float ix and fy_t = py -. float iy in
-                    let get x y =
-                      float (Typed_array.unsafe_get r.samples ((y * 260) + x))
-                    in
-                    let s00 = get ix iy
-                    and s10 = get (ix + 1) iy
-                    and s01 = get ix (iy + 1)
-                    and s11 = get (ix + 1) (iy + 1) in
-                    let s0 = s00 +. ((s10 -. s00) *. fx_t)
-                    and s1 = s01 +. ((s11 -. s01) *. fx_t) in
-                    let s = s0 +. ((s1 -. s0) *. fy_t) in
-                    Some (r.base +. (s *. r.step), z)
+                | Resident r -> At (r, z)
                 | _ -> find_z (z - 1))
             | None -> find_z (z - 1)
         in
-        find_z hi
+        if l.places_at <> !Dem_stack.changes then forget_places l;
+        let slot =
+          (cy land (places_side - 1) * places_side) + (cx land (places_side - 1))
+        and key = (cy lsl 15) lor cx in
+        let place =
+          match l.places.(slot) with
+          | (Nowhere | At _) as p when l.place_keys.(slot) = key -> p
+          | _ ->
+              let p = find_z hi in
+              l.place_keys.(slot) <- key;
+              l.places.(slot) <- p;
+              p
+        in
+        (match place with
+        | Unknown | Nowhere -> None
+        | At (r, z) ->
+            let n = float (1 lsl z) in
+            let gx = nx *. n and gy = ny *. n in
+            let u = gx -. Float.floor gx and v = gy -. Float.floor gy in
+            let px = Float.max 2. (Float.min 257.999 (2. +. (256. *. u)))
+            and py = Float.max 2. (Float.min 257.999 (2. +. (256. *. v))) in
+            let ix = int_of_float px and iy = int_of_float py in
+            let fx_t = px -. float ix and fy_t = py -. float iy in
+            let get x y =
+              float (Typed_array.unsafe_get r.samples ((y * 260) + x))
+            in
+            let s00 = get ix iy
+            and s10 = get (ix + 1) iy
+            and s01 = get ix (iy + 1)
+            and s11 = get (ix + 1) (iy + 1) in
+            let s0 = s00 +. ((s10 -. s00) *. fx_t)
+            and s1 = s01 +. ((s11 -. s01) *. fx_t) in
+            let s = s0 +. ((s1 -. s0) *. fy_t) in
+            Some (r.base +. (s *. r.step), z))
   | _ -> None
 
 let elevation_at t frame ~fx ~fy =
