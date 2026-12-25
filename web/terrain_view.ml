@@ -90,7 +90,33 @@ in vec2 v_at;
 in float v_away;
 in highp float v_height;
 out vec4 o_colour;
-|} ^ Relief.light_glsl ^ Relief.cliffs_glsl ^ {|
+uniform highp vec4 u_paper;       // its place at the centre, east, north and up; units for a pixel
+uniform highp vec4 u_paper_at;    // units for a metre up; levels above the coarsest; rotation
+|} ^ Relief.light_glsl ^ Relief.cliffs_glsl ^ Chunk_renderer.noise_glsl ^ {|
+// The grain of the paper laid on a steep side: along it, and up.
+float paper(vec2 q, float level) {
+  float n = floor(level), t = level - n;
+  q *= exp2(n);
+  float mid = noiseGrid(q * 2.0, 0, false) - 0.5;
+  float a = 0.70 * (noiseGrid(q, 0, false) - 0.5) + 0.30 * mid;
+  float b = 0.70 * mid + 0.30 * (noiseGrid(q * 4.0, 0, false) - 0.5);
+  return 0.068 * mix(a, b, t);
+}
+float side(vec2 slope) {
+  vec2 r = u_paper_at.zw;
+  mat2 back = mat2(r.x, -r.y, r.y, r.x);
+  vec3 q = vec3(back * v_at * u_paper.w, v_height * u_paper_at.x) + u_paper.xyz;
+  vec2 s = back * slope;
+  float east = smoothstep(0.35, 0.65, s.x * s.x / dot(s, s));
+  // As fine on the screen near and far
+  float level = clamp(u_paper_at.y + log2(u_line.z / v_away), 0.0, 7.0);
+  float g = 0.0;
+  if (east > 0.0) g += east * paper(q.yz, level);
+  if (east < 1.0) g += (1.0 - east) * paper(q.xz, level);
+  // Not where it is seen edge-on
+  vec3 wide = fwidth(q) * exp2(level);
+  return g * (1.0 - smoothstep(1.0, 2.0, max(max(wide.x, wide.y), wide.z)));
+}
 float line(float interval, float phase, float grad, float width, vec2 crowded) {
   float density = grad * u_line.y / interval;
   float fade = 1.0 - smoothstep(crowded.x, crowded.y, density);
@@ -132,6 +158,8 @@ void main() {
   vec2 slope = vec2(dh.x * ay.y - dh.y * ax.y, dh.y * ax.x - dh.x * ay.x)
     * u_line.x / (abs(det) < 1e-9 ? 1e-9 : det);
   float steep = cliffs(length(slope));
+  float upright = sides(length(slope)) * max(max(a, b), c);
+  if (upright > 0.0) colour += upright * side(slope);
   if (steep > 0.0) {
     float grad = length(dh);
     float l = mix(mix(c * lines(u_lines[2], grad), lines(u_lines[1], grad), b),
@@ -451,7 +479,8 @@ let heights_from_above t (cam : Camera.t) layer =
 (* The pictures lie on the ground: they stay right as the view moves, as far as they
    reach. So at most one is drawn a frame, the near one every other time, but for those
    that would be missed. *)
-let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ready ~heights ~picture =
+let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
+    ~heights ~picture =
   let wanted = v.pictures in
   let n = Array.length wanted in
   make_pictures t n;
@@ -517,7 +546,28 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ready ~heights ~pi
         if i = 0 then t.near_version <- version
       end
     end;
-    t.pictures.(i).interval <- picture i wanted.(i);
+    let sides =
+      let layer = max 0 (i - 1) in
+      let layer = if Option.is_some t.height_views.(layer) then layer else 0 in
+      match t.height_views.(layer) with
+      | Some above when i < 3 ->
+          let c = wanted.(i) in
+          let of_pixels (a, b, k) =
+            let half = float heights_size /. 2. in
+            (half *. a /. c.dpr, half *. b /. c.dpr, half *. (1. +. k))
+          in
+          let x, y = affine c above in
+          Some
+            {
+              Chunk_renderer.heights = t.heights;
+              layer;
+              metres = 1. /. (Camera.pixels_per_unit above *. ground);
+              to_x = of_pixels x;
+              to_y = of_pixels y;
+            }
+      | _ -> None
+    in
+    t.pictures.(i).interval <- picture i ?sides wanted.(i);
     take t i;
     let c = wanted.(i) in
     t.pictures.(i).drawn <- Some ({ c with cx = c.cx }, version)
@@ -594,6 +644,20 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~dark
     [ "u_near"; "u_middle"; "u_afar"; "u_far1"; "u_far2" ];
   (* In the mountains, one sees tens of kilometres away. *)
   four "u_haze" r g b (Float.max (45_000. *. px_per_metre) (7. *. d));
+  (let from = Float.floor cam.zoom -. 4. in
+   let units = 0.32 *. Map_format.Mercator.pixels_per_unit ~zoom:from in
+   let up = units *. px_per_metre /. Camera.pixels_per_unit cam in
+   let place x =
+     let r = Float.rem x 256. in
+     if r <. 0. then r +. 256. else r
+   in
+   gl##uniform1i (u "u_noise") 2;
+   four "u_paper"
+     (place (cam.cx *. units))
+     (place (cam.cy *. units))
+     (place (h0 *. up))
+     (units /. Camera.pixels_per_unit cam);
+   four "u_paper_at" up (cam.zoom -. from) cam.cos cam.sin);
   four "u_line" px_per_metre cam.dpr d (if dark then 1. else 0.);
   gl##bindVertexArray t.vao;
   gl##uniform2f (u "u_rot") (Js.float cam.cos) (Js.float cam.sin);

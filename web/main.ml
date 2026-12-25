@@ -366,16 +366,16 @@ let draw_tilted app tilt r l =
   in
   let pending =
     Terrain_view.update tilt.view cam v ~version:app.version ~h0
+      ~ground:(Tree_layer.ground app.frame cam.cy)
       ~ready:(fun i ->
         Chunk_loader.complete (loader i)
         && Option.fold ~none:true ~some:Relief.covered (relief i))
       ~heights:(fun i c ->
         Option.iter (fun d -> Relief.draw_heights d app.frame c ~h0) (relief i))
-      ~picture:(fun i c ->
-        (* The view draws the contour lines of the steep sides of the first ones. *)
+      ~picture:(fun i ?sides c ->
         let relief = relief i in
         count
-          (Chunk_renderer.draw ?relief ~cliffs:(i >= 3) ~stage:Ground r c
+          (Chunk_renderer.draw ?relief ?sides ~stage:Ground r c
              (Chunk_loader.passes (loader i)));
         Option.fold ~none:0. ~some:(fun d -> Relief.interval d c) relief)
   in

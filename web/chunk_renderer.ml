@@ -95,13 +95,8 @@ let noise_texture (gl : Gl.ctx) =
   (* It stays bound to its unit, that nothing else uses. *)
   gl##activeTexture gl##._TEXTURE0
 
-let paper_grain_glsl =
+let noise_glsl =
   {|uniform mediump sampler2D u_noise;
-uniform vec2 u_grain_vp;
-uniform vec2 u_grain_rot;  // cosine and sine of the bearing
-uniform vec4 u_grain0;
-uniform vec4 u_grain1;
-uniform vec2 u_terrain; // woodland, rock and water; scree and shingle
 // At a point of the lattice (whole coordinates).
 float hash21(vec2 p) {
   return texelFetch(u_noise, ivec2(p) & 255, 0).r;
@@ -120,7 +115,24 @@ float noiseGrid(vec2 p, int level, bool facets) {
   f = f * f * (3.0 - 2.0 * f);
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
-float stones(vec2 q, bool shingle) {
+// On a steep side, the paper seen from above would be drawn out: it is laid on the side
+// itself ({!Terrain_view}), and left out of the pictures from above.
+float sides(float slope) { return smoothstep(0.8, 1.4, slope); }
+|}
+
+let paper_grain_glsl =
+  {|uniform vec2 u_grain_vp;
+uniform vec2 u_grain_rot;  // cosine and sine of the bearing
+uniform vec4 u_grain0;
+uniform vec4 u_grain1;
+uniform vec2 u_terrain; // woodland, rock and water; scree and shingle
+uniform highp sampler2DArray u_sides; // the heights
+uniform highp vec4 u_sides_at;        // layer, or -1; metres of the ground for a texel
+uniform highp vec3 u_sides_x;         // to their texels, from device pixels
+uniform highp vec3 u_sides_y;
+|}
+  ^ noise_glsl
+  ^ {|float stones(vec2 q, bool shingle) {
   // One jittered stone per cell. Hash in paper coordinates so the lattice
   // repeats at the camera's phase wrap even for double-sized scree cells.
   float size = shingle ? 1.0 : 2.0;
@@ -176,8 +188,22 @@ float landcover(vec2 q, float grain, float surface) {
   // Small variations in the paper break up the edges of the crowns.
   return 0.05 * (smoothstep(-0.15, 0.15, n + 0.32 * grain) - 0.5);
 }
+float height_at(vec2 p) {
+  return textureLod(u_sides, vec3(p / vec2(textureSize(u_sides, 0).xy), u_sides_at.x), 0.0).r;
+}
 vec4 paper_fill(vec4 colour) {
   if (colour.a < 0.99) return colour;
+  float lying = 1.0;
+  if (u_sides_at.x >= 0.0) {
+    vec3 at = vec3(gl_FragCoord.xy - u_grain_vp, 1.0);
+    vec2 p = vec2(dot(at, u_sides_x), dot(at, u_sides_y));
+    // Far enough apart for the precision of the heights
+    vec2 slope = vec2(height_at(p + vec2(1.5, 0.0)) - height_at(p - vec2(1.5, 0.0)),
+                      height_at(p + vec2(0.0, 1.5)) - height_at(p - vec2(0.0, 1.5)))
+      / (3.0 * u_sides_at.y);
+    lying = 1.0 - sides(length(slope));
+    if (lying == 0.0) return vec4(colour.rgb, min(colour.a, 1.0));
+  }
   // The paper turns with the map.
   vec2 d = gl_FragCoord.xy - u_grain_vp;
   d = vec2(d.x * u_grain_rot.x + d.y * u_grain_rot.y, d.y * u_grain_rot.x - d.x * u_grain_rot.y);
@@ -201,7 +227,7 @@ vec4 paper_fill(vec4 colour) {
     g += fade * textureStrength * (w.x * landcover(q0, g0, colour.a)
                                 + w.y * landcover(q1, g1, colour.a));
   }
-  return vec4(clamp(colour.rgb + g, 0.0, 1.0), min(colour.a, 1.0));
+  return vec4(clamp(colour.rgb + lying * g, 0.0, 1.0), min(colour.a, 1.0));
 }
 |}
 
@@ -314,6 +340,17 @@ type grain_locs = {
   g_terrain : [ `vec2 ] WebGL.uniformLocation Js.t;
   g_step0 : [ `vec4 ] WebGL.uniformLocation Js.t;
   g_step1 : [ `vec4 ] WebGL.uniformLocation Js.t;
+  g_sides : [ `vec4 ] WebGL.uniformLocation Js.t;
+  g_sides_x : [ `vec3 ] WebGL.uniformLocation Js.t;
+  g_sides_y : [ `vec3 ] WebGL.uniformLocation Js.t;
+}
+
+type sides = {
+  heights : WebGL.texture Js.t;
+  layer : int;
+  metres : float;
+  to_x : float * float * float;
+  to_y : float * float * float;
 }
 
 type fill_program = {
@@ -703,6 +740,7 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
 let grain_locs (gl : Gl.ctx) p =
   gl##useProgram p;
   gl##uniform1i (Gl.uniform gl p "u_noise") 2;
+  gl##uniform1i (Gl.uniform_if_used gl p "u_sides") Perspective.unit_;
   {
     g_vp = Gl.uniform gl p "u_grain_vp";
     g_rot = Gl.uniform gl p "u_grain_rot";
@@ -710,6 +748,9 @@ let grain_locs (gl : Gl.ctx) p =
     g_terrain = Gl.uniform_if_used gl p "u_terrain";
     g_step0 = Gl.uniform_if_used gl p "u_grain0";
     g_step1 = Gl.uniform_if_used gl p "u_grain1";
+    g_sides = Gl.uniform_if_used gl p "u_sides_at";
+    g_sides_x = Gl.uniform_if_used gl p "u_sides_x";
+    g_sides_y = Gl.uniform_if_used gl p "u_sides_y";
   }
 
 let fill_program gl ~name ~fragment ~has_grain =
@@ -2076,12 +2117,18 @@ let terrain_strength stops zoom =
 
 type stage = All | Ground | Raised of Perspective.t
 
-let draw ?labels ?relief ?cliffs ?(stage = All) t (cam : Camera.t) passes =
+let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
   let gl = t.gl and m = t.manifest in
   let bw = gl##.drawingBufferWidth and bh = gl##.drawingBufferHeight in
   let w = float bw and h = float bh in
   gl##viewport 0 0 bw bh;
+  Option.iter
+    (fun s ->
+      gl##activeTexture (gl##._TEXTURE0 + Perspective.unit_);
+      gl##bindTexture gl##._TEXTURE_2D_ARRAY_ s.heights;
+      gl##activeTexture gl##._TEXTURE0)
+    sides;
   let r, g, b, a = Line_program.premultiplied m.background in
   gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
   if t.depth then gl##clearDepth (Js.float 1.);
@@ -2140,6 +2187,19 @@ let draw ?labels ?relief ?cliffs ?(stage = All) t (cam : Camera.t) passes =
       and ik1 = ppu1 /. ppu
       and w1 = shown *. blend in
       gl##uniform2f locs.g_terrain (Js.float cover) (Js.float stones);
+      (match sides with
+      | None ->
+          gl##uniform4f locs.g_sides (Js.float (-1.)) (Js.float 1.)
+            (Js.float 0.) (Js.float 0.)
+      | Some s ->
+          let three l (x, y, z) =
+            gl##uniform3f l (Js.float x) (Js.float y) (Js.float z)
+          in
+          gl##uniform4f locs.g_sides
+            (Js.float (float s.layer))
+            (Js.float s.metres) (Js.float 0.) (Js.float 0.);
+          three locs.g_sides_x s.to_x;
+          three locs.g_sides_y s.to_y);
       gl##uniform2f locs.g_vp (Js.float (w /. 2.)) (Js.float (h /. 2.));
       gl##uniform2f locs.g_rot (Js.float cam.cos) (Js.float cam.sin);
       gl##uniform4f locs.g_step0 (Js.float gx0) (Js.float gy0) (Js.float ik0)
@@ -3789,7 +3849,7 @@ let draw ?labels ?relief ?cliffs ?(stage = All) t (cam : Camera.t) passes =
          above terrain. Composite once even with a fallback tier. *)
       let landcover (l : Map_manifest.layer) = l.z >= 10 && l.z < 20 in
       draw_layers landcover;
-      let n = Relief.draw ?cliffs dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
+      let n = Relief.draw ~cliffs:(Option.is_none sides) dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
       Line_program.invalidate_tex1 t.line;
       current := `None;
       calls := !calls + n;
