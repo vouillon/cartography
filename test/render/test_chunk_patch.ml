@@ -68,15 +68,27 @@ let sample n =
   Buffer.sub b 0 n
 
 let test_zlib () =
-  let differ = ref 0 and total = ref 0 and size = ref 0 in
+  let differ = ref 0
+  and inflate_err = ref 0
+  and total = ref 0
+  and size = ref 0 in
   let one s =
     incr total;
     size := !size + String.length s;
-    if Zlib_deflate.raw s <> Deflate.deflate_raw ~level:6 s then begin
+    let z = Zlib_deflate.raw s in
+    let z6 = Deflate.deflate_raw ~level:6 s in
+    if z <> z6 then begin
       if !differ = 0 then
         Printf.printf "     first difference: %d bytes\n" (String.length s);
       incr differ
-    end
+    end;
+    let check_inf raw =
+      match Zlib_inflate.raw ~length:(String.length s) raw with
+      | got when String.equal got s -> ()
+      | _ | (exception Container.Format_error _) -> incr inflate_err
+    in
+    check_inf z;
+    if String.length s <= 50_000 then check_inf (Deflate.deflate_raw ~level:9 s)
   in
   for n = 0 to 300 do
     one (sample n);
@@ -121,7 +133,45 @@ let test_zlib () =
     (Printf.sprintf "zlib level 6: the same bytes on %d strings (%d MB)" !total
        (!size / 1_000_000))
     (!differ = 0)
-    (Printf.sprintf "%d differ" !differ)
+    (Printf.sprintf "%d differ" !differ);
+  check
+    (Printf.sprintf "Zlib_inflate: round-trip on %d strings (levels 6 & 9)"
+       !total)
+    (!inflate_err = 0)
+    (Printf.sprintf "%d failed" !inflate_err);
+  let base = sample 10_000 in
+  let z = Zlib_deflate.raw base in
+  let padded = "prefix" ^ z ^ "suffix" in
+  check "Zlib_inflate: slice (?pos, ?len) and exact-length checks"
+    (Zlib_inflate.raw ~pos:6 ~len:(String.length z) ~length:(String.length base)
+       padded
+     = base
+    &&
+    match Zlib_inflate.raw ~length:(String.length base - 1) z with
+    | _ -> false
+    | exception Container.Format_error _ -> true)
+    "";
+  let bad_ok = ref true in
+  for _ = 1 to 10_000 do
+    let m =
+      let b = Bytes.of_string z in
+      let n = Bytes.length b in
+      for _ = 1 to 1 + int 3 do
+        if n > 0 then
+          let i = int n in
+          Bytes.set b i
+            (Char.chr (Char.code (Bytes.get b i) lxor (1 + int 255)))
+      done;
+      let s = Bytes.to_string b in
+      if int 3 = 0 && n > 0 then String.sub s 0 (int n) else s
+    in
+    match Zlib_inflate.raw ~length:(String.length base) m with
+    | _ -> ()
+    | exception Container.Format_error _ -> ()
+    | exception _ -> bad_ok := false
+  done;
+  check "Zlib_inflate: 10,000 corrupt streams raise Format_error only" !bad_ok
+    ""
 
 (* ---- Patches of strings ---- *)
 

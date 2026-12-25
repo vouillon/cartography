@@ -308,21 +308,102 @@ let encode_gen ~zigzag values =
       unary.nbits <- !u_bits
     end
     else begin
-      put blocks k 8;
-      let mask = if k >= Sys.int_size - 1 then max_int else (1 lsl k) - 1 in
-      for j = 0 to m - 1 do
-        let v = Array.unsafe_get arr (base + j) in
-        let q = v lsr k in
-        put blocks (v land mask) k;
-        let c = Int.min q cap in
-        put unary (1 lsl c) (c + 1);
-        if q >= cap then begin
-          let l = bit_length (q - cap) in
-          put esc l 6;
-          put esc (q - cap) l
-        end
-      done;
-      flush blocks
+      (* 31-bit (wasm_of_ocaml) and 32-bit (js_of_ocaml) fast path: unboxed int
+         accumulators for unary (<= 24 bits) and k <= 22 remainders (<= 29 bits). *)
+      ensure_writer unary ((m * 3) + 4);
+      let ub = unary.b and up = ref unary.pos in
+      let u_acc = ref unary.cur and u_bits = ref unary.nbits in
+      if k = 0 then begin
+        ensure_writer blocks 2;
+        Bytes.unsafe_set blocks.b blocks.pos '\000';
+        blocks.pos <- blocks.pos + 1;
+        for j = 0 to m - 1 do
+          let q = Array.unsafe_get arr (base + j) in
+          let c = if q < cap then q else cap in
+          u_acc := !u_acc lor (1 lsl (!u_bits + c));
+          u_bits := !u_bits + c + 1;
+          while !u_bits >= 8 do
+            Bytes.unsafe_set ub !up (Char.unsafe_chr (!u_acc land 0xff));
+            incr up;
+            u_acc := !u_acc lsr 8;
+            u_bits := !u_bits - 8
+          done;
+          if q >= cap then begin
+            let d = q - cap in
+            let l = bit_length d in
+            put esc l 6;
+            put esc d l
+          end
+        done
+      end
+      else if k <= 22 then begin
+        ensure_writer blocks (1 + (((m * k) + 7) lsr 3) + 4);
+        let bb = blocks.b and bp = ref blocks.pos in
+        Bytes.unsafe_set bb !bp (Char.unsafe_chr k);
+        incr bp;
+        let b_acc = ref 0 and b_bits = ref 0 in
+        let mask = (1 lsl k) - 1 in
+        for j = 0 to m - 1 do
+          let v = Array.unsafe_get arr (base + j) in
+          let q = v lsr k in
+          b_acc := !b_acc lor ((v land mask) lsl !b_bits);
+          b_bits := !b_bits + k;
+          while !b_bits >= 8 do
+            Bytes.unsafe_set bb !bp (Char.unsafe_chr (!b_acc land 0xff));
+            incr bp;
+            b_acc := !b_acc lsr 8;
+            b_bits := !b_bits - 8
+          done;
+          let c = if q < cap then q else cap in
+          u_acc := !u_acc lor (1 lsl (!u_bits + c));
+          u_bits := !u_bits + c + 1;
+          while !u_bits >= 8 do
+            Bytes.unsafe_set ub !up (Char.unsafe_chr (!u_acc land 0xff));
+            incr up;
+            u_acc := !u_acc lsr 8;
+            u_bits := !u_bits - 8
+          done;
+          if q >= cap then begin
+            let d = q - cap in
+            let l = bit_length d in
+            put esc l 6;
+            put esc d l
+          end
+        done;
+        if !b_bits > 0 then begin
+          Bytes.unsafe_set bb !bp (Char.unsafe_chr !b_acc);
+          incr bp
+        end;
+        blocks.pos <- !bp
+      end
+      else begin
+        put blocks k 8;
+        let mask = if k >= Sys.int_size - 1 then max_int else (1 lsl k) - 1 in
+        for j = 0 to m - 1 do
+          let v = Array.unsafe_get arr (base + j) in
+          let q = v lsr k in
+          put blocks (v land mask) k;
+          let c = if q < cap then q else cap in
+          u_acc := !u_acc lor (1 lsl (!u_bits + c));
+          u_bits := !u_bits + c + 1;
+          while !u_bits >= 8 do
+            Bytes.unsafe_set ub !up (Char.unsafe_chr (!u_acc land 0xff));
+            incr up;
+            u_acc := !u_acc lsr 8;
+            u_bits := !u_bits - 8
+          done;
+          if q >= cap then begin
+            let d = q - cap in
+            let l = bit_length d in
+            put esc l 6;
+            put esc d l
+          end
+        done;
+        flush blocks
+      end;
+      unary.pos <- !up;
+      unary.cur <- !u_acc;
+      unary.nbits <- !u_bits
     end;
     first := !first + m
   done;

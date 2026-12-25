@@ -1929,11 +1929,13 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
               | None -> Promise.resolve Patches.nothing
               | Some t -> Patches.plan t ~chunks ~pages
             in
-            jobs v.v_patches ~chunks:p.chunks ~pages:p.pages
-            |> Promise.then_ (fun l ->
-                jobs v.v_routing_patches ~chunks:p.routing_chunks
-                  ~pages:p.routing_pages
-                |> Promise.map (Patches.both l)))
+            let map_p = jobs v.v_patches ~chunks:p.chunks ~pages:p.pages
+            and route_p =
+              jobs v.v_routing_patches ~chunks:p.routing_chunks
+                ~pages:p.routing_pages
+            in
+            map_p
+            |> Promise.then_ (fun l -> route_p |> Promise.map (Patches.both l)))
         |> Promise.map (fun jobs ->
             (p, jobs, fetch_bytes store p (sources v) ~jobs))
       in
