@@ -17,7 +17,9 @@ val coords : order:int -> int -> int * int
 
 val of_lon_lat : int -> int -> int
 (** The key of a point given as longitude and latitude in units of 10{^ -7}
-    degree (the OSM fixed-point coordinates), on a curve of order 31. *)
+    degree (the OSM fixed-point coordinates), on a curve of order 31.
+    Coordinates outside [[-180°, 180°] × [-90°, 90°]] are clamped to the
+    boundary. *)
 
 val of_mercator : float -> float -> int
 (** The key of a point given in Web Mercator metres (EPSG:3857, sphere of radius

@@ -5593,7 +5593,11 @@ pub unsafe extern "C" fn osmk_dict_probe_batch(
         let found = loop {
             let c = unsafe { *slots.add(i) };
             if c < 0 {
-                break -(i as i32) - 1;
+                break if i < 0x8000_0000 {
+                    (-(i as i64) - 1) as i32
+                } else {
+                    -1
+                };
             }
             let cu = c as usize;
             let (ptr, len) = if cu < base_n {

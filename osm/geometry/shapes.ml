@@ -132,7 +132,8 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
            then emit_empty o ~complete:false ~diag:""
            else
              let lo = Slice.Int_list.row_start lons_v row
-             and hi = Slice.Int_list.row_end lons_v row in
+             and hi = Slice.Int_list.row_end lons_v row
+             and la_lo = Slice.Int_list.row_start lats_v row in
              let len = hi - lo in
              if len = 0 then emit_empty o ~complete:false ~diag:""
              else if len < 2 then
@@ -143,12 +144,12 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
                (* Single closed way: deduplicate directly from Bigarray into reusable
                   batch scratch arrays with zero per-row array allocations. *)
                let x0 = Slice.Int_list.elem lons_v lo
-               and y0 = Slice.Int_list.elem lats_v lo in
+               and y0 = Slice.Int_list.elem lats_v la_lo in
                let stop = ref (hi - 1) in
                while
                  !stop > lo
                  && Slice.Int_list.elem lons_v !stop = x0
-                 && Slice.Int_list.elem lats_v !stop = y0
+                 && Slice.Int_list.elem lats_v (la_lo + (!stop - lo)) = y0
                do
                  decr stop
                done;
@@ -167,7 +168,7 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
                let m = ref 1 in
                for k = lo + 1 to !stop do
                  let x = Slice.Int_list.elem lons_v k
-                 and y = Slice.Int_list.elem lats_v k in
+                 and y = Slice.Int_list.elem lats_v (la_lo + (k - lo)) in
                  let prev = !m - 1 in
                  if
                    x <> Array.unsafe_get xs prev

@@ -537,8 +537,9 @@ let append_tail d s =
   end
 
 let rehash_slots d ix code =
+  let old_slots = ix.slots in
   let slots =
-    Engine_buffer.create Engine_buffer.int32 (capacity_for (2 * (ix.count + 1)))
+    Engine_buffer.create Engine_buffer.int32 (capacity_for (ix.count + 1))
   in
   if d.base = 0 && d.offheap_tail then begin
     let tb = d.tail_buf in
@@ -562,7 +563,8 @@ let rehash_slots d ix code =
       insert_new slots (hash_code d c) c
     done
   end;
-  ix.slots <- slots
+  ix.slots <- slots;
+  ignore (Engine_buffer.try_destroy old_slots : bool)
 
 let append_offheap_chars d (src : chars) ~pos ~len =
   let tb =
@@ -976,6 +978,7 @@ let intern_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos ~len
                   let c =
                     if
                       ix.slots == orig_slots
+                      && orig_cap <= 1 lsl 31
                       && Int32.equal (A.unsafe_get orig_slots slot) empty_slot
                       && 2 * (ix.count + 1) <= orig_cap
                     then begin

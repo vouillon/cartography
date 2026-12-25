@@ -2156,9 +2156,15 @@ value caml_osmk_check_sorted_i32_offheap_dict_byte(value *argv, int argn)
 intnat caml_osmk_check_bounds_i32(value src, intnat pos, intnat len, intnat limit)
 {
   if (len == 0) return -1;
-  int32_t lim32 = limit > 2147483647LL ? 2147483647 : (limit < 0 ? 0 : (int32_t)limit);
-  return (intnat)osmk_check_bounds_i32(
-      (const int32_t *)Caml_ba_data_val(src) + pos, (uintptr_t)len, lim32);
+  const int32_t *p = (const int32_t *)Caml_ba_data_val(src) + pos;
+  if (limit >= 2147483648LL) {
+    for (intnat i = 0; i < len; i++) {
+      if (p[i] < 0) return i;
+    }
+    return -1;
+  }
+  int32_t lim32 = limit < 0 ? 0 : (int32_t)limit;
+  return (intnat)osmk_check_bounds_i32(p, (uintptr_t)len, lim32);
 }
 
 value caml_osmk_check_bounds_i32_byte(value src, value pos, value len, value limit)

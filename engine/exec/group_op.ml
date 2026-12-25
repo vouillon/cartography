@@ -1350,6 +1350,7 @@ let hash_group_by_impl ?scratch ?max_groups:max_groups_opt ?on_overflow
       emit_gids order sort_sink;
       ngroups := 0;
       null_gid := -1;
+      rows_seen := 0;
       Array.fill !ht_gids 0 !ht_size (-1)
     end
   in
