@@ -644,13 +644,21 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0 ~ground
   (* As the view moves, a picture drawn a little before will do; they are all as they
      should be shortly after it stops. *)
   let moving = time -. t.moved <. 120. in
+  (* When the map turns, a wider picture under it fills the corners, a little less sharp.
+     Nothing is under the last one. *)
+  let slack i =
+    if i = 0 then (0.07, 35.)
+    else if i = n - 1 then (0.09, 8.)
+    else if i = 1 then (0.09, 25.)
+    else (0.18, 20.)
+  in
   let near_enough i (c : Camera.t) (w : Camera.t) =
     let x, y = Camera.offset w (c.cx, c.cy) in
-    let reach = if i = 0 then 0.07 else 0.09 in
+    let reach, turn = slack i in
     Float.abs x <=. reach *. w.width
     && Float.abs y <=. reach *. w.height
     && Float.abs (c.zoom -. w.zoom) <=. (if i = 0 then 0.06 else 0.1)
-    && Float.abs (Camera.difference c.bearing w.bearing) <=. 8.
+    && Float.abs (Camera.difference c.bearing w.bearing) <=. turn
   in
   let same i c n =
     n = version && not (news (contents i c) t.pictures.(i).contents)
@@ -673,12 +681,14 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0 ~ground
     | Some (c, _) ->
         let w = wanted.(i) in
         let x, y = Camera.offset w (c.cx, c.cy) in
-        let reach = if i = 0 then 0.45 else 0.12 in
+        let reach =
+          if i = 0 then 0.45 else if i = 1 || i = n - 1 then 0.12 else 0.24
+        in
         Float.abs (c.zoom -. w.zoom) >. 0.5
         || Float.abs x >. reach *. w.width
         || Float.abs y >. reach *. w.height
-        || i > 0
-           && Float.abs (Camera.difference c.bearing w.bearing) >. 15.
+        || Float.abs (Camera.difference c.bearing w.bearing)
+           >. if i = 0 then 60. else if i = n - 1 then 15. else 35.
   in
   (* Drawn without its relief, the ground would be flat for a moment: rather what was drawn
      before, or what is under it. Not for ever, should the heights never come. *)
