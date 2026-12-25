@@ -32,6 +32,8 @@ let corners ~get ~ground groups =
   let rise = Array.make total 1. in
   let nx = Array.make total 0. and ny = Array.make total 0. in
   let nz = Array.make total 1. in
+  (* Of a face completed by the wall under one of its sides ([both] below). *)
+  let completed = Bytes.make total '\000' in
   (* The length of [nx, ny], the same for a face. *)
   let across = Array.make total 0. in
   let rec power n = if n >= total then n else power (2 * n) in
@@ -84,6 +86,7 @@ let corners ~get ~ground groups =
           end
           else -1
         in
+        if both >= 0 then Bytes.fill completed lo (hi - lo) '\001';
         for o = lo to hi - 1 do
           let x = xs.(o) and y = ys.(o) in
           (* The last point is the first one. *)
@@ -173,7 +176,12 @@ let corners ~get ~ground groups =
              byte (4 * o) rise.(o);
              byte ((4 * o) + 1) (0.5 +. (0.5 *. !sx /. n));
              byte ((4 * o) + 2) (0.5 +. (0.5 *. !sy /. n));
-             byte ((4 * o) + 3) (0.5 +. (0.5 *. !sz /. n))
+             (* Below the middle, for the light of that wall. *)
+             byte
+               ((4 * o) + 3)
+               (if Char.equal (Bytes.get completed o) '\001' then
+                  Float.min (127. /. 255.) (0.5 -. (0.5 *. !sz /. n))
+                else 0.5 +. (0.5 *. !sz /. n))
            end
          done;
          at + g.count)

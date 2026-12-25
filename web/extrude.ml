@@ -126,6 +126,11 @@ let corners ~mask ~shift =
 uniform mediump sampler2D u_corners;
 uniform int u_shift;
 vec4 corner_of(int i) { i += u_shift; return texelFetch(u_corners, ivec2(i & %d, i >> %d), 0); }
+// Down instead of up: of a face completed by the wall under it.
+vec3 normal_of(vec4 c) {
+  vec3 n = 2.0 * c.yzw - 1.0;
+  return normalize(vec3(n.xy, abs(n.z)));
+}
 |}
     mask shift
 
@@ -142,7 +147,7 @@ void main() {
   float foot = lift_of(style.x), lift = lift_of(style.y);
   v_colour = colour_of(style);
   grain(0.5 * (foot + lift));
-  vec3 n = normalize(2.0 * c.yzw - 1.0);
+  vec3 n = normal_of(c);
   v_shade = max(0.66, 1.0 + u_diffuse * (dot(n, u_light) - u_light.z));
   gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), mix(foot, lift, c.x));
   gl_Position.z += behind(style) * gl_Position.w;
@@ -233,6 +238,14 @@ float top(int i, float foot, float roof) { return mix(foot, roof, corner_of(i).x
 const vec2 small = vec2(0.3, 1.0);
 float darker(float metres) { return 0.6; }
 const float at_foot = 0.0;
+uniform vec3 u_light;  // as of the slopes
+uniform float u_diffuse;
+// At the foot of a dome, some stand for a part of it ({!Slopes}): of its light.
+bool of_dome(int seg) { return corner_of(seg).w < 0.499; }
+float shade_at(int i) {
+  vec3 n = normal_of(corner_of(i));
+  return max(0.66, 1.0 + u_diffuse * (dot(n, u_light) - u_light.z));
+}
 |}
      else
        {|
@@ -240,6 +253,8 @@ float top(int i, float foot, float roof) { return roof; }
 const vec2 small = vec2(3.0, 9.0);
 float darker(float metres) { return clamp((metres - 10.0) / 35.0, 0.0, 1.0); }
 const float at_foot = 1.0;
+bool of_dome(int seg) { return false; }
+float shade_at(int i) { return 1.0; }
 |})
   ^ {|
 // Of the walls in the shade and in the light, more at the foot: of a low one, a high one.
@@ -276,6 +291,10 @@ void main() {
   // The small recesses of a front, of one shade: they would shimmer as the map moves.
   float seen = smoothstep(small.x, small.y, length(d));
   v_light = vec2(0.5 + 0.5 * seen * dot(n, u_tilted == 1 ? vec2(-0.93, -0.1) : vec2(-0.65, 0.76)), up ? 1.0 : 0.0);
+  if (of_dome(seg)) {
+    v_shades = vec3(0.0, 1.0, 0.0);
+    v_light.x = shade_at((corner & 1) == 1 ? seg + 1 : seg);
+  }
   gl_Position = placed((corner & 1) == 1 ? b : a, up ? top((corner & 1) == 1 ? seg + 1 : seg, foot, roof) : foot);
   // Behind the roofs they carry; of two walls at the same place, a tower on the front of
   // its building, the higher one is seen.
@@ -724,6 +743,11 @@ let use t part v =
     three "u_low" low;
     three "u_high" high;
     one "u_bias" (Float.max 5e-6 (1e-4 *. grown))
+  (* From the top left of the screen, 40 degrees over the horizon. *)
+  and light () =
+    let e, n = Camera.unturn v.cam (-0.5) 0.58 in
+    three "u_light" (e, n, 0.643);
+    one "u_diffuse" (if v.dark then 0.5 else 0.3)
   in
   match part with
   | Contact -> one "u_strength" grown
@@ -745,9 +769,13 @@ let use t part v =
       one "u_opacity" grown;
       four "u_over" (0., 0., 0., -1.);
       gl##uniform2f (loc "u_bevel") (Js.float 0.) (Js.float 0.)
-  | Walls | Slope_walls ->
+  | Walls ->
       rate ();
       walls ()
+  | Slope_walls ->
+      rate ();
+      walls ();
+      light ()
   | Edges ->
       rate ();
       one "u_half_width" (0.5 *. dpr);
@@ -756,10 +784,7 @@ let use t part v =
   | Slopes ->
       rate ();
       roof ();
-      (* The light comes from the top left of the screen, 40 degrees over the horizon. *)
-      let e, n = Camera.unturn v.cam (-0.5) 0.58 in
-      three "u_light" (e, n, 0.643);
-      one "u_diffuse" (if v.dark then 0.5 else 0.3)
+      light ()
 
 let set_over t colour =
   let c : Map_pack.colour =

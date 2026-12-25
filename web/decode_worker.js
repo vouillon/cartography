@@ -169,6 +169,7 @@ function writeTallTextures(plan, pointsView, originY, dst, oTallRows, tallRowsPa
   const ny = new Float64Array(total);
   const nz = new Float64Array(total);
   nz.fill(1);
+  const completed = new Uint8Array(total);  // as in Slopes
   const across = new Float64Array(total);
   let pow = 16;
   while (pow < total) pow *= 2;
@@ -217,6 +218,7 @@ function writeTallTextures(plan, pointsView, originY, dst, oTallRows, tallRowsPa
       const d = far(lo + 1) - far(lo);
       both = d > 0.5 * l ? lo + 1 : d < -0.5 * l ? lo : -1;
     }
+    if (both >= 0) completed.fill(1, lo, hi);
     for (let o = lo; o < hi; o++) {
       const x = xs[o], y = ys[o];
       const p = o === hi - 1 && o > lo + 2 ? lo : o;  // the last point is the first one
@@ -299,7 +301,9 @@ function writeTallTextures(plan, pointsView, originY, dst, oTallRows, tallRowsPa
         dst[off] = toByte(rise[o]);
         dst[off + 1] = toByte(0.5 + (0.5 * sx) / n);
         dst[off + 2] = toByte(0.5 + (0.5 * sy) / n);
-        dst[off + 3] = toByte(0.5 + (0.5 * sz) / n);
+        dst[off + 3] = completed[o]
+          ? Math.min(127, toByte(0.5 - (0.5 * sz) / n))
+          : toByte(0.5 + (0.5 * sz) / n);
       }
     }
     cur += g.pCount;
