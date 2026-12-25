@@ -3582,9 +3582,13 @@ A Luxembourg region at z14 around the centre: 55 map and 324 routing chunks, 15.
 downloaded in 1.6 s locally. `navigator.storage.persist()` is asked; headless Chrome
 answers false (no site engagement), so the store is "best effort" there.
 
-Tests: `web/test/offline.sh` (driver `offline.mjs`) runs its own server and browser
-profile under `_build-offline/run` (OPFS lives in the profile; never `/tmp`),
-and checks: (a) a second load of a view and a route makes no range request (server
+Tests: `web/test/offline.sh` (driver `offline.mjs`) runs up to four checks at a time
+(`JOBS=N`; half the cores at most, fewer when memory is short or the machine is busy),
+each in a process with a server, a site and browser profiles of its own under
+`_build-offline/run` (OPFS lives in the profile; never `/tmp`); (h) and (i) are cut in four
+parts, which repeat the cases that they compare with. `JOBS=1` runs all in turn, which the
+load times that (a) reports need; what is measured (bench, `OFFLINE_PAIR`) always runs alone.
+It checks: (a) a second load of a view and a route makes no range request (server
 log); (b) server killed: reload and browser restart give the same pixels and route;
 (c) a map and a cell pack regenerated under the same name: the new identities, old
 files removed, the drawing and route equal the new version without the store, and a page

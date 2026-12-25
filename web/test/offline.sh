@@ -27,6 +27,9 @@
 #                                        REGIONS="luxembourg paris" for a and b;
 #                                        OSM_NG_GL as the other tests, OSM_NG_BUILD_DIR;
 #                                        OFFLINE_TIMEOUT, default 5400 s: the whole run;
+#                                        JOBS=N: as many checks at a time (default: half the
+#                                        cores, 4 at most, fewer when memory is short; 1: one
+#                                        after the other, for the load times of a);
 #                                        OFFLINE_QUERY=K=V&...: added to every page's URL;
 #                                        OFFLINE_SHOT=FILE.png: the drawer with an update, in g,
 #                                        and FILE-light.png, FILE-dark.png: with the settings, in i;
@@ -171,6 +174,14 @@ if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then
     before=$WORK/pair-routing/$n/pair.rcells n=$((n + 1))
   done
 fi
+# About 1.5 GB for each check that runs: the browser, its GPU process and the server.
+if [ -z "${JOBS:-}" ]; then
+  JOBS=$(($(nproc) / 2)); [ "$JOBS" -le 4 ] || JOBS=4
+  free=$(awk '/^MemAvailable/ { print int($2 / 1500000) }' /proc/meminfo)
+  [ "$JOBS" -le "$free" ] || JOBS=$free
+  [ "$JOBS" -ge 1 ] || JOBS=1
+fi
+export JOBS
 PORT=${PORT:-$(python3 web/test/free_port.py)}
 python3 - "$WORK" "$PORT" "$ROOT" "$REGEN" "$PACKS" "${OSM_NG_GL:-swiftshader}" "$CHECKS" "$REGIONS" <<'PY'
 import json, os, sys
@@ -178,7 +189,7 @@ work, port, root, regen, packs, gl, checks, regions = sys.argv[1:9]
 site = f'{work}/site'
 plan = {'base': f'http://127.0.0.1:{port}/', 'port': int(port), 'site': site, 'serve': f'{root}/web/serve.py',
         'log': f'{work}/http.log', 'work': work, 'gl': gl, 'relay': f'{work}/relay',
-        'checks': checks.split(), 'regions': [], 'timeout_s': int(os.environ.get('OFFLINE_TIMEOUT', '5400')),
+        'checks': checks.split(), 'jobs': int(os.environ['JOBS']), 'regions': [], 'timeout_s': int(os.environ.get('OFFLINE_TIMEOUT', '5400')),
         'query': os.environ.get('OFFLINE_QUERY', ''), 'shot': os.environ.get('OFFLINE_SHOT', '')}
 lux_native = f'{packs}/luxembourg.routing'
 if 'luxembourg' in regions.split() and os.path.exists(f'{site}/data/luxembourg.rcells'):
