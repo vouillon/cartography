@@ -163,44 +163,54 @@ module Lifted = struct
 end
 
 (* The tags of a relation (Rules.lift), from its own tags and the tags of its member
-   ways, one row per member way. *)
+   ways, one row per member way. Check [Rules.is_feature own] first so the ~99% of
+   multipolygons with their own feature tags skip decoding member way tag lists. *)
 let lift ~own_keys ~own_values ~role ~way_keys ~way_values =
   Agg.udf_record "lift" Lifted.def
     [ own_keys; own_values; role; way_keys; way_values ] (fun g out ->
       let column e = Group.column g e in
       let own_keys = column own_keys and own_values = column own_values in
-      let role = column role
-      and way_keys = column way_keys
-      and way_values = column way_values in
-      let outer =
-        List.filter_map
-          (fun i ->
-            match Slice.get_opt role i with
-            | Some "inner" -> None
-            | _ -> (
-                match
-                  (Slice.get_opt way_keys i, Slice.get_opt way_values i)
-                with
-                | Some ks, Some vs -> Some (Rules.zip ks vs)
-                | _ -> Some [] (* untagged, or missing *)))
-          (List.init (Group.length g) Fun.id)
-      in
+      let own = Rules.zip (Slice.get own_keys 0) (Slice.get own_values 0) in
       let tags, lifted =
-        Rules.lift
-          ~own:(Rules.zip (Slice.get own_keys 0) (Slice.get own_values 0))
-          ~outer
+        if Rules.is_feature own then Rules.lift ~own ~outer:[]
+        else
+          let role = column role
+          and way_keys = column way_keys
+          and way_values = column way_values in
+          let outer =
+            List.filter_map
+              (fun i ->
+                match Slice.get_opt role i with
+                | Some "inner" -> None
+                | _ -> (
+                    match
+                      (Slice.get_opt way_keys i, Slice.get_opt way_values i)
+                    with
+                    | Some ks, Some vs -> Some (Rules.zip ks vs)
+                    | _ -> Some [] (* untagged, or missing *)))
+              (List.init (Group.length g) Fun.id)
+          in
+          Rules.lift ~own ~outer
       in
       Record.set out Lifted.tag_keys (List.map fst tags);
       Record.set out Lifted.tag_values (List.map snd tags);
       Record.set out Lifted.old_style lifted)
 
 let relations base ~ways =
+  (* Filter [rel_tags] down to area relations before grouping tags so non-area
+     relations (routes, restrictions, public transport) are never grouped. *)
   let own_tags =
-    tag_lists base.rel_tags ~owner:Rel_tags.rel ~key:Rel_tags.key
-      ~value:Rel_tags.value
+    Q.scan base.rel_tags
     |> Q.semi_join
          ~on:[ (Rel_tags.rel, Rel_tags.rel) ]
          (area_relations base |> Q.alias "area")
+    |> Q.filter (Rules.kept_key Rel_tags.key)
+    |> Q.group_by [ Rel_tags.rel ]
+         [
+           Agg.list Rel_tags.key |> as_ "tag_keys";
+           Agg.list Rel_tags.value |> as_ "tag_values";
+           Agg.max (Rules.significant_key Rel_tags.key) |> as_ "significant";
+         ]
   in
   way_members base
   |> Q.order_by [ Rel_members.member ]
@@ -355,6 +365,34 @@ module Line_raw = struct
   let tag_values = Table.list def Type.string "tag_values"
 end
 
+(* Per-domain cache for [Ways.kind] dictionary codes ("area" and "coastline"), keyed by
+   integer [dict_key] so [Dict.lock] is not taken on every batch. *)
+type kind_code_cache = {
+  mutable kc_dict : Slice.String_codes.dict_key option;
+  mutable kc_size : int;
+  mutable kc_area : int;
+  mutable kc_coast : int;
+}
+
+let kind_code_dls =
+  Domain.DLS.new_key (fun () ->
+      { kc_dict = None; kc_size = -1; kc_area = -1; kc_coast = -1 })
+
+let lookup_kind_codes kind_c =
+  let c = Domain.DLS.get kind_code_dls in
+  let sz = Slice.String_codes.dict_size kind_c in
+  match c.kc_dict with
+  | Some d when Slice.String_codes.same_dict_key d kind_c && c.kc_size = sz ->
+      (c.kc_area, c.kc_coast)
+  | _ ->
+      let ca = Slice.String_codes.find_code kind_c "area"
+      and cc = Slice.String_codes.find_code kind_c "coastline" in
+      c.kc_dict <- Some (Slice.String_codes.dict_key kind_c);
+      c.kc_size <- sz;
+      c.kc_area <- ca;
+      c.kc_coast <- cc;
+      (ca, cc)
+
 let polygons_and_split_coast ~areas ~shapes ~ways ~relations ~absorbed ~w_coast
     ~coast_lock =
   let relation_polygons =
@@ -414,8 +452,7 @@ let polygons_and_split_coast ~areas ~shapes ~ways ~relations ~absorbed ~w_coast
            let kind_c =
              Slice.String_codes.of_slice (Batch.column b Ways.kind)
            in
-           let code_area = Slice.String_codes.find_code kind_c "area"
-           and code_coast = Slice.String_codes.find_code kind_c "coastline" in
+           let code_area, code_coast = lookup_kind_codes kind_c in
            let abs_v = Slice.Bool.of_slice (Batch.column b is_abs) in
            let first_v =
              Slice.Int.of_slice (Batch.column b Way_shapes.first_node)

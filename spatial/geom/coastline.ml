@@ -1081,20 +1081,26 @@ let vertex_bits = 20
 let fragment_id way v = ((way + id_bias) lsl vertex_bits) lor v
 
 let cut_node way v ~at_end =
-  -(1 + ((fragment_id way v lsl 1) lor if at_end then 1 else 0))
+  let fid = fragment_id way v in
+  let raw = (fid lsl 1) lor if at_end then 1 else 0 in
+  if raw >= 0 then -(1 + raw)
+  else
+    (* Negative [fid] (way < -id_bias): keep bit 62 and bit 59 set so the result is
+       always strictly negative and disjoint from positive OSM ids and [border_node]. *)
+    min_int lor (1 lsl 59) lor (raw land ((1 lsl 59) - 1))
 
 let border_node k = min_int + k
 let way_of_fragment id = (id asr vertex_bits) - id_bias
 let antimeridian = 1_800_000_000
 let world_lon = 3_600_000_000
 
-(* Synthetic node/way ids for antimeridian splits (never collide with positive OSM ids
-   or cut_node/border_node ids). *)
+(* Synthetic node/way ids for antimeridian splits: positive synthetic way ids above
+   2^38 keep [fragment_id] positive and preserve [way_of_fragment] round-tripping. *)
 let antimeridian_node wid seg ~east =
   -((wid lsl 12) + (seg lsl 1) + (if east then 1 else 0) + (1 lsl 40))
 
 let antimeridian_way_id wid part =
-  if part = 0 then wid else -((wid lsl 10) + part + (1 lsl 44))
+  if part = 0 then wid else (wid lsl 4) + part + (1 lsl 38)
 
 let split_antimeridian (w : way) =
   let c = w.coords in

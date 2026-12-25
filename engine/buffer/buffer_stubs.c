@@ -27,8 +27,7 @@
 #define EBUF_POOL_MIN ((size_t)4096)
 #define EBUF_POOL_MAX ((size_t)(1u << 20))
 #define EBUF_NUM_CLASSES 33
-#define EBUF_MAX_SLOTS 12
-#define EBUF_POOL_MAX_BYTES ((size_t)(24u << 20))
+#define EBUF_MAX_SLOTS 8
 
 static const size_t ebuf_class_sizes[EBUF_NUM_CLASSES] = {
   4u << 10,   5u << 10,   6u << 10,   7u << 10,
@@ -42,11 +41,13 @@ static const size_t ebuf_class_sizes[EBUF_NUM_CLASSES] = {
   1024u << 10
 };
 
+/* Per-bucket caps sum to 23.12 MiB (< 24 MiB) without a contended global
+   atomic byte counter across 32-64+ cores. */
 static const int ebuf_class_max_slots[EBUF_NUM_CLASSES] = {
-  12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
-  12, 12, 12, 12, 12,
-  8,  8,  8,  8,  8,  8,  8,  8,
-  4,  4,  4,  4
+  8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+  8, 8, 8, 8, 8,
+  4, 4, 4, 4, 4, 4, 4, 4,
+  2, 2, 2, 2
 };
 
 typedef struct __attribute__((aligned(64))) {
@@ -58,8 +59,6 @@ typedef struct __attribute__((aligned(64))) {
 static ebuf_bucket ebuf_buckets[EBUF_NUM_CLASSES] = {
   [0 ... EBUF_NUM_CLASSES - 1] = { PTHREAD_MUTEX_INITIALIZER, 0, { NULL } }
 };
-
-static _Atomic size_t ebuf_pool_bytes = 0;
 
 static inline int ebuf_class_for_req(size_t req)
 {
@@ -103,8 +102,6 @@ static inline void *ebuf_pool_pop(int cls)
     ptr = b->slots[c];
     b->slots[c] = NULL;
     atomic_store_explicit(&b->count, c, memory_order_relaxed);
-    atomic_fetch_sub_explicit(&ebuf_pool_bytes, ebuf_class_sizes[cls],
-                              memory_order_relaxed);
   }
   pthread_mutex_unlock(&b->lock);
   return ptr;
@@ -117,23 +114,16 @@ static inline void ebuf_pool_free(void *ptr)
   size_t usable = malloc_usable_size(ptr);
   int cls = ebuf_class_for_usable(usable);
   if (cls >= 0) {
-    size_t csz = ebuf_class_sizes[cls];
     ebuf_bucket *b = &ebuf_buckets[cls];
     int max_s = ebuf_class_max_slots[cls];
-    if (atomic_load_explicit(&ebuf_pool_bytes, memory_order_relaxed) + csz <= EBUF_POOL_MAX_BYTES
-        && atomic_load_explicit(&b->count, memory_order_relaxed) < max_s
+    if (atomic_load_explicit(&b->count, memory_order_relaxed) < max_s
         && pthread_mutex_trylock(&b->lock) == 0) {
       int c = atomic_load_explicit(&b->count, memory_order_relaxed);
       if (c < max_s) {
-        size_t prev = atomic_fetch_add_explicit(&ebuf_pool_bytes, csz,
-                                                memory_order_relaxed);
-        if (prev + csz <= EBUF_POOL_MAX_BYTES) {
-          b->slots[c] = ptr;
-          atomic_store_explicit(&b->count, c + 1, memory_order_relaxed);
-          pthread_mutex_unlock(&b->lock);
-          return;
-        }
-        atomic_fetch_sub_explicit(&ebuf_pool_bytes, csz, memory_order_relaxed);
+        b->slots[c] = ptr;
+        atomic_store_explicit(&b->count, c + 1, memory_order_relaxed);
+        pthread_mutex_unlock(&b->lock);
+        return;
       }
       pthread_mutex_unlock(&b->lock);
     }
@@ -186,8 +176,6 @@ value caml_ebuf_create_f64(value v_n)
 value caml_ebuf_trim_cache(value v_unit)
 {
   (void)v_unit;
-  if (atomic_load_explicit(&ebuf_pool_bytes, memory_order_relaxed) == 0)
-    return Val_unit;
   void *to_free[EBUF_MAX_SLOTS];
   for (int cls = 0; cls < EBUF_NUM_CLASSES; cls++) {
     ebuf_bucket *b = &ebuf_buckets[cls];
@@ -199,11 +187,6 @@ value caml_ebuf_trim_cache(value v_unit)
       b->slots[i] = NULL;
     }
     atomic_store_explicit(&b->count, 0, memory_order_relaxed);
-    if (c > 0) {
-      atomic_fetch_sub_explicit(&ebuf_pool_bytes,
-                                (size_t)c * ebuf_class_sizes[cls],
-                                memory_order_relaxed);
-    }
     pthread_mutex_unlock(&b->lock);
     for (int i = 0; i < c; i++) {
       free(to_free[i]);
