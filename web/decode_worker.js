@@ -206,10 +206,21 @@ function writeTallTextures(plan, pointsView, originY, dst, oTallRows, tallRowsPa
     const fy = (-k * side * uy) / n;
     const fz = 1 / n;
     const f = Math.sqrt(fx * fx + fy * fy);
+    // As in Slopes: the upper corners of a face of a dome are level, whatever the rounding,
+    // and a corner rounded to the one below is at the top.
+    const height = (o) => side * ((xs[o] - x0) * ux + (ys[o] - y0) * uy);
+    const upper =
+      hi - lo === 5 && Math.abs(height(lo + 2) - height(lo + 3)) <= 0.3 ? lo + 2 : -1;
+    let both = -1;
+    if (hi - lo === 4 && run <= 0.3) {
+      const far = (o) => Math.sqrt((xs[o] - xs[lo + 2]) ** 2 + (ys[o] - ys[lo + 2]) ** 2);
+      const d = far(lo + 1) - far(lo);
+      both = d > 0.5 * l ? lo + 1 : d < -0.5 * l ? lo : -1;
+    }
     for (let o = lo; o < hi; o++) {
       const x = xs[o], y = ys[o];
-      const h = side * ((x - x0) * ux + (y - y0) * uy);
-      rise[o] = (h - from) / run;
+      const p = o === hi - 1 && o > lo + 2 ? lo : o;  // the last point is the first one
+      rise[o] = p === both ? 1 : upper < 0 ? (height(o) - from) / run : p < upper ? 0 : 1;
       nx[o] = fx;
       ny[o] = fy;
       nz[o] = fz;

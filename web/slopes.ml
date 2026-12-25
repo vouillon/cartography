@@ -13,6 +13,10 @@ type group = {
    dome differ from a ring to the next. The sides of a square or an octagon do not. *)
 let round_from = Float.cos (42. *. Float.pi /. 180.)
 
+(* The points are rounded to 0.1 unit, but the faces at the foot of a dome are hardly wider
+   seen from above: what this may change in the distance of a corner to the first edge. *)
+let rounding = 0.3
+
 (* [Float.hypot] is a call to JavaScript. *)
 let length x y = Float.sqrt ((x *. x) +. (y *. y))
 
@@ -59,10 +63,36 @@ let corners ~get ~ground groups =
         and fy = -.k *. (side *. uy) /. n
         and fz = 1. /. n in
         let f = length fx fy in
+        let height o = side *. (((xs.(o) -. x0) *. ux) +. ((ys.(o) -. y0) *. uy)) in
+        (* The first corners at the top, up to the last one, or -1: those of a face of a
+           dome are level, or it would leave a hole below the next ones. The last point
+           is the first one again. *)
+        let upper =
+          if
+            hi - lo = 5
+            && Float.abs (height (lo + 2) -. height (lo + 3)) <=. rounding
+          then lo + 2
+          else -1
+        in
+        (* Of a face so narrow that a corner was rounded to the one below, the corner that
+           stands for both: at the top, for the wall under its side closes the rest. *)
+        let both =
+          if hi - lo = 4 && run <=. rounding then begin
+            let far o = length (xs.(o) -. xs.(lo + 2)) (ys.(o) -. ys.(lo + 2)) in
+            let d = far (lo + 1) -. far lo in
+            if d >. 0.5 *. l then lo + 1 else if d <. -0.5 *. l then lo else -1
+          end
+          else -1
+        in
         for o = lo to hi - 1 do
           let x = xs.(o) and y = ys.(o) in
-          let h = side *. (((x -. x0) *. ux) +. ((y -. y0) *. uy)) in
-          rise.(o) <- (h -. from) /. run;
+          (* The last point is the first one. *)
+          let c = if o = hi - 1 && o > lo + 2 then lo else o in
+          rise.(o) <-
+            (if c = both then 1.
+             else if upper < 0 then (height o -. from) /. run
+             else if c < upper then 0.
+             else 1.);
           nx.(o) <- fx;
           ny.(o) <- fy;
           nz.(o) <- fz;
