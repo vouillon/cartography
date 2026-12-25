@@ -254,27 +254,33 @@ let make_item ~key ~kind id =
     fail "%s: wrong hash, or not stored" key;
   Promise.resolve ()
 
+let error_string e =
+  try
+    Js.to_string (Js.Unsafe.meth_call (Promise.error_to_any e) "toString" [||])
+  with _ -> "error"
+
 let attempt f =
   (let* () = Promise.resolve () in
    let* x = f () in
    Promise.resolve (Ok x))
-  |> Promise.catch (fun e ->
-      Promise.resolve
-        (Error
-           (try
-              Js.to_string
-                (Js.Unsafe.meth_call (Promise.error_to_any e) "toString" [||])
-            with _ -> "error")))
+  |> Promise.catch (fun e -> Promise.resolve (Error (error_string e)))
 
 let fetch url ~first ~last =
   let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
   init##.headers :=
     Fetch.headers_of_list [ ("Range", Printf.sprintf "bytes=%d-%d" first last) ];
-  let* (r : Fetch.response Js.t) = Fetch.fetch_with_init (Js.string url) init in
-  let status = r##.status in
-  if status <> 206 && status <> 200 then fail "%s: HTTP %d" url status;
-  let* buf = r##arrayBuffer in
-  Promise.resolve (buf, if status = 200 then 0 else first)
+  Fetch.fetch_with_init (Js.string url) init
+  |> Promise.then_ (fun (r : Fetch.response Js.t) ->
+      let status = r##.status in
+      if status <> 206 && status <> 200 then
+        Promise.resolve
+          (Error (`Http (Printf.sprintf "%s: HTTP %d" url status)))
+      else
+        Promise.map
+          (fun buf -> Ok (buf, if status = 200 then 0 else first))
+          r##arrayBuffer)
+  |> Promise.catch (fun e ->
+      Promise.resolve (Error (`Network (error_string e))))
 
 (* As [attempt] gives it. *)
 let not_fetched = "Error: not fetched"
@@ -319,18 +325,16 @@ let rec pump () =
         pump ())
 
 and answer r =
-  let* a = attempt (fun () -> fetch r.url ~first:r.first ~last:r.last) in
+  let* a = fetch r.url ~first:r.first ~last:r.last in
   (match a with
-  | Error e ->
+  | Error (`Http e) ->
       (* Nor would its other ranges be there; the other files may be. *)
       String_tbl.replace files r.url Gone;
-      (* A TypeError, from fetch and the reading of the body, for that reason only. *)
       post
-        [
-          ("op", str "failed");
-          ("error", str e);
-          ("network", inj (Js.bool (String.starts_with ~prefix:"TypeError" e)));
-        ]
+        [ ("op", str "failed"); ("error", str e); ("network", inj Js._false) ]
+  | Error (`Network e) ->
+      String_tbl.replace files r.url Gone;
+      post [ ("op", str "failed"); ("error", str e); ("network", inj Js._true) ]
   | Ok ((buf : Typed_array.arrayBuffer Js.t), base) ->
       String_tbl.replace files r.url There;
       post [ ("op", str "received"); ("bytes", inj buf##.byteLength) ];

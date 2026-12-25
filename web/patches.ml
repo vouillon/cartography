@@ -134,45 +134,48 @@ let open_step ~dir (s : Patch_chain.step) =
 let find_steps store ~dir ~data ~old_identity ~identity ~first_page ~items ~old
     =
   let newest = of_hex identity in
-  fetch_fresh
-    (Store.absolute
-       (Filename.concat dir (Patch_chain.name ~data ~identity:newest)))
-  |> Promise.then_ (fun file ->
-      let path =
-        match file with
-        | None -> None
-        | Some s -> (
-            match
-              Patch_chain.path (Patch_chain.read s) ~held:old_identity ~newest
-            with
-            | path -> path
-            | exception Container.Format_error e ->
-                warn "%s" e;
-                None)
-      in
-      match path with
-      | None | Some [] -> Promise.resolve None
-      | Some path when List.compare_length_with path max_steps > 0 ->
-          Promise.resolve None
-      | Some path ->
-          (* All of them are needed, whatever the chunks. *)
-          Promise.all (List.map (open_step ~dir) path)
-          |> Promise.map (fun steps ->
-              match (all_some steps, old ()) with
-              | None, _ -> None
-              | Some steps, (old_items, load_old) ->
-                  Some
-                    {
-                      store;
-                      steps = Array.of_list steps;
-                      first_page;
-                      items;
-                      old_items;
-                      load_old;
-                    }
+  if String.length old_identity <> 16 || String.length newest <> 16 then
+    Promise.resolve None
+  else
+    fetch_fresh
+      (Store.absolute
+         (Filename.concat dir (Patch_chain.name ~data ~identity:newest)))
+    |> Promise.then_ (fun file ->
+        let path =
+          match file with
+          | None -> None
+          | Some s -> (
+              match
+                Patch_chain.path (Patch_chain.read s) ~held:old_identity ~newest
+              with
+              | path -> path
               | exception Container.Format_error e ->
                   warn "%s" e;
-                  None))
+                  None)
+        in
+        match path with
+        | None | Some [] -> Promise.resolve None
+        | Some path when List.compare_length_with path max_steps > 0 ->
+            Promise.resolve None
+        | Some path ->
+            (* All of them are needed, whatever the chunks. *)
+            Promise.all (List.map (open_step ~dir) path)
+            |> Promise.map (fun steps ->
+                match (all_some steps, old ()) with
+                | None, _ -> None
+                | Some steps, (old_items, load_old) ->
+                    Some
+                      {
+                        store;
+                        steps = Array.of_list steps;
+                        first_page;
+                        items;
+                        old_items;
+                        load_old;
+                      }
+                | exception Container.Format_error e ->
+                    warn "%s" e;
+                    None))
 
 (* A page of a manifest held, from the store only. *)
 let load_page store ~key ~length load =
@@ -392,6 +395,25 @@ let both a b =
 let is_empty p = List.is_empty p.windows
 let jobs p = List.concat_map (fun w -> Array.to_list w.jobs) p.windows
 let keys p = List.map (fun j -> j.key) (jobs p)
+
+let references p =
+  let seen = String_tbl.create 64 in
+  List.iter
+    (fun w ->
+      List.iter
+        (fun (n : Patch_plan.node) ->
+          List.iter
+            (function
+              | Patch_plan.Made _ -> ()
+              | Held r -> (
+                  match w.old r with
+                  | Some (key, _, _) -> String_tbl.replace seen key ()
+                  | None -> ()))
+            n.sources)
+        w.w.nodes)
+    p.windows;
+  String_tbl.fold (fun k () l -> k :: l) seen []
+
 let bytes p = Patch_plan.bytes (List.map (fun w -> w.w) p.windows)
 
 let plan t ~chunks ~pages =
@@ -625,10 +647,39 @@ let run store plan ~progress =
          watch ());
   { result; abort = (fun () -> finish ()) }
 
-let make_pages store t ps =
-  match t with
-  | None -> Promise.resolve ()
-  | Some t ->
-      plan t ~chunks:[] ~pages:ps
-      |> Promise.then_ (fun plan ->
-          (run store plan ~progress:ignore).result |> Promise.map ignore)
+let next_pin = ref 0
+
+let reject_msg s =
+  Promise.reject
+    (Promise.error_of_any (inj (new%js Js.error_constr (Js.string s))))
+
+let make_pages store ?map ?routing f =
+  let plan_of = function
+    | None | Some (_, []) -> Promise.resolve nothing
+    | Some (t, ps) -> plan t ~chunks:[] ~pages:ps
+  in
+  plan_of map
+  |> Promise.then_ (fun a -> plan_of routing |> Promise.map (both a))
+  |> Promise.then_ (fun p ->
+      if is_empty p then f ()
+      else begin
+        incr next_pin;
+        let tag = Printf.sprintf "patch-pages-%d" !next_pin in
+        let pin_keys = keys p @ references p in
+        let cleanup () =
+          Store.unpin store ~tag |> Promise.catch (fun _ -> Promise.resolve ())
+        in
+        Store.pin store ~tag pin_keys
+        |> Promise.then_ (fun () -> (run store p ~progress:ignore).result)
+        |> Promise.then_ (fun (r : result) ->
+            match r.lost with
+            | Some e -> reject_msg e
+            | None ->
+                if List.is_empty r.made then Promise.resolve ()
+                else Store.idle store)
+        |> Promise.then_ f
+        |> Promise.then_
+             ~on_error:(fun e ->
+               cleanup () |> Promise.then_ (fun () -> Promise.reject e))
+             (fun v -> cleanup () |> Promise.map (fun () -> v))
+      end)

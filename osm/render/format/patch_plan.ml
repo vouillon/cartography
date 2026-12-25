@@ -239,8 +239,8 @@ let windows ?(window = 1 lsl 21) ?(kept = 1 lsl 22) ~max_length ~max_gap items =
   List.iteri (fun i (_, n) -> iter_needed (fun n -> n.last <- i) n) items;
   List.iter (fun (_, n) -> iter_needed (fun n -> n.id <- -1) n) items;
   let ids = ref 0 in
-  let length n = n.patch.length in
-  let total l = List.fold_left (fun t n -> t + length n) 0 l in
+  let total l = List.fold_left (fun t n -> t +. float n.patch.length) 0. l in
+  let window = float window and kept = float kept in
   (* A window: its nodes and items, the last first, its bytes; those of before that are
      still there. *)
   let close ~at (nodes, now, _) before live =
@@ -249,7 +249,7 @@ let windows ?(window = 1 lsl 21) ?(kept = 1 lsl 22) ~max_length ~max_gap items =
       List.partition (fun n -> n.last <= at) (List.rev_append nodes live)
     in
     let gone, live =
-      if total live > kept then (live @ gone, []) else (gone, live)
+      if total live >. kept then (live @ gone, []) else (gone, live)
     in
     List.iter (fun n -> n.live <- false) gone;
     ( {
@@ -269,9 +269,9 @@ let windows ?(window = 1 lsl 21) ?(kept = 1 lsl 22) ~max_length ~max_gap items =
         let fresh = ref [] in
         iter_needed (fun n -> if not n.live then fresh := n :: !fresh) n;
         let more = total !fresh in
-        if (not (List.is_empty now)) && bytes + more > window then
+        if (not (List.is_empty now)) && bytes +. more >. window then
           let before, live = close ~at:(i - 1) current before live in
-          go i ([], [], 0) before live all
+          go i ([], [], 0.) before live all
         else begin
           List.iter (fun n -> n.live <- true) !fresh;
           List.iter
@@ -282,11 +282,11 @@ let windows ?(window = 1 lsl 21) ?(kept = 1 lsl 22) ~max_length ~max_gap items =
               end)
             (List.rev !fresh);
           go (i + 1)
-            (List.rev_append (List.rev !fresh) nodes, item :: now, bytes + more)
+            (List.rev_append (List.rev !fresh) nodes, item :: now, bytes +. more)
             before live rest
         end
   in
-  List.rev (go 0 ([], [], 0) [] [] items)
+  List.rev (go 0 ([], [], 0.) [] [] items)
 
 let bytes windows =
   List.fold_left

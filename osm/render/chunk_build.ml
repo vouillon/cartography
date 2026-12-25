@@ -1608,10 +1608,11 @@ let encode_labels ~tier labels : Map_labels.t =
   }
 
 (* Format 2 (maps of format 3): the points on the tier's grid ({!Tiers.grid_x}, from
-   their frame coordinates), the body deflated at level 6 (level 9: 0.01% smaller on
-   Luxembourg; bench/m10-france.md, "Label chunks in format 2"). The chunk returned is
-   the body as the client reads it. *)
-let label_deflate_level = 6
+   their frame coordinates), the body deflated with {!Map_format.Zlib_deflate.raw}
+   (zlib level 6, bit-for-bit identical to {!Map_format.Chunk_unpack.repack} regardless
+   of the host C zlib library; level 9 is 0.01% smaller on Luxembourg,
+   bench/m10-france.md, "Label chunks in format 2"). The chunk returned is the body as
+   the client reads it. *)
 
 type label_chunk_meta = {
   lbox : Map_chunk.box;
@@ -1834,9 +1835,7 @@ let encode_labels_v2_pieces ?classes ?icons ~tier ~quantum
       }
   in
   let meta = { lbox; n_labels = nl; n_points = n; n_text = !n_text } in
-  ( meta,
-    Map_labels.stored_v2 ~body
-      ~deflated:(Deflate.deflate_raw ~level:label_deflate_level body) )
+  (meta, Map_labels.stored_v2 ~body ~deflated:(Map_format.Zlib_deflate.raw body))
 
 (* ---- The cuts of format v3 ---- *)
 

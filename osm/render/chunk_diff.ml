@@ -128,17 +128,26 @@ let used references ops =
   done;
   used
 
+let literal_only chunk =
+  let ops = Buffer.create 8 in
+  Bp32.put_uleb_int ops (String.length chunk);
+  (Buffer.contents ops, chunk)
+
 let patch ~references chunk =
   let make (ops, literals) =
     P.to_string ~size:(String.length chunk) ~ops ~literals
       ~deflate:(Deflate.deflate_raw ~level:9)
   in
-  let d = diff (String.concat "" references) chunk in
-  let used = used references (fst d) in
-  let all = List.mapi (fun k r -> (k, r)) references in
-  let kept = List.filter (fun (k, _) -> used.(k)) all in
-  if List.length kept = List.length all then (make d, List.map fst all)
+  if List.is_empty references then (make (literal_only chunk), [])
   else
-    (* Without the others: what is left may still be used less (then given for
-       nothing). *)
-    (make (diff (String.concat "" (List.map snd kept)) chunk), List.map fst kept)
+    let d = diff (String.concat "" references) chunk in
+    let used = used references (fst d) in
+    let all = List.mapi (fun k r -> (k, r)) references in
+    let kept = List.filter (fun (k, _) -> used.(k)) all in
+    if List.length kept = List.length all then (make d, List.map fst all)
+    else if List.is_empty kept then (make (literal_only chunk), [])
+    else
+      (* Without the others: what is left may still be used less (then given for
+         nothing). *)
+      ( make (diff (String.concat "" (List.map snd kept)) chunk),
+        List.map fst kept )
