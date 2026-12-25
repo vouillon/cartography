@@ -47,13 +47,14 @@
 //!     customise for each metric (default: every edge attribute), run N
 //!     random queries with unpacking, compare with Dijkstra, print timings
 //! cch stats CCH
-//! cch route PACK QUERIES [--polyline 0|1|2] [--fields all]
+//! cch route PACK QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N]
 //!     the reference of the browser tests: for each line `metric x0 y0 x1 y1
 //!     max_dist` of QUERIES (frame coordinates, f64 as printed by
 //!     JavaScript), snaps both points and routes through the runtime's
 //!     export table (the code of the wasm module, natively); prints one line
-//!     per query (see `cmd_route`), and the polyline after it if asked
-//! cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]
+//!     per query (see `cmd_route`), and the polyline after it if asked; then at
+//!     most N alternatives (see `alternative_lines`)
+//! cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N] [--hybrid 0|1] [--budget MB]
 //!     the same through the cell runtime on a cell pack, loading what it
 //!     asks for (the oracle check of a cell pack against its monolithic pack)
 //! cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]
@@ -80,7 +81,7 @@ fn die(msg: &str) -> ! {
 
 fn usage() -> ! {
     die(
-        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T] [--region-size N] [--nodes IDS --partition-out P [--previous F]] [--arc-edge F --restrictions F --copies-out C]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X] [--partition P]... [--partition-out F]\n       cch cell-split PREFIX OUT [--max-mb 480] [--max-bytes B]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
+        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T] [--region-size N] [--nodes IDS --partition-out P [--previous F]] [--arc-edge F --restrictions F --copies-out C]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X] [--partition P]... [--partition-out F]\n       cch cell-split PREFIX OUT [--max-mb 480] [--max-bytes B]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
     )
 }
 
@@ -1906,7 +1907,45 @@ fn route_line(
         let _ = write!(out, " {:?}", g(OUT_TIME));
     }
     out.push('\n');
-    let poly = if r == OK { poly } else { &[] };
+    polyline_line(out, if r == OK { poly } else { &[] }, polyline);
+}
+
+/// The alternatives to the route of a query whose [`rt_alternatives`] gave
+/// `status`: a line `A status count`, then for each a line
+/// `a cost length_dm points arcs time`, with its polyline as that of the route.
+///
+/// [`rt_alternatives`]: cch_build::cch::ffi::rt_alternatives
+fn alternative_lines(
+    out: &mut String,
+    rt: &mut cch_build::runtime::Runtime,
+    status: i32,
+    polyline: u32,
+) {
+    use cch_build::cch::ffi::*;
+    use std::fmt::Write;
+    let count = if status == OK {
+        rt.out()[OUT_ALTERNATIVES] as u32
+    } else {
+        0
+    };
+    let _ = writeln!(out, "A {status} {count}");
+    for i in 0..count {
+        if rt.alternative(i) != OK {
+            die(&format!("alternative {i}: status {}", rt.out()[OUT_STATUS]));
+        }
+        let o = rt.out();
+        let _ = writeln!(
+            out,
+            "a {:?} {:?} {:?} {:?} {:?}",
+            o[OUT_COST], o[OUT_LENGTH_DM], o[OUT_POINTS], o[OUT_PATH_ARCS], o[OUT_TIME]
+        );
+        polyline_line(out, rt.polyline(), polyline);
+    }
+}
+
+/// The polyline of a route, as `--polyline` asks.
+fn polyline_line(out: &mut String, poly: &[f32], polyline: u32) {
+    use std::fmt::Write;
     match polyline {
         1 => {
             out.push('P');
@@ -1984,6 +2023,7 @@ fn cmd_route(pack_path: &str, queries: &str, o: &[(String, String)]) {
     use cch_build::cch::ffi::*;
     let polyline = num(o, "polyline", 0u32);
     let all_fields = o.iter().any(|(k, v)| k == "fields" && v == "all");
+    let alternatives = num(o, "alternatives", 0u32);
     // The pack is read where it is mapped (kept until the end): the runtime's
     // copy of France's pack (5 GB) did not fit with its router under 8 GB.
     let mapped: &'static cch_build::Mapped = Box::leak(Box::new(map(pack_path)));
@@ -2017,6 +2057,14 @@ fn cmd_route(pack_path: &str, queries: &str, o: &[(String, String)]) {
             all_fields,
             polyline,
         );
+        if alternatives > 0 {
+            let status = if r == OK {
+                rt.alternatives(k, alternatives)
+            } else {
+                r
+            };
+            alternative_lines(&mut out, &mut rt, status, polyline);
+        }
     }
     print!("{out}");
 }
@@ -2166,6 +2214,7 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
     use cch_build::runtime::Runtime;
     let polyline = num(o, "polyline", 0u32);
     let all_fields = o.iter().any(|(k, v)| k == "fields" && v == "all");
+    let alternatives = num(o, "alternatives", 0u32);
     let budget = num(o, "budget", 2000.0f64) * 1e6;
     let manifest = read(&format!("{prefix}.rcells"));
     let mut mf = Manifest::from_bytes(&manifest).unwrap_or_else(|e| {
@@ -2199,6 +2248,7 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
     };
     let (mut rt, mut loaded_pages, mut loaded_chunks) = open();
     opens += 1;
+    let mut more = 0;
     let mut out = String::new();
     for (k, f) in qs {
         if rt.out()[OUT_BYTES] > budget {
@@ -2295,11 +2345,38 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
             all_fields,
             polyline,
         );
+        if alternatives > 0 {
+            let before = loads;
+            let status = loop {
+                let status = if r == OK {
+                    rt.alternatives(k, alternatives)
+                } else {
+                    r
+                };
+                if status != NEEDS_DATA {
+                    break status;
+                }
+                fetch(
+                    &mut rt,
+                    &mut loaded_pages,
+                    &mut loaded_chunks,
+                    &mut page_loads,
+                    &mut loads,
+                );
+            };
+            more += loads - before;
+            alternative_lines(&mut out, &mut rt, status, polyline);
+        }
     }
     print!("{out}");
+    if alternatives > 0 {
+        eprintln!("{more} of the chunks for the alternatives");
+    }
     eprintln!(
         "cell-route {prefix}: {} queries, {snapped} snaps found, {routes} routes; {page_loads} pages + {loads} chunks loaded, runtime opened {opens} times (budget {:.0} MB); {:.1} s",
-        out.lines().filter(|l| !l.starts_with(['P', 'H'])).count(),
+        out.lines()
+            .filter(|l| !l.starts_with(['P', 'H', 'A', 'a']))
+            .count(),
         budget / 1e6,
         t0.elapsed().as_secs_f64()
     );
@@ -2551,7 +2628,7 @@ fn cmd_bench_pack(pack_path: &str, o: &[(String, String)]) {
 /// requests, the bytes, the cells fetched by cause against the cells the
 /// path lies in, the customisation time (native) and the runtime's bytes.
 /// One line `R ...` per case gives the route (cost, length, points, arcs)
-/// to compare with `cch route`.
+/// to compare with `cch route`, one line `A ...` what its alternatives add.
 fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
     use cch_build::cch::cellrt::SnapResult;
     use cch_build::cch::cells::{GROUP_CELLS, GROUP_FIRST_CELL, Manifest};
@@ -2645,6 +2722,16 @@ fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
                     println!("R {name} {what}: cost {c} length_dm {l} points {p} arcs {n}")
                 }
                 _ => println!("R {name} {what}: no route"),
+            }
+            if path.is_some() {
+                let before = (s.bytes, s.requests, s.route_s);
+                let (n, rounds) = s.alternatives(k);
+                println!(
+                    "A {name} {what}: {n} alternatives, {} more in {} req, {rounds} rounds; {:.1} ms",
+                    kb(s.bytes - before.0),
+                    s.requests - before.1,
+                    1e3 * (s.route_s - before.2)
+                );
             }
             if path.is_some() {
                 let built = s.r.trees_built;

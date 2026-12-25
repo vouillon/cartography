@@ -2,7 +2,8 @@
 //! oracles: snapping equals the exhaustive nearest segment, routes between
 //! mid-edge positions equal Dijkstra on the graph with virtual endpoints,
 //! polylines start and end at the snapped points, follow the shapes and
-//! measure the route's length; no call after `rt_open` allocates. On
+//! measure the route's length; no call after `rt_open` allocates, but
+//! `rt_alternatives` to grow its buffers. On
 //! synthetic packs and on the packs of `web/data/` built by
 //! `osmq routing-pack` (skipped, visibly, when absent).
 
@@ -776,10 +777,47 @@ fn largest_scc_is_a_largest_component() {
 }
 
 #[test]
+fn alternatives_allocate_only_to_grow() {
+    let mut rng = Rng::new(50);
+    let s = synth::pack(&mut rng, 600, 1000.0, true);
+    let pack = Pack::from_bytes(&s.bytes).unwrap();
+    let mut rt = Runtime::open(&s.bytes).unwrap();
+    let metrics = pack.metric_count() as u32;
+    for k in 0..metrics {
+        assert_eq!(rt.customize(k), OK);
+    }
+    let queries: Vec<_> = (0..400)
+        .map(|q| {
+            (
+                q % metrics,
+                query_point(&mut rng, &pack, s.extent),
+                query_point(&mut rng, &pack, s.extent),
+            )
+        })
+        .collect();
+    let mut allocs = [0u64; 2];
+    for allocs in &mut allocs {
+        let mut found = 0;
+        for &(k, a, b) in &queries {
+            if rt.snap(0, k, a.0, a.1, f64::INFINITY) == OK
+                && rt.snap(1, k, b.0, b.1, f64::INFINITY) == OK
+                && counted(allocs, || rt.alternatives(k, 2)) == OK
+            {
+                found += 1;
+                assert_eq!(counted(allocs, || rt.alternative(0)), OK);
+            }
+        }
+        assert!(found > 10, "{found}");
+    }
+    assert!(allocs[0] > 0, "the buffers grow the first time");
+    assert_eq!(allocs[1], 0, "alternatives allocated the second time");
+}
+
+#[test]
 fn cell_pack_snap_and_route_allocate_only_to_grow() {
     // Loads and the first customisation allocate; a snap allocates only to
     // build the snapping tree of a geometry chunk it reaches for the first
-    // time, a route only to grow its buffers: the same queries again
+    // time, a route or its alternatives only to grow their buffers: the same queries again
     // allocate nothing.
     for seed in 0..4u64 {
         let mut rng = Rng::new(seed + 40);
@@ -830,7 +868,7 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
         let mut first = 0u64;
         for pass in 0..2 {
             let mut allocs = 0u64;
-            let mut routes = 0;
+            let (mut routes, mut found) = (0, 0);
             for &(k, a, b) in &queries {
                 let (s0, s1) = counted(&mut allocs, || {
                     (
@@ -841,9 +879,13 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
                 if s0 == OK && s1 == OK && counted(&mut allocs, || rt.route(k)) == OK {
                     routes += 1;
                     counted(&mut allocs, || rt.route_cost(k));
+                    if counted(&mut allocs, || rt.alternatives(k, 2)) == OK {
+                        found += 1;
+                        assert_eq!(counted(&mut allocs, || rt.alternative(0)), OK);
+                    }
                 }
             }
-            assert!(routes > 100);
+            assert!(routes > 100 && found > 10, "{found} of {routes}");
             if pass == 0 {
                 first = allocs;
             } else {
@@ -915,7 +957,11 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
                 }
                 if ok {
                     match counted(&mut allocs, || rt.route(k)) {
-                        OK => routes += 1,
+                        OK => {
+                            routes += 1;
+                            // Without the cells it asks for, half of the time.
+                            counted(&mut allocs, || rt.alternatives(k, 2));
+                        }
                         NEEDS_DATA => {
                             needs += 1;
                             assert!(rt.out()[OUT_NEED_COUNT] >= 1.0);

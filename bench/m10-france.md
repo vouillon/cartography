@@ -12218,3 +12218,53 @@ their patches take 212 kB instead of 954; in Paris, 39 of 834, 132 kB instead of
 Liechtenstein, 7 of 87, 18 kB instead of 85. The page updated a region of all of Luxembourg
 stored with cells of version 7 to version 8 (`OFFLINE_PAIR_ROUTING`, older weights too: 0.97 MB of patches
 instead of 4.91 MB), and gave the native routes offline.
+
+## Alternative routes (December 25, 2026)
+
+`routing-rs/cch/src/alt.rs`: at most two other ways between two points, by way of a vertex of the
+search space of the route. In the runtime only, not in the page yet. Limits: 25% of extra cost,
+70% shared, a part of its own at most 50% dearer than what it replaces, no detour within
+stretches of 25% of the cost of the route, 16 candidates unpacked.
+
+Share of the routes with one alternative or more, and with two (200 random pairs for each length,
+as the crow flies; from 0.5 km for the first; 50 car routes from 50 to 100 km):
+
+| | 1 km | 1-2 | 2-5 | 5-10 | 10-20 | 20-50 | 50-100 |
+|---|---|---|---|---|---|---|---|
+| Luxembourg, car | 10, 2% | 20, 2 | 43, 12 | 50, 13 | 67, 28 | 68, 36 | 38, 6 |
+| bicycle, balanced | 18, 2 | 31, 6 | 52, 16 | 56, 26 | 72, 35 | 74, 38 | 78, 35 |
+| foot | 18, 2 | 36, 8 | 53, 13 | 66, 26 | 73, 34 | 67, 34 | 72, 34 |
+| Paris, car | 34, 8 | 62, 18 | 74, 38 | 67, 50 | 59, 23 | | |
+| bicycle, balanced | 48, 14 | 66, 23 | 68, 26 | 68, 35 | 74, 30 | | |
+| foot | 58, 18 | 70, 32 | 68, 34 | 64, 26 | 65, 22 | | |
+
+They cost 3 to 13% more on average, and share 18 to 48% with the route. Most of the candidates
+refused share too much of it, or make a detour at their vertex. Other limits (all lengths together, 360
+to 405 pairs in Luxembourg, 300 in Paris; one alternative or more, two):
+
+| | Luxembourg, car | bicycle | Paris, car | bicycle |
+|---|---|---|---|---|
+| as chosen | 40, 18% | 54, 25 | 58, 28 | 66, 26 |
+| 50% shared | 36, 9 | 51, 17 | 50, 20 | 61, 21 |
+| 80% shared | 40, 19 | 54, 26 | 58, 30 | 66, 26 |
+| no detour within 15% | 43, 20 | 68, 37 | 64, 38 | 80, 50 |
+| within 35% | 31, 8 | 40, 9 | 45, 15 | 44, 10 |
+| 8 candidates | 40, 17 | 52, 22 | 58, 26 | 63, 20 |
+| all of them | 40, 18 | 54, 25 | 58, 28 | 69, 30 |
+
+With 15%, a path could pass twice at a vertex (the loop costs at most the 25% of extra cost). With the
+distances of the search space as they are, without going down it again, there are 0 to 6 points more
+routes with an alternative, but up to 12 alternatives in 350 have a detour elsewhere than at their vertex.
+
+On cells, bytes fetched from nothing for a route, then for its alternatives (25 pairs for each):
+
+| | car | bicycle | foot |
+|---|---|---|---|
+| Luxembourg, 1 to 5 km | 266 kB, + 8 | 641, + 22 | 687, + 17 |
+| 5 to 20 km | 409, + 44 | 909, + 100 | 866, + 174 |
+| 20 to 60 km | 583, + 307 | 1429, + 799 | 1385, + 732 |
+| Paris, 1 to 5 km | 456, + 57 | 1243, + 239 | 1387, + 210 |
+| 5 to 20 km | 657, + 249 | 2065, + 946 | 2232, + 996 |
+
+At most 2.7 MB, in up to 4 rounds of requests on average. The machine was too loaded for exact times: looking for
+the alternatives took 1 to 5 times as long as the route.

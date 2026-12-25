@@ -15,6 +15,7 @@
 //!   manifest pages (`NEED_PAGE`) and chunks (`NEED_CHUNK`, in load order) via
 //!   [`CellRouter::needed`], so callers run one uniform fetch-and-retry loop.
 
+use crate::alt::{self, Arc, Label, Limits, Search, Source};
 use crate::cells::{
     Cell, Chunk, E_SOURCE_LOW, Edges, GROUP_CELLS, GROUP_FIRST_CELL, GROUP_FIRST_PAGE,
     GROUP_FIRST_PIECE, GROUP_METRICS, GROUP_PAGES, GROUP_PIECES, Geom, Manifest, Piece,
@@ -380,6 +381,8 @@ struct PathEdge {
     part: u32,
     edge: u32,
     along: bool,
+    /// The vertex where it arrives, local to `part`.
+    to: u32,
 }
 
 /// A snapped endpoint in a cell pack.
@@ -462,6 +465,9 @@ pub struct CellRouter {
     pub trees_built: u32,
     /// Needed items from the last `Need` result, interleaved `[kind, id, ...]`.
     needed_flat: Vec<u32>,
+    /// The search for alternatives, and the metric of the last one.
+    search: Search<Handle, PathEdge>,
+    searched: usize,
 }
 
 impl CellRouter {
@@ -531,6 +537,8 @@ impl CellRouter {
             visited: 0,
             trees_built: 0,
             needed_flat: Vec::new(),
+            search: Search::default(),
+            searched: 0,
             mf,
         })
     }
@@ -620,7 +628,7 @@ impl CellRouter {
             + self.cust.heap_bytes()
             + 4 * self.needed_flat.capacity()
             + 20 * (self.stack.capacity() + self.top.capacity())
-            + 12 * self.path.capacity()
+            + 16 * self.path.capacity()
             + 4 * self.polyline.capacity()
             + 16 * self.snap_cand.capacity()
             + 8 * self.snap_around.capacity()
@@ -782,6 +790,7 @@ impl CellRouter {
             return Err(Error::Invalid("no such chunk"));
         };
         self.reset();
+        self.search.clear();
         let ns = self.pieces.len();
         match meta.kind {
             Chunk::Piece(p) => {
@@ -1222,6 +1231,137 @@ impl CellRouter {
         }
     }
 
+    /// Customises loaded cell `c` for metric `k` if it was not, keeping its weights.
+    fn customize_for_queries(&mut self, c: usize, k: usize) -> Result<(), CellError> {
+        let (sl, wsl) = (self.slot[k], self.weight_slot[k]);
+        let cp = self.cells[c].as_mut().expect("loaded cell");
+        cp.ensure_query_scratch();
+        if !cp.has_w[sl] {
+            customize_cell(cp, sl, wsl, &mut self.cust, true)
+                .map_err(|_| CellError::Route(RouteError::Inconsistent))?;
+            self.last_customized_cells += 1;
+        }
+        Ok(())
+    }
+
+    /// The scratch of a vertex in direction `d`: its distance and the arc it comes by.
+    fn scratch(&mut self, h: Handle, d: usize) -> (&mut u32, &mut (u32, u32)) {
+        let (i, ns) = (h.1 as usize, self.pieces.len() as u32);
+        let (fwd, bwd, fwd_pred, bwd_pred) = if h.0 < ns {
+            let p = self.pieces[h.0 as usize].as_mut().expect("loaded piece");
+            (&mut p.fwd, &mut p.bwd, &mut p.fwd_pred, &mut p.bwd_pred)
+        } else {
+            let c = &mut self.cells[(h.0 - ns) as usize];
+            let c = c.as_mut().expect("loaded cell");
+            (&mut c.fwd, &mut c.bwd, &mut c.fwd_pred, &mut c.bwd_pred)
+        };
+        if d == 0 {
+            (&mut fwd[i], &mut fwd_pred[i])
+        } else {
+            (&mut bwd[i], &mut bwd_pred[i])
+        }
+    }
+
+    /// The arcs that go up from a vertex, and the weights of those of its part.
+    fn up_arcs(&self, k: usize, x: Handle) -> (core::ops::Range<usize>, &[u32], &[Pair]) {
+        let (i, ns, sl) = (x.1 as usize, self.pieces.len() as u32, self.slot[k]);
+        let (first, head, w): (&[u32], &[u32], &[Pair]) = if x.0 < ns {
+            let p = &self.piece(x.0 as usize).p;
+            let w = &self.piece_metrics[x.0 as usize][sl];
+            (
+                &p.up_first_out,
+                &p.up_head,
+                &w.as_ref().expect("piece metric").w,
+            )
+        } else {
+            let cp = self.cell((x.0 - ns) as usize);
+            (&cp.c.up_first_out, &cp.c.up_head, &cp.w[sl])
+        };
+        (first[i] as usize..first[i + 1] as usize, head, w)
+    }
+
+    /// As `Query::labels`; the parts of the search space are loaded and customised.
+    fn labels(
+        &mut self,
+        k: usize,
+        sources: &[Source<Handle>],
+        d: usize,
+        limit: u32,
+        out: &mut Vec<Label<Handle>>,
+    ) {
+        self.reset();
+        for s in sources {
+            self.ensure_cell_query_scratch(s.v.0);
+            let known = out.len();
+            let mut v = s.v;
+            while v != NO_HANDLE {
+                let rank = self.rank_of(v);
+                let same = |l: &Label<Handle>| l.rank;
+                if out[..known].binary_search_by_key(&rank, same).is_ok() {
+                    break;
+                }
+                out.push(Label {
+                    rank,
+                    v,
+                    dist: INF,
+                    next: INVALID,
+                    arc: Arc::default(),
+                });
+                v = self.parent(v);
+            }
+            alt::merge(out, known);
+        }
+        for s in sources {
+            let i = alt::at_rank(out, self.rank_of(s.v));
+            let dist = self.scratch(s.v, d).0;
+            if s.cost < *dist {
+                *dist = s.cost;
+                out[i].arc.arc = s.way;
+            }
+        }
+        for l in out.iter() {
+            self.relax(k, l.v, d, limit.saturating_add(1));
+        }
+        for l in out.iter().rev() {
+            let (arcs, head, w) = self.up_arcs(k, l.v);
+            let old = self.dist_of(l.v, d);
+            let (mut best, mut by) = (old, INVALID);
+            for a in arcs {
+                let y = self.resolve(l.v.0, head[a]);
+                let c = self.dist_of(y, d).saturating_add(w[a][1 - d]);
+                if c < best && c <= limit {
+                    (best, by) = (c, a as u32);
+                }
+            }
+            if by != INVALID {
+                let (dist, pred) = self.scratch(l.v, d);
+                (*dist, *pred) = (best, (l.v.0, by));
+            }
+        }
+        for i in 0..out.len() {
+            let v = out[i].v;
+            let (dist, pred) = self.scratch(v, d);
+            let (dist, (part, arc)) = (*dist, *pred);
+            if dist > limit {
+                continue;
+            }
+            out[i].dist = dist;
+            if arc != INVALID {
+                // Up to `v`, or down to it.
+                let (lo, hi) = self.arc_ends(part, arc);
+                let (lo, hi) = ((part, lo), self.resolve(part, hi));
+                let next = if v == hi { lo } else { hi };
+                out[i].next = alt::at_rank(out, self.rank_of(next)) as u32;
+                let up = (v == hi) == (d == 0);
+                out[i].arc = Arc { part, arc, up };
+            }
+        }
+        for l in out.iter() {
+            let (dist, pred) = self.scratch(l.v, d);
+            (*dist, *pred) = (INF, NO_PRED);
+        }
+    }
+
     /// Shortest-path distance between two vertices of loaded parts (with
     /// ancestor piece chains & metrics loaded and endpoint cells customised).
     pub fn distance(&mut self, k: usize, s: Handle, t: Handle) -> u32 {
@@ -1277,9 +1417,6 @@ impl CellRouter {
             return Err(CellError::Route(RouteError::Inconsistent));
         }
         let inconsistent = CellError::Route(RouteError::Inconsistent);
-        let g = self.group[k];
-        let sl = self.slot[k];
-        let wsl = self.weight_slot[k];
         let ns = self.pieces.len() as u32;
 
         let mut top = core::mem::take(&mut self.top);
@@ -1308,13 +1445,7 @@ impl CellRouter {
                     self.top = top;
                     return Err(inconsistent);
                 }
-                let (lo, hi) = if part < ns {
-                    let pp = self.piece(part as usize);
-                    (pp.arc_tail(arc), pp.p.up_head[arc as usize])
-                } else {
-                    let cp = self.cell((part - ns) as usize);
-                    (cp.arc_tail(arc), cp.c.up_head[arc as usize])
-                };
+                let (lo, hi) = self.arc_ends(part, arc);
                 top.push(Step {
                     part,
                     arc,
@@ -1328,13 +1459,44 @@ impl CellRouter {
                 top[first..].reverse();
             }
         }
+        self.top = top;
+        self.expand_top(k, 0)?;
+        Ok(self.path.len())
+    }
 
+    /// The ends of arc `arc` of a loaded part, local to it: the lower, the higher.
+    fn arc_ends(&self, part: u32, arc: u32) -> (u32, u32) {
+        let ns = self.pieces.len() as u32;
+        if part < ns {
+            let pp = self.piece(part as usize);
+            (pp.arc_tail(arc), pp.p.up_head[arc as usize])
+        } else {
+            let cp = self.cell((part - ns) as usize);
+            (cp.arc_tail(arc), cp.c.up_head[arc as usize])
+        }
+    }
+
+    /// Unpacks the arcs of `self.top`, which follow one another, into `self.path`;
+    /// returns how many edges come before arc `middle`, or `CellError::Need` as
+    /// [`CellRouter::unpack`].
+    #[inline(never)]
+    fn expand_top(&mut self, k: usize, middle: usize) -> Result<usize, CellError> {
+        let inconsistent = CellError::Route(RouteError::Inconsistent);
+        let g = self.group[k];
+        let sl = self.slot[k];
+        let wsl = self.weight_slot[k];
+        let ns = self.pieces.len() as u32;
+        let top = core::mem::take(&mut self.top);
         let mut stack = core::mem::take(&mut self.stack);
         let mut result = Ok(());
         self.clear_needed();
         self.path.clear();
 
-        'top: for &step0 in &top {
+        let mut before = 0;
+        'top: for (i, &step0) in top.iter().enumerate() {
+            if i == middle {
+                before = self.path.len();
+            }
             stack.clear();
             stack.push(step0);
             while let Some(st) = stack.pop() {
@@ -1368,6 +1530,7 @@ impl CellRouter {
                             part: st.part,
                             edge: e,
                             along,
+                            to: if st.up { st.hi } else { st.lo },
                         });
                         continue;
                     }
@@ -1410,6 +1573,7 @@ impl CellRouter {
                         part: st.part,
                         edge: e,
                         along,
+                        to: if st.up { st.hi } else { st.lo },
                     });
                     continue;
                 }
@@ -1519,11 +1683,15 @@ impl CellRouter {
         }
 
         self.stack = stack;
+        let top_len = top.len();
         self.top = top;
         if result.is_ok() && !self.needed_flat.is_empty() {
             return Err(CellError::Need);
         }
-        result.map(|_| self.path.len())
+        if top_len <= middle {
+            before = self.path.len();
+        }
+        result.map(|_| before)
     }
 
     // ---- Snapping and routing ----
@@ -1586,6 +1754,7 @@ impl CellRouter {
         }
         self.clear_needed();
         self.endpoints[slot] = None;
+        self.search.clear();
         if !(x.is_finite() && y.is_finite()) {
             return Ok(SnapResult::None);
         }
@@ -1826,6 +1995,17 @@ impl CellRouter {
     /// [`CellError::Need`] + [`CellRouter::needed`], and lazily customises
     /// touched cells.
     pub fn route(&mut self, k: usize, with_path: bool) -> Result<Route, CellError> {
+        let (mut route, ways) = self.find(k, with_path)?;
+        if with_path && route.kind != Kind::None {
+            self.trace(k, ways, &mut route)?;
+        }
+        Ok(route)
+    }
+
+    /// The route, unpacked into `self.path` if `with_path`, and by which ends of the
+    /// edges of its ends it goes (or, if direct, in which direction).
+    #[inline(never)] // Once in the module: called from two places, as those below.
+    fn find(&mut self, k: usize, with_path: bool) -> Result<(Route, [usize; 2]), CellError> {
         if k >= self.metrics {
             return Err(CellError::Route(RouteError::BadMetric));
         }
@@ -1839,7 +2019,6 @@ impl CellRouter {
             }
         }
         let ns = self.pieces.len() as u32;
-        let sl = self.slot[k];
         let wsl = self.weight_slot[k];
         self.last_customized_cells = 0;
 
@@ -1863,14 +2042,7 @@ impl CellRouter {
         // 2. Lazily customise endpoint cells if needed (keeping `w` for queries).
         for e in [&s, &t] {
             if e.part >= ns {
-                let c = (e.part - ns) as usize;
-                let cp = self.cells[c].as_mut().expect("loaded cell");
-                cp.ensure_query_scratch();
-                if !cp.has_w[sl] {
-                    customize_cell(cp, sl, wsl, &mut self.cust, true)
-                        .map_err(|_| CellError::Route(RouteError::Inconsistent))?;
-                    self.last_customized_cells += 1;
-                }
+                self.customize_for_queries((e.part - ns) as usize, k)?;
             }
         }
 
@@ -1951,16 +2123,11 @@ impl CellRouter {
         }
         self.ends = ends;
         if best.0 >= u64::from(INF) {
-            return Ok(Route {
-                kind: Kind::None,
-                ..route
-            });
+            let kind = Kind::None;
+            return Ok((Route { kind, ..route }, [0; 2]));
         }
         route.cost = best.0 as u32;
-        if !with_path {
-            return Ok(route);
-        }
-        if route.kind == Kind::Graph {
+        if with_path && route.kind == Kind::Graph {
             let (x, y) = chosen;
             if last != chosen {
                 self.distance(k, x, y);
@@ -1969,6 +2136,17 @@ impl CellRouter {
             }
             route.arcs = self.unpack(k)? as u32;
         }
+        Ok((route, [best.1, best.2]))
+    }
+
+    /// Measures the route of `self.path`, found between the two ends by `ways` (see
+    /// [`CellRouter::find`]): writes its polyline, and into `route` its length, its time and
+    /// the number of points.
+    #[inline(never)]
+    fn trace(&mut self, k: usize, ways: [usize; 2], route: &mut Route) -> Result<(), CellError> {
+        let (Some(s), Some(t)) = (self.endpoints[0], self.endpoints[1]) else {
+            return Err(CellError::Route(RouteError::NoSnap));
+        };
         let mut buf = core::mem::take(&mut self.polyline);
         let mut pts = core::mem::take(&mut self.pts);
         let mut out = Poly {
@@ -1981,8 +2159,8 @@ impl CellRouter {
             &s,
             &t,
             route.kind,
-            best.1,
-            best.2,
+            ways[0],
+            ways[1],
             route.arcs as usize,
         );
         route.points = out.n as u32;
@@ -1998,13 +2176,98 @@ impl CellRouter {
                 &s,
                 &t,
                 route.kind,
-                best.1,
-                best.2,
+                ways[0],
+                ways[1],
                 route.arcs as usize,
             );
             time.min(u64::from(INF - 1)) as u32
         };
+        Ok(())
+    }
+
+    /// Looks for at most `max` alternatives ([`crate::alt`]) to the route from slot 0 to slot 1
+    /// with metric `k`; returns how many were found. [`CellRouter::alternative`]
+    /// gives them, until the next snap or [`CellRouter::unload`]. May ask for data, as
+    /// [`CellRouter::route`] does.
+    pub fn alternatives(&mut self, k: usize, max: usize) -> Result<usize, CellError> {
+        self.alternatives_within(k, max, &alt::LIMITS)
+    }
+
+    /// [`CellRouter::alternatives`] with other limits (tests).
+    pub fn alternatives_within(
+        &mut self,
+        k: usize,
+        max: usize,
+        limits: &Limits,
+    ) -> Result<usize, CellError> {
+        self.search.clear();
+        self.searched = k;
+        let (route, ways) = self.find(k, true)?;
+        let customized = self.last_customized_cells;
+        let (Some(s), Some(t)) = (self.endpoints[0], self.endpoints[1]) else {
+            return Err(CellError::Route(RouteError::NoSnap));
+        };
+        if route.kind != Kind::Graph {
+            return Ok(0);
+        }
+        let mut search = core::mem::take(&mut self.search);
+        let main = &mut search.kept[0];
+        (main.cost, main.ways) = (route.cost, ways.map(|w| w as u32));
+        main.edges.clone_from(&self.path);
+        // As in `find`.
+        for (end, e) in [s, t].into_iter().enumerate() {
+            let sources = &mut search.sources[end];
+            sources.clear();
+            for way in 0..2 {
+                let x = if way == end { 1.0 - e.frac } else { e.frac };
+                let along = way == 0;
+                let cost = part(
+                    self.edge_weight(self.weight_slot[k], e.part, e.edge, along),
+                    x,
+                );
+                if cost == INF {
+                    continue;
+                }
+                let way = way as u32;
+                for ends in self.edges(e.part).0.arc_ends(e.edge, along) {
+                    let v = self.resolve(e.part, ends[1 - end]);
+                    if !sources.iter().any(|s| (s.v, s.way) == (v, way)) {
+                        sources.push(Source { v, cost, way });
+                    }
+                }
+            }
+        }
+        let r = search.run(&mut Net { r: self, k }, max, limits);
+        self.last_customized_cells += customized;
+        if r.is_err() {
+            search.clear();
+        }
+        self.search = search;
+        r.map(|()| self.search.count)
+    }
+
+    /// Measures alternative `i` of the last [`CellRouter::alternatives`] and writes its
+    /// polyline, as [`CellRouter::route`] does. [`Kind::None`] if there is no such one.
+    pub fn alternative(&mut self, i: usize) -> Result<Route, CellError> {
+        let Some(p) = self.search.found().get(i) else {
+            return Ok(Route::default());
+        };
+        let mut route = Route {
+            cost: p.cost,
+            arcs: p.edges.len() as u32,
+            kind: Kind::Graph,
+            ..Route::default()
+        };
+        self.path.clone_from(&p.edges);
+        let ways = p.ways.map(|w| w as usize);
+        self.trace(self.searched, ways, &mut route)?;
         Ok(route)
+    }
+
+    /// Per alternative found, the cost of what it shares with the route; and
+    /// what became of the candidates (tests, tools).
+    pub fn alternative_stats(&self) -> (&[u32], alt::Stats) {
+        (&self.search.shared, self.search.stats)
     }
 
     /// The edges of a loaded part, and their lengths.
@@ -2181,6 +2444,106 @@ impl CellRouter {
     }
 }
 
+/// What the search for alternatives needs of a [`CellRouter`] with metric `k`.
+struct Net<'r> {
+    r: &'r mut CellRouter,
+    k: usize,
+}
+
+impl alt::Net for Net<'_> {
+    type V = Handle;
+    type E = PathEdge;
+    type Error = CellError;
+
+    fn labels(
+        &mut self,
+        end: usize,
+        sources: &[Source<Handle>],
+        limit: u32,
+        out: &mut Vec<Label<Handle>>,
+    ) -> Result<(), CellError> {
+        self.r.labels(self.k, sources, end, limit, out);
+        Ok(())
+    }
+
+    fn expand(
+        &mut self,
+        arcs: &[Arc],
+        middle: usize,
+        out: &mut Vec<PathEdge>,
+    ) -> Result<usize, CellError> {
+        let r = &mut *self.r;
+        let mut top = core::mem::take(&mut r.top);
+        top.clear();
+        top.extend(arcs.iter().map(|&Arc { part, arc, up }| {
+            let (lo, hi) = r.arc_ends(part, arc);
+            Step {
+                part,
+                arc,
+                lo,
+                hi,
+                up,
+            }
+        }));
+        r.top = top;
+        let before = r.expand_top(self.k, middle)?;
+        out.clone_from(&r.path);
+        Ok(before)
+    }
+
+    fn road(&self, e: PathEdge) -> (u32, u32) {
+        let r = &self.r;
+        let ns = r.pieces.len() as u32;
+        let id = if e.part < ns {
+            r.piece(e.part as usize).edge_id[e.edge as usize]
+        } else {
+            r.cell((e.part - ns) as usize).edge_id[e.edge as usize]
+        };
+        let slot = r.weight_slot[self.k];
+        (id, r.edge_weight(slot, e.part, e.edge, e.along))
+    }
+
+    fn head(&self, e: PathEdge) -> Handle {
+        self.r.resolve(e.part, e.to)
+    }
+
+    fn distance(
+        &mut self,
+        from: &[Source<Handle>],
+        to: &[Source<Handle>],
+    ) -> Result<u32, CellError> {
+        // The search spaces of the ends are there; that of a vertex along the way may not be.
+        let r = &mut *self.r;
+        let ns = r.pieces.len() as u32;
+        r.clear_needed();
+        for x in from.iter().chain(to) {
+            let piece = match x.v.0.checked_sub(ns) {
+                None => x.v.0,
+                Some(c) => r.cell(c as usize).parent_piece,
+            };
+            if piece != INVALID {
+                r.need_ancestor_chain(piece, self.k);
+            }
+        }
+        if !r.needed_flat.is_empty() {
+            return Err(CellError::Need);
+        }
+        for x in from.iter().chain(to) {
+            if let Some(c) = x.v.0.checked_sub(ns) {
+                r.customize_for_queries(c as usize, self.k)?;
+            }
+        }
+        let mut best = INF;
+        for x in from {
+            for y in to {
+                let d = r.distance(self.k, x.v, y.v);
+                best = best.min(d.saturating_add(x.cost).saturating_add(y.cost));
+            }
+        }
+        Ok(best)
+    }
+}
+
 #[inline]
 fn push_need_flat(needed: &mut Vec<u32>, kind: u32, id: u32) {
     for pair in needed.chunks_exact(2) {
@@ -2331,6 +2694,7 @@ fn init_from_edges(
 /// Customises a self-contained cell for metric slot `sl` (weight slot `wsl`).
 /// When `keep_w` is false (corridor cell loaded solely for unpacking), `w` is
 /// computed in `scratch.w_tmp` and discarded afterward, saving 8 B/arc.
+#[inline(never)]
 fn customize_cell(
     cp: &mut CellPart,
     sl: usize,

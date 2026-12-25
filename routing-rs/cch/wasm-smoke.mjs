@@ -55,7 +55,7 @@ if (h === 0) throw new Error(`rt_open: error ${x.rt_error()}`);
 const memory = x.memory.buffer; // must stay the same object from now on
 const out = new Float64Array(memory, x.rt_out(h), 64);
 const poly = new Float32Array(memory, x.rt_polyline(h), 2 * out[OUT.POLY_CAPACITY]);
-const metrics = out[OUT.PROFILES] + 1;
+const metrics = out[OUT.PROFILES]; // not the length, which only older packs have
 const custom = [];
 for (let k = 0; k < metrics; k++) {
   const ts = [];
