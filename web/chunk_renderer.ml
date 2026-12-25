@@ -115,24 +115,7 @@ float noiseGrid(vec2 p, int level, bool facets) {
   f = f * f * (3.0 - 2.0 * f);
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
-// On a steep side, the paper seen from above would be drawn out: it is laid on the side
-// itself ({!Terrain_view}), and left out of the pictures from above.
-float sides(float slope) { return smoothstep(0.8, 1.4, slope); }
-|}
-
-let paper_grain_glsl =
-  {|uniform vec2 u_grain_vp;
-uniform vec2 u_grain_rot;  // cosine and sine of the bearing
-uniform vec4 u_grain0;
-uniform vec4 u_grain1;
-uniform vec2 u_terrain; // woodland, rock and water; scree and shingle
-uniform highp sampler2DArray u_sides; // the heights
-uniform highp vec4 u_sides_at;        // layer, or -1; metres of the ground for a texel
-uniform highp vec3 u_sides_x;         // to their texels, from device pixels
-uniform highp vec3 u_sides_y;
-|}
-  ^ noise_glsl
-  ^ {|float stones(vec2 q, bool shingle) {
+float stones(vec2 q, bool shingle) {
   // One jittered stone per cell. Hash in paper coordinates so the lattice
   // repeats at the camera's phase wrap even for double-sized scree cells.
   float size = shingle ? 1.0 : 2.0;
@@ -188,10 +171,31 @@ float landcover(vec2 q, float grain, float surface) {
   // Small variations in the paper break up the edges of the crowns.
   return 0.05 * (smoothstep(-0.15, 0.15, n + 0.32 * grain) - 0.5);
 }
-float height_at(vec2 p) {
+// On a steep side, the paper seen from above would be drawn out: it is laid on the side
+// itself ({!Terrain_view}), and left out of the pictures from above.
+float sides(float slope) { return smoothstep(0.8, 1.4, slope); }
+|}
+
+let paper_grain_glsl =
+  {|uniform vec2 u_grain_vp;
+uniform vec2 u_grain_rot;  // cosine and sine of the bearing
+uniform vec4 u_grain0;
+uniform vec4 u_grain1;
+uniform vec2 u_terrain; // woodland, rock and water; scree and shingle
+uniform highp sampler2DArray u_sides; // the heights
+uniform highp vec4 u_sides_at;        // layer, or -1, or -2 for the kinds; metres of the ground for a texel
+uniform highp vec3 u_sides_x;         // to their texels, from device pixels
+uniform highp vec3 u_sides_y;
+|}
+  ^ noise_glsl
+  ^ {|float height_at(vec2 p) {
   return textureLod(u_sides, vec3(p / vec2(textureSize(u_sides, 0).xy), u_sides_at.x), 0.0).r;
 }
 vec4 paper_fill(vec4 colour) {
+  if (u_sides_at.x == -2.0) {
+    if (colour.a < 0.99) return vec4(vec3(0.0), colour.a);
+    return vec4(colour.a == 3.0, colour.a == 2.0, colour.a == 4.0 || colour.a == 5.0, 1.0);
+  }
   if (colour.a < 0.99) return colour;
   float lying = 1.0;
   if (u_sides_at.x >= 0.0) {
@@ -2115,12 +2119,17 @@ let terrain_strength stops zoom =
   let t = z -. float i in
   stops.(i) +. ((stops.(i + 1) -. stops.(i)) *. t *. t *. (3. -. (2. *. t)))
 
-type stage = All | Ground | Raised of Perspective.t
+let texture_strength ~zoom =
+  (terrain_strength woodland_rock_water zoom, terrain_strength scree_shingle zoom)
+
+type stage = All | Ground | Kinds | Raised of Perspective.t
 
 let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
+  let kinds = stage == Kinds in
   let gl = t.gl and m = t.manifest in
   let bw = gl##.drawingBufferWidth and bh = gl##.drawingBufferHeight in
+  let bw, bh = if kinds then (max 1 (bw / 2), max 1 (bh / 2)) else (bw, bh) in
   let w = float bw and h = float bh in
   gl##viewport 0 0 bw bh;
   Option.iter
@@ -2129,7 +2138,10 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
       gl##bindTexture gl##._TEXTURE_2D_ARRAY_ s.heights;
       gl##activeTexture gl##._TEXTURE0)
     sides;
-  let r, g, b, a = Line_program.premultiplied m.background in
+  let r, g, b, a =
+    (* Only used where it is steep: there, what is not known is rock. *)
+    if kinds then (1., 0., 0., 1.) else Line_program.premultiplied m.background
+  in
   gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
   if t.depth then gl##clearDepth (Js.float 1.);
   if not raised_only then gl##clear gl##._COLOR_BUFFER_BIT_;
@@ -2189,7 +2201,9 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
       gl##uniform2f locs.g_terrain (Js.float cover) (Js.float stones);
       (match sides with
       | None ->
-          gl##uniform4f locs.g_sides (Js.float (-1.)) (Js.float 1.)
+          gl##uniform4f locs.g_sides
+            (Js.float (if kinds then -2. else -1.))
+            (Js.float 1.)
             (Js.float 0.) (Js.float 0.)
       | Some s ->
           let three l (x, y, z) =
@@ -2208,7 +2222,7 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
         (Js.float w1)
   in
   (match t.bg_grain with
-  | _ when raised_only -> ()
+  | _ when raised_only || kinds -> ()
   | None -> ()
   | Some bg ->
       gl##disable gl##._BLEND;
@@ -2697,7 +2711,7 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
         let draw_shore () =
           match shore with
           | Some { tint = fp; tint_map; _ }
-            when n_opaque > 0 && first_water_r >= 0 ->
+            when n_opaque > 0 && first_water_r >= 0 && not kinds ->
               current := `None;
               gl##useProgram fp.fp;
               gl##bindVertexArray t.vao;
@@ -3842,12 +3856,21 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
     in
     List.iter draw_chunks passes
   in
+  (* Style: landcover at 10..18. Keep the sea (5) with water (20) above terrain. *)
+  let landcover (l : Map_manifest.layer) = l.z >= 10 && l.z < 20 in
+  if kinds then begin
+    if Option.is_some t.fp.f_grain then
+      draw_layers (fun l ->
+          landcover l && l.kind == Triangles && Option.is_none l.paint.pattern);
+    gl##bindVertexArray_ Js.null;
+    Renderer.
+      { draw_calls = !calls; triangles = !triangles; segments = !segments }
+  end
+  else begin
   (match relief with
   | _ when raised_only -> ()
   | Some dem when Relief.ready dem ->
-      (* Style: landcover at 10..18. Keep the sea (5) with water (20)
-         above terrain. Composite once even with a fallback tier. *)
-      let landcover (l : Map_manifest.layer) = l.z >= 10 && l.z < 20 in
+      (* Composite once even with a fallback tier. *)
       draw_layers landcover;
       let n = Relief.draw ~cliffs:(Option.is_none sides) dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
       Line_program.invalidate_tex1 t.line;
@@ -4106,3 +4129,4 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
     triangles = !triangles;
     segments = !segments + os;
   }
+  end

@@ -10,6 +10,8 @@ type target = {
   th : int;
   mutable drawn : (Camera.t * int) option;
       (** The view from above, and the version of what it shows. *)
+  mutable kinds : WebGL.texture Js.t option;
+      (** What the ground is made of, half as wide, for the steep sides. *)
   mutable interval : float;
       (** Between its contour lines, that are left for {!draw} on the steep sides. *)
 }
@@ -90,19 +92,29 @@ in vec2 v_at;
 in float v_away;
 in highp float v_height;
 out vec4 o_colour;
+uniform sampler2D u_kinds1;       // what the ground is made of, in the second and third pictures
+uniform sampler2D u_kinds2;
+uniform vec4 u_textures;          // of the woods and the rock, of the scree; whether there
 uniform highp vec4 u_paper;       // its place at the centre, east, north and up; units for a pixel
 uniform highp vec4 u_paper_at;    // units for a metre up; levels above the coarsest; rotation
 |} ^ Relief.light_glsl ^ Relief.cliffs_glsl ^ Chunk_renderer.noise_glsl ^ {|
 // The grain of the paper laid on a steep side: along it, and up.
-float paper(vec2 q, float level) {
+float paper(vec2 q, float level, vec3 kinds) {
   float n = floor(level), t = level - n;
   q *= exp2(n);
   float mid = noiseGrid(q * 2.0, 0, false) - 0.5;
   float a = 0.70 * (noiseGrid(q, 0, false) - 0.5) + 0.30 * mid;
   float b = 0.70 * mid + 0.30 * (noiseGrid(q * 4.0, 0, false) - 0.5);
-  return 0.068 * mix(a, b, t);
+  float g = 0.068 * mix(a, b, t);
+  // The textures of the pictures: rock, woods, scree
+  vec3 much = kinds * u_textures.xxy;
+  float over = 0.0;
+  if (much.r > 0.01) over += much.r * mix(landcover(q, a, 3.0), landcover(q * 2.0, b, 3.0), t);
+  if (much.g > 0.01) over += much.g * mix(landcover(q, a, 2.0), landcover(q * 2.0, b, 2.0), t);
+  if (much.b > 0.01) over += much.b * mix(landcover(q, a, 4.0), landcover(q * 2.0, b, 4.0), t);
+  return g + over * (u_line.w > 0.0 ? 0.6 : 1.0);
 }
-float side(vec2 slope) {
+float side(vec2 slope, vec3 kinds) {
   vec2 r = u_paper_at.zw;
   mat2 back = mat2(r.x, -r.y, r.y, r.x);
   vec3 q = vec3(back * v_at * u_paper.w, v_height * u_paper_at.x) + u_paper.xyz;
@@ -111,8 +123,8 @@ float side(vec2 slope) {
   // As fine on the screen near and far
   float level = clamp(u_paper_at.y + log2(u_line.z / v_away), 0.0, 7.0);
   float g = 0.0;
-  if (east > 0.0) g += east * paper(q.yz, level);
-  if (east < 1.0) g += (1.0 - east) * paper(q.xz, level);
+  if (east > 0.0) g += east * paper(q.yz, level, kinds);
+  if (east < 1.0) g += (1.0 - east) * paper(q.xz, level, kinds);
   // Not where it is seen edge-on
   vec3 wide = fwidth(q) * exp2(level);
   return g * (1.0 - smoothstep(1.0, 2.0, max(max(wide.x, wide.y), wide.z)));
@@ -159,7 +171,14 @@ void main() {
     * u_line.x / (abs(det) < 1e-9 ? 1e-9 : det);
   float steep = cliffs(length(slope));
   float upright = sides(length(slope)) * max(max(a, b), c);
-  if (upright > 0.0) colour += upright * side(slope);
+  if (upright > 0.0) {
+    vec3 at = vec3(v_at, 1.0);
+    vec3 k1 = u_textures.z * textureLod(u_kinds1,
+      0.5 + 0.5 * vec2(dot(at, u_views[2]), dot(at, u_views[3])), 0.0).rgb;
+    vec3 k2 = u_textures.w * textureLod(u_kinds2,
+      0.5 + 0.5 * vec2(dot(at, u_views[4]), dot(at, u_views[5])), 0.0).rgb;
+    colour += upright * side(slope, mix(c * k2, k1, b));
+  }
   if (steep > 0.0) {
     float grad = length(dh);
     float l = mix(mix(c * lines(u_lines[2], grad), lines(u_lines[1], grad), b),
@@ -401,7 +420,11 @@ let make_pictures t n =
   gl##activeTexture gl##._TEXTURE0;
   let fits p = p.tw = w && p.th = h in
   if Array.length t.pictures > 0 && not (fits t.pictures.(0)) then begin
-    Array.iter (fun p -> gl##deleteTexture p.tex) t.pictures;
+    Array.iter
+      (fun p ->
+        gl##deleteTexture p.tex;
+        Option.iter (fun k -> gl##deleteTexture k) p.kinds)
+      t.pictures;
     t.pictures <- [||]
   end;
   let had = Array.length t.pictures in
@@ -429,7 +452,7 @@ let make_pictures t n =
                   : Js.Unsafe.any))
             t.anisotropy;
           gl##texStorage2D gl##._TEXTURE_2D_ levels gl##._RGB8_ w h;
-          { tex; tw = w; th = h; drawn = None; interval = 0. })
+          { tex; tw = w; th = h; drawn = None; kinds = None; interval = 0. })
   end
 
 (* Keeps what was just drawn. *)
@@ -440,6 +463,26 @@ let take t i =
   gl##bindTexture gl##._TEXTURE_2D_ p.tex;
   gl##copyTexSubImage2D gl##._TEXTURE_2D_ 0 0 0 0 0 p.tw p.th;
   gl##generateMipmap gl##._TEXTURE_2D_
+
+(* The same for the kinds of ground. *)
+let take_kinds t i =
+  let gl = t.gl in
+  let p = t.pictures.(i) in
+  let w = max 1 (p.tw / 2) and h = max 1 (p.th / 2) in
+  gl##activeTexture gl##._TEXTURE0;
+  (match p.kinds with
+  | Some k -> gl##bindTexture gl##._TEXTURE_2D_ k
+  | None ->
+      let k = gl##createTexture in
+      gl##bindTexture gl##._TEXTURE_2D_ k;
+      let set k v = gl##texParameteri gl##._TEXTURE_2D_ k v in
+      set gl##._TEXTURE_MIN_FILTER_ gl##._LINEAR;
+      set gl##._TEXTURE_MAG_FILTER_ gl##._LINEAR;
+      set gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
+      set gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
+      gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RGB8_ w h;
+      p.kinds <- Some k);
+  gl##copyTexSubImage2D gl##._TEXTURE_2D_ 0 0 0 0 0 w h
 
 (* The size of the cells of the first square and of the heights, Mercator metres: a power of
    2, so the same places as the view moves. The heights reach from under the eye to
@@ -480,7 +523,7 @@ let heights_from_above t (cam : Camera.t) layer =
    reach. So at most one is drawn a frame, the near one every other time, but for those
    that would be missed. *)
 let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
-    ~heights ~picture =
+    ~heights ~kinds ~picture =
   let wanted = v.pictures in
   let n = Array.length wanted in
   make_pictures t n;
@@ -567,6 +610,15 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
             }
       | _ -> None
     in
+    (* That of the second is good enough for the first. *)
+    if i = 1 || i = 2 then begin
+      let c = wanted.(i) in
+      if kinds i { c with cx = c.cx; dpr = c.dpr /. 2. } then take_kinds t i
+      else begin
+        Option.iter (fun k -> t.gl##deleteTexture k) t.pictures.(i).kinds;
+        t.pictures.(i).kinds <- None
+      end
+    end;
     t.pictures.(i).interval <- picture i ?sides wanted.(i);
     take t i;
     let c = wanted.(i) in
@@ -652,6 +704,22 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~dark
      if r <. 0. then r +. 256. else r
    in
    gl##uniform1i (u "u_noise") 2;
+   let kinds i =
+     let unit_ = first_unit + 4 + i in
+     gl##activeTexture (gl##._TEXTURE0 + unit_);
+     gl##uniform1i (u (Printf.sprintf "u_kinds%d" i)) unit_;
+     match t.pictures.(i).kinds with
+     | Some k ->
+         gl##bindTexture gl##._TEXTURE_2D_ k;
+         1.
+     | None ->
+         gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
+         0.
+   in
+   let one = kinds 1 in
+   let two = kinds 2 in
+   let cover, stones = Chunk_renderer.texture_strength ~zoom:cam.zoom in
+   four "u_textures" cover stones one two;
    four "u_paper"
      (place (cam.cx *. units))
      (place (cam.cy *. units))
@@ -695,7 +763,7 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~dark
     (fun i ->
       gl##activeTexture (gl##._TEXTURE0 + first_unit + i);
       gl##bindTexture_ gl##._TEXTURE_2D_ Js.null)
-    [ 4; 3; 2; 1; 0 ];
+    [ 6; 5; 4; 3; 2; 1; 0 ];
   gl##activeTexture gl##._TEXTURE0;
   gl##disable gl##._DEPTH_TEST_;
   gl##enable gl##._BLEND

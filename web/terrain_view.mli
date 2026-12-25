@@ -37,10 +37,12 @@ val update :
   ground:float ->
   ready:(int -> bool) ->
   heights:(int -> Camera.t -> unit) ->
+  kinds:(int -> Camera.t -> bool) ->
   picture:(int -> ?sides:Chunk_renderer.sides -> Camera.t -> float) ->
   bool
 (** [ground]: Mercator metres for one of the ground. Draws again some of the pictures whose heights are [ready], on the canvas, with their heights above [h0] from the
-    third; [picture] returns the interval of its contour lines, for {!draw} to draw them on
+    third; [kinds] draws what the ground is made of
+    ({!Chunk_renderer.Kinds}), or returns [false]; [picture] returns the interval of its contour lines, for {!draw} to draw them on
     the steep sides; whether others are still of another view or version. *)
 
 val draw :

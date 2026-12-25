@@ -372,6 +372,15 @@ let draw_tilted app tilt r l =
         && Option.fold ~none:true ~some:Relief.covered (relief i))
       ~heights:(fun i c ->
         Option.iter (fun d -> Relief.draw_heights d app.frame c ~h0) (relief i))
+      ~kinds:(fun i c ->
+        Option.is_some (relief i)
+        && fst (Chunk_renderer.texture_strength ~zoom:cam.zoom) >. 0.
+        && begin
+          count
+            (Chunk_renderer.draw ~stage:Kinds r c
+               (Chunk_loader.passes (loader i)));
+          true
+        end)
       ~picture:(fun i ?sides c ->
         let relief = relief i in
         count

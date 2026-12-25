@@ -205,12 +205,17 @@ val background : t -> Map_format.Map_pack.colour
 type stage =
   | All
   | Ground  (** Without the buildings raised: a picture of the ground. *)
+  | Kinds
+      (** Only what the ground is made of, at the bottom left, half as wide and high: red
+          for rock and what is not known, green for woods, blue for scree and shingle. The camera is of that
+          size. *)
   | Raised of Perspective.t
       (** Only them, over what is there; the camera is of the view from above
           that the perspective places. *)
 
 val noise_glsl : string
-(** [noiseGrid], of the grain of the paper, and [sides(slope)]: how much of it is left out
+(** [noiseGrid], of the grain of the paper, [landcover(place, grain, kind)], of the
+    textures over it, and [sides(slope)]: how much of it is left out
     of the pictures with {!sides}. [u_noise] is unit 2. *)
 
 type sides = {
@@ -221,6 +226,9 @@ type sides = {
   to_y : float * float * float;
       (** To the texels, from (x, y, 1), device pixels from the middle. *)
 }
+
+val texture_strength : zoom:float -> float * float
+(** Of the textures of the woods and the rock, and of the scree. *)
 
 val draw :
   ?labels:(unit -> int) ->
