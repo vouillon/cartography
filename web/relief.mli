@@ -81,6 +81,13 @@ val draw :
 val contrast : t -> zoom:float -> float
 (** For [shade_glsl]. *)
 
+type shown
+
+val same_shown : shown -> shown -> bool
+
+val shown_in : t -> Map_format.Map_pack.frame -> Camera.t -> shown list
+(** What there is to draw, of the last {!update}, that meets another view. *)
+
 val stamp : t -> int
 (** Another number when {!draw_heights} may draw something else for the same view. *)
 

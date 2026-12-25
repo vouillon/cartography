@@ -28,11 +28,14 @@ val perspective :
   Perspective.t
 (** For things placed in the box of a view. *)
 
+type contents = { chunks : int list; tiles : Relief.shown list }
+
 val update :
   t ->
   Camera.t ->
   views ->
   version:int ->
+  contents:(int -> Camera.t -> contents) ->
   h0:float ->
   ground:float ->
   ready:(int -> bool) ->
@@ -42,7 +45,8 @@ val update :
   kinds:(int -> Camera.t -> bool) ->
   picture:(int -> ?sides:Chunk_renderer.sides -> Camera.t -> float) ->
   bool
-(** [ground]: Mercator metres for one of the ground. Draws again some of the pictures whose heights are [ready], on the canvas, with their heights above [h0] from the
+(** [contents]: what there is now for a picture in such a view; it is drawn again for
+    something new, or for another [version]. [ground]: Mercator metres for one of the ground. Draws again some of the pictures whose heights are [ready], on the canvas, with their heights above [h0] from the
     third; [stamp]: another number when
     [heights] would draw something else at the same place. [slopes] draws {!Relief.draw} its [slopes], or
     returns [false]. [kinds] draws what the ground is made of

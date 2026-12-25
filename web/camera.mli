@@ -125,6 +125,16 @@ val view_box : t -> margin:float -> float * float * float * float
 (** The box [(min_x, min_y, max_x, max_y)], in the frame, around the view
     widened by [margin] of its size on each side. *)
 
+val meets :
+  t ->
+  margin:float ->
+  min_x:float ->
+  min_y:float ->
+  max_x:float ->
+  max_y:float ->
+  bool
+(** Whether a box of the frame meets the view, seen from above. *)
+
 val sees :
   t ->
   margin:float ->

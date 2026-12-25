@@ -1325,6 +1325,9 @@ let set_trees t i trees =
   | None -> Int_tbl.remove t.trees i);
   t.trees_version <- t.trees_version + 1
 
+let tree_chunks t =
+  if t.enabled then Int_tbl.fold (fun i _ l -> i :: l) t.trees [] else []
+
 let trees t =
   ( t.trees_version,
     fun () ->

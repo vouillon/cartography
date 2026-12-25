@@ -1560,6 +1560,19 @@ let update t (cam : Camera.t) =
 let passes t = t.drawn
 let labels t = t.label_set
 
+let sees t (cam : Camera.t) l =
+  List.filter
+    (fun i ->
+      let b : Map_chunk.box = t.m.chunks.(i).box in
+      Camera.meets cam ~margin:0. ~min_x:b.min_x ~min_y:b.min_y ~max_x:b.max_x
+        ~max_y:b.max_y)
+    l
+
+let drawn_in t cam =
+  match List.rev t.drawn with
+  | [] -> []
+  | l :: _ -> sees t cam (List.map Chunk_renderer.index l)
+
 let in_flight t =
   List.fold_left
     (fun n r -> n + List.length r.range.items)

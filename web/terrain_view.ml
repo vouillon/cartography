@@ -4,12 +4,22 @@ open Js_of_ocaml
    centre, around it at half the resolution, afar from the zoom below, and when the view
    goes further, twice as far as the horizon, each a few times wider than the last. *)
 
+type contents = { chunks : int list; tiles : Relief.shown list }
+
+(* What was not there before. What has gone is no matter: the picture still has it. *)
+let news now before =
+  List.exists (fun i -> not (List.exists (Int.equal i) before.chunks)) now.chunks
+  || List.exists
+       (fun i -> not (List.exists (Relief.same_shown i) before.tiles))
+       now.tiles
+
 type target = {
   tex : WebGL.texture Js.t;
   tw : int;
   th : int;
   mutable drawn : (Camera.t * int) option;
       (** The view from above, and the version of what it shows. *)
+  mutable contents : contents;
   mutable kinds : WebGL.texture Js.t option;
       (** What the ground is made of, half as wide, for the steep sides. *)
   mutable slopes : WebGL.texture Js.t option;  (** {!draw_slopes} *)
@@ -491,7 +501,7 @@ let make_pictures t n =
                   : Js.Unsafe.any))
             t.anisotropy;
           gl##texStorage2D gl##._TEXTURE_2D_ levels gl##._RGB8_ w h;
-          { tex; tw = w; th = h; drawn = None; kinds = None; slopes = None; interval = 0. })
+          { tex; tw = w; th = h; drawn = None; contents = { chunks = []; tiles = [] }; kinds = None; slopes = None; interval = 0. })
   end
 
 (* Keeps what was just drawn. *)
@@ -606,7 +616,8 @@ let heights_from_above t (cam : Camera.t) layer =
 (* The pictures lie on the ground: they stay right as the view moves, as far as they
    reach. So at most one is drawn a frame, the near one every other time, but for those
    that would be missed. *)
-let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
+let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0 ~ground
+    ~ready
     ~stamp ~heights ~slopes ~kinds ~picture =
   let wanted = v.pictures in
   let n = Array.length wanted in
@@ -641,9 +652,12 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
     && Float.abs (c.zoom -. w.zoom) <=. (if i = 0 then 0.06 else 0.1)
     && Float.abs (Camera.difference c.bearing w.bearing) <=. 8.
   in
+  let same i c n =
+    n = version && not (news (contents i c) t.pictures.(i).contents)
+  in
   let exact i =
     match t.pictures.(i).drawn with
-    | Some (c, n) -> n = version && close i c wanted.(i)
+    | Some (c, n) -> close i c wanted.(i) && same i c n
     | None -> false
   in
   let fresh i =
@@ -651,7 +665,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
     || moving
        &&
        match t.pictures.(i).drawn with
-       | Some (c, n) -> n = version && near_enough i c wanted.(i)
+       | Some (c, n) -> near_enough i c wanted.(i) && same i c n
        | None -> false
   and missed i =
     match t.pictures.(i).drawn with
@@ -736,6 +750,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
     t.pictures.(i).interval <- picture i ?sides wanted.(i);
     take t i;
     let c = wanted.(i) in
+    t.pictures.(i).contents <- contents i c;
     t.pictures.(i).drawn <- Some ({ c with cx = c.cx }, version)
   in
   let all = List.filter can (List.init n (fun i -> n - 1 - i)) in

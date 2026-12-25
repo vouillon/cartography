@@ -201,6 +201,12 @@ val update : t -> Camera.t -> unit
 val passes : t -> Chunk_renderer.chunk list list
 (** What to draw, for the view of the last {!update}. *)
 
+val sees : t -> Camera.t -> int list -> int list
+(** The chunks, of these, that meet another view. *)
+
+val drawn_in : t -> Camera.t -> int list
+(** Those of {!passes} that do, but for what stands in for chunks not there yet. *)
+
 val labels : t -> (int * Map_format.Map_labels.t) list option
 (** The label chunks of the current tier meeting the view (with the margin),
     once they are all loaded, with their indices; until then the last such set,

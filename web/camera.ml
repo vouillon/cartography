@@ -245,14 +245,15 @@ let view_box c ~margin =
   let hw, hh = extent c hw hh in
   (c.cx -. hw, c.cy -. hh, c.cx +. hw, c.cy +. hh)
 
-let sees c ~margin ~min_x ~min_y ~max_x ~max_y =
-  c.bearing =. 0. || tilted c
-  ||
+let meets c ~margin ~min_x ~min_y ~max_x ~max_y =
   let hw, hh = half_view c ~margin in
   let x, y =
     turn c (((min_x +. max_x) /. 2.) -. c.cx) (((min_y +. max_y) /. 2.) -. c.cy)
   and bw, bh = extent c ((max_x -. min_x) /. 2.) ((max_y -. min_y) /. 2.) in
   Float.abs x <=. hw +. bw && Float.abs y <=. hh +. bh
+
+let sees c ~margin ~min_x ~min_y ~max_x ~max_y =
+  c.bearing =. 0. || tilted c || meets c ~margin ~min_x ~min_y ~max_x ~max_y
 
 let fit c ~min_x ~min_y ~max_x ~max_y =
   if

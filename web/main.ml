@@ -395,6 +395,20 @@ let draw_tilted app tilt r l =
   in
   let pending =
     Terrain_view.update tilt.view cam v ~version:app.version ~h0
+      ~contents:(fun i c ->
+        let l' = loader i in
+        {
+          chunks =
+            Chunk_loader.drawn_in l' c
+            @ Option.fold ~none:[]
+                ~some:(fun ll ->
+                  Chunk_loader.sees l c (Label_layer.tree_chunks ll))
+                app.labels;
+          tiles =
+            Option.fold ~none:[]
+              ~some:(fun d -> Relief.shown_in d app.frame c)
+              (relief i);
+        })
       ~ground:(Tree_layer.ground app.frame cam.cy)
       ~ready:(fun i ->
         Chunk_loader.complete (loader i)
@@ -4887,7 +4901,8 @@ let start_map hud url buf ~fetch_ms ~routing =
   | _ -> ());
   let data_url = Filename.concat (Filename.dirname url) m.data in
   let app = ref None in
-  let on_change () = Option.iter request !app in
+  (* The pictures of the tilted view know what is new in them. *)
+  let on_change () = Option.iter request_frame !app in
   let limit =
     Option.bind (param "cache") float_of_string_opt
     |> Option.map (fun mb -> int_of_float (mb *. 1048576.))
@@ -5081,7 +5096,7 @@ let start_map hud url buf ~fetch_ms ~routing =
               a.route_sync ();
               Option.iter Track.refresh a.track;
               a.refresh_inspect ();
-              request a)
+              request_frame a)
             !app
         in
         Some
