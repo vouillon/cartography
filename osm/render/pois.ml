@@ -169,7 +169,16 @@ let name_of tags = Label_style.text ~cls:(-1) tags
 
 let nodes (t : Build.tables) =
   let module Pt = F.Points in
-  Q.scan t.points
+  let pts =
+    match Build.point_flags t.points with
+    | Some flags ->
+        fst
+          (Table.with_int8_column t.points ~name:"pt_flg" flags ~decode:Fun.id
+             ~keep:(fun f -> f land Build.point_flag_maybe_poi <> 0)
+             ())
+    | None -> t.points
+  in
+  Q.scan pts
   |> Q.flat_map_batch ~at_most_one:true "poi_node" Row.def
        [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
          let osm_id_v = Slice.Int.of_slice (Batch.column b Pt.osm_id)
@@ -224,7 +233,8 @@ let point_buf_key = Domain.DLS.new_key (fun () -> ([| 0 |], [| 0 |]))
 
 let areas (t : Build.tables) =
   let emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v ~polygons_v
-      ~keys_c ~vals_c ~is_labelled ~lc row out =
+      ~min_lon_v ~min_lat_v ~max_lon_v ~max_lat_v ~keys_c ~vals_c ~is_labelled
+      ~lc row out =
     let tags = Rules.zip (Slice.get keys_c row) (Slice.get vals_c row) in
     let text = name_of tags in
     let named = Option.is_some text in
@@ -242,22 +252,11 @@ let areas (t : Build.tables) =
           let grp = Poi_style.categories.(cat).group in
           lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
       | Some (x, y, area) ->
-          let la0 = Slice.Int_list.row_start lons_v row
-          and la1 = Slice.Int_list.row_end lons_v row
-          and ta0 = Slice.Int_list.row_start lats_v row in
-          let x0 = ref max_int
-          and y0 = ref max_int
-          and x1 = ref min_int
-          and y1 = ref min_int in
-          for i = 0 to la1 - la0 - 1 do
-            let vx = Slice.Int_list.elem lons_v (la0 + i)
-            and vy = Slice.Int_list.elem lats_v (ta0 + i) in
-            if vx < !x0 then x0 := vx;
-            if vx > !x1 then x1 := vx;
-            if vy < !y0 then y0 := vy;
-            if vy > !y1 then y1 := vy
-          done;
-          let ((bx0, by0, bx1, by1) as box) = (!x0, !y0, !x1, !y1) in
+          let bx0 = Slice.Int.get min_lon_v row
+          and by0 = Slice.Int.get min_lat_v row
+          and bx1 = Slice.Int.get max_lon_v row
+          and by1 = Slice.Int.get max_lat_v row in
+          let box = (bx0, by0, bx1, by1) in
           let osm_type =
             match Slice.get osm_type_c row with "relation" -> 2 | _ -> 1
           in
@@ -326,6 +325,10 @@ let areas (t : Build.tables) =
              P.lats;
              P.rings;
              P.polygons;
+             P.min_lon;
+             P.min_lat;
+             P.max_lon;
+             P.max_lat;
              P.tag_keys;
              P.tag_values;
            ] (fun b out ->
@@ -337,14 +340,18 @@ let areas (t : Build.tables) =
              and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
              and polygons_v =
                Slice.Int_list.of_slice (Batch.column b P.polygons)
-             in
+             and min_lon_v = Slice.Int.of_slice (Batch.column b P.min_lon)
+             and min_lat_v = Slice.Int.of_slice (Batch.column b P.min_lat)
+             and max_lon_v = Slice.Int.of_slice (Batch.column b P.max_lon)
+             and max_lat_v = Slice.Int.of_slice (Batch.column b P.max_lat) in
              let keys_c = Batch.column b P.tag_keys
              and vals_c = Batch.column b P.tag_values in
              let lc = get_local_counts () in
              let is_labelled row = Slice.get flag_c row <> 0 in
              fun row ->
                emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
-                 ~polygons_v ~keys_c ~vals_c ~is_labelled ~lc row out)
+                 ~polygons_v ~min_lon_v ~min_lat_v ~max_lon_v ~max_lat_v ~keys_c
+                 ~vals_c ~is_labelled ~lc row out)
       |> Q.select row_cols
   | None ->
       Q.scan t.polygons
@@ -356,6 +363,10 @@ let areas (t : Build.tables) =
              P.lats;
              P.rings;
              P.polygons;
+             P.min_lon;
+             P.min_lat;
+             P.max_lon;
+             P.max_lat;
              P.tag_keys;
              P.tag_values;
            ] (fun b out ->
@@ -366,7 +377,10 @@ let areas (t : Build.tables) =
              and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
              and polygons_v =
                Slice.Int_list.of_slice (Batch.column b P.polygons)
-             in
+             and min_lon_v = Slice.Int.of_slice (Batch.column b P.min_lon)
+             and min_lat_v = Slice.Int.of_slice (Batch.column b P.min_lat)
+             and max_lon_v = Slice.Int.of_slice (Batch.column b P.max_lon)
+             and max_lat_v = Slice.Int.of_slice (Batch.column b P.max_lat) in
              let keys_c = Batch.column b P.tag_keys
              and vals_c = Batch.column b P.tag_values in
              let kc = Slice.String_list_codes.of_slice keys_c
@@ -385,7 +399,8 @@ let areas (t : Build.tables) =
              fun row ->
                if maybe row then
                  emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
-                   ~polygons_v ~keys_c ~vals_c ~is_labelled ~lc row out)
+                   ~polygons_v ~min_lon_v ~min_lat_v ~max_lon_v ~max_lat_v
+                   ~keys_c ~vals_c ~is_labelled ~lc row out)
       |> Q.select row_cols
 
 (* ---- Duplicates ---- *)

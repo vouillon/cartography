@@ -86,7 +86,7 @@
 // With plan.jobs over 1, the checks run at the same time, as many processes of this script
 // at most (parts, at the end): each its own server, site and profiles. h and i are cut in
 // several parts. What is measured (bench, OFFLINE_PAIR) runs alone, last. On a machine that
-// is busy with something else, fewer run at a time.
+// is busy with something else, four at most.
 
 import { spawn, execFileSync } from 'node:child_process';
 import { cchRoute } from './native.mjs';
@@ -2479,9 +2479,10 @@ try {
   } else if (plan.jobs > 1) {
     // The longest ones first; then, one by one, those that are measured.
     const queue = parts.map((p, i) => [p, i]).filter(([p]) => !p.alone).sort(([a], [b]) => b.cost - a.cost);
-    // On a busy machine (other tests, other worktrees) fewer at a time, down to one: with too
-    // many, everything is slower and checks time out.
-    const busy = () => running.size > 0 && loadavg()[0] > 2 * availableParallelism();
+    // On a busy machine (other tests, other worktrees) four at a time: with more,
+    // everything is slower and checks time out; with fewer, on a machine that others keep
+    // busy, the run takes most of an hour.
+    const busy = () => running.size >= 4 && loadavg()[0] > 1.5 * availableParallelism();
     const worker = async (_, i) => {
       await sleep(1000 * i);
       while (queue.length && !stopping) {

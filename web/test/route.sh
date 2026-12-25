@@ -12,6 +12,8 @@
 #                                 MAP=pack runs on the M6a packs instead of the chunked maps;
 #                                 REGIONS="monaco liechtenstein luxembourg" the regions run
 #                                 (luxembourg only with a luxembourg.routing; a heavy run);
+#                                 TIMINGS=1 measures the routing on thousands of queries, for
+#                                 figures to keep (5 minutes more on Luxembourg), not on 200;
 #                                 CELLS=0 skips the cell packs of M8; BYTES_ONLY=1 only measures
 #                                 the bytes and requests of the cell packs per profile; ROUTING_DATA=DIR also takes
 #                                 NAME.routing from DIR when web/data has none, copied into the
@@ -115,7 +117,7 @@ for r in regions:
 plan = {'base': f'http://127.0.0.1:{port}/', 'tmp': work, 'relay': f'{work}/relay', 'data': 'web/data',
         'out': 'web/screenshots' if shots else None, 'targets': ['wasm', 'js'],
         'gl': [gl] if gl else ['gpu', 'swiftshader'], 'random': int(random), 'regions': regions, 'timeout_ms': 120000,
-        'map': map_kind, 'bytesOnly': os.environ.get('BYTES_ONLY') == '1'}
+        'timings': os.environ.get('TIMINGS') == '1', 'map': map_kind, 'bytesOnly': os.environ.get('BYTES_ONLY') == '1'}
 json.dump(plan, open(f'{work}/plan.json', 'w'))
 PY
 # The last line says what did not run: a region without its routing pack, or everything

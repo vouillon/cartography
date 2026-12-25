@@ -142,63 +142,74 @@ let make ~old_unpacked ~references side r item =
   | _, false -> Whole "not rebuilt alike"
   | unpacked, true -> (
       let too_large s = String.length s > Patch.max_size in
-      let large = ref (too_large unpacked) in
-      (* The smallest patch from one of these sets of old items, with those that it uses. *)
-      let best sets =
-        List.fold_left
-          (fun best set ->
-            let old =
-              List.filter_map
-                (fun i -> Option.map (fun s -> (i, s)) (old_unpacked i))
-                set
-            in
-            if List.exists (fun (_, s) -> too_large s) old then large := true;
-            if List.is_empty old || !large then best
-            else
-              let patch, used =
-                Chunk_diff.patch ~references:(List.map snd old) unpacked
+      if too_large unpacked then Whole "too large"
+      else
+        let saw_large = ref false in
+        (* The smallest patch from one of these sets of old items, with those that it uses. *)
+        let best sets =
+          List.fold_left
+            (fun best set ->
+              let old =
+                List.filter_map
+                  (fun i -> Option.map (fun s -> (i, s)) (old_unpacked i))
+                  set
               in
-              let old = List.map (List.nth old) used in
-              match best with
-              | Some (p, _) when String.length p <= String.length patch -> best
-              | _ -> Some (patch, old))
-          None sets
-      in
-      let is_worth = function
-        | patch, _ :: _ -> worth (String.length patch) (String.length whole)
-        | _ -> false
-      in
-      let check (patch, old) =
-        (* As the client will. *)
-        let h = Patch.header patch in
-        let payload =
-          Deflate.inflate_raw ~length:h.payload
-            (String.sub patch h.pos (String.length patch - h.pos))
+              if List.exists (fun (_, s) -> too_large s) old then begin
+                saw_large := true;
+                best
+              end
+              else if List.is_empty old then best
+              else
+                match
+                  Chunk_diff.patch ~references:(List.map snd old) unpacked
+                with
+                | exception Invalid_argument _ ->
+                    saw_large := true;
+                    best
+                | _, [] -> best
+                | patch, used -> (
+                    let old = List.map (List.nth old) used in
+                    match best with
+                    | Some (p, _) when String.length p <= String.length patch ->
+                        best
+                    | _ -> Some (patch, old)))
+            None sets
         in
-        let made = Patch.apply h ~references:(List.map snd old) ~payload in
-        if not (String.equal (Unpack.repack kind made) whole) then
-          fail "the patch of item %d does not give it back" item
-      in
-      match best (references item) with
-      | _ when !large -> Whole "too large"
-      | None -> Whole "nothing in common"
-      | Some made when not (is_worth made) -> Whole "patch not smaller"
-      | Some ((patch, old) as made) ->
-          let alone =
-            match old with
-            | [ _ ] -> None
-            | _ -> best (List.map (fun (i, _) -> [ i ]) old)
+        let is_worth = function
+          | patch, _ :: _ -> worth (String.length patch) (String.length whole)
+          | _ -> false
+        in
+        let check (patch, old) =
+          (* As the client will. *)
+          let h = Patch.header patch in
+          let payload =
+            Deflate.inflate_raw ~length:h.payload
+              (String.sub patch h.pos (String.length patch - h.pos))
           in
-          let ((patch, old) as made) =
-            match alone with
-            | Some ((p, _) as other)
-              when is_worth other
-                   && String.length p <= near * String.length patch / 100 ->
-                other
-            | _ -> made
-          in
-          check made;
-          Patch { patch; references = List.map fst old })
+          let made = Patch.apply h ~references:(List.map snd old) ~payload in
+          if not (String.equal (Unpack.repack kind made) whole) then
+            fail "the patch of item %d does not give it back" item
+        in
+        match best (references item) with
+        | None ->
+            Whole (if !saw_large then "too large" else "nothing in common")
+        | Some made when not (is_worth made) -> Whole "patch not smaller"
+        | Some ((patch, old) as made) ->
+            let alone =
+              match old with
+              | [ _ ] -> None
+              | _ -> best (List.map (fun (i, _) -> [ i ]) old)
+            in
+            let ((patch, old) as made) =
+              match alone with
+              | Some ((p, _) as other)
+                when is_worth other
+                     && String.length p <= near * String.length patch / 100 ->
+                  other
+              | _ -> made
+            in
+            check made;
+            Patch { patch; references = List.map fst old })
 
 (* Runs of items of a kind, as Patch_set. *)
 let runs side =
@@ -293,7 +304,12 @@ let commit o =
   clean (o.last + 1)
 
 let write_file file s =
-  Out_channel.with_open_bin file (fun oc -> Out_channel.output_string oc s)
+  let tmp = file ^ ".tmp" in
+  Fun.protect
+    ~finally:(fun () -> if Sys.file_exists tmp then Sys.remove tmp)
+    (fun () ->
+      Out_channel.with_open_bin tmp (fun oc -> Out_channel.output_string oc s);
+      Sys.rename tmp file)
 
 let write ?(max_bytes = default_max_bytes) ?(steps = []) ~old side ~name
     ~chain_name ~dir ~task_items ~classes ~class_of ~once ~references () =

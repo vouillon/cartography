@@ -230,6 +230,7 @@ type stats = {
 
 val build :
   ?options:options ->
+  ?keep_caches:bool ->
   Db.t ->
   Build.tables ->
   manifest:string ->

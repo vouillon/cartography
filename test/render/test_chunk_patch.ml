@@ -68,15 +68,27 @@ let sample n =
   Buffer.sub b 0 n
 
 let test_zlib () =
-  let differ = ref 0 and total = ref 0 and size = ref 0 in
+  let differ = ref 0
+  and inflate_err = ref 0
+  and total = ref 0
+  and size = ref 0 in
   let one s =
     incr total;
     size := !size + String.length s;
-    if Zlib_deflate.raw s <> Deflate.deflate_raw ~level:6 s then begin
+    let z = Zlib_deflate.raw s in
+    let z6 = Deflate.deflate_raw ~level:6 s in
+    if z <> z6 then begin
       if !differ = 0 then
         Printf.printf "     first difference: %d bytes\n" (String.length s);
       incr differ
-    end
+    end;
+    let check_inf raw =
+      match Zlib_inflate.raw ~length:(String.length s) raw with
+      | got when String.equal got s -> ()
+      | _ | (exception Container.Format_error _) -> incr inflate_err
+    in
+    check_inf z;
+    if String.length s <= 50_000 then check_inf (Deflate.deflate_raw ~level:9 s)
   in
   for n = 0 to 300 do
     one (sample n);
@@ -121,7 +133,45 @@ let test_zlib () =
     (Printf.sprintf "zlib level 6: the same bytes on %d strings (%d MB)" !total
        (!size / 1_000_000))
     (!differ = 0)
-    (Printf.sprintf "%d differ" !differ)
+    (Printf.sprintf "%d differ" !differ);
+  check
+    (Printf.sprintf "Zlib_inflate: round-trip on %d strings (levels 6 & 9)"
+       !total)
+    (!inflate_err = 0)
+    (Printf.sprintf "%d failed" !inflate_err);
+  let base = sample 10_000 in
+  let z = Zlib_deflate.raw base in
+  let padded = "prefix" ^ z ^ "suffix" in
+  check "Zlib_inflate: slice (?pos, ?len) and exact-length checks"
+    (Zlib_inflate.raw ~pos:6 ~len:(String.length z) ~length:(String.length base)
+       padded
+     = base
+    &&
+    match Zlib_inflate.raw ~length:(String.length base - 1) z with
+    | _ -> false
+    | exception Container.Format_error _ -> true)
+    "";
+  let bad_ok = ref true in
+  for _ = 1 to 10_000 do
+    let m =
+      let b = Bytes.of_string z in
+      let n = Bytes.length b in
+      for _ = 1 to 1 + int 3 do
+        if n > 0 then
+          let i = int n in
+          Bytes.set b i
+            (Char.chr (Char.code (Bytes.get b i) lxor (1 + int 255)))
+      done;
+      let s = Bytes.to_string b in
+      if int 3 = 0 && n > 0 then String.sub s 0 (int n) else s
+    in
+    match Zlib_inflate.raw ~length:(String.length base) m with
+    | _ -> ()
+    | exception Container.Format_error _ -> ()
+    | exception _ -> bad_ok := false
+  done;
+  check "Zlib_inflate: 10,000 corrupt streams raise Format_error only" !bad_ok
+    ""
 
 (* ---- Patches of strings ---- *)
 
@@ -2446,6 +2496,128 @@ let test_extract pbf =
   Sys.mkdir dir 0o755;
   check_releases name ~dir [ old_file; other; third ]
 
+let test_regressions () =
+  (* Patch_build.make: oversized candidate sets, zero-reference candidates, and
+     chunks right at Chunk_patch.max_size where ops + literals > max_size. *)
+  with_temp_dir (fun dir ->
+      let base = sample 4096 in
+      let huge_ref = String.make (P.max_size + 1) 'z' in
+      let unrelated = bytes_of 128 (fun i -> ((i * 131) + 17) land 255) in
+      let old_items = [| base; huge_ref; unrelated |] in
+      let edited_a = edit base in
+      let edited_b = edit base in
+      let max_chunk = String.init P.max_size (fun i -> Char.chr (i land 255)) in
+      let new_items = [| edited_a; edited_b; max_chunk |] in
+      let make_side name id items =
+        let data = Filename.concat dir name in
+        Out_channel.with_open_bin data (fun _ -> ());
+        {
+          Patch_build.file = data;
+          identity = id;
+          data;
+          parts = [||];
+          items = Array.length items;
+          kind = (fun _ -> U.Raw);
+          hash = (fun i -> digest items.(i));
+          length = (fun i -> String.length items.(i));
+          bytes = (fun _ i -> items.(i));
+        }
+      in
+      let old_side = make_side "old.chunks" (String.make 16 '1') old_items in
+      let new_side = make_side "new.chunks" (String.make 16 '2') new_items in
+      let res =
+        Patch_build.write ~old:old_side new_side ~name:"new.chunks"
+          ~chain_name:"new.chain" ~dir ~task_items:8 ~classes:[ "raw" ]
+          ~class_of:(fun _ -> 0)
+          ~once:false
+          ~references:(fun ~old:_ _ -> function
+            | 0 -> [ [ 0 ]; [ 1 ] ] | 1 -> [ [ 0 ]; [ 2 ] ] | _ -> [ [ 2 ] ])
+          ()
+      in
+      let tot = Patch_build.total res in
+      check "Patch_build: oversized/empty candidate sets and max_size payload"
+        (tot.patches = 2 && tot.left = 1
+        && List.assoc_opt "too large" res.reasons = Some 1)
+        (Printf.sprintf "patches=%d left=%d reasons=%s" tot.patches tot.left
+           (String.concat ","
+              (List.map (fun (k, v) -> Printf.sprintf "%s:%d" k v) res.reasons))));
+  (* Patch_set.read: reject empty (length = 0) directory pages. *)
+  let empty_dir_index =
+    let head = Buffer.create 32 in
+    Bp32.put_uleb_int head 1;
+    Bp32.put_uleb_int head 0;
+    Bp32.put_uleb_int head 1;
+    Bp32.put_uleb_int head (U.code U.Raw);
+    Bp32.put_uleb_int head 1;
+    Bp32.put_uleb_int head 1;
+    Bp32.put_uleb_int head (U.code U.Raw);
+    Bp32.put_uleb_int head 1;
+    (* Directory page 0: length 0, blocks bytes 0, patches bytes 0. *)
+    Bp32.put_uleb_int head 0;
+    Bp32.put_uleb_int head 0;
+    Bp32.put_uleb_int head 0;
+    let head = Buffer.contents head in
+    let old_id = String.make 16 'a' and new_id = String.make 16 'b' in
+    let b = Buffer.create (Set.fixed + String.length head) in
+    Buffer.add_string b "OSMPATCH";
+    Buffer.add_int32_le b 4l;
+    Buffer.add_int32_le b (Int32.of_int (String.length head));
+    Buffer.add_string b old_id;
+    Buffer.add_string b new_id;
+    Buffer.add_string b (Digest.string (old_id ^ new_id ^ head));
+    Buffer.add_string b head;
+    Buffer.contents b
+  in
+  check "Patch_set.read: rejects empty directory page"
+    (match Set.read empty_dir_index with
+    | _ -> false
+    | exception Container.Format_error _ -> true)
+    "";
+  (* Route_unpack.repack: reject 31-bit-wraparound edge deltas and metric values. *)
+  let bad_geom =
+    let b = Buffer.create 64 in
+    Buffer.add_uint8 b 0;
+    List.iter (Bp32.put_uleb_int b) [ 0; 2; 2; 0 ];
+    List.iter (fun v -> Bp32.put_uleb_int b (Bp32.zigzag32 v)) [ 0; 0; 0; 0 ];
+    Bp32.put_uleb_int b 0;
+    (* sorted edge deltas: 100 then (1 lsl 30) - 1 (wraps negative on 31-bit). *)
+    Bp32.put_uleb_int b 100;
+    Bp32.put_uleb_int b ((1 lsl 30) - 1);
+    Buffer.contents b
+  in
+  let bad_metric =
+    let b = Buffer.create 64 in
+    Buffer.add_uint8 b 2;
+    List.iter (Bp32.put_uleb_int b) [ 0; 0; 1; 0; 0; 1; 1 lsl 29 ];
+    Buffer.contents b
+  in
+  let refused f s =
+    match f s with _ -> false | exception Container.Format_error _ -> true
+  in
+  check "Route_unpack.repack: rejects 31-bit overflow edge/metric values"
+    (refused (U.repack U.Routing) bad_geom
+    && refused (U.repack U.Routing) bad_metric)
+    "";
+  (* Patch_plan.windows: float accumulation avoids 31-bit int overflow. *)
+  let big_plan = Plan.create ~steps:1 [ 0; 1 ] in
+  (match Plan.next big_plan with
+  | Some (0, _) ->
+      Plan.give big_plan 0 (fun i ->
+          Some
+            (Set.Patch
+               { part = i; offset = 0; length = 1 lsl 29; references = [ i ] }))
+  | _ -> assert false);
+  let chosen =
+    Plan.finish big_plan ~held:(fun _ -> true) ~whole:(fun _ -> (1 lsl 29) + 1)
+  in
+  let ws =
+    Plan.windows ~window:(1 lsl 21) ~kept:(1 lsl 22) ~max_length:(1 lsl 29)
+      ~max_gap:4096 chosen
+  in
+  check "Patch_plan.windows: large patch lengths do not overflow"
+    (List.length chosen = 2 && List.length ws = 2)
+    ""
+
 let () =
   (match Array.to_list Sys.argv with
   | [ _; "maps"; old_file; new_file ] ->
@@ -2474,6 +2646,7 @@ let () =
       test_missing_reference ();
       test_box_index ();
       test_routing ();
+      test_regressions ();
       List.iter
         (fun f ->
           if Sys.file_exists f then test_extract f

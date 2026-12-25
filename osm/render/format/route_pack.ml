@@ -471,7 +471,8 @@ let read_cells_manifest (src : Container.source) =
   and npg = sz 11 in
   (* The limits of the runtime (cells.rs): no more is allocated for a damaged file. *)
   if
-    ns >= 1 lsl 22
+    ng >= 1 lsl 20
+    || ns >= 1 lsl 22
     || nm >= 1 lsl 24
     || nc >= 1 lsl 26
     || nrc > nc

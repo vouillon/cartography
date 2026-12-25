@@ -145,3 +145,87 @@ let () =
     (if ok then "ok  " else "FAIL")
     steps asked (List.length chosen) (Plan.bytes windows) (List.length windows);
   if not ok then exit 1
+
+(* Exercise 31-bit/32-bit Wasm/JS hot paths: Zlib_deflate + Zlib_inflate,
+   Rice32.encode/decode (all k ranges including k=0, 1..22, >22), Bp32.get_uleb_int,
+   and Chunk_patch.apply. *)
+let () =
+  let ok = ref true in
+  (* Zlib_deflate + Zlib_inflate across empty, stored, fixed, and dynamic blocks. *)
+  let inputs =
+    [
+      "";
+      "a";
+      String.make 500 'x';
+      String.init 12000 (fun i -> Char.chr (((i * 73) + (i / 17)) land 255));
+      String.init 40000 (fun i ->
+          Char.chr (97 + (((i * 13) + (i lsr 4)) mod 26)));
+    ]
+  in
+  List.iter
+    (fun s ->
+      let z = Zlib_deflate.raw s in
+      let got = Zlib_inflate.raw ~length:(String.length s) z in
+      if got <> s then ok := false)
+    inputs;
+  (* Rice32 encode/decode across k=0, small, medium, and large (>22) values. *)
+  let arrays =
+    [
+      Array.make 100 0;
+      Array.init 500 (fun i -> i * 17 mod 251);
+      Array.init 500 (fun i -> i * 9973 mod 1_000_000);
+      Array.init 100 (fun i -> i * 10_000_003 land 0x1fff_ffff);
+    ]
+  in
+  List.iter
+    (fun a ->
+      let enc = Rice32.encode a in
+      let dec = Rice32.decode enc ~count:(Array.length a) in
+      if dec <> a then ok := false;
+      let signed = Array.mapi (fun i v -> if i land 1 = 0 then v else -v) a in
+      let enc_z = Rice32.encode_zigzag signed in
+      let dec_z = Rice32.decode_zigzag enc_z ~count:(Array.length signed) in
+      if dec_z <> signed then ok := false)
+    arrays;
+  (* Bp32.get_uleb_int across 1..5 byte encodings. *)
+  let vals =
+    [
+      0;
+      1;
+      127;
+      128;
+      16383;
+      16384;
+      (1 lsl 21) - 1;
+      1 lsl 21;
+      (1 lsl 28) - 1;
+      1 lsl 28;
+      (1 lsl 30) - 1;
+    ]
+  in
+  let b = Buffer.create 64 in
+  List.iter (Bp32.put_uleb_int b) vals;
+  let enc = Buffer.contents b in
+  let pos = ref 0 in
+  List.iter (fun v -> if Bp32.get_uleb_int enc ~pos <> v then ok := false) vals;
+  if !pos <> String.length enc then ok := false;
+  (* Chunk_patch single-reference round trip via Zlib_deflate + Zlib_inflate. *)
+  let ref_s = String.init 8192 (fun i -> Char.chr (i land 255)) in
+  let ops = Buffer.create 32 in
+  Bp32.put_uleb_int ops 4;
+  Bp32.put_uleb_int ops (Bp32.zigzag32 100);
+  Bp32.put_uleb_int ops 4000;
+  Bp32.put_uleb_int ops 3;
+  let patch =
+    Chunk_patch.to_string ~size:4007 ~ops:(Buffer.contents ops)
+      ~literals:"ABCDxyz" ~deflate:Zlib_deflate.raw
+  in
+  let h = Chunk_patch.header patch in
+  let payload = Zlib_inflate.raw ~pos:h.pos ~length:h.payload patch in
+  let out = Chunk_patch.apply h ~references:[ ref_s ] ~payload in
+  if out <> "ABCD" ^ String.sub ref_s 100 4000 ^ "xyz" then ok := false;
+  Printf.printf
+    "%s: codecs (Zlib_deflate/inflate, Rice32, Bp32, Chunk_patch) on %d-bit ints\n"
+    (if !ok then "ok  " else "FAIL")
+    Sys.int_size;
+  if not !ok then exit 1

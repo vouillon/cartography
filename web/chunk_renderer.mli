@@ -140,6 +140,12 @@ val masks : t -> int * bool array * bool array * Tri_wasm.smoothing option
 (** [(buckets, dashed, has_offset, smoothing)] masks for configuring an
     off-thread [tricodec.wasm] decoder. *)
 
+val tall_config :
+  t -> (float * int array * int array * float array * float array) option
+(** [(frame_origin_y, style_rows, slope_kind, slope_base, slope_top)] for
+    building {!Extrude} row/slope textures off the main thread in
+    {!Decode_worker}, or [None] when 3D buildings are disabled. *)
+
 val upload_v3_decoded : t -> index:int -> Tri_wasm.decoded -> chunk * int
 (** Uploads a format-3 chunk already decoded by [tricodec.wasm] (either on the
     main thread or in {!Decode_worker}). Returns the GPU chunk and its triangle

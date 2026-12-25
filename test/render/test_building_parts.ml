@@ -119,6 +119,17 @@ let test_levels () =
          [ "building"; "building_major"; "building_light" ]
     && H.flat_class "wood" = "wood"
     && H.part_extent ~cls:"building" ~bucket:3 = None)
+    "";
+  check "slopes: malformed class names return None safely"
+    (List.for_all
+       (fun cls ->
+         H.slope_piece cls = None && H.part_extent ~cls ~bucket:0 = None)
+       [
+         "building_slope_";
+         "building_slope_9";
+         "building_slope_x";
+         "building_slope_12";
+       ])
     ""
 
 let test_metals () =
@@ -289,6 +300,36 @@ let features =
     ( 11,
       p [ ("height", "9"); ("roof:height", "1"); ("roof:shape", "pyramidal") ],
       box 18000 0 1000 1000 );
+    (* Underground building:part must not cover an above-ground building or emit steps. *)
+    (18, b [ ("height", "20") ], box 33000 0 1000 1000);
+    ( 19,
+      p
+        [
+          ("height", "20");
+          ("roof:height", "10");
+          ("roof:shape", "pyramidal");
+          ("location", "underground");
+        ],
+      box 33000 0 1000 1000 );
+    (* East/West skillion on a non-convex arch (vertical clip lines). *)
+    ( 20,
+      p
+        [
+          ("height", "30");
+          ("roof:height", "30");
+          ("roof:shape", "skillion");
+          ("roof:direction", "270");
+        ],
+      [
+        (36000, 0);
+        (37000, 0);
+        (37000, 1000);
+        (36000, 1000);
+        (36000, 900);
+        (36700, 900);
+        (36700, 100);
+        (36000, 100);
+      ] );
   ]
 
 let tables : Osm_render.Build.tables =
@@ -315,7 +356,7 @@ let classes parts =
   in
   let id = E.as_ "id" F.Polygons.osm_id
   and cls = E.as_ "cls" (B.cls parts given)
-  and bucket = E.as_ "bucket" (B.bucket parts (E.int 5)) in
+  and bucket = E.as_ "bucket" (B.bucket parts ~cls:given (E.int 5)) in
   Q.scan tables.polygons
   |> Q.select [ id; cls; bucket ]
   |> Q.iter_batches (fun b ->
@@ -384,14 +425,16 @@ let test_matching () =
   is 14 `Building;
   is 15 `Building;
   is 16 (`Part (0., 30.));
-  is 17 (`Part (0., 30.))
+  is 17 (`Part (0., 30.));
+  is 18 `Building;
+  is 20 `Hidden
 
 let test_steps () =
   let all = steps (B.find tables) in
   let of_ id = List.filter (fun (i, _, _, _) -> i = id) all in
   check "steps: only of the roofs that are not flat"
     (List.sort_uniq compare (List.map (fun (i, _, _, _) -> i) all)
-    = [ 9; 10; 12; 13; 16; 17 ])
+    = [ 9; 10; 12; 13; 16; 17; 20 ])
     (String.concat ","
        (List.map string_of_int
           (List.sort_uniq compare (List.map (fun (i, _, _, _) -> i) all))));
@@ -450,14 +493,24 @@ let test_steps () =
     (List.length placed = List.length all
     && List.length
          (List.sort_uniq compare (List.map (fun (i, h, _) -> (i, h)) placed))
-       = 6
+       = 7
     && List.for_all
          (fun id ->
            List.filter_map
              (fun (i, _, c) -> if i = id then Some c else None)
              placed
            = List.map (fun (_, c, _, _) -> c) (of_ id))
-         [ 9; 10; 12; 13; 16; 17 ])
+         [ 9; 10; 12; 13; 16; 17; 20 ])
+    "";
+  check "steps: E/W skillion arch leaves its gap empty"
+    (of_ 20 <> []
+    && List.for_all
+         (fun (_, _, _, ring) ->
+           let x = List.map fst ring and y = List.map snd ring in
+           List.exists (fun x -> x > 36699.) x
+           || List.for_all (fun y -> y < 100.5) y
+           || List.for_all (fun y -> y > 899.5) y)
+         (of_ 20))
     "";
   check "steps: a pyramid of gold"
     (of_ 10 <> []

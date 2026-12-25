@@ -27,8 +27,8 @@
 #                                        REGIONS="luxembourg paris" for a and b;
 #                                        OSM_NG_GL as the other tests, OSM_NG_BUILD_DIR;
 #                                        OFFLINE_TIMEOUT, default 5400 s: the whole run;
-#                                        JOBS=N: as many checks at a time (default: half the
-#                                        cores, 4 at most, fewer when memory is short; 1: one
+#                                        JOBS=N: as many checks at a time (default: 3/4 of the
+#                                        cores, 6 at most, fewer when memory is short; 1: one
 #                                        after the other, for the load times of a);
 #                                        OFFLINE_QUERY=K=V&...: added to every page's URL;
 #                                        OFFLINE_SHOT=FILE.png: the drawer with an update, in g,
@@ -181,7 +181,7 @@ if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then
 fi
 # About 1.5 GB for each check that runs: the browser, its GPU process and the server.
 if [ -z "${JOBS:-}" ]; then
-  JOBS=$(($(nproc) / 2)); [ "$JOBS" -le 4 ] || JOBS=4
+  JOBS=$(($(nproc) * 3 / 4)); [ "$JOBS" -le 6 ] || JOBS=6
   free=$(awk '/^MemAvailable/ { print int($2 / 1500000) }' /proc/meminfo)
   [ "$JOBS" -le "$free" ] || JOBS=$free
   [ "$JOBS" -ge 1 ] || JOBS=1

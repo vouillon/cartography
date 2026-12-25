@@ -4647,8 +4647,9 @@ let start_map hud url buf ~fetch_ms ~routing =
         in
         let make_store_port () = Option.bind !Offline.store Store.port in
         Decode_worker.create ?prestarted:pre ~count:(decode_worker_count ())
-          ~make_store_port ~wasm_module ~buckets ~dashed ~has_offset ~smoothing
-          ()
+          ~make_store_port
+          ?tall_config:(Chunk_renderer.tall_config renderer)
+          ~wasm_module ~buckets ~dashed ~has_offset ~smoothing ()
     | _ ->
         Option.iter Decode_worker.discard_prestarted pre;
         None

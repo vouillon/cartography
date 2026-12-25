@@ -98,14 +98,26 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain
       (* The tier tables go to the database, or to --work (a read-only source). *)
       let work_db = match work with Some w -> Db.create w | None -> db in
       let tables = Osm_render.Build.tables_of_db db in
-      let m, stats =
-        Chunk_build.build ~options work_db tables ~manifest ~data
+      let m, stats, regions_path, n_regions =
+        Fun.protect
+          ~finally:(fun () ->
+            Osm_render.Build.clear_polygon_classes ();
+            Osm_render.Build.clear_point_flags ())
+          (fun () ->
+            let m, stats =
+              Chunk_build.build ~options ~keep_caches:true work_db tables
+                ~manifest ~data
+            in
+            let regions_path =
+              Filename.remove_extension manifest ^ ".regions.json"
+            in
+            let n_regions =
+              Osm_render.Regions.write_json ~frame:m.frame tables regions_path
+            in
+            Map_extras_cmd.write db tables
+              ~stem:(Filename.remove_extension manifest);
+            (m, stats, regions_path, n_regions))
       in
-      let regions_path = Filename.remove_extension manifest ^ ".regions.json" in
-      let n_regions =
-        Osm_render.Regions.write_json ~frame:m.frame tables regions_path
-      in
-      Map_extras_cmd.write db tables ~stem:(Filename.remove_extension manifest);
       let manifest_bytes = (Unix.stat manifest).st_size in
       Printf.printf
         "wrote %s (%s, %d chunks), %s (%s), and %s (%d regions): %.2f s CPU, \

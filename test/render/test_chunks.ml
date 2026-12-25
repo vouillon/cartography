@@ -1416,8 +1416,11 @@ let test_manifest () =
   (* Version 15: multi-part data cut points (Parts + Chunk_policy + Map_manifest). *)
   (let parts_url_ok =
      String.equal (Parts.part_url "data/france.chunks" 0) "data/france.chunks"
-     && String.equal (Parts.part_url "data/france.chunks" 1) "data/france.001.chunks"
-     && String.equal (Parts.part_url "https://cdn.example/x.dempack?v=2#h" 12)
+     && String.equal
+          (Parts.part_url "data/france.chunks" 1)
+          "data/france.001.chunks"
+     && String.equal
+          (Parts.part_url "https://cdn.example/x.dempack?v=2#h" 12)
           "https://cdn.example/x.012.dempack?v=2#h"
      && String.equal (Parts.part_url "data/noext" 3) "data/noext.003"
    in
@@ -1427,9 +1430,7 @@ let test_manifest () =
          let c = m8.chunks.(i) in
          (c.offset, c.length))
    in
-   let max_chunk =
-     List.fold_left (fun acc (_, l) -> max acc l) 0 spans
-   in
+   let max_chunk = List.fold_left (fun acc (_, l) -> max acc l) 0 spans in
    let cuts =
      Parts.plan_cuts
        ~max_bytes:(float (max (max_chunk * 2) 2048))
@@ -1461,8 +1462,11 @@ let test_manifest () =
    let m15 = { m8 with data_parts = cuts } in
    Map_manifest.check m15;
    let b15 = Map_manifest.to_bytes m15 in
-   let r15 = Map_manifest.read (Container.source_of_string (Bytes.unsafe_to_string b15)) in
-   check "manifest version 15 (data_parts): version, read back, rewrite identical"
+   let r15 =
+     Map_manifest.read (Container.source_of_string (Bytes.unsafe_to_string b15))
+   in
+   check
+     "manifest version 15 (data_parts): version, read back, rewrite identical"
      (Int32.to_int (Bytes.get_int32_le b15 8) = 15
      && Array.length r15.data_parts = Array.length cuts
      && Array.for_all2 Float.equal r15.data_parts cuts
@@ -1475,7 +1479,10 @@ let test_manifest () =
    let pm15 = { pm8 with data_parts = cuts } in
    Map_manifest.check pm15;
    let bp15 = Map_manifest.to_bytes pm15 in
-   let rp15 = Map_manifest.read (Container.source_of_string (Bytes.unsafe_to_string bp15)) in
+   let rp15 =
+     Map_manifest.read
+       (Container.source_of_string (Bytes.unsafe_to_string bp15))
+   in
    Map_manifest.load_index ~digest:Map_digest.digest rp15
      (Container.source_of_string idx8);
    check "manifest version 15 paged loads unchanged .mapidx"
@@ -1485,10 +1492,10 @@ let test_manifest () =
    (* Validation rejects bad data_parts and crossing chunks. *)
    check "data_parts with format 2 refused"
      ((match Map_manifest.to_bytes { m with data_parts = [| 64. |] } with
-      | _ -> false
-      | exception Invalid_argument _ -> true)
-     && raises (fun () ->
-            Map_manifest.check { m with data_parts = [| 64. |] }))
+        | _ -> false
+        | exception Invalid_argument _ -> true)
+     && raises (fun () -> Map_manifest.check { m with data_parts = [| 64. |] })
+     )
      "accepted";
    bad "data_parts out of order"
      { m8 with data_parts = [| cuts.(1); cuts.(0) |] };
@@ -1499,8 +1506,25 @@ let test_manifest () =
    check "version_of data_parts"
      (Map_manifest.version_of ~data_parts:true ~chunk_format:3
         ~content_hash:Sha256_128 ()
-      = 15)
-     "wrong version");
+     = 15)
+     "wrong version";
+   check
+     "Parts.check / plan_cuts reject NaN and overlaps when total <= max_bytes"
+     (Result.is_error (Parts.check ~total:Float.nan [| 10. |])
+     && (not (Parts.check_span ~total:Float.nan [||] ~offset:0. ~length:1))
+     && (not (Parts.check_span ~total:100. [||] ~offset:Float.nan ~length:1))
+     && (match
+           Parts.plan_cuts ~max_bytes:1000. ~total:100. [ (Float.nan, 10) ]
+         with
+       | _ -> false
+       | exception Invalid_argument _ -> true)
+     &&
+     match
+       Parts.plan_cuts ~max_bytes:1000. ~total:100. [ (0., 30); (20., 30) ]
+     with
+     | _ -> false
+     | exception Invalid_argument _ -> true)
+     "accepted");
   (* Version 9 (points of interest): a label set of the last tier (three label chunks after
      the others), an icon, a class of the second pass with it. *)
   let m9 =
@@ -1554,10 +1578,14 @@ let test_manifest () =
   let r9 = Map_manifest.read (src_of b9) in
   let nt = Array.length m9.tiers and n8 = Array.length m8.chunks in
   (* Version 16: the paths of the icons in a file of their own. *)
-  let m16 = { m9 with extras = { m9.extras with icons_file = "icons-x.txt" } } in
+  let m16 =
+    { m9 with extras = { m9.extras with icons_file = "icons-x.txt" } }
+  in
   let b16 = Map_manifest.to_bytes m16 in
   let r16 = Map_manifest.read (src_of b16) in
-  let blank = Array.for_all (fun (i : Map_manifest.icon) -> i.path = "") r16.extras.icons in
+  let blank =
+    Array.for_all (fun (i : Map_manifest.icon) -> i.path = "") r16.extras.icons
+  in
   let refused text =
     match Map_manifest.set_icon_paths r16 text with
     | () -> false
@@ -1566,14 +1594,42 @@ let test_manifest () =
   let refusals =
     refused "" && refused "M0 0" && refused "M0 0\nM0 0\n" && refused "<svg>\n"
   in
-  let kept = Array.for_all (fun (i : Map_manifest.icon) -> i.path = "") r16.extras.icons in
+  let kept =
+    Array.for_all (fun (i : Map_manifest.icon) -> i.path = "") r16.extras.icons
+  in
   Map_manifest.set_icon_paths r16 (Map_manifest.icon_paths m9.extras);
   check "manifest of version 16: icons in another file, read back, filled in"
     (Bytes.get_int32_le b16 8 = 16l
-    && blank && refusals && kept
-    && r16.extras = m16.extras
+    && blank && refusals && kept && r16.extras = m16.extras
     && Bytes.equal b16 (Map_manifest.to_bytes r16))
     "differs";
+  check "manifest of version 16: rejects bad icons_file names and format 2"
+    (List.for_all
+       (fun bad_name ->
+         raises (fun () ->
+             Map_manifest.check
+               { m9 with extras = { m9.extras with icons_file = bad_name } }))
+       [
+         "../icons.txt"; "a\\icons.txt"; "icons.txt?x=1"; "icons.txt#h"; "a%2fb";
+       ]
+    && raises (fun () ->
+        Map_manifest.check
+          { m with extras = { m.extras with icons_file = "icons.txt" } }))
+    "accepted";
+  check "Unpacked raises Container.Format_error on truncated varint"
+    ((match Unpacked.get (Unpacked.reader "\x80") with
+       | _ -> false
+       | exception Container.Format_error _ -> true)
+    &&
+    match Unpacked.signed (Unpacked.reader "\x80") with
+    | _ -> false
+    | exception Container.Format_error _ -> true)
+    "wrong exception";
+  check "Map_chunk_v3.read_tail rejects truncated trailing varint in ids"
+    (match Map_chunk_v3.read_tail "\x00\x80" with
+    | _ -> false
+    | exception Container.Format_error _ -> true)
+    "accepted";
   check
     "manifest of version 9: label sets and icons read back, rewrite identical"
     (Bytes.get_int32_le b9 8 = 9l
@@ -2055,8 +2111,8 @@ let test_pages () =
 
 let test_appear () =
   let m = synthetic_manifest ~fanout:4 ~counts:[ 1; 1; 1; 1 ] in
-  let layer cls pass ?(fade = 0.) ?(extra_px = 0.) min_zoom :
-      Map_manifest.layer =
+  let layer cls pass ?(fade = 0.) ?(extra_px = 0.) min_zoom : Map_manifest.layer
+      =
     let kind : Map_pack.kind =
       match pass with Map_pack.Fill -> Triangles | _ -> Segments
     in
@@ -2108,9 +2164,13 @@ let test_appear () =
     (near (w 0 2.) 0.
     && near (w 0 2.25) 2.
     && near (w 0 3.) 4.
+    && near (w 1 2.2) 0.
     && w 1 2.35 < w 0 2.35
-    && near (w 1 2.85) 6.)
-    (Printf.sprintf "%g %g %g %g" (w 0 2.25) (w 1 2.35) (w 0 2.35) (w 1 2.85))
+    && near (w 1 2.85) 6.
+    && near (w 3 2.0) 0.
+    && near (w 3 2.1) 4.)
+    (Printf.sprintf "%g %g %g %g %g %g" (w 0 2.25) (w 1 2.2) (w 1 2.35)
+       (w 0 2.35) (w 1 2.85) (w 3 2.0))
 
 let test_policy () =
   let tiers = (synthetic_manifest ~fanout:4 ~counts:[ 1; 1; 1; 1 ]).tiers in
@@ -5438,26 +5498,39 @@ let test_route_alignment () =
          (Array.init (Array.length expected) (Bigarray.Array1.get p))
          expected
   in
-  let first = road [| 10.; 0.; 0.; 0.; br; br |]
-      [| 10.; 0.; 5.; 1.; 0.; 0.; br; br |] in
-  let next = road [| 10.; 0.; 20.; 0.; br; br |]
-      [| 10.; 0.; 15.; -1.; 20.; 0.; br; br |] in
+  let first =
+    road [| 10.; 0.; 0.; 0.; br; br |] [| 10.; 0.; 5.; 1.; 0.; 0.; br; br |]
+  in
+  let next =
+    road [| 10.; 0.; 20.; 0.; br; br |] [| 10.; 0.; 15.; -1.; 20.; 0.; br; br |]
+  in
   let src = f32 [| 102.; 20.; 110.03; 20.; 118.; 20. |] in
   let t = Option.get (A.create src ~points:3 src) in
   check "route: reverse span, partial start and unmatched fallback"
-    (match_chunk t 1 first && A.matched t = 1
-     && path t [| 102.; 20.4; 105.; 21.; 110.; 20.; 118.; 20. |]) "";
+    (match_chunk t 1 first
+    && A.matched t = 1
+    && path t [| 102.; 20.4; 105.; 21.; 110.; 20.; 118.; 20. |])
+    "";
   check "route: adjacent chunk replaces the fallback and moves the marker"
-    (not (match_chunk t 1 first) && match_chunk t 2 next && A.matched t = 2
-     && path t [| 102.; 20.4; 105.; 21.; 110.; 20.; 115.; 19.; 118.; 19.6 |]
-     && A.endpoint t 1 = Some (118., 19.6)) "";
+    ((not (match_chunk t 1 first))
+    && match_chunk t 2 next
+    && A.matched t = 2
+    && path t [| 102.; 20.4; 105.; 21.; 110.; 20.; 115.; 19.; 118.; 19.6 |]
+    && A.endpoint t 1 = Some (118., 19.6))
+    "";
   check "route: distances of the planner line kept on the matched one"
     (let _, d = A.polyline t in
      let at i = d.{2 * i} and near a b = Float.abs (a -. b) < 1e-3 in
      (* 102, 105 (halfway of the curve), 110.03, 115, 118 on the planner line *)
-     near (at 0) 0. && at 1 > 0. && at 1 < at 2
-     && near (at 2) 8.03 && at 2 < at 3 && at 3 < at 4 && near (at 4) 16.
-     && List.for_all (fun i -> near d.{(2 * i) + 1} 16.) [ 0; 1; 2; 3; 4 ]) "";
+     near (at 0) 0.
+     && at 1 > 0.
+     && at 1 < at 2
+     && near (at 2) 8.03
+     && at 2 < at 3
+     && at 3 < at 4
+     && near (at 4) 16.
+     && List.for_all (fun i -> near d.{(2 * i) + 1} 16.) [ 0; 1; 2; 3; 4 ])
+    "";
   let two = f32 [| 108.; 20.; 102.; 20. |] in
   let u = Option.get (A.create two ~points:2 two) in
   check "route: both ends inside a single span"
@@ -5466,7 +5539,8 @@ let test_route_alignment () =
   let apart = [| 0.; 0.; 2.; 0.; br; br; 8.; 0.; 10.; 0.; br; br |] in
   let v = Option.get (A.create two ~points:2 two) in
   check "route: no match across a break"
-    (not (match_chunk v 0 (road apart apart)) && A.matched v = 0) ""
+    ((not (match_chunk v 0 (road apart apart))) && A.matched v = 0)
+    ""
 
 let test_dash () =
   let module Dash = Map_format.Dash in

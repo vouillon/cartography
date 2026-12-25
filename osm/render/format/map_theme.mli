@@ -12,13 +12,13 @@ val label : t -> string
 
 val apply_layers :
   t -> string array -> Map_manifest.layer array -> Map_manifest.layer array
-(** Transforms a layer array for [t]. Identity for {!General}. Preserves
-    equality of consecutive merged layer paints and never adds or removes [dash]
-    or [offset] fields. *)
+(** Transforms a layer array for [t], including per-bucket building roof shading
+    and warm road casings in {!General}. Preserves equality of consecutive
+    merged layer paints and never adds or removes [dash] or [offset] fields. *)
 
 val apply_manifest : t -> Map_manifest.t -> Map_manifest.t
-(** Returns [m] with themed [background] and [layers]. Identity for {!General}.
-*)
+(** Returns [m] with themed [background] (for non-{!General} themes) and
+    {!apply_layers}-transformed [layers]. *)
 
 type routes = { cycling : bool option; hiking : bool option }
 (** Marked cycle and hiking routes: shown or hidden whatever the theme, or

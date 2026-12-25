@@ -221,7 +221,7 @@ pub fn reuse(
             },
         });
     }
-    let old = match_ids(ids, &prev.nodes);
+    let old = match_ids(ids, &prev.nodes, cfg.threads);
     let kept = old.iter().filter(|&&r| r != INVALID).count();
     let mut stats = Stats {
         kept,
@@ -235,23 +235,27 @@ pub fn reuse(
              earlier version of this map"
         ));
     }
-    let owner = prev.tree.owner_of_ranks(prev.nodes.len());
-    let node_of = |&r: &u32| {
-        if r == INVALID {
-            FREE
-        } else {
-            owner[r as usize]
-        }
+    let node: Vec<u32> = {
+        let owner = prev.tree.owner_of_ranks(prev.nodes.len());
+        old.iter()
+            .map(|&r| {
+                if r == INVALID {
+                    FREE
+                } else {
+                    owner[r as usize]
+                }
+            })
+            .collect()
     };
     let mut fit = Fit {
         g,
         prev,
         nav: Nav::new(&prev.tree),
-        node: old.iter().map(node_of).collect(),
+        node,
         key: old.iter().map(|&r| (r, OLD)).collect(),
         old,
     };
-    stats.joined = fit.free_joined_components(cfg.min_balance);
+    stats.joined = fit.free_joined_components(cfg.min_balance, cfg.leaf_size);
     fit.place();
     fit.raise(&mut stats);
     let mut size = sizes(g, &fit.nav, &fit.node);
@@ -266,33 +270,51 @@ pub fn reuse(
     }
     let redo: Vec<bool> = (0..fit.nav.len())
         .map(|i| {
-            let (ratio, slack) = if fit.nav.leaf(i as u32) {
+            let leaf = fit.nav.leaf(i as u32);
+            let (ratio, slack) = if leaf {
                 (limits.leaf_ratio, limits.leaf_slack)
             } else {
                 (limits.separator_ratio, limits.separator_slack)
             };
-            size[i] as f64 > prev.base[i] as f64 * (1.0 + ratio) + slack
+            // On disconnected graphs, a root/component-split separator has
+            // base 0. Use a sublinear floor in its subtree size so a few
+            // bridged island pairs do not trigger a full re-dissection.
+            let eff_base = if !leaf && prev.base[i] == 0 {
+                let sub_n = (prev.tree.end[i] - prev.tree.begin[i]) as f64;
+                sub_n.powf(0.25)
+            } else {
+                prev.base[i] as f64
+            };
+            size[i] as f64 > eff_base * (1.0 + ratio) + slack
         })
         .collect();
     Ok(fit.assemble(lon, lat, cfg, &redo, stats))
 }
 
 /// For each id, its index in `prev` or [`INVALID`].
-fn match_ids(ids: &[u64], prev: &[u64]) -> Vec<u32> {
-    let sorted = |v: &[u64]| {
+fn match_ids(ids: &[u64], prev: &[u64], threads: usize) -> Vec<u32> {
+    let make_sorted = |v: &[u64]| {
         let mut s: Vec<(u64, u32)> = v.iter().enumerate().map(|(i, &x)| (x, i as u32)).collect();
         s.sort_unstable();
         s
     };
-    let prev = sorted(prev);
+    let (prev_s, ids_s) = if threads > 1 && ids.len().max(prev.len()) >= 16_384 {
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| make_sorted(prev));
+            let ids_s = make_sorted(ids);
+            (h.join().unwrap(), ids_s)
+        })
+    } else {
+        (make_sorted(prev), make_sorted(ids))
+    };
     let mut out = vec![INVALID; ids.len()];
     let mut j = 0;
-    for (id, u) in sorted(ids) {
-        while j < prev.len() && prev[j].0 < id {
+    for (id, u) in ids_s {
+        while j < prev_s.len() && prev_s[j].0 < id {
             j += 1;
         }
-        if j < prev.len() && prev[j].0 == id {
-            out[u as usize] = prev[j].1;
+        if j < prev_s.len() && prev_s[j].0 == id {
+            out[u as usize] = prev_s[j].1;
         }
     }
     out
@@ -300,9 +322,10 @@ fn match_ids(ids: &[u64], prev: &[u64]) -> Vec<u32> {
 
 impl Fit<'_> {
     /// Step 1: frees the smaller of the components that are joined. A
-    /// component of at least `balance` of the whole stays: one vertex raised
-    /// is then a separator worth having.
-    fn free_joined_components(&mut self, balance: f64) -> usize {
+    /// component of at least `balance` of the whole stays (unless the whole
+    /// joined component fits in one leaf): one vertex raised is then a
+    /// separator worth having.
+    fn free_joined_components(&mut self, balance: f64, leaf_size: usize) -> usize {
         let nav = &self.nav;
         let tree = &self.prev.tree;
         let mut vertex = vec![INVALID; self.prev.nodes.len()];
@@ -367,7 +390,9 @@ impl Fit<'_> {
                     if j == FREE || side[j as usize] == largest {
                         continue;
                     }
-                    if (count[&side[j as usize]] as f64) < balance * total as f64 {
+                    if total <= leaf_size
+                        || (count[&side[j as usize]] as f64) < balance * total as f64
+                    {
                         self.node[u as usize] = FREE;
                         freed += 1;
                     }
@@ -554,9 +579,18 @@ impl Fit<'_> {
         redo: &[bool],
         mut stats: Stats,
     ) -> Reused {
-        let (g, tree) = (self.g, &self.prev.tree);
-        let (n, k) = (self.node.len(), self.nav.len());
-        let old_cell = tree_cells(tree, &self.prev.cells);
+        let Fit {
+            g,
+            prev,
+            nav,
+            old,
+            node,
+            key,
+        } = self;
+        drop(old);
+        let tree = &prev.tree;
+        let (n, k) = (node.len(), nav.len());
+        let old_cell = tree_cells(tree, &prev.cells);
         // Per node, the topmost subtree to redo it is in.
         let mut within = vec![INVALID; k];
         for i in 0..k {
@@ -567,16 +601,46 @@ impl Fit<'_> {
                 within[i] = i as u32;
             }
         }
-        // The vertices of each node, all those of a subtree to redo at its top.
-        let mut own: Vec<Vec<u32>> = vec![Vec::new(); k];
-        for (u, &i) in self.node.iter().enumerate() {
+        // Flat CSR of vertices per target node (avoids millions of tiny Vecs).
+        let mut own_len = vec![0u32; k];
+        for &i in &node {
             let top = within[i as usize];
-            own[if top == INVALID { i } else { top } as usize].push(u as u32);
+            own_len[if top == INVALID { i } else { top } as usize] += 1;
         }
-        let mut count: Vec<usize> = own.iter().map(Vec::len).collect();
+        let mut count: Vec<usize> = own_len.iter().map(|&c| c as usize).collect();
         for i in (1..k).rev() {
             count[tree.parent[i] as usize] += count[i];
         }
+        // A non-leaf separator whose children are all empty becomes a leaf;
+        // if it exceeds `leaf_size`, dissect it rather than keeping an oversized
+        // leaf with stale separator base.
+        for i in 0..k {
+            if within[i] == INVALID
+                && !nav.leaf(i as u32)
+                && count[i] > 0
+                && count[i] == own_len[i] as usize
+                && count[i] > cfg.leaf_size
+            {
+                within[i] = i as u32;
+            }
+        }
+        let mut own_off = Vec::with_capacity(k + 1);
+        let mut sum = 0u32;
+        for &c in &own_len {
+            own_off.push(sum);
+            sum += c;
+        }
+        own_off.push(sum);
+        let mut cursor = own_off[..k].to_vec();
+        let mut own_verts = vec![0u32; n];
+        for (u, &i) in node.iter().enumerate() {
+            let top = within[i as usize];
+            let dst = if top == INVALID { i } else { top } as usize;
+            let p = cursor[dst] as usize;
+            cursor[dst] += 1;
+            own_verts[p] = u as u32;
+        }
+        drop((cursor, node));
         let mut order: Vec<u32> = Vec::with_capacity(n);
         let (mut parent, mut begin) = (Vec::new(), Vec::new());
         let (mut own_begin, mut end) = (Vec::new(), Vec::new());
@@ -589,20 +653,21 @@ impl Fit<'_> {
         let mut i = 0;
         loop {
             while let Some(&(o, me)) = open.last() {
-                if i < self.nav.last[o] as usize {
+                if i < nav.last[o] as usize {
                     break;
                 }
                 open.pop();
                 own_begin[me as usize] = order.len() as u32;
-                own[o].sort_unstable_by_key(|&u| (self.key[u as usize], u));
-                order.append(&mut own[o]);
+                let slice = &mut own_verts[own_off[o] as usize..own_off[o + 1] as usize];
+                slice.sort_unstable_by_key(|&u| (key[u as usize], u));
+                order.extend_from_slice(slice);
                 end[me as usize] = order.len() as u32;
             }
             if i == k {
                 break;
             }
             if count[i] == 0 {
-                i = self.nav.last[i] as usize;
+                i = nav.last[i] as usize;
                 continue;
             }
             let at = order.len() as u32;
@@ -618,9 +683,9 @@ impl Fit<'_> {
             }
             let me = parent.len() as u32;
             if within[i] == i as u32 {
-                let vs = std::mem::take(&mut own[i]);
+                let vs = &own_verts[own_off[i] as usize..own_off[i + 1] as usize];
                 stats.redone.push(vs.len());
-                let sub = induced(g, &vs, &mut local);
+                let sub = induced(g, vs, &mut local);
                 let pick = |a: &[i32]| -> Vec<i32> { vs.iter().map(|&u| a[u as usize]).collect() };
                 let nd = nested_dissection(&sub, &pick(lon), &pick(lat), cfg);
                 base.extend(separator_sizes(&sub, &nd));
@@ -630,13 +695,18 @@ impl Fit<'_> {
                 own_begin.extend(nd.tree.own_begin.iter().map(|r| r + at));
                 end.extend(nd.tree.end.iter().map(|r| r + at));
                 order.extend(nd.order.iter().map(|&u| vs[u as usize]));
-                i = self.nav.last[i] as usize;
+                i = nav.last[i] as usize;
             } else {
+                let is_now_leaf = count[i] == own_len[i] as usize;
                 parent.push(above);
                 begin.push(at);
                 own_begin.push(0);
                 end.push(0);
-                base.push(self.prev.base[i]);
+                base.push(if !nav.leaf(i as u32) && is_now_leaf {
+                    own_len[i]
+                } else {
+                    prev.base[i]
+                });
                 open.push((i, me));
                 i += 1;
             }

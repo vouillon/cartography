@@ -184,8 +184,9 @@ let repack_geometry r =
   let id = ref 0 in
   let sorted =
     values r h.(1) (fun r ->
-        id := !id + get r;
-        if !id >= half then fail "unpacked chunk: edge %d" !id;
+        let d = get r in
+        if d >= half - !id then fail "unpacked chunk: edge %d" d;
+        id := !id + d;
         !id)
   in
   let places = values r h.(1) get in
@@ -443,8 +444,11 @@ let repack_part ~restricted kind r =
             !before
           end
           else begin
-            before_outer := !before_outer + outer_heads.(!at_outer + i - ni);
-            if !before_outer > max_value then fail "unpacked chunk: a far arc";
+            let d = outer_heads.(!at_outer + i - ni) in
+            if
+              d > max_value - !before_outer || !before_outer + d > max_value - n
+            then fail "unpacked chunk: a far arc";
+            before_outer := !before_outer + d;
             n + !before_outer
           end)
     in
@@ -567,8 +571,15 @@ let repack_metric r =
           let v = given.(!k) in
           incr k;
           if v > max_value then fail "unpacked chunk: a value of %d" v;
-          if c = first + 1 then (2 * v) + 1
-          else (2 * decode_near t (c - first - 2) (Bp32.unzigzag32 v)) + 2
+          if c = first + 1 then begin
+            if v >= half then fail "unpacked chunk: a value of %d" v;
+            (2 * v) + 1
+          end
+          else begin
+            let u = decode_near t (c - first - 2) (Bp32.unzigzag32 v) in
+            if u >= half - 1 then fail "unpacked chunk: a value of %d" u;
+            (2 * u) + 2
+          end
         end)
       codes
   in

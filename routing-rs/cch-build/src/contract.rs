@@ -59,7 +59,7 @@ pub fn contract_owned(
 /// bit-for-bit identical `(up_first_out, up_head, parent)` to the sequential
 /// algorithm while bounding per-worker stamp memory to `O(subtree_size)`.
 fn chordal_complete_parallel(
-    sym: &SymGraph,
+    sym_opt: &mut Option<SymGraph>,
     order: &[u32],
     local_rank: &[u32],
     tree: &SeparatorTree<'_>,
@@ -70,6 +70,7 @@ fn chordal_complete_parallel(
     if threads <= 1 || n < 65_536 || k <= 1 {
         return None;
     }
+    let sym = sym_opt.as_ref().unwrap();
 
     // Build children linked lists of the separator tree.
     let mut tree_first_child = vec![INVALID; k];
@@ -339,6 +340,13 @@ fn chordal_complete_parallel(
     }
 
     // Merge frontier and ancestor segments in ascending rank order into final CSR.
+    // Free `sym` and ancestor scratch before allocating the full CSR, and drop each
+    // frontier subtree as soon as it is copied into `up_head` to cut Planet peak RSS.
+    let _ = sym_opt.take();
+    drop(anc_ext_children);
+    drop(anc_own_children);
+    drop(anc_stamp);
+    drop(buf);
     enum Seg {
         Sub(usize),
         Anc(usize),
@@ -357,6 +365,7 @@ fn chordal_complete_parallel(
         total_arcs += sub.up_head.len();
     }
     assert!(total_arcs < INVALID as usize, "too many arcs for u32 ids");
+    let mut subs: Vec<Option<SubResult>> = subs.into_iter().map(Some).collect();
 
     let mut up_first_out = Vec::with_capacity(n + 1);
     up_first_out.push(0u32);
@@ -367,12 +376,13 @@ fn chordal_complete_parallel(
         let base_arc = up_head.len() as u32;
         match seg {
             Seg::Sub(si) => {
-                let sub = &subs[si];
+                let sub = subs[si].take().unwrap();
                 for &off in &sub.up_off[1..] {
                     up_first_out.push(base_arc + off);
                 }
                 up_head.extend_from_slice(&sub.up_head);
                 parent.extend_from_slice(&sub.parent);
+                drop(sub);
             }
             Seg::Anc(si) => {
                 let (a_lo, a_hi, off0) = anc_seg_off[si];
@@ -427,60 +437,63 @@ pub fn contract_owned_with_threads(
     }
 
     // Chordal completion (parallel over disjoint SeparatorTree subtrees when large).
-    let (up_first_out, mut up_head, parent) =
-        if let Some(res) = chordal_complete_parallel(&sym, &order, &local_rank, &tree, threads) {
-            res
-        } else {
-            let mut up_first_out = Vec::with_capacity(n + 1);
-            up_first_out.push(0u32);
-            let mut up_head: Vec<u32> = Vec::with_capacity(sym.adj.len());
-            let mut parent = vec![INVALID; n];
-            let mut first_child = vec![INVALID; n];
-            let mut next_sibling = vec![INVALID; n];
-            let mut stamp = vec![INVALID; n];
-            let mut buf: Vec<u32> = Vec::new();
-            for x in 0..n as u32 {
-                buf.clear();
-                for &v in sym.neighbors(order[x as usize]) {
-                    let y = local_rank[v as usize];
-                    if y > x && stamp[y as usize] != x {
+    let mut sym_opt = Some(sym);
+    let (up_first_out, mut up_head, parent) = if let Some(res) =
+        chordal_complete_parallel(&mut sym_opt, &order, &local_rank, &tree, threads)
+    {
+        res
+    } else {
+        let sym = sym_opt.take().unwrap();
+        let mut up_first_out = Vec::with_capacity(n + 1);
+        up_first_out.push(0u32);
+        let mut up_head: Vec<u32> = Vec::with_capacity(sym.adj.len());
+        let mut parent = vec![INVALID; n];
+        let mut first_child = vec![INVALID; n];
+        let mut next_sibling = vec![INVALID; n];
+        let mut stamp = vec![INVALID; n];
+        let mut buf: Vec<u32> = Vec::new();
+        for x in 0..n as u32 {
+            buf.clear();
+            for &v in sym.neighbors(order[x as usize]) {
+                let y = local_rank[v as usize];
+                if y > x && stamp[y as usize] != x {
+                    stamp[y as usize] = x;
+                    buf.push(y);
+                }
+            }
+            let mut c = first_child[x as usize];
+            while c != INVALID {
+                let (b, e) = (
+                    up_first_out[c as usize] as usize,
+                    up_first_out[c as usize + 1] as usize,
+                );
+                for y in up_head[b..e].iter().copied() {
+                    if y != x && stamp[y as usize] != x {
                         stamp[y as usize] = x;
                         buf.push(y);
                     }
                 }
-                let mut c = first_child[x as usize];
-                while c != INVALID {
-                    let (b, e) = (
-                        up_first_out[c as usize] as usize,
-                        up_first_out[c as usize + 1] as usize,
-                    );
-                    for y in up_head[b..e].iter().copied() {
-                        if y != x && stamp[y as usize] != x {
-                            stamp[y as usize] = x;
-                            buf.push(y);
-                        }
-                    }
-                    c = next_sibling[c as usize];
-                }
-                buf.sort_unstable();
-                up_head.extend_from_slice(&buf);
-                assert!(
-                    up_head.len() < INVALID as usize,
-                    "too many arcs for u32 ids"
-                );
-                up_first_out.push(up_head.len() as u32);
-                if let Some(&p) = buf.first() {
-                    parent[x as usize] = p;
-                    next_sibling[x as usize] = first_child[p as usize];
-                    first_child[p as usize] = x;
-                }
+                c = next_sibling[c as usize];
             }
-            (up_first_out, up_head, parent)
-        };
+            buf.sort_unstable();
+            up_head.extend_from_slice(&buf);
+            assert!(
+                up_head.len() < INVALID as usize,
+                "too many arcs for u32 ids"
+            );
+            up_first_out.push(up_head.len() as u32);
+            if let Some(&p) = buf.first() {
+                parent[x as usize] = p;
+                next_sibling[x as usize] = first_child[p as usize];
+                first_child[p as usize] = x;
+            }
+        }
+        (up_first_out, up_head, parent)
+    };
 
-    // Release symmetric graph before allocating the downward transpose and
-    // original-edge map (cuts Planet peak RAM ~50%).
-    drop(sym);
+    // Release symmetric graph (if sequential path ran) before allocating the
+    // downward transpose and original-edge map.
+    drop(sym_opt);
     up_head.shrink_to_fit();
     let rank = match vertex {
         None => local_rank,

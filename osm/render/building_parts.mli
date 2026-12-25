@@ -16,7 +16,7 @@ val cls : t -> int E.t -> int E.t
 (** The class of a polygon ({!Osm_geometry.Feature_tables.Polygons}) from that
     of its tags. *)
 
-val bucket : t -> int E.t -> int E.t
+val bucket : t -> cls:int E.t -> int E.t -> int E.t
 
 val steps : Build.tables -> t -> Q.t
 (** The roofs that are not flat, made of steps over their part: areas with the

@@ -42,10 +42,12 @@ val set_gaps : t -> (contour * float) list -> unit
 (** Cut contour strokes under the labels in the current layout. Widths are half
     the text image width in CSS pixels. *)
 
-val draw : t -> Map_format.Map_pack.frame -> dark:bool -> Camera.t -> int
+val draw :
+  t -> Map_format.Map_pack.frame -> dark:bool -> ?depth:float -> Camera.t -> int
 (** Draw the visible tiles, returning the number of draws. Expects premultiplied
     blending. Changes the program, VAO and texture units 0 and 1. [dark]: the
-    contour ink is for a dark map. *)
+    contour ink is for a dark map. [depth]: NDC z (default 0.) for Early-Z
+    rejection against closer opaque layers. *)
 
 val elevation_level_at :
   t -> Map_format.Map_pack.frame -> fx:float -> fy:float -> (float * int) option

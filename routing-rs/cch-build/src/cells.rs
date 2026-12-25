@@ -259,10 +259,11 @@ fn bp(v: &[u32]) -> Vec<u8> {
 impl EdgeData {
     /// Writes edge sections (`e_arc`, `e_loop`, `e_flags`, `e_w:<profile>`).
     fn write(&self, w: &mut Writer, profiles: &[&str], first_out: &[u32], head: &[u32]) {
+        #[cfg(debug_assertions)]
         for (i, &a) in self.arc.iter().enumerate() {
             let (s, t) = (self.end[2 * i], self.end[2 * i + 1]);
             if a == INVALID {
-                assert_eq!(s, t, "edge {i} without an arc is not a loop");
+                debug_assert_eq!(s, t, "edge {i} without an arc is not a loop");
             } else {
                 let tail = (first_out.partition_point(|&o| o <= a) - 1) as u32;
                 let ends = if self.flags[i] & E_SOURCE_LOW != 0 {
@@ -270,9 +271,10 @@ impl EdgeData {
                 } else {
                     (head[a as usize], tail)
                 };
-                assert_eq!((s, t), ends, "edge {i}: its ends are not its arc's");
+                debug_assert_eq!((s, t), ends, "edge {i}: its ends are not its arc's");
             }
         }
+        let _ = (first_out, head);
         let arcs: Vec<u32> = self.arc.iter().map(|&a| a.wrapping_add(1)).collect();
         let loops: Vec<u32> = (0..self.arc.len())
             .filter(|&i| self.arc[i] == INVALID)
@@ -898,8 +900,16 @@ fn kd_boxes(segs: &mut [[f32; 4]], depth: u32, out: &mut Vec<[f32; 4]>) {
         return;
     }
     let axis = if b[2] - b[0] >= b[3] - b[1] { 0 } else { 1 };
-    segs.sort_by(|p, q| (p[axis] + p[axis + 2]).total_cmp(&(q[axis] + q[axis + 2])));
-    let (lo, hi) = segs.split_at_mut(segs.len() / 2);
+    let mid = segs.len() / 2;
+    segs.select_nth_unstable_by(mid, |p, q| {
+        (p[axis] + p[axis + 2])
+            .total_cmp(&(q[axis] + q[axis + 2]))
+            .then_with(|| p[0].total_cmp(&q[0]))
+            .then_with(|| p[1].total_cmp(&q[1]))
+            .then_with(|| p[2].total_cmp(&q[2]))
+            .then_with(|| p[3].total_cmp(&q[3]))
+    });
+    let (lo, hi) = segs.split_at_mut(mid);
     kd_boxes(lo, depth - 1, out);
     kd_boxes(hi, depth - 1, out);
 }
@@ -1170,23 +1180,32 @@ pub fn split_into_keeping<W: Write>(
             ),
         ));
     }
-    let mut segs_of = vec![0u32; ne];
-    for &e in pack.seg_edge.iter() {
-        segs_of[e as usize] += 1;
-    }
     {
-        let mut seen = vec![0u64; (pack.shape_xy.len() / 2).div_ceil(64)];
-        for &p in pack.snap_seg.iter() {
-            assert!(
-                seen[p as usize / 64] & 1 << (p % 64) == 0,
-                "snap_seg names a segment twice"
-            );
-            seen[p as usize / 64] |= 1 << (p % 64);
-        }
-        assert!(
-            (0..ne).all(|e| segs_of[e] as usize + 1 == pack.points(e as u32).len()),
+        let np_pts = pack.shape_xy.len() / 2;
+        let expected_segs = np_pts.saturating_sub(ne);
+        assert_eq!(
+            pack.snap_seg.len(),
+            expected_segs,
             "snap_seg leaves out segments: the cell pack snaps to every segment"
         );
+        let mut is_end = vec![0u64; np_pts.div_ceil(64)];
+        for &end in &pack.shape_first[1..] {
+            let last = (end - 1) as usize;
+            is_end[last / 64] |= 1u64 << (last % 64);
+        }
+        let mut seen = vec![0u64; np_pts.div_ceil(64)];
+        for &p in pack.snap_seg.iter() {
+            let pu = p as usize;
+            assert!(
+                pu + 1 < np_pts && (is_end[pu / 64] & (1u64 << (pu % 64))) == 0,
+                "snap_seg names an invalid segment"
+            );
+            assert!(
+                seen[pu / 64] & (1u64 << (pu % 64)) == 0,
+                "snap_seg names a segment twice"
+            );
+            seen[pu / 64] |= 1u64 << (pu % 64);
+        }
     }
 
     // Cut each group's separator tree into cells and separator pieces.
@@ -1208,11 +1227,12 @@ pub fn split_into_keeping<W: Write>(
                 let [u, v] = pack.edge_ends[e];
                 let r = cch.rank[u as usize].min(cch.rank[v as usize]);
                 let pts = pack.points(e as u32);
+                let npts = (pts.end - pts.start) as usize;
                 w[r as usize] += est.edge
                     + est.profile * group_profiles[g].len() as f64
                     + est.geom_edge
-                    + est.geom_point * (pts.end - pts.start) as f64
-                    + est.geom_seg * segs_of[e] as f64;
+                    + est.geom_point * npts as f64
+                    + est.geom_seg * (npts - 1) as f64;
             }
             let mut prefix = Vec::with_capacity(n + 1);
             prefix.push(0u64);
@@ -1318,30 +1338,29 @@ pub fn split_into_keeping<W: Write>(
             part_geom[p as usize].push(q);
         }
     }
+    drop(keys_flat);
     let nq = geom_edges.len();
-    for es in geom_edges.iter_mut() {
-        hilbert_sort(pack, es);
+    let n_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    if n_threads > 1 && nq >= 64 {
+        let chunk = nq.div_ceil(n_threads);
+        std::thread::scope(|sc| {
+            for slice in geom_edges.chunks_mut(chunk) {
+                sc.spawn(move || {
+                    for es in slice {
+                        hilbert_sort(pack, es);
+                    }
+                });
+            }
+        });
+    } else {
+        for es in geom_edges.iter_mut() {
+            hilbert_sort(pack, es);
+        }
     }
     crate::memtrace("geom_edges");
 
-    // Snapping segments per edge (CSR).
-    let nseg = pack.snap_seg.len();
-    let mut eseg_first = Vec::with_capacity(ne + 1);
-    eseg_first.push(0u32);
-    for e in 0..ne {
-        eseg_first.push(eseg_first[e] + segs_of[e]);
-    }
-    drop(segs_of);
-    let mut eseg = vec![0u32; nseg];
-    {
-        let mut fill: Vec<u32> = eseg_first[..ne].to_vec();
-        for (i, &e) in pack.seg_edge.iter().enumerate() {
-            eseg[fill[e as usize] as usize] = i as u32;
-            fill[e as usize] += 1;
-        }
-    }
-    let segs_of_edge =
-        |e: u32| &eseg[eseg_first[e as usize] as usize..eseg_first[e as usize + 1] as usize];
     let max_points = (0..ne as u32)
         .map(|e| pack.points(e).len() as u32)
         .max()
@@ -1429,8 +1448,7 @@ pub fn split_into_keeping<W: Write>(
     let depth = 31 - opt.boxes.max(1).leading_zeros();
     let mut box_first = vec![0u32];
     let mut boxes: Vec<[f32; 4]> = Vec::new();
-    let seg_box = |i: u32| {
-        let s = pack.snap_seg[i as usize];
+    let seg_box_pt = |s: u32| {
         let (x0, y0) = pack.point(s);
         let (x1, y1) = pack.point(s + 1);
         [
@@ -1441,7 +1459,6 @@ pub fn split_into_keeping<W: Write>(
         ]
     };
     let mut segs: Vec<[f32; 4]> = Vec::new();
-    let mut ids: Vec<u32> = Vec::new();
     for g in 0..ng {
         let ns_g = cuts[g].pieces.len();
         for lp in 0..ns_g {
@@ -1449,11 +1466,11 @@ pub fn split_into_keeping<W: Write>(
             let part = first_part[g] as usize + lp;
             for &q in &part_geom[part] {
                 for &e in &geom_edges[q as usize] {
-                    let ss = segs_of_edge(e);
-                    if !ss.is_empty() {
+                    let r = pack.points(e);
+                    if r.end > r.start + 1 {
                         piece_mask[p_global] |= pack.edge_mask[e as usize] & group_mask[g];
-                        for &i in ss {
-                            let sb = seg_box(i);
+                        for s in r.start..r.end - 1 {
+                            let sb = seg_box_pt(s);
                             let b = &mut piece_bbox[p_global];
                             *b = [
                                 b[0].min(sb[0]),
@@ -1466,38 +1483,91 @@ pub fn split_into_keeping<W: Write>(
                 }
             }
         }
-        for lc in 0..cuts[g].cells.len() {
-            let c_global = first_cell[g] + lc;
-            let part = first_part[g] as usize + ns_g + lc;
-            ids.clear();
-            for &q in &part_geom[part] {
-                for &e in &geom_edges[q as usize] {
-                    let ss = segs_of_edge(e);
-                    if !ss.is_empty() {
-                        cell_mask[c_global] |= pack.edge_mask[e as usize] & group_mask[g];
-                    }
-                    ids.extend_from_slice(ss);
+        let nm_g = cuts[g].cells.len();
+        if n_threads > 1 && nm_g >= 64 {
+            let chunk = nm_g.div_ceil(n_threads);
+            let mut per_cell_boxes: Vec<Vec<[f32; 4]>> = vec![Vec::new(); nm_g];
+            let cell_bbox_g = &mut cell_bbox[first_cell[g]..first_cell[g] + nm_g];
+            let cell_mask_g = &mut cell_mask[first_cell[g]..first_cell[g] + nm_g];
+            let part_geom_ref = &part_geom;
+            let geom_edges_ref = &geom_edges;
+            let fp_g = first_part[g] as usize + ns_g;
+            let gmask = group_mask[g];
+            std::thread::scope(|sc| {
+                for (ci, ((bb_slice, mk_slice), bx_slice)) in cell_bbox_g
+                    .chunks_mut(chunk)
+                    .zip(cell_mask_g.chunks_mut(chunk))
+                    .zip(per_cell_boxes.chunks_mut(chunk))
+                    .enumerate()
+                {
+                    let lc0 = ci * chunk;
+                    sc.spawn(move || {
+                        let mut local_segs: Vec<[f32; 4]> = Vec::new();
+                        for (off, ((bb, mk), bx)) in bb_slice
+                            .iter_mut()
+                            .zip(mk_slice.iter_mut())
+                            .zip(bx_slice.iter_mut())
+                            .enumerate()
+                        {
+                            let part = fp_g + lc0 + off;
+                            local_segs.clear();
+                            for &q in &part_geom_ref[part] {
+                                for &e in &geom_edges_ref[q as usize] {
+                                    let r = pack.points(e);
+                                    if r.end > r.start + 1 {
+                                        *mk |= pack.edge_mask[e as usize] & gmask;
+                                        for s in r.start..r.end - 1 {
+                                            let sb = seg_box_pt(s);
+                                            *bb = [
+                                                bb[0].min(sb[0]),
+                                                bb[1].min(sb[1]),
+                                                bb[2].max(sb[2]),
+                                                bb[3].max(sb[3]),
+                                            ];
+                                            local_segs.push(sb);
+                                        }
+                                    }
+                                }
+                            }
+                            kd_boxes(&mut local_segs, depth, bx);
+                        }
+                    });
                 }
+            });
+            for bx in per_cell_boxes {
+                boxes.extend_from_slice(&bx);
+                box_first.push(boxes.len() as u32);
             }
-            ids.sort_unstable();
-            segs.clear();
-            for &i in &ids {
-                let sb = seg_box(i);
-                let b = &mut cell_bbox[c_global];
-                *b = [
-                    b[0].min(sb[0]),
-                    b[1].min(sb[1]),
-                    b[2].max(sb[2]),
-                    b[3].max(sb[3]),
-                ];
-                segs.push(sb);
+        } else {
+            for lc in 0..nm_g {
+                let c_global = first_cell[g] + lc;
+                let part = first_part[g] as usize + ns_g + lc;
+                segs.clear();
+                for &q in &part_geom[part] {
+                    for &e in &geom_edges[q as usize] {
+                        let r = pack.points(e);
+                        if r.end > r.start + 1 {
+                            cell_mask[c_global] |= pack.edge_mask[e as usize] & group_mask[g];
+                            for s in r.start..r.end - 1 {
+                                let sb = seg_box_pt(s);
+                                let b = &mut cell_bbox[c_global];
+                                *b = [
+                                    b[0].min(sb[0]),
+                                    b[1].min(sb[1]),
+                                    b[2].max(sb[2]),
+                                    b[3].max(sb[3]),
+                                ];
+                                segs.push(sb);
+                            }
+                        }
+                    }
+                }
+                kd_boxes(&mut segs, depth, &mut boxes);
+                box_first.push(boxes.len() as u32);
             }
-            kd_boxes(&mut segs, depth, &mut boxes);
-            box_first.push(boxes.len() as u32);
         }
     }
     drop(segs);
-    drop(ids);
     crate::memtrace("boxes");
 
     // Routing data of a part's edges, in the part's edge order.
@@ -1689,8 +1759,7 @@ pub fn split_into_keeping<W: Write>(
         if ns_g > 0 {
             let mut metric = Metric::new(cch);
             for (mi, &k) in gmetrics.iter().enumerate() {
-                metric
-                    .customize(cch, pack.weights(k))
+                crate::parallel::customize(cch, &mut metric, pack.weights(k), n_threads)
                     .expect("customisation of the pack");
                 for lp in 0..ns_g {
                     let p_global = first_piece[g] + lp;

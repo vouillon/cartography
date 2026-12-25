@@ -95,6 +95,12 @@ type decoded = {
           rings exist. *)
   offset_slices : Typed_array.int32Array Js.t option;
       (** 4 ints per slice: wrapped (0|1), first, count, orig_first. *)
+  tall_rows : (Typed_array.uint8Array Js.t * int) option;
+      (** [(view, padded_points)] row-padded RG8 texture bytes when built in
+          {!Decode_worker}. *)
+  slope_corners : (Typed_array.uint8Array Js.t * int) option;
+      (** [(view, padded_points)] row-padded RGBA8 texture bytes when built in
+          {!Decode_worker}. *)
 }
 (** Views of the module's memory, valid until the next call. *)
 

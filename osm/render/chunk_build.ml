@@ -764,14 +764,24 @@ let encode_v3_flat_to_bytes ~route_flags ~tier ~quantum
   and c_tris = c.c_tris in
   (* Within each (class, bucket), order features by membership: neither,
      bike, both, hike. Either route then occupies just one contiguous draw
-     range per group. Ignore area ids, which can coincide with way ids. *)
+     range per group. Ignore non-way ids (node crossings, relation pitch
+     markings, areas), which can collide numerically with way ids. *)
   let masks =
     match route_flags with
     | None -> Bytes.empty
     | Some flags ->
+        let ic_way_f = Map_chunk_v3.info_code Map_chunk.Way ~piece:false
+        and ic_way_t = Map_chunk_v3.info_code Map_chunk.Way ~piece:true
+        and pitch_marking_cls = Style.index "pitch_marking" in
         let masks = Bytes.make nf '\000' and any = ref false in
         for i = 0 to nf - 1 do
-          if Style.classes.(i32_get cm (o_cls + i)).geometry == Style.Line then begin
+          let cls = i32_get cm (o_cls + i) in
+          let info = i32_get cm (o_flags + i) lsr 1 in
+          if
+            Style.classes.(cls).geometry == Style.Line
+            && cls <> pitch_marking_cls
+            && (info = ic_way_f || info = ic_way_t)
+          then begin
             let mask = flags (Int64.to_int c_id.{i}) in
             if mask <> 0 then begin
               Bytes.set_uint8 masks i mask;
@@ -1608,10 +1618,11 @@ let encode_labels ~tier labels : Map_labels.t =
   }
 
 (* Format 2 (maps of format 3): the points on the tier's grid ({!Tiers.grid_x}, from
-   their frame coordinates), the body deflated at level 6 (level 9: 0.01% smaller on
-   Luxembourg; bench/m10-france.md, "Label chunks in format 2"). The chunk returned is
-   the body as the client reads it. *)
-let label_deflate_level = 6
+   their frame coordinates), the body deflated with {!Map_format.Zlib_deflate.raw}
+   (zlib level 6, bit-for-bit identical to {!Map_format.Chunk_unpack.repack} regardless
+   of the host C zlib library; level 9 is 0.01% smaller on Luxembourg,
+   bench/m10-france.md, "Label chunks in format 2"). The chunk returned is the body as
+   the client reads it. *)
 
 type label_chunk_meta = {
   lbox : Map_chunk.box;
@@ -1834,9 +1845,7 @@ let encode_labels_v2_pieces ?classes ?icons ~tier ~quantum
       }
   in
   let meta = { lbox; n_labels = nl; n_points = n; n_text = !n_text } in
-  ( meta,
-    Map_labels.stored_v2 ~body
-      ~deflated:(Deflate.deflate_raw ~level:label_deflate_level body) )
+  (meta, Map_labels.stored_v2 ~body ~deflated:(Map_format.Zlib_deflate.raw body))
 
 (* ---- The cuts of format v3 ---- *)
 
@@ -2457,7 +2466,8 @@ module Chunk_writer = struct
             try Domain.join dom with _ -> ()))
 end
 
-let build ?(options = default_options) db tables ~manifest ~data =
+let build ?(options = default_options) ?(keep_caches = false) db tables
+    ~manifest ~data =
   let drop_if path =
     if options.drop_intermediate && Db.mem db path then Db.drop db path
   in
@@ -3830,7 +3840,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
           end
           else begin
             let table, s =
-              Labels.materialize ~sort:false ~keep_cache:options.pois db tables
+              Labels.materialize ~sort:false
+                ~keep_cache:(options.pois || keep_caches)
+                db tables
             in
             drop_if "render/label_ways";
             drop_if "render/label_chains";
@@ -3864,10 +3876,14 @@ let build ?(options = default_options) db tables ~manifest ~data =
         else
           (None, Array.map (fun _ -> (None, None, "")) options.tiers, [], None)
       in
+      Build.clear_routes ();
       let poi_sources, poi_tables, pois_table =
         if options.labels && options.pois then begin
           let table, s = Pois.materialize ~sort:false db tables in
-          Build.clear_polygon_classes ();
+          if not keep_caches then begin
+            Build.clear_polygon_classes ();
+            Build.clear_point_flags ()
+          end;
           let hn_set =
             Poi_style.set_of_zoom Label_style.classes.(housenumber_cls).min_zoom
           in
@@ -3898,7 +3914,13 @@ let build ?(options = default_options) db tables ~manifest ~data =
           in
           (Some s, tbls, Some table)
         end
-        else (None, [||], None)
+        else begin
+          if not keep_caches then begin
+            Build.clear_polygon_classes ();
+            Build.clear_point_flags ()
+          end;
+          (None, [||], None)
+        end
       in
       let label_classes =
         let base =
@@ -4144,12 +4166,11 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 take (Engine_pool.Pool.await (Queue.pop label_in_flight))
               done
             in
-            (* A run of labels (each with its box) cut from the others: a piece, encoded. *)
-            let emit labels box =
-              match labels with
+            (* A run of labels cut from the others: a piece, encoded. *)
+            let emit items first_box box =
+              match items with
               | [] -> ()
-              | ((first : pending_label), first_box) :: _ ->
-                  let items = List.map fst labels in
+              | (first : pending_label) :: _ ->
                   let hash = label_hash first.label in
                   let need_hash = Option.is_none merge in
                   Queue.push
@@ -4181,8 +4202,12 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 let tr = options.tiers.(tier_index) in
                 let reach_into = Labels.compile_reach_into tr in
                 let prep_q = Queue.create () in
-                (* The labels in no piece yet, the first first. *)
+                (* The labels in no piece yet, the first first. Only the first
+                   label of a piece needs its box saved for [merger]; reuse one
+                   scratch box for [Content_cuts.add] across all labels. *)
                 let waiting = Queue.create () in
+                let piece_first_box = ref [| 0.; 0.; 0.; 0. |] in
+                let push_box = [| 0.; 0.; 0.; 0. |] in
                 let cutter =
                   (* Format 2 fills its chunks up to the size, as before. *)
                   let low, high =
@@ -4195,14 +4220,20 @@ let build ?(options = default_options) db tables ~manifest ~data =
                     ~low ~high
                     (fun ~rows ~jump box ->
                       if jump then incr label_jump_cuts;
+                      let first_box = !piece_first_box in
                       emit
                         (List.init rows (fun _ -> Queue.pop waiting))
-                        (Array.copy box))
+                        first_box (Array.copy box))
                 in
                 let push_one l lb a0 b0 a1 b1 =
-                  let box = [| a0; b0; a1; b1 |] in
-                  Queue.push (l, box) waiting;
-                  Content_cuts.add cutter ~box ~size:lb ~points:0
+                  if Queue.is_empty waiting then
+                    piece_first_box := [| a0; b0; a1; b1 |];
+                  push_box.(0) <- a0;
+                  push_box.(1) <- b0;
+                  push_box.(2) <- a1;
+                  push_box.(3) <- b1;
+                  Queue.push l waiting;
+                  Content_cuts.add cutter ~box:push_box ~size:lb ~points:0
                     ~hash:(label_hash l.label) ()
                 in
                 let push_slice (ls, lbs, bx0s, by0s, bx1s, by1s) =
@@ -4399,11 +4430,12 @@ let build ?(options = default_options) db tables ~manifest ~data =
             n_text := !n_text + meta.n_text
           in
           let n_jobs = Array.length all_label_jobs in
+          let n_coarse = max 0 (Array.length label_tables - 1) in
           let parallel_coarse =
             if
               options.drop_intermediate && options.pois
               && Engine_pool.Pool.domains () > 1
-            then min 3 n_jobs
+            then min n_coarse n_jobs
             else 0
           in
           if parallel_coarse > 1 then begin

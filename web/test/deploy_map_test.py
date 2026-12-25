@@ -531,6 +531,14 @@ def test_warnings(d):
                             if k.startswith("data/france-20261203.") and k.endswith(".patchidx"))]
     _, out = deploy(client, m[4])
     assert "browsers that hold a version from before this step" in out, out
+    # Several earlier steps gone (e.g. after clean_map.py --patches-older-than): one warning.
+    m5 = make(d / "5", "france-20261206", "map")
+    patch(m[4], m5)
+    del client.objects[next(k for k in client.objects
+                            if k.startswith("data/france-20261204.") and k.endswith(".patchidx"))]
+    _, out = deploy(client, m5)
+    assert "2 earlier steps are not in the bucket" in out, out
+    equal(out.count("warning:"), 1)
     # From a pack without a name to one that has one.
     client = Client()
     old = make(d / "old", "france", "routing", data_name="")
