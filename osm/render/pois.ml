@@ -583,38 +583,38 @@ let materialize ?(sort = true) db (t : Build.tables) =
     Agg.udf_record "poi_dedup_tile" Kept.def step1_cols (fun g o ->
         let n = Group.length g in
         let col c = Group.column g c in
-        let ints c =
-          let s = col c in
-          Array.init n (Slice.get s)
-        in
-        let is_halo_s = col Row.is_halo in
-        let is_halo = Array.init n (Slice.get is_halo_s) in
-        let cat_val = Slice.get (col Row.cat) 0 in
-        let osm_type = ints Row.osm_type and osm_id = ints Row.osm_id in
-        let lon = ints Row.lon and lat = ints Row.lat in
-        let named = Array.init n (Slice.get (col Row.named)) in
-        let text = Array.init n (Slice.get (col Row.text)) in
-        let area = Array.init n (Slice.get (col Row.area)) in
-        let detail = ints Row.detail in
+        let is_halo_v = Slice.Bool.of_slice (col Row.is_halo) in
+        let cat_val = Slice.Int.get (Slice.Int.of_slice (col Row.cat)) 0 in
+        let osm_type_v = Slice.Int.of_slice (col Row.osm_type)
+        and osm_id_v = Slice.Int.of_slice (col Row.osm_id)
+        and lon_v = Slice.Int.of_slice (col Row.lon)
+        and lat_v = Slice.Int.of_slice (col Row.lat)
+        and named_v = Slice.Bool.of_slice (col Row.named)
+        and text_sc = Slice.String_codes.of_slice (col Row.text)
+        and area_v = Slice.Float.of_slice (col Row.area)
+        and detail_v = Slice.Int.of_slice (col Row.detail) in
+        let empty_text_code = Slice.String_codes.find_code text_sc "" in
         let has_node = ref false and has_area = ref false in
         let n_nodes = ref 0 and n_areas = ref 0 in
         for i = 0 to n - 1 do
-          if osm_type.(i) = 0 then begin
+          if Slice.Int.get osm_type_v i = 0 then begin
             has_node := true;
             incr n_nodes
           end
           else begin
             has_area := true;
-            if not is_halo.(i) then incr n_areas
+            if not (Slice.Bool.get is_halo_v i) then incr n_areas
           end
         done;
-        let dropped = Array.make n false in
+        let dropped =
+          if !has_node && !has_area then Array.make n false else [||]
+        in
         let dropped_nodes = ref 0 in
         if !has_node && !has_area then begin
-          let x0_a = ints Row.x0
-          and y0_a = ints Row.y0
-          and x1_a = ints Row.x1
-          and y1_a = ints Row.y1 in
+          let x0_v = Slice.Int.of_slice (col Row.x0)
+          and y0_v = Slice.Int.of_slice (col Row.y0)
+          and x1_v = Slice.Int.of_slice (col Row.x1)
+          and y1_v = Slice.Int.of_slice (col Row.y1) in
           let cell = 20_000 in
           let key x y =
             (((cat_val * 0x10000) + (x / cell land 0xffff)) * 0x10000)
@@ -623,8 +623,8 @@ let materialize ?(sort = true) db (t : Build.tables) =
           let grid = Int_tbl.create (max 16 (!n_nodes / 2)) in
           let next_node = Array.make n (-1) in
           for i = 0 to n - 1 do
-            if Array.unsafe_get osm_type i = 0 then begin
-              let k = key (Array.unsafe_get lon i) (Array.unsafe_get lat i) in
+            if Slice.Int.get osm_type_v i = 0 then begin
+              let k = key (Slice.Int.get lon_v i) (Slice.Int.get lat_v i) in
               match Int_tbl.find_opt grid k with
               | Some head ->
                   Array.unsafe_set next_node i head;
@@ -633,11 +633,11 @@ let materialize ?(sort = true) db (t : Build.tables) =
             end
           done;
           for a = 0 to n - 1 do
-            if Array.unsafe_get osm_type a <> 0 then begin
-              let bx0 = Array.unsafe_get x0_a a
-              and by0 = Array.unsafe_get y0_a a
-              and bx1 = Array.unsafe_get x1_a a
-              and by1 = Array.unsafe_get y1_a a in
+            if Slice.Int.get osm_type_v a <> 0 then begin
+              let bx0 = Slice.Int.get x0_v a
+              and by0 = Slice.Int.get y0_v a
+              and bx1 = Slice.Int.get x1_v a
+              and by1 = Slice.Int.get y1_v a in
               let my = int_of_float (Float.ceil (lat_units 30.)) in
               let mx =
                 int_of_float (Float.ceil (lon_units 30. ((by0 + by1) / 2)))
@@ -651,6 +651,10 @@ let materialize ?(sort = true) db (t : Build.tables) =
               and cy0 = gy0 / cell
               and cy1 = gy1 / cell in
               if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) <= 4096 then
+                let named_a = Slice.Bool.get named_v a in
+                let text_a =
+                  if named_a then Slice.String_codes.code text_sc a else -1
+                in
                 for cx = cx0 to cx1 do
                   for cy = cy0 to cy1 do
                     match
@@ -663,14 +667,13 @@ let materialize ?(sort = true) db (t : Build.tables) =
                           let i = !j in
                           if
                             (not (Array.unsafe_get dropped i))
-                            && Array.unsafe_get lon i >= gx0
-                            && Array.unsafe_get lon i <= gx1
-                            && Array.unsafe_get lat i >= gy0
-                            && Array.unsafe_get lat i <= gy1
-                            && ((not (Array.unsafe_get named i))
-                               || (not (Array.unsafe_get named a))
-                               || String.equal (Array.unsafe_get text i)
-                                    (Array.unsafe_get text a))
+                            && Slice.Int.get lon_v i >= gx0
+                            && Slice.Int.get lon_v i <= gx1
+                            && Slice.Int.get lat_v i >= gy0
+                            && Slice.Int.get lat_v i <= gy1
+                            && ((not (Slice.Bool.get named_v i))
+                               || (not named_a)
+                               || Slice.String_codes.code text_sc i = text_a)
                           then begin
                             Array.unsafe_set dropped i true;
                             incr dropped_nodes
@@ -684,28 +687,40 @@ let materialize ?(sort = true) db (t : Build.tables) =
         end;
         let pk = Array.make (Array.length parking_sizes) 0 in
         let is_parking = cat_val = parking in
-        let kept_rev = ref [] in
-        let kept_r = ref 0 and kept_nm = ref 0 and kept_ar = ref 0 in
+        let has_dropped = Array.length dropped > 0 in
+        let kept = Array.make n 0 in
+        let klen = ref 0 in
+        let kept_nm = ref 0 and kept_ar = ref 0 in
         for i = 0 to n - 1 do
-          if (not dropped.(i)) && not is_halo.(i) then begin
-            incr kept_r;
-            if not (String.equal text.(i) "") then incr kept_nm;
-            if osm_type.(i) <> 0 then incr kept_ar;
-            if is_parking && (not named.(i)) && osm_type.(i) <> 0 then begin
-              let c = Float.cos (float lat.(i) *. 1e-7 *. Float.pi /. 180.) in
-              let a = area.(i) *. c *. c in
-              Array.iteri
-                (fun k m -> if a >=. m then pk.(k) <- pk.(k) + 1)
-                parking_sizes
-            end;
-            kept_rev := i :: !kept_rev
+          if
+            (not (has_dropped && Array.unsafe_get dropped i))
+            && not (Slice.Bool.get is_halo_v i)
+          then begin
+            let k = !klen in
+            Array.unsafe_set kept k i;
+            klen := k + 1;
+            let tc = Slice.String_codes.code text_sc i in
+            if tc <> empty_text_code then incr kept_nm;
+            let ot = Slice.Int.get osm_type_v i in
+            if ot <> 0 then begin
+              incr kept_ar;
+              if is_parking && not (Slice.Bool.get named_v i) then begin
+                let c =
+                  Float.cos
+                    (float (Slice.Int.get lat_v i) *. 1e-7 *. Float.pi /. 180.)
+                in
+                let a = Slice.Float.get area_v i *. c *. c in
+                Array.iteri
+                  (fun idx m -> if a >=. m then pk.(idx) <- pk.(idx) + 1)
+                  parking_sizes
+              end
+            end
           end
         done;
+        let klen = !klen in
         add_step1_counts ~cat:cat_val ~nodes:!n_nodes ~areas:!n_areas
-          ~dropped:!dropped_nodes ~pk ~kept_r:!kept_r ~kept_nm:!kept_nm
+          ~dropped:!dropped_nodes ~pk ~kept_r:klen ~kept_nm:!kept_nm
           ~kept_ar:!kept_ar;
-        let kept = Array.of_list (List.rev !kept_rev) in
-        let klen = Array.length kept in
         let grp = Poi_style.categories.(cat_val).group in
         let cls_val = Label_style.count + cat_val in
         let mz_val = Poi_style.group_zoom grp in
@@ -713,28 +728,38 @@ let materialize ?(sort = true) db (t : Build.tables) =
         Record.set_int_array o Kept.priority
           (Array.init klen (fun k ->
                let i = Array.unsafe_get kept k in
-               let la = Array.unsafe_get lat i in
-               let c = Float.cos (float la *. 1e-7 *. Float.pi /. 180.) in
+               let a = Slice.Float.get area_v i in
+               let ground_m2 =
+                 if a <=. 0. then 0.
+                 else
+                   let c =
+                     Float.cos
+                       (float (Slice.Int.get lat_v i)
+                       *. 1e-7 *. Float.pi /. 180.)
+                   in
+                   a *. c *. c
+               in
                Poi_style.priority ~cat:cat_val ~group:grp
-                 ~named:(Array.unsafe_get named i)
-                 ~ground_m2:(Array.unsafe_get area i *. c *. c)
-               + Array.unsafe_get detail i));
+                 ~named:(Slice.Bool.get named_v i) ~ground_m2
+               + Slice.Int.get detail_v i));
         Record.set_float_array o Kept.min_zoom (Array.make klen mz_val);
         Record.set o Kept.text
           (List.init klen (fun k ->
-               Array.unsafe_get text (Array.unsafe_get kept k)));
+               let i = Array.unsafe_get kept k in
+               Slice.String_codes.get_string text_sc
+                 (Slice.String_codes.code text_sc i)));
         Record.set_int_array o Kept.osm_type
           (Array.init klen (fun k ->
-               Array.unsafe_get osm_type (Array.unsafe_get kept k)));
+               Slice.Int.get osm_type_v (Array.unsafe_get kept k)));
         Record.set_int_array o Kept.osm_id
           (Array.init klen (fun k ->
-               Array.unsafe_get osm_id (Array.unsafe_get kept k)));
+               Slice.Int.get osm_id_v (Array.unsafe_get kept k)));
         Record.set_int_array o Kept.lon
           (Array.init klen (fun k ->
-               Array.unsafe_get lon (Array.unsafe_get kept k)));
+               Slice.Int.get lon_v (Array.unsafe_get kept k)));
         Record.set_int_array o Kept.lat
           (Array.init klen (fun k ->
-               Array.unsafe_get lat (Array.unsafe_get kept k))))
+               Slice.Int.get lat_v (Array.unsafe_get kept k))))
   in
   let u_lon = col ~ty:Type.int "lon" and u_lat = col ~ty:Type.int "lat" in
   let q =

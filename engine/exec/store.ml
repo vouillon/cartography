@@ -32,7 +32,6 @@ type chunk_meta = {
 type disk = {
   path : string;
   writer : Scratch.writer;
-  scratch_buf : Words.t;  (** Reused for single-piece serial writes. *)
   mutable written : int;  (** Total 64-bit words written to [path]. *)
   mutable words : Engine_buffer.int64s option;
       (** Mapped run file once closed. *)
@@ -121,7 +120,6 @@ let disk t =
         {
           path;
           writer = Scratch.create_writer t.scratch path;
-          scratch_buf = Words.create ();
           written = 0;
           words = None;
           chunks = [];
@@ -180,11 +178,10 @@ let write_encoded_piece t d (cols : Column.any array) (bufs : Words.t array) =
     d.firsts <- capture_first t.first_keys cols :: d.firsts;
   d.count <- d.count + 1
 
-let write_piece t d (cols : Column.any array) =
+let write_piece t d buf (cols : Column.any array) =
   let ncols = Array.length cols in
   let offsets = Array.make ncols 0 in
   let word_lens = Array.make ncols 0 in
-  let buf = d.scratch_buf in
   Scratch.with_writer d.writer (fun oc ->
       for j = 0 to ncols - 1 do
         let (Column.Any c) = Array.unsafe_get cols j in
@@ -234,7 +231,10 @@ let split_pieces (cols : Column.any array) =
 
 let write_chunk t (cols : Column.any array) =
   let d = disk t in
-  List.iter (write_piece t d) (split_pieces cols)
+  let buf = Words.acquire () in
+  Fun.protect
+    ~finally:(fun () -> Words.release buf)
+    (fun () -> List.iter (write_piece t d buf) (split_pieces cols))
 
 external malloc_trim : unit -> bool = "osmng_malloc_trim"
 
@@ -298,7 +298,12 @@ let spill_impl ~destroy t =
                 Array.unsafe_set pieces k [||];
                 release bufs))
       end
-      else if np = 1 then write_piece t d (Array.unsafe_get pieces 0)
+      else if np = 1 then begin
+        let buf = Words.acquire () in
+        Fun.protect
+          ~finally:(fun () -> Words.release buf)
+          (fun () -> write_piece t d buf (Array.unsafe_get pieces 0))
+      end
     end
     else List.iter (write_chunk t) chunks;
     if destroy then List.iter destroy_cols chunks;
@@ -391,7 +396,6 @@ let close t =
     | None -> ()
     | Some d ->
         Scratch.close_writer d.writer;
-        Words.clear d.scratch_buf;
         d.bytes <- d.written * 8;
         Scratch.account t.scratch d.bytes;
         if d.count > 0 then d.words <- Some (map_run d.path d.written);

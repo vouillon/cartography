@@ -370,6 +370,14 @@ module Slice : sig
     val get : view -> int -> bool
   end
 
+  module Float : sig
+    type view = Engine_core.Slice.Float.view
+
+    val of_slice : float t -> view
+    val is_null : view -> int -> bool
+    val get : view -> int -> float
+  end
+
   module String_codes : sig
     type codes = Engine_core.Slice.String_codes.codes
     type dict_key = Engine_core.Slice.String_codes.dict_key

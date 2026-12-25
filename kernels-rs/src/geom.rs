@@ -7124,6 +7124,66 @@ mod tests {
             assert_eq!(out64[i], expected, "i64 batch mismatch at {i}");
             assert_eq!(osmk_hilbert_of_lon_lat(lons64[i], lats64[i]), expected);
         }
+        // Out-of-range coordinates clamp to [-180°, 180°] x [-90°, 90°].
+        let oob_lons32 = [
+            -1_800_000_001i32,
+            1_800_000_001,
+            i32::MIN,
+            i32::MAX,
+            0,
+            0,
+            -2_000_000_000,
+            2_000_000_000,
+            -1_900_000_000,
+        ];
+        let oob_lats32 = [
+            -900_000_001i32,
+            900_000_001,
+            i32::MIN,
+            i32::MAX,
+            -900_000_001,
+            900_000_001,
+            -1_000_000_000,
+            1_000_000_000,
+            950_000_000,
+        ];
+        let oob_lons64: Vec<i64> = oob_lons32.iter().map(|&v| v as i64).collect();
+        let oob_lats64: Vec<i64> = oob_lats32.iter().map(|&v| v as i64).collect();
+        let mut oob_out32 = vec![0i64; oob_lons32.len()];
+        let mut oob_out64 = vec![0i64; oob_lons64.len()];
+        assert_eq!(
+            unsafe {
+                osmk_hilbert_of_lon_lat_i32_batch(
+                    oob_lons32.as_ptr(),
+                    oob_lats32.as_ptr(),
+                    oob_out32.as_mut_ptr(),
+                    oob_lons32.len(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                osmk_hilbert_of_lon_lat_i64_batch(
+                    oob_lons64.as_ptr(),
+                    oob_lats64.as_ptr(),
+                    oob_out64.as_mut_ptr(),
+                    oob_lons64.len(),
+                )
+            },
+            1
+        );
+        for i in 0..oob_lons32.len() {
+            let cl_lon = oob_lons64[i].clamp(-1_800_000_000, 1_800_000_000);
+            let cl_lat = oob_lats64[i].clamp(-900_000_000, 900_000_000);
+            let expected = osmk_hilbert_of_lon_lat(cl_lon, cl_lat);
+            assert_eq!(oob_out32[i], expected);
+            assert_eq!(oob_out64[i], expected);
+            assert_eq!(
+                osmk_hilbert_of_lon_lat(oob_lons64[i], oob_lats64[i]),
+                expected
+            );
+        }
     }
 }
 
@@ -7216,6 +7276,8 @@ pub extern "C" fn osmk_hilbert_key(order: u32, x: u32, y: u32) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn osmk_hilbert_of_lon_lat(lon: i64, lat: i64) -> i64 {
+    let lon = lon.clamp(-1_800_000_000, 1_800_000_000);
+    let lat = lat.clamp(-900_000_000, 900_000_000);
     let x = ((lon + 1_800_000_000) / 2) as u32;
     let y = (lat + 900_000_000) as u32;
     let (i1, i0) = hilbert_i1_i0_scalar(31, x, y);
@@ -7236,8 +7298,9 @@ unsafe fn hilbert_of_lon_lat_i32_batch_avx2(
 ) -> i32 {
     use std::arch::x86_64::*;
     let vmin_lon = _mm256_set1_epi32(-1_800_000_000);
+    let vmax_lon = _mm256_set1_epi32(1_800_000_000);
     let vmin_lat = _mm256_set1_epi32(-900_000_000);
-    let vmax_lat = _mm256_set1_epi32(1_247_483_647);
+    let vmax_lat = _mm256_set1_epi32(900_000_000);
     let voff_lon = _mm256_set1_epi32(1_800_000_000);
     let voff_lat = _mm256_set1_epi32(900_000_000);
     let vmask = _mm256_set1_epi32(0x7FFF_FFFF);
@@ -7246,16 +7309,8 @@ unsafe fn hilbert_of_lon_lat_i32_batch_avx2(
     while i + 8 <= len {
         let vlon = unsafe { _mm256_loadu_si256(lons.add(i) as *const __m256i) };
         let vlat = unsafe { _mm256_loadu_si256(lats.add(i) as *const __m256i) };
-        let oob = _mm256_or_si256(
-            _mm256_cmpgt_epi32(vmin_lon, vlon),
-            _mm256_or_si256(
-                _mm256_cmpgt_epi32(vmin_lat, vlat),
-                _mm256_cmpgt_epi32(vlat, vmax_lat),
-            ),
-        );
-        if _mm256_testz_si256(oob, oob) == 0 {
-            return 0;
-        }
+        let vlon = _mm256_min_epi32(_mm256_max_epi32(vlon, vmin_lon), vmax_lon);
+        let vlat = _mm256_min_epi32(_mm256_max_epi32(vlat, vmin_lat), vmax_lat);
         let vx = _mm256_srli_epi32::<1>(_mm256_add_epi32(vlon, voff_lon));
         let vy = _mm256_add_epi32(vlat, voff_lat);
 
@@ -7349,13 +7404,10 @@ unsafe fn hilbert_of_lon_lat_i32_batch_avx2(
     }
 
     while i < len {
-        let lon = unsafe { *lons.add(i) } as i64;
-        let lat = unsafe { *lats.add(i) } as i64;
+        let lon = (unsafe { *lons.add(i) } as i64).clamp(-1_800_000_000, 1_800_000_000);
+        let lat = (unsafe { *lats.add(i) } as i64).clamp(-900_000_000, 900_000_000);
         let x_off = lon + 1_800_000_000;
         let y_off = lat + 900_000_000;
-        if (x_off as u64) >= (1u64 << 32) || (y_off as u64) >= (1u64 << 31) {
-            return 0;
-        }
         let (i1, i0) = hilbert_i1_i0_scalar(31, (x_off as u64 >> 1) as u32, y_off as u32);
         unsafe {
             *dst.add(i) = (_pdep_u64(i1 as u64, 0xAAAA_AAAA_AAAA_AAAA)
@@ -7366,7 +7418,7 @@ unsafe fn hilbert_of_lon_lat_i32_batch_avx2(
     1
 }
 
-/// Batch `Hilbert.of_lon_lat` over `i32` Bigarrays. Returns 1 on success, 0 if any coord is out of bounds.
+/// Batch `Hilbert.of_lon_lat` over `i32` Bigarrays (clamping coordinates to WGS-84 bounds).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_hilbert_of_lon_lat_i32_batch(
     lons: *const i32,
@@ -7385,18 +7437,17 @@ pub unsafe extern "C" fn osmk_hilbert_of_lon_lat_i32_batch(
     let lats = unsafe { std::slice::from_raw_parts(lats, len) };
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     for i in 0..len {
-        let x_off = lons[i] as i64 + 1_800_000_000;
-        let y_off = lats[i] as i64 + 900_000_000;
-        if (x_off as u64) >= (1u64 << 32) || (y_off as u64) >= (1u64 << 31) {
-            return 0;
-        }
+        let lon = (lons[i] as i64).clamp(-1_800_000_000, 1_800_000_000);
+        let lat = (lats[i] as i64).clamp(-900_000_000, 900_000_000);
+        let x_off = lon + 1_800_000_000;
+        let y_off = lat + 900_000_000;
         let (i1, i0) = hilbert_i1_i0_scalar(31, (x_off as u64 >> 1) as u32, y_off as u32);
         dst[i] = interleave_scalar(i1, i0);
     }
     1
 }
 
-/// Batch `Hilbert.of_lon_lat` over `i64` Bigarrays. Returns 1 on success, 0 if any coord is out of bounds.
+/// Batch `Hilbert.of_lon_lat` over `i64` Bigarrays (clamping coordinates to WGS-84 bounds).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_hilbert_of_lon_lat_i64_batch(
     lons: *const i64,
@@ -7415,15 +7466,10 @@ pub unsafe extern "C" fn osmk_hilbert_of_lon_lat_i64_batch(
     #[cfg(not(target_arch = "x86_64"))]
     let use_bmi2 = false;
     for i in 0..len {
-        let x_off = lons[i].wrapping_add(1_800_000_000);
-        let y_off = lats[i].wrapping_add(900_000_000);
-        if lons[i] < -1_800_000_000
-            || (x_off as u64) >= (1u64 << 32)
-            || lats[i] < -900_000_000
-            || (y_off as u64) >= (1u64 << 31)
-        {
-            return 0;
-        }
+        let lon = lons[i].clamp(-1_800_000_000, 1_800_000_000);
+        let lat = lats[i].clamp(-900_000_000, 900_000_000);
+        let x_off = lon + 1_800_000_000;
+        let y_off = lat + 900_000_000;
         let (i1, i0) = hilbert_i1_i0_scalar(31, (x_off as u64 >> 1) as u32, y_off as u32);
         #[cfg(target_arch = "x86_64")]
         if use_bmi2 {
