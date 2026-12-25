@@ -403,9 +403,9 @@ impl<'a> Router<'a> {
         let query = &mut self.query[g];
         let mut last = (INVALID, INVALID);
         for (i, &cx) in exit_cost.iter().enumerate().filter(|c| *c.1 != INF) {
-            for x in distinct(arcs(es, i), head) {
+            for x in distinct(arcs(es, i), head).iter() {
                 for (j, &cy) in entry_cost.iter().enumerate().filter(|c| *c.1 != INF) {
-                    for y in distinct(arcs(et, j), tail) {
+                    for y in distinct(arcs(et, j), tail).iter() {
                         let d = query.distance(cch, metric, x, y);
                         route.queries += 1;
                         route.visited += query.visited;
@@ -571,16 +571,59 @@ fn max_points(pack: &Pack) -> usize {
         .unwrap_or(0);
     let moved = pack.copies.iter().map(|c| {
         let c = c.as_ref().map_or(&[][..], |c| c.moved.as_chunks::<3>().0);
-        c.iter().map(|x| of_edge(x[0] / 2)).sum::<usize>()
+        c.iter()
+            .fold(0usize, |acc, x| acc.saturating_add(of_edge(x[0] / 2)))
     });
-    pack.point_count() + moved.max().unwrap_or(0) + 2 * longest + 4
+    pack.point_count()
+        .saturating_add(moved.max().unwrap_or(0))
+        .saturating_add(longest.saturating_mul(2))
+        .saturating_add(4)
 }
 
-/// The ends `of` some arcs, each once.
-fn distinct(arcs: &[u32], of: impl Fn(u32) -> u32 + Copy) -> impl Iterator<Item = u32> {
-    let new = move |i: usize, x: u32| arcs[..i].iter().all(|&b| of(b) != x);
-    let ends = arcs.iter().enumerate().map(move |(i, &a)| (i, of(a)));
-    ends.filter(move |&(i, x)| new(i, x)).map(|(_, x)| x)
+/// Stack-backed deduplicated endpoints of `arcs` under `of`, avoiding heap
+/// allocation during routing queries while evaluating `of` once per arc.
+struct Distinct {
+    buf: [u32; 16],
+    len: usize,
+    extra: Vec<u32>,
+}
+
+impl Distinct {
+    fn contains(&self, x: u32) -> bool {
+        self.buf[..self.len].contains(&x) || self.extra.contains(&x)
+    }
+
+    fn push(&mut self, x: u32) {
+        if self.len < self.buf.len() {
+            self.buf[self.len] = x;
+            self.len += 1;
+        } else {
+            self.extra.push(x);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.buf[..self.len]
+            .iter()
+            .chain(self.extra.iter())
+            .copied()
+    }
+}
+
+/// The ends `of` some arcs, each once (evaluating `of` once per arc).
+fn distinct(arcs: &[u32], of: impl Fn(u32) -> u32 + Copy) -> Distinct {
+    let mut out = Distinct {
+        buf: [0; 16],
+        len: 0,
+        extra: Vec::new(),
+    };
+    for &a in arcs {
+        let x = of(a);
+        if !out.contains(x) {
+            out.push(x);
+        }
+    }
+    out
 }
 
 /// Whether arc `a` is a self-loop at a vertex of the topology (in it, but

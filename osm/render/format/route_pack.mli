@@ -172,7 +172,7 @@ type cells_manifest = {
   c_pieces : int;
   c_cells : int;
   c_edges : int;
-  c_points : int;
+  c_points : float;
   c_max_edge_points : int;
   c_chunks_bytes : float;
   c_chunk_parts : float array;

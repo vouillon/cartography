@@ -510,7 +510,7 @@ let is_one_way (car : speeds) =
 let is_wide s car =
   let lanes =
     match slot s s_lanes with
-    | Some ("1" | "2") | None -> 2
+    | Some ("0" | "1" | "2") | None -> 2
     | Some "3" -> 3
     | Some v when digits v -> 4
     | Some _ -> 2

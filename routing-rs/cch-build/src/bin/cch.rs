@@ -294,10 +294,21 @@ fn build_with_partition(
     })
 }
 
-/// Writes `u32`s, little-endian.
+/// Writes `u32`s, little-endian, streamed without allocating a full byte copy.
 fn write_u32s(path: &str, values: &[u32]) {
-    let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
-    std::fs::write(path, bytes).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+    use std::io::Write;
+    let res = std::fs::File::create(path).and_then(|f| {
+        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+        for chunk in values.chunks(16 * 1024) {
+            let mut buf = [0u8; 64 * 1024];
+            for (i, &x) in chunk.iter().enumerate() {
+                buf[4 * i..4 * i + 4].copy_from_slice(&x.to_le_bytes());
+            }
+            w.write_all(&buf[..4 * chunk.len()])?;
+        }
+        w.flush()
+    });
+    res.unwrap_or_else(|e| die(&format!("{path}: {e}")));
 }
 
 fn cmd_build(graph_path: &str, out: &str, o: &[(String, String)]) {
@@ -319,7 +330,11 @@ fn cmd_build(graph_path: &str, out: &str, o: &[(String, String)]) {
     let restrictions = text(o, "restrictions").map(|f| {
         let need =
             |k: &str| text(o, k).unwrap_or_else(|| die(&format!("--restrictions needs --{k}")));
-        let r = cch_build::turns::read_restrictions(&cch_build::cch::flat::u32_view(&map(f)));
+        let r_bytes = map(f);
+        if r_bytes.len() % 4 != 0 {
+            die(&format!("{f}: truncated restrictions file"));
+        }
+        let r = cch_build::turns::read_restrictions(&cch_build::cch::flat::u32_view(&r_bytes));
         let arc_edge = map(need("arc-edge"));
         if arc_edge.len() != 4 * g.edge_count() {
             die(&format!("{}: not one edge per arc", need("arc-edge")));
@@ -500,16 +515,22 @@ fn read_index(prefix: &str, mf: &cch_build::cch::cells::Manifest) -> Vec<u8> {
 
 /// The ranks of a topology with copies of vertices ([`cch::copies`]) against those
 /// without, which partitions have: a copy comes just before its vertex.
-struct Lift {
-    /// Rank with copies → vertices before.
-    before: Vec<u32>,
-    /// Rank without → that with, and the count.
-    at: Vec<u32>,
+enum Lift {
+    /// Group has no copies: identity mapping (0 bytes).
+    Identity { n: u32 },
+    /// Group has copies: `before[r]` = vertices before rank `r`; `at[k]` = rank of
+    /// vertex `k` (and total count at the end).
+    Mapped { before: Vec<u32>, at: Vec<u32> },
 }
 
 impl Lift {
     fn new(pack: &cch_build::cch::pack::Pack, g: usize) -> Lift {
         let copies = pack.copies[g].as_ref().map_or(0, |c| c.copy_of.len());
+        if copies == 0 {
+            return Lift::Identity {
+                n: pack.cchs[g].node_count() as u32,
+            };
+        }
         let base = pack.group_graph(g).node_count() - copies;
         let (mut before, mut at) = (vec![0], Vec::new());
         for (r, &x) in pack.cchs[g].order.iter().enumerate() {
@@ -519,17 +540,36 @@ impl Lift {
             before.push(at.len() as u32);
         }
         at.push(before.len() as u32 - 1);
-        Lift { before, at }
+        Lift::Mapped { before, at }
+    }
+
+    fn base_len(&self) -> usize {
+        match self {
+            Lift::Identity { n } => *n as usize,
+            Lift::Mapped { at, .. } => at.len() - 1,
+        }
+    }
+
+    fn before(&self, r: u32) -> u32 {
+        match self {
+            Lift::Identity { .. } => r,
+            Lift::Mapped { before, .. } => before[r as usize],
+        }
     }
 
     /// The range with copies of a range without.
     fn up(&self, (b, e): (u32, u32)) -> (u32, u32) {
-        let start = |r: u32| r.checked_sub(1).map_or(0, |r| self.at[r as usize] + 1);
-        (start(b), start(e))
+        match self {
+            Lift::Identity { .. } => (b, e),
+            Lift::Mapped { at, .. } => {
+                let start = |r: u32| r.checked_sub(1).map_or(0, |r| at[r as usize] + 1);
+                (start(b), start(e))
+            }
+        }
     }
 
     fn down(&self, (b, e): (u32, u32)) -> (u32, u32) {
-        (self.before[b as usize], self.before[e as usize])
+        (self.before(b), self.before(e))
     }
 }
 
@@ -564,11 +604,11 @@ fn group_partitions(pack: &cch_build::cch::pack::Pack, o: &[(String, String)]) -
             .unwrap_or_else(|| die(&format!("no --partition for the group {name}")));
         let lift = Lift::new(pack, g);
         let same = |of: &[u32], with: &[u32]| {
-            let with = with.iter().map(|&r| lift.before[r as usize]);
+            let with = with.iter().map(|&r| lift.before(r));
             of.iter().copied().eq(with)
         };
         let (t, c) = (&p.tree, &cch.tree);
-        if p.nodes.len() != lift.at.len() - 1
+        if p.nodes.len() != lift.base_len()
             || t.parent != c.parent
             || !same(&t.begin, &c.begin)
             || !same(&t.own_begin, &c.own_begin)
@@ -751,7 +791,13 @@ fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
     };
     let time_metric: Vec<u32> = (0..groups.len())
         .map(|k| match old_time.get(k) {
-            Some(&t) if k < profiles.len() => t,
+            Some(&t)
+                if k < profiles.len()
+                    && (t as usize) < groups.len()
+                    && groups[t as usize] == groups[k] =>
+            {
+                t
+            }
             _ => k as u32,
         })
         .collect();
@@ -827,6 +873,11 @@ fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
             c.u64s("snap_seg", None).unwrap().into_owned(),
         )
     };
+    let kept_restrictions: &[u32] = if copies.iter().any(Option::is_some) {
+        &words
+    } else {
+        &[]
+    };
     let parts = Parts {
         frame: fr,
         profiles: &profiles,
@@ -835,7 +886,7 @@ fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
         time_metric: &time_metric,
         cchs: &cch_refs,
         copies: &copies,
-        restrictions: &words,
+        restrictions: kept_restrictions,
         arc_edge: &arc_edge,
         shape_first: &shape_first,
         shape_xy: &shape_xy,

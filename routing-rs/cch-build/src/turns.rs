@@ -37,10 +37,68 @@
 use cch::copies::Copies;
 use cch::{Graph, INF};
 use std::borrow::Cow;
+
+/// Bit 31 is reserved for `How` edge tags in CCH customization.
+const EDGE: u32 = 1u32 << 31;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Fast non-cryptographic multiplicative hasher for integer / tuple keys in
+/// inner Dijkstra and automaton loops (3-5x faster than SipHash).
+#[derive(Clone, Default)]
+struct FxBuildHasher;
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<K> = HashSet<K, FxBuildHasher>;
+
+#[inline]
+fn bit_get(bits: &[u64], i: usize) -> bool {
+    (bits[i >> 6] >> (i & 63)) & 1 != 0
+}
+
+#[inline]
+fn bit_set(bits: &mut [u64], i: usize) {
+    bits[i >> 6] |= 1u64 << (i & 63);
+}
 
 /// How long a detour may be, in the unit of the weights (deciseconds: 5
 /// minutes), for its U-turns to be forbidden. A longer one is no longer an
@@ -123,17 +181,29 @@ impl Net<'_> {
 type Forbidden = BTreeMap<Vec<u32>, bool>;
 
 fn forbidden(net: &Net, restrictions: &[Restriction]) -> Result<Forbidden, String> {
-    let wanted: HashSet<u32> = restrictions
+    if restrictions.is_empty() {
+        return Ok(Forbidden::new());
+    }
+    let max_d = restrictions
         .iter()
         .flat_map(|r| &r.edges)
         .copied()
-        .collect();
-    let mut arc = HashMap::new();
-    for (a, d) in net.arc_edge.iter().enumerate() {
-        if wanted.contains(d) && net.open(a as u32) {
-            arc.insert(*d, a as u32);
+        .max()
+        .unwrap_or(0) as usize;
+    let mut wanted = vec![0u64; (max_d + 1).div_ceil(64)];
+    for r in restrictions {
+        for &d in &r.edges {
+            bit_set(&mut wanted, d as usize);
         }
     }
+    let mut arc: FxHashMap<u32, u32> = FxHashMap::default();
+    for (a, &d) in net.arc_edge.iter().enumerate() {
+        let du = d as usize;
+        if du <= max_d && bit_get(&wanted, du) && net.open(a as u32) {
+            arc.insert(d, a as u32);
+        }
+    }
+    drop(wanted);
     let mut out = Forbidden::new();
     // The exits allowed after the same edges.
     let mut only: BTreeMap<Vec<u32>, Vec<u32>> = BTreeMap::new();
@@ -162,12 +232,19 @@ fn forbidden(net: &Net, restrictions: &[Restriction]) -> Result<Forbidden, Strin
 
 /// The U-turns to forbid (the arc before each), see the module.
 fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize) -> BTreeSet<u32> {
-    let turns: HashSet<(u32, u32)> = sequences
-        .keys()
-        .filter(|p| p.len() == 2)
-        .map(|p| (p[0], p[1]))
-        .collect();
-    let allowed = |a: u32, b: u32| !turns.contains(&(a, b));
+    if sequences.is_empty() {
+        return BTreeSet::new();
+    }
+    let m = net.g.edge_count();
+    let mut has_turn = vec![0u64; m.div_ceil(64)];
+    let mut turns: FxHashSet<(u32, u32)> = FxHashSet::default();
+    for p in sequences.keys() {
+        if p.len() == 2 {
+            bit_set(&mut has_turn, p[0] as usize);
+            turns.insert((p[0], p[1]));
+        }
+    }
+    let allowed = |a: u32, b: u32| !bit_get(&has_turn, a as usize) || !turns.contains(&(a, b));
     // There is no way on from `a` but back.
     let dead_end = |a: u32| {
         net.out(net.head(a))
@@ -180,11 +257,13 @@ fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize)
         // A state of the search: an arc, and how much of the sequence was just
         // followed. Its cost and the state before.
         type State = (u32, u32);
-        let mut seen: HashMap<State, (u32, State)> = HashMap::new();
-        let mut heap = BinaryHeap::new();
+        let mut seen: FxHashMap<State, (u32, State)> = FxHashMap::default();
+        let mut heap: BinaryHeap<Reverse<(u32, State)>> = BinaryHeap::new();
+        let mut mine: Vec<u32> = Vec::new();
+        let mut local_all: BTreeSet<u32> = BTreeSet::new();
         while let Some(sequence) = sequences.get(next.fetch_add(1, Ordering::Relaxed)) {
             let (last, start) = (sequence[sequence.len() - 1], (sequence[0], 1));
-            let mut mine: BTreeSet<u32> = BTreeSet::new();
+            mine.clear();
             // Until the shortest detour has no U-turn to forbid.
             loop {
                 seen.clear();
@@ -196,9 +275,6 @@ fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize)
                     if seen[&state].0 < x {
                         continue;
                     }
-                    if x > limit {
-                        break;
-                    }
                     let (a, done) = state;
                     if a == last && state != start {
                         end = Some(state);
@@ -209,14 +285,17 @@ fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize)
                         if !allowed(a, b) || ends || (net.back(a, b) && mine.contains(&a)) {
                             continue;
                         }
+                        // What the detour costs until the last edge.
+                        let cost = if b == last { 0 } else { net.w[b as usize] };
+                        let y = x.saturating_add(cost);
+                        if y > limit {
+                            continue;
+                        }
                         let to = if done > 0 && b == sequence[done as usize] {
                             (b, done + 1)
                         } else {
                             (b, u32::from(b == sequence[0]))
                         };
-                        // What the detour costs until the last edge.
-                        let cost = if b == last { 0 } else { net.w[b as usize] };
-                        let y = x.saturating_add(cost);
                         if seen.get(&to).is_none_or(|s| y < s.0) {
                             seen.insert(to, (y, state));
                             heap.push(Reverse((y, to)));
@@ -227,8 +306,8 @@ fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize)
                 let before = mine.len();
                 while at != start {
                     let from = seen[&at].1;
-                    if net.back(from.0, at.0) && !dead_end(from.0) {
-                        mine.insert(from.0);
+                    if net.back(from.0, at.0) && !dead_end(from.0) && !mine.contains(&from.0) {
+                        mine.push(from.0);
                     }
                     at = from;
                 }
@@ -236,7 +315,10 @@ fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize)
                     break;
                 }
             }
-            all.lock().unwrap().extend(mine);
+            local_all.extend(mine.iter().copied());
+        }
+        if !local_all.is_empty() {
+            all.lock().unwrap().extend(local_all);
         }
     };
     if threads <= 1 {
@@ -294,30 +376,45 @@ impl Turned {
 /// pack does not snap to them ([`cch::pack::Pack::edge_mask`]).
 pub fn closed_off(g: &Graph, arc_edge: &[u32], w: &[u32], copies: &Copies) -> usize {
     use cch::pack::largest_scc;
-    let mut joined: HashSet<u32> = HashSet::new();
-    let main = largest_scc(&copies.graph.first_out, &copies.graph.head, |_| true);
-    for u in 0..copies.graph.node_count() as u32 {
-        for a in copies.graph.out_edges(u) {
-            if main[u as usize] && main[copies.graph.head[a] as usize] {
-                joined.insert(arc_edge[copies.base_arc[a] as usize] / 2);
+    let edges = arc_edge.iter().max().map_or(0, |&d| d as usize / 2 + 1);
+    let mut joined = vec![0u64; edges.div_ceil(64)];
+    {
+        let main = largest_scc(&copies.graph.first_out, &copies.graph.head, |_| true);
+        for u in 0..copies.graph.node_count() as u32 {
+            if !main[u as usize] {
+                continue;
+            }
+            for a in copies.graph.out_edges(u) {
+                if main[copies.graph.head[a] as usize] {
+                    bit_set(
+                        &mut joined,
+                        (arc_edge[copies.base_arc[a] as usize] / 2) as usize,
+                    );
+                }
             }
         }
     }
     let main = largest_scc(&g.first_out, &g.head, |a| w[a] != INF);
-    let mut closed: HashSet<u32> = HashSet::new();
+    let mut closed = vec![0u64; edges.div_ceil(64)];
+    let mut count = 0usize;
     for u in (0..g.node_count() as u32).filter(|&u| main[u as usize]) {
         for a in g.out_edges(u) {
-            let e = arc_edge[a] / 2;
-            if w[a] != INF && main[g.head[a] as usize] && !joined.contains(&e) {
-                closed.insert(e);
+            let e = (arc_edge[a] / 2) as usize;
+            if w[a] != INF
+                && main[g.head[a] as usize]
+                && !bit_get(&joined, e)
+                && !bit_get(&closed, e)
+            {
+                bit_set(&mut closed, e);
+                count += 1;
             }
         }
     }
-    closed.len()
+    count
 }
 
-/// A node of the automaton: a vertex or a state.
-type Node = usize;
+/// A node of the automaton: a vertex (`< n`) or a state (`>= n`).
+type Node = u32;
 
 /// The copies of the vertices of `g` that make the arcs open under the weights
 /// `w` obey `restrictions`; `arc_edge` is the `2 e + r` of each arc, `limit`
@@ -330,6 +427,9 @@ pub fn copies(
     limit: u32,
     threads: usize,
 ) -> Result<Turned, String> {
+    if restrictions.is_empty() {
+        return Ok(Turned::default());
+    }
     let net = Net { g, arc_edge, w };
     let n = g.node_count();
     let mut sequences = forbidden(&net, restrictions)?;
@@ -343,104 +443,287 @@ pub fn copies(
 
     // The states: the beginnings of the sequences, in lexicographic order.
     let mut states: Vec<&[u32]> = Vec::new();
-    let mut state_of: HashMap<&[u32], Node> = HashMap::new();
+    let mut state_of: FxHashMap<&[u32], Node> = FxHashMap::default();
     for s in sequences.keys() {
         for len in 1..s.len() {
-            state_of.entry(&s[..len]).or_insert_with(|| {
+            if !state_of.contains_key(&s[..len]) {
+                let id = n + states.len();
+                if id >= EDGE as usize {
+                    return Err("turn restrictions: too many automaton states".into());
+                }
                 states.push(&s[..len]);
-                n + states.len() - 1
-            });
+                state_of.insert(&s[..len], id as Node);
+            }
         }
     }
+    let n_u32 = n as u32;
     // The node reached by an arc after a path.
     let reached = |path: &[u32]| -> Node {
         let ends = (0..path.len()).find_map(|i| state_of.get(&path[i..]).copied());
-        ends.unwrap_or_else(|| net.head(path[path.len() - 1]) as Node)
+        ends.unwrap_or_else(|| net.head(path[path.len() - 1]))
     };
-    let last = |s: Node| *states[s - n].last().expect("not empty");
-    let vertex = |x: Node| if x < n { x as u32 } else { net.head(last(x)) };
-    // The arcs that leave a node, and the nodes they reach.
-    let leaving = |x: Node| -> Vec<(u32, Node)> {
-        let (v, before) = (vertex(x), if x < n { &[][..] } else { states[x - n] });
-        let mut path = before.to_vec();
-        path.push(0);
-        let end = before.len();
-        let mut go = |b: u32, back: bool| {
-            path[end] = b;
-            let bad = |by_relation: bool| {
-                (0..end).any(|j| {
-                    sequences
-                        .get(&path[j..])
-                        .is_some_and(|&r| r || !by_relation)
-                })
-            };
-            (!bad(back)).then(|| (b, reached(&path)))
-        };
-        let mut out: Vec<(u32, Node)> = net.out(v).filter_map(|b| go(b, false)).collect();
-        if out.is_empty() && x >= n {
-            let back = net.out(v).find(|&b| net.back(last(x), b));
-            out.extend(back.and_then(|b| go(b, true)));
-        }
-        out
-    };
+    let last = |s: Node| *states[(s - n_u32) as usize].last().expect("not empty");
+    let vertex = |x: Node| if x < n_u32 { x } else { net.head(last(x)) };
 
     // The nodes at the vertices with a state: these vertices then the states.
-    let touched: Vec<u32> = (0..states.len()).map(|i| vertex(n + i)).collect();
-    let touched: Vec<u32> = BTreeSet::from_iter(touched).into_iter().collect();
-    let nodes: Vec<Node> = touched.iter().map(|&v| v as Node).collect();
-    let nodes: Vec<Node> = nodes.into_iter().chain(n..n + states.len()).collect();
-    let mut out: Vec<Vec<(u32, Node)>> = nodes.iter().map(|&x| leaving(x)).collect();
-    let place: HashMap<Node, usize> = nodes.iter().enumerate().map(|(i, &x)| (x, i)).collect();
-    // Merge the nodes of a vertex with the same arcs to the same nodes, into the
-    // first.
+    let mut is_touched = vec![0u64; n.div_ceil(64)];
+    let mut touched: Vec<u32> = Vec::new();
+    for i in 0..states.len() {
+        let v = vertex(n_u32 + i as u32);
+        if !bit_get(&is_touched, v as usize) {
+            bit_set(&mut is_touched, v as usize);
+            touched.push(v);
+        }
+    }
+    touched.sort_unstable();
+    let nt = touched.len();
+    let total_nodes = nt + states.len();
+    let mut nodes: Vec<Node> = Vec::with_capacity(total_nodes);
+    nodes.extend_from_slice(&touched);
+    nodes.extend((0..states.len()).map(|i| n_u32 + i as u32));
+
+    let mut v_to_idx: FxHashMap<u32, usize> =
+        FxHashMap::with_capacity_and_hasher(nt, FxBuildHasher);
+    for (i, &v) in touched.iter().enumerate() {
+        v_to_idx.insert(v, i);
+    }
+    let place_of = |x: Node| -> Option<usize> {
+        if x >= n_u32 {
+            Some(nt + (x - n_u32) as usize)
+        } else if bit_get(&is_touched, x as usize) {
+            v_to_idx.get(&x).copied()
+        } else {
+            None
+        }
+    };
+
+    // Flat CSR `out_first` / `out_arcs` (eliminates tens of millions of heap Vecs).
+    let mut out_first: Vec<u32> = Vec::with_capacity(total_nodes + 1);
+    let mut out_arcs: Vec<(u32, Node)> = Vec::new();
+    let mut path_buf: Vec<u32> = Vec::new();
+    out_first.push(0);
+    for &x in &nodes {
+        let (v, before) = (
+            vertex(x),
+            if x < n_u32 {
+                &[][..]
+            } else {
+                states[(x - n_u32) as usize]
+            },
+        );
+        path_buf.clear();
+        path_buf.extend_from_slice(before);
+        path_buf.push(0);
+        let end = before.len();
+        let start_len = out_arcs.len();
+        for b in net.out(v) {
+            path_buf[end] = b;
+            let bad = (0..end).any(|j| sequences.get(&path_buf[j..]).is_some());
+            if !bad {
+                out_arcs.push((b, reached(&path_buf)));
+            }
+        }
+        if out_arcs.len() == start_len && x >= n_u32 {
+            if let Some(b) = net.out(v).find(|&b| net.back(last(x), b)) {
+                path_buf[end] = b;
+                let bad = (0..end).any(|j| sequences.get(&path_buf[j..]).is_some_and(|&r| r));
+                if !bad {
+                    out_arcs.push((b, reached(&path_buf)));
+                }
+            }
+        }
+        out_first.push(out_arcs.len() as u32);
+    }
+    drop(path_buf);
+
+    // Group node indices by vertex (in ascending node order) so minimization
+    // compares only states sharing a vertex — zero global HashMap, parallelizable.
+    let mut v_counts = vec![0u32; nt];
+    for &x in &nodes {
+        v_counts[v_to_idx[&vertex(x)]] += 1;
+    }
+    let mut v_nodes_first = vec![0u32; nt + 1];
+    for vi in 0..nt {
+        v_nodes_first[vi + 1] = v_nodes_first[vi] + v_counts[vi];
+    }
+    let mut v_nodes = vec![0u32; total_nodes];
+    let mut v_cur = v_nodes_first[..nt].to_vec();
+    for (i, &x) in nodes.iter().enumerate() {
+        let vi = v_to_idx[&vertex(x)];
+        v_nodes[v_cur[vi] as usize] = i as u32;
+        v_cur[vi] += 1;
+    }
+    drop((v_counts, v_cur));
+
+    // Merge the nodes of a vertex with the same arcs to the same nodes, into the first.
     let mut same: Vec<Node> = nodes.clone();
-    let merged = |same: &[Node], x: Node| place.get(&x).map_or(x, |&i| same[i]);
+    let merged = |same: &[Node], x: Node| place_of(x).map_or(x, |i| same[i]);
+    let round_atomic: Vec<std::sync::atomic::AtomicU32> = (0..total_nodes)
+        .map(|_| std::sync::atomic::AtomicU32::new(0))
+        .collect();
     loop {
-        // From those of the last round only: nodes merged once then stay so.
-        let mut first: HashMap<(u32, Vec<(u32, Node)>), Node> = HashMap::new();
-        let round = nodes.iter().zip(&out).map(|(&x, o)| {
-            let to = o.iter().map(|&(a, y)| (a, merged(&same, y))).collect();
-            *first.entry((vertex(x), to)).or_insert(x)
-        });
-        let round: Vec<Node> = round.collect();
-        if round == same {
+        let next_v = AtomicUsize::new(0);
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        let run_worker = || {
+            let mut cur: Vec<(u32, Node)> = Vec::new();
+            let mut reps: Vec<(Node, usize, usize)> = Vec::new();
+            let mut rep_arcs: Vec<(u32, Node)> = Vec::new();
+            loop {
+                let lo_v = next_v.fetch_add(256, Ordering::Relaxed);
+                if lo_v >= nt {
+                    break;
+                }
+                let hi_v = (lo_v + 256).min(nt);
+                for vi in lo_v..hi_v {
+                    let g_lo = v_nodes_first[vi] as usize;
+                    let g_hi = v_nodes_first[vi + 1] as usize;
+                    reps.clear();
+                    rep_arcs.clear();
+                    for &idx_u32 in &v_nodes[g_lo..g_hi] {
+                        let i = idx_u32 as usize;
+                        let x = nodes[i];
+                        let a_lo = out_first[i] as usize;
+                        let a_hi = out_first[i + 1] as usize;
+                        cur.clear();
+                        cur.extend(
+                            out_arcs[a_lo..a_hi]
+                                .iter()
+                                .map(|&(a, y)| (a, merged(&same, y))),
+                        );
+                        let rep = reps
+                            .iter()
+                            .find(|&&(_, rlo, rhi)| rep_arcs[rlo..rhi] == cur[..])
+                            .map(|&(rx, _, _)| rx);
+                        let chosen = match rep {
+                            Some(rx) => rx,
+                            None => {
+                                let rlo = rep_arcs.len();
+                                rep_arcs.extend_from_slice(&cur);
+                                reps.push((x, rlo, rep_arcs.len()));
+                                x
+                            }
+                        };
+                        if chosen != same[i] {
+                            changed.store(true, Ordering::Relaxed);
+                        }
+                        round_atomic[i].store(chosen, Ordering::Relaxed);
+                    }
+                }
+            }
+        };
+        if threads <= 1 || nt < 1024 {
+            run_worker();
+        } else {
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(run_worker);
+                }
+            });
+        }
+        if !changed.load(Ordering::Relaxed) {
             break;
         }
-        same = round;
-    }
-    for o in &mut out {
-        for (_, y) in o {
-            *y = merged(&same, *y);
+        for i in 0..total_nodes {
+            same[i] = round_atomic[i].load(Ordering::Relaxed);
         }
+    }
+    drop(round_atomic);
+    for (_, y) in &mut out_arcs {
+        *y = merged(&same, *y);
     }
     let mut alive: Vec<bool> = nodes.iter().zip(&same).map(|(x, y)| x == y).collect();
-    // The arcs from the other vertices to these.
-    let is_touched = |v: u32| touched.binary_search(&v).is_ok();
-    let mut entering: Vec<(u32, u32, Node)> = Vec::new();
-    for u in (0..n as u32).filter(|&u| !is_touched(u)) {
-        for a in net.out(u).filter(|&a| is_touched(net.head(a))) {
-            entering.push((u, a, merged(&same, reached(&[a]))));
+
+    // The arcs from the other vertices to these (parallel scan with O(1) bitset test).
+    let entering: Vec<(u32, u32, Node)> = if threads <= 1 || n < 65_536 {
+        let mut ent = Vec::new();
+        for u in 0..n_u32 {
+            if bit_get(&is_touched, u as usize) {
+                continue;
+            }
+            for a in net.out(u) {
+                if bit_get(&is_touched, net.head(a) as usize) {
+                    ent.push((u, a, merged(&same, reached(&[a]))));
+                }
+            }
+        }
+        ent
+    } else {
+        let chunk = n.div_ceil(threads * 4).max(4096);
+        let ranges: Vec<(usize, usize)> = (0..n)
+            .step_by(chunk)
+            .map(|lo| (lo, (lo + chunk).min(n)))
+            .collect();
+        let next_c = AtomicUsize::new(0);
+        let parts: Vec<Mutex<Vec<(u32, u32, Node)>>> =
+            (0..ranges.len()).map(|_| Mutex::new(Vec::new())).collect();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while let Some((ci, &(lo, hi))) = {
+                        let ci = next_c.fetch_add(1, Ordering::Relaxed);
+                        ranges.get(ci).map(|r| (ci, r))
+                    } {
+                        let mut local = Vec::new();
+                        for u in lo as u32..hi as u32 {
+                            if bit_get(&is_touched, u as usize) {
+                                continue;
+                            }
+                            for a in net.out(u) {
+                                if bit_get(&is_touched, net.head(a) as usize) {
+                                    local.push((u, a, merged(&same, reached(&[a]))));
+                                }
+                            }
+                        }
+                        *parts[ci].lock().unwrap() = local;
+                    }
+                });
+            }
+        });
+        let total_ent: usize = parts.iter().map(|p| p.lock().unwrap().len()).sum();
+        let mut ent = Vec::with_capacity(total_ent);
+        for p in parts {
+            ent.extend(p.into_inner().unwrap());
+        }
+        ent
+    };
+
+    // Done with sequence/state maps: drop them early to free memory before pruning.
+    drop((state_of, states, same));
+    drop(sequences);
+
+    // How many arcs reach each node in `nodes` (dense Vec instead of HashMap).
+    let mut arriving = vec![0u32; total_nodes];
+    for &(_, _, y) in &entering {
+        if let Some(yi) = place_of(y) {
+            arriving[yi] += 1;
         }
     }
-    // How many arcs reach each node.
-    let mut arriving: HashMap<Node, usize> = HashMap::new();
-    let leaving = out.iter().zip(&alive).filter(|x| *x.1);
-    let leaving = leaving.flat_map(|(o, _)| o.iter().map(|x| x.1));
-    for y in entering.iter().map(|x| x.2).chain(leaving) {
-        *arriving.entry(y).or_default() += 1;
+    for i in 0..total_nodes {
+        if !alive[i] {
+            continue;
+        }
+        let a_lo = out_first[i] as usize;
+        let a_hi = out_first[i + 1] as usize;
+        for &(_, y) in &out_arcs[a_lo..a_hi] {
+            if let Some(yi) = place_of(y) {
+                arriving[yi] += 1;
+            }
+        }
     }
-    let unreached =
-        |arriving: &HashMap<Node, usize>, x: Node| arriving.get(&x).is_none_or(|&k| k == 0);
-    let remove = |arriving: &mut HashMap<Node, usize>, i: usize| {
-        for (_, y) in &out[i] {
-            *arriving.get_mut(y).expect("counted") -= 1;
+    let remove = |arriving: &mut [u32], i: usize| {
+        let a_lo = out_first[i] as usize;
+        let a_hi = out_first[i + 1] as usize;
+        for &(_, y) in &out_arcs[a_lo..a_hi] {
+            if let Some(yi) = place_of(y) {
+                arriving[yi] -= 1;
+            }
         }
     };
     // The copies that nothing reaches go.
     loop {
         let mut changed = false;
-        for i in touched.len()..nodes.len() {
-            if alive[i] && unreached(&arriving, nodes[i]) {
+        for i in nt..total_nodes {
+            if alive[i] && arriving[i] == 0 {
                 remove(&mut arriving, i);
                 alive[i] = false;
                 changed = true;
@@ -450,66 +733,93 @@ pub fn copies(
             break;
         }
     }
-    // The copies left of each vertex: the one with the most arcs first.
-    let mut copies_of: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for i in (touched.len()..nodes.len()).filter(|&i| alive[i]) {
-        copies_of.entry(vertex(nodes[i])).or_default().push(i);
-    }
-    // So do the vertices that nothing reaches, if their arcs exist elsewhere.
-    let mut offered: HashMap<(u32, Node), usize> = HashMap::new();
-    for (o, _) in out.iter().zip(&alive).filter(|x| *x.1) {
-        for x in o {
-            *offered.entry(*x).or_default() += 1;
-        }
-    }
+    // So do the vertices that nothing reaches, if they have at least one alive copy
+    // and every outgoing `(arc, target)` is already offered by another alive node of
+    // that same vertex (no global `offered` HashMap needed because an arc only leaves
+    // nodes of its own tail vertex).
     loop {
         let mut changed = false;
-        for (i, v) in touched.iter().enumerate() {
-            if !alive[i] || !unreached(&arriving, nodes[i]) || !copies_of.contains_key(v) {
+        for vi in 0..nt {
+            if !alive[vi] || arriving[vi] != 0 {
                 continue;
             }
-            if out[i].iter().any(|x| offered[x] < 2) {
+            let g_lo = v_nodes_first[vi] as usize;
+            let g_hi = v_nodes_first[vi + 1] as usize;
+            // `v_nodes[g_lo]` is `vi` itself; `v_nodes[g_lo + 1..g_hi]` are its copies.
+            let copies_slice = &v_nodes[g_lo + 1..g_hi];
+            if !copies_slice.iter().any(|&ci| alive[ci as usize]) {
                 continue;
             }
-            for x in &out[i] {
-                *offered.get_mut(x).expect("counted") -= 1;
+            let a_lo = out_first[vi] as usize;
+            let a_hi = out_first[vi + 1] as usize;
+            let all_covered = out_arcs[a_lo..a_hi].iter().all(|pair| {
+                copies_slice.iter().any(|&ci| {
+                    let c = ci as usize;
+                    alive[c]
+                        && out_arcs[out_first[c] as usize..out_first[c + 1] as usize].contains(pair)
+                })
+            });
+            if !all_covered {
+                continue;
             }
-            remove(&mut arriving, i);
-            alive[i] = false;
+            remove(&mut arriving, vi);
+            alive[vi] = false;
             changed = true;
         }
         if !changed {
             break;
         }
     }
-    // Numbers: a copy takes that of a vertex left out.
-    let mut number: HashMap<Node, u32> = HashMap::new();
+    drop(arriving);
+
+    // Numbers: dense array over `0..total_nodes`; a copy takes that of a vertex left out.
+    let mut node_num = vec![0u32; total_nodes];
     let mut copy_of: Vec<u32> = Vec::new();
-    for (i, &v) in touched.iter().enumerate() {
-        let mut free = !alive[i];
+    let mut copies_buf: Vec<usize> = Vec::new();
+    for vi in 0..nt {
+        let v = touched[vi];
+        let mut free = !alive[vi];
         if !free {
-            number.insert(nodes[i], v);
+            node_num[vi] = v;
         }
-        let mut copies = copies_of.remove(&v).unwrap_or_default();
-        copies.sort_by_key(|&j| (Reverse(out[j].len()), j));
-        for j in copies {
+        copies_buf.clear();
+        let g_lo = v_nodes_first[vi] as usize;
+        let g_hi = v_nodes_first[vi + 1] as usize;
+        for &ci in &v_nodes[g_lo + 1..g_hi] {
+            let c = ci as usize;
+            if alive[c] {
+                copies_buf.push(c);
+            }
+        }
+        copies_buf.sort_by_key(|&j| (Reverse(out_first[j + 1] - out_first[j]), j));
+        for &j in &copies_buf {
             if std::mem::take(&mut free) {
-                number.insert(nodes[j], v);
+                node_num[j] = v;
             } else {
-                number.insert(nodes[j], (n + copy_of.len()) as u32);
+                let id = n + copy_of.len();
+                if id >= EDGE as usize {
+                    return Err("turn restrictions: too many vertex copies".into());
+                }
+                node_num[j] = id as u32;
                 copy_of.push(v);
             }
         }
     }
-    let number = |x: Node| number.get(&x).copied().unwrap_or(x as u32);
+    let number = |x: Node| place_of(x).map_or(x, |i| node_num[i]);
     // The arcs, by directed edge; those left as they are are not listed.
     let mut moved: Vec<[u32; 3]> = Vec::new();
     for &(u, a, y) in &entering {
         moved.push([arc_edge[a as usize], u, number(y)]);
     }
-    for (i, o) in out.iter().enumerate().filter(|x| alive[x.0]) {
-        for &(a, y) in o {
-            moved.push([arc_edge[a as usize], number(nodes[i]), number(y)]);
+    for i in 0..total_nodes {
+        if !alive[i] {
+            continue;
+        }
+        let u = node_num[i];
+        let a_lo = out_first[i] as usize;
+        let a_hi = out_first[i + 1] as usize;
+        for &(a, y) in &out_arcs[a_lo..a_hi] {
+            moved.push([arc_edge[a as usize], u, number(y)]);
         }
     }
     moved.sort_unstable();

@@ -455,12 +455,11 @@ let write_snap_segments_streaming
                     (Int64.add (In_channel.pos ic) (Int64.of_int (8 * pts)));
                 e0 := e1_v
               done));
-      (* Phase B: sort each Hilbert partition independently and append u64 segs
-         to snap_seg_file. Recursively sub-partitions any skewed bucket whose
-         radix-sort working set (32 B/seg) exceeds [target_part_mem]. *)
-      let io_buf = Bytes.create 1_048_560 in
-      (* multiple of 12 and 8 *)
-      let rec sort_partition ~path ~m ~bits_left ~tag oc =
+      (* Phase B: sort each Hilbert partition independently and write u64 segs
+         to its disjoint byte range in snap_seg_file. Recursively sub-partitions
+         any skewed bucket whose radix-sort working set (32 B/seg) exceeds
+         [target_part_mem]. *)
+      let rec sort_partition ~io_buf ~path ~m ~bits_left ~tag oc =
         if m <= 0 then try Sys.remove path with Sys_error _ -> ()
         else if m * 32 <= target_part_mem || bits_left <= 0 then begin
           let keys = Engine_buffer.create Engine_buffer.int64 m in
@@ -573,18 +572,64 @@ let write_snap_segments_streaming
                       done));
               (try Sys.remove path with Sys_error _ -> ());
               for s = 0 to n_sub - 1 do
-                sort_partition ~path:(sub_path s) ~m:sub_counts.(s)
+                sort_partition ~io_buf ~path:(sub_path s) ~m:sub_counts.(s)
                   ~bits_left:sub_shift
                   ~tag:(Printf.sprintf "%s_%d" tag s)
                   oc
               done)
         end
       in
-      Out_channel.with_open_bin snap_seg_file (fun oc ->
-          for p = 0 to n_parts - 1 do
-            sort_partition ~path:(part_path p) ~m:part_counts.(p)
-              ~bits_left:shift ~tag:(string_of_int p) oc
-          done))
+      let part_off = Array.make n_parts 0 in
+      let off_acc = ref 0 in
+      for p = 0 to n_parts - 1 do
+        part_off.(p) <- !off_acc;
+        off_acc := !off_acc + (part_counts.(p) * 8)
+      done;
+      let max_conc =
+        if Engine_pool.Pool.parallel () then
+          max 1
+            (min
+               (Engine_pool.Pool.domains ())
+               (mem_limit / max 1 target_part_mem))
+        else 1
+      in
+      if max_conc > 1 && n_parts > 1 then begin
+        (* Pre-create the output file, then sort batches of up to [max_conc]
+           partitions in parallel, each writing its disjoint byte range. *)
+        Out_channel.with_open_bin snap_seg_file ignore;
+        let p0 = ref 0 in
+        while !p0 < n_parts do
+          let batch = min max_conc (n_parts - !p0) in
+          let base = !p0 in
+          Engine_pool.Pool.iter ~n:batch (fun j ->
+              let p = base + j in
+              let m = part_counts.(p) in
+              if m <= 0 then
+                try Sys.remove (part_path p) with Sys_error _ -> ()
+              else
+                let io_buf = Bytes.create 1_048_560 in
+                let oc =
+                  Out_channel.open_gen
+                    [ Open_wronly; Open_binary ]
+                    0o600 snap_seg_file
+                in
+                Fun.protect
+                  ~finally:(fun () -> Out_channel.close_noerr oc)
+                  (fun () ->
+                    Out_channel.seek oc (Int64.of_int part_off.(p));
+                    sort_partition ~io_buf ~path:(part_path p) ~m
+                      ~bits_left:shift ~tag:(string_of_int p) oc));
+          p0 := !p0 + batch
+        done
+      end
+      else begin
+        let io_buf = Bytes.create 1_048_560 in
+        Out_channel.with_open_bin snap_seg_file (fun oc ->
+            for p = 0 to n_parts - 1 do
+              sort_partition ~io_buf ~path:(part_path p) ~m:part_counts.(p)
+                ~bits_left:shift ~tag:(string_of_int p) oc
+            done)
+      end)
 
 (* The segments (point [k] to [k + 1] within an edge), in Hilbert order of their
    midpoints computed on the i32 0.1 m grid coordinates: stably radix-sorted
@@ -704,8 +749,9 @@ let snap_segments (first : (int64, int64_elt, c_layout) Array1.t)
    2.63 GB and bicycle,foot (44.4M open arcs) peaks at 5.03 GB (~115 B/open_arc).
    140 B/open_arc + 56 B/node + 64 MiB leaves ~1.4x headroom including partition
    reuse (--nodes + --previous). *)
-let estimate_group_bytes ~(gstats : Graph_file.stats) open_arcs =
-  (open_arcs * 140) + (gstats.nodes * 56) + (64 lsl 20)
+let estimate_group_bytes ~(gstats : Graph_file.stats) ~has_turns open_arcs =
+  let base = (open_arcs * 140) + (gstats.nodes * 56) + (64 lsl 20) in
+  if has_turns then base + (open_arcs * 40) + (gstats.nodes * 24) else base
 
 (* Distribute [total] worker threads across [ng] concurrent CCH builds, weighted
    quadratically by each group's open-arc count (matching FlowCutter's super-linear
@@ -752,72 +798,248 @@ type turns = { arc_edge : string; restrictions : string; copies : string }
 (* The vehicle of the restrictions: a group obeys them if it is alone in it. *)
 let restricted_profile = Profile.car.name
 
-(* By way and piece. *)
-module Edge_table = Hashtbl.Make (struct
-  type t = int * int
+(* Off-heap in-place heapsort of parallel (way: int64, piece: int32) key arrays. *)
+let sort_way_piece (ways : (int64, int64_elt, c_layout) Array1.t)
+    (pieces : (int32, int32_elt, c_layout) Array1.t) n =
+  let[@inline] cmp_ij i j =
+    let c =
+      Int64.compare (Array1.unsafe_get ways i) (Array1.unsafe_get ways j)
+    in
+    if c <> 0 then c
+    else Int32.compare (Array1.unsafe_get pieces i) (Array1.unsafe_get pieces j)
+  in
+  let[@inline] swap i j =
+    let tw = Array1.unsafe_get ways i in
+    Array1.unsafe_set ways i (Array1.unsafe_get ways j);
+    Array1.unsafe_set ways j tw;
+    let tp = Array1.unsafe_get pieces i in
+    Array1.unsafe_set pieces i (Array1.unsafe_get pieces j);
+    Array1.unsafe_set pieces j tp
+  in
+  let sift_down start stop =
+    let root = ref start in
+    let cont = ref true in
+    while !cont do
+      let child = (2 * !root) + 1 in
+      if child >= stop then cont := false
+      else begin
+        let best = ref !root in
+        if cmp_ij !best child < 0 then best := child;
+        if child + 1 < stop && cmp_ij !best (child + 1) < 0 then
+          best := child + 1;
+        if !best = !root then cont := false
+        else begin
+          swap !root !best;
+          root := !best
+        end
+      end
+    done
+  in
+  for start = (n / 2) - 1 downto 0 do
+    sift_down start n
+  done;
+  for stop = n - 1 downto 1 do
+    swap 0 stop;
+    sift_down 0 stop
+  done
 
-  let equal (a, b) (c, d) = Int.equal a c && Int.equal b d
-  let hash (a, b) = Int.hash ((a * 1021) + b)
-end)
+let find_way_piece (ways : (int64, int64_elt, c_layout) Array1.t)
+    (pieces : (int32, int32_elt, c_layout) Array1.t) n (w : int64) (p : int32) =
+  let lo = ref 0 and hi = ref (n - 1) and found = ref (-1) in
+  while !lo <= !hi && !found < 0 do
+    let mid = (!lo + !hi) lsr 1 in
+    let c = Int64.compare (Array1.unsafe_get ways mid) w in
+    let c =
+      if c <> 0 then c else Int32.compare (Array1.unsafe_get pieces mid) p
+    in
+    if c = 0 then found := mid
+    else if c < 0 then lo := mid + 1
+    else hi := mid - 1
+  done;
+  !found
 
 (* Writes the restrictions as [cch build --restrictions] reads them, the edges numbered as
-   in the pack. *)
+   in the pack. Two-pass streaming over [restrictions] + parallel chunk scan over [edges]
+   using a compact off-heap sorted [(way, piece)] lookup table (no full materialization of
+   restrictions in the OCaml heap, no unbounded Buffer.t). *)
 let write_restrictions ~edges ~(edge_rows : Graph_file.int32s) restrictions file
     =
   let open Engine in
   let module R = Route_tables.Restrictions in
-  let all = ref [] and number = Edge_table.create 1024 in
-  Q.scan restrictions
-  |> Q.iter_rows (fun r ->
-      let ways = Row.get r R.ways and pieces = Row.get r R.pieces in
-      let keys = List.combine ways pieces in
-      List.iter (fun key -> Edge_table.replace number key (-1)) keys;
-      all := (Row.get r R.only, keys, Row.get r R.reversed) :: !all);
-  let ne = Array1.dim edge_rows in
-  let edge_of_row row =
-    let lo = ref 0 and hi = ref ne in
-    while !lo < !hi do
-      let mid = (!lo + !hi) lsr 1 in
-      if Int32.to_int edge_rows.{mid} land 0xFFFF_FFFF < row then lo := mid + 1
-      else hi := mid
-    done;
-    if !lo < ne && Int32.to_int edge_rows.{!lo} land 0xFFFF_FFFF = row then !lo
-    else failwith "a turn restriction on an edge that is not in the pack"
+  let cap = ref 1024 and nk = ref 0 in
+  let k_way = ref (Engine_buffer.create Engine_buffer.int64 !cap) in
+  let k_piece = ref (Engine_buffer.create Engine_buffer.int32 !cap) in
+  let grow () =
+    let ncap = !cap * 2 in
+    let nw = Engine_buffer.create Engine_buffer.int64 ncap in
+    Array1.blit (Array1.sub !k_way 0 !nk) (Array1.sub nw 0 !nk);
+    ignore (Engine_buffer.try_destroy !k_way);
+    k_way := nw;
+    let np = Engine_buffer.create Engine_buffer.int32 ncap in
+    Array1.blit (Array1.sub !k_piece 0 !nk) (Array1.sub np 0 !nk);
+    ignore (Engine_buffer.try_destroy !k_piece);
+    k_piece := np;
+    cap := ncap
   in
-  let columns = [ col_pos edges "way"; col_pos edges "piece" ] in
-  let ints col =
-    Engine_core.(
-      Slice.Int.of_slice (Slice.of_column (Column.cast Type.Int col)))
-  in
-  if not (List.is_empty !all) then
-    for c = 0 to PT.chunk_count edges - 1 do
-      let cols = PT.read_chunk ~columns edges c in
-      let way = ints cols.(0) and piece = ints cols.(1) in
-      let row0 = PT.chunk_start edges c in
-      for i = 0 to PT.chunk_start edges (c + 1) - row0 - 1 do
-        let key = Engine_core.Slice.Int.(get way i, get piece i) in
-        if Edge_table.mem number key then
-          Edge_table.replace number key (edge_of_row (row0 + i))
-      done
-    done;
-  Out_channel.with_open_bin file (fun oc ->
-      let b = Buffer.create 65_536 in
-      let u32 v = Buffer.add_int32_le b (Int32.of_int v) in
-      List.iter
-        (fun (only, keys, reversed) ->
-          u32 (Bool.to_int only);
-          u32 (List.length keys);
+  Fun.protect
+    ~finally:(fun () ->
+      ignore (Engine_buffer.try_destroy !k_way);
+      ignore (Engine_buffer.try_destroy !k_piece))
+    (fun () ->
+      Q.scan restrictions
+      |> Q.iter_rows (fun r ->
+          let ways = Row.get r R.ways and pieces = Row.get r R.pieces in
           List.iter2
-            (fun key reversed ->
-              let e = Edge_table.find number key in
-              if e < 0 then
-                failwith
-                  "a turn restriction on an edge that is not there: extract \
-                   the routing graph again";
-              u32 ((2 * e) + reversed))
-            keys reversed)
-        (List.rev !all);
-      Buffer.output_buffer oc b)
+            (fun w p ->
+              if !nk = !cap then grow ();
+              let i = !nk in
+              Array1.unsafe_set !k_way i (Int64.of_int w);
+              Array1.unsafe_set !k_piece i (Int32.of_int p);
+              nk := i + 1)
+            ways pieces);
+      let total_k = !nk in
+      if total_k = 0 then Out_channel.with_open_bin file ignore
+      else begin
+        let ways_ba = !k_way and pieces_ba = !k_piece in
+        sort_way_piece ways_ba pieces_ba total_k;
+        let nu = ref 0 in
+        for i = 0 to total_k - 1 do
+          let w = Array1.unsafe_get ways_ba i
+          and p = Array1.unsafe_get pieces_ba i in
+          if
+            !nu = 0
+            || not
+                 (Int64.equal w (Array1.unsafe_get ways_ba (!nu - 1))
+                 && Int32.equal p (Array1.unsafe_get pieces_ba (!nu - 1)))
+          then begin
+            Array1.unsafe_set ways_ba !nu w;
+            Array1.unsafe_set pieces_ba !nu p;
+            incr nu
+          end
+        done;
+        let nu = !nu in
+        let k_edge = Engine_buffer.create Engine_buffer.int32 nu in
+        Array1.fill k_edge (-1l);
+        Fun.protect
+          ~finally:(fun () -> ignore (Engine_buffer.try_destroy k_edge))
+          (fun () ->
+            (* Compact way bloom filter to skip >95% of non-restricted edges in 1 probe. *)
+            let bloom_bits = if nu < 100_000 then 1 lsl 23 else 1 lsl 26 in
+            let bloom_mask = bloom_bits - 1 in
+            let bloom = Bytes.make (bloom_bits lsr 3) '\000' in
+            let[@inline] bloom_h w =
+              let x = w lxor (w lsr 31) in
+              let x = x * 0x2545f4914f6cdd1d in
+              x lxor (x lsr 29) land bloom_mask
+            in
+            for i = 0 to nu - 1 do
+              let h = bloom_h (Int64.to_int (Array1.unsafe_get ways_ba i)) in
+              let bi = h lsr 3 in
+              Bytes.unsafe_set bloom bi
+                (Char.unsafe_chr
+                   (Char.code (Bytes.unsafe_get bloom bi) lor (1 lsl (h land 7))))
+            done;
+            let ne = Array1.dim edge_rows in
+            let lower_bound row =
+              let lo = ref 0 and hi = ref ne in
+              while !lo < !hi do
+                let mid = (!lo + !hi) lsr 1 in
+                if
+                  Int32.to_int (Array1.unsafe_get edge_rows mid)
+                  land 0xFFFF_FFFF
+                  < row
+                then lo := mid + 1
+                else hi := mid
+              done;
+              !lo
+            in
+            let columns = [ col_pos edges "way"; col_pos edges "piece" ] in
+            let ints col =
+              Engine_core.(
+                Slice.Int.of_slice (Slice.of_column (Column.cast Type.Int col)))
+            in
+            let scan_chunk c =
+              let row0 = PT.chunk_start edges c
+              and row1 = PT.chunk_start edges (c + 1) in
+              let e_lo = lower_bound row0 and e_hi = lower_bound row1 in
+              if e_lo < e_hi then begin
+                let cols = PT.read_chunk ~columns edges c in
+                let way = ints cols.(0) and piece = ints cols.(1) in
+                for e = e_lo to e_hi - 1 do
+                  let row =
+                    Int32.to_int (Array1.unsafe_get edge_rows e)
+                    land 0xFFFF_FFFF
+                  in
+                  let i = row - row0 in
+                  let w = Engine_core.Slice.Int.get way i in
+                  let h = bloom_h w in
+                  if
+                    (Char.code (Bytes.unsafe_get bloom (h lsr 3)) lsr (h land 7))
+                    land 1
+                    <> 0
+                  then
+                    let p = Engine_core.Slice.Int.get piece i in
+                    let idx =
+                      find_way_piece ways_ba pieces_ba nu (Int64.of_int w)
+                        (Int32.of_int p)
+                    in
+                    if idx >= 0 then
+                      Array1.unsafe_set k_edge idx (Int32.of_int e)
+                done
+              end
+            in
+            let nc = PT.chunk_count edges in
+            if Engine_pool.Pool.parallel () && nc > 1 then
+              Engine_pool.Pool.iter ~n:nc scan_chunk
+            else
+              for c = 0 to nc - 1 do
+                scan_chunk c
+              done;
+            Out_channel.with_open_bin file (fun oc ->
+                let buf = Bytes.create 65_536 in
+                let pos = ref 0 in
+                let flush () =
+                  if !pos > 0 then begin
+                    Out_channel.output oc buf 0 !pos;
+                    pos := 0
+                  end
+                in
+                let u32 v =
+                  if !pos + 4 > Bytes.length buf then flush ();
+                  Bytes.set_int32_le buf !pos (Int32.of_int v);
+                  pos := !pos + 4
+                in
+                Q.scan restrictions
+                |> Q.iter_rows (fun r ->
+                    let only = Row.get r R.only
+                    and ways = Row.get r R.ways
+                    and pieces = Row.get r R.pieces
+                    and reversed = Row.get r R.reversed in
+                    u32 (Bool.to_int only);
+                    u32 (List.length ways);
+                    let rec emit ws ps rs =
+                      match (ws, ps, rs) with
+                      | w :: ws, p :: ps, rev :: rs ->
+                          let idx =
+                            find_way_piece ways_ba pieces_ba nu (Int64.of_int w)
+                              (Int32.of_int p)
+                          in
+                          let e =
+                            if idx < 0 then -1
+                            else Int32.to_int (Array1.unsafe_get k_edge idx)
+                          in
+                          if e < 0 then
+                            failwith
+                              "a turn restriction on an edge that is not \
+                               there: extract the routing graph again";
+                          u32 ((2 * e) + rev);
+                          emit ws ps rs
+                      | [], [], [] -> ()
+                      | _ -> invalid_arg "write_restrictions: mismatched lists"
+                    in
+                    emit ways pieces reversed);
+                flush ()))
+      end)
 
 let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
   let graph_file = tmp ^ ".graph" in
@@ -848,6 +1070,7 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
   let shape_xy_file = tmp ^ ".shape_xy" in
   let snap_seg_file = tmp ^ ".snap_seg" in
   let restrictions_file = tmp ^ ".restrictions" in
+  let edge_rows_file = tmp ^ ".edge_rows" in
   let copies_file g = Printf.sprintf "%s.%d" tmp g in
   let copy_files g =
     List.map
@@ -856,7 +1079,7 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
   in
   let temporary =
     graph_file :: arc_edge_file :: shape_xy_file :: snap_seg_file
-    :: restrictions_file
+    :: restrictions_file :: edge_rows_file
     :: List.concat_map
          (fun g -> cch_file g :: List.map snd (copy_files g))
          (List.init ng Fun.id)
@@ -872,11 +1095,34 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
           graph_file
       in
       let n_edges = Array1.dim edge_rows in
+      Option.iter
+        (fun r -> write_restrictions ~edges ~edge_rows r restrictions_file)
+        restrictions;
+      let restrictions =
+        if Sys.file_exists restrictions_file then
+          Flat_out.file_length restrictions_file
+        else 0
+      in
+      (* For large graphs (e.g. Planet, >256 MiB edge_rows), spill edge_rows to
+         disk across the CCH subprocesses so it does not compete for RAM. *)
+      let spilled_edge_rows = n_edges * 4 > 256 lsl 20 in
+      if spilled_edge_rows then begin
+        Out_channel.with_open_bin edge_rows_file (fun oc ->
+            Flat_out.int32s edge_rows oc);
+        ignore (Engine_buffer.try_destroy edge_rows)
+      end;
       Gc.full_major ();
       let profile_list = Array.to_list profiles in
       let group_profiles =
         Array.init ng (fun gi ->
             List.filteri (fun k _ -> groups.(k) = gi) profile_list)
+      in
+      let group_has_turns gi =
+        match group_profiles.(gi) with
+        | [ profile ]
+          when String.equal profile restricted_profile && restrictions > 0 ->
+            true
+        | _ -> false
       in
       let group_arcs =
         Array.init ng (fun gi ->
@@ -896,12 +1142,13 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
             if n > 0 then n else max 1 gstats.arcs)
       in
       let total_est_bytes =
-        Array.fold_left
-          (fun acc a -> acc + estimate_group_bytes ~gstats a)
-          0 group_arcs
+        Array.fold_left ( + ) 0
+          (Array.init ng (fun gi ->
+               estimate_group_bytes ~gstats ~has_turns:(group_has_turns gi)
+                 group_arcs.(gi)))
       in
       let total_threads = max 1 (Engine.Config.domains ()) in
-      let parent_resident = n_edges * 4 in
+      let parent_resident = if spilled_edge_rows then 0 else n_edges * 4 in
       let parallel_groups =
         ng > 1 && total_threads >= 8
         &&
@@ -909,26 +1156,16 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
         | None -> total_est_bytes + parent_resident <= 16 lsl 30
         | Some b -> b >= total_est_bytes + parent_resident
       in
-      Option.iter
-        (fun r -> write_restrictions ~edges ~edge_rows r restrictions_file)
-        restrictions;
-      let restrictions =
-        if Sys.file_exists restrictions_file then
-          Flat_out.file_length restrictions_file
-        else 0
-      in
       let build_group ~threads gi =
         let turns =
-          match group_profiles.(gi) with
-          | [ profile ]
-            when String.equal profile restricted_profile && restrictions > 0 ->
-              Some
-                {
-                  arc_edge = arc_edge_file;
-                  restrictions = restrictions_file;
-                  copies = copies_file gi;
-                }
-          | _ -> None
+          if group_has_turns gi then
+            Some
+              {
+                arc_edge = arc_edge_file;
+                restrictions = restrictions_file;
+                copies = copies_file gi;
+              }
+          else None
         in
         cch ~threads ~graph:graph_file ~open_:group_profiles.(gi) ~turns
           (cch_file gi)
@@ -964,6 +1201,26 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
         for gi = 0 to ng - 1 do
           build_group ~threads:total_threads gi
         done;
+      let edge_rows =
+        if not spilled_edge_rows then edge_rows
+        else begin
+          let er = Engine_buffer.create Engine_buffer.int32 n_edges in
+          In_channel.with_open_bin edge_rows_file (fun ic ->
+              let buf = Bytes.create 1_048_576 in
+              let idx = ref 0 in
+              while !idx < n_edges do
+                let batch = min (Bytes.length buf / 4) (n_edges - !idx) in
+                read_exact ic buf 0 (batch * 4);
+                for j = 0 to batch - 1 do
+                  Array1.unsafe_set er (!idx + j)
+                    (Bytes.get_int32_le buf (j * 4))
+                done;
+                idx := !idx + batch
+              done);
+          (try Sys.remove edge_rows_file with Sys_error _ -> ());
+          er
+        end
+      in
       let shape_first, chunk_e0, points, n_segments, lons_col, lats_col =
         count_shapes ~edges ~edge_rows
       in
@@ -972,7 +1229,7 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
         | Some b -> max (1 lsl 20) (b / 2)
         | None -> 4 lsl 30
       in
-      let est_in_mem = (points * 8) + (n_segments * 32) in
+      let est_in_mem = ((n_edges + 1) * 8) + (points * 8) + (n_segments * 32) in
       let use_streaming = n_segments > 0 && est_in_mem > mem_limit in
       Fun.protect
         ~finally:(fun () ->

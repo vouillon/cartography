@@ -1583,46 +1583,56 @@ pub fn split_into_keeping<W: Write>(
         };
         let cutg = &cuts[g];
         let cch = &pack.cchs[g];
+        let copies = pack.copies[g].as_ref();
         let lp = part as u32 - first_part[g];
         for &q in &part_geom[part] {
             for &e in &geom_edges[q as usize] {
                 let [fa, ba] = arcs_in(g, e as usize);
-                // The ends of each arc of a direction that has others than
-                // that between its vertices.
+                let fwd_open = open_in(g, fa);
+                let bwd_open = open_in(g, ba);
                 let ends = pack.edge_ends[e as usize];
-                let graph = pack.group_graph(g);
-                let arcs = |r: usize| -> Vec<[u32; 2]> {
-                    let of = |&a: &u32| {
-                        [
-                            graph.first_out.partition_point(|&f| f <= a) as u32 - 1,
-                            graph.head[a as usize],
-                        ]
-                    };
-                    pack.arcs(g, e, r).iter().map(of).collect()
-                };
-                let arcs = [(fa, 0), (ba, 1)].map(|(a, r)| {
-                    let arcs = if open_in(g, a) { arcs(r) } else { Vec::new() };
-                    let plain = [ends[r], ends[1 - r]];
-                    (arcs.clone(), !arcs.is_empty() && arcs[..] != [plain])
-                });
-                // The ends of a plain arc if there is one: between the
-                // vertices themselves there may be none left.
-                let [u, v] = match &arcs {
-                    [(a, true), (b, _)] if ends[0] != ends[1] && (b.is_empty() || arcs[1].1) => {
-                        a[0]
+                // Fast path: groups without copies have no moved arcs (no binary searches
+                // or per-edge heap allocations). Groups with copies read [tail, head]
+                // directly from `copies.moved_ends` in O(1).
+                let (u, v, m0, m1) = match copies {
+                    None => (ends[0], ends[1], None, None),
+                    Some(c) => {
+                        let moved_for = |open: bool, r: usize| -> Option<&[[u32; 3]]> {
+                            if !open {
+                                return None;
+                            }
+                            let sl = c.moved_ends(e, r)?;
+                            let plain = [ends[r], ends[1 - r]];
+                            if !sl.is_empty() && !(sl.len() == 1 && [sl[0][1], sl[0][2]] == plain) {
+                                Some(sl)
+                            } else {
+                                None
+                            }
+                        };
+                        let m0 = moved_for(fwd_open, 0);
+                        let m1 = moved_for(bwd_open, 1);
+                        let [u, v] = match (m0, m1) {
+                            (Some(a), _) if ends[0] != ends[1] && (!bwd_open || m1.is_some()) => {
+                                [a[0][1], a[0][2]]
+                            }
+                            (None, Some(b)) if ends[0] != ends[1] && !fwd_open => {
+                                [b[0][2], b[0][1]]
+                            }
+                            _ => ends,
+                        };
+                        (u, v, m0, m1)
                     }
-                    [(a, _), (b, true)] if ends[0] != ends[1] && a.is_empty() => [b[0][1], b[0][0]],
-                    _ => ends,
                 };
                 let (ru, rv) = (cch.rank[u as usize], cch.rank[v as usize]);
                 let (lu, lv) = (cutg.local(lp, ru), cutg.local(lp, rv));
                 let i = ed.arc.len() as u32;
-                for (r, (arcs, listed)) in arcs.iter().enumerate() {
-                    if *listed {
-                        ed.m_dir.push(2 * i + r as u32);
-                        ed.m_count.push(arcs.len() as u32);
+                for (r, m) in [(0u32, m0), (1u32, m1)] {
+                    if let Some(sl) = m {
+                        ed.m_dir.push(2 * i + r);
+                        ed.m_count.push(sl.len() as u32);
                         let local = |x: u32| cutg.local(lp, cch.rank[x as usize]);
-                        ed.m_ends.extend(arcs.iter().map(|x| x.map(local)));
+                        ed.m_ends
+                            .extend(sl.iter().map(|&[_, a, b]| [local(a), local(b)]));
                     }
                 }
                 let arc = if ru == rv {
@@ -1636,10 +1646,10 @@ pub fn split_into_keeping<W: Write>(
                 if ru < rv {
                     flags |= E_SOURCE_LOW;
                 }
-                if open_in(g, fa) {
+                if fwd_open {
                     flags |= E_FWD;
                 }
-                if open_in(g, ba) {
+                if bwd_open {
                     flags |= E_BWD;
                 }
                 ed.end.extend_from_slice(&[lu, lv]);

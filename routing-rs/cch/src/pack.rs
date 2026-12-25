@@ -551,14 +551,39 @@ impl<'a> Pack<'a> {
             copies.push(turned);
         }
         let mut edge_mask = vec![0u32; ne];
+        // Cache `largest_scc` per (group, open-arc signature) so profiles in the
+        // same group with identical open arcs (e.g. bicycle / bicycle_safe) reuse
+        // the SCC result instead of re-running Tarjan over 500M+ vertices.
+        let mut scc_cache: Vec<(usize, usize, Vec<bool>)> = Vec::new();
         for k in 0..metric_group.len() {
-            let turned = copies[metric_group[k]].as_ref();
-            let w: &[u32] = match profile_attr.get(k) {
-                Some(&attr) if turned.is_none() => &graph.attrs[attr].1,
-                _ => &derived[k],
+            let g = metric_group[k];
+            let turned = copies[g].as_ref();
+            let w_for = |idx: usize| -> &[u32] {
+                match profile_attr.get(idx) {
+                    Some(&attr) if copies[metric_group[idx]].is_none() => &graph.attrs[attr].1,
+                    _ => &derived[idx],
+                }
             };
+            let w = w_for(k);
             let net = turned.map_or(&graph, |t| &t.graph);
-            let main = largest_scc(&net.first_out, &net.head, |a| w[a] != INF);
+            let cached_idx = scc_cache.iter().position(|&(cg, ck, _)| {
+                cg == g && {
+                    let prev_w = w_for(ck);
+                    prev_w.len() == w.len()
+                        && prev_w
+                            .iter()
+                            .zip(w.iter())
+                            .all(|(&a, &b)| (a != INF) == (b != INF))
+                }
+            });
+            let main: &[bool] = match cached_idx {
+                Some(idx) => &scc_cache[idx].2,
+                None => {
+                    let m = largest_scc(&net.first_out, &net.head, |a| w[a] != INF);
+                    scc_cache.push((g, k, m));
+                    &scc_cache.last().unwrap().2
+                }
+            };
             match turned {
                 None => {
                     for (e, arcs) in edge_arcs.iter().enumerate() {
@@ -583,6 +608,7 @@ impl<'a> Pack<'a> {
                 }
             }
         }
+        drop(scc_cache);
         let restrictions = match c.u32s("restrictions", None) {
             Err(Error::MissingSection(_)) => Cow::Borrowed(&[][..]),
             r => r?,
@@ -715,8 +741,10 @@ fn itoa(mut x: usize, buf: &mut [u8; 20]) -> &str {
 pub fn largest_scc(first_out: &[u32], head: &[u32], open: impl Fn(usize) -> bool) -> Vec<bool> {
     let n = first_out.len().saturating_sub(1);
     const NEW: u32 = u32::MAX;
+    const ON_STACK: u32 = 1u32 << 31;
+    const IDX_MASK: u32 = !ON_STACK;
+    // Pack `on_stack` into bit 31 of `index` (saving a separate `n`-byte Vec).
     let (mut index, mut low) = (vec![NEW; n], vec![0u32; n]);
-    let mut on_stack = vec![false; n];
     let mut comp = vec![0u32; n];
     let (mut stack, mut call): (Vec<u32>, Vec<(u32, u32)>) = (Vec::new(), Vec::new());
     let (mut counter, mut sizes) = (0u32, Vec::<u32>::new());
@@ -727,11 +755,10 @@ pub fn largest_scc(first_out: &[u32], head: &[u32], open: impl Fn(usize) -> bool
         macro_rules! visit {
             ($w:expr) => {{
                 let w: usize = $w;
-                index[w] = counter;
+                index[w] = counter | ON_STACK;
                 low[w] = counter;
                 counter += 1;
                 stack.push(w as u32);
-                on_stack[w] = true;
                 call.push((w as u32, first_out[w]));
             }};
         }
@@ -746,11 +773,12 @@ pub fn largest_scc(first_out: &[u32], head: &[u32], open: impl Fn(usize) -> bool
                     continue;
                 }
                 let w = head[a] as usize;
-                if index[w] == NEW {
+                let iw = index[w];
+                if iw == NEW {
                     child = Some(w);
                     break;
-                } else if on_stack[w] {
-                    low[v] = low[v].min(index[w]);
+                } else if iw & ON_STACK != 0 {
+                    low[v] = low[v].min(iw & IDX_MASK);
                 }
             }
             let top = call.len() - 1;
@@ -763,11 +791,11 @@ pub fn largest_scc(first_out: &[u32], head: &[u32], open: impl Fn(usize) -> bool
             if let Some(&(p, _)) = call.last() {
                 low[p as usize] = low[p as usize].min(low[v]);
             }
-            if low[v] == index[v] {
+            if low[v] == (index[v] & IDX_MASK) {
                 let c = sizes.len() as u32;
                 let mut size = 0;
                 while let Some(w) = stack.pop() {
-                    on_stack[w as usize] = false;
+                    index[w as usize] &= IDX_MASK;
                     comp[w as usize] = c;
                     size += 1;
                     if w as usize == v {
@@ -778,6 +806,7 @@ pub fn largest_scc(first_out: &[u32], head: &[u32], open: impl Fn(usize) -> bool
             }
         }
     }
+    drop((index, low, stack, call));
     let mut big = 0;
     for (c, &s) in sizes.iter().enumerate() {
         if s > sizes[big] {

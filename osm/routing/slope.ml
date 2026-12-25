@@ -13,58 +13,96 @@ let steepest = 0.4
 (* The heights from [a] to [b] averaged along the edge, with a Gaussian. Both ends keep
    theirs, and so does a constant slope: what is averaged is the distance to the straight
    line between the ends, continued beyond them with the opposite sign. *)
-let average heights a b ~step =
+let average (heights : floatarray) a b ~step =
   let n = b - a in
   if n > 1 then begin
-    let line i =
-      heights.(a) +. (float i /. float n *. (heights.(b) -. heights.(a)))
+    let ha = Float.Array.unsafe_get heights a in
+    let dh = Float.Array.unsafe_get heights b -. ha in
+    let inv_n = 1. /. float n in
+    let off =
+      Float.Array.init (n + 1) (fun i ->
+          Float.Array.unsafe_get heights (a + i)
+          -. (ha +. (float i *. inv_n *. dh)))
     in
-    let off = Array.init (n + 1) (fun i -> heights.(a + i) -. line i) in
     let r = Float.to_int (Float.ceil (3. *. along_m /. step)) in
     let weights =
-      Array.init (r + 1) (fun k ->
+      Float.Array.init (r + 1) (fun k ->
           exp (-0.5 *. ((float k *. step /. along_m) ** 2.)))
     in
-    let total = (2. *. Array.fold_left ( +. ) 0. weights) -. weights.(0) in
+    let sum_w = ref 0. in
+    for k = 0 to r do
+      sum_w := !sum_w +. Float.Array.unsafe_get weights k
+    done;
+    let total = (2. *. !sum_w) -. Float.Array.unsafe_get weights 0 in
+    let inv_total = 1. /. total in
+    let period = 2 * n in
     let at i =
-      let i = ((i mod (2 * n)) + (2 * n)) mod (2 * n) in
-      if i <= n then off.(i) else -.off.((2 * n) - i)
+      let i = ((i mod period) + period) mod period in
+      if i <= n then Float.Array.unsafe_get off i
+      else -.Float.Array.unsafe_get off (period - i)
     in
     for i = 1 to n - 1 do
       let sum = ref (at i) in
       for k = 1 to r do
-        sum := !sum +. (weights.(k) *. (at (i - k) +. at (i + k)))
+        sum :=
+          !sum
+          +. (Float.Array.unsafe_get weights k *. (at (i - k) +. at (i + k)))
       done;
-      heights.(a + i) <- line i +. (!sum /. total)
+      Float.Array.unsafe_set heights (a + i)
+        (ha +. (float i *. inv_n *. dh) +. (!sum *. inv_total))
     done
   end
 
 let sample ~height ~lons ~lats ~source ~target ~count =
   let len = Array.length lons in
-  let at = Array.make len 0. in
+  let at = Float.Array.make len 0. in
   for i = 1 to len - 1 do
-    at.(i) <-
-      at.(i - 1) +. Geo.distance_m lons.(i - 1) lats.(i - 1) lons.(i) lats.(i)
+    Float.Array.unsafe_set at i
+      (Float.Array.unsafe_get at (i - 1)
+      +. Geo.distance_m lons.(i - 1) lats.(i - 1) lons.(i) lats.(i))
   done;
+  let total_d = Float.Array.unsafe_get at (len - 1) in
   let k = ref 0 in
-  Array.init (count + 1) (fun i ->
+  Float.Array.init (count + 1) (fun i ->
       if i = 0 then source
       else if i = count then target
       else begin
-        let d = at.(len - 1) *. float i /. float count in
-        while !k < len - 2 && at.(!k + 1) <. d do
+        let d = total_d *. float i /. float count in
+        while !k < len - 2 && Float.Array.unsafe_get at (!k + 1) <. d do
           incr k
         done;
         let a = !k in
-        let q = (d -. at.(a)) /. (at.(a + 1) -. at.(a)) in
-        let mix (v : int array) =
-          v.(a) + Float.to_int (Float.round (q *. float (v.(a + 1) - v.(a))))
+        let seg =
+          Float.Array.unsafe_get at (a + 1) -. Float.Array.unsafe_get at a
         in
-        height ~lon:(mix lons) ~lat:(mix lats)
+        let q =
+          if seg <=. 0. then 0. else (d -. Float.Array.unsafe_get at a) /. seg
+        in
+        let dlon = lons.(a + 1) - lons.(a) in
+        let dlon =
+          if dlon > 1_800_000_000 then dlon - 3_600_000_000
+          else if dlon < -1_800_000_000 then dlon + 3_600_000_000
+          else dlon
+        in
+        let lon = lons.(a) + Float.to_int (Float.round (q *. float dlon)) in
+        let lon =
+          if lon > 1_800_000_000 then lon - 3_600_000_000
+          else if lon < -1_800_000_000 then lon + 3_600_000_000
+          else lon
+        in
+        let lat =
+          lats.(a)
+          + Float.to_int (Float.round (q *. float (lats.(a + 1) - lats.(a))))
+        in
+        height ~lon ~lat
       end)
 
-let pieces ~height (kind : Profile.slope) ~length_dm ~lons ~lats ~source ~target
-    =
+type profile = { metres : float; slopes : floatarray }
+
+let empty_profile = { metres = 0.; slopes = Float.Array.make 0 0. }
+
+let profile_of_edge ~height (kind : Profile.slope) ~length_dm ~lons ~lats
+    ~source ~target =
   let length = float length_dm /. 10. in
   let count =
     match kind with
@@ -72,36 +110,44 @@ let pieces ~height (kind : Profile.slope) ~length_dm ~lons ~lats ~source ~target
     | Bridge -> 1
     | Ground -> Float.to_int (Float.ceil (length /. step_m))
   in
-  if length_dm = 0 || count = 0 then []
-  else
+  if length_dm = 0 || count = 0 then empty_profile
+  else begin
     let heights = sample ~height ~lons ~lats ~source ~target ~count in
-    let known i = not (Float.is_nan heights.(i)) in
+    let known i = not (Float.is_nan (Float.Array.unsafe_get heights i)) in
     let metres = length /. float count in
-    let piece a =
-      let slope =
-        if known a && known (a + 1) then
-          let s = (heights.(a + 1) -. heights.(a)) /. metres in
-          Float.max (-.steepest) (Float.min steepest s)
-        else 0.
-      in
-      { metres; slope }
-    in
-    (* The runs of known heights, and what is between them. *)
-    let rec from a =
-      if a >= count then []
-      else begin
-        let b = ref (a + 1) in
-        if known a && known !b then begin
-          while !b < count && known (!b + 1) do
-            incr b
-          done;
-          average heights a !b ~step:metres;
-          List.init (!b - a) (fun i -> piece (a + i)) @ from !b
-        end
-        else piece a :: from (a + 1)
+    let a = ref 0 in
+    while !a < count do
+      let b = ref (!a + 1) in
+      if known !a && known !b then begin
+        while !b < count && known (!b + 1) do
+          incr b
+        done;
+        average heights !a !b ~step:metres;
+        a := !b
       end
-    in
-    from 0
+      else incr a
+    done;
+    let slopes = Float.Array.make count 0. in
+    for i = 0 to count - 1 do
+      if known i && known (i + 1) then begin
+        let s =
+          (Float.Array.unsafe_get heights (i + 1)
+          -. Float.Array.unsafe_get heights i)
+          /. metres
+        in
+        Float.Array.unsafe_set slopes i
+          (Float.max (-.steepest) (Float.min steepest s))
+      end
+    done;
+    { metres; slopes }
+  end
+
+let pieces ~height kind ~length_dm ~lons ~lats ~source ~target =
+  let { metres; slopes } =
+    profile_of_edge ~height kind ~length_dm ~lons ~lats ~source ~target
+  in
+  List.init (Float.Array.length slopes) (fun i ->
+      { metres; slope = Float.Array.unsafe_get slopes i })
 
 (* ---- On foot ---- *)
 
@@ -223,6 +269,21 @@ let time_ds pace ~backward ~speed ~time pieces =
   (* Descents at the capped speed often give an exact half: always up, whatever the errors
      of the sum. *)
   max (min 1 time) (time + Float.to_int (Float.round ((10. *. extra) +. 1e-6)))
+
+let time_ds_of_profile pace ~backward ~speed ~time { metres; slopes } =
+  let count = Float.Array.length slopes in
+  if count = 0 then max (min 1 time) time
+  else begin
+    let flat = pace ~speed 0. in
+    let extra = ref 0. in
+    for i = 0 to count - 1 do
+      let s = Float.Array.unsafe_get slopes i in
+      let slope = if backward then -.s else s in
+      extra := !extra +. (metres *. (pace ~speed slope -. flat))
+    done;
+    max (min 1 time)
+      (time + Float.to_int (Float.round ((10. *. !extra) +. 1e-6)))
+  end
 
 (* ---- Bridges ---- *)
 

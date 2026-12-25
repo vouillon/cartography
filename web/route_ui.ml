@@ -109,7 +109,10 @@ let create ?(dx = 0.) ?(dy = 0.) ?(slopes = true) ?(prefetch = false)
            (match Routing.cells routing with
            | None -> Routing.polyline_capacity routing
            | Some c ->
-               c.manifest.c_points + (2 * c.manifest.c_max_edge_points) + 4))
+               int_of_float
+                 (Float.min 65_536.
+                    (c.manifest.c_points
+                    +. float ((2 * c.manifest.c_max_edge_points) + 4)))))
   in
   let marker_layer = Overlay.layer overlays ~capacity:(3 * max_stops) in
   let t =

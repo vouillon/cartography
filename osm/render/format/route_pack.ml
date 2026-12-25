@@ -374,7 +374,7 @@ type cells_manifest = {
   c_pieces : int;
   c_cells : int;
   c_edges : int;
-  c_points : int;
+  c_points : float;
   c_max_edge_points : int;
   c_chunks_bytes : float;
   c_chunk_parts : float array;
@@ -396,12 +396,12 @@ let get_u32_opt c name n =
   Array.init (Array1.dim a) (fun i ->
       if Int32.equal a.{i} (-1l) then -1 else Container.to_u32 a.{i})
 
+let u32_float (x : int32) =
+  let f = Int32.to_float x in
+  if f <. 0. then f +. 4294967296. else f
+
 let u64_of_lo_hi (lo : int32) (hi : int32) =
-  let u32_f (x : int32) =
-    let f = Int32.to_float x in
-    if f <. 0. then f +. 4294967296. else f
-  in
-  u32_f lo +. (u32_f hi *. 4294967296.)
+  u32_float lo +. (u32_float hi *. 4294967296.)
 
 let parse_chunk_table c ~total_chunks ~chunks_bytes ~chunk_parts =
   let ids = get_u32 c "chunk_id" (-1) in
@@ -667,7 +667,7 @@ let read_cells_manifest (src : Container.source) =
     c_pieces = ns;
     c_cells = nm;
     c_edges = sz 0;
-    c_points = sz 1;
+    c_points = u32_float sizes_raw.{1};
     c_max_edge_points = sz 4;
     c_chunks_bytes = chunks_bytes;
     c_chunk_parts = chunk_parts;

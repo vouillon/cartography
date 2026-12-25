@@ -463,8 +463,12 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
           | Some b -> b
           | None -> 4 lsl 30
         in
-        if arc_bytes + coord_bytes > max (64 lsl 20) (budget / 2) then
-          Some (max (16 lsl 20) (budget / 2))
+        let resident =
+          ((n + 1) * 8) + if need_edge_map then kept_total * 4 else 0
+        in
+        let avail = max (16 lsl 20) ((budget / 2) - resident) in
+        if arc_bytes + coord_bytes + resident > max (64 lsl 20) (budget / 2)
+        then Some avail
         else None
   in
   match stripe_budget_opt with
@@ -581,11 +585,12 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
                     ignore (B.try_destroy s_lat);
                     v0 := hi
                   done;
-                  (* Partition vertices into disjoint stripes whose arc arrays fit in [stripe_budget]. *)
-                  let max_stripe_arcs = max 1 (stripe_budget / bytes_per_arc) in
+                  (* Partition vertices into disjoint stripes whose arc + vertex arrays fit in
+                     [stripe_budget] (accounting for 12 B/vertex in stripe_fo + stripe_cursor). *)
                   let stripes_rev = ref [] in
                   let cur_lo = ref 0 in
                   let cur_arcs = ref 0 in
+                  let cur_bytes = ref 0 in
                   for u = 0 to n - 1 do
                     let d_u =
                       Int64.to_int
@@ -593,16 +598,20 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
                            (A.unsafe_get first_out (u + 1))
                            (A.unsafe_get first_out u))
                     in
-                    if !cur_arcs > 0 && !cur_arcs + d_u > max_stripe_arcs then begin
+                    let u_bytes = (d_u * bytes_per_arc) + 12 in
+                    if !cur_arcs > 0 && !cur_bytes + u_bytes > stripe_budget
+                    then begin
                       let base =
                         Int64.to_int (A.unsafe_get first_out !cur_lo)
                       in
                       stripes_rev :=
                         (!cur_lo, u, base, !cur_arcs) :: !stripes_rev;
                       cur_lo := u;
-                      cur_arcs := 0
+                      cur_arcs := 0;
+                      cur_bytes := 0
                     end;
-                    cur_arcs := !cur_arcs + d_u
+                    cur_arcs := !cur_arcs + d_u;
+                    cur_bytes := !cur_bytes + u_bytes
                   done;
                   if !cur_arcs > 0 then begin
                     let base = Int64.to_int (A.unsafe_get first_out !cur_lo) in
@@ -861,13 +870,46 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
                             Printf.sprintf "%s.stripe.%d.%d" graph_file
                               (Unix.getpid ()) (b_start + i))
                       in
-                      let ocs = Array.map Out_channel.open_bin paths in
+                      let ocs =
+                        let opened = ref [] in
+                        try
+                          Array.map
+                            (fun p ->
+                              let oc = Out_channel.open_bin p in
+                              opened := oc :: !opened;
+                              oc)
+                            paths
+                        with exn ->
+                          List.iter Out_channel.close_noerr !opened;
+                          Array.iter
+                            (fun p -> try Sys.remove p with Sys_error _ -> ())
+                            paths;
+                          raise exn
+                      in
                       let locks =
                         Array.init nb_stripes (fun _ -> Mutex.create ())
                       in
                       let record_edge_rows = need_edge_map && b_start = 0 in
                       let buf_recs = max 1 (16_384 / rec_bytes) in
                       let buf_bytes = buf_recs * rec_bytes in
+                      let bucket_lock = Mutex.create () in
+                      let bucket_pool :
+                          (bytes array * int array * int32 array) Queue.t =
+                        Queue.create ()
+                      in
+                      let acquire_bucket () =
+                        Mutex.protect bucket_lock (fun () ->
+                            if Queue.is_empty bucket_pool then
+                              ( Array.init nb_stripes (fun _ ->
+                                    Bytes.create buf_bytes),
+                                Array.make nb_stripes 0,
+                                Array.make np inf_i32 )
+                            else Queue.pop bucket_pool)
+                      in
+                      let release_bucket bufs =
+                        Mutex.protect bucket_lock (fun () ->
+                            Queue.push bufs bucket_pool)
+                      in
                       Fun.protect
                         ~finally:(fun () ->
                           Array.iter Out_channel.close_noerr ocs;
@@ -890,81 +932,87 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
                               Array.init np (fun k ->
                                   int_view cols.(3 + np + k))
                             in
-                            let w = Array.make np inf_i32 in
-                            let local_bufs =
-                              Array.init nb_stripes (fun _ ->
-                                  Bytes.create buf_bytes)
+                            let ((local_bufs, local_pos, w) as bufs) =
+                              acquire_bucket ()
                             in
-                            let local_pos = Array.make nb_stripes 0 in
-                            let flush_local si =
-                              let n = Array.unsafe_get local_pos si in
-                              if n > 0 then begin
-                                let buf = Array.unsafe_get local_bufs si in
-                                Mutex.protect (Array.unsafe_get locks si)
-                                  (fun () ->
-                                    Out_channel.output (Array.unsafe_get ocs si)
-                                      buf 0 n);
-                                Array.unsafe_set local_pos si 0
-                              end
-                            in
-                            let emit_arc u h len_i ae_i =
-                              if u >= u_min && u < u_max then begin
-                                let si = stripe_of u in
-                                let lo = Array.unsafe_get b_u_lo si in
-                                if u >= lo then begin
-                                  let p = Array.unsafe_get local_pos si in
-                                  let p =
-                                    if p + rec_bytes > buf_bytes then begin
-                                      flush_local si;
-                                      0
+                            Array.fill local_pos 0 nb_stripes 0;
+                            Fun.protect
+                              ~finally:(fun () -> release_bucket bufs)
+                              (fun () ->
+                                let flush_local si =
+                                  let n = Array.unsafe_get local_pos si in
+                                  if n > 0 then begin
+                                    let buf = Array.unsafe_get local_bufs si in
+                                    Mutex.protect (Array.unsafe_get locks si)
+                                      (fun () ->
+                                        Out_channel.output
+                                          (Array.unsafe_get ocs si) buf 0 n);
+                                    Array.unsafe_set local_pos si 0
+                                  end
+                                in
+                                let emit_arc u h len_i ae_i =
+                                  if u >= u_min && u < u_max then begin
+                                    let si = stripe_of u in
+                                    let lo = Array.unsafe_get b_u_lo si in
+                                    if u >= lo then begin
+                                      let p = Array.unsafe_get local_pos si in
+                                      let p =
+                                        if p + rec_bytes > buf_bytes then begin
+                                          flush_local si;
+                                          0
+                                        end
+                                        else p
+                                      in
+                                      let buf =
+                                        Array.unsafe_get local_bufs si
+                                      in
+                                      Bytes.set_int32_ne buf p
+                                        (Int32.of_int (u - lo));
+                                      Bytes.set_int32_ne buf (p + 4)
+                                        (Int32.of_int h);
+                                      Bytes.set_int32_ne buf (p + 8) len_i;
+                                      Bytes.set_int32_ne buf (p + 12) ae_i;
+                                      for k = 0 to np - 1 do
+                                        Bytes.set_int32_ne buf
+                                          (p + 16 + (4 * k))
+                                          (Array.unsafe_get w k)
+                                      done;
+                                      Array.unsafe_set local_pos si
+                                        (p + rec_bytes)
                                     end
-                                    else p
+                                  end
+                                in
+                                let e = ref chunk_e0.(c) in
+                                let row = ref (PT.chunk_start edges c) in
+                                for i = 0 to len_b - 1 do
+                                  let src = S.Int.get srcv i
+                                  and dst = S.Int.get dstv i in
+                                  let len_i =
+                                    Int32.of_int
+                                      (clamp_u32_weight (S.Int.get lenv i))
                                   in
-                                  let buf = Array.unsafe_get local_bufs si in
-                                  Bytes.set_int32_ne buf p
-                                    (Int32.of_int (u - lo));
-                                  Bytes.set_int32_ne buf (p + 4)
-                                    (Int32.of_int h);
-                                  Bytes.set_int32_ne buf (p + 8) len_i;
-                                  Bytes.set_int32_ne buf (p + 12) ae_i;
-                                  for k = 0 to np - 1 do
-                                    Bytes.set_int32_ne buf
-                                      (p + 16 + (4 * k))
-                                      (Array.unsafe_get w k)
-                                  done;
-                                  Array.unsafe_set local_pos si (p + rec_bytes)
-                                end
-                              end
-                            in
-                            let e = ref chunk_e0.(c) in
-                            let row = ref (PT.chunk_start edges c) in
-                            for i = 0 to len_b - 1 do
-                              let src = S.Int.get srcv i
-                              and dst = S.Int.get dstv i in
-                              let len_i =
-                                Int32.of_int
-                                  (clamp_u32_weight (S.Int.get lenv i))
-                              in
-                              let kept = ref false in
-                              if load_weights ~np w fwd i then begin
-                                kept := true;
-                                emit_arc src dst len_i (Int32.of_int (2 * !e))
-                              end;
-                              if load_weights ~np w bwd i then begin
-                                kept := true;
-                                emit_arc dst src len_i
-                                  (Int32.of_int ((2 * !e) + 1))
-                              end;
-                              if !kept then begin
-                                if record_edge_rows then
-                                  A.unsafe_set edge_rows !e (Int32.of_int !row);
-                                incr e
-                              end;
-                              incr row
-                            done;
-                            for si = 0 to nb_stripes - 1 do
-                              flush_local si
-                            done
+                                  let kept = ref false in
+                                  if load_weights ~np w fwd i then begin
+                                    kept := true;
+                                    emit_arc src dst len_i
+                                      (Int32.of_int (2 * !e))
+                                  end;
+                                  if load_weights ~np w bwd i then begin
+                                    kept := true;
+                                    emit_arc dst src len_i
+                                      (Int32.of_int ((2 * !e) + 1))
+                                  end;
+                                  if !kept then begin
+                                    if record_edge_rows then
+                                      A.unsafe_set edge_rows !e
+                                        (Int32.of_int !row);
+                                    incr e
+                                  end;
+                                  incr row
+                                done;
+                                for si = 0 to nb_stripes - 1 do
+                                  flush_local si
+                                done)
                           in
                           if parallel_pass2 then
                             Engine_pool.Pool.iter ~n:ne_chunks bucket_chunk
