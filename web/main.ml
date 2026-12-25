@@ -222,35 +222,86 @@ let sync_label_bearing app =
 (* The ground around the centre, and no hill between the eye and it. *)
 let set_ground app tilt =
   let cam = app.cam in
-  let at fx fy =
-    if not app.relief_enabled then None
+  let at_nan fx fy =
+    if not app.relief_enabled then Float.nan
     else
-      Array.fold_left
-        (fun h l ->
-          match h with
-          | None when Lazy.is_val l ->
-              Relief.elevation_at (snd (Lazy.force l)) app.frame ~fx ~fy
-          | _ -> h)
-        (match app.relief with
-        | Some d -> (
-            match Relief.elevation_at d app.frame ~fx ~fy with
-            | None when Lazy.is_val tilt.middle ->
-                Relief.elevation_at (Lazy.force tilt.middle) app.frame ~fx ~fy
-            | h -> h)
-        | None -> None)
-        tilt.distant
+      let h =
+        match app.relief with
+        | Some d ->
+            let h = Relief.elevation_nan d app.frame ~fx ~fy in
+            if Float.is_nan h && Lazy.is_val tilt.middle then
+              Relief.elevation_nan (Lazy.force tilt.middle) app.frame ~fx ~fy
+            else h
+        | None -> Float.nan
+      in
+      if not (Float.is_nan h) then h
+      else
+        let dist = tilt.distant in
+        let len = Array.length dist in
+        let rec go i =
+          if i >= len then Float.nan
+          else
+            let l = Array.unsafe_get dist i in
+            if Lazy.is_val l then
+              let v =
+                Relief.elevation_nan (snd (Lazy.force l)) app.frame ~fx ~fy
+              in
+              if not (Float.is_nan v) then v else go (i + 1)
+            else go (i + 1)
+        in
+        go 0
+  in
+  let at_above_nan floor_m fx fy =
+    if not app.relief_enabled then Float.nan
+    else
+      let h =
+        match app.relief with
+        | Some d ->
+            let h =
+              Relief.elevation_above_nan ~floor:floor_m d app.frame ~fx ~fy
+            in
+            if Float.is_nan h && Lazy.is_val tilt.middle then
+              Relief.elevation_above_nan ~floor:floor_m (Lazy.force tilt.middle)
+                app.frame ~fx ~fy
+            else h
+        | None -> Float.nan
+      in
+      if not (Float.is_nan h) then h
+      else
+        let dist = tilt.distant in
+        let len = Array.length dist in
+        let rec go i =
+          if i >= len then Float.nan
+          else
+            let l = Array.unsafe_get dist i in
+            if Lazy.is_val l then
+              let v =
+                Relief.elevation_above_nan ~floor:floor_m (snd (Lazy.force l))
+                  app.frame ~fx ~fy
+              in
+              if not (Float.is_nan v) then v else go (i + 1)
+            else go (i + 1)
+        in
+        go 0
   in
   if
     (not (Camera.tilted cam))
     || (not app.relief_enabled)
     || Motion.gliding app.motion
   then app.base <- Float.nan;
-  if Float.is_nan app.base then
-    Option.iter (fun h -> app.base <- h) (at cam.cx cam.cy);
+  if Float.is_nan app.base then begin
+    let h = at_nan cam.cx cam.cy in
+    if not (Float.is_nan h) then app.base <- h
+  end;
   let whole = Tree_layer.ground app.frame cam.cy in
   let k = whole *. Camera.rise cam in
   let rises k h0 x y =
-    match at x y with Some h -> (h -. h0) *. k | None -> -.h0 *. k
+    let h = at_nan x y in
+    if Float.is_nan h then -.h0 *. k else (h -. h0) *. k
+  in
+  let rises_above k h0 floor_g x y =
+    let h = at_above_nan (h0 +. (floor_g /. k)) x y in
+    if Float.is_nan h then -.h0 *. k else (h -. h0) *. k
   in
   let max_ground k h0 =
     if not app.relief_enabled then 0.
@@ -270,6 +321,7 @@ let set_ground app tilt =
   in
   let around h0 =
     cam.ground <- rises k h0;
+    cam.ground_above <- rises_above k h0;
     cam.flat_ground <- not app.relief_enabled;
     cam.max_ground <- max_ground k h0
   in
@@ -366,6 +418,7 @@ let set_ground app tilt =
   if not (Camera.tilted cam) then app.base <- Float.nan;
   let k_final = whole *. Camera.rise cam in
   cam.ground <- rises k_final h0;
+  cam.ground_above <- rises_above k_final h0;
   cam.flat_ground <- not app.relief_enabled;
   cam.max_ground <- max_ground k_final h0;
   (h0, moving)
@@ -409,10 +462,12 @@ let draw_tilted app tilt r l ~h0 =
         if i = 0 then Relief.set_gaps d [])
       (relief i)
   done;
+  let tree_stamp = ref 0 in
   Option.iter
     (fun ll ->
       Label_layer.update ll cam (Chunk_loader.labels l);
       let version, trees = Label_layer.trees ll in
+      tree_stamp := version;
       Tree_layer.set_trees (Chunk_renderer.trees r) ~version trees;
       Label_layer.set_contours ll cam ~step:0 (Some []))
     app.labels;
@@ -427,7 +482,9 @@ let draw_tilted app tilt r l ~h0 =
       }
   in
   let pending =
-    Terrain_view.update tilt.view cam v ~version:app.version ~h0
+    Terrain_view.update tilt.view cam v ~version:app.version
+      ~chunk_stamp:(fun i -> Chunk_loader.touched (loader i))
+      ~tree_stamp:!tree_stamp
       ~contents:(fun i c ->
         let l' = loader i in
         {
@@ -442,6 +499,7 @@ let draw_tilted app tilt r l ~h0 =
               ~some:(fun d -> Relief.shown_in d app.frame c)
               (relief i);
         })
+      ~h0
       ~exaggeration:(fun i ->
         Option.fold ~none:1.
           ~some:(fun d -> Relief.exaggeration d ~zoom:v.pictures.(i).zoom)
@@ -488,16 +546,30 @@ let draw_tilted app tilt r l ~h0 =
          Option.fold ~none:1. ~some:(Relief.contrast ~zoom:cam.zoom) app.relief
        else 0.)
     ~dark:(app.theme == Map_theme.Dark) ~haze;
-  if cam.zoom >=. Extrude.from_zoom && Chunk_renderer.tall r then
+  if cam.zoom >=. Extrude.from_zoom && Chunk_renderer.tall r then begin
+    let ground_stamp =
+      if not app.relief_enabled then 0
+      else
+        let s = ref (Option.fold ~none:0 ~some:Relief.stamp app.relief) in
+        if Lazy.is_val tilt.middle then
+          s := !s + Relief.stamp (Lazy.force tilt.middle);
+        Array.iter
+          (fun d ->
+            if Lazy.is_val d then s := !s + Relief.stamp (snd (Lazy.force d)))
+          tilt.distant;
+        !s + 1
+    in
     count
       (Chunk_renderer.draw
          ~stage:(Raised (place v.middle_box))
          ~ground:(fun x y ->
            cam.ground x y
            /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam))
+         ~ground_stamp ~h0
          r
          v.pictures.(1)
-         (Chunk_loader.passes l));
+         (Chunk_loader.passes l))
+  end;
   let n =
     match app.labels with
     | None -> 0

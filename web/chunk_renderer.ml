@@ -192,6 +192,7 @@ uniform highp vec4 u_sides_at;   // >= 0: slopes, -1: none, -2: kinds; inv_ex; 1
     return vec4(colour.a == 3.0, colour.a == 2.0, colour.a == 4.0 || colour.a == 5.0, 1.0);
   }
   if (colour.a < 0.99) return colour;
+  if (u_grain0.w <= 0.0 && u_grain1.w <= 0.0) return vec4(colour.rgb, min(colour.a, 1.0));
   float lying = 1.0;
   if (u_sides_at.x >= 0.0) {
     highp vec2 slope = textureLod(u_sides, gl_FragCoord.xy * u_sides_at.zw, 0.0).rg * u_sides_at.y;
@@ -513,6 +514,9 @@ type tall_runs = {
   y1 : float;
   max_height : float;  (** Tallest building in this chunk, true metres. *)
   size : int;  (** Of the textures, bytes. *)
+  mutable ground_stamp : int;
+  mutable ground_low : float;
+  mutable ground_high : float;
 }
 
 type chunk = {
@@ -1822,6 +1826,9 @@ let tall_runs ?pre_rows ?pre_corners t ~origin_y read
           y1 = edge Float.max (fun (g : group) -> g.max_y);
           max_height;
           size = (2 * !points) + (4 * !at_corner);
+          ground_stamp = -1;
+          ground_low = 0.;
+          ground_high = 0.;
         }
 
 let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
@@ -2292,8 +2299,8 @@ let texture_strength ~zoom =
 
 type stage = All | Ground | Kinds | Raised of Perspective.t
 
-let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camera.t)
-    passes =
+let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
+    ?(ground_stamp = -1) ?(h0 = 0.) t (cam : Camera.t) passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
   let kinds = stage == Kinds in
   let gl = t.gl and m = t.manifest in
@@ -2748,31 +2755,46 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camer
                      match (stage, ground) with
                      | Raised p, Some ground ->
                          (* The ground at a few places, and what it may do between
-                            them, plus the tallest building of the chunk. *)
-                         let low = ref Float.infinity
-                         and high = ref Float.neg_infinity in
-                         for i = 0 to 4 do
-                           for j = 0 to 4 do
-                             let part a b k = a +. (float k /. 4. *. (b -. a)) in
-                             let h =
-                               ground
-                                 (c.origin_x +. part r.x0 r.x1 i)
-                                 (c.origin_y +. part r.y0 r.y1 j)
-                             in
-                             low := Float.min !low h;
-                             high := Float.max !high h
-                           done
-                         done;
-                         let more = 30. +. (0.5 *. (!high -. !low)) in
+                            them, plus the tallest building of the chunk. Cached in
+                            absolute metres per [ground_stamp]. *)
+                         let low_v, high_v =
+                           if ground_stamp >= 0 && r.ground_stamp = ground_stamp
+                           then (r.ground_low -. h0, r.ground_high -. h0)
+                           else begin
+                             let low = ref Float.infinity
+                             and high = ref Float.neg_infinity in
+                             for i = 0 to 4 do
+                               for j = 0 to 4 do
+                                 let part a b k =
+                                   a +. (float k /. 4. *. (b -. a))
+                                 in
+                                 let h =
+                                   ground
+                                     (c.origin_x +. part r.x0 r.x1 i)
+                                     (c.origin_y +. part r.y0 r.y1 j)
+                                 in
+                                 low := Float.min !low h;
+                                 high := Float.max !high h
+                               done
+                             done;
+                             if ground_stamp >= 0 then begin
+                               r.ground_stamp <- ground_stamp;
+                               r.ground_low <- !low +. h0;
+                               r.ground_high <- !high +. h0
+                             end;
+                             (!low, !high)
+                           end
+                         in
+                         let more = 30. +. (0.5 *. (high_v -. low_v)) in
                          let at x y =
                            let x, y =
                              Camera.turn cam ((x -. cx) *. ppu) ((y -. cy) *. ppu)
                            in
                            (2. *. x /. w, 2. *. y /. h)
                          in
-                         let low = !low -. more
+                         let low = low_v -. more
                          and high =
-                           !high +. more +. (r.max_height *. fst p.raise_)
+                           high_v +. more +. (r.max_height *. fst p.raise_)
                          in
                          range := (low, high);
                          Perspective.sees p ~low ~high
@@ -2814,7 +2836,7 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camer
           grain_px = (fun z -> grain_scale z /. ppu);
         }
       in
-      let draw_raised part f =
+      let draw_raised ?(bind_elements = false) part f =
         let concerned run =
           match part with
           | Extrude.Contact | Shadow | Shadow_ends -> true
@@ -2827,6 +2849,11 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camer
               Extrude.set_chunk ex part ~points:c.texture ~rows:r.rows
                 ~corners:r.corners cx cy;
               if raised_only then Extrude.set_range ex part range;
+              if bind_elements then
+                Option.iter
+                  (fun (buf, _, _) ->
+                    gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf)
+                  c.elements;
               List.iter
                 (fun s ->
                   if concerned s.run then begin
@@ -2839,7 +2866,7 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camer
             end)
           raised
       in
-      let each ?(view = view) part f =
+      let each ?(view = view) ?bind_elements part f =
         Extrude.use ex part view;
         (match (part, grain, slope_grain) with
         | Extrude.Roofs, Some (locs, _), _ -> set_grain locs
@@ -2847,18 +2874,17 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camer
         | Slopes, _, Some (locs, _) -> set_grain locs
         | Slope_walls, _, Some (_, locs) -> set_grain locs
         | _ -> ());
-        draw_raised part f
+        draw_raised ?bind_elements part f
       in
       let draw_roof_tris c s =
         Option.iter
-          (fun (buf, ty, size) ->
-            gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+          (fun (_, ty, size) ->
             gl##drawElements gl##._TRIANGLES (s.i1 - s.i0) ty (size * s.i0);
             triangles := !triangles + ((s.i1 - s.i0) / 3))
           c.elements
       in
       let roofs ?view ?(part = Extrude.Roofs) () =
-        each ?view part draw_roof_tris
+        each ?view ~bind_elements:true part draw_roof_tris
       and outlines part =
         each part (fun _ s ->
             let count = s.p1 - s.p0 in
@@ -2921,7 +2947,7 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camer
           gl##depthFunc gl##._LEQUAL;
           Extrude.use ex Extrude.Bevel view;
           Extrude.set_bevel ex bx by;
-          draw_raised Extrude.Bevel draw_roof_tris;
+          draw_raised ~bind_elements:true Extrude.Bevel draw_roof_tris;
           gl##colorMask Js._true Js._true Js._true Js._true;
           gl##stencilFunc gl##._NOTEQUAL 1 0xff;
           Extrude.set_bevel ex 0. 0.;
@@ -2929,7 +2955,7 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camer
             (Some
                (if dark then { r = 0.76; g = 0.84; b = 0.98; a = 0.24 *. bf }
                 else { r = 1.0; g = 0.99; b = 0.95; a = 0.58 *. bf }));
-          draw_raised Extrude.Bevel draw_roof_tris;
+          draw_raised ~bind_elements:true Extrude.Bevel draw_roof_tris;
           gl##disable gl##._STENCIL_TEST_;
           gl##depthFunc gl##._LESS
         end;

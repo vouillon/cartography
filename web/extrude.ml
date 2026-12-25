@@ -489,6 +489,7 @@ type prog = {
   scale : [ `mat2 ] WebGL.uniformLocation Js.t;
   row_shift : int WebGL.uniformLocation Js.t;
   first : int WebGL.uniformLocation Js.t option;  (** Of the walls and lines. *)
+  range : [ `vec2 ] WebGL.uniformLocation Js.t option;
   half_viewport : [ `vec2 ] WebGL.uniformLocation Js.t option;
   corner_shift : int WebGL.uniformLocation Js.t option;  (** Of the slopes. *)
 }
@@ -553,6 +554,7 @@ let create gl ~quads ~width ~grain =
         scale = Gl.uniform gl p "u_scale";
         row_shift = Gl.uniform gl p "u_row_shift";
         first = given (lines || part == Shadow) "u_first";
+        range = given lines "u_range";
         half_viewport = given lines "u_half_viewport";
         corner_shift = given slopes "u_shift";
       } )
@@ -726,7 +728,7 @@ let use t part v =
     four "u_shadow" (x, y, 0.6 *. v.px_per_metre, 36. *. dpr)
   and roof () =
     one "u_opacity" grown;
-    if t.has_grain then begin
+    if t.has_grain && Option.is_none v.tilt then begin
       let z0 = Float.floor zoom in
       four "u_seen" (zoom, z0, v.grain_px z0, 0.);
       for i = 0 to 4 do
@@ -753,6 +755,7 @@ let use t part v =
   match part with
   | Contact -> one "u_strength" grown
   | Shadow ->
+      Quads.bind t.quads;
       shadow ();
       let c = shadow_strength ~zoom in
       four "u_colour" (c, c, c, c)
@@ -771,13 +774,16 @@ let use t part v =
       four "u_over" (0., 0., 0., -1.);
       gl##uniform2f (loc "u_bevel") (Js.float 0.) (Js.float 0.)
   | Walls ->
+      Quads.bind t.quads;
       rate ();
       walls ()
   | Slope_walls ->
+      Quads.bind t.quads;
       rate ();
       walls ();
       light ()
   | Edges ->
+      Quads.bind t.quads;
       rate ();
       one "u_half_width" (0.5 *. dpr);
       one "u_opacity" grown;
@@ -858,9 +864,9 @@ let set_chunk t part ~points ~rows ~corners x y =
   gl##uniform2f (prog t part).centre (Js.float x) (Js.float y)
 
 let set_range t part (low, high) =
-  let p = prog t part in
-  if Option.is_some p.first && part != Shadow then
-    t.gl##uniform2f (uniform t p "u_range") (Js.float low) (Js.float high)
+  Option.iter
+    (fun l -> t.gl##uniform2f l (Js.float low) (Js.float high))
+    (prog t part).range
 
 let set_run t part ~rows ~corners =
   let p = prog t part in
@@ -969,6 +975,5 @@ let draw_outlines t part ~first ~count =
   Option.iter
     (fun l ->
       t.gl##uniform1i l first;
-      Quads.bind t.quads;
       Quads.draw t.quads (count - 1))
     (prog t part).first

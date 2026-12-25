@@ -243,6 +243,7 @@ module Int_tbl = Hashtbl.Make (Int)
 
 type resident = {
   slot : int;
+  z : int;
   base : float;
   step : float;
   max_h : float;
@@ -320,6 +321,7 @@ type layer = {
           goes: the names of a tilted view ask for thousands of heights a frame. *)
   mutable places_at : int;  (** [Dem_stack.changes] then. *)
   mutable max_h : float;
+  mutable max_z : int;
   mutable max_h_dirty : bool;
   program : WebGL.program Js.t;
   texture : WebGL.texture Js.t;
@@ -475,6 +477,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     places = Array.make (places_side * places_side) Unknown;
     places_at = Dem_stack.changes source;
     max_h = Float.neg_infinity;
+    max_z = 0;
     max_h_dirty = true;
     reserve = [];
     level = 0;
@@ -630,7 +633,7 @@ let visible l frame (cam : Camera.t) ~steady ~shift ~on_change =
     l.shade <- level l.shade cam.zoom;
     select (max lo (min hi z))
 
-let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
+let upload (gl : Gl.ctx) l ~z (d : Dem_source.decoded) =
   let slot =
     if Lru.length l.lru < l.capacity then Some (Lru.length l.lru)
     else
@@ -680,6 +683,7 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
         (Resident
            {
              slot;
+             z;
              base = d.base;
              step = d.step;
              max_h;
@@ -693,6 +697,13 @@ let iter_indices f tiles =
     (fun (v : Dem_stack.tile) ->
       Option.iter (fun (b : Dem_stack.blend) -> f b.parent) v.blend;
       if v.index >= 0 then f v.index)
+    tiles
+
+let iter_indices_z f tiles =
+  List.iter
+    (fun (v : Dem_stack.tile) ->
+      Option.iter (fun (b : Dem_stack.blend) -> f b.parent v.level) v.blend;
+      if v.index >= 0 then f v.index v.level)
     tiles
 
 (* Reuse the compressed inputs held by resident tiles. Limit outstanding
@@ -827,12 +838,12 @@ let update ?(reserve = false) ?(shift = 0) t frame cam =
         and next_retry = ref Float.infinity
         and time = now () in
         t.settled <- ready;
-        iter_indices
-          (fun i ->
+        iter_indices_z
+          (fun i z ->
             match status l i with
             | Queued d when !budget > 0 ->
                 decr budget;
-                upload t.gl l d;
+                upload t.gl l ~z d;
                 uploaded := true
             | Queued _ ->
                 t.settled <- false;
@@ -847,12 +858,12 @@ let update ?(reserve = false) ?(shift = 0) t frame cam =
             | Failed _ | Resident _ -> ())
           l.reserve;
         if ready then
-          iter_indices
-            (fun i ->
+          iter_indices_z
+            (fun i z ->
               match status l i with
               | Queued d when !budget > 0 ->
                   decr budget;
-                  upload t.gl l d;
+                  upload t.gl l ~z d;
                   uploaded := true
               | Queued _ ->
                   t.settled <- false;
@@ -1402,6 +1413,72 @@ let covered t =
           | Missing | Pending _ | Queued _ | Resident _ -> false)
         l.visible
 
+let ensure_stats l =
+  if l.max_h_dirty then begin
+    let m = ref Float.neg_infinity and mz = ref 0 in
+    Int_tbl.iter
+      (fun _ st ->
+        match st with
+        | Resident r ->
+            if r.max_h >. !m then m := r.max_h;
+            if r.z > !mz then mz := r.z
+        | _ -> ())
+      l.states;
+    l.max_h <- !m;
+    l.max_z <- !mz;
+    l.max_h_dirty <- false
+  end
+
+let lookup_place l ~nx ~ny =
+  let lo, hi = Dem_stack.levels l.source in
+  ensure_stats l;
+  let top = if l.max_z >= lo && l.max_z < hi then l.max_z else hi in
+  let n = float (1 lsl top) in
+  let cx = int_of_float (nx *. n) and cy = int_of_float (ny *. n) in
+  if l.places_at <> Dem_stack.changes l.source then forget_places l;
+  let slot =
+    (cy land (places_side - 1) * places_side) + (cx land (places_side - 1))
+  and key = (cy lsl 15) lor cx in
+  match Array.unsafe_get l.places slot with
+  | (Nowhere | At _) as p when Array.unsafe_get l.place_keys slot = key -> p
+  | _ ->
+      let rec find_z z =
+        if z < lo then Nowhere
+        else
+          match
+            Dem_stack.find l.source z (cx lsr (top - z)) (cy lsr (top - z))
+          with
+          | Some idx -> (
+              match status l idx with
+              | Resident r -> At (r, z)
+              | _ -> find_z (z - 1))
+          | None -> find_z (z - 1)
+      in
+      let p = find_z top in
+      Array.unsafe_set l.place_keys slot key;
+      Array.unsafe_set l.places slot p;
+      p
+
+let sample_resident (r : resident) z ~nx ~ny =
+  let n = float (1 lsl z) in
+  let gx = nx *. n and gy = ny *. n in
+  let u = gx -. Float.floor gx and v = gy -. Float.floor gy in
+  let px = Float.max 2. (Float.min 257.999 (2. +. (256. *. u)))
+  and py = Float.max 2. (Float.min 257.999 (2. +. (256. *. v))) in
+  let ix = int_of_float px and iy = int_of_float py in
+  let fx_t = px -. float ix and fy_t = py -. float iy in
+  let samples = r.samples in
+  let row0 = (iy * 260) + ix in
+  let row1 = row0 + 260 in
+  let s00 = float (Bytes.get_uint16_le samples (row0 lsl 1))
+  and s10 = float (Bytes.get_uint16_le samples ((row0 + 1) lsl 1))
+  and s01 = float (Bytes.get_uint16_le samples (row1 lsl 1))
+  and s11 = float (Bytes.get_uint16_le samples ((row1 + 1) lsl 1)) in
+  let s0 = s00 +. ((s10 -. s00) *. fx_t)
+  and s1 = s01 +. ((s11 -. s01) *. fx_t) in
+  let s = s0 +. ((s1 -. s0) *. fy_t) in
+  r.base +. (s *. r.step)
+
 let elevation_level_at t (frame : Map_pack.frame) ~fx ~fy =
   match t.state with
   | Loaded l ->
@@ -1410,73 +1487,46 @@ let elevation_level_at t (frame : Map_pack.frame) ~fx ~fy =
       and ny = 0.5 -. ((fy +. frame.origin_y) /. world) in
       if nx <. 0. || nx >=. 1. || ny <. 0. || ny >=. 1. then None
       else
-        let lo, hi = Dem_stack.levels l.source in
-        let n = float (1 lsl hi) in
-        let cx = int_of_float (nx *. n) and cy = int_of_float (ny *. n) in
-        let rec find_z z =
-          if z < lo then Nowhere
-          else
-            match
-              Dem_stack.find l.source z (cx lsr (hi - z)) (cy lsr (hi - z))
-            with
-            | Some idx -> (
-                match status l idx with
-                | Resident r -> At (r, z)
-                | _ -> find_z (z - 1))
-            | None -> find_z (z - 1)
-        in
-        if l.places_at <> Dem_stack.changes l.source then forget_places l;
-        let slot =
-          (cy land (places_side - 1) * places_side) + (cx land (places_side - 1))
-        and key = (cy lsl 15) lor cx in
-        let place =
-          match l.places.(slot) with
-          | (Nowhere | At _) as p when l.place_keys.(slot) = key -> p
-          | _ ->
-              let p = find_z hi in
-              l.place_keys.(slot) <- key;
-              l.places.(slot) <- p;
-              p
-        in
-        (match place with
+        (match lookup_place l ~nx ~ny with
         | Unknown | Nowhere -> None
-        | At (r, z) ->
-            let n = float (1 lsl z) in
-            let gx = nx *. n and gy = ny *. n in
-            let u = gx -. Float.floor gx and v = gy -. Float.floor gy in
-            let px = Float.max 2. (Float.min 257.999 (2. +. (256. *. u)))
-            and py = Float.max 2. (Float.min 257.999 (2. +. (256. *. v))) in
-            let ix = int_of_float px and iy = int_of_float py in
-            let fx_t = px -. float ix and fy_t = py -. float iy in
-            let get x y =
-              float (Bytes.get_uint16_le r.samples (((y * 260) + x) lsl 1))
-            in
-            let s00 = get ix iy
-            and s10 = get (ix + 1) iy
-            and s01 = get ix (iy + 1)
-            and s11 = get (ix + 1) (iy + 1) in
-            let s0 = s00 +. ((s10 -. s00) *. fx_t)
-            and s1 = s01 +. ((s11 -. s01) *. fx_t) in
-            let s = s0 +. ((s1 -. s0) *. fy_t) in
-            Some (r.base +. (s *. r.step), z))
+        | At (r, z) -> Some (sample_resident r z ~nx ~ny, z))
   | _ -> None
 
+let elevation_nan t (frame : Map_pack.frame) ~fx ~fy =
+  match t.state with
+  | Loaded l ->
+      let world = Mercator.radius *. 2. *. Float.pi in
+      let nx = ((fx +. frame.origin_x) /. world) +. 0.5
+      and ny = 0.5 -. ((fy +. frame.origin_y) /. world) in
+      if nx <. 0. || nx >=. 1. || ny <. 0. || ny >=. 1. then Float.nan
+      else
+        (match lookup_place l ~nx ~ny with
+        | Unknown | Nowhere -> Float.nan
+        | At (r, z) -> sample_resident r z ~nx ~ny)
+  | _ -> Float.nan
+
+let elevation_above_nan ~floor t (frame : Map_pack.frame) ~fx ~fy =
+  match t.state with
+  | Loaded l ->
+      let world = Mercator.radius *. 2. *. Float.pi in
+      let nx = ((fx +. frame.origin_x) /. world) +. 0.5
+      and ny = 0.5 -. ((fy +. frame.origin_y) /. world) in
+      if nx <. 0. || nx >=. 1. || ny <. 0. || ny >=. 1. then Float.nan
+      else
+        (match lookup_place l ~nx ~ny with
+        | Unknown | Nowhere -> Float.nan
+        | At (r, z) ->
+            if r.max_h <=. floor then r.max_h
+            else sample_resident r z ~nx ~ny)
+  | _ -> Float.nan
+
 let elevation_at t frame ~fx ~fy =
-  Option.map fst (elevation_level_at t frame ~fx ~fy)
+  let h = elevation_nan t frame ~fx ~fy in
+  if Float.is_nan h then None else Some h
 
 let max_elevation t =
   match t.state with
   | Loaded l ->
-      if l.max_h_dirty then begin
-        let m = ref Float.neg_infinity in
-        Int_tbl.iter
-          (fun _ st ->
-            match st with
-            | Resident r -> if r.max_h >. !m then m := r.max_h
-            | _ -> ())
-          l.states;
-        l.max_h <- !m;
-        l.max_h_dirty <- false
-      end;
+      ensure_stats l;
       l.max_h
   | _ -> Float.neg_infinity

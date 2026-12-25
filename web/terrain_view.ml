@@ -20,6 +20,9 @@ type target = {
   mutable drawn : (Camera.t * int) option;
       (** The view from above, and the version of what it shows. *)
   mutable contents : contents;
+  mutable src_chunks : int;
+  mutable src_tiles : int;
+  mutable src_trees : int;
   mutable kinds : WebGL.texture Js.t option;
       (** What the ground is made of, half as wide, for the steep sides. *)
   mutable slopes : WebGL.texture Js.t option;  (** {!draw_slopes} *)
@@ -643,7 +646,7 @@ let make_pictures t n =
           gl##texStorage2D gl##._TEXTURE_2D_ levels
             (if distant then gl##._RGBA8_ else gl##._RGB8_)
             pw ph;
-          { tex; tw = pw; th = ph; drawn = None; contents = { chunks = []; tiles = [] }; kinds = None; slopes = None; interval = 0. })
+          { tex; tw = pw; th = ph; drawn = None; contents = { chunks = []; tiles = [] }; src_chunks = -1; src_tiles = -1; src_trees = -1; kinds = None; slopes = None; interval = 0. })
   end
 
 (* Keeps what was just drawn. *)
@@ -782,8 +785,9 @@ let heights_from_above t (cam : Camera.t) layer =
 (* The pictures lie on the ground: they stay right as the view moves, as far as they
    reach. So at most one is drawn a frame, the near one every other time, but for those
    that would be missed. *)
-let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0
-    ~exaggeration ~ready ~stamp ~heights ~slopes ~kinds ~picture =
+let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
+    ~tree_stamp ~contents ~h0 ~exaggeration ~ready ~stamp ~heights ~slopes
+    ~kinds ~picture =
   let wanted = v.pictures in
   let n = Array.length wanted in
   make_pictures t n;
@@ -842,7 +846,19 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0
     && Float.abs (Camera.difference c.bearing w.bearing) <=. turn
   in
   let same i c n =
-    n = version && not (news (contents i c) t.pictures.(i).contents)
+    if n <> version then false
+    else
+      let p = t.pictures.(i) in
+      let sc = chunk_stamp i and st = stamp i in
+      if sc = p.src_chunks && st = p.src_tiles && tree_stamp = p.src_trees then
+        true
+      else if news (contents i c) p.contents then false
+      else begin
+        p.src_chunks <- sc;
+        p.src_tiles <- st;
+        p.src_trees <- tree_stamp;
+        true
+      end
   in
   let exact i =
     match t.pictures.(i).drawn with
@@ -955,6 +971,9 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0
       take t i
     end;
     p.contents <- contents i c;
+    p.src_chunks <- chunk_stamp i;
+    p.src_tiles <- stamp i;
+    p.src_trees <- tree_stamp;
     p.drawn <- Some ({ c with cx = c.cx }, version)
   in
   let all = List.filter can (List.init n (fun i -> n - 1 - i)) in

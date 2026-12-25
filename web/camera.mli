@@ -30,6 +30,10 @@ type t = {
   mutable ground : float -> float -> float;
       (** The ground at a point of the frame above that at the centre, Mercator
           metres; only when tilted. *)
+  mutable ground_above : float -> float -> float -> float;
+      (** [ground_above floor x y]: like {!ground}, but may return an upper
+          bound [<= floor] without interpolating when the covering DEM tile
+          cannot exceed [floor]. *)
   mutable flat_ground : bool;
       (** [true] when {!ground} is identically 0 (no relief), allowing O(1)
           raycasts and horizon occlusion checks. *)

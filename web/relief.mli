@@ -111,6 +111,16 @@ val elevation_at :
 (** Bilinearly interpolates the elevation in metres at map-frame coordinates
     [(fx, fy)] from the finest resident DEM tile covering it, if available. *)
 
+val elevation_nan :
+  t -> Map_format.Map_pack.frame -> fx:float -> fy:float -> float
+(** Allocation-free {!elevation_at}: returns [Float.nan] when no resident tile
+    covers [(fx, fy)]. *)
+
+val elevation_above_nan :
+  floor:float -> t -> Map_format.Map_pack.frame -> fx:float -> fy:float -> float
+(** Like {!elevation_nan}, but if the covering tile's maximum elevation is at
+    most [floor], returns that upper bound without bilinearly sampling the tile. *)
+
 val max_elevation : t -> float
 (** Maximum elevation in metres across currently resident DEM tiles, or
     [Float.neg_infinity] when none are resident. *)

@@ -16,6 +16,7 @@ type t = {
   mutable tcos : float;
   mutable tsin : float;
   mutable ground : float -> float -> float;
+  mutable ground_above : float -> float -> float -> float;
   mutable flat_ground : bool;
   mutable max_ground : float;
 }
@@ -37,6 +38,7 @@ let create () =
     tcos = 1.;
     tsin = 0.;
     ground = (fun _ _ -> 0.);
+    ground_above = (fun _ _ _ -> 0.);
     flat_ground = true;
     max_ground = Float.infinity;
   }
@@ -123,17 +125,24 @@ let behind ?(limit = Float.infinity) c (x, y) =
     let ex = c.cx +. ex and ey = c.cy +. ey and ez = d *. c.tcos /. s in
     let z = c.ground x y +. (0.02 *. ez) in
     let cap = limit *. ez in
-    if Float.is_finite limit && ez >=. z && c.max_ground -. z <=. cap then
+    let finite = Float.is_finite limit in
+    if finite && ez >=. z && c.max_ground -. z <=. cap then
       (c.max_ground -. z) /. ez
     else begin
       let most = ref Float.neg_infinity in
       let n = 40 in
+      let inv_nn = 0.7 /. float (n * n) in
+      let dx = ex -. x and dy = ey -. y and dz = ez -. z in
       let i = ref 2 in
       while !i <= n && !most <=. cap do
         let fi = float !i in
-        let t = 0.7 *. fi *. fi /. float (n * n) in
-        let g = c.ground (x +. (t *. (ex -. x))) (y +. (t *. (ey -. y))) in
-        let v = g -. z -. (t *. (ez -. z)) in
+        let t = fi *. fi *. inv_nn in
+        let ray = z +. (t *. dz) in
+        let px = x +. (t *. dx) and py = y +. (t *. dy) in
+        let g =
+          if finite then c.ground_above (ray +. cap) px py else c.ground px py
+        in
+        let v = g -. ray in
         if v >. !most then most := v;
         incr i
       done;

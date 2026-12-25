@@ -242,6 +242,8 @@ val draw :
   ?size:int * int ->
   ?stage:stage ->
   ?ground:(float -> float -> float) ->
+  ?ground_stamp:int ->
+  ?h0:float ->
   t ->
   Camera.t ->
   chunk list list ->

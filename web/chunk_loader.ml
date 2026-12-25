@@ -1519,6 +1519,8 @@ let sees t (cam : Camera.t) l =
         ~max_y:b.max_y)
     l
 
+let touched t = t.touched
+
 let drawn_in t cam =
   match List.rev t.drawn with
   | [] -> []

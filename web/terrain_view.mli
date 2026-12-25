@@ -35,6 +35,8 @@ val update :
   Camera.t ->
   views ->
   version:int ->
+  chunk_stamp:(int -> int) ->
+  tree_stamp:int ->
   contents:(int -> Camera.t -> contents) ->
   h0:float ->
   exaggeration:(int -> float) ->
