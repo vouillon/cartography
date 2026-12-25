@@ -8,16 +8,18 @@ open Js_of_ocaml
    there is no open water around: a river would be dark from bank to bank. *)
 let shade =
   {|#version 300 es
-precision highp float;
+precision mediump float;
 uniform mediump sampler2D u_tex;
-uniform vec2 u_reach;    // two standard deviations of the blur
-uniform vec2 u_texel;
+uniform highp vec2 u_reach;    // two standard deviations of the blur
+uniform highp vec2 u_texel;
 out vec4 o_colour;
-float at(vec2 p) { return texture(u_tex, p).r; }
+float at(highp vec2 p) { return texture(u_tex, p).r; }
 void main() {
-  vec2 p = gl_FragCoord.xy * u_texel;
-  float here = at(p), open = here;
-  vec2 x = vec2(u_reach.x, 0.0), y = vec2(0.0, u_reach.y), d = 0.7071 * u_reach;
+  highp vec2 p = gl_FragCoord.xy * u_texel;
+  float here = at(p);
+  if (here >= 1.0) { o_colour = vec4(0.0); return; }
+  float open = here;
+  highp vec2 x = vec2(u_reach.x, 0.0), y = vec2(0.0, u_reach.y), d = 0.7071 * u_reach;
   open = max(open, max(max(at(p + x), at(p - x)), max(at(p + y), at(p - y))));
   open = max(open, max(max(at(p + d), at(p - d)),
                        max(at(p + vec2(d.x, -d.y)), at(p + vec2(-d.x, d.y)))));
@@ -28,10 +30,10 @@ void main() {
 
 let tint =
   {|#version 300 es
-precision highp float;
+precision mediump float;
 uniform mediump sampler2D u_shore;
-uniform vec4 u_map;       // device pixels to the texture: scale, offset
-uniform vec4 u_colour;    // premultiplied
+uniform highp vec4 u_map;       // device pixels to the texture: scale, offset
+uniform mediump vec4 u_colour;  // premultiplied
 out vec4 o_colour;
 void main() {
   o_colour = u_colour * texture(u_shore, gl_FragCoord.xy * u_map.xy + u_map.zw).r;

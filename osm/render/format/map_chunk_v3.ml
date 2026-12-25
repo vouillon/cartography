@@ -544,6 +544,9 @@ let tail_sections tail =
 (* The features are not told by the tail: counted from its ids. *)
 let read_tail tail =
   let info, ids, _ = tail_sections tail in
+  let id_len = String.length ids in
+  if id_len > 0 && Char.code ids.[id_len - 1] >= 128 then
+    fail "feat_id_delta: truncated varint";
   let nf = ref 0 in
   String.iter (fun c -> if Char.code c < 128 then incr nf) ids;
   wrap (fun () -> (Bp32.decode_rle3 info ~count:!nf, ids))

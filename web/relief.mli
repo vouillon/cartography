@@ -70,13 +70,16 @@ val draw :
   t ->
   Map_format.Map_pack.frame ->
   dark:bool ->
+  ?depth:float ->
   Camera.t ->
   int
 (** Draw the visible tiles, returning the number of draws. Expects premultiplied
     blending. Changes the program, VAO and texture units 0 and 1. [dark]: the
-    contour ink is for a dark map. Without [cliffs], no contour lines on the steep
-    sides; without [shade], these lines alone. [slopes]: instead of all this, the way down
-    towards the east and the north, as steep as it is shaded; without blending. *)
+    contour ink is for a dark map. [depth]: NDC z (default 0.) for Early-Z
+    rejection against closer opaque layers. Without [cliffs], no contour lines
+    on the steep sides; without [shade], these lines alone. [slopes]: instead of
+    all this, the way down towards the east and the north, as steep as it is
+    shaded; without blending. *)
 
 val contrast : t -> zoom:float -> float
 (** For [shade_glsl]. *)

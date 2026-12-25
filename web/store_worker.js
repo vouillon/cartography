@@ -365,6 +365,55 @@ function scheduleCompact() {
   }).catch(() => {});
 }
 
+function storeMany(items) {
+  const todo = [];
+  const ok = new Array(items.length).fill(true);
+  const tNow = now();
+  let touched = false;
+  for (let i = 0; i < items.length; i++) {
+    const [key, bytes] = items[i];
+    if (entries.has(key)) {
+      entries.get(key).atime = tNow;
+      touched = true;
+    } else {
+      todo.push([i, key, bytes]);
+    }
+  }
+  if (!todo.length) {
+    if (touched) schedulePersist(15000);
+    return Promise.resolve(ok);
+  }
+  return enqueue(async () => {
+    const added = [];
+    const t0 = performance.now();
+    for (const [i, key, bytes] of todo) {
+      if (entries.has(key)) continue;
+      try {
+        const slab = await ensureActiveSlab(bytes.length);
+        const offset = writeToSlab(slab, bytes);
+        entries.set(key, { size: bytes.length, atime: now(), slab: slab.name, offset });
+        totalBytes += bytes.length;
+        if (pinned(key)) pinnedTotalBytes += bytes.length;
+        counters.puts++;
+        counters.putBytes += bytes.length;
+        added.push(key);
+      } catch {
+        ok[i] = false;
+      }
+    }
+    counters.writeMs += performance.now() - t0;
+    if (added.length) {
+      post({ ev: 'added', keys: added });
+      evict();
+      schedulePersist(1000);
+    }
+    return ok;
+  }).catch(() => {
+    for (const [i] of todo) ok[i] = false;
+    return ok;
+  });
+}
+
 function store(key, bytes) {
   if (entries.has(key)) {
     entries.get(key).atime = now();
@@ -1374,7 +1423,7 @@ onmessage = (ev) => {
     const portId = nextPortId++;
     port.onmessage = (e) => {
       const r = e.data;
-      if (r.op !== 'get' && r.op !== 'put' && r.op !== 'fetch' && r.op !== 'abort') return;
+      if (r.op !== 'get' && r.op !== 'put' && r.op !== 'putMany' && r.op !== 'fetch' && r.op !== 'abort') return;
       r.port = port;
       r.portId = portId;
       onmessage({ data: r });
@@ -1435,6 +1484,27 @@ onmessage = (ev) => {
               return reply(m, { id: m.id, ok: false });
             }
             return store(m.key, bytes).then((saved) => reply(m, { id: m.id, ok: saved }));
+          }));
+        }
+        case 'putMany': {
+          const items = m.items.map(([key, buf]) => [key, new Uint8Array(buf)]);
+          return tracked(verifyAll(items).then((flags) => {
+            const valid = [];
+            const validIdx = [];
+            const res = new Array(items.length).fill(false);
+            for (let i = 0; i < items.length; i++) {
+              if (flags[i]) {
+                valid.push(items[i]);
+                validIdx.push(i);
+              } else {
+                counters.stale++;
+              }
+            }
+            if (!valid.length) return reply(m, { id: m.id, ok: res });
+            return storeMany(valid).then((saved) => {
+              for (let j = 0; j < validIdx.length; j++) res[validIdx[j]] = saved[j];
+              return reply(m, { id: m.id, ok: res });
+            });
           }));
         }
         case 'remove': remove(m.keys); return post({ id: m.id });

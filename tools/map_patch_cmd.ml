@@ -77,8 +77,14 @@ let run ~dir ~chain old_file new_file k =
     (* Its patches are published; its name may be another one. *)
     Printf.printf "%s and %s are the same: no patches\n" old_file new_file;
     if not (List.is_empty steps) then
-      Out_channel.with_open_bin (k.chain_file map ~dir) (fun oc ->
-          Out_channel.output_string oc (Chain.to_string steps))
+      let file = k.chain_file map ~dir in
+      let tmp = file ^ ".tmp" in
+      Fun.protect
+        ~finally:(fun () -> if Sys.file_exists tmp then Sys.remove tmp)
+        (fun () ->
+          Out_channel.with_open_bin tmp (fun oc ->
+              Out_channel.output_string oc (Chain.to_string steps));
+          Sys.rename tmp file)
   end
   else print old_file new_file (k.write ~steps ~old map)
 

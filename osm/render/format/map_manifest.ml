@@ -73,6 +73,7 @@ let has_extras e =
   Array.length e.sets > 0
   || Array.length e.icons > 0
   || Array.length e.class_icon > 0
+  || not (String.equal e.icons_file "")
 
 type content_hash = Blake2b_128 | Sha256_128
 
@@ -898,7 +899,8 @@ let box_levels_equal (a : box array array) (b : box array array) =
 
 let check_extras t =
   let e = t.extras in
-  if String.contains e.icons_file '/' then fail "icons_file %S" e.icons_file;
+  if (not (String.equal e.icons_file "")) && not (Parts.is_name e.icons_file)
+  then fail "icons_file %S" e.icons_file;
   if has_extras e && not (t.chunk_format = 3 && is_sha256 t.content_hash) then
     fail "label sets and icons with chunks of format %d" t.chunk_format;
   Array.iteri

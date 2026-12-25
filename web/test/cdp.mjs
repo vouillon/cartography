@@ -43,6 +43,9 @@ const slots = Number(process.env.OSM_NG_SOFTWARE_BROWSERS ?? Math.max(1, Math.fl
 const slotDir = join(process.env.XDG_RUNTIME_DIR || tmpdir(), `osm-ng-browsers-${process.getuid?.() ?? ''}`);
 const BUSY = 75;
 let open = 0; // this process's browsers in software
+// No browser outlives this process, not even one that was starting when it ended.
+const spawned = new Set();
+process.on('exit', () => { for (const p of spawned) p.kill('SIGKILL'); });
 
 // Starts a browser: { proc, ws }, ws its DevTools endpoint, or null when no slot is free
 // and wait is false. A process that has a browser does not wait for a slot, which could be
@@ -51,6 +54,8 @@ export async function spawnBrowser(bin, args, gl, { wait = true } = {}) {
   const software = gl === 'swiftshader';
   const attempt = async (cmd, argv) => {
     const proc = spawn(cmd, argv, { stdio: ['ignore', 'ignore', 'pipe'] });
+    spawned.add(proc);
+    proc.once('exit', () => spawned.delete(proc));
     let stderr = '', error = null;
     proc.on('error', (e) => (error = e));
     proc.stderr.on('data', (d) => (stderr += d));

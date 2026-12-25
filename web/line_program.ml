@@ -437,17 +437,13 @@ uniform highp int u_mode;
 uniform vec4 u_dash;
 uniform float u_offset;
 uniform mediump sampler2D u_ramp;  // mode -3: colours along the line
+uniform mediump sampler2D u_noise; // mode 6: 256x256 lattice noise LUT on unit 2
 out vec4 o_colour;
-float hash(vec2 p) {
-  vec3 q = fract(vec3(p.xyx) * 0.1031);
-  q += dot(q, q.yzx + 33.33);
-  return fract((q.x + q.y) * q.z);
-}
 float noise(vec2 p) {
   vec2 i = floor(p), f = p - i;
   f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
-             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+  vec4 h = texelFetch(u_noise, ivec2(i) & 255, 0);
+  return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
 }
 void main() {
   if (u_mode == -2) {
@@ -743,6 +739,7 @@ let create (gl : Gl.ctx) =
   gl##useProgram p;
   gl##uniform1i points 0;
   gl##uniform1i (Gl.uniform gl p "u_dist") 1;
+  gl##uniform1i (Gl.uniform gl p "u_noise") 2;
   gl##uniform1i (Gl.uniform gl p "u_ramp") 4;
   gl##activeTexture gl##._TEXTURE1;
   let empty = storage gl ~width:1 ~capacity:1 in

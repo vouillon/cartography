@@ -12,6 +12,8 @@ type shelf = {
   mutable dx0 : int;
   mutable dx1 : int;
       (** Columns drawn and not uploaded yet (none when [dx1 <= dx0]). *)
+  mutable gpu_dirty : bool;
+      (** Evicted shelf whose GPU rows need a single clear before reuse. *)
 }
 
 type stats = {
@@ -87,8 +89,8 @@ type t = {
   waiting : int Pair_tbl.t;  (** Images asked and not uploaded: their [seq]. *)
   sent : slot Int_tbl.t;
       (** By [seq]: the key and place of each image asked. *)
-  arrived : (int * int * int * Js.Unsafe.any) Queue.t;
-      (** Images drawn, not uploaded yet: [seq], width, height, pixels. *)
+  arrived : (int * img_slice) Queue.t;
+      (** Images drawn, not uploaded yet: [seq] and slice in the batch strip. *)
   mutable seq : int;
   mutable remote_drawn : int;
   (* Images the drawer drew before being asked (those of a result's labels, sent after
@@ -112,6 +114,7 @@ and packer = {
 
 and slot = {
   key : int * string;
+  shelf : shelf;
   px : int;
   py : int;
   iw : int;
@@ -120,7 +123,16 @@ and slot = {
   ch : int;  (** The rectangle cleared: the gutter and the shelf's height. *)
 }
 
-and pre = Coming of float | Drawn of int * int * Js.Unsafe.any
+and img_slice = {
+  buf : Typed_array.arrayBuffer Js.t;
+  stride : int;
+  bx : int;
+  by : int;
+  bw : int;
+  bh : int;
+}
+
+and pre = Coming of float | Drawn of img_slice
 
 and request = {
   r_seq : int;
@@ -508,6 +520,7 @@ let alloc t w h =
               keys = [];
               dx0 = max_int;
               dx1 = 0;
+              gpu_dirty = false;
             }
           in
           t.bottom <- t.bottom + sh + 1;
@@ -540,6 +553,7 @@ let alloc t w h =
                 s.keys;
               s.keys <- [];
               s.sx <- 0;
+              s.gpu_dirty <- true;
               t.evictions <- t.evictions + 1;
               put s)
 
@@ -1045,7 +1059,7 @@ let register t key (s : shelf) ~x ~y ~w ~h =
   let cw, ch = clear_size t ~x0:x ~y0:y ~sh:s.sh w in
   t.seq <- t.seq + 1;
   Pair_tbl.replace t.waiting key t.seq;
-  let sl = { key; px = x; py = y; iw = w; ih = h; cw; ch } in
+  let sl = { key; shelf = s; px = x; py = y; iw = w; ih = h; cw; ch } in
   Int_tbl.replace t.sent t.seq sl;
   (t.seq, sl)
 
@@ -1190,7 +1204,8 @@ let compact t ~keep =
               Option.iter
                 (fun sl ->
                   let cw, ch = clear_size t ~x0:x ~y0:y ~sh:s.sh e.w in
-                  Int_tbl.replace t.sent seq { sl with px = x; py = y; cw; ch })
+                  Int_tbl.replace t.sent seq
+                    { sl with shelf = s; px = x; py = y; cw; ch })
                 (Int_tbl.find_opt slots seq)
           | None -> rects := (e, x, y) :: !rects))
     kept;
@@ -1240,20 +1255,20 @@ let coming_max_ms = 5000.
 let obtain t key s ~x ~y ~w ~h =
   let ((seq, sl) as r) = register t key s ~x ~y ~w ~h in
   match Pair_tbl.find_opt t.pre key with
-  | Some (Drawn (bw, bh, buf)) when fits_pre sl bw bh ->
+  | Some (Drawn slice) when fits_pre sl slice.bw slice.bh ->
       Pair_tbl.remove t.pre key;
-      t.pre_bytes <- t.pre_bytes - (4 * bw * bh);
+      t.pre_bytes <- t.pre_bytes - (4 * slice.bw * slice.bh);
       t.predrawn <- t.predrawn + 1;
-      Queue.add (seq, bw, bh, buf) t.arrived
+      Queue.add (seq, slice) t.arrived
   | Some (Coming at) when now () -. at <=. coming_max_ms ->
       Pair_tbl.remove t.pre key;
       Pair_tbl.replace t.promised key (seq, now ())
   | Some (Coming _) ->
       Pair_tbl.remove t.pre key;
       request t r
-  | Some (Drawn (bw, bh, _)) ->
+  | Some (Drawn slice) ->
       Pair_tbl.remove t.pre key;
-      t.pre_bytes <- t.pre_bytes - (4 * bw * bh);
+      t.pre_bytes <- t.pre_bytes - (4 * slice.bw * slice.bh);
       request t r
   | None -> request t r
 
@@ -1331,8 +1346,9 @@ let send t =
         [| Js.Unsafe.inject reqs##.buffer |]
   | _ -> ()
 
-(* The drawer's side: each image drawn on [canvas] (grown as needed) and read; the
-   answer, and the buffers to transfer. *)
+(* The drawer's side: packs all items of the batch onto one compact strip on
+   [canvas] and performs a single [getImageData] readback + single pixel buffer
+   transfer per batch. *)
 let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
     ~(styles : Map_labels.style array) (d : Js.Unsafe.any) =
   let reqs : Typed_array.float64Array Js.t =
@@ -1350,73 +1366,109 @@ let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
   let get_s a i =
     Js.to_string (Js.Optdef.get (Js.array_get a i) (fun () -> Js.string ""))
   in
-  let out = new%js Typed_array.float64Array (3 * n) in
-  let bufs =
-    Array.init n (fun i ->
-        let seq = g i 0 and icon = gi i 1 and halo = g i 2 in
-        let w = gi i 3 and h = gi i 4 and cw = gi i 5 and ch = gi i 6 in
-        let cls = gi i 7 in
-        if cw > Js.Unsafe.get canvas (Js.string "width") then
-          Js.Unsafe.set canvas (Js.string "width") (num (float cw));
-        if ch > Js.Unsafe.get canvas (Js.string "height") then
-          Js.Unsafe.set canvas (Js.string "height") (num (float ch));
-        (try
-           if icon >= 0 then
-             draw_icon ctx
-               ~path:(icon_path paths icons icon)
-               icons.(icon) ~dpr ~x0:0 ~y0:0 ~w ~h ~cw ~ch
-           else
-             let style =
-               if cls >= 0 && cls < Array.length styles then Some styles.(cls)
-               else None
-             in
-             let tracking =
-               match style with Some s -> s.tracking_px *. dpr | None -> 0.
-             in
-             match style with
-             | Some s when is_signs s ->
-                 draw_signs ctx ~font:(get_s fonts i) s ~dpr (get_s texts i)
-                   ~x0:0 ~y0:0 ~w ~h ~cw ~ch
-             | Some ({ shield = Some sh; colour; _ } : Map_labels.style) ->
-                 draw_shield ctx ~font:(get_s fonts i) ~tracking ~sh
-                   ~text_colour:colour ~dpr (get_s texts i) ~x0:0 ~y0:0 ~w ~h
-                   ~cw ~ch
-             | _ ->
-                 draw_text ctx ~font:(get_s fonts i) ~halo ~tracking
-                   (get_s texts i) ~x0:0 ~y0:0 ~w ~h ~cw ~ch
-         with _ ->
-           (* Clear to transparent/black so a failed draw never reads back stale pixels
-              from the previous label in the batch. *)
-           ignore (Js.Unsafe.meth_call ctx "save" [||] : Js.Unsafe.any);
-           set ctx "globalCompositeOperation" (str "source-over");
-           ignore
-             (Js.Unsafe.meth_call ctx "clearRect"
-                [| num 0.; num 0.; num (float cw); num (float ch) |]
-               : Js.Unsafe.any);
-           ignore (Js.Unsafe.meth_call ctx "restore" [||] : Js.Unsafe.any));
-        let img =
-          Js.Unsafe.meth_call ctx "getImageData"
-            [| num 0.; num 0.; num (float cw); num (float ch) |]
-        in
-        List.iteri
-          (fun j v -> Typed_array.set out ((3 * i) + j) (Js.float v))
-          [ seq; float cw; float ch ];
-        Js.Unsafe.get
-          (Js.Unsafe.get img (Js.string "data"))
-          (Js.string "buffer"))
-  in
-  ( Js.Unsafe.obj
-      [|
-        ("rects", Js.Unsafe.inject out);
-        ("bufs", Js.Unsafe.inject (Js.array bufs));
-      |],
-    Array.append [| Js.Unsafe.inject out##.buffer |] bufs )
+  let out = new%js Typed_array.float64Array (5 * n) in
+  if n = 0 then
+    let empty = new%js Typed_array.arrayBuffer 0 in
+    ( Js.Unsafe.obj
+        [|
+          ("rects", Js.Unsafe.inject out);
+          ("strip", Js.Unsafe.inject empty);
+          ("stripW", num 0.);
+        |],
+      [| Js.Unsafe.inject out##.buffer; Js.Unsafe.inject empty |] )
+  else begin
+    let max_w = ref 0 in
+    for i = 0 to n - 1 do
+      let cw = gi i 5 in
+      if cw > !max_w then max_w := cw
+    done;
+    let limit_w = max atlas_w !max_w in
+    let xs = Array.make n 0 and ys = Array.make n 0 in
+    let cx = ref 0 and cy = ref 0 and rh = ref 0 and strip_w = ref 0 in
+    for i = 0 to n - 1 do
+      let cw = gi i 5 and ch = gi i 6 in
+      if !cx > 0 && !cx + cw > limit_w then begin
+        cy := !cy + !rh;
+        cx := 0;
+        rh := 0
+      end;
+      xs.(i) <- !cx;
+      ys.(i) <- !cy;
+      cx := !cx + cw;
+      if !cx > !strip_w then strip_w := !cx;
+      if ch > !rh then rh := ch
+    done;
+    let strip_w = !strip_w and strip_h = !cy + !rh in
+    if strip_w > Js.Unsafe.get canvas (Js.string "width") then
+      Js.Unsafe.set canvas (Js.string "width") (num (float strip_w));
+    if strip_h > Js.Unsafe.get canvas (Js.string "height") then
+      Js.Unsafe.set canvas (Js.string "height") (num (float strip_h));
+    for i = 0 to n - 1 do
+      let seq = g i 0 and icon = gi i 1 and halo = g i 2 in
+      let w = gi i 3 and h = gi i 4 and cw = gi i 5 and ch = gi i 6 in
+      let cls = gi i 7 in
+      let x0 = xs.(i) and y0 = ys.(i) in
+      (try
+         if icon >= 0 then
+           draw_icon ctx
+             ~path:(icon_path paths icons icon)
+             icons.(icon) ~dpr ~x0 ~y0 ~w ~h ~cw ~ch
+         else
+           let style =
+             if cls >= 0 && cls < Array.length styles then Some styles.(cls)
+             else None
+           in
+           let tracking =
+             match style with Some s -> s.tracking_px *. dpr | None -> 0.
+           in
+           match style with
+           | Some s when is_signs s ->
+               draw_signs ctx ~font:(get_s fonts i) s ~dpr (get_s texts i) ~x0
+                 ~y0 ~w ~h ~cw ~ch
+           | Some ({ shield = Some sh; colour; _ } : Map_labels.style) ->
+               draw_shield ctx ~font:(get_s fonts i) ~tracking ~sh
+                 ~text_colour:colour ~dpr (get_s texts i) ~x0 ~y0 ~w ~h ~cw ~ch
+           | _ ->
+               draw_text ctx ~font:(get_s fonts i) ~halo ~tracking
+                 (get_s texts i) ~x0 ~y0 ~w ~h ~cw ~ch
+       with _ ->
+         ignore (Js.Unsafe.meth_call ctx "save" [||] : Js.Unsafe.any);
+         set ctx "globalCompositeOperation" (str "source-over");
+         ignore
+           (Js.Unsafe.meth_call ctx "clearRect"
+              [|
+                num (float x0); num (float y0); num (float cw); num (float ch);
+              |]
+             : Js.Unsafe.any);
+         ignore (Js.Unsafe.meth_call ctx "restore" [||] : Js.Unsafe.any));
+      let o = 5 * i in
+      Typed_array.set out o (Js.float seq);
+      Typed_array.set out (o + 1) (Js.float (float cw));
+      Typed_array.set out (o + 2) (Js.float (float ch));
+      Typed_array.set out (o + 3) (Js.float (float x0));
+      Typed_array.set out (o + 4) (Js.float (float y0))
+    done;
+    let img =
+      Js.Unsafe.meth_call ctx "getImageData"
+        [| num 0.; num 0.; num (float strip_w); num (float strip_h) |]
+    in
+    let strip =
+      Js.Unsafe.get (Js.Unsafe.get img (Js.string "data")) (Js.string "buffer")
+    in
+    ( Js.Unsafe.obj
+        [|
+          ("rects", Js.Unsafe.inject out);
+          ("strip", strip);
+          ("stripW", num (float strip_w));
+        |],
+      [| Js.Unsafe.inject out##.buffer; strip |] )
+  end
 
 (* Images drawn in advance (Label_worker: a result's, after it): announced first, keys
    [ecls]/[etexts] (an icon [i]: [-1 - i], ""), then drawn, keys [icls]/[itexts] with
-   [rects]/[bufs] as {!draw_batch} gives them. An image whose place was taken while it
-   was coming is queued for upload; the others are kept (at most [pre_max_bytes]: past
-   that, those kept are dropped, and asked if needed). *)
+   [rects]/[strip]/[stripW] as {!draw_batch} gives them. An image whose place was taken
+   while it was coming is queued for upload; the others are kept (at most
+   [pre_max_bytes]: past that, those kept are dropped, and asked if needed). *)
 let pre_max_bytes = 32 lsl 20
 
 let keys_of (d : Js.Unsafe.any) cls_f texts_f =
@@ -1446,20 +1498,19 @@ let offer t (d : Js.Unsafe.any) =
       let keys = keys_of d "icls" "itexts" in
       let rects : Typed_array.float64Array Js.t =
         Js.Unsafe.get d (Js.string "rects")
-      and bufs : Js.Unsafe.any Js.js_array Js.t =
-        Js.Unsafe.get d (Js.string "bufs")
+      and strip : Typed_array.arrayBuffer Js.t =
+        Js.Unsafe.get d (Js.string "strip")
+      and stride =
+        int_of_float (Js.float_of_number (Js.Unsafe.get d (Js.string "stripW")))
       in
       Array.iteri
         (fun i key ->
           let g j =
             int_of_float
-              (Js.float_of_number (Typed_array.unsafe_get rects ((3 * i) + j)))
+              (Js.float_of_number (Typed_array.unsafe_get rects ((5 * i) + j)))
           in
-          let bw = g 1 and bh = g 2 in
-          let buf =
-            Js.Optdef.get (Js.array_get bufs i) (fun () ->
-                Js.Unsafe.inject Js.null)
-          in
+          let bw = g 1 and bh = g 2 and bx = g 3 and by = g 4 in
+          let slice = { buf = strip; stride; bx; by; bw; bh } in
           match Pair_tbl.find_opt t.promised key with
           | Some (seq, _) -> (
               Pair_tbl.remove t.promised key;
@@ -1467,19 +1518,19 @@ let offer t (d : Js.Unsafe.any) =
               | Some sl when fits_pre sl bw bh ->
                   matched := true;
                   t.predrawn <- t.predrawn + 1;
-                  Queue.add (seq, bw, bh, buf) t.arrived
+                  Queue.add (seq, slice) t.arrived
               | Some sl ->
                   matched := true;
                   request t (seq, sl)
               | None -> ())
           | None ->
               (match Pair_tbl.find_opt t.pre key with
-              | Some (Drawn (w, h, _)) ->
-                  t.pre_bytes <- t.pre_bytes - (4 * w * h)
+              | Some (Drawn prev) ->
+                  t.pre_bytes <- t.pre_bytes - (4 * prev.bw * prev.bh)
               | _ -> ());
               if Pair_tbl.mem t.entries key then Pair_tbl.remove t.pre key
               else begin
-                Pair_tbl.replace t.pre key (Drawn (bw, bh, buf));
+                Pair_tbl.replace t.pre key (Drawn slice);
                 t.pre_bytes <- t.pre_bytes + (4 * bw * bh)
               end)
         keys;
@@ -1489,8 +1540,8 @@ let offer t (d : Js.Unsafe.any) =
         Pair_tbl.filter_map_inplace
           (fun _ p ->
             match p with
-            | Drawn (w, h, _) when t.pre_bytes <= pre_max_bytes ->
-                kept_bytes := !kept_bytes + (4 * w * h);
+            | Drawn s when t.pre_bytes <= pre_max_bytes ->
+                kept_bytes := !kept_bytes + (4 * s.bw * s.bh);
                 Some p
             | Drawn _ -> None
             | Coming at -> if at >=. cutoff then Some p else None)
@@ -1504,20 +1555,18 @@ let offer t (d : Js.Unsafe.any) =
 let receive t (d : Js.Unsafe.any) =
   let rects : Typed_array.float64Array Js.t =
     Js.Unsafe.get d (Js.string "rects")
-  and bufs : Js.Unsafe.any Js.js_array Js.t =
-    Js.Unsafe.get d (Js.string "bufs")
+  and strip : Typed_array.arrayBuffer Js.t =
+    Js.Unsafe.get d (Js.string "strip")
+  and stride =
+    int_of_float (Js.float_of_number (Js.Unsafe.get d (Js.string "stripW")))
   in
-  for i = 0 to (rects##.length / 3) - 1 do
+  for i = 0 to (rects##.length / 5) - 1 do
     let g j =
       int_of_float
-        (Js.float_of_number (Typed_array.unsafe_get rects ((3 * i) + j)))
+        (Js.float_of_number (Typed_array.unsafe_get rects ((5 * i) + j)))
     in
     Queue.add
-      ( g 0,
-        g 1,
-        g 2,
-        Js.Optdef.get (Js.array_get bufs i) (fun () -> Js.Unsafe.inject Js.null)
-      )
+      (g 0, { buf = strip; stride; bx = g 3; by = g 4; bw = g 1; bh = g 2 })
       t.arrived
   done
 
@@ -1525,10 +1574,37 @@ let receive t (d : Js.Unsafe.any) =
    still wanted (not evicted since, nor the atlas reset). The number uploaded. *)
 let upload_arrived t ~max_bytes =
   let gl = t.gl in
-  let bytes = ref 0 and n = ref 0 in
+  let bytes = ref 0 and n = ref 0 and cur_row_len = ref 0 in
   let t0 = now () in
+  let row_length v =
+    if v <> !cur_row_len then begin
+      cur_row_len := v;
+      ignore
+        (Js.Unsafe.meth_call gl "pixelStorei"
+           [|
+             Js.Unsafe.get gl (Js.string "UNPACK_ROW_LENGTH"); num (float v);
+           |]
+          : Js.Unsafe.any)
+    end
+  in
+  let sub x y w h (px : Typed_array.uint8Array Js.t) =
+    ignore
+      (Js.Unsafe.meth_call gl "texSubImage2D"
+         [|
+           Js.Unsafe.inject gl##._TEXTURE_2D_;
+           num 0.;
+           num (float x);
+           num (float y);
+           num (float w);
+           num (float h);
+           Js.Unsafe.inject gl##._RGBA;
+           Js.Unsafe.inject gl##._UNSIGNED_BYTE_;
+           Js.Unsafe.inject px;
+         |]
+        : Js.Unsafe.any)
+  in
   while (not (Queue.is_empty t.arrived)) && !bytes < max_bytes do
-    let seq, cw, ch, buf = Queue.pop t.arrived in
+    let seq, slice = Queue.pop t.arrived in
     match Int_tbl.find_opt t.sent seq with
     | None -> ()
     | Some sl -> (
@@ -1536,63 +1612,40 @@ let upload_arrived t ~max_bytes =
         match Pair_tbl.find_opt t.waiting sl.key with
         | Some s when s = seq ->
             Pair_tbl.remove t.waiting sl.key;
-            if cw > 0 && ch > 0 then begin
+            let w = min slice.bw sl.cw and h = min slice.bh sl.ch in
+            if w > 0 && h > 0 then begin
               if !n = 0 then begin
                 gl##activeTexture gl##._TEXTURE0;
                 gl##bindTexture gl##._TEXTURE_2D_ t.texture
               end;
-              let sub x y w h (px : Typed_array.uint8Array Js.t) =
-                ignore
-                  (Js.Unsafe.meth_call gl "texSubImage2D"
-                     [|
-                       Js.Unsafe.inject gl##._TEXTURE_2D_;
-                       num 0.;
-                       num (float x);
-                       num (float y);
-                       num (float w);
-                       num (float h);
-                       Js.Unsafe.inject gl##._RGBA;
-                       Js.Unsafe.inject gl##._UNSIGNED_BYTE_;
-                       Js.Unsafe.inject px;
-                     |]
-                    : Js.Unsafe.any)
-              in
-              let px =
-                new%js Typed_array.uint8Array_fromBuffer (Js.Unsafe.coerce buf)
-              in
-              if cw = sl.cw && ch = sl.ch then sub sl.px sl.py cw ch px
-              else begin
-                (* Drawn in advance ([w + 1] by [h]): its columns that fit the place
-                   (the gutter, unless at the atlas's edge), then the shelf's height
-                   below it cleared. *)
-                let w = min cw sl.cw in
-                let row_length v =
-                  ignore
-                    (Js.Unsafe.meth_call gl "pixelStorei"
-                       [|
-                         Js.Unsafe.get gl (Js.string "UNPACK_ROW_LENGTH");
-                         num (float v);
-                       |]
-                      : Js.Unsafe.any)
-                in
-                if w < cw then row_length cw;
-                sub sl.px sl.py w (min ch sl.ch) px;
-                if w < cw then row_length 0;
-                if sl.ch > ch then begin
-                  let n = 4 * sl.cw * (sl.ch - ch) in
-                  if t.zeros##.length < n then
-                    t.zeros <- new%js Typed_array.uint8Array n;
-                  sub sl.px (sl.py + ch) sl.cw (sl.ch - ch) t.zeros
-                end
+              (* Clear an evicted shelf's GPU rows once instead of issuing a
+                 second clear per pre-drawn label. *)
+              if sl.shelf.gpu_dirty then begin
+                sl.shelf.gpu_dirty <- false;
+                let sh = min sl.shelf.sh (t.ah - sl.shelf.sy) in
+                let need = 4 * t.aw * sh in
+                if t.zeros##.length < need then
+                  t.zeros <- new%js Typed_array.uint8Array need;
+                row_length 0;
+                sub 0 sl.shelf.sy t.aw sh t.zeros
               end;
-              bytes := !bytes + (4 * sl.cw * sl.ch);
+              let byte_off = 4 * ((slice.by * slice.stride) + slice.bx) in
+              let byte_len = 4 * (((h - 1) * slice.stride) + w) in
+              let px =
+                new%js Typed_array.uint8Array_inBuffer
+                  slice.buf byte_off byte_len
+              in
+              row_length (if slice.stride <> w then slice.stride else 0);
+              sub sl.px sl.py w h px;
+              bytes := !bytes + (4 * w * h);
               t.uploads <- t.uploads + 1;
-              t.upload_bytes <- t.upload_bytes + (4 * sl.cw * sl.ch)
+              t.upload_bytes <- t.upload_bytes + (4 * w * h)
             end;
             t.remote_drawn <- t.remote_drawn + 1;
             incr n
         | _ -> ())
   done;
+  row_length 0;
   let dt = now () -. t0 in
   t.raster_ms <- t.raster_ms +. dt;
   t.upload_ms <- t.upload_ms +. dt;

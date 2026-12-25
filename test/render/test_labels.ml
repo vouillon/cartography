@@ -920,7 +920,105 @@ let test_isolation () =
     let z = Labels.isolate shuffled in
     Array.iteri (fun k i -> if z.(k) <> base.(i) then ok := false) perm
   done;
-  check "isolation: independent of the order of the places" !ok ""
+  check "isolation: independent of the order of the places" !ok "";
+  (* Priority inversion: coarse landforms (low floor, low priority) mixed with many
+     fine hamlets (high floor, higher priority) and coarse cities. Verify bit-exact
+     agreement with the O(n^2) specification. *)
+  let rnd2 = Random.State.make [| 42 |] in
+  let mixed =
+    Array.init 200 (fun i ->
+        if i < 15 then
+          p
+            ~priority:(800 + Random.State.int rnd2 200)
+            ~floor:4. ~latest:7. i
+            (Random.State.float rnd2 400_000.)
+            (Random.State.float rnd2 400_000.)
+        else if i < 180 then
+          p
+            ~priority:(200 + Random.State.int rnd2 200)
+            ~floor:(11. +. Random.State.float rnd2 2.)
+            ~latest:15. i
+            (Random.State.float rnd2 400_000.)
+            (Random.State.float rnd2 400_000.)
+        else
+          p
+            ~priority:(50 + Random.State.int rnd2 50)
+            ~floor:5. ~latest:10. i
+            (Random.State.float rnd2 400_000.)
+            (Random.State.float rnd2 400_000.))
+  in
+  let oracle a =
+    let n = Array.length a in
+    let idx = Array.init n Fun.id in
+    Array.sort
+      (fun i j ->
+        let c = Int.compare a.(j).Labels.priority a.(i).priority in
+        if c <> 0 then c else Int.compare a.(i).id a.(j).id)
+      idx;
+    let out = Array.make n 0. in
+    let c = Float.log (Labels.isolation_px *. px0) /. Float.log 2. in
+    let inv_ln2 = 1. /. Float.log 2. in
+    for pos = 0 to n - 1 do
+      let i = idx.(pos) in
+      let pi = a.(i) in
+      let need = ref pi.floor in
+      for prev = 0 to pos - 1 do
+        let j = idx.(prev) in
+        let pj = a.(j) in
+        let zj = out.(j) in
+        let dx = pi.x -. pj.x and dy = pi.y -. pj.y in
+        let d2 = (dx *. dx) +. (dy *. dy) in
+        let z_sep =
+          if d2 <= 0. then infinity else c -. (0.5 *. Float.log d2 *. inv_ln2)
+        in
+        let block = Float.min z_sep pj.until in
+        if block > zj && block > !need then need := block
+      done;
+      out.(i) <-
+        (if pi.floor >= pi.latest then pi.latest
+         else Float.min pi.latest (Float.ceil (!need *. 20.) /. 20.))
+    done;
+    out
+  in
+  let got_mix = Labels.isolate mixed and want_mix = oracle mixed in
+  let mix_ok =
+    Array.for_all2 (fun g w -> Float.abs (g -. w) <= 1e-12) got_mix want_mix
+  in
+  check "isolation: mixed coarse landforms + fine hamlets matches oracle" mix_ok
+    "";
+  (* Also verify parallel fine-run batching before a late coarse landform matches
+     single-domain execution bit-for-bit (n >= 4096 triggers parallel path). *)
+  let big_mixed =
+    Array.init 4500 (fun i ->
+        if i < 20 then
+          p ~priority:(900 + i) ~floor:4. ~latest:7. i
+            (Random.State.float rnd2 400_000.)
+            (Random.State.float rnd2 400_000.)
+        else if i < 4480 then
+          p
+            ~priority:(200 + Random.State.int rnd2 200)
+            ~floor:(11. +. Random.State.float rnd2 2.)
+            ~latest:15. i
+            (Random.State.float rnd2 400_000.)
+            (Random.State.float rnd2 400_000.)
+        else
+          p
+            ~priority:(50 + (i mod 30))
+            ~floor:5. ~latest:10. i
+            (Random.State.float rnd2 400_000.)
+            (Random.State.float rnd2 400_000.))
+  in
+  let seq_big = Labels.isolate big_mixed in
+  let par_big =
+    Fun.protect
+      ~finally:(fun () -> Engine.Config.set_domains 1)
+      (fun () ->
+        Engine.Config.set_domains 2;
+        Labels.isolate big_mixed)
+  in
+  check "isolation: parallel fine runs before late coarse landform = sequential"
+    (Array.for_all2 Float.equal seq_big par_big)
+    ""
 
 (* ---- The placement chain (hysteresis) ---- *)
 

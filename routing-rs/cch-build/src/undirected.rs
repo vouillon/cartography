@@ -27,8 +27,14 @@ impl SymGraph {
                 }
             }
         }
+        let mut total = 0u64;
         for i in 0..n {
-            deg[i + 1] += deg[i];
+            total += u64::from(deg[i + 1]);
+            assert!(
+                total < u64::from(u32::MAX),
+                "SymGraph: too many undirected edge stubs ({total}) for u32 offsets"
+            );
+            deg[i + 1] = total as u32;
         }
         let mut next = deg[..n].to_vec();
         let mut adj = vec![0u32; deg[n] as usize];
@@ -98,8 +104,14 @@ impl SymGraph {
                 }
             }
         }
+        let mut total = 0u64;
         for i in 0..n {
-            deg[i + 1] += deg[i];
+            total += u64::from(deg[i + 1]);
+            assert!(
+                total < u64::from(u32::MAX),
+                "SymGraph: too many undirected edge stubs ({total}) for u32 offsets"
+            );
+            deg[i + 1] = total as u32;
         }
         let mut next = deg[..n].to_vec();
         let mut adj = vec![0u32; deg[n] as usize];

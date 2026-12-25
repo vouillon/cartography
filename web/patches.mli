@@ -59,6 +59,10 @@ val both : plan -> plan -> plan
 val is_empty : plan -> bool
 val keys : plan -> string list
 
+val references : plan -> string list
+(** The keys of the chunks of the version held that {!run} reads from the store
+    (to pin them against eviction until {!run} finishes). *)
+
 val bytes : plan -> float
 (** What {!run} fetches for it. *)
 
@@ -77,9 +81,16 @@ val run : Store.t -> plan -> progress:(float -> unit) -> running
 (** Makes them, in a worker of its own ([patch_worker.ml]), one after the other:
     [progress] is given the bytes of {!bytes} dealt with. *)
 
-val make_pages : Store.t -> t option -> int list -> unit Promise.t
-(** Makes those of these pages that can be, before they are loaded
-    ({!Map_pages.load} fetches the others). *)
+val make_pages :
+  Store.t ->
+  ?map:t * int list ->
+  ?routing:t * int list ->
+  (unit -> 'a Promise.t) ->
+  'a Promise.t
+(** Makes those of these map and routing pages that can be, in one worker, pins
+    them and their references while they are made and while [f] loads them
+    ({!Map_pages.load}, {!Routing.fetch_pages}), and waits for the store mirror
+    to reflect them before calling [f]. Rejected if the network is lost. *)
 
 val max_range : int ref
 (** The longest request ([rangemax], as for the chunks). *)

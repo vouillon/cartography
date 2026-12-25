@@ -5,7 +5,7 @@
 //! ascending rank order, as usual. The result is the sequential one, bit for
 //! bit (same candidates per arc, same tie-breaking).
 
-use cch::customize::{How, Metric, Pair, Up, relax};
+use cch::customize::{How, Metric, Pair, Up, relax, relax_mapped};
 use cch::{Cch, Error, INVALID};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -68,8 +68,18 @@ pub fn customize(
     metric.init(cch, weights)?;
     let (ranges, top) = plan(cch, 8 * threads, 2048);
     let up = Up::of(cch);
-    let n = cch.node_count();
     let (w, how, node_arc) = metric.parts_mut();
+    // Prefix offsets for `top` ranges so each worker only allocates
+    // `(range_len + top_total)` scratch instead of `O(N)` (~1.2 GB/thread on Planet).
+    let mut top_off: Vec<u32> = Vec::with_capacity(top.len() + 1);
+    let mut top_total = 0u32;
+    for &(tb, te) in &top {
+        top_off.push(top_total);
+        top_total += te - tb;
+    }
+    top_off.push(top_total);
+    let top_ref = &top;
+    let top_off_ref = &top_off;
     {
         // Disjoint arc slices, one per range.
         let mut slices: Vec<Mutex<Option<(u32, u32, usize, &mut [Pair], &mut [[How; 2]])>>> =
@@ -101,15 +111,44 @@ pub fn customize(
         std::thread::scope(|s| {
             for _ in 0..threads.min(todo.len()) {
                 s.spawn(|| {
-                    let mut scratch = vec![INVALID; n];
+                    let mut scratch: Vec<u32> = Vec::new();
                     loop {
                         let k = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&i) = todo.get(k) else { break };
                         let Some((b, e, ab, ws, hs)) = slices[i].lock().unwrap().take() else {
                             continue;
                         };
-                        if let Err(err) = relax::<false>(&up, b..e, ab, ws, hs, &mut scratch, |z| z)
-                        {
+                        let local_len = (e - b) as usize;
+                        let need = local_len + top_total as usize;
+                        if scratch.len() < need {
+                            scratch.resize(need, INVALID);
+                        }
+                        let slot = |y: u32| -> Option<usize> {
+                            if y >= b && y < e {
+                                Some((y - b) as usize)
+                            } else {
+                                let idx = top_ref.partition_point(|&(_, te)| te <= y);
+                                if idx < top_ref.len() {
+                                    let (tb, te) = top_ref[idx];
+                                    if y >= tb && y < te {
+                                        return Some(
+                                            local_len + (top_off_ref[idx] + (y - tb)) as usize,
+                                        );
+                                    }
+                                }
+                                None
+                            }
+                        };
+                        if let Err(err) = relax_mapped::<false>(
+                            &up,
+                            b..e,
+                            ab,
+                            ws,
+                            hs,
+                            &mut scratch[..need],
+                            |z| z,
+                            slot,
+                        ) {
                             *failed.lock().unwrap() = Some(err);
                         }
                     }

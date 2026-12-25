@@ -33,6 +33,7 @@ let shade_of_bucket b =
 
 (* The number at the start of [s]. *)
 let number s =
+  let s = String.trim s in
   let n = String.length s in
   let rec stop i =
     if i < n && match s.[i] with '0' .. '9' | '.' -> true | _ -> false then
@@ -47,7 +48,9 @@ let of_tags ~height ~storeys =
   | Some h ->
       let feet =
         match height with
-        | Some s -> String.contains s '\'' || String.ends_with ~suffix:"ft" s
+        | Some s ->
+            let s = String.trim s in
+            String.contains s '\'' || String.ends_with ~suffix:"ft" s
         | None -> false
       in
       level (if feet then 0.3048 *. h else h)
@@ -144,8 +147,16 @@ let slope ~piece ~level =
 let slope_prefix = "building_slope_"
 
 let slope_piece cls =
-  if String.starts_with ~prefix:slope_prefix cls then
-    Some (Char.code cls.[String.length slope_prefix] - Char.code '0')
+  let plen = String.length slope_prefix in
+  let clen = String.length cls in
+  if clen > plen && String.starts_with ~prefix:slope_prefix cls then
+    let d = Char.code cls.[plen] - Char.code '0' in
+    if
+      d >= 0
+      && d < Array.length pieces
+      && (clen = plen + 1 || Char.equal cls.[plen + 1] '_')
+    then Some d
+    else None
   else None
 
 (* Of glass: the same classes, but from every second level only, for their number is

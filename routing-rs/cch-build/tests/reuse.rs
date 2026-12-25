@@ -372,3 +372,44 @@ fn cells_are_kept_until_clearly_out_of_size() {
     }
     assert!(same > 200, "{same}");
 }
+
+/// Joining several small disconnected island pairs across a large graph must
+/// not trigger a full root re-dissection, and remains idempotent on rebuild.
+#[test]
+fn bridging_small_islands_does_not_redo_root() {
+    let mut rng = Rng::new(77);
+    let mut a = EdgeList::grid(&mut rng, 30, 30, 0.9, 0.0);
+    let mut island_roots = Vec::new();
+    for k in 0..8 {
+        let b = EdgeList::grid(&mut rng, 4, 4, 1.0, 0.0);
+        let base = a.n;
+        island_roots.push(base);
+        a.n += b.n;
+        a.edges
+            .extend(b.edges.iter().map(|e| (e.0 + base, e.1 + base)));
+        let dx = 50_000 + k * 20_000;
+        a.lon.extend(b.lon.iter().map(|x| x + dx));
+        a.lat.extend(b.lat);
+    }
+    let mut map = Map::new(a);
+    let cfg = OrderConfig {
+        leaf_size: 32,
+        ..OrderConfig::default()
+    };
+    let (_, p) = first(&map, &cfg);
+    // Bridge four pairs of equal-sized small islands.
+    for pair in island_roots.chunks_exact(2) {
+        map.link(pair[0], pair[1]);
+    }
+    let (cch, q, s) = next(&map, &cfg, &p);
+    cch.validate().unwrap();
+    check_tree_invariants(&cch);
+    let max_redone = s.redone.iter().copied().max().unwrap_or(0);
+    assert!(
+        max_redone < map.ids.len() / 2,
+        "root unexpectedly redone: {max_redone} of {} vertices",
+        map.ids.len()
+    );
+    let (again, q2, _) = next(&map, &cfg, &q);
+    assert!(again == cch && q2 == q);
+}

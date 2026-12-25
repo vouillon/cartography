@@ -19,7 +19,7 @@ pub enum Cause {
 /// The state of a simulated client.
 pub struct Sim<'a> {
     index: &'a [u8],
-    chunks: &'a [u8],
+    chunks: Vec<&'a [u8]>,
     /// The runtime.
     pub r: CellRouter,
     /// Ranges at most this many bytes apart are fetched in one request.
@@ -61,8 +61,13 @@ pub fn project(mf: &Manifest, lon: f64, lat: f64) -> (f64, f64) {
 }
 
 impl<'a> Sim<'a> {
-    /// Opens a root manifest; nothing loaded yet.
+    /// Opens a root manifest backed by a single `.rchunks` slice; nothing loaded yet.
     pub fn new(manifest: &[u8], index: &'a [u8], chunks: &'a [u8], gap: u64) -> Self {
+        Self::new_parts(manifest, index, vec![chunks], gap)
+    }
+
+    /// Opens a root manifest backed by one or more `.rchunks` part slices.
+    pub fn new_parts(manifest: &[u8], index: &'a [u8], chunks: Vec<&'a [u8]>, gap: u64) -> Self {
         let r = CellRouter::from_bytes(manifest).expect("manifest");
         let cells = r.manifest().cell_count();
         let peak_bytes = r.bytes();
@@ -123,13 +128,14 @@ impl<'a> Sim<'a> {
                 .expect("page loads");
         }
 
-        // Chunks from `NAME.rchunks`.
+        // Chunks from `NAME.rchunks` (possibly split across parts).
         chs.sort_unstable_by_key(|&c| self.r.manifest().range(c as usize).expect("chunk").0);
         chs.dedup();
-        let mut end = None::<u64>;
+        let mut cur_part: Option<(usize, u64)> = None;
         for &c in &chs {
             let meta = self.r.manifest().chunk(c as usize).expect("chunk");
             let (b, e) = (meta.offset, meta.offset + meta.length as u64);
+            let (part, _) = cch::cells::part_of(&self.r.manifest().chunk_parts, b);
             let kind = match meta.kind {
                 Chunk::Geom(_) => 0,
                 Chunk::Piece(_) => 1,
@@ -140,16 +146,16 @@ impl<'a> Sim<'a> {
                 }
             };
             self.by_kind[kind] += e - b;
-            match end {
-                Some(x) if b <= x + self.gap => {
+            match cur_part {
+                Some((p, x)) if p == part && b <= x + self.gap => {
                     self.bytes += e.saturating_sub(x);
                     self.by_kind[5] += b.saturating_sub(x);
-                    end = Some(x.max(e));
+                    cur_part = Some((part, x.max(e)));
                 }
                 _ => {
                     self.requests += 1;
                     self.bytes += e - b;
-                    end = Some(e);
+                    cur_part = Some((part, e));
                 }
             }
         }
@@ -162,7 +168,9 @@ impl<'a> Sim<'a> {
         chs.sort_unstable_by_key(|&c| (load_order(self.r.manifest(), c), c));
         for c in chs {
             let (b, e) = self.r.manifest().range(c as usize).expect("chunk");
-            let (buf, l) = boxed(&self.chunks[b as usize..e as usize]);
+            let (p, base) = cch::cells::part_of(&self.r.manifest().chunk_parts, b);
+            let slice = &self.chunks[p][(b - base) as usize..(e - base) as usize];
+            let (buf, l) = boxed(slice);
             self.r.load(c as usize, buf, l, false).expect("chunk loads");
         }
         self.peak_bytes = self.peak_bytes.max(self.r.bytes());

@@ -62,16 +62,18 @@ let growth ~zoom start =
 
 let width_px t frame (l : Map_manifest.layer) ~zoom =
   let p = l.paint in
-  let full = Map_pack.width_px frame p ~zoom in
-  if fades p then full
+  if zoom <. p.min_zoom then 0.
   else
-    let k = growth ~zoom p.min_zoom in
-    if k >=. 1. then full
+    let full = Map_pack.width_px frame p ~zoom in
+    if fades p then full
     else
-      match l.pass with
-      | Casing ->
-          (* The road's own width, and the edges, from a little inside it. *)
-          let road = growth ~zoom (Float.min p.min_zoom t.inline.(l.cls)) in
-          Float.max 0.
-            (((full -. p.extra_px) *. road) -. 1. +. (k *. (p.extra_px +. 1.)))
-      | _ -> k *. full
+      let k = growth ~zoom p.min_zoom in
+      if k >=. 1. then full
+      else
+        match l.pass with
+        | Casing ->
+            (* The road's own width, and the edges, from a little inside it. *)
+            let road = growth ~zoom (Float.min p.min_zoom t.inline.(l.cls)) in
+            Float.max 0.
+              (((full -. p.extra_px) *. road) -. 1. +. (k *. (p.extra_px +. 1.)))
+        | _ -> k *. full

@@ -31,7 +31,7 @@ let memory (m : Memory.usage) =
 
 let render_chunks dir out name chunk_kb fanout snap min_area drop chain
     join_lines labels label_kb format_v3 check_fills work memory_budget domains
-    no_pois poi_label_kb drop_intermediate origin =
+    no_pois poi_label_kb drop_intermediate origin part_size =
   guard (fun () ->
       Option.iter Config.set_domains domains;
       Option.iter
@@ -40,6 +40,14 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain
           | Some b -> Config.set_memory_budget (Some b)
           | None -> failwith ("invalid --memory " ^ m))
         memory_budget;
+      let part_bytes =
+        Option.map
+          (fun s ->
+            match Config.parse_size s with
+            | Some b when b > 0 -> b
+            | _ -> failwith ("invalid --part-size " ^ s))
+          part_size
+      in
       Memory.track ();
       let db = Db.open_ dir in
       let name =
@@ -92,27 +100,44 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain
           poi_label_bytes = poi_label_kb * 1024;
           drop_intermediate;
           origin;
+          part_bytes;
         }
       in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
       (* The tier tables go to the database, or to --work (a read-only source). *)
       let work_db = match work with Some w -> Db.create w | None -> db in
       let tables = Osm_render.Build.tables_of_db db in
-      let m, stats =
-        Chunk_build.build ~options work_db tables ~manifest ~data
+      let m, stats, regions_path, n_regions =
+        Fun.protect
+          ~finally:(fun () ->
+            Osm_render.Build.clear_polygon_classes ();
+            Osm_render.Build.clear_point_flags ())
+          (fun () ->
+            let m, stats =
+              Chunk_build.build ~options ~keep_caches:true work_db tables
+                ~manifest ~data
+            in
+            let regions_path =
+              Filename.remove_extension manifest ^ ".regions.json"
+            in
+            let n_regions =
+              Osm_render.Regions.write_json ~frame:m.frame tables regions_path
+            in
+            Map_extras_cmd.write db tables
+              ~stem:(Filename.remove_extension manifest);
+            (m, stats, regions_path, n_regions))
       in
-      let regions_path = Filename.remove_extension manifest ^ ".regions.json" in
-      let n_regions =
-        Osm_render.Regions.write_json ~frame:m.frame tables regions_path
-      in
-      Map_extras_cmd.write db tables ~stem:(Filename.remove_extension manifest);
       let manifest_bytes = (Unix.stat manifest).st_size in
+      let parts_note =
+        let np = Array.length m.data_parts + 1 in
+        if np > 1 then Printf.sprintf ", %d parts" np else ""
+      in
       Printf.printf
-        "wrote %s (%s, %d chunks), %s (%s), and %s (%d regions): %.2f s CPU, \
+        "wrote %s (%s, %d chunks), %s (%s%s), and %s (%d regions): %.2f s CPU, \
          %.2f s wall\n"
         manifest (kb manifest_bytes) (Array.length m.chunks) data
         (mb (int_of_float m.data_length))
-        regions_path n_regions
+        parts_note regions_path n_regions
         (Sys.time () -. c0)
         (Unix.gettimeofday () -. t0);
       (match stats.lines with
@@ -589,6 +614,17 @@ let render_chunks_cmd =
              share chunks only if they have the same origin: give the previous \
              build's (printed by $(b,osmq map-diff)) if the default moved.")
   in
+  let part_size =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "part-size" ] ~docv:"SIZE"
+          ~doc:
+            "Split the .chunks data file inline into parts of at most SIZE \
+             each (e.g. 2G, 500M) at chunk boundaries, recording data_parts in \
+             the manifest without a post-build copy (default: single .chunks \
+             file).")
+  in
   Cmd.v
     (Cmd.info "render-chunks"
        ~doc:
@@ -614,7 +650,8 @@ let render_chunks_cmd =
           & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
       $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ chain
       $ join_lines $ labels $ label_kb $ format_v3 $ check_fills $ work $ memory
-      $ domains $ no_pois $ poi_label_kb $ drop_intermediate $ origin)
+      $ domains $ no_pois $ poi_label_kb $ drop_intermediate $ origin
+      $ part_size)
 
 let cmds =
   [

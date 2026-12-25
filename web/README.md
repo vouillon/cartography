@@ -1883,10 +1883,9 @@ box jumps away (`Chunk_build.jump`), as it cuts geometry chunks. Luxembourg's la
 take 0.96 MB instead of 3.07 MB. The manifest is unchanged: its record's length is the
 stored (deflated) length, its `prefix` that length too, and the chunk's version says the
 format, so a format-3 map built before still loads (label chunks of version 1). The client
-inflates with `DecompressionStream('deflate-raw')` (`inflate.mli`, which refuses a
+inflates synchronously with `Map_format.Zlib_inflate.raw` (which refuses a
 stream longer or shorter than the length in the header), then reads the body in OCaml
-(`Map_labels.read_body_v2`, strict); the chunk stays loading meanwhile, and a reset drops
-an inflation still running. The offline store keeps the deflated bytes (the hash is
+(`Map_labels.read_body_v2`, strict). The offline store keeps the deflated bytes (the hash is
 theirs). See `bench/m10-france.md`, "Label chunks in format 2".
 
 The client fetches a chunk's first `prefix` bytes only (ranges of several chunks are
@@ -3582,8 +3581,9 @@ A Luxembourg region at z14 around the centre: 55 map and 324 routing chunks, 15.
 downloaded in 1.6 s locally. `navigator.storage.persist()` is asked; headless Chrome
 answers false (no site engagement), so the store is "best effort" there.
 
-Tests: `web/test/offline.sh` (driver `offline.mjs`) runs up to four checks at a time
-(`JOBS=N`; half the cores at most, fewer when memory is short or the machine is busy),
+Tests: `web/test/offline.sh` (driver `offline.mjs`) runs up to six checks at a time
+(`JOBS=N`; three quarters of the cores at most, four when the machine is busy, fewer when
+memory is short),
 each in a process with a server, a site and browser profiles of its own under
 `_build-offline/run` (OPFS lives in the profile; never `/tmp`); (h) and (i) are cut in four
 parts, which repeat the cases that they compare with. `JOBS=1` runs all in turn, which the

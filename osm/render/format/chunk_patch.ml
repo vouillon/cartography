@@ -24,7 +24,9 @@ let apply h ~references ~payload =
   if String.length payload <> h.payload || h.ops > h.payload then
     fail "patch: a payload of %d bytes, not %d" (String.length payload)
       h.payload;
-  let from = String.concat "" references in
+  let from =
+    match references with [ r ] -> r | _ -> String.concat "" references
+  in
   let out = Bytes.create h.size in
   let at = ref 0 and literal = ref h.ops in
   let copy src pos len =
@@ -33,17 +35,22 @@ let apply h ~references ~payload =
     Bytes.blit_string src pos out !at len;
     at := !at + len
   in
-  let ops = String.sub payload 0 h.ops in
   let pos = ref 0 and last = ref false and end_ = ref 0 in
+  let get_op () =
+    if !pos >= h.ops then fail "patch: truncated operations";
+    let v = get payload ~pos in
+    if !pos > h.ops then fail "patch: truncated operations";
+    v
+  in
   while not !last do
-    let n = get ops ~pos in
+    let n = get_op () in
     copy payload !literal n;
     literal := !literal + n;
     last := !pos = h.ops;
     if not !last then begin
-      let move = Bp32.unzigzag32 (get ops ~pos) in
+      let move = Bp32.unzigzag32 (get_op ()) in
       let start = !end_ + move in
-      let length = get ops ~pos in
+      let length = get_op () in
       copy from start length;
       end_ := start + length
     end

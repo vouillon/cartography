@@ -160,7 +160,35 @@ let references ~old_features ~features old m item =
   |> List.map snd |> List.sort Int.compare
 
 (* The old pages that hold the chunks at the same places: of the same tier and kind, the
-   one at the same rank, with the one before or the one after. *)
+   spatially nearest overlapping page (or proportional rank if none overlaps), with the
+   one before or the one after. *)
+let page_box (m : M.t) (p : M.page) =
+  let min_x = ref infinity
+  and min_y = ref infinity
+  and max_x = ref neg_infinity
+  and max_y = ref neg_infinity in
+  for j = p.first to p.first + p.count - 1 do
+    let b = m.chunks.(j).box in
+    if b.min_x <=. b.max_x then begin
+      if b.min_x <. !min_x then min_x := b.min_x;
+      if b.min_y <. !min_y then min_y := b.min_y;
+      if b.max_x >. !max_x then max_x := b.max_x;
+      if b.max_y >. !max_y then max_y := b.max_y
+    end
+  done;
+  {
+    Map_format.Map_chunk.min_x = !min_x;
+    min_y = !min_y;
+    max_x = !max_x;
+    max_y = !max_y;
+  }
+
+let box_distance (a : Map_format.Map_chunk.box) (b : Map_format.Map_chunk.box) =
+  Float.abs (a.min_x -. b.min_x)
+  +. Float.abs (a.min_y -. b.min_y)
+  +. Float.abs (a.max_x -. b.max_x)
+  +. Float.abs (a.max_y -. b.max_y)
+
 let page_references old map =
   let key (p : M.page) = (2 * p.tier) + if p.labels then 1 else 0 in
   (* The pages of each kind, by number. *)
@@ -176,25 +204,75 @@ let page_references old map =
         (List.rev (Option.value ~default:[] (Kind_tbl.find_opt t k)))
   in
   let pages = map.m.paging.pages in
+  let old_pages = old.m.paging.pages in
   let ranks = Array.make (Array.length pages) 0 in
+  let counts = Array.make (Array.length pages) 0 in
+  let old_ranks = Array.make (Array.length old_pages) 0 in
   let of_old = kinds old.m and of_new = kinds map.m in
   let olds =
     Array.init
       (2 * (1 + Array.fold_left (fun n (p : M.page) -> max n p.tier) 0 pages))
       (fun k ->
         (* In the order of their chunks, as Map_manifest checks. *)
-        Array.iteri (fun rank i -> ranks.(i) <- rank) (of_new k);
-        of_old k)
+        let nw = of_new k in
+        let n = Array.length nw in
+        Array.iteri
+          (fun rank i ->
+            ranks.(i) <- rank;
+            counts.(i) <- n)
+          nw;
+        let ol = of_old k in
+        Array.iteri (fun rank i -> old_ranks.(i) <- rank) ol;
+        ol)
   in
+  let old_boxes = Array.map (page_box old.m) old_pages in
+  let dx = map.m.frame.origin_x -. old.m.frame.origin_x
+  and dy = map.m.frame.origin_y -. old.m.frame.origin_y in
   fun item ->
     let i = item - map.chunks in
-    let same = olds.(key pages.(i)) in
-    let page k =
-      if k >= 0 && k < Array.length same then Some (old.chunks + same.(k))
-      else None
-    in
-    let k = ranks.(i) in
-    List.map (List.filter_map page) [ [ k - 1; k ]; [ k; k + 1 ] ]
+    let p = pages.(i) in
+    let same = olds.(key p) in
+    let old_n = Array.length same in
+    if old_n = 0 then []
+    else
+      let page k =
+        if k >= 0 && k < old_n then Some (old.chunks + same.(k)) else None
+      in
+      let k = ranks.(i) and new_n = counts.(i) in
+      let center =
+        let b = page_box map.m p in
+        let tier_ok =
+          if p.labels then p.tier < Array.length old.m.label_tiers
+          else p.tier < Array.length old.m.tiers
+        in
+        if tier_ok && b.min_x <=. b.max_x then
+          let shifted =
+            {
+              Map_format.Map_chunk.min_x = b.min_x +. dx;
+              min_y = b.min_y +. dy;
+              max_x = b.max_x +. dx;
+              max_y = b.max_y +. dy;
+            }
+          in
+          match M.pages_in old.m ~labels:p.labels ~tier:p.tier shifted with
+          | [] ->
+              if new_n <= 1 then min k (old_n - 1)
+              else ((k * (old_n - 1)) + ((new_n - 1) / 2)) / (new_n - 1)
+          | first :: rest ->
+              let best =
+                List.fold_left
+                  (fun (bd, bp) j ->
+                    let d = box_distance old_boxes.(j) shifted in
+                    if d <. bd || (d =. bd && j < bp) then (d, j) else (bd, bp))
+                  (box_distance old_boxes.(first) shifted, first)
+                  rest
+              in
+              old_ranks.(snd best)
+        else if new_n <= 1 then min k (old_n - 1)
+        else ((k * (old_n - 1)) + ((new_n - 1) / 2)) / (new_n - 1)
+      in
+      List.map (List.filter_map page)
+        [ [ center - 1; center ]; [ center; center + 1 ] ]
 
 (* ---- *)
 

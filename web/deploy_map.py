@@ -186,6 +186,7 @@ def check_remote(v, bucket, there):
     def size(name):
         return there.get(f"data/{name}", {}).get("Size")
 
+    missing = []
     for step in v.absent:
         last = step is v.steps[-1]
         try:
@@ -200,8 +201,14 @@ def check_remote(v, bucket, there):
         except Unreadable as e:
             if last:
                 sys.exit(f"{v.chain}: its last step: {e}")
-            print(f"warning: {v.chain.name}: {e}: browsers that hold a version from before "
-                  "this step will fetch whole chunks to update their regions")
+            missing.append(str(e))
+    if len(missing) == 1:
+        print(f"warning: {v.chain.name}: {missing[0]}: browsers that hold a version from before "
+              "this step will fetch whole chunks to update their regions")
+    elif missing:
+        print(f"warning: {v.chain.name}: {len(missing)} earlier steps are not in the bucket "
+              f"(last: {missing[-1]}): browsers that hold a version from before those steps "
+              "will fetch whole chunks to update their regions")
 
 
 def check_previous(v, bucket, there, public):

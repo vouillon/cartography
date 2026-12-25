@@ -154,6 +154,33 @@ let test_places () =
         ("Halt", "Department");
         ("Hamlet", "Department");
         ("Hamlet", "Department");
+      ]);
+  (* Open rings (as geometry/polygons actually stores them), population edge
+     cases, and deterministic tie-breaking on overlapping equal-level areas. *)
+  let open_square x0 y0 x1 y1 = [ (x0, y0); (x1, y0); (x1, y1); (x0, y1) ] in
+  let t_open =
+    tables
+      ~areas:
+        [
+          ("6", "Beta", [ open_square 0. 0. 5. 5. ]);
+          ("6", "Alpha", [ open_square 0. 0. 5. 5. ]);
+          ("4", "Outer", [ [ (0., 0.); (10., 0.); (10., 10.); (0., 10.) ] ]);
+        ]
+      ~nodes:
+        [
+          place "city" "Inside" 2.5 2.5 ~population:"500 (2020)";
+          place "city" "Range" 7.5 2.5 ~population:"100-200";
+          place "city" "Big" 12. 2.5 ~population:"2,133,111";
+        ]
+      ()
+  in
+  let got_open = Places.extract t_open in
+  check "places: open rings closing edge, population parsing, tie-breaking"
+    (List.map
+       (fun (p : Places.place) -> (p.name, p.population, p.area))
+       got_open
+    = [
+        ("Big", 2133111, ""); ("Inside", 500, "Alpha"); ("Range", 100, "Outer");
       ])
 
 (* ---- Metro lines ---- *)
@@ -182,6 +209,23 @@ let test_transit db =
         [
           ("colour", "navy"); ("ref", "C"); ("route", "tram"); ("type", "route");
         ] );
+      (* Two un-mastered tram 1 routes in far-apart cities must not merge. *)
+      ( 16,
+        [
+          ("colour", "red"); ("ref", "1"); ("route", "tram"); ("type", "route");
+        ] );
+      ( 17,
+        [
+          ("colour", "blue"); ("ref", "1"); ("route", "tram"); ("type", "route");
+        ] );
+      (* A proposed route_master suppresses its child route. *)
+      (18, [ ("ref", "D"); ("route", "tram"); ("type", "route") ]);
+      ( 19,
+        [
+          ("route_master", "tram");
+          ("state", "proposed");
+          ("type", "route_master");
+        ] );
     ]
   in
   let members =
@@ -198,6 +242,10 @@ let test_transit db =
       (14, "way", 4, "");
       (15, "way", 4, "");
       (15, "way", 77, "");
+      (16, "way", 6, "");
+      (17, "way", 7, "");
+      (18, "way", 4, "");
+      (19, "relation", 18, "");
     ]
   in
   let tags =
@@ -234,13 +282,19 @@ let test_transit db =
           (3, [ (0.3, 0.1); (0.1, 0.) ]);
           (4, [ (1., 1.); (1.1, 1.) ]);
           (5, [ (5., 5.); (5.1, 5.) ]);
+          (6, [ (2., 45.); (2.05, 45.) ]);
+          (7, [ (13., 52.); (13.05, 52.) ]);
         ]
       ()
   in
   let ls = Transit.extract db t in
-  check "transit: lines A and C only (no bus, nothing proposed)"
-    (List.map (fun (l : Transit.line) -> l.label) ls = [ "A"; "C" ]);
+  check
+    "transit: lines A, C, and two separate city trams 1 (no proposed master)"
+    (List.map (fun (l : Transit.line) -> l.label) ls = [ "A"; "C"; "1"; "1" ]);
   let a = List.hd ls and c = List.nth ls 1 in
+  let t1 = List.nth ls 2 and t2 = List.nth ls 3 in
+  check "transit: far-apart tram 1 routes keep distinct colours"
+    (t1.colour = Some (255, 0, 0) && t2.colour = Some (0, 0, 255));
   let p l = Array.of_list (List.map (fun (x, y) -> (e7 x, e7 y)) l) in
   check "transit: ways joined end to end, turned, each once, simplified"
     (a.paths

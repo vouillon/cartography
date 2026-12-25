@@ -4,7 +4,9 @@ let distance_m lon1 lat1 lon2 lat2 =
   let p1 = rad lat1 and p2 = rad lat2 in
   let dp = p2 -. p1 and dl = rad lon2 -. rad lon1 in
   let s1 = sin (dp /. 2.) and s2 = sin (dl /. 2.) in
-  let a = (s1 *. s1) +. (cos p1 *. cos p2 *. s2 *. s2) in
+  let a =
+    Float.min 1. (Float.max 0. ((s1 *. s1) +. (cos p1 *. cos p2 *. s2 *. s2)))
+  in
   2. *. r *. asin (sqrt a)
 
 let length_dm lons lats =
@@ -30,7 +32,9 @@ let length_dm_sub lons lats ~len =
       let cp2 = cos p2 in
       let dp = p2 -. !p1 and dl = l2 -. !l1 in
       let s1 = sin (dp /. 2.) and s2 = sin (dl /. 2.) in
-      let a = (s1 *. s1) +. (!cp1 *. cp2 *. s2 *. s2) in
+      let a =
+        Float.min 1. (Float.max 0. ((s1 *. s1) +. (!cp1 *. cp2 *. s2 *. s2)))
+      in
       acc := !acc +. (2. *. r *. asin (sqrt a));
       l1 := l2;
       p1 := p2;

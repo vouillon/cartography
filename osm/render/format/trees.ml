@@ -131,7 +131,10 @@ let of_labels styles (ch : Map_labels.t) =
 let along (xy : Map_pack.float32s) ~first ~count ~spacing =
   let out = ref [] in
   let x i = xy.{2 * i} and y i = xy.{(2 * i) + 1} in
-  let step i = Float.hypot (x (i + 1) -. x i) (y (i + 1) -. y i) in
+  let step i =
+    let dx = x (i + 1) -. x i and dy = y (i + 1) -. y i in
+    Float.sqrt ((dx *. dx) +. (dy *. dy))
+  in
   let line a b =
     let length = ref 0. in
     for i = a to b - 1 do
@@ -170,24 +173,24 @@ let along (xy : Map_pack.float32s) ~first ~count ~spacing =
   if first + count - 1 > !start then line !start (first + count - 1);
   Array.of_list (List.rev !out)
 
-module Cells = Hashtbl.Make (struct
-  type t = int * int
+module Int_tbl = Hashtbl.Make (Int)
 
-  let equal (a, b) (c, d) = a = c && b = d
-  let hash (a, b) = a * 73856093 lxor (b * 19349663) land max_int
-end)
+let cell_key cx cy = (cx lsl 15) lxor (cy land 0x7fff)
 
 let merge ~near ~trees ~rows =
   let rows = List.filter (fun a -> Array.length a > 0) rows in
   if List.is_empty rows then Array.concat trees
   else begin
-    let cells = Cells.create 1024 in
-    let cell v = int_of_float (Float.floor (v /. near)) in
+    let cells = Int_tbl.create 1024 in
+    let inv_near = 1. /. near and near2 = near *. near in
+    let cell v = int_of_float (Float.floor (v *. inv_near)) in
     List.iter
       (fun a ->
         for i = 0 to (Array.length a / 3) - 1 do
           let x = a.(3 * i) and y = a.((3 * i) + 1) in
-          Cells.add cells (cell x, cell y) (x, y)
+          let k = cell_key (cell x) (cell y) in
+          let prev = Option.value (Int_tbl.find_opt cells k) ~default:[] in
+          Int_tbl.replace cells k ((x, y) :: prev)
         done)
       trees;
     let free x y =
@@ -195,12 +198,17 @@ let merge ~near ~trees ~rows =
       let ok = ref true in
       for i = cx - 1 to cx + 1 do
         for j = cy - 1 to cy + 1 do
-          if
-            !ok
-            && List.exists
-                 (fun (u, v) -> Float.hypot (u -. x) (v -. y) <. near)
-                 (Cells.find_all cells (i, j))
-          then ok := false
+          if !ok then
+            match Int_tbl.find_opt cells (cell_key i j) with
+            | None -> ()
+            | Some pts ->
+                if
+                  List.exists
+                    (fun (u, v) ->
+                      let dx = u -. x and dy = v -. y in
+                      (dx *. dx) +. (dy *. dy) <. near2)
+                    pts
+                then ok := false
         done
       done;
       !ok

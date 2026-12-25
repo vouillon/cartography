@@ -300,9 +300,14 @@ let routing_graph dir out explain drop =
       in
       Printf.printf "extracting the routing graph of %s\n" dir;
       let vertices, edges =
-        if drop && not explain then
+        if drop then
+          let explain =
+            if explain then
+              Some (fun name q -> Printf.printf "\n%s:\n%s" name (Q.explain q))
+            else None
+          in
           let r =
-            Extract.run_compact ~stage
+            Extract.run_compact ~stage ?explain
               ~drop:(fun p -> if Db.mem db p then Db.drop db p)
               (Extract.in_db db) base
           in
@@ -677,4 +682,5 @@ let () =
              assemble_cmd;
              render_pack_cmd;
            ]
-          @ Index_cmd.cmds @ Routing_pack_cmd.cmds @ Render_chunks_cmd.cmds)))
+          @ Index_cmd.cmds @ Routing_pack_cmd.cmds @ Render_chunks_cmd.cmds
+          @ Build_cmd.cmds)))

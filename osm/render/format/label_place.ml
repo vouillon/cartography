@@ -1148,7 +1148,9 @@ let attempt r i =
         let at =
           if String.equal c.note "" then at
           else
-            let shift = Float.min total c.repeat /. 4. in
+            let shift =
+              (if c.repeat >. 0. then Float.min total c.repeat else total) /. 4.
+            in
             fun s ->
               let before = r.out in
               at s;
@@ -1555,6 +1557,10 @@ let chain ?under ?(rotation = (1., 0.)) ?measure ?min_size ?order ~base cands
   (match under with
   | Some u when u.base <>. base ->
       invalid_arg "Label_place.chain: under a chain of another base"
+  | Some u ->
+      let ux, uy = u.rotation and rx, ry = rotation in
+      if ux <>. rx || uy <>. ry then
+        invalid_arg "Label_place.chain: under a chain of another rotation"
   | _ -> ());
   let cands = if Option.is_some measure then Array.copy cands else cands in
   let n = Array.length cands in

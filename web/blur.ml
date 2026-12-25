@@ -9,17 +9,19 @@ void main() {
 
 let fragment =
   {|#version 300 es
-precision highp float;
+precision mediump float;
 uniform mediump sampler2D u_tex;
-uniform vec2 u_step;     // a texel along the pass
-uniform vec2 u_tap[8];   // offset (texels), weight; the first in the middle
-uniform vec2 u_texel;
+uniform highp vec2 u_step;     // a texel along the pass
+uniform highp vec2 u_tap[8];   // offset (texels), weight; the first in the middle
+uniform int u_taps;            // active tap count (1..8)
+uniform highp vec2 u_texel;
 out vec4 o_colour;
 void main() {
-  vec2 p = gl_FragCoord.xy * u_texel;
+  highp vec2 p = gl_FragCoord.xy * u_texel;
   float s = texture(u_tex, p).r * u_tap[0].y;
   for (int i = 1; i < 8; i++) {
-    vec2 d = u_step * u_tap[i].x;
+    if (i >= u_taps) break;
+    highp vec2 d = u_step * u_tap[i].x;
     s += (texture(u_tex, p + d).r + texture(u_tex, p - d).r) * u_tap[i].y;
   }
   o_colour = vec4(s);
@@ -43,6 +45,8 @@ type t = {
   u_step : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_texel : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_tap : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_taps : int WebGL.uniformLocation Js.t;
+  tap_buf : Typed_array.float32Array Js.t;
   mutable target : target option;
 }
 
@@ -56,6 +60,8 @@ let create gl ~name =
     u_step = Gl.uniform gl p "u_step";
     u_texel = Gl.uniform gl p "u_texel";
     u_tap = Gl.uniform gl p "u_tap[0]";
+    u_taps = Gl.uniform gl p "u_taps";
+    tap_buf = new%js Typed_array.float32Array 16;
     target = None;
   }
 
@@ -113,22 +119,27 @@ let start t ~w ~h =
   gl##clearColor (Js.float 0.) (Js.float 0.) (Js.float 0.) (Js.float 0.);
   gl##clear gl##._COLOR_BUFFER_BIT_
 
-(* A Gaussian, its taps two by two between texels (radius 14 texels). *)
-let taps sigma =
-  let g i = Float.exp (-.float (i * i) /. (2. *. sigma *. sigma)) in
+(* A Gaussian, its taps two by two between texels (radius up to 14 texels). *)
+let fill_taps (buf : Typed_array.float32Array Js.t) sigma =
+  let radius = min 14 (max 1 (int_of_float (Float.ceil (3. *. sigma)))) in
+  let pairs = (radius + 1) / 2 in
+  let g i =
+    if i > radius then 0. else Float.exp (-.float (i * i) /. (2. *. sigma *. sigma))
+  in
   let total = ref (g 0) in
-  for i = 1 to 14 do
+  for i = 1 to radius do
     total := !total +. (2. *. g i)
   done;
-  let a = Array.make 16 0. in
-  a.(1) <- g 0 /. !total;
-  for k = 1 to 7 do
+  Typed_array.set buf 0 (Js.float 0.);
+  Typed_array.set buf 1 (Js.float (g 0 /. !total));
+  for k = 1 to pairs do
     let i = (2 * k) - 1 in
     let s = g i +. g (i + 1) in
-    a.(2 * k) <- (if s >. 0. then float i +. (g (i + 1) /. s) else float i);
-    a.((2 * k) + 1) <- s /. !total
+    let off = if s >. 0. then float i +. (g (i + 1) /. s) else float i in
+    Typed_array.set buf (2 * k) (Js.float off);
+    Typed_array.set buf ((2 * k) + 1) (Js.float (s /. !total))
   done;
-  a
+  pairs + 1
 
 let finish t ~sigma =
   let gl = t.gl in
@@ -161,10 +172,11 @@ let finish t ~sigma =
   gl##uniform2f t.u_texel
     (Js.float (1. /. float g.w))
     (Js.float (1. /. float g.h));
-  let a = taps sigma in
+  let n_taps = fill_taps t.tap_buf sigma in
+  gl##uniform1i t.u_taps n_taps;
   ignore
     (Js.Unsafe.meth_call gl "uniform2fv"
-       [| inj t.u_tap; inj (Js.array (Array.map Js.float a)) |]);
+       [| inj t.u_tap; inj t.tap_buf; inj 0; inj (2 * n_taps) |]);
   let pass src dst x y =
     gl##bindFramebuffer gl##._FRAMEBUFFER dst;
     gl##bindTexture gl##._TEXTURE_2D_ src;

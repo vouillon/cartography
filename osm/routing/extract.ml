@@ -525,6 +525,7 @@ module Raw_edges = struct
   let path = "routing/raw_edges"
   let def = Table.define "raw_edges"
   let way = Table.int def "way"
+  let edge_ord = Table.int def "edge_ord"
   let piece = Table.int def "piece"
   let source_node = Table.int def "source_node"
   let target_node = Table.int def "target_node"
@@ -535,8 +536,8 @@ module Raw_edges = struct
   let dst_lat = Table.int def "dst_lat"
   let dst_flags = Table.int def "dst_flags"
   let length_dm = Table.int def "length_dm"
-  let lons = Table.list def Type.int "lons"
-  let lats = Table.list def Type.int "lats"
+  let _lons = Table.list def Type.int "lons"
+  let _lats = Table.list def Type.int "lats"
 end
 
 module Vertex_end = struct
@@ -553,7 +554,7 @@ let way_to_raw_edges q =
   and lats_col = col ~ty:Type.(list int) "lats0"
   and flags_col = col ~ty:Type.(list int) "flags_list" in
   q
-  |> Q.flat_map_batch "way_to_raw_edges" Raw_edge_out.def
+  |> Q.flat_map_batch ~ordinal:"edge_ord" "way_to_raw_edges" Raw_edge_out.def
        [ nodes_col; lons_col; lats_col; flags_col ] (fun b out ->
          let nodes_v = Slice.Int_list.of_slice (Batch.column b nodes_col) in
          let lons_v = Slice.Int_list.of_slice (Batch.column b lons_col) in
@@ -674,6 +675,7 @@ let way_to_raw_edges q =
   |> Q.select
        [
          Way_nodes.way;
+         col ~ty:Type.int "edge_ord";
          Raw_edge_out.piece;
          Raw_edge_out.source_node;
          Raw_edge_out.target_node;
@@ -787,7 +789,6 @@ let vertices_of_raw ~raw_edges =
               Profile.all))
 
 let edges_of_raw ~ways ~raw_edges ~vertices =
-  let v_map = Q.scan vertices |> Q.select [ Vertices.node; Vertices.vertex ] in
   let edge_blocked = col ~ty:Type.int "edge_blocked" in
   let travel_time_raw (p : Profile.t) d =
     let blocked = col ~ty:Type.bool (p.name ^ "_e_blocked") in
@@ -812,14 +813,27 @@ let edges_of_raw ~ways ~raw_edges ~vertices =
       q
       (List.mapi (fun i p -> (i, p)) Profile.all)
   in
+  (* Run the ways and vertex lookup joins on scalar columns only so [lons]/[lats]
+     lists are never partitioned or spilled through the two [vertices] lookup joins;
+     keep bare [Q.scan vertices] so projection pushdown yields a direct [Scan]
+     (letting [large_table] partition straight from disk without copying); then
+     re-attach [lons]/[lats] via an in-place streaming merge join on the unique
+     sort key [(way, edge_ord)] of [raw_edges]. *)
   Q.scan raw_edges
   |> Q.join ~on:[ (Raw_edges.way, Ways.way) ] (Q.scan ways)
   |> Q.join
        ~on:[ (Raw_edges.source_node, Vertices.node) ]
-       (v_map |> Q.alias "source")
+       (Q.scan vertices |> Q.alias "source")
   |> Q.join
        ~on:[ (Raw_edges.target_node, Vertices.node) ]
-       (v_map |> Q.alias "target")
+       (Q.scan vertices |> Q.alias "target")
+  |> Q.join
+       ~on:
+         [
+           (Raw_edges.way, Raw_edges.way);
+           (Raw_edges.edge_ord, Raw_edges.edge_ord);
+         ]
+       (Q.scan raw_edges |> Q.alias "geom")
   |> Q.with_column "edge_blocked"
        (E.func2 "edge_blocked" Type.int Type.int Type.int
           (fun a b -> (a lor b) lsr 2)
@@ -839,7 +853,10 @@ let edges_of_raw ~ways ~raw_edges ~vertices =
           @ List.concat_map
               (fun p -> both_directions (fun d -> E.Any (travel_time_raw p d)))
               Profile.all
-          @ [ E.Any Raw_edges.lons; E.Any Raw_edges.lats ]))
+          @ [
+              E.Any (col ~ty:Type.(list int) "geom.lons" |> as_ "lons");
+              E.Any (col ~ty:Type.(list int) "geom.lats" |> as_ "lats");
+            ]))
   |> Q.order_by [ col "source"; Raw_edges.way; Raw_edges.piece ]
 
 (* ---- All of it ---- *)
@@ -871,27 +888,32 @@ let run ?(stage = fun _ f -> f ()) (store : store) base =
 
 type compact_result = { ways : Table.t; vertices : Table.t; edges : Table.t }
 
-let run_compact ?(stage = fun _ f -> f ()) ?(drop = ignore) (store : store) base
-    =
-  let ways =
-    stage "ways" (fun () -> store ~path:Ways.path Ways.def (ways base))
-  in
+let run_compact ?(stage = fun _ f -> f ()) ?explain ?(drop = ignore)
+    (store : store) base =
+  let show name q = Option.iter (fun f -> f name q) explain in
+  let ways_q = ways base in
+  let ways = stage "ways" (fun () -> store ~path:Ways.path Ways.def ways_q) in
+  show "ways" ways_q;
+  let raw_edges_q = raw_edges_query base ~ways in
   let raw_edges =
     stage "raw_edges" (fun () ->
-        store ~path:Raw_edges.path Raw_edges.def (raw_edges_query base ~ways))
+        store ~path:Raw_edges.path Raw_edges.def raw_edges_q)
   in
+  show "raw_edges" raw_edges_q;
   Fun.protect
     ~finally:(fun () ->
       Table.release raw_edges;
       drop Raw_edges.path)
     (fun () ->
+      let vertices_q = vertices_of_raw ~raw_edges in
       let vertices =
         stage "vertices" (fun () ->
-            store ~path:Vertices.path Vertices.def (vertices_of_raw ~raw_edges))
+            store ~path:Vertices.path Vertices.def vertices_q)
       in
+      show "vertices" vertices_q;
+      let edges_q = edges_of_raw ~ways ~raw_edges ~vertices in
       let edges =
-        stage "edges" (fun () ->
-            store ~path:Edges.path Edges.def
-              (edges_of_raw ~ways ~raw_edges ~vertices))
+        stage "edges" (fun () -> store ~path:Edges.path Edges.def edges_q)
       in
+      show "edges" edges_q;
       { ways; vertices; edges })

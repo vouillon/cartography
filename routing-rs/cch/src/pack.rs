@@ -184,6 +184,17 @@ impl<'a> Pack<'a> {
 
     /// Reads and validates a pack.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::from_bytes_impl(bytes, true)
+    }
+
+    /// Reads and validates a pack for cell cutting (`cch cells`), skipping
+    /// the `seg_edge` lookup table (which `cells` validates via bitsets and
+    /// never queries, saving ~8-10 GB RAM and ~20-30 min on Planet).
+    pub fn from_bytes_for_cells(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::from_bytes_impl(bytes, false)
+    }
+
+    fn from_bytes_impl(bytes: &'a [u8], build_seg_edge: bool) -> Result<Self, Error> {
         let c = Container::parse(bytes, MAGIC, VERSION)?;
         let frame = c.f64s("frame", None)?;
         if frame.len() < 7 {
@@ -258,11 +269,14 @@ impl<'a> Pack<'a> {
                         (Some(ru), Some(rv), d) if d != crate::topology::DIR_NONE => {
                             let (lo, hi) = (ru.min(rv), ru.max(rv));
                             let arc = cch.edge_arc[a];
+                            let a_lo = cch.up_first_out[lo as usize];
+                            let a_hi = cch.up_first_out[lo as usize + 1];
                             d == if ru < rv {
                                 crate::topology::DIR_UP
                             } else {
                                 crate::topology::DIR_DOWN
-                            } && cch.arc_tail(arc) == lo
+                            } && arc >= a_lo
+                                && arc < a_hi
                                 && cch.up_head[arc as usize] == hi
                         }
                         _ => false,
@@ -298,7 +312,6 @@ impl<'a> Pack<'a> {
             return Err(Error::Invalid("shape coordinate not finite"));
         }
         // Arcs of each edge; ends from the arcs, which must agree.
-        let tails = graph.tails();
         let mut edge_arcs = vec![[INVALID; 2]; ne];
         let mut edge_ends = vec![[INVALID; 2]; ne];
         let mut edge_length = vec![0u32; ne];
@@ -323,6 +336,7 @@ impl<'a> Pack<'a> {
                 return Err(Error::Invalid("arc_edge: the arcs of an edge disagree"));
             }
         }
+        drop(tails);
         if edge_ends.iter().any(|e| e[0] == INVALID) {
             return Err(Error::Invalid("edge without arc"));
         }
@@ -346,14 +360,31 @@ impl<'a> Pack<'a> {
         }
         // Segments: the first point of a segment and the next one belong to
         // the same edge.
-        let mut seg_edge = Vec::with_capacity(snap_seg.len());
-        for &s in snap_seg.iter() {
-            let e = shape_first.partition_point(|&f| f <= s);
-            if e == 0 || e > ne || s + 1 >= shape_first[e] {
-                return Err(Error::Invalid("snap_seg: not a segment of an edge"));
+        let seg_edge = if build_seg_edge {
+            let mut seg_edge = Vec::with_capacity(snap_seg.len());
+            for &s in snap_seg.iter() {
+                let e = shape_first.partition_point(|&f| f <= s);
+                if e == 0 || e > ne || s + 1 >= shape_first[e] {
+                    return Err(Error::Invalid("snap_seg: not a segment of an edge"));
+                }
+                seg_edge.push((e - 1) as u32);
             }
-            seg_edge.push((e - 1) as u32);
-        }
+            seg_edge
+        } else {
+            // O(P + S) bitset validation without 2.5B random binary searches.
+            let mut is_end = vec![0u64; np.div_ceil(64)];
+            for &end in &shape_first[1..] {
+                let last = (end - 1) as usize;
+                is_end[last / 64] |= 1u64 << (last % 64);
+            }
+            for &s in snap_seg.iter() {
+                let su = s as usize;
+                if su + 1 >= np || (is_end[su / 64] & (1u64 << (su % 64))) != 0 {
+                    return Err(Error::Invalid("snap_seg: not a segment of an edge"));
+                }
+            }
+            Vec::new()
+        };
         Ok(Pack {
             frame,
             profiles,

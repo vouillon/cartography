@@ -74,8 +74,9 @@ type candidate = {
   cls : int;
   text : string;
   note : string;
-      (** Not drawn, and of no effect on the placement: the routes of signs
-          ({!Route_sign.split}). *)
+      (** Not drawn directly, used to identify route signs ({!Route_sign.split})
+          so line placement can try shifted positions beside overlapping names.
+      *)
   line : bool;
   width : float;  (** Of the text's image, CSS pixels. *)
   height : float;

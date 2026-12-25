@@ -156,6 +156,28 @@ let decode_reply s (d : Js.Unsafe.any) : Tri_wasm.decoded * (unit -> unit) =
            (to_int (get d "oOffsetSlices"))
            (4 * slice_count))
   in
+  let tall_rows_padded = to_int (get d "tallRowsPadded") in
+  let tall_rows =
+    if tall_rows_padded <= 0 then None
+    else
+      Some
+        ( new%js Typed_array.uint8Array_inBuffer
+            buf
+            (to_int (get d "oTallRows"))
+            (2 * tall_rows_padded),
+          tall_rows_padded )
+  in
+  let slope_corners_padded = to_int (get d "slopeCornersPadded") in
+  let slope_corners =
+    if slope_corners_padded <= 0 then None
+    else
+      Some
+        ( new%js Typed_array.uint8Array_inBuffer
+            buf
+            (to_int (get d "oSlopeCorners"))
+            (4 * slope_corners_padded),
+          slope_corners_padded )
+  in
   ( {
       Tri_wasm.tier = to_int (get d "tier");
       origin_x = to_float (get d "originX");
@@ -204,6 +226,8 @@ let decode_reply s (d : Js.Unsafe.any) : Tri_wasm.decoded * (unit -> unit) =
       distances;
       offset_points;
       offset_slices;
+      tall_rows;
+      slope_corners;
     },
     make_recycler s buf )
 
@@ -337,8 +361,8 @@ let prestart ?(script = "decode_worker.js") ~count () =
 let discard_prestarted ws = Array.iter terminate_worker ws
 
 let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
-    ?make_store_port ~(wasm_module : Tri_wasm.module_) ~buckets ~dashed
-    ~has_offset ~(smoothing : Tri_wasm.smoothing option) () =
+    ?make_store_port ?tall_config ~(wasm_module : Tri_wasm.module_) ~buckets
+    ~dashed ~has_offset ~(smoothing : Tri_wasm.smoothing option) () =
   let count = max 1 count in
   let workers =
     match prestarted with
@@ -366,6 +390,29 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
             ("smoothClasses", inj (Js.array (Array.map num_i s.smooth_classes)));
           ]
     in
+    let tall_template =
+      Option.map
+        (fun (frame_origin_y, style_rows, slope_kind, slope_base, slope_top) ->
+          let int32_of a =
+            let t = new%js Typed_array.int32Array (Array.length a) in
+            Array.iteri (fun i v -> Typed_array.set t i (Js.number_of_float (float v))) a;
+            t
+          and uint8_of a =
+            let t = new%js Typed_array.uint8Array (Array.length a) in
+            Array.iteri (fun i v -> Typed_array.set t i v) a;
+            t
+          and float32_of a =
+            let t = new%js Typed_array.float32Array (Array.length a) in
+            Array.iteri (fun i v -> Typed_array.set t i (Js.float v)) a;
+            t
+          in
+          ( frame_origin_y,
+            int32_of style_rows,
+            uint8_of slope_kind,
+            float32_of slope_base,
+            float32_of slope_top ))
+        tall_config
+    in
     let init_slot worker =
       let store_port = Option.bind make_store_port (fun f -> f ()) in
       let s =
@@ -389,6 +436,27 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
       let o_buf = offset_a##.buffer##slice 0 offset_a##.byteLength in
       let d_view = new%js Typed_array.int32Array_fromBuffer d_buf
       and o_view = new%js Typed_array.int32Array_fromBuffer o_buf in
+      let tall_args, tall_xfers =
+        match tall_template with
+        | None -> ([], [])
+        | Some (foy, sr, sk, sb, st) ->
+            let sr_b = sr##.buffer##slice 0 sr##.byteLength
+            and sk_b = sk##.buffer##slice 0 sk##.byteLength
+            and sb_b = sb##.buffer##slice 0 sb##.byteLength
+            and st_b = st##.buffer##slice 0 st##.byteLength in
+            let cfg =
+              Js.Unsafe.obj
+                [|
+                  ("buckets", num_i buckets);
+                  ("frameOriginY", num foy);
+                  ("styleRows", inj (new%js Typed_array.int32Array_fromBuffer sr_b));
+                  ("slopeKind", inj (new%js Typed_array.uint8Array_fromBuffer sk_b));
+                  ("slopeBase", inj (new%js Typed_array.float32Array_fromBuffer sb_b));
+                  ("slopeTop", inj (new%js Typed_array.float32Array_fromBuffer st_b));
+                |]
+            in
+            ([ ("tall", cfg) ], [ inj sr_b; inj sk_b; inj sb_b; inj st_b ])
+      in
       let msg =
         Js.Unsafe.obj
           (Array.of_list
@@ -398,7 +466,7 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
                 ("dashed", inj d_view);
                 ("offset", inj o_view);
               ]
-             @ smooth_args
+             @ smooth_args @ tall_args
              @
              match store_port with
              | Some p -> [ ("storePort", p) ]
@@ -408,6 +476,7 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
         Js.array
           (Array.of_list
              ([ inj d_buf; inj o_buf ]
+             @ tall_xfers
              @ match store_port with Some p -> [ p ] | None -> []))
       in
       try

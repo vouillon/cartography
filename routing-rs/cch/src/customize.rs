@@ -133,6 +133,23 @@ pub fn relax<const TIE: bool>(
     node_arc: &mut [u32],
     mid: impl Fn(u32) -> How,
 ) -> Result<(), Error> {
+    relax_mapped::<TIE>(g, xs, arc_base, w, how, node_arc, mid, |y| Some(y as usize))
+}
+
+/// Like [`relax`], mapping each upward head rank `y` through `slot(y)` into a
+/// compact `node_arc` scratch buffer (so parallel subtree customization uses
+/// subtree-local + ancestor scratch instead of `O(N)` per thread).
+#[allow(clippy::too_many_arguments)]
+pub fn relax_mapped<const TIE: bool>(
+    g: &Up,
+    xs: core::ops::Range<u32>,
+    arc_base: usize,
+    w: &mut [Pair],
+    how: &mut [[How; 2]],
+    node_arc: &mut [u32],
+    mid: impl Fn(u32) -> How,
+    slot: impl Fn(u32) -> Option<usize>,
+) -> Result<(), Error> {
     let mut result = Ok(());
     'nodes: for x in xs {
         let (xb, xe) = (
@@ -140,7 +157,13 @@ pub fn relax<const TIE: bool>(
             g.first_out[x as usize + 1] as usize,
         );
         for a in xb..xe {
-            node_arc[g.head_of(a) as usize] = a as u32;
+            let Some(sl) = slot(g.head_of(a)) else {
+                result = Err(Error::Invalid(
+                    "upper triangle not closed: not a chordal completion",
+                ));
+                break 'nodes;
+            };
+            node_arc[sl] = a as u32;
         }
         let (db, de) = (
             g.down_first_out[x as usize] as usize,
@@ -159,7 +182,7 @@ pub fn relax<const TIE: bool>(
             let (wz, wx) = w[zx + 1 - arc_base..].split_at_mut(z_end - zx - 1);
             let off = z_end;
             for (i, &y) in heads.iter().enumerate() {
-                let xy = node_arc[y as usize];
+                let xy = slot(y).map_or(INVALID, |sl| node_arc[sl]);
                 if xy == INVALID {
                     result = Err(Error::Invalid(
                         "upper triangle not closed: not a chordal completion",
@@ -182,7 +205,9 @@ pub fn relax<const TIE: bool>(
             }
         }
         for a in xb..xe {
-            node_arc[g.head_of(a) as usize] = INVALID;
+            if let Some(sl) = slot(g.head_of(a)) {
+                node_arc[sl] = INVALID;
+            }
         }
     }
     if result.is_err() {

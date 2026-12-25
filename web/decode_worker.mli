@@ -24,6 +24,7 @@ val create :
   ?prestarted:prestarted ->
   ?count:int ->
   ?make_store_port:(unit -> Js.Unsafe.any option) ->
+  ?tall_config:(float * int array * int array * float array * float array) ->
   wasm_module:Tri_wasm.module_ ->
   buckets:int ->
   dashed:bool array ->

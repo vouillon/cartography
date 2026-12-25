@@ -151,12 +151,30 @@ impl Partition {
             .u32s("sizes", &sizes)
             .u8s("ids", &gaps);
         drop(gaps);
+        let n_threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
         for (i, g) in self.groups.iter().enumerate() {
-            let order: Vec<u32> = g
-                .nodes
-                .iter()
-                .map(|id| ids.binary_search(id).unwrap() as u32)
-                .collect();
+            let order: Vec<u32> = if n_threads > 1 && g.nodes.len() >= 65_536 {
+                let mut out = vec![0u32; g.nodes.len()];
+                let chunk = g.nodes.len().div_ceil(n_threads);
+                let ids_ref = &ids;
+                std::thread::scope(|sc| {
+                    for (dst, src) in out.chunks_mut(chunk).zip(g.nodes.chunks(chunk)) {
+                        sc.spawn(move || {
+                            for (o, id) in dst.iter_mut().zip(src) {
+                                *o = ids_ref.binary_search(id).unwrap() as u32;
+                            }
+                        });
+                    }
+                });
+                out
+            } else {
+                g.nodes
+                    .iter()
+                    .map(|id| ids.binary_search(id).unwrap() as u32)
+                    .collect()
+            };
             let t = &g.tree;
             let up: Vec<u32> = (0..t.len())
                 .map(|i| if i == 0 { 0 } else { i as u32 - t.parent[i] })
@@ -174,6 +192,7 @@ impl Partition {
                 .u8s(&format!("tree_base:{i}"), &bp(&g.base))
                 .u8s(&format!("cells:{i}"), &bp(&cells));
         }
+        drop(ids);
         let mut out = w.finish();
         let hash = sha256_128(&out);
         out.extend_from_slice(&hash);

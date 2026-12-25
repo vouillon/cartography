@@ -228,7 +228,7 @@ fn check_lazy_unpack(name: &str, pack: &Pack, s: &Split, rounds: usize, pairs: u
                             for ch in r.missing_cell(c) {
                                 s.load_chunk(&mut r, ch as usize);
                             }
-                            let pp = r.manifest().cells[c].as_ref().unwrap().parent_piece;
+                            let pp = r.manifest().cell(c).unwrap().parent_piece;
                             if pp != INVALID {
                                 let ancs = r.manifest().piece_ancestors(pp as usize).to_vec();
                                 for ap in ancs {
@@ -1185,4 +1185,28 @@ fn named_manifest() {
     }
     eprintln!("{read} of 4000 damaged manifests read");
     assert!(read < 4000);
+}
+
+/// `Pack::from_bytes_for_cells` skips building `seg_edge` and must produce
+/// bit-exact identical cell packs to `Pack::from_bytes`.
+#[test]
+fn from_bytes_for_cells_matches_from_bytes() {
+    let mut rng = Rng::new(2026);
+    let sy = synth::pack_grouped(&mut rng, 400, 1000.0, false, &synth::groups_of_seed(1));
+    let full = Pack::from_bytes(&sy.bytes).expect("full pack");
+    let lite = Pack::from_bytes_for_cells(&sy.bytes).expect("cells pack");
+    assert!(lite.seg_edge.is_empty());
+    let opts = CutOptions {
+        max_vertices: 80,
+        max_bytes: u64::MAX,
+        cells: 0,
+        piece_max_arcs: 64,
+        page_cells: 4,
+        ..Default::default()
+    };
+    let a = split_with(&full, &opts);
+    let b = split_with(&lite, &opts);
+    assert_eq!(a.manifest, b.manifest, "manifest differs");
+    assert_eq!(a.index, b.index, "index differs");
+    assert_eq!(a.chunks, b.chunks, "chunks differ");
 }

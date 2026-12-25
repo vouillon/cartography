@@ -179,6 +179,8 @@ let read s =
     read_spans head ~pos ~count ~offset:(fixed + length) ~patches:0.
       ~inside:(fun () -> inside := get () :: !inside)
   in
+  if Array.exists (fun (p : span) -> p.length = 0) directory then
+    fail "patch index: empty directory page";
   if total <>. patches_length then
     fail "patch index: %.0f bytes of patches, not %.0f" total patches_length;
   let stop = ref stop in

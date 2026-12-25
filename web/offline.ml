@@ -720,6 +720,32 @@ let pages_of (m : Map_manifest.t) box =
         Map_manifest.pages_in m ~labels:true ~tier:j box))
   |> List.sort_uniq compare
 
+let routing_pages_of (m : Map_manifest.t) ?rings (x0, y0, x1, y1) routing =
+  let margin = routing_margin ~has_rings:(Option.is_some rings) x0 y0 x1 y1 in
+  match Option.bind routing Routing.cells with
+  | None -> []
+  | Some c -> (
+      let cm = c.manifest in
+      let dx = cm.c_frame.origin_x -. m.frame.origin_x
+      and dy = cm.c_frame.origin_y -. m.frame.origin_y in
+      List.concat
+        (List.init cm.c_groups (fun g ->
+             Route_pack.pages_in_box cm g
+               (x0 -. dx -. margin)
+               (y0 -. dy -. margin)
+               (x1 -. dx +. margin)
+               (y1 -. dy +. margin)))
+      |> List.sort_uniq compare
+      |> fun pgs ->
+      match rings with
+      | None -> pgs
+      | Some rs ->
+          List.filter
+            (fun pg ->
+              let pd = cm.c_pages.(pg) in
+              boxes_intersect_rings ~dx ~dy ~margin pd.pg_boxes pd.pg_bbox rs)
+            pgs)
+
 (* The pages of a box first (they name its chunks), then the plan. When [rings]
    is given, map/label chunks and routing pages/cells whose boxes (grown by the
    routing margin for routing) do not intersect the region's polygon are omitted
@@ -729,46 +755,22 @@ let rec plan_box store ?rings ?patches ?routing_patches (x0, y0, x1, y1) pages
   let box = { Map_chunk.min_x = x0; min_y = y0; max_x = x1; max_y = y1 } in
   let m = Map_pages.manifest pages in
   let ps = pages_of m box in
-  let margin = routing_margin ~has_rings:(Option.is_some rings) x0 y0 x1 y1 in
-  let r_pages =
+  let r_pages = routing_pages_of m ?rings (x0, y0, x1, y1) routing in
+  let missing_ps = List.filter (fun p -> not m.paging.loaded.(p)) ps in
+  let missing_r =
     match Option.bind routing Routing.cells with
     | None -> []
-    | Some c -> (
-        let cm = c.manifest in
-        let dx = cm.c_frame.origin_x -. m.frame.origin_x
-        and dy = cm.c_frame.origin_y -. m.frame.origin_y in
-        List.concat
-          (List.init cm.c_groups (fun g ->
-               Route_pack.pages_in_box cm g
-                 (x0 -. dx -. margin)
-                 (y0 -. dy -. margin)
-                 (x1 -. dx +. margin)
-                 (y1 -. dy +. margin)))
-        |> List.sort_uniq compare
-        |> fun pgs ->
-        match rings with
-        | None -> pgs
-        | Some rs ->
-            List.filter
-              (fun pg ->
-                let pd = cm.c_pages.(pg) in
-                boxes_intersect_rings ~dx ~dy ~margin pd.pg_boxes pd.pg_bbox rs)
-              pgs)
+    | Some c -> List.filter (fun pg -> not c.page_loaded.(pg)) r_pages
   in
-  let load_r_pages =
+  let load_r_pages () =
     match (routing, r_pages) with
-    | Some r, _ :: _ ->
-        Patches.make_pages store routing_patches r_pages
-        |> Promise.then_ (fun () -> Routing.fetch_pages r r_pages)
+    | Some r, _ :: _ -> Routing.fetch_pages r r_pages
     | _ -> Promise.resolve ()
   in
-  Promise.all
-    [
-      Promise.then_
-        (fun () -> Map_pages.load pages ps)
-        (Patches.make_pages store patches ps);
-      load_r_pages;
-    ]
+  Patches.make_pages store
+    ?map:(Option.map (fun t -> (t, missing_ps)) patches)
+    ?routing:(Option.map (fun t -> (t, missing_r)) routing_patches)
+    (fun () -> Promise.all [ Map_pages.load pages ps; load_r_pages () ])
   |> Promise.then_ (fun _ ->
       match dem with None -> Promise.resolve None | Some p -> p)
   |> Promise.then_ (function
@@ -1126,8 +1128,8 @@ let download ?(allowed = fun _ -> true) store p src ~name ~jobs ~commit
          requests)
   in
   let p_done =
-    Store.pin store ~tag keys |> Promise.then_ make_chunks
-    |> Promise.then_ fetch_whole
+    Store.pin store ~tag (keys @ Patches.references jobs)
+    |> Promise.then_ make_chunks |> Promise.then_ fetch_whole
     |> Promise.then_ (fun () ->
         if !aborted then reject_msg "cancelled" else Store.idle store)
     |> Promise.then_ (fun () ->
@@ -1769,12 +1771,58 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
           dem
         |> Promise.map (fun p -> (sr.s_name, p))
       in
-      let rec plan_regions v = function
-        | [] -> Promise.resolve []
-        | sr :: rest ->
-            plan_region v sr
-            |> Promise.then_ (fun p ->
-                plan_regions v rest |> Promise.map (fun l -> p :: l))
+      let plan_regions v srs =
+        let preload () =
+          if Option.is_none v.v_patches && Option.is_none v.v_routing_patches
+          then Promise.resolve ()
+          else
+            let m = Map_pages.manifest v.v_pages in
+            let rt = Option.map (fun (_, _, _, r) -> r) v.v_routing in
+            let areas = List.map (area m.frame) srs in
+            let ps =
+              List.concat_map
+                (fun (_, (x0, y0, x1, y1)) ->
+                  pages_of m
+                    { Map_chunk.min_x = x0; min_y = y0; max_x = x1; max_y = y1 })
+                areas
+              |> List.sort_uniq compare
+            in
+            let r_pages =
+              List.concat_map
+                (fun (rings, box) -> routing_pages_of m ?rings box rt)
+                areas
+              |> List.sort_uniq compare
+            in
+            let missing_ps =
+              List.filter (fun p -> not m.paging.loaded.(p)) ps
+            in
+            let missing_r =
+              match Option.bind rt Routing.cells with
+              | None -> []
+              | Some c -> List.filter (fun pg -> not c.page_loaded.(pg)) r_pages
+            in
+            Patches.make_pages store
+              ?map:(Option.map (fun t -> (t, missing_ps)) v.v_patches)
+              ?routing:
+                (Option.map (fun t -> (t, missing_r)) v.v_routing_patches)
+              (fun () ->
+                Promise.all
+                  [
+                    Map_pages.load v.v_pages ps;
+                    (match (rt, r_pages) with
+                    | Some r, _ :: _ -> Routing.fetch_pages r r_pages
+                    | _ -> Promise.resolve ());
+                  ]
+                |> Promise.map ignore)
+        in
+        let rec go = function
+          | [] -> Promise.resolve []
+          | sr :: rest ->
+              plan_region v sr
+              |> Promise.then_ (fun p ->
+                  go rest |> Promise.map (fun l -> p :: l))
+        in
+        preload () |> Promise.then_ (fun () -> go srs)
       in
       let open_version (buf, id) rt =
         let page = page_version () in
@@ -1881,11 +1929,13 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
               | None -> Promise.resolve Patches.nothing
               | Some t -> Patches.plan t ~chunks ~pages
             in
-            jobs v.v_patches ~chunks:p.chunks ~pages:p.pages
-            |> Promise.then_ (fun l ->
-                jobs v.v_routing_patches ~chunks:p.routing_chunks
-                  ~pages:p.routing_pages
-                |> Promise.map (Patches.both l)))
+            let map_p = jobs v.v_patches ~chunks:p.chunks ~pages:p.pages
+            and route_p =
+              jobs v.v_routing_patches ~chunks:p.routing_chunks
+                ~pages:p.routing_pages
+            in
+            map_p
+            |> Promise.then_ (fun l -> route_p |> Promise.map (Patches.both l)))
         |> Promise.map (fun jobs ->
             (p, jobs, fetch_bytes store p (sources v) ~jobs))
       in

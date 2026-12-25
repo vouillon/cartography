@@ -213,7 +213,8 @@ let label_head r =
   let points =
     Array.fold_left
       (fun total c ->
-        if c < 1 || c > max_int - total then fail "label chunk: %d points" c
+        if c < 1 || c > (max_int / 2) - total then
+          fail "label chunk: %d points" c
         else total + c)
       0 (values r n get)
   in
@@ -232,7 +233,8 @@ let unpack_labels body =
     let len = get r in
     let s = bytes r len in
     (* A bit a value at least. *)
-    if count > 8 * len then fail "label chunk: %d values in %d bytes" count len;
+    if count < 0 || (count > 0 && ((count - 1) / 8) + 1 > len) then
+      fail "label chunk: %d values in %d bytes" count len;
     Array.iter (uleb b) (Rice32.decode s ~count)
   in
   stream (2 * n);

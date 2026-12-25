@@ -473,11 +473,12 @@ let symbol t ~dist lc =
 
 (* ---- Matches ---- *)
 
-let raw s =
-  let n = String.length s in
+type state = { t : t; head : int array; prev : int array }
+
+let make_state () =
   let t =
     {
-      out = Buffer.create ((n / 2) + 64);
+      out = Buffer.create 16384;
       bits = 0;
       n_bits = 0;
       l =
@@ -501,10 +502,22 @@ let raw s =
       syms = 0;
     }
   in
+  { t; head = Array.make 32768 0; prev = Array.make 32768 0 }
+
+let state_key = Domain.DLS.new_key make_state
+
+let raw s =
+  let n = String.length s in
+  let st = Domain.DLS.get state_key in
+  let t = st.t and head = st.head and prev = st.prev in
+  Buffer.clear t.out;
+  t.bits <- 0;
+  t.n_bits <- 0;
   init_block t;
   (* The last position of each hash, and before each position the one of the same hash;
-     0: none. *)
-  let head = Array.make 32768 0 and prev = Array.make 32768 0 in
+     0: none. Only [head] needs clearing: [prev] is only followed through entries
+     written by [insert] during this call. *)
+  Array.fill head 0 32768 0;
   let byte i = Char.code (String.unsafe_get s i) in
   (* [i + 2 < n]. The position before of the same hash. *)
   let insert i =
@@ -593,4 +606,7 @@ let raw s =
   if !available then ignore (symbol t ~dist:0 (byte (n - 1)) : bool);
   flush ~last:true;
   windup t;
-  Buffer.contents t.out
+  let res = Buffer.contents t.out in
+  if Buffer.length t.out > 262144 then Buffer.reset t.out
+  else Buffer.clear t.out;
+  res

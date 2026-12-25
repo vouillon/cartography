@@ -339,7 +339,7 @@ let account (m : M.t) ~tier ~len ~(by_tier : acc array)
     end
     else begin
       let ch = K.read src in
-      let quantum = match tier with 0 | 1 -> 10. | 2 -> 1. | _ -> 0.1 in
+      let quantum = match tier with 0 | 1 -> 10. | 2 | 3 -> 1. | _ -> 0.1 in
       let v3 = V3.of_chunk ~quantum ch in
       (ch, v3, Bytes.unsafe_to_string (V3.to_bytes v3), len)
     end
@@ -597,7 +597,22 @@ let map_sizes manifest every dump limit variants values triangles label_variants
       else None
     in
     let data = Filename.concat (Filename.dirname manifest) m.data in
-    let ic = open_in_bin data in
+    let n_parts = Array.length m.data_parts + 1 in
+    let ics = Array.make n_parts None in
+    let read_span offset length =
+      let p, base = Map_format.Parts.of_offset m.data_parts offset in
+      let ic =
+        match ics.(p) with
+        | Some ic -> ic
+        | None ->
+            let ic = open_in_bin (Map_format.Parts.part_url data p) in
+            ics.(p) <- Some ic;
+            ic
+      in
+      Int64.of_float (offset -. base) |> LargeFile.seek_in ic;
+      really_input_string ic length
+    in
+    let close_parts () = Array.iter (Option.iter close_in_noerr) ics in
     let ntiers = Array.length m.tiers in
     let by_tier = Array.init ntiers (fun _ -> acc ()) in
     let by_cat =
@@ -624,67 +639,66 @@ let map_sizes manifest every dump limit variants values triangles label_variants
         || h ~pos:k.prefix ~len:(k.length - k.prefix) <> k.tail_hash
       then bad_hashes := i :: !bad_hashes
     in
-    Array.iteri
-      (fun i (k : M.chunk) ->
-        let tier = M.tier_of_chunk m i in
-        if M.is_label_chunk m i then begin
-          let lt = M.label_tier_of_chunk m i in
-          label_bytes.(lt) <- label_bytes.(lt) + k.length;
-          label_chunks.(lt) <- label_chunks.(lt) + 1;
-          if i mod every = 0 then begin
-            Int64.of_float k.offset |> LargeFile.seek_in ic;
-            let s = really_input_string ic k.length in
-            check_hash i k s;
-            let src = C.source_of_string s in
-            Option.iter
-              (fun a ->
-                Map_label_variants.chunk a ~tier ~stored:k.length
-                  (Map_format.Map_labels.read_any ?icons:(M.icons_of_classes m)
-                     ~inflate:Osm_render.Deflate.inflate_raw src))
-              label_variants;
-            let add name b =
-              Hashtbl.replace label_sections name
-                (b
-                + Option.value ~default:0 (Hashtbl.find_opt label_sections name)
-                )
-            in
-            if
-              Map_format.Map_labels.stored_version src
-              = Map_format.Map_labels.version_2
-            then
-              List.iter
-                (fun (name, b) -> add name b)
-                (Map_label_variants.v2_sections ?icons:(M.icons_of_classes m)
-                   src)
-            else
-              let c =
-                C.read ~magic:Map_format.Map_labels.magic
-                  ~version:Map_format.Map_labels.version src
+    Fun.protect ~finally:close_parts (fun () ->
+        Array.iteri
+          (fun i (k : M.chunk) ->
+            let tier = M.tier_of_chunk m i in
+            if M.is_label_chunk m i then begin
+              let lt = M.label_tier_of_chunk m i in
+              label_bytes.(lt) <- label_bytes.(lt) + k.length;
+              label_chunks.(lt) <- label_chunks.(lt) + 1;
+              if i mod every = 0 then begin
+                let s = read_span k.offset k.length in
+                check_hash i k s;
+                let src = C.source_of_string s in
+                Option.iter
+                  (fun a ->
+                    Map_label_variants.chunk a ~tier ~stored:k.length
+                      (Map_format.Map_labels.read_any
+                         ?icons:(M.icons_of_classes m)
+                         ~inflate:Osm_render.Deflate.inflate_raw src))
+                  label_variants;
+                let add name b =
+                  Hashtbl.replace label_sections name
+                    (b
+                    + Option.value ~default:0
+                        (Hashtbl.find_opt label_sections name))
+                in
+                if
+                  Map_format.Map_labels.stored_version src
+                  = Map_format.Map_labels.version_2
+                then
+                  List.iter
+                    (fun (name, b) -> add name b)
+                    (Map_label_variants.v2_sections
+                       ?icons:(M.icons_of_classes m) src)
+                else
+                  let c =
+                    C.read ~magic:Map_format.Map_labels.magic
+                      ~version:Map_format.Map_labels.version src
+                  in
+                  List.iter
+                    (fun (e : C.entry) ->
+                      add e.name (e.count * C.dtype_size e.dtype))
+                    (C.entries c)
+              end
+            end
+            else if i mod every = 0 && (limit = 0 || !sampled < limit) then begin
+              incr sampled;
+              let s = read_span k.offset k.length in
+              check_hash i k s;
+              let dump =
+                match dump with
+                | Some _ when i mod (every * 20) = 0 ->
+                    let b = dumps.(tier) in
+                    dump_index := (tier, i, Buffer.length b) :: !dump_index;
+                    Some b
+                | _ -> None
               in
-              List.iter
-                (fun (e : C.entry) ->
-                  add e.name (e.count * C.dtype_size e.dtype))
-                (C.entries c)
-          end
-        end
-        else if i mod every = 0 && (limit = 0 || !sampled < limit) then begin
-          incr sampled;
-          Int64.of_float k.offset |> LargeFile.seek_in ic;
-          let s = really_input_string ic k.length in
-          check_hash i k s;
-          let dump =
-            match dump with
-            | Some _ when i mod (every * 20) = 0 ->
-                let b = dumps.(tier) in
-                dump_index := (tier, i, Buffer.length b) :: !dump_index;
-                Some b
-            | _ -> None
-          in
-          account m ~tier ~len:k.length ~by_tier ~by_cat ~by_class ~dump ~v3s
-            ~variants ~triangles (C.source_of_string s)
-        end)
-      m.chunks;
-    close_in ic;
+              account m ~tier ~len:k.length ~by_tier ~by_cat ~by_class ~dump
+                ~v3s ~variants ~triangles (C.source_of_string s)
+            end)
+          m.chunks);
     let total =
       Array.fold_left (fun a (k : M.chunk) -> a + k.length) 0 m.chunks
     in
