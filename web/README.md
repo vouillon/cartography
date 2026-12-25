@@ -371,9 +371,11 @@ above, one of seven or else by class; only the parts below are added to the map 
 - **Paper**: the grain of a roof moves with it and keeps its size on the screen.
 - **Walls** are darker the higher the building, so that towers keep their shape and
   ordinary streets stay light.
-- **On the ground**: ambient occlusion along the walls and a short cast shadow, drawn
-  together in a target of half the resolution (maximum blending), composited once.
-  Shadows do not fall on roofs or walls.
+- **On the ground**: ambient occlusion along the walls and a short cast shadow, composited
+  together once. The shadows are drawn in a target of half the resolution (maximum
+  blending). For the occlusion, the fills of the buildings are drawn at a quarter of the
+  resolution of a phone and blurred (`Blur`, as the shade of the shores). Shadows do not
+  fall on roofs or walls.
 
 - **Flicker**: of two walls at the same place, a tower on the front of its building, the
   higher one is drawn in front, and recesses of a few pixels share one shade.
@@ -434,9 +436,10 @@ street (median of four runs, one version after the other), with the parts and wi
 | GPU, median | 10.8 ms | 11.1 ms | 9.9 ms | 10.3 ms |
 | GPU, 95th percentile | 15.2 ms | 14.8 ms | 13.1 ms | 13.9 ms |
 
-The differences of the GPU are about those between two runs. What counts most there is the
-ambient occlusion, whose bands overlap: one more value read by its fragment shader, and the
-groups out of the view drawn too, cost 1.5 to 2 ms.
+The differences of the GPU are about those between two runs. What counted most there was the
+ambient occlusion, then a band around each segment, which overlap: one more value read by its
+fragment shader, and the groups out of the view drawn too, cost 1.5 to 2 ms (see "120 frames
+per second").
 
 ## Crossings, pitches, forests
 
@@ -3930,9 +3933,12 @@ For a frame to take less than 8.3 ms on the GPU of a phone:
 - The quads of the lines and of the walls have indices (`Quads`): four vertices for a segment
   rather than six. The GPU takes as long, the CPU less (its 95th percentile from 9.7 ms to 5.0
   at 120 frames per second, both changes together).
+- The ambient occlusion of the buildings is their fills blurred, not a band around each
+  segment of their outlines, whose overlaps cost most: 8.7 ms became 7.1.
 
-A minute of panning without a pause in the centre of Paris, on a Pixel 8a, is then at 110
-frames per second, with 8.7 ms of GPU a frame on average (95th percentile 10.9).
+A minute of panning without a pause in the centre of Paris, on a Pixel 8a, is then at 117
+frames per second, with 7.1 ms of GPU a frame on average (95th percentile 8.5). With the
+bands it was at 110: over 8.3 ms, frames wait for each other until the page has to stop.
 
 ## The debug hook `window.__map`
 

@@ -2456,7 +2456,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           passes;
         if !seen then begin
           let sigma = 6. +. Float.max 0. (Float.min 4. (cam.zoom -. 12.)) in
-          Shore.end_mask sh.sh ~sigma ~dpr:cam.dpr ~bw ~bh;
+          Shore.end_mask sh.sh ~w ~h ~sigma ~dpr:cam.dpr ~bw ~bh;
           Some sh
         end
         else None
@@ -2523,7 +2523,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
         }
       in
       (* [colour]: instead of those of the roofs; [dx], [dy]: moved, Mercator metres. *)
-      let each ?colour ?(dx = 0.) ?(dy = 0.) part f =
+      let each ?(view = view) ?colour ?(dx = 0.) ?(dy = 0.) part f =
         Extrude.use ex part view;
         if part == Extrude.Roofs then Extrude.set_over ex colour;
         (match (part, grain, slope_grain) with
@@ -2555,8 +2555,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             end)
           raised
       in
-      let roofs ?colour ?dx ?dy ?(part = Extrude.Roofs) () =
-        each ?colour ?dx ?dy part (fun c s ->
+      let roofs ?view ?colour ?dx ?dy ?(part = Extrude.Roofs) () =
+        each ?view ?colour ?dx ?dy part (fun c s ->
             Option.iter
               (fun (buf, ty, size) ->
                 gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
@@ -2577,8 +2577,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           gl##bindVertexArray t.vao;
           gl##activeTexture gl##._TEXTURE0;
           gl##disable gl##._DEPTH_TEST_;
+          if part 'a' then
+            Extrude.make_contact ex view ~blend_max:t.blend_max (fun view ->
+                roofs ~view ~part:Contact ());
           Extrude.make_shade ex ~w:bw ~h:bh ~blend_max:t.blend_max (fun () ->
-              if part 'a' then outlines Contact;
               if part 'c' then begin
                 outlines Shadow;
                 roofs ~part:Shadow_ends ()
@@ -2591,7 +2593,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
         gl##activeTexture gl##._TEXTURE0;
         gl##disable gl##._DEPTH_TEST_;
         if shaded then begin
-          Extrude.draw_shade ex ~w:bw ~h:bh ~dark;
+          Extrude.draw_shade ex view ~contact:(part 'a') ~w:bw ~h:bh;
           incr calls
         end;
         gl##enable gl##._DEPTH_TEST_;
