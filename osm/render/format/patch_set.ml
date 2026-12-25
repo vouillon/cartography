@@ -1,10 +1,9 @@
 let magic = "OSMPATCH"
-let version = 3
+let version = 4
 let fixed = 64
 let block_items = 256
 let page_blocks = 256
 let max_references = 8
-let max_aside = 3
 
 (* More than any map needs (the planet: a few kB): a client fetches it whole. *)
 let max_head = 1 lsl 20
@@ -14,39 +13,26 @@ let max_head = 1 lsl 20
 let max_part = (1 lsl 30) - 1
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 
-(* The patches, or those aside. *)
-type files = { total : float; cuts : float array  (** {!Parts}. *) }
-
-(* A block, or a page of the directory: its range in the index, and where its patches are,
-   and those aside. *)
+(* A block, or a page of the directory: its range in the index, and that of its patches
+   among all. *)
 type span = {
   offset : int;
   length : int;
-  main : float;
-  main_bytes : float;
-  beside : float;
-  beside_bytes : float;
+  patches : float;
+  patches_bytes : float;
   sum : string;
 }
 
 type page = { number : int; spans : span array }
-
-type patch = {
-  aside : bool;
-  part : int;
-  offset : int;
-  length : int;
-  references : int list;
-}
-
-type item = Unchanged of int | Same_as of int | Patch of patch * patch list
+type patch = { part : int; offset : int; length : int; references : int list }
+type item = Unchanged of int | Same_as of int | Patch of patch
 
 type t = {
   old_identity : string;
   new_identity : string;
   length : int;
-  main : files;
-  beside : files;
+  patches_length : float;
+  parts : float array;  (** {!Parts}. *)
   old_runs : (int * int) list;  (** Kind, count. *)
   new_runs : (int * int) list;
   items : int;
@@ -71,13 +57,11 @@ let undated ~data ~identity =
 
 let index_name ~data ~old_identity = name ~data ~old_identity "patchidx"
 let patches_name ~data ~old_identity = name ~data ~old_identity "patches"
-let aside_name ~data ~old_identity = name ~data ~old_identity "aside.patches"
 let old_identity t = t.old_identity
 let new_identity t = t.new_identity
 let length t = t.length
-let files t ~aside = if aside then t.beside else t.main
-let patches_length t ~aside = (files t ~aside).total
-let parts t ~aside = (files t ~aside).cuts
+let patches_length t = t.patches_length
+let parts t = t.parts
 
 let get s ~pos =
   try Bp32.get_uleb_int s ~pos
@@ -113,15 +97,14 @@ let check_sum what sum s =
 let groups n count = (count / n) + min 1 (count mod n)
 
 (* [count] spans, whose numbers are at [pos] in [s]: one after the other from [offset], their
-   patches from [main] and [beside]. [inside] reads what a page says more. *)
-let read_spans s ~pos ~count ~offset ~main ~beside ~inside =
-  let offset = ref offset and main = ref main and beside = ref beside in
+   patches from [patches]. [inside] reads what a page says more. *)
+let read_spans s ~pos ~count ~offset ~patches ~inside =
+  let offset = ref offset and patches = ref patches in
   let spans =
     Array.init count (fun _ ->
         let length = get s ~pos in
         inside ();
-        let main_bytes = get_bytes s ~pos in
-        let beside_bytes = get_bytes s ~pos in
+        let patches_bytes = get_bytes s ~pos in
         let checksum =
           if length = 0 then ""
           else if String.length s - !pos < 4 then fail "patch index: truncated"
@@ -134,21 +117,18 @@ let read_spans s ~pos ~count ~offset ~main ~beside ~inside =
           {
             offset = !offset;
             length;
-            main = !main;
-            main_bytes;
-            beside = !beside;
-            beside_bytes;
+            patches = !patches;
+            patches_bytes;
             sum = checksum;
           }
         in
         offset := sum !offset length;
-        main := !main +. main_bytes;
-        beside := !beside +. beside_bytes;
+        patches := !patches +. patches_bytes;
         span)
   in
   if !pos <> String.length s then
     fail "patch index: %d bytes too many" (String.length s - !pos);
-  (spans, !offset, !main, !beside)
+  (spans, !offset, !patches)
 
 let read s =
   let length = head_length s in
@@ -162,10 +142,10 @@ let read s =
   then fail "patch index: wrong checksum";
   let pos = ref 0 in
   let get () = get head ~pos in
-  let files ~least =
+  let patches_length, parts =
     let n = get () in
     (* A byte each at least. *)
-    if n < least || n > length - !pos then fail "patch index: %d parts" n;
+    if n < 1 || n > length - !pos then fail "patch index: %d parts" n;
     let stop = ref 0. in
     let ends =
       Array.init n (fun _ ->
@@ -174,13 +154,11 @@ let read s =
           stop := !stop +. float bytes;
           !stop)
     in
-    let cuts = Array.sub ends 0 (max 0 (n - 1)) in
+    let cuts = Array.sub ends 0 (n - 1) in
     match Parts.check ~total:!stop cuts with
-    | Ok () -> { total = !stop; cuts }
+    | Ok () -> (!stop, cuts)
     | Error e -> fail "patch index: %s" e
   in
-  let main = files ~least:1 in
-  let beside = files ~least:0 in
   let runs () =
     let n = get () in
     (* Two bytes each. *)
@@ -194,15 +172,17 @@ let read s =
   let items = List.fold_left (fun n (_, c) -> sum n c) 0 new_runs in
   ignore (List.fold_left (fun n (_, c) -> sum n c) 0 old_runs : int);
   let count = groups page_blocks (groups block_items items) in
-  if count > (length - !pos) / 4 then fail "patch index: %d items" items;
+  (* Three bytes each at least. *)
+  if count > (length - !pos) / 3 then fail "patch index: %d items" items;
   let inside = ref [] in
-  let directory, stop, total, total_beside =
-    read_spans head ~pos ~count ~offset:(fixed + length) ~main:0. ~beside:0.
+  let directory, stop, total =
+    read_spans head ~pos ~count ~offset:(fixed + length) ~patches:0.
       ~inside:(fun () -> inside := get () :: !inside)
   in
-  if total <>. main.total || total_beside <>. beside.total then
-    fail "patch index: %.0f and %.0f bytes of patches, not %.0f and %.0f" total
-      total_beside main.total beside.total;
+  if Array.exists (fun (p : span) -> p.length = 0) directory then
+    fail "patch index: empty directory page";
+  if total <>. patches_length then
+    fail "patch index: %.0f bytes of patches, not %.0f" total patches_length;
   let stop = ref stop in
   let blocks =
     Array.map
@@ -216,8 +196,8 @@ let read s =
     old_identity = String.sub s 16 16;
     new_identity = String.sub s 32 16;
     length = !stop;
-    main;
-    beside;
+    patches_length;
+    parts;
     old_runs;
     new_runs;
     items;
@@ -251,15 +231,14 @@ let read_page t k s =
   let count =
     min page_blocks (groups block_items t.items - (k * page_blocks))
   in
-  let spans, stop, main, beside =
-    read_spans s ~pos:(ref 0) ~count ~offset:t.blocks.(k) ~main:p.main
-      ~beside:p.beside ~inside:ignore
+  let spans, stop, patches =
+    read_spans s ~pos:(ref 0) ~count ~offset:t.blocks.(k) ~patches:p.patches
+      ~inside:ignore
   in
   if
     (stop
     <> if k + 1 < Array.length t.blocks then t.blocks.(k + 1) else t.length)
-    || main <>. p.main +. p.main_bytes
-    || beside <>. p.beside +. p.beside_bytes
+    || patches <>. p.patches +. p.patches_bytes
   then fail "patch index: page %d: wrong lengths" k;
   { number = k; spans }
 
@@ -291,25 +270,20 @@ let read_block t page k s =
         if i < 0 then fail "patch index: item %d" i;
         i
       in
-      let main_at = ref 0. and beside_at = ref 0. in
-      let patch ~aside ~length references =
-        let files = files t ~aside in
-        let at, start, bytes =
-          if aside then (beside_at, b.beside, b.beside_bytes)
-          else (main_at, b.main, b.main_bytes)
-        in
-        if float length >. bytes -. !at then
+      let at = ref 0. in
+      let patch ~length references =
+        if float length >. b.patches_bytes -. !at then
           fail "patch index: block %d: patches too long" k;
-        let start = start +. !at in
+        let start = b.patches +. !at in
         if
           not
-            (Parts.check_span ~total:files.total files.cuts ~offset:start
+            (Parts.check_span ~total:t.patches_length t.parts ~offset:start
                ~length)
         then fail "patch index: block %d: a patch in two parts" k;
         at := !at +. float length;
-        let part, base = Parts.of_offset files.cuts start in
+        let part, base = Parts.of_offset t.parts start in
         let offset = Float.to_int (start -. base) in
-        { aside; part; offset; length; references }
+        { part; offset; length; references }
       in
       let rec go item found =
         if item = stop then List.rev found
@@ -317,24 +291,16 @@ let read_block t page k s =
           let t = get () in
           let n = t / 4 in
           if t land 3 = 3 then begin
-            let count = (n land 7) + 1 and others = n / 8 in
-            if others > max_aside then fail "patch index: %d patches" others;
+            if n >= max_references then
+              fail "patch index: item %d: too many references" item;
             let length = get () in
             let references =
-              List.init count (fun _ ->
+              List.init (n + 1) (fun _ ->
                   let r = number old in
                   old := r + 1;
                   r)
             in
-            let main = patch ~aside:false ~length references in
-            let beside =
-              List.init others (fun _ ->
-                  let length = get () in
-                  match List.nth_opt references (get ()) with
-                  | Some r -> patch ~aside:true ~length [ r ]
-                  | None -> fail "patch index: item %d: no such reference" item)
-            in
-            go (item + 1) ((item, Patch (main, beside)) :: found)
+            go (item + 1) ((item, Patch (patch ~length references)) :: found)
           end
           else begin
             if n >= stop - item then fail "patch index: block %d: too long" k;
@@ -360,11 +326,8 @@ let read_block t page k s =
           end
       and run item n f = List.init (n + 1) (fun j -> (item + j, f j)) in
       let found = go first [] in
-      if
-        !pos <> String.length s
-        || !main_at <>. b.main_bytes
-        || !beside_at <>. b.beside_bytes
-      then fail "patch index: block %d: wrong lengths" k;
+      if !pos <> String.length s || !at <>. b.patches_bytes then
+        fail "patch index: block %d: wrong lengths" k;
       found
 
 (* ---- Writing ---- *)
@@ -372,17 +335,8 @@ let read_block t page k s =
 type entry =
   | Nothing
   | Old of int
-  | Patched of { length : int; references : int list; aside : (int * int) list }
+  | Patched of { length : int; references : int list }
   | Same of int
-
-(* Files being written. *)
-type sink = {
-  mutable ends : int list;  (** The lengths of the parts before the last. *)
-  mutable part : int;  (** -1: none yet. *)
-  mutable last : int;  (** The length of the last part. *)
-  mutable in_block : float;
-  mutable in_page : float;
-}
 
 (* Items one after the other that are written as one: what the first is, their number. *)
 type run =
@@ -394,8 +348,12 @@ type run =
 type writer = {
   max_bytes : int;
   mutable items : int;
-  mains : sink;
-  asides : sink;
+  (* The patches. *)
+  mutable ends : int list;  (** The lengths of the parts before the last. *)
+  mutable part : int;  (** The last. *)
+  mutable last : int;  (** Its length. *)
+  mutable in_block : float;  (** The bytes of those of the block. *)
+  mutable in_page : float;
   heads : Buffer.t;  (** Of the pages of the directory, in the head. *)
   directory : Buffer.t;
   written : Buffer.t;  (** The blocks. *)
@@ -410,16 +368,17 @@ type writer = {
   mutable same : int;
 }
 
-let sink ~part = { ends = []; part; last = 0; in_block = 0.; in_page = 0. }
-
 let writer ?(max_bytes = max_part) () =
   if max_bytes < 1 || max_bytes > max_part then
     invalid_arg "Patch_set.writer: max_bytes";
   {
     max_bytes;
     items = 0;
-    mains = sink ~part:0;
-    asides = sink ~part:(-1);
+    ends = [];
+    part = 0;
+    last = 0;
+    in_block = 0.;
+    in_page = 0.;
     heads = Buffer.create 4096;
     directory = Buffer.create 4096;
     written = Buffer.create 65536;
@@ -459,12 +418,9 @@ let end_block w =
   end_run w;
   let s = if w.some then Buffer.contents w.block else "" in
   uleb w.page (String.length s);
-  List.iter
-    (fun f ->
-      uleb_bytes w.page f.in_block;
-      f.in_page <- f.in_page +. f.in_block;
-      f.in_block <- 0.)
-    [ w.mains; w.asides ];
+  uleb_bytes w.page w.in_block;
+  w.in_page <- w.in_page +. w.in_block;
+  w.in_block <- 0.;
   add_sum w.page s;
   Buffer.add_string w.written s;
   Buffer.clear w.block;
@@ -476,27 +432,22 @@ let end_page w =
   let s = Buffer.contents w.page in
   uleb w.heads (String.length s);
   uleb w.heads (Buffer.length w.written - w.page_start);
-  List.iter
-    (fun f ->
-      uleb_bytes w.heads f.in_page;
-      f.in_page <- 0.)
-    [ w.mains; w.asides ];
+  uleb_bytes w.heads w.in_page;
+  w.in_page <- 0.;
   add_sum w.heads s;
   Buffer.add_string w.directory s;
   Buffer.clear w.page;
   w.page_start <- Buffer.length w.written
 
 (* A patch more. As Parts.plan_cuts. *)
-let place w f length =
-  if f.part < 0 then f.part <- 0;
-  if length > w.max_bytes - f.last then begin
-    f.ends <- f.last :: f.ends;
-    f.part <- f.part + 1;
-    f.last <- 0
+let place w length =
+  if length > w.max_bytes - w.last then begin
+    w.ends <- w.last :: w.ends;
+    w.part <- w.part + 1;
+    w.last <- 0
   end;
-  f.last <- f.last + length;
-  f.in_block <- f.in_block +. float length;
-  f.part
+  w.last <- w.last + length;
+  w.in_block <- w.in_block +. float length
 
 let add w entry =
   let b = w.block in
@@ -504,61 +455,47 @@ let add w entry =
     end_run w;
     w.run <- next
   in
-  let placed =
-    match entry with
-    | Nothing ->
-        (match w.run with
-        | Unknown count -> w.run <- Unknown (count + 1)
-        | _ -> run (Unknown 1));
-        (w.mains.part, [])
-    | Old i ->
-        if i < 0 then invalid_arg "Patch_set.add: old";
-        w.some <- true;
-        (match w.run with
-        | From_old (first, count) when first + count = i ->
-            w.run <- From_old (first, count + 1)
-        | _ -> run (From_old (i, 1)));
-        (w.mains.part, [])
-    | Same i ->
-        if i < 0 || i >= w.items then invalid_arg "Patch_set.add: same";
-        w.some <- true;
-        (match w.run with
-        | As_before (first, count) when first + count = i ->
-            w.run <- As_before (first, count + 1)
-        | _ -> run (As_before (i, 1)));
-        (w.mains.part, [])
-    | Patched { length; references; aside } ->
-        let n = List.length references in
-        let wrong length = length < 1 || length > w.max_bytes in
-        if
-          wrong length || n < 1 || n > max_references
-          || List.exists (fun r -> r < 0) references
-          || List.compare_length_with aside max_aside > 0
-          || List.exists (fun (l, k) -> wrong l || k < 0 || k >= n) aside
-        then invalid_arg "Patch_set.add: patch";
-        end_run w;
-        w.some <- true;
-        uleb b ((4 * ((8 * List.length aside) + n - 1)) + 3);
-        uleb b length;
-        List.iter
-          (fun r ->
-            uleb b (Bp32.zigzag32 (r - w.old));
-            w.old <- r + 1)
-          references;
-        List.iter
-          (fun (length, k) ->
-            uleb b length;
-            uleb b k)
-          aside;
-        let part = place w w.mains length in
-        (part, List.map (fun (length, _) -> place w w.asides length) aside)
-  in
+  (match entry with
+  | Nothing -> (
+      match w.run with
+      | Unknown count -> w.run <- Unknown (count + 1)
+      | _ -> run (Unknown 1))
+  | Old i -> (
+      if i < 0 then invalid_arg "Patch_set.add: old";
+      w.some <- true;
+      match w.run with
+      | From_old (first, count) when first + count = i ->
+          w.run <- From_old (first, count + 1)
+      | _ -> run (From_old (i, 1)))
+  | Same i -> (
+      if i < 0 || i >= w.items then invalid_arg "Patch_set.add: same";
+      w.some <- true;
+      match w.run with
+      | As_before (first, count) when first + count = i ->
+          w.run <- As_before (first, count + 1)
+      | _ -> run (As_before (i, 1)))
+  | Patched { length; references } ->
+      let n = List.length references in
+      if
+        length < 1 || length > w.max_bytes || n < 1 || n > max_references
+        || List.exists (fun r -> r < 0) references
+      then invalid_arg "Patch_set.add: patch";
+      end_run w;
+      w.some <- true;
+      uleb b ((4 * (n - 1)) + 3);
+      uleb b length;
+      List.iter
+        (fun r ->
+          uleb b (Bp32.zigzag32 (r - w.old));
+          w.old <- r + 1)
+        references;
+      place w length);
   w.items <- w.items + 1;
   if w.items mod block_items = 0 then begin
     end_block w;
     if w.items mod (block_items * page_blocks) = 0 then end_page w
   end;
-  placed
+  w.part
 
 let finish w ~old_identity ~new_identity ~old_runs ~new_runs =
   if
@@ -569,11 +506,8 @@ let finish w ~old_identity ~new_identity ~old_runs ~new_runs =
   if w.items mod block_items <> 0 then end_block w;
   if Buffer.length w.page > 0 then end_page w;
   let head = Buffer.create (4096 + Buffer.length w.heads) in
-  List.iter
-    (fun f ->
-      uleb head (f.part + 1);
-      if f.part >= 0 then List.iter (uleb head) (List.rev (f.last :: f.ends)))
-    [ w.mains; w.asides ];
+  uleb head (w.part + 1);
+  List.iter (uleb head) (List.rev (w.last :: w.ends));
   List.iter
     (fun runs ->
       uleb head (List.length runs);

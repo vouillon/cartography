@@ -1,4 +1,4 @@
-//! Routing on a cell pack ([`crate::cells`], format 8 or 7): on-demand manifest index
+//! Routing on a cell pack ([`crate::cells`], formats 7 to 9): on-demand manifest index
 //! pages (`OSMRCPAG`), path-wise precomputed separator pieces (`OSMRSEPP` +
 //! per-metric `OSMRSEPM`), self-contained cells (`OSMRCELL`), and shared edge
 //! geometry chunks (`OSMRGEOM`).
@@ -29,6 +29,7 @@ use crate::snap::{
 };
 use crate::{Error, INF, INVALID};
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -432,8 +433,8 @@ pub struct CellRouter {
     pieces: Vec<Option<PiecePart>>,
     /// Per piece `p`, per metric slot `0..GROUP_METRICS`: precomputed metric.
     piece_metrics: Vec<Vec<Option<PieceMetric>>>,
-    cells: Vec<Option<CellPart>>,
-    geoms: Vec<Option<GeomPart>>,
+    cells: BTreeMap<u32, CellPart>,
+    geoms: BTreeMap<u32, GeomPart>,
     metrics: usize,
     group: Vec<usize>,
     /// Metric slot within its group (`0..GROUP_METRICS`).
@@ -488,8 +489,6 @@ impl CellRouter {
         let metrics = mf.metrics();
         let ng = mf.groups();
         let ns = mf.piece_count();
-        let nm = mf.cell_count();
-        let nq = mf.geom_edges.len();
         let group: Vec<usize> = mf.metric_group.iter().map(|&g| g as usize).collect();
         let slot: Vec<usize> = mf.metric_slot.iter().map(|&s| s as usize).collect();
         let group_profile_count: Vec<usize> =
@@ -514,8 +513,8 @@ impl CellRouter {
         Ok(CellRouter {
             pieces: (0..ns).map(|_| None).collect(),
             piece_metrics,
-            cells: (0..nm).map(|_| None).collect(),
-            geoms: (0..nq).map(|_| None).collect(),
+            cells: BTreeMap::new(),
+            geoms: BTreeMap::new(),
             metrics,
             group,
             slot,
@@ -580,12 +579,12 @@ impl CellRouter {
             return false;
         };
         match meta.kind {
-            Chunk::Geom(q) => self.geoms[q as usize].is_some(),
+            Chunk::Geom(q) => self.geoms.contains_key(&q),
             Chunk::Piece(p) => self.pieces[p as usize].is_some(),
             Chunk::PieceMetric(p, k) => {
                 self.piece_metrics[p as usize][self.slot[k as usize]].is_some()
             }
-            Chunk::Cell(c) => self.cells[c as usize].is_some(),
+            Chunk::Cell(c) => self.cells.contains_key(&c),
         }
     }
 
@@ -595,13 +594,13 @@ impl CellRouter {
         if part < ns {
             self.pieces[part].is_some()
         } else {
-            self.cells.get(part - ns).is_some_and(Option::is_some)
+            self.cells.contains_key(&((part - ns) as u32))
         }
     }
 
     /// Number of loaded cells.
     pub fn loaded_cells(&self) -> usize {
-        self.cells.iter().flatten().count()
+        self.cells.len()
     }
 
     /// Number of loaded separator pieces.
@@ -619,8 +618,8 @@ impl CellRouter {
             .flatten()
             .map(PieceMetric::heap_bytes)
             .sum();
-        let cells: usize = self.cells.iter().flatten().map(CellPart::heap_bytes).sum();
-        let geoms: usize = self.geoms.iter().flatten().map(|g| g.bytes).sum();
+        let cells: usize = self.cells.values().map(CellPart::heap_bytes).sum();
+        let geoms: usize = self.geoms.values().map(|g| g.bytes).sum();
         pieces
             + pms
             + cells
@@ -637,7 +636,7 @@ impl CellRouter {
 
     /// Drops built snapping trees (benchmarks).
     pub fn drop_snap_trees(&mut self) {
-        for gp in self.geoms.iter_mut().flatten() {
+        for gp in self.geoms.values_mut() {
             if let Some(t) = gp.tree.take() {
                 gp.bytes -= t.bytes();
             }
@@ -677,22 +676,24 @@ impl CellRouter {
         }
         match meta.kind {
             Chunk::Geom(q) => {
-                let q = q as usize;
-                if self.geoms[q].is_some() {
+                if self.geoms.contains_key(&q) {
                     return Ok(());
                 }
                 let mf = &self.mf;
-                let g = Owned::new(buf, len, |b| Geom::from_bytes(b, q, mf))?;
+                let g = Owned::new(buf, len, |b| Geom::from_bytes(b, q as usize, mf))?;
                 let bbox = g.bbox();
                 let mask = (0..g.count() as u32).fold(0, |m, e| m | g.edge_mask(e));
                 let b_est = len + g.heap_bytes();
-                self.geoms[q] = Some(GeomPart {
-                    g,
-                    bbox,
-                    mask,
-                    tree: None,
-                    bytes: b_est,
-                });
+                self.geoms.insert(
+                    q,
+                    GeomPart {
+                        g,
+                        bbox,
+                        mask,
+                        tree: None,
+                        bytes: b_est,
+                    },
+                );
                 Ok(())
             }
             Chunk::PieceMetric(p, k) => {
@@ -706,7 +707,7 @@ impl CellRouter {
             Chunk::Piece(p) => {
                 let p = p as usize;
                 let geoms: Vec<u32> = self.mf.pieces[p].geoms.clone();
-                if geoms.iter().any(|&q| self.geoms[q as usize].is_none()) {
+                if geoms.iter().any(|q| !self.geoms.contains_key(q)) {
                     return Err(Error::Invalid("load the part's geometry first"));
                 }
                 let piece = Piece::from_bytes(bytes, p, &self.mf)?.into_owned();
@@ -715,7 +716,7 @@ impl CellRouter {
                 let mut geom_first = vec![0u32];
                 let (mut edge_id, mut edge_len) = (Vec::new(), Vec::new());
                 for &q in &geoms {
-                    let gp = &self.geoms[q as usize].as_ref().expect("geometry").g;
+                    let gp = &self.geoms.get(&q).expect("geometry").g;
                     edge_id.extend_from_slice(&gp.edge_id);
                     edge_len.extend_from_slice(&gp.len);
                     geom_first.push(edge_id.len() as u32);
@@ -737,14 +738,15 @@ impl CellRouter {
                 self.drop_endpoints(p as u32);
                 Ok(())
             }
-            Chunk::Cell(c) => {
-                let c = c as usize;
-                let ci = self.mf.cells[c]
-                    .as_ref()
+            Chunk::Cell(c_u32) => {
+                let c = c_u32 as usize;
+                let ci = self
+                    .mf
+                    .cell(c)
                     .ok_or(Error::Invalid("cell page not loaded"))?;
                 let geoms: Vec<u32> = ci.geoms.clone();
                 let parent_piece = ci.parent_piece;
-                if geoms.iter().any(|&q| self.geoms[q as usize].is_none()) {
+                if geoms.iter().any(|q| !self.geoms.contains_key(q)) {
                     return Err(Error::Invalid("load the part's geometry first"));
                 }
                 let cell = Cell::from_bytes(bytes, c, &self.mf)?.into_owned();
@@ -753,7 +755,7 @@ impl CellRouter {
                 let mut geom_first = vec![0u32];
                 let (mut edge_id, mut edge_len) = (Vec::new(), Vec::new());
                 for &q in &geoms {
-                    let gp = &self.geoms[q as usize].as_ref().expect("geometry").g;
+                    let gp = &self.geoms.get(&q).expect("geometry").g;
                     edge_id.extend_from_slice(&gp.edge_id);
                     edge_len.extend_from_slice(&gp.len);
                     geom_first.push(edge_id.len() as u32);
@@ -761,23 +763,26 @@ impl CellRouter {
                 let g = cell.group as usize;
                 let gm = self.mf.group_info(g, GROUP_METRICS) as usize;
                 let b_est = cell.heap_bytes() + 8 * edge_id.len();
-                self.cells[c] = Some(CellPart {
-                    c: cell,
-                    parent_piece,
-                    geom: geoms,
-                    geom_first,
-                    edge_id,
-                    edge_len,
-                    w: vec![Vec::new(); gm],
-                    how: vec![Vec::new(); gm],
-                    has_w: vec![false; gm],
-                    has_how: vec![false; gm],
-                    fwd: Vec::new(),
-                    bwd: Vec::new(),
-                    fwd_pred: Vec::new(),
-                    bwd_pred: Vec::new(),
-                    bytes: b_est,
-                });
+                self.cells.insert(
+                    c_u32,
+                    CellPart {
+                        c: cell,
+                        parent_piece,
+                        geom: geoms,
+                        geom_first,
+                        edge_id,
+                        edge_len,
+                        w: vec![Vec::new(); gm],
+                        how: vec![Vec::new(); gm],
+                        has_w: vec![false; gm],
+                        has_how: vec![false; gm],
+                        fwd: Vec::new(),
+                        bwd: Vec::new(),
+                        fwd_pred: Vec::new(),
+                        bwd_pred: Vec::new(),
+                        bytes: b_est,
+                    },
+                );
                 self.drop_endpoints((self.pieces.len() + c) as u32);
                 Ok(())
             }
@@ -801,7 +806,7 @@ impl CellRouter {
                 self.piece_metrics[p as usize][self.slot[k as usize]] = None;
             }
             Chunk::Cell(c) => {
-                self.cells[c as usize] = None;
+                self.cells.remove(&c);
                 self.drop_endpoints((ns + c as usize) as u32);
             }
             Chunk::Geom(q) => {
@@ -810,12 +815,12 @@ impl CellRouter {
                         if part < ns {
                             self.pieces[part] = None;
                         } else {
-                            self.cells[part - ns] = None;
+                            self.cells.remove(&((part - ns) as u32));
                         }
                         self.drop_endpoints(part as u32);
                     }
                 }
-                self.geoms[q as usize] = None;
+                self.geoms.remove(&q);
             }
         }
         Ok(())
@@ -844,7 +849,7 @@ impl CellRouter {
     fn need_piece(&mut self, p: usize, metric: Option<usize>) {
         let pi = &self.mf.pieces[p];
         for (&q, &gc) in pi.geoms.iter().zip(&pi.geom_chunks) {
-            if self.geoms[q as usize].is_none() {
+            if !self.geoms.contains_key(&q) {
                 push_need_flat(&mut self.needed_flat, NEED_CHUNK, gc);
             }
         }
@@ -860,15 +865,15 @@ impl CellRouter {
     }
 
     fn need_cell(&mut self, c: usize) {
-        let Some(ci) = self.mf.cells[c].as_ref() else {
+        let Some(ci) = self.mf.cell(c) else {
             return;
         };
         for (&q, &gc) in ci.geoms.iter().zip(&ci.geom_chunks) {
-            if self.geoms[q as usize].is_none() {
+            if !self.geoms.contains_key(&q) {
                 push_need_flat(&mut self.needed_flat, NEED_CHUNK, gc);
             }
         }
-        if self.cells[c].is_none() {
+        if !self.cells.contains_key(&(c as u32)) {
             push_need_flat(&mut self.needed_flat, NEED_CHUNK, ci.chunk);
         }
     }
@@ -907,7 +912,7 @@ impl CellRouter {
         let mut out = Vec::new();
         let pi = &self.mf.pieces[p];
         for (&q, &gc) in pi.geoms.iter().zip(&pi.geom_chunks) {
-            if self.geoms[q as usize].is_none() && !out.contains(&gc) {
+            if !self.geoms.contains_key(&q) && !out.contains(&gc) {
                 out.push(gc);
             }
         }
@@ -927,15 +932,15 @@ impl CellRouter {
     /// Chunks (in load order) needed to load cell `c` (its page must be loaded).
     pub fn missing_cell(&self, c: usize) -> Vec<u32> {
         let mut out = Vec::new();
-        let Some(ci) = self.mf.cells[c].as_ref() else {
+        let Some(ci) = self.mf.cell(c) else {
             return out;
         };
         for (&q, &gc) in ci.geoms.iter().zip(&ci.geom_chunks) {
-            if self.geoms[q as usize].is_none() && !out.contains(&gc) {
+            if !self.geoms.contains_key(&q) && !out.contains(&gc) {
                 out.push(gc);
             }
         }
-        if self.cells[c].is_none() && !out.contains(&ci.chunk) {
+        if !self.cells.contains_key(&(c as u32)) && !out.contains(&ci.chunk) {
             out.push(ci.chunk);
         }
         out
@@ -952,17 +957,15 @@ impl CellRouter {
         let g = self.group[k];
         let sl = self.slot[k];
         let wsl = self.weight_slot[k];
-        let c0 = self.mf.group_info(g, GROUP_FIRST_CELL) as usize;
-        let nm = self.mf.group_info(g, GROUP_CELLS) as usize;
+        let c0 = self.mf.group_info(g, GROUP_FIRST_CELL);
+        let nm = self.mf.group_info(g, GROUP_CELLS);
         let mut count = 0u32;
-        for c in c0..c0 + nm {
-            if let Some(cp) = &mut self.cells[c] {
-                cp.ensure_query_scratch();
-                if !cp.has_w[sl] {
-                    customize_cell(cp, sl, wsl, &mut self.cust, true)
-                        .map_err(|_| CellError::Route(RouteError::Inconsistent))?;
-                    count += 1;
-                }
+        for (_, cp) in self.cells.range_mut(c0..c0 + nm) {
+            cp.ensure_query_scratch();
+            if !cp.has_w[sl] {
+                customize_cell(cp, sl, wsl, &mut self.cust, true)
+                    .map_err(|_| CellError::Route(RouteError::Inconsistent))?;
+                count += 1;
             }
         }
         self.last_customized_cells = count;
@@ -972,7 +975,7 @@ impl CellRouter {
 
     /// Forgets the customisation of metric `k` on cell `c` (benchmarks).
     pub fn forget_cell(&mut self, c: usize, k: usize) {
-        if let Some(Some(cp)) = self.cells.get_mut(c)
+        if let Some(cp) = self.cells.get_mut(&(c as u32))
             && k < self.metrics
         {
             let sl = self.slot[k];
@@ -992,7 +995,7 @@ impl CellRouter {
 
     #[inline]
     fn cell(&self, c: usize) -> &CellPart {
-        self.cells[c].as_ref().expect("loaded cell")
+        self.cells.get(&(c as u32)).expect("loaded cell")
     }
 
     #[inline]
@@ -1052,7 +1055,7 @@ impl CellRouter {
     fn ensure_cell_query_scratch(&mut self, part: u32) {
         let ns = self.pieces.len() as u32;
         if part >= ns
-            && let Some(cp) = &mut self.cells[(part - ns) as usize]
+            && let Some(cp) = self.cells.get_mut(&(part - ns))
         {
             cp.ensure_query_scratch();
         }
@@ -1089,9 +1092,7 @@ impl CellRouter {
                 pp.bwd[h.1 as usize] = 0;
             }
         } else {
-            let cp = self.cells[(h.0 - ns) as usize]
-                .as_mut()
-                .expect("loaded cell");
+            let cp = self.cells.get_mut(&(h.0 - ns)).expect("loaded cell");
             if d == 0 {
                 cp.fwd[h.1 as usize] = 0;
             } else {
@@ -1115,9 +1116,7 @@ impl CellRouter {
                     pp.fwd_pred[i] = NO_PRED;
                     pp.bwd_pred[i] = NO_PRED;
                 } else {
-                    let cp = self.cells[(x.0 - ns) as usize]
-                        .as_mut()
-                        .expect("loaded cell");
+                    let cp = self.cells.get_mut(&(x.0 - ns)).expect("loaded cell");
                     let i = x.1 as usize;
                     cp.fwd[i] = INF;
                     cp.bwd[i] = INF;
@@ -1183,58 +1182,47 @@ impl CellRouter {
                 }
             }
         } else {
-            let c = (x.0 - ns) as usize;
-            let (a0, a1, k_c, pp_id) = {
-                let cp = self.cell(c);
-                (
-                    cp.c.up_first_out[x.1 as usize] as usize,
-                    cp.c.up_first_out[x.1 as usize + 1] as usize,
-                    cp.c.k,
-                    cp.parent_piece as usize,
-                )
-            };
+            // Looked up once: the cells are in a tree.
+            let cp = self.cells.get_mut(&(x.0 - ns)).expect("loaded cell");
+            let k_c = cp.c.k;
+            let pp_id = cp.parent_piece as usize;
+            let a0 = cp.c.up_first_out[x.1 as usize] as usize;
+            let a1 = cp.c.up_first_out[x.1 as usize + 1] as usize;
+            let w: &[Pair] = &cp.w[sl];
             for a in a0..a1 {
-                let (wt, yh) = {
-                    let cp = self.cell(c);
-                    (cp.w[sl][a][d], cp.c.up_head[a])
-                };
-                let nd = dx.saturating_add(wt);
+                let nd = dx.saturating_add(w[a][d]);
                 if nd == INF {
                     continue;
                 }
-                if yh < k_c {
-                    let dst = self.cells[c].as_mut().expect("loaded cell");
-                    let (dist, pred) = if d == 0 {
-                        (&mut dst.fwd, &mut dst.fwd_pred)
+                let yh = cp.c.up_head[a];
+                let (dist, pred, yl) = if yh < k_c {
+                    if d == 0 {
+                        (&mut cp.fwd, &mut cp.fwd_pred, yh)
                     } else {
-                        (&mut dst.bwd, &mut dst.bwd_pred)
-                    };
-                    if nd < dist[yh as usize] {
-                        dist[yh as usize] = nd;
-                        pred[yh as usize] = (x.0, a as u32);
+                        (&mut cp.bwd, &mut cp.bwd_pred, yh)
                     }
                 } else {
-                    let ah = self.cell(c).c.boundary[(yh - k_c) as usize];
+                    let ah = cp.c.boundary[(yh - k_c) as usize];
                     let (yp, yl) = self.mf.resolve_anc(pp_id, ah);
                     let dst = self.pieces[yp as usize].as_mut().expect("ancestor piece");
-                    let (dist, pred) = if d == 0 {
-                        (&mut dst.fwd, &mut dst.fwd_pred)
+                    if d == 0 {
+                        (&mut dst.fwd, &mut dst.fwd_pred, yl)
                     } else {
-                        (&mut dst.bwd, &mut dst.bwd_pred)
-                    };
-                    if nd < dist[yl as usize] {
-                        dist[yl as usize] = nd;
-                        pred[yl as usize] = (x.0, a as u32);
+                        (&mut dst.bwd, &mut dst.bwd_pred, yl)
                     }
+                };
+                if nd < dist[yl as usize] {
+                    dist[yl as usize] = nd;
+                    pred[yl as usize] = (x.0, a as u32);
                 }
             }
         }
     }
 
     /// Customises loaded cell `c` for metric `k` if it was not, keeping its weights.
-    fn customize_for_queries(&mut self, c: usize, k: usize) -> Result<(), CellError> {
+    fn customize_for_queries(&mut self, c: u32, k: usize) -> Result<(), CellError> {
         let (sl, wsl) = (self.slot[k], self.weight_slot[k]);
-        let cp = self.cells[c].as_mut().expect("loaded cell");
+        let cp = self.cells.get_mut(&c).expect("loaded cell");
         cp.ensure_query_scratch();
         if !cp.has_w[sl] {
             customize_cell(cp, sl, wsl, &mut self.cust, true)
@@ -1251,8 +1239,7 @@ impl CellRouter {
             let p = self.pieces[h.0 as usize].as_mut().expect("loaded piece");
             (&mut p.fwd, &mut p.bwd, &mut p.fwd_pred, &mut p.bwd_pred)
         } else {
-            let c = &mut self.cells[(h.0 - ns) as usize];
-            let c = c.as_mut().expect("loaded cell");
+            let c = self.cells.get_mut(&(h.0 - ns)).expect("loaded cell");
             (&mut c.fwd, &mut c.bwd, &mut c.fwd_pred, &mut c.bwd_pred)
         };
         if d == 0 {
@@ -1504,7 +1491,7 @@ impl CellRouter {
                     // Cell step: always unpacks strictly within this cell.
                     let c = (st.part - ns) as usize;
                     if !self.cell(c).has_how[sl] {
-                        let cp = self.cells[c].as_mut().expect("loaded cell");
+                        let cp = self.cells.get_mut(&(c as u32)).expect("loaded cell");
                         if customize_cell(cp, sl, wsl, &mut self.cust, false).is_err() {
                             result = Err(inconsistent);
                             break 'top;
@@ -1630,12 +1617,12 @@ impl CellRouter {
                         push_triangle(&mut stack, zp as u32, z, z_lo_h, z_hi_h, z_lo, z_hi, st.up);
                     }
                     RankOwner::Cell(zc) => {
-                        if self.cells[zc].is_none() {
+                        if !self.cells.contains_key(&(zc as u32)) {
                             self.need_cell(zc);
                             continue;
                         }
                         if !self.cell(zc).has_how[sl] {
-                            let cp = self.cells[zc].as_mut().expect("loaded cell");
+                            let cp = self.cells.get_mut(&(zc as u32)).expect("loaded cell");
                             if customize_cell(cp, sl, wsl, &mut self.cust, false).is_err() {
                                 result = Err(inconsistent);
                                 break 'top;
@@ -1697,7 +1684,7 @@ impl CellRouter {
     // ---- Snapping and routing ----
 
     fn geom(&self, q: u32) -> &Geom<'static> {
-        &self.geoms[q as usize].as_ref().expect("loaded geometry").g
+        &self.geoms.get(&q).expect("loaded geometry").g
     }
 
     fn edge_geom(&self, part: u32, e: u32) -> (&Geom<'static>, u32) {
@@ -1768,17 +1755,9 @@ impl CellRouter {
         let mut best_geom = INVALID;
         let mut cand = core::mem::take(&mut self.snap_cand);
         cand.clear();
-        for q in 0..self.geoms.len() {
-            let Some(part) = self.mf.geom_part_of(q, g) else {
-                continue;
-            };
-            if !self.part_loaded(part) {
-                continue;
-            }
-            if let Some(gp) = &self.geoms[q]
-                && gp.mask & (1 << k) != 0
-            {
-                cand.push((box_d2(&gp.bbox, x, y), q as u32));
+        for (&q, gp) in &self.geoms {
+            if gp.mask & (1 << k) != 0 {
+                cand.push((box_d2(&gp.bbox, x, y), q));
             }
         }
         cand.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -1786,7 +1765,12 @@ impl CellRouter {
             if !may_hold(bd2, best.map_or(max_d2, |b| b.d2.min(max_d2))) {
                 break;
             }
-            let gp = self.geoms[q as usize].as_mut().expect("loaded geometry");
+            // Only here, for the few near enough: two lookups in trees.
+            let part = self.mf.geom_part_of(q as usize, g);
+            if !part.is_some_and(|p| self.part_loaded(p)) {
+                continue;
+            }
+            let gp = self.geoms.get_mut(&q).expect("loaded geometry");
             let pts = &mut self.pts;
             let inconsistent = |_| CellError::Route(RouteError::Inconsistent);
             if gp.tree.is_none() {
@@ -1854,19 +1838,13 @@ impl CellRouter {
         }
 
         // 2. Unloaded cells whose metadata is loaded (loaded pages or inline).
-        let c0 = self.mf.group_info(g, GROUP_FIRST_CELL) as usize;
-        let nm = self.mf.group_info(g, GROUP_CELLS) as usize;
-        for c in c0..c0 + nm {
-            if self.cells[c].is_some() {
-                continue;
-            }
-            let Some(ci) = self.mf.cells[c].as_ref() else {
-                continue;
-            };
+        let c0 = self.mf.group_info(g, GROUP_FIRST_CELL);
+        let nm = self.mf.group_info(g, GROUP_CELLS);
+        for (&c, ci) in self.mf.cells.range(c0..c0 + nm) {
             if ci.mask & bit == 0 || ci.bbox[0] > ci.bbox[2] {
                 continue;
             }
-            if !near(box_d2(&ci.bbox, x, y)) {
+            if !near(box_d2(&ci.bbox, x, y)) || self.cells.contains_key(&c) {
                 continue;
             }
             let d2 = ci
@@ -1874,7 +1852,7 @@ impl CellRouter {
                 .iter()
                 .map(|b| box_d2(b, x, y))
                 .fold(f64::INFINITY, f64::min);
-            consider(d2, 1, c as u32);
+            consider(d2, 1, c);
         }
 
         // 3. Unloaded separator pieces of group `g` with snappable edges.
@@ -1954,10 +1932,7 @@ impl CellRouter {
                 .and_then(Option::as_ref)
                 .and_then(|pp| pp.p.rank.get(h.1 as usize).copied())
         } else {
-            self.cells
-                .get((h.0 - ns) as usize)
-                .and_then(Option::as_ref)
-                .map(|cp| cp.c.rank_begin + h.1)
+            self.cells.get(&(h.0 - ns)).map(|cp| cp.c.rank_begin + h.1)
         }
     }
 
@@ -2042,7 +2017,7 @@ impl CellRouter {
         // 2. Lazily customise endpoint cells if needed (keeping `w` for queries).
         for e in [&s, &t] {
             if e.part >= ns {
-                self.customize_for_queries((e.part - ns) as usize, k)?;
+                self.customize_for_queries(e.part - ns, k)?;
             }
         }
 
@@ -2430,8 +2405,9 @@ impl CellRouter {
                 .as_ref()
                 .and_then(|pp| pp.p.local_of_rank(r))
                 .map(|l| (p as u32, l)),
-            RankOwner::Cell(c) => self.cells[c]
-                .as_ref()
+            RankOwner::Cell(c) => self
+                .cells
+                .get(&(c as u32))
                 .map(|cp| (ns + c as u32, r - cp.c.rank_begin)),
             RankOwner::NeedPage(_) => None,
         }
@@ -2530,7 +2506,7 @@ impl alt::Net for Net<'_> {
         }
         for x in from.iter().chain(to) {
             if let Some(c) = x.v.0.checked_sub(ns) {
-                r.customize_for_queries(c as usize, self.k)?;
+                r.customize_for_queries(c, self.k)?;
             }
         }
         let mut best = INF;

@@ -1,0 +1,151 @@
+open Map_format
+
+type group = {
+  first : int;
+  count : int;
+  base : float;
+  top : float;
+  flat : bool;
+}
+
+(* The faces around a corner are lit as one round surface when they look about the same way
+   from above, as those of a cone of 9 sides or more, whatever their slopes: those of a
+   dome differ from a ring to the next. The sides of a square or an octagon do not. *)
+let round_from = Float.cos (42. *. Float.pi /. 180.)
+
+(* [Float.hypot] is a call to JavaScript. *)
+let length x y = Float.sqrt ((x *. x) +. (y *. y))
+
+(* Under a centimetre. *)
+let cell v = Float.to_int (Float.round (v *. 128.))
+let hash x y = cell x * 73856093 lxor (cell y * 19349663) land max_int
+
+(* The points are numbered from 0, group after group ([o] below). Plain arrays, and lists
+   of points chained by number: at a dense place, a chunk has thousands of corners. *)
+let corners ~get ~ground groups =
+  let total = List.fold_left (fun n g -> n + g.count) 0 groups in
+  let xs = Array.make total 0. and ys = Array.make total 0. in
+  let rise = Array.make total 1. in
+  let nx = Array.make total 0. and ny = Array.make total 0. in
+  let nz = Array.make total 1. in
+  (* The length of [nx, ny], the same for a face. *)
+  let across = Array.make total 0. in
+  let rec power n = if n >= total then n else power (2 * n) in
+  let mask = power 16 - 1 in
+  (* The last corner with this hash, and before each the previous one, or -1. *)
+  let last = Array.make (mask + 1) (-1) and before = Array.make total (-1) in
+  let ring g lo hi =
+    if hi - lo >= 3 && not g.flat then begin
+      let x0 = xs.(lo) and y0 = ys.(lo) in
+      let dx = xs.(lo + 1) -. x0 and dy = ys.(lo + 1) -. y0 in
+      let l = length dx dy in
+      if l >. 0. then begin
+        let ux = -.dy /. l and uy = dx /. l in
+        let low = ref infinity and high = ref neg_infinity in
+        for o = lo to hi - 1 do
+          let h = ((xs.(o) -. x0) *. ux) +. ((ys.(o) -. y0) *. uy) in
+          if h <. !low then low := h;
+          if h >. !high then high := h
+        done;
+        (* Whichever way around the ring goes. *)
+        let turned = -. !low >. !high in
+        let side = if turned then -1. else 1. in
+        let from = if turned then -. !high else !low
+        and upto = if turned then -. !low else !high in
+        let run = Float.max 1e-3 (upto -. from) in
+        let k = (g.top -. g.base) /. (run *. ground) in
+        let n = Float.sqrt (1. +. (k *. k)) in
+        let fx = -.k *. (side *. ux) /. n
+        and fy = -.k *. (side *. uy) /. n
+        and fz = 1. /. n in
+        let f = length fx fy in
+        for o = lo to hi - 1 do
+          let x = xs.(o) and y = ys.(o) in
+          let h = side *. (((x -. x0) *. ux) +. ((y -. y0) *. uy)) in
+          rise.(o) <- (h -. from) /. run;
+          nx.(o) <- fx;
+          ny.(o) <- fy;
+          nz.(o) <- fz;
+          across.(o) <- f;
+          let c = hash x y land mask in
+          before.(o) <- last.(c);
+          last.(c) <- o
+        done
+      end
+    end
+  in
+  ignore
+    (List.fold_left
+       (fun at g ->
+         let start = ref at in
+         for o = at to at + g.count do
+           let ends =
+             o = at + g.count
+             ||
+             let i = 2 * (g.first + o - at) in
+             let x = get i in
+             xs.(o) <- x;
+             ys.(o) <- get (i + 1);
+             Map_pack.is_break x
+           in
+           if ends then begin
+             ring g !start o;
+             start := o + 1
+           end
+         done;
+         at + g.count)
+       0 groups);
+  let out = Bytes.make (4 * total) (Char.chr 255) in
+  let byte o v =
+    Bytes.unsafe_set out o
+      (Char.unsafe_chr
+         (max 0 (min 255 (Float.to_int (Float.round (255. *. v))))))
+  in
+  ignore
+    (List.fold_left
+       (fun at g ->
+         for o = at to at + g.count - 1 do
+           let px = xs.(o) and py = ys.(o) in
+           if not (Map_pack.is_break px) then begin
+             let x = nx.(o) and y = ny.(o) in
+             let sx = ref 0. and sy = ref 0. and sz = ref 0. in
+             let found = ref false in
+             if not g.flat then begin
+               let a = across.(o) in
+               let i = ref last.(hash px py land mask) in
+               while !i >= 0 do
+                 let j = !i in
+                 if xs.(j) =. px && ys.(j) =. py then begin
+                   let x' = nx.(j) and y' = ny.(j) in
+                   let b = across.(j) in
+                   if
+                     a *. b >. 0.
+                     && (x *. x') +. (y *. y') >=. round_from *. a *. b
+                   then begin
+                     found := true;
+                     sx := !sx +. x';
+                     sy := !sy +. y';
+                     sz := !sz +. nz.(j)
+                   end
+                 end;
+                 i := before.(j)
+               done
+             end;
+             if not !found then begin
+               sx := x;
+               sy := y;
+               sz := nz.(o)
+             end;
+             let n =
+               Float.max 1e-6
+                 (Float.sqrt ((!sx *. !sx) +. (!sy *. !sy) +. (!sz *. !sz)))
+             in
+             byte (4 * o) rise.(o);
+             byte ((4 * o) + 1) (0.5 +. (0.5 *. !sx /. n));
+             byte ((4 * o) + 2) (0.5 +. (0.5 *. !sy /. n));
+             byte ((4 * o) + 3) (0.5 +. (0.5 *. !sz /. n))
+           end
+         done;
+         at + g.count)
+       0 groups);
+  out

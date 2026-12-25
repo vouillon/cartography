@@ -265,7 +265,8 @@ pub fn pack_restricted(
                 restrictions: &restrictions,
             });
             let cfg = OrderConfig::default();
-            let built = build_group_restricted(&g, &names, &cfg, None, turns).expect("group");
+            let built =
+                build_group_restricted(&g, &names, &cfg, None, turns, |_, _| ()).expect("group");
             if let Some(t) = built.turned {
                 turned = t;
             }

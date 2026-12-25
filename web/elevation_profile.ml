@@ -8,7 +8,7 @@ type t = {
   text : Dom_html.divElement Js.t;
   chart : Dom_html.divElement Js.t;
   legend : Dom_html.divElement Js.t;
-  dot : Dom_html.divElement Js.t;  (** On the map. *)
+  marks : Marks.t;
   mutable key : (int * int * float) option;
   mutable xs : float array;  (** Frame coordinates. *)
   mutable ys : float array;
@@ -160,24 +160,32 @@ let find_climbs t =
 
 let climbs t = t.climbs
 
-let place_dot t ~visible =
-  let hide () = t.dot##.style##.display := Js.string "none" in
+let dot accent =
+  Marks.image ~left:(-16.) ~top:(-15.) ~right:16. ~bottom:17. (fun c ~dpr ->
+      let disc r colour =
+        c##beginPath;
+        c##arc (Js.float 0.) (Js.float 0.) (Js.float r) (Js.float 0.)
+          (Js.float (2. *. Float.pi))
+          Js._false;
+        c##.fillStyle := Js.string colour;
+        c##fill
+      in
+      Marks.shadow c ~dpr ~dy:1. ~sigma:2. 0.5;
+      disc 9. "#fff";
+      Marks.shadow c ~dpr ~dy:0. ~sigma:0. 0.;
+      disc 6. accent)
+
+(* --ui-accent *)
+let light_dot = dot "#1a73e8"
+let dark_dot = dot "#4c8bf5"
+
+let put t ~visible =
   match t.at with
   | Some i when visible && i < count t ->
       let x, y = Camera.to_screen t.cam (t.xs.(i), t.ys.(i)) in
-      if
-        x <. -10. || y <. -10.
-        || x >. t.cam.width +. 10.
-        || y >. t.cam.height +. 10.
-      then hide ()
-      else begin
-        t.dot##.style##.display := Js.string "block";
-        Js.Unsafe.set t.dot##.style (Js.string "transform")
-          (Js.string (Printf.sprintf "translate(%.1fpx,%.1fpx)" x y))
-      end
-  | _ -> hide ()
+      Marks.put t.marks (if Marks.dark () then dark_dot else light_dot) ~x ~y ()
+  | _ -> ()
 
-let update t ~visible = place_dot t ~visible
 let set_attr el k v = el##setAttribute (Js.string k) (Js.string v)
 
 (* The line under the title: the place pointed at, else the whole route. *)
@@ -234,7 +242,7 @@ let point t at =
   if not (Option.equal Int.equal t.at at) then begin
     t.at <- at;
     show_cursor t;
-    place_dot t ~visible:true
+    Marks.changed t.marks
   end
 
 (* Round heights, two or three of them. *)
@@ -373,8 +381,8 @@ let forget t =
   t.climbs <- [||];
   t.climb <- None;
   t.span <- None;
+  if Option.is_some t.at then Marks.changed t.marks;
   t.at <- None;
-  t.dot##.style##.display := Js.string "none";
   t.root##.style##.display := Js.string "none"
 
 let clear t =
@@ -505,7 +513,7 @@ let redraw t =
 
 let created = ref 0
 
-let create cam =
+let create cam marks =
   incr created;
   let div cls =
     let d = Dom_html.createDiv document in
@@ -515,9 +523,7 @@ let create cam =
   let root = div "route-elevation"
   and text = div "elevation-text"
   and chart = div "elevation-chart"
-  and legend = div "elevation-key"
-  and dot = Dom_html.createDiv document in
-  dot##.className := Js.string "elevation-dot";
+  and legend = div "elevation-key" in
   root##.style##.display := Js.string "none";
   List.iter
     (fun (k, v) -> set_attr chart k v)
@@ -530,7 +536,6 @@ let create cam =
   Dom.appendChild root text;
   Dom.appendChild root chart;
   Dom.appendChild root legend;
-  Dom.appendChild document##.body dot;
   let t =
     {
       cam;
@@ -539,7 +544,7 @@ let create cam =
       text;
       chart;
       legend;
-      dot;
+      marks;
       key = None;
       xs = [||];
       ys = [||];

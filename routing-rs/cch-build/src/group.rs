@@ -143,39 +143,42 @@ pub fn build_group_reusing(
     nodes: &[u64],
     previous: Option<&GroupPartition>,
 ) -> Result<(Cch<'static>, BuildTimes, GroupPartition, Option<Stats>), String> {
-    build_group_restricted(g, names, cfg, Some((nodes, previous)), None)
-        .map(|b| (b.cch, b.times, b.partition.expect("nodes given"), b.reused))
+    let nodes = Some((nodes.to_vec(), previous.cloned()));
+    let b = build_group_restricted(g, names, cfg, nodes, None, |p, s| (p, s))?;
+    let (partition, reused) = b.partition.expect("nodes given");
+    Ok((b.cch, b.times, partition, reused))
 }
 
 /// What [`build_group_restricted`] makes.
-pub struct Built {
+pub struct Built<T = ()> {
     /// The topology: of the graph with copies if there are some.
     pub cch: Cch<'static>,
     /// How long it took.
     pub times: BuildTimes,
-    /// The partition, given the nodes. It has no copies: it does not depend on the
-    /// restrictions.
-    pub partition: Option<GroupPartition>,
-    /// What was reused, given a previous partition.
-    pub reused: Option<Stats>,
+    /// What `on_partition` made of the partition, given the nodes.
+    pub partition: Option<T>,
     /// The copies of vertices, given restrictions.
     pub turned: Option<Turned>,
 }
 
 /// Builds the topology of a group that obeys turn restrictions (of its only
 /// profile). `nodes`: the ids of the vertices, to make a partition,
-/// and the previous one (see [`build_group_reusing`]).
+/// and the previous one (see [`build_group_reusing`]). Both are freed, and the
+/// partition given to `on_partition` with what was reused, before the
+/// contraction begins. The partition has no copies: it does not depend on the
+/// restrictions.
 ///
 /// The vertices are ordered without the restrictions, then the copies of each
 /// take its place, just before it: so they only change the topology near them,
 /// and the ancestors of a vertex and of its copies are the same.
-pub fn build_group_restricted(
+pub fn build_group_restricted<T>(
     g: &Graph,
     names: &[&str],
     cfg: &OrderConfig,
-    nodes: Option<(&[u64], Option<&GroupPartition>)>,
+    nodes: Option<(Vec<u64>, Option<GroupPartition>)>,
     turns: Option<Turns>,
-) -> Result<Built, String> {
+    on_partition: impl FnOnce(GroupPartition, Option<Stats>) -> T,
+) -> Result<Built<T>, String> {
     let turned = match turns {
         None => None,
         Some(t) => {
@@ -201,19 +204,23 @@ pub fn build_group_restricted(
             cch,
             times,
             partition: None,
-            reused: None,
             turned: turned.map(|t| t.0),
         });
     };
     let order = |sym: &SymGraph, lon: &[i32], lat: &[i32], vertex: Option<&[u32]>| {
         let ids: Vec<u64> = match vertex {
-            None => nodes.to_vec(),
-            Some(v) => v.iter().map(|&u| nodes[u as usize]).collect(),
+            None => nodes,
+            Some(v) => {
+                let ids = v.iter().map(|&u| nodes[u as usize]).collect();
+                drop(nodes);
+                ids
+            }
         };
         let (nd, base, cells, cut_options, stats) = match previous {
-            Some(prev) => {
-                let r = reuse(sym, &ids, lon, lat, prev, cfg, &Limits::default())?;
-                let cut = prev.cut_options.clone();
+            Some(mut prev) => {
+                let r = reuse(sym, &ids, lon, lat, &prev, cfg, &Limits::default())?;
+                let cut = std::mem::take(&mut prev.cut_options);
+                drop(prev);
                 (r.nd, r.base, r.cells, cut, Some(r.stats))
             }
             None => {
@@ -231,14 +238,14 @@ pub fn build_group_restricted(
             cut_options,
             cells,
         };
-        Ok((nd, (partition, stats)))
+        drop(ids);
+        Ok((nd, on_partition(partition, stats)))
     };
-    let (cch, times, (partition, reused)) = build_group_with(g, names, cfg, net, order)?;
+    let (cch, times, partition) = build_group_with(g, names, cfg, net, order)?;
     Ok(Built {
         cch,
         times,
         partition: Some(partition),
-        reused,
         turned: turned.map(|t| t.0),
     })
 }

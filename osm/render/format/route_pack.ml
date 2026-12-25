@@ -21,14 +21,14 @@ type t = {
 let magic = "OSMROUTE"
 let version = 4
 
-(* A container of format [version] or of the one before, without turn restrictions. *)
-let read_container ?older ~magic ~version (src : Container.source) =
-  let head = src.sub_string ~pos:0 ~len:(min src.length 12) in
-  let previous =
-    String.length head = 12
-    && Int32.to_int (String.get_int32_le head 8) = version - 1
-  in
-  let version = if previous then version - 1 else version in
+(* The version of a container (0 when it is too short to have one). *)
+let version_of (src : Container.source) =
+  if src.length < 12 then 0
+  else Int32.to_int (String.get_int32_le (src.sub_string ~pos:8 ~len:4) 0)
+
+(* A container of format [version] or [previous], the one without turn restrictions. *)
+let read_container ?older ~previous ~magic ~version src =
+  let version = if version_of src = previous then previous else version in
   Container.read ?older ~magic ~version src
 
 let older =
@@ -137,7 +137,7 @@ let time_metric_of c groups =
           t)
 
 let read_header (src : Container.source) =
-  let c = read_container ~older ~magic ~version src in
+  let c = read_container ~older ~previous:3 ~magic ~version src in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let profiles = profiles_of c in
   let groups = groups_of c profiles in
@@ -163,7 +163,7 @@ let read_header (src : Container.source) =
 
 let read (src : Container.source) =
   let h = read_header src in
-  let c = read_container ~older ~magic ~version src in
+  let c = read_container ~older ~previous:3 ~magic ~version src in
   let u32s_opt name =
     Option.map (fun _ -> Container.u32s c name) (Container.find c name)
   in
@@ -245,16 +245,18 @@ let parse_groups spec profiles =
     parts;
   if groups.(n) < 0 then Array.sub groups 0 n else groups
 
-(* ---- The pack in cells (format 8) ---- *)
+(* ---- The pack in cells (format 9) ---- *)
 
 let cells_magic = "OSMRCMAN"
 let page_magic = "OSMRCPAG"
-let cells_version = 8
+let cells_version = 9
+let named_version = 8
+let plain_version = 7
 let hash_bytes = 16
 
 let cells_older =
   "an older routing pack in cells (formats 2 to 6); rebuild it with osmq \
-   routing-pack --cells, or osmq routing-pack then cch cells (format 8)"
+   routing-pack --cells, or osmq routing-pack then cch cells (format 9)"
 
 type chunk_meta = {
   ck_kind : int;
@@ -324,6 +326,7 @@ type cells_manifest = {
   c_max_edge_points : int;
   c_chunks_bytes : float;
   c_chunk_parts : float array;
+  c_data : string option;
   c_index_bytes : float;
   c_bytes : int;
 }
@@ -424,10 +427,32 @@ let parse_cells_sections c m ~total_chunks =
         cl_geom_chunks = gcs;
       })
 
+let data_ext = ".rchunks"
+
+let is_data_name s =
+  Parts.is_name s
+  && Filename.check_suffix s data_ext
+  && String.length s > String.length data_ext
+  && String.is_valid_utf_8 s
+
 let read_cells_manifest (src : Container.source) =
-  let c =
-    read_container ~older:cells_older ~magic:cells_magic ~version:cells_version
-      src
+  let version =
+    match version_of src with
+    | v when v = plain_version || v = named_version -> v
+    | _ -> cells_version
+  in
+  let c = Container.read ~older:cells_older ~magic:cells_magic ~version src in
+  let data =
+    let present = Option.is_some (Container.find c "data_file") in
+    (* An older client would not see it, and read other files. *)
+    if present && version = plain_version then
+      fail "data_file: in a manifest of version %d" version;
+    if present || version = named_version then begin
+      let s = Container.bytes c "data_file" in
+      if not (is_data_name s) then fail "data_file: not a name: %S" s;
+      Some s
+    end
+    else None
   in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let profiles = profiles_of c in
@@ -444,6 +469,15 @@ let read_cells_manifest (src : Container.source) =
   and nc = sz 9
   and nrc = sz 10
   and npg = sz 11 in
+  (* The limits of the runtime (cells.rs): no more is allocated for a damaged file. *)
+  if
+    ng >= 1 lsl 20
+    || ns >= 1 lsl 22
+    || nm >= 1 lsl 24
+    || nc >= 1 lsl 26
+    || nrc > nc
+    || npg >= 1 lsl 20
+  then fail "sizes: too large";
   let index_bytes = u64_of_lo_hi sizes_raw.{12} sizes_raw.{13}
   and chunks_bytes = u64_of_lo_hi sizes_raw.{14} sizes_raw.{15} in
   let metric_group = get_u32 c "metric_group" metrics in
@@ -585,12 +619,29 @@ let read_cells_manifest (src : Container.source) =
     c_max_edge_points = sz 4;
     c_chunks_bytes = chunks_bytes;
     c_chunk_parts = chunk_parts;
+    c_data = data;
     c_index_bytes = index_bytes;
     c_bytes = src.length;
   }
 
 let read_cells_container ~magic src =
-  read_container ~magic ~version:cells_version src
+  read_container ~previous:plain_version ~magic ~version:cells_version src
+
+let cells_files m ~manifest =
+  let index_ext = ".rcellsidx" in
+  let i =
+    let stop c = Option.value ~default:max_int (String.index_opt manifest c) in
+    min (String.length manifest) (min (stop '?') (stop '#'))
+  in
+  let path = String.sub manifest 0 i in
+  match m.c_data with
+  | Some data ->
+      let file = Filename.concat (Filename.dirname path) data in
+      (Filename.chop_suffix file data_ext ^ index_ext, file)
+  | None ->
+      let query = String.sub manifest i (String.length manifest - i) in
+      let base = Filename.remove_extension path in
+      (base ^ index_ext ^ query, base ^ data_ext ^ query)
 
 let load_cells_page m pg (src : Container.source) =
   if pg < 0 || pg >= Array.length m.c_pages then fail "no such page %d" pg;

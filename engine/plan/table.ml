@@ -191,7 +191,7 @@ let bind ~what def values =
 
 let schema_of_def def = Array.of_list (declared def)
 
-let build ?(sorted_by = Exprs.[]) ?(unique = Exprs.[]) def values =
+let build ?chunk_rows ?(sorted_by = Exprs.[]) ?(unique = Exprs.[]) def values =
   let table = def.def_id.table in
   let columns = bind ~what:"Table.build" def values in
   let length =
@@ -210,11 +210,34 @@ let build ?(sorted_by = Exprs.[]) ?(unique = Exprs.[]) def values =
     | [] -> []
     | key -> [ key ]
   in
+  let data =
+    match chunk_rows with
+    | Some cr when cr > 0 && length > cr ->
+        let nchunks = (length + cr - 1) / cr in
+        let starts = Array.init (nchunks + 1) (fun i -> min length (i * cr)) in
+        let read i cols =
+          let pos = starts.(i) and len = starts.(i + 1) - starts.(i) in
+          Array.of_list
+            (List.map
+               (fun j ->
+                 let (Column.Any col) = columns.(j) in
+                 Column.Any (Column.sub col ~pos ~len))
+               cols)
+        in
+        Chunks
+          {
+            starts;
+            read;
+            zone = (fun _ _ -> Unknown);
+            advise = (fun _ _ -> ());
+          }
+    | _ -> Columns columns
+  in
   let t =
     {
       id = def.def_id;
       schema = schema_of_def def;
-      data = Columns columns;
+      data;
       length;
       sorted_by;
       unique;

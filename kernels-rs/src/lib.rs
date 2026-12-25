@@ -7,6 +7,7 @@
 
 mod codec_simd;
 mod csr;
+mod deflate;
 mod geom;
 mod sha256;
 
@@ -5592,7 +5593,11 @@ pub unsafe extern "C" fn osmk_dict_probe_batch(
         let found = loop {
             let c = unsafe { *slots.add(i) };
             if c < 0 {
-                break -(i as i32) - 1;
+                break if i < 0x8000_0000 {
+                    (-(i as i64) - 1) as i32
+                } else {
+                    -1
+                };
             }
             let cu = c as usize;
             let (ptr, len) = if cu < base_n {
@@ -8941,15 +8946,14 @@ fn rice_choose_k(
         return 0;
     }
     let mut suf = [0u32; 38];
-    let mut s = 0u32;
-    let mut b = w;
-    loop {
-        s += cnt[b];
-        suf[b] = s;
-        if b == 0 {
-            break;
+    if w >= 5 {
+        let mut s = 0u32;
+        let mut b = w;
+        while b >= 5 {
+            s += cnt[b];
+            suf[b] = s;
+            b -= 1;
         }
-        b -= 1;
     }
     let guess = w.min(rice_bit_len32(sum));
     let mut best = guess;

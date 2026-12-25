@@ -402,7 +402,7 @@ fn coarsen_subset(
     gscratch: &mut [u32],
 ) -> CoarseGraph {
     let m = verts.len();
-    let leaf_cap = (m / target_supernodes.max(1)).clamp(2, 8192);
+    let leaf_cap = (m / target_supernodes.max(1)).max(2);
     let mut perm = verts.to_vec();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     kd_partition(&mut perm, lon, lat, cos_lat, leaf_cap, threads, &mut ranges);

@@ -747,16 +747,11 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
                      mark t "images";
                      t.images_ms <- t.images_ms +. to_float (field d "ms");
                      t.images <- t.images + to_int (field d "n");
-                     (let bufs : Js.Unsafe.any Js.js_array Js.t =
-                        Js.Unsafe.get d (Js.string "bufs")
-                      in
-                      for i = 0 to bufs##.length - 1 do
-                        t.image_bytes <-
-                          t.image_bytes
-                          +. to_float
-                               (Js.Unsafe.get (Js.Unsafe.get bufs i)
-                                  (Js.string "byteLength"))
-                      done);
+                     t.image_bytes <-
+                       t.image_bytes
+                       +. to_float
+                            (Js.Unsafe.get (field d "strip")
+                               (Js.string "byteLength"));
                      if offer t d then t.on_change ()
                  | "trees", _ ->
                      let xy = field d "xy" in

@@ -99,6 +99,13 @@ type options = {
   origin : (float * float) option;
       (** The frame's origin, Mercator metres (default [None]: the centre of the
           extent rounded to 100 km, {!Build.frame_of_extent}). *)
+  part_bytes : int option;
+      (** Optional maximum byte size per data part file (default [None]: one
+          monolithic [.chunks] file). When [Some limit], chunks are written
+          directly into part files ([NAME.chunks], [NAME.001.chunks], ...) at
+          chunk boundaries identical to {!Map_format.Parts.plan_cuts}, recording
+          the cut points in [Map_manifest.data_parts] without a post-build copy.
+      *)
 }
 
 val default_options : options
@@ -230,6 +237,7 @@ type stats = {
 
 val build :
   ?options:options ->
+  ?keep_caches:bool ->
   Db.t ->
   Build.tables ->
   manifest:string ->

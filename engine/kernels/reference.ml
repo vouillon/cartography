@@ -2263,6 +2263,8 @@ let hilbert_key ~order x y =
   (spread31 i1 lsl 1) lor spread31 i0
 
 let hilbert_of_lon_lat lon lat =
+  let lon = max (-1_800_000_000) (min 1_800_000_000 lon)
+  and lat = max (-900_000_000) (min 900_000_000 lat) in
   hilbert_key ~order:31 ((lon + 1_800_000_000) / 2) (lat + 900_000_000)
 
 let hilbert_of_lon_lat_i32_batch ~(lons : Engine_buffer.int32s)
@@ -2270,40 +2272,24 @@ let hilbert_of_lon_lat_i32_batch ~(lons : Engine_buffer.int32s)
   Engine_buffer.check_range lons ~pos:0 ~len;
   Engine_buffer.check_range lats ~pos:0 ~len;
   Engine_buffer.check_range dst ~pos:0 ~len;
-  let rec go i =
-    if i >= len then true
-    else
-      let lon = Int32.to_int (A.unsafe_get lons i)
-      and lat = Int32.to_int (A.unsafe_get lats i) in
-      let x = (lon + 1_800_000_000) / 2 and y = lat + 900_000_000 in
-      if lon < -1_800_000_000 || x >= 0x8000_0000 || y < 0 || y >= 0x8000_0000
-      then false
-      else begin
-        A.unsafe_set dst i (Int64.of_int (hilbert_key ~order:31 x y));
-        go (i + 1)
-      end
-  in
-  go 0
+  for i = 0 to len - 1 do
+    let lon = Int32.to_int (A.unsafe_get lons i)
+    and lat = Int32.to_int (A.unsafe_get lats i) in
+    A.unsafe_set dst i (Int64.of_int (hilbert_of_lon_lat lon lat))
+  done;
+  true
 
 let hilbert_of_lon_lat_i64_batch ~(lons : Engine_buffer.int64s)
     ~(lats : Engine_buffer.int64s) ~(dst : Engine_buffer.int64s) ~len =
   Engine_buffer.check_range lons ~pos:0 ~len;
   Engine_buffer.check_range lats ~pos:0 ~len;
   Engine_buffer.check_range dst ~pos:0 ~len;
-  let rec go i =
-    if i >= len then true
-    else
-      let lon = Int64.to_int (A.unsafe_get lons i)
-      and lat = Int64.to_int (A.unsafe_get lats i) in
-      let x = (lon + 1_800_000_000) / 2 and y = lat + 900_000_000 in
-      if lon < -1_800_000_000 || x >= 0x8000_0000 || y < 0 || y >= 0x8000_0000
-      then false
-      else begin
-        A.unsafe_set dst i (Int64.of_int (hilbert_key ~order:31 x y));
-        go (i + 1)
-      end
-  in
-  go 0
+  for i = 0 to len - 1 do
+    let lon = Int64.to_int (A.unsafe_get lons i)
+    and lat = Int64.to_int (A.unsafe_get lats i) in
+    A.unsafe_set dst i (Int64.of_int (hilbert_of_lon_lat lon lat))
+  done;
+  true
 
 let check_sorted_i64_small_dict (x0 : Engine_buffer.int64s)
     (codes : Engine_buffer.int32s) ~(small_tail : string array) ~tail_size ~pos
@@ -3514,7 +3500,10 @@ let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots
       dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots
         src_data ~pos:o ~len:(e - o)
     in
-    A.unsafe_set out_codes k (Int32.of_int r)
+    let out =
+      if r >= 0 || r >= Int32.to_int Int32.min_int then Int32.of_int r else -1l
+    in
+    A.unsafe_set out_codes k out
   done
 
 let dict_collect_misses ~src_codes ~valid ~pos ~len ~remap ~out_uniq =
@@ -3721,3 +3710,5 @@ let pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals =
         done
     end
   end
+
+let zlib_deflate_raw ~fallback s = fallback s

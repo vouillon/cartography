@@ -26,7 +26,8 @@
 // then runs `random` random queries in the page through __map.routeMany (OCaml ->
 // wasm) and compares every result and the checksums with the native run; checks that
 // the views on the wasm memory were made once and the memory did not grow, and that
-// no console or WebGL error occurred. Screenshots of the cases with a "shot" go to
+// no console or WebGL error occurred. Its timings, which nothing checks, are of 200 queries
+// (plan.timings: of thousands, minutes). Screenshots of the cases with a "shot" go to
 // `out`. Tries the GL modes in order (a mode is skipped when the browser does not
 // start with it). Prints a report; exit code 1 on failure, 2 when no browser starts.
 
@@ -36,8 +37,6 @@ import { loadavg as osLoad } from 'node:os';
 import { join } from 'node:path';
 import { Cdp, evaluate, openPage, sleep, start, stop } from './cdp.mjs';
 
-// The files a map can do without: a 404 for them is no error.
-const required = (e) => !/404 .*\.(regions|places|transit)\.json/.test(e);
 const plan = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const ROUTE = [138, 43, 226]; // Route_ui.route_inline
 const failures = [];
@@ -249,12 +248,12 @@ async function region(cdp, r, target) {
     note(`random: ${queries.length} queries (${metrics} profiles), ${res.routes} routes; every field = native: ${bad === 0 ? 'yes' : `NO (${bad})`}; ` +
       `checksums (count, sum of costs, sum of lengths) ${res.routes} ${res.sumCost} ${res.sumLength} = native: ${sums}; ` +
       `views made once: ${res.viewsMade === 1}, wasm memory ${(res.memoryBytes / 1048576).toFixed(1)} MB unchanged: ${res.memoryBytes === before.memoryBytes}`);
-    const tm = await evaluate(cdp, s, `__map.routeTimings(${JSON.stringify(queries.slice(0, 4000))}, 5)`);
+    const tm = await evaluate(cdp, s, `__map.routeTimings(${JSON.stringify(queries.slice(0, plan.timings ? 4000 : 200))}, 5)`);
     note(`  in-page timings (OCaml -> JS -> wasm, mean over ${tm.count} queries, each step timed as one block, min of 5 blocks; load ${loadavg()}): snap ${tm.snapUs.toFixed(1)} µs, ` +
       `CCH queries ${tm.queryUs.toFixed(1)} µs, unpack + polyline ${tm.unpackUs.toFixed(1)} µs, route ${tm.routeUs.toFixed(1)} µs; ` +
       `customise ${tm.customizeMs.map((m) => m.toFixed(1)).join(' / ')} ms (per metric, min of 5)`);
   }
-  const errors = page.errors.filter(required).concat(await evaluate(cdp, s, '__map.errors()'));
+  const errors = page.errors.concat(await evaluate(cdp, s, '__map.errors()'));
   if (errors.length) fail(`${r.name} ${target}: errors ${JSON.stringify(errors).slice(0, 500)}`);
   await page.detach();
 }
@@ -411,11 +410,11 @@ async function cellsRegion(cdp, r, target) {
       if (d.length && ++bad <= 3) fail(`${r.name} cells random query ${i}: ${d.join(', ')}`);
     }
     note(`random: ${queries.length} queries, ${res.routes} routes, every field = native monolithic: ${bad === 0 ? 'yes' : `NO (${bad})`}`);
-    const tm = await evaluate(cdp, s, `__map.routeTimings(${JSON.stringify(queries.slice(0, 2000))}, 5)`);
+    const tm = await evaluate(cdp, s, `__map.routeTimings(${JSON.stringify(queries.slice(0, plan.timings ? 2000 : 200))}, 5)`);
     note(`  in-page timings (cells, all loaded): snap ${tm.snapUs.toFixed(1)} µs, CCH queries ${tm.queryUs.toFixed(1)} µs, unpack + polyline ${tm.unpackUs.toFixed(1)} µs ` +
       `(customisation: see the HUD figures above; here it is a no-op, every part being up to date)`);
   }
-  const errors = page.errors.filter(required).concat(await evaluate(cdp, s, '__map.errors()'));
+  const errors = page.errors.concat(await evaluate(cdp, s, '__map.errors()'));
   if (errors.length) fail(`${r.name} cells: errors ${JSON.stringify(errors).slice(0, 500)}`);
   await page.detach();
 }
@@ -448,7 +447,7 @@ async function cellsBytes(cdp, r) {
       st.cells.groups.forEach((x, i) => {
         if (i !== g && (x.skeleton || x.loaded)) fail(`${r.name} bytes ${profile} ${what}: group ${i} fetched`);
       });
-      const errors = page.errors.filter(required).concat(await evaluate(cdp, s, '__map.errors()'));
+      const errors = page.errors.concat(await evaluate(cdp, s, '__map.errors()'));
       if (errors.length) fail(`${r.name} cells bytes: errors ${JSON.stringify(errors).slice(0, 500)}`);
       await page.detach();
       return { g, cells: st.cells.groups[g].cells, start: st0.cells.fetched, startReq: st0.cells.fetches, bytes: st.cells.fetched - st0.cells.fetched,
@@ -508,7 +507,7 @@ async function restrictedTurn(cdp, r, target) {
   if (car.turns) fail(`${what}: the car makes the turn`);
   if (!bicycle.turns) fail(`${what}: the bicycle does not make the turn`);
   if (car.km <= bicycle.km) fail(`${what}: the car's route is not longer`);
-  const errors = page.errors.filter(required).concat(await evaluate(cdp, s, '__map.errors()'));
+  const errors = page.errors.concat(await evaluate(cdp, s, '__map.errors()'));
   if (errors.length) fail(`${what}: errors ${JSON.stringify(errors).slice(0, 500)}`);
   note(`${what}: car ${car.km.toFixed(3)} km, ${car.turns ? 'makes it' : 'does not make it'}; ` +
     `bicycle ${bicycle.km.toFixed(3)} km, ${bicycle.turns ? 'makes it' : 'does not make it'}`);

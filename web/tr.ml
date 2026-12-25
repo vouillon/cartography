@@ -20,6 +20,8 @@ let texts =
     ("New version of the app", "Nouvelle version de l'application");
     ("New map version", "Nouvelle version de la carte");
     ("The map could not start", "La carte n'a pas pu démarrer");
+    ( "The map display was interrupted",
+      "L'affichage de la carte a été interrompu" );
     ("Text size on the map", "Taille du texte sur la carte");
     ("Small", "Petit");
     ("Normal", "Normal");
@@ -56,6 +58,7 @@ let texts =
     ("Hiking routes", "Itinéraires de randonnée");
     ("Metro and tram lines", "Lignes de métro et de tram");
     ("Terrain relief", "Relief");
+    ("3D buildings", "Bâtiments en 3D");
     ( "Metro lines could not be loaded",
       "Impossible de charger les lignes de métro" );
     ("Show more or less", "Agrandir ou réduire");

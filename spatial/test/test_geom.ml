@@ -1382,6 +1382,71 @@ let polylabel_fixed =
       check "unequal scratch large _rel (xs > ys)"
         (abs (l2.x - 10_000) <= 10 && abs (l2.y - 20_000) <= 10))
 
+let assembly_large_bvh_yslab =
+  fixed "ring assembly: large BVH (nr > 32) and Y-slab (V > 256)" (fun () ->
+      let module RA = Ring_assembly in
+      (* 400-vertex circular outer ring centered at (0, 0), radius 100_000 *)
+      let n_outer = 400 in
+      let ox = Array.make (n_outer + 1) 0 and oy = Array.make (n_outer + 1) 0 in
+      for i = 0 to n_outer - 1 do
+        let a = 2. *. Float.pi *. float i /. float n_outer in
+        ox.(i) <- int_of_float (Float.round (100_000. *. cos a));
+        oy.(i) <- int_of_float (Float.round (100_000. *. sin a))
+      done;
+      ox.(n_outer) <- ox.(0);
+      oy.(n_outer) <- oy.(0);
+      let make_sq id cx cy r =
+        let xs = [| cx - r; cx + r; cx + r; cx - r; cx - r |]
+        and ys = [| cy - r; cy - r; cy + r; cy + r; cy - r |] in
+        {
+          RA.way_id = id;
+          role = RA.Unknown;
+          first_node = id * 10;
+          last_node = id * 10;
+          coords = C.of_arrays xs ys;
+        }
+      in
+      let outer_m =
+        {
+          RA.way_id = 1;
+          role = RA.Outer;
+          first_node = 10;
+          last_node = 10;
+          coords = C.of_arrays ox oy;
+        }
+      in
+      (* 60 holes inside the 400-vertex outer ring, 20 islands inside the first 20 holes,
+         and 40 disjoint outside islands (total 121 rings > 32 -> BVH + Y-slab active). *)
+      let holes =
+        Array.init 60 (fun k ->
+            let gx = (k mod 8) - 4 and gy = (k / 8) - 4 in
+            make_sq (10 + k)
+              ((gx * 12_000) + 6_000)
+              ((gy * 12_000) + 6_000)
+              3_000)
+      in
+      let inner_islands =
+        Array.init 20 (fun k ->
+            let gx = (k mod 8) - 4 and gy = (k / 8) - 4 in
+            make_sq (100 + k)
+              ((gx * 12_000) + 6_000)
+              ((gy * 12_000) + 6_000)
+              1_000)
+      in
+      let outside_islands =
+        Array.init 40 (fun k ->
+            make_sq (200 + k) (200_000 + (k * 10_000)) 0 2_000)
+      in
+      let members =
+        Array.concat [ [| outer_m |]; holes; inner_islands; outside_islands ]
+      in
+      let res = RA.assemble members in
+      check "121 rings -> 61 polygons (1 outer + 20 inner islands + 40 outside)"
+        (Geom.Multi_polygon.num_polygons res.polygons = 61);
+      check "outer polygon has 60 holes (61 rings)"
+        (Geom.Polygon.num_rings (Geom.Multi_polygon.polygon res.polygons 0) = 61);
+      check "no diagnostics" (res.diagnostics = []))
+
 let () =
   let tests =
     [
@@ -1391,6 +1456,7 @@ let () =
       pip_random;
       measure_fixed;
       assembly_fixed;
+      assembly_large_bvh_yslab;
       assembly_roundtrip `Correct "ring assembly: random scenes, correct roles";
       assembly_roundtrip `Missing "ring assembly: random scenes, missing roles";
       assembly_roundtrip `Random "ring assembly: random scenes, wrong roles";

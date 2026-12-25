@@ -531,7 +531,11 @@ let rec decode_ints ?(runs_allowed = true) cur n =
     go 0
   in
   match word cur "integer encoding" with
-  | 0L -> B.sub cur.words ~pos:(take cur n "plain integers") ~len:n
+  | 0L ->
+      let p = take cur n "plain integers" in
+      let out = B.create B.int64 n in
+      if n > 0 then B.unsafe_blit_i64 cur.words p out 0 n;
+      out
   | 1L ->
       let out = B.create B.int64 n in
       let p' =
@@ -648,8 +652,10 @@ let decode_ints_col ~want_i32 ~try_narrow ?validity cur n =
   in
   match word cur "integer encoding" with
   | 0L ->
-      Column.of_ints ?validity
-        (B.sub cur.words ~pos:(take cur n "plain integers") ~len:n)
+      let p = take cur n "plain integers" in
+      let out = B.create B.int64 n in
+      if n > 0 then B.unsafe_blit_i64 cur.words p out 0 n;
+      Column.of_ints ?validity out
   | 4L -> Column.of_ints32 ?validity (decode_plain32 cur n)
   | 1L ->
       if want_i32 || (try_narrow && frame_blocks_fit_i32 cur n) then begin

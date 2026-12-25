@@ -21,7 +21,7 @@
 // cap, which slows a fling down without changing its distance). Exit 1 on a failure, 2
 // when no browser starts.
 
-import { Cdp, evaluate, openPage, sleep, start, stop } from './cdp.mjs';
+import { Cdp, evaluate, openPage, sleep, startFast, stop } from './cdp.mjs';
 
 const base = process.argv[2];
 const problems = [];
@@ -60,7 +60,8 @@ const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length 
 const intervals = (out) => out.slice(1).map((r, i) => r[0] - out[i][0]);
 
 // Polls until the camera stops: the page's time then (performance.now()), or null.
-async function waitStill(ev, timeout = 5000) {
+// A step being at most 50 ms, a fling of 1 s takes 8 s with frames of 400 ms (software GL).
+async function waitStill(ev, timeout = 30000) {
   const t0 = Date.now();
   while (Date.now() - t0 < timeout) {
     const t = await ev('__map.moving() ? null : performance.now()');
@@ -69,6 +70,12 @@ async function waitStill(ev, timeout = 5000) {
   }
   return null;
 }
+
+// The routing named in the URL when there is one, so that it is there from the start.
+const routed = (await fetch(`${base}data/monaco.routing`, { method: 'HEAD' })).ok;
+const ROUTING = routed ? '&routing=data/monaco.routing' : '&routing=0';
+// A click places a point of the route, as in route.mjs (else it only does in the panel).
+const PLACING = "document.querySelector('#routing button').click(); 0";
 
 async function page(cdp, query, { width, height, touch = false }) {
   const p = await openPage(cdp, `${base}?${query}`, { width, height, dpr: 1 });
@@ -85,18 +92,37 @@ async function page(cdp, query, { width, height, touch = false }) {
   const mouse = (type, x, y, extra = {}) => cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', ...extra }, s);
   // Touch points [x, y, id] (id: the index by default). For touchEnd, CDP takes the
   // points released.
-  const touchEv = (type, points, timestamp) =>
-    cdp.send('Input.dispatchTouchEvent',
+  // Touch events are delivered at frames, about one a frame, after the command returns:
+  // seconds late when frames are long. The page notes those it gets, for [frames].
+  if (touch) await ev(`window.__got = new Set(); window.__ups = 0;
+    addEventListener('pointermove', (e) => __got.add(e.clientX + ',' + e.clientY), true);
+    addEventListener('pointerup', () => { __ups++; }, true); 0`);
+  let moved = [], ups = 0;
+  const touchEv = async (type, points, timestamp) => {
+    if (type === 'touchStart') { moved = []; await ev('__got.clear(); 0'); }
+    if (type === 'touchMove') moved = points.map(([x, y]) => `${x},${y}`);
+    if (type === 'touchEnd') ups += points.length;
+    return cdp.send('Input.dispatchTouchEvent',
       { type, touchPoints: points.map(([x, y, id], i) => ({ x, y, id: id ?? i })), ...(timestamp ? { timestamp } : {}) }, s);
-  // Two animation frames: the input events sent before are handled (touch events are
-  // delivered at frames, after the command returns).
-  const frames = () => ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(0))))');
+  };
+  // The touches sent before have come (the last move, the fingers lifted), then two
+  // animation frames: the input events sent before are handled.
+  const frames = async () => {
+    if (touch) {
+      const t0 = Date.now();
+      while (!(await ev(`__ups >= ${ups} && ${JSON.stringify(moved)}.every((p) => __got.has(p))`))) {
+        if (Date.now() - t0 > 30000) { fail('touches not delivered within 30 s'); break; }
+        await sleep(20);
+      }
+    }
+    return ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(0))))');
+  };
   return { p, s, ev, mouse, touch: touchEv, frames };
 }
 
 // A drag from (x, y) by n steps of (dx, dy) every 16 ms (event times exact), then
-// optionally a pause, then a release.
-async function drag(pg, [x, y], [dx, dy], n, { pause = 0 } = {}) {
+// optionally a pause, then a release; before (if given) is called just before it.
+async function drag(pg, [x, y], [dx, dy], n, { pause = 0, before } = {}) {
   const t0 = Date.now() / 1000;
   await pg.mouse('mousePressed', x, y, { clickCount: 1, buttons: 1, timestamp: t0 });
   for (let i = 1; i <= n; i++) {
@@ -106,25 +132,28 @@ async function drag(pg, [x, y], [dx, dy], n, { pause = 0 } = {}) {
   if (pause) await sleep(pause);
   const tr = pause ? Date.now() / 1000 : t0 + (16 * (n + 1)) / 1000;
   await sleep(16);
+  if (before) await before();
   await pg.mouse('mouseReleased', x + dx * n, y + dy * n, { clickCount: 1, timestamp: tr });
 }
 
 async function mouseTests(cdp) {
   const view = '7.4225,43.7342,17';
-  const pg = await page(cdp, `map=data/monaco.map&view=${view}`, { width: 800, height: 600 });
+  const pg = await page(cdp, `map=data/monaco.map&view=${view}${ROUTING}`, { width: 800, height: 600 });
   const { ev } = pg;
   const routing = await ev('__map.routing');
-  if (!routing) note('routing off (no monaco.routing): the click tests check no movement only');
+  if (routing) await ev(PLACING);
+  else note('routing off (no monaco.routing): the click tests check no movement only');
   const L = await ev('__map.unproject(400, 300)');
   const at = () => ev(`__map.project(${L[0]}, ${L[1]})`);
 
   // A fast drag: 12 steps of 25 px every 16 ms (1.5625 px/ms), then a release.
   {
     await ev(`window.__t = __track(${L[0]}, ${L[1]}); 0`);
-    await drag(pg, [150, 300], [25, 0], 12);
-    const released = await at();
-    const tRelease = await ev('performance.now()');
-    const still = await waitStill(ev, 5000);
+    // Read before the release: after it, the fling may have started.
+    let released, tRelease;
+    await drag(pg, [150, 300], [25, 0], 12, {
+      before: async () => { released = await at(); tRelease = await ev('performance.now()'); } });
+    const still = await waitStill(ev);
     await pg.frames();
     const end = await at();
     const out = await ev('__t.stop()');
@@ -136,8 +165,10 @@ async function mouseTests(cdp) {
     const frame = median(intervals(after.filter((r) => r[4])));
     // At rest after flingTime(v) of animation time (frame intervals capped at 50 ms:
     // in wall time, longer when frames are); within two frames.
-    const restMs = (after.find((r) => !r[4]) || [still])[0] - tRelease;
-    const anim = animTime(after, tRelease, (r) => !r[4]);
+    // From the frame before the first that moved: the release's delivery does not count.
+    const j = out.findIndex((r) => r[0] >= tRelease && r[4]);
+    const restMs = ((j > 0 && out.slice(j).find((r) => !r[4])) || [still])[0] - tRelease;
+    const anim = j > 0 ? Math.min(out[j][0] - out[j - 1][0], 50) + animTime(out, out[j][0], (r) => !r[4]) : NaN;
     const slack = 2 * Math.min(Math.max(frame, 16.7), 50) + 30;
     note(`fast drag at ${v} px/ms: ${extra.toFixed(1)} px more after the release (closed form ${expected.toFixed(1)}), ` +
       `still after ${restMs.toFixed(0)} ms, ${anim.toFixed(0)} ms of animation time (closed form ${flingTime(v).toFixed(0)}), frames ${frame.toFixed(1)} ms`);
@@ -187,11 +218,11 @@ async function mouseTests(cdp) {
     const atE = () => ev(`__map.project(${E[0]}, ${E[1]})`);
     await drag(pg, [650, 300], [-25, 0], 12);
     const a = await atE();
-    await waitStill(ev, 5000);
+    await waitStill(ev);
     const b = await atE();
     await drag(pg, [150, 300], [25, 0], 12);
     const c = await atE();
-    await waitStill(ev, 5000);
+    await waitStill(ev);
     const d = await atE();
     note(`extent: a fling outwards east of the map moved ${(b[0] - a[0]).toFixed(3)} px; back towards it ${(d[0] - c[0]).toFixed(1)} px`);
     if (Math.abs(b[0] - a[0]) > 0.01) fail('a fling left the map\'s extent');
@@ -229,7 +260,7 @@ async function mouseTests(cdp) {
       await wheel(pgx, dys[i]);
     }
     const zNow = (await e('__map.stats()')).zoom;
-    const still = await waitStill(e, 3000);
+    const still = await waitStill(e);
     await pgx.frames(); // the tracker sees the last frame
     const out = await e('__t.stop()');
     const z1 = (await e('__map.stats()')).zoom;
@@ -265,12 +296,15 @@ async function mouseTests(cdp) {
   // Idle: once everything is still, no frame for a second.
   const idle = async (name, x) => {
     await drag(x, [200, 300], [20, 0], 10);
-    await waitStill(x.ev, 5000);
+    await waitStill(x.ev);
     await x.ev('__map.settled(60000)');
-    await sleep(500);
-    const f0 = (await x.ev('__map.stats()')).frames;
+    // The labels fade in over some frames, long ones in software GL.
+    const frames = async () => (await x.ev('__map.stats()')).frames;
+    const t0 = Date.now();
+    for (let f = -1, g; (g = await frames()) !== f && Date.now() - t0 < 15000; f = g) await sleep(700);
+    const f0 = await frames();
     await sleep(1000);
-    const f1 = (await x.ev('__map.stats()')).frames;
+    const f1 = await frames();
     note(`idle (${name}): ${f1 - f0} frames drawn in the second after the motion ended`);
     if (f1 !== f0) fail(`${name}: ${f1 - f0} frames drawn while idle`);
   };
@@ -292,7 +326,7 @@ async function mouseTests(cdp) {
   for (const e of pg.p.errors) fail(`console: ${e}`);
   await pg.p.detach();
   // The same without inertia (one page at a time: a page in the background gets no frames).
-  const pg0 = await page(cdp, `map=data/monaco.map&view=${view}&inertia=0`, { width: 800, height: 600 });
+  const pg0 = await page(cdp, `map=data/monaco.map&view=${view}&inertia=0${ROUTING}`, { width: 800, height: 600 });
   const direct = await notch(pg0, [-100]);
   const direct2 = await notch(pg0, [-100, -100]);
   // inertia=0: a fast drag does not fling.
@@ -330,9 +364,10 @@ async function mouseTests(cdp) {
 
 async function touchTests(cdp) {
   const view = '7.4225,43.7342,16.5';
-  const pg = await page(cdp, `map=data/monaco.map&view=${view}`, { width: 412, height: 915, touch: true });
+  const pg = await page(cdp, `map=data/monaco.map&view=${view}${ROUTING}`, { width: 412, height: 915, touch: true });
   const { ev } = pg;
   const routing = await ev('__map.routing');
+  if (routing) await ev(PLACING);
   const L = await ev('__map.unproject(206, 457)');
   const at = () => ev(`__map.project(${L[0]}, ${L[1]})`);
   // A flick upwards: 10 steps of -30 px every 16 ms.
@@ -346,7 +381,8 @@ async function touchTests(cdp) {
     await pg.frames();
     const released = await at();
     await pg.touch('touchEnd', [[206, 400]], t0 + (16 * 11) / 1000);
-    await waitStill(ev, 6000);
+    await pg.frames(); // the fling started
+    await waitStill(ev);
     const end = await at();
     const v = 30 / 16, expected = flingDistance(v);
     note(`touch flick at ${v} px/ms: ${(released[1] - end[1]).toFixed(1)} px more upwards (closed form ${expected.toFixed(1)})`);
@@ -368,7 +404,8 @@ async function touchTests(cdp) {
     const zr = (await ev('__map.stats()')).zoom;
     const U = await ev('__map.unproject(206, 457)');
     await pg.touch('touchEnd', pts(8), t0 + (16 * 9) / 1000);
-    await waitStill(ev, 6000);
+    await pg.frames();
+    await waitStill(ev);
     const z1 = (await ev('__map.stats()')).zoom;
     const under = await ev(`__map.project(${U[0]}, ${U[1]})`);
     // The rate at the release: the slope of log2 of the distance over the last 100 ms.
@@ -436,11 +473,42 @@ async function touchTests(cdp) {
     await pg.frames();
     const a = await at();
     await pg.touch('touchEnd', [[100, 600, 0]], at2(16));
-    await waitStill(ev, 6000);
+    await pg.frames();
+    await waitStill(ev);
     const b = await at();
     const expected = flingDistance(25 / 16);
     note(`pinch, then a one-finger flick down: ${(b[0] - a[0]).toFixed(2)}, ${(b[1] - a[1]).toFixed(1)} px more (closed form 0, ${expected.toFixed(1)})`);
     if (Math.abs(b[0] - a[0]) > 0.01 || !(Math.abs(b[1] - a[1] - expected) < 0.03 * expected)) fail('one-finger flick after a pinch: wrong fling');
+  }
+  // On a busy page, a swipe or a tap may come after the 500 ms of a long press, though made
+  // in time: here the events are late, not their times. A press really held is a long one.
+  const card = () => ev("document.querySelector('#inspect-sheet')?.classList.contains('open') ?? false");
+  {
+    await ev(`__map.setView(${view})`);
+    const a = await at();
+    const t0 = Date.now() / 1000;
+    await pg.touch('touchStart', [[206, 700]], t0);
+    await sleep(900);
+    for (let i = 1; i <= 10; i++) await pg.touch('touchMove', [[206, 700 - 30 * i]], t0 + (16 * i) / 1000);
+    await pg.frames();
+    const b = await at();
+    await pg.touch('touchEnd', [[206, 400]], t0 + 0.4);
+    await pg.frames();
+    await waitStill(ev);
+    note(`swipe that comes late: ${(a[1] - b[1]).toFixed(1)} px upwards (300 expected), card ${(await card()) ? 'OPEN' : 'closed'}`);
+    if (Math.abs(a[1] - b[1] - 300) > 0.01 || (await card())) fail('a swipe that comes late is taken for a long press');
+    await sleep(400); // no double tap
+    const t1 = Date.now() / 1000;
+    await pg.touch('touchStart', [[120, 620]], t1);
+    await sleep(900);
+    const open = await card();
+    await pg.touch('touchEnd', [[120, 620]], t1 + 0.1);
+    await pg.frames();
+    note(`tap that comes late: card ${open ? 'open' : 'closed'}, then ${(await card()) ? 'OPEN' : 'closed'}`);
+    if (!open) fail('no long press before the late tap');
+    if (await card()) fail('a tap that comes late is taken for a long press');
+    if (routing) await ev(PLACING); // without the point it placed
+    await sleep(400);
   }
   // A tap: a marker, nothing moves.
   {
@@ -448,6 +516,7 @@ async function touchTests(cdp) {
     const a = await at();
     await pg.touch('touchStart', [[300, 300]]);
     await pg.touch('touchEnd', [[300, 300]]);
+    await pg.frames();
     await sleep(300);
     const b = await at();
     const placed = routing ? (await ev('(s => (s.origin ? 1 : 0) + (s.destination ? 1 : 0))(__map.routeState())')) > before : true;
@@ -456,12 +525,21 @@ async function touchTests(cdp) {
     if (a[0] !== b[0] || a[1] !== b[1]) fail('a tap moved the map');
     if (!placed) fail('a tap placed no point');
   }
+  {
+    await sleep(400);
+    await pg.touch('touchStart', [[120, 620]]);
+    await sleep(1200);
+    await pg.touch('touchEnd', [[120, 620]]);
+    await pg.frames();
+    note(`long press: card ${(await card()) ? 'open' : 'CLOSED'}`);
+    if (!(await card())) fail('a long press opened nothing');
+  }
   for (const e of pg.p.errors) fail(`console: ${e}`);
   await pg.p.detach();
 }
 
 const tried = [];
-const browser = await start({}, tried);
+const browser = await startFast({}, tried);
 if (!browser) {
   console.log(`SKIP: no headless browser (${tried.join('; ')})`);
   process.exit(2);
@@ -476,6 +554,7 @@ const watchdog = setTimeout(async () => {
 try {
   const cdp = new Cdp(browser.ws);
   await cdp.open();
+  console.log(`GL: ${browser.gl}`);
   console.log('inertia, mouse (800 x 600):');
   await mouseTests(cdp);
   console.log('inertia, touch (412 x 915):');

@@ -41,8 +41,6 @@ let cch_binary given =
           in
           if Sys.file_exists local then local else "cch")
 
-let read_file f = In_channel.with_open_bin f In_channel.input_all
-
 (* The partition of one topology, written by [cch build] next to it and read by
    [cch cells], which gathers them all in the file of [--partition-out]. *)
 let group_partition cch_file = cch_file ^ ".partition"
@@ -94,21 +92,78 @@ let run_cch binary ~nodes ~previous ~threads ~graph ~open_ ~turns out =
             --release; or pass --cch)"
            cmd)
 
+(* File-backed Container.source: reads only the requested header/section ranges
+   so reading the frame of a multi-GB .pack file never loads the whole file. *)
+let source_of_in_channel ic =
+  let length = Int64.to_int (In_channel.length ic) in
+  let sub_string ~pos ~len =
+    In_channel.seek ic (Int64.of_int pos);
+    match In_channel.really_input_string ic len with
+    | Some s -> s
+    | None -> failwith "unexpected EOF reading map container"
+  in
+  let open Bigarray in
+  let uint16s ~pos ~len =
+    let s = sub_string ~pos ~len:(2 * len) in
+    let a = Array1.create int16_unsigned c_layout len in
+    for i = 0 to len - 1 do
+      Array1.unsafe_set a i (String.get_uint16_le s (2 * i))
+    done;
+    a
+  in
+  let int32s ~pos ~len =
+    let s = sub_string ~pos ~len:(4 * len) in
+    let a = Array1.create int32 c_layout len in
+    for i = 0 to len - 1 do
+      Array1.unsafe_set a i (String.get_int32_le s (4 * i))
+    done;
+    a
+  in
+  let float32s ~pos ~len =
+    let s = sub_string ~pos ~len:(4 * len) in
+    let a = Array1.create float32 c_layout len in
+    for i = 0 to len - 1 do
+      Array1.unsafe_set a i
+        (Int32.float_of_bits (String.get_int32_le s (4 * i)))
+    done;
+    a
+  in
+  let float64s ~pos ~len =
+    let s = sub_string ~pos ~len:(8 * len) in
+    let a = Array1.create float64 c_layout len in
+    for i = 0 to len - 1 do
+      Array1.unsafe_set a i
+        (Int64.float_of_bits (String.get_int64_le s (8 * i)))
+    done;
+    a
+  in
+  {
+    Map_format.Container.length;
+    sub_string;
+    uint16s;
+    int32s;
+    float32s;
+    float64s;
+  }
+
 let frame_of db map =
   match map with
   | Some file ->
       (* A map pack (M6a) or the manifest of a chunked map (M6b). *)
-      let bytes = read_file file in
-      let src = Map_format.Container.source_of_string bytes in
-      if
-        String.length bytes >= 8
-        && String.sub bytes 0 8 = Map_format.Map_manifest.magic
-      then
-        (if Int32.to_int (String.get_int32_le bytes 8) = 4 then
-           Map_format.Map_manifest.read_version4 src
-         else Map_format.Map_manifest.read src)
-          .frame
-      else (Map_pack.read ~indices:false src).frame
+      In_channel.with_open_bin file (fun ic ->
+          let src = source_of_in_channel ic in
+          let head =
+            if src.length >= 12 then src.sub_string ~pos:0 ~len:12 else ""
+          in
+          if
+            String.length head >= 8
+            && String.sub head 0 8 = Map_format.Map_manifest.magic
+          then
+            (if Int32.to_int (String.get_int32_le head 8) = 4 then
+               Map_format.Map_manifest.read_version4 src
+             else Map_format.Map_manifest.read src)
+              .frame
+          else (Map_pack.read ~indices:false src).frame)
   | None -> (
       let open Osm_render in
       match Build.extent (Build.tables_of_db db) with
@@ -142,7 +197,7 @@ let run_cells binary pack ~kib ~partition =
   | _ -> failwith (Printf.sprintf "%s failed" cmd)
 
 let routing_pack memory domains dir out map cch cells groups reuse partition_out
-    previous dem =
+    previous work dem =
   Option.iter Config.set_domains domains;
   Option.iter
     (fun m ->
@@ -165,24 +220,25 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
           failwith ("--previous " ^ f ^ ": no such file")
       | _ -> ());
       let db = Db.open_ dir in
+      let work_db = match work with Some w -> Db.create w | None -> db in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
       let vertices, edges, restrictions =
         if reuse then begin
-          if not (Db.mem db Route_tables.Restrictions.path) then
+          if not (Db.mem work_db Route_tables.Restrictions.path) then
             failwith
-              (dir
-             ^ " has no turn restrictions: run osmq routing-graph again, or \
-                routing-pack without --reuse");
-          ( Route_tables.Vertices.table db,
-            Route_tables.Edges.table db,
-            Route_tables.Restrictions.table db )
+              (Option.value work ~default:dir
+              ^ " has no turn restrictions: run osmq routing-graph again, or \
+                 routing-pack without --reuse");
+          ( Route_tables.Vertices.table work_db,
+            Route_tables.Edges.table work_db,
+            Route_tables.Restrictions.table work_db )
         end
         else
           let r =
             Dem_args.with_heights dem @@ fun heights ->
             Extract.run_compact ?heights
-              ~drop:(fun p -> if Db.mem db p then Db.drop db p)
-              (Extract.in_db db) (Extract.base_of_db db)
+              ~drop:(fun p -> if Db.mem work_db p then Db.drop work_db p)
+              (Extract.in_db work_db) (Extract.base_of_db db)
           in
           (r.vertices, r.edges, r.restrictions)
       in
@@ -280,7 +336,7 @@ let routing_pack_cmd =
       & opt ~vopt:(Some 0) (some int) None
       & info [ "cells" ] ~docv:"KIB"
           ~doc:
-            "Also write the pack in cells (format 8, M10): FILE.rcells \
+            "Also write the pack in cells (format 9, M10): FILE.rcells \
              (manifest), optional FILE.rcellsidx (spatial index pages) and \
              FILE.rchunks, next to FILE.routing. Cells of at most about \
              $(docv) KiB each (routing data and geometry); without a value, \
@@ -347,6 +403,15 @@ let routing_pack_cmd =
              the file does not have are cut afresh, with a message. Without \
              it, the whole graph is cut afresh. Needs $(b,--partition-out).")
   in
+  let work =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "work" ] ~docv:"DIR"
+          ~doc:
+            "Write routing/* intermediate tables to this database (created if \
+             needed) instead of DB_DIR, leaving DB_DIR read-only.")
+  in
   Cmd.v
     (Cmd.info "routing-pack"
        ~doc:
@@ -358,6 +423,6 @@ let routing_pack_cmd =
           pack is written as it is built (streamed).")
     Term.(
       const routing_pack $ memory $ domains $ db_arg $ out $ map_pack $ cch
-      $ cells $ groups $ reuse $ partition_out $ previous $ Dem_args.term)
+      $ cells $ groups $ reuse $ partition_out $ previous $ work $ Dem_args.term)
 
 let cmds = [ routing_pack_cmd ]

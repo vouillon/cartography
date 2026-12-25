@@ -3,9 +3,10 @@ open Js_of_ocaml
 (* Vertex pulling: no vertex attribute. Vertex k of a batch belongs to segment
    u_first + k / 6, whose endpoints are points read from a texture (u_points, RG32F,
    power-of-two texels per row: mask + shift); k % 6 is one of the 6 corners of the two
-   triangles of its quad. Dense [drawArrays] packs all vertices across full GPU SIMD
-   lanes (measured faster than 4-vertex [drawElementsInstanced] on both Intel Xe and
-   Pixel 8a Mali G715).
+   triangles of its quad, of which the indices ([Quads]) use four. Not an instance for
+   each quad: [drawElementsInstanced] was measured slower than dense [drawArrays] on both
+   Intel Xe and Pixel 8a Mali G715, where these indices take as long on the GPU and less
+   on the CPU.
 
    The stroke programs share the same VAO:
    - [solid_vertex]/[solid_fragment]: plain solid round-cap strokes (mode 0, butt 0,
@@ -436,17 +437,13 @@ uniform highp int u_mode;
 uniform vec4 u_dash;
 uniform float u_offset;
 uniform mediump sampler2D u_ramp;  // mode -3: colours along the line
+uniform mediump sampler2D u_noise; // mode 6: 256x256 lattice noise LUT on unit 2
 out vec4 o_colour;
-float hash(vec2 p) {
-  vec3 q = fract(vec3(p.xyx) * 0.1031);
-  q += dot(q, q.yzx + 33.33);
-  return fract((q.x + q.y) * q.z);
-}
 float noise(vec2 p) {
   vec2 i = floor(p), f = p - i;
   f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
-             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+  vec4 h = texelFetch(u_noise, ivec2(i) & 255, 0);
+  return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
 }
 void main() {
   if (u_mode == -2) {
@@ -645,6 +642,7 @@ type t = {
   mutable bound_points : WebGL.texture Js.t option;
   mutable bound_dist : WebGL.texture Js.t option;
   vao : WebGL2.vertexArrayObject Js.t;
+  quads : Quads.t;
   mutable active_prog : [ `None | `Solid | `Full ];
   mutable cur_ppu : float;
   mutable cur_w : float;
@@ -741,6 +739,7 @@ let create (gl : Gl.ctx) =
   gl##useProgram p;
   gl##uniform1i points 0;
   gl##uniform1i (Gl.uniform gl p "u_dist") 1;
+  gl##uniform1i (Gl.uniform gl p "u_noise") 2;
   gl##uniform1i (Gl.uniform gl p "u_ramp") 4;
   gl##activeTexture gl##._TEXTURE1;
   let empty = storage gl ~width:1 ~capacity:1 in
@@ -781,6 +780,7 @@ let create (gl : Gl.ctx) =
     bound_points = None;
     bound_dist = Some empty;
     vao;
+    quads = Quads.create gl;
     active_prog = `None;
     cur_ppu = nan;
     cur_w = nan;
@@ -836,9 +836,12 @@ let invalidate_tex1 t =
   t.tex1_dirty <- true;
   t.bound_dist <- None
 
+let quads t = t.quads
+
 let use ?solid t ~ppu ~rotation:(cos, sin) ~w ~h =
   let gl = t.gl in
   gl##bindVertexArray t.vao;
+  Quads.bind t.quads;
   (* A texture on unit 1 whatever is drawn (the sampler is part of the full program). *)
   if t.tex1_dirty then begin
     gl##activeTexture gl##._TEXTURE1;
@@ -968,7 +971,7 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
         s.s_last_half_width <- half_width
       end;
       gl##uniform1i s.s_first first;
-      gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))
+      Quads.draw t.quads (count - 1)
     end
     else begin
       if t.active_prog != `Full then begin
@@ -1139,7 +1142,7 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
       end;
       gl##uniform1i t.first first;
       gl##uniform1i t.last (first + count - 1);
-      gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))
+      Quads.draw t.quads (count - 1)
     end
   end
 

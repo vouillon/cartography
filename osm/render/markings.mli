@@ -22,15 +22,28 @@ val max_lon : int E.t
 val max_lat : int E.t
 val hilbert : int E.t
 
+val set_feature :
+  Record.t ->
+  cls:int ->
+  bucket:int ->
+  osm_type:string ->
+  osm_id:int ->
+  int array ->
+  int array ->
+  int array ->
+  unit
+
 val pitches : Build.tables -> Q.t
 (** One feature per pitch ([leisure=pitch]) whose [sport] is known, whose
     outline is close to a rectangle and whose size suits the sport: nothing is
     drawn otherwise. *)
 
-val crossings : Build.tables -> Q.t
+val crossings : lines:Table.t option -> Build.tables -> Q.t
 (** A stroke of a few metres along the road at each node [highway=crossing] said
     to have stripes, on a road at ground level: the client draws stripes over
-    the width of the road ({!Style.crossing_widths}). None at a junction. *)
+    the width of the road ({!Style.crossing_widths}). None at a junction. When
+    [lines] ([render/lines]) is supplied, reuses its classified geometry instead
+    of re-scanning and re-classifying [t.lines]. *)
 
 val striped : Style.tags -> bool
 (** The tags of a crossing node say that it has stripes: [crossing:markings]

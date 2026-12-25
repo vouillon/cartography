@@ -1,5 +1,5 @@
 (** The patches from a build of a routing cell pack ({!Map_format.Route_pack},
-    format 8 or 7) to the next one: what [osmq map-patch] writes for them, from
+    formats 7 to 9) to the next one: what [osmq map-patch] writes for them, from
     the published files alone ([NAME.rcells], [NAME.rcellsidx], [NAME.rchunks]
     and its parts).
 
@@ -26,7 +26,8 @@
 type pack
 
 val read_pack : string -> pack
-(** From the manifest, [NAME.rcells], the other files next to it.
+(** From the manifest, [NAME.rcells], the other files next to it, of the same
+    name or of that which it gives.
     @raise Failure if an index page differs from its hash.
     @raise Map_format.Container.Format_error *)
 

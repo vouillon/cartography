@@ -239,13 +239,20 @@
  (modules test_markings)
  (libraries engine osm_geometry osm_render map_format))
 
+; The parts of the buildings, their roofs: synthetic tables.
+
+(test
+ (name test_building_parts)
+ (modules test_building_parts)
+ (libraries engine osm_geometry osm_render map_format))
+
 ; The patches between two builds of a map (Chunk_unpack, Chunk_patch, Patch_set,
 ; Map_patch), between more (Patch_chain, Patch_plan), and zlib's compressor in OCaml against the library.
 
 (test
  (name test_chunk_patch)
  (modules test_chunk_patch)
- (libraries engine osm_base osm_geometry osm_render map_format unix)
+ (libraries engine engine_kernels osm_base osm_geometry osm_render map_format unix)
  (deps
   (glob_files %{project_root}/data/monaco-latest.osm.pbf)
   (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))

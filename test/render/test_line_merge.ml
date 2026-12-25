@@ -615,6 +615,13 @@ let test_classifier () =
       [ ("barrier", "fence") ];
       [ ("barrier", "hedge") ];
       [ ("natural", "tree_row") ];
+      [ ("natural", "tree_row"); ("leaf_type", "needleleaved") ];
+      [ ("natural", "tree_row"); ("genus", "Pinus") ];
+      [
+        ("natural", "tree_row");
+        ("leaf_type", "broadleaved");
+        ("genus", "Pinus");
+      ];
       [ ("man_made", "embankment") ];
       [ ("power", "line") ];
       [ ("power", "minor_line") ];
@@ -712,6 +719,10 @@ let test_classifier () =
       [ ("leaf_type", "mixed"); ("natural", "wood") ];
       [ ("leaf_type", "mixed"); ("natural", "scrub") ];
       [ ("leaf_type", "broadleaved"); ("natural", "wood") ];
+      [ ("building", "yes"); ("building:part", "yes"); ("layer", "-1") ];
+      [ ("building", "yes"); ("public_transport", "platform"); ("layer", "-1") ];
+      [ ("building", "yes"); ("landuse", "grass"); ("layer", "-1") ];
+      [ ("building", "no"); ("building:part", "yes") ];
     ]
   in
   let area_ways =
@@ -782,6 +793,10 @@ let test_classifier () =
       "wood_mixed";
       "scrub";
       "wood";
+      "-";
+      "-";
+      "grass";
+      "building_part";
     ]
   in
   check "area classes match expected"
@@ -949,6 +964,76 @@ let test_classifier () =
            let c16 = T.layer_colour T.Outdoor "cliff" l ~zoom:16. in
            c15.r = l.paint.colour.r && c16.r < c15.r)
          cliff_layers)
+    "";
+  (* Building part buckets encode height span, not roof tone: Map_theme must not
+     tint them differently per bucket. *)
+  check "Map_theme does not tone-shade building_part height buckets"
+    (let bp_cls = Style.index "building_part" in
+     let bwp_cls = Style.index "building_with_parts" in
+     let mk cls bucket : Map_format.Map_manifest.layer =
+       let l = List.hd Style.classes.(cls).layers in
+       {
+         cls;
+         bucket;
+         kind = Map_format.Map_pack.Triangles;
+         pass = l.pass;
+         z = l.z;
+         paint = l.paint;
+       }
+     in
+     let test_layers =
+       Array.init 16 (fun b -> mk bp_cls b)
+       |> fun a -> Array.append a (Array.init 16 (fun b -> mk bwp_cls b))
+     in
+     let tl = T.apply_layers T.General classes test_layers in
+     let c0 = tl.(0).paint.colour in
+     let bp_uniform =
+       List.for_all (fun b -> tl.(b).paint.colour = c0) (List.init 16 Fun.id)
+     in
+     let bwp_varied = tl.(16).paint.colour <> tl.(16 + 10).paint.colour in
+     bp_uniform && bwp_varied)
+    "";
+  check "Building_height trims whitespace and parses ft suffix"
+    (let module H = Map_format.Building_height in
+     H.number " 12 m" = Some 12.
+     && H.of_tags ~height:(Some " 30 ft ") ~storeys:None
+        = H.level (0.3048 *. 30.))
+    "";
+  (* Verify the 7-bit polygon classification cache stays enabled (< 127 area codes). *)
+  check "Build.extent populates polygon classification cache"
+    (let module P = F.Polygons in
+     let polys =
+       Table.build P.def
+         [
+           Table.values P.osm_type [ "way" ];
+           Table.values P.osm_id [ 1 ];
+           Table.values P.lons [ [ 0; 1000; 1000; 0 ] ];
+           Table.values P.lats [ [ 0; 0; 1000; 1000 ] ];
+           Table.values P.rings [ [ 0; 4 ] ];
+           Table.values P.polygons [ [ 0; 1 ] ];
+           Table.values P.complete [ true ];
+           Table.values P.diagnostics [ "" ];
+           Table.values P.tag_keys [ [ "building" ] ];
+           Table.values P.tag_values [ [ "yes" ] ];
+           Table.values P.min_lon [ 0 ];
+           Table.values P.min_lat [ 0 ];
+           Table.values P.max_lon [ 1000 ];
+           Table.values P.max_lat [ 1000 ];
+           Table.values P.hilbert [ 0 ];
+         ]
+     in
+     let t =
+       {
+         Osm_render.Build.polygons = polys;
+         lines;
+         coastlines;
+         sea = polys;
+         points = lines;
+       }
+     in
+     Osm_render.Build.clear_polygon_classes ();
+     ignore (Osm_render.Build.extent t);
+     Option.is_some (Osm_render.Build.cached_polygon_classes polys))
     ""
 
 let () =

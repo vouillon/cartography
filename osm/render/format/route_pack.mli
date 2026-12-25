@@ -1,6 +1,6 @@
 (** The routing pack (M7; format 4: one topology per profile group, M8, and turn
     restrictions; format 3, without the restrictions, is still read) and the
-    routing cell pack (format 8, M10 phase 3: path-wise precomputed separator
+    routing cell pack (format 9, M10 phase 3: path-wise precomputed separator
     pieces, optional spatial index pages, SHA-256/128 content hashing). *)
 
 type float32s = Container.float32s
@@ -62,24 +62,44 @@ val parse_groups : string -> string array -> int array
     ["car;bicycle,foot"]; with the length metric if the spec names [length].
     @raise Failure otherwise. *)
 
-(** {1 The routing pack in cells (format 8, M10 phase 3)}
+(** {1 The routing pack in cells (format 9, M10 phase 3)}
 
     Per profile group, its CCH is cut into self-contained cell chunks
     ([OSMRCELL]) and path-wise precomputed separator pieces ([OSMRSEPP] +
     per-metric [OSMRSEPM]), with edge geometry in shared chunks ([OSMRGEOM]), a
     small root manifest ([NAME.rcells], [OSMRCMAN]), and optional spatial index
     pages ([NAME.rcellsidx], [OSMRCPAG]). Every chunk and index page carries a
-    16-byte [SHA-256/128] content hash. *)
+    16-byte [SHA-256/128] content hash.
+
+    The files of the chunks and of the index are those next to the manifest with
+    its own name, unless it names them: it then has a section [data_file] (u8),
+    the name of the first file of chunks, [DATA.rchunks] ({!Parts.is_name}), the
+    others being [DATA.001.rchunks]... ({!Parts}) and [DATA.rcellsidx]. So a new
+    version is published under names of its own, as a map ([data_file] of
+    {!Map_manifest}), and its manifest alone is replaced. Only the manifest
+    differs ([cch cell-split --name]). Without turn restrictions, its version is
+    then 8 instead of 7: a client from before refuses it, and does not look for
+    the chunks where they are not. The section in version 7, or version 8
+    without it, is an error. With turn restrictions the version is 9, with the
+    section or without. *)
 
 val cells_magic : string
 val page_magic : string
 
 val cells_version : int
-(** 8. Format 7, without turn restrictions, is still read; pages and the chunks
-    that have none are still written so. *)
+(** 9: of the manifest of a pack with turn restrictions, named or not, and of
+    its chunks that list some. *)
+
+val named_version : int
+(** 8: of a manifest without turn restrictions, with [data_file]. No page or
+    chunk has it. *)
+
+val plain_version : int
+(** 7: of a manifest without turn restrictions nor [data_file], of all the
+    pages, and of the chunks without turn restrictions in all the packs. *)
 
 val read_cells_container : magic:string -> Container.source -> Container.t
-(** A manifest, page or chunk of the pack in cells, of format 8 or 7. *)
+(** A page or a chunk of the pack in cells, of format 9 or 7. *)
 
 val hash_bytes : int
 
@@ -155,13 +175,20 @@ type cells_manifest = {
       (** Optional strictly increasing cut points [B_1, B_2, ...] splitting
           [NAME.rchunks] into [NAME.rchunks], [NAME.001.rchunks], ...; empty
           when unsplit. *)
+  c_data : string option;
+      (** The name of the file of chunks, if the manifest gives it. *)
   c_index_bytes : float;
   c_bytes : int;  (** Root manifest length. *)
 }
 
 val read_cells_manifest : Container.source -> cells_manifest
-(** Reads a root manifest ([OSMRCMAN], version 8 or 7).
+(** Reads a root manifest ([OSMRCMAN], version 7, 8 or 9).
     @raise Container.Format_error *)
+
+val cells_files : cells_manifest -> manifest:string -> string * string
+(** The index file and the file of chunks (its first part), from the path or the
+    URL of the manifest. The query of the URL is kept, except for the files that
+    the manifest names. *)
 
 val load_cells_page : cells_manifest -> int -> Container.source -> int list
 (** Parses [OSMRCPAG] page [pg], installs its chunks and cells into the manifest

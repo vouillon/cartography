@@ -524,6 +524,32 @@ let tree_row =
     (hex 0x7cb86a)
     (metres 2.5 ~min_px:2. ~max_px:5.)
 
+(* Made by {!Building_parts}: of the buildings drawn by their parts, the layers of their
+   class; of the parts, those the client raises from zoom 15.5. No tags select them but
+   the first one of the parts. *)
+let building_parts buildings =
+  let buildings =
+    List.map
+      (fun (_, (c : style_class)) ->
+        (any [], { c with name = Map_format.Building_height.with_parts c.name }))
+      buildings
+  and parts =
+    List.map
+      (fun name ->
+        area name
+          (if String.equal name "building_part" then
+             above_ground_building (has "building:part")
+           else any [])
+          [
+            fill ~min_zoom:15.5 ~z:40 (hex 0xd9d0c9);
+            (* Not drawn: for the ends of their rings, that the walls need. *)
+            stroke ~pass:Outline ~min_zoom:16. ~fade:16.5 ~z:41 (hex 0xb9a99c)
+              (pixels 1.);
+          ])
+      Map_format.Building_height.part_classes
+  in
+  Array.of_list (buildings @ parts)
+
 let class_defs =
   [|
     (* Areas, most specific first. *)
@@ -1354,6 +1380,14 @@ let class_defs =
                (metres 6.5 ~min_px:0.8 ~max_px:17.);
            ];
        |]
+  |> fun defs ->
+  Array.append defs
+    (building_parts
+       (List.filter
+          (fun (_, (c : style_class)) ->
+            List.exists (String.equal c.name)
+              [ "building"; "building_major"; "building_light" ])
+          (Array.to_list defs)))
 
 let classes = Array.map snd class_defs
 
@@ -1478,8 +1512,11 @@ let build_line_classifier kc vc =
   let k_indoor = C.find_code kc "indoor" in
   let k_disused = C.find_code kc "disused" in
   let k_abandoned = C.find_code kc "abandoned" in
+  let k_leaf = C.find_code kc "leaf_type" in
+  let k_genus = C.find_code kc "genus" in
   let v_yes = C.find_code vc "yes" in
   let v_no = C.find_code vc "no" in
+  let v_tree_row = C.find_code vc "tree_row" in
   let v_platform = C.find_code vc "platform" in
   let v_underground = C.find_code vc "underground" in
   let v_private = C.find_code vc "private" in
@@ -1593,6 +1630,8 @@ let build_line_classifier kc vc =
     Array.iter (fun k -> add k 27) k_cycle;
     add k_disused 28;
     add k_abandoned 28;
+    add k_leaf 29;
+    add k_genus 29;
     make_int_map !pairs
   in
   let lane_base =
@@ -1619,7 +1658,9 @@ let build_line_classifier kc vc =
     let v_acc = ref (-1) and v_surf = ref (-1) and v_tt = ref (-1) in
     let v_int = ref (-1) and v_sac = ref (-1) and v_bic = ref (-1) in
     let v_ford = ref (-1) and v_cs = ref (-1) and v_br = ref (-1) in
-    let has_subsurface = ref false and has_disused = ref false in
+    let has_subsurface = ref false
+    and has_disused = ref false
+    and has_tree_tag = ref false in
     for j = 0 to len - 1 do
       let k = C.code kc (k0 + j) in
       if k = k_hw then (if !v_hw < 0 then v_hw := C.code vc (v0 + j))
@@ -1655,7 +1696,9 @@ let build_line_classifier kc vc =
           | 25 -> if C.code vc (v0 + j) = v_yes then has_subsurface := true
           | 26 -> has_subsurface := true
           | 27 -> cycle := true
-          | _ -> if C.code vc (v0 + j) = v_yes then has_disused := true
+          | 28 -> if C.code vc (v0 + j) = v_yes then has_disused := true
+          | 29 -> has_tree_tag := true
+          | _ -> ()
     done;
     let is_platform_cand =
       (!v_pt >= 0 && !v_pt = v_platform)
@@ -1681,7 +1724,9 @@ let build_line_classifier kc vc =
            || !v_svc = v_crossover)
       || (!v_hw >= 0 && !v_rw >= 0)
       || (!v_hw >= 0 && !v_pt >= 0)
+      || (!v_hw >= 0 && !v_ww >= 0)
       || ((!has_disused || !v_mm >= 0) && !v_ww >= 0)
+      || (!has_tree_tag && !v_nat >= 0 && !v_nat = v_tree_row)
     in
     if needs_slow then classify Line (row_tags kc vc k0 v0 len)
     else
@@ -1831,11 +1876,11 @@ let build_area_classifier kc vc =
         if cls < !cls_admin_min then cls_admin_min := cls
     | All
         [
-          Has "building";
+          Has (("building" | "building:part") as k);
           Not (Is ("location", [ "underground" ]));
           Not (Int_tag ("layer", _, -1));
         ] ->
-        register cls (Has "building")
+        register cls (Has k)
     | All
         [
           Is ("building", vs);
@@ -2005,7 +2050,8 @@ let build_area_classifier kc vc =
     done;
     if
       !has_intermittent || !has_subsurface
-      || (!layer_code >= 0 && !building_val < 0)
+      || !layer_code >= 0
+         && (!building_val < 0 || !best < max_int || !has_admin)
     then classify Area (row_tags kc vc k0 v0 len)
     else begin
       (if !building_val >= 0 && not !underground then
@@ -2102,15 +2148,20 @@ let route_class =
   let cycling = classes true and hiking = classes false in
   fun ~cycle rank -> (if cycle then cycling else hiking).(rank)
 
-let has_fill i =
-  List.exists
-    (fun l -> match l.pass with Fill -> true | _ -> false)
-    classes.(i).layers
+let has_fill_arr =
+  Array.init count (fun i ->
+      List.exists
+        (fun l -> match l.pass with Fill -> true | _ -> false)
+        classes.(i).layers)
 
-let has_stroke i =
-  List.exists
-    (fun l -> match l.pass with Fill -> false | _ -> true)
-    classes.(i).layers
+let has_stroke_arr =
+  Array.init count (fun i ->
+      List.exists
+        (fun l -> match l.pass with Fill -> false | _ -> true)
+        classes.(i).layers)
+
+let[@inline] has_fill i = Array.unsafe_get has_fill_arr i
+let[@inline] has_stroke i = Array.unsafe_get has_stroke_arr i
 
 let index name =
   match Array.find_index (fun c -> String.equal c.name name) classes with
@@ -2168,7 +2219,9 @@ let is_building =
       (fun c ->
         match c.name with
         | "building" | "building_major" | "building_light" -> true
-        | _ -> false)
+        | n ->
+            Building_height.has_parts n
+            || List.exists (String.equal n) Building_height.part_classes)
       classes
   in
   fun c -> c >= 0 && t.(c)

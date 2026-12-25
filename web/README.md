@@ -175,64 +175,119 @@ stored compressed (Brotli at its highest level: Cloudflare's own is faster but a
 quarter larger). `build.json`, uploaded last, lists the files with their SHA-256: browsers
 keep whole builds, and use a new one from the next page they open ("Service worker").
 
+`routing.wasm`, `tricodec.wasm` and `dem.wasm` are published under names with a hash of
+their contents (`data/routing-0123456789abcdef.wasm`), which caches keep for ever: a page
+never gets one of another build. The scripts that load them begin with a line that gives
+their names (`osmNgFiles`); without it, on a site that is not deployed, they load the plain
+names. `python3 web/test/deploy_test.py` publishes two builds in a directory and opens them
+in a browser.
+
 ```sh
 python3 web/deploy.py --profile cloudflare --dry-run
 python3 web/deploy.py --profile cloudflare
 ```
 
-`web/deploy_map.py` uploads a map. Its data files get a dated name and are cached for
-ever; `data/france.map`, small and uploaded last, names them. Replacing it switches the
-site to the new map at once, while open pages and the manifests that browsers have stored
-still find the previous files: keep those for some weeks. The manifest and the JSON files
-are stored compressed (Brotli). Deploy the viewer first when the format changed.
+## Publishing a map and its routing
+
+`web/deploy_map.py` uploads a map, its routing cell pack, or both. Their data files get a dated
+name and are cached for ever; the manifests, `data/france.map` and `data/france.rcells`, small
+and uploaded last, name them. Replacing these switches the site to the new version at once,
+while open pages and the manifests that browsers have stored still find the previous files.
+
+A release of both, from the new map and cell pack to the cleanup (`NEW` and `OLD` are
+directories, one per release; `OLD` is that of the version on the site):
 
 ```sh
-osmq map-split france.map --out DIR --name france-20261222 --icons-file
-python3 web/deploy_map.py DIR/france-20261222.map --as france --profile cloudflare
+# 1. The packs, the routing from the partition of the one before ("Updating a pack" below).
+osmq routing-pack NEW.db --map NEW/france.map --out NEW/france.routing --cells \
+  --previous OLD/france.partition --partition-out NEW/france.partition
+# 2. As published: dated names, parts of at most 480 MB. NEW/france.* are not needed after,
+#    but the partition.
+osmq map-split NEW/france.map --out NEW --name france-20261222 --icons-file
+cch cell-split NEW/france NEW --name france-20261222
+# 3. The patches from the version on the site, and the chains.
+osmq map-patch OLD/france-20261201.map NEW/france-20261222.map
+osmq map-patch OLD/france-20261201.rcells NEW/france-20261222.rcells
+# 4. The viewer first, if the version of a manifest is new to it (with routing.wasm, which
+#    deploy.py does not build), then the data.
+routing-rs/build-wasm.sh
+python3 web/deploy.py --profile cloudflare
+python3 web/deploy_map.py NEW/france-20261222.map NEW/france-20261222.rcells \
+  --as france --profile cloudflare --dry-run        # then without --dry-run
+# 5. Later: what is no longer used.
+python3 web/clean_map.py --map france --profile cloudflare           # only lists
+python3 web/clean_map.py --map france --profile cloudflare --delete
 ```
 
-With `osmq map-patch`, run between the two, browsers update their downloaded regions from
-patches ("Offline" below) instead of whole chunks:
+When only the map or only the routing changes, leave out the lines of the other; for the first
+release, those with `OLD`.
+A cell pack on the site without a name (before `cell-split --name`) is updated in the same way:
+its manifest is `OLD/france.rcells`, as it was uploaded.
 
-```sh
-osmq map-patch OLD-DIR/france-20261201.map DIR/france-20261222.map
-```
+**Keep here**, until the next release: the directory of the last version published, whole, as it
+was published: its manifests above all, its data files, its two `*.patchchain`, and the partition
+of its routing. Nothing from before. Without a `.patchchain`, the chain begins again there, and
+`map-patch` says so: browsers that hold a version before that one fetch whole chunks. Without the
+partition, the new pack is cut afresh and its patches are large.
 
-Each release makes patches from the version published just before it, and from no other: a
-browser several versions behind applies those of each release in turn. So of the older
-versions, keep:
+**The patches.** Each release makes them from the version published just before it, and from no
+other: a browser several versions behind applies those of each release in turn ("Offline" below).
+The map and its routing have separate chains. Between two files with the same content `map-patch`
+makes no patches, and says so. No file of patches is larger than 480 MB (`--max-mb`), for the CDN
+to cache it: beyond that they are cut as the data is. The names of the files of patches are never
+used twice: they are cached for ever. That of a chain is, if a version is published again after
+another one: it is cached as the manifest, for an hour.
 
-- the last version published, as it was: its manifest above all, its data files, and its
-  `NAME.NEW.patchchain` (NEW: the identity of its manifest), which this command wrote for it
-  and reads again (next to the old manifest, or `--chain FILE`). Without that file the chain
-  begins again there, and the command says so: browsers that hold a version before that one
-  fetch whole chunks;
-- on the server, the patches of the releases before (`*.patches`, `*.patchidx`), as long as
-  browsers that old are to update through them. Once some are deleted, the browsers that
-  would need them fetch whole chunks.
+**What `deploy_map.py` does**, in this order, so that nothing is named before it is there:
 
-The same for the routing, from the files of each version as they were published (after
-`cch cell-split`, if it was run):
+1. the data, then the patches, then their indexes (`NAME.OLD.patchidx`), by which clients find
+   the patches. Those already in the bucket are skipped, so a run cut short goes on where it was;
+2. the icons, and the lists of regions, places and metro lines;
+3. the chains (`NAME.NEW.patchchain`), by which they find the indexes;
+4. the manifest of the routing, then the map's. The update of the regions reads the map's first:
+   when it finds the new map, it finds the new routing too, and there is one update, not two. A
+   page opened in between gets the old map with the new routing, which is no worse than a day
+   when only one of them changed: each names its own files, which are all there, and both are in
+   their own coordinates. The caches of the CDN make such pairs, in either order, for up to an
+   hour anyway;
+5. a copy of each manifest, `data/versions/france/NAME.map`, for `clean_map.py`. Nothing else
+   reads it. After the manifest, as it tells that the version was served, and since when: it is
+   written again when a version is published again. That of the version replaced is written
+   before step 4 if it is missing.
 
-```sh
-osmq map-patch OLD-DIR/france.rcells DIR/france.rcells
-```
+It refuses, before uploading anything: a name without a date, a manifest that does not name its
+data, a file missing or of another length, one of 512 MB or more (Cloudflare would not cache it),
+other contents under a name already used, a chain that does not end at the manifest, or whose
+last step lacks a file. It only warns when no patches lead from the version on the site to the
+new one, or when those of an earlier step have gone: browsers then fetch whole the chunks that
+changed in their regions, by themselves only if that is a small update. `--dry-run` reads the
+bucket and says each file that would be written. The manifests, the chains and the JSON files are
+stored compressed (Brotli), those of the map and of the routing alike.
 
-It writes in `DIR`, to publish next to `france.rchunks`, in this order, before the new
-`france.rcells`: `france.NEW.OLD.patches`, `france.NEW.OLD.patchidx`, then
-`france.NEW.patchchain`. `NEW` and `OLD` are the identities of the two manifests. The first
-two names are never used twice: cache them for ever. The last one is written again if a
-version is published again after another one: cache it as the manifest, not for ever. The
-patches are small only if the new pack was built from the partition of the old one (`osmq
-routing-pack --previous`).
+**What `clean_map.py` removes**: the data files (chunks, their parts, indexes, icons) of the
+versions of one map, and separately of its routing, which are not
 
-The map and its routing have separate chains: when only one of them changes, run the command
-for that one only. Between two files with the same content it makes no patches, and says so.
+- the current one, or the one before;
+- published after the current one (which then came back, or is about to be replaced);
+- served or uploaded in the last 30 days (`--days`): open pages and stored manifests may still
+  use them. The bucket has the dates of the uploads only; nothing says when a file was last used.
 
-No file of patches is larger than 480 MB (`--max-mb`), for the CDN to cache it: beyond
-that they are cut as the data is, into `NAME.OLD.patches`, `NAME.OLD.001.patches`, ...
-Publish all the parts, and those of `NAME.OLD.aside.patches`, before the index, and the
-chain after it (`deploy_map.py` does).
+The order of the versions and the time each was served come from the copies of the manifests and
+their dates; for those from before the copies, from the names and the dates of their files.
+
+**Check the first cleanups**: without a copy, the files of an upload that was given up look like
+those of a version that was served. They can then be taken for the version before, and the real one
+be listed for deletion. Before confirming, check that the line "the version before" names the
+version that was really on the site before the current one. This cannot happen once both were
+published with their copies.
+
+The patches stay, unless `--patches-older-than MONTHS` is given: then the steps
+older than that go, from the old end of the chain, never the last one; browsers with an older
+version than what remains fetch whole chunks. It never touches what another manifest of the bucket
+names (maps can share files), nor what it does not know to be of this map, which it lists. It
+stops if a manifest cannot be read, or if the current version is not whole. It always prints
+everything first; it deletes only with `--delete`, and once the sentence it asks for is typed in
+the terminal.
 
 ## Turning the map
 
@@ -296,6 +351,95 @@ a light one: a street where a few heights are missing would have false steps
 puts the height seen at each pixel in the stencil buffer, then draws, for the ground and
 for each height, the higher buildings moved away from the light where that height is seen.
 The light comes from the top left of the screen however the map is turned.
+
+These are the shadows of the flat buildings.
+
+## Buildings with their height
+
+From zoom 15.5 the buildings are drawn with their height (`Extrude`), over the map and the
+trees and under the names and the routes, fully from zoom 16.2. *3D buildings* in the
+Layers menu goes back to flat ones; the choice is kept (`tall=0` in the URL is the same).
+The vertex shaders read the points of the fills, and the height is that of the shadows
+above, one of seven or else by class; only the parts below are added to the map files.
+
+- **Perspective**: the map is seen from above its centre, so a roof moves away from the
+  centre and nothing outside the view leans into it. Beyond zoom 18 the roofs lean no
+  more: a tower would hide its street.
+- **Roofs** are opaque. At first they let the paths under them show, but the ground
+  and the outline of the building seen through the edge of a roof looked like a ledge. So a
+  passage under a building, an ordinary path drawn over it, is only seen with flat ones.
+- **Paper**: the grain of a roof moves with it and keeps its size on the screen.
+- **Walls** are darker the higher the building, so that towers keep their shape and
+  ordinary streets stay light.
+- **On the ground**: ambient occlusion along the walls and a short cast shadow, composited
+  together once. The shadows are drawn in a target of half the resolution (maximum
+  blending). For the occlusion, the fills of the buildings are drawn at a quarter of the
+  resolution of a phone and blurred (`Blur`, as the shade of the shores). Shadows do not
+  fall on roofs or walls.
+
+- **Flicker**: of two walls at the same place, a tower on the front of its building, the
+  higher one is drawn in front, and recesses of a few pixels share one shade.
+
+- **Draw calls**: the raised buildings of a chunk are drawn together. A texture gives the
+  row of each point in a table (`Extrude.set_styles`) with the metres of the foot and of the
+  roof, the colour, and the rank that decides between two roofs at the same place; the
+  shaders derive the rest. The groups out of the view are left out (`spans`). While the
+  roofs fade in (zoom 15.5 to 16.2), those that overlap may blend in another order than the
+  layers'.
+
+`tall=LETTERS` keeps only some of this, to time it: `a` ambient occlusion, `c` cast
+shadows, `r` sunlit rims of the roofs, `e` their edges. On an Android phone (1079x1922, a dense
+street of Paris at zoom 16.5, median of three runs; roofs then slightly translucent), the
+GPU takes 6.5 ms per frame with flat buildings, 8.8 with `tall=ac` and 10.0 with all of
+it, at 60 frames per second; the 95th percentile with all of it is about 15 ms.
+
+### Parts of buildings, roofs, glass
+
+`Building_parts` reads the parts (`building:part`) when the map is built, for the last
+tier. A building at least 75% covered by its parts, or tagged `building:part=no`, is
+drawn by them: its class becomes `building_with_parts` (or `_major`, `_light`), which is
+only drawn flat, and the parts are only drawn with their height. The others keep both. A
+part without height takes that of its building.
+
+- **Heights** (`Building_height`): 24 levels, up to 330 m. The class of a part gives its base and
+  the bucket its top, so the format of the maps is the same. Above 60 m the heights
+  are drawn at 40%, or the Eiffel Tower would cover its gardens.
+- **Roofs**: `roof:shape` `pyramidal`, `cone`, `dome`, `onion` and, with a
+  `roof:direction`, `skillion`, of the parts and of the whole buildings, when their outline
+  is a single ring. They are cut by level into faces (`building_slope_*`), whose first edge is the low
+  one: the viewer finds the height of the other corners from their distance to that edge
+  when it loads the chunk (`Slopes`), and lights them by their slope. All the pieces of a
+  roof are at one place in the map (`Building_parts.place`), for the light only blends
+  within a chunk. Faces turned
+  about the same way are lit as a round surface, and an outline that is a circle gets up to
+  48 sides. The other shapes, gabled and hipped roofs among them, are flat.
+- **Glass**: `building:material` or `building:facade:material` `glass` or `mirror`,
+  and `roof:material` for the roofs that are not flat.
+- **Gold and copper**, for the roofs that are not flat, up to 115 m: `roof:material`, or
+  more often `roof:colour`, a golden yellow or the pale green of old copper
+  (`Building_parts.metal_roof`). The other materials are too rarely mapped: they would make
+  spots.
+- **Domes without height** (nor levels), on a building that is drawn too: they stand on
+  its roof, one level high at least.
+
+On the same phone and street (median of three runs, 80 frames), a frame takes 10.3 ms of GPU with the parts
+and 9.8 without (95th percentiles 15.5 and 12.7), at 60 frames per second. The map of
+Île-de-France is less than 1% larger. **Publish the application before such
+maps**: an older one draws the parts as flat buildings over the others.
+
+Those times are with a draw call for each class and height. Drawn together, in the same
+street (median of four runs, one version after the other), with the parts and without:
+
+| | with parts, before | after | without, before | after |
+|---|---|---|---|---|
+| CPU, 95th percentile | 7.7 ms | 5.9 ms | 6.8 ms | 6.1 ms |
+| GPU, median | 10.8 ms | 11.1 ms | 9.9 ms | 10.3 ms |
+| GPU, 95th percentile | 15.2 ms | 14.8 ms | 13.1 ms | 13.9 ms |
+
+The differences of the GPU are about those between two runs. What counted most there was the
+ambient occlusion, then a band around each segment, which overlap: one more value read by its
+fragment shader, and the groups out of the view drawn too, cost 1.5 to 2 ms (see "120 frames
+per second").
 
 ## Crossings, pitches, forests
 
@@ -407,7 +551,7 @@ downloaded or the button is closed.
 ## Downloaded regions on the map
 
 Regions kept for offline use are tinted and outlined up to z8.5, fading out by z9.5
-(`region_overlay.ml`). A named region shows its boundary from `NAME.regions.json`, which
+(`region_overlay.ml`), once where they overlap. A named region shows its boundary from `NAME.regions.json`, which
 the service worker keeps for offline reloads; other downloads show their box.
 
 ## Shaded relief and contours (regional prototype)
@@ -1739,10 +1883,9 @@ box jumps away (`Chunk_build.jump`), as it cuts geometry chunks. Luxembourg's la
 take 0.96 MB instead of 3.07 MB. The manifest is unchanged: its record's length is the
 stored (deflated) length, its `prefix` that length too, and the chunk's version says the
 format, so a format-3 map built before still loads (label chunks of version 1). The client
-inflates with `DecompressionStream('deflate-raw')` (`inflate.mli`, which refuses a
+inflates synchronously with `Map_format.Zlib_inflate.raw` (which refuses a
 stream longer or shorter than the length in the header), then reads the body in OCaml
-(`Map_labels.read_body_v2`, strict); the chunk stays loading meanwhile, and a reset drops
-an inflation still running. The offline store keeps the deflated bytes (the hash is
+(`Map_labels.read_body_v2`, strict). The offline store keeps the deflated bytes (the hash is
 theirs). See `bench/m10-france.md`, "Label chunks in format 2".
 
 The client fetches a chunk's first `prefix` bytes only (ranges of several chunks are
@@ -3075,8 +3218,16 @@ real routes; with `--roads`, also their share on busy roads.
 
 URL parameters: `routing=` (the routing pack; by default the file next to the map pack
 with the extension `.routing`, when it exists; `routing=0` gives the plain viewer),
-`wasm=` (default `data/routing.wasm`), `profile=car|foot|bicycle|bicycle_fast|bicycle_safe`,
+`wasm=` (default `data/routing.wasm`, or its published name),
+`profile=car|foot|bicycle|bicycle_fast|bicycle_safe`,
 `route=lon,lat;lon,lat` (the points at load, the stops between the first and the last).
+
+**Names.** The chunks and the index of `NAME.rcells` are `NAME.rchunks` and `NAME.rcellsidx`,
+unless the manifest names them: with `cch cell-split PACK DIR --name france-20261222` (even if
+there is only one part), it has a section `data_file`, `france-20261222.rchunks`, and its version
+is 8 instead of 7 (with turn restrictions, 9 in both cases); the chunks and the index are the
+same. So the manifest can be published under another name, as a map's. A viewer from before that
+refuses it, and shows the map without routing: it never looks for the chunks in the wrong files.
 
 **Stops.** A route can have up to 8 stops between its ends: "Add stop" in the panel (then a
 tap on the map) or in a place's card puts one where it costs the shortest detour, and
@@ -3094,7 +3245,7 @@ first may ask for a few more chunks. `cch route` and `cch cell-route` print them
 `--alternatives 2`. How often there are some, and the bytes they take: `bench/m10-france.md`,
 "Alternative routes".
 
-**Cell packs** (`routing=data/NAME.rcells`; M8, format 8, or 7 without turn restrictions; `cch
+**Cell packs** (`routing=data/NAME.rcells`; M8, format 9, or 7 and 8 without turn restrictions; `cch
 cells PACK.routing NAME`, documented in `routing-rs/cch/src/cells.rs` and
 `osm/render/format/route_pack.mli`). The topology of each profile group is cut into
 cells, with the skeleton T above them. The page fetches by range what a route needs:
@@ -3155,11 +3306,11 @@ the weights compressed. The units are unchanged (0.1 s, 0.1 m), so routes still 
 `cch route`'s on the same monolithic pack. A cell pack cut before phase 2 is refused
 with a message saying to cut it again (`cch cells`); the monolithic pack is unchanged.
 
-Format 8 adds the turn restrictions: a cell or a separator piece lists the arcs of its edges
+Format 9 adds the turn restrictions: a cell or a separator piece lists the arcs of its edges
 that go to or from copies of vertices (`cch::cells::Moved`). Only the manifest and the chunks
 with such a list have the new version number: pages, geometry, and the chunks without
-one are written as in format 7. The page still reads format 7, for the regions already
-downloaded, whose cars turn as before until their update. A page from before format 8 refuses the new
+one are written as in format 7. The page still reads formats 7 and 8, for the regions already
+downloaded, whose cars turn as before until their update. A page from before format 9 refuses the new
 manifest and has no routing until it is reloaded.
 
 Controls: a click sets the origin, the next the destination, later ones move the
@@ -3285,7 +3436,7 @@ network (`cache: no-cache`: a few bytes when unchanged). If it has not answered 
 250 ms, the page starts from the stored copies; the answer, when it is another version,
 is kept aside for the next visit with a network (`d/ID.next`) and a message says so. The page never
 changes version while open. Their identity is the hash of their bytes
-(SHA-256/128 for a map manifest of version 8 and a `.rcells` of version 7 or 8, read from their
+(SHA-256/128 for a map manifest of version 8 and a `.rcells` of version 7 or later, read from their
 headers; BLAKE2b-128 for older ones, so that a file unchanged since an older store keeps
 its identity). A new
 identity replaces the stored copy (one atomic write) and the previous version's files
@@ -3319,8 +3470,8 @@ together:
   only if nothing else would be lost: with a route, a panel open, the location followed or
   the full screen, or if that already happened within five minutes, a message offers it
   instead. Nothing is done without the service worker in control of the page. The view,
-  the points of the route and its profile are kept over these reloads (`sessionStorage`,
-  `osm-ng:resume`).
+  the points of the route and its profile, and whether the location is followed, are kept
+  over these reloads (`sessionStorage`, `osm-ng:resume`).
 
 The drawer of the offline maps shows "Update available" with the bytes to fetch (for which
 it reads the new version's index pages) and an "Update" button; a small update does not wait
@@ -3394,14 +3545,11 @@ are taken unpacked (`chunk_unpack.mli`): the bit-packed columns as bytes, the la
 There is no patch when it would take more than three quarters of the chunk, nor for tails,
 which regions do not hold.
 
-At the edge of a region, one of the two old chunks may not have been downloaded. So a patch
-is made from one alone when that costs at most 5% more; else the one from two has another
-beside it, from the one of them that gives the shortest, when that is worth it, in
-`NAME.OLD.aside.patches`: a client takes the cheapest that it can apply. They are apart so
-that the others stay next to one another and are fetched by long ranges.
+At the edge of a region, one of the two old chunks may not have been downloaded: the new one
+is then fetched whole. So a patch is made from one alone when that costs at most 5% more.
 
 The routing cell pack has its own files, made by the same command from the two `.rcells`. As
-its files keep their names from a build to the next, the patches have both identities in
+its files may keep their names from a build to the next, the patches have both identities in
 theirs: `NAME.NEW.OLD.patches` and `NAME.NEW.OLD.patchidx`. A chunk is made from a single old
 one: a geometry chunk or a cell from the one with the most of its edges; a separator piece,
 its metrics and an index page from the one at the same place. The old chunks to compare are
@@ -3436,8 +3584,8 @@ What the page does (`patches.ml`, `patch_plan.mli`):
 - For the chunks it lacks, it reads the last index, then the one before for what that one
   names, and so on back to the version held: of a large index, only the pages of its
   directory (2.5 kB for 65,536 chunks) and the blocks (256 chunks, 1 to 2 kB) concerned.
-- Knowing which old chunks are in the store, it takes for each chunk the cheapest patches that
-  lead to it. A patch that several chunks need, whatever the step, is fetched once. A chunk is
+- Knowing which old chunks are in the store, it takes for each chunk the patches that lead to
+  it. A patch that several chunks need, whatever the step, is fetched once. A chunk is
   fetched whole when it cannot be made, or when the patches that it alone needs are not
   smaller than itself. The bytes shown are those of the requests it will make, none of
   which spans two files.
@@ -3460,9 +3608,10 @@ What the page does (`patches.ml`, `patch_plan.mli`):
 - The patches of the map and those of the routing do not depend on each other: without the
   ones, or if their file cannot be fetched, the others are used all the same.
 
-The routing's files are not dated: when `NAME.rchunks` is replaced, a page still open on
-the version before has its new range requests refused (state `Stale`), and the held
-version routes from the store only.
+The routing's files have names of their own too, when its manifest names them (`cch cell-split
+--name`). For a pack without, when `NAME.rchunks` is replaced, a page still open on the version
+before has its new range requests refused (state `Stale`), and the held version routes from the
+store only.
 
 **Architecture: a dedicated worker, one OPFS file per chunk.** Measured in headless
 Chrome (200 files of 128 KiB, main-thread time from CDP `Performance.getMetrics`):
@@ -3550,9 +3699,14 @@ A Luxembourg region at z14 around the centre: 55 map and 324 routing chunks, 15.
 downloaded in 1.6 s locally. `navigator.storage.persist()` is asked; headless Chrome
 answers false (no site engagement), so the store is "best effort" there.
 
-Tests: `web/test/offline.sh` (driver `offline.mjs`) runs its own server and browser
-profile under `_build-offline/run` (OPFS lives in the profile; never `/tmp`),
-and checks: (a) a second load of a view and a route makes no range request (server
+Tests: `web/test/offline.sh` (driver `offline.mjs`) runs up to six checks at a time
+(`JOBS=N`; three quarters of the cores at most, four when the machine is busy, fewer when
+memory is short),
+each in a process with a server, a site and browser profiles of its own under
+`_build-offline/run` (OPFS lives in the profile; never `/tmp`); (h) and (i) are cut in four
+parts, which repeat the cases that they compare with. `JOBS=1` runs all in turn, which the
+load times that (a) reports need; what is measured (bench, `OFFLINE_PAIR`) always runs alone.
+It checks: (a) a second load of a view and a route makes no range request (server
 log); (b) server killed: reload and browser restart give the same pixels and route;
 (c) a map and a cell pack regenerated under the same name: the new identities, old
 files removed, the drawing and route equal the new version without the store, and a page
@@ -3561,7 +3715,8 @@ cap (the path of views and routes stores 3.5 MB): evictions, the store under the
 (e) a map updated with a region downloaded, its data files under new names or replaced in
 place: the newest version online, the region's whole offline, a slow network, the
 connection lost while on the newest, the update killed on the way then resumed, a second
-tab, a third version, stores without a version recorded;
+tab, a third version, stores without a version recorded; its cell pack replaced by one that
+names its data, then by another: a page open on each goes on routing, the region is updated;
 (f) region download, then offline: views and pans inside the region complete, random
 routes equal the native full-graph routes (hybrid) and the online strict routes
 (strict); (g) several regions updated at once, then with a new one downloaded; (h) an
@@ -3570,7 +3725,8 @@ the new version, the server lost and the browser killed on the way, patches or t
 missing or damaged, of the map, of the routing or of both (whole chunks instead), patches
 in parts, whole then with one missing, cut short or damaged, the same from two versions
 behind (the patches or the index of the first step missing, no chain for the map or for the
-routing), then (g) with patches, those aside among them, and with
+routing), then (g) with patches, the chunks at the edges of the regions whose patch needs one
+that is not there fetched whole, and with
 `OFFLINE_PAIR="OLD.map ... NEW.map LON,LAT,ZOOM"`
 (`OFFLINE_PAIR_ROUTING="OLD.rcells ... NEW.rcells"` for its routing too) the update of a whole
 map from the first version to the last, measured; (i) a small update installed by itself: the
@@ -3629,6 +3785,7 @@ web/test/route.sh                                # routing in both builds agains
 SHOTS=1 web/test/route.sh                        # also writes web/screenshots/*-route*.png
 MAP=pack web/test/route.sh                       # the same on the M6a packs
 (cd routing-rs && cargo test --offline)          # runtime against Dijkstra, brute force
+python3 web/test/deploy_map_test.py              # publishing and cleanup, on a bucket in memory
 node routing-rs/cch/wasm-smoke.mjs web/data/routing.wasm web/data/monaco.routing \
   routing-rs/target/release/cch                  # the wasm module = native, under Node
                                                  # (2000 queries per metric by default)
@@ -3683,6 +3840,12 @@ ways), and the cutting into runs.
 pixel for pixel (identical), and measures Luxembourg's views. `web/test/smoke.sh` loads
 the maps in both builds, with both decoders, and runs the benchmark mode (warm and cold)
 on Monaco.
+
+To run several suites at once, build first, as dune refuses to run twice in a directory:
+`web/test/build.sh`, then each with `NO_BUILD=1`. Software GL takes several cores per browser,
+so at most a quarter as many such browsers as cores run at once, in all the worktrees of a
+user; the others wait (`OSM_NG_SOFTWARE_BROWSERS=N` for another limit, 0 for none).
+Each suite takes a free port for its server (`PORT` to choose it).
 
 The scripts build into `_build-web` (set `OSM_NG_BUILD_DIR` to use another dune build
 directory).
@@ -3834,7 +3997,8 @@ a pause, a press stopping a fling, clicks and taps placing points without moving
 map, wheel notches eased to exactly the zoom and view of `inertia=0`, trackpad deltas
 and ctrl+wheel applied at once, scripted moves stopping a fling, pinch flings anchored at
 their centre, two fingers then one without a jump or a fling, `inertia=0` as before,
-and no frame drawn for a second once everything is still.
+and no frame drawn for a second once everything is still. Then `web/test/context.mjs`
+(see "A lost WebGL context"), and `web/test/clock.mjs` (see "120 frames per second").
 
 `web/test/reference.sh DB` (DB: the Monaco database the pack was built from) takes
 three `hud=0` screenshots of Monaco (whole, harbour, street level) and runs
@@ -3849,6 +4013,59 @@ projection.
 `web/test/shoot.mjs PLAN.json` is the driver of both: Chrome DevTools protocol over
 Node's built-in WebSocket, no dependency.
 
+## A lost WebGL context
+
+The browser takes the context back when the GPU's driver restarts or a phone runs short of
+memory. Nothing is drawn from then on, and once the context is given back the page is
+opened again rather than each GPU object made again, with the view, the route and its
+profile, and the following of the location kept as for the reloads above. By itself at
+most once a minute (the view itself may be too much for the GPU); else, or without the
+context after 3 s, a notice offers to reload. `web/test/context.mjs` checks these cases on
+Monaco with `WEBGL_lose_context`; it is run by `web/test/smoke.sh`.
+
+## 120 frames per second
+
+Chrome on Android holds the animation frames of a page to 60 a second on a screen of 120 Hz
+(since version 145), but for those of a touch: a fling, or a zoom that eases, would be at 60.
+The animation frames of a worker are not held back, nor is what is shown of a canvas handed
+over with `transferControlToOffscreen`; both are needed (on a Pixel 8a, 125 frames a second
+reached the screen with both, 63 with either). So there a small worker keeps the time, and the
+page draws, as elsewhere, at its ticks (`Frame_clock`). The worker stops a few ticks after the
+last frame. The other browsers use the animation frames of the page; `frameclock=worker` and
+`frameclock=page` in the address choose.
+
+Without the worker, Chrome would draw at 120 while a finger moves on the screen (each touch
+event frees the next frame) or once the page has asked for the full screen with a canvas in it,
+not in an app installed with `"display": "fullscreen"`. Since version 158 it can hold back the
+workers and the canvases handed over as well (`ThrottleOffscreenCanvasTo60Hz`, off by default),
+even during a touch. So when the ticks of the worker come at 60 for 4 s of movement, the next
+visits use the frames of the page, for a week or until another version of the browser.
+
+All that moves with the map is drawn in the canvas: elements of the page would still be shown 60
+times a second, up to two refreshes of the screen away from the map. What is at a point (the
+pin, the location, the favourites, the numbers of the metro, the dot of the profile) is a
+picture that the 2D canvas draws once, put above the labels (`Marks`); the downloaded regions
+have a coverage of their own (`Region_overlay`). The page keeps the panels and the buttons.
+
+`web/test/clock.mjs` checks the pixels of a canvas handed over, and, with a worker that plays a
+screen of 120 Hz, a frame at each tick, with a pin in view too, that the pin is drawn, the
+ticks that stop when nothing moves, and the frames of the page when there is no worker.
+
+For a frame to take less than 8.3 ms on the GPU of a phone:
+
+- What is drawn apart comes first, before anything on the screen (the shade of the shores and
+  of the buildings): a phone draws by tiles, and to leave the screen for another target it
+  saves it, to read it again after. 11.0 ms of GPU became 9.9 in the centre of Paris.
+- The quads of the lines and of the walls have indices (`Quads`): four vertices for a segment
+  rather than six. The GPU takes as long, the CPU less (its 95th percentile from 9.7 ms to 5.0
+  at 120 frames per second, both changes together).
+- The ambient occlusion of the buildings is their fills blurred, not a band around each
+  segment of their outlines, whose overlaps cost most: 8.7 ms became 7.1.
+
+A minute of panning without a pause in the centre of Paris, on a Pixel 8a, is then at 117
+frames per second, with 7.1 ms of GPU a frame on average (95th percentile 8.5). With the
+bands it was at 110: over 8.3 ms, frames wait for each other until the page has to stop.
+
 ## The debug hook `window.__map`
 
 Set once the first frame is drawn (`__map.ready === true`; `__map.failed` holds the
@@ -3860,6 +4077,7 @@ error otherwise):
 | `unproject(x, y)` | `[lon, lat]` |
 | `setView(lon, lat, zoom)` | moves and draws now |
 | `stats()` | zoom, draw calls, triangles, segments, mean frame time, frames drawn, buffer sizes, device pixel ratio, drawing buffer size; chunked maps: tier, chunks visible, loaded, in flight and drawn, cache and fetched bytes, requests, aborted, uploads and their time (and decoding), complete, fallback tier, label chunks of the view (`labelChunks`, `labelsComplete`), label chunks read (`labelReads`) and of them before the view's geometry was loaded (`earlyLabels`) |
+| `gl` | the WebGL context |
 | `pixelStats()` | draws, reads the canvas back in the same task, returns the share of non-background pixels and the number of distinct colours |
 | `bench(n)` | draws `n` frames, each forced to completion by reading a pixel back; mean milliseconds |
 | `bench(name \| { name, path, frames, mode })` | the benchmark mode (above): a promise of the result, also left in `benchResult` |

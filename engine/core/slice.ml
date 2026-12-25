@@ -134,6 +134,32 @@ module Bool = struct
   let get v k = Bigarray.Array1.unsafe_get v.data (physical v k) <> 0
 end
 
+module Float = struct
+  type view = {
+    data : Engine_buffer.float64s;
+    validity : Engine_buffer.uint8s option;
+    sel : Engine_buffer.int32s option;
+    pos : int;
+  }
+
+  let of_slice (s : float t) =
+    let (Column.Floats data) = Column.data s.column in
+    let sel = match s.batch with None -> None | Some b -> b.selection in
+    { data; validity = Column.validity s.column; sel; pos = s.pos }
+
+  let physical v k =
+    match v.sel with
+    | None -> v.pos + k
+    | Some s -> Int32.to_int (Bigarray.Array1.unsafe_get s k)
+
+  let is_null v k =
+    match v.validity with
+    | None -> false
+    | Some b -> Bigarray.Array1.unsafe_get b (physical v k) = 0
+
+  let get v k = Bigarray.Array1.unsafe_get v.data (physical v k)
+end
+
 module String_codes = struct
   type codes = {
     codes : Engine_buffer.int32s;
@@ -142,7 +168,7 @@ module String_codes = struct
     pos : int;
   }
 
-  type dict_key = Dict.t
+  type dict_key = int
 
   let of_slice (s : string t) =
     let (Column.Strings { codes; dict }) = Column.data s.column in
@@ -150,8 +176,8 @@ module String_codes = struct
     { codes; dict; sel; pos = s.pos }
 
   let same_dict a b = a.dict == b.dict
-  let dict_key a = a.dict
-  let same_dict_key d a = d == a.dict
+  let dict_key a = Dict.id a.dict
+  let same_dict_key d a = d = Dict.id a.dict
   let dict_size a = Dict.size a.dict
   let find_code a s = match Dict.find a.dict s with Some c -> c | None -> -1
   let get_string a c = Dict.get a.dict c
@@ -222,7 +248,7 @@ module String_list_codes = struct
     pos : int;
   }
 
-  type dict_key = Dict.t
+  type dict_key = int
 
   let of_slice (s : string list t) =
     let (Column.Lists { offsets; values }) = Column.data s.column in
@@ -238,8 +264,8 @@ module String_list_codes = struct
     }
 
   let same_dict a b = a.dict == b.dict
-  let dict_key a = a.dict
-  let same_dict_key d a = d == a.dict
+  let dict_key a = Dict.id a.dict
+  let same_dict_key d a = d = Dict.id a.dict
   let dict_size a = Dict.size a.dict
   let find_code a s = match Dict.find a.dict s with Some c -> c | None -> -1
   let get_string a c = Dict.get a.dict c

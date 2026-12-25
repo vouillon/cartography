@@ -370,6 +370,14 @@ module Slice : sig
     val get : view -> int -> bool
   end
 
+  module Float : sig
+    type view = Engine_core.Slice.Float.view
+
+    val of_slice : float t -> view
+    val is_null : view -> int -> bool
+    val get : view -> int -> float
+  end
+
   module String_codes : sig
     type codes = Engine_core.Slice.String_codes.codes
     type dict_key = Engine_core.Slice.String_codes.dict_key
@@ -690,7 +698,13 @@ module Table : sig
   val of_column : 'a E.t -> 'a Column.t -> values
   (** [of_column Nodes.id (Column.ints ids)]. *)
 
-  val build : ?sorted_by:Exprs.t -> ?unique:Exprs.t -> def -> values list -> t
+  val build :
+    ?chunk_rows:int ->
+    ?sorted_by:Exprs.t ->
+    ?unique:Exprs.t ->
+    def ->
+    values list ->
+    t
   (** A table with one {!values} per declared column. [~sorted_by] declares the
       row order (lexicographic, nulls first) and [~unique] a key; both are
       verified, and then used by the planner.

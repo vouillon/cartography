@@ -4,7 +4,7 @@
 //! of the `cch route` reference tool, so the browser and the native runs
 //! execute the same code.
 //!
-//! # Calls (ABI 5, cell pack format 8 or 7)
+//! # Calls (ABI 5, cell pack formats 7 to 9)
 //!
 //! | function | grows memory | returns |
 //! | :-- | :-- | :-- |
@@ -21,7 +21,7 @@
 //! | `rt_route(handle, metric, flags) -> status` | cells: yes | routes slot 0 to slot 1; on cells lazily customises cells and returns `NEEDS_DATA` with needed pages/chunks at `rt_cells_needed` |
 //! | `rt_alternatives(handle, metric, max) -> status` | yes | looks for at most `max` (2 are enough) alternatives to the route from slot 0 to slot 1 ([`crate::alt`]); their number in `out[OUT_ALTERNATIVES]`, `NOT_FOUND` if none; on cells returns `NEEDS_DATA` as `rt_route`. The record and the polyline of the last route stay |
 //! | `rt_alternative(handle, i) -> status` | yes | puts alternative `i` in the record and the polyline, as `rt_route` does; until the next snap, customisation, unloading or `rt_alternatives` |
-//! | `rt_cells_open(ptr, len) -> handle` | yes | opens a root manifest (format 8 or 7) (`NAME.rcells`) |
+//! | `rt_cells_open(ptr, len) -> handle` | yes | opens a root manifest (format 7, 8 or 9) (`NAME.rcells`) |
 //! | `rt_cells_load_page(handle, page, ptr, len, verified) -> status` | yes | loads `OSMRCPAG` page `page` from `NAME.rcellsidx` (`verified != 0` skips Rust SHA-256) |
 //! | `rt_cells_load(handle, chunk, ptr, len, verified) -> status` | yes | loads chunk `chunk` from `NAME.rchunks` (`verified != 0` skips Rust SHA-256) |
 //! | `rt_cells_unload(handle, chunk) -> status` | no | unloads chunk `chunk` |
@@ -36,7 +36,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 /// Version of this interface, in `out[OUT_VERSION]`. 5: [`OUT_TIME`]; 4: cell
-/// pack format 8 or 7 (path-wise precomputed separator pieces, paged manifest index,
+/// pack formats 7 to 9 (path-wise precomputed separator pieces, paged manifest index,
 /// SHA-256/128, unified `NEED_PAGE`/`NEED_CHUNK` list). [`rt_alternatives`],
 /// [`rt_alternative`] and [`OUT_ALTERNATIVES`] were added without changing it, as
 /// all the other calls stay the same: 6 when the page (`web/routing.ml`) uses them.

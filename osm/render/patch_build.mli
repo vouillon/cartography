@@ -7,10 +7,8 @@
     of its items; none if the patch is not a quarter smaller than the item, if
     nothing old resembles it, or if the client's code does not give its bytes
     back. One from a single old item is taken when it is at most 5% longer than
-    the best from several. Else there is also a patch aside, on the same
-    condition, from the one of them that gives the shortest, for the clients
-    that lack the others. Every patch is applied, as the client does, before it
-    is written.
+    the best from several: a client may lack one of them, at the edge of a
+    region. Every patch is applied, as the client does, before it is written.
 
     {b Cost.} The items are read as they are needed, some consecutive ones a
     task: memory is a few MB per domain, whatever the size of the builds, and
@@ -50,8 +48,6 @@ type counts = {
   patches : int;
   whole_bytes : int;  (** What a client fetches of these chunks without. *)
   patch_bytes : int;
-  aside : int;  (** The patches aside. *)
-  aside_bytes : int;
   left : int;  (** The changed chunks without a patch. *)
   left_bytes : int;
 }
@@ -59,8 +55,6 @@ type counts = {
 type result = {
   patches_file : string;  (** The first part. *)
   parts : int;
-  aside_file : string;  (** Of the patches aside: there if they have parts. *)
-  aside_parts : int;
   index_file : string;
   index_bytes : int;
   chain_file : string;

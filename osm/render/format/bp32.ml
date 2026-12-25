@@ -242,11 +242,46 @@ let put_uleb_int b v =
   Buffer.add_char b (Char.unsafe_chr !v)
 
 let get_uleb_int s ~pos =
-  let v = get_uleb128 s ~pos in
-  (* Unsigned: a value of 2^63 or more reads as a negative int64. *)
-  if Int64.compare v 0L < 0 || Int64.compare v (Int64.of_int max_int) > 0 then
-    fail "uleb128 value %Lu too large" v;
-  Int64.to_int v
+  let len = String.length s in
+  let p = !pos in
+  if p >= len then fail "truncated or overlong uleb128";
+  let b0 = Char.code (String.unsafe_get s p) in
+  if b0 < 0x80 then begin
+    pos := p + 1;
+    b0
+  end
+  else if p + 1 < len then
+    let b1 = Char.code (String.unsafe_get s (p + 1)) in
+    if b1 < 0x80 then begin
+      pos := p + 2;
+      b0 land 0x7f lor (b1 lsl 7)
+    end
+    else if p + 2 < len then
+      let b2 = Char.code (String.unsafe_get s (p + 2)) in
+      if b2 < 0x80 then begin
+        pos := p + 3;
+        b0 land 0x7f lor ((b1 land 0x7f) lsl 7) lor (b2 lsl 14)
+      end
+      else if p + 3 < len then
+        let b3 = Char.code (String.unsafe_get s (p + 3)) in
+        if b3 < 0x80 then begin
+          pos := p + 4;
+          b0 land 0x7f
+          lor ((b1 land 0x7f) lsl 7)
+          lor ((b2 land 0x7f) lsl 14)
+          lor (b3 lsl 21)
+        end
+        else begin
+          let v = get_uleb128 s ~pos in
+          (* Unsigned: a value of 2^63 or more reads as a negative int64. *)
+          if
+            Int64.compare v 0L < 0 || Int64.compare v (Int64.of_int max_int) > 0
+          then fail "uleb128 value %Lu too large" v;
+          Int64.to_int v
+        end
+      else fail "truncated or overlong uleb128"
+    else fail "truncated or overlong uleb128"
+  else fail "truncated or overlong uleb128"
 
 let encode_rle3_len values n =
   if n < 0 || n > Array.length values then invalid_arg "Bp32.encode_rle3_len";

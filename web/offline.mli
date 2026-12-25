@@ -115,6 +115,7 @@ val install_regions :
   ?fallback:fallback ->
   ?idle:(unit -> bool) ->
   cam:Camera.t ->
+  overlay:Region_overlay.t ->
   map_url:string ->
   data_url:string ->
   open_routing:
@@ -131,10 +132,10 @@ val install_regions :
     hidden [#offline] panel and test hooks ([__map.regionPlan()],
     [__map.downloadRegion(name)], [__map.regions()]). Returns
     [(update_cta, toggle_drawer, here)] where [update_cta ()] refreshes the
-    floating region button and the outlines of the downloaded regions
-    ({!Region_overlay}) for the current camera and [toggle_drawer ()] opens or
-    closes the Offline Maps drawer; [here ()] says what the region in view is
-    and whether it is downloaded.
+    floating region button for the current camera (the outlines of the
+    downloaded regions are in [overlay]) and [toggle_drawer ()] opens or closes
+    the Offline Maps drawer; [here ()] says what the region in view is and
+    whether it is downloaded.
 
     The regions of a map are all of one version. When the server has another
     one, the drawer says so, with the bytes to fetch, and updates them on

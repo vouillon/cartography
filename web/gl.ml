@@ -30,6 +30,17 @@ let create ?(msaa = true) ?(depth = false) canvas =
   | Some gl -> gl
   | None -> failwith "WebGL2 is not available"
 
+let hand_over (canvas : Dom_html.canvasElement Js.t) :
+    Dom_html.canvasElement Js.t =
+  if
+    Js.Optdef.test
+      (Js.Unsafe.get canvas (Js.string "transferControlToOffscreen"))
+  then Js.Unsafe.meth_call canvas "transferControlToOffscreen" [||]
+  else failwith "no transferControlToOffscreen"
+
+let surface (gl : ctx) : Dom_html.canvasElement Js.t =
+  Js.Unsafe.get gl (Js.string "canvas")
+
 let error_name (gl : ctx) e =
   if e == gl##._INVALID_ENUM_ then "INVALID_ENUM"
   else if e == gl##._INVALID_VALUE_ then "INVALID_VALUE"
@@ -109,6 +120,11 @@ let uniform (gl : ctx) p name =
   in
   Js.Opt.get u (fun () -> failwith ("no uniform " ^ name))
 
+(* Null, that setting ignores, when the program does without it. *)
+let uniform_if_used (gl : ctx) p name : 'a WebGL.uniformLocation Js.t =
+  Js.Unsafe.meth_call gl "getUniformLocation"
+    [| Js.Unsafe.inject p; Js.Unsafe.inject (Js.string name) |]
+
 let typed_array kind ba =
   Typed_array.from_genarray kind (Bigarray.genarray_of_array1 ba)
 
@@ -135,9 +151,20 @@ let renderer_name (gl : ctx) =
            [| Js.Unsafe.inject gl##._RENDERER |])
         ~default:"unknown"
 
+let mat2_buf = new%js Typed_array.float32Array 4
+
 (* From metres to clip units on the turned map: [sx] and [sy] clip units per metre along
    the screen's axes. *)
 let turned_scale (gl : ctx) loc ~cos ~sin ~sx ~sy =
-  gl##uniformMatrix2fv loc Js._false
-    (Js.array
-       (Array.map Js.float [| cos *. sx; sin *. sy; -.sin *. sx; cos *. sy |]))
+  Typed_array.set mat2_buf 0 (Js.float (cos *. sx));
+  Typed_array.set mat2_buf 1 (Js.float (sin *. sy));
+  Typed_array.set mat2_buf 2 (Js.float (-.sin *. sx));
+  Typed_array.set mat2_buf 3 (Js.float (cos *. sy));
+  ignore
+    (Js.Unsafe.meth_call gl "uniformMatrix2fv"
+       [|
+         Js.Unsafe.inject loc;
+         Js.Unsafe.inject Js._false;
+         Js.Unsafe.inject mat2_buf;
+       |]
+      : Js.Unsafe.any)

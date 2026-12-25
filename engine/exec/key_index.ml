@@ -18,7 +18,7 @@ let bit_width x =
 
 let length t = t.size
 let bytes t = (8 * A.dim t.keys) + (4 * A.dim t.rows) + (4 * A.dim t.dir)
-let bytes_per_row = 16
+let bytes_per_row = 20
 let max_rows = Int32.to_int Int32.max_int
 let empty_i32 = B.create B.int32 0
 

@@ -60,26 +60,46 @@ let way_of_slices ~ids ~firsts ~lasts ~lons ~lats k =
         (Slice.get_int_array lats k);
   }
 
-let dummy_summary : CL.summary =
-  {
-    sid = 0;
-    sfirst = 0;
-    slast = 0;
-    vertices = 0;
-    fx = 0;
-    fy = 0;
-    lx = 0;
-    ly = 0;
-    any_inside = false;
-    any_outside = false;
-    near_d = infinity;
-    near_side = -1;
-    near_end = 0;
-    sx = 0;
-    sy = 0;
-    px = 0;
-    py = 0;
-  }
+let summary_scratch_key =
+  Domain.DLS.new_key (fun () ->
+      (ref (Array.make 256 0), ref (Array.make 256 0)))
+
+let summaries_of_row r ~ids ~firsts ~lasts ~lons_v ~lats_v k =
+  let id = Slice.Int.get ids k
+  and first_node = Slice.Int.get firsts k
+  and last_node = Slice.Int.get lasts k in
+  let lo = Slice.Int_list.row_start lons_v k
+  and hi = Slice.Int_list.row_end lons_v k
+  and la_lo = Slice.Int_list.row_start lats_v k in
+  let len = hi - lo in
+  let xs_ref, ys_ref = Domain.DLS.get summary_scratch_key in
+  if len > Array.length !xs_ref then begin
+    let cap = max len (2 * Array.length !xs_ref) in
+    xs_ref := Array.make cap 0;
+    ys_ref := Array.make cap 0
+  end;
+  let xs = !xs_ref and ys = !ys_ref in
+  let has_jump = ref false in
+  for idx = 0 to len - 1 do
+    let x = Slice.Int_list.elem lons_v (lo + idx)
+    and y = Slice.Int_list.elem lats_v (la_lo + idx) in
+    Array.unsafe_set xs idx x;
+    Array.unsafe_set ys idx y;
+    if idx > 0 && abs (x - Array.unsafe_get xs (idx - 1)) > 1_800_000_000 then
+      has_jump := true
+  done;
+  if not !has_jump then
+    [ CL.summary_arrays r ~id ~first_node ~last_node xs ys len ]
+  else
+    let w =
+      {
+        CL.id;
+        first_node;
+        last_node;
+        coords = Geom.Coords.of_arrays (Array.sub xs 0 len) (Array.sub ys 0 len);
+      }
+    in
+    List.map (CL.summary r) (CL.split_antimeridian w)
 
 let ends ?extract ?(cell = default_cell) ~coastlines () =
   let scan () =
@@ -127,28 +147,38 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
             let ids = Slice.Int.of_slice (Batch.column b CT.osm_id)
             and firsts = Slice.Int.of_slice (Batch.column b CT.first_node)
             and lasts = Slice.Int.of_slice (Batch.column b CT.last_node)
-            and lons = Batch.column b CT.lons
-            and lats = Batch.column b CT.lats in
+            and lons_v = Slice.Int_list.of_slice (Batch.column b CT.lons)
+            and lats_v = Slice.Int_list.of_slice (Batch.column b CT.lats) in
             let chunk =
               if Engine_pool.Pool.parallel () && nb >= 64 then begin
                 let parts =
                   min (Engine_pool.Pool.domains ()) ((nb + 15) / 16)
                 in
                 let per = (nb + parts - 1) / parts in
-                let out = Array.make nb dummy_summary in
+                let part_lists = Array.make parts [] in
                 Engine_pool.Pool.iter ~n:parts (fun p ->
                     let lo = p * per in
                     let hi = min nb (lo + per) in
+                    let acc = ref [] in
                     for k = lo to hi - 1 do
-                      let w = way_of_slices ~ids ~firsts ~lasts ~lons ~lats k in
-                      Array.unsafe_set out k (CL.summary r w)
-                    done);
-                out
+                      acc :=
+                        List.rev_append
+                          (summaries_of_row r ~ids ~firsts ~lasts ~lons_v
+                             ~lats_v k)
+                          !acc
+                    done;
+                    Array.unsafe_set part_lists p (List.rev !acc));
+                Array.of_list (List.concat (Array.to_list part_lists))
               end
               else
-                Array.init nb (fun k ->
-                    CL.summary r
-                      (way_of_slices ~ids ~firsts ~lasts ~lons ~lats k))
+                let acc = ref [] in
+                for k = 0 to nb - 1 do
+                  acc :=
+                    List.rev_append
+                      (summaries_of_row r ~ids ~firsts ~lasts ~lons_v ~lats_v k)
+                      !acc
+                done;
+                Array.of_list (List.rev !acc)
             in
             summary_chunks := chunk :: !summary_chunks
       end)
@@ -193,7 +223,10 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
                        ~ymax:(Slice.Int.get max_lat k)
                 then
                   let w = way_of_slices ~ids ~firsts ~lasts ~lons ~lats k in
-                  List.rev_append (CL.blocked_indexed blk w) acc
+                  List.fold_left
+                    (fun acc sw ->
+                      List.rev_append (CL.blocked_indexed blk sw) acc)
+                    acc (CL.split_antimeridian w)
                 else acc
               in
               if Engine_pool.Pool.parallel () && nb >= 64 then begin
@@ -397,18 +430,21 @@ let cells t ~coastlines =
          fun row ->
            let w = way_of_slices ~ids ~firsts ~lasts ~lons ~lats row in
            List.iter
-             (fun ((i, j), (f : CL.way)) ->
-               let xs, ys = Geom.Coords.to_arrays f.coords in
-               let r = Rows.record out in
-               Record.set_int r Fragment.j j;
-               Record.set_int r Fragment.i i;
-               Record.set_int r Fragment.id f.id;
-               Record.set_int r Fragment.first_node f.first_node;
-               Record.set_int r Fragment.last_node f.last_node;
-               Record.set_int_array r Fragment.lons xs;
-               Record.set_int_array r Fragment.lats ys;
-               Rows.commit out)
-             (CL.fragments g w))
+             (fun sw ->
+               List.iter
+                 (fun ((i, j), (f : CL.way)) ->
+                   let xs, ys = Geom.Coords.to_arrays f.coords in
+                   let r = Rows.record out in
+                   Record.set_int r Fragment.j j;
+                   Record.set_int r Fragment.i i;
+                   Record.set_int r Fragment.id f.id;
+                   Record.set_int r Fragment.first_node f.first_node;
+                   Record.set_int r Fragment.last_node f.last_node;
+                   Record.set_int_array r Fragment.lons xs;
+                   Record.set_int_array r Fragment.lats ys;
+                   Rows.commit out)
+                 (CL.fragments g sw))
+             (CL.split_antimeridian w))
   |> Q.order_by [ Fragment.j; Fragment.i ]
   |> Q.group_by [ Fragment.j; Fragment.i ] [ cell_udf g ]
   |> Q.select
@@ -810,24 +846,42 @@ let pieces t ~cells ~assembly =
                Rows.commit out
              end)
   in
+  (* Split wide runs into bounded 64-cell sub-runs in an in-memory table so large
+     Planet sea grids fan out across all domains via [Table]'s multi-chunk scan instead
+     of emitting millions of rectangles sequentially from the 1-row [sea_assembly] table. *)
+  let module Run_in = struct
+    let def = Table.define "sea_run"
+    let j = Table.int def "run_j"
+    let first = Table.int def "run_first"
+    let last = Table.int def "run_last"
+  end in
+  let sub_j = ref [] and sub_a = ref [] and sub_b = ref [] in
+  List.iter
+    (fun (j, a, b) ->
+      let cur = ref a in
+      while !cur <= b do
+        let hi = min b (!cur + 63) in
+        sub_j := j :: !sub_j;
+        sub_a := !cur :: !sub_a;
+        sub_b := hi :: !sub_b;
+        cur := hi + 1
+      done)
+    !runs;
+  let runs_tbl =
+    Table.build ~chunk_rows:1024 Run_in.def
+      [
+        Table.values Run_in.j (List.rev !sub_j);
+        Table.values Run_in.first (List.rev !sub_a);
+        Table.values Run_in.last (List.rev !sub_b);
+      ]
+  in
   let filled =
-    Q.scan assembly
-    |> Q.select [ SA.run_j; SA.run_first; SA.run_last ]
-    |> Q.unnest [ SA.run_j; SA.run_first; SA.run_last ]
+    Q.scan runs_tbl
     |> Q.flat_map_batch "sea_filled" Piece.def
-         [
-           col ~ty:Type.int "run_j";
-           col ~ty:Type.int "run_first";
-           col ~ty:Type.int "run_last";
-         ]
-         (fun b out ->
-           let js =
-             Slice.Int.of_slice (Batch.column b (col ~ty:Type.int "run_j"))
-           and a_s =
-             Slice.Int.of_slice (Batch.column b (col ~ty:Type.int "run_first"))
-           and b_s =
-             Slice.Int.of_slice (Batch.column b (col ~ty:Type.int "run_last"))
-           in
+         [ Run_in.j; Run_in.first; Run_in.last ] (fun b out ->
+           let js = Slice.Int.of_slice (Batch.column b Run_in.j)
+           and a_s = Slice.Int.of_slice (Batch.column b Run_in.first)
+           and b_s = Slice.Int.of_slice (Batch.column b Run_in.last) in
            fun row ->
              let j = Slice.Int.get js row in
              let a = Slice.Int.get a_s row and hi = Slice.Int.get b_s row in

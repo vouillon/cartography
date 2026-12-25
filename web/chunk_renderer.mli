@@ -64,6 +64,7 @@ val create :
   ?offsets:bool ->
   ?smooth:bool ->
   ?shadows:bool ->
+  ?tall:string ->
   ?grain:bool ->
   ?depth:bool ->
   ?multidraw:bool ->
@@ -86,7 +87,10 @@ val create :
     patterns, and strokes back-to-front with depth testing. [multidraw] (default
     [true]): use [WEBGL_multi_draw] when supported to issue all opaque fills of
     a chunk in one call. [shore] (default [true]): shade the water along its
-    shores ({!Shore}); needs [depth]. *)
+    shores ({!Shore}); needs [depth]. [tall]: the buildings with their height
+    ({!Extrude}); needs [depth]; ["0"]: flat, else some of ["acre"] (default),
+    to time them: the ambient occlusion and the cast shadows on the ground, the
+    sunlit rims and the edges of the roofs. *)
 
 val dash_stats : t -> float * int * int
 (** Since creation: milliseconds computing distances along lines at upload,
@@ -105,6 +109,7 @@ val set_check_uploads : t -> bool -> unit
 (** Whether each upload ends with [getError] (default [false]: it waits for the
     GPU process; see {!Chunk_loader.create}). *)
 
+val line : t -> Line_program.t
 val overlays : t -> Overlay.t
 
 val trees : t -> Tree_layer.t
@@ -134,6 +139,12 @@ val smooth_tier : t -> int option
 val masks : t -> int * bool array * bool array * Tri_wasm.smoothing option
 (** [(buckets, dashed, has_offset, smoothing)] masks for configuring an
     off-thread [tricodec.wasm] decoder. *)
+
+val tall_config :
+  t -> (float * int array * int array * float array * float array) option
+(** [(frame_origin_y, style_rows, slope_kind, slope_base, slope_top)] for
+    building {!Extrude} row/slope textures off the main thread in
+    {!Decode_worker}, or [None] when 3D buildings are disabled. *)
 
 val upload_v3_decoded : t -> index:int -> Tri_wasm.decoded -> chunk * int
 (** Uploads a format-3 chunk already decoded by [tricodec.wasm] (either on the
@@ -169,6 +180,15 @@ val tier : chunk -> int
 
 val set_kinds : t -> Map_format.Map_pack.kind list -> unit
 (** Draws only the layers of these kinds (debugging; default: both). *)
+
+val can_tall : t -> bool
+(** Whether the buildings can be drawn with their height (it needs [depth]). *)
+
+val tall : t -> bool
+(** Whether they are, from {!Extrude.from_zoom}; else they are flat. *)
+
+val set_tall : t -> bool -> unit
+(** Draws them so or flat, from the next frame. *)
 
 val set_casing : t -> bool -> unit
 (** [false]: road casings are not drawn (to measure their cost); default [true].

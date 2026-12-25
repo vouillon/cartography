@@ -112,9 +112,9 @@ let count_shapes ~edges ~(edge_rows : Graph_file.int32s) =
       if len >= 2 then segs := !segs + (len - 1)
     done;
     let total_points = !points in
-    if total_points > 0xFFFF_FFFF then
+    if total_points >= 0xFFFF_FFFF then
       invalid_arg
-        "Routing_pack.shapes: exceeds 2^32 - 1 shape points for OSMROUTE v3";
+        "Routing_pack.shapes: exceeds 2^32 - 2 shape points for OSMROUTE v3";
     Array1.unsafe_set first ne (Int32.of_int total_points);
     (first, chunk_e0, total_points, !segs, lons_col, lats_col)
   end
@@ -451,49 +451,117 @@ let write_snap_segments_streaming
                     (Int64.add (In_channel.pos ic) (Int64.of_int (8 * pts)));
                 e0 := e1_v
               done));
-      (* Phase B: sort each Hilbert partition independently and append to snap_seg_file. *)
+      (* Phase B: sort each Hilbert partition independently and append to snap_seg_file.
+         Recursively sub-partitions any skewed bucket whose radix-sort working set
+         (24 B/seg) exceeds [target_part_mem] (e.g. Western Europe on Planet). *)
       let io_buf = Bytes.create 1_048_576 in
-      Out_channel.with_open_bin snap_seg_file (fun oc ->
-          for p = 0 to n_parts - 1 do
-            let m = part_counts.(p) in
-            let path = part_path p in
-            if m > 0 then begin
-              let keys = Engine_buffer.create Engine_buffer.int64 m in
-              let segs = Engine_buffer.create Engine_buffer.int32 m in
-              Fun.protect
-                ~finally:(fun () ->
-                  ignore (Engine_buffer.try_destroy keys);
-                  ignore (Engine_buffer.try_destroy segs))
-                (fun () ->
+      let rec sort_partition ~path ~m ~bits_left ~tag oc =
+        if m <= 0 then try Sys.remove path with Sys_error _ -> ()
+        else if m * 24 <= target_part_mem || bits_left <= 0 then begin
+          let keys = Engine_buffer.create Engine_buffer.int64 m in
+          let segs = Engine_buffer.create Engine_buffer.int32 m in
+          Fun.protect
+            ~finally:(fun () ->
+              ignore (Engine_buffer.try_destroy keys);
+              ignore (Engine_buffer.try_destroy segs))
+            (fun () ->
+              In_channel.with_open_bin path (fun ic ->
+                  let idx = ref 0 in
+                  while !idx < m do
+                    let batch = min (Bytes.length io_buf / 8) (m - !idx) in
+                    read_exact ic io_buf 0 (batch * 8);
+                    for j = 0 to batch - 1 do
+                      let k32 = Bytes.get_int32_le io_buf (j * 8) in
+                      let s32 = Bytes.get_int32_le io_buf ((j * 8) + 4) in
+                      Array1.unsafe_set keys (!idx + j)
+                        (Int64.logand (Int64.of_int32 k32) 0xFFFF_FFFFL);
+                      Array1.unsafe_set segs (!idx + j) s32
+                    done;
+                    idx := !idx + batch
+                  done);
+              (try Sys.remove path with Sys_error _ -> ());
+              if m > 1 then begin
+                let tmp_keys = Engine_buffer.create Engine_buffer.int64 m in
+                let tmp_idx = Engine_buffer.create Engine_buffer.int32 m in
+                Fun.protect
+                  ~finally:(fun () ->
+                    ignore (Engine_buffer.try_destroy tmp_keys);
+                    ignore (Engine_buffer.try_destroy tmp_idx))
+                  (fun () ->
+                    Engine_kernels.Active.radix_sort keys segs tmp_keys tmp_idx
+                      ~len:m ~bits:32)
+              end;
+              Flat_out.int32s segs oc)
+        end
+        else begin
+          let sub_bits = min 4 bits_left in
+          let n_sub = 1 lsl sub_bits in
+          let sub_shift = bits_left - sub_bits in
+          let sub_mask = n_sub - 1 in
+          let sub_path s = Printf.sprintf "%s.snap_%s_%d" tmp tag s in
+          let sub_counts = Array.make n_sub 0 in
+          let cleanup_sub () =
+            for s = 0 to n_sub - 1 do
+              try Sys.remove (sub_path s) with Sys_error _ -> ()
+            done
+          in
+          Fun.protect ~finally:cleanup_sub (fun () ->
+              let sub_ocs =
+                Array.init n_sub (fun s -> Out_channel.open_bin (sub_path s))
+              in
+              let sub_cap = 32_768 in
+              let sub_bufs = Array.init n_sub (fun _ -> Bytes.create sub_cap) in
+              let sub_pos = Array.make n_sub 0 in
+              let flush_sub s =
+                let len = sub_pos.(s) in
+                if len > 0 then begin
+                  Out_channel.output sub_ocs.(s) sub_bufs.(s) 0 len;
+                  sub_pos.(s) <- 0
+                end
+              in
+              let close_subs () =
+                for s = 0 to n_sub - 1 do
+                  (try flush_sub s with _ -> ());
+                  try Out_channel.close sub_ocs.(s) with _ -> ()
+                done
+              in
+              Fun.protect ~finally:close_subs (fun () ->
                   In_channel.with_open_bin path (fun ic ->
-                      let idx = ref 0 in
-                      while !idx < m do
-                        let batch = min (Bytes.length io_buf / 8) (m - !idx) in
+                      let rem = ref m in
+                      while !rem > 0 do
+                        let batch = min (Bytes.length io_buf / 8) !rem in
                         read_exact ic io_buf 0 (batch * 8);
                         for j = 0 to batch - 1 do
                           let k32 = Bytes.get_int32_le io_buf (j * 8) in
                           let s32 = Bytes.get_int32_le io_buf ((j * 8) + 4) in
-                          Array1.unsafe_set keys (!idx + j)
-                            (Int64.logand (Int64.of_int32 k32) 0xFFFF_FFFFL);
-                          Array1.unsafe_set segs (!idx + j) s32
+                          let b =
+                            ((Int32.to_int k32 land 0xFFFF_FFFF) lsr sub_shift)
+                            land sub_mask
+                          in
+                          let pos = sub_pos.(b) in
+                          let sb = sub_bufs.(b) in
+                          Bytes.set_int32_le sb pos k32;
+                          Bytes.set_int32_le sb (pos + 4) s32;
+                          let next_pos = pos + 8 in
+                          sub_pos.(b) <- next_pos;
+                          sub_counts.(b) <- sub_counts.(b) + 1;
+                          if next_pos = sub_cap then flush_sub b
                         done;
-                        idx := !idx + batch
-                      done);
-                  (try Sys.remove path with Sys_error _ -> ());
-                  if m > 1 then begin
-                    let tmp_keys = Engine_buffer.create Engine_buffer.int64 m in
-                    let tmp_idx = Engine_buffer.create Engine_buffer.int32 m in
-                    Fun.protect
-                      ~finally:(fun () ->
-                        ignore (Engine_buffer.try_destroy tmp_keys);
-                        ignore (Engine_buffer.try_destroy tmp_idx))
-                      (fun () ->
-                        Engine_kernels.Active.radix_sort keys segs tmp_keys
-                          tmp_idx ~len:m ~bits:32)
-                  end;
-                  Flat_out.int32s segs oc)
-            end
-            else try Sys.remove path with Sys_error _ -> ()
+                        rem := !rem - batch
+                      done));
+              (try Sys.remove path with Sys_error _ -> ());
+              for s = 0 to n_sub - 1 do
+                sort_partition ~path:(sub_path s) ~m:sub_counts.(s)
+                  ~bits_left:sub_shift
+                  ~tag:(Printf.sprintf "%s_%d" tag s)
+                  oc
+              done)
+        end
+      in
+      Out_channel.with_open_bin snap_seg_file (fun oc ->
+          for p = 0 to n_parts - 1 do
+            sort_partition ~path:(part_path p) ~m:part_counts.(p)
+              ~bits_left:shift ~tag:(string_of_int p) oc
           done))
 
 (* The segments (point [k] to [k + 1] within an edge), in Hilbert order of their
@@ -602,9 +670,10 @@ let snap_segments (first : (int32, int32_elt, c_layout) Array1.t)
 (* Conservative peak RSS estimate for building one CCH topology group.
    Measured on France (17.5M nodes, 44.6M arcs): car (25.2M open arcs) peaks at
    2.63 GB and bicycle,foot (44.4M open arcs) peaks at 5.03 GB (~115 B/open_arc).
-   140 B/open_arc + 32 B/node + 64 MiB leaves ~1.4x headroom. *)
+   140 B/open_arc + 56 B/node + 64 MiB leaves ~1.4x headroom including partition
+   reuse (--nodes + --previous). *)
 let estimate_group_bytes ~(gstats : Graph_file.stats) open_arcs =
-  (open_arcs * 140) + (gstats.nodes * 32) + (64 lsl 20)
+  (open_arcs * 140) + (gstats.nodes * 56) + (64 lsl 20)
 
 (* Distribute [total] worker threads across [ng] concurrent CCH builds, weighted
    quadratically by each group's open-arc count (matching FlowCutter's super-linear
@@ -800,12 +869,13 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
           0 group_arcs
       in
       let total_threads = max 1 (Engine.Config.domains ()) in
+      let parent_resident = n_edges * 4 in
       let parallel_groups =
         ng > 1 && total_threads >= 8
         &&
         match Engine.Config.memory_budget () with
-        | None -> total_est_bytes <= 16 lsl 30
-        | Some b -> b >= total_est_bytes
+        | None -> total_est_bytes + parent_resident <= 16 lsl 30
+        | Some b -> b >= total_est_bytes + parent_resident
       in
       Option.iter
         (fun r -> write_restrictions ~edges ~edge_rows r restrictions_file)

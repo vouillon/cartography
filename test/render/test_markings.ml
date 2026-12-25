@@ -265,7 +265,7 @@ let test_crossings () =
     }
   in
   let got = ref [] in
-  M.crossings tables
+  M.crossings ~lines:None tables
   |> Q.iter_batches (fun b ->
       let get c i = Slice.get (Batch.column b c) i in
       for i = 0 to Batch.length b - 1 do

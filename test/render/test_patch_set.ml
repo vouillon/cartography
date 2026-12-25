@@ -17,26 +17,22 @@ let () =
   in
   let max_bytes = 480 * 1024 * 1024 in
   let old_identity = String.make 16 'a' and new_identity = String.make 16 'b' in
-  (* Of 3 GB in all (a third of the items have none), never the same twice in a row; and as
-     many aside, a tenth as long. *)
+  (* Of 3 GB in all (a third of the items have none), never the same twice in a row. *)
   let mean = int_of_float (4.5e9 /. float items) in
   let length i = 1 + (mean / 2) + (i mod 1000 * 7919 mod (mean + 1)) in
   let w = Set.writer ~max_bytes () in
   let part = ref 0 and offset = ref 0 and wrong = ref 0 in
   let places = Hashtbl.create 1000 in
   for i = 0 to items - 1 do
-    if i mod 3 = 2 then ignore (Set.add w (Same (i - 1)) : int * int list)
+    if i mod 3 = 2 then ignore (Set.add w (Same (i - 1)) : int)
     else begin
       let n = length i in
       if !offset + n > max_bytes then begin
         incr part;
         offset := 0
       end;
-      let aside = [ (1 + (n / 10), 1) ] in
       if
-        fst
-          (Set.add w
-             (Patched { length = n; references = [ i; i + 1; i + 5 ]; aside }))
+        Set.add w (Patched { length = n; references = [ i; i + 1; i + 5 ] })
         <> !part
       then incr wrong;
       if i mod 1009 = 0 then Hashtbl.replace places i (!part, !offset, n);
@@ -77,14 +73,8 @@ let () =
                   | i, Same_as j ->
                       incr seen;
                       if j <> i - 1 || i mod 3 <> 2 then incr wrong
-                  | i, Patch (p, aside) -> (
+                  | i, Patch p -> (
                       incr seen;
-                      (match aside with
-                      | [ a ]
-                        when a.references = [ i + 1 ]
-                             && a.length = 1 + (p.length / 10) ->
-                          ()
-                      | _ -> incr wrong);
                       if List.exists2 ( <> ) p.references [ i; i + 1; i + 5 ]
                       then incr wrong;
                       match Hashtbl.find_opt places i with
@@ -97,36 +87,35 @@ let () =
         done)
   in
   Printf.printf
-    "%s: integers of %d bits; %d items, %.0f bytes of patches in %d parts, \
-     %.0f aside; index %d bytes, its head %d read in %.1f ms, the %d pages of \
-     its directory in %.2f ms each, its blocks in %.3f ms each\n"
+    "%s: integers of %d bits; %d items, %.0f bytes of patches in %d parts; \
+     index %d bytes, its head %d read in %.1f ms, the %d pages of its \
+     directory in %.2f ms each, its blocks in %.3f ms each\n"
     (if !wrong = 0 && !seen = items then "ok  " else "FAIL")
-    Sys.int_size items
-    (Set.patches_length t ~aside:false)
-    (1 + Array.length (Set.parts t ~aside:false))
-    (Set.patches_length t ~aside:true)
+    Sys.int_size items (Set.patches_length t)
+    (1 + Array.length (Set.parts t))
     (String.length s) head ms pages
     (ms_page /. float pages)
     (ms_block /. float blocks);
   if !wrong > 0 || !seen <> items || !part < 5 then exit 1
 
 (* The plan of an update through three steps of a few items: item [i] of each version made
-   from [i] and [i + 1] of the one before, or from [i] alone. *)
+   from [i] and [i + 1] of the one before. *)
 let () =
   let module Plan = Map_format.Patch_plan in
   let steps = 3 and items = 1000 in
   let said i =
-    let patch ~aside length references =
-      { Set.aside; part = i / 500; offset = i * 1000; length; references }
-    in
     match i mod 4 with
     | 0 -> Some (Set.Unchanged i)
     | 1 when i > 4 -> Some (Set.Same_as (i - 2))
     | _ ->
         Some
           (Patch
-             ( patch ~aside:false 900 [ i; i + 1 ],
-               [ patch ~aside:true 990 [ i ] ] ))
+             {
+               part = i / 500;
+               offset = i * 1000;
+               length = 900;
+               references = [ i; i + 1 ];
+             })
   in
   let plan = Plan.create ~steps (List.init items Fun.id) in
   let rec ask n =
@@ -156,3 +145,87 @@ let () =
     (if ok then "ok  " else "FAIL")
     steps asked (List.length chosen) (Plan.bytes windows) (List.length windows);
   if not ok then exit 1
+
+(* Exercise 31-bit/32-bit Wasm/JS hot paths: Zlib_deflate + Zlib_inflate,
+   Rice32.encode/decode (all k ranges including k=0, 1..22, >22), Bp32.get_uleb_int,
+   and Chunk_patch.apply. *)
+let () =
+  let ok = ref true in
+  (* Zlib_deflate + Zlib_inflate across empty, stored, fixed, and dynamic blocks. *)
+  let inputs =
+    [
+      "";
+      "a";
+      String.make 500 'x';
+      String.init 12000 (fun i -> Char.chr (((i * 73) + (i / 17)) land 255));
+      String.init 40000 (fun i ->
+          Char.chr (97 + (((i * 13) + (i lsr 4)) mod 26)));
+    ]
+  in
+  List.iter
+    (fun s ->
+      let z = Zlib_deflate.raw s in
+      let got = Zlib_inflate.raw ~length:(String.length s) z in
+      if got <> s then ok := false)
+    inputs;
+  (* Rice32 encode/decode across k=0, small, medium, and large (>22) values. *)
+  let arrays =
+    [
+      Array.make 100 0;
+      Array.init 500 (fun i -> i * 17 mod 251);
+      Array.init 500 (fun i -> i * 9973 mod 1_000_000);
+      Array.init 100 (fun i -> i * 10_000_003 land 0x1fff_ffff);
+    ]
+  in
+  List.iter
+    (fun a ->
+      let enc = Rice32.encode a in
+      let dec = Rice32.decode enc ~count:(Array.length a) in
+      if dec <> a then ok := false;
+      let signed = Array.mapi (fun i v -> if i land 1 = 0 then v else -v) a in
+      let enc_z = Rice32.encode_zigzag signed in
+      let dec_z = Rice32.decode_zigzag enc_z ~count:(Array.length signed) in
+      if dec_z <> signed then ok := false)
+    arrays;
+  (* Bp32.get_uleb_int across 1..5 byte encodings. *)
+  let vals =
+    [
+      0;
+      1;
+      127;
+      128;
+      16383;
+      16384;
+      (1 lsl 21) - 1;
+      1 lsl 21;
+      (1 lsl 28) - 1;
+      1 lsl 28;
+      (1 lsl 30) - 1;
+    ]
+  in
+  let b = Buffer.create 64 in
+  List.iter (Bp32.put_uleb_int b) vals;
+  let enc = Buffer.contents b in
+  let pos = ref 0 in
+  List.iter (fun v -> if Bp32.get_uleb_int enc ~pos <> v then ok := false) vals;
+  if !pos <> String.length enc then ok := false;
+  (* Chunk_patch single-reference round trip via Zlib_deflate + Zlib_inflate. *)
+  let ref_s = String.init 8192 (fun i -> Char.chr (i land 255)) in
+  let ops = Buffer.create 32 in
+  Bp32.put_uleb_int ops 4;
+  Bp32.put_uleb_int ops (Bp32.zigzag32 100);
+  Bp32.put_uleb_int ops 4000;
+  Bp32.put_uleb_int ops 3;
+  let patch =
+    Chunk_patch.to_string ~size:4007 ~ops:(Buffer.contents ops)
+      ~literals:"ABCDxyz" ~deflate:Zlib_deflate.raw
+  in
+  let h = Chunk_patch.header patch in
+  let payload = Zlib_inflate.raw ~pos:h.pos ~length:h.payload patch in
+  let out = Chunk_patch.apply h ~references:[ ref_s ] ~payload in
+  if out <> "ABCD" ^ String.sub ref_s 100 4000 ^ "xyz" then ok := false;
+  Printf.printf
+    "%s: codecs (Zlib_deflate/inflate, Rice32, Bp32, Chunk_patch) on %d-bit ints\n"
+    (if !ok then "ok  " else "FAIL")
+    Sys.int_size;
+  if not !ok then exit 1

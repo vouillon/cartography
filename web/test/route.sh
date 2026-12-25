@@ -12,6 +12,8 @@
 #                                 MAP=pack runs on the M6a packs instead of the chunked maps;
 #                                 REGIONS="monaco liechtenstein luxembourg" the regions run
 #                                 (luxembourg only with a luxembourg.routing; a heavy run);
+#                                 TIMINGS=1 measures the routing on thousands of queries, for
+#                                 figures to keep (5 minutes more on Luxembourg), not on 200;
 #                                 CELLS=0 skips the cell packs of M8; BYTES_ONLY=1 only measures
 #                                 the bytes and requests of the cell packs per profile; ROUTING_DATA=DIR also takes
 #                                 NAME.routing from DIR when web/data has none, copied into the
@@ -19,9 +21,11 @@
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-routing-rs/build-wasm.sh > /dev/null   # cargo does nothing when it is up to date
-(cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
-dune build --root . --build-dir "$BUILD" @web/site
+if [ -z "${NO_BUILD:-}" ]; then
+  routing-rs/build-wasm.sh > /dev/null   # cargo does nothing when it is up to date
+  (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
+  dune build --root . --build-dir "$BUILD" @web/site
+fi
 SITE=$BUILD/default/web
 CCH=${CARGO_TARGET_DIR:-routing-rs/target}/release/cch; export CCH
 # Cell packs (M8) of the routing packs, written into the site (they are derived from
@@ -44,7 +48,7 @@ for r in monaco liechtenstein luxembourg; do
     $CCH cells $pack "$SITE/data/$r" $size > /dev/null
   fi
 done
-PORT=${PORT:-8768}
+PORT=${PORT:-$(python3 web/test/free_port.py)}
 python3 web/serve.py "$SITE" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 # The native reference: cch route, run by this relay for route.mjs (node never starts it).
@@ -52,6 +56,9 @@ mkdir -p "$WORK/relay"
 web/test/native_relay.sh "$WORK/relay" "$CCH" &
 RELAY=$!
 sleep 1
+for p in $SERVER; do
+  kill -0 "$p" 2> /dev/null || { echo "route.sh: a server did not start (port $PORT taken?)" >&2; exit 1; }
+done
 python3 - "$WORK" "$PORT" "$SITE" "${OSM_NG_GL:-}" "${SHOTS:-}" "${RANDOM_QUERIES:-10000}" "${MAP:-map}" "${CELLS:-1}" "${REGIONS:-monaco liechtenstein luxembourg}" "${ROUTING_DATA:-}" <<'PY'
 import json, os, sys
 work, port, site, gl, shots, random, map_kind, cells, wanted, extra = sys.argv[1:11]
@@ -110,7 +117,7 @@ for r in regions:
 plan = {'base': f'http://127.0.0.1:{port}/', 'tmp': work, 'relay': f'{work}/relay', 'data': 'web/data',
         'out': 'web/screenshots' if shots else None, 'targets': ['wasm', 'js'],
         'gl': [gl] if gl else ['gpu', 'swiftshader'], 'random': int(random), 'regions': regions, 'timeout_ms': 120000,
-        'map': map_kind, 'bytesOnly': os.environ.get('BYTES_ONLY') == '1'}
+        'timings': os.environ.get('TIMINGS') == '1', 'map': map_kind, 'bytesOnly': os.environ.get('BYTES_ONLY') == '1'}
 json.dump(plan, open(f'{work}/plan.json', 'w'))
 PY
 # The last line says what did not run: a region without its routing pack, or everything

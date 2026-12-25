@@ -1,3 +1,17 @@
+let max_name = 255
+
+(* In the directory of the manifest, whatever a file says: these names are put in URLs. *)
+let is_name s =
+  let n = String.length s in
+  n > 0 && n <= max_name
+  && (not (Char.equal s.[0] '.'))
+  && String.for_all
+       (function
+         | '/' | '\\' | '?' | '#' | '%' | ':' | '\000' .. '\032' | '\127' ->
+             false
+         | _ -> true)
+       s
+
 let of_offset (parts : float array) offset =
   let n = Array.length parts in
   if n = 0 then (0, 0.)
@@ -26,7 +40,9 @@ let part_url base p =
     in
     let path = String.sub base 0 cut in
     let suffix = String.sub base cut (String.length base - cut) in
-    let slash = match String.rindex_opt path '/' with Some i -> i | None -> -1 in
+    let slash =
+      match String.rindex_opt path '/' with Some i -> i | None -> -1
+    in
     let tag = Printf.sprintf ".%03d" p in
     let path' =
       match String.rindex_opt path '.' with
@@ -38,25 +54,30 @@ let part_url base p =
     path' ^ suffix
 
 let check ~total (parts : float array) =
-  let n = Array.length parts in
-  let rec go i prev =
-    if i >= n then Ok ()
-    else
-      let b = parts.(i) in
-      if not (Float.is_finite b && Float.is_integer b) then
-        Error (Printf.sprintf "part %d: non-integer cut point %g" i b)
-      else if b <=. prev then
-        Error (Printf.sprintf "part %d: cut point %.0f not after %.0f" i b prev)
-      else if b >=. total then
-        Error
-          (Printf.sprintf "part %d: cut point %.0f not below total %.0f" i b
-             total)
-      else go (i + 1) b
-  in
-  go 0 0.
+  if not (Float.is_finite total && total >=. 0.) then
+    Error (Printf.sprintf "invalid total %g" total)
+  else
+    let n = Array.length parts in
+    let rec go i prev =
+      if i >= n then Ok ()
+      else
+        let b = parts.(i) in
+        if not (Float.is_finite b && Float.is_integer b) then
+          Error (Printf.sprintf "part %d: non-integer cut point %g" i b)
+        else if b <=. prev then
+          Error
+            (Printf.sprintf "part %d: cut point %.0f not after %.0f" i b prev)
+        else if b >=. total then
+          Error
+            (Printf.sprintf "part %d: cut point %.0f not below total %.0f" i b
+               total)
+        else go (i + 1) b
+    in
+    go 0 0.
 
 let check_span ~total (parts : float array) ~offset ~length =
-  if offset <. 0. || length < 0 then false
+  if not (Float.is_finite total && Float.is_finite offset) then false
+  else if offset <. 0. || length < 0 then false
   else if length = 0 then offset <=. total
   else
     let p, _ = of_offset parts offset in
@@ -85,10 +106,18 @@ let plan_cuts ~max_bytes ~total spans =
   in
   let spans = dedup [] sorted in
   if total <=. max_bytes then (
+    let prev_end = ref 0. in
     List.iter
       (fun (o, len) ->
-        if o <. 0. || len < 0 || o +. float len >. total then
-          invalid_arg "Parts.plan_cuts: span out of bounds")
+        if
+          (not (Float.is_finite o))
+          || o <. 0. || len < 0
+          || o +. float len >. total
+        then invalid_arg "Parts.plan_cuts: span out of bounds";
+        if o <. !prev_end then
+          invalid_arg
+            (Printf.sprintf "Parts.plan_cuts: overlapping span at %.0f" o);
+        prev_end := o +. float len)
       spans;
     [||])
   else
@@ -97,8 +126,11 @@ let plan_cuts ~max_bytes ~total spans =
     let cuts = ref [] in
     List.iter
       (fun (o, len) ->
-        if o <. 0. || len < 0 || o +. float len >. total then
-          invalid_arg "Parts.plan_cuts: span out of bounds";
+        if
+          (not (Float.is_finite o))
+          || o <. 0. || len < 0
+          || o +. float len >. total
+        then invalid_arg "Parts.plan_cuts: span out of bounds";
         if o <. !prev_end then
           invalid_arg
             (Printf.sprintf "Parts.plan_cuts: overlapping span at %.0f" o);
@@ -108,9 +140,7 @@ let plan_cuts ~max_bytes ~total spans =
                max_bytes);
         let end_ = o +. float len in
         if end_ -. !part_start >. max_bytes then begin
-          let cut =
-            if o -. !part_start <=. max_bytes then o else !prev_end
-          in
+          let cut = if o -. !part_start <=. max_bytes then o else !prev_end in
           if cut <=. !part_start || cut -. !part_start >. max_bytes then
             invalid_arg
               (Printf.sprintf
@@ -126,13 +156,12 @@ let plan_cuts ~max_bytes ~total spans =
         end;
         prev_end := end_)
       spans;
-    if total -. !part_start >. max_bytes then begin
-      if !prev_end >. !part_start && total -. !prev_end <=. max_bytes then
+    if total -. !part_start >. max_bytes then
+      begin if !prev_end >. !part_start && total -. !prev_end <=. max_bytes then
         cuts := !prev_end :: !cuts
       else
         invalid_arg
-          (Printf.sprintf
-             "Parts.plan_cuts: trailing %.0f bytes exceed %.0f"
+          (Printf.sprintf "Parts.plan_cuts: trailing %.0f bytes exceed %.0f"
              (total -. !part_start) max_bytes)
-    end;
+      end;
     Array.of_list (List.rev !cuts)

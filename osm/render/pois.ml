@@ -169,7 +169,16 @@ let name_of tags = Label_style.text ~cls:(-1) tags
 
 let nodes (t : Build.tables) =
   let module Pt = F.Points in
-  Q.scan t.points
+  let pts =
+    match Build.point_flags t.points with
+    | Some flags ->
+        fst
+          (Table.with_int8_column t.points ~name:"pt_flg" flags ~decode:Fun.id
+             ~keep:(fun f -> f land Build.point_flag_maybe_poi <> 0)
+             ())
+    | None -> t.points
+  in
+  Q.scan pts
   |> Q.flat_map_batch ~at_most_one:true "poi_node" Row.def
        [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
          let osm_id_v = Slice.Int.of_slice (Batch.column b Pt.osm_id)
@@ -224,7 +233,8 @@ let point_buf_key = Domain.DLS.new_key (fun () -> ([| 0 |], [| 0 |]))
 
 let areas (t : Build.tables) =
   let emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v ~polygons_v
-      ~keys_c ~vals_c ~is_labelled ~lc row out =
+      ~min_lon_v ~min_lat_v ~max_lon_v ~max_lat_v ~keys_c ~vals_c ~is_labelled
+      ~lc row out =
     let tags = Rules.zip (Slice.get keys_c row) (Slice.get vals_c row) in
     let text = name_of tags in
     let named = Option.is_some text in
@@ -234,30 +244,60 @@ let areas (t : Build.tables) =
     let labelled = cat >= 0 && named && is_labelled row in
     if labelled then lc.labelled <- lc.labelled + 1;
     if cat >= 0 && not labelled then
-      match Labels.area_anchor_views lons_v lats_v rings_v polygons_v row with
-      | None -> ()
-      | Some (_, y, area)
+      let bx0 = Slice.Int.get min_lon_v row
+      and by0 = Slice.Int.get min_lat_v row
+      and bx1 = Slice.Int.get max_lon_v row
+      and by1 = Slice.Int.get max_lat_v row in
+      let anchor =
+        if (not named) && cat = parking then begin
+          let min_abs_lat =
+            if by0 <= 0 && by1 >= 0 then 0
+            else max 0 (min (abs by0) (abs by1) - 1)
+          in
+          let c_max =
+            Float.cos (float min_abs_lat *. 1e-7 *. Float.pi /. 180.)
+          in
+          let min_area_m2 =
+            Poi_style.unnamed_parking_m2 *. 0.999999 /. (c_max *. c_max)
+          in
+          let bbox_too_small =
+            by0 > -850_000_000 && by1 < 850_000_000
+            &&
+            let p0 = Slice.Int_list.row_start polygons_v row
+            and p1 = Slice.Int_list.row_end polygons_v row in
+            p1 - p0 >= 2
+            && Slice.Int_list.elem polygons_v (p0 + 1)
+               > Slice.Int_list.elem polygons_v p0
+            &&
+            let max_merc_area =
+              float (bx1 - bx0 + 2)
+              *. Line_merge.unit_m
+              *. (Map_format.Mercator.y_of_lat (float (by1 + 2) *. 1e-7)
+                 -. Map_format.Mercator.y_of_lat (float (by0 - 2) *. 1e-7))
+            in
+            max_merc_area <. min_area_m2
+          in
+          if bbox_too_small then `Too_small
+          else
+            Labels.area_anchor_views_min ~min_area_m2 lons_v lats_v rings_v
+              polygons_v row
+        end
+        else
+          Labels.area_anchor_views_min ~min_area_m2:0. lons_v lats_v rings_v
+            polygons_v row
+      in
+      match anchor with
+      | `Empty -> ()
+      | `Too_small ->
+          let grp = Poi_style.categories.(cat).group in
+          lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
+      | `Anchor (_, y, area)
         when (not named) && cat = parking
              && not (Poi_style.large_parking ~area_m2:area ~lat:y) ->
           let grp = Poi_style.categories.(cat).group in
           lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
-      | Some (x, y, area) ->
-          let la0 = Slice.Int_list.row_start lons_v row
-          and la1 = Slice.Int_list.row_end lons_v row
-          and ta0 = Slice.Int_list.row_start lats_v row in
-          let x0 = ref max_int
-          and y0 = ref max_int
-          and x1 = ref min_int
-          and y1 = ref min_int in
-          for i = 0 to la1 - la0 - 1 do
-            let vx = Slice.Int_list.elem lons_v (la0 + i)
-            and vy = Slice.Int_list.elem lats_v (ta0 + i) in
-            if vx < !x0 then x0 := vx;
-            if vx > !x1 then x1 := vx;
-            if vy < !y0 then y0 := vy;
-            if vy > !y1 then y1 := vy
-          done;
-          let ((bx0, by0, bx1, by1) as box) = (!x0, !y0, !x1, !y1) in
+      | `Anchor (x, y, area) ->
+          let box = (bx0, by0, bx1, by1) in
           let osm_type =
             match Slice.get osm_type_c row with "relation" -> 2 | _ -> 1
           in
@@ -326,6 +366,10 @@ let areas (t : Build.tables) =
              P.lats;
              P.rings;
              P.polygons;
+             P.min_lon;
+             P.min_lat;
+             P.max_lon;
+             P.max_lat;
              P.tag_keys;
              P.tag_values;
            ] (fun b out ->
@@ -337,14 +381,18 @@ let areas (t : Build.tables) =
              and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
              and polygons_v =
                Slice.Int_list.of_slice (Batch.column b P.polygons)
-             in
+             and min_lon_v = Slice.Int.of_slice (Batch.column b P.min_lon)
+             and min_lat_v = Slice.Int.of_slice (Batch.column b P.min_lat)
+             and max_lon_v = Slice.Int.of_slice (Batch.column b P.max_lon)
+             and max_lat_v = Slice.Int.of_slice (Batch.column b P.max_lat) in
              let keys_c = Batch.column b P.tag_keys
              and vals_c = Batch.column b P.tag_values in
              let lc = get_local_counts () in
              let is_labelled row = Slice.get flag_c row <> 0 in
              fun row ->
                emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
-                 ~polygons_v ~keys_c ~vals_c ~is_labelled ~lc row out)
+                 ~polygons_v ~min_lon_v ~min_lat_v ~max_lon_v ~max_lat_v ~keys_c
+                 ~vals_c ~is_labelled ~lc row out)
       |> Q.select row_cols
   | None ->
       Q.scan t.polygons
@@ -356,6 +404,10 @@ let areas (t : Build.tables) =
              P.lats;
              P.rings;
              P.polygons;
+             P.min_lon;
+             P.min_lat;
+             P.max_lon;
+             P.max_lat;
              P.tag_keys;
              P.tag_values;
            ] (fun b out ->
@@ -366,7 +418,10 @@ let areas (t : Build.tables) =
              and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
              and polygons_v =
                Slice.Int_list.of_slice (Batch.column b P.polygons)
-             in
+             and min_lon_v = Slice.Int.of_slice (Batch.column b P.min_lon)
+             and min_lat_v = Slice.Int.of_slice (Batch.column b P.min_lat)
+             and max_lon_v = Slice.Int.of_slice (Batch.column b P.max_lon)
+             and max_lat_v = Slice.Int.of_slice (Batch.column b P.max_lat) in
              let keys_c = Batch.column b P.tag_keys
              and vals_c = Batch.column b P.tag_values in
              let kc = Slice.String_list_codes.of_slice keys_c
@@ -385,7 +440,8 @@ let areas (t : Build.tables) =
              fun row ->
                if maybe row then
                  emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
-                   ~polygons_v ~keys_c ~vals_c ~is_labelled ~lc row out)
+                   ~polygons_v ~min_lon_v ~min_lat_v ~max_lon_v ~max_lat_v
+                   ~keys_c ~vals_c ~is_labelled ~lc row out)
       |> Q.select row_cols
 
 (* ---- Duplicates ---- *)
@@ -527,38 +583,38 @@ let materialize ?(sort = true) db (t : Build.tables) =
     Agg.udf_record "poi_dedup_tile" Kept.def step1_cols (fun g o ->
         let n = Group.length g in
         let col c = Group.column g c in
-        let ints c =
-          let s = col c in
-          Array.init n (Slice.get s)
-        in
-        let is_halo_s = col Row.is_halo in
-        let is_halo = Array.init n (Slice.get is_halo_s) in
-        let cat_val = Slice.get (col Row.cat) 0 in
-        let osm_type = ints Row.osm_type and osm_id = ints Row.osm_id in
-        let lon = ints Row.lon and lat = ints Row.lat in
-        let named = Array.init n (Slice.get (col Row.named)) in
-        let text = Array.init n (Slice.get (col Row.text)) in
-        let area = Array.init n (Slice.get (col Row.area)) in
-        let detail = ints Row.detail in
+        let is_halo_v = Slice.Bool.of_slice (col Row.is_halo) in
+        let cat_val = Slice.Int.get (Slice.Int.of_slice (col Row.cat)) 0 in
+        let osm_type_v = Slice.Int.of_slice (col Row.osm_type)
+        and osm_id_v = Slice.Int.of_slice (col Row.osm_id)
+        and lon_v = Slice.Int.of_slice (col Row.lon)
+        and lat_v = Slice.Int.of_slice (col Row.lat)
+        and named_v = Slice.Bool.of_slice (col Row.named)
+        and text_sc = Slice.String_codes.of_slice (col Row.text)
+        and area_v = Slice.Float.of_slice (col Row.area)
+        and detail_v = Slice.Int.of_slice (col Row.detail) in
+        let empty_text_code = Slice.String_codes.find_code text_sc "" in
         let has_node = ref false and has_area = ref false in
         let n_nodes = ref 0 and n_areas = ref 0 in
         for i = 0 to n - 1 do
-          if osm_type.(i) = 0 then begin
+          if Slice.Int.get osm_type_v i = 0 then begin
             has_node := true;
             incr n_nodes
           end
           else begin
             has_area := true;
-            if not is_halo.(i) then incr n_areas
+            if not (Slice.Bool.get is_halo_v i) then incr n_areas
           end
         done;
-        let dropped = Array.make n false in
+        let dropped =
+          if !has_node && !has_area then Array.make n false else [||]
+        in
         let dropped_nodes = ref 0 in
         if !has_node && !has_area then begin
-          let x0_a = ints Row.x0
-          and y0_a = ints Row.y0
-          and x1_a = ints Row.x1
-          and y1_a = ints Row.y1 in
+          let x0_v = Slice.Int.of_slice (col Row.x0)
+          and y0_v = Slice.Int.of_slice (col Row.y0)
+          and x1_v = Slice.Int.of_slice (col Row.x1)
+          and y1_v = Slice.Int.of_slice (col Row.y1) in
           let cell = 20_000 in
           let key x y =
             (((cat_val * 0x10000) + (x / cell land 0xffff)) * 0x10000)
@@ -567,8 +623,8 @@ let materialize ?(sort = true) db (t : Build.tables) =
           let grid = Int_tbl.create (max 16 (!n_nodes / 2)) in
           let next_node = Array.make n (-1) in
           for i = 0 to n - 1 do
-            if Array.unsafe_get osm_type i = 0 then begin
-              let k = key (Array.unsafe_get lon i) (Array.unsafe_get lat i) in
+            if Slice.Int.get osm_type_v i = 0 then begin
+              let k = key (Slice.Int.get lon_v i) (Slice.Int.get lat_v i) in
               match Int_tbl.find_opt grid k with
               | Some head ->
                   Array.unsafe_set next_node i head;
@@ -577,11 +633,11 @@ let materialize ?(sort = true) db (t : Build.tables) =
             end
           done;
           for a = 0 to n - 1 do
-            if Array.unsafe_get osm_type a <> 0 then begin
-              let bx0 = Array.unsafe_get x0_a a
-              and by0 = Array.unsafe_get y0_a a
-              and bx1 = Array.unsafe_get x1_a a
-              and by1 = Array.unsafe_get y1_a a in
+            if Slice.Int.get osm_type_v a <> 0 then begin
+              let bx0 = Slice.Int.get x0_v a
+              and by0 = Slice.Int.get y0_v a
+              and bx1 = Slice.Int.get x1_v a
+              and by1 = Slice.Int.get y1_v a in
               let my = int_of_float (Float.ceil (lat_units 30.)) in
               let mx =
                 int_of_float (Float.ceil (lon_units 30. ((by0 + by1) / 2)))
@@ -595,6 +651,10 @@ let materialize ?(sort = true) db (t : Build.tables) =
               and cy0 = gy0 / cell
               and cy1 = gy1 / cell in
               if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) <= 4096 then
+                let named_a = Slice.Bool.get named_v a in
+                let text_a =
+                  if named_a then Slice.String_codes.code text_sc a else -1
+                in
                 for cx = cx0 to cx1 do
                   for cy = cy0 to cy1 do
                     match
@@ -607,14 +667,13 @@ let materialize ?(sort = true) db (t : Build.tables) =
                           let i = !j in
                           if
                             (not (Array.unsafe_get dropped i))
-                            && Array.unsafe_get lon i >= gx0
-                            && Array.unsafe_get lon i <= gx1
-                            && Array.unsafe_get lat i >= gy0
-                            && Array.unsafe_get lat i <= gy1
-                            && ((not (Array.unsafe_get named i))
-                               || (not (Array.unsafe_get named a))
-                               || String.equal (Array.unsafe_get text i)
-                                    (Array.unsafe_get text a))
+                            && Slice.Int.get lon_v i >= gx0
+                            && Slice.Int.get lon_v i <= gx1
+                            && Slice.Int.get lat_v i >= gy0
+                            && Slice.Int.get lat_v i <= gy1
+                            && ((not (Slice.Bool.get named_v i))
+                               || (not named_a)
+                               || Slice.String_codes.code text_sc i = text_a)
                           then begin
                             Array.unsafe_set dropped i true;
                             incr dropped_nodes
@@ -628,28 +687,40 @@ let materialize ?(sort = true) db (t : Build.tables) =
         end;
         let pk = Array.make (Array.length parking_sizes) 0 in
         let is_parking = cat_val = parking in
-        let kept_rev = ref [] in
-        let kept_r = ref 0 and kept_nm = ref 0 and kept_ar = ref 0 in
+        let has_dropped = Array.length dropped > 0 in
+        let kept = Array.make n 0 in
+        let klen = ref 0 in
+        let kept_nm = ref 0 and kept_ar = ref 0 in
         for i = 0 to n - 1 do
-          if (not dropped.(i)) && not is_halo.(i) then begin
-            incr kept_r;
-            if not (String.equal text.(i) "") then incr kept_nm;
-            if osm_type.(i) <> 0 then incr kept_ar;
-            if is_parking && (not named.(i)) && osm_type.(i) <> 0 then begin
-              let c = Float.cos (float lat.(i) *. 1e-7 *. Float.pi /. 180.) in
-              let a = area.(i) *. c *. c in
-              Array.iteri
-                (fun k m -> if a >=. m then pk.(k) <- pk.(k) + 1)
-                parking_sizes
-            end;
-            kept_rev := i :: !kept_rev
+          if
+            (not (has_dropped && Array.unsafe_get dropped i))
+            && not (Slice.Bool.get is_halo_v i)
+          then begin
+            let k = !klen in
+            Array.unsafe_set kept k i;
+            klen := k + 1;
+            let tc = Slice.String_codes.code text_sc i in
+            if tc <> empty_text_code then incr kept_nm;
+            let ot = Slice.Int.get osm_type_v i in
+            if ot <> 0 then begin
+              incr kept_ar;
+              if is_parking && not (Slice.Bool.get named_v i) then begin
+                let c =
+                  Float.cos
+                    (float (Slice.Int.get lat_v i) *. 1e-7 *. Float.pi /. 180.)
+                in
+                let a = Slice.Float.get area_v i *. c *. c in
+                Array.iteri
+                  (fun idx m -> if a >=. m then pk.(idx) <- pk.(idx) + 1)
+                  parking_sizes
+              end
+            end
           end
         done;
+        let klen = !klen in
         add_step1_counts ~cat:cat_val ~nodes:!n_nodes ~areas:!n_areas
-          ~dropped:!dropped_nodes ~pk ~kept_r:!kept_r ~kept_nm:!kept_nm
+          ~dropped:!dropped_nodes ~pk ~kept_r:klen ~kept_nm:!kept_nm
           ~kept_ar:!kept_ar;
-        let kept = Array.of_list (List.rev !kept_rev) in
-        let klen = Array.length kept in
         let grp = Poi_style.categories.(cat_val).group in
         let cls_val = Label_style.count + cat_val in
         let mz_val = Poi_style.group_zoom grp in
@@ -657,28 +728,38 @@ let materialize ?(sort = true) db (t : Build.tables) =
         Record.set_int_array o Kept.priority
           (Array.init klen (fun k ->
                let i = Array.unsafe_get kept k in
-               let la = Array.unsafe_get lat i in
-               let c = Float.cos (float la *. 1e-7 *. Float.pi /. 180.) in
+               let a = Slice.Float.get area_v i in
+               let ground_m2 =
+                 if a <=. 0. then 0.
+                 else
+                   let c =
+                     Float.cos
+                       (float (Slice.Int.get lat_v i)
+                       *. 1e-7 *. Float.pi /. 180.)
+                   in
+                   a *. c *. c
+               in
                Poi_style.priority ~cat:cat_val ~group:grp
-                 ~named:(Array.unsafe_get named i)
-                 ~ground_m2:(Array.unsafe_get area i *. c *. c)
-               + Array.unsafe_get detail i));
+                 ~named:(Slice.Bool.get named_v i) ~ground_m2
+               + Slice.Int.get detail_v i));
         Record.set_float_array o Kept.min_zoom (Array.make klen mz_val);
         Record.set o Kept.text
           (List.init klen (fun k ->
-               Array.unsafe_get text (Array.unsafe_get kept k)));
+               let i = Array.unsafe_get kept k in
+               Slice.String_codes.get_string text_sc
+                 (Slice.String_codes.code text_sc i)));
         Record.set_int_array o Kept.osm_type
           (Array.init klen (fun k ->
-               Array.unsafe_get osm_type (Array.unsafe_get kept k)));
+               Slice.Int.get osm_type_v (Array.unsafe_get kept k)));
         Record.set_int_array o Kept.osm_id
           (Array.init klen (fun k ->
-               Array.unsafe_get osm_id (Array.unsafe_get kept k)));
+               Slice.Int.get osm_id_v (Array.unsafe_get kept k)));
         Record.set_int_array o Kept.lon
           (Array.init klen (fun k ->
-               Array.unsafe_get lon (Array.unsafe_get kept k)));
+               Slice.Int.get lon_v (Array.unsafe_get kept k)));
         Record.set_int_array o Kept.lat
           (Array.init klen (fun k ->
-               Array.unsafe_get lat (Array.unsafe_get kept k))))
+               Slice.Int.get lat_v (Array.unsafe_get kept k))))
   in
   let u_lon = col ~ty:Type.int "lon" and u_lat = col ~ty:Type.int "lat" in
   let q =

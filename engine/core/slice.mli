@@ -73,6 +73,16 @@ module Bool : sig
   val get : view -> int -> bool
 end
 
+(** Direct read-only view over a [float] slice, avoiding polymorphic dispatch.
+*)
+module Float : sig
+  type view
+
+  val of_slice : float t -> view
+  val is_null : view -> int -> bool
+  val get : view -> int -> float
+end
+
 (** Direct read-only view over the dictionary codes of a [string] slice. *)
 module String_codes : sig
   type codes

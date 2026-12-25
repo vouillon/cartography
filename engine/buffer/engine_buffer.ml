@@ -133,21 +133,16 @@ external unsafe_realloc : ('a, 'b) t -> int -> ('a, 'b) t
   = "caml_ebuf_unsafe_realloc"
 
 external trim_cache : unit -> unit = "caml_ebuf_trim_cache" [@@noalloc]
-
 external madvise_sequential : (_, _) t -> unit = "caml_ebuf_madvise_sequential"
-[@@noalloc]
 
 external madvise_willneed :
   (_, _) t -> (int[@untagged]) -> (int[@untagged]) -> unit
   = "caml_ebuf_madvise_willneed_byte" "caml_ebuf_madvise_willneed"
-[@@noalloc]
 
 external madvise_dontneed :
   (_, _) t -> (int[@untagged]) -> (int[@untagged]) -> unit
   = "caml_ebuf_madvise_dontneed_byte" "caml_ebuf_madvise_dontneed"
-[@@noalloc]
 
 external fadvise_dontneed_path :
   string -> (int[@untagged]) -> (int[@untagged]) -> unit
   = "caml_ebuf_fadvise_dontneed_path_byte" "caml_ebuf_fadvise_dontneed_path"
-[@@noalloc]

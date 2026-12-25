@@ -375,65 +375,79 @@ let isolate_core ~n ~(ids : Engine_buffer.int64s) ~(prio : Engine_buffer.int64s)
           if fl >=. latest then latest
           else begin
             let radius = iso_scale /. (2. ** fl) in
-            let grid, next, cell =
-              if radius <=. fine_limit then (grid_fine, next_fine, cell_fine)
-              else (grid_coarse, next_coarse, cell_coarse)
-            in
             let r0 = radius *. 1.000001 in
-            let k = ref (int_of_float (Float.ceil (r0 /. cell))) in
             let px = A.unsafe_get px_arr i and py = A.unsafe_get py_arr i in
-            let cx = cell_of cell px and cy = cell_of cell py in
             let z = ref fl in
             let cur_r2 = ref (r0 *. r0) in
-            let scan_cell a b =
-              let head = Flat_grid.find grid (pack a b) in
-              if head >= 0 then begin
-                let j = ref head in
-                while !j >= 0 && !z <. latest do
-                  let jj = !j in
-                  let hu = A.unsafe_get until_arr jj in
-                  if hu >. !z then begin
-                    let dx = A.unsafe_get px_arr jj -. px in
-                    let dy = A.unsafe_get py_arr jj -. py in
-                    let d2 = (dx *. dx) +. (dy *. dy) in
-                    if d2 <=. !cur_r2 && d2 <=. A.unsafe_get vis_r2 jj then begin
-                      let d = Float.hypot dx dy in
-                      let sep =
-                        if d >. 0. then Float.log2 (iso_scale /. d)
-                        else infinity
-                      in
-                      let until = Float.min sep hu in
-                      if Array.unsafe_get zoom jj <. until && until >. !z then begin
-                        z := until;
-                        let r = iso_scale /. (2. ** until) *. 1.000001 in
-                        cur_r2 := r *. r;
-                        let k' = int_of_float (Float.ceil (r /. cell)) in
-                        if k' < !k then k := k'
-                      end
-                    end
-                  end;
-                  j := Int32.to_int (A.unsafe_get next jj)
+            let scan_grid grid next cell max_r =
+              let r_lim = Float.min (Float.sqrt !cur_r2) max_r in
+              if r_lim >. 0. && !z <. latest then begin
+                let k = ref (int_of_float (Float.ceil (r_lim /. cell))) in
+                let cx = cell_of cell px and cy = cell_of cell py in
+                let scan_cell a b =
+                  let head = Flat_grid.find grid (pack a b) in
+                  if head >= 0 then begin
+                    let j = ref head in
+                    while !j >= 0 && !z <. latest do
+                      let jj = !j in
+                      let hu = A.unsafe_get until_arr jj in
+                      if hu >. !z then begin
+                        let dx = A.unsafe_get px_arr jj -. px in
+                        let dy = A.unsafe_get py_arr jj -. py in
+                        let d2 = (dx *. dx) +. (dy *. dy) in
+                        if d2 <=. !cur_r2 && d2 <=. A.unsafe_get vis_r2 jj then begin
+                          let d = Float.hypot dx dy in
+                          let sep =
+                            if d >. 0. then Float.log2 (iso_scale /. d)
+                            else infinity
+                          in
+                          let until = Float.min sep hu in
+                          if Array.unsafe_get zoom jj <. until && until >. !z
+                          then begin
+                            z := until;
+                            let r = iso_scale /. (2. ** until) *. 1.000001 in
+                            cur_r2 := r *. r;
+                            let k' =
+                              int_of_float
+                                (Float.ceil (Float.min r max_r /. cell))
+                            in
+                            if k' < !k then k := k'
+                          end
+                        end
+                      end;
+                      j := Int32.to_int (A.unsafe_get next jj)
+                    done
+                  end
+                in
+                scan_cell cx cy;
+                let ring = ref 1 in
+                while !ring <= !k && !z <. latest do
+                  let r = !ring in
+                  let a = ref (cx - r) and a_end = cx + r in
+                  while !a <= a_end && !z <. latest do
+                    scan_cell !a (cy - r);
+                    if !z <. latest then scan_cell !a (cy + r);
+                    incr a
+                  done;
+                  let b = ref (cy - r + 1) and b_end = cy + r - 1 in
+                  while !b <= b_end && !z <. latest do
+                    scan_cell (cx - r) !b;
+                    if !z <. latest then scan_cell (cx + r) !b;
+                    incr b
+                  done;
+                  incr ring
                 done
               end
             in
-            scan_cell cx cy;
-            let ring = ref 1 in
-            while !ring <= !k && !z <. latest do
-              let r = !ring in
-              let a = ref (cx - r) and a_end = cx + r in
-              while !a <= a_end && !z <. latest do
-                scan_cell !a (cy - r);
-                if !z <. latest then scan_cell !a (cy + r);
-                incr a
-              done;
-              let b = ref (cy - r + 1) and b_end = cy + r - 1 in
-              while !b <= b_end && !z <. latest do
-                scan_cell (cx - r) !b;
-                if !z <. latest then scan_cell (cx + r) !b;
-                incr b
-              done;
-              incr ring
-            done;
+            if radius <=. fine_limit then
+              scan_grid grid_fine next_fine cell_fine r0
+            else begin
+              (* Coarse items (vis_r > fine_limit) live in grid_coarse; fine items
+                 (vis_r <= fine_limit) can only block within fine_limit, so scan
+                 both grid_coarse and the 5x5 fine-grid neighbourhood. *)
+              scan_grid grid_coarse next_coarse cell_coarse r0;
+              scan_grid grid_fine next_fine cell_fine (fine_limit *. 1.000001)
+            end;
             Float.min latest (Float.ceil (!z *. 20.) /. 20.)
           end
         in
@@ -446,17 +460,24 @@ let isolate_core ~n ~(ids : Engine_buffer.int64s) ~(prio : Engine_buffer.int64s)
             Flat_grid.push grid_fine next_fine
               (pack (cell_of cell_fine px) (cell_of cell_fine py))
               i;
-            if idx < !last_coarse then
+            if idx < !last_coarse && vr >. fine_limit *. 1.000001 then
               Flat_grid.push grid_coarse next_coarse
                 (pack (cell_of cell_coarse px) (cell_of cell_coarse py))
                 i
           end;
           if idx = !last_coarse then Flat_grid.destroy grid_coarse
         in
-        (* Once past [!last_coarse], every remaining place only queries [grid_fine] within
-           [fine_limit * 1.000001]. Partition batches into conflict-free spatial cells so
-           non-adjacent places evaluate in parallel while conflicting pairs run sequentially
-           in exact [(priority, -id)] order (bit-exact identical to sequential [isolate]). *)
+        (* Any consecutive run of fine items (radius <= fine_limit) only queries
+           [grid_fine] within [fine_limit * 1.000001], even when a lower-priority
+           coarse class (like landform) sits later in [order]. Partition such runs
+           into conflict-free spatial cells to run in parallel while keeping
+           commits bit-exact identical to sequential [isolate]. *)
+        let is_fine_item idx =
+          let i = Int32.to_int (A.unsafe_get order idx) in
+          let fl = A.unsafe_get floor_arr i in
+          let lt = A.unsafe_get latest_arr i in
+          fl >=. lt || iso_scale /. (2. ** fl) <=. fine_limit
+        in
         let use_par = Engine_pool.Pool.parallel () && n >= 4096 in
         let batch_cap = max 512 (32 * max 1 (Engine_pool.Pool.domains ())) in
         let conflict_cell = fine_limit *. 1.000002 in
@@ -470,8 +491,19 @@ let isolate_core ~n ~(ids : Engine_buffer.int64s) ~(prio : Engine_buffer.int64s)
         let idx = ref 0 in
         while !idx < n do
           let cur = !idx in
-          if use_par && cur > !last_coarse && n - cur >= 256 then begin
-            let bn = min batch_cap (n - cur) in
+          let fine_run =
+            if not (use_par && n - cur >= 256) then 0
+            else if cur > !last_coarse then min batch_cap (n - cur)
+            else
+              let lim = min batch_cap (n - cur) in
+              let k = ref 0 in
+              while !k < lim && is_fine_item (cur + !k) do
+                incr k
+              done;
+              !k
+          in
+          if fine_run >= 256 then begin
+            let bn = fine_run in
             Int_tbl.clear seen_cells;
             let n_indep = ref 0 in
             for k = 0 to bn - 1 do
@@ -597,8 +629,17 @@ end
    emitting all label fields directly without a second scan or join. *)
 let places (t : Build.tables) =
   let module Pt = F.Points in
+  let pts =
+    match Build.point_flags t.points with
+    | Some flags ->
+        fst
+          (Table.with_int8_column t.points ~name:"pt_flg" flags ~decode:Fun.id
+             ~keep:(fun f -> f land Build.point_flag_place <> 0)
+             ())
+    | None -> t.points
+  in
   let rows =
-    Q.scan t.points
+    Q.scan pts
     |> Q.flat_map_batch ~at_most_one:true "place_label" Place_row.def
          [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
            let osm_id_c = Batch.column b Pt.osm_id in
@@ -784,7 +825,7 @@ let places (t : Build.tables) =
 (* The anchor of an area: the pole of inaccessibility of its largest polygon (by the area
    of the outer ring), on projected coordinates; and the area of the whole, square
    Mercator metres. *)
-let area_anchor_n px lats n_verts rings polygons n_polys =
+let area_anchor_n_min ~min_area_m2 px lats n_verts rings polygons n_polys =
   let py = project_y_scratch lats n_verts in
   let ring_area k =
     let a = Array.unsafe_get rings k
@@ -818,32 +859,42 @@ let area_anchor_n px lats n_verts rings polygons n_polys =
       end
     end
   done;
-  if !best < 0 then None
-  else begin
-    let r0 = Array.unsafe_get polygons !best
-    and r1 = Array.unsafe_get polygons (!best + 1) in
-    let v0 = Array.unsafe_get rings r0 and v1 = Array.unsafe_get rings r1 in
-    let x0 = ref max_int
-    and y0 = ref max_int
-    and x1 = ref min_int
-    and y1 = ref min_int in
-    for i = v0 to v1 - 1 do
-      let x = Array.unsafe_get px i and y = Array.unsafe_get py i in
-      if x < !x0 then x0 := x;
-      if x > !x1 then x1 := x;
-      if y < !y0 then y0 := y;
-      if y > !y1 then y1 := y
-    done;
-    (* A precision of 1/200 of the polygon's size: the label is a few pixels wide at
-       any zoom it is drawn at, and big rings cost less. *)
-    let precision =
-      Float.max 1. (float (max (!x1 - !x0) (!y1 - !y0)) /. 200.)
-    in
-    let l =
-      Spatial_geom.Polylabel.polygon_tagged ~precision px py rings ~r0 ~r1
-    in
-    Some (l.x, unproj_y l.y, !total *. unit_m *. unit_m)
-  end
+  if !best < 0 then `Empty
+  else
+    let area = !total *. unit_m *. unit_m in
+    if min_area_m2 >. 0. && area <. min_area_m2 then `Too_small
+    else begin
+      let r0 = Array.unsafe_get polygons !best
+      and r1 = Array.unsafe_get polygons (!best + 1) in
+      let v0 = Array.unsafe_get rings r0 and v1 = Array.unsafe_get rings r1 in
+      let x0 = ref max_int
+      and y0 = ref max_int
+      and x1 = ref min_int
+      and y1 = ref min_int in
+      for i = v0 to v1 - 1 do
+        let x = Array.unsafe_get px i and y = Array.unsafe_get py i in
+        if x < !x0 then x0 := x;
+        if x > !x1 then x1 := x;
+        if y < !y0 then y0 := y;
+        if y > !y1 then y1 := y
+      done;
+      (* A precision of 1/200 of the polygon's size: the label is a few pixels wide at
+         any zoom it is drawn at, and big rings cost less. *)
+      let precision =
+        Float.max 1. (float (max (!x1 - !x0) (!y1 - !y0)) /. 200.)
+      in
+      let l =
+        Spatial_geom.Polylabel.polygon_tagged ~precision px py rings ~r0 ~r1
+      in
+      `Anchor (l.x, unproj_y l.y, area)
+    end
+
+let area_anchor_n px lats n_verts rings polygons n_polys =
+  match
+    area_anchor_n_min ~min_area_m2:0. px lats n_verts rings polygons n_polys
+  with
+  | `Anchor r -> Some r
+  | `Empty | `Too_small -> None
 
 let area_anchor px lats rings polygons =
   area_anchor_n px lats (Array.length lats) rings polygons
@@ -858,11 +909,11 @@ let copy_int_list_into (v : Slice.Int_list.view) row dst =
   done;
   (buf, n)
 
-let area_anchor_views lons_v lats_v rings_v polys_v row =
+let area_anchor_views_min ~min_area_m2 lons_v lats_v rings_v polys_v row =
   let np_raw =
     Slice.Int_list.row_end polys_v row - Slice.Int_list.row_start polys_v row
   in
-  if np_raw < 2 then None
+  if np_raw < 2 then `Empty
   else begin
     let sc = Domain.DLS.get area_scratch_key in
     let px, nv = copy_int_list_into lons_v row sc.px in
@@ -873,8 +924,15 @@ let area_anchor_views lons_v lats_v rings_v polys_v row =
     if nr <= 65_536 && rings != sc.rings then sc.rings <- rings;
     let polys, np = copy_int_list_into polys_v row sc.polys in
     if np <= 65_536 && polys != sc.polys then sc.polys <- polys;
-    area_anchor_n px lats nv rings polys (np - 1)
+    area_anchor_n_min ~min_area_m2 px lats nv rings polys (np - 1)
   end
+
+let area_anchor_views lons_v lats_v rings_v polys_v row =
+  match
+    area_anchor_views_min ~min_area_m2:0. lons_v lats_v rings_v polys_v row
+  with
+  | `Anchor r -> Some r
+  | `Empty | `Too_small -> None
 
 let area_label_of_style =
   Array.init Style.count (fun c ->
@@ -926,9 +984,14 @@ let areas (t : Build.tables) =
              P.tag_keys;
              P.tag_values;
            ] (fun b out ->
-             let cls_c = Batch.column b area_cls in
-             let osm_type_c = Batch.column b P.osm_type in
-             let osm_id_c = Batch.column b P.osm_id in
+             let cls_v = Slice.Int.of_slice (Batch.column b area_cls) in
+             let osm_type_sc =
+               Slice.String_codes.of_slice (Batch.column b P.osm_type)
+             in
+             let rel_code =
+               Slice.String_codes.find_code osm_type_sc "relation"
+             in
+             let osm_id_v = Slice.Int.of_slice (Batch.column b P.osm_id) in
              let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
              and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
              and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
@@ -944,7 +1007,7 @@ let areas (t : Build.tables) =
                Label_style.compile_text ~lang:None ~keys:kc ~values:vc
              in
              fun row ->
-               let cls = Slice.get cls_c row in
+               let cls = Slice.Int.get cls_v row in
                match text_of ~cls row with
                | None -> ()
                | Some _ when is_poi_area ~maybe_poi ~keys_c ~vals_c ~cls row ->
@@ -956,15 +1019,18 @@ let areas (t : Build.tables) =
                    | None -> ()
                    | Some (x, y, area_m2) ->
                        let osm_type =
-                         match Slice.get osm_type_c row with
-                         | "relation" -> 2
-                         | _ -> 1
+                         if
+                           rel_code >= 0
+                           && Slice.String_codes.code osm_type_sc row = rel_code
+                         then 2
+                         else 1
                        in
                        emit_point out ~cls
                          ~priority:(Label_style.size_priority ~cls area_m2)
                          ~min_zoom:(Label_style.area_min_zoom ~cls ~area_m2)
                          ~max_zoom:infinity ~text ~osm_type
-                         ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y))
+                         ~osm_id:(Slice.Int.get osm_id_v row)
+                         ~lon:x ~lat:y))
       |> finish
   | None ->
       Q.scan t.polygons
@@ -1134,32 +1200,36 @@ let label_ways (t : Build.tables) =
              Record.set_bool o Way.complete (Slice.Bool.get complete_v row);
              Rows.commit out
            in
-           let emit_signs out row =
+           let emit_signs out row signs =
              let osm_id = Slice.Int.get osm_id_v row in
-             match signs_of osm_id with
-             | [] -> ()
-             | signs ->
-                 List.iter
-                   (fun (offset, cls, cycle, max_rank) ->
-                     let l =
-                       List.filter
-                         (fun (s : Build.route_sign) ->
-                           Bool.equal s.cycle cycle && s.rank <= max_rank)
-                         signs
-                       |> List.map (fun (s : Build.route_sign) ->
-                           ( s.sign,
-                             {
-                               Route_sign.network = Route_sign.of_rank s.rank;
-                               name = s.name;
-                             } ))
-                     in
-                     if not (List.is_empty l) then
-                       emit_way out row ~osm_id:(osm_id + offset) ~cls
-                         ~text:(Route_sign.label l))
-                   sign_classes
+             List.iter
+               (fun (offset, cls, cycle, max_rank) ->
+                 let l =
+                   List.filter
+                     (fun (s : Build.route_sign) ->
+                       Bool.equal s.cycle cycle && s.rank <= max_rank)
+                     signs
+                   |> List.map (fun (s : Build.route_sign) ->
+                       ( s.sign,
+                         {
+                           Route_sign.network = Route_sign.of_rank s.rank;
+                           name = s.name;
+                         } ))
+                 in
+                 if not (List.is_empty l) then
+                   emit_way out row ~osm_id:(osm_id + offset) ~cls
+                     ~text:(Route_sign.label l))
+               sign_classes
            in
            fun row ->
-             emit_signs out row;
+             let sc = ref (-2) in
+             let get_sc () =
+               if !sc = -2 then sc := classify row;
+               !sc
+             in
+             (match signs_of (Slice.Int.get osm_id_v row) with
+             | [] -> ()
+             | signs -> if get_sc () >= 0 then emit_signs out row signs);
              if k_name >= 0 || k_ref >= 0 then begin
                let k0 = Slice.String_list_codes.row_start kc row
                and k1 = Slice.String_list_codes.row_end kc row in
@@ -1170,7 +1240,7 @@ let label_ways (t : Build.tables) =
                  else if c = k_ref && k_ref >= 0 then has_ref := true
                done;
                if !has_name || !has_ref then begin
-                 let sc = classify row in
+                 let sc = get_sc () in
                  let oid = Slice.Int.get osm_id_v row in
                  let shield = if !has_ref then shield_of sc row else None in
                  (match shield with
@@ -1264,23 +1334,23 @@ let chains ways places =
     Agg.udf_record "label_concat" Concat.def
       [ L.seq; L.reversed; Way.lons; Way.lats ] (fun g o ->
         let ng = Group.length g in
-        let revs = Group.column g L.reversed in
+        let revs = Slice.Bool.of_slice (Group.column g L.reversed) in
         let lons = Group.column g Way.lons and lats = Group.column g Way.lats in
-        if ng = 1 && not (Slice.get revs 0) then begin
+        if ng = 1 && not (Slice.Bool.get revs 0) then begin
           Record.copy_from o Concat.lons lons 0;
           Record.copy_from o Concat.lats lats 0
         end
         else begin
-          let seqs = Group.column g L.seq in
+          let seqs = Slice.Int.of_slice (Group.column g L.seq) in
           let order = Array.init ng Fun.id in
           if ng = 2 then
-            begin if Slice.get seqs 0 > Slice.get seqs 1 then begin
+            begin if Slice.Int.get seqs 0 > Slice.Int.get seqs 1 then begin
               Array.unsafe_set order 0 1;
               Array.unsafe_set order 1 0
             end
             end
           else if ng > 2 then begin
-            let keys = Array.init ng (fun i -> Slice.get seqs i) in
+            let keys = Array.init ng (fun i -> Slice.Int.get seqs i) in
             Int_sort.sort_by_key order keys ng
           end;
           let lv = Slice.Int_list.of_slice lons in
@@ -1302,7 +1372,7 @@ let chains ways places =
           let pos = ref 0 in
           for k = 0 to ng - 1 do
             let idx = Array.unsafe_get order k in
-            let rev = Slice.get revs idx in
+            let rev = Slice.Bool.get revs idx in
             let a = Slice.Int_list.row_start lv idx
             and b = Slice.Int_list.row_end lv idx in
             let la = Slice.Int_list.row_start tv idx in
@@ -1532,8 +1602,17 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
   let hn_c = Label_style.classes.(housenumber_cls) in
   let mj_c = Label_style.classes.(motorway_junction_cls) in
   let module Pt = F.Points in
+  let pts =
+    match Build.point_flags t.points with
+    | Some flags ->
+        fst
+          (Table.with_int8_column t.points ~name:"pt_flg" flags ~decode:Fun.id
+             ~keep:(fun f -> f land Build.point_flag_fixed <> 0)
+             ())
+    | None -> t.points
+  in
   let nodes =
-    Q.scan t.points
+    Q.scan pts
     |> Q.flat_map_batch ~at_most_one:true "fixed_pt_label" Label.def
          [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
            let osm_id_v = Slice.Int.of_slice (Batch.column b Pt.osm_id)
@@ -1600,8 +1679,13 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
              P.tag_keys;
              P.tag_values;
            ] (fun b out ->
-             let osm_type_c = Batch.column b P.osm_type
-             and osm_id_c = Batch.column b P.osm_id in
+             let osm_type_sc =
+               Slice.String_codes.of_slice (Batch.column b P.osm_type)
+             in
+             let rel_code =
+               Slice.String_codes.find_code osm_type_sc "relation"
+             in
+             let osm_id_v = Slice.Int.of_slice (Batch.column b P.osm_id) in
              let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
              and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
              and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
@@ -1648,14 +1732,18 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
                        | None -> ()
                        | Some (x, y, _) ->
                            let osm_type =
-                             match Slice.get osm_type_c row with
-                             | "relation" -> 2
-                             | _ -> 1
+                             if
+                               rel_code >= 0
+                               && Slice.String_codes.code osm_type_sc row
+                                  = rel_code
+                             then 2
+                             else 1
                            in
                            emit_point out ~cls:housenumber_cls
                              ~priority:hn_c.base ~min_zoom:hn_c.min_zoom
                              ~max_zoom:hn_c.max_zoom ~text ~osm_type
-                             ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y))
+                             ~osm_id:(Slice.Int.get osm_id_v row)
+                             ~lon:x ~lat:y))
       |> finish
     in
     match Build.cached_polygon_flags t.polygons with
@@ -1865,7 +1953,7 @@ let materialize_split ?(keep_cache = false) ~coarse_max_zoom db
           let n = Batch.length b in
           if n > 0 then begin
             let cls_v = Slice.Int.of_slice (Batch.column b Label.cls) in
-            let mz_c = Batch.column b Label.min_zoom in
+            let mz_v = Slice.Float.of_slice (Batch.column b Label.min_zoom) in
             let ac = ensure idx_c n
             and am = ensure idx_m n
             and ah = ensure idx_h n in
@@ -1884,7 +1972,7 @@ let materialize_split ?(keep_cache = false) ~coarse_max_zoom db
               else begin
                 Array.unsafe_set am !nm i;
                 incr nm;
-                if Slice.get mz_c i <. coarse_max_zoom then begin
+                if Slice.Float.get mz_v i <. coarse_max_zoom then begin
                   Array.unsafe_set ac !nc i;
                   incr nc
                 end

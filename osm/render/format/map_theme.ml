@@ -461,6 +461,16 @@ let warm_casing name (c : colour) =
   else c
 
 let apply_layers theme classes layers =
+  let part =
+    Array.map
+      (fun c ->
+        Option.is_some (Building_height.part_extent ~cls:c ~bucket:0)
+        || String.equal c Building_height.hidden_part)
+      classes
+  in
+  let glass = Array.map Building_height.is_glass classes in
+  let metal = Array.map Building_height.metal classes in
+  let classes = Array.map Building_height.flat_class classes in
   theme_layers theme classes layers
   |> Array.map (fun (l : Map_manifest.layer) ->
       let name =
@@ -471,8 +481,16 @@ let apply_layers theme classes layers =
         { l with paint = { l.paint with colour = f l.paint.colour } }
       in
       match (name, l.pass) with
+      | "building", Fill when glass.(l.cls) ->
+          recolour (fun _ -> hex (if theme == Dark then 0x2f4355 else 0xc3d6e0))
+      | "building", Fill when Option.is_some metal.(l.cls) ->
+          recolour (fun _ ->
+              hex
+                (match metal.(l.cls) with
+                | Some Gold -> if theme == Dark then 0x8c7233 else 0xe6c46a
+                | _ -> if theme == Dark then 0x40655a else 0xa9d0c0))
       | ("building" | "building_major" | "building_light"), Fill
-        when Option.is_none l.paint.pattern ->
+        when Option.is_none l.paint.pattern && not part.(l.cls) ->
           recolour (roof theme l.bucket)
       | _, Casing when theme != Dark -> recolour (warm_casing name)
       | _ -> l)
@@ -560,8 +578,10 @@ let layer_colour theme cls (l : Map_manifest.layer) ~zoom =
       {
         c with
         a =
-          c.a
-          *. (1. +. (Float.min 1. (zoom -. 13.) *. ((1. /. local_alpha) -. 1.)));
+          Float.min 1.
+            (c.a
+            *. (1.
+               +. (Float.min 1. (zoom -. 13.) *. ((1. /. local_alpha) -. 1.))));
       }
   | Outdoor when zoom >=. 16. -> (
       match (cls, l.pass) with

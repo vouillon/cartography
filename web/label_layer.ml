@@ -299,6 +299,12 @@ type t = {
   mutable ref_y : float;
   mutable n_indices : int;
   mutable n_vertices : int;
+  mutable vbuf_cap : int;
+  mutable ibuf_cap : int;
+  mutable static_nv : int;
+  mutable static_ni : int;
+  mutable line_entries : (item * Text_atlas.entry) list;
+  mutable can_reuse_static : bool;
   mutable n_candidates : int;
   mutable n_poi_candidates : int;
   mutable eligible_pending : (job * int) option;
@@ -549,6 +555,12 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     ref_y = 0.;
     n_indices = 0;
     n_vertices = 0;
+    vbuf_cap = 0;
+    ibuf_cap = 0;
+    static_nv = 0;
+    static_ni = 0;
+    line_entries = [];
+    can_reuse_static = false;
     n_candidates = 0;
     n_poi_candidates = 0;
     eligible_pending = None;
@@ -1899,15 +1911,29 @@ let set_contours t cam ~step candidates =
 
 (* ---- Layout ---- *)
 
-let grow t ~vertices ~indices =
-  if Bigarray.Array1.dim t.verts < floats * vertices then
-    t.verts <-
+let grow ?(preserve_v = 0) ?(preserve_i = 0) t ~vertices ~indices =
+  if Bigarray.Array1.dim t.verts < floats * vertices then begin
+    let next =
       Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout
-        (floats * max vertices (2 * Bigarray.Array1.dim t.verts / floats));
-  if Bigarray.Array1.dim t.idx < indices then
-    t.idx <-
+        (floats * max vertices (2 * Bigarray.Array1.dim t.verts / floats))
+    in
+    if preserve_v > 0 then
+      Bigarray.Array1.blit
+        (Bigarray.Array1.sub t.verts 0 (floats * preserve_v))
+        (Bigarray.Array1.sub next 0 (floats * preserve_v));
+    t.verts <- next
+  end;
+  if Bigarray.Array1.dim t.idx < indices then begin
+    let next =
       Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout
         (max indices (2 * Bigarray.Array1.dim t.idx))
+    in
+    if preserve_i > 0 then
+      Bigarray.Array1.blit
+        (Bigarray.Array1.sub t.idx 0 preserve_i)
+        (Bigarray.Array1.sub next 0 preserve_i);
+    t.idx <- next
+  end
 
 (* ---- Zooming out below the step shown (December 17, 2026) ---- *)
 
@@ -2071,10 +2097,151 @@ let declutter t (cam : Camera.t) ~below entries =
       t.items
   end
 
+let same_gaps a b =
+  let rec go l1 l2 =
+    match (l1, l2) with
+    | [], [] -> true
+    | (c1, w1) :: t1, (c2, w2) :: t2 -> c1 == c2 && Float.equal w1 w2 && go t1 t2
+    | _ -> false
+  in
+  go a b
+
+let upload_buffers t ~v_from ~nv ~i_from ~ni =
+  if ni > 0 then begin
+    let gl = t.gl in
+    gl##bindVertexArray t.vao;
+    gl##bindBuffer gl##._ARRAY_BUFFER_ t.vbuf;
+    let vf = floats * nv in
+    if vf > t.vbuf_cap then begin
+      let cap = max vf (t.vbuf_cap + (t.vbuf_cap / 2) + (floats * 256)) in
+      grow ~preserve_v:nv t ~vertices:(cap / floats) ~indices:0;
+      let fv =
+        Gl.typed_array Typed_array.Float32
+          (Bigarray.Array1.sub t.verts 0 cap)
+      in
+      gl##bufferData gl##._ARRAY_BUFFER_ fv gl##._DYNAMIC_DRAW_;
+      t.vbuf_cap <- cap
+    end
+    else if nv > v_from then begin
+      let fv =
+        Gl.typed_array Typed_array.Float32
+          (Bigarray.Array1.sub t.verts (floats * v_from)
+             (floats * (nv - v_from)))
+      in
+      gl##bufferSubData gl##._ARRAY_BUFFER_ (4 * floats * v_from) fv
+    end;
+    if ni > t.ibuf_cap then begin
+      let cap = max ni (t.ibuf_cap + (t.ibuf_cap / 2) + 512) in
+      grow ~preserve_i:ni t ~vertices:0 ~indices:cap;
+      let iv =
+        Gl.typed_array Typed_array.Int32_signed
+          (Bigarray.Array1.sub t.idx 0 cap)
+      in
+      gl##bufferData gl##._ELEMENT_ARRAY_BUFFER_ iv gl##._DYNAMIC_DRAW_;
+      t.ibuf_cap <- cap
+    end
+    else if ni > i_from then begin
+      let iv =
+        Gl.typed_array Typed_array.Int32_signed
+          (Bigarray.Array1.sub t.idx i_from (ni - i_from))
+      in
+      gl##bufferSubData gl##._ELEMENT_ARRAY_BUFFER_ (4 * i_from) iv
+    end;
+    gl##bindVertexArray_ Js.null
+  end
+
+let layout_lines_only t (cam : Camera.t) t0 =
+  let ppu = Camera.pixels_per_unit cam in
+  let ribbons =
+    List.filter_map
+      (fun (it, e) ->
+        let c = it.c in
+        let strips =
+          P.ribbon ~rotation:(cam.cos, cam.sin) ~ppu c it.p
+            ~step:(Float.max 3. (c.height /. 2.5))
+        in
+        if Array.length strips = 0 then None else Some (it, e, strips))
+      t.line_entries
+  in
+  let extra_v =
+    List.fold_left (fun n (_, _, s) -> n + (2 * Array.length s)) 0 ribbons
+  in
+  let extra_i =
+    List.fold_left
+      (fun n (_, _, s) -> n + (6 * (Array.length s - 1)))
+      0 ribbons
+  in
+  grow ~preserve_v:t.static_nv ~preserve_i:t.static_ni t
+    ~vertices:(t.static_nv + extra_v) ~indices:(t.static_ni + extra_i);
+  let v = t.verts and ix = t.idx in
+  let nv = ref t.static_nv and ni = ref t.static_ni in
+  let vert ~ax ~ay ~ox ~oy ~u ~w ~cls ~t0 ~dir ~snap =
+    let o = floats * !nv in
+    v.{o} <- ax -. t.ref_x;
+    v.{o + 1} <- ay -. t.ref_y;
+    v.{o + 2} <- ox;
+    v.{o + 3} <- oy;
+    v.{o + 4} <- u;
+    v.{o + 5} <- w;
+    v.{o + 6} <- float cls;
+    v.{o + 7} <- t0;
+    v.{o + 8} <- dir;
+    v.{o + 9} <- snap;
+    incr nv
+  in
+  let quad a b c d =
+    let i = !ni in
+    let a = Int32.of_int a and c = Int32.of_int c in
+    ix.{i} <- a;
+    ix.{i + 1} <- Int32.of_int b;
+    ix.{i + 2} <- c;
+    ix.{i + 3} <- a;
+    ix.{i + 4} <- c;
+    ix.{i + 5} <- Int32.of_int d;
+    ni := i + 6
+  in
+  List.iter
+    (fun (it, (e : Text_atlas.entry), strips) ->
+      let c = it.c in
+      let cls = c.cls in
+      let t0, dir =
+        if Float.is_nan it.hid then (it.t0, it.dir) else (it.hid, -1.)
+      in
+      let x0 = float e.x and y0 = float e.y in
+      let y1 = float (e.y + e.h) in
+      let hh = float e.h /. 2. in
+      Array.iteri
+        (fun k (s : P.strip) ->
+          let u = x0 +. (s.u *. float e.w) in
+          vert ~ax:s.px ~ay:s.py ~ox:(-.s.nx *. hh) ~oy:(-.s.ny *. hh) ~u ~w:y0
+            ~cls ~t0 ~dir ~snap:0.;
+          vert ~ax:s.px ~ay:s.py ~ox:(s.nx *. hh) ~oy:(s.ny *. hh) ~u ~w:y1 ~cls
+            ~t0 ~dir ~snap:0.;
+          if k > 0 then
+            let b = !nv - 4 in
+            quad b (b + 2) (b + 3) (b + 1))
+        strips)
+    ribbons;
+  upload_buffers t ~v_from:t.static_nv ~nv:!nv ~i_from:t.static_ni ~ni:!ni;
+  t.n_indices <- !ni;
+  t.n_vertices <- !nv;
+  t.layout_zoom <- cam.zoom;
+  t.layouts <- t.layouts + 1;
+  t.layout_ms <- now () -. t0;
+  t.f_layout <- t.layout_ms
+
 let layout t (cam : Camera.t) =
   let t0 = now () in
-  (* Keep fade timestamps small enough for float32 in long-lived sessions (rebase hourly). *)
   let elapsed = t0 -. t.base in
+  let below = is_below t cam || is_turned t cam in
+  if
+    (not t.dirty)
+    && t.can_reuse_static && t.hidden = 0 && (not below)
+    && cam.bearing =. t.layout_bearing
+    && elapsed <=. 3_600_000.
+  then layout_lines_only t cam t0
+  else begin
+  (* Keep fade timestamps small enough for float32 in long-lived sessions (rebase hourly). *)
   if elapsed >. 3_600_000. then begin
     t.base <- t0;
     List.iter
@@ -2091,7 +2258,6 @@ let layout t (cam : Camera.t) =
       t.step
   end;
   let time = t0 -. t.base in
-  let below = is_below t cam || is_turned t cam in
   let ppu = Camera.pixels_per_unit cam and dpr = cam.dpr in
   t.ref_x <- cam.cx;
   t.ref_y <- cam.cy;
@@ -2147,6 +2313,9 @@ let layout t (cam : Camera.t) =
       (fun (it, _, _, _) ->
         if it.dir >. 0. && Float.is_nan it.hid then Some it else None)
       entries;
+  let static_entries, dynamic_entries =
+    List.partition (fun (_, _, _, s) -> Array.length s = 0) entries
+  in
   let quads (_, text, icon, s) =
     if Array.length s > 0 then 0
     else
@@ -2178,10 +2347,12 @@ let layout t (cam : Camera.t) =
           (Text_atlas.get t.atlas ~cls (string_of_int a.metres)))
       t.contours
   in
-  t.gaps <-
+  let next_gaps =
     List.map
       (fun (a, (e : Text_atlas.entry)) -> (a, float e.w /. (2. *. dpr)))
-      numbers;
+      numbers
+  in
+  if not (same_gaps t.gaps next_gaps) then t.gaps <- next_gaps;
   let number_count = List.length numbers in
   grow t
     ~vertices:(vertices + (4 * number_count))
@@ -2236,15 +2407,14 @@ let layout t (cam : Camera.t) =
       corner 0 e.h;
       quad b (b + 1) (b + 2) (b + 3))
     numbers;
+  (* Static quads first: zoom-only frames keep [0 .. static_nv) intact on the GPU. *)
   List.iter
-    (fun (it, text, icon, strips) ->
+    (fun (it, text, icon, _) ->
       let c = it.c in
       let cls = c.cls in
       let t0, dir =
         if Float.is_nan it.hid then (it.t0, it.dir) else (it.hid, -1.)
       in
-      (* A quad of an image, its top left corner at the offset (device pixels) from the
-         anchor. *)
       let image ?(snap = 1.) (e : Text_atlas.entry) ~ox ~oy =
         let x0 = float e.x
         and y0 = float e.y
@@ -2264,54 +2434,53 @@ let layout t (cam : Camera.t) =
       let centred ?(snap = 1.) (e : Text_atlas.entry) =
         image ~snap e ~ox:(float (-(e.w / 2))) ~oy:(float (-(e.h / 2)))
       in
-      if Array.length strips = 0 then
-        begin match (icon, text) with
-        | Some ie, _ ->
-            (* The icon centred on the anchor, the text centred below it. *)
-            centred ie;
-            Option.iter
-              (fun (e : Text_atlas.entry) ->
-                image e
-                  ~ox:(float (-(e.w / 2)))
-                  ~oy:(Float.round (((c.icon /. 2.) +. P.icon_gap) *. dpr)))
-              text
-        | None, Some e -> centred ~snap:(if c.shield then 2. else 1.) e
-        | None, None -> ()
-        end
-      else begin
-        let e = Option.get text in
-        let x0 = float e.x and y0 = float e.y in
-        let y1 = float (e.y + e.h) in
-        let hh = float e.h /. 2. in
-        ignore dpr;
-        Array.iteri
-          (fun k (s : P.strip) ->
-            let u = x0 +. (s.u *. float e.w) in
-            vert ~ax:s.px ~ay:s.py ~ox:(-.s.nx *. hh) ~oy:(-.s.ny *. hh) ~u
-              ~w:y0 ~cls ~t0 ~dir ~snap:0.;
-            vert ~ax:s.px ~ay:s.py ~ox:(s.nx *. hh) ~oy:(s.ny *. hh) ~u ~w:y1
-              ~cls ~t0 ~dir ~snap:0.;
-            if k > 0 then
-              let b = !nv - 4 in
-              quad b (b + 2) (b + 3) (b + 1))
-          strips
-      end)
-    entries;
-  if !ni > 0 then begin
-    let gl = t.gl in
-    gl##bindVertexArray t.vao;
-    gl##bindBuffer gl##._ARRAY_BUFFER_ t.vbuf;
-    let fv =
-      Gl.typed_array Typed_array.Float32
-        (Bigarray.Array1.sub v 0 (floats * !nv))
-    in
-    gl##bufferData gl##._ARRAY_BUFFER_ fv gl##._DYNAMIC_DRAW_;
-    let iv =
-      Gl.typed_array Typed_array.Int32_signed (Bigarray.Array1.sub ix 0 !ni)
-    in
-    gl##bufferData gl##._ELEMENT_ARRAY_BUFFER_ iv gl##._DYNAMIC_DRAW_;
-    gl##bindVertexArray_ Js.null
-  end;
+      match (icon, text) with
+      | Some ie, _ ->
+          (* The icon centred on the anchor, the text centred below it. *)
+          centred ie;
+          Option.iter
+            (fun (e : Text_atlas.entry) ->
+              image e
+                ~ox:(float (-(e.w / 2)))
+                ~oy:(Float.round (((c.icon /. 2.) +. P.icon_gap) *. dpr)))
+            text
+      | None, Some e -> centred ~snap:(if c.shield then 2. else 1.) e
+      | None, None -> ())
+    static_entries;
+  t.static_nv <- !nv;
+  t.static_ni <- !ni;
+  t.line_entries <-
+    List.filter_map
+      (fun (it, text, _, _) ->
+        if it.c.line && not it.c.shield then
+          Option.map (fun e -> (it, e)) text
+        else None)
+      entries;
+  t.can_reuse_static <- (not below) && t.hidden = 0;
+  List.iter
+    (fun (it, text, _, strips) ->
+      let c = it.c in
+      let cls = c.cls in
+      let t0, dir =
+        if Float.is_nan it.hid then (it.t0, it.dir) else (it.hid, -1.)
+      in
+      let e : Text_atlas.entry = Option.get text in
+      let x0 = float e.x and y0 = float e.y in
+      let y1 = float (e.y + e.h) in
+      let hh = float e.h /. 2. in
+      Array.iteri
+        (fun k (s : P.strip) ->
+          let u = x0 +. (s.u *. float e.w) in
+          vert ~ax:s.px ~ay:s.py ~ox:(-.s.nx *. hh) ~oy:(-.s.ny *. hh) ~u ~w:y0
+            ~cls ~t0 ~dir ~snap:0.;
+          vert ~ax:s.px ~ay:s.py ~ox:(s.nx *. hh) ~oy:(s.ny *. hh) ~u ~w:y1 ~cls
+            ~t0 ~dir ~snap:0.;
+          if k > 0 then
+            let b = !nv - 4 in
+            quad b (b + 2) (b + 3) (b + 1))
+        strips)
+    dynamic_entries;
+  upload_buffers t ~v_from:0 ~nv:!nv ~i_from:0 ~ni:!ni;
   t.n_indices <- !ni;
   t.n_vertices <- !nv;
   t.layout_zoom <- cam.zoom;
@@ -2320,6 +2489,7 @@ let layout t (cam : Camera.t) =
   t.layouts <- t.layouts + 1;
   t.layout_ms <- now () -. t0;
   t.f_layout <- t.layout_ms
+  end
 
 (* Zoom-only frames only need [layout] when line ribbons must be re-tessellated
    or decluttering may hide/unhide labels; point labels and contour numbers

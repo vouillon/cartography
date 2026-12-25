@@ -15,18 +15,14 @@ let print old_file new_file (r : Patch.result) =
     r.patches_file
     (if r.parts = 1 then "" else Printf.sprintf " in %d parts" r.parts)
     r.index_file r.index_bytes;
-  if r.aside_parts > 0 then
-    Printf.printf "patches aside: %s%s\n" r.aside_file
-      (if r.aside_parts = 1 then ""
-       else Printf.sprintf " in %d parts" r.aside_parts);
-  Printf.printf "%-12s %8s %12s %12s %7s %8s %12s   %s\n" "changed" "patches"
-    "whole" "patches" "" "aside" "" "without a patch";
+  Printf.printf "%-12s %8s %12s %12s %7s   %s\n" "changed" "patches" "whole"
+    "patches" "" "without a patch";
   List.iter
     (fun (name, (c : Patch.counts)) ->
-      Printf.printf "%-12s %8d %12d %12d %6.2f%% %8d %12d   %d, %d bytes\n" name
+      Printf.printf "%-12s %8d %12d %12d %6.2f%%   %d, %d bytes\n" name
         c.patches c.whole_bytes c.patch_bytes
         (100. *. float c.patch_bytes /. float (max 1 c.whole_bytes))
-        c.aside c.aside_bytes c.left c.left_bytes)
+        c.left c.left_bytes)
     (r.counts @ [ ("all", Patch.total r) ]);
   List.iter (fun (why, n) -> Printf.printf "  %s: %d\n" why n) r.reasons;
   Printf.printf "%s: %d step%s\n" r.chain_file r.steps
@@ -81,8 +77,14 @@ let run ~dir ~chain old_file new_file k =
     (* Its patches are published; its name may be another one. *)
     Printf.printf "%s and %s are the same: no patches\n" old_file new_file;
     if not (List.is_empty steps) then
-      Out_channel.with_open_bin (k.chain_file map ~dir) (fun oc ->
-          Out_channel.output_string oc (Chain.to_string steps))
+      let file = k.chain_file map ~dir in
+      let tmp = file ^ ".tmp" in
+      Fun.protect
+        ~finally:(fun () -> if Sys.file_exists tmp then Sys.remove tmp)
+        (fun () ->
+          Out_channel.with_open_bin tmp (fun oc ->
+              Out_channel.output_string oc (Chain.to_string steps));
+          Sys.rename tmp file)
   end
   else print old_file new_file (k.write ~steps ~old map)
 
@@ -174,16 +176,15 @@ let cmd =
          "Write the patches that take a client from the version of a chunked \
           map published before, or of its routing cell pack, to the next one, \
           fetched instead of the chunks that changed when a downloaded region \
-          is updated: NAME.OLD.patches, NAME.OLD.aside.patches (for the edges \
-          of regions) and their index NAME.OLD.patchidx, NAME being that of \
-          the new map's data and OLD the identity of the old manifest (for \
-          routing, whose files keep their name, NAME.NEW.OLD.patches, NEW \
-          being the identity of the new manifest). Clients of older versions \
-          apply the patches of each release in turn: NAME.NEW.patchchain lists \
-          them, made from that of the old version. So only the last version \
-          published is to be kept, and the files of patches stay on the \
-          server. Each patch is checked by applying it. A chunk whose patch is \
-          not at least a quarter smaller has none.")
+          is updated: NAME.OLD.patches and their index NAME.OLD.patchidx, NAME \
+          being that of the new map's data and OLD the identity of the old \
+          manifest (for routing, whose files may keep their name, \
+          NAME.NEW.OLD.patches, NEW being the identity of the new manifest). \
+          Clients of older versions apply the patches of each release in turn: \
+          NAME.NEW.patchchain lists them, made from that of the old version. \
+          So only the last version published is to be kept, and the files of \
+          patches stay on the server. Each patch is checked by applying it. A \
+          chunk whose patch is not at least a quarter smaller has none.")
     Term.(
       const map_patch $ old_file $ new_file $ out $ chain $ max_mb $ max_bytes
       $ domains)

@@ -61,16 +61,20 @@
 //      hatch's normal, its period (the median spacing of its rising edges: within 10% of dpr * spacing_px *
 //      2^(zoom - round zoom)); then a page panned by pan_px CSS pixels east must show the
 //      same coverage shifted by pan_px * dpr device pixels (mean difference under 0.04):
-//      anchored on the ground, not on the screen.
+//      anchored on the ground, not on the screen. Without the paper grain (grain=0), which
+//      pattern=0 takes off too: it would count as coverage.
 //  { "kind": "offsets", "map": ..., "lines": [{ "name": ..., "view": [lon, lat], "angle": deg, "sides": ["left", "right"],
 //    "ref": { "metres": m, "min_px": a, "max_px": b } }], "colour": [r, g, b], "ref_k": 0.5, "px": -0.75,
-//    "zooms": [...], "dprs": [...], "reach_px": 20, "tolerance_px": 0.5 }
+//    "zooms": [...], "dprs": [...], "reach_px": 20, "tolerance_px": 0.5, "centre_px": 0.5 }
 //      Strokes beside their line (Map_pack.offset: cycle lanes): at each view, the centre
 //      a point of a straight way going angle degrees from east (counter-clockwise), the
 //      pixels of the lane's colour across it, on each side, from the centre up to reach_px
 //      CSS pixels: on each side in sides, their weighted centre within tolerance_px device
 //      pixels of dpr * (ref_k * w + px), w the road's width (the line's ref, its metres at
 //      the zoom, clamped); on a side not in sides, none (a lane on the wrong side fails).
+//      With lanes on both sides, that is half the distance between them, and their middle
+//      within centre_px CSS pixels of the view: the road moves a little (0.33 px at zoom
+//      18) from one build of the map to another.
 //  { "kind": "order", "map": ..., "view": [lon, lat, zoom], "size": [w, h], "params": ["", "chunkbudget=1"],
 //    "max_early": 2, "min_labels": 8, "max_early_fresh": 2 }
 //      The map of the view before its labels (chunk_loader.mli, "Fetching"), with the
@@ -96,6 +100,7 @@
 // colours that both renderers must show there (e.g. sea and land).
 // Prints a report; exit 1 on failure, 2 without a browser.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { loadavg as osLoad } from 'node:os';
 import { join } from 'node:path';
@@ -103,7 +108,8 @@ import { Cdp, evaluate, openPage, sleep, start, stop } from './cdp.mjs';
 
 const plan = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const failures = [];
-const report = [];
+const lines = new AsyncLocalStorage(); // the lines of the suite that runs
+const report = { push: (l) => lines.getStore().push(l) };
 const fail = (msg) => { failures.push(msg); report.push(`  FAIL ${msg}`); };
 const note = (msg) => report.push(`  ${msg}`);
 const loadavg = () => osLoad().map((l) => l.toFixed(1)).join(' ');
@@ -166,8 +172,9 @@ async function equivalence(cdp, su) {
     const e1 = await errorsOf(cdp, p1);
     await p1.detach();
     // dash=0, pattern=0, offset=0: the M6a renderer has no dashes (nor ornaments), nor
-    // area patterns, nor strokes beside their line.
-    const p2 = await open(cdp, plan.base, `map=${su.map}&routing=0&layering=0&labels=0&dash=0&pattern=0&offset=0&${view}`);
+    // area patterns, nor strokes beside their line; nor (shadows=0, tall=0, shore=0,
+    // grain=0) the shadows and heights of buildings, the shade of shores, the paper.
+    const p2 = await open(cdp, plan.base, `map=${su.map}&routing=0&layering=0&labels=0&dash=0&pattern=0&offset=0&shadows=0&tall=0&shore=0&grain=0&${view}`);
     const settled = await evaluate(cdp, p2.sessionId, '__map.settled(60000)');
     await evaluate(cdp, p2.sessionId, '__map.pixelStats() && 0');
     const st = await evaluate(cdp, p2.sessionId, '__map.stats()');
@@ -411,7 +418,7 @@ async function patterns(cdp, su) {
       const W = 400, H = 300, win = 100;
       let lat, fill = null;
       const grab = async (params, clon) => {
-        const page = await openPage(cdp, `${plan.base}?map=${su.map}&routing=0&labels=0&hud=0&${params}&view=${clon},${lat},${zoom}`,
+        const page = await openPage(cdp, `${plan.base}?map=${su.map}&routing=0&labels=0&hud=0&grain=0&${params}&view=${clon},${lat},${zoom}`,
           { width: W, height: H, dpr, timeout_ms: 120000 });
         if (page.state !== 'ready') { fail(`patterns z ${zoom} dpr ${dpr} ${params}: page not ready: ${page.state}`); return null; }
         const s = page.sessionId;
@@ -546,10 +553,12 @@ async function offsets(cdp, su) {
         const width = Math.min(ln.ref.max_px, Math.max(ln.ref.min_px, ln.ref.metres * ppm));
         const expected = dpr * (su.ref_k * width + su.px);
         note(`${what} at ${lon}, ${lat}: road ${width.toFixed(2)} px; left ${left.at.toFixed(2)} (${left.w.toFixed(2)} px of lane), right ${right.at.toFixed(2)} (${right.w.toFixed(2)}), device px from the centre; expected ${expected.toFixed(2)} on ${ln.sides.join(' and ')}`);
+        const off = ln.sides.length === 2 ? (right.at - left.at) / 2 : 0;
+        if (Math.abs(off) > su.centre_px * dpr) fail(`offsets ${what}: the lanes' middle ${off.toFixed(2)} device px off the view's centre (at most ${su.centre_px * dpr})`);
         for (const [name, v] of [['left', left], ['right', right]]) {
           if (ln.sides.includes(name)) {
             if (!(v.w >= 0.5 * dpr)) fail(`offsets ${what}: no lane on the ${name} (${v.w.toFixed(2)} px)`);
-            else if (!(Math.abs(v.at - expected) <= su.tolerance_px)) fail(`offsets ${what}: the ${name} lane at ${v.at.toFixed(2)} device px, expected ${expected.toFixed(2)}`);
+            else if (!(Math.abs(v.at + (name === 'left' ? off : -off) - expected) <= su.tolerance_px)) fail(`offsets ${what}: the ${name} lane at ${v.at.toFixed(2)} device px (the middle at ${off.toFixed(2)}), expected ${expected.toFixed(2)}`);
           } else if (!(v.w < 0.1)) fail(`offsets ${what}: a lane on the ${name} (${v.w.toFixed(2)} px), expected none`);
         }
       }
@@ -697,25 +706,33 @@ for (const gl of plan.gl) {
 }
 if (!browser) { console.log(`SKIP: no headless browser with WebGL2: ${JSON.stringify(tried)}`); process.exit(2); }
 const results = {};
+const run = (cdp, su) => ({ equivalence, path, compare: compareAny, tiers, dashes, patterns, offsets, order, fallback })[su.kind](cdp, su);
+// Two browsers at the same time (CHUNKS_BROWSERS=1: one), each suite in one of them with
+// lines of its own in the report; then, alone, those that measure frames.
+const reports = plan.suites.map(() => []);
+const others = [];
 try {
   const version = await browser.cdp.send('Browser.getVersion');
   console.log(`browser: ${version.product}, GL: ${browser.gl}, renderer: ${browser.renderer}`);
-  for (const su of plan.suites) {
-    if (su.kind === 'equivalence') await equivalence(browser.cdp, su);
-    else if (su.kind === 'path') await path(browser.cdp, su);
-    else if (su.kind === 'views') results[su.name || su.map + (su.params ? ':' + su.params : '')] = await views(browser.cdp, su);
-    else if (su.kind === 'compare') await compareAny(browser.cdp, su);
-    else if (su.kind === 'tiers') await tiers(browser.cdp, su);
-    else if (su.kind === 'dashes') await dashes(browser.cdp, su);
-    else if (su.kind === 'patterns') await patterns(browser.cdp, su);
-    else if (su.kind === 'offsets') await offsets(browser.cdp, su);
-    else if (su.kind === 'order') await order(browser.cdp, su);
-    else if (su.kind === 'fallback') await fallback(browser.cdp, su);
+  const cdps = [browser.cdp];
+  for (let i = 1; i < (plan.browsers || 1); i++) {
+    const b = await start(plan, tried, browser.gl, { wait: false });
+    if (!b) break;
+    others.push(b);
+    const cdp = new Cdp(b.ws);
+    await cdp.open();
+    cdps.push(cdp);
   }
+  const queue = plan.suites.map((su, i) => [su, i]).filter(([su]) => su.kind !== 'views');
+  await Promise.all(cdps.map(async (cdp) => {
+    for (let next; (next = queue.shift()); ) await lines.run(reports[next[1]], () => run(cdp, next[0]));
+  }));
+  for (const [i, su] of plan.suites.entries())
+    if (su.kind === 'views') results[su.name || su.map + (su.params ? ':' + su.params : '')] = await lines.run(reports[i], () => views(browser.cdp, su));
 } finally {
-  await stop(browser);
+  for (const b of [browser, ...others]) await stop(b);
 }
-console.log(report.join('\n'));
+console.log(reports.flat().join('\n'));
 if (plan.results) writeFileSync(plan.results, JSON.stringify({ renderer: browser.renderer, results }, null, 2));
 console.log(failures.length ? `FAILED: ${failures.length} problems` : 'ok');
 process.exit(failures.length ? 1 : 0);

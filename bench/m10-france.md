@@ -11872,6 +11872,41 @@ up, two thirds of them with a patch from three references and one aside, 42 MB i
 client reads a head of 1.9 kB (208 to 246 kB before), then the pages of the directory that it
 needs, of 65,536 items each, and the blocks. In wasm, 0.4 ms, 0.05 ms and 0.09 ms each.
 
+## Patches between versions of the France map (December 24, 2026)
+
+`osmq map-patch --domains 4` (442058a) on four successive builds of the France map
+(20261222c, 20261223, 20261223b, 20261223c: 3.2 GB each) of the
+**same OSM extract**: they differ by the renderer, not by the data. So this says what France
+costs, not how large the patches of an ordinary release are.
+
+| step | changed chunks | patches | patches aside | index | wall / CPU | max RSS |
+|---|---|---|---|---|---|---|
+| 22c → 23 (labels) | 2,508 MB | 6.1 MB (0.24%) | 12.4 MB | 0.32 MB | 194 / 761 s | 0.61 GB |
+| 23 → 23b (trees; cuts move) | 2,451 MB | 112.4 MB (4.6%) | 573.1 MB, 2 files | 0.56 MB | 667 / 1,855 s | 0.59 GB |
+| 23b → 23c | 1,918 MB | 398.8 MB (21%) | 0 | 0.25 MB | 611 / 1,697 s | 0.65 GB |
+
+Published in turn by `deploy_map.py`, then cleaned by `clean_map.py`, on a bucket in memory
+(lengths and ETags only): 41 to 48 s of hashing and compression a version; the two oldest
+versions listed and removed, the patches kept.
+
+**In the browser** (`offline.sh`, check h with `OFFLINE_PAIR` and `OFFLINE_PAIR_PATCHES`; headless
+Chrome, server on the same machine): the region of a view, downloaded from 22c, updated to 23c
+through the three steps. Offline, the three views have the pixels of 23c.
+
+| region (view) | whole chunks | patches | without those aside | time, whole / patches |
+|---|---|---|---|---|
+| 2.35,48.85,9 (188 MB, about Île-de-France) | 189.2 MB | 44.3 MB | 45.1 MB | 3.0 / 49.1 s |
+| 2.35,48.85,10.5 (91 MB) | 91.5 MB | 23.6 MB | 24.2 MB | 3.4 / 73.2 s (three runs at once) |
+
+The worker's heap stays under 84 MB. By the first line, patches are the faster below some 25
+Mbit/s, on this laptop. The patches aside save 1.7 and 2.8% of the update, for five times the size of
+the others in the step where the cuts move.
+
+Not measured: the routing (one France pack only), an update of the OSM data, a phone.
+
+The patches aside were removed after these measurements: a chunk whose patch needs an old one
+that the client lacks is fetched whole.
+
 ## Realistic times: speeds and delays (December 24, 2026)
 
 The weights of the routing were length / speed, with the speed limit for cars. They now
@@ -12213,10 +12248,10 @@ reused (`--previous`): all the cells are kept. Patches with their index:
 | a third one | 12, 4 | 3.1 kB | 3.2 kB |
 | Paris | 16, 5 | 4.0 kB | 4.1 kB |
 
-From format 7 to 8, the same roads (`osmq map-patch`), 39 chunks of 793 change in Luxembourg, and
+From format 7 to 9, the same roads (`osmq map-patch`), 39 chunks of 793 change in Luxembourg, and
 their patches take 212 kB instead of 954; in Paris, 39 of 834, 132 kB instead of 927; in
 Liechtenstein, 7 of 87, 18 kB instead of 85. The page updated a region of all of Luxembourg
-stored with cells of version 7 to version 8 (`OFFLINE_PAIR_ROUTING`, older weights too: 0.97 MB of patches
+stored with cells of version 7 to version 9 (`OFFLINE_PAIR_ROUTING`, older weights too: 0.97 MB of patches
 instead of 4.91 MB), and gave the native routes offline.
 
 ## Alternative routes (December 25, 2026)

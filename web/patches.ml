@@ -12,7 +12,6 @@ type items = int -> (string * int) option
 type step = {
   index_url : string;
   patches_url : string;  (** Of the first part. *)
-  aside_url : string;
   start : string;  (** The first bytes of the index. *)
   set : Set.t;
   (* What was read of the rest of the index; [None]: it could not be. *)
@@ -34,14 +33,20 @@ type t = {
 let inj = Js.Unsafe.inject
 let str s = inj (Js.string s)
 
+let now () : float =
+  Js.float_of_number
+    (Js.Unsafe.meth_call Js.Unsafe.global##.performance "now" [||])
+
 let warn fmt =
   Printf.ksprintf
     (fun s -> Console.console##warn (Js.string ("patches: " ^ s)))
     fmt
 
-(* An index is read in one request when it is small (Luxembourg: 5 kB), else its head, then
-   the pages of its directory and the blocks needed. *)
-let small_index = 32768
+(* An index is read in one request when it is small, else its head plus up to 64 kB
+   (covering the directory for country-scale maps in the same RTT), then any missing
+   pages of its directory and the blocks needed. *)
+let small_index = 131072
+let head_prefetch = 65536
 
 (* Steps followed at most. Each adds a request or two after those of the step after it, and
    the time to apply its patches: beyond, the whole chunks come sooner. *)
@@ -104,7 +109,8 @@ let open_step ~dir (s : Patch_chain.step) =
   let named f = url (f ~data:s.data ~old_identity:s.old_identity) in
   let index_url = named Set.index_name in
   let length =
-    if s.index_length <= small_index then s.index_length else s.start_length
+    if s.index_length <= small_index then s.index_length
+    else min s.index_length (max s.start_length (min head_prefetch !max_range))
   in
   fetch_range index_url ~first:0 ~length
   |> Promise.map (function
@@ -120,7 +126,6 @@ let open_step ~dir (s : Patch_chain.step) =
           {
             index_url;
             patches_url = named Set.patches_name;
-            aside_url = named Set.aside_name;
             start;
             set;
             pages = Int_tbl.create 4;
@@ -136,45 +141,48 @@ let open_step ~dir (s : Patch_chain.step) =
 let find_steps store ~dir ~data ~old_identity ~identity ~first_page ~items ~old
     =
   let newest = of_hex identity in
-  fetch_fresh
-    (Store.absolute
-       (Filename.concat dir (Patch_chain.name ~data ~identity:newest)))
-  |> Promise.then_ (fun file ->
-      let path =
-        match file with
-        | None -> None
-        | Some s -> (
-            match
-              Patch_chain.path (Patch_chain.read s) ~held:old_identity ~newest
-            with
-            | path -> path
-            | exception Container.Format_error e ->
-                warn "%s" e;
-                None)
-      in
-      match path with
-      | None | Some [] -> Promise.resolve None
-      | Some path when List.compare_length_with path max_steps > 0 ->
-          Promise.resolve None
-      | Some path ->
-          (* All of them are needed, whatever the chunks. *)
-          Promise.all (List.map (open_step ~dir) path)
-          |> Promise.map (fun steps ->
-              match (all_some steps, old ()) with
-              | None, _ -> None
-              | Some steps, (old_items, load_old) ->
-                  Some
-                    {
-                      store;
-                      steps = Array.of_list steps;
-                      first_page;
-                      items;
-                      old_items;
-                      load_old;
-                    }
+  if String.length old_identity <> 16 || String.length newest <> 16 then
+    Promise.resolve None
+  else
+    fetch_fresh
+      (Store.absolute
+         (Filename.concat dir (Patch_chain.name ~data ~identity:newest)))
+    |> Promise.then_ (fun file ->
+        let path =
+          match file with
+          | None -> None
+          | Some s -> (
+              match
+                Patch_chain.path (Patch_chain.read s) ~held:old_identity ~newest
+              with
+              | path -> path
               | exception Container.Format_error e ->
                   warn "%s" e;
-                  None))
+                  None)
+        in
+        match path with
+        | None | Some [] -> Promise.resolve None
+        | Some path when List.compare_length_with path max_steps > 0 ->
+            Promise.resolve None
+        | Some path ->
+            (* All of them are needed, whatever the chunks. *)
+            Promise.all (List.map (open_step ~dir) path)
+            |> Promise.map (fun steps ->
+                match (all_some steps, old ()) with
+                | None, _ -> None
+                | Some steps, (old_items, load_old) ->
+                    Some
+                      {
+                        store;
+                        steps = Array.of_list steps;
+                        first_page;
+                        items;
+                        old_items;
+                        load_old;
+                      }
+                | exception Container.Format_error e ->
+                    warn "%s" e;
+                    None))
 
 (* A page of a manifest held, from the store only. *)
 let load_page store ~key ~length load =
@@ -374,27 +382,74 @@ type job = { key : string; kind : Chunk_unpack.kind; node : Patch_plan.node }
 type window = {
   w : Patch_plan.window;
   jobs : job array;
-  of_plan : int;  (** The nodes are numbered within a plan. *)
+  of_plan : int;  (** The nodes are numbered within a lane. *)
   url : Patch_plan.file -> string;
   old : int -> (string * Chunk_unpack.kind * int) option;
 }
 
-type plan = { windows : window list; plans : int }
+(* Independent lanes of windows: each lane can run on its own worker in parallel. *)
+type plan = { lanes : window list list; plans : int }
 
-let nothing = { windows = []; plans = 0 }
+let nothing = { lanes = []; plans = 0 }
 
 let both a b =
   {
-    windows =
-      a.windows
-      @ List.map (fun w -> { w with of_plan = w.of_plan + a.plans }) b.windows;
+    lanes =
+      a.lanes
+      @ List.map
+          (List.map (fun w -> { w with of_plan = w.of_plan + a.plans }))
+          b.lanes;
     plans = a.plans + b.plans;
   }
 
-let is_empty p = List.is_empty p.windows
-let jobs p = List.concat_map (fun w -> Array.to_list w.jobs) p.windows
+let all_windows p = List.concat p.lanes
+let is_empty p = List.for_all List.is_empty p.lanes
+let jobs p = List.concat_map (fun w -> Array.to_list w.jobs) (all_windows p)
 let keys p = List.map (fun j -> j.key) (jobs p)
-let bytes p = Patch_plan.bytes (List.map (fun w -> w.w) p.windows)
+
+let references p =
+  let seen = String_tbl.create 64 in
+  List.iter
+    (fun w ->
+      List.iter
+        (fun (n : Patch_plan.node) ->
+          List.iter
+            (function
+              | Patch_plan.Made _ -> ()
+              | Held r -> (
+                  match w.old r with
+                  | Some (key, _, _) -> String_tbl.replace seen key ()
+                  | None -> ()))
+            n.sources)
+        w.w.nodes)
+    (all_windows p);
+  String_tbl.fold (fun k () l -> k :: l) seen []
+
+let bytes p = Patch_plan.bytes (List.map (fun w -> w.w) (all_windows p))
+
+let max_workers () =
+  let cores =
+    match
+      Js.Optdef.to_option
+        (Js.Unsafe.get
+           Js.Unsafe.global##.navigator
+           (Js.string "hardwareConcurrency"))
+    with
+    | Some n -> int_of_float (Js.float_of_number n)
+    | None -> 2
+  in
+  max 1 (min 3 (cores / 2))
+
+(* Splits [l] into [k] contiguous non-empty slices. *)
+let split_into k l =
+  let a = Array.of_list l in
+  let n = Array.length a in
+  let k = min k n in
+  if k <= 1 then if n = 0 then [] else [ l ]
+  else
+    List.init k (fun i ->
+        let first = i * n / k and stop = (i + 1) * n / k in
+        List.init (stop - first) (fun j -> a.(first + j)))
 
 let plan t ~chunks ~pages =
   let last = Array.length t.steps - 1 in
@@ -433,29 +488,40 @@ let plan t ~chunks ~pages =
           | _ -> None
         in
         let url (f : Patch_plan.file) =
-          let s = t.steps.(f.of_step) in
-          Parts.part_url (if f.aside then s.aside_url else s.patches_url) f.part
+          Parts.part_url t.steps.(f.of_step).patches_url f.part
         in
-        let windows =
+        let chosen =
           Patch_plan.finish p
             ~held:(fun r -> Option.is_some (old r))
             ~whole:(fun item ->
               let _, _, length = Int_tbl.find wanted item in
               length)
-          |> Patch_plan.windows ~max_length:!max_range ~max_gap
-          |> List.map (fun (w : Patch_plan.window) ->
-              let jobs =
-                List.map
-                  (fun (item, node) ->
-                    let key, kind, _ = Int_tbl.find wanted item in
-                    { key; kind; node })
-                  w.items
-              in
-              { w; jobs = Array.of_list jobs; of_plan = 0; url; old })
         in
-        { windows; plans = 1 })
+        let slices =
+          let w = max_workers () in
+          if List.compare_length_with chosen 96 >= 0 && w > 1 then
+            split_into w chosen
+          else if List.is_empty chosen then []
+          else [ chosen ]
+        in
+        let lanes =
+          List.mapi
+            (fun lane_id slice ->
+              Patch_plan.windows ~max_length:!max_range ~max_gap slice
+              |> List.map (fun (w : Patch_plan.window) ->
+                  let jobs =
+                    List.map
+                      (fun (item, node) ->
+                        let key, kind, _ = Int_tbl.find wanted item in
+                        { key; kind; node })
+                      w.items
+                  in
+                  { w; jobs = Array.of_list jobs; of_plan = lane_id; url; old }))
+            slices
+        in
+        { lanes; plans = List.length lanes })
 
-(* ---- The worker ---- *)
+(* ---- The workers ---- *)
 
 let script () =
   match Sys.backend_type with
@@ -469,6 +535,11 @@ type running = { result : result Promise.t; abort : unit -> unit }
    taken for dead. *)
 let patience = 60_000.
 
+(* Warm workers kept alive briefly across make_pages -> download so Wasm is not
+   recompiled twice per update. *)
+let idle_ms = 30_000.
+let max_pool = 3
+
 let field (o : Js.Unsafe.any) name : Js.Unsafe.any =
   Js.Unsafe.get o (Js.string name)
 
@@ -477,8 +548,76 @@ let present (x : Js.Unsafe.any) = not (Js.Unsafe.equals x Js.null)
 let to_int (o : Js.Unsafe.any) =
   int_of_float (Js.float_of_number (Js.Unsafe.coerce o))
 
+let to_string (o : Js.Unsafe.any) = Js.to_string (Js.Unsafe.coerce o)
+
+let elements (o : Js.Unsafe.any) =
+  Array.to_list
+    (Js.to_array (Js.Unsafe.coerce o : Js.Unsafe.any Js.js_array Js.t))
+
 let array f l = inj (Js.array (Array.of_list (List.map f l)))
 let obj l = inj (Js.Unsafe.obj (Array.of_list l))
+
+let send w ?(transfer = [||]) fields =
+  ignore
+    (Js.Unsafe.meth_call w "postMessage"
+       [| obj fields; inj (Js.array transfer) |]
+      : Js.Unsafe.any)
+
+let destroy_worker w =
+  Js.Unsafe.set w (Js.string "onmessage") Js.null;
+  Js.Unsafe.set w (Js.string "onerror") Js.null;
+  ignore (Js.Unsafe.meth_call w "terminate" [||] : Js.Unsafe.any)
+
+type pooled = {
+  pw : Js.Unsafe.any;
+  p_store : Store.t;
+  mutable idle_timer : Dom_html.timeout_id option;
+}
+
+let worker_pool : pooled list ref = ref []
+
+let cancel_idle p =
+  Option.iter (fun id -> Dom_html.window##clearTimeout id) p.idle_timer;
+  p.idle_timer <- None
+
+(* Clean split: returns (worker, init_port_opt); None when reused warm. *)
+let acquire store =
+  let rec take acc = function
+    | [] -> None
+    | p :: rest when p.p_store == store ->
+        worker_pool := List.rev_append acc rest;
+        cancel_idle p;
+        send p.pw [ ("op", str "reset") ];
+        Some p.pw
+    | p :: rest -> take (p :: acc) rest
+  in
+  match take [] !worker_pool with
+  | Some w -> Ok (w, None)
+  | None -> (
+      match Store.port store with
+      | None -> Error "no store"
+      | Some port -> (
+          match
+            Js.Unsafe.new_obj Js.Unsafe.global##._Worker [| str (script ()) |]
+          with
+          | exception _ -> Error "no worker"
+          | w -> Ok (w, Some port)))
+
+let release store w =
+  Js.Unsafe.set w (Js.string "onmessage") Js.null;
+  Js.Unsafe.set w (Js.string "onerror") Js.null;
+  if List.length !worker_pool >= max_pool then destroy_worker w
+  else begin
+    let entry = { pw = w; p_store = store; idle_timer = None } in
+    entry.idle_timer <-
+      Some
+        (Dom_html.window##setTimeout
+           (Js.wrap_callback (fun () ->
+                worker_pool := List.filter (fun p -> p != entry) !worker_pool;
+                destroy_worker w))
+           (Js.float idle_ms));
+    worker_pool := entry :: !worker_pool
+  end
 
 (* What the worker is told of a window. *)
 let message w =
@@ -530,108 +669,329 @@ let message w =
     ("forget", array number w.w.forget);
   ]
 
+let prefetch_message w =
+  [
+    ("op", str "prefetch");
+    ( "fetch",
+      array
+        (fun ((file, r) : _ * Patch_plan.node Chunk_policy.range) ->
+          obj
+            [
+              ("url", str (w.url file));
+              ("first", inj (int_of_float r.first));
+              ("last", inj (int_of_float r.last));
+            ])
+        w.w.requests );
+  ]
+
+let window_urls w =
+  let seen = String_tbl.create 4 in
+  List.iter
+    (fun (file, _) -> String_tbl.replace seen (w.url file) ())
+    w.w.requests;
+  String_tbl.fold (fun u () l -> u :: l) seen []
+
+type url_status = Asked of int | There | Gone
+
+type slot = {
+  sid : int;
+  worker : Js.Unsafe.any;
+  init_port : Js.Unsafe.any option;
+  mutable ready : bool;
+  mutable timer : Dom_html.timeout_id option;
+  mutable lane : window list;
+  mutable active : window option;
+  mutable active_done : int;
+  mutable prefetched_next : bool;
+  mutable dead : bool;
+}
+
 let run store plan ~progress =
   let result, resolve, _ = Promise.with_resolvers () in
   let received = ref 0. and made = ref [] and over = ref false in
-  let worker = ref None and timer = ref None in
-  let calm () =
-    Option.iter (fun id -> Dom_html.window##clearTimeout id) !timer;
-    timer := None
+  let done_bytes = ref 0. and last_progress = ref 0. in
+  let url_state : url_status String_tbl.t = String_tbl.create 8 in
+  let queue : window list list ref =
+    ref (List.filter (fun l -> not (List.is_empty l)) plan.lanes)
   in
-  let finish ?lost () =
+  let slots : slot list ref = ref [] in
+  let window_bytes w = Patch_plan.bytes [ w.w ] in
+  let calm s =
+    Option.iter (fun id -> Dom_html.window##clearTimeout id) s.timer;
+    s.timer <- None
+  in
+  let report_progress ~force =
+    let t = now () in
+    if force || t -. !last_progress >=. 50. then begin
+      last_progress := t;
+      let partial =
+        List.fold_left
+          (fun acc s ->
+            match s.active with
+            | Some w when Array.length w.jobs > 0 ->
+                acc
+                +. window_bytes w *. float s.active_done
+                   /. float (Array.length w.jobs)
+            | _ -> acc)
+          !done_bytes !slots
+      in
+      progress partial
+    end
+  in
+  let finish ?lost ~reuse () =
     if not !over then begin
       over := true;
-      calm ();
-      Option.iter
-        (fun w ->
-          ignore (Js.Unsafe.meth_call w "terminate" [||] : Js.Unsafe.any))
-        !worker;
+      List.iter
+        (fun s ->
+          calm s;
+          if reuse && (not s.dead) && s.ready then release store s.worker
+          else destroy_worker s.worker)
+        !slots;
+      slots := [];
       resolve { received = !received; made = !made; lost }
     end
   in
-  let give_up msg =
-    if not !over then begin
+  let all_done () =
+    List.is_empty !queue
+    && List.for_all
+         (fun s -> s.dead || (Option.is_none s.active && List.is_empty s.lane))
+         !slots
+  in
+  let try_prefetch s =
+    if (not s.prefetched_next) && Option.is_some s.active then
+      match s.lane with
+      | next_w :: _ ->
+          let urls = window_urls next_w in
+          if
+            List.for_all
+              (fun u ->
+                match String_tbl.find_opt url_state u with
+                | Some There -> true
+                | _ -> false)
+              urls
+          then begin
+            s.prefetched_next <- true;
+            send s.worker (prefetch_message next_w)
+          end
+      | [] -> ()
+  in
+  let dispatch s =
+    if (not !over) && (not s.dead) && s.ready && Option.is_none s.active then (
+      (if List.is_empty s.lane then
+         match !queue with
+         | next_lane :: rest ->
+             queue := rest;
+             s.lane <- next_lane
+         | [] -> ());
+      match s.lane with
+      | [] ->
+          if all_done () then begin
+            report_progress ~force:true;
+            finish ~reuse:true ()
+          end
+      | w :: rest ->
+          let urls = window_urls w in
+          let blocked =
+            List.exists
+              (fun u ->
+                match String_tbl.find_opt url_state u with
+                | Some (Asked other) -> other <> s.sid
+                | _ -> false)
+              urls
+          in
+          if not blocked then begin
+            List.iter
+              (fun u ->
+                match String_tbl.find_opt url_state u with
+                | Some Gone ->
+                    send s.worker [ ("op", str "gone"); ("url", str u) ]
+                | None -> String_tbl.replace url_state u (Asked s.sid)
+                | Some (Asked _ | There) -> ())
+              urls;
+            s.active <- Some w;
+            s.active_done <- 0;
+            s.prefetched_next <- false;
+            s.lane <- rest;
+            calm s;
+            send s.worker (message w);
+            try_prefetch s
+          end)
+  in
+  let wake_all () =
+    List.iter
+      (fun s ->
+        dispatch s;
+        try_prefetch s)
+      !slots
+  in
+  let fail_slot s msg =
+    if (not !over) && not s.dead then begin
       warn "%s" msg;
-      finish ()
+      calm s;
+      s.dead <- true;
+      destroy_worker s.worker;
+      (* Release any URLs this worker was probing so other lanes do not stall. *)
+      let release_urls =
+        String_tbl.fold
+          (fun u st acc ->
+            match st with Asked sid when sid = s.sid -> u :: acc | _ -> acc)
+          url_state []
+      in
+      List.iter (String_tbl.remove url_state) release_urls;
+      if all_done () then finish ~reuse:true () else wake_all ()
     end
   in
-  let watch () =
-    calm ();
-    timer :=
+  let watch s =
+    calm s;
+    s.timer <-
       Some
         (Dom_html.window##setTimeout
-           (Js.wrap_callback (fun () -> give_up "no answer from the worker"))
+           (Js.wrap_callback (fun () -> fail_slot s "no answer from the worker"))
            (Js.float patience))
   in
-  let send w ?(transfer = [||]) fields =
-    ignore
-      (Js.Unsafe.meth_call w "postMessage"
-         [| obj fields; inj (Js.array transfer) |]
-        : Js.Unsafe.any)
-  in
-  (* The bytes of the windows dealt with, and the windows left. *)
-  let before = ref 0. and left = ref plan.windows in
-  let window_bytes w = Patch_plan.bytes [ w.w ] in
-  let next w =
-    calm ();
-    match !left with [] -> finish () | window :: _ -> send w (message window)
-  in
-  let on_message w port (d : Js.Unsafe.any) =
-    match (Js.to_string (Js.Unsafe.coerce (field d "op")), !left) with
-    | "ready", _ ->
-        send w ~transfer:[| port |] [ ("op", str "init"); ("port", port) ];
-        next w
-    | "received", _ -> received := !received +. float (to_int (field d "bytes"))
-    | "working", _ -> watch ()
-    | "item", window :: _ ->
-        calm ();
-        let i = to_int (field d "index") in
-        let j = window.jobs.(i) in
-        let error = field d "error" in
-        (if not (present error) then made := j.key :: !made
-         else
-           match Js.to_string (Js.Unsafe.coerce error) with
-           | "" -> ()
-           | e -> warn "%s: %s" j.key e);
-        progress
-          (!before
-          +. window_bytes window
-             *. float (i + 1)
-             /. float (Array.length window.jobs))
-    | "done", window :: rest ->
-        before := !before +. window_bytes window;
-        left := rest;
-        next w
-    | "failed", _ ->
-        let error = Js.to_string (Js.Unsafe.coerce (field d "error")) in
+  let on_message s (d : Js.Unsafe.any) =
+    match to_string (field d "op") with
+    | "ready" ->
+        Option.iter
+          (fun port ->
+            send s.worker ~transfer:[| port |]
+              [ ("op", str "init"); ("port", port) ])
+          s.init_port;
+        s.ready <- true;
+        calm s;
+        dispatch s
+    | "received" ->
+        let url = to_string (field d "url") in
+        received := !received +. float (to_int (field d "bytes"));
+        let was_asked =
+          match String_tbl.find_opt url_state url with
+          | Some (Asked _) -> true
+          | _ -> false
+        in
+        String_tbl.replace url_state url There;
+        if was_asked then wake_all () else try_prefetch s
+    | "working" -> watch s
+    | "items" -> (
+        calm s;
+        match s.active with
+        | Some w ->
+            List.iter
+              (fun pair ->
+                match elements pair with
+                | [ idx; error ] ->
+                    let i = to_int idx in
+                    let j = w.jobs.(i) in
+                    (if not (present error) then made := j.key :: !made
+                     else
+                       match to_string error with
+                       | "" -> ()
+                       | e -> warn "%s: %s" j.key e);
+                    s.active_done <- s.active_done + 1
+                | _ -> ())
+              (elements (field d "items"));
+            report_progress ~force:false
+        | None -> ())
+    | "done" -> (
+        calm s;
+        match s.active with
+        | Some w ->
+            done_bytes := !done_bytes +. window_bytes w;
+            s.active <- None;
+            s.active_done <- 0;
+            report_progress ~force:true;
+            dispatch s
+        | None -> ())
+    | "failed" ->
+        let error = to_string (field d "error") in
         if Js.to_bool (Js.Unsafe.coerce (field d "network")) then
-          finish ~lost:error ()
-        else warn "%s" error
+          finish ~lost:error ~reuse:false ()
+        else begin
+          warn "%s" error;
+          let url = to_string (field d "url") in
+          if not (String.equal url "") then begin
+            String_tbl.replace url_state url Gone;
+            List.iter
+              (fun other ->
+                if other != s && (not other.dead) && other.ready then
+                  send other.worker [ ("op", str "gone"); ("url", str url) ])
+              !slots;
+            wake_all ()
+          end
+        end
     | _ -> ()
   in
-  (if is_empty plan then finish ()
+  (if List.is_empty !queue then finish ~reuse:true ()
    else
-     match
-       ( Store.port store,
-         Js.Unsafe.new_obj Js.Unsafe.global##._Worker [| str (script ()) |] )
-     with
-     | exception _ -> give_up "no worker"
-     | None, _ -> give_up "no store"
-     | Some port, w ->
-         worker := Some w;
-         Js.Unsafe.set w (Js.string "onmessage")
-           (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
-                if not !over then on_message w port (field ev "data")));
-         Js.Unsafe.set w (Js.string "onerror")
-           (Js.wrap_callback (fun (_ : Js.Unsafe.any) ->
-                give_up "the worker failed"));
-         watch ());
-  { result; abort = (fun () -> finish ()) }
+     let n_lanes = List.length !queue in
+     let n_workers = min n_lanes (max 2 (max_workers ())) in
+     let started = ref 0 in
+     for sid = 0 to n_workers - 1 do
+       match acquire store with
+       | Error msg -> if !started = 0 then warn "%s" msg
+       | Ok (w, init_port) ->
+           incr started;
+           let s =
+             {
+               sid;
+               worker = w;
+               init_port;
+               ready = Option.is_none init_port;
+               timer = None;
+               lane = [];
+               active = None;
+               active_done = 0;
+               prefetched_next = false;
+               dead = false;
+             }
+           in
+           Js.Unsafe.set w (Js.string "onmessage")
+             (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+                  if (not !over) && not s.dead then
+                    on_message s (field ev "data")));
+           Js.Unsafe.set w (Js.string "onerror")
+             (Js.wrap_callback (fun (_ : Js.Unsafe.any) ->
+                  fail_slot s "the worker failed"));
+           slots := s :: !slots
+     done;
+     slots := List.rev !slots;
+     if List.is_empty !slots then finish ~reuse:false ()
+     else List.iter (fun s -> if s.ready then dispatch s else watch s) !slots);
+  { result; abort = (fun () -> finish ~reuse:false ()) }
 
-let make_pages store t ps =
-  match t with
-  | None -> Promise.resolve ()
-  | Some t ->
-      plan t ~chunks:[] ~pages:ps
-      |> Promise.then_ (fun plan ->
-          (run store plan ~progress:ignore).result |> Promise.map ignore)
+let next_pin = ref 0
+
+let reject_msg s =
+  Promise.reject
+    (Promise.error_of_any (inj (new%js Js.error_constr (Js.string s))))
+
+let make_pages store ?map ?routing f =
+  let plan_of = function
+    | None | Some (_, []) -> Promise.resolve nothing
+    | Some (t, ps) -> plan t ~chunks:[] ~pages:ps
+  in
+  let pa = plan_of map and pb = plan_of routing in
+  pa
+  |> Promise.then_ (fun a -> pb |> Promise.map (both a))
+  |> Promise.then_ (fun p ->
+      if is_empty p then f ()
+      else begin
+        incr next_pin;
+        let tag = Printf.sprintf "patch-pages-%d" !next_pin in
+        let pin_keys = keys p @ references p in
+        let cleanup () =
+          Store.unpin store ~tag |> Promise.catch (fun _ -> Promise.resolve ())
+        in
+        Store.pin store ~tag pin_keys
+        |> Promise.then_ (fun () -> (run store p ~progress:ignore).result)
+        |> Promise.then_ (fun (r : result) ->
+            match r.lost with
+            | Some e -> reject_msg e
+            | None ->
+                if List.is_empty r.made then Promise.resolve ()
+                else Store.idle store)
+        |> Promise.then_ f
+        |> Promise.then_
+             ~on_error:(fun e ->
+               cleanup () |> Promise.then_ (fun () -> Promise.reject e))
+             (fun v -> cleanup () |> Promise.map (fun () -> v))
+      end)

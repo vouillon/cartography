@@ -102,6 +102,7 @@ type compact_result = {
 
 val run_compact :
   ?stage:(string -> (unit -> Table.t) -> Table.t) ->
+  ?explain:(string -> Q.t -> unit) ->
   ?drop:(string -> unit) ->
   ?heights:heights ->
   store ->

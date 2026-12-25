@@ -12,6 +12,7 @@ const ABI_VERSION = 5;
 const NEED_RESERVE = -12;
 
 let exports_ = null;
+let tallCfg = null;
 let inBytes = 0;
 let maxPoints = 0;
 let maxIndices = 0;
@@ -105,6 +106,195 @@ function applyMasks(dashed, offset) {
   }
 }
 
+const ROUND_FROM = Math.cos((42 * Math.PI) / 180);
+
+// Exact port of web/slopes.ml: computes row-padded RG8 tall_rows and RGBA8
+// slope_corners directly in the worker thread so upload_v3_decoded only runs
+// texSubImage2D on pre-padded views.
+function planTall(groupsView, gc) {
+  if (!tallCfg || gc <= 0) return null;
+  const { buckets, styleRows, slopeKind } = tallCfg;
+  const nKeys = styleRows.length;
+  const found = [];
+  let tallPts = 0;
+  let slopePts = 0;
+  for (let k = 0; k < gc; k++) {
+    const o = 9 * k;
+    const cls = groupsView[o];
+    const bucket = groupsView[o + 1];
+    const pFirst = groupsView[o + 3];
+    const pCount = groupsView[o + 4];
+    const iCount = groupsView[o + 6];
+    if (cls < 0 || bucket < 0 || bucket >= buckets || iCount <= 0 || pCount <= 0) continue;
+    const key = cls * buckets + bucket;
+    if (key >= nKeys) continue;
+    const row = styleRows[key];
+    if (row < 0) continue;
+    const sk = cls < slopeKind.length ? slopeKind[cls] : 0;
+    found.push({ key, row, pFirst, pCount, sk });
+    tallPts += pCount;
+    if (sk > 0) slopePts += pCount;
+  }
+  if (found.length === 0) return null;
+  // Match Chunk_renderer.tall_runs iteration order (ascending key).
+  found.sort((a, b) => a.key - b.key);
+  return { found, tallPts, slopePts };
+}
+
+function writeTallTextures(plan, pointsView, originY, dst, oTallRows, tallRowsPadded, oSlopeCorners, slopeCornersPadded) {
+  const { found, slopePts } = plan;
+  const rowsBytes = 2 * tallRowsPadded;
+  dst.fill(0, oTallRows, oTallRows + rowsBytes);
+  let at = 0;
+  for (let i = 0; i < found.length; i++) {
+    const g = found[i];
+    const lo = g.row & 255;
+    const hi = (g.row >>> 8) & 255;
+    let off = oTallRows + 2 * at;
+    for (let j = 0; j < g.pCount; j++) {
+      dst[off++] = lo;
+      dst[off++] = hi;
+    }
+    at += g.pCount;
+  }
+  if (slopePts <= 0 || slopeCornersPadded <= 0) return;
+  const { frameOriginY, slopeBase, slopeTop } = tallCfg;
+  const ground = 1 / Math.cosh((frameOriginY + originY) / 6378137);
+  const total = slopePts;
+  const xs = new Float64Array(total);
+  const ys = new Float64Array(total);
+  const rise = new Float64Array(total);
+  rise.fill(1);
+  const nx = new Float64Array(total);
+  const ny = new Float64Array(total);
+  const nz = new Float64Array(total);
+  nz.fill(1);
+  const across = new Float64Array(total);
+  let pow = 16;
+  while (pow < total) pow *= 2;
+  const mask = pow - 1;
+  const last = new Int32Array(pow);
+  last.fill(-1);
+  const before = new Int32Array(total);
+  before.fill(-1);
+  const hash = (x, y) =>
+    ((Math.imul(Math.round(x * 128) | 0, 73856093) ^
+      Math.imul(Math.round(y * 128) | 0, 19349663)) &
+      0x7fffffff) &
+    mask;
+  const ring = (flat, base, top, lo, hi) => {
+    if (hi - lo < 3 || flat) return;
+    const x0 = xs[lo], y0 = ys[lo];
+    const dx = xs[lo + 1] - x0, dy = ys[lo + 1] - y0;
+    const l = Math.sqrt(dx * dx + dy * dy);
+    if (!(l > 0)) return;
+    const ux = -dy / l, uy = dx / l;
+    let low = Infinity, high = -Infinity;
+    for (let o = lo; o < hi; o++) {
+      const h = (xs[o] - x0) * ux + (ys[o] - y0) * uy;
+      if (h < low) low = h;
+      if (h > high) high = h;
+    }
+    const turned = -low > high;
+    const side = turned ? -1 : 1;
+    const from = turned ? -high : low;
+    const upto = turned ? -low : high;
+    const run = Math.max(1e-3, upto - from);
+    const k = (top - base) / (run * ground);
+    const n = Math.sqrt(1 + k * k);
+    const fx = (-k * side * ux) / n;
+    const fy = (-k * side * uy) / n;
+    const fz = 1 / n;
+    const f = Math.sqrt(fx * fx + fy * fy);
+    for (let o = lo; o < hi; o++) {
+      const x = xs[o], y = ys[o];
+      const h = side * ((x - x0) * ux + (y - y0) * uy);
+      rise[o] = (h - from) / run;
+      nx[o] = fx;
+      ny[o] = fy;
+      nz[o] = fz;
+      across[o] = f;
+      const c = hash(x, y);
+      before[o] = last[c];
+      last[c] = o;
+    }
+  };
+  let cur = 0;
+  for (let gi = 0; gi < found.length; gi++) {
+    const g = found[gi];
+    if (g.sk === 0) continue;
+    const flat = g.sk === 2;
+    const base = slopeBase[g.key];
+    const top = slopeTop[g.key];
+    let start = cur;
+    for (let j = 0; j <= g.pCount; j++) {
+      const o = cur + j;
+      let ends = j === g.pCount;
+      if (!ends) {
+        const pi = 2 * (g.pFirst + j);
+        const x = pointsView[pi];
+        xs[o] = x;
+        ys[o] = pointsView[pi + 1];
+        ends = !(x > -1e29 && x < 1e29);
+      }
+      if (ends) {
+        ring(flat, base, top, start, o);
+        start = o + 1;
+      }
+    }
+    cur += g.pCount;
+  }
+  const cornersBytes = 4 * slopeCornersPadded;
+  dst.fill(0, oSlopeCorners, oSlopeCorners + cornersBytes);
+  dst.fill(255, oSlopeCorners, oSlopeCorners + 4 * total);
+  const toByte = (v) => {
+    const b = Math.round(255 * v);
+    return b < 0 ? 0 : b > 255 ? 255 : b;
+  };
+  cur = 0;
+  for (let gi = 0; gi < found.length; gi++) {
+    const g = found[gi];
+    if (g.sk === 0) continue;
+    const flat = g.sk === 2;
+    for (let j = 0; j < g.pCount; j++) {
+      const o = cur + j;
+      const px = xs[o], py = ys[o];
+      if (px > -1e29 && px < 1e29) {
+        const x = nx[o], y = ny[o];
+        let sx = 0, sy = 0, sz = 0, has = false;
+        if (!flat) {
+          const a = across[o];
+          let idx = last[hash(px, py)];
+          while (idx >= 0) {
+            if (xs[idx] === px && ys[idx] === py) {
+              const x2 = nx[idx], y2 = ny[idx], b = across[idx];
+              if (a * b > 0 && x * x2 + y * y2 >= ROUND_FROM * a * b) {
+                has = true;
+                sx += x2;
+                sy += y2;
+                sz += nz[idx];
+              }
+            }
+            idx = before[idx];
+          }
+        }
+        if (!has) {
+          sx = x;
+          sy = y;
+          sz = nz[o];
+        }
+        const n = Math.max(1e-6, Math.sqrt(sx * sx + sy * sy + sz * sz));
+        const off = oSlopeCorners + 4 * o;
+        dst[off] = toByte(rise[o]);
+        dst[off + 1] = toByte(0.5 + (0.5 * sx) / n);
+        dst[off + 2] = toByte(0.5 + (0.5 * sy) / n);
+        dst[off + 3] = toByte(0.5 + (0.5 * sz) / n);
+      }
+    }
+    cur += g.pCount;
+  }
+}
+
 function handleDecode(msg) {
   const { id, gen, chunk, buf, pos, len, points, features, fetchChunk } = msg;
   if (gen < minGen) return;
@@ -155,6 +345,11 @@ function handleDecode(msg) {
     const offCount = exports_.td_offset_point_count();
     const offPadded = offCount > 0 ? padRow(offCount, distRowW(offCount)) : 0;
     const sliceCount = exports_.td_offset_slice_count();
+    const groupsView = new Int32Array(mem, exports_.td_groups(), 9 * gc);
+    const tallPlan = planTall(groupsView, gc);
+    const tallRowsPadded = tallPlan ? padRow(tallPlan.tallPts, 1024) : 0;
+    const slopeCornersPadded =
+      tallPlan && tallPlan.slopePts > 0 ? padRow(tallPlan.slopePts, 1024) : 0;
 
     const pointsLen = 2 * paddedPoints * 4;
     const indicesLen = n * (wide ? 4 : 2);
@@ -165,9 +360,11 @@ function handleDecode(msg) {
     const distancesLen = distCount > 0 ? 2 * distPadded * 4 : 0;
     const offsetPointsLen = offCount > 0 ? 2 * offPadded * 4 : 0;
     const offsetSlicesLen = sliceCount > 0 ? 4 * sliceCount * 4 : 0;
+    const tallRowsLen = tallRowsPadded > 0 ? 2 * tallRowsPadded : 0;
+    const slopeCornersLen = slopeCornersPadded > 0 ? 4 * slopeCornersPadded : 0;
 
     // Pack all output sections into a single 4-byte-aligned ArrayBuffer so
-    // postMessage transfers 1 buffer per chunk instead of up to 9.
+    // postMessage transfers 1 buffer per chunk instead of up to 11.
     const align4 = (x) => (x + 3) & ~3;
     let total = 0;
     const oPoints = total; total += align4(pointsLen);
@@ -181,6 +378,8 @@ function handleDecode(msg) {
     const oDistances = total; total += align4(distancesLen);
     const oOffsetPoints = total; total += align4(offsetPointsLen);
     const oOffsetSlices = total; total += align4(offsetSlicesLen);
+    const oTallRows = total; total += align4(tallRowsLen);
+    const oSlopeCorners = total; total += align4(slopeCornersLen);
 
     const packBuf = acquireBuf(total);
     const dst = new Uint8Array(packBuf);
@@ -198,6 +397,20 @@ function handleDecode(msg) {
     copy(exports_.td_distances(), distancesLen, oDistances);
     copy(exports_.td_offset_points(), offsetPointsLen, oOffsetPoints);
     copy(exports_.td_offset_slices(), offsetSlicesLen, oOffsetSlices);
+    const originY = exports_.td_origin_y();
+    if (tallPlan) {
+      const pointsView = new Float32Array(mem, exports_.td_points(), 2 * paddedPoints);
+      writeTallTextures(
+        tallPlan,
+        pointsView,
+        originY,
+        dst,
+        oTallRows,
+        tallRowsPadded,
+        oSlopeCorners,
+        slopeCornersPadded,
+      );
+    }
     const decodeMs = performance.now() - t0;
 
     self.postMessage(
@@ -209,7 +422,7 @@ function handleDecode(msg) {
         fetchChunk: !!fetchChunk,
         tier: exports_.td_tier(),
         originX: exports_.td_origin_x(),
-        originY: exports_.td_origin_y(),
+        originY,
         pointCount: np,
         paddedPoints,
         indexCount: n,
@@ -223,6 +436,10 @@ function handleDecode(msg) {
         offCount,
         offPadded,
         sliceCount,
+        tallRowsPadded,
+        oTallRows,
+        slopeCornersPadded,
+        oSlopeCorners,
         decodeMs,
         packBuf,
         oPoints,
@@ -334,6 +551,7 @@ self.onmessage = (ev) => {
   const msg = ev.data;
   if (!msg) return;
   if (msg.op === 'init') {
+    tallCfg = msg.tall || null;
     if (msg.storePort) {
       storePort = msg.storePort;
       storePort.onmessage = onStoreMessage;
