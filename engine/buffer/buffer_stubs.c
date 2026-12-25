@@ -16,6 +16,7 @@
 #include <caml/fail.h>
 #include <caml/custom.h>
 #include <caml/bigarray.h>
+#include <caml/threads.h>
 
 /* Bounded, lock-avoiding size-classed buffer cache for 4 KiB .. 1 MiB managed
    Bigarray buffers (quarter-power-of-2 classes: max 14% internal slack, leaving
@@ -405,46 +406,51 @@ value caml_ebuf_unsafe_realloc(value v_ba, value v_new_len)
 
 value caml_ebuf_madvise_sequential(value v_ba)
 {
+  CAMLparam1(v_ba);
 #ifdef __linux__
   struct caml_ba_array *b = Caml_ba_array_val(v_ba);
-  if (b->num_dims != 1 || b->dim[0] <= 0 || b->data == NULL) return Val_unit;
-  if ((b->flags & CAML_BA_MANAGED_MASK) != CAML_BA_MAPPED_FILE) return Val_unit;
+  if (b->num_dims != 1 || b->dim[0] <= 0 || b->data == NULL) CAMLreturn(Val_unit);
+  if ((b->flags & CAML_BA_MANAGED_MASK) != CAML_BA_MAPPED_FILE) CAMLreturn(Val_unit);
   size_t elt_size = ba_elt_size(b->flags);
-  if (elt_size == 0) return Val_unit;
+  if (elt_size == 0) CAMLreturn(Val_unit);
+  void *data = b->data;
   size_t total = (size_t)b->dim[0] * elt_size;
-  (void)madvise(b->data, total, MADV_SEQUENTIAL);
-#else
-  (void)v_ba;
+  caml_enter_blocking_section();
+  (void)madvise(data, total, MADV_SEQUENTIAL);
+  caml_leave_blocking_section();
 #endif
-  return Val_unit;
+  CAMLreturn(Val_unit);
 }
 
 value caml_ebuf_madvise_willneed(value v_ba, intnat byte_off, intnat byte_len)
 {
+  CAMLparam1(v_ba);
 #ifdef __linux__
   struct caml_ba_array *b = Caml_ba_array_val(v_ba);
-  if (b->num_dims != 1 || b->dim[0] <= 0 || b->data == NULL) return Val_unit;
-  if ((b->flags & CAML_BA_MANAGED_MASK) != CAML_BA_MAPPED_FILE) return Val_unit;
-  if (byte_off < 0 || byte_len <= 0) return Val_unit;
+  if (b->num_dims != 1 || b->dim[0] <= 0 || b->data == NULL) CAMLreturn(Val_unit);
+  if ((b->flags & CAML_BA_MANAGED_MASK) != CAML_BA_MAPPED_FILE) CAMLreturn(Val_unit);
+  if (byte_off < 0 || byte_len <= 0) CAMLreturn(Val_unit);
   size_t elt_size = ba_elt_size(b->flags);
-  if (elt_size == 0) return Val_unit;
+  if (elt_size == 0) CAMLreturn(Val_unit);
   size_t total = (size_t)b->dim[0] * elt_size;
-  if ((size_t)byte_off >= total) return Val_unit;
+  if ((size_t)byte_off >= total) CAMLreturn(Val_unit);
   size_t end = (size_t)byte_off + (size_t)byte_len;
   if (end > total) end = total;
   long pg = sysconf(_SC_PAGESIZE);
-  if (pg <= 0) return Val_unit;
+  if (pg <= 0) CAMLreturn(Val_unit);
   uintptr_t base = (uintptr_t)b->data;
   uintptr_t mask = (uintptr_t)pg - 1;
   uintptr_t alo = (base + (size_t)byte_off) & ~mask;
   uintptr_t ahi = base + end;
   if (ahi > alo) {
+    caml_enter_blocking_section();
     (void)madvise((void *)alo, (size_t)(ahi - alo), MADV_WILLNEED);
+    caml_leave_blocking_section();
   }
 #else
-  (void)v_ba; (void)byte_off; (void)byte_len;
+  (void)byte_off; (void)byte_len;
 #endif
-  return Val_unit;
+  CAMLreturn(Val_unit);
 }
 
 value caml_ebuf_madvise_willneed_byte(value v_ba, value v_off, value v_len)
@@ -454,19 +460,20 @@ value caml_ebuf_madvise_willneed_byte(value v_ba, value v_off, value v_len)
 
 value caml_ebuf_madvise_dontneed(value v_ba, intnat byte_off, intnat byte_len)
 {
+  CAMLparam1(v_ba);
 #ifdef __linux__
   struct caml_ba_array *b = Caml_ba_array_val(v_ba);
-  if (b->num_dims != 1 || b->dim[0] <= 0 || b->data == NULL) return Val_unit;
-  if ((b->flags & CAML_BA_MANAGED_MASK) != CAML_BA_MAPPED_FILE) return Val_unit;
-  if (byte_off < 0 || byte_len <= 0) return Val_unit;
+  if (b->num_dims != 1 || b->dim[0] <= 0 || b->data == NULL) CAMLreturn(Val_unit);
+  if ((b->flags & CAML_BA_MANAGED_MASK) != CAML_BA_MAPPED_FILE) CAMLreturn(Val_unit);
+  if (byte_off < 0 || byte_len <= 0) CAMLreturn(Val_unit);
   size_t elt_size = ba_elt_size(b->flags);
-  if (elt_size == 0) return Val_unit;
+  if (elt_size == 0) CAMLreturn(Val_unit);
   size_t total = (size_t)b->dim[0] * elt_size;
-  if ((size_t)byte_off >= total) return Val_unit;
+  if ((size_t)byte_off >= total) CAMLreturn(Val_unit);
   size_t end = (size_t)byte_off + (size_t)byte_len;
   if (end > total) end = total;
   long pg = sysconf(_SC_PAGESIZE);
-  if (pg <= 0) return Val_unit;
+  if (pg <= 0) CAMLreturn(Val_unit);
   uintptr_t base = (uintptr_t)b->data;
   uintptr_t lo = base + (size_t)byte_off;
   uintptr_t hi = base + end;
@@ -476,12 +483,14 @@ value caml_ebuf_madvise_dontneed(value v_ba, intnat byte_off, intnat byte_len)
   uintptr_t alo = (byte_off == 0) ? (lo & ~mask) : ((lo + mask) & ~mask);
   uintptr_t ahi = (end == total) ? hi : (hi & ~mask);
   if (ahi > alo) {
+    caml_enter_blocking_section();
     (void)madvise((void *)alo, (size_t)(ahi - alo), MADV_DONTNEED);
+    caml_leave_blocking_section();
   }
 #else
-  (void)v_ba; (void)byte_off; (void)byte_len;
+  (void)byte_off; (void)byte_len;
 #endif
-  return Val_unit;
+  CAMLreturn(Val_unit);
 }
 
 value caml_ebuf_madvise_dontneed_byte(value v_ba, value v_off, value v_len)
@@ -491,25 +500,35 @@ value caml_ebuf_madvise_dontneed_byte(value v_ba, value v_off, value v_len)
 
 value caml_ebuf_fadvise_dontneed_path(value v_path, intnat byte_off, intnat byte_len)
 {
+  CAMLparam1(v_path);
 #ifdef __linux__
-  if (byte_off < 0 || byte_len <= 0) return Val_unit;
+  if (byte_off < 0 || byte_len <= 0) CAMLreturn(Val_unit);
   long pg = sysconf(_SC_PAGESIZE);
-  if (pg <= 0) return Val_unit;
+  if (pg <= 0) CAMLreturn(Val_unit);
   size_t mask = (size_t)pg - 1;
   size_t lo = (size_t)byte_off;
   size_t hi = lo + (size_t)byte_len;
   size_t alo = (lo == 0) ? 0 : ((lo + mask) & ~mask);
   size_t ahi = hi & ~mask;
-  if (ahi <= alo) return Val_unit;
-  int fd = open(String_val(v_path), O_RDONLY);
-  if (fd >= 0) {
-    (void)posix_fadvise(fd, (off_t)alo, (off_t)(ahi - alo), POSIX_FADV_DONTNEED);
-    close(fd);
+  if (ahi <= alo) CAMLreturn(Val_unit);
+  char stack_path[512];
+  size_t plen = caml_string_length(v_path);
+  char *path_copy = plen < sizeof(stack_path) ? stack_path : (char *)malloc(plen + 1);
+  if (path_copy != NULL) {
+    memcpy(path_copy, String_val(v_path), plen + 1);
+    caml_enter_blocking_section();
+    int fd = open(path_copy, O_RDONLY);
+    if (fd >= 0) {
+      (void)posix_fadvise(fd, (off_t)alo, (off_t)(ahi - alo), POSIX_FADV_DONTNEED);
+      close(fd);
+    }
+    caml_leave_blocking_section();
+    if (path_copy != stack_path) free(path_copy);
   }
 #else
-  (void)v_path; (void)byte_off; (void)byte_len;
+  (void)byte_off; (void)byte_len;
 #endif
-  return Val_unit;
+  CAMLreturn(Val_unit);
 }
 
 value caml_ebuf_fadvise_dontneed_path_byte(value v_path, value v_off, value v_len)

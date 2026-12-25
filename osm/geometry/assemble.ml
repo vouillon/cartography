@@ -26,7 +26,13 @@ type store = path:string -> Table.def -> Q.t -> Table.t
 let intermediate_paths =
   Feature_tables.
     [
-      Way_endpoints.path; Way_shapes.path; Ways.path; Areas.path; Sea_cells.path;
+      Way_endpoints.path;
+      Way_shapes.path;
+      Ways.path;
+      Relations.path;
+      Areas.path;
+      Absorbed.path;
+      Sea_cells.path;
     ]
 
 let feature_paths =
@@ -576,6 +582,7 @@ let run ?(stage = fun _ f -> f ()) ?drop ?db ?extract ?sea_cell (store : store)
         Table.release tbl
     | None -> ()
   in
+  let release_base tbl = if Option.is_some drop then Table.release tbl in
   let step name path def q = stage name (fun () -> store ~path def (q ())) in
   let endpoints =
     step "way_endpoints" Way_endpoints.path Way_endpoints.def (fun () ->
@@ -585,8 +592,10 @@ let run ?(stage = fun _ f -> f ()) ?drop ?db ?extract ?sea_cell (store : store)
     step "way_shapes" Way_shapes.path Way_shapes.def (fun () ->
         way_shapes base ~endpoints)
   in
+  release_base base.way_nodes;
   drop_and_release Way_endpoints.path endpoints;
   let ways = step "ways" Ways.path Ways.def (fun () -> ways base ~shapes) in
+  release_base base.way_tags;
   let relations =
     step "relations" Relations.path Relations.def (fun () ->
         relations base ~ways)
@@ -598,6 +607,8 @@ let run ?(stage = fun _ f -> f ()) ?drop ?db ?extract ?sea_cell (store : store)
     step "absorbed" Absorbed.path Absorbed.def (fun () ->
         absorbed base ~ways ~relations ~areas)
   in
+  release_base base.rel_members;
+  release_base base.rel_tags;
   let polygons, lines, coastlines =
     match db with
     | Some db ->
@@ -623,10 +634,12 @@ let run ?(stage = fun _ f -> f ()) ?drop ?db ?extract ?sea_cell (store : store)
             Db.Writer.commit w_coast;
             committed := true;
             drop_and_release Areas.path areas;
+            drop_and_release Relations.path relations;
             let lines =
               step "lines" Lines.path Lines.def (fun () ->
                   lines ~ways ~shapes ~absorbed)
             in
+            drop_and_release Absorbed.path absorbed;
             drop_and_release Way_shapes.path shapes;
             drop_and_release Ways.path ways;
             let coast_raw = Db.table db coast_raw_path ~def:Line_raw.def in
@@ -646,10 +659,12 @@ let run ?(stage = fun _ f -> f ()) ?drop ?db ?extract ?sea_cell (store : store)
               polygons ~areas ~shapes ~ways ~relations ~absorbed)
         in
         drop_and_release Areas.path areas;
+        drop_and_release Relations.path relations;
         let lines =
           step "lines" Lines.path Lines.def (fun () ->
               lines ~ways ~shapes ~absorbed)
         in
+        drop_and_release Absorbed.path absorbed;
         let coastlines =
           step "coastlines" Coastlines.path Coastlines.def (fun () ->
               coastlines ~ways ~shapes)
@@ -674,6 +689,8 @@ let run ?(stage = fun _ f -> f ()) ?drop ?db ?extract ?sea_cell (store : store)
   in
   drop_and_release Sea_cells.path sea_cells;
   let points = step "points" Points.path Points.def (fun () -> points base) in
+  release_base base.node_tags;
+  release_base base.nodes;
   {
     way_endpoints = endpoints;
     way_shapes = shapes;

@@ -698,7 +698,13 @@ module Table : sig
   val of_column : 'a E.t -> 'a Column.t -> values
   (** [of_column Nodes.id (Column.ints ids)]. *)
 
-  val build : ?sorted_by:Exprs.t -> ?unique:Exprs.t -> def -> values list -> t
+  val build :
+    ?chunk_rows:int ->
+    ?sorted_by:Exprs.t ->
+    ?unique:Exprs.t ->
+    def ->
+    values list ->
+    t
   (** A table with one {!values} per declared column. [~sorted_by] declares the
       row order (lexicographic, nulls first) and [~unique] a key; both are
       verified, and then used by the planner.

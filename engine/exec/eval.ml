@@ -404,7 +404,7 @@ let codes_equal_cols ~equal n (x : B.int32s) (y : B.int32s) validity =
    non-negative code in [dict], that code never changes; negative results are only
    reused while [Dict.size dict] is unchanged. *)
 type find_entry = {
-  mutable f_dict : Dict.t option;
+  mutable f_dict_id : int;
   mutable f_str : string;
   mutable f_code : int;
   mutable f_size : int;
@@ -415,37 +415,38 @@ let find_cache_size = 16
 let find_cache =
   Domain.DLS.new_key (fun () ->
       Array.init find_cache_size (fun _ ->
-          { f_dict = None; f_str = ""; f_code = -1; f_size = -1 }))
+          { f_dict_id = -1; f_str = ""; f_code = -1; f_size = -1 }))
 
 let dict_find_cached dict s =
   let cache = Domain.DLS.get find_cache in
   let slot = String.hash s land (find_cache_size - 1) in
   let e = Array.unsafe_get cache slot in
-  match e.f_dict with
-  | Some d when d == dict && String.equal e.f_str s ->
-      if e.f_code >= 0 || Dict.size dict = e.f_size then e.f_code
-      else begin
-        let sz = Dict.size dict in
-        let code = match Dict.find dict s with Some c -> c | None -> -1 in
-        e.f_code <- code;
-        e.f_size <- sz;
-        code
-      end
-  | _ ->
+  let did = Dict.id dict in
+  if e.f_dict_id = did && String.equal e.f_str s then
+    if e.f_code >= 0 || Dict.size dict = e.f_size then e.f_code
+    else begin
       let sz = Dict.size dict in
       let code = match Dict.find dict s with Some c -> c | None -> -1 in
-      e.f_dict <- Some dict;
-      e.f_str <- s;
       e.f_code <- code;
       e.f_size <- sz;
       code
+    end
+  else begin
+    let sz = Dict.size dict in
+    let code = match Dict.find dict s with Some c -> c | None -> -1 in
+    e.f_dict_id <- did;
+    e.f_str <- s;
+    e.f_code <- code;
+    e.f_size <- sz;
+    code
+  end
 
 (* Domain-local memo cache for 1-arg [string -> bool] user functions over dictionary
    columns (e.g., [Rules.kept_key], [Rules.significant_key]): evaluates [f] once per
    distinct dictionary code instead of once per row. *)
 type str_bool_cache = {
   mutable sb_fn : Obj.t;
-  mutable sb_dict : Dict.t option;
+  mutable sb_dict_id : int;
   sb_codes : int array;
   sb_vals : bool array;
 }
@@ -458,7 +459,7 @@ let str_bool_dls =
       ( Array.init str_bool_entries (fun _ ->
             {
               sb_fn = Obj.repr ();
-              sb_dict = None;
+              sb_dict_id = -1;
               sb_codes = Array.make str_bool_slots (-1);
               sb_vals = Array.make str_bool_slots false;
             }),
@@ -467,21 +468,20 @@ let str_bool_dls =
 let get_str_bool_cache (f : string -> bool) (dict : Dict.t) =
   let entries, next = Domain.DLS.get str_bool_dls in
   let fn = Obj.repr f in
+  let did = Dict.id dict in
   let rec find i =
     if i >= str_bool_entries then begin
       let slot = !next land (str_bool_entries - 1) in
       incr next;
       let e = Array.unsafe_get entries slot in
       e.sb_fn <- fn;
-      e.sb_dict <- Some dict;
+      e.sb_dict_id <- did;
       Array.fill e.sb_codes 0 str_bool_slots (-1);
       e
     end
     else
       let e = Array.unsafe_get entries i in
-      match e.sb_dict with
-      | Some d when d == dict && e.sb_fn == fn -> e
-      | _ -> find (i + 1)
+      if e.sb_dict_id = did && e.sb_fn == fn then e else find (i + 1)
   in
   find 0
 

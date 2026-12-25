@@ -264,6 +264,11 @@ val grid : Clip.rect -> cell:int -> grid
 val cell_rect : grid -> int -> int -> Clip.rect
 (** The cell [(i, j)] clipped to the rectangle. *)
 
+val split_antimeridian : way -> way list
+(** Splits any segment jumping across the antimeridian
+    ([|bx - ax| > 1_800_000_000]) at [±1_800_000_000] (interpolating latitude),
+    returning [[ w ]] unchanged when no segment crosses. *)
+
 val fragments : grid -> way -> ((int * int) * way) list
 (** The runs of the way in the cells [(i, j)] its segments meet, in [(j, i)]
     order then by position along the way. A way with fewer than 2 vertices gives
@@ -301,6 +306,18 @@ type summary = {
 (** What the global step needs of a way. *)
 
 val summary : Clip.rect -> way -> summary
+
+val summary_arrays :
+  Clip.rect ->
+  id:int ->
+  first_node:int ->
+  last_node:int ->
+  int array ->
+  int array ->
+  int ->
+  summary
+(** Like {!summary}, directly on prefix [\[0, len)] of parallel coordinate
+    arrays without allocating a {!Geom.Coords.t}. *)
 
 type dangling = {
   node : int;
