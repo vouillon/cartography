@@ -19,8 +19,15 @@ let write db tables ~stem =
     n_places (kb places) transit n_lines (kb transit)
     (Unix.gettimeofday () -. t0)
 
-let run dir out name =
+let run dir out name memory_budget domains =
   try
+    Option.iter Config.set_domains domains;
+    Option.iter
+      (fun m ->
+        match Config.parse_size m with
+        | Some b -> Config.set_memory_budget (Some b)
+        | None -> failwith ("invalid --memory " ^ m))
+      memory_budget;
     let db = Db.open_ dir in
     let name =
       match name with
@@ -40,6 +47,18 @@ let run dir out name =
     1
 
 let cmd =
+  let memory =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "memory" ] ~docv:"SIZE" ~doc:"Memory budget of the engine.")
+  in
+  let domains =
+    Arg.(
+      value
+      & opt (some int) None
+      & info [ "domains" ] ~docv:"N" ~doc:"Domains running the queries.")
+  in
   Cmd.v
     (Cmd.info "map-extras"
        ~doc:
@@ -61,4 +80,5 @@ let cmd =
           value
           & opt (some string) None
           & info [ "name" ] ~docv:"NAME"
-              ~doc:"Name of the map (default: the database's)."))
+              ~doc:"Name of the map (default: the database's).")
+      $ memory $ domains)

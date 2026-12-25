@@ -41,7 +41,8 @@ type route_sign = { cycle : bool; rank : int; sign : string; name : string }
 
 type route_cache = {
   tbl : Table.t;
-  data : (int Int_tbl.t * (route_sign array * int list Int_tbl.t)) once;
+  db : Db.t;
+  data : (int Int_tbl.t * (route_sign array * int list Int_tbl.t)) once Atomic.t;
       (** Fused route flags and route signs from a single [Rel_members] scan. *)
 }
 
@@ -215,13 +216,10 @@ let compute_routes db =
                 else 0
               else if k = k_route then
                 let v = Slice.String_codes.code vc i in
-                if
-                  (v_bicycle >= 0 && v = v_bicycle)
-                  || (v_mtb >= 0 && v = v_mtb)
+                if (v_bicycle >= 0 && v = v_bicycle) || (v_mtb >= 0 && v = v_mtb)
                 then 2
                 else if
-                  (v_hiking >= 0 && v = v_hiking)
-                  || (v_foot >= 0 && v = v_foot)
+                  (v_hiking >= 0 && v = v_hiking) || (v_foot >= 0 && v = v_foot)
                 then 4
                 else 0
               else if k = k_state then
@@ -232,7 +230,9 @@ let compute_routes db =
             in
             if bit <> 0 then
               let r = Slice.Int.get rel_c i in
-              let prev = Option.value (Int_tbl.find_opt rel_bits r) ~default:0 in
+              let prev =
+                Option.value (Int_tbl.find_opt rel_bits r) ~default:0
+              in
               Int_tbl.replace rel_bits r (prev lor bit)
           end
         done);
@@ -285,8 +285,7 @@ let compute_routes db =
       let rank r = Option.value (Int_tbl.find_opt ranks r) ~default:3 in
       let add tbl k x =
         let l = Option.value (Int_tbl.find_opt tbl k) ~default:[] in
-        if not (List.exists (Int.equal x) l) then
-          Int_tbl.replace tbl k (x :: l)
+        if not (List.exists (Int.equal x) l) then Int_tbl.replace tbl k (x :: l)
       in
       let parts = ref [] in
       let parents = Int_tbl.create 256 in
@@ -316,8 +315,7 @@ let compute_routes db =
               else if v_way >= 0 && mt = v_way then
                 let way = Slice.Int.get mem_c i in
                 Int_tbl.replace rel_ways r
-                  (way
-                  :: Option.value (Int_tbl.find_opt rel_ways r) ~default:[])
+                  (way :: Option.value (Int_tbl.find_opt rel_ways r) ~default:[])
           done);
       let rec spread () =
         let changed =
@@ -382,11 +380,12 @@ let compute_routes db =
       Int_tbl.iter
         (fun r _ ->
           match
-            with_parents (Int_tbl.find_opt own_sign r)
+            with_parents
+              (Int_tbl.find_opt own_sign r)
               (List.filter_map (Int_tbl.find_opt own_sign) (ancestors r))
           with
           | [] -> ()
-          | l ->
+          | l -> (
               let idxs =
                 List.map
                   (fun s ->
@@ -398,16 +397,21 @@ let compute_routes db =
               match Int_tbl.find_opt rel_ways r with
               | None -> ()
               | Some ws ->
-                  List.iter (fun w -> List.iter (add way_signs w) idxs) ws)
+                  List.iter (fun w -> List.iter (add way_signs w) idxs) ws))
         active_bits;
       (way_flags, (Array.of_list (List.rev !signs), way_signs))
     end
   end
 
+let clear_routes () =
+  match Atomic.get last_routes with
+  | Some c -> Atomic.set c.data (once (fun () -> compute_routes c.db))
+  | None -> ()
+
 let route_signs (t : tables) =
   match Atomic.get last_routes with
   | Some c when c.tbl == t.lines -> (
-      let _, (signs, ways) = force c.data in
+      let _, (signs, ways) = force (Atomic.get c.data) in
       if Int_tbl.length ways = 0 then fun _ -> []
       else fun w ->
         match Int_tbl.find_opt ways w with
@@ -432,7 +436,7 @@ let route_signs (t : tables) =
 let route_networks (t : tables) =
   match Atomic.get last_routes with
   | Some c when c.tbl == t.lines ->
-      let tbl, _ = force c.data in
+      let tbl, _ = force (Atomic.get c.data) in
       if Int_tbl.length tbl = 0 then fun _ -> 0
       else fun w -> Option.value (Int_tbl.find_opt tbl w) ~default:0
   | _ -> fun _ -> 0
@@ -454,7 +458,12 @@ let tables_of_db db =
   in
   let lines = L.table db in
   Atomic.set last_routes
-    (Some { tbl = lines; data = once (fun () -> compute_routes db) });
+    (Some
+       {
+         tbl = lines;
+         db;
+         data = Atomic.make (once (fun () -> compute_routes db));
+       });
   {
     points = F.Points.table db;
     polygons = P.table db;
@@ -573,7 +582,6 @@ let cached_polygon_flags tbl =
   | _ -> None
 
 let clear_polygon_classes () = Atomic.set last_poly_cls None
-
 let point_flag_crossing = 0x01
 let point_flag_place = 0x02
 let point_flag_fixed = 0x04
@@ -599,8 +607,7 @@ let compute_point_flags tbl =
   Q.scan tbl
   |> Q.flat_map_batch ~at_most_one:true "classify_points" Pt_flg.def
        [ Pt.tag_keys; Pt.tag_values ] (fun b out ->
-         let kc =
-           Slice.String_list_codes.of_slice (Batch.column b Pt.tag_keys)
+         let kc = Slice.String_list_codes.of_slice (Batch.column b Pt.tag_keys)
          and vc =
            Slice.String_list_codes.of_slice (Batch.column b Pt.tag_values)
          in

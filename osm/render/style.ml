@@ -1724,6 +1724,7 @@ let build_line_classifier kc vc =
            || !v_svc = v_crossover)
       || (!v_hw >= 0 && !v_rw >= 0)
       || (!v_hw >= 0 && !v_pt >= 0)
+      || (!v_hw >= 0 && !v_ww >= 0)
       || ((!has_disused || !v_mm >= 0) && !v_ww >= 0)
       || (!has_tree_tag && !v_nat >= 0 && !v_nat = v_tree_row)
     in
@@ -2049,8 +2050,8 @@ let build_area_classifier kc vc =
     done;
     if
       !has_intermittent || !has_subsurface
-      || (!layer_code >= 0
-         && (!building_val < 0 || !best < max_int || !has_admin))
+      || !layer_code >= 0
+         && (!building_val < 0 || !best < max_int || !has_admin)
     then classify Area (row_tags kc vc k0 v0 len)
     else begin
       (if !building_val >= 0 && not !underground then

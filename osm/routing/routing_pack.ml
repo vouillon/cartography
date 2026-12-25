@@ -602,9 +602,10 @@ let snap_segments (first : (int32, int32_elt, c_layout) Array1.t)
 (* Conservative peak RSS estimate for building one CCH topology group.
    Measured on France (17.5M nodes, 44.6M arcs): car (25.2M open arcs) peaks at
    2.63 GB and bicycle,foot (44.4M open arcs) peaks at 5.03 GB (~115 B/open_arc).
-   140 B/open_arc + 32 B/node + 64 MiB leaves ~1.4x headroom. *)
+   140 B/open_arc + 56 B/node + 64 MiB leaves ~1.4x headroom including partition
+   reuse (--nodes + --previous). *)
 let estimate_group_bytes ~(gstats : Graph_file.stats) open_arcs =
-  (open_arcs * 140) + (gstats.nodes * 32) + (64 lsl 20)
+  (open_arcs * 140) + (gstats.nodes * 56) + (64 lsl 20)
 
 (* Distribute [total] worker threads across [ng] concurrent CCH builds, weighted
    quadratically by each group's open-arc count (matching FlowCutter's super-linear

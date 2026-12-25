@@ -21,7 +21,10 @@ let hilbert = Table.int def "hilbert"
 
 (* Metres per 1e-7 degree of latitude, and of longitude at a latitude. *)
 let lat_m = 0.0111132
-let lon_m lat = 0.01113195 *. Float.cos (float lat *. 1e-7 *. Float.pi /. 180.)
+
+let lon_m lat =
+  0.01113195
+  *. Float.max 1e-4 (Float.cos (float lat *. 1e-7 *. Float.pi /. 180.))
 
 (* ---- Pitches ---- *)
 
@@ -345,10 +348,10 @@ let pitches (t : Build.tables) =
          let kc = C.of_slice (Batch.column b P.tag_keys)
          and vc = C.of_slice (Batch.column b P.tag_values) in
          let type_c = Batch.column b P.osm_type
-         and id_c = Batch.column b P.osm_id
+         and id_c = Slice.Int.of_slice (Batch.column b P.osm_id)
          and lons_c = Batch.column b P.lons
          and lats_c = Batch.column b P.lats
-         and rings_c = Batch.column b P.rings in
+         and rings_c = Slice.Int_list.of_slice (Batch.column b P.rings) in
          let k_sport = C.find_code kc "sport" in
          let classify =
            match cached with
@@ -359,23 +362,25 @@ let pitches (t : Build.tables) =
            if
              k_sport >= 0
              && is "pitch" (find kc vc row "leisure")
-             &&
-             match classify with
-             | Some f -> f row = sport_cls
-             | None -> true
+             && match classify with Some f -> f row = sport_cls | None -> true
            then
-             match (find kc vc row "sport", Slice.get rings_c row) with
-             | Some sport, [ _; _ ] -> (
-                 let xs = Array.of_list (Slice.get lons_c row)
-                 and ys = Array.of_list (Slice.get lats_c row) in
-                 match pitch ~sport xs ys with
-                 | Some (xs, ys, ps) ->
-                     Rows.add out (fun o ->
-                         set_feature o ~cls:marking ~bucket:0
-                           ~osm_type:(Slice.get type_c row)
-                           ~osm_id:(Slice.get id_c row) xs ys ps)
-                 | None -> ())
-             | _ -> ())
+             if
+               Slice.Int_list.row_end rings_c row
+               - Slice.Int_list.row_start rings_c row
+               = 2
+             then
+               match find kc vc row "sport" with
+               | Some sport -> (
+                   let xs = Slice.get_int_array lons_c row
+                   and ys = Slice.get_int_array lats_c row in
+                   match pitch ~sport xs ys with
+                   | Some (xs, ys, ps) ->
+                       Rows.add out (fun o ->
+                           set_feature o ~cls:marking ~bucket:0
+                             ~osm_type:(Slice.get type_c row)
+                             ~osm_id:(Slice.Int.get id_c row) xs ys ps)
+                   | None -> ())
+               | None -> ())
 
 (* ---- Crossings ---- *)
 
@@ -524,14 +529,14 @@ let emit_arms nodes out width xs ys row =
           let dx = float (Slice.Int_list.elem xs (x0 + j) - xi) *. kx
           and dy = float (Slice.Int_list.elem ys (y0 + j) - yi) *. lat_m in
           let l = Float.sqrt ((dx *. dx) +. (dy *. dy)) in
-          if l >. 0. then
+          if l >. 0. then (
             let unit v = Float.to_int (Float.round (v /. l *. 1e4)) in
             let o = Rows.record out in
             Record.set_int o Arm.place p;
             Record.set_int o Arm.dx (unit dx);
             Record.set_int o Arm.dy (unit dy);
             Record.set_int o Arm.bucket width;
-            Rows.commit out
+            Rows.commit out)
       in
       arm (i - 1);
       arm (i + 1))
@@ -569,6 +574,13 @@ let arms ~lines (t : Build.tables) nodes =
                if width >= 0 && layering.level_row c row = 0 then
                  emit_arms nodes out width xs ys row)
 
+module Crossing_seed = struct
+  let def = Table.define "crossing_seed"
+  let chunk = Table.int def "chunk"
+end
+
+let clamp lo hi x = if x < lo then lo else if x > hi then hi else x
+
 let crossings ~lines (t : Build.tables) =
   let nodes = striped_nodes t in
   if Int_tbl.length nodes > 0 then
@@ -596,28 +608,40 @@ let crossings ~lines (t : Build.tables) =
             let dx =
               Float.to_int (Float.round (half_length *. x /. lon_m n.lat))
             and dy = Float.to_int (Float.round (half_length *. y /. lat_m)) in
-            (n, [ n.lon - dx; n.lon + dx ], [ n.lat - dy; n.lat + dy ]) :: l)
+            let x0 = clamp (-1_800_000_000) 1_800_000_000 (n.lon - dx)
+            and x1 = clamp (-1_800_000_000) 1_800_000_000 (n.lon + dx)
+            and y0 = clamp (-900_000_000) 900_000_000 (n.lat - dy)
+            and y1 = clamp (-900_000_000) 900_000_000 (n.lat + dy) in
+            (n.id, n.width, x0, x1, y0, y1) :: l)
       nodes []
-    |> List.sort (fun (a, _, _) (b, _, _) -> Int.compare a.id b.id)
+    |> Array.of_list
   in
-  let crossing = Style.index "crossing" in
-  let col d f = Table.values d (List.map f rows) in
-  let least = List.fold_left min max_int
-  and most = List.fold_left max min_int in
-  Table.build def
-    [
-      col cls (fun _ -> crossing);
-      col bucket (fun (n, _, _) -> n.width);
-      col osm_type (fun _ -> "node");
-      col osm_id (fun (n, _, _) -> n.id);
-      col lons (fun (_, xs, _) -> xs);
-      col lats (fun (_, _, ys) -> ys);
-      col parts (fun _ -> [ 0; 2 ]);
-      col polygons (fun _ -> [ 0 ]);
-      col min_lon (fun (_, xs, _) -> least xs);
-      col min_lat (fun (_, _, ys) -> least ys);
-      col max_lon (fun (_, xs, _) -> most xs);
-      col max_lat (fun (_, _, ys) -> most ys);
-      col hilbert (fun (n, _, _) -> Spatial.Hilbert.of_lon_lat n.lon n.lat);
-    ]
-  |> Q.scan
+  Int_tbl.reset nodes;
+  Array.sort (fun (a, _, _, _, _, _) (b, _, _, _, _, _) -> Int.compare a b) rows;
+  let n = Array.length rows in
+  if n = 0 then Table.build def [] |> Q.scan
+  else
+    let crossing = Style.index "crossing" in
+    let chunk_size = 4096 in
+    let n_chunks = (n + chunk_size - 1) / chunk_size in
+    let seed =
+      Table.build Crossing_seed.def
+        [ Table.values Crossing_seed.chunk (List.init n_chunks Fun.id) ]
+    in
+    let parts_arr = [| 0; 2 |] in
+    Q.scan seed
+    |> Q.flat_map_batch "crossings_out" def [ Crossing_seed.chunk ]
+         (fun b out ->
+           let chunk_c =
+             Slice.Int.of_slice (Batch.column b Crossing_seed.chunk)
+           in
+           fun row ->
+             let c = Slice.Int.get chunk_c row in
+             let lo = c * chunk_size in
+             let hi = min n (lo + chunk_size) in
+             for idx = lo to hi - 1 do
+               let id, width, x0, x1, y0, y1 = rows.(idx) in
+               Rows.add out (fun o ->
+                   set_feature o ~cls:crossing ~bucket:width ~osm_type:"node"
+                     ~osm_id:id [| x0; x1 |] [| y0; y1 |] parts_arr)
+             done)

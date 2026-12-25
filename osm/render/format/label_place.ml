@@ -1557,6 +1557,10 @@ let chain ?under ?(rotation = (1., 0.)) ?measure ?min_size ?order ~base cands
   (match under with
   | Some u when u.base <>. base ->
       invalid_arg "Label_place.chain: under a chain of another base"
+  | Some u ->
+      let ux, uy = u.rotation and rx, ry = rotation in
+      if ux <>. rx || uy <>. ry then
+        invalid_arg "Label_place.chain: under a chain of another rotation"
   | _ -> ());
   let cands = if Option.is_some measure then Array.copy cands else cands in
   let n = Array.length cands in

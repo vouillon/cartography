@@ -1143,32 +1143,36 @@ let label_ways (t : Build.tables) =
              Record.set_bool o Way.complete (Slice.Bool.get complete_v row);
              Rows.commit out
            in
-           let emit_signs out row =
+           let emit_signs out row signs =
              let osm_id = Slice.Int.get osm_id_v row in
-             match signs_of osm_id with
-             | [] -> ()
-             | signs ->
-                 List.iter
-                   (fun (offset, cls, cycle, max_rank) ->
-                     let l =
-                       List.filter
-                         (fun (s : Build.route_sign) ->
-                           Bool.equal s.cycle cycle && s.rank <= max_rank)
-                         signs
-                       |> List.map (fun (s : Build.route_sign) ->
-                           ( s.sign,
-                             {
-                               Route_sign.network = Route_sign.of_rank s.rank;
-                               name = s.name;
-                             } ))
-                     in
-                     if not (List.is_empty l) then
-                       emit_way out row ~osm_id:(osm_id + offset) ~cls
-                         ~text:(Route_sign.label l))
-                   sign_classes
+             List.iter
+               (fun (offset, cls, cycle, max_rank) ->
+                 let l =
+                   List.filter
+                     (fun (s : Build.route_sign) ->
+                       Bool.equal s.cycle cycle && s.rank <= max_rank)
+                     signs
+                   |> List.map (fun (s : Build.route_sign) ->
+                       ( s.sign,
+                         {
+                           Route_sign.network = Route_sign.of_rank s.rank;
+                           name = s.name;
+                         } ))
+                 in
+                 if not (List.is_empty l) then
+                   emit_way out row ~osm_id:(osm_id + offset) ~cls
+                     ~text:(Route_sign.label l))
+               sign_classes
            in
            fun row ->
-             emit_signs out row;
+             let sc = ref (-2) in
+             let get_sc () =
+               if !sc = -2 then sc := classify row;
+               !sc
+             in
+             (match signs_of (Slice.Int.get osm_id_v row) with
+             | [] -> ()
+             | signs -> if get_sc () >= 0 then emit_signs out row signs);
              if k_name >= 0 || k_ref >= 0 then begin
                let k0 = Slice.String_list_codes.row_start kc row
                and k1 = Slice.String_list_codes.row_end kc row in
@@ -1179,7 +1183,7 @@ let label_ways (t : Build.tables) =
                  else if c = k_ref && k_ref >= 0 then has_ref := true
                done;
                if !has_name || !has_ref then begin
-                 let sc = classify row in
+                 let sc = get_sc () in
                  let oid = Slice.Int.get osm_id_v row in
                  let shield = if !has_ref then shield_of sc row else None in
                  (match shield with

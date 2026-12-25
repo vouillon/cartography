@@ -764,14 +764,24 @@ let encode_v3_flat_to_bytes ~route_flags ~tier ~quantum
   and c_tris = c.c_tris in
   (* Within each (class, bucket), order features by membership: neither,
      bike, both, hike. Either route then occupies just one contiguous draw
-     range per group. Ignore area ids, which can coincide with way ids. *)
+     range per group. Ignore non-way ids (node crossings, relation pitch
+     markings, areas), which can collide numerically with way ids. *)
   let masks =
     match route_flags with
     | None -> Bytes.empty
     | Some flags ->
+        let ic_way_f = Map_chunk_v3.info_code Map_chunk.Way ~piece:false
+        and ic_way_t = Map_chunk_v3.info_code Map_chunk.Way ~piece:true
+        and pitch_marking_cls = Style.index "pitch_marking" in
         let masks = Bytes.make nf '\000' and any = ref false in
         for i = 0 to nf - 1 do
-          if Style.classes.(i32_get cm (o_cls + i)).geometry == Style.Line then begin
+          let cls = i32_get cm (o_cls + i) in
+          let info = i32_get cm (o_flags + i) lsr 1 in
+          if
+            Style.classes.(cls).geometry == Style.Line
+            && cls <> pitch_marking_cls
+            && (info = ic_way_f || info = ic_way_t)
+          then begin
             let mask = flags (Int64.to_int c_id.{i}) in
             if mask <> 0 then begin
               Bytes.set_uint8 masks i mask;
@@ -3863,6 +3873,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
         else
           (None, Array.map (fun _ -> (None, None, "")) options.tiers, [], None)
       in
+      Build.clear_routes ();
       let poi_sources, poi_tables, pois_table =
         if options.labels && options.pois then begin
           let table, s = Pois.materialize ~sort:false db tables in
@@ -4407,11 +4418,12 @@ let build ?(options = default_options) db tables ~manifest ~data =
             n_text := !n_text + meta.n_text
           in
           let n_jobs = Array.length all_label_jobs in
+          let n_coarse = max 0 (Array.length label_tables - 1) in
           let parallel_coarse =
             if
               options.drop_intermediate && options.pois
               && Engine_pool.Pool.domains () > 1
-            then min 3 n_jobs
+            then min n_coarse n_jobs
             else 0
           in
           if parallel_coarse > 1 then begin

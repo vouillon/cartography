@@ -70,6 +70,10 @@ val route_signs : tables -> int -> route_sign list
     route has the number and the name of the route, and the signs of all the
     routes it is part of. *)
 
+val clear_routes : unit -> unit
+(** Release the cached route flags and signs tables once geometry and label
+    extraction have finished. *)
+
 (** {1 The queries} *)
 
 val style_class :
@@ -134,8 +138,8 @@ val point_flag_crossing : int
 (** Bit 0 ([0x01]) of {!point_flags}: node with [highway=crossing]. *)
 
 val point_flag_place : int
-(** Bit 1 ([0x02]) of {!point_flags}: node with [place] or [natural] and
-    [name] or [int_name]. *)
+(** Bit 1 ([0x02]) of {!point_flags}: node with [place] or [natural] and [name]
+    or [int_name]. *)
 
 val point_flag_fixed : int
 (** Bit 2 ([0x04]) of {!point_flags}: node with [highway=motorway_junction] or

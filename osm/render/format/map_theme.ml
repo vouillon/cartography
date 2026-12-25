@@ -578,8 +578,10 @@ let layer_colour theme cls (l : Map_manifest.layer) ~zoom =
       {
         c with
         a =
-          c.a
-          *. (1. +. (Float.min 1. (zoom -. 13.) *. ((1. /. local_alpha) -. 1.)));
+          Float.min 1.
+            (c.a
+            *. (1.
+               +. (Float.min 1. (zoom -. 13.) *. ((1. /. local_alpha) -. 1.))));
       }
   | Outdoor when zoom >=. 16. -> (
       match (cls, l.pass) with

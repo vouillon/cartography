@@ -81,7 +81,9 @@ let iter_cells s f =
   let i0 = cell s.x0 and i1 = cell s.x1 in
   let j0 = cell s.y0 and j1 = cell s.y1 in
   if
-    i0 <= i1 && j0 <= j1 && i1 - i0 < 4096 && j1 - j0 < 4096
+    i0 <= i1 && j0 <= j1
+    && i1 - i0 < 4096
+    && j1 - j0 < 4096
     && (i1 - i0 + 1) * (j1 - j0 + 1) <= 4096
   then
     for i = i0 to i1 do
@@ -267,24 +269,26 @@ let height find =
 (* The roofs that are not flat, of the shapes that are simple. *)
 let roof ?(whole = false) find ~size =
   let filter f o = Option.bind o (fun v -> if f v then Some v else None) in
-  let given =
+  let explicit =
     match Option.bind (find "roof:height") metres with
     | Some _ as h -> h
-    | None -> (
-        match Option.bind (find "roof:levels") H.number with
-        | Some n -> Some (3. *. n)
-        | None -> if whole then Some 3. else None)
+    | None ->
+        Option.map
+          (fun n -> 3. *. n)
+          (Option.bind (find "roof:levels") H.number)
+  in
+  let given =
+    match explicit with
+    | Some _ -> explicit
+    | None -> if whole then Some 3. else None
   in
   let high h = h >=. 1.5 in
   match find "roof:shape" with
   | Some ("pyramidal" | "cone") ->
       Option.map (fun h -> (Point, h)) (filter high given)
   | Some ("dome" | "onion") ->
-      (* Half a ball when it is not said. *)
-      let h =
-        if Option.is_none (find "roof:height") then size /. 2.
-        else Option.value given ~default:(size /. 2.)
-      in
+      (* Half a ball when neither roof:height nor roof:levels is given. *)
+      let h = Option.value explicit ~default:(size /. 2.) in
       if high h then Some (Dome, h) else None
   | Some "skillion" -> (
       match
@@ -308,7 +312,7 @@ let ring points =
       | z :: back
         when fst z = fst first && snd z = snd first && not (List.is_empty rest)
         ->
-          List.rev back
+          first :: List.rev back
       | _ -> l)
   | [] -> []
 
@@ -330,7 +334,13 @@ let polygon points =
       if !area > 0 then Some (xs, ys) else None
 
 let round x = Float.to_int (Float.round x)
-let across lat = Float.cos (float lat *. 1e-7 *. Float.pi /. 180.)
+
+let across lat =
+  Float.max 1e-4 (Float.cos (float lat *. 1e-7 *. Float.pi /. 180.))
+
+let dome_size s =
+  0.5 *. 1e-7 *. 111_200.
+  *. ((float (s.x1 - s.x0) *. across s.y0) +. float (s.y1 - s.y0))
 
 (* The direction up a slope that goes down to [azimuth]: across the edge of the outline
    that is the nearest to its eaves, for the direction given is rounded. *)
@@ -358,7 +368,7 @@ let up_slope s azimuth =
 
 (* What is left of a simple ring where [h], linear, is at least [from]: a ring for each
    of its pieces, for those of an arch must not be joined over the gap. *)
-let clip h from points =
+let clip ~along h from points =
   let p = Array.of_list points in
   let n = Array.length p in
   let above = Array.map (fun q -> h q >=. from) p in
@@ -390,16 +400,13 @@ let clip h from points =
                (enters, List.nth points (List.length points - 1), points))
              starts)
       in
-      (* Along the line, the inside is between the crossings 0 and 1, 2 and 3... *)
-      let compare_points (x, y) (x', y') =
-        match Float.compare x x' with 0 -> Float.compare y y' | c -> c
-      in
+      (* Along the clip line, the inside is between crossings 0 and 1, 2 and 3... *)
       let ends =
         List.concat
           (List.init (Array.length runs) (fun r ->
                let a, b, _ = runs.(r) in
-               [ (a, r, true); (b, r, false) ]))
-        |> List.sort (fun (a, _, _) (b, _, _) -> compare_points a b)
+               [ (along a, r, true); (along b, r, false) ]))
+        |> List.sort (fun (a, _, _) (b, _, _) -> Float.compare a b)
         |> Array.of_list
       in
       let next = Array.make (Array.length runs) (-1) in
@@ -429,13 +436,16 @@ let rounded l = List.map (fun (x, y) -> (round x, round y)) l
 let between s (ux, uy) =
   let kx = across s.y0 in
   let h (x, y) = ((x -. float s.x0) *. kx *. ux) +. ((y -. float s.y0) *. uy) in
+  let along (x, y) =
+    -.((x -. float s.x0) *. kx *. uy) +. ((y -. float s.y0) *. ux)
+  in
   let points =
     List.init (Array.length s.xs) (fun i -> (float s.xs.(i), float s.ys.(i)))
   in
   let lo = List.fold_left (fun m p -> Float.min m (h p)) infinity points
   and hi = List.fold_left (fun m p -> Float.max m (h p)) neg_infinity points in
   let at f = lo +. (f *. (hi -. lo)) in
-  let above f = if f <=. 0. then [ points ] else clip h (at f) points in
+  let above f = if f <=. 0. then [ points ] else clip ~along h (at f) points in
   let from_low l =
     (* The longest edge along the level, at the foot of the piece: that under an arch is
        higher. *)
@@ -465,7 +475,10 @@ let between s (ux, uy) =
     let cut from =
       let l = above from in
       if f' >=. 1. then l
-      else List.concat_map (clip (fun p -> -.h p) (-.at f')) l
+      else
+        List.concat_map
+          (clip ~along:(fun p -> -.along p) (fun p -> -.h p) (-.at f'))
+          l
     in
     List.concat_map
       (fun piece ->
@@ -476,7 +489,7 @@ let between s (ux, uy) =
             let lowest =
               List.fold_left (fun m p -> Float.min m (h p)) infinity piece
             in
-            clip h (lowest +. (0.03 *. (at f' -. lowest))) piece
+            clip ~along h (lowest +. (0.03 *. (at f' -. lowest))) piece
             |> List.filter_map from_low)
       (cut f)
   in
@@ -634,37 +647,37 @@ let find (t : Build.tables) : t =
   iter ~table:detail_table "building:part"
     ~near:(fun _ -> true)
     (fun find shape key ->
-      match find "building" with
-      | Some v when not (String.equal v "no") -> ()
-      | None | Some _ ->
-          let base =
-          match Option.bind (find "min_height") metres with
-          | Some h -> h
-          | None -> (
-              match Option.bind (find "building:min_level") H.number with
-              | Some n -> 3. *. n
-              | None -> 0.)
-        in
-        let p =
-          {
-            key;
-            shape;
-            base;
-            top = height find;
-            glass = of_glass find;
-            glass_roof = glass_roof find;
-            metal_roof = metal_roof find;
-            whole = false;
-            roof =
-              roof find ~size:(1e-7 *. 111_200. *. float (shape.y1 - shape.y0));
-            around = None;
-            carried = false;
-          }
-        in
-        parts := p :: !parts;
-        iter_cells shape (fun c ->
-            Int_tbl.replace cells c
-              (p :: Option.value (Int_tbl.find_opt cells c) ~default:[])));
+      if not (underground find) then
+        match find "building" with
+        | Some v when not (String.equal v "no") -> ()
+        | None | Some _ ->
+            let base =
+              match Option.bind (find "min_height") metres with
+              | Some h -> h
+              | None -> (
+                  match Option.bind (find "building:min_level") H.number with
+                  | Some n -> 3. *. n
+                  | None -> 0.)
+            in
+            let p =
+              {
+                key;
+                shape;
+                base;
+                top = height find;
+                glass = of_glass find;
+                glass_roof = glass_roof find;
+                metal_roof = metal_roof find;
+                whole = false;
+                roof = roof find ~size:(dome_size shape);
+                around = None;
+                carried = false;
+              }
+            in
+            parts := p :: !parts;
+            iter_cells shape (fun c ->
+                Int_tbl.replace cells c
+                  (p :: Option.value (Int_tbl.find_opt cells c) ~default:[])));
   let meets a b =
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
   in
@@ -676,7 +689,9 @@ let find (t : Build.tables) : t =
     let j0 = cell y0 and j1 = cell y1 in
     if
       not
-        (i0 <= i1 && j0 <= j1 && i1 - i0 < 4096 && j1 - j0 < 4096
+        (i0 <= i1 && j0 <= j1
+        && i1 - i0 < 4096
+        && j1 - j0 < 4096
         && (i1 - i0 + 1) * (j1 - j0 + 1) <= 4096)
     then false
     else
@@ -685,7 +700,9 @@ let find (t : Build.tables) : t =
       while (not !hit) && !i <= i1 do
         let j = ref j0 in
         while (not !hit) && !j <= j1 do
-          (match Int_tbl.find_opt cells ((!i lsl 24) lxor (!j land 0xffffff)) with
+          (match
+             Int_tbl.find_opt cells ((!i lsl 24) lxor (!j land 0xffffff))
+           with
           | None -> ()
           | Some l ->
               if List.exists (fun p -> meets_box p.shape x0 y0 x1 y1) l then
@@ -699,12 +716,18 @@ let find (t : Build.tables) : t =
   let candidates s =
     if Int_tbl.length cells = 0 then []
     else begin
-      let l = ref [] in
+      let seen = Int_tbl.create 16 and l = ref [] in
       iter_cells s (fun c ->
-          List.iter
-            (fun p ->
-              if meets p.shape s && not (List.memq p !l) then l := p :: !l)
-            (Option.value (Int_tbl.find_opt cells c) ~default:[]));
+          match Int_tbl.find_opt cells c with
+          | None -> ()
+          | Some ps ->
+              List.iter
+                (fun p ->
+                  if meets p.shape s && not (Int_tbl.mem seen p.key) then begin
+                    Int_tbl.add seen p.key ();
+                    l := p :: !l
+                  end)
+                ps);
       !l
     end
   in
@@ -754,77 +777,78 @@ let find (t : Build.tables) : t =
     ~tags:[ "roof:shape"; "building:material"; "building:facade:material" ]
     ~near:(fun box -> has_candidate box.x0 box.y0 box.x1 box.y1)
     (fun find s key ->
-      let near = candidates s in
-      let own = height find in
-      let n = ref 0 and covered = ref 0 and on = ref [] in
-      if not (List.is_empty near) then begin
-        for i = 0 to samples - 1 do
-          for j = 0 to samples - 1 do
-            let at a b k = a + ((b - a) * ((2 * k) + 1) / (2 * samples)) in
-            let x = at s.x0 s.x1 i and y = at s.y0 s.y1 j in
-            if inside s x y then begin
-              incr n;
-              match List.filter (fun p -> inside p.shape x y) near with
-              | [] -> ()
-              | over ->
-                  incr covered;
-                  List.iter
-                    (fun p ->
-                      if Option.is_none p.around then p.around <- own;
-                      if not (List.memq p !on) then on := p :: !on)
-                    over
-            end
-          done
-        done;
-        (* The small ones, between the samples. *)
-        List.iter
-          (fun p ->
-            let b = p.shape in
-            if
-              (not (List.memq p !on))
-              && inside s ((b.x0 + b.x1) / 2) ((b.y0 + b.y1) / 2)
-            then begin
-              on := p :: !on;
-              if Option.is_none p.around then p.around <- own
-            end)
-          near
-      end;
-      let whole =
-        (* Said by the mapper: all of it is in its parts. *)
-        match find "building:part" with
-        | Some "no" -> !covered > 0
-        | _ -> false
-      in
-      if whole || (!n > 0 && float !covered >=. covered_from *. float !n) then
-        buildings := key :: !buildings
-      else if not (underground find) then begin
-        List.iter (fun p -> p.carried <- true) !on;
-        let roof =
-          roof ~whole:true find ~size:(1e-7 *. 111_200. *. float (s.y1 - s.y0))
-        and glass = of_glass find in
-        if glass || (Option.is_some roof && Array.length s.rings = 2) then
-          (* The levels said are those under the roof. *)
-          let top =
-            match (own, roof) with
-            | Some h, Some (_, r) when Option.is_none (find "height") ->
-                Some (h +. r)
-            | _ -> own
-          in
-          parts :=
-            {
-              key;
-              shape = s;
-              base = 0.;
-              top;
-              roof;
-              glass;
-              glass_roof = glass_roof find;
-              metal_roof = metal_roof find;
-              whole = true;
-              around = None;
-              carried = false;
-            }
-            :: !parts
+      if not (underground find) then begin
+        let near = candidates s in
+        let own = height find in
+        let n = ref 0 and covered = ref 0 and on = ref [] in
+        if not (List.is_empty near) then begin
+          for i = 0 to samples - 1 do
+            for j = 0 to samples - 1 do
+              let at a b k = a + ((b - a) * ((2 * k) + 1) / (2 * samples)) in
+              let x = at s.x0 s.x1 i and y = at s.y0 s.y1 j in
+              if inside s x y then begin
+                incr n;
+                match List.filter (fun p -> inside p.shape x y) near with
+                | [] -> ()
+                | over ->
+                    incr covered;
+                    List.iter
+                      (fun p ->
+                        if Option.is_none p.around then p.around <- own;
+                        if not (List.memq p !on) then on := p :: !on)
+                      over
+              end
+            done
+          done;
+          (* The small ones, between the samples. *)
+          List.iter
+            (fun p ->
+              let b = p.shape in
+              if
+                (not (List.memq p !on))
+                && inside s ((b.x0 + b.x1) / 2) ((b.y0 + b.y1) / 2)
+              then begin
+                on := p :: !on;
+                if Option.is_none p.around then p.around <- own
+              end)
+            near
+        end;
+        let whole =
+          (* Said by the mapper: all of it is in its parts. *)
+          match find "building:part" with
+          | Some "no" -> !covered > 0
+          | _ -> false
+        in
+        if whole || (!n > 0 && float !covered >=. covered_from *. float !n) then
+          buildings := key :: !buildings
+        else begin
+          List.iter (fun p -> p.carried <- true) !on;
+          let roof = roof ~whole:true find ~size:(dome_size s)
+          and glass = of_glass find in
+          if glass || (Option.is_some roof && Array.length s.rings = 2) then
+            (* The levels said are those under the roof. *)
+            let top =
+              match (own, roof) with
+              | Some h, Some (_, r) when Option.is_none (find "height") ->
+                  Some (h +. r)
+              | _ -> own
+            in
+            parts :=
+              {
+                key;
+                shape = s;
+                base = 0.;
+                top;
+                roof;
+                glass;
+                glass_roof = glass_roof find;
+                metal_roof = metal_roof find;
+                whole = true;
+                around = None;
+                carried = false;
+              }
+              :: !parts
+        end
       end);
   (* -1: by its parts, whatever its class. *)
   List.iter (fun k -> Int_tbl.replace out k (-1, -1)) !buildings;
@@ -877,48 +901,65 @@ let find (t : Build.tables) : t =
     !parts;
   { parts = out; steps }
 
+module Seed = struct
+  let def = Table.define "bp_steps_seed"
+  let chunk = Table.int def "chunk"
+end
+
 let steps (_t : Build.tables) by_parts =
   let module M = Markings in
   let entries =
     Int_tbl.fold (fun k (_, l) acc -> (k, l) :: acc) by_parts.steps []
-    |> List.sort (fun (a, _) (b, _) -> Int.compare a b)
+    |> Array.of_list
   in
-  let bounds a =
-    Array.fold_left
-      (fun (lo, hi) x -> ((if x < lo then x else lo), if x > hi then x else hi))
-      (max_int, min_int) a
-  in
-  let rows =
-    List.concat_map
-      (fun (k, l) ->
-        let osm_type = if k land 1 = 1 then "relation" else "way"
-        and osm_id = k lsr 1 in
-        List.map
-          (fun ({ sx; sy; _ } as st) ->
-            let x0, x1 = bounds sx and y0, y1 = bounds sy in
-            (osm_type, osm_id, st, x0, x1, y0, y1))
-          l)
-      entries
-  in
-  let col d f = Table.values d (List.map f rows) in
-  Table.build M.def
-    [
-      col M.cls (fun (_, _, st, _, _, _, _) -> st.cls);
-      col M.bucket (fun (_, _, st, _, _, _, _) -> st.bucket);
-      col M.osm_type (fun (ty, _, _, _, _, _, _) -> ty);
-      col M.osm_id (fun (_, id, _, _, _, _, _) -> id);
-      col M.lons (fun (_, _, st, _, _, _, _) -> Array.to_list st.sx);
-      col M.lats (fun (_, _, st, _, _, _, _) -> Array.to_list st.sy);
-      col M.parts (fun (_, _, st, _, _, _, _) -> Array.to_list st.srings);
-      col M.polygons (fun (_, _, st, _, _, _, _) -> Array.to_list st.spolygons);
-      col M.min_lon (fun (_, _, _, x0, _, _, _) -> x0);
-      col M.min_lat (fun (_, _, _, _, _, y0, _) -> y0);
-      col M.max_lon (fun (_, _, _, _, x1, _, _) -> x1);
-      col M.max_lat (fun (_, _, _, _, _, _, y1) -> y1);
-      col M.hilbert (fun (_, _, _, x0, x1, y0, y1) ->
-          Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2));
-    ]
-  |> Q.scan
+  Array.sort (fun (a, _) (b, _) -> Int.compare a b) entries;
+  let n = Array.length entries in
+  if n = 0 then Table.build M.def [] |> Q.scan
+  else
+    let chunk_size = 2048 in
+    let n_chunks = (n + chunk_size - 1) / chunk_size in
+    let seed =
+      Table.build Seed.def
+        [ Table.values Seed.chunk (List.init n_chunks Fun.id) ]
+    in
+    let bounds a =
+      Array.fold_left
+        (fun ((lo : int), (hi : int)) x ->
+          ((if x < lo then x else lo), if x > hi then x else hi))
+        (max_int, min_int) a
+    in
+    Q.scan seed
+    |> Q.flat_map_batch "building_steps" M.def [ Seed.chunk ] (fun b out ->
+        let chunk_c = Slice.Int.of_slice (Batch.column b Seed.chunk) in
+        fun row ->
+          let c = Slice.Int.get chunk_c row in
+          let lo = c * chunk_size in
+          let hi = min n (lo + chunk_size) in
+          for idx = lo to hi - 1 do
+            let k, l = entries.(idx) in
+            let osm_type = if k land 1 = 1 then "relation" else "way"
+            and osm_id = k lsr 1 in
+            List.iter
+              (fun ({ cls; bucket; sx; sy; srings; spolygons } : step) ->
+                let x0, x1 = bounds sx and y0, y1 = bounds sy in
+                let o = Rows.record out in
+                Record.set_int o M.cls cls;
+                Record.set_int o M.bucket bucket;
+                Record.set_string o M.osm_type osm_type;
+                Record.set_int o M.osm_id osm_id;
+                Record.set_int_array o M.lons sx;
+                Record.set_int_array o M.lats sy;
+                Record.set_int_array o M.parts srings;
+                Record.set_int_array o M.polygons spolygons;
+                Record.set_int o M.min_lon x0;
+                Record.set_int o M.min_lat y0;
+                Record.set_int o M.max_lon x1;
+                Record.set_int o M.max_lat y1;
+                Record.set_int o M.hilbert
+                  (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2));
+                Rows.commit out)
+              l
+          done)
 
 (* All the pieces of a roof at one place, that of the roof: they stay in order, in the same
    chunk (but for a cut between them), where the light of each needs its neighbours. *)

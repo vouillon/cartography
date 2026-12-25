@@ -1140,6 +1140,18 @@ let named_manifest_tests () =
     (named ~version:Route_pack.cells_version name);
   refused "a name of another type"
     (manifest ~version:Route_pack.named_version [ ("data_file", u32 [ 1 ]) ]);
+  (* Huge ng must be refused cleanly without 8 * ng int overflow. *)
+  refused "sizes ng too large"
+    (Bytes.to_string
+       (Map_format.Container.to_bytes ~magic:Route_pack.cells_magic
+          ~version:Route_pack.cells_version
+          [
+            ("frame", f64 [ 0.; 0.; 0.; 0.; 1.; 1.; 1. ]);
+            ("profiles", Bytes "");
+            ( "sizes",
+              u32 [ 0; 0; 0; 1; 0; 1 lsl 27; 0; 0; 0; 0; 0; 0; 50; 0; 1000; 0 ]
+            );
+          ]));
   (* What a client from before does. *)
   (match
      Map_format.Container.read ~magic:Route_pack.cells_magic

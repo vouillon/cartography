@@ -133,9 +133,9 @@ pub fn build_group_reusing(
     previous: Option<&GroupPartition>,
 ) -> Result<(Cch<'static>, BuildTimes, GroupPartition, Option<Stats>), String> {
     let order = |sym: &SymGraph, lon: &[i32], lat: &[i32], vertex: Option<&[u32]>| {
-        let ids: Vec<u64> = match vertex {
-            None => nodes.to_vec(),
-            Some(v) => v.iter().map(|&u| nodes[u as usize]).collect(),
+        let ids: std::borrow::Cow<'_, [u64]> = match vertex {
+            None => std::borrow::Cow::Borrowed(nodes),
+            Some(v) => std::borrow::Cow::Owned(v.iter().map(|&u| nodes[u as usize]).collect()),
         };
         let (nd, base, cells, cut_options, stats) = match previous {
             Some(prev) => {
@@ -161,6 +161,55 @@ pub fn build_group_reusing(
         Ok((nd, (partition, stats)))
     };
     build_group_with(g, names, cfg, order).map(|(cch, times, (p, s))| (cch, times, p, s))
+}
+
+/// Like [`build_group_reusing`], taking ownership of `nodes` and `previous`
+/// and delivering the resulting partition to `on_partition` before
+/// contraction begins so all partition memory is freed ahead of contraction.
+pub fn build_group_reusing_with<T>(
+    g: &Graph,
+    names: &[&str],
+    cfg: &OrderConfig,
+    nodes: Vec<u64>,
+    previous: Option<GroupPartition>,
+    on_partition: impl FnOnce(GroupPartition, Option<Stats>) -> T,
+) -> Result<(Cch<'static>, BuildTimes, T), String> {
+    let order = |sym: &SymGraph, lon: &[i32], lat: &[i32], vertex: Option<&[u32]>| {
+        let ids: Vec<u64> = match vertex {
+            None => nodes,
+            Some(v) => {
+                let filtered: Vec<u64> = v.iter().map(|&u| nodes[u as usize]).collect();
+                drop(nodes);
+                filtered
+            }
+        };
+        let (nd, base, cells, cut_options, stats) = match previous {
+            Some(mut prev) => {
+                let r = reuse(sym, &ids, lon, lat, &prev, cfg, &Limits::default())?;
+                let cut = std::mem::take(&mut prev.cut_options);
+                drop(prev);
+                (r.nd, r.base, r.cells, cut, Some(r.stats))
+            }
+            None => {
+                let nd = nested_dissection(sym, lon, lat, cfg);
+                let base = separator_sizes(sym, &nd);
+                (nd, base, Vec::new(), String::new(), None)
+            }
+        };
+        let partition = GroupPartition {
+            profiles: names.join(","),
+            order_options: cfg.key(),
+            nodes: nd.order.iter().map(|&u| ids[u as usize]).collect(),
+            tree: nd.tree.clone(),
+            base,
+            cut_options,
+            cells,
+        };
+        drop(ids);
+        let ret = on_partition(partition, stats);
+        Ok((nd, ret))
+    };
+    build_group_with(g, names, cfg, order)
 }
 
 /// Builds a topology with the order `order` gives for its undirected graph,
