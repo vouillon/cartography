@@ -44,6 +44,10 @@ val set_bearing : t -> float -> unit
 
 val max_pitch : float
 val set_pitch : t -> float -> unit
+
+val rise : t -> float
+(** How much of its height the ground is drawn with: next to nothing when seen from
+    above, as the flat map, then more with the pitch, up to 1. Never 0. *)
 val tilted : t -> bool
 
 val eye_distance : t -> float

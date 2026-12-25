@@ -79,6 +79,10 @@ let set_pitch c pitch =
 
 let tilted c = c.pitch >. 0.
 
+let rise c =
+  let t = Float.min 1. (c.pitch /. 25.) in
+  Float.max 0.001 (t *. t *. (3. -. (2. *. t)))
+
 (* A vertical angle of view of 37 degrees. *)
 let eye_distance c = 1.5 *. c.height
 

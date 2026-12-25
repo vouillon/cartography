@@ -18,6 +18,9 @@ type t = {
   heights : WebGL.texture Js.t;  (** Of the ground, metres. *)
   layers : layer list;  (** Those of the texture, the finest first. *)
   eye : float * float * float;  (** In this space. *)
+  raise_ : float * float;
+      (** What stands on the ground: by how much it is raised, and how much of the true
+          height of what is very high. *)
 }
 
 val unit_ : int
@@ -32,6 +35,7 @@ val make :
   half_height:float ->
   y:float ->
   px_per_metre:float ->
+  flat:float ->
   heights:WebGL.texture Js.t ->
   layers:layer list ->
   t

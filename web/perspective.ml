@@ -12,6 +12,7 @@ type t = {
   heights : WebGL.texture Js.t;
   layers : layer list;
   eye : float * float * float;
+  raise_ : float * float;
 }
 
 let unit_ = 8
@@ -28,6 +29,9 @@ uniform highp vec3 u_box_x[4];
 uniform highp vec3 u_box_y[4];
 uniform highp vec2 u_middle_at[4];
 uniform highp vec3 u_eye;
+// Of what stands on the ground: by how much it is raised, and how much of the true
+// height of what is very high.
+uniform highp vec2 u_raise;
 highp float ground(highp vec2 p) {
   highp vec3 q = vec3(p, 1.0);
   // The finest that has the place; each has 1 as its second value where it is known.
@@ -58,7 +62,13 @@ highp vec4 tilted(highp vec2 p, highp float metres) {
 
 (* From the ground, as the screen when seen from above: CSS pixels to the right, up and
    above, from the centre. *)
-let make (cam : Camera.t) ~half_width ~half_height ~y ~px_per_metre ~heights
+let raised (cam : Camera.t) ~flat =
+  let d = Camera.eye_distance cam in
+  let t = Float.min 1. (cam.pitch /. 25.) in
+  let t = t *. t *. (3. -. (2. *. t)) in
+  (((flat *. d *. (1. -. t)) +. t) /. Camera.rise cam, t)
+
+let make (cam : Camera.t) ~half_width ~half_height ~y ~px_per_metre ~flat ~heights
     ~layers =
   let d = Camera.eye_distance cam in
   let c = cam.tcos and s = cam.tsin in
@@ -78,6 +88,7 @@ let make (cam : Camera.t) ~half_width ~half_height ~y ~px_per_metre ~heights
       |] [@ocamlformat "disable"];
     heights;
     layers;
+    raise_ = raised cam ~flat;
     eye = (0., ((-.d *. s) -. y) /. half_height, d *. c /. k);
   }
 
@@ -104,6 +115,8 @@ let set (gl : Gl.ctx) p tilt =
           gl##uniform2f (u (name "u_middle_at" i)) (Js.float mx) (Js.float my);
           gl##uniform1f (u (name "u_above" i)) (Js.float above))
         t.layers;
+      let up, truth = t.raise_ in
+      gl##uniform2f (u "u_raise") (Js.float up) (Js.float truth);
       let x, y, z = t.eye in
       gl##uniform3f (u "u_eye") (Js.float x) (Js.float y) (Js.float z);
       gl##activeTexture (gl##._TEXTURE0 + unit_);

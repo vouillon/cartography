@@ -174,7 +174,8 @@ void main() {
   float c = look(u_afar, u_views[4], u_views[5]);
   if (u_count >= 4) look(u_far1, u_views[6], u_views[7]);
   if (u_count >= 5) look(u_far2, u_views[8], u_views[9]);
-  float haze = 1.0 - exp(-pow(v_away / u_haze.w, 1.3));
+  // None around what is looked at.
+  float haze = 1.0 - exp(-pow(max(0.0, v_away - u_line.z) / u_haze.w, 1.3));
   float seen = 1.0 - left;
   if (seen <= 0.0) discard;
   vec3 colour = sum / seen;
@@ -410,6 +411,7 @@ let perspective (t : t) (cam : Camera.t) (v : views) ~h0 ~px_per_metre
         })
   in
   Perspective.make cam ~half_width ~half_height ~y ~px_per_metre
+    ~flat:(Extrude.flat_rate ~zoom:cam.zoom)
     ~heights:t.heights ~layers
 
 (* Where there is no height, the level of the sea, that counts very little against the
@@ -738,7 +740,7 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~dark
           (Camera.pixels_per_unit cam /. Camera.pixels_per_unit c))
     [ "u_near"; "u_middle"; "u_afar"; "u_far1"; "u_far2" ];
   (* In the mountains, one sees tens of kilometres away. *)
-  four "u_haze" r g b (Float.max (45_000. *. px_per_metre) (7. *. d));
+  four "u_haze" r g b (Float.max (14_000. *. px_per_metre) (2.4 *. d));
   (let from = Float.floor cam.zoom -. 4. in
    let units = 0.32 *. Map_format.Mercator.pixels_per_unit ~zoom:from in
    let up = units *. px_per_metre /. Camera.pixels_per_unit cam in

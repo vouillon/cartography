@@ -43,7 +43,8 @@ vec4 placed(vec2 p, float lift) {
   if (u_tilted == 1) {
     // The true height: undoes [drawn].
     float metres = 1000.0 * lift;
-    return tilted(p, metres > 60.0 ? 60.0 + (metres - 60.0) / 0.4 : metres);
+    float high = metres > 60.0 ? 60.0 + (metres - 60.0) / 0.4 : metres;
+    return tilted(p, u_raise.x * mix(metres, high, u_raise.y));
   }
   float w = 1.0 - lift;
   return vec4(p, -1.32 + 2.31 * w, w);
@@ -543,6 +544,7 @@ let grown ~zoom = Float.max 0. (Float.min 1. ((zoom -. from_zoom) /. 0.7))
 
 (* From this zoom on, they lean no more: a roof would hide what is around it. *)
 let still_zoom = 18.
+let flat_rate ~zoom = Float.pow 2. (Float.min 0. (still_zoom -. zoom)) /. eye
 let prog t part = List.assq part t.progs
 let program t part = (prog t part).p
 
@@ -640,9 +642,7 @@ let use t part v =
     if Option.is_some v.tilt then one "u_rate" (0.001 *. grown)
     else
     one "u_rate"
-      (grown *. v.px_per_metre
-      *. Float.pow 2. (Float.min 0. (still_zoom -. zoom))
-      /. (eye *. dpr))
+      (grown *. v.px_per_metre *. flat_rate ~zoom /. dpr)
   and shadow () =
     let x, y = v.towards in
     four "u_shadow" (x, y, 0.6 *. v.px_per_metre, 36. *. dpr)

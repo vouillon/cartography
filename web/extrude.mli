@@ -10,6 +10,10 @@ val create : Gl.ctx -> quads:Quads.t -> width:int -> grain:string option -> t
 (** [width]: of the textures of points, a power of 2. [grain]: the GLSL of
     [vec4 paper_fill(vec4)], the grain of the paper. *)
 
+val flat_rate : zoom:float -> float
+(** In the map seen from above: the part of the distance to the eye that a building goes up,
+    per CSS pixel of its height. *)
+
 val from_zoom : float
 (** Flat at this zoom, their whole height 0.7 further. *)
 

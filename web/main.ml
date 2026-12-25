@@ -102,6 +102,8 @@ type app = {
   mutable update_compass : unit -> unit;
   mutable turning : bool;  (** By a gesture in progress. *)
   mutable pitch : float;  (** Wanted; the camera's follows. *)
+  mutable pitch_speed : float;  (** Degrees per second. *)
+  mutable pitch_time : float;
   mutable pitch_kept : float;  (** The one the camera has reached. *)
   mutable base : float;
       (** The height of the centre of the view tilted, metres; nan: that of the
@@ -239,12 +241,12 @@ let set_ground app tilt =
     app.base <- Float.nan;
   if Float.is_nan app.base then
     Option.iter (fun h -> app.base <- h) (at cam.cx cam.cy);
-  let k = Tree_layer.ground app.frame cam.cy in
-  let around h0 =
-    cam.ground <-
-      (fun x y ->
-        match at x y with Some h -> (h -. h0) *. k | None -> -.h0 *. k)
+  let whole = Tree_layer.ground app.frame cam.cy in
+  let k = whole *. Camera.rise cam in
+  let rises k h0 x y =
+    match at x y with Some h -> (h -. h0) *. k | None -> -.h0 *. k
   in
+  let around h0 = cam.ground <- rises k h0 in
   let base () = if Float.is_nan app.base then 0. else app.base in
   around (base ());
   let d = Camera.eye_distance cam in
@@ -276,7 +278,7 @@ let set_ground app tilt =
     List.for_all
       (fun t ->
         let x, y = Camera.unturn cam 0. (-.t *. d *. Float.sin a /. s) in
-        (cam.ground (cam.cx +. x) (cam.cy +. y) *. s) +. (least *. t *. d)
+        (rises whole h0 (cam.cx +. x) (cam.cy +. y) *. s) +. (least *. t *. d)
         <. t *. d *. Float.cos a)
       [ 0.3; 0.45; 0.6; 0.8; 1. ]
   in
@@ -297,16 +299,40 @@ let set_ground app tilt =
   let chosen = app.pitch <>. app.pitch_kept in
   let target = allowed ~least:(if chosen then 0.3 else 0.1) app.pitch in
   let step = target -. cam.pitch in
+  let time = now () in
+  let dt =
+    if app.pitch_speed =. 0. then 0.008
+    else Float.max 0.001 (Float.min 0.034 ((time -. app.pitch_time) /. 1000.))
+  in
+  app.pitch_time <- time;
   let moving = Float.abs step >. 0.05 in
+  (* A spring that does not swing: it starts as gently as it ends, in the same time
+     whatever the rate of the frames. *)
   let step =
-    if chosen then 0.18 *. step
-    else Float.max (-0.6) (Float.min 0.6 (0.18 *. step))
+    if not moving then begin
+      app.pitch_speed <- 0.;
+      step
+    end
+    else begin
+      (* Close to the fingers; slower when the button is pressed. *)
+      let w = if app.turning then 22. else 11. in
+      let e = Float.exp (-.w *. dt) in
+      let b = (app.pitch_speed -. (w *. step)) *. dt in
+      let left = (b -. step) *. e in
+      app.pitch_speed <- (app.pitch_speed -. (w *. b)) *. e;
+      let next = step +. left in
+      if chosen then next
+      else
+        let most = 36. *. dt in
+        Float.max (-.most) (Float.min most next)
+    end
   in
   Camera.set_pitch cam (if moving then cam.pitch +. step else target);
   if (not moving) && not (Float.is_nan app.base) then begin
     app.pitch <- target;
     app.pitch_kept <- target
   end;
+  cam.ground <- rises (whole *. Camera.rise cam) h0;
   (h0, moving)
 
 let tilted_views app =
@@ -395,7 +421,8 @@ let draw_tilted app tilt r l =
   let px_per_metre =
     Tree_layer.ground app.frame cam.cy *. Camera.pixels_per_unit cam
   in
-  let place = Terrain_view.perspective tilt.view cam v ~h0 ~px_per_metre in
+  let place = Terrain_view.perspective tilt.view cam v ~h0
+      ~px_per_metre:(px_per_metre *. Camera.rise cam) in
   let haze =
     match app.theme with
     | Map_theme.Dark -> (0.09, 0.11, 0.15)
@@ -861,6 +888,7 @@ let install_input app =
                            else if Float.abs (my -. sy) >. 14. then
                              tilting := `Yes;
                            (match !tilting with `Yes -> true | _ -> false)) ->
+                    app.turning <- true;
                     app.pitch <-
                       Float.max 0.
                         (Float.min Camera.max_pitch
@@ -4327,6 +4355,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       update_scale = (fun () -> ());
       update_compass = ignore;
       pitch = 0.;
+      pitch_speed = 0.;
+      pitch_time = 0.;
       pitch_kept = 0.;
       base = Float.nan;
       tilting = false;
