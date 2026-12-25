@@ -30,6 +30,7 @@ type part =
   | Shadow  (** Those of the walls on the ground. *)
   | Shadow_ends  (** Those of the roofs: fills. *)
   | Roofs
+  | Bevel  (** Ungrained roof pass for bevel stencil and sunlit highlight. *)
   | Walls
   | Edges
   | Slopes  (** The roofs that are not flat ({!Slopes}). *)
@@ -90,8 +91,18 @@ val rows_texture : Gl.ctx -> width:int -> Bytes.t -> WebGL.texture Js.t
 (** Two bytes per point, the low one first: the row of its style. As wide as the
     textures of points. *)
 
+val rows_texture_of_view :
+  Gl.ctx -> width:int -> Typed_array.uint8Array Js.t -> int -> WebGL.texture Js.t
+(** Zero-copy {!rows_texture} from a row-padded [Uint8Array] view
+    ([2 * padded] bytes). *)
+
 val corners_texture : Gl.ctx -> width:int -> Bytes.t -> WebGL.texture Js.t
 (** Of {!Slopes.corners}. *)
+
+val corners_texture_of_view :
+  Gl.ctx -> width:int -> Typed_array.uint8Array Js.t -> int -> WebGL.texture Js.t
+(** Zero-copy {!corners_texture} from a row-padded [Uint8Array] view
+    ([4 * padded] bytes). *)
 
 val shadow_px : metres:float -> px_per_metre:float -> dpr:float -> float
 (** The length of a shadow, device pixels. *)

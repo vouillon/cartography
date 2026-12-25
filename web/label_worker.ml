@@ -1867,8 +1867,9 @@ let on_draw st (d : Js.Unsafe.any) =
     Text_atlas.draw_batch ~canvas ~ctx ~paths ~icons ~styles d
   in
   let n =
-    (Js.Unsafe.coerce (Js.Unsafe.get msg (Js.string "bufs"))
-      : Js.Unsafe.any Js.js_array Js.t)##.length
+    (Js.Unsafe.coerce (Js.Unsafe.get msg (Js.string "rects"))
+      : Typed_array.float64Array Js.t)##.length
+    / 5
   in
   Js.Unsafe.set msg (Js.string "op") (str "drawn");
   Js.Unsafe.set msg (Js.string "n") (inj n);

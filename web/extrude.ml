@@ -147,25 +147,40 @@ let paper = function
 
 (* With the steps of the grain from the vertices ({!roof_grain}). *)
 let leaning_paper grain =
-  let given = "uniform vec4 u_grain" in
+  let match_prefix line =
+    if String.starts_with ~prefix:"uniform highp vec4 u_grain" line then
+      Some line.[String.length "uniform highp vec4 u_grain"]
+    else if String.starts_with ~prefix:"uniform vec4 u_grain" line then
+      Some line.[String.length "uniform vec4 u_grain"]
+    else None
+  in
   paper grain |> String.split_on_char '\n'
   |> List.map (fun line ->
-      if String.starts_with ~prefix:given line then
-        let i = line.[String.length given] in
-        Printf.sprintf
-          "flat in highp vec4 v_grain%c;\n#define u_grain%c v_grain%c" i i i
-      else line)
+      match match_prefix line with
+      | Some i ->
+          Printf.sprintf
+            "flat in highp vec4 v_grain%c;\n#define u_grain%c v_grain%c" i i i
+      | None -> line)
   |> String.concat "\n"
 
 let roof_fragment grain =
   {|#version 300 es
-precision highp float;
+precision mediump float;
 flat in mediump vec4 v_colour;
 out vec4 o_colour;
 |}
   ^ leaning_paper grain
-  ^ {|uniform float u_opacity;
+  ^ {|uniform mediump float u_opacity;
 void main() { o_colour = paper_fill(v_colour) * u_opacity; }
+|}
+
+let bevel_fragment =
+  {|#version 300 es
+precision mediump float;
+flat in mediump vec4 v_colour;
+uniform mediump float u_opacity;
+out vec4 o_colour;
+void main() { o_colour = v_colour * u_opacity; }
 |}
 
 let segment =
@@ -177,13 +192,13 @@ const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
 
 let slope_fragment grain =
   {|#version 300 es
-precision highp float;
+precision mediump float;
 flat in mediump vec4 v_colour;
 in mediump float v_shade;
 out vec4 o_colour;
 |}
   ^ leaning_paper grain
-  ^ {|uniform float u_opacity;
+  ^ {|uniform mediump float u_opacity;
 void main() { o_colour = paper_fill(vec4(min(vec3(1.0), v_colour.rgb * v_shade), v_colour.a)) * u_opacity; }
 |}
 
@@ -219,13 +234,19 @@ void main() {
   int seg = u_first + gl_VertexID / 6, corner = corners[gl_VertexID % 6];
   vec2 a = point(seg), b = point(seg + 1);
   v_light = vec2(0.0);
+  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
+  a = u_scale * (a - u_centre);
+  b = u_scale * (b - u_centre);
+  // Lift only moves points further from the origin, so segments outside a side stay outside.
+  if ((a.x > 1.0 && b.x > 1.0) || (a.x < -1.0 && b.x < -1.0)
+      || (a.y > 1.0 && b.y > 1.0) || (a.y < -1.0 && b.y < -1.0)) {
+    gl_Position = nowhere;
+    return;
+  }
   vec4 style = style_of(seg);
   v_colour = colour_of(style);
   v_shades = mix(u_low, u_high, darker(style.y)) * vec3(1.0, 1.0, at_foot);
   float foot = lift_of(style.x), roof = lift_of(style.y);
-  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
-  a = u_scale * (a - u_centre);
-  b = u_scale * (b - u_centre);
   vec2 d = (b - a) * u_half_viewport;
   vec2 n = vec2(-d.y, d.x) / max(length(d), 1e-6);
   if (dot(n, a * u_half_viewport) > 0.0) n = -n;
@@ -243,7 +264,7 @@ void main() {
 (* Less of the sky is seen from the foot of a wall. *)
 let wall_fragment grain =
   {|#version 300 es
-precision highp float;
+precision mediump float;
 flat in mediump vec4 v_colour;
 flat in mediump vec3 v_shades;
 in mediump vec2 v_light;
@@ -295,15 +316,21 @@ void main() {
   int seg = u_first + gl_VertexID / 6, corner = corners[gl_VertexID % 6];
   vec2 a = point(seg), b = point(seg + 1);
   v_across = 0.0;
+  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
   vec4 style = style_of(seg);
   float lift = lift_of(style.y);
-  v_colour = colour_of(style);
-  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
   float k = 1.0 / (1.0 - lift);
   vec2 pa = u_scale * (a - u_centre) * u_half_viewport * k;
   vec2 pb = u_scale * (b - u_centre) * u_half_viewport * k;
-  vec2 t = (pb - pa) / max(length(pb - pa), 1e-6);
   float r = u_half_width + 1.0;
+  vec2 lim = u_half_viewport + r;
+  if ((pa.x > lim.x && pb.x > lim.x) || (pa.x < -lim.x && pb.x < -lim.x)
+      || (pa.y > lim.y && pb.y > lim.y) || (pa.y < -lim.y && pb.y < -lim.y)) {
+    gl_Position = nowhere;
+    return;
+  }
+  v_colour = colour_of(style);
+  vec2 t = (pb - pa) / max(length(pb - pa), 1e-6);
   v_across = (corner & 2) == 2 ? r : -r;
   vec2 p = ((corner & 1) == 1 ? pb + t * u_half_width : pa - t * u_half_width)
          + vec2(-t.y, t.x) * v_across;
@@ -337,9 +364,17 @@ void main() {
   vec2 a = point(seg), b = point(seg + 1);
   v_strength = 0.0;
   if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
+  vec2 pa = u_scale * (a - u_centre), pb = u_scale * (b - u_centre);
+  vec2 sh = u_scale * shift_of(style_of(seg).y);
+  vec2 lo = min(pa, pb) + min(vec2(0.0), sh);
+  vec2 hi = max(pa, pb) + max(vec2(0.0), sh);
+  if (lo.x > 1.0 || hi.x < -1.0 || lo.y > 1.0 || hi.y < -1.0) {
+    gl_Position = nowhere;
+    return;
+  }
   bool far = (corner & 2) == 2;
   v_strength = far ? 0.5 : 1.0;  // [tip]
-  gl_Position = placed(u_scale * (((corner & 1) == 1 ? b : a) + (far ? shift_of(style_of(seg).y) : vec2(0.0)) - u_centre), 0.0);
+  gl_Position = placed(((corner & 1) == 1 ? pb : pa) + (far ? sh : vec2(0.0)), 0.0);
 }
 |}
 
@@ -392,6 +427,7 @@ type part =
   | Shadow
   | Shadow_ends
   | Roofs
+  | Bevel
   | Walls
   | Edges
   | Slopes
@@ -431,6 +467,7 @@ type t = {
   mutable styles : WebGL.texture Js.t option;
   none : WebGL.texture Js.t;  (** Without shade. *)
   mutable contact_tex : WebGL.texture Js.t option;
+  phases : Typed_array.float32Array Js.t;
 }
 
 (* The units before are those of the map and of the routes. *)
@@ -454,7 +491,7 @@ let create gl ~quads ~width ~grain =
     let lines, slopes =
       match part with
       | Walls | Edges -> (true, false)
-      | Contact | Shadow | Shadow_ends | Roofs -> (false, false)
+      | Contact | Shadow | Shadow_ends | Roofs | Bevel -> (false, false)
       | Slopes -> (false, true)
       | Slope_walls -> (true, true)
     in
@@ -488,6 +525,7 @@ let create gl ~quads ~width ~grain =
         prog Shadow "shadows of buildings" shadow_vertex shadow_fragment;
         prog Shadow_ends "shadows of roofs" shadow_end_vertex plain_fragment;
         prog Roofs "roofs" (roof_vertex ~has_grain) (roof_fragment grain);
+        prog Bevel "roof bevel" (roof_vertex ~has_grain:false) bevel_fragment;
         prog Walls "walls" (wall_vertex ~slopes:false) (wall_fragment grain);
         prog Edges "roof edges" edge_vertex edge_fragment;
         prog Slopes "slopes" (slope_vertex ~has_grain) (slope_fragment grain);
@@ -509,6 +547,7 @@ let create gl ~quads ~width ~grain =
        gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._R8_ 1 1;
        tex);
     contact_tex = None;
+    phases = new%js Typed_array.float32Array 10;
   }
 
 let metres ~cls ~level =
@@ -639,12 +678,15 @@ let use t part v =
     if t.has_grain then begin
       let z0 = Float.floor zoom in
       four "u_seen" (zoom, z0, v.grain_px z0, 0.);
-      let phases =
-        Array.init 5 (fun i -> v.phase (z0 +. float i))
-        |> Array.to_list
-        |> List.concat_map (fun (x, y) -> [ Js.float x; Js.float y ])
-      in
-      gl##uniform2fv (loc "u_phases") (Js.array (Array.of_list phases))
+      for i = 0 to 4 do
+        let x, y = v.phase (z0 +. float i) in
+        Typed_array.set t.phases (2 * i) (Js.float x);
+        Typed_array.set t.phases ((2 * i) + 1) (Js.float y)
+      done;
+      ignore
+        (Js.Unsafe.meth_call gl "uniform2fv"
+           [| Js.Unsafe.inject (loc "u_phases"); Js.Unsafe.inject t.phases |]
+          : Js.Unsafe.any)
     end
   and walls () =
     let low, high = walls_shades ~dark:v.dark in
@@ -665,6 +707,12 @@ let use t part v =
   | Roofs ->
       rate ();
       roof ();
+      four "u_over" (0., 0., 0., -1.);
+      gl##uniform2f (loc "u_bevel") (Js.float 0.) (Js.float 0.)
+  | Bevel ->
+      rate ();
+      one "u_opacity" grown;
+      four "u_over" (0., 0., 0., -1.);
       gl##uniform2f (loc "u_bevel") (Js.float 0.) (Js.float 0.)
   | Walls | Slope_walls ->
       rate ();
@@ -691,20 +739,17 @@ let set_over t colour =
     | None -> { r = 0.; g = 0.; b = 0.; a = -1. }
   in
   t.gl##uniform4f
-    (uniform t (prog t Roofs) "u_over")
+    (uniform t (prog t Bevel) "u_over")
     (Js.float c.r) (Js.float c.g) (Js.float c.b) (Js.float c.a)
 
 let set_bevel t dx dy =
   t.gl##uniform2f
-    (uniform t (prog t Roofs) "u_bevel")
+    (uniform t (prog t Bevel) "u_bevel")
     (Js.float dx) (Js.float dy)
 
 (* [data]: [size] bytes a point. *)
-let bytes_texture (gl : Gl.ctx) ~width ~size ~internal ~format data =
-  let n = Bytes.length data / size in
-  let height = max 1 ((n + width - 1) / width) in
-  let padded = Bytes.make (size * width * height) (Char.chr 0) in
-  Bytes.blit data 0 padded 0 (Bytes.length data);
+let bytes_texture_view (gl : Gl.ctx) ~width ~size ~internal ~format padded view =
+  let height = max 1 ((padded + width - 1) / width) in
   let tex = gl##createTexture in
   gl##activeTexture gl##._TEXTURE0;
   gl##bindTexture gl##._TEXTURE_2D_ tex;
@@ -712,18 +757,34 @@ let bytes_texture (gl : Gl.ctx) ~width ~size ~internal ~format data =
   gl##texStorage2D gl##._TEXTURE_2D_ 1 internal width height;
   if size = 2 then gl##pixelStorei gl##._UNPACK_ALIGNMENT_ 2;
   gl##texSubImage2D_fromView gl##._TEXTURE_2D_ 0 0 0 width height format
-    gl##._UNSIGNED_BYTE_
-    (Typed_array.Bytes.to_uint8Array padded);
+    gl##._UNSIGNED_BYTE_ view;
   if size = 2 then gl##pixelStorei gl##._UNPACK_ALIGNMENT_ 4;
   tex
 
+let bytes_texture (gl : Gl.ctx) ~width ~size ~internal ~format data =
+  let n = Bytes.length data / size in
+  let height = max 1 ((n + width - 1) / width) in
+  let padded = Bytes.make (size * width * height) (Char.chr 0) in
+  Bytes.blit data 0 padded 0 (Bytes.length data);
+  bytes_texture_view gl ~width ~size ~internal ~format (width * height)
+    (Typed_array.Bytes.to_uint8Array padded)
+
 let corners_texture (gl : Gl.ctx) ~width data =
   bytes_texture gl ~width ~size:4 ~internal:gl##._RGBA8_ ~format:gl##._RGBA data
+
+let corners_texture_of_view (gl : Gl.ctx) ~width view padded =
+  bytes_texture_view gl ~width ~size:4 ~internal:gl##._RGBA8_ ~format:gl##._RGBA
+    padded view
 
 let rows_texture (gl : Gl.ctx) ~width data =
   bytes_texture gl ~width ~size:2 ~internal:gl##._RG8_
     ~format:(Js.Unsafe.get gl (Js.string "RG"))
     data
+
+let rows_texture_of_view (gl : Gl.ctx) ~width view padded =
+  bytes_texture_view gl ~width ~size:2 ~internal:gl##._RG8_
+    ~format:(Js.Unsafe.get gl (Js.string "RG"))
+    padded view
 
 let set_chunk t part ~points ~rows ~corners x y =
   let gl = t.gl in

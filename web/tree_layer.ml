@@ -19,7 +19,7 @@ uniform vec2 u_rot;          // cosine and sine of the bearing
 uniform float u_ppu;         // device pixels per metre
 uniform vec2 u_half;         // half the viewport, device pixels
 uniform float u_min_radius;  // device pixels
-uniform float u_shadow;
+uniform mediump float u_shadow;
 out vec2 v_q;                // from the centre of the crown, on the screen: its radius is 1
 out vec2 v_g;                // the same, on the ground
 flat out float v_radius;     // device pixels
@@ -30,61 +30,79 @@ void main() {
   vec2 p = vec2(d.x * u_rot.x - d.y * u_rot.y, d.x * u_rot.y + d.y * u_rot.x);
   float r = max(a_tree.z * u_ppu, u_min_radius);
   float k = 1.12 + 1. / r;
+  // The light comes from the top left of the screen, as the relief's.
+  p += u_shadow * r * vec2(0.30, -0.36);
+  float pad = k * r;
+  if (abs(p.x) > u_half.x + pad || abs(p.y) > u_half.y + pad) {
+    gl_Position = vec4(2., 2., 2., 1.);
+    return;
+  }
   v_q = a_corner * k;
   v_g = vec2(v_q.x * u_rot.x + v_q.y * u_rot.y, v_q.y * u_rot.x - v_q.x * u_rot.y);
   v_radius = r;
   v_seed = fract(a_tree.w);
   v_conifer = step(1., a_tree.w);
-  // The light comes from the top left of the screen, as the relief's.
-  p += u_shadow * r * vec2(0.30, -0.36);
   gl_Position = vec4((p + v_q * r) / u_half, 0., 1.);
 }
 |}
 
 let fragment =
   {|#version 300 es
-precision highp float;
+precision mediump float;
 in vec2 v_q;
 in vec2 v_g;
 flat in float v_radius;
 flat in float v_seed;
 flat in float v_conifer;
+uniform mediump sampler2D u_noise;
 uniform vec4 u_colour;       // not premultiplied
 uniform vec4 u_conifer;
 uniform vec4 u_shadow_colour;
-uniform float u_shadow;
+uniform mediump float u_shadow;
 out vec4 o;
-float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float noise(vec2 p) {
-  vec2 i = floor(p), f = p - i;
+float noise(highp vec2 p) {
+  highp vec2 i = floor(p);
+  vec2 f = vec2(p - i);
   f = f * f * (3. - 2. * f);
-  return mix(mix(hash(i), hash(i + vec2(1., 0.)), f.x),
-             mix(hash(i + vec2(0., 1.)), hash(i + vec2(1., 1.)), f.x), f.y);
+  vec4 h = texelFetch(u_noise, ivec2(i) & 255, 0);
+  return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
 }
 void main() {
+  float len = length(v_q);
+  float pad = u_shadow > 0.5 ? max(1., 0.12 * v_radius) : 1.;
+  float bound = (v_conifer > 0.5 ? 1.09 : 1.125) + 0.5 * pad / v_radius;
+  if (len >= bound) discard;
   // Small crowns are plain discs; a conifer is told by its outline, sooner.
   float detail = v_conifer > 0.5 ? smoothstep(2.5, 6., v_radius) : smoothstep(4., 10., v_radius);
-  float a = atan(v_g.y, v_g.x);
-  float edge = 1. + detail * (0.055 * sin(5. * a + v_seed * 40.)
-                              + 0.045 * sin(8. * a + v_seed * 97.)
-                              + 0.025 * sin(13. * a + v_seed * 61.));
-  // A conifer: pointed branches around the top of the tree.
+  float edge = v_conifer > 0.5 ? 1.04 : 1.;
   float ray = 0.;
-  if (v_conifer > 0.5) {
-    float n = 9. + floor(v_seed * 3.99);
-    ray = abs(fract(a * n / 6.2831853 + v_seed * 5.) - 0.5) * 2.;
-    edge = 1.04 - detail * (0.30 * ray + 0.05 * sin(3. * a + v_seed * 40.));
+  if (detail > 0.0) {
+    float a = atan(v_g.y, v_g.x);
+    if (v_conifer > 0.5) {
+      float n = 9. + floor(v_seed * 3.99);
+      ray = abs(fract(a * n / 6.2831853 + v_seed * 5.) - 0.5) * 2.;
+      edge = 1.04 - detail * (0.30 * ray + 0.05 * sin(3. * a + v_seed * 40.));
+    } else {
+      edge = 1. + detail * (0.055 * sin(5. * a + v_seed * 40.)
+                            + 0.045 * sin(8. * a + v_seed * 97.)
+                            + 0.025 * sin(13. * a + v_seed * 61.));
+    }
   }
-  float len = length(v_q);
   if (u_shadow > 0.5) {
-    float soft = max(1., 0.12 * v_radius);
-    float c = clamp((edge - len) * v_radius / soft + 0.5, 0., 1.);
+    float c = clamp((edge - len) * v_radius / pad + 0.5, 0., 1.);
+    if (c <= 0.0) discard;
     o = vec4(u_shadow_colour.rgb, 1.) * (u_shadow_colour.a * c);
     return;
   }
   float cover = clamp((edge - len) * v_radius + 0.5, 0., 1.);
-  float leaves = noise(v_g * 2.6 + v_seed * 53.) * 0.65
-               + noise(v_g * 5.5 + v_seed * 19.) * 0.35 - 0.5;
+  if (cover <= 0.0) discard;
+  float leaves = 0.;
+  if (detail > 0.0) {
+    highp vec2 g = v_g;
+    highp float s = v_seed;
+    leaves = noise(g * 2.6 + s * 53.) * 0.65
+           + noise(g * 5.5 + s * 19.) * 0.35 - 0.5;
+  }
   float light = dot(v_q, vec2(-0.62, 0.78));
   float k = 1. + (v_seed - 0.5) * 0.14
           + detail * (0.17 * light + 0.38 * leaves - 0.12 * smoothstep(0.75, 1., len / edge));
@@ -128,6 +146,8 @@ let now () = Js.to_float Performance.performance##now
 
 let create (gl : Gl.ctx) frame =
   let p = Gl.program gl ~name:"trees" ~vertex ~fragment in
+  gl##useProgram p;
+  gl##uniform1i (Gl.uniform gl p "u_noise") 2;
   let vao = gl##createVertexArray in
   gl##bindVertexArray vao;
   let corners = new%js Typed_array.float32Array 8 in

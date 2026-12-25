@@ -7,6 +7,7 @@ let vertex =
   {|#version 300 es
 uniform vec4 u_bounds; // device pixels from the centre of the view, north up
 uniform mat2 u_view;   // to clip space, turned by the bearing
+uniform float u_depth; // NDC z for Early-Z rejection under water/sea/buildings
 uniform vec3 u_uv;    // offset and scale within the resident ancestor
 uniform vec3 u_scale; // top Mercator ordinate (radians), span, texels/equatorial metre
 out vec2 uv;
@@ -15,7 +16,7 @@ void main() {
   vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
   uv = u_uv.xy + u_uv.z * corner;
   v_invMetres = u_scale.z * cosh(u_scale.x - u_scale.y * uv.y);
-  gl_Position = vec4(u_view * mix(u_bounds.xy, u_bounds.zw, corner), 0., 1.);
+  gl_Position = vec4(u_view * mix(u_bounds.xy, u_bounds.zw, corner), u_depth, 1.);
 }
 |}
 
@@ -265,6 +266,7 @@ type layer = {
   mutable retry_timer : bool;
   bounds : [ `vec4 ] WebGL.uniformLocation Js.t;
   view : [ `mat2 ] WebGL.uniformLocation Js.t;
+  depth : Js.number_t WebGL.uniformLocation Js.t;
   rot : [ `vec2 ] WebGL.uniformLocation Js.t;
   uv : [ `vec3 ] WebGL.uniformLocation Js.t;
   height : [ `vec2 ] WebGL.uniformLocation Js.t;
@@ -371,6 +373,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     source;
     bounds = uniform "u_bounds";
     view = uniform "u_view";
+    depth = uniform "u_depth";
     rot = uniform "u_rot";
     uv = uniform "u_uv";
     height = uniform "u_height";
@@ -954,7 +957,7 @@ let bind_mask (gl : Gl.ctx) l (cam : Camera.t) =
     l.mask_view <- Some ({ cam with cx = cam.cx }, w, h)
   end
 
-let draw t frame ~dark (cam : Camera.t) =
+let draw t frame ~dark ?(depth = 0.) (cam : Camera.t) =
   if cam.width <=. 0. || cam.height <=. 0. || cam.dpr <=. 0. then 0
   else
     match t.state with
@@ -973,6 +976,7 @@ let draw t frame ~dark (cam : Camera.t) =
         let dev_ppu = Camera.pixels_per_unit cam *. cam.dpr in
         gl##useProgram l.program;
         gl##bindVertexArray_ Js.null;
+        gl##uniform1f l.depth (Js.float depth);
         let has_gaps = not (List.is_empty l.gaps) in
         gl##uniform1i l.has_gaps (if has_gaps then 1 else 0);
         if has_gaps then bind_mask gl l cam
