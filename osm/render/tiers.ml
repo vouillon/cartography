@@ -201,8 +201,8 @@ module Cls_out = struct
 end
 
 (* A table of areas (multipolygons), classified by dictionary-coded tags. *)
-let areas ?keep ?(heights = false) table ~keys ~values ~osm_type ~osm_id ~lons
-    ~lats ~rings ~polygons ~box ~hilbert =
+let areas ?keep ?(heights = false) ?(by_parts = Building_parts.none) table ~keys
+    ~values ~osm_type ~osm_id ~lons ~lats ~rings ~polygons ~box ~hilbert =
   let keep = match keep with Some f -> f | None -> fun c -> c >= 0 in
   Q.scan table
   |> Q.flat_map_batch ~at_most_one:true "classify_area" Cls_out.def
@@ -219,8 +219,11 @@ let areas ?keep ?(heights = false) table ~keys ~values ~osm_type ~osm_id ~lons
                  Record.set o Cls_out.cls c;
                  Record.set o Cls_out.bucket
                    (if heights && Style.is_building c then building row else 0)))
-  |> common ~cls:Cls_out.cls ~bucket:Cls_out.bucket ~osm_type ~osm_id
-       ~closed:(E.bool true) ~lons ~lats ~parts:rings ~polygons ~box ~hilbert
+  |> common
+       ~cls:(Building_parts.cls by_parts Cls_out.cls)
+       ~bucket:(Building_parts.bucket by_parts Cls_out.bucket)
+       ~osm_type ~osm_id ~closed:(E.bool true) ~lons ~lats ~parts:rings
+       ~polygons ~box ~hilbert
 
 (* The tier's bucket of a feature ({!Layering.tier_bucket}): no one-way bit in a tier
    without arrows, no level in a tier without casings. *)
@@ -566,6 +569,17 @@ let materialize_coarse_polygons db (t : Build.tables) (tiers : tier array) =
       Some (Db.table db coarse_polygons_path ~def:Coarse_poly.def)
     end
 
+(* Of the features made when the map is built ({!Markings}, {!Building_parts}). *)
+let made closed q =
+  let module M = Markings in
+  q
+  |> common ~cls:M.cls ~bucket:M.bucket ~osm_type:M.osm_type ~osm_id:M.osm_id
+       ~closed:(E.bool closed) ~lons:M.lons ~lats:M.lats ~parts:M.parts
+       ~polygons:M.polygons
+       ~box:(M.min_lon, M.min_lat, M.max_lon, M.max_lat)
+       ~hilbert:M.hilbert
+
+(* With each source, the key of its pieces when it is not that of their box ({!box_key}). *)
 let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
     ?tier (t : Build.tables) =
   let keep =
@@ -576,6 +590,10 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
   (* The last tier has the heights of the buildings, and the markings. *)
   let detailed =
     match tier with Some tr -> tr.max_zoom =. infinity | None -> true
+  in
+  let by_parts =
+    if detailed && Option.is_none coarse_polygons then Building_parts.find t
+    else Building_parts.none
   in
   let poly_source =
     match coarse_polygons with
@@ -625,58 +643,61 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
               | _ -> (poly_tbl, poly_cls, E.int 0)
             in
             Q.scan poly_tbl
-            |> common ~cls:poly_cls ~bucket ~osm_type:P.osm_type
-                 ~osm_id:P.osm_id ~closed:(E.bool true) ~lons:P.lons
-                 ~lats:P.lats ~parts:P.rings ~polygons:P.polygons
+            |> common
+                 ~cls:(Building_parts.cls by_parts poly_cls)
+                 ~bucket:(Building_parts.bucket by_parts bucket)
+                 ~osm_type:P.osm_type ~osm_id:P.osm_id ~closed:(E.bool true)
+                 ~lons:P.lons ~lats:P.lats ~parts:P.rings ~polygons:P.polygons
                  ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
                  ~hilbert:P.hilbert
         | None ->
-            areas ?keep ~heights:detailed t.polygons ~keys:P.tag_keys
+            areas ?keep ~heights:detailed ~by_parts t.polygons ~keys:P.tag_keys
               ~values:P.tag_values ~osm_type:P.osm_type ~osm_id:P.osm_id
               ~lons:P.lons ~lats:P.lats ~rings:P.rings ~polygons:P.polygons
               ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
               ~hilbert:P.hilbert)
   in
   let flags = Build.route_flags t and networks = Build.route_networks t in
-  [ poly_source ]
-  @ (match lines with
-    | Some table ->
-        [
-          joined
-            ?route_flags:(if shared_routes then Some flags else None)
-            ?tier table;
-        ]
-    | None ->
-        [
-          raw_lines
-            ?route_flags:(if shared_routes then None else Some networks)
-            ?tier
-            (module F.Lines)
-            t.lines;
-          raw_lines ?tier (module F.Coastlines) t.coastlines;
-        ])
-  @ [
-      areas ?keep t.sea ~keys:F.Sea.tag_keys ~values:F.Sea.tag_values
-        ~osm_type:F.Sea.osm_type ~osm_id:F.Sea.osm_id ~lons:F.Sea.lons
-        ~lats:F.Sea.lats ~rings:F.Sea.rings ~polygons:F.Sea.polygons
-        ~box:(F.Sea.min_lon, F.Sea.min_lat, F.Sea.max_lon, F.Sea.max_lat)
-        ~hilbert:F.Sea.hilbert;
-    ]
+  (([ poly_source ]
+   @ (match lines with
+     | Some table ->
+         [
+           joined
+             ?route_flags:(if shared_routes then Some flags else None)
+             ?tier table;
+         ]
+     | None ->
+         [
+           raw_lines
+             ?route_flags:(if shared_routes then None else Some networks)
+             ?tier
+             (module F.Lines)
+             t.lines;
+           raw_lines ?tier (module F.Coastlines) t.coastlines;
+         ])
+   @ [
+       areas ?keep t.sea ~keys:F.Sea.tag_keys ~values:F.Sea.tag_values
+         ~osm_type:F.Sea.osm_type ~osm_id:F.Sea.osm_id ~lons:F.Sea.lons
+         ~lats:F.Sea.lats ~rings:F.Sea.rings ~polygons:F.Sea.polygons
+         ~box:(F.Sea.min_lon, F.Sea.min_lat, F.Sea.max_lon, F.Sea.max_lat)
+         ~hilbert:F.Sea.hilbert;
+     ]
+   @
+   if detailed then
+     [ made false (Markings.pitches t); made false (Markings.crossings t) ]
+   else [])
+  |> List.map (fun q -> (None, q)))
   @
   if detailed then
-    List.map
-      (fun q ->
-        let module M = Markings in
-        q
-        |> common ~cls:M.cls ~bucket:M.bucket ~osm_type:M.osm_type
-             ~osm_id:M.osm_id ~closed:(E.bool false) ~lons:M.lons ~lats:M.lats
-             ~parts:M.parts ~polygons:M.polygons
-             ~box:(M.min_lon, M.min_lat, M.max_lon, M.max_lat)
-             ~hilbert:M.hilbert)
-      [ Markings.pitches t; Markings.crossings t ]
+    [
+      ( Some (Building_parts.place by_parts),
+        made true (Building_parts.steps t by_parts) );
+    ]
   else []
 
-let sources ?lines ?tier t = sources_with ~filter_tier:false ?lines ?tier t
+let sources ?lines ?tier t =
+  List.map snd (sources_with ~filter_tier:false ?lines ?tier t)
+
 let classified ?lines ?tier t = Q.union (sources ?lines ?tier t)
 
 (* ---- The row function: simplify, drop, shatter ---- *)
@@ -4033,6 +4054,39 @@ let transformed ?grid stats tier q =
          Piece.fallback;
        ]
 
+(* At the places given instead of their own. *)
+let placed place q =
+  match place with
+  | None -> q
+  | Some place ->
+      q
+      |> Q.select
+           [
+             cls_col;
+             bucket_col;
+             osm_type_col;
+             osm_id_col;
+             Piece.piece;
+             Piece.closed;
+             Piece.lons;
+             Piece.lats;
+             Piece.parts;
+             Piece.polygons;
+             Piece.min_lon;
+             Piece.min_lat;
+             Piece.max_lon;
+             Piece.max_lat;
+             E.as_ "hilbert" place;
+             Piece.fallback;
+           ]
+
+let roofs tables by_parts tier =
+  made true (Building_parts.steps tables by_parts)
+  |> transformed (new_collector ()) tier
+  |> placed (Some (Building_parts.place by_parts))
+  |> Q.bind Feature.def
+  |> Q.order_by [ Feature.hilbert; Feature.osm_type; Feature.osm_id ]
+
 let query ?(shared_routes = false) ?coarse_polygons ?lines ?grid tables tier =
   let stats = new_collector () in
   let all_classes =
@@ -4043,7 +4097,7 @@ let query ?(shared_routes = false) ?coarse_polygons ?lines ?grid tables tier =
   let q =
     Q.union
       (List.map
-         (fun source ->
+         (fun (place, source) ->
            let s =
              if all_classes then source
              else
@@ -4051,7 +4105,7 @@ let query ?(shared_routes = false) ?coarse_polygons ?lines ?grid tables tier =
                |> Q.filter
                     (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
            in
-           s |> transformed ?grid stats tier)
+           s |> transformed ?grid stats tier |> placed place)
          (sources_with ~shared_routes ~filter_tier:true ?coarse_polygons ?lines
             ~tier tables))
     |> Q.bind Feature.def

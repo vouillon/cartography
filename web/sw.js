@@ -25,6 +25,9 @@
 const CACHE = 'osm-ng-shell-v1';
 const DATA = /\.(map|mapidx|chunks|rcells|rchunks|routing|pack|dempack)$/;
 
+// Files named after their contents (web/deploy.py for those of data/).
+const NAMED = /\.wasm\.assets\/|\/data\/\w+-[0-9a-f]{16}\.wasm$/;
+
 const STATE = 'osm-ng-shell-state';
 const BUILD = 'osm-ng-shell-build-';
 const scope = self.registration.scope;
@@ -73,7 +76,7 @@ async function fetchFile(cache, kept, path, hash) {
   for (const get of tries) {
     const resp = await get();
     if (!resp || resp.status !== 200) continue;
-    const named = path.includes('.wasm.assets/') && resp.url === url;
+    const named = NAMED.test(url) && resp.url === url;
     const whole = named ? resp.clone() : null;
     const body = await resp.arrayBuffer();
     if ((await sha256(body)) !== hash) {
@@ -147,7 +150,7 @@ async function clean() {
   const shell = await caches.open(CACHE);
   const own = new Set((await (await caches.open(BUILD + s.current)).keys()).map((r) => r.url));
   for (const r of await shell.keys())
-    if (own.has(r.url) || r.url.includes('.wasm.assets/')) await shell.delete(r);
+    if (own.has(r.url) || NAMED.test(r.url)) await shell.delete(r);
 }
 
 const isPage = (url) => url.href.split(/[?#]/)[0] === scope || url.pathname === new URL(absolute('index.html')).pathname;

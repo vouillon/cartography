@@ -2003,6 +2003,7 @@ let chunk_range_tests () =
       c_max_edge_points = 0;
       c_chunks_bytes = offsets.(5);
       c_chunk_parts = [||];
+      c_data = None;
       c_index_bytes = 0.;
       c_bytes = 0;
     }
@@ -2019,6 +2020,166 @@ let chunk_range_tests () =
   expect 2 2147484000. 2147483000;
   expect 3 4294967000. 117303000;
   expect 4 4412270000. 972
+
+(* A manifest that names its data. *)
+let named_manifest_tests () =
+  let open Bigarray in
+  let u32 l =
+    Map_format.Container.U32
+      (Array1.of_array int32 c_layout (Array.of_list (List.map Int32.of_int l)))
+  and f64 l =
+    Map_format.Container.F64
+      (Array1.of_array float64 c_layout (Array.of_list l))
+  in
+  let ints name = (name, u32 []) in
+  let manifest ?(version = Route_pack.plain_version) extra =
+    Bytes.to_string
+      (Map_format.Container.to_bytes ~magic:Route_pack.cells_magic ~version
+         ([
+            ("frame", f64 [ 0.; 0.; 0.; 0.; 1.; 1.; 1. ]);
+            ("profiles", Bytes "");
+            ("sizes", u32 [ 0; 0; 0; 1; 0; 0; 0; 0; 0; 0; 0; 0; 50; 0; 1000; 0 ]);
+            ("metric_group", u32 [ 0 ]);
+            ("chunk_kind", Bytes "");
+            ("chunk_offset", f64 []);
+            ("chunk_hash", Bytes "");
+            ("piece_metric_first", u32 [ 0 ]);
+            ("piece_geom_first", u32 [ 0 ]);
+          ]
+         @ List.map ints
+             [
+               "group";
+               "piece_parent";
+               "piece_nodes";
+               "piece_arcs";
+               "piece_chunk";
+               "piece_metric_chunk";
+               "piece_geom_chunk";
+               "chunk_id";
+               "chunk_arg0";
+               "chunk_arg1";
+               "chunk_len";
+             ]
+         @ extra))
+  in
+  let named ?(version = Route_pack.named_version) ?(extra = []) name =
+    manifest ~version (("data_file", Map_format.Container.Bytes name) :: extra)
+  in
+  let read s =
+    Route_pack.read_cells_manifest (Map_format.Container.source_of_string s)
+  in
+  let version s = Int32.to_int (String.get_int32_le s 8) in
+  let refused what s =
+    match read s with
+    | _ -> failwith (what ^ ": accepted")
+    | exception Map_format.Container.Format_error _ -> ()
+  in
+  let files ?(query = "") what s ~manifest expected =
+    let index, chunks = Route_pack.cells_files (read s) ~manifest in
+    if
+      index <> expected ^ ".rcellsidx" ^ query
+      || chunks <> expected ^ ".rchunks" ^ query
+    then failwith (Printf.sprintf "%s: %s, %s" what index chunks)
+  in
+  let plain = manifest [] in
+  if Option.is_some (read plain).c_data then failwith "a name from nowhere";
+  files "no name" plain ~manifest:"https://a.b/data/france.rcells"
+    "https://a.b/data/france";
+  (match
+     Route_pack.cells_files (read plain) ~manifest:"data/france.rcells?v=1.2/3"
+   with
+  | "data/france.rcellsidx?v=1.2/3", "data/france.rchunks?v=1.2/3" -> ()
+  | a, b -> failwith (a ^ ", " ^ b));
+  let name = "france-20261222.rchunks" in
+  List.iter
+    (fun (extra, parts) ->
+      let s = named ~extra name in
+      let m = read s in
+      if m.c_data <> Some name || m.c_chunk_parts <> parts then
+        failwith "named: not read back";
+      files "named" s ~manifest:"data/france.rcells" "data/france-20261222";
+      files "named, a query" s
+        ~manifest:"https://a.b/data/france.rcells?v=1/2#3"
+        "https://a.b/data/france-20261222";
+      files "named, here" s ~manifest:"france.rcells" "./france-20261222")
+    [ ([], [||]); ([ ("chunk_parts", f64 [ 400.; 700. ]) ], [| 400.; 700. |]) ];
+  (* With turn restrictions, the same version with a name and without. *)
+  let restricted = Route_pack.cells_version in
+  let s = manifest ~version:restricted [] in
+  if Option.is_some (read s).c_data then failwith "9: a name from nowhere";
+  files "9, no name" s ~manifest:"data/france.rcells?v=1" "data/france"
+    ~query:"?v=1";
+  let s = named ~version:restricted name in
+  if (read s).c_data <> Some name then failwith "9, named: not read back";
+  files "9, named" s ~manifest:"data/france.rcells?v=1" "data/france-20261222";
+  refused "a later version" (manifest ~version:(restricted + 1) []);
+  let good =
+    [ "a.rchunks"; "\xc3\x8ele.rchunks"; String.make 247 'a' ^ ".rchunks" ]
+  and bad =
+    [
+      "";
+      ".rchunks";
+      "france";
+      "france.chunks";
+      "../france.rchunks";
+      "/etc/france.rchunks";
+      "a\\france.rchunks";
+      "https:france.rchunks";
+      "france?.rchunks";
+      "france#.rchunks";
+      "france%2f.rchunks";
+      "fran ce.rchunks";
+      "france\n.rchunks";
+      "france\000.rchunks";
+      "france\127.rchunks";
+      "france\255.rchunks";
+      ".france.rchunks";
+      String.make 248 'a' ^ ".rchunks";
+    ]
+  in
+  List.iter
+    (fun s ->
+      if (read (named s)).c_data <> Some s then failwith ("refused: " ^ s))
+    good;
+  List.iter
+    (fun s ->
+      refused (Printf.sprintf "%S" s) (named s);
+      refused (Printf.sprintf "9: %S" s) (named ~version:restricted s))
+    bad;
+  refused "the version without the name"
+    (manifest ~version:Route_pack.named_version []);
+  refused "the name without the version"
+    (named ~version:Route_pack.plain_version name);
+  refused "a name of another type"
+    (manifest ~version:Route_pack.named_version [ ("data_file", u32 [ 1 ]) ]);
+  (* What a client from before does. *)
+  (match
+     Map_format.Container.read ~magic:Route_pack.cells_magic
+       ~version:Route_pack.plain_version
+       (Map_format.Container.source_of_string (named name))
+   with
+  | _ -> failwith "an older client reads a named manifest"
+  | exception Map_format.Container.Format_error _ -> ());
+  (* Damaged anywhere: refused, or read with a good name. *)
+  let st = Random.State.make [| 7 |] in
+  let s = named name in
+  for _ = 1 to 20_000 do
+    let b = Bytes.of_string s in
+    for _ = 0 to Random.State.int st 3 do
+      Bytes.set b
+        (Random.State.int st (Bytes.length b))
+        (Char.chr (Random.State.int st 256))
+    done;
+    let n =
+      if Random.State.int st 10 = 0 then Random.State.int st 1000 else 0
+    in
+    let b = Bytes.sub_string b 0 (Bytes.length b - n) in
+    match read b with
+    | { c_data = Some s; _ } when Map_format.Parts.is_name s -> ()
+    | { c_data = None; _ } when version b = restricted -> ()
+    | _ -> failwith "a damaged manifest: read without a good name"
+    | exception Map_format.Container.Format_error _ -> ()
+  done
 
 (* Multi-stripe CSR test: exercises both direct-scan (<= 4 stripes) and bucketed (> 4
    stripes) paths on 1 and 4 domains and verifies byte-for-byte identity with in-memory. *)
@@ -2107,6 +2268,7 @@ let () =
       :: unit "delays" delay_tests
       :: unit "profile groups and older packs" group_tests
       :: unit "chunk ranges past 2 GiB" chunk_range_tests
+      :: unit "manifests that name their data" named_manifest_tests
       :: unit "bucketed striped CSR (1 & 4 domains)" striped_bucketed_csr_test
       :: unit "slopes: models" slope_model_tests
       :: unit "slopes: profiles of edges" slope_piece_tests

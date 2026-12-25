@@ -15,7 +15,7 @@ val open_ : exports -> Typed_array.arrayBuffer Js.t -> t
 (** Opens a monolithic routing pack.
     @raise Failure if the runtime rejects it. *)
 
-(** {1 Cell packs (format 8 or 7, M10 phase 3)} *)
+(** {1 Cell packs (format 7 to 9, M10 phase 3)} *)
 
 module Int_tbl : Hashtbl.S with type key = int
 
@@ -53,16 +53,11 @@ val open_any :
   url:string ->
   t Promise.t
 (** Opens a monolithic pack ({!open_}), or a cell pack manifest ([NAME.rcells];
-    index [NAME.rcellsidx], chunks [NAME.rchunks]). *)
+    index and chunks: {!Route_pack.cells_files}). *)
 
 val open_cells :
-  ?store:Store.t ->
-  exports ->
-  Typed_array.arrayBuffer Js.t ->
-  index_url:string ->
-  chunks_url:string ->
-  t
-(** Opens a cell pack's root manifest; nothing is loaded yet. *)
+  ?store:Store.t -> exports -> Typed_array.arrayBuffer Js.t -> url:string -> t
+(** Opens a cell pack's root manifest, found at [url]; nothing is loaded yet. *)
 
 val cells : t -> cells option
 

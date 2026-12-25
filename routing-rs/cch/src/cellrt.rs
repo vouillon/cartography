@@ -1,4 +1,4 @@
-//! Routing on a cell pack ([`crate::cells`], format 8 or 7): on-demand manifest index
+//! Routing on a cell pack ([`crate::cells`], formats 7 to 9): on-demand manifest index
 //! pages (`OSMRCPAG`), path-wise precomputed separator pieces (`OSMRSEPP` +
 //! per-metric `OSMRSEPM`), self-contained cells (`OSMRCELL`), and shared edge
 //! geometry chunks (`OSMRGEOM`).

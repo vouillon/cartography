@@ -2,7 +2,6 @@ let magic = "OSMCHAIN"
 let version = 1
 let fixed = 32
 let max_steps = 1000
-let max_name = 255
 let max_length = 1 lsl 20
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 
@@ -19,22 +18,10 @@ let name ~data ~identity =
     (Filename.remove_extension data)
     (Patch_set.hex identity)
 
-(* In the directory of the map, whatever a file says: these names are put in URLs. *)
-let is_name s =
-  let n = String.length s in
-  n > 0 && n <= max_name
-  && (not (Char.equal s.[0] '.'))
-  && String.for_all
-       (function
-         | '/' | '\\' | '?' | '#' | '%' | ':' | '\000' .. '\032' | '\127' ->
-             false
-         | _ -> true)
-       s
-
 let is_step s =
   String.length s.old_identity = 16
   && String.length s.new_identity = 16
-  && is_name s.data
+  && Parts.is_name s.data
   && s.start_length > Patch_set.fixed
   && s.start_length <= s.index_length
   && s.index_length <= Patch_set.max_part

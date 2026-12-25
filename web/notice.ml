@@ -8,7 +8,8 @@ let reload () =
   Back.stop ();
   Dom_html.window##.location##reload
 
-let shown = ref false
+(* The notice shown, and whether the user can close it. *)
+let shown = ref None
 
 let button cls label f =
   let b = Dom_html.createButton document in
@@ -21,9 +22,17 @@ let button cls label f =
   b
 
 let show ?(dismissable = true) ?(on_dismiss = ignore) message =
-  if not !shown then begin
-    shown := true;
+  let free =
+    match !shown with
+    | Some (el, true) when not dismissable ->
+        Dom.removeChild document##.body el;
+        true
+    | Some _ -> false
+    | None -> true
+  in
+  if free then begin
     let el = Dom_html.createDiv document in
+    shown := Some (el, dismissable);
     el##.id := Js.string "notice";
     if not dismissable then el##.className := Js.string "alone";
     el##setAttribute (Js.string "role") (Js.string "status");
@@ -34,7 +43,7 @@ let show ?(dismissable = true) ?(on_dismiss = ignore) message =
     if dismissable then begin
       let x =
         button "notice-close" "×" (fun () ->
-            shown := false;
+            shown := None;
             Dom.removeChild document##.body el;
             on_dismiss ())
       in

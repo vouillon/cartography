@@ -1,4 +1,4 @@
-(** The chunks of the routing cell pack (format 8 or 7, {!Route_pack}) with
+(** The chunks of the routing cell pack (format 9 or 7, {!Route_pack}) with
     their coding undone, as {!Chunk_unpack} does those of the map: kind
     {!Chunk_unpack.Routing}. One kind for the four chunks, which the first byte
     tells apart ([ck_kind] of the manifest): a chunk's number does not say what

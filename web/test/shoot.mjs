@@ -28,7 +28,9 @@ async function interact(cdp, session) {
   const L = await evaluate(cdp, session, '__map.unproject(300, 200)');
   const proj = () => evaluate(cdp, session, `__map.project(${L[0]}, ${L[1]})`);
   const still = async () => {
-    for (let i = 0; i < 100 && (await evaluate(cdp, session, '__map.moving ? __map.moving() : false')); i++) await sleep(20);
+    // An ease takes seconds with the long frames of software GL on a busy machine.
+    const t0 = Date.now();
+    while (Date.now() - t0 < 30000 && (await evaluate(cdp, session, '__map.moving ? __map.moving() : false'))) await sleep(20);
   };
   const z0 = (await evaluate(cdp, session, '__map.stats()')).zoom;
   await mouse('mousePressed', 300, 200, { clickCount: 1, buttons: 1 });
@@ -103,14 +105,31 @@ if (!browser) {
   console.log(JSON.stringify({ skipped: 'no headless browser started', tried }, null, 2));
   process.exit(2);
 }
+// plan.browsers: 2 to draw the pages in two browsers, if there is a slot for the second.
+const others = [];
+for (let i = 1; i < (plan.browsers || 1); i++) {
+  const b = await start(plan, tried, undefined, { wait: false });
+  if (b) others.push(b);
+}
 const results = [];
 try {
   const cdp = new Cdp(browser.ws);
   await cdp.open();
   const version = await cdp.send('Browser.getVersion');
-  for (const shot of plan.shots) results.push(await shoot(cdp, shot));
+  let next = 0;
+  const draw = async (c) => {
+    while (next < plan.shots.length) {
+      const i = next++;
+      results[i] = await shoot(c, plan.shots[i]);
+    }
+  };
+  await Promise.all([draw(cdp), ...others.map(async (b) => {
+    const c = new Cdp(b.ws);
+    await c.open();
+    await draw(c);
+  })]);
   console.log(JSON.stringify({ browser: version.product, bin: browser.bin, results }, null, 2));
 } finally {
-  await stop(browser);
+  for (const b of [browser, ...others]) await stop(b);
 }
 process.exit(0);

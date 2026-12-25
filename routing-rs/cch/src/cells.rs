@@ -1,4 +1,4 @@
-//! The routing pack in cells (format 8, M8/M10 phase 3): per profile group,
+//! The routing pack in cells (format 9, M8/M10 phase 3): per profile group,
 //! its CCH cut along its separator tree into self-contained cell chunks
 //! (`OSMRCELL`) and path-wise precomputed separator pieces (`OSMRSEPP` +
 //! per-metric `OSMRSEPM`), with edge geometry in shared chunks (`OSMRGEOM`),
@@ -25,7 +25,7 @@
 //!   0-1-2-4 StreamVByte heads ~0.3 B/arc and requiring zero global-rank
 //!   lookups during queries or unpacking.
 //!
-//! # Turn restrictions (format 8)
+//! # Turn restrictions (format 9)
 //!
 //! The topology of a group that obeys turn restrictions has copies of vertices
 //! ([`crate::copies`]). A copy comes just before its vertex in the order and
@@ -44,6 +44,15 @@
 //! - Every chunk and index page is content-hashed with [`crate::sha256::sha256_128`]
 //!   (first 16 bytes of SHA-256), matching map manifests (v8) and browser
 //!   Web Crypto (`crypto.subtle.digest('SHA-256', ...)`).
+//!
+//! # Names
+//!
+//! The chunks and the pages are in the files of the manifest's own name, unless
+//! it has a section `data_file` (`u8`), the name of the file of chunks, next to
+//! it (`DATA.rchunks`; the pages: `DATA.rcellsidx`; see [`is_data_name`]).
+//! Without turn restrictions, its version is then [`NAMED_VERSION`] instead of
+//! [`VERSION_7`]; with them it is [`VERSION`] in both cases. Nothing else
+//! changes.
 
 use crate::bp32;
 use crate::customize::{EDGE, How, NO_HOW, Pair};
@@ -67,12 +76,16 @@ pub const PIECE_METRIC_MAGIC: &[u8; 8] = b"OSMRSEPM";
 pub const CELL_MAGIC: &[u8; 8] = b"OSMRCELL";
 /// Geometry chunk magic.
 pub const GEOM_MAGIC: &[u8; 8] = b"OSMRGEOM";
-/// Format version of the manifest, and of the chunks with moved arcs
-/// ([`Moved`]).
-pub const VERSION: u32 = 8;
-/// The version before, without turn restrictions: still read. Pages and the
-/// chunks without moved arcs keep it: those that restrictions do not touch
-/// stay the same, bytes and hash, from one version to the next.
+/// Format version of a pack with turn restrictions: of its manifest, named or
+/// not, and of the chunks with moved arcs ([`Moved`]).
+pub const VERSION: u32 = 9;
+/// Version of a manifest without turn restrictions that names its data
+/// (`data_file`): a reader from before refuses it, rather than look for the
+/// chunks where they are not. No page or chunk has it.
+pub const NAMED_VERSION: u32 = 8;
+/// The version without turn restrictions: still read. Pages and the chunks
+/// without moved arcs keep it: those that restrictions do not touch stay the
+/// same, bytes and hash, from one version to the next.
 pub const VERSION_7: u32 = 7;
 /// Length of a `SHA-256/128` content hash in bytes.
 pub const HASH_BYTES: usize = 16;
@@ -157,7 +170,7 @@ pub const CHUNK_PIECE_METRIC: u8 = 2;
 /// Chunk kind tag: cell (`OSMRCELL`).
 pub const CHUNK_CELL: u8 = 3;
 
-/// A container of format 7 or 8.
+/// A page or a chunk, of format 7 or 9 (manifests: [`parse_manifest`]).
 fn parse_container<'a>(bytes: &'a [u8], magic: &[u8; 8]) -> Result<Container<'a>, Error> {
     match Container::parse(bytes, magic, VERSION) {
         Err(Error::BadVersion(VERSION_7)) => Container::parse(bytes, magic, VERSION_7),
@@ -302,7 +315,7 @@ pub fn hash64(bytes: &[u8]) -> u64 {
     h ^ (h >> 31)
 }
 
-/// The routing cell-pack manifest (format 8, or 7), supporting on-demand loading of
+/// The routing cell-pack manifest (format 7 to 9), supporting on-demand loading of
 /// `OSMRCPAG` pages into `cells` and `chunks`.
 #[derive(Clone, Debug)]
 pub struct Manifest {
@@ -356,6 +369,43 @@ pub struct Manifest {
     /// `NAME.rchunks` at chunk boundaries into `NAME.rchunks`,
     /// `NAME.001.rchunks`, ... (empty when unsplit).
     pub chunk_parts: Vec<u64>,
+    /// Name of the file of chunks (`DATA.rchunks`), when the manifest gives it.
+    pub data_file: Option<String>,
+}
+
+/// Extension of the file of chunks.
+pub const DATA_EXT: &str = ".rchunks";
+
+/// Whether `s` can name the file of chunks: next to the manifest whatever it
+/// says, and put in a URL as it is (`Parts.is_name` of the OCaml reader).
+pub fn is_data_name(s: &str) -> bool {
+    s.len() > DATA_EXT.len()
+        && s.len() <= 255
+        && s.ends_with(DATA_EXT)
+        && !s.starts_with('.')
+        && !s
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b"/\\?#%:".contains(&b))
+}
+
+/// The manifest's container, and the name of its data if it gives one.
+pub fn parse_manifest(bytes: &[u8]) -> Result<(Container<'_>, Option<&str>), Error> {
+    let parse = |version| Container::parse(bytes, MANIFEST_MAGIC, version);
+    let (c, version) = match parse(VERSION) {
+        Err(Error::BadVersion(v @ (VERSION_7 | NAMED_VERSION))) => (parse(v)?, v),
+        c => (c?, VERSION),
+    };
+    match (version, c.get("data_file").is_some()) {
+        // A reader from before would not see it, and read other files.
+        (VERSION_7, true) => return Err(Error::Invalid("data_file in an older version")),
+        (VERSION_7 | VERSION, false) => return Ok((c, None)),
+        _ => {}
+    }
+    let name = core::str::from_utf8(c.u8s("data_file", None)?)
+        .ok()
+        .filter(|s| is_data_name(s))
+        .ok_or(Error::BadSection("data_file"))?;
+    Ok((c, Some(name)))
 }
 
 /// Returns `(part_index, part_base_offset)` for virtual byte `offset`.
@@ -597,9 +647,10 @@ fn parse_cells_sections(
 }
 
 impl Manifest {
-    /// Reads and checks a root manifest of format 8 or 7 (`NAME.rcells`).
+    /// Reads and checks a root manifest of format 7, 8 or 9 (`NAME.rcells`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        let c = parse_container(bytes, MANIFEST_MAGIC)?;
+        let (c, data_file) = parse_manifest(bytes)?;
+        let data_file = data_file.map(String::from);
         let frame = c.f64s("frame", None)?;
         if frame.len() < 7 {
             return Err(Error::BadSection("frame"));
@@ -993,6 +1044,7 @@ impl Manifest {
             page_box_first,
             page_boxes,
             chunk_parts,
+            data_file,
         };
 
         // Unpaged (inline cells directly in OSMRCMAN).
@@ -1002,6 +1054,20 @@ impl Manifest {
         }
 
         Ok(mf)
+    }
+
+    /// The files of the pack whose manifest is `PREFIX.rcells`, without their
+    /// extension.
+    pub fn data_prefix(&self, prefix: &str) -> String {
+        match &self.data_file {
+            None => String::from(prefix),
+            Some(name) => {
+                let dir = prefix.rfind('/').map_or(0, |i| i + 1);
+                let mut s = String::from(&prefix[..dir]);
+                s.push_str(&name[..name.len() - DATA_EXT.len()]);
+                s
+            }
+        }
     }
 
     /// Tight cover boxes for manifest page `pg`.

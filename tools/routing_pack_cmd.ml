@@ -280,7 +280,7 @@ let routing_pack_cmd =
       & opt ~vopt:(Some 0) (some int) None
       & info [ "cells" ] ~docv:"KIB"
           ~doc:
-            "Also write the pack in cells (format 8, M10): FILE.rcells \
+            "Also write the pack in cells (format 9, M10): FILE.rcells \
              (manifest), optional FILE.rcellsidx (spatial index pages) and \
              FILE.rchunks, next to FILE.routing. Cells of at most about \
              $(docv) KiB each (routing data and geometry); without a value, \

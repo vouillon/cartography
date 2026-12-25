@@ -4,8 +4,8 @@
 # for the checks (a: warm reload without range requests; b: the server stopped, same
 # pixels and route; c: a regenerated map and cell pack, nothing stale drawn nor routed
 # on; d: eviction under a small cap; e: a map updated on the server while a region of the
-# version before is downloaded; f: region download, then offline views and routes
-# equal to native full-graph routes; g: several regions updated together; h: an
+# version before is downloaded, and its cell pack replaced by ones that name their data;
+# f: region download, then offline views and routes equal to native full-graph routes; g: several regions updated together; h: an
 # update through patches; i: a small update installed by itself; bench: frame times of a cold benchmark path with
 # the chunks from the network and from the store).
 #
@@ -27,6 +27,9 @@
 #                                        REGIONS="luxembourg paris" for a and b;
 #                                        OSM_NG_GL as the other tests, OSM_NG_BUILD_DIR;
 #                                        OFFLINE_TIMEOUT, default 5400 s: the whole run;
+#                                        JOBS=N: as many checks at a time (default: half the
+#                                        cores, 4 at most, fewer when memory is short; 1: one
+#                                        after the other, for the load times of a);
 #                                        OFFLINE_QUERY=K=V&...: added to every page's URL;
 #                                        OFFLINE_SHOT=FILE.png: the drawer with an update, in g,
 #                                        and FILE-light.png, FILE-dark.png: with the settings, in i;
@@ -36,9 +39,11 @@
 #                                        a view of all of it: h measures the update from the
 #                                        first to the last, through the patches of each to the
 #                                        next;
+#                                        OFFLINE_PAIR_PATCHES=DIR: their patches, made before
 #                                        OFFLINE_PAIR_ROUTING="OLD.rcells ... NEW.rcells": with
-#                                        as many cell packs (not split; the native reference is
-#                                        NEW.routing, if there))
+#                                        as many cell packs (with files of their own names
+#                                        (cch cell-split --name), or else not split; the
+#                                        native reference is NEW.routing, if there))
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}
 cd "$(dirname "$0")/../.."
@@ -49,8 +54,10 @@ WORK=${WORK:-$ROOT/_build-offline/run}
 export OFFLINE_DATA="$DATA" PACKS
 CHECKS=${CHECKS:-a b c d e f g h i bench}
 REGIONS=${REGIONS:-luxembourg paris}
-dune build --root . --build-dir "$BUILD" @web/site ./tools/osmq.exe
-(cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
+if [ -z "${NO_BUILD:-}" ]; then
+  dune build --root . --build-dir "$BUILD" @web/site ./tools/osmq.exe
+  (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
+fi
 # The data sets the checks need: a and b each region, c, e, g, h and i the versions of Monaco, d, f
 # and bench Luxembourg.
 sets=
@@ -132,34 +139,62 @@ if [ -n "$REGEN" ] && { has "$CHECKS" e || has "$CHECKS" g || has "$CHECKS" h ||
     done
   done
 fi
+# e: cell packs with names of their own, after v1's which has none: with an index, v4 in parts.
+if [ -n "$REGEN" ] && has "$CHECKS" e; then
+  mkdir -p "$WORK/named" "$WORK/paged"
+  CCH=${CARGO_TARGET_DIR:-$ROOT/routing-rs/target}/release/cch
+  "$CCH" cells "$PACKS/monaco.routing" "$WORK/paged/v2" --max-bytes 32768 --cells 0 --page-cells 4 > /dev/null
+  "$CCH" cells "$PACKS/monaco.routing" "$WORK/paged/v4" --max-bytes 40960 --cells 0 --page-cells 4 > /dev/null
+  "$CCH" cell-split "$WORK/paged/v2" "$WORK/named" --name regen-v2 > /dev/null
+  "$CCH" cell-split "$WORK/paged/v4" "$WORK/named" --name regen-v4 --max-bytes 80000 > /dev/null
+  map_patch "$REGEN/v1/regen.rcells" "$WORK/named/regen-v2.rcells" "$WORK/named"
+  map_patch "$WORK/named/regen-v2.rcells" "$WORK/named/regen-v4.rcells" "$WORK/named"
+fi
 if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then
   mkdir -p "$WORK/pair"
   before=
   for f in $OFFLINE_PAIR; do
     case $f in *.map) ;; *) continue ;; esac
-    for x in map mapidx chunks; do ln -s "$(realpath "${f%.map}.$x")" "$WORK/pair/"; done
-    [ -z "$before" ] || map_patch "$before" "$f" "$WORK/pair"
+    for x in "${f%.map}".map "${f%.map}".mapidx "${f%.map}".chunks "${f%.map}".[0-9][0-9][0-9].chunks; do
+      [ ! -f "$x" ] || ln -s "$(realpath "$x")" "$WORK/pair/"
+    done
+    [ -z "$before" ] || [ -n "${OFFLINE_PAIR_PATCHES:-}" ] || map_patch "$before" "$f" "$WORK/pair"
     before=$f
   done
-  # As published: the files of all the versions have the same names.
+  for f in "${OFFLINE_PAIR_PATCHES:-/nonexistent}"/*.patch*; do
+    [ ! -f "$f" ] || ln -s "$(realpath "$f")" "$WORK/pair/"
+  done
+  # As published: the manifests of all the versions have the same name, and the other files too
+  # unless the manifest names them.
   before= n=0
   for f in ${OFFLINE_PAIR_ROUTING:-}; do
     mkdir -p "$WORK/pair-routing/$n"
-    for x in rcells rcellsidx rchunks; do
-      [ ! -f "${f%.rcells}.$x" ] || ln -s "$(realpath "${f%.rcells}.$x")" "$WORK/pair-routing/$n/pair.$x"
+    for x in "${f%.rcells}".rcells "${f%.rcells}".rcellsidx "${f%.rcells}".rchunks "${f%.rcells}".[0-9][0-9][0-9].rchunks; do
+      [ -f "$x" ] || continue
+      to=pair.${x##*.}
+      case $x in *.rcells) ;; *) ! grep -qa data_file "$f" || to=$(basename "$x") ;; esac
+      ln -s "$(realpath "$x")" "$WORK/pair-routing/$n/$to"
     done
     [ -z "$before" ] || map_patch "$before" "$WORK/pair-routing/$n/pair.rcells" "$WORK/pair"
     before=$WORK/pair-routing/$n/pair.rcells n=$((n + 1))
   done
 fi
-PORT=${PORT:-8843}
+# About 1.5 GB for each check that runs: the browser, its GPU process and the server.
+if [ -z "${JOBS:-}" ]; then
+  JOBS=$(($(nproc) / 2)); [ "$JOBS" -le 4 ] || JOBS=4
+  free=$(awk '/^MemAvailable/ { print int($2 / 1500000) }' /proc/meminfo)
+  [ "$JOBS" -le "$free" ] || JOBS=$free
+  [ "$JOBS" -ge 1 ] || JOBS=1
+fi
+export JOBS
+PORT=${PORT:-$(python3 web/test/free_port.py)}
 python3 - "$WORK" "$PORT" "$ROOT" "$REGEN" "$PACKS" "${OSM_NG_GL:-swiftshader}" "$CHECKS" "$REGIONS" <<'PY'
 import json, os, sys
 work, port, root, regen, packs, gl, checks, regions = sys.argv[1:9]
 site = f'{work}/site'
 plan = {'base': f'http://127.0.0.1:{port}/', 'port': int(port), 'site': site, 'serve': f'{root}/web/serve.py',
         'log': f'{work}/http.log', 'work': work, 'gl': gl, 'relay': f'{work}/relay',
-        'checks': checks.split(), 'regions': [], 'timeout_s': int(os.environ.get('OFFLINE_TIMEOUT', '5400')),
+        'checks': checks.split(), 'jobs': int(os.environ['JOBS']), 'regions': [], 'timeout_s': int(os.environ.get('OFFLINE_TIMEOUT', '5400')),
         'query': os.environ.get('OFFLINE_QUERY', ''), 'shot': os.environ.get('OFFLINE_SHOT', '')}
 lux_native = f'{packs}/luxembourg.routing'
 if 'luxembourg' in regions.split() and os.path.exists(f'{site}/data/luxembourg.rcells'):
@@ -185,7 +220,7 @@ if regen:
     plan['regen'] = {'dir': regen, 'view': [7.4225, 43.7342, 16], 'route': [[7.4206, 43.7312], [7.4235, 43.7355]],
                      'midView': [7.4180, 43.7320, 17], 'panTo': [[7.4330, 43.7470, 17], [7.4250, 43.7400, 13], [7.4250, 43.7400, 11]],
                      'midRoute': [[7.4130, 43.7280], [7.4380, 43.7480]], 'native': f'{packs}/monaco.routing',
-                     'dated': f'{work}/dated', 'regionView': [7.4225, 43.7342, 15]}
+                     'dated': f'{work}/dated', 'named': f'{work}/named', 'regionView': [7.4225, 43.7342, 15]}
 if os.path.exists(f'{site}/data/luxembourg.rcells'):
     # d: a cap between the first view and route (1.25 MB stored) and the whole path (3.46
     # MB on December 16, under the 4 MB cap of before, which evicted 40 files with cell

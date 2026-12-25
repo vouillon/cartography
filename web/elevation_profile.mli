@@ -10,7 +10,7 @@ open Js_of_ocaml
 
 type t
 
-val create : Camera.t -> t
+val create : Camera.t -> Marks.t -> t
 
 val element : t -> Dom_html.divElement Js.t
 (** To put in the route panel. *)
@@ -59,5 +59,5 @@ val climb : t -> (float * float) option
 (** Ascent and descent in metres, changes under 3 m left out, when the height of
     most of the route is known. *)
 
-val update : t -> visible:bool -> unit
+val put : t -> visible:bool -> unit
 (** Each frame: the place pointed at, on the map. *)

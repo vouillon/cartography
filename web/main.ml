@@ -89,10 +89,12 @@ type app = {
   mutable inspect_point : float * float -> unit;
   mutable refresh_inspect : unit -> unit;
   mutable close_inspect : unit -> unit;
-  mutable update_pin : unit -> unit;
+  marks : Marks.t;
+  mutable regions : Region_overlay.t option;  (** Those downloaded. *)
+  mutable put_pin : unit -> unit;
   mutable update_compass : unit -> unit;
   mutable turning : bool;  (** By a gesture in progress. *)
-  mutable update_profile : unit -> unit;
+  mutable put_profile : unit -> unit;
   mutable track : Track.t option;
   mutable transit : Transit_layer.t option;
   mutable close_route : unit -> unit;
@@ -118,8 +120,9 @@ let resize app =
     c.dpr <- dpr;
     let w = int_of_float (Float.round (c.width *. c.dpr))
     and h = int_of_float (Float.round (c.height *. c.dpr)) in
-    if app.canvas##.width <> w then app.canvas##.width := w;
-    if app.canvas##.height <> h then app.canvas##.height := h
+    let surface = Gl.surface app.gl in
+    if surface##.width <> w then surface##.width := w;
+    if surface##.height <> h then surface##.height := h
   end
 
 let mb x = x /. 1048576.
@@ -233,16 +236,20 @@ let rec render app =
   if not app.context_lost then begin
     resize app;
     let t0 = now () in
+    Option.iter (fun r -> Region_overlay.prepare r app.cam) app.regions;
     app.stats <- draw_scene app;
-    Location.update_overlay app.location;
+    Option.iter (Region_overlay.draw ~dark:(Marks.dark ())) app.regions;
     app.update_scale ();
     app.update_offline_cta ();
-    app.update_pin ();
     app.update_compass ();
-    app.update_profile ();
+    (* The last above the others. *)
+    Option.iter (fun l -> Transit_layer.update l app.marks) app.transit;
+    Favourites.put app.favourites app.marks;
+    app.put_profile ();
     Option.iter Track.update app.track;
-    Option.iter Transit_layer.update app.transit;
-    Favourites.update app.favourites;
+    Location.put app.location app.marks;
+    app.put_pin ();
+    Marks.draw app.marks;
     let t1 = now () in
     Hud.record_frame app.hud (t1 -. t0);
     let label_anim =
@@ -270,15 +277,13 @@ let rec render app =
 and request app =
   if not (app.scheduled || app.held || app.context_lost) then begin
     app.scheduled <- true;
-    ignore
-      (window##requestAnimationFrame
-         (Js.wrap_callback (fun ts ->
-              app.scheduled <- false;
-              if not (app.held || app.context_lost) then begin
-                let moving = Motion.step app.motion (Js.to_float ts) in
-                render app;
-                if moving then request app
-              end)))
+    Frame_clock.request (fun ts ->
+        app.scheduled <- false;
+        if not (app.held || app.context_lost) then begin
+          let moving = Motion.step app.motion ts in
+          render app;
+          if moving then request app
+        end)
   end
 
 (* ---- Interaction: drag to pan, wheel or pinch to zoom ---- *)
@@ -336,6 +341,7 @@ let install_input app =
   (* A mouse press on the route, on this leg: a drag adds a stop there. *)
   and on_leg = ref None
   and wheel = Inertia.Wheel.classifier () in
+  let long_press_ms = 500. in
   let long_press_timer : Dom_html.timeout_id option ref = ref None in
   let long_pressed = ref false in
   let cancel_long_press () =
@@ -346,6 +352,18 @@ let install_input app =
     | None -> ()
   in
   let time (e : #Dom_html.event Js.t) = Js.to_float e##.timeStamp in
+  (* The time of the press that the timer took for a long one. On a busy page, the timer
+     may run before the moves and the release made in time, which still wait: by their
+     own times, it was no long press. *)
+  let long_press = ref None in
+  let undo_long_press e =
+    match !long_press with
+    | Some t when time e -. t <. long_press_ms ->
+        long_press := None;
+        long_pressed := false;
+        app.close_inspect ()
+    | _ -> ()
+  in
   let on typ f =
     ignore (Dom_html.addEventListener canvas typ (Dom_html.handler f) Js._false)
   in
@@ -395,6 +413,7 @@ let install_input app =
           moved := 0.;
           stopped := was_moving;
           long_pressed := false;
+          long_press := None;
           pinch_end := None;
           cancel_long_press ();
           (* Touch double-tap-and-drag one-handed zoom. *)
@@ -427,7 +446,8 @@ let install_input app =
           && Int_tbl.length pointers = 0
           && Option.is_none !dragging && Option.is_none !one_hand
           && not was_moving
-        then
+        then begin
+          let pressed = time e in
           long_press_timer :=
             Some
               (Dom_html.window##setTimeout
@@ -435,14 +455,20 @@ let install_input app =
                       long_press_timer := None;
                       if !moved <=. 12. && Int_tbl.length pointers = 1 then begin
                         long_pressed := true;
+                        long_press := Some pressed;
                         if not (app.inspect_at p) then app.inspect_point p
                       end))
-                 (Js.float 500.));
+                 (Js.float long_press_ms))
+        end;
         Int_tbl.replace pointers e##.pointerId p;
         restart (time e);
         Js._false
       end);
   on Dom_html.Event.pointermove (fun e ->
+      (if !long_pressed && Int_tbl.mem pointers e##.pointerId then
+         let x, y = position app e in
+         if Float.hypot (x -. fst !down_at) (y -. snd !down_at) >. 12. then
+           undo_long_press e);
       if !long_pressed then Js._false
       else if Option.is_some !turn_drag then begin
         (match !turn_drag with
@@ -694,6 +720,7 @@ let install_input app =
   in
   on Dom_html.Event.pointerup (fun e ->
       cancel_long_press ();
+      if Int_tbl.mem pointers e##.pointerId then undo_long_press e;
       if end_turn ~cancel:false e then Js._false else release ~cancel:false e);
   on Dom_html.Event.pointercancel (fun e ->
       cancel_long_press ();
@@ -798,24 +825,6 @@ let install_input app =
       ignore
         (Js.Unsafe.meth_call ro "observe" [| Js.Unsafe.inject canvas |]
           : Js.Unsafe.any));
-  ignore
-    (Dom_html.addEventListener canvas
-       (Dom_html.Event.make "webglcontextlost")
-       (Dom_html.handler (fun e ->
-            Dom.preventDefault e;
-            app.context_lost <- true;
-            Motion.stop motion;
-            Gl.report "WebGL context lost";
-            Hud.show_errors app.hud;
-            Js._false))
-       Js._false);
-  ignore
-    (Dom_html.addEventListener canvas
-       (Dom_html.Event.make "webglcontextrestored")
-       (Dom_html.handler (fun _ ->
-            window##.location##reload;
-            Js._false))
-       Js._false);
   (* A hidden tab or unfocused window draws no frame: clear pointers and end motion. *)
   ignore
     (Dom_html.addEventListener window Dom_html.Event.blur
@@ -1293,10 +1302,10 @@ let install_panel app r =
 
   Dom.appendChild summary metrics_row;
   Dom.appendChild summary meta_row;
-  let elevation = Elevation_profile.create app.cam in
+  let elevation = Elevation_profile.create app.cam app.marks in
   Dom.appendChild summary (Elevation_profile.element elevation);
-  app.update_profile <-
-    (fun () -> Elevation_profile.update elevation ~visible:!panel_open);
+  app.put_profile <-
+    (fun () -> Elevation_profile.put elevation ~visible:!panel_open);
   Dom.appendChild summary status_el;
   Dom.appendChild summary actions_row;
 
@@ -1865,7 +1874,7 @@ let unproject app px py =
 let pixel_stats app =
   render app;
   let gl = app.gl in
-  let w = app.canvas##.width and h = app.canvas##.height in
+  let w = (Gl.surface app.gl)##.width and h = (Gl.surface app.gl)##.height in
   if w <= 0 || h <= 0 then
     Js.Unsafe.obj
       [|
@@ -1908,7 +1917,7 @@ let pixels app (points : Js.Unsafe.any) =
     Js.Unsafe.coerce points
   in
   let px = new%js Typed_array.uint8Array 4 in
-  let h = app.canvas##.height in
+  let h = (Gl.surface app.gl)##.height in
   let out =
     Array.init pts##.length (fun i ->
         let p = Js.Optdef.get (Js.array_get pts i) (fun () -> Js.array [||]) in
@@ -1934,7 +1943,7 @@ let pixels app (points : Js.Unsafe.any) =
 let read_canvas app =
   render app;
   let gl = app.gl in
-  let w = app.canvas##.width and h = app.canvas##.height in
+  let w = (Gl.surface app.gl)##.width and h = (Gl.surface app.gl)##.height in
   let px = new%js Typed_array.uint8Array (w * h * 4) in
   gl##readPixels 0 0 w h gl##._RGBA gl##._UNSIGNED_BYTE_ px;
   Js.Unsafe.fun_call
@@ -1965,7 +1974,7 @@ let scene_decoder app =
 let bench_env app =
   {
     Bench.gl = app.gl;
-    canvas = app.canvas;
+    canvas = Gl.surface app.gl;
     cam = app.cam;
     frame = app.frame;
     loader = (match app.scene with Chunked (_, l) -> Some l | Pack _ -> None);
@@ -2179,8 +2188,8 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                 ("frameMs", f (Js.float (Hud.average_ms app.hud)));
                 ("frames", f (Hud.frames app.hud));
                 ("dpr", f (Js.float app.cam.dpr));
-                ("canvasWidth", f app.canvas##.width);
-                ("canvasHeight", f app.canvas##.height);
+                ("canvasWidth", f (Gl.surface app.gl)##.width);
+                ("canvasHeight", f (Gl.surface app.gl)##.height);
               |]
             |> fun o ->
             (match app.scene with
@@ -2499,6 +2508,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             in
             Js.array [| Js.float fx; Js.float fy |])));
   set "pixels" (f (Js.wrap_callback (fun points -> pixels app points)));
+  set "gl" (Js.Unsafe.inject app.gl);
   set "readCanvas" (f (Js.wrap_callback (fun () -> read_canvas app)));
   install_route_hook app;
   set "zeroCopy" zero_copy;
@@ -2543,6 +2553,7 @@ type resumed = {
   r_view : string;
   r_route : string option;
   r_profile : string option;
+  r_following : bool;  (** The location was followed. *)
 }
 
 let resume_key = "osm-ng:resume"
@@ -2559,7 +2570,7 @@ let resumed =
   if Js.Unsafe.equals raw Js.null then None
   else
     match String.split_on_char '|' (Js.to_string (Js.Unsafe.coerce raw)) with
-    | [ time; newest; view; route; profile ]
+    | time :: newest :: view :: route :: profile :: rest
       when Option.fold ~none:false
              ~some:(fun t ->
                Js.to_float (new%js Js.date_now)##getTime -. t <. 60_000.)
@@ -2571,6 +2582,8 @@ let resumed =
             r_view = view;
             r_route = some route;
             r_profile = some profile;
+            (* Not given by the versions before December 24, 2026. *)
+            r_following = (match rest with "1" :: _ -> true | _ -> false);
           }
     | _ -> None
 
@@ -2754,6 +2767,11 @@ let save_display app =
         | _ -> [])
       @ (if app.text_scale =. 1. then []
          else [ Printf.sprintf "textscale=%g" app.text_scale ])
+      @ (match app.scene with
+        | Chunked (r, _)
+          when Chunk_renderer.can_tall r && not (Chunk_renderer.tall r) ->
+            [ "tall=0" ]
+        | _ -> [])
       @ if app.relief_enabled then [] else [ "relief=0" ])
   in
   if persists () then
@@ -2905,8 +2923,25 @@ let install_meta app =
 
 (* ---- Tap-to-inspect feature card ---- *)
 
-let svg_pin =
-  {|<svg viewBox="0 0 26 36" width="26" height="36"><path d="M13 35C13 35 24.5 20.5 24.5 12.8A11.5 11.5 0 0 0 1.5 12.8C1.5 20.5 13 35 13 35Z" fill="#d93025" stroke="#fff" stroke-width="1.5"/><circle cx="13" cy="12.8" r="4.2" fill="#fff"/></svg>|}
+let pin =
+  Marks.image ~left:(-18.) ~top:(-41.) ~right:18. ~bottom:8. (fun c ~dpr ->
+      c##translate (Js.float (-13.)) (Js.float (-35.));
+      let path =
+        Marks.path
+          "M13 35C13 35 24.5 20.5 24.5 12.8A11.5 11.5 0 0 0 1.5 12.8C1.5 20.5 \
+           13 35 13 35Z"
+      in
+      c##.fillStyle := Js.string "#d93025";
+      c##.strokeStyle := Js.string "#fff";
+      c##.lineWidth := Js.float 1.5;
+      Marks.shadow c ~dpr ~dy:1. ~sigma:2. 0.4;
+      Marks.stroke c path;
+      Marks.shadow c ~dpr ~dy:0. ~sigma:0. 0.;
+      Marks.fill c path;
+      Marks.stroke c path;
+      c##.fillStyle := Js.string "#fff";
+      Marks.fill c
+        (Marks.path "M8.8 12.8a4.2 4.2 0 1 0 8.4 0a4.2 4.2 0 1 0 -8.4 0"))
 
 let pretty_style s =
   let strip p s =
@@ -2971,32 +3006,21 @@ let install_inspect app ~toast =
   Dom.appendChild sheet coords_el;
   Dom.appendChild sheet actions;
   Dom.appendChild document##.body sheet;
-  let pin = Dom_html.createDiv document in
-  pin##.id := Js.string "map-pin";
-  pin##.innerHTML := Js.string svg_pin;
-  Dom.appendChild document##.body pin;
   let current : (string * float * float * float * float) option ref =
     ref None
   in
-  let update_pin () =
-    match !current with
-    | None -> pin##.style##.display := Js.string "none"
-    | Some (_, _, _, fx, fy) ->
+  let put_pin () =
+    Option.iter
+      (fun (_, _, _, fx, fy) ->
         let x, y = Camera.to_screen app.cam (fx, fy) in
-        let w = app.cam.width and h = app.cam.height in
-        if x <. -20. || y <. 0. || x >. w +. 20. || y >. h +. 40. then
-          pin##.style##.display := Js.string "none"
-        else begin
-          pin##.style##.display := Js.string "block";
-          Js.Unsafe.set pin##.style (Js.string "transform")
-            (Js.string (Printf.sprintf "translate(%.1fpx,%.1fpx)" x y))
-        end
+        Marks.put app.marks pin ~x ~y ())
+      !current
   in
-  app.update_pin <- update_pin;
+  app.put_pin <- put_pin;
   let close () =
     current := None;
     Back.set "place" false ignore;
-    update_pin ();
+    Marks.changed app.marks;
     sheet##.className := Js.string ""
   in
   share_btn##.onclick :=
@@ -3184,7 +3208,7 @@ let install_inspect app ~toast =
     app.shrink_panels ();
     Back.set "place" true (fun () -> app.close_inspect ());
     sync_favourite ();
-    update_pin ()
+    Marks.changed app.marks
   in
   let open_place ~cat (p : Favourites.place) =
     open_inspect ~title:p.name ~cat
@@ -3796,6 +3820,14 @@ let install_controls app =
           app.relief_enabled <- on;
           save_display app;
           request app));
+  (match app.scene with
+  | Chunked (r, _) when Chunk_renderer.can_tall r ->
+      add_toggle ~id:"toggle-buildings" ~label:(Tr.s "3D buildings")
+        ~initial:(Chunk_renderer.tall r) ~on_toggle:(fun on ->
+          Chunk_renderer.set_tall r on;
+          save_display app;
+          request app)
+  | _ -> ());
   let layers_btn = Dom_html.createButton document in
   layers_btn##.id := Js.string "btn-layers";
   layers_btn##.className := Js.string "map-btn";
@@ -3965,6 +3997,9 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   in
   let toast = make_toast () in
   let app_ref = ref None in
+  let marks =
+    Marks.create gl cam ~request:(fun () -> Option.iter request !app_ref)
+  in
   let location =
     Location.create ~frame ~cam
       ~on_change:(fun () -> Option.iter request !app_ref)
@@ -4057,8 +4092,10 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       inspect_point = ignore;
       refresh_inspect = ignore;
       close_inspect = (fun () -> ());
-      update_pin = ignore;
-      update_profile = ignore;
+      put_pin = ignore;
+      marks;
+      regions = None;
+      put_profile = ignore;
       track = None;
       transit = None;
       close_route = ignore;
@@ -4099,7 +4136,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
           request app));
   app.track <-
     Some
-      (Track.create ~cam ~frame ~overlays ~keep:(persists ())
+      (Track.create ~marks:app.marks ~cam ~frame ~overlays ~keep:(persists ())
          ~fit:(fun ?panel b -> fit_bounds app ?panel b)
          ~lookup:(fun ~fx ~fy ->
            Option.bind app.relief (fun rel ->
@@ -4155,6 +4192,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
     && Option.is_none (param "bench")
   then Location.start_if_granted app.location;
   route_of_url app;
+  if Option.fold ~none:false ~some:(fun r -> r.r_following) resumed then
+    Location.follow app.location;
   app.route_sync ();
   render app;
   install_hook app ~zero_copy;
@@ -4208,11 +4247,12 @@ let save_resume app ~newest =
     | None -> ""
   in
   let v =
-    Printf.sprintf "%.0f|%d|%.9f,%.9f,%.6f,%.4f|%s|%s"
+    Printf.sprintf "%.0f|%d|%.9f,%.9f,%.6f,%.4f|%s|%s|%d"
       (Js.to_float (new%js Js.date_now)##getTime)
       (if newest then 1 else 0)
       (lon app.cam.cx) (lat app.cam.cy) app.cam.zoom app.cam.bearing route
       profile
+      (if Location.is_following app.location then 1 else 0)
   in
   ignore
     (Js.Unsafe.fun_call
@@ -4221,6 +4261,47 @@ let save_resume app ~newest =
        [|
          Js.Unsafe.inject (Js.string resume_key); Js.Unsafe.inject (Js.string v);
        |])
+
+(* Whether this was already asked for [key] within [ms], in this tab (or cannot be known):
+   what the page does by itself must not repeat for ever. *)
+let recently key ~ms =
+  Js.to_bool
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.js_expr
+          "(function(k,ms){ try { var t = Date.now(), l = \
+           Number(sessionStorage.getItem(k)); if (l && t - l < ms) return \
+           true; sessionStorage.setItem(k, String(t)); return false; } \
+           catch(e){ return true; } })")
+       [| Js.Unsafe.inject (Js.string key); Js.Unsafe.inject (Js.float ms) |])
+
+(* The GPU's objects are gone with the WebGL context (a phone short of memory, a driver
+   that restarts): once the browser gives the context back, the page is opened again as it
+   was, rather than every object made again. By itself at most once a minute, as the view
+   itself may be too much for the GPU; else, or when the context does not come back within
+   3 s, a notice offers it. Nothing is drawn meanwhile. *)
+let install_context_loss app =
+  let offer () =
+    Notice.show ~dismissable:false (Tr.s "The map display was interrupted")
+  in
+  let on name f =
+    ignore
+      (Dom_html.addEventListener (Gl.surface app.gl) (Dom_html.Event.make name)
+         (Dom_html.handler (fun e ->
+              f e;
+              Js._false))
+         Js._false)
+  in
+  on "webglcontextlost" (fun e ->
+      (* Else the browser never gives it back. *)
+      Dom.preventDefault e;
+      app.context_lost <- true;
+      Motion.stop app.motion;
+      Gl.report "WebGL context lost";
+      (Notice.before_reload := fun () -> save_resume app ~newest:false);
+      ignore (window##setTimeout (Js.wrap_callback offer) (Js.float 3000.)));
+  on "webglcontextrestored" (fun _ ->
+      if recently "osm-ng:context" ~ms:60_000. then offer ()
+      else Notice.reload ())
 
 (* Without a network, on a version of the map which is not that of the downloaded regions
    ({!Offline.fallback}): the page opened again uses theirs. By itself if there is nothing
@@ -4243,14 +4324,7 @@ let fallback app loader : Offline.fallback =
            "Boolean(navigator.serviceWorker && \
             navigator.serviceWorker.controller)")
     in
-    let recently () =
-      Js.to_bool
-        (Js.Unsafe.js_expr
-           "(function(){ try { var k = 'osm-ng:fallback', t = Date.now(), l = \
-            Number(sessionStorage.getItem(k)); if (l && t - l < 300000) return \
-            true; sessionStorage.setItem(k, String(t)); return false; } \
-            catch(e){ return true; } })()")
-    and fullscreen =
+    let fullscreen =
       Js.to_bool (Js.Unsafe.js_expr "Boolean(document.fullscreenElement)")
     in
     if can_reload then begin
@@ -4259,7 +4333,7 @@ let fallback app loader : Offline.fallback =
         fullscreen || Back.is_open ()
         || (not (List.is_empty (route_points app)))
         || Location.is_following app.location
-        || recently ()
+        || recently "osm-ng:fallback" ~ms:300_000.
       then
         app.update_ready
           (Tr.s "No connection: this area is in your downloaded maps")
@@ -4269,9 +4343,13 @@ let fallback app loader : Offline.fallback =
   { needs; switch }
 
 let new_canvas ?(depth = false) () =
-  let canvas = Dom_html.createCanvas document in
-  canvas##.id := Js.string "map";
-  Dom.appendChild document##.body canvas;
+  let add () =
+    let canvas = Dom_html.createCanvas document in
+    canvas##.id := Js.string "map";
+    Dom.appendChild document##.body canvas;
+    canvas
+  in
+  let canvas = add () in
   let dpr =
     match dpr_param () with
     | Some d -> d
@@ -4286,7 +4364,18 @@ let new_canvas ?(depth = false) () =
     | Some "1" -> true
     | _ -> dpr <. 2.5
   in
-  (canvas, Gl.create ~msaa ~depth canvas)
+  let create = Gl.create ~msaa ~depth in
+  if Frame_clock.wanted () then (
+    match create (Gl.hand_over canvas) with
+    | gl ->
+        Frame_clock.use_worker ();
+        (canvas, gl)
+    | exception Failure _ ->
+        (* It cannot be taken back. *)
+        Dom.removeChild document##.body canvas;
+        let canvas = add () in
+        (canvas, create canvas))
+  else (canvas, create canvas)
 
 let start_pack hud url buf ~fetch_ms ~routing =
   let t0 = now () in
@@ -4309,14 +4398,13 @@ let start_pack hud url buf ~fetch_ms ~routing =
       (float buf##.byteLength /. 1e3)
       fetch_ms read_ms upload_ms zero_copy (Gl.renderer_name gl)
   in
-  ignore
+  install_context_loss
     (start hud ~url
        ~scene:(Pack (renderer, pack))
        ~gl ~canvas ~frame:pack.frame ~background:pack.background ~info
        ~overlays:(Renderer.overlays renderer)
        ~zero_copy:(Js.Unsafe.inject (Js.bool zero_copy))
-       ~routing
-      : app)
+       ~routing)
 
 (* The Rust decoder of coded triangles (data/tricodec.wasm, decoder=wasm, the default when
    it loads), for chunked maps; decoder=ocaml or bytes: the OCaml one. The compiled
@@ -4397,6 +4485,20 @@ let load_icons app m ~url =
   in
   attempt 2000.
 
+(* The name on the site of a file that web/deploy.py names after its contents: it puts
+   them at the head of this program's script. Its own name on a site not deployed. *)
+let deployed file =
+  let names = Js.Unsafe.get Js.Unsafe.global (Js.string "osmNgFiles") in
+  if not (Js.Optdef.test names) then file
+  else
+    Js.Optdef.case
+      (Js.Unsafe.get names (Js.string file))
+      (fun () -> file)
+      Js.to_string
+
+let routing_wasm () =
+  Option.value (param "wasm") ~default:(deployed "data/routing.wasm")
+
 let fetch_buffer url =
   Fetch.fetch (Js.string url)
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
@@ -4406,7 +4508,7 @@ let fetch_buffer url =
 
 (* The routing of another version than the page's, in a runtime of its own. *)
 let open_routing ~url buf =
-  fetch_buffer (Option.value (param "wasm") ~default:"data/routing.wasm")
+  fetch_buffer (routing_wasm ())
   |> Promise.then_ Routing.instantiate
   |> Promise.then_ (fun exports ->
       match Routing.open_any ?store:!Offline.store exports buf ~url with
@@ -4444,6 +4546,7 @@ let start_map hud url buf ~fetch_ms ~routing =
       ?pattern_band:(Option.bind (param "patband") float_of_string_opt)
       ~offsets:(match param "offset" with Some "0" -> false | _ -> true)
       ~shadows:(match param "shadows" with Some "0" -> false | _ -> true)
+      ?tall:(param "tall")
       ~grain:
         ((match param "grain" with Some "0" -> false | _ -> true)
         && (match param "pattern" with Some "0" -> false | _ -> true)
@@ -4484,6 +4587,9 @@ let start_map hud url buf ~fetch_ms ~routing =
     { cycling = route "cycleroutes"; hiking = route "hikingroutes" }
   in
   Chunk_renderer.set_routes renderer routes;
+  (* tall=0: flat buildings, else as last chosen; tall=LETTERS: with these parts only. *)
+  Chunk_renderer.set_tall renderer
+    (not (Option.equal String.equal (display "tall") (Some "0")));
   let metro = Option.equal String.equal (display "metro") (Some "1") in
   let text_scale =
     match Option.bind (display "textscale") float_of_string_opt with
@@ -4686,11 +4792,17 @@ let start_map hud url buf ~fetch_ms ~routing =
       ~zero_copy ~routing
   in
   app := Some a;
+  install_context_loss a;
   (* M8: the manifest's chunks for the offline store, named regions CTA and drawer. *)
   Offline.register_map ~url pages;
   let installed = now () in
+  let overlay =
+    Region_overlay.create gl (Chunk_renderer.line renderer) ~request:(fun () ->
+        request a)
+  in
+  if not Marks.hidden then a.regions <- Some overlay;
   let update_cta, toggle_drawer, here =
-    Offline.install_regions ~on_toast:a.toast
+    Offline.install_regions ~overlay ~on_toast:a.toast
       ~idle:(fun () ->
         Chunk_loader.settled loader
         && (not (Motion.active a.motion))
@@ -4773,7 +4885,8 @@ let load_tricodec ~chunked =
   | false, _ | _, Some ("ocaml" | "bytes") -> Promise.resolve ()
   | _ ->
       fetch_buffer
-        (Option.value (param "tricodec") ~default:"data/tricodec.wasm")
+        (Option.value (param "tricodec")
+           ~default:(deployed "data/tricodec.wasm"))
       |> Promise.then_ (fun buf ->
           Tri_wasm.compile buf
           |> Promise.then_ (fun m ->
@@ -4797,7 +4910,7 @@ let rec load_routing ~pack =
   | Some url -> load_routing_from url
 
 and load_routing_from url =
-  let wasm = Option.value (param "wasm") ~default:"data/routing.wasm" in
+  let wasm = routing_wasm () in
   let t0 = now () in
   Promise.all
     [

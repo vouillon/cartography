@@ -2,18 +2,11 @@ open Js_of_ocaml
 open Map_format
 
 type place = { name : string; lon : float; lat : float }
-
-type star = {
-  place : place;
-  fx : float;
-  fy : float;
-  el : Dom_html.divElement Js.t;
-}
+type star = { place : place; fx : float; fy : float }
 
 type t = {
   cam : Camera.t;
   frame : Map_pack.frame;
-  layer : Dom_html.divElement Js.t;
   backdrop : Dom_html.divElement Js.t;
   drawer : Dom_html.divElement Js.t;
   body : Dom_html.divElement Js.t;
@@ -76,19 +69,30 @@ let find t ~lon ~lat =
     (fun s -> if same ~lon ~lat s.place then Some s.place else None)
     t.stars
 
-let update t =
+let star =
+  Marks.image ~left:(-14.) ~top:(-14.) ~right:14. ~bottom:15. (fun c ~dpr ->
+      let scale = Js.float (22. /. 24.) in
+      c##scale scale scale;
+      c##translate (Js.float (-12.)) (Js.float (-12.));
+      let path =
+        Marks.path
+          "M12 2.2l3 6.3 6.8.9-5 4.8 1.3 6.8L12 17.6 5.9 21l1.3-6.8-5-4.8 \
+           6.8-.9z"
+      in
+      c##.lineJoin := Js.string "round";
+      c##.lineWidth := Js.float 1.4;
+      c##.strokeStyle := Js.string "#fff";
+      c##.fillStyle := Js.string "#f5b301";
+      Marks.shadow c ~dpr ~dy:1. ~sigma:1. 0.35;
+      Marks.stroke c path;
+      Marks.shadow c ~dpr ~dy:0. ~sigma:0. 0.;
+      Marks.fill c path)
+
+let put t marks =
   List.iter
     (fun s ->
       let x, y = Camera.to_screen t.cam (s.fx, s.fy) in
-      let shown =
-        x >. -15. && y >. -15.
-        && x <. t.cam.width +. 15.
-        && y <. t.cam.height +. 15.
-      in
-      s.el##.style##.display := Js.string (if shown then "block" else "none");
-      if shown then
-        Js.Unsafe.set s.el##.style (Js.string "transform")
-          (Js.string (Printf.sprintf "translate(%.1fpx,%.1fpx)" x y)))
+      Marks.put marks star ~x ~y ())
     t.stars
 
 let pick t (px, py) =
@@ -101,9 +105,6 @@ let pick t (px, py) =
       | _ -> if d <=. 16. then Some (s.place, d) else best)
     None t.stars
   |> Option.map fst
-
-let svg_star =
-  {|<svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 2.2l3 6.3 6.8.9-5 4.8 1.3 6.8L12 17.6 5.9 21l1.3-6.8-5-4.8 6.8-.9z" fill="#f5b301" stroke="#fff" stroke-width="1.4" stroke-linejoin="round" paint-order="stroke"/></svg>|}
 
 let button label f =
   let b = Dom_html.createButton document in
@@ -125,23 +126,16 @@ and close t =
   set_drawer_class t
 
 let rec reload t =
-  t.layer##.innerHTML := Js.string "";
   t.stars <-
     List.map
       (fun place ->
-        let el = Dom_html.createDiv document in
-        el##.className := Js.string "fav-star";
-        el##.innerHTML := Js.string svg_star;
-        Dom.appendChild t.layer el;
         let lat = Float.min 85.05112878 (Float.max (-85.05112878) place.lat) in
         {
           place;
           fx = Mercator.x_of_lon place.lon -. t.frame.origin_x;
           fy = Mercator.y_of_lat lat -. t.frame.origin_y;
-          el;
         })
       (read ());
-  update t;
   if t.drawer_open then fill t;
   t.on_change ()
 
@@ -224,9 +218,7 @@ let create ~cam ~frame ~on_open ~on_change =
     d##.id := Js.string id;
     d
   in
-  let layer = div "favourites"
-  and backdrop = div "fav-backdrop"
-  and drawer = div "fav-drawer" in
+  let backdrop = div "fav-backdrop" and drawer = div "fav-drawer" in
   let head = Dom_html.createDiv document
   and title = Dom_html.createDiv document
   and body = Dom_html.createDiv document in
@@ -238,7 +230,6 @@ let create ~cam ~frame ~on_open ~on_change =
     {
       cam;
       frame;
-      layer;
       backdrop;
       drawer;
       body;
@@ -255,9 +246,7 @@ let create ~cam ~frame ~on_open ~on_change =
   Dom.appendChild head x;
   Dom.appendChild drawer head;
   Dom.appendChild drawer body;
-  List.iter
-    (fun e -> Dom.appendChild document##.body e)
-    [ layer; backdrop; drawer ];
+  List.iter (fun e -> Dom.appendChild document##.body e) [ backdrop; drawer ];
   let on target typ f =
     ignore
       (Dom_html.addEventListener target typ

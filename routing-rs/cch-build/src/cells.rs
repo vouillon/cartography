@@ -1,4 +1,4 @@
-//! Writer of the cell pack ([`cch::cells`], format 8) from a monolithic
+//! Writer of the cell pack ([`cch::cells`], format 9) from a monolithic
 //! routing pack: per profile group, the cut of its separator tree into
 //! self-contained cells (`OSMRCELL`) and path-wise precomputed separator
 //! pieces (`OSMRSEPP` + per-metric `OSMRSEPM`), shared geometry chunks
@@ -10,8 +10,8 @@ use crate::partition::tree_cells;
 use cch::bp32::{self, zigzag32};
 use cch::cells::{
     CELL_MAGIC, CHUNK_CELL, CHUNK_GEOM, CHUNK_PIECE, CHUNK_PIECE_METRIC, E_BWD, E_FWD,
-    E_SOURCE_LOW, GEOM_MAGIC, HASH_BYTES, MANIFEST_MAGIC, PAGE_MAGIC, PIECE_LEAF, PIECE_MAGIC,
-    PIECE_METRIC_MAGIC, QUANTUM_MM, SIZE_CELLS, SIZE_CHUNKS, SIZE_CHUNKS_BYTES_HI,
+    E_SOURCE_LOW, GEOM_MAGIC, HASH_BYTES, MANIFEST_MAGIC, NAMED_VERSION, PAGE_MAGIC, PIECE_LEAF,
+    PIECE_MAGIC, PIECE_METRIC_MAGIC, QUANTUM_MM, SIZE_CELLS, SIZE_CHUNKS, SIZE_CHUNKS_BYTES_HI,
     SIZE_CHUNKS_BYTES_LO, SIZE_EDGES, SIZE_GEOMS, SIZE_GROUPS, SIZE_INDEX_BYTES_HI,
     SIZE_INDEX_BYTES_LO, SIZE_MAX_EDGE_POINTS, SIZE_METRICS, SIZE_PAGES, SIZE_PIECES, SIZE_POINTS,
     SIZE_ROOT_CHUNKS, SIZE_SEGMENTS, SIZES, VERSION, VERSION_7, encode_piece_how, gaps, gaps_from,
@@ -2147,18 +2147,26 @@ pub fn plan_chunk_cuts(mf: &cch::cells::Manifest, max_bytes: u64) -> Result<Vec<
     Ok(cuts)
 }
 
-/// Rewrites an `OSMRCMAN` manifest copying all sections verbatim and
-/// replacing (or appending) the optional `chunk_parts` section when `cuts` is
-/// non-empty.
-pub fn rewrite_manifest_with_parts(manifest: &[u8], cuts: &[u64]) -> Result<Vec<u8>, cch::Error> {
-    let parse = |version| cch::flat::Container::parse(manifest, MANIFEST_MAGIC, version);
-    let (c, version) = match parse(VERSION) {
-        Err(cch::Error::BadVersion(VERSION_7)) => (parse(VERSION_7)?, VERSION_7),
-        c => (c?, VERSION),
+/// Rewrites an `OSMRCMAN` manifest copying all sections verbatim but
+/// the optional ones: `chunk_parts` when `cuts` is non-empty, and `data_file`,
+/// the name of the file of chunks (without which it is that of the manifest).
+/// The version is still 9 if it was, else 8 with a name and 7 without.
+pub fn rewrite_manifest_with_parts(
+    manifest: &[u8],
+    cuts: &[u64],
+    data: Option<&str>,
+) -> Result<Vec<u8>, cch::Error> {
+    let (c, _) = cch::cells::parse_manifest(manifest)?;
+    let version = if manifest[8..12] == VERSION.to_le_bytes() {
+        VERSION
+    } else if data.is_some() {
+        NAMED_VERSION
+    } else {
+        VERSION_7
     };
     let mut w = Writer::new(MANIFEST_MAGIC, version);
     for s in c.sections() {
-        if s.name == "chunk_parts" {
+        if s.name == "chunk_parts" || s.name == "data_file" {
             continue;
         }
         w.raw(s.name, s.dtype, s.count, s.bytes);
@@ -2166,6 +2174,12 @@ pub fn rewrite_manifest_with_parts(manifest: &[u8], cuts: &[u64]) -> Result<Vec<
     if !cuts.is_empty() {
         let f: Vec<f64> = cuts.iter().map(|&b| b as f64).collect();
         w.f64s("chunk_parts", &f);
+    }
+    if let Some(name) = data {
+        if !cch::cells::is_data_name(name) {
+            return Err(cch::Error::BadSection("data_file"));
+        }
+        w.u8s("data_file", name.as_bytes());
     }
     Ok(w.finish())
 }

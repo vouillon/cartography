@@ -20,8 +20,9 @@
 # chunk boxes by their labels' reach for the rarer case of a chunk beyond the margin);
 # one-way arrows drawn at z17.3 (at least 30, counted as shapes, at least 10 of them 8
 # pixels long or more), none at z15.5;
-# buildings fade in (none of their full colour at z14.02, plenty at 14.6); a small label
-# atlas (280 rows: each view fits, four do not) evicts shelves rather than being emptied,
+# buildings fade in (none of their full colour at z14.02, plenty at 14.6) and the switch
+# between 3D and flat ones at z17; a small label
+# atlas (282 rows: each view fits, four do not) evicts shelves rather than being emptied,
 # also with the label worker drawing its images (labelworker=1).
 # Labels near the view (December 15, 2026: only the labels placed near the view have an
 # item, made again when the view leaves their box), on Luxembourg at zoom 19, laptop and
@@ -31,17 +32,21 @@
 # directory holding the same maps, e.g. a build of the commit before) also runs the stops
 # on DIR and requires the same labels (text, class, position) at every stop. Then
 # web/test/inertia.mjs (flings and wheel easing through real mouse and touch events,
-# on Monaco's chunked map).
+# on Monaco's chunked map) web/test/context.mjs (a lost WebGL context) and
+# web/test/clock.mjs (the frames at the ticks of a worker).
+# The pages are drawn in software GL, the same everywhere; these two on the GPU when there
+# is one (OSM_NG_GL forces either for all). The pages in two browsers (SMOKE_BROWSERS=1:
+# one) when the limit of cdp.mjs allows the second. NO_BUILD=1: see build.sh.
 # Prints SKIP and exits 0 when no headless browser starts.
 #
 #   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-dune build --root . --build-dir "$BUILD" @web/site
+[ -n "${NO_BUILD:-}" ] || dune build --root . --build-dir "$BUILD" @web/site
 SITE=$BUILD/default/web
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-smoke-XXXXXX")
-PORT=${PORT:-8765}
+PORT=${PORT:-$(python3 web/test/free_port.py)}
 python3 web/serve.py "$SITE" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 REF_SERVER=
@@ -51,6 +56,9 @@ if [ -n "${LABELS_REF:-}" ]; then
 fi
 trap 'kill $SERVER $REF_SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1
+for p in $SERVER $REF_SERVER; do
+  kill -0 "$p" 2> /dev/null || { echo "smoke.sh: a server did not start (port $PORT taken?)" >&2; exit 1; }
+done
 python3 - "$WORK" "$PORT" "$SITE" "${LABELS_REF:+$((PORT + 1))}" <<'PY'
 import json, math, os, sys
 work, port, site, ref_port = sys.argv[1:5]
@@ -161,17 +169,19 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     # more heights, so more shelves: the views alone take 111 to 161 rows, together 298;
     # 200 to 264 rows empty the atlas twice, 272 to 288 evict once and never empty it:
     # 280. With priority-capped hysteresis (December 19, 2026), the four views take 273
-    # rows together: 256 to 268 evict twice and never empty it: 264.
+    # rows together: 256 to 268 evict twice and never empty it: 264. On the map of
+    # December 24, 2026, 294 rows: 272 to 292 evict twice and never empty it, 264 empties
+    # it twice, from 296 nothing is evicted: 282.
     evict = ("(async () => { await __map.settled(60000); for (const [lon, lat] of [[6.1100, 49.6000], [6.1500, 49.6200], "
              "[6.0900, 49.6250], [6.1290, 49.6105]]) { __map.setView(lon, lat, 16.6); await __map.settled(60000); } "
              "const s = __map.labelStats(); const k = __map.labels().filter(l => l[2] > 0 && l[3] > 0 && l[2] < innerWidth && "
              "l[3] < innerHeight).map(l => l[0]); const w = __map.labelWorker ? __map.labelWorker() : null; "
              "return [s.atlasEvictions, s.atlasResets, s.dropped, k.includes('Boulevard Royal'), w ? [w.drawn, w.fallback] : null]; })()")
-    shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=264&labelworker=0', 'width': 800,
+    shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=282&labelworker=0', 'width': 800,
                   'height': 600, 'evals': [evict]})
     # The same with the label worker (default), which draws the atlas's images (the page packs
     # and evicts): its images drawn, no fallback.
-    shots.append({'name': 'luxembourg-m9-evict-worker', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=264',
+    shots.append({'name': 'luxembourg-m9-evict-worker', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=282',
                   'width': 800, 'height': 600, 'evals': [evict]})
     # A zoom-out of two levels in one frame, two frames later: no two labels drawn
     # overlapping (Label_layer.set_hide). Not a regression test of the hiding: both
@@ -181,9 +191,20 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
     for sfx, extra in [('', '&labelworker=0'), ('-worker', ''), ('-worker-nohide', '&labelhide=0')]:
         shots.append({'name': f'luxembourg-m9-zoomout{sfx}', 'query': f'{lux}&view=6.1290,49.6105,16.6{extra}',
                       'width': 800, 'height': 600, 'evals': [zoomout]})
-    for z in ['14.02', '14.6']:
-        shots.append({'name': f'luxembourg-m9-buildings-{z}', 'query': f'{lux}&view=6.1300,49.6116,{z}', 'width': 800,
+    # At 14.02 without the casings of the roads: their antialiased edges take that colour.
+    for z, extra in [('14.02', '&casing=0'), ('14.6', '')]:
+        shots.append({'name': f'luxembourg-m9-buildings-{z}', 'query': f'{lux}&view=6.1300,49.6116,{z}{extra}', 'width': 800,
                       'height': 600, 'evals': [colour_count(0xd9d0c9, 1)]})
+    # The buildings with their height, then flat, then with it again, by the switch of the
+    # Layers menu: [pixels changed by the switch, pixels changed once it is back].
+    shots.append({'name': 'luxembourg-m9-tall', 'query': f'{lux}&view=6.1300,49.6116,17', 'width': 800, 'height': 600,
+                  'evals': ["(async () => { const shot = async () => { await __map.settled(60000); "
+                            "await new Promise(r => setTimeout(r, 300)); return atob(__map.readCanvas().rgba); }; "
+                            "const b = document.querySelector('#toggle-buildings'); if (!b) return null; "
+                            "const diff = (a, b) => { let n = 0; for (let i = 0; i < a.length; i += 4) "
+                            "if (Math.abs(a.charCodeAt(i) - b.charCodeAt(i)) > 8) n++; return n; }; "
+                            "const tall = await shot(); b.click(); const flat = await shot(); b.click(); "
+                            "return [diff(tall, flat), diff(tall, await shot())]; })()"]})
 if os.path.exists(f'{site}/data/monaco.routing') and os.path.exists(f'{site}/data/routing.wasm'):
     # Pan and zoom unchanged with routing on (a drag is not a click).
     shots.append({'name': 'monaco-routing', 'query': 'pack=data/monaco.pack&routing=data/monaco.routing', 'width': 800,
@@ -226,7 +247,8 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
         v = ','.join(map(str, stops[NEAR_PANS]))
         shots.append({'name': f'luxembourg-near-{dev}-direct', 'query': f'map=data/luxembourg.map&routing=0&view={v}',
                       'width': w, 'height': h, 'dpr': dpr, 'evals': [near_here]})
-json.dump({'base': f'http://127.0.0.1:{port}/', 'out': work, 'tmp': work, 'timeout_ms': 120000, 'shots': shots},
+json.dump({'base': f'http://127.0.0.1:{port}/', 'out': work, 'tmp': work, 'timeout_ms': 120000, 'shots': shots,
+           'browsers': int(os.environ.get('SMOKE_BROWSERS', '2'))},
           open(f'{work}/plan.json', 'w'))
 if not shots:
     print('SKIP: no pack in web/data/ (osmq render-pack DB --out web/data/monaco.pack)')
@@ -316,10 +338,13 @@ for r in d['results']:
                 problems.append(f'atlas eviction: [evictions, resets, dropped, expected label drawn] = {v}')
             if n.endswith('-worker') and not (isinstance(v, list) and v[4] and v[4][0] > 0 and v[4][1] is None):
                 problems.append(f'atlas eviction with the worker: [images it drew, fallback] = {v[4] if isinstance(v, list) else v}')
-            print(f'     atlas of 264 rows: [evictions, resets, dropped, expected label drawn, worker] = {v}')
+            print(f'     atlas of 282 rows: [evictions, resets, dropped, expected label drawn, worker] = {v}')
         elif n.endswith('-edge'):
             if not v: problems.append('no label centred just outside the view')
             print(f'     labels centred just outside the view: {v}')
+        elif n.endswith('-tall'):
+            if not (isinstance(v, list) and v[0] > 20000 and v[1] < 100): problems.append(f'3D buildings: [pixels changed by the switch, once back] = {v}')
+            print(f'     3D buildings: [pixels changed by the switch, once back] = {v}')
         elif '-arrows-' in n:
             px, shapes, sizes = v if isinstance(v, list) else (0, 0, [])
             long = sum(1 for x in sizes if x >= 8)
@@ -370,5 +395,14 @@ if [ -f "$SITE/data/monaco.map" ]; then
   node web/test/inertia.mjs "http://127.0.0.1:$PORT/"
   icode=$?
   if [ $icode -eq 1 ]; then code=1; fi
+  # Also as on a phone, where the canvas is handed over ({!Frame_clock}).
+  for query in "" "frameclock=worker"; do
+    QUERY=$query node web/test/context.mjs "http://127.0.0.1:$PORT/"
+    ccode=$?
+    if [ $ccode -eq 1 ]; then code=1; fi
+  done
+  node web/test/clock.mjs "http://127.0.0.1:$PORT/"
+  kcode=$?
+  if [ $kcode -eq 1 ]; then code=1; fi
 fi
 exit $code

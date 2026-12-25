@@ -294,60 +294,36 @@ let read_all s =
 
 (* What [entries] should read as: by Parts.plan_cuts, which cuts the maps. *)
 let expected_items ~max_bytes entries =
-  let files lengths =
+  let total, cuts =
     let at = ref 0. and spans = ref [] in
-    List.iter
-      (fun length ->
-        spans := (!at, length) :: !spans;
-        at := !at +. float length)
-      lengths;
+    Array.iter
+      (function
+        | Set.Patched { length; _ } ->
+            spans := (!at, length) :: !spans;
+            at := !at +. float length
+        | _ -> ())
+      entries;
     (!at, Parts.plan_cuts ~max_bytes:(float max_bytes) ~total:!at !spans)
   in
-  let of_all f = List.concat_map f (Array.to_list entries) in
-  let main =
-    files
-      (of_all (function Set.Patched { length; _ } -> [ length ] | _ -> []))
-  and beside =
-    files
-      (of_all (function
-        | Set.Patched { aside; _ } -> List.map fst aside
-        | _ -> []))
-  in
-  let next_main = ref 0. and next_beside = ref 0. in
-  let patch ~aside length references =
-    let next, (_, cuts) =
-      if aside then (next_beside, beside) else (next_main, main)
-    in
-    let part, base = Parts.of_offset cuts !next in
-    let offset = Float.to_int (!next -. base) in
-    next := !next +. float length;
-    { Set.aside; part; offset; length; references }
-  in
+  let next = ref 0. in
   let l = ref [] in
   Array.iteri
     (fun i -> function
       | Set.Nothing -> ()
       | Old j -> l := (i, Set.Unchanged j) :: !l
       | Same j -> l := (i, Set.Same_as j) :: !l
-      | Patched { length; references; aside } ->
-          let p = patch ~aside:false length references in
-          let aside =
-            List.map
-              (fun (length, k) ->
-                patch ~aside:true length [ List.nth references k ])
-              aside
-          in
-          l := (i, Set.Patch (p, aside)) :: !l)
+      | Patched { length; references } ->
+          let part, base = Parts.of_offset cuts !next in
+          let offset = Float.to_int (!next -. base) in
+          next := !next +. float length;
+          l := (i, Set.Patch { part; offset; length; references }) :: !l)
     entries;
-  (main, beside, List.rev !l)
+  ((total, cuts), List.rev !l)
 
 (* (Empty arrays of floats are not all equal.) *)
-let same_files t main beside =
-  List.for_all
-    (fun (aside, (total, cuts)) ->
-      Set.patches_length t ~aside = total
-      && Array.to_list (Set.parts t ~aside) = Array.to_list cuts)
-    [ (false, main); (true, beside) ]
+let same_files t (total, cuts) =
+  Set.patches_length t = total
+  && Array.to_list (Set.parts t) = Array.to_list cuts
 
 (* Runs of items unchanged, copied or unknown, among items with a patch. *)
 let random_entries ~items ~longest =
@@ -381,10 +357,6 @@ let random_entries ~items ~longest =
               {
                 length = 1 + int longest;
                 references = List.init count (fun _ -> int 100_000);
-                aside =
-                  List.init
-                    (max 0 (int 6 - 2))
-                    (fun _ -> (1 + int longest, int count));
               })
 
 let test_index () =
@@ -402,17 +374,15 @@ let test_index () =
   in
   let max_bytes = 100_000 in
   let _, s = make ~max_bytes entries in
-  let main, beside, expected = expected_items ~max_bytes entries in
+  let files, expected = expected_items ~max_bytes entries in
   let t = Set.read s in
   let page = Set.read_page t 0 (cut s (Option.get (Set.page t 0))) in
   check
-    (Printf.sprintf "index: round trip, %d parts and %d aside"
-       (1 + Array.length (snd main))
-       (1 + Array.length (snd beside)))
+    (Printf.sprintf "index: round trip, %d parts"
+       (1 + Array.length (snd files)))
     (read_all s = expected
-    && same_files t main beside
-    && Array.length (snd main) > 0
-    && Array.length (snd beside) > 0
+    && same_files t files
+    && Array.length (snd files) > 0
     && Set.old_identity t = id 'a'
     && Set.new_identity t = id 'b'
     && Set.length t = String.length s
@@ -435,19 +405,15 @@ let test_index () =
   (* One part, no patch at all, patches as long as a part, more than 2^30 bytes. *)
   let same ?(max_bytes = Set.max_part) entries =
     let parts, s = make ~max_bytes entries in
-    let main, beside, expected = expected_items ~max_bytes entries in
+    let files, expected = expected_items ~max_bytes entries in
     let t = Set.read s in
     let within (p : Set.patch) = p.offset + p.length <= max_bytes in
     read_all s = expected
-    && same_files t main beside
+    && same_files t files
     && Set.length t = String.length s
     && List.for_all
          (function
-           | i, Set.Patch (p, aside) ->
-               parts.(i)
-               = (p.part, List.map (fun (p : Set.patch) -> p.part) aside)
-               && List.for_all within (p :: aside)
-           | _ -> true)
+           | i, Set.Patch p -> parts.(i) = p.part && within p | _ -> true)
          expected
   in
   let ok =
@@ -484,8 +450,8 @@ let test_index () =
   let refused f =
     match f () with _ -> false | exception Invalid_argument _ -> true
   in
-  let one ?(references = [ 0 ]) ?(aside = []) length =
-    [| Set.Patched { length; references; aside } |]
+  let one ?(references = [ 0 ]) length =
+    [| Set.Patched { length; references } |]
   in
   let make ~max_bytes entries =
     index ~max_bytes ~old_identity:(id 'a') ~new_identity:(id 'b') ~old_runs:[]
@@ -493,7 +459,7 @@ let test_index () =
       entries
   in
   check "index: a patch longer than a part, bad references refused"
-    ((not (refused (fun () -> make ~max_bytes:10 (one 10 ~aside:[ (10, 0) ]))))
+    ((not (refused (fun () -> make ~max_bytes:10 (one 10))))
     && List.for_all
          (fun (max_bytes, entries) ->
            refused (fun () -> make ~max_bytes entries))
@@ -506,9 +472,6 @@ let test_index () =
            (10, [| Old (-1) |]);
            (10, one 1 ~references:[]);
            (10, one 1 ~references:(List.init 9 Fun.id));
-           (10, one 1 ~aside:[ (11, 0) ]);
-           (10, one 1 ~aside:[ (1, 1) ]);
-           (10, one 1 ~aside:(List.init 4 (fun _ -> (1, 0))));
          ])
     "";
   (* The head alone, as the first request may give. *)
@@ -549,18 +512,14 @@ let test_index () =
     incr read;
     List.iter
       (function
-        | _, Set.Patch (p, aside) ->
-            List.iter
-              (fun (p : Set.patch) ->
-                let cuts = Set.parts t ~aside:p.aside in
-                let total = Set.patches_length t ~aside:p.aside in
-                let base = if p.part = 0 then 0. else cuts.(p.part - 1) in
-                if
-                  p.offset < 0
-                  || base +. float (p.offset + p.length)
-                     > Parts.part_end cuts ~total p.part
-                then incr crossing)
-              (p :: aside)
+        | _, Set.Patch p ->
+            let cuts = Set.parts t and total = Set.patches_length t in
+            let base = if p.part = 0 then 0. else cuts.(p.part - 1) in
+            if
+              p.offset < 0
+              || base +. float (p.offset + p.length)
+                 > Parts.part_end cuts ~total p.part
+            then incr crossing
         | i, Same_as j -> if j < 0 || j >= i then incr crossing
         | _, Unchanged j -> if j < 0 then incr crossing)
       l
@@ -585,7 +544,7 @@ let test_index () =
     | Some (t, l) -> sound t l
   done;
   (* Parts of as many bytes in all, cut elsewhere: at the end of a patch, or refused. *)
-  let total, cuts = main in
+  let total, cuts = files in
   let rest =
     let pos = ref 0 in
     for _ = 0 to Array.length cuts + 1 do
@@ -631,7 +590,7 @@ let test_index () =
           List.filter_map
             (function
               | _, (Set.Same_as _ | Unchanged _) -> None
-              | _, Patch (p, _) ->
+              | _, Patch p ->
                   let base =
                     if p.part = 0 then 0. else List.nth cuts (p.part - 1)
                   in
@@ -658,19 +617,27 @@ let test_index () =
     | exception Container.Format_error _ -> false
   in
   check "index: wrong parts refused"
-    (reads [ 1; 0; 0; 0; 0 ]
+    (reads [ 1; 0; 0; 0 ]
     && not
          (List.exists reads
             [
-              [ 0; 0; 0; 0 ];
-              [ 2; 0; 0; 0; 0; 0 ];
-              [ 1; 1; 0; 0; 0 ];
-              [ 1; 0; 1; 1; 0; 0 ];
-              [ 1 lsl 40; 0; 0; 0; 0 ];
-              [ 1; 0; 1 lsl 40; 0; 0 ];
-              [ 1; 1 lsl 30; 0; 0; 0 ];
-              [ 1; max_int; 0; 0; 0 ];
+              [ 0; 0; 0 ];
+              [ 2; 0; 0; 0; 0 ];
+              [ 1; 1; 0; 0 ];
+              [ 1; 0; 0; 0; 0 ];
+              [ 1 lsl 40; 0; 0; 0 ];
+              [ 1; 1 lsl 30; 0; 0 ];
+              [ 1; max_int; 0; 0 ];
             ]))
+    "";
+  let refused s =
+    match read_all s with
+    | _ -> false
+    | exception Container.Format_error _ -> true
+  in
+  check "index: version 3 refused"
+    (refused
+       (String.sub s 0 8 ^ int32 3 ^ String.sub s 12 (String.length s - 12)))
     "";
   (* An index of one block, so made again around another block or page. *)
   let entries = Array.sub entries 0 200 in
@@ -696,19 +663,48 @@ let test_index () =
     let l = List.init n (fun _ -> Bp32.get_uleb_int s ~pos) in
     (l, !pos)
   in
-  let page_numbers, _ = numbers the_page 3 in
+  (* An item with a patch of 5 bytes, whose entry says this. *)
+  let one_item entry =
+    let block = ulebs entry in
+    let page = ulebs [ String.length block; 5 ] ^ sum block in
+    let head =
+      ulebs [ 1; 5; 1; U.code Raw; 1; 0 ]
+      ^ ulebs [ String.length page; String.length block; 5 ]
+      ^ sum page
+    in
+    put_head s head ^ page ^ block
+  in
+  let entry n references =
+    ((4 * n) + 3) :: 5 :: List.init references (fun _ -> 0)
+  in
+  check "index: an item with more than 8 references refused"
+    (read_all (one_item (entry 7 8))
+     = [
+         ( 0,
+           Set.Patch
+             {
+               part = 0;
+               offset = 0;
+               length = 5;
+               references = List.init 8 Fun.id;
+             } );
+       ]
+    && List.for_all
+         (fun (n, references) -> refused (one_item (entry n references)))
+         [ (8, 9); (8, 1); (8, 3); (9, 10); (100, 101) ])
+    "";
+  let page_numbers, _ = numbers the_page 2 in
   let before_pages =
-    (* All of the head but the four numbers of the page and its checksum. *)
+    (* All of the head but the three numbers of the page and its checksum. *)
     let tail =
       ulebs (page_length :: String.length the_block :: List.tl page_numbers)
     in
     String.sub s Set.fixed (page_at - Set.fixed - 4 - String.length tail)
   in
   let around ~page ~block =
-    let main_and_aside = List.tl page_numbers in
     let head =
       before_pages
-      ^ ulebs (String.length page :: String.length block :: main_and_aside)
+      ^ ulebs (String.length page :: String.length block :: List.tl page_numbers)
       ^ sum page
     in
     put_head s head ^ page ^ block
@@ -941,7 +937,7 @@ let synthetic_chunks n =
         (Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout
            (Array.of_list (List.map Int32.of_int l))) )
   in
-  let write ?(version = Route_pack.cells_version - 1) magic sections =
+  let write ?(version = Route_pack.plain_version) magic sections =
     Bytes.to_string (Container.to_bytes ~magic ~version sections)
   in
   let ints k f = Array.init k (fun _ -> f ()) in
@@ -1046,7 +1042,7 @@ let synthetic_chunks n =
         ]
     in
     write
-      ~version:(Route_pack.cells_version - if moved then 0 else 1)
+      ~version:Route_pack.(if moved then cells_version else plain_version)
       (if cell then "OSMRCELL" else "OSMRSEPP")
       (head h
        :: packed (if cell then "boundary" else "rank") (ints listed some)
@@ -1172,10 +1168,8 @@ let build_of_map map =
 let build_of_pack file =
   let s = read_file file in
   let m = Route_pack.read_cells_manifest (Container.source_of_string s) in
-  let base = Filename.remove_extension file in
-  let index =
-    if Array.length m.c_pages = 0 then "" else read_file (base ^ ".rcellsidx")
-  in
+  let index_file, data_file = Route_pack.cells_files m ~manifest:file in
+  let index = if Array.length m.c_pages = 0 then "" else read_file index_file in
   let page p =
     let p = m.c_pages.(p) in
     String.sub index (Float.to_int p.pg_offset) p.pg_length
@@ -1191,20 +1185,14 @@ let build_of_pack file =
     String.concat ""
       (List.init
          (1 + Array.length m.c_chunk_parts)
-         (fun k -> read_file (Parts.part_url (base ^ ".rchunks") k)))
+         (fun k -> read_file (Parts.part_url data_file k)))
   in
   let chunks = Route_pack.chunk_count m in
   let meta i = Option.get (Route_pack.chunk_meta m i) in
   {
     id = digest s;
-    named =
-      Set.undated
-        ~data:(Filename.basename base ^ ".rchunks")
-        ~identity:(digest s);
-    chain =
-      Chain.name
-        ~data:(Filename.basename base ^ ".rchunks")
-        ~identity:(digest s);
+    named = Set.undated ~data:(Filename.basename data_file) ~identity:(digest s);
+    chain = Chain.name ~data:(Filename.basename data_file) ~identity:(digest s);
     items = chunks + Array.length m.c_pages;
     item =
       (fun i ->
@@ -1232,20 +1220,19 @@ let client ~old ~map index part =
           unpack k s)
         p.references
     in
-    match part ~aside:p.aside p.part with
+    match part p.part with
     | Some s when p.offset + p.length <= String.length s -> (
         let patch = String.sub s p.offset p.length in
         patches := (i, kind, references, patch, p) :: !patches;
         match U.repack kind (apply ~references patch) with
-        | s when digest s = map.hash_of i ->
-            Hashtbl.replace made (i, p.aside) ()
+        | s when digest s = map.hash_of i -> Hashtbl.replace made i ()
         | _ | (exception Container.Format_error _) -> ())
     | _ -> ()
   in
   let said = read_all index in
   List.iter
     (function
-      | i, Set.Patch (p, aside) -> List.iter (apply_to i) (p :: aside)
+      | i, Set.Patch p -> apply_to i p
       | i, Unchanged j ->
           if old.hash_of j <> map.hash_of i then failwith "not unchanged"
       | _ -> ())
@@ -1253,32 +1240,23 @@ let client ~old ~map index part =
   List.iter
     (function
       | i, Set.Same_as j
-        when Hashtbl.mem made (j, false) && map.hash_of i = map.hash_of j ->
-          Hashtbl.replace made (i, false) ()
+        when Hashtbl.mem made j && map.hash_of i = map.hash_of j ->
+          Hashtbl.replace made i ()
       | _ -> ())
     said;
   (List.rev !patches, made, said)
 
-(* The items to make: the changed ones, and again for each patch aside. *)
+(* The items to make: the changed ones. *)
 let expected_made said =
-  List.fold_left
-    (fun n -> function
-      | _, Set.Unchanged _ -> n
-      | _, Same_as _ -> n + 1
-      | _, Patch (_, aside) -> n + 1 + min 1 (List.length aside))
-    0 said
+  List.length
+    (List.filter (function _, Set.Unchanged _ -> false | _ -> true) said)
 
-(* The files of patches, those aside. *)
+(* The files of patches. *)
 let parts_of (r : Patch_build.result) =
-  let read file n = Array.init n (fun p -> read_file (Parts.part_url file p)) in
-  (read r.patches_file r.parts, read r.aside_file r.aside_parts)
-
-let part_of_files (main, beside) ~aside p =
-  Some (if aside then beside.(p) else main.(p))
+  Array.init r.parts (fun p -> read_file (Parts.part_url r.patches_file p))
 
 let no_more_parts (r : Patch_build.result) =
-  let more file n = Sys.file_exists (Parts.part_url file n) in
-  not (more r.patches_file r.parts || more r.aside_file r.aside_parts)
+  not (Sys.file_exists (Parts.part_url r.patches_file r.parts))
 
 (* The same patches in parts: the files, then a part lost, cut short or damaged. *)
 let check_parts name ~old ~map ~write ~patches ~used ~made =
@@ -1289,26 +1267,22 @@ let check_parts name ~old ~map ~write ~patches ~used ~made =
     let before = (read_file r.index_file, parts_of r) in
     let r4 : Patch_build.result = write (Some max_bytes) in
     Config.set_domains 1;
-    let index = read_file r.index_file and files = parts_of r in
-    let parts = fst files in
+    let index = read_file r.index_file and parts = parts_of r in
     check
       (Printf.sprintf "%s: %d parts of at most %d bytes" name r.parts max_bytes)
       (r4 = r
-      && before = (index, files)
-      && Array.for_all
-           (fun s -> String.length s <= max_bytes)
-           (Array.append parts (snd files))
+      && before = (index, parts)
+      && Array.for_all (fun s -> String.length s <= max_bytes) parts
       && no_more_parts r)
       "";
-    (r, index, files)
+    (r, index, parts)
   in
   let lengths_of l =
     List.map (fun (_, _, _, patch, _) -> String.length patch) l
   in
   let longest = List.fold_left max 0 (lengths_of used) in
-  let r, index, files = run (max longest (total / 4)) in
-  let parts = fst files in
-  let _, all, said = client ~old ~map index (part_of_files files) in
+  let r, index, parts = run (max longest (total / 4)) in
+  let _, all, said = client ~old ~map index (fun p -> Some parts.(p)) in
   check
     (name ^ ": the patches of the parts are those of one file")
     (r.parts > 1
@@ -1319,8 +1293,7 @@ let check_parts name ~old ~map ~write ~patches ~used ~made =
   (* The part of the patch of each item. *)
   let part_of = Hashtbl.create 1000 in
   List.iter
-    (function
-      | i, Set.Patch (p, _) -> Hashtbl.replace part_of i p.part | _ -> ())
+    (function i, Set.Patch p -> Hashtbl.replace part_of i p.part | _ -> ())
     said;
   List.iter
     (function
@@ -1337,14 +1310,13 @@ let check_parts name ~old ~map ~write ~patches ~used ~made =
   List.iter
     (fun (what, bad, some) ->
       let _, got, _ =
-        client ~old ~map index (fun ~aside p ->
-            if p = lost && not aside then bad parts.(p)
-            else part_of_files files ~aside p)
+        client ~old ~map index (fun p ->
+            if p = lost then bad parts.(p) else Some parts.(p))
       in
       let others = ref true and of_lost = ref 0 and kept = ref 0 in
       Hashtbl.iter
         (fun i p ->
-          let ok = Hashtbl.mem got (i, false) in
+          let ok = Hashtbl.mem got i in
           if p <> lost then others := !others && ok
           else begin
             incr of_lost;
@@ -1362,13 +1334,9 @@ let check_parts name ~old ~map ~write ~patches ~used ~made =
       ("damaged", (fun s -> Some (flipped s)), true);
     ];
   (* A patch longer than a part: its item has none. *)
-  let lengths =
-    lengths_of
-      (List.filter (fun (_, _, _, _, (p : Set.patch)) -> not p.aside) used)
-  in
-  let longest = List.fold_left max 0 lengths in
-  let r, index, files = run (longest - 1) in
-  let _, got, said = client ~old ~map index (part_of_files files) in
+  let lengths = lengths_of used in
+  let r, index, parts = run (longest - 1) in
+  let _, got, said = client ~old ~map index (fun p -> Some parts.(p)) in
   let left = List.length (List.filter (( = ) longest) lengths) in
   check
     (Printf.sprintf "%s: %d patches longer than a part left out" name left)
@@ -1387,7 +1355,7 @@ let check_parts name ~old ~map ~write ~patches ~used ~made =
 let check_update ?(once = false) name ~old ~map ~write =
   let r : Patch_build.result = write None in
   let index = read_file r.index_file and patches = read_file r.patches_file in
-  let files = parts_of r in
+  let parts = parts_of r in
   Config.set_domains 4;
   let r4 = write None in
   Config.set_domains 1;
@@ -1395,7 +1363,7 @@ let check_update ?(once = false) name ~old ~map ~write =
     (name ^ ": the same files with 4 domains")
     (r4 = r && r.parts = 1
     && read_file r.index_file = index
-    && parts_of r = files)
+    && parts_of r = parts)
     "";
   check
     (name ^ ": the names of the files")
@@ -1403,8 +1371,6 @@ let check_update ?(once = false) name ~old ~map ~write =
      = Set.index_name ~data:map.named ~old_identity:old.id
     && Filename.basename r.patches_file
        = Set.patches_name ~data:map.named ~old_identity:old.id
-    && Filename.basename r.aside_file
-       = Set.aside_name ~data:map.named ~old_identity:old.id
     && Filename.basename r.chain_file = map.chain
     && Chain.read (read_file r.chain_file)
        = [
@@ -1427,12 +1393,8 @@ let check_update ?(once = false) name ~old ~map ~write =
   for i = 0 to old.items - 1 do
     Hashtbl.replace held (old.hash_of i) ()
   done;
-  let used, all_made, said = client ~old ~map index (part_of_files files) in
-  let mains =
-    List.filter (fun (_, _, _, _, (p : Set.patch)) -> not p.aside) used
-  in
-  let made = List.length mains and unchanged = ref 0 in
-  let beside = List.length used - made in
+  let used, all_made, said = client ~old ~map index (fun p -> Some parts.(p)) in
+  let made = List.length used and unchanged = ref 0 in
   let bad = expected_made said - Hashtbl.length all_made in
   let kept =
     List.filter (function _, Set.Unchanged _ -> true | _ -> false) said
@@ -1487,12 +1449,11 @@ let check_update ?(once = false) name ~old ~map ~write =
   check
     (Printf.sprintf
        "%s: %d patches of %d changed items give their bytes: %d kB for %d, %d \
-        aside (%d kB), %d items left (%d kB)"
+        items left (%d kB)"
        name made !changed (all.patch_bytes / 1000) (all.whole_bytes / 1000)
-       beside (all.aside_bytes / 1000) all.left (all.left_bytes / 1000))
+       all.left (all.left_bytes / 1000))
     (bad = 0 && !unchanged = 0 && made = all.patches && made > 0
     && List.length kept = !unchanged_items
-    && beside = all.aside
     && made + all.left = !changed
     && all.patch_bytes = String.length patches)
     (Printf.sprintf "%d bad, %d of unchanged items" bad !unchanged);
@@ -1518,9 +1479,9 @@ type update = {
 
 (* As the browser does (web/patches.ml, web/patch_worker.ml): a client that has the items
    [held] of [old] makes those of [wanted] that it can, from the files that [serve] gives.
-   [None]: no chain. [aside]: of the patches aside of an item, those used. *)
-let follow ?window ?kept ?(max_length = 512 * 1024) ?(aside = Fun.id) ~serve
-    ~old ~held ~map wanted =
+   [None]: no chain. *)
+let follow ?window ?kept ?(max_length = 512 * 1024) ~serve ~old ~held ~map
+    wanted =
   let index_bytes = ref 0 in
   let get s range =
     index_bytes := !index_bytes + snd range;
@@ -1573,10 +1534,7 @@ let follow ?window ?kept ?(max_length = 512 * 1024) ?(aside = Fun.id) ~serve
                               (Set.read_block set page b (get range)))
                       blocks)
               (distinct Set.page_of blocks);
-            Plan.give plan k (fun i ->
-                match Hashtbl.find_opt said i with
-                | Some (Set.Patch (p, l)) -> Some (Patch (p, aside l))
-                | x -> x);
+            Plan.give plan k (Hashtbl.find_opt said);
             ask ()
       in
       ask ();
@@ -1622,17 +1580,13 @@ let follow ?window ?kept ?(max_length = 512 * 1024) ?(aside = Fun.id) ~serve
             (fun ((f : Plan.file), (r : Plan.node Chunk_policy.range)) ->
               incr requests;
               let named, _, _, _ = steps.(f.of_step) in
-              let name =
-                named (if f.aside then Set.aside_name else Set.patches_name)
-              in
               Option.iter
                 (fun s ->
                   List.iter
                     (fun (n : Plan.node) ->
                       let p = n.patch in
                       if
-                        n.step <> f.of_step || p.aside <> f.aside
-                        || p.part <> f.part
+                        n.step <> f.of_step || p.part <> f.part
                         || float p.offset < r.first
                         || float (p.offset + p.length - 1) > r.last
                       then failwith "a patch out of its request";
@@ -1640,7 +1594,7 @@ let follow ?window ?kept ?(max_length = 512 * 1024) ?(aside = Fun.id) ~serve
                       | s -> Hashtbl.replace nodes n.id (n, Some s)
                       | exception Container.Format_error _ -> ())
                     r.items)
-                (serve (Parts.part_url name f.part)))
+                (serve (Parts.part_url (named Set.patches_name) f.part)))
             w.requests;
           peak :=
             max !peak
@@ -1695,19 +1649,12 @@ let costs ~serve ~old ~held ~map ~usable =
         | None -> infinity
         | Some (Set.Unchanged j) -> cost j
         | Some (Same_as j) -> now j
-        | Some (Patch (p, aside)) ->
-            List.fold_left
-              (fun best (p : Set.patch) ->
-                let name =
-                  named (if p.aside then Set.aside_name else Set.patches_name)
-                in
-                Float.min best
-                  (if usable name then
-                     List.fold_left
-                       (fun c r -> c +. cost r)
-                       (float p.length) p.references
-                   else infinity))
-              infinity (p :: aside)
+        | Some (Patch p) ->
+            if usable (named Set.patches_name) then
+              List.fold_left
+                (fun c r -> c +. cost r)
+                (float p.length) p.references
+            else infinity
       in
       let memo = Hashtbl.create 1000 in
       fun i ->
@@ -2062,10 +2009,9 @@ let test_chain_files () =
     let plan =
       Plan.create ~steps (List.init (1 + int 100) (fun _ -> int range))
     in
-    let patch aside =
+    let patch () =
       {
-        Set.aside;
-        part = int 3;
+        Set.part = int 3;
         offset = int 100_000;
         length = 1 + int 1000;
         references = List.init (1 + int 3) (fun _ -> int range);
@@ -2080,9 +2026,7 @@ let test_chain_files () =
               | 0 -> None
               | 1 | 2 -> Some (Set.Unchanged (int range))
               | 3 when i > 0 -> Some (Same_as (int i))
-              | _ ->
-                  Some
-                    (Patch (patch false, List.init (int 3) (fun _ -> patch true))));
+              | _ -> Some (Patch (patch ())));
           go ()
     in
     go ();
@@ -2129,6 +2073,38 @@ let test_republished () =
     (steps v1 = Some 1
     && steps v2 = Some 2
     && List.length (Chain.read (read_file (Filename.concat dir v4.chain))) = 3)
+    ""
+
+(* The edge of a region: an item with one of its two references missing is fetched whole,
+   the others are made from patches. An item that does nearly as well with one has one. *)
+let test_missing_reference () =
+  with_temp_dir @@ fun dir ->
+  let noise n = bytes_of n (fun _ -> int 256) in
+  let a = Array.init 6 (fun _ -> noise 3000) in
+  let b = Array.copy a in
+  b.(0) <- a.(0) ^ a.(1);
+  b.(1) <- noise 2000 ^ a.(1) ^ String.sub a.(2) 0 40;
+  b.(2) <- a.(2) ^ "x";
+  let old = made_up a and map = made_up b in
+  let r = release ~dir ~old map in
+  let references =
+    List.filter_map
+      (function
+        | _, Set.Patch p -> Some (List.sort compare p.references) | _ -> None)
+      (read_all (read_file r.index_file))
+  in
+  check "two references, unless one alone does nearly as well"
+    (references = [ [ 0; 1 ]; [ 1 ]; [ 2 ] ])
+    "";
+  let update held =
+    let u =
+      Option.get (follow ~serve:(served dir) ~old ~held ~map [ 0; 1; 2 ])
+    in
+    (u.chosen, List.filter (Hashtbl.mem u.made) [ 0; 1; 2 ])
+  in
+  check "one of two references missing: the item whole, the others patched"
+    (update (fun _ -> true) = ([ 0; 1; 2 ], [ 0; 1; 2 ])
+    && update (fun i -> i <> 0) = ([ 1; 2 ], [ 1; 2 ]))
     ""
 
 let refuses_itself name write =
@@ -2262,7 +2238,7 @@ let items_of file box =
       Route_pack.read_cells_manifest
         (Container.source_of_string (read_file file))
     in
-    let index = read_file (Filename.remove_extension file ^ ".rcellsidx") in
+    let index = read_file (fst (Route_pack.cells_files m ~manifest:file)) in
     Array.iteri
       (fun i (p : Route_pack.page_dir) ->
         ignore
@@ -2323,7 +2299,7 @@ let measure files =
     | a :: (b :: _ as rest) ->
         let r = write_release ~dir:steps_dir a b in
         let t = Patch_build.total r in
-        sizes := (t.patch_bytes, t.aside_bytes, r.index_bytes) :: !sizes;
+        sizes := (t.patch_bytes, r.index_bytes) :: !sizes;
         go rest
     | _ -> ()
   in
@@ -2333,14 +2309,11 @@ let measure files =
   let sum f = List.fold_left (fun n x -> n + f x) 0 !sizes in
   Printf.printf
     "%s to %s, %d steps\n\
-    \  published: chain %d + %d aside, indexes %d; direct %d + %d aside, index \
-     %d (%d patches, %d aside, %d without)\n"
+    \  published: chain %d, indexes %d; direct %d, index %d (%d patches, %d \
+     without)\n"
     first last
     (List.length files - 1)
-    (sum (fun (a, _, _) -> a))
-    (sum (fun (_, a, _) -> a))
-    (sum (fun (_, _, a) -> a))
-    t.patch_bytes t.aside_bytes r.index_bytes t.patches t.aside t.left;
+    (sum fst) (sum snd) t.patch_bytes r.index_bytes t.patches t.left;
   let old = build_of first and map = build_of last in
   List.iter
     (fun (name, box) ->
@@ -2370,10 +2343,10 @@ let measure files =
       let bytes l =
         List.fold_left (fun n i -> n + String.length (snd (map.item i))) 0 l
       in
-      let one ?aside dir =
+      let one dir =
         let serve = served dir in
         let t = Unix.gettimeofday () in
-        let u = Option.get (follow ?aside ~serve ~old ~held ~map wanted) in
+        let u = Option.get (follow ~serve ~old ~held ~map wanted) in
         let t = Unix.gettimeofday () -. t in
         if List.exists (fun i -> not (Hashtbl.mem u.made i)) u.chosen then
           check (name ^ ": all made") false "";
@@ -2397,13 +2370,7 @@ let measure files =
          %!"
         name (whole / 1000) (List.length wanted) d c
         (float chain /. float (max 1 direct))
-        (100. *. float chain /. float (max 1 whole));
-      if Option.is_some box then
-        List.iter
-          (fun (dir, of_dir) ->
-            Printf.printf "           %s: without those aside %d\n%!" of_dir
-              (fst (one ~aside:(fun _ -> []) dir) / 1000))
-          [ (direct_dir, "direct"); (steps_dir, "chain") ])
+        (100. *. float chain /. float (max 1 whole)))
     regions
 
 let test_extract pbf =
@@ -2504,6 +2471,7 @@ let () =
       test_chain_files ();
       test_chains ();
       test_republished ();
+      test_missing_reference ();
       test_box_index ();
       test_routing ();
       List.iter

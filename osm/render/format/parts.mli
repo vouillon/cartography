@@ -9,6 +9,12 @@
     Part 0 keeps the base URL/filename ([NAME.chunks]); part [p >= 1] inserts
     [.%03d] before the extension ([NAME.001.chunks], [NAME.002.chunks], ...). *)
 
+val is_name : string -> bool
+(** Whether a name that a file gives (of a data file, {!Route_pack}, or of the
+    patches, {!Patch_chain}) is that of a file next to it, and can be put in a
+    URL as it is: at most 255 bytes, no directory, no leading dot, none of
+    [\ ? # % :], of the spaces and of the control characters. *)
+
 val of_offset : float array -> float -> int * float
 (** [of_offset parts offset] returns [(p, base)] where [p] is the part index
     (0 for the base file, 1.. for overflow parts) and [base] is the virtual byte

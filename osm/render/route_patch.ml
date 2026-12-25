@@ -101,10 +101,8 @@ let side pack =
 let read_pack file =
   let s = read_file file in
   let m = R.read_cells_manifest (C.source_of_string s) in
-  let base = Filename.remove_extension file in
-  let index =
-    if Array.length m.c_pages = 0 then "" else read_file (base ^ ".rcellsidx")
-  in
+  let index_file, data = R.cells_files m ~manifest:file in
+  let index = if Array.length m.c_pages = 0 then "" else read_file index_file in
   Array.iteri
     (fun i (p : R.page_dir) ->
       let s =
@@ -122,7 +120,7 @@ let read_pack file =
       m;
       identity = digest s;
       index;
-      data = base ^ ".rchunks";
+      data;
       chunks;
       geometry = [||];
       cells = [||];

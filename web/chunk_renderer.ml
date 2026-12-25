@@ -427,6 +427,60 @@ type group = {
   route_ranges : route_range list;
 }
 
+(* Buildings drawn together with their height ({!Extrude}): groups one after the other. *)
+type tall_run = {
+  sloping : bool;
+  first : int;  (** Points. *)
+  mutable count : int;
+  index : int;
+  mutable indices : int;
+  row_shift : int;  (** From a point to its texel. *)
+  corner_shift : int;
+  mutable parts : group list;  (** In order. *)
+}
+
+(* The part of a run near the view. *)
+type tall_span = {
+  run : tall_run;
+  p0 : int;  (** Points. *)
+  mutable p1 : int;
+  i0 : int;  (** Indices. *)
+  mutable i1 : int;
+}
+
+(* The groups [seen], with those between them when they are small: to draw them costs less
+   than another call. *)
+let spans ~seen runs =
+  let bridged = 256 in
+  List.concat_map
+    (fun run ->
+      List.fold_left
+        (fun l (g : group) ->
+          if not (seen g) then l
+          else
+            let p1 = g.point_first + g.point_count
+            and i1 = g.index_first + g.index_count in
+            match l with
+            | s :: _ when g.point_first - s.p1 <= bridged ->
+                s.p1 <- p1;
+                s.i1 <- i1;
+                l
+            | _ -> { run; p0 = g.point_first; p1; i0 = g.index_first; i1 } :: l)
+        [] run.parts
+      |> List.rev)
+    runs
+
+type tall_runs = {
+  runs : tall_run list;
+  rows : WebGL.texture Js.t;
+  corners : WebGL.texture Js.t option;
+  x0 : float;
+  y0 : float;
+  x1 : float;
+  y1 : float;
+  size : int;  (** Of the textures, bytes. *)
+}
+
 type chunk = {
   index : int;
   tier : int;
@@ -451,6 +505,7 @@ type chunk = {
       (** Compact RG32F texture holding closed offset rings wrapped with ghost
           neighbour vertices [P_prev, P_0 .. P_0, P_next], plus its width.
           [None] on chunks with no closed offset rings. *)
+  tall_runs : tall_runs option;
   roads : Route_alignment.roads list;
   row_trees : float array;
       (** The trees along its lines of trees, frame coordinates ({!Trees}). *)
@@ -468,15 +523,19 @@ let same_height a b =
   | Light, Light | Ordinary, Ordinary | Major, Major -> true
   | _ -> false
 
-let is_building_class = function
-  | "building" | "building_major" | "building_light" -> true
+let is_part_class c = List.exists (String.equal c) Building_height.part_classes
+
+(* Drawn flat: not the parts. *)
+let is_building_class c =
+  match Building_height.flat_class c with
+  | "building" | "building_major" | "building_light" -> not (is_part_class c)
   | _ -> false
 
 let building_height (m : Map_manifest.t) (l : Map_manifest.layer) =
   let level = Building_height.level_of_bucket l.bucket in
   if level > 0 then Known level
   else
-    match m.classes.(l.cls) with
+    match Building_height.flat_class m.classes.(l.cls) with
     | "building_major" -> Major
     | "building_light" -> Light
     | _ -> Ordinary
@@ -534,6 +593,25 @@ type t = {
   multi_draw : multi_draw option;
   patterns : bool;  (** Pattern layers drawn (else left out). *)
   offsets : bool;  (** Strokes beside their line drawn (else left out). *)
+  tall :
+    (Extrude.t
+    * (grain_locs * grain_locs) option
+    * (grain_locs * grain_locs) option)
+    option;
+  tall_parts : string;
+  mutable tall_shown : bool;
+  part_class : bool array; (* By class: a part, only drawn with its height. *)
+  flat_building : bool array; (* By class: a building drawn flat too. *)
+  style_rows : int array;
+      (* By class and bucket: the row of its style ({!Extrude.set_styles}), else -1. *)
+  mutable styled : Map_manifest.layer array option;
+      (* Those the styles are of. *)
+  extents : (float * float) option array;
+      (* By class and bucket: {!Extrude.extent}. *)
+  slopes : int option array; (* By class: {!Building_height.slope_piece}. *)
+  slope_extents : (float * float) option array;
+      (** By class and bucket: {!Building_height.part_extent} of the sloping
+          parts, too slow to find again for each chunk. *)
   shadows : bool;  (** Subtle 2.5D building drop-shadows at high zoom. *)
   mutable theme : Map_theme.t;
   mutable routes : Map_theme.routes;
@@ -631,9 +709,10 @@ let grain_locs (gl : Gl.ctx) p =
   {
     g_vp = Gl.uniform gl p "u_grain_vp";
     g_rot = Gl.uniform gl p "u_grain_rot";
-    g_terrain = Gl.uniform gl p "u_terrain";
-    g_step0 = Gl.uniform gl p "u_grain0";
-    g_step1 = Gl.uniform gl p "u_grain1";
+    (* Not used by the buildings, nor the steps by their roofs ({!Extrude}). *)
+    g_terrain = Gl.uniform_if_used gl p "u_terrain";
+    g_step0 = Gl.uniform_if_used gl p "u_grain0";
+    g_step1 = Gl.uniform_if_used gl p "u_grain1";
   }
 
 let fill_program gl ~name ~fragment ~has_grain =
@@ -664,8 +743,9 @@ let restyle t =
 
 let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     ?(patterns = true) ?(pattern_band = Pattern.default_band) ?(offsets = true)
-    ?(smooth = false) ?(shadows = true) ?(grain = true) ?(depth = true)
-    ?(multidraw = true) ?(shore = true) (gl : Gl.ctx) (m : Map_manifest.t) =
+    ?(smooth = false) ?(shadows = true) ?(tall = "acre") ?(grain = true)
+    ?(depth = true) ?(multidraw = true) ?(shore = true) (gl : Gl.ctx)
+    (m : Map_manifest.t) =
   incr next_renderer_id;
   let id = !next_renderer_id in
   if grain then noise_texture gl;
@@ -928,6 +1008,16 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       Tri_wasm.set_masks w ~owner:id ~buckets:m.buckets ~dashed ~has_offset
         ~smoothing
   | Direct | Via_bytes -> ());
+  let extents =
+    Array.init
+      (Array.length m.classes * m.buckets)
+      (fun key ->
+        let cls = m.classes.(key / m.buckets) in
+        if is_part_class cls || is_building_class cls then
+          Extrude.extent ~cls ~bucket:(key mod m.buckets)
+        else None)
+  in
+  let line = Line_program.create gl in
   let t =
     {
       id;
@@ -946,12 +1036,52 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       multi_draw;
       patterns;
       offsets;
+      tall_parts = (if String.equal tall "0" then "acre" else tall);
+      tall_shown = not (String.equal tall "0");
+      part_class = Array.map is_part_class m.classes;
+      flat_building = Array.map is_building_class m.classes;
+      extents;
+      style_rows =
+        (let n = ref (-1) in
+         Array.map
+           (function
+             | None -> -1
+             | Some _ ->
+                 incr n;
+                 !n)
+           extents);
+      styled = None;
+      slopes = Array.map Building_height.slope_piece m.classes;
+      slope_extents =
+        Array.init
+          (Array.length m.classes * m.buckets)
+          (fun key ->
+            let cls = m.classes.(key / m.buckets) in
+            match Building_height.slope_piece cls with
+            | None -> None
+            | Some _ ->
+                Building_height.part_extent ~cls ~bucket:(key mod m.buckets));
+      tall =
+        (if depth then begin
+           let ex =
+             Extrude.create gl ~quads:(Line_program.quads line) ~width
+               ~grain:(if grain then Some paper_grain_glsl else None)
+           in
+           let locs part =
+             let p = Extrude.program ex part in
+             gl##useProgram p;
+             grain_locs gl p
+           in
+           let pair a b = if grain then Some (locs a, locs b) else None in
+           Some (ex, pair Extrude.Roofs Walls, pair Extrude.Slopes Slope_walls)
+         end
+         else None);
       shadows;
       theme = Map_theme.General;
       appear = Appear.create m m.layers;
       routes = Map_theme.theme_routes;
       pattern_band;
-      line = Line_program.create gl;
+      line;
       vao = gl##createVertexArray;
       trees = Tree_layer.create gl m.frame;
       row_codes =
@@ -1015,6 +1145,7 @@ let decoder_name t =
   | Via_bytes -> "bytes"
   | Wasm _ -> "wasm"
 
+let line t = t.line
 let overlays t = t.overlays
 let trees t = t.trees
 let set_kinds t k = t.kinds <- k
@@ -1030,6 +1161,9 @@ let set_routes t routes =
 
 let background t = t.manifest.background
 let set_casing t b = t.casing <- b
+let can_tall t = Option.is_some t.tall
+let tall t = t.tall_shown && can_tall t
+let set_tall t b = t.tall_shown <- b
 let bytes c = c.bytes
 let index c = c.index
 let tier c = c.tier
@@ -1418,6 +1552,152 @@ let row_trees t ~cls ~origin_x ~origin_y xy ~first ~count =
   end
   else [||]
 
+(* The styles of the buildings: again after a change of theme, that makes new layers. *)
+let restyle_tall t ex =
+  let layers = t.manifest.layers in
+  if not (match t.styled with Some l -> l == layers | None -> false) then begin
+    t.styled <- Some layers;
+    let m = t.manifest in
+    let colours = Array.make (Array.length t.extents) None in
+    let rank = ref 0 and last = ref (-1) in
+    Array.iter
+      (fun (l : Map_manifest.layer) ->
+        let key = (l.cls * m.buckets) + l.bucket in
+        if
+          l.kind == Triangles && l.pass == Fill
+          && Option.is_none l.paint.pattern
+          && Option.is_some t.extents.(key)
+        then begin
+          if l.cls <> !last then incr rank;
+          last := l.cls;
+          colours.(key) <- Some (l.paint.colour, !rank)
+        end)
+      layers;
+    let grey : Map_pack.colour = { r = 0.85; g = 0.82; b = 0.8; a = 1. } in
+    let rows = ref [] in
+    Array.iteri
+      (fun key extent ->
+        Option.iter
+          (fun (foot, roof) ->
+            let colour, rank = Option.value colours.(key) ~default:(grey, 0) in
+            rows := (foot, roof, colour, rank) :: !rows)
+          extent)
+      t.extents;
+    Extrude.set_styles ex (Array.of_list (List.rev !rows))
+  end
+
+(* The runs of the buildings of a chunk: of flat roofs, and of the others. *)
+(* [read ~first ~count]: the coordinates of these points of the chunk, by their place in
+   it. *)
+let tall_runs t ~origin_y read (groups : group option array) =
+  let m = t.manifest in
+  let found = ref [] and points = ref 0 in
+  if Option.is_some t.tall then
+    Array.iteri
+      (fun key g ->
+        match g with
+        | Some (g : group)
+          when t.style_rows.(key) >= 0 && g.index_count > 0 && g.point_count > 0
+          ->
+            found := (key, g) :: !found;
+            points := !points + g.point_count
+        | _ -> ())
+      groups;
+  match List.rev !found with
+  | [] -> None
+  | found ->
+      let rows = Bytes.create (2 * !points) in
+      let runs = ref [] and slopes = ref [] in
+      let at = ref 0 and at_corner = ref 0 in
+      List.iter
+        (fun (key, (g : group)) ->
+          let row = t.style_rows.(key) in
+          for i = !at to !at + g.point_count - 1 do
+            Bytes.set_uint16_le rows (2 * i) row
+          done;
+          let piece = t.slopes.(key / m.buckets) in
+          let sloping = Option.is_some piece in
+          (match !runs with
+          | run :: _
+            when Bool.equal run.sloping sloping
+                 && run.first + run.count = g.point_first
+                 && run.index + run.indices = g.index_first ->
+              run.count <- run.count + g.point_count;
+              run.indices <- run.indices + g.index_count;
+              run.parts <- g :: run.parts
+          | _ ->
+              runs :=
+                {
+                  sloping;
+                  first = g.point_first;
+                  count = g.point_count;
+                  index = g.index_first;
+                  indices = g.index_count;
+                  row_shift = !at - g.point_first;
+                  corner_shift = !at_corner - g.point_first;
+                  parts = [ g ];
+                }
+                :: !runs);
+          at := !at + g.point_count;
+          match piece with
+          | None -> ()
+          | Some piece ->
+              at_corner := !at_corner + g.point_count;
+              let base, top =
+                Option.value ~default:(0., 0.) t.slope_extents.(key)
+              in
+              slopes :=
+                {
+                  Slopes.first = g.point_first;
+                  count = g.point_count;
+                  base;
+                  top;
+                  flat = piece = Building_height.filling;
+                }
+                :: !slopes)
+        found;
+      let corners =
+        match List.rev !slopes with
+        | [] -> None
+        | l ->
+            let ground = 1. /. Tree_layer.ground m.frame origin_y in
+            Some
+              (Extrude.corners_texture t.gl ~width
+                 (let first =
+                    List.fold_left
+                      (fun i (g : Slopes.group) -> min i g.first)
+                      max_int l
+                  and last =
+                    List.fold_left
+                      (fun i (g : Slopes.group) -> max i (g.first + g.count))
+                      0 l
+                  in
+                  let get = read ~first ~count:(last - first) in
+                  Slopes.corners ~get ~ground l))
+      in
+      let edge f pick =
+        List.fold_left
+          (fun v (_, g) -> f v (pick g))
+          (pick (snd (List.hd found)))
+          found
+      in
+      Some
+        {
+          runs =
+            List.rev_map
+              (fun run ->
+                run.parts <- List.rev run.parts;
+                run)
+              !runs;
+          rows = Extrude.rows_texture t.gl ~width rows;
+          corners;
+          x0 = edge Float.min (fun (g : group) -> g.min_x);
+          y0 = edge Float.min (fun (g : group) -> g.min_y);
+          x1 = edge Float.max (fun (g : group) -> g.max_x);
+          y1 = edge Float.max (fun (g : group) -> g.max_y);
+          size = (2 * !points) + (4 * !at_corner);
+        }
+
 let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     ~xy ~routes ~feat_point groups =
   let distances, dist_shift, dist_points = distances t ~routes xy groups in
@@ -1447,6 +1727,11 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
           end
         done)
       groups;
+  let tall_runs =
+    tall_runs t ~origin_y
+      (fun ~first:_ ~count:_ -> Bigarray.Array1.get xy)
+      groups_arr
+  in
   let has_elements = Option.is_some elements in
   let layered_mask =
     run_mask t.manifest t.manifest.layers t.layered_runs has_elements groups_arr
@@ -1475,8 +1760,10 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     distances;
     dist_shift;
     offset_tex;
+    tall_runs;
     bytes =
-      (Line_program.texture_bytes ~width ~points
+      ((match tall_runs with Some r -> r.size | None -> 0)
+      + Line_program.texture_bytes ~width ~points
       + (match distances with
         | Some (_, width) ->
             Line_program.texture_bytes ~width ~points:dist_points
@@ -1680,6 +1967,21 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
     t.last_check_ms <- now () -. t0
   end
   else t.last_check_ms <- 0.;
+  let tall_runs =
+    (* Copied at once: reading each number from the typed array is slow. *)
+    let read ~first ~count =
+      let bytes =
+        Typed_array.Bytes.of_uint8Array
+          (new%js Typed_array.uint8Array_inBuffer
+             d.points##.buffer
+             (d.points##.byteOffset + (8 * first))
+             (8 * count))
+      in
+      fun i ->
+        Int32.float_of_bits (Bytes.get_int32_le bytes (4 * (i - (2 * first))))
+    in
+    tall_runs t ~origin_y:d.origin_y read groups_arr
+  in
   let has_elements = Option.is_some elements in
   let layered_mask = run_mask m m.layers t.layered_runs has_elements groups_arr
   and flat_mask =
@@ -1700,10 +2002,12 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
       distances;
       dist_shift;
       offset_tex;
+      tall_runs;
       roads = !roads;
       row_trees = Array.concat !rows;
       bytes =
         (!road_bytes
+        + (match tall_runs with Some r -> r.size | None -> 0)
         + Line_program.texture_bytes ~width ~points:d.point_count
         + (match distances with
           | Some (_, dw) ->
@@ -1735,6 +2039,11 @@ let free t c =
   gl##deleteTexture c.texture;
   Option.iter (fun (d, _) -> gl##deleteTexture d) c.distances;
   Option.iter (fun (o, _) -> gl##deleteTexture o) c.offset_tex;
+  Option.iter
+    (fun r ->
+      gl##deleteTexture r.rows;
+      Option.iter (fun x -> gl##deleteTexture x) r.corners)
+    c.tall_runs;
   Option.iter (fun (b, _, _) -> gl##deleteBuffer b) c.elements
 
 (* ---- Drawing ---- *)
@@ -1809,10 +2118,6 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
   let bw = gl##.drawingBufferWidth and bh = gl##.drawingBufferHeight in
   let w = float bw and h = float bh in
   gl##viewport 0 0 bw bh;
-  let r, g, b, a = Line_program.premultiplied m.background in
-  gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
-  if t.depth then gl##clearDepth (Js.float 1.);
-  gl##clear gl##._COLOR_BUFFER_BIT_;
   let ppu = Camera.pixels_per_unit cam *. cam.dpr in
   let set_scale loc =
     Gl.turned_scale gl loc ~cos:cam.cos ~sin:cam.sin
@@ -1849,19 +2154,19 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       let r = Float.rem x 256. in
       if r <. 0. then r +. 256. else r
     in
-    let z0 = Float.floor cam.zoom in
-    let blend = cam.zoom -. z0 in
-    let ppu0 = Mercator.pixels_per_unit ~zoom:z0 *. 0.32 in
-    let ppu1 = ppu0 *. 2. in
-    let gx0 = reduce (cam.cx *. ppu0)
-    and gy0 = reduce (cam.cy *. ppu0)
-    and ik0 = ppu0 /. ppu
-    and w0 = 1. -. blend
-    and gx1 = reduce (cam.cx *. ppu1)
-    and gy1 = reduce (cam.cy *. ppu1)
-    and ik1 = ppu1 /. ppu
-    and w1 = blend in
     fun (locs : grain_locs) ->
+      let z0 = Float.floor cam.zoom in
+      let blend = cam.zoom -. z0 in
+      let ppu0 = Mercator.pixels_per_unit ~zoom:z0 *. 0.32 in
+      let ppu1 = ppu0 *. 2. in
+      let gx0 = reduce (cam.cx *. ppu0)
+      and gy0 = reduce (cam.cy *. ppu0)
+      and ik0 = ppu0 /. ppu
+      and w0 = 1. -. blend
+      and gx1 = reduce (cam.cx *. ppu1)
+      and gy1 = reduce (cam.cy *. ppu1)
+      and ik1 = ppu1 /. ppu
+      and w1 = blend in
       gl##uniform2f locs.g_terrain (Js.float cover) (Js.float stones);
       gl##uniform2f locs.g_vp (Js.float (w /. 2.)) (Js.float (h /. 2.));
       gl##uniform2f locs.g_rot (Js.float cam.cos) (Js.float cam.sin);
@@ -1870,15 +2175,25 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       gl##uniform4f locs.g_step1 (Js.float gx1) (Js.float gy1) (Js.float ik1)
         (Js.float w1)
   in
-  (match t.bg_grain with
-  | None -> ()
-  | Some bg ->
-      gl##disable gl##._BLEND;
-      gl##useProgram bg.bp;
-      gl##bindVertexArray t.vao;
-      set_grain bg.b_grain;
-      Line_program.set_colour gl bg.b_colour m.background;
-      gl##drawArrays gl##._TRIANGLES 0 3);
+  (* After what is drawn apart (the shade of the shores and of the buildings): a phone
+     draws by tiles, and would have to save the screen and to read it again. *)
+  let begin_frame () =
+    let r, g, b, a = Line_program.premultiplied m.background in
+    gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
+    if t.depth then gl##clearDepth (Js.float 1.);
+    gl##clear gl##._COLOR_BUFFER_BIT_;
+    (match t.bg_grain with
+    | None -> ()
+    | Some bg ->
+        gl##disable gl##._BLEND;
+        gl##useProgram bg.bp;
+        gl##bindVertexArray t.vao;
+        set_grain bg.b_grain;
+        Line_program.set_colour gl bg.b_colour m.background;
+        gl##drawArrays gl##._TRIANGLES 0 3);
+    gl##enable gl##._BLEND;
+    gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_
+  in
   gl##enable gl##._BLEND;
   gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
   let calls = ref 0 and triangles = ref 0 and segments = ref 0 in
@@ -2033,7 +2348,10 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     && Option.is_none l.paint.pattern
     && l.cls >= 0
     && l.cls < Array.length m.classes
-    && is_building_class m.classes.(l.cls)
+    && t.flat_building.(l.cls)
+  in
+  let is_part (l : Map_manifest.layer) =
+    l.cls >= 0 && l.cls < Array.length t.part_class && t.part_class.(l.cls)
   in
   let last_bldg_r =
     let r1 = ref (-1) in
@@ -2137,12 +2455,198 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           passes;
         if !seen then begin
           let sigma = 6. +. Float.max 0. (Float.min 4. (cam.zoom -. 12.)) in
-          Shore.end_mask sh.sh ~sigma ~dpr:cam.dpr ~bw ~bh;
+          Shore.end_mask sh.sh ~w ~h ~sigma ~dpr:cam.dpr ~bw ~bh;
           Some sh
         end
         else None
     | _ -> None
   in
+  (* Over the map and the trees, under the names and the routes. *)
+  let prepare_tall (ex, grain, slope_grain) =
+    if
+      first_bldg_r >= 0
+      && cam.zoom >. Extrude.from_zoom
+      && List.memq Map_pack.Triangles t.kinds
+    then begin
+      let dark = t.theme == Map_theme.Dark in
+      let px_per_metre = Tree_layer.ground m.frame cam.cy *. ppu in
+      (* [colour]: instead of that of the roof; [dx], [dy]: moved, Mercator metres. *)
+      let part c = String.contains t.tall_parts c in
+      restyle_tall t ex;
+      (* The chunks that have some near the view. *)
+      let near =
+        Extrude.shadow_px ~metres:1000. ~px_per_metre ~dpr:cam.dpr /. ppu
+      in
+      let raised =
+        List.concat_map
+          (List.filter_map (fun c ->
+               match c.tall_runs with
+               | None -> None
+               | Some r ->
+                   let cx, cy = centre c in
+                   let near_view x0 y0 x1 y1 =
+                     x1 >=. cx -. fill_hw -. near
+                     && x0 <=. cx +. fill_hw +. near
+                     && y1 >=. cy -. fill_hh -. near
+                     && y0 <=. cy +. fill_hh +. near
+                   in
+                   if not (near_view r.x0 r.y0 r.x1 r.y1) then None
+                   else
+                     let seen (g : group) =
+                       near_view g.min_x g.min_y g.max_x g.max_y
+                     in
+                     Some (c, r, spans ~seen r.runs, cx, cy)))
+          passes
+      in
+      let grain_scale z = Mercator.pixels_per_unit ~zoom:z *. 0.32 in
+      let view : Extrude.view =
+        {
+          cam;
+          ppu;
+          w;
+          h;
+          px_per_metre;
+          dark;
+          towards =
+            (* Away from the light, that comes from the top left. *)
+            (let dx, dy = on_ground (0.65 /. ppu) (0.76 /. ppu) in
+             (dx, -.dy));
+          phase =
+            (fun z ->
+              let at x =
+                let v = Float.rem (x *. grain_scale z) 256. in
+                if v <. 0. then v +. 256. else v
+              in
+              (at cam.cx, at cam.cy));
+          grain_px = (fun z -> grain_scale z /. ppu);
+        }
+      in
+      (* [colour]: instead of those of the roofs; [bevel]: clip-space shift. *)
+      let each ?(view = view) ?colour ?bevel part f =
+        Extrude.use ex part view;
+        if part == Extrude.Roofs then begin
+          Extrude.set_over ex colour;
+          Option.iter (fun (bx, by) -> Extrude.set_bevel ex bx by) bevel
+        end;
+        (match (part, grain, slope_grain) with
+        | Extrude.Roofs, Some (locs, _), _ -> set_grain locs
+        | Walls, Some (_, locs), _ -> set_grain locs
+        | Slopes, _, Some (locs, _) -> set_grain locs
+        | Slope_walls, _, Some (_, locs) -> set_grain locs
+        | _ -> ());
+        let concerned run =
+          match part with
+          | Extrude.Contact | Shadow | Shadow_ends -> true
+          | Roofs | Walls | Edges -> not run.sloping
+          | Slopes | Slope_walls -> run.sloping
+        in
+        List.iter
+          (fun (c, r, spans, cx, cy) ->
+            if List.exists (fun s -> concerned s.run) spans then begin
+              Extrude.set_chunk ex part ~points:c.texture ~rows:r.rows
+                ~corners:r.corners cx cy;
+              List.iter
+                (fun s ->
+                  if concerned s.run then begin
+                    Extrude.set_run ex part ~rows:s.run.row_shift
+                      ~corners:s.run.corner_shift;
+                    f c s;
+                    incr calls
+                  end)
+                spans
+            end)
+          raised
+      in
+      let roofs ?view ?colour ?bevel ?(part = Extrude.Roofs) () =
+        each ?view ?colour ?bevel part (fun c s ->
+            Option.iter
+              (fun (buf, ty, size) ->
+                gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                gl##drawElements gl##._TRIANGLES (s.i1 - s.i0) ty (size * s.i0);
+                triangles := !triangles + ((s.i1 - s.i0) / 3))
+              c.elements)
+      and outlines part =
+        each part (fun _ s ->
+            let count = s.p1 - s.p0 in
+            if count > 1 then begin
+              Extrude.draw_outlines ex part ~first:s.p0 ~count;
+              triangles := !triangles + (2 * (count - 1))
+            end)
+      in
+      let shaded = t.shadows && (part 'a' || part 'c') in
+      let shade () =
+        if shaded then begin
+          gl##bindVertexArray t.vao;
+          gl##activeTexture gl##._TEXTURE0;
+          gl##disable gl##._DEPTH_TEST_;
+          if part 'a' then
+            Extrude.make_contact ex view ~blend_max:t.blend_max (fun view ->
+                roofs ~view ~part:Contact ());
+          Extrude.make_shade ex ~w:bw ~h:bh ~blend_max:t.blend_max (fun () ->
+              if part 'c' then begin
+                outlines Shadow;
+                roofs ~part:Shadow_ends ()
+              end);
+          current := `None
+        end
+      in
+      let draw () =
+        gl##bindVertexArray t.vao;
+        gl##activeTexture gl##._TEXTURE0;
+        gl##disable gl##._DEPTH_TEST_;
+        if shaded then begin
+          Extrude.draw_shade ex view ~contact:(part 'a') ~w:bw ~h:bh;
+          incr calls
+        end;
+        gl##enable gl##._DEPTH_TEST_;
+        gl##depthMask Js._true;
+        gl##depthFunc gl##._LESS;
+        gl##clear gl##._DEPTH_BUFFER_BIT_;
+        roofs ();
+        outlines Walls;
+        roofs ~part:Slopes ();
+        outlines Slope_walls;
+        gl##depthMask Js._false;
+        (* The sunlit edge of the roofs, as that of the flat ones: what the same roofs
+         moved away from the light (in screen pixels, tested against the roof depths)
+         do not cover. *)
+        if part 'r' && cam.zoom >=. 16.2 then begin
+          let bf = Float.min 1. ((cam.zoom -. 16.2) /. 0.8) in
+          let b = 1.6 *. cam.dpr in
+          let bx = 2. *. 0.85 *. b /. w and by = -.2. *. b /. h in
+          gl##clearStencil 0;
+          gl##stencilMask 0xff;
+          gl##clear gl##._STENCIL_BUFFER_BIT_;
+          gl##enable gl##._STENCIL_TEST_;
+          gl##stencilFunc gl##._ALWAYS 1 0xff;
+          gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
+          gl##colorMask Js._false Js._false Js._false Js._false;
+          gl##depthFunc gl##._LEQUAL;
+          roofs ~bevel:(bx, by) ();
+          gl##colorMask Js._true Js._true Js._true Js._true;
+          gl##stencilFunc gl##._NOTEQUAL 1 0xff;
+          roofs
+            ~colour:
+              (if dark then { r = 0.76; g = 0.84; b = 0.98; a = 0.24 *. bf }
+               else { r = 1.0; g = 0.99; b = 0.95; a = 0.58 *. bf })
+            ();
+          gl##disable gl##._STENCIL_TEST_;
+          gl##depthFunc gl##._LESS
+        end;
+        if part 'e' then outlines Edges;
+        gl##depthMask Js._true;
+        gl##disable gl##._DEPTH_TEST_;
+        current := `None
+      in
+      Some (shade, draw)
+    end
+    else None
+  in
+  let raised_buildings =
+    if t.tall_shown then Option.bind t.tall prepare_tall else None
+  in
+  Option.iter (fun (shade, _) -> shade ()) raised_buildings;
+  begin_frame ();
   (* The line of the coast gives way to the shade of the water, that marks the shore of
      the lakes as well. Afar, it shows the small islands and the spits. In the dark
      theme, where the land is hardly lighter than the sea, some of it stays. *)
@@ -2173,6 +2677,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     && String.equal m.classes.(l.cls) "coastline"
   in
   let draw_layers accept =
+    (* The parts of the buildings are only drawn with their height. *)
+    let accept l = (not (is_part l)) && accept l in
     let draw_chunks chunks =
       if not (List.is_empty chunks) then begin
         for wi = 0 to n_words - 1 do
@@ -2578,7 +3084,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
         in
         let draw_building_shadows () =
           if
-            t.shadows && first_bldg_r >= 0 && cam.zoom >=. 15.5
+            t.shadows
+            && (not (tall t))
+            && first_bldg_r >= 0 && cam.zoom >=. 15.5
             && List.memq Map_pack.Triangles t.kinds
           then begin
             let fade = Float.min 1. ((cam.zoom -. 15.5) /. 0.7) in
@@ -3567,6 +4075,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
            passes)
       ~mask:mask_buildings
   in
+  Option.iter (fun (_, draw) -> draw ()) raised_buildings;
   let lc = match labels with Some f -> f () | None -> 0 in
   Overlay.align t.overlays (fun add ->
       List.iter

@@ -321,7 +321,7 @@ else {
         pack = {min: root.min, max: root.max, footprint: root.footprint, whole: root.whole,
                 unique: root.unique, paged: true, parts: root.parts, tiles: [], blobs: []};
         if (pack.whole) file = data.open;
-        const response = await fetch('data/dem.wasm');
+        const response = await fetch(self.osmNgFiles?.['data/dem.wasm'] ?? 'data/dem.wasm');
         if (!response.ok) throw Error('dem.wasm HTTP ' + response.status);
         const {instance} = await WebAssembly.instantiate(await response.arrayBuffer());
         wasm = instance.exports;

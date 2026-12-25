@@ -44,7 +44,7 @@ let bp32 c name count =
 
 let packed name a = (name, Container.Bytes (Bp32.encode a))
 
-let to_string ?(version = Route_pack.cells_version - 1) kind head sections =
+let to_string ?(version = Route_pack.plain_version) kind head sections =
   let head =
     Container.U32 (Array1.of_array int32 c_layout (Array.map Int32.of_int head))
   in
@@ -215,7 +215,7 @@ let repack_geometry r =
 
 (* ---- The arcs moved by turn restrictions ---- *)
 
-(* Of a piece or a cell of format 8 (cells.rs, Moved): their values as they are. The
+(* Of a piece or a cell of format 9 (cells.rs, Moved): their values as they are. The
    copies of a vertex are next to it, and an arc is given from the ends of its edge, so
    that what changes elsewhere moves none of them. *)
 let moved = "m_dir"
@@ -503,7 +503,9 @@ let repack_part ~restricted kind r =
   let e_flags = values r ne get in
   let w = List.map (fun name -> packed name (values r (2 * ne) get)) profiles in
   let moved = if restricted then repack_moved r else [] in
-  let version = Route_pack.cells_version - if restricted then 0 else 1 in
+  let version =
+    if restricted then Route_pack.cells_version else Route_pack.plain_version
+  in
   to_string ~version kind h
     (packed (list_name kind) list
     :: packed "up_degree" degree
