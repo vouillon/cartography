@@ -402,6 +402,10 @@ let draw_tilted app tilt r l =
       ~stamp:(fun i -> Option.fold ~none:0 ~some:Relief.stamp (relief i))
       ~heights:(fun i c ->
         Option.iter (fun d -> Relief.draw_heights d app.frame c ~h0) (relief i))
+      ~slopes:(fun i c ->
+        Option.fold ~none:false
+          ~some:(fun d -> Relief.draw ~slopes:true d app.frame ~dark:false c > 0)
+          (relief i))
       ~kinds:(fun i c ->
         Option.is_some (relief i)
         && fst (Chunk_renderer.texture_strength ~zoom:cam.zoom) >. 0.
@@ -429,6 +433,8 @@ let draw_tilted app tilt r l =
     | _ -> (0.80, 0.87, 0.93)
   in
   Terrain_view.draw tilt.view cam v (place v.afar_box) ~h0 ~px_per_metre
+    ~contrast:
+      (Option.fold ~none:1. ~some:(Relief.contrast ~zoom:cam.zoom) app.relief)
     ~dark:(app.theme == Map_theme.Dark) ~haze;
   count
     (Chunk_renderer.draw

@@ -48,6 +48,10 @@ val set_gaps : t -> (contour * float) list -> unit
 (** Cut contour strokes under the labels in the current layout. Widths are half
     the text image width in CSS pixels. *)
 
+val shade_glsl : string
+(** [vec4 shade(vec3 normal, float elevation, float contrast, out float light)],
+    premultiplied; after {!light_glsl}. *)
+
 val light_glsl : string
 (** [light_delta(n)]: the light of a slope less that of flat ground, [n] being its normal
     turned to the screen. *)
@@ -61,6 +65,8 @@ val interval : t -> Camera.t -> float
 
 val draw :
   ?cliffs:bool ->
+  ?shade:bool ->
+  ?slopes:bool ->
   t ->
   Map_format.Map_pack.frame ->
   dark:bool ->
@@ -69,7 +75,11 @@ val draw :
 (** Draw the visible tiles, returning the number of draws. Expects premultiplied
     blending. Changes the program, VAO and texture units 0 and 1. [dark]: the
     contour ink is for a dark map. Without [cliffs], no contour lines on the steep
-    sides. *)
+    sides; without [shade], these lines alone. [slopes]: instead of all this, the way down
+    towards the east and the north, as steep as it is shaded; without blending. *)
+
+val contrast : t -> zoom:float -> float
+(** For [shade_glsl]. *)
 
 val stamp : t -> int
 (** Another number when {!draw_heights} may draw something else for the same view. *)

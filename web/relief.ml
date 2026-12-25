@@ -36,6 +36,34 @@ let light_glsl =
 
 |}
 
+(* The light and the shade over the ground, premultiplied. Without [contrast], the original
+   one. *)
+let shade_glsl =
+  {|vec4 shade(vec3 n, float elevation, float contrast, out float lightDelta) {
+  const float alt = 0.65;
+  lightDelta = light_delta(n);
+  float lit = 0.34 * max(0., lightDelta/(1.-sin(alt)));
+  float dark = 0.45 * max(0., -lightDelta/sin(alt));
+  vec3 shadow = vec3(0.16, 0.20, 0.29);
+  vec3 sun = vec3(1., 0.98, 0.89);
+  if (contrast > 0.) {
+    // Absolute heights keep the same tint across tiles and DEM levels.
+    // Modulate only the existing slope lighting, leaving flats transparent.
+    float high = smoothstep(300., 2600., elevation);
+    shadow = mix(vec3(0.16, 0.24, 0.40), vec3(0.14, 0.18, 0.27), high);
+    sun = mix(sun, vec3(1., 0.96, 0.82), high);
+    lit *= 1. + 0.20 * high;
+  } else {
+    contrast = 1.;
+    lightDelta = 0.; // Original lighting uses flat contour ink.
+  }
+  vec4 relief = vec4(lit*sun + dark*shadow, lit+dark);
+  float cliff = 0.22 * smoothstep(0.08, 0.72, 1.-n.z);
+  return contrast * (cliff*vec4(shadow*0.55, 1.) + (1.-cliff)*relief);
+}
+
+|}
+
 (* The lines over the ground seen tilted take over from those of the pictures between
    these two slopes. *)
 let cliffs_glsl =
@@ -94,14 +122,14 @@ uniform int u_dark;             // dark map
 uniform vec2 u_phase;           // CPU float64: fract(base / vec2(minor, major))
 uniform vec4 u_stepSplit;       // CPU float64: (minorHi, minorLo, majorHi, majorLo)
 uniform int u_hasGaps;
-uniform int u_cliffs;           // without lines on the steep sides
+uniform int u_cliffs;           // 1: without lines on the steep sides; 2: without shade; 4: the slopes
 uniform vec2 u_rot;             // cosine and sine of the bearing
 in vec2 uv;
 in float v_invMetres;
 out vec4 colour;
 
 |}
-  ^ surface_glsl ^ light_glsl ^ cliffs_glsl ^ {|// Detail weight and its derivatives in native texels. Only the nearest
+  ^ surface_glsl ^ light_glsl ^ shade_glsl ^ cliffs_glsl ^ {|// Detail weight and its derivatives in native texels. Only the nearest
 // corner can contribute. Two exposed sides multiply their smoothsteps,
 // while a diagonal-only contact must match each adjoining side's ramp.
 vec3 edgeWeight(vec2 pos, int mask, float width) {
@@ -124,30 +152,6 @@ vec3 detailWeight(vec2 pos) {
   if (u_edges < 256) return outer;
   vec3 gap = edgeWeight(pos, u_edges >> 8, 2.);
   return vec3(outer.x*gap.x, outer.yz*gap.x + gap.yz*outer.x);
-}
-
-vec4 shade(vec3 n, float elevation, out float lightDelta) {
-  const float alt = 0.65;
-  lightDelta = light_delta(n);
-  float lit = 0.34 * max(0., lightDelta/(1.-sin(alt)));
-  float dark = 0.45 * max(0., -lightDelta/sin(alt));
-  vec3 shadow = vec3(0.16, 0.20, 0.29);
-  vec3 sun = vec3(1., 0.98, 0.89);
-  float contrast = u_style.w;
-  if (contrast > 0.) {
-    // Absolute heights keep the same tint across tiles and DEM levels.
-    // Modulate only the existing slope lighting, leaving flats transparent.
-    float high = smoothstep(300., 2600., elevation);
-    shadow = mix(vec3(0.16, 0.24, 0.40), vec3(0.14, 0.18, 0.27), high);
-    sun = mix(sun, vec3(1., 0.96, 0.82), high);
-    lit *= 1. + 0.20 * high;
-  } else {
-    contrast = 1.;
-    lightDelta = 0.; // Original lighting uses flat contour ink.
-  }
-  vec4 relief = vec4(lit*sun + dark*shadow, lit+dark);
-  float cliff = 0.22 * smoothstep(0.08, 0.72, 1.-n.z);
-  return contrast * (cliff*vec4(shadow*0.55, 1.) + (1.-cliff)*relief);
 }
 
 float line(float h0, float relH, float grad, float worldSlope,
@@ -202,12 +206,16 @@ void main() {
   vec2 rawSlope = h.yz * v_invMetres;
   vec2 slope = rawSlope * u_style.x;
   // Only shading needs absolute elevation. Keep the relative height for contours.
+  if (u_cliffs == 4) { colour = vec4(-slope.x, slope.y, 0., 1.); return; }
   float elevation = u_height.x + h0*u_height.y + h.x;
   float lightDelta;
   // The light stays at the top left of the screen: from below, hills look hollow.
   vec2 facing = vec2(-slope.x, slope.y);
   facing = vec2(facing.x*u_rot.x - facing.y*u_rot.y, facing.x*u_rot.y + facing.y*u_rot.x);
-  colour = shade(normalize(vec3(facing, 1.)), elevation, lightDelta);
+  if ((u_cliffs & 2) != 0) {
+    colour = vec4(0.);
+    lightDelta = 0.;
+  } else colour = shade(normalize(vec3(facing, 1.)), elevation, u_style.w, lightDelta);
   if (u_style.y > 0.) {
     float worldSlope = length(rawSlope);
     if (worldSlope > 0.005) {
@@ -217,7 +225,7 @@ void main() {
       float major = line(h0, h.x, grad, worldSlope, 5.*u_style.y, u_phase.y, u_stepSplit.zw, 1.25, vec2(1./6., 1./3.));
       float minor = line(h0, h.x, grad, worldSlope,    u_style.y, u_phase.x, u_stepSplit.xy, 0.80, vec2(1./8., 1./4.));
       float a = major*0.44 + (1.-major)*minor*0.28;
-      if (u_cliffs != 0) a *= 1. - cliffs(worldSlope);
+      if ((u_cliffs & 1) != 0) a *= 1. - cliffs(worldSlope);
       if (u_hasGaps != 0 && a > 0.) a *= inkMask();
       // Follow the hillshade's light without changing line coverage or gaps.
       // On a dark map brighten both sides: darker ink sinks into the ground.
@@ -1082,7 +1090,18 @@ let interval t (cam : Camera.t) =
       snd (style (if l.shade > 0 then l.shade else int_of_float cam.zoom))
   | _ -> 0.
 
-let draw ?(cliffs = true) t frame ~dark (cam : Camera.t) =
+(* Fade from regional to local contrast independently of the contour
+   interval. Ease the slope exaggeration down continuously as well. *)
+let strength t ~zoom =
+  if t.atmosphere then
+    let z = Float.max 0. (Float.min 1. ((zoom -. 9.) /. 6.)) in
+    (1.5 -. (0.5 *. z), 0.75 +. (0.25 *. z *. z *. (3. -. (2. *. z))))
+  else (fst (style (int_of_float zoom)), 0.)
+
+let contrast t ~zoom = snd (strength t ~zoom)
+
+let draw ?(cliffs = true) ?(shade = true) ?(slopes = false) t frame ~dark
+    (cam : Camera.t) =
   if cam.width <=. 0. || cam.height <=. 0. || cam.dpr <=. 0. then 0
   else
     match t.state with
@@ -1090,20 +1109,17 @@ let draw ?(cliffs = true) t frame ~dark (cam : Camera.t) =
         let gl = t.gl in
         let x, y, _, _ = geometry frame cam first.z in
         let ex, interval = style (if l.shade > 0 then l.shade else int_of_float cam.zoom) in
-        (* Fade from regional to local contrast independently of the contour
-           interval. Ease the slope exaggeration down continuously as well. *)
         let ex, contrast =
-          if t.atmosphere then
-            let z = Float.max 0. (Float.min 1. ((cam.zoom -. 9.) /. 6.)) in
-            (1.5 -. (0.5 *. z), 0.75 +. (0.25 *. z *. z *. (3. -. (2. *. z))))
-          else (ex, 0.)
+          if t.atmosphere then strength t ~zoom:cam.zoom else (ex, 0.)
         in
         let dev_ppu = Camera.pixels_per_unit cam *. cam.dpr in
         gl##useProgram l.program;
         gl##bindVertexArray_ Js.null;
         let has_gaps = not (List.is_empty l.gaps) in
         gl##uniform1i l.has_gaps (if has_gaps then 1 else 0);
-        gl##uniform1i l.cliffs (if cliffs then 0 else 1);
+        gl##uniform1i l.cliffs
+          (if slopes then 4
+           else (if cliffs then 0 else 1) + if shade then 0 else 2);
         if has_gaps then bind_mask gl l cam
         else begin
           gl##activeTexture gl##._TEXTURE1;

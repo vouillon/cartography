@@ -4106,7 +4106,7 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
   | Some dem when Relief.ready dem ->
       (* Composite once even with a fallback tier. *)
       draw_layers landcover;
-      let n = Relief.draw ~cliffs:(Option.is_none sides) dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
+      let n = Relief.draw ~cliffs:(Option.is_none sides) ~shade:(stage != Ground) dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
       Line_program.invalidate_tex1 t.line;
       current := `None;
       calls := !calls + n;

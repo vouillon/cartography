@@ -38,12 +38,14 @@ val update :
   ready:(int -> bool) ->
   stamp:(int -> int) ->
   heights:(int -> Camera.t -> unit) ->
+  slopes:(int -> Camera.t -> bool) ->
   kinds:(int -> Camera.t -> bool) ->
   picture:(int -> ?sides:Chunk_renderer.sides -> Camera.t -> float) ->
   bool
 (** [ground]: Mercator metres for one of the ground. Draws again some of the pictures whose heights are [ready], on the canvas, with their heights above [h0] from the
     third; [stamp]: another number when
-    [heights] would draw something else at the same place. [kinds] draws what the ground is made of
+    [heights] would draw something else at the same place. [slopes] draws {!Relief.draw} its [slopes], or
+    returns [false]. [kinds] draws what the ground is made of
     ({!Chunk_renderer.Kinds}), or returns [false]; [picture] returns the interval of its contour lines, for {!draw} to draw them on
     the steep sides; whether others are still of another view or version. *)
 
@@ -54,7 +56,8 @@ val draw :
   Perspective.t ->
   h0:float ->
   px_per_metre:float ->
+  contrast:float ->
   dark:bool ->
   haze:float * float * float ->
   unit
-(** The ground. The perspective: of [afar]. *)
+(** The ground, with the light of {!Relief}, of this [contrast]. The perspective: of [afar]. *)
