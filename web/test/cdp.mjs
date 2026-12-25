@@ -221,7 +221,7 @@ export const optional = (e) => /404 .*\.((regions|places|transit)\.json|rcells|r
 // Opens a page in a new target and waits for window.__map.ready (or failed):
 // { targetId, sessionId, state, errors, load_ms, detach }. With emulate: false (an
 // attached phone), the page keeps the device's own viewport and pixel ratio.
-export async function openPage(cdp, url, { width, height, dpr = 1, timeout_ms = 120000, emulate = true }) {
+export async function openPage(cdp, url, { width, height, dpr = 1, timeout_ms = 120000, emulate = true, prepare = null }) {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const errors = [];
@@ -238,6 +238,8 @@ export async function openPage(cdp, url, { width, height, dpr = 1, timeout_ms = 
   cdp.listeners.push(listener);
   for (const d of ['Runtime', 'Log', 'Page']) await cdp.send(`${d}.enable`, {}, sessionId);
   if (emulate) await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);
+  // A script run before those of the page.
+  if (prepare) await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: prepare }, sessionId);
   const t0 = Date.now();
   // M8: OSM_NG_STORE=0 runs every page without the offline store (store=0), so that the
   // suites run both with and without it.

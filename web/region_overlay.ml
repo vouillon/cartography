@@ -76,6 +76,7 @@ let update t (cam : Camera.t) =
     else t.svg##setAttribute (Js.string "display") (Js.string "none")
   end;
   if show then begin
+    Frame_clock.page_moves ();
     let s = Camera.pixels_per_unit cam in
     let x, y = Camera.to_screen cam (0., 0.) in
     let c = s *. cam.cos and d = s *. cam.sin in

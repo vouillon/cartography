@@ -86,9 +86,11 @@ let update t =
         && y <. t.cam.height +. 15.
       in
       s.el##.style##.display := Js.string (if shown then "block" else "none");
-      if shown then
+      if shown then begin
+        Frame_clock.page_moves ();
         Js.Unsafe.set s.el##.style (Js.string "transform")
-          (Js.string (Printf.sprintf "translate(%.1fpx,%.1fpx)" x y)))
+          (Js.string (Printf.sprintf "translate(%.1fpx,%.1fpx)" x y))
+      end)
     t.stars
 
 let pick t (px, py) =

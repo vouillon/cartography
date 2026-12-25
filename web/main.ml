@@ -117,8 +117,9 @@ let resize app =
     c.dpr <- dpr;
     let w = int_of_float (Float.round (c.width *. c.dpr))
     and h = int_of_float (Float.round (c.height *. c.dpr)) in
-    if app.canvas##.width <> w then app.canvas##.width := w;
-    if app.canvas##.height <> h then app.canvas##.height := h
+    let surface = Gl.surface app.gl in
+    if surface##.width <> w then surface##.width := w;
+    if surface##.height <> h then surface##.height := h
   end
 
 let mb x = x /. 1048576.
@@ -269,15 +270,13 @@ let rec render app =
 and request app =
   if not (app.scheduled || app.held || app.context_lost) then begin
     app.scheduled <- true;
-    ignore
-      (window##requestAnimationFrame
-         (Js.wrap_callback (fun ts ->
-              app.scheduled <- false;
-              if not (app.held || app.context_lost) then begin
-                let moving = Motion.step app.motion (Js.to_float ts) in
-                render app;
-                if moving then request app
-              end)))
+    Frame_clock.request (fun ts ->
+        app.scheduled <- false;
+        if not (app.held || app.context_lost) then begin
+          let moving = Motion.step app.motion ts in
+          render app;
+          if moving then request app
+        end)
   end
 
 (* ---- Interaction: drag to pan, wheel or pinch to zoom ---- *)
@@ -1755,7 +1754,7 @@ let unproject app px py =
 let pixel_stats app =
   render app;
   let gl = app.gl in
-  let w = app.canvas##.width and h = app.canvas##.height in
+  let w = (Gl.surface app.gl)##.width and h = (Gl.surface app.gl)##.height in
   if w <= 0 || h <= 0 then
     Js.Unsafe.obj
       [|
@@ -1798,7 +1797,7 @@ let pixels app (points : Js.Unsafe.any) =
     Js.Unsafe.coerce points
   in
   let px = new%js Typed_array.uint8Array 4 in
-  let h = app.canvas##.height in
+  let h = (Gl.surface app.gl)##.height in
   let out =
     Array.init pts##.length (fun i ->
         let p = Js.Optdef.get (Js.array_get pts i) (fun () -> Js.array [||]) in
@@ -1824,7 +1823,7 @@ let pixels app (points : Js.Unsafe.any) =
 let read_canvas app =
   render app;
   let gl = app.gl in
-  let w = app.canvas##.width and h = app.canvas##.height in
+  let w = (Gl.surface app.gl)##.width and h = (Gl.surface app.gl)##.height in
   let px = new%js Typed_array.uint8Array (w * h * 4) in
   gl##readPixels 0 0 w h gl##._RGBA gl##._UNSIGNED_BYTE_ px;
   Js.Unsafe.fun_call
@@ -1855,7 +1854,7 @@ let scene_decoder app =
 let bench_env app =
   {
     Bench.gl = app.gl;
-    canvas = app.canvas;
+    canvas = Gl.surface app.gl;
     cam = app.cam;
     frame = app.frame;
     loader = (match app.scene with Chunked (_, l) -> Some l | Pack _ -> None);
@@ -2069,8 +2068,8 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                 ("frameMs", f (Js.float (Hud.average_ms app.hud)));
                 ("frames", f (Hud.frames app.hud));
                 ("dpr", f (Js.float app.cam.dpr));
-                ("canvasWidth", f app.canvas##.width);
-                ("canvasHeight", f app.canvas##.height);
+                ("canvasWidth", f (Gl.surface app.gl)##.width);
+                ("canvasHeight", f (Gl.surface app.gl)##.height);
               |]
             |> fun o ->
             (match app.scene with
@@ -2389,6 +2388,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             in
             Js.array [| Js.float fx; Js.float fy |])));
   set "pixels" (f (Js.wrap_callback (fun points -> pixels app points)));
+  set "gl" (Js.Unsafe.inject app.gl);
   set "readCanvas" (f (Js.wrap_callback (fun () -> read_canvas app)));
   install_route_hook app;
   set "zeroCopy" zero_copy;
@@ -2885,6 +2885,7 @@ let install_inspect app ~toast =
         if x <. -20. || y <. 0. || x >. w +. 20. || y >. h +. 40. then
           pin##.style##.display := Js.string "none"
         else begin
+          Frame_clock.page_moves ();
           pin##.style##.display := Js.string "block";
           Js.Unsafe.set pin##.style (Js.string "transform")
             (Js.string (Printf.sprintf "translate(%.1fpx,%.1fpx)" x y))
@@ -4154,7 +4155,7 @@ let install_context_loss app =
   in
   let on name f =
     ignore
-      (Dom_html.addEventListener app.canvas (Dom_html.Event.make name)
+      (Dom_html.addEventListener (Gl.surface app.gl) (Dom_html.Event.make name)
          (Dom_html.handler (fun e ->
               f e;
               Js._false))
@@ -4212,9 +4213,13 @@ let fallback app loader : Offline.fallback =
   { needs; switch }
 
 let new_canvas ?(depth = false) () =
-  let canvas = Dom_html.createCanvas document in
-  canvas##.id := Js.string "map";
-  Dom.appendChild document##.body canvas;
+  let add () =
+    let canvas = Dom_html.createCanvas document in
+    canvas##.id := Js.string "map";
+    Dom.appendChild document##.body canvas;
+    canvas
+  in
+  let canvas = add () in
   let dpr =
     match dpr_param () with
     | Some d -> d
@@ -4229,7 +4234,18 @@ let new_canvas ?(depth = false) () =
     | Some "1" -> true
     | _ -> dpr <. 2.5
   in
-  (canvas, Gl.create ~msaa ~depth canvas)
+  let create = Gl.create ~msaa ~depth in
+  if Frame_clock.wanted () then (
+    match create (Gl.hand_over canvas) with
+    | gl ->
+        Frame_clock.use_worker ();
+        (canvas, gl)
+    | exception Failure _ ->
+        (* It cannot be taken back. *)
+        Dom.removeChild document##.body canvas;
+        let canvas = add () in
+        (canvas, create canvas))
+  else (canvas, create canvas)
 
 let start_pack hud url buf ~fetch_ms ~routing =
   let t0 = now () in

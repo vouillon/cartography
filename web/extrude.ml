@@ -432,6 +432,7 @@ type t = {
   shade : WebGL.program Js.t;
   shade_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   shade_step : [ `vec2 ] WebGL.uniformLocation Js.t;
+  quads : Quads.t;
   mutable target : target option;
   mutable styles : WebGL.texture Js.t option;
 }
@@ -496,6 +497,7 @@ let create gl ~width ~grain =
     shade;
     shade_colour = Gl.uniform gl shade "u_colour";
     shade_step = Gl.uniform gl shade "u_step";
+    quads = Quads.create gl;
     target = None;
     styles = None;
   }
@@ -752,7 +754,7 @@ let target t ~w ~h =
       t.target <- Some g;
       g
 
-let draw_shade t ~w ~h ~blend_max ~dark f =
+let make_shade t ~w ~h ~blend_max f =
   let gl = t.gl in
   let g = target t ~w ~h in
   gl##bindFramebuffer gl##._FRAMEBUFFER g.fbo;
@@ -763,7 +765,11 @@ let draw_shade t ~w ~h ~blend_max ~dark f =
   f ();
   gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
   gl##viewport 0 0 w h;
-  gl##blendEquation gl##._FUNC_ADD_;
+  gl##blendEquation gl##._FUNC_ADD_
+
+let draw_shade t ~w ~h ~dark =
+  let gl = t.gl in
+  let g = target t ~w ~h in
   gl##useProgram t.shade;
   gl##bindTexture gl##._TEXTURE_2D_ g.tex;
   gl##uniform2f t.shade_step
@@ -778,5 +784,6 @@ let draw_outlines t part ~first ~count =
   Option.iter
     (fun l ->
       t.gl##uniform1i l first;
-      t.gl##drawArrays t.gl##._TRIANGLES 0 (6 * (count - 1)))
+      Quads.bind t.quads;
+      Quads.draw t.quads (count - 1))
     (prog t part).first

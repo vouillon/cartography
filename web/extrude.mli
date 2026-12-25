@@ -92,14 +92,12 @@ val corners_texture : Gl.ctx -> width:int -> Bytes.t -> WebGL.texture Js.t
 val shadow_px : metres:float -> px_per_metre:float -> dpr:float -> float
 (** The length of a shadow, device pixels. *)
 
-val draw_shade :
-  t ->
-  w:int ->
-  h:int ->
-  blend_max:WebGL.blendMode ->
-  dark:bool ->
-  (unit -> unit) ->
-  unit
-(** The shade on the ground, from the coverage that the function draws
+val make_shade :
+  t -> w:int -> h:int -> blend_max:WebGL.blendMode -> (unit -> unit) -> unit
+(** The coverage of the shade on the ground, that the function draws
     ({!Contact}, {!Shadow} and {!Shadow_ends}), in a target of half this size.
-*)
+    Before anything is drawn on the screen: a phone draws by tiles, and would
+    have to save it and to read it again. *)
+
+val draw_shade : t -> w:int -> h:int -> dark:bool -> unit
+(** That shade, over what is on the screen. *)

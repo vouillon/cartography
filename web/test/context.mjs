@@ -1,6 +1,7 @@
 // A WebGL context lost, on Monaco's chunked map (with a route when monaco.routing is there):
 //
 //   node web/test/context.mjs BASE_URL        (run by web/test/smoke.sh)
+//   QUERY=frameclock=worker node ...          (the canvas handed over, as on a phone)
 //
 // With WEBGL_lose_context: a context lost then restored opens the page again by itself, at
 // the exact view though the address has another (view=), with the route, its profile and
@@ -18,7 +19,7 @@ const fail = (m) => {
 };
 const note = (m) => console.log(`     ${m}`);
 
-const LOSE = `(() => { const gl = document.getElementById('map').getContext('webgl2');
+const LOSE = `(() => { const gl = __map.gl;
   window.__before = true; window.__lose = gl.getExtension('WEBGL_lose_context'); __lose.loseContext(); })()`;
 const RESTORE = '__lose.restoreContext()';
 const NOTICE = "document.querySelector('#notice.alone .notice-reload')";
@@ -39,7 +40,7 @@ async function tests(cdp) {
   await cdp.send('Browser.grantPermissions', { origin, permissions: ['geolocation'] });
   const routed = (await fetch(`${base}data/monaco.routing`, { method: 'HEAD' })).ok;
   const query = 'map=data/monaco.map&view=7.4225,43.7342,15' + (routed ? '&routing=data/monaco.routing' : '&routing=0');
-  const p = await openPage(cdp, `${base}?${query}`, { width: 800, height: 600 });
+  const p = await openPage(cdp, `${base}?${query}${process.env.QUERY ? `&${process.env.QUERY}` : ''}`, { width: 800, height: 600 });
   if (p.state !== 'ready') throw new Error(`page: ${p.state}`);
   const ev = (e) => evaluate(cdp, p.sessionId, e);
   const here = { latitude: 43.7365, longitude: 7.4245, accuracy: 20 };

@@ -30,6 +30,17 @@ let create ?(msaa = true) ?(depth = false) canvas =
   | Some gl -> gl
   | None -> failwith "WebGL2 is not available"
 
+let hand_over (canvas : Dom_html.canvasElement Js.t) :
+    Dom_html.canvasElement Js.t =
+  if
+    Js.Optdef.test
+      (Js.Unsafe.get canvas (Js.string "transferControlToOffscreen"))
+  then Js.Unsafe.meth_call canvas "transferControlToOffscreen" [||]
+  else failwith "no transferControlToOffscreen"
+
+let surface (gl : ctx) : Dom_html.canvasElement Js.t =
+  Js.Unsafe.get gl (Js.string "canvas")
+
 let error_name (gl : ctx) e =
   if e == gl##._INVALID_ENUM_ then "INVALID_ENUM"
   else if e == gl##._INVALID_VALUE_ then "INVALID_VALUE"

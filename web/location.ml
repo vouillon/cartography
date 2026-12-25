@@ -236,6 +236,7 @@ let update_overlay t =
         end
         end
       else begin
+        Frame_clock.page_moves ();
         if not t.visible then begin
           t.group##removeAttribute (Js.string "display");
           t.visible <- true

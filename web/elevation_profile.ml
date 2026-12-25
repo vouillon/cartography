@@ -171,6 +171,7 @@ let place_dot t ~visible =
         || y >. t.cam.height +. 10.
       then hide ()
       else begin
+        Frame_clock.page_moves ();
         t.dot##.style##.display := Js.string "block";
         Js.Unsafe.set t.dot##.style (Js.string "transform")
           (Js.string (Printf.sprintf "translate(%.1fpx,%.1fpx)" x y))

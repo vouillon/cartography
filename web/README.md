@@ -3873,7 +3873,7 @@ map, wheel notches eased to exactly the zoom and view of `inertia=0`, trackpad d
 and ctrl+wheel applied at once, scripted moves stopping a fling, pinch flings anchored at
 their centre, two fingers then one without a jump or a fling, `inertia=0` as before,
 and no frame drawn for a second once everything is still. Then `web/test/context.mjs`
-(see "A lost WebGL context").
+(see "A lost WebGL context"), and `web/test/clock.mjs` (see "120 frames per second").
 
 `web/test/reference.sh DB` (DB: the Monaco database the pack was built from) takes
 three `hud=0` screenshots of Monaco (whole, harbour, street level) and runs
@@ -3898,6 +3898,42 @@ most once a minute (the view itself may be too much for the GPU); else, or witho
 context after 3 s, a notice offers to reload. `web/test/context.mjs` checks these cases on
 Monaco with `WEBGL_lose_context`; it is run by `web/test/smoke.sh`.
 
+## 120 frames per second
+
+Chrome on Android holds the animation frames of a page to 60 a second on a screen of 120 Hz
+(since version 145), but for those of a touch: a fling, or a zoom that eases, would be at 60.
+The animation frames of a worker are not held back, nor is what is shown of a canvas handed
+over with `transferControlToOffscreen`; both are needed (on a Pixel 8a, 125 frames a second
+reached the screen with both, 63 with either). So there a small worker keeps the time, and the
+page draws, as elsewhere, at its ticks (`Frame_clock`). The worker stops a few ticks after the
+last frame. The other browsers use the animation frames of the page; `frameclock=worker` and
+`frameclock=page` in the address choose.
+
+The elements of the page over the map (the pin, the location, the favourites, the numbers of
+the metro, the dot of the profile, the outlines of the regions) are still shown 60 times a
+second, and at another time than the canvas. While one is in view, the map is drawn in the
+animation frames of the page (`Frame_clock.page_moves`), at 60, but for a touch. Two bars that
+move together, one of the canvas and one of the page, filmed on the Pixel 8a, are then at the
+same place; at the ticks of the worker they are up to one refresh apart, and at every other
+tick up to two. Not so in Chrome on a computer, where what is drawn in the page's frames on a
+canvas handed over comes a frame late.
+
+`web/test/clock.mjs` checks the pixels of a canvas handed over, and, with a worker that plays a
+screen of 120 Hz, a frame at each tick, none with a pin in view (the page's frames then), the
+ticks that stop when nothing moves, and the frames of the page when there is no worker.
+
+For a frame to take less than 8.3 ms on the GPU of a phone:
+
+- What is drawn apart comes first, before anything on the screen (the shade of the shores and
+  of the buildings): a phone draws by tiles, and to leave the screen for another target it
+  saves it, to read it again after. 11.0 ms of GPU became 9.9 in the centre of Paris.
+- The quads of the lines and of the walls have indices (`Quads`): four vertices for a segment
+  rather than six. The GPU takes as long, the CPU less (its 95th percentile from 9.7 ms to 5.0
+  at 120 frames per second, both changes together).
+
+A minute of panning without a pause in the centre of Paris, on a Pixel 8a, is then at 110
+frames per second, with 8.7 ms of GPU a frame on average (95th percentile 10.9).
+
 ## The debug hook `window.__map`
 
 Set once the first frame is drawn (`__map.ready === true`; `__map.failed` holds the
@@ -3909,6 +3945,7 @@ error otherwise):
 | `unproject(x, y)` | `[lon, lat]` |
 | `setView(lon, lat, zoom)` | moves and draws now |
 | `stats()` | zoom, draw calls, triangles, segments, mean frame time, frames drawn, buffer sizes, device pixel ratio, drawing buffer size; chunked maps: tier, chunks visible, loaded, in flight and drawn, cache and fetched bytes, requests, aborted, uploads and their time (and decoding), complete, fallback tier, label chunks of the view (`labelChunks`, `labelsComplete`), label chunks read (`labelReads`) and of them before the view's geometry was loaded (`earlyLabels`) |
+| `gl` | the WebGL context |
 | `pixelStats()` | draws, reads the canvas back in the same task, returns the share of non-background pixels and the number of distinct colours |
 | `bench(n)` | draws `n` frames, each forced to completion by reading a pixel back; mean milliseconds |
 | `bench(name \| { name, path, frames, mode })` | the benchmark mode (above): a promise of the result, also left in `benchResult` |

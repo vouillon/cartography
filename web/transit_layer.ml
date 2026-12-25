@@ -218,6 +218,7 @@ let update t =
         in
         b.el##.style##.display := Js.string (if on then "block" else "none");
         if on then begin
+          Frame_clock.page_moves ();
           let rec free x n =
             if
               n > 0
